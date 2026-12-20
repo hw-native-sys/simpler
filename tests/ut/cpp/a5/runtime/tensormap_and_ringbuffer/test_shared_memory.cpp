@@ -74,10 +74,13 @@ TEST_F(SharedMemoryTest, CreateDefaultReturnsNonNull) {
     EXPECT_GT(handle->sm_size, 0u);
 }
 
-TEST_F(SharedMemoryTest, NotOwnerOfArenaBackedHandle) {
-    // The arena owns both the wrapper and the SM buffer; the handle must
-    // not try to free them in destroy().
-    EXPECT_FALSE(handle->is_owner);
+TEST_F(SharedMemoryTest, ArenaOwnsHandleAndBufferInOneAllocation) {
+    ASSERT_TRUE(arena.contains(handle, sizeof(*handle)));
+    EXPECT_TRUE(arena.contains(handle->sm_base, handle->sm_size));
+    EXPECT_EQ(handle->header, handle->sm_base);
+    EXPECT_EQ(arena.alloc_count(), 1u);
+    arena.release();
+    EXPECT_EQ(arena.free_count(), 1u);
 }
 
 TEST_F(SharedMemoryTest, HeaderInitValues) {

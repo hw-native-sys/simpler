@@ -11,7 +11,7 @@
 /**
  * host_build_graph shared-memory implementation
  *
- * Implements shared memory allocation, initialization, and management
+ * Implements shared memory layout and initialization
  * for Orchestrator-Scheduler communication.
  *
  * Based on: docs/RUNTIME_LOGIC.md
@@ -19,7 +19,6 @@
 
 #include "host_build_graph/shared_memory.h"
 #include <inttypes.h>
-#include <stdlib.h>
 #include <string.h>
 #include "host_build_graph/runtime_status.h"
 
@@ -34,7 +33,7 @@ uint64_t SharedMemoryHandle::calculate_size(uint64_t max_tasks) {
 }
 
 // =============================================================================
-// Creation and Destruction
+// Shared memory binding
 // =============================================================================
 
 void SharedMemoryHandle::setup_pointers(uint64_t pitch) {
@@ -70,7 +69,6 @@ bool SharedMemoryHandle::init(void *sm_base_arg, uint64_t sm_size_arg, uint64_t 
 
     sm_base = sm_base_arg;
     sm_size = sm_size_arg;
-    is_owner = false;
     setup_pointers(max_tasks);
     init_header();
     return true;
@@ -99,7 +97,6 @@ bool SharedMemoryHandle::attach_populated(
 
     sm_base = sm_base_arg;
     sm_size = sm_size_arg;
-    is_owner = false;
     setup_pointers(live_slots);
     // Deliberately NO init_header: the SM already holds the host orchestrator's
     // task graph (storage entries and task states).
@@ -118,15 +115,6 @@ SharedMemoryHandle *SharedMemoryHandle::create_and_init_default(DeviceArena &are
     memset(buffer, 0, static_cast<size_t>(buffer_size));
     if (!handle->init(buffer, buffer_size, CHIP_DEFAULT_GRAPH_TASKS)) return nullptr;
     return handle;
-}
-
-void SharedMemoryHandle::destroy() {
-    // Arena-owned wrappers (is_owner == false) are reclaimed by arena.release();
-    // calling destroy on them is a no-op so existing callers stay safe.
-    if (is_owner && sm_base) {
-        free(sm_base);
-        free(this);
-    }
 }
 
 // =============================================================================

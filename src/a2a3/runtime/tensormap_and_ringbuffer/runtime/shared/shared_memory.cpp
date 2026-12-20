@@ -11,7 +11,7 @@
 /**
  * tensormap_and_ringbuffer shared-memory implementation
  *
- * Implements shared memory allocation, initialization, and management
+ * Implements shared memory layout and initialization
  * for Orchestrator-Scheduler communication.
  *
  * Based on: docs/RUNTIME_LOGIC.md
@@ -19,7 +19,6 @@
 
 #include "shared_memory.h"
 #include <inttypes.h>
-#include <stdlib.h>
 #include <string.h>
 #include "common/unified_log.h"
 
@@ -96,7 +95,7 @@ uint64_t SharedMemoryHandle::calculate_size_per_ring(const uint64_t task_window_
 }
 
 // =============================================================================
-// Creation and Destruction
+// Shared memory binding
 // =============================================================================
 
 void SharedMemoryHandle::setup_pointers_per_ring(const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH]) {
@@ -142,7 +141,6 @@ bool SharedMemoryHandle::init_per_ring(
 
     sm_base = sm_base_arg;
     sm_size = sm_size_arg;
-    is_owner = false;
     setup_pointers_per_ring(task_window_sizes);
     init_header_per_ring(task_window_sizes, heap_sizes);
     return true;
@@ -156,7 +154,6 @@ bool SharedMemoryHandle::init_prepared(
     if (!sm_base_arg || sm_size_arg == 0 || required_sm == 0 || sm_size_arg < required_sm) return false;
     sm_base = sm_base_arg;
     sm_size = sm_size_arg;
-    is_owner = false;
     char *base = static_cast<char *>(sm_base);
     header = reinterpret_cast<SharedMemoryHeader *>(base);
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
@@ -198,7 +195,7 @@ bool SharedMemoryHandle::reset_prepared_fast(
 ) {
     const uint64_t required_sm = prepared.sm_bytes;
     if (!sm_base_arg || sm_size_arg == 0 || required_sm == 0 || sm_size_arg < required_sm) return false;
-    if (is_owner || sm_base != sm_base_arg || sm_size != sm_size_arg) return false;
+    if (sm_base != sm_base_arg || sm_size != sm_size_arg) return false;
     if (header == nullptr || reinterpret_cast<void *>(header) != sm_base_arg) return false;
     if (header->total_size != sm_size_arg) return false;
     if (!is_error_tail_clean(header)) return false;
@@ -253,15 +250,6 @@ SharedMemoryHandle *SharedMemoryHandle::create_and_init_default(DeviceArena &are
     memset(buffer, 0, static_cast<size_t>(buffer_size));
     if (!handle->init(buffer, buffer_size, CHIP_TASK_WINDOW_SIZE, CHIP_HEAP_SIZE)) return nullptr;
     return handle;
-}
-
-void SharedMemoryHandle::destroy() {
-    // Arena-owned wrappers (is_owner == false) are reclaimed by arena.release();
-    // calling destroy on them is a no-op so existing callers stay safe.
-    if (is_owner && sm_base) {
-        free(sm_base);
-        free(this);
-    }
 }
 
 // =============================================================================

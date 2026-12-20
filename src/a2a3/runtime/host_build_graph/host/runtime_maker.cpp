@@ -333,27 +333,6 @@ extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env
     return 0;
 }
 
-static int32_t read_runtime_status(const Runtime *runtime, const HostApi *api, SharedMemoryHeader *host_header) {
-    if (api == nullptr || host_header == nullptr) return 0;
-    // The shared scheduler header can already belong to a successor.
-    if (const auto observed = api->observed_run_status(); observed.has_value()) return *observed;
-    if (runtime == nullptr || api->launch_owns_execution_image()) return 0;
-
-    void *device_sm = runtime->get_gm_sm_ptr();
-    if (device_sm == nullptr) {
-        return 0;
-    }
-
-    int hdr_rc = api->copy_from_device(host_header, device_sm, sizeof(SharedMemoryHeader));
-    if (hdr_rc != 0) {
-        LOG_WARN("Failed to copy the shared-memory header from device");
-        return 0;
-    }
-
-    int32_t sched_error_code = host_header->sched_error_code.load(std::memory_order_relaxed);
-    return runtime_status_from_error_code(sched_error_code);
-}
-
 namespace {
 
 bool write_all_bytes(int fd, const uint8_t *data, size_t size) {
@@ -1635,18 +1614,16 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
 /**
  * Inspect one run's results.
  *
- * This function:
- * 1. Reads the device-side runtime status when the run failed on the device
- * 2. Copies written tensors from device back to host
+ * A failed launch can report its own terminal status and retirement detail.
+ * Only successful executions deliver tensor outputs.
  *
  * It releases nothing; `release_run_bindings_impl` ends the bindings it reads.
  *
  * @param runtime       Pointer to Runtime
  * @param execution_rc  Device-runner drain status after successful enqueue,
  *                      or enqueue status on failure
- * @param launched      Nonzero when this run reached a stream, and its
- *                      device-side status is therefore readable
- * @return 0 on success, -1 on failure
+ * @param launched      Nonzero when this run reached a stream
+ * @return Output delivery status. The platform retains the execution error.
  */
 extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched) {
     if (runtime == nullptr && execution_rc == 0) {
@@ -1662,15 +1639,7 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
 
     LOG_INFO("=== Copying Results Back to Host ===");
 
-    bool skip_tensor_copy_back = execution_rc != 0;
-    int32_t runtime_status = 0;
-    SharedMemoryHeader host_header;
-    memset(&host_header, 0, sizeof(host_header));
-
-    // A common observer's status has no shared-header scheduler provenance.
-    // Only the legacy fallback reads the shared header of a launched run.
     if (execution_rc != 0 && launched != 0) {
-        runtime_status = read_runtime_status(runtime, api, &host_header);
         size_t bytes = 0;
         const void *payload = api->run_result(&bytes);
         if (payload != nullptr && bytes == sizeof(int32_t)) {
@@ -1678,17 +1647,13 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
             memcpy(&retirement_rc, payload, sizeof(retirement_rc));
             LOG_ERROR("AICore retirement failed: retirement_rc=%d", retirement_rc);
         }
-    }
-    if (runtime_status != 0) {
-        if (api->observed_run_status().has_value()) {
+        // The shared scheduler header may already belong to a successor.
+        if (const int32_t runtime_status = api->observed_run_status().value_or(0); runtime_status != 0) {
             LOG_ERROR("Observed runtime status: %d (shared scheduler header not read)", runtime_status);
-        } else {
-            int32_t sched_error_code = host_header.sched_error_code.load(std::memory_order_relaxed);
-            LOG_RUNTIME_FAILURE(SIMPLER_ERROR_NONE, sched_error_code, runtime_status);
         }
     }
 
-    if (skip_tensor_copy_back) {
+    if (execution_rc != 0) {
         LOG_WARN("Skipping tensor copy-back because execution failed");
     } else {
         rc = copy_back_host_outputs(*runtime, *api);

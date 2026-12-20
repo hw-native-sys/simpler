@@ -409,7 +409,8 @@ private:
             std::function<void(const struct HostApi &)> on_execution_complete;
         };
         RunImagePublication pending_publication_;
-        std::shared_ptr<const RunImagePublication> prepared_publication_;
+        std::vector<std::shared_ptr<const void>> prepared_resources_;
+        std::function<void(const struct HostApi &)> completion_feedback_;
         const CoreInputCacheProof *callable_input_cache_proofs_{nullptr};
     };
     HostOnlyState host_;
@@ -429,7 +430,7 @@ public:
         void *device_target, const void *source, uint64_t bytes, uint64_t fanin_elems, uint64_t tensor_elems,
         uint64_t scalar_elems
     ) {
-        host_.prepared_publication_.reset();
+        clear_prepared_publication();
         auto &pending = host_.pending_publication_;
         pending.device_target = device_target;
         pending.source = source;
@@ -464,19 +465,18 @@ public:
     auto take_pending_publication() { return std::exchange(host_.pending_publication_, {}); }
     void clear_pending_publication() { host_.pending_publication_ = {}; }
 
-    // Large image bytes remain in their leased backing. Prerequisite values
-    // already belong to staged launch metadata; retain no duplicate sources.
-    void retain_prepared_publication(RunImagePublication publication) {
-        publication.prerequisites.clear();
-        std::vector<HbgImageReference>().swap(publication.image_references);
-        host_.prepared_publication_ = std::make_shared<const RunImagePublication>(std::move(publication));
+    // Staged launch metadata owns the image. Only resource leases and completion
+    // feedback survive publication in the host runtime.
+    void retain_prepared_publication(RunImagePublication &&publication) noexcept {
+        host_.prepared_resources_ = std::move(publication.resources);
+        host_.completion_feedback_ = std::move(publication.on_execution_complete);
     }
-    std::shared_ptr<const RunImagePublication> prepared_publication() const { return host_.prepared_publication_; }
-    std::vector<std::shared_ptr<const void>> prepared_shared_resources() const {
-        if (!host_.prepared_publication_) return {};
-        return host_.prepared_publication_->resources;
+    const auto &prepared_shared_resources() const { return host_.prepared_resources_; }
+    const auto &completion_feedback() const { return host_.completion_feedback_; }
+    void clear_prepared_publication() {
+        host_.completion_feedback_ = nullptr;
+        host_.prepared_resources_.clear();
     }
-    void clear_prepared_publication() { host_.prepared_publication_.reset(); }
 
     /**
      * Constructor - zero-initialize all arrays

@@ -21,7 +21,8 @@ Host 发布完整 fanin 视图；设备不会为每条边维护 remaining 或挂
 计数器只沿真实 DAG 祖先链共享，每任务的阈值固定且一轮内始终有效，不给独立任务增加依赖。
 显式同步 lane 只贡献 P；可能异步 lane 还需 Q，本次没有登记条件时也必须结清其 Q。
 普通空组可在返回时连续发送 P、Q 两条单位 INC。MIX 的每个活动成员成功返回时发送自己的 P；
-可能异步的 MIX 成员在空组封口时发送 Q，非空组由最终 CHECK owner 发送 Q。每轮 READY 前清零链计数，资源由 retained publication 保留。
+可能异步的 MIX 成员在空组封口时发送 Q，非空组由最终 CHECK owner 发送 Q。
+每轮 READY 前清零链计数。运行时持有本轮计数器资源的引用，录图后执行图也持有这些引用，直到图释放。
 
 每个 expanded node 仍保留 `SchedulerTaskControl::completion_state`。它在 GM 路径裁定逻辑完成，
 在计数器路径保存归档结果：

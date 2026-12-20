@@ -1260,6 +1260,7 @@ namespace {
 class HbgImageCaptureRunner : public Runner {
 public:
     std::shared_ptr<const void> shared_resource;
+    HostMetadataRegion staged_image{};
     size_t heap_leases() const { return heap_pool_->live_leases(); }
     size_t heap_allocations() const { return heap_pool_->current_base() != nullptr ? 1u : 0u; }
     void trim_heap() { (void)reclaim_workspace_obsolete(); }
@@ -1278,12 +1279,16 @@ public:
         std::unique_ptr<PreparedExecution> *out
     ) override {
         int rc = Runner::prepare_execution(runtime, config, slot, identity, out);
-        if (rc == 0 && shared_resource) {
-            auto publication = *runtime.prepared_publication();
+        if (rc != 0) return rc;
+        staged_image = slot_persistent_args(slot).staged_launch_metadata.execution_image();
+        if (shared_resource) {
+            Runtime::RunImagePublication publication{};
+            publication.resources = runtime.prepared_shared_resources();
+            publication.on_execution_complete = runtime.completion_feedback();
             publication.resources.push_back(std::move(shared_resource));
             runtime.retain_prepared_publication(std::move(publication));
         }
-        if (rc == 0) rc = ensure_device_run_result_region(identity, (*out)->kernel_args, (*out)->dfx);
+        rc = ensure_device_run_result_region(identity, (*out)->kernel_args, (*out)->dfx);
         return rc == 0 ? init_runtime_args_with_metadata(runtime, (*out)->kernel_args, slot_persistent_args(slot)) : rc;
     }
     LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override {
@@ -1376,8 +1381,8 @@ TEST_F(NativeAdmissionTest, BackgroundCalendarFeedbackDoesNotRetainUrmaDomainLea
             released = true;
         }
     });
-    ASSERT_NE(carrier.runtime->prepared_publication(), nullptr);
-    auto publication = *carrier.runtime->prepared_publication();
+    Runtime::RunImagePublication publication{};
+    publication.resources = carrier.runtime->prepared_shared_resources();
     publication.on_execution_complete = [&entered, gate](const HostApi &) {
         entered.set_value();
         gate.wait();
@@ -1442,11 +1447,9 @@ TEST_F(NativeAdmissionTest, RetainedRunSharesDeviceWorkspaceAcrossSlots) {
     capture_args(captured);
     ASSERT_EQ(captured.prepare(), 0);
     EXPECT_EQ(prepared_heap_base(captured), heap0);
-    const auto publication = [](const Attempt &run) {
-        return static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage)->runtime->prepared_publication();
-    };
-    auto first = publication(captured);
-    ASSERT_NE(first, nullptr);
+    const auto first = runner.staged_image;
+    ASSERT_NE(first.device_target, nullptr);
+    ASSERT_NE(first.host_source, nullptr);
 
     auto cleanup = RAIIScopeGuard([&] {
         control().recording_active = false;
@@ -1463,10 +1466,10 @@ TEST_F(NativeAdmissionTest, RetainedRunSharesDeviceWorkspaceAcrossSlots) {
     EXPECT_EQ(prepared_heap_base(reuse), heap0);
     EXPECT_EQ(runner.arena_region_backing(0, 2), image0);
     EXPECT_EQ(prepared_heap_base(captured), heap0);
-    auto second = publication(reuse);
-    ASSERT_NE(second, nullptr);
-    EXPECT_EQ(first->device_target, second->device_target);
-    EXPECT_NE(first->source, second->source);
+    const auto second = runner.staged_image;
+    ASSERT_NE(second.host_source, nullptr);
+    EXPECT_EQ(first.device_target, second.device_target);
+    EXPECT_NE(first.host_source, second.host_source);
     ASSERT_EQ(simpler_finalize_run(&runner, reuse.storage), 0);
     ASSERT_EQ(simpler_finalize_run(&runner, captured.storage), 0);
 }
@@ -1615,18 +1618,18 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageRestoresThePreparedBytesThroughRepea
     });
     ASSERT_EQ(attempt.prepare(), 0);
     auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
-    auto publication = state->runtime->prepared_publication();
-    ASSERT_NE(publication, nullptr);
-    ASSERT_GT(publication->bytes, 0u);
+    const auto staged = runner.staged_image;
+    ASSERT_NE(staged.host_source, nullptr);
+    ASSERT_GT(staged.bytes, 0u);
+    void *const working_arena = staged.device_target;
+    ASSERT_NE(working_arena, nullptr);
     const auto synchronous_images = std::count_if(control().uploads.begin(), control().uploads.end(), [&](auto &copy) {
-        return copy.first == publication->device_target;
+        return copy.first == working_arena;
     });
     EXPECT_EQ(synchronous_images, 0) << "the image must be staged without a synchronous device copy";
-    const auto *source = static_cast<const uint8_t *>(publication->source);
-    const std::vector<uint8_t> expected(source, source + publication->bytes);
+    const auto *source = static_cast<const uint8_t *>(staged.host_source);
+    const std::vector<uint8_t> expected(source, source + staged.bytes);
     // The packet and any device copies must outlive this preparation.
-    void *const working_arena = publication->device_target;
-    publication.reset();
     int caller;
 
     control().recording_active = true;
@@ -1686,15 +1689,12 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageRestoresThePreparedBytesThroughRepea
     successor.args.tensor(0).address_space = AddressSpace::DEVICE;
     successor.args.tensor(0).transfer = TensorTransfer::NONE;
     ASSERT_EQ(successor.prepare(), 0);
-    const auto *next_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(successor.storage);
-    auto next_publication = next_state->runtime->prepared_publication();
-    ASSERT_NE(next_publication, nullptr);
+    ASSERT_NE(runner.staged_image.host_source, nullptr);
     if (image.reference_count != 0) {
-        EXPECT_NE(next_publication->source, source);
+        EXPECT_NE(runner.staged_image.host_source, source);
         EXPECT_EQ(std::memcmp(source, expected.data(), expected.size()), 0);
     }
     ASSERT_EQ(simpler_finalize_run(&runner, successor.storage), 0);
-    next_publication.reset();
     // The transport stub records raw bytes in a vector. Replay from an aligned RTS allocation.
     struct alignas(64) CacheLine {
         unsigned char data[64];
@@ -1807,7 +1807,7 @@ TEST_F(NativeAdmissionTest, TwoColdCallerNodesRetainOneSchedulerAddress) {
         ASSERT_NE(rt.dev.scheduler_bootstrap.worker_context_base, 0u);
         if (node == &first) scheduler_address = rt.dev.scheduler_bootstrap.worker_context_base;
         EXPECT_EQ(rt.dev.scheduler_bootstrap.worker_context_base, scheduler_address);
-        EXPECT_FALSE(rt.prepared_publication()->on_execution_complete);
+        EXPECT_FALSE(rt.completion_feedback());
         ASSERT_EQ(simpler_submit_run_on_stream(&runner, node->storage, &stream), 0);
     }
     EXPECT_EQ(simpler_finalize_run(&runner, second.storage), 0);
@@ -1894,9 +1894,8 @@ TEST_F(NativeAdmissionTest, RetainedRunSharesWritableDeviceStorageWithSameSlotSu
     });
     ASSERT_EQ(capture.prepare(), 0);
     auto *capture_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(capture.storage);
-    const auto capture_publication = capture_state->runtime->prepared_publication();
-    ASSERT_NE(capture_publication, nullptr);
-    const void *const capture_target = capture_publication->device_target;
+    void *const capture_target = runner.staged_image.device_target;
+    ASSERT_NE(capture_target, nullptr);
     const uint64_t capture_state_base = capture_state->runtime->dev.scheduler_bootstrap.worker_context_base;
     int caller;
 
@@ -1909,15 +1908,13 @@ TEST_F(NativeAdmissionTest, RetainedRunSharesWritableDeviceStorageWithSameSlotSu
 
     // Preparing the successor must leave the previous device contents intact.
     unsigned char sentinel = 0xa5;
-    std::memcpy(capture_publication->device_target, &sentinel, sizeof(sentinel));
+    std::memcpy(capture_target, &sentinel, sizeof(sentinel));
     Attempt successor(runner, 0, 7005);
     successor.args.tensor(0).address_space = AddressSpace::DEVICE;
     successor.args.tensor(0).transfer = TensorTransfer::NONE;
     ASSERT_EQ(successor.prepare(), 0);
     auto *successor_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(successor.storage);
-    const auto successor_publication = successor_state->runtime->prepared_publication();
-    ASSERT_NE(successor_publication, nullptr);
-    EXPECT_EQ(successor_publication->device_target, capture_target);
+    EXPECT_EQ(runner.staged_image.device_target, capture_target);
     EXPECT_EQ(*static_cast<const unsigned char *>(capture_target), sentinel);
     if (std::strcmp(get_platform(), "a5sim") == 0)
         EXPECT_EQ(successor_state->runtime->dev.scheduler_bootstrap.worker_context_base, capture_state_base);
@@ -2012,8 +2009,8 @@ TEST_F(NativeAdmissionTest, FailedCapturedHbgRtsSubmissionPreservesBackingThroug
     attempt.args.tensor(0).transfer = TensorTransfer::NONE;
     ASSERT_EQ(attempt.prepare(), 0);
     auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
-    const auto publication = state->runtime->prepared_publication();
-    ASSERT_NE(publication, nullptr);
+    const void *const target = runner.staged_image.device_target;
+    ASSERT_NE(target, nullptr);
     const std::weak_ptr<const PreparedRunResources> backing = state->prepared_execution->prepared_use->resources();
     int caller;
 
@@ -2030,7 +2027,7 @@ TEST_F(NativeAdmissionTest, FailedCapturedHbgRtsSubmissionPreservesBackingThroug
     EXPECT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), -4288);
     ASSERT_EQ(control().aicpu_argument_copies.size(), 1u);
     EXPECT_FALSE(std::any_of(control().deferred_copies.begin(), control().deferred_copies.end(), [&](auto &copy) {
-        return copy.destination == publication->device_target;
+        return copy.destination == target;
     }));
     control().recording_active = false;
     EXPECT_FALSE(backing.expired());
