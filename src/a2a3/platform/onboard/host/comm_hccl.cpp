@@ -1843,15 +1843,8 @@ extern "C" int comm_alloc_domain_windows(
     return -1;
 }
 
-extern "C" int comm_query_domain_allocation(
-    CommHandle h, uint64_t allocation_id, CommAllocationSpan *spans, size_t capacity, size_t *count_out
-) try {
-    if (count_out == nullptr) return -1;
-    *count_out = 0;
-    if (h == nullptr || host_cleanup_failed(h)) return -1;
-    const auto found = h->domain_allocations.find(allocation_id);
-    if (found == h->domain_allocations.end() || !found->second) return -1;
-    const auto &owner = *found->second;
+static int
+query_domain_views(const DomainAllocation &owner, CommAllocationSpan *spans, size_t capacity, size_t *count_out) {
     if (owner.device_ctx == nullptr || !owner.initialized || owner.release_failed) return -1;
     std::vector<CommAllocationSpan> views;
     views.reserve(owner.peer_windows.size() + owner.host_windows.size() + 2);
@@ -1872,6 +1865,17 @@ extern "C" int comm_query_domain_allocation(
         }
     }
     return simpler::comm::publish_domain_allocation_views(views, spans, capacity, count_out);
+}
+
+extern "C" int comm_query_domain_allocation(
+    CommHandle h, uint64_t allocation_id, CommAllocationSpan *spans, size_t capacity, size_t *count_out
+) try {
+    if (count_out == nullptr) return -1;
+    *count_out = 0;
+    if (h == nullptr || host_cleanup_failed(h)) return -1;
+    const auto found = h->domain_allocations.find(allocation_id);
+    if (found == h->domain_allocations.end() || !found->second) return -1;
+    return query_domain_views(*found->second, spans, capacity, count_out);
 } catch (...) {
     if (count_out != nullptr) *count_out = 0;
     return -1;
@@ -2396,6 +2400,7 @@ extern "C" int comm_global_domain_import(
     if (status != ACL_SUCCESS) {
         return -1;
     }
+    allocation->initialized = true;
     *device_ctx_out = reinterpret_cast<uint64_t>(device_ctx);
     return 0;
 } catch (const std::exception &e) {
@@ -2406,12 +2411,27 @@ extern "C" int comm_global_domain_import(
     return -1;
 }
 
+extern "C" int comm_query_global_domain_allocation(
+    uint64_t domain_id, CommAllocationSpan *spans, size_t capacity, size_t *count_out
+) try {
+    if (count_out == nullptr) return -1;
+    *count_out = 0;
+    std::lock_guard<std::mutex> lock(global_domain_allocations_mutex);
+    const auto found = global_domain_allocations.find(domain_id);
+    if (found == global_domain_allocations.end() || !found->second) return -1;
+    return query_domain_views(*found->second, spans, capacity, count_out);
+} catch (...) {
+    if (count_out != nullptr) *count_out = 0;
+    return -1;
+}
+
 extern "C" int comm_global_domain_unmap(uint64_t domain_id) try {
     std::lock_guard<std::mutex> lock(global_domain_allocations_mutex);
     const auto found = global_domain_allocations.find(domain_id);
     if (found == global_domain_allocations.end()) return 0;
     auto &allocation = found->second;
     if (allocation->release_failed) return -1;
+    allocation->initialized = false;
     int rc = 0;
     if (allocation->device_ctx != nullptr) {
         if (aclrtFree(allocation->device_ctx) != ACL_SUCCESS) rc = -1;

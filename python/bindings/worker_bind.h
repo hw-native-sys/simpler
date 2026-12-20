@@ -26,6 +26,8 @@
 #pragma once
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/array.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
@@ -594,7 +596,8 @@ inline void bind_worker(nb::module_ &m) {
         .def("_set_comm_execution_fence", &Orchestrator::set_comm_execution_fence)
         .def(
             "_seal_run_resources", &Orchestrator::seal_run_resources, nb::arg("run_id"),
-            nb::arg("domain_allocation_ids"), nb::arg("complete") = false, nb::arg("runtime_resources_retained") = false
+            nb::arg("domain_allocation_ids"), nb::arg("complete") = false,
+            nb::arg("runtime_resources_retained") = false, nb::arg("retained_mpi_domain") = nb::none()
         )
         .def("_run_activation_authorized", &Orchestrator::run_activation_authorized)
         .def(

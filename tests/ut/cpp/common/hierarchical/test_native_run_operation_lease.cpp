@@ -1174,7 +1174,7 @@ TEST(NativeRunOperationLeaseTest, PoisonedLaneRefusesDeviceTeardownWithLiveCommu
         const uint64_t comm = reinterpret_cast<uint64_t>(&comm_placeholder);
         ASSERT_NE(worker.create_comm_session(&comm_placeholder, nullptr, true), nullptr);
         worker.base_comm_handle_ = comm;
-        worker.global_domain_ids_.insert(7);
+        worker.global_domains_.try_emplace(7);
         const auto module = worker.runtime_module_;
         worker.run_lane_ = std::make_unique<ChipRunLane>(worker);
         ChipStorageTaskArgs args{};
@@ -1204,7 +1204,7 @@ TEST(NativeRunOperationLeaseTest, PoisonedLaneRefusesDeviceTeardownWithLiveCommu
             EXPECT_EQ(g_device_finalize_calls, 1);
             EXPECT_TRUE(module->unload_allowed_);
             EXPECT_TRUE(worker.comm_sessions_.empty());
-            EXPECT_TRUE(worker.global_domain_ids_.empty());
+            EXPECT_TRUE(worker.global_domains_.empty());
             continue;
         }
         const auto expect_refused = [&] {
@@ -1216,7 +1216,7 @@ TEST(NativeRunOperationLeaseTest, PoisonedLaneRefusesDeviceTeardownWithLiveCommu
             EXPECT_EQ(g_comm_free_calls, 0);
             ASSERT_EQ(worker.comm_sessions_.size(), 1u);
             EXPECT_EQ(worker.comm_sessions_[0].handle, &comm_placeholder);
-            EXPECT_EQ(worker.global_domain_ids_.count(7), 1u);
+            EXPECT_EQ(worker.global_domains_.count(7), 1u);
         };
         expect_refused();
         EXPECT_THROW(worker.finalize(), std::runtime_error);

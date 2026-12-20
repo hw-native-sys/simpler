@@ -61,6 +61,11 @@ without a known error, and native preparation on every successor chip.
 Member order can differ across runs. In each run, `workers[i]` receives
 `args_list[i]`.
 
+A standalone A3 Direct MPI L3 using `host_build_graph` applies the same
+acceptance and preparation checks to adjacent runs with one single per
+participating chip. Each target must bind the same retained Device domain
+within its request. This route does not grant early launch to groups.
+
 ## Invariants
 
 - PENDING tasks live in task-slot state, not in a ready queue; a task is routed

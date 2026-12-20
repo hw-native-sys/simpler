@@ -9,9 +9,12 @@
 
 """Explicit communication access contracts at the orchestration boundary."""
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 from simpler.buffer import AddressSpace
-from simpler.comm_domain import DomainConfig
+from simpler.comm_domain import CommDomainRef, DomainConfig
 from simpler.orchestrator import Orchestrator, _callback_run
 from simpler.task_interface import CommDomainHandle
 from simpler.worker import Worker, _RunResources
@@ -161,3 +164,47 @@ def test_ordered_activation_requires_retained_resources_without_a_declaration(pl
         "complete": False,
         "runtime_resources_retained": expected,
     }
+
+
+@pytest.mark.parametrize(
+    "case", ["device", "cleanup", "stale", "released", "workspace", "host", "nested", "mixed", "outside-request", "tm"]
+)
+def test_direct_mpi_ordered_activation_requires_one_retained_device_request(case):
+    runtime = "tensormap_and_ringbuffer" if case == "tm" else "host_build_graph"
+    worker = Worker(level=3, platform="a2a3", runtime=runtime, num_sub_workers=0)
+    topology = SimpleNamespace(controller_level=4 if case == "nested" else 3)
+    worker._mpi_direct_session = SimpleNamespace(topology=topology)
+    worker._mpi_direct_worker_ids = [0, 1]
+    native = Mock()
+    worker._orch = Orchestrator(native, worker)
+    resources = _RunResources()
+    resources.requires_ordered_cleanup = case == "cleanup"
+    source = AddressSpace.HOST if case == "host" else AddressSpace.DEVICE
+    domain = CommDomainHandle(
+        name="tp",
+        workers=(0, 1),
+        domain_id=71,
+        generation=2,
+        ref=CommDomainRef(worker._owner_instance_id, 71, 2),
+        retain_after_run=True,
+        _release_fn=lambda _h: None,
+        memory_source=source,
+    )
+    domain._config = DomainConfig.capture(
+        (0, 1), 64, (), True, (), memory_source=source, workspace_engines=("rdma",) if case == "workspace" else ()
+    )
+    worker._live_global_domains[domain.name] = domain
+    resources.live_global_domains[domain.name] = domain
+    if case != "outside-request":
+        resources.request_domains.add(domain)
+    worker._retain_backing(resources, (worker._owner_instance_id, 71, 1 if case == "stale" else 2), domain)
+    if case == "released":
+        domain._released = True
+    if case == "mixed":
+        worker._retain_backing(resources, 3, CommDomainHandle(name="local", allocation_id=3, _release_fn=None))
+
+    worker._seal_comm_resources(7, resources)
+
+    eligible = case == "device"
+    identity = (tuple(worker._owner_instance_id), 71, 2) if eligible else None
+    native._seal_run_resources.assert_called_once_with(7, [], False, eligible, identity)

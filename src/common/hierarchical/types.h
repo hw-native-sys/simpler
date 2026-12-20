@@ -41,6 +41,7 @@
 #include <optional>
 #include <queue>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -159,6 +160,9 @@ struct RunState {
     std::vector<uint64_t> domain_resources;
     // Nonempty only for retained runs with one eligible callable per participating chip.
     std::vector<int32_t> ordered_chips;
+    // Direct MPI binds the same creator, domain and generation on each participating chip.
+    using DomainIdentity = std::tuple<std::array<uint8_t, 8>, uint64_t, uint64_t>;
+    std::optional<DomainIdentity> ordered_mpi_domain;
     bool has_next_level_group{false};
     bool activation_held{false};
     bool enqueue_before_success{false};

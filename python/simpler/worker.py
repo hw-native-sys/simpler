@@ -12721,11 +12721,53 @@ class Worker:
             resources.declared_comm_domains = {}
         resources.declared_comm_domains.update((handle.allocation_id, handle) for handle in handles)
 
+    def _ordered_mpi_domain(self, resources: _RunResources) -> CommDomainRef | None:
+        session = self._mpi_direct_session
+        if (
+            self.level != 3
+            or self._config.get("platform") != "a2a3"
+            or self._config.get("runtime") != "host_build_graph"
+            or session is None
+            or session.topology.controller_level != 3
+            or resources.requires_ordered_cleanup
+            or resources.live_domains
+            or resources.ccu_domains
+            or len(resources.live_global_domains) != 1
+            or len(resources.retained_domain_uses) != 1
+        ):
+            return None
+        domain = next(iter(resources.live_global_domains.values()))
+        # Idle windows may also be pinned for L2 teardown. Only an active request
+        # for this Worker's owned Device window supplies an execution lifetime.
+        if (
+            domain not in resources.request_domains
+            or self._live_global_domains.get(domain.name) is not domain
+            or domain.borrowed
+            or domain.released
+            or domain.freed
+            or not domain.retain_after_run
+            or domain._config is None
+            or domain._config.memory_source != AddressSpace.DEVICE
+            or domain._config.workspace_engines
+            or domain._ref != CommDomainRef(self._owner_instance_id, domain.domain_id, domain.generation)
+            or resources.retained_domain_uses.get(self._domain_provenance_key(domain)) is not domain
+        ):
+            return None
+        return domain._ref
+
     def _seal_comm_resources(self, run_id: int, resources: _RunResources) -> None:
         orch = self._orch
         assert orch is not None
+        if resources.live_global_domains:
+            # A retained MPI domain permits matching FIFO launches only. Keep
+            # disjoint-resource overlap and speculative success holds disabled.
+            domain = self._ordered_mpi_domain(resources)
+            orch._seal_run_resources(
+                run_id, [], False, runtime_resources_retained=domain is not None, retained_mpi_domain=domain
+            )
+            return
         declared = resources.declared_comm_domains
-        local_only = not (resources.requires_ordered_cleanup or resources.live_global_domains or resources.ccu_domains)
+        local_only = not (resources.requires_ordered_cleanup or resources.ccu_domains)
         complete = (
             local_only
             and declared is not None
