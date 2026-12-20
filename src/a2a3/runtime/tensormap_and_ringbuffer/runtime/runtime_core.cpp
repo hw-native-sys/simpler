@@ -79,19 +79,6 @@ static bool is_fatal_impl(RuntimeContext *rt) {
     return orch.fatal;
 }
 
-void rt_report_fatal(RuntimeContext *rt, int32_t error_code, const char *func, const char *fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    if (fmt == nullptr || fmt[0] == '\0') {
-        rt->orchestrator.report_fatal(error_code, func, nullptr);
-    } else {
-        char message[1024];
-        vsnprintf(message, sizeof(message), fmt, args);
-        rt->orchestrator.report_fatal(error_code, func, "%s", message);
-    }
-    va_end(args);
-}
-
 // Wait for all producers of this tensor to be safe for data access.
 // Checks owner metadata (lifecycle anchor) and OverlapMap (modifier writers),
 // then every task the caller declared in `deps`.

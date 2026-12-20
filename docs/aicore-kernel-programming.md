@@ -70,8 +70,10 @@ if (index < 0 || index >= vocab_size) {
 }
 ```
 
-The codes are `INVALID_OUTPUT` (105), `INDEX_OUT_OF_RANGE` (106), and
-`NON_FINITE_VALUE` (107). Call the API through the current
+A2/A3 TMR reports `INVALID_OUTPUT`, `INDEX_OUT_OF_RANGE` and
+`NON_FINITE_VALUE` as 200301, 200302 and 200303 respectively. A5 HBG and
+previously compiled A2/A3 kernels report 105, 106 and 107 respectively.
+Call the API through the current
 `get_kernel_error_ctx(args)` result, then return from `kernel_entry` immediately.
 A false result means an error was already present or the context or code
 was invalid. Stop using the invalid data in either case. The optional
@@ -134,13 +136,14 @@ A timeout or invalid request leaves drain incomplete and preserves the primary
 failure. This is error-path bookkeeping, not a new Host recovery protocol:
 existing failed-run isolation remains in force, and no worker reuse is enabled.
 The retirement diagnostic distinguishes core failure from async drain failure.
-SDMA tracking errors 101/102 also enter this cleanup path. Valid registered
-records are drained even when their slab carries either error. Invalid records
-and pending requests remain owned. Because a submission or registration failure
-can omit a request identity, draining the known records alone does not certify
-complete retirement: cleanup reports registration failure 103 and `complete=0`.
+SDMA tracking errors `200501` and `200502` (legacy `101` and `102`) also enter
+this cleanup path. Valid registered records are drained even when their slab
+carries either error. Invalid records and pending requests remain owned.
+A submission or registration failure can omit a request identity. Draining the
+known records alone cannot prove complete retirement in that case. Cleanup
+reports `async_error=200503` and `complete=0` and preserves the primary code.
 Cleanup checks both orchestration and scheduler error channels, even when an
-earlier orchestration error outranks scheduler error 101/102. The selected
+earlier orchestration error outranks a scheduler tracking error. The selected
 primary error remains unchanged, including the final nonzero AICPU return and
 caller-stream or captured-model failure; no Host-only success path is used.
 On hardware, RTS can report 507018 and block safe result copy-back even
@@ -165,7 +168,7 @@ The parent checks each mailbox entry's identity before publishing the request.
 The native wait sets the cancellation flag in the active invocation's private
 result storage. AICPU polls it even while scheduling makes progress. After a
 cancellation attempt the runner discards the storage at last use.
-The peer reports runtime error 108 (`SIMPLER_ERROR_PEER_RUN_FAILED`) unless
+The peer reports `SIMPLER_ERROR_PEER_RUN_FAILED` (`400101` on A2/A3 TMR) unless
 an earlier local error already owns the primary result. This is a runtime
 status, not an additional value accepted by `report_kernel_error`.
 

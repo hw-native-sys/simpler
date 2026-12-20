@@ -125,7 +125,7 @@ class _InvalidDepMixin:
         pass
 
     def test_run(self, st_platform, st_worker, request):
-        with pytest.raises(RuntimeError, match=r"INVALID_ARGS|code -5"):
+        with pytest.raises(RuntimeError, match=r"INVALID_ARGS|code -100801"):
             super().test_run(st_platform, st_worker, request)
 
 

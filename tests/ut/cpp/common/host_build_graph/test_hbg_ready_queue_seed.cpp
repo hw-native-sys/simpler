@@ -219,14 +219,14 @@ TEST(HbgReadyQueueSizing, RejectsMergedPopulationPastReservationLimit) {
     EXPECT_FALSE(first.derive_capacities(&capacities));
 }
 
-TEST(HbgReadyQueueSizing, BindRejectionReturnsReadyQueueOverflow) {
+TEST(HbgReadyQueueSizing, BindRejectionReturnsReadyQueueBudgetError) {
     ReadyQueuePopulations populations{};
     populations.add_task(LaneMask::aic(), TaskAttrs{}, TaskKind::KERNEL, READY_QUEUE_CAPACITY_LIMIT + 1);
     ReadyQueueCapacities capacities{};
 
     const int32_t status = derive_ready_queue_capacities(populations, &capacities);
 
-    EXPECT_EQ(status, -SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
+    EXPECT_EQ(status, -SIMPLER_ERROR_READY_QUEUE_BUDGET);
 }
 
 TEST(HbgReadyQueueSizing, InitializesEveryLogicalQueueCapacityFromLayout) {

@@ -81,7 +81,7 @@ def test_rejected_collective_requires_owned_fault_and_strong_error(
     )
     fault = (
         "[mono_ns=123][T0x1][ERROR] copy_back_run_outputs_impl: [runtime_maker.cpp:1111] "
-        "simpler runtime failed: orch_error_code=5 sched_error_code=0 runtime_status=-5\n"
+        "simpler runtime failed: orch_error_code=100801 sched_error_code=0 runtime_status=-100801\n"
     )
     logs = {}
     for device, pid in [(3, 111), (5, 222)]:
@@ -92,7 +92,7 @@ def test_rejected_collective_requires_owned_fault_and_strong_error(
             if damage in ("sdk-alone", "stale"):
                 body = "SDK error 507018\n"
             elif damage == "wrong-orch":
-                body = body.replace("orch_error_code=5", "orch_error_code=6")
+                body = body.replace("orch_error_code=100801", "orch_error_code=6")
             elif damage == "wrong-scheduler":
                 body = body.replace("sched_error_code=0", "sched_error_code=100")
             elif damage == "foreign-pid":
@@ -114,7 +114,7 @@ def test_rejected_collective_requires_owned_fault_and_strong_error(
 
 
 def test_rejected_collective_keeps_sim_invalid_args_contract(rejected_collective_scene):
-    rejected_collective_scene._assert_rejected_domain_error("run failed with code -5", "a2a3sim", {})
+    rejected_collective_scene._assert_rejected_domain_error("run failed with code -100801", "a2a3sim", {})
     with pytest.raises(AssertionError):
         rejected_collective_scene._assert_rejected_domain_error("run failed with code 507018", "a2a3sim", {})
 

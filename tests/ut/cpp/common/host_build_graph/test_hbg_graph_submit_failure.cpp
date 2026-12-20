@@ -28,6 +28,7 @@
 #include "graph_submit.h"
 #include "host/raii_scope_guard.h"
 #include "host_build_graph/host/orchestrator.h"
+#include "host_build_graph/runtime_core.h"
 #include "host_build_graph/shared_memory.h"
 #include "task_interface/assert_compat.h"
 #include "utils/device_arena.h"
@@ -195,6 +196,23 @@ TEST_F(HbgGraphSubmitFailureTest, DeferredReplayReportsHeapCapacityWhenOnlyFirst
     EXPECT_EQ(orch.task_allocator.heap_top(), one_invocation);
     auto &tasks = sm_handle->header->tasks;
     EXPECT_EQ(tasks.storage_at(first.task_id.local_id()).task.packed_buffer_base, gm_heap.data());
+}
+
+TEST_F(HbgGraphSubmitFailureTest, OnlyTheFirstFatalReporterDeterminesTheSource) {
+    OrchContext ctx{};
+    ctx.orchestrator = &orch;
+    const int32_t code = SIMPLER_ERROR_KERNEL_INVALID_OUTPUT;
+    rt_report_fatal(&ctx, code, __func__, "application check");
+    orch.report_fatal(code, __func__, "later internal failure");
+    EXPECT_EQ(orch.fatal_code.load(), code);
+    EXPECT_TRUE(orch.application_fatal);
+
+    ASSERT_TRUE(orch.init(sm_handle->sm_base, gm_heap.data(), HEAP_BYTES, CHIP_DEFAULT_GRAPH_TASKS));
+    EXPECT_FALSE(orch.application_fatal);
+    orch.report_fatal(code, __func__, "internal failure");
+    rt_report_fatal(&ctx, code, __func__, nullptr);
+    EXPECT_EQ(orch.fatal_code.load(), code);
+    EXPECT_FALSE(orch.application_fatal);
 }
 
 TEST_F(HbgGraphSubmitFailureTest, InFlightGraphInvocationsReserveHeapOnlyAtCommit) {

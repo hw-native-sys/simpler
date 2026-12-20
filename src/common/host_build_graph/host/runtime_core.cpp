@@ -99,14 +99,16 @@ static bool is_fatal_impl(OrchContext *ctx) { return ctx->orchestrator->is_fatal
 void rt_report_fatal(OrchContext *ctx, int32_t error_code, const char *func, const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
+    bool owned;
     if (fmt == nullptr || fmt[0] == '\0') {
-        ctx->orchestrator->report_fatal(error_code, func, nullptr);
+        owned = ctx->orchestrator->report_fatal_owned(error_code, func, nullptr);
     } else {
         char message[1024];
         vsnprintf(message, sizeof(message), fmt, args);
-        ctx->orchestrator->report_fatal(error_code, func, "%s", message);
+        owned = ctx->orchestrator->report_fatal_owned(error_code, func, "%s", message);
     }
     va_end(args);
+    if (owned) ctx->orchestrator->application_fatal = is_application_fatal_code(error_code);
 }
 
 static bool require_host_tensor(OrchContext *ctx, const simpler::hbg::Tensor &tensor, const char *caller) {

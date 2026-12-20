@@ -105,10 +105,10 @@ def _exercise_aicore_fault(st_platform, st_device_ids, tmp_path, *, fault, run_p
         config.output_prefix = str(tmp_path)
 
         t0 = time.monotonic()
-        # The scheduler can classify a stalled task (-100). If the shared
-        # status is unreadable, finalization reports an ACL stream timeout
-        # (507046), AICPU exception (507018) or runtime error (507000).
-        native_run_error = r"finalize_native_run failed with code (-100|507(046|018|000))\b"
+        # Stream synchronization can return an ACL timeout (507046), AICPU exception
+        # (507018) or runtime error (507000) even when the scheduler published its own timeout.
+        scheduler_timeout = -200201 if st_platform == "a2a3" else -100
+        native_run_error = rf"finalize_native_run failed with code ({scheduler_timeout}|507(046|018|000))\b"
         with pytest.raises(RuntimeError, match=native_run_error):
             worker.run(handle, None, config)
         elapsed = time.monotonic() - t0

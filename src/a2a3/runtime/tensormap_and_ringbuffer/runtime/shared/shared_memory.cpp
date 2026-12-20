@@ -57,6 +57,7 @@ static void init_header_fields(
     header->orch_error_code.store(SIMPLER_ERROR_NONE, std::memory_order_relaxed);
     header->sched_error_bitmap.store(0, std::memory_order_relaxed);
     header->sched_error_code.store(SIMPLER_ERROR_NONE, std::memory_order_relaxed);
+    header->application_error_code.store(SIMPLER_ERROR_NONE, std::memory_order_relaxed);
     header->kernel_failure.code = 0;
     header->sched_error_thread.store(-1, std::memory_order_relaxed);
     header->sched_stall_detail.store(SIMPLER_STALL_DETAIL_NONE, std::memory_order_relaxed);
@@ -176,8 +177,9 @@ static_assert(
 static bool is_error_tail_clean(const SharedMemoryHeader *h) {
     return h->orch_error_code.load(std::memory_order_relaxed) == SIMPLER_ERROR_NONE &&
            h->sched_error_bitmap.load(std::memory_order_relaxed) == 0 &&
-           h->sched_error_code.load(std::memory_order_relaxed) == SIMPLER_ERROR_NONE && h->kernel_failure.code == 0 &&
-           h->sched_error_thread.load(std::memory_order_relaxed) == -1 &&
+           h->sched_error_code.load(std::memory_order_relaxed) == SIMPLER_ERROR_NONE &&
+           h->application_error_code.load(std::memory_order_relaxed) == SIMPLER_ERROR_NONE &&
+           h->kernel_failure.code == 0 && h->sched_error_thread.load(std::memory_order_relaxed) == -1 &&
            h->sched_stall_detail.load(std::memory_order_relaxed) == SIMPLER_STALL_DETAIL_NONE &&
            h->sched_stall_completed.load(std::memory_order_relaxed) == 0 &&
            h->sched_stall_total.load(std::memory_order_relaxed) == 0 &&

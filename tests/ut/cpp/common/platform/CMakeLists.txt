@@ -102,7 +102,7 @@ endif()
 # Kernel-mode phase machine and restricted-vocabulary tables, table-driven with
 # fake ops: init/close balance, poison, sticky CLOSING with retry, and the
 # separate runtime-error vs teardown-error slots.
-platform_single_case(test_kernel_execution_state.cpp
+platform_case(test_kernel_execution_state.cpp PER_ARCH
     SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/shared/host/kernel_execution_state.cpp)
 
 platform_single_case(test_lane_mask.cpp)
@@ -147,7 +147,7 @@ platform_single_case(test_comm_sim_domain_cleanup.cpp)
 # The growth coordinator is production: the onboard host runtime links this
 # same translation unit, so the trim, the retry policy and the holder discovery
 # under test are the ones the device runner calls rather than a copy of them.
-platform_single_case(test_run_resource_trim.cpp
+platform_case(test_run_resource_trim.cpp PER_ARCH
     SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/shared/host/run_resource_growth.cpp)
 
 platform_single_case(test_callable_diagnostics.cpp
@@ -157,7 +157,7 @@ platform_single_case(test_callable_diagnostics.cpp
 # Sim kernel threads publish one sticky completion state. A gated unit test
 # proves submission and completion are separate without relying on kernel
 # duration or host scheduling.
-platform_single_case(test_sim_run_completion.cpp
+platform_case(test_sim_run_completion.cpp PER_ARCH
     INCLUDES ${SIMPLER_COMMON_PLATFORM_DIR}/sim/host)
 
 # RegisterCallableArgs lives in the arch platform headers, and a2a3's
@@ -181,7 +181,7 @@ platform_single_case(test_memory_allocator.cpp
     INCLUDES ${SIMPLER_LOG_DIR})
 
 # ReportedPool lifecycle: host-only, with the sim allocator as its byte source.
-platform_single_case(test_reported_pool.cpp
+platform_case(test_reported_pool.cpp PER_ARCH
     SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/sim/host/memory_allocator.cpp ${HOST_LOG_TEST_SOURCES}
     INCLUDES ${SIMPLER_LOG_DIR})
 
@@ -1081,6 +1081,26 @@ platform_single_case(test_aicore_pmu_lease.cpp
     INCLUDES ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host)
 set_target_properties(test_aicore_pmu_lease PROPERTIES ENABLE_EXPORTS ON)
 
+# The runtime status header selects the error catalogue from the platform include tree.
+platform_cases(
+    test_arena_replacement_transaction.cpp
+    test_auto_admission.cpp
+    test_context_lifecycle.cpp
+    test_execution_mode_latch.cpp
+    test_kernel_entry_validation.cpp
+    test_prepared_run_resources.cpp
+    test_queued_stream_waits.cpp
+    test_run_caller_order.cpp
+    test_run_completion_fence.cpp
+    test_run_drain_result_separation.cpp
+    test_run_outcome_decision.cpp
+    test_run_stream_pair.cpp
+    test_scratch_pool.cpp
+    test_teardown_recorder.cpp
+    test_workspace_manager.cpp
+    test_workspace_staging.cpp
+    PER_ARCH)
+
 # ---------------------------------------------------------------------------
 # Cases reaching neither the arch platform tree nor any runtime's image, so one
 # build is every build. They are named here rather than swept up by a default,
@@ -1097,33 +1117,17 @@ endif()
 
 simpler_ut_cases(platform_single_case
     test_acl_hal_device.cpp
-    test_arena_replacement_transaction.cpp
-    test_auto_admission.cpp
     test_caller_device_buffers.cpp
     test_native_invocation_completion.cpp
     test_device_buffer_owners.cpp
-    test_context_lifecycle.cpp
     test_device_fault_monitor.cpp
     test_device_health_state.cpp
-    test_execution_mode_latch.cpp
     test_file_marker_handshake.cpp
     test_host_api.cpp
-    test_kernel_entry_validation.cpp
-    test_queued_stream_waits.cpp
-    test_prepared_run_resources.cpp
     test_retained_scheduler_storage.cpp
     test_retained_temp_bump.cpp
-    test_run_caller_order.cpp
-    test_run_completion_fence.cpp
-    test_scratch_pool.cpp
-    test_run_drain_result_separation.cpp
-    test_run_outcome_decision.cpp
-    test_run_stream_pair.cpp
     test_teardown_proof.cpp
-    test_teardown_recorder.cpp
-    test_worker_chip_orch_comm.cpp
-    test_workspace_manager.cpp
-    test_workspace_staging.cpp)
+    test_worker_chip_orch_comm.cpp)
 
 # ---------------------------------------------------------------------------
 # Both axes are open in this directory and nothing about a file says which of

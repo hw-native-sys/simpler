@@ -12,8 +12,8 @@ When the reporting path has the orchestration or scheduler code, it can name
 the error and suggest the next action:
 
 ```text
-[ERROR] simpler runtime failed: orch_error_code=1 sched_error_code=0 runtime_status=-1
-[ERROR] error detail: orch_error_code=1 SCOPE_DEADLOCK - tasks submitted in one scope ...
+[ERROR] simpler runtime failed: orch_error_code=100401 sched_error_code=0 runtime_status=-100401
+[ERROR] error detail: orch_error_code=100401 SCOPE_DEADLOCK - tasks submitted in one scope ...
 [ERROR] error hint: raise runtime_env.ring_task_window or split the scope ...
 ```
 
@@ -21,13 +21,13 @@ A2/A3 `host_build_graph` can instead receive a signed status from the native
 run observer. On copy-back, that path logs only the observed status:
 
 ```text
-[ERROR] Observed runtime status: -104 (shared scheduler header not read)
+[ERROR] Observed runtime status: -200101 (shared scheduler header not read)
 ```
 
-A valid terminal record belongs to the run identified by its epoch. Its
+Each invocation owns its result region. AICPU writes the payload and commits `verdict` last. Its
 completion code and source identify the selected result. The shared scheduler
 header can already belong to a later run, so this path does not read it to
-reconstruct source fields. A missing or mismatched terminal record leaves the
+reconstruct source fields. A missing or inconsistent terminal record leaves the
 device verdict undecided. Use the platform error and device logs for further
 evidence. Host-side CANN diagnostics can also include `ACL error detail:` and
 `ACL error hint:`.
@@ -48,7 +48,8 @@ Both `orch_error_code` and `sched_error_code` can be non-zero. The failure log
 retains both values. To compute `runtime_status`, the runtime selects the
 non-zero orchestration code first, otherwise the scheduler code. A positive
 selected code becomes negative, a negative code keeps its sign, and two zero
-fields give status zero.
+fields give status zero for the header. A thread can still report a failure
+without a header, including a TMR instance reset failure.
 
 The native-run exception normally has the form
 `RuntimeError: <phase>_native_run failed with code <rc>`, where `<phase>` is
@@ -69,7 +70,7 @@ The Host runtime has its own range beginning at `PTO_RUNTIME_ERR_INTERNAL`
 which operation failed, such as allocation, transfer or module loading. The
 public values are defined in `src/common/runtime_status/error_codes.h`.
 
-A latched `orch_error_code=1` selects `-1` for `SCOPE_DEADLOCK`. The AICPU
+Under the short-code contract, a latched `orch_error_code=1` selects `-1` for `SCOPE_DEADLOCK`. The AICPU
 executor can independently return `-1` (an example is the
 [sim deinit-timeout cascade](sim-oversubscription-hang.md)). On a native run,
 check the terminal source and any orchestration diagnostics from that run.
@@ -81,46 +82,96 @@ ambiguous.
 The description and remedy come from the log. What it cannot tell you is which
 layer to go looking in, which is what these columns are for.
 
-### Orchestration errors (1-12)
+### A2/A3 condition codes
 
-| Code | Name | Whose bug, usually |
-| ---- | ---- | ------------------ |
-| 1 | SCOPE_DEADLOCK | orchestration |
-| 2 | HEAP_RING_DEADLOCK | orchestration / config |
-| 3 | FLOW_CONTROL_DEADLOCK | orchestration |
-| 4 | FANIN_CAPACITY_EXCEEDED | orchestration / config |
-| 5 | INVALID_ARGS | orchestration |
-| 6 | *(retired — reported as 4)* | — |
-| 7 | REQUIRE_SYNC_START_INVALID | orchestration |
-| 8 | TENSOR_WAIT_TIMEOUT | kernel / orchestration (T&R only) |
-| 9 | EXPLICIT_ORCH_FATAL | orchestration (deliberate) |
-| 10 | SCOPE_TASKS_OVERFLOW | runtime-internal |
-| 11 | TENSORMAP_OVERFLOW | runtime-internal / extreme scale |
-| 12 | SUBMIT_CAPACITY_EXCEEDED | orchestration / config (HBG only) |
+The first two digits identify the subsystem. The next two identify the operation. The last two identify a condition within that operation. Look up the number and symbol in [runtime_error_codes.h](../../src/common/runtime_status/classified/runtime_error_codes.h) and the log description in [catalogue.json](../../src/common/runtime_status/catalogue.json). A positive code in the shared header such as `200201` becomes `-200201` when returned as a runtime failure. The number does not encode the runtime, the detecting core or the run identity.
 
-### Scheduler errors (100+)
+A2/A3 renumbers existing runtime errors one-to-one except for short code 104. The two checks that reported 104 now identify the failing operation.
 
-| Code | Name | Whose bug, usually |
-| ---- | ---- | ------------------ |
-| 100 | SCHEDULER_TIMEOUT | depends on the sub-class below |
-| 101 | ASYNC_COMPLETION_INVALID | kernel (async) |
-| 102 | ASYNC_WAIT_OVERFLOW | kernel (async) |
-| 103 | ASYNC_REGISTRATION_FAILED | runtime-internal |
-| 104 | READY_QUEUE_OVERFLOW | host bind / runtime-internal / config |
-| 105 | KERNEL_INVALID_OUTPUT | kernel output validation (A2/A3 TMR, A5 HBG) |
-| 106 | KERNEL_INDEX_OUT_OF_RANGE | kernel index validation / input data (A2/A3 TMR, A5 HBG) |
-| 107 | KERNEL_NON_FINITE_VALUE | kernel numerical validation / input data (A2/A3 TMR, A5 HBG) |
+The prefixes are 10 for orchestration, 20 for scheduling and execution, 30 for
+instance lifecycle and 40 for communication. Host interface statuses, protocol
+replies, SDK returns and explicit application codes retain their own meanings.
+Interpret them using the operation that produced them.
 
-Codes 105–107 come from explicit checks in AIC/AIV kernels.
+A5 and WSE use short codes. Previously compiled A2/A3 orchestration and TMR
+kernels can still emit short codes. The diagnostic lookup preserves the reported
+number, including kernel failures 105–107. Rebuild these binaries to emit the
+classified numbers.
+
+For orchestration code built across platforms, `runtime_status/error_codes.h` supplies `SIMPLER_ERROR_EXPLICIT_ORCH_FATAL` (101001 on A2/A3, 9 on short-code targets) and `SIMPLER_ERROR_INVALID_ARGS` (100801 and 5 respectively). Passing a numeric application code directly to `rt_report_fatal()` preserves its value.
+For other nonzero codes reported through this API, A2/A3 identifies the
+application as the source even if a runtime check uses the same number.
+
+Runtime and kernel builds select the catalogue through the same platform headers.
+Custom builds should use the target's `src/<arch>/platform/include` directory.
+Platform-neutral callers retain the short codes. To receive classified codes
+from both orchestration and kernel checks, rebuild both sets of binaries.
+
+### Runtime error index
+
+Short code 6 is retired. A short 104 alone cannot identify which queue check failed.
+
+<!-- BEGIN GENERATED RUNTIME ERRORS -->
+
+| A2/A3 | Short | Object | Name | First place to check |
+| ----- | ----- | ------ | ---- | -------------------- |
+| 100102 | 3 | Flow control | FLOW_CONTROL_DEADLOCK | orchestration |
+| 100201 | 104 | Submission capacity | READY_QUEUE_BUDGET | Host graph bind exceeds the ready queue capacity limit |
+| 100202 | 12 | Submission capacity | SUBMIT_CAPACITY_EXCEEDED | orchestration / config (HBG only) |
+| 100301 | 7 | Synchronized start | REQUIRE_SYNC_START_INVALID | orchestration |
+| 100401 | 1 | Scope | SCOPE_DEADLOCK | orchestration |
+| 100402 | 10 | Scope | SCOPE_TASKS_OVERFLOW | runtime-internal |
+| 100502 | 2 | Heap | HEAP_RING_DEADLOCK | orchestration / config |
+| 100601 | 4 | Dependencies | FANIN_CAPACITY_EXCEEDED | orchestration / config |
+| 100702 | 11 | TensorMap | TENSORMAP_OVERFLOW | runtime-internal / extreme scale |
+| 100801 | 5 | Arguments | INVALID_ARGS | orchestration |
+| 100901 | 8 | Tensor wait | TENSOR_WAIT_TIMEOUT | kernel / orchestration (T&R only) |
+| 101001 | 9 | Explicit failure | EXPLICIT_ORCH_FATAL | orchestration (deliberate) |
+| 200101 | 104 | Ready queue | READY_QUEUE_OVERFLOW | Device scheduler finds no free slot during enqueue |
+| 200201 | 100 | Progress watchdog | SCHEDULER_TIMEOUT | depends on the sub-class below |
+| 200301 | 105 | Kernel validation | KERNEL_INVALID_OUTPUT | kernel output validation (A2/A3 TMR, A5 HBG) |
+| 200302 | 106 | Kernel validation | KERNEL_INDEX_OUT_OF_RANGE | kernel index validation / input data (A2/A3 TMR, A5 HBG) |
+| 200303 | 107 | Kernel validation | KERNEL_NON_FINITE_VALUE | kernel numerical validation / input data (A2/A3 TMR, A5 HBG) |
+| 200501 | 101 | Asynchronous completion | ASYNC_COMPLETION_INVALID | kernel (async) |
+| 200502 | 102 | Asynchronous completion | ASYNC_WAIT_OVERFLOW | kernel (async) |
+| 200503 | 103 | Asynchronous completion | ASYNC_REGISTRATION_FAILED | runtime-internal |
+| 300204 | — | Runtime instance | TMR_INSTANCE_CREATE_FAILED | device instance construction or initial layout |
+| 300205 | — | Runtime instance | TMR_INSTANCE_RESET_FAILED | instance binding or shared memory reset before dispatch |
+| 400101 | 108 | Peer execution | PEER_RUN_FAILED | peer run failure |
+
+<!-- END GENERATED RUNTIME ERRORS -->
+
+Codes 200301–200303 on A2/A3 TMR and 105–107 on A5 HBG or older A2/A3
+kernels come from explicit checks in AIC/AIV kernels.
 Start with the task, function and block in the `Kernel validation:` diagnostic.
 If the kernel supplied argument details, check the reported value against
 the half-open range. An A2/A3 TMR device log also reports the failing core.
 See [kernel validation reporting](../aicore-kernel-programming.md#reporting-invalid-kernel-data)
 for the API and supported exit contract.
 
+### Initialization, cancellation and retry
+
+- Invalid ring capacities at worker initialization return Host status `-1004`.
+  A failure inside TMR instance creation returns `-300204`. On hardware, the
+  initialization stream can return an SDK error instead. Check the AICPU log.
+- If TMR cannot reset an existing instance, it skips dispatch. The participating
+  thread reports `-300205`. The result carries no previous run's header or
+  kernel details. Check the arena and shared memory bindings before reuse.
+- A cancelled execution gate that drains before user code starts reports
+  `-1013` when no other failure takes precedence. The worker may consume this
+  status on teardown. A running peer can latch `400101` when another rank
+  fails. Diagnose the originating rank first. CPU parent cancellation before
+  task entry keeps protocol value `108`.
+- A queued preparation can wait for resources (`-1006`). An independent
+  preparation without a queue to resume returns `-1007` on the same bind
+  refusal. If a wait returns `-1008`, retry observation of the same run.
+- For an RDMA session, a rejected request with a clear completion error field
+  can be retried after queue progress. Invalid bindings report `200501`.
+  Exhausted completion records report `200502`.
+
 ### READY_QUEUE_OVERFLOW origins
 
-Code 104 can be reported before or after device execution starts:
+On A2/A3, HBG Host bind returns `-100201` when the graph exceeds the queue budget. A failed Device enqueue in HBG or TMR records `200101` (runtime return `-200101`). An older record containing `104` still covers both cases. Use the bind or scheduler log to identify its origin.
 
 - **Host bind:** one ready queue has more than 131072 reachable tasks. This is
   the supported single-queue population ceiling; larger graphs are rejected
@@ -132,7 +183,7 @@ Code 104 can be reported before or after device execution starts:
   scheduler diagnostics. The execution status alone cannot establish graph size.
   On A2/A3 HBG an AICore that cannot retire by the deadline also produces
   `AICore retirement failed: retirement_rc=-1` when the host can read this
-  run's terminal record. The primary scheduler status remains `-104`. The
+  run's terminal record. The primary scheduler status remains `-200101`. The
   device retirement log identifies each unreleased core. Retirement
   closes the target to new task tokens and doorbells. EXIT waits until that
   core's admitted register writers finish. Other cores receive EXIT independently.
@@ -140,7 +191,7 @@ Code 104 can be reported before or after device execution starts:
 
 ### SCHEDULER_TIMEOUT sub-classes
 
-Code 100 is a funnel. The runtime sub-classifies it on device and prints the
+Scheduler timeout (A2/A3 200201, short code 100) covers several conditions. The runtime sub-classifies it on device and prints the
 verdict plus locators, so you rarely need the device log:
 
 ```text
@@ -174,8 +225,8 @@ snapshot. A timeout observation does not establish a transport fault's root caus
 A2/A3 HBG reports `state=ASYNC_WAIT` and `scan_async_wait`, but does not use TMR's
 S1–S6 timeout sub-classification. A5 HBG has a separate diagnostic path.
 
-On A2/A3 and A5 TMR, the first scheduler thread to latch code 100 publishes the
-task, core, counts and stall detail together (detail last). A different thread
+In TMR, the first scheduler thread to latch a progress timeout (A2/A3 200201, A5 100)
+publishes the task, core, counts and stall detail together (detail last). A different thread
 can already own emergency shutdown. Inspect the recorded task/core even when
 the thread requesting retirement differs from the timeout reporter.
 
@@ -241,14 +292,21 @@ always *fallout* — scroll up for the first failure on that device. For classif
 
 ## Chasing it down
 
+The guides below use the short code from the lookup tables above.
+
 | You have | Go to |
 | -------- | ----- |
 | a capacity code — 1, 2, 3, 4, 11, 12 | [Capacity](device-error-codes/capacity.md) |
-| a stall — 100, or code 8 | [Stalls](device-error-codes/stall.md) |
+| a stall — 200201 or 100901 on A2/A3, 100 or 8 on A5 | [Stalls](device-error-codes/stall.md) |
 | a `VEC`/`CUBE` instruction error or UB out of bounds in the device log | [AICore faults](device-error-codes/aicore-fault.md) |
 | 10, 11, 103, S4, S5 or unknown | [Codes with no end-to-end test](device-error-codes/untested.md) — and it is a runtime bug |
 
 ## Minimal reproductions
+
+The cases below use the original short identifiers. On A2/A3 the tests check
+the classified return or Host log. The simulator skips the intentionally
+hung kernel. On hardware its test checks both the logged timeout status
+and S1 classification because a stream error can take precedence on return.
 
 Each publicly triggerable code listed below has a live, minimal trigger in
 `tests/st/runtime_fatal_codes/`. These are the fastest way to see what a code
@@ -270,25 +328,29 @@ looks like, and the shape to copy when you suspect one:
 
 ## Adding or changing a code
 
-The names, descriptions and hints live in switch statements, and the compiler
-enforces coverage. Edit those and the log carries the new code correctly:
+Reuse the existing code when only the reporter or call site changes. For a
+distinct failure, register the object and reason in
+[`catalogue.json`](../../src/common/runtime_status/catalogue.json). The object
+key is the first four digits. Assign an unused two-digit reason within it.
+Keep published numbers and names stable. Use `null` for a condition without
+a short equivalent. Include the diagnostic, first place to check and triage hint.
 
-| What | Where |
-| ---- | ----- |
-| runtime code names / descriptions / hints | `src/common/runtime_status/error_names.h` |
-| host-side CANN names / descriptions / hints | `src/common/platform/include/host/acl_error_names.h` |
-| `SCHEDULER_TIMEOUT` sub-class labels | `src/common/host_build_graph/runtime_status.h`, `src/{arch}/runtime/tensormap_and_ringbuffer/common/runtime_status.h` |
-| completeness test | `tests/ut/cpp/common/runtime_status/test_error_code_names.cpp` |
+Prefixes 10–19 cover orchestration, 20–29 scheduling and execution, 30–39
+runtime and resource management, 40–49 communication, and 50–59 diagnostics.
+Reserve 60–89 for new domains and 90–99 for control states. Keep control
+returns in the Host API. The reserved state families are 9001 for resource
+waits, 9002 for execution waits, 9003 for cancellation, 9004 for scheduling
+progress and 9005 for reclamation. No six-digit state is assigned.
 
-**This page does not need updating for a new code** — deliberately. The tables
-above carry only the triage column and the CANN names, neither of which the log
-can supply. Everything a reader would otherwise look up here is printed at failure
-time, so there is nothing to drift out of sync.
+Run `python tests/lint/runtime_error_catalogue.py --write` from the repository
+root. Commit the generated headers, diagnostic entries and index with the
+registration, the reporting site and a test for its behavior. CI checks the
+generated files and compares published assignments with the PR base. The
+runtime reads only the compiled tables. Unknown reports retain their value.
 
 ## References
 
 - Public runtime and Host status values: `src/common/runtime_status/error_codes.h`
-- A2/A3 HBG ready queue overflow (104): a Host bind capacity rejection returns -104 before dispatch. During execution a failed enqueue records 104 and the active scheduler coordinates shutdown.
 - Host print site: `.../host/runtime_maker.cpp` (`copy_back_run_outputs_impl`)
 - Sub-class logic: `.../runtime/scheduler/scheduler_cold_path.cpp` (`classify_stall_reason`)
 - End-to-end negative tests: `tests/st/runtime_fatal_codes/`

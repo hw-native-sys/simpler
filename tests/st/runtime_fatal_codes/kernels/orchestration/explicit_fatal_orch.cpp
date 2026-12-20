@@ -10,10 +10,10 @@
  */
 
 /**
- * Negative ST orchestration: SIMPLER_ERROR_EXPLICIT_ORCH_FATAL (code 9).
+ * Negative ST orchestration: the platform's explicit orchestration fatal.
  *
  * The orchestration author's own escape hatch: rt_report_fatal() latches a
- * user-chosen code (9 here) directly, no runtime resource needs to be exhausted.
+ * selected code directly, no runtime resource needs to be exhausted.
  * After the fatal, every subsequent orchestration API call must short-circuit to
  * a no-op rather than fall through into runtime-side asserts or extra reporting,
  * so this also exercises a few post-fatal calls.

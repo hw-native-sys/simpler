@@ -69,7 +69,11 @@ def test_input_index_reaches_host(st_platform, st_device_ids, capfd, index, runt
         worker.close()
     # The failure can reach the caller before the host finishes logging the diagnostic.
     out, err = capfd.readouterr()
-    pattern = rf"Kernel validation: code=106 task=0x[0-9a-f]+ func=219 block=0 arg=0 value={index} range=\[0,129280\)"
+    code = 200302 if st_platform.startswith("a2a3") else 106
+    pattern = (
+        rf"Kernel validation: code={code} task=0x[0-9a-f]+ func=219 block=0 arg=0 "
+        rf"value={index} range=\[0,129280\)"
+    )
     match = re.search(pattern, out + err)
     assert match, out + err
     print(match.group())

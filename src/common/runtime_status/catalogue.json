@@ -1,0 +1,211 @@
+{
+  "objects": {
+    "1001": "Flow control",
+    "1002": "Submission capacity",
+    "1003": "Synchronized start",
+    "1004": "Scope",
+    "1005": "Heap",
+    "1006": "Dependencies",
+    "1007": "TensorMap",
+    "1008": "Arguments",
+    "1009": "Tensor wait",
+    "1010": "Explicit failure",
+    "2001": "Ready queue",
+    "2002": "Progress watchdog",
+    "2003": "Kernel validation",
+    "2005": "Asynchronous completion",
+    "3002": "Runtime instance",
+    "4001": "Peer execution"
+  },
+  "errors": [
+    {
+      "code": 100102,
+      "name": "FLOW_CONTROL_DEADLOCK",
+      "short": 3,
+      "area": "orchestration",
+      "description": "the task allocator could not admit another task because the task table had no available slot",
+      "hint": "raise runtime_env.ring_task_window or shrink the graph; in a reclaiming runtime also check for nested submission or a stalled consumer"
+    },
+    {
+      "code": 100201,
+      "name": "READY_QUEUE_BUDGET",
+      "short": 104,
+      "area": "Host graph bind exceeds the ready queue capacity limit",
+      "description": "a ready queue needs more entries than the host bind limit",
+      "hint": "check the queue populations in the host bind log and reduce the tasks routed to the full queue"
+    },
+    {
+      "code": 100202,
+      "name": "SUBMIT_CAPACITY_EXCEEDED",
+      "short": 12,
+      "area": "orchestration / config (HBG only)",
+      "description": "a submission needed more of a fixed capacity than the run has: task slots, heap bytes, the compact argument pools, or the Graph cache",
+      "hint": "read the preceding line for which capacity ran out. Task slots are a run-time knob: raise runtime_env.ring_task_window. The Graph cache is not -- MAX_RECORDED_GRAPHS_PER_RUN is a compile-time constant (currently 16), so raising it means rebuilding the runtime; the preceding line lists the keys already held, and near-identical keys mean a Config field is varying when it should be fixed. Otherwise shrink the submitted boundary or its sub-task outputs"
+    },
+    {
+      "code": 100301,
+      "name": "REQUIRE_SYNC_START_INVALID",
+      "short": 7,
+      "area": "orchestration",
+      "description": "require_sync_start() asked for more blocks than the target core type physically has, which can never be satisfied",
+      "hint": "lower the task's block_num to at most the physical core count of the target core type (total AIV count, or total cluster count for MIX/AIC), or drop the sync-start request"
+    },
+    {
+      "code": 100401,
+      "name": "SCOPE_DEADLOCK",
+      "short": 1,
+      "area": "orchestration",
+      "description": "tasks submitted in one scope reached the ring task-window cap; their fanout references are only released at scope_end, so no slot can be reclaimed",
+      "hint": "raise runtime_env.ring_task_window or split the scope so slots are reclaimed sooner; enable CallConfig.enable_scope_stats to see which scope peaked"
+    },
+    {
+      "code": 100402,
+      "name": "SCOPE_TASKS_OVERFLOW",
+      "short": 10,
+      "area": "runtime-internal",
+      "description": "the scope task-record buffer saturated (runtime-internal; the rings normally fill first and latch SCOPE_DEADLOCK or FLOW_CONTROL_DEADLOCK)",
+      "hint": "not expected in normal operation -- keep the device log and report it to the runtime maintainers; tuning the ring capacities will not help"
+    },
+    {
+      "code": 100502,
+      "name": "HEAP_RING_DEADLOCK",
+      "short": 2,
+      "area": "orchestration / config",
+      "description": "the task allocator could not reserve the heap bytes required for another task",
+      "hint": "shrink per-task args / intermediate tensors; in a reclaiming runtime raise runtime_env.ring_heap"
+    },
+    {
+      "code": 100601,
+      "name": "FANIN_CAPACITY_EXCEEDED",
+      "short": 4,
+      "area": "orchestration / config",
+      "description": "a task's producer dependencies exceeded the runtime's available fanin representation capacity",
+      "hint": "follow the preceding resource diagnostic: HBG has no spill pool, so reduce fanin to CHIP_MAX_FANIN or less; for a reclaiming runtime raise runtime_env.ring_dep_pool or cut fanin"
+    },
+    {
+      "code": 100702,
+      "name": "TENSORMAP_OVERFLOW",
+      "short": 11,
+      "area": "runtime-internal / extreme scale",
+      "description": "the tensormap could not reserve the entries required to register another task's outputs",
+      "hint": "follow the preceding resource diagnostic: in HBG increase CHIP_TENSORMAP_POOL_SIZE or shrink the graph; in a reclaiming runtime also inspect entry-reclaim progress"
+    },
+    {
+      "code": 100801,
+      "name": "INVALID_ARGS",
+      "short": 5,
+      "area": "orchestration",
+      "description": "an orchestration API rejected its arguments (bad alloc_tensors info, illegal nested scope, unknown task id in set_dependencies or in a get/set_tensor_data dependency, or an CoreTaskArgs carrying an error flag)",
+      "hint": "an orchestration bug, not a capacity problem -- resizing the rings will not help; recheck the arguments of the orchestration API calls listed above"
+    },
+    {
+      "code": 100901,
+      "name": "TENSOR_WAIT_TIMEOUT",
+      "short": 8,
+      "area": "kernel / orchestration (T&R only)",
+      "description": "waiting for tensor data timed out: the producing task never completed, or a consumer never released its fanout reference",
+      "hint": "find the producing kernel and check it for a hang (see SCHEDULER_TIMEOUT sub_class S1); verify the consumer declares the dependency and exits; to tell a slow kernel apart from a stuck one, raise PLATFORM_{ONBOARD,SIM}_TENSOR_DATA_WAIT_TIMEOUT_MS in src/<arch>/platform/include/common/platform_config.h and rebuild (compile-time constant, no runtime knob)"
+    },
+    {
+      "code": 101001,
+      "name": "EXPLICIT_ORCH_FATAL",
+      "short": 9,
+      "area": "orchestration (deliberate)",
+      "description": "the orchestration code called rt_report_fatal() itself; every later orchestration API call short-circuits to a no-op",
+      "hint": "self-inflicted -- follow the message passed to the rt_report_fatal() call site"
+    },
+    {
+      "code": 200101,
+      "name": "READY_QUEUE_OVERFLOW",
+      "short": 104,
+      "area": "Device scheduler finds no free slot during enqueue",
+      "description": "the device scheduler found no free slot while enqueuing a task",
+      "hint": "check which device queue rejected the task in the scheduler enqueue log"
+    },
+    {
+      "code": 200201,
+      "name": "SCHEDULER_TIMEOUT",
+      "short": 100,
+      "area": "depends on the sub-class below",
+      "description": "the scheduler saw no forward progress within its timeout; the sub_class= line below carries the device-classified reason and locators",
+      "hint": "read the sub_class= line below first, then follow the S1-S5 table in the doc; raise SIMPLER_SCHEDULER_TIMEOUT_MS to tell a true deadlock apart from a merely slow kernel"
+    },
+    {
+      "code": 200301,
+      "name": "KERNEL_INVALID_OUTPUT",
+      "short": 105,
+      "area": "kernel output validation (A2/A3 TMR, A5 HBG)",
+      "description": "an AICore kernel rejected its output before publishing it",
+      "hint": "inspect the Kernel validation diagnostic for task, function and block, then check the reporting kernel and its input data"
+    },
+    {
+      "code": 200302,
+      "name": "KERNEL_INDEX_OUT_OF_RANGE",
+      "short": 106,
+      "area": "kernel index validation / input data (A2/A3 TMR, A5 HBG)",
+      "description": "an AICore kernel rejected an index outside its valid range",
+      "hint": "inspect the Kernel validation diagnostic for task, function and block, then check the reporting kernel and its input data"
+    },
+    {
+      "code": 200303,
+      "name": "KERNEL_NON_FINITE_VALUE",
+      "short": 107,
+      "area": "kernel numerical validation / input data (A2/A3 TMR, A5 HBG)",
+      "description": "an AICore kernel rejected a non-finite value",
+      "hint": "inspect the Kernel validation diagnostic for task, function and block, then check the reporting kernel and its input data"
+    },
+    {
+      "code": 200501,
+      "name": "ASYNC_COMPLETION_INVALID",
+      "short": 101,
+      "area": "kernel (async)",
+      "description": "an async completion condition is malformed (bad completion_type, null counter address, or an invalid SDMA event record)",
+      "hint": "recheck the register_completion_condition() arguments in the kernel, in particular the completion type and the counter address"
+    },
+    {
+      "code": 200502,
+      "name": "ASYNC_WAIT_OVERFLOW",
+      "short": 102,
+      "area": "kernel (async)",
+      "description": "the async wait list filled up: in-flight async completions exceeded the per-task cap",
+      "hint": "cut the number of in-flight async completions per task, and confirm the consumer side actually polls and retires them"
+    },
+    {
+      "code": 200503,
+      "name": "ASYNC_REGISTRATION_FAILED",
+      "short": 103,
+      "area": "runtime-internal",
+      "description": "the scheduler received an async completion message of an illegal kind (runtime-internal; ASYNC_WAIT_OVERFLOW normally intercepts this first)",
+      "hint": "not expected in normal operation -- keep the device log and report it to the runtime maintainers; tuning the ring capacities will not help"
+    },
+    {
+      "code": 300204,
+      "name": "TMR_INSTANCE_CREATE_FAILED",
+      "short": null,
+      "area": "device instance construction or initial layout",
+      "description": "the A2/A3 TMR instance could not be constructed in its device allocation",
+      "hint": "check the worker arena addresses, alignment and capacity before retrying initialization"
+    },
+    {
+      "code": 300205,
+      "name": "TMR_INSTANCE_RESET_FAILED",
+      "short": null,
+      "area": "instance binding or shared memory reset before dispatch",
+      "description": "the A2/A3 TMR instance could not be reset for this run",
+      "hint": "check the reused arena and shared memory bindings before dispatching more work"
+    },
+    {
+      "code": 400101,
+      "name": "PEER_RUN_FAILED",
+      "short": 108,
+      "area": "peer run failure",
+      "description": "this run was cancelled because a peer failed",
+      "hint": "inspect the originating rank's first failure before retrying the group"
+    }
+  ],
+  "legacy_queue": {
+    "name": "READY_QUEUE_OVERFLOW",
+    "description": "the graph requires more ready queue capacity than allowed at bind time, or a scheduler enqueue found no free slot",
+    "hint": "for a host bind failure, inspect the queue population against its capacity limit; for a device enqueue failure, keep the scheduler queue and task diagnostics"
+  }
+}

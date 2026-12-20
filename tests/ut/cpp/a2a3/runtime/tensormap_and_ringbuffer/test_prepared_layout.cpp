@@ -27,6 +27,10 @@ ArenaSizingKey sizing_key() {
     return key;
 }
 
+TEST(PreparedLayout, InvalidInstanceHasDedicatedCreationStatus) {
+    EXPECT_EQ(runtime_create_instance(RuntimeInstanceArgs{}), -300204);
+}
+
 TEST(PreparedLayout, MatchesExistingLayoutForUnequalRings) {
     auto key = sizing_key();
     PreparedRunLayout plan{};
@@ -103,6 +107,7 @@ protected:
         EXPECT_EQ(header->total_size, layout.prepared.sm_bytes);
         EXPECT_EQ(header->orchestrator_done.load(), 0);
         EXPECT_EQ(header->orch_error_code.load(), SIMPLER_ERROR_NONE);
+        EXPECT_EQ(header->application_error_code.load(), 0);
         EXPECT_EQ(header->sched_error_bitmap.load(), 0U);
         EXPECT_EQ(header->sched_error_code.load(), SIMPLER_ERROR_NONE);
         EXPECT_EQ(header->sched_error_thread.load(), -1);
@@ -191,6 +196,21 @@ TEST_F(PreparedRuntime, RestoresHeaderFromPreviousRun) {
         ASSERT_TRUE(ok);
         check_header();
     }
+}
+
+TEST_F(PreparedRuntime, FailedResetLeavesNoActiveHeaderUntilSuccessfulRetry) {
+    rt_report_fatal(rt, 200501, __func__, "application");
+    RuntimeContext *active = rt;
+    EXPECT_EQ(runtime_reset_instance(nullptr, layout.offsets.off_runtime, sm, active), -300205);
+    EXPECT_EQ(active, nullptr);
+    EXPECT_EQ(runtime_reset_instance(arena.base(), layout.offsets.off_runtime, nullptr, active), -300205);
+    EXPECT_EQ(active, nullptr);
+    EXPECT_EQ(rt->sm_handle->header->orch_error_code.load(), 200501);
+    EXPECT_TRUE(rt->sm_handle->header->is_application_error(200501));
+    ASSERT_EQ(runtime_reset_instance(arena.base(), layout.offsets.off_runtime, sm, active), 0);
+    ASSERT_EQ(active, rt);
+    EXPECT_EQ(active->orchestrator.sm_header->orch_error_code.load(), 0);
+    EXPECT_FALSE(active->orchestrator.sm_header->is_application_error(200501));
 }
 
 TEST_F(PreparedRuntime, RejectsInvalidCapacityBeforeWritingHeader) {

@@ -86,7 +86,7 @@ TEST(KernelError, PublicApiPreservesFirstError) {
     DeferredCompletionSlab slab{};
     auto context = AsyncCtx::make(TaskId::make(1, 264), &slab);
     ASSERT_TRUE(report_kernel_error(context, KernelErrorCode::INDEX_OUT_OF_RANGE));
-    EXPECT_EQ(slab.error_code, 106);
+    EXPECT_EQ(slab.error_code, SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
     EXPECT_FALSE(report_kernel_error(context, KernelErrorCode::INVALID_OUTPUT));
     EXPECT_EQ(slab.count, 0u);
 }
@@ -109,7 +109,7 @@ TEST(KernelError, MissingArgumentIndexKeepsTheCodeAndFirstError) {
     EXPECT_FALSE(report_kernel_error(context, static_cast<KernelErrorCode>(0), unknown));
     ASSERT_TRUE(report_kernel_error(context, KernelErrorCode::INDEX_OUT_OF_RANGE, unknown));
     EXPECT_FALSE(report_kernel_error(context, KernelErrorCode::INVALID_OUTPUT, {7, 0, 1, 0}));
-    EXPECT_EQ(slab.error_code, 106);
+    EXPECT_EQ(slab.error_code, SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
     EXPECT_EQ(slab.kernel_error_detail.value, 0);
 }
 
@@ -138,13 +138,48 @@ TEST(KernelError, FailedBlockDoesNotCompleteOrReleaseConsumers) {
     ASSERT_TRUE(report_kernel_error(kernel_context, KernelErrorCode::INDEX_OUT_OF_RANGE));
     SchedulerContextTestPeer::finish(*context, producer, 0, 3, slab);
     EXPECT_TRUE(context->is_completed());
-    EXPECT_EQ(header->sched_error_code.load(), 106);
-    EXPECT_EQ(header->orch_error_code.load(), 106);
+    EXPECT_EQ(header->sched_error_code.load(), SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
+    EXPECT_EQ(header->orch_error_code.load(), SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
     EXPECT_EQ(producer.completed_subtasks.load(), 0);
     EXPECT_EQ(producer.task_state.load(), CHIP_TASK_PENDING);
     EXPECT_EQ(consumer.fanin_refcount.load(), 0);
     scheduler->on_task_complete(producer);
     EXPECT_EQ(consumer.fanin_refcount.load(), 1);
+}
+
+TEST(KernelError, LegacySlabPreservesCodeAndCapturesOnlyTaggedDetail) {
+    for (const int code : {105, 106, 107}) {
+        for (const bool tagged : {false, true}) {
+            SCOPED_TRACE(code);
+            auto context = std::make_unique<SchedulerContext>();
+            auto scheduler = std::make_unique<SchedulerState>();
+            auto header = std::make_unique<SharedMemoryHeader>();
+            scheduler->sm_header = header.get();
+            SchedulerContextTestPeer::bind(*context, *scheduler);
+            TaskDescriptor task{};
+            task.task_id = TaskId::make(1, 2);
+            task.kernel_id[static_cast<int>(SubtaskSlot::AIV0)] = 9;
+            TaskPayload payload{};
+            ChipTaskSlotState producer{};
+            producer.task = &task;
+            producer.payload = &payload;
+            DeferredCompletionSlab slab{};
+            slab.error_code = tagged ? (code | kernel_validation::detail_bit) : code;
+            slab.kernel_error_detail = {15, 3, 10, 1};
+            SchedulerContextTestPeer::finish(*context, producer, 0, 4, slab);
+            EXPECT_EQ(header->sched_error_code.load(), code);
+            EXPECT_EQ(header->orch_error_code.load(), code);
+            const auto &failure = header->kernel_failure;
+            EXPECT_EQ(failure.code, code);
+            EXPECT_EQ(failure.task, TaskId::to_uint64(task.task_id));
+            EXPECT_EQ(failure.func, 9);
+            EXPECT_EQ(failure.block, 4);
+            EXPECT_EQ(failure.arg_index, tagged ? 1 : -1);
+            EXPECT_EQ(failure.value, tagged ? 15 : 0);
+            EXPECT_EQ(failure.lower, tagged ? 3 : 0);
+            EXPECT_EQ(failure.upper, tagged ? 10 : 0);
+        }
+    }
 }
 
 TEST(KernelError, ConcurrentBlocksPreserveFirstCode) {
@@ -165,9 +200,10 @@ TEST(KernelError, ConcurrentBlocksPreserveFirstCode) {
         threads.emplace_back([&, i] {
             DeferredCompletionSlab slab{};
             auto ctx = AsyncCtx::make(task.task_id, &slab);
-            ASSERT_TRUE(
-                report_kernel_error(ctx, static_cast<KernelErrorCode>(105 + i % 3), {129280 + i, 0, 129280, i})
-            );
+            ASSERT_TRUE(report_kernel_error(
+                ctx, static_cast<KernelErrorCode>(SIMPLER_ERROR_KERNEL_INVALID_OUTPUT + i % 3),
+                {129280 + i, 0, 129280, i}
+            ));
             SchedulerContextTestPeer::finish(*context, producer, i, i, slab);
         });
     }
@@ -179,7 +215,7 @@ TEST(KernelError, ConcurrentBlocksPreserveFirstCode) {
     ASSERT_GE(failure.block, 0);
     ASSERT_LT(failure.block, 8);
     EXPECT_EQ(failure.code, header->orch_error_code.load());
-    EXPECT_EQ(failure.code, 105 + failure.block % 3);
+    EXPECT_EQ(failure.code, SIMPLER_ERROR_KERNEL_INVALID_OUTPUT + failure.block % 3);
     EXPECT_EQ(failure.arg_index, failure.block);
     EXPECT_EQ(failure.value, 129280 + failure.block);
     EXPECT_EQ(
@@ -277,8 +313,8 @@ TEST(KernelError, FailureWakesAlreadyWaitingOrchestrator) {
     EXPECT_EQ(waiter.get(), 0u);
     EXPECT_TRUE(rt->ops->is_fatal(rt.get()));
     rt->orchestrator.report_fatal(SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT, "test", nullptr);
-    EXPECT_EQ(sm->header->orch_error_code.load(), 106);
-    EXPECT_EQ(sm->header->sched_error_code.load(), 106);
+    EXPECT_EQ(sm->header->orch_error_code.load(), SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
+    EXPECT_EQ(sm->header->sched_error_code.load(), SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
     EXPECT_EQ(slot.task_state.load(), CHIP_TASK_PENDING);
     rt->orchestrator.destroy();
     rt->scheduler.destroy();
@@ -316,7 +352,7 @@ TEST(KernelError, FailureWakesAllocationBackpressure) {
     resume.set_value();
     ASSERT_EQ(waiter.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     EXPECT_TRUE(waiter.get());
-    EXPECT_EQ(header->orch_error_code.load(), 106);
+    EXPECT_EQ(header->orch_error_code.load(), SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
 }
 
 TEST(KernelError, OrchestrationStopObservesSharedFailure) {
@@ -325,21 +361,21 @@ TEST(KernelError, OrchestrationStopObservesSharedFailure) {
     rt->orchestrator.sm_header = header.get();
     runtime_bind_execution(rt.get(), 1, 1);
     EXPECT_FALSE(rt->ops->is_fatal(rt.get()));
-    header->orch_error_code.store(106, std::memory_order_release);
+    header->orch_error_code.store(SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE, std::memory_order_release);
     EXPECT_TRUE(rt->ops->is_fatal(rt.get()));
     EXPECT_TRUE(rt->orchestrator.fatal);
 }
 
 TEST(KernelError, LaterPoolFailuresPreserveValidationCode) {
-    std::atomic<int32_t> error{106};
+    std::atomic<int32_t> error{SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE};
     FaninPool fanin{};
     fanin.error_code_ptr = &error;
     EXPECT_EQ(fanin.alloc(), nullptr);
-    EXPECT_EQ(error.load(), 106);
+    EXPECT_EQ(error.load(), SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
     DepListPool fanout{};
     fanout.error_code_ptr = &error;
     EXPECT_EQ(fanout.alloc(), nullptr);
-    EXPECT_EQ(error.load(), 106);
+    EXPECT_EQ(error.load(), SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
 }
 
 TEST(KernelError, TimeoutBetweenPrimaryPublicationAndDiagnosticsKeepsKernelCode) {
@@ -372,8 +408,40 @@ TEST(KernelError, TimeoutBetweenPrimaryPublicationAndDiagnosticsKeepsKernelCode)
     orch.report_fatal(SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT, "test", nullptr);
     resume.set_value();
     completion.get();
-    EXPECT_EQ(header->orch_error_code.load(), 106);
-    EXPECT_EQ(runtime_status_from_error_codes(header->orch_error_code.load(), header->sched_error_code.load()), -106);
+    EXPECT_EQ(header->orch_error_code.load(), SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
+    EXPECT_EQ(
+        runtime_status_from_error_codes(header->orch_error_code.load(), header->sched_error_code.load()),
+        -SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE
+    );
+}
+
+TEST(KernelError, AsyncFinAndApplicationReportWithSameCodePreserveFirstSource) {
+    for (const int code : {101, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID}) {
+        for (const bool application_first : {false, true}) {
+            SCOPED_TRACE(code);
+            SCOPED_TRACE(application_first);
+            auto context = std::make_unique<SchedulerContext>();
+            auto runtime = std::make_unique<RuntimeContext>();
+            SharedMemoryHeader header{};
+            runtime->orchestrator.sm_header = &header;
+            runtime->scheduler.sm_header = &header;
+            SchedulerContextTestPeer::bind(*context, runtime->scheduler);
+            TaskDescriptor task{};
+            task.task_id = TaskId::make(0, 1);
+            TaskPayload payload{};
+            ChipTaskSlotState producer{};
+            producer.task = &task;
+            producer.payload = &payload;
+            DeferredCompletionSlab slab{};
+            slab.error_code = code;
+            if (application_first) rt_report_fatal(runtime.get(), code, __func__, "application");
+            SchedulerContextTestPeer::finish(*context, producer, 0, 0, slab);
+            if (!application_first) rt_report_fatal(runtime.get(), code, __func__, "application");
+            EXPECT_EQ(header.sched_error_code.load(), code);
+            EXPECT_EQ(header.orch_error_code.load(), code);
+            EXPECT_EQ(header.is_application_error(code), application_first);
+        }
+    }
 }
 
 TEST(KernelError, EarlierOrchestrationFailureRemainsPrimary) {
@@ -395,9 +463,12 @@ TEST(KernelError, EarlierOrchestrationFailureRemainsPrimary) {
     auto ctx = AsyncCtx::make(task.task_id, &slab);
     ASSERT_TRUE(report_kernel_error(ctx, KernelErrorCode::INDEX_OUT_OF_RANGE));
     SchedulerContextTestPeer::finish(*context, producer, 0, 0, slab);
-    EXPECT_EQ(header->sched_error_code.load(), 106);
+    EXPECT_EQ(header->sched_error_code.load(), SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
     EXPECT_EQ(header->orch_error_code.load(), SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT);
-    EXPECT_EQ(runtime_status_from_error_codes(header->orch_error_code.load(), header->sched_error_code.load()), -8);
+    EXPECT_EQ(
+        runtime_status_from_error_codes(header->orch_error_code.load(), header->sched_error_code.load()),
+        -SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT
+    );
 }
 
 TEST(KernelError, ExistingSchedulerFailureRemainsPrimary) {
@@ -418,5 +489,8 @@ TEST(KernelError, ExistingSchedulerFailureRemainsPrimary) {
     ASSERT_TRUE(report_kernel_error(ctx, KernelErrorCode::INDEX_OUT_OF_RANGE));
     SchedulerContextTestPeer::finish(*context, producer, 0, 0, slab);
     EXPECT_EQ(header->sched_error_code.load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT);
-    EXPECT_EQ(runtime_status_from_error_codes(header->orch_error_code.load(), header->sched_error_code.load()), -100);
+    EXPECT_EQ(
+        runtime_status_from_error_codes(header->orch_error_code.load(), header->sched_error_code.load()),
+        -SIMPLER_ERROR_SCHEDULER_TIMEOUT
+    );
 }

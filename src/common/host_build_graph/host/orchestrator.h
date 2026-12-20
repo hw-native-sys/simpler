@@ -106,6 +106,8 @@ struct OrchestratorState final {
     // at every entry. The CAS in orch_mark_fatal is what makes first-writer-wins
     // hold across those threads rather than only within one.
     std::atomic<int32_t> fatal_code{SIMPLER_ERROR_NONE};
+    // Only the first reporter writes this. Bind reads it after graph_commit joins all recorders.
+    bool application_fatal{false};
 
     // Hidden alloc tasks complete synchronously inside the orchestrator and
     // therefore bypass the executor's normal worker-completion counter path.

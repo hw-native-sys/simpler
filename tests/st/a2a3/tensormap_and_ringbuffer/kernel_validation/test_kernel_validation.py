@@ -41,9 +41,9 @@ pytestmark = [
     "code",
     [
         0,
-        105,
-        pytest.param(106, marks=pytest.mark.manual(["a2a3"])),
-        pytest.param(107, marks=pytest.mark.manual(["a2a3"])),
+        200301,
+        pytest.param(200302, marks=pytest.mark.manual(["a2a3"])),
+        pytest.param(200303, marks=pytest.mark.manual(["a2a3"])),
     ],
 )
 def test_kernel_validation(st_platform, st_device_ids, tmp_path, capfd, core_type, code):

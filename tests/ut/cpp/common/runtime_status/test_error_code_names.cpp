@@ -32,50 +32,96 @@ namespace {
 
 bool is_blank(const char *s) { return s == nullptr || s[0] == '\0'; }
 
-// Every runtime error code, including the ones no ST can provoke. 6 is retired and no longer
-// defined by any runtime's header.
-//
-// Include feature-specific codes when the selected runtime defines them.
-constexpr int32_t kAllRuntimeCodes[] = {
-    SIMPLER_ERROR_SCOPE_DEADLOCK,
-    SIMPLER_ERROR_HEAP_RING_DEADLOCK,
-    SIMPLER_ERROR_FLOW_CONTROL_DEADLOCK,
-    SIMPLER_ERROR_FANIN_CAPACITY_EXCEEDED,
-    SIMPLER_ERROR_INVALID_ARGS,
-    SIMPLER_ERROR_REQUIRE_SYNC_START_INVALID,
-    SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT,
-    SIMPLER_ERROR_EXPLICIT_ORCH_FATAL,
-    SIMPLER_ERROR_SCOPE_TASKS_OVERFLOW,
-    SIMPLER_ERROR_TENSORMAP_OVERFLOW,
-    SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED,
-    SIMPLER_ERROR_SCHEDULER_TIMEOUT,
-    SIMPLER_ERROR_ASYNC_COMPLETION_INVALID,
-    SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW,
-    SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED,
-    SIMPLER_ERROR_READY_QUEUE_OVERFLOW,
-#ifdef SIMPLER_ERROR_PEER_RUN_FAILED
-    SIMPLER_ERROR_PEER_RUN_FAILED,
+#if SIMPLER_ERROR_READY_QUEUE_BUDGET != SIMPLER_ERROR_READY_QUEUE_OVERFLOW
+TEST(RuntimeErrorNames, ShortReportsKeepTheirStatusAndUseTheClassifiedDiagnosis) {
+    constexpr int32_t classified[] = {
+        0, 100401, 100502, 100102, 100601, 100801, 0, 100301, 100901, 101001, 100402, 100702, 100202,
+    };
+    constexpr int32_t scheduler[] = {200201, 200501, 200502, 200503, 104, 200301, 200302, 200303, 400101};
+    for (int32_t code = 1; code <= 12; ++code) {
+        if (classified[code] == 0) continue;
+        EXPECT_EQ(error_lookup_code(code), classified[code]);
+        EXPECT_EQ(runtime_status_from_error_code(code), -code);
+    }
+    for (int32_t code = 100; code <= 108; ++code) {
+        EXPECT_EQ(error_lookup_code(code), scheduler[code - 100]);
+        EXPECT_EQ(runtime_status_from_error_code(code), -code);
+    }
+}
 #endif
-    SIMPLER_ERROR_KERNEL_INVALID_OUTPUT,
-    SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE,
-    SIMPLER_ERROR_KERNEL_NON_FINITE_VALUE,
-};
 
 TEST(RuntimeErrorNames, EveryCodeHasNameDescAndHint) {
-    for (int32_t code : kAllRuntimeCodes) {
+    for (const auto &entry : kRuntimeErrors) {
+        const auto code = entry.code;
+        EXPECT_STREQ(error_name(code), entry.name);
+        EXPECT_STREQ(error_desc(code), entry.description);
+        EXPECT_STREQ(error_hint(code), entry.hint);
         EXPECT_STRNE(error_name(code), "unknown") << "code " << code << " is missing from the name table";
         EXPECT_FALSE(is_blank(error_desc(code))) << "code " << code << " has no description";
         EXPECT_FALSE(is_blank(error_hint(code))) << "code " << code << " has no triage hint";
     }
 }
 
-TEST(RuntimeErrorNames, NamesAreDistinct) {
-    for (size_t i = 0; i < std::size(kAllRuntimeCodes); ++i) {
-        for (size_t j = i + 1; j < std::size(kAllRuntimeCodes); ++j) {
-            EXPECT_STRNE(error_name(kAllRuntimeCodes[i]), error_name(kAllRuntimeCodes[j]))
-                << "codes " << kAllRuntimeCodes[i] << " and " << kAllRuntimeCodes[j] << " share a name";
+TEST(RuntimeErrorNames, ActiveCodesHaveDistinctNames) {
+    for (const auto &left : kRuntimeErrors) {
+        for (const auto &right : kRuntimeErrors) {
+            if (left.code == right.code) continue;
+            // The old combined 104 and classified enqueue failure have the same name.
+            if (left.code == 104 || right.code == 104) continue;
+            EXPECT_STRNE(left.name, right.name);
         }
     }
+}
+
+// These public macros are used in preprocessor expressions by existing callers.
+#if SIMPLER_ERROR_READY_QUEUE_OVERFLOW != SIMPLER_SHORT_READY_QUEUE_OVERFLOW
+#if SIMPLER_ERROR_READY_QUEUE_OVERFLOW != 200101 || SIMPLER_ERROR_READY_QUEUE_BUDGET != 100201 || \
+    SIMPLER_ERROR_EXPLICIT_ORCH_FATAL != 101001 || SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE != 200302
+#error "A2/A3 runtime error constants must expand to their classified numbers"
+#endif
+#else
+#if SIMPLER_ERROR_READY_QUEUE_OVERFLOW != 104 || SIMPLER_ERROR_READY_QUEUE_BUDGET != 104 || \
+    SIMPLER_ERROR_EXPLICIT_ORCH_FATAL != 9 || SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE != 106
+#error "short-code runtime error constants must retain their numbers"
+#endif
+#endif
+
+TEST(RuntimeErrorNames, LookupUsesThePlatformsContract) {
+    EXPECT_STREQ(error_name(105), "KERNEL_INVALID_OUTPUT");
+    EXPECT_STREQ(error_name(106), "KERNEL_INDEX_OUT_OF_RANGE");
+    EXPECT_STREQ(error_name(107), "KERNEL_NON_FINITE_VALUE");
+    if (std::strcmp(SIMPLER_PLATFORM_NAME, "a5sim") == 0) {
+        EXPECT_STREQ(error_name(300204), "unknown");
+        EXPECT_STREQ(error_name(300205), "unknown");
+        EXPECT_STREQ(error_name(200302), "unknown");
+        EXPECT_TRUE(is_blank(error_desc(200302)));
+        EXPECT_TRUE(is_blank(error_hint(200302)));
+        EXPECT_STREQ(error_name(100201), "unknown");
+        EXPECT_STREQ(error_name(9), "EXPLICIT_ORCH_FATAL");
+        return;
+    }
+    EXPECT_STREQ(error_name(300204), "TMR_INSTANCE_CREATE_FAILED");
+    EXPECT_STREQ(error_name(300205), "TMR_INSTANCE_RESET_FAILED");
+    EXPECT_STREQ(error_name(104), "READY_QUEUE_OVERFLOW");
+    EXPECT_STREQ(error_name(101001), "EXPLICIT_ORCH_FATAL");
+    EXPECT_STREQ(error_name(200302), "KERNEL_INDEX_OUT_OF_RANGE");
+    EXPECT_STREQ(error_name(100201), "READY_QUEUE_BUDGET");
+    EXPECT_STRNE(error_desc(104), error_desc(200101));
+    EXPECT_STREQ(error_name(200101), "READY_QUEUE_OVERFLOW");
+    EXPECT_STREQ(error_name(207001), "unknown");  // ACL, not Simpler.
+}
+
+TEST(RuntimeErrorNames, ExistingSelectionAndHostControlStatuses) {
+    EXPECT_EQ(
+        runtime_status_from_error_codes(SIMPLER_ERROR_FLOW_CONTROL_DEADLOCK, SIMPLER_ERROR_SCHEDULER_TIMEOUT),
+        -SIMPLER_ERROR_FLOW_CONTROL_DEADLOCK
+    );
+    EXPECT_EQ(runtime_status_from_error_code(-200201), -200201);
+    EXPECT_EQ(SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL, -1005);
+    EXPECT_EQ(SIMPLER_RUNTIME_ERR_RESOURCE_WAIT, -1006);
+    EXPECT_EQ(SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE, -1008);
+    EXPECT_EQ(SIMPLER_NATIVE_RUN_CANCELLED, -1013);
+    EXPECT_EQ(SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE, -1007);
 }
 
 TEST(RuntimeErrorNames, NoErrorIsNotAnError) {
@@ -109,17 +155,24 @@ TEST(RuntimeErrorNames, StatusAndLogAgreeWhenBothFieldsAreSet) {
         latched_error_code(SIMPLER_ERROR_INVALID_ARGS, SIMPLER_ERROR_SCHEDULER_TIMEOUT), SIMPLER_ERROR_INVALID_ARGS
     );
     EXPECT_STREQ(latched_error_field(SIMPLER_ERROR_INVALID_ARGS, SIMPLER_ERROR_SCHEDULER_TIMEOUT), "orch_error_code");
-    EXPECT_EQ(runtime_status_from_error_codes(SIMPLER_ERROR_INVALID_ARGS, SIMPLER_ERROR_SCHEDULER_TIMEOUT), -5);
-    EXPECT_EQ(runtime_status_from_error_codes(0, SIMPLER_ERROR_READY_QUEUE_OVERFLOW), -104);
+    EXPECT_EQ(
+        runtime_status_from_error_codes(SIMPLER_ERROR_INVALID_ARGS, SIMPLER_ERROR_SCHEDULER_TIMEOUT),
+        -SIMPLER_ERROR_INVALID_ARGS
+    );
+    EXPECT_EQ(
+        runtime_status_from_error_codes(0, SIMPLER_ERROR_READY_QUEUE_OVERFLOW), -SIMPLER_ERROR_READY_QUEUE_OVERFLOW
+    );
     EXPECT_EQ(runtime_status_from_error_code(-104), -104);
 }
 
+#ifdef SIMPLER_STALL_DETAIL_RUNNING_STALLED
 // The stall sub-class already had a name table; keep it and the error table consistent so a
 // SCHEDULER_TIMEOUT annotation and its sub_class= line cannot disagree.
 TEST(RuntimeErrorNames, StallDetailStillNamed) {
     EXPECT_STREQ(stall_detail_name(SIMPLER_STALL_DETAIL_RUNNING_STALLED), "S1:running-stalled");
     EXPECT_STREQ(stall_detail_name(SIMPLER_STALL_DETAIL_UNKNOWN), "unknown:accounting/corruption");
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // ACL / RT codes (host side)

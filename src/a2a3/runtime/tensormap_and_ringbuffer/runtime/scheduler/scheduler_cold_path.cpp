@@ -51,7 +51,7 @@ LoopAction SchedulerContext::handle_orchestrator_exit(
             "completed_tasks=%d, total_tasks=%d",
             thread_idx, orch_err, completed_tasks_.load(std::memory_order_relaxed), total_tasks_
         );
-        if (orch_err == SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT) {
+        if (header->has_tensor_wait_timeout()) {
             log_owned_dispatch_records(thread_idx, StallDumpReport::Shutdown);
         }
         emergency_shutdown(runtime, thread_idx);
@@ -98,7 +98,7 @@ LoopAction SchedulerContext::check_idle_fatal_error(int32_t thread_idx, SharedMe
     int32_t orch_err = header->orch_error_code.load(std::memory_order_acquire);
     if (orch_err != SIMPLER_ERROR_NONE) {
         LOG_ERROR("Thread %d: Fatal error detected (code=%d), sending EXIT_SIGNAL to all cores", thread_idx, orch_err);
-        if (orch_err == SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT) {
+        if (header->has_tensor_wait_timeout()) {
             log_owned_dispatch_records(thread_idx, StallDumpReport::Shutdown);
         }
         emergency_shutdown(runtime, thread_idx);
@@ -499,7 +499,7 @@ int32_t SchedulerContext::handle_timeout_exit(
         if (sched_error != SIMPLER_ERROR_NONE) note_scheduler_reporter(header, thread_idx);
         if (done) return scheduler_timeout_status(header);
         if (orch_error != SIMPLER_ERROR_NONE || sched_error != SIMPLER_ERROR_NONE) {
-            if (orch_error == SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT) {
+            if (header->has_tensor_wait_timeout()) {
                 log_owned_dispatch_records(thread_idx, StallDumpReport::Shutdown);
             }
             emergency_shutdown(runtime, thread_idx, idle_iterations, last_progress_count);
@@ -863,9 +863,11 @@ void SchedulerContext::drain_cancelled_run(uint64_t deadline, KernelErrorCleanup
         result.async_error = SIMPLER_ERROR_ASYNC_COMPLETION_INVALID;
         return;
     }
+    const auto *header = sched_->sm_header;
+    const int32_t orch_error = header != nullptr ? header->orch_error_code.load() : 0;
     const bool incomplete_tracking =
-        sched_->sm_header != nullptr && (is_async_tracking_error(sched_->sm_header->orch_error_code.load()) ||
-                                         is_async_tracking_error(sched_->sm_header->sched_error_code.load()));
+        header != nullptr && ((!header->is_application_error(orch_error) && is_async_tracking_error(orch_error)) ||
+                              is_async_tracking_error(header->sched_error_code.load()));
     // No completion or release callback is allowed here. The failed graph's
     // dependencies stay unsatisfied while outstanding hardware readers finish.
     auto retire = [&](CompletionCondition &condition, TaskId task, uint32_t source, int32_t core) {
@@ -1472,8 +1474,7 @@ void SchedulerContext::emergency_shutdown(
         shutdown_path_.store(ShutdownPath::Retiring, std::memory_order_release);
     } else {
         const auto *header = sched_ != nullptr ? sched_->sm_header : nullptr;
-        const bool tensor_timeout = header != nullptr && header->orch_error_code.load(std::memory_order_acquire) ==
-                                                             SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT;
+        const bool tensor_timeout = header != nullptr && header->has_tensor_wait_timeout();
         log_shutdown_stall_snapshot(
             -1, 0, completed_tasks_.load(std::memory_order_relaxed),
             tensor_timeout ? "tensor_data_timeout" : "fatal_shutdown"
