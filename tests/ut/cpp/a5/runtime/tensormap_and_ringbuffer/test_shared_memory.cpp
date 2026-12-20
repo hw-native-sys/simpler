@@ -261,10 +261,10 @@ TEST(RuntimeArenaLayout, PerRingConfigInitializesRuntimeComponents) {
     std::memset(sm, 0, static_cast<size_t>(sm_size));
 
     std::vector<char> gm(static_cast<size_t>(total_heap));
-    RuntimeContext *rt = runtime_init_instance(runtime_arena, layout, MODE_EXECUTE, sm, gm.data());
+    RuntimeContext *rt = runtime_init_instance(runtime_arena, layout, sm, gm.data());
     ASSERT_NE(rt, nullptr);
 
-    EXPECT_EQ(rt->gm_heap_size, total_heap);
+    EXPECT_EQ(rt->orchestrator.gm_heap_base, gm.data());
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
         EXPECT_EQ(layout.sizing.task_window_sizes[r], ws[r]);
         EXPECT_EQ(layout.sizing.heap_sizes[r], heaps[r]);
@@ -345,7 +345,7 @@ TEST(RuntimeArenaLayout, RejectsOverflowingPerRingHeapSum) {
 
     char sm = 0;
     char gm = 0;
-    EXPECT_EQ(runtime_init_instance(runtime_arena, layout, MODE_EXECUTE, &sm, &gm), nullptr);
+    EXPECT_EQ(runtime_init_instance(runtime_arena, layout, &sm, &gm), nullptr);
 
     OrchestratorState orch{};
     EXPECT_FALSE(orch.init_data_from_layout(layout.offsets.orch, runtime_arena, &sm, &gm, heaps, ws));

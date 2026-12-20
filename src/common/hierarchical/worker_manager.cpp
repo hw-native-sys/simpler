@@ -1047,7 +1047,7 @@ void WorkerThread::progress() {
 }
 
 std::optional<WorkerEndpointProgress>
-WorkerThread::fail_submission_locked(const WorkerDispatch &dispatch, const std::string &reason) {
+WorkerThread::fail_submission_locked(const WorkerDispatch &dispatch, std::string reason) {
     shutdown_.store(true, std::memory_order_release);
     bool endpoint_owned = false;
     try {
@@ -1055,7 +1055,16 @@ WorkerThread::fail_submission_locked(const WorkerDispatch &dispatch, const std::
     } catch (...) {
         endpoint_->request_progress_stop();
     }
-    if (endpoint_owned) return std::nullopt;
+    if (endpoint_owned) {
+        // Stop further local publications without returning this member's credits.
+        auto *task = ring_->slot_state(dispatch.task_slot);
+        if (task && task->is_group() && task->worker_type == WorkerType::NEXT_LEVEL &&
+            caps().kind == WorkerEndpointKind::LOCAL_MAILBOX) {
+            std::lock_guard<std::mutex> lk(task->group_mu);
+            task->record_group_failure_locked(dispatch.group_index, std::move(reason));
+        }
+        return std::nullopt;
+    }
     WorkerEndpointProgress progress;
     progress.kind = WorkerProgressKind::COMPLETED;
     progress.dispatch = dispatch;

@@ -1173,8 +1173,7 @@ private:
     void release_lane(size_t lane_index, uint64_t dispatch_id);
     void release_lane_unconditional(size_t lane_index);
     void finish_progress_dispatch(const WorkerEndpointProgress &progress);
-    std::optional<WorkerEndpointProgress>
-    fail_submission_locked(const WorkerDispatch &dispatch, const std::string &reason);
+    std::optional<WorkerEndpointProgress> fail_submission_locked(const WorkerDispatch &dispatch, std::string reason);
     void fail_progress_driver(const std::string &reason) noexcept;
 };
 

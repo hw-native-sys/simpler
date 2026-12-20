@@ -191,11 +191,7 @@ void mark_group_members_skipped(TaskSlotState &s, const std::string &message) {
         s.group_member_states.swap(member_states);
         s.group_member_outcomes.swap(member_outcomes);
     }
-    if (!s.group_failed) {
-        s.group_failed = true;
-        s.group_first_failure_index = -1;
-        s.group_first_failure_message.swap(first_failure_message);
-    }
+    s.record_group_failure_locked(-1, std::move(first_failure_message));
     for (int32_t i = 0; i < group_size; ++i) {
         GroupMemberState &member_state = s.group_member_states[static_cast<size_t>(i)];
         if (member_state == GroupMemberState::SUCCESS || member_state == GroupMemberState::FAILED ||

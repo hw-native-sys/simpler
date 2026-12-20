@@ -242,34 +242,10 @@ runtime_reserve_layout(DeviceArena &arena, uint64_t task_capacity, const ReadyQu
     return layout;
 }
 
-/**
- * Populate the prebuilt runtime-arena image in place (host build path).
- *
- * Value-initializes the RuntimeContext header at layout.off_runtime and initializes the
- * scheduler (ready / sync / dummy / graph queues) against the device SM. The
- * orchestrator is a host-owned object that the host-orch path
- * (run_host_orchestration) stands up against the host SM on its own OrchContext,
- * so no field here names it. Caller must follow up with
- * runtime_wire_arena_pointers. Returns the arena-resident RuntimeContext*, or
- * nullptr on failure.
- */
-RuntimeContext *runtime_init_data_from_layout(
-    DeviceArena &arena, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base, uint64_t /*sm_size*/
-) {
+RuntimeContext *runtime_init_data_from_layout(DeviceArena &arena, const RuntimeArenaLayout &layout) {
     static_assert(std::is_trivially_destructible_v<RuntimeContext>);
     auto *rt = ::new (arena.region_ptr(layout.off_runtime)) RuntimeContext{};
-
-    // The ops table and the orchestrator are not here at all: they live on the
-    // host-side OrchContext, so nothing host-only travels in this image.
-    rt->mode = mode;
-    rt->total_cycles = 0;
-
-    // The scheduler and sm_handle are deliberately left alone: they live in the
-    // device-only zone, so their bytes never travel; the AICPU initializes them at
-    // boot. Writing them here would be writing an initialization pattern that
-    // nothing reads.
-    (void)sm_dev_base;
-
+    rt->prebuilt_layout = layout;
     return rt;
 }
 

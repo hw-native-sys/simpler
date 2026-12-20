@@ -217,20 +217,5 @@ static const OrchOps s_orch_ops = {
     },
 };
 
-// =============================================================================
-// Runtime Lifecycle
-// =============================================================================
-//
-// Layout / init_data / wire / destroy live in
-// host_build_graph/shared/runtime_init.cpp so the host build can pre-populate the
-// prebuilt arena image. Binding the ops table is host-only: the bind installs it
-// for the orchestration .so and clears the field again before the RuntimeContext
-// travels, so the device never receives a host address here.
-
+// Only the Host orchestration context holds the ops table.
 void orch_bind_ops(OrchContext *ctx) { ctx->ops = &s_orch_ops; }
-
-void runtime_set_mode(RuntimeContext *runtime, RuntimeMode mode) {
-    if (runtime) {
-        runtime->mode = mode;
-    }
-}

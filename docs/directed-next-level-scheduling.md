@@ -45,17 +45,21 @@ A task's target and queue never change after submission. Tasks that are READY
 at submission and tasks released by a completing dependency use the same
 routing operation.
 
-Each Scheduler iteration:
+For the active run, the scheduler checks the group FIFO head first.
+It claims the group once every target has a free active lane and request
+capacity. A blocked head reserves its targets against new singles. Other
+workers can dispatch singles. Later groups stay queued and reserve nothing.
+The scheduler checks the shared SUB FIFO before dispatching directed SUB tasks.
 
-- checks the group FIFO head and either launches every member together or
-  reserves all of its target workers until the complete set is idle;
-- dispatches the head of each idle, unreserved worker's single FIFO;
-- checks the shared SUB FIFO before dispatching directed SUB tasks to idle targets.
+For a successor, a local group can stage while the active lanes are busy.
+Each target must have a free staged lane and request frame. Earlier tasks
+for that target must already be published.
 
-Only the group FIFO head reserves workers. A reservation blocks new singles on
-the group's targets while their running work drains; singles on other workers
-continue normally. The reservation is released when the complete group
-launches. Later groups remain behind the FIFO head and do not reserve workers.
+On A5, [ordered activation](comm-domain.md#declaring-domains-for-early-enqueue)
+requires matching chip sets, acceptance of every predecessor dispatch
+without a known error, and native preparation on every successor chip.
+Member order can differ across runs. In each run, `workers[i]` receives
+`args_list[i]`.
 
 ## Invariants
 

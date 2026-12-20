@@ -25,7 +25,7 @@
 #include "tensormap.h"
 #include "scheduler/scheduler.h"
 
-static bool sum_ring_heap_sizes(const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], uint64_t *total) {
+static bool validate_ring_heap_sizes(const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH]) {
     uint64_t sum = 0;
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
         if (heap_sizes[r] > std::numeric_limits<uint64_t>::max() - sum) {
@@ -34,7 +34,6 @@ static bool sum_ring_heap_sizes(const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], 
         }
         sum += heap_sizes[r];
     }
-    *total = sum;
     return true;
 }
 
@@ -370,11 +369,7 @@ bool OrchestratorState::init_data_from_layout(
 
     orch->sm_header = reinterpret_cast<SharedMemoryHeader *>(sm_dev_base);
     orch->gm_heap_base = gm_heap;
-    uint64_t total_heap_size = 0;
-    if (!sum_ring_heap_sizes(heap_sizes, &total_heap_size)) {
-        return false;
-    }
-    orch->gm_heap_size = total_heap_size;
+    if (!validate_ring_heap_sizes(heap_sizes)) return false;
     orch->fatal = false;
 
     auto *orch_err = sm_layout::orch_error_code_addr(sm_dev_base);
@@ -572,7 +567,7 @@ static void enable_publication_batching_if_safe(RuntimeContext *rt) {
 }
 
 RuntimeContext *runtime_init_instance(
-    DeviceArenaView arena, const RuntimeArenaLayout &layout, RuntimeMode mode, void *sm_dev_base, void *gm_heap_dev_base
+    DeviceArenaView arena, const RuntimeArenaLayout &layout, void *sm_dev_base, void *gm_heap_dev_base
 ) {
     static_assert(std::is_trivially_destructible_v<RuntimeContext>);
     const auto &heap_sizes = layout.sizing.heap_sizes;
@@ -581,16 +576,7 @@ RuntimeContext *runtime_init_instance(
     auto *sm_wrap = static_cast<SharedMemoryHandle *>(arena.region_ptr(layout.offsets.off_sm_handle));
     memset(sm_wrap, 0, sizeof(*sm_wrap));
 
-    // rt->ops is filled by the AICPU at boot.
-    rt->mode = mode;
     rt->gm_heap = gm_heap_dev_base;
-    uint64_t total_heap_size = 0;
-    if (!sum_ring_heap_sizes(heap_sizes, &total_heap_size)) {
-        return nullptr;
-    }
-    rt->gm_heap_size = total_heap_size;
-    rt->gm_heap_owned = false;
-    rt->total_cycles = 0;
 
     if (!rt->orchestrator.init_data_from_layout(
             layout.offsets.orch, arena, sm_dev_base, gm_heap_dev_base, heap_sizes, layout.sizing.task_window_sizes
@@ -623,8 +609,7 @@ int runtime_create_instance(const RuntimeInstanceArgs &args) {
     }
     auto *sm = reinterpret_cast<void *>(args.sm);
     auto *rt = runtime_init_instance(
-        DeviceArenaView(reinterpret_cast<void *>(args.arena)), args.layout, MODE_EXECUTE, sm,
-        reinterpret_cast<void *>(args.heap)
+        DeviceArenaView(reinterpret_cast<void *>(args.arena)), args.layout, sm, reinterpret_cast<void *>(args.heap)
     );
     if (rt == nullptr) return -1;
     const auto &sizing = args.layout.sizing;
@@ -649,9 +634,6 @@ bool runtime_reset_for_reuse(RuntimeContext *rt, void *sm_base) {
     auto &mailbox = *rt->aicore_mailbox;
     mailbox.tail.store(mailbox.head.load(std::memory_order_acquire), std::memory_order_release);
     rt->pending_scope_mode = ScopeMode::AUTO;
-    rt->total_cycles = 0;
-    rt->gm_heap_owned = false;
-    rt->gm_heap_size = rt->orchestrator.gm_heap_size;
     rt->orchestrator.reset_for_reuse(layout.offsets.orch);
     rt->scheduler.reset_for_reuse();
     return true;

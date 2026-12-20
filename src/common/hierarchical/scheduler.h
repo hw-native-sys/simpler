@@ -219,9 +219,11 @@ private:
     void dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, bool prepared, bool active_prepare = false);
     bool use_active_cohort_prepare(const std::optional<RunId> &run_snapshot, const WorkerThread *worker) const;
     void release_active_cohort_if_ready(RunId active_run, const NextLevelGroupDispatchResult &group_result);
-    void dispatch_preparable_next_level_singles();
+    void dispatch_preparable_next_level();
     void stage_preparable_run(RunId run_id);
-    NextLevelGroupDispatchResult dispatch_next_level_group(const std::optional<RunId> &run_snapshot);
+    bool can_stage_on_worker(RunId run_id, WorkerThread *worker, int32_t worker_id) const;
+    NextLevelGroupDispatchResult
+    dispatch_next_level_group(const std::optional<RunId> &run_snapshot, bool prepare_only = false);
     bool dispatch_next_level_singles(
         const std::unordered_set<int32_t> &reserved_worker_ids, const std::optional<RunId> &run_snapshot,
         bool verify_group_barrier

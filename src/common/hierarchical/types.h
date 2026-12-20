@@ -159,6 +159,7 @@ struct RunState {
     std::vector<uint64_t> domain_resources;
     // Nonempty only for retained runs with one eligible callable per participating chip.
     std::vector<int32_t> ordered_chips;
+    bool has_next_level_group{false};
     bool activation_held{false};
     bool enqueue_before_success{false};
     bool resource_sealed{false};
@@ -524,9 +525,17 @@ struct TaskSlotState {
     std::atomic<int32_t> group_terminal_count{0};
     int32_t pending_host_prepares{0};
     size_t retained_stage_bytes{0};
-    bool group_failed{false};
+    std::atomic<bool> group_failed{false};
     int32_t group_first_failure_index{-1};
     std::string group_first_failure_message;
+
+    // Writers hold group_mu. A failed publication can precede the endpoint's terminal event.
+    void record_group_failure_locked(int32_t index, std::string message) noexcept {
+        if (group_failed.load(std::memory_order_relaxed)) return;
+        group_first_failure_index = index;
+        group_first_failure_message.swap(message);
+        group_failed.store(true, std::memory_order_release);
+    }
 
     bool is_group() const { return is_group_; }
     int32_t group_size() const { return is_group_ ? static_cast<int32_t>(task_args_list.size()) : 1; }

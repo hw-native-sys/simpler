@@ -208,9 +208,8 @@ struct PreparedRingOffsets {
 struct PreparedRunLayout {
     PreparedRingOffsets rings[CHIP_MAX_RING_DEPTH];
     uint64_t sm_bytes;
-    uint64_t heap_bytes;
 };
-static_assert(sizeof(PreparedRunLayout) == 24 * CHIP_MAX_RING_DEPTH + 16);
+static_assert(sizeof(PreparedRunLayout) == 24 * CHIP_MAX_RING_DEPTH + 8);
 static_assert(std::is_trivially_copyable_v<PreparedRunLayout> && std::is_standard_layout_v<PreparedRunLayout>);
 
 /**
