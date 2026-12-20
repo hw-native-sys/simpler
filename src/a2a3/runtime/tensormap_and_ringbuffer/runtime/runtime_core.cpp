@@ -379,9 +379,3 @@ void runtime_bind_execution(RuntimeContext *rt, int32_t aic_count, int32_t aiv_c
     rt->orchestrator.total_cluster_count = aic_count;
     rt->orchestrator.total_aiv_count = aiv_count;
 }
-
-void runtime_set_mode(RuntimeContext *rt, RuntimeMode mode) {
-    if (rt) {
-        rt->mode = mode;
-    }
-}

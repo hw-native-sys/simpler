@@ -31,17 +31,14 @@ TEST(PreparedLayout, MatchesExistingLayoutForUnequalRings) {
     auto key = sizing_key();
     PreparedRunLayout plan{};
     ASSERT_TRUE(build_prepared_run_layout(key, plan));
-    uint64_t heap_total = 0;
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
         const auto expected = sm_layout::ring_segment_offsets(key.task_window_sizes, r);
         EXPECT_EQ(plan.rings[r].descriptors, expected.descriptors);
         EXPECT_EQ(plan.rings[r].payloads, expected.payloads);
         EXPECT_EQ(plan.rings[r].slot_states, expected.slot_states);
-        heap_total += key.heap_sizes[r];
     }
     EXPECT_EQ(plan.sm_bytes, SharedMemoryHandle::calculate_size_per_ring(key.task_window_sizes));
-    EXPECT_EQ(plan.heap_bytes, heap_total);
-    EXPECT_EQ(sizeof(plan), 112U);
+    EXPECT_EQ(sizeof(plan), 104U);
 }
 
 TEST(PreparedLayout, RejectsOverflowWithoutPublishingPartialPlan) {
@@ -74,9 +71,12 @@ protected:
         const auto off = sm_arena.reserve(layout.prepared.sm_bytes, CHIP_ALIGN_SIZE);
         ASSERT_NE(sm_arena.commit(), nullptr);
         sm = sm_arena.region_ptr(off);
-        heap.resize(layout.prepared.heap_bytes);
+        uint64_t total_heap = 0;
+        for (const auto bytes : key.heap_sizes)
+            total_heap += bytes;
+        heap.resize(total_heap);
         ASSERT_NE(arena.commit(), nullptr);
-        rt = runtime_init_instance(arena, layout, MODE_SIMULATE, sm, heap.data());
+        rt = runtime_init_instance(arena, layout, sm, heap.data());
         ASSERT_NE(rt, nullptr);
         ASSERT_TRUE(rt->sm_handle->init_per_ring(sm, layout.prepared.sm_bytes, key.task_window_sizes, key.heap_sizes));
     }
@@ -131,9 +131,7 @@ protected:
         orch.scope_stack_top = 2;
         orch.total_cluster_count = 24;
         orch.total_aiv_count = 48;
-        rt->gm_heap_size = 1;
-        rt->gm_heap_owned = true;
-        rt->total_cycles = 999;
+        rt->pending_scope_mode = ScopeMode::MANUAL;
         for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
             std::fill_n(orch.fanin_seen_epoch[r], key.task_window_sizes[r], 17U);
             std::fill_n(orch.tensor_map.task_entry_head_epochs[r], key.task_window_sizes[r], 17U);
@@ -154,10 +152,7 @@ protected:
         EXPECT_EQ(orch.scope_stack_top, -1);
         EXPECT_EQ(orch.total_cluster_count, 0);
         EXPECT_EQ(orch.total_aiv_count, 0);
-        EXPECT_EQ(rt->gm_heap_size, layout.prepared.heap_bytes);
-        EXPECT_EQ(orch.gm_heap_size, layout.prepared.heap_bytes);
-        EXPECT_FALSE(rt->gm_heap_owned);
-        EXPECT_EQ(rt->total_cycles, 0U);
+        EXPECT_EQ(orch.gm_heap_base, heap.data());
         EXPECT_EQ(rt->pending_scope_mode, ScopeMode::AUTO);
         for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
             EXPECT_EQ(orch.rings[r].task_allocator.task_head(), 0);

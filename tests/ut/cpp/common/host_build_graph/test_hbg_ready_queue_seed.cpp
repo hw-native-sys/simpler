@@ -259,9 +259,9 @@ TEST(HbgReadyQueueSizing, ColdHeaderInitializationReusesStorageWithoutTouchingDe
     ASSERT_NE(arena.commit(), nullptr);
     std::memset(arena.base(), 0xA5, arena.total_size());
     for (int round = 0; round < 2; ++round) {
-        auto *runtime = runtime_init_data_from_layout(arena, layout, MODE_EXECUTE, nullptr, 0);
+        auto *runtime = runtime_init_data_from_layout(arena, layout);
         ASSERT_EQ(runtime, arena.region_ptr(layout.off_runtime));
-        EXPECT_EQ(runtime->total_cycles, 0);
+        EXPECT_EQ(runtime->prebuilt_layout.off_runtime, layout.off_runtime);
         EXPECT_EQ(runtime->inline_completed_tasks, 0);
         EXPECT_EQ(runtime->scheduler, nullptr);
         EXPECT_EQ(runtime->sm_handle, nullptr);
@@ -269,7 +269,7 @@ TEST(HbgReadyQueueSizing, ColdHeaderInitializationReusesStorageWithoutTouchingDe
         const auto *bytes = static_cast<const uint8_t *>(arena.base());
         for (size_t i = 0; i < layout.off_copied_begin; ++i)
             ASSERT_EQ(bytes[i], 0xA5);
-        runtime->total_cycles = 91;
+        runtime->prebuilt_layout.off_runtime = 0;
         runtime->inline_completed_tasks = 17;
     }
 }
@@ -288,7 +288,7 @@ TEST(HbgReadyQueueSizing, ReadyQueueSeedPreservesTheCopiedRuntimeAndSharedMemory
     ASSERT_EQ(tail_offset, layout.off_copied_end);
     ASSERT_NE(arena.commit(), nullptr);
     std::memset(arena.base(), 0xA5, arena.total_size());
-    auto *runtime = runtime_init_data_from_layout(arena, layout, MODE_EXECUTE, nullptr, 0);
+    auto *runtime = runtime_init_data_from_layout(arena, layout);
     ASSERT_NE(runtime, nullptr);
     runtime_wire_arena_pointers(arena, layout, runtime);
     EXPECT_EQ(runtime->scheduler, arena.region_ptr(layout.off_scheduler));
@@ -337,7 +337,7 @@ TEST(HbgReadyQueueSizing, ReachablePopulationsSizeEachQueueRegion) {
     EXPECT_LT(layout.arena_size, limit_layout.arena_size);
 
     ASSERT_NE(arena.commit(), nullptr);
-    auto *runtime = runtime_init_data_from_layout(arena, layout, MODE_EXECUTE, nullptr, 0);
+    auto *runtime = runtime_init_data_from_layout(arena, layout);
     ASSERT_NE(runtime, nullptr);
     runtime_wire_arena_pointers(arena, layout, runtime);
     auto &queue = runtime->scheduler->ready_queues[0];
@@ -391,9 +391,8 @@ TEST(HbgReadyQueueSeed, DirtyDeviceRebindPreservesThePopulatedGraphAndExternalIn
     ASSERT_TRUE(tasks.is_completed(hidden.task_id().local_id()));
     ASSERT_FALSE(tasks.is_completed(task.task_id().local_id()));
 
-    auto *runtime = runtime_init_data_from_layout(arena, layout, MODE_EXECUTE, sm, sm_bytes);
+    auto *runtime = runtime_init_data_from_layout(arena, layout);
     ASSERT_NE(runtime, nullptr);
-    runtime->prebuilt_layout = layout;
     runtime_wire_arena_pointers(arena, layout, runtime);
     auto *copied = static_cast<uint8_t *>(arena.region_ptr(layout.off_copied_begin));
     const size_t copied_bytes = layout.off_copied_end - layout.off_copied_begin;
