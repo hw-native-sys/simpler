@@ -207,17 +207,49 @@ struct alignas(64) ChipTensorMapEntry {
 
         // -------- L1: byte-range intersection (O(1) fast reject) --------
         const uint64_t in_begin = input.start_offset;
-        const uint64_t in_end = input.start_offset + input.extent_elem();
+        const uint64_t in_extent = input.extent_elem();
         const uint64_t ent_begin = start_offset;
-        const uint64_t ent_end = start_offset + effective_extent_elem();
-        Segment in_range_bytes{in_begin, in_end};
-        Segment ent_range_bytes{ent_begin, ent_end};
-        if (!in_range_bytes.line_segment_intersection(ent_range_bytes)) {
+        const uint64_t ent_extent = effective_extent_elem();
+        if (in_extent == 0 || ent_extent == 0) {
             return OverlapStatus::NO_OVERLAP;
+        }
+        const uint64_t elem_size = get_element_size(dtype);
+        if (elem_size == 0) {
+            return OverlapStatus::OTHER;
+        }
+        if (input.dtype == dtype) {
+            if (in_extent <= UINT64_MAX - in_begin && ent_extent <= UINT64_MAX - ent_begin) {
+                Segment in_range{in_begin, in_begin + in_extent};
+                Segment ent_range{ent_begin, ent_begin + ent_extent};
+                if (!in_range.line_segment_intersection(ent_range)) {
+                    return OverlapStatus::NO_OVERLAP;
+                }
+            }
+        } else {
+            const uint64_t in_elem_size = get_element_size(input.dtype);
+            if (in_elem_size == 0) {
+                return OverlapStatus::OTHER;
+            }
+            if (in_begin <= UINT64_MAX / in_elem_size && ent_begin <= UINT64_MAX / elem_size &&
+                in_extent <= UINT64_MAX / in_elem_size && ent_extent <= UINT64_MAX / elem_size) {
+                const uint64_t in_byte_begin = in_begin * in_elem_size;
+                const uint64_t ent_byte_begin = ent_begin * elem_size;
+                const uint64_t in_byte_extent = in_extent * in_elem_size;
+                const uint64_t ent_byte_extent = ent_extent * elem_size;
+                if (in_byte_extent <= UINT64_MAX - in_byte_begin &&
+                    ent_byte_extent <= UINT64_MAX - ent_byte_begin) {
+                    Segment in_range_bytes{in_byte_begin, in_byte_begin + in_byte_extent};
+                    Segment ent_range_bytes{ent_byte_begin, ent_byte_begin + ent_byte_extent};
+                    if (!in_range_bytes.line_segment_intersection(ent_range_bytes)) {
+                        return OverlapStatus::NO_OVERLAP;
+                    }
+                }
+            }
+            return OverlapStatus::OTHER;
         }
 
         // -------- L2 prereqs: same axis layout? --------
-        if (input.dtype != dtype || input.ndims != ndims || ndims == 0) {
+        if (input.ndims != ndims || ndims == 0) {
             return OverlapStatus::OTHER;
         }
         for (uint32_t i = 0; i < ndims; i++) {
@@ -256,24 +288,24 @@ struct alignas(64) ChipTensorMapEntry {
         for (uint32_t i = 1; i < ndims; i++) {
             ref_shapes[i] = strides[i - 1] / strides[i];
         }
-        const uint64_t elem_size = get_element_size(dtype);
-        if (elem_size == 0) return OverlapStatus::OTHER;
         const uint64_t numel_storage = input.buffer.size / elem_size;
         const uint32_t stride0 = strides[0];  // > 0 by simpler::tmr::Tensor invariant
         if (numel_storage % stride0 != 0) return OverlapStatus::OTHER;
-        ref_shapes[0] = static_cast<uint32_t>(numel_storage / stride0);
+        const uint64_t ref_shape0 = numel_storage / stride0;
+        if (ref_shape0 > UINT32_MAX) return OverlapStatus::OTHER;
+        ref_shapes[0] = static_cast<uint32_t>(ref_shape0);
 
         // Decompose start_offset into row-major multi-dim offsets. By the same
         // relation strides[i] = prod(ref_shapes[i+1..]) so dividing by strides[i]
         // (no inner loop) yields each axis offset directly.
-        uint32_t in_offsets[MAX_TENSOR_DIMS] = {};
-        uint32_t ent_offsets[MAX_TENSOR_DIMS] = {};
+        uint64_t in_offsets[MAX_TENSOR_DIMS] = {};
+        uint64_t ent_offsets[MAX_TENSOR_DIMS] = {};
         uint64_t in_remain = input.start_offset;
         uint64_t ent_remain = start_offset;
         for (uint32_t i = 0; i < ndims; i++) {
-            const uint32_t s = strides[i];
-            in_offsets[i] = static_cast<uint32_t>(in_remain / s);
-            ent_offsets[i] = static_cast<uint32_t>(ent_remain / s);
+            const uint64_t s = strides[i];
+            in_offsets[i] = in_remain / s;
+            ent_offsets[i] = ent_remain / s;
             in_remain %= s;
             ent_remain %= s;
         }
@@ -282,15 +314,19 @@ struct alignas(64) ChipTensorMapEntry {
         // Validate that each side fits within ref_shapes (defense in depth —
         // a well-formed view always satisfies this).
         for (uint32_t i = 0; i < ndims; i++) {
-            if (static_cast<uint64_t>(in_offsets[i]) + input.shapes[i] > ref_shapes[i]) return OverlapStatus::OTHER;
-            if (static_cast<uint64_t>(ent_offsets[i]) + shapes[i] > ref_shapes[i]) return OverlapStatus::OTHER;
+            if (in_offsets[i] > ref_shapes[i] || input.shapes[i] > ref_shapes[i] - in_offsets[i]) {
+                return OverlapStatus::OTHER;
+            }
+            if (ent_offsets[i] > ref_shapes[i] || shapes[i] > ref_shapes[i] - ent_offsets[i]) {
+                return OverlapStatus::OTHER;
+            }
         }
 
         // -------- L2 core: per-dim line-segment intersection --------
         bool input_contains_entry = true;
         for (uint32_t i = 0; i < ndims; i++) {
-            Segment in_seg{in_offsets[i], static_cast<uint64_t>(in_offsets[i]) + input.shapes[i]};
-            Segment ent_seg{ent_offsets[i], static_cast<uint64_t>(ent_offsets[i]) + shapes[i]};
+            Segment in_seg{in_offsets[i], in_offsets[i] + input.shapes[i]};
+            Segment ent_seg{ent_offsets[i], ent_offsets[i] + shapes[i]};
             if (!in_seg.line_segment_intersection(ent_seg)) {
                 return OverlapStatus::NO_OVERLAP;
             }
