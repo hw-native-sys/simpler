@@ -349,7 +349,6 @@ TEST_F(SchedulerStateTest, ConsumedNotCompletedState) {
     slot.fanout_refcount.store(1);
 
     sched.check_and_handle_consumed(slot);
-    // CAS fails because state is PENDING, not COMPLETED
     EXPECT_EQ(slot.task_state.load(), CHIP_TASK_PENDING);
 }
 

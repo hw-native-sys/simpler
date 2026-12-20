@@ -75,6 +75,7 @@ protected:
     static constexpr uint64_t HEAP_SIZE = 4096;
 
     std::vector<TaskDescriptor> descriptors;
+    ChipTaskSlotState slots[WINDOW_SIZE]{};
     alignas(64) uint8_t heap_buf[HEAP_SIZE]{};
     std::atomic<int32_t> current_index{0};
     std::atomic<int32_t> last_alive{0};
@@ -87,7 +88,9 @@ protected:
         current_index.store(0);
         last_alive.store(0);
         error_code.store(SIMPLER_ERROR_NONE);
-        allocator.init(descriptors.data(), WINDOW_SIZE, &current_index, &last_alive, heap_buf, HEAP_SIZE, &error_code);
+        allocator.init(
+            descriptors.data(), WINDOW_SIZE, &current_index, &last_alive, heap_buf, HEAP_SIZE, &error_code, slots
+        );
     }
 };
 
@@ -455,8 +458,8 @@ TEST_F(TaskAllocatorTest, TaskIdNearInt32Max) {
     current_index.store(INT32_MAX - 2);
     last_alive.store(INT32_MAX - 2);
     allocator.init(
-        descriptors.data(), WINDOW_SIZE, &current_index, &last_alive, heap_buf, HEAP_SIZE, &error_code,
-        /*slot_states=*/nullptr, /*initial_local_task_id=*/INT32_MAX - 2
+        descriptors.data(), WINDOW_SIZE, &current_index, &last_alive, heap_buf, HEAP_SIZE, &error_code, slots,
+        /*initial_local_task_id=*/INT32_MAX - 2
     );
 
     auto r1 = allocator.alloc(0);

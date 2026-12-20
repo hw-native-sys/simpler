@@ -161,7 +161,7 @@ void SharedMemoryHandle::init_header_per_ring(
     header->sched_stall_task_id.store(TaskId::invalid(), std::memory_order_relaxed);
     header->sched_stall_core.store(-1, std::memory_order_relaxed);
 
-    // No per-slot loop: prepare_task resets each slot when it allocates it, and
+    // No per-slot loop: TaskAllocator resets each slot before publishing it, and
     // the scheduler only scans submitted task_ids [last_task_alive,
     // current_task_index), so unsubmitted slots are never read. Per-boot reset
     // is just the header fields above; per-slot state is set lazily at submit.

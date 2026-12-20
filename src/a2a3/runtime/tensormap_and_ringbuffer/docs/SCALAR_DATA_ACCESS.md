@@ -98,12 +98,12 @@ set_tensor_data(tensor, 1, idx, 9.0f, &dep, 1);
   (`TaskAllocator::task_head()`) — the task must already be submitted in this
   run. Any other value is `SIMPLER_ERROR_INVALID_ARGS`, and the accessor does
   not touch memory.
-- A declared task that has already been consumed adds no wait: consumption
-  requires completion and release of the scope reference and all retained
-  consumer references. The retirement watermark advances only over consumed
-  tasks. Before that watermark is published, `reset_for_reuse()` preserves
-  `CONSUMED` and clears retained-consumer counts, so neither wait can spin on
-  the reset slot. A descriptor local-id check also rejects a newer generation.
+- A consumed task adds no wait. It has completed, its scope has ended,
+  and all retained consumer references have been released. Until reuse, the slot
+  stays `CONSUMED` with `fanout_refcount == fanout_count`, so both waits
+  finish even before the scheduler publishes the retirement watermark.
+  Once the watermark passes the declared task, the accessor skips it.
+  A descriptor local-id check also rejects a newer generation.
 - The no-dependency overloads forward `nullptr, 0`, so existing calls without
   declared dependencies need no change.
 - The parameter exists only in `tensormap_and_ringbuffer`. `host_build_graph`

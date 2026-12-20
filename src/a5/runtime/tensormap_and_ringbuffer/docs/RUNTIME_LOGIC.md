@@ -186,12 +186,27 @@ The task ring manages task slot allocation with back-pressure flow control.
 ```text
 active_count = current_index - *last_alive_ptr
 if active_count < window_size - 1:
-    allocate slot, advance current_index
+    task_state[current_index & mask] = PENDING
+    current_index++
+    release_store(current_task_index, current_index)
 else:
     spin-wait (back-pressure from scheduler)
 ```
 
-**Reclamation**: Scheduler threads advance `last_task_alive` via lock-free CAS when the oldest task reaches state CONSUMED (4). This frees slots for reuse.
+The orchestrator resets each slot's scheduling fields once per allocation.
+On wrap it first acquires the slot's fanout lock. A scheduler can publish
+the retirement watermark while the owner of the previous task still holds
+that lock. First use initializes the lock without reading its storage.
+Storing `PENDING` before publishing the new head prevents a scheduler scan
+from treating the previous task's `CONSUMED` state as the new task's state.
+The scheduler can scan the state as soon as the ring head is published.
+Dispatch can use the task payload only after dependency wiring and ready
+publication. With orchestration profiling enabled, allocation wait time
+includes capacity stalls and subsequent lock contention exactly once.
+
+**Reclamation** advances `last_task_alive` across the contiguous prefix of
+consumed tasks. The scheduler leaves each slot's completion state and balanced
+fanout counts intact until the orchestrator reuses it.
 
 **Flow control**: When the ring is full, the orchestrator blocks until the scheduler advances `last_task_alive`. With a 16-slot `runtime_env.ring_task_window` and 208 tasks, slots are recycled ~13 times each.
 
@@ -246,42 +261,18 @@ This back-pressure is essential for correctness with small ring sizes — for ex
 
 ### 4.5 Deadlock Detection
 
-A ring that is **too small** can cause a **deadlock**. The root cause is the scope mechanism: each task's `fanout_count` includes a reference from its owning scope. The scope reference is only released when `scope_end()` runs — but `scope_end()` is called by the orchestrator, which is blocked waiting for ring space. This creates a circular dependency:
+A task can move from `COMPLETED` to `CONSUMED` only when
+`fanout_refcount == fanout_count`. The low 31 bits count consumers and the
+high bit represents the owning scope. With two consumers, both counters
+equal `0x80000002` after the consumers and the scope release their references.
 
-```text
-Orchestrator blocked on task_ring_alloc (ring full)
-    → needs scheduler to advance last_task_alive
-    → needs tasks to reach CONSUMED state (fanout_count == 0)
-    → needs scope_end() to release scope reference
-    → needs orchestrator to continue
-    → DEADLOCK
-```
-
-The runtime detects this automatically by counting spin iterations in the allocation functions:
-
-**Periodic BLOCKED warnings** (every 10,000 spins):
-
-```text
-[TaskRing] BLOCKED (Flow Control): current=208, last_alive=192, active=16/16 (100.0%), spins=10000
-[HeapRing] BLOCKED: requesting 4096 bytes, available=0, top=65536, tail=0, spins=10000
-```
-
-**Deadlock detection** (after 100,000 spins with no progress):
-
-```text
-FATAL: Flow Control Deadlock Detected!
-Task Ring is FULL and no progress after 100000 spins.
-  - Active tasks:  16
-  - Window size:   16
-Root Cause:
-  Tasks cannot transition to CONSUMED state because fanout_count
-  includes 1 for the owning scope, and scope_end() requires the
-  orchestrator to continue — creating a circular dependency.
-Solution:
-  Recommended: 32 (at least 2x current active tasks)
-```
-
-The FATAL message is logged to the device log and the process exits. The solution is to increase the ring size so that it can hold at least all tasks within the largest parallel scope. For example, if a scope submits 13 tasks, `task_window >= 14` is required (13 + 1 to distinguish full from empty).
+If the oldest task belongs to an open scope and the ring fills, the
+orchestrator cannot reach `scope_end()`. Even if every consumer has released
+its reference, the scope bit is missing from `fanout_refcount`. The scheduler
+cannot retire the task or advance `last_task_alive`, so allocation cannot
+resume. The allocator checks for this cycle when reclamation stalls. A
+500 ms no-progress timeout covers stalls that the open-scope check cannot
+identify.
 
 **Sizing guideline**: `task_window_size` must be larger than the maximum number of tasks in any single `SIMPLER_SCOPE`. A safe choice is `2 × max_tasks_per_scope` or simply the default 65536 for production.
 
@@ -360,20 +351,27 @@ When `OrchestratorState::submit_task` processes parameters:
 
 ## 6. Task Descriptor and States
 
-### 6.1 TaskDescriptor (Hot Path)
+### 6.1 TaskDescriptor and ChipTaskSlotState
 
 | Field | Description |
 | ----- | ----------- |
 | `task_id` | Canonical mixed-task ID (64-bit: `ring_id << 32 \| local_id`). See [MULTI_RING.md §3](MULTI_RING.md). |
 | `kernel_id[3]` | Per-slot kernel IDs: `[AIC, AIV0, AIV1]`; `INVALID_KERNEL_ID` = inactive |
-| `active_mask` | Bitmask of active subtask slots: `bit0=AIC`, `bit1=AIV0`, `bit2=AIV1` |
-| `completed_subtasks` | Atomic counter; each subtask increments on completion. Trigger condition: `completed_subtasks == total_required_subtasks` |
-| `fanin_count` | Number of producer dependencies (set by Orch-side wiring) |
-| `fanout_lock` | Per-task spinlock for concurrent fanout modification (used by Orch-side wiring + scheduler completion) |
-| `fanout_head` | Head of fanout consumer list (pointer, protected by `fanout_lock`) |
-| `fanout_count` | 1 (scope ref) + number of consumers |
-| `packed_buffer_base` | Start of packed buffer in GM Heap |
-| `packed_buffer_end` | End of packed buffer (for heap reclamation) |
+| `packed_buffer_base` | Start of the packed output buffer in the heap |
+| `packed_buffer_end` | End of the packed output buffer for heap reclamation |
+
+The descriptor above is bound to a `ChipTaskSlotState` with these scheduling fields.
+
+| Field | Description |
+| ----- | ----------- |
+| `task_state` | Published as `PENDING` to reclaim scans before the payload is ready for dispatch |
+| `active_mask` | Active subtask slots, with bits 0, 1 and 2 for AIC, AIV0 and AIV1 |
+| `completed_subtasks` | Atomic count of finished subtasks |
+| `fanin_count` | Number of producer dependencies set during wiring |
+| `fanout_lock` | Serializes consumer claims, scheduler completion, consumption and slot reuse |
+| `fanout_head` | Head of the consumer list protected by `fanout_lock` |
+| `fanout_count` | Bit 31 represents the owning scope. Bits 0–30 count consumer references. |
+| `fanout_refcount` | Bit 31 records scope release. Bits 0–30 count released consumer references. |
 
 ### 6.1b TaskPayload (Cold Path)
 
@@ -397,13 +395,13 @@ When `OrchestratorState::submit_task` processes parameters:
       └──────────────────── slot recycled ◄───────────────────────────┘
 ```
 
-In the scheduler's `task_state[]` array (`std::atomic<ChipTaskState>`):
+Each slot stores its state in `std::atomic<ChipTaskState>`.
 
 - **0 (PENDING)**: slot is allocated and remains PENDING through "waiting on
   producers", "queued in ready queue", and "dispatched to a worker"; ready vs
   running is derived from `fanin_refcount` and per-core `running_slot_state`
 - **1 (COMPLETED)**: hardware execution complete, output may still be in use
-- **2 (CONSUMED)**: output fully consumed, buffers can be released
+- **2 (CONSUMED)** requires a completed task and equal fanout counts. The slot is reusable once the retirement watermark passes it.
 
 ---
 
@@ -457,7 +455,7 @@ The scheduler's completion handler mirrors this:
 
 1. **Acquire** `fanout_lock`, mark `task_state = COMPLETED`, read `fanout_head`, **release** lock
 2. Traverse fanout list, incrementing each consumer's `fanin_refcount`
-3. Mark `task_state = CONSUMED` when `fanout_refcount` reaches `fanout_count`
+3. Under `fanout_lock`, detach the list and publish `CONSUMED` only if the task is `COMPLETED` and `fanout_refcount == fanout_count`.
 
 This protocol guarantees every consumer is accounted for exactly once.
 
@@ -466,7 +464,7 @@ This protocol guarantees every consumer is accounted for exactly once.
 Scopes control the lifetime of intermediate buffers. Each scope:
 
 - Tracks tasks submitted within it via a flat `scope_tasks[]` buffer partitioned by `scope_begins[]`
-- On `scope_end`: increments `fanout_refcount` for scope tasks; when it reaches `fanout_count`, the task's packed buffer can be reclaimed
+- At `scope_end()`, releases each task's scope reference by setting the high bit in `fanout_refcount`. Reclamation requires completion, matching counts and in-order retirement.
 
 ```cpp
 SIMPLER_SCOPE(rt) {
@@ -480,10 +478,10 @@ SIMPLER_SCOPE(rt) {
 **Output tensor lifetime — single-scope only.** `submit_task` returns a
 `TaskOutputTensors`, and `get_ref(i)` hands back a `const Tensor&`. Both are
 backed by pointers into the submitting task's `TaskPayload::tensors[]`,
-which lives in a ring-buffer slot. After `scope_end` the slot becomes
-eligible for reuse; once `advance_ring_pointers` reaches it,
-`reset_for_reuse()` runs and the next `submit_task` overwrites the same
-Tensor storage in place.
+which lives in a ring-buffer slot. After `scope_end` and the last retained
+consumer release, the scheduler can retire the completed task. Once the
+published watermark passes it, a later allocation can reuse the slot and
+overwrite the same tensor storage in place.
 
 Therefore the `TaskOutputTensors` instance, the references it returns, and
 any pointer derived from them MUST NOT outlive the `SIMPLER_SCOPE` in which
@@ -551,7 +549,7 @@ Each scheduler thread runs a tight loop with two main phases:
 **Phase 1 — Completion Handling**:
 
 - Poll register `COND` on each managed core
-- When `TASK_FIN_STATE` detected: record completion timestamps, call `on_subtask_complete(task_id, subslot)` to increment the completion counter; when `completed_subtasks == total_required_subtasks`, trigger `on_task_complete(task_id)` which marks `task_state[slot] = COMPLETED`, acquires fanout lock, traverses fanout list (incrementing consumers' `fanin_refcount`), marks `task_state[slot] = CONSUMED`, and advances `last_task_alive` watermark
+- On `TASK_FIN_STATE`, record the subtask completion. Once all subtasks and any deferred conditions finish, the scheduler publishes `COMPLETED` under `fanout_lock` and notifies consumers. The task reaches `CONSUMED` only after the scope and all consumer references are released. The scheduler can then advance the contiguous retirement watermark.
 
 **Phase 2 — Dispatch** (full model in §8.6):
 
@@ -579,16 +577,15 @@ Ready queues use a lock-free bounded MPMC (Vyukov) design:
 
 ### 8.4 Watermark Advancement (last_task_alive)
 
-After a task reaches state CONSUMED (4), the scheduler tries to advance `last_task_alive`:
+When a task reaches `CONSUMED`, the scheduler tries to advance `last_task_alive` up to the published ring head.
 
 ```text
-advance_ring_pointers(ring_id):  // protected by per-ring advance_lock
-    while la < current_task_index:
-        if task_state[la & mask] < CONSUMED: break
-        reset slot for reuse
-        la++
-    if force_publish or la - last_published_to_sm >= 16 or la == current_task_index:
-        sync_to_sm()  // release-store last_task_alive
+advance_ring_pointers(ring_id, force_publish = false):  // protected by per-ring advance_lock
+    head = acquire_load(ring.fc.current_task_index)
+    while last_task_alive < head:
+        if acquire_load(task_state[last_task_alive & mask]) != CONSUMED: break
+        last_task_alive++
+    sync_to_sm(force_publish or last_task_alive == head)  // K=16 when batching is enabled
 ```
 
 This is protected by a per-ring try-lock (`advance_lock`) in `RingSchedState`, ensuring only one scheduler thread advances a given ring's watermark at a time. A scheduler thread that changes a ring head to `CONSUMED` but loses this try-lock sets the ring bit in `advance_pending_mask`; no-progress loops drain that mask. An orchestrator reclaim consumer with no reclaim progress for 10 ms instead sets `publication_request_mask`. Scheduler thread 0 drains only that request mask in both productive and no-progress iterations, force-publishes the exact watermark, and sets the matching bit in `publication_ack_mask`. The two masks occupy separate cache lines, so scheduler lock contention neither triggers acknowledgments nor invalidates the productive-loop request poll. Runtime wiring, relocation, and reuse enable K=16 batching only after the allocator, fanin pool, and dependency pool all point to the current masks; otherwise `sync_to_sm()` publishes each advance.

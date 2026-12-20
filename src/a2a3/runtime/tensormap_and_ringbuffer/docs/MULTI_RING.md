@@ -181,18 +181,21 @@ bool entry_valid(const ChipTensorMapEntry& e) {
 
 ### 5.1 Per-Ring Watermark Advancement
 
-Each ring's `last_task_alive` advances independently:
+Each ring's `last_task_alive` advances independently. Retirement moves only
+the watermark. The slot stays `CONSUMED` with balanced fanout counts until
+the orchestrator resets it once for the next allocation. The orchestrator
+stores `PENDING` before publishing the new `current_task_index`.
 
 ```text
 advance_ring_pointers(ring_id):  // protected by per-ring advance_lock
-    la = ring->fc.last_task_alive
-    while ring->get_slot_state_by_task_id(la).task_state >= CONSUMED:
-        reset slot for reuse
-        la++
+    head = acquire_load(ring.fc.current_task_index)
+    while last_task_alive < head:
+        if acquire_load(task_state[last_task_alive & mask]) != CONSUMED: break
+        last_task_alive++
     sync_to_sm()  // release-store last_task_alive
 ```
 
-Per-ring try-locks in the scheduler state prevent concurrent scheduler threads from interleaving heap_tail writes within the same ring. A scheduler thread that changes a ring head to `CONSUMED` but fails to acquire that ring's `advance_lock` records a coalesced request in `advance_pending_mask`. Scheduler no-progress iterations retry pending rings under the same lock; a busy lock leaves the bit set, and a successful retry clears the bit before rescanning.
+Per-ring try-locks in the scheduler state prevent concurrent scheduler threads from interleaving watermark writes within the same ring. A scheduler thread that changes a ring head to `CONSUMED` but fails to acquire that ring's `advance_lock` records a coalesced request in `advance_pending_mask`. Scheduler no-progress iterations retry pending rings under the same lock; a busy lock leaves the bit set, and a successful retry clears the bit before rescanning.
 
 For ring-heap stall triage, a `CONSUMED` head whose ring bit remains set means the deferred request has not yet been cleared by a retry that acquired `advance_lock`. If the bit clears and `last_task_alive` is still pinned, the stall is not caused by this deferred advance path.
 

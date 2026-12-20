@@ -481,6 +481,12 @@ TEST_F(EarlyDispatchDeferredCompletion, RunningAndAsyncWaitRemainSeparateAndTime
     EXPECT_EQ(mixed.stuck_task_id, running);
     finish(running);
     EXPECT_EQ(poll_async(), 0);
+
+    // Pause the next submit after ring publication but before wiring. Its
+    // 0/0 fanin must not mask the producer's outstanding async completion.
+    ASSERT_FALSE(orch->rings[producer.ring()].task_allocator.alloc(0).failed());
+    const auto dump = MixAdmissionTestPeer::stall_dump(*context);
+    EXPECT_NE(dump.find("scan_ready=0 scan_waiting=0"), std::string::npos) << dump;
     MixAdmissionTestPeer::timeout(*context, *shared.header);
     EXPECT_EQ(shared.header->sched_error_code.load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT);
     EXPECT_EQ(shared.header->sched_stall_detail.load(), SIMPLER_STALL_DETAIL_ASYNC_WAIT);

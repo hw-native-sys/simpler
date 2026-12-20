@@ -144,6 +144,11 @@ target_sources(test_a2a3_tmr_scheduler_dispatch_diagnostics PRIVATE
 
 tmr_case(test_async_wait_poll_hint.cpp TIMEOUT 30)
 
+tmr_case(test_task_allocator_profiling.cpp
+    NO_OBJS
+    DEFINES SIMPLER_DFX=1 SIMPLER_ORCH_PROFILING=1
+    LINK @arch@_ut_support)
+
 tmr_case(test_early_dispatch_deferred_completion.cpp
     NO_OBJS
     SOURCES

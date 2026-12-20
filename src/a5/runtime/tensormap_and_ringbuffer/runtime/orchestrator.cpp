@@ -720,20 +720,6 @@ static bool prepare_task(
     out->task = &orch->sm_header->rings[ring_id].task_descriptors[out->alloc_result.slot];
     out->payload = &orch->sm_header->rings[ring_id].task_payloads[out->alloc_result.slot];
 
-    // Reset the fanout/fanin bookkeeping for this reuse. The allocator only
-    // returns a slot whose previous occupant is CONSUMED and quiescent (alloc
-    // spins until last_task_alive passes it; in-order reclaim + acquire load),
-    // and the slot is not published to any scheduler thread until the Orch-side
-    // wiring publish at the end of submit_task_common — so this reset is
-    // race-free. Doing it here (not relying on the scheduler's eager
-    // reset-after-CONSUMED, which only covers the contiguously-reclaimed tail)
-    // makes every reused slot self-clean, which lets the per-boot SM init skip
-    // its O(window) per-slot loop. bind_ring is slot-invariant but cheap to
-    // re-assert on the already-dirtied cache line.
-    out->slot_state->bind_ring(ring_id);
-    out->slot_state->reset_for_reuse();
-    out->slot_state->fanin_count = 0;
-
     // Assign the global submission sequence and stamp the slot's side entry
     // before any consumer can observe the slot: every task-consuming path runs
     // on this single thread, and a later submit reaches this slot as a
@@ -760,23 +746,13 @@ static bool prepare_task(
     // slot_state->task / slot_state->payload by scheduler threads.
     out->slot_state->bind_buffers(out->payload, out->task);
 
-    // Fields already reset by advance_ring_pointers (eager reset after CONSUMED):
-    //   fanout_lock=0, fanout_count=1, fanout_head=nullptr,
-    //   fanin_refcount=0, fanout_refcount=0, completed_subtasks=0, next_block_idx=0
-    // Fields immutable after RingSchedState::init_data_from_layout():
-    //   ring_id
-    // task_state left as CONSUMED by eager reset (safe for stale wait_for_tensor
-    // observers); set to PENDING here when orchestrator actually reuses the slot.
-    out->slot_state->task_state.store(CHIP_TASK_PENDING, std::memory_order_relaxed);
     int16_t block_num = args.launch_spec.block_num();
     out->slot_state->total_required_subtasks = static_cast<int16_t>(block_num * active_mask.count());
     out->slot_state->logical_block_num = block_num;
     out->slot_state->active_mask = active_mask;
     out->slot_state->task_attrs = task_attrs;
     if (task_attrs.requires_sync_start()) {
-        // Ordered before the wiring publish below, which is the first read of
-        // this slot by any scheduler thread, so the latch is set before the
-        // task can be routed to ready_sync_queues.
+        // Publish the latch before wiring can route the task to ready_sync_queues.
         //
         // Tier-0 priority is best-effort for an entry that becomes visible
         // mid-iteration: a thread already past its Tier-0 checkpoint picks that
@@ -1503,10 +1479,8 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
         // consumer can exist, so they have no fanout to notify and no worker
         // subtasks to retire. Running the full on_task_complete path
         // would only pay unnecessary fanout_lock / traversal overhead here.
-        // The generic slot initialization done in prepare_task() is still
-        // required so scope_end can release the producer-side reference and
-        // drive the slot to CONSUMED, but worker dispatch fields are never
-        // observed for hidden alloc tasks.
+        // TaskAllocator seeds the scope reference. Its release at scope_end
+        // can retire this task without any worker dispatch.
         //
         // Flag the creator so it does NOT suppress its consumers' early-dispatch.
         // Under the direct-only model an unflagged producer disqualifies its

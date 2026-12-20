@@ -62,12 +62,16 @@
 // Task Allocator (unified task slot + heap buffer allocation)
 // =============================================================================
 
+#if SIMPLER_ORCH_PROFILING
+extern uint64_t g_orch_alloc_wait_cycle;
+extern uint64_t g_orch_alloc_atomic_count;
+#endif
+
 /**
  * Unified task slot + heap buffer allocator.
  *
- * Since task and heap are always allocated together and the orchestrator is
- * single-threaded, both pointers (task index, heap top) are tracked locally
- * and published to shared memory via plain store — no fetch_add or CAS needed.
+ * The orchestrator tracks the task index and heap top locally. A release
+ * store publishes the new task index after the slot has been initialized.
  *
  * The alloc() method checks both resources BEFORE committing to either,
  * eliminating the need for rollback on partial failure.
@@ -89,7 +93,7 @@ public:
     void init(
         TaskDescriptor *descriptors, int32_t window_size, std::atomic<int32_t> *current_index_ptr,
         std::atomic<int32_t> *last_alive_ptr, void *heap_base, uint64_t heap_size, std::atomic<int32_t> *error_code_ptr,
-        ChipTaskSlotState *slot_states = nullptr, int32_t initial_local_task_id = 0, uint8_t ring_id = 0
+        ChipTaskSlotState *slot_states, int32_t initial_local_task_id = 0, uint8_t ring_id = 0
     ) {
         descriptors_ = descriptors;
         slot_states_ = slot_states;
@@ -116,9 +120,7 @@ public:
     /**
      * Allocate a task slot and its associated output buffer in one call.
      *
-     * Both task index and heap top are maintained as local counters and
-     * published to shared memory only on success. Since the orchestrator is
-     * single-threaded, no CAS or fetch_add is needed — just check-then-commit.
+     * Capacity checks precede the slot handoff on wrap.
      *
      * @param output_size     Total packed output size in bytes (0 = no heap needed)
      * @param oldest_open_task Oldest task owned by any open scope on this ring
@@ -137,7 +139,7 @@ public:
         bool block_timing = false;  // false until the first no-reclaim-progress spin
 #if SIMPLER_ORCH_PROFILING
         uint64_t wait_start = 0;
-        bool waiting = false;
+        uint64_t capacity_polls = 0;
 #endif
 
         while (true) {
@@ -145,10 +147,12 @@ public:
             if (local_task_id_ - last_alive + 1 < window_size_) {
                 void *heap_ptr = try_bump_heap(aligned_size);
                 if (heap_ptr) {
-                    int32_t task_id = commit_task();
 #if SIMPLER_ORCH_PROFILING
-                    record_wait(spin_count, wait_start, waiting);
+                    // End the capacity interval before the independently timed slot handoff.
+                    if (capacity_polls != 0) g_orch_alloc_wait_cycle += get_sys_cnt_aicpu() - wait_start;
+                    g_orch_alloc_atomic_count += capacity_polls + 1;  // Include the initial watermark read.
 #endif
+                    int32_t task_id = commit_task();
                     return {task_id, task_id & window_mask_, heap_ptr, static_cast<char *>(heap_ptr) + aligned_size};
                 }
                 blocked_on_heap = true;
@@ -159,10 +163,7 @@ public:
             // Spin: wait for scheduler to advance last_task_alive
             spin_count++;
 #if SIMPLER_ORCH_PROFILING
-            if (!waiting) {
-                wait_start = get_sys_cnt_aicpu();
-                waiting = true;
-            }
+            if (capacity_polls++ == 0) wait_start = get_sys_cnt_aicpu();
 #endif
             last_alive = last_alive_ptr_->load(std::memory_order_acquire);
             update_heap_tail(last_alive);
@@ -257,8 +258,7 @@ public:
 private:
     // --- Task Ring ---
     TaskDescriptor *descriptors_ = nullptr;
-    // Parallel to descriptors_, indexed by task_id & window_mask_. Read-only here,
-    // used by the deadlock detector to identify the head task's slot.
+    // Parallel to descriptors_, indexed by task_id & window_mask_.
     ChipTaskSlotState *slot_states_ = nullptr;
     uint8_t ring_id_ = 0;
     int32_t window_size_ = 0;
@@ -292,6 +292,19 @@ private:
      */
     int32_t commit_task() {
         int32_t task_id = local_task_id_++;
+        ChipTaskSlotState &slot = slot_states_[task_id & window_mask_];
+        // A scan can retire a CONSUMED slot before its previous owner unlocks.
+        // The first lap initializes the lock without reading its storage.
+        if (task_id >= window_size_) {
+#if SIMPLER_ORCH_PROFILING
+            slot.lock_fanout(g_orch_alloc_atomic_count, g_orch_alloc_wait_cycle);
+            ++g_orch_alloc_atomic_count;  // Paired unlock.
+#else
+            slot.lock_fanout();
+#endif
+        }
+        slot.reset_for_reuse(ring_id_);
+        slot.unlock_fanout();
         current_index_ptr_->store(local_task_id_, std::memory_order_release);
         return task_id;
     }
@@ -395,22 +408,8 @@ private:
         return result;
     }
 
-#if SIMPLER_ORCH_PROFILING
-    void record_wait(int spin_count, uint64_t wait_start, bool waiting) {
-        if (waiting) {
-            extern uint64_t g_orch_alloc_wait_cycle;
-            g_orch_alloc_wait_cycle += (get_sys_cnt_aicpu() - wait_start);
-        }
-        {
-            extern uint64_t g_orch_alloc_atomic_count;
-            g_orch_alloc_atomic_count += spin_count + 1;
-        }
-    }
-#endif
-
     bool head_is_oldest_open_task(int32_t head_task_id, const ChipTaskSlotState *oldest_open_task) const {
-        return oldest_open_task != nullptr && slot_states_ != nullptr &&
-               oldest_open_task == &slot_states_[head_task_id & window_mask_];
+        return oldest_open_task == &slot_states_[head_task_id & window_mask_];
     }
 
     /**
@@ -452,16 +451,14 @@ private:
             LOG_ERROR("  Requested:  %" PRIu64 " bytes", requested_output_size);
         }
         // Head-task state dump: what the reclaim watermark is actually waiting on.
-        if (slot_states_ != nullptr) {
-            ChipTaskSlotState &h = slot_states_[last_alive & window_mask_];
-            uint32_t fc = h.fanout_count;
-            uint32_t rc = h.fanout_refcount.load(std::memory_order_acquire);
-            LOG_ERROR(
-                "  Head task %d: state=%d, consumers=%u/%u, scope_released=%d", last_alive,
-                static_cast<int>(h.task_state.load(std::memory_order_acquire)), rc & ~FANOUT_SCOPE_BIT,
-                fc & ~FANOUT_SCOPE_BIT, (rc & FANOUT_SCOPE_BIT) ? 1 : 0
-            );
-        }
+        ChipTaskSlotState &h = slot_states_[last_alive & window_mask_];
+        uint32_t fc = h.fanout_count;
+        uint32_t rc = h.fanout_refcount.load(std::memory_order_acquire);
+        LOG_ERROR(
+            "  Head task %d: state=%d, consumers=%u/%u, scope_released=%d", last_alive,
+            static_cast<int>(h.task_state.load(std::memory_order_acquire)), rc & ~FANOUT_SCOPE_BIT,
+            fc & ~FANOUT_SCOPE_BIT, (rc & FANOUT_SCOPE_BIT) ? 1 : 0
+        );
         LOG_ERROR("Solution:");
         if (scope_gated) {
             LOG_ERROR("  The live-set retained behind this open-scope head cannot fit in the ring. Either:");

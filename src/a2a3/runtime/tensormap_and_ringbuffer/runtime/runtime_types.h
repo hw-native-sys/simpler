@@ -491,8 +491,8 @@ static_assert(
 //   bit  [31]   = the owning scope's reference (FANOUT_SCOPE_BIT)
 // fanout_count is seeded to FANOUT_SCOPE_BIT and ++'d per consumer, so it
 // ends as (SCOPE_BIT | num_consumers). release adds 1 (consumer completion) or
-// SCOPE_BIT (scope_end). CONSUMED iff fanout_refcount == fanout_count (every
-// consumer released AND scope bit set). Keeping the scope ref in a distinct bit
+// SCOPE_BIT (scope_end). A COMPLETED task becomes CONSUMED when these counts
+// match (every consumer released and scope bit set). A distinct scope bit
 // (rather than folding scope + consumers into one count) lets a consumer reach
 // fanout_refcount == (fanout_count & ~FANOUT_SCOPE_BIT) while the scope bit
 // is still unset -- i.e. "all consumers done but scope still open" stays
@@ -540,14 +540,13 @@ struct alignas(64) ChipTaskSlotState {
 
     // --- Set per-submit (depend on task inputs) ---
     LaneMask active_mask;  // Bitmask of active subtask slots (set once)
-    uint8_t ring_id;       // Ring layer (immutable after init)
+    uint8_t ring_id;       // Ring owning this slot
     // Single per-task attributes byte (early-dispatch hint, sync_start,
     // has_predicate, selective timing tag). Lives on slot_state (not payload) so
     // fanin walks and the completion path read them off the already-hot producer
     // slot_state cache line. Packed into the padding before dep_pool_mark to keep
-    // ChipTaskSlotState at 64 bytes. Plain-write (set once at submit, before the
-    // slot is scheduler-visible), so it MUST NOT share a byte with the atomically
-    // mutated lifecycle_flags.
+    // ChipTaskSlotState at 64 bytes. The orchestrator writes this byte before
+    // ready publication. It must stay separate from atomic lifecycle_flags.
     TaskAttrs task_attrs{};
     // Concurrent lifecycle updates preserve unrelated bits. Slot reuse clears
     // the byte only after the previous task lifetime is quiescent.
@@ -580,12 +579,6 @@ struct alignas(64) ChipTaskSlotState {
     }
 
     /**
-     * Bind the slot-invariant ring id. Called once per slot during
-     * RingSchedState::init(); ring_id never changes across reuses.
-     */
-    void bind_ring(uint8_t rid) { ring_id = rid; }
-
-    /**
      * Re-bind the per-slot payload/task pointers. Called by
      * orch::prepare_task on every submit. Value is constant for a given
      * slot, but we pay the cheap re-write each submit (both fields land on
@@ -611,6 +604,17 @@ struct alignas(64) ChipTaskSlotState {
 
     void mark_completed() { task_state.store(CHIP_TASK_COMPLETED, std::memory_order_release); }
 
+    // The caller holds fanout_lock and has matched all references. Scheduler
+    // completion uses the same lock. The orchestrator completes hidden allocation
+    // tasks exclusively, before consumers exist. Keep the fanout chain available
+    // for delayed dispatch until the last release.
+    bool try_consume_locked() {
+        if (task_state.load(std::memory_order_acquire) != CHIP_TASK_COMPLETED) return false;
+        fanout_head = nullptr;
+        task_state.store(CHIP_TASK_CONSUMED, std::memory_order_release);
+        return true;
+    }
+
     // Set by any subtask FIN that pushed deferred-completion CONDITIONs to the
     // runtime mailbox; read by the last subtask FIN to decide whether the task
     // needs MPSC-deferred completion or can complete inline on this thread. The
@@ -630,19 +634,13 @@ struct alignas(64) ChipTaskSlotState {
                has_any_subtask_deferred();
     }
 
-    /**
-     * Reset dynamic scheduling fields for slot reuse.
-     * Called by advance_ring_pointers() after a slot transitions to CONSUMED
-     * and last_task_alive advances past it, but before sync_to_sm() publishes
-     * the new last_task_alive to the orchestrator.
-     *
-     * Skips payload, task, ring_id (immutable, bound once at init).
-     * Skips task_state: left as CONSUMED so that wait_for_tensor_ready()
-     * callers holding stale owner_task_id still observe a completed state.
-     * task_state is set to PENDING by the orchestrator when it reuses the slot.
-     */
-    void reset_for_reuse() {
-        fanout_lock.store(0, std::memory_order_relaxed);
+    // The allocator owns the slot and publishes PENDING to reclaim scans
+    // through the ring head. Dispatch reads the payload, active_mask and
+    // task_attrs only after dependency wiring and ready publication.
+    void reset_for_reuse(uint8_t rid) {
+        ring_id = rid;
+        task_state.store(CHIP_TASK_PENDING, std::memory_order_relaxed);
+        fanin_count = 0;
         fanout_count = FANOUT_SCOPE_BIT;  // bit31 = owning-scope ref; consumers ++ into low bits
         fanout_head = nullptr;
         fanin_refcount.store(0, std::memory_order_relaxed);
@@ -650,10 +648,6 @@ struct alignas(64) ChipTaskSlotState {
         completed_subtasks.store(0, std::memory_order_relaxed);
         next_block_idx.store(0, std::memory_order_relaxed);
         lifecycle_flags.store(LIFECYCLE_FLAGS_NONE, std::memory_order_relaxed);
-        // Note: active_mask and task_attrs are per-submit-constant fields
-        // rewritten in prepare_task on every reuse, so they are not reset here.
-        // Payload early-dispatch fields are initialized by TaskPayload::init
-        // on every submit before the slot becomes scheduler-visible.
     }
 
     // === Per-task fanout spinlock ===

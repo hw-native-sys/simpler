@@ -261,8 +261,9 @@ TEST_P(ScalarAccessRetirement, ConsumedTaskBelowWatermarkDoesNotWait) {
     TaskId dep = orch.submit_dummy_task(args).task_id();
     auto &ring = sm_handle->header->rings[dep.ring()];
     auto &slot = ring.get_slot_state_by_task_id(dep.local_id());
+    slot.fanout_count = FANOUT_SCOPE_BIT | 2;
+    slot.fanout_refcount.store(slot.fanout_count);
     slot.task_state.store(CHIP_TASK_CONSUMED);
-    slot.reset_for_reuse();
     ring.fc.last_task_alive.store(dep.local_id() + 1);
     int32_t data = 5;
     uint32_t shape[] = {1}, index[] = {0};
@@ -278,14 +279,15 @@ TEST_P(ScalarAccessRetirement, ConsumedTaskBelowWatermarkDoesNotWait) {
     EXPECT_FALSE(orch.fatal);
 }
 
-TEST_P(ScalarAccessRetirement, ResetBeforeWatermarkPublicationDoesNotSpin) {
+TEST_P(ScalarAccessRetirement, ConsumedTaskBeforeWatermarkPublicationDoesNotSpin) {
     orch.begin_scope(ScopeMode::MANUAL);
     CoreTaskArgs args;
     TaskId dep = orch.submit_dummy_task(args).task_id();
     auto &ring = sm_handle->header->rings[dep.ring()];
     auto &slot = ring.get_slot_state_by_task_id(dep.local_id());
+    slot.fanout_count = FANOUT_SCOPE_BIT | 2;
+    slot.fanout_refcount.store(slot.fanout_count);
     slot.task_state.store(CHIP_TASK_CONSUMED);
-    slot.reset_for_reuse();
     ASSERT_EQ(ring.fc.last_task_alive.load(), dep.local_id());
     int32_t data = 5;
     uint32_t shape[] = {1}, index[] = {0};

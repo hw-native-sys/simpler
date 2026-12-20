@@ -17,7 +17,7 @@
  *                               consumer fanin release
  * 3. on_task_release()   — fanin traversal, producer release,
  *                          self-CONSUMED check
- * 4. advance_ring_pointers() — CONSUMED slot scan, reset_for_reuse
+ * 4. advance_ring_pointers() — CONSUMED slot scan and reuse on wraparound
  *
  * These tests exercise the core scheduling hot-paths that had zero coverage.
  */
@@ -433,6 +433,9 @@ TEST_F(WiringTest, OnMixedTaskCompleteNotifiesConsumers) {
     dep_entries[0].next = nullptr;
     dep_entries[1].slot_state = &consumer2;
     dep_entries[1].next = &dep_entries[0];
+    producer.task_attrs.set_early_resolve(true);
+    producer.logical_block_num = 1;
+    producer.payload->published_block_count.store(1);
     producer.fanout_head = &dep_entries[1];
 
 #if SIMPLER_SCHED_PROFILING
@@ -444,6 +447,16 @@ TEST_F(WiringTest, OnMixedTaskCompleteNotifiesConsumers) {
 
     // Producer should be COMPLETED
     EXPECT_EQ(producer.task_state.load(), CHIP_TASK_COMPLETED);
+
+    // The dispatch notification can arrive after completion but before the
+    // final release. It must still reach the wired consumers exactly once.
+    sched.propagate_dispatch_fanin(producer);
+    EXPECT_EQ(consumer1.payload->dispatch_fanin.load(), 1);
+    EXPECT_EQ(consumer2.payload->dispatch_fanin.load(), 1);
+    producer.fanout_refcount.store(producer.fanout_count);
+    sched.check_and_handle_consumed(producer);
+    EXPECT_EQ(producer.task_state.load(), CHIP_TASK_CONSUMED);
+    EXPECT_EQ(producer.fanout_head, nullptr);
 
     // Both consumers should have fanin_refcount incremented
     EXPECT_EQ(consumer1.fanin_refcount.load(), 2);
@@ -589,7 +602,7 @@ TEST_F(WiringTest, ReleaseHonorsRetainFlagInSpillRegion) {
 }
 
 // =============================================================================
-// advance_ring_pointers: scans CONSUMED slots, resets, advances last_alive
+// advance_ring_pointers: scans CONSUMED slots and advances last_alive
 // =============================================================================
 
 TEST_F(WiringTest, AdvanceRingPointersScansConsumed) {
@@ -922,23 +935,50 @@ TEST_F(WiringTest, AdvanceRingPointersStopsAtNonConsumed) {
     EXPECT_EQ(rss.last_task_alive, 2) << "Should stop at first non-CONSUMED slot";
 }
 
-TEST_F(WiringTest, AdvanceRingPointersResetsSlots) {
+TEST_F(WiringTest, AdvanceRingPointersStopsAtReallocatedSlot) {
     auto &rss = sched.ring_sched_states[0];
     auto *ring = rss.ring;
-
+    auto &slot = ring->get_slot_state_by_task_id(0);
+    slot.fanout_lock.store(0);
+    slot.fanout_count = FANOUT_SCOPE_BIT | 2;
+    slot.fanout_refcount.store(slot.fanout_count);
+    slot.fanin_refcount.store(3);
+    slot.completed_subtasks.store(1);
+    slot.task_state.store(CHIP_TASK_CONSUMED);
     ring->fc.current_task_index.store(1, std::memory_order_release);
 
-    auto &slot = ring->get_slot_state_by_task_id(0);
-    slot.task_state.store(CHIP_TASK_CONSUMED);
-    slot.fanout_count = 5;
-    slot.fanin_refcount.store(3);
-    slot.fanout_refcount.store(2);
-    slot.completed_subtasks.store(1);
-
     rss.advance_ring_pointers();
+    ASSERT_EQ(rss.last_task_alive, 1);
+    EXPECT_EQ(slot.task_state.load(), CHIP_TASK_CONSUMED);
+    EXPECT_EQ(slot.fanout_count, FANOUT_SCOPE_BIT | 2);
+    EXPECT_EQ(slot.fanout_refcount.load(), slot.fanout_count);
+    EXPECT_EQ(slot.fanin_refcount.load(), 3);
+    EXPECT_EQ(slot.completed_subtasks.load(), 1);
 
-    // After reset_for_reuse: fanout_count=FANOUT_SCOPE_BIT (bit31 owning-scope
-    // ref, 0 consumers), fanin_refcount=0, etc.
+    // Resume at the first wrap with every earlier task retired.
+    const int32_t window = static_cast<int32_t>(ring->task_window_size);
+    alignas(64) char heap[64] = {};
+    ring->get_task_by_task_id(window - 1).packed_buffer_end = heap;
+    ring->fc.current_task_index.store(window);
+    rss.last_task_alive = window;
+    rss.sync_to_sm();
+    ASSERT_EQ(ring->fc.last_task_alive.load(), window);
+    TaskAllocator allocator;
+    allocator.init(
+        ring->task_descriptors, window, &ring->fc.current_task_index, &ring->fc.last_task_alive, heap, sizeof(heap),
+        sm_layout::orch_error_code_addr(sm_handle->sm_base), ring->slot_states, window, 0
+    );
+    const auto result = allocator.alloc(0);
+    ASSERT_FALSE(result.failed());
+    ASSERT_EQ(result.slot, 0);
+    ASSERT_EQ(ring->fc.current_task_index.load(), window + 1);
+
+    // A scheduler can scan the newly published index before orchestration finishes preparing the task.
+    rss.advance_ring_pointers();
+    EXPECT_EQ(rss.last_task_alive, window);
+    EXPECT_EQ(ring->fc.last_task_alive.load(), window);
+    EXPECT_EQ(slot.task_state.load(), CHIP_TASK_PENDING);
+    EXPECT_EQ(slot.fanout_lock.load(), 0);
     EXPECT_EQ(slot.fanout_count, FANOUT_SCOPE_BIT);
     EXPECT_EQ(slot.fanin_refcount.load(), 0);
     EXPECT_EQ(slot.fanout_refcount.load(), 0);
