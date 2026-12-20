@@ -2069,9 +2069,9 @@ void fill_view(Tensor *t, nb::handle shapes, nb::handle strides) {
     if (raw_shapes == nullptr) throw nb::python_error();
     nb::object shapes_fast = nb::steal(raw_shapes);
     const Py_ssize_t ndims = PySequence_Fast_GET_SIZE(raw_shapes);
-    if (ndims == 0 || ndims > static_cast<Py_ssize_t>(MAX_TENSOR_DIMS)) {
+    if (ndims == 0 || ndims > static_cast<Py_ssize_t>(MAX_WIRE_TENSOR_DIMS)) {
         throw std::invalid_argument(
-            "Tensor ndims must be in [1, " + std::to_string(MAX_TENSOR_DIMS) + "], got " + std::to_string(ndims)
+            "Tensor ndims must be in [1, " + std::to_string(MAX_WIRE_TENSOR_DIMS) + "], got " + std::to_string(ndims)
         );
     }
     PyObject **shape_items = PySequence_Fast_ITEMS(raw_shapes);
@@ -2240,7 +2240,7 @@ void add_dependencies(TaskArgs &args, const nb::args &deps, bool retain) {
 // The leading `ndims` entries of a wire shapes[] / strides[] array as a Python tuple. The trailing
 // entries are unused padding, so exposing them would invent dimensions the tensor does not have.
 nb::tuple dims_tuple(const uint32_t *dims, uint32_t ndims) {
-    if (ndims > static_cast<uint32_t>(MAX_TENSOR_DIMS)) ndims = static_cast<uint32_t>(MAX_TENSOR_DIMS);
+    if (ndims > static_cast<uint32_t>(MAX_WIRE_TENSOR_DIMS)) ndims = static_cast<uint32_t>(MAX_WIRE_TENSOR_DIMS);
     nb::list out;
     for (uint32_t i = 0; i < ndims; ++i)
         out.append(dims[i]);
@@ -2311,6 +2311,12 @@ CtypesFormat classify_ctypes_format(const char *format) {
 // Each binding belongs to one argument, including aliases with different access requests.
 ChipTensor materialize_one(const Tensor &r, TensorTransfer request, nb::tuple binding) {
     validate_tensor(r);
+    if (r.ndims > MAX_TENSOR_DIMS) {
+        throw std::invalid_argument(
+            "materialize: ChipTensor supports at most " + std::to_string(MAX_TENSOR_DIMS) + " dimensions, got " +
+            std::to_string(r.ndims) + ". Slice the Tensor before chip dispatch."
+        );
+    }
     if (binding.size() != 3) throw std::invalid_argument("materialize: expected base, address space and transfer");
     const auto base = nb::cast<uint64_t>(binding[0]);
     const auto space_value = nb::cast<int>(binding[1]);
@@ -2693,6 +2699,7 @@ NB_MODULE(_task_interface, m) {
     // --- Constants ---
     m.attr("_DEFAULT_RUN_RESOURCE_SETS") = kDefaultRunResourceSets;
     m.attr("MAX_TENSOR_DIMS") = MAX_TENSOR_DIMS;
+    m.attr("MAX_WIRE_TENSOR_DIMS") = MAX_WIRE_TENSOR_DIMS;
     m.attr("COMM_CONTEXT_ABI") = nb::make_tuple(
         sizeof(CommContext), offsetof(CommContext, rankId), offsetof(CommContext, windowsIn),
         offsetof(CommContext, windowsOut)

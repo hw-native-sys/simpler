@@ -66,9 +66,12 @@ inline constexpr uint64_t TENSOR_EXTENT_UNREPRESENTABLE = UINT64_MAX;
 // Saturates at TENSOR_EXTENT_UNREPRESENTABLE rather than wrapping, so an extent a hostile
 // shape/stride cannot express is rejected instead of comparing as a small, in-bounds value.
 // Callers that have not yet validated the view must not trust the result for anything but a bound.
-inline uint64_t view_extent_bytes(const uint32_t *shapes, const uint32_t *strides, uint32_t ndims, DataType dtype) {
+template <size_t Capacity>
+inline uint64_t view_extent_bytes(
+    const uint32_t (&shapes)[Capacity], const uint32_t (&strides)[Capacity], uint32_t ndims, DataType dtype
+) {
     uint64_t last_elem = 0;
-    for (uint32_t i = 0; i < ndims && i < static_cast<uint32_t>(MAX_TENSOR_DIMS); ++i) {
+    for (uint32_t i = 0; i < ndims && i < Capacity; ++i) {
         if (shapes[i] == 0) continue;
         last_elem = tensor_add_sat(
             last_elem, tensor_mul_sat(static_cast<uint64_t>(shapes[i] - 1), static_cast<uint64_t>(strides[i]))

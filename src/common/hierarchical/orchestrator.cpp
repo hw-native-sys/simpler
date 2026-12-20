@@ -1333,8 +1333,8 @@ uint64_t Orchestrator::alloc(const std::vector<uint32_t> &shape, DataType dtype,
         // consumer can name is not worth allocating or registering.
         throw std::invalid_argument("Orchestrator::alloc: shape must have at least one dimension");
     }
-    if (shape.size() > MAX_TENSOR_DIMS) {
-        throw std::invalid_argument("Orchestrator::alloc: shape exceeds MAX_TENSOR_DIMS");
+    if (shape.size() > MAX_WIRE_TENSOR_DIMS) {
+        throw std::invalid_argument("Orchestrator::alloc: shape exceeds MAX_WIRE_TENSOR_DIMS");
     }
 
     uint64_t numel = 1;

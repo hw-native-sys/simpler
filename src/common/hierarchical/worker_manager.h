@@ -100,11 +100,11 @@ bool mailbox_compare_exchange_state(char *frame, MailboxState expected, MailboxS
 // Sized so the args region can hold any TaskArgs the runtime itself accepts
 // (CHIP_MAX_TENSOR_ARGS tensors + CHIP_MAX_SCALAR_ARGS scalars; see the
 // static_assert after MAILBOX_ARGS_CAPACITY). At the 256-tensor cap, wire tensors
-// occupy 36 KiB of the 64 KiB frame and leave room for scalars and protocol metadata.
+// occupy 42 KiB of the 64 KiB frame and leave room for scalars and protocol metadata.
 static constexpr size_t MAILBOX_FRAME_SIZE = 65536;
 static constexpr size_t MAILBOX_CONTROL_FRAME = 0;
 static constexpr size_t MAILBOX_FIRST_TASK_FRAME = 1;
-static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 11;
+static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 12;
 
 // Error message region. 256 B of headroom is enough for
 // `<ExceptionType>: <short message>` produced by the child-side Python loops;
@@ -344,9 +344,7 @@ static_assert(
 // reach either.
 static constexpr size_t MAILBOX_ARGS_CAPACITY =
     static_cast<size_t>(MAILBOX_OFF_TEARDOWN_REPORT) - static_cast<size_t>(MAILBOX_OFF_TASK_ARGS_BLOB);
-// The blob's element is the wire `Tensor` (144 B), not the device `ChipTensor` (128 B), so a frozen
-// descriptor size and a frame size that cannot hold CHIP_MAX_TENSOR_ARGS of them fail the build
-// rather than the first 256-tensor task.
+// Each mailbox slot carries a wire Tensor up to the point of chip materialization.
 static_assert(
     MAILBOX_ARGS_CAPACITY >= TASK_ARGS_BLOB_HEADER_SIZE + static_cast<size_t>(CHIP_MAX_TENSOR_ARGS) * sizeof(Tensor) +
                                  static_cast<size_t>(CHIP_MAX_SCALAR_ARGS) * sizeof(uint64_t),

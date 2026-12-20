@@ -140,12 +140,12 @@ into the L2 argument POD.
 ```text
 offset 0:            int32 tensor_count = T
 offset 4:            int32 scalar_count = S
-offset 8:            Tensor tensors[T]       // 144 bytes each
-offset 8 + 144T:     uint64_t scalars[S]      // 8 bytes each
-total used:          8 + 144T + 8S
+offset 8:            Tensor tensors[T]       // 168 bytes each
+offset 8 + 168T:     uint64_t scalars[S]      // 8 bytes each
+total used:          8 + 168T + 8S
 ```
 
-`task_args_blob_size` and `write_blob` use `sizeof(Tensor)`, whose 144-byte
+`task_args_blob_size` and `write_blob` use `sizeof(Tensor)`, whose 168-byte
 size is guarded in [`buffer.h`](../src/common/task_interface/buffer.h).
 `read_blob` validates the counts against the available bytes. The blob has no
 outer schema version; each tensor contains a descriptor validated on access.

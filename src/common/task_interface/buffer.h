@@ -214,6 +214,9 @@ inline bool operator==(const BufferDescriptor &a, const BufferDescriptor &b) {
 }
 inline bool operator!=(const BufferDescriptor &a, const BufferDescriptor &b) { return !(a == b); }
 
+// A host orchestration can slice a higher-rank argument before dispatch to a chip.
+inline constexpr int MAX_WIRE_TENSOR_DIMS = 8;
+
 /**
  * The blob-carried, self-describing wire element: a full embedded buffer descriptor plus a strided
  * view onto it. Because the descriptor travels with the tensor, a consumer needs no prior handshake
@@ -232,8 +235,8 @@ struct Tensor {
     BufferDescriptor buffer;
     uint64_t byte_offset;
     uint32_t ndims;
-    uint32_t shapes[MAX_TENSOR_DIMS];
-    uint32_t strides[MAX_TENSOR_DIMS];
+    uint32_t shapes[MAX_WIRE_TENSOR_DIMS];
+    uint32_t strides[MAX_WIRE_TENSOR_DIMS];
     DataType dtype;
     uint8_t _pad[3];
 };
@@ -376,7 +379,7 @@ inline void validate_buffer_descriptor(const BufferDescriptor &h) {
  * descriptor and adds no endpoint check, so nothing there refuses a DEVICE backing handed to a host
  * endpoint. That gate is a separate change; do not read this comment as covering it.
  *
- * `ndims` is bounded against `MAX_TENSOR_DIMS` here; the descriptor's own length-like field is
+ * `ndims` is bounded against `MAX_WIRE_TENSOR_DIMS` here; the descriptor's own length-like field is
  * bounded by `validate_buffer_descriptor` above, which this runs first.
  */
 inline void validate_tensor(const Tensor &r) {
@@ -387,7 +390,8 @@ inline void validate_tensor(const Tensor &r) {
 
     validate_buffer_descriptor(h);
 
-    if (r.ndims == 0 || r.ndims > static_cast<uint32_t>(MAX_TENSOR_DIMS)) reject("invalid Tensor: ndims out of range");
+    if (r.ndims == 0 || r.ndims > static_cast<uint32_t>(MAX_WIRE_TENSOR_DIMS))
+        reject("invalid Tensor: ndims out of range");
     if (r.dtype >= DataType::DATA_TYPE_NUM) reject("invalid Tensor: unknown dtype");
     const uint64_t elem = get_element_size(r.dtype);
     if (elem == 0) reject("invalid Tensor: unknown dtype");
@@ -398,11 +402,11 @@ inline void validate_tensor(const Tensor &r) {
         if (r.strides[i] == 0) reject("invalid Tensor: stride must be > 0 (broadcast and negative step unsupported)");
     }
     // Slots past `ndims` are the same case as the descriptor's body tail: a producer chose not to
-    // fill them, and the blob memcpy carries all 144 bytes across the process boundary regardless.
+    // fill them, and the blob memcpy carries all slots across the process boundary regardless.
     // Requiring them zero is also what makes two encodings of one view agree over the active fields
     // AND the inactive ones, so a decoded element can be compared as bytes. (`_pad` is excluded, as
     // in the descriptor — it is alignment slack, not a slot anyone selects.)
-    for (uint32_t i = r.ndims; i < static_cast<uint32_t>(MAX_TENSOR_DIMS); ++i) {
+    for (uint32_t i = r.ndims; i < static_cast<uint32_t>(MAX_WIRE_TENSOR_DIMS); ++i) {
         if (r.shapes[i] != 0 || r.strides[i] != 0) {
             reject("invalid Tensor: shape/stride slots past ndims must be zero");
         }
@@ -465,8 +469,8 @@ enum class TensorOverlap : uint8_t {
 struct TensorFootprint {
     uint64_t byte_offset{0};
     uint64_t backing_nbytes{0};
-    uint32_t shapes[MAX_TENSOR_DIMS]{};
-    uint32_t strides[MAX_TENSOR_DIMS]{};  // in elements, as on Tensor
+    uint32_t shapes[MAX_WIRE_TENSOR_DIMS]{};
+    uint32_t strides[MAX_WIRE_TENSOR_DIMS]{};  // in elements, as on Tensor
     uint32_t ndims{0};
     DataType dtype{};
 
@@ -484,7 +488,7 @@ inline TensorFootprint tensor_footprint(const Tensor &r) {
     f.backing_nbytes = r.buffer.nbytes;
     f.ndims = r.ndims;
     f.dtype = r.dtype;
-    for (uint32_t i = 0; i < MAX_TENSOR_DIMS; ++i) {
+    for (uint32_t i = 0; i < MAX_WIRE_TENSOR_DIMS; ++i) {
         f.shapes[i] = r.shapes[i];
         f.strides[i] = r.strides[i];
     }
@@ -525,7 +529,7 @@ inline TensorOverlap tensor_overlap(const TensorFootprint &probe, const TensorFo
     // ---- Stage 2 prerequisites: one shared canonical row-major axis layout ----
     if (probe.dtype != entry.dtype || probe.ndims != entry.ndims) return TensorOverlap::PARTIAL;
     const uint32_t ndims = probe.ndims;
-    if (ndims > static_cast<uint32_t>(MAX_TENSOR_DIMS)) return TensorOverlap::PARTIAL;
+    if (ndims > static_cast<uint32_t>(MAX_WIRE_TENSOR_DIMS)) return TensorOverlap::PARTIAL;
     for (uint32_t i = 0; i < ndims; ++i) {
         if (probe.strides[i] != entry.strides[i]) return TensorOverlap::PARTIAL;
         if (probe.strides[i] == 0) return TensorOverlap::PARTIAL;
@@ -547,7 +551,7 @@ inline TensorOverlap tensor_overlap(const TensorFootprint &probe, const TensorFo
     // the backing up leaves A[0] larger than the truth, which only loosens the bounds check below —
     // A[0] is never used as anything but an upper bound, so it can produce neither a false NONE nor
     // a false COVERED.
-    uint32_t ref_shapes[MAX_TENSOR_DIMS] = {};
+    uint32_t ref_shapes[MAX_WIRE_TENSOR_DIMS] = {};
     for (uint32_t i = 1; i < ndims; ++i) {
         ref_shapes[i] = probe.strides[i - 1] / probe.strides[i];
     }
@@ -561,8 +565,8 @@ inline TensorOverlap tensor_overlap(const TensorFootprint &probe, const TensorFo
     // Decompose each origin into per-axis coordinates. `strides[i] == prod(A[i+1..])`, so dividing
     // the remainder by strides[i] yields axis i directly. A non-zero final remainder means the
     // origin does not sit on a lattice point of this layout — not modellable, so PARTIAL.
-    uint64_t probe_off[MAX_TENSOR_DIMS] = {};
-    uint64_t entry_off[MAX_TENSOR_DIMS] = {};
+    uint64_t probe_off[MAX_WIRE_TENSOR_DIMS] = {};
+    uint64_t entry_off[MAX_WIRE_TENSOR_DIMS] = {};
     uint64_t probe_remain = probe.byte_offset / elem;
     uint64_t entry_remain = entry.byte_offset / elem;
     for (uint32_t i = 0; i < ndims; ++i) {
@@ -598,11 +602,11 @@ inline bool tensors_overlap(const Tensor &a, const Tensor &b) {
     return tensor_overlap(tensor_footprint(a), tensor_footprint(b)) != TensorOverlap::NONE;
 }
 
-static_assert(std::is_trivially_copyable_v<Tensor>, "Tensor must be trivially copyable for blob memcpy");
-static_assert(sizeof(Tensor) == 144, "Tensor is wire ABI");
+static_assert(std::is_trivially_copyable_v<Tensor> && std::is_standard_layout_v<Tensor>);
+static_assert(sizeof(Tensor) == 168, "Tensor is wire ABI");
 static_assert(offsetof(Tensor, buffer) == 0);
 static_assert(offsetof(Tensor, byte_offset) == 88);
 static_assert(offsetof(Tensor, ndims) == 96);
 static_assert(offsetof(Tensor, shapes) == 100);
-static_assert(offsetof(Tensor, strides) == 120);
-static_assert(offsetof(Tensor, dtype) == 140);
+static_assert(offsetof(Tensor, strides) == 132);
+static_assert(offsetof(Tensor, dtype) == 164);

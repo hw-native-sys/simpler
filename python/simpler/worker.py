@@ -347,6 +347,7 @@ from .task_interface import (
     MAILBOX_RUN_ENTRY_TABLE_OFFSET,
     MAILBOX_STATE_VALUES,
     MAILBOX_TASK_PROTOCOL_VERSION,
+    MAX_TENSOR_DIMS,
     PROV_NOT_LIVE,
     SIMPLER_TEARDOWN_REPORT_BYTES,
     TEARDOWN_REPORT_SCHEMA,
@@ -465,7 +466,7 @@ _DISPOSITION_NONE = 0
 _VALIDATED_ONLY = 1
 _NATIVE_PREPARED = 2
 _TASK_ACCEPTED = 1
-_TASK_PROTOCOL_VERSION = 11
+_TASK_PROTOCOL_VERSION = 12
 
 # A request frame's own header: which run-state entry this payload belongs to,
 # that entry's generation, and this frame's generation — which the child echoes
@@ -17582,9 +17583,13 @@ class Worker:
         base, so every ref over the same storage shares one canonical identity and dependencies key on
         it; the ``byte_offset`` this computes is what then separates two views that do not intersect.
         After direct A5 L2 initialization, top-level A5 tensormap_and_ringbuffer L3 chip children
-        use new interpreters and require an explicit shared Buffer. Direct L2 accepts any host tensor.
+        use new interpreters and require an explicit shared Buffer. Direct L2 accepts up to five
+        dimensions. L3+ accepts up to eight and can slice a view down to chip rank before dispatch.
         ``dtype`` is the ``DataType`` int value.
         """
+        shapes = tuple(shapes)
+        if self.level == 2 and not 1 <= len(shapes) <= MAX_TENSOR_DIMS:
+            raise ValueError(f"Tensor ndims must be in [1, {MAX_TENSOR_DIMS}], got {len(shapes)}")
         untyped_storage = getattr(tensor, "untyped_storage", None)
         st = None
         if callable(untyped_storage):
@@ -17626,7 +17631,7 @@ class Worker:
                 backend_kind=BackendKind.FORK_SHM if shared else BackendKind.FORK_COW,
             )
             self._fork_tensor_handles[base] = handle
-        return handle.tensor(shapes=tuple(shapes), dtype=dtype, strides=strides, byte_offset=byte_offset)
+        return handle.tensor(shapes=shapes, dtype=dtype, strides=strides, byte_offset=byte_offset)
 
     def _bind_mpi_subworker_buffers(self, args: TaskArgs) -> TaskArgs:
         if not self._mpi_subworker_specs:

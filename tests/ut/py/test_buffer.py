@@ -127,6 +127,25 @@ def test_tensor_index_preserves_backing_and_view_geometry(wrap):
     assert args.tensor(0) == x[1]
 
 
+def test_host_tensor_slices_six_axes_before_chip_materialization():
+    backing = wrap_fork_inherited(4096, 256, mint_owner_instance_id(), 1)
+    x = backing.tensor((2, 1, 1, 1, 1, 32), DataType.FLOAT32)
+    assert x.shapes == (2, 1, 1, 1, 1, 32)
+    assert x.strides == (32, 32, 32, 32, 32, 1)
+    assert x[1, 0, 0, 0] == backing.tensor((1, 32), DataType.FLOAT32, byte_offset=128)
+
+
+def test_wire_rank_and_extent_include_the_last_axis():
+    backing = wrap_fork_inherited(4096, 256, mint_owner_instance_id(), 1)
+    x = backing.tensor((1,) * 7 + (64,), DataType.FLOAT32)
+    assert x[..., 1::2].shapes == (1,) * 7 + (32,)
+    assert x[..., 1::2].byte_offset == 4
+    with pytest.raises(ValueError, match="view extends past"):
+        backing.tensor((1,) * 7 + (65,), DataType.FLOAT32)
+    with pytest.raises(ValueError, match=r"Tensor ndims must be in \[1, 8\], got 9"):
+        backing.tensor((1,) * 9, DataType.FLOAT32)
+
+
 def test_tensor_index_rejects_invalid_or_unrepresentable_views():
     x = wrap_device_malloc(1, 1024, mint_owner_instance_id(), 1).tensor((2, 4), DataType.FLOAT16)
     for index in (2, -3, 1 << 128, (0, 4), (1, 2, 3), (Ellipsis, Ellipsis)):
@@ -1470,7 +1489,7 @@ def test_mailbox_rejects_unknown_transfer_instead_of_defaulting():
 
     descriptor = _descriptor_with_path_id(0)
     raw = bytearray(encode_blob([descriptor.tensor((2,), DataType.FLOAT32)]))
-    raw[8 + 141] = 255  # Invocation transfer; offset independent of the decoder.
+    raw[8 + 165] = 255  # Invocation transfer; offset independent of the decoder.
     blob = ctypes.create_string_buffer(bytes(raw))
     with pytest.raises(ValueError, match="unknown tensor transfer"):
         read_args_from_blob(ctypes.addressof(blob), len(blob))

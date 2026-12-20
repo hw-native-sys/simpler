@@ -59,7 +59,7 @@ struct ResolveTcpResult {
 // Only reachable element offsets participate in the copy. A sliding
 // window along each stride bounds sparse traversal by the staged extent.
 std::vector<bool> host_view_copy_mask(const Tensor &view) {
-    std::array<uint32_t, MAX_TENSOR_DIMS> dims{};
+    std::array<uint32_t, MAX_WIRE_TENSOR_DIMS> dims{};
     size_t dimension_count = 0;
     for (uint32_t dim = 0; dim < view.ndims; ++dim) {
         if (view.shapes[dim] > 1 && view.strides[dim] > 0) dims[dimension_count++] = dim;

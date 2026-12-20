@@ -134,6 +134,20 @@ def test_mapped_args_from_blob_delivers_tensors_and_scalars():
     assert torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4).tolist() == [1.0, 2.0, 3.0, 4.0]
 
 
+def test_make_tensor_arg_keeps_the_chip_rank_limit():
+    x = torch.zeros((2, 1, 1, 1, 1, 32), dtype=torch.float32)
+    chip = Worker(level=2)
+    host = Worker(level=3, num_sub_workers=0)
+    try:
+        with pytest.raises(ValueError, match=r"Tensor ndims must be in \[1, 5\], got 6"):
+            chip.make_tensor_arg(x, shapes=x.shape, dtype=_F32)
+        view = host.make_tensor_arg(x, shapes=x.shape, dtype=_F32)
+        assert view[1].shapes == chip.make_tensor_arg(x[1], shapes=x[1].shape, dtype=_F32).shapes
+    finally:
+        chip.close()
+        host.close()
+
+
 def test_make_tensor_arg_memoizes_handle_per_storage():
     # Every ref over the same torch storage shares one handle/identity (so deps key on it); a view's
     # byte_offset places it within that backing. A plain tensor is copy-on-write across the fork, so
@@ -205,7 +219,8 @@ def test_default_cpu_l3_reads_plain_tensor_across_resource_reuse():
         worker.close()
 
 
-def test_alloc_shared_tensor_managed_intermediate_deps_and_share():
+@pytest.mark.parametrize("shape", [(4,), (1, 1, 1, 1, 1, 1, 2, 2)])
+def test_alloc_shared_tensor_managed_intermediate_deps_and_share(shape):
     # A runtime-managed HeapRing intermediate (alloc_shared_tensor) named as a Tensor: sub-A writes
     # it (INOUT → depends on the alloc slot + becomes producer), sub-B reads it (INPUT → depends on the
     # producer) and copies it into a create_buffer output the parent reads. The dep wires via the ref's
@@ -213,6 +228,7 @@ def test_alloc_shared_tensor_managed_intermediate_deps_and_share():
     # end (drain completes, no hang). Result crosses back via the shared `out` buffer, not a dict (the
     # subs run in forked processes).
     def producer(args):
+        assert args[0].shapes == shape
         torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4).fill_(9.0)
 
     def consumer(args):
@@ -232,12 +248,12 @@ def test_alloc_shared_tensor_managed_intermediate_deps_and_share():
         out_t.zero_()
 
         def orch(o, _args, cfg):
-            inter = hw.alloc_shared_tensor((4,), DataType.FLOAT32)  # worker captured in the closure
+            inter = hw.alloc_shared_tensor(shape, DataType.FLOAT32)  # worker captured in the closure
             pa = TaskArgs()
-            pa.add_tensor(inter.tensor(shapes=(4,), dtype=_F32), TensorArgType.INOUT)
+            pa.add_tensor(inter.tensor(shapes=shape, dtype=_F32), TensorArgType.INOUT)
             o.submit_sub(ph, pa)
             ca = TaskArgs()
-            ca.add_tensor(inter.tensor(shapes=(4,), dtype=_F32), TensorArgType.INPUT)
+            ca.add_tensor(inter.tensor(shapes=shape, dtype=_F32), TensorArgType.INPUT)
             ca.add_tensor(out_h.tensor(shapes=(4,), dtype=_F32), TensorArgType.OUTPUT_EXISTING)
             o.submit_sub(ch, ca)
 
