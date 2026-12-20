@@ -2968,7 +2968,46 @@ static int finish_native_run_wait(OnboardNativeRunContext &state, bool chip_stop
     return native_run_completion_with_urma(state);
 }
 
-static int wait_native_run_result(DeviceContextHandle ctx, RuntimeHandle runtime) {
+static int wait_attached_native_run(OnboardNativeRunContext *state) {
+    if (state->result_observed) {
+        const bool chip_stopped = state->active_execution && state->active_execution->prepared &&
+                                  state->active_execution->prepared->physical_complete;
+        return finish_native_run_wait(*state, chip_stopped);
+    }
+    DrainOutcome drain{};
+    note_workspace_fact(state, WorkspaceManager::RunFact::DrainAttempted);
+    try {
+        if (state->active_execution != nullptr) {
+            drain = state->drain_with_peer_cancel();
+        } else if (state->launch_not_started_proven) {
+            drain = DrainOutcome::device_complete(0);
+        } else {
+            quarantine_undrained_run(*state->runner, drain.device_rc);
+        }
+    } catch (...) {
+        quarantine_undrained_run(*state->runner, drain.device_rc);
+        if (state->completion_rc == 0) state->completion_rc = drain.device_rc;
+        LOG_ERROR("simpler_wait_run: drain threw (%s)", state->trace_attrs);
+        return state->completion_rc;
+    }
+    // A bounded progress wait has not observed a stream verdict. Keep the
+    // carrier retryable so a later wait/finalize can still deliver cancellation.
+    if (drain.device_rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE && !drain.physical_complete)
+        return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+    if (!drain.physical_complete) quarantine_undrained_run(*state->runner, drain.device_rc);
+    // Defer Core Swimlane errors until graph validation, output delivery and cleanup finish.
+    if (drain.physical_complete && drain.device_rc == 0 && is_core_swimlane_capture_error(drain.diagnostics_rc)) {
+        state->l0_capture_rc = drain.diagnostics_rc;
+    } else if (state->completion_rc == 0) {
+        state->completion_rc = drain.combined();
+    }
+    if (execution_gate_cancelled(state) && state->completion_rc == 0)
+        state->completion_rc = SIMPLER_NATIVE_RUN_CANCELLED;
+    state->result_observed = true;
+    return finish_native_run_wait(*state, drain.physical_complete);
+}
+
+int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_wait_run");
     if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     if (state->caller_owns_submission) return PTO_RUNTIME_ERR_UNSUPPORTED;
@@ -2991,44 +3030,8 @@ static int wait_native_run_result(DeviceContextHandle ctx, RuntimeHandle runtime
         if (state->result_observed && state->completion_rc != 0) return state->completion_rc;
         return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
     }
-    if (state->result_observed) {
-        const bool chip_stopped = state->active_execution && state->active_execution->prepared &&
-                                  state->active_execution->prepared->physical_complete;
-        return finish_native_run_wait(*state, chip_stopped);
-    }
-    DrainOutcome drain{};
-    note_workspace_fact(state, WorkspaceManager::RunFact::DrainAttempted);
-    try {
-        if (state->active_execution != nullptr) {
-            drain = state->drain_with_peer_cancel();
-        } else if (state->launch_not_started_proven) {
-            drain = DrainOutcome::device_complete(0);
-        } else {
-            quarantine_undrained_run(*state->runner, drain.device_rc);
-        }
-    } catch (...) {
-        quarantine_undrained_run(*state->runner, drain.device_rc);
-        LOG_ERROR("simpler_wait_run: drain threw (%s)", state->trace_attrs);
-        return drain.device_rc;
-    }
-    // A bounded progress wait has not observed a stream verdict. Keep the
-    // carrier retryable so a later wait/finalize can still deliver cancellation.
-    if (drain.device_rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE && !drain.physical_complete)
-        return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
-    if (!drain.physical_complete) quarantine_undrained_run(*state->runner, drain.device_rc);
-    // Defer Core Swimlane errors until graph validation, output delivery and cleanup finish.
-    if (drain.physical_complete && drain.device_rc == 0 && is_core_swimlane_capture_error(drain.diagnostics_rc)) {
-        state->l0_capture_rc = drain.diagnostics_rc;
-    } else if (state->completion_rc == 0) {
-        state->completion_rc = drain.combined();
-    }
-    if (execution_gate_cancelled(state) && state->completion_rc == 0)
-        state->completion_rc = SIMPLER_NATIVE_RUN_CANCELLED;
-    state->result_observed = true;
-    return finish_native_run_wait(*state, drain.physical_complete);
+    return wait_attached_native_run(state);
 }
-
-int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) { return wait_native_run_result(ctx, runtime); }
 
 /**
  * #2267's late-read retention fixture. See run_retention_probe.h for what it
@@ -3229,7 +3232,7 @@ static int finalize_native_run(
                                               WorkspaceManager::RunFact::NoDeviceSubmission
     );
     if (!transfer && launched && (!state->result_observed || state->host_api.urma.needs_drain())) {
-        execution_rc = wait_native_run_result(ctx, runtime);
+        execution_rc = wait_attached_native_run(state);
         if (state->host_api.urma.needs_drain() || execution_rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) {
             if (state->host_api.urma.verification_failed()) {
                 state->magic = kNativeRunContextRetainedMagic;

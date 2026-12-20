@@ -150,6 +150,13 @@ void publish_aicore_lifecycle_word(volatile uint32_t *word, uint32_t value);
 // last call and before it publishes anything those closes must precede.
 void platform_close_aicore_window(uint64_t reg_addr);
 
+// The optional predicate uses the target's array index. Once true it must
+// stay true: that target is closed to future register writes.
+struct AicoreExitReadiness {
+    const void *context;
+    bool (*ready)(const void *, size_t);
+};
+
 struct AicoreExitTarget {
     uint64_t reg_addr;
     AicoreTeardownControl *teardown;
@@ -169,9 +176,9 @@ void platform_open_aicore_exit_window(uint64_t reg_addr);
 // core echoes its current request once after quiescence and makes no subsequent
 // SPR writes.
 //
-// Publish requests, broadcast EXIT to the group, and collect matching COND
-// values against one shared deadline. Close/read back every acknowledged
-// window, drain the closes, then release only those cores. An unacknowledged
+// Publish requests, wait for each target to become writable, signal EXIT,
+// and collect matching COND values against one shared deadline. Close/read
+// back acknowledged windows, drain the closes, then release those cores. An unacknowledged
 // core is neither closed nor released; it remains owned by host recovery.
 // ACK arriving after return does not run another close/release pass. A failed
 // group remains retained until device-owner recovery proves it safe to retire;
@@ -182,7 +189,8 @@ void platform_open_aicore_exit_window(uint64_t reg_addr);
 // PLATFORM_MAX_CORES entries are filled. Return 0 if all targets were released,
 // otherwise -1. Concurrent callers must never claim the same core.
 int32_t platform_retire_aicore_group(
-    const AicoreExitTarget *targets, size_t count, uint64_t deadline, bool *released = nullptr
+    const AicoreExitTarget *targets, size_t count, uint64_t deadline, bool *released = nullptr,
+    AicoreExitReadiness readiness = {}
 );
 
 // Retires one Calendar-mode partition using each worker's coherent GM

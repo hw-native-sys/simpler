@@ -66,7 +66,9 @@ void platform_close_aicore_window(uint64_t reg_addr) {
     (void)read_reg(reg_addr, RegId::DATA_MAIN_BASE);
 }
 
-int32_t platform_retire_aicore_group(const AicoreExitTarget *targets, size_t count, uint64_t deadline, bool *released) {
+int32_t platform_retire_aicore_group(
+    const AicoreExitTarget *targets, size_t count, uint64_t deadline, bool *released, AicoreExitReadiness readiness
+) {
     // `released` is filled before anything can return, rejection included, so a
     // caller may read it without initializing the buffer. An over-large `count`
     // says nothing about how big that buffer is, so the fill stops at the one
@@ -99,28 +101,32 @@ int32_t platform_retire_aicore_group(const AicoreExitTarget *targets, size_t cou
     // Broadcast to the whole group before waiting on any member, so the cores
     // drain concurrently and a dead core's wait does not serialize behind the
     // cores ahead of it.
+    enum class ExitState : uint8_t { WaitingForAck, Acknowledged, WaitingForWriter };
+    ExitState state[PLATFORM_MAX_CORES];
     for (size_t i = 0; i < count; ++i) {
-        platform_signal_aicore_exit(targets[i].reg_addr);
+        if (readiness.ready && !readiness.ready(readiness.context, i)) {
+            state[i] = ExitState::WaitingForWriter;
+        } else {
+            platform_signal_aicore_exit(targets[i].reg_addr);
+            state[i] = ExitState::WaitingForAck;
+        }
     }
     wmb();
 
-    // Round-robin rather than blocking on one core at a time. Blocking spends
-    // the shared deadline on whichever core happens to come first, and every
-    // core behind it is then judged on a peer's timeout instead of its own.
-    // Sweeping non-blockingly gives each core the whole budget: a core is only
-    // abandoned once the deadline passes with it still silent.
-    // The sweep below reads an entry before it writes it, so the first `count`
-    // must start false. Entries past `count` are never read.
-    bool acknowledged[PLATFORM_MAX_CORES];
-    for (size_t i = 0; i < count; ++i)
-        acknowledged[i] = false;
+    // Poll all targets against the same deadline. A suspended register writer
+    // delays EXIT only for its own targets. Its retained COND cannot count as an ACK.
     size_t remaining = count;
     while (remaining != 0) {
         for (size_t i = 0; i < count; ++i) {
-            if (acknowledged[i]) continue;
-            const uint32_t cond = static_cast<uint32_t>(read_reg(targets[i].reg_addr, RegId::COND));
-            if (cond == exit_requests[i]) {
-                acknowledged[i] = true;
+            if (state[i] != ExitState::WaitingForAck) {
+                if (state[i] == ExitState::Acknowledged) continue;
+                if (get_sys_cnt_aicpu() > deadline || !readiness.ready(readiness.context, i)) continue;
+                platform_signal_aicore_exit(targets[i].reg_addr);
+                wmb();
+                state[i] = ExitState::WaitingForAck;
+            }
+            if (static_cast<uint32_t>(read_reg(targets[i].reg_addr, RegId::COND)) == exit_requests[i]) {
+                state[i] = ExitState::Acknowledged;
                 --remaining;
             }
         }
@@ -131,7 +137,7 @@ int32_t platform_retire_aicore_group(const AicoreExitTarget *targets, size_t cou
     // release only the cores that echoed this round's nonce.
     int32_t rc = 0;
     for (size_t i = 0; i < count; ++i) {
-        if (acknowledged[i]) {
+        if (state[i] == ExitState::Acknowledged) {
             platform_close_aicore_window(targets[i].reg_addr);
         } else {
             rc = -1;
@@ -142,13 +148,13 @@ int32_t platform_retire_aicore_group(const AicoreExitTarget *targets, size_t cou
     // later instruction until it completes.
     rmb();
     for (size_t i = 0; i < count; ++i) {
-        if (acknowledged[i]) {
+        if (state[i] == ExitState::Acknowledged) {
             __atomic_store_n(&targets[i].teardown->post_close_release, AICORE_POST_CLOSE_RELEASE, __ATOMIC_RELAXED);
         }
     }
     if (released != nullptr) {
         for (size_t i = 0; i < count; ++i)
-            released[i] = acknowledged[i];
+            released[i] = state[i] == ExitState::Acknowledged;
     }
     return rc;
 }

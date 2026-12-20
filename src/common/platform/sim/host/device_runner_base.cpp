@@ -1502,48 +1502,68 @@ int SimDeviceRunnerBase::teardown_shared_collectors_after_run(
     const DfxRunConfig &dfx, uint32_t pipeline_slot, bool device_execution_complete, bool device_producers_stopped,
     uint64_t dfx_recording_key
 ) {
-    int swimlane_rc = 0;
-    int args_dump_rc = 0;
+    int first_error = 0;
+    auto close_owner = [&](const char *name, auto close) {
+        int rc = PTO_RUNTIME_ERR_INTERNAL;
+        try {
+            rc = close();
+        } catch (...) {
+            LOG_ERROR("Sim diagnostics owner %s threw during close", name);
+        }
+        if (first_error == 0) first_error = rc;
+    };
     if (dfx.chip_swimlane_enabled()) {
-        if (dfx_recording_key == 0) {
-            swimlane_rc = PTO_RUNTIME_ERR_INTERNAL;
-        } else {
-            simpler::dfx::runs::close_run_boundary(
-                chip_swimlane_collector_, dfx_recording_key, device_execution_complete, device_producers_stopped,
-                [this, pipeline_slot, dfx_recording_key] {
-                    publish_host_phase_records_to_swimlane(pipeline_slot, dfx_recording_key);
-                    publish_chip_swimlane_runtime_extensions(dfx_recording_key);
-                }
-            );
-            // Ordinary callers expect their file when the call returns. Program
-            // retention lets the collector publish asynchronously.
-            if (!chip_swimlane_collector_.retains_runs()) {
-                std::string error;
-                if (!chip_swimlane_collector_.flush_retained_runs(
-                        simpler::dfx::runs::kCutAckBudgetMs * 8, &error, dfx_recording_key
-                    )) {
-                    LOG_ERROR("Chip Swimlane archive failed: %s", error.c_str());
-                    swimlane_rc = PTO_RUNTIME_ERR_INTERNAL;
+        close_owner("chip_swimlane", [&]() -> int {
+            int swimlane_rc = 0;
+            if (dfx_recording_key == 0) {
+                swimlane_rc = PTO_RUNTIME_ERR_INTERNAL;
+            } else {
+                simpler::dfx::runs::close_run_boundary(
+                    chip_swimlane_collector_, dfx_recording_key, device_execution_complete, device_producers_stopped,
+                    [this, pipeline_slot, dfx_recording_key] {
+                        publish_host_phase_records_to_swimlane(pipeline_slot, dfx_recording_key);
+                        publish_chip_swimlane_runtime_extensions(dfx_recording_key);
+                    }
+                );
+                // Ordinary callers expect their file when the call returns. Program
+                // retention lets the collector publish asynchronously.
+                if (!chip_swimlane_collector_.retains_runs()) {
+                    std::string error;
+                    if (!chip_swimlane_collector_.flush_retained_runs(
+                            simpler::dfx::runs::kCutAckBudgetMs * 8, &error, dfx_recording_key
+                        )) {
+                        LOG_ERROR("Chip Swimlane archive failed: %s", error.c_str());
+                        swimlane_rc = PTO_RUNTIME_ERR_INTERNAL;
+                    }
                 }
             }
-        }
+            return swimlane_rc;
+        });
     }
-
-    write_host_phase_records_artifact(dfx.output_prefix, pipeline_slot);
-
+    close_owner("host_phase", [&]() -> int {
+        write_host_phase_records_artifact(dfx.output_prefix, pipeline_slot);
+        return 0;
+    });
     if (dfx.dump_args_enabled()) {
-        args_dump_rc =
-            close_args_dump_run_boundary(dfx, dfx_recording_key, device_execution_complete, device_producers_stopped);
+        close_owner("args_dump", [&] {
+            return close_args_dump_run_boundary(
+                dfx, dfx_recording_key, device_execution_complete, device_producers_stopped
+            );
+        });
     }
-
     if (dfx.pmu_enabled) {
-        close_pmu_run_boundary(dfx, dfx_recording_key, device_execution_complete, device_producers_stopped);
+        close_owner("pmu", [&]() -> int {
+            close_pmu_run_boundary(dfx, dfx_recording_key, device_execution_complete, device_producers_stopped);
+            return 0;
+        });
     }
-
     if (dfx.scope_stats_enabled) {
-        close_scope_stats_run_boundary(dfx, dfx_recording_key, device_execution_complete, device_producers_stopped);
+        close_owner("scope_stats", [&]() -> int {
+            close_scope_stats_run_boundary(dfx, dfx_recording_key, device_execution_complete, device_producers_stopped);
+            return 0;
+        });
     }
-    return args_dump_rc != 0 ? args_dump_rc : swimlane_rc;
+    return first_error;
 }
 
 // Whether this runtime's device scheduler dispatches from resolved kernel-entry

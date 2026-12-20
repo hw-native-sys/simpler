@@ -65,7 +65,9 @@ protected:
     TaskDescriptor slot_task_pool_[kSlotPayloadPoolSize];
     int slot_payload_pool_idx_ = 0;
 
+    simpler::tmr::CorePublication publications{};
     void SetUp() override {
+        sched.core_publications = &publications;
         sm_handle = SharedMemoryHandle::create_and_init_default(sm_arena);
         ASSERT_NE(sm_handle, nullptr);
         auto layout = SchedulerState::reserve_layout(sched_arena);
@@ -813,7 +815,7 @@ TEST_F(WiringTest, LateStagerRingsCapturedDoorbellAfterTableReuse) {
     sched.early_dispatch_doorbell_table[core_id].token = reused_token;
 
     uint64_t claimed = 1ULL << core_id;
-    EXPECT_TRUE(SchedulerState::ring_claimed_local_doorbell(claimed, core_id, captured_addr, captured_token));
+    EXPECT_TRUE(sched.ring_claimed_local_doorbell(claimed, core_id, captured_addr, captured_token));
     EXPECT_EQ(get_test_reg_stub_base_addr(), captured_addr);
     EXPECT_EQ(get_test_reg_stub_value(), (static_cast<uint64_t>(captured_token) << 32) | captured_token);
 }
@@ -855,6 +857,25 @@ TEST_F(WiringTest, EarlyDispatchReleaseConsumesDoorbellMask) {
     EXPECT_TRUE(sched.try_early_dispatch_release(task));
     EXPECT_EQ(get_test_reg_stub_base_addr(), 0);
     EXPECT_EQ(get_test_reg_stub_value(), 0);
+}
+
+TEST_F(WiringTest, RejectedDoorbellNeverCompletesLaunchOrPropagatesFanin) {
+    constexpr int32_t core_id = 5;
+    alignas(64) ChipTaskSlotState task;
+    init_slot(task, CHIP_TASK_PENDING, 1, 1);
+    task.task_attrs.set_early_resolve(true);
+    task.next_block_idx.store(1);
+    task.payload->early_dispatch_state.store(EARLY_DISPATCH_STAGING);
+    task.payload->staged_core_mask[0].store(1ULL << core_id);
+    sched.early_dispatch_doorbell_table[core_id].addr = 0x98760000;
+    sched.early_dispatch_doorbell_table[core_id].token = 11;
+    sched.record_published_blocks(task, 1);
+    publications.close(&core_id, 1);
+    reset_test_reg_stub();
+    EXPECT_TRUE(sched.try_early_dispatch_release(task));
+    EXPECT_NE(task.payload->early_dispatch_launch_state.load(), EARLY_DISPATCH_LAUNCH_COMPLETE);
+    EXPECT_FALSE(task.has_dispatch_propagated());
+    EXPECT_EQ(get_test_reg_stub_base_addr(), 0);
 }
 
 TEST_F(WiringTest, SyncStartDoorbellPassHasOneOwner) {
