@@ -13,15 +13,13 @@ import ctypes
 import os
 from pathlib import Path
 
-import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("SIMPLER_BUILD_PERCOUNTER") != "1", reason="requires the opt-in A5 PerCounter runtime"
-)
+# Keep opt-in cases out of default feature coverage and JUnit receipts.
+__test__ = os.getenv("SIMPLER_BUILD_PERCOUNTER") == "1"
 
 
 @scene_test(level=2, runtime="percounter")

@@ -102,6 +102,24 @@ def test_host_orchestration_is_a_self_contained_log_consumer(
         assert "runtime_init.cpp" not in source_names
 
 
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_percounter_orchestration_uses_read_only_hbg_config(monkeypatch, platform):
+    from simpler_setup.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    compiler = KernelCompiler.__new__(KernelCompiler)
+    compiler.platform = platform
+    compiler.project_root = Path(__file__).resolve().parents[3]
+    expected = compiler._get_orchestration_config("host_build_graph")
+    assert expected[0] and expected[1]
+
+    def read_only(*args, **kwargs):
+        raise PermissionError("The installed runtime source tree is read-only")
+
+    monkeypatch.setattr(Path, "mkdir", read_only)
+    monkeypatch.setattr(Path, "symlink_to", read_only)
+    assert compiler._get_orchestration_config("percounter") == expected
+
+
 def test_direct_compiler_command_uses_checkout_relative_paths(monkeypatch, tmp_path):
     from simpler_setup import kernel_compiler  # noqa: PLC0415
     from simpler_setup.environment import PROJECT_ROOT  # noqa: PLC0415

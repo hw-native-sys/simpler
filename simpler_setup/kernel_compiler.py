@@ -388,6 +388,10 @@ class KernelCompiler:
         else:
             arch = "a2a3"
 
+        # A5 PerCounter shares HBG orchestration. Only runtime builds need
+        # the writable overlay of private scheduler sources.
+        if arch == "a5" and runtime_name == "percounter":
+            runtime_name = "host_build_graph"
         config_path = self.project_root / "src" / arch / "runtime" / runtime_name / "build_config.py"
         if not config_path.is_file():
             return [], []
