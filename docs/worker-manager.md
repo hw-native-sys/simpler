@@ -168,11 +168,12 @@ from the endpoint grant.
 
 - The **active lane** accepts ordinary tasks from the FIFO head.
   `idle()` refers to this lane.
-- A **staged lane** holds an eligible single NEXT_LEVEL task from a
-  prepared successor. Staging follows FIFO order on the target worker.
+- A **staged lane** holds an eligible NEXT_LEVEL single or one group member
+  from a prepared successor. Staging follows FIFO order on the target worker.
   Early activation preserves the task's staged lane while the predecessor
   owns the active lane. FIFO promotion moves the task to the active lane.
-- Groups dispatch together after FIFO promotion.
+- A local group can stage only when all target workers can take their
+  members. Its members retain the same task slot through promotion.
 
 For a group slot with `group_size() == N`, the Scheduler pushes N ordinary
 `WorkerDispatch` entries onto N exact NEXT_LEVEL targets, or N distinct idle
@@ -206,8 +207,8 @@ args blob — and nothing about the run's life. The child copies the blob out,
 echoes that frame's generation into the entry its header names, and the parent
 takes the frame back while the run it carried is still executing. A run-state
 entry carries the run's identity, state, return code, inline error text,
-preparation disposition, and the acceptance word the *device* writes — which is
-why that word cannot live on the frame, since the frame is gone by then.
+preparation disposition, and the acceptance word. The native runner can
+publish acceptance after the parent has already reused the request frame.
 
 The facade allocates the mailbox before the chip child starts. A local
 A2/A3 or A5 startup root uses a 64 KiB run-state table to bound its
@@ -224,7 +225,7 @@ validates that the mailbox has room for all entries in this grant.
 | `E.frame_consumed_generation` | **child**, once | parent — a **level** |
 | `E.state` `FRAME_STAGED → ACTIVATE` | **parent**, identity-checked CAS | child, acquire |
 | `E.state` later, `E.error`, `E.error_text` | **child** writes the return code and text before the terminal state, its **final** access | parent, acquire |
-| `E.accepted` | **device**, at the kernel-launch marker | parent and child |
+| `E.accepted` | **child's native runner**, at the kernel-launch marker | parent and child |
 
 Both reclaim decisions are levels rather than pulses, so an observation a poll
 misses the next one sees. Every cross-side reference carries

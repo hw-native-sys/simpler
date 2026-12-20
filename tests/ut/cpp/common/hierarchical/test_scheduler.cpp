@@ -655,6 +655,10 @@ public:
 
     size_t caps_call_count() const { return caps_call_count_.load(std::memory_order_relaxed); }
 
+    void request_peer_cancel(RunId run_id) override { cancelled_run.store(run_id); }
+
+    std::atomic<RunId> cancelled_run{INVALID_RUN_ID};
+
     void submit_progress(Ring *ring, const WorkerDispatch &dispatch) override {
         ProgressCall call(*this);
         {
@@ -687,6 +691,14 @@ public:
         }
     }
 
+    void request_observation(RunId run_id) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto &[id, entry] : outstanding_) {
+            (void)id;
+            if (entry.run_id == run_id) entry.observation_requested = true;
+        }
+    }
+
     bool poll_progress(WorkerEndpointProgress &progress) override {
         ProgressCall call(*this);
         std::lock_guard<std::mutex> lk(mu_);
@@ -694,10 +706,22 @@ public:
             throw_poll_once_ = false;
             throw std::runtime_error("injected poll failure");
         }
-        if (events_.empty()) return false;
+        if (events_.empty()) {
+            const auto ready = std::find_if(outstanding_.begin(), outstanding_.end(), [](const auto &item) {
+                return item.second.ended && item.second.observation_requested;
+            });
+            if (ready == outstanding_.end()) return false;
+            const auto &dispatch = ready->second.dispatch;
+            events_.push_back(
+                {WorkerProgressKind::COMPLETED, dispatch,
+                 WorkerCompletion{dispatch.task_slot, dispatch.group_index, EndpointOutcome::SUCCESS, {}}}
+            );
+        }
         progress = std::move(events_.front());
         events_.pop_front();
-        if (progress.kind == WorkerProgressKind::COMPLETED) {
+        if (progress.kind == WorkerProgressKind::ENDED) {
+            outstanding_.at(progress.dispatch.dispatch_id).ended = true;
+        } else if (progress.kind == WorkerProgressKind::COMPLETED) {
             outstanding_.erase(progress.dispatch.dispatch_id);
         }
         return true;
@@ -733,7 +757,8 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         stop_requested_ = true;
         ++stop_request_count_;
-        if (stop_request_count_ >= stop_terminalization_request_) terminalize_outstanding_locked();
+        if (!hold_submission_terminal_ && stop_request_count_ >= stop_terminalization_request_)
+            terminalize_outstanding_locked();
         cv_.notify_all();
     }
 
@@ -750,7 +775,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         const bool endpoint_owned = outstanding_.count(dispatch.dispatch_id) != 0;
         progress_error_ = reason;
-        terminalize_outstanding_locked();
+        if (!hold_submission_terminal_) terminalize_outstanding_locked();
         cv_.notify_all();
         return endpoint_owned;
     }
@@ -836,8 +861,9 @@ public:
         throw_submit_before_publication_ = true;
     }
 
-    void throw_after_next_submit_publication() {
+    void throw_after_next_submit_publication(bool hold_terminal = false) {
         std::lock_guard<std::mutex> lk(mu_);
+        hold_submission_terminal_ = hold_terminal;
         throw_submit_after_publication_ = true;
     }
 
@@ -874,7 +900,7 @@ public:
         WorkerEndpointProgress progress;
         progress.kind = kind;
         progress.dispatch = dispatch;
-        if (kind == WorkerProgressKind::COMPLETED) {
+        if (kind == WorkerProgressKind::COMPLETED || kind == WorkerProgressKind::ENDED) {
             progress.completion =
                 WorkerCompletion{dispatch.task_slot, dispatch.group_index, EndpointOutcome::SUCCESS, {}};
         }
@@ -918,6 +944,8 @@ private:
     struct Outstanding {
         WorkerDispatch dispatch;
         RunId run_id{INVALID_RUN_ID};
+        bool ended{false};
+        bool observation_requested{false};
     };
 
     class ProgressCall {
@@ -982,6 +1010,7 @@ private:
     bool throw_poll_once_{false};
     bool throw_submit_before_publication_{false};
     bool throw_submit_after_publication_{false};
+    bool hold_submission_terminal_{false};
     std::string progress_error_;
     std::mutex submit_gate_mu_;
     std::condition_variable submit_gate_cv_;
@@ -3057,6 +3086,9 @@ struct ProgressSchedulerFixture : public ::testing::Test {
     std::vector<DeterministicProgressEndpoint *> endpoints;
     std::atomic<uint64_t> preparable_run_query_count{0};
     std::atomic<uint64_t> task_failed_count{0};
+    std::atomic<int> accepts{0};
+    std::atomic<int> terminals{0};
+    std::atomic<int> consumed{0};
 
     virtual uint32_t endpoint0_capacity() const { return 2; }
     virtual std::vector<uint32_t> endpoint_capacities() const { return {endpoint0_capacity(), 2}; }
@@ -3080,14 +3112,23 @@ struct ProgressSchedulerFixture : public ::testing::Test {
         manager.start(
             &allocator,
             [this](WorkerCompletion completion) {
+                ++terminals;
+                orchestrator.mark_task_ended(completion.task_slot, completion.group_index);
                 scheduler.worker_done(std::move(completion));
             },
             [this](WorkerDispatch dispatch) {
+                ++accepts;
                 orchestrator.mark_task_accepted(dispatch.task_slot);
             },
             [this](WorkerDispatch dispatch) {
                 auto *slot = allocator.slot_state(dispatch.task_slot);
                 if (slot != nullptr) orchestrator.notify_run_staged(slot->run_id);
+            },
+            [this](WorkerCompletion ended) {
+                orchestrator.mark_task_ended(ended.task_slot, ended.group_index);
+            },
+            [this](RunId run_id) {
+                return orchestrator.run_observation_requested(run_id);
             }
         );
         ready_next.reset(manager.next_level_worker_ids());
@@ -3120,6 +3161,7 @@ struct ProgressSchedulerFixture : public ::testing::Test {
             };
         }
         scheduler_config.on_consumed_cb = [this](TaskSlot task_slot) {
+            ++consumed;
             orchestrator.on_consumed(task_slot);
         };
         scheduler_config.on_task_failed_cb = [this](TaskSlot task_slot, const std::string &message) {
@@ -3372,7 +3414,7 @@ TEST_F(MailboxPipelineSchedulerFixture, AStagedRequestParkedByFullTransportResum
     //
     // The acceptance matters for more than the claim. It is also the state change that re-opens
     // the scheduler's preparable scan: `Scheduler::dispatch_ready` runs
-    // `dispatch_preparable_next_level_singles` only when a wake or a drained completion says
+    // `dispatch_preparable_next_level` only when a wake or a drained completion says
     // something moved, and the acknowledgement itself is invisible to the scheduler — it changes
     // frame ownership inside the mailbox and nothing reports it. What production always has here
     // is the run's own progress, which this child publishes the same way.
@@ -3677,6 +3719,26 @@ struct EarlyLaunchProgressSchedulerFixture : public ProgressSchedulerFixture {
         ASSERT_TRUE(worker->native_staged(second));
     }
 
+    void submit_groups(const std::vector<uint64_t> &domains) {
+        const auto submit = [&](const std::vector<int32_t> &targets) {
+            const RunId run = orchestrator.begin_run();
+            orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, targets);
+            orchestrator.seal_run_resources(run, domains, !domains.empty(), /*runtime_resources_retained=*/true);
+            orchestrator.close_run_submission(run);
+            return run;
+        };
+        first = submit({0, 1});
+        for (auto *endpoint : endpoints)
+            ASSERT_TRUE(endpoint->wait_submitted(1));
+        second = submit({1, 0});
+        for (auto *endpoint : endpoints) {
+            ASSERT_TRUE(endpoint->wait_submitted(2));
+            ASSERT_TRUE(endpoint->submitted().back().prepare_only);
+        }
+        EXPECT_EQ(endpoint0->submitted().back().group_index, 1);
+        EXPECT_EQ(endpoint1->submitted().back().group_index, 0);
+    }
+
     void finish_first(int32_t peer) {
         for (auto *endpoint : {endpoint0, endpoints[peer]})
             endpoint->emit(WorkerProgressKind::COMPLETED, endpoint->submitted().front());
@@ -3720,6 +3782,21 @@ struct EarlyLaunchProgressSchedulerFixture : public ProgressSchedulerFixture {
         activate_and_drain();
     }
 
+    void check_last_predecessor_acceptance() {
+        endpoint0->emit(WorkerProgressKind::ACCEPTED, endpoint0->submitted().front());
+        ASSERT_NO_FATAL_FAILURE(stage_chip(0));
+        ASSERT_NO_FATAL_FAILURE(stage_chip(1));
+        ASSERT_FALSE(orchestrator.run_accepted(first));
+        ASSERT_NO_FATAL_FAILURE(expect_no_early_activation());
+        endpoint1->emit(WorkerProgressKind::ACCEPTED, endpoint1->submitted().front());
+        for (auto *endpoint : {endpoint0, endpoint1}) {
+            ASSERT_TRUE(endpoint->wait_activated(second));
+            EXPECT_TRUE(endpoint->activation_while_older_run_outstanding(second));
+        }
+        finish_first(1);
+        drain();
+    }
+
     RunId first{INVALID_RUN_ID};
     RunId second{INVALID_RUN_ID};
 };
@@ -3732,21 +3809,28 @@ TEST_F(EarlyLaunchProgressSchedulerFixture, UndeclaredSharedDomainRequiresBothNa
     check_shared_domain();
 }
 
+TEST_F(EarlyLaunchProgressSchedulerFixture, ReorderedSharedDomainGroupNeedsEveryPredecessorAcceptance) {
+    orchestrator.set_comm_execution_fence(71, true);
+    ASSERT_NO_FATAL_FAILURE(submit_groups({71}));
+    check_last_predecessor_acceptance();
+}
+
+TEST_F(EarlyLaunchProgressSchedulerFixture, ValidatedOnlyGroupPeerBlocksEarlyActivationEvenWithoutDomainFence) {
+    ASSERT_NO_FATAL_FAILURE(submit_groups({}));
+    // The peer reports validation before its acceptance event on the same FIFO.
+    endpoint1->emit_staged(endpoint1->submitted().back(), MailboxPreparationDisposition::VALIDATED_ONLY);
+    for (auto *endpoint : endpoints)
+        endpoint->emit(WorkerProgressKind::ACCEPTED, endpoint->submitted().front());
+    orchestrator.wait_run_accepted(first);
+    ASSERT_NO_FATAL_FAILURE(stage_chip(0));
+    ASSERT_NO_FATAL_FAILURE(expect_no_early_activation());
+    activate_and_drain();
+}
+
 TEST_F(EarlyLaunchProgressSchedulerFixture, BothCardsReadyStillNeedLastPredecessorAcceptance) {
     orchestrator.set_comm_execution_fence(71, true);
     ASSERT_NO_FATAL_FAILURE(submit_successor({}, {}));
-    endpoint0->emit(WorkerProgressKind::ACCEPTED, endpoint0->submitted().front());
-    ASSERT_NO_FATAL_FAILURE(stage_chip(0));
-    ASSERT_NO_FATAL_FAILURE(stage_chip(1));
-    ASSERT_FALSE(orchestrator.run_accepted(first));
-    ASSERT_NO_FATAL_FAILURE(expect_no_early_activation());
-    endpoint1->emit(WorkerProgressKind::ACCEPTED, endpoint1->submitted().front());
-    for (auto *endpoint : {endpoint0, endpoint1}) {
-        ASSERT_TRUE(endpoint->wait_activated(second));
-        EXPECT_TRUE(endpoint->activation_while_older_run_outstanding(second));
-    }
-    finish_first(1);
-    drain();
+    check_last_predecessor_acceptance();
 }
 
 TEST_F(EarlyLaunchProgressSchedulerFixture, RecordedFailurePreventsEarlyActivationUntilFifoPromotion) {
@@ -4366,18 +4450,24 @@ TEST_F(CapacityOneProgressSchedulerFixture, CapacityShortageFallsBackToOrdinaryS
     orchestrator.release_run(second_run);
 }
 
-TEST_F(ProgressSchedulerFixture, PreparedSuccessorGroupRemainsQueuedUntilPromotion) {
+TEST_F(CapacityOneProgressSchedulerFixture, GroupCannotStageOnlyItsAvailableMember) {
     RunId first_run = orchestrator.begin_run();
     orchestrator.submit_next_level(C(3), single_tensor_args(0x3000, TensorArgType::OUTPUT), config, 0);
     orchestrator.close_run_submission(first_run);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
     RunId second_run = orchestrator.begin_run();
     orchestrator.submit_next_level_group(
         C(4), {single_tensor_args(0x4000, TensorArgType::OUTPUT), single_tensor_args(0x5000, TensorArgType::OUTPUT)},
-        config, {0, 1}
+        config, {1, 0}
     );
-    orchestrator.close_run_submission(second_run);
+    uint64_t before;
+    {
+        std::scoped_lock lock(scheduler.loop_mutex());
+        before = preparable_run_query_count.load();
+        orchestrator.close_run_submission(second_run);
+    }
 
-    EXPECT_TRUE(endpoint0->wait_submitted(1));
+    ASSERT_TRUE(wait_for_preparable_scan(before));
     EXPECT_TRUE(ready_next.singles_empty(second_run));
     EXPECT_FALSE(ready_next.groups_empty(second_run));
     EXPECT_FALSE(manager.has_staged_run(second_run));
@@ -4408,28 +4498,173 @@ TEST_F(ProgressSchedulerFixture, PreparedSuccessorGroupRemainsQueuedUntilPromoti
     if (orchestrator.run_done(second_run)) orchestrator.release_run(second_run);
 }
 
+TEST_F(ThreeChipEarlyLaunchProgressSchedulerFixture, PendingConsumerRequestsGroupResultsBeforeSuccessorActivation) {
+    first = orchestrator.begin_run();
+    const auto producer = orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1});
+    for (auto *endpoint : {endpoint0, endpoint1})
+        ASSERT_TRUE(endpoint->wait_submitted(1));
+    TaskArgs input;
+    input.add_dep_wait(producer);
+    const auto consumer = orchestrator.submit_next_level(C(2), input, config, 2);
+    orchestrator.close_run_submission(first);
+
+    second = orchestrator.begin_run();
+    orchestrator.submit_next_level_group(C(3), {TaskArgs{}, TaskArgs{}}, config, {0, 1});
+    orchestrator.close_run_submission(second);
+    for (auto *endpoint : {endpoint0, endpoint1}) {
+        ASSERT_TRUE(endpoint->wait_submitted(2));
+        ASSERT_TRUE(endpoint->submitted()[1].prepare_only);
+    }
+    ASSERT_NO_FATAL_FAILURE(stage_chip(0));
+    ASSERT_NO_FATAL_FAILURE(stage_chip(1));
+    ASSERT_NO_FATAL_FAILURE(expect_no_early_activation());
+    EXPECT_FALSE(orchestrator.run_observation_requested(second));
+    for (auto *endpoint : {endpoint0, endpoint1}) {
+        endpoint->emit(WorkerProgressKind::ACCEPTED, endpoint->submitted()[0]);
+        endpoint->emit(WorkerProgressKind::ENDED, endpoint->submitted()[0]);
+    }
+    // Chip 2 needs both observed producer results while the successor is staged.
+    ASSERT_TRUE(endpoints[2]->wait_submitted(1));
+    EXPECT_EQ(endpoints[2]->submitted()[0].task_slot, consumer.task_slot);
+    ASSERT_NO_FATAL_FAILURE(expect_no_early_activation());
+    endpoints[2]->emit(WorkerProgressKind::ACCEPTED, endpoints[2]->submitted()[0]);
+    endpoints[2]->emit(WorkerProgressKind::ENDED, endpoints[2]->submitted()[0]);
+    for (auto *endpoint : {endpoint0, endpoint1}) {
+        ASSERT_TRUE(endpoint->wait_activated(second));
+        endpoint->emit(WorkerProgressKind::ACCEPTED, endpoint->submitted()[1]);
+        endpoint->emit(WorkerProgressKind::ENDED, endpoint->submitted()[1]);
+    }
+    ASSERT_TRUE(orchestrator.wait_run_for(second, 3.0));
+    EXPECT_TRUE(orchestrator.run_done(first));
+    orchestrator.release_run(first);
+    orchestrator.release_run(second);
+}
+
+struct GroupPublicationFailureTest : ThreeChipEarlyLaunchProgressSchedulerFixture {
+    void check_failure(bool staged, int rejected, bool endpoint_owned) {
+        if (staged) {
+            first = orchestrator.begin_run();
+            orchestrator.submit_next_level(C(5), TaskArgs{}, config, 0);
+            orchestrator.close_run_submission(first);
+            ASSERT_TRUE(endpoint0->wait_submitted(1));
+        }
+        auto *failed = endpoints[rejected];
+        if (endpoint_owned) failed->throw_after_next_submit_publication(/*hold_terminal=*/true);
+        else failed->throw_before_next_submit_publication();
+        RunId run;
+        SubmitResult group;
+        {
+            std::scoped_lock lock(scheduler.loop_mutex());
+            run = orchestrator.begin_run();
+            group = orchestrator.submit_next_level_group(C(6), {TaskArgs{}, TaskArgs{}, TaskArgs{}}, config, {0, 1, 2});
+            orchestrator.close_run_submission(run);
+        }
+        const bool reported = failed->wait_progress_error();
+        if (!reported && endpoint_owned) failed->force_stop_terminalization();
+        ASSERT_TRUE(reported);
+        const int handed_off = rejected + static_cast<int>(endpoint_owned);
+        {
+            std::scoped_lock lock(scheduler.loop_mutex());
+            EXPECT_TRUE(orchestrator.run_failed(run));
+            EXPECT_EQ(accepts.load(), 3 - handed_off);
+            EXPECT_EQ(terminals.load(), 3 - handed_off);
+            for (int i = 0; i < 3; ++i) {
+                const auto sent = endpoints[i]->submitted();
+                const size_t prior = staged && i == 0 ? 1 : 0;
+                EXPECT_EQ(sent.size(), prior + (i < handed_off)) << i;
+                if (i < handed_off) {
+                    if (sent.size() <= prior) continue;
+                    EXPECT_EQ(sent.back().task_slot, group.task_slot);
+                    EXPECT_EQ(sent.back().prepare_only, staged);
+                    EXPECT_EQ(sent.back().active_prepare, !staged && supports_cohort_prepare());
+                    EXPECT_EQ(endpoints[i]->cancelled_run.load(), run);
+                }
+            }
+            if (handed_off) {
+                EXPECT_FALSE(orchestrator.run_done(run));
+                EXPECT_EQ(consumed.load(), 0);
+                const auto *slot = allocator.slot_state(group.task_slot);
+                EXPECT_EQ(slot->state.load(), TaskState::RUNNING);
+                EXPECT_EQ(slot->group_terminal_count.load(), 3 - handed_off);
+            }
+        }
+        if (endpoint_owned) failed->force_stop_terminalization();
+        for (int i = 0; i < rejected; ++i) {
+            const auto sent = endpoints[i]->submitted();
+            ASSERT_FALSE(sent.empty());
+            ASSERT_EQ(sent.back().task_slot, group.task_slot);
+            endpoints[i]->emit_failure(sent.back(), "peer cancelled");
+        }
+        if (staged) {
+            const auto previous = endpoint0->submitted().front();
+            endpoint0->emit(WorkerProgressKind::ACCEPTED, previous);
+            endpoint0->emit(WorkerProgressKind::COMPLETED, previous);
+            ASSERT_TRUE(orchestrator.wait_run_for(first, 3.0));
+            orchestrator.release_run(first);
+        }
+        try {
+            (void)orchestrator.wait_run_for(run, 3.0);
+            FAIL() << "group must report the publication failure";
+        } catch (const std::runtime_error &err) {
+            const char *cause = endpoint_owned ? "injected submit failure after publication" :
+                                                 "injected submit failure before publication";
+            EXPECT_NE(std::string(err.what()).find(cause), std::string::npos) << err.what();
+        }
+        EXPECT_EQ(accepts.load(), 3 + staged);
+        EXPECT_EQ(terminals.load(), 3 + staged);
+        EXPECT_EQ(consumed.load(), 1 + staged);
+        EXPECT_FALSE(manager.has_staged_run(run));
+        if (orchestrator.run_done(run)) orchestrator.release_run(run);
+    }
+};
+
+struct CohortGroupPublicationFailureTest : GroupPublicationFailureTest {
+    bool supports_cohort_prepare() const override { return true; }
+};
+
+TEST_F(CohortGroupPublicationFailureTest, ActiveCohortStopsAfterMiddleRejection) {
+    check_failure(/*staged=*/false, /*rejected=*/1, /*endpoint_owned=*/false);
+}
+
+TEST_F(GroupPublicationFailureTest, ActiveFirstMemberRejected) {
+    check_failure(/*staged=*/false, /*rejected=*/0, /*endpoint_owned=*/false);
+}
+
+TEST_F(GroupPublicationFailureTest, ActiveMiddleMemberRejected) {
+    check_failure(/*staged=*/false, /*rejected=*/1, /*endpoint_owned=*/false);
+}
+
+TEST_F(GroupPublicationFailureTest, StagedMiddleMemberRejected) {
+    check_failure(/*staged=*/true, /*rejected=*/1, /*endpoint_owned=*/false);
+}
+
+TEST_F(GroupPublicationFailureTest, ActiveEndpointOwnsTerminalAfterPublication) {
+    check_failure(/*staged=*/false, /*rejected=*/1, /*endpoint_owned=*/true);
+}
+
+TEST_F(GroupPublicationFailureTest, ActiveLastMemberOwnsTerminalAfterPublication) {
+    check_failure(/*staged=*/false, /*rejected=*/2, /*endpoint_owned=*/true);
+}
+
+TEST_F(GroupPublicationFailureTest, StagedEndpointOwnsTerminalAfterPublication) {
+    check_failure(/*staged=*/true, /*rejected=*/1, /*endpoint_owned=*/true);
+}
+
 TEST_F(ProgressSchedulerFixture, PreparedSuccessorSingleCannotBypassItsReadyGroup) {
     RunId first_run = orchestrator.begin_run();
     SubmitResult first =
         orchestrator.submit_next_level(C(10), single_tensor_args(0xB000, TensorArgType::OUTPUT), config, 0);
     orchestrator.close_run_submission(first_run);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
 
     RunId second_run = orchestrator.begin_run();
     SubmitResult group = orchestrator.submit_next_level_group(
         C(11), {single_tensor_args(0xC000, TensorArgType::OUTPUT), single_tensor_args(0xD000, TensorArgType::OUTPUT)},
-        config, {0, 1}
+        config, {1, 0}
     );
     SubmitResult single =
         orchestrator.submit_next_level(C(12), single_tensor_args(0xE000, TensorArgType::OUTPUT), config, 0);
     orchestrator.close_run_submission(second_run);
-
-    ASSERT_TRUE(endpoint0->wait_submitted(1));
-    EXPECT_EQ(endpoint0->submitted()[0].task_slot, first.task_slot);
-    EXPECT_TRUE(endpoint1->submitted().empty());
-    EXPECT_FALSE(manager.has_staged_run(second_run));
-
-    endpoint0->emit(WorkerProgressKind::ACCEPTED, endpoint0->submitted()[0]);
-    endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted()[0]);
 
     ASSERT_TRUE(endpoint0->wait_submitted(2));
     ASSERT_TRUE(endpoint1->wait_submitted(1));
@@ -4437,10 +4672,21 @@ TEST_F(ProgressSchedulerFixture, PreparedSuccessorSingleCannotBypassItsReadyGrou
     std::vector<WorkerDispatch> worker1_submissions = endpoint1->submitted();
     ASSERT_EQ(worker0_submissions.size(), 2u);
     ASSERT_EQ(worker1_submissions.size(), 1u);
+    EXPECT_EQ(worker0_submissions[0].task_slot, first.task_slot);
     EXPECT_EQ(worker0_submissions[1].task_slot, group.task_slot);
     EXPECT_EQ(worker1_submissions[0].task_slot, group.task_slot);
-    EXPECT_FALSE(worker0_submissions[1].prepare_only);
-    EXPECT_FALSE(worker1_submissions[0].prepare_only);
+    EXPECT_EQ(worker0_submissions[1].group_index, 1);
+    EXPECT_EQ(worker1_submissions[0].group_index, 0);
+    EXPECT_TRUE(worker0_submissions[1].prepare_only);
+    EXPECT_TRUE(worker1_submissions[0].prepare_only);
+    EXPECT_FALSE(ready_next.singles_empty(second_run));
+
+    endpoint0->emit_staged(worker0_submissions[1], MailboxPreparationDisposition::NATIVE_PREPARED);
+    endpoint1->emit_staged(worker1_submissions[0], MailboxPreparationDisposition::NATIVE_PREPARED);
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, worker0_submissions[0]);
+    endpoint0->emit(WorkerProgressKind::COMPLETED, worker0_submissions[0]);
+    ASSERT_TRUE(endpoint0->wait_activated(second_run));
+    ASSERT_TRUE(endpoint1->wait_activated(second_run));
 
     endpoint0->emit(WorkerProgressKind::ACCEPTED, worker0_submissions[1]);
     endpoint1->emit(WorkerProgressKind::ACCEPTED, worker1_submissions[0]);

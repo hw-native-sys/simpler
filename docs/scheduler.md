@@ -47,10 +47,22 @@ For staging, the scheduler scans consecutive leased successors in FIFO
 order. A `prepare_only` task can stage only after earlier tasks targeting
 its endpoint have been published. For example, if A depends on B and
 targets worker 0, a later run must wait to stage on worker 0 until A is
-dispatched. It may stage on another available worker. Early activation
-requires all preceding submissions to close and all their dispatches to
-reach acceptance without error. The scheduler offers the entire authorized
-prefix to the endpoints. Only natively prepared work can activate early.
+dispatched. It may stage on another available worker.
+
+For a local NEXT_LEVEL group, the scheduler checks FIFO order, a free
+staging lane and a request frame on every target before claiming the
+group's single task slot. A blocked group stays at the head of its queue.
+If a member fails during publication, unpublished members fail locally
+and published members must drain before the group retires.
+
+A task with an unsatisfied dependency requests result delivery for its run.
+This lets the producer release its dependent task even when a staged
+successor keeps the endpoint busy after physical END.
+
+Early activation requires all preceding submissions to close and all
+their dispatches to reach acceptance without error. The scheduler offers
+the entire authorized prefix to the endpoints. Only natively prepared
+work can activate early.
 See [Orchestrator lifecycle](orchestrator.md#1-python-facade-and-c-internal-api).
 
 Root submission, run activation, stop requests, a worker publishing itself
@@ -105,6 +117,8 @@ while (true) {
     dispatch_next_level_singles(reserved_workers);
     dispatch_sub_ready();
     dispatch_targeted_sub_ready();
+    if (scan_preparable) dispatch_preparable_next_level();
+    authorize_eligible_staged_launches();
 
     if (stop_requested && all workers are idle) {
         drain final completions;
@@ -127,7 +141,7 @@ Every single task contains one exact stable `target_worker_id`. For each
 registered NEXT_LEVEL worker, the Scheduler checks only that worker's FIFO:
 
 ```text
-if target worker is idle and its FIFO is non-empty:
+if target has a free active lane, request capacity and queued work:
     pop FIFO head
     READY -> RUNNING
     dispatch to that exact worker
@@ -140,11 +154,12 @@ independently, so a busy worker A does not block READY work for worker B.
 ### Group tasks
 
 A group is one DAG node with one exact stable worker ID per member. The
-Scheduler examines only the group FIFO head:
+scheduler examines only the group FIFO head. For an active run it uses
+the following procedure.
 
 ```text
 resolve every target worker
-if every target is idle:
+if every target has a free active lane and request capacity:
     pop the group
     initialize all member states
     READY -> RUNNING
@@ -154,8 +169,11 @@ else:
     reserve every target against single-task dispatch
 ```
 
-Dispatch remains all-or-nothing: no group member launches until the complete
-target set is idle. A blocked FIFO head reserves every target against new
+For a local successor, the same claim requires a free staged lane and
+request frame on every target. The active lanes can still be executing
+the predecessor.
+
+In the active run, a blocked FIFO head reserves every target against new
 single-task dispatch while existing work drains. Singles on other workers
 continue normally, and later groups do not reserve workers because the
 Scheduler does not scan past the FIFO head. The reservation is released when

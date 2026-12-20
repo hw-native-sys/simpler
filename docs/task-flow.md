@@ -566,15 +566,19 @@ for argument materialization.
 A chip mailbox uses two reusable request frames and a separate run-state
 table. The scheduler drives all endpoints. The child loop services control
 traffic, validates incoming requests and progresses native runs in dispatch
-order. A multi-set endpoint may stage one eligible single NEXT_LEVEL task
-per successor on each worker. Each earlier task targeting that worker must
-already have been published. Groups remain together for FIFO-head dispatch.
+order. Each multi-set endpoint can stage one NEXT_LEVEL single or one local
+group member per successor. Every target must have a free staged lane and
+request frame, with earlier tasks for that worker already published. The
+active lanes may still be executing the predecessor.
 
 `FRAME_STAGED` records the child's immutable snapshot. The associated
 disposition distinguishes validation from native preparation. Only a
 natively prepared successor with FIFO authorization may receive an early
-`ACTIVATE`. The lane checks backend support, storage borrows on both
-runs, communication ownership, diagnostics and stream readiness. If it
+`ACTIVATE`. For an [A5 group](comm-domain.md#declaring-domains-for-early-enqueue),
+the adjacent runs must use the same chip set. All predecessor dispatches
+must be accepted without a known error and every successor chip must
+report `NATIVE_PREPARED`. The lane checks backend support, storage borrows
+on both runs, communication ownership, diagnostics and stream readiness. If it
 cannot join, the run keeps its place until ordinary execution is safe.
 An accepted launch still orders device execution after its predecessor.
 
@@ -682,13 +686,12 @@ the forked child decodes it. Remote NEXT_LEVEL dispatch through
 `RemoteL3Endpoint` serializes the same logical payload into a framed TASK
 request instead.
 
-Every dispatched group member contributes one run-acceptance obligation. For
-an A2A3 onboard chip endpoint, the child-side native runner writes
-`TASK_ACCEPTED` after its AICore and AICPU kernels are both enqueued; the parent
-observes it without releasing the mailbox. Other endpoint paths satisfy the
-same obligation conservatively when their completion returns. Acceptance is the
-launch fence for that run's own dispatches; it does not admit the next graph
-callback. Once the prior callback returns, `begin_run` may invoke the next
+Every dispatched group member contributes one run-acceptance obligation.
+On A2/A3 and A5, the onboard native runner writes `TASK_ACCEPTED` after
+enqueueing both AICore and AICPU kernels. The parent observes this marker
+without releasing the mailbox. Endpoints without a launch marker satisfy
+the obligation on completion. Acceptance governs launch ordering within
+the FIFO. Once the prior callback returns, `begin_run` may invoke the next
 serialized callback whenever the FIFO has capacity, even while
 the prior run remains below its acceptance or completion fence.
 
