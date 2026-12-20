@@ -204,7 +204,7 @@ std::string format_device_address(uint64_t addr) {
 
 // Joined runs can name any peer through a scalar context. Registration verifies
 // that the views are distinct, but a backend may map only the local Host window.
-bool covers_host_domain(
+bool covers_domain_windows(
     const std::vector<CommAllocationSpan> &views, size_t ranks, uint64_t context, uint64_t local_base,
     size_t window_size
 ) {
@@ -531,6 +531,10 @@ void ChipWorker::init(
             // The shared communication backend can export this query even when the device has no owner registry.
             comm_query_domain_allocation_fn_ =
                 module->required<CommQueryDomainAllocationFn>("comm_query_domain_allocation");
+            comm_query_global_domain_allocation_fn_ =
+                module->optional<decltype(comm_query_global_domain_allocation_fn_)>(
+                    "comm_query_global_domain_allocation"
+                );
         }
         comm_alloc_domain_windows_fn_ = module->required<CommAllocDomainWindowsFn>("comm_alloc_domain_windows");
         comm_alloc_host_domain_windows_fn_ =
@@ -904,7 +908,7 @@ bool ChipWorker::quiesce_host_uses() {
     if (unproven != 0) {
         // Live communication threads cannot be retired by a device drain.
         comm_reclamation_unconfirmed_ = true;
-        if (!comm_sessions_.empty() || !global_domain_ids_.empty() || exported_device_regions_live_)
+        if (!comm_sessions_.empty() || !global_domains_.empty() || exported_device_regions_live_)
             retain_unconfirmed_comm_cleanup();
         require_comm_cleanup_confirmed();
         if (device_ctx_ == nullptr || quiesce_host_uses_fn_ == nullptr)
@@ -956,12 +960,12 @@ void ChipWorker::finalize() {
         run_lane_.reset();
     }
     if ((comm_reclamation_unconfirmed_ || comm_cleanup_unconfirmed_ || ccu_cleanup_unconfirmed_) &&
-        (!comm_sessions_.empty() || !global_domain_ids_.empty())) {
+        (!comm_sessions_.empty() || !global_domains_.empty())) {
         // Forced device reset also tears down the SDK communication context.
         // Live SDK receive threads can still use that context after a failed run.
         retain_unconfirmed_comm_cleanup();
     }
-    if (!global_domain_ids_.empty()) {
+    if (!global_domains_.empty()) {
         throw std::runtime_error(
             "ChipWorker::finalize: global domains require coordinated peer unmap and owner release"
         );
@@ -1123,6 +1127,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     device_begin_domain_session_release_ctx_fn_ = nullptr;
     device_finish_domain_session_release_ctx_fn_ = nullptr;
     comm_query_domain_allocation_fn_ = nullptr;
+    comm_query_global_domain_allocation_fn_ = nullptr;
     comm_alloc_domain_windows_fn_ = nullptr;
     comm_alloc_host_domain_windows_fn_ = nullptr;
     comm_release_domain_windows_fn_ = nullptr;
@@ -1367,7 +1372,7 @@ bool ChipWorker::holds_live_comm_resources() const {
     // Task preparation registers Host mappings outside control handling. Read
     // the native cache, including failed registrations that still own backing.
     std::lock_guard<std::mutex> lock(host_ddr_mutex_);
-    return !comm_sessions_.empty() || !global_domain_ids_.empty() || exported_device_regions_live_ ||
+    return !comm_sessions_.empty() || !global_domains_.empty() || exported_device_regions_live_ ||
            !host_ddr_mappings_.empty();
 }
 
@@ -1379,7 +1384,7 @@ void ChipWorker::advance_comm_join_generation() {
 
 uint64_t ChipWorker::joined_comm_generation() const {
     if (comm_join_unsupported_ || !communication_cleanup_confirmed() || terminal_reclamation_fenced_ ||
-        comm_reclamation_unconfirmed_ || !global_domain_ids_.empty() || exported_device_regions_live_)
+        comm_reclamation_unconfirmed_ || exported_device_regions_live_)
         return 0;
     {
         std::lock_guard<std::mutex> lock(host_ddr_mutex_);
@@ -1394,6 +1399,11 @@ uint64_t ChipWorker::joined_comm_generation() const {
     for (const auto &[identity, allocation] : joined_domain_spans_) {
         if (allocation.spans.empty() || comm_session_index_.find(identity.first) == comm_session_index_.end()) return 0;
     }
+    for (const auto &[id, domain] : global_domains_) {
+        if (domain.phase != GlobalDomain::Phase::Imported || domain.spans.empty() ||
+            device_borrow_caller_buffers_ctx_fn_ == nullptr)
+            return 0;
+    }
     return comm_join_generation_;
 }
 
@@ -1404,6 +1414,8 @@ uint64_t ChipWorker::append_joined_comm_spans(std::vector<CallerDeviceSpan> &spa
     // eligible domain, including contexts absent from its tensor operands.
     for (const auto &item : joined_domain_spans_)
         spans.insert(spans.end(), item.second.spans.begin(), item.second.spans.end());
+    for (const auto &[id, domain] : global_domains_)
+        spans.insert(spans.end(), domain.spans.begin(), domain.spans.end());
     return generation;
 }
 
@@ -3289,22 +3301,11 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
         if (query_rc != 0 || count != capacity) {
             throw std::runtime_error("comm allocation owner changed during query");
         }
-        std::vector<CallerBufferSpan> wire;
-        wire.reserve(count);
-        for (const auto &view : views)
-            wire.push_back({view.addr, view.bytes});
-        query_rc = device_register_domain_owner_ctx_fn_(
-            device_ctx_, comm_handle, allocation_id, wire.data(), static_cast<uint32_t>(wire.size())
-        );
-        if (query_rc != 0) {
-            // Do not introduce an unmatched collective rollback on one rank.
-            // The backend still owns this allocation and session close will reclaim it.
-            throw std::runtime_error("comm allocation owner registration failed with code " + std::to_string(query_rc));
-        }
+        register_domain_owner(comm_handle, allocation_id, views);
         const bool joinable =
             host_shm_name.empty() ||
             (retain_after_run && actual_window_size >= window_size &&
-             covers_host_domain(views, rank_ids.size(), device_ctx, local_window_base, actual_window_size));
+             covers_domain_windows(views, rank_ids.size(), device_ctx, local_window_base, actual_window_size));
         if (workspace_mask == 0 && joinable) {
             std::vector<CallerDeviceSpan> spans;
             spans.reserve(count);
@@ -3641,6 +3642,17 @@ void ChipWorker::release_domain_windows(
     }
 }
 
+void ChipWorker::register_domain_owner(uint64_t session, uint64_t id, const std::vector<CommAllocationSpan> &views) {
+    std::vector<CallerBufferSpan> wire;
+    wire.reserve(views.size());
+    for (const auto &view : views)
+        wire.push_back({view.addr, view.bytes});
+    const int rc =
+        device_register_domain_owner_ctx_fn_(device_ctx_, session, id, wire.data(), static_cast<uint32_t>(wire.size()));
+    // The coordinator owns rollback. Never start an unmatched collective on the failing rank.
+    if (rc != 0) throw std::runtime_error("comm allocation owner registration failed with code " + std::to_string(rc));
+}
+
 std::tuple<std::vector<uint8_t>, uint64_t, size_t> ChipWorker::comm_global_domain_prepare(
     uint64_t domain_id, uint32_t domain_rank, uint32_t rank_count, size_t window_size, uint32_t profile
 ) {
@@ -3648,7 +3660,8 @@ std::tuple<std::vector<uint8_t>, uint64_t, size_t> ChipWorker::comm_global_domai
     if (comm_global_domain_prepare_fn_ == nullptr) {
         throw std::runtime_error("comm_global_domain_prepare is not supported by this runtime");
     }
-    const bool inserted = global_domain_ids_.insert(domain_id).second;
+    advance_comm_join_generation();
+    auto [entry, inserted] = global_domains_.try_emplace(domain_id);
     if (!inserted) {
         throw std::runtime_error("comm_global_domain_prepare received a duplicate domain_id");
     }
@@ -3665,6 +3678,11 @@ std::tuple<std::vector<uint8_t>, uint64_t, size_t> ChipWorker::comm_global_domai
         comm_global_domain_release(domain_id);
         throw std::runtime_error("comm_global_domain_prepare returned an invalid window");
     }
+    auto &domain = entry->second;
+    domain.ranks = rank_count;
+    domain.local_base = local_window_base;
+    domain.mapping_size = descriptor.mapping_size;
+    domain.phase = GlobalDomain::Phase::Prepared;
     const auto *begin = reinterpret_cast<const uint8_t *>(&descriptor);
     std::vector<uint8_t> descriptor_bytes(begin, begin + sizeof(descriptor));
     return {std::move(descriptor_bytes), local_window_base, static_cast<size_t>(descriptor.mapping_size)};
@@ -3672,15 +3690,19 @@ std::tuple<std::vector<uint8_t>, uint64_t, size_t> ChipWorker::comm_global_domai
 
 uint64_t ChipWorker::comm_global_domain_import(uint64_t domain_id, const std::vector<uint8_t> &descriptors) {
     require_comm_cleanup_confirmed();
-    if (unmapped_global_domain_ids_.count(domain_id) != 0)
-        throw std::runtime_error("cannot import a closing Global CommDomain");
+    auto found = global_domains_.find(domain_id);
+    if (found == global_domains_.end() || found->second.phase != GlobalDomain::Phase::Prepared)
+        throw std::runtime_error("Global CommDomain import requires a prepared domain");
+    auto &domain = found->second;
     if (comm_global_domain_import_fn_ == nullptr) {
         throw std::runtime_error("comm_global_domain_import is not supported by this runtime");
     }
-    if (descriptors.empty() || descriptors.size() % sizeof(CommGlobalDomainDescriptor) != 0) {
+    if (descriptors.empty() || descriptors.size() != domain.ranks * sizeof(CommGlobalDomainDescriptor)) {
         throw std::runtime_error("comm_global_domain_import descriptor table size is invalid");
     }
     uint64_t device_ctx = 0;
+    advance_comm_join_generation();
+    domain.phase = GlobalDomain::Phase::Incomplete;
     int rc = comm_global_domain_import_fn_(
         domain_id, reinterpret_cast<const CommGlobalDomainDescriptor *>(descriptors.data()),
         descriptors.size() / sizeof(CommGlobalDomainDescriptor), &device_ctx
@@ -3691,31 +3713,81 @@ uint64_t ChipWorker::comm_global_domain_import(uint64_t domain_id, const std::ve
     if (device_ctx == 0) {
         throw std::runtime_error("comm_global_domain_import returned a null device context");
     }
+    if (comm_query_global_domain_allocation_fn_) {
+        std::vector<CommAllocationSpan> views(domain.ranks + 1);
+        size_t count = 0;
+        if (comm_query_global_domain_allocation_fn_(domain_id, views.data(), views.size(), &count) != 0 ||
+            count != views.size() ||
+            !covers_domain_windows(views, domain.ranks, device_ctx, domain.local_base, domain.mapping_size))
+            throw std::runtime_error("incomplete Global CommDomain allocation views");
+        std::vector<CallerDeviceSpan> spans;
+        spans.reserve(count);
+        for (const auto &view : views)
+            spans.push_back({view.addr, view.bytes});
+        register_domain_owner(global_domain_session(), domain_id, views);
+        domain.spans = std::move(spans);
+    }
+    domain.phase = GlobalDomain::Phase::Imported;
     return device_ctx;
+}
+
+void ChipWorker::reclaim_global_domain(uint64_t id, const GlobalDomain &domain, bool unmap) {
+    const auto release = unmap ? comm_global_domain_unmap_fn_ : comm_global_domain_release_fn_;
+    int rc = -1;
+    try {
+        rc = release(id);
+    } catch (...) {
+        // A platform exception cannot establish whether the device resources were consumed.
+    }
+    if (unmap && rc == 0) return;  // Keep the reservation until every peer confirms unmap.
+    const int outcome = rc == 0 ? SIMPLER_DOMAIN_RELEASE_CONFIRMED : SIMPLER_DOMAIN_RELEASE_UNCONFIRMED;
+    if (!domain.spans.empty()) {
+        const int finish = device_finish_domain_release_ctx_fn_(device_ctx_, global_domain_session(), id, outcome);
+        if (rc == 0) rc = finish;
+    }
+    if (rc != 0) {
+        comm_reclamation_unconfirmed_ = true;
+        retain_unconfirmed_comm_cleanup();
+        throw std::runtime_error(
+            std::string(unmap ? "comm_global_domain_unmap" : "comm_global_domain_release") + " unconfirmed, code " +
+            std::to_string(rc)
+        );
+    }
 }
 
 void ChipWorker::comm_global_domain_release(uint64_t domain_id) {
     require_comm_reclamation_safe();
-    if (global_domain_ids_.count(domain_id) != 0 && unmapped_global_domain_ids_.count(domain_id) == 0)
+    const auto found = global_domains_.find(domain_id);
+    if (found == global_domains_.end()) return;
+    if (found->second.phase != GlobalDomain::Phase::Unmapped)
         throw std::runtime_error("Global CommDomain owner release requires peer unmap confirmation");
-    if (comm_global_domain_release_fn_ == nullptr) {
+    if (comm_global_domain_release_fn_ == nullptr)
         throw std::runtime_error("comm_global_domain_release is not supported by this runtime");
-    }
-    int rc = comm_global_domain_release_fn_(domain_id);
-    if (rc != 0) {
-        throw std::runtime_error("comm_global_domain_release failed with code " + std::to_string(rc));
-    }
-    global_domain_ids_.erase(domain_id);
-    unmapped_global_domain_ids_.erase(domain_id);
+    advance_comm_join_generation();
+    reclaim_global_domain(domain_id, found->second, false);
+    global_domains_.erase(found);
 }
 
 void ChipWorker::comm_global_domain_unmap(uint64_t domain_id) {
     require_comm_reclamation_safe();
+    const auto found = global_domains_.find(domain_id);
+    if (found == global_domains_.end() || found->second.phase == GlobalDomain::Phase::Unmapped) return;
     if (comm_global_domain_unmap_fn_ == nullptr)
         throw std::runtime_error("comm_global_domain_unmap is not supported by this runtime");
-    const int rc = comm_global_domain_unmap_fn_(domain_id);
-    if (rc != 0) throw std::runtime_error("comm_global_domain_unmap failed with code " + std::to_string(rc));
-    if (global_domain_ids_.count(domain_id) != 0) unmapped_global_domain_ids_.insert(domain_id);
+    advance_comm_join_generation();
+    auto &domain = found->second;
+    domain.phase = GlobalDomain::Phase::Closing;
+    if (!domain.spans.empty()) {
+        // Reserve once across both phases. No new loans may appear while other ranks unmap.
+        const int rc = device_begin_domain_release_ctx_fn_(device_ctx_, global_domain_session(), domain_id);
+        if (rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) throw CommTeardownDeferred("Global CommDomain has live borrowers");
+        if (rc != 0) {
+            retain_unconfirmed_comm_cleanup();
+            throw std::runtime_error("Global CommDomain owner reservation failed");
+        }
+    }
+    reclaim_global_domain(domain_id, domain, true);
+    domain.phase = GlobalDomain::Phase::Unmapped;
 }
 
 void ChipWorker::comm_barrier(uint64_t comm_handle) {

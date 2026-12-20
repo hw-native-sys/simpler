@@ -158,8 +158,8 @@ A successful run preserves domains created with `retain_after_run=True`.
 An L3 run that only reuses an existing retained domain can prepare ahead of
 its predecessor. Per-run use records keep the backing alive through every
 accepted consumer's native fence. With a live domain, a successor normally
-waits for the whole parent to finish. The two exceptions are ordered A5
-activation and independently declared accesses, described below.
+waits for the whole parent to finish. Ordered activation and independently
+declared accesses can permit earlier launch under the conditions below.
 Initial allocation, nonretained domains and explicit release retain their
 ordered cleanup, and Host staging/reset follows the existing direct-control
 ordering. Failed uses revoke new submissions before deferred physical release.
@@ -195,6 +195,23 @@ participating chip must accept the predecessor and prepare the successor
 for native launch. A recorded predecessor error prevents early activation.
 No declaration is needed, even when both runs read the same Device or
 local Host window.
+
+**Ordered activation on A3 Direct MPI.** A standalone L3 using
+`host_build_graph` can enqueue two adjacent runs that reuse one retained
+Fabric Device domain within the same `with domain.request():` scope.
+Create and initialize the domain first. In each callback, use
+`args.add_domain_context(domain, rank)` and one `submit_next_level` per
+participating chip. Both runs must target the same chips and bind the same
+owner, domain ID and generation. Device references must be registered.
+Shared Host buffers can participate once their FDs have been imported.
+A first-use FD still needs an ordered import.
+
+As on A5, the predecessor must have finished submitting, every participating
+chip must have accepted its task, and all successor tasks must be natively
+prepared. A known error prevents early launch. This MPI path excludes
+groups, nested controllers, extra domains, communication workspaces,
+chunked Host staging, diagnostics and unresolved dependencies. Explicit
+success dependencies keep their existing ordering.
 
 Each chip executes the successor after its own preceding operation.
 A peer may still be reading the predecessor's data on another chip.
@@ -1343,11 +1360,11 @@ even when the domain is declared. For example, A2/A3 Host domains without
 SDMA map each rank's own window only. A single-rank Host domain can qualify,
 while a multi-rank Host domain with only local mappings cannot.
 
-Each admitted run borrows the context and window extents of all eligible domains, including contexts passed as scalars. The successor must borrow the current resource-set generation; the predecessor retains the resources its launch borrowed. Allocation, release, or session changes invalidate older snapshots for new admission. Global domains, exported regions, ordinary Host mappings, transient or Direct MPI Host domains, legacy windows, auxiliary communication workspaces, and incomplete allocation records retain serial launch. CCU activation follows its separate protocol. Unknown spans remain ineligible for native concurrent admission.
+Each admitted run borrows the context and window extents of all eligible domains, including contexts passed as scalars. The successor must borrow the current resource-set generation; the predecessor retains the resources its launch borrowed. Allocation, release, or session changes invalidate older snapshots for new admission. Global domains without full allocation evidence, exported regions, ordinary Host mappings, transient or Direct MPI Host domains, legacy windows, auxiliary communication workspaces, and incomplete allocation records retain serial launch. CCU activation follows its separate protocol. Unknown spans remain ineligible for native concurrent admission.
 
 Joined submission queues a successor behind the predecessor's local
 whole-operator completion boundary. The kernels run in order on each chip.
-For [ordered A5 activation](#declaring-domains-for-early-enqueue), the
+For [ordered activation](#declaring-domains-for-early-enqueue), the
 predecessor must have closed submission, all dispatches must be accepted,
 and no error may be known. Both runs must retain their runtime resources.
 Each successor callable must be natively prepared before the group can
@@ -1377,10 +1394,22 @@ scalar identifiers, the owner must first call `orch.get_domain(ref)` in each
 consuming callback.
 
 The host can build the next graph while the device still uses the previous
-one. A multi-rank global domain keeps the whole-parent execution fence because
-a peer can still read an idle rank's window. Synchronous copies must wait for
-run admission. A success-held callback cannot issue such a copy. Creation,
-non-retained domains and explicit release still require ordered cleanup.
+one. A multi-rank global domain normally keeps the whole-parent execution
+fence. [Ordered A3 Direct MPI activation](#declaring-domains-for-early-enqueue)
+can enqueue the next run before its predecessor returns. This guarantees
+per-chip order only. A peer may still read a prior window after its owner
+finishes. Use separate payloads and outputs for in-flight slots or wait for
+every reader before reusing the same bytes. Synchronous copies must wait
+for run admission. A success-held callback cannot issue such a copy.
+Creation, non-retained domains and explicit release still require ordered cleanup.
+
+After successful Fabric import, each L2 queries
+`comm_query_global_domain_allocation` for the context, local window and
+all mapped peers. It registers the ranges together and borrows them until
+native retirement, even if the only explicit domain argument is a scalar.
+A backend without this query keeps serial launch. A partial or inconsistent
+reply fails import and requires rollback. Unmap revokes new loans and reserves
+the owner through physical release. An unconfirmed teardown prevents reuse.
 
 An MPI L2 cannot unmap a window while it has a prepared or running task.
 Even a task with only Host tensors keeps the windows on that L2 alive.

@@ -931,6 +931,7 @@ private:
     CommControlCcuRunFn comm_control_ccu_run_fn_ = nullptr;
     CommGlobalDomainPrepareFn comm_global_domain_prepare_fn_ = nullptr;
     CommGlobalDomainImportFn comm_global_domain_import_fn_ = nullptr;
+    decltype(&comm_query_global_domain_allocation) comm_query_global_domain_allocation_fn_ = nullptr;
     CommGlobalDomainReleaseFn comm_global_domain_release_fn_ = nullptr;
     CommGlobalDomainReleaseFn comm_global_domain_unmap_fn_ = nullptr;
     CommBarrierFn comm_barrier_fn_ = nullptr;
@@ -954,8 +955,19 @@ private:
     uint64_t append_joined_comm_spans(std::vector<CallerDeviceSpan> &spans) const;
     std::unordered_map<uint64_t, size_t> comm_session_index_;
     std::unordered_set<uint64_t> consumed_comm_handles_;
-    std::unordered_set<uint64_t> global_domain_ids_;
-    std::unordered_set<uint64_t> unmapped_global_domain_ids_;
+    struct GlobalDomain {
+        enum class Phase { Incomplete, Prepared, Imported, Closing, Unmapped };
+        Phase phase = Phase::Incomplete;
+        size_t ranks = 0;
+        uint64_t local_base = 0;
+        size_t mapping_size = 0;
+        std::vector<CallerDeviceSpan> spans;
+    };
+    std::unordered_map<uint64_t, GlobalDomain> global_domains_;
+    // Direct MPI has no CommHandle. Use the stable table identity as the registry namespace only.
+    uint64_t global_domain_session() const { return reinterpret_cast<uint64_t>(&global_domains_); }
+    void register_domain_owner(uint64_t session, uint64_t id, const std::vector<CommAllocationSpan> &views);
+    void reclaim_global_domain(uint64_t id, const GlobalDomain &domain, bool unmap);
     uint64_t base_comm_handle_ = 0;
     bool pending_session_marker_error_ = false;
     // Only matching, confirmed stream stop retires a launched CCU generation.

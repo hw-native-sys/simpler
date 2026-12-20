@@ -641,8 +641,14 @@ private:
 class DeterministicProgressEndpoint final : public WorkerEndpoint {
 public:
     explicit DeterministicProgressEndpoint(
-        int32_t worker_id = 0, uint32_t max_inflight_tasks = 2, bool supports_cohort_prepare = false
+        int32_t worker_id = 0, uint32_t max_inflight_tasks = 2, bool supports_cohort_prepare = false,
+        WorkerEndpointKind kind = WorkerEndpointKind::LOCAL_MAILBOX
     ) {
+        caps_.kind = kind;
+        caps_.remote = kind == WorkerEndpointKind::REMOTE_L2;
+        caps_.local_host = caps_.remote;
+        caps_.supports_host_staging = caps_.remote;
+        caps_.supports_host_stage_barrier = caps_.remote;
         caps_.worker_id = worker_id;
         caps_.max_inflight_tasks = max_inflight_tasks;
         caps_.supports_frame_staging = true;
@@ -3096,13 +3102,14 @@ struct ProgressSchedulerFixture : public ::testing::Test {
     virtual uint32_t granted_sets() const { return 2; }
     virtual bool supports_cohort_prepare() const { return false; }
     virtual bool early_launch_enabled() const { return false; }
+    virtual WorkerEndpointKind endpoint_kind() const { return WorkerEndpointKind::LOCAL_MAILBOX; }
 
     void SetUp() override {
         allocator.init(/*heap_bytes=*/1ULL << 20);
         const std::vector<uint32_t> capacities = endpoint_capacities();
         for (size_t worker_id = 0; worker_id < capacities.size(); ++worker_id) {
             auto endpoint = std::make_unique<DeterministicProgressEndpoint>(
-                static_cast<int32_t>(worker_id), capacities[worker_id], supports_cohort_prepare()
+                static_cast<int32_t>(worker_id), capacities[worker_id], supports_cohort_prepare(), endpoint_kind()
             );
             endpoints.push_back(endpoint.get());
             manager.add_next_level_endpoint(std::move(endpoint));
@@ -3805,6 +3812,107 @@ struct EarlyLaunchProgressSchedulerFixture : public ProgressSchedulerFixture {
 struct ThreeChipEarlyLaunchProgressSchedulerFixture : public EarlyLaunchProgressSchedulerFixture {
     std::vector<uint32_t> endpoint_capacities() const override { return {2, 2, 2}; }
 };
+
+struct DirectMpiEarlyLaunchFixture : public EarlyLaunchProgressSchedulerFixture {
+    WorkerEndpointKind endpoint_kind() const override { return WorkerEndpointKind::REMOTE_L2; }
+    uint8_t outputs[2][2]{};
+
+    RunId submit_mpi_pair(uint64_t generation, bool held, bool stale_binding = false) {
+        const RunId run = orchestrator.begin_run(held, /*enqueue_before_success=*/held);
+        for (int32_t chip : {0, 1}) {
+            TaskArgs args;
+            RemoteTaskArgsSidecar sidecar;
+            // The endpoint consumes only scheduling events. Use distinct stand-in
+            // descriptors for a Device input and a previously imported Host output.
+            const uint64_t id = 4 * run + static_cast<uint64_t>(chip);
+            auto input = wire_tensor(id);
+            input.buffer.backend_kind = static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR);
+            input.buffer.address_space = static_cast<uint8_t>(AddressSpace::DEVICE);
+            input.buffer.body_len = 0;
+            std::memset(input.buffer.body, 0, sizeof(input.buffer.body));
+            args.add_tensor(input, TensorArgType::INPUT);
+            auto output = wire_tensor(id + 2);
+            output.buffer.backend_kind = static_cast<uint8_t>(BackendKind::FORK_SHM);
+            output.buffer.body_len = BACKEND_ADDRESS_BODY_BYTES;
+            std::memset(output.buffer.body, 0, sizeof(output.buffer.body));
+            const auto address = reinterpret_cast<uintptr_t>(&outputs[run % 2][chip]);
+            std::memcpy(output.buffer.body, &address, sizeof(address));
+            args.add_tensor(output, TensorArgType::OUTPUT_EXISTING, TensorTransfer::H2D);
+            args.add_scalar(0);
+            sidecar.tensors.resize(2);
+            sidecar.tensors[0].present = true;
+            sidecar.tensors[0].desc.owner_worker_id = chip;
+            sidecar.tensors[0].desc.buffer_id = id;
+            sidecar.tensors[0].desc.generation = 1;
+            sidecar.tensors[0].desc.nbytes = 1;
+            sidecar.host_directions = {ArgDirection::IN, ArgDirection::OUT};
+            sidecar.host_socket = 1;
+            sidecar.host_fds = {-1, 2};
+            const auto bound_generation = stale_binding && chip == 1 ? generation + 1 : generation;
+            sidecar.domain_contexts.push_back({{1}, 71, bound_generation, static_cast<uint32_t>(chip), 0});
+            orchestrator.submit_next_level(C(1), args, config, chip, {chip}, sidecar);
+        }
+        const RunState::DomainIdentity domain{std::array<uint8_t, 8>{1}, 71, generation};
+        orchestrator.seal_run_resources(run, {}, /*complete=*/false, /*runtime_resources_retained=*/true, domain);
+        orchestrator.close_run_submission(run);
+        return run;
+    }
+
+    void prepare_mpi_successor(uint64_t generation, bool held = false, bool stale_binding = false) {
+        orchestrator.set_comm_execution_fence(71, true);
+        first = submit_mpi_pair(1, false);
+        for (auto *endpoint : endpoints)
+            ASSERT_TRUE(endpoint->wait_submitted(1));
+        second = submit_mpi_pair(generation, held, stale_binding);
+        for (auto *endpoint : endpoints) {
+            ASSERT_TRUE(endpoint->wait_submitted(2));
+            ASSERT_TRUE(endpoint->submitted().back().prepare_only);
+            endpoint->emit(WorkerProgressKind::ACCEPTED, endpoint->submitted().front());
+        }
+        orchestrator.wait_run_accepted(first);
+        ASSERT_NO_FATAL_FAILURE(stage_chip(0));
+        expect_no_early_activation();
+    }
+};
+
+TEST_F(DirectMpiEarlyLaunchFixture, MatchingDomainActivatesAfterAllNativePreparations) {
+    ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1));
+    activate_and_drain();
+}
+
+TEST_F(DirectMpiEarlyLaunchFixture, DifferentGenerationWaitsForPromotion) {
+    ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(2));
+    ASSERT_NO_FATAL_FAILURE(stage_chip(1));
+    expect_no_early_activation();
+    finish_first(1);
+    for (auto *endpoint : endpoints)
+        ASSERT_TRUE(endpoint->wait_activated(second));
+    drain();
+}
+
+TEST_F(DirectMpiEarlyLaunchFixture, StaleBindingOnOneChipPreventsEarlyActivationOfBoth) {
+    ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1, /*held=*/false, /*stale_binding=*/true));
+    ASSERT_NO_FATAL_FAILURE(stage_chip(1));
+    expect_no_early_activation();
+    finish_first(1);
+    for (auto *endpoint : endpoints)
+        ASSERT_TRUE(endpoint->wait_activated(second));
+    drain();
+}
+
+TEST_F(DirectMpiEarlyLaunchFixture, MatchingDomainHonorsSuccessDependency) {
+    ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1, /*held=*/true));
+    ASSERT_NO_FATAL_FAILURE(stage_chip(1));
+    EXPECT_TRUE(orchestrator.held_enqueue_run_ids().empty());
+    expect_no_early_activation();
+    finish_first(1);
+    ASSERT_TRUE(orchestrator.wait_run_for(first, 3.0));
+    expect_no_early_activation();
+    orchestrator.resolve_held_run(second, true);
+    for (auto *endpoint : endpoints)
+        ASSERT_TRUE(endpoint->wait_activated(second));
+    drain();
+}
 
 TEST_F(EarlyLaunchProgressSchedulerFixture, UndeclaredSharedDomainRequiresBothNativePreparations) {
     check_shared_domain();

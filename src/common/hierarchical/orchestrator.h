@@ -183,9 +183,11 @@ public:
     // domains. Actual Tensor arguments are collected independently by submit.
     // runtime_resources_retained only proves runtime lifetime safety; it does
     // not prove cross-run data independence. Seal after scope_end and before close.
+    // A retained MPI domain must match the context bound on every target L2.
     void seal_run_resources(
         RunId run_id, const std::vector<uint64_t> &domain_allocation_ids, bool complete = false,
-        bool runtime_resources_retained = false
+        bool runtime_resources_retained = false,
+        std::optional<RunState::DomainIdentity> retained_mpi_domain = std::nullopt
     );
 
     /**

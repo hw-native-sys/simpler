@@ -434,6 +434,15 @@ launch. A deferred launch consumes its authorization, so a second
 LAUNCH for the same token is invalid. The executor consumes commands
 and acknowledges retirement in order.
 
+For [ordered A3 Direct MPI domain activation](../comm-domain.md#declaring-domains-for-early-enqueue),
+the controller checks that both adjacent runs pin the same domain generation
+and target the same chips. It waits for all predecessor acceptances and
+all successor native preparations before sending `TASK_LAUNCH`. A receipt
+alone proves neither launch nor completion. Each L2 borrows its imported
+context and all mapped windows through native retirement. Launch follows
+local device order. Each completion and its output still belong to the
+corresponding command sequence, even while the next task is queued.
+
 A successor can use `TASK_STAGE` with inline arguments or already imported
 Host FDs. A first-use FD needs an ordered import acknowledgement before
 dispatch. Chunked Host transfers reserve their staging budget and open

@@ -1933,6 +1933,7 @@ protected:
     void TearDown() override {
         worker.comm_sessions_.clear();
         worker.comm_session_index_.clear();
+        worker.global_domains_.clear();
         worker.device_ctx_ = nullptr;
         worker.initialized_ = false;
     }
@@ -1957,6 +1958,42 @@ protected:
         worker.device_release_caller_buffers_ctx_fn_ = [](void *ctx, uint64_t identity, int keep) {
             static_cast<CallerDeviceBuffers *>(ctx)->release(identity, keep != 0);
         };
+    }
+    void prepare_global() {
+        enable_run_borrows();
+        worker.comm_global_domain_prepare_fn_ = [](uint64_t, uint32_t, uint32_t ranks, size_t, uint32_t profile,
+                                                   CommGlobalDomainDescriptor *out, uint64_t *base) {
+            out->profile = profile;
+            out->rank_count = ranks;
+            out->mapping_size = 4096;
+            *base = 0x12000;
+            return 0;
+        };
+        worker.comm_global_domain_import_fn_ = [](uint64_t, const CommGlobalDomainDescriptor *, size_t, uint64_t *ctx) {
+            *ctx = 0x10000;
+            return 0;
+        };
+        worker.comm_query_global_domain_allocation_fn_ = [](uint64_t, CommAllocationSpan *views, size_t capacity,
+                                                            size_t *count) {
+            *count = 3;
+            if (capacity < 3) return -1;
+            views[0] = {0x10000, sizeof(CommContext)};
+            views[1] = {0x12000, 4096};
+            views[2] = {0x2000, 4096};
+            return 0;
+        };
+        worker.comm_global_domain_unmap_fn_ = [](uint64_t) {
+            ++g_domain_release_calls;
+            return g_domain_backend_rc;
+        };
+        worker.comm_global_domain_release_fn_ = [](uint64_t) {
+            ++g_domain_destroy_calls;
+            return g_domain_backend_rc;
+        };
+        worker.comm_global_domain_prepare(11, 0, 2, 4096, COMM_GLOBAL_DOMAIN_PROFILE_A3_FABRIC);
+    }
+    void import_global() {
+        worker.comm_global_domain_import(11, std::vector<uint8_t>(2 * sizeof(CommGlobalDomainDescriptor)));
     }
     void allocate() { worker.comm_alloc_domain_windows(session, 11, {0}, 0, 4096, 0); }
     void allocate_host(bool retained, uint32_t workspace = 0, const std::vector<uint32_t> &ranks = {0, 1}) {
@@ -2001,6 +2038,148 @@ protected:
         ASSERT_TRUE(owners.register_domain_owner(session, 11, spans, 2));
     }
 };
+
+TEST_F(ChipWorkerDomainOwnersTest, CancellingGlobalSuccessorKeepsScalarContextAndBothWindowsAlive) {
+    prepare_global();
+    import_global();
+    ChipRunLane lane(worker);
+    ChipStorageTaskArgs args{};
+    args.add_scalar(uint64_t{0x10000});
+    ChipRun first = submit(lane, 101, 0, true, args);
+    ChipRun second = submit(lane, 102, 1, false, args);
+    ASSERT_EQ(second.preparation_disposition(), ChipRunPreparationDisposition::NATIVE_PREPARED);
+    int32_t cancel = 1;
+    second.bind_peer_cancel(&cancel);
+    second.activate();
+    EXPECT_THROW(second.wait_until(ChipRun::Deadline::max()), std::runtime_error);
+    EXPECT_FALSE(second.launched());
+    ASSERT_FALSE(first.done());
+    for (auto base : {0x10000, 0x12000, 0x2000})
+        EXPECT_TRUE(owners.borrowed(reinterpret_cast<void *>(base)));
+    g_complete[0] = true;
+    EXPECT_TRUE(first.done());
+    lane.close();
+    for (auto base : {0x10000, 0x12000, 0x2000})
+        EXPECT_FALSE(owners.borrowed(reinterpret_cast<void *>(base)));
+    worker.comm_global_domain_unmap(11);
+    worker.comm_global_domain_release(11);
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, GlobalUnmapRevokesBeforeDrainAndReservesThroughRelease) {
+    prepare_global();
+    import_global();
+    const auto generation = worker.joined_comm_generation();
+    ASSERT_NE(generation, 0u);
+    const auto key = worker.global_domain_session();
+    const CallerDeviceBuffers::Span peer{0x2000, 1};
+    const CallerDeviceBuffers::Span local{0x12000, 1};
+    ASSERT_TRUE(owners.borrow(23, &peer, 1));
+    EXPECT_THROW(worker.comm_global_domain_unmap(11), CommTeardownDeferred);
+    EXPECT_EQ(worker.joined_comm_generation(), 0u);
+    EXPECT_THROW(owners.borrow(24, &local, 1), std::runtime_error);
+    EXPECT_EQ(g_domain_release_calls, 0);
+    owners.release(23, false);
+    worker.comm_global_domain_unmap(11);
+    worker.comm_global_domain_unmap(11);
+    EXPECT_EQ(g_domain_release_calls, 1);
+    EXPECT_TRUE(owners.has_domain_owner(key, 11));
+    EXPECT_THROW(owners.borrow(25, &local, 1), std::runtime_error);
+    EXPECT_THROW(import_global(), std::runtime_error);
+    worker.comm_global_domain_release(11);
+    EXPECT_FALSE(owners.has_domain_owner(key, 11));
+    prepare_global();
+    import_global();
+    EXPECT_NE(worker.joined_comm_generation(), generation);
+    worker.comm_global_domain_unmap(11);
+    worker.comm_global_domain_release(11);
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, GlobalPartialImportCannotJoinAndSupportsRollback) {
+    prepare_global();
+    worker.comm_query_global_domain_allocation_fn_ = [](uint64_t, CommAllocationSpan *, size_t, size_t *count) {
+        *count = 2;
+        return 0;
+    };
+    EXPECT_THROW(import_global(), std::runtime_error);
+    EXPECT_EQ(worker.joined_comm_generation(), 0u);
+    EXPECT_FALSE(owners.has_domain_owner(worker.global_domain_session(), 11));
+    worker.comm_global_domain_unmap(11);
+    worker.comm_global_domain_release(11);
+    EXPECT_NE(worker.joined_comm_generation(), 0u);
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, GlobalBackendWithoutAllocationEvidenceRetainsSerialLaunch) {
+    prepare_global();
+    worker.comm_query_global_domain_allocation_fn_ = nullptr;
+    import_global();
+    EXPECT_EQ(worker.joined_comm_generation(), 0u);
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0, true, host_args());
+    ChipRun second = submit(lane, 102, 1, false, host_args());
+    second.activate();
+    EXPECT_FALSE(second.launched());
+    g_complete[0] = true;
+    EXPECT_TRUE(first.done());
+    EXPECT_TRUE(second.launched());
+    g_complete[1] = true;
+    EXPECT_TRUE(second.done());
+    lane.close();
+    worker.comm_global_domain_unmap(11);
+    worker.comm_global_domain_release(11);
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, GlobalUnconfirmedUnmapCannotReplay) {
+    prepare_global();
+    import_global();
+    g_domain_backend_rc = -1;
+    EXPECT_THROW(worker.comm_global_domain_unmap(11), std::runtime_error);
+    EXPECT_TRUE(worker.has_irrecoverable_comm_failure());
+    EXPECT_EQ(worker.joined_comm_generation(), 0u);
+    EXPECT_TRUE(owners.has_domain_owner(worker.global_domain_session(), 11));
+    EXPECT_THROW(worker.comm_global_domain_unmap(11), std::runtime_error);
+    EXPECT_THROW(worker.comm_global_domain_release(11), std::runtime_error);
+    EXPECT_EQ(g_domain_release_calls, 1);
+    EXPECT_EQ(g_domain_destroy_calls, 0);
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, GlobalUnconfirmedReleaseCannotReplay) {
+    prepare_global();
+    import_global();
+    worker.comm_global_domain_unmap(11);
+    g_domain_backend_rc = -1;
+    EXPECT_THROW(worker.comm_global_domain_release(11), std::runtime_error);
+    EXPECT_TRUE(worker.has_irrecoverable_comm_failure());
+    EXPECT_TRUE(owners.has_domain_owner(worker.global_domain_session(), 11));
+    EXPECT_THROW(worker.comm_global_domain_release(11), std::runtime_error);
+    EXPECT_EQ(g_domain_destroy_calls, 1);
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, GlobalDomainJoinedRunsHoldAllMappingsUntilBothRetire) {
+    prepare_global();
+    EXPECT_EQ(worker.joined_comm_generation(), 0u);
+    import_global();
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0, true, host_args());
+    ChipRun second = submit(lane, 102, 1, false, device_args());
+    second.activate();
+    EXPECT_TRUE(second.launched());
+    EXPECT_FALSE(g_complete[0]);
+    EXPECT_THROW(worker.comm_global_domain_unmap(11), std::runtime_error);
+    g_complete[0] = true;
+    ASSERT_TRUE(first.done());
+    EXPECT_THROW(worker.comm_global_domain_unmap(11), std::runtime_error);
+    EXPECT_EQ(g_domain_release_calls, 0);
+    g_complete[1] = true;
+    EXPECT_TRUE(second.done());
+    lane.close();
+    EXPECT_THROW(worker.comm_global_domain_release(11), std::runtime_error);
+    worker.comm_global_domain_unmap(11);
+    EXPECT_EQ(worker.joined_comm_generation(), 0u);
+    worker.comm_global_domain_release(11);
+    EXPECT_NE(worker.joined_comm_generation(), 0u);
+    EXPECT_EQ(g_domain_release_calls, 1);
+    EXPECT_EQ(g_domain_destroy_calls, 1);
+}
 
 TEST_F(ChipWorkerDomainOwnersTest, JoinedRunsBorrowContextEvenWithoutDeviceTensorOperands) {
     worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true, 1);

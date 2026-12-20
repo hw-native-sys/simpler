@@ -490,6 +490,11 @@ int comm_global_domain_import(
     uint64_t domain_id, const CommGlobalDomainDescriptor *descriptors, size_t descriptor_count, uint64_t *device_ctx_out
 );
 
+/** Optional owner query for an imported global domain. Same span contract as comm_query_domain_allocation. */
+int comm_query_global_domain_allocation(
+    uint64_t domain_id, CommAllocationSpan *spans, size_t capacity, size_t *count_out
+);
+
 /**
  * Release the local owner window after this rank has unmapped its imports.
  * The coordinator must confirm all rank tasks are quiescent and every rank's

@@ -44,6 +44,44 @@ void Orchestrator::init(
 bool Orchestrator::is_terminal(RunPhase phase) { return phase == RunPhase::COMPLETED || phase == RunPhase::FAILED; }
 
 namespace {
+bool matches_retained_mpi_domain(
+    const TaskSlotState &task, const RunState::DomainIdentity &domain, WorkerManager &manager
+) {
+    const auto &sidecar = task.remote_sidecar;
+    const auto &args = task.task_args;
+    if (task.worker_type != WorkerType::NEXT_LEVEL || task.callable.kind != CallableKind::CHIP_CALLABLE ||
+        task.callable.target_namespace != TargetNamespace::LOCAL_CHIP || task.target_worker_ids.size() != 1 ||
+        sidecar.stage_bytes || !sidecar.inline_payload.empty() || !args.ccu_bindings().empty() ||
+        sidecar.domain_contexts.empty() || sidecar.tensors.size() != static_cast<size_t>(args.tensor_count())) {
+        return false;
+    }
+    const int32_t chip = task.target_worker_ids.front();
+    const auto *worker = manager.get_worker_by_id(WorkerType::NEXT_LEVEL, chip);
+    if (!worker || worker->caps().kind != WorkerEndpointKind::REMOTE_L2) return false;
+    // Submission validates Device references and pins shared Host mappings.
+    // The endpoint withholds native preparation until each Host FD is imported.
+    for (int32_t i = 0; i < args.tensor_count(); ++i) {
+        const auto index = static_cast<size_t>(i);
+        const auto &tensor = sidecar.tensors[index];
+        const auto &buffer = args.tensor(i).buffer;
+        if (args.transfer(i) == TensorTransfer::MAP || !buffer.nbytes || !buffer.identity.generation) return false;
+        if (!tensor.present) {
+            if (!sidecar.prepare_host || index >= sidecar.host_fds.size() || sidecar.host_fds[index] < 0 ||
+                buffer.backend_kind != static_cast<uint8_t>(BackendKind::FORK_SHM)) {
+                return false;
+            }
+        } else if (buffer.backend_kind != static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR) ||
+                   tensor.desc.address_space != RemoteAddressSpace::REMOTE_DEVICE ||
+                   tensor.desc.owner_worker_id != chip || !tensor.desc.generation || !tensor.desc.nbytes) {
+            return false;
+        }
+    }
+    return std::all_of(sidecar.domain_contexts.begin(), sidecar.domain_contexts.end(), [&](const auto &binding) {
+        return binding.generation && binding.scalar_index < static_cast<uint32_t>(args.scalar_count()) &&
+               std::tie(binding.owner_instance_id, binding.domain_id, binding.generation) == domain;
+    });
+}
+
 void check_cancel_cleanup(const RunState &run) {
     if (!run.cancel_cleanup_failed) return;
     constexpr const char *reason = "parent cancellation cleanup failed";
@@ -89,7 +127,8 @@ std::shared_ptr<RunState> Orchestrator::current_building_run() const {
 }
 
 void Orchestrator::seal_run_resources(
-    RunId run_id, const std::vector<uint64_t> &domain_allocation_ids, bool complete, bool runtime_resources_retained
+    RunId run_id, const std::vector<uint64_t> &domain_allocation_ids, bool complete, bool runtime_resources_retained,
+    std::optional<RunState::DomainIdentity> retained_mpi_domain
 ) {
     std::lock_guard<std::mutex> lk(runs_mu_);
     auto it = runs_.find(run_id);
@@ -104,8 +143,8 @@ void Orchestrator::seal_run_resources(
     domains.erase(std::unique(domains.begin(), domains.end()), domains.end());
     auto &run = *it->second;
     run.domain_resources = std::move(domains);
-    run.resources_complete = complete && run.native_resources_complete;
-    if (runtime_resources_retained && run.native_resources_complete && manager_) {
+    run.resources_complete = complete && run.native_resources_complete && !retained_mpi_domain;
+    if (runtime_resources_retained && (run.native_resources_complete || retained_mpi_domain) && manager_) {
         auto chips = manager_->next_level_worker_ids();
         std::sort(chips.begin(), chips.end());
         std::vector<int32_t> targets;
@@ -114,7 +153,8 @@ void Orchestrator::seal_run_resources(
             const auto &task = slot_state(slot);
             if (task.run_id != run_id || task.target_worker_ids.empty() ||
                 task.target_worker_ids.size() > chips.size() - targets.size() || task.config.diagnostics_any() ||
-                task.fanin_count.load(std::memory_order_acquire) != 0) {
+                task.fanin_count.load(std::memory_order_acquire) != 0 ||
+                (retained_mpi_domain && !matches_retained_mpi_domain(task, *retained_mpi_domain, *manager_))) {
                 targets.clear();
                 break;
             }
@@ -124,7 +164,10 @@ void Orchestrator::seal_run_resources(
         std::sort(targets.begin(), targets.end());
         const bool targets_are_distinct = std::adjacent_find(targets.begin(), targets.end()) == targets.end();
         const bool targets_are_configured = std::includes(chips.begin(), chips.end(), targets.begin(), targets.end());
-        if (targets_are_distinct && targets_are_configured) run.ordered_chips = std::move(targets);
+        if (!targets.empty() && targets_are_distinct && targets_are_configured) {
+            run.ordered_chips = std::move(targets);
+            run.ordered_mpi_domain = retained_mpi_domain;
+        }
     }
     run.resource_sealed = true;
 }
@@ -935,10 +978,11 @@ RunId Orchestrator::held_enqueue_prefix_locked(std::vector<RunId> *grants) const
 bool Orchestrator::comm_allows_early_launch_locked(const RunState &successor, size_t index) const {
     if (successor.has_next_level_group || !comm_execution_fences_.empty()) {
         const auto first = run_fifo_.empty() ? runs_.end() : runs_.find(run_fifo_.front());
-        // A5 orders adjacent runs with one call per chip. Runtime lifetime
+        // The child FIFO orders adjacent runs with one call per chip. Runtime lifetime
         // proof is separate from cross-run data independence, which the caller owns.
         if (index == 1 && first != runs_.end() && !successor.ordered_chips.empty() && manager_ &&
-            first->second->ordered_chips == successor.ordered_chips) {
+            first->second->ordered_chips == successor.ordered_chips &&
+            first->second->ordered_mpi_domain == successor.ordered_mpi_domain) {
             const auto native_staged = [&](int32_t id) {
                 auto *worker = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id);
                 return worker && worker->native_staged(successor.id);

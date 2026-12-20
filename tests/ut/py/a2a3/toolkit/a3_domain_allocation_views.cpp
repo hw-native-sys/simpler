@@ -18,6 +18,50 @@ extern "C" aclError aclrtUnmapMem(void *) { return ACL_SUCCESS; }
 extern "C" aclError aclrtReleaseMemAddress(void *) { return ACL_SUCCESS; }
 extern "C" aclError aclrtFreePhysical(aclrtDrvMemHandle) { return ACL_SUCCESS; }
 extern "C" aclError aclrtFree(void *) { return ACL_SUCCESS; }
+extern "C" aclError aclrtDestroyStream(aclrtStream) { return ACL_SUCCESS; }
+
+static void check_global_views(CommHandle local) {
+    // Direct MPI domain IDs and local allocation IDs are independent namespaces.
+    constexpr uint64_t id = 77;
+    size_t count = 99;
+    assert(comm_query_global_domain_allocation(id, nullptr, 0, &count) != 0 && count == 0);
+    auto &owner = global_domain_allocations.emplace(id, std::make_unique<DomainAllocation>()).first->second;
+    owner->rank = 1;
+    owner->nranks = 2;
+    owner->local_window.base = reinterpret_cast<void *>(0x50000);
+    owner->local_window.size = 4096;
+    auto &peer = owner->peer_windows.emplace_back();
+    peer.base = reinterpret_cast<void *>(0x60000);
+    peer.size = 4096;
+    owner->device_ctx = reinterpret_cast<CommContext *>(0x70000);
+    // A failed import can leave the context allocated before its device copy succeeds.
+    assert(comm_query_global_domain_allocation(id, nullptr, 0, &count) != 0 && count == 0);
+    owner->initialized = true;
+    assert(comm_query_global_domain_allocation(id, nullptr, 0, &count) == 0 && count == 3);
+    std::vector<CommAllocationSpan> views(count);
+    assert(comm_query_global_domain_allocation(id, views.data(), views.size(), &count) == 0 && count == 3);
+    assert(views[0].addr == 0x70000 && views[0].bytes == sizeof(CommContext));
+    assert(views[1].addr == 0x50000 && views[1].bytes == 4096);
+    assert(views[2].addr == 0x60000 && views[2].bytes == 4096);
+    assert(comm_query_domain_allocation(local, id, views.data(), views.size(), &count) == 0 && count == 3);
+    assert(views[0].addr == 0x40000 && views[1].addr == 0x10000 && views[2].addr == 0x20000);
+
+    assert(comm_query_global_domain_allocation(id, views.data(), 1, &count) != 0);
+    assert(count == 3 && views[0].addr == 0x40000);
+    assert(comm_query_global_domain_allocation(id, nullptr, 1, &count) != 0 && count == 0);
+    assert(comm_query_global_domain_allocation(id, nullptr, 0, nullptr) != 0);
+    owner->release_failed = true;
+    assert(comm_query_global_domain_allocation(id, nullptr, 0, &count) != 0 && count == 0);
+    owner->release_failed = false;
+    peer.size = 0;
+    assert(comm_query_global_domain_allocation(id, nullptr, 0, &count) != 0 && count == 0);
+    peer.size = 4096;
+    assert(comm_global_domain_unmap(id) == 0);
+    assert(comm_query_global_domain_allocation(id, nullptr, 0, &count) != 0 && count == 0);
+    assert(comm_global_domain_release(id) == 0);
+    assert(comm_query_global_domain_allocation(id, nullptr, 0, &count) != 0 && count == 0);
+    assert(comm_query_domain_allocation(local, id, nullptr, 0, &count) == 0 && count == 3);
+}
 
 int main() {
     CommHandle_ handle{};
@@ -42,6 +86,7 @@ int main() {
     assert(views[0].addr == 0x40000 && views[0].bytes == sizeof(CommContext));
     assert(views[1].addr == 0x10000 && views[1].bytes == 4096);
     assert(views[2].addr == 0x20000 && views[2].bytes == 8192);
+    check_global_views(&handle);
     CommAllocationSpan sentinel{123, 456};
     assert(comm_query_domain_allocation(&handle, 77, &sentinel, 1, &count) != 0);
     assert(count == 3 && sentinel.addr == 123 && sentinel.bytes == 456);

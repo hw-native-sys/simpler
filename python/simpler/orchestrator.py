@@ -1303,9 +1303,17 @@ class Orchestrator:
         self._o._close_run_submission(run_id)
 
     def _seal_run_resources(
-        self, run_id: int, domain_allocation_ids: list[int], complete: bool, *, runtime_resources_retained: bool = False
+        self,
+        run_id: int,
+        domain_allocation_ids: list[int],
+        complete: bool,
+        *,
+        runtime_resources_retained: bool = False,
+        retained_mpi_domain: CommDomainRef | None = None,
     ) -> None:
-        self._o._seal_run_resources(run_id, domain_allocation_ids, complete, runtime_resources_retained)
+        domain = retained_mpi_domain
+        identity = None if domain is None else (tuple(domain.owner_instance_id), domain.domain_id, domain.generation)
+        self._o._seal_run_resources(run_id, domain_allocation_ids, complete, runtime_resources_retained, identity)
 
     def _fail_run_submission(self, run_id: int, message: str = "") -> None:
         self._o._fail_run_submission(run_id, message)
