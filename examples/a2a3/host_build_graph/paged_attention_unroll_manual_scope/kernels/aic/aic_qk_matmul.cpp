@@ -51,6 +51,10 @@ static __aicore__ void qk_matmul_n_impl(
     __gm__ bfloat16_t *qi_base, __gm__ bfloat16_t *key_base, __gm__ float *sij_base, uint64_t n_blocks,
     __gm__ int32_t *bt, uint64_t bt_offset
 ) {
+    if (n_blocks == 0) {
+        return;
+    }
+
     using GlobalA = GlobalTensor<bfloat16_t, Shape<1, 1, 1, M, K>, Stride<M * K, M * K, M * K, K, 1>>;
     using GlobalB = GlobalTensor<bfloat16_t, Shape<1, 1, 1, K, N>, Stride<K * N, K * N, K * N, 1, K>, Layout::DN>;
     using GlobalOut = GlobalTensor<float, Shape<1, 1, 1, M, N>, Stride<M * N, M * N, M * N, N, 1>>;
@@ -83,11 +87,13 @@ static __aicore__ void qk_matmul_n_impl(
     TLOAD(aMatTile, qiGlobal);
 
     // Pre-load first kj into buffer A
-    GlobalB kjGlobal_0(key_base + bt[bt_offset + 0] * N * K);
+    GlobalB kjGlobal_0(
+        key_base + static_cast<uint64_t>(bt[bt_offset + 0]) * static_cast<uint64_t>(N) * static_cast<uint64_t>(K)
+    );
     TLOAD(bMatTile_A, kjGlobal_0);
 
     for (uint64_t i = 0; i < n_blocks; i++) {
-        GlobalOut sijGlobal(sij_base + i * M * N);
+        GlobalOut sijGlobal(sij_base + i * static_cast<uint64_t>(M) * static_cast<uint64_t>(N));
 
         // Wait for current kj TLOAD to complete
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
@@ -103,7 +109,10 @@ static __aicore__ void qk_matmul_n_impl(
 
         // Prefetch next kj into alternate L1 buffer (overlaps with MTE1→M→FIX)
         if (i + 1 < n_blocks) {
-            GlobalB kjGlobal_next(key_base + bt[bt_offset + i + 1] * N * K);
+            GlobalB kjGlobal_next(
+                key_base +
+                static_cast<uint64_t>(bt[bt_offset + i + 1]) * static_cast<uint64_t>(N) * static_cast<uint64_t>(K)
+            );
             if (i % 2 == 0) {
                 TLOAD(bMatTile_B, kjGlobal_next);
             } else {
