@@ -2736,7 +2736,11 @@ TEST_F(NativeAdmissionTest, ReusedExecutionSlotsPreserveSixUnobservedProgramOutp
         ASSERT_EQ(simpler_wait_run(&runner, call.storage), 0);
         ASSERT_EQ(simpler_finalize_run(&runner, call.storage), 0);
         EXPECT_TRUE(call.empty());
-        EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), static_cast<uint8_t>(0x40 + index)));
+        for (size_t i = 0; i < calls.size(); ++i) {
+            const auto &bytes = calls[i]->bytes;
+            const uint8_t expected = i < index ? 0x71 : static_cast<uint8_t>(0x40 + i);
+            EXPECT_EQ(bytes, std::vector<uint8_t>(bytes.size(), expected)) << "output " << i << " after " << index;
+        }
         EXPECT_EQ(control().d2h_calls, calls.size() - index);
         EXPECT_EQ(control().observed_streams.size(), 2 * (calls.size() - index));
     }

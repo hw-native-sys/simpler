@@ -450,22 +450,7 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     return 0;
 }
 
-/**
- * Inspect one run's results.
- *
- * This function:
- * 1. Reads the device-side runtime status when the run failed on the device
- * 2. Copies written tensors from device back to host
- *
- * It releases nothing; `release_run_bindings_impl` ends the bindings it reads.
- *
- * @param runtime       Pointer to Runtime
- * @param execution_rc  Device-runner drain status after successful enqueue,
- *                      or enqueue status on failure
- * @param launched      Nonzero when this run reached a stream, and its
- *                      device-side status is therefore readable
- * @return 0 on success, -1 on failure
- */
+// Return the copy-back status. The caller retains the execution error and releases the bindings.
 extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched) {
     if (runtime == nullptr && execution_rc == 0) {
         LOG_ERROR("Runtime pointer is null");
@@ -476,69 +461,61 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    int rc = 0;
-
     LOG_INFO("=== Copying Results Back to Host ===");
-
-    bool skip_tensor_copy_back = execution_rc != 0;
-    int32_t runtime_status = 0;
-    SharedMemoryHeader host_header;
-    memset(&host_header, 0, sizeof(host_header));
-
-    // A successor can already own the shared header. A failed instance reset publishes
-    // a thread return without a header payload in this execution's private result.
     if (execution_rc != 0 && launched != 0) {
-        runtime_status = read_published_run_status(api, &host_header);
-        if (runtime_status == 0 && api->observed_run_status() == -SIMPLER_ERROR_TMR_INSTANCE_RESET_FAILED) {
+        SharedMemoryHeader host_header{};
+        const int32_t runtime_status = read_published_run_status(api, &host_header);
+        if (runtime_status != 0) {
+            int32_t orch_error_code = host_header.orch_error_code.load(std::memory_order_relaxed);
+            int32_t sched_error_code = host_header.sched_error_code.load(std::memory_order_relaxed);
+            LOG_RUNTIME_FAILURE_WITH_SOURCE(
+                orch_error_code, sched_error_code, runtime_status, host_header.is_application_error(orch_error_code)
+            );
+            if (host_header.kernel_failure.code == orch_error_code ||
+                host_header.kernel_failure.code == sched_error_code)
+                log_kernel_validation(host_header.kernel_failure);
+            // A scheduler no-progress timeout carries a device-classified
+            // sub-reason + locators so the failure line is self-diagnosing without a
+            // device-log dive. The full stall snapshot stays in the device log / plog.
+            if (sched_error_code == SIMPLER_ERROR_SCHEDULER_TIMEOUT ||
+                sched_error_code == SIMPLER_SHORT_SCHEDULER_TIMEOUT) {
+                int32_t detail = host_header.sched_stall_detail.load(std::memory_order_acquire);
+                LOG_ERROR(
+                    "scheduler timeout sub_class=%s (detail=%d) completed=%d/%d running=%d ready=%d waiting=%d "
+                    "async_wait=%d "
+                    "orch_done=%d stuck_task_id=0x%" PRIx64 " stuck_core=%d",
+                    stall_detail_name(detail), detail,
+                    host_header.sched_stall_completed.load(std::memory_order_relaxed),
+                    host_header.sched_stall_total.load(std::memory_order_relaxed),
+                    host_header.sched_stall_cnt_running.load(std::memory_order_relaxed),
+                    host_header.sched_stall_cnt_ready.load(std::memory_order_relaxed),
+                    host_header.sched_stall_cnt_waiting.load(std::memory_order_relaxed),
+                    host_header.sched_stall_cnt_async_wait.load(std::memory_order_relaxed),
+                    host_header.sched_stall_orch_done.load(std::memory_order_relaxed),
+                    TaskId::to_uint64(host_header.sched_stall_task_id.load(std::memory_order_relaxed)),
+                    host_header.sched_stall_core.load(std::memory_order_relaxed)
+                );
+            }
+        } else if (api->observed_run_status() == -SIMPLER_ERROR_TMR_INSTANCE_RESET_FAILED) {
+            // A failed instance reset publishes a thread return without a header payload.
             constexpr auto code = SIMPLER_ERROR_TMR_INSTANCE_RESET_FAILED;
             LOG_ERROR("TMR runtime_status=%d %s - %s", -code, error_name(code), error_desc(code));
             LOG_ERROR("error hint: %s", error_hint(code));
-        } else if (runtime_status == 0) {
+        } else {
             LOG_WARN(
                 "this run published no terminal record; its execution status stands and the device-side detail is "
                 "in the device log"
             );
         }
     }
-    if (runtime_status != 0) {
-        int32_t orch_error_code = host_header.orch_error_code.load(std::memory_order_relaxed);
-        int32_t sched_error_code = host_header.sched_error_code.load(std::memory_order_relaxed);
-        LOG_RUNTIME_FAILURE_WITH_SOURCE(
-            orch_error_code, sched_error_code, runtime_status, host_header.is_application_error(orch_error_code)
-        );
-        if (host_header.kernel_failure.code == orch_error_code || host_header.kernel_failure.code == sched_error_code)
-            log_kernel_validation(host_header.kernel_failure);
-        // A scheduler no-progress timeout carries a device-classified
-        // sub-reason + locators so the failure line is self-diagnosing without a
-        // device-log dive. The full stall snapshot stays in the device log / plog.
-        if (sched_error_code == SIMPLER_ERROR_SCHEDULER_TIMEOUT ||
-            sched_error_code == SIMPLER_SHORT_SCHEDULER_TIMEOUT) {
-            int32_t detail = host_header.sched_stall_detail.load(std::memory_order_acquire);
-            LOG_ERROR(
-                "scheduler timeout sub_class=%s (detail=%d) completed=%d/%d running=%d ready=%d waiting=%d "
-                "async_wait=%d "
-                "orch_done=%d stuck_task_id=0x%" PRIx64 " stuck_core=%d",
-                stall_detail_name(detail), detail, host_header.sched_stall_completed.load(std::memory_order_relaxed),
-                host_header.sched_stall_total.load(std::memory_order_relaxed),
-                host_header.sched_stall_cnt_running.load(std::memory_order_relaxed),
-                host_header.sched_stall_cnt_ready.load(std::memory_order_relaxed),
-                host_header.sched_stall_cnt_waiting.load(std::memory_order_relaxed),
-                host_header.sched_stall_cnt_async_wait.load(std::memory_order_relaxed),
-                host_header.sched_stall_orch_done.load(std::memory_order_relaxed),
-                TaskId::to_uint64(host_header.sched_stall_task_id.load(std::memory_order_relaxed)),
-                host_header.sched_stall_core.load(std::memory_order_relaxed)
-            );
-        }
-    }
 
-    if (skip_tensor_copy_back) {
+    int rc = 0;
+    if (execution_rc != 0) {
         LOG_WARN("Skipping tensor copy-back because execution failed");
     } else {
         rc = copy_back_host_outputs(*runtime, *api);
     }
-
     LOG_INFO("=== Result Copy-Back Complete ===");
-
     return rc;
 }
 
