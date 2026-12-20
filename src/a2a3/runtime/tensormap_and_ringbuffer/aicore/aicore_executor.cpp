@@ -243,15 +243,15 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime *runtime, in
             // Keep start_time -> end_time scoped to AICore execution.
             uint64_t end_time = chip_swimlane_enabled ? get_sys_cnt_aicore() : 0;
 
+            if (dump_args_enabled) {
+                pipe_barrier(PIPE_ALL);
+            }
+
             last_reg_val = reg_val;
             write_reg(RegId::COND, MAKE_FIN_VALUE(task_id));
 
             if (pmu_enabled) {
                 pmu_aicore_end();
-            }
-
-            if (dump_args_enabled) {
-                pipe_barrier(PIPE_ALL);
             }
 
             // Two identity fields go into the record (different roles):
