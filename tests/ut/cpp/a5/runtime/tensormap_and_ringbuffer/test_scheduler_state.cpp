@@ -178,7 +178,6 @@ protected:
         slot.completed_subtasks.store(0, std::memory_order_relaxed);
         slot.total_required_subtasks = 1;
         slot.logical_block_num = 1;
-        slot.lifecycle_flags.store(COMPLETION_DONE, std::memory_order_relaxed);
         slot.payload = &payload;
         slot.task = &task;
     }

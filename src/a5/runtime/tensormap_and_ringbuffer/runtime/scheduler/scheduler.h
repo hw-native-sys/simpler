@@ -1331,7 +1331,7 @@ struct SchedulerState {
         slot_state.unlock_fanout();
 
 #if SIMPLER_SCHED_PROFILING
-        lock_atomics += 3;  // task_state.store + lifecycle_flags.fetch_or + unlock.store
+        lock_atomics += 2;  // task_state.store + unlock.store
         g_sched_lock_atomic_count[thread_idx] += lock_atomics;
         g_sched_lock_wait_cycle[thread_idx] += lock_wait;
         SCHED_CYCLE_LAP(g_sched_lock_cycle[thread_idx]);

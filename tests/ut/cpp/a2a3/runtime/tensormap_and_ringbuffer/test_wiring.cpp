@@ -247,11 +247,11 @@ TEST_F(WiringTest, DispatchPropagationMarkerPreservesLifecycleFlagsAndResets) {
     EXPECT_TRUE(producer.try_mark_dispatch_propagated());
     EXPECT_TRUE(sched.try_claim_ready_once(producer));
     producer.mark_completed();
+    EXPECT_EQ(producer.task_state.load(std::memory_order_acquire), CHIP_TASK_COMPLETED);
     producer.mark_any_subtask_deferred();
     EXPECT_FALSE(producer.try_mark_dispatch_propagated());
     EXPECT_EQ(
-        producer.lifecycle_flags.load(std::memory_order_relaxed),
-        READY_CLAIMED | COMPLETION_DONE | SUBTASK_DEFERRED | DISPATCH_PROPAGATED
+        producer.lifecycle_flags.load(std::memory_order_relaxed), READY_CLAIMED | SUBTASK_DEFERRED | DISPATCH_PROPAGATED
     );
 
     producer.reset_for_reuse();
