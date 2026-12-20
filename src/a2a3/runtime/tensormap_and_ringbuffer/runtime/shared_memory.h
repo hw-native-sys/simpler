@@ -150,7 +150,7 @@ struct alignas(CHIP_ALIGN_SIZE) SharedMemoryHeader {
     std::atomic<int32_t> sched_error_code;     // First scheduler error code
     std::atomic<int32_t> sched_error_thread;   // Thread index of first error writer
 
-    // Sub-classification + locators for a sched_error_code==100 timeout. Written
+    // Sub-classification + locators for a scheduler no-progress timeout. Written
     // by the scheduler thread that wins the code latch; read by host so it can
     // distinguish device error TYPES (SIMPLER_STALL_DETAIL_*) without reading the
     // device log. The full stall snapshot stays in the device log / plog — only
@@ -162,15 +162,30 @@ struct alignas(CHIP_ALIGN_SIZE) SharedMemoryHeader {
     std::atomic<int32_t> sched_stall_cnt_ready;       // tasks fanin-satisfied but not dispatched
     std::atomic<int32_t> sched_stall_cnt_waiting;     // tasks still waiting on fanin
     std::atomic<int32_t> sched_stall_orch_done;       // orchestrator_done flag at timeout (0/1)
+    std::atomic<int32_t> application_error_code;      // explicit application report, published with orch_error_code
     std::atomic<TaskId> sched_stall_task_id;          // S1/S6: stuck task_id (invalid() if N/A)
     std::atomic<int32_t> sched_stall_core;            // S1: stuck core id (-1 if N/A)
     std::atomic<int32_t> sched_stall_cnt_async_wait;  // tasks whose FINs handed completion to the async consumer
     kernel_validation::Failure kernel_failure;
+
+    bool is_application_error(int32_t code) const {
+        return code != SIMPLER_ERROR_NONE && application_error_code.load(std::memory_order_relaxed) == code;
+    }
+
+    bool has_tensor_wait_timeout() const {
+        const int32_t code = orch_error_code.load(std::memory_order_acquire);
+        return (code == SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT || code == SIMPLER_SHORT_TENSOR_WAIT_TIMEOUT) &&
+               !is_application_error(code);
+    }
 };
 
 static_assert(sizeof(SharedMemoryHeader) == 896, "SharedMemoryHeader layout drift");
 static_assert(offsetof(SharedMemoryHeader, total_size) == 776, "SharedMemoryHeader total_size layout drift");
 static_assert(offsetof(SharedMemoryHeader, orch_error_code) == 784, "SharedMemoryHeader orch_error_code layout drift");
+static_assert(
+    offsetof(SharedMemoryHeader, application_error_code) == 828,
+    "SharedMemoryHeader application_error_code layout drift"
+);
 static_assert(
     offsetof(SharedMemoryHeader, sched_stall_task_id) == 832, "SharedMemoryHeader sched_stall_task_id layout drift"
 );

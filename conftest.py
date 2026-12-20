@@ -1880,11 +1880,9 @@ def pytest_runtest_makereport(item, call):
 #          entry here that is deliberately wider than a single mechanism.
 # The names above are CANN's own (acl/error_codes/rt_error_codes.h); what each one
 # means and how to chase it is in docs/troubleshooting/device-error-codes.md, and the
-# host log now prints that meaning next to the code. -1000 and below is the
-# host-side band (PTO_RUNTIME_ERR_* in src/common/worker/runtime_c_api.h);
-# -1..-999 are device-latched codes and must NOT be listed here — a latched
-# SCOPE_DEADLOCK (-1) is an orchestration bug, not a poisoned device, and
-# treating it as poison is exactly the spurious rebuild this filter avoids.
+# host log prints that meaning next to the code. Only the exact Host and SDK
+# statuses below trigger a rebuild. A latched scope deadlock (-100401 on
+# A2/A3, short -1) is an orchestration failure and leaves the device usable.
 # Worker surfaces these as phase-specific "*_native_run failed with code <N>"
 # messages or "simpler_init failed with code <N>" — never as an AssertionError,
 # so golden mismatches are already excluded.

@@ -10,11 +10,11 @@
  */
 
 /**
- * Negative ST orchestration: SIMPLER_ERROR_INVALID_ARGS (code 5).
+ * Negative ST orchestration for invalid task arguments (A2/A3 100801, A5 5).
  *
  * Builds an Arg that fails its own validation (set_dependencies with a null
  * pointer but a non-zero count records an error on the Arg) and submits it.
- * submit_*_task checks Arg::has_error up front and latches INVALID_ARGS without
+ * submit_*_task checks Arg::has_error up front and latches the argument error without
  * ever touching the rings — the simplest deterministic orchestration-bug code.
  */
 

@@ -467,9 +467,9 @@ the shared-memory header, and an orchestration code into
 `OrchestratorState::fatal_code` in host memory, since this runtime's orchestrator
 runs on the host. Important validation paths include:
 
-- invalid arguments (`-5`);
-- sync-start residency violations (`-7`); and
-- scheduler timeout (`-100`).
+- invalid arguments (`-100801`)
+- sync-start residency violations (`-100301`)
+- scheduler timeout (`-200201`)
 
 Device logs contain scheduler records only. Host graph-construction diagnostics
 remain host-side. See [device_log_profiling.md](device_log_profiling.md).

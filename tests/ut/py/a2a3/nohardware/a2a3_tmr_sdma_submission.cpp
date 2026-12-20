@@ -200,7 +200,10 @@ int main(int argc, char **argv) {
         sdk_boundary::sdk_rejected = scenario == "pending_then_rejected";
         sdk_boundary::post_failed = scenario == "pending_then_failed_records";
         assert(!send_request_entry(context, request));
-        assert(slab.error_code == (scenario == "pending_then_full" ? 102 : 101));
+        assert(
+            slab.error_code == (scenario == "pending_then_full" ? SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW :
+                                                                  SIMPLER_ERROR_ASYNC_COMPLETION_INVALID)
+        );
         assert(sdk_boundary::submissions == (scenario == "pending_then_full" ? 1 : 2));
         assert(slab.count == (sdk_boundary::post_failed ? 4u : 2u));
         for (uint32_t i = 0; i < slab.count; ++i) {
@@ -227,8 +230,8 @@ int main(int argc, char **argv) {
         expected_error = 0;
         added_records = 2;
     } else if (scenario == "prior_error") {
-        slab.error_code = 106;
-        expected_error = 106;
+        slab.error_code = SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE;
+        expected_error = SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE;
     } else if (scenario == "missing_entries" || scenario == "missing_count" || scenario == "session_failed") {
         if (scenario == "missing_entries") context.completion_entries = nullptr;
         if (scenario == "missing_count") context.completion_count = nullptr;

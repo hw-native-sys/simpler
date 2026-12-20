@@ -102,7 +102,7 @@ def _build_callable(platform: str) -> ChipCallable:
         for name in CASES
     ],
 )
-def test_invalid_input_reports_code_five(st_platform, st_device_ids, case_name, capfd, drain_host_log):
+def test_invalid_input_reports_orchestration_error(st_platform, st_device_ids, case_name, capfd, drain_host_log):
     worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
     buffer = None
     dropped_before = _host_log_dropped_records()
@@ -120,12 +120,12 @@ def test_invalid_input_reports_code_five(st_platform, st_device_ids, case_name, 
         args.add_scalar(CASES[case_name])
         config = CallConfig()
         config.outer_calendar_hash = CASES[case_name]
-
-        with pytest.raises(RuntimeError, match=r"(run_runtime|run) failed with code -5\b"):
+        code = 100801 if st_platform == "a2a3sim" else 5
+        with pytest.raises(RuntimeError, match=rf"(run_runtime|run) failed with code -{code}\b"):
             worker.run(handle, args, config)
 
         log = drain_host_log(capfd)
-        assert "orch_error_code=5" in log, log
+        assert f"orch_error_code={code}" in log, log
         assert "INVALID_ARGS" in log, log
         dropped_after = _host_log_dropped_records()
         assert dropped_after == dropped_before, (

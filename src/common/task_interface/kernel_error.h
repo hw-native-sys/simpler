@@ -12,15 +12,17 @@
 
 #include <stdint.h>
 #include "data_type.h"
+#include "../runtime_status/error_codes.h"
 
 enum class KernelErrorCode : int32_t {
-    INVALID_OUTPUT = 105,
-    INDEX_OUT_OF_RANGE = 106,
-    NON_FINITE_VALUE = 107,
+    INVALID_OUTPUT = SIMPLER_ERROR_KERNEL_INVALID_OUTPUT,
+    INDEX_OUT_OF_RANGE = SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE,
+    NON_FINITE_VALUE = SIMPLER_ERROR_KERNEL_NON_FINITE_VALUE,
 };
 
 PTO_DEVICE_FUNC constexpr bool is_kernel_error(int32_t code) {
-    return code == static_cast<int32_t>(KernelErrorCode::INVALID_OUTPUT) ||
+    // Previously built A2/A3 TMR kernels use 105–107 with the same detail-bit wire format.
+    return (code >= 105 && code <= 107) || code == static_cast<int32_t>(KernelErrorCode::INVALID_OUTPUT) ||
            code == static_cast<int32_t>(KernelErrorCode::INDEX_OUT_OF_RANGE) ||
            code == static_cast<int32_t>(KernelErrorCode::NON_FINITE_VALUE);
 }

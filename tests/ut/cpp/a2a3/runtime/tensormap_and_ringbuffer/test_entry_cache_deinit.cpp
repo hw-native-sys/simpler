@@ -196,8 +196,8 @@ TEST(EntryCacheDeinit, PeerCancellationPreservesPriorError) {
         cancel_storage = nullptr;
     });
     for (bool requested : {false, true}) {
-        for (const int prior_orch : {0, 9}) {
-            for (const int prior_sched : {0, 106}) {
+        for (const int prior_orch : std::initializer_list<int>{0, SIMPLER_ERROR_EXPLICIT_ORCH_FATAL}) {
+            for (const int prior_sched : std::initializer_list<int>{0, SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE}) {
                 auto executor = std::make_unique<AicpuExecutor>();
                 SharedMemoryHeader header;
                 header.orch_error_code.store(prior_orch);
@@ -206,9 +206,13 @@ TEST(EntryCacheDeinit, PeerCancellationPreservesPriorError) {
                 const auto action = SchedulerContextTestPeer::check_cancel(executor->sched_ctx_, header);
                 EXPECT_EQ(
                     header.orch_error_code.load(),
-                    prior_orch != 0 ? prior_orch : (requested ? (prior_sched != 0 ? prior_sched : 108) : 0)
+                    prior_orch != 0 ? prior_orch :
+                                      (requested ? (prior_sched != 0 ? prior_sched : SIMPLER_ERROR_PEER_RUN_FAILED) : 0)
                 );
-                EXPECT_EQ(header.sched_error_code.load(), prior_sched != 0 ? prior_sched : (requested ? 108 : 0));
+                EXPECT_EQ(
+                    header.sched_error_code.load(),
+                    prior_sched != 0 ? prior_sched : (requested ? SIMPLER_ERROR_PEER_RUN_FAILED : 0)
+                );
                 EXPECT_EQ(action, requested || prior_orch || prior_sched ? LoopAction::BREAK_LOOP : LoopAction::NONE);
             }
         }
@@ -452,16 +456,16 @@ TEST(EntryCacheDeinit, DeinitRetainsSharedStateInvalidationOnIncompleteRetiremen
 }
 
 TEST(EntryCacheDeinit, AsyncSubmissionFailureDrainsPendingRecordsAndReturnsOriginalError) {
-    for (const int code : {101, 102}) {
-        for (const int primary : {code, SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT}) {
+    for (const int code : {SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW}) {
+        for (const int primary : std::initializer_list<int>{code, SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT}) {
             SCOPED_TRACE(primary);
             for (const bool failed_with_records : {false, true}) {
-                if (code == 102 && failed_with_records) continue;
+                if (code == SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW && failed_with_records) continue;
                 auto executor = std::make_unique<AicpuExecutor>();
-                auto runtime = std::make_unique<Runtime>();
+
                 auto rt_context = std::make_unique<RuntimeContext>();
                 auto header = std::make_unique<SharedMemoryHeader>();
-                runtime->set_gm_sm_ptr(header.get());
+                rt_context->orchestrator.sm_header = header.get();
                 rt_context->scheduler.sm_header = header.get();
                 const auto task = TaskId::make(0, 19);
                 auto &slab = SchedulerContextTestPeer::prepare(executor->sched_ctx_, *rt_context, task);
@@ -492,7 +496,7 @@ TEST(EntryCacheDeinit, AsyncSubmissionFailureDrainsPendingRecordsAndReturnsOrigi
                 auto snapshot = std::async(std::launch::async, [&] {
                     pending_poll = &polled;
                     release_pending = release_future;
-                    executor->snapshot_run_terminal(runtime.get());
+                    executor->snapshot_run_terminal(rt_context.get());
                     pending_poll = nullptr;
                 });
                 EXPECT_EQ(polled_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
@@ -528,6 +532,156 @@ TEST(EntryCacheDeinit, AsyncSubmissionFailureDrainsPendingRecordsAndReturnsOrigi
     }
 }
 
+TEST(EntryCacheDeinit, FailedResetCannotPublishThePreviousRunsHeader) {
+    auto executor = std::make_unique<AicpuExecutor>();
+    auto previous = std::make_unique<RuntimeContext>();
+    auto header = std::make_unique<SharedMemoryHeader>();
+    previous->orchestrator.sm_header = header.get();
+    header->orch_error_code.store(SIMPLER_ERROR_SCOPE_DEADLOCK);
+    executor->snapshot_run_terminal(previous.get());
+    executor->reset_entry_state();
+    RuntimeContext *active = previous.get();
+    const int reset_rc = runtime_reset_instance(nullptr, 0, header.get(), active);
+    ASSERT_EQ(reset_rc, -300205);
+    ASSERT_EQ(active, nullptr);
+    executor->terminal_.record_participant(reset_rc, 0);
+    executor->snapshot_run_terminal(active);
+    NativeInvocationCompletion completion;
+    ASSERT_TRUE(completion.begin(1));
+    native_completion = &completion;
+    auto reset = RAIIScopeGuard([] {
+        native_completion = nullptr;
+    });
+    ASSERT_TRUE(executor->terminal_publisher_.handoff());
+    EXPECT_EQ(
+        completion.finish(
+            0, reset_rc,
+            [](RunTerminalSelection selection, const void *, size_t bytes) {
+                EXPECT_EQ(selection.source, DeviceRunCodeSource::ThreadRc);
+                EXPECT_EQ(bytes, 0u);
+                return NativeTerminalPublication::Published;
+            }
+        ),
+        -300205
+    );
+}
+
+TEST(EntryCacheDeinit, PublicAndInternalOrchestrationErrorsRetainTheirDiagnostics) {
+    auto context = std::make_unique<RuntimeContext>();
+    for (const int code : {5, 9, 100801, 101001}) {
+        SharedMemoryHeader header{};
+        context->orchestrator.sm_header = &header;
+        rt_report_fatal(context.get(), code, __func__, nullptr);
+        EXPECT_EQ(header.orch_error_code.load(), code);
+        EXPECT_FALSE(header.is_application_error(code));
+    }
+    SharedMemoryHeader header{};
+    context->orchestrator.sm_header = &header;
+    context->orchestrator.report_fatal(SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT, __func__, nullptr);
+    EXPECT_EQ(header.orch_error_code.load(), SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT);
+    EXPECT_FALSE(header.is_application_error(SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT));
+}
+
+TEST(EntryCacheDeinit, TensorDeadlineFollowsFirstSourceBeforeTerminalPublication) {
+    for (const int code : {8, 100901}) {
+        for (const bool application_first : {false, true}) {
+            SCOPED_TRACE(code);
+            SCOPED_TRACE(application_first);
+            auto context = std::make_unique<RuntimeContext>();
+            SharedMemoryHeader header{};
+            context->orchestrator.sm_header = &header;
+            if (application_first) rt_report_fatal(context.get(), code, __func__, "application");
+            context->orchestrator.report_fatal(code, __func__, "tensor wait");
+            if (!application_first) rt_report_fatal(context.get(), code, __func__, "application");
+            EXPECT_EQ(header.orch_error_code.load(), code);
+            EXPECT_EQ(header.has_tensor_wait_timeout(), !application_first);
+        }
+    }
+}
+
+TEST(EntryCacheDeinit, TerminalDrainsRuntimeErrorsButPreservesExplicitApplicationCodes) {
+    using Cancelled = TmrCancelledRunResult<SHARED_MEMORY_ERROR_TAIL_BYTES>;
+    struct Case {
+        int code;
+        bool application_first;
+        int scheduler;
+        bool drain;
+        bool complete;
+    };
+    const Case cases[] = {
+        {101, false, 0, true, false},
+        {102, false, 0, true, false},
+        {105, false, 0, true, true},
+        {106, false, 0, true, true},
+        {107, false, 0, true, true},
+        {108, false, 0, true, true},
+        {200501, false, 0, true, false},
+        {200502, false, 0, true, false},
+        {101, true, 0, false, false},
+        {200501, true, 0, false, false},
+        {200502, true, 0, false, false},
+        {200302, true, 0, false, false},
+        {400101, true, 0, false, false},
+        {200501, true, SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE, true, true},
+        {200501, true, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, true, false},
+    };
+    for (const auto &test : cases) {
+        SCOPED_TRACE(test.code);
+        SCOPED_TRACE(test.application_first);
+        SCOPED_TRACE(test.scheduler);
+        auto executor = std::make_unique<AicpuExecutor>();
+
+        auto context = std::make_unique<RuntimeContext>();
+        auto header = std::make_unique<SharedMemoryHeader>();
+        context->orchestrator.sm_header = header.get();
+        context->scheduler.sm_header = header.get();
+        // The very same value can be published by a runtime completion and
+        // reported explicitly. A losing report must not change the source.
+        if (!test.application_first) header->orch_error_code.store(test.code);
+        rt_report_fatal(context.get(), test.code, __func__, "business check");
+        ASSERT_EQ(header->is_application_error(test.code), test.application_first);
+        header->sched_error_code.store(test.scheduler);
+        auto &slab = SchedulerContextTestPeer::prepare(executor->sched_ctx_, *context, TaskId::make(0, 19));
+        uint32_t counter = 1;
+        slab.entries[0] = {
+            reinterpret_cast<uint64_t>(&counter), 0, 1, COMPLETION_ENGINE_SDMA, COMPLETION_TYPE_COUNTER, 0
+        };
+        slab.count = 1;
+        executor->snapshot_run_terminal(context.get());
+        NativeInvocationCompletion completion;
+        ASSERT_TRUE(completion.begin(1));
+        native_completion = &completion;
+        auto reset = RAIIScopeGuard([] {
+            native_completion = nullptr;
+        });
+        ASSERT_TRUE(executor->terminal_publisher_.handoff());
+        EXPECT_EQ(
+            completion.finish(
+                0, 0,
+                [&](RunTerminalSelection selection, const void *payload, size_t bytes) {
+                    EXPECT_EQ(selection.code, -test.code);
+                    EXPECT_EQ(bytes, test.drain ? sizeof(Cancelled) : SHARED_MEMORY_ERROR_TAIL_BYTES);
+                    if (bytes == SHARED_MEMORY_ERROR_TAIL_BYTES) {
+                        SharedMemoryHeader host{};
+                        memcpy(reinterpret_cast<uint8_t *>(&host) + SHARED_MEMORY_ERROR_TAIL_OFFSET, payload, bytes);
+                        EXPECT_TRUE(host.is_application_error(host.orch_error_code.load()));
+                    } else if (bytes == sizeof(Cancelled)) {
+                        Cancelled result;
+                        memcpy(&result, payload, sizeof(result));
+                        EXPECT_EQ(result.retirement.drained_conditions, 1u);
+                        EXPECT_EQ(result.retirement.complete, test.complete ? 1u : 0u);
+                        EXPECT_EQ(
+                            result.retirement.async_error, test.complete ? 0 : SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED
+                        );
+                    }
+                    return NativeTerminalPublication::Published;
+                }
+            ),
+            -test.code
+        );
+    }
+}
+
 TEST(EntryCacheDeinit, DetailedKernelFailureDrainsItsPendingRecord) {
     auto executor = std::make_unique<AicpuExecutor>();
     auto runtime = std::make_unique<RuntimeContext>();
@@ -549,7 +703,7 @@ TEST(EntryCacheDeinit, DetailedKernelFailureDrainsItsPendingRecord) {
 }
 
 TEST(EntryCacheDeinit, AsyncFailureRetainsPendingAndInvalidRecords) {
-    for (const int code : {101, 102}) {
+    for (const int code : {SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW}) {
         auto executor = std::make_unique<AicpuExecutor>();
         auto runtime = std::make_unique<RuntimeContext>();
         auto &slab = SchedulerContextTestPeer::prepare(executor->sched_ctx_, *runtime, TaskId::make(0, 19));
@@ -624,7 +778,7 @@ TEST(EntryCacheDeinit, RdmaCancellationReclaimsOnlySuccessfulCqes) {
 }
 
 TEST(EntryCacheDeinit, WaitListTrackingFailureCannotCertifyCompleteRetirement) {
-    for (const int code : {101, 102}) {
+    for (const int code : {SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW}) {
         auto executor = std::make_unique<AicpuExecutor>();
         auto runtime = std::make_unique<RuntimeContext>();
         auto header = std::make_unique<SharedMemoryHeader>();
@@ -666,10 +820,10 @@ TEST(EntryCacheDeinit, PeerCounterMustArriveBeforeFailedRunFinishes) {
     for (const bool in_wait_list : {false, true}) {
         SCOPED_TRACE(in_wait_list);
         auto executor = std::make_unique<AicpuExecutor>();
-        auto runtime = std::make_unique<Runtime>();
+
         auto context = std::make_unique<RuntimeContext>();
         auto header = std::make_unique<SharedMemoryHeader>();
-        runtime->set_gm_sm_ptr(header.get());
+        context->orchestrator.sm_header = header.get();
         context->scheduler.sm_header = header.get();
         header->sched_error_code.store(SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
         const auto task = TaskId::make(0, 23);
@@ -698,7 +852,7 @@ TEST(EntryCacheDeinit, PeerCounterMustArriveBeforeFailedRunFinishes) {
         auto snapshot = std::async(std::launch::async, [&] {
             pending_poll = &polled;
             release_pending = release_future;
-            executor->snapshot_run_terminal(runtime.get());
+            executor->snapshot_run_terminal(context.get());
             pending_poll = nullptr;
         });
         EXPECT_EQ(polled_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);

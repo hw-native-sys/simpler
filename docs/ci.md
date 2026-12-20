@@ -454,9 +454,10 @@ also run in Daily on A2/A3 onboard.
 For A2/A3 native Kernel tests, Per-PR keeps every existing functional capture,
 replay and recovery scenario, including retained-heap refusal. Capture PMU,
 swimlane and args-dump combinations run in Daily.
-Validation keeps successful execution and error 105 on AIC and AIV,
-caller-stream success and error 106 in eager and capture modes, and error 106 for each complex
-dispatch mode. Other error-code combinations run in Daily. Runtime-fatal coverage
+Per-PR validation covers success and `KERNEL_INVALID_OUTPUT` (`200301`) on AIC
+and AIV. It checks `KERNEL_INDEX_OUT_OF_RANGE` (`200302`) on the AIC caller
+stream in eager and capture modes and in the deferred and SDMA dispatch cases.
+Other error-code combinations run in Daily. Runtime-fatal coverage
 keeps explicit-fatal and tensor-wait-timeout cases in Per-PR.
 The failed-run diagnostic-export check runs in Daily on A2/A3 onboard.
 

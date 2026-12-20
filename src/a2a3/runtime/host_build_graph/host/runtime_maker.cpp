@@ -90,16 +90,9 @@
 #include "utils/program_tensor_args.h"
 #include "prepare_callable_common.h"
 
-// This file returns both kinds of negative status — a latched device code
-// negated, and PTO_RUNTIME_ERR_* for a host-side failure — so a caller can
-// attribute one to a mechanism only while the two bands stay disjoint. The
-// second conjunct is the structural half and holds for any latched code; the
-// first is a spot check on the highest one this runtime defines, so a new
-// four-digit latched code needs the ceiling raised here as well.
 static_assert(
-    SIMPLER_ERROR_READY_QUEUE_OVERFLOW <= PTO_RUNTIME_LATCHED_CODE_MAX &&
-        PTO_RUNTIME_ERR_BASE < -PTO_RUNTIME_LATCHED_CODE_MAX,
-    "host-side C API codes must stay below the negation of every latched device code"
+    SIMPLER_ERROR_SCHEDULER_TIMEOUT == 200201 && SIMPLER_NATIVE_RUN_CANCELLED > -100000,
+    "A2/A3 requires the classified runtime catalogue and a separate Host status range"
 );
 
 extern "C" const PipelineContract *get_pipeline_contract(void) {
@@ -926,7 +919,7 @@ int32_t run_host_orchestration(
         // noticed.
         const int32_t orch_error = orchestrator.fatal_code.load(std::memory_order_acquire);
         const int32_t status = runtime_status_from_error_code(orch_error);
-        LOG_RUNTIME_FAILURE(orch_error, SIMPLER_ERROR_NONE, status);
+        LOG_RUNTIME_FAILURE_WITH_SOURCE(orch_error, SIMPLER_ERROR_NONE, status, orchestrator.application_fatal);
         LOG_ERROR(
             "host-orch: refusing to upload an incomplete graph after %" PRIu64 " heap bytes",
             orchestrator.task_allocator.heap_used_bytes()

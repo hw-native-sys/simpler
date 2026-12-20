@@ -30,9 +30,13 @@ set(_entry_cache_sources
     ${SIMPLER_SRC}/common/platform/sim/aicpu/platform_aicpu_affinity.cpp)
 a2a3_tmr_case(test_entry_cache_deinit.cpp NO_OBJS
     SOURCES ${_entry_cache_sources}
-        ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/runtime/shared/runtime.cpp
+        ${A2A3_RUNTIME_DIR}/shared/runtime.cpp
+        ${A2A3_RUNTIME_DIR}/shared/runtime_init.cpp
+        ${A2A3_RUNTIME_DIR}/shared/shared_memory.cpp
+        ${A2A3_RUNTIME_DIR}/shared/tensormap.cpp
+        ${A2A3_RUNTIME_DIR}/orchestrator.cpp
+        ${A2A3_RUNTIME_DIR}/scheduler/scheduler_cold_path.cpp
         ${SIMPLER_SRC}/common/tensormap_and_ringbuffer/aicpu/scheduler_failure.cpp
-        ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/runtime/scheduler/scheduler_cold_path.cpp
     INCLUDES ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer
     DEFINES SIMPLER_DFX=0
     COMPILE_OPTIONS -ffunction-sections -fdata-sections

@@ -41,7 +41,10 @@
 // Reports a non-zero runtime_status: the codes, then their meaning and triage hint. A code
 // this build does not know about is left un-annotated rather than mislabeled -- a bare number
 // beats a neighbouring code's text.
-#define LOG_RUNTIME_FAILURE(orch_error_code, sched_error_code, runtime_status)                                         \
+#define LOG_RUNTIME_FAILURE(orch_error_code, sched_error_code, runtime_status) \
+    LOG_RUNTIME_FAILURE_WITH_SOURCE(orch_error_code, sched_error_code, runtime_status, 0)
+
+#define LOG_RUNTIME_FAILURE_WITH_SOURCE(orch_error_code, sched_error_code, runtime_status, application)                \
     do {                                                                                                               \
         const int32_t rtf_orch_ = (orch_error_code);                                                                   \
         const int32_t rtf_sched_ = (sched_error_code);                                                                 \
@@ -49,6 +52,10 @@
             "simpler runtime failed: orch_error_code=%d sched_error_code=%d runtime_status=%d", rtf_orch_, rtf_sched_, \
             (runtime_status)                                                                                           \
         );                                                                                                             \
+        if (application) {                                                                                             \
+            LOG_ERROR("error detail: orch_error_code=%d source=application", rtf_orch_);                               \
+            break;                                                                                                     \
+        }                                                                                                              \
         const int32_t rtf_code_ = latched_error_code(rtf_orch_, rtf_sched_);                                           \
         if (rtf_code_ != SIMPLER_ERROR_NONE && error_desc(rtf_code_)[0] != '\0') {                                     \
             LOG_ERROR(                                                                                                 \

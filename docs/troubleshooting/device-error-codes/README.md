@@ -9,7 +9,7 @@ the reported code or watchdog signature, then use the matching guide below.
 | Document | What it covers |
 | -------- | -------------- |
 | [Capacity Codes](capacity.md) | Diagnosing codes 1, 2, 3, 4, 11, and 12 across HBG fixed capacity and TRB reclaim |
-| [Stalls](stall.md) | Diagnosing scheduler timeout code 100 and tensor-wait code 8 by ordering watchdogs and locating the stuck task |
+| [Stalls](stall.md) | Diagnosing scheduler timeout 200201 (short 100) and tensor wait timeout 100901 (short 8) by ordering watchdogs and locating the stuck task |
 
 ## Core faults and defensive codes
 

@@ -226,7 +226,7 @@ private:
     std::atomic<bool> orchestrator_done_{false};
     std::atomic<bool> completed_{false};
     std::atomic<bool> fatal_shutdown_started_{false};
-    // A timeout publisher reserves the shutdown path before publishing code 100.
+    // A timeout publisher reserves the shutdown path before publishing SIMPLER_ERROR_SCHEDULER_TIMEOUT.
     // Only a scheduler can finish that path, after capturing its running outputs.
     enum class ShutdownPath : uint8_t { Open, PublishingTimeout, SchedulerTimeout, Retiring };
     std::atomic<ShutdownPath> shutdown_path_{ShutdownPath::Open};

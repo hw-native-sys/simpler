@@ -42,11 +42,11 @@ def test_bind_overflow_precedes_launch(st_platform, st_device_ids, capfd, drain_
         # 1025 replays at 128 ready tasks each cross the 131072 limit.
         args = TaskArgs()
         args.add_scalar(1025)
-        with pytest.raises(RuntimeError, match=r"failed with code -104\b"):
+        with pytest.raises(RuntimeError, match=r"failed with code -100201\b"):
             worker.run(handle, args)
         log = drain_host_log(capfd)
-        assert "orch_error_code=0 sched_error_code=104 runtime_status=-104" in log
-        assert "sched_error_code=104 READY_QUEUE_OVERFLOW" in log
+        assert "orch_error_code=0 sched_error_code=100201 runtime_status=-100201" in log
+        assert "sched_error_code=100201 READY_QUEUE_BUDGET" in log
         spans = {span.name for span in parse_spans(log.splitlines())}
         post_bind_spans = {"chip.run.publish_image", "chip.run.runner_run"}
         assert "chip.run.bind" in spans

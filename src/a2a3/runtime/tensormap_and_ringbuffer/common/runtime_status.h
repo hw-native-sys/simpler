@@ -18,15 +18,16 @@
 #pragma once
 
 #include "../../../../common/runtime_status/error_codes.h"
+#include "../../../../common/runtime_status/short_error_values.h"
 
 // These failures can leave a valid registered prefix and an untracked request.
 // Draining that prefix does not prove complete retirement of the failed run.
 static inline bool is_async_tracking_error(int32_t code) {
-    return code == SIMPLER_ERROR_ASYNC_COMPLETION_INVALID || code == SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW;
+    return code == SIMPLER_SHORT_ASYNC_COMPLETION_INVALID || code == SIMPLER_SHORT_ASYNC_WAIT_OVERFLOW ||
+           code == SIMPLER_ERROR_ASYNC_COMPLETION_INVALID || code == SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW;
 }
 
-// Sub-classification of a SIMPLER_ERROR_SCHEDULER_TIMEOUT (code 100). The top-level
-// sched_error_code stays 100 for backward compatibility; this detail value tells
+// This sub-classification of SIMPLER_ERROR_SCHEDULER_TIMEOUT tells
 // the host which device error TYPE the AICPU no-progress watchdog observed, so a
 // per-incident device-log dive becomes a glance at the host failure line.
 #define SIMPLER_STALL_DETAIL_NONE 0             // not a timeout / no sub-class recorded

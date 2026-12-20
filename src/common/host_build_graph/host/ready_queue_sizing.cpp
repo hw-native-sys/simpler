@@ -73,5 +73,5 @@ int32_t derive_ready_queue_capacities(const ReadyQueuePopulations &populations, 
         READY_QUEUE_CAPACITY_LIMIT, populations.ready[0], populations.ready[1], populations.ready[2],
         populations.ready_sync[0], populations.ready_sync[1], populations.ready_sync[2], populations.dummy
     );
-    return report_scheduler_error(SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
+    return report_scheduler_error(SIMPLER_ERROR_READY_QUEUE_BUDGET);
 }

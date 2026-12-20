@@ -507,6 +507,26 @@ TEST_F(TrbRuntimeTempBufferTest, SuccessfulValidateCopiesOnlyOutputTensor) {
     }));
 }
 
+#ifdef SIMPLER_ERROR_TMR_INSTANCE_RESET_FAILED
+TEST_F(TrbRuntimeTempBufferTest, ResetFailureReportsThreadStatusWithoutHeaderOrOutput) {
+    fake_.reset();
+    Runtime runtime = make_runtime();
+    std::vector<uint8_t> output(64, 0x7b);
+    ChipStorageTaskArgs args;
+    args.add_tensor(make_tensor(output));
+    ArgDirection signature[1] = {ArgDirection::OUT};
+    ASSERT_EQ(bind_runtime(runtime, api_, args, signature, 1), 0);
+    api_.set_observed_run_status(-SIMPLER_ERROR_TMR_INSTANCE_RESET_FAILED);
+    testing::internal::CaptureStderr();
+    const int rc = finish_run(runtime, 507018);
+    const std::string diagnostic = testing::internal::GetCapturedStderr();
+    EXPECT_EQ(rc, 0);
+    EXPECT_NE(diagnostic.find("runtime_status=-300205 TMR_INSTANCE_RESET_FAILED"), std::string::npos);
+    EXPECT_EQ(diagnostic.find("orch_error_code="), std::string::npos);
+    EXPECT_EQ(fake_.copy_from_count, 0);
+}
+#endif
+
 TEST_F(TrbRuntimeTempBufferTest, FailedExecutionReadsThisRunsPublishedSnapshot) {
     fake_.reset();
     Runtime runtime = make_runtime();
@@ -532,7 +552,13 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionReadsThisRunsPublishedSnapshot) 
     const std::string diagnostic = testing::internal::GetCapturedStderr();
     // This helper reports copy/release status; CAPI preserves the SDK error.
     EXPECT_EQ(rc, 0);
-    EXPECT_NE(diagnostic.find("orch_error_code=9 sched_error_code=0 runtime_status=-9"), std::string::npos);
+    EXPECT_NE(
+        diagnostic.find(
+            "orch_error_code=" + std::to_string(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL) +
+            " sched_error_code=0 runtime_status=" + std::to_string(-SIMPLER_ERROR_EXPLICIT_ORCH_FATAL)
+        ),
+        std::string::npos
+    );
     EXPECT_EQ(
         diagnostic.find("orch_error_code=" + std::to_string(SIMPLER_ERROR_SCOPE_DEADLOCK) + " "), std::string::npos
     );

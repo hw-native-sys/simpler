@@ -30,6 +30,7 @@
 #include "common/dep_gen.h"
 #include "common/unified_log.h"
 #include "dep_compute.h"
+#include "runtime_core.h"
 #include "runtime_types.h"
 #include "shared_memory.h"
 #include "tensormap_and_ringbuffer/task_id.h"
@@ -169,24 +170,35 @@ static uint32_t g_orch_submit_idx = 0;
 #define CYCLE_COUNT_ORCH_SUBMIT_RECORD(tid)
 #endif
 
-static int32_t orch_mark_fatal(OrchestratorState *orch, int32_t error_code) {
+static int32_t orch_mark_fatal(OrchestratorState *orch, int32_t error_code, bool application = false) {
     always_assert(orch != nullptr);
     orch->fatal = true;
     if (error_code == SIMPLER_ERROR_NONE || orch->sm_header == nullptr) {
         return SIMPLER_ERROR_NONE;
     }
 
+    auto &header = *orch->sm_header;
     int32_t expected = SIMPLER_ERROR_NONE;
-    std::atomic<int32_t> &orch_error_code = orch->sm_header->orch_error_code;
-    if (orch_error_code.compare_exchange_strong(expected, error_code, std::memory_order_acq_rel)) {
+    if (application) {
+        // The sole orchestrator publishes the source before the fatal code so
+        // an idle scheduler can distinguish a tensor deadline immediately.
+        const int32_t prior = header.orch_error_code.load(std::memory_order_acquire);
+        if (prior != SIMPLER_ERROR_NONE) return prior;
+        header.application_error_code.store(error_code, std::memory_order_relaxed);
+    }
+    if (header.orch_error_code.compare_exchange_strong(expected, error_code, std::memory_order_acq_rel)) {
         return error_code;
     }
+    // A scheduler can win with the same numeric code. Withdraw the provisional
+    // source before the completion gate decides which channels need draining.
+    if (application) header.application_error_code.store(SIMPLER_ERROR_NONE, std::memory_order_relaxed);
     return expected;
 }
 
-static void
-orch_report_fatal_v(OrchestratorState *orch, int32_t error_code, const char *func, const char *fmt, va_list args) {
-    int32_t latched_code = orch_mark_fatal(orch, error_code);
+static void orch_report_fatal_v(
+    OrchestratorState *orch, int32_t error_code, const char *func, const char *fmt, va_list args, bool application
+) {
+    int32_t latched_code = orch_mark_fatal(orch, error_code, application);
 
 #if SIMPLER_DFX
     // Flush the current scope's peaks BEFORE the FATAL log line, so the
@@ -218,7 +230,14 @@ void OrchestratorState::report_fatal(int32_t error_code, const char *func, const
     auto *orch = this;
     va_list args;
     va_start(args, fmt);
-    orch_report_fatal_v(orch, error_code, func, fmt, args);
+    orch_report_fatal_v(orch, error_code, func, fmt, args, false);
+    va_end(args);
+}
+
+void rt_report_fatal(RuntimeContext *rt, int32_t error_code, const char *func, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    orch_report_fatal_v(&rt->orchestrator, error_code, func, fmt, args, is_application_fatal_code(error_code));
     va_end(args);
 }
 
