@@ -42,6 +42,7 @@ from .main import (
     ELEMENTS,
     NBYTES,
     REMOTE_ORCH_TARGET,
+    _array,
     _build_chip_callable,
     _check_cleanup_reports,
     _digest_from_args,
@@ -360,12 +361,7 @@ def _cross_l3_domain_controller(context):
     print("GLOBAL_DOMAIN_REVIEW_PASS coexistence=both_orders tload=golden rollback=unmap_before_release", flush=True)
 
 
-@pytest.mark.platforms(["a2a3sim"])
-@pytest.mark.runtime("tensormap_and_ringbuffer")
-@pytest.mark.device_count(2)
-@pytest.mark.direct_mpi
-def test_direct_mpi_cross_l3_global_domain(st_device_ids, tmp_path, require_mpi):
-    launcher = require_mpi(native=True)
+def _sim_topology(st_platform, st_device_ids, tmp_path):
     topology = {
         "controller_host": "127.0.0.1",
         "startup_timeout_s": 50,
@@ -375,7 +371,7 @@ def test_direct_mpi_cross_l3_global_domain(st_device_ids, tmp_path, require_mpi)
                 "rank": worker + 1,
                 "worker_id": worker,
                 "host": "127.0.0.1",
-                "platform": "a2a3sim",
+                "platform": st_platform,
                 "comm_profile": "sim",
                 "device_ids": [device],
             }
@@ -384,7 +380,92 @@ def test_direct_mpi_cross_l3_global_domain(st_device_ids, tmp_path, require_mpi)
     }
     topology_path = tmp_path / "topology.json"
     topology_path.write_text(json.dumps(topology), encoding="utf-8")
+    return topology_path
+
+
+@pytest.mark.platforms(["a2a3sim"])
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(2)
+@pytest.mark.direct_mpi
+def test_direct_mpi_cross_l3_global_domain(st_platform, st_device_ids, tmp_path, require_mpi):
+    launcher = require_mpi(native=True)
+    topology_path = _sim_topology(st_platform, st_device_ids, tmp_path)
     _run_cross_l3_topology(topology_path, sys.executable, mpirun_path=launcher)
+
+
+def _check_retired_chip(_orch, args, _cfg):
+    with pytest.raises(KeyError, match="is not installed"):
+        get_inner_handle(_digest_from_args(args).hex())
+
+
+def _exercise_chip_registration(worker, platform):
+    kernel = _build_chip_callable(platform, RUNTIME)
+    first = worker.register(kernel)
+    chip = worker.register(kernel)
+    vector_add = worker.register(RemoteCallable(REMOTE_ORCH_TARGET), workers=[0, 1])
+    probe = worker.register(RemoteCallable(f"{_SCENE_MODULE}:_check_retired_chip"), workers=[0, 1])
+    worker.init()
+    worker.unregister(first)
+    buffers = [worker.create_buffer(NBYTES) for _ in range(3)]
+
+    def check_registration(handle, lhs):
+        for node in (0, 1):
+            args = TaskArgs()
+            for index, value in enumerate((lhs + node, 3, -1)):
+                with buffers[index].host_view() as view:
+                    view[:] = bytes(_array(value))
+                direction = TensorArgType.OUTPUT if index == 2 else TensorArgType.INPUT
+                args.add_tensor(buffers[index].tensor((ELEMENTS,), DataType.FLOAT32), direction)
+            _add_digest_scalars(args, bytes(handle.digest))
+            args.add_scalar(0)
+            worker.run(lambda orch, task, cfg: orch.submit_next_level(vector_add, task, cfg, worker=node), args=args)
+            with buffers[2].host_view() as view:
+                assert bytes(view) == bytes(_array(lhs + node + 3))
+
+        worker.unregister(handle)
+
+        def check_children(orch, args, cfg):
+            for node in (0, 1):
+                orch.submit_next_level(probe, args, cfg, worker=node)
+
+        args = TaskArgs()
+        _add_digest_scalars(args, bytes(handle.digest))
+        worker.run(check_children, args=args)
+
+    check_registration(chip, 1)
+    replacement = worker.register(kernel)
+    assert replacement.digest == chip.digest
+    with pytest.raises(KeyError, match="is not live"):
+        worker.unregister(chip)
+    check_registration(replacement, 11)
+    for buffer in buffers:
+        worker.release_buffer(buffer)
+
+
+def _chip_registration_controller(context):
+    _exercise_chip_registration(context.create_worker(), context.topology.children_of(0)[0].platform)
+
+
+@pytest.mark.platforms(["a2a3sim"])
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(2)
+@pytest.mark.direct_mpi
+@pytest.mark.parametrize("entry", ["supervisor", "deployment"])
+def test_direct_mpi_chip_registration(st_platform, st_device_ids, tmp_path, require_mpi, capfd, entry):
+    launcher = require_mpi(native=True, default_mpich=entry == "deployment")
+    if entry == "supervisor":
+        path = _sim_topology(st_platform, st_device_ids, tmp_path)
+        reports = {}
+        controller = f"{_SCENE_MODULE}:_chip_registration_controller"
+        assert run_supervisor(str(path), controller, mpirun_path=launcher, cleanup_reports=reports) == 0
+        topology = json.loads(path.read_text(encoding="utf-8"))
+        _check_cleanup_reports(MpiDirectTopology.from_dict(expand_l4_mpi_topology(topology)[0]), reports)
+    else:
+        children = [{"device_ids": [device]} for device in st_device_ids]
+        with Worker(level=4, platform=st_platform, deployment={"children": children}) as worker:
+            launch = worker._owned_mpi_launch
+            _exercise_chip_registration(worker, st_platform)
+        _check_clean_shutdown(launch, capfd)
 
 
 @pytest.mark.platforms(["a2a3sim"])

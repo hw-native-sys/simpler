@@ -3116,6 +3116,103 @@ def test_remote_register_commit_exception_aborts_prepared_and_marks_uncertain():
     assert digest in worker._uncertain_hashids
 
 
+def _attached_mpi_l4():
+    worker = Worker(level=4, num_sub_workers=0)
+    topology = worker_mod.build_l4_mpi_topology(
+        {"children": [{"device_ids": [0]}, {"num_sub_workers": 1}, {"device_ids": [1]}]}, platform="a2a3sim"
+    )
+    worker._configure_mpi_direct(
+        worker_mod.MpiDirectTopology.from_dict(topology), 1, worker_mod._MpiDirectTransportHub(MAX_FRAME_BYTES)
+    )
+    return worker
+
+
+@pytest.mark.parametrize("failure", ["unregister", "rollback", "interrupt"])
+def test_attached_l4_isolates_unconfirmed_chip_cleanup(failure):
+    worker = _attached_mpi_l4()
+    native = MagicMock()
+    native.broadcast_register_all.side_effect = AssertionError("unexpected mailbox registration")
+    native.broadcast_unregister_all.side_effect = AssertionError("unexpected mailbox unregistration")
+    native.remote_prepare_register.return_value = _FakeRemoteControlResult(0)
+    native.remote_commit_register.return_value = _FakeRemoteControlResult(0)
+
+    def release(worker_id, _registry, _kind, digest):
+        if worker_id == 0 and failure == "interrupt":
+            raise KeyboardInterrupt
+        return _FakeRemoteControlResult(worker_id, ok=worker_id != 0, error_message="cleanup failed")
+
+    native.remote_unregister.side_effect = release
+    task = worker.register(RemoteCallable(_REMOTE_NOOP_ORCH_TARGET), workers=[0, 2])
+    worker._worker = native
+    worker._lifecycle = worker_mod._Lifecycle.READY
+    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+    digest = worker_mod._build_callable_registration(worker, chip).digest
+    if failure == "rollback":
+        native.remote_commit_register.side_effect = [_FakeRemoteControlResult(0), RuntimeError("lost reply")]
+        with pytest.raises(RuntimeError, match="lost reply"):
+            worker.register(chip)
+    else:
+        handle = worker.register(chip)
+        if failure == "interrupt":
+            with pytest.raises(KeyboardInterrupt):
+                worker.unregister(handle)
+        else:
+            worker.unregister(handle)
+        with pytest.raises(KeyError, match="is not live"):
+            worker._resolve_handle(handle)
+
+    # The second COMMIT may have taken effect even if its reply was lost.
+    assert [call.args for call in native.remote_unregister.call_args_list] == [
+        (worker_id, "INNER_L3_WORKER", "CHIP_CALLABLE", digest) for worker_id in (0, 2)
+    ]
+    assert digest not in worker._identity_registry
+    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
+        worker.register(chip)
+    assert native.remote_prepare_register.call_count == 2
+
+    # The dispatcher may look up any chip digest inside the L3.
+    scheduler = MagicMock()
+    orch = Orchestrator(scheduler, worker=worker)
+    with pytest.raises(RuntimeError, match="worker 0"):
+        orch.submit_next_level(task, TaskArgs(), worker=0)
+    with pytest.raises(RuntimeError, match="worker 0"):
+        orch.submit_next_level_group(task, [TaskArgs(), TaskArgs()], workers=[2, 0])
+    scheduler.submit_next_level_group.assert_not_called()
+    orch.submit_next_level(task, TaskArgs(), worker=2)
+    scheduler.submit_next_level.assert_called_once()
+
+
+@pytest.mark.parametrize("startup", [True, False])
+def test_attached_l4_aborts_prepare_without_releasing_installed_chips(startup):
+    worker = _attached_mpi_l4()
+    native = MagicMock()
+
+    def prepare(worker_id, _registry, _kind, _payload, digest):
+        if not startup:
+            assert worker._callable_transaction_lock(digest).locked()
+        if worker_id == 2:
+            raise RuntimeError("prepare failed")
+        return _FakeRemoteControlResult(worker_id)
+
+    native.remote_prepare_register.side_effect = prepare
+    native.remote_abort_register.return_value = _FakeRemoteControlResult(0)
+    worker._worker = native
+    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+    if startup:
+        worker.register(chip)
+    else:
+        worker._lifecycle = worker_mod._Lifecycle.READY
+    with pytest.raises(RuntimeError, match="prepare failed"):
+        if startup:
+            worker._publish_initial_mpi_direct_callables()
+        else:
+            worker.register(chip)
+    native.remote_commit_register.assert_not_called()
+    native.remote_unregister.assert_not_called()
+    assert [call.args[0] for call in native.remote_abort_register.call_args_list] == [0, 2]
+    assert not worker._uncertain_hashids
+
+
 def test_declared_l4_releases_chip_registry_on_last_handle():
     worker = Worker(
         level=4,

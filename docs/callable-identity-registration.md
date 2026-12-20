@@ -433,10 +433,24 @@ control replies.
 Registering the same hashid with a different descriptor or payload is always a
 mismatch error.
 
-Repeated public registrations of the same descriptor increment the target-local
-`ref_count` for that `hashid`. Unregistering one handle decrements the
-refcount; the target removes local resolution and frees executable state only
-when the refcount reaches zero.
+Repeated public registrations of the same descriptor increment the owning
+Worker's `ref_count` for that `hashid`. Unregistering one handle drops one
+reference. The target removes local resolution and frees executable state only
+when its last reference is gone.
+
+In a Direct MPI tree, `context.create_worker()` and
+`Worker(level=4, deployment=...)` use the same chip registration rules.
+
+- L4 owns one `INNER_L3_WORKER` registration per digest on each L3 that
+  manages devices. It shares that registration across its application handles
+  and releases it when the last handle is unregistered. CPU-only L3s receive
+  no chip registration.
+- L3 passes each chip registration and release to its direct MPI L2 children
+  through `REMOTE_CHIP_WORKER`. An independent registration installed at
+  startup keeps its own reference.
+- After all uses have drained and the final release is confirmed, a new
+  registration of the same kernel returns a fresh handle. The old handle
+  remains invalid even though the digest matches.
 
 Current local slot reuse rule:
 
@@ -492,6 +506,12 @@ implementation treats `_uncertain_hashids` as an intentional unrecoverable
 terminal state for the Worker lifetime: a marked digest is blocked until the
 Worker restarts. Recovery by successful retry, timeout expiry, or fail-loud
 Worker teardown is deferred to a later design.
+
+An L3 must report an unconfirmed L2 release to its parent. If rollback or
+final release on an L3 cannot be confirmed, L4 blocks re-registration of
+that chip digest for the session. It also stops single and group submissions
+to the affected L3 because any remote orchestration function could look up
+the old digest. Existing handles can still dispatch to healthy L3s.
 
 ### Dispatch Contract
 

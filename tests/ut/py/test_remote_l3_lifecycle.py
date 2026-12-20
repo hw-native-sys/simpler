@@ -36,8 +36,8 @@ from simpler.buffer import (
     wrap_vmm_window,
 )
 from simpler.callable_identity import build_python_serialized_descriptor, compute_callable_hashid, hashid_to_digest
-from simpler.task_interface import CallConfig, DataType, TaskArgs
-from simpler.worker import RunHandle, Worker, _pack_py_callable_payload, _RunResources, _SharedExclusiveLock
+from simpler.task_interface import CallConfig, ChipCallable, DataType, TaskArgs
+from simpler.worker import RunHandle, Worker, _Lifecycle, _pack_py_callable_payload, _RunResources, _SharedExclusiveLock
 
 
 def _manifest(**extra):
@@ -101,6 +101,46 @@ def test_nested_python_register_rollback_preserves_previous_registration(monkeyp
         worker.unregister.assert_called_once_with(duplicate)
     else:
         worker.unregister.assert_not_called()
+
+
+@pytest.mark.parametrize("transport", ["mpi", "mailbox"])
+def test_inner_chip_unregister_reports_l2_cleanup_failure(monkeypatch, transport):
+    worker = Worker(level=3, platform="a2a3sim", device_ids=[0], l2_transport=transport)
+    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+    handle = worker.register(chip)
+    native = Mock()
+    native.remote_unregister.return_value = SimpleNamespace(ok=False, error_message="L2 unregister failed")
+    native.broadcast_unregister_all.return_value = ["L2 unregister failed"]
+    worker._worker = native
+    worker._lifecycle = _Lifecycle.READY
+    kind = wire.CallableKind.CHIP_CALLABLE
+    command = wire.encode_digest_callable_command(wire.RemoteRegistryTarget.INNER_L3_WORKER, kind, handle.digest)
+    payload = struct.pack("<III", wire.ControlName.UNREGISTER_CALLABLE, 1, len(command)) + command
+
+    replies = Mock()
+
+    def requests():
+        assert remote_l3_session.get_inner_handle(handle.hashid) is handle
+        yield wire.Frame(wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, 1), payload)
+        if transport == "mpi":
+            native.remote_unregister.assert_called_once_with(0, "REMOTE_CHIP_WORKER", "CHIP_CALLABLE", handle.digest)
+        else:
+            native.broadcast_unregister_all.assert_called_once_with(handle.digest)
+        replies.assert_called_once()
+        assert "REGISTER_CLEANUP_UNCERTAIN" in replies.call_args.args[-1]
+        assert replies.call_args.args[-2] != 0
+        # SHUTDOWN clears the entire session registry.
+        with pytest.raises(KeyError, match="is not installed"):
+            remote_l3_session.get_inner_handle(handle.hashid)
+        with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
+            worker._register_child_chip(chip, digest=handle.digest, publish_handle=True)
+        yield wire.Frame(wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 0), b"")
+
+    monkeypatch.setattr(remote_l3_session, "send_frame", Mock())
+    monkeypatch.setattr(remote_l3_session, "read_frame", Mock(side_effect=requests()))
+    monkeypatch.setattr(remote_l3_session, "_control_reply", replies)
+    remote_l3_session._publish_inner_handle(handle.digest, handle)
+    remote_l3_session._run_command_loop(Mock(), _manifest(), worker, {(kind, handle.digest): handle})
 
 
 @pytest.mark.parametrize("malformed_payload", [True, False])
