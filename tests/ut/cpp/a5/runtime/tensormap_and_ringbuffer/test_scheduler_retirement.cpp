@@ -13,6 +13,8 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -20,6 +22,7 @@
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "common/l0_profiling.h"
 #include "runtime.h"
+#include "runtime_core.h"
 #include "scheduler/scheduler_context.h"
 
 namespace {
@@ -31,6 +34,12 @@ bool silent_core = false;
 std::atomic<int> nonce_batches{0};
 bool diagnostic_registers = false;
 uint64_t diagnostic_cond = 0;
+struct PausedDoorbell {
+    std::promise<void> entered;
+    std::promise<void> resume;
+};
+PausedDoorbell *paused_doorbell = nullptr;
+uint64_t data_main = 0;
 uint64_t diagnostic_dmb = 0;
 int diagnostic_reads = 0;
 bool l0_enabled = false;
@@ -40,6 +49,7 @@ int snapshots = 0;
 std::array<int, kCores> snapshot_types{};
 }  // namespace
 
+extern "C" uint64_t get_platform_phase_base() { return 0; }
 extern "C" bool is_l0_swimlane_enabled() { return l0_enabled; }
 void l0_live_capture_task_start(uint32_t physical_id) {
     ASSERT_LT(physical_id, reports_by_physical_id.size());
@@ -57,7 +67,6 @@ void platform_init_aicore_regs(uint64_t reg_addr) {
     EXPECT_EQ(start_cursors[physical_id], l0_enabled ? 1 : 0);
     EXPECT_NE(reports_by_physical_id[physical_id]->task, 0u);
 }
-volatile uint32_t *get_reg_ptr(uint64_t reg_addr, RegId) { return reinterpret_cast<volatile uint32_t *>(reg_addr); }
 
 extern "C" void simpler_aicpu_l0_snapshot() { ++snapshots; }
 void l0_live_capture_note_core_type(uint32_t physical_id, bool is_aic) {
@@ -74,10 +83,27 @@ uint64_t read_reg(uint64_t address, RegId reg) {
     EXPECT_EQ(reg, RegId::DATA_MAIN_BASE);
     return diagnostic_dmb;
 }
-int32_t platform_retire_aicore_group(const AicoreExitTarget *targets, size_t count, uint64_t, bool *released) {
+volatile uint32_t *get_reg_ptr(uint64_t, RegId) {
+    if (paused_doorbell != nullptr) {
+        paused_doorbell->entered.set_value();
+        paused_doorbell->resume.get_future().wait();
+    }
+    return reinterpret_cast<volatile uint32_t *>(&data_main);
+}
+void write_reg(uint64_t, RegId, uint64_t value) { data_main = value; }
+int32_t platform_retire_aicore_group(
+    const AicoreExitTarget *targets, size_t count, uint64_t, bool *released, AicoreExitReadiness readiness
+) {
     ++nonce_batches;
     ++retirement_batches;
+    bool failed = silent_core;
     for (size_t i = 0; i < count; ++i) {
+        if (readiness.ready && !readiness.ready(readiness.context, i)) {
+            if (released != nullptr) released[i] = false;
+            failed = true;
+            continue;
+        }
+        if (targets[i].reg_addr == 1) data_main = AICORE_EXIT_SIGNAL;
         EXPECT_GE(targets[i].reg_addr, 1U);
         EXPECT_LE(targets[i].reg_addr, kCores);
         if (targets[i].reg_addr >= 1 && targets[i].reg_addr <= kCores) ++retirements[targets[i].reg_addr - 1];
@@ -87,11 +113,15 @@ int32_t platform_retire_aicore_group(const AicoreExitTarget *targets, size_t cou
             __atomic_store_n(&targets[i].teardown->post_close_release, AICORE_POST_CLOSE_RELEASE, __ATOMIC_RELAXED);
         }
     }
-    return silent_core ? -1 : 0;
+    return failed ? -1 : 0;
 }
 
 class SchedulerRetirementTestPeer {
 public:
+    static auto prepare_token() { return SchedulerContext::PublishHandle{1, 17, 0, nullptr, TASK_TIMING_SLOT_NONE}; }
+    static void publish(SchedulerContext &ctx, const SchedulerContext::PublishHandle &handle) {
+        ctx.publish_task_batch(&handle, 1, 0, 0);
+    }
     static void publish_orchestration(SchedulerContext &context, int total, int completed, bool done) {
         context.total_tasks_ = total;
         context.completed_tasks_.store(completed, std::memory_order_relaxed);
@@ -100,6 +130,9 @@ public:
     static LoopAction check_exit(SchedulerContext &context, SharedMemoryHeader &header, Runtime *runtime) {
         int32_t count = -1;
         return context.handle_orchestrator_exit(0, &header, runtime, count);
+    }
+    static int32_t deadline(SchedulerContext &context, SharedMemoryHeader &header, Runtime *runtime) {
+        return context.handle_timeout_exit(1, &header, runtime, 42, 0);
     }
     static void open_cores(SchedulerContext &context) {
         for (int i = 0; i < kCores; ++i)
@@ -323,6 +356,55 @@ TEST_F(SchedulerRetirement, IdleStallSnapshotDoesNotReadRegisters) {
     EXPECT_EQ(diagnostic_reads, 0);
 }
 
+TEST_F(SchedulerRetirement, RetirementRejectsPreparedTaskAndPreviouslyClaimedDoorbell) {
+    SchedulerRetirementTestPeer::open_cores(*context);
+    context->assign_own_clusters(0);
+    context->assign_own_clusters(1);
+    auto rt = std::make_unique<RuntimeContext>();
+    context->bind_runtime(rt.get());
+    const auto prepared = SchedulerRetirementTestPeer::prepare_token();
+    data_main = 0;
+    SchedulerRetirementTestPeer::publish(*context, prepared);
+    EXPECT_EQ(data_main, 17u);
+    EXPECT_TRUE(rt->scheduler.ring_claimed_local_doorbell(1, 0, 1, 17));
+    EXPECT_EQ(data_main, (17ULL << 32) | 17);
+    ASSERT_EQ(context->retire_all_cores(), 0);
+    SchedulerRetirementTestPeer::publish(*context, prepared);
+    EXPECT_EQ(data_main, AICORE_EXIT_SIGNAL);
+    EXPECT_FALSE(rt->scheduler.ring_claimed_local_doorbell(1, 0, 1, 17));
+    EXPECT_EQ(data_main, AICORE_EXIT_SIGNAL);
+}
+
+TEST_F(SchedulerRetirement, PausedDoorbellDoesNotPreventPeerRetirement) {
+    SchedulerRetirementTestPeer::open_cores(*context);
+    context->assign_own_clusters(0);
+    context->assign_own_clusters(1);
+    auto rt = std::make_unique<RuntimeContext>();
+    context->bind_runtime(rt.get());
+    PausedDoorbell paused;
+    paused_doorbell = &paused;
+    auto entered = paused.entered.get_future();
+    auto writer = std::async(std::launch::async, [&] {
+        return rt->scheduler.ring_claimed_local_doorbell(1, 0, 1, 17);
+    });
+    EXPECT_EQ(entered.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    auto retire = std::async(std::launch::async, [&] {
+        return context->retire_all_cores();
+    });
+    // The platform stub expires the deadline in one sweep while the writer is paused.
+    EXPECT_EQ(retire.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    paused.resume.set_value();
+    EXPECT_TRUE(writer.get());
+    EXPECT_EQ(retire.get(), -1);
+    paused_doorbell = nullptr;
+    EXPECT_EQ(context->retirement_error(), -1);
+    EXPECT_EQ(deadlines.load(), 1);
+    for (int i = 0; i < kCores; ++i)
+        EXPECT_EQ(retirements[i].load(), i == 0 ? 0 : 1);
+    EXPECT_EQ(data_main, (17ULL << 32) | 17);
+    EXPECT_FALSE(rt->scheduler.ring_claimed_local_doorbell(1, 0, 1, 18));
+}
+
 TEST_F(SchedulerRetirement, EmergencyUsesOneBatchAndDeadlineAcrossOwners) {
     auto *workers = open_assigned_cores();
     silent_core = true;
@@ -332,6 +414,18 @@ TEST_F(SchedulerRetirement, EmergencyUsesOneBatchAndDeadlineAcrossOwners) {
     expect_once();
     EXPECT_EQ(retirement_batches.load(), 1);
     EXPECT_EQ(deadlines.load(), 1);
+}
+
+TEST_F(SchedulerRetirement, EmergencyRetirementErrorSurvivesLaterEmptySweepUntilNextRun) {
+    SchedulerRetirementTestPeer::open_cores(*context);
+    context->assign_own_clusters(0);
+    context->assign_own_clusters(1);
+    silent_core = true;
+    context->abort_and_shutdown(runtime.get());
+    EXPECT_EQ(context->retire_all_cores(), 0);
+    EXPECT_EQ(context->retirement_error(), -1);
+    ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, 0), 0);
+    EXPECT_EQ(context->retirement_error(), 0);
 }
 
 TEST_F(SchedulerRetirement, OverlappingCoreSetsAreClaimedIndependently) {
@@ -356,6 +450,79 @@ TEST_F(SchedulerRetirement, NewGenerationClearsEveryReturnGateBeforePublication)
     ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, 0), 0);
     for (int i = 0; i < kCores; ++i)
         EXPECT_EQ(runtime->get_teardown_gates()[i].post_close_release, 0U);
+}
+
+TEST_F(SchedulerRetirement, OrchestrationSetupFailureReleasesPeersForPerThreadRetirement) {
+    SchedulerRetirementTestPeer::open_cores(*context);
+    context->assign_own_clusters(0);
+    context->assign_own_clusters(1);
+    std::atomic<bool> ready{false};
+    context->handle_failure(runtime.get(), 2, simpler::tmr::OrchestrationSetupFailure{ready});
+    EXPECT_TRUE(ready.load(std::memory_order_acquire));
+    EXPECT_FALSE(context->is_completed());
+    EXPECT_FALSE(SchedulerRetirementTestPeer::fatal(*context));
+    EXPECT_EQ(retirement_batches.load(), 0);
+    EXPECT_EQ(context->shutdown(0), 0);
+    EXPECT_EQ(context->shutdown(1), 0);
+    expect_once();
+}
+
+TEST_F(SchedulerRetirement, SharedOrchestratorErrorRetiresOnceAndSurvivesParticipantShutdown) {
+    SchedulerRetirementTestPeer::open_cores(*context);
+    context->assign_own_clusters(0);
+    context->assign_own_clusters(1);
+    auto header = std::make_unique<SharedMemoryHeader>();
+    header->orch_error_code.store(SIMPLER_ERROR_INVALID_ARGS);
+    EXPECT_EQ(SchedulerRetirementTestPeer::check_exit(*context, *header, runtime.get()), LoopAction::BREAK_LOOP);
+    EXPECT_TRUE(SchedulerRetirementTestPeer::fatal(*context));
+    EXPECT_EQ(retirement_batches.load(), 1);
+    EXPECT_EQ(context->shutdown(0), 0);
+    EXPECT_EQ(context->shutdown(1), 0);
+    EXPECT_EQ(retirement_batches.load(), 1);
+    expect_once();
+    EXPECT_EQ(header->orch_error_code.load(), SIMPLER_ERROR_INVALID_ARGS);
+    EXPECT_EQ(header->sched_error_code.load(), SIMPLER_ERROR_NONE);
+}
+
+TEST_F(SchedulerRetirement, PeerDeadlineUsesFirstReportersTimeoutAndOwnDispatchRecords) {
+    open_assigned_cores();
+    auto header = std::make_unique<SharedMemoryHeader>();
+    // Thread 0 has reported the timeout but has not yet claimed shutdown.
+    ASSERT_TRUE(latch_scheduler_error(header.get(), 0, SIMPLER_ERROR_SCHEDULER_TIMEOUT));
+    header->sched_stall_detail.store(SIMPLER_STALL_DETAIL_RUNNING_STALLED);
+    testing::internal::CaptureStderr();
+    const int32_t rc = SchedulerRetirementTestPeer::deadline(*context, *header, runtime.get());
+    const std::string output = testing::internal::GetCapturedStderr();
+    EXPECT_EQ(rc, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_NE(output.find("trigger_thread=1 reason=scheduler_timeout idle_iterations=42"), std::string::npos);
+    EXPECT_NE(output.find("[STALL thread=1] publication_records=owner_local"), std::string::npos);
+    EXPECT_EQ(header->sched_error_thread.load(), 0);
+    EXPECT_EQ(header->sched_error_bitmap.load(), 3U);
+    EXPECT_EQ(header->sched_stall_detail.load(), SIMPLER_STALL_DETAIL_RUNNING_STALLED);
+    expect_once();
+}
+
+TEST_F(SchedulerRetirement, ConcurrentOrchestrationErrorLeavesLatchedTimeoutDumpToScheduler) {
+    open_assigned_cores();
+    auto rt = std::make_unique<RuntimeContext>();
+    auto header = std::make_unique<SharedMemoryHeader>();
+    rt->scheduler.sm_header = header.get();
+    for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r)
+        rt->scheduler.ring_sched_states[r].ring = &header->rings[r];
+    context->bind_runtime(rt.get());
+    ASSERT_TRUE(latch_scheduler_error(header.get(), 0, SIMPLER_ERROR_SCHEDULER_TIMEOUT));
+    header->orch_error_code.store(SIMPLER_ERROR_INVALID_ARGS);
+    context->on_orchestration_done(runtime.get(), rt.get(), 2, 1);
+    EXPECT_FALSE(context->is_completed());
+    EXPECT_EQ(retirement_batches.load(), 0);
+    testing::internal::CaptureStderr();
+    const int32_t rc = SchedulerRetirementTestPeer::deadline(*context, *header, runtime.get());
+    const std::string output = testing::internal::GetCapturedStderr();
+    EXPECT_NE(output.find("trigger_thread=1 reason=scheduler_timeout"), std::string::npos);
+    EXPECT_EQ(rc, -SIMPLER_ERROR_INVALID_ARGS);
+    EXPECT_EQ(header->sched_error_code.load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_EQ(header->sched_error_thread.load(), 0);
+    expect_once();
 }
 
 TEST_F(SchedulerRetirement, EmergencyBeforeInitializationRetiresLateCores) {

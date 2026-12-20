@@ -42,6 +42,7 @@ class WiringTest : public ::testing::Test {
 protected:
     OrchestratorState orch{};
     SchedulerState sched{};
+    simpler::tmr::CorePublication publications{};
     SharedMemoryHandle *sm_handle = nullptr;
     DeviceArena sm_arena;
     DeviceArena sched_arena;
@@ -61,6 +62,7 @@ protected:
         ASSERT_NE(sched_arena.commit(), nullptr);
         ASSERT_TRUE(sched.init_data_from_layout(layout, sched_arena, sm_handle->header));
         sched.wire_arena_pointers(layout, sched_arena);
+        sched.core_publications = &publications;
         orch.set_scheduler(&sched);
         sched.set_publication_batching_enabled(true);
     }

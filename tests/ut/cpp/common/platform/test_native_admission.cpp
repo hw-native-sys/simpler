@@ -4334,6 +4334,26 @@ TEST_F(NativeAdmissionTest, UnstartedLaunchWithFailedCleanupPublishesNoReleasePr
     EXPECT_EQ(runner.reservations(), 0u);
 }
 
+TEST_F(NativeAdmissionTest, BlockingRunKeepsTheCarrierRetryableAfterTransientWaitRefusal) {
+    class OneRefusedWait : public FencedCompletionRunner {
+        LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override {
+            auto result = FencedCompletionRunner::launch_execution_impl(prepared, std::move(permit));
+            control().next_attach_rc = -77;
+            return result;
+        }
+    } runner;
+    Attempt run(runner, 0, 10);
+    EXPECT_EQ(
+        simpler_run(&runner, run.storage, 1, &run.args, &run.config, &run.descriptor),
+        SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE
+    );
+    EXPECT_FALSE(run.empty());
+    EXPECT_EQ(runner.drain_calls, 0);
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+    EXPECT_EQ(runner.drain_calls, 1);
+    EXPECT_TRUE(run.empty());
+}
+
 TEST_F(NativeAdmissionTest, LostDrainAttachmentPreservesSubmittedOwnershipAndAllowsObservationRetry) {
     EXPECT_EXIT(
         {
@@ -4377,6 +4397,45 @@ TEST_F(NativeAdmissionTest, LostDrainAttachmentPreservesSubmittedOwnershipAndAll
     );
 }
 
+TEST_F(NativeAdmissionTest, FinalizeAttachesOnceAndDrainsOnlyAnUnobservedRun) {
+    for (bool wait_first : {false, true}) {
+        SCOPED_TRACE(wait_first);
+        Runner runner;
+        Attempt active(runner, 0, 10);
+        ASSERT_EQ(active.prepare(), 0);
+        ASSERT_EQ(simpler_launch_run(&runner, active.storage), 0);
+        if (wait_first) {
+            ASSERT_EQ(simpler_wait_run(&runner, active.storage), 0);
+        }
+        ASSERT_EQ(runner.drain_calls, wait_first ? 1 : 0);
+        const size_t before = control().attach_calls;
+        EXPECT_EQ(simpler_finalize_run(&runner, active.storage), 0);
+        EXPECT_EQ(control().attach_calls - before, 1u);
+        EXPECT_EQ(runner.drain_calls, 1);
+        EXPECT_TRUE(active.empty());
+    }
+}
+
+TEST_F(NativeAdmissionTest, PartialLaunchErrorSurvivesThrowingDrainAndFinalizeRetry) {
+    Runner runner;
+    Attempt active(runner, 0, 10);
+    ASSERT_EQ(active.prepare(), 0);
+    runner.launch_refusal_rc = -4321;
+    runner.partial_launch = true;
+    ASSERT_EQ(simpler_launch_run(&runner, active.storage), -4321);
+
+    runner.drain_throws = true;
+    EXPECT_EQ(simpler_finalize_run(&runner, active.storage), -4321);
+    EXPECT_EQ(runner.drain_calls, 1);
+    EXPECT_FALSE(active.empty());
+    EXPECT_TRUE(runner.holds(active.workspace));
+
+    runner.drain_throws = false;
+    EXPECT_EQ(simpler_finalize_run(&runner, active.storage), -4321);
+    EXPECT_EQ(runner.drain_calls, 2);
+    EXPECT_TRUE(active.empty());
+}
+
 TEST_F(NativeAdmissionTest, EscapingDrainExceptionStopsAdmissionAndPreservesResources) {
     for (bool finalize_without_wait : {false, true}) {
         SCOPED_TRACE(finalize_without_wait);
@@ -4399,6 +4458,9 @@ TEST_F(NativeAdmissionTest, EscapingDrainExceptionStopsAdmissionAndPreservesReso
                 if (runner.drain_calls != 1 || runner.quarantine_calls != 1) std::_Exit(4);
                 Attempt next(runner, 1, 20);
                 if (next.prepare() == 0 || runner.launch_calls != 1) std::_Exit(5);
+                runner.drain_throws = false;
+                if (simpler_finalize_run(&runner, active.storage) != PTO_RUNTIME_ERR_INTERNAL || !active.empty())
+                    std::_Exit(6);
                 std::_Exit(0);
             },
             ::testing::ExitedWithCode(0), ""
@@ -8992,7 +9054,7 @@ public:
 };
 }  // namespace
 
-TEST_F(NativeAdmissionTest, PolledHostOutputFinalizeNestedBindRefusalRetainsAndDelivers) {
+TEST_F(NativeAdmissionTest, PolledHostOutputSurvivesWaitAndFinalizeBindRefusals) {
     BindFailingFencedRunner runner;
     ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
     runner.use_inout_argument();
@@ -9007,17 +9069,25 @@ TEST_F(NativeAdmissionTest, PolledHostOutputFinalizeNestedBindRefusalRetainsAndD
     std::memset(backing, 0x42, call.bytes.size());
     ASSERT_EQ(simpler_poll_run(&runner, call.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
 
-    runner.bind_calls = 0;
-    runner.fail_bind_on_call = 2;
+    const int binds = runner.bind_calls;
+    runner.fail_bind_on_call = binds + 1;
     runner.bind_error = 107002;
-    EXPECT_EQ(simpler_finalize_run(&runner, call.storage), SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
-    EXPECT_EQ(runner.bind_calls, 2);
+    EXPECT_EQ(simpler_wait_run(&runner, call.storage), SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
+    EXPECT_EQ(runner.bind_calls, binds + 1);
     EXPECT_EQ(runner.drain_calls, 0);
-    EXPECT_FALSE(call.empty());
+    ASSERT_FALSE(call.empty());
+    EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x71));
+
+    runner.fail_bind_on_call = binds + 2;
+    EXPECT_EQ(simpler_finalize_run(&runner, call.storage), runner.bind_error);
+    EXPECT_EQ(runner.bind_calls, binds + 2);
+    EXPECT_EQ(runner.drain_calls, 0);
+    ASSERT_FALSE(call.empty());
     EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x71));
 
     runner.fail_bind_on_call = 0;
     EXPECT_EQ(simpler_finalize_run(&runner, call.storage), 0);
+    EXPECT_EQ(runner.bind_calls, binds + 3);
     EXPECT_EQ(runner.drain_calls, 1);
     EXPECT_TRUE(call.empty());
     EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x42));
@@ -9166,6 +9236,10 @@ TEST_F(NativeAdmissionTest, WorkerFirstWaitBindRefusalRetriesBackendAndPreserves
             EXPECT_NE(std::string(error.what()).find("retry"), std::string::npos);
         }
         EXPECT_EQ(runner.drain_calls, 0);
+        ASSERT_EQ(worker.native_runs_.size(), 1u);
+        EXPECT_FALSE((*worker.native_runs_.begin())->result_observed);
+        EXPECT_FALSE((*worker.native_runs_.begin())->pending_rc_set);
+        EXPECT_EQ(host_bytes, std::vector<uint8_t>(host_bytes.size(), 0x71));
         EXPECT_TRUE(control().observed_streams.empty());
         ASSERT_EQ(program_lane_wait_results.size(), 1u);
         EXPECT_EQ(program_lane_wait_results.back(), SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);

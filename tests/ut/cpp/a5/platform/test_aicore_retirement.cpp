@@ -91,6 +91,32 @@ TEST(AicoreRetirement, SimCoreIdsKeepBothVectorsWithTheirCube) {
     }
 }
 
+TEST(AicoreRetirement, BlockedWriterSkipsExitWithoutBlockingReadyPeer) {
+    std::array<CoreRegs, 3> cores;
+    std::array<AicoreTeardownControl, 3> gates{};
+    const auto targets = make_targets({cores[0].addr(), cores[1].addr(), cores[2].addr()}, gates);
+    // Hold the first and last writers past the deadline. Simulate the middle
+    // core's ACK during the initial sweep, after observing its EXIT.
+    AicoreExitReadiness readiness{
+        targets.data(), [](const void *context, size_t i) {
+            const auto *targets = static_cast<const AicoreExitTarget *>(context);
+            if (i == 2) {
+                EXPECT_EQ(read_reg(targets[1].reg_addr, RegId::DATA_MAIN_BASE), AICORE_EXIT_SIGNAL);
+                write_reg(targets[1].reg_addr, RegId::COND, targets[1].teardown->exit_request);
+            }
+            return i == 1;
+        }
+    };
+    bool released[3]{};
+    EXPECT_EQ(platform_retire_aicore_group(targets.data(), targets.size(), 0, released, readiness), -1);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_EQ(released[i], i == 1);
+        EXPECT_EQ(gates[i].post_close_release, i == 1 ? AICORE_POST_CLOSE_RELEASE : 0U);
+        if (i != 1) EXPECT_EQ(cores[i].dispatch(), 0U);
+    }
+    EXPECT_TRUE(cores[1].closed());
+}
+
 TEST(AicoreRetirement, ReturnGatesReleaseOnlyAcknowledgedCoresAfterClose) {
     std::array<CoreRegs, 2> cores;
     std::array<AicoreTeardownControl, 2> gates{};

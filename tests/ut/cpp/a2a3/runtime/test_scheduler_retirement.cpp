@@ -42,6 +42,7 @@ constexpr int kCores = 6;
 std::array<std::atomic<int>, kCores> opened{};
 std::array<std::atomic<int>, kCores> retired{};
 std::array<uint32_t, kCores> conditions{};
+uint64_t data_main = 0;
 std::array<Handshake *, kCores> expected_reports{};
 std::atomic<int> batches{0};
 std::atomic<int> deadlines{0};
@@ -118,6 +119,12 @@ bool assign_owned(Context &, Runtime *, int, long) {
 }  // namespace
 
 uint32_t platform_get_physical_cores_count() { return kCores; }
+#ifdef PTO_ASYNC_WAIT_H
+// Only TMR needs these stubs. HBG links the platform implementations.
+extern "C" const uint32_t *aicpu_peer_cancel_flag() { return nullptr; }
+extern "C" uint64_t get_platform_phase_base() { return 0; }
+void reg_store_release(volatile uint32_t *p, uint32_t value) { __atomic_store_n(p, value, __ATOMIC_RELEASE); }
+#endif
 uint64_t platform_aicore_exit_deadline() { return ++deadlines; }
 uint64_t read_reg(uint64_t, RegId) { return AICORE_IDLE_VALUE; }
 volatile uint32_t *get_reg_ptr(uint64_t address, RegId reg) {
@@ -132,6 +139,7 @@ volatile uint32_t *get_reg_ptr(uint64_t address, RegId reg) {
         return reinterpret_cast<volatile uint32_t *>(&exit_probe->data_main);
     }
 #endif
+    if (reg == RegId::DATA_MAIN_BASE) return reinterpret_cast<volatile uint32_t *>(&data_main);
     return &conditions.at(address - 1);
 }
 
@@ -185,6 +193,7 @@ int32_t platform_retire_aicore_group(
 #endif
         sent[i] = !readiness.ready || readiness.ready(readiness.context, i);
         if (!sent[i]) continue;
+        if (core == 0) data_main = AICORE_EXIT_SIGNAL;
         ++retired[core];
 #ifndef PTO_ASYNC_WAIT_H
         if (exit_probe && core == 1) exit_probe->data_main = AICORE_EXIT_SIGNAL;
@@ -217,6 +226,23 @@ int32_t platform_retire_aicore_group(
 class SchedulerContextTestPeer {
 public:
 #ifdef PTO_ASYNC_WAIT_H
+    static auto prepare_token() {
+        return SchedulerContext::PublishHandle{
+            reinterpret_cast<uint64_t>(&data_main) - reg_offset(RegId::DATA_MAIN_BASE), 17, 0, nullptr,
+            TASK_TIMING_SLOT_NONE
+        };
+    }
+    static void publish(SchedulerContext &ctx, const SchedulerContext::PublishHandle &handle) {
+        ctx.publish_task_batch(&handle, 1, 0, 0);
+    }
+    static bool pause_batch(SchedulerContext &ctx, std::promise<void> &entered, std::promise<void> &resume) {
+        simpler::tmr::CorePublication::CoreMask cores{};
+        cores[0] = 3;  // cores 0 and 1
+        return ctx.core_publications_.publish_batch(0, cores, [&] {
+            entered.set_value();
+            resume.get_future().wait();
+        });
+    }
     static void bind_async(SchedulerContext &context, RuntimeContext &runtime) {
         context.rt_ = &runtime;
         context.sched_ = &runtime.scheduler;
@@ -1151,6 +1177,59 @@ TEST_F(SchedulerRetirement, NewRunClearsRetirementFailure) {
     EXPECT_EQ(context->retirement_error(), -1);
     ASSERT_EQ(initialize(*context, runtime.get(), reinterpret_cast<uint64_t>(regs.data()), 0), 0);
     EXPECT_EQ(context->retirement_error(), 0);
+}
+
+TEST_F(SchedulerRetirement, OrchestrationSetupFailureReleasesPeersForPerThreadRetirement) {
+    handshake();
+    std::atomic<bool> ready{false};
+    context->handle_failure(runtime.get(), 2, simpler::tmr::OrchestrationSetupFailure{ready});
+    EXPECT_TRUE(ready.load(std::memory_order_acquire));
+    EXPECT_FALSE(context->is_completed());
+    EXPECT_EQ(batches.load(), 0);
+    EXPECT_EQ(context->shutdown(0, runtime.get()), 0);
+    EXPECT_EQ(context->shutdown(1, runtime.get()), 0);
+    expect_once();
+}
+
+TEST_F(SchedulerRetirement, RetirementRejectsPreparedTaskAndPreviouslyClaimedDoorbell) {
+    handshake();
+    auto rt = std::make_unique<RuntimeContext>();
+    context->bind_runtime(rt.get());
+    const auto prepared = SchedulerContextTestPeer::prepare_token();
+    data_main = 0;
+    SchedulerContextTestPeer::publish(*context, prepared);
+    EXPECT_EQ(data_main, 17u);
+    EXPECT_TRUE(rt->scheduler.ring_claimed_local_doorbell(1, 0, 1, 17));
+    EXPECT_EQ(data_main, (17ULL << 32) | 17);
+    ASSERT_EQ(request_all(), 0);
+    SchedulerContextTestPeer::publish(*context, prepared);
+    EXPECT_EQ(data_main, AICORE_EXIT_SIGNAL);
+    EXPECT_FALSE(rt->scheduler.ring_claimed_local_doorbell(1, 0, 1, 17));
+    EXPECT_EQ(data_main, AICORE_EXIT_SIGNAL);
+}
+
+TEST_F(SchedulerRetirement, PausedTaskBatchDoesNotPreventPeerRetirement) {
+    handshake();
+    std::promise<void> entered, resume;
+    auto writer = std::async(std::launch::async, [&] {
+        return SchedulerContextTestPeer::pause_batch(*context, entered, resume);
+    });
+    EXPECT_EQ(entered.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    auto retire = std::async(std::launch::async, [&] {
+        return request_all();
+    });
+    // The simulated deadline expires before the writer can release either core.
+    EXPECT_EQ(retire.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    resume.set_value();
+    EXPECT_TRUE(writer.get());
+    EXPECT_EQ(retire.get(), -1);
+    EXPECT_EQ(context->retirement_error(), -1);
+    EXPECT_EQ(deadlines.load(), 1);
+    EXPECT_EQ(batches.load(), 1);
+    for (int i = 0; i < kCores; ++i) {
+        EXPECT_EQ(retired[i].load(), i < 2 ? 0 : 1);
+        EXPECT_EQ(runtime->get_teardown_gates()[i].post_close_release, i < 2 ? 0U : AICORE_POST_CLOSE_RELEASE);
+    }
 }
 
 TEST_F(SchedulerRetirement, CancelledDrainCoversAllOwnersWithoutCompletingTasks) {

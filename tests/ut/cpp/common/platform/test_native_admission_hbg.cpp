@@ -947,7 +947,7 @@ TEST_F(NativeAdmissionTest, WaitRecoversUrmaReportViaSyncFallbackWhenAicpuStream
     EXPECT_TRUE(run.empty());
 }
 
-TEST_F(NativeAdmissionTest, FinalizeWaitBindRefusalKeepsUrmaRunRetryable) {
+TEST_F(NativeAdmissionTest, WaitAndFinalizeBindRefusalsKeepUrmaRunRetryable) {
     ReportRunner runner;
     Attempt run(runner, 0, 34);
     ASSERT_EQ(run.prepare(), 0);
@@ -962,20 +962,32 @@ TEST_F(NativeAdmissionTest, FinalizeWaitBindRefusalKeepsUrmaRunRetryable) {
     lease.domains.front().report_address = reinterpret_cast<uint64_t>(&device_report);
     runner.stream_error = -4381;
     runner.chip_stopped = true;
-    runner.bind_calls = 0;
-    runner.fail_bind_on_call = 2;
+    const int binds = runner.bind_calls;
+    runner.fail_bind_on_call = binds + 1;
     runner.bind_error = 107002;
 
-    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
-    EXPECT_EQ(runner.bind_calls, 2);
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
+    EXPECT_EQ(runner.bind_calls, binds + 1);
     EXPECT_EQ(runner.drain_calls, 0);
+    ASSERT_FALSE(run.empty());
     EXPECT_FALSE(lease.verification_failed());
     EXPECT_FALSE(receipt.queue.expired());
+
+    runner.fail_bind_on_call = binds + 2;
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), runner.bind_error);
+    EXPECT_EQ(runner.bind_calls, binds + 2);
+    EXPECT_EQ(runner.drain_calls, 0);
+    ASSERT_FALSE(run.empty());
+    EXPECT_FALSE(lease.verification_failed());
+    EXPECT_FALSE(receipt.queue.expired());
+    EXPECT_FALSE(receipt.owner.expired());
     uint64_t magic = 0;
     std::memcpy(&magic, run.storage, sizeof(magic));
     EXPECT_EQ(magic, kNativeRunContextMagic);
 
+    runner.fail_bind_on_call = 0;
     EXPECT_EQ(simpler_finalize_run(&runner, run.storage), -4381);
+    EXPECT_EQ(runner.bind_calls, binds + 3);
     EXPECT_EQ(runner.drain_calls, 1);
     EXPECT_TRUE(receipt.queue.expired());
     EXPECT_TRUE(receipt.owner.expired());

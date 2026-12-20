@@ -231,7 +231,7 @@ SchedulerContext::PublishHandle SchedulerContext::prepare_subtask_to_core(
 #endif
 
     return PublishHandle{
-        core_exec_state.reg_addr, reg_task_id, core_offset, dispatch_timestamp_slot, slot_state.task_attrs.timing_slot()
+        core_exec_state.reg_addr, reg_task_id, core_id, dispatch_timestamp_slot, slot_state.task_attrs.timing_slot()
     };
 }
 
@@ -308,8 +308,9 @@ bool SchedulerContext::requeue_ready_tasks(
     const bool pushed =
         count == 1 ? queue.push_shaped(entries[0], shape) : queue.push_shaped_batch(entries, nullptr, count, shape);
     if (pushed) return true;
-    latch_scheduler_error(sched_->sm_header, thread_idx, SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
-    completed_.store(true, std::memory_order_release);
+    handle_failure(
+        thread_idx, simpler::tmr::LocalSchedulerFailure{sched_->sm_header, SIMPLER_ERROR_READY_QUEUE_OVERFLOW}
+    );
     return false;
 }
 
@@ -396,7 +397,7 @@ void SchedulerContext::dispatch_shape(
         // `enter_drain_mode` so the drain coordinator sees cores as occupied,
         // and at the per-task boundary when `any_sync_start` is true.
         auto flush_publish = [&]() {
-            if (handle_count == 0) return;
+            if (handle_count == 0) return true;
             wmb();
             uint64_t dispatch_ts = 0;
 #if SIMPLER_DFX
@@ -404,11 +405,14 @@ void SchedulerContext::dispatch_shape(
                 dispatch_ts = get_sys_cnt_aicpu();
             }
 #endif
-            for (int i = 0; i < handle_count; i++) {
-                publish_subtask_to_core(handles[i], dispatch_ts, thread_idx);
+            if (!publish_task_batch(handles, handle_count, dispatch_ts, thread_idx)) {
+                // Retirement closed a target. Never credit these blocks or expose their fanout.
+                stop_dispatch = true;
+                return false;
             }
-            handle_count = 0;
             made_progress = true;
+            handle_count = 0;
+            return true;
         };
 
         for (int bi = 0; bi < got; bi++) {
@@ -416,7 +420,7 @@ void SchedulerContext::dispatch_shape(
             if (!is_mix) {
                 cores &= tracker.get_dispatchable_cores(shape, phase, unreserved_mix_lanes(priority, observed));
                 if (!cores.has_value()) {
-                    flush_publish();
+                    if (!flush_publish()) return;
                     if (!requeue_ready_tasks(
                             thread_idx, disp_queues[static_cast<int32_t>(shape)], &batch[bi], got - bi, shape
                         )) {
@@ -465,7 +469,7 @@ void SchedulerContext::dispatch_shape(
                 }
                 int32_t available = is_mix ? selected_mix_clusters.count() : cores.count();
                 if (available < slot_state->logical_block_num) {
-                    flush_publish();
+                    if (!flush_publish()) return;
                     const bool reserved_shape =
                         !is_mix &&
                         (shape == ResourceShape::AIC ? observed.has_aic() : observed.has_aiv0() || observed.has_aiv1());
@@ -500,7 +504,7 @@ void SchedulerContext::dispatch_shape(
             }
 
             if (!cores.has_value()) {
-                flush_publish();
+                if (!flush_publish()) return;
                 // Concurrent producers may occupy the vacated cells before this unconsumed tail returns to its queue.
                 // A full requeue terminates the run with READY_QUEUE_OVERFLOW.
                 if (!requeue_ready_tasks(
@@ -551,12 +555,10 @@ void SchedulerContext::dispatch_shape(
             // start time before any sync_start drain check. Normal batches
             // fall through and accumulate for one cross-task flush at the
             // end of the pop.
-            if (any_sync_start) {
-                flush_publish();
-            }
+            if (any_sync_start && !flush_publish()) return;
         }
 
-        flush_publish();
+        if (!flush_publish()) return;
         for (int i = 0; i < published_n; i++) {
             sched_->record_published_blocks(*published_list[i], published_counts[i]);
             sched_->propagate_dispatch_fanin(*published_list[i]);
@@ -604,7 +606,7 @@ void SchedulerContext::dispatch_ready_tasks(
     int32_t thread_idx, CoreTracker &tracker, bool pmu_active, bool &made_progress, bool &try_pushed
 ) {
     // Normal ready dispatch (is_ready): dispatch_shape places each block on pickup and
-    // signals a stop by setting stop_dispatch when it enters a sync_start drain.
+    // stops the pass on a sync_start drain or a rejected publication during retirement.
     bool stop_dispatch = false;
     LaneMask observed = LaneMask::none();
 
@@ -666,7 +668,6 @@ int32_t SchedulerContext::stage_consumer_blocks(
     int32_t thread_idx, ChipTaskSlotState *c, ResourceShape shape, int32_t start, int32_t count,
     CoreTracker::BitStates &idle, CoreTracker::BitStates &pend
 ) {
-    CoreTracker &tracker = core_trackers_[thread_idx];
     // Stamp the real pre-stage time (NOT 0) so the swimlane shows these blocks
     // dispatched during the producer's run, not at trace start.
     uint64_t early_dispatch_ts = get_sys_cnt_aicpu();
@@ -697,13 +698,7 @@ int32_t SchedulerContext::stage_consumer_blocks(
     if (pend.has_value()) prepare_from(pend, /*to_pending=*/true);
     if (n > 0) {
         wmb();
-        for (int i = 0; i < n; i++) {
-            publish_subtask_to_core(handles[i], early_dispatch_ts, thread_idx);
-            int32_t cid = tracker.get_core_id_by_offset(handles[i].core_offset);
-            sched_->early_dispatch_doorbell_table[cid].addr = handles[i].reg_addr;
-            sched_->early_dispatch_doorbell_table[cid].token = handles[i].reg_task_id;
-            my_cores[cid >> 6] |= (1ULL << (cid & 63));
-        }
+        if (!publish_task_batch(handles, n, early_dispatch_ts, thread_idx, my_cores)) return 0;
     }
     // Publish all this thread's gated cores into the shared mask in one OR per word
     // (vs one per subtask) so release sees them; seq_cst keeps the self-ring order.
@@ -727,10 +722,13 @@ int32_t SchedulerContext::stage_consumer_blocks(
             }
         }
         for (int i = 0; i < n; i++) {
-            int32_t cid = tracker.get_core_id_by_offset(handles[i].core_offset);
-            SchedulerState::ring_claimed_local_doorbell(
-                owned[cid >> 6], cid, handles[i].reg_addr, handles[i].reg_task_id
-            );
+            int32_t cid = handles[i].core_id;
+            if ((owned[cid >> 6] & (1ULL << (cid & 63))) != 0 &&
+                !sched_->ring_claimed_local_doorbell(
+                    owned[cid >> 6], cid, handles[i].reg_addr, handles[i].reg_task_id
+                )) {
+                return 0;
+            }
         }
         wmb();
     }
@@ -835,8 +833,10 @@ int32_t SchedulerContext::early_dispatch_shape(
         // bucket (gated pending); pass this phase's bucket in the matching slot and an
         // empty other so only the phase's cores are staged.
         CoreTracker::BitStates empty;
-        total_staged += is_idle ? stage_consumer_blocks(thread_idx, c, shape, start, claim, bucket, empty) :
-                                  stage_consumer_blocks(thread_idx, c, shape, start, claim, empty, bucket);
+        const int staged = is_idle ? stage_consumer_blocks(thread_idx, c, shape, start, claim, bucket, empty) :
+                                     stage_consumer_blocks(thread_idx, c, shape, start, claim, empty, bucket);
+        if (staged == 0) return -1;  // a positive claim was rejected during retirement
+        total_staged += staged;
     }
     return total_staged;
 }
@@ -894,6 +894,7 @@ int32_t SchedulerContext::try_early_dispatch(
                 SyncStartStageResult staged = stage_sync_start_cores(
                     c, c->logical_block_num, thread_idx, /*gated=*/true, /*record_drain_phases=*/false
                 );
+                if (staged.retired) return 0;
                 always_assert(staged.staged_blocks == c->logical_block_num);
                 c->payload->running_slot_count.store(
                     static_cast<int16_t>(staged.running_cores), std::memory_order_seq_cst
@@ -910,13 +911,14 @@ int32_t SchedulerContext::try_early_dispatch(
     }
 
     // Regular early staging (NOT is_ready): same MIX/idle/pending order as normal dispatch,
-    // via the shared skeleton. early_dispatch_shape stages a gated block range and never
-    // enters drain, so the stage callback always reports "no stop".
+    // via the shared skeleton. Only retirement can interrupt this staging pass.
     LaneMask observed = LaneMask::none();
     run_staging_order(
         thread_idx, pmu_active,
         [&](ResourceShape shape, CoreTracker::DispatchPhase phase) {
-            total_staged += early_dispatch_shape(thread_idx, shape, phase, observed);
+            const int staged = early_dispatch_shape(thread_idx, shape, phase, observed);
+            if (staged < 0) return true;
+            total_staged += staged;
             return false;
         },
         [&] {
@@ -1097,8 +1099,9 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
         int32_t completed_this_turn = 0;
 
         bool try_completed = tracker.has_any_running_cores();
+        LoopAction completion_action = LoopAction::NONE;
         if (try_completed) {
-            check_running_cores_for_completion(
+            completion_action = check_running_cores_for_completion(
                 thread_idx, hank, completed_this_turn, cur_thread_completed, made_progress,
                 deferred_release_slot_states, deferred_release_count
             );
@@ -1155,6 +1158,8 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
         }
 #endif
 
+        if (completion_action == LoopAction::BREAK_LOOP) break;
+
         if (rt_ != nullptr && rt_->aicore_mailbox != nullptr &&
             sched_->async_wait_list.needs_poll(*rt_->aicore_mailbox)) {
             AsyncPollResult poll_result = sched_->async_wait_list.poll_and_complete<false>(
@@ -1165,11 +1170,7 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
 #endif
             );
             if (poll_result.error_code != SIMPLER_ERROR_NONE) {
-                int32_t expected = SIMPLER_ERROR_NONE;
-                header->sched_error_code.compare_exchange_strong(
-                    expected, poll_result.error_code, std::memory_order_acq_rel, std::memory_order_acquire
-                );
-                completed_.store(true, std::memory_order_release);
+                handle_failure(thread_idx, simpler::tmr::LocalSchedulerFailure{header, poll_result.error_code});
                 break;
             }
             if (poll_result.completed > 0) {
@@ -1358,6 +1359,7 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
         uint64_t dispatch_t0 = (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) ? get_sys_cnt_aicpu() : 0;
 #endif
         dispatch_ready_tasks(thread_idx, tracker, pmu_active, made_progress, try_pushed);
+        if (is_completed()) break;
 #if SIMPLER_DFX
         // Emit Dispatch IMMEDIATELY after dispatch_ready_tasks so its span
         // covers the actual publish work — not the trailing second-poll /

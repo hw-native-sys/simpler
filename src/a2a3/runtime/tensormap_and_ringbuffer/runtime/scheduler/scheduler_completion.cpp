@@ -83,7 +83,7 @@ SlotTransition SchedulerContext::decide_slot_transition(
 }
 
 // Complete one slot's task: subtask counting, mixed completion, deferred release, profiling.
-void SchedulerContext::complete_slot_task(
+LoopAction SchedulerContext::complete_slot_task(
     ChipTaskSlotState &slot_state, int32_t expected_reg_task_id, [[maybe_unused]] SubtaskSlot subslot,
     [[maybe_unused]] int32_t thread_idx, int32_t core_id, Handshake *hank, int32_t &completed_this_turn,
     ChipTaskSlotState *deferred_release_slot_states[], int32_t &deferred_release_count
@@ -137,26 +137,17 @@ void SchedulerContext::complete_slot_task(
                     payload_per_core_[core_id][expected_reg_task_id & 1].local_context.block_idx, core_id, primary_error
                 );
             }
-            // Keep the scheduler channel's own first code/thread diagnostic.
-            // The Host primary is the common fatal-channel CAS winner above.
-            expected = SIMPLER_ERROR_NONE;
-            if (sched_->sm_header->sched_error_code.compare_exchange_strong(
-                    expected, slab_err, std::memory_order_acq_rel, std::memory_order_acquire
-                )) {
-                sched_->sm_header->sched_error_thread.store(thread_idx, std::memory_order_relaxed);
-            }
-            completed_.store(true, std::memory_order_release);
-            return;
+            handle_failure(thread_idx, simpler::tmr::LocalSchedulerFailure{sched_->sm_header, slab_err});
+            return LoopAction::BREAK_LOOP;
         }
 
         uint32_t cond_count = deferred_slab->count;
         if (cond_count > MAX_COMPLETIONS_PER_TASK) {
-            int32_t expected = SIMPLER_ERROR_NONE;
-            sched_->sm_header->sched_error_code.compare_exchange_strong(
-                expected, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED, std::memory_order_acq_rel, std::memory_order_acquire
+            handle_failure(
+                thread_idx,
+                simpler::tmr::LocalSchedulerFailure{sched_->sm_header, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED}
             );
-            completed_.store(true, std::memory_order_release);
-            return;
+            return LoopAction::BREAK_LOOP;
         }
 
         if (cond_count > 0) {
@@ -187,7 +178,7 @@ void SchedulerContext::complete_slot_task(
                             target._pad = 0;
                         }
                         deferred_slab->count = cond_count - i;
-                        return;
+                        return LoopAction::BREAK_LOOP;
                     }
                     sched_->async_wait_list.mpsc_skipped_count.fetch_add(1, std::memory_order_relaxed);
                     SPIN_WAIT_HINT();
@@ -215,7 +206,7 @@ void SchedulerContext::complete_slot_task(
         // Some subtask of this task registered conditions; finish the
         // registration by handing the slot_state off to the consumer.
         while (!mailbox->try_push_normal_done(slot_state.task->task_id, reinterpret_cast<uint64_t>(&slot_state))) {
-            if (completed_.load(std::memory_order_acquire)) return;
+            if (completed_.load(std::memory_order_acquire)) return LoopAction::BREAK_LOOP;
             sched_->async_wait_list.mpsc_skipped_count.fetch_add(1, std::memory_order_relaxed);
             SPIN_WAIT_HINT();
         }
@@ -322,6 +313,7 @@ void SchedulerContext::complete_slot_task(
         );
     }
 #endif
+    return LoopAction::NONE;
 }
 
 // Promote pending slot data to running slot. Clears pending fields.
@@ -342,7 +334,7 @@ void SchedulerContext::clear_running_slot(CoreExecState &core) {
     core.running_reg_task_id = AICPU_TASK_INVALID;
 }
 
-void SchedulerContext::check_running_cores_for_completion(
+LoopAction SchedulerContext::check_running_cores_for_completion(
     int32_t thread_idx, Handshake *hank, int32_t &completed_this_turn, int32_t &cur_thread_completed,
     bool &made_progress, ChipTaskSlotState *deferred_release_slot_states[], int32_t &deferred_release_count
 ) {
@@ -460,7 +452,7 @@ void SchedulerContext::check_running_cores_for_completion(
             if (core.pending_slot_state->task_attrs.is_timed()) {
                 aicpu_task_timing_finish(core.pending_slot_state->task_attrs.timing_slot(), thread_idx);
             }
-            complete_slot_task(
+            const LoopAction action = complete_slot_task(
                 *core.pending_slot_state, core.pending_reg_task_id, core.pending_subslot, thread_idx, core_id, hank,
                 completed_this_turn, deferred_release_slot_states, deferred_release_count
 #if SIMPLER_DFX
@@ -469,12 +461,13 @@ void SchedulerContext::check_running_cores_for_completion(
 #endif
             );
             cur_thread_completed++;
+            if (action == LoopAction::BREAK_LOOP) return action;
         }
         if (t.running_done) {
             if (core.running_slot_state->task_attrs.is_timed()) {
                 aicpu_task_timing_finish(core.running_slot_state->task_attrs.timing_slot(), thread_idx);
             }
-            complete_slot_task(
+            const LoopAction action = complete_slot_task(
                 *core.running_slot_state, core.running_reg_task_id, core.running_subslot, thread_idx, core_id, hank,
                 completed_this_turn, deferred_release_slot_states, deferred_release_count
 #if SIMPLER_DFX
@@ -483,6 +476,7 @@ void SchedulerContext::check_running_cores_for_completion(
 #endif
             );
             cur_thread_completed++;
+            if (action == LoopAction::BREAK_LOOP) return action;
         }
 
         // 2. Update slot data
@@ -530,6 +524,7 @@ void SchedulerContext::check_running_cores_for_completion(
             made_progress = true;
         }
     }
+    return LoopAction::NONE;
 }
 
 // =============================================================================
@@ -612,7 +607,6 @@ SchedulerContext::SyncStartStageResult SchedulerContext::stage_sync_start_cores(
             int32_t start = 0;
             int32_t claim = slot_state->claim_block_range(block_num, avail, start);
             if (claim == 0) return;
-            result.staged_blocks += claim;
 #if SIMPLER_DFX
             bool sub_prof = record_drain_phases && chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES;
             uint64_t prep_t0 = sub_prof ? get_sys_cnt_aicpu() : 0;
@@ -657,15 +651,11 @@ SchedulerContext::SyncStartStageResult SchedulerContext::stage_sync_start_cores(
             // ~half the publish cost. The doorbell-table writes stay per-core (unique cid, no
             // contention).
             uint64_t my_mask[EARLY_DISPATCH_CORE_MASK_WORDS] = {0};
-            for (int i = 0; i < handle_count; i++) {
-                publish_subtask_to_core(handles[i], dispatch_ts, thread_idx);
-                if (gated) {
-                    int32_t cid = tracker.get_core_id_by_offset(handles[i].core_offset);
-                    sched_->early_dispatch_doorbell_table[cid].addr = handles[i].reg_addr;
-                    sched_->early_dispatch_doorbell_table[cid].token = handles[i].reg_task_id;
-                    my_mask[cid >> 6] |= 1ULL << (cid & 63);
-                }
+            if (!publish_task_batch(handles, handle_count, dispatch_ts, thread_idx, gated ? my_mask : nullptr)) {
+                result.retired = true;
+                return;
             }
+            result.staged_blocks += claim;
             if (gated) {
                 for (int w = 0; w < EARLY_DISPATCH_CORE_MASK_WORDS; w++) {
                     if (my_mask[w] != 0) {
@@ -697,7 +687,7 @@ SchedulerContext::SyncStartStageResult SchedulerContext::stage_sync_start_cores(
         auto idle = (shape == ResourceShape::MIX) ? tracker.get_mix_running_cluster_offset_states(lanes) :
                                                     tracker.get_idle_core_offset_states(shape);
         stage(idle, /*to_pending=*/false);  // idle -> running (ready launch + gated pre-stage)
-        if (gated) {
+        if (gated && !result.retired) {
             stage(tracker.get_pending_core_offset_states(shape), /*to_pending=*/true);
         }
     }
@@ -806,6 +796,7 @@ void SchedulerContext::handle_drain_mode(
 #endif
     SyncStartStageResult staged =
         stage_sync_start_cores(slot_state, block_num, thread_idx, gated, /*record_drain_phases=*/true);
+    if (staged.retired) return;  // The other drain participants observe completed_.
 #if SIMPLER_DFX
     // out param carries the PURE stage_sync_start_cores wall (build_payload + MMIO publish of
     // this thread's cores), isolating it from availability + stage_go handshake.

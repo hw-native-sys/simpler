@@ -810,20 +810,23 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         LOG_ERROR("drain_execution called without a launched simulated run");
         return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL);
     }
-    auto run_cleanup = RAIIScopeGuard([this]() {
-        cleanup_active_run();
-    });
-    // The simulated device stopping. Each of these threads calls its execute
-    // function synchronously in its own body, so none outlives this join and no
-    // producer can still be recording after it — which is the whole of what the
-    // settlements below act on, and why the join is taken through the seam that
-    // holds it rather than beside one.
-    active.prepared->stop_run_producers([this]() {
-        active_run_->join();
-    });
+    return drain_simulated_run(
+        *active.prepared, run_completion_,
+        [this] {
+            active_run_->join();
+        },
+        [&](int device_rc) {
+            auto cleanup = RAIIScopeGuard([this] {
+                cleanup_active_run();
+            });
+            return collect_run_diagnostics(*active.prepared, device_rc);
+        }
+    );
+}
 
+int DeviceRunner::collect_run_diagnostics(PreparedExecution &prepared, int runtime_rc) {
     LOG_INFO("All threads completed");
-    const auto evidence = active.prepared->result_storage.evidence.read_after_exit();
+    const auto evidence = prepared.result_storage.evidence.read_after_exit();
     if (evidence.kind != NativeInvocationEvidence::Kind::None) {
         LOG_ERROR(
             "native invocation evidence: kind=%u code=%d source=%u faults=%llu", static_cast<unsigned>(evidence.kind),
@@ -877,7 +880,6 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         );
     }
 
-    int runtime_rc = run_completion_.first_error();
     if (runtime_rc != 0) {
         LOG_ERROR("AICPU execution failed with rc=%d", runtime_rc);
         // `active_run_->join()` above joined this run's AICPU *and* AICore
@@ -894,19 +896,18 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         // is what a withdrawal is for.
         // The runtime error that brought this path here stays authoritative, so
         // a diagnostics ownership failure only logs on it.
-        const int error_teardown_rc =
-            settle_run_after_producer_stop(*active.prepared, /*device_execution_complete=*/false);
+        const int error_teardown_rc = settle_run_after_producer_stop(prepared, /*device_execution_complete=*/false);
         if (error_teardown_rc != 0) {
             LOG_ERROR("Diagnostics teardown reported %d on the error path; the run error is kept", error_teardown_rc);
         }
-        return DrainOutcome::device_error(runtime_rc, true);
+        return error_teardown_rc;
     }
 
     // A retained diagnostics close that could not prove it owns this run's
     // collected content fails the run: the claim is released here, and a caller
     // told the run succeeded would read files whose completeness nothing
     // established.
-    const int teardown_rc = settle_run_after_producer_stop(*active.prepared, /*device_execution_complete=*/true);
+    const int teardown_rc = settle_run_after_producer_stop(prepared, /*device_execution_complete=*/true);
 
     print_handshake_results();
 
@@ -920,7 +921,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         aicore_so_path_.clear();
     }
 
-    return DrainOutcome::device_complete(teardown_rc);
+    return teardown_rc;
 }
 
 void DeviceRunner::emit_device_dep_gen_graph(

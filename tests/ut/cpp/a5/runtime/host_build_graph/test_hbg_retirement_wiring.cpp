@@ -95,7 +95,9 @@ uint32_t platform_cluster_from_core_id(uint32_t core_id, uint32_t launch_cluster
 
 uint64_t platform_aicore_exit_deadline() { return std::numeric_limits<uint64_t>::max(); }
 
-int32_t platform_retire_aicore_group(const AicoreExitTarget *targets, size_t count, uint64_t, bool *released) {
+int32_t platform_retire_aicore_group(
+    const AicoreExitTarget *targets, size_t count, uint64_t, bool *released, AicoreExitReadiness
+) {
     RetireCall call;
     for (size_t i = 0; i < count; ++i) {
         call.addrs.push_back(targets[i].reg_addr);

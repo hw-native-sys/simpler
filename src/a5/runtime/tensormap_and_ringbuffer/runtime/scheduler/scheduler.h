@@ -41,6 +41,7 @@
 #include "shared_memory.h"
 #include "aicpu/platform_regs.h"
 #include "common/memory_barrier.h"
+#include "tensormap_and_ringbuffer/core_publication.h"
 
 #if SIMPLER_SCHED_PROFILING
 #include "aicpu/device_time.h"
@@ -902,20 +903,27 @@ struct SchedulerState {
     // cohort and falls back to the generation-tagged global drain otherwise.
     ChipReadyQueue early_sync_start_queue;
 
-    static inline void ring_one_doorbell(uint64_t reg_addr, uint32_t token) {
-        volatile uint64_t *dmb = reinterpret_cast<volatile uint64_t *>(get_reg_ptr(reg_addr, RegId::DATA_MAIN_BASE));
-        uint64_t tk = static_cast<uint64_t>(token);
-        *dmb = (tk << 32) | tk;  // 64-bit STR: high=low=token releases the gated AICore
+    // Bound before the orchestrator can submit work. Retirement can already have closed a core during handshake.
+    simpler::tmr::CorePublication *core_publications{nullptr};
+
+    inline bool ring_one_doorbell(int core_id, uint64_t reg_addr, uint32_t token) {
+        if (core_publications == nullptr) return false;
+        return core_publications->publish_doorbell(core_id, [&] {
+            volatile uint64_t *dmb =
+                reinterpret_cast<volatile uint64_t *>(get_reg_ptr(reg_addr, RegId::DATA_MAIN_BASE));
+            uint64_t tk = static_cast<uint64_t>(token);
+            *dmb = (tk << 32) | tk;  // 64-bit STR: high=low=token releases the gated AICore
+        });
     }
 
-    inline void ring_staged_doorbell_bits(int word, uint64_t bits) {
+    inline bool ring_staged_doorbell_bits(int word, uint64_t bits) {
         while (bits != 0) {
             int core_id = word * 64 + __builtin_ctzll(bits);
             bits &= bits - 1;
-            ring_one_doorbell(
-                early_dispatch_doorbell_table[core_id].addr, early_dispatch_doorbell_table[core_id].token
-            );
+            const auto &doorbell = early_dispatch_doorbell_table[core_id];
+            if (!ring_one_doorbell(core_id, doorbell.addr, doorbell.token)) return false;
         }
+        return true;
     }
 
     static inline uint64_t claim_all_staged_doorbell_bits(std::atomic<uint64_t> &mask) {
@@ -930,11 +938,9 @@ struct SchedulerState {
         return force_gate || early_dispatch_state == EARLY_DISPATCH_STAGING;
     }
 
-    static inline bool
-    ring_claimed_local_doorbell(uint64_t claimed_word, int core_id, uint64_t reg_addr, uint32_t token) {
+    inline bool ring_claimed_local_doorbell(uint64_t claimed_word, int core_id, uint64_t reg_addr, uint32_t token) {
         if ((claimed_word & (1ULL << (core_id & 63))) == 0) return false;
-        ring_one_doorbell(reg_addr, token);
-        return true;
+        return ring_one_doorbell(core_id, reg_addr, token);
     }
 
     static inline bool try_claim_early_dispatch_launch(TaskPayload &payload) {
@@ -949,17 +955,12 @@ struct SchedulerState {
         slot_state.payload->published_block_count.fetch_add(static_cast<int16_t>(count), std::memory_order_seq_cst);
     }
 
-    inline void ring_all_staged_doorbells(ChipTaskSlotState &slot_state) {
+    inline bool ring_all_staged_doorbells(ChipTaskSlotState &slot_state) {
         for (int w = 0; w < EARLY_DISPATCH_CORE_MASK_WORDS; w++) {
             uint64_t bits = slot_state.payload->staged_core_mask[w].load(std::memory_order_seq_cst);
-            while (bits != 0) {
-                int core_id = w * 64 + __builtin_ctzll(bits);
-                bits &= bits - 1;
-                ring_one_doorbell(
-                    early_dispatch_doorbell_table[core_id].addr, early_dispatch_doorbell_table[core_id].token
-                );
-            }
+            if (!ring_staged_doorbell_bits(w, bits)) return false;
         }
+        return true;
     }
 
     static inline bool try_claim_early_sync_drain(TaskPayload &payload) {
@@ -1022,7 +1023,7 @@ struct SchedulerState {
         if (slot_state.payload->early_dispatch_state.load(std::memory_order_seq_cst) != EARLY_DISPATCH_DISPATCHED)
             return false;
         if (!try_claim_early_dispatch_launch(*slot_state.payload)) return false;
-        ring_all_staged_doorbells(slot_state);
+        if (!ring_all_staged_doorbells(slot_state)) return false;
         wmb();
         slot_state.payload->early_dispatch_launch_state.store(
             EARLY_DISPATCH_LAUNCH_COMPLETE, std::memory_order_release
@@ -1137,7 +1138,9 @@ struct SchedulerState {
         } else {
             for (int w = 0; w < EARLY_DISPATCH_CORE_MASK_WORDS; w++) {
                 uint64_t owned = claim_all_staged_doorbell_bits(slot_state.payload->staged_core_mask[w]);
-                ring_staged_doorbell_bits(w, owned);
+                // Retirement rejected a claimed doorbell. Do not mark launch
+                // complete, propagate dispatch, or fall back to the ready queue.
+                if (!ring_staged_doorbell_bits(w, owned)) return true;
             }
             wmb();
             slot_state.payload->early_dispatch_launch_state.store(

@@ -80,7 +80,7 @@ extern "C" bool aicpu_accept_runtime_terminal(RunTerminalSelection selection, co
 class SchedulerContextTestPeer {
 public:
     static void report_local_failure(SharedMemoryHeader &header) {
-        SchedulerContext::latch_scheduler_error(&header, 1, SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
+        latch_scheduler_error(&header, 1, SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
     }
     static LoopAction check_cancel(SchedulerContext &context, SharedMemoryHeader &header) {
         context.completed_.store(false);
