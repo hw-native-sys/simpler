@@ -44,18 +44,15 @@ void Orchestrator::init(
 bool Orchestrator::is_terminal(RunPhase phase) { return phase == RunPhase::COMPLETED || phase == RunPhase::FAILED; }
 
 namespace {
-bool matches_retained_mpi_domain(
-    const TaskSlotState &task, const RunState::DomainIdentity &domain, WorkerManager &manager
+bool matches_mpi_member(
+    const TaskSlotState &task, int32_t member, const RunState::DomainIdentity &domain, WorkerManager &manager
 ) {
-    const auto &sidecar = task.remote_sidecar;
-    const auto &args = task.task_args;
-    if (task.worker_type != WorkerType::NEXT_LEVEL || task.callable.kind != CallableKind::CHIP_CALLABLE ||
-        task.callable.target_namespace != TargetNamespace::LOCAL_CHIP || task.target_worker_ids.size() != 1 ||
-        sidecar.stage_bytes || !sidecar.inline_payload.empty() || !args.ccu_bindings().empty() ||
-        sidecar.domain_contexts.empty() || sidecar.tensors.size() != static_cast<size_t>(args.tensor_count())) {
+    const auto &sidecar = task.remote_sidecar_for(member);
+    const auto &args = task.args(member);
+    if (!sidecar.inline_payload.empty() || !args.ccu_bindings().empty() || sidecar.domain_contexts.empty() ||
+        sidecar.tensors.size() != static_cast<size_t>(args.tensor_count()))
         return false;
-    }
-    const int32_t chip = task.target_worker_ids.front();
+    const int32_t chip = task.target_worker_id(member);
     const auto *worker = manager.get_worker_by_id(WorkerType::NEXT_LEVEL, chip);
     if (!worker || worker->caps().kind != WorkerEndpointKind::REMOTE_L2) return false;
     // Submission validates Device references and pins shared Host mappings.
@@ -66,8 +63,8 @@ bool matches_retained_mpi_domain(
         const auto &buffer = args.tensor(i).buffer;
         if (args.transfer(i) == TensorTransfer::MAP || !buffer.nbytes || !buffer.identity.generation) return false;
         if (!tensor.present) {
-            if (!sidecar.prepare_host || index >= sidecar.host_fds.size() || sidecar.host_fds[index] < 0 ||
-                buffer.backend_kind != static_cast<uint8_t>(BackendKind::FORK_SHM)) {
+            if (!task.remote_sidecar_for(0).prepare_host || index >= sidecar.host_fds.size() ||
+                sidecar.host_fds[index] < 0 || buffer.backend_kind != static_cast<uint8_t>(BackendKind::FORK_SHM)) {
                 return false;
             }
         } else if (buffer.backend_kind != static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR) ||
@@ -80,6 +77,20 @@ bool matches_retained_mpi_domain(
         return binding.generation && binding.scalar_index < static_cast<uint32_t>(args.scalar_count()) &&
                std::tie(binding.owner_instance_id, binding.domain_id, binding.generation) == domain;
     });
+}
+
+bool matches_retained_mpi_domain(
+    const TaskSlotState &task, const RunState::DomainIdentity &domain, WorkerManager &manager
+) {
+    // The first sidecar owns the group's Host reservation. Bindings and FDs are per member.
+    if (task.worker_type != WorkerType::NEXT_LEVEL || task.callable.kind != CallableKind::CHIP_CALLABLE ||
+        task.callable.target_namespace != TargetNamespace::LOCAL_CHIP || task.remote_sidecar_for(0).stage_bytes ||
+        task.target_worker_ids.size() != static_cast<size_t>(task.group_size()))
+        return false;
+    for (int32_t i = 0; i < task.group_size(); ++i) {
+        if (!matches_mpi_member(task, i, domain, manager)) return false;
+    }
+    return true;
 }
 
 void check_cancel_cleanup(const RunState &run) {

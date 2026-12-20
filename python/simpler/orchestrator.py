@@ -64,6 +64,7 @@ from .task_interface import (
     TaskCompletion,
     TaskHandle,
     TensorTransfer,
+    _bind_spmd_domain_slots,
     _empty_remote_sidecar_for,
     _remote_sidecar_for,
     _RemoteTaskArgsSidecar,
@@ -490,10 +491,15 @@ class Orchestrator:
                 digest, kind, target_namespace, c_args, cfg, cpp_worker_id, final_worker_ids, remote_sidecar, completion
             )
 
-    def _expand_spmd(self, args: SpmdTaskArgs, workers: list[int]) -> list[TaskArgs]:
-        if self._worker is not None:
+    def _expand_spmd(self, args: SpmdTaskArgs, workers: list[int], remote_chips: list[bool]) -> list[TaskArgs]:
+        direct_mpi = any(remote_chips)
+        if direct_mpi:
+            session = self._worker._mpi_direct_session if self._worker is not None else None
+            if not all(remote_chips) or session is None or session.topology.controller_level != 3:
+                raise ValueError("SpmdTaskArgs requires local CHIPs or a standalone Direct MPI L3-to-L2 group")
+        elif self._worker is not None:
             if self._worker.level != 3:
-                raise ValueError("SpmdTaskArgs requires a local L3-to-L2 CHIP submission")
+                raise ValueError("SpmdTaskArgs requires an L3-to-L2 CHIP submission")
             for rank, target in enumerate(workers):
                 if target >= len(self._worker._chip_shms):
                     raise ValueError(f"SpmdTaskArgs rank {rank}: no local CHIP worker {target}")
@@ -506,6 +512,10 @@ class Orchestrator:
             domain._require_ready()
             if self.get_domain(ref) is not domain:
                 raise ValueError(f"SpmdTaskArgs: stale or foreign domain {domain.name!r}")
+            if direct_mpi:
+                # L2 resolves its own addresses from the same sidecars as an explicit Group.
+                contexts.append([0] * len(workers))
+                continue
             row = []
             for rank, target in enumerate(workers):
                 ctx = domain.contexts.get(target)
@@ -515,7 +525,10 @@ class Orchestrator:
                     )
                 row.append(ctx.device_ctx)
             contexts.append(row)
-        return self._spmd_expander.expand(plan, workers, contexts)
+        members = self._spmd_expander.expand(plan, workers, contexts)
+        if direct_mpi and domains:
+            _bind_spmd_domain_slots(plan, domains, workers, members)
+        return members
 
     def submit_next_level_group(  # noqa: PLR0912 -- linear per-member sidecar + eligibility + kind4-provenance passes, one branch each
         self,
@@ -526,10 +539,11 @@ class Orchestrator:
         workers: list,
         ccu_bindings=None,
     ) -> TaskHandle:
-        """Submit one group DAG node from a list of TaskArgs or a local CHIP template.
+        """Submit one group DAG node from a list of TaskArgs or a CHIP template.
 
         A single ``SpmdTaskArgs`` selects tensor descriptors by logical rank
-        and resolves domain resources by worker ID. The full group must pass
+        and resolves domain resources by worker ID for local or standalone
+        Direct MPI L3-to-L2 submissions. The full group must pass
         the same validation as an explicit list before it can be published.
 
         ``workers`` contains the exact stable NEXT_LEVEL worker id for each
@@ -595,9 +609,9 @@ class Orchestrator:
         if ccu_bindings is not None and any(remote_chips):
             raise ValueError("ccu_bindings require local CHIP submissions")
         if isinstance(args_list, SpmdTaskArgs):
-            if target_namespace != "LOCAL_CHIP" or any(remote_chips):
-                raise ValueError("SpmdTaskArgs requires a local L3-to-L2 CHIP submission")
-            args_list = self._expand_spmd(args_list, worker_ids)
+            if target_namespace != "LOCAL_CHIP":
+                raise ValueError("SpmdTaskArgs requires an L3-to-L2 CHIP submission")
+            args_list = self._expand_spmd(args_list, worker_ids, remote_chips)
         c_args_list = []
         explicit_remote_sidecars = []
         has_explicit_remote_sidecar = False

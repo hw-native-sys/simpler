@@ -564,6 +564,8 @@ public:
     virtual ~WorkerEndpoint() = default;
 
     virtual const WorkerEndpointCaps &caps() const = 0;
+    // A staged group cannot perform first-use Host imports on the ordered command lane.
+    virtual bool group_host_ready(const TaskArgs &, const RemoteTaskArgsSidecar &) const { return false; }
     virtual const char *task_publication_blocker() { return nullptr; }
 
     // Every endpoint is progress-driven by the Scheduler without a blocking
@@ -986,6 +988,9 @@ public:
     }
     void request_observation(RunId run_id) { endpoint_->request_observation(run_id); }
     void request_peer_cancel(RunId run_id);
+    bool group_host_ready(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar) const {
+        return endpoint_->group_host_ready(args, sidecar);
+    }
     const char *task_publication_blocker() { return endpoint_->task_publication_blocker(); }
     const WorkerEndpointCaps &caps() const;
     int32_t worker_id() const;

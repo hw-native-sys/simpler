@@ -26,6 +26,14 @@ def install(root):
         marker = args.scalar(1)
         if not marker:
             return submit(worker, target, args, config, **kwargs)
+        # A scalar sent in logical worker order must reach the matching domain
+        # member even when the second group reverses its worker list.
+        (state,) = worker._global_node_domains.values()
+        context = state.contexts[0]
+        slot, rank = divmod(marker - 1, 2)
+        assert rank == context.domain_rank
+        assert args.scalar(0) == context.device_ctx
+        assert args.tensor(2).buffer.identity == context.buffers[f"gate{slot}"].identity
         with worker._child_prov_lock:
             address = worker._child_alloc.get(args.tensor(2).buffer.identity).base
         local = args._with_scalar_values([args.scalar(0), address])

@@ -1013,7 +1013,7 @@ TaskArgs.snapshot_for_replay = _task_args_snapshot_for_replay
 
 
 class SpmdTaskArgs(_ti_module.SpmdTaskArgs):
-    """One local L3 CHIP argument template for an ordered group of workers.
+    """One L3 CHIP argument template for an ordered group of workers.
 
     Add tensors before scalars and domain contexts. Each scalar slot accepts
     one value or a list/tuple in worker order. The template holds
@@ -1039,6 +1039,23 @@ class SpmdTaskArgs(_ti_module.SpmdTaskArgs):
         with self._domain_lock:
             index, _ = self._domains.setdefault(domain, (len(self._domains), ref))
             self._add_domain_index(index)
+
+
+def _bind_spmd_domain_slots(plan, domains, workers: list[int], members: list[TaskArgs]) -> None:
+    """Bind only the native template's domain slots. An ordinary scalar can also be zero."""
+    slots = plan._domain_slots()
+    for rank, (target, member) in enumerate(zip(workers, members)):
+        storage = _storage_for_remote_task_args(member)
+        for scalar_index, domain_index in slots:
+            domain, (_, ref) = domains[domain_index]
+            domain_rank = domain._domain_ranks.get(target)
+            if domain_rank is None:
+                raise ValueError(f"SpmdTaskArgs rank {rank}, worker {target}: no member in domain {domain.name!r}")
+            storage.domain_contexts.append(
+                _DomainContextBinding(
+                    ref.owner_instance_id, ref.domain_id, ref.generation, domain_rank, scalar_index, domain
+                )
+            )
 
 
 def _remote_tensor_nbytes(shape: tuple[int, ...], dtype: DataType) -> int:

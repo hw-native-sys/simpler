@@ -660,6 +660,13 @@ public:
         return caps_;
     }
 
+    std::atomic<bool> group_fd_imported{true};
+    mutable std::atomic<size_t> group_fd_checks{0};
+    bool group_host_ready(const TaskArgs &, const RemoteTaskArgsSidecar &) const override {
+        ++group_fd_checks;
+        return group_fd_imported.load();
+    }
+
     size_t caps_call_count() const { return caps_call_count_.load(std::memory_order_relaxed); }
 
     void request_peer_cancel(RunId run_id) override { cancelled_run.store(run_id); }
@@ -3817,11 +3824,20 @@ struct DirectMpiEarlyLaunchFixture : public EarlyLaunchProgressSchedulerFixture 
     WorkerEndpointKind endpoint_kind() const override { return WorkerEndpointKind::REMOTE_L2; }
     uint8_t outputs[2][2]{};
 
-    RunId submit_mpi_pair(uint64_t generation, bool held, bool stale_binding = false) {
+    enum class Form { Singles, Group, ReversedGroup };
+    Form predecessor = Form::Singles;
+    Form successor = Form::Singles;
+
+    RunId submit_mpi_pair(Form form, uint64_t generation, bool held, bool stale_binding = false) {
         const RunId run = orchestrator.begin_run(held, /*enqueue_before_success=*/held);
-        for (int32_t chip : {0, 1}) {
-            TaskArgs args;
-            RemoteTaskArgsSidecar sidecar;
+        std::vector<int32_t> chips{0, 1};
+        if (form == Form::ReversedGroup) std::reverse(chips.begin(), chips.end());
+        std::vector<TaskArgs> members(chips.size());
+        std::vector<RemoteTaskArgsSidecar> sidecars(chips.size());
+        for (size_t i = 0; i < chips.size(); ++i) {
+            const int32_t chip = chips[i];
+            auto &args = members[i];
+            auto &sidecar = sidecars[i];
             // The endpoint consumes only scheduling events. Use distinct stand-in
             // descriptors for a Device input and a previously imported Host output.
             const uint64_t id = 4 * run + static_cast<uint64_t>(chip);
@@ -3850,7 +3866,12 @@ struct DirectMpiEarlyLaunchFixture : public EarlyLaunchProgressSchedulerFixture 
             sidecar.host_fds = {-1, 2};
             const auto bound_generation = stale_binding && chip == 1 ? generation + 1 : generation;
             sidecar.domain_contexts.push_back({{1}, 71, bound_generation, static_cast<uint32_t>(chip), 0});
-            orchestrator.submit_next_level(C(1), args, config, chip, {chip}, sidecar);
+            if (form == Form::Singles) orchestrator.submit_next_level(C(1), args, config, chip, {chip}, sidecar);
+        }
+        if (form != Form::Singles) {
+            orchestrator.submit_next_level_group(
+                C(1), std::move(members), config, chips, {{chips[0]}, {chips[1]}}, sidecars
+            );
         }
         const RunState::DomainIdentity domain{std::array<uint8_t, 8>{1}, 71, generation};
         orchestrator.seal_run_resources(run, {}, /*complete=*/false, /*runtime_resources_retained=*/true, domain);
@@ -3860,18 +3881,49 @@ struct DirectMpiEarlyLaunchFixture : public EarlyLaunchProgressSchedulerFixture 
 
     void prepare_mpi_successor(uint64_t generation, bool held = false, bool stale_binding = false) {
         orchestrator.set_comm_execution_fence(71, true);
-        first = submit_mpi_pair(1, false);
+        first = submit_mpi_pair(predecessor, 1, false);
         for (auto *endpoint : endpoints)
             ASSERT_TRUE(endpoint->wait_submitted(1));
-        second = submit_mpi_pair(generation, held, stale_binding);
+        second = submit_mpi_pair(successor, generation, held, stale_binding);
         for (auto *endpoint : endpoints) {
             ASSERT_TRUE(endpoint->wait_submitted(2));
             ASSERT_TRUE(endpoint->submitted().back().prepare_only);
             endpoint->emit(WorkerProgressKind::ACCEPTED, endpoint->submitted().front());
         }
+        if (successor != Form::Singles) {
+            const auto left = endpoint0->submitted().back();
+            const auto right = endpoint1->submitted().back();
+            EXPECT_EQ(left.task_slot, right.task_slot);
+            EXPECT_EQ(left.group_index, successor == Form::ReversedGroup ? 1 : 0);
+            EXPECT_EQ(right.group_index, successor == Form::ReversedGroup ? 0 : 1);
+        }
         orchestrator.wait_run_accepted(first);
         ASSERT_NO_FATAL_FAILURE(stage_chip(0));
         expect_no_early_activation();
+    }
+
+    void check_stale_binding() {
+        ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1, /*held=*/false, /*stale_binding=*/true));
+        ASSERT_NO_FATAL_FAILURE(stage_chip(1));
+        expect_no_early_activation();
+        finish_first(1);
+        for (auto *endpoint : endpoints)
+            ASSERT_TRUE(endpoint->wait_activated(second));
+        drain();
+    }
+
+    void check_success_dependency() {
+        ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1, /*held=*/true));
+        ASSERT_NO_FATAL_FAILURE(stage_chip(1));
+        EXPECT_TRUE(orchestrator.held_enqueue_run_ids().empty());
+        expect_no_early_activation();
+        finish_first(1);
+        ASSERT_TRUE(orchestrator.wait_run_for(first, 3.0));
+        expect_no_early_activation();
+        orchestrator.resolve_held_run(second, true);
+        for (auto *endpoint : endpoints)
+            ASSERT_TRUE(endpoint->wait_activated(second));
+        drain();
     }
 };
 
@@ -3890,27 +3942,67 @@ TEST_F(DirectMpiEarlyLaunchFixture, DifferentGenerationWaitsForPromotion) {
     drain();
 }
 
-TEST_F(DirectMpiEarlyLaunchFixture, StaleBindingOnOneChipPreventsEarlyActivationOfBoth) {
-    ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1, /*held=*/false, /*stale_binding=*/true));
-    ASSERT_NO_FATAL_FAILURE(stage_chip(1));
-    expect_no_early_activation();
-    finish_first(1);
-    for (auto *endpoint : endpoints)
-        ASSERT_TRUE(endpoint->wait_activated(second));
-    drain();
+TEST_F(DirectMpiEarlyLaunchFixture, StaleBindingOnOneChipPreventsEarlyActivationOfBoth) { check_stale_binding(); }
+
+TEST_F(DirectMpiEarlyLaunchFixture, MatchingDomainHonorsSuccessDependency) { check_success_dependency(); }
+
+TEST_F(DirectMpiEarlyLaunchFixture, ReversedGroupActivatesAfterBothMembersPrepare) {
+    predecessor = Form::Group;
+    successor = Form::ReversedGroup;
+    ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1));
+    activate_and_drain();
 }
 
-TEST_F(DirectMpiEarlyLaunchFixture, MatchingDomainHonorsSuccessDependency) {
-    ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1, /*held=*/true));
-    ASSERT_NO_FATAL_FAILURE(stage_chip(1));
-    EXPECT_TRUE(orchestrator.held_enqueue_run_ids().empty());
-    expect_no_early_activation();
-    finish_first(1);
-    ASSERT_TRUE(orchestrator.wait_run_for(first, 3.0));
-    expect_no_early_activation();
-    orchestrator.resolve_held_run(second, true);
+TEST_F(DirectMpiEarlyLaunchFixture, GroupCanActivateBehindSingles) {
+    successor = Form::ReversedGroup;
+    ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1));
+    activate_and_drain();
+}
+
+TEST_F(DirectMpiEarlyLaunchFixture, SinglesCanActivateBehindGroup) {
+    predecessor = Form::ReversedGroup;
+    ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1));
+    activate_and_drain();
+}
+
+TEST_F(DirectMpiEarlyLaunchFixture, StaleBindingOnSecondGroupMemberBlocksBothActivations) {
+    predecessor = Form::ReversedGroup;
+    successor = Form::Group;
+    check_stale_binding();
+}
+
+TEST_F(DirectMpiEarlyLaunchFixture, GroupHonorsSuccessDependency) {
+    predecessor = Form::Group;
+    successor = Form::ReversedGroup;
+    check_success_dependency();
+}
+
+TEST_F(DirectMpiEarlyLaunchFixture, ColdFdOnLastMemberKeepsEntireGroupAtFifoHead) {
+    orchestrator.set_comm_execution_fence(71, true);
+    first = submit_mpi_pair(Form::Singles, 1, false);
+    for (auto *endpoint : endpoints) {
+        ASSERT_TRUE(endpoint->wait_submitted(1));
+        endpoint->emit(WorkerProgressKind::ACCEPTED, endpoint->submitted().front());
+    }
+    orchestrator.wait_run_accepted(first);
+    endpoint0->group_fd_imported.store(false);
+    uint64_t before;
+    {
+        std::scoped_lock lock(scheduler.loop_mutex());
+        before = preparable_run_query_count.load();
+        second = submit_mpi_pair(Form::ReversedGroup, 1, false);
+    }
+    ASSERT_TRUE(wait_for_preparable_scan(before));
+    EXPECT_GT(endpoint0->group_fd_checks.load(), 0u);
+    EXPECT_FALSE(ready_next.groups_empty(second));
+    EXPECT_FALSE(manager.has_staged_run(second));
     for (auto *endpoint : endpoints)
-        ASSERT_TRUE(endpoint->wait_activated(second));
+        EXPECT_EQ(endpoint->submitted().size(), 1u);
+    finish_first(1);
+    for (auto *endpoint : endpoints) {
+        ASSERT_TRUE(endpoint->wait_submitted(2));
+        EXPECT_FALSE(endpoint->submitted().back().prepare_only);
+    }
     drain();
 }
 
@@ -4726,6 +4818,18 @@ struct GroupPublicationFailureTest : ThreeChipEarlyLaunchProgressSchedulerFixtur
         if (orchestrator.run_done(run)) orchestrator.release_run(run);
     }
 };
+
+struct DirectMpiGroupPublicationFailureTest : GroupPublicationFailureTest {
+    WorkerEndpointKind endpoint_kind() const override { return WorkerEndpointKind::REMOTE_L2; }
+};
+
+TEST_F(DirectMpiGroupPublicationFailureTest, StagedMiddleRejectionCancelsPublishedPeersAndSkipsTheRest) {
+    check_failure(/*staged=*/true, /*rejected=*/1, /*endpoint_owned=*/false);
+}
+
+TEST_F(DirectMpiGroupPublicationFailureTest, StagedFailureAfterPublicationWaitsForRemoteTerminal) {
+    check_failure(/*staged=*/true, /*rejected=*/1, /*endpoint_owned=*/true);
+}
 
 struct CohortGroupPublicationFailureTest : GroupPublicationFailureTest {
     bool supports_cohort_prepare() const override { return true; }

@@ -353,13 +353,15 @@ Each worker gets its own `TaskArgs`; the node only reaches COMPLETED when all
 N finish.
 
 The Python facade also accepts a single [`SpmdTaskArgs` template](user/reference/python-api.md#spmdtaskargs)
-for a local L3-to-L2 CHIP group. Tensors can be shared, selected by position
+for a local or standalone Direct MPI L3-to-L2 CHIP group. Tensors can be shared, selected by position
 or sliced with an affine offset. Scalars can be broadcast or supplied as a
 list or tuple in worker order. The caller chooses the position and values of
 any logical shard indices and counts in the CHIP signature. The parent
 resolves each distinct communication domain against the live Worker and maps
-the submitted worker IDs to local contexts. Repeated context slots retain
-their positions in the CHIP scalar ABI.
+the submitted worker IDs to domain ranks. Local submissions use the matching
+device contexts. Direct MPI carries the domain binding in the same metadata
+as an explicit group. Each L2 resolves its own context. Repeated context
+slots retain their positions in the CHIP scalar ABI.
 
 Generated HOST callbacks pass a tensor array directly to `SpmdTaskArgs.add_tensor`
 as a list or tuple of descriptors in logical rank order. Each descriptor keeps

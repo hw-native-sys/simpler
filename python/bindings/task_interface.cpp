@@ -57,6 +57,7 @@
 #include <thread>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "arg_direction.h"
@@ -3458,6 +3459,19 @@ NB_MODULE(_task_interface, m) {
             "_snapshot",
             [](const PySpmdTaskArgs &self) {
                 return self;
+            }
+        )
+        .def(
+            "_domain_slots",
+            [](const PySpmdTaskArgs &self) {
+                std::vector<std::pair<size_t, size_t>> slots;
+                const auto &scalars = self.plan->scalars;
+                for (size_t i = 0; i < scalars.size(); ++i) {
+                    if (const auto *domain = std::get_if<SpmdTaskArgs::DomainIndex>(&scalars[i])) {
+                        slots.emplace_back(i, domain->value);
+                    }
+                }
+                return slots;
             }
         )
         .def(

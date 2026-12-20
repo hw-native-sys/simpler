@@ -804,7 +804,7 @@ Scheduler::dispatch_next_level_group(const std::optional<RunId> &run_snapshot, b
         const int32_t group_size = s.group_size();
         NextLevelGroupDispatchResult result;
         result.blocked_group_slot = slot;
-        if (prepare_only && (s.remote_sidecar_for(0).stage_bytes || s.remote_sidecar_for(0).prepare_host)) {
+        if (prepare_only && s.remote_sidecar_for(0).stage_bytes) {
             return result;
         }
         std::vector<WorkerThread *> workers;
@@ -821,8 +821,12 @@ Scheduler::dispatch_next_level_group(const std::optional<RunId> &run_snapshot, b
                 throw std::runtime_error("Scheduler::dispatch_next_level_group: duplicate target worker");
             }
             if (prepare_only) {
-                if (worker->caps().kind != WorkerEndpointKind::LOCAL_MAILBOX ||
+                const auto kind = worker->caps().kind;
+                if ((kind != WorkerEndpointKind::LOCAL_MAILBOX && kind != WorkerEndpointKind::REMOTE_L2) ||
                     !can_stage_on_worker(s.run_id, worker, worker_id))
+                    return result;
+                if (s.remote_sidecar_for(0).prepare_host &&
+                    !worker->group_host_ready(s.args(i), s.remote_sidecar_for(i)))
                     return result;
                 workers.push_back(worker);
                 continue;
@@ -872,7 +876,7 @@ Scheduler::dispatch_next_level_group(const std::optional<RunId> &run_snapshot, b
             reset_group_state_locked(s, GroupMemberState::RUNNING);
             // Hold even an inline peer until all members have staged their inputs.
             if (bytes) staged_bytes_.fetch_add(bytes);
-            if (s.remote_sidecar_for(0).prepare_host) s.pending_host_prepares = group_size;
+            if (!prepare_only && s.remote_sidecar_for(0).prepare_host) s.pending_host_prepares = group_size;
         }
         bool cohort_group = !prepare_only && group_size >= 2;
         for (int32_t i = 0; i < group_size && cohort_group; ++i) {
@@ -881,7 +885,7 @@ Scheduler::dispatch_next_level_group(const std::optional<RunId> &run_snapshot, b
         for (int32_t i = 0; i < group_size; ++i) {
             dispatch_claimed(workers[i], WorkerDispatch{slot, i}, prepare_only, /*active_prepare=*/cohort_group);
             if (!s.group_failed.load(std::memory_order_acquire)) continue;
-            if (!std::all_of(workers.begin(), workers.end(), [](const WorkerThread *worker) {
+            if (!prepare_only && !std::all_of(workers.begin(), workers.end(), [](const WorkerThread *worker) {
                     return worker->caps().kind == WorkerEndpointKind::LOCAL_MAILBOX;
                 }))
                 continue;
