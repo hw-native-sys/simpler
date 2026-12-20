@@ -433,3 +433,79 @@ HT 开 PGO，预热 4 轮后计时 100 轮，每轮取较晚发射的 rank。LL 
 | [tests/ut/py/a5/nohardware/test_percounter_placement_bound.py](../../../tests/ut/py/a5/nohardware/test_percounter_placement_bound.py) | 下界模型单测 | 构造完整、缺失或矛盾的泳道 → 检查时长及拒绝条件 |
 | [tests/ut/py/test_dsv41_benchmark.py](../../../tests/ut/py/test_dsv41_benchmark.py) | 回放单测 | 替换 MoE callable 或指定错误运行时 → 派发前拒绝 |
 | [docs/zh-cn/investigations/percounter-v2-integration-plan.md](../../../docs/zh-cn/investigations/percounter-v2-integration-plan.md) | 集成计划和实验记录 | 保留历史配置、超时修复和当前 Host 判定结果，按日期与配置区分 |
+
+<a id="order-and-floor"></a>
+## 13. 为什么 PerCounter 2.0 不再靠全局顺序防死锁
+
+**给任务排序并不必然需要 floor。** 排序可以帮助核挑选值得先做的工作。如果调度器还靠这个顺序防止核互相等待，就必须保证各核不会漏掉更早、且需要自己参与的协作任务。
+
+### 13.1 每个核都优先选最小编号，为什么还会互等
+
+[旧版 PerCounter](https://github.com/hw-native-sys/simpler/blob/5ae08bc2a62c372c1278e8f1b495c06153b492bc/src/a5/runtime/percounter/README.md#L1-L23) 给每个任务分配一个 `global_order_id`，下文简称 rank。同一任务的所有 block 共用一个 rank。Host 把这份顺序拆成 AIC 和 AIV + MIX 两张领取表，AIC 自己领纯 AIC 任务，AIV0 领 MIX 后通过本 cluster 的 SSBUF 通知其他角色。
+
+假设有两个 cluster，T 和 U 的输入都已就绪，两个任务都要求整组到齐才能开跑。
+
+| 任务 | rank | 需要的资源 |
+| --- | --- | --- |
+| T，MIX cohort | 10 | 两个 cluster 各提供一个 AIC 和一个 AIV0 |
+| U，纯 AIC cohort | 20 | 两个 cluster 各提供一个 AIC |
+
+假设去掉 floor，只比较每个 AIC 当前看到的候选。两个 AIC 都已经领到 U，但只有 cluster 0 的 AIV0 发布了 T。
+
+| 物理核 | 看得见的候选 | 选择最小 rank 后作出的承诺 | 还缺谁 |
+| --- | --- | --- | --- |
+| cluster 0 的 AIC | T、U | 参加 T | cluster 1 的 AIC 参加 T |
+| cluster 1 的 AIC | U | 参加 U | cluster 0 的 AIC 参加 U |
+
+两个核都遵守了排序规则，却作出了相反的选择。如果承诺不能撤销，即使 T 随后出现，两个 AIC 也无法兑现各自的承诺。这个例子展示了旧版检查要排除的情况。
+
+### 13.2 floor 补上了哪条信息
+
+`global_order_id` 回答“已看到的任务谁排在前面”。`floor` 给出一个下界，回答“从这个来源还可能发现多早的协作任务”。它不表示任务的输入已就绪或计算已完成。
+
+| 旧版检查 | 谁维护 | 要排除的情况 |
+| --- | --- | --- |
+| `mix_floor` | AIV0 推进 MIX 领取位置，将下界发布到 SSBUF 的 `mix_floor_rank` | 本 cluster 可能还有更早的 MIX 尚未被当前核发现 |
+| `cohort_floor` | 每个核跟踪自己领取表中纯 AIC 或纯 AIV 的同步任务 | 自己仍可能领到更早的纯 cohort |
+
+在上例中，cluster 1 的 AIC 即使只看到 U，仍会因为 `mix_floor = 10 < 20` 暂缓承诺。旧版先读 MIX 下界，再检查该下界对应的已发布记录，防止错过刚刚发布的 T。
+
+```text
+取已发现的协作任务中 rank 最小的候选 t
+如果 t 输入已就绪，且没有应当先执行的普通任务
+    如果 mix_floor >= t.rank 且 cohort_floor >= t.rank
+        承诺参加 t
+```
+
+这里简化了已承诺任务的处理。可对照旧版的[下界计算与发布](https://github.com/hw-native-sys/simpler/blob/5ae08bc2a62c372c1278e8f1b495c06153b492bc/src/a5/runtime/percounter/aicore/lane_loop.h#L1306-L1354)和[候选选择与承诺](https://github.com/hw-native-sys/simpler/blob/5ae08bc2a62c372c1278e8f1b495c06153b492bc/src/a5/runtime/percounter/aicore/lane_loop.h#L1504-L1617)。
+
+即使改成单队列，先领到 T、后领到 U，也不保证所有核先承诺 T。如果派发方已经保证冲突任务按序获得所需资源，或参与者事先知道完整的协作顺序，就可以省去各核对未知候选的检查。
+
+### 13.3 同步协议为什么复杂
+
+AICore 进入 kernel 后，碰到等待也无法暂停它去执行另一个 kernel。如果两个协作任务都需要 AIV0 和 AIV1，AIV0 先进入一个任务、AIV1 先进入另一个任务，双方又在 kernel 内等对方，就会互相卡住。
+
+旧版还希望用普通计算掩盖汇合等待。它把领取、承诺参加和真正进入 kernel 分成了三个时刻，每次提前做决定都需要保留相应的状态。
+
+| 希望提前做什么 | 因此需要解决什么 | 旧版机制 |
+| --- | --- | --- |
+| 输入未齐就领票 | 记住多个候选各自还在等谁 | 本核的待执行槽（pending slots） |
+| 其他领取来源尚未扫完就承诺参与 | 排除尚未发现的更早协作任务 | 全局 rank 和两个 floor |
+| 承诺参加 MIX 后继续做普通工作 | 区分“答应参加”和“已经空闲，可以开跑” | `enter_ready` 和 `enter_idle` |
+| 多个 block 分别报到 | 确认每个 block 只报到一次，整组到齐再放行 | START 计数和 MIX 的 `start_arrived`、`start_ready` |
+
+### 13.4 PerCounter 2.0 如何把排序和防死锁分开
+
+2.0 保留 Calendar 的原执行计划。动态池只尝试输入已就绪的工作，协作任务在凑齐资源前允许整次尝试取消。参与者确认后必须等本轮决定，不能自行离队或同时承诺另一项独立的协作工作。
+
+| 路径 | 资源没凑齐时 | 什么时候可以动态执行 |
+| --- | --- | --- |
+| [独立 MIX](#mix) | 代表收不齐 ACK 就取消邀请 | 本 cluster 角色齐全且抢到该 block 的 `owner` |
+| [纯 cohort](#cohort) | 可撤销本轮报名。原日历到达也可以决定整组走 `HOME` | 最后一名参与者将整组提交为 `DYNAMIC` |
+| [MIX cohort](#both) | 整组报名撤销或转为 `HOME` 后，代表取消本地邀请 | 每个 cluster 先凑齐角色，再由足够多的 cluster 一起提交 |
+
+上例的 T 和 U 都是全宽 cohort，按[当前宽度判据](#host)直接保留在日历里。对于可入池的非全宽组，即使两组各凑到一半，也可以撤销报名并释放资源。已提交的整组不能撤销。
+
+**今后仍可用排序改善性能。** 例如在已就绪的候选中优先尝试关键路径上的任务，凑不齐就释放资源、尝试其他工作。只要晚发现高优先级任务也能保证所有任务继续推进，就无需为排序重新维护 floor。这是可选策略，当前没有新增按全局 rank 选票的逻辑。
+
+上述保证仍依赖[第 10 节的前提](#limits)，包括原日历能推进、影响进度的依赖已声明，以及 kernel 能在分配给它的资源上完成。
