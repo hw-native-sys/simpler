@@ -188,6 +188,7 @@ tmr_case(test_task_id.cpp ARCHS a2a3 SCOPE common)
 tmr_case(test_trb_runtime_temp_buffer.cpp
     SOURCES
         ${SIMPLER_SRC}/@arch@/runtime/tensormap_and_ringbuffer/host/runtime_maker.cpp
+        ${TMR_SHARED_HOST_DIR}/worker_layout.cpp
         ${SIMPLER_SRC}/@arch@/runtime/tensormap_and_ringbuffer/runtime/shared/runtime.cpp
         ${SIMPLER_SRC}/common/platform/shared/host/platform_compile_info.cpp
     INCLUDES ${SIMPLER_SRC}/@arch@/runtime/tensormap_and_ringbuffer/host ${SIMPLER_SRC}/common/worker)

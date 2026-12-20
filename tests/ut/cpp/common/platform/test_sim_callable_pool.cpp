@@ -105,8 +105,7 @@ extern "C" bool runtime_uses_callable_entry_table_impl() { return g_uses_entry_t
 
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi * /*api*/, const ChipStorageTaskArgs * /*orch_args*/, void * /*host_orch_func_ptr*/,
-    const ArgDirection * /*signature*/, int /*sig_count*/, const uint64_t * /*ring_task_window*/,
-    const uint64_t * /*ring_heap*/, const uint64_t * /*ring_dep_pool*/
+    const ArgDirection * /*signature*/, int /*sig_count*/, const WorkerLayout *
 ) {
     ++g_bind_impl_calls;
     // Read the reference through the descriptor the delegate is handed, which
@@ -414,10 +413,10 @@ TEST_F(SimCallablePoolTest, DedupedCallableIdsShareOneTable) {
     EXPECT_EQ(v.dlopen_handles, 1u) << "the second registration dedups rather than loading again";
 
     Runtime runtime;
-    ASSERT_EQ(runner_.bind_callable_to_runtime(runtime, 7, nullptr, nullptr, nullptr, nullptr, nullptr), 0);
+    ASSERT_EQ(runner_.bind_callable_to_runtime(runtime, 7, nullptr, nullptr), 0);
     const uint64_t from_first = runtime.dev.callable_table_addr_;
     const uint64_t entry_from_first = runtime.callable_entry_table_addr();
-    ASSERT_EQ(runner_.bind_callable_to_runtime(runtime, 9, nullptr, nullptr, nullptr, nullptr, nullptr), 0);
+    ASSERT_EQ(runner_.bind_callable_to_runtime(runtime, 9, nullptr, nullptr), 0);
     EXPECT_EQ(runtime.dev.callable_table_addr_, from_first);
     EXPECT_EQ(runtime.callable_entry_table_addr(), entry_from_first);
     EXPECT_EQ(v.object_table_dev, from_first);
@@ -451,7 +450,7 @@ TEST_F(SimCallablePoolTest, RebindingInstallsEachCallablesOwnReference) {
     for (int round = 0; round < 2; ++round) {
         SCOPED_TRACE(round);
 
-        ASSERT_EQ(runner_.bind_callable_to_runtime(runtime, 1, nullptr, nullptr, nullptr, nullptr, nullptr), 0);
+        ASSERT_EQ(runner_.bind_callable_to_runtime(runtime, 1, nullptr, nullptr), 0);
         EXPECT_EQ(runtime.dev.callable_table_addr_, va.object_table_dev);
         EXPECT_EQ(runtime.dev.callable_table_len_, 2u);
         EXPECT_EQ(runtime.callable_entry_table_addr(), va.entry_table_dev);
@@ -459,7 +458,7 @@ TEST_F(SimCallablePoolTest, RebindingInstallsEachCallablesOwnReference) {
         EXPECT_EQ(runtime.get_function_bin_addr(1), va.object_table[1]);
         EXPECT_EQ(runtime.get_active_callable_id(), 1);
 
-        ASSERT_EQ(runner_.bind_callable_to_runtime(runtime, 2, nullptr, nullptr, nullptr, nullptr, nullptr), 0);
+        ASSERT_EQ(runner_.bind_callable_to_runtime(runtime, 2, nullptr, nullptr), 0);
         EXPECT_EQ(runtime.dev.callable_table_addr_, vb.object_table_dev);
         EXPECT_EQ(runtime.dev.callable_table_len_, 1u);
         EXPECT_EQ(runtime.callable_entry_table_addr(), vb.entry_table_dev);
@@ -482,12 +481,12 @@ TEST_F(SimCallablePoolTest, ABindAgainstAnUnregisteredIdLeavesNoReference) {
     ASSERT_EQ(register_host_orch(4, chip, nullptr), 0);
 
     Runtime runtime;
-    ASSERT_EQ(runner_.bind_callable_to_runtime(runtime, 4, nullptr, nullptr, nullptr, nullptr, nullptr), 0);
+    ASSERT_EQ(runner_.bind_callable_to_runtime(runtime, 4, nullptr, nullptr), 0);
     ASSERT_NE(runtime.dev.callable_table_addr_, 0u);
 
     ASSERT_EQ(runner_.unregister_callable(4), 0);
     EXPECT_EQ(runner_.pool_size(), 0u);
-    EXPECT_NE(runner_.bind_callable_to_runtime(runtime, 4, nullptr, nullptr, nullptr, nullptr, nullptr), 0);
+    EXPECT_NE(runner_.bind_callable_to_runtime(runtime, 4, nullptr, nullptr), 0);
     EXPECT_EQ(runtime.dev.callable_table_addr_, 0u)
         << "the reference into the freed block outlived the bind that failed";
     EXPECT_EQ(runtime.dev.callable_table_len_, 0u);
@@ -505,7 +504,7 @@ TEST_F(SimCallablePoolTest, ADelegateFailureIsReportedAfterTheReferenceIsInstall
 
     Runtime runtime;
     g_bind_impl_rc = -7;
-    EXPECT_EQ(runner_.bind_callable_to_runtime(runtime, 6, nullptr, nullptr, nullptr, nullptr, nullptr), -7);
+    EXPECT_EQ(runner_.bind_callable_to_runtime(runtime, 6, nullptr, nullptr), -7);
     EXPECT_EQ(g_bind_impl_seen_object_addr, v.object_table_dev);
     EXPECT_EQ(runtime.dev.callable_table_addr_, v.object_table_dev);
 }

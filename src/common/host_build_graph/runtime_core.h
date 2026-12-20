@@ -102,7 +102,7 @@ struct RuntimeArenaLayout {
     size_t off_copied_begin{0};
     size_t off_copied_end{0};
 
-    // The task-table slot count this image was built for, resolved per bind from
+    // The task-table slot count this image was built for, resolved at worker init from
     // runtime_env.ring_task_window. The device needs it to bound the pitch it
     // attaches with.
     uint64_t task_capacity{0};

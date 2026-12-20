@@ -19,6 +19,7 @@
 #include <cstdint>
 
 #include "host/host_graph_runs.h"
+#include "host/kernel_pipeline_contract.h"
 
 struct PipelineContract;
 extern "C" __attribute__((weak)) const PipelineContract *get_pipeline_contract() { return nullptr; }
@@ -39,8 +40,7 @@ __attribute__((weak)) bool graph_recorder_stand_up_storage(GraphRecording &) { r
 // described below.
 extern "C" __attribute__((weak)) int bind_callable_to_runtime_impl(
     void * /* runtime */, const void * /* api */, const void * /* orch_args */, void * /* host_orch_func_ptr */,
-    const void * /* signature */, int /* sig_count */, const uint64_t * /* ring_task_window */,
-    const uint64_t * /* ring_heap */, const uint64_t * /* ring_dep_pool */
+    const void * /* signature */, int /* sig_count */, const WorkerLayout * /* layout */
 ) {
     return -1;
 }
@@ -110,7 +110,7 @@ extern "C" __attribute__((weak)) int copy_back_run_outputs_impl(
 struct RuntimeEnv;
 struct PipelineContract;
 
-extern "C" __attribute__((weak)) int validate_program_runtime_env_impl(const RuntimeEnv * /* runtime_env */) {
+__attribute__((weak)) int resolve_worker_layout_impl(const RuntimeEnv &, WorkerLayoutPtr &, PipelineContract *) {
     return -1;
 }
 

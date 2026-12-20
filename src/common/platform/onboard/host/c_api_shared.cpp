@@ -136,7 +136,7 @@ extern "C" {
  * =========================================================================== */
 int register_callable_impl(const ChipCallable *callable, const HostApi *api, CallableArtifacts *out);
 // Runtimes with a persistent instance construct it once the worker owns its storage.
-int runtime_initialize_worker(const HostApi *, const RuntimeEnv *) __attribute__((weak));
+int runtime_initialize_worker(const HostApi *, const WorkerLayout *) __attribute__((weak));
 /**
  * Perform the device write a run's bind prepared.
  *
@@ -258,12 +258,7 @@ __attribute__((weak)) int args_dump_capture_supported_impl(void) { return 0; }
  * A runtime whose arena regions are per-run never reaches this: its successor
  * gets its own bank from the slot lease and shares nothing to rule on.
  */
-__attribute__((weak)) int prepared_run_config_compatible_impl(
-    const HostApi * /*api*/, const uint64_t * /*ring_task_window*/, const uint64_t * /*ring_heap*/,
-    const uint64_t * /*ring_dep_pool*/
-) {
-    return 0;
-}
+__attribute__((weak)) int prepared_run_config_compatible_impl(const HostApi * /*api*/) { return 0; }
 
 /* ===========================================================================
  * Context-bound HostApi functions passed to runtime implementations.
@@ -578,7 +573,8 @@ static int setup_static_arena_wrapper(
     if (runner_ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
         auto *runner = static_cast<DeviceRunnerBase *>(runner_ctx);
-        const PipelineContract *contract = active_pipeline_contract(*runner);
+        // Pool ownership is part of the static topology, including during worker initialization.
+        const PipelineContract *contract = get_pipeline_contract();
         if (contract == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
         const PipelineResource *heap = find_pipeline_resource(*contract, PTO_PIPELINE_GM_HEAP);
         const bool pooled_heap = heap != nullptr && heap->resource_class == PTO_PIPELINE_POOLED_SCRATCH;
@@ -1052,7 +1048,8 @@ int simpler_init(
 ) {
     if (ctx == NULL) return PTO_RUNTIME_ERR_INTERNAL;
     const RuntimeEnv env = runtime_env != nullptr ? *runtime_env : RuntimeEnv{};
-    if (const int status = validate_program_init_capacity(env); status != 0) return status;
+    WorkerLayoutPtr layout;
+    if (const int status = resolve_program_layout(env, layout); status != 0) return status;
 
     DeviceRunnerBase *runner = static_cast<DeviceRunnerBase *>(ctx);
 
@@ -1168,7 +1165,7 @@ int simpler_init(
         rc = runner->ensure_device_initialized();
         if (rc == 0 && runtime_initialize_worker) {
             const HostApi api(runner, 0, 0, &g_host_api_ops);
-            rc = runtime_initialize_worker(&api, &env);
+            rc = runtime_initialize_worker(&api, layout.get());
         }
     } catch (...) {
         runner->mark_teardown_unresolved();
@@ -1179,7 +1176,7 @@ int simpler_init(
         return rc;
     }
 
-    runner->complete_program_init(env);
+    runner->complete_program_init(std::move(layout));
     return 0;
 }
 
@@ -2002,7 +1999,6 @@ static int prepare_native_run(
         // HostApi the bind receives, `setup_static_arena` — reads one value with
         // one provenance. A descriptor that disagreed is reported and not used.
         NativeRunDescriptor resolved = *descriptor;
-        const RuntimeEnv &env = runner->runtime_env();
         const PipelineContract *contract = active_pipeline_contract(*runner);
         if (contract == nullptr) {
             publish_released_preparation(runtime, ctx);
@@ -2140,9 +2136,7 @@ static int prepare_native_run(
             int compatibility_rc = shares_arena_bank ? 0 : 1;
             if (shares_arena_bank) {
                 STRACE("chip.run.bind.compatibility");
-                compatibility_rc = prepared_run_config_compatible_impl(
-                    &state->host_api, env.ring_task_window, env.ring_heap, env.ring_dep_pool
-                );
+                compatibility_rc = prepared_run_config_compatible_impl(&state->host_api);
             }
             if (compatibility_rc <= 0) {
                 // A miss is normal — the successor keeps its lease and prepares
@@ -2192,10 +2186,7 @@ static int prepare_native_run(
 
         {
             STRACE("chip.run.bind");
-            rc = runner->bind_callable_to_runtime(
-                *state->runtime, callable_id, &state->host_api, args, env.ring_task_window, env.ring_heap,
-                env.ring_dep_pool
-            );
+            rc = runner->bind_callable_to_runtime(*state->runtime, callable_id, &state->host_api, args);
         }
         if (rc != 0) {
             // The bind is where both growth points live — this run's inputs and
@@ -3862,10 +3853,10 @@ int simpler_kernel_mode_init(
     // Validate the runtime's resource topology before the irreversible latch.
     // TMR resolves scratch sizes from worker capacities; HBG's per-run graph sizes are
     // determined later by host orchestration, on the common bind path.
-    const RuntimeEnv env = *runtime_env;
+    WorkerLayoutPtr layout;
     PipelineContract contract{};
     try {
-        const int contract_rc = build_kernel_pipeline_contract_impl(&env, &contract);
+        const int contract_rc = resolve_worker_layout_impl(*runtime_env, layout, &contract);
         if (contract_rc == PTO_RUNTIME_ERR_UNSUPPORTED) {
             LOG_ERROR("simpler_kernel_mode_init: kernel mode is not supported by this host runtime");
             return contract_rc;
@@ -3906,10 +3897,9 @@ int simpler_kernel_mode_init(
             runner->set_dispatcher_binary(std::move(dispatcher_vec));
         }
         rc = runner->init_kernel_context(device_id);
-        if (rc == 0) runner->initialize_kernel_capacity(env, contract);
         if (rc == 0 && runtime_initialize_worker) {
             const HostApi api(runner, 0, 0, &g_host_api_ops);
-            rc = runtime_initialize_worker(&api, &env);
+            rc = runtime_initialize_worker(&api, layout.get());
         }
         if (rc == 0) rc = runner->prepare_spare_submission_storage();
     } catch (...) {
@@ -3919,6 +3909,7 @@ int simpler_kernel_mode_init(
         runner->kernel_execution_state().poison(rc);
         return rc;
     }
+    runner->complete_kernel_init(std::move(layout), contract);
     return 0;
 }
 

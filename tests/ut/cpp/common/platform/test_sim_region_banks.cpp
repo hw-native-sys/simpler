@@ -26,8 +26,7 @@ constexpr int kSimDeviceId = 0;
 
 extern "C" const PipelineContract *get_pipeline_contract() { return &contract; }
 extern "C" int bind_callable_to_runtime_impl(
-    Runtime *, const HostApi *api, const ChipStorageTaskArgs *, void *, const ArgDirection *, int, const uint64_t *,
-    const uint64_t *, const uint64_t *
+    Runtime *, const HostApi *api, const ChipStorageTaskArgs *, void *, const ArgDirection *, int, const WorkerLayout *
 ) {
     return api->setup_static_arena(
         find_pipeline_resource(contract, PTO_PIPELINE_GM_HEAP) ? 64 : 0,

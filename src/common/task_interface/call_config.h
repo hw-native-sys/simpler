@@ -69,15 +69,6 @@ struct alignas(uint64_t) RuntimeEnv {
     uint64_t ring_heap[RUNTIME_ENV_RING_COUNT] = {};
     uint64_t ring_dep_pool[RUNTIME_ENV_RING_COUNT] = {};
 
-    bool any() const noexcept {
-        for (int i = 0; i < RUNTIME_ENV_RING_COUNT; ++i) {
-            if (ring_task_window[i] != 0 || ring_heap[i] != 0 || ring_dep_pool[i] != 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     // Throws if a ring sizing override violates the ring buffer's constraints.
     void validate() const {
         auto pow2 = [](uint64_t v) {

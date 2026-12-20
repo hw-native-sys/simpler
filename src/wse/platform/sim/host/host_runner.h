@@ -34,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include "host/kernel_pipeline_contract.h"
 #include "runtime_c_api.h"
 #include "launch_transaction.h"
 #include "run_resource_arena.h"
@@ -291,10 +292,7 @@ public:
     // host_orch_func_ptr + signature. `api` is bound to this run; `orch_args` is a
     // const ChipStorageTaskArgs* (void* keeps task_interface headers out of this
     // header). Returns 0 on success, non-zero on failure.
-    int bind_callable_to_runtime(
-        Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args,
-        const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool
-    );
+    int bind_callable_to_runtime(Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args);
 
     // Publish PE geometry from the fixed SRAM Core count and PEs per Core before
     // bind_callable_to_runtime builds the graph. WSE rejects unsupported diagnostics.
@@ -322,11 +320,10 @@ public:
     }
     void set_initialization_error(const char *detail) { initialization_error_ = detail; }
     // Publish capacities only after successful initialization.
-    void complete_program_init(const RuntimeEnv &env) {
-        runtime_env_ = env;
+    void complete_program_init(WorkerLayoutPtr layout) {
+        worker_layout_ = std::move(layout);
         program_initialized_ = true;
     }
-    const RuntimeEnv &runtime_env() const { return runtime_env_; }
 
     /** True only after simpler_init succeeds and before teardown begins. */
     bool program_initialized() const { return program_initialized_; }
@@ -442,7 +439,7 @@ protected:
     // This context's execution identity. Write-once: the first init entry to
     // run latches it, and it never changes afterwards.
     ExecutionModeLatch execution_mode_latch_;
-    RuntimeEnv runtime_env_{};
+    WorkerLayoutPtr worker_layout_;
     bool program_initialized_{false};
     std::string initialization_error_;
 

@@ -39,6 +39,8 @@
 
 #include "arg_direction.h"
 #include "callable.h"
+#include "call_config.h"
+#include "host/kernel_pipeline_contract.h"
 #include "common/host_api.h"
 #include "common/launch_entry_args.h"
 #include "host_build_graph/graph_execution.h"
@@ -85,8 +87,7 @@ const simpler::percounter::PercounterControl *calendar_control(const Runtime &ru
 
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
-    const ArgDirection *signature, int sig_count, const uint64_t *ring_task_window, const uint64_t *ring_heap,
-    const uint64_t *ring_dep_pool
+    const ArgDirection *signature, int sig_count, const WorkerLayout *layout
 );
 extern "C" int copy_in_run_inputs_impl(const Runtime *runtime, const HostApi *api);
 extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched);
@@ -885,15 +886,14 @@ protected:
 
     int bind(
         Runtime &rt, const ChipStorageTaskArgs &args, const ArgDirection *sig, int n, uint64_t task_window = 8,
-        uint64_t heap_capacity = 0
+        uint64_t heap_capacity = 0, const HostApi *api = nullptr
     ) {
-        // hbg reads only entry 0, through resolve_graph_task_capacity; the four
-        // entries match RuntimeEnv's per-ring array width.
-        const uint64_t win[4] = {task_window};
-        const uint64_t heap[4] = {heap_capacity};
-        return bind_callable_to_runtime_impl(
-            &rt, &api_, &args, &eps_, sig, n, win, heap_capacity == 0 ? nullptr : heap, nullptr
-        );
+        RuntimeEnv env;
+        env.ring_task_window[0] = task_window;
+        env.ring_heap[0] = heap_capacity;
+        WorkerLayoutPtr layout;
+        if (const int rc = resolve_worker_layout_impl(env, layout, nullptr); rc != 0) return rc;
+        return bind_callable_to_runtime_impl(&rt, api ? api : &api_, &args, &eps_, sig, n, layout.get());
     }
 
     // The two halves the c_api calls back to back for a run it is finalizing.
@@ -1693,10 +1693,7 @@ TEST_F(HbgBindLedgerTest, ConcurrentGraphRecordingsKeepTheirOwnSubmitIndices) {
     runtime.set_callable_tables(objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1);
     eps_ = {concurrent_graph_recording_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
-    const uint64_t task_window[4] = {32, 0, 0, 0};
-    ASSERT_EQ(
-        bind_callable_to_runtime_impl(&runtime, &api_, &args, &eps_, nullptr, 0, task_window, nullptr, nullptr), 0
-    );
+    ASSERT_EQ(bind(runtime, args, nullptr, 0, 32), 0);
 
     const auto records = fake_.phase_records.records();
     const auto phases = [&](HostPhaseKind kind) {
@@ -1972,10 +1969,7 @@ TEST_F(HbgBindLedgerTest, OldReleaseDoesNotCloseSuccessorTrace) {
     ASSERT_EQ(bind(predecessor, args, nullptr, 0), 0);
     ASSERT_EQ(publish_run_image_impl(&predecessor, &api_), 0);
     HostApi successor_api{nullptr, 1, 1, &fake_ops()};
-    uint64_t win[4] = {8, 0, 0, 0};
-    ASSERT_EQ(
-        bind_callable_to_runtime_impl(&successor, &successor_api, &args, &eps_, nullptr, 0, win, nullptr, nullptr), 0
-    );
+    ASSERT_EQ(bind(successor, args, nullptr, 0, 8, 0, &successor_api), 0);
     const auto finishes_before = fake_.phase_finish_calls;
     ASSERT_EQ(release_run_bindings_impl(&predecessor, &api_), 0);
     EXPECT_EQ(fake_.phase_finish_calls, finishes_before);
@@ -2335,13 +2329,7 @@ protected:
         );
         eps_ = {ordinary_orch_entry, capture_orch_bind};
         ChipStorageTaskArgs args;
-        const uint64_t window[4] = {8, 0, 0, 0};
-        ASSERT_EQ(
-            bind_callable_to_runtime_impl(
-                first.runtime.get(), &first.host_api, &args, &eps_, nullptr, 0, window, nullptr, nullptr
-            ),
-            0
-        );
+        ASSERT_EQ(bind(*first.runtime, args, nullptr, 0, 8, 0, &first.host_api), 0);
         ASSERT_GT(first.runtime->dev.scheduler_bootstrap.worker_context_base, 0u);
         const size_t predecessor_bytes = slot(0).capacity;
         const auto predecessor_host = slot(0).host;
@@ -2353,12 +2341,7 @@ protected:
         };
         check_diagnostics(*first.runtime, before_level);
 #endif
-        ASSERT_EQ(
-            bind_callable_to_runtime_impl(
-                second.runtime.get(), &second.host_api, &args, &eps_, nullptr, 0, window, nullptr, nullptr
-            ),
-            0
-        );
+        ASSERT_EQ(bind(*second.runtime, args, nullptr, 0, 8, 0, &second.host_api), 0);
         ASSERT_GT(second.runtime->dev.scheduler_bootstrap.worker_context_base, 0u);
         // Optional cells can occupy alignment padding without changing total capacity.
 #if __has_include("scheduler/wire_types.h")
@@ -4704,14 +4687,13 @@ TEST_F(HbgCalendarStorageTest, TwoPipelineSlotsHoldDistinctStorage) {
     );
     eps_ = {ordinary_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
-    uint64_t win[4] = {8, 0, 0, 0};
     HostApi other_slot{nullptr, 1, 1, &fake_ops()};
     auto cleanup_second = RAIIScopeGuard([&second, &other_slot]() {
         EXPECT_EQ(release_run_bindings_impl(&second, &other_slot), 0);
     });
 
     ASSERT_EQ(bind(first, args, nullptr, 0), 0);
-    ASSERT_EQ(bind_callable_to_runtime_impl(&second, &other_slot, &args, &eps_, nullptr, 0, win, nullptr, nullptr), 0);
+    ASSERT_EQ(bind(second, args, nullptr, 0, 8, 0, &other_slot), 0);
 
     EXPECT_EQ(slot(0).grows, 1);
     EXPECT_EQ(slot(1).grows, 1);
@@ -5286,6 +5268,16 @@ TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAn
     args.add_tensor(host_tensor(output));
     const ArgDirection signature[] = {ArgDirection::IN, ArgDirection::INOUT, ArgDirection::INOUT};
 
+    // The worker layout outlives the runtime instances used by individual attempts.
+    RuntimeEnv env;
+    env.ring_task_window[0] = 8;
+    WorkerLayoutPtr layout;
+    ASSERT_EQ(resolve_worker_layout_impl(env, layout, nullptr), 0);
+    ASSERT_NE(layout, nullptr);
+    const auto bind_attempt = [&](Runtime &rt, const ChipStorageTaskArgs &attempt_args) {
+        return bind_callable_to_runtime_impl(&rt, &api_, &attempt_args, &eps_, signature, 3, layout.get());
+    };
+
     // A refusal releases that attempt's descriptor storage. Reuse it while
     // keeping the original backing buffers alive through the successful retry.
     ChipStorageTaskArgs first = args;
@@ -5294,7 +5286,7 @@ TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAn
         HostDependencyCaptureScope capture(true);
         Runtime attempt;
         init_runtime(attempt);
-        ASSERT_EQ(bind(attempt, first, signature, 3), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+        ASSERT_EQ(bind_attempt(attempt, first), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
         EXPECT_FALSE(attempt.has_pending_outputs());
         EXPECT_TRUE(attempt.pending_publication().prerequisites.empty());
     }
@@ -5317,7 +5309,7 @@ TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAn
         HostDependencyCaptureScope capture(true);
         Runtime attempt;
         init_runtime(attempt);
-        ASSERT_EQ(bind(attempt, second, signature, 3), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+        ASSERT_EQ(bind_attempt(attempt, second), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
     }
     second.tensor(2) = host_tensor(second_reuse);
     EXPECT_EQ(fake_.phase_records_of(HostPhaseKind::BindHostOrch), callback_records);
@@ -5329,7 +5321,7 @@ TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAn
     // to the saved plan, not to the original thread's diagnostic state.
     auto retry = std::async(std::launch::async, [&] {
         HostDependencyCaptureScope capture(true);
-        const int rc = bind(resumed, args, signature, 3);
+        const int rc = bind_attempt(resumed, args);
         if (rc != 0) return rc;
         const int published = publish_run_image_impl(&resumed, &api_);
         if (published != 0) return published;

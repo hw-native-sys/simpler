@@ -62,7 +62,7 @@ public:
      * fatal_code, dereferenced only from the host as the allocator runs.
      *
      * `capacity` is the number of task slots the caller's task table holds — what
-     * the bind resolved from runtime_env.ring_task_window, defaulting to
+     * the worker resolved from runtime_env.ring_task_window, defaulting to
      * CHIP_DEFAULT_GRAPH_TASKS. It need not be a power of two: a task id indexes
      * its slot directly, so no slot lookup masks with it. It is bounded above by
      * TaskId::GLOBAL_TASK_MAX_NUM, because a sub-task's id carries its modular

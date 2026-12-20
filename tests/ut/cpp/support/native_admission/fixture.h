@@ -66,7 +66,7 @@ enum class AdmissionMode { Automatic, FixedGrant };
 class Runner : public DeviceRunnerBase {
 public:
     explicit Runner(bool managed_workspace = true, AdmissionMode mode = AdmissionMode::Automatic) {
-        runtime_env_ = test_runtime_env();
+        EXPECT_EQ(resolve_worker_layout_impl(test_runtime_env(), worker_layout_, &kernel_contract_), 0);
         device_id_ = 0;
         timeout_configuration_rc_ = 0;
         max_block_dim_ = block_dim_ = 1;
@@ -81,14 +81,7 @@ public:
         callables_[1] = std::move(callable);
         chip_callable_buffers_[1] = ChipCallableBuffer{};
     }
-    int latch_test_kernel() {
-        PipelineContract contract{};
-        int rc = build_kernel_pipeline_contract_impl(&runtime_env(), &contract);
-        if (rc != 0) return rc;
-        rc = execution_mode_latch().latch(SIMPLER_MODE_KERNEL);
-        if (rc == 0) initialize_kernel_capacity(runtime_env(), contract);
-        return rc;
-    }
+    int latch_test_kernel() { return execution_mode_latch().latch(SIMPLER_MODE_KERNEL); }
     void set_max_block_dim(int limit) { max_block_dim_ = limit; }
     void use_inout_argument() { callables_.at(1).signature = {ArgDirection::INOUT}; }
     size_t scheduler_capacity(uint32_t slot) const { return run_resource_cost(slot).scheduler_bytes; }

@@ -800,10 +800,7 @@ int host::LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t byt
     return rc;
 }
 static void latch_test_kernel(DeviceRunnerBase &runner) {
-    PipelineContract contract{};
-    assert(build_kernel_pipeline_contract_impl(&runner.runtime_env(), &contract) == 0);
     assert(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL) == 0);
-    runner.initialize_kernel_capacity(runner.runtime_env(), contract);
 }
 static void initialize_borrowed_context(DeviceRunnerBase &runner) {
     current_rts_context = &tokens[61];
@@ -842,12 +839,14 @@ static DfxRunConfig requested_native_result() {
 class CpuTransportRunner : public DeviceRunner {
 public:
     CpuTransportRunner() {
+        RuntimeEnv env{};
         const bool tmr = std::strcmp(SIMPLER_RUNTIME_NAME, "tensormap_and_ringbuffer") == 0;
         for (int ring = 0; ring < (tmr ? RUNTIME_ENV_RING_COUNT : 1); ++ring) {
-            runtime_env_.ring_task_window[ring] = 4;
-            runtime_env_.ring_heap[ring] = 1024;
-            if (tmr) runtime_env_.ring_dep_pool[ring] = 4;
+            env.ring_task_window[ring] = 4;
+            env.ring_heap[ring] = 1024;
+            if (tmr) env.ring_dep_pool[ring] = 4;
         }
+        assert(resolve_worker_layout_impl(env, worker_layout_, &kernel_contract_) == 0);
     }
     int acquire_scheduler_notifications(
         uint32_t, SchedulerNotificationPurpose purpose, size_t count, SchedulerDoneNotifications *out

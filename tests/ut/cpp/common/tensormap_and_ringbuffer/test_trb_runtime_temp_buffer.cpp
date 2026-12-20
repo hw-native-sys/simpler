@@ -40,19 +40,16 @@
 #include "worker/runtime_c_api.h"
 #include "worker/pipeline_contract.h"
 
-extern "C" int runtime_initialize_worker(const HostApi *api, const RuntimeEnv *runtime_env);
+extern "C" int runtime_initialize_worker(const HostApi *api, const WorkerLayout *layout);
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
-    const ArgDirection *signature, int sig_count, const uint64_t *ring_task_window, const uint64_t *ring_heap,
-    const uint64_t *ring_dep_pool
+    const ArgDirection *signature, int sig_count, const WorkerLayout *layout
 );
 extern "C" int copy_in_run_inputs_impl(const Runtime *runtime, const HostApi *api);
 extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched);
 extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api);
 extern "C" int concurrent_native_prepare_supported_impl(void);
-extern "C" int prepared_run_config_compatible_impl(
-    const HostApi *api, const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool
-);
+extern "C" int prepared_run_config_compatible_impl(const HostApi *api);
 
 namespace {
 
@@ -308,18 +305,19 @@ RuntimeEnv small_kernel_env() {
     return env;
 }
 
-int bind_runtime(
-    Runtime &runtime, const HostApi &api, const ChipStorageTaskArgs &args, const ArgDirection *signature, int sig_count
-) {
-    const auto env = small_kernel_env();
-    return bind_callable_to_runtime_impl(
-        &runtime, &api, &args, nullptr, signature, sig_count, env.ring_task_window, env.ring_heap, env.ring_dep_pool
-    );
-}
-
 class TrbRuntimeTempBufferTest : public ::testing::Test {
 protected:
-    void SetUp() override { g_fake = &fake_; }
+    WorkerLayoutPtr layout_;
+    void SetUp() override {
+        g_fake = &fake_;
+        ASSERT_EQ(resolve_worker_layout_impl(small_kernel_env(), layout_, nullptr), 0);
+    }
+    int bind_runtime(
+        Runtime &runtime, const HostApi &api, const ChipStorageTaskArgs &args, const ArgDirection *signature,
+        int sig_count
+    ) {
+        return bind_callable_to_runtime_impl(&runtime, &api, &args, nullptr, signature, sig_count, layout_.get());
+    }
     void TearDown() override {
         fake_.release_all();
         g_fake = nullptr;
@@ -358,8 +356,7 @@ protected:
 }  // namespace
 
 TEST_F(TrbRuntimeTempBufferTest, WorkerInitConstructsTheInstanceBeforeFirstBind) {
-    const auto env = small_kernel_env();
-    ASSERT_EQ(runtime_initialize_worker(&api_, &env), 0);
+    ASSERT_EQ(runtime_initialize_worker(&api_, layout_.get()), 0);
     ASSERT_NE(fake_.instance, nullptr);
     auto *const instance = fake_.instance;
     EXPECT_EQ(instance->gm_heap, fake_.gm_heap.data());
@@ -376,16 +373,33 @@ TEST_F(TrbRuntimeTempBufferTest, WorkerInitConstructsTheInstanceBeforeFirstBind)
     EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 }
 
+TEST_F(TrbRuntimeTempBufferTest, RejectedLayoutCannotReplaceTheWorkersLayoutOrContract) {
+    auto env = small_kernel_env();
+    PipelineContract contract{};
+    ASSERT_EQ(resolve_worker_layout_impl(env, layout_, &contract), 0);
+    const auto *const accepted = layout_.get();
+    const auto expected = contract;
+    env.ring_task_window[0] = env.ring_task_window[1] = uint64_t{1} << 30;
+    EXPECT_EQ(resolve_worker_layout_impl(env, layout_, &contract), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(layout_.get(), accepted);
+    ASSERT_EQ(contract.resource_count, expected.resource_count);
+    for (uint32_t i = 0; i < expected.resource_count; ++i) {
+        EXPECT_EQ(contract.resources[i].bytes_per_copy, expected.resources[i].bytes_per_copy);
+    }
+    ASSERT_EQ(runtime_initialize_worker(&api_, layout_.get()), 0);
+    ASSERT_NE(fake_.instance, nullptr);
+    EXPECT_EQ(fake_.instance->prebuilt_layout.sizing.task_window_sizes[0], 4u);
+}
+
 TEST_F(TrbRuntimeTempBufferTest, WorkerInitCanRetryAfterArenaAllocationFailure) {
-    const auto env = small_kernel_env();
     fake_.arena_alloc = [](void *, size_t) -> void * {
         return nullptr;
     };
-    EXPECT_EQ(runtime_initialize_worker(&api_, &env), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(runtime_initialize_worker(&api_, layout_.get()), PTO_RUNTIME_ERR_INTERNAL);
     EXPECT_FALSE(fake_.runtime_arena);
     EXPECT_EQ(fake_.instance, nullptr);
     fake_.arena_alloc = DeviceArena::default_alloc;
-    ASSERT_EQ(runtime_initialize_worker(&api_, &env), 0);
+    ASSERT_EQ(runtime_initialize_worker(&api_, layout_.get()), 0);
     ASSERT_NE(fake_.instance, nullptr);
     EXPECT_TRUE(runtime_reset_for_reuse(fake_.instance, fake_.gm_sm->base()));
 }
@@ -444,9 +458,13 @@ TEST_F(TrbRuntimeTempBufferTest, SeparateWorkersKeepIndependentInstancesAndCapac
     uint64_t windows[CHIP_MAX_RING_DEPTH] = {8, 16, 32, 64};
     uint64_t heaps[CHIP_MAX_RING_DEPTH] = {2048, 4096, 8192, 16384};
     uint64_t pools[CHIP_MAX_RING_DEPTH] = {8, 16, 32, 64};
-    ASSERT_EQ(
-        bind_callable_to_runtime_impl(&second, &second_api, &args, nullptr, nullptr, 0, windows, heaps, pools), 0
-    );
+    WorkerLayoutPtr second_layout;
+    RuntimeEnv env;
+    std::copy_n(windows, CHIP_MAX_RING_DEPTH, env.ring_task_window);
+    std::copy_n(heaps, CHIP_MAX_RING_DEPTH, env.ring_heap);
+    std::copy_n(pools, CHIP_MAX_RING_DEPTH, env.ring_dep_pool);
+    ASSERT_EQ(resolve_worker_layout_impl(env, second_layout, nullptr), 0);
+    ASSERT_EQ(bind_callable_to_runtime_impl(&second, &second_api, &args, nullptr, nullptr, 0, second_layout.get()), 0);
     ASSERT_EQ(second_owner.instances_created, 1);
     EXPECT_NE(first.get_prebuilt_arena_base(), second.get_prebuilt_arena_base());
     EXPECT_NE(first.get_gm_sm_ptr(), second.get_gm_sm_ptr());
@@ -970,8 +988,8 @@ TEST_F(TrbRuntimeTempBufferTest, FailedCreationDoesNotFreeRetainedBuffer) {
 
 TEST_F(TrbRuntimeTempBufferTest, ConcurrentPreparationUsesFixedWorkerCapacities) {
     EXPECT_EQ(concurrent_native_prepare_supported_impl(), PTO_NATIVE_PREPARE_CONCURRENT);
-    EXPECT_EQ(prepared_run_config_compatible_impl(&api_, nullptr, nullptr, nullptr), 1);
-    EXPECT_EQ(prepared_run_config_compatible_impl(nullptr, nullptr, nullptr, nullptr), 0);
+    EXPECT_EQ(prepared_run_config_compatible_impl(&api_), 1);
+    EXPECT_EQ(prepared_run_config_compatible_impl(nullptr), 0);
     EXPECT_EQ(fake_.setup_static_arena_count, 0);
     EXPECT_EQ(fake_.instances_created, 0);
 }
@@ -1363,7 +1381,17 @@ TEST_F(TrbRuntimeTempBufferTest, BoundScopeCapacitiesMatchAllocatorValuesOnColdA
     uint64_t pools[CHIP_MAX_RING_DEPTH] = {5, 7, 9, 11};
     ChipStorageTaskArgs args;
     Runtime cold;
-    ASSERT_EQ(bind_callable_to_runtime_impl(&cold, &api_, &args, nullptr, nullptr, 0, windows, heaps, pools), 0);
+    RuntimeEnv env;
+    std::copy_n(windows, CHIP_MAX_RING_DEPTH, env.ring_task_window);
+    std::copy_n(heaps, CHIP_MAX_RING_DEPTH, env.ring_heap);
+    std::copy_n(pools, CHIP_MAX_RING_DEPTH, env.ring_dep_pool);
+    PipelineContract contract;
+    ASSERT_EQ(resolve_worker_layout_impl(env, layout_, &contract), 0);
+    env = {};
+    ASSERT_EQ(bind_runtime(cold, api_, args, nullptr, 0), 0);
+    EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_GM_HEAP), fake_.gm_heap.size());
+    EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_GM_SM), fake_.gm_sm->total_size());
+    EXPECT_EQ(required_bytes(contract, PTO_PIPELINE_RUNTIME_IMAGE), fake_.runtime_arena->total_size());
     ASSERT_TRUE(cold.scope_stats_capacity().required);
     ASSERT_TRUE(cold.scope_stats_capacity().values);
     const auto expected = *cold.scope_stats_capacity().values;
@@ -1384,7 +1412,7 @@ TEST_F(TrbRuntimeTempBufferTest, BoundScopeCapacitiesMatchAllocatorValuesOnColdA
     // of the instance under device execution.
     instance->prebuilt_layout.sizing.heap_sizes[0] = 0;
     Runtime warm;
-    ASSERT_EQ(bind_callable_to_runtime_impl(&warm, &api_, &args, nullptr, nullptr, 0, windows, heaps, pools), 0);
+    ASSERT_EQ(bind_runtime(warm, api_, args, nullptr, 0), 0);
     ASSERT_TRUE(warm.scope_stats_capacity().values);
     const auto &actual = *warm.scope_stats_capacity().values;
     EXPECT_EQ(actual.task_window, expected.task_window);

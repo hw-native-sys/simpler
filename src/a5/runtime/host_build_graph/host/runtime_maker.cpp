@@ -84,6 +84,7 @@
 #include "host_build_graph/host/graph_recorder_pool.h"
 #include "host_build_graph/runtime_core.h"
 #include "host_build_graph/shared_memory.h"
+#include "host_build_graph/host/worker_capacity.h"
 #include "host_build_graph/types.h"
 #include "host_build_graph/runtime.h"
 #include "state.h"
@@ -142,23 +143,13 @@ extern "C" uint32_t simpler_a5_calendar_host_contract_version(void) {
     return SIMPLER_A5_CALENDAR_HOST_CONTRACT_VERSION;
 }
 
-extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env, PipelineContract *out) {
-    if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-    if (const int rc = validate_program_runtime_env_impl(runtime_env); rc != 0) return rc;
-    // Both modes share the slot directory. Retained preparations keep the
-    // heap allocation alive while caller ordering protects its contents.
-    *out = *get_pipeline_contract();
-    return 0;
-}
-
 extern "C" int concurrent_native_prepare_supported_impl(void) {
     // Each prepare binds DEVICE addresses into a fresh image. Host orchestration can
     // access tensor values only through explicitly registered HOST/NONE arguments.
     return PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY;
 }
 
-extern "C" int
-prepared_run_config_compatible_impl(const HostApi *api, const uint64_t *, const uint64_t *, const uint64_t *) {
+extern "C" int prepared_run_config_compatible_impl(const HostApi *api) {
     // Bind writes host staging. The device writes shared scratch only after
     // launch ordering takes effect, and growth retains the previous backing.
     return api != nullptr && api->launch_owns_execution_image();
@@ -338,62 +329,29 @@ static void record_bind_phase(
     );
 }
 
-// Bind can receive packed arrays. Copy the first entry without assuming alignment.
-static uint64_t read_ring_override(const uint64_t *base) {
-    if (base == nullptr) {
-        return 0;
-    }
-    uint64_t value;
-    std::memcpy(&value, base, sizeof(value));
-    return value;
+struct WorkerLayout {
+    uint64_t task_capacity{};
+    uint64_t heap_capacity{};
+};
+
+static bool resolve_graph_layout(const RuntimeEnv &env, WorkerLayout &layout) {
+    return simpler::hbg::resolve_graph_task_capacity(env.ring_task_window[0], &layout.task_capacity) &&
+           simpler::hbg::resolve_graph_heap_capacity(env.ring_heap[0], &layout.heap_capacity);
 }
 
-static bool resolve_graph_task_capacity(const uint64_t *ring_task_window, uint64_t *task_capacity) {
-    const uint64_t override_value = read_ring_override(ring_task_window);
-    *task_capacity = override_value == 0 ? CHIP_DEFAULT_GRAPH_TASKS : override_value;
-
-    // A sub-task encodes its parent in a fixed-width field. A larger table
-    // could silently truncate the parent id.
-    if (*task_capacity < 1 || *task_capacity > static_cast<uint64_t>(TaskId::GLOBAL_TASK_MAX_NUM)) {
-        LOG_ERROR(
-            "ring_task_window=%" PRIu64 " must be in [1, %d]: a modular task's local id has to fit the parent field "
-            "of the sub-task ids it mints",
-            *task_capacity, TaskId::GLOBAL_TASK_MAX_NUM
-        );
-        return false;
-    }
-    // A slot state reaches its payload and descriptor through a 32-bit
-    // self-relative delta, so every pair of addresses in the shared-memory
-    // image must be within INT32_MAX of each other.
-    const uint64_t sm_bytes = sm_layout::segment_offsets(*task_capacity).end;
-    if (sm_bytes > static_cast<uint64_t>(INT32_MAX)) {
-        LOG_ERROR(
-            "ring_task_window=%" PRIu64 " needs a %" PRIu64 "-byte shared memory image, past the %d-byte limit "
-            "a slot state's self-relative payload/descriptor delta can span",
-            *task_capacity, sm_bytes, INT32_MAX
-        );
-        return false;
-    }
-
-    return true;
+int resolve_worker_layout_impl(const RuntimeEnv &env, WorkerLayoutPtr &layout, PipelineContract *kernel_contract) {
+    auto candidate = std::make_shared<WorkerLayout>();
+    if (!resolve_graph_layout(env, *candidate)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (kernel_contract) *kernel_contract = *get_pipeline_contract();
+    layout = std::move(candidate);
+    return 0;
 }
 
-static bool resolve_graph_heap_capacity(const uint64_t *ring_heap, uint64_t *heap_capacity) {
-    const uint64_t override_value = read_ring_override(ring_heap);
-    *heap_capacity = override_value == 0 ? 256ULL * 1024 * 1024 : override_value;
-    if (*heap_capacity < 1024 || *heap_capacity > MAX_HEAP_CAPACITY) {
-        LOG_ERROR("HBG heap capacity must be in [1024, %" PRIu64 "] bytes", uint64_t{MAX_HEAP_CAPACITY});
-        return false;
-    }
-    return true;
-}
-
-extern "C" int validate_program_runtime_env_impl(const RuntimeEnv *runtime_env) {
-    uint64_t task_capacity, heap_capacity;
-    if (runtime_env == nullptr || !resolve_graph_task_capacity(runtime_env->ring_task_window, &task_capacity) ||
-        !resolve_graph_heap_capacity(runtime_env->ring_heap, &heap_capacity)) {
-        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    }
+extern "C" int build_kernel_pipeline_contract_impl(const RuntimeEnv *runtime_env, PipelineContract *out) {
+    if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    WorkerLayout layout;
+    if (!runtime_env || !resolve_graph_layout(*runtime_env, layout)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *out = *get_pipeline_contract();
     return 0;
 }
 
@@ -1401,9 +1359,9 @@ extern "C" bool runtime_uses_callable_entry_table_impl() { return true; }
  */
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
-    const ArgDirection *signature, int sig_count, const uint64_t *ring_task_window, const uint64_t *ring_heap,
-    [[maybe_unused]] const uint64_t *ring_dep_pool  // polling has no dep_pool; kept for ABI stability
+    const ArgDirection *signature, int sig_count, const WorkerLayout *worker_layout
 ) {
+    if (worker_layout == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (runtime == nullptr) {
         LOG_ERROR("Runtime pointer is null");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1457,14 +1415,8 @@ extern "C" int bind_callable_to_runtime_impl(
         }
     });
 
-    uint64_t task_capacity = 0;
-    if (!resolve_graph_task_capacity(ring_task_window, &task_capacity)) {
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    uint64_t heap_capacity = 0;
-    if (!resolve_graph_heap_capacity(ring_heap, &heap_capacity)) {
-        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    }
+    const uint64_t task_capacity = worker_layout->task_capacity;
+    const uint64_t heap_capacity = worker_layout->heap_capacity;
 
     // Build device args: copy from input, replace host tensor pointers with device pointers
     ChipStorageTaskArgs device_args;

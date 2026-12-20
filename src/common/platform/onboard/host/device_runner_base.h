@@ -353,16 +353,15 @@ public:
     const ExecutionModeLatch &execution_mode_latch() const { return execution_mode_latch_; }
 
     // Publish capacities only after successful initialization.
-    void complete_program_init(const RuntimeEnv &env) {
-        runtime_env_ = env;
+    void complete_program_init(WorkerLayoutPtr layout) {
+        worker_layout_ = std::move(layout);
         program_initialized_ = true;
     }
-    void initialize_kernel_capacity(const RuntimeEnv &env, const PipelineContract &contract) {
-        runtime_env_ = env;
+    void complete_kernel_init(WorkerLayoutPtr layout, const PipelineContract &contract) {
+        worker_layout_ = std::move(layout);
         kernel_contract_ = contract;
     }
     const PipelineContract &kernel_contract() const { return kernel_contract_; }
-    const RuntimeEnv &runtime_env() const { return runtime_env_; }
 
     /** True only after simpler_init succeeds and before teardown begins. */
     bool program_initialized() const { return program_initialized_; }
@@ -1397,17 +1396,11 @@ public:
      * @param api               Context-bound platform device-memory hooks.
      * @param orch_args         const ChipStorageTaskArgs* for this run (void* to
      *                          keep task_interface headers out of this header).
-     * @param ring_task_window  Worker task windows. HBG uses the first entry.
-     * @param ring_heap         Worker heap sizes in bytes. HBG uses the first entry.
-     * @param ring_dep_pool     Dependency pool sizes for TMR rings. HBG ignores them.
      * @return 0 on success, non-zero on failure (unregistered id, a callable
      *         whose registration block is gone, or the underlying
      *         bind_callable_to_runtime_impl rc).
      */
-    int bind_callable_to_runtime(
-        Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args,
-        const uint64_t *ring_task_window, const uint64_t *ring_heap, const uint64_t *ring_dep_pool
-    );
+    int bind_callable_to_runtime(Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args);
 
     /**
      * Number of distinct callable_ids the AICPU has been asked to
@@ -3079,7 +3072,7 @@ protected:
     // and is never published.
     TeardownProof teardown_proof_{TeardownProof::NotAttempted};
     ExecutionModeLatch execution_mode_latch_;
-    RuntimeEnv runtime_env_{};
+    WorkerLayoutPtr worker_layout_;
     PipelineContract kernel_contract_{};
     bool program_initialized_{false};
     KernelExecutionState kernel_exec_state_;

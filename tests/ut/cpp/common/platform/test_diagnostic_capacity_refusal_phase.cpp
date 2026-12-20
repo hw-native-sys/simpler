@@ -156,8 +156,7 @@ int peer_cancel_supported_impl(void) { return 1; }
 
 int bind_callable_to_runtime_impl(
     Runtime * /*runtime*/, const HostApi * /*api*/, const ChipStorageTaskArgs * /*orch_args*/,
-    void * /*host_orch_func_ptr*/, const ArgDirection * /*signature*/, int /*sig_count*/,
-    const uint64_t * /*ring_task_window*/, const uint64_t * /*ring_heap*/, const uint64_t * /*ring_dep_pool*/
+    void * /*host_orch_func_ptr*/, const ArgDirection * /*signature*/, int /*sig_count*/, const WorkerLayout *
 ) {
     return 0;
 }
