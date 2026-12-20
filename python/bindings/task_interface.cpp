@@ -79,6 +79,7 @@
 #include "data_type.h"
 #include "worker_chip_orch_comm.h"
 #include "worker_bind.h"
+#include "spmd_task_args.h"
 #include "task_args_wire.h"
 #include "tensor.h"
 
@@ -2177,6 +2178,65 @@ Tensor index_tensor(const Tensor &src, nb::handle key) {
     return out;
 }
 
+// A concurrent append under the GIL forks the plan while native readers
+// still own a snapshot. Uncontended submissions share the descriptor storage.
+struct PySpmdTaskArgs {
+    std::shared_ptr<SpmdTaskArgs> plan = std::make_shared<SpmdTaskArgs>();
+
+    SpmdTaskArgs &edit() {
+        if (!plan.unique()) plan = std::make_shared<SpmdTaskArgs>(*plan);
+        return *plan;
+    }
+};
+
+void add_spmd_tensor(
+    PySpmdTaskArgs &self, nb::handle tensor, TensorArgType tag, nb::handle shape, nb::handle strides,
+    int64_t offset_bytes, int64_t rank_stride_bytes, std::optional<TensorTransfer> transfer, std::string name
+) {
+    if (shape.is_none() != strides.is_none()) {
+        throw std::invalid_argument("SpmdTaskArgs requires shape and strides together");
+    }
+    const bool per_rank = nb::isinstance<nb::list>(tensor) || nb::isinstance<nb::tuple>(tensor);
+    SpmdTaskArgs::TensorSlot slot{{}, per_rank, tag, transfer, offset_bytes, rank_stride_bytes, std::move(name)};
+    if (per_rank) {
+        if (!nb::try_cast(tensor, slot.sources)) {
+            throw nb::type_error("SpmdTaskArgs expects a sequence of Tensor views");
+        }
+    } else {
+        if (!nb::isinstance<Tensor>(tensor)) {
+            throw nb::type_error("SpmdTaskArgs expects a Tensor, list of Tensors or tuple of Tensors");
+        }
+        slot.sources.push_back(nb::cast<const Tensor &>(tensor));
+    }
+    if (!shape.is_none()) {
+        Tensor layout{};
+        fill_view(&layout, shape, strides);
+        for (auto &view : slot.sources) {
+            view.ndims = layout.ndims;
+            std::copy_n(layout.shapes, MAX_TENSOR_DIMS, view.shapes);
+            std::copy_n(layout.strides, MAX_TENSOR_DIMS, view.strides);
+        }
+    }
+    auto &plan = self.edit();
+    if (!plan.scalars.empty()) throw std::logic_error("SpmdTaskArgs: cannot add tensor after scalar");
+    plan.tensors.push_back(std::move(slot));
+}
+
+void add_dependencies(TaskArgs &args, const nb::args &deps, bool retain) {
+    const std::string name = retain ? "TaskArgs.add_dep" : "TaskArgs.add_dep_wait";
+    if (deps.size() == 0) throw std::invalid_argument(name + " requires at least one TaskHandle");
+    for (nb::handle dep : deps) {
+        if (!nb::isinstance<TaskHandle>(dep)) {
+            throw nb::type_error((name + " arguments must be TaskHandle objects").c_str());
+        }
+    }
+    for (nb::handle dep : deps) {
+        const auto &handle = nb::cast<const TaskHandle &>(dep);
+        if (retain) args.add_dep(handle);
+        else args.add_dep_wait(handle);
+    }
+}
+
 // The leading `ndims` entries of a wire shapes[] / strides[] array as a Python tuple. The trailing
 // entries are unused padding, so exposing them would invent dimensions the tensor does not have.
 nb::tuple dims_tuple(const uint32_t *dims, uint32_t ndims) {
@@ -2406,6 +2466,23 @@ uint64_t encode_scalar(nb::handle value) {
     throw std::invalid_argument("add_scalar: value must be int, float, bool, or a ctypes scalar");
 }
 
+void add_spmd_scalar(PySpmdTaskArgs &self, nb::handle value) {
+    if (!nb::isinstance<nb::list>(value) && !nb::isinstance<nb::tuple>(value)) {
+        const auto bits = encode_scalar(value);
+        self.edit().scalars.emplace_back(bits);
+        return;
+    }
+    // An element's __index__ may mutate the input list. Snapshot references before encoding
+    // and publish the slot only after every member has been converted successfully.
+    const nb::tuple values(value);
+    std::vector<uint64_t> bits;
+    bits.reserve(values.size());
+    for (nb::handle item : values) {
+        bits.push_back(encode_scalar(item));
+    }
+    self.edit().scalars.emplace_back(std::move(bits));
+}
+
 // Which device allocations a dispatch's operands may name: the private snapshot of every live
 // child allocation, keyed by the identity that resolves it. The owner-side Python registry is the
 // source of truth for lifetime; this mirror exists so the per-argument dispatch check reads the
@@ -2418,6 +2495,32 @@ struct ProvenanceEntry {
 
 struct ProvenanceTable {
     std::unordered_map<CanonicalIdentity, ProvenanceEntry, CanonicalIdentityHash> entries;
+
+    // Only the most recent group's immutable lifetime set is shared. Every
+    // dispatch still checks ownership and the complete descriptor against entries.
+    std::vector<CanonicalIdentity> last_group;
+    nb::object last_identities;
+
+    nb::object group_identities(const nb::list &members) {
+        std::vector<CanonicalIdentity> current;
+        current.reserve(last_group.size());
+        for (nb::handle member : members) {
+            const auto &args = nb::cast<const TaskArgs &>(member);
+            for (int32_t i = 0; i < args.tensor_count(); ++i) {
+                current.push_back(args.tensor(i).buffer.identity);
+            }
+        }
+        if (!last_identities.is_valid() || current != last_group) {
+            nb::list identities;
+            for (const auto &id : current)
+                identities.append(nb::cast(id, nb::rv_policy::copy));
+            PyObject *frozen = PyFrozenSet_New(identities.ptr());
+            if (frozen == nullptr) throw nb::python_error();
+            last_identities = nb::steal(frozen);
+            last_group = std::move(current);
+        }
+        return last_identities;
+    }
 };
 
 // Why one argument failed the dispatch check. The caller names the argument and raises: the
@@ -2974,7 +3077,9 @@ NB_MODULE(_task_interface, m) {
                         buffer_type = nb::module_::import_("simpler.buffer").attr("Buffer");
                         *buffer_type_ref = nb::weakref(buffer_type);
                     }
-                    if (!nb::isinstance(buffer, buffer_type)) {
+                    const int is_buffer = PyObject_IsInstance(buffer.ptr(), buffer_type.ptr());
+                    if (is_buffer < 0) throw nb::python_error();
+                    if (!is_buffer) {
                         throw nb::type_error("Tensor requires a Buffer or BufferDescriptor");
                     }
                     buffer = buffer.attr("to_descriptor")();
@@ -3305,6 +3410,81 @@ NB_MODULE(_task_interface, m) {
 
     nb::class_<TaskHandle>(m, "TaskHandle");
 
+    // Check exactly the descriptors that will be dispatched, including explicit groups.
+    m.def("_group_host_sources", [](const nb::list &members) {
+        nb::list named;
+        size_t rank = 0;
+        for (nb::handle member : members) {
+            const auto &args = nb::cast<const TaskArgs &>(member);
+            for (int32_t i = 0; i < args.tensor_count(); ++i) {
+                const auto &desc = args.tensor(i).buffer;
+                const auto kind = static_cast<BackendKind>(desc.backend_kind);
+                if (kind == BackendKind::POSIX_SHM || kind == BackendKind::SHARED_FD_SLICE) {
+                    named.append(nb::make_tuple(rank, i, nb::cast(desc, nb::rv_policy::copy)));
+                }
+            }
+            ++rank;
+        }
+        return named;
+    });
+
+    nb::class_<PySpmdTaskArgs>(m, "SpmdTaskArgs")
+        .def(nb::init<>())
+        .def(
+            "add_tensor", &add_spmd_tensor, nb::arg("tensor"), nb::arg("tag") = TensorArgType::INPUT, nb::kw_only(),
+            nb::arg("shape") = nb::none(), nb::arg("strides") = nb::none(), nb::arg("offset_bytes") = 0,
+            nb::arg("rank_stride_bytes") = 0, nb::arg("transfer") = nb::none(), nb::arg("name") = "",
+            "Snapshot a shared Tensor or one per logical rank. Strides count elements and offsets count bytes."
+        )
+        .def(
+            "add_scalar", &add_spmd_scalar, nb::arg("value"),
+            "Append one scalar slot. A list or tuple supplies one value per worker in submission order. "
+            "A single value is broadcast to every worker."
+        )
+        .def(
+            "_add_domain_index",
+            [](PySpmdTaskArgs &self, size_t index) {
+                self.edit().scalars.emplace_back(SpmdTaskArgs::DomainIndex{index});
+            }
+        )
+        .def(
+            "_snapshot",
+            [](const PySpmdTaskArgs &self) {
+                return self;
+            }
+        )
+        .def(
+            "_tensor_name",
+            [](const PySpmdTaskArgs &self, size_t index) {
+                return self.plan->tensors.at(index).name;
+            }
+        )
+        .def(
+            "add_dep",
+            [](PySpmdTaskArgs &self, nb::args deps) {
+                add_dependencies(self.edit().dependencies, deps, true);
+            },
+            "Retain each producer until group completion."
+        )
+        .def(
+            "add_dep_wait",
+            [](PySpmdTaskArgs &self, nb::args deps) {
+                add_dependencies(self.edit().dependencies, deps, false);
+            },
+            "Add ordering dependencies on producers."
+        );
+
+    nb::class_<SpmdExpander>(m, "_SpmdExpander")
+        .def(nb::init<>())
+        .def(
+            "expand", [](SpmdExpander &pool, const PySpmdTaskArgs &args, const std::vector<int32_t> &workers,
+                         const SpmdTaskArgs::Contexts &contexts) {
+                const std::shared_ptr<const SpmdTaskArgs> snapshot = args.plan;
+                nb::gil_scoped_release release;
+                return pool.expand(*snapshot, workers, contexts);
+            }
+        );
+
     // --- TaskArgs (unified vector-backed builder with per-tensor TensorArgType tags) ---
     nb::class_<TaskArgs>(m, "TaskArgs", nb::is_weak_referenceable())
         .def(nb::init<>())
@@ -3403,17 +3583,7 @@ NB_MODULE(_task_interface, m) {
         .def(
             "add_dep",
             [](TaskArgs &self, nb::args deps) {
-                if (deps.size() == 0) {
-                    throw std::invalid_argument("TaskArgs.add_dep requires at least one TaskHandle");
-                }
-                for (nb::handle dep : deps) {
-                    if (!nb::isinstance<TaskHandle>(dep)) {
-                        throw nb::type_error("TaskArgs.add_dep arguments must be TaskHandle objects");
-                    }
-                }
-                for (nb::handle dep : deps) {
-                    self.add_dep(nb::cast<const TaskHandle &>(dep));
-                }
+                add_dependencies(self, deps, true);
             },
             "Add dependencies that retain each producer until this task completes."
         )
@@ -3421,17 +3591,7 @@ NB_MODULE(_task_interface, m) {
         .def(
             "add_dep_wait",
             [](TaskArgs &self, nb::args deps) {
-                if (deps.size() == 0) {
-                    throw std::invalid_argument("TaskArgs.add_dep_wait requires at least one TaskHandle");
-                }
-                for (nb::handle dep : deps) {
-                    if (!nb::isinstance<TaskHandle>(dep)) {
-                        throw nb::type_error("TaskArgs.add_dep_wait arguments must be TaskHandle objects");
-                    }
-                }
-                for (nb::handle dep : deps) {
-                    self.add_dep_wait(nb::cast<const TaskHandle &>(dep));
-                }
+                add_dependencies(self, deps, false);
             },
             "Add one or more ordering-only dependencies returned by an Orchestrator submit."
         )
@@ -3618,6 +3778,8 @@ NB_MODULE(_task_interface, m) {
             "clear",
             [](ProvenanceTable &self) {
                 self.entries.clear();
+                self.last_group.clear();
+                self.last_identities.reset();
             }
         )
 
@@ -3633,6 +3795,11 @@ NB_MODULE(_task_interface, m) {
             [](const ProvenanceTable &self, const CanonicalIdentity &identity) {
                 return self.entries.find(identity) != self.entries.end();
             }
+        )
+
+        .def(
+            "group_identities", &ProvenanceTable::group_identities, nb::arg("members"),
+            "Collect the identities of an already validated local group."
         )
 
         .def(

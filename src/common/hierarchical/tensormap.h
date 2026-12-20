@@ -64,6 +64,7 @@ public:
     // Number of (key, view) producer entries currently tracked. A key holding two disjoint
     // live writers counts twice.
     int32_t size() const;
+    bool empty() const;
 
 private:
     struct RunTensorKey {

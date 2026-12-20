@@ -23,12 +23,15 @@ from pathlib import Path
 import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import CommBufferSpec, DataType, SpmdTaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup import SceneTestCase, scene_test
+from simpler_setup.scene_test import _rehosted_ref_for
 
 from .._helpers import (
     CollectiveReduceOp,
+    _allreduce_scratch_params,
     allreduce_expected_output,
     allreduce_orch_fn,
     make_allreduce_args,
@@ -121,6 +124,52 @@ class TestAllreduceOnephaseP2(SceneTestCase):
         )
         for rank in range(params["nranks"]):
             getattr(args, f"out_{rank}").copy_(expected)
+
+
+def _spmd_allreduce(orch, callables, task_args, config):
+    count, nbytes, window_size = _allreduce_scratch_params("onephase", 2)
+    workers = [1, 0]
+    with orch.allocate_domain(
+        name="default",
+        workers=[0, 1],
+        window_size=window_size,
+        buffers=[CommBufferSpec(name="scratch", dtype="float32", count=count, nbytes=nbytes)],
+    ) as domain:
+        args = SpmdTaskArgs()
+        args.add_tensor([_rehosted_ref_for(task_args, getattr(task_args, f"in_{i}")) for i in range(2)])
+        args.add_tensor(
+            [_rehosted_ref_for(task_args, getattr(task_args, f"out_{i}")) for i in range(2)],
+            TensorArgType.OUTPUT_EXISTING,
+        )
+        args.add_tensor(
+            [domain[w].buffers["scratch"].tensor((count,), DataType.FLOAT32) for w in workers],
+            TensorArgType.INOUT,
+        )
+        args.add_scalar([2, 2])
+        args.add_domain_context(domain)
+        args.add_scalar(int(CollectiveReduceOp.SUM))
+        orch.submit_next_level_group(callables.allreduce_onephase, args, config, workers=workers)
+
+    # Release closes admission immediately even while the accepted group owns
+    # the backing. A descriptor snapshot cannot extend admission into a replay.
+    with pytest.raises(RuntimeError, match="already released"):
+        orch.submit_next_level_group(callables.allreduce_onephase, args, config, workers=workers)
+
+
+@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+class TestSpmdAllreduceOnephaseP2(SceneTestCase):
+    """Logical rank zero uses Worker 1 and its domain context."""
+
+    CALLABLE = {"orchestration": _spmd_allreduce, "callables": _ALLREDUCE_MODES[:1]}
+    CASES = [{"name": "spmd", "platforms": ["a2a3sim", "a5sim"], "config": {"device_count": 2}}]
+
+    def generate_args(self, params):
+        return make_allreduce_args(2, 0, 0)
+
+    def compute_golden(self, args, params):
+        expected = torch.tensor(allreduce_expected_output(2, CollectiveReduceOp.SUM), dtype=torch.float32)
+        args.out_0.copy_(expected)
+        args.out_1.copy_(expected)
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")

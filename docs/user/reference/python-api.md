@@ -466,7 +466,7 @@ callable is a **Python orchestration function** `f(orch, args, cfg)`, where
 | Method | Notes |
 | ------ | ----- |
 | `submit_next_level(callable_handle, args, config=None, *, worker: int, completion=None) -> TaskHandle` | Hands a callable to one exact NEXT_LEVEL child and returns an opaque handle for explicit task dependencies |
-| `submit_next_level_group(callable_handle, args_list, config=None, *, workers: list[int]) -> TaskHandle` | Submits one group DAG node and returns its opaque handle |
+| `submit_next_level_group(callable_handle, args_list, config=None, *, workers: list[int], ccu_bindings=None) -> TaskHandle` | Submits one group DAG node from a list of `TaskArgs` or one local CHIP [`SpmdTaskArgs`](#spmdtaskargs) template |
 | `submit_sub(callable_handle, args=None, *, worker=None, completion=None)` | Schedules a registered host-side Python callable on the Subworker pool or one selected Subworker |
 | `allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | L3/L4 creation returning `CommDomainHandle`; legacy L3 `workers=` and chip-id indexing remain supported |
 | `get_or_allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | Reuse the same live handle after full configuration validation, or create it |
@@ -622,6 +622,54 @@ forwarder. Views carry descriptor values; they do not own the backing allocation
 Add tensors **in signature order**, before any scalars. Use `INPUT` for an
 input, `OUTPUT_EXISTING` for a caller-allocated output, and `INOUT` for an
 input/output view. `DataType` carries the element types.
+
+### SpmdTaskArgs
+
+For a local L3 Worker submitting one CHIP callable to several workers,
+construct one template in the orchestration callback. Keep each backing
+allocation live through run completion.
+
+```python
+from simpler.task_interface import SpmdTaskArgs, TensorArgType
+
+# x is a contiguous FP32 Tensor of shape (2, 128, 64). The ordered
+# outputs are separate (128, 64) Tensors accessible to workers 1 and 0.
+args = SpmdTaskArgs()
+args.add_tensor(x, shape=(128, 64), strides=x.strides[1:], rank_stride_bytes=x.strides[0] * 4)
+args.add_tensor(outputs, TensorArgType.OUTPUT_EXISTING, name="outputs")
+workers = [1, 0]
+# The CHIP signature takes (shard_index, shard_count, seed) after the tensors.
+args.add_scalar([0, 1])
+args.add_scalar(len(workers))
+args.add_scalar((7, 8))
+group = orch.submit_next_level_group(chip, args, config, workers=workers)
+```
+
+- `add_tensor(tensor, tag=TensorArgType.INPUT, *, shape=None, strides=None,
+  offset_bytes=0, rank_stride_bytes=0, transfer=None, name="")` snapshots a
+  shared `Tensor` or an ordered list or tuple of one `Tensor` per worker.
+  For logical rank `r`, the selected view begins at
+  `selected.byte_offset + offset_bytes + r * rank_stride_bytes`. Either supply
+  both the local shape and positive element strides or inherit both. The
+  optional name identifies the argument in diagnostics. Each member requires
+  the same local shape and dtype. [Transfer defaults and constraints](../../buffer-abi.md)
+  apply to the resulting views, including contiguous HOST/H2D storage.
+- Add tensors before scalars. Each `add_scalar(value)` supplies one scalar slot
+  per member, encoded like `TaskArgs.add_scalar`. A single value is broadcast.
+  A list or tuple is copied at insertion and must have exactly one value per
+  submitted worker, including for a single worker. Worker 1 receives
+  `(0, 2, 7)` above and Worker 0 receives `(1, 2, 8)`. The caller sets the
+  scalar order and logical shard values. For a subset, pass the original
+  shard count and indices if the program requires them.
+- `add_domain_context(domain)` appends the device context for `workers[r]`,
+  even if domain membership uses a different order. Supply window descriptors
+  in logical rank order. Pass worker-indexed CCU registrations via
+  `ccu_bindings` at submission.
+- `add_dep(*handles)` and `add_dep_wait(*handles)` apply to the whole group.
+  A consumer of just `outputs[0]` waits for every member to finish. An invalid
+  member prevents the entire submission. Use a list of complete `TaskArgs`
+  for remote targets or members needing different computation to prepare
+  their arguments.
 
 ### Invocation workspace capacity
 

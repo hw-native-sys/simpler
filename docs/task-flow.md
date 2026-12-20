@@ -651,16 +651,17 @@ class Orchestrator:
     # add_remote_worker(...). For L3 ChipCallable dispatch, worker ids are
     # the existing chip worker ids.
     def submit_next_level(self, handle, args, config=None, *, worker) -> TaskHandle: ...
-    def submit_next_level_group(self, handle, args_list, config=None, *, workers) -> TaskHandle: ...
+    def submit_next_level_group(self, handle, args_list, config=None, *, workers, ccu_bindings=None) -> TaskHandle: ...
     def submit_sub(self, handle, args=None) -> None: ...
     def submit_sub_group(self, handle, args_list) -> None: ...
 ```
 
-The handle exposes no slot fields or constructor in Python. It can only be
-passed to `TaskArgs.add_dep` or `TaskArgs.add_dep_wait`, which creates a task
-edge without inventing a tensor dependency. `add_dep` retains the producer
-until the consumer completes; `add_dep_wait` only waits for producer
-completion. Handles from another run are rejected before a slot is allocated.
+The group accepts an explicit list of `TaskArgs` or, for local L3 CHIP tasks,
+one [`SpmdTaskArgs` template](user/reference/python-api.md#spmdtaskargs).
+Both builders accept an opaque task handle via `add_dep` or `add_dep_wait`.
+The former retains the producer until the consumer completes. The latter
+only waits for producer completion. Handles from another run are rejected
+before a slot is allocated.
 
 Where the data goes after submit:
 

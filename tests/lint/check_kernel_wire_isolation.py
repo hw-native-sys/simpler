@@ -54,6 +54,8 @@ ALLOWED = frozenset(
     {
         # The wire header itself: it is what buffer.h is for.
         "src/common/task_interface/task_args_wire.h",
+        # L3 parent expansion produces ordinary wire TaskArgs before Group DAG insertion.
+        "src/common/task_interface/spmd_task_args.h",
         # The host orchestrator — L3+ is where a Tensor is built and validated.
         "src/common/hierarchical/types.h",
         "src/common/hierarchical/orchestrator.h",

@@ -19,7 +19,7 @@ kernel; the result lands in the shared output buffer with no per-run copy.
 import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, TaskArgs, TensorArgType
+from simpler.task_interface import CallConfig, SpmdTaskArgs, TaskArgs, TensorArgType
 
 from simpler_setup import SceneTestCase, scene_test
 
@@ -190,3 +190,60 @@ class TestL3ReplaySnapshot(SceneTestCase):
         memories[1].free(addends[1])
         check_rejected(1, [0, 1])  # Correct targets, second allocation retired.
         memories[0].free(addends[0])
+
+
+@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+class TestL3SpmdTemplate(SceneTestCase):
+    """Exercise a permuted group with a reversed Host view and device shards."""
+
+    CALLABLE = TestL3TensorDispatch.CALLABLE
+    CASES = [{"name": "spmd", "platforms": ["a2a3sim"], "config": {"device_count": 2}}]
+
+    def test_run(self, st_worker):
+        worker = st_worker
+        vector = type(self)._st_chip_handles["vector"]
+        nbytes = SIZE * DTYPE.itemsize
+        inputs = worker.create_buffer(2 * nbytes + 64)
+        outputs = [worker.create_buffer(nbytes) for _ in range(2)]
+        memories = [worker.device_memory(worker_id=worker_id) for worker_id in (1, 0)]
+        addends = [memory.malloc(nbytes) for memory in memories]
+        try:
+            values = torch.frombuffer(inputs.shm.buf, dtype=DTYPE, count=2 * SIZE, offset=64).reshape(2, SIZE)
+            result = [torch.frombuffer(out.shm.buf, dtype=DTYPE, count=SIZE) for out in outputs]
+            for rank in range(2):
+                result[rank].fill_(rank + 1)
+                worker.copy_to(addends[rank], outputs[rank])
+            template = SpmdTaskArgs()
+            template.add_tensor(
+                inputs.tensor((2, SIZE), _F32, byte_offset=64),
+                shape=(SIZE,),
+                strides=(1,),
+                offset_bytes=nbytes,
+                rank_stride_bytes=-nbytes,
+            )
+            template.add_tensor(tuple(buf.tensor((SIZE,), _F32) for buf in addends), name="weights")
+            template.add_tensor([buf.tensor((SIZE,), _F32) for buf in outputs], TensorArgType.OUTPUT_EXISTING)
+
+            def submit(orch, _args, cfg):
+                with pytest.raises(ValueError, match="weights, logical rank 0: expected worker 0, actual worker 1"):
+                    orch.submit_next_level_group(vector, template, cfg, workers=[0, 1])
+                orch.submit_next_level_group(vector, template, cfg, workers=[1, 0])
+
+            for step in range(2):
+                values[0].fill_(step + 2)
+                values[1].fill_(step + 7)
+                worker.run(submit)
+                torch.testing.assert_close(result[0], _golden(values[1], 1))
+                torch.testing.assert_close(result[1], _golden(values[0], 2))
+            del values, result
+            memories[1].free(addends[1])
+            addends.pop()
+
+            def stale(orch, _args, cfg):
+                with pytest.raises(ValueError, match="weights, logical rank 1: expected worker 0, stale"):
+                    orch.submit_next_level_group(vector, template, cfg, workers=[1, 0])
+
+            worker.run(stale)
+        finally:
+            for memory, addend in zip(memories, addends):
+                memory.free(addend)

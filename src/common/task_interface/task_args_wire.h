@@ -153,6 +153,13 @@ public:
         return result;
     }
 
+    void reserve(size_t tensors, size_t scalars) {
+        tensors_.reserve(tensors);
+        tags_.reserve(tensors);
+        transfers_.reserve(tensors);
+        scalars_.reserve(scalars);
+    }
+
     void add_tensor(const Tensor &t, TensorArgType tag = TensorArgType::INPUT) {
         add_tensor(t, tag, legacy_tensor_transfer(static_cast<AddressSpace>(t.buffer.address_space)));
     }

@@ -58,7 +58,7 @@ public:
                                     const RemoteTaskArgsSidecar &remote_sidecar = {},
                                     std::shared_ptr<TaskCompletion> completion = {});
     SubmitResult submit_next_level_group(const CallableIdentity &callable,
-                                          const std::vector<TaskArgs> &args_list,
+                                          std::vector<TaskArgs> args_list,
                                           const CallConfig &config,
                                           const std::vector<int32_t> &workers,
                                           const std::vector<std::vector<int32_t>> &eligible_worker_ids = {},
@@ -352,19 +352,52 @@ A group task is a single DAG node that executes in parallel on N workers.
 Each worker gets its own `TaskArgs`; the node only reaches COMPLETED when all
 N finish.
 
+The Python facade also accepts a single [`SpmdTaskArgs` template](user/reference/python-api.md#spmdtaskargs)
+for a local L3-to-L2 CHIP group. Tensors can be shared, selected by position
+or sliced with an affine offset. Scalars can be broadcast or supplied as a
+list or tuple in worker order. The caller chooses the position and values of
+any logical shard indices and counts in the CHIP signature. The parent
+resolves each distinct communication domain against the live Worker and maps
+the submitted worker IDs to local contexts. Repeated context slots retain
+their positions in the CHIP scalar ABI.
+
+Generated HOST callbacks pass a tensor array directly to `SpmdTaskArgs.add_tensor`
+as a list or tuple of descriptors in logical rank order. Each descriptor keeps
+its own strides and byte offset. For a leading-axis selection on a dense tensor,
+the callback passes the local shape, local strides and physical row pitch in
+bytes to the same method. Ordering tokens arrive prebound, indexed by worker ID.
+
+The facade snapshots the template together with its domain references before
+resolving contexts and releasing the GIL. Groups of
+one or two members expand on the submitting thread. For larger groups a lazy
+pool per orchestrator expands up to eight members concurrently, including
+the caller. Each thread builds a local `TaskArgs` and writes it to the group's
+logical rank position. Every helper finishes before an error is propagated.
+Only the orchestration thread checks Worker ownership, binds CCU registrations,
+records run lifetimes and calls the group entry below. Thus a failed expansion
+publishes no tasks. The TensorMap sees each actual view, and the mailbox
+carries the same bytes as an explicit list of members.
+
+Each live domain keeps the most recent window views per slot, keyed by worker
+order, shape and dtype. Both input forms check the expanded descriptors
+against the owning Worker's Host buffer registry, live HeapRing scopes and
+device allocations. After every member passes, the Worker can
+reuse the previous group's immutable set of identities if the entire identity
+sequence matches. Each run retains its own references until its fence retires.
+
 Callers submit tasks that wait for same-level peers as one complete group.
 Submitting those members as independent singles can start one member before
 its peers are READY, leaving the running member unable to finish.
 
 ```cpp
 SubmitResult Orchestrator::submit_next_level_group(
-    const CallableIdentity &callable, const std::vector<TaskArgs> &args_list,
+    const CallableIdentity &callable, std::vector<TaskArgs> args_list,
     const CallConfig &config, const std::vector<int32_t> &worker_ids,
     const std::vector<std::vector<int32_t>> &eligible_worker_ids,
     const std::vector<RemoteTaskArgsSidecar> &remote_sidecars
 ) {
     return submit_impl(
-        WorkerType::NEXT_LEVEL, callable, config, args_list, worker_ids,
+        WorkerType::NEXT_LEVEL, callable, config, std::move(args_list), worker_ids,
         eligible_worker_ids, remote_sidecars
     );
 }

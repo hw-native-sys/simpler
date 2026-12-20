@@ -42,7 +42,7 @@ from simpler.buffer import (
     wrap_vmm_window,
 )
 from simpler.orchestrator import Orchestrator
-from simpler.task_interface import TaskArgs
+from simpler.task_interface import SpmdTaskArgs, TaskArgs
 from simpler.worker import Worker, _Lifecycle
 
 _F32 = 0  # DataType.FLOAT32 value
@@ -620,6 +620,20 @@ class TestSubmitDispatchGuard:
         with pytest.raises(ValueError, match="not a live allocation on target worker 1"):
             o.submit_next_level_group(object(), [_child_args(h), TaskArgs()], None, workers=[1, 0])
         fake.submit_next_level_group.assert_not_called()
+
+    def test_spmd_checks_registered_worker_even_when_addresses_match(self, _fake_handle):
+        w = _l3()
+        w._chip_shms = [object(), object()]
+        handles = [_record_malloc(w, worker, 0x1000) for worker in range(2)]
+        fake = MagicMock()
+        orch = Orchestrator(fake, w)
+        template = SpmdTaskArgs()
+        template.add_tensor([handle.tensor((16,), _F32) for handle in handles], name="weights")
+        with pytest.raises(ValueError, match="weights, logical rank 0: expected worker 1, actual worker 0"):
+            orch.submit_next_level_group(object(), template, workers=[1, 0])
+        fake.submit_next_level_group.assert_not_called()
+        orch.submit_next_level_group(object(), template, workers=[0, 1])
+        fake.submit_next_level_group.assert_called_once()
 
     def test_group_member_child_arg_correct_worker_passes(self, _fake_handle):
         w = _l3()

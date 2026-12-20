@@ -141,6 +141,12 @@ void Orchestrator::collect_run_resources(
         callable.target_namespace != TargetNamespace::LOCAL_CHIP || !remote_sidecars.empty()) {
         run->native_resources_complete = false;
     }
+    if (run->tensor_resources.empty() && args_list.size() > 1) {
+        size_t count = 0;
+        for (const auto &args : args_list)
+            count += static_cast<size_t>(args.tensor_count());
+        run->tensor_resources.reserve(count);
+    }
     for (size_t member = 0; member < args_list.size(); ++member) {
         const auto &args = args_list[member];
         if (!args.ccu_bindings().empty()) run->native_resources_complete = false;
@@ -1434,12 +1440,12 @@ SubmitResult Orchestrator::submit_next_level(
 }
 
 SubmitResult Orchestrator::submit_next_level_group(
-    const CallableIdentity &callable, const std::vector<TaskArgs> &args_list, const CallConfig &config,
+    const CallableIdentity &callable, std::vector<TaskArgs> args_list, const CallConfig &config,
     const std::vector<int32_t> &worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids,
     const std::vector<RemoteTaskArgsSidecar> &remote_sidecars
 ) {
     return submit_impl(
-        WorkerType::NEXT_LEVEL, callable, config, args_list, worker_ids, eligible_worker_ids, remote_sidecars
+        WorkerType::NEXT_LEVEL, callable, config, std::move(args_list), worker_ids, eligible_worker_ids, remote_sidecars
     );
 }
 
@@ -2051,7 +2057,9 @@ void Orchestrator::infer_deps(
         tensor_count_hint += static_cast<size_t>(args.tensor_count());
         explicit_dep_count_hint += static_cast<size_t>(args.explicit_dep_count());
     }
-    producer_indices.reserve(tensor_count_hint + explicit_dep_count_hint);
+    // The callback is the only producer. A group's own writes are published after all reads.
+    const bool has_producers = !tensormap_->empty();
+    producer_indices.reserve((has_producers ? tensor_count_hint : 0) + explicit_dep_count_hint);
 
     auto add_unique_producer = [&](TaskSlot p, bool retain) {
         // Group submits walk many TaskArgs under one slot: if two entries in
@@ -2101,7 +2109,7 @@ void Orchestrator::infer_deps(
         const TaskArgs &a = args_list[g];
         for (int32_t i = 0; i < a.tensor_count(); ++i) {
             const TensorArgType tag = a.tag(i);
-            if (tag == TensorArgType::NO_DEP) continue;
+            if (tag == TensorArgType::NO_DEP || (!has_producers && tag == TensorArgType::INPUT)) continue;
             const Tensor &r = a.tensor(i);
             TensorKey key{};
             // The bytes this arg touches inside the backing its key names. Two args under one
@@ -2160,7 +2168,7 @@ void Orchestrator::infer_deps(
                 break;
             }
             case TensorArgType::INOUT: {
-                take_producers(key, view);
+                if (has_producers) take_producers(key, view);
                 pending_outputs.emplace_back(key, view);
                 break;
             }

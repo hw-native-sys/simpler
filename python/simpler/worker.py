@@ -369,6 +369,7 @@ from .task_interface import (
     RemoteBufferHandle,
     RunPreparationRefused,
     RuntimeEnv,
+    SpmdTaskArgs,
     TaskArgs,
     TensorArgType,
     TensorTransfer,
@@ -6608,6 +6609,9 @@ class _DeviceAllocations:
 
     def allow_mapped_worker(self, identity: CanonicalIdentity, worker: int) -> None:
         self._table.allow_mapped_worker(identity, worker)
+
+    def group_identities(self, members: list[TaskArgs]) -> frozenset[CanonicalIdentity]:
+        return self._table.group_identities(members)
 
     def check_dispatch(self, args: Any, target_worker_id: int) -> tuple[int, int] | None:
         """None when every device arg in ``args`` is live on ``target_worker_id``, else the first
@@ -15928,8 +15932,17 @@ class Worker:
         self._use_domains_for_identities(identities, provenance_locked=provenance_locked)
         resources.touched_identities.update(identities)
 
+    def _record_group_identities_locked(self, members: list[TaskArgs]) -> None:
+        """Retain the union of validated member identities under the provenance lock."""
+        resources = self._building_run_resources
+        if resources is None:
+            return
+        identities = self._child_alloc.group_identities(members)
+        self._use_domains_for_identities(identities, provenance_locked=True)
+        resources.touched_identities.update(identities)
+
     def _use_domains_for_identities(
-        self, identities: set[CanonicalIdentity], *, provenance_locked: bool = False
+        self, identities: set[CanonicalIdentity] | frozenset[CanonicalIdentity], *, provenance_locked: bool = False
     ) -> None:
         # Dispatch and copy authorization already hold the non-reentrant provenance lock.
         with contextlib.nullcontext() if provenance_locked else self._child_prov_lock:
@@ -15943,7 +15956,36 @@ class Worker:
             if allocation_id in used:
                 self._use_domain(handle)
 
-    def _child_prov_check_dispatch_locked(self, args: Any, target_worker_id: int, *, api: str) -> None:
+    def _check_group_host_sources(
+        self,
+        sources: Iterable[tuple[int, int, BufferDescriptor]],
+        workers: list[int],
+        template: SpmdTaskArgs | None,
+    ) -> None:
+        # Local release_buffer is serialized against the whole graph callback.
+        # Imported shared-memory descriptors remain under the exporter's lease.
+        if not sources:
+            return
+        with self._registry_lock:
+            for rank, index, descriptor in sources:
+                identity = descriptor.identity
+                if bytes(identity.owner_instance_id) != self._owner_instance_id:
+                    continue
+                owner = self._buffers.get(int(identity.buffer_id))
+                if owner is not None:
+                    if not owner.closed and owner.to_descriptor() == descriptor:
+                        continue
+                elif self._orch is not None and self._orch._owns_heap_slice(descriptor):
+                    continue
+                name = (template._tensor_name(index) if template is not None else None) or f"arg {index}"
+                raise ValueError(
+                    f"orch.submit_next_level_group: {name}, logical rank {rank}, worker {workers[rank]}: "
+                    "released or changed Host buffer"
+                )
+
+    def _child_prov_check_dispatch_locked(
+        self, args: Any, target_worker_id: int, *, api: str, spmd: tuple[int, SpmdTaskArgs] | None = None
+    ) -> None:
         """Validate device args against the worker they are dispatched to.
 
         The caller holds ``_child_prov_lock`` until native submission or an accepted-use
@@ -15965,6 +16007,14 @@ class Worker:
             return
         arg_index, reason = failure
         identity = args.tensor(arg_index).buffer.identity
+        if spmd is not None:
+            rank, template = spmd
+            name = template._tensor_name(arg_index) or f"arg {arg_index}"
+            bound = self._child_alloc.get(identity)
+            detail = "stale allocation" if bound is None else f"actual worker {bound.owner_worker_id}"
+            if reason != PROV_NOT_LIVE:
+                detail = "descriptor differs from the registered allocation"
+            raise ValueError(f"orch.{api}: {name}, logical rank {rank}: expected worker {target_worker_id}, {detail}")
         if reason == PROV_NOT_LIVE:
             raise ValueError(
                 f"orch.{api}: device argument (arg {arg_index}, {identity}) is not a live "
@@ -17499,7 +17549,10 @@ class Worker:
         dimensions = [int(s) for s in shapes]
         identity = self._burn_buffer_identity()
         va, descriptor = orch._o._alloc_shared_buffer(dimensions, dtype, identity)
-        return _wrap_heap_allocation(int(va), descriptor, identity, f"L{self.level}")
+        handle = _wrap_heap_allocation(int(va), descriptor, identity, f"L{self.level}")
+        if handle.backend_kind == BackendKind.SHARED_FD_SLICE:
+            orch._heap_scopes[-1][int(identity.buffer_id)] = (handle, handle.to_descriptor())
+        return handle
 
     def make_tensor_arg(self, tensor, shapes: tuple[int, ...], dtype: int, *, strides: tuple[int, ...] | None = None):
         """Name a **pre-fork** host tensor as a ``Tensor`` over a memoized ``FORK_SHM`` handle.

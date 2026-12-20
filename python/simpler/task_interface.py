@@ -250,6 +250,7 @@ __all__ = [
     "TensorArgType",
     "TensorTransfer",
     "TaskArgs",
+    "SpmdTaskArgs",
     "TaskCompletion",
     "TaskHandle",
     "RemoteAddressSpace",
@@ -1009,6 +1010,35 @@ TaskArgs.clear = _task_args_clear
 TaskArgs.snapshot_for_replay = _task_args_snapshot_for_replay
 
 
+class SpmdTaskArgs(_ti_module.SpmdTaskArgs):
+    """One local L3 CHIP argument template for an ordered group of workers.
+
+    Add tensors before scalars and domain contexts. Each scalar slot accepts
+    one value or a list/tuple in worker order. The template holds
+    descriptor snapshots. Keep their backing storage live through completion.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._domains: dict[CommDomainHandle, tuple[int, CommDomainRef]] = {}
+        self._domain_lock = threading.Lock()
+
+    def _submission_snapshot(self):
+        # Capture the copy-on-write plan and the table its scalar indices address together.
+        with self._domain_lock:
+            return self._snapshot(), tuple(self._domains.items())
+
+    def add_domain_context(self, domain: CommDomainHandle) -> None:
+        """Append the device context belonging to each member's actual worker."""
+        if not isinstance(domain, CommDomainHandle):
+            raise TypeError("add_domain_context requires a CommDomainHandle")
+        domain._require_ready()
+        ref = domain.ref
+        with self._domain_lock:
+            index, _ = self._domains.setdefault(domain, (len(self._domains), ref))
+            self._add_domain_index(index)
+
+
 def _remote_tensor_nbytes(shape: tuple[int, ...], dtype: DataType) -> int:
     element_count = int(prod(shape)) if shape else 1
     return element_count * int(get_element_size(dtype))
@@ -1236,6 +1266,7 @@ class CommDomainHandle:
         "name",
         "workers",
         "contexts",
+        "_window_views",
         "allocation_id",
         "_global",
         "_domain_size",
@@ -1320,6 +1351,7 @@ class CommDomainHandle:
         self._request_error = None
         self.workers = tuple(workers)
         self.contexts: dict[int, ChipDomainContext] = dict(contexts or {})
+        self._window_views: dict[str, tuple[tuple[tuple[int, ...], tuple[int, ...], DataType], tuple[Tensor, ...]]] = {}
         self.allocation_id = int(allocation_id)
         self._global = domain_id is not None
         self._allocation_pending = False

@@ -51,17 +51,21 @@ from simpler.buffer import (
     wrap_fork_inherited,
     wrap_vmm_window,
 )
+from simpler.callable_identity import CallableHandle
 from simpler.comm_domain import CommDomainRef
 from simpler.global_comm_domain import GlobalDomainMember
+from simpler.orchestrator import Orchestrator
 from simpler.task_interface import (
     PROV_DESCRIPTOR_MISMATCH,
     PROV_NOT_LIVE,
+    ChipDomainContext,
     CommDomainHandle,
     ProvenanceTable,
     RemoteAddressSpace,
     RemoteBufferExport,
     RemoteBufferHandle,
     RemoteTensorRef,
+    SpmdTaskArgs,
     TensorTransfer,
     _remote_sidecar_for,
 )
@@ -781,6 +785,353 @@ class TestTensorArgType:
 # ============================================================================
 # TaskArgs (unified vector-backed builder with per-tensor TensorArgType tags)
 # ============================================================================
+
+
+class _GroupSink:
+    """Observe complete group records at the mailbox-facing API boundary."""
+
+    def __init__(self):
+        self.groups = []
+
+    def submit_next_level_group(self, _digest, _kind, _namespace, args_list, _config, workers, *_rest):
+        self.groups.append((workers, args_list))
+        return workers, args_list
+
+
+def test_host_spmd_column_stride_and_nested_view_bounds():
+    from simpler.spmd import array_element, view_fields  # noqa: PLC0415
+
+    workers = [2, 0, 6, 4]
+    # The first slice drops the batch axis. The second selects columns,
+    # preserving the actual row pitch and the first slice's byte displacement.
+    source = SimpleNamespace(shapes=(5, 128, 256), strides=(65536, 512, 1), byte_offset=48)
+    rows = ((1, 128, 256), (4, 0, 0), (-1, 0, 0), (0,))
+    cols = ((128, 64), (0, 0), (0, 64), ())
+    fields = view_fields(source, workers, "x", 32, (rows, cols), False)
+    assert fields == {
+        "shape": (128, 64),
+        "strides": (512, 1),
+        "offset_bytes": 4 * 4 * 65536,
+        "rank_stride_bytes": 4 * (64 - 65536),
+    }
+    source.strides = (32768, 256, 1)
+    assert view_fields(source, workers, "x", 32, (rows, cols), False)["strides"] == (256, 1)
+    with pytest.raises(ValueError, match="out of bounds on axis 1"):
+        view_fields(source, [*workers, 1], "x", 32, (rows, cols), False)
+    with pytest.raises(IndexError, match="out of bounds"):
+        array_element([source], -1, "x")
+
+
+@pytest.mark.parametrize("container", [list, tuple])
+def test_host_spmd_array_slice_uses_local_coordinates(container):
+    from simpler.spmd import view_fields  # noqa: PLC0415
+
+    row = SimpleNamespace(shapes=(8, 16), strides=(32, 1))
+    other = SimpleNamespace(shapes=(8, 16), strides=(32, 1))
+    weights = container((row, other))
+    columns = ((8, 4), (0, 1), (0, 4), ())
+    assert view_fields(weights, [1, 0], "w", 16, (columns,), True) == {
+        "shape": (8, 4),
+        "strides": (32, 1),
+        "offset_bytes": 2,
+        "rank_stride_bytes": 8,
+    }
+    other.strides = (16, 1)
+    assert view_fields(weights, [1, 0], "w", 16, (), True) == {}
+    with pytest.raises(ValueError, match="same local layout"):
+        view_fields(weights, [1, 0], "w", 16, (columns,), True)
+
+
+@pytest.mark.parametrize("short_axis", range(5))
+def test_host_spmd_rejects_mismatched_view_dimensions(short_axis):
+    from simpler.spmd import view_fields  # noqa: PLC0415
+
+    axes = [(8, 16), (32, 1), (8, 4), (0, 1), (0, 4)]
+    axes[short_axis] = axes[short_axis][:1]
+    tensor = SimpleNamespace(shapes=axes[0], strides=axes[1])
+    with pytest.raises(ValueError, match="dimensions"):
+        view_fields(tensor, [1, 0], "w", 16, ((axes[2], axes[3], axes[4], ()),), False)
+
+
+def test_window_members_reuses_views_only_for_matching_live_domain():
+    from simpler.spmd import window_members  # noqa: PLC0415
+
+    contexts = {
+        w: ChipDomainContext(
+            name="views",
+            domain_rank=rank,
+            domain_size=2,
+            device_ctx=0x2000,
+            local_window_base=0x1000,
+            actual_window_size=128,
+            buffers={"x": wrap_device_malloc(0x1000, 128, mint_owner_instance_id(), 1, owner_worker_id=w)},
+        )
+        for rank, w in enumerate((1, 3))
+    }
+    domain = CommDomainHandle(name="views", workers=(1, 3), contexts=contexts, buffers=(), _release_fn=lambda _: None)
+    first = window_members(domain, [3, 1], "x", (4,), DataType.FLOAT32)
+    assert first is window_members(domain, [3, 1], "x", (4,), DataType.FLOAT32)
+    assert window_members(domain, [1, 3], "x", (4,), DataType.FLOAT32) == first[::-1]
+    assert window_members(domain, [3, 1], "x", (8,), DataType.INT32)[0].shapes == (8,)
+    assert window_members(domain, [3, 1], "x", (4,), DataType.UINT8)[0].dtype == DataType.UINT8.value
+    domain.release()
+    with pytest.raises(RuntimeError, match="released"):
+        window_members(domain, [3, 1], "x", (4,), DataType.UINT8)
+
+
+class TestSpmdTaskArgs:
+    handle = CallableHandle("sha256:" + "00" * 32, "CHIP_CALLABLE", "LOCAL_CHIP")
+
+    @pytest.mark.parametrize("container", [list, tuple])
+    def test_leading_selection_uses_bound_rows_and_independent_shard_strides(self, container):
+        from simpler.spmd import require_host  # noqa: PLC0415
+
+        workers = [2, 0]
+        orch = Orchestrator(_GroupSink())
+        storage = _fork_ref(0x1000, (20,), DataType.FLOAT32).buffer
+        data = storage.tensor((2, 4), DataType.FLOAT32, strides=(8, 1), byte_offset=12)
+        shard = _dev_ref(0x2000, (16,), DataType.FLOAT32).buffer
+        descriptors = container(shard.tensor((4,), DataType.FLOAT32, strides=(s,)) for s in (1, 3))
+        plan = SpmdTaskArgs()
+        require_host(data, "chip", 0)
+        plan.add_tensor(
+            data,
+            TensorArgType.INPUT,
+            name="x",
+            shape=data.shapes[1:],
+            strides=data.strides[1:],
+            rank_stride_bytes=data.strides[0] * 4,
+        )
+        plan.add_tensor(descriptors, TensorArgType.INPUT, name="w")
+        _, members = orch.submit_next_level_group(self.handle, plan, workers=workers)
+        for rank, member in enumerate(members):
+            assert member.tensor(0) == data[rank]
+            assert member.tensor(1) == descriptors[rank]
+        with pytest.raises(ValueError, match="requires a HOST Tensor"):
+            require_host(descriptors, "chip", 1)
+
+    def test_group_matches_explicit_rank_arguments(self):
+        orch = Orchestrator(_GroupSink())
+        workers = [2, 0, 6, 4]
+        storage = _fork_ref(0x1000, (17,), DataType.FLOAT32).buffer
+        source = storage.tensor((4, 4), DataType.FLOAT32, byte_offset=4)
+        outputs = [_dev_ref(0x2000, (4,), DataType.FLOAT32) for _ in workers]
+        expected = []
+        for rank, output in enumerate(outputs):
+            args = TaskArgs()
+            args.add_tensor(storage.tensor((4,), DataType.FLOAT32, byte_offset=52 - 16 * rank))
+            args.add_tensor(output, TensorArgType.OUTPUT_EXISTING)
+            args.add_scalar(ctypes.c_int8(-1))
+            args.add_scalar(rank)
+            args.add_scalar(1.25)
+            expected.append(args)
+
+        template = SpmdTaskArgs()
+        template.add_tensor(source, shape=(4,), strides=(1,), offset_bytes=48, rank_stride_bytes=-16)
+        template.add_tensor(outputs, TensorArgType.OUTPUT_EXISTING)
+        template.add_scalar(ctypes.c_int8(-1))
+        template.add_scalar(list(range(len(workers))))
+        template.add_scalar(1.25)
+        outputs.reverse()
+        targets, actual = orch.submit_next_level_group(self.handle, args_list=template, workers=workers)
+        assert targets == workers
+        assert len(actual) == len(expected)
+        for a, b in zip(actual, expected):
+            assert a.tensor_count() == b.tensor_count() == 2
+            for i in range(2):
+                assert (a.tensor(i), a.tag(i), a.transfer(i)) == (b.tensor(i), b.tag(i), b.transfer(i))
+            assert [a.scalar(i) for i in range(a.scalar_count())] == [b.scalar(i) for i in range(3)]
+
+    @pytest.mark.parametrize("container", [list, tuple])
+    def test_scalar_sequences_snapshot_one_slot_in_worker_order(self, container):
+        sink = _GroupSink()
+        orch = Orchestrator(sink)
+        values = container((ctypes.c_int8(-1), -1, 1.25, ctypes.c_double(1.25)))
+        tags = [7, 3, 7, 3]
+        expected = []
+        for value, tag in zip(values, tags):
+            args = TaskArgs()
+            args.add_scalar(value)
+            args.add_scalar(len(values))
+            args.add_scalar(tag)
+            expected.append([args.scalar(i) for i in range(3)])
+
+        template = SpmdTaskArgs()
+        template.add_scalar(values)
+        template.add_scalar(len(values))
+        template.add_scalar(tags)
+        values[0].value = 0
+        tags.clear()
+        with pytest.raises(ValueError, match="scalar 0.*length 4.*worker count 3"):
+            orch.submit_next_level_group(self.handle, template, workers=[2, 0, 6])
+        assert not sink.groups
+        for workers in ([2, 0, 6, 4], [4, 6, 0, 2]):
+            targets, members = orch.submit_next_level_group(self.handle, template, workers=workers)
+            assert targets == workers
+            assert [[m.scalar(i) for i in range(m.scalar_count())] for m in members] == expected
+
+    def test_domain_lookup_cannot_change_the_in_flight_plan(self, monkeypatch):
+        sink = _GroupSink()
+        orch = Orchestrator(sink)
+        contexts = {w: ChipDomainContext("d", w, 2, 100 + w, 0, 0, {}) for w in (0, 1)}
+        domain = CommDomainHandle(
+            name="d",
+            workers=(0, 1),
+            contexts=contexts,
+            ref=CommDomainRef(mint_owner_instance_id(), 1, 1),
+            _release_fn=None,
+        )
+        template = SpmdTaskArgs()
+        template.add_scalar([7, 8])
+        template.add_domain_context(domain)
+        lookups = []
+
+        def lookup(ref):
+            lookups.append(ref)
+            if len(lookups) == 1:
+                # Interleave edits deterministically between lookup and native expansion.
+                template.add_domain_context(domain)
+                template.add_scalar([9, 10])
+            return domain
+
+        monkeypatch.setattr(orch, "get_domain", lookup)
+        for expected in ([[7, 101], [8, 100]], [[7, 101, 101, 9], [8, 100, 100, 10]]):
+            _, members = orch.submit_next_level_group(self.handle, template, workers=[1, 0])
+            assert [[m.scalar(i) for i in range(m.scalar_count())] for m in members] == expected
+        assert lookups == [domain.ref, domain.ref]
+        monkeypatch.setattr(orch, "get_domain", lambda _ref: None)
+        with pytest.raises(ValueError, match="stale or foreign"):
+            orch.submit_next_level_group(self.handle, template, workers=[1, 0])
+        assert len(sink.groups) == 2
+
+    def test_scalar_conversion_can_mutate_source_list(self):
+        class First:
+            def __index__(self):
+                values.clear()
+                return 4
+
+        values = [First(), 9]
+        template = SpmdTaskArgs()
+        template.add_scalar(values)
+        assert not values
+        _, members = Orchestrator(_GroupSink()).submit_next_level_group(self.handle, template, workers=[1, 0])
+        assert [member.scalar(0) for member in members] == [4, 9]
+
+    @pytest.mark.parametrize("values", [[], (1,), [1, 2, 3]])
+    def test_scalar_sequence_requires_exact_worker_count(self, values):
+        sink = _GroupSink()
+        template = SpmdTaskArgs()
+        template.add_scalar(7)
+        template.add_scalar(values)
+        with pytest.raises(ValueError, match=rf"scalar 1.*length {len(values)}.*worker count 2"):
+            Orchestrator(sink).submit_next_level_group(self.handle, template, workers=[2, 0])
+        assert not sink.groups
+
+    @pytest.mark.parametrize(("bad", "error"), [([2], ValueError), (1 << 64, OverflowError)])
+    def test_bad_last_scalar_leaves_template_unchanged(self, bad, error):
+        template = SpmdTaskArgs()
+        template.add_scalar(7)
+        with pytest.raises(error, match="add_scalar"):
+            template.add_scalar([1, bad])
+        template.add_scalar([2, 3])
+        _, members = Orchestrator(_GroupSink()).submit_next_level_group(self.handle, template, workers=[1, 0])
+        assert [[m.scalar(i) for i in range(m.scalar_count())] for m in members] == [[7, 2], [7, 3]]
+
+    @pytest.mark.parametrize(
+        ("offset", "stride", "message"),
+        [(0, -4, "outside uint64"), (0, 1, "dtype size"), (0, 16, "past the backing")],
+    )
+    @pytest.mark.parametrize("workers", [[2, 0], [2, 0, 6, 4]], ids=["inline", "pool"])
+    def test_invalid_member_does_not_publish(self, offset, stride, message, workers):
+        sink = _GroupSink()
+        orch = Orchestrator(sink)
+        source = _fork_ref(0x1000, (4,), DataType.FLOAT32)
+        template = SpmdTaskArgs()
+        template.add_tensor(
+            source, shape=(1,), strides=(1,), offset_bytes=offset, rank_stride_bytes=stride, name="weights"
+        )
+        with pytest.raises(ValueError, match=rf"rank 1, worker 0, arg 0 .*weights.*{message}"):
+            orch.submit_next_level_group(self.handle, template, workers=workers)
+        assert sink.groups == []
+        # A failed expansion leaves the pool usable even as group size changes.
+        for count in (1, 8, 2, 12):
+            valid = SpmdTaskArgs()
+            valid.add_scalar(list(range(count)))
+            _, members = orch.submit_next_level_group(self.handle, valid, workers=list(reversed(range(count))))
+            assert [member.scalar(0) for member in members] == list(range(count))
+
+    def test_transfer_and_layout(self):
+        sink = _GroupSink()
+        orch = Orchestrator(sink)
+        source = _fork_ref(0x1000, (2, 8), DataType.FLOAT32)
+        template = SpmdTaskArgs()
+        for key in ("shape", "strides"):
+            with pytest.raises(ValueError, match="shape and strides"):
+                template.add_tensor(source, **{key: (2, 4)})
+        template.add_tensor(source, shape=(2, 4), strides=(8, 1), rank_stride_bytes=16)
+        with pytest.raises(ValueError, match="HOST/H2D requires a contiguous view"):
+            orch.submit_next_level_group(self.handle, template, workers=[1, 0])
+        assert sink.groups == []
+
+        template = SpmdTaskArgs()
+        template.add_tensor(source, shape=(2, 4), strides=(8, 1), rank_stride_bytes=16, transfer=TensorTransfer.NONE)
+        template.add_tensor(
+            (_dev_ref(0x1000, (8,), DataType.INT32), _dev_ref(0x1000, (8,), DataType.INT32)),
+            shape=(2,),
+            strides=(2,),
+            offset_bytes=4,
+            rank_stride_bytes=8,
+        )
+        _, members = orch.submit_next_level_group(self.handle, template, workers=[1, 0])
+        assert members[1].tensor(0).strides == (8, 1)
+        assert members[1].tensor(0).byte_offset == 16
+        assert members[1].transfer(0) == TensorTransfer.NONE
+        assert members[1].tensor(1).strides == (2,)
+        assert members[1].tensor(1).byte_offset == 12
+        assert members[1].transfer(1) == TensorTransfer.NONE
+
+    def test_invalid_template(self):
+        sink = _GroupSink()
+        orch = Orchestrator(sink)
+        source = _fork_ref(0x1000, (4,), DataType.FLOAT32)
+        template = SpmdTaskArgs()
+        template.add_tensor([source])
+        with pytest.raises(ValueError, match="length"):
+            orch.submit_next_level_group(self.handle, template, workers=[0, 1])
+        with pytest.raises(ValueError, match="duplicate"):
+            orch.submit_next_level_group(self.handle, template, workers=[1, 1])
+        with pytest.raises(ValueError, match="at least one worker"):
+            orch.submit_next_level_group(self.handle, template, workers=[])
+        with pytest.raises(TypeError, match="Tensor"):
+            template.add_tensor([0x1000])
+        with pytest.raises(TypeError, match="CommDomainHandle"):
+            template.add_domain_context(source)
+        for add in (template.add_dep, template.add_dep_wait):
+            with pytest.raises(ValueError, match="TaskHandle"):
+                add()
+            with pytest.raises(TypeError, match="TaskHandle"):
+                add(1)
+        template.add_scalar([0])
+        with pytest.raises(RuntimeError, match="tensor after scalar"):
+            template.add_tensor(source)
+        assert not sink.groups
+
+    def test_grants_and_homogeneous_element_types(self):
+        sink = _GroupSink()
+        orch = Orchestrator(sink)
+        template = SpmdTaskArgs()
+        a = _fork_ref(0x1000, (4,), DataType.FLOAT32)
+        b = _fork_ref(0x2000, (4,), DataType.INT32)
+        template.add_tensor([a, b])
+        with pytest.raises(ValueError, match="shape and dtype"):
+            orch.submit_next_level_group(self.handle, template, workers=[1, 0])
+
+        template = SpmdTaskArgs()
+        read_only = wrap_fork_inherited(0x1000, 16, mint_owner_instance_id(), next(_REF_BID), access=AccessMode.READ)
+        template.add_tensor([a, read_only.tensor((4,), DataType.FLOAT32)], TensorArgType.OUTPUT_EXISTING)
+        with pytest.raises(ValueError, match="rank 1.*access not granted"):
+            orch.submit_next_level_group(self.handle, template, workers=[1, 0])
+        assert not sink.groups
 
 
 class TestTaskArgs:

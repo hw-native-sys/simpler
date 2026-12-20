@@ -113,6 +113,90 @@ protected:
     }
 };
 
+TEST_F(HbgGraphSubmitFailureTest, SeparateExecutionStorageFollowsSubmitOrderUntilCommit) {
+    graph_state->separate_execution_storage = true;
+    std::array<uint32_t, 16> storage{};
+    uint32_t shape[] = {static_cast<uint32_t>(storage.size())};
+    auto boundary = simpler::hbg::make_tensor_external(storage.data(), shape, 1);
+    GraphTaskArgs args;
+    args.add_input(boundary);
+    TensorCreateInfo output(shape, 1, DataType::UINT32);
+    constexpr uint64_t key = 0x1910;
+    orch.begin_scope();
+    const auto first = orch.graph_begin(key, args);
+    ASSERT_TRUE(first.recording);
+    const auto recording = orch.graph_begin(key, args);
+    ASSERT_TRUE(recording.task_id.is_valid());
+    ASSERT_FALSE(recording.recording);
+
+    ASSERT_TRUE(orch.graph_prepare(first.recording_handle, args));
+    CoreTaskArgs body;
+    body.add_input(first.params->tensor(0).ref());
+    body.add_output(output);
+    ASSERT_TRUE(orch.submit_dummy_task(body).task_id().is_valid());
+    ASSERT_TRUE(orch.graph_end());
+
+    const auto ready = orch.graph_begin(key, args);
+    ASSERT_TRUE(ready.task_id.is_valid());
+    ASSERT_FALSE(ready.recording);
+    EXPECT_EQ(orch.task_allocator.heap_top(), 0u);
+    CoreTaskArgs ordinary;
+    ordinary.add_output(output);
+    const auto local = orch.alloc_tensors(ordinary);
+    ASSERT_TRUE(local.task_id().is_valid());
+
+    orch.graph_commit();
+    ASSERT_FALSE(orch.is_fatal());
+    auto &tasks = sm_handle->header->tasks;
+    uintptr_t end = reinterpret_cast<uintptr_t>(tasks.storage_at(local.task_id().local_id()).task.packed_buffer_end);
+    for (auto id : {first.task_id, recording.task_id, ready.task_id}) {
+        const auto &task = tasks.storage_at(id.local_id()).task;
+        EXPECT_GE(reinterpret_cast<uintptr_t>(task.packed_buffer_base), end);
+        EXPECT_GT(
+            reinterpret_cast<uintptr_t>(task.packed_buffer_end), reinterpret_cast<uintptr_t>(task.packed_buffer_base)
+        );
+        end = reinterpret_cast<uintptr_t>(task.packed_buffer_end);
+    }
+
+    const auto before = orch.task_allocator.heap_top();
+    const auto committed = orch.graph_begin(key, args);
+    ASSERT_TRUE(committed.task_id.is_valid());
+    EXPECT_FALSE(committed.recording);
+    EXPECT_GT(orch.task_allocator.heap_top(), before);
+}
+
+TEST_F(HbgGraphSubmitFailureTest, DeferredReplayReportsHeapCapacityWhenOnlyFirstInvocationFits) {
+    size_t execution_bytes = 0;
+    ASSERT_TRUE(graph_execution_storage_bytes(1, 0, 0, 0, &execution_bytes));
+    const uint64_t one_invocation = CHIP_ALIGN_UP(execution_bytes, CHIP_ALIGN_SIZE);
+    ASSERT_GT(one_invocation, 0u);
+    ASSERT_LE(one_invocation, gm_heap.size());
+    ASSERT_TRUE(orch.init(sm_handle->sm_base, gm_heap.data(), one_invocation, CHIP_DEFAULT_GRAPH_TASKS));
+    orch.graph_host_state = graph_state.get();
+    graph_state->separate_execution_storage = true;
+
+    constexpr uint64_t key = 0x1911;
+    GraphTaskArgs args;
+    orch.begin_scope();
+    const auto first = orch.graph_begin(key, args);
+    ASSERT_TRUE(first.recording);
+    ASSERT_TRUE(orch.graph_prepare(first.recording_handle, args));
+    auto guard = guard_recording(first);
+    ASSERT_TRUE(orch.submit_dummy_task(CoreTaskArgs{}).task_id().is_valid());
+    ASSERT_TRUE(orch.graph_end());
+    const auto replay = orch.graph_begin(key, args);
+    ASSERT_TRUE(replay.task_id.is_valid());
+    ASSERT_FALSE(replay.recording);
+    ASSERT_FALSE(orch.is_fatal());
+    ASSERT_EQ(orch.task_allocator.heap_top(), 0u);
+
+    orch.graph_commit();
+    EXPECT_EQ(orch.fatal_code.load(std::memory_order_acquire), SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED);
+    EXPECT_EQ(orch.task_allocator.heap_top(), one_invocation);
+    auto &tasks = sm_handle->header->tasks;
+    EXPECT_EQ(tasks.storage_at(first.task_id.local_id()).task.packed_buffer_base, gm_heap.data());
+}
+
 TEST_F(HbgGraphSubmitFailureTest, InFlightGraphInvocationsReserveHeapOnlyAtCommit) {
     std::array<uint32_t, 16> storage{};
     uint32_t shape[] = {static_cast<uint32_t>(storage.size())};

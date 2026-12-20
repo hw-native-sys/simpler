@@ -47,6 +47,7 @@
 #include "ring.h"
 #include "scheduler.h"
 #include "scope.h"
+#include "spmd_task_args.h"
 #include "tensormap.h"
 #include "types.h"
 #include "worker_manager.h"
@@ -5553,6 +5554,62 @@ TEST_F(GroupSchedulerFixture, GroupMapsEachMemberToItsTargetWorkerIdNotIndex) {
     worker_a.complete();
     worker_b.complete();
     wait_consumed(slot);
+}
+
+TEST_F(GroupSchedulerFixture, SpmdRankZeroConsumerWaitsForLastMember) {
+    auto producer = orch.submit_next_level(C(40), single_tensor_args(0xA0, TensorArgType::OUTPUT), cfg, 2);
+    worker_c.wait_running();
+    SpmdExpander pool;
+    SpmdTaskArgs plan;
+    plan.dependencies.add_dep_wait(producer);
+    plan.tensors.push_back(
+        {{wire_tensor(0xB0), wire_tensor(0xB1)}, true, TensorArgType::OUTPUT_EXISTING, std::nullopt, 0, 0, "out"}
+    );
+    plan.scalars.emplace_back(std::vector<uint64_t>{0, 1});
+    plan.scalars.emplace_back(SpmdTaskArgs::DomainIndex{0});
+    plan.scalars.emplace_back(SpmdTaskArgs::DomainIndex{0});
+    plan.scalars.emplace_back(std::vector<uint64_t>{17, 9});
+    const std::vector<int32_t> workers{1, 0};
+    const SpmdTaskArgs::Contexts contexts{{0x2000, 0x1000}};
+    const auto group = orch.submit_next_level_group(C(41), pool.expand(plan, workers, contexts), cfg, workers);
+    const auto consumer = orch.submit_next_level(C(42), single_tensor_args(0xB0, TensorArgType::INPUT), cfg, 2);
+    auto &slot = S(group.task_slot);
+    EXPECT_EQ(slot.state.load(), TaskState::PENDING);
+    EXPECT_EQ(S(consumer.task_slot).state.load(), TaskState::PENDING);
+    EXPECT_EQ(slot.args(0).scalar(0), 0u);
+    EXPECT_EQ(slot.args(1).scalar(0), 1u);
+    for (int i : {1, 2}) {
+        EXPECT_EQ(slot.args(0).scalar(i), 0x2000u);
+        EXPECT_EQ(slot.args(1).scalar(i), 0x1000u);
+    }
+    EXPECT_EQ(slot.args(0).scalar(3), 17u);
+    EXPECT_EQ(slot.args(1).scalar(3), 9u);
+
+    worker_c.complete();
+    worker_a.wait_running();
+    worker_b.wait_running();
+    ASSERT_EQ(worker_b.dispatched_count(), 1);
+    ASSERT_EQ(worker_a.dispatched_count(), 1);
+    EXPECT_EQ(worker_b.dispatched[0].tensor_key, 0xB0u);
+    EXPECT_EQ(worker_a.dispatched[0].tensor_key, 0xB1u);
+
+    // Worker B has produced the only view the consumer reads. Worker A
+    // remains parked while the scheduler acknowledges B's completion.
+    worker_b.complete();
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (slot.group_terminal_count.load() == 0 && std::chrono::steady_clock::now() < deadline) {}
+    ASSERT_EQ(slot.group_terminal_count.load(), 1);
+    EXPECT_EQ(slot.state.load(), TaskState::RUNNING);
+    EXPECT_EQ(S(consumer.task_slot).state.load(), TaskState::PENDING);
+
+    worker_a.complete();
+    worker_c.wait_running();
+    ASSERT_EQ(worker_c.dispatched_count(), 2);
+    EXPECT_EQ(worker_c.dispatched[1].tensor_key, 0xB0u);
+    worker_c.complete();
+    wait_consumed(consumer.task_slot);
+    wait_consumed(group.task_slot);
+    wait_consumed(producer.task_slot);
 }
 
 TEST_F(GroupSchedulerFixture, GroupCompletesOnlyWhenAllDone) {
