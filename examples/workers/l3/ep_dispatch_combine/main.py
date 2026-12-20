@@ -465,6 +465,8 @@ def _verify_routed_y(
 def run(
     device_ids: list[int],
     platform: str = "a2a3",
+    *,
+    l2_transport: str | None = None,
 ) -> int:
     """Core logic — callable from CLI and pytest."""
     nranks = len(device_ids)
@@ -525,7 +527,7 @@ def run(
 
     worker = Worker(
         level=3,
-        l2_transport="mailbox",
+        l2_transport=l2_transport,
         platform=platform,
         runtime="tensormap_and_ringbuffer",
         device_ids=device_ids,
@@ -534,7 +536,7 @@ def run(
     chip_handle = worker.register(chip_callable)
 
     try:
-        print("[ep_dispatch] init worker (forks chip children; base comm is lazy)...")
+        print("[ep_dispatch] init worker (base comm is lazy)...")
         worker.init()
 
         def orch_fn(orch, _args, cfg):
@@ -553,11 +555,10 @@ def run(
             ) as handle:
                 args_list = []
                 for i in range(nranks):
-                    domain = handle[i]
+                    domain = handle.member(i)
                     print(
-                        f"[ep_dispatch] chip {i}: rank={domain.domain_rank}/{domain.domain_size} "
-                        f"window=[0x{domain.local_window_base:x} +{domain.actual_window_size}B] "
-                        f"scratch=0x{domain.buffers['scratch'].base:x}"
+                        f"[ep_dispatch] chip {i}: rank={domain.domain_rank}/{len(handle.members)} "
+                        f"scratch_bytes={domain.buffers['scratch'].nbytes}"
                     )
                     chip_args = TaskArgs()
                     chip_args.add_tensor(make_tensor_arg(worker, indices_per_rank[i]), TensorArgType.INPUT)
@@ -574,8 +575,8 @@ def run(
                         Tensor(domain.buffers["scratch"], shapes=(SCRATCH_NBYTES // 4,), dtype=_F32),
                         TensorArgType.INOUT,
                     )
-                    chip_args.add_scalar(domain.domain_size)
-                    chip_args.add_scalar(domain.device_ctx)
+                    chip_args.add_scalar(len(handle.members))
+                    chip_args.add_domain_context(handle, i)
                     args_list.append(chip_args)
                 orch.submit_next_level_group(chip_handle, args_list, cfg, workers=list(range(nranks)))
 
@@ -613,9 +614,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("-d", "--device", default="0-1", help="Device range, e.g. '0-1'. Two chips required.")
     parser.add_argument("-p", "--platform", default="a2a3", help="Platform backend, e.g. a2a3 or a2a3sim.")
+    parser.add_argument("--l2-transport", choices=["mailbox", "mpi"], help="Use mailbox for A2 Device domains.")
     cli = parser.parse_args()
 
-    return run(parse_device_range(cli.device), platform=cli.platform)
+    return run(parse_device_range(cli.device), platform=cli.platform, l2_transport=cli.l2_transport)
 
 
 if __name__ == "__main__":

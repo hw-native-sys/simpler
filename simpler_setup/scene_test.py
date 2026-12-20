@@ -274,19 +274,25 @@ def _selected_by_capacity(selected_by_cls, platform):
     return groups.values()
 
 
-def _standalone_worker_groups(selected_by_cls):
-    """Group by runtime, level, diagnostic retention and cold-start owner.
+def _scene_l2_transport(cls, platform):
+    """Use the Worker default for scenes migrated on this platform."""
+    return None if sys.platform == "linux" and platform in getattr(cls, "_st_mpi_platforms", ()) else "mailbox"
+
+
+def _standalone_worker_groups(selected_by_cls, platform=None):
+    """Group by runtime, level, diagnostic retention, cold-start owner and transport.
 
     Retention changes the diagnostic publication barrier. Admission probes
     measure cold startup and each need their own Worker.
     """
-    groups: dict[tuple[str, int, bool, type | None], list[type]] = {}
+    groups: dict[tuple[str, int, bool, type | None, str | None], list[type]] = {}
     for cls in selected_by_cls:
         key = (
             cls._st_runtime,
             cls._st_level,
             bool(getattr(cls, "_st_collect_across_runs", False)),
             cls if getattr(cls, "_st_automatic_admission", False) else None,
+            _scene_l2_transport(cls, platform),
         )
         groups.setdefault(key, []).append(cls)
     return groups
@@ -491,13 +497,12 @@ class TaskArgsBuilder:
 class _RehostedTaskArgs:
     """Move a builder's host tensors into born-shared child buffers.
 
-    ``Worker.init()`` is eager: the L3 chip/sub children are forked in ``init()``,
-    before ``generate_args()`` runs, so a plain post-init host tensor's raw VA is
-    not in any child's address space. Each host tensor is rehosted into its own
-    ``create_buffer`` (a POSIX shm a child maps by canonical identity) with
-    dtype / shape / value preserved, and the builder is rebound to a view over
-    that buffer so multi-round reset, dispatch, and golden compare all read and
-    write the same physical pages the children see.
+    ``Worker.init()`` starts the L3 chip/sub children before ``generate_args()``
+    runs, so the child cannot directly use a plain post-init host tensor's raw
+    virtual address. Rehost each tensor into a Worker-owned Host Buffer using
+    ``create_buffer()``, preserving dtype, shape and value. The builder's view
+    then uses the same owner Buffer for multi-round reset, dispatch and golden
+    comparison. The selected transport maps or stages the Buffer as required.
 
     Each tensor gets an independent buffer (no aliasing of one registered range).
     A non-contiguous / non-faithfully-representable layout is rejected rather
@@ -604,7 +609,7 @@ class _RehostedTaskArgs:
             handle, view = self._buffers.pop()
             del view
             try:
-                handle.close()  # drops the view above, then closes + unlinks the POSIX shm
+                handle.close()  # close the backing after dropping the exported view above
             except Exception as exc:  # noqa: BLE001 -- best-effort cleanup; a leak here must not mask the test result, but process-control exceptions still propagate
                 logger.warning("SceneTest rehost cleanup: handle.close failed: %s", exc)
 
@@ -613,9 +618,9 @@ class ChildMemoryTaskArgs:
     """Own a case's device buffers until release; upload each input exactly once.
 
     The device-side counterpart of :class:`_RehostedTaskArgs`: that one relocates a
-    builder's host tensors into born-shared child buffers so a forked child can
-    reach them, this one relocates them onto the device so every round reuses one
-    address instead of re-copying it in every round.
+    builder's host tensors into Worker-owned Host Buffers for dispatch, while
+    this one relocates them onto the device so every round reuses one address
+    instead of re-copying it in every round.
 
     ``add`` consumes one CPU contiguous fixture at a time, so a streaming driver
     can discard each large weight before materializing its successor. Callers
@@ -917,9 +922,9 @@ def _rehosted_ref_for(test_args: TaskArgsBuilder, tensor):
 def _l3_ref(test_args: TaskArgsBuilder, name: str, worker=None):
     """A ``TensorArg`` naming the L3 tensor arg ``name``.
 
-    Two ways a scene test's host tensor becomes child-visible: the framework rehosts it into a
-    create_buffer (POSIX shm) — use that handle; or a test pre-allocates a ``share_memory_()`` tensor
-    before ``init()`` (fork-inherited MAP_SHARED) — name it via ``worker.make_tensor_arg`` (FORK_SHM).
+    The framework rehosts a tensor into a Worker-owned Host Buffer via
+    ``create_buffer()``. For caller-owned storage, use ``worker.make_tensor_arg()``;
+    pre-fork ``share_memory_()`` tensors also support the legacy mailbox path.
     """
     from simpler_setup.torch_interop import torch_dtype_to_datatype  # noqa: PLC0415
 
@@ -2016,10 +2021,13 @@ def scene_test(
     runtime: str,
     collect_across_runs: bool = False,
     automatic_admission: bool = False,
+    mpi_platforms: tuple[str, ...] = (),
 ):
     """Decorator marking a SceneTestCase with level and runtime.
 
-    Platforms are declared per-case in CASES, not here.
+    Platforms are declared per-case in CASES.
+    ``mpi_platforms`` selects the default Direct MPI transport for migrated L3
+    scenes on the listed A2/A3 platforms.
 
     ``automatic_admission`` isolates an L3 admission probe on a fresh Worker
     so it can measure capacity growth from cold startup. All scenes use the
@@ -2036,6 +2044,9 @@ def scene_test(
     def decorator(cls):
         level_decorator(cls)
         cls._st_automatic_admission = automatic_admission
+        if mpi_platforms and (cls._st_level != 3 or not set(mpi_platforms) <= {"a2a3", "a2a3sim"}):
+            raise ValueError("mpi_platforms requires level 3 and A2/A3 platforms")
+        cls._st_mpi_platforms = tuple(mpi_platforms)
         if automatic_admission and cls._st_level != 3:
             raise ValueError("automatic_admission scene metadata requires level 3")
         _validate_case_configs(cls)
@@ -2401,10 +2412,10 @@ class SceneTestCase:
             with _golden_thread_cap():
                 self.compute_golden(golden_args, params)
 
-        # Eager Worker.init() forked the chip/sub children before generate_args
-        # ran, so move test_args' host tensors into born-shared buffers the
-        # children can see. Golden was cloned above from the original host data;
-        # reset, dispatch, and compare below all operate on the rehosted views.
+        # Worker.init() started the chip/sub children before generate_args ran,
+        # so rehost the host tensors into Worker-owned Buffers. Golden was cloned
+        # above from the original host data; reset, dispatch and compare below
+        # all operate on the rehosted views.
         rehosted = _RehostedTaskArgs(worker, test_args)
         try:
             _log_torch_backend_autoload_once()
@@ -2874,7 +2885,15 @@ class SceneTestCase:
                 for cases in selected_by_cls.values()
                 for case in cases
             )
-            has_multiple_groups = len({(cls._st_runtime, cls._st_level) for cls in selected_by_cls}) > 1
+            has_multiple_groups = (
+                len(
+                    {
+                        (cls._st_runtime, cls._st_level, _scene_l2_transport(cls, args.platform))
+                        for cls in selected_by_cls
+                    }
+                )
+                > 1
+            )
             needs_orchestration = len(device_ids) > 1 or has_multi_dev_case or has_multiple_groups
             if needs_orchestration:
                 ok = _dispatch_test_phases_standalone(module_name, selected_by_cls, args)
@@ -2893,11 +2912,11 @@ class SceneTestCase:
         groups = (
             (policy, group, cases)
             for cases in _selected_by_capacity(selected_by_cls, args.platform)
-            for policy, group in _standalone_worker_groups(cases).items()
+            for policy, group in _standalone_worker_groups(cases, args.platform).items()
         )
 
         ok = True
-        for (runtime, level, retention, _automatic), group, group_cases in groups:
+        for (runtime, level, retention, _automatic, _transport), group, group_cases in groups:
             retained = "  Cross-run retention: on" if retention else ""
             print(f"\n=== Runtime: {runtime}  Level: {level}{retained} ===")
             worker, per_class_sub_handles, per_class_chip_handles = _create_standalone_worker(
@@ -3233,9 +3252,12 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
         device_ids = allocated[:max_devices]
     else:
         device_ids = list(range(args.device, args.device + max_devices))
+    transports = {_scene_l2_transport(cls, args.platform) for cls in group}
+    if len(transports) != 1:
+        raise ValueError("each Worker must have one L2 transport")
     worker = Worker(
         level=3,
-        l2_transport="mailbox",
+        l2_transport=transports.pop(),
         device_ids=device_ids,
         num_sub_workers=max_subs,
         platform=args.platform,

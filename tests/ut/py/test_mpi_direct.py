@@ -1142,7 +1142,7 @@ def test_mpi_fabric_scenes_reject_a2_before_worker_start(monkeypatch):
     monkeypatch.setattr(scene, "Worker", Mock(side_effect=AssertionError("started a Fabric worker on A2")))
     monkeypatch.setattr(fabric, "require_a3_fabric", lambda _: pytest.skip("A2"))
     with pytest.raises(pytest.skip.Exception, match="A2"):
-        allreduce.test_allreduce("a2a3", [4, 5], "mpi", Mock())
+        allreduce.test_allreduce("a2a3", [4, 5], None, Mock())
     with pytest.raises(pytest.skip.Exception, match="A2"):
         scene.test_deferred_notify_producer_failure("a2a3", [4, 5], None, monkeypatch, None, Mock(), False)
 
@@ -1278,8 +1278,53 @@ def test_worker_resolves_controller_and_validates_normalized_placement(monkeypat
 def test_standalone_hbg_defaults_to_mpi_unless_mailbox_is_requested(platform, transport):
     options = {} if transport is None else {"l2_transport": transport}
     with Worker(level=3, platform=platform, runtime="host_build_graph", device_ids=[0], **options) as worker:
-        assert worker._use_default_l3_mpi is (transport is None)
+        assert worker._use_default_l3_mpi is (sys.platform == "linux" and transport is None)
         assert worker._owned_mpi_launch is None
+
+
+@pytest.mark.parametrize("platform", [None, "a2a3", "a2a3sim", "a5sim"])
+@pytest.mark.parametrize("transport", [None, "mailbox"])
+def test_explicit_cpu_ids_default_to_mpi(platform, transport):
+    options = {} if platform is None else {"platform": platform}
+    if transport is not None:
+        options["l2_transport"] = transport
+    with Worker(level=3, subworker_ids=[7, 2], **options) as worker:
+        assert worker._use_default_l3_mpi is (
+            sys.platform == "linux" and platform in ("a2a3", "a2a3sim") and transport is None
+        )
+        assert tuple(worker._subworker_ids()) == (7, 2)
+
+
+@pytest.mark.parametrize("platform", [None, "a2a3", "a2a3sim", "a5sim"])
+@pytest.mark.parametrize("transport", [None, "mailbox"])
+def test_automatic_cpu_pool_defaults_to_mpi_on_declared_a2a3(platform, transport):
+    options = {} if platform is None else {"platform": platform}
+    if transport is not None:
+        options["l2_transport"] = transport
+    with Worker(level=3, num_sub_workers=2, **options) as worker:
+        assert worker._use_default_l3_mpi is (
+            sys.platform == "linux" and platform in ("a2a3", "a2a3sim") and transport is None
+        )
+
+
+@pytest.mark.parametrize("options", [{"device_ids": [0]}, {"subworker_ids": [7]}, {"num_sub_workers": 1}])
+def test_default_a2a3_transport_remains_mailbox_on_non_linux(monkeypatch, options):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    with Worker(level=3, platform="a2a3sim", **options) as worker:
+        assert not worker._use_default_l3_mpi
+        assert worker._owned_mpi_launch is None
+
+
+def test_cpu_only_mpi_import_release_does_not_send_mailbox_control(monkeypatch):
+    from simpler.buffer import CanonicalIdentity, mint_owner_instance_id  # noqa: PLC0415
+
+    with Worker(level=3, platform="a2a3sim", num_sub_workers=1, l2_transport="mpi") as worker:
+        assert worker._mpi_direct_session is not None and not worker._mpi_direct_worker_ids
+        native = Mock()
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_worker", native)
+            worker._broadcast_import_release(CanonicalIdentity(mint_owner_instance_id(), 1, 1))
+        native.broadcast_control_all.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1995,18 +2040,83 @@ def _increment_subworker_host_value(args):
     struct.pack_into("<q", args[0].buffer, 0, value + 2)
 
 
-def _subworker_host_copy_case(*, nested, platform):
-    config = (
-        {"level": 4, "deployment": {"children": [{"subworker_ids": [15], "subworker_ips": [None]}]}}
-        if nested
-        else {"level": 3, "l2_transport": "mpi"}
-    )
-    with Worker(platform=platform, subworker_ids=[0], subworker_ips=[None], **config) as worker:
+def _cpu_subworker_transport_case(*, automatic, platform, transport, mpi):
+    if platform is None:
+        worker = Worker(level=3, num_sub_workers=1) if automatic else Worker(level=3, subworker_ids=[7])
+    elif automatic:
+        worker = Worker(level=3, platform=platform, l2_transport=transport, num_sub_workers=1)
+    else:
+        worker = Worker(level=3, platform=platform, l2_transport=transport, subworker_ids=[7])
+    with worker:
+        handle = worker.register(_increment_subworker_host_value)
+        worker.init()
+        assert (worker._mpi_direct_session is not None) is mpi
+        assert bool(worker._sub_shms) is not mpi
+
+        limit = wire.MAX_INLINE_PAYLOAD_BYTES
+        large = worker.create_buffer(limit + 8)
+        small = worker.create_buffer(8)
+        try:
+            with large.host_view() as view:
+                struct.pack_into("<q", view, limit, 31)
+            args = TaskArgs()
+            args.add_tensor(large.tensor((1,), DataType.INT64, byte_offset=limit), TensorArgType.INOUT)
+
+            def submit(orch, run_args, _cfg):
+                orch.submit_sub(handle, run_args)
+
+            if mpi:
+                with pytest.raises(ValueError, match='1 MiB per-task.*l2_transport="mailbox"'):
+                    worker.run(submit, args=args)
+            else:
+                worker.run(submit, args=args)
+            with large.host_view() as view:
+                assert struct.unpack_from("<q", view, limit) == (31 if mpi else 33,)
+
+            with small.host_view() as view:
+                struct.pack_into("<q", view, 0, 17)
+            small_args = TaskArgs()
+            small_args.add_tensor(small.tensor((1,), DataType.INT64), TensorArgType.INOUT)
+            worker.run(submit, args=small_args)
+            with small.host_view() as view:
+                assert struct.unpack_from("<q", view) == (19,)
+        finally:
+            worker.release_buffer(small)
+            worker.release_buffer(large)
+
+
+def _subworker_host_copy_case(*, nested, platform, automatic=False):
+    level = 4 if nested else 3
+    deployment = {"children": [{"subworker_ids": [15], "subworker_ips": [None]}]} if nested else None
+    explicit_mpi = not nested and platform != "a2a3sim"
+    transport = "mpi" if explicit_mpi else None
+    subworker_ips = [None] if explicit_mpi else None
+    if automatic:
+        worker = Worker(
+            level=level,
+            platform=platform,
+            deployment=deployment,
+            l2_transport=transport,
+            subworker_ips=subworker_ips,
+            num_sub_workers=1,
+        )
+    else:
+        worker = Worker(
+            level=level,
+            platform=platform,
+            deployment=deployment,
+            l2_transport=transport,
+            subworker_ips=subworker_ips,
+            subworker_ids=[0],
+        )
+    with worker:
         update = worker.register(_update_subworker_host_views, workers=[0])
         if nested:
             increment = worker.register(_increment_subworker_host_value)
             forward = worker.register(RemoteCallable("test_mpi_direct:_forward_subworker_args"), workers=[0])
         worker.init()
+        assert worker._mpi_direct_session is not None
+        assert not worker._sub_shms
         host = worker.create_buffer(40)
         oversize = worker.create_buffer(wire.MAX_INLINE_PAYLOAD_BYTES + 8)
         try:
@@ -2142,6 +2252,31 @@ def _run_mpi_subworker_case(expression):
 def test_mpi_subworker_copies_host_arguments_and_writes_back_only_on_success(nested, platform, require_mpi):
     require_mpi(native=True, default_mpich=True)
     _run_mpi_subworker_case(f"_subworker_host_copy_case(nested={nested!r}, platform={platform!r})")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux CPU-only default transport policy")
+@pytest.mark.parametrize("automatic", [False, True], ids=["explicit-ids", "automatic-count"])
+@pytest.mark.parametrize(
+    ("platform", "transport", "mpi"),
+    [
+        pytest.param(None, None, False, id="platform-omitted"),
+        pytest.param("a2a3sim", None, True, marks=pytest.mark.direct_mpi, id="platform-declared"),
+        pytest.param("a2a3sim", "mailbox", False, id="mailbox-override"),
+    ],
+)
+def test_cpu_subworker_default_transport_and_host_limit(automatic, platform, transport, mpi, require_mpi):
+    if mpi:
+        require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case(
+        f"_cpu_subworker_transport_case(automatic={automatic!r}, platform={platform!r}, "
+        f"transport={transport!r}, mpi={mpi!r})"
+    )
+
+
+@pytest.mark.direct_mpi
+def test_automatic_a3_mpi_cpu_pool_copies_host_arguments(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case("_subworker_host_copy_case(nested=False, platform='a2a3sim', automatic=True)")
 
 
 @pytest.mark.direct_mpi

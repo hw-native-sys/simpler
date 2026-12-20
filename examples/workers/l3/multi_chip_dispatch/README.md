@@ -195,7 +195,7 @@ of the wrapper sets the working directory, activates its host's environment,
 and forwards its arguments to the corresponding Python interpreter.
 
 Standalone `a2a3` and `a2a3sim` Workers using
-`tensormap_and_ringbuffer` default to Direct MPI.
+`tensormap_and_ringbuffer` default to Direct MPI on Linux.
 Standalone `a5` and `a5sim` Workers use the mailbox by default. For an A5
 `tensormap_and_ringbuffer` Worker, set `l2_transport="mpi"` on one host or
 pass `device_ips` or `subworker_ips` to place ranks across hosts.
@@ -213,9 +213,11 @@ local card, and the target IPv4 address for a remote card. Worker IDs follow
 the input order even when the launcher groups MPI ranks by host. Set
 `controller_host` when the routes to remote hosts use different local addresses.
 
-A standalone CPU-only L3 created with `Worker(level=3, num_sub_workers=N)`
-uses local mailbox subworkers. Set `l2_transport="mpi"`
-to run these Python subworkers as MPI ranks on the controller host. To place
+A standalone CPU-only L3 with either `num_sub_workers` or `subworker_ids`
+uses local mailbox SubWorkers when the platform, transport and remote placement
+are omitted.
+Set `platform="a2a3"` or `"a2a3sim"` to use Direct MPI by default on Linux,
+or set `l2_transport="mpi"` explicitly. To place
 two subworkers on different hosts, set `subworker_ids=[0, 1]` and
 `subworker_ips=[None, "192.0.2.20"]`. This list selects Direct MPI and works
 with or without devices. Use `orch.submit_sub(handle, args, worker=1)` to
@@ -246,7 +248,8 @@ must be disjoint. The submission checks these restrictions before scheduling.
 CPU SubWorkers started by Direct MPI copy readable Host arguments at dispatch
 and return writable arguments on success. Views of one backing retain their
 offsets and aliases. The staged arena and the writeback payload each have a
-1 MiB limit per task. Use `device_memory(worker_id=...)`
+1 MiB limit per task. For larger arguments in a local L3 CPU pool, set
+`l2_transport="mailbox"` when constructing the Worker. Use `device_memory(worker_id=...)`
 and `committed_device_memory(worker_id)` to manage and query ordinary device
 allocations on the selected L2.
 

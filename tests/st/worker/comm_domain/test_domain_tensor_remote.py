@@ -93,7 +93,7 @@ def forward_domain_task(orch, args, cfg, chips=None):
     orch.submit_next_level(chip, chip_args, cfg, worker=member.local_worker_id)
 
 
-def exercise_domain_tensors(worker, members, platform, *, local=None, cached=True):
+def exercise_domain_tensors(worker, members, platform, *, local=None, cached=True, host_outputs=False):
     outputs, saved, cached_args = [], [], []
     callables = (build_chip_callable(platform), _build_tload_callable(platform, _RUNTIME))
     chips = tuple(worker.register(callable_obj) for callable_obj in callables)
@@ -141,7 +141,7 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
         for node, _chip in members:
             outputs.append(
                 worker.remote_malloc(worker=node, nbytes=_NBYTES)
-                if node in remote_nodes
+                if node in remote_nodes and not host_outputs
                 else worker.create_buffer(_NBYTES)
             )
 
@@ -180,8 +180,11 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
 
         run = worker.submit(second)
         if cached:
-            # Remote output slots require a release RPC even when the domain is retained.
-            assert run._resources.requires_ordered_cleanup == bool(remote_nodes)
+            # Only remote output slots require a release RPC for a retained domain.
+            # Same-host MPI callers can instead use ordinary Host Buffers.
+            assert run._resources.requires_ordered_cleanup == any(
+                isinstance(output, RemoteBufferHandle) for output in outputs
+            )
             assert run._resources.live_global_domains["tp"] is domain
             assert domain._run_uses[id(run._resources)] is run._resources
         else:
@@ -297,7 +300,7 @@ def test_domain_tensor_reaches_remote_chip(tcp_daemon, st_platform, st_device_id
     exercise_domain_tensors(worker, [(node, 0)], st_platform)
 
 
-@pytest.mark.platforms(["a2a3sim", "a5sim"])
+@pytest.mark.platforms(["a5sim"] + (["a2a3sim"] if sys.platform != "linux" else []))
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(1)
 @pytest.mark.parametrize("cached", [False, True])
@@ -311,3 +314,15 @@ def test_domain_tensor_reaches_local_l3(st_platform, st_device_ids, cached):
     )
     node = worker.add_worker(child)
     exercise_domain_tensors(worker, [(node, 0)], st_platform, local=(node, chips), cached=cached)
+
+
+@pytest.mark.platforms(["a2a3sim"])
+@pytest.mark.runtime(_RUNTIME)
+@pytest.mark.device_count(1)
+@pytest.mark.direct_mpi
+@pytest.mark.parametrize("cached", [False, True])
+def test_domain_tensor_reaches_same_host_mpi_l3(st_platform, st_device_ids, cached, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    deployment = {"children": [{"platform": st_platform, "runtime": _RUNTIME, "device_ids": st_device_ids}]}
+    with Worker(level=4, deployment=deployment) as worker:
+        exercise_domain_tensors(worker, [(0, 0)], st_platform, cached=cached, host_outputs=True)

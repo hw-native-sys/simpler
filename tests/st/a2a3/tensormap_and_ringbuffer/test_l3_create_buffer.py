@@ -15,9 +15,11 @@ every Tensor built over it, and a consumer materializes it lazily on first recei
 covers the owner-side contract — a live L3 Worker allocates handles that carry a stable identity, a
 monotonic buffer_id, and usable born-shared backing, and releases them cleanly on close.
 
-a2a3sim: create_buffer is pure host-side (POSIX shm), no platform branching. The vector callable
-exists only to give the L3 worker a chip child to fork (create_buffer requires one).
+The Direct MPI worker allocates a shared FD slice. The vector callable gives the L3
+worker a compute child (create_buffer requires a consumer).
 """
+
+import sys
 
 from _task_interface import OWNER_INSTANCE_ID_BYTES
 from simpler.buffer import AddressSpace, BackendKind
@@ -28,7 +30,7 @@ from simpler_setup import SceneTestCase, scene_test
 KERNELS_BASE = "../../../../examples/a2a3/tensormap_and_ringbuffer/vector_example/kernels"
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3", "a2a3sim"))
 class TestL3CreateBuffer(SceneTestCase):
     """create_buffer owner-side allocation contract on a single L3 worker."""
 
@@ -64,7 +66,8 @@ class TestL3CreateBuffer(SceneTestCase):
         h1 = worker.create_buffer(512)
 
         # Owner-side handle contract.
-        assert h0.backend_kind == BackendKind.POSIX_SHM
+        expected_backend = BackendKind.SHARED_FD_SLICE if sys.platform == "linux" else BackendKind.POSIX_SHM
+        assert h0.backend_kind == expected_backend
         assert h0.address_space == AddressSpace.HOST
         assert len(h0.identity.owner_instance_id) == OWNER_INSTANCE_ID_BYTES
         assert h0.identity.owner_instance_id == h1.identity.owner_instance_id  # same incarnation

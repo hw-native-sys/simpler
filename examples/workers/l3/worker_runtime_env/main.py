@@ -25,6 +25,7 @@ from simpler.task_interface import (
     CallConfig,
     ChipCallable,
     CoreCallable,
+    DataType,
     RuntimeEnv,
     TaskArgs,
     TensorArgType,
@@ -33,7 +34,6 @@ from simpler.worker import Worker
 
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
-from simpler_setup.torch_interop import make_tensor_arg
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Reuse the L2 vector_add kernel verbatim — this example only varies ring sizing.
@@ -93,20 +93,13 @@ def build_chip_callable(platform: str) -> ChipCallable:
     )
 
 
-def run(platform: str, device_id: int) -> int:
+def run(platform: str, device_id: int, *, l2_transport: str | None = None) -> int:
     """Core logic — callable from both CLI and pytest."""
     print(f"[worker_runtime_env] device={device_id}, {len(L2_TASKS)} L2 tasks")
 
-    # Shared-memory tensors so the forked chip child writes results the parent
-    # sees in place (no explicit copy_back). One (a, b, out) triple per L2.
-    host_a = [torch.full((N_ROWS, N_COLS), t["a"], dtype=torch.float32).share_memory_() for t in L2_TASKS]
-    host_b = [torch.full((N_ROWS, N_COLS), t["b"], dtype=torch.float32).share_memory_() for t in L2_TASKS]
-    host_out = [torch.zeros(N_ROWS, N_COLS, dtype=torch.float32).share_memory_() for _ in L2_TASKS]
-    expected = [a + b for a, b in zip(host_a, host_b)]
-
     worker = Worker(
         level=3,
-        l2_transport="mailbox",
+        l2_transport=l2_transport,
         platform=platform,
         runtime="tensormap_and_ringbuffer",
         device_ids=[device_id],
@@ -123,24 +116,41 @@ def run(platform: str, device_id: int) -> int:
         ring_heap=8 * 1024 * 1024,
         ring_dep_pool=256,
     )
-    worker.init(runtime_env=env)
     try:
+        worker.init(runtime_env=env)
+        shape = (N_ROWS, N_COLS)
+        count = N_ROWS * N_COLS
+        buffers = []
+        for spec in L2_TASKS:
+            row = [worker.create_buffer(count * 4) for _ in range(3)]
+            for buffer, value in zip(row, (spec["a"], spec["b"], 0.0)):
+                with buffer.host_view() as view:
+                    torch.frombuffer(view, dtype=torch.float32).fill_(value)
+            buffers.append(row)
 
         def orch_fn(orch, _args, config):
-            for i in range(len(L2_TASKS)):
+            for a, b, out in buffers:
                 chip_args = TaskArgs()
-                chip_args.add_tensor(make_tensor_arg(worker, host_a[i]), TensorArgType.INPUT)
-                chip_args.add_tensor(make_tensor_arg(worker, host_b[i]), TensorArgType.INPUT)
-                chip_args.add_tensor(make_tensor_arg(worker, host_out[i]), TensorArgType.OUTPUT_EXISTING)
+                chip_args.add_tensor(a.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+                chip_args.add_tensor(b.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+                chip_args.add_tensor(out.tensor(shape, DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
                 orch.submit_next_level(chip_handle, chip_args, config, worker=0)
 
         print(f"[worker_runtime_env] running DAG ({len(L2_TASKS)} L2 tasks)...")
         worker.run(orch_fn, args=None, config=CallConfig())
 
-        for i, spec in enumerate(L2_TASKS):
-            max_diff = float(torch.max(torch.abs(host_out[i] - expected[i])))
-            print(f"[worker_runtime_env] {spec['label']}: max |out - expected| = {max_diff:.3e}")
-            assert torch.allclose(host_out[i], expected[i], rtol=1e-5, atol=1e-5), f"{spec['label']} mismatch"
+        for spec, (_, _, output) in zip(L2_TASKS, buffers):
+            expected = spec["a"] + spec["b"]
+            with output.host_view() as view:
+                actual = torch.frombuffer(view, dtype=torch.float32).clone()
+                max_diff = float(torch.max(torch.abs(actual - expected)))
+                print(f"[worker_runtime_env] {spec['label']}: max |out - expected| = {max_diff:.3e}")
+                assert torch.allclose(actual, torch.full_like(actual, expected), rtol=1e-5, atol=1e-5), (
+                    f"{spec['label']} mismatch"
+                )
+        for row in buffers:
+            for buffer in row:
+                worker.release_buffer(buffer)
 
         print("[worker_runtime_env] all golden checks PASSED ✅")
     finally:

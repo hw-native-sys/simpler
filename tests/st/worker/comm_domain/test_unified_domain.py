@@ -11,13 +11,16 @@
 from __future__ import annotations
 
 import struct
+import sys
 
 import pytest
 from simpler.remote_l3_protocol import ControlName
+from simpler.remote_l3_session import get_inner_handle
 from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
-from simpler.worker import Worker
+from simpler.worker import RemoteCallable, Worker
 
 from examples.workers.l3.multi_chip_dispatch.main import N_COLS, N_ROWS, build_chip_callable
+from tests.st.worker.comm_domain import fabric
 
 _RUNTIME = "tensormap_and_ringbuffer"
 _NUMEL = N_ROWS * N_COLS
@@ -212,12 +215,81 @@ def test_global_release_waits_only_for_a_participating_l2(st_platform, st_device
         assert struct.unpack_from(f"<{_NUMEL}f", output.shm.buf) == (70.0,) * _NUMEL
 
 
-@pytest.mark.platforms(["a2a3sim", "a5sim"])
+@pytest.mark.platforms(["a2a3sim", "a2a3"])
+@pytest.mark.runtime(_RUNTIME)
+@pytest.mark.device_count(1)
+@pytest.mark.direct_mpi
+@pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
+@pytest.mark.parametrize("cached", [False, True])
+def test_mpi_retained_domain_reaches_chip_in_second_run(st_platform, st_device_ids, cached, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    if st_platform == "a2a3":
+        fabric.require_a3_fabric(st_device_ids[0])
+    request = dict(
+        name="tp",
+        members=[0],
+        window_size=_NBYTES,
+        buffers=[CommBufferSpec("payload", "float32", _NUMEL, _NBYTES)],
+        retain_after_run=True,
+    )
+    with Worker(level=3, platform=st_platform, runtime=_RUNTIME, device_ids=st_device_ids) as worker:
+        chip = worker.register(build_chip_callable(st_platform))
+        worker.init()
+        output = worker.create_buffer(_NBYTES)
+        domains = []
+        saved = []
+
+        def initialize(orch, _args, _cfg):
+            domains.append(orch.get_or_allocate_domain(**request))
+
+        def graph(orch, _args, cfg):
+            current = orch.get_or_allocate_domain(**request)
+            assert current is domains[0]
+            if not saved or not cached:
+                args = TaskArgs()
+                payload = current.member(0).buffers["payload"]
+                for _ in range(2):
+                    args.add_tensor(payload.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.INPUT)
+                args.add_tensor(output.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
+                saved[:] = [args]
+            orch.submit_next_level(chip, saved[0], cfg, worker=0)
+
+        worker.run(initialize)
+        domain = domains[0]
+        identity = domain.member(0).buffers["payload"].identity
+        with domain.request():
+            for value in (35.0, 17.0):
+
+                def fill(orch, _args, _cfg):
+                    orch.copy_to_domain(domain, 0, struct.pack(f"<{_NUMEL}f", *([value] * _NUMEL)), buffer="payload")
+
+                worker.run(fill)
+                worker.submit(graph).wait()
+                assert domain.member(0).buffers["payload"].identity == identity
+                with output.host_view() as view:
+                    assert struct.unpack_from(f"<{_NUMEL}f", view) == (value * 2,) * _NUMEL
+        domain.release()
+        assert domain.freed and not worker.live_domains
+        worker.release_buffer(output)
+
+
+def _forward_retained_domain(orch, args, cfg, chip=None):
+    if chip is None:
+        digest = b"".join(int(args.scalar(i)).to_bytes(8, "little") for i in range(1, 5))
+        chip = get_inner_handle(digest.hex())
+    payload = orch.get_global_domain(int(args.scalar(0)))[0].buffers["payload"]
+    chip_args = TaskArgs()
+    chip_args.add_tensor(payload.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.INPUT)
+    chip_args.add_tensor(payload.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.INPUT)
+    chip_args.add_tensor(args.tensor(0), TensorArgType.OUTPUT_EXISTING)
+    orch.submit_next_level(chip, chip_args, cfg, worker=0)
+
+
+@pytest.mark.platforms(["a5sim"] + (["a2a3sim"] if sys.platform != "linux" else []))
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(1)
 def test_l4_reuse_keeps_domain_until_child_kernel_completes(st_platform, st_device_ids):
-    worker = Worker(level=4, num_sub_workers=0)
-    try:
+    with Worker(level=4, num_sub_workers=0) as worker:
         child = Worker(
             level=3,
             platform=st_platform,
@@ -232,40 +304,52 @@ def test_l4_reuse_keeps_domain_until_child_kernel_completes(st_platform, st_devi
         worker.register(callable_obj)
 
         def forward(orch, args, cfg):
-            payload = orch.get_global_domain(int(args.scalar(0)))[0].buffers["payload"]
-            chip_args = TaskArgs()
-            chip_args.add_tensor(payload.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.INPUT)
-            chip_args.add_tensor(payload.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.INPUT)
-            chip_args.add_tensor(args.tensor(0), TensorArgType.OUTPUT_EXISTING)
-            orch.submit_next_level(chip, chip_args, cfg, worker=0)
+            _forward_retained_domain(orch, args, cfg, chip)
 
-        forward_handle = worker.register(forward)
-        request = _payload_request([(node, 0)])
-        saved = []
-        worker.init()
-        output = worker.create_buffer(_NBYTES)
+        _check_l4_retained_domain(worker, node, worker.register(forward))
 
-        def first(orch, _args, _cfg):
-            domain = orch.get_or_allocate_domain(**request)
-            orch.copy_to_domain(domain, 0, struct.pack(f"<{_NUMEL}f", *([35.0] * _NUMEL)), buffer="payload")
-            saved.append(domain)
 
-        worker.run(first)
-        allocation_count = worker._next_alloc_id
-        assert not saved[0].released and not saved[0].freed
+@pytest.mark.platforms(["a2a3sim"])
+@pytest.mark.runtime(_RUNTIME)
+@pytest.mark.device_count(1)
+@pytest.mark.direct_mpi
+def test_l4_mpi_reuse_keeps_domain_until_child_kernel_completes(st_platform, st_device_ids, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    deployment = {"children": [{"platform": st_platform, "runtime": _RUNTIME, "device_ids": st_device_ids}]}
+    with Worker(level=4, deployment=deployment) as worker:
+        chip = worker.register(build_chip_callable(st_platform))
+        forward = worker.register(RemoteCallable(f"{__name__}:_forward_retained_domain"), workers=[0])
+        _check_l4_retained_domain(worker, 0, forward, digest=bytes(chip.digest))
 
-        def second(orch, _args, cfg):
-            domain = orch.get_or_allocate_domain(**request)
-            assert domain is saved[0] and worker._next_alloc_id == allocation_count
-            args = TaskArgs()
-            args.add_tensor(output.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
-            args.add_scalar(domain.domain_id)
-            orch.submit_next_level(forward_handle, args, cfg, worker=node)
-            domain.release()
-            assert domain.released and not domain.freed
 
-        worker.run(second)
-        assert saved[0].freed and worker.live_domains == {}
-        assert struct.unpack_from(f"<{_NUMEL}f", output.shm.buf) == (70.0,) * _NUMEL
-    finally:
-        worker.close()
+def _check_l4_retained_domain(worker, node, forward_handle, *, digest=None):
+    request = _payload_request([(node, 0)])
+    saved = []
+    worker.init()
+    output = worker.create_buffer(_NBYTES)
+
+    def first(orch, _args, _cfg):
+        domain = orch.get_or_allocate_domain(**request)
+        orch.copy_to_domain(domain, 0, struct.pack(f"<{_NUMEL}f", *([35.0] * _NUMEL)), buffer="payload")
+        saved.append(domain)
+
+    worker.run(first)
+    allocation_count = worker._next_alloc_id
+    assert not saved[0].released and not saved[0].freed
+
+    def second(orch, _args, cfg):
+        domain = orch.get_or_allocate_domain(**request)
+        assert domain is saved[0] and worker._next_alloc_id == allocation_count
+        args = TaskArgs()
+        args.add_tensor(output.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
+        args.add_scalar(domain.domain_id)
+        if digest is not None:
+            for offset in range(0, len(digest), 8):
+                args.add_scalar(int.from_bytes(digest[offset : offset + 8], "little"))
+        orch.submit_next_level(forward_handle, args, cfg, worker=node)
+        domain.release()
+        assert domain.released and not domain.freed
+
+    worker.run(second)
+    assert saved[0].freed and worker.live_domains == {}
+    assert struct.unpack_from(f"<{_NUMEL}f", output.shm.buf) == (70.0,) * _NUMEL
