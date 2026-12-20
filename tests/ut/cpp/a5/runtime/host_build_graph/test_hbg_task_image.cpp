@@ -94,6 +94,55 @@ TEST_F(TaskImageTest, PublishesArgumentsAndPredicatesWithoutAicpuSchedulingState
     }
 }
 
+TEST_F(TaskImageTest, HostProgressStaysInTheMirror) {
+    auto &tasks = handle.header->tasks;
+    for (int32_t i = 0; i < static_cast<int32_t>(kTasks); ++i) {
+        new (&tasks.task_storage[i]) ChipTaskStorage{};
+        tasks.reset_task_state(i);
+    }
+    const auto *source = static_cast<const char *>(mirror.get());
+    const sm_layout::BindUsage usage{kTasks, 0, 0, 0};
+    const auto layout = task_image::layout(source, kTasks, usage);
+    auto packed = image(layout.end);
+    auto repeated = image(layout.end);
+    ASSERT_NE(packed, nullptr);
+    ASSERT_NE(repeated, nullptr);
+    auto pack = [&](void *dest) {
+        std::memset(dest, 0xa5, layout.end);
+        return task_image::pack(source, kTasks, usage, layout, {0, 0}, static_cast<char *>(dest), 0);
+    };
+    ASSERT_EQ(pack(packed.get()), layout.end);
+    tasks.store_published(0);
+    tasks.store_completed(1);
+    ASSERT_EQ(pack(repeated.get()), layout.end);
+    EXPECT_TRUE(tasks.is_published(0));
+    EXPECT_TRUE(tasks.is_completed(1));
+    EXPECT_EQ(static_cast<const SharedMemoryHeader *>(repeated.get())->tasks.task_states, nullptr);
+    EXPECT_EQ(std::memcmp(packed.get(), repeated.get(), layout.end), 0);
+}
+
+TEST_F(TaskImageTest, SingleTaskPadsOnlyToTheSnapshotBoundary) {
+    new (&handle.header->tasks.task_storage[0]) ChipTaskStorage{};
+    const auto *source = static_cast<const char *>(mirror.get());
+    const sm_layout::BindUsage usage{1, 0, 0, 0};
+    const auto layout = task_image::layout(source, kTasks, usage);
+    const auto payload_end = layout.scalar_pool + sizeof(DispatchPayload);
+    ASSERT_EQ(layout.scalar_pool, layout.storage + sizeof(ChipTaskStorage));
+    ASSERT_EQ(layout.end, CHIP_ALIGN_UP(payload_end, HBG_SNAPSHOT_HEADER_BYTES));
+
+    auto packed = image(layout.end + CHIP_ALIGN_SIZE);
+    ASSERT_NE(packed, nullptr);
+    auto *out = static_cast<char *>(packed.get());
+    std::memset(out, 0x5a, layout.end + CHIP_ALIGN_SIZE);
+    ASSERT_EQ(task_image::pack(source, kTasks, usage, layout, {0, 0}, out, 0), layout.end);
+    EXPECT_TRUE(std::all_of(out + payload_end, out + layout.end, [](char byte) {
+        return byte == 0;
+    }));
+    EXPECT_TRUE(std::all_of(out + layout.end, out + layout.end + CHIP_ALIGN_SIZE, [](char byte) {
+        return byte == 0x5a;
+    }));
+}
+
 TEST_F(TaskImageTest, LayoutRejectsAReferenceOutsideTheUsedArgumentPool) {
     const auto from = sm_layout::segment_offsets(kTasks);
     auto *source = static_cast<char *>(mirror.get());
@@ -110,6 +159,7 @@ TEST_F(TaskImageTest, LayoutRejectsAReferenceOutsideTheUsedArgumentPool) {
 TEST_F(TaskImageTest, EmptyReusedImageResetsOnlyItsCurrentErrorContract) {
     const sm_layout::BindUsage usage{0, 0, 0, 0};
     const auto layout = task_image::layout(static_cast<const char *>(mirror.get()), kTasks, usage);
+    EXPECT_EQ(layout.scalar_pool, layout.storage + CHIP_ALIGN_UP(sizeof(ChipTaskStorage), CHIP_ALIGN_SIZE));
     auto packed = image(layout.end);
     ASSERT_NE(packed, nullptr);
     std::memset(packed.get(), 0xa5, layout.end);
@@ -121,7 +171,7 @@ TEST_F(TaskImageTest, EmptyReusedImageResetsOnlyItsCurrentErrorContract) {
         layout.end
     );
     EXPECT_EQ(task_image_error_code(packed.get())->load(), SIMPLER_ERROR_NONE);
-    EXPECT_EQ(layout.scalar_pool, layout.end);
+    EXPECT_EQ(layout.end, CHIP_ALIGN_UP(layout.scalar_pool, HBG_SNAPSHOT_HEADER_BYTES));
 }
 }  // namespace
 
@@ -355,6 +405,8 @@ TEST(CalendarTaskImageChunked, PackOver64TasksAndTensorsWithCanaryAndGraphScalar
 
     const sm_layout::BindUsage usage{kTasks, 0, t_cursor, s_cursor};
     const auto layout = task_image::layout(src, kCap, usage);
+    EXPECT_EQ(layout.tensor_pool, layout.storage + CHIP_ALIGN_UP(kTasks * sizeof(ChipTaskStorage), CHIP_ALIGN_SIZE));
+    EXPECT_EQ(layout.end % HBG_SNAPSHOT_HEADER_BYTES, 0u);
     Memory packed(std::aligned_alloc(CHIP_ALIGN_SIZE, layout.end), std::free);
     ASSERT_NE(packed, nullptr);
     std::memset(packed.get(), 0xAA, layout.end);

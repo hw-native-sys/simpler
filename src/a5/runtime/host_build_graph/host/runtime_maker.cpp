@@ -882,10 +882,9 @@ int32_t run_host_orchestration(
     // The dep_gen graph belongs to the orchestration that is about to run.
     dep_gen_host_graph_begin_capture();
 
-    // Init-on-write: descriptors, payloads, slot_states and task_states are
-    // each written per task at submit and read only for [0, total_tasks). Zero
-    // only the fixed-size header here; the per-slot segments are initialized in
-    // orch::prepare_task and shipped bounded to total_tasks below.
+    // Submit initializes each claimed slot, so only the mirror header needs
+    // clearing here. The host reads task_states during orchestration. The A5
+    // calendar tracks device progress with counters and omits that array.
     const sm_layout::SegmentOffsets sm_segs = sm_layout::segment_offsets(task_capacity);
     // The mirror belongs to the runner, one per pipeline slot, and lives past the
     // bind that writes it: at the configured task capacity it is tens of MB, far
@@ -1075,8 +1074,7 @@ int32_t run_host_orchestration(
         record_bind_phase(HostPhaseKind::BindHostOrch, orch_phase, attrs, 0, &orch_end);
     });
 
-    // total_tasks sizes the bounded per-segment H2D copies below; a value outside
-    // [0, task_capacity] would make those copies read/write out of bounds.
+    // The image packer reads only the submitted prefix of the host mirror.
     if (total_tasks < 0 || static_cast<uint64_t>(total_tasks) > task_capacity) {
         LOG_ERROR("host-orch: total_tasks %d out of range [0, %" PRIu64 "]", total_tasks, task_capacity);
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1096,26 +1094,10 @@ int32_t run_host_orchestration(
     }
     host_phase_trace_note_submitted(static_cast<uint64_t>(total_tasks));
 
-    // The count travels inside the header the restack copies wholesale, which is
-    // what lets the device bound its slot walks without a second
-    // carrier. Written after the range check above, so the value the device reads
-    // is one the segments are actually pitched to.
+    // The packed header bounds device slot walks. Preserve task indices and
+    // pack the live argument pools using the cursors from this orchestration.
     reinterpret_cast<SharedMemoryHeader *>(host_sm)->tasks.total_tasks = total_tasks;
-
-    // The device reads no task slot past total_tasks, so only that prefix of each
-    // segment has to travel. In the mirror the orchestrator wrote, the four
-    // prefixes are a whole task_capacity apart, which would make the upload four
-    // copies of a few hundred kilobytes each — and at these sizes a copy_to_device
-    // is priced by the call, not by the bytes.
-    //
-    // So the prefixes are restacked into an image pitched to total_tasks, where
-    // they are contiguous, and that image goes up as one copy. The device attaches
-    // with the same pitch, which is sound because a task ref is its own slot index:
-    // every ref is below total_tasks and indexes the image directly.
     const uint64_t nt = static_cast<uint64_t>(total_tasks);
-    // What this bind actually put in the pools. The orchestrator's cursors are the
-    // exact populated extent of each one — no scan of the mirror is needed, and the
-    // image ships that much rather than the worst case the mirror is dimensioned for.
     const OrchestratorState &orch_state = orchestrator;
     const sm_layout::BindUsage bind_usage{
         nt,
