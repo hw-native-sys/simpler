@@ -993,6 +993,8 @@ TEST_F(HbgBindLedgerTest, PreparingTheRunImageDoesNotPublishIt) {
 
     void *const target = publication.device_target;
     const uint64_t bytes = publication.bytes;
+    const size_t resource_count = publication.resources.size();
+    const bool has_feedback = static_cast<bool>(publication.on_execution_complete);
     const auto copies_to_target = [this, target]() {
         size_t n = 0;
         for (const auto &copy : fake_.copies) {
@@ -1021,35 +1023,39 @@ TEST_F(HbgBindLedgerTest, PreparingTheRunImageDoesNotPublishIt) {
 
     // Consumed: a second publication is an error, not a second write.
     EXPECT_EQ(runtime.pending_publication().bytes, 0u);
-    auto initial = runtime.prepared_publication();
-    ASSERT_NE(initial, nullptr);
-    EXPECT_EQ(initial->source, source);
-    EXPECT_EQ(initial->device_target, target);
-    EXPECT_EQ(initial->bytes, bytes);
+    EXPECT_EQ(runtime.prepared_shared_resources().size(), resource_count);
+    EXPECT_EQ(static_cast<bool>(runtime.completion_feedback()), has_feedback);
     EXPECT_NE(publish_run_image_impl(&runtime, &api_), 0);
     EXPECT_EQ(copies_to_target(), 1u);
 
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
-    EXPECT_EQ(runtime.prepared_publication(), nullptr);
-    EXPECT_EQ(initial->source, source);
-    EXPECT_EQ(initial->bytes, bytes);
+    EXPECT_TRUE(runtime.prepared_shared_resources().empty());
+    EXPECT_FALSE(runtime.completion_feedback());
 }
 
-TEST_F(HbgBindLedgerTest, CapturedPublicationKeepsNotificationResourcesAfterBindingsRelease) {
+TEST_F(HbgBindLedgerTest, CaptureKeepsNotificationResourcesWithoutRetainingCompletionFeedback) {
     Runtime runtime;
     init_runtime(runtime);
     auto resource = std::make_shared<uint32_t>(0);
     std::weak_ptr<uint32_t> lifetime = resource;
     runtime.retain_pending_resource(resource);
     resource.reset();
+    auto sample = std::make_shared<uint32_t>(0);
+    std::weak_ptr<uint32_t> feedback_lifetime = sample;
+    runtime.on_pending_execution_complete([sample = std::move(sample)](const HostApi &) {
+        ++*sample;
+    });
     runtime.retain_prepared_publication(runtime.take_pending_publication());
-    auto captured = runtime.prepared_publication();
-    ASSERT_NE(captured, nullptr);
-    ASSERT_EQ(captured->resources.size(), 1u);
-    runtime.clear_pending_publication();
-    runtime.clear_prepared_publication();
+    auto captured = runtime.prepared_shared_resources();
+    ASSERT_EQ(captured.size(), 1u);
+    ASSERT_TRUE(runtime.completion_feedback());
+    runtime.completion_feedback()(api_);
+    ASSERT_FALSE(feedback_lifetime.expired());
+    EXPECT_EQ(*feedback_lifetime.lock(), 1u);
+    ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    EXPECT_TRUE(feedback_lifetime.expired());
     EXPECT_FALSE(lifetime.expired());
-    captured.reset();
+    captured.clear();
     EXPECT_TRUE(lifetime.expired());
 }
 
@@ -1111,7 +1117,7 @@ TEST_F(HbgBindLedgerTest, StagedImageRecordsHostWorkWithoutAnUploadAnchor) {
     for (const auto &record : fake_.phase_records.records())
         if (std::strcmp(host_phase_kind_name(static_cast<HostPhaseKind>(record.kind)), "image_stage") == 0) {
             ++stages;
-            EXPECT_EQ(record.payload, runtime.prepared_publication()->bytes);
+            EXPECT_EQ(record.payload, staged.back().bytes);
         }
     EXPECT_EQ(stages, 1u);
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
@@ -1370,6 +1376,17 @@ TEST_F(HbgBindLedgerTest, TheDeviceImageCarriesNoHostOnlyBytes) {
     EXPECT_EQ(uploaded.prebuilt_runtime_offset_, runtime.get_prebuilt_runtime_offset())
         << "the retained prebuilt-arena ABI field must be inside the upload";
     EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+}
+
+TEST_F(HbgBindLedgerTest, FailedRunWithoutTerminalStatusDoesNotReadSuccessorHeader) {
+    SharedMemoryHeader successor{};
+    successor.sched_error_code.store(SIMPLER_ERROR_SCHEDULER_TIMEOUT, std::memory_order_relaxed);
+    Runtime runtime;
+    runtime.set_gm_sm_ptr(&successor);
+
+    ASSERT_FALSE(api_.observed_run_status().has_value());
+    EXPECT_EQ(copy_back_run_outputs_impl(&runtime, &api_, PTO_RUNTIME_ERR_INTERNAL, /*launched=*/1), 0);
+    EXPECT_EQ(fake_.copy_from_count, 0);
 }
 
 TEST_F(HbgBindLedgerTest, InputOnlyRebindDropsPendingOutput) {
@@ -1836,12 +1853,22 @@ TEST_F(HbgBindLedgerTest, SchedulerPublicationFailureAllowsFreshModeSelection) {
             ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
             ASSERT_EQ(runtime.pending_publication().prerequisites.size() + 1, regions);
             const uint32_t failed_mode = runtime.dev.scheduler_bootstrap.runtime_mode;
+            auto owner = std::make_shared<size_t>(failure);
+            std::weak_ptr<size_t> lifetime = owner;
+            runtime.retain_pending_resource(owner);
+            runtime.on_pending_execution_complete([owner = std::move(owner)](const HostApi &) {
+                ADD_FAILURE() << "feedback after failed metadata copy " << *owner;
+            });
+            ASSERT_FALSE(lifetime.expired());
             fake_.fail_copy_on = static_cast<int>(failure);
             EXPECT_NE(publish_run_image_impl(&runtime, &api_), 0);
+            EXPECT_TRUE(lifetime.expired());
             EXPECT_EQ(fake_.copy_count, failure);
             EXPECT_EQ(fake_.copies.size(), failure - 1);
             EXPECT_EQ(runtime.pending_publication().bytes, 0u);
             EXPECT_TRUE(runtime.pending_publication().prerequisites.empty());
+            EXPECT_TRUE(runtime.prepared_shared_resources().empty());
+            EXPECT_FALSE(runtime.completion_feedback());
             EXPECT_NE(publish_run_image_impl(&runtime, &api_), 0);
             EXPECT_EQ(fake_.copy_count, failure);
             ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);

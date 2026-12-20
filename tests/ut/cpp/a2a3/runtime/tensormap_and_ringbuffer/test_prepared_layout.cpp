@@ -455,11 +455,11 @@ TEST_F(PreparedRuntime, ResetPreparedFastRejectsBaseSizeAndGeometryMismatches) {
     ));
     h->total_size = layout.prepared.sm_bytes;
 
-    rt->sm_handle->is_owner = true;
+    rt->sm_handle->header = nullptr;
     EXPECT_FALSE(rt->sm_handle->reset_prepared_fast(
         sm, layout.prepared.sm_bytes, key.task_window_sizes, key.heap_sizes, layout.prepared
     ));
-    rt->sm_handle->is_owner = false;
+    rt->sm_handle->header = h;
 
     h->rings[0].task_descriptors = nullptr;
     EXPECT_FALSE(rt->sm_handle->reset_prepared_fast(

@@ -220,7 +220,7 @@ static_assert(
 // =============================================================================
 
 /**
- * Handle for shared memory lifecycle management (create/destroy).
+ * Non-owning view of caller-provided shared memory.
  * Runtime components (orchestrator, scheduler) use SharedMemoryHeader* directly.
  */
 struct SharedMemoryHandle {
@@ -229,26 +229,18 @@ struct SharedMemoryHandle {
 
     SharedMemoryHeader *header;
 
-    // Ownership flag
-    bool is_owner;  // True if this handle allocated the memory
-
     // === Static helpers ===
 
     // Bytes an SM image spans when dimensioned for `max_tasks` slots — the count
     // the worker resolved from runtime_env.ring_task_window.
     static uint64_t calculate_size(uint64_t max_tasks);
 
-    // UT convenience: reserve wrapper + sm_base on `arena`, commit, and init using
-    // default CHIP_DEFAULT_GRAPH_TASKS. Only valid when the arena is otherwise empty
-    // (the call performs the single commit). All memory is owned by the arena —
-    // caller must not call destroy().
+    // Tests only. Commits an empty arena with the handle and a default-sized buffer.
     static SharedMemoryHandle *create_and_init_default(DeviceArena &arena);
 
     // === Instance methods ===
 
-    // In-place init for caller-provided wrapper storage (e.g. a region carved
-    // out of a DeviceArena). Sets is_owner = false, calls setup_pointers and
-    // init_header. Returns false when `sm_size` is too small for `max_tasks`.
+    // Returns false if the buffer cannot hold the requested task capacity.
     bool init(void *sm_base, uint64_t sm_size, uint64_t max_tasks);
 
     // Attach to an ALREADY-populated shared memory region: point the handle and
@@ -272,8 +264,6 @@ struct SharedMemoryHandle {
     // delta reach.
     bool
     attach_populated(void *sm_base, uint64_t sm_size, uint64_t max_tasks, uint64_t live_slots, uint64_t image_bytes);
-
-    void destroy();
 
 private:
     void init_header();

@@ -1698,8 +1698,8 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
 }
 
 extern "C" const std::function<void(const HostApi &)> *runtime_completion_feedback_impl(const Runtime *runtime) {
-    const auto publication = runtime->prepared_publication();
-    return publication && publication->on_execution_complete ? &publication->on_execution_complete : nullptr;
+    const auto &feedback = runtime->completion_feedback();
+    return feedback ? &feedback : nullptr;
 }
 
 /**

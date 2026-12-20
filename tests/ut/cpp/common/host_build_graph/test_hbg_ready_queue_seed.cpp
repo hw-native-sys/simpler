@@ -416,7 +416,6 @@ TEST(HbgReadyQueueSeed, DirtyDeviceRebindPreservesThePopulatedGraphAndExternalIn
         ASSERT_EQ(runtime->sm_handle->sm_base, static_cast<void *>(sm));
         ASSERT_EQ(runtime->sm_handle->sm_size, sm_bytes);
         ASSERT_EQ(runtime->sm_handle->header, host_handle.header);
-        ASSERT_FALSE(runtime->sm_handle->is_owner);
         auto &scheduler = *runtime->scheduler;
         ASSERT_TRUE(scheduler.init_data_from_layout(layout.sched, arena, sm));
         ASSERT_EQ(scheduler.task_view.tasks, &tasks);

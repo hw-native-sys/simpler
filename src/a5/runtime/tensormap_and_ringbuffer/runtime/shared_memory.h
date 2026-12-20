@@ -194,7 +194,7 @@ static_assert(SHARED_MEMORY_ERROR_TAIL_BYTES == 112, "SharedMemoryHeader error t
 // =============================================================================
 
 /**
- * Handle for shared memory lifecycle management (create/destroy).
+ * Non-owning view of caller-provided shared memory.
  * Runtime components (orchestrator, scheduler) use SharedMemoryHeader* directly.
  */
 struct SharedMemoryHandle {
@@ -203,33 +203,23 @@ struct SharedMemoryHandle {
 
     SharedMemoryHeader *header;
 
-    // Ownership flag
-    bool is_owner;  // True if this handle allocated the memory
-
     // === Static helpers ===
 
     static uint64_t calculate_size(uint64_t task_window_size);
     static uint64_t calculate_size_per_ring(const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH]);
 
-    // UT convenience: reserve wrapper + sm_base on `arena`, commit, and init
-    // using default CHIP_TASK_WINDOW_SIZE / CHIP_HEAP_SIZE. Only valid when the
-    // arena is otherwise empty (the call performs the single commit). All
-    // memory is owned by the arena — caller must not call destroy().
+    // Tests only. Commits an empty arena with the handle and a default-sized buffer.
     static SharedMemoryHandle *create_and_init_default(DeviceArena &arena);
 
     // === Instance methods ===
 
-    // In-place init for caller-provided wrapper storage (e.g. a region carved
-    // out of a DeviceArena). Sets is_owner = false, calls setup_pointers and
-    // init_header. Returns false when `sm_size` is too small for the requested
-    // `task_window_size`.
+    // Returns false if the buffer cannot hold the requested task windows.
     bool init(void *sm_base, uint64_t sm_size, uint64_t task_window_size, uint64_t heap_size);
     bool init_per_ring(
         void *sm_base, uint64_t sm_size, const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH],
         const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH]
     );
 
-    void destroy();
     void print_layout();
     bool validate();
 

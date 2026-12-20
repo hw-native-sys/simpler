@@ -119,16 +119,17 @@ SharedMemoryRingHeader rings[CHIP_MAX_RING_DEPTH];
 
 Per-ring try-locks in the scheduler state prevent concurrent scheduler threads from interleaving watermark writes within the same ring. `FaninPool`/`DepListPool` `reclaim`/`ensure_space` take `SharedMemoryRingHeader&` directly (no `ring_id` or `fc` parameters).
 
-### 4.4 SharedMemoryHandle (lifecycle-only)
+### 4.4 SharedMemoryHandle
 
-Slimmed to lifecycle management only. Per-ring data pointers now live in `SharedMemoryRingHeader` (§4.3). Runtime components (orchestrator, scheduler) store `SharedMemoryHeader*` directly, eliminating one indirection on every per-ring access.
+`SharedMemoryHandle` borrows the caller's shared memory for initialization and reset.
+The orchestrator and scheduler access `SharedMemoryHeader*` directly.
+Each `SharedMemoryRingHeader` holds the data pointers for its ring (§4.3).
 
 ```cpp
 struct SharedMemoryHandle {
     void *sm_base;
     uint64_t sm_size;
     SharedMemoryHeader *header;
-    bool is_owner;
 };
 ```
 
