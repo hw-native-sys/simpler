@@ -20,7 +20,7 @@
 static inline __aicore__ void record_async_boundary(__gm__ int64_t *args, int32_t slot) {
     const auto expected_blocks = static_cast<int32_t>(args[1]);
     const auto mask = static_cast<uint32_t>(args[2]);
-    if (args[SPMD_LOCAL_CONTEXT_INDEX] == 0 || args[SPMD_GLOBAL_CONTEXT_INDEX] == 0) {
+    if (!has_invocation_context(args)) {
         record_execution(args, slot);
         return;
     }

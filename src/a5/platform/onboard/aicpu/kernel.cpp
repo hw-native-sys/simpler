@@ -108,6 +108,18 @@ static void bind_platform_task(KernelArgs *k_args) {
     set_platform_scope_stats_run_terminal(k_args->scope_stats_run_terminal_bank);
 }
 
+template <class Descriptor>
+static bool valid_launch_image(const Descriptor &desc, const RuntimeLaunchView &view) {
+    if constexpr (sizeof(Descriptor) == RUNTIME_LAUNCH_DESCRIPTOR_BYTES) {
+        if (desc.host_total_tasks > 0)
+            return valid_calendar_launch_image(
+                view.execution_image(), view.execution_image_bytes(), desc.gm_sm_ptr_, desc.sm_image_bytes,
+                cache_invalidate_range
+            );
+    }
+    return true;
+}
+
 static int execute_platform_task(void *arg, Runtime *runtime, const PlatformEntryArgs &entry_args) {
     // Log severity was snapshot once by simpler_aicpu_init at worker init; the
     // resident SO keeps it across launches, so exec does not re-snapshot.
@@ -186,7 +198,7 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
             return restore_calendar_execution_image(image, bytes, cache_invalidate_range, cache_flush_range);
         },
         runtime_view.execution_image_bytes(),
-        rejected_payload ? -1 : 0,
+        rejected_payload || !valid_launch_image(runtime->dev, runtime_view) ? -1 : 0,
         args->dfx_execution_control,
         args->dfx_recording_key,
         args->dfx_enabled_features,
@@ -211,10 +223,8 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
         }
     );
     if (invocation.restored_image) {
-        // The reference fields name Calendar tables inside this borrowed RTS
-        // packet. Lane loops and PMU collection read them through their own
-        // callbacks, so this entry returns only after every callback has
-        // finished and the packet has no remaining reader.
+        // Dispatch arguments can name tensor descriptors in this RTS packet.
+        // Keep it alive until every device reader has finished.
         HbgExecutionImage header{};
         std::memcpy(&header, invocation.execution_image, sizeof(header));
         if (header.reference_count != 0) aicpu_wait_for_native_invocation_callbacks();

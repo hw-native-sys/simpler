@@ -136,7 +136,7 @@ class TestHbgSpmdContract(SceneTestCase):
     def compare_outputs(self, test_args, golden_args, output_names, params):
         self._contract_publish_count = require_fresh_calendar(self._contract_worker, self._contract_publish_count)
         guards = test_args.records.view(params["tasks"], params["blocks"] * 3 + 1, _RECORD_WORDS)[:, -1, :]
-        assert torch.count_nonzero(guards[:, 0]).item() == 0, "SPMD LocalContext/GlobalContext missing pointer"
+        assert torch.count_nonzero(guards[:, 0]).item() == 0, "SPMD missing invocation context"
         assert torch.count_nonzero(guards[:, 1]).item() == 0, (
             "SPMD block_idx/block_num/slot does not match original shape"
         )

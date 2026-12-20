@@ -778,7 +778,11 @@ int DeviceRunnerBase::launch_aicore_kernel(rtStream_t stream, const KernelArgsHe
     if (observation_probe) observation_core_stream = stream;
     return step("core", stream);
 }
-int host::LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t bytes, int, const std::string &name) {
+int host::LoadAicpuOp::LaunchBuiltInOp(
+    rtStream_t stream, void *args, size_t bytes, int, const std::string &name,
+    const std::vector<rtHostInputInfo_t> &relocations
+) {
+    assert(relocations.empty() || name == host::KernelNames::RunName);
     if (name == host::KernelNames::InitInstanceName) {
         assert(args && bytes > 0);
         return 0;

@@ -404,6 +404,7 @@ private:
             uint64_t scalar_elems;
             uint64_t mutable_prefix_bytes{UINT64_MAX};
             std::vector<HbgImageReference> image_references;
+            std::vector<HbgImageRelocation> relocations;
             std::vector<MetadataRegion> prerequisites;
             std::vector<std::shared_ptr<const void>> resources;
             std::function<void(const struct HostApi &)> on_execution_complete;
@@ -439,10 +440,14 @@ public:
         pending.tensor_elems = tensor_elems;
         pending.scalar_elems = scalar_elems;
     }
-    void set_execution_image_binding(uint64_t mutable_prefix_bytes, std::vector<HbgImageReference> references) {
+    void set_execution_image_binding(
+        uint64_t mutable_prefix_bytes, std::vector<HbgImageReference> references,
+        std::vector<HbgImageRelocation> relocations = {}
+    ) {
         auto &publication = host_.pending_publication_;
         publication.mutable_prefix_bytes = mutable_prefix_bytes;
         publication.image_references = std::move(references);
+        publication.relocations = std::move(relocations);
     }
     void add_pending_metadata(
         void *target, const void *source, size_t bytes, HostPhaseKind phase, std::string attributes,

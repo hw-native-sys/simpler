@@ -72,7 +72,12 @@ protected:
         RtsLaunchCopy copy;
         copy.bytes = helper.launch_payload_bytes();
         copy.storage.resize((copy.bytes + 63) / 64);
-        std::memcpy(copy.data(), helper.launch_payload(), copy.bytes);
+        auto *source = static_cast<unsigned char *>(helper.launch_payload());
+        for (const auto &rel : helper.launch_relocations()) {
+            const uint64_t pointer = reinterpret_cast<uint64_t>(copy.data()) + rel.dataOffset;
+            std::memcpy(source + rel.addrOffset, &pointer, sizeof(pointer));
+        }
+        std::memcpy(copy.data(), source, copy.bytes);
         return copy;
     }
 

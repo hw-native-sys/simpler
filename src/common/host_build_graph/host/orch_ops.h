@@ -35,6 +35,7 @@
 
 #include <optional>
 
+#include "host_build_graph/host/indirect_tensor.h"
 #include "host_build_graph/host/graph_cache.h"  // GraphScopeResult
 #include "host_build_graph/submit_types.h"      // MixedKernels
 #include "host_build_graph/tensor.h"            // simpler::hbg::Tensor
@@ -47,6 +48,10 @@
 // host/orchestrator.h. Both agree on the first field, which is what makes
 // the partial definition well-defined.
 struct OrchContext;
+
+namespace simpler::hbg {
+struct CalendarCostProfile;
+}
 
 struct OrchOps {
     TaskOutputTensors (*submit_task)(OrchContext *ctx, const MixedKernels &mixed_kernels, const CoreTaskArgs &args);
@@ -105,4 +110,9 @@ struct OrchOps {
     void (*graph_record_wait)(OrchContext *ctx);
     // Set for schedulers that validate Graph structure across binds.
     bool (*retain_graph_config_id)(OrchContext *ctx){nullptr};
+    TaskOutputTensors (*submit_indirect_task)(
+        OrchContext *, const MixedKernels &, const CoreTaskArgs &, const simpler::hbg::IndirectTensorInput *, uint32_t
+    ){nullptr};
+    simpler::hbg::CalendarCostProfile (*calendar_cost_profile)(OrchContext *ctx){nullptr};
+    bool (*set_calendar_costs)(OrchContext *ctx, const simpler::hbg::CalendarCostProfile &profile){nullptr};
 };

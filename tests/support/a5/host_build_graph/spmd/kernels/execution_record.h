@@ -19,6 +19,12 @@
 #include "scheduler/gm.h"
 #include "tensor.h"
 
+// A5 Calendar keeps both contexts in SSBUF. Its argument vector ends at
+// the last user slot, so reading a context suffix would go past the vector.
+inline __aicore__ bool has_invocation_context(__gm__ int64_t *args) {
+    return get_block_num(args) > 0 && load_global_context(args).async_image_address != 0;
+}
+
 // The atomic word and writeback metadata occupy different 64B cache lines.
 // Never write back a stale copy of the line holding the atomic visit count.
 struct alignas(128) ExecutionRecord {

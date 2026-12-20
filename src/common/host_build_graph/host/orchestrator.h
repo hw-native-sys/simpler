@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "host_build_graph/host/task_allocator.h"
+#include "host_build_graph/host/indirect_tensor.h"
 #include "host_build_graph/host/ready_queue_sizing.h"
 #include "graph_cache.h"
 #include "host_build_graph/runtime_status.h"
@@ -46,6 +47,10 @@
 #include "host_build_graph/types.h"
 
 struct GraphHostState;
+
+namespace simpler::hbg {
+struct CalendarCostProfile;
+}
 
 // =============================================================================
 // Orchestrator State
@@ -117,6 +122,7 @@ struct OrchestratorState final {
 
     // Host-only, like everything else here.
     GraphHostState *graph_host_state{nullptr};
+    std::vector<simpler::hbg::IndirectTensorUse> indirect_inputs;
     std::vector<int32_t> phase_anchors;
 
     // === ARGUMENT POOLS (host-only) ===
@@ -179,6 +185,10 @@ struct OrchestratorState final {
     void begin_scope(ScopeMode mode = ScopeMode::AUTO);
     void end_scope();
     TaskOutputTensors submit_task(const MixedKernels &mixed_kernels, const CoreTaskArgs &args);
+    TaskOutputTensors submit_task(
+        const MixedKernels &mixed_kernels, const CoreTaskArgs &args, const simpler::hbg::IndirectTensorInput *inputs,
+        uint32_t count
+    );
     TaskOutputTensors submit_dummy_task(const CoreTaskArgs &args);
     TaskOutputTensors alloc_tensors(const CoreTaskArgs &args);
     GraphScopeResult graph_begin(
@@ -257,6 +267,8 @@ struct OrchContext {
     // closed rather than dereference one.
     HostTensorAccessor *tensor_access;
     bool retain_graph_config_id{false};
+    uint64_t callable_content_hash{0};
+    simpler::hbg::CalendarCostProfile *calendar_costs{nullptr};
 };
 
 // The .so compiles against the ops-pointer partial definition in orchestration_api.h

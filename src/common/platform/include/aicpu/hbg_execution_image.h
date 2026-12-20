@@ -78,6 +78,24 @@ int32_t restore_hbg_execution_image(const void *packet, size_t packet_bytes, Inv
     return view.finish(invalidate, flush);
 }
 
+// Check the direct Calendar image against the runtime descriptor before
+// writing the shared header. Empty submissions have no task reference.
+template <typename Invalidate>
+bool valid_calendar_launch_image(
+    const void *packet, size_t bytes, const void *working, uint64_t image_bytes, Invalidate invalidate
+) {
+    HbgExecutionImageView view;
+    if (view.prepare(packet, bytes, invalidate) != 0 || view.source == nullptr || view.target != working ||
+        view.image.bytes != image_bytes || view.image.mutable_prefix_bytes != HBG_SNAPSHOT_HEADER_BYTES ||
+        view.image.reference_count != 1 || image_bytes <= HBG_SNAPSHOT_HEADER_BYTES)
+        return false;
+    HbgImageReference ref{};
+    invalidate(view.source + image_bytes, sizeof(ref));
+    std::memcpy(&ref, view.source + image_bytes, sizeof(ref));
+    return ref.image_offset == HBG_SNAPSHOT_HEADER_BYTES && ref.device_field_address >= view.image.working_address &&
+           ref.device_field_address - view.image.working_address <= HBG_SNAPSHOT_HEADER_BYTES - sizeof(uint64_t);
+}
+
 // Calendar readers maintain the immutable tail on their own cores. The AICPU
 // initializer reads the working prefix and the reference records after that tail.
 template <typename Invalidate, typename Flush>

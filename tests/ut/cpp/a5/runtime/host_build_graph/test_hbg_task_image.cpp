@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 #include "image_pack.h"
 #include "scheduler/argument_metadata.h"
@@ -192,6 +193,70 @@ protected:
     Memory image(uint64_t bytes) { return Memory(std::aligned_alloc(CHIP_ALIGN_SIZE, bytes), std::free); }
 };
 
+TEST_F(CalendarTaskImage, PacketKeepsShortVectorsAlignedAcrossGraphAndEmptyTasks) {
+    const auto from = sm_layout::segment_offsets(capacity);
+    auto *tensor = new (source() + from.tensor_pool) simpler::hbg::Tensor{};
+    auto *scalars = reinterpret_cast<uint64_t *>(source() + from.scalar_pool);
+    scalars[0] = 43;
+    scalars[8] = 97;
+    auto *tasks = handle.header->tasks.task_storage;
+    for (int i = 0; i < 4; ++i)
+        new (&tasks[i]) ChipTaskStorage{};
+    tasks[0].payload.tensor_count = 1;
+    tasks[0].payload.bind_regions(tensor, nullptr, nullptr);
+    tasks[1].slot.task_kind = TaskKind::GRAPH;
+    tasks[1].payload.tensor_count = 1;
+    tasks[1].payload.scalar_count = 1;
+    tasks[1].payload.bind_regions(tensor, scalars, nullptr);
+    tasks[3].payload.scalar_count = 1;
+    tasks[3].payload.bind_regions(nullptr, scalars + 8, nullptr);
+    const sm_layout::BindUsage usage{4, 0, 1, 16};
+    task_image::PacketLayout packet;
+    const auto layout = task_image::layout(source(), capacity, usage, &packet);
+    ASSERT_TRUE(packet.has_graph);
+    ASSERT_EQ(packet.tensor_slots, 1U);
+    auto packed = image(layout.end);
+    auto *out = static_cast<char *>(packed.get());
+    std::vector<HbgImageRelocation> entries;
+    ASSERT_EQ(task_image::pack(source(), capacity, usage, layout, {0, 0}, out, 0, true, &entries), layout.end);
+    ASSERT_EQ(entries.size(), 1U);
+    EXPECT_EQ(entries[0].addr_offset, layout.scalar_pool);
+    EXPECT_EQ(entries[0].data_offset, layout.tensor_pool);
+    const auto *args = reinterpret_cast<const uint64_t *>(out + layout.scalar_pool);
+    EXPECT_EQ(args[0], 0U);
+    EXPECT_EQ(task_image::payload(out, layout, 0).scalar_data(), args + 1);
+    EXPECT_EQ(task_image::payload(out, layout, 1).scalar_data(), args + 8);
+    EXPECT_EQ(args[8], 43U);
+    EXPECT_EQ(task_image::payload(out, layout, 2).scalar_data(), args + 16);
+    EXPECT_EQ(task_image::payload(out, layout, 3).scalar_data(), args + 24);
+    EXPECT_EQ(args[24], 97U);
+}
+
+TEST_F(CalendarTaskImage, FullRelocationTableFallsBackWithoutTruncation) {
+    constexpr uint64_t count = uint64_t{UINT16_MAX} + 1;
+    constexpr uint64_t rows = (count + MAX_TENSOR_ARGS - 1) / MAX_TENSOR_ARGS;
+    const auto from = sm_layout::segment_offsets(rows);
+    auto storage = image(SharedMemoryHandle::calculate_size(rows));
+    auto *src = static_cast<char *>(storage.get());
+    auto *tasks = reinterpret_cast<ChipTaskStorage *>(src + from.storage);
+    auto *tensors = reinterpret_cast<simpler::hbg::Tensor *>(src + from.tensor_pool);
+    for (uint64_t i = 0; i < rows; ++i) {
+        auto &task = *new (&tasks[i]) ChipTaskStorage{};
+        task.payload.tensor_count = std::min<uint64_t>(MAX_TENSOR_ARGS, count - i * MAX_TENSOR_ARGS);
+        task.payload.bind_regions(tensors, nullptr, nullptr);
+    }
+    const sm_layout::BindUsage usage{rows, 0, MAX_TENSOR_ARGS, 0};
+    task_image::PacketLayout packet;
+    const auto layout = task_image::layout(src, rows, usage, &packet);
+    EXPECT_EQ(packet.tensor_slots, count);
+    EXPECT_FALSE(packet.relocatable());
+    EXPECT_EQ(layout.end, CHIP_ALIGN_UP(layout.scalar_pool, HBG_SNAPSHOT_HEADER_BYTES));
+    --tasks[rows - 1].payload.tensor_count;
+    EXPECT_GT(task_image::layout(src, rows, usage, &packet).end, layout.end);
+    EXPECT_TRUE(packet.relocatable());
+    EXPECT_EQ(packet.tensor_slots, UINT16_MAX);
+}
+
 TEST_F(CalendarTaskImage, ScalarsAndKernelArgumentsUseTheSameStorage) {
     const auto from = sm_layout::segment_offsets(capacity);
     auto *tensors = reinterpret_cast<simpler::hbg::Tensor *>(source() + from.tensor_pool);
@@ -247,7 +312,8 @@ TEST_F(CalendarTaskImage, ScalarsAndKernelArgumentsUseTheSameStorage) {
         simpler::percounter::PercounterCounter counter{};
         ASSERT_EQ(
             simpler::percounter::percounter_prepare_argument_metadata(
-                counter, kernels, 1, argument_address, args[i], packed_payload.tensor_count, packed_payload.scalar_count
+                counter, kernels, 1, argument_address, &args[i], packed_payload.tensor_count,
+                packed_payload.scalar_count
             ),
             SchedulerGraphResult::OK
         );

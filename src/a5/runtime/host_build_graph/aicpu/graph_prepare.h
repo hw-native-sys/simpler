@@ -25,6 +25,7 @@
 #include "host_build_graph/graph_execution.h"
 #include "runtime.h"
 #include "scheduler/argument_replicas.h"
+#include "scheduler/launch_arguments.h"
 #include "scheduler/calendar_lane_assembly.h"
 #include "scheduler/calendar_wire.h"
 #include "scheduler/wire_types.h"
@@ -539,7 +540,8 @@ inline PercounterGraphProfile *calendar_graph_profile(PercounterControl *control
 }
 
 inline SchedulerGraphResult bind_calendar_graph_task(
-    PercounterControl *control, const CalendarRangeHeader &header, GraphExecution &execution, uint64_t id, int32_t local
+    PercounterControl *control, const CalendarRangeHeader &header, GraphExecution &execution, uint64_t id,
+    int32_t local, uint64_t argument_base
 ) {
     auto *base = reinterpret_cast<uint8_t *>(const_cast<CalendarRangeHeader *>(&header));
     const auto &patch = reinterpret_cast<const CalendarDispatchPatch *>(base + header.patch_offset)[id];
@@ -579,7 +581,7 @@ inline SchedulerGraphResult bind_calendar_graph_task(
         if (!calendar_span<CalendarExecutionExtra>(patch.predicate_extra_offset, 1, header.source_bytes))
             return SchedulerGraphResult::INVALID_ARGUMENTS;
         auto *extra = reinterpret_cast<CalendarExecutionExtra *>(base + patch.predicate_extra_offset);
-        extra->predicate_address = reinterpret_cast<uint64_t>(&payload.predicate);
+        extra->predicate_address = reinterpret_cast<uint64_t>(&payload.predicate) - argument_base;
         cache_flush_range(&payload.predicate, sizeof(payload.predicate));
         cache_flush_range(extra, sizeof(*extra));
     }
@@ -598,13 +600,14 @@ inline SchedulerGraphResult bind_calendar_graph_task(
             cache_invalidate_range(dispatch, sizeof(*dispatch));
             dispatch->kernel_entry = entries[kernel];
             dispatch->kernel_id = static_cast<uint32_t>(kernel);
-            dispatch->args_address = reinterpret_cast<uint64_t>(args);
+            uint64_t address = reinterpret_cast<uint64_t>(args);
             if (replica && patch.argument_replica_base != 0) {
-                dispatch->args_address = patch.argument_replica_base + (replica - 1) * copy_bytes + tensor_bytes;
+                address = patch.argument_replica_base + (replica - 1) * copy_bytes + tensor_bytes;
                 auto prefetch = calendar_decode_argument_prefetch(dispatch->prefetch_word);
                 prefetch.tensor_distance = static_cast<uint32_t>(tensor_bytes);
                 dispatch->prefetch_word = calendar_argument_prefetch_word(prefetch);
             }
+            dispatch->args_address = address - argument_base;
             cache_flush_range(dispatch, sizeof(*dispatch));
         }
     }
@@ -814,7 +817,6 @@ inline bool calendar_graph_prepare_step(
     auto &progress = *percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
     if (calendar_prepare_stopped(progress)) return false;
     auto *invocations = percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset);
-    auto *storage = reinterpret_cast<ChipTaskStorage *>(control->graph_storage_address);
     const auto &header = *percounter_region<CalendarRangeHeader>(control, control->calendar_offset);
     const auto *order =
         reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(&header) + header.graph_order_offset);
@@ -850,6 +852,14 @@ inline bool calendar_graph_prepare_step(
 
     uint64_t bind_head = __atomic_load_n(&progress.next_bind_step, __ATOMIC_ACQUIRE);
 
+    // All Graph readers share the initializer's relocated base, even with separate RTS packets.
+    const auto *sm = static_cast<const SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
+    const auto *initial = sm ? sm->tasks.initial_storage : nullptr;
+    const uint64_t argument_base = control->argument_base_field ? reinterpret_cast<uint64_t>(initial) : 0;
+    const auto shell = [&](uint64_t id) -> ChipTaskStorage & {
+        if (initial) return reinterpret_cast<CalendarTaskBinding *>(control->graph_storage_address)[id].graph;
+        return reinterpret_cast<ChipTaskStorage *>(control->graph_storage_address)[id];
+    };
     const auto view = graph_image_view_for_reader(*runtime);
     const auto bind_chunk = [&](uint64_t rank, PercounterGraphInvocation &inv, GraphExecution &execution,
                                 const GraphImageValue &object, uint32_t task_count, uint32_t first, uint32_t last) {
@@ -861,7 +871,8 @@ inline bool calendar_graph_prepare_step(
         }
         uint64_t id = inv.body_base + first;
         for (uint32_t local = first; local < last; ++local, ++id) {
-            const auto result = bind_calendar_graph_task(control, header, execution, id, static_cast<int32_t>(local));
+            const auto result =
+                bind_calendar_graph_task(control, header, execution, id, static_cast<int32_t>(local), argument_base);
             if (result != SchedulerGraphResult::OK) {
                 calendar_prepare_fail(control, progress, rank + 1, result);
                 return;
@@ -895,7 +906,7 @@ inline bool calendar_graph_prepare_step(
                 bind_head = probe + 1;
             continue;
         }
-        auto *execution = graph_execution_from_outer_slot(storage[inv.shell_task_id].slot);
+        auto *execution = graph_execution_from_outer_slot(shell(inv.shell_task_id).slot);
         const auto task_count = static_cast<uint32_t>(execution->task_count);
         const uint32_t claim = probe == 0 ? CALENDAR_FIRST_GRAPH_TASKS_PER_CLAIM : CALENDAR_GRAPH_TASKS_PER_CLAIM;
         const uint32_t first = __atomic_fetch_add(&inv.next_local_task, claim, __ATOMIC_RELAXED);
@@ -939,7 +950,7 @@ inline bool calendar_graph_prepare_step(
             profile->materialize_start_cycles = get_sys_cnt_aicpu();
             cache_flush_range(profile, sizeof(*profile));
         }
-        auto &outer = storage[inv.shell_task_id];
+        auto &outer = shell(inv.shell_task_id);
         cache_invalidate_range(&outer, sizeof(outer));
         auto *execution = graph_execution_localize(outer.slot, view, GraphArgumentStorage::KERNEL_ARGUMENTS);
         const auto *definition = percounter_region<PercounterGraphTemplate>(control, inv.template_offset);

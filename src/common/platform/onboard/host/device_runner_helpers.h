@@ -172,6 +172,7 @@ struct KernelArgsHelper {
         runtime_launch_image_(std::move(other.runtime_launch_image_)),
         execution_image_package_(std::move(other.execution_image_package_)),
         execution_image_owner_(std::move(other.execution_image_owner_)),
+        launch_relocations_(std::move(other.launch_relocations_)),
         published_pinned_owners_(std::move(other.published_pinned_owners_)),
         launch_payload_(nullptr),
         launch_payload_bytes_(std::exchange(other.launch_payload_bytes_, 0)) {
@@ -194,8 +195,9 @@ struct KernelArgsHelper {
     /**
      * Assemble the RTS packet from the prepare snapshot. Normally the packet
      * carries the complete execution image and the stream copies prerequisites
-     * from pinned host storage. With a staged A5 HBG snapshot the packet keeps
-     * the header and the stream copies prerequisites, then the image body, D2D.
+     * from pinned host storage. A staged A5 HBG snapshot copies prerequisites
+     * D2D. Only a full reset follows them with a D2D body copy and leaves the
+     * header alone in the packet. A referenced image stays in the packet.
      *
      * The submission generation retains the sources through recorded and
      * in-flight uses. The sink records each attempt before the RTS call.
@@ -238,6 +240,7 @@ struct KernelArgsHelper {
      */
     void *launch_payload();
     size_t launch_payload_bytes() const { return launch_payload_bytes_; }
+    const std::vector<rtHostInputInfo_t> &launch_relocations() const { return launch_relocations_; }
     bool has_execution_image() const { return launch_metadata_.has_execution_image(); }
     // A private upload must drain before publication. A failed attempt keeps
     // both buffers protected until drain and invalidates this run's launch.
@@ -266,6 +269,7 @@ struct KernelArgsHelper {
         snapshot_source_ = nullptr;
         std::vector<std::byte>().swap(execution_image_package_);
         execution_image_owner_.reset();
+        launch_relocations_.clear();
         published_pinned_owners_.clear();
         runtime_args_state_ = RuntimeArgsState::Empty;
         args.runtime_args = nullptr;
@@ -328,6 +332,7 @@ private:
     // The retained submission slot is also used by models after that run ends.
     std::vector<std::byte> execution_image_package_;
     std::shared_ptr<const RuntimeImageStorage> execution_image_owner_;
+    std::vector<rtHostInputInfo_t> launch_relocations_;
     std::vector<std::shared_ptr<const AlignedImageStorage>> published_pinned_owners_;
 
     void *launch_payload_{nullptr};

@@ -323,7 +323,7 @@ inline CalendarRowDiagnostics calendar_row_diagnostics(uint32_t sample, uint32_t
 inline constexpr uint32_t CALENDAR_PREFETCH_LINE_BYTES = 64;
 
 struct CalendarArgumentPrefetch {
-    uint32_t tensor_distance;  // Backward byte offset from the argument vector to the first descriptor.
+    uint32_t tensor_distance;  // Backward distance, or zero to read the first descriptor address from args[0].
     uint16_t argument_bytes;
     uint16_t tensor_bytes;
 };

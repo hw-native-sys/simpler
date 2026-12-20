@@ -14,15 +14,20 @@
 #include <cstring>
 #include "common/launch_entry_args.h"
 #include "common/kernel_args.h"
+#include "platform/include/host/platform_compile_info.h"
 #include "runtime.h"
 #include "task_interface/task_args.h"
 #include "runtime/rts/rts_kernel.h"
 
 namespace simpler::capture_test {
 
+// TMR also builds this observer. The HBG probe checks the wire size against its Tensor type.
+inline constexpr size_t hbg_tensor_bytes = 2 * HBG_IMAGE_ALIGNMENT;
+
 // Read the SDK's actual submitted extent before following either packet-relative section.
 struct InlineCpuPacket {
     uint64_t workspace_address = 0;
+    uint32_t graph_bytes = 0;
     HbgExecutionImage image{};
     const unsigned char *image_section = nullptr;
     bool valid = false;
@@ -46,6 +51,7 @@ inline void observe_inline_payload(
         if (graph_end > bytes || section.offset != hbg_execution_image_offset(graph_end) || section.offset > bytes ||
             section.bytes > bytes - section.offset || section.bytes < sizeof(HbgExecutionImage))
             return;
+        result.graph_bytes = desc.graph_section_bytes;
         result.image_section = packet + section.offset;
         auto &image = result.image;
         std::memcpy(&image, result.image_section, sizeof(image));
@@ -60,7 +66,7 @@ inline void observe_inline_payload(
 inline InlineCpuPacket observe_inline_cpu_packet(const rtCpuKernelArgs_t *args) {
     InlineCpuPacket result{};
     if (!args || !args->baseArgs.args || args->baseArgs.argsSize < sizeof(KernelArgs) ||
-        args->baseArgs.hostInputInfoNum != 0 || args->baseArgs.hostInputInfoPtr != nullptr)
+        (args->baseArgs.hostInputInfoNum == 0) != (args->baseArgs.hostInputInfoPtr == nullptr))
         return result;
     const auto *packet = static_cast<const unsigned char *>(args->baseArgs.args);
     KernelArgs header{};
@@ -75,6 +81,21 @@ inline InlineCpuPacket observe_inline_cpu_packet(const rtCpuKernelArgs_t *args) 
     std::memcpy(&desc, packet + descriptor.descriptor_offset, header.runtime_descriptor_bytes);
     result.workspace_address = reinterpret_cast<uint64_t>(desc.gm_sm_ptr_);
     observe_inline_payload(result, packet, bytes, header, desc);
+    if (args->baseArgs.hostInputInfoNum == 0) return result;
+    // Only A5 HBG relocates Tensor pointers. Both the slot and the complete
+    // descriptor must be inside the read-only part of the submitted image.
+    if (!result.valid || !result.image_section || std::strcmp(get_platform(), "a5") != 0 ||
+        result.image.reference_count != 1 || result.image.mutable_prefix_bytes != HBG_SNAPSHOT_HEADER_BYTES)
+        return {};
+    const size_t image = result.image_section - packet + sizeof(result.image);
+    const size_t begin = image + result.image.mutable_prefix_bytes;
+    const size_t end = image + result.image.bytes;
+    for (size_t i = 0; i < args->baseArgs.hostInputInfoNum; ++i) {
+        const auto &rel = args->baseArgs.hostInputInfoPtr[i];
+        if (rel.addrOffset < begin || rel.addrOffset % alignof(uint64_t) || rel.addrOffset + sizeof(uint64_t) > end ||
+            rel.dataOffset < begin || rel.dataOffset % HBG_IMAGE_ALIGNMENT || rel.dataOffset + hbg_tensor_bytes > end)
+            return {};
+    }
     return result;
 }
 }  // namespace simpler::capture_test

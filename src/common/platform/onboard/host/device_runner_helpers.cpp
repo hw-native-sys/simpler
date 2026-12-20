@@ -291,6 +291,7 @@ int KernelArgsHelper::prepare_device_snapshot(const SnapshotUpload &upload) {
             return 0;
         });
     if (pack_rc != 0) return pack_rc;
+    if (written < bytes) std::memset(host + written, 0, bytes - written);
     // Draining a failed upload permits storage reuse, never publication of this run.
     runtime_args_state_ = RuntimeArgsState::Empty;
     const int rc = upload(slot.device_snapshot, host, bytes, slot.private_initialization_pending);
@@ -310,7 +311,8 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
     if (graph_section_bytes_ != 0 && graph_section_bytes_ != staged_graph_bytes) return PTO_RUNTIME_ERR_INTERNAL;
     const auto graph_bytes = graph_section_bytes_;
     auto image = launch_metadata_.execution_image();
-    if (snapshot_source_) image.bytes = image.mutable_prefix_bytes = HBG_SNAPSHOT_HEADER_BYTES;
+    const bool snapshot_body = snapshot_source_ && launch_metadata_.snapshot_includes_image_body();
+    if (snapshot_body) image.bytes = image.mutable_prefix_bytes = HBG_SNAPSHOT_HEADER_BYTES;
     if (plan_.supported && (graph_bytes != 0 || image.bytes != 0)) return PTO_RUNTIME_ERR_INTERNAL;
 
     const size_t descriptor_offset = LAUNCH_ENVELOPE_HEADER_BYTES;
@@ -342,6 +344,15 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
     const size_t package_bytes = layout.packet_bytes;
     const size_t image_offset = layout.image_offset;
     const size_t image_section_bytes = layout.image_section_bytes;
+    // RTS patches the submitted packet. The final Graph section determines where its image starts.
+    if (image.relocation_count != 0) {
+        const auto base = static_cast<uint32_t>(layout.data_offset);
+        launch_relocations_.reserve(image.relocation_count);
+        for (size_t i = 0; i < image.relocation_count; ++i) {
+            const auto &rel = image.relocations[i];
+            launch_relocations_.push_back({base + rel.addr_offset, base + rel.data_offset});
+        }
+    }
     set_hbg_launch_fields<DeviceRuntimeLaunchDesc>(
         runtime_launch_image_.data(), graph_bytes == 0 ? 0 : static_cast<uint32_t>(payload_offset),
         {static_cast<uint32_t>(image_offset), static_cast<uint32_t>(image_section_bytes)},
@@ -349,7 +360,7 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
     );
 
     const auto image_owner = launch_metadata_.execution_image_owner();
-    const bool in_place = !snapshot_source_ && image.bytes != 0 && image_owner &&
+    const bool in_place = !snapshot_body && image.bytes != 0 && image_owner &&
                           image_owner->holds_packet(layout, image.host_source, image.bytes);
     std::byte *package = nullptr;
     if (in_place) {
@@ -406,6 +417,7 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
     }
     runtime_image_.clear();
     if (rc != 0) {
+        launch_relocations_.clear();
         launch_payload_ = nullptr;
         launch_payload_bytes_ = 0;
         return rc;

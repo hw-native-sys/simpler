@@ -36,6 +36,7 @@
 #include <utility>
 
 #include "assert_compat.h"
+#include "tensor_geometry.h"
 #include "common/host_phase_kind.h"
 #include "common/unified_log.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
@@ -575,6 +576,38 @@ resolve_dispatch_predicate(OrchestratorState *orch, const CoreTaskPredicate &pre
     return true;
 }
 
+// Check both the descriptor and its backing in this bind. Packed output slots
+// include padding, so a narrower shape may leave the same allocation size.
+static bool valid_indirect_view(OrchestratorState &orch, const simpler::hbg::Tensor &view) {
+    const uint64_t element_size = get_element_size(view.dtype);
+    if (!view.is_device_memory() || view.ndims == 0 || view.ndims > MAX_TENSOR_DIMS || element_size == 0 ||
+        view.buffer.addr == 0) {
+        return false;
+    }
+    for (uint32_t i = 0; i < view.ndims; ++i) {
+        if (!view.shapes[i] || !view.strides[i]) return false;
+    }
+    const uint64_t extent = view_extent_bytes(view.shapes, view.strides, view.ndims, view.dtype);
+    if (extent > view.buffer.size || view.start_offset > (view.buffer.size - extent) / element_size) return false;
+
+    const TaskId owner = view.owner_task_id;
+    if (view.buffer.addr < HEAP_VIRTUAL_BASE) {
+        return !owner.is_valid() && view.buffer.size <= HEAP_VIRTUAL_BASE - view.buffer.addr;
+    }
+    if (!owner.is_global() || owner.local_id() < 0 || owner.local_id() >= orch.task_allocator.active_count()) {
+        return false;
+    }
+    const auto &payload = orch.sm_header->tasks.storage_at(owner.local_id()).payload;
+    for (int32_t i = 0; i < payload.tensor_count; ++i) {
+        const auto &source = payload.tensor_data()[i];
+        if (source.owner_task_id == owner && source.buffer.addr == view.buffer.addr &&
+            source.buffer.size == view.buffer.size && source.dtype == view.dtype) {
+            return view.start_offset * element_size + extent <= source.nbytes();
+        }
+    }
+    return false;
+}
+
 // Shared body for submit_task / submit_dummy_task. Caller has already validated
 // args.has_error(), decided active_mask (empty for dummy), and resolved the per-slot
 // kernel_ids (all INVALID_KERNEL_ID for dummy). Performs device-arg validation,
@@ -582,7 +615,8 @@ resolve_dispatch_predicate(OrchestratorState *orch, const CoreTaskPredicate &pre
 // registration, slot init, and Orch-side wiring/ready publication.
 static TaskOutputTensors submit_task_common(
     OrchestratorState *orch, const CoreTaskArgs &args, LaneMask active_mask, TaskAttrs task_attrs,
-    int32_t aic_kernel_id, int32_t aiv0_kernel_id, int32_t aiv1_kernel_id
+    int32_t aic_kernel_id, int32_t aiv0_kernel_id, int32_t aiv1_kernel_id,
+    const simpler::hbg::IndirectTensorInput *inputs = nullptr, uint32_t input_count = 0
 ) {
     ORCH_STEP_START();
     ORCH_PHASE_START();
@@ -687,6 +721,29 @@ static TaskOutputTensors submit_task_common(
         }
         return append_fanin_or_fail(*orch, producer_task_id, fanin_slots, payload.fanin_count);
     };
+
+    // Look up indirect readers before any INOUT may remove a covered modifier.
+    // These edges have no device argument index.
+    for (uint32_t i = 0; i < input_count; ++i) {
+        const auto &view = inputs[i].view;
+        TensorRef ref;
+        ref = &view;
+        constexpr auto tag = TensorArgType::INPUT;
+        const DepInputs indirect{1, &ref, &tag, 0, nullptr};
+        auto emit = [&](TaskId producer) {
+            if (!runtime_emit(producer)) return false;
+            if (capture_dep_graph) dep_gen_host_graph_add_explicit_edge(producer);
+            return true;
+        };
+        if (!compute_task_fanin(indirect, orch->tensor_map, orch->in_manual_scope(), emit)) {
+            if (capture_dep_graph) dep_gen_host_graph_end_task();
+            return result;
+        }
+        const uint64_t address = view.buffer.addr + view.start_offset * get_element_size(view.dtype);
+        orch->indirect_inputs.push_back(
+            {&inputs[i].address, address, task_id.local_id(), UINT32_MAX, simpler::hbg::tensor_geometry_signature(view)}
+        );
+    }
 
     // The capture branch instantiates compute_task_fanin with a live Annotate;
     // the plain branch keeps the un-annotated instantiation the hot path had.
@@ -802,11 +859,28 @@ static TaskOutputTensors submit_task_common(
 }
 
 TaskOutputTensors OrchestratorState::submit_task(const MixedKernels &mixed_kernels, const CoreTaskArgs &args) {
+    return submit_task(mixed_kernels, args, nullptr, 0);
+}
+
+TaskOutputTensors OrchestratorState::submit_task(
+    const MixedKernels &mixed_kernels, const CoreTaskArgs &args, const simpler::hbg::IndirectTensorInput *inputs,
+    uint32_t count
+) {
     auto *orch = this;
     if (orch->is_fatal()) {
         return TaskOutputTensors{};
     }
     const bool recording = active_graph_recording(orch) != nullptr;
+    if (count != 0 && (recording || inputs == nullptr)) {
+        report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "indirect inputs require an outer task and a table");
+        return {};
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!valid_indirect_view(*orch, inputs[i].view)) {
+            report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "invalid indirect input %u", i);
+            return {};
+        }
+    }
     if (__builtin_expect(recording, 0)) {
         if (!require_device_arguments(orch, args)) return {};
     }
@@ -889,7 +963,7 @@ TaskOutputTensors OrchestratorState::submit_task(const MixedKernels &mixed_kerne
 
     return submit_task_common(
         orch, args, active_mask, task_attrs, normalized.aic_kernel_id, normalized.aiv0_kernel_id,
-        normalized.aiv1_kernel_id
+        normalized.aiv1_kernel_id, inputs, count
     );
 }
 

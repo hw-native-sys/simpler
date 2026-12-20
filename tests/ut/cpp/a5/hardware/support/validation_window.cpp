@@ -50,7 +50,7 @@ extern "C" __global__[aicore] void validation_window_0_mix_aic(uint64_t address)
     }
     // Exercise the device interpreter directly. The host planner can split
     // a DONE-only chain into single calls, which would bypass this path.
-    image.bound = percounter_bind_window(base, image.rows, 3, 0, false, calls);
+    image.bound = percounter_bind_window(cfg, base, image.rows, 3, 0, false, calls);
     if (image.bound != 3) return;
     image.completed = percounter_issue_window(cfg, base, image.rows, calls, 3, true, CalendarBarrierKind::None);
     percounter_memory_barrier();

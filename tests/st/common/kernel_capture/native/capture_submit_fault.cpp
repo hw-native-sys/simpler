@@ -21,10 +21,14 @@
 #include "common/aicore_runtime_packet.h"
 #include "capture_inline_packet.h"
 #include "capture_recovery.h"
+#include "host_build_graph/tensor.h"
 #include "runtime/kernel.h"
 #include "runtime/rts/rts_kernel.h"
 
 namespace capture_test = simpler::capture_test;
+
+static_assert(sizeof(simpler::hbg::Tensor) == capture_test::hbg_tensor_bytes);
+static_assert(alignof(simpler::hbg::Tensor) == HBG_IMAGE_ALIGNMENT);
 
 namespace {
 thread_local bool armed = false;
@@ -107,9 +111,29 @@ extern "C" rtError_t rtsLaunchCpuKernel(
     if (armed) ++result.cpu_calls;
     if (observe_publications) {
         const auto packet = capture_test::observe_inline_cpu_packet(args);
-        captured_submission.cpu_launches.push_back(
-            {packet.valid, packet.image.bytes, packet.image.working_address, packet.image.reference_count}
-        );
+        auto &cpu = captured_submission.cpu_launches.emplace_back();
+        cpu.inline_runtime = packet.valid;
+        cpu.graph_bytes = packet.graph_bytes;
+        cpu.image_bytes = packet.image.bytes;
+        cpu.working_address = packet.image.working_address;
+        cpu.references = packet.image.reference_count;
+        cpu.prefix_bytes = packet.image.mutable_prefix_bytes;
+        if (packet.valid && cpu.references == 1) {
+            // The SDK argument pointer is borrowed only during submission.
+            const auto *image = packet.image_section + sizeof(packet.image);
+            std::memcpy(&cpu.reference, image + cpu.image_bytes, sizeof(cpu.reference));
+            cpu.argument_words.resize((cpu.image_bytes - cpu.prefix_bytes) / sizeof(uint64_t));
+            if (!cpu.argument_words.empty())
+                std::memcpy(
+                    cpu.argument_words.data(), image + cpu.prefix_bytes, cpu.argument_words.size() * sizeof(uint64_t)
+                );
+            const auto *base = static_cast<const unsigned char *>(args->baseArgs.args);
+            const size_t first_word = image + cpu.prefix_bytes - base;
+            for (size_t i = 0; i < args->baseArgs.hostInputInfoNum; ++i) {
+                const auto offset = args->baseArgs.hostInputInfoPtr[i].addrOffset;
+                cpu.relocated_words.push_back((offset - first_word) / sizeof(uint64_t));
+            }
+        }
         if (packet.valid && packet.image_section &&
             capture_test::record_boot_fault_prefix(packet.image_section, stream)) {
             const auto *start = static_cast<const unsigned char *>(args->baseArgs.args);

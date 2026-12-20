@@ -51,17 +51,12 @@ and captured models sharing a context must execute in one caller-ordered domain;
 their publication and complete device execution must not overlap. Retained
 preparations retain the heap through all future and in-flight model uses.
 
-During onboard HBG prepare, the Host packs the initial execution image for
-both Program and Kernel modes. RTS always carries the runtime descriptor.
-Eager execution and capture use the same delivery rules.
-
-- With an A5 caller-owned [device snapshot](design/native-hbg-resource-reset.md),
-  prepare uploads the prerequisites and image body once on a private stream
-  and waits for completion. On eager execution and every replay, the caller
-  stream restores the prerequisites and then the body by D2D before the entry
-  fork. AICPU restores the 128-byte header from the RTS packet.
-- Otherwise the RTS packet carries the full image. Any prerequisites are
-  copied from pinned Host memory before the fork.
+During onboard HBG prepare, the Host packs the runtime descriptor and task
+image for the AICPU launch in both Program and Kernel modes. Eager execution
+and capture use the same layout. A2/A3 and A5 keep read-only tasks and
+argument pools in the RTS packet. On each A5 launch, AICPU restores the
+128-byte shared header and builds GM argument vectors for ordinary kernels
+using the delivered tensor descriptors and scalar values.
 
 Runs that fit the current writable arena use the same device address across
 pipeline slots. Growth preserves any allocation still referenced by a run or
@@ -69,9 +64,13 @@ model. AICPU and AICore refer to the same Simpler-owned shared state.
 Scheduler notification and counter owners stay with the prepared execution
 after Host image staging ends.
 
-On A5, ordered prerequisite copies populate the Calendar tables and optional sample request
-in scheduler storage. AICPU assembles the executable lane calendars there
-before START. Ordered runs reuse that allocation while it fits. Runs whose
+On A5, ordered prerequisite copies populate the Calendar tables and optional
+sample request in scheduler storage. For eligible caller-owned runs, prepare
+uploads a [device snapshot](design/native-hbg-resource-reset.md) of these
+prerequisites on a private stream and waits for completion. The caller stream
+restores them by D2D before the entry fork on eager execution and each replay.
+Otherwise the prerequisites use H2D copies from pinned Host storage.
+Ordered runs reuse scheduler storage while it fits. Runs whose
 scheduler state must be read back for profiling retain separate device storage.
 
 A2/A3 and A5 HBG use `RuntimeEnv.ring_heap[0]` as the context heap capacity in

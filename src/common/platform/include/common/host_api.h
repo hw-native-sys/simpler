@@ -59,6 +59,8 @@ struct HostMetadataRegion {
     uint64_t mutable_prefix_bytes{UINT64_MAX};
     const HbgImageReference *image_references{nullptr};
     size_t reference_count{0};
+    const HbgImageRelocation *relocations{nullptr};
+    size_t relocation_count{0};
 };
 
 /**

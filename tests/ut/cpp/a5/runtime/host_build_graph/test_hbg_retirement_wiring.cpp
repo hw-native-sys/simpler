@@ -664,6 +664,40 @@ TEST_F(HbgRetirementWiring, ArgumentAccountingWaitsForRetirementAndDoesNotCertif
     EXPECT_EQ(dump_closes, (std::vector<int>{0, 1, 2}));
 }
 
+TEST_F(HbgRetirementWiring, RetainsPacketForOnlyUnacknowledgedReadersAfterStart) {
+    auto runtime = std::make_unique<Runtime>();
+    runtime->set_worker_count(3);
+    std::array<uint64_t, 3> regs = {0x1000, 0x2000, 0x3000};
+    alignas(32) uint32_t lifecycle_word = 0x2U | AICORE_LIFECYCLE_EXIT_BIT;
+    runtime->publish_scheduler_bootstrap(
+        SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, 0, reinterpret_cast<uint64_t>(&lifecycle_word), 0
+    );
+
+    AicoreLifecycle lifecycle;
+    ASSERT_EQ(lifecycle.pre_handshake_init(runtime.get(), 1, reinterpret_cast<uint64_t>(regs.data())), 0);
+    for (int i = 0; i < 3; ++i) {
+        runtime->get_workers()[i].physical_core_id = static_cast<uint32_t>(i);
+        runtime->get_workers()[i].aicore_done = static_cast<uint32_t>(i + 1);
+    }
+    lifecycle.handshake_partition(runtime.get(), 0, 1);
+    ASSERT_EQ(lifecycle.validate_discovery(), 0);
+    lifecycle.publish_lifecycle_start();
+    runtime->dev.host_total_tasks = 1;
+    runtime->dev.image_section.bytes = 1024;
+    handshake_retirement_result = -1;
+    handshake_released_despite_failure = &runtime->get_workers()[1].retired_lifecycle;
+    EXPECT_NE(lifecycle.finish_shutdown_partition(0, runtime.get()), 0);
+    ASSERT_EQ(handshake_retire_calls.size(), 2U);
+    EXPECT_EQ(
+        handshake_retire_calls[1].acks,
+        (std::vector<const volatile uint32_t *>{
+            &runtime->get_workers()[0].retired_lifecycle, &runtime->get_workers()[2].retired_lifecycle
+        })
+    );
+    EXPECT_EQ(handshake_retire_calls[1].expected_exit_signal, handshake_retire_calls[0].expected_exit_signal);
+    EXPECT_EQ(handshake_retire_calls[1].deadline, UINT64_MAX);
+}
+
 TEST_F(HbgRetirementWiring, UsesHandshakeRetirementInCalendarModeAndIsolatesSilentCores) {
     auto runtime = std::make_unique<Runtime>();
     runtime->set_worker_count(3);

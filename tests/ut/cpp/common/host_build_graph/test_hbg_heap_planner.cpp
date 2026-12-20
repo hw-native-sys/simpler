@@ -32,6 +32,7 @@ namespace {
 
 using simpler::hbg::HeapPlanOptions;
 using simpler::hbg::HeapPlanStats;
+using simpler::hbg::IndirectTensorInput;
 using simpler::hbg::Tensor;
 
 constexpr uint64_t kBufferBytes = PACKED_OUTPUT_ALIGN;
@@ -67,6 +68,12 @@ protected:
         args.add_output(output);
         if (deps.size() != 0) args.set_dependencies(deps.begin(), deps.size());
         return submit(args);
+    }
+
+    TaskOutputTensors submit_indirect(const CoreTaskArgs &args, std::initializer_list<IndirectTensorInput> inputs) {
+        MixedKernels kernels{};
+        kernels.aiv0_kernel_id = 0;
+        return orch.submit_task(kernels, args, inputs.begin(), static_cast<uint32_t>(inputs.size()));
     }
 
     ChipTaskStorage &entry(TaskId id) { return orch.sm_header->tasks.storage_at(id.local_id()); }
@@ -194,6 +201,128 @@ TEST_F(HbgHeapPlannerTest, TensorViewAndPredicateKeepRelocatedBufferLive) {
     EXPECT_EQ(entry(read.task_id()).payload.tensor_data()[0].start_offset, 3u);
     EXPECT_EQ(entry(predicated.task_id()).payload.predicate.addr, addr(relocated) + predicate_delta);
     EXPECT_NE(addr(predicated), addr(relocated));
+}
+
+TEST_F(HbgHeapPlannerTest, IndirectViewKeepsSourceLiveUntilItsReader) {
+    auto first = produce();
+    auto source = produce({first.task_id()});
+    auto writer = produce({source.task_id()});
+    const Tensor view = source.get_ref(0).slice(0, 3, 10);
+    uint64_t address = 0;
+    CoreTaskArgs args;
+    const TaskId dep = writer.task_id();
+    args.set_dependencies(&dep, 1);
+    args.add_scalar(reinterpret_cast<uint64_t>(&address));
+    auto reader = submit_indirect(args, {{view, address}});
+    ASSERT_TRUE(reader.task_id().is_valid());
+
+    HeapPlanStats stats{};
+    ASSERT_TRUE(plan(stats));
+    EXPECT_EQ(stats.planned_heap_bytes, 2 * kBufferBytes);
+    EXPECT_NE(addr(source), view.buffer.addr);
+    EXPECT_NE(addr(source), addr(writer));
+    ASSERT_EQ(orch.indirect_inputs.size(), 1u);
+    EXPECT_EQ(orch.indirect_inputs[0].view_address, addr(source) + 3 * sizeof(int32_t));
+    EXPECT_EQ(address, 0u);
+    EXPECT_EQ(entry(reader.task_id()).payload.fanin_count, 2);
+    EXPECT_EQ(entry(reader.task_id()).payload.tensor_count, 0);
+}
+
+TEST_F(HbgHeapPlannerTest, IndirectViewRejectsZeroStrideBeforePublishingAnAddress) {
+    auto source = produce();
+    Tensor view = source.get_ref(0);
+    view.strides[0] = 0;
+    uint64_t word = 123;
+    EXPECT_FALSE(submit_indirect({}, {{view, word}}).task_id().is_valid());
+    EXPECT_TRUE(orch.is_fatal());
+    EXPECT_EQ(word, 123u);
+}
+
+TEST_F(HbgHeapPlannerTest, IndirectViewRejectsStaleShapeWithinAllocationPadding) {
+    const auto original = produce();
+    const Tensor old_view = original.get_ref(0).slice(0, 14, 16);
+    orch.end_scope();
+    begin_graph(orch.sm_header);
+    output.shapes[0] = 8;
+    const auto smaller = produce();
+    ASSERT_EQ(smaller.get_ref(0).buffer.addr, old_view.buffer.addr);
+    ASSERT_EQ(smaller.get_ref(0).buffer.size, old_view.buffer.size);
+    uint64_t word = 123;
+    EXPECT_FALSE(submit_indirect({}, {{old_view, word}}).task_id().is_valid());
+    EXPECT_TRUE(orch.is_fatal());
+    EXPECT_EQ(word, 123u);
+}
+
+TEST_F(HbgHeapPlannerTest, IndirectAliasesFindLatestModifierAndKeepExternalOriginsOnRawFallback) {
+    CoreTaskArgs allocate;
+    allocate.add_output(output);
+    const auto storage = orch.alloc_tensors(allocate);
+    const auto &tensor = storage.get_ref(0);
+    CoreTaskArgs write;
+    write.add_output(tensor);
+    const auto writer = submit(write);
+    const auto external =
+        simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0x10000), shape, 1, DataType::INT32);
+    uint64_t table[3]{};
+    auto reader = submit_indirect(
+        {},
+        {{tensor.slice(0, 2, 10), table[0]}, {tensor.slice(0, 6, 12, 2), table[1]}, {external.slice(0, 4, 8), table[2]}}
+    );
+    ASSERT_TRUE(reader.task_id().is_valid());
+    const auto &payload = entry(reader.task_id()).payload;
+    ASSERT_EQ(payload.fanin_count, 2);
+    EXPECT_EQ(payload.fanin_data()[0], storage.task_id().local_id());
+    EXPECT_EQ(payload.fanin_data()[1], writer.task_id().local_id());
+    HeapPlanStats stats{};
+    HeapPlanOptions options{};
+    options.max_host_bytes = 1;
+    ASSERT_TRUE(plan(stats, options));
+    ASSERT_TRUE(stats.fell_back_to_raw);
+    ASSERT_EQ(orch.indirect_inputs.size(), 3u);
+    EXPECT_EQ(orch.indirect_inputs[0].view_address, addr(storage) + 8);
+    EXPECT_EQ(orch.indirect_inputs[1].view_address, addr(storage) + 24);
+    EXPECT_EQ(orch.indirect_inputs[2].view_address, 0x10010u);
+}
+
+TEST_F(HbgHeapPlannerTest, IndirectTableRejectsConflictingRewritesOfOneWord) {
+    const auto source = produce();
+    uint64_t word = 73;
+    ASSERT_TRUE(submit_indirect({}, {{source.get_ref(0), word}}).task_id().is_valid());
+    ASSERT_TRUE(submit_indirect({}, {{source.get_ref(0).slice(0, 2, 8), word}}).task_id().is_valid());
+    HeapPlanStats stats{};
+    EXPECT_FALSE(plan(stats));
+    EXPECT_EQ(word, 73u);
+}
+
+TEST_F(HbgHeapPlannerTest, IndirectReadsParticipateInPlacementCacheWithFreshViewOffsets) {
+    // Keep the same edges, changing only the source inside the table or its view offset.
+    static uint64_t repeat_epoch = 0;
+    HeapPlanOptions options{};
+    options.max_host_bytes += 2048 + repeat_epoch++;
+    for (uint32_t i = 0; i < 4; ++i) {
+        SCOPED_TRACE(i);
+        if (i != 0) ASSERT_NO_FATAL_FAILURE(begin_graph(orch.sm_header));
+        const auto first = produce();
+        const auto second = produce();
+        const auto &source = i < 2 ? first : second;
+        const TaskId deps[]{first.task_id(), second.task_id()};
+        CoreTaskArgs args;
+        args.add_output(output);
+        args.set_dependencies(deps, 2);
+        uint64_t word = 0;
+        const auto sink = submit_indirect(args, {{source.get_ref(0).slice(0, i, 8), word}});
+        ASSERT_TRUE(sink.task_id().is_valid());
+        for (int j = 0; j < 256; ++j)
+            produce();
+
+        HeapPlanStats stats{};
+        ASSERT_TRUE(plan(stats, options));
+        EXPECT_EQ(stats.placement_cache_hit, i % 2 == 1);
+        EXPECT_NE(addr(sink), addr(source));
+        EXPECT_EQ(addr(sink), addr(i < 2 ? second : first));
+        ASSERT_EQ(orch.indirect_inputs.size(), 1u);
+        EXPECT_EQ(orch.indirect_inputs[0].view_address, addr(source) + i * sizeof(int32_t));
+    }
 }
 
 TEST_F(HbgHeapPlannerTest, UnusedInlineAllocationConsumesNoPhysicalBytes) {

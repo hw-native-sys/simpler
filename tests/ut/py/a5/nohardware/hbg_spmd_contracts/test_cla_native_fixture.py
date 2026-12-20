@@ -118,7 +118,7 @@ def test_stale_calendar_latch_is_not_a_pass(native_cla):
         test.compare_outputs(args, args, ["records"], {})
 
 
-@pytest.mark.parametrize("field,message", [(0, "missing pointer"), (1, "does not match the plan")])
+@pytest.mark.parametrize("field,message", [(0, "missing invocation context"), (1, "does not match the plan")])
 def test_context_guard_is_reported_before_downstream_missing_output(native_cla, field, message):
     test = native_cla.TestClaHbgContract()
     expected = test.generate_args({})

@@ -11,6 +11,8 @@
 
 #include <acl/acl.h>
 #include <acl/error_codes/rt_error_codes.h>
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,26 +32,73 @@ namespace capture_test = simpler::capture_test;
 using capture_test::check;
 using capture_test::require;
 
-static uint64_t expected_image_references() {
-    // A2/A3 binds the initial task table. A5 stages the Calendar as a separate metadata region.
-    return std::strcmp(get_platform(), "a2a3") == 0 ? 1u : 0u;
+static bool direct_task_image(const capture_test::CapturedCpuLaunch &cpu) {
+    if (!cpu.inline_runtime || cpu.references != 1 || cpu.prefix_bytes < HBG_SNAPSHOT_HEADER_BYTES ||
+        cpu.prefix_bytes >= cpu.image_bytes)
+        return false;
+    // A2/A3 also restores its runtime context before the shared memory header.
+    if (std::strcmp(get_platform(), "a5") == 0 && cpu.prefix_bytes != HBG_SNAPSHOT_HEADER_BYTES) return false;
+    const auto &ref = cpu.reference;
+    return ref.device_field_address >= cpu.working_address &&
+           ref.device_field_address - cpu.working_address <= cpu.prefix_bytes - sizeof(uint64_t) &&
+           ref.image_offset >= cpu.prefix_bytes && ref.image_offset < cpu.image_bytes;
 }
 
-static uint64_t logical_image_bytes(const capture_test::CapturedSubmission &submission) {
-    const auto &packet = submission.cpu_launches.front();
-    if (packet.image_bytes != HBG_SNAPSHOT_HEADER_BYTES) return packet.image_bytes;
-
-    // Only the body immediately following the inline header extends the image.
-    const auto body = packet.working_address + packet.image_bytes;
-    uint64_t body_bytes = 0;
-    for (const auto &copy : submission.publications) {
-        if (copy.source_kind == capture_test::PublicationSource::Device &&
-            reinterpret_cast<uintptr_t>(copy.destination) == body) {
-            require(body_bytes == 0 && copy.bytes > 0, "single-image-body");
-            body_bytes = copy.bytes;
+static void
+check_indirect_submission(const capture_test::CapturedSubmission &submission, uint64_t table, bool recorded) {
+    const auto &cpu = submission.cpu_launches.front();
+    const auto &words = cpu.argument_words;
+    const auto scalar = std::find(words.begin(), words.end(), table);
+    require(scalar != words.end(), "inline-indirect-table");
+    // The producer takes two tensors. The consumer takes one output tensor
+    // followed by a device table address passed by value.
+    const auto &slots = cpu.relocated_words;
+    const size_t table_word = scalar - words.begin();
+    require(
+        slots.size() == 3 && table_word > 0 && std::count(slots.begin(), slots.end(), table_word - 1) == 1 &&
+            std::find(slots.begin(), slots.end(), table_word) == slots.end(),
+        "relocate-tensors-only"
+    );
+    require(submission.launches.size() == 1, "calendar-launch");
+    const auto &launch = submission.launches.front();
+    uint64_t d2d_bytes = 0, h2d_bytes = 0;
+    bool calendar_published = false, copied_body = false;
+    for (size_t i = 0; i < submission.publications.size(); ++i) {
+        const auto &copy = submission.publications[i];
+        const auto destination = reinterpret_cast<uintptr_t>(copy.destination);
+        // The former image-body copy started just beyond the writable header.
+        // Calendar storage is separate and still needs its ordered publication.
+        if (destination == cpu.working_address + HBG_SNAPSHOT_HEADER_BYTES) copied_body = true;
+        if (copy.source_kind == capture_test::PublicationSource::Host) {
+            h2d_bytes += copy.bytes;
+            continue;
         }
+        d2d_bytes += copy.bytes;
+        if (i < launch.publication_count && launch.worker_context_base >= destination &&
+            launch.worker_context_base - destination < copy.bytes)
+            calendar_published = true;
     }
-    return packet.image_bytes + body_bytes;
+    require(!copied_body, "no-image-body-copy");
+    if (recorded) {
+        require(h2d_bytes == 0, "no-captured-metadata-h2d");
+        require(calendar_published && d2d_bytes > 0, "captured-calendar-d2d");
+    }
+    std::printf(
+        "inline_image_bytes=%llu prefix_bytes=%llu metadata_d2d_bytes=%llu\n",
+        static_cast<unsigned long long>(cpu.image_bytes), static_cast<unsigned long long>(cpu.prefix_bytes),
+        static_cast<unsigned long long>(d2d_bytes)
+    );
+}
+
+static void replay(aclmdlRI model, aclrtStream caller, const char *label = nullptr) {
+    const auto start = std::chrono::steady_clock::now();
+    const int launch = aclmdlRIExecuteAsync(model, caller);
+    const int sync = launch == 0 ? aclrtSynchronizeStreamWithTimeout(caller, 10000) : launch;
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    check(launch, "rts-replay");
+    check(sync, "replay-sync");
+    if (label)
+        std::printf("%s replay_sync_us=%.3f\n", label, std::chrono::duration<double, std::micro>(elapsed).count());
 }
 
 static std::vector<uint8_t> read(const char *path) {
@@ -101,12 +150,7 @@ static void check_program_packet(
             "program-cpu-packet inline=%d image_bytes=%llu refs=%llu\n", launch.inline_runtime,
             static_cast<unsigned long long>(launch.image_bytes), static_cast<unsigned long long>(launch.references)
         );
-    require(
-        record.cpu_launches.size() == 1 && record.cpu_launches.front().inline_runtime &&
-            record.cpu_launches.front().image_bytes > 0 &&
-            record.cpu_launches.front().references == expected_image_references(),
-        "program-inline-packet"
-    );
+    require(record.cpu_launches.size() == 1 && direct_task_image(record.cpu_launches.front()), "program-inline-packet");
     for (int i = 0; i < 16; ++i)
         require(output[i] == i + 10, "program-output");
     check(simpler_unregister_callable(ctx, 0), "program-unregister");
@@ -171,12 +215,38 @@ int main(int argc, char **argv) {
     args.add_tensor(
         make_tensor_external(&host_control, control_shape, 1, DataType::INT32, AddressSpace::HOST, TensorTransfer::NONE)
     );
-    args.add_scalar(scenario);
+    const bool indirect = scenario == 17;
+    // Two independent device tables survive until model destruction. The
+    // Host scratch word can be reused after each synchronous publication.
+    uint64_t address = 0;
+    void *tables = nullptr;
+    if (indirect) {
+        check(aclrtMalloc(&tables, 2 * bytes, ACL_MEM_MALLOC_HUGE_FIRST), "indirect-tables");
+        args.add_scalar(reinterpret_cast<uint64_t>(&address));
+        args.add_scalar(reinterpret_cast<uint64_t>(tables));
+    } else {
+        args.add_scalar(scenario);
+    }
+    const auto upload_table = [&](size_t offset) {
+        require(address != 0, "resolved-view");
+        check(
+            aclrtMemcpy(
+                static_cast<char *>(tables) + offset, bytes, &address, sizeof(address), ACL_MEMCPY_HOST_TO_DEVICE
+            ),
+            "publish-view"
+        );
+        address = 0;
+    };
     const auto eager_args_for = [&](int graph) {
         ChipStorageTaskArgs eager_args;
         for (int i = 0; i < args.tensor_count(); ++i)
             eager_args.add_tensor(args.tensor(i));
-        eager_args.add_scalar(graph);
+        if (indirect) {
+            eager_args.add_scalar(reinterpret_cast<uint64_t>(&address));
+            eager_args.add_scalar(reinterpret_cast<uint64_t>(tables) + bytes);
+        } else {
+            eager_args.add_scalar(graph);
+        }
         return eager_args;
     };
     uint64_t next_generation = 1;
@@ -205,6 +275,7 @@ int main(int argc, char **argv) {
         config.set_outer_calendar_hash(scenario);
         const size_t publishes_before = capture_test::prepare_snapshot(ctx, scenario);
         check(simpler_prepare_caller_run(ctx, run, 0, &args, &config, &descriptor), "prepare-once");
+        if (indirect) upload_table(0);
         capture_test::check_prepare(ctx, scenario, publishes_before);
         host_control = 93;  // Changing the source must not change the prepared task arguments.
         aclmdlRI model = nullptr;
@@ -220,11 +291,9 @@ int main(int argc, char **argv) {
             check(aclrtRecordEvent(dependency_event, other_stream), "conflict-other-record");
             arm_capture_submit_fault(caller, dependency_event);
         }
-        const bool probe_publications = capture_test::needs_publications(scenario) || scenario == 14 || scenario == 0;
-        if (probe_publications) capture_test::begin_capture_publication_probe();
+        capture_test::begin_capture_publication_probe();
         const int launch_rc = simpler_submit_run_on_stream(ctx, run, caller);
-        const auto submission =
-            probe_publications ? capture_test::finish_capture_publication_probe() : capture_test::CapturedSubmission{};
+        const auto submission = capture_test::finish_capture_publication_probe();
         if (partial_submission) {
             const auto fault = finish_capture_submit_fault();
             std::printf(
@@ -240,14 +309,14 @@ int main(int argc, char **argv) {
             );
         } else {
             check(launch_rc, "capture-launch-once");
-        }
-        if (probe_publications && !partial_submission)
             require(
-                submission.cpu_launches.size() == 1 && submission.cpu_launches.front().inline_runtime &&
-                    submission.cpu_launches.front().image_bytes > 0 &&
-                    submission.cpu_launches.front().references == expected_image_references(),
+                submission.cpu_launches.size() == 1 && direct_task_image(submission.cpu_launches.front()),
                 "kernel-inline-packet"
             );
+            // Only the explicit HBG Graph adds a Graph section to the captured launch.
+            require((submission.cpu_launches.front().graph_bytes != 0) == (scenario == 2), "kernel-graph-section");
+        }
+        if (indirect) check_indirect_submission(submission, reinterpret_cast<uint64_t>(tables), true);
         capture_test::check_publications(scenario, submission);
         if (scenario == 4) {
             const int rc = simpler_submit_run_on_stream(ctx, run, caller);
@@ -372,62 +441,99 @@ int main(int argc, char **argv) {
                 static_cast<int32_t *>(host_output)[i] = -888;
             }
             check(aclrtMemcpy(output, bytes, poison, bytes, ACL_MEMCPY_HOST_TO_DEVICE), "poison-before-replay");
-            check(aclmdlRIExecuteAsync(model, caller), "rts-replay");
-            check(aclrtSynchronizeStreamWithTimeout(caller, 10000), "replay-sync");
+            replay(model, caller, indirect ? "indirect-a" : nullptr);
+            const auto input_index = [&](int i) {
+                return indirect ? 1 + i % 15 : i;
+            };
             for (int i = 0; i < 16; ++i)
                 require(
                     static_cast<int32_t *>(host_output)[i] ==
-                        100 * round + i + (scenario == 6 ? 20 : (scenario == 12 ? 3 : 10)),
+                        100 * round + input_index(i) + (scenario == 6 ? 20 : (scenario == 12 ? 3 : 10)),
                     "fresh-output"
                 );
             std::printf("replay=%d verified=16\n", round + 1);
-            if (scenario == 14 && round < 2) {
-                // Keep the captured run and model alive. First reuse its workspace for
-                // a different scalar, then submit a larger graph before the last replay.
-                const bool same_size = round == 0;
+            if ((scenario == 14 || indirect) && round < 2) {
+                // Keep A alive. Scenario 14 reuses its workspace then grows the
+                // graph. Scenario 17 interleaves an eager B then a recorded B.
+                const bool record_b = indirect && round == 1;
+                const bool same_size = indirect || round == 0;
                 std::vector<uint8_t> eager_storage(get_runtime_size() + get_runtime_alignment());
                 const auto aligned = (reinterpret_cast<uintptr_t>(eager_storage.data()) + get_runtime_alignment() - 1) &
                                      ~(get_runtime_alignment() - 1);
                 auto eager_run = reinterpret_cast<void *>(aligned);
-                host_control = 13;
+                host_control = record_b ? 23 : 13;
                 const int eager_scenario = same_size ? 6 : 16;
                 auto eager_args = eager_args_for(eager_scenario);
                 config.set_outer_calendar_hash(eager_scenario);
                 NativeRunDescriptor eager_descriptor{};
                 eager_descriptor.generation = next_generation++;
-                check(simpler_prepare_run(ctx, eager_run, 0, &eager_args, &config, &eager_descriptor), "prepare-eager");
+                const auto prepare = record_b ? simpler_prepare_caller_run : simpler_prepare_run;
+                check(prepare(ctx, eager_run, 0, &eager_args, &config, &eager_descriptor), "prepare-b");
+                if (indirect) upload_table(bytes);
+                const int b_base = 100 * round + (indirect ? 1000 : 0);
+                const auto reset_b_io = [&] {
+                    for (int i = 0; i < 16; ++i) {
+                        static_cast<int32_t *>(host_input)[i] = b_base + i;
+                        static_cast<int32_t *>(host_output)[i] = -888;
+                    }
+                    check(aclrtMemcpy(output, bytes, poison, bytes, ACL_MEMCPY_HOST_TO_DEVICE), "poison-before-b");
+                };
+                if (record_b) {
+                    check(aclmdlRICaptureBegin(caller, ACL_MODEL_RI_CAPTURE_MODE_GLOBAL), "capture-b-begin");
+                    check(
+                        aclrtMemcpyAsync(input, bytes, host_input, bytes, ACL_MEMCPY_HOST_TO_DEVICE, caller), "b-input"
+                    );
+                } else if (indirect) {
+                    reset_b_io();
+                    check(aclrtMemcpy(input, bytes, host_input, bytes, ACL_MEMCPY_HOST_TO_DEVICE), "eager-b-input");
+                }
                 capture_test::begin_capture_publication_probe();
-                check(simpler_launch_run_on_stream(ctx, eager_run, caller, nullptr), "launch-eager");
+                if (record_b) check(simpler_submit_run_on_stream(ctx, eager_run, caller), "submit-b");
+                else check(simpler_launch_run_on_stream(ctx, eager_run, caller, nullptr), "launch-eager");
                 const auto eager_submission = capture_test::finish_capture_publication_probe();
+                if (record_b) {
+                    aclmdlRI model_b = nullptr;
+                    check(
+                        aclrtMemcpyAsync(host_output, bytes, output, bytes, ACL_MEMCPY_DEVICE_TO_HOST, caller),
+                        "b-output"
+                    );
+                    check(aclmdlRICaptureEnd(caller, &model_b), "capture-b-end");
+                    // Only replay can see B's input and replace both poisoned outputs.
+                    reset_b_io();
+                    replay(model_b, caller, "indirect-b");
+                    check(aclmdlRIDestroy(model_b), "destroy-b");
+                }
                 require(submission.cpu_launches.size() == 1 && eager_submission.cpu_launches.size() == 1, "cpu-launch");
                 const auto &original = submission.cpu_launches.front();
                 const auto &eager = eager_submission.cpu_launches.front();
-                require(
-                    original.image_bytes > 0 && eager.inline_runtime && eager.references == expected_image_references(),
-                    "original-image"
-                );
-                const auto original_bytes = logical_image_bytes(submission);
-                const auto eager_bytes = logical_image_bytes(eager_submission);
+                require(direct_task_image(eager), "direct-b-image");
+                if (indirect)
+                    check_indirect_submission(eager_submission, reinterpret_cast<uint64_t>(tables) + bytes, record_b);
                 if (same_size) {
-                    require(eager_bytes == original_bytes, "same-size-image");
+                    require(eager.image_bytes == original.image_bytes, "same-size-image");
                     require(
                         original.working_address && eager.working_address == original.working_address,
                         "shared-runtime-workspace"
                     );
-                    // A5 calendar workers share a separate writable control region.
+                    // Scenario 14 warms the eager Calendar bucket so the separate
+                    // scheduler workspace also has to be reused.
                     const auto worker_base = submission.launches.at(0).worker_context_base;
-                    if (worker_base)
+                    if (worker_base && scenario == 14)
                         require(
                             eager_submission.launches.at(0).worker_context_base == worker_base,
                             "shared-scheduler-workspace"
                         );
                 } else {
-                    require(eager_bytes > original_bytes, "larger-image");
+                    require(eager.image_bytes > original.image_bytes, "larger-image");
                 }
                 check(simpler_finalize_run(ctx, eager_run), "finalize-eager");
                 check(aclrtMemcpy(observed, bytes, output, bytes, ACL_MEMCPY_DEVICE_TO_HOST), "read-eager-output");
-                for (int i = 0; i < 16; ++i)
-                    require(observed[i] == 100 * round + i + (same_size ? 20 : 14), "eager-output");
+                for (int i = 0; i < 16; ++i) {
+                    const int expected = b_base + input_index(i) + (same_size ? host_control + 7 : 14);
+                    require(observed[i] == expected, "b-output");
+                    if (record_b) require(static_cast<int32_t *>(host_output)[i] == expected, "captured-b-output");
+                }
+                if (indirect) std::printf("%s verified=16\n", record_b ? "model-b" : "eager-b");
             }
         }
         if (model != nullptr) check(aclmdlRIDestroy(model), "destroy-model");
@@ -443,6 +549,7 @@ int main(int argc, char **argv) {
     destroy_device_context(ctx);
     check(aclrtFree(input), "free-input");
     check(aclrtFree(output), "free-output");
+    if (tables) check(aclrtFree(tables), "free-indirect-tables");
     check(aclrtFreeHost(host_input), "free-host-input");
     check(aclrtFreeHost(host_output), "free-host-output");
     check(aclrtDestroyStream(caller), "destroy-caller");

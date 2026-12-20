@@ -162,6 +162,7 @@ private:
         kStart = 1,
         kExit = 2,
     };
+    std::atomic<bool> started_{false};
     std::atomic<uint8_t> lifecycle_publish_state_{static_cast<uint8_t>(LifecyclePublishState::kNone)};
     const volatile uint32_t *last_lifecycle_notify_{nullptr};
     const AicoreTeardownControl *last_teardown_gates_{nullptr};

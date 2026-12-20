@@ -1015,6 +1015,19 @@ bool plan_and_rewrite_host_heap(
     if (total_tasks > orch.task_allocator.capacity()) return false;
 
     const uint64_t raw_heap_bytes = orch.task_allocator.heap_used_bytes();
+    if (!orch.indirect_inputs.empty()) {
+        // Multiple tasks can read one word, but one word cannot name two views.
+        // Validate even when the planner falls back to the raw bump layout.
+        std::map<uint64_t *, uint64_t> addresses_by_slot;
+        for (const auto &input : orch.indirect_inputs) {
+            if (input.task < 0 || input.task >= total_tasks ||
+                (input.view_address >= HEAP_VIRTUAL_BASE && input.view_address - HEAP_VIRTUAL_BASE >= raw_heap_bytes)) {
+                return false;
+            }
+            const auto [it, inserted] = addresses_by_slot.try_emplace(input.slot, input.view_address);
+            if (!inserted && it->second != input.view_address) return false;
+        }
+    }
     if (stats != nullptr) {
         *stats = HeapPlanStats{};
         stats->raw_heap_bytes = raw_heap_bytes;
@@ -1766,6 +1779,17 @@ bool plan_and_rewrite_host_heap(
         }
     }
 
+    // Both resolution passes have produced sorted, non-overlapping buffers.
+    // Include table reads in the lifetime and the placement cache key.
+    for (auto &input : orch.indirect_inputs) {
+        if (input.view_address < HEAP_VIRTUAL_BASE) continue;
+        const uint32_t b = bsearch_flat_buffers(buffers, input.view_address);
+        if (b == UINT32_MAX || total_user_entries >= UINT32_MAX) return false;
+        input.buffer_index = b;
+        ++buffers[b].user_count;
+        ++total_user_entries;
+        raw_users.push_back({b, input.task});
+    }
     auto &flat_users = scratch.flat_users;
     scatter_flat_users(buffers, raw_users, total_user_entries, flat_users, scratch.user_cursor);
 
@@ -1924,6 +1948,11 @@ bool plan_and_rewrite_host_heap(
     for (const auto &rw : pred_rewrites) {
         const uint32_t bi = rw.buf_idx;
         rw.pred->addr = HEAP_VIRTUAL_BASE + offsets_ptr[bi] + (rw.pred->addr - buffers[bi].vaddr);
+    }
+    for (auto &input : orch.indirect_inputs) {
+        const uint32_t b = input.buffer_index;
+        if (b == UINT32_MAX) continue;
+        input.view_address = HEAP_VIRTUAL_BASE + offsets_ptr[b] + (input.view_address - buffers[b].vaddr);
     }
 
     const auto lookup_for_rewrite = [&](uint64_t addr, int32_t owner_hint) -> uint32_t {
