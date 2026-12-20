@@ -280,32 +280,50 @@ def test_environment_callers_keep_trigger_and_device_contracts():
     ci, daily, comment = (workflow(name) for name in ("ci", "daily", "ci-a5-comment"))
     assert ci["on"] == {"pull_request": {"branches": ["main"]}}
     assert daily["on"] == {"workflow_dispatch": ""}
-    framework = ci["jobs"]["st-framework-a5"]
-    assert framework["needs"] == ["detect-changes", "pre-commit"]
-    assert framework["if"] == (
-        "needs.detect-changes.outputs.a5_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true'"
-    )
-    onboard = ci["jobs"]["st-onboard-a5"]
-    assert onboard["needs"] == framework["needs"]
-    assert onboard["if"] == framework["if"]
-    assert onboard["with"].get("manual_mode", "exclude") == "exclude"
     assert "st-framework-a5" not in comment["jobs"]
-    for family in ("onboard", "framework"):
-        job = ci["jobs"][f"st-{family}-a2a3"]
-        assert job["needs"] == ["detect-changes", "pre-commit"]
-        assert job["if"] == (
-            "needs.detect-changes.outputs.a2a3_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true'"
+    assert comment["jobs"]["st-onboard-a5"]["needs"] == "prepare"
+    for platform in ("a2a3", "a5"):
+        gate = (
+            f"needs.detect-changes.outputs.{platform}_changed == 'true' && "
+            "needs.detect-changes.outputs.st_affected == 'true'"
         )
-        assert job["with"].get("manual_mode", "exclude") == "exclude"
-        for platform in ("a2a3", "a5"):
-            assert daily["jobs"][f"st-{family}-{platform}"]["with"]["manual_mode"] == "include"
-        if family == "onboard":
-            assert comment["jobs"][f"st-{family}-a5"]["needs"] == "prepare"
+        for family in ("onboard", "framework"):
+            key = f"st-{family}-{platform}"
+            job = ci["jobs"][key]
+            assert job["needs"] == ["detect-changes", "pre-commit"]
+            assert job["with"].get("manual_mode", "exclude") == "exclude"
+            assert daily["jobs"][key]["with"]["manual_mode"] == "include"
+            assert "capture_changes" not in daily["jobs"][key]["with"]
+            if family == "onboard":
+                assert job["if"] == gate
+                assert job["with"]["capture_changes"] == "${{ needs.detect-changes.outputs.capture_changes }}"
+            else:
+                assert job["if"] == gate + " && needs.detect-changes.outputs.capture_changes == ''"
     for name in ("ci", "daily", "ci-a5-comment"):
         callers = workflow(name)["jobs"]
         suites = [job for job in callers.values() if job.get("uses") == "./.github/workflows/_st-framework.yml"]
         assert len({job["with"]["platform"] for job in suites}) == len(suites)
         assert all("capture" not in key for key in callers)
+
+
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
+def test_capture_changes_replace_the_full_onboard_sweep(platform):
+    workflow = yaml.load((ROOT / f".github/workflows/_st-npu-{platform}.yml").read_text(), Loader=yaml.BaseLoader)
+    capture = workflow["on"]["workflow_call"]["inputs"]["capture_changes"]
+    assert capture["type"] == "string" and capture["default"] == ""
+    steps = workflow["jobs"]["run"]["steps"]
+    setup = next(i for i, step in enumerate(steps) if step.get("uses") == "./.github/actions/setup-venv")
+    diagnostics = next(i for i, step in enumerate(steps) if step.get("id") == "diagnostics")
+    sweep = steps[setup + 1 : diagnostics]
+    focused = [step for step in sweep if "inputs.capture_changes == ''" not in step.get("if", "")]
+    assert len(focused) == 1
+    step = focused[0]
+    assert step["if"] == "inputs.capture_changes != ''"
+    assert step["env"]["CAPTURE_CHANGES"] == "${{ inputs.capture_changes }}"
+    assert f"-m tests.st.common.kernel_capture.run_ci --platform {platform}" in step["run"]
+    assert not step.get("continue-on-error")
+    report_step = next(step for step in sweep if "feature_coverage_report" in step.get("run", ""))
+    assert report_step["if"] == "always() && inputs.capture_changes == ''"
 
 
 def test_daily_onboard_timeouts():

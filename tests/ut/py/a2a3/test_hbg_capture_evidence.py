@@ -23,8 +23,8 @@ _ROOT = Path(__file__).resolve().parents[4]
 @pytest.mark.parametrize(
     "entrypoint",
     [
-        ["tests/st/a2a3/kernel_capture/test_hbg_capture.py"],
-        ["-m", "tests.st.a2a3.kernel_capture.test_hbg_capture"],
+        ["tests/st/common/kernel_capture/test_hbg_capture.py"],
+        ["-m", "tests.st.common.kernel_capture.test_hbg_capture"],
     ],
     ids=["script", "module"],
 )
@@ -49,7 +49,7 @@ def test_build_probe_entrypoint_without_pythonpath(tmp_path, entrypoint):
 @pytest.fixture
 def capture_module(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location(
-        "_hbg_capture_evidence", _ROOT / "tests/st/a2a3/kernel_capture/test_hbg_capture.py"
+        "_hbg_capture_evidence", _ROOT / "tests/st/common/kernel_capture/test_hbg_capture.py"
     )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

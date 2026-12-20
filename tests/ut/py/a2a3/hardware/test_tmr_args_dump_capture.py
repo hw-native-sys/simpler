@@ -25,7 +25,7 @@ pytestmark = [
 
 @pytest.fixture(scope="module")
 def tmr_args_dump_probe(tmp_path_factory):
-    path = _ROOT / "tests/st/a2a3/kernel_capture/test_hbg_capture.py"
+    path = _ROOT / "tests/st/common/kernel_capture/test_hbg_capture.py"
     spec = importlib.util.spec_from_file_location("tmr_args_dump_native_fixture", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

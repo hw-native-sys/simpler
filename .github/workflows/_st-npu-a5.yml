@@ -19,6 +19,10 @@ on:
         required: false
         default: false
         type: boolean
+      capture_changes:
+        description: Changed paths for a native capture-only PR.
+        type: string
+        default: ''
       manual_mode:
         description: exclude for Per-PR, include for the Daily full sweep.
         required: false
@@ -89,7 +93,17 @@ jobs:
           system-site-packages: "true"
           source-cann: "true"
 
+      - name: Run affected native capture tests (a5)
+        if: inputs.capture_changes != ''
+        env:
+          CAPTURE_CHANGES: ${{ inputs.capture_changes }}
+          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          .venv/bin/python -m tests.st.common.kernel_capture.run_ci --platform a5
+
       - name: Compile scene-test kernels (a5)
+        if: inputs.capture_changes == ''
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           .venv/bin/python -m simpler_setup.tools.scene_test_compile examples tests/st \
@@ -99,6 +113,7 @@ jobs:
             --manual "$MANUAL_MODE"
 
       - name: Compile standalone L3 vector add (a5)
+        if: inputs.capture_changes == ''
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
         run: |
@@ -107,16 +122,17 @@ jobs:
             "from examples.workers.l3.multi_chip_dispatch.main import build_chip_callable; build_chip_callable('a5')"
 
       - name: Prepare native capture probes (a5)
+        if: inputs.capture_changes == ''
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           probe_dir=$(mktemp -d "$RUNNER_TEMP/capture-probes.XXXXXXXX")
-          .venv/bin/python -m tests.st.a2a3.kernel_capture.prepare_probes --platform a5 --output "$probe_dir"
+          .venv/bin/python -m tests.st.common.kernel_capture.prepare_probes --platform a5 --output "$probe_dir"
           echo "SIMPLER_CAPTURE_PROBES=$probe_dir/inputs.json" >> "$GITHUB_ENV"
 
       - name: Compile Qwen standalone kernels (a5)
-        if: inputs.manual_mode != 'exclude'
+        if: inputs.capture_changes == '' && inputs.manual_mode != 'exclude'
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
         run: |
@@ -136,6 +152,7 @@ jobs:
           done
 
       - name: Run pytest scene tests (a5)
+        if: inputs.capture_changes == ''
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           MAX_TIME_S=${DEVICE_TIMEOUT_S:-$((SESSION_TIMEOUT_S + 600))}
@@ -145,14 +162,14 @@ jobs:
             --run "export PATH=\"\$PWD/.venv/bin:\$PATH\" LD_LIBRARY_PATH=\"\$PWD/.venv/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"; .venv/bin/python -m pytest examples tests/st --ignore-glob='tests/st/a5/*/deepseek_v41_full_model' --ignore=examples/a5/tensormap_and_ringbuffer/rdma_deferred_completion_demo --platform a5 --exclude-level 4 --device \$TASK_DEVICE -v --require-pto-isa --require-direct-mpi --pto-session-timeout $SESSION_TIMEOUT_S --manual '$MANUAL_MODE' --environment-receipts --verify-feature-coverage --coverage-partition all --junitxml outputs/default-ci/main.xml"
 
       - name: Run DFX smokes (a5)
-        if: inputs.include_dfx_smokes
+        if: inputs.capture_changes == '' && inputs.include_dfx_smokes
         uses: ./.github/actions/run-onboard-dfx-smokes
         with:
           platform: a5
           client-timeout-seconds: ${{ inputs.client_timeout_seconds || '' }}
 
       - name: Verify default environment coverage (a5)
-        if: always()
+        if: always() && inputs.capture_changes == ''
         run: |
           .venv/bin/python -m simpler_setup.tools.feature_coverage_report \
             --root outputs/default-ci --environment default --platform a5 --manual "$MANUAL_MODE"

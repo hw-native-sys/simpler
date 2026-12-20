@@ -24,7 +24,7 @@ from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
 from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.a2a3.kernel_capture.test_hbg_capture import _run_capture_probe
+from tests.st.common.kernel_capture.test_hbg_capture import _run_capture_probe
 
 
 def build_probe(build: Path, platform: str, runtime: str, leaf: str) -> tuple[list[str], dict]:

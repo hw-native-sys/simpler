@@ -76,6 +76,9 @@ on:
       examples_only:
         description: "Whether every code change is under examples/."
         value: ${{ jobs.detect.outputs.examples_only }}
+      capture_changes:
+        description: "Changed paths as JSON for native capture-only PRs, empty for normal CI."
+        value: ${{ jobs.detect.outputs.capture_changes }}
       tests_only:
         description: "Whether every code change is under tests/."
         value: ${{ jobs.detect.outputs.tests_only }}
@@ -98,6 +101,7 @@ jobs:
       ut_sdk_a2a3: ${{ steps.check.outputs.ut_sdk_a2a3 }}
       ut_sdk_a5: ${{ steps.check.outputs.ut_sdk_a5 }}
       examples_only: ${{ steps.check.outputs.examples_only }}
+      capture_changes: ${{ steps.check.outputs.capture_changes }}
       tests_only: ${{ steps.check.outputs.tests_only }}
     steps:
       - name: Checkout target ref
@@ -176,6 +180,7 @@ jobs:
             echo "ut_sdk_a2a3=true" >> "$GITHUB_OUTPUT"
             echo "ut_sdk_a5=true" >> "$GITHUB_OUTPUT"
             echo "examples_only=false" >> "$GITHUB_OUTPUT"
+            echo "capture_changes=" >> "$GITHUB_OUTPUT"
             echo "tests_only=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -203,7 +208,7 @@ jobs:
           # Architecture axis: skip a partition only when every changed file is
           # in the sibling partition or non-code.
           WSE_ONLY='^(src/wse/|examples/wse/|simpler_setup/tools/wse/|tests/(st|ut/cpp|ut/py)/wse/)'
-          A5_ONLY='^(src/a5/|examples/a5/|tests/(st|support|ut/cpp|ut/py)/a5/|tests/st/a2a3/kernel_capture/native/capture_recovery_a5\.cpp$)'
+          A5_ONLY='^(src/a5/|examples/a5/|tests/(st|support|ut/cpp|ut/py)/a5/)'
           A2A3_REMAINING=$(printf '%s\n' "$CODE" | grep -vE "$A5_ONLY|$WSE_ONLY" || true)
           if [ -n "$A2A3_REMAINING" ]; then
             echo "a2a3_changed=true" >> "$GITHUB_OUTPUT"
@@ -215,12 +220,10 @@ jobs:
           fi
 
           A2A3_ONLY='^(src/a2a3/|examples/a2a3/|tests/(st|ut/cpp|ut/py)/a2a3/)'
-          # Both onboard platforms run the native capture suite under tests/st/a2a3.
-          SHARED_CAPTURE='^tests/st/a2a3/kernel_capture/'
           # A5 capacity scenes share the notification adapter and owner with A2A3.
           SHARED_GATES='^tests/st/a2a3/tensormap_and_ringbuffer/dfx_joined_launch/(notify[.]py|notify_gate[.]cpp|process[.]py)$'
-          A5_REMAINING=$(echo "$CODE" | awk -v sibling="$A2A3_ONLY|$WSE_ONLY" -v capture="$SHARED_CAPTURE" -v gates="$SHARED_GATES" '
-            NF && ($0 !~ sibling || $0 ~ gates || ($0 ~ capture && $0 !~ /\/capture_recovery_a2a3\.cpp$/))
+          A5_REMAINING=$(echo "$CODE" | awk -v sibling="$A2A3_ONLY|$WSE_ONLY" -v gates="$SHARED_GATES" '
+            NF && ($0 !~ sibling || $0 ~ gates)
           ')
           if [ -n "$A5_REMAINING" ]; then
             echo "a5_changed=true" >> "$GITHUB_OUTPUT"
@@ -231,7 +234,16 @@ jobs:
             echo "All changes are confined to other architectures or non-code; skipping a5"
           fi
 
-          WSE_REMAINING=$(printf '%s\n' "$CODE" | grep -vE "$A2A3_ONLY|$A5_ONLY|$ONBOARD_PRECHECK" || true)
+          # Only native capture tests use this one-device route. Mixed changes
+          # retain the normal matrix and its full environment coverage checks.
+          ONBOARD_CAPTURE='^tests/st/(common|a2a3|a5)/kernel_capture/'
+          capture_changes=''
+          if [ -n "$CODE" ] && ! printf '%s\n' "$CODE" | grep -vE "$ONBOARD_CAPTURE" > /dev/null; then
+            capture_changes=$(printf '%s\n' "$CODE" | python3 -c 'import json, sys; print(json.dumps(sys.stdin.read().splitlines()))')
+          fi
+          echo "capture_changes=$capture_changes" >> "$GITHUB_OUTPUT"
+
+          WSE_REMAINING=$(printf '%s\n' "$CODE" | grep -vE "$A2A3_ONLY|$A5_ONLY|$ONBOARD_PRECHECK|$ONBOARD_CAPTURE" || true)
           if [ -n "$WSE_REMAINING" ]; then
             echo "wse_changed=true" >> "$GITHUB_OUTPUT"
             echo "Files affecting wse:"

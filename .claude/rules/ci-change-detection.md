@@ -11,7 +11,7 @@ symptom is silent — a job that should have skipped merely *passes*, so nobody
 notices until a flake in it reddens an unrelated PR.
 
 PR CI runs A5 UT when the A5 device or SDK output is true. A5 onboard scene
-tests and framework tests both use `a5_changed && st_affected`.
+tests use `a5_changed && st_affected`. Native capture-only PRs skip the framework job.
 The maintainer/admin command `/run a3-network1` requests Daily's A3 two-machine
 Network1 suite independently of the automatic change gates.
 
@@ -79,13 +79,19 @@ A job composes the axes it is actually subject to:
 
 | Job family | Gate |
 | ---------- | ---- |
-| `st-sim-{a2a3,a5}`, `st-onboard-*` | `<arch>_changed && st_affected` |
+| `st-onboard-*` | `<arch>_changed && st_affected` |
+| `st-sim-{a2a3,a5}`, `st-framework-*`, `st-model-onboard-*` | `<arch>_changed && st_affected && capture_changes == ''` |
 | `st-sim-wse` | `wse_changed && st_affected` |
 | `profiling-flags-smoke` | `(a2a3_changed \|\| a5_changed) && !examples_only && !tests_only` |
 | `ut` | `non_code_only != true && ut_affected` |
 | `ut-a2a3` | `ut_hardware_a2a3 \|\| ut_sdk_a2a3` |
 | `ut-a5` | `ut_hardware_a5 \|\| ut_sdk_a5` |
 | `packaging-matrix` | `non_code_only != true && !examples_only && !tests_only` |
+
+The detector passes `capture_changes` only for code confined to
+`tests/st/{common,a2a3,a5}/kernel_capture/`. These tests require hardware.
+Run affected automatic and manual cases on one device per affected platform.
+Keep normal gates and full coverage checks for mixed changes.
 
 WSE has a simulation scene job and no onboard job. `profiling-flags-smoke`
 exercises A2/A3 and A5; WSE dependency capture runs in `_st-sim-wse.yml`.

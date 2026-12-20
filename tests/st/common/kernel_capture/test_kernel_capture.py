@@ -27,7 +27,7 @@ import pytest
 
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.a2a3.kernel_capture.prepare_probes import probe_inputs
+from tests.st.common.kernel_capture.prepare_probes import probe_inputs
 
 _ROOT = Path(__file__).resolve().parents[4]
 _SOURCE = Path(__file__).with_name("native")
