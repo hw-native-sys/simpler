@@ -308,8 +308,8 @@ bool graph_submit_outer(
     tasks.reset_task_state(allocation.task_id);
 
     // Graph boundaries use the same compact argument pools as ordinary tasks. The
-    // outer payload carries the invocation data; graph_context only names the
-    // shared Graph until device initialization replaces it with GraphExecution.
+    // outer payload carries the invocation data, and the scheduler template
+    // supplies the recorded Graph for all invocations of its key.
     // The preflight bounds both spans, so these cursors stay inside their pools.
     payload.bind_regions(
         orch->tensor_pool + orch->tensor_pool_cursor, orch->scalar_pool + orch->scalar_pool_cursor,
@@ -326,6 +326,7 @@ bool graph_submit_outer(
     slot.task_kind = TaskKind::GRAPH;
 
     task.task_id = task_id;
+    task.graph_image_offset = 0;
     std::fill(std::begin(task.kernel_id), std::end(task.kernel_id), INVALID_KERNEL_ID);
     task.packed_buffer_base = allocation.packed_base;
     task.packed_buffer_end = allocation.packed_end;
@@ -1068,10 +1069,9 @@ bool OrchestratorState::graph_end() {
 
     ORCH_PHASE_START();
     std::optional<Graph> layout = graph_layout_image(*recording);
-    // The claim is what decides where this thread writes, so it precedes the fill
-    // and never moves the arena: a Graph the retained capacity cannot hold is
-    // built in a buffer of its own and copied at upload instead, which keeps the
-    // run correct while the next one's arena is sized for it.
+    // Keep recorder addresses stable while other threads fill the arena.
+    // A recording that does not fit owns its buffer until the scheduler
+    // template copies it. Only then can the arena grow for the next bind.
     GraphCacheRecord record;
     std::byte *image = nullptr;
     if (layout.has_value()) {

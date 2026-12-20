@@ -103,8 +103,11 @@ a dependent task can start, even when their Cores differ.
 
 The WSE planner adapts the Host scheduling policy from
 [A5 HBG #3262](https://github.com/hw-native-sys/simpler/pull/3262).
-The Host binds Graph instances and publishes each participating PE's rows
-in the order selected for its Core. During admission, the runtime resolves
+Each distinct Graph recording supplies one template in the scheduler image.
+Invocations share that template and bind their own Tensor and scalar arguments.
+The Host can reuse recorder storage as soon as the templates own their bytes.
+It publishes each participating PE's rows in the order selected for its Core.
+During admission, the runtime resolves
 each Block's arguments into Core SRAM. Each PE advances its own calendar
 cursor and checks the producer signals for its current row. Independent
 Blocks placed on disjoint PEs can overlap on the same Core.

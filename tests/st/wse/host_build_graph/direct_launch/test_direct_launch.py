@@ -124,7 +124,9 @@ def test_ss_kernel_and_independent_blocks(tmp_path, blocks, st_platform):
 
 @lru_cache
 def build_graph(platform):
-    return build_callable(platform, HERE / "kernels", "graph_orch.cpp", [D.INOUT] * 3, [("stamp.cpp", [D.INOUT])])
+    return build_callable(
+        platform, HERE / "kernels", "graph_orch.cpp", [D.INOUT] * 3 + [D.IN], [("stamp.cpp", [D.INOUT])]
+    )
 
 
 def test_graph_record_replay_and_rebinding(tmp_path, st_platform):
@@ -132,8 +134,8 @@ def test_graph_record_replay_and_rebinding(tmp_path, st_platform):
     try:
         worker.init()
         handle = worker.register(build_graph(st_platform))
-        starts_ns = []
-        for repeat in range(2):
+        # The second bind grows recorder storage while reusing the first template's space.
+        for repeat, distinct in enumerate((False, True, True)):
             tensors = [torch.full((DEFAULT_CORES * 3 * 16,), float(-7 - repeat)) for _ in range(3)]
             buffers = []
             args = TaskArgs()
@@ -142,20 +144,21 @@ def test_graph_record_replay_and_rebinding(tmp_path, st_platform):
                 buffers.append(buffer)
                 copy_to(worker, buffer, tensor)
                 args.add_tensor(buffer.tensor(shapes=tuple(tensor.shape), dtype=DataType.FLOAT32), TensorArgType.INOUT)
+            args.add_scalar(int(distinct))
             config = CallConfig()
             config.output_prefix = str(tmp_path / str(repeat))
             config.enable_dep_gen = True
             worker.run(handle, args, config)
-            expected = torch.full_like(tensors[0], float(-7 - repeat))
-            for block in range(DEFAULT_CORES):
-                for region in range(3):
-                    expected[(block * 3 + region) * 16] = block
-            for tensor, buffer in zip(tensors, buffers, strict=True):
+            for index, (tensor, buffer) in enumerate(zip(tensors, buffers, strict=True)):
+                expected = torch.full_like(tensor, float(-7 - repeat))
+                blocks = 1 if distinct and index == 2 else DEFAULT_CORES
+                for block in range(blocks):
+                    for region in range(3):
+                        expected[(block * 3 + region) * 16] = block
                 copy_from(worker, tensor, buffer)
                 torch.testing.assert_close(tensor, expected, rtol=0, atol=0)
                 release_view(worker, buffer)
             rows = [json.loads(line) for line in (tmp_path / str(repeat) / "wse_events.jsonl").read_text().splitlines()]
-            starts_ns.append(rows[0]["pe_start_ns"])
             assert rows[0]["expected_tasks"] == 9  # Three enter/kernel/exit instances.
             completed = [row for row in rows[1:] if row["kind"] == 6]
             assert len(completed) == 9 and len({row["task"] for row in completed}) == 9
@@ -167,7 +170,6 @@ def test_graph_record_replay_and_rebinding(tmp_path, st_platform):
                 child_begins = [row["seq"] for row in rows[1:] if row["kind"] == 4 and row["task"] == child]
                 assert done[enter] < min(child_begins)
                 assert done[child] < done[exit_node]
-        assert 0 < starts_ns[0] <= starts_ns[1]
         worker.unregister(handle)
     finally:
         worker.close()

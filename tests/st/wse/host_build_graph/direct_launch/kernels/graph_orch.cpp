@@ -10,10 +10,11 @@
  */
 #include "orchestration_api.h"
 namespace {
+template <bool SingleBlock>
 void layer(const GraphTaskArgs &args) {
     CoreTaskArgs task;
     task.add_inout(args.tensor(0).ref());
-    const uint32_t cores = rt_available_core_count();
+    const uint32_t cores = SingleBlock ? 1 : rt_available_core_count();
     task.launch_spec.set_block_num(cores);
     WseLaunchSpec launch;
     for (uint32_t core = 0; core < cores; ++core)
@@ -22,12 +23,18 @@ void layer(const GraphTaskArgs &args) {
 }
 }  // namespace
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return OrchestrationConfig{.expected_arg_count = 3};
+    return OrchestrationConfig{.expected_arg_count = 4};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     for (int i = 0; i < 3; ++i) {
         GraphTaskArgs graph;
         graph.add_inout(args.tensor(i).ref());
-        rt_submit_graph(&layer, graph, simpler::hbg::GraphSubmitOptions{0});
+        const bool distinct = i == 2 && args.scalar<int64_t>(0) != 0;
+        const auto result =
+            rt_submit_graph(distinct ? layer<true> : layer<false>, graph, simpler::hbg::GraphSubmitOptions{0});
+        if (result.has_error || result.recording != (i == 0 || distinct)) {
+            rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "%s", "unexpected Graph template selection");
+            return;
+        }
     }
 }
