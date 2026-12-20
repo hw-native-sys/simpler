@@ -218,13 +218,12 @@ class TestRuntimeEnv:
 _KERNEL_LIFECYCLE_SYMBOLS = (
     "simpler_kernel_mode_init",
     "simpler_kernel_mode_prepare_callable",
-    "simpler_kernel_mode_launch",
 )
 
 
 @pytest.fixture(scope="module")
 def kernel_symbol_runtime(tmp_path_factory):
-    """Build real DSOs with a selectable kernel capability and export surface."""
+    """Build real DSOs with a selectable export surface and lifecycle faults."""
     compiler = shutil.which("c++") or shutil.which("g++")
     assert compiler is not None, "kernel symbol tests require a C++ compiler"
     build_dir = tmp_path_factory.mktemp("kernel_symbol_runtime")
@@ -250,7 +249,6 @@ def kernel_symbol_runtime(tmp_path_factory):
 
     def build(  # noqa: PLR0913 -- independently selectable native lifecycle faults
         *,
-        supported=0,
         missing=(),
         init_result=0,
         finalize_failures=0,
@@ -270,7 +268,6 @@ def kernel_symbol_runtime(tmp_path_factory):
     ):
         nonlocal next_library_id
         key = (
-            supported,
             missing,
             init_result,
             finalize_failures,
@@ -408,14 +405,6 @@ def kernel_symbol_runtime(tmp_path_factory):
             "    context->scratch = std::make_shared<Scratch>();\n"
             f"    return {init_result};\n"
             "}\n"
-            + (
-                "int simpler_kernel_mode_supported(DeviceContextHandle ctx) {\n"
-                "    if (ctx == nullptr || static_cast<Context *>(ctx)->initialized != 0) std::abort();\n"
-                f"    return {supported};\n"
-                "}\n"
-                if "simpler_kernel_mode_supported" not in missing
-                else ""
-            )
             + (
                 f'extern "C" uint32_t simpler_a5_calendar_host_contract_version(void) {{\n'
                 f"    return {int(calendar_host_contract)}U;\n}}\n"
@@ -1174,11 +1163,8 @@ class TestChipWorkerKernelSymbols:
             "runtime-unloaded",
         ]
 
-    def test_unsupported_runtime_still_exports_lifecycle_symbols(self, kernel_symbol_runtime):
-        # A runtime that cannot run kernel mode reports so through supported()
-        # and still exports the whole family, the same way the comm group ships
-        # not-supported stubs rather than omitting symbols.
-        runtime = kernel_symbol_runtime(supported=0)
+    def test_complete_runtime_lifecycle_symbols(self, kernel_symbol_runtime):
+        runtime = kernel_symbol_runtime()
         worker = _ChipWorker()
         try:
             worker.init(str(runtime), os.devnull, os.devnull, "", device_id=0)
@@ -1189,20 +1175,10 @@ class TestChipWorkerKernelSymbols:
         assert not worker.initialized
         assert worker._run_slot_grant == 0
 
-    def test_supported_runtime_with_complete_lifecycle_symbols(self, kernel_symbol_runtime):
-        runtime = kernel_symbol_runtime(supported=1)
-        worker = _ChipWorker()
-        try:
-            worker.init(str(runtime), os.devnull, os.devnull, "", device_id=0)
-            assert worker.initialized
-        finally:
-            worker.finalize()
-
     @pytest.mark.parametrize(
         "missing",
         (
             *_KERNEL_LIFECYCLE_SYMBOLS,
-            "simpler_kernel_mode_supported",
             "simpler_execution_environment_releasable_ctx",
             "simpler_get_init_error_ctx",
             "simpler_finalize_run_with_delivery",
@@ -1211,8 +1187,8 @@ class TestChipWorkerKernelSymbols:
     def test_missing_required_runtime_symbol_allows_retry(self, kernel_symbol_runtime, missing):
         # Resolve the complete module contract before creating a context or
         # invoking either initialization path.
-        incomplete = kernel_symbol_runtime(supported=1, missing=(missing,))
-        complete = kernel_symbol_runtime(supported=0)
+        incomplete = kernel_symbol_runtime(missing=(missing,))
+        complete = kernel_symbol_runtime()
         observer = ctypes.CDLL(str(incomplete))
         before = observer.test_creates(), observer.test_program_inits(), observer.test_borrowed_inits()
         assert before == (0, 0, 0)
@@ -1230,8 +1206,8 @@ class TestChipWorkerKernelSymbols:
             worker.finalize()
 
     def test_program_init_failure_after_kernel_symbol_resolution_allows_retry(self, kernel_symbol_runtime):
-        failing = kernel_symbol_runtime(supported=1, init_result=-1000)
-        complete = kernel_symbol_runtime(supported=0)
+        failing = kernel_symbol_runtime(init_result=-1000)
+        complete = kernel_symbol_runtime()
         worker = _ChipWorker()
         try:
             with pytest.raises(RuntimeError, match="simpler_init failed with code -1000"):
@@ -2877,10 +2853,10 @@ class TestChipWorkerDeviceOwner:
     @pytest.mark.parametrize("second_borrowed", [False, True])
     @pytest.mark.parametrize("different_runtime", [False, True])
     def test_same_device_refused_before_context_creation(
-        self, kernel_symbol_runtime, first_borrowed, second_borrowed, different_runtime
+        self, kernel_symbol_runtime, tmp_path, first_borrowed, second_borrowed, different_runtime
     ):
         runtime = kernel_symbol_runtime(borrowed=True)
-        other_runtime = kernel_symbol_runtime(borrowed=True, supported=1) if different_runtime else runtime
+        other_runtime = shutil.copyfile(runtime, tmp_path / "other.so") if different_runtime else runtime
         observer = ctypes.CDLL(str(other_runtime))
         first, second, other_device = _ChipWorker(), _ChipWorker(), _ChipWorker()
         first_options = {"borrowed_context_generation": 77} if first_borrowed else {}

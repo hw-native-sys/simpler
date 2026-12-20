@@ -25,16 +25,14 @@ _NEWLY_REQUIRED_PIPELINE_SYMBOLS = {
     "get_retained_temp_addr_ctx",
     "supports_concurrent_native_prepare_ctx",
 }
-# Kernel-mode lifecycle surface: every host-runtime component exports all of
-# these; components without kernel-mode support export validating stubs that
-# report unsupported rather than omitting the symbols.
+# Every host runtime exports both Kernel lifecycle entries, including simulators.
 _KERNEL_MODE_SYMBOLS = {
     "simpler_kernel_mode_init",
-    "simpler_kernel_mode_launch",
     "simpler_kernel_mode_prepare_callable",
-    "simpler_kernel_mode_supported",
 }
-_REMOVED_AMBIENT_SELECTION_SYMBOLS = {
+_REMOVED_RUNTIME_SYMBOLS = {
+    "simpler_kernel_mode_launch",
+    "simpler_kernel_mode_supported",
     "select_arena_bank_ctx",
     "select_pipeline_slot_ctx",
     "set_native_run_identity_ctx",
@@ -45,7 +43,7 @@ _SIM_CASES = [
     pytest.param(arch, "sim", runtime, id=f"{arch}-sim-{runtime}")
     for arch in ("a2a3", "a5")
     for runtime in ("host_build_graph", "tensormap_and_ringbuffer")
-]
+] + [pytest.param("wse", "sim", "host_build_graph", id="wse-sim-host_build_graph")]
 _ONBOARD_CASES = [
     pytest.param(
         arch,
@@ -168,7 +166,7 @@ def test_host_runtime_exports_required_pipeline_symbols(arch: str, variant: str,
                 assert result.returncode == 0, result.stdout + result.stderr
     else:
         assert "simpler_a5_calendar_host_contract_version" not in symbols
-    assert symbols.isdisjoint(_REMOVED_AMBIENT_SELECTION_SYMBOLS), sorted(symbols & _REMOVED_AMBIENT_SELECTION_SYMBOLS)
+    assert symbols.isdisjoint(_REMOVED_RUNTIME_SYMBOLS), sorted(symbols & _REMOVED_RUNTIME_SYMBOLS)
 
 
 @pytest.mark.parametrize(("language", "standard", "compiler_name"), [("c", "c11", "cc"), ("c++", "c++17", "c++")])

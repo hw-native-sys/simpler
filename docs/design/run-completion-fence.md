@@ -321,9 +321,8 @@ attempt marks Partial before entering RTS, so enqueue failure cannot acquire
 a no-submission receipt.
 The two kernel boundaries consume an ordinary publication fork; unproven partial
 work requires bounded private-stream discharge or quarantine. Bulk HBG arena
-publication and DFX writes retain their own synchronization. The compatibility
-`simpler_kernel_mode_launch` stub and capability bit remain closed; public Worker
-eager uses the shared native lane. Native completion events and their caller
+publication and DFX writes retain their own synchronization. Worker eager
+uses the shared native lane. Native completion events and their caller
 references remain distinct from a captured-graph lifetime contract. A successful caller-owned submission returns its slot immediately.
 The caller finalizes the original run after ending model and in-flight uses.
 
@@ -484,8 +483,7 @@ first and discard stale IDs. The registration and unregistration entry points
 serialize internally on the context, so an auto-ID scan and its claim cannot
 race an explicit-ID claim of the same slot; finalize takes the same lock, so
 teardown cannot clear the registry under a registration. Runs, initialization
-and destroy still rely on the caller contract. The old C symbol's signature and
-kernel-mode capability bit remain unchanged. Adapters must explicitly select
+and destroy still rely on the caller contract. Adapters must explicitly select
 v2; an integration-branch binary expecting a different signature under the old
 symbol cannot be loaded as if it were compatible.
 

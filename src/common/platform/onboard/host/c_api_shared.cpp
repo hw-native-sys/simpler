@@ -3835,12 +3835,8 @@ int device_memory_info_ctx(DeviceContextHandle ctx, DeviceMemoryInfo *info) {
  * Kernel-mode lifecycle
  *
  * Init and prepare create context-owned resources on a borrowed device.
- * Launch remains a rejecting stub, so supported() reports 0. Structural
- * argument validation is shared with the simulated components through
- * kernel_entry_validation.h.
+ * Each prepared run takes its caller stream at submission.
  * =========================================================================== */
-
-int simpler_kernel_mode_supported(DeviceContextHandle) { return 0; }
 
 int simpler_kernel_mode_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
@@ -3926,13 +3922,6 @@ int simpler_kernel_mode_prepare_callable(
     auto *runner = static_cast<DeviceRunnerBase *>(ctx);
     std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
     return prepare_kernel_callable_locked(runner, callable_id, callable, "simpler_kernel_mode_prepare_callable");
-}
-
-int simpler_kernel_mode_launch(DeviceContextHandle ctx, int32_t callable_id, const void *args, void *caller_stream) {
-    const int rc = validate_kernel_launch_args(ctx, callable_id, args, caller_stream);
-    if (rc != 0) return rc;
-    LOG_ERROR("simpler_kernel_mode_launch: no live kernel context on this device context");
-    return PTO_RUNTIME_ERR_INVALID_STATE;
 }
 
 }  // extern "C"

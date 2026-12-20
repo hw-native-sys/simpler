@@ -19,8 +19,6 @@ int dummy_ctx_storage = 0;
 void *const kCtx = &dummy_ctx_storage;
 const uint8_t kBinary[4] = {1, 2, 3, 4};
 const RuntimeEnv kEnv{};
-int dummy_stream_storage = 0;
-void *const kStream = &dummy_stream_storage;
 alignas(ChipCallable) const unsigned char kCallableImage[sizeof(ChipCallable)] = {};
 
 TEST(KernelEntryValidation, RunRejectsTransfersBeforeReadingAnyTensorBytes) {
@@ -189,18 +187,6 @@ TEST(KernelEntryValidation, CallableImageRejectsOutOfRangeChildMetadata) {
     auto *callable = reinterpret_cast<ChipCallable *>(image.data());
     callable->child_offsets_[0] = static_cast<uint32_t>(image.size());
     EXPECT_EQ(validate_kernel_callable_image(image.data(), image.size()), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-}
-
-TEST(KernelEntryValidation, LaunchChecksPointersAndIdRange) {
-    EXPECT_EQ(validate_kernel_launch_args(kCtx, 0, kCallableImage, kStream), 0);
-    EXPECT_EQ(validate_kernel_launch_args(nullptr, 0, kCallableImage, kStream), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-    EXPECT_EQ(validate_kernel_launch_args(kCtx, 0, nullptr, kStream), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-    EXPECT_EQ(validate_kernel_launch_args(kCtx, 0, kCallableImage, nullptr), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-    EXPECT_EQ(validate_kernel_launch_args(kCtx, -1, kCallableImage, kStream), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-    EXPECT_EQ(
-        validate_kernel_launch_args(kCtx, MAX_REGISTERED_CALLABLE_IDS, kCallableImage, kStream),
-        PTO_RUNTIME_ERR_INVALID_ARGUMENT
-    );
 }
 
 TEST(KernelEntryValidation, CallableImageValidatesCcuPackageBeforeHashing) {

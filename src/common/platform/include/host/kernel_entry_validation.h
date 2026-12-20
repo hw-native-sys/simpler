@@ -155,10 +155,3 @@ inline int validate_kernel_run_args(const void *args) {
     }
     return 0;
 }
-
-inline int
-validate_kernel_launch_args(const void *ctx, int32_t callable_id, const void *args, const void *caller_stream) {
-    if (ctx == nullptr || args == nullptr || caller_stream == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    if (callable_id < 0 || callable_id >= MAX_REGISTERED_CALLABLE_IDS) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    return 0;
-}

@@ -1499,15 +1499,9 @@ int device_memory_info_ctx(DeviceContextHandle ctx, DeviceMemoryInfo *info) {
 /* ===========================================================================
  * Kernel-mode lifecycle
  *
- * Simulation never supports kernel mode: it has no real streams for a caller
- * to lend. supported() is 0 and init refuses after the shared structural
- * validation, so no context here ever latches kernel mode and
- * prepare/launch reject with INVALID_STATE. Argument validation is shared
- * with every other component through kernel_entry_validation.h, so an
- * argument this stub accepts is one the onboard path accepts too.
+ * Simulators have no caller streams. After argument validation, init
+ * reports UNSUPPORTED and callable preparation reports INVALID_STATE.
  * =========================================================================== */
-
-int simpler_kernel_mode_supported(DeviceContextHandle) { return 0; }
 
 int simpler_kernel_mode_init(
     DeviceContextHandle ctx, int device_id, const uint8_t *aicpu_binary, size_t aicpu_size,
@@ -1541,13 +1535,6 @@ int simpler_kernel_mode_prepare_callable(
     const int rc = validate_kernel_prepare_callable_args(ctx, callable_id, callable, callable_size);
     if (rc != 0) return rc;
     LOG_ERROR("simpler_kernel_mode_prepare_callable: no live kernel context on this device context");
-    return PTO_RUNTIME_ERR_INVALID_STATE;
-}
-
-int simpler_kernel_mode_launch(DeviceContextHandle ctx, int32_t callable_id, const void *args, void *caller_stream) {
-    const int rc = validate_kernel_launch_args(ctx, callable_id, args, caller_stream);
-    if (rc != 0) return rc;
-    LOG_ERROR("simpler_kernel_mode_launch: no live kernel context on this device context");
     return PTO_RUNTIME_ERR_INVALID_STATE;
 }
 
