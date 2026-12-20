@@ -469,3 +469,129 @@ TEST(Ring, SharedDescriptorMapsExactSlabAndClosesOwnedFds) {
     EXPECT_EQ(static_cast<char *>(mapping)[HEAP_ALIGN], 42);
     munmap(mapping, kSmallHeap);
 }
+
+TEST(Ring, EmptyRingRebasesForLargeAndFullCapacityAlloc) {
+    Ring a;
+    constexpr uint64_t kHeap = 4ULL * HEAP_ALIGN;
+    a.init(kHeap, /*timeout_ms=*/100);
+
+    // Advance top and tail to the middle of the ring, leaving the heap empty.
+    auto r0 = a.alloc(2 * HEAP_ALIGN);
+    a.release(r0.slot);
+    EXPECT_EQ(a.heap_top(0), 2 * HEAP_ALIGN);
+    EXPECT_EQ(a.heap_tail(0), 2 * HEAP_ALIGN);
+
+    // A 3-slab alloc cannot fit at_end (2 slabs) nor wrap under strict tail > aligned,
+    // so it must rebase the empty ring back to offset 0.
+    auto r1 = a.alloc(3 * HEAP_ALIGN);
+    ASSERT_NE(r1.slot, INVALID_SLOT);
+    EXPECT_EQ(r1.heap_ptr, a.heap_base(0));
+    EXPECT_EQ(a.heap_tail(0), 0u);
+    EXPECT_EQ(a.heap_top(0), 3 * HEAP_ALIGN);
+    a.release(r1.slot);
+
+    // Full-capacity allocation (== heap_size) must also succeed repeatedly once empty.
+    for (int i = 0; i < 3; ++i) {
+        auto full = a.alloc(kHeap);
+        ASSERT_NE(full.slot, INVALID_SLOT);
+        EXPECT_EQ(full.heap_ptr, a.heap_base(0));
+        EXPECT_EQ(a.heap_tail(0), 0u);
+        EXPECT_EQ(a.heap_top(0), kHeap);
+        // While full-capacity slab is live, another alloc must block and time out.
+        EXPECT_THROW(a.alloc(HEAP_ALIGN), std::runtime_error);
+        a.release(full.slot);
+    }
+}
+
+TEST(Ring, ZeroByteSlotBeforeEmptyRebaseDoesNotCorruptLiveSlab) {
+    Ring a;
+    constexpr uint64_t kHeap = 4ULL * HEAP_ALIGN;
+    a.init(kHeap, /*timeout_ms=*/50);
+
+    // s0 advances top to 2 KiB; s1 is a live zero-byte slot stamped with heap_end = 2 KiB.
+    auto s0 = a.alloc(2 * HEAP_ALIGN);
+    auto s1 = a.alloc(0);
+    EXPECT_EQ(s1.heap_ptr, nullptr);
+    a.release(s0.slot);
+    EXPECT_EQ(a.heap_top(0), 2 * HEAP_ALIGN);
+    EXPECT_EQ(a.heap_tail(0), 2 * HEAP_ALIGN);
+
+    // s2 rebases the empty heap to [0, 3 KiB) while s1 is still live.
+    auto s2 = a.alloc(3 * HEAP_ALIGN);
+    ASSERT_NE(s2.slot, INVALID_SLOT);
+    EXPECT_EQ(s2.heap_ptr, a.heap_base(0));
+    EXPECT_EQ(a.heap_tail(0), 0u);
+    EXPECT_EQ(a.heap_top(0), 3 * HEAP_ALIGN);
+
+    // Releasing s1 must NOT pull tail back to its stale pre-rebase offset (2 KiB).
+    a.release(s1.slot);
+    EXPECT_EQ(a.heap_tail(0), 0u);
+    EXPECT_EQ(a.heap_top(0), 3 * HEAP_ALIGN);
+
+    // Next 1 KiB slab must land at [3 KiB, 4 KiB) without wrapping over s2 at [0, 3 KiB).
+    auto s3 = a.alloc(HEAP_ALIGN);
+    ASSERT_NE(s3.slot, INVALID_SLOT);
+    EXPECT_EQ(s3.heap_ptr, static_cast<char *>(a.heap_base(0)) + 3 * HEAP_ALIGN);
+    // Heap is now genuinely full (4 KiB live).
+    EXPECT_THROW(a.alloc(HEAP_ALIGN), std::runtime_error);
+
+    a.release(s2.slot);
+    EXPECT_EQ(a.heap_tail(0), 3 * HEAP_ALIGN);
+    a.release(s3.slot);
+    EXPECT_EQ(a.heap_tail(0), 4 * HEAP_ALIGN);
+
+    // Also verify out-of-order release (rebased slab released before older zero-byte slot).
+    auto z0 = a.alloc(0);
+    auto b1 = a.alloc(2 * HEAP_ALIGN);
+    ASSERT_EQ(b1.heap_ptr, a.heap_base(0));
+    a.release(b1.slot);
+    // Slot-only tasks do not pin heap space, so b1 reclaims immediately while z0 stays live.
+    EXPECT_EQ(a.heap_tail(0), 2 * HEAP_ALIGN);
+    EXPECT_EQ(a.heap_top(0), 2 * HEAP_ALIGN);
+    EXPECT_EQ(a.active_count(), 1);
+    a.release(z0.slot);
+    EXPECT_EQ(a.heap_tail(0), 2 * HEAP_ALIGN);
+    EXPECT_EQ(a.heap_top(0), 2 * HEAP_ALIGN);
+    EXPECT_EQ(a.active_count(), 0);
+}
+
+TEST(Ring, AllocBytesNearUint64MaxOverflowGuardThrows) {
+    Ring a;
+    a.init(kSmallHeap, /*timeout_ms=*/50);
+
+    EXPECT_THROW(a.alloc(UINT64_MAX), std::runtime_error);
+    EXPECT_THROW(a.alloc(UINT64_MAX - 1), std::runtime_error);
+    EXPECT_THROW(a.alloc(UINT64_MAX - (HEAP_ALIGN - 1) + 1), std::runtime_error);
+    EXPECT_THROW(a.alloc(UINT64_MAX - (HEAP_ALIGN - 1)), std::runtime_error);
+    EXPECT_EQ(a.active_count(), 0);
+}
+
+TEST(Ring, ConcurrentAllocAndShutdownNeverMissesWakeup) {
+    for (int iter = 0; iter < 200; ++iter) {
+        Ring a;
+        a.init(2 * HEAP_ALIGN, /*timeout_ms=*/5000);
+        auto r0 = a.alloc(HEAP_ALIGN);
+        auto r1 = a.alloc(HEAP_ALIGN);
+        ASSERT_NE(r0.slot, INVALID_SLOT);
+        ASSERT_NE(r1.slot, INVALID_SLOT);
+
+        const auto iter_start = std::chrono::steady_clock::now();
+        std::atomic<bool> ready{false};
+        std::thread waiter([&] {
+            ready.store(true, std::memory_order_release);
+            AllocResult res{};
+            EXPECT_NO_THROW(res = a.alloc(HEAP_ALIGN));
+            EXPECT_EQ(res.slot, INVALID_SLOT);
+            EXPECT_EQ(res.heap_ptr, nullptr);
+        });
+        while (!ready.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        a.shutdown();
+        waiter.join();
+        const auto iter_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - iter_start)
+                .count();
+        EXPECT_LT(iter_ms, 4000);
+    }
+}
