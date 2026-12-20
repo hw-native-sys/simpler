@@ -2137,7 +2137,7 @@ def _chip_descriptor_context(worker: Worker) -> tuple[str, str]:
     platform = str(worker._config.get("platform", ""))
     runtime = str(worker._config.get("runtime", ""))
     contexts: list[tuple[str, str]] = []
-    if (platform or runtime) and getattr(worker, "_l4_mpi_deployment", None) is None:
+    if (platform or runtime) and not worker._uses_mpi_inner_chip_registry():
         contexts.append((platform, runtime))
     for child in getattr(worker, "_next_level_workers", []):
         child_context = _chip_descriptor_context(child)
@@ -8033,6 +8033,10 @@ class Worker:
                 self._retire_mpi_direct_session_locked()
             raise
 
+    def _uses_mpi_inner_chip_registry(self) -> bool:
+        # Both a declared deployment and an attached supervisor own the same L3 registries.
+        return self.level == 4 and self._mpi_direct_session is not None
+
     def _mpi_chip_targets(self) -> tuple[MpiDirectExecutorSpec, ...]:
         session = getattr(self, "_mpi_direct_session", None)
         if session is None:
@@ -8088,25 +8092,20 @@ class Worker:
     def _publish_initial_mpi_direct_callables(self) -> None:  # noqa: PLR0912 -- registration transaction spans three callable namespaces
         if not self._mpi_direct_worker_specs:
             return
-        if self.level == 3:
-            for state in self._identity_registry.values():
-                if state.target_namespace == "LOCAL_CHIP":
-                    # Each later unregister releases one registration on the L2.
-                    for _ in range(state.ref_count):
-                        self._post_init_register_mixed_chip(state.target, state.digest, register_local=False)
-            return
         assert self._worker is not None
         direct_worker_ids = {spec.worker_id for spec in self._mpi_direct_worker_specs}
-        chip_targets = self._mpi_chip_targets()
         with self._registry_lock:
             states = tuple(self._identity_registry.values())
-        inner_entries = {}
-        if any(state.target_namespace == "LOCAL_CHIP" for state in states):
-            inner_entries = {
-                spec.worker_id: {entry["hashid"]: entry for entry in self._inner_registry_entries_for_spec(spec)}
-                for spec in chip_targets
-            }
         for state in states:
+            if state.target_namespace == "LOCAL_CHIP":
+                # L4 shares one inner registration across its handles. L3 releases
+                # one registration on each direct L2 for every handle it drops.
+                copies = 1 if self._uses_mpi_inner_chip_registry() else state.ref_count
+                for _ in range(copies):
+                    self._publish_mpi_chip(state.target, state.digest, register_local=False)
+                continue
+            if self.level == 3:
+                continue
             if state.target_namespace == "REMOTE_TASK_DISPATCHER":
                 targets = tuple(worker_id for worker_id in state.eligible_worker_ids if worker_id in direct_worker_ids)
                 if not targets:
@@ -8122,16 +8121,6 @@ class Worker:
                 for _ in range(state.ref_count):
                     self._register_nested_mpi_python(state.digest, state.python_payload)
                 continue
-            elif state.target_namespace == "LOCAL_CHIP":
-                targets = tuple(spec.worker_id for spec in chip_targets)
-                target_registry = "INNER_L3_WORKER"
-                callable_kind = "CHIP_CALLABLE"
-                payloads = {}
-                for spec in chip_targets:
-                    entry = inner_entries[spec.worker_id].get(state.digest.hex())
-                    if entry is None:
-                        raise RuntimeError(f"direct MPI inner chip hashid {state.hashid} was not serialised")
-                    payloads[spec.worker_id] = bytes.fromhex(str(entry["payload_hex"]))
             else:
                 continue
             prepared: list[int] = []
@@ -8982,9 +8971,12 @@ class Worker:
             owner_id=self._owner_id,
         )
 
+    def _require_known_registration_locked(self, digest: bytes) -> None:
+        if digest in self._uncertain_hashids:
+            raise RuntimeError(f"REGISTER_CLEANUP_UNCERTAIN: {_format_digest(digest)}")
+
     def _install_registration_locked(self, reg: _CallableRegistration) -> tuple[CallableHandle, bool]:
-        if reg.digest in self._uncertain_hashids:
-            raise RuntimeError(f"REGISTER_CLEANUP_UNCERTAIN: {reg.hashid}")
+        self._require_known_registration_locked(reg.digest)
         state = self._identity_registry.get(reg.digest)
         if state is not None:
             if state.slot_id in self._pending_unregister_cids:
@@ -9043,8 +9035,7 @@ class Worker:
         digest = self._live_handles.get(handle._handle_id)
         if digest is None or digest != handle.digest:
             raise KeyError(f"CallableHandle {handle.hashid} is not live on this Worker")
-        if digest in self._uncertain_hashids:
-            raise RuntimeError(f"REGISTER_CLEANUP_UNCERTAIN: {handle.hashid}")
+        self._require_known_registration_locked(digest)
         state = self._identity_registry.get(digest)
         if state is None:
             raise KeyError(f"CallableHandle {handle.hashid} is not registered")
@@ -9522,6 +9513,7 @@ class Worker:
                 raise RuntimeError("Worker.register(RemoteCallable): add at least one remote worker first")
             remote_worker_ids = self._remote_like_worker_ids()
             for worker_id in reg.eligible_worker_ids:
+                self._require_mpi_target_available(worker_id)
                 if worker_id not in remote_worker_ids:
                     raise ValueError(
                         "Worker.register(RemoteCallable): workers must name remote worker ids returned by "
@@ -9578,9 +9570,9 @@ class Worker:
             return self._post_start_register_l2(reg, reg.target)
 
     def _chip_registry_guard(self, digest: bytes):
-        if self._l4_mpi_deployment is None and (self.level != 3 or not self._remote_like_worker_ids()):
-            return contextlib.nullcontext()
-        return self._callable_transaction_lock(digest)
+        if self._uses_mpi_inner_chip_registry() or (self.level == 3 and self._remote_like_worker_ids()):
+            return self._callable_transaction_lock(digest)
+        return contextlib.nullcontext()
 
     def _python_registry_guard(self, digest: bytes):
         if not self._nested_mpi_subworker_parents():
@@ -9941,6 +9933,7 @@ class Worker:
             )
         existing_slot: int | None = None
         with self._registry_lock:
+            self._require_known_registration_locked(reg.digest)
             state = self._identity_registry.get(reg.digest)
             if state is not None:
                 if state.slot_id in self._pending_unregister_cids:
@@ -10071,28 +10064,18 @@ class Worker:
         return handle
 
     def _post_init_register(self, target: ChipCallable, digest: bytes, *, is_new: bool) -> None:
-        """Broadcast a new ChipCallable to every NEXT_LEVEL child via C++.
-
-        Delegates the entire shm-staging + per-child mailbox handshake to
-        ``_Worker.broadcast_register_all``, which holds per-WorkerThread
-        ``mailbox_mu_`` so the broadcast serializes against any in-flight
-        dispatch on each child mailbox. No Python lock required.
-        """
-        # Until init() has started the hierarchy the chip mailboxes have no
-        # reader, so a CTRL_REGISTER broadcast would deadlock; a registration in
-        # that window is instead carried by the startup snapshot and
-        # COW-inherited by the children forked in init().
+        """Publish a chip registration to the same child registries used at startup."""
         if not getattr(self, "_hierarchical_started", False):
             return
         assert self._worker is not None
-        if self._l4_mpi_deployment is not None:
+        if self._uses_mpi_inner_chip_registry():
             # Each L3 owns one registration per digest. Its lifetime follows
             # the first and last application handles.
             if is_new:
-                self._post_init_register_mixed_chip(target, digest, register_local=False, registry="INNER_L3_WORKER")
+                self._publish_mpi_chip(target, digest, register_local=False)
             return
         if self.level == 3 and self._remote_like_worker_ids():
-            self._post_init_register_mixed_chip(
+            self._publish_mpi_chip(
                 target, digest, register_local=self._mpi_direct_session is None or bool(self._chip_shms)
             )
             return
@@ -10112,28 +10095,28 @@ class Worker:
                     self._uncertain_hashids.add(digest)
             raise RuntimeError(self._format_register_partial_failure(digest, errors, cleanup_errors))
 
-    def _post_init_register_mixed_chip(
+    def _publish_mpi_chip(
         self,
         target: ChipCallable,
         digest: bytes,
         *,
-        register_local: bool = True,
-        registry: str = "REMOTE_CHIP_WORKER",
+        register_local: bool,
     ) -> None:
         """Publish a chip identity across mailbox and remote endpoints as one transaction."""
         assert self._worker is not None
-        reg = _build_callable_registration(self, target)
+        inner = self._uses_mpi_inner_chip_registry()
+        registry = "INNER_L3_WORKER" if inner else "REMOTE_CHIP_WORKER"
         prepared: list[int] = []
-        committed: list[int] = []
+        release: set[int] = set()
         local_results: list[Any] = []
         publication_uncertain = False
         try:
             for spec in self._mpi_chip_targets():
                 worker_id = spec.worker_id
+                self._require_mpi_target_available(worker_id)
                 entry = self._inner_registry_entries_for_spec(spec, digest=digest)[0]
                 payload = bytes.fromhex(entry["payload_hex"])
-                # PREPARE can take effect before its reply reaches us. ABORT
-                # is idempotent and also covers that attempted target.
+                # PREPARE can take effect before its reply reaches us.
                 prepared.append(worker_id)
                 result = self._worker.remote_prepare_register(worker_id, registry, "CHIP_CALLABLE", payload, digest)
                 if not result.ok:
@@ -10151,21 +10134,28 @@ class Worker:
                     raise RuntimeError(errors[0])
             publication_uncertain = False
             for worker_id in prepared:
-                publication_uncertain = True
+                # A lost COMMIT reply can leave an L3 install visible. A direct L2,
+                # however, may own earlier references that rollback must preserve.
+                if inner:
+                    release.add(worker_id)
+                publication_uncertain = not inner
                 result = self._worker.remote_commit_register(worker_id, registry, "CHIP_CALLABLE", digest)
                 if not result.ok:
                     raise RuntimeError(result.error_message)
-                committed.append(worker_id)
+                if not inner:
+                    release.add(worker_id)
                 publication_uncertain = False
         except BaseException:
             cleanup_confirmed = False
             try:
-                cleanup = self._remote_abort_prepared(
-                    [worker_id for worker_id in prepared if worker_id not in committed],
-                    reg,
-                    registry=registry,
-                )
-                cleanup.extend(self._remote_unregister_committed(committed, reg, registry=registry))
+                if inner:
+                    cleanup = self._release_inner_mpi_chips(prepared, digest, commit_attempted=release)
+                else:
+                    reg = _build_callable_registration(self, target)
+                    cleanup = self._remote_abort_prepared(
+                        [worker_id for worker_id in prepared if worker_id not in release], reg, registry=registry
+                    )
+                    cleanup.extend(self._remote_unregister_committed(sorted(release), reg, registry=registry))
                 cleanup.extend(self._cleanup_control_successes(local_results, _CTRL_UNREGISTER, digest))
                 cleanup_confirmed = not cleanup
                 if cleanup:
@@ -10293,7 +10283,15 @@ class Worker:
             else:
                 self._unregister_handle(handle_or_slot)
 
-    def _unregister_handle(self, handle_or_slot) -> None:
+    def _unregister_inner_chip(self, digest: bytes, handle: CallableHandle | None) -> None:
+        """Acknowledge the parent only after all L2s confirm removal."""
+        with self._operation_lease("unregister"), self._chip_registry_guard(digest):
+            if handle is not None:
+                self._unregister_handle(handle, inner_chip=True)
+            with self._registry_lock:
+                self._require_known_registration_locked(digest)
+
+    def _unregister_handle(self, handle_or_slot, *, inner_chip: bool = False) -> None:
         """Pop a READY worker's handle and propagate cleanup to its target.
 
         Caller holds an operation lease that pins the worker in READY for the
@@ -10333,7 +10331,7 @@ class Worker:
 
         try:
             if isinstance(target, ChipCallable):
-                self._broadcast_unregister(digest, last_handle=remove_target)
+                self._broadcast_unregister(digest, last_handle=remove_target, inner_chip=inner_chip)
             else:
                 errors = self._broadcast_py_control(
                     self._python_worker_types(),
@@ -10498,19 +10496,53 @@ class Worker:
         except Exception as exc:  # noqa: BLE001
             return [str(exc)]
 
-    def _broadcast_unregister(self, digest: bytes, *, last_handle: bool) -> None:
+    def _release_inner_mpi_chips(
+        self, worker_ids: Iterable[int], digest: bytes, *, commit_attempted: set[int] | None = None
+    ) -> list[str]:
+        assert self._worker is not None
+        errors = []
+        interrupted = None
+        for worker_id in worker_ids:
+            try:
+                operation = (
+                    self._worker.remote_abort_register
+                    if commit_attempted is not None and worker_id not in commit_attempted
+                    else self._worker.remote_unregister
+                )
+                result = operation(worker_id, "INNER_L3_WORKER", "CHIP_CALLABLE", digest)
+                if result.ok:
+                    continue
+                errors.append(f"worker {worker_id}: {result.error_message}")
+            except BaseException as exc:  # noqa: BLE001 -- finish cleanup before propagating an interrupt
+                if isinstance(exc, Exception):
+                    errors.append(self._format_remote_control_exception(worker_id, exc))
+                else:
+                    interrupted = exc
+            # A dispatcher can resolve any digest inside the L3. Keep the endpoint
+            # alive for cleanup, but exclude it from subsequent tasks.
+            with self._registry_lock:
+                self._uncertain_hashids.add(digest)
+            with self._hierarchical_start_cv:
+                session = self._mpi_direct_session
+                assert session is not None
+                session.unavailable_workers |= frozenset((worker_id,))
+                session.session_epoch += 1
+                self._invalidate_endpoint_registry()
+        if interrupted is not None:
+            raise interrupted
+        return errors
+
+    def _broadcast_unregister(self, digest: bytes, *, last_handle: bool, inner_chip: bool = False) -> None:
         """Release a chip registration through each child's registry protocol.
 
-        Best-effort: any per-child errors are returned by C++ as a list of
-        strings; we warn to stderr and let the caller still pop the registry.
+        Public unregister reports child failures as warnings. Inner L3 controls
+        must also propagate any unconfirmed cleanup to their parent.
         """
         assert self._worker is not None
-        if self._l4_mpi_deployment is not None:
+        if self._uses_mpi_inner_chip_registry():
             if not last_handle:
                 return
-            errors = []
-            remote_chip_ids = [spec.worker_id for spec in self._mpi_chip_targets()]
-            registry = "INNER_L3_WORKER"
+            errors = self._release_inner_mpi_chips((spec.worker_id for spec in self._mpi_chip_targets()), digest)
         else:
             errors = (
                 []
@@ -10518,16 +10550,14 @@ class Worker:
                 else self._worker.broadcast_unregister_all(digest)
             )
             remote_chip_ids = self._remote_like_worker_ids() if self.level == 3 else ()
-            registry = "REMOTE_CHIP_WORKER"
-        if remote_chip_ids:
             for worker_id in sorted(remote_chip_ids):
                 try:
-                    result = self._worker.remote_unregister(worker_id, registry, "CHIP_CALLABLE", digest)
+                    result = self._worker.remote_unregister(worker_id, "REMOTE_CHIP_WORKER", "CHIP_CALLABLE", digest)
                     if not result.ok:
                         errors.append(result.error_message)
                 except Exception as exc:  # noqa: BLE001
                     errors.append(self._format_remote_control_exception(worker_id, exc))
-            if errors:
+            if errors and (inner_chip or remote_chip_ids):
                 with self._registry_lock:
                     self._uncertain_hashids.add(digest)
         if errors:
@@ -17459,7 +17489,13 @@ class Worker:
                 )
         return self._host_group_mappings
 
+    def _require_mpi_target_available(self, worker_id: int) -> None:
+        session = self._mpi_direct_session
+        if session is not None and worker_id in session.unavailable_workers:
+            raise RuntimeError(f"Direct MPI worker {worker_id} is unavailable for this session")
+
     def _acquire_child_resources(self, args, worker_id, *, device_target=True, mpi_chip=False):
+        self._require_mpi_target_available(worker_id)
         if mpi_chip and self.level == 3:
             self._retain_mpi_chip_domains(worker_id)
         if args is None:

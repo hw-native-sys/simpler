@@ -1210,8 +1210,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     dispatch_registry: dict[bytes, Callable[..., Any]] = dict(manifest_dispatch_registry or {})
     prepared_dispatcher: dict[bytes, Callable[..., Any]] = {}
     prepared_inner: dict[tuple[CallableKind, bytes], Any] = {}
-    inner_handles: dict[tuple[CallableKind, bytes], CallableHandle] = dict(manifest_inner_handles or {})
-    repeated_handles = {key: [handle] for key, handle in inner_handles.items()} if inner_worker.level == 2 else {}
+    inner_handles = {key: [handle] for key, handle in (manifest_inner_handles or {}).items()}
     next_buffer_id = 1
     next_export_id = 1
     next_import_id = 1
@@ -1220,6 +1219,30 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     # (the inner Worker mints its own for the ones it owns).
     session_owner_instance_id = mint_owner_instance_id()
     global_comm_inits: dict[str, Any] = {}
+
+    def unregister_inner(kind: CallableKind, digest: bytes) -> None:
+        key = (kind, digest)
+        handles = inner_handles.get(key, [])
+        # If COMMIT never ran, rollback must preserve any older registration.
+        prepared = prepared_inner.pop(key, None) is not None
+        handle = handles[-1] if handles and not prepared else None
+        if inner_worker.level == 3 and kind == CallableKind.CHIP_CALLABLE:
+            try:
+                inner_worker._unregister_inner_chip(digest, handle)  # noqa: SLF001
+            except BaseException:
+                # No handle for this digest is usable until the failed session closes.
+                _unpublish_inner_handle(digest)
+                raise
+        elif handle is not None:
+            inner_worker.unregister(handle)
+        if handle is None:
+            return
+        handles.pop()
+        if handles:
+            _publish_inner_handle(digest, handles[-1])
+        else:
+            inner_handles.pop(key)
+            _unpublish_inner_handle(digest)
 
     def revoke_domain_buffers(domain_id: int, generation: int) -> None:
         for key, entry in list(buffers.items()):
@@ -1299,11 +1322,11 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
 
     def prepare(task: TaskPayloadWire) -> _PreparedTask:
         task.config.output_prefix = _level_capture_prefix(task.config.output_prefix, inner_worker)
-        target = (
-            inner_handles.get((CallableKind.CHIP_CALLABLE, task.callable_digest))
-            if inner_worker.level == 2
-            else dispatch_registry.get(task.callable_digest)
-        )
+        if inner_worker.level == 2:
+            handles = inner_handles.get((CallableKind.CHIP_CALLABLE, task.callable_digest))
+            target = handles[-1] if handles else None
+        else:
+            target = dispatch_registry.get(task.callable_digest)
         if target is None:
             raise KeyError(f"remote TASK dispatcher has no callable hashid {task.callable_digest.hex()}")
         writebacks: list[Buffer] = []
@@ -1628,9 +1651,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                                     raise RuntimeError("INNER_L3_WORKER CHIP_CALLABLE install did not publish a handle")
                             else:
                                 raise ValueError("COMMIT_REGISTER_CALLABLE unsupported inner callable kind")
-                            inner_handles[key] = handle
-                            if inner_worker.level == 2 or kind == CallableKind.PYTHON_SERIALIZED:
-                                repeated_handles.setdefault(key, []).append(handle)
+                            inner_handles.setdefault(key, []).append(handle)
                             _publish_inner_handle(digest, handle)
                             del prepared_inner[key]
                         else:
@@ -1661,28 +1682,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             RemoteRegistryTarget.INNER_L3_WORKER,
                             RemoteRegistryTarget.REMOTE_CHIP_WORKER,
                         ):
-                            key = (kind, digest)
-                            was_prepared = prepared_inner.pop(key, None) is not None
-                            if kind == CallableKind.PYTHON_SERIALIZED and was_prepared:
-                                # An uncertain COMMIT may still have only a PREPARE. Keep earlier registrations.
-                                pass
-                            elif inner_worker.level == 2 or kind == CallableKind.PYTHON_SERIALIZED:
-                                handles = repeated_handles.get(key, [])
-                                if handles:
-                                    inner_worker.unregister(handles[-1])
-                                    handles.pop()
-                                if handles:
-                                    inner_handles[key] = handles[-1]
-                                    _publish_inner_handle(digest, handles[-1])
-                                else:
-                                    repeated_handles.pop(key, None)
-                                    inner_handles.pop(key, None)
-                                    _unpublish_inner_handle(digest)
-                            else:
-                                handle = inner_handles.pop(key, None)
-                                if handle is not None:
-                                    inner_worker.unregister(handle)
-                                    _unpublish_inner_handle(digest)
+                            unregister_inner(kind, digest)
                         else:
                             raise ValueError("UNREGISTER_CALLABLE target/kind mismatch")
                         _control_reply(
