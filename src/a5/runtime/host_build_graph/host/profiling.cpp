@@ -33,7 +33,6 @@ struct ProfileOwner {
     std::vector<int64_t> inline_completed_task_indices;
     std::string graph_instances;
     std::string task_id_ranges;
-    std::string placement_tasks;
     // Worker, followed by the boundary ordinal (zero for final lane exit).
     std::map<std::pair<uint32_t, uint32_t>, std::vector<std::pair<uint32_t, uint32_t>>> exit_targets;
 };
@@ -156,26 +155,6 @@ void append_wait_observation(std::ostringstream &output, const PercounterWaitObs
     output << ",\"wait_start_cycles\":" << wait.begin << ",\"inputs_ready_cycles\":" << wait.ready;
     const auto rounds = wait.detail >> WAIT_ROUNDS_SHIFT;
     if (rounds != 0) output << ",\"wait_check_rounds\":" << rounds;
-}
-
-// The fixed-placement model uses completion edges and launch attributes from the same bind as the timing.
-std::string flat_placement_tasks(const std::vector<TaskInput> &inputs) {
-    std::ostringstream tasks;
-    tasks << '[';
-    for (size_t id = 0; id < inputs.size(); ++id) {
-        const auto &task = inputs[id];
-        if (task.has_predicate || task.may_defer) return {};
-        if (id != 0) tasks << ',';
-        tasks << "{\"mask\":" << (task.inline_completed ? 0U : task.active_mask) << ",\"blocks\":" << task.block_num
-              << ",\"sync_start\":" << (task.sync_start ? "true" : "false") << ",\"fanin\":[";
-        for (int edge = 0; edge < task.fanin_count; ++edge) {
-            if (edge != 0) tasks << ',';
-            tasks << task.fanin_ids[edge];
-        }
-        tasks << "]}";
-    }
-    tasks << ']';
-    return tasks.str();
 }
 
 bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
@@ -521,7 +500,6 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
     };
     emit_task_ids("folded_task_ids", owner.folded_task_indices);
     emit_task_ids("inline_completed_task_ids", owner.inline_completed_task_indices);
-    if (!owner.placement_tasks.empty()) task_events << ",\"placement_tasks\":" << owner.placement_tasks;
     task_events << '}';
     const auto aicpu =
         read_records<PercounterAicpuTiming>(owner, layout.aicpu_profile_offset, PLATFORM_MAX_AICPU_THREADS);
@@ -578,7 +556,7 @@ void retain_profile_state(
     const std::vector<int64_t> &folded_task_indices, const std::vector<int64_t> &inline_completed_task_indices,
     const std::vector<GraphInvocationInput> &invocations,
     const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, const RangeCalendarImage &calendar,
-    const GraphPlanInput &graph_plan, const std::vector<TaskInput> *placement_tasks
+    const GraphPlanInput &graph_plan
 ) {
     if (layout.profiling_level == 0 || (layout.profiling_level == 1 && invocations.empty())) return;
     std::ostringstream graphs;
@@ -620,9 +598,7 @@ void retain_profile_state(
         mapping << ']';
     }
     ProfileOwner owner{api,          device,        layout, folded_task_indices, inline_completed_task_indices,
-                       graphs.str(), mapping.str(), {}, {}};
-    if (placement_tasks != nullptr && layout.profiling_level == 2 && invocations.empty())
-        owner.placement_tasks = flat_placement_tasks(*placement_tasks);
+                       graphs.str(), mapping.str(), {}};
     if (layout.profiling_level >= 2) {
         std::unordered_map<uint32_t, uint32_t> completion_tasks;
         for (const auto &patch : calendar.waits)

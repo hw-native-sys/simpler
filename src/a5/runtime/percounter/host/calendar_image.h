@@ -29,22 +29,6 @@ namespace simpler::percounter {
 struct CalendarPlan;
 struct CalendarCache;
 
-enum class CalendarGuardSource { TaskDone, RowDone };
-
-// RowDone names the original role/block row, even after it moves to another worker.
-struct CalendarCompletionGuard {
-    uint32_t producer;
-    uint32_t before_row;
-    CalendarGuardSource source{CalendarGuardSource::TaskDone};
-};
-
-// Checks lane order, declared fan-ins, local joins and cohort arrival together.
-// A successful check still requires a proof for hardware handoffs, deferred
-// completion, and any waits or placement restrictions inside the callable.
-bool calendar_completion_guards_orderable(
-    const CalendarPhase &phase, const CalendarPlan &plan, const std::vector<CalendarCompletionGuard> &guards
-);
-
 bool calendar_call_is_movable(const TaskInput &task, bool early_dispatch);
 
 struct RangeCalendarInput {

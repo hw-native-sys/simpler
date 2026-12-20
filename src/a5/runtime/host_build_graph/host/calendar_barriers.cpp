@@ -15,7 +15,6 @@
 #include <limits>
 #include <optional>
 
-#include "calendar_cut_graph.h"
 #include "calendar_plan.h"
 #include "calendar_phases.h"
 
@@ -132,6 +131,48 @@ void validate_calendar_wave_cuts(
     validate_calendar_wave_domain(table, clusters, table.worker_count, CalendarBarrierKind::Vector, kinds);
     validate_calendar_wave_domain(table, 0, table.worker_count, CalendarBarrierKind::Mix, kinds);
 }
+
+class CalendarCutGraph {
+    struct Node {
+        size_t first{SIZE_MAX};
+        size_t pending{0};
+    };
+    struct Edge {
+        size_t child;
+        size_t next;
+    };
+    std::vector<Node> nodes_;
+    std::vector<Edge> edges_;
+
+public:
+    CalendarCutGraph(size_t count, size_t expected_edges) :
+        nodes_(count) {
+        edges_.reserve(expected_edges);
+    }
+
+    void add(size_t parent, size_t child) {
+        auto &node = nodes_[parent];
+        edges_.push_back({child, node.first});
+        node.first = edges_.size() - 1;
+        ++nodes_[child].pending;
+    }
+
+    bool order_events(std::vector<size_t> &order) {
+        order.reserve(nodes_.size());
+        for (size_t i = 0; i < nodes_.size(); ++i)
+            if (!nodes_[i].pending) order.push_back(i);
+        for (size_t i = 0; i < order.size(); ++i) {
+            const size_t begin = order.size();
+            for (size_t e = nodes_[order[i]].first; e != SIZE_MAX; e = edges_[e].next) {
+                const auto child = edges_[e].child;
+                if (--nodes_[child].pending == 0) order.push_back(child);
+            }
+            // Only children released by the same parent compete for FIFO order.
+            if (order.size() > begin + 1) std::sort(order.begin() + begin, order.end());
+        }
+        return order.size() == nodes_.size();
+    }
+};
 
 // A cut is a shared event between rows. A row cannot start until the previous
 // row on its lane, its local join, and all of its data producers can finish.

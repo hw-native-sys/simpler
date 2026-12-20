@@ -18,7 +18,6 @@
 #include <utility>
 
 #include "calendar_cache.h"
-#include "calendar_cut_graph.h"
 #include "calendar_plan.h"
 #include "calendar_template.h"
 #include "scheduler/calendar_lane_assembly.h"
@@ -1130,61 +1129,6 @@ bool assemble_range_calendar(
 }
 
 }  // namespace
-
-bool calendar_completion_guards_orderable(
-    const CalendarPhase &phase, const CalendarPlan &plan, const std::vector<CalendarCompletionGuard> &guards
-) {
-    const size_t tasks = phase.tasks.size();
-    if (phase.fanins.size() != tasks || plan.indices.size() < 2 || plan.indices.front() != 0 ||
-        plan.indices.back() != plan.rows.size() || !std::is_sorted(plan.indices.begin(), plan.indices.end()))
-        return false;
-
-    // A lane first reaches its row, then waits for its partners, then completes.
-    const size_t reached = plan.rows.size();
-    const size_t joins = reached + plan.rows.size();
-    const size_t inputs = joins + plan.joins.size();
-    const size_t done = inputs + tasks;
-    range_calendar_detail::CalendarCutGraph graph(done + tasks, 5 * plan.rows.size() + guards.size());
-    for (size_t task = 0; task < tasks; ++task) {
-        for (const auto producer : phase.fanins[task]) {
-            if (producer < 0 || static_cast<size_t>(producer) >= tasks) return false;
-            graph.add(done + producer, inputs + task);
-        }
-        // An inline dependency can itself summarize earlier producers.
-        graph.add(inputs + task, done + task);
-    }
-    for (size_t lane = 1; lane < plan.indices.size(); ++lane) {
-        for (uint32_t row = plan.indices[lane - 1]; row < plan.indices[lane]; ++row) {
-            const auto &entry = plan.rows[row];
-            const auto task = percounter_order_task_id(entry.entry);
-            if (task < 0 || static_cast<size_t>(task) >= tasks) return false;
-            if (row != plan.indices[lane - 1]) graph.add(row - 1, reached + row);
-            if (phase.tasks[task].sync_start) graph.add(reached + row, inputs + task);
-            graph.add(inputs + task, row);
-            if (entry.local_join == CALENDAR_NO_JOIN) {
-                graph.add(reached + row, row);
-            } else {
-                if (entry.local_join >= plan.joins.size()) return false;
-                const size_t join = joins + entry.local_join;
-                graph.add(reached + row, join);
-                graph.add(join, row);
-            }
-            graph.add(row, done + task);
-        }
-    }
-    for (const auto &guard : guards) {
-        if (guard.before_row >= plan.rows.size()) return false;
-        if (guard.source == CalendarGuardSource::RowDone) {
-            if (guard.producer >= plan.rows.size()) return false;
-            graph.add(guard.producer, reached + guard.before_row);
-        } else {
-            if (guard.producer >= tasks) return false;
-            graph.add(done + guard.producer, reached + guard.before_row);
-        }
-    }
-    std::vector<size_t> order;
-    return graph.order_events(order);
-}
 
 bool build_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,

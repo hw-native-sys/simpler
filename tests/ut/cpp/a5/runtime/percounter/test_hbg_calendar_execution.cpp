@@ -15,6 +15,7 @@
 #include "lane_loop.h"
 #include "backend/sdma/sdma_submission_guard.h"
 #include "calendar_cache.h"
+#include "calendar_completion_guards.h"
 #include "calendar_plan.h"
 #include "host/calendar_image.h"
 #include "host/graph_template.h"
@@ -39,6 +40,9 @@
 
 namespace {
 using namespace simpler::percounter;
+using simpler::percounter::test::CalendarCompletionGuard;
+using simpler::percounter::test::CalendarGuardSource;
+using simpler::percounter::test::calendar_completion_guards_orderable;
 
 bool execute_profiled_lane(const LaneConfig &cfg, const uint8_t *image, size_t bytes, const CalendarLane &lane) {
     CalendarSyncState boundaries{};

@@ -22,7 +22,7 @@ void retain_profile_state(
     const std::vector<int64_t> &folded_task_indices, const std::vector<int64_t> &inline_completed_task_indices,
     const std::vector<GraphInvocationInput> &invocations,
     const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, const RangeCalendarImage &calendar,
-    const GraphPlanInput &graph_plan, const std::vector<TaskInput> *placement_tasks = nullptr
+    const GraphPlanInput &graph_plan
 );
 bool publish_calendar_profiling(Runtime *runtime, uint64_t recording_key);
 void release_calendar_profiling(Runtime *runtime);
