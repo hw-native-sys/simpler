@@ -53,7 +53,7 @@ struct FakeRunner {
     std::vector<uint32_t> pooled_banks;
 };
 
-void set_retained_temp_buffer(void *runner_ctx, uint32_t pipeline_slot, void *, size_t) {
+void get_retained_temp_buffer(void *runner_ctx, uint32_t pipeline_slot, void **, size_t *) {
     static_cast<FakeRunner *>(runner_ctx)->record_pipeline_slot(pipeline_slot);
 }
 
@@ -92,7 +92,7 @@ const HostApiOps &bank_routing_ops() {
 const HostApiOps &fake_ops() {
     static const HostApiOps ops = []() {
         HostApiOps result{};
-        result.set_retained_temp_buffer = set_retained_temp_buffer;
+        result.get_retained_temp_buffer = get_retained_temp_buffer;
         result.setup_static_arena = setup_static_arena;
         return result;
     }();
@@ -164,7 +164,7 @@ TEST(HostApiTest, BoundRunnerSlotBankAndResultSurviveConcurrentCrossThreadCalls)
     std::thread first([&]() {
         start_gate.arrive_and_wait();
         for (int i = 0; i < kCallsPerThread; ++i) {
-            api_a.set_retained_temp_buffer(nullptr, 0);
+            api_a.get_retained_temp_buffer(nullptr, nullptr);
             api_b.setup_static_arena(0, 0, 0);
             size_t bytes = 0;
             EXPECT_EQ(api_a.run_result(&bytes), a.payload);
@@ -174,7 +174,7 @@ TEST(HostApiTest, BoundRunnerSlotBankAndResultSurviveConcurrentCrossThreadCalls)
     std::thread second([&]() {
         start_gate.arrive_and_wait();
         for (int i = 0; i < kCallsPerThread; ++i) {
-            api_b.set_retained_temp_buffer(nullptr, 0);
+            api_b.get_retained_temp_buffer(nullptr, nullptr);
             api_a.setup_static_arena(0, 0, 0);
             size_t bytes = 0;
             EXPECT_EQ(api_b.run_result(&bytes), b.payload);

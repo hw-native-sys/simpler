@@ -3163,10 +3163,8 @@ protected:
     // base and dropped by that allocation's free, which is what keeps a cached
     // host VA from outliving its pages.
     ChildMemoryHostViewCache child_memory_host_views_;
-    // Retained temporary buffer for device arguments, one per pipeline slot
-    // (see HostApi get/set_retained_temp_buffer). Just a remembered
-    // {addr, size} that the slot reuses across its runs and finalize frees;
-    // the grow/slice logic lives in utils/retained_temp_bump.h.
+    // Each slot retains a staging buffer for device arguments. A prepared
+    // run can keep the previous allocation alive after the slot replaces it.
     RunResourceSlots<std::shared_ptr<PreparedRunResources::TemporaryStorage>> temporary_storage_;
     std::vector<std::shared_ptr<PreparedRunResources::TemporaryStorage>> retired_temporary_storage_;
     int detach_retained_temporary(uint32_t slot);

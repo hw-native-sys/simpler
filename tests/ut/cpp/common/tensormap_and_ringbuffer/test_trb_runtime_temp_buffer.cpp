@@ -163,11 +163,6 @@ void fake_get_retained_temp_buffer(void * /*runner_ctx*/, uint32_t /*pipeline_sl
     if (size != nullptr) *size = g_fake->retained_size;
 }
 
-void fake_set_retained_temp_buffer(void * /*runner_ctx*/, uint32_t /*pipeline_slot*/, void *addr, size_t size) {
-    g_fake->retained_addr = addr;
-    g_fake->retained_size = size;
-}
-
 int fake_setup_static_arena(
     void * /*runner_ctx*/, uint32_t /*pipeline_slot*/, RegionBanks /*banks*/, size_t gm_heap_size, size_t gm_sm_size,
     size_t runtime_arena_size
@@ -227,7 +222,6 @@ int fake_initialize_runtime_arena(void *, uint32_t bank, const void *source, siz
 
 uint64_t fake_upload_chip_callable_buffer(void * /*runner_ctx*/, const void * /* callable */) { return 0; }
 
-// The grow the platform now owns, as the sequence the bump used to run itself.
 int fake_acquire_retained_temp(
     void *runner_ctx, uint32_t pipeline_slot, size_t bytes, void **addr_out, size_t *size_out
 ) {
@@ -236,15 +230,11 @@ int fake_acquire_retained_temp(
     if (bytes == 0 || bytes <= *size_out) return 0;
     if (*addr_out != nullptr) fake_device_free(runner_ctx, *addr_out);
     void *grown = fake_device_malloc(runner_ctx, bytes);
-    fake_set_retained_temp_buffer(runner_ctx, pipeline_slot, grown, grown == nullptr ? 0 : bytes);
-    if (grown == nullptr) {
-        *addr_out = nullptr;
-        *size_out = 0;
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    *addr_out = grown;
-    *size_out = bytes;
-    return 0;
+    g_fake->retained_addr = grown;
+    g_fake->retained_size = grown == nullptr ? 0 : bytes;
+    *addr_out = g_fake->retained_addr;
+    *size_out = g_fake->retained_size;
+    return grown == nullptr ? PTO_RUNTIME_ERR_INTERNAL : 0;
 }
 
 HostApi make_host_api(uint32_t arena_bank = 0) {
@@ -257,7 +247,6 @@ HostApi make_host_api(uint32_t arena_bank = 0) {
         .unregister_device_memory_from_host = fake_unregister_device_memory_from_host,
         .device_memset = fake_device_memset,
         .get_retained_temp_buffer = fake_get_retained_temp_buffer,
-        .set_retained_temp_buffer = fake_set_retained_temp_buffer,
         .acquire_retained_temp = fake_acquire_retained_temp,
         .setup_static_arena = fake_setup_static_arena,
         .acquire_pooled_gm_heap = fake_acquire_pooled_gm_heap,
