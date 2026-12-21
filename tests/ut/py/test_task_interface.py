@@ -911,6 +911,15 @@ class TestSpmdTaskArgs:
         with pytest.raises(ValueError, match="requires a HOST Tensor"):
             require_host(descriptors, "chip", 1)
 
+    def test_rank_selects_5d_chip_view_from_6d_host_tensor(self):
+        source = _fork_ref(0x1000, (2, 2, 1, 1, 16, 16), DataType.FLOAT32)
+        plan = SpmdTaskArgs()
+        plan.add_tensor(
+            source, shape=source.shapes[1:], strides=source.strides[1:], rank_stride_bytes=source.strides[0] * 4
+        )
+        _, members = Orchestrator(_GroupSink()).submit_next_level_group(self.handle, plan, workers=[1, 0])
+        assert [member.tensor(0) for member in members] == [source[0], source[1]]
+
     def test_group_matches_explicit_rank_arguments(self):
         orch = Orchestrator(_GroupSink())
         workers = [2, 0, 6, 4]
