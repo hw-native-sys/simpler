@@ -106,6 +106,136 @@ def test_repeated_binding_uses_current_view_scalar_and_transfer():
         host.close()
 
 
+@pytest.mark.parametrize("mailbox", [False, True], ids=["local", "mailbox"])
+def test_resident_import_checks_current_descriptor_and_rebinds_after_release(mailbox):
+    owner = mint_owner_instance_id()
+    registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU, device_owner_instance_id=owner))
+
+    def bind(base):
+        stable = wrap_device_malloc(0x1000, 64, owner, 1)
+        changing = wrap_device_malloc(base, 64, owner, 2)
+        views = [Tensor(buf, shapes=(2,), byte_offset=4, dtype=DataType.INT32) for buf in (stable, changing)]
+        args = TaskArgs()
+        if mailbox:
+            blob = ctypes.create_string_buffer(encode_blob(views, (), [TensorTransfer.NONE] * 2))
+            args = read_args_from_blob(ctypes.addressof(blob), len(blob))
+        else:
+            for view in views:
+                args.add_tensor(view)
+        return _materialize_chip_task_args(args, registry)
+
+    try:
+        assert bind(0x2000).tensor(1).data == 0x2004
+        identity = wrap_device_malloc(0x2000, 64, owner, 2).identity
+        registry.require(identity).base = 0x4000
+        assert bind(0x2000).tensor(1).data == 0x4004
+        with pytest.raises(ValueError, match="different descriptor"):
+            bind(0x3000)
+        registry.unregister(identity)
+        assert bind(0x3000).tensor(1).data == 0x3004
+        assert bind(0x3000).tensor(0).data == 0x1004
+    finally:
+        registry.close()
+
+
+def test_partial_import_calls_resolver_only_for_missing_or_mapped_arguments(monkeypatch):
+    owner = mint_owner_instance_id()
+    registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU, device_owner_instance_id=owner))
+    host = create_host_shared_buffer(32, owner, 1)
+    first = wrap_device_malloc(0x1000, 32, owner, 2)
+    second = wrap_device_malloc(0x2000, 32, owner, 3)
+    calls = []
+    resolve = registry._resolve_argument_locked
+
+    def record(tensor, transfer):
+        calls.append((tensor.buffer.identity, transfer))
+        if transfer == TensorTransfer.MAP:
+            return 0x3000, int(AddressSpace.DEVICE), int(TensorTransfer.NONE)
+        return resolve(tensor, transfer)
+
+    try:
+        registry.materialize(first.to_descriptor())
+        monkeypatch.setattr(registry, "_resolve_argument_locked", record)
+        args = TaskArgs()
+        for buffer in (first, second, first):
+            args.add_tensor(buffer.tensor((2,), DataType.FLOAT32))
+        args.add_tensor(host.tensor((2,), DataType.FLOAT32), transfer=TensorTransfer.MAP)
+        args.add_tensor(second.tensor((2,), DataType.FLOAT32, byte_offset=4))
+        image = _materialize_chip_task_args(args, registry)
+        assert [image.tensor(i).data for i in range(5)] == [0x1000, 0x2000, 0x1000, 0x3000, 0x2004]
+        assert calls == [(second.identity, TensorTransfer.NONE), (host.identity, TensorTransfer.MAP)]
+    finally:
+        registry.close()
+        host.close()
+
+
+def test_import_resolver_cannot_silently_change_argument_count(monkeypatch):
+    owner = mint_owner_instance_id()
+    registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU, device_owner_instance_id=owner))
+    device = wrap_device_malloc(0x1000, 64, owner, 1)
+    args = TaskArgs()
+    args.add_tensor(device.tensor((2,), DataType.FLOAT32, byte_offset=4))
+    resolve = registry._resolve_argument_locked
+
+    def grow(tensor, transfer):
+        for _ in range(16):
+            args.add_tensor(device.tensor((2,), DataType.FLOAT32))
+        return resolve(tensor, transfer)
+
+    try:
+        monkeypatch.setattr(registry, "_resolve_argument_locked", grow)
+        with pytest.raises(ValueError, match="argument binding count mismatch"):
+            _materialize_chip_task_args(args, registry)
+    finally:
+        registry.close()
+
+
+def test_import_stops_if_resolver_clears_the_remaining_arguments(monkeypatch):
+    owner = mint_owner_instance_id()
+    registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU, device_owner_instance_id=owner))
+    args = TaskArgs()
+    first = wrap_device_malloc(0x1000, 64, owner, 1)
+    second = wrap_device_malloc(0x2000, 64, owner, 2)
+    for device in (first, second):
+        args.add_tensor(device.tensor((2,), DataType.FLOAT32))
+    resolve = registry._resolve_argument_locked
+    calls = []
+
+    def shrink(tensor, transfer):
+        calls.append(tensor.buffer.identity)
+        args.clear()
+        return resolve(tensor, transfer)
+
+    try:
+        monkeypatch.setattr(registry, "_resolve_argument_locked", shrink)
+        with pytest.raises(ValueError, match="argument binding count mismatch"):
+            _materialize_chip_task_args(args, registry)
+        assert calls == [first.identity]
+    finally:
+        registry.close()
+
+
+def test_import_error_precedes_chip_conversion_failure():
+    owner = mint_owner_instance_id()
+    registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU, device_owner_instance_id=owner))
+    first = wrap_device_malloc(0x1000, 32, owner, 1)
+    other = wrap_device_malloc(0x2000, 32, owner, 2)
+    conflict = wrap_device_malloc(0x3000, 32, owner, 2)
+    try:
+        registry.materialize(first.to_descriptor()).base = 0
+        args = TaskArgs()
+        for buffer in (first, other):
+            args.add_tensor(buffer.tensor((2,), DataType.FLOAT32))
+        with pytest.raises(ValueError, match="invalid address range"):
+            _materialize_chip_task_args(args, registry)
+        assert registry.require(other.identity).base == other.base
+        args.add_tensor(conflict.tensor((2,), DataType.FLOAT32))
+        with pytest.raises(ValueError, match="different descriptor"):
+            _materialize_chip_task_args(args, registry)
+    finally:
+        registry.close()
+
+
 @pytest.mark.parametrize("args", [None, object(), ChipStorageTaskArgs()])
 def test_address_free_type_gate_precedes_import(args, monkeypatch):
     registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU))
@@ -113,9 +243,16 @@ def test_address_free_type_gate_precedes_import(args, monkeypatch):
     def forbidden(*_):
         pytest.fail("unsupported arguments reached buffer import")
 
-    monkeypatch.setattr(registry, "materialize_args", forbidden)
+    monkeypatch.setattr(registry, "_materialize_chip_args", forbidden)
     with pytest.raises(TypeError, match="address-free TaskArgs"):
         _materialize_chip_task_args(args, registry)
+
+
+def test_registered_imports_reject_callable_references():
+    registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU))
+    args = TaskArgs()._with_callable_refs([bytes(32)])
+    with pytest.raises(ValueError, match="callable references"):
+        registry._materialize_chip_args(args)
 
 
 def test_resolution_failure_leaves_existing_imports_owned_by_the_caller():

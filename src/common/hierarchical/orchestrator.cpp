@@ -2153,16 +2153,13 @@ void Orchestrator::infer_deps(
         explicit_dep_count_hint += static_cast<size_t>(args.explicit_dep_count());
     }
     // The callback is the only producer. A group's own writes are published after all reads.
-    const bool has_producers = !tensormap_->empty();
-    producer_indices.reserve((has_producers ? tensor_count_hint : 0) + explicit_dep_count_hint);
+    const bool has_producers = tensor_count_hint && !tensormap_->empty();
+    const size_t hint = (has_producers ? tensor_count_hint : 0) + explicit_dep_count_hint;
+    if (hint) producer_indices.reserve(hint);
 
     auto add_unique_producer = [&](TaskSlot p, bool retain) {
-        // Group submits walk many TaskArgs under one slot: if two entries in
-        // the same group tag the same buffer (e.g. both OUTPUT 0xCAFE), the
-        // second-pass lookup would return the slot that the first pass just
-        // inserted — a self-loop. Skip it.
         if (p == slot) return;
-        auto [it, inserted] = producer_indices.emplace(p, producers.size());
+        auto [it, inserted] = producer_indices.try_emplace(p, producers.size());
         if (inserted) {
             producers.push_back(ProducerDependency{p, retain});
         } else if (retain) {
@@ -2176,19 +2173,9 @@ void Orchestrator::infer_deps(
         }
     }
 
-    // One key can resolve to several producers, one per live view under it that this arg's own
-    // view reaches. `overlapping` is scratch reused across args.
-    std::vector<TaskSlot> overlapping;
-    auto take_producers = [&](TensorKey key, const TensorFootprint &view) {
-        overlapping.clear();
-        tensormap_->lookup_overlapping(run_id, key, view, overlapping);
-        for (TaskSlot prod : overlapping) {
-            add_unique_producer(prod, true);
-        }
-    };
-
-    std::vector<std::pair<TensorKey, TensorFootprint>> pending_outputs;
-    pending_outputs.reserve(tensor_count_hint);
+    std::vector<TensorMap::Access> accesses;
+    accesses.reserve(tensor_count_hint);
+    size_t writes = 0;
 
     // Tag-driven dependency inference — mirrors L2
     // (src/a2a3/runtime/tensormap_and_ringbuffer/runtime/orchestrator.cpp
@@ -2257,34 +2244,21 @@ void Orchestrator::infer_deps(
                 view = tensor_footprint(r);
                 has_key = true;
             }
-            switch (tag) {
-            case TensorArgType::INPUT: {
-                take_producers(key, view);
-                break;
-            }
-            case TensorArgType::INOUT: {
-                if (has_producers) take_producers(key, view);
-                pending_outputs.emplace_back(key, view);
-                break;
-            }
-            case TensorArgType::OUTPUT:
-            case TensorArgType::OUTPUT_EXISTING: {
-                pending_outputs.emplace_back(key, view);
-                break;
-            }
-            case TensorArgType::NO_DEP:
-            default:
-                break;
-            }
+            accesses.push_back({key, view, tag});
+            writes += tag_writes(tag);
         }
     }
-    // Every member reads the pre-submission producer map. Publishing an early
-    // member's overwrite must not hide a predecessor needed by a later member.
-    for (const auto &[key, view] : pending_outputs) {
-        output_keys.push_back(key);
-        if (test_hook_) test_hook_(OrchestratorTestPoint::SUBMIT_OUTPUT_KEY_PREPARED);
-        tensormap_->insert(run_id, key, view, slot);
-    }
+    output_keys.reserve(output_keys.size() + writes);
+    tensormap_->resolve_task(
+        run_id, slot, accesses,
+        [&](TaskSlot producer) {
+            add_unique_producer(producer, true);
+        },
+        [&](const TensorKey &key) {
+            output_keys.push_back(key);
+            if (test_hook_) test_hook_(OrchestratorTestPoint::SUBMIT_OUTPUT_KEY_PREPARED);
+        }
+    );
 }
 
 // =============================================================================

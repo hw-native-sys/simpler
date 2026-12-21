@@ -323,6 +323,30 @@ TEST_F(OrchestratorFixture, GroupReadsPreviousProducerBeforePublishingItsOwnOutp
     EXPECT_EQ(S(group.task_slot).fanin_producers[0], producer.task_slot);
 }
 
+TEST_F(OrchestratorFixture, GroupRetainsEveryPreviousWriterAcrossMemberViews) {
+    auto row = [&](uint64_t index, TensorArgType tag) {
+        return row_view_args(0xBEEF, index, 3, tag);
+    };
+    auto first = orch.submit_next_level(C(42), row(0, TensorArgType::OUTPUT_EXISTING), cfg, 0);
+    auto second = orch.submit_next_level(C(42), row(1, TensorArgType::OUTPUT_EXISTING), cfg, 0);
+    auto other = orch.submit_next_level(C(42), row(2, TensorArgType::OUTPUT_EXISTING), cfg, 0);
+
+    auto left = row(0, TensorArgType::OUTPUT_EXISTING);
+    left.add_dep_wait(first);
+    auto right = row(0, TensorArgType::INPUT);
+    right.add_tensor(row(1, TensorArgType::INOUT).tensor(0), TensorArgType::INOUT);
+    auto group = orch.submit_next_level_group(C(43), {left, right}, cfg, {0, 1});
+
+    // The read by the second member retains the first writer even though
+    // the first member overwrites that row and requests only a wait.
+    EXPECT_EQ(S(group.task_slot).fanin_count, 2);
+    EXPECT_EQ(S(group.task_slot).fanin_producers, (std::vector<TaskSlot>{first.task_slot, second.task_slot}));
+    const auto key = ref_key(0xBEEF);
+    EXPECT_EQ(map_hits(tm, run_id, key, row_fp(0, 3)), (std::vector<TaskSlot>{group.task_slot}));
+    EXPECT_EQ(map_hits(tm, run_id, key, row_fp(1, 3)), (std::vector<TaskSlot>{group.task_slot}));
+    EXPECT_EQ(map_hits(tm, run_id, key, row_fp(2, 3)), (std::vector<TaskSlot>{other.task_slot}));
+}
+
 TEST_F(OrchestratorFixture, StorageReferencesJoinAliasedDeviceViewsAcrossExecutionWorkers) {
     auto output = device_row_args(0x101, 3, 8, TensorArgType::OUTPUT_EXISTING);
     output.set_storage_reference(0, identity_for(0xCAFE), 0, 16, 64);

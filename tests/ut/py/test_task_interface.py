@@ -996,7 +996,7 @@ class TestSpmdTaskArgs:
         template.add_domain_context(domain)
         lookups = []
 
-        def lookup(ref):
+        def lookup(ref, _context_domains):
             lookups.append(ref)
             if len(lookups) == 1:
                 # Interleave edits deterministically between lookup and native expansion.
@@ -1004,12 +1004,12 @@ class TestSpmdTaskArgs:
                 template.add_scalar([9, 10])
             return domain
 
-        monkeypatch.setattr(orch, "get_domain", lookup)
+        monkeypatch.setattr(orch, "_lookup_domain", lookup)
         for expected in ([[7, 101], [8, 100]], [[7, 101, 101, 9], [8, 100, 100, 10]]):
             _, members = orch.submit_next_level_group(self.handle, template, workers=[1, 0])
             assert [[m.scalar(i) for i in range(m.scalar_count())] for m in members] == expected
         assert lookups == [domain.ref, domain.ref]
-        monkeypatch.setattr(orch, "get_domain", lambda _ref: None)
+        monkeypatch.setattr(orch, "_lookup_domain", lambda _ref, _domains: None)
         with pytest.raises(ValueError, match="stale or foreign"):
             orch.submit_next_level_group(self.handle, template, workers=[1, 0])
         assert len(sink.groups) == 2
@@ -1040,24 +1040,77 @@ class TestSpmdTaskArgs:
             eligible_worker_ids=(0, 1, 2),
             target=SimpleNamespace(sig_count=0),
         )
-        monkeypatch.setattr(worker, "_resolve_handle", lambda *a, **kw: state)
+        monkeypatch.setattr(worker, "_resolve_handle_locked", lambda *a, **kw: state)
         sink = _GroupSink()
         return worker, sink, Orchestrator(sink, worker)
 
-    @pytest.mark.parametrize("nested", [False, True])
-    def test_direct_mpi_template_binds_domain_by_target_and_scalars_by_position(self, monkeypatch, nested):
-        worker, sink, orch = self._mpi_group(monkeypatch, nested=nested)
+    @staticmethod
+    def _mpi_domain(worker):
         domain = CommDomainHandle(
             name="tp",
             workers=(2, 0),
             members=(GlobalDomainMember(2, 0, 8, 0), GlobalDomainMember(0, 0, 5, 1)),
             domain_id=71,
             generation=3,
+            retain_after_run=True,
             ref=CommDomainRef(worker._owner_instance_id, 71, 3),
             _release_fn=lambda _: None,
         )
         domain._config = DomainConfig.capture(domain.workers, 64, (), True, ())
+        domain._request_scope = worker._domain_request_scope
         worker._live_global_domains[domain.name] = domain
+        return domain
+
+    @pytest.mark.parametrize("submission", ["single", "group", "spmd"])
+    def test_direct_mpi_domain_rejection_releases_only_new_host_views(self, monkeypatch, submission):
+        from unittest.mock import Mock
+
+        worker, _, _ = self._mpi_group(monkeypatch, nested=False)
+        domain = self._mpi_domain(worker)
+        native = Mock()
+        native._begin_run.return_value = 1
+        monkeypatch.setattr(worker, "_worker", native)
+        monkeypatch.setattr(worker, "_orch", Orchestrator(native, worker))
+        with domain.request():
+            pass
+        active = worker.create_buffer(8)
+        unused = worker.create_buffer(8)
+
+        def graph(orch, _args, cfg):
+            accepted = TaskArgs()
+            accepted.add_tensor(active.tensor((8,), DataType.UINT8))
+            orch.submit_next_level(self.handle, accepted, cfg, worker=0)
+
+            with pytest.raises(RuntimeError, match="requires domain.request"):
+                if submission == "spmd":
+                    template = SpmdTaskArgs()
+                    template.add_tensor(unused.tensor((8,), DataType.UINT8))
+                    template.add_domain_context(domain)
+                    orch.submit_next_level_group(self.handle, template, cfg, workers=[2, 0])
+                else:
+                    first = TaskArgs()
+                    first.add_tensor(unused.tensor((8,), DataType.UINT8))
+                    first.add_domain_context(domain, 0)
+                    if submission == "single":
+                        orch.submit_next_level(self.handle, first, cfg, worker=2)
+                    else:
+                        orch.submit_next_level_group(self.handle, [first, accepted], cfg, workers=[2, 0])
+
+        run = worker.submit(graph)
+        try:
+            native.submit_next_level.assert_called_once()
+            native.submit_next_level_group.assert_not_called()
+            with pytest.raises(BufferError, match="live CPU exports"):
+                active.close()
+            worker.release_buffer(unused)
+        finally:
+            run.result()
+            worker._release_all_buffers()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_direct_mpi_template_binds_domain_by_target_and_scalars_by_position(self, monkeypatch, nested):
+        worker, sink, orch = self._mpi_group(monkeypatch, nested=nested)
+        domain = self._mpi_domain(worker)
         template = SpmdTaskArgs()
         template.add_scalar([7, 9])
         template.add_domain_context(domain)
@@ -1076,6 +1129,10 @@ class TestSpmdTaskArgs:
             orch.submit_next_level_group(self.handle, template, workers=[0, 1])
         with pytest.raises(ValueError, match="CHIP"):
             orch.submit_next_level_group(self.handle, template, workers=[0, 3])
+        with domain.request():
+            pass
+        with pytest.raises(RuntimeError, match="requires domain.request"):
+            orch.submit_next_level_group(self.handle, template, workers=[0, 2])
         assert len(sink.groups) == 2
 
     def test_nested_mpi_template_reuses_configured_chip_ids(self, monkeypatch):
@@ -1643,6 +1700,19 @@ class TestProvenanceTable:
         args.add_tensor(_fork_ref(0x5000, (4,), DataType.INT32))
 
         assert table.check_dispatch(args, 0) is None
+
+    def test_group_identities_returns_all_distinct_backings_on_each_call(self):
+        table = ProvenanceTable()
+        first = self._registered(table)
+        second = self._registered(table, 0x2000)
+        members = [TaskArgs(), TaskArgs()]
+        for member in members:
+            member.add_tensor(first.tensor((16,), DataType.FLOAT32))
+        original = table.group_identities(members)
+        members[1].add_tensor(second.tensor((16,), DataType.FLOAT32))
+        assert table.group_identities(members) == {first.identity, second.identity}
+        assert isinstance(original, frozenset)
+        assert original == {first.identity}
 
     def test_erase_revokes_and_clear_empties(self):
         table = ProvenanceTable()

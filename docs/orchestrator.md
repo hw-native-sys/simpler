@@ -387,9 +387,20 @@ carries the same bytes as an explicit list of members.
 Each live domain keeps the most recent window views per slot, keyed by worker
 order, shape and dtype. Both input forms check the expanded descriptors
 against the owning Worker's Host buffer registry, live HeapRing scopes and
-device allocations. After every member passes, the Worker can
-reuse the previous group's immutable set of identities if the entire identity
-sequence matches. Each run retains its own references until its fence retires.
+device allocations. The Worker checks each current operand against its target
+and descriptor, including repeated uses of a backing. It collects identities
+that the run has not yet retained. The Worker checks all owned domains named
+by tensor operands, context arguments and CCU bindings on every submission.
+Resolving a context during argument binding or template expansion does not
+register a use. Only after every member and domain passes validation does
+the Worker record the Group's domains and Buffer identities before dispatch.
+A rejected submission releases its new Direct MPI Host views and registers
+no new local TMR Host mappings or child cleanup obligations. Earlier accepted
+submissions and outer arguments keep their original lifetimes. Once validation
+succeeds, the run takes ownership before native dispatch because a submit may
+raise after publishing work. An explicit `orch.get_domain()` still records
+the caller's own use immediately. Physical retention of native
+windows across the run is independent of these access checks.
 
 Callers submit tasks that wait for same-level peers as one complete group.
 Submitting those members as independent singles can start one member before

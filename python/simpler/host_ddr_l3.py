@@ -14,7 +14,7 @@ import ctypes
 import os
 import struct
 import threading
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import IntEnum
 
@@ -120,8 +120,9 @@ class ParentHostMappings:
                 iter(failures.values())
             )
 
-    def _select(self, args):
-        selected = {}
+    def _select(self, selected, args, worker_id):
+        if worker_id is not None and worker_id not in self._members:
+            raise ValueError("MAP targets a worker outside its local membership")
         for i in range(args.tensor_count()):
             tensor, mapped = args.tensor(i), args.transfer(i) == TensorTransfer.MAP
             if tensor.buffer.address_space != AddressSpace.HOST:
@@ -134,10 +135,13 @@ class ParentHostMappings:
                     raise ValueError("MAP requires Host storage owned by this L3 Worker")
                 continue
             identity = buffer.identity
-            if identity in selected and selected[identity][1] != tensor.buffer:
+            record = selected.get(identity)
+            if record is None:
+                record = selected[identity] = _ParentRecord(buffer, tensor.buffer)
+            elif record.descriptor != tensor.buffer:
                 raise ValueError("Host arguments have conflicting backing descriptors")
-            selected[identity] = buffer, tensor.buffer, mapped or (identity in selected and selected[identity][2])
-        return selected
+            if worker_id is not None:
+                record.attempted.add(worker_id)
 
     def _validate_backing(self, buffer, descriptor):
         _check_descriptor(descriptor)
@@ -157,31 +161,41 @@ class ParentHostMappings:
                 memory.release()
 
     def acquire(self, run_id, args, worker_id=None):
-        """Retain backing and possible child cleanup before publishing task args."""
+        """Retain a known use, including outer arguments acquired before the callback."""
+        with self.prepare(run_id, [(args, worker_id)]):
+            pass
+
+    @contextmanager
+    def prepare(self, run_id, members):
+        """Validate and hold all backings until the submission's domains are authorized."""
         self._check_context()
-        if worker_id is not None and worker_id not in self._members:
-            raise ValueError("MAP targets a worker outside its local membership")
-        selected = self._select(args)
+        selected = {}
+        for args, worker_id in members:
+            self._select(selected, args, worker_id)
+        if not selected:
+            yield
+            return
         with ExitStack() as locks:
-            for buffer, _, _ in sorted(selected.values(), key=lambda value: id(value[0])):
-                locks.enter_context(buffer._host_lock)
+            for pending in sorted(selected.values(), key=lambda entry: id(entry.buffer)):
+                locks.enter_context(pending.buffer._host_lock)
             with self._lock:
-                for identity, (buffer, descriptor, _) in selected.items():
+                for identity, pending in selected.items():
                     record = self._records.get(identity)
-                    if record is not None and (record.closing or record.descriptor != descriptor):
+                    if record is not None and (record.closing or record.descriptor != pending.descriptor):
                         raise ValueError("Host mapping is closing or has a conflicting descriptor")
-                    self._validate_backing(buffer, descriptor)
+                    self._validate_backing(pending.buffer, pending.descriptor)
+                # No registration, run use or child cleanup obligation on rejection.
+                yield
                 self._uses.setdefault(run_id, set()).update(selected)
-                for identity, (buffer, descriptor, _) in selected.items():
+                for identity, pending in selected.items():
                     record = self._records.get(identity)
                     if record is None:
-                        record = _ParentRecord(buffer, descriptor)
-                        self._records[identity] = record
-                        buffer._mapping_registration = self, identity
+                        self._records[identity] = pending
+                        pending.buffer._mapping_registration = self, identity
                         _live_parent_mappings.add(self)
-                    if worker_id is not None:
+                    else:
                         # Native publication can succeed even when submit raises.
-                        record.attempted.add(worker_id)
+                        record.attempted.update(pending.attempted)
 
     def release(self, run_id):
         self._check_pid()

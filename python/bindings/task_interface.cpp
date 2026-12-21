@@ -19,6 +19,7 @@
  */
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/bind_map.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
@@ -50,6 +51,7 @@
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -2403,8 +2405,15 @@ CtypesFormat classify_ctypes_format(const char *format) {
     }
 }
 
+void validate_chip_bindings(const TaskArgs &args, size_t binding_count) {
+    if (!args.callable_refs().empty()) throw std::invalid_argument("chip arguments cannot carry callable references");
+    if (binding_count != static_cast<size_t>(args.tensor_count()))
+        throw std::invalid_argument("materialize: argument binding count mismatch");
+}
+
 // Each binding belongs to one argument, including aliases with different access requests.
-ChipTensor materialize_one(const Tensor &r, TensorTransfer request, nb::tuple binding) {
+ChipTensor
+materialize_one(const Tensor &r, TensorTransfer request, uint64_t base, int space_value, int transfer_value) {
     validate_tensor(r);
     if (r.ndims > MAX_TENSOR_DIMS) {
         throw std::invalid_argument(
@@ -2412,10 +2421,6 @@ ChipTensor materialize_one(const Tensor &r, TensorTransfer request, nb::tuple bi
             std::to_string(r.ndims) + ". Slice the Tensor before chip dispatch."
         );
     }
-    if (binding.size() != 3) throw std::invalid_argument("materialize: expected base, address space and transfer");
-    const auto base = nb::cast<uint64_t>(binding[0]);
-    const auto space_value = nb::cast<int>(binding[1]);
-    const auto transfer_value = nb::cast<int>(binding[2]);
     if ((space_value != static_cast<int>(AddressSpace::HOST) &&
          space_value != static_cast<int>(AddressSpace::DEVICE)) ||
         (transfer_value != static_cast<int>(TensorTransfer::NONE) &&
@@ -2441,6 +2446,13 @@ ChipTensor materialize_one(const Tensor &r, TensorTransfer request, nb::tuple bi
     return make_tensor_strided(
         reinterpret_cast<void *>(static_cast<uintptr_t>(base + r.byte_offset)), r.shapes, r.strides, r.ndims, r.dtype,
         space, transfer
+    );
+}
+
+ChipTensor materialize_one(const Tensor &r, TensorTransfer request, nb::tuple binding) {
+    if (binding.size() != 3) throw std::invalid_argument("materialize: expected base, address space and transfer");
+    return materialize_one(
+        r, request, nb::cast<uint64_t>(binding[0]), nb::cast<int>(binding[1]), nb::cast<int>(binding[2])
     );
 }
 
@@ -2592,42 +2604,62 @@ struct ProvenanceEntry {
     BufferDescriptor descriptor;
     int32_t owner_worker_id;
     std::vector<int32_t> mapped_workers;
+    bool domain_member;
+};
+
+constexpr int PROV_NOT_LIVE = 0;
+constexpr int PROV_DESCRIPTOR_MISMATCH = 1;
+
+// A run holds every backing it used until its fence. Repeated views of one
+// allocation share a lifetime, even when their target permissions differ.
+struct RunBufferUses {
+    std::unordered_set<CanonicalIdentity, CanonicalIdentityHash> ids;
+
+    bool contains(const CanonicalIdentity &id) const { return ids.find(id) != ids.end(); }
 };
 
 struct ProvenanceTable {
     std::unordered_map<CanonicalIdentity, ProvenanceEntry, CanonicalIdentityHash> entries;
 
-    // Only the most recent group's immutable lifetime set is shared. Every
-    // dispatch still checks ownership and the complete descriptor against entries.
-    std::vector<CanonicalIdentity> last_group;
-    nb::object last_identities;
+    // Every occurrence needs its own target and descriptor check. The run's
+    // lifetime set does not authorize a dispatch.
+    int check(const BufferDescriptor &d, int32_t target, bool &domain_member) const {
+        const auto kind = static_cast<BackendKind>(d.backend_kind);
+        if (kind != BackendKind::DEVICE_MALLOC && kind != BackendKind::VMM_WINDOW) return -1;
+        auto it = entries.find(d.identity);
+        if (it == entries.end()) return PROV_NOT_LIVE;
+        const auto &entry = it->second;
+        if (entry.owner_worker_id != target &&
+            std::find(entry.mapped_workers.begin(), entry.mapped_workers.end(), target) == entry.mapped_workers.end())
+            return PROV_NOT_LIVE;
+        if (d != entry.descriptor) return PROV_DESCRIPTOR_MISMATCH;
+        domain_member = entry.domain_member;
+        return -1;
+    }
 
-    nb::object group_identities(const nb::list &members) {
-        std::vector<CanonicalIdentity> current;
-        current.reserve(last_group.size());
+    std::optional<RunBufferUses>
+    check_group(const nb::list &members, const std::vector<int32_t> &workers, const RunBufferUses &run) const {
+        if (workers.size() != members.size())
+            throw std::invalid_argument("group member count differs from worker count");
+        RunBufferUses pending;
+        size_t rank = 0;
         for (nb::handle member : members) {
             const auto &args = nb::cast<const TaskArgs &>(member);
             for (int32_t i = 0; i < args.tensor_count(); ++i) {
-                current.push_back(args.tensor(i).buffer.identity);
+                const auto &d = args.tensor(i).buffer;
+                bool domain_member = false;
+                if (check(d, workers[rank], domain_member) >= 0) return std::nullopt;
+                // Domain readiness and request ownership are checked at every
+                // use. Sidecar references have their own authorization path.
+                if (domain_member || static_cast<BackendKind>(d.backend_kind) == BackendKind::REMOTE_SIDECAR ||
+                    !run.contains(d.identity))
+                    pending.ids.insert(d.identity);
             }
+            ++rank;
         }
-        if (!last_identities.is_valid() || current != last_group) {
-            nb::list identities;
-            for (const auto &id : current)
-                identities.append(nb::cast(id, nb::rv_policy::copy));
-            PyObject *frozen = PyFrozenSet_New(identities.ptr());
-            if (frozen == nullptr) throw nb::python_error();
-            last_identities = nb::steal(frozen);
-            last_group = std::move(current);
-        }
-        return last_identities;
+        return pending;
     }
 };
-
-// Why one argument failed the dispatch check. The caller names the argument and raises: the
-// identity's rendering and the api name live on the Python side, and the failure path is cold.
-constexpr int PROV_NOT_LIVE = 0;
-constexpr int PROV_DESCRIPTOR_MISMATCH = 1;
 
 // The same rule the submit point enforces, applied early so a mistake surfaces at the offending
 // add_tensor call rather than at submit. A tag can change afterwards, which is why submit re-checks.
@@ -3888,20 +3920,71 @@ NB_MODULE(_task_interface, m) {
         .def_prop_ro("args", &CallArgumentSnapshot::args, nb::rv_policy::reference_internal);
 
     // --- ProvenanceTable ---
-    // The owner's live child device allocations, as the dispatch path consumes them. The Python
-    // Worker writes it alongside its own registry and reads it back only through `check_dispatch`.
+    // The Worker mirrors live child allocations here for check_dispatch and _check_group.
     m.attr("PROV_NOT_LIVE") = PROV_NOT_LIVE;
     m.attr("PROV_DESCRIPTOR_MISMATCH") = PROV_DESCRIPTOR_MISMATCH;
+
+    nb::class_<RunBufferUses>(m, "_RunBufferUses")
+        .def(nb::init<>())
+        .def(
+            "__len__",
+            [](const RunBufferUses &self) {
+                return self.ids.size();
+            }
+        )
+        .def("__contains__", &RunBufferUses::contains)
+        .def(
+            "__eq__",
+            [](const RunBufferUses &self, nb::handle other) {
+                if (nb::isinstance<RunBufferUses>(other)) return self.ids == nb::cast<const RunBufferUses &>(other).ids;
+                if (!PySet_Check(other.ptr()) || nb::len(other) != self.ids.size()) return false;
+                for (nb::handle id : nb::borrow<nb::iterable>(other))
+                    if (!self.contains(nb::cast<CanonicalIdentity>(id))) return false;
+                return true;
+            }
+        )
+        .def(
+            "add",
+            [](RunBufferUses &self, const CanonicalIdentity &id) {
+                self.ids.insert(id);
+            }
+        )
+        .def(
+            "update",
+            [](RunBufferUses &self, nb::iterable ids) {
+                for (nb::handle id : ids)
+                    self.ids.insert(nb::cast<CanonicalIdentity>(id));
+            }
+        )
+        .def(
+            "isdisjoint",
+            [](const RunBufferUses &self, nb::iterable ids) {
+                if (self.ids.empty()) return true;
+                if (PySet_Check(ids.ptr()) && self.ids.size() < nb::len(ids)) {
+                    const auto members = nb::borrow<nb::set>(ids);
+                    for (const auto &id : self.ids)
+                        if (members.contains(nb::cast(id, nb::rv_policy::copy))) return false;
+                    return true;
+                }
+                for (nb::handle id : ids)
+                    if (self.contains(nb::cast<CanonicalIdentity>(id))) return false;
+                return true;
+            }
+        )
+        .def("merge", [](RunBufferUses &self, RunBufferUses &pending) {
+            if (self.ids.empty()) self.ids.swap(pending.ids);
+            else self.ids.merge(pending.ids);
+        });
 
     nb::class_<ProvenanceTable>(m, "ProvenanceTable")
         .def(nb::init<>())
 
         .def(
             "insert",
-            [](ProvenanceTable &self, const BufferDescriptor &descriptor, int32_t owner_worker_id) {
-                self.entries[descriptor.identity] = ProvenanceEntry{descriptor, owner_worker_id};
+            [](ProvenanceTable &self, const BufferDescriptor &descriptor, int32_t owner_worker_id, bool domain_member) {
+                self.entries[descriptor.identity] = ProvenanceEntry{descriptor, owner_worker_id, {}, domain_member};
             },
-            nb::arg("descriptor"), nb::arg("owner_worker_id"),
+            nb::arg("descriptor"), nb::arg("owner_worker_id"), nb::arg("domain_member") = false,
             "Register one allocation, keyed by its descriptor's identity."
         )
 
@@ -3927,8 +4010,6 @@ NB_MODULE(_task_interface, m) {
             "clear",
             [](ProvenanceTable &self) {
                 self.entries.clear();
-                self.last_group.clear();
-                self.last_identities.reset();
             }
         )
 
@@ -3947,8 +4028,24 @@ NB_MODULE(_task_interface, m) {
         )
 
         .def(
-            "group_identities", &ProvenanceTable::group_identities, nb::arg("members"),
-            "Collect the identities of an already validated local group."
+            "group_identities",
+            [](const ProvenanceTable &, const nb::list &members) {
+                nb::list identities;
+                for (nb::handle member : members) {
+                    const auto &args = nb::cast<const TaskArgs &>(member);
+                    for (int32_t i = 0; i < args.tensor_count(); ++i)
+                        identities.append(nb::cast(args.tensor(i).buffer.identity, nb::rv_policy::copy));
+                }
+                PyObject *result = PyFrozenSet_New(identities.ptr());
+                if (result == nullptr) throw nb::python_error();
+                return nb::steal<nb::object>(result);
+            },
+            nb::arg("members"), "Return a frozenset of all Buffer identities in the group without validating targets."
+        )
+
+        .def(
+            "_check_group", &ProvenanceTable::check_group, nb::arg("members"), nb::arg("workers"), nb::arg("run"),
+            "Return new and domain identities for a valid group, or None for per-member diagnostics."
         )
 
         .def(
@@ -3957,19 +4054,9 @@ NB_MODULE(_task_interface, m) {
                 const int32_t n = args.tensor_count();
                 for (int32_t i = 0; i < n; ++i) {
                     const BufferDescriptor &d = args.tensor(i).buffer;
-                    const auto backend = static_cast<BackendKind>(d.backend_kind);
-                    if (backend != BackendKind::DEVICE_MALLOC && backend != BackendKind::VMM_WINDOW) continue;
-                    auto it = self.entries.find(d.identity);
-                    if (it == self.entries.end() ||
-                        (it->second.owner_worker_id != target_worker_id &&
-                         std::find(
-                             it->second.mapped_workers.begin(), it->second.mapped_workers.end(), target_worker_id
-                         ) == it->second.mapped_workers.end())) {
-                        return nb::make_tuple(i, PROV_NOT_LIVE);
-                    }
-                    // Authorization and execution consume the same Buffer, so a same-identity
-                    // descriptor with a changed body/backend/extent/access is a different value.
-                    if (!(d == it->second.descriptor)) return nb::make_tuple(i, PROV_DESCRIPTOR_MISMATCH);
+                    bool domain_member = false;
+                    const auto reason = self.check(d, target_worker_id, domain_member);
+                    if (reason >= 0) return nb::make_tuple(i, reason);
                 }
                 return nb::none();
             },
@@ -5089,8 +5176,8 @@ NB_MODULE(_task_interface, m) {
             nb::arg("run_id") = 0, nb::arg("dispatch_id") = 0, nb::arg("owner_instance_id") = nb::bytes(""),
             nb::arg("chip_rank") = 0, nb::arg("capture_index") = 0, nb::arg("task_slot") = 0,
             nb::arg("group_index") = 0, nb::arg("group_size") = 0,
-            "Launch a callable_id from the runtime.so-ABI POD a chip-child mailbox loop built with "
-            "materialize_task_args, so no Python code re-implements the tensor/scalar layout. The identity and "
+            "Launch a callable_id from the runtime.so-ABI POD built by ImportRegistry._materialize_chip_args "
+            "in the chip-child mailbox loop. The identity and "
             "provenance arguments name the submission a diagnostic artifact belongs to; an empty "
             "owner_instance_id states none."
         )
@@ -5479,13 +5566,74 @@ NB_MODULE(_task_interface, m) {
         "ctypes scalar for exact width."
     );
 
+    // ImportRegistry owns this table under its lock. Its values are the live Python
+    // ImportedBuffer objects, so changing or removing a mapping takes effect immediately.
+    using RegisteredImports = std::unordered_map<CanonicalIdentity, nb::object, CanonicalIdentityHash>;
+    nb::bind_map<RegisteredImports, nb::rv_policy::copy>(m, "_RegisteredImports")
+        .def(
+            "get",
+            [](const RegisteredImports &live, const CanonicalIdentity &key) -> nb::object {
+                auto found = live.find(key);
+                if (found == live.end()) return nb::none();
+                return found->second;
+            }
+        )
+        .def(
+            "materialize",
+            [](const RegisteredImports &live, const TaskArgs &args, bool host_mappings, nb::callable resolve) {
+                const nb::str descriptor_key("descriptor"), base_key("base"), space_key("address_space");
+                ChipStorageTaskArgs out;
+                std::exception_ptr conversion_error;
+                const int32_t count = args.tensor_count();
+                for (int32_t i = 0; i < count; ++i) {
+                    // Resolver callbacks can resize the argument vector and invalidate its references.
+                    const auto tensor = args.tensor(i);
+                    const auto request = args.transfer(i);
+                    nb::object imported;
+                    const bool host_fd =
+                        static_cast<BackendKind>(tensor.buffer.backend_kind) == BackendKind::SHARED_FD_SLICE;
+                    if (request != TensorTransfer::MAP && !(host_mappings && host_fd)) {
+                        auto found = live.find(tensor.buffer.identity);
+                        if (found != live.end()) {
+                            auto desc = nb::getattr(found->second, descriptor_key);
+                            if (!desc.is_none() && nb::cast<const BufferDescriptor &>(desc) == tensor.buffer)
+                                imported = found->second;
+                        }
+                    }
+
+                    // A miss can insert a new entry. No iterator survives a call to the resolver.
+                    nb::object binding;
+                    if (!imported.is_valid()) {
+                        binding = resolve(nb::cast(tensor, nb::rv_policy::copy), request);
+                        validate_chip_bindings(args, static_cast<size_t>(count));
+                    }
+                    // Import errors take precedence over conversion errors, including for later arguments.
+                    if (conversion_error) continue;
+                    try {
+                        if (imported.is_valid()) {
+                            out.add_tensor(materialize_one(
+                                tensor, request, nb::cast<uint64_t>(nb::getattr(imported, base_key)),
+                                nb::cast<int>(nb::getattr(imported, space_key)), static_cast<int>(request)
+                            ));
+                        } else {
+                            out.add_tensor(materialize_one(tensor, request, nb::cast<nb::tuple>(binding)));
+                        }
+                    } catch (...) {
+                        conversion_error = std::current_exception();
+                    }
+                }
+                validate_chip_bindings(args, static_cast<size_t>(count));
+                if (conversion_error) std::rethrow_exception(conversion_error);
+                for (int32_t i = 0; i < args.scalar_count(); ++i)
+                    out.add_scalar(args.scalar(i));
+                return out;
+            }
+        );
+
     m.def(
         "materialize_task_args",
         [](const TaskArgs &args, nb::list resolved) -> ChipStorageTaskArgs {
-            if (!args.callable_refs().empty())
-                throw std::invalid_argument("chip arguments cannot carry callable references");
-            if (resolved.size() != static_cast<size_t>(args.tensor_count()))
-                throw std::invalid_argument("materialize: argument binding count mismatch");
+            validate_chip_bindings(args, resolved.size());
             ChipStorageTaskArgs out;
             for (int32_t i = 0; i < args.tensor_count(); i++) {
                 out.add_tensor(materialize_one(args.tensor(i), args.transfer(i), nb::cast<nb::tuple>(resolved[i])));
@@ -5497,7 +5645,7 @@ NB_MODULE(_task_interface, m) {
         },
         nb::arg("args"), nb::arg("resolved"),
         "Materialize a TaskArgs held in this process into the runtime.so-ABI ChipStorageTaskArgs "
-        "POD — the sole path to that POD, whether the args are an L2 leaf's own or a chip child's "
+        "POD, whether the args are an L2 leaf's own or a chip child's "
         "read back from its mailbox with read_args_from_blob. Each tensor "
         "is bound through the corresponding resolved list entry (base, address_space, execution_transfer). "
         "MAP entries require DEVICE/NONE; native requests preserve placement and transfer. "
@@ -5510,6 +5658,7 @@ NB_MODULE(_task_interface, m) {
         [](uint64_t blob_ptr, size_t capacity) -> TaskArgs {
             TaskArgsView view = read_blob(reinterpret_cast<const uint8_t *>(blob_ptr), capacity);
             TaskArgs args;
+            args.reserve(view.tensor_count, view.scalar_count);
             for (int32_t i = 0; i < view.tensor_count; i++) {
                 TensorTransfer request;
                 const Tensor tensor = view.tensors(i, &request);

@@ -1415,11 +1415,11 @@ def test_node_import_reuses_prepared_attachment_row_for_view(corruption):
                 worker._child_alloc.revoke(first.identity)
             else:
                 changes = {"owner_worker_id": 1} if corruption == "wrong_chip" else {"nbytes": snapshot.nbytes + 64}
-                worker._child_alloc.register(replace(snapshot, **changes))
+                worker._child_alloc.register(replace(snapshot, **changes), domain_member=True)
             with pytest.raises(ValueError, match="registered backing"):
                 worker._commit_global_domain_node(commit)
             assert state.phase is GlobalDomainPhase.IMPORT and not state.view.committed
-            worker._child_alloc.register(snapshot)
+            worker._child_alloc.register(snapshot, domain_member=True)
         backings = worker._commit_global_domain_node(commit)
         assert state.view.committed
         worker._import_global_domain_node(imported, 0)

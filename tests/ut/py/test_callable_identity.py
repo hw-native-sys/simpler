@@ -534,7 +534,7 @@ def test_next_level_submit_requires_valid_explicit_targets():
         orch.submit_next_level_group(handle, [TaskArgs()], workers=[-1])
     for worker in (True, 1.0, "1"):
         with pytest.raises(TypeError, match="integer"):
-            orch.submit_next_level_group(handle, [TaskArgs()], workers=[worker])
+            orch.submit_next_level_group(handle, [TaskArgs()], workers=[cast(int, worker)])
     with pytest.raises(ValueError, match="duplicate"):
         orch.submit_next_level_group(handle, [TaskArgs(), TaskArgs()], workers=[0, 0])
 
@@ -2230,10 +2230,10 @@ def test_l4_mailbox_rollback_exception_keeps_registration_error(caplog):
 @pytest.mark.parametrize("rollback", [False, True], ids=["unregister", "rollback"])
 def test_l4_rejects_child_isolated_during_submission(monkeypatch, transport, group, rollback):
     worker, scheduler, task, _, isolate = _l4_with_failed_chip_cleanup(transport, rollback=rollback)
-    acquire = worker._acquire_child_resources
+    prepare = worker._prepare_child_resources
 
-    def acquire_then_isolate(args, worker_id, **kwargs):
-        acquire(args, worker_id, **kwargs)
+    def prepare_then_isolate(args, worker_id, local_mappings, **kwargs):
+        prepare(args, worker_id, local_mappings, **kwargs)
         if worker_id == 0:
             executor.submit(isolate).result(timeout=5)
 
@@ -2248,7 +2248,7 @@ def test_l4_rejects_child_isolated_during_submission(monkeypatch, transport, gro
         orch.submit_next_level(task, TaskArgs(), worker=2)
 
     with ThreadPoolExecutor(max_workers=1) as executor:
-        monkeypatch.setattr(worker, "_acquire_child_resources", acquire_then_isolate)
+        monkeypatch.setattr(worker, "_prepare_child_resources", prepare_then_isolate)
         worker.run(graph)
     scheduler.submit_next_level.assert_called_once()
 

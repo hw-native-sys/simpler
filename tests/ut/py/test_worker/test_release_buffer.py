@@ -36,7 +36,7 @@ from simpler.buffer import (
 from simpler.host_ddr import _live_registries
 from simpler.orchestrator import Orchestrator
 from simpler.remote_l3_protocol import ControlName
-from simpler.task_interface import ArgDirection, CallConfig, ChipCallable, SpmdTaskArgs, TaskArgs
+from simpler.task_interface import ArgDirection, CallConfig, ChipCallable, CommDomainHandle, SpmdTaskArgs, TaskArgs
 from simpler.worker import RunHandle, Worker, _Lifecycle, _RunResources
 
 from ._harness import ObservedCondition, _FakeChipImpl, fake_chip_l3
@@ -180,6 +180,82 @@ class TestTouchedIdentityTracking:
             assert first_run.touched_identities == expected
         finally:
             host.close()
+
+    def test_group_accumulates_only_new_backings_and_rechecks_each_rank(self, monkeypatch):
+        w = _l3()
+        w._chip_shms = [object(), object()]
+        orch = _fake_orchestrator(w, monkeypatch)
+        w._building_run_resources = _RunResources()
+        touched = w._building_run_resources.touched_identities
+        rotating = [wrap_device_malloc(i * 0x1000, 64, _OID, i, owner_worker_id=0) for i in range(1, 5)]
+        shared = wrap_device_malloc(0x5000, 64, _OID, 5, owner_worker_id=1)
+        with w._child_prov_lock:
+            for buf in [*rotating, shared]:
+                w._record_device_alloc(buf)
+        for i in (0, 1, 2, 0):
+            members = [_buffer_args(rotating[i]), _buffer_args(shared)]
+            orch.submit_next_level_group(object(), members, workers=[0, 1])
+            with w._child_prov_lock:
+                pending = w._check_group_allocations_locked(members, [0, 1])
+            assert pending is not None and len(pending) == 0
+        expected = {buf.identity for buf in (*rotating[:3], shared)}
+        assert touched == expected
+        # A previously used identity cannot be moved to an unauthorized rank.
+        invalid = [_buffer_args(rotating[3]), _buffer_args(rotating[0])]
+        with pytest.raises(ValueError, match="target worker 1"):
+            orch.submit_next_level_group(object(), invalid, workers=[0, 1])
+        assert touched == expected
+        with w._child_prov_lock:
+            w._drop_device_alloc(shared.identity)
+        with pytest.raises(ValueError, match="wrong worker, or stale"):
+            orch.submit_next_level_group(object(), members, workers=[0, 1])
+        assert touched == expected
+        assert orch._o.submit_next_level_group.call_count == 4
+
+    @pytest.mark.parametrize("extra_members", [0, 8])
+    def test_group_repeat_domain_check_fails_before_adding_another_buffer(self, monkeypatch, extra_members):
+        w = _l3()
+        w._chip_shms = [object(), object()]
+        orch = _fake_orchestrator(w, monkeypatch)
+        w._building_run_resources = _RunResources()
+        first = wrap_device_malloc(0x1000, 64, _OID, 1, owner_worker_id=0)
+        second = wrap_device_malloc(0x2000, 64, _OID, 2, owner_worker_id=0)
+        window = wrap_device_malloc(0x3000, 64, _OID, 3, owner_worker_id=1)
+        with w._child_prov_lock:
+            w._record_device_alloc(first)
+            w._record_device_alloc(second)
+            w._record_device_alloc(window, domain_allocation_id=7)
+            w._domain_members[7].update(CanonicalIdentity(_OID, i + 4, 1) for i in range(extra_members))
+        domain = CommDomainHandle(
+            name="domain", workers=(0, 1), contexts={}, allocation_id=7, _release_fn=lambda _handle: None
+        )
+        w._live_domains["domain"] = domain
+        orch.submit_next_level_group(object(), [_buffer_args(first), _buffer_args(window)], workers=[0, 1])
+        domain._request_required = True
+        with pytest.raises(RuntimeError, match="requires domain.request"):
+            orch.submit_next_level_group(object(), [_buffer_args(second), _buffer_args(window)], workers=[0, 1])
+        assert w._building_run_resources.touched_identities == {first.identity, window.identity}
+        assert orch._o.submit_next_level_group.call_count == 1
+        w._live_domains.clear()
+
+    def test_small_group_probes_large_domain_by_identity(self, monkeypatch):
+        class LargeDomain(set):
+            def __iter__(self):
+                pytest.fail("small Group scanned the entire domain")
+
+        w = _l3()
+        w._chip_shms = [object(), object()]
+        orch = _fake_orchestrator(w, monkeypatch)
+        w._building_run_resources = _RunResources()
+        first = wrap_device_malloc(0x1000, 64, _OID, 1, owner_worker_id=0)
+        second = wrap_device_malloc(0x2000, 64, _OID, 2, owner_worker_id=1)
+        with w._child_prov_lock:
+            w._record_device_alloc(first)
+            w._record_device_alloc(second)
+            w._domain_members[7] = LargeDomain(CanonicalIdentity(_OID, i, 1) for i in range(3, 1003))
+        for _ in range(2):
+            orch.submit_next_level_group(object(), [_buffer_args(first), _buffer_args(second)], workers=[0, 1])
+        assert w._building_run_resources.touched_identities == {first.identity, second.identity}
 
     @pytest.mark.parametrize("template", [True, False], ids=["spmd", "explicit"])
     def test_group_file_backed_heap_slices_follow_the_allocating_scope(self, monkeypatch, template):
@@ -619,7 +695,7 @@ class TestReleaseBuffer:
                     w._accepted_run_handles.add(handle)
                 entered_callback.set()
                 proceed.wait(timeout=5)  # simulates the callback still building its graph
-                # simulates submit_next_level's _record_touched_identities -- _submit_mu held
+                # simulates submit_next_level's _record_submission_uses -- _submit_mu held
                 # continuously from before the handle is visible until this point, exactly as
                 # _submit_l3_locked holds it across the whole orchestration callback.
                 resources.touched_identities.add(buf.identity)

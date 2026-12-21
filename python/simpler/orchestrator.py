@@ -480,9 +480,10 @@ class Orchestrator:
         if target_namespace != "REMOTE_TASK_DISPATCHER" and self._worker is not None:
             self._worker._require_local_next_level_target(cpp_worker_id, api="submit_next_level")
         c_args, explicit_remote_sidecar = _split_next_level_args(args)
+        context_domains = []
         if explicit_remote_sidecar is not None and self._worker is not None:
             c_args, explicit_remote_sidecar = self._worker._bind_domain_contexts(
-                c_args, explicit_remote_sidecar, cpp_worker_id
+                c_args, explicit_remote_sidecar, cpp_worker_id, context_domains
             )
         if target_namespace == "REMOTE_TASK_DISPATCHER" or remote_chip:
             if remote_chip:
@@ -496,19 +497,25 @@ class Orchestrator:
                 raise TypeError("RemoteTensorRef is only supported for RemoteCallable NEXT_LEVEL submits")
             remote_sidecar = None
         worker = self._worker
+        ccu_domains = None
         if worker is not None and ccu_bindings is not None:
-            c_args = worker._prepare_ccu_submission([cpp_worker_id], [c_args], ccu_bindings=ccu_bindings)[0]
+            (c_args,), ccu_domains = worker._prepare_ccu_submission(
+                [cpp_worker_id], [c_args], ccu_bindings=ccu_bindings
+            )
+        local_mappings = []
         if worker is not None:
-            worker._acquire_child_resources(
-                c_args, cpp_worker_id, device_target=target_namespace == "LOCAL_CHIP", mpi_chip=remote_chip
+            worker._prepare_child_resources(
+                c_args,
+                cpp_worker_id,
+                local_mappings,
+                device_target=target_namespace == "LOCAL_CHIP",
+                mpi_chip=remote_chip,
             )
         # Provenance validation precedes run ownership publication. Once a remote
         # ref is published, only the run fence may release it because the native
         # submit can commit before an exception reaches Python.
         needs_prov = worker is not None and worker._names_device_allocation(c_args)
-        prov_guard: Any = contextlib.nullcontext()
-        if worker is not None and needs_prov:
-            prov_guard = worker._child_prov_lock
+        prov_guard: Any = worker._child_prov_lock if worker is not None and needs_prov else contextlib.nullcontext()
         with prov_guard:
             if worker is not None and needs_prov:
                 worker._child_prov_check_dispatch_locked(c_args, cpp_worker_id, api="submit_next_level")
@@ -522,8 +529,13 @@ class Orchestrator:
             bound = [c_args]
             bind_arguments(self._worker, (cpp_worker_id,), bound, (args,))
             c_args = bound[0]
-            if worker is not None and remote_sidecar is not None:
-                with worker._prepare_mpi_submission((remote_sidecar,)) as pending:
+            views = (
+                worker._prepare_mpi_submission((remote_sidecar,))
+                if worker is not None and remote_sidecar is not None
+                else contextlib.nullcontext()
+            )
+            with views as pending:
+                if worker is not None and remote_sidecar is not None:
                     if remote_chip or (
                         target_namespace == "REMOTE_TASK_DISPATCHER" and worker._mpi_l3_stages_host(cpp_worker_id)
                     ):
@@ -533,8 +545,14 @@ class Orchestrator:
                     if remote_chip:
                         chip = worker._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP").target
                         remote_sidecar = _with_mpi_host_directions(c_args, remote_sidecar, chip)
-            if worker is not None:
-                worker._record_touched_identities(c_args, provenance_locked=needs_prov)
+                if worker is not None:
+                    worker._record_submission_uses(
+                        [c_args],
+                        context_domains,
+                        ccu_domains,
+                        provenance_locked=needs_prov,
+                        local_mappings=local_mappings,
+                    )
             with _admit_next_level_submission(worker, callable_handle, (cpp_worker_id,)):
                 return self._o.submit_next_level(
                     digest,
@@ -548,7 +566,9 @@ class Orchestrator:
                     completion,
                 )
 
-    def _expand_spmd(self, args: SpmdTaskArgs, workers: list[int], remote_chips: list[bool]) -> list[TaskArgs]:
+    def _expand_spmd(
+        self, args: SpmdTaskArgs, workers: list[int], remote_chips: list[bool], context_domains: list[CommDomainHandle]
+    ) -> list[TaskArgs]:
         direct_mpi = any(remote_chips)
         if direct_mpi:
             assert self._worker is not None
@@ -562,13 +582,12 @@ class Orchestrator:
                 if target >= len(self._worker._chip_shms):
                     raise ValueError(f"SpmdTaskArgs rank {rank}: no local CHIP worker {target}")
 
-        # Each unique domain is looked up once per submission. The lookup
-        # checks its generation and enrolls its lifetime in the current run.
+        # Resolve each generation once. Expansion may still fail on a later rank.
         plan, domains = args._submission_snapshot()
         contexts = []
         for domain, (_, ref) in domains:
             domain._require_ready()
-            if self.get_domain(ref) is not domain:
+            if self._lookup_domain(ref, context_domains) is not domain:
                 raise ValueError(f"SpmdTaskArgs: stale or foreign domain {domain.name!r}")
             if direct_mpi:
                 # L2 resolves its own addresses from the same sidecars as an explicit Group.
@@ -649,17 +668,18 @@ class Orchestrator:
         remote_chips = [self._worker is not None and self._worker._is_remote_chip(w) for w in worker_ids]
         if ccu_bindings is not None and any(remote_chips):
             raise ValueError("ccu_bindings require local CHIP submissions")
+        context_domains = []
         if isinstance(args_list, SpmdTaskArgs):
             if target_namespace != "LOCAL_CHIP":
                 raise ValueError("SpmdTaskArgs requires an L3-to-L2 CHIP submission")
-            args_list = self._expand_spmd(args_list, worker_ids, remote_chips)
+            args_list = self._expand_spmd(args_list, worker_ids, remote_chips, context_domains)
         c_args_list = []
         explicit_remote_sidecars = []
         has_explicit_remote_sidecar = False
         for args, target_id in zip(args_list, worker_ids):
             c_args, sidecar = _split_next_level_args(args)
             if sidecar is not None and self._worker is not None:
-                c_args, sidecar = self._worker._bind_domain_contexts(c_args, sidecar, target_id)
+                c_args, sidecar = self._worker._bind_domain_contexts(c_args, sidecar, target_id, context_domains)
             c_args_list.append(c_args)
             explicit_remote_sidecars.append(sidecar)
             has_explicit_remote_sidecar = has_explicit_remote_sidecar or sidecar is not None
@@ -703,28 +723,40 @@ class Orchestrator:
         local_group = target_namespace == "LOCAL_CHIP" and remote_sidecars is None
         if worker is not None and local_group:
             worker._check_group_host_sources(_group_host_sources(c_args_list), worker_ids, template)
+        ccu_domains = None
         if worker is not None and ccu_bindings is not None:
-            c_args_list = worker._prepare_ccu_submission(worker_ids, c_args_list, ccu_bindings=ccu_bindings)
+            c_args_list, ccu_domains = worker._prepare_ccu_submission(
+                worker_ids, c_args_list, ccu_bindings=ccu_bindings
+            )
         member_checks: list[tuple[int, TaskArgs]] = []
+        local_mappings = []
         if worker is not None:
             for g, c_args in enumerate(c_args_list):
-                worker._acquire_child_resources(
-                    c_args, worker_ids[g], device_target=target_namespace == "LOCAL_CHIP", mpi_chip=remote_chips[g]
+                worker._prepare_child_resources(
+                    c_args,
+                    worker_ids[g],
+                    local_mappings,
+                    device_target=target_namespace == "LOCAL_CHIP",
+                    mpi_chip=remote_chips[g],
                 )
                 if worker._names_device_allocation(c_args):
                     member_checks.append((g, c_args))
-        prov_guard: Any = (
-            worker._child_prov_lock if (worker is not None and member_checks) else contextlib.nullcontext()
-        )
+        needs_prov = bool(member_checks or ccu_domains)
+        prov_guard: Any = worker._child_prov_lock if worker is not None and needs_prov else contextlib.nullcontext()
         with prov_guard:
+            group_uses = None
+            if worker is not None and local_group and needs_prov:
+                group_uses = worker._check_group_allocations_locked(c_args_list, worker_ids)
             for index, c_args in member_checks:
                 assert worker is not None
-                worker._child_prov_check_dispatch_locked(
-                    c_args,
-                    worker_ids[index],
-                    api="submit_next_level_group",
-                    spmd=(index, template) if template is not None else None,
-                )
+                # A rejected group needs the original rank and argument diagnostics.
+                if group_uses is None:
+                    worker._child_prov_check_dispatch_locked(
+                        c_args,
+                        worker_ids[index],
+                        api="submit_next_level_group",
+                        spmd=(index, template) if template is not None else None,
+                    )
                 prepared = worker._prepare_buffer_references(
                     c_args, remote_sidecars[index] if remote_sidecars is not None else None, worker_ids[index]
                 )
@@ -738,8 +770,13 @@ class Orchestrator:
                         worker_ids[index],
                     )
             bind_arguments(self._worker, worker_ids, c_args_list, args_list)
-            if worker is not None and remote_sidecars is not None:
-                with worker._prepare_mpi_submission(remote_sidecars) as pending:
+            views = (
+                worker._prepare_mpi_submission(remote_sidecars)
+                if worker is not None and remote_sidecars is not None
+                else contextlib.nullcontext()
+            )
+            with views as pending:
+                if worker is not None and remote_sidecars is not None:
                     for index, worker_id in enumerate(worker_ids):
                         if remote_chips[index] or (
                             target_namespace == "REMOTE_TASK_DISPATCHER" and worker._mpi_l3_stages_host(worker_id)
@@ -756,12 +793,15 @@ class Orchestrator:
                                 remote_sidecars[index] = _with_mpi_host_directions(
                                     c_args_list[index], remote_sidecars[index], chip
                                 )
-            if worker is not None:
-                if local_group and member_checks:
-                    worker._record_group_identities_locked(c_args_list)
-                else:
-                    for c_args in c_args_list:
-                        worker._record_touched_identities(c_args, provenance_locked=bool(member_checks))
+                if worker is not None:
+                    worker._record_submission_uses(
+                        c_args_list,
+                        context_domains,
+                        ccu_domains,
+                        pending=group_uses,
+                        provenance_locked=needs_prov,
+                        local_mappings=local_mappings,
+                    )
             with _admit_next_level_submission(worker, callable_handle, worker_ids):
                 return self._o.submit_next_level_group(
                     digest, kind, target_namespace, c_args_list, cfg, worker_ids, worker_id_sets, remote_sidecars
@@ -808,7 +848,7 @@ class Orchestrator:
         _reject_device_args(args, kind="orch.submit_sub")
         if self._worker is not None:
             (args,) = self._worker._bind_mpi_subworker_buffers([args])
-            self._worker._record_touched_identities(args)
+            self._worker._record_submission_uses([args])
         _admit_task_submission(self._worker, callable_handle)
         self._o.submit_sub(digest, kind, target_namespace, args, worker, completion)
 
@@ -826,8 +866,7 @@ class Orchestrator:
             _reject_device_args(args, kind="orch.submit_sub_group")
         if self._worker is not None:
             args_list = self._worker._bind_mpi_subworker_buffers(args_list)
-            for args in args_list:
-                self._worker._record_touched_identities(args)
+            self._worker._record_submission_uses(args_list)
         _admit_task_submission(self._worker, callable_handle)
         self._o.submit_sub_group(digest, kind, target_namespace, args_list)
 
@@ -980,14 +1019,18 @@ class Orchestrator:
         with worker._child_prov_lock:
             for child, args in inputs:
                 worker._child_prov_check_dispatch_locked(args, child, api="retain_device_inputs")
-            for _, args in inputs:
-                worker._record_touched_identities(args, provenance_locked=True)
+            worker._record_submission_uses([args for _, args in inputs], provenance_locked=True)
 
     def get_domain(self, name: str | CommDomainRef) -> CommDomainHandle:
         """Look up an owned domain by name or ref, or borrow an already-granted domain by ref."""
+        return self._lookup_domain(name, None)
+
+    def _lookup_domain(
+        self, name: str | CommDomainRef, context_domains: list[CommDomainHandle] | None
+    ) -> CommDomainHandle:
         if self._worker is None:
             raise RuntimeError("get_domain requires an Orchestrator bound to a Worker")
-        return self._worker._get_domain(name)
+        return self._worker._get_domain(name, context_domains)
 
     def release_domain(self, handle: CommDomainHandle) -> None:
         """Release a domain through its creating Worker's completion fence."""

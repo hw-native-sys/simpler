@@ -14,13 +14,15 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import MagicMock
 
 import pytest
 import simpler.worker as worker_module
+from simpler.buffer import wrap_device_malloc
 from simpler.ccu import CcuRegistrationHandle, ChipCcuRunSet
-from simpler.orchestrator import Orchestrator
-from simpler.task_interface import CallConfig, ChipCallable, CommDomainHandle, TaskArgs
-from simpler.worker import CallableHandle, Worker, _RunResources
+from simpler.orchestrator import Orchestrator, _callback_run
+from simpler.task_interface import ArgDirection, CallConfig, ChipCallable, CommDomainHandle, DataType, TaskArgs
+from simpler.worker import CallableHandle, RunHandle, Worker, _RunResources
 
 
 def worker(ids=(0, 1, 2)):
@@ -35,8 +37,6 @@ def worker(ids=(0, 1, 2)):
         ),
         _use_domain=lambda domain: None,
         _check_domain_request=Worker._check_domain_request,
-        _record_touched_identities=lambda args: None,
-        _enroll_domain_uses=lambda resources: None,
         _control_admission=lambda api: nullcontext(),
         _operation_lease=lambda *a, **k: nullcontext(),
     )
@@ -69,22 +69,91 @@ def test_multidomain_bindings_ignore_repeated_scalar_contexts_and_preserve_argum
     args = TaskArgs()
     args.add_scalar(99)
     args.add_scalar(99)
-    actual = Worker._prepare_ccu_submission(cast(Worker, owner), [2], [args], ccu_bindings=bindings)[0]
+    (actual,), domains = Worker._prepare_ccu_submission(cast(Worker, owner), [2], [args], ccu_bindings=bindings)
     assert actual.ccu_bindings() == [(7, 12, 0), (8, 22, 0)]
     assert actual.scalar_count() == 2
     assert actual.scalar(0) == actual.scalar(1) == 99
     assert args.ccu_bindings() == []
-    assert set(owner._building_run_resources.ccu_domains) == {7, 8}
+    assert domains == {7: first, 8: second}
 
 
 def test_rank_plan_can_use_a_subset_without_launching_other_members():
     owner = worker()
     binding = registration(owner, domain())
-    actual = Worker._prepare_ccu_submission(
+    actual, _ = Worker._prepare_ccu_submission(
         cast(Worker, owner), [2, 0], [TaskArgs(), TaskArgs()], ccu_bindings={2: (binding, binding), 0: ()}
     )
     assert actual[0].ccu_bindings() == [(7, 12, 0)]
     assert actual[1].ccu_bindings() == []
+
+
+@pytest.mark.parametrize("group", [False, True], ids=["single", "group"])
+@pytest.mark.parametrize("failure", ["wrong_target", "operand_domain", "ccu_domain", None])
+def test_ccu_buffers_and_binding_only_domain_published_after_validation(group, failure):
+    owner = Worker(level=3, platform="a5", runtime="host_build_graph", device_ids=[0, 1], num_sub_workers=0)
+    target = owner.register(
+        ChipCallable.build(
+            signature=[ArgDirection.IN], func_name="read", binary=b"orch", children=[], ccu_modules=[b"m"]
+        )
+    )
+    owner._chip_shms = [None, None]
+    owner._lifecycle = worker_module._Lifecycle.READY
+    native = MagicMock()
+    owner._worker = native
+    orch = Orchestrator(native, owner)
+    run = RunHandle(owner, run_id=1, keepalive=())
+    owner._accepted_run_handles.add(run)
+    owner._building_run_resources = run._resources
+    dom = domain(members=(0, 1))
+    bindings = {rank: [registration(owner, dom, worker_id=rank)] for rank in (0, 1)}
+    if failure == "ccu_domain":
+        other = domain(8, (0, 1))
+        other._request_required = True
+        bindings[1].append(registration(owner, other, worker_id=1))
+    cfg = CallConfig()
+    cfg.outer_calendar_hash = 0
+    first = wrap_device_malloc(0x1000, 64, owner._owner_instance_id, 1, owner_worker_id=0)
+    second = wrap_device_malloc(0x2000, 64, owner._owner_instance_id, 2, owner_worker_id=1)
+    with owner._child_prov_lock:
+        owner._record_device_alloc(first)
+        if failure == "operand_domain":
+            operand = domain(8, (0, 1))
+            operand._request_required = True
+            owner._live_domains["operand"] = operand
+            owner._record_device_alloc(second, domain_allocation_id=8)
+        else:
+            owner._record_device_alloc(second)
+    members = [TaskArgs(), TaskArgs()]
+    for args, buffer in zip(members, (first, second)):
+        args.add_tensor(buffer.tensor((16,), DataType.FLOAT32))
+
+    def submit():
+        last = members[0] if failure == "wrong_target" else members[1]
+        if group:
+            orch.submit_next_level_group(target, [members[0], last], cfg, workers=[0, 1], ccu_bindings=bindings)
+        else:
+            orch.submit_next_level(target, last, cfg, worker=1, ccu_bindings=bindings[1])
+
+    dispatch = native.submit_next_level_group if group else native.submit_next_level
+    with _callback_run(1, owner):
+        if failure:
+            error = ValueError if failure == "wrong_target" else RuntimeError
+            message = "target worker 1" if failure == "wrong_target" else "requires domain.request"
+            with pytest.raises(error, match=message):
+                submit()
+            dispatch.assert_not_called()
+            assert not run._resources.touched_identities
+            orch.free(first)
+            native.free.assert_called_once_with(0, first.base)
+            assert not run._resources.ccu_domains and not run._resources.live_domains
+        else:
+            submit()
+            dispatch.assert_called_once()
+            assert run._resources.ccu_domains.get(dom.allocation_id) is dom
+            assert run._resources.live_domains.get(dom.name) is dom
+            for buffer in (first, second) if group else (second,):
+                with pytest.raises(RuntimeError, match="in-flight run"):
+                    orch.free(buffer)
 
 
 @pytest.mark.parametrize("failure", ["released", "owner", "generation", "rank", "other_member"])

@@ -84,6 +84,32 @@ TEST(CallerDeviceBuffers, AnInteriorSpanResolvesToItsContainingAllocation) {
     EXPECT_FALSE(buffers.resolve(kBase, 0, &allocation));
 }
 
+TEST(CallerDeviceBuffers, AdjacentDomainAndCallerSpansRetainTheirOwnBoundsAndLifetimes) {
+    CallerDeviceBuffers buffers;
+    const auto domain = span(kBase + kSize, kSize);
+    ASSERT_TRUE(buffers.register_domain_owner(1, 1, &domain, 1));
+    buffers.record(at(kBase), kSize);
+    buffers.record(at(kBase + 3 * kSize), kSize);
+    CallerDeviceBuffers::Allocation allocation{};
+    ASSERT_TRUE(buffers.resolve(domain.addr, 1, &allocation));
+    EXPECT_EQ(allocation.base, domain.addr);
+    EXPECT_FALSE(buffers.resolve(domain.addr - 1, 2, &allocation));
+    EXPECT_FALSE(buffers.resolve(domain.addr + kSize, 1, &allocation));
+
+    const auto last_byte = span(domain.addr - 1, 1);
+    ASSERT_TRUE(buffers.borrow(kRunA, &last_byte, 1));
+    ASSERT_TRUE(buffers.declare_writes(kRunA, &last_byte, 1));
+    EXPECT_TRUE(buffers.written_by_other_run(kRunB, kBase, 1));
+    EXPECT_FALSE(buffers.written_by_other_run(kRunB, domain.addr, 1));
+    ASSERT_TRUE(buffers.begin_domain_release(1, 1));
+    EXPECT_THROW(buffers.borrow(kRunB, &domain, 1), std::runtime_error);
+    ASSERT_TRUE(buffers.finish_domain_release(1, 1));
+    EXPECT_FALSE(buffers.resolve(domain.addr, 1, &allocation));
+    EXPECT_FALSE(buffers.forget_if_unborrowed(at(kBase)));
+    buffers.release(kRunA, false);
+    EXPECT_TRUE(buffers.forget_if_unborrowed(at(kBase)));
+}
+
 TEST(CallerDeviceBuffers, UnknownSpansRefuseJoiningButRetainKnownAllocations) {
     for (bool unknown_first : {false, true}) {
         for (bool keep : {false, true}) {

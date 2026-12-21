@@ -168,8 +168,7 @@ def _materialize_chip_task_args(args: TaskArgs, registry: ImportRegistry) -> Chi
     if not isinstance(args, TaskArgs):
         raise TypeError("chip argument materialization requires address-free TaskArgs")
     _require_data_args(args)
-    resolved = registry.materialize_args(args)
-    return _ti_module.materialize_task_args(args, resolved)
+    return registry._materialize_chip_args(args)
 
 
 def _assert_bindings_match_source_tree() -> None:
