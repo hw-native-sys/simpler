@@ -151,10 +151,29 @@ public:
     void wait(const void *owner = nullptr) {
         std::unique_lock<std::mutex> lock(mutex_);
         if (is_worker_thread_locked(std::this_thread::get_id())) return;
-        wait_cv_.wait(lock, [&]() {
+        auto done = [&]() {
             if (owner != nullptr) return !has_pending_owner_locked(owner);
             return job_count_ == 0 && active_jobs_ == 0;
+        };
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
+        bool entered_wait = false;
+        wait_cv_.wait(lock, [&]() {
+            if (done()) return true;
+            if (!entered_wait) {
+                entered_wait = true;
+                ++test_wait_blocking_count_;
+            }
+            test_last_wait_false_pending_owners_ = pending_by_owner_.size();
+            test_observer_cv_.notify_all();
+            return false;
         });
+        if (entered_wait) {
+            --test_wait_blocking_count_;
+            test_observer_cv_.notify_all();
+        }
+#else
+        wait_cv_.wait(lock, done);
+#endif
     }
 
     // Sum of every recording worker's CPU time. Differencing this across a phase says
@@ -255,6 +274,9 @@ private:
 
     bool create_worker_locked() {
         if (stopping_ || workers_.size() >= kMaxWorkerCount) return false;
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
+        if (test_fail_worker_creation_) return false;
+#endif
         try {
             workers_.emplace_back([this]() {
                 run();
@@ -319,6 +341,9 @@ private:
                 const bool owner_drained = finish_owner_locked(current.owner);
                 const bool pool_idle = job_count_ == 0 && active_jobs_ == 0;
                 notify_waiters = owner_drained || pool_idle;
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
+                test_observer_cv_.notify_all();
+#endif
             }
             if (notify_waiters) wait_cv_.notify_all();
         }
@@ -338,18 +363,52 @@ public:
                 std::terminate();
             }
             if (stopping_) {
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
+                bool entered_wait = false;
+                wait_cv_.wait(lock, [&] {
+                    if (stopped_) return true;
+                    if (!entered_wait) {
+                        entered_wait = true;
+                        ++test_shutdown_follower_waiting_count_;
+                        test_observer_cv_.notify_all();
+                    }
+                    return false;
+                });
+                if (entered_wait) {
+                    --test_shutdown_follower_waiting_count_;
+                    test_observer_cv_.notify_all();
+                }
+#else
                 wait_cv_.wait(lock, [&] {
                     return stopped_;
                 });
+#endif
                 return;
             }
             stopping_ = true;
             wait_cv_.notify_all();
             if (job_count_ != 0 || active_jobs_ != 0) {
                 worker_cv_.notify_all();
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
+                bool entered_drain_wait = false;
+                wait_cv_.wait(lock, [&] {
+                    if (job_count_ == 0 && active_jobs_ == 0) return true;
+                    if (!entered_drain_wait) {
+                        entered_drain_wait = true;
+                        ++test_shutdown_leader_draining_count_;
+                        test_observer_cv_.notify_all();
+                    }
+                    return false;
+                });
+                if (entered_drain_wait) {
+                    --test_shutdown_leader_draining_count_;
+                    test_observer_cv_.notify_all();
+                }
+#else
                 wait_cv_.wait(lock, [&] {
                     return job_count_ == 0 && active_jobs_ == 0;
                 });
+#endif
             }
             // The handles leave workers_ under the lock and are joined without it.
             // Joining while holding mutex_ deadlocks: a worker reacquires it inside
@@ -387,6 +446,15 @@ private:
     size_t ready_workers_{0};
     size_t active_jobs_{0};
     bool stopping_{false};
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
+    friend struct GraphAsyncRecordingStateTestPeer;
+    std::condition_variable test_observer_cv_;
+    size_t test_wait_blocking_count_{0};
+    std::optional<size_t> test_last_wait_false_pending_owners_;
+    size_t test_shutdown_leader_draining_count_{0};
+    size_t test_shutdown_follower_waiting_count_{0};
+    bool test_fail_worker_creation_{false};
+#endif
 };
 
 /**
