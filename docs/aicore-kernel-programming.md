@@ -192,7 +192,7 @@ shared by every incore kernel on the Worker:
 | `get_block_idx(args)` | logical block index in `[0, block_num)` | per-dispatch | `LocalContext.block_idx` |
 | `get_block_num(args)` | total logical blocks for this task | per-dispatch | `LocalContext.block_num` |
 | `get_sub_block_id(args)` | AIV lane in cluster (0 = AIV0, 1 = AIV1) | per-core, init once | `GlobalContext.sub_block_id` |
-| `get_dma_workspace(args, kind)` | engine workspace GM pointer, or `nullptr` | Worker lifetime | A5 HBG uses `PercounterControl`. TMR and A2/A3 HBG use `GlobalContext`. |
+| `get_dma_workspace(args, DMA_WORKSPACE_SDMA)` | SDMA workspace GM pointer, or `nullptr` | Worker lifetime | A5 HBG uses `PercounterControl`. TMR and A2/A3 HBG use `GlobalContext`. |
 | `get_l2_cache_offset(args)` | distance to this device's nocache GM alias, or zero | Worker init | `GlobalContext.l2_cache_offset` |
 
 `sub_block_id` is **only meaningful for AIV kernels in MIX tasks**.
@@ -206,9 +206,9 @@ startup, based on each core's position in its cluster
 (`scheduler_cold_path.cpp::SchedulerContext::init`).
 
 An owned program Worker on A2/A3 or A5 initializes the SDMA workspace before
-the first run. TMR and A2/A3 HBG copy the resident DMA workspace addresses
-into each core's `GlobalContext`. On A5 HBG the AICPU publishes the slots
-in `PercounterControl` before START. The kernel reads them through its lane's
+the first run. TMR and A2/A3 HBG copy the SDMA address into each core's
+`GlobalContext`. On A5 HBG the AICPU publishes the address in
+`PercounterControl` before START. The kernel reads it through its lane's
 image pointer, even for tasks that never request deferred completion.
 
 Use `get_dma_workspace(args, DMA_WORKSPACE_SDMA)` for local prefetch without
@@ -217,6 +217,9 @@ and [TMR example](../examples/a5/tensormap_and_ringbuffer/prefetch_async_demo/)
 exercise address injection with inert scratch. For peer SDMA, request
 [`workspace_engines=("sdma",)`](comm-domain.md#sdma-workspace-and-peer-access)
 on a supported domain and read `comm_workspace<CommWorkspaceKind::SDMA>(*ctx)`.
+URMA and RDMA workspaces belong to their communication domains. Read them
+from the corresponding `CommContext` with `comm_workspace<CommWorkspaceKind::URMA>(*ctx)`
+or `comm_workspace<CommWorkspaceKind::RDMA>(*ctx)`.
 
 Every event submitted through the workspace must be waited
 before the kernel returns or registered with the runtime's deferred-completion

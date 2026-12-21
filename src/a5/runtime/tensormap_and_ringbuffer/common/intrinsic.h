@@ -20,9 +20,8 @@
  *        (0 = AIV0/left, 1 = AIV1/right).  Initialized once at runtime
  *        startup based on each core's cluster position; never changes.
  *        Only meaningful for AIV kernels in MIX tasks.
- *      - dma_workspace : optional per-engine device addresses copied from the
- *        resident runtime config when the scheduler starts. A declaring
- *        callable is provisioned before that scheduler run begins.
+ *      - dma_workspace : the Worker provisions SDMA at initialization. The
+ *        scheduler copies its address from the resident runtime config.
  *
  *   2. Local per-dispatch context (changes each dispatch):
  *      - block_idx : which logical block the current worker is executing
@@ -182,14 +181,9 @@ static __aicore__ inline int32_t get_sub_block_id(__gm__ int64_t *args) {
 }
 
 /**
- * Return the device-global async-DMA workspace address for one engine kind
- * (see DmaWorkspaceKind), or nullptr when unavailable. Runtime-provided (like
- * get_block_idx): the host provisions each engine once per device and the
- * scheduler injects the addresses into every core's context, so kernels bind
- * the workspace to pto.tprefetch_async / SDMA / URMA sessions without threading
- * it as a user arg. A declaring callable is rejected before dispatch unless its
- * provider is supported and provisioning succeeds; nullptr is reserved for an
- * invalid kind or an unavailable slot and must not be used to submit DMA work.
+ * Return the Worker's SDMA workspace for DMA_WORKSPACE_SDMA, or nullptr for
+ * an invalid kind or unavailable workspace. Use comm_workspace on the
+ * communication domain's CommContext for URMA and RDMA.
  */
 static __aicore__ inline __gm__ uint8_t *get_dma_workspace(__gm__ int64_t *args, int kind) {
     if (kind < 0 || kind >= DMA_WORKSPACE_KIND_COUNT) return nullptr;

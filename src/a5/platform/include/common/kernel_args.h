@@ -255,9 +255,8 @@ inline void fill_arch_launch_args(AicoreLaunchArgs &args, const KernelArgs &k_ar
  * InitArgs - per-device runtime configuration
  *
  * Uploaded at worker init via `simpler_aicpu_init`, before any
- * register_callable/exec launch. Republished when first-use provisioning adds
- * an async-DMA workspace. The values do not ride on per-run KernelArgs; the
- * resident AICPU SO keeps the latest configuration across task launches.
+ * register_callable/exec launch. The resident AICPU SO keeps the configuration,
+ * including the SDMA address, across task launches.
  * An L0 capture request uses l0_capture and leaves these device settings untouched.
  *
  * `regs` is intentionally NOT here. The host owns the per-core register table
