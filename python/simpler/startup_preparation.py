@@ -107,7 +107,7 @@ class NodeStartupContext:
 def normalize_startup_artifacts(values) -> tuple[StartupArtifactSpec, ...]:
     result = tuple(values)
     if any(not isinstance(value, StartupArtifactSpec) for value in result):
-        raise TypeError("MpiL3GroupSpec.startup_artifacts entries must be StartupArtifactSpec instances")
+        raise TypeError("startup_artifacts entries must be StartupArtifactSpec instances")
     return result
 
 

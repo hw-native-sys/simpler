@@ -1280,7 +1280,9 @@ def test_manifest_rejects_incomplete_duplicate_or_invalid_subworker_ids(bad_id):
 def test_worker_resolves_controller_and_validates_normalized_placement(monkeypatch):
     peer = "192.0.2.20"
     local = "192.0.2.10"
-    monkeypatch.setattr(worker_launch_mod, "_source_address", lambda _: local)
+    probe = Mock()
+    probe.getsockname.return_value = (local, 0)
+    monkeypatch.setattr(socket, "socket", lambda *_: nullcontext(probe))
     with Worker(level=3, device_ids=[4], device_ips=[peer]) as worker:
         assert worker._mpi_direct_session is not None
         assert worker._mpi_direct_session.topology.hosts == (local, peer)
