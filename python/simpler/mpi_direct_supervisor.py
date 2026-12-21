@@ -193,7 +193,9 @@ def _build_command(  # noqa: PLR0913 -- launcher construction mirrors the comple
     use_common_directory = (
         launcher_family == "mpich" and python_executable is not None and (first_rank or len(set(topology.hosts)) > 1)
     )
-    rank_directory = ["-wdir", "/"] if use_common_directory else []
+    rank_directory = []
+    if use_common_directory and not any(arg.partition("=")[0] in ("-wdir", "--wdir") for arg in topology.launcher_args):
+        rank_directory = ["-wdir", "/"]
     if use_common_directory and controller and Path(controller).is_file():
         # A controller script is relative to the directory that invoked the launcher.
         controller = str(Path(controller).absolute())
