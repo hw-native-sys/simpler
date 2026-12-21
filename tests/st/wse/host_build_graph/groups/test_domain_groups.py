@@ -22,17 +22,19 @@ from simpler import Worker
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
-from simpler_setup import environment
+from simpler_setup.runtime_builder import RuntimeBuilder
 from simpler_setup.tools.wse.calendar_recording import read_recording
 from simpler_setup.tools.wse.capture_export import export_capture
 from simpler_setup.tools.wse.runner import run_capture
 from simpler_setup.tools.wse.swimlane import generate_wse_trace
+from tests.st.wse.build_profile import L25_CONFIG, build_profile
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
 
 pytestmark = [
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
     pytest.mark.device_count(8, aligned=True),
+    pytest.mark.usefixtures("shared_domain_profile"),
 ]
 
 
@@ -60,7 +62,7 @@ def run_domain_groups(output, physical, mode=0, monkeypatch=None, chip_level=2):
             [("domain.cpp", [D.INOUT, D.INOUT, D.SCALAR])],
         )
     )
-    spec = json.loads((environment.PROJECT_ROOT / "src/wse/platform/config/default_simulation.json").read_text())
+    spec = json.loads(L25_CONFIG.read_text())
     width = spec["hardware"]["devices_per_gm_domain"]
     domains = sorted({device // width for device in devices})
     try:
@@ -144,12 +146,14 @@ def test_domain_group_sync_only_evidence(tmp_path, st_device_ids, fault):
         pytest.skip("DynamoRIO SDK required for sync-only capture")
     program = (
         "import json, sys; from pathlib import Path; "
+        "from simpler_setup.runtime_builder import RuntimeBuilder; "
+        "RuntimeBuilder._LIB_DIR = Path(sys.argv[3]); "
         "from tests.st.wse.host_build_graph.groups.test_domain_groups import run_domain_groups; "
         "run_domain_groups(Path(sys.argv[1]), json.loads(sys.argv[2]), chip_level=0)"
     )
     run_capture(
         tmp_path,
-        [sys.executable, "-c", program, str(tmp_path), json.dumps(sorted(st_device_ids))],
+        [sys.executable, "-c", program, str(tmp_path), json.dumps(sorted(st_device_ids)), str(RuntimeBuilder._LIB_DIR)],
         memory=False,
         sync=True,
         chip_level=0,
@@ -202,4 +206,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
+    RuntimeBuilder._LIB_DIR = Path(build_profile(L25_CONFIG, args.output / "runtime")["lib_dir"])
     run_domain_groups(args.output, list(range(8)))

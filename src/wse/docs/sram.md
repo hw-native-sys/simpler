@@ -13,9 +13,14 @@ A Core's block starts after the **full capacities** of preceding Cores.
 Applications query each window so their layouts also work on platforms that
 map the windows at different device addresses.
 
-The WSE spec sets `hardware.devices_per_gm_domain` to four. In a local L3
-Worker, each consecutive group of four Device IDs shares one GM domain.
-Devices 0–3 address domain 0, Devices 4–7 address domain 1, and so on.
+Each of the 144 Cores can address all application SRAM windows on its Device.
+The default `hardware.devices_per_gm_domain` is 1. Each L3 child owns
+an independent 64 GiB GM window. Equal offsets on different Devices name
+different storage. An explicit read-only grant imports a page from another
+Device without a second capacity charge.
+
+The [shared-domain test model](../../../tests/st/wse/configs/README.md)
+groups four consecutive physical Device IDs into one GM domain.
 An L3 Worker may start any subset in any order. Each domain belongs to that
 Worker. Its lowest participating Device ID accounts for the full GM capacity
 in `committed_device_memory`. The spec sets the capacity of **one domain** with
@@ -80,22 +85,9 @@ finally:
 the window is unavailable.
 
 At L3, select a child explicitly with `worker.device_memory(worker_id=...)`.
-The rank indexes the configured Device list. For `device_ids=[3, 1]`,
-child 0 is Device 3 and child 1 is Device 1. Both addresses refer to the same
-KV bytes in domain 0, and Device 1 accounts for its capacity.
-
-```python
-kv_offset = 4096
-producer_kv = worker.device_memory(worker_id=0).get_base_addr(memory="global") + kv_offset
-consumer_kv = worker.device_memory(worker_id=1).get_base_addr(memory="global") + kv_offset
-```
-
-Build the producer's Tensor argument from `producer_kv` and the consumer's
-from `consumer_kv`. Each handle belongs to its child process. Order the
-consumer submission after producer completion when it needs the updated KV.
-For `device_ids=[3, 4]`, these queries select different home GM domains.
-Device 4 cannot read GM 0 without an explicit grant. Bind an existing source
-range through CommDomain before the root orchestration submits its first task:
+The rank indexes the configured Device list. For `device_ids=[0, 1]`,
+child 0 owns GM 0 and child 1 owns GM 1. To read a page from GM 0 on
+Device 1, grant access before the first task submission in the L3 root:
 
 ```python
 # Host preparation: reserve and populate an exclusive page in child 0's home GM.
@@ -212,7 +204,7 @@ describe the observed run; chip bandwidth and latency require a timing model.
 
 To capture a home-GM prefetch, run the [KV page scene](../../../tests/st/wse/host_build_graph/shared_gm/test_shared_gm.py)
 with `--dma-prefetch` under the [access capture launcher](#trace-application-memory-in-wsesim) in `--mode all`.
-Device 4, Core 2, PE 2 submits a 4 KiB DMA from GM 1 and issues a direct `TLOAD`
+Device 1, Core 2, PE 2 submits a 4 KiB DMA from GM 1 and issues a direct `TLOAD`
 of the same page. After `dma_wait`, it loads the staged page from local SRAM.
 The scene checks both outputs against the original KV values. In the report,
 the DMA and direct `TLOAD` each account for one 4 KiB GM read.
@@ -411,8 +403,9 @@ python -m tests.st.wse.host_build_graph.memory_access.test_memory_access --verif
 python -m tests.st.wse.host_build_graph.memory_access.test_memory_access --verify-operations "$run_dir"
 ```
 
-For shared GM, capture both Devices in the same L3 run. This workload
-writes a KV page through Device 0 and reads it through Device 1. For this
+Capture both Devices in the same L3 run. Each Device writes its own KV
+page at offset 4096. Device 1 reads both pages after importing Device 0's
+page through an explicit GM grant. For this
 low-level launcher, set `DYNAMORIO_ROOT` to the unpacked AArch64 SDK and build
 the client from the repository root:
 
@@ -433,18 +426,12 @@ python -m "$case_module" "$run_dir" --devices 0 1 --verify-report
 Open `wse_memory_report.html` for each domain's capacity, declared objects
 and measured reads and writes by Host, PE or DMA engine. DMA traffic retains its requesting PE.
 The SRAM table identifies the physical target Device and Core separately from
-the issuer. A Device 3 read of Device 0 SRAM therefore appears alongside Device 4
-GM reads without increasing GM traffic. Measured bytes count repeated accesses,
-while touched ranges show their union. `wse_gm_layout.json` records these tables
-under `sram_traffic` and `domains`. Declare the KV once with its
-`gm_domain_id`, offset and length. Capacity and occupied ranges are counted
-once per domain, while traffic includes each executed read or write.
-Repeat with `--devices 3 4` in a fresh directory. In that run Device 4,
-Core 2, PE 2 reads two distinct KV pages from offset 4096 in the same kernel.
-Expect a 4096-byte `TLOAD` in GM 0 and another in GM 1, with 128 GiB total
-capacity. For `--devices 1 3` the consumer reads one shared page, with 64 GiB
-total capacity. Attribute traffic to the domain that owns the accessed
-address and to the Device, Core and PE that issued it.
+the issuer. Measured bytes count repeated accesses, while touched ranges
+show their union. `wse_gm_layout.json` records these tables under
+`sram_traffic` and `domains`. Declare each KV page with its `gm_domain_id`,
+offset and length. For `--devices 0 1`, Device 1, Core 2, PE 2 issues a
+4096-byte `TLOAD` from each of GM 0 and GM 1. Total capacity is 128 GiB.
+The grant contributes no additional capacity.
 
 Use `--mode remote` for inter-Core SRAM and peer-domain GM reads and writes. Use `--mode all` to
 include local, global and Host traffic and see how storage was populated.

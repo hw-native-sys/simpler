@@ -1,8 +1,10 @@
 # In-kernel groups and peer SRAM DMA
 
-Same-GM-domain explicit Groups and local Block groups are implemented for `wsesim` /
-`host_build_graph`. The DMA engine accepts home GM and application SRAM from
-another Core on the same Device or a peer Device in its physical GM domain.
+The default Device has 144 Cores. Explicit Groups can span these Cores,
+and a Block group covers the participating PEs of one Block. DMA can use
+home GM and other Cores' application SRAM. Cross-Device Groups and peer
+SRAM examples in this document require the
+[shared-domain test model](../../../tests/st/wse/configs/README.md).
 Group synchronization does not move payload data or make peer SRAM addressable.
 
 ## Eight IDs per Device and membership

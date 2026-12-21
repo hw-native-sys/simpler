@@ -81,7 +81,7 @@ def run_case(output, st_platform, mode=0, reverse=False, repeats=1, diagnostics=
 
 
 @pytest.mark.manual(["wsesim"])
-@pytest.mark.parametrize("mode", [0, 1, 4, 13], ids=["two-reticles", "eight-ids", "four-reticles", "all-pes-one-id"])
+@pytest.mark.parametrize("mode", [0, 1, 4, 13], ids=["two-devices", "eight-ids", "four-devices", "all-pes-one-id"])
 def test_group_exchange(tmp_path, mode, st_platform):
     run_case(tmp_path, st_platform, mode)
     if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
@@ -98,7 +98,7 @@ def test_group_exchange(tmp_path, mode, st_platform):
     "mode",
     [
         pytest.param(2, marks=pytest.mark.manual(["wsesim"])),
-        pytest.param(3, marks=pytest.mark.manual(["wsesim"])),
+        3,
         pytest.param(5, marks=pytest.mark.manual(["wsesim"])),
         6,
         pytest.param(9, marks=pytest.mark.manual(["wsesim"])),
@@ -112,7 +112,7 @@ def test_group_rejects_invalid(tmp_path, mode, capfd, st_platform):
     captured = capfd.readouterr()
     expected = {
         2: "duplicate",
-        3: "ordered WSE group membership",
+        3: "WSE Group members cross a GM domain",
         5: "ID in [0,8)",
         6: "injected group member failure",
         9: "concurrently resident",
@@ -201,7 +201,7 @@ def run_lanes(tmp_path, devices, st_platform, chip_level=2):
 
 
 @pytest.mark.manual(["wsesim"])
-@pytest.mark.parametrize("devices", [[0], [1, 0], [0, 1, 2, 3]], ids=["one-reticle", "two-reticles", "four-reticles"])
+@pytest.mark.parametrize("devices", [[0], [1, 0], [0, 1, 2, 3]], ids=["one-device", "two-devices", "four-devices"])
 def test_block_and_independent_lanes(tmp_path, devices, st_platform):
     run_lanes(tmp_path, devices, st_platform)
 

@@ -27,7 +27,7 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def build_profile(config, build_root):
+def build_profile(config, build_root, *, cache_dir=None):
     config, build_root = Path(config).resolve(strict=True), Path(build_root).resolve()
     # The canonical build supplies the same PE ABI and process-global context.
     builder = RuntimeBuilder("wsesim")
@@ -47,7 +47,7 @@ def build_profile(config, build_root):
         "host",
         includes,
         sources,
-        build_dir=str(build_root / "cache"),
+        build_dir=str(cache_dir if cache_dir is not None else build_root / "cache"),
         output_dir=output,
         cmake_defines={
             "SIMPLER_WSE_CONFIG_FILE": str(config),

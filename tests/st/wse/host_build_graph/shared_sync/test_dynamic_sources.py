@@ -29,6 +29,7 @@ from tests.st.wse.host_build_graph.shared_gm.test_gm_grants import read
 from tests.st.wse.host_build_graph.shared_sram.program import upload
 
 pytestmark = [
+    pytest.mark.usefixtures("shared_domain_profile"),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
     pytest.mark.device_count(8, aligned=True),
