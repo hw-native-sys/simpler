@@ -97,7 +97,7 @@ namespace {
 struct Image {
     WseGraphDescriptor descriptor{};
     WseGroupPlan definition{};
-    wse::GroupMember members[4]{};
+    wse::GroupEndpoint members[4]{};
     WseNodePlan node{};
     WseBlockPlan block[4]{};
     uint32_t group_index = 0;
@@ -144,7 +144,7 @@ struct GroupServiceTest : testing::Test {
 struct SharedImage {
     WseGraphDescriptor descriptor{};
     WseGroupPlan definition{};
-    wse::GroupMember members[4]{};
+    wse::GroupEndpoint members[4]{};
     WseNodePlan nodes[2]{};
     WseBlockPlan blocks[4]{};
     uint32_t group_index = 0;
@@ -247,7 +247,7 @@ TEST_F(GroupServiceTest, NonmemberDepartureDoesNotReactivateReconfiguredLane) {
     struct Image {
         WseGraphDescriptor descriptor{};
         WseGroupPlan definitions[3]{};
-        wse::GroupMember members[3]{{0, 0, 0}, {0, 0, 1}, {0, 1, 0}};
+        wse::GroupEndpoint members[3]{{0, 0, 0}, {0, 0, 1}, {0, 1, 0}};
         WseNodePlan nodes[2]{};
         WseBlockPlan blocks[2]{};
         uint32_t indices[3]{0, 1, 2};
@@ -260,7 +260,7 @@ TEST_F(GroupServiceTest, NonmemberDepartureDoesNotReactivateReconfiguredLane) {
             for (uint32_t index = 0; index < 3; ++index) {
                 definitions[index].id = index == 1 ? 1 : 0;
                 definitions[index].member_count = 1;
-                definitions[index].members_offset = offsetof(Image, members) + index * sizeof(wse::GroupMember);
+                definitions[index].members_offset = offsetof(Image, members) + index * sizeof(wse::GroupEndpoint);
             }
             for (uint32_t task = 0; task < 2; ++task) {
                 nodes[task].group_count = task == 0 ? 2 : 1;
@@ -835,7 +835,9 @@ TEST_F(GroupServiceTest, DepartedMemberCannotSatisfyALaterBarrier) {
             next.get();
             FAIL() << "returned from a barrier with a missing member";
         } catch (const std::runtime_error &error) {
-            EXPECT_STREQ(error.what(), "WSE group member exited before barrier");
+            EXPECT_STREQ(
+                error.what(), "WSE group member exited before barrier: group=0 epoch=2 task=0 device=0 core=1 pe=0"
+            );
         }
     }
 }

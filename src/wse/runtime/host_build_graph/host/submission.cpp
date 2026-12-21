@@ -79,7 +79,7 @@ uint64_t kernel_sync_address(OrchContext *ctx, uint32_t device, uint64_t byte_of
     return 0;
 }
 
-void define_group(OrchContext *ctx, uint32_t id, const std::vector<wse::GroupMember> &members) {
+void define_group(OrchContext *ctx, uint32_t id, std::vector<wse::GroupEndpoint> members) {
     auto &state = *static_cast<WseLaunchState *>(static_cast<const WseOrchOps *>(ctx->ops)->launch_state);
     try {
         if (active_graph_recording(ctx->orchestrator))
@@ -95,7 +95,7 @@ void define_group(OrchContext *ctx, uint32_t id, const std::vector<wse::GroupMem
         std::lock_guard lock(state.launches_mutex);
         if (state.launches.groups.size() >= UINT32_MAX)
             throw std::overflow_error("WSE group declaration count overflow");
-        state.launches.groups.push_back({id, members});
+        state.launches.groups.push_back({id, std::move(members)});
         state.launches.current_groups[id] = state.launches.groups.size() - 1;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "WSE group definition rejected: %s\n", e.what());

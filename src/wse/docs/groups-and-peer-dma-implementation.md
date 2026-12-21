@@ -6,13 +6,15 @@ can still publish to home GM and pull from that GM into Local SRAM.
 
 ## Feature summary
 
-Each physical Device owns eight independent Group IDs 0–7. Same-domain Groups
-can reserve a matching ID on their explicit participating Devices; disjoint
-Groups retain independent instances. Shared control storage is sized from the
-actual active domain topology. Slot roots contain immutable ordered physical
-members and epochs; per-Device aliases reserve the same ID without sharing
-unrelated namespaces. The actual model's Devices-per-GM-domain value determines
-membership, rather than a hardcoded four or child-index range.
+Each Device owns eight independent Group IDs 0–7. The application declares
+`GroupMember{core_id, pe_id}`. The orchestration wrapper adds the executing
+Device ID to form each `GroupEndpoint` in the launch image. Admission and DFX
+retain physical ownership. The kernel's `member(rank)` returns the original pair.
+
+The [shared-domain test model](../../../tests/st/wse/configs/README.md) retains
+internal coverage of multi-Device admission and physical endpoint validation.
+These tests inject physical lists directly into the backend. The public Group
+API accepts only members of the executing Device.
 
 Whole submissions validate every participating Device before releasing any
 kernel, including ordinary SS peers. Runtime start cohorts, Block barriers and
@@ -106,7 +108,7 @@ look up the declaration by task and ID. Local member departures count remaining
 placements across tasks, so a member can participate again in a later stage.
 The last departure makes a missing future arrival an error. A Device-local
 redefinition reuses the leased slot only after previous members depart.
-Same-domain multi-Device Groups retain the jointly admitted ordered list.
+The internal multi-Device tests use one jointly admitted ordered list.
 
 Admission checks for shared Cores and task dependency paths among local
 participants in the same use of a declaration. Applications must still match

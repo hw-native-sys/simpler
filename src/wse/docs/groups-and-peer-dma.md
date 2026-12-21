@@ -1,28 +1,18 @@
 # In-kernel groups and peer SRAM DMA
 
-The default Device has 144 Cores. Explicit Groups can span these Cores,
-and a Block group covers the participating PEs of one Block. DMA can use
-home GM and other Cores' application SRAM. Cross-Device Groups and peer
-SRAM examples in this document require the
-[shared-domain test model](../../../tests/st/wse/configs/README.md).
-Group synchronization does not move payload data or make peer SRAM addressable.
+The default Device has 144 Cores. An explicit Group can span Cores on the
+executing Device. A Block group covers the selected PEs of one Block. DMA can
+use home GM and other Cores' application SRAM. Group synchronization does not
+move payload data or bind peer SRAM addresses.
 
 ## Eight IDs per Device and membership
 
-`wse/group.h` defines `WSE_GROUP_COUNT` as **8 per physical Device**.
-D0, D1, D2 and D3 each own independent IDs **0 through 7**. A same-domain
-cross-Device Group reserves its ID on every participating physical Device and
-points those leases at one shared barrier instance. Independent local Groups and
-Groups on disjoint Device sets may use the same ID concurrently. Group resources
-are scoped to the Worker session and actual configured GM domain; child indexes
-never select a physical domain. Cross-domain Group membership is rejected even
-when an application has mapped another domain's GM.
-
-Orchestration defines an ordered list of `(device_id, core_id, pe_id)` members.
-The position determines `Group::rank()`; `size()` counts participating PEs.
-Physical device IDs must not be confused with child worker indexes. Declaration
-order is preserved even when the Worker's configured device list is reversed.
-All selected members must execute the same sequence of barriers.
+Each Device owns eight independent Group IDs (0–7). Orchestration defines an
+ordered list of `(core_id, pe_id)` pairs. The runtime binds those pairs to the
+Device running the orchestration. A kernel reads the same pair with
+`group.member(rank)`. Declaration order determines `Group::rank()`, and
+`size()` counts participating PEs. Each member must execute the same sequence
+of barriers. The same ID on another Device names an independent Group.
 
 A `BlockGroup` covers the current Block's selected PEs on one Core and uses no
 Device Group ID. Its rank follows the explicit PE list order. Four independent
@@ -41,8 +31,7 @@ leases fail rather than falling back to another group.
 Include `orchestration_api.h` and declare membership before submitting the kernel:
 
 ```cpp
-const auto device = rt_wse_device_id();
-rt_define_wse_group(0, {{device, 2, 0}, {device, 2, 1}});
+rt_define_wse_group(0, {{2, 0}, {2, 1}});
 
 CoreTaskArgs task;
 task.add_inout(args.tensor(0).ref());
@@ -53,16 +42,9 @@ launch.group_ids = {0};
 rt_submit_wse_task(0, task, launch);
 ```
 
-Each participating Device declares the same complete ordered membership of its Group. The runtime captures definitions and launch bindings by value. It
-rejects duplicates, unknown devices, missing PE bindings and conflicting lists.
-`rt_wse_device_id()` returns the executing device's physical ID.
-
-For a same-domain cross-Device Group, D0 and D3 both define
-`{{0, 2, 2}, {0, 2, 3}, {3, 2, 2}, {3, 2, 3}}` and place their own Core2.PE2/PE3.
-Submit them in one L3 `submit_next_level_group`. A D4 ordinary call may join the
-submission without joining this barrier. The executable example and admission
-negative cases are in `groups/test_domain_groups.py`; all payload checks use real
-native in-core tasks. Source dimensions and rank ordering remain caller choices.
+The runtime captures definitions and launch bindings by value and rejects
+duplicates and missing PE placements. The Device ID remains available to
+orchestration through `rt_wse_device_id()` and in physical DFX records.
 
 For four independent lanes, use four IDs and select all four PEs in the launch:
 
@@ -70,7 +52,7 @@ For four independent lanes, use four IDs and select all four PEs in the launch:
 for (uint32_t pe = 0; pe < 4; ++pe) {
     std::vector<wse::GroupMember> members;
     for (uint32_t core = 0; core < 16; ++core)
-        members.push_back({uint32_t(rt_wse_device_id()), core, pe});
+        members.push_back({core, pe});
     rt_define_wse_group(pe, members);
 }
 // Configure per-Core placement and arguments as usual.
@@ -78,7 +60,7 @@ launch.thread_num = 4;
 launch.group_ids = {0, 1, 2, 3};
 ```
 
-This binds sixteen local Cores on each participating Device. Operators split
+This binds sixteen Cores on the executing Device. Operators split
 logical owners between Devices first, then define local member order. Host
 dependencies coordinate inter-Device publication, consumption and buffer reuse.
 
@@ -168,12 +150,13 @@ For a later stage, use `set_dependencies` with all prior producers. Reusing the
 same declaration continues its epochs. To change a Device-local membership,
 call `rt_define_wse_group` again before submitting the later task. The earlier
 tasks retain their original declaration. The new generation can use the same
-ID only after all previous members depart. A cross-Device Group keeps a single
-ordered declaration per submission across its participating Devices.
+ID only after all previous members depart.
 
 See `tests/st/wse/host_build_graph/groups/kernels/shared_tasks_orch.cpp` for
 two tasks sharing Group 0 and a third task depending on both. Group launches
 still reject predicates and Graph recording.
+
+### Failure and recovery
 
 A member exception aborts the invocation's groups and wakes peer waiters. A member
 returning before a required later round wakes peers waiting for that member.
@@ -184,6 +167,32 @@ reported on supported Linux hosts. Incomplete local prepare never publishes read
 `wse_group_error.txt` records local admission errors when an output prefix is set;
 member errors also remain in the original process error output. Group error paths
 retain raw synchronization records rather than manufacturing successful releases.
+
+A dependency between tasks that must meet at the same barrier fails admission.
+The same Worker can accept a corrected submission. After launch, an early
+departure that prevents a later barrier reports the Group ID, epoch, task and
+physical Device/Core/PE of the member that left. Recreate the Worker before
+submitting again after an execution failure.
+
+## Compare direct TLOAD and DMA Pull on one Device
+
+With DynamoRIO configured, capture the shared source and both readers in one run.
+
+```sh
+python -m pytest 'tests/st/wse/host_build_graph/groups/test_paired_read.py::test_paired_read[regular]' \
+    --platform wsesim --device 0 --enable-chip-swimlane 2 --enable-memory-trace --enable-sync-trace
+```
+
+Task 0 on Core 2 publishes two 64-byte rows at SRAM offsets 128 and 256.
+Task 1 on Core 114 reads both rows directly on PE 2 and via DMA on PE 3.
+DMA writes local offsets 256 and 352 before PE 3 loads the local copy.
+The first Group barrier publishes the data and the second protects reuse
+until both readers finish. A Block barrier alternates which reader goes last.
+Neither task waits for the other task to complete.
+
+Over three iterations, expect 384 bytes of remote reads per path in
+`memory_accesses.json`. In `merged_swimlane.json`, check
+`metadata.barrier_evidence` for six Group rounds and three Block rounds.
 
 ## Observation and DMA
 
@@ -224,7 +233,7 @@ treating a recording as complete; aborted/incomplete captures retain their raw r
 All times use the functional simulator's Host monotonic clock, not hardware cycles.
 
 Partition work before defining ordered Group membership. Concurrent peers can
-synchronize in a declared same-domain Group. Separate task phases use completion
+synchronize in a Group on their Device. Separate task phases use completion
 dependencies. In either case, bind the actual source Tensor and retain it through
 the last read. Use a direct PTO load when the consumer needs no local staging.
 

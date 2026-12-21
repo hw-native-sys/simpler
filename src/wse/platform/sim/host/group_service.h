@@ -83,7 +83,7 @@ private:
     explicit GroupRun(GroupService &service);
     struct Binding {
         uint32_t id{};
-        std::vector<GroupMember> members;
+        std::vector<GroupEndpoint> members;
         std::vector<uint32_t> remaining;
         uint64_t first_task{UINT64_MAX};
         uint64_t generation{};

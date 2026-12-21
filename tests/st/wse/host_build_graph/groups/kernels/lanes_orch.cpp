@@ -12,11 +12,10 @@
 #include <vector>
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 4}; }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    const auto device = rt_wse_device_id();
     for (uint32_t pe = 0; pe < 4; ++pe) {
         std::vector<wse::GroupMember> members;
         for (uint32_t c : {2u, 6u})
-            members.push_back({device, c, pe});
+            members.push_back({c, pe});
         rt_define_wse_group(pe, members);
     }
     CoreTaskArgs blocks[2];

@@ -14,12 +14,11 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
     return {.expected_arg_count = 30 * 5 + 4 + 3};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    const auto device = rt_wse_device_id();
     for (unsigned token = 0; token < 2; ++token)
         for (unsigned pe = 0; pe < 4; ++pe) {
             std::vector<wse::GroupMember> members;
             for (unsigned stripe = 0; stripe < 15; ++stripe)
-                members.push_back({device, dsv41::core_at(args, 0, 15 * token + stripe), pe});
+                members.push_back({dsv41::core_at(args, 0, 15 * token + stripe), pe});
             rt_define_wse_group(4 * token + pe, members);
         }
     std::vector<CoreTaskArgs> blocks(30);

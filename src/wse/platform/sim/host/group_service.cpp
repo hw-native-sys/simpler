@@ -39,8 +39,8 @@
 #include <utility>
 namespace wse {
 struct GroupService::Arrival {
-    GroupMember member;
-    bool departed;
+    GroupEndpoint member;
+    uint64_t departed_task;
     uint64_t epoch;
 };
 struct GroupService::Slot {
@@ -781,7 +781,7 @@ void GroupRun::bind_tasks(const WseGraphDescriptor &d) {
             throw std::invalid_argument("invalid WSE group ID or member count");
         auto &binding = bindings_[i];
         binding.id = def.id;
-        const auto *members = table<GroupMember>(d, def.members_offset, def.member_count);
+        const auto *members = table<GroupEndpoint>(d, def.members_offset, def.member_count);
         binding.members.assign(members, members + def.member_count);
         binding.remaining.resize(def.member_count);
         for (uint32_t m = 0; m < def.member_count; ++m) {
@@ -852,7 +852,7 @@ void GroupRun::bind_tasks(const WseGraphDescriptor &d) {
         const auto id = binding.id;
         if (!active_.emplace(id, i).second) {
             binding.previous = last.at(id);
-            const auto remote = [&](const GroupMember &m) {
+            const auto remote = [&](const GroupEndpoint &m) {
                 return m.device_id != service_.device_;
             };
             const auto &prior = bindings_[binding.previous].members;
@@ -904,7 +904,7 @@ std::unique_ptr<GroupRun> GroupService::prepare(
                 if (root.active) {
                     if (root.count != members.size()) throw std::invalid_argument("conflicting WSE group definitions");
                     for (size_t m = 0; m < members.size(); ++m)
-                        if (std::memcmp(&arrivals(index)[m].member, &members[m], sizeof(GroupMember)) != 0)
+                        if (std::memcmp(&arrivals(index)[m].member, &members[m], sizeof(GroupEndpoint)) != 0)
                             throw std::invalid_argument("conflicting ordered WSE group membership");
                 } else if (root.generation == UINT64_MAX) throw std::overflow_error("WSE group generation exhausted");
                 run->invocation_->check();
@@ -921,7 +921,7 @@ std::unique_ptr<GroupRun> GroupService::prepare(
                     root.root = index;
                     root.count = members.size();
                     for (size_t m = 0; m < members.size(); ++m) {
-                        new (&arrivals(index)[m]) Arrival{members[m], false, 0};
+                        new (&arrivals(index)[m]) Arrival{members[m], UINT64_MAX, 0};
                         root.expected |= device_bit(members[m].device_id);
                         const auto resource_index = resource(members[m].device_id, id);
                         if (resource_index != index) {
@@ -971,14 +971,14 @@ void GroupRun::activate_locked(Binding &binding) {
     if (binding.previous != current || binding.generation)
         throw std::runtime_error("out-of-order WSE Group declaration");
     for (uint32_t m = 0; m < slot.count; ++m)
-        if (!s.arrivals(index)[m].departed)
+        if (s.arrivals(index)[m].departed_task == UINT64_MAX)
             throw std::runtime_error("WSE Group reconfigured before prior members departed");
     if (slot.generation == UINT64_MAX) throw std::overflow_error("WSE group generation exhausted");
     current = &binding - bindings_.data();
     binding.generation = generations_.at(id) = slot.root_generation = ++slot.generation;
     slot.count = binding.members.size();
     for (uint32_t m = 0; m < slot.count; ++m)
-        new (&s.arrivals(index)[m]) GroupService::Arrival{binding.members[m], false, 0};
+        new (&s.arrivals(index)[m]) GroupService::Arrival{binding.members[m], UINT64_MAX, 0};
 }
 uint32_t GroupRun::rank(uint64_t task, uint32_t id, uint32_t core, uint32_t pe) {
     const auto &members = binding(task, id).members;
@@ -998,7 +998,8 @@ GroupPort GroupRun::port() {
             return static_cast<GroupRun *>(p)->binding(task, id).members.size();
         },
         [](void *p, uint64_t task, uint32_t id, uint32_t r) {
-            return static_cast<GroupRun *>(p)->binding(task, id).members.at(r);
+            const auto &endpoint = static_cast<GroupRun *>(p)->binding(task, id).members.at(r);
+            return GroupMember{endpoint.core_id, endpoint.pe_id};
         },
         [](void *p, uint64_t task, uint32_t id, uint32_t c, uint32_t pe) {
             static_cast<GroupRun *>(p)->sync(task, id, c, pe);
@@ -1060,7 +1061,7 @@ void GroupRun::trace(
     try {
         if (!trace_port_.context) return;
         const auto id = binding.id;
-        GroupMember endpoint{service_.device_, UINT32_MAX, UINT32_MAX};
+        GroupEndpoint endpoint{service_.device_, UINT32_MAX, UINT32_MAX};
         uint32_t block = UINT32_MAX;
         if (r < binding.members.size()) {
             endpoint = binding.members[r];
@@ -1111,8 +1112,17 @@ void GroupRun::sync(uint64_t task, uint32_t id, uint32_t core, uint32_t pe) {
         },
         [&](uint64_t epoch) {
             for (uint32_t m = 0; m < slot.count; ++m)
-                if (arrivals[m].epoch < epoch && arrivals[m].departed) {
-                    s.fail(slot, "WSE group member exited before barrier");
+                if (arrivals[m].epoch < epoch && arrivals[m].departed_task != UINT64_MAX) {
+                    const auto &member = arrivals[m].member;
+                    char reason[sizeof(slot.error)];
+                    std::snprintf(
+                        reason, sizeof(reason),
+                        "WSE group member exited before barrier: group=%u epoch=%llu task=%llu device=%u core=%u pe=%u",
+                        id, static_cast<unsigned long long>(epoch),
+                        static_cast<unsigned long long>(arrivals[m].departed_task), member.device_id, member.core_id,
+                        member.pe_id
+                    );
+                    s.fail(slot, reason);
                     s.wake();
                     return;
                 }
@@ -1143,7 +1153,7 @@ void GroupRun::depart(uint64_t task, uint32_t group_mask, uint32_t core, uint32_
             if (member.device_id != s.device_ || member.core_id != core || member.pe_id != pe) continue;
             activate_locked(group);
             if (!group.remaining[i]) throw std::runtime_error("duplicate WSE Group member departure");
-            s.arrivals(slot_indices_.at(id))[i].departed = --group.remaining[i] == 0;
+            if (--group.remaining[i] == 0) s.arrivals(slot_indices_.at(id))[i].departed_task = task;
             break;
         }
     }

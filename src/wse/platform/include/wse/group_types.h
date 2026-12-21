@@ -12,10 +12,16 @@
 #include <cstdint>
 #include <type_traits>
 namespace wse {
+// A program declares members within its executing Device, in rank order.
 struct GroupMember {
-    uint32_t device_id, core_id, pe_id;
+    uint32_t core_id, pe_id;
 };
 static_assert(std::is_trivially_copyable_v<GroupMember> && std::is_standard_layout_v<GroupMember>);
+// Admission and the serialized launch image also track physical ownership.
+struct GroupEndpoint {
+    uint32_t device_id, core_id, pe_id;
+};
+static_assert(std::is_trivially_copyable_v<GroupEndpoint> && std::is_standard_layout_v<GroupEndpoint>);
 struct GroupPort {
     void *context{};
     uint32_t (*rank)(void *, uint64_t task, uint32_t, uint32_t, uint32_t){};

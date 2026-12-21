@@ -51,7 +51,7 @@ inline void submit(
         for (unsigned pe = 0; pe < 4; ++pe) {
             std::vector<wse::GroupMember> members;
             for (unsigned local = 0; local < count; ++local)
-                members.push_back({device, cores.core_at(local), pe});
+                members.push_back({cores.core_at(local), pe});
             rt_define_wse_group(pe, members);
         }
         launch.group_ids = {0, 1, 2, 3};

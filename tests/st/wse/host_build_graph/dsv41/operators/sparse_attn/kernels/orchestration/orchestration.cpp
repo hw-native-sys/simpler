@@ -17,13 +17,12 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
 }
 static void launch_attention(const ChipTaskArgs &args, unsigned entry) {
     using namespace sparse_attn_layout;
-    const auto device = rt_wse_device_id();
     const dsv41::CoreList cores(args, 0);
     for (unsigned group = 0; group < 4; ++group) {
         std::vector<wse::GroupMember> members;
         for (unsigned lane = 0; lane < 5; ++lane)
             for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({device, cores.core_at(5 * group + lane), pe});
+                members.push_back({cores.core_at(5 * group + lane), pe});
         rt_define_wse_group(group, members);
     }
     std::vector<CoreTaskArgs> blocks(20);

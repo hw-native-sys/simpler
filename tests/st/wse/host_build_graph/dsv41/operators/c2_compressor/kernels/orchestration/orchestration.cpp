@@ -20,7 +20,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         std::vector<wse::GroupMember> members;
         for (uint32_t block = 0; block < 20; ++block) {
             const auto core = cores.core_at(block);
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
         }
         rt_define_wse_group(pe, members);
     }

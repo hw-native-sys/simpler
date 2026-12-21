@@ -20,7 +20,7 @@ extern "C" void kernel_entry(int64_t *args) {
         const auto rank = group.rank();
         auto *data = output + stage * 512 + id * 64;
         const auto endpoint = group.member(rank);
-        data[32 + rank * 4] = endpoint.device_id;
+        data[32 + rank * 4] = rank;
         data[33 + rank * 4] = endpoint.core_id;
         data[34 + rank * 4] = endpoint.pe_id;
         data[35 + rank * 4] = group.size();
