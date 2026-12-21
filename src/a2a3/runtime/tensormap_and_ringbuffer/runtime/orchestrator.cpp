@@ -170,7 +170,8 @@ static uint32_t g_orch_submit_idx = 0;
 #define CYCLE_COUNT_ORCH_SUBMIT_RECORD(tid)
 #endif
 
-static int32_t orch_mark_fatal(OrchestratorState *orch, int32_t error_code, bool application = false) {
+static int32_t
+orch_mark_fatal(OrchestratorState *orch, int32_t error_code, bool application = false, bool *first = nullptr) {
     always_assert(orch != nullptr);
     orch->fatal = true;
     if (error_code == SIMPLER_ERROR_NONE || orch->sm_header == nullptr) {
@@ -187,6 +188,7 @@ static int32_t orch_mark_fatal(OrchestratorState *orch, int32_t error_code, bool
         header.application_error_code.store(error_code, std::memory_order_relaxed);
     }
     if (header.orch_error_code.compare_exchange_strong(expected, error_code, std::memory_order_acq_rel)) {
+        if (first != nullptr) *first = true;
         return error_code;
     }
     // A scheduler can win with the same numeric code. Withdraw the provisional
@@ -198,7 +200,8 @@ static int32_t orch_mark_fatal(OrchestratorState *orch, int32_t error_code, bool
 static void orch_report_fatal_v(
     OrchestratorState *orch, int32_t error_code, const char *func, const char *fmt, va_list args, bool application
 ) {
-    int32_t latched_code = orch_mark_fatal(orch, error_code, application);
+    bool first = false;
+    int32_t latched_code = orch_mark_fatal(orch, error_code, application, &first);
 
 #if SIMPLER_DFX
     // Flush the current scope's peaks BEFORE the FATAL log line, so the
@@ -218,7 +221,19 @@ static void orch_report_fatal_v(
     }
 
     char message[1024];
-    vsnprintf(message, sizeof(message), fmt, args);
+    const int length = vsnprintf(message, sizeof(message), fmt, args);
+    if (first && SharedMemoryHeader::is_explicit_orch_fatal(error_code) && length > 0) {
+        auto &detail = orch->sm_header->orch_error_detail;
+        size_t bytes = static_cast<size_t>(length);
+        if (bytes >= sizeof(detail)) {
+            // Never publish a truncated numeric identity as a different valid ID.
+            bytes = sizeof(detail) - 1;
+            while (bytes > 0 && message[bytes] != ' ')
+                --bytes;
+        }
+        memcpy(detail, message, bytes);
+        detail[bytes] = '\0';
+    }
     if (latched_code != SIMPLER_ERROR_NONE && latched_code != error_code) {
         unified_log_error(func, "FATAL(code=%d, latched=%d): %s", error_code, latched_code, message);
         return;

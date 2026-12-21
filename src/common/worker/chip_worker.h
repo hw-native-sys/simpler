@@ -831,6 +831,7 @@ private:
     SimplerNativeRunFn wait_run_completion_fn_ = nullptr;
     decltype(&simpler_progress_run_observation) progress_run_observation_fn_ = nullptr;
     SimplerFinalizeRunFn finalize_run_fn_ = nullptr;
+    decltype(&simpler_finalize_run_with_error) finalize_with_error_fn_ = nullptr;
     SimplerNativeRunFn transfer_completed_run_fn_ = nullptr;
     ObserveFrameworkSubmissionsFn observe_framework_submissions_fn_ = nullptr;
     SimplerProbeRunRetentionFn probe_run_retention_fn_ = nullptr;
@@ -1234,6 +1235,7 @@ private:
      */
     struct NativeRunFinalizeOutcome {
         FinalizeFault fault{FinalizeFault::None};
+        char detail[96]{};
         int rc{0};
         bool no_submission_released{false};
         bool context_destroyed{false};

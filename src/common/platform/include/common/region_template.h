@@ -946,10 +946,12 @@ private:
         if (identity_trusted_) {
             snprintf(
                 error_.message, sizeof(error_.message),
-                "SPSC queue endpoint error op=%s kind=%" PRIu32 " session=0x%016" PRIx64 " transaction=%" PRIu64
+                // The complete identity must fit in the bounded run diagnostic
+                // even for a long operation name and a 20-digit transaction.
+                "SPSC queue endpoint error [session=0x%016" PRIx64 " transaction=%" PRIu64 "] op=%s kind=%" PRIu32
                 " msg=%s",
-                spsc_queue_op_name(error_.op), static_cast<uint32_t>(error_.kind), error_.session_instance_id_bits,
-                error_.transaction_id, text
+                error_.session_instance_id_bits, error_.transaction_id, spsc_queue_op_name(error_.op),
+                static_cast<uint32_t>(error_.kind), text
             );
         } else {
             snprintf(

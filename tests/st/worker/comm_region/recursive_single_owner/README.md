@@ -12,7 +12,7 @@ under architecture-specific `comm_region` or `worker/comm_domain` trees.
 
 Each L3 success case uses `Orchestrator.create_worker_chip_region`. Each L4
 success case uses `Worker._materialize_region_instance`. Both enter the same
-DRCT v1 materializer, which is the only region control path in the tree:
+DRCT v2 materializer, which is the only region control path in the tree:
 control commands 16 and 17 are retired and their numbers stay unassigned.
 
 ## Contract under test
@@ -22,13 +22,16 @@ control commands 16 and 17 are retired and their numbers stay unassigned.
 - Host payload write/read and counter notify/wait.
 - Provider-local views reach a real AICPU task through existing TaskArgs
   descriptor scalars.
-- Release/backend cleanup is one-shot.
-- The same Worker session runs two complete lifecycles; transaction IDs are
-  monotonic and clean retirement leaves only the allocator position.
+- The same Worker session runs two complete lifecycles with increasing
+  transaction IDs. Mailbox release is one-shot. Direct MPI can retry an
+  unfinished release on a live route. The next release acknowledges the
+  previous receipt for that provider path. The last receipt can remain until
+  the session ends.
 
-A2/A3 onboard covers the cache-maintenance call path. A5 is CI-only. Fault
-cases stay on sim so they can inject reply loss, malformed replies, timeout,
-child death, and fatal tree teardown without sharing a physical device.
+A2/A3 onboard covers the cache-maintenance call path. Direct MPI cases run on
+A2/A3 simulation and are manual on hardware, including recovery after a
+controlled Host failure. A5 uses mailbox in CI. Reply loss, malformed replies,
+timeouts, child death, and fatal tree teardown are injected on simulators.
 
 ## Run
 

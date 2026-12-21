@@ -1332,6 +1332,11 @@ int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  */
 int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs);
 
+/** Optional diagnostic variant. Supply a zeroed buffer of at least 96 bytes for the first orchestrator fatal. */
+int simpler_finalize_run_with_error(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs, char *detail, size_t capacity
+);
+
 // Internal same-build framework owner operations. Transfer requires independently
 // retired eager DEVICE/NONE work without requested diagnostics/model references.
 // Observation acknowledges a stored original pair only on a returned zero.

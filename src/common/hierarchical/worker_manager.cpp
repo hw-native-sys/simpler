@@ -3086,6 +3086,9 @@ std::vector<uint8_t> WorkerManager::control_remote_domain(
             throw std::runtime_error("device export retirement requires a single L3 endpoint");
         }
         return wt->control_remote_domain(control_name, command_bytes, false);
+    case remote_l3::ControlName::DELEGATED_REGION:
+        if (group_target) throw std::runtime_error("delegated region requires a single provider route");
+        return wt->control_remote_domain(control_name, command_bytes, false);
     default:
         throw std::runtime_error("control_remote_domain: control name is not a domain operation");
     }
