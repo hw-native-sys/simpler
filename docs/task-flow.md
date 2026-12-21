@@ -80,14 +80,11 @@ processes. Post-start registration uses the local control plane and completes
 only after every active target in scope has installed the digest or reported
 failure. A task is dispatched only after registration succeeds.
 
-Remote L3 cannot rely on fork-time COW inheritance. Remote callable
-registration uses explicit descriptors: required `PYTHON_IMPORT` paths,
-optional negotiated PR #839 serialized Python callable payloads, and
-`CHIP_CALLABLE` payloads for inner L3 chip work. A remote callable identity
-becomes visible only after the selected endpoint replies success.
-The current Python surface implements `RemoteCallable("module:qualname")` as
-the required `PYTHON_IMPORT` baseline and requires an explicit `workers=[...]`
-list naming remote worker ids returned by `add_remote_worker(...)`.
+For [Direct MPI L4](direct-mpi.md), register a parent-facing
+`RemoteCallable("module:qualname")` with an explicit `workers=[...]` list
+of L3 indices in the deployment. The selected ranks import that function
+and resolve its digest in their dispatcher registries. Inner chip
+registrations use the L3 Worker's own registry.
 
 ---
 
@@ -115,10 +112,12 @@ materialized address. `ChipTensor` is the device descriptor produced only at
 the L2 boundary; it is not the element stored in user-facing `TaskArgs`.
 See [Buffer Memory Model](buffer-abi.md) for identity, access, and lifetime.
 
-For remote L3 submits, `TaskArgs.add_tensor(RemoteTensorRef(...), tag)`
-creates a `Tensor` with a `REMOTE_SIDECAR` backend and keeps the remote
-reference in a sidecar at the same tensor index. The local mailbox path rejects
-remote sidecars; remote dispatch encodes the reference in its framed protocol.
+For remote L3 submits, Direct MPI binds Host tensors and registered device
+references at their tensor indices. A `RemoteTensorRef` adds a
+`REMOTE_SIDECAR` placeholder and a descriptor for a [resident allocation or
+imported window](direct-mpi/buffers.md#resident-remote-buffers).
+`RemoteTensorRef.host_inline(...)` carries a read-only payload directly.
+The local mailbox path rejects these remote sidecars.
 
 ### Representation at each phase
 
@@ -215,7 +214,7 @@ struct CallConfig {
 };
 ```
 
-See the [local mailbox layout and remote wire encoding](remote-l3-worker-design/protocol.md#wire-encoding)
+See the [local mailbox layout and remote wire encoding](direct-mpi/protocol.md#wire-encoding)
 for field offsets, padding and the encoded size. The worker receives `RuntimeEnv` once at startup.
 
 Propagated by value throughout:
@@ -310,7 +309,7 @@ The **identity directory** bounds how many slots a context can name. Its
 limit comes from the 64 KiB run-state table, computed as
 `64 KiB / MAILBOX_RUN_ENTRY_STRIDE − MAILBOX_REQUEST_FRAMES`.
 The same limit applies to direct L2 without allocating a mailbox.
-Simulation, nested Workers and remote or MPI startup use the native
+Simulation, nested Workers and Direct MPI startup use the native
 bootstrap count (`kDefaultRunResourceSets`) subject to backend limits.
 Each endpoint still enforces its own submission and staging capabilities.
 
@@ -626,15 +625,11 @@ post-start registrations reach the live child through the control plane.
 
 ### L4+ recursion — no extra leaf type
 
-A higher-level `Worker` is **not** itself an execution leaf. When L4
-dispatches to an L3 child, the child process runs `_child_worker_loop`,
-which resolves the digest to the registered orch fn and calls
-`inner_worker.run(orch_fn, args, config)` — i.e. the L3 `Worker.run`
-Python method, not a C++ leaf. The kernel-running leaves stay at L2
-(`ChipWorker`); higher levels just compose more scheduling engines. A remote
-L3 session runner follows the same execution shape after it has prestarted its
-inner L3 Worker, but task/control/completion bytes travel through the remote
-framed protocol instead of the local mailbox.
+An L4 dispatches to an L3 by invoking `inner_worker.run(orch_fn, args, config)`
+in the L3 process. With a local mailbox, `_child_worker_loop` resolves the
+digest to a registered Python orchestration function. With Direct MPI, the
+L3 rank resolves the dispatcher registered through `RemoteCallable`.
+Each L3 schedules the kernels on its L2 children.
 
 ---
 
@@ -646,10 +641,8 @@ opaque, run-scoped `TaskHandle`; SUB submits return `None`.
 
 ```python
 class Orchestrator:
-    # NEXT_LEVEL placement is required. For local Python Worker children and
-    # remote L3 dispatch, stable ids are returned by add_worker(...) or
-    # add_remote_worker(...). For L3 ChipCallable dispatch, worker ids are
-    # the existing chip worker ids.
+    # NEXT_LEVEL uses the local add_worker() ID, Direct MPI deployment
+    # child index or L3 chip index, depending on the parent.
     def submit_next_level(self, handle, args, config=None, *, worker) -> TaskHandle: ...
     def submit_next_level_group(self, handle, args_list, config=None, *, workers, ccu_bindings=None) -> TaskHandle: ...
     def submit_sub(self, handle, args=None) -> None: ...

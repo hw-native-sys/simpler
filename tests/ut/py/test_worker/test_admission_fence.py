@@ -38,7 +38,7 @@ from multiprocessing.shared_memory import SharedMemory
 import pytest
 import simpler.worker as worker_mod
 from _task_interface import ChipCallable  # pyright: ignore[reportMissingImports]
-from simpler.worker import RemoteCallable, RemoteWorkerSpec, Worker
+from simpler.worker import RemoteCallable, Worker
 
 from ._harness import SIM_PLATFORM, SIM_RUNTIME, TEST_WALL_BUDGET_S, ObservedCondition, install_fake_chip
 
@@ -279,8 +279,8 @@ class TestUnregisterAdmissionFence:
             def remote_unregister(self, worker_id, *_args):
                 return type("RemoteResult", (), {"ok": True, "worker_id": worker_id})()
 
-        worker = Worker(level=4, num_sub_workers=0)
-        worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+        worker = Worker(level=4, platform="a2a3sim", deployment={"children": [{"num_sub_workers": 1}]})
+        (worker_id,) = worker._mpi_direct_worker_ids
         handle = worker.register(RemoteCallable("builtins:len"), workers=[worker_id])
         worker._lifecycle = worker_mod._Lifecycle.READY
         worker._worker = RemoteWorker()  # type: ignore[assignment]
@@ -294,8 +294,8 @@ class TestUnregisterAdmissionFence:
             worker.close()
 
     def test_remote_pre_start_unregister_stays_registry_only(self):
-        worker = Worker(level=4, num_sub_workers=0)
-        worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+        worker = Worker(level=4, platform="a2a3sim", deployment={"children": [{"num_sub_workers": 1}]})
+        (worker_id,) = worker._mpi_direct_worker_ids
         try:
             handle = worker.register(RemoteCallable("builtins:len"), workers=[worker_id])
             worker.unregister(handle)

@@ -60,6 +60,16 @@ def test_hello_rejects_earlier_protocol_versions():
             encode_hello(HelloPayload(7, 2, version, "", 0, ReadyState.READY))
 
 
+def test_control_rejects_reserved_frame_flags():
+    with pytest.raises(ValueError, match="unknown frame flags"):
+        encode_frame(FrameHeader(FrameType.CONTROL, 7, 2, 1, flags=1), b"")
+
+    frame = bytearray(encode_frame(FrameHeader(FrameType.CONTROL, 7, 2, 1), b""))
+    struct.pack_into("<I", frame, 36, 1)
+    with pytest.raises(ValueError, match="unknown frame flags"):
+        decode_frame(bytes(frame))
+
+
 def test_task_payload_decode_preserves_scope_stats_config():
     prefix = b"/tmp/remote-scope"
     config = struct.pack("<9iQ", 3, 1, 0, 0, 0, 1, 128, 1, 1, (1 << 64) - 1) + struct.pack("<I", len(prefix)) + prefix

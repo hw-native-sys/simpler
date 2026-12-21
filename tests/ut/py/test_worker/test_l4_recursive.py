@@ -752,21 +752,13 @@ class TestDelegatedRouting:
         )
         with pytest.raises(RegionControlError, match="next L2 child does not exist"):
             _forward_delegated_region(missing, "L3", memoryview(staged))
-        remote = Worker(level=4, num_sub_workers=0)
-        remote._worker = native
-        remote._remote_worker_ids = [0]
-        remote._next_level_worker_ids = [0]
-        with pytest.raises(RegionControlError, match="remote child is not supported"):
-            _forward_delegated_region(
-                remote,
-                "L4",
-                memoryview(
-                    encode_request(
-                        _allocate_request(initiator_path=b"L4", provider_path=b"L4/L3[0]/L2[0]"),
-                        staged_capacity=ALLOCATE_REPLY_BYTES,
-                    )
-                ),
+        with Worker(level=4, platform="a2a3sim", deployment={"children": [{"device_ids": [0]}]}) as remote:
+            staged = encode_request(
+                _allocate_request(initiator_path=b"L4", provider_path=b"L4/L3[1]/L2[0]"),
+                staged_capacity=ALLOCATE_REPLY_BYTES,
             )
+            with pytest.raises(RegionControlError, match="next child does not exist"):
+                _forward_delegated_region(remote, "L4", memoryview(staged))
         assert native.calls == []
 
 

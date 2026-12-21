@@ -8,7 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Bounded, content-addressed Python startup artifacts, independent of native Simpler.
 
-The parent reads local paths once and broadcasts the resulting byte descriptions.
+The launcher sends artifact bytes to the selected ranks.
 Every rank installs and verifies those bytes locally before explicit activation.
 Installing or activating an artifact never executes its source code.
 Archives must use plain USTAR regular-file/directory headers (for example,
@@ -115,7 +115,7 @@ def _check_artifact_count(descriptions):
 
 
 def read_startup_artifacts(descriptions):
-    """Read parent-local manifests into path-free byte descriptions on rank zero."""
+    """Read parent-local manifests into path-free byte descriptions for the startup gate."""
     _check_artifact_count(descriptions)
     result = []
     total = 0

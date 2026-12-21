@@ -6,41 +6,30 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Remote L3 session runner.
-
-The runner is started by ``simpler-remote-worker`` after the daemon validates a
-bootstrap manifest. It reads the manifest before starting transport threads,
-prestarts the embedded L3 Worker, then exposes the Remote L3 command lane.
-"""
+"""Direct MPI executor commands and process-local callable registry."""
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import ctypes
 import hashlib
 import importlib
-import json
 import logging
-import math
 import os
-import signal
 import socket
 import struct
-import sys
 import threading
 import time
 import traceback
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import partial
-from multiprocessing import shared_memory
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from _task_interface import _REMOTE_DEVICE_LEASE_RETRY, _ChipRunCancelledBeforeLaunch, _DeviceLeaseReplyPending
 
 from ._parent_cancel import ParentTaskCancelled, SessionCancellation
-from ._runtime_env import unpack_runtime_env
+from ._shared_memory import SharedMemoryAttachment
 from .buffer import (
     AccessMode,
     AddressSpace,
@@ -91,7 +80,6 @@ from .global_comm_domain import (
     GLOBAL_DOMAIN_PROFILE_SIM,
     NESTED_GLOBAL_DOMAIN_CONTEXT,
     NESTED_GLOBAL_DOMAIN_ID,
-    GlobalDomainCommand,
     GlobalDomainPhase,
     GlobalDomainReleaseCommand,
     decode_comm_init,
@@ -105,8 +93,8 @@ from .global_comm_domain import (
     resolve_global_comm_capability,
 )
 from .mpi_direct_topology import supports_mpi_l2_host_none
-from .remote_l3_limits import FRAME_HEADER_BYTES
 from .remote_l3_protocol import (
+    DIRECT_MPI_TRANSPORT_PROFILE,
     FEATURE_TASK_CANCEL,
     HELLO_FEATURE_L3_HOST_ARGS,
     HELLO_FEATURE_REMOTE_CHIP,
@@ -117,7 +105,6 @@ from .remote_l3_protocol import (
     HOST_FD_KEY,
     HOST_INLINE_WRITEBACK,
     HOST_STAGED,
-    HOST_TCP_TRANSPORT_PROFILE,
     L2_DRAINING_MARKER,
     MAX_ERROR_BYTES,
     MAX_INLINE_PAYLOAD_BYTES,
@@ -147,7 +134,6 @@ from .remote_l3_protocol import (
     decode_control,
     decode_digest_callable_command,
     decode_export_buffer_request,
-    decode_frame,
     decode_host_inline_l3_args,
     decode_import_buffer_request,
     decode_register_callable_command,
@@ -157,13 +143,10 @@ from .remote_l3_protocol import (
     encode_completion,
     encode_control_reply,
     encode_export_buffer_result,
-    encode_frame,
     encode_hello,
     encode_import_buffer_result,
     encode_register_callable_command,
     host_fd_key,
-    read_frame,
-    send_frame,
 )
 from .task_interface import (
     ArgDirection,
@@ -183,7 +166,8 @@ from .worker import (
     _provider_sweep_debt_errors,
 )
 
-sys.modules.setdefault("simpler.remote_l3_session", sys.modules[__name__])
+if TYPE_CHECKING:
+    from .mpi_direct_runtime import _ExecutorChannel
 
 
 _INNER_HANDLE_LOCK = threading.Lock()
@@ -264,10 +248,8 @@ class _RemoteBufferEntry:
     def addr(self) -> int:
         if isinstance(self.data, Buffer):
             return int(self.data.base)
-        if isinstance(self.data, shared_memory.SharedMemory):
-            buf = self.data.buf
-            assert buf is not None
-            return ctypes.addressof(ctypes.c_char.from_buffer(buf))
+        if isinstance(self.data, SharedMemoryAttachment):
+            return self.data.address
         if hasattr(self.data, "data_ptr"):
             return int(self.data.data_ptr)
         return ctypes.addressof(self.data)
@@ -278,16 +260,15 @@ class _RemoteBufferEntry:
             if self.data.shm is None or self.data.backend_kind != BackendKind.POSIX_SHM:
                 raise ValueError("remote buffer is not backed by SharedMemory")
             return self.data.shm.name
-        if not isinstance(self.data, shared_memory.SharedMemory):
+        if not isinstance(self.data, SharedMemoryAttachment):
             raise ValueError("remote buffer is not backed by SharedMemory")
         return self.data.name
 
-    def close(self, *, unlink: bool = False) -> None:
+    def close(self) -> None:
         if self.borrowed_domain is not None:
             self.released = True
             return
         if isinstance(self.data, Buffer):
-            # A Buffer always unlinks its own backing on close, so ``unlink`` does not apply here.
             # Releasing through the owning Worker is what additionally drops its registry entry; a
             # session-scoped Buffer has no such entry and closes directly.
             owner = self.owner
@@ -303,15 +284,9 @@ class _RemoteBufferEntry:
                 owner.release_buffer(self.data)
             self.owner = None
             return
-        if not isinstance(self.data, shared_memory.SharedMemory):
-            self.owner = None
-            return
-        self.data.close()
-        if unlink:
-            try:
-                self.data.unlink()
-            except FileNotFoundError:
-                pass
+        if isinstance(self.data, SharedMemoryAttachment):
+            self.data.close()
+        self.owner = None
 
 
 def _load_import_target(target: str) -> Callable[..., Any]:
@@ -322,108 +297,6 @@ def _load_import_target(target: str) -> Callable[..., Any]:
     if not callable(obj):
         raise TypeError(f"remote callable {target!r} is not callable")
     return obj
-
-
-def _bind_listener(host: str, port: int = 0) -> socket.socket:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind((host, int(port)))
-    sock.listen(1)
-    return sock
-
-
-def _send_ready(fd: int, payload: dict[str, Any]) -> None:
-    data = json.dumps(payload, sort_keys=True).encode("utf-8") + b"\n"
-    os.write(fd, data)
-    os.close(fd)
-
-
-def _session_timeout_s(manifest: dict[str, Any]) -> float:
-    timeout_s = float(manifest.get("session_timeout_s", 30.0))
-    if not (timeout_s > 0 and math.isfinite(timeout_s)):
-        raise ValueError("manifest session_timeout_s must be a positive finite number of seconds")
-    return timeout_s
-
-
-def _startup_remaining_s(manifest: dict[str, Any]) -> float:
-    # The parent's remaining slice of the single root startup budget. Absent only
-    # from a pre-P0.3 parent; fall back to the runtime command timeout then. The
-    # fallback is evaluated only when the key is absent, so a valid
-    # startup_remaining_s is not held hostage to an invalid session_timeout_s.
-    if "startup_remaining_s" not in manifest:
-        return _session_timeout_s(manifest)
-    remaining_s = float(manifest["startup_remaining_s"])
-    if not (remaining_s > 0 and math.isfinite(remaining_s)):
-        raise ValueError("manifest startup_remaining_s must be a positive finite number of seconds")
-    return remaining_s
-
-
-def _startup_deadline(manifest: dict[str, Any]) -> float:
-    # The daemon and this runner share CLOCK_MONOTONIC (same host), so when the
-    # daemon supplies an absolute deadline the runner uses it directly — its
-    # remaining is measured post-spawn, and its deadline cannot exceed the
-    # daemon's. Only a pre-P0.3 daemon omits it; fall back to the duration then.
-    if "startup_deadline_monotonic" in manifest:
-        deadline = float(manifest["startup_deadline_monotonic"])
-        if not math.isfinite(deadline):
-            raise ValueError("manifest startup_deadline_monotonic must be a finite monotonic timestamp")
-        return deadline
-    return time.monotonic() + _startup_remaining_s(manifest)
-
-
-def _health_loop(
-    sock: socket.socket,
-    stop: threading.Event,
-    session_id: int,
-    worker_id: int,
-    cancellation: SessionCancellation | None = None,
-) -> None:
-    conn: socket.socket | None = None
-    sock.settimeout(0.2)
-    try:
-        sequence = 0
-        incoming = bytearray()
-        while not stop.is_set():
-            if conn is None:
-                try:
-                    conn, _addr = sock.accept()
-                    incoming.clear()
-                    conn.settimeout(0.2)
-                except socket.timeout:
-                    continue
-            try:
-                sequence += 1
-                header = FrameHeader(FrameType.HEALTH, session_id, worker_id, sequence)
-                conn.sendall(encode_frame(header, b""))
-                if cancellation is None:
-                    stop.wait(0.2)
-                    continue
-                try:
-                    data = conn.recv(FRAME_HEADER_BYTES - len(incoming))
-                except socket.timeout:
-                    continue
-                if not data:
-                    raise ConnectionError("parent health lane closed")
-                incoming.extend(data)
-                if len(incoming) == FRAME_HEADER_BYTES:
-                    cancellation.accept_frame(decode_frame(bytes(incoming)), session_id, worker_id)
-                    incoming.clear()
-            except (OSError, ValueError):
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-                conn = None
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except OSError:
-                pass
-        try:
-            sock.close()
-        except OSError:
-            pass
 
 
 def _format_remote_error(prefix: str, exc: BaseException) -> str:
@@ -444,10 +317,6 @@ def _validate_python_import_command(command_payload: bytes) -> tuple[bytes, str,
     if rebuilt != command.digest:
         raise ValueError("PYTHON_IMPORT callable hashid does not match canonical descriptor")
     return command.digest, target, _load_import_target(target)
-
-
-def _chip_callable_bytes(callable_obj: ChipCallable) -> bytes:
-    return ctypes.string_at(int(callable_obj.buffer_ptr()), int(callable_obj.buffer_size()))
 
 
 def _prepare_inner_chip_callable(command_payload: bytes, manifest: dict[str, Any]) -> tuple[bytes, ChipCallable]:
@@ -659,7 +528,7 @@ def _install_manifest_inner_registry(
 
 
 def _control_reply(
-    conn: socket.socket,
+    conn: _ExecutorChannel,
     manifest: dict[str, Any],
     sequence: int,
     control_name: ControlName,
@@ -670,11 +539,11 @@ def _control_reply(
     session_id = int(manifest["session_id"])
     worker_id = int(manifest["worker_id"])
     payload = encode_control_reply(sequence, control_name, version, error_code, error_message)
-    send_frame(conn, FrameHeader(FrameType.CONTROL_REPLY, session_id, worker_id, sequence), payload)
+    conn.send_frame(FrameHeader(FrameType.CONTROL_REPLY, session_id, worker_id, sequence), payload)
 
 
 def _control_result_reply(
-    conn: socket.socket,
+    conn: _ExecutorChannel,
     manifest: dict[str, Any],
     sequence: int,
     control_name: ControlName,
@@ -684,7 +553,7 @@ def _control_result_reply(
     session_id = int(manifest["session_id"])
     worker_id = int(manifest["worker_id"])
     payload = encode_control_reply(sequence, control_name, version, 0, "", bytes(result))
-    send_frame(conn, FrameHeader(FrameType.CONTROL_REPLY, session_id, worker_id, sequence), payload)
+    conn.send_frame(FrameHeader(FrameType.CONTROL_REPLY, session_id, worker_id, sequence), payload)
 
 
 def _copy_command_header(data: bytes) -> tuple[int, int, int, int, int, bytes]:
@@ -698,7 +567,7 @@ def _buffer_key(buffer_id: int, generation: int) -> tuple[int, int]:
     return int(buffer_id), int(generation)
 
 
-def _import_wire_buffer(export_desc: Any, shm_name: str, base: int) -> Buffer:
+def _import_wire_buffer(export_desc: Any, shm: SharedMemoryAttachment, base: int) -> Buffer:
     """The wire ``Buffer`` naming an imported backing, whose owner is another worker's process.
 
     The backing is named by ``remote_backing_identity`` — the one rule the submitting L4's
@@ -712,8 +581,8 @@ def _import_wire_buffer(export_desc: Any, shm_name: str, base: int) -> Buffer:
         address_space=AddressSpace.HOST,
         access=AccessMode.READWRITE,
         backend_kind=BackendKind.POSIX_SHM,
-        nbytes=int(export_desc.nbytes),
-        body=shm_name.encode("utf-8"),
+        nbytes=shm.size,
+        body=shm.name.encode("utf-8"),
         shm=None,
         base=int(base),
     )
@@ -1071,7 +940,7 @@ def _host_access(grant, flags, meta, chip: ChipCallable | None, index: int) -> A
     elif flags & HOST_STAGED:
         raise ValueError("missing Host stage direction")
     else:
-        # Untagged inline payloads also occur on non-Direct remote sessions.
+        # Untagged inline tensors carry their direction in the writeback flag.
         access = AccessMode.READWRITE if flags & HOST_INLINE_WRITEBACK else AccessMode.READ
     if grant not in (access, AccessMode.READWRITE) or bool(flags & HOST_INLINE_WRITEBACK) != (
         access != AccessMode.READ
@@ -1131,6 +1000,7 @@ def _materialize_task_args(  # noqa: PLR0912, PLR0913 -- inline and resident Hos
             if tensor.byte_offset + desc.nbytes > tensor.buffer.nbytes:
                 raise ValueError("remote TASK descriptor view range exceeds the wire backing")
             l3_args = None
+            expected_offset = int(tensor.byte_offset)
             if desc.address_space == RemoteAddressSpace.HOST_INLINE and desc.flags & HOST_FD:
                 if stage is None or not stage.local or desc.nbytes != view_extent:
                     raise ValueError("Host FD requires a same-host Direct MPI endpoint and a valid view")
@@ -1170,8 +1040,11 @@ def _materialize_task_args(  # noqa: PLR0912, PLR0913 -- inline and resident Hos
                     if writeback and host_writebacks is not None:
                         host_writebacks.append(backing)
             else:
-                backing, byte_offset = _resolve_session_backing(desc, buffers, worker_id, placeholder=tensor.buffer)
-            if int(tensor.byte_offset) != int(byte_offset):
+                entry = _resolve_session_backing(desc, buffers, worker_id, placeholder=tensor.buffer)
+                # The placeholder starts at the import window. A POSIX mapping starts at the allocation.
+                expected_offset += entry.offset
+                backing, byte_offset = entry.wire_buffer(), int(desc.offset)
+            if expected_offset != int(byte_offset):
                 raise ValueError("remote TASK tensor byte_offset disagrees with its sidecar range")
             # Inline L3 buffers are registered on the Worker, so downstream
             # dispatch can either stage them or map them on a local L2.
@@ -1256,7 +1129,7 @@ def _resolve_session_backing(
     worker_id: int,
     *,
     placeholder=None,
-) -> tuple[Buffer, int]:
+) -> _RemoteBufferEntry:
     if desc.owner_worker_id == worker_id and desc.address_space == RemoteAddressSpace.REMOTE_DEVICE:
         key = _buffer_key(desc.buffer_id, desc.generation)
     elif desc.address_space in (RemoteAddressSpace.REMOTE_WINDOW, RemoteAddressSpace.UB_LDST):
@@ -1272,7 +1145,7 @@ def _resolve_session_backing(
         raise ValueError("remote TASK borrowed backing does not match its registered descriptor")
     if desc.offset < entry.offset or desc.offset + desc.nbytes > entry.offset + entry.nbytes:
         raise ValueError("remote TASK descriptor range exceeds buffer/import")
-    return entry.wire_buffer(), int(desc.offset - entry.offset)
+    return entry
 
 
 class _L2EndpointFailure(RuntimeError):
@@ -1396,12 +1269,11 @@ class _DelegatedRegions:
 
 
 def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
-    conn: socket.socket,
+    conn: _ExecutorChannel,
     manifest: dict[str, Any],
     inner_worker: Worker,
     manifest_inner_handles: dict[tuple[CallableKind, bytes], CallableHandle] | None = None,
     manifest_dispatch_registry: dict[bytes, Callable[..., Any]] | None = None,
-    global_domain_prepare_import: Callable[[GlobalDomainCommand, Worker, int], bytes | None] | None = None,
     task_completed: Callable[[], None] | None = None,
     *,
     cleanup_errors: list[BaseException] | None = None,
@@ -1558,7 +1430,6 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             forward_mapped_host=forward_mapped_host,
             chip_host_none=(
                 inner_worker.level == 2
-                and isinstance(manifest.get("mpi_worker_path"), str)
                 and supports_mpi_l2_host_none(str(manifest.get("platform", "")), str(manifest.get("runtime", "")))
             ),
         )
@@ -1570,7 +1441,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         return staged.pop(token)
 
     def reply_stage(token: int, disposition: StageAck) -> None:
-        send_frame(conn, FrameHeader(FrameType.TASK_STAGE_ACK, session_id, worker_id, token), bytes([disposition]))
+        conn.send_frame(FrameHeader(FrameType.TASK_STAGE_ACK, session_id, worker_id, token), bytes([disposition]))
 
     def staged_native(task: _PreparedTask):
         assert task.staged_run is not None
@@ -1660,15 +1531,14 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     def report_progress(sequence: int, current: Any) -> None:
         nonlocal launch_reported
         if not launch_reported and current.launched:
-            send_frame(conn, FrameHeader(FrameType.TASK_PROGRESS, session_id, worker_id, sequence), b"")
+            conn.send_frame(FrameHeader(FrameType.TASK_PROGRESS, session_id, worker_id, sequence), b"")
             launch_reported = True
         if not staged:
             return
         token, task = next(iter(staged.items()))
         if isinstance(task, _PreparedTask) and task.staged_run is not None and task.phase == _StagePhase.VALIDATED:
             if require_staged_native(task).preparation_disposition.name == "NATIVE_PREPARED":
-                send_frame(
-                    conn,
+                conn.send_frame(
                     FrameHeader(FrameType.TASK_PROGRESS, session_id, worker_id, sequence),
                     struct.pack("<Q", token),
                 )
@@ -1806,10 +1676,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         feature_flags=feature_flags,
         ready_state=ReadyState.READY,
     )
-    send_frame(conn, FrameHeader(FrameType.HELLO, session_id, worker_id, 0), encode_hello(hello))
+    conn.send_frame(FrameHeader(FrameType.HELLO, session_id, worker_id, 0), encode_hello(hello))
 
     terminate_endpoint = False
-    if inner_worker.level == 2 and isinstance(manifest.get("mpi_worker_path"), str):
+    if inner_worker.level == 2:
         inner_worker._mpi_host_leaf = True  # noqa: SLF001
     stage = _HostStage(inner_worker, manifest.get("mpi_local_stage") is True, forward=forward_mapped_host)
     retire_inline_buffer = release_inline_buffer
@@ -1820,7 +1690,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     staging_drained = False
     try:
         while True:
-            frame = read_frame(conn)
+            frame = conn.receive_frame()
             header = frame.header
             if header.session_id != session_id or header.worker_id != worker_id:
                 raise RuntimeError("remote session received mismatched session or worker frame")
@@ -1852,9 +1722,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     ):
                         raise RuntimeError("remote L2 accepts only resource cleanup after a task failure")
                     if control.control_name in _STAGE_COMMANDS:
-                        if not isinstance(manifest.get("mpi_worker_path"), str) or not (
-                            inner_worker.level == 2 or forward_mapped_host
-                        ):
+                        if inner_worker.level != 2 and not forward_mapped_host:
                             raise ValueError("Host stages require Direct MPI L2 or L3")
                         result = stage.control(
                             control.control_name, control.command_bytes, reject_import=task_admission_closed
@@ -1974,8 +1842,6 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             raise ValueError("device allocation requires an L2 endpoint")
                         (nbytes,) = struct.unpack("<Q", control.command_bytes)
                         exportable = control.control_name == ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER
-                        if exportable and not isinstance(manifest.get("mpi_worker_path"), str):
-                            raise ValueError("shared allocation requires a Direct MPI L2")
                         buf = inner_worker._malloc_device_buffer(
                             0,
                             nbytes,
@@ -2002,7 +1868,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             result,
                         )
                     elif control.control_name == ControlName.LEASE_L2_DEVICE_BUFFER:
-                        if inner_worker.level != 2 or not isinstance(manifest.get("mpi_worker_path"), str):
+                        if inner_worker.level != 2:
                             raise ValueError("lease operations require a Direct MPI L2")
                         buffer_id, generation, token, retain = _MPI_LEASE_REQUEST.unpack(control.command_bytes)
                         entry = buffers.get(_buffer_key(buffer_id, generation))
@@ -2015,7 +1881,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
                     elif control.control_name == ControlName.RETIRE_L3_DEVICE_EXPORT:
-                        if inner_worker.level != 3 or not isinstance(manifest.get("mpi_worker_path"), str):
+                        if inner_worker.level != 3:
                             raise ValueError("forwarded retirement requires a Direct MPI L3 endpoint")
                         token, operation = _REMOTE_EXPORT_RETIRE.unpack_from(control.command_bytes)
                         if operation not in (0, 1):
@@ -2035,15 +1901,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         buffer_id = next_buffer_id
                         next_buffer_id += 1
                         generation = 1
-                        # Either way the backing is one POSIX_SHM ``Buffer``: a canonical identity
-                        # plus a descriptor a consumer resolves by name, so a child forked at any
-                        # time can map it. The remote buffer_id above is the protocol's own handle
-                        # space and names the entry, not the Buffer's identity.
+                        # The exported POSIX name lets every forked child resolve this backing.
+                        # The protocol's buffer_id is independent of the Buffer identity.
                         try:
-                            if isinstance(manifest.get("mpi_worker_path"), str):
-                                buf = inner_worker._create_exportable_host_buffer(int(nbytes))  # noqa: SLF001
-                            else:
-                                buf = inner_worker.create_buffer(int(nbytes))
+                            buf = inner_worker._create_exportable_host_buffer(int(nbytes))  # noqa: SLF001
                             entry = _RemoteBufferEntry(
                                 buf, int(nbytes), generation, RemoteAddressSpace.REMOTE_DEVICE, owner=inner_worker
                             )
@@ -2077,8 +1938,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         payload = encode_control_reply(
                             header.sequence, control.control_name, control.control_version, 0, "", result
                         )
-                        send_frame(
-                            conn,
+                        conn.send_frame(
                             FrameHeader(FrameType.CONTROL_REPLY, session_id, worker_id, header.sequence),
                             payload,
                         )
@@ -2096,7 +1956,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             if entry.export_leases:
                                 raise ValueError("external buffer exports must retire before free")
                             entry.released = True
-                            entry.close(unlink=True)
+                            entry.close()
                             buffers.pop(key)
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
@@ -2153,8 +2013,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         payload = encode_control_reply(
                             header.sequence, control.control_name, control.control_version, 0, "", result
                         )
-                        send_frame(
-                            conn,
+                        conn.send_frame(
                             FrameHeader(FrameType.CONTROL_REPLY, session_id, worker_id, header.sequence),
                             payload,
                         )
@@ -2172,8 +2031,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             raise ValueError("EXPORT_BUFFER does not support borrowed communication domain slices")
                         if request.offset + request.nbytes > entry.nbytes:
                             raise ValueError("EXPORT_BUFFER range exceeds buffer")
-                        if request.transport_profile not in ("", HOST_TCP_TRANSPORT_PROFILE):
-                            raise ValueError("EXPORT_BUFFER transport_profile is not supported by host_tcp")
+                        if request.transport_profile not in ("", DIRECT_MPI_TRANSPORT_PROFILE):
+                            raise ValueError("EXPORT_BUFFER transport_profile is not supported by Direct MPI")
                         export_id = next_export_id
                         next_export_id += 1
                         result = ExportBufferResult(
@@ -2188,7 +2047,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             rkey_or_token=export_id,
                             ub_ldst_va=0,
                             access_flags=request.access_flags,
-                            transport_profile=HOST_TCP_TRANSPORT_PROFILE,
+                            transport_profile=DIRECT_MPI_TRANSPORT_PROFILE,
                             transport_descriptor=entry.shm_name.encode("utf-8"),
                         )
                         payload = encode_control_reply(
@@ -2199,8 +2058,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             "",
                             encode_export_buffer_result(result),
                         )
-                        send_frame(
-                            conn,
+                        conn.send_frame(
                             FrameHeader(FrameType.CONTROL_REPLY, session_id, worker_id, header.sequence),
                             payload,
                         )
@@ -2209,10 +2067,13 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         if request.importer_worker_id != worker_id:
                             raise ValueError("IMPORT_BUFFER worker mismatch")
                         export_desc = request.export_desc
-                        if export_desc.transport_profile != HOST_TCP_TRANSPORT_PROFILE:
-                            raise ValueError("IMPORT_BUFFER transport_profile is not supported by host_tcp")
+                        if export_desc.transport_profile != DIRECT_MPI_TRANSPORT_PROFILE:
+                            raise ValueError("IMPORT_BUFFER transport_profile is not supported by Direct MPI")
                         shm_name = export_desc.transport_descriptor.decode("utf-8")
-                        shm = shared_memory.SharedMemory(name=shm_name)
+                        shm = SharedMemoryAttachment.from_name(shm_name)
+                        if export_desc.offset + export_desc.nbytes > shm.size:
+                            shm.close()
+                            raise ValueError("IMPORT_BUFFER range exceeds shared memory")
                         import_id = next_import_id
                         next_import_id += 1
                         key = (export_desc.owner_worker_id, export_desc.buffer_id, export_desc.generation, import_id)
@@ -2223,7 +2084,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             export_desc.address_space,
                             offset=int(export_desc.offset),
                         )
-                        entry.wire = _import_wire_buffer(export_desc, shm_name, entry.addr)
+                        entry.wire = _import_wire_buffer(export_desc, shm, entry.addr)
                         buffers[key] = entry
                         result = ImportBufferResult(
                             importer_worker_id=worker_id,
@@ -2238,7 +2099,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             rkey_or_token=import_id,
                             ub_ldst_va=export_desc.ub_ldst_va,
                             access_flags=request.requested_access_flags,
-                            transport_profile=HOST_TCP_TRANSPORT_PROFILE,
+                            transport_profile=DIRECT_MPI_TRANSPORT_PROFILE,
                             import_descriptor=b"",
                         )
                         payload = encode_control_reply(
@@ -2249,8 +2110,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             "",
                             encode_import_buffer_result(result),
                         )
-                        send_frame(
-                            conn,
+                        conn.send_frame(
                             FrameHeader(FrameType.CONTROL_REPLY, session_id, worker_id, header.sequence),
                             payload,
                         )
@@ -2266,7 +2126,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             raise ValueError("RELEASE_IMPORT cannot release a borrowed communication domain slice")
                         entry.released = True
                         buffers.pop(key, None)
-                        entry.close(unlink=False)
+                        entry.close()
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
@@ -2358,14 +2218,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         if command.phase is GlobalDomainPhase.PREPARE_EXPORT:
                             if command.descriptors:
                                 raise ValueError("PREPARE_EXPORT must not carry descriptors")
-                            result = (
-                                global_domain_prepare_import(command, inner_worker, worker_id)
-                                if global_domain_prepare_import is not None
-                                else None
-                            )
-                            if result is None:
-                                descriptors = inner_worker._prepare_global_domain_node(command, worker_id)  # noqa: SLF001
-                                result = encode_descriptor_table(descriptors)
+                            descriptors = inner_worker._prepare_global_domain_node(command, worker_id)  # noqa: SLF001
+                            result = encode_descriptor_table(descriptors)
                             _control_result_reply(
                                 conn,
                                 manifest,
@@ -2496,7 +2350,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 payload = encode_completion(
                     header.sequence, 1, f"unsupported remote frame type {int(header.frame_type)}"
                 )
-                send_frame(conn, FrameHeader(FrameType.COMPLETION, session_id, worker_id, header.sequence), payload)
+                conn.send_frame(FrameHeader(FrameType.COMPLETION, session_id, worker_id, header.sequence), payload)
                 continue
 
             task_token = None
@@ -2632,7 +2486,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 if terminate_endpoint:
                     raise
                 payload = encode_task_failure(frame, task_token, prepared, exc)
-            send_frame(conn, FrameHeader(FrameType.COMPLETION, session_id, worker_id, header.sequence), payload)
+            conn.send_frame(FrameHeader(FrameType.COMPLETION, session_id, worker_id, header.sequence), payload)
     finally:
         drain_staged()
         regions.sweep(manifest, cleanup_errors)
@@ -2646,7 +2500,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 if cleanup_errors is None:
                     raise
                 cleanup_errors.append(exc)
-        for key, entry in list(buffers.items()):
+        for entry in list(buffers.values()):
             if (
                 entry.released
                 and entry.owner is inner_worker
@@ -2657,7 +2511,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 # closing L2 allocator sweeps its own remaining allocations without replaying a VA.
                 continue
             try:
-                entry.close(unlink=len(key) == 2)
+                entry.close()
             except BaseException as exc:
                 if cleanup_errors is None:
                     raise
@@ -2665,156 +2519,3 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         buffers.clear()
         with _INNER_HANDLE_LOCK:
             _INNER_HANDLES.clear()
-
-
-def run_session(
-    manifest: dict[str, Any],
-    ready_fd: int | None,
-    *,
-    ready_writer: Callable[[dict[str, Any]], None] | None = None,
-    global_domain_prepare_import: Callable[[GlobalDomainCommand, Worker, int], bytes | None] | None = None,
-) -> int:
-    inner_worker = Worker(
-        level=3,
-        platform=str(manifest["platform"]),
-        runtime=str(manifest.get("runtime", "tensormap_and_ringbuffer")),
-        device_ids=tuple(int(x) for x in manifest.get("device_ids", [])),
-        num_sub_workers=int(manifest.get("num_sub_workers", 0)),
-        heap_ring_size=int(manifest["heap_ring_size"]) if manifest.get("heap_ring_size") is not None else None,
-    )
-    # The parent-assigned id names this Worker's diagnostics namespace in the
-    # collected hierarchy, including when sibling Workers run on other hosts.
-    inner_worker._topology_worker_id = int(manifest["worker_id"])
-    command_sock: socket.socket | None = None
-    health_sock: socket.socket | None = None
-    stop_health = threading.Event()
-    cancellation = SessionCancellation()
-    health_thread: threading.Thread | None = None
-    ready_sent = False
-
-    def _publish_ready(payload: dict[str, Any]) -> None:
-        nonlocal ready_sent
-        if ready_writer is not None:
-            ready_writer(payload)
-        elif ready_fd is not None:
-            _send_ready(ready_fd, payload)
-        ready_sent = True
-
-    try:
-        # Validate the runtime command timeout wire value up front (rejects a
-        # malformed session_timeout_s); the command lane itself idle-waits blocking.
-        _session_timeout_s(manifest)
-        # Establish this runner's single absolute deadline before any startup work
-        # (registry install, inner init) so every stage draws from it. It is the
-        # daemon's shared-clock deadline when supplied (so spawn/import time is
-        # already charged), else derived from the remaining duration.
-        startup_deadline = _startup_deadline(manifest)
-        manifest_dispatch_registry = _install_manifest_dispatcher_registry(manifest)
-        # Register the inner L3 callables before init() so they are frozen into
-        # the eager startup snapshot and uploaded to the chip children before
-        # those children publish INIT_READY. init() is the single, eager startup
-        # point: it forks and readies the whole inner L3->L2 tree, so the runner
-        # reports ready (below) only once that subtree is up.
-        manifest_inner_handles = _install_manifest_inner_registry(manifest, inner_worker)
-        # Bound the inner startup by the runner's single deadline established
-        # above (which already charges registry-install time), not a fresh full
-        # session_timeout_s. Mark it non-root so its chip/sub children inherit
-        # this runner's process group (see start_new_session in the daemon)
-        # rather than splitting into their own — the daemon reaps the whole
-        # L3->L2 subtree with one killpg on the runner.
-        inner_worker.init(
-            runtime_env=unpack_runtime_env(manifest.get("runtime_env")), _startup_deadline=startup_deadline
-        )
-
-        listen_host = str(manifest.get("listen_host", "127.0.0.1"))
-        command_port = int(manifest.get("command_port", 0) or 0)
-        health_port = int(manifest.get("health_port", 0) or 0)
-        command_sock = _bind_listener(listen_host) if command_port == 0 else _bind_listener(listen_host, command_port)
-        health_sock = _bind_listener(listen_host) if health_port == 0 else _bind_listener(listen_host, health_port)
-        health_thread = threading.Thread(
-            target=_health_loop,
-            args=(health_sock, stop_health, int(manifest["session_id"]), int(manifest["worker_id"]), cancellation),
-            daemon=True,
-        )
-        health_thread.start()
-
-        command_port = int(command_sock.getsockname()[1])
-        health_port = int(health_sock.getsockname()[1])
-        _publish_ready(
-            {
-                "ok": True,
-                "command_host": str(manifest.get("connect_host", listen_host)),
-                "command_port": command_port,
-                "health_host": str(manifest.get("connect_host", listen_host)),
-                "health_port": health_port,
-            },
-        )
-
-        # Waiting for the parent to attach is still the attach phase, so bound it
-        # by the remaining startup budget — not session_timeout_s. Otherwise a
-        # tiny runtime timeout could drop the parent before it connects, and a
-        # large one could keep the runner alive well past the root deadline if the
-        # parent is lost.
-        attach_remaining = startup_deadline - time.monotonic()
-        if attach_remaining <= 0:
-            raise TimeoutError("remote L3 runner: startup deadline exceeded before parent attach")
-        command_sock.settimeout(attach_remaining)
-        conn, _addr = command_sock.accept()
-        # Force the command connection blocking, explicitly: accept() inherits
-        # socket.getdefaulttimeout(), which a user module imported during registry
-        # install could have set. A finite timeout would tear down a healthy but
-        # idle session; the loop instead idle-waits blocking and ends when the
-        # parent closes the command socket (read_frame sees EOF).
-        conn.settimeout(None)
-        with conn:
-            _run_command_loop(
-                conn,
-                manifest,
-                inner_worker,
-                manifest_inner_handles,
-                manifest_dispatch_registry,
-                global_domain_prepare_import,
-                cancellation=cancellation,
-            )
-        return 0
-    except BaseException as exc:  # noqa: BLE001
-        if not ready_sent:
-            try:
-                _publish_ready({"ok": False, "error": _format_remote_error("remote session startup", exc)})
-            except OSError:
-                pass
-        return 1
-    finally:
-        stop_health.set()
-        if command_sock is not None:
-            try:
-                command_sock.close()
-            except OSError:
-                pass
-        if health_thread is not None:
-            health_thread.join(timeout=1.0)
-        try:
-            inner_worker.close()
-        except BaseException:  # noqa: BLE001
-            pass
-
-
-def _raise_keyboard_interrupt(_signum, _frame):
-    # A daemon cooperative-kill (SIGTERM) unwinds run_session so its finally
-    # closes the inner Worker — reaping the L3->L2 subtree — before exit.
-    raise KeyboardInterrupt
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--manifest", required=True)
-    parser.add_argument("--ready-fd", required=True, type=int)
-    ns = parser.parse_args(argv)
-    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
-    with open(ns.manifest, encoding="utf-8") as f:
-        manifest = json.load(f)
-    return run_session(manifest, ns.ready_fd)
-
-
-if __name__ == "__main__":
-    sys.exit(main())

@@ -60,7 +60,6 @@ not_in_nav: |
   investigations/*
   zh-cn/investigations/2026-11-a5-early-call-observation.md
   zh-cn/investigations/2026-11-a5-prepared-binding-publication.md
-  remote-l3-worker-design/*
   troubleshooting/device-error-codes/*
   zh-cn/design/percounter-runtime-split.md
   zh-cn/design/percounter-defer-wait.md
@@ -210,10 +209,11 @@ nav:
       - L3-L2 Orchestrator Comm: l3-l2-orch-comm.md
       - L3-L2 Message Queue: l3-l2-message-queue.md
       - Directed NEXT_LEVEL Scheduling: directed-next-level-scheduling.md
-      - Remote L3 Worker Design:
-          - Overview: remote-l3-worker-design.md
-          - Design document index: remote-l3-worker-design/README.md
-      - MPI L3 group mailbox: mpi-l3-mailbox.md
+      - Direct MPI:
+          - Overview: direct-mpi.md
+          - 中文设计说明: zh-cn/direct-mpi.md
+          - Protocol: direct-mpi/protocol.md
+          - Buffers: direct-mpi/buffers.md
   - Profiling and DFX:
       - Overview: dfx/README.md
       - Profiling Framework: dfx/profiling-framework.md

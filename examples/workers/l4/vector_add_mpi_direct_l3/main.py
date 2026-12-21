@@ -12,10 +12,10 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import ctypes
 import json
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,7 @@ from simpler.task_interface import (
     CallConfig,
     ChipCallable,
     DataType,
+    RemoteBufferHandle,
     RemoteTensorRef,
     TaskArgs,
     TensorArgType,
@@ -94,7 +95,7 @@ def _array(value: float) -> Any:
     return FloatArray(*([value] * ELEMENTS))
 
 
-def _task_args(handles, digest: bytes) -> TaskArgs:
+def _task_args(handles: list[RemoteBufferHandle], digest: bytes) -> TaskArgs:
     args = TaskArgs()
     for index, handle in enumerate(handles):
         direction = TensorArgType.OUTPUT_EXISTING if index == 2 else TensorArgType.INPUT
@@ -116,60 +117,48 @@ def controller(context) -> None:
         startup_timeout_s=context.topology.startup_timeout_s,
         remote_session_timeout_s=context.topology.session_timeout_s,
     )
-    allocations = []
-    keepalive: list[TaskArgs] = []
-    try:
-        first = executors[0]
-        chip_handle = worker.register(_build_chip_callable(first.platform, first.runtime))
-        remote_handle = worker.register(RemoteCallable(REMOTE_ORCH_TARGET), workers=list(worker_ids))
-        worker.init()
+    first = executors[0]
+    chip_handle = worker.register(_build_chip_callable(first.platform, first.runtime))
+    remote_handle = worker.register(RemoteCallable(REMOTE_ORCH_TARGET), workers=list(worker_ids))
+    worker.init()
 
-        digest = bytes(chip_handle.digest)
-        expected: dict[int, tuple[Any, float]] = {}
-        task_inputs: dict[int, list] = {}
+    members = tuple(
+        (spec.worker_id, local_index)
+        for spec in executors
+        for local_index in range(len(context.topology.device_members(spec)))
+    )
+    tasks: list[tuple[int, TaskArgs]] = []
+    results: list[tuple[RemoteBufferHandle, float]] = []
+    with ExitStack() as allocations:
         for index, worker_id in enumerate(worker_ids):
             lhs = float(2 + index * 4)
             rhs = float(3 + index * 4)
-            handles = [worker.remote_malloc(worker=worker_id, nbytes=NBYTES) for _ in range(3)]
-            allocations.extend(handles)
-            worker.remote_copy_to(handles[0], _array(lhs), NBYTES)
-            worker.remote_copy_to(handles[1], _array(rhs), NBYTES)
-            worker.remote_copy_to(handles[2], _array(0.0), NBYTES)
-            task_inputs[worker_id] = handles
-            expected[worker_id] = (_array(0.0), lhs + rhs)
-
-        members = tuple(
-            (spec.worker_id, local_index)
-            for spec in executors
-            for local_index in range(len(context.topology.device_members(spec)))
-        )
+            handles = []
+            for value in (lhs, rhs, 0.0):
+                handle = worker.remote_malloc(worker=worker_id, nbytes=NBYTES)
+                allocations.callback(worker.remote_free, handle)
+                worker.remote_copy_to(handle, _array(value), NBYTES)
+                handles.append(handle)
+            tasks.append((worker_id, _task_args(handles, chip_handle.digest)))
+            results.append((handles[2], lhs + rhs))
 
         def parent_orch(orch, _args, cfg):
             if members:
-                orch.allocate_global_domain(
+                orch.allocate_domain(
                     name="vector-add-mpi-direct-l3",
                     members=members,
                     window_size=1024 * 1024,
                 )
-            local_args = [_task_args(task_inputs[worker_id], digest) for worker_id in worker_ids]
-            keepalive[:] = local_args
-            for worker_id, task_args in zip(worker_ids, local_args):
+            for worker_id, task_args in tasks:
                 orch.submit_next_level(remote_handle, task_args, cfg, worker=worker_id)
 
         worker.run(parent_orch)
-
-        for worker_id, handles in task_inputs.items():
-            output, wanted = expected[worker_id]
-            worker.remote_copy_from(handles[2], output, NBYTES)
-            max_diff = max(abs(float(output[index]) - wanted) for index in range(ELEMENTS))
-            if max_diff > 1e-5:
-                raise AssertionError(f"worker {worker_id} vector result mismatch: max_diff={max_diff}")
-        print("vector_add_mpi_direct_l3 passed")
-    finally:
-        keepalive.clear()
-        for handle in reversed(allocations):
-            with contextlib.suppress(Exception):
-                worker.remote_free(handle)
+        for result, wanted in results:
+            output = FloatArray()
+            worker.remote_copy_from(result, output, NBYTES)
+            if bytes(output) != bytes(_array(wanted)):
+                raise AssertionError(f"worker {result.worker_id} vector result mismatch")
+    print("vector_add_mpi_direct_l3 passed")
 
 
 def _check_cleanup_reports(topology: MpiDirectTopology, reports: dict[int, MpiDirectCleanupReport]) -> None:

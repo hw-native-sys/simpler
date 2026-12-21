@@ -381,9 +381,8 @@ rollback rules described in [A5 Host-source domains](a5-host-comm-domain.md).
 
 ### Global CommDomain across local and remote L3 nodes
 
-An L4 worker can build the same `CommContext` shape across any combination of
-forked local L3 workers (`add_worker`) and TCP-connected L3 workers
-(`add_remote_worker`) without `mpirun`:
+An L4 Worker can build a domain across local children attached with
+`add_worker()` or across the L3 ranks of a [Direct MPI deployment](direct-mpi.md).
 
 ```python
 with orch.allocate_domain(
@@ -396,19 +395,11 @@ with orch.allocate_domain(
 ```
 
 Each member is `(l3_worker_id, local_l2_worker_id)`. The order defines dense
-domain ranks. A remote node reads `comm_profile` and `global_device_ranks`
-from `RemoteWorkerSpec`; a local L3 reads the same fields from its `Worker`
-configuration. All participating nodes must use the same profile.
-
-An MPI-launched group registered with `add_mpirun_worker_group` uses the same
-member contract. Registration returns configuration ids and publishes the group
-atomically; it does not establish readiness. The parent writes the manifest
-before launch, and every MPI rank must publish READY before native attach.
-The `MpiL3GroupSpec.hosts` order defines node ranks. Global CommDomain members
-must include the complete returned group; their order still defines dense
-domain ranks. A full MPI group exchanges descriptors rank-side over an MPI
-collective, so the L4 import fanout is skipped; a partial group falls back to
-the L4 descriptor broker above.
+domain ranks. In a Direct MPI deployment the L3 worker ID is the child's
+position in `deployment["children"]`. Each L3 can supply `global_device_ranks`
+for its chips. The topology assigns unused global ranks where those values
+are omitted. Local L3 Workers take these values from their own configuration.
+All participating nodes must use the same communication profile.
 
 Global CommDomain capability follows the backend that the node actually
 loads: a platform ending in `sim` supports the `sim` profile, and a real
@@ -516,11 +507,10 @@ before a consumer can dereference a device window.
 The descriptor reports the backend's actual mapped size. A3 Fabric may align
 the requested size to its VMM granularity; buffer carving and bounds checks
 therefore use the returned mapping size. Handles and device pointers never
-cross the public Python API. Remote orchestration code calls
-`orch.get_global_domain(domain_id)` to obtain only its committed L3-local
-contexts.
+cross the public Python API. Each L3 calls `orch.get_domain(ref)` to borrow its committed
+contexts and passes `args.add_domain_context(domain, rank)` to its chip.
 
-`copy_to_global_domain` and `copy_from_global_domain` provide bounded
+`copy_to_domain` and `copy_from_domain` provide bounded
 control-plane staging and smoke checks. Normal communication still runs in
 L2 kernels through the imported `CommContext`.
 
@@ -530,8 +520,8 @@ into the window and a second run must inspect them. The later run should
 call `domain.release()` after copying the results; `Worker.close()` is the
 final safety net.
 
-Repository CI exercises the complete transaction, rollback, and mixed
-local/remote paths with the `sim` backend. For real `a3-fabric-v1` coverage,
+Repository CI exercises the complete transaction, rollback, and local
+and Direct MPI paths with the `sim` backend. For real `a3-fabric-v1` coverage,
 check the executed cases in the two-machine [Network1 job](ci.md#multi-machine-network1-jobs).
 It selects the L4 examples `global_tload_mixed_l3` and
 `compute_then_tload_mixed_l3` and the [standalone L3 peer-read test](../tests/st/a2a3/host_build_graph/worker_async_fifo/test_mpi_retained_peer.py).

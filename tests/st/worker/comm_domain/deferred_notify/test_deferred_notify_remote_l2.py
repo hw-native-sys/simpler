@@ -37,6 +37,7 @@ _PROFILE = "a3-fabric-v1"
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
 @pytest.mark.direct_mpi
+@pytest.mark.precompile(prepare=local_scene.TestDeferredNotifyDemo._compile_l3_callables)
 def test_deferred_notify_local_and_remote_l2(
     st_platform,
     st_device_ids,
@@ -69,7 +70,7 @@ def test_deferred_notify_local_and_remote_l2(
 
 def _network_worker(platform, device_ids, peer, remote_device_ids, network1_mpi):
     local_host, mpi_python = network1_mpi
-    remote_host = peer.endpoint.rsplit(":", 1)[0]
+    remote_host = peer.host
     return Worker(
         level=3,
         controller_host=local_host,
@@ -428,6 +429,7 @@ def test_nested_deferred_notify(st_platform, st_device_ids, tmp_path, require_mp
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
 @pytest.mark.direct_mpi
+@pytest.mark.precompile(prepare=local_scene.TestDeferredNotifyDemo._compile_l3_callables)
 def test_nested_deferred_notify_remote(
     st_platform,
     st_device_ids,
@@ -440,7 +442,7 @@ def test_nested_deferred_notify_remote(
 ):
     require_mpi(native=True, default_mpich=True)
     host, python = network1_mpi
-    peer = st_network1_peer.endpoint.rsplit(":", 1)[0]
+    peer = st_network1_peer.host
     _run_nested_deferred_notify(
         tmp_path, st_platform, host, [*st_device_ids, *st_network1_remote_device_ids], [None, peer], python
     )

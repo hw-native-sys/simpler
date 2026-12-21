@@ -8,12 +8,12 @@
 # -----------------------------------------------------------------------------------------------------------
 """Public export recovery uses the same lease API as normal retirement."""
 
-import socket
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from enum import IntEnum
+from queue import Queue
 from threading import Event
 from types import SimpleNamespace
 from typing import Any, cast
@@ -46,8 +46,7 @@ from simpler.remote_l3_protocol import (
     FrameType,
     RemoteAddressSpace,
     decode_frame,
-    read_frame,
-    send_frame,
+    encode_frame,
 )
 from simpler.remote_l3_session import _RemoteBufferEntry
 from simpler.task_interface import CallConfig, CommDomainHandle, CommDomainMember, RunPreparationRefused, TaskArgs
@@ -421,7 +420,6 @@ def test_mpi_l2_keeps_channel_open_after_preparation_refusal(monkeypatch):
         owner.init()
         run = Mock(side_effect=[RunPreparationRefused("prepare refused before launch"), None])
         monkeypatch.setattr(owner, "run", run)
-        monkeypatch.setattr(remote_l3_session, "read_frame", lambda _conn: next(frames))
         monkeypatch.setattr(
             remote_l3_session,
             "decode_task_payload",
@@ -429,7 +427,9 @@ def test_mpi_l2_keeps_channel_open_after_preparation_refusal(monkeypatch):
         )
         monkeypatch.setattr(remote_l3_session, "_materialize_task_args", lambda *_args, **_kwargs: (TaskArgs(), []))
         remote_l3_session._run_command_loop(
-            Mock(sendall=lambda packet: replies.append(decode_frame(packet))),
+            Mock(
+                receive_frame=frames.__next__, send_frame=lambda header, payload: replies.append(Frame(header, payload))
+            ),
             {"session_id": 1, "worker_id": 0, "mpi_worker_path": "L3/L2[0]"},
             owner,
             {(CallableKind.CHIP_CALLABLE, digest): Mock()},
@@ -490,14 +490,15 @@ def test_mpi_l2_can_release_export_after_task_failure_or_interruption(monkeypatc
                 raise RuntimeError("L2 task failed with a live external mapping")
 
         monkeypatch.setattr(owner, "run", fail_task)
-        monkeypatch.setattr(remote_l3_session, "read_frame", lambda _conn: next(frames))
         monkeypatch.setattr(
             remote_l3_session,
             "decode_task_payload",
             lambda _payload: SimpleNamespace(callable_digest=digest, args=None, config=CallConfig()),
         )
         monkeypatch.setattr(remote_l3_session, "_materialize_task_args", lambda *_args, **_kwargs: (TaskArgs(), []))
-        connection = Mock(sendall=lambda packet: replies.append(decode_frame(packet)))
+        connection = Mock(
+            receive_frame=frames.__next__, send_frame=lambda header, payload: replies.append(Frame(header, payload))
+        )
         remote_l3_session._run_command_loop(
             connection,
             {"session_id": 1, "worker_id": 0, "mpi_worker_path": "L3/L2[0]", "local_mpi_chip": True},
@@ -800,7 +801,7 @@ def test_failed_unmap_keeps_export_until_retry(monkeypatch, shareable_storage, p
 
 @pytest.mark.parametrize(("fabric", "same_host"), [(True, True), (True, False), (False, True), (False, False)])
 def test_direct_mpi_shared_buffer_protocol(monkeypatch, shareable_storage, fabric, same_host):
-    """Drive the controller and L2 command loop through real frames over a socket pair."""
+    """Exercise wire encoding between the Direct MPI controller and L2 command loop."""
     handle = bytes(range(126)) + bytes(2)
     allocated = []
 
@@ -823,35 +824,33 @@ def test_direct_mpi_shared_buffer_protocol(monkeypatch, shareable_storage, fabri
             "controller", [("controller" if same_host else "peer", 0)], platform="a2a3", comm_profile="a3-fabric-v1"
         )
     )
-    client, server = socket.socketpair()
-    client.settimeout(10)
-    server.settimeout(10)
+    requests: Queue[bytes] = Queue()
+    replies: Queue[bytes] = Queue()
+    channel = Mock(
+        receive_frame=lambda: decode_frame(requests.get(timeout=10)),
+        send_frame=lambda header, payload: replies.put(encode_frame(header, payload)),
+    )
     sequence = 0
 
     def control(worker_id, command, payload):
         nonlocal sequence
         sequence += 1
-        send_frame(
-            client,
-            FrameHeader(FrameType.CONTROL, 1, worker_id, sequence),
-            struct.pack("<III", command, 1, len(payload)) + payload,
-        )
-        reply = read_frame(client)
+        header = FrameHeader(FrameType.CONTROL, 1, worker_id, sequence)
+        requests.put(encode_frame(header, struct.pack("<III", command, 1, len(payload)) + payload))
+        reply = decode_frame(replies.get(timeout=10))
         assert reply.header.sequence == sequence and reply.header.frame_type == FrameType.CONTROL_REPLY
         if struct.unpack_from("<i", reply.payload, 16)[0]:
             raise RuntimeError(reply.payload)
         return reply.payload[28:]
 
     with (
-        client,
-        server,
         fake_chip_l3(monkeypatch) as controller,
         Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer") as owner,
         ThreadPoolExecutor(1) as pool,
     ):
         owner.init()
-        future = pool.submit(remote_l3_session._run_command_loop, server, manifest, owner)
-        assert read_frame(client).header.frame_type == FrameType.HELLO
+        future = pool.submit(remote_l3_session._run_command_loop, channel, manifest, owner)
+        assert decode_frame(replies.get(timeout=10)).header.frame_type == FrameType.HELLO
         try:
             with monkeypatch.context() as patch:
                 patch.setattr(controller, "_mpi_direct_worker_ids", [0])
@@ -892,5 +891,5 @@ def test_direct_mpi_shared_buffer_protocol(monkeypatch, shareable_storage, fabri
                 memory.free(memory.malloc(512, exportable=True))
                 assert not owner._vmm_buffers
         finally:
-            send_frame(client, FrameHeader(FrameType.SHUTDOWN, 1, 0, sequence + 1))
+            requests.put(encode_frame(FrameHeader(FrameType.SHUTDOWN, 1, 0, sequence + 1), b""))
             future.result(timeout=10)

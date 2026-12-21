@@ -29,7 +29,13 @@ def prepared_cases():
         return tuple(tuple(stream.read(NBYTES) for _ in range(4)) for _ in _LHS)
 
 
-if __name__ == "__main__":
-    _build_chip_callable("a5", RUNTIME)
+def prepare(platform):
+    _build_chip_callable(platform, RUNTIME)
+    if platform != "a5":
+        return
     _INPUTS.parent.mkdir(parents=True, exist_ok=True)
     _INPUTS.write_bytes(b"".join(data for case in host_cases() for data in case))
+
+
+if __name__ == "__main__":
+    prepare("a5")

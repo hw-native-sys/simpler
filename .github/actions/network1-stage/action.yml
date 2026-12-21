@@ -59,7 +59,6 @@ runs:
           echo "REMOTE_TARGET=$REMOTE_TARGET"
           echo "REMOTE_WORKDIR=$REMOTE_WORKDIR"
           echo "RUN_DIR=$RUN_DIR"
-          echo "REMOTE_DAEMON_HOST=$NETWORK1_REMOTE_HOST"
           echo "NETWORK1_SSH_HELPER=$RUNNER_TEMP/network1-ssh.sh"
         } >> "$GITHUB_ENV"
 
@@ -70,17 +69,7 @@ runs:
         chmod 700 "$HOME/.ssh"
         touch "$HOME/.ssh/known_hosts"
         chmod 600 "$HOME/.ssh/known_hosts"
-        ssh-keyscan -H -p "$NETWORK1_REMOTE_SSH_PORT" "$NETWORK1_REMOTE_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null || true
-
-        # SSH_OPTS is a bash array and network1_ssh a function, neither of which any
-        # step or action boundary carries, so they live in a file the rest of
-        # the job sources.
-        cat > "$RUNNER_TEMP/network1-ssh.sh" <<'HELPER'
-        SSH_OPTS=(-p "$NETWORK1_REMOTE_SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$HOME/.ssh/known_hosts")
-        RSYNC_SSH="ssh -p $NETWORK1_REMOTE_SSH_PORT -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
-        network1_ssh() { ssh "${SSH_OPTS[@]}" "$REMOTE_TARGET" "$@"; }
-        HELPER
-        source "$RUNNER_TEMP/network1-ssh.sh"
+        SSH_OPTS=(-p "$NETWORK1_REMOTE_SSH_PORT" -o BatchMode=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts")
 
         # Each run stages a full source tree plus its own venv on the peer, so
         # the staging root grows without a reclaim step. network1-teardown removes
@@ -88,17 +77,51 @@ runs:
         # reaches it — the age sweep is what reclaims those. The TTL must stay
         # well above the job's timeout so a live run is never swept out from
         # under itself.
-        network1_ssh "
+        # Pin a new peer on first contact. A changed key must fail staging.
+        ssh "${SSH_OPTS[@]}" -o StrictHostKeyChecking=accept-new "$REMOTE_TARGET" "
           mkdir -p '$NETWORK1_REMOTE_STAGING_ROOT'
           find '$NETWORK1_REMOTE_STAGING_ROOT' -mindepth 1 -maxdepth 1 -type d -mtime +${NETWORK1_REMOTE_STAGING_TTL_DAYS} -exec rm -rf {} + || true
           rm -rf '$REMOTE_WORKDIR' && mkdir -p '$REMOTE_WORKDIR'
         "
+        SSH_OPTS+=(-o StrictHostKeyChecking=yes)
+        # Persist exactly the same peer, port and host-key policy for rsync,
+        # task control, Hydra and teardown across steps and task environments.
+        {
+          declare -p SSH_OPTS REMOTE_TARGET
+          cat <<'HELPER'
+        RSYNC_SSH="ssh ${SSH_OPTS[*]}"
+        network1_ssh() { ssh "${SSH_OPTS[@]}" "$REMOTE_TARGET" "$@"; }
+        HELPER
+        } > "$RUNNER_TEMP/network1-ssh.sh"
+        source "$RUNNER_TEMP/network1-ssh.sh"
+
+        {
+          echo '#!/usr/bin/env bash'
+          declare -p SSH_OPTS REMOTE_TARGET NETWORK1_LOCAL_IP NETWORK1_REMOTE_HOST REMOTE_WORKDIR
+          cat <<'LAUNCHER'
+        set -euo pipefail
+        # Hydra sends [-x|-X] host "path/to/hydra_pmi_proxy" proxy-args.
+        case "${1:-}" in -x|-X) shift ;; esac
+        host=$1
+        proxy=${2#\"}
+        shift 2
+        case "$host" in
+          "$NETWORK1_LOCAL_IP"|localhost|127.0.0.1)
+            exec "${proxy%\"}" "$@" ;;
+          "$NETWORK1_REMOTE_HOST")
+            exec ssh -x "${SSH_OPTS[@]}" "$REMOTE_TARGET" "'$REMOTE_WORKDIR/.venv/bin/hydra_pmi_proxy'" "$@" ;;
+          *) echo "Unexpected Network1 Hydra host: $host" >&2; exit 2 ;;
+        esac
+        LAUNCHER
+        } > "$RUNNER_TEMP/network1-hydra-ssh"
+        chmod 700 "$RUNNER_TEMP/network1-hydra-ssh"
+
         rsync -a --delete -e "$RSYNC_SSH" \
           --exclude .git --exclude .venv --exclude build --exclude output \
           "$GITHUB_WORKSPACE/" "$REMOTE_TARGET:$REMOTE_WORKDIR/"
 
         # The script goes to `bash -s` on stdin rather than to the peer's
-        # default shell: `pipefail` and `/dev/tcp` below are bash features, and
+        # default shell. The setup uses Bash features such as `pipefail`, and
         # nothing pins the peer's login shell to bash. Stdin also keeps the
         # script one argument — ssh concatenates argv into a command string,
         # which would re-split a multi-line `bash -c` payload on whitespace.
@@ -123,22 +146,28 @@ runs:
           source .venv/bin/activate
           pip install --upgrade pip
           pip install 'ninja>=1.11'
-          pip install --config-settings=build.targets=build_package_$NETWORK1_PLATFORM '.[test]'
+          pip install --ignore-installed --only-binary=:all: -r tools/ci/direct-mpi-requirements.txt
+          export LD_LIBRARY_PATH="\$VIRTUAL_ENV/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+          pip install --config-settings=build.targets=build_package_$NETWORK1_PLATFORM \
+            --config-settings="cmake.define.MPI_CXX_COMPILER=\$VIRTUAL_ENV/bin/mpicxx" '.[test]'
+          "\$VIRTUAL_ENV/bin/mpirun" -launcher fork -n 3 "\$VIRTUAL_ENV/bin/python" tools/ci/verify_direct_mpi.py
         REMOTE_STAGE
 
-        # One mpirun command line launches an L3 rank on each machine, so the
+        # One mpirun command line launches ranks on both machines, so the
         # interpreter must resolve at a single absolute path on both. The
         # launcher pinned here sources CANN, enters that machine's copy of
         # this run's tree (rank-side orchestration imports resolve from the
         # cwd). Each task writes an environment file so SSH-launched MPI ranks
         # carry that task's ownership marker.
-        # Both machines must provide matching mpirun, mpi4py and native MPI libraries.
         MPI_PYTHON="/tmp/simpler-network1-mpi-python-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
         cat > "$MPI_PYTHON" <<LOCAL_LAUNCHER
         #!/usr/bin/env bash
+        set -eo pipefail
         source '$NETWORK1_CANN_ENV'
-        set -e
         cd '$GITHUB_WORKSPACE'
+        source .venv/bin/activate
+        export LD_LIBRARY_PATH="\$VIRTUAL_ENV/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+        export SIMPLER_REQUIRE_CACHED_CALLABLES=1
         source '$RUN_DIR/local-task.env'
         [ -n "\${TASKQUEUE_TASK_ID:-}" ]
         exec '$GITHUB_WORKSPACE/.venv/bin/python' "\$@"
@@ -147,10 +176,14 @@ runs:
         network1_ssh "
           cat > '$MPI_PYTHON' <<'REMOTE_LAUNCHER'
         #!/usr/bin/env bash
+        set -eo pipefail
         source '$NETWORK1_REMOTE_CANN_ENV'
-        set -e
         cd '$REMOTE_WORKDIR'
+        source .venv/bin/activate
+        export LD_LIBRARY_PATH=\"\$VIRTUAL_ENV/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"
+        export SIMPLER_REQUIRE_CACHED_CALLABLES=1
         source '$REMOTE_WORKDIR/output/network1-ci/remote-task.env'
+        export ASCEND_PROCESS_LOG_PATH='$REMOTE_WORKDIR/output/network1-ci/pytest/ranks'
         [ -n \"\${TASKQUEUE_TASK_ID:-}\" ]
         exec '$REMOTE_WORKDIR/.venv/bin/python' \"\$@\"
         REMOTE_LAUNCHER

@@ -11,10 +11,16 @@ L4 (rank 0)
 └── Direct MPI → L3 (machine B) → Direct MPI → per-card L2 ranks
 ```
 
-The example validates direct MPI startup and teardown, remote memory copy,
-L3-to-L2 vector-add execution, result checking, and rank cleanup. Use
-`--no-direct-l2` to exercise the existing L4 Global CommDomain example with
-L2 workers inside each L3 rank.
+L4 calls `remote_malloc()` on each L3 to allocate two inputs and one output
+in the L3 process. It fills the buffers with `remote_copy_to()` and passes
+`RemoteTensorRef` views to the owning L3. Each L3 dispatches vector addition
+to its first L2. L4 checks both results with `remote_copy_from()` and calls
+`remote_free()` for every allocation, including on failure.
+
+The run also creates a communication domain across the selected devices.
+The vector data stays in [L3-owned Host buffers](../../../../docs/direct-mpi/buffers.md#resident-remote-buffers).
+Use `--no-direct-l2` to run the same computation with L2 workers forked
+by each L3 rank.
 
 ## Prerequisites beyond the sibling example
 
@@ -98,8 +104,9 @@ cleanup report from every rank.
 The network1 job's `network1-stage` action writes the per-machine launcher on both
 machines at one shared path and exports it as `NETWORK1_MPI_PYTHON`; the
 `test_vector_add_mpi_direct_l3.py` wrapper reads it together with `NETWORK1_LOCAL_IP`
-and the standard network1 fixtures, and skips when `mpirun`, `mpi4py`, or either
-variable is absent.
+and the standard network1 fixtures. The workflow installs and verifies the
+same MPICH and mpi4py versions on both machines before allocating devices.
+It passes `--require-direct-mpi` so skipped MPI cases fail the job.
 
 ## Transport and failure handling
 
@@ -207,7 +214,7 @@ The supervisor owns the launcher process group; the launcher owns the MPI
 world. A rank failure, invalid frame, or shared credit/health timeout fails
 the whole world. Fatal runtime errors call `MPI_Abort`. A controller crash relies
 on the launcher's rank-failure cleanup. A network partition is detected through
-MPI errors or the finite session/heartbeat deadline, rather than a daemon lease.
+MPI errors or the finite session/heartbeat deadline.
 The supervisor runs on Python's main thread. On `SIGTERM` or `SIGHUP` it
 terminates the launcher's process group and restores the caller's signal
 handlers after cleanup. Each startup peer has one absolute read deadline,

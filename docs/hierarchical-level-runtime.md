@@ -18,8 +18,7 @@ For details of each component's internals, see:
 - [scheduler.md](scheduler.md) — dispatch loop, queues, completion handling
 - [worker-manager.md](worker-manager.md) — WorkerThread pool, fork + mailbox
 - [task-flow.md](task-flow.md) — Callable / TaskArgs / CallConfig data flow, execution leaves
-- [remote-l3-worker-design.md](remote-l3-worker-design.md) — design proposal
-  for scheduling remote L3 workers as NEXT_LEVEL children
+- [Direct MPI](direct-mpi.md) — scheduling L3, L2 and Python SubWorkers across hosts
 
 For the L2 chip-level details (host `.so`, AICPU, AICore), see
 [chip-level-arch.md](chip-level-arch.md).
@@ -60,17 +59,14 @@ processor" and "which level".
   [chip-level-arch.md](chip-level-arch.md)). Communication via shared GM with
   atomics and barriers.
 - **L3–L6** (host/cluster): each level runs the same scheduling engine
-  composed of Orchestrator + Scheduler + Worker pool. Communication via IPC
-  (fork + shm for today's L3 and for local recursive L4+ composition).
-  Cross-host L4/L5/L6 composition, where a parent schedules a remote L3
-  endpoint over RoCE/HCCS/UB/sockets, now has the local endpoint/eligibility
-  boundary and socket-backed simulation session runner implemented; HCOMM
-  hardware profiles are still pending.
+  composed of Orchestrator + Scheduler + Worker pool. Local recursive
+  composition uses shared-memory mailboxes. Direct MPI places L3 and L4
+  trees across one or more hosts and routes commands to each child rank.
 
 | Level | Workers it contains | Status |
 | ----- | ------------------- | ------ |
 | L3 (`node`) | `ChipWorker` ×N + `SubWorker` ×M | Implemented |
-| L4 (`network1`) | `Worker(level=3)` ×N + `SubWorker` ×M | Local implemented; remote sim implemented; HCOMM profiles pending |
+| L4 (`network1`) | `Worker(level=3)` ×N + `SubWorker` ×M | Local mailbox and Direct MPI |
 | L5 (`network2`) | `Worker(level=4)` ×N | Local L4 code path, untested; remote proposed |
 | L6 (`network3`) | `Worker(level=5)` ×N | Local L4 code path, untested; remote proposed |
 

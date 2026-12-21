@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import ctypes
 import json
 import os
@@ -21,7 +22,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -53,6 +54,7 @@ from simpler.mpi_direct_topology import (
     load_runtime_manifest_data,
 )
 from simpler.mpi_direct_worker_launch import _timed_mpi_call
+from simpler.orchestrator import Orchestrator
 from simpler.task_interface import (
     AddressSpace,
     ChipCallable,
@@ -1886,30 +1888,36 @@ def test_controller_attach_rejects_local_children(children):
     assert not context._workers
 
 
-def test_mpi_l2_buffer_from_previous_session_cannot_access_reused_id():
-    def started_worker():
+@contextmanager
+def _mpi_buffer_session(level=4):
+    if level == 3:
         worker = Worker(level=3, platform="a2a3sim", controller_host="127.0.0.1", device_ids=[0])
-        backing = ctypes.c_uint64()
-        native = Mock(remote_malloc=Mock(return_value=(0, 1, 1, int(RemoteAddressSpace.REMOTE_DEVICE), 8, 0, 0, 0)))
-        native.remote_copy_to.side_effect = lambda _worker, _buffer, _gen, _offset, source, size, _capacity: (
-            ctypes.memmove(ctypes.addressof(backing), source, size)
-        )
-        native.remote_copy_from.side_effect = lambda target, _worker, _buffer, _gen, _offset, size, _capacity: (
-            ctypes.memmove(target, ctypes.addressof(backing), size)
-        )
-        worker._lifecycle = _Lifecycle.READY
-        worker._worker = native
-        return worker, native
-
-    first, _ = started_worker()
+    else:
+        worker = Worker(level=4, platform="a2a3sim")
+        worker._configure_mpi_direct(MpiDirectTopology.from_dict(_topology_dict()), 1, Mock())
+    backing = ctypes.c_uint64()
+    native = Mock(remote_malloc=Mock(return_value=(0, 1, 1, int(RemoteAddressSpace.REMOTE_DEVICE), 8, 0, 0, 0)))
+    native.remote_copy_to.side_effect = lambda _worker, _buffer, _gen, _offset, source, size, _capacity: (
+        ctypes.memmove(ctypes.addressof(backing), source, size)
+    )
+    native.remote_copy_from.side_effect = lambda target, _worker, _buffer, _gen, _offset, size, _capacity: (
+        ctypes.memmove(target, ctypes.addressof(backing), size)
+    )
+    worker._lifecycle = _Lifecycle.READY
+    worker._worker = native
     try:
-        stale = first.remote_malloc(worker=0, nbytes=8)
+        yield worker, native
     finally:
-        first._worker = None
-        first.close()
+        worker._worker = None
+        worker.close()
 
-    second, native = started_worker()
-    try:
+
+@pytest.mark.parametrize("level", [3, 4])
+def test_mpi_buffer_from_previous_session_cannot_access_reused_id(level):
+    with _mpi_buffer_session(level) as (first, _):
+        stale = first.remote_malloc(worker=0, nbytes=8)
+
+    with _mpi_buffer_session(level) as (second, native):
         current = second.remote_malloc(worker=0, nbytes=8)
         assert (stale._buffer_id, stale._generation) == (current._buffer_id, current._generation) == (1, 1)
         expected = ctypes.c_uint64(42)
@@ -1929,9 +1937,74 @@ def test_mpi_l2_buffer_from_previous_session_cannot_access_reused_id():
         second.remote_copy_from(current, result, 8)
         assert result.value == 42
         second.remote_free(current)
-    finally:
-        second._worker = None
-        second.close()
+
+
+def test_mpi_buffer_rejects_forged_or_retargeted_allocation(monkeypatch):
+    with _mpi_buffer_session() as (worker, native):
+        buf = worker.remote_malloc(worker=0, nbytes=8)
+        with pytest.raises(ValueError):
+            worker.remote_free(copy.copy(buf))
+        for field in ("_worker_id", "_buffer_id", "_generation"):
+            with monkeypatch.context() as patch:
+                patch.setattr(buf, field, getattr(buf, field) + 1)
+                with pytest.raises(ValueError):
+                    worker.remote_export(buf)
+        native.remote_free.assert_not_called()
+        native.remote_export.assert_not_called()
+        worker.remote_free(buf)
+        native.remote_free.assert_called_once_with(0, 1, 1)
+
+
+def test_mpi_import_checks_owner_session_and_consumer_before_dispatch(monkeypatch):
+    with _mpi_buffer_session() as (worker, native):
+        window = int(RemoteAddressSpace.REMOTE_WINDOW)
+        profile = wire.DIRECT_MPI_TRANSPORT_PROFILE
+        native.remote_export.return_value = (0, 1, 1, window, 0, 8, 1, 0, 1, 0, 1, profile, b"mapping")
+        native.remote_import.return_value = (1, 0, 1, 1, 7, window, 8, 0, 0, 7, 0, 1)
+        handle = worker.register(RemoteCallable("app:dispatch"), workers=[0, 1])
+        owner = worker.remote_malloc(worker=0, nbytes=8)
+        exported = worker.remote_export(owner, access="read")
+        peer = worker.remote_import(exported, worker=1)
+        assert (peer.worker_id, peer.owner_worker_id) == (1, 0)
+        args = TaskArgs()
+        args.add_tensor(RemoteTensorRef(peer, shape=(8,), dtype=DataType.UINT8))
+        orch = Orchestrator(native, worker=worker)
+        # A stale descriptor may outlive a change to the handle used to build it.
+        wrong = TaskArgs()
+        with monkeypatch.context() as patch:
+            patch.setattr(peer, "_buffer_id", 2)
+            wrong.add_tensor(RemoteTensorRef(peer, shape=(8,), dtype=DataType.UINT8))
+        with pytest.raises(ValueError, match="descriptor"):
+            orch.submit_next_level(handle, wrong, worker=1)
+        with pytest.raises(ValueError, match="eligible remote worker"):
+            orch.submit_next_level(handle, args, worker=0)
+        with pytest.raises(ValueError, match="eligible remote worker"):
+            orch.submit_next_level_group(handle, [args, TaskArgs()], workers=[0, 1])
+        output = TaskArgs()
+        output.add_tensor(RemoteTensorRef(peer, shape=(8,), dtype=DataType.UINT8), TensorArgType.OUTPUT_EXISTING)
+        with pytest.raises(ValueError, match="requires write access"):
+            orch.submit_next_level(handle, output, worker=1)
+        native.submit_next_level.assert_not_called()
+        native.submit_next_level_group.assert_not_called()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worker._mpi_direct_session, "session_id", 2)
+            with pytest.raises(ValueError, match="different.*session"):
+                worker.remote_import(exported, worker=1)
+            with pytest.raises(ValueError, match="different.*session"):
+                worker.remote_release_import(peer)
+            with pytest.raises(ValueError, match="different.*session"):
+                orch.submit_next_level_group(handle, [TaskArgs(), args], workers=[0, 1])
+        native.remote_import.assert_called_once()
+        native.remote_release_import.assert_not_called()
+        worker.remote_free(owner)
+        native.remote_free.assert_not_called()
+        # Deferred release must use the allocation that originally entered the queue.
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, "_buffer_id", 2)
+            worker.remote_release_import(peer)
+        native.remote_release_import.assert_called_once_with(1, 0, 1, 1, 7)
+        native.remote_free.assert_called_once_with(0, 1, 1)
 
 
 def test_mpi_controller_rejects_local_worker_added_after_attach():
@@ -2329,7 +2402,7 @@ def test_executor_cleanup_closes_worker_when_channel_close_fails(monkeypatch):
     topology = MpiDirectTopology.from_dict(_topology_dict())
     channel = Mock(close=Mock(side_effect=RuntimeError("heartbeat failed")))
     worker = Mock()
-    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", Mock(return_value=channel))
+    monkeypatch.setattr(runtime_mod, "_ExecutorChannel", Mock(return_value=channel))
     monkeypatch.setattr(remote_l3_session, "_run_command_loop", lambda *_args, **_kwargs: None)
 
     with pytest.raises(RuntimeError, match="heartbeat failed"):
@@ -2345,7 +2418,7 @@ def test_executor_reports_release_failures_before_returning_nonzero(monkeypatch,
     channel = Mock(shutdown_observed=True)
     reporter = Mock()
     worker = Mock(close=Mock(side_effect=RuntimeError("worker release failed")))
-    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", Mock(return_value=channel))
+    monkeypatch.setattr(runtime_mod, "_ExecutorChannel", Mock(return_value=channel))
 
     def loop(*_args, cleanup_errors, cancellation):
         if loop_release_fails:
@@ -2364,7 +2437,7 @@ def test_executor_preserves_fatal_loop_error_and_still_reports_close_result(monk
     channel = Mock(shutdown_observed=False)
     reporter = Mock()
     worker = Mock(close=Mock(side_effect=RuntimeError("release failed")))
-    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", Mock(return_value=channel))
+    monkeypatch.setattr(runtime_mod, "_ExecutorChannel", Mock(return_value=channel))
     monkeypatch.setattr(remote_l3_session, "_run_command_loop", Mock(side_effect=ValueError("bad frame")))
     with pytest.raises(ValueError, match="bad frame"):
         runtime_mod._run_executor(None, None, topology, 1, topology.executors[0], worker, reporter)
@@ -2376,7 +2449,7 @@ def test_executor_reports_unconfirmed_provider_cleanup_without_finalizing_device
     topology = MpiDirectTopology.from_dict(_topology_dict())
     worker, reporter, channel = Mock(), Mock(), Mock()
     error = RuntimeError("MPI job is closing")
-    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", Mock(return_value=channel))
+    monkeypatch.setattr(runtime_mod, "_ExecutorChannel", Mock(return_value=channel))
 
     def loop(*_args, cleanup_errors, **_kwargs):
         cleanup_errors.append(remote_l3_session.ProviderRegionDrainUnconfirmed("Host unmap not acknowledged"))
@@ -2398,7 +2471,7 @@ def test_nested_l3_reports_heartbeat_reader_failure_to_external_supervisor(monke
     worker, reporter = Mock(), Mock()
     failure = Mock(requested=threading.Event())
     progress = Mock(external_controller=external_controller)
-    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", lambda *_args, **_kwargs: channel)
+    monkeypatch.setattr(runtime_mod, "_ExecutorChannel", lambda *_args, **_kwargs: channel)
     monkeypatch.setattr(remote_l3_session, "_run_command_loop", Mock(side_effect=error))
 
     with pytest.raises(RuntimeError, match="timed out waiting for HEALTH frame"):
@@ -2428,7 +2501,7 @@ def test_l2_checks_queued_cancel_before_first_wait(monkeypatch, staged, queued):
     from simpler.remote_l3_protocol import FrameHeader, FrameType, encode_frame  # noqa: PLC0415
 
     spec = MpiDirectTopology.from_dict(_topology_dict()).executors[0]
-    channel = runtime_mod._ExecutorFrameSocket(None, None, spec, 1, 1.0)
+    channel = runtime_mod._ExecutorChannel(None, None, spec, 1, 1.0)
     status = SimpleNamespace(Get_tag=lambda: runtime_mod.COMMAND_REQUEST_TAG)
     future = encode_frame(FrameHeader(FrameType.TASK_STAGE, 1, 0, 19), b"future")
     cancel = encode_frame(FrameHeader(FrameType.PEER_CANCEL, 1, 0, 7), b"")
@@ -2447,12 +2520,12 @@ def test_l2_checks_queued_cancel_before_first_wait(monkeypatch, staged, queued):
         assert worker._submit_cancellable_l2.call_args.kwargs == {"cancel_requested": True}
         assert events == ["wait"]
     if queued:
-        assert channel._receive_message() == future
+        assert channel.receive_frame() == wire.decode_frame(future)
 
 
 def test_heartbeat_failure_requests_cancellation_before_propagating():
     topology = MpiDirectTopology.from_dict(_topology_dict())
-    channel = runtime_mod._ExecutorFrameSocket(None, None, topology.executors[0], 1, 1.0)
+    channel = runtime_mod._ExecutorChannel(None, None, topology.executors[0], 1, 1.0)
     run, request_cancel = Mock(), Mock()
     worker = Mock()
     worker._submit_cancellable_l2.return_value = (run, request_cancel)
@@ -2475,7 +2548,7 @@ def test_nested_heartbeat_distinguishes_coordinated_stop_from_transport_failure(
     spec = MpiDirectTopology.from_dict(_topology_dict()).executors[0]
     progress = Mock(draining_failure=True)
     progress.receive_from_parent.side_effect = RuntimeError(message)
-    channel = runtime_mod._ExecutorFrameSocket(None, None, spec, 1, 0.1, cancellation=Mock(), parent_progress=progress)
+    channel = runtime_mod._ExecutorChannel(None, None, spec, 1, 0.1, cancellation=Mock(), parent_progress=progress)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(channel._health_activity, "wait", Mock())
         channel._health_loop()
@@ -2490,7 +2563,7 @@ def test_executor_discards_late_peer_cancel_before_domain_cleanup(monkeypatch):
     from simpler.remote_l3_protocol import ControlName, FrameHeader, FrameType, encode_frame  # noqa: PLC0415
 
     topology = MpiDirectTopology.from_dict(_topology_dict())
-    channel = runtime_mod._ExecutorFrameSocket(None, None, topology.executors[0], 1, 1.0)
+    channel = runtime_mod._ExecutorChannel(None, None, topology.executors[0], 1, 1.0)
     status = SimpleNamespace(Get_tag=lambda: runtime_mod.COMMAND_REQUEST_TAG)
     task = encode_frame(FrameHeader(FrameType.TASK, 1, 0, 7), b"")
     cancel = encode_frame(FrameHeader(FrameType.PEER_CANCEL, 1, 0, 7), b"")
@@ -2498,8 +2571,8 @@ def test_executor_discards_late_peer_cancel_before_domain_cleanup(monkeypatch):
     received = iter((task, cancel, control))
     monkeypatch.setattr(runtime_mod, "_receive_frame", lambda *_args: (status, next(received)))
 
-    assert channel._receive_message() == task
-    assert channel._receive_message() == control
+    assert channel.receive_frame() == wire.decode_frame(task)
+    assert channel.receive_frame() == wire.decode_frame(control)
 
 
 def test_executor_drains_queued_cancels_during_task_before_first_heartbeat(monkeypatch):
@@ -2507,7 +2580,7 @@ def test_executor_drains_queued_cancels_during_task_before_first_heartbeat(monke
 
     topology = MpiDirectTopology.from_dict(_topology_dict())
     cancel, done = Mock(), threading.Event()
-    channel = runtime_mod._ExecutorFrameSocket(None, None, topology.executors[0], 1, 60.0, cancellation=cancel)
+    channel = runtime_mod._ExecutorChannel(None, None, topology.executors[0], 1, 60.0, cancellation=cancel)
     task = encode_frame(FrameHeader(FrameType.TASK, 1, 0, 7), b"")
     pending = [encode_frame(FrameHeader(FrameType.CANCEL_TASK, 1, 0, n), b"") for n in (6, 7)]
     received = []
@@ -2530,7 +2603,7 @@ def test_executor_drains_queued_cancels_during_task_before_first_heartbeat(monke
     monkeypatch.setattr(channel, "_send", send)
     channel._start_health()
     try:
-        assert channel._receive_message() == task
+        assert channel.receive_frame() == wire.decode_frame(task)
         assert done.wait(2)
         assert [n for n, _ in received] == [6, 7]
         assert received[0][1] == received[1][1]
@@ -2545,17 +2618,17 @@ def test_executor_acknowledges_shutdown_only_after_frame_identity_validation(mon
 
     topology = MpiDirectTopology.from_dict(_topology_dict())
     reporter = Mock()
-    channel = runtime_mod._ExecutorFrameSocket(None, None, topology.executors[0], 1, 1.0, reporter)
+    channel = runtime_mod._ExecutorChannel(None, None, topology.executors[0], 1, 1.0, reporter)
     frame = encode_frame(FrameHeader(FrameType.SHUTDOWN, 2 if bad_identity else 1, 0, 0), b"")
     status = SimpleNamespace(Get_tag=lambda: runtime_mod.LIFECYCLE_TAG)
     monkeypatch.setattr(runtime_mod, "_receive_frame", lambda *_args: (status, frame))
     if bad_identity:
         with pytest.raises(RuntimeError, match="identity mismatch"):
-            channel._receive_message()
+            channel.receive_frame()
         reporter.begin.assert_not_called()
         assert not channel.shutdown_observed
     else:
-        assert channel._receive_message() == frame
+        assert channel.receive_frame() == wire.decode_frame(frame)
         reporter.begin.assert_called_once_with(command="observed")
         assert channel.shutdown_observed
 
@@ -2592,11 +2665,11 @@ def test_executor_receive_does_not_sleep_on_dispatch_path(monkeypatch):
         def improbe(self, **_kwargs):
             channel._health_error = RuntimeError("stop probe")
 
-    channel = runtime_mod._ExecutorFrameSocket(mpi, EmptyWorld(), topology.executors[0], 1, 1.0)
+    channel = runtime_mod._ExecutorChannel(mpi, EmptyWorld(), topology.executors[0], 1, 1.0)
     sleep = Mock()
     monkeypatch.setattr(runtime_mod.time, "sleep", sleep)
     with pytest.raises(RuntimeError, match="executor heartbeat failed"):
-        channel._receive_message()
+        channel.receive_frame()
 
     sleep.assert_not_called()
 
@@ -2713,11 +2786,11 @@ def test_executor_shutdown_echo_follows_received_frame_and_heartbeat_join(monkey
     from simpler.remote_l3_protocol import FrameHeader, FrameType, encode_frame  # noqa: PLC0415
 
     topology = MpiDirectTopology.from_dict(_topology_dict())
-    channel = runtime_mod._ExecutorFrameSocket(None, None, topology.executors[0], 1, 1.0)
+    channel = runtime_mod._ExecutorChannel(None, None, topology.executors[0], 1, 1.0)
     frame = encode_frame(FrameHeader(FrameType.SHUTDOWN, 1, 0, 0), b"")
     status = SimpleNamespace(Get_tag=lambda: runtime_mod.LIFECYCLE_TAG)
     monkeypatch.setattr(runtime_mod, "_receive_frame", lambda *_args: (status, frame))
-    assert channel._receive_message() == frame
+    assert channel.receive_frame() == wire.decode_frame(frame)
     events = []
     channel._health_thread = Mock(
         is_alive=Mock(return_value=heartbeat == "stuck"), join=lambda _timeout: events.append("joined")
@@ -2792,6 +2865,15 @@ def test_topology_rejects_invalid_health_timeout(health_timeout):
         MpiDirectTopology.from_dict({**_topology_dict(), "health_timeout_s": health_timeout})
 
 
+@pytest.mark.parametrize("timeout", [0.0, -1.0, float("inf"), float("nan")])
+def test_direct_mpi_rejects_invalid_remote_session_timeout_before_startup(timeout):
+    with Worker(level=4, remote_session_timeout_s=timeout) as worker:
+        worker._configure_mpi_direct(MpiDirectTopology.from_dict(_topology_dict()), 1, Mock())
+        with pytest.raises(ValueError, match="remote_session_timeout_s must be a positive finite number"):
+            worker.init()
+        assert worker._worker is None
+
+
 @pytest.mark.parametrize("session_timeout, health_timeout, command_timeout", [(5.0, 2.0, 3.0), (0.5, 5.0, 0.5)])
 def test_health_timeout_is_independent_of_native_command_timeout(
     monkeypatch, session_timeout, health_timeout, command_timeout
@@ -2843,6 +2925,58 @@ def test_fork_fd_snapshot_does_not_close_a_reused_descriptor(tmp_path):
                 pass
 
 
+def _check_read_only_window(_orch, args, _config):
+    from simpler.buffer import ImportContext, ImportRegistry  # noqa: PLC0415
+    from simpler.comm_endpoints import HOST_CPU  # noqa: PLC0415
+
+    tensor = args.tensor(0)
+    with closing(ImportRegistry(ImportContext(deployment=HOST_CPU))) as imports:
+        base = imports.materialize(tensor.buffer).base
+        assert ctypes.string_at(base + tensor.byte_offset, 2) == bytes((args.scalar(0), 44))
+
+
+@pytest.mark.direct_mpi
+def test_direct_mpi_read_only_window_survives_owner_free_until_last_run(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    deployment = {"children": [{"num_sub_workers": 1}, {"num_sub_workers": 1}]}
+    with Worker(level=4, platform="a2a3sim", deployment=deployment) as worker:
+        check = worker.register(RemoteCallable("tests.ut.py.test_mpi_direct:_check_read_only_window"), workers=[1])
+        worker.init()
+        owner = worker.remote_malloc(worker=0, nbytes=8)
+        worker.remote_copy_to(owner, (ctypes.c_ubyte * 8)(*range(40, 48)), 8)
+        exported = worker.remote_export(owner, offset=2, nbytes=4, access="read")
+        peer = worker.remote_import(exported, worker=1)
+        with pytest.raises(ValueError, match="range exceeds"):
+            RemoteTensorRef(peer, offset=3, shape=(2,), dtype=DataType.UINT8)
+
+        # Byte 1 of the imported window names byte 3 of the owner allocation.
+        view = RemoteTensorRef(peer, offset=1, shape=(2,), dtype=DataType.UINT8)
+
+        def dispatch(orch, args, config):
+            task = TaskArgs()
+            task.add_tensor(view)
+            task.add_scalar(args.scalar(0))
+            orch.submit_next_level(check, task, config, worker=1)
+
+        first = TaskArgs()
+        first.add_scalar(43)
+        worker.run(dispatch, args=first)
+        worker.remote_copy_to(owner, ctypes.c_ubyte(71), 1, offset=3)
+        worker.remote_free(owner)
+        assert owner.released and worker._pending_remote_buffer_frees == [owner]
+
+        second = TaskArgs()
+        second.add_scalar(71)
+        run = worker.submit(dispatch, args=second)
+        worker.remote_release_import(peer)
+        assert peer.released and worker._pending_remote_import_releases == [peer]
+        assert worker._pending_remote_buffer_frees == [owner]
+        run.wait()
+        assert not worker._pending_remote_import_releases
+        assert not worker._pending_remote_buffer_frees
+        assert peer._live_slot_refs == owner._live_import_refs == 0
+
+
 def mpi_direct_cpu_orch(_orch, args, _config):
     assert args.scalar(0) == 42
     delay = args.scalar(1)
@@ -2851,11 +2985,6 @@ def mpi_direct_cpu_orch(_orch, args, _config):
 
 
 def mpi_direct_cpu_controller(context, *, task_delay=0):
-    import ctypes  # noqa: PLC0415
-
-    from simpler.task_interface import TaskArgs  # noqa: PLC0415
-    from simpler.worker import RemoteCallable  # noqa: PLC0415
-
     worker = context.create_worker(num_sub_workers=0)
     handle = worker.register(
         RemoteCallable("test_mpi_direct:mpi_direct_cpu_orch"),

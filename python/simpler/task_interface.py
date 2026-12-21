@@ -311,9 +311,9 @@ COMM_MAX_RANK_NUM = 64
 class RemoteAddressSpace(IntEnum):
     """How a remote buffer's bytes are reached.
 
-    ``HOST_INLINE`` carries the payload in the message itself rather than
-    naming remote memory. ``REMOTE_WINDOW`` and ``UB_LDST`` are protocol
-    placeholders: the shipped host_tcp transport uses host-side session buffers.
+    ``HOST_INLINE`` carries bytes in the message. ``REMOTE_DEVICE`` names an
+    owner allocation. Direct MPI exports a ``REMOTE_WINDOW`` by POSIX shared
+    memory name, so the importing rank must share the owner's SHM namespace.
     """
 
     HOST_INLINE = 1
@@ -336,7 +336,7 @@ class RemoteBufferHandle:
     ``Worker.remote_import`` (an *imported* handle, told apart by
     ``is_imported``). The two are not interchangeable: owner handles are freed
     with ``remote_free``, imported ones with ``remote_release_import``.
-    A Direct MPI L2 handle belongs to the creating Worker and its MPI session.
+    Every allocation and import belongs to its creating Worker and session.
 
     ``RemoteTensorRef.host_inline`` produces a third form, with
     ``address_space`` of ``HOST_INLINE``: it carries its bytes in the message
@@ -365,7 +365,7 @@ class RemoteBufferHandle:
         "_import_ref_tokens",
         "_owner_handle_ref",
         "_owner_import_ref_token",
-        "_session_owner",
+        "__weakref__",
     )
 
     def __init__(  # noqa: PLR0913
@@ -386,7 +386,6 @@ class RemoteBufferHandle:
         released: bool = False,
         owner_handle_ref: RemoteBufferHandle | None = None,
         owner_import_ref_token: object | None = None,
-        session_owner: tuple[bytes, int] | None = None,
         _internal_token: object | None = None,
     ) -> None:
         address_space = RemoteAddressSpace(int(address_space))
@@ -410,7 +409,6 @@ class RemoteBufferHandle:
         self._import_ref_tokens: set[object] = set()
         self._owner_handle_ref = owner_handle_ref
         self._owner_import_ref_token = owner_import_ref_token
-        self._session_owner = session_owner
 
         if self._worker_id < 0:
             raise ValueError("RemoteBufferHandle.worker_id must be non-negative")
@@ -447,7 +445,6 @@ class RemoteBufferHandle:
         rkey_or_token: int = 0,
         ub_ldst_va: int = 0,
         released: bool = False,
-        session_owner: tuple[bytes, int] | None = None,
     ) -> RemoteBufferHandle:
         return cls(
             worker_id=worker_id,
@@ -463,7 +460,6 @@ class RemoteBufferHandle:
             ub_ldst_va=ub_ldst_va,
             access_flags=3,
             released=released,
-            session_owner=session_owner,
             _internal_token=_REMOTE_BUFFER_HANDLE_TOKEN,
         )
 
@@ -486,7 +482,6 @@ class RemoteBufferHandle:
         released: bool = False,
         owner_handle_ref: RemoteBufferHandle | None = None,
         owner_import_ref_token: object | None = None,
-        session_owner: tuple[bytes, int] | None = None,
     ) -> RemoteBufferHandle:
         return cls(
             worker_id=worker_id,
@@ -504,8 +499,22 @@ class RemoteBufferHandle:
             released=released,
             owner_handle_ref=owner_handle_ref,
             owner_import_ref_token=owner_import_ref_token,
-            session_owner=session_owner,
             _internal_token=_REMOTE_BUFFER_HANDLE_TOKEN,
+        )
+
+    def _tensor_descriptor(self, offset: int, nbytes: int) -> _RemoteTensorDesc:
+        """Describe a slice with an offset relative to this allocation or mapping."""
+        if offset < 0 or nbytes < 0 or (self.nbytes and offset + nbytes > self.nbytes):
+            raise ValueError("remote tensor descriptor exceeds its buffer")
+        return _RemoteTensorDesc(
+            address_space=self.address_space,
+            owner_worker_id=self.owner_worker_id,
+            buffer_id=self._buffer_id,
+            generation=self._generation,
+            offset=self._offset + offset,
+            nbytes=nbytes,
+            remote_addr=self._remote_addr,
+            rkey_or_token=self._rkey_or_token,
         )
 
     @property
@@ -892,30 +901,18 @@ _REMOTE_TASK_ARGS_STORAGE_LOCK = threading.Lock()
 
 def _sidecar_from_ref(storage: _RemoteTaskArgsStorage, ref: RemoteTensorRef) -> _RemoteTensorSidecar:
     handle = ref.handle
-    inline_offset = 0
-    inline_len = 0
-    if handle.address_space == RemoteAddressSpace.HOST_INLINE:
-        inline_offset = len(storage.inline_payload)
-        inline_len = len(ref.inline_payload)
-        storage.inline_payload.extend(ref.inline_payload)
-    nbytes = ref.nbytes
-    assert nbytes is not None
-
+    assert ref.nbytes is not None
+    if handle.address_space != RemoteAddressSpace.HOST_INLINE:
+        return _RemoteTensorSidecar(True, handle._tensor_descriptor(ref.offset, ref.nbytes), handle)
     desc = _RemoteTensorDesc(
-        address_space=handle.address_space,
-        owner_worker_id=0 if handle.address_space == RemoteAddressSpace.HOST_INLINE else handle.owner_worker_id,
-        buffer_id=0 if handle.address_space == RemoteAddressSpace.HOST_INLINE else handle._buffer_id,
-        offset=0 if handle.address_space == RemoteAddressSpace.HOST_INLINE else handle._offset + ref.offset,
-        nbytes=int(nbytes),
-        remote_addr=0 if handle.address_space == RemoteAddressSpace.HOST_INLINE else handle._remote_addr,
-        rkey_or_token=0 if handle.address_space == RemoteAddressSpace.HOST_INLINE else handle._rkey_or_token,
-        generation=0 if handle.address_space == RemoteAddressSpace.HOST_INLINE else handle._generation,
-        inline_payload_offset=inline_offset,
-        inline_payload_len=inline_len,
-        flags=0,
+        address_space=RemoteAddressSpace.HOST_INLINE,
+        owner_worker_id=0,
+        nbytes=ref.nbytes,
+        inline_payload_offset=len(storage.inline_payload),
+        inline_payload_len=len(ref.inline_payload),
     )
-    handle_ref = None if handle.address_space == RemoteAddressSpace.HOST_INLINE else handle
-    return _RemoteTensorSidecar(True, desc, handle_ref)
+    storage.inline_payload.extend(ref.inline_payload)
+    return _RemoteTensorSidecar(True, desc)
 
 
 def _storage_for_remote_task_args(args: TaskArgs) -> _RemoteTaskArgsStorage:
@@ -1126,6 +1123,8 @@ def _validate_remote_sidecar_access(args: TaskArgs, remote_sidecar: _RemoteTaskA
                 raise TypeError(f"remote tensor {idx} sidecar handle must be a RemoteBufferHandle")
             if handle.released:
                 raise ValueError(f"remote tensor {idx} references a released RemoteBufferHandle")
+            if desc != handle._tensor_descriptor(desc.offset - handle._offset, desc.nbytes):
+                raise ValueError(f"remote tensor {idx} descriptor differs from its buffer")
             granted = int(handle.access_flags)
         if required & ~granted:
             tag_name = getattr(tag, "name", str(tag))

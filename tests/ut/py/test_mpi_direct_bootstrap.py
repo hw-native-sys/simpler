@@ -22,6 +22,7 @@ import pytest
 from simpler import mpi_direct_runtime as runtime
 from simpler import mpi_direct_supervisor as supervisor
 from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.startup_preparation import NodeStartupHook
 
 
 def topology():
@@ -41,6 +42,23 @@ def test_executor_rejects_removed_sdma_option(value):
         MpiDirectExecutorSpec.from_dict(
             {"rank": 1, "worker_id": 0, "host": "127.0.0.1", "platform": "a2a3", "enable_sdma": value}
         )
+
+
+def test_startup_hook_snapshots_nested_parameters():
+    devices = [1, 2]
+    hook = NodeStartupHook("app:Factory.prepare", {"devices": devices})
+    devices.append(3)
+    hook.to_manifest()["parameters"]["devices"].clear()
+    assert hook.to_manifest() == {"import_path": "app:Factory.prepare", "parameters": {"devices": [1, 2]}}
+
+
+@pytest.mark.parametrize(
+    "target, parameters",
+    [("app", {}), ("app:<locals>.f", {}), ("app:prepare", []), ("app:prepare", {"values": [float("inf")]})],
+)
+def test_startup_hook_rejects_invalid_import_or_json(target, parameters):
+    with pytest.raises(ValueError, match="import_path|JSON"):
+        NodeStartupHook(target, parameters)
 
 
 def test_bootstrap_stream_transfers_bytes_larger_than_gate():
@@ -199,7 +217,7 @@ def test_executor_forwards_bootstrap_registry_and_completion(monkeypatch):
         captured["kwargs"] = kwargs
 
     monkeypatch.setitem(sys.modules, "simpler.remote_l3_session", SimpleNamespace(_run_command_loop=loop))
-    monkeypatch.setattr(runtime, "_ExecutorFrameSocket", Mock(return_value=SimpleNamespace(close=Mock())))
+    monkeypatch.setattr(runtime, "_ExecutorChannel", Mock(return_value=SimpleNamespace(close=Mock())))
     inner, dispatch = {"inner": 1}, {"dispatch": 1}
     assert (
         runtime._run_executor(
@@ -328,7 +346,7 @@ def test_executor_failstops_when_hook_storage_is_still_live(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "simpler.remote_l3_session", SimpleNamespace(_run_command_loop=lambda *a, **k: None)
     )
-    monkeypatch.setattr(runtime, "_ExecutorFrameSocket", Mock(return_value=SimpleNamespace(close=Mock())))
+    monkeypatch.setattr(runtime, "_ExecutorChannel", Mock(return_value=SimpleNamespace(close=Mock())))
 
     def exit_rank(code):
         raise SystemExit(code)

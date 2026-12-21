@@ -178,40 +178,6 @@ void Worker::add_next_level_worker(
     manager_.add_next_level_at(worker_id, mailbox, mailbox_bytes, child_pid, granted_sets, supports_cohort_prepare);
 }
 
-void Worker::add_remote_l3_socket(
-    int32_t worker_id, uint64_t session_id, const std::string &transport_name, const std::string &host, uint16_t port,
-    const std::string &health_host, uint16_t health_port, double attach_timeout_s, double runtime_timeout_s
-) {
-    if (initialized_) throw std::runtime_error("Worker: add_remote_l3_socket after init");
-    auto transport = std::make_unique<RemoteL3SocketTransport>(
-        host, port, health_host, health_port, attach_timeout_s, runtime_timeout_s
-    );
-    transport->expect_hello_ready(session_id, worker_id, transport_name);
-    manager_.add_next_level_endpoint(
-        std::make_unique<RemoteL3Endpoint>(worker_id, session_id, transport_name, std::move(transport))
-    );
-}
-
-void Worker::add_mpi_group_mailbox(
-    const std::vector<int32_t> &worker_ids, const std::vector<uint64_t> &session_ids, void *mailbox,
-    size_t mailbox_bytes, int mpirun_pid, double runtime_timeout_s
-) {
-    if (initialized_) throw std::runtime_error("Worker: add_mpi_group_mailbox after init");
-    if (worker_ids.empty() || worker_ids.size() != session_ids.size()) {
-        throw std::invalid_argument("Worker: MPI group worker_ids and session_ids must have the same non-zero size");
-    }
-    auto channel = std::make_shared<MpiGroupMailboxChannel>(
-        mailbox, mailbox_bytes, static_cast<int32_t>(worker_ids.size()), mpirun_pid, runtime_timeout_s
-    );
-    for (size_t rank = 0; rank < worker_ids.size(); ++rank) {
-        manager_.add_next_level_endpoint(
-            std::make_unique<MpiGroupMailboxEndpoint>(
-                worker_ids[rank], session_ids[rank], static_cast<int32_t>(rank), channel
-            )
-        );
-    }
-}
-
 void Worker::add_remote_l3_mpi(
     int32_t worker_id, uint64_t session_id, const std::string &transport_name,
     const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,

@@ -93,5 +93,5 @@ reserves any target for early preparation.
 
 - [scheduler.md](scheduler.md) — queue topology, dispatch loop, completion
 - [orchestrator.md](orchestrator.md) — submit API and DAG construction
-- [remote-l3-worker-design.md](remote-l3-worker-design.md) — remote NEXT_LEVEL
+- [Direct MPI](direct-mpi.md) — remote NEXT_LEVEL
   workers

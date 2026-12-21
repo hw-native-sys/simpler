@@ -29,6 +29,7 @@ _BUFFERS = ("input", "out", "result")
 @pytest.mark.direct_mpi
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
+@pytest.mark.precompile(prepare=scene.TestSdmaAsyncCompletionDemo._compile_l3_callables)
 def test_sdma_local_and_remote_l2(
     st_platform,
     st_device_ids,
@@ -42,7 +43,7 @@ def test_sdma_local_and_remote_l2(
 ):
     require_mpi(native=True, default_mpich=True)
     local_host, mpi_python = network1_mpi
-    remote_host = st_network1_peer.endpoint.rsplit(":", 1)[0]
+    remote_host = st_network1_peer.host
     assert local_host != remote_host, "this test requires two distinct hosts"
     # MPICH SSH startup must forward the Direct MPI token without Level Zero discovery.
     monkeypatch.delenv("ZES_ENABLE_SYSMAN", raising=False)

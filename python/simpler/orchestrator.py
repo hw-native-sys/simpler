@@ -180,6 +180,7 @@ def _reject_device_args(args: object, *, kind: str) -> None:
 def _remote_data_eligible_worker_ids(
     remote_sidecar: _RemoteTaskArgsSidecar | None,
     callable_worker_ids: tuple[int, ...],
+    target: int,
 ) -> list[int]:
     worker_ids = [int(worker_id) for worker_id in callable_worker_ids]
     if remote_sidecar is None:
@@ -197,8 +198,8 @@ def _remote_data_eligible_worker_ids(
         allowed.intersection_update({consumable_worker_id})
 
     final_worker_ids = [worker_id for worker_id in worker_ids if worker_id in allowed]
-    if not final_worker_ids:
-        raise ValueError("remote tensor sidecars leave no eligible remote worker")
+    if target not in allowed:
+        raise ValueError(f"remote tensor sidecars leave no eligible remote worker for target {target}")
     return final_worker_ids
 
 
@@ -478,7 +479,7 @@ class Orchestrator:
                 chip = worker._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP").target
                 remote_sidecar = _with_mpi_host_directions(c_args, remote_sidecar, chip)
             final_worker_ids = (
-                _remote_data_eligible_worker_ids(remote_sidecar, eligible_worker_ids)
+                _remote_data_eligible_worker_ids(remote_sidecar, eligible_worker_ids, cpp_worker_id)
                 if remote_sidecar is not None
                 else list(eligible_worker_ids)
             )
@@ -548,10 +549,7 @@ class Orchestrator:
 
         ``workers`` contains the exact stable NEXT_LEVEL worker id for each
         member. For L3 chip dispatch, these are the existing chip worker ids.
-        When ``workers`` is the complete worker-id set of one MPI L3 group,
-        ``args_list`` becomes one per-rank mailbox request: MPI rank
-        ``workers[i]`` executes only ``args_list[i]``. A single worker id remains
-        directed and is never silently widened to the whole group.
+        Each worker executes the corresponding entry in ``args_list``.
         ``ccu_bindings`` is either a common sequence of domain registration handles or
         a mapping from every submitted worker id to its own sequence (possibly empty).
         Only listed missions launch; algorithm participation is the caller's responsibility.
@@ -571,21 +569,6 @@ class Orchestrator:
             raise ValueError("workers length must match args_list length")
         if len(set(worker_ids)) != len(worker_ids):
             raise ValueError("workers must not contain duplicate NEXT_LEVEL worker ids")
-        if self._worker is not None:
-            # The mailbox transport batches a dispatch whose size equals its MPI
-            # world size, so a same-sized selection that is not exactly the
-            # group would strand the group members in the batch rendezvous.
-            for mpi_group in getattr(self._worker, "_mpi_l3_groups", ()):
-                group_workers = {rank.worker_id for rank in mpi_group.ranks}
-                if (
-                    group_workers.intersection(worker_ids)
-                    and len(worker_ids) == len(group_workers)
-                    and set(worker_ids) != group_workers
-                ):
-                    raise ValueError(
-                        "submit_next_level_group: workers mixes MPI group members with other workers at the "
-                        "group's world size; target exactly the full MPI group or a smaller directed subset"
-                    )
         expected_namespace = (
             None
             if isinstance(callable_handle, CallableHandle)
@@ -645,6 +628,7 @@ class Orchestrator:
                 _remote_data_eligible_worker_ids(
                     remote_sidecar,
                     eligible_worker_ids if target_namespace == "REMOTE_TASK_DISPATCHER" else (worker_id,),
+                    worker_id,
                 )
                 for remote_sidecar, worker_id in zip(remote_sidecars, worker_ids)
             ]
@@ -691,6 +675,7 @@ class Orchestrator:
                     worker_id_sets[index] = _remote_data_eligible_worker_ids(
                         prepared,
                         eligible_worker_ids if target_namespace == "REMOTE_TASK_DISPATCHER" else (worker_ids[index],),
+                        worker_ids[index],
                     )
             if worker is not None and remote_sidecars is not None:
                 for index, worker_id in enumerate(worker_ids):

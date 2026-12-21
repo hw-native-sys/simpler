@@ -49,7 +49,7 @@ from .main import (
     remote_l3_vector_orch,
     run,
 )
-from .prepare import RUNTIME, host_cases, prepared_cases
+from .prepare import RUNTIME, host_cases, prepare, prepared_cases
 
 _SCENE_MODULE = "examples.workers.l4.vector_add_mpi_direct_l3.test_vector_add_mpi_direct_l3"
 
@@ -612,6 +612,7 @@ def test_declarative_l4_compute(st_platform, st_device_ids, split_l3, require_mp
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
+@pytest.mark.precompile(prepare=prepare)
 @pytest.mark.direct_mpi
 @pytest.mark.parametrize("split_l3", [True, False], ids=["two-l3", "one-l3"])
 def test_network1_declarative_l4_compute(
@@ -635,7 +636,7 @@ def test_network1_declarative_l4_compute(
         (st_device_ids[0], st_network1_remote_device_ids[0]),
         split_l3=split_l3,
         controller_host=controller_host,
-        remote_host=st_network1_peer.endpoint.rsplit(":", 1)[0],
+        remote_host=st_network1_peer.host,
         mpi_python_executable=mpi_python,
         startup_timeout_s=st_network1_peer.session_timeout_s,
     )
@@ -737,6 +738,7 @@ def _device_spec(device_ids) -> str:
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(2)
 @pytest.mark.network1_remote_device_count(2)
+@pytest.mark.precompile(prepare=prepare)
 @pytest.mark.direct_mpi
 def test_vector_add_mpi_direct_l3(
     st_platform,
@@ -749,10 +751,9 @@ def test_vector_add_mpi_direct_l3(
 ):
     mpirun = require_mpi(native=True)
     local_ip, mpi_python = network1_mpi
-    remote_host, _daemon_port = st_network1_peer.endpoint.rsplit(":", 1)
     rc = run(
         local_host=local_ip,
-        remote_host=remote_host,
+        remote_host=st_network1_peer.host,
         python_executable=mpi_python,
         local_devices=_device_spec(st_device_ids),
         remote_devices=_device_spec(st_network1_remote_device_ids),

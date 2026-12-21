@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Generic node preparation descriptors, local context, and startup stage gates."""
+"""Direct MPI node preparation descriptors and process-local context."""
 
 from __future__ import annotations
 
@@ -15,9 +15,6 @@ import json
 import keyword
 import math
 import os
-import sys
-import threading
-import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -111,15 +108,6 @@ def normalize_startup_artifacts(values) -> tuple[StartupArtifactSpec, ...]:
     return result
 
 
-def normalize_startup_hooks(values, world_size: int) -> tuple[NodeStartupHook | None, ...]:
-    result = tuple(values) or (None,) * world_size
-    if len(result) != world_size:
-        raise ValueError("MpiL3GroupSpec.startup_hooks_by_rank must match hosts length")
-    if any(value is not None and not isinstance(value, NodeStartupHook) for value in result):
-        raise TypeError("MpiL3GroupSpec.startup_hooks_by_rank entries must be NodeStartupHook or None")
-    return result
-
-
 def _install_node_artifacts(descriptions) -> dict[str, Path]:
     _check_artifact_count(descriptions)
     cache = Path(os.environ.get("SIMPLER_STARTUP_ARTIFACT_CACHE", "~/.cache/simpler/startup_artifacts")).expanduser()
@@ -157,51 +145,3 @@ def _validate_node_hook_completion(state: Any) -> None:
     completed = getattr(state, "task_completed", None)
     if completed is not None and not callable(completed):
         raise TypeError("startup hook task_completed must be callable")
-
-
-class _StartupStages:
-    """One absolute startup budget, including blocking hooks and MPI collectives."""
-
-    def __init__(self, comm: Any, rank: int, deadline: float) -> None:
-        self.comm = comm
-        self.rank = rank
-        self.deadline = deadline
-        self.stage = "startup"
-        self.protocol_error = ""
-        self._timer = threading.Timer(max(0.0, deadline - time.monotonic()), self._abort)
-        self._timer.daemon = True
-        self._timer.start()
-
-    def _abort(self) -> None:
-        print(f"MPI rank {self.rank} {self.stage}: deadline exceeded; exiting rank", file=sys.stderr, flush=True)
-        os._exit(124)
-
-    def run(self, stage: str, action, *, error_context: str = "", protocol: str = ""):
-        self.stage = stage + error_context
-        result = None
-        error = ""
-        try:
-            self._check_deadline()
-            if self.protocol_error:
-                raise ValueError(self.protocol_error)
-            result = action()
-            self._check_deadline()
-        except BaseException as exc:  # noqa: BLE001 -- all peers must reach the same stage status exchange.
-            error = f"{type(exc).__name__}: {exc}"
-        statuses = self.comm.allgather((self.rank, not error, error or protocol))
-        self._check_deadline()
-        failures = [f"rank {rank} {self.stage}: {message}" for rank, ok, message in statuses if not ok]
-        if failures:
-            raise RuntimeError("; ".join(failures))
-        if protocol and any(message != protocol for _, _, message in statuses):
-            # Report in the next existing status exchange. Older ranks ignore a
-            # successful rank's message but all versions honor a failed stage.
-            self.protocol_error = "incompatible MPI group task coordination protocol across ranks"
-        return result
-
-    def _check_deadline(self) -> None:
-        if time.monotonic() >= self.deadline:
-            raise TimeoutError(f"MPI rank {self.rank} {self.stage}: startup deadline exceeded")
-
-    def close(self) -> None:
-        self._timer.cancel()

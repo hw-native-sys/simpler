@@ -30,8 +30,7 @@ def install(root: str) -> None:
             log.write(" ".join(map(str, fields)) + "\n")
 
     wait = Worker._wait_run_handle
-    read_frame = remote_l3_session.read_frame
-    send_frame = remote_l3_session.send_frame
+    command_loop = remote_l3_session._run_command_loop
 
     def hold_completion(worker, run_id, timeout):
         nonlocal held_run
@@ -47,32 +46,42 @@ def install(root: str) -> None:
                 return False
         return wait(worker, run_id, timeout)
 
-    def observe_command(conn):
-        frame = read_frame(conn)
-        if armed.exists():
-            header = frame.header
-            if header.frame_type == FrameType.TASK:
-                record("task", header.sequence)
-            elif header.frame_type == FrameType.TASK_ACTIVATE:
-                (token,) = struct.unpack("<Q", frame.payload)
-                record("activate", header.sequence, token)
-        return frame
+    def observe_loop(conn, *args, **kwargs):
+        # The launcher runs the executor module as __main__. Observe the
+        # actual channel passed to the session, including its warm-up frames.
+        receive_frame = conn.receive_frame
+        send_frame = conn.send_frame
 
-    def observe_reply(conn, header, payload=b""):
-        # A warm-up reply can reach the parent before send_frame returns.
-        # Snapshot the gate state before sending so it cannot join this trace.
-        recording = armed.exists()
-        send_frame(conn, header, payload)
-        if not recording:
-            return
-        if header.frame_type == FrameType.TASK_STAGE_ACK:
-            record("ack", header.sequence, StageAck(payload[0]).name)
-        elif header.frame_type == FrameType.TASK_PROGRESS and len(payload) == 8:
-            (token,) = struct.unpack("<Q", payload)
-            record("prepared", token)
-        elif header.frame_type == FrameType.COMPLETION:
-            record("complete", header.sequence)
+        def observe_command():
+            frame = receive_frame()
+            if armed.exists():
+                header = frame.header
+                if header.frame_type == FrameType.TASK:
+                    record("task", header.sequence)
+                elif header.frame_type == FrameType.TASK_ACTIVATE:
+                    (token,) = struct.unpack("<Q", frame.payload)
+                    record("activate", header.sequence, token)
+            return frame
+
+        def observe_reply(header, payload):
+            # A warm-up reply can reach the parent before send_frame returns.
+            # Snapshot the gate state before sending so it cannot join this trace.
+            recording = armed.exists()
+            send_frame(header, payload)
+            if not recording:
+                return
+            if header.frame_type == FrameType.TASK_STAGE_ACK:
+                record("ack", header.sequence, StageAck(payload[0]).name)
+            elif header.frame_type == FrameType.TASK_PROGRESS and len(payload) == 8:
+                (token,) = struct.unpack("<Q", payload)
+                record("prepared", token)
+            elif header.frame_type == FrameType.COMPLETION:
+                record("complete", header.sequence)
+
+        conn.receive_frame = observe_command
+        conn.send_frame = observe_reply
+        (directory / "installed").touch()
+        return command_loop(conn, *args, **kwargs)
 
     Worker._wait_run_handle = hold_completion
-    remote_l3_session.read_frame = observe_command
-    remote_l3_session.send_frame = observe_reply
+    remote_l3_session._run_command_loop = observe_loop

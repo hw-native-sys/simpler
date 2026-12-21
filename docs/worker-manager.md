@@ -13,16 +13,8 @@ drives a shared-memory mailbox consumed by a forked Python child. The child
 runs the real worker (a `ChipWorker` for NEXT_LEVEL, a Python callable for
 SUB) in its own address space.
 
-The remote L3 design keeps this local fork/shm path behind
-`LocalMailboxEndpoint` and reserves the same `WorkerEndpoint` boundary for a
-framed `RemoteL3Endpoint` for cross-host NEXT_LEVEL children. A remote endpoint
-is not another child loop that polls a shared-memory mailbox; it uses the
-contracts in
-[remote-l3-worker-design.md](remote-l3-worker-design.md).
-The current code includes that `RemoteL3Endpoint` boundary, a socket-backed
-simulation transport, and the daemon/session runner used by
-`Worker.add_remote_worker()` for sim remote L3 endpoints. HCOMM hardware
-profiles are still pending.
+On a [Direct MPI](direct-mpi.md) tree, `RemoteL3Endpoint` sends frames to
+the selected MPI rank. `LocalMailboxEndpoint` handles local mailbox dispatch.
 
 For the high-level role of this layer among the three engine components, see
 [hierarchical-level-runtime.md](hierarchical-level-runtime.md). For what
@@ -80,10 +72,10 @@ private:
 };
 ```
 
-`add_next_level_at(...)` is used by the Python `Worker` facade when local L4
-children share the NEXT_LEVEL worker id space with remote L3 workers.
-Python local Worker children use explicit worker ids rather than deriving
-the public worker id from the local worker vector index.
+For a local tree, `add_next_level_at(...)` binds each child mailbox to the
+stable NEXT_LEVEL ID returned by Python's `add_worker()`. An L4 with
+`deployment` gets all its children from the Direct MPI topology, including
+those running on the controller host.
 
 ### Responsibilities
 
@@ -249,7 +241,7 @@ ordered command lane. A2/A3 Direct MPI L2 endpoints with a TMR or HBG
 grant above one can also stage up to `grant - 1` successors under a
 standalone or nested L3.
 The scheduler tracks capacity by logical worker ID and uses the minimum
-across devices. See [Direct MPI L2 staging](remote-l3-worker-design/protocol.md#direct-mpi-l2-staging).
+across devices. See [Direct MPI L2 staging](direct-mpi/protocol.md#direct-mpi-l2-staging).
 
 ### 3.1 Single-set progress path
 
@@ -462,25 +454,11 @@ forked worker kind still follows the existing pattern:
    for an explicit NEXT_LEVEL worker id, `manager.add_next_level(mailbox)` to
    allocate the next stable local id, or `manager.add_sub(mailbox)`.
 
-Remote L3 is different. It cannot reuse the mailbox wire format because the
-remote side does not share virtual addresses, fork-time COW registries, POSIX
-shm names, or parent-visible child PIDs. The remote design introduces a
-transport-neutral endpoint under `WorkerThread`: `LocalMailboxEndpoint` wraps
-this local mailbox path, while `RemoteL3Endpoint` sends framed TASK, CONTROL,
-COMPLETION, HEALTH, and SHUTDOWN messages over the negotiated transport.
-
-The implemented `RemoteL3Endpoint` incrementally sends TASK frames and polls
-COMPLETION frames through `RemoteL3Transport`. CONTROL/CONTROL_REPLY exchanges
-remain serialized on the same ordered command lane, and an independent
-simulation health lane is monitored throughout. Python remote worker specs open
-a session through `simpler-remote-worker`; the endpoint is schedulable only
-after the session runner reports `HELLO READY`.
-
-The direct MPI path uses that same endpoint with `MpiDirectTransport`. A
-single launcher owns rank 0 (L4) and ranks 1..N (L3), without the daemon.
-`MpiDirectTransportHub` provides byte credit and frame routing, while a Python
-progress thread performs MPI calls. Its health check covers idle sessions;
-normal teardown sends `SHUTDOWN` and drains each rank's exact echo before
+For Direct MPI, `RemoteL3Endpoint` uses `MpiDirectTransport` to send TASK
+and CONTROL frames and receive their replies. `MpiDirectTransportHub`
+provides byte credit and frame routing. The progress engine monitors
+each route's health, including idle sessions. During normal shutdown, the
+controller sends `SHUTDOWN` and drains each rank's exact echo before
 closing the hub. Executors stop and join their heartbeat sender before sending
 that echo, so the controller consumes every preceding heartbeat before MPI
 finalization. Every rank in the launcher world must use the same runtime
@@ -490,12 +468,12 @@ for launcher ownership, failure handling, and polling costs.
 
 A control request issued while a remote task is in flight waits for that task
 to complete or for endpoint progress to stop. The command and task share one
-ordered socket lane, so the remaining task runtime is part of the control
+ordered command lane, so the remaining task runtime is part of the control
 request's worst-case latency.
 
 ### 4.1 Nested fork ordering (L4+ Worker children)
 
-When an L4 Worker has L3 Worker children, `init()` is eager and the fork
+When a local L4 adds L3 children with `add_worker()`, `init()` is eager and the fork
 sequence nests recursively — the whole tree is READY when `L4.init()` returns:
 
 ```text

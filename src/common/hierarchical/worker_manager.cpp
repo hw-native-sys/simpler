@@ -212,7 +212,7 @@ RemoteBufferHandle WorkerEndpoint::control_remote_import(int32_t, const RemoteBu
 void WorkerEndpoint::control_remote_release_import(const RemoteBufferHandle &) {
     throw_unsupported_control("control_remote_release_import");
 }
-std::vector<uint8_t> WorkerEndpoint::control_remote_domain(remote_l3::ControlName, const std::vector<uint8_t> &, bool) {
+std::vector<uint8_t> WorkerEndpoint::control_remote_domain(remote_l3::ControlName, const std::vector<uint8_t> &) {
     throw_unsupported_control("control_remote_domain");
 }
 // RAII guard for a POSIX shm segment: create on construction, unlink on
@@ -2682,11 +2682,10 @@ void WorkerThread::control_remote_release_import(const RemoteBufferHandle &handl
     endpoint_->control_remote_release_import(handle);
 }
 
-std::vector<uint8_t> WorkerThread::control_remote_domain(
-    remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target
-) {
+std::vector<uint8_t>
+WorkerThread::control_remote_domain(remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes) {
     if (!endpoint_) throw std::runtime_error("control_remote_domain: null endpoint");
-    return endpoint_->control_remote_domain(control_name, command_bytes, group_target);
+    return endpoint_->control_remote_domain(control_name, command_bytes);
 }
 
 std::vector<uint8_t> WorkerThread::control_payload(
@@ -3064,7 +3063,7 @@ void WorkerManager::control_remote_release_import(const RemoteBufferHandle &hand
 }
 
 std::vector<uint8_t> WorkerManager::control_remote_domain(
-    int worker_id, remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target
+    int worker_id, remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes
 ) {
     WorkerThread *wt = get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
     if (wt == nullptr) {
@@ -3080,15 +3079,13 @@ std::vector<uint8_t> WorkerManager::control_remote_domain(
     case remote_l3::ControlName::UNMAP_DOMAIN:
     case remote_l3::ControlName::COPY_TO_DOMAIN:
     case remote_l3::ControlName::COPY_FROM_DOMAIN:
-        return wt->control_remote_domain(control_name, command_bytes, group_target);
+    case remote_l3::ControlName::DELEGATED_REGION:
+        return wt->control_remote_domain(control_name, command_bytes);
     case remote_l3::ControlName::RETIRE_L3_DEVICE_EXPORT:
-        if (group_target || wt->caps().kind != WorkerEndpointKind::REMOTE_L3) {
+        if (wt->caps().kind != WorkerEndpointKind::REMOTE_L3) {
             throw std::runtime_error("device export retirement requires a single L3 endpoint");
         }
-        return wt->control_remote_domain(control_name, command_bytes, false);
-    case remote_l3::ControlName::DELEGATED_REGION:
-        if (group_target) throw std::runtime_error("delegated region requires a single provider route");
-        return wt->control_remote_domain(control_name, command_bytes, false);
+        return wt->control_remote_domain(control_name, command_bytes);
     default:
         throw std::runtime_error("control_remote_domain: control name is not a domain operation");
     }
@@ -3108,7 +3105,7 @@ std::vector<uint8_t> WorkerManager::control_remote_l2_memory(
     case remote_l3::ControlName::FREE_REMOTE_BUFFER:
     case remote_l3::ControlName::COPY_TO_REMOTE:
     case remote_l3::ControlName::COPY_FROM_REMOTE:
-        return wt->control_remote_domain(control_name, command_bytes, false);
+        return wt->control_remote_domain(control_name, command_bytes);
     default:
         throw std::runtime_error("invalid L2 memory control");
     }

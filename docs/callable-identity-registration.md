@@ -12,8 +12,7 @@ Related background:
 
 `callable-ipc-dynamic-register.md` is a historical note for the earlier
 cid-based IPC design; the hashid identity contract in this document is the
-source of truth. This document does not depend on `remote-l3-worker-design.md`.
-Remote workers are outside the scope of this document.
+source of truth. For remote dispatch, see the [Direct MPI protocol](direct-mpi/protocol.md).
 
 ## Overview
 
@@ -346,9 +345,9 @@ worker subset is not part of this contract.
 `orch.submit_next_level(..., worker=...)` and
 `orch.submit_next_level_group(..., workers=...)` require exact submit-time
 placement; they do not define registration scope. NEXT_LEVEL placement uses
-stable worker ids. Local Python Worker children and remote L3 workers use ids
-returned by `add_worker(...)` / `add_remote_worker(...)`; L3 chip worker ids
-are the existing chip worker ids.
+stable worker ids. For a local child, use the ID returned by `add_worker(...)`.
+For an L3 chip, use the chip index. For a [Direct MPI L4](direct-mpi.md),
+use the L3 index in the deployment's `children` list.
 
 `CallableHandle` is the public callable token returned by registration:
 
