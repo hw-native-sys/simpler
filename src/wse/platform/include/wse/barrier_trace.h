@@ -21,6 +21,7 @@ struct BarrierRecord {
     BarrierKind kind;
     BarrierEventPhase phase;
     uint32_t group_root_device{}, group_device_count{};
+    uint32_t resource{UINT32_MAX};
 };
 struct BarrierTracePort {
     void *context{};

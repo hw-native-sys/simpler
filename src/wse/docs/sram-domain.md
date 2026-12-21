@@ -14,9 +14,9 @@ inaccessible SRAM and Kernel Sync pages. Lookup, DMA and diagnostics expose only
 active members. A standalone L2 has only its own Device. Each Device still
 executes its configured number of local Cores. Host passes the configured
 domain width to the PE runtime. The region table contains one complete set of
-Core windows per active Device, up to that width. Each Device retains eight
-Group IDs. A declared same-domain Group reserves the same ID on all of its participating
-Devices, with independent disjoint Groups retaining separate barrier instances.
+Core windows per active Device, up to that width. Each Device has [local and cross-region Group slots](groups-and-peer-dma.md).
+An internal same-domain Group reserves the same cross-region slot on each participating
+Device, with independent disjoint Groups retaining separate barrier instances.
 
 The simulation requires page-aligned Core capacities and runtime reserves for
 shared mappings; allocation alignment remains 128 bytes.

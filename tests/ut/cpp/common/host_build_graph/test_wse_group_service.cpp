@@ -117,7 +117,7 @@ struct Image {
             members[i] = {device, i, 0};
             block[i].core_id = i;
             block[i].thread_num = 1;
-            block[i].group_mask = 1;
+            block[i].group_count = 1;
         }
     }
 };
@@ -160,7 +160,7 @@ struct SharedImage {
             members[i] = {0, i, 0};
             blocks[i].core_id = i;
             blocks[i].thread_num = 1;
-            blocks[i].group_mask = 1;
+            blocks[i].group_count = 1;
         }
         for (uint32_t task = 0; task < 2; ++task) {
             nodes[task].group_count = 1;
@@ -198,13 +198,14 @@ TEST_F(GroupServiceTest, SharedTasksCompleteOneBarrierTogether) {
                 EXPECT_EQ(contributions.load(), 4 * round);
                 port.sync(port.context, task, 0, core, 0);
             }
-            port.depart(port.context, task, 1, core, 0);
+            port.depart(port.context, task, core, 0);
         });
     for (auto &member : members)
         member.join();
 }
 TEST_F(GroupServiceTest, DomainGroupSpansTwoTasksOnEachDevice) {
     SharedImage image;
+    image.definition.resource = wse::LOCAL_GROUP_COUNT;
     // Both Devices use identical Core/PE coordinates but contribute different ranks.
     for (uint32_t rank = 0; rank < 4; ++rank)
         image.members[rank] = {rank < 2 ? 0u : 3u, rank % 2, 0};
@@ -230,7 +231,7 @@ TEST_F(GroupServiceTest, DomainGroupSpansTwoTasksOnEachDevice) {
             ++contributions;
             port.sync(port.context, task, 0, task, 0);
             EXPECT_EQ(contributions.load(), 4u);
-            port.depart(port.context, task, 1, task, 0);
+            port.depart(port.context, task, task, 0);
         }));
     for (auto &peer : peers)
         EXPECT_NO_THROW(peer.get());
@@ -259,6 +260,7 @@ TEST_F(GroupServiceTest, NonmemberDepartureDoesNotReactivateReconfiguredLane) {
             descriptor.groups_offset = offsetof(Image, definitions);
             for (uint32_t index = 0; index < 3; ++index) {
                 definitions[index].id = index == 1 ? 1 : 0;
+                definitions[index].resource = definitions[index].id;
                 definitions[index].member_count = 1;
                 definitions[index].members_offset = offsetof(Image, members) + index * sizeof(wse::GroupEndpoint);
             }
@@ -269,7 +271,7 @@ TEST_F(GroupServiceTest, NonmemberDepartureDoesNotReactivateReconfiguredLane) {
                 nodes[task].block_plans_offset = offsetof(Image, blocks) + task * sizeof(WseBlockPlan);
                 blocks[task].core_id = task;
                 blocks[task].thread_num = task == 0 ? 2 : 1;
-                blocks[task].group_mask = task == 0 ? 3 : 1;
+                blocks[task].group_count = task == 0 ? 2 : 1;
                 blocks[task].thread_pes[1] = 1;
             }
         }
@@ -280,12 +282,12 @@ TEST_F(GroupServiceTest, NonmemberDepartureDoesNotReactivateReconfiguredLane) {
     run->await_ready();
     auto port = run->port();
     port.sync(port.context, 0, 0, 0, 0);
-    port.depart(port.context, 0, 3, 0, 0);
+    port.depart(port.context, 0, 0, 0);
     port.sync(port.context, 1, 0, 1, 0);
     // The other lane of task 0 still owns Group 1, but does not belong to its old Group 0.
     port.sync(port.context, 0, 1, 0, 1);
-    EXPECT_NO_THROW(port.depart(port.context, 0, 3, 0, 1));
-    port.depart(port.context, 1, 1, 1, 0);
+    EXPECT_NO_THROW(port.depart(port.context, 0, 0, 1));
+    port.depart(port.context, 1, 1, 0);
 }
 TEST_F(GroupServiceTest, OrdinaryTopologyDoesNotUseCollectiveMaskLimit) {
     std::vector<int32_t> devices(33);
@@ -303,6 +305,7 @@ TEST_F(GroupServiceTest, OrdinaryTopologyDoesNotUseCollectiveMaskLimit) {
 TEST_F(GroupServiceTest, RejectsCrossDomainOrUnsubmittedRemoteMembers) {
     for (uint32_t remote : {0u, 4u}) {
         Image image(2, 3);
+        image.definition.resource = wse::LOCAL_GROUP_COUNT;
         image.members[1].device_id = remote;
         wse::GroupService service(directory, {0, 3, 4}, 2, 3, 4);
         EXPECT_THROW(service.prepare(image.descriptor, identity(remote + 1), nullptr), std::invalid_argument);
@@ -320,6 +323,7 @@ TEST_F(GroupServiceTest, DomainGroupWaitsForLatePhysicalPeAndReusesItsId) {
             image->block[0].core_id = 2;
             image->block[0].thread_num = 2;
             image->block[0].thread_pes[0] = 2;
+            image->definition.resource = wse::LOCAL_GROUP_COUNT;
             image->block[0].thread_pes[1] = 3;
             for (uint32_t rank = 0; rank < 4; ++rank)
                 image->members[rank] = {rank < 2 ? 0u : 3u, 2, 2 + rank % 2};
@@ -383,6 +387,7 @@ TEST_F(GroupServiceTest, MissingRemoteBindingRejectsOrdinaryPeerBeforeLaunchAndA
     wse::GroupService ordinary(directory, devices, 2, 4, 4);
     Image image(2);
     image.node.block_plan_count = 1;
+    image.definition.resource = wse::LOCAL_GROUP_COUNT;
     image.members[1] = {3, 0, 0};
     WseGraphDescriptor empty{};
     {
@@ -413,6 +418,7 @@ TEST_F(GroupServiceTest, OrderedRemoteMembershipMustAgreeBeforeOrdinaryLaunch) {
     Image first(2), second(2);
     for (auto *image : {&first, &second}) {
         image->node.block_plan_count = 1;
+        image->definition.resource = wse::LOCAL_GROUP_COUNT;
         image->members[1] = {3, 0, 0};
     }
     std::swap(second.members[0], second.members[1]);
@@ -436,6 +442,7 @@ TEST_F(GroupServiceTest, NonFourDeviceDomainsAndDisjointIdZeroBindingsAreIndepen
         image.node.block_plan_count = 1;
         const uint32_t first = device / 3 * 3;
         image.members[0] = {first, 0, 0};
+        image.definition.resource = wse::LOCAL_GROUP_COUNT;
         image.members[1] = {first + 2, 0, 0};
         runs.push_back(services.back()->prepare(image.descriptor, identity(1, rank, devices.size()), nullptr));
         runs.back()->prepared();
@@ -461,6 +468,7 @@ TEST_F(GroupServiceTest, DisjointDomainGroupsShareIdWithoutSharingFailure) {
         Image image(2);
         image.node.block_plan_count = 1;
         image.members[0] = {device / 2 * 2, 0, 0};
+        image.definition.resource = wse::LOCAL_GROUP_COUNT;
         image.members[1] = {device / 2 * 2 + 1, 0, 0};
         runs.push_back(services.back()->prepare(image.descriptor, identity(device / 2 + 1, device % 2, 2), nullptr));
         runs.back()->prepared();
@@ -486,6 +494,7 @@ TEST_F(GroupServiceTest, DeadPreparedMemberAbortsOnlyItsGroupAndDoesNotPoisonIdR
     Image image(2);
     image.node.block_plan_count = 1;
     image.members[0] = {0, 0, 0};
+    image.definition.resource = wse::LOCAL_GROUP_COUNT;
     image.members[1] = {3, 0, 0};
     const pid_t child = fork();
     ASSERT_GE(child, 0);
@@ -777,8 +786,11 @@ TEST_F(GroupServiceTest, RejectsDuplicateMembersAndUndeclaredGroupBindings) {
     Image duplicate;
     duplicate.members[1] = duplicate.members[0];
     EXPECT_THROW(service.prepare(duplicate.descriptor, identity(1), nullptr), std::invalid_argument);
+    Image wrong_region;
+    wrong_region.definition.resource = wse::LOCAL_GROUPS_PER_REGION;
+    EXPECT_THROW(service.prepare(wrong_region.descriptor, identity(3), nullptr), std::invalid_argument);
     Image undeclared;
-    undeclared.block[0].group_mask = 3;
+    undeclared.block[0].group_count = 3;
     EXPECT_THROW(service.prepare(undeclared.descriptor, identity(2), nullptr), std::invalid_argument);
 }
 TEST_F(GroupServiceTest, TimeoutRechecksSatisfiedConditionUnderMutex) {
@@ -820,7 +832,7 @@ TEST_F(GroupServiceTest, DepartedMemberCannotSatisfyALaterBarrier) {
         });
         port.sync(port.context, 0, 0, 0, 0);
         peer.join();
-        if (depart_first) port.depart(port.context, 0, 1, 1, 0);
+        if (depart_first) port.depart(port.context, 0, 1, 0);
         std::promise<void> waiting;
         auto reached = waiting.get_future();
         auto next = std::async(std::launch::async, [&] {
@@ -829,7 +841,7 @@ TEST_F(GroupServiceTest, DepartedMemberCannotSatisfyALaterBarrier) {
         });
         if (!depart_first) {
             reached.wait();
-            port.depart(port.context, 0, 1, 1, 0);
+            port.depart(port.context, 0, 1, 0);
         }
         try {
             next.get();

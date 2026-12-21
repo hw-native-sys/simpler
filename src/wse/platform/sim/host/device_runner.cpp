@@ -105,6 +105,20 @@ bool write_calendar(
         if (task) out << ",";
         write_waits(task);
     }
+    out << "],\"groups\":[";
+    const auto *groups = reinterpret_cast<const WseGroupPlan *>(base + descriptor.groups_offset);
+    bool first = true;
+    for (uint64_t task = 0; task < descriptor.graph.task_count; ++task) {
+        const auto &node = nodes[task];
+        const auto *bindings = reinterpret_cast<const uint32_t *>(base + node.groups_offset);
+        for (uint32_t i = 0; i < node.group_count; ++i) {
+            const auto &group = groups[bindings[i]];
+            if (!first) out << ',';
+            first = false;
+            out << "{\"task\":" << task << ",\"group_id\":" << group.id
+                << wse::group_resource_fields(group.resource).data() << '}';
+        }
+    }
     out << "],\"sync_words\":";
     wse::write_sync_words(out, words, word_count);
     out << "}\n";

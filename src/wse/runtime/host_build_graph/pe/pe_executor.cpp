@@ -627,9 +627,9 @@ struct WseRun {
                 work.task = local_tasks[core];
                 work.block = b;
                 work.thread_num = placement.thread_num;
-                if (placement.group_mask && (!groups.context || !groups.depart))
+                if (placement.group_count && (!groups.context || !groups.depart))
                     throw std::invalid_argument("WSE Group kernel requires a bound Group service");
-                work.group_mask = placement.group_mask;
+                work.group_count = placement.group_count;
                 for (uint32_t p = 0; p < placement.thread_num; ++p)
                     work.pe_rank[placement.thread_pes[p]] = p;
                 auto barrier = std::make_unique<wse::ReusableBarrier>(placement.thread_num);
@@ -847,7 +847,7 @@ static void execute_pe(WseRun *run) {
             context.block_idx = work.block;
             context.block_num = plan.blocks;
             context.thread_num = work.thread_num;
-            context.group_mask = work.group_mask;
+            context.group_count = work.group_count;
             context.task_ref = plan.ref;
             auto &barrier = *run->block_barriers.at({plan.ref, work.block});
             const uint32_t ordinal = work.pe_rank[pe];
@@ -871,7 +871,7 @@ static void execute_pe(WseRun *run) {
             );
             run->record(worker, WseEventKind::THREAD_END, plan.ref, work.block, pe, run->event_time_ns(1));
             if (work.thread_num > 1) barrier.depart(ordinal);
-            if (work.group_mask) run->groups.depart(run->groups.context, plan.ref, work.group_mask, core, pe);
+            if (work.group_count) run->groups.depart(run->groups.context, plan.ref, core, pe);
         }
         lock.lock();
         const uint64_t retire_begin = run->event_time_ns(3);

@@ -32,7 +32,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         for (uint32_t g = 0; g < groups; ++g)
             rt_define_wse_group(g, members);
     }
-    if (mode == 5) rt_define_wse_group(8, members);
+    if (mode == 5) rt_define_wse_group(WSE_GROUP_COUNT, members);
     CoreTaskArgs task;
     task.add_inout(args.tensor(0).ref());
     task.add_output(args.tensor(1).ref());

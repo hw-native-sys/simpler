@@ -10,9 +10,11 @@
  */
 #pragma once
 #include "wse/barrier_trace.h"
+#include "wse/group_types.h"
 #include "runtime_c_api.h"
 #include <fcntl.h>
 #include <unistd.h>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -21,6 +23,23 @@
 #include <utility>
 
 namespace wse {
+// The calendar and the barrier stream describe the same physical slot.
+inline std::array<char, 80> group_resource_fields(uint32_t resource) noexcept {
+    std::array<char, 80> fields{};
+    if (resource < LOCAL_GROUP_COUNT) {
+        std::snprintf(
+            fields.data(), fields.size(), ",\"scope\":\"local\",\"region\":%u,\"slot\":%u",
+            resource / LOCAL_GROUPS_PER_REGION, resource % LOCAL_GROUPS_PER_REGION
+        );
+    } else if (resource < LOCAL_GROUP_COUNT + CROSS_GROUP_COUNT) {
+        std::snprintf(
+            fields.data(), fields.size(), ",\"scope\":\"cross\",\"region\":null,\"slot\":%u",
+            resource - LOCAL_GROUP_COUNT
+        );
+    }
+    return fields;
+}
+
 class BarrierTrace {
 public:
     BarrierTrace(const char *directory, const NativeRunDescriptor &run, uint32_t device) noexcept :
@@ -50,6 +69,12 @@ public:
             std::fputs("{\"record\":\"header\",\"version\":2,\"clock\":\"CLOCK_MONOTONIC\",\"capture_id\":", file_);
             quoted(std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID"));
             identity();
+            std::fprintf(
+                file_,
+                ",\"group_resources\":{\"cores_per_region\":%u,\"local_slots_per_region\":%u,"
+                "\"local_slots\":%u,\"cross_slots\":%u}",
+                GROUP_REGION_CORES, LOCAL_GROUPS_PER_REGION, LOCAL_GROUP_COUNT, CROSS_GROUP_COUNT
+            );
             std::fputs("}\n", file_);
             std::fflush(file_);
         } catch (...) {
@@ -122,6 +147,7 @@ private:
                 r.core, r.pe, r.id, static_cast<unsigned long long>(r.group_generation),
                 static_cast<unsigned long long>(r.epoch), r.rank, r.count, r.group_root_device, r.group_device_count
             );
+            if (r.kind == BarrierKind::GROUP) std::fputs(group_resource_fields(r.resource).data(), file_);
             if (error) {
                 std::fputs(",\"error\":", file_);
                 quoted(error);
