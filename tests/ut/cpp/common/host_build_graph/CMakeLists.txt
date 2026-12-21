@@ -59,6 +59,9 @@ macro(hbg_cases)
 endmacro()
 
 hbg_case(test_hbg_scope_mode.cpp)
+hbg_case(test_hbg_graph_async_submit.cpp
+    DEFINES SIMPLER_HBG_RECORDER_TEST_HOOKS=1
+    TIMEOUT 30)
 
 # Fault injection uses ELF linker wrappers.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
