@@ -323,7 +323,7 @@ task separately from the same recording.
 Open `wse_memory_report.html` or load `merged_swimlane.json` in Perfetto from
 either `full-memory-sync-task-1/` or `full-memory-sync-task-10/`. Both views
 retain the full PE execution timeline, Host transfers and capture ID. Each
-view's `memory_accesses.json` contains measured PE traffic and kernel sync
+view's `memory_accesses.json` contains logical Tile bytes, measured C++ accesses and kernel sync
 for its selected task. Durations describe the instrumented CPU simulation.
 
 Each export also writes `$run/memory_summary.json` with whole-run traffic by

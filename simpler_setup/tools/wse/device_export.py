@@ -285,7 +285,7 @@ def export_devices(directory, capture, *, memory, sync, chip_level):
             destination.write_text(
                 '<!doctype html><meta charset="utf-8"><title>Device memory reports</title>'
                 "<h1>Device memory reports</h1>"
-                "<p>Per-invocation summaries retain measured bytes and offset bounds. Export detailed events "
+                "<p>Per-invocation summaries retain traffic totals and offset bounds. Export detailed events "
                 "from the raw recording for disjoint GM address ranges.</p><ul>" + "".join(reports) + "</ul>"
             )
         else:

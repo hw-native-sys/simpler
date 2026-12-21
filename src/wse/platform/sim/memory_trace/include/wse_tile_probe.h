@@ -11,18 +11,31 @@
 #pragma once
 #include <cstdint>
 
+// Active indexed lanes may repeat an address. A null layout and zero lanes
+// denote an empty transfer. UINT64_MAX requests CPU observation.
+struct WseTileSpan {
+    uintptr_t address;
+    uint64_t bytes;
+};
+
+// A regular transfer has a single descriptor. Strides are in bytes.
+// The packed minor dimension uses element_bits within each line.
+struct WseTileLayout {
+    uintptr_t address;
+    uint64_t rows, columns, element_bits, row_stride, column_stride;
+    bool row_major;
+};
+
+#ifdef __CPU_SIM
 // Capture-only kernel ABI. The client checks this symbol on the invoked ELF,
 // including kernels which contain no PTO instructions.
 extern "C" {
-[[gnu::used, gnu::visibility("default")]] inline unsigned char wse_pto_memory_probe = 1;
+[[gnu::used, gnu::visibility("default")]] inline unsigned char wse_pto_transfer_probe = 1;
 
-[[gnu::noipa, gnu::used, gnu::visibility("default")]] inline void wse_pto_begin(
-    const char *opcode, const void *address, int64_t rows, int64_t columns, int64_t row_stride, unsigned element_bytes
-) {
-    asm volatile(""
-                 :
-                 : "r"(opcode), "r"(address), "r"(rows), "r"(columns), "r"(row_stride), "r"(element_bytes)
-                 : "memory");
+[[gnu::noipa, gnu::used, gnu::visibility("default")]] inline void
+wse_pto_begin(const char *opcode, const WseTileSpan *spans, uint64_t count, const WseTileLayout *layout) {
+    asm volatile("" : : "r"(opcode), "r"(spans), "r"(count), "r"(layout) : "memory");
 }
 [[gnu::noipa, gnu::used, gnu::visibility("default")]] inline void wse_pto_end() { asm volatile("" ::: "memory"); }
 }
+#endif

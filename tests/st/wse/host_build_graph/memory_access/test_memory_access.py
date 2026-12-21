@@ -18,6 +18,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
+from simpler_setup.tools.wse import traffic_bytes
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
@@ -79,7 +80,7 @@ def run_case(output, platform="wsesim", device_id=0, *, chip_level=1):
 
 
 def verify_capture(output):
-    """Compare executed bytes and PE attribution with the application's static placement and calendar."""
+    """Compare traffic and PE attribution with the application's static placement and calendar."""
     measured = json.loads((output / "memory_accesses.json").read_text())
     if measured.get("tile_detail") == "tile_only":
         raise ValueError("Tile-only capture has no measured byte totals. Use --verify-operations for its footprint.")
@@ -120,7 +121,7 @@ def verify_capture(output):
             <= r.get("end_ns", r["monotonic_ns"])
             <= bounds[("KERNEL_END", *lane)]
         )
-        actual.append((lane, r["op"], r["core_id"], r["offset"], r.get("measured_bytes", r["bytes"])))
+        actual.append((lane, r["op"], r["core_id"], r["offset"], traffic_bytes(r)))
         if r["instruction"] == "TSTORE" and r["offset"] == 256:
             assert r["ranges"] == [[256, 16], [280, 16]]
     assert sorted(actual) == sorted(expected)
@@ -132,7 +133,7 @@ def verify_capture(output):
 
 
 def verify_operations(output):
-    """Inspect the measured accesses on the issuing PE's Perfetto track."""
+    """Inspect the accesses on the issuing PE's Perfetto track."""
     trace = json.loads((output / "merged_swimlane.json").read_text())
     memory = trace["metadata"]["wse_memory"]
     events = [e["args"] for e in trace["traceEvents"] if e.get("cat") == "wse.memory"]
@@ -162,7 +163,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--verify-capture", action="store_true", help="verify an existing measured capture")
+    parser.add_argument("--verify-capture", action="store_true", help="verify an existing capture")
     parser.add_argument("--verify-operations", action="store_true", help="verify the operation-level Perfetto events")
     options = parser.parse_args()
     if options.verify_operations:

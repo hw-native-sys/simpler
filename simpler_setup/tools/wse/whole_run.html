@@ -42,14 +42,14 @@
     <button id="reset" type="button">Reset filters</button>
   </div>
   <p class="hint" id="declarations" hidden></p><p class="hint" id="filter-info"></p>
-  <div class="scroll"><table><thead><tr><th>Traffic</th><th>Path</th><th>Direction</th><th>Observations</th><th>Measured bytes</th></tr></thead><tbody id="totals"></tbody></table></div></section>
+  <div class="scroll"><table><thead><tr><th>Traffic</th><th>Path</th><th>Direction</th><th>Records</th><th>Bytes</th></tr></thead><tbody id="totals"></tbody></table></div></section>
   <section><h2>Application traffic by issuing Core</h2>
-    <p class="hint">Measured Local, Remote and GM bytes for the current filters, including DMA requests issued by a PE. Select a Core to inspect its observations.</p>
+    <p class="hint">Local, Remote and GM bytes for the current filters include DMA requests issued by a PE. Select a Core to inspect its records.</p>
     <p><i class="key local"></i>Local <i class="key remote"></i>Remote <i class="key global"></i>GM</p><div id="cores" class="cores"></div>
   </section>
-  <section><h2>Observed address and time bounds</h2>
-    <p class="hint">Rows are ordered by first observation, relative to the Perfetto origin. Each byte range spans the lowest through highest observed offset in one window and may contain untouched gaps. A declared object is identified only when one declaration contains the entire offset range. Multiple or partial declarations leave object traffic unattributed. First and last timestamps can include idle time. A scalar or Host copy has one timestamp. Exact records remain in the raw capture.</p>
-    <div class="scroll"><table><thead><tr><th>First / last (µs)</th><th>Task</th><th>Issuer</th><th>Traffic · path · direction</th><th>Operation</th><th>Target</th><th>Object or Runtime section</th><th>Offset bounds [start, end)</th><th>Observations</th><th>Measured bytes</th></tr></thead><tbody id="rows"></tbody></table></div>
+  <section><h2>Address and time bounds</h2>
+    <p class="hint">Rows are ordered by first observation, relative to the Perfetto origin. Each byte range spans the lowest through highest offset in one window and may contain untouched gaps. A declared object is identified only when one declaration contains the entire offset range. Multiple or partial declarations leave object traffic unattributed. First and last timestamps can include idle time. A scalar or Host copy has one timestamp. Exact records remain in the raw capture.</p>
+    <div class="scroll"><table><thead><tr><th>First / last (µs)</th><th>Task</th><th>Issuer</th><th>Traffic · path · direction</th><th>Operation</th><th>Target</th><th>Object or Runtime section</th><th>Offset bounds [start, end)</th><th>Records</th><th>Bytes</th></tr></thead><tbody id="rows"></tbody></table></div>
     <div class="pager"><button id="previous" type="button">Previous</button><span id="page"></span><button id="next" type="button">Next</button></div>
   </section>
   <section id="drilldown"><h2>Inspect exact records</h2>
@@ -57,7 +57,7 @@
     <pre><code id="commands"></code></pre>
   </section>
   <section id="expectations" hidden><h2>Declared Remote traffic</h2>
-    <table><thead><tr><th>Direction</th><th>Measured bytes</th><th>Expected bytes</th><th>Result</th></tr></thead><tbody id="comparison"></tbody></table>
+    <table><thead><tr><th>Direction</th><th>Traffic bytes</th><th>Expected bytes</th><th>Result</th></tr></thead><tbody id="comparison"></tbody></table>
   </section>
   <section id="protocols" hidden><h2>Declared synchronization protocols</h2><p>Unverified in this grouped report. Individual instruction values and timing establish release and acquire evidence.</p><ul id="protocol-list"></ul></section>
   <section id="validation" hidden><h2>Annotation checks</h2><div id="messages"></div></section>
@@ -125,7 +125,7 @@ if (data.title) document.querySelector("h1").textContent = data.title + " · Mem
 if (data.expected_remote.length) {
   byId("expectations").hidden = false;
   for (const r of data.expected_remote)
-    addRow(byId("comparison"), [r.direction, integer(r.measured), integer(r.expected), r.status]);
+    addRow(byId("comparison"), [r.direction, integer(r.actual), integer(r.expected), r.status]);
 }
 if (data.protocols.length) {
   byId("protocols").hidden = false;
@@ -145,13 +145,17 @@ if (data.has_dma || !taskIds.size) {
 }
 addMetric(taskIds.size, "Observed tasks");
 addMetric(scopes, "PE invocations");
-addMetric(data.memory ? mem : null, "Application observations");
+addMetric(data.memory ? mem : null, "Application records");
 if (data.runtime) addMetric(runtime, "Runtime observations");
 addMetric(data.sync ? sync : null, "Sync word accesses");
 byId("settings").textContent = "Chip swimlane level " + data.chip + " · Memory " +
     (data.memory ? data.memory_mode + " / " + data.detail : "disabled") + " · Kernel sync " +
     (data.sync ? "enabled" : "disabled") +
-    ". PTO observations count one recorded window and direction per call. Sync bytes count word widths separately from data traffic.";
+    ". PTO records count one window and direction per call. Sync bytes count word widths separately from data traffic.";
+if (data.detail === "tile_only")
+  byId("settings").textContent += " Tile-only capture omits PE traffic totals.";
+else if (flat.some(({g}) => g.footprint_source === "semantic"))
+  byId("settings").textContent += " Logical Tile bytes count each active lane, including repeated addresses. Other traffic uses measured transfers.";
 if (data.runtime)
   byId("settings").textContent += " Runtime offsets start at the Core base. Host writes count deployed sections and PE accesses count machine operands, including those outside kernel intervals.";
 function options(id, vals, describe) {
@@ -199,7 +203,8 @@ function renderPage() {
         r.actor === "dma"             ? "Core " + r.core + " / DMA · PE " + r.pe :
                                         "Core " + r.core + " / PE " + r.pe;
     const bounds = "0x" + g.low.toString(16) + " – 0x" + g.high.toString(16);
-    const operation = !r.runtime ? g.operation : r.actor === "host" ? "Deploy" : "Operand";
+    const operation = r.runtime ? (r.actor === "host" ? "Deploy" : "Operand") :
+        g.footprint_source === "semantic" ? g.operation + " · logical" : g.operation;
     const object = r.runtime ? g.operation :
         g.object === null            ? "Undeclared" :
         g.object < 0                 ? "Multiple / partial coverage" :
@@ -247,7 +252,7 @@ function renderCores(records, selectedCore) {
       bar.append(seg);
     }
     b.title = c.unknown ?
-        "Measured PE data bytes unavailable" :
+        "PE data bytes unavailable" :
         ["local", "remote", "global"].map(p => labels[p] + " " + integer(c[p]) + " B").join(" · ");
     b.onclick = () => {
       byId("core").value = selectedCore === String(id) ? "" : String(id);
@@ -256,7 +261,7 @@ function renderCores(records, selectedCore) {
     b.append(bar);
     grid.append(b);
   }
-  if (!values.size) grid.append(cell("small", "No measured Application traffic matches this selection."));
+  if (!values.size) grid.append(cell("small", "No Application traffic matches this selection."));
 }
 function filter() {
   const selected = Object.fromEntries(

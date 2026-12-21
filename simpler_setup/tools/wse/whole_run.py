@@ -52,7 +52,7 @@ class _Activity:
         record["end"] = stamp
         self.completed.append(record)
 
-    def memory(self, row, path, measured):
+    def memory(self, row, path, size):
         actor = row["actor"]
         lane = (row.get("issuer_core_id"), row.get("pe_id"))
         if actor == "pe":
@@ -64,7 +64,9 @@ class _Activity:
             groups = self.other[key]["groups"]
         operation = row.get("instruction", actor)
         key = (path, row["op"], _target(row), operation)
-        self._update(groups, key, row, measured)
+        if "footprint_source" in row:
+            key += (row["footprint_source"],)
+        self._update(groups, key, row, size)
 
     def sync(self, row):
         lane = row["issuer_core_id"], row["pe_id"]
@@ -81,7 +83,7 @@ class _Activity:
         self._update(self.other[key]["groups"], (path, row["op"], _target(row), section), row, row["bytes"])
 
     @staticmethod
-    def _update(groups, key, row, measured):
+    def _update(groups, key, row, size):
         ranges = row.get("ranges")
         low = ranges[0][0] if ranges else row["offset"]
         high = sum(ranges[-1]) if ranges else low + row["bytes"]
@@ -89,11 +91,11 @@ class _Activity:
         last = row.get("end_ns", first)
         group = groups.get(key)
         if group is None:
-            groups[key] = [1, measured, first, last, low, high]
+            groups[key] = [1, size, first, last, low, high]
             return
         group[0] += 1
-        if measured is not None:
-            group[1] += measured
+        if size is not None:
+            group[1] += size
         group[2] = min(group[2], first)
         group[3] = max(group[3], last)
         group[4] = min(group[4], low)
@@ -102,12 +104,8 @@ class _Activity:
     def finish(self):
         for record in (*self.other.values(), *self.completed):
             record["groups"] = [
-                dict(
-                    zip(
-                        ("path", "direction", "target", "operation", "count", "bytes", "first", "last", "low", "high"),
-                        (*key, *values),
-                    )
-                )
+                dict(zip(("path", "direction", "target", "operation", "footprint_source"), key))
+                | dict(zip(("count", "bytes", "first", "last", "low", "high"), values))
                 for key, values in record["groups"].items()
             ]
         return [*self.other.values(), *self.completed]
@@ -206,7 +204,7 @@ def _match_scopes(trace, summary, activity):
 
 def _observed_tracks(events, activity):
     identities = {(r["actor"], r.get("core"), r.get("pe")) for r in activity if not r.get("runtime")}
-    name = "WSE · Observed accesses"
+    name = "WSE · Accesses"
     pid = next((e["pid"] for e in events if e.get("name") == "process_name" and e["args"]["name"] == name), None)
     initialized = pid is not None
     if not initialized:
@@ -290,8 +288,7 @@ def add_to_trace(trace, summary, *, memory: bool | str = True, sync: bool = True
                 "last_observation_ns": group["last"] - origin,
                 **{k: row[k] for k in ("task", "block", "core", "pe") if row.get(k) is not None},
             }
-            if group["bytes"] is not None:
-                args["measured_bytes"] = group["bytes"]
+            args.update(_traffic_args(group))
             events.append(
                 {
                     "ph": "i",
@@ -300,11 +297,11 @@ def add_to_trace(trace, summary, *, memory: bool | str = True, sync: bool = True
                     "tid": tracks[identity],
                     "ts": first / 1000,
                     "cat": "wse.sync.aggregate" if is_sync else "wse.memory.aggregate",
-                    "name": f"{group['path'].title()} {group['direction']} · {group['count']} observations",
+                    "name": f"{group['path'].title()} {group['direction']} · {group['count']} records",
                     "args": args,
                 }
             )
-    grouping = "PE invocation, access path, operation, direction and target window"
+    grouping = "PE invocation, access path, operation, direction, target window and Tile footprint source"
     meta["wse_memory"] = {
         "capture_id": summary["capture_id"],
         "memory_capture": captured,
@@ -325,6 +322,16 @@ def add_to_trace(trace, summary, *, memory: bool | str = True, sync: bool = True
         "aggregation": grouping,
     }
     return trace
+
+
+def _traffic_args(group):
+    args = {}
+    if "footprint_source" in group:
+        args["footprint_source"] = group["footprint_source"]
+    if group["bytes"] is not None:
+        field = "logical_bytes" if group.get("footprint_source") == "semantic" else "measured_bytes"
+        args[field] = group["bytes"]
+    return args
 
 
 def _annotation_groups(directory, summary, annotations):
@@ -356,20 +363,20 @@ def _annotate_bounds(group, indexes):
 
 def _declared_checks(labels, summary, whole_workload):
     comparisons = []
-    measured = summary["remote_bytes"]
+    remote = summary["remote_bytes"]
     for op in ("read", "write"):
         key = f"expected_remote_{op}_bytes"
         if key not in labels:
             continue
         expected = memory_events._integer(labels, key)
-        actual = measured[op] if measured is not None else None
+        actual = remote[op] if remote is not None else None
         if not whole_workload:
             status = "Unverified: expectation covers the whole workload"
         elif actual is None:
-            status = "Unverified: measured bytes unavailable"
+            status = "Unverified: traffic totals unavailable"
         else:
-            status = "OK" if actual == expected else "Warning: measured and expected bytes differ"
-        comparisons.append({"direction": op, "measured": actual, "expected": expected, "status": status})
+            status = "OK" if actual == expected else "Warning: traffic differs from expected bytes"
+        comparisons.append({"direction": op, "actual": actual, "expected": expected, "status": status})
     protocols = labels.get("sync_protocols", [])
     if not isinstance(protocols, list):
         raise ValueError("expected a list of synchronization protocols")

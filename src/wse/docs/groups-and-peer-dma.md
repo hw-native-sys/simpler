@@ -273,5 +273,5 @@ publishes a matrix to shared GM in a producer dispatch. Host completion orders
 the consumer dispatch, which pulls the data by DMA into its own Local SRAM.
 Device-local Groups synchronize local PEs; Host completion gates buffer reuse.
 `memory_access/test_masked_access.py` checks disabled invalid indices and
-repeated active gather/scatter lanes: measured traffic preserves repeats while
-the unique footprint retains its holes.
+repeated active gather/scatter lanes. Logical traffic includes each repeat.
+The unique footprint retains its holes.
