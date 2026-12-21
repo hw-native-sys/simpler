@@ -12,7 +12,7 @@ import pytest
 
 from simpler_setup import SceneTestLevel, scene_level
 
-from .main import run
+from .main import _build_vector_chip_callable, run
 
 
 def _device_spec(device_ids) -> str:
@@ -24,15 +24,28 @@ def _device_spec(device_ids) -> str:
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(2)
 @pytest.mark.network1_remote_device_count(2)
+@pytest.mark.direct_mpi
+@pytest.mark.precompile(prepare=_build_vector_chip_callable)
 def test_vector_add_mixed_l3(
-    st_platform, st_device_ids, st_network1_peer, st_network1_remote_device_ids, st_network1_logs
+    st_platform,
+    st_device_ids,
+    st_network1_peer,
+    st_network1_remote_device_ids,
+    st_network1_logs,
+    network1_mpi,
+    require_mpi,
 ):
+    require_mpi(native=True, default_mpich=True)
+    host, python = network1_mpi
     rc = run(
-        remote=st_network1_peer.endpoint,
+        cache_only=True,
+        local_host=host,
+        remote_host=st_network1_peer.host,
+        python_executable=python,
         local_devices=_device_spec(st_device_ids),
         remote_devices=_device_spec(st_network1_remote_device_ids),
         platform=st_platform,
         session_timeout=st_network1_peer.session_timeout_s,
-        session_listen_host=st_network1_peer.session_listen_host,
+        startup_timeout=st_network1_peer.session_timeout_s,
     )
     assert rc == 0

@@ -1055,11 +1055,6 @@ def _resolve_delegated_provider_route(worker: Any, provider_path: str) -> tuple[
         raise MaterializationRefusal(
             RefusalReason.UNSUPPORTED_MEMBER_SHAPE, "the declared MPI provider must be an L2 rank"
         )
-    if first_hop_child_id in tuple(int(worker_id) for worker_id in getattr(worker, "_remote_worker_ids", ())):
-        raise MaterializationRefusal(
-            RefusalReason.UNSUPPORTED_MEMBER_SHAPE,
-            "remote child is not supported",
-        )
     if root_level == 3:
         if len(parsed.segments) != 2 or hop.level != 2:
             raise MaterializationRefusal(RefusalReason.NEEDS_DELEGATION, "provider is not a local L3/L2 endpoint")

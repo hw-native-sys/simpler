@@ -7471,8 +7471,24 @@ class TestRemoteControlOrdering:
         assert worker._pending_remote_buffer_frees == [buffer]
         native.remote_free.assert_not_called()
 
-    def test_interrupted_import_release_attempts_the_rest_without_losing_debt(self, monkeypatch):
-        worker = Worker(level=4, num_sub_workers=0)
+    @staticmethod
+    def _imported(worker, buffer_id, import_id, owner):
+        handle = worker_mod.RemoteBufferHandle._from_imported_mapping(
+            worker_id=1,
+            owner_worker_id=0,
+            buffer_id=buffer_id,
+            generation=1,
+            import_id=import_id,
+            address_space=worker_mod.RemoteAddressSpace.REMOTE_WINDOW,
+            nbytes=4,
+            offset=0,
+            owner_handle_ref=owner,
+        )
+        return worker._bind_remote_buffer(handle)
+
+    def test_interrupted_import_release_attempts_the_rest_without_losing_debt(self):
+        worker, native, _ = self._worker()
+        worker._mpi_direct_worker_ids = [0, 1]
         interrupt = KeyboardInterrupt("release import")
 
         def imported(buffer_id, import_id):
@@ -7484,18 +7500,7 @@ class TestRemoteControlOrdering:
                 nbytes=4,
             )
             owner._acquire_import_ref()
-            handle = worker_mod.RemoteBufferHandle._from_imported_mapping(
-                worker_id=1,
-                owner_worker_id=0,
-                buffer_id=buffer_id,
-                generation=1,
-                import_id=import_id,
-                address_space=worker_mod.RemoteAddressSpace.REMOTE_WINDOW,
-                nbytes=4,
-                offset=0,
-                owner_handle_ref=owner,
-            )
-            return handle, owner
+            return self._imported(worker, buffer_id, import_id, owner), owner
 
         interrupted, interrupted_owner = imported(1, 11)
         released, released_owner = imported(2, 22)
@@ -7504,12 +7509,12 @@ class TestRemoteControlOrdering:
         worker._pending_remote_import_releases.extend([interrupted, released, blocked])
         calls = []
 
-        def release_import(handle):
-            calls.append(handle.import_id)
-            if handle is interrupted:
+        def release_import(_worker, _owner, _buffer, _generation, import_id):
+            calls.append(import_id)
+            if import_id == interrupted.import_id:
                 raise interrupt
 
-        monkeypatch.setattr(worker, "_send_remote_release_import", release_import)
+        native.remote_release_import.side_effect = release_import
 
         with pytest.raises(KeyboardInterrupt) as caught:
             worker._flush_pending_remote_frees()
@@ -7524,8 +7529,9 @@ class TestRemoteControlOrdering:
         assert blocked._owner_handle_ref is blocked_owner
         assert blocked_owner._live_import_refs == 1
 
-    def test_post_rpc_import_retirement_interrupt_never_replays_the_debt(self, monkeypatch):
-        worker = Worker(level=4, num_sub_workers=0)
+    def test_post_rpc_import_retirement_interrupt_never_replays_the_debt(self):
+        worker, native, _ = self._worker()
+        worker._mpi_direct_worker_ids = [0, 1]
         interrupt = KeyboardInterrupt("owner reference retirement")
 
         class Owner:
@@ -7538,26 +7544,13 @@ class TestRemoteControlOrdering:
                 if self.interrupts:
                     raise interrupt
 
-        def imported(buffer_id, import_id, owner):
-            return worker_mod.RemoteBufferHandle._from_imported_mapping(
-                worker_id=1,
-                owner_worker_id=0,
-                buffer_id=buffer_id,
-                generation=1,
-                import_id=import_id,
-                address_space=worker_mod.RemoteAddressSpace.REMOTE_WINDOW,
-                nbytes=4,
-                offset=0,
-                owner_handle_ref=cast(Any, owner),
-            )
-
         interrupted_owner = Owner(interrupts=True)
         released_owner = Owner()
-        interrupted = imported(1, 11, interrupted_owner)
-        released = imported(2, 22, released_owner)
+        interrupted = self._imported(worker, 1, 11, interrupted_owner)
+        released = self._imported(worker, 2, 22, released_owner)
         worker._pending_remote_import_releases.extend([interrupted, released])
         rpc_calls = []
-        monkeypatch.setattr(worker, "_send_remote_release_import", lambda handle: rpc_calls.append(handle.import_id))
+        native.remote_release_import.side_effect = lambda *args: rpc_calls.append(args[-1])
 
         with pytest.raises(KeyboardInterrupt) as caught:
             worker._flush_pending_remote_frees()

@@ -14,7 +14,7 @@ rather than restating them:
 - Three-program model → [chip-level-arch.md](chip-level-arch.md)
 - AICPU launch mechanics → [aicpu-kernel-launch-mechanisms.md](aicpu-kernel-launch-mechanisms.md)
 - Comm domains / overlays → [comm-domain.md](comm-domain.md)
-- Remote L3 / L4 → [remote-l3-worker-design.md](remote-l3-worker-design.md)
+- Direct MPI → [direct-mpi.md](direct-mpi.md)
 
 Status claims rot faster than architecture. Re-derive rather than trust this
 page when the snapshot SHA is old; every claim carries a `file:line` so it can
@@ -33,17 +33,14 @@ be re-checked directly.
 ## Topology: L2 (host / AICPU / AICore) → L4 (host → remote host)
 
 The 7-level model (L6 Cluster … L0 Core) is declared in
-[hierarchical-level-runtime.md](hierarchical-level-runtime.md). Its own status
-table is accurate: L3 implemented; L4 local implemented, remote host_tcp shipped;
-L5/L6 untested.
+[hierarchical-level-runtime.md](hierarchical-level-runtime.md). L3 and L4 support local
+mailboxes and Direct MPI. The L5 and L6 levels remain untested.
 
 **The level is a label in C++ and a real branch in Python.** `Worker` stores
 `level_` (`src/common/hierarchical/worker.cpp:56`) and nothing else reads it, so
 L3–L6 execute byte-identical Orchestrator / Scheduler / WorkerManager code. The
 Python facade *does* branch: `level == 2` → single `ChipWorker`, `level >= 3` →
-hierarchical, anything else `ValueError`
-(`python/simpler/worker.py:4117-4123`); `add_remote_worker` and the
-remote-memory APIs require `level >= 4` (`:2367`, `:2603`). A worker level is a
+hierarchical, anything else `ValueError`. A worker level is a
 position in the orchestration tree and carries no physical meaning by itself.
 
 ### L2 — one chip (shipped)
@@ -82,14 +79,13 @@ and `SIMPLER_TMR_SERIAL_ORCH_SCHED_ENABLE` is off
 (`src/a2a3/runtime/tensormap_and_ringbuffer/aicpu/aicpu_executor.cpp:260-273`);
 `host_build_graph` runs no device-side orchestrator.
 
-### L3 — one host, many device ids (shipped)
+### L3 with one or more chips
 
-One forked process per `device_ids` entry, each binding its own `ChipWorker` in
-the child (`python/simpler/worker.py:4366-4409`). Every parent↔child edge is a
-POSIX-shm mailbox, and the HeapRing is mmap'd **before** any fork so children
-inherit it (`src/common/hierarchical/worker.cpp:55-66`) — that shared region,
-not just the mailbox, is what makes parent-allocated tensors visible to chip
-children. Collectives are explicitly single-host: both backends state "Scope:
+An L3 schedules one L2 child for each `device_ids` entry. The local
+mailbox backend maps the HeapRing before forking its children. Direct MPI
+launches one executor per chip and uses `device_ips` to place chips across
+hosts. See the [Python API reference](user/reference/python-api.md#worker)
+for platform defaults. Collectives are explicitly single-host: both backends state "Scope:
 L3 single-host multi-card only" (`src/a2a3/platform/onboard/host/comm_hccl.cpp:19`).
 
 Two additional shipped L3↔L2 channels bypass the level abstraction and talk to
@@ -98,24 +94,14 @@ AICPU directly: [l3-l2-orch-comm.md](l3-l2-orch-comm.md) and
 `examples/workers/l3/`. Parent-directed targeting of a specific child is
 [directed-next-level-scheduling.md](directed-next-level-scheduling.md).
 
-### L4 — host → remote host (host_tcp data plane shipped)
+### L4 across hosts
 
-Shipped: `add_remote_worker(RemoteWorkerSpec)` → JSON manifest over TCP →
-`simpler-remote-worker` daemon → session runner → C++ `RemoteL3Endpoint`
-registered as a NEXT_LEVEL endpoint and dispatched by the same Scheduler
-(`python/simpler/worker.py:2362-2375`; `src/common/hierarchical/worker.cpp:82-93`).
-The remote session builds a real `Worker(level=3, device_ids=…)` and initialises
-its chip subtree before answering READY.
-
-`transport` defaults to `"host_tcp"`, and the daemon rejects other
-profiles. Remote buffers use session-managed host storage, so `REMOTE_WINDOW` /
-`UB_LDST` remain protocol placeholders for future peer-memory transports. The
-A2 RoCE / A3 HCCS / A5 UB HCOMM profiles are documented contracts marked
-hardware-gated
-([remote-l3-worker-design.md](remote-l3-worker-design.md):71-77).
-`examples/workers/l4/vector_add_mixed_l3/` is the L4 example — one parent
-driving a local L3 subtree and a remote one on a second machine — and the
-`st-network1-onboard-a2a3` job starts the daemon on that peer.
+[Direct MPI](direct-mpi.md) places L3 schedulers and their chip and SubWorker
+children on one or more hosts. The application supplies a deployment when
+it constructs the L4 Worker. `init()` launches the ranks and installs the
+registered callables. The [two-host vector example](../examples/workers/l4/vector_add_mixed_l3/README.md)
+uses a local Host buffer and a peer allocation in one run. The [Network1 job](ci.md#multi-machine-network1-jobs)
+exercises this placement on two machines.
 
 ## Launching AICore and AICPU work (the CANN surface)
 

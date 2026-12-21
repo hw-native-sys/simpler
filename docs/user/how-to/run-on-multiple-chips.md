@@ -94,12 +94,11 @@ implementations.
   under `rankN/dN`; cross-rank merging requires detail level `4` (the bare
   flag's default). Automatic merging across NETWORK1/L4 is rejected because
   those captures need a node namespace. See [Chip Swimlane Profiling](../../dfx/chip-swimlane-profiling.md).
-- **Multi-host (L4) remote L3 uses the shipped host_tcp data plane.** You
-  can register a remote worker, the remote side builds a genuine L3 subtree,
-  and remote buffers move through the host TCP session. The RoCE / HCCS / UB
-  peer-memory profiles are documented contracts, not working paths. See [Remote L3 Worker Design](../../remote-l3-worker-design.md)
-  and the [Capability Survey](../../capability-survey.md) before designing
-  against it.
+- **For multiple hosts, use [Direct MPI](../../direct-mpi.md).** An L4 Worker
+  takes a `deployment` with one entry per L3. For a single L3 that controls
+  chips across hosts, pass `device_ips` alongside `device_ids`. The
+  [two-host examples](../../../examples/workers/README.md#examples-that-span-two-machines)
+  cover Host buffers and A3 peer reads.
 
 ## Running
 

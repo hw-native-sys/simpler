@@ -316,6 +316,7 @@ def test_direct_mpi_prepares_successors_and_executes_in_order(
     ) as worker:
         handle = worker.register(callables["long_vector"])
         worker.init()
+        assert (tmp_path / "installed").exists(), "MPI successor gate did not install in the rank"
         for index in range(2):
             buffers = [worker.create_buffer(values.size) for _ in range(3)]
             for buffer, value in zip(buffers, (2.0, float(index), -1.0)):

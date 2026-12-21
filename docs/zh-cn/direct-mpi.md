@@ -1,0 +1,107 @@
+# Worker 的本地执行与 Direct MPI 部署
+
+[English](../direct-mpi.md)
+
+每个父 Worker 使用一种后端调度子节点。后端决定子进程如何启动、任务如何传递，以及父子进程如何共享数据。
+
+- **本地 Mailbox** 用共享内存连接同一台机器上由父进程 fork 出来的子进程。L4 及以上的父节点在初始化前调用 `add_worker()` 组装本地树。
+- **Direct MPI** 把子节点部署成 MPI 进程，支持单机和多机。只有一个 L3 调度器时，用 `device_ids` 和 `device_ips` 为每个 L2 指定设备和主机。需要多个 L3 调度器时，用 L4 的 `deployment` 一次声明所有子节点。和控制器同机的 L3 也写在部署中，同一个 L4 不能再调用 `add_worker()`。
+
+## 组装本地树
+
+`add_worker()` 接收尚未初始化的子 Worker，返回用于定向提交的编号。父节点调用 `init()` 后，子进程负责初始化自己的 L3 和下一级设备。
+
+```python
+from simpler import Worker
+
+with Worker(level=4) as parent:
+    child = Worker(level=3, platform="a2a3sim", runtime="tensormap_and_ringbuffer",
+                   device_ids=[0], l2_transport="mailbox")
+    worker_id = parent.add_worker(child)
+    parent.init()
+```
+
+## 在两台机器上各部署一个 L3
+
+`deployment` 描述整棵树。`controller_host` 指向应用进程所在的机器，`children` 的下标是 L4 看到的子节点编号。省略某个 L3 的 `host` 时，它跟控制器在同一台机器上。设备号只在各自的主机上有意义。
+
+```text
+L4 应用进程 @ 192.0.2.10
+|-- L3 worker 0 @ 192.0.2.10
+|   `-- L2 worker 0 @ 192.0.2.10 device 0
+`-- L3 worker 1 @ 192.0.2.20
+    `-- L2 worker 0 @ 192.0.2.20 device 0
+```
+
+将示例中的地址换成两台机器之间可达的 IPv4 地址。`RemoteCallable` 用模块名和函数名指定各个 L3 进程可以导入的 Python 编排函数。
+
+```python
+from simpler import Worker
+from simpler.worker import RemoteCallable
+
+deployment = {
+    "controller_host": "192.0.2.10",
+    "children": [
+        {"device_ids": [0]},
+        {"host": "192.0.2.20", "device_ids": [0]},
+    ],
+}
+with Worker(level=4, deployment=deployment, platform="a2a3sim") as worker:
+    handle = worker.register(RemoteCallable("my_app:dispatch"), workers=[0, 1])
+    worker.init()
+```
+
+在 `worker.run()` 执行的编排函数里，`orch.submit_next_level(handle, args, cfg, worker=1)` 会选中第二台机器上的 L3。它执行 `my_app:dispatch` 时，自己的 L2 编号仍为 0。MPI 启动器可以按主机重排进程，提交任务时始终使用父节点下的逻辑编号。
+
+## 启动、数据传递与关闭
+
+自动部署要求 Linux，两台机器都要安装[匹配的 MPICH、mpi4py 和原生扩展](../developer-guide.md#building-with-mpi)。使用 SSH 启动时，先确认控制器能免交互登录对端。两台机器的工作目录可以不同。将 `mpi_python_executable` 设为两端相同的绝对路径，各自的启动脚本切换到本机代码目录并调用本机解释器。
+
+应用主线程调用第一个 MPI Worker 的 `init()`。Supervisor 启动执行进程并等待就绪，应用进程作为 rank 0 继续运行。启动和清理报告需要各主机能连接控制器的监听地址。任务和控制请求通过 [MPI 协议](../direct-mpi/protocol.md) 传输。`close()` 停止接收新任务，等待在途任务结束，再关闭各进程。发生心跳超时时，复用资源前应查看各 rank 的清理报告。
+
+- 同机 Host 张量通过文件描述符共享映射。跨机传递连续视图时，调度器在依赖满足后发送输入，成功完成后回写输出。设备常驻数据可使用[设备缓冲区或通信域](../direct-mpi/buffers.md)。
+- 设备间访问对端窗口需要[通信域](../comm-domain.md)。用 `args.add_domain_context(domain, rank)` 传递域和域内编号，由目标 L2 解析本地设备上下文。
+- A2/A3 的 Direct MPI 支持 `tensormap_and_ringbuffer` 和 `host_build_graph`。A5 和 A5Sim 的 Direct MPI 仅支持 `tensormap_and_ringbuffer`，不提供 Fabric 窗口。默认后端及 CPU SubWorker 放置方式见 [Python API](../user/reference/python-api.md#l4-direct-mpi-deployment)。
+
+## 让指定的 L3 持有远端 Buffer
+
+L4 可以用 `remote_malloc(worker=...)` 让指定的 L3 在本机分配 Host 内存，跨多次 `run()` 复用。即使 L3 没有 L2 设备，也可以分配。L4 可以位于另一台机器上，通过 `remote_copy_to()` 写入、`remote_copy_from()` 读回。复制操作只接受原始分配句柄。
+
+如果两个 L3 位于同一台机器并共享 POSIX 共享内存命名空间，L4 还可以把一个 L3 持有的窗口导入另一个 L3。下面的例子假设 `l4` 已初始化，L3 的编号为 0 和 1，且已经在节点 1 上注册了读取单个浮点数的 `RemoteCallable`，句柄为 `reader`。
+
+```python
+import ctypes
+
+from simpler.task_interface import DataType, RemoteTensorRef, TaskArgs, TensorArgType
+
+buf = l4.remote_malloc(worker=0, nbytes=4096)
+try:
+    l4.remote_copy_to(buf, ctypes.c_float(42), 4, offset=2052)
+    window = l4.remote_export(buf, offset=2048, nbytes=2048, access="read")
+    peer = l4.remote_import(window, worker=1)
+    try:
+        assert (peer.worker_id, peer.owner_worker_id) == (1, 0)
+        args = TaskArgs()
+        view = RemoteTensorRef(peer, offset=4, shape=(1,), dtype=DataType.FLOAT32)
+        args.add_tensor(view, TensorArgType.INPUT)
+
+        def submit(orch, _args, cfg):
+            orch.submit_next_level(reader, args, cfg, worker=1)
+
+        l4.run(submit)
+        l4.run(submit)
+    finally:
+        l4.remote_release_import(peer)
+finally:
+    l4.remote_free(buf)
+```
+
+`view` 从窗口起点偏移 4 字节，对应原始分配的第 2052 字节（从 0 计数）。该只读视图只能作为输入提交给导入者 1。导入者按名称映射窗口，只有分配者 0 负责删除共享内存对象。普通 Host 任务参数仍通过文件描述符共享。更多示例见[远端 Buffer 使用指南](../direct-mpi/buffers.md#resident-remote-buffers)。
+
+每个句柄只在创建它的父 Worker 和原 MPI 会话中有效。父 Worker 会核对分配 ID、代次、所有者、使用者、窗口范围和访问权限。调用 `remote_free()` 后，原始句柄失效，已有导入仍可使用。`remote_release_import()` 只解除指定的导入。所有导入和在途任务都释放引用后，分配者才回收底层存储。
+
+## 示例
+
+- [双机向量加法](../../examples/workers/l4/vector_add_mixed_l3/README.md) 在两个 L3 上都使用 Host 张量。
+- [跨机 TLOAD](../../examples/workers/l4/global_tload_mixed_l3/README.md) 在两棵 L3 子树之间建立通信域。
+- [Supervisor 启动](../../examples/workers/l4/vector_add_mpi_direct_l3/README.md) 在两个 L3 上分别分配和读写远端 Buffer，检查计算结果及各进程的清理报告。

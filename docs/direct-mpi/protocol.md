@@ -1,26 +1,20 @@
-# Remote L3 Protocol
+# Direct MPI protocol
 
-This document defines the remote wire protocol used by
-`RemoteL3Endpoint`. The local fork/shm path keeps the existing mailbox layout
-behind `LocalMailboxEndpoint`.
-
-The bootstrap socket carries only setup and HCOMM bring-up frames. After HCOMM
-RPC is ready, steady-state TASK, CONTROL, CONTROL_REPLY, COMPLETION, and
-SHUTDOWN frames travel through the HCOMM RPC adapter. ChipTensor data moves through
-the HCOMM data adapter and is referenced from TASK frames by descriptors, not
-by host pointers.
+[Direct MPI](../direct-mpi.md) routes frames between each scheduler and
+its children. The parent uses `RemoteL3Endpoint` and `MpiDirectTransport`.
+MPI tags separate requests, replies, health and lifecycle events. Local
+mailboxes use `LocalMailboxEndpoint` and the [local frame layout](../worker-manager.md#34-frame-layout).
 
 ## Frames
 
-Remote transport must not reuse the raw fixed-size mailbox format. Define a
-versioned frame header:
+Each MPI message contains a versioned frame.
 
 ```text
 FrameHeader:
   magic = "SLR3"
   version = 10
   frame_type =
-    HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | PEER_CANCEL
+    HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | CANCEL_TASK | PEER_CANCEL
     TASK_IMPORT_FD | TASK_STAGE | TASK_STAGE_ACK | TASK_PROGRESS | TASK_PREPARE | TASK_LAUNCH | TASK_ACTIVATE | TASK_CANCEL
   session_id
   worker_id
@@ -38,12 +32,16 @@ Rules:
   its own command lane. Python maps a declared `subworker_id` to a dense
   `worker_id` slot for registration and submission. Control errors and
   cleanup reports identify the SubWorker by its declared ID.
-- For parent-to-runner command requests, `sequence` is monotonic per endpoint
-  on the ordered command lane. This includes `TASK`, state-changing `CONTROL`,
-  and `SHUTDOWN`.
-- `HEALTH` frames travel on an independent health lane, or use an equivalent
-  transport-level health signal. They carry their own health sequence and must
-  not be queued behind long-running TASK execution.
+- `TASK` and state-changing `CONTROL` requests use the ordered command
+  lane with a monotonic `sequence` per endpoint. `HELLO` and `SHUTDOWN`
+  use the lifecycle tag.
+- Each executor runs a heartbeat thread that sends empty `HEALTH` frames on
+  the MPI health tag with its own sequence counter. The parent checks the
+  time since the last heartbeat even when the route is idle. A nested L3
+  receives `CANCEL_TASK` (8) on the same health tag from its parent.
+- An L2 receives `PEER_CANCEL` (11) for an active task on the ordered
+  `COMMAND_REQUEST` tag. `TASK_CANCEL` (10) uses that tag to retire a staged
+  successor by token.
 - Reply frames such as `COMPLETION` and `CONTROL_REPLY` carry the sequence of
   the request they answer. They do not allocate a new command sequence.
 - `payload_bytes` is bounds-checked before allocation or decode.
@@ -121,12 +119,9 @@ at any other level and forwards its args to a child unchanged; the
 
 ## HELLO Payload
 
-`HELLO` is a post-prestart command-lane handshake. The session runner sends or
-accepts it only after it has read the bootstrap manifest from the daemon
-handoff, constructed `Worker(level=3)`, performed an explicit prestart that
-forks local chip/sub children, started the inner scheduler, installed bootstrap
-registries, initialized the buffer/import registry, and brought up the command
-and health lanes. `HELLO` does not carry the bootstrap manifest.
+An executor sends `HELLO` on the lifecycle tag after reading its
+startup manifest, installing its initial registries and preparing its
+child routes. The manifest travels separately.
 
 ```text
 session_id
@@ -185,18 +180,10 @@ The ordered `MPI_SUB_CONTROL` command carries the Python callable registration o
 unregistration before dispatch. CPU ranks may run on a different host from
 their direct parent. They own no devices and do not participate in Fabric domains.
 
-A remote L3 TASK frame resolves `callable_hash_digest` in the remote TASK
-dispatcher registry. The dispatcher is not a Worker: it resolves the digest to
-its private orchestration callable slot, materializes the remote arguments, and
-then invokes the embedded `inner_worker = Worker(level=3)`. The endpoint uses
-the sidecar descriptors captured at submit time to name, on the session runner,
-the local backings the wire `TaskArgs` views.
-
-The current `RemoteL3Endpoint` implementation builds this payload from
-`TaskSlotState`, carrying each argument's `Tensor` verbatim, and submits the
-encoded frame through `RemoteL3Transport`. The simulation session runner
-resolves the digest in its dispatcher registry, materializes the sidecar
-descriptors, and calls `inner_worker.run()`.
+For a nested L3, `RemoteL3Endpoint` builds the payload from `TaskSlotState`
+and sends it through `MpiDirectTransport`. The receiving dispatcher resolves
+the digest in its registry, materializes the tensor views from their sidecar
+descriptors and calls `inner_worker.run()`.
 
 `RemoteTaskArgsWire` contains the following fields.
 
@@ -252,19 +239,17 @@ to eight. Chip arguments must have at most five axes. Shapes and strides travel 
 `ndims`-many entries, so the slots past `ndims` that `validate_tensor` requires
 zero are never on the wire.
 
-Every argument's `remote_desc[i]` is present and names a remote buffer,
-imported peer buffer, UB mapping, or allowed small `HOST_INLINE` payload. That
-sidecar is the sole authority for the argument's backing, so `tensors[i]` must
-carry no materialized backing of its own: its `backend_kind` is
-`REMOTE_SIDECAR` and its body is empty. The Tensor still follows the ordinary
-local ABI: `BufferDescriptor.nbytes` is the whole wire backing and
-`byte_offset` is the view origin within that backing; a non-zero offset is
-valid when the common Tensor validator and the session's sidecar range check
-accept it. Bare host pointers are rejected for remote endpoints unless an
-explicit staging API has produced a remote handle and sidecar descriptor.
+Each tensor's `remote_desc[i]` identifies a Host transfer, a registered
+allocation or an imported window. A `REMOTE_SIDECAR` placeholder has an empty body. The
+executor uses the descriptor to find the live backing. The tensor carries
+the backing size and view geometry, including its byte offset. The view
+extent must fit both the backing and the descriptor range. A process-local
+pointer cannot identify storage in another rank.
 
 Direct MPI selects a Host transport on each L4-to-L3 and L3-to-L2 hop.
-On Linux, each Worker-created Host Buffer uses an anonymous memory file.
+On Linux, ordinary `Worker.create_buffer()` arguments use anonymous memory
+files. [Explicit remote allocations](#resident-buffer-controls) have a
+separate registry and support named peer imports.
 The scheduler retains the backing through completion and imports it only
 on children that need it. A forwarding L3 can pass its duplicate to L2.
 The ordered CONTROL lane synchronizes descriptor imports with TASK.
@@ -368,15 +353,20 @@ Rules:
   `ChipTensor` as it does on every path.
 - The incoming `TensorWire` carries no address and no local backing. The
   session runner derives the executable local address only from the validated
-  descriptor and its live buffer/import registry.
-- Parent-side dependency keys use a stable logical start-address key derived at
-  submit time:
-  `(address_kind, owner_worker_id, buffer_id, generation, offset)`.
-  `nbytes` bounds the descriptor and is kept for validation and future overlap
-  detection, but it is not part of the first implementation's TensorMap lookup.
-- `offset + nbytes` must fit inside the referenced handle.
-- `generation` must match the parent registry entry and the remote daemon's
-  live handle entry.
+  descriptor and its live registry.
+- A remote buffer dependency key uses the address kind, `owner_worker_id`,
+  `buffer_id` and `generation`. Its offset field is zero. The scheduler
+  compares view footprints in owner coordinates using the descriptor offset,
+  shape, strides and element size. Overlapping reads and writes can depend
+  on one another even when their starting offsets differ. Only `HOST_INLINE`
+  sidecars include the descriptor offset in the key.
+- An owner or imported descriptor must match a live generation on the
+  target worker. Its range must fit the handle. The sidecar stores the
+  absolute offset in the owner's allocation. The tensor stores the view
+  offset relative to its handle. For an import, the executor adds the
+  window origin to the tensor offset and checks equality with the sidecar.
+  A view at offset 4 in a window starting at byte 2048 therefore names
+  byte 2052 on both the owner and the importer.
 - For `HOST_INLINE`, `inline_payload_offset + inline_payload_len` must fit
   inside `inline_payload_bytes_len`. Ordinary staged views require
   `inline_payload_len == nbytes`. Remote handle fields (`owner_worker_id`, `buffer_id`,
@@ -400,11 +390,12 @@ Rules:
   before failure. Device transfer (`H2D`, `NONE` or `MAP`) is independent
   of Host sharing and subject to the target runtime's checks.
 - For non-`HOST_INLINE` descriptors, `inline_payload_len` must be zero.
-- A tensor owned by endpoint 3 cannot be submitted to endpoint 5 unless the
-  parent has first created an imported peer handle through `IMPORT_BUFFER`.
-  The descriptor sent to endpoint 5 still keeps `owner_worker_id=3` and the
-  original `(buffer_id, generation, offset, nbytes)` identity; endpoint 5
-  resolves it through its live importer-local registry entry.
+- A `REMOTE_DEVICE` descriptor names the targeted owner. A borrowed
+  communication-domain view must also match its registered buffer descriptor.
+- For a peer window, the target is the importer. The descriptor retains
+  the original owner, buffer ID and generation. The importer uses those
+  fields and the mapping token to find its live mapping. Direct MPI exports
+  `REMOTE_WINDOW` for this path.
 - `child_memory=1` keeps its local meaning: the data is managed by a
   next-level worker. For remote workers, ownership is resolved through the
   remote sidecar, not through a local pointer alone.
@@ -563,13 +554,14 @@ Required remote controls:
 - `COMMIT_REGISTER_CALLABLE`
 - `ABORT_REGISTER_CALLABLE`
 - `PREPARE_CALLABLE`
-- `ALLOC_REMOTE_BUFFER`
-- `FREE_REMOTE_BUFFER`
-- `COPY_TO_REMOTE`
-- `COPY_FROM_REMOTE`
-- `EXPORT_BUFFER`
-- `IMPORT_BUFFER`
-- `RELEASE_IMPORT`
+- [Resident buffer controls](#resident-buffer-controls) allocate Host storage
+  on a selected child and share windows between co-located ranks.
+- `ALLOC_L2_DEVICE_BUFFER` (34) allocates the requested byte count on L2.
+  Its reply contains the buffer ID and generation as two `uint64` values.
+- `FREE_REMOTE_BUFFER` (7), `COPY_TO_REMOTE` (8) and `COPY_FROM_REMOTE` (9)
+  implement release and transfers for both kinds of allocation. Each request
+  identifies the worker, buffer and generation. Copies also specify the
+  offset and length.
 
 Co-located Direct MPI chip controls use L3-owned shared memory for native
 domain requests and results. L2 borrows the mappings while serving a command.
@@ -615,6 +607,7 @@ The register-family controls are registry-scope-aware.
 target_registry:
   REMOTE_TASK_DISPATCHER
   INNER_L3_WORKER
+  REMOTE_CHIP_WORKER
 callable_kind:
   PYTHON_IMPORT
   CHIP_CALLABLE
@@ -624,16 +617,17 @@ payload_version: uint32
 payload bytes
 ```
 
-Valid target/kind combinations in protocol v1:
+Callable registration supports the following target and kind combinations.
 
 | Target registry | Callable kind | Status |
 | --------------- | ------------- | ------ |
 | `REMOTE_TASK_DISPATCHER` | `PYTHON_IMPORT` | Required baseline. |
-| `REMOTE_TASK_DISPATCHER` | `PYTHON_SERIALIZED` | Optional negotiated extension. |
+| `REMOTE_TASK_DISPATCHER` | `PYTHON_SERIALIZED` | Invalid. |
 | `REMOTE_TASK_DISPATCHER` | `CHIP_CALLABLE` | Invalid. |
 | `INNER_L3_WORKER` | `PYTHON_IMPORT` | Required for inner Python callables. |
 | `INNER_L3_WORKER` | `PYTHON_SERIALIZED` | Optional negotiated extension. |
 | `INNER_L3_WORKER` | `CHIP_CALLABLE` | Required for inner chip callables. |
+| `REMOTE_CHIP_WORKER` | `CHIP_CALLABLE` | Used by the L2 executor. |
 
 Unsupported target/kind combinations are rejected during prepare and must not
 create a prepared hashid entry.
@@ -641,8 +635,7 @@ create a prepared hashid entry.
 Rules:
 
 - `REMOTE_TASK_DISPATCHER` registers callables that can be selected by future
-  parent TASK frames. Only Python callable kinds are valid in this parent-facing
-  registry.
+  parent TASK frames. The dispatcher accepts `PYTHON_IMPORT` targets.
 - `INNER_L3_WORKER` registers callables on the session runner's
   `inner_worker = Worker(level=3)`. It is a remote-internal install target, not
   a parent-facing `CallableHandle` resolver scope. Python callables become
@@ -658,10 +651,10 @@ Rules:
   The payload parser trims surrounding ASCII whitespace, splits on exactly one
   colon, rejects empty parts, rejects relative module names, and rejects
   `<locals>`. Module and qualname components must be Python identifiers joined
-  by dots. `PYTHON_IMPORT` uses callable kind value `3`, extending the PR #891
+  by dots. `PYTHON_IMPORT` uses callable kind value `3`, alongside
   values `1 = CHIP_CALLABLE` and `2 = PYTHON_SERIALIZED`.
 
-  The canonical descriptor uses the PR #891 descriptor primitive encoding:
+  The canonical descriptor uses the standard primitive encoding.
   `uint32` fields are unsigned little-endian, and strings are encoded as
   `uint32 byte_len` followed by UTF-8 bytes. It stores:
 
@@ -673,13 +666,12 @@ Rules:
     string qualname
   ```
 
-  PR866 adds `PYTHON_IMPORT` as a stable callable kind in the PR #891 identity
-  model. The parent and endpoint rebuild the same descriptor, compute
+  The parent and endpoint rebuild the same descriptor, compute
   `sha256(descriptor)`, and compare it with `callable_hash_digest` before
   staging the import.
 - `PYTHON_SERIALIZED` payloads follow
   [../python-callable-serialization.md](../python-callable-serialization.md).
-  They are rejected in remote protocol v1 unless parent and session explicitly
+  The inner L3 registry rejects them unless the parent and session explicitly
   negotiate serializer version, payload limits, Python ABI/runtime
   compatibility, and dependency/runtime compatibility. Support is optional;
   `PYTHON_IMPORT` remains the required baseline. Rejection happens before any
@@ -689,9 +681,9 @@ Rules:
 - The endpoint recomputes the canonical descriptor hashid from the staged
   descriptor/payload and rejects the control if it does not match
   `callable_hash_digest`.
-- `CHIP_CALLABLE` is valid only for `INNER_L3_WORKER`. The remote frame never
+- `CHIP_CALLABLE` targets `INNER_L3_WORKER` or `REMOTE_CHIP_WORKER`. The frame never
   embeds a local POSIX shm name from the parent process. The endpoint validates
-  the payload against the PR #891 `CHIP_CALLABLE` canonical descriptor before
+  the payload against the `CHIP_CALLABLE` canonical descriptor before
   installing the hashid.
 - `COMMIT_REGISTER_CALLABLE` and `ABORT_REGISTER_CALLABLE` carry
   `target_registry`, `callable_kind`, and `callable_hash_digest`.
@@ -699,7 +691,7 @@ Rules:
   and `callable_hash_digest` so cleanup is scoped to the intended registry.
 
 `CHIP_CALLABLE` remote payload version 1 uses either inline bytes for the
-simulation/small-payload path or a session-local staged blob reference for
+small-payload path or a session-local staged blob reference for
 large hardware payloads:
 
 ```text
@@ -717,7 +709,7 @@ RemoteChipCallablePayloadWire v1:
 
 Rules:
 
-- `descriptor_bytes` must decode as the PR #891 `CHIP_CALLABLE` canonical
+- `descriptor_bytes` must decode as the `CHIP_CALLABLE` canonical
   descriptor and hash to `callable_hash_digest`.
 - The descriptor's `callable_blob_sha256` must equal `blob_sha256`.
 - For `INLINE_BLOB`, `inline_blob` is present, `staged_blob_token` is empty,
@@ -733,7 +725,7 @@ Rules:
 - Staged bytes are owned by the prepare transaction. They are released after
   commit succeeds or after abort/cleanup confirms the hashid was not published.
 
-The current simulation implementation supports `INLINE_BLOB`. `STAGED_BLOB`
+Direct MPI supports `INLINE_BLOB`. `STAGED_BLOB`
 is rejected unless a staged-blob adapter has been negotiated for the session.
 
 Bootstrap manifest entries use the same validation model as
@@ -798,7 +790,38 @@ been removed from eligibility and marked failed. If register rollback cleanup
 cannot be confirmed, that worker/hashid pair enters a cleanup-uncertain state
 and is unusable for the current session.
 
-### Remote Buffer Export and Import Controls
+### Resident buffer controls
+
+A parent uses the ordered command lane for [resident remote buffers](buffers.md#resident-remote-buffers).
+The allocation identity consists of the owner worker ID (`int32`), buffer ID
+and generation (both `uint64`). The parent binds the original handle to its
+Worker instance and MPI session. It checks this binding before issuing
+a control or publishing a task.
+
+| Control | Request | Successful result |
+| ------- | ------- | ----------------- |
+| `ALLOC_REMOTE_BUFFER` (6) | Positive byte count (`uint64`) | Allocation identity, address space, size, address, token and UB address. The executor owns the Host allocation. |
+| `FREE_REMOTE_BUFFER` (7) | Allocation identity | Empty |
+| `COPY_TO_REMOTE` (8) | Allocation identity, offset and length (both `uint64`), then the bytes | Empty |
+| `COPY_FROM_REMOTE` (9) | Allocation identity, offset and length | Requested bytes |
+| `EXPORT_BUFFER` (10) | Allocation identity, offset, length, access flags and profile | Export descriptor with the owner identity, range, export ID, access and transport metadata |
+| `IMPORT_BUFFER` (11) | Importer worker ID, requested access flags and export descriptor | Importer and owner identities, import ID, mapped range, access and transport metadata |
+| `RELEASE_IMPORT` (12) | Importer worker ID, allocation identity and import ID | Empty |
+
+The three window requests and the export and import descriptors end with a
+zero `uint32` reserved field. The access mask uses bit 0 for read and bit 1
+for write. Both export and import require a nonempty subset of the original
+grant. The `direct_mpi` profile carries the owner's POSIX shared memory name
+in the export descriptor. The importer must share the owner's namespace.
+It attaches the mapping without taking responsibility for unlinking it.
+
+The parent can retire an owner handle while existing imports are live.
+It defers `RELEASE_IMPORT` until the last task using that mapping retires.
+It defers `FREE_REMOTE_BUFFER` until all imports and all accepted uses of
+the allocation have retired. A peer mapping has its own import ID and
+lifetime, while dependency tracking uses the original allocation identity.
+
+### Device buffer leases and export retirement
 
 Direct MPI can share an L2 device allocation with a trusted consumer:
 
@@ -831,165 +854,6 @@ lease. Lost ACK replies retry ACK alone. Repeated ACK can confirm history is abs
 not that a stranger token was retired. API return ends replay eligibility and keeps
 acknowledged history bounded; unknown results retain their records.
 
-Remote buffer export/import uses owner-stable identity plus importer-local
-mapping ids. Public Python handles remain opaque; raw transport keys, HCOMM
-descriptors, and UB addresses are protocol/session data, not user-visible
-integers.
-
-`EXPORT_BUFFER` is sent to the endpoint that owns the allocation:
-
-```text
-ExportBufferRequestWire v1:
-  owner_worker_id: int32
-  buffer_id: uint64
-  generation: uint64
-  offset: uint64
-  nbytes: uint64
-  access_flags: uint32  # bit 0 = read, bit 1 = write
-  transport_profile: string(max=128)
-  reserved: uint32 = 0
-```
-
-Rules:
-
-- `owner_worker_id` must match the endpoint that receives the control.
-- `buffer_id` and `generation` must name a live owner allocation.
-- `offset + nbytes` must fit inside that allocation and `nbytes` must be
-  non-zero.
-- `access_flags` must request at least one supported access bit and no unknown
-  bits.
-- `transport_profile` must match a profile advertised by the owner worker
-  for this session.
-- The control may create or reuse a transport registration for the same
-  `(buffer_id, generation, offset, nbytes, access_flags, transport_profile)`.
-  There is no separate public release-export command in v1; the owner worker
-  releases export registrations when the owner allocation is physically freed
-  after all imports and slot refs have drained.
-
-On success, `EXPORT_BUFFER` returns:
-
-```text
-ExportBufferResultWire v1:
-  owner_worker_id: int32
-  buffer_id: uint64
-  generation: uint64
-  address_space: uint32  # REMOTE_WINDOW or UB_LDST
-  offset: uint64
-  nbytes: uint64
-  export_id: uint64
-  remote_addr: uint64
-  rkey_or_token: uint64
-  ub_ldst_va: uint64
-  access_flags: uint32
-  transport_profile: string(max=128)
-  transport_descriptor: bytes(max=4096)
-  reserved: uint32 = 0
-```
-
-`export_id` is an opaque session-local capability issued by the owner worker.
-For the simulation profile it may be the only meaningful token. For RoCE/HCCS
-it identifies the HCOMM/RDMA memory registration described by
-`rkey_or_token` and `transport_descriptor`. For UB it may also carry a
-validated `ub_ldst_va`. `REMOTE_DEVICE` is not a valid export result address
-space because peer workers consume the export through a window or UB mapping,
-not by dereferencing the owner's local device pointer.
-
-`IMPORT_BUFFER` is sent to the worker that will consume the peer buffer. Its
-payload carries the owner-produced export descriptor plus the importer target:
-
-```text
-ImportBufferRequestWire v1:
-  importer_worker_id: int32
-  requested_access_flags: uint32
-  export_desc: ExportBufferResultWire v1
-  reserved: uint32 = 0
-```
-
-Rules:
-
-- `importer_worker_id` must match the worker that receives the control.
-- `requested_access_flags` must be a non-empty subset of
-  `export_desc.access_flags`.
-- The importer must advertise the same `transport_profile` and support
-  `export_desc.address_space`.
-- The importer validates `owner_worker_id`, `buffer_id`, `generation`,
-  `offset`, `nbytes`, `export_id`, transport metadata, and access flags before
-  publishing a mapping in its local import registry.
-- A live import makes the buffer range data-eligible on the importer worker.
-  Without a live import, non-owner workers remain ineligible for descriptors
-  that name the owner's allocation.
-- The dependency key for an imported handle remains the owner identity
-  `(address_kind, owner_worker_id, buffer_id, generation, offset)`. The
-  importer worker id and `import_id` are mapping details, not producer/consumer
-  identity. This keeps tasks on different endpoints ordered when they touch the
-  same physical remote buffer at the same logical start offset.
-
-On success, `IMPORT_BUFFER` returns:
-
-```text
-ImportBufferResultWire v1:
-  importer_worker_id: int32
-  owner_worker_id: int32
-  buffer_id: uint64
-  generation: uint64
-  import_id: uint64
-  address_space: uint32  # REMOTE_WINDOW or UB_LDST
-  offset: uint64
-  nbytes: uint64
-  remote_addr: uint64
-  rkey_or_token: uint64
-  ub_ldst_va: uint64
-  access_flags: uint32
-  transport_profile: string(max=128)
-  import_descriptor: bytes(max=4096)
-  reserved: uint32 = 0
-```
-
-`import_id` is opaque and unique within
-`(session_id, importer_worker_id)`. The parent stores it inside the imported
-`RemoteBufferHandle`; user code does not inspect it. TASK descriptors built
-from the imported handle carry the original owner identity and the importer
-mapping metadata from `ImportBufferResultWire`. The session runner rejects a
-TASK descriptor if the corresponding importer-local mapping is no longer live.
-
-`RELEASE_IMPORT` is sent to the importer worker:
-
-```text
-ReleaseImportRequestWire v1:
-  importer_worker_id: int32
-  owner_worker_id: int32
-  buffer_id: uint64
-  generation: uint64
-  import_id: uint64
-  reserved: uint32 = 0
-```
-
-Rules:
-
-- `importer_worker_id` must match the endpoint that receives the control.
-- The request releases only the importer-local mapping. It never frees the
-  owner allocation and never invalidates imports on other endpoints.
-- The parent sends `RELEASE_IMPORT` only after all slot refs captured from the
-  imported handle have drained. If user code requests release earlier, the
-  parent marks the imported handle released and defers the control.
-- The endpoint may treat release of an already-released matching import as
-  idempotent success. A mismatched owner, buffer, generation, or import id is a
-  control failure.
-- The reply has empty `result_bytes`.
-
-Multi-endpoint import setup is owner-first and rollback-aware:
-
-1. The parent sends `EXPORT_BUFFER` to the owner worker.
-2. The parent sends `IMPORT_BUFFER` to each selected importer worker.
-3. If any import fails, the parent sends `RELEASE_IMPORT` to importers that
-   succeeded. If cleanup cannot be confirmed, those importer mappings enter an
-   import-cleanup-uncertain state and the affected endpoint/buffer pair is
-   unusable for new TASK dispatch in the current session.
-4. `FREE_REMOTE_BUFFER` on the owner marks the owner handle released but
-   defers physical free while exports, imports, or slot refs are live.
-5. All three controls are state-changing command-lane controls and serialize
-   with TASK on their target endpoint.
-
 ## CONTROL_REPLY Payload
 
 ```text
@@ -1017,13 +881,12 @@ Rules:
 - `error_message` is bounded UTF-8. It should include remote host,
   `worker_id`, `control_name`, and `sequence`.
 - `result_bytes` uses the same canonical encoding rules as other remote
-  payloads. For example, `ALLOC_REMOTE_BUFFER` returns a buffer id,
-  generation, address space, size, and transport-specific export metadata.
+  payloads. The command determines the result layout.
 - If health expires or the process exits, the parent fabricates a failed
   `CONTROL_REPLY` for every in-flight control sequence.
 
 Control waits follow the task timeout policy by default. Direct MPI has
-command-specific recovery for [buffer leases and export retirement](#remote-buffer-export-and-import-controls)
+command-specific recovery for [buffer leases and export retirement](#device-buffer-leases-and-export-retirement)
 and [delegated Region control](../l3-l2-orch-comm.md#3-control-path).
 For `DELEGATED_REGION`, an allocation timeout fails the transport. A release
 timeout retires the reply sequence so a late reply is discarded. While the
@@ -1041,12 +904,11 @@ visible only after the corresponding request side effects.
 
 The baseline endpoint admits at most one TASK in flight. State-changing CONTROL
 frames serialize with that TASK and are not applied concurrently with
-`inner_worker.run()`. This keeps callable registry visibility, buffer release,
-import release, and domain lifetime consistent with the local one-mailbox
-model.
+`inner_worker.run()`. This serializes callable registration, buffer release
+and domain lifetime changes with task execution.
 
 A Direct MPI controller can send a header-only `PEER_CANCEL` with the in-flight
-L2 task's sequence on the command request tag. Before submission or ordered
+L2 task's sequence on the `COMMAND_REQUEST` tag. Before submission or ordered
 activation, the executor checks queued cancellations and buffers successor
 frames in FIFO order. It forwards cancellation to its native run. When the
 lane confirms cancellation before launch and the run retires safely, the
@@ -1056,30 +918,19 @@ the task. Completion or a cancellation request alone carries no Fabric
 reclamation proof. A global domain owner releases its window only after
 every participant confirms unmap.
 
-`HEALTH` frames are not state-changing command-lane requests. The parent uses a
-separate health lane, RDMA completion health signal, or transport-native
-keepalive so a long-running TASK does not block liveness observation. Health
-success does not imply task completion; task completion is only a matching
-`COMPLETION` frame.
+The parent monitors `HEALTH` frames independently of the ordered command
+lane, including while a task runs. Only a matching `COMPLETION` frame
+confirms task completion.
 
-Health expiry is an endpoint failure for the current session:
+The progress engine treats health expiry as a transport failure. It
+wakes blocked waiters and starts coordinated failure handling. A later
+heartbeat cannot revive the session.
 
-- If a TASK or CONTROL is in flight, the parent fabricates the matching failed
-  `COMPLETION` or `CONTROL_REPLY` with bounded endpoint-failure text.
-- If no command is in flight, the endpoint is removed from the schedulable set
-  before new work can be assigned to it.
-- Later health frames from the same endpoint do not automatically make it
-  schedulable again. Recovery requires creating a new remote session or an
-  explicit future reconnect protocol.
-- Pending slots whose final eligible set becomes empty after health expiry are
-  failed rather than dispatched to an ineligible endpoint.
+The following visibility rules apply to Direct MPI.
 
-All transports must provide the following visibility rules:
-
-- Task payload writes are visible before the task doorbell.
-- Remote output writes are complete before the completion frame is visible.
-- Parent completion reads happen before dependent task dispatch.
-- Control request payload writes are visible before the control doorbell.
+- The executor receives the full task payload before dispatch.
+- The executor completes output writes before publishing completion.
+- The parent consumes a completion before dispatching dependent tasks.
 - Control side effects are visible before the matching `CONTROL_REPLY`.
 - Register-family controls and `UNREGISTER_CALLABLE` serialize with TASK
   dispatch on the same endpoint. A successful commit reply happens-before later
@@ -1088,10 +939,6 @@ All transports must provide the following visibility rules:
   endpoint.
 - Health messages may be observed while a TASK is running, but they must not
   expose or mutate task, callable, buffer, or domain state.
-
-RoCE and HCCS can satisfy this with SEND/RECV ordering plus explicit flush or
-completion requirements. UB LD/ST paths require explicit memory fences around
-doorbell and completion state transitions.
 
 ## Bounds and Fuzz Tests
 

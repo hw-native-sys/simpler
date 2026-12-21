@@ -106,7 +106,7 @@ def test_mpi_same_domain_peer_network1(
     require_mpi(native=True, default_mpich=True)
     fabric.require_a3_fabric(st_device_ids[0])
     host, rank_python = network1_mpi
-    peer = st_network1_peer.endpoint.rsplit(":", 1)[0]
+    peer = st_network1_peer.host
     assert host != peer
     # Each Network1 launcher enters its own checkout before rank startup.
     _observe_ranks(monkeypatch, Path(__file__).parent.relative_to(Path.cwd()))

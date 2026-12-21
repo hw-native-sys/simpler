@@ -127,10 +127,9 @@ _device_pool: DevicePool | None = None
 
 
 class Network1Peer(typing.NamedTuple):
-    endpoint: str
+    host: str
     remote_device_ids: tuple[int, ...]
     session_timeout_s: float
-    session_listen_host: str
 
 
 @pytest.fixture
@@ -2100,10 +2099,10 @@ def network1_mpi():
 
 @pytest.fixture(scope="session")
 def st_network1_peer():
-    """Network1 endpoint and remote device pool from the network1 runner environment."""
-    endpoint = os.environ.get("NETWORK1_REMOTE_ENDPOINT", "")
-    if not endpoint:
-        pytest.skip("NETWORK1_REMOTE_ENDPOINT is required for network1 tests")
+    """Network1 host and remote device pool from the network1 runner environment."""
+    host = os.environ.get("NETWORK1_REMOTE_HOST", "")
+    if not host:
+        pytest.skip("NETWORK1_REMOTE_HOST is required for network1 tests")
     remote_devices = os.environ.get("NETWORK1_REMOTE_DEVICES", "")
     if not remote_devices:
         pytest.skip("NETWORK1_REMOTE_DEVICES is required for network1 tests")
@@ -2111,12 +2110,10 @@ def st_network1_peer():
         session_timeout_s = float(os.environ.get("NETWORK1_L3_SESSION_TIMEOUT_S", "120"))
     except ValueError as e:
         pytest.fail(f"NETWORK1_L3_SESSION_TIMEOUT_S must be a float: {e}")
-    # The remote peer connects back to the parent session runner.
     return Network1Peer(
-        endpoint=endpoint,
+        host=host,
         remote_device_ids=tuple(_parse_device_range(remote_devices)),
         session_timeout_s=session_timeout_s,
-        session_listen_host=os.environ.get("NETWORK1_L3_SESSION_LISTEN_HOST", "0.0.0.0"),  # noqa: S104
     )
 
 
@@ -2142,7 +2139,7 @@ def st_network1_logs(request, monkeypatch):
         pytest.fail("st_network1_logs requires SceneTestLevel.NETWORK1")
     run_dir = os.environ.get("RUN_DIR", "")
     if not run_dir:
-        if not os.environ.get("NETWORK1_REMOTE_ENDPOINT") or not os.environ.get("NETWORK1_REMOTE_DEVICES"):
+        if not os.environ.get("NETWORK1_REMOTE_HOST") or not os.environ.get("NETWORK1_REMOTE_DEVICES"):
             pytest.skip("network1 runner environment is required for network1 tests")
         pytest.fail("RUN_DIR is required for network1 tests")
     machine = os.environ.get("NETWORK1_MACHINE", "parent")

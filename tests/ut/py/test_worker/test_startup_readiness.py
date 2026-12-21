@@ -44,7 +44,7 @@ from typing import Protocol
 import pytest
 import simpler.worker as worker_mod
 from simpler.task_interface import CallConfig, TaskArgs
-from simpler.worker import RemoteCallable, RemoteWorkerSpec, RunHandle, Worker
+from simpler.worker import RemoteCallable, RunHandle, Worker
 
 from ._harness import (
     CHIP_INIT_FAILURE,
@@ -2084,44 +2084,16 @@ class TestEligibleTargetPrecheck:
         finally:
             w.close()
 
-    def test_remote_callable_naming_its_own_remote_passes_init_gate(self):
-        # REMOTE_TASK_DISPATCHER positive: the callable names a worker id that
-        # add_remote_worker returned, so the gate init() runs over the startup
-        # snapshot accepts it. Driven directly rather than through init(), which
-        # would additionally attach a live remote L3 session.
-        w = Worker(level=4, num_sub_workers=0)
-        worker_id = w.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
-        handle = w.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id])
-        try:
-            assert w._resolve_handle(handle).target_namespace == "REMOTE_TASK_DISPATCHER"
-            w._validate_eligible_targets()
-        finally:
-            w.close()
+    def test_remote_callable_requires_declared_mpi_target(self):
+        with Worker(level=4, platform="a2a3sim", deployment={"children": [{"num_sub_workers": 1}]}) as worker:
+            (worker_id,) = worker._mpi_direct_worker_ids
+            with pytest.raises(ValueError, match="workers must name Direct MPI worker ids"):
+                worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id + 1])
+            handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id])
+            assert worker._resolve_handle(handle).target_namespace == "REMOTE_TASK_DISPATCHER"
+            worker._validate_eligible_targets()
 
-    def test_remote_callable_naming_unknown_worker_is_rejected(self):
-        # REMOTE_TASK_DISPATCHER negative: naming an id that add_remote_worker
-        # never returned is refused at register, i.e. before the registration
-        # can reach the startup snapshot that _validate_eligible_targets scans.
-        w = Worker(level=4, num_sub_workers=0)
-        worker_id = w.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
-        try:
-            with pytest.raises(ValueError, match="workers must name remote worker ids"):
-                w.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id + 1])
-        finally:
-            w.close()
-
-    def test_remote_need_is_the_unmet_named_workers(self):
-        # The init-time rule behind both cases above: a REMOTE_TASK_DISPATCHER
-        # registration is eligible exactly when every id it names is a live
-        # remote worker. Driven directly because register() refuses to build the
-        # ineligible registration in the first place.
-        w = Worker(level=4, num_sub_workers=0)
-        worker_id = w.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
-        try:
-            assert w._eligible_target_need("REMOTE_TASK_DISPATCHER", (worker_id,)) is None
-            assert "add_remote_worker" in w._eligible_target_need("REMOTE_TASK_DISPATCHER", (worker_id + 1,))
-        finally:
-            w.close()
+            assert "Direct MPI" in worker._eligible_target_need("REMOTE_TASK_DISPATCHER", (worker_id + 1,))
 
 
 class TestTerminalStateContract:

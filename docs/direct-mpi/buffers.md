@@ -1,0 +1,151 @@
+# Direct MPI buffers
+
+Use ordinary Host buffers for arguments owned by the submitting Worker.
+Use a remote buffer to keep Host data on a selected child across runs.
+For device data, choose a chip allocation or a [communication domain](../comm-domain.md)
+when several ranks need access to device windows.
+
+## Host task arguments
+
+Create a buffer on the submitting Worker and pass a tensor view in `TaskArgs`.
+For example, this prepares four floats for a registered L3 orchestration.
+
+```python
+import struct
+
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
+
+source = worker.create_buffer(16)
+with source.host_view() as view:
+    struct.pack_into("<4f", view, 0, 1, 2, 3, 4)
+
+args = TaskArgs()
+args.add_tensor(source.tensor((4,), DataType.FLOAT32), TensorArgType.INPUT)
+```
+
+Keep the buffer alive through the last run that uses it. After that run
+finishes, call `worker.release_buffer(source)`. For results, provide a
+writable buffer and use `OUTPUT_EXISTING` or `INOUT`.
+
+Direct MPI chooses the transport separately on each hop.
+
+- **Same Linux host.** The parent passes a file descriptor for the anonymous
+  backing over a Unix socket with `SCM_RIGHTS`. The receiving rank maps it
+  once and reuses the mapping for subsequent views. A task carries the view
+  offset, shape and strides. Writes can be visible even if a task fails.
+- **Across hosts.** Use contiguous views. The sender copies readable inputs
+  after dependencies retire. The receiver returns writable views on success.
+  Transfers beyond the inline budget use ordered chunks. See the
+  [task protocol](protocol.md#task-payload) for limits and staging.
+
+For a small read-only value, `RemoteTensorRef.host_inline(payload, shape=...,
+dtype=...)` embeds bytes directly in a remote task. Its tag must be `INPUT`
+and its byte count must match the tensor shape and element type.
+
+## Resident remote buffers
+
+After `init()`, a parent can allocate Host storage on a selected Direct MPI
+child, even when that L3 has no devices. The parent can live on another
+host. Use the same parent and MPI session for all operations on a handle.
+This example uses an initialized `l4` and child 0.
+
+```python
+import ctypes
+
+buf = l4.remote_malloc(worker=0, nbytes=8)
+try:
+    value = ctypes.c_uint64(42)
+    result = ctypes.c_uint64()
+    l4.remote_copy_to(buf, value, 8)
+    l4.remote_copy_from(buf, result, 8)
+    assert result.value == 42
+finally:
+    l4.remote_free(buf)
+```
+
+Copies accept only the owner handle. The range `[offset, offset + nbytes)`
+must fit the allocation. The default offset is zero. The
+[supervisor example](../../examples/workers/l4/vector_add_mpi_direct_l3/README.md)
+also passes `RemoteTensorRef` views of resident buffers to two L3 ranks.
+
+### Share a window between two L3 ranks on one host
+
+For an explicit peer import, the two ranks must share a POSIX shared
+memory namespace. The owner exports a named mapping and only the owner
+unlinks it. Ordinary Host task arguments keep using the FD path above.
+
+The following example assumes that `reader` is a registered `RemoteCallable`
+on worker 1 that consumes one float. Worker 0 owns the allocation.
+
+```python
+import ctypes
+
+from simpler.task_interface import DataType, RemoteTensorRef, TaskArgs, TensorArgType
+
+buf = l4.remote_malloc(worker=0, nbytes=4096)
+try:
+    l4.remote_copy_to(buf, ctypes.c_float(42), 4, offset=2052)
+    window = l4.remote_export(buf, offset=2048, nbytes=2048, access="read")
+    peer = l4.remote_import(window, worker=1)
+    try:
+        assert (peer.worker_id, peer.owner_worker_id) == (1, 0)
+        args = TaskArgs()
+        view = RemoteTensorRef(peer, offset=4, shape=(1,), dtype=DataType.FLOAT32)
+        args.add_tensor(view, TensorArgType.INPUT)
+
+        def submit(orch, _args, cfg):
+            orch.submit_next_level(reader, args, cfg, worker=1)
+
+        l4.run(submit)
+        l4.run(submit)
+    finally:
+        l4.remote_release_import(peer)
+finally:
+    l4.remote_free(buf)
+```
+
+The view starts four bytes into the imported window, at byte 2052 of
+the owner allocation. `remote_export()` returns a `RemoteBufferExport`
+describing the window. Export and import can narrow access. `INPUT` needs
+read access, `OUTPUT` and `OUTPUT_EXISTING` need write access, and `INOUT`
+and `NO_DEP` need both. For grouped submissions the parent checks every
+handle against its target before publishing the group.
+
+### Release policy
+
+Both allocation and import return a `RemoteBufferHandle`. Use the original
+object with the parent and MPI session that created it. The parent checks
+the allocation ID and generation, owner, consumer, range and permissions
+before use.
+
+| Handle source | Task target | Release |
+| ------------- | ----------- | ------- |
+| `remote_malloc()` | The allocating worker (`worker_id == owner_worker_id`) | `remote_free()` |
+| `remote_import()` | The importing worker (`worker_id`), with the original `owner_worker_id` | `remote_release_import()` |
+
+`remote_free()` retires the owner handle and prevents new imports.
+Existing imports remain usable. `remote_release_import()` retires only
+the selected mapping. An accepted run holds its references through
+retirement. The owner reclaims the allocation after the last mapping
+and the last in-flight use have retired.
+
+## Device allocations and communication domains
+
+On a Worker with dynamic device memory, select the target chip with
+`memory = worker.device_memory(worker_id=chip)`. Allocate with
+`memory.malloc(nbytes)`, transfer data with `worker.copy_to` and
+`worker.copy_from`, then call `memory.free(buffer)` after all uses retire.
+The same API works when the L2 runs on a Direct MPI rank.
+
+A communication domain owns its members' buffers. Use a named buffer on
+the selected member to build a tensor view. Use `copy_to_domain` and
+`copy_from_domain` for domain transfers, then release the domain when all
+members have finished. See the [peer TLOAD example](../../examples/workers/l4/global_tload_mixed_l3/README.md).
+
+## Dependency keys
+
+Owner and imported views of one remote allocation share the owner's worker
+ID, buffer ID and generation. Their offsets and strides describe which bytes each task touches.
+For example, a write to bytes `[0, 16)` and a read of `[8, 24)` share a
+dependency even though the views start at different offsets. See
+[RemoteTensorDesc](protocol.md#remotetensordesc) for the wire representation.

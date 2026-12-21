@@ -173,11 +173,13 @@ run cleanup additionally retains its ordered-cleanup barrier until published.
 
 Remote L3 submit adds two hidden pieces of metadata: final eligible worker-id
 sets and optional `RemoteTaskArgsSidecar` entries aligned by tensor index.
-Python `RemoteCallable` handles supply callable eligibility, and
-`TaskArgs.add_tensor(RemoteTensorRef(...), tag)` supplies tensor sidecars. The
-Orchestrator validates exact placement, worker existence, local-vs-remote
-compatibility, remote handle access rights for the tensor tag, bare host
-pointers, and remote null OUTPUT tensors before committing the slot.
+A Python `RemoteCallable` handle supplies callable eligibility. Direct MPI
+binds ordinary Host tensors and registered device references to the target.
+A `RemoteTensorRef` selects the owning child or, for an imported window,
+its importer. Explicit `RemoteTensorRef.host_inline(...)` values require an
+`INPUT` tag. The Orchestrator checks placement, [handle ownership and
+access](direct-mpi/buffers.md#resident-remote-buffers) for every member
+before committing the slot.
 For NEXT_LEVEL tasks, `worker`/`workers` are required stable worker IDs.
 For SUB tasks, `register(fn, workers=[...])` and `submit_sub(..., worker=id)`
 use the parent's SubWorker IDs. Explicit IDs must be unique among that
@@ -289,9 +291,12 @@ small POD copied by value. `callable` is a `uint64_t` opaque handle (see
 **Step 3 — explicit deps and tag walk**: The only place dependency handles and
 tags are consumed. Neither is carried across the dispatch boundary (see
 [task-flow.md](task-flow.md) §3).
-Every TensorMap key starts with the current `RunId`. Local tensor identity is
-then `(LOCAL_HOST, ptr)` or `(LOCAL_CHILD, worker, ptr)`. Remote tensors with
-sidecars use `(address_kind, owner_worker_id, buffer_id, generation, offset)`.
+Every TensorMap key starts with the current `RunId`. Local tensors use a
+canonical backing identity and, for device memory, the owning child.
+Remote buffers use `(address_kind, owner_worker_id, buffer_id, generation)`.
+The scheduler checks overlapping views in owner coordinates, including
+views submitted through an import on another worker. See the
+[descriptor rules](direct-mpi/protocol.md#remotetensordesc).
 
 | Tag | `tensormap.lookup` | `tensormap.insert` |
 | --- | ------------------ | ------------------ |
@@ -303,9 +308,7 @@ sidecars use `(address_kind, owner_worker_id, buffer_id, generation, offset)`.
 
 `OUTPUT_EXISTING` differs from `OUTPUT` in runtime semantics (user-provided
 buffer vs. runtime-allocated) but dependency tracking is identical: both
-register this task as the new producer of the tensor's dependency key. For
-local tensors this key contains `tensor.data`; for remote sidecars it contains
-remote buffer identity and logical offset.
+register this task as the new producer of the tensor's dependency key.
 
 `TaskArgs.add_dep(*handles)` and `TaskArgs.add_dep_wait(*handles)` accept one or
 more handles and may be called before or after `add_tensor` / `add_scalar`.

@@ -6,12 +6,11 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Python codec for the Remote L3 wire protocol used by session runners."""
+"""Frame and payload codec for Direct MPI executors."""
 
 from __future__ import annotations
 
 import enum
-import socket
 import struct
 from dataclasses import dataclass
 
@@ -61,19 +60,14 @@ _HOST_INLINE_TAG_MASK = 0x7
 MAX_BUFFER_DESCRIPTOR_BODY_BYTES = 32
 MAX_TRANSPORT_PROFILE_BYTES = 128
 MAX_TRANSPORT_DESCRIPTOR_BYTES = 4096
-HOST_TCP_TRANSPORT_PROFILE = "host_tcp"
+DIRECT_MPI_TRANSPORT_PROFILE = "direct_mpi"
 MAX_CHIP_CALLABLE_DESCRIPTOR_BYTES = 4096
 MAX_STAGED_BLOB_TOKEN_BYTES = 1024
 REMOTE_BUFFER_ACCESS_READ = 1 << 0
 REMOTE_BUFFER_ACCESS_WRITE = 1 << 1
 REMOTE_BUFFER_ACCESS_READ_WRITE = REMOTE_BUFFER_ACCESS_READ | REMOTE_BUFFER_ACCESS_WRITE
 CALLABLE_HASH_DIGEST_BYTES = 32
-# FrameHeader.flags bit: the caller addresses every member of the target's
-# worker group, not just the worker named in the header. Only group-capable
-# transports (the MPI mailbox) act on it; point-to-point transports ignore it.
-FRAME_FLAG_GROUP_TARGET = 0x1
-# Every defined flag bit; a frame carrying any other bit is rejected.
-FRAME_FLAGS_KNOWN = FRAME_FLAG_GROUP_TARGET
+FRAME_FLAGS_KNOWN = 0
 HELLO_FEATURE_REMOTE_CHIP = 1 << 0
 FEATURE_TASK_CANCEL = 1 << 1
 HELLO_FEATURE_L3_HOST_ARGS = 1 << 2
@@ -480,28 +474,6 @@ def decode_frame(data: bytes) -> Frame:
         FrameHeader(frame_type, int(session_id), int(worker_id), int(sequence), int(payload_bytes), int(flags)),
         data[FRAME_HEADER_BYTES:],
     )
-
-
-def read_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = bytearray()
-    while len(chunks) < n:
-        data = sock.recv(n - len(chunks))
-        if not data:
-            raise EOFError("remote socket closed")
-        chunks.extend(data)
-    return bytes(chunks)
-
-
-def read_frame(sock: socket.socket) -> Frame:
-    header = read_exact(sock, FRAME_HEADER_BYTES)
-    payload_bytes = struct.unpack_from("<I", header, 32)[0]
-    if payload_bytes > MAX_FRAME_PAYLOAD_BYTES:
-        raise ValueError("remote_wire: frame payload exceeds maximum")
-    return decode_frame(header + read_exact(sock, payload_bytes))
-
-
-def send_frame(sock: socket.socket, header: FrameHeader, payload: bytes = b"") -> None:
-    sock.sendall(encode_frame(header, payload))
 
 
 def encode_hello(payload: HelloPayload) -> bytes:

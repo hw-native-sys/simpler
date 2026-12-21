@@ -52,7 +52,7 @@ The recognized placement and configuration keys are:
 | `disable_pgo` | A5 HBG L2/L3, including simulation | uses static calendars for temporary diagnostics; defaults to `False` |
 | `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal HOST argument staging (retained temporary storage, and read-only input staging on A2/A3 HBG) and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |
-| `remote_heap_ring_size` | L4 | remote-session heap ring size |
+| `mpi_python_executable` | Direct MPI | Absolute path to the rank interpreter or wrapper on every host |
 | `remote_session_timeout_s` | standalone Direct MPI L3, L4 | Session timeout in seconds (default 30). After a fatal L2 failure, the supervisor allows at least this long for cleanup reports. |
 
 On physical A2/A3, a fatal close can spend 50 seconds waiting for SDMA
@@ -71,7 +71,7 @@ starting device teardown. The supervisor stops waiting when all ranks have
 reported. The budget limits the wait for reports and cannot guarantee recovery.
 
 `level` selects the topology: `2` is one chip, `>= 3` is hierarchical. Anything
-else raises. The `add_remote_worker` and remote-memory APIs require `level >= 4`.
+else raises. Use [Direct MPI](../../direct-mpi.md) to place workers across hosts.
 To run one local L2 and one remote L2 under the same L3, pass
 `device_ips=[None, "192.0.2.20"]` alongside two device IDs.
 
@@ -176,7 +176,10 @@ use and reuses it until release. Writes are visible even if the task fails.
 Across hosts, use contiguous views. The scheduler copies `INPUT` and `INOUT`
 after dependencies complete and returns `OUTPUT` and `INOUT` on success.
 It sends up to 1 MiB inline and transfers larger payloads in chunks.
-Explicit remote Buffers remain available for resident data.
+See [Direct MPI buffers](../../direct-mpi/buffers.md) for child-owned Host storage, device allocations and communication domains.
+To run an L3 orchestration from L4, import `RemoteCallable` from `simpler.worker`.
+Register `RemoteCallable("package.module:function")` with `workers=[...]`
+set to the selected L3 child indices.
 
 Automatic deployment uses Linux and matching MPICH, mpi4py, and native MPI
 support. Call the first MPI Worker's `init()` on the application main thread.
@@ -219,7 +222,6 @@ uses Direct MPI. Set `l2_transport="mailbox"` to use local mailboxes instead.
 | `register(target, *, workers=None, disable_pgo=False) -> CallableHandle` | Accepts a `ChipCallable` or, at L3+, a Python callable. A5 HBG L2/L3 workers can opt a chip callable out of Calendar PGO. Pre-init registrations enter the startup snapshot; post-init registration installs the callable on eligible live targets before returning |
 | `unregister(handle_or_slot)` | Releases a registration; the last L2 use must be [safely retired](#native-framework-queue-submission) |
 | `add_worker(worker) -> int` | Attaches a child before `init()` in an individually assembled tree and returns its ID |
-| `add_remote_worker(spec: RemoteWorkerSpec) -> int` | L4; see the remote-L3 design doc |
 | `init(runtime_env=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or starts children |
 | `close()` | Retires runtime resources and children; resets only an owned device. Put it in a `finally` |
 
@@ -314,7 +316,8 @@ Use `buf.tensor(shapes, dtype)` to describe a tensor within a device allocation.
 | `Buffer.host_view()` | CPU view of the local Host backing. Release the view and its derivatives before closing the backing |
 | `release_buffer(buffer)` | Release Worker-owned storage after accepted uses retire. For a mapped Host Buffer, this also releases its cached registration |
 | `Buffer.shm.buf` | CPU bytes of shared Host storage. Host-source domain buffers expose the whole rank window; select slices with `domain.buffer_range(name)`. Device-source HBM buffers have `shm=None` |
-| `remote_malloc` / `remote_free` / `remote_copy_to` / `remote_copy_from` / `remote_export` / `remote_import` / `remote_release_import` | L4 only |
+| `remote_malloc` / `remote_free` / `remote_copy_to` / `remote_copy_from` | Allocate Host storage on a selected Direct MPI child, transfer data and retire the owner handle. Use the original handle with the parent Worker and session that created it. |
+| `remote_export` / `remote_import` / `remote_release_import` | Share a bounded window between children in the same POSIX shared memory namespace. See [remote buffer ownership](../../direct-mpi/buffers.md#resident-remote-buffers) for access and lifetime rules. |
 
 A partial update names the **whole allocation plus an offset** — `copy_to(dev, src,
 dst_offset=32, nbytes=16)`. A handle rebuilt at `base + 32` is not an interior view of that

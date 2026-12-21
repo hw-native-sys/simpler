@@ -248,6 +248,7 @@ def test_direct_mpi_subworker_does_not_block_other_ranks(st_platform, st_device_
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
 @pytest.mark.direct_mpi
+@pytest.mark.precompile(prepare=build_chip_callable)
 def test_direct_mpi_remote_host_buffer_reuse(
     st_platform,
     st_device_ids,
@@ -260,7 +261,7 @@ def test_direct_mpi_remote_host_buffer_reuse(
 ):
     require_mpi(native=True, default_mpich=True)
     controller_host, mpi_python = network1_mpi
-    remote_host = st_network1_peer.endpoint.rsplit(":", 1)[0]
+    remote_host = st_network1_peer.host
     _check_direct_mpi_host_buffers(
         st_platform,
         [*st_device_ids, *st_network1_remote_device_ids],

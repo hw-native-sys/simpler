@@ -27,7 +27,7 @@ import traceback
 from collections import deque
 from pathlib import Path
 from stat import S_ISDIR
-from typing import Any, Callable, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Callable, TypedDict, cast
 
 from ._parent_cancel import SessionCancellation
 from ._runtime_env import unpack_runtime_env
@@ -63,6 +63,9 @@ LIFECYCLE_TAG = int(MpiDirectTag.LIFECYCLE)
 _MPI_GATE_RETRY_INTERVAL_S = 0.01
 _RUNTIME_FAILURE = "MPI job is closing after a remote L2 command failure"
 _SYS_CLASS = Path("/sys/class")
+
+if TYPE_CHECKING:
+    from .remote_l3_protocol import Frame, FrameHeader
 
 
 class _UnconfirmedExecutorDrain(RuntimeError):
@@ -590,7 +593,7 @@ class MpiDirectControllerContext:
             ) from close_errors[0]
 
 
-class _ExecutorFrameSocket:
+class _ExecutorChannel:
     def __init__(
         self,
         MPI,
@@ -611,7 +614,6 @@ class _ExecutorFrameSocket:
         self._session_id = int(session_id)
         self._heartbeat_interval_s = float(heartbeat_interval_s)
         self._mpi_mu = threading.Lock()
-        self._receive_buffer = bytearray()
         self._health_stop = threading.Event()
         self._health_activity = threading.Condition()
         self._task_active = False
@@ -689,30 +691,28 @@ class _ExecutorFrameSocket:
                 return
             self._health_error = exc
 
-    def sendall(self, data: bytes) -> None:
-        from .remote_l3_protocol import FrameType, decode_frame  # noqa: PLC0415
+    def send_frame(self, header: FrameHeader, payload: bytes) -> None:
+        from .remote_l3_protocol import FrameType, encode_frame  # noqa: PLC0415
 
-        raw = bytes(data)
-        frame = decode_frame(raw)
-        if frame.header.session_id != self._session_id or frame.header.worker_id != self._spec.worker_id:
+        if header.session_id != self._session_id or header.worker_id != self._spec.worker_id:
             raise RuntimeError("executor outbound SLR3 frame identity mismatch")
-        if frame.header.frame_type in (
+        if header.frame_type in (
             FrameType.COMPLETION,
             FrameType.CONTROL_REPLY,
             FrameType.TASK_STAGE_ACK,
             FrameType.TASK_PROGRESS,
         ):
             tag = COMMAND_REPLY_TAG
-        elif frame.header.frame_type == FrameType.HELLO:
+        elif header.frame_type == FrameType.HELLO:
             tag = LIFECYCLE_TAG
-        elif frame.header.frame_type == FrameType.HEALTH:
+        elif header.frame_type == FrameType.HEALTH:
             tag = HEALTH_TAG
         else:
-            raise RuntimeError(f"executor cannot send SLR3 frame type {frame.header.frame_type.name}")
-        self._send(raw, tag)
-        if frame.header.frame_type == FrameType.HELLO:
+            raise RuntimeError(f"executor cannot send SLR3 frame type {header.frame_type.name}")
+        self._send(encode_frame(header, payload), tag)
+        if header.frame_type == FrameType.HELLO:
             self._start_health()
-        elif frame.header.frame_type == FrameType.COMPLETION:
+        elif header.frame_type == FrameType.COMPLETION:
             with self._health_activity:
                 self._task_active = False
 
@@ -885,7 +885,7 @@ class _ExecutorFrameSocket:
                 raise _L2EndpointFailure("executor heartbeat failed") from self._health_error
             raise
 
-    def _receive_message(self) -> bytes:
+    def receive_frame(self) -> Frame:
         from .remote_l3_protocol import FrameType, decode_frame  # noqa: PLC0415
 
         while True:
@@ -927,16 +927,7 @@ class _ExecutorFrameSocket:
                 self._shutdown_frame = frame
                 if self._cleanup_reporter is not None:
                     self._cleanup_reporter.begin(command="observed")
-            return frame
-
-    def recv(self, size: int) -> bytes:
-        if size < 0:
-            raise ValueError("recv size must be non-negative")
-        if not self._receive_buffer:
-            self._receive_buffer.extend(self._receive_message())
-        result = bytes(self._receive_buffer[:size])
-        del self._receive_buffer[:size]
-        return result
+            return decoded
 
     def close(self) -> None:
         with self._health_activity:
@@ -1079,8 +1070,6 @@ def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and sh
         decode_task_payload,
         encode_completion,
         encode_hello,
-        read_frame,
-        send_frame,
     )
     from .remote_l3_session import _control_reply, _format_remote_error  # noqa: PLC0415
     from .worker import (  # noqa: PLC0415
@@ -1089,10 +1078,7 @@ def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and sh
         _apply_py_callable_control,
     )
 
-    conn = cast(
-        "socket.socket",
-        _ExecutorFrameSocket(MPI, world, spec, session_id, topology.heartbeat_interval_s, reporter, failure=failure),
-    )
+    conn = _ExecutorChannel(MPI, world, spec, session_id, topology.heartbeat_interval_s, reporter, failure=failure)
     registry: dict[int, Any] = {}
     identities: dict[bytes, int] = {}
     references: dict[bytes, int] = {}
@@ -1100,9 +1086,9 @@ def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and sh
     failures = []
     try:
         hello = HelloPayload(session_id, spec.worker_id, PROTOCOL_VERSION, spec.comm_profile, 0, ReadyState.READY)
-        send_frame(conn, FrameHeader(FrameType.HELLO, session_id, spec.worker_id, 0), encode_hello(hello))
+        conn.send_frame(FrameHeader(FrameType.HELLO, session_id, spec.worker_id, 0), encode_hello(hello))
         while True:
-            frame = read_frame(conn)
+            frame = conn.receive_frame()
             header = frame.header
             if header.frame_type == FrameType.SHUTDOWN:
                 break
@@ -1146,8 +1132,7 @@ def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and sh
                 host_writeback = _execute_subworker_task(function, task.args)
             except Exception as exc:  # noqa: BLE001
                 error = _format_remote_error("MPI SubWorker", exc)
-            send_frame(
-                conn,
+            conn.send_frame(
                 FrameHeader(FrameType.COMPLETION, session_id, spec.worker_id, header.sequence),
                 encode_completion(header.sequence, int(bool(error)), error, host_writeback),
             )
@@ -1179,7 +1164,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
     from .remote_l3_session import _run_command_loop  # noqa: PLC0415
 
     cancellation = SessionCancellation() if spec.level == 3 else None
-    channel = _ExecutorFrameSocket(
+    channel = _ExecutorChannel(
         MPI,
         world,
         spec,
@@ -1196,10 +1181,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         **spec.to_dict(),
         "remote_worker_level": spec.level,
         "session_id": session_id,
-        "transport": spec.comm_profile,
         "cluster_id": _cluster_id(session_id, spec.parent_rank),
-        "session_timeout_s": topology.session_timeout_s,
-        "heartbeat_interval_s": topology.heartbeat_interval_s,
         "node_rank": siblings.index(spec),
         "node_count": len(siblings),
         "global_device_ranks": tuple(rank for _, _, rank in topology.device_members(spec)),
@@ -1253,7 +1235,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
                 kwargs["poll_staging"] = True
                 kwargs["defer_early_launch"] = channel.defer_early_launch
             kwargs["run_task"] = channel.run_l2_task
-        _run_command_loop(cast(socket.socket, channel), manifest, worker, inner_handles, dispatch_registry, **kwargs)
+        _run_command_loop(channel, manifest, worker, inner_handles, dispatch_registry, **kwargs)
     except BaseException as exc:  # noqa: BLE001
         fatal_error = exc
         request_failure(exc)

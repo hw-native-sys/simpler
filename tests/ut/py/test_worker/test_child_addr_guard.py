@@ -657,28 +657,22 @@ class TestSubmitDispatchGuard:
         fake.submit_next_level_group.assert_not_called()
 
     def test_local_callable_rejects_remote_worker_target(self, _fake_handle):
-        # A LOCAL_CHIP callable pinned to a remote worker id would enqueue on the
-        # remote endpoint, whose manifest lacks the local digest -> async unknown
-        # hashid. The Python guard rejects it up front; a local chip id passes.
-        w = Worker(level=4, num_sub_workers=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
-        w._chip_shms = [object()]
-        w._remote_worker_ids = [7]
         fake = MagicMock()
-        o = Orchestrator(fake, w)
-        with pytest.raises(ValueError, match="remote NEXT_LEVEL worker"):
-            o.submit_next_level(object(), TaskArgs(), None, worker=7)
+        with Worker(level=4, platform="a2a3sim", deployment={"children": [{"device_ids": [0]}]}) as worker:
+            with pytest.raises(ValueError, match="remote NEXT_LEVEL worker"):
+                Orchestrator(fake, worker).submit_next_level(object(), TaskArgs(), None, worker=0)
         fake.submit_next_level.assert_not_called()
-        o.submit_next_level(object(), TaskArgs(), None, worker=0)
+        Orchestrator(fake, _l3()).submit_next_level(object(), TaskArgs(), None, worker=0)
         fake.submit_next_level.assert_called_once()
 
     def test_local_group_rejects_remote_worker_target(self, _fake_handle):
-        w = Worker(level=4, num_sub_workers=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
-        w._chip_shms = [object()]
-        w._remote_worker_ids = [7]
         fake = MagicMock()
-        o = Orchestrator(fake, w)
-        with pytest.raises(ValueError, match="remote NEXT_LEVEL worker"):
-            o.submit_next_level_group(object(), [TaskArgs(), TaskArgs()], None, workers=[0, 7])
+        deployment = {"children": [{"device_ids": [0]}, {"device_ids": [1]}]}
+        with Worker(level=4, platform="a2a3sim", deployment=deployment) as worker:
+            with pytest.raises(ValueError, match="remote NEXT_LEVEL worker"):
+                Orchestrator(fake, worker).submit_next_level_group(
+                    object(), [TaskArgs(), TaskArgs()], None, workers=[0, 1]
+                )
         fake.submit_next_level_group.assert_not_called()
 
     def test_domain_buffer_dispatch_to_owner_then_rejected_after_release(self, _fake_handle):

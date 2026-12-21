@@ -189,7 +189,7 @@ Maintainer/admin PR comment /run a3-network1
 | `ut-a5` | a5 self-hosted | SDK-only pytest and CTest run on the host. Device UT runs on four allocated cards. |
 | `st-onboard-a5` | a5 self-hosted | SDMA+URMA+RDMA build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and one URMA GET smoke but excluding the RDMA demo. Daily adds the other active URMA tests and onboard DFX smokes. |
 | `st-framework-a5` | a5 self-hosted | `pytest examples tests/st --platform a5 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
-| `st-network1-onboard-a2a3` (Daily or `/run a3-network1`) | a pair of `a2a3pod` machines | `pytest examples tests/st --level 4 --platform a2a3 --device ... --max-parallel 1`, one L3 daemon on the peer |
+| `st-network1-onboard-a2a3` (Daily or `/run a3-network1`) | a pair of `a2a3pod` machines | `pytest examples tests/st --level 4 --platform a2a3 --device ... --max-parallel 1 --require-direct-mpi` across two hosts |
 | `st-model-onboard-a5` | a5 self-hosted | Run the two-card EP2 DSpark K5 HBG smoke in Per-PR and the golden comparison in Daily. |
 | `st-model-onboard-a2a3` | a2a3 self-hosted | Qwen3-14B golden checks and DeepSeek V4 Flash smokes for both runtimes, selected with `--manual only` and scheduled across four devices, in parallel with `st-onboard-a2a3` in Per-PR |
 
@@ -335,7 +335,7 @@ Its body splits by what is per-run and what is per-pytest session:
 | Action | Called | What it does |
 | ------ | ------ | ------------ |
 | `network1-stage` | once | rsync this run's tree onto the peer and build it there |
-| `network1-run-pytest` | once | submit the peer daemon and local pytest through `task-submit`, then collect logs |
+| `network1-run-pytest` | once | reserve both device pools through `task-submit`, launch pytest on the controller and collect logs |
 | `network1-teardown` | once, `if: always()` | remove the peer tree after both tasks end and logs are copied |
 
 Staging and the peer-side build are the job's whole cost, and every network1 test
@@ -347,10 +347,11 @@ declaration; `network1` is the runner topology, not a pytest selection marker.
 
 Network1 logs go to `output/network1-ci-<run>-<attempt>/pytest/` while the job is running.
 Parent-side `ASCEND_PROCESS_LOG_PATH` is split per pytest nodeid by
-`st_network1_logs`; peer-side daemon/device logs are grouped for the pytest session.
+`st_network1_logs`. Peer-side MPI rank and device logs are grouped for the pytest session.
 Before either host reserves devices, the Network1 action compiles the selected
-scene callables. The Direct MPI peer-read test requires its cached callable
-during execution and fails if the artifact is missing.
+scene callables. Standalone device cases mark their preparation callbacks
+with `@pytest.mark.precompile`. The execution task requires cache hits and
+fails if any required artifact is missing.
 For each Direct MPI peer-read pair, the job prints a `network1-result.json`
 record after both rounds pass data verification and all three ranks confirm
 cleanup. A skipped resource child cannot produce this record.
@@ -359,11 +360,15 @@ basis: artifact-service failures are ignored so they cannot override the
 `network1` test result. Preserve relevant diagnostics in the inline job log as
 well when investigating a failure.
 
-Both hosts require `task-submit`; configured device lists alone do not reserve cards.
-The peer daemon starts in its own device task. Once its port opens, the local
-pytest starts in another device task. The daemon keeps its allocation while
-the local task queues and runs. A port already open before submission is treated
-as a stale listener and fails the job.
+Both hosts need `task-submit` and matching MPICH, mpi4py and native MPI builds.
+Both virtual environments install the same [pinned MPI packages](../tools/ci/direct-mpi-requirements.txt)
+before building Simpler. Each host verifies its installation with a local
+three-rank job before requesting devices. Set `NETWORK1_LOCAL_IP` and `NETWORK1_REMOTE_HOST`
+to reachable IPv4 addresses. Hydra uses the same peer SSH settings as staging.
+The peer task atomically publishes its task ID and device allocation. Once
+the runner confirms the ID, it submits local pytest. The peer holds its
+allocation until pytest finishes and its MPI ranks shut down.
+The job requires the marked Direct MPI cases to run.
 
 The first workflow step records this job's start. Queue waiting can use the
 remaining 60-minute job, except for 90 seconds reserved for task cleanup and
@@ -999,8 +1004,8 @@ SubWorkers. The onboard job compiles its vector-add kernels before requesting de
 Nested Fabric Deferred Notify runs in simulation and on single-host
 A3 with two allocated devices. The single-host lane assumes both allocated
 devices share a SoC model and probes it once. The case may skip when the
-CANN configuration identifies the host as A2. Network1 uses a separate cross-host lane and its
-pre-provisioned MPI environment.
+CANN configuration identifies the host as A2. The Network1 lane sets up
+Direct MPI on both hosts and verifies the peer environment before running the Level 4 cases.
 
 ## Hardware Classification
 

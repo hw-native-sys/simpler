@@ -20,7 +20,6 @@ from simpler.worker import (
     _OFF_PIPELINE_LEASE,
     MAILBOX_REQUEST_FRAMES,
     MAILBOX_RUN_ENTRY_STRIDE,
-    RemoteWorkerSpec,
     Worker,
     mailbox_size,
 )
@@ -76,7 +75,7 @@ def test_a_nested_worker_does_not_own_the_admission_it_would_report_to():
 
 
 def test_a_worker_another_startup_initializes_does_not_size_itself():
-    # What a remote or MPI session's inner Worker looks like: no parent object, only the record
+    # What a Direct MPI session's inner Worker looks like: no parent object, only the record
     # that someone else's startup is driving it.
     worker = _default_worker()
     assert worker._automatic_admission_requested is True
@@ -86,8 +85,7 @@ def test_a_worker_another_startup_initializes_does_not_size_itself():
 
 
 def test_a_parent_holding_a_remote_endpoint_does_not_size_itself():
-    parent = Worker(level=4, platform="a2a3", runtime="host_build_graph", device_ids=[0])
-    parent.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19077", platform="a2a3sim"))
+    parent = Worker(level=4, platform="a2a3", deployment={"children": [{"device_ids": [0]}]})
     assert parent._automatic_admission_requested is False
 
 

@@ -305,8 +305,7 @@ TEST(MpiDirectTransport, ForwardedRetirementProgressesOnAnotherRouteAndRetriesTh
     manager.start(&ring, [](WorkerCompletion) {}, [](WorkerDispatch) {});
     const auto command = remote_l3::ControlName::RETIRE_L3_DEVICE_EXPORT;
     const std::vector<uint8_t> lease{1, 2, 3};
-    EXPECT_THROW(manager.control_remote_domain(WORKER_ID, command, lease, true), std::runtime_error);
-    EXPECT_THROW(manager.control_remote_domain(WORKER_ID, command, lease, false), DeviceLeaseReplyPending);
+    EXPECT_THROW(manager.control_remote_domain(WORKER_ID, command, lease), DeviceLeaseReplyPending);
     auto pending = take_lease_request(hub);
     TensorMap tensors;
     Scope scope;
@@ -325,19 +324,19 @@ TEST(MpiDirectTransport, ForwardedRetirementProgressesOnAnotherRouteAndRetriesTh
     EXPECT_FALSE(next.try_pop_group(run, queued));
     orch.close_run_submission(run);
     orch.release_run(run);
-    EXPECT_THROW(manager.control_remote_domain(other_id, command, lease, false), DeviceLeaseReplyPending);
+    EXPECT_THROW(manager.control_remote_domain(other_id, command, lease), DeviceLeaseReplyPending);
     auto other = take_lease_request(hub);
     reply_to_lease(hub, other.header, command, 0, MPI_RANK + 1);
-    EXPECT_TRUE(manager.control_remote_domain(other_id, command, lease, false).empty());
+    EXPECT_TRUE(manager.control_remote_domain(other_id, command, lease).empty());
     reply_to_lease(hub, pending.header, command, remote_l3::DEVICE_LEASE_RETRY);
-    EXPECT_THROW(manager.control_remote_domain(WORKER_ID, command, lease, false), DeviceLeaseReplyPending);
+    EXPECT_THROW(manager.control_remote_domain(WORKER_ID, command, lease), DeviceLeaseReplyPending);
     EXPECT_FALSE(hub->poll_outbound(0.0).has_value());
-    EXPECT_THROW(manager.control_remote_domain(WORKER_ID, command, lease, false), DeviceLeaseReplyPending);
+    EXPECT_THROW(manager.control_remote_domain(WORKER_ID, command, lease), DeviceLeaseReplyPending);
     auto retry = take_lease_request(hub);
     EXPECT_GT(retry.header.sequence, pending.header.sequence);
     EXPECT_EQ(retry.payload, pending.payload);
     reply_to_lease(hub, retry.header, command, 0);
-    EXPECT_TRUE(manager.control_remote_domain(WORKER_ID, command, lease, false).empty());
+    EXPECT_TRUE(manager.control_remote_domain(WORKER_ID, command, lease).empty());
     manager.stop();
     ring.shutdown();
 }
