@@ -358,7 +358,10 @@ static bool file_barrier(
     for (int r = 0; r < nranks; ++r) {
         std::string marker = barrier_marker_path(rootinfo_path, run_token, tag, r);
         while (true) {
-            if (!abort_path.empty() && std::ifstream(abort_path).good()) return false;
+            if (!abort_path.empty() && std::ifstream(abort_path).good()) {
+                LOG_WARN("[comm rank %d] file_barrier('%s') aborted by failure marker", rank, tag.c_str());
+                return false;
+            }
             std::ifstream f(marker);
             if (f.good()) break;
             if (std::chrono::steady_clock::now() >= deadline) {
@@ -982,10 +985,17 @@ static bool domain_write_announce(
 
 static bool domain_read_announce(
     const std::string &rootinfo, uint64_t allocation_id, uint32_t peer_domain_rank, uint64_t run_token,
-    IpcAnnounceFile *out, int timeout_sec = 60
+    IpcAnnounceFile *out, int timeout_sec = 60, const std::string &abort_path = {}
 ) {
     std::string p = domain_announce_path(rootinfo, allocation_id, peer_domain_rank, run_token);
     for (int i = 0; i < timeout_sec * 10; ++i) {
+        if (!abort_path.empty() && std::ifstream(abort_path).good()) {
+            LOG_WARN(
+                "[comm] domain_read_announce(alloc_id=%llu peer_dr=%u) aborted by peer prepare failure",
+                static_cast<unsigned long long>(allocation_id), peer_domain_rank
+            );
+            return false;
+        }
         std::ifstream f(p, std::ios::binary);
         if (f.good()) {
             IpcAnnounceFile a{};
@@ -1006,6 +1016,16 @@ static bool domain_read_announce(
 // enough to keep concurrent allocations from sharing a marker file.
 static std::string domain_barrier_tag(uint64_t allocation_id, const char *phase) {
     return std::string("alloc_") + std::to_string(allocation_id) + "_" + phase;
+}
+
+static std::string device_prepare_failure_path(CommHandle h, uint64_t allocation_id) {
+    return barrier_marker_path(h->rootinfo_path, h->run_token, domain_barrier_tag(allocation_id, "device_failed"), 0);
+}
+
+static void publish_prepare_failure(CommHandle h, const std::string &path, const char *domain_kind) {
+    if (!file_marker_handshake::publish_failure(path)) {
+        LOG_WARN("[comm rank %d] %s domain preparation failure marker could not be published", h->rank, domain_kind);
+    }
 }
 
 extern "C" uint32_t dma_workspace_supported_mask(void) { return uint32_t{1} << DMA_WORKSPACE_SDMA; }
@@ -1729,6 +1749,10 @@ static int domain_alloc_via_ipc(
     const uint64_t run_token = h->run_token;
     const int subset_n = static_cast<int>(rank_count);
     const int my_dr = static_cast<int>(domain_rank);
+    const std::string abort_path = rank_count > 1 ? device_prepare_failure_path(h, allocation_id) : std::string{};
+    RAIIScopeGuard prepare_failure([&] {
+        if (!abort_path.empty()) publish_prepare_failure(h, abort_path, "Device");
+    });
     aclError aret = ACL_SUCCESS;  // shared by both allocation branches and the ctx upload below
 
     int32_t myDevice = -1;
@@ -1738,11 +1762,14 @@ static int domain_alloc_via_ipc(
     }
 
     // Allocate local HBM through VMM and export its handle for domains that
-    // map peer windows. The RDMA overlay instead aclrtMallocs a buffer
+    // map peer windows. URMA Device windows require 2 MiB huge pages
+    // (ACL_HBM_MEM_HUGE + HUGE_PAGE_TYPE) verified after mapping and never
+    // fall back to normal pages. The RDMA overlay instead aclrtMallocs a buffer
     // in the low GM segment (0x1200...) that the HNS1825 NIC can DMA to — a VMM
     // window reserved with hint=0 lands at 0x1240...000000, which the NIC never
     // reaches (WQEs consumed, no CQE).  RDMA reaches peers via rkey+VA, so no
     // shareable handle is exchanged.
+    constexpr uint64_t kUrmaDomainHugePageBytes = 2ULL * 1024 * 1024;
     void *&localBuf = out->local_buf;
     uint64_t aligned_size = win_size;
     aclrtDrvMemHandle &handle = out->own_handle;
@@ -1759,34 +1786,95 @@ static int domain_alloc_via_ipc(
         aclrtPhysicalMemProp prop{};
         prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
         prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
-        prop.memAttr = ACL_HBM_MEM_NORMAL;
+        prop.memAttr = urma_requested ? ACL_HBM_MEM_HUGE : ACL_HBM_MEM_NORMAL;
         prop.location.id = static_cast<uint32_t>(myDevice);
         prop.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+        const uint64_t page_type = urma_requested ? HUGE_PAGE_TYPE : NORMAL_PAGE_TYPE;
         size_t granularity = 0;
         aret = aclrtMemGetAllocationGranularity(&prop, ACL_RT_MEM_ALLOC_GRANULARITY_MINIMUM, &granularity);
         if (aret != ACL_SUCCESS) {
-            LOG_ERROR("[comm rank %d] alloc_domain: GetAllocationGranularity -> %d", h->rank, static_cast<int>(aret));
+            LOG_ERROR(
+                "[comm rank %d] alloc_domain: GetAllocationGranularity failed (alloc_id=%llu req=%llu memAttr=%d "
+                "aclError=%d)",
+                h->rank, static_cast<unsigned long long>(allocation_id), static_cast<unsigned long long>(win_size),
+                static_cast<int>(prop.memAttr), static_cast<int>(aret)
+            );
             return -1;
         }
-        aligned_size = granularity == 0 ? win_size : ((win_size + granularity - 1) / granularity) * granularity;
+        if (granularity == 0 || win_size > std::numeric_limits<uint64_t>::max() - (granularity - 1)) {
+            LOG_ERROR(
+                "[comm rank %d] alloc_domain: invalid granularity or align overflow (alloc_id=%llu req=%llu "
+                "gran=%zu memAttr=%d)",
+                h->rank, static_cast<unsigned long long>(allocation_id), static_cast<unsigned long long>(win_size),
+                granularity, static_cast<int>(prop.memAttr)
+            );
+            return -1;
+        }
+        if (urma_requested && granularity != kUrmaDomainHugePageBytes) {
+            LOG_ERROR(
+                "[comm rank %d] alloc_domain: unexpected URMA huge-page granularity (alloc_id=%llu req=%llu "
+                "gran=%zu expected=%llu)",
+                h->rank, static_cast<unsigned long long>(allocation_id), static_cast<unsigned long long>(win_size),
+                granularity, static_cast<unsigned long long>(kUrmaDomainHugePageBytes)
+            );
+            return -1;
+        }
+        aligned_size = ((win_size + granularity - 1) / granularity) * granularity;
 
         out->mapping_size = aligned_size;
-        aret = aclrtMallocPhysical(&handle, aligned_size, &prop, 0);
+        aclrtDrvMemHandle new_handle = nullptr;
+        aret = aclrtMallocPhysical(&new_handle, aligned_size, &prop, 0);
         if (aret != ACL_SUCCESS) {
-            LOG_ERROR("[comm rank %d] alloc_domain: MallocPhysical -> %d", h->rank, static_cast<int>(aret));
+            LOG_ERROR(
+                "[comm rank %d] alloc_domain: MallocPhysical failed (alloc_id=%llu req=%llu aligned=%llu gran=%zu "
+                "memAttr=%d aclError=%d)",
+                h->rank, static_cast<unsigned long long>(allocation_id), static_cast<unsigned long long>(win_size),
+                static_cast<unsigned long long>(aligned_size), granularity, static_cast<int>(prop.memAttr),
+                static_cast<int>(aret)
+            );
             return -1;
         }
-        aret = aclrtReserveMemAddress(&localBuf, aligned_size, 0, nullptr, 0);
+        handle = new_handle;
+        void *new_va = nullptr;
+        aret = aclrtReserveMemAddress(&new_va, aligned_size, 0, nullptr, page_type);
         if (aret != ACL_SUCCESS) {
-            LOG_ERROR("[comm rank %d] alloc_domain: ReserveMemAddress -> %d", h->rank, static_cast<int>(aret));
+            LOG_ERROR(
+                "[comm rank %d] alloc_domain: ReserveMemAddress failed (alloc_id=%llu req=%llu aligned=%llu "
+                "gran=%zu pageType=%llu aclError=%d)",
+                h->rank, static_cast<unsigned long long>(allocation_id), static_cast<unsigned long long>(win_size),
+                static_cast<unsigned long long>(aligned_size), granularity, static_cast<unsigned long long>(page_type),
+                static_cast<int>(aret)
+            );
             return -1;
         }
+        localBuf = new_va;
         aret = aclrtMapMem(localBuf, aligned_size, 0, handle, 0);
         if (aret != ACL_SUCCESS) {
-            LOG_ERROR("[comm rank %d] alloc_domain: MapMem -> %d", h->rank, static_cast<int>(aret));
+            LOG_ERROR(
+                "[comm rank %d] alloc_domain: MapMem failed (alloc_id=%llu req=%llu aligned=%llu gran=%zu aclError=%d)",
+                h->rank, static_cast<unsigned long long>(allocation_id), static_cast<unsigned long long>(win_size),
+                static_cast<unsigned long long>(aligned_size), granularity, static_cast<int>(aret)
+            );
             return -1;
         }
         out->local_mapped = true;
+        if (urma_requested) {
+            aclrtPtrAttributes attrs{};
+            aret = aclrtPointerGetAttributes(localBuf, &attrs);
+            if (aret != ACL_SUCCESS || static_cast<uint64_t>(attrs.pageSize) != kUrmaDomainHugePageBytes) {
+                // Leave localBuf, own_handle, and local_mapped recorded on out so
+                // allocate_domain_windows returns COMM_INITIALIZATION_ABORT_REQUIRED
+                // and comm_abort_domain_windows performs the sole reclamation.
+                LOG_ERROR(
+                    "[comm rank %d] alloc_domain: URMA page size verification failed (alloc_id=%llu req=%llu "
+                    "aligned=%llu gran=%zu pageSize=%u expected=%llu aclError=%d)",
+                    h->rank, static_cast<unsigned long long>(allocation_id), static_cast<unsigned long long>(win_size),
+                    static_cast<unsigned long long>(aligned_size), granularity, attrs.pageSize,
+                    static_cast<unsigned long long>(kUrmaDomainHugePageBytes), static_cast<int>(aret)
+                );
+                return -1;
+            }
+        }
         if (map_peer_windows) {
             aret = aclrtMemExportToShareableHandle(
                 handle, ACL_MEM_HANDLE_TYPE_NONE, ACL_RT_VMM_EXPORT_FLAG_DISABLE_PID_VALIDATION, &shareableHandle
@@ -1862,8 +1950,13 @@ static int domain_alloc_via_ipc(
             }
             continue;
         }
-        if (!domain_read_announce(rootinfo, allocation_id, static_cast<uint32_t>(p), run_token, &peers[p])) {
-            LOG_ERROR("[comm rank %d] alloc_domain: read_announce(peer_dr=%d) timed out", h->rank, p);
+        if (!domain_read_announce(
+                rootinfo, allocation_id, static_cast<uint32_t>(p), run_token, &peers[p], 60, abort_path
+            )) {
+            LOG_ERROR(
+                "[comm rank %d] alloc_domain: read_announce(alloc_id=%llu peer_dr=%d) failed", h->rank,
+                static_cast<unsigned long long>(allocation_id), p
+            );
             return -1;
         }
         if (ccu_requested &&
@@ -1901,6 +1994,14 @@ static int domain_alloc_via_ipc(
             if (p == my_dr) continue;
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
             while (true) {
+                if (!abort_path.empty() && std::ifstream(abort_path).good()) {
+                    LOG_WARN(
+                        "[comm rank %d] alloc_domain: PeerAccessStatus aborted by peer prepare failure "
+                        "(alloc_id=%llu peer_dr=%d)",
+                        h->rank, static_cast<unsigned long long>(allocation_id), p
+                    );
+                    return -1;
+                }
                 int32_t status = 0;
                 aclError r = aclrtDevicePeerAccessStatus(myDevice, peers[p].device_id, &status);
                 if (r != ACL_SUCCESS) {
@@ -1927,7 +2028,9 @@ static int domain_alloc_via_ipc(
     // All ranks have read the peer announcements. For mapped windows, P2P is ready
     // and DISABLE_PID_VALIDATION allows peer handle imports after this barrier.
     // URMA domains synchronize here before initializing their workspace.
-    if (!file_barrier(rootinfo, my_dr, subset_n, domain_barrier_tag(allocation_id, "p2p_ready"), run_token)) {
+    if (!file_barrier(
+            rootinfo, my_dr, subset_n, domain_barrier_tag(allocation_id, "p2p_ready"), run_token, 120, abort_path
+        )) {
         return -1;
     }
     if (ccu_requested) {
@@ -2036,6 +2139,7 @@ static int domain_alloc_via_ipc(
 
     if (comm_domain_onboard::upload_context(ctx, out->device_ctx, h->rank, "alloc_domain") != ACL_SUCCESS) return -1;
     out->mapping_size = aligned_size;
+    prepare_failure.dismiss();
     return 0;
 }
 
@@ -2259,9 +2363,7 @@ static std::string host_prepare_failure_path(CommHandle h, uint64_t allocation_i
 }
 
 static void publish_host_prepare_failure(CommHandle h, const std::string &path) {
-    if (!file_marker_handshake::publish_failure(path)) {
-        LOG_WARN("[comm rank %d] Host domain preparation failure marker could not be published", h->rank);
-    }
+    publish_prepare_failure(h, path, "Host");
 }
 
 static int import_host_peer_window(
@@ -2538,8 +2640,12 @@ static int allocate_domain_windows(
                 "[comm rank %d] URMA queue budget exceeds per-peer limit: AIVs=%u jetties=%u", h->rank, aiv_count,
                 jetties
             );
-            if (host_shm_name != nullptr && rank_count > 1) {
-                publish_host_prepare_failure(h, host_prepare_failure_path(h, allocation_id));
+            if (rank_count > 1) {
+                if (host_shm_name != nullptr) {
+                    publish_host_prepare_failure(h, host_prepare_failure_path(h, allocation_id));
+                } else {
+                    publish_prepare_failure(h, device_prepare_failure_path(h, allocation_id), "Device");
+                }
             }
             return COMM_DOMAIN_URMA_CONFIG_INVALID;
         }

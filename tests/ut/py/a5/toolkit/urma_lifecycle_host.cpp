@@ -127,6 +127,13 @@ int peer_import_calls = 0;
 int peer_enable_calls = 0;
 int injected_peer_failures = 0;
 int explicit_access_calls = 0;
+constexpr size_t kHugePageBytes = 2ULL * 1024 * 1024;
+constexpr size_t kNormalPageBytes = 4096;
+std::unordered_map<aclrtDrvMemHandle, size_t> physical_page_sizes;
+std::unordered_map<void *, size_t> mapped_page_sizes;
+aclrtMemAttr last_physical_mem_attr = ACL_HBM_MEM_NORMAL;
+std::vector<uint64_t> local_reserve_page_types;
+int export_calls = 0;
 std::unordered_set<aclrtDrvMemHandle> imported_handles;
 std::unordered_set<void *> peer_mappings;
 
@@ -138,7 +145,7 @@ aclError map_buffer(void **out, size_t bytes) {
     static uintptr_t hint = UINT64_C(0x1000000000);
     void *p = mmap(reinterpret_cast<void *>(hint), bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return 1;
-    hint += 65536;
+    hint += std::max<size_t>(65536, (bytes + 65535) & ~size_t{65535});
     mappings.emplace(p, bytes);
     *out = p;
     return ACL_SUCCESS;
@@ -194,29 +201,37 @@ extern "C" aclError aclrtMemset(void *out, size_t, int32_t value, size_t bytes) 
     std::memset(out, value, bytes);
     return ACL_SUCCESS;
 }
-extern "C" aclError aclrtMallocPhysical(aclrtDrvMemHandle *out, size_t, const aclrtPhysicalMemProp *, uint64_t) {
+extern "C" aclError aclrtMallocPhysical(aclrtDrvMemHandle *out, size_t, const aclrtPhysicalMemProp *prop, uint64_t) {
+    assert(out != nullptr && prop != nullptr);
+    last_physical_mem_attr = prop->memAttr;
     *out = reinterpret_cast<aclrtDrvMemHandle>(new int(1));
     physical_resources.emplace(*out, std::make_shared<PhysicalAllocation>());
+    physical_page_sizes.emplace(*out, prop->memAttr == ACL_HBM_MEM_HUGE ? kHugePageBytes : kNormalPageBytes);
     ++physical_handles;
     return ACL_SUCCESS;
 }
 extern "C" aclError aclrtFreePhysical(aclrtDrvMemHandle handle) {
     imported_handles.erase(handle);
+    physical_page_sizes.erase(handle);
     assert(physical_resources.erase(handle) == 1);
     delete reinterpret_cast<int *>(handle);
     --physical_handles;
     return ACL_SUCCESS;
 }
-extern "C" aclError aclrtReserveMemAddress(void **out, size_t bytes, size_t, void *, uint64_t) {
+extern "C" aclError aclrtReserveMemAddress(void **out, size_t bytes, size_t, void *, uint64_t flags) {
     const bool peer = peer_reserve_pending;
     peer_reserve_pending = false;
+    if (!peer) local_reserve_page_types.push_back(flags);
     if (peer && peer_failure == PeerFailure::RESERVE) {
         ++injected_peer_failures;
         return 1;
     }
     return map_buffer(out, bytes);
 }
-extern "C" aclError aclrtReleaseMemAddress(void *p) { return unmap_buffer(p); }
+extern "C" aclError aclrtReleaseMemAddress(void *p) {
+    mapped_page_sizes.erase(p);
+    return unmap_buffer(p);
+}
 extern "C" aclError aclrtMapMem(void *address, size_t, size_t, aclrtDrvMemHandle handle, uint64_t) {
     if (imported_handles.count(handle) != 0) {
         if (peer_failure == PeerFailure::MAP) {
@@ -225,12 +240,15 @@ extern "C" aclError aclrtMapMem(void *address, size_t, size_t, aclrtDrvMemHandle
         }
         peer_mappings.insert(address);
     }
+    const auto it = physical_page_sizes.find(handle);
+    if (it != physical_page_sizes.end()) mapped_page_sizes[address] = it->second;
     return ACL_SUCCESS;
 }
 extern "C" aclError aclrtUnmapMem(void *address) {
     for (const auto &entry : registrations)
         for (const auto &mem : entry.second)
             if (mem.addr == address) ++unsafe_frees;
+    mapped_page_sizes.erase(address);
     peer_mappings.erase(address);
     return ACL_SUCCESS;
 }
@@ -241,12 +259,24 @@ extern "C" aclError aclrtMemSetAccess(void *, size_t, aclrtMemAccessDesc *, size
     assert(explicit_access_calls == 0);
     return ACL_SUCCESS;
 }
-extern "C" aclError aclrtMemGetAllocationGranularity(aclrtPhysicalMemProp *, aclrtMemGranularityOptions, size_t *n) {
-    *n = 4096;
+extern "C" aclError
+aclrtMemGetAllocationGranularity(aclrtPhysicalMemProp *prop, aclrtMemGranularityOptions, size_t *n) {
+    assert(prop != nullptr && n != nullptr);
+    *n = prop->memAttr == ACL_HBM_MEM_HUGE ? kHugePageBytes : kNormalPageBytes;
+    return ACL_SUCCESS;
+}
+extern "C" aclError aclrtPointerGetAttributes(const void *ptr, aclrtPtrAttributes *attrs) {
+    assert(ptr != nullptr && attrs != nullptr);
+    const auto it = mapped_page_sizes.find(const_cast<void *>(ptr));
+    assert(it != mapped_page_sizes.end());
+    attrs->location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    attrs->location.id = 0;
+    attrs->pageSize = static_cast<uint32_t>(it->second);
     return ACL_SUCCESS;
 }
 extern "C" aclError
 aclrtMemExportToShareableHandle(aclrtDrvMemHandle handle, aclrtMemHandleType, uint64_t, uint64_t *out) {
+    ++export_calls;
     *out = reinterpret_cast<uint64_t>(handle);
     exported_resources[*out] = physical_resources.at(handle);
     last_exported = *out;
@@ -404,7 +434,9 @@ static void test_overlapping_domains(CommHandle h, const std::vector<uint32_t> &
         const int rc =
             comm_alloc_domain_windows(h, id, ranks.data(), ranks.size(), rank, 4096, urma, &ctx, &base, &size);
         if (rc == 0) {
-            assert(ctx != 0 && base != 0 && size == 4096);
+            assert(ctx != 0 && base != 0 && size == kHugePageBytes);
+            assert(last_physical_mem_attr == ACL_HBM_MEM_HUGE && !local_reserve_page_types.empty());
+            assert(local_reserve_page_types.back() == HUGE_PAGE_TYPE);
         } else {
             assert(ctx == 0 && base == 0 && size == 0);
         }
@@ -415,12 +447,13 @@ static void test_overlapping_domains(CommHandle h, const std::vector<uint32_t> &
         const auto &group = child_comms.at(alloc.urma_comm);
         assert(group.base_ranks == ranks && group.rank == rank);
         assert(registrations.at(alloc.urma_comm).front().addr == alloc.local_buf);
+        assert(registrations.at(alloc.urma_comm).front().size == kHugePageBytes);
         const auto &ctx = *alloc.device_ctx;
         const uint32_t peer = 1 - rank;
         assert(ctx.rankId == rank && ctx.rankNum == ranks.size());
         assert(ctx.windowsIn[rank] == reinterpret_cast<uint64_t>(alloc.local_buf));
         assert(ctx.windowsIn[peer] == 0 && alloc.peer_windows.empty());
-        assert(peer_import_calls == 0 && peer_enable_calls == 0 && last_exported == 0);
+        assert(peer_import_calls == 0 && peer_enable_calls == 0 && export_calls == 0 && last_exported == 0);
         const auto *info =
             reinterpret_cast<const pto::comm::urma::UrmaInfo *>(comm_workspace<CommWorkspaceKind::URMA>(ctx).addr);
         const auto *mr = reinterpret_cast<const pto::comm::urma::UrmaMemInfo *>(info->memPtr);
@@ -608,6 +641,7 @@ int main(int argc, char **argv) {
             uint64_t ctx = 0, base = 0;
             size_t size = 0;
             assert(comm_alloc_domain_windows(h, id, ranks, 2, rank, 4096, urma, &ctx, &base, &size) == 0);
+            assert(size == kHugePageBytes);
             UrmaRunLease lease;
             if (rank == 0) {
                 assert(acquire_hbg_urma_run(h, &ctx, 1, &lease, true) == 0);
@@ -745,9 +779,13 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (mapped) {
-        assert(peer_import_calls == 1 && peer_enable_calls == 1);
+        assert(peer_import_calls == 1 && peer_enable_calls == 1 && export_calls == 1);
+        assert(
+            last_physical_mem_attr == ACL_HBM_MEM_NORMAL &&
+            local_reserve_page_types == std::vector<uint64_t>({NORMAL_PAGE_TYPE})
+        );
         if (scenario == "mapped_success") {
-            assert(rc == 0 && ctx != 0);
+            assert(rc == 0 && ctx != 0 && size == kNormalPageBytes);
             const auto &windows = reinterpret_cast<CommContext *>(ctx)->windowsIn;
             assert(windows[0] == base && peer_mappings.count(reinterpret_cast<void *>(windows[1])) == 1);
             assert(comm_release_domain_windows(h, id, 2, 0) == 0);
@@ -773,7 +811,13 @@ int main(int argc, char **argv) {
         std::filesystem::remove_all(folder);
         return 0;
     }
-    assert(peer_import_calls == 0 && peer_enable_calls == 0 && last_exported == 0);
+    assert(peer_import_calls == 0 && peer_enable_calls == 0 && export_calls == 0 && last_exported == 0);
+    if (scenario != "early_get_device") {
+        assert(
+            last_physical_mem_attr == ACL_HBM_MEM_HUGE &&
+            local_reserve_page_types == std::vector<uint64_t>({HUGE_PAGE_TYPE})
+        );
+    }
     if (scenario == "abort_unpublished") {
         assert(rc == 0 && ctx != 0);
         assert(comm_abort_domain_windows(h, id, 2, 0) == 0);
@@ -942,6 +986,7 @@ int main(int argc, char **argv) {
             );
             uint64_t second_ctx = 0;
             assert(comm_alloc_domain_windows(h, second_id, ranks, 2, 0, 4096, 2, &second_ctx, &base, &size) == 0);
+            assert(size == kHugePageBytes);
             assert(child_comms.size() == 2 && registrations.size() == 2);
             assert(comm_release_domain_windows(h, id, 2, 0) == 0);
             assert(destroy_calls == 1 && mappings.size() == saved && registrations.size() == 1 && unsafe_frees == 0);
