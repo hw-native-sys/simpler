@@ -24,6 +24,7 @@ from simpler import env_manager
 
 from .compile_paths import compiler_visible_path
 from .environment import PROJECT_ROOT
+from .platform_info import parse_platform
 from .pto_isa import ensure_pto_isa_root, read_pto_isa_pin
 from .toolchain import (
     Aarch64GxxToolchain,
@@ -185,28 +186,21 @@ class KernelCompiler:
         Initialize KernelCompiler.
 
         Args:
-            platform: Target platform ("a2a3" or "a2a3sim")
+            platform: Target platform registered in platform_info.PLATFORM_MAP
 
         Raises:
             ValueError: If platform is unknown
-            EnvironmentError: If ASCEND_HOME_PATH is not set for a2a3 platform
+            EnvironmentError: If ASCEND_HOME_PATH is not set for an onboard target
             FileNotFoundError: If required compiler not found
         """
         self.platform = platform
         self.project_root = PROJECT_ROOT
 
-        # Map platform to architecture directory
-        if platform in ("a2a3", "a2a3sim"):
-            self.platform_dir = self.project_root / "src" / "a2a3" / "platform"
-        elif platform in ("a5", "a5sim"):
-            self.platform_dir = self.project_root / "src" / "a5" / "platform"
-        elif platform == "wsesim":
-            self.platform_dir = self.project_root / "src" / "wse" / "platform"
-        else:
-            raise ValueError(f"Unknown platform: {platform}")
+        arch, variant = parse_platform(platform)
+        self.platform_dir = self.project_root / "src" / arch / "platform"
 
         # Create toolchain objects based on platform
-        if platform in ("a2a3", "a5"):
+        if variant == "onboard":
             env_manager.ensure("ASCEND_HOME_PATH")
             self.ccec = CCECToolchain(platform)
             self.aarch64 = Aarch64GxxToolchain()
@@ -296,15 +290,7 @@ class KernelCompiler:
         Returns:
             List of include directory paths, in search order.
         """
-        # Map platform to runtime architecture
-        if self.platform in ("a2a3", "a2a3sim"):
-            arch = "a2a3"
-        elif self.platform in ("a5", "a5sim"):
-            arch = "a5"  # Phase 2: A5 uses A5 runtime
-        elif self.platform == "wsesim":
-            arch = "wse"
-        else:
-            arch = "a2a3"
+        arch = parse_platform(self.platform)[0]
 
         runtime_dir = str(self.project_root / "src" / arch / "runtime" / runtime_name / "runtime")
         runtime_common_dir = str(self.project_root / "src" / arch / "runtime" / runtime_name / "common")
@@ -329,7 +315,7 @@ class KernelCompiler:
         Also carries ``src/common/platform/include`` so kernel-facing runtime
         headers (e.g. ``intrinsic.h``) can pull shared platform headers like
         ``common/dma_workspace.h`` regardless of what the call site passes.
-        a2a3 and a5, including their simulators, also receive
+        a2a3, a5 and a6, including supported simulators, also receive
         ``src/<arch>/platform/include``.
         """
         platform_dirs = [str(self.platform_dir / "include")] if self.platform == "wsesim" else []
@@ -338,22 +324,24 @@ class KernelCompiler:
             str(self.project_root / "src" / "common" / "platform" / "include"),
             str(self.project_root / "src" / "common"),
         ]
-        if self.platform in ("a2a3", "a2a3sim", "a5", "a5sim"):
-            arch = self.platform.removesuffix("sim")
+        if self.platform != "wsesim":
+            arch = parse_platform(self.platform)[0]
             include_dirs.append(str(self.project_root / "src" / arch / "platform" / "include"))
         return include_dirs
 
     def _hardware_incore_compile_flags(self, core_type: str) -> list[str]:
         """Return the CCEC flags shared by hardware incore compilation and its cache key."""
         assert self.ccec is not None, "ccec toolchain is only available for hardware platforms"
-        backend = "IN_DIE" if self.platform == "a2a3" else "HNS_1825"
-        return [
+        flags = [
             *self.ccec.get_compile_flags(core_type=core_type),
             # The linker orders input sections, so kernel_entry needs its own section.
             "-ffunction-sections",
-            "-DPTO_RDMA_SUPPORTED",
-            f"-DPTO_RDMA_BACKEND_{backend}_SUPPORTED",
         ]
+        # Only enable RDMA on platforms with a supported PTO-ISA backend.
+        backend = {"a2a3": "IN_DIE", "a5": "HNS_1825"}.get(self.platform)
+        if backend is not None:
+            flags.extend(["-DPTO_RDMA_SUPPORTED", f"-DPTO_RDMA_BACKEND_{backend}_SUPPORTED"])
+        return flags
 
     @staticmethod
     def _pto_isa_include_dirs(pto_isa_root: str) -> list[str]:
@@ -386,15 +374,7 @@ class KernelCompiler:
         Returns:
             (include_dirs, source_files) — both as absolute paths, or ([], [])
         """
-        # Map platform to runtime architecture
-        if self.platform in ("a2a3", "a2a3sim"):
-            arch = "a2a3"
-        elif self.platform in ("a5", "a5sim"):
-            arch = "a5"  # Phase 2: A5 uses A5 runtime
-        elif self.platform == "wsesim":
-            arch = "wse"
-        else:
-            arch = "a2a3"
+        arch = parse_platform(self.platform)[0]
 
         config_path = self.project_root / "src" / arch / "runtime" / runtime_name / "build_config.py"
         if not config_path.is_file():
@@ -518,7 +498,11 @@ class KernelCompiler:
         }
 
     def incore_compile_cache_token(self, core_type: str) -> dict[str, object]:
-        """Describe the compiler inputs shared by identical incore sources."""
+        """Describe the compiler inputs shared by identical incore sources.
+
+        Raises:
+            ValueError: If a hardware core_type is neither "aic" nor "aiv".
+        """
         if self.platform.endswith("sim"):
             incore = self.gxx15
             flags = self._sim_incore_compile_flags(core_type)
@@ -773,8 +757,8 @@ class KernelCompiler:
     ) -> bytes:
         """
         Compile a kernel source file. Dispatches based on platform:
-        - a2a3: Uses ccec compiler (requires pto_isa_root), then links
-        - a2a3sim: Uses compile_incore_sim (g++-15)
+        - Onboard: compile with ccec (requires pto_isa_root), then link
+        - Simulation: compile with g++-15
 
         Args:
             source_path: Path to kernel source file (.cpp)
@@ -790,15 +774,16 @@ class KernelCompiler:
 
         Raises:
             FileNotFoundError: If source file or PTO-ISA headers not found
-            ValueError: If pto_isa_root is not provided (for a2a3) or core_type is invalid
+            ValueError: On hardware, if pto_isa_root is missing or core_type is neither "aic" nor "aiv".
             RuntimeError: If compilation fails
         """
         incore_toolchain = self._get_toolchain(
             {
                 "a2a3": ToolchainType.CCEC,
                 "a2a3sim": ToolchainType.HOST_GXX_15,
-                "a5": ToolchainType.CCEC,  # Phase 1: A5 uses same as A2A3
-                "a5sim": ToolchainType.HOST_GXX_15,  # Phase 1: A5sim uses same as A2A3sim
+                "a5": ToolchainType.CCEC,
+                "a5sim": ToolchainType.HOST_GXX_15,
+                "a6": ToolchainType.CCEC,
                 "wsesim": ToolchainType.HOST_GXX_15,
             },
         )
@@ -822,11 +807,6 @@ class KernelCompiler:
         if pto_isa_root is None:
             raise ValueError("pto_isa_root is required for incore compilation")
 
-        # Generate output path
-        output_path = self._make_temp_path(
-            prefix=f"{os.path.basename(source_path)}.incore_", suffix=".o", build_dir=build_dir
-        )
-
         # Build command from toolchain
         cmd = [self.ccec.cxx_path, *self._hardware_incore_compile_flags(core_type)]
         for include_dir in self._pto_isa_include_dirs(pto_isa_root):
@@ -843,6 +823,9 @@ class KernelCompiler:
             for inc_dir in extra_include_dirs:
                 cmd.append(f"-I{compiler_visible_path(inc_dir)}")
 
+        output_path = self._make_temp_path(
+            prefix=f"{os.path.basename(source_path)}.incore_", suffix=".o", build_dir=build_dir
+        )
         cmd.extend(["-o", output_path, str(compiler_visible_path(source_path))])
 
         # Execute compilation

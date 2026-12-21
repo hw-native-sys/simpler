@@ -170,13 +170,17 @@ class CCECToolchain(Toolchain):
             raise FileNotFoundError(f"ccec linker not found: {self.linker_path}")
 
     def get_compile_flags(self, core_type: str = "aiv", **kwargs) -> list[str]:
-        # A5 uses dav-c310 architecture, A2A3 uses dav-c220
-        if self.platform in ("a5", "a5sim"):
+        if core_type not in ("aic", "aiv"):
+            raise ValueError(f"Invalid hardware core_type {core_type!r}. Expected 'aic' or 'aiv'.")
+
+        if self.platform == "a6":
+            arch = "dav-920r1-vec" if core_type == "aiv" else "dav-920r1-cube"
+        elif self.platform in ("a5", "a5sim"):
             arch = "dav-c310-vec" if core_type == "aiv" else "dav-c310-cube"
         elif self.platform in ("a2a3", "a2a3sim"):
             arch = "dav-c220-vec" if core_type == "aiv" else "dav-c220-cube"
         else:
-            raise ValueError(f"Unknown platform: {self.platform}. Supported: a2a3, a2a3sim, a5, a5sim")
+            raise ValueError(f"Unknown platform: {self.platform}. Supported: a2a3, a2a3sim, a5, a5sim, a6")
 
         flags = [
             "-c",
@@ -200,13 +204,9 @@ class CCECToolchain(Toolchain):
             "-cce-aicore-dcci-insert-for-scalar=false",
             "-DMEMORY_BASE",
         ]
-        # A5 hardware only: enable VF alias analysis between loop iterations.
-        # a5sim uses Gxx15Toolchain (KernelCompiler leaves self.ccec unset), so this
-        # LLVM option does not apply there. Stricter inter-iteration AA constrains
-        # BiSheng VF fusion scale/correctness; BiSheng plans to make this always-on
-        # later, so pin it for A5 CCEC builds now.
-        if self.platform == "a5":
-            # The A5 text-only loader cannot retain CANN's switch jump tables in .rodata.
+        # Pin inter-iteration alias analysis for BiSheng VF fusion on A5 and A6.
+        if self.platform in ("a5", "a6"):
+            # The text-only loader cannot retain CANN's switch jump tables in .rodata.
             flags.extend(["-fno-jump-tables", "-mllvm", "-cce-vf-aa-between-iters=true"])
         return flags
 

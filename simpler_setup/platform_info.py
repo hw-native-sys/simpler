@@ -23,6 +23,7 @@ PLATFORM_MAP: dict[str, tuple[str, str]] = {
     "a2a3sim": ("a2a3", "sim"),
     "a5": ("a5", "onboard"),
     "a5sim": ("a5", "sim"),
+    "a6": ("a6", "onboard"),
     "wsesim": ("wse", "sim"),
 }
 
@@ -31,7 +32,7 @@ _REVERSE_MAP: dict[tuple[str, str], str] = {v: k for k, v in PLATFORM_MAP.items(
 # These platforms initialize L3 chip contexts with the full set of local devices.
 DEVICE_GROUP_PLATFORMS = frozenset({"wsesim"})
 
-ARCHS = ("a2a3", "a5", "wse")
+ARCHS = ("a2a3", "a5", "a6", "wse")
 TARGETS = ("host", "aicpu", "aicore")
 
 

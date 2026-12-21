@@ -246,7 +246,72 @@ def test_incore_cache_includes_rdma_backend_by_architecture(monkeypatch, platfor
     assert compiler.incore_compile_cache_token("aiv") != default
 
 
-@pytest.mark.parametrize("platform", ["a5", "a2a3"])
+@pytest.fixture
+def stub_hardware_toolchains(monkeypatch, tmp_path):
+    from simpler_setup import kernel_compiler, toolchain  # noqa: PLC0415
+
+    (tmp_path / "bin").mkdir()
+    for name in ("ccec", "ld.lld"):
+        (tmp_path / "bin" / name).touch()
+    monkeypatch.setattr(toolchain.env_manager, "get", lambda name: str(tmp_path))
+    monkeypatch.setattr(toolchain.env_manager, "ensure", lambda name: None)
+    monkeypatch.setattr(toolchain, "_is_gcc", lambda path: True)
+    monkeypatch.setattr(kernel_compiler, "Aarch64GxxToolchain", object)
+    monkeypatch.setattr(kernel_compiler, "_executable_cache_identity", lambda path: path)
+
+
+@pytest.mark.usefixtures("stub_hardware_toolchains")
+@pytest.mark.parametrize("core_type", ["aivv", ""])
+def test_invalid_hardware_core_type_rejected_before_creating_object(tmp_path, core_type):
+    from simpler_setup.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    source = tmp_path / "kernel.cpp"
+    source.touch()
+    for platform in ("a2a3", "a5", "a6"):
+        compiler = KernelCompiler(platform)
+        with pytest.raises(ValueError, match="core_type"):
+            compiler.incore_compile_cache_token(core_type)
+        with pytest.raises(ValueError, match="core_type"):
+            compiler.compile_incore(str(source), core_type, pto_isa_root=str(tmp_path), build_dir=str(tmp_path))
+        assert not list(tmp_path.glob("*.o"))
+
+
+def test_wsesim_accepts_empty_incore_core_type(monkeypatch, tmp_path):
+    from simpler_setup.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    compiler = KernelCompiler("wsesim")
+    source = tmp_path / "kernel.cpp"
+    source.touch()
+    monkeypatch.setattr(compiler, "_compile_to_bytes", lambda *args, **kwargs: b"sim")
+    assert compiler.incore_compile_cache_token("")["core_type"] == ""
+    assert compiler.compile_incore(str(source), "", pto_isa_root=str(tmp_path), build_dir=str(tmp_path)) == b"sim"
+
+
+@pytest.mark.usefixtures("stub_hardware_toolchains")
+def test_incore_artifact_keys_separate_hardware_targets(monkeypatch, tmp_path):
+    from simpler_setup import kernel_compiler, scene_test_cache  # noqa: PLC0415
+
+    source = tmp_path / "kernel.cpp"
+    source.write_text('extern "C" void kernel_entry() {}\n')
+    monkeypatch.setattr(scene_test_cache, "KERNEL_CACHE_DIR", tmp_path / "cache")
+    for platform, arch in (("a2a3", "dav-c220"), ("a5", "dav-c310"), ("a6", "dav-920r1")):
+        compiler = kernel_compiler.KernelCompiler(platform)
+        for core, suffix in (("aic", "cube"), ("aiv", "vec")):
+            token = compiler.incore_compile_cache_token(core)
+            flags = token["flags"]
+            assert isinstance(flags, list)
+            target = f"{arch}-{suffix}"
+            assert f"--cce-aicore-arch={target}" in flags
+            if platform == "a6":
+                assert not any(flag.startswith("-DPTO_RDMA") for flag in flags)
+            metadata = {"platform": platform, "compiler": token}
+            key = scene_test_cache.compile_incore_artifact_key(metadata, source, [])
+            assert scene_test_cache.get_or_compile_incore(key, target.encode) == target.encode()
+            cached = scene_test_cache.get_or_compile_incore(key, lambda: pytest.fail("unexpected rebuild"))
+            assert cached == target.encode()
+
+
+@pytest.mark.parametrize("platform", ["a5", "a2a3", "a6"])
 @pytest.mark.parametrize("link_fails", [False, True])
 def test_incore_linker_orders_entry_and_cleans_up(monkeypatch, tmp_path, platform, link_fails):
     from simpler_setup import kernel_compiler  # noqa: PLC0415
