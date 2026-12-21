@@ -240,13 +240,19 @@ def test_started_peer_waits_for_busy_core_completion_or_failure(tmp_path, st_pla
     subprocess.run([str(probe), "predecessor", str(output)], check=True, timeout=20)
     records = json.loads((output / "chip_swimlane_records.json").read_text())["pe_records"]
     (published,) = [r["monotonic_ns"] for r in records if r["kind"] == "TASK_DONE" and r["task_id"] == 0]
-    waits = [r for r in records if r["kind"] == "WAIT_PREDECESSORS"]
+    group = [r for r in records if r["task_id"] == 1]
+    waits = [r for r in group if r["kind"] == "WAIT_PREDECESSORS"]
     assert {(r["core_id"], r["pe_id"]) for r in waits} == set(peers)
-    for core, pe in peers:
-        assert any(
-            r["core_id"] == core
-            and r["pe_id"] == pe
-            and r["monotonic_ns"] <= published <= r["monotonic_ns"] + r["duration_ns"]
-            for r in waits
-        )
-    assert all(r["monotonic_ns"] >= published for r in records if r["kind"] == "READY" and r["task_id"] == 1)
+    # Timed waits alternate with unlocked acquire checks. The producer
+    # can finish during either phase, before the consumer becomes ready.
+    blocked = {
+        (r["core_id"], r["pe_id"])
+        for r in group
+        if r["kind"] in ("WAIT_PREDECESSORS", "CHECK_PREDECESSORS")
+        and r["monotonic_ns"] <= published <= r["monotonic_ns"] + r["duration_ns"]
+    }
+    assert blocked == set(peers)
+    assert all(r["monotonic_ns"] <= published for r in waits)
+    ready = [r for r in group if r["kind"] == "READY"]
+    assert sorted((r["core_id"], r["pe_id"]) for r in ready) == sorted([busy_pe, *peers])
+    assert all(r["monotonic_ns"] >= published for r in ready)
