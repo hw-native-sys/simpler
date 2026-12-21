@@ -20,6 +20,7 @@ from simpler import Worker
 from simpler.task_interface import DataType
 
 from simpler_setup.kernel_compiler import KernelCompiler
+from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.shared_gm import program
 from tests.st.wse.host_build_graph.shared_gm.test_gm_grants import read
 from tests.st.wse.host_build_graph.shared_sram.program import upload
@@ -27,7 +28,6 @@ from tests.st.wse.host_build_graph.shared_sram.program import upload
 pytestmark = [
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(4, aligned=True),
 ]
 
 
@@ -41,7 +41,8 @@ def verify_lifetime(platform, devices):
     try:
         worker.init()
         memory = worker.device_memory(worker_id=0)
-        target = worker.device_memory(worker_id=1)
+        consumer = len(devices) - 1
+        target = worker.device_memory(worker_id=consumer)
         memory.alloc_local([2], shape=(128,), dtype=DataType.INT32)
         target.alloc_local([6], shape=(128,), dtype=DataType.INT32)
         source = memory.alloc_local([2], shape=(1024,), dtype=DataType.INT32)[0]
@@ -57,7 +58,7 @@ def verify_lifetime(platform, devices):
         args = program.arguments(binding, source, 3)
 
         def root(orch, _args, _config):
-            orch.submit_next_level(entry, args, worker=1)
+            orch.submit_next_level(entry, args, worker=consumer)
 
         handle = worker.submit(root)
         with selectors.DefaultSelector() as poller:
@@ -65,7 +66,7 @@ def verify_lifetime(platform, devices):
             assert poller.select(30), "native DMA submission was not observed"
         pid = int.from_bytes(os.read(arrival_read, 8), sys.byteorder)
         assert pid, "DMA completed before the test released the engine"
-        assert pid == worker._chip_pids[1]
+        assert pid == worker._chip_pids[consumer]
         with pytest.raises(RuntimeError, match="in.flight|in flight|referenced|busy"):
             memory.free_local([source])
         with pytest.raises(TimeoutError):
@@ -83,9 +84,7 @@ def verify_lifetime(platform, devices):
             os.close(fd)
 
 
-def test_cross_device_dma_holds_real_source_through_copy_and_wait_timeout(
-    tmp_path, st_platform, st_device_ids, pytestconfig
-):
+def _check_lifetime(tmp_path, st_platform, devices, pytestconfig):
     compiler = KernelCompiler(st_platform)
     library = tmp_path / "copy_gate.so"
     subprocess.run(
@@ -104,10 +103,9 @@ def test_cross_device_dma_holds_real_source_through_copy_and_wait_timeout(
     )
     env = dict(os.environ)
     env["LD_PRELOAD"] = str(library) + (":" + env["LD_PRELOAD"] if env.get("LD_PRELOAD") else "")
-    devices = [st_device_ids[0], st_device_ids[3]]
     # A wheel installation does not add the checkout's test helpers to sys.path.
     result = subprocess.run(
-        [sys.executable, "-m", "tests.st.wse.host_build_graph.dma.test_dma_lifetime", st_platform, *map(str, devices)],
+        [sys.executable, "-m", __spec__.name, st_platform, str(RuntimeBuilder._LIB_DIR), *map(str, devices)],
         cwd=pytestconfig.rootpath,
         env=env,
         capture_output=True,
@@ -118,5 +116,21 @@ def test_cross_device_dma_holds_real_source_through_copy_and_wait_timeout(
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.device_count(1)
+def test_cross_core_dma_holds_real_source_through_copy_and_wait_timeout(
+    tmp_path, st_platform, st_device_ids, pytestconfig
+):
+    _check_lifetime(tmp_path, st_platform, st_device_ids, pytestconfig)
+
+
+@pytest.mark.device_count(4, aligned=True)
+@pytest.mark.usefixtures("shared_domain_profile")
+def test_cross_device_dma_holds_real_source_through_copy_and_wait_timeout(
+    tmp_path, st_platform, st_device_ids, pytestconfig
+):
+    _check_lifetime(tmp_path, st_platform, [st_device_ids[0], st_device_ids[3]], pytestconfig)
+
+
 if __name__ == "__main__":
-    verify_lifetime(sys.argv[1], [int(value) for value in sys.argv[2:]])
+    RuntimeBuilder._LIB_DIR = Path(sys.argv[2])
+    verify_lifetime(sys.argv[1], [int(value) for value in sys.argv[3:]])

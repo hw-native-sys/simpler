@@ -92,7 +92,7 @@ def verify_rollback(platform, devices):
 pytestmark = [
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(8, aligned=True),
+    pytest.mark.device_count(3, aligned=True),
 ]
 
 
@@ -113,7 +113,7 @@ def test_partial_native_map_failure_restores_aliases_and_allows_same_name_retry(
         check=True,
         timeout=90,
     )
-    devices = [st_device_ids[3], st_device_ids[0], st_device_ids[4]]
+    devices = [st_device_ids[2], st_device_ids[0], st_device_ids[1]]
     env = dict(os.environ)
     env["LD_PRELOAD"] = str(library) + (":" + env["LD_PRELOAD"] if env.get("LD_PRELOAD") else "")
     result = subprocess.run(

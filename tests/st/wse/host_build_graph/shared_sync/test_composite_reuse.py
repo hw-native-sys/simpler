@@ -15,6 +15,7 @@ import pytest
 from tests.st.wse.host_build_graph.shared_sync import reuse_program
 
 pytestmark = [
+    pytest.mark.usefixtures("shared_domain_profile"),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
     pytest.mark.device_count(8, aligned=True),

@@ -23,7 +23,7 @@ from tests.st.wse.host_build_graph.scene_helpers import build_callable
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
-BLOCK_BEGIN, BLOCK_END, TASK_DONE = 4, 5, 6
+PE_READY, BLOCK_BEGIN, BLOCK_END, TASK_DONE = 2, 4, 5, 6
 
 
 @lru_cache
@@ -265,3 +265,51 @@ def test_pe_calendar_matches_kernel_identity_and_waits(tmp_path, st_platform, st
     assert sorted(actual) == sorted(row[:4] for row in planned)
     for event in starts:
         assert all(completed[parent] < event["seq"] for parent in calendar["waits"][event["task"]])
+
+
+def test_120_blocks_on_one_144_core_device(tmp_path, st_platform, st_device_ids):
+    # Logical block indices differ from physical Core IDs, leaving C90–C113 idle.
+    cores = [*range(114, 144), *range(90)]
+    kernel = build_callable(
+        st_platform,
+        Path(__file__).parent / "kernels",
+        "pe_subset.cpp",
+        [D.OUT] * len(cores) + [D.SCALAR] * len(cores),
+        [("pe_identity.cpp", [D.OUT])],
+    )
+    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0])
+    try:
+        worker.init()
+        memory = worker.device_memory()
+        with pytest.raises((ValueError, IndexError)):
+            memory.get_base_addr(coreid=144)
+        args = TaskArgs()
+        output = torch.full((4, 4), -1, dtype=torch.int64)
+        for core in cores:
+            window = memory.get_base_addr(coreid=core)
+            worker.copy_to(window, output)
+            args.add_tensor(window.tensor(shapes=(4, 4), dtype=DataType.INT64), TensorArgType.OUTPUT_EXISTING)
+        for core in cores:
+            args.add_scalar(core)
+        config = CallConfig()
+        config.output_prefix = str(tmp_path)
+        worker.run(worker.register(kernel), args, config)
+        for core in cores:
+            worker.copy_from(output, memory.get_base_addr(coreid=core))
+            assert output[:, :2].tolist() == [[core, pe] for pe in range(4)]
+    finally:
+        worker.close()
+
+    header, *events = map(json.loads, (tmp_path / "wse_events.jsonl").read_text().splitlines())
+    assert header["core_count"] == 144
+    ready = sorted((event["core"], event["pe"]) for event in events if event["kind"] == PE_READY)
+    assert ready == [(core, pe) for core in range(144) for pe in range(4)]
+    assert_calendar_matches_dispatch(tmp_path, header, events)
+    calendar = json.loads((tmp_path / "calendar.json").read_text())
+    expected = [[] for _ in range(144)]
+    for block, core in enumerate(cores):
+        expected[core].append(block)
+    assert [[row["block"] for row in queue] for queue in calendar["cores"]] == expected
+    assert len(calendar["pes"]) == 144
+    for core, queues in enumerate(calendar["pes"]):
+        assert [[row["block"] for row in queue] for queue in queues] == [expected[core]] * 4

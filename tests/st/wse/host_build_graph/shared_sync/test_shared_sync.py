@@ -21,6 +21,7 @@ from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.shared_sync import program
 
 pytestmark = [
+    pytest.mark.usefixtures("shared_domain_profile"),
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
     pytest.mark.device_count(4, aligned=True),

@@ -1,10 +1,13 @@
 # WSE test configurations
 
-The shared default remains 36 Cores per reticle, with 4 PEs per Core.
-`l25_c1_reuse_30core.json` is the independent original-size L25 acceptance
-model: 30 Cores per reticle, four reticles and 120 Cores in total. Each Core
-has 100 MiB SRAM with 256 KiB reserved for the runtime. Other settings match
-the shared default.
+The standard runtime provides one 144-Core Device per L2 with four PEs
+per Core and one GM domain per Device. Select a subset such as 120 Cores
+through Block placement on that runtime.
+
+The existing `l25_c1_reuse_30core.json` model supports tests that require
+four L2 Devices in one GM domain, including the original DSv4.1 deployment.
+Each Device in that model has 30 Cores. Both models provide 100 MiB of
+SRAM per Core with 256 KiB reserved for the runtime.
 
 The configuration is a CMake input selected explicitly through
 `SIMPLER_WSE_CONFIG_FILE`, not a setting modified while Workers are running.
@@ -25,7 +28,7 @@ python -m tests.st.wse.build_profile \
 
 This builds the 30-Core Host runtime and checks that Core0 through Core29 have
 valid memory windows, Core30 is rejected, and Core29 supports a real memory
-roundtrip. Ordinary 36-Core tests continue to use the canonical runtime.
+roundtrip. Ordinary 144-Core tests continue to use the canonical runtime.
 
 Migration validation scripts select the same explicit model:
 

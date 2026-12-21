@@ -18,7 +18,9 @@ from simpler import Worker
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
+from simpler_setup.runtime_builder import RuntimeBuilder
 from simpler_setup.tools.wse.group_trace import generate_group_trace
+from tests.st.wse.build_profile import L25_CONFIG, build_profile
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph")]
@@ -167,6 +169,7 @@ def run_case(output, platform="wsesim"):
         worker.close()
 
 
+@pytest.mark.usefixtures("shared_domain_profile")
 def test_native_linx_device_groups_block_dma(tmp_path, st_platform):
     run_case(tmp_path, st_platform)
 
@@ -174,4 +177,6 @@ def test_native_linx_device_groups_block_dma(tmp_path, st_platform):
 if __name__ == "__main__":
     import sys
 
-    print(json.dumps(run_case(Path(sys.argv[1]).resolve()), indent=2))
+    output = Path(sys.argv[1]).resolve()
+    RuntimeBuilder._LIB_DIR = Path(build_profile(L25_CONFIG, output / "runtime")["lib_dir"])
+    print(json.dumps(run_case(output), indent=2))

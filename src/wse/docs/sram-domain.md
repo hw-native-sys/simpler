@@ -1,8 +1,14 @@
 # Same-domain SRAM addressing
 
-The memory domain is determined by the **physical** Device ID divided by the
-configured `devices_per_gm_domain` (default four), independently of the L3 child
-order. Each L2 context maps its home GM and the application SRAM of participating
+Each default Device has its own GM domain. A single L2 can address all
+144 local Core windows. With two Devices, reading another Device's KV page
+requires an [explicit GM grant](sram.md). SRAM, synchronization words, Groups
+and DMA stay within each Device.
+
+The cross-Device SRAM examples below use the
+[shared-domain test model](../../../tests/st/wse/configs/README.md).
+For this model the physical Device ID divided by `devices_per_gm_domain`
+determines the domain, independently of the L3 child order. Each L2 context maps its home GM and the application SRAM of participating
 Devices in that domain. Missing Devices retain reserved address spacing with
 inaccessible SRAM and Kernel Sync pages. Lookup, DMA and diagnostics expose only
 active members. A standalone L2 has only its own Device. Each Device still

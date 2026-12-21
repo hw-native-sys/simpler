@@ -56,19 +56,22 @@ LINX CPU instruction set. The cache key includes compiler flags and kernel heade
 
 The device model is defined by
 [`platform/config/default_simulation.json`](../platform/config/default_simulation.json).
-The default has 36 Cores (Core 0 through Core 35), four PEs per Core, and 100 MiB SRAM per Core, including
-a 256 KiB runtime reservation. Change this build input and rebuild to use another
-fixed device model. Configuration is not changed through Python during execution.
+One L2 Worker runs one Device with 144 Cores (0–143) and four PEs per Core.
+Each Core has 100 MiB of Local SRAM, including a 256 KiB runtime reservation.
+The Device owns 64 GiB of GM, a 512 KiB Kernel Sync region and a separate
+512 KiB Calendar Sync region. Each Core's four PEs share one DMA engine.
 
-An alternate immutable build input can be selected with the CMake file parameter
-`SIMPLER_WSE_CONFIG_FILE`. Keep its build cache and runtime libraries separate
-from the default build. The L25 30-Core acceptance model and an explicit test
-build/run entry are documented in
+Every launch starts all 576 PEs. Placement selects the PEs that execute each
+Block. A PE with an empty calendar runs no kernel. For example, the
+[120-Block test](../../../tests/st/wse/host_build_graph/calendar/test_calendar.py)
+uses Cores 114–143 and 0–89 in that order. The remaining 24 Cores are idle.
+Qwen TP36 uses a smaller subset of the same Device.
+
+The model is fixed at build time. Alternate test models select
+`SIMPLER_WSE_CONFIG_FILE` in an isolated build, as described in
 [WSE test configurations](../../../tests/st/wse/configs/README.md).
-The shared default remains 36 Cores.
 
-Worker initialization maps local SRAM, the GM domain shared by four Device IDs,
-and the two synchronization regions on each Device. At L2 the Host selects the initialized Device with
+At L2 the Host selects the initialized Device with
 `memory = worker.device_memory()`, then queries `memory.get_base_addr(coreid=...)`
 or `memory.get_base_addr(memory="global")`. At L3 the selector requires a child rank.
 A kernel obtains its synchronization region from its execution context with

@@ -340,3 +340,8 @@ def test_sram_default_config_generation(tmp_path):
     path.write_text(json.dumps(config))
     rejected = subprocess.run(command, check=False, capture_output=True, text=True, timeout=60)
     assert rejected.returncode != 0 and "array must match core_count" in rejected.stderr
+
+    config["hardware"].update(core_count=145, sram_bytes_per_core=4096)
+    path.write_text(json.dumps(config))
+    rejected = subprocess.run(command, check=False, capture_output=True, text=True, timeout=60)
+    assert rejected.returncode != 0 and "core_count exceeds compiled capability" in rejected.stderr

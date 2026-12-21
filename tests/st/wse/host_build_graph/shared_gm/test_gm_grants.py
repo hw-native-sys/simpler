@@ -28,7 +28,7 @@ from . import program
 pytestmark = [
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(8, aligned=True),
+    pytest.mark.device_count(3, aligned=True),
 ]
 
 
@@ -45,7 +45,7 @@ def read(worker, address, nbytes):
     "mode", [0, 1, 2, 3], ids=["read-reuse-revoke", "write-upgrade", "implicit-query", "foreign-dma"]
 )
 def test_explicit_cross_domain_gm_grant(tmp_path, st_platform, st_device_ids, mode, capfd):
-    devices = [st_device_ids[3], st_device_ids[0], st_device_ids[4]]
+    devices = [st_device_ids[2], st_device_ids[0], st_device_ids[1]]
     worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
     entry = program.register(worker, st_platform)
     try:
@@ -113,7 +113,7 @@ def test_grant_release_drains_a_gated_kernel_before_unmapping(tmp_path, st_platf
         level=3,
         platform=st_platform,
         runtime="host_build_graph",
-        device_ids=[st_device_ids[3], st_device_ids[0], st_device_ids[4]],
+        device_ids=[st_device_ids[2], st_device_ids[0], st_device_ids[1]],
         num_sub_workers=0,
     )
     entry = worker.register(
@@ -183,7 +183,7 @@ def test_grant_release_drains_a_gated_kernel_before_unmapping(tmp_path, st_platf
 
 
 def test_grant_configuration_and_reader_permissions_are_immutable(st_platform, st_device_ids):
-    devices = [st_device_ids[3], st_device_ids[0], st_device_ids[4]]
+    devices = [st_device_ids[2], st_device_ids[0], st_device_ids[1]]
     with Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0
     ) as worker:
@@ -262,7 +262,7 @@ def test_grant_configuration_and_reader_permissions_are_immutable(st_platform, s
 
 
 def test_two_granted_pages_keep_distinct_offsets_across_repeated_batches(tmp_path, st_platform, st_device_ids):
-    devices = [st_device_ids[3], st_device_ids[0], st_device_ids[4]]
+    devices = [st_device_ids[2], st_device_ids[0], st_device_ids[1]]
     worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
     entry = program.register(worker, st_platform)
     try:

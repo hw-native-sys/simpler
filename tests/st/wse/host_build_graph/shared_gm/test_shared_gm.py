@@ -34,11 +34,10 @@ def hardware_spec():
     return json.loads(config.read_text())["hardware"]
 
 
-def shared_devices():
-    width = hardware_spec()["devices_per_gm_domain"]
-    if width == 1:
-        pytest.skip("This WSE configuration has only one device per GM domain")
-    return width + 1, width
+@pytest.fixture
+def shared_devices(shared_domain_profile, st_device_ids):
+    assert shared_domain_profile["hardware"]["devices_per_gm_domain"] == len(st_device_ids)
+    return st_device_ids[1], st_device_ids[0]
 
 
 def make_worker(platform, devices):
@@ -73,7 +72,7 @@ def submit_kernel(worker, rank, handle, source, source_words, destination, resul
     worker.submit(submit).wait(timeout=120)
 
 
-def run_case(output, devices, platform="wsesim", *, chip_level=1):
+def run_case(output, devices, platform="wsesim", *, chip_level=1, hardware=None):
     output.mkdir(parents=True, exist_ok=True)
     writer = build_callable(
         platform,
@@ -82,7 +81,8 @@ def run_case(output, devices, platform="wsesim", *, chip_level=1):
         [D.IN, D.OUT],
         [("write_kv.cpp", [D.IN, D.OUT])],
     )
-    hardware = hardware_spec()
+    if hardware is None:
+        hardware = hardware_spec()
     width = hardware["devices_per_gm_domain"]
     domains = [device // width for device in devices]
     shared = domains[0] == domains[1]
@@ -312,11 +312,21 @@ def test_dma_rejects_mapped_peer_kv(st_platform, capfd):
         assert "DMA source must fit in home GM" in capfd.readouterr().err
 
 
-@pytest.mark.parametrize("same_domain", [True, False], ids=["reversed-shared-kv", "domain-boundary"])
-def test_kv_across_devices(tmp_path, same_domain, st_platform, request):
-    width = hardware_spec()["devices_per_gm_domain"]
-    devices = shared_devices() if same_domain else (width - 1, width)
-    run_case(tmp_path, devices, st_platform, chip_level=requested_chip_level(request, 1))
+@pytest.mark.device_count(2)
+def test_kv_across_devices(tmp_path, st_device_ids, st_platform, request):
+    assert hardware_spec()["devices_per_gm_domain"] == 1
+    run_case(tmp_path, st_device_ids, st_platform, chip_level=requested_chip_level(request, 1))
+
+
+@pytest.mark.device_count(4, aligned=True)
+def test_reversed_shared_kv(tmp_path, shared_domain_profile, shared_devices, st_platform, request):
+    run_case(
+        tmp_path,
+        shared_devices,
+        st_platform,
+        chip_level=requested_chip_level(request, 1),
+        hardware=shared_domain_profile["hardware"],
+    )
 
 
 @pytest.mark.manual(["wsesim"])
@@ -335,9 +345,9 @@ def test_read_requires_mapped_gm_range(st_platform, missing_domain):
 
 
 @pytest.mark.manual(["wsesim"])
-def test_shared_domain_is_private_to_each_worker(st_platform):
-    devices = shared_devices()
-    with make_worker(st_platform, devices) as first, make_worker(st_platform, devices) as second:
+@pytest.mark.device_count(4, aligned=True)
+def test_shared_domain_is_private_to_each_worker(shared_devices, st_platform):
+    with make_worker(st_platform, shared_devices) as first, make_worker(st_platform, shared_devices) as second:
         first.init()
         second.init()
         staged = []
