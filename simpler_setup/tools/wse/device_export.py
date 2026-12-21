@@ -15,7 +15,7 @@ from html import escape
 from . import gm_report, memory_capture, whole_run
 from .capture_export import build_trace
 from .group_trace import append_barrier_events, append_domain_barriers
-from .memory_events import _dispatch_capture, append_memory_events
+from .memory_events import RUNTIME_PROCESS, _dispatch_capture, append_memory_events
 from .sync_events import protocol_writes, sync_write_words
 
 
@@ -132,10 +132,12 @@ def _merged(parts, capture_id, settings):
     }
 
 
-def _host_tracks(trace):
+def _process_wide_tracks(trace):
     events = trace["traceEvents"]
-    hosts = {e["pid"] for e in events if e["name"] == "process_name" and e["args"]["name"] == "WSE Host"}
-    return {**trace, "traceEvents": [e for e in events if e["pid"] in hosts]}
+    processes = {
+        e["pid"] for e in events if e["name"] == "process_name" and e["args"]["name"] in ("WSE Host", RUNTIME_PROCESS)
+    }
+    return {**trace, "traceEvents": [e for e in events if e["pid"] in processes]}
 
 
 def _report_path(directory, name):
@@ -161,7 +163,7 @@ def _compact_dispatch(stream, invocations, trace):
             raise ValueError("scheduler interval did not match exactly one captured PE invocation")
         activity.append(choices.pop(hits[0]))
     view = {**stream, "activity": activity, "kernel_scope_count": len(activity)}
-    # Host/DMA aggregates can span dispatches. The complete Device view owns them.
+    # Host, DMA and Runtime aggregates can span dispatches. The complete Device view owns them.
     enriched = {**trace, "metadata": trace["metadata"].copy(), "traceEvents": [e.copy() for e in trace["traceEvents"]]}
     return whole_run.add_to_trace(enriched, view, memory=stream["memory_capture"], sync=stream["sync_capture"])
 
@@ -171,7 +173,7 @@ def _chip_parts(stream, dispatches, capture, chip_level, labels):
     compact = "activity" in stream
     invocations = defaultdict(list)
     for row in stream.get("activity", []):
-        if row["actor"] == "pe":
+        if "task" in row:
             invocations[tuple(row[k] for k in ("task", "block", "core", "pe"))].append(row)
     pending = {i for i, row in enumerate(stream.get("accesses", [])) if row["actor"] != "host"}
     seen_scopes = set()
@@ -229,7 +231,7 @@ def export_chip_devices(directory, chip_level):
 
 
 def export_devices(directory, capture, *, memory, sync, chip_level):
-    """Retain process-wide Host copies and associate scheduled kernels with their actual dispatch."""
+    """Retain process-wide Host and Runtime traffic and pair kernels with their actual dispatch."""
     dispatches = _dispatches(directory, _local_pids(directory, capture))
     annotations = directory / "memory_annotations.json"
     labels = json.loads(annotations.read_bytes()) if annotations.is_file() else None
@@ -250,7 +252,9 @@ def export_devices(directory, capture, *, memory, sync, chip_level):
             }
         scopes = stream["kernel_scope_count"] if compact else len(stream["kernel_scopes"])
         host_copies = any(r["actor"] == "host" for r in stream.get("accesses", ()))
-        observed = compact or host_copies or (not chip_level and (scopes or sync))
+        observed = (
+            compact or host_copies or bool(stream.get("runtime_accesses")) or (not chip_level and (scopes or sync))
+        )
         native = (
             build_trace(
                 directory, stream, 0, barriers=not chip_level, folders=[folder for folder, _ in dispatches[device]]
@@ -259,7 +263,7 @@ def export_devices(directory, capture, *, memory, sync, chip_level):
             else None
         )
         if native is not None:
-            parts.append((device, {}, native if not chip_level or compact else _host_tracks(native)))
+            parts.append((device, {}, native if not chip_level or compact else _process_wide_tracks(native)))
         if chip_level:
             parts.extend(_chip_parts(stream, dispatches[device], capture, chip_level, labels))
         if compact and memory:

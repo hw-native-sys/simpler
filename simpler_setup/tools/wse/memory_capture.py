@@ -14,7 +14,7 @@ import os
 import subprocess
 import tempfile
 import uuid
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left, bisect_right, insort
 from operator import itemgetter
 from pathlib import Path
 
@@ -64,6 +64,10 @@ def _window_id(region):
     return region["memory"], storage
 
 
+def _window_extent(region):
+    return region["bytes"] + region.get("runtime_bytes", 0)
+
+
 class _Windows:
     def __init__(self):
         self.owner = None
@@ -74,6 +78,15 @@ class _Windows:
         self.history = []
         self.mapping_events = []
 
+    def _position(self, row):
+        base = row["base"]
+        at = bisect_right(self.bases, base)
+        if (at and self.bases[at - 1] + _window_extent(self.regions[at - 1]) > base) or (
+            at < len(self.bases) and base + _window_extent(row) > self.bases[at]
+        ):
+            raise ValueError("overlapping Worker memory windows")
+        return at
+
     def add(self, row):
         owner, base, length = (_uint(row, key) for key in ("owner", "base", "bytes"))
         core = row["core_id"]
@@ -81,16 +94,15 @@ class _Windows:
             raise ValueError("capture requires one Worker memory context")
         if type(core) is not int or core < -2 or not length:
             raise ValueError(f"invalid or duplicate window for core {core}")
-        at = bisect_right(self.bases, base)
-        if (at and self.bases[at - 1] + self.regions[at - 1]["bytes"] > base) or (
-            at < len(self.bases) and base + length > self.bases[at]
-        ):
-            raise ValueError("overlapping Worker memory windows")
         region: dict[str, str | int] = (
             {"memory": "global" if core == -1 else "sync"} if core < 0 else {"memory": "local", "core_id": core}
         )
         if "source_device_id" in row:
             region["source_device_id"] = _uint(row, "source_device_id")
+        if "runtime_bytes" in row:
+            if core < 0 or "source_device_id" in row:
+                raise ValueError("only an owned Core window can register Runtime SRAM")
+            region["runtime_bytes"] = _uint(row, "runtime_bytes")
         if core == -2:
             public = _uint(row, "app_bytes")
             if public > length:
@@ -111,6 +123,7 @@ class _Windows:
                     raise ValueError("GM grant exceeds its physical source capacity")
                 if any(previous.get("mapping_id") == region["mapping_id"] for previous in self.history):
                     raise ValueError("duplicate GM mapping identity")
+        at = self._position(row)
         if any(_window_id(other) == _window_id(region) for other in self.regions):
             raise ValueError(f"duplicate Worker memory window {_window_id(region)}")
         self.owner = owner
@@ -137,12 +150,14 @@ class _Windows:
         if self.closed or self.owner is None or _uint(row, "owner") != self.owner:
             raise ValueError("record outside its Worker memory context")
 
-    def location(self, address, length):
+    def location(self, address, length, *, runtime=False):
         index = bisect_right(self.bases, address) - 1
         offset = address - self.bases[index] if index >= 0 else 0
-        if index < 0 or not length or offset + length > self.regions[index]["bytes"]:
+        if index < 0 or not length or (not runtime and offset + length > self.regions[index]["bytes"]):
             raise ValueError(f"access at {address:#x} ({length} bytes) exceeds its memory window")
         region = self.regions[index]
+        if runtime and (offset < region["bytes"] or offset + length > _window_extent(region)):
+            raise ValueError(f"access at {address:#x} ({length} bytes) outside Core Runtime SRAM")
         if region["memory"] == "sync":
             if offset + length > region["app_bytes"]:
                 raise ValueError("access overlaps private calendar synchronization SRAM")
@@ -162,12 +177,13 @@ class _Windows:
         self.check_live(row)
         if row["op"] not in ("read", "write"):
             raise ValueError(f"unknown memory operation {row['op']!r}")
-        location = self.location(_uint(row, "addr"), _uint(row, "bytes"))
+        runtime = row["kind"] == "runtime"
+        location = self.location(_uint(row, "addr"), _uint(row, "bytes"), runtime=runtime)
         if row["op"] == "write" and location.get("read_only"):
             raise ValueError("write to a read-only GM grant")
         return {
             **location,
-            "actor": row["kind"],
+            "actor": row["actor"] if runtime else row["kind"],
             "op": row["op"],
             "monotonic_ns": _uint(row, "monotonic_ns"),
         }
@@ -235,6 +251,55 @@ class _Windows:
         if len(parts) > 1:
             event["ranges"] = [[p["offset"], p["bytes"]] for p in parts]
         return event
+
+
+class _RuntimeRecords:
+    """Core-resident Runtime traffic can precede and follow kernel scopes."""
+
+    def __init__(self, header, summary):
+        self.enabled = header.get("memory_capture", True) and header["tile_detail"] != "tile_only"
+        self.remote = header["mode"] == "remote"
+        self.sections = {}
+        self.accesses = None if summary else []
+        self.count = 0
+        self.traffic = {actor: {"read": 0, "write": 0} for actor in ("host", "pe")}
+
+    def accept(self, row, windows, activity):
+        if not self.enabled:
+            raise ValueError("Runtime record while Runtime memory collection is disabled")
+        event = windows.resolve(row)
+        actor, core, offset = event["actor"], event["core_id"], event["offset"]
+        end = offset + event["bytes"]
+        if actor == "host":
+            if event["op"] != "write":
+                raise ValueError("expected a Host write to Runtime SRAM")
+            section = row["section"]
+            if not isinstance(section, str) or not section:
+                raise ValueError("invalid Runtime section name")
+            event["section"] = section
+            # Each deployment publishes core_control first and allocates sections downwards.
+            if section == "core_control":
+                self.sections[core] = []
+            insort(self.sections.setdefault(core, []), (-offset, end, section))
+        elif actor == "pe":
+            event.update({key: _uint(row, key) for key in ("issuer_core_id", "pe_id", "pc")})
+            if event["issuer_core_id"] not in windows.cores or event["pe_id"] >= 4:
+                raise ValueError("invalid Runtime PE issuer")
+            sections = self.sections.get(core, ())
+            index = bisect_left(sections, (-offset,))
+            if index < len(sections) and end <= sections[index][1]:
+                event["section"] = sections[index][2]
+        else:
+            raise ValueError(f"invalid Runtime actor {actor!r}")
+        event["locality"] = _access_locality(event, None)
+        if self.remote and event["locality"] != "remote":
+            raise ValueError("unexpected local Runtime access in remote capture")
+        self.count += 1
+        self.traffic[actor][event["op"]] += event["bytes"]
+        if activity is not None:
+            activity.runtime(event)
+        if self.accesses is not None:
+            self.accesses.append(event)
 
 
 class _OperandGroup:
@@ -560,6 +625,7 @@ def _decode_stream(lines, expected_id, summary, projected, activity=None):  # no
                 ):
                     raise ValueError("sync-only capture requires sync and disabled memory settings")
                 kernel = _KernelRecords(windows, row, summary, projected, activity)
+                runtime = _RuntimeRecords(row, summary)
                 tasks = kernel.selected
                 header = row
             elif kind == "window":
@@ -578,6 +644,8 @@ def _decode_stream(lines, expected_id, summary, projected, activity=None):  # no
                 kernel.accept(row)
             elif kind == "host":
                 kernel.record_access(windows.resolve(row))
+            elif kind == "runtime":
+                runtime.accept(row, windows, activity)
             elif kind == "dma":
                 if tasks or projected:
                     raise ValueError("cannot attribute DMA completion to selected tasks")
@@ -593,6 +661,8 @@ def _decode_stream(lines, expected_id, summary, projected, activity=None):  # no
                 raw = {"pe": kernel.pe_records, "host": kernel.access_counts["host"], "tile": kernel.tile_records}
                 if dma_records or "dma_records" in row:
                     raw["dma"] = dma_records
+                if "runtime_records" in row or any("runtime_bytes" in region for region in windows.history):
+                    raw["runtime"] = runtime.count
                 if header.get("sync_capture"):
                     raw["sync"] = kernel.sync_count
                 elif "sync_records" in row and _uint(row, "sync_records") != 0:
@@ -606,10 +676,10 @@ def _decode_stream(lines, expected_id, summary, projected, activity=None):  # no
             raise ValueError(f"memory record {number}: {exc}") from exc
     if header is None or counts is None or not windows.closed:
         raise ValueError("incomplete capture: expected Worker windows, close and capture end")
-    return _decoded_documents(kernel, header, raw, counts)
+    return _decoded_documents(kernel, runtime, header, raw, counts)
 
 
-def _decoded_documents(kernel, header, raw, counts):
+def _decoded_documents(kernel, runtime, header, raw, counts):
     tasks = kernel.selected
     memory = header.get("memory_capture", True)
     common = {
@@ -642,6 +712,8 @@ def _decoded_documents(kernel, header, raw, counts):
         "sync_count": kernel.sync_count if header.get("sync_capture") else None,
         **({"observed_selected_tasks": sorted(tasks - kernel.unseen_tasks)} if tasks else {}),
     }
+    if runtime.enabled and "runtime" in raw:
+        totals["runtime_bytes"] = runtime.traffic
     if kernel.summary:
         if kernel.activity is not None:
             totals["activity"] = kernel.activity.finish()
@@ -659,6 +731,9 @@ def _decoded_documents(kernel, header, raw, counts):
             else {}
         ),
     }
+    if runtime.enabled and "runtime" in raw:
+        runtime.accesses.sort(key=itemgetter("monotonic_ns"))
+        events["runtime_accesses"] = runtime.accesses
     if kernel.projected:
         events["projected_tasks"] = sorted(kernel.projected)
         if memory:

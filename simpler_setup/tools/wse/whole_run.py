@@ -70,6 +70,16 @@ class _Activity:
         lane = row["issuer_core_id"], row["pe_id"]
         self._update(self.lanes[lane]["groups"], ("sync", row["op"], _target(row), row["order"]), row, row["bytes"])
 
+    def runtime(self, row, *, bucket=None):
+        actor = row["actor"]
+        core, pe = row.get("issuer_core_id"), row.get("pe_id")
+        key = ("runtime", actor, core, pe, bucket)
+        if key not in self.other:
+            self.other[key] = {"runtime": True, "actor": actor, "core": core, "pe": pe, "groups": {}}
+        path = "runtime_remote" if actor == "pe" and core != row["core_id"] else "runtime"
+        section = row.get("section", "Unknown section")
+        self._update(self.other[key]["groups"], (path, row["op"], _target(row), section), row, row["bytes"])
+
     @staticmethod
     def _update(groups, key, row, measured):
         ranges = row.get("ranges")
@@ -181,7 +191,7 @@ def _match_scopes(trace, summary, activity):
             kernels.setdefault(key, []).append((start, end, e))
     names = {}
     for row in activity:
-        if row["actor"] != "pe":
+        if "task" not in row:
             continue
         key = row["task"], row["block"], row["core"], row["pe"]
         candidates = kernels.get(key, [])
@@ -195,7 +205,7 @@ def _match_scopes(trace, summary, activity):
 
 
 def _observed_tracks(events, activity):
-    identities = {(r["actor"], r.get("core"), r.get("pe")) for r in activity}
+    identities = {(r["actor"], r.get("core"), r.get("pe")) for r in activity if not r.get("runtime")}
     name = "WSE · Observed accesses"
     pid = next((e["pid"] for e in events if e.get("name") == "process_name" and e["args"]["name"] == name), None)
     initialized = pid is not None
@@ -249,7 +259,11 @@ def add_to_trace(trace, summary, *, memory: bool | str = True, sync: bool = True
                 event["ts"] += (old_origin - origin) / 1000
         meta["timeline_origin_ns"] = origin
     pid, tracks = _observed_tracks(events, activity)
+    runtime = []
     for row in activity:
+        if row.get("runtime"):
+            runtime.append(row)
+            continue
         identity = row["actor"], row.get("core"), row.get("pe")
         for group in row["groups"]:
             is_sync = group["path"] == "sync"
@@ -302,6 +316,9 @@ def add_to_trace(trace, summary, *, memory: bool | str = True, sync: bool = True
         "measured_pe_scopes": summary["kernel_scope_count"],
         "aggregation": grouping,
     }
+    if runtime:
+        memory_events.append_runtime_tracks(trace, runtime, selection)
+        meta["wse_memory"]["runtime_aggregation"] = "issuer, section, direction and target Core across the recording"
     meta["wse_sync"] = {
         "sync_capture": summary["sync_capture"],
         "record_count": sync_count if summary["sync_capture"] else None,
@@ -384,7 +401,7 @@ def write_report(directory, summary, trace, *, output=None, annotations=None, wh
                     **group,
                     "first": group["first"] - origin,
                     "last": group["last"] - origin,
-                    "object": _annotate_bounds(group, indexes),
+                    "object": None if record.get("runtime") else _annotate_bounds(group, indexes),
                 }
             )
         rows.append(row)
@@ -404,6 +421,7 @@ def write_report(directory, summary, trace, *, output=None, annotations=None, wh
         "protocols": protocols,
         "raw_here": (directory / memory_capture.RAW).is_file(),
         "has_dma": bool(summary["raw_record_counts"].get("dma", 0)),
+        "runtime": "runtime_bytes" in summary,
         "rows": rows,
     }
     payload = json.dumps(info, separators=(",", ":"), ensure_ascii=False, allow_nan=False).replace("<", r"\u003c")

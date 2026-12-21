@@ -17,6 +17,12 @@ T *data(int64_t argument) {
     const auto &t = *reinterpret_cast<const Tensor *>(argument);
     return reinterpret_cast<T *>(t.buffer.addr) + t.start_offset;
 }
+
+// The same indexed load and store see both CPU stack addresses and traced windows.
+[[gnu::noinline]] void copy_lane(volatile uint32_t *dst, const volatile uint32_t *src, unsigned lane) {
+    dst[lane] = src[lane];
+}
+
 extern "C" void kernel_entry(int64_t *args) {
     using namespace pto;
     VecTileM16<int32_t, 1, 8> indices;
@@ -32,7 +38,16 @@ extern "C" void kernel_entry(int64_t *args) {
     MGATHER_MASK(values, source, indices, mask);
     TSTORE(output, values);
     MSCATTER_MASK(scattered, values, indices, mask);
-    auto *observed = data<uint32_t>(args[3]);
-    observed[0] = get_pe_id();
+    const auto pe = get_pe_id();
+    volatile auto *observed = data<uint32_t>(args[3]);
+    observed[0] = pe;
     observed[1] = pto::get_thread_idx();
+    observed[2] = get_core_id();
+    uint32_t scratch[4];
+    auto *sync = reinterpret_cast<uint32_t *>(get_kernel_sync_region(args).at(0, sizeof(scratch), alignof(uint32_t)));
+    auto *global = reinterpret_cast<uint32_t *>(args[4]) + 8;
+    copy_lane(scratch, data<uint32_t>(args[0]), pe);
+    copy_lane(sync, scratch, pe);
+    copy_lane(global, sync, pe);
+    copy_lane(observed, global, pe);
 }

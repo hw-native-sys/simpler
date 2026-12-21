@@ -347,6 +347,7 @@
       #issues li.error {
         color: #8d2019;
       }
+      #runtime-section[hidden],
       #sync-section[hidden],
       #region-controls[hidden],
       #core-mode[hidden] {
@@ -402,9 +403,34 @@
         <p id="replay-scope" hidden></p>
         <div class="metrics" id="metrics"></div>
       </header>
+      <section id="runtime-section" aria-labelledby="runtime-heading" hidden>
+        <div class="bar">
+          <h2 id="runtime-heading">Runtime SRAM</h2>
+          <span class="mono" id="runtime-totals"></span>
+        </div>
+        <details>
+          <summary id="runtime-count"></summary>
+          <p id="runtime-scope" class="muted"></p>
+          <div class="bar">
+            <div class="controls">
+              <label>Issuer <select id="runtime-issuer"><option value="">All</option></select></label>
+              <label>Section <select id="runtime-object"><option value="">All</option></select></label>
+            </div>
+            <div class="controls">
+              <button id="runtime-prev">Previous page</button><button id="runtime-next">Next page</button>
+              <small id="runtime-page"></small>
+            </div>
+          </div>
+          <div class="scroll">
+            <table><thead><tr><th>Issuer</th><th>Target</th><th>Section</th><th>Op</th><th>Accesses</th>
+              <th>Bytes</th><th>Offset bounds [start, end)</th><th>First / ns</th><th>Last / ns</th></tr></thead>
+              <tbody id="runtime-rows"></tbody></table>
+          </div>
+        </details>
+      </section>
       <section aria-labelledby="replay">
         <div class="bar">
-          <h2 id="replay">Memory access replay</h2>
+          <h2 id="replay">Application · Memory access replay</h2>
           <div class="legend" id="legend" aria-label="Application data categories"></div>
         </div>
         <div class="controls">
@@ -548,7 +574,7 @@
         weight: "Weights",
         kv_cache: "KV cache",
         activation: "Activations",
-        runtime_sync: "Runtime and synchronization",
+        runtime_sync: "App control and sync",
       };
       const paths = { local: "Local", remote: "Remote", global: "Global memory", host: "Host transfer" };
       const $ = (id) => document.getElementById(id);
@@ -635,11 +661,11 @@
         $("replay-scope").textContent = "Replay: " + scope
           + ". Placement shows writes from this selection and all recorded Host transfers. "
           + (data.replay_selection.task_id === undefined ? "" : "DMA completions carry no task ID and are excluded. ")
-          + "The synchronization table uses the same PE selection. Traffic totals and checks cover the decoded event file.";
+          + "The synchronization table uses the same PE selection. Application totals and checks cover the decoded event file.";
       }
       for (const [k, label] of [
-        ["read", "Remote reads"],
-        ["write", "Remote writes"],
+        ["read", "Application · Remote reads"],
+        ["write", "Application · Remote writes"],
       ]) {
         const col = node("div");
         col.append(
@@ -668,6 +694,54 @@
             textRow($("traffic-rows"), [name, paths[path], counts.read, counts.write]);
           }
         }
+      }
+      if (data.runtime_activity) {
+        $("runtime-section").hidden = false;
+        const groups = [], totals = {host: 0, read: 0, write: 0};
+        let count = 0;
+        for (const row of data.runtime_activity) {
+          for (const g of row.groups) {
+            groups.push({issuer: issuer(row), ...g});
+            totals[row.actor === "host" ? "host" : g.direction] += g.bytes;
+            count += g.count;
+          }
+        }
+        groups.sort((a, b) => a.first - b.first);
+        $("runtime-totals").textContent = `Host deployment ${totals.host} B · PE reads ${totals.read} B · PE writes ${totals.write} B`;
+        $("runtime-count").textContent = `Inspect ${count} Runtime accesses in ${groups.length} groups`;
+        const reserves = Object.entries(data.runtime_windows).map(([key, bytes]) =>
+          span(data.windows[key], data.windows[key] + bytes));
+        $("runtime-scope").textContent =
+          "Runtime records carry no task IDs. Core and PE filters apply across the run. Each Host deployment has its own row. "
+          + `PE rows group accesses by issuer, target, section and direction in ${data.runtime_bucket_ns / 1e6} ms windows. `
+          + "Times mark the first and last observations relative to the trace origin. Offset bounds can include gaps. "
+          + (new Set(reserves).size === 1 ? "Runtime reserve per Core " + reserves[0] + "." : "");
+        for (const [id, key] of [["runtime-issuer", "issuer"], ["runtime-object", "operation"]]) {
+          const values = [...new Set(groups.map(g => g[key]))].sort((a, b) => a.localeCompare(b, "en", {numeric: true}));
+          for (const value of values) $(id).add(new Option(value, value));
+        }
+        const size = 16;
+        let page = 0, visible = groups;
+        function renderRuntime() {
+          const first = page * size;
+          $("runtime-prev").disabled = page === 0;
+          $("runtime-next").disabled = first + size >= visible.length;
+          $("runtime-page").textContent = visible.length ? `${page + 1} / ${Math.ceil(visible.length / size)}` : "No matches";
+          $("runtime-rows").replaceChildren();
+          for (const g of visible.slice(first, first + size)) {
+            textRow($("runtime-rows"), [g.issuer, g.target, g.operation, g.direction, g.count, g.bytes,
+              `[${hex(g.low)}, ${hex(g.high)})`, g.first, g.last]);
+          }
+        }
+        $("runtime-issuer").onchange = $("runtime-object").onchange = () => {
+          const who = $("runtime-issuer").value, section = $("runtime-object").value;
+          visible = groups.filter(g => (!who || g.issuer === who) && (!section || g.operation === section));
+          page = 0;
+          renderRuntime();
+        };
+        $("runtime-prev").onclick = () => { page--; renderRuntime(); };
+        $("runtime-next").onclick = () => { page++; renderRuntime(); };
+        renderRuntime();
       }
       const sync = data.sync_accesses || [];
       const protocols = data.sync_protocols || [];

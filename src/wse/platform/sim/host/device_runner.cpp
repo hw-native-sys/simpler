@@ -141,6 +141,10 @@ extern "C" __attribute__((visibility("default"), noinline)) void wse_memory_wind
                  : "memory");
 }
 extern "C" __attribute__((visibility("default"), noinline)) void
+wse_memory_deploy(uint64_t owner, uint64_t address, uint64_t bytes, const char *section) {
+    asm volatile("" : : "r"(owner), "r"(address), "r"(bytes), "r"(section) : "memory");
+}
+extern "C" __attribute__((visibility("default"), noinline)) void
 wse_memory_peer_window(uint64_t owner, uint32_t device, int32_t core, uint64_t base, uint64_t bytes) {
     asm volatile("" : : "r"(owner), "r"(device), "r"(core), "r"(base), "r"(bytes) : "memory");
 }
@@ -210,6 +214,7 @@ void DeviceRunner::initialize_fixed_memory() {
         const auto cores = sram_.core_count();
         const auto sync = sram_.sync_region();
         const auto calendar = calendar_region(sync, cores);
+        const auto regions = sram_.regions();
         const auto windows = sram_.allocations();
         dma_engines_.reserve(cores);
         const auto home_gm = sram_.window(wse::GLOBAL_MEMORY);
@@ -222,7 +227,7 @@ void DeviceRunner::initialize_fixed_memory() {
         for (int32_t core = wse::GLOBAL_MEMORY; core < static_cast<int32_t>(sram_.core_count()); ++core) {
             const auto window = sram_.window(core);
             if (window.bytes) caller_device_buffers_.record(reinterpret_cast<void *>(window.base), window.bytes);
-            if (core >= 0 && window.bytes) wse_memory_window(owner, core, window.base, window.bytes, window.bytes, 0);
+            if (core >= 0) wse_memory_window(owner, core, window.base, regions[core].capacity, window.bytes, 0);
         }
         for (const auto &source : sram_.allocations())
             if (source.device_id != uint32_t(device_id_))
@@ -463,6 +468,13 @@ int DeviceRunner::prepare_execution(
     run->expected = descriptor->expected_tasks;
     completion_.reset(prepared->num_aicore);
     if (run->groups) run->groups->prepared();
+    if (capture_memory) {
+        // Each published section is one logical Host write to a Core's Runtime Reserve.
+        for (uint64_t i = 0; i < section_count; ++i) {
+            const auto &section = sections[i];
+            wse_memory_deploy(regions.front().base, section.address, section.bytes, wse_section_name(section.kind));
+        }
+    }
     active_run_ = std::move(run);
     rollback.dismiss();
     *out = std::move(prepared);

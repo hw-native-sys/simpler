@@ -8,12 +8,14 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "common/hardware_spec.h"
 #include "dr_api.h"
 #include "sync_operand.h"
 #include "drmgr.h"
 #include "drutil.h"
 #include "drwrap.h"
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <ctime>
 #include <cstring>
@@ -74,13 +76,15 @@ struct Transfer {
     }
 };
 struct Lane {
-    uintptr_t owner, core, pe, task, block;
+    uintptr_t owner, core, pe;
+    uintptr_t task{}, block{};
+    bool in_kernel{};
     Transfer tile{};
     WordAccess pending{};
     // Devices register all fixed windows before launching any PE kernel.
     std::vector<Window> windows{};
     std::string records{};
-    uint64_t pe_records{}, tile_records{}, sync_records{};
+    uint64_t pe_records{}, tile_records{}, sync_records{}, runtime_records{};
 };
 struct Session {
     void *mutex;
@@ -91,11 +95,21 @@ struct Session {
     bool memory, remote_only, sync;
     TileDetail detail;
     uint32_t home_domain{};
-    uint64_t host_records{0}, pe_records{0}, tile_records{0}, sync_records{0}, dma_records{0};
+    uint64_t host_records{0}, pe_records{0}, tile_records{0}, sync_records{0}, dma_records{0}, runtime_records{0};
 };
 Session *session;
 reg_id_t tls_register;
 uint tls_offset;
+
+struct TraceTls {
+    Lane *lane;
+    WordAccess *pending;
+    Lane *dynamic_tile;
+    uintptr_t start, last_chunk;
+};
+constexpr uint TLS_SLOTS = sizeof(TraceTls) / sizeof(void *);
+constexpr uint CHUNK_SHIFT = 6;
+constexpr uintptr_t CHUNK_BYTES = uintptr_t{1} << CHUNK_SHIFT;
 
 [[noreturn]] void fail(const char *message, app_pc pc = nullptr) {
     dr_fprintf(STDERR, "WSE memory capture failed: %s (pc=" PFX ")\n", message, pc);
@@ -139,17 +153,9 @@ void emit(Lane &who, const char *format, Args... args) {
     // Only release complete JSON lines; other PEs can flush between writes.
     if (who.records.size() >= 64 * 1024 && who.records.back() == '\n') flush_records(who);
 }
-Lane *&lane() {
+TraceTls &tls() {
     auto *base = static_cast<char *>(dr_get_dr_segment_base(tls_register));
-    return *reinterpret_cast<Lane **>(base + tls_offset);
-}
-Lane *&dynamic_tile() {
-    auto *base = static_cast<char *>(dr_get_dr_segment_base(tls_register));
-    return *reinterpret_cast<Lane **>(base + tls_offset + 2 * sizeof(void *));
-}
-WordAccess *&pending() {
-    auto *base = static_cast<char *>(dr_get_dr_segment_base(tls_register));
-    return *reinterpret_cast<WordAccess **>(base + tls_offset + sizeof(void *));
+    return *reinterpret_cast<TraceTls *>(base + tls_offset);
 }
 uintptr_t arg(void *wrap, int n) { return reinterpret_cast<uintptr_t>(drwrap_get_arg(wrap, n)); }
 uint64_t now() {
@@ -190,16 +196,18 @@ void register_window(const Window &w) {
     });
     windows.insert(next, w);
     emit(
-        "{\"kind\":\"window\",\"owner\":%llu,\"base\":%llu,\"bytes\":%llu,\"core_id\":%d", w.owner, w.base, w.bytes,
-        w.core
+        "{\"kind\":\"window\",\"owner\":%llu,\"base\":%llu,\"bytes\":%llu,\"core_id\":%d", w.owner, w.base,
+        w.core >= 0 ? w.app_bytes : w.bytes, w.core
     );
 }
 void window(void *wrap, void **) {
     Lock lock;
     const auto core = static_cast<int32_t>(arg(wrap, 1));
     const auto bytes = arg(wrap, 3);
-    Window w{arg(wrap, 0), arg(wrap, 2), bytes, core, core == -2 ? arg(wrap, 4) : bytes, core == -2 ? arg(wrap, 5) : 0};
+    Window w{arg(wrap, 0), arg(wrap, 2), bytes, core, arg(wrap, 4), arg(wrap, 5)};
     register_window(w);
+    if (w.core >= 0 && w.bytes > w.app_bytes && session->memory && session->detail != TileDetail::TILE_ONLY)
+        emit(",\"runtime_bytes\":%llu", w.bytes - w.app_bytes);
     if (w.core == -2) emit(",\"app_bytes\":%llu", w.app_bytes);
     emit("}\n");
 }
@@ -261,6 +269,24 @@ void close_window(void *wrap, void **) {
 bool intersects(const Window &w, uintptr_t addr, uintptr_t bytes) {
     return bytes && w.bytes && (addr >= w.base ? addr - w.base < w.bytes : w.base - addr < bytes);
 }
+void deploy(void *wrap, void **) {
+    if (session->remote_only || session->detail == TileDetail::TILE_ONLY) return;
+    Lock lock;
+    const auto owner = arg(wrap, 0), address = arg(wrap, 1), bytes = arg(wrap, 2);
+    for (const auto &w : session->windows) {
+        if (w.owner != owner || w.core < 0 || address < w.base + w.app_bytes || address - w.base >= w.bytes || !bytes ||
+            bytes > w.bytes - (address - w.base))
+            continue;
+        ++session->runtime_records;
+        emit(
+            "{\"kind\":\"runtime\",\"actor\":\"host\",\"owner\":%llu,\"op\":\"write\",\"addr\":%llu,"
+            "\"bytes\":%llu,\"monotonic_ns\":%llu,\"section\":\"%s\"}\n",
+            owner, address, bytes, now(), reinterpret_cast<const char *>(arg(wrap, 3))
+        );
+        return;
+    }
+    fail("Host deployment outside Runtime Reserve");
+}
 void copy(void *wrap, void **) {
     if (session->remote_only) return;
     Lock lock;
@@ -286,19 +312,17 @@ void scope_event(const Lane &who, const char *name) {
     const auto stamp = now();
     emit(format, name, who.owner, who.core, who.pe, who.task, who.block, stamp);
 }
-void enter(void *wrap, void **data) {
-    if (lane()) fail("nested PE kernel invocation");
-    if (session->memory) {
-        auto *module = dr_lookup_module(reinterpret_cast<app_pc>(arg(wrap, 5)));
-        if (!module || !dr_get_proc_address(module->handle, "wse_pto_memory_probe"))
-            fail("kernel ELF lacks WSE Tile capture support: compile it using the capture launcher");
-        dr_free_module_data(module);
-    }
-    auto *state = new (dr_thread_alloc(drwrap_get_drcontext(wrap), sizeof(Lane))) Lane{
-        arg(wrap, 0), uint32_t(arg(wrap, 1)), uint32_t(arg(wrap, 2)), uint32_t(arg(wrap, 3)), uint32_t(arg(wrap, 4))
-    };
+// A physical PE owns its window snapshot for the entire calendar, including
+// argument preparation and retirement outside any application kernel.
+void begin_execution(void *wrap, void **data) {
+    if (tls().lane) fail("nested PE execution");
+    const auto worker = static_cast<uint32_t>(arg(wrap, 1));
+    auto *state = new (dr_thread_alloc(drwrap_get_drcontext(wrap), sizeof(Lane)))
+        Lane{0, worker / wse::PE_PER_CORE, worker % wse::PE_PER_CORE};
     {
         Lock lock;
+        if (session->windows.empty()) fail("PE execution without Worker windows");
+        state->owner = session->windows.front().owner;
         if (session->memory) state->windows = session->windows;
         else
             std::copy_if(
@@ -308,24 +332,57 @@ void enter(void *wrap, void **data) {
                 }
             );
     }
+    // Cover every possible start of a fixed transfer that touches any registered window.
+    // Holes, reserved SRAM and the two edges still go through the exact window checks.
+    uintptr_t first = UINTPTR_MAX, end = 0;
+    for (const auto &w : state->windows) {
+        first = std::min(first, w.base);
+        end = std::max(end, w.base + w.bytes);
+    }
+    auto &local = tls();
+    local.start = first - std::min(first, CHUNK_BYTES - 1);
+    local.last_chunk = end > local.start ? (end - 1 - local.start) >> CHUNK_SHIFT : 0;
+    local.lane = state;
+    *data = state;
+}
+void enter(void *wrap, void **data) {
+    auto *state = tls().lane;
+    if (!state || state->in_kernel || state->owner != arg(wrap, 0) || state->core != uint32_t(arg(wrap, 1)) ||
+        state->pe != uint32_t(arg(wrap, 2)))
+        fail("inconsistent PE kernel invocation");
+    if (session->memory) {
+        auto *module = dr_lookup_module(reinterpret_cast<app_pc>(arg(wrap, 5)));
+        if (!module || !dr_get_proc_address(module->handle, "wse_pto_memory_probe"))
+            fail("kernel ELF lacks WSE Tile capture support: compile it using the capture launcher");
+        dr_free_module_data(module);
+    }
+    state->task = uint32_t(arg(wrap, 3));
+    state->block = uint32_t(arg(wrap, 4));
+    state->in_kernel = true;
     scope_event(*state, "pe_begin");
-    lane() = state;
     *data = state;
 }
 void leave(void *wrap, void *data) {
-    auto *state = lane();
+    auto *state = tls().lane;
     if (!wrap || !state || state != data) fail("exceptional or unmatched PE return");
-    if (pending()) fail("unfinished synchronization instruction at kernel exit");
+    if (tls().pending) fail("unfinished synchronization instruction at kernel exit");
     if (state->tile.opcode) fail("kernel returned with an unfinished Tile transfer");
+    flush_records(*state);
+    scope_event(*state, "pe_end");
+    state->in_kernel = false;
+}
+void end_execution(void *wrap, void *data) {
+    auto *state = tls().lane;
+    if (!wrap || !state || state != data || state->in_kernel || tls().pending) fail("incomplete PE execution");
     flush_records(*state);
     {
         Lock lock;
         session->pe_records += state->pe_records;
         session->tile_records += state->tile_records;
         session->sync_records += state->sync_records;
+        session->runtime_records += state->runtime_records;
     }
-    lane() = nullptr;
-    scope_event(*state, "pe_end");
+    tls().lane = nullptr;
     state->~Lane();
     dr_thread_free(drwrap_get_drcontext(wrap), state, sizeof(Lane));
 }
@@ -352,7 +409,7 @@ void emit_pto_begin(Lane &who) {
     );
 }
 void tile_begin(void *wrap, void **) {
-    auto *who = lane();
+    auto *who = tls().lane;
     if (!who) return;
     auto &tile = who->tile;
     if (tile.opcode) fail("nested PTO memory operations");
@@ -369,14 +426,14 @@ void tile_begin(void *wrap, void **) {
     tile.opcode = opcode;
     tile.begin = now();
     if (!session->remote_only || session->sync) emit_pto_begin(*who);
-    if (session->detail == TileDetail::TILE_ONLY) dynamic_tile() = who;
+    if (session->detail == TileDetail::TILE_ONLY) tls().dynamic_tile = who;
 }
 void tile_end(void *, void **) {
-    auto *who = lane();
+    auto *who = tls().lane;
     if (!who) return;
     auto &tile = who->tile;
     if (!tile.opcode) fail("unmatched PTO end");
-    dynamic_tile() = nullptr;
+    tls().dynamic_tile = nullptr;
     if (!tile.emitted) {
         tile.opcode = nullptr;
         return;
@@ -411,7 +468,7 @@ void tile_end(void *, void **) {
 
 void dma_complete(void *wrap, void **) {
     Lock lock;
-    if (session->windows.empty() || lane()) fail("DMA completion outside an engine thread with live SRAM");
+    if (session->windows.empty() || tls().lane) fail("DMA completion outside an engine thread with live SRAM");
     ++session->dma_records;
     emit(
         "{\"kind\":\"dma\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,\"request_id\":%llu,"
@@ -450,11 +507,13 @@ void module_load(void *, const module_data_t *module, bool) {
           Probe{"wse_memory_gm_grant", gm_grant, nullptr}, Probe{"wse_memory_gm_unmap", gm_unmap, nullptr},
           Probe{"wse_memory_close", close_window, nullptr}, Probe{"wse_memory_copy", copy, nullptr},
           Probe{"wse_memory_dma", dma_complete, nullptr}, Probe{"wse_memory_register_kernel", register_kernel, nullptr},
+          Probe{"wse_memory_deploy", deploy, nullptr}, Probe{"wse_execute_pe", begin_execution, end_execution},
           Probe{"wse_invoke_pe_kernel", enter, leave}}) {
-        if (!session->memory && (probe.pre == copy || probe.pre == dma_complete || probe.pre == register_kernel))
+        if (!session->memory &&
+            (probe.pre == copy || probe.pre == deploy || probe.pre == dma_complete || probe.pre == register_kernel))
             continue;
         auto *pc = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, probe.symbol));
-        const bool required = probe.pre == enter ? has_executor : has_host;
+        const bool required = (probe.pre == enter || probe.pre == begin_execution) ? has_executor : has_host;
         if (!pc && required) fail(probe.symbol);
         if (pc && !drwrap_wrap(pc, probe.pre, probe.post)) fail("cannot attach WSE trace boundary", pc);
     }
@@ -476,6 +535,13 @@ void record(
     if (address < w.base || bytes > w.bytes - (address - w.base)) fail("operand crosses a memory window", pc);
     if (who.owner != w.owner) fail("PE accessed another Worker's window", pc);
     const bool sync = w.core == -2;
+    const bool runtime = w.core >= 0 && address - w.base >= w.app_bytes;
+    // The executor emits calendar sync records natively. Only the kernel
+    // can generate application sync words, DMA calls or application traffic.
+    if (!who.in_kernel && !runtime) return;
+    if (w.core >= 0 && !runtime && bytes > w.app_bytes - (address - w.base))
+        fail("operand crosses into Runtime Reserve", pc);
+    if (runtime && session->detail == TileDetail::TILE_ONLY) return;
     if (sync && (address - w.base > w.app_bytes || bytes > w.app_bytes - (address - w.base))) {
         // A kernel calling the DMA port also executes the platform's slot bookkeeping
         // on its own thread. Direct kernel accesses to private words remain invalid.
@@ -493,17 +559,30 @@ void record(
         if (!word || word->op == WordOp::NONE) fail("unsupported synchronization word instruction", pc);
         if (sync && ((bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8) || address % bytes))
             fail("synchronization SRAM needs aligned scalar words", pc);
-        if (pending()) fail("overlapping instrumented memory instructions", pc);
+        if (tls().pending) fail("overlapping instrumented memory instructions", pc);
         who.pending = *word;
         who.pending.sync = sync;
         who.pending.address = address;
         who.pending.width = bytes;
         who.pending.pc = pc;
         who.pending.begin = now();
-        pending() = &who.pending;
+        tls().pending = &who.pending;
         return;
     }
     if (!supported) fail("unsupported machine operand intersects traced memory", pc);
+    // A kernel can read descriptors stored in the reserve inside a PTO call.
+    // Keep these accesses out of the transfer's application footprint.
+    if (runtime) {
+        ++who.runtime_records;
+        emit(
+            who,
+            "{\"kind\":\"runtime\",\"actor\":\"pe\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
+            "\"op\":\"%s\",\"addr\":%llu,\"bytes\":%u,\"pc\":%llu,\"monotonic_ns\":%llu}\n",
+            who.owner, who.core, who.pe, write ? "write" : "read", address, bytes, reinterpret_cast<uintptr_t>(pc),
+            now()
+        );
+        return;
+    }
     auto &tile = who.tile;
     if (tile.opcode) {
         if (!tile.emitted) emit_pto_begin(who);
@@ -549,8 +628,8 @@ bool scalar_transfer(instr_t *inst, bool write) {
            (reg >= DR_REG_B0 && reg <= DR_REG_B31);
 }
 void word_complete() {
-    const auto a = *pending();
-    pending() = nullptr;
+    const auto a = *tls().pending;
+    tls().pending = nullptr;
     dr_mcontext_t regs{};
     regs.size = sizeof(regs);
     regs.flags = DR_MC_INTEGER;
@@ -561,7 +640,7 @@ void word_complete() {
     const bool conditional = a.op == WordOp::CAS || a.op == WordOp::STORE_EXCLUSIVE;
     if (conditional && !returns_value(a.result)) fail("conditional write discards its status or observed value", a.pc);
     const bool success = a.op == WordOp::CAS ? result == a.expected : a.op != WordOp::STORE_EXCLUSIVE || result == 0;
-    auto &who = *lane();
+    auto &who = *tls().lane;
     if (!a.sync) {
         if (!store) record(who, a.address, a.width, false, a.pc, true, true);
         if (!load && success) record(who, a.address, a.width, true, a.pc, true, true);
@@ -638,7 +717,7 @@ void sve_accesses(Lane &who, instr_t *inst, dr_mcontext_t &regs, app_pc pc) {
     }
 }
 void memory_instruction(app_pc pc) {
-    auto *who = lane();
+    auto *who = tls().lane;
     if (!who) return;
     auto *ctx = dr_get_current_drcontext();
     dr_mcontext_t regs{};
@@ -705,19 +784,50 @@ void memory_instruction(app_pc pc) {
     }
     if (!index) fail("no effective address available for memory instruction", pc);
 }
+
+opnd_t fixed_operand(instr_t *inst) {
+    if (!fixed_transfer(instr_get_opcode(inst)) || instr_is_predicated(inst)) return opnd_create_null();
+    const auto mem = instr_writes_memory(inst) ? instr_get_dst(inst, 0) : instr_get_src(inst, 0);
+    if (!opnd_is_base_disp(mem) || opnd_is_vector_base_disp(mem) || opnd_uses_reg(mem, dr_get_stolen_reg()))
+        return opnd_create_null();
+    const uint width = drutil_opnd_mem_size_in_bytes(mem, inst);
+    return width && width <= CHUNK_BYTES ? mem : opnd_create_null();
+}
+
+reg_id_t scratch_register(opnd_t mem, reg_id_t reg) {
+    while (reg == dr_get_stolen_reg() || (!opnd_is_null(mem) && opnd_uses_reg(mem, reg)))
+        ++reg;
+    return reg;
+}
+
 void guarded_call(void *ctx, instrlist_t *bb, instr_t *inst, uint offset, app_pc pc) {
-    auto *active = INSTR_CREATE_label(ctx);
+    const auto mem = pc ? fixed_operand(inst) : opnd_create_null();
+    auto *skip = INSTR_CREATE_label(ctx);
     auto *done = INSTR_CREATE_label(ctx);
-    constexpr reg_id_t scratch = DR_REG_X0;
     auto add = [&](instr_t *i) {
         instrlist_meta_preinsert(bb, inst, i);
     };
+    const auto scratch = scratch_register(mem, DR_REG_X0);
+    const auto tmp = opnd_create_reg(scratch);
     dr_save_reg(ctx, bb, inst, scratch, SPILL_SLOT_1);
     dr_insert_read_raw_tls(ctx, bb, inst, tls_register, offset, scratch);
-    add(INSTR_CREATE_cbnz(ctx, opnd_create_instr(active), opnd_create_reg(scratch)));
-    dr_restore_reg(ctx, bb, inst, scratch, SPILL_SLOT_1);
-    add(XINST_CREATE_jump(ctx, opnd_create_instr(done)));
-    add(active);
+    add(INSTR_CREATE_cbz(ctx, opnd_create_instr(skip), tmp));
+    if (!opnd_is_null(mem)) {
+        const auto addr = scratch_register(mem, scratch + 1);
+        dr_save_reg(ctx, bb, inst, addr, SPILL_SLOT_2);
+        const bool computed = drutil_insert_get_mem_addr(ctx, bb, inst, mem, addr, scratch);
+        if (computed) {
+            // Compare ((address - start) >> 6) <= last_chunk without changing NZCV.
+            // Both chunk indices fit in 63 bits, even after unsigned underflow.
+            const auto ea = opnd_create_reg(addr);
+            dr_insert_read_raw_tls(ctx, bb, inst, tls_register, tls_offset + offsetof(TraceTls, start), scratch);
+            add(INSTR_CREATE_sub(ctx, ea, ea, tmp));
+            dr_insert_read_raw_tls(ctx, bb, inst, tls_register, tls_offset + offsetof(TraceTls, last_chunk), scratch);
+            add(INSTR_CREATE_sub_shift(ctx, tmp, tmp, ea, OPND_CREATE_LSR(), OPND_CREATE_INT(CHUNK_SHIFT)));
+        }
+        dr_restore_reg(ctx, bb, inst, addr, SPILL_SLOT_2);
+        if (computed) add(INSTR_CREATE_tbnz(ctx, opnd_create_instr(skip), tmp, OPND_CREATE_INT(63)));
+    }
     dr_restore_reg(ctx, bb, inst, scratch, SPILL_SLOT_1);
     if (pc) {
         dr_insert_clean_call_ex(
@@ -729,6 +839,9 @@ void guarded_call(void *ctx, instrlist_t *bb, instr_t *inst, uint offset, app_pc
             ctx, bb, inst, reinterpret_cast<void *>(word_complete), DR_CLEANCALL_READS_APP_CONTEXT, 0
         );
     }
+    add(XINST_CREATE_jump(ctx, opnd_create_instr(done)));
+    add(skip);
+    dr_restore_reg(ctx, bb, inst, scratch, SPILL_SLOT_1);
     add(done);
 }
 dr_emit_flags_t instrument(void *ctx, void *, instrlist_t *bb, instr_t *inst, bool, bool, void *) {
@@ -736,7 +849,9 @@ dr_emit_flags_t instrument(void *ctx, void *, instrlist_t *bb, instr_t *inst, bo
         (!instr_reads_memory(inst) && !instr_writes_memory(inst) && instr_get_opcode(inst) != OP_dc_zva))
         return DR_EMIT_DEFAULT;
     // Known logical shapes need no machine instrumentation in footprint-only mode.
-    const auto observed = session->detail == TileDetail::TILE_ONLY && !session->sync ? 2 * sizeof(void *) : 0;
+    const auto observed = session->detail == TileDetail::TILE_ONLY && !session->sync ?
+                              offsetof(TraceTls, dynamic_tile) :
+                              offsetof(TraceTls, lane);
     guarded_call(ctx, bb, inst, tls_offset + observed, instr_get_app_pc(inst));
     if (!session->sync) {
         uint32_t bits;
@@ -745,11 +860,11 @@ dr_emit_flags_t instrument(void *ctx, void *, instrlist_t *bb, instr_t *inst, bo
     }
     auto *after = INSTR_CREATE_label(ctx);
     instrlist_meta_postinsert(bb, inst, after);
-    guarded_call(ctx, bb, after, tls_offset + sizeof(void *), nullptr);
+    guarded_call(ctx, bb, after, tls_offset + offsetof(TraceTls, pending), nullptr);
     return DR_EMIT_DEFAULT;
 }
 dr_signal_action_t handle_signal(void *, dr_siginfo_t *info) {
-    if (lane() && (info->sig == SIGSEGV || info->sig == SIGBUS || info->sig == SIGILL || info->sig == SIGFPE))
+    if (tls().lane && (info->sig == SIGSEGV || info->sig == SIGBUS || info->sig == SIGILL || info->sig == SIGFPE))
         fail("kernel instruction fault during capture", info->mcontext->pc);
     return DR_SIGNAL_DELIVER;
 }
@@ -758,16 +873,16 @@ void finish() {
         if (!session->windows.empty()) fail("Worker did not close its windows");
         emit(
             "{\"kind\":\"end\",\"host_records\":%llu,\"pe_records\":%llu,\"tile_records\":%llu,\"sync_records\":%llu,"
-            "\"dma_records\":%llu}"
+            "\"dma_records\":%llu,\"runtime_records\":%llu}"
             "\n",
             session->host_records, session->pe_records, session->tile_records, session->sync_records,
-            session->dma_records
+            session->dma_records, session->runtime_records
         );
         dr_close_file(session->output);
     }
     dr_mutex_destroy(session->mutex);
     delete session;
-    dr_raw_tls_cfree(tls_offset, 3);
+    dr_raw_tls_cfree(tls_offset, TLS_SLOTS);
     drwrap_exit();
     drutil_exit();
     drmgr_exit();
@@ -790,7 +905,8 @@ DR_EXPORT void dr_client_main(client_id_t, int argc, const char *argv[]) {
     if (!memory && !sync) fail("capture requires memory or synchronization");
     session = new Session{dr_mutex_create(), INVALID_FILE, dr_get_process_id(), {},   argv[1], id,
                           argv[4],           memory,       remote_only,         sync, detail};
-    if (!drmgr_init() || !drwrap_init() || !drutil_init() || !dr_raw_tls_calloc(&tls_register, &tls_offset, 3, 0))
+    if (!drmgr_init() || !drwrap_init() || !drutil_init() ||
+        !dr_raw_tls_calloc(&tls_register, &tls_offset, TLS_SLOTS, 0))
         fail("DynamoRIO initialization failed");
     if (!drmgr_register_bb_instrumentation_event(nullptr, instrument, nullptr) ||
         !drmgr_register_module_load_event(module_load) || !drmgr_register_signal_event(handle_signal) ||

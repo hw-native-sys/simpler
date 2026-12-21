@@ -41,6 +41,8 @@ def _native_trace(capture):
     events[0]["args"]["name"] = "WSE observations"
     earliest = [s["begin_ns"] for s in scopes]
     earliest.extend(r["monotonic_ns"] for r in capture["accesses"] if r["actor"] != "pe")
+    if capture.get("runtime_accesses"):
+        earliest.append(capture["runtime_accesses"][0]["monotonic_ns"])
     origin = min(earliest, default=0)
     for (core, req), operands in dma.items():
         payload = next(iter(operands.values()))
