@@ -132,7 +132,7 @@ runs:
         # this run's tree (rank-side orchestration imports resolve from the
         # cwd). Each task writes an environment file so SSH-launched MPI ranks
         # carry that task's ownership marker.
-        # mpirun/mpi4py are machine-provisioned; tests skip when absent.
+        # Both machines must provide matching mpirun, mpi4py and native MPI libraries.
         MPI_PYTHON="/tmp/simpler-network1-mpi-python-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
         cat > "$MPI_PYTHON" <<LOCAL_LAUNCHER
         #!/usr/bin/env bash

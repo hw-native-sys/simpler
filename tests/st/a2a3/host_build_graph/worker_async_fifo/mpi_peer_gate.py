@@ -13,16 +13,19 @@ import select
 import socket
 import struct
 from contextlib import ExitStack, suppress
+from dataclasses import dataclass
 
 from simpler.worker import Worker
 
-# One control connection per (slot, rank). Only the test scalar carries
-# the listener address. The kernel receives the L2-local gate pointer.
+# One control connection per (slot, rank). Only the observer decodes the
+# endpoint. The kernel gets the gate and FIFO words as local tensors.
 _MARKER = struct.Struct("!4sHB")
 _LAUNCHED = b"L"
 _ENTERED = b"E"
 _RELEASE = b"R"
 _VERIFIED = b"V"
+_ERROR = b"!"
+_EVENTS = {_LAUNCHED: "launch", _ENTERED: "entry", _VERIFIED: "verification"}
 PEER_COUNT = 16 * 1024
 
 
@@ -31,8 +34,9 @@ def payload(slot, rank):
 
 
 class PeerGates(ExitStack):
-    def __init__(self, host):
+    def __init__(self, host, submissions):
         super().__init__()
+        self.pair = " -> ".join(submissions)
         self.listener = self.enter_context(socket.create_server((host, 0)))
         self.listener.settimeout(6)
         self.channels = {}
@@ -43,14 +47,21 @@ class PeerGates(ExitStack):
         return int.from_bytes(_MARKER.pack(socket.inet_aton(host), port, 2 * slot + rank), "big")
 
     def await_launch(self, slot):
-        for _ in range(2):
-            channel, _ = self.listener.accept()
-            self.enter_context(channel)
-            channel.settimeout(6)
-            rank = channel.recv(1)
-            assert rank in (b"\x00", b"\x01"), rank
-            key = (slot, rank[0])
-            assert key not in self.channels, key
+        pending = {0, 1}
+        while pending:
+            context = f"{self.pair} slot={slot} pending ranks={sorted(pending)} waiting for gate connection"
+            try:
+                channel, _ = self.listener.accept()
+                self.enter_context(channel)
+                channel.settimeout(6)
+                index = channel.recv(1)
+            except OSError as exc:
+                raise RuntimeError(f"{context}: {exc}") from exc
+            if not index or index[0] // 2 != slot or index[0] % 2 not in pending:
+                raise RuntimeError(f"{context}: invalid gate identity {index!r}")
+            rank = index[0] % 2
+            pending.remove(rank)
+            key = (slot, rank)
             self.channels[key] = channel
             self.callback(self._unblock, key)
         self._expect(slot, _LAUNCHED)
@@ -62,8 +73,18 @@ class PeerGates(ExitStack):
 
     def _expect(self, slot, event):
         for rank in (0, 1):
-            actual = self.channels[slot, rank].recv(1)
-            assert actual == event, (slot, rank, event, actual)
+            channel = self.channels[slot, rank]
+            context = f"{self.pair} slot={slot} rank={rank} waiting for {_EVENTS[event]}"
+            try:
+                actual = channel.recv(1)
+                if actual == _ERROR:
+                    with channel.makefile("rb") as stream:
+                        detail = stream.readline(1024).decode(errors="replace").strip()
+                    raise RuntimeError(f"{context}: {detail}")
+            except OSError as exc:
+                raise RuntimeError(f"{context}: {exc}") from exc
+            if actual != event:
+                raise RuntimeError(f"{context}: received {actual!r}")
 
     def await_entry(self, slot):
         self._expect(slot, _ENTERED)
@@ -73,15 +94,95 @@ class PeerGates(ExitStack):
 
     def release(self, slot):
         for rank in (0, 1):
-            self.channels[slot, rank].sendall(_RELEASE)
+            try:
+                self.channels[slot, rank].sendall(_RELEASE)
+            except OSError as exc:
+                raise RuntimeError(f"{self.pair} slot={slot} rank={rank} sending release: {exc}") from exc
             self.released.add((slot, rank))
+
+
+def _read_word(chip, address):
+    word = ctypes.c_int64()
+    chip.copy_from(ctypes.addressof(word), address, 8)
+    return word.value
+
+
+def _report_error(channel, exc):
+    with suppress(OSError):
+        channel.sendall(_ERROR + str(exc).encode()[:1000] + b"\n")
+
+
+@dataclass
+class _Observation:
+    slot: int
+    rank: int
+    channel: socket.socket
+    gate: int
+    order: int
+    output: int | None
+    stage: bytes = b""
+
+    def unblock(self, chip):
+        release = ctypes.c_int64(1)
+        chip.copy_to(self.gate + 128, ctypes.addressof(release), 8)
+
+    def poll(self, chip):
+        if not self.stage:
+            self.channel.sendall(_LAUNCHED)
+            self.stage = _LAUNCHED
+        state = _read_word(chip, self.gate)
+        if state == 0:
+            return
+        if state != 1:
+            raise ValueError(f"unexpected gate state {state}")
+        if self.stage != _ENTERED:
+            self.channel.sendall(_ENTERED)
+            self.stage = _ENTERED
+        if select.select([self.channel], [], [], 0)[0]:
+            release = self.channel.recv(1)
+            if release != _RELEASE:
+                raise ValueError(f"invalid release {release!r}")
+            self.unblock(chip)
+            self.stage = _RELEASE
+
+    def verify(self, chip):
+        # The successor samples the predecessor's completion before its
+        # first read. Its sample survives delayed polling by the observer.
+        word = _read_word(chip, self.order + 128 * self.slot)
+        if word != 1:
+            raise ValueError(f"invalid device FIFO word {word}")
+        if self.output is not None:
+            expected = payload(self.slot, 1 - self.rank)
+            actual = ctypes.create_string_buffer(len(expected))
+            chip.copy_from(ctypes.addressof(actual), self.output, len(expected))
+            if actual.raw != expected:
+                raise ValueError("peer output mismatch")
+        self.channel.sendall(_VERIFIED)
+
+
+def _bind(worker, args, slot, rank, channel):
+    (state,) = worker._global_node_domains.values()
+    context = state.contexts[0]
+    if rank != context.domain_rank or args.scalar(0) != context.device_ctx:
+        raise ValueError(f"slot={slot} rank={rank} mismatched domain binding")
+
+    def address(index, name):
+        identity = args.tensor(index).buffer.identity
+        if identity != context.buffers[name].identity:
+            raise ValueError(f"slot={slot} rank={rank} mismatched {name} binding")
+        return worker._child_alloc.get(identity).base
+
+    with worker._child_prov_lock:
+        gate = address(2, f"gate{slot}")
+        order = address(3, "order")
+        output = address(1, f"result{slot}") if f"result{slot}" in context.buffers else None
+    return _Observation(slot, rank, channel, gate, order, output)
 
 
 def install():
     submit = Worker._submit_cancellable_l2
     wait = Worker._wait_run_handle
-    gates = {}
-    results = {}
+    pending = {}
 
     def bind_gate(worker, target, args, config, **kwargs):
         marker = args.scalar(1)
@@ -89,77 +190,54 @@ def install():
             return submit(worker, target, args, config, **kwargs)
         host, port, index = _MARKER.unpack(marker.to_bytes(_MARKER.size, "big"))
         slot, rank = divmod(index, 2)
-        # A scalar sent in logical worker order must reach the matching domain
-        # member even when the second group reverses its worker list.
-        (state,) = worker._global_node_domains.values()
-        context = state.contexts[0]
-        assert rank == context.domain_rank
-        assert args.scalar(0) == context.device_ctx
-        assert args.tensor(2).buffer.identity == context.buffers[f"gate{slot}"].identity
-        with worker._child_prov_lock:
-            address = worker._child_alloc.get(args.tensor(2).buffer.identity).base
-            output = None
-            if f"result{slot}" in context.buffers:
-                assert args.tensor(1).buffer.identity == context.buffers[f"result{slot}"].identity
-                output = worker._child_alloc.get(args.tensor(1).buffer.identity).base
-        local = args._with_scalar_values([args.scalar(0), address])
         channel = socket.create_connection((socket.inet_ntoa(host), port), timeout=6)
         try:
-            channel.sendall(bytes([rank]))
+            channel.sendall(bytes([index]))
+            probe = _bind(worker, args, slot, rank, channel)
+            local = args._with_scalar_values([args.scalar(0), slot + 1])
             run, cancel = submit(worker, target, local, config, **kwargs)
-        except BaseException:
+        except BaseException as exc:
+            _report_error(channel, exc)
             channel.close()
             raise
-        gates[slot] = (run._run_id, address, channel)
-        results[run._run_id] = (slot, rank, output, channel)
+        pending[run._run_id] = probe
         return run, cancel
 
-    launched = set()
-    entered = set()
+    def abort(chip, failed, exc):
+        # A probe can fail while another run owns the wait. Report the
+        # original slot on both channels so either waiter can drain safely.
+        detail = f"slot={failed.slot} rank={failed.rank} {exc}"
+        for probe in pending.values():
+            _report_error(probe.channel, detail)
+            if probe.stage != _RELEASE:
+                with suppress(Exception):
+                    probe.unblock(chip)
+            probe.stage = _ERROR
 
     def observe(worker, run_id, timeout):
-        for slot, (identity, address, channel) in tuple(gates.items()):
-            native = worker._chip_run_for(identity)
-            if native is None or not native.launched:
+        chip = worker._chip_worker
+        for identity, probe in tuple(pending.items()):
+            if probe.stage in (_RELEASE, _ERROR):
                 continue
-            # Only these control words may be polled during device execution.
-            state = ctypes.c_int64()
-            worker._chip_worker.copy_from(ctypes.addressof(state), address, 8)
-            assert state.value in (0, 1), (slot, "expired gate", state.value)
-            if state.value == 1:
-                assert slot == 0 or 0 not in gates, "successor entered before predecessor release"
             try:
-                if slot not in launched:
-                    channel.sendall(_LAUNCHED)
-                    launched.add(slot)
-                if not state.value:
-                    continue
-                if slot not in entered:
-                    channel.sendall(_ENTERED)
-                    entered.add(slot)
-                if not select.select([channel], [], [], 0)[0]:
-                    continue
-                assert channel.recv(1) in (_RELEASE, b"")
-            except OSError:
-                # An aborted controller may close the listener before accept.
-                # Unblock the device even if its notification could not be sent.
-                if not state.value:
-                    continue
-            worker._chip_worker.copy_to(address + 128, ctypes.addressof(state), 8)
-            del gates[slot]
+                native = worker._chip_run_for(identity)
+                if native is not None and native.launched:
+                    probe.poll(chip)
+            except Exception as exc:
+                abort(chip, probe, exc)
+                break
         done = wait(worker, run_id, timeout)
-        if done and run_id in results:
-            slot, rank, output, channel = results.pop(run_id)
-            with channel:
-                if output is not None:
-                    expected = payload(slot, 1 - rank)
-                    actual = ctypes.create_string_buffer(len(expected))
-                    worker._chip_worker.copy_from(ctypes.addressof(actual), output, len(expected))
-                    assert actual.raw == expected, (slot, rank)
-                    # Teardown can release a gate after the controller has already failed.
-                    # A successful controller still requires a positive acknowledgement.
-                    with suppress(ConnectionError):
-                        channel.sendall(_VERIFIED)
+        if done and run_id in pending:
+            probe = pending[run_id]
+            try:
+                if probe.stage != _ERROR:
+                    probe.verify(chip)
+            except Exception as exc:
+                abort(chip, probe, exc)
+            finally:
+                pending.pop(run_id)
+                with suppress(OSError):
+                    probe.channel.close()
         return done
 
     Worker._submit_cancellable_l2 = bind_gate

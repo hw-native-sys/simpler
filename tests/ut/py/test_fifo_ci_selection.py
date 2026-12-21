@@ -23,9 +23,9 @@ _ROOT = Path(__file__).resolve().parents[3]
 _FIFO = "tests/st/a2a3/host_build_graph/worker_async_fifo"
 
 
-def test_default_ci_sweep_collects_all_fifo_cases():
+def _collect_fifo_nodes(*selection):
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", _FIFO, "--collect-only", "--platform", "a2a3", "-q"],
+        [sys.executable, "-m", "pytest", _FIFO, "--collect-only", "--platform", "a2a3", "-q", *selection],
         cwd=_ROOT,
         capture_output=True,
         text=True,
@@ -33,7 +33,19 @@ def test_default_ci_sweep_collects_all_fifo_cases():
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    nodes = [line for line in result.stdout.splitlines() if line.startswith("tests/st/") and "::" in line]
+    return sorted(line for line in result.stdout.splitlines() if line.startswith("tests/st/") and "::" in line)
+
+
+def test_default_ci_sweep_collects_all_fifo_cases():
+    nodes = _collect_fifo_nodes("--level", "3")
+    forms = ("single", "group", "spmd")
+    network1 = sorted(
+        f"{_FIFO}/test_mpi_retained_peer.py::test_mpi_same_domain_peer_network1[{first}-{second}]"
+        for first in forms
+        for second in forms
+    )
+    assert _collect_fifo_nodes("--level", "4") == network1
+    assert _collect_fifo_nodes() == sorted(nodes + network1)
     assert len(nodes) == 19
     assert sum("independent-input" in node for node in nodes) == 2
     assert sum("shared-read-only-input" in node for node in nodes) == 2
