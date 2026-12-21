@@ -1424,8 +1424,8 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
     }
 
     // Exact release on every exit while orchestration is still running.
-    // After orchestrator_done_, drop remaining deferred releases — the next
-    // run memset+reinit clears SM, and reused slots self-clean on submit.
+    // After orchestrator_done_, the next run starts with empty rings and
+    // the allocator initializes each slot on demand.
     bool release_elided = deferred_release_count > 0 && orchestrator_done_.load(std::memory_order_acquire);
     drain_or_elide_deferred_releases(
         sched_, deferred_release_slot_states, deferred_release_count, release_elided

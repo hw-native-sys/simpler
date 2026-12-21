@@ -617,7 +617,6 @@ struct SchedulerState {
 
         void advance_ring_pointers(bool force_publish = false) {
             int32_t current_task_index = ring->fc.current_task_index.load(std::memory_order_acquire);
-            int32_t old_last_task_alive = last_task_alive;
 
             while (last_task_alive < current_task_index) {
                 ChipTaskSlotState &slot_state = ring->get_slot_state_by_task_id(last_task_alive);
@@ -625,15 +624,6 @@ struct SchedulerState {
                     break;
                 }
                 last_task_alive++;
-            }
-
-            // Eager reset: prepare reclaimed slots for reuse while still hot in cache.
-            // Safe because last_task_alive has advanced past these slots but
-            // sync_to_sm has not yet published — the orchestrator cannot reuse
-            // them until the release store below.
-            // Skips payload, task, ring_id — immutable after RingSchedState::init().
-            for (int32_t id = old_last_task_alive; id < last_task_alive; id++) {
-                ring->get_slot_state_by_task_id(id).reset_for_reuse();
             }
 
             sync_to_sm(force_publish || last_task_alive == current_task_index);
@@ -792,11 +782,9 @@ struct SchedulerState {
         // refcount and wedges in-order reclaim.
         bool became_consumed = false;
         slot_state.lock_fanout();
+        const int32_t ring_id = slot_state.ring_id;
         if (slot_state.fanout_refcount.load(std::memory_order_acquire) == slot_state.fanout_count) {
-            ChipTaskState expected = CHIP_TASK_COMPLETED;
-            became_consumed = slot_state.task_state.compare_exchange_strong(
-                expected, CHIP_TASK_CONSUMED, std::memory_order_acq_rel, std::memory_order_acquire
-            );
+            became_consumed = slot_state.try_consume_locked();
         }
         slot_state.unlock_fanout();
         if (!became_consumed) return;
@@ -805,8 +793,6 @@ struct SchedulerState {
         tasks_consumed.fetch_add(1, std::memory_order_relaxed);
 #endif
 
-        int32_t ring_id = slot_state.ring_id;
-        // Runs outside fanout_lock: reset_for_reuse stores fanout_lock=0.
         int32_t expected_lock = 0;
         if (ring_sched_states[ring_id].advance_lock.compare_exchange_strong(
                 expected_lock, 1, std::memory_order_acquire, std::memory_order_relaxed
@@ -824,16 +810,14 @@ struct SchedulerState {
         // flip is serialized against the orchestrator's claim under fanout_lock.
         bool became_consumed = false;
         slot_state.lock_fanout();
+        const int32_t ring_id = slot_state.ring_id;
         atomic_count += 1;  // lock CAS
         uint32_t fc = slot_state.fanout_count;
         uint32_t rc = slot_state.fanout_refcount.load(std::memory_order_acquire);
         atomic_count += 1;  // fanout_refcount.load (fanout_count is a plain read under lock)
         if (rc == fc) {
-            ChipTaskState expected = CHIP_TASK_COMPLETED;
-            became_consumed = slot_state.task_state.compare_exchange_strong(
-                expected, CHIP_TASK_CONSUMED, std::memory_order_acq_rel, std::memory_order_acquire
-            );
-            atomic_count += 1;  // CAS
+            became_consumed = slot_state.try_consume_locked();
+            atomic_count += became_consumed ? 2 : 1;  // state load and optional store
         }
         slot_state.unlock_fanout();
         atomic_count += 1;  // unlock store
@@ -843,8 +827,6 @@ struct SchedulerState {
         tasks_consumed.fetch_add(1, std::memory_order_relaxed);
 #endif
 
-        int32_t ring_id = slot_state.ring_id;
-        // Runs outside fanout_lock: reset_for_reuse stores fanout_lock=0.
         int32_t expected_lock = 0;
         if (ring_sched_states[ring_id].advance_lock.compare_exchange_strong(
                 expected_lock, 1, std::memory_order_acquire, std::memory_order_relaxed

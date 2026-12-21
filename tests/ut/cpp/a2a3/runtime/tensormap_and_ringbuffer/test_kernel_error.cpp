@@ -335,7 +335,8 @@ TEST(KernelError, FailureWakesAllocationBackpressure) {
     std::atomic<int32_t> current{0}, alive{0};
     char heap[256]{};
     TaskAllocator allocator;
-    allocator.init(descriptors, 2, &current, &alive, heap, sizeof(heap), &header->orch_error_code, nullptr, 1);
+    ChipTaskSlotState slots[2]{};
+    allocator.init(descriptors, 2, &current, &alive, heap, sizeof(heap), &header->orch_error_code, slots, 1);
     std::promise<void> entered, resume;
     auto entered_event = entered.get_future();
     auto resume_event = resume.get_future().share();

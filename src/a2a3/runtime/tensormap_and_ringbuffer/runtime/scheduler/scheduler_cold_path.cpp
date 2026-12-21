@@ -254,7 +254,7 @@ void SchedulerContext::log_global_stall_diagnostics(
     int32_t cnt_ready = 0, cnt_waiting = 0, cnt_running = 0, cnt_async_wait = 0, submitted_in_ring = 0;
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
         SharedMemoryRingHeader &ring = *sched_->ring_sched_states[r].ring;
-        int32_t ring_task_count = ring.fc.current_task_index.load(std::memory_order_relaxed);
+        int32_t ring_task_count = ring.fc.current_task_index.load(std::memory_order_acquire);
         submitted_in_ring += ring_task_count;
         // Scan only live task_ids [last_task_alive, current_task_index): slots
         // wrap (slot = task_id % window), so starting at 0 re-reads each live
@@ -263,12 +263,6 @@ void SchedulerContext::log_global_stall_diagnostics(
         for (int32_t si = ring_task_start; si < ring_task_count; si++) {
             ChipTaskSlotState &slot_state = ring.get_slot_state_by_task_id(si);
             ChipTaskState st = slot_state.task_state.load(std::memory_order_relaxed);
-            int32_t rc = slot_state.fanin_refcount.load(std::memory_order_relaxed);
-            int32_t fi = slot_state.fanin_count;
-            int32_t kid_aic = slot_state.task->kernel_id[0];
-            int32_t kid_aiv0 = slot_state.task->kernel_id[1];
-            int32_t kid_aiv1 = slot_state.task->kernel_id[2];
-            uint64_t task_id = TaskId::to_uint64(slot_state.task->task_id);
             if (st >= CHIP_TASK_COMPLETED) continue;
             // task_state has no intermediate ready/running value — it
             // stays PENDING until the worker stores COMPLETED. Classify
@@ -291,6 +285,16 @@ void SchedulerContext::log_global_stall_diagnostics(
                 if (written > 0) pos += written;
             }
 
+            // The ring head precedes descriptor binding. Even a task with no
+            // dependencies gets one reference during wiring. Early dispatch
+            // can already own a core before that reference arrives.
+            int32_t rc = slot_state.fanin_refcount.load(std::memory_order_acquire);
+            if (!is_running && rc == 0) continue;
+            int32_t fi = slot_state.fanin_count;
+            int32_t kid_aic = slot_state.task->kernel_id[0];
+            int32_t kid_aiv0 = slot_state.task->kernel_id[1];
+            int32_t kid_aiv1 = slot_state.task->kernel_id[2];
+            uint64_t task_id = TaskId::to_uint64(slot_state.task->task_id);
             if (is_running) {
                 cnt_running++;
                 if (cnt_running > STALL_DUMP_READY_MAX) continue;
@@ -423,7 +427,7 @@ StallClassification SchedulerContext::classify_stall_reason() const {
     TaskId async_task_id = TaskId::invalid();
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
         SharedMemoryRingHeader &ring = *sched_->ring_sched_states[r].ring;
-        int32_t ring_task_count = ring.fc.current_task_index.load(std::memory_order_relaxed);
+        int32_t ring_task_count = ring.fc.current_task_index.load(std::memory_order_acquire);
         // Active task_ids live in [last_task_alive, current_task_index); slots wrap
         // (slot = task_id % window), so scanning from 0 re-reads each live slot once
         // per earlier task_id that mapped to it -- inflating the counts to O(history).
@@ -453,6 +457,9 @@ StallClassification SchedulerContext::classify_stall_reason() const {
                 cnt_running++;
                 continue;
             }
+            // As in the stall dump, exclude unwired slots after checking core ownership.
+            int32_t rc = slot_state.fanin_refcount.load(std::memory_order_acquire);
+            if (rc == 0) continue;
             if (slot_state.has_finished_deferred_subtasks()) {
                 if (cnt_async_wait == 0) {
                     TaskDescriptor *task_ptr = slot_state.task;
@@ -461,7 +468,6 @@ StallClassification SchedulerContext::classify_stall_reason() const {
                 cnt_async_wait++;
                 continue;
             }
-            int32_t rc = slot_state.fanin_refcount.load(std::memory_order_relaxed);
             int32_t fi = slot_state.fanin_count;
             if (rc >= fi) {
                 cnt_ready++;

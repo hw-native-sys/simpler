@@ -96,7 +96,8 @@ bool SchedulerState::RingSchedState::init_data_from_layout(void *sm_dev_base, in
     dep_pool_snapshot_top.store(1, std::memory_order_relaxed);
 #endif
 
-    // prepare_task initializes each slot before publication.
+    // TaskAllocator publishes initialized slot state to the reclaim scan.
+    // The orchestrator fills in the payload before publishing ready work.
     return true;
 }
 
