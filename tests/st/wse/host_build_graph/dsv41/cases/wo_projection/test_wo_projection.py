@@ -29,7 +29,11 @@ def test_whole_operator(request, case, tmp_path, st_device_ids):
     run_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)
 
 
-def test_whole_operator_finite_resident_chain(request, tmp_path, st_device_ids):
+@pytest.mark.parametrize("remapped", [False, True], ids=["default", "remapped"])
+def test_whole_operator_finite_resident_chain(request, tmp_path, st_device_ids, remapped):
     run_resident_chain(
-        tmp_path / "finite-resident-chain", chip_level=requested_chip_level(request), device_ids=st_device_ids
+        tmp_path / "finite-resident-chain",
+        chip_level=requested_chip_level(request),
+        device_ids=st_device_ids,
+        remapped=remapped,
     )

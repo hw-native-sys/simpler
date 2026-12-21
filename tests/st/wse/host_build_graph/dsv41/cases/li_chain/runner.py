@@ -109,11 +109,11 @@ def run_case(
     built = indexer_build.add_qw(
         with_k=True, k_postprocess=k_postprocess, build_dir=work / "build", pto_isa_root=pto_isa_root
     )
-    qa_programs = (
+    qa_program = (
         qa_norm.build(build_dir=work / "producer-qa", pto_isa_root=pto_isa_root) if case == "li_chain_bound" else None
     )
     fixture_callable = (
-        program.build_fixture(build_dir=work / "producer-copy", pto_isa_root=pto_isa_root) if qa_programs else None
+        program.build_fixture(build_dir=work / "producer-copy", pto_isa_root=pto_isa_root) if qa_program else None
     )
     evidence = []
     try:
@@ -127,15 +127,23 @@ def run_case(
         ) as worker:
             worker.init()
 
+            qa_offset = 0
+
             def run(inputs):
+                nonlocal qa_offset
                 producer = None
                 producer_handles = None
                 deployed = dict(inputs)
                 if case == "li_chain_bound":
                     fixture_rows = tuple(tuple((i + 3) % 20 for i in range(20)) for _ in range(4))
                     producer = bound_producers.prepare(
-                        worker, inputs, device_ids=device_ids, placement=fixture_rows if remap else None
+                        worker,
+                        inputs,
+                        device_ids=device_ids,
+                        placement=fixture_rows if remap else None,
+                        global_offset=qa_offset,
                     )
+                    qa_offset = producer.qa.next_global_offset
                     q = dict(inputs["q_inputs"])
                     q["sources"] = q["sources"].copy()
                     size = q["plan"].exchanges()[0].source_bytes
@@ -150,7 +158,7 @@ def run_case(
                         ],
                         k_inputs=dict(inputs["k_inputs"], x=np.full_like(inputs["k_inputs"]["x"], 0x3F80)),
                     )
-                    producer_handles = producer.register(worker, qa_programs, fixture_callable)
+                    producer_handles = producer.register(worker, qa_program, fixture_callable)
                 q_rows = tuple(tuple((19 - i + child) % 20 for i in range(20)) for child in range(4))
                 k_rows = ((7, 1, 5, 0, 2, 4, 6, 3), (), (), ())
                 binding = deploy(
@@ -204,10 +212,11 @@ def run_case(
                 )
                 registration.retire(completion)
                 if producer_handles:
-                    qa_handles, fixture_handle = producer_handles
+                    qa_handle, fixture_handle = producer_handles
                     worker.unregister(fixture_handle)
-                    for handle in qa_handles.values():
-                        worker.unregister(handle)
+                    worker.unregister(qa_handle)
+                    for child, addresses in enumerate(producer.qa["allocations"]):
+                        worker.device_memory(worker_id=child).free_local(addresses)
                 record["registrations_retired"] = True
                 evidence.append(record)
                 return outputs

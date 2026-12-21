@@ -10,11 +10,10 @@
 
 from dataclasses import dataclass
 
-import numpy as np
-from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType
 
 from tests.st.wse.host_build_graph.dsv41.common import host_binding
-from tests.st.wse.host_build_graph.dsv41.common.deployment import pack_core_list, require_die
+from tests.st.wse.host_build_graph.dsv41.common.deployment import core_lists, pack_core_list, require_die
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.common.topology import CORES_PER_DEVICE, FA_GROUPS, scope_placement
 
@@ -32,45 +31,6 @@ def placement(token, half, lane, device_ids=DEVICE_IDS, scope_owners=None):
     return device_ids[child], core
 
 
-def encode_query(values):
-    """Encode logical Host Q once before slicing the two head groups."""
-    query = np.asarray(values)
-    is_bf16 = query.dtype.kind == "u" and query.itemsize == 2
-    if query.size != 8 * 64 * 512 or (query.dtype.kind != "f" and not is_bf16):
-        raise ValueError("expected floating-point Q or uint16 BF16 words for eight tokens and 64 heads")
-    if is_bf16:
-        words = np.ascontiguousarray(query, dtype="<u2")
-    else:
-        words = np.frombuffer(host_binding.encode_bf16(query), dtype="<u2")
-    return words.reshape(8, 64, 512)
-
-
-def validate_fetch_inputs(inputs):
-    """Validate Fetch inputs and return encoded Host Q or None for resident bindings."""
-    visible = np.asarray(inputs["visible"])
-    if visible.shape != (8, 128) or visible.dtype.kind not in "iu" or np.any(visible < -1) or np.any(visible >= 256):
-        raise ValueError("invalid visible positions for the 256-record window")
-    sink = np.asarray(inputs["sink"])
-    if sink.size != 64 or sink.dtype.kind != "f":
-        raise ValueError("Fetch requires a sink value for each of 64 heads")
-    if inputs.get("cache_bindings") is not None:
-        return None
-    window = np.asarray(inputs["window"])
-    if window.dtype != np.uint8 or window.size != 256 * 544:
-        raise ValueError("Fetch requires 256 window records of 544 bytes")
-    return encode_query(inputs["q"])
-
-
-def upload(worker, address, data):
-    payload = memoryview(np.ascontiguousarray(data)).cast("B")
-    staging = worker.create_buffer(len(payload))
-    try:
-        staging.shm.buf[: len(payload)] = payload
-        worker.copy_to(address, staging)
-    finally:
-        worker.release_buffer(staging)
-
-
 @dataclass
 class Deployment:
     task_args_by_device: list
@@ -79,17 +39,8 @@ class Deployment:
     workspaces: dict
     device_ids: tuple
 
-    def launch(self, orchestration, handle, config, *, dependencies=()):
-        arguments = [host_binding.invocation_args(task, dependencies) for task in self.task_args_by_device]
-        return orchestration.submit_next_level_group(
-            handle,
-            arguments,
-            config,
-            workers=list(range(len(self.device_ids))),
-        )
 
-
-def bind_chained(  # noqa: PLR0912
+def prepare_bound(  # noqa: PLR0912
     worker, bindings, *, workspaces, device_ids=DEVICE_IDS, scope_owners=None
 ):
     """Bind existing device views; retain workspace ownership through completion.
@@ -172,22 +123,8 @@ def bind_chained(  # noqa: PLR0912
                     key = token, half, lane
                     fields = bindings[key]
                     workspace = workspaces[key]
-                    meta = np.array(
-                        [
-                            int(fields.get("query_compact", False)),
-                            int(fields.get("chained", True)),
-                            fields.get("has_selection", 1),
-                            fields.get("page_count", 0),
-                            fields.get("cache_rows", 0),
-                            fields.get("count", 0),
-                            fields.get("mode", 0),
-                            int("records" in fields),
-                        ],
-                        dtype="<u8",
-                    )
                     if workspace.nbytes < WORKSPACE_BYTES:
                         raise ValueError("sparse-attention workspace exceeds its SRAM window")
-                    upload(worker, workspace, meta)
                     dummy = fields["query"]
                     native = dict(fields)
                     # All Blocks in a WSE launch require the same dtype in every Tensor slot.
@@ -202,137 +139,126 @@ def bind_chained(  # noqa: PLR0912
                         _, core = placement(token, half, lane, device_ids, physical)
                         endpoints.append(Endpoint(address, 32768, child, core, device_ids[child]))
                         outputs[token, half] = address.tensor(shapes=(32, 512), dtype=DataType.BFLOAT16)
-        for word in pack_core_list(cores[child]):
-            task.add_scalar(word)
+        task.add_scalar(child)
+        task.add_scalar(2)
+        for device in device_ids:
+            task.add_scalar(device)
+        for row in cores:
+            for word in pack_core_list(row):
+                task.add_scalar(word)
         tasks.append(task)
     return Deployment(tasks, outputs, tuple(endpoints), dict(workspaces), device_ids)
 
 
-def _cache_positions(cache, table, ids):
-    if np.any(ids < 0) or np.any(ids // 128 >= len(table)):
-        raise ValueError("selected logical cache position outside page table")
-    slots = 128 * table[ids // 128].astype(np.int64) + ids % 128
-    if np.any(slots < 0) or np.any(slots >= cache.shape[0]):
-        raise ValueError("selected page maps outside cache pool")
-    return slots
+SPECS = {
+    "query": ((8, 64, 512), DataType.BFLOAT16),
+    "window": ((256, 544), DataType.UINT8),
+    "sink": ((64,), DataType.FLOAT32),
+    "visible": ((8, 128), DataType.INT32),
+}
+QUERY_BYTES = 4 * 16 * 512 * 2
+ARENA_BYTES = WORKSPACE_BYTES + QUERY_BYTES + 128 + 512
 
 
-def _query_rows(query, token, heads, compact):
-    rows = query[token, heads]
-    if compact:
-        return rows
-    padded = np.zeros((128, 512), dtype="<u2")
-    for pe in range(4):
-        padded[16 * pe : 16 * pe + 8] = rows[8 * pe : 8 * pe + 8]
-    return padded
+def _validate_group(group_id):
+    if type(group_id) is not int or not 0 <= group_id < 8:
+        raise ValueError("attention Group ID must be in [0,8)")
 
 
-def _resident_window(fields, key, child, core, live):
-    for name in ("query", "window"):
-        source = fields[name]
-        if not isinstance(source, Endpoint) or (source.child, source.core) != (child, core):
-            raise ValueError("resident query/window must follow the per-Core FA placement")
-        live.append((f"{name}{key}", source))
-    compact = fields.get("query_compact", True)
-    query = fields["query"].tensor(shapes=(32 if compact else 128, 512), dtype=DataType.BFLOAT16)
-    return query, fields["window"].tensor(shapes=(256, 544)), compact
-
-
-def bind_window(worker, inputs, *, chained, device_ids=DEVICE_IDS, workspace_offset=0, global_offset=0):
-    """Bind SRAM windows for chained SWA or GM windows for standalone attention."""
-    device_ids = tuple(device_ids)
-    memories = require_die(worker, device_ids)
-    owners = scope_placement(inputs.get("scope_owners"))
-    linked = inputs.get("cache_bindings") if chained else None
-    sinks = np.asarray(inputs["sink"], "<f4").reshape(64)
-    visible = np.asarray(inputs["visible"], "<i4")
-    uploads, live, writes = [], [], []
-    cache_slots = None
-    if chained:
-        q = validate_fetch_inputs(inputs)
-        if linked is None:
-            window = np.asarray(inputs["window"]).reshape(256, 544)
-    else:
-        q = encode_query(inputs["q"])
-        window, cache = inputs["window"], inputs["cache"]
-        pool = memories[0].get_base_addr(memory="global") + global_offset
-        uploads.append((pool, window))
-        if cache.shape[0]:
-            cache_slots = _cache_positions(cache, inputs["table"], inputs["cache_ids"])
-            uploads.append((pool + window.nbytes, cache))
-
-    bindings, workspaces = {}, {}
-    for token in range(8):
-        child = token // 2
-        memory = memories[child]
-        positions = (
-            np.array_split(visible[token], 5)
-            if cache_slots is None
-            else [visible[token], *(cache_slots[token, i : i + 128] for i in range(0, 512, 128))]
-        )
-        if not chained:
-            gm = memory.get_base_addr(memory="global") + global_offset
-            window_view = gm.tensor(shapes=window.shape, dtype=DataType.UINT8)
-        for half in range(2):
-            heads = slice(32 * half, 32 * (half + 1))
-            if linked is None:
-                rows = _query_rows(q, token, heads, chained)
-            for lane, selected in enumerate(positions):
-                key = token, half, lane
-                _, core = placement(*key, device_ids, owners)
-                base = memory.get_base_addr(coreid=core) + workspace_offset
-                workspaces[key] = base
-                writes.append((f"workspace{key}", Endpoint(base, WORKSPACE_BYTES, child, core, device_ids[child])))
-                cursor = WORKSPACE_BYTES
-
-                def alloc(name, data, dtype):
-                    nonlocal cursor
-                    address = base + cursor
-                    cursor += (data.nbytes + 63) // 64 * 64
-                    writes.append((f"{name}{key}", Endpoint(address, data.nbytes, child, core, device_ids[child])))
-                    uploads.append((address, data))
-                    return address.tensor(shapes=data.shape, dtype=dtype)
-
-                if linked is None:
-                    compact = chained
-                    query = alloc("query", rows, DataType.BFLOAT16)
-                    if chained:
-                        window_view = alloc("window", window, DataType.UINT8)
-                else:
-                    query, window_view, compact = _resident_window(linked[key], key, child, core, live)
-                slots = np.full(128, -1, dtype="<i4")
-                slots[: len(selected)] = selected
-                bindings[key] = dict(
-                    query=query,
-                    query_compact=compact,
-                    sink=alloc("sink", sinks[heads], DataType.FLOAT32),
-                    positions=alloc("positions", slots, DataType.INT32),
-                    window=window_view,
-                    chained=chained,
-                    has_selection=0,
-                    count=len(selected),
-                    mode=int(cache_slots is not None and lane != 0),
-                )
-                if cache_slots is not None:
-                    bindings[key].update(
-                        cache=(gm + window.nbytes).tensor(shapes=cache.shape, dtype=DataType.UINT8),
-                        cache_rows=cache.shape[0],
-                    )
-    host_binding.validate(memories, device_ids, live=live, writes=writes)
-    for address, data in uploads:
-        upload(worker, address, data)
-    return bind_chained(worker, bindings, workspaces=workspaces, device_ids=device_ids, scope_owners=owners)
-
-
-def prepare_standalone(worker, inputs, *, device_ids=DEVICE_IDS, workspace_offset=0, global_offset=0):
-    """Slice the source standalone inputs along token/head/lane axes."""
-    values = {name: value.data if hasattr(value, "axes") else value for name, value in inputs.items()}
-    values["visible"] = values.pop("window_slots")
-    return bind_window(
-        worker,
-        values,
-        device_ids=device_ids,
-        workspace_offset=workspace_offset,
-        global_offset=global_offset,
-        chained=False,
+def placement_rows(scope_owners=None, placement=None):
+    if placement is not None:
+        if scope_owners is not None:
+            raise ValueError("sparse attention requires either placement or scope_owners")
+        return core_lists(placement, 20)
+    physical = scope_placement(scope_owners)
+    return tuple(
+        tuple(physical[owner] % CORES_PER_DEVICE for group in FA_GROUPS[4 * child : 4 * child + 4] for owner in group)
+        for child in range(4)
     )
+
+
+def prepare(  # noqa: PLR0912
+    worker, inputs, *, device_ids=DEVICE_IDS, global_offset=0, group_id=2, placement=None
+):
+    cores = placement_rows(inputs.get("scope_owners"), placement)
+    devices = tuple(device_ids)
+    memories = require_die(worker, devices)
+    _validate_group(group_id)
+    mask = sum(1 << index for index, name in enumerate(("query", "window")) if isinstance(inputs[name], dict))
+    physical = bool(mask)
+    for name in ("query", "window"):
+        if isinstance(inputs[name], dict) and inputs[name].get("layout") != "fa_source_owner_order":
+            raise ValueError("pending attention needs actual physical source directories")
+    bound = []
+    for child, memory in enumerate(memories):
+        actual, declared = memory.get_base_addr(coreid=0), memory.get_base_addr(coreid=0, deviceid=devices[child])
+        if actual.identity != declared.identity or actual.base != declared.base:
+            raise ValueError("attention physical Device mapping differs from the Worker")
+        row = {}
+        for index, (name, (shape, dtype)) in enumerate(SPECS.items()):
+            value = inputs[name]
+            if index < 2 and mask & (1 << index):
+                shape = (32, 512) if name == "query" else shape
+                if tuple(value.get("device_ids", ())) != devices:
+                    raise ValueError("pending attention inputs must retain their producer Device identities")
+                replicas = tuple(tensor for row in value["windows"] for tensor in row)
+                if len(replicas) != 120:
+                    raise ValueError("pending attention physical directory requires 120 actual windows")
+            else:
+                if not isinstance(value, Tensor):
+                    raise TypeError(f"attention prepare requires native {name}")
+                replicas = (value,)
+            if any(tensor.strides[-1] != 1 for tensor in replicas):
+                raise ValueError(f"attention {name} requires unit innermost stride")
+            if name == "window":
+                shape = tuple(replicas[0].shapes)
+                if shape not in ((128, 544), (256, 544)) or any(
+                    tuple(tensor.shapes) != shape or tuple(tensor.strides) != (544, 1) for tensor in replicas
+                ):
+                    raise ValueError("attention window requires the original contiguous 128 or 256 records")
+            row[name] = tuple(
+                memory.bind_input(tensor, shape=shape, dtype=dtype, strides=tensor.strides) for tensor in replicas
+            )
+        for name in ("cache", "table", "cache_ids"):
+            value = inputs.get(name)
+            row[name] = (
+                (row["window"][0],)
+                if value is None
+                else (memory.bind_input(value, shape=value.shapes, dtype=value.dtype, strides=value.strides),)
+            )
+        bound.append(row)
+    allocations = []
+    try:
+        for memory, row in zip(memories, cores, strict=True):
+            allocations.append(memory.alloc_local(row, shape=(ARENA_BYTES,), dtype=DataType.UINT8))
+    except Exception:
+        for memory, row in zip(memories, allocations, strict=False):
+            memory.free_local(row)
+        raise
+    windows = tuple(tuple(address.tensor((ARENA_BYTES,), DataType.UINT8) for address in row) for row in allocations)
+    endpoints = tuple(
+        Endpoint(allocations[child][block] + OUTPUT, 32 * 512 * 2, child, row[block], devices[child])
+        for child, row in enumerate(cores)
+        for block in range(0, len(row), 5)
+    )
+    return Binding(
+        worker=worker,
+        inputs=tuple(bound),
+        windows=windows,
+        allocations=tuple(allocations),
+        outputs={"attention": endpoints},
+        device_ids=devices,
+        mask=mask,
+        physical_directories=physical,
+        group_id=group_id,
+        chained=bool(inputs.get("chained", True)),
+        cache_rows=inputs["cache"].shapes[0] if "cache" in inputs else 0,
+        cores=cores,
+        next_global_offset=global_offset,
+    )
+
+
+class Binding(dict):
+    @property
+    def output_endpoints(self):
+        return self["outputs"]["attention"]

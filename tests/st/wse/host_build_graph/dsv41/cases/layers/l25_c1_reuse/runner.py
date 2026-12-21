@@ -24,7 +24,7 @@ from . import application, golden
 
 
 def fields(binding, expected):
-    owners = application.output_owners(binding.stages["gate"].capacity)
+    owners = application.output_owners(binding.stages["gate"]["capacity"])
     if binding.outputs.keys() - {"provenance"} != owners.keys() or expected.keys() != owners.keys():
         raise ValueError("L25 deployment and reference must include all dispatch and result views")
     for name, ranks in owners.items():

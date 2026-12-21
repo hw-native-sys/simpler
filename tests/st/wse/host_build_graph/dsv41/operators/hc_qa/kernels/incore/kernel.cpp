@@ -8,98 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "coefficient_cube.h"
-#include "../../../../common/mx_quant.h"
-
-#include <wse/group.h>
-#include "tensor.h"
-#include "intrinsic.h"
-#include "../../../../common/peer.h"
-#include "../../../../common/linx_core_context.h"
-#include "../orchestration/layout.h"
-#include "../../../../common/allreduce/inplace.h"
-
-#include "../../../../common/mx_tile.h"
-
-using namespace pto;
-using BF = __bf16;
-using F8 = __fp8_e4m3;
-using E8 = __fp8_e8m0;
-template <class T, int C>
-using Vector = VecTileM16<T, 1, C>;
-template <class T, int C>
-using Memory = global_tensor<T, RowMajor<1, C>>;
-
-template <class T>
-T *at(uint8_t *local, uint64_t offset) {
-    return reinterpret_cast<T *>(local + offset);
-}
-#include "mix_ops.h"
-
-using hc_qa_math::mix_chunk;
-using hc_qa_math::sqrt_value;
-
-static constexpr unsigned FrontMembers = 80;
-static constexpr unsigned HiddenShard = 5120 / FrontMembers;
-static constexpr unsigned PanelK = 128;
-
-static void prepare_token(uint8_t *local, unsigned pe, unsigned t, BF *input, float *pre_mix) {
-    const unsigned width = HiddenShard;
-    BF *x = input + t * 4 * width;
-    BF *y = at<BF>(local, layout::Y) + t * width;
-    float *stat = at<float>(local, layout::STATISTICS) + t * 32;
-    float *scratch = at<float>(local, layout::SCRATCH) + 32 * pe;
-    float x2 = 0, y2 = 0;
-    for (unsigned k = 0; k < width; k += 32)
-        mix_chunk<32>(x + k, width, pre_mix + 4 * t, y + k, scratch, x2, y2);
-    stat[24] = x2;
-    stat[25] = y2;
-}
-
-static void apply_norm32(BF *y, BF *gamma, float inv, BF *out, F8 *codes, E8 *scale_byte, F8 *cube, E8 *cube_scale) {
-    Memory<BF, 32> my(y), mg(gamma), mn(out);
-    Vector<BF, 32> yb, gb, norm;
-    Vector<float, 32> yf, gf, unit, weighted;
-    TLOAD(yb, my);
-    TLOAD(gb, mg);
-    TCVT(yf, yb);
-    TCVT(gf, gb);
-    TMULS(unit, yf, inv);
-    TMUL(weighted, unit, gf);
-    TCVT(norm, weighted);
-    TSTORE(mn, norm);
-    dsv41::Ocp32Codes packed;
-    dsv41::Ocp32Scale scale;
-    dsv41::quantize_ocp32(norm, packed, scale);
-    dsv41::store_ocp32(packed, scale, codes, scale_byte);
-    dsv41::store_ocp32(packed, scale, cube, cube_scale);
-}
-
-static void normalize_quantize(uint8_t *local, unsigned pe, unsigned t, float rms_epsilon) {
-    const auto *stat = at<float>(local, layout::STATISTICS) + 32 * t;
-    const float inv =
-        1.0f / sqrt_value(stat[25] * (1.0f / 5120) + rms_epsilon, at<float>(local, layout::SCRATCH) + 32 * pe);
-    for (unsigned g = 0; g < HiddenShard / 32; ++g) {
-        BF *y = at<BF>(local, layout::Y) + t * HiddenShard + 32 * g;
-        apply_norm32(
-            y, at<BF>(local, layout::GAMMA) + 32 * g, inv, at<BF>(local, layout::NORM) + HiddenShard * t + 32 * g,
-            at<F8>(local, layout::Q) + HiddenShard * t + 32 * g,
-            at<E8>(local, layout::QSCALE) + (HiddenShard / 32) * t + g,
-            at<F8>(local, layout::CUBE_A) + PanelK * t + 32 * g, at<E8>(local, layout::CUBE_AS) + (PanelK / 32) * t + g
-        );
-    }
-}
-
-static void prepare_local(uint8_t *local, unsigned pe, BF *x, float *pre_mix) {
-    for (unsigned t = pe * 2; t < pe * 2 + 2; ++t) {
-        prepare_token(local, pe, t, x, pre_mix);
-    }
-    auto *weights = at<BF>(local, layout::FN) + pe * HiddenShard * 48;
-    auto *input = x + pe * HiddenShard;
-    hc_qa_math::coefficient_tile<HiddenShard, 4 * HiddenShard>(
-        input, weights, at<float>(local, layout::STATISTICS), pe
-    );
-}
+#include "frame.h"
 
 static void project_qa_columns(uint8_t *local, unsigned pe) {
     // All ten output panels use the same eight K128 activation rows.
@@ -133,17 +42,6 @@ static void project_qa_columns(uint8_t *local, unsigned pe) {
     }
 }
 
-template <unsigned Cols, unsigned Members>
-static void reduce(uint8_t *local, unsigned pe, uint64_t offset, const peer::Group &lane, allreduce::Phase phase) {
-    allreduce::Fp32View<2, Cols, Cols> v{at<float>(local, offset) + pe * 2 * Cols};
-    allreduce::sum_inplace<2, Cols, Cols, Members>(lane, v, phase);
-}
-static void reduce_stats(uint8_t *local, unsigned pe, const peer::Group &lane, allreduce::Phase phase) {
-    reduce<32, FrontMembers>(local, pe, layout::STATISTICS, lane, phase);
-}
-static void reduce_qa(uint8_t *local, unsigned pe, const peer::Group &lane, allreduce::Phase phase) {
-    reduce<1280, FrontMembers>(local, pe, layout::PACKED, lane, phase);
-}
 static void write_coefficients(uint8_t *local, unsigned pe) {
     const unsigned first = 2 * pe;
     hc_qa_math::finish_coefficients(
@@ -169,52 +67,40 @@ static void finalize(uint8_t *local, unsigned pe) {
     write_coefficients(local, pe);
 }
 
-namespace dsv41 {
-void prepare_hc_qa_norm(
-    uint8_t *local, unsigned pe, unsigned phase, const peer::Group &lane, float rms_epsilon, BF *x, float *pre_mix
-) {
-    if (phase == 0) prepare_local(local, pe, x, pre_mix);
-    if (phase == 1) reduce_stats(local, pe, lane, allreduce::Phase::Reduce);
-    if (phase == 2) {
-        reduce_stats(local, pe, lane, allreduce::Phase::Gather);
-        for (unsigned t = 2 * pe; t < 2 * pe + 2; ++t)
-            normalize_quantize(local, pe, t, rms_epsilon);
-    }
-}
-void project_and_finish_hc_qa(
-    uint8_t *local, unsigned pe, unsigned phase, const peer::Group &lane, const wse::BlockGroup &block
-) {
-    if (phase == 3) {
-        block.sync();
-        project_qa_columns(local, pe);
-        block.sync();
-    }
-    if (phase == 4) reduce_qa(local, pe, lane, allreduce::Phase::Reduce);
-    if (phase == 5) {
-        reduce_qa(local, pe, lane, allreduce::Phase::Gather);
-        finalize(local, pe);
-    }
-}
-}  // namespace dsv41
 extern "C" void kernel_entry(int64_t *args) {
-    auto tensor = [](int64_t value) {
-        const auto &t = *reinterpret_cast<const Tensor *>(value);
-        return reinterpret_cast<uint8_t *>(t.buffer.addr) + t.start_offset;
-    };
-    // The INOUT view starts at FN. Layout offsets are relative to the whole SRAM frame.
-    auto *local = tensor(args[0]) - layout::FN;
-    const auto *endpoints = reinterpret_cast<const peer::Endpoint *>(tensor(args[1]));
-    auto *x = reinterpret_cast<BF *>(tensor(args[3]));
-    auto *pre_mix = reinterpret_cast<float *>(tensor(args[4]));
-    const unsigned rank = args[5], phase = args[6], device = args[7], pe = get_pe_id();
-    const auto rms_epsilon = __builtin_bit_cast(float, static_cast<uint32_t>(args[8]));
-    auto block = wse::init_block_group(args);
-    auto barrier = wse::init_group(args, pe);
-    auto lane = peer::mixed_group(local, layout::ARENA_BYTES, rank, FrontMembers, endpoints, device, &barrier);
+    auto *local = address(args[4]);
+    const auto *endpoints = reinterpret_cast<const peer::Endpoint *>(address(args[5]));
+    const unsigned rank = args[6], device = args[7], pe = get_pe_id(args);
+    auto barrier = wse::init_group(args, args[8]);
+    const auto lane = peer::mixed_group(local, layout::ARENA_BYTES, rank, FrontMembers, endpoints, device, &barrier);
+    const uint64_t offsets[] = {layout::SCALES, layout::BASE, layout::WQA};
+    for (unsigned field = 0; field < 3; ++field)
+        peer::copy_tensor(tensor(args[field]), local + offsets[field], pe);
+
+    for (unsigned panel = 0; panel < 4; ++panel) {
+        auto *weight = local + layout::CUBE_A + 8 * PanelK + panel * PanelK * 32;
+        peer::zero_bytes(weight + HiddenShard * 32, HiddenShard * 32, pe);
+    }
+    // Two K32 scales and two neutral padding exponents per output column.
+    const auto &scale = tensor(args[3]);
+    if (scale.strides[1] != 1) __builtin_trap();
+    VecTileM32<uint8_t, 32, 4, 32, 2> values, neutral;
+    TEXPANDS(neutral, uint8_t{127});
+    for (unsigned n = 320 * pe; n < 320 * (pe + 1); n += 32) {
+        global_tensor<uint8_t, RowMajor<32, DYNAMIC>> input(
+            address(args[3]) + n * scale.strides[0], 32, 2, scale.strides[0]
+        );
+        auto *target = local + layout::WSCALE + n * 4;
+        global_tensor<uint8_t, RowMajor<32, 4>> payload(target), padding(target + 2);
+        TLOAD(values, input);
+        TSTORE(payload, values);
+        TSTORE(padding, neutral);
+    }
+    pipe_sync();
     operator_linx::invoke(args, [&] {
-        dsv41::prepare_hc_qa_norm(local, pe, phase, lane, rms_epsilon, x, pre_mix);
-        dsv41::project_and_finish_hc_qa(local, pe, phase, lane, block);
-        if (phase == 0) lane.publish(at<float>(local, layout::STATISTICS) + pe * 64, 64 * sizeof(float));
-        if (phase == 3) peer::publish_rows(lane, at<float>(local, layout::PACKED), 8, 1280 * 4, 1280 * 4, pe);
+        project_qa_columns(local, pe);
+        reduce<1280>(local, pe, layout::PACKED, lane);
+        finalize(local, pe);
+        pipe_sync();
     });
 }

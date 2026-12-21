@@ -7,273 +7,199 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Original cache-shard preparation and latest-slot replica gather."""
-
-from dataclasses import dataclass
-from pathlib import Path
+"""Bind native cache sources and reserve pending SRAM windows."""
 
 import numpy as np
-from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType
 
-from .....common import host_binding
 from .....common.deployment import FA_GROUPS, core_lists, pack_core_list, require_die
-from .....common.exchange.native import prepare as prepare_gathers
-from .....common.host_binding import encode_bf16
-from .....common.rotation import bf16_rotation
-from .....common.tensor_transfer import Endpoint
+from .....common.host_binding import tensor_endpoint as endpoint
 from .layout import ARENA_BYTES, FIELDS
 
-FA_BLOCKS = tuple(sorted(block for members in FA_GROUPS for block in members))
-CACHE_INPUTS = {
-    "kv_sum": ((8, 512), DataType.FLOAT32, 4),
-    "rotation": ((8, 32, 2), DataType.FLOAT32, 4),
-    "gamma": ((128,), DataType.BFLOAT16, 2),
+SPECS = {
+    "kv_sum": ((8, 512), DataType.FLOAT32),
+    "rotation": ((8, 32, 2), DataType.FLOAT32),
+    "gamma": ((512,), DataType.BFLOAT16),
+    "slots": ((8,), DataType.UINT32),
+    "window": ((256, 544), DataType.UINT8),
 }
 
 
-def cache_gamma(paths):
-    return np.fromfile(Path(paths["kv_norm"]) / "gamma.bin", "<u2").reshape(4, 128)
+def _bind_inputs(memories, devices, inputs, source_cores):
+    bound = []
+    for child, memory in enumerate(memories):
+        actual = memory.get_base_addr(coreid=0)
+        declared = memory.get_base_addr(coreid=0, deviceid=devices[child])
+        if actual.identity != declared.identity or actual.base != declared.base:
+            raise ValueError("Device IDs differ from the Worker's physical windows")
+        row = {}
+        for name, (shape, dtype) in SPECS.items():
+            value = inputs[name]
+            if name in ("kv_sum", "rotation") and isinstance(value, dict):
+                replicas = value.get("shards")
+                if replicas is None:
+                    replicas = tuple(
+                        value["windows"][rank % 4][source_cores[rank % 4][rank // 4]] for rank in range(32)
+                    )
+                if len(replicas) != 32:
+                    raise ValueError(f"cache requires exactly 32 resident {name} descriptors")
+                row[name] = tuple(
+                    memory.bind_input(tensor, shape=shape, dtype=dtype, strides=tensor.strides) for tensor in replicas
+                )
+            else:
+                if not isinstance(value, Tensor):
+                    raise TypeError(f"cache prepare requires native {name}")
+                if value.strides[-1] != 1:
+                    raise ValueError(f"cache {name} requires a contiguous innermost axis")
+                row[name] = memory.bind_input(value, shape=shape, dtype=dtype, strides=value.strides)
+        bound.append(row)
+    return bound
 
 
-def cache_inputs(paths):
-    root = Path(paths["cache_capture"])
-    return dict(
-        slots=np.fromfile(root / "slots.bin", "<u4"), window=np.fromfile(root / "initial.bin", "u1").reshape(256, 544)
+def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), cores=None, group_id=4, rms_epsilon=1e-6):
+    """Bind existing native inputs without writing, registering or launching."""
+    devices = tuple(device_ids)
+    memories = require_die(worker, devices)
+    placement = core_lists(cores, 8, first_core=20)
+    if type(group_id) is not int or not 0 <= group_id < 8:
+        raise ValueError("cache Group ID must be in [0, 8)")
+    epsilon = np.float32(rms_epsilon)
+    if not np.isfinite(epsilon) or epsilon <= 0:
+        raise ValueError("cache RMS epsilon must be finite and positive")
+    distributed = isinstance(inputs["kv_sum"], dict)
+    source = inputs["kv_sum"]
+    if distributed and "shards" not in source:
+        if source.get("layout") != "qkv_rank_4local_plus_child" or tuple(source["device_ids"]) != devices:
+            raise ValueError("cache needs the actual QKV rank directory")
+        source_cores = core_lists(source["cores"], 10, first_core=20)
+        if any(tuple(src[:8]) != dst for src, dst in zip(source_cores, placement, strict=True)):
+            raise ValueError("pending cache KV sources must share their producer Device and Core")
+    else:
+        source_cores = core_lists(None, 10, first_core=20)
+    distributed_rotation = isinstance(inputs["rotation"], dict)
+    if distributed_rotation and "shards" not in inputs["rotation"]:
+        rotation = inputs["rotation"]
+        if (
+            rotation.get("layout") != "qkv_rank_4local_plus_child"
+            or tuple(rotation["device_ids"]) != devices
+            or rotation["cores"] != source_cores
+        ):
+            raise ValueError("cache rotation must retain the actual QKV physical source directory")
+    bound = _bind_inputs(memories, devices, inputs, source_cores)
+    allocations = []
+    try:
+        for memory in memories:
+            allocations.append(memory.alloc_local(range(30), shape=(ARENA_BYTES + 32 * 8,), dtype=DataType.UINT8))
+    except Exception:
+        for memory, addresses in zip(memories, allocations):
+            memory.free_local(addresses)
+        raise
+    windows = tuple(
+        tuple(address.tensor((ARENA_BYTES + 32 * 8,), DataType.UINT8) for address in row) for row in allocations
+    )
+    outputs = {}
+    for name, shape, dtype in (
+        ("shard", (136,), DataType.UINT8),
+        ("window", (256, 544), DataType.UINT8),
+    ):
+        outputs[name] = dict(
+            windows=tuple(
+                tuple((address + FIELDS[name][0]).tensor(shape, dtype) for address in row) for row in allocations
+            ),
+            cores=placement,
+            device_ids=devices,
+            layout="cache_rank_4local_plus_child" if name == "shard" else "fa_source_owner_order",
+            pending=True,
+        )
+    return Binding(
+        worker=worker,
+        device_ids=devices,
+        cores=placement,
+        group_id=group_id,
+        distributed_kv=distributed,
+        distributed_rotation=distributed_rotation,
+        inputs=tuple(bound),
+        windows=windows,
+        allocations=tuple(allocations),
+        outputs=outputs,
+        rms_epsilon_bits=epsilon.view(np.uint32).item(),
     )
 
 
-def bind_kv_cache(inputs, resident):
-    for name in CACHE_INPUTS:
-        if name not in resident and inputs.get(name) is None:
-            raise ValueError(f"window cache requires {name}")
-    payloads = {}
-    if "kv_sum" not in resident:
-        partial = np.asarray(getattr(inputs["kv_sum"], "data", inputs["kv_sum"]), "<f4")
-        if partial.shape != CACHE_INPUTS["kv_sum"][0]:
-            raise ValueError("cache kv_sum requires FP32 [8, 512]")
-        payloads["kv_sum"] = (partial.tobytes(),) * 4
-    if "rotation" not in resident:
-        rotation = bf16_rotation(inputs["rotation"])
-        if rotation.shape != CACHE_INPUTS["rotation"][0]:
-            raise ValueError("cache rotation requires FP32 [8, 32, 2]")
-        payloads["rotation"] = (rotation.tobytes(),) * 4
-    if "gamma" not in resident:
-        gamma = np.asarray(inputs["gamma"]).reshape(4, 128)
-        payloads["gamma"] = tuple(encode_bf16(shard) for shard in gamma)
-    return payloads
-
-
-@dataclass
-class Binding:
-    inputs: dict
-    outputs: dict
-    replicas: object
-    transfer_handles: dict
-    resident_dependencies: tuple
-    requires_producer_dependency: bool
-    rms_epsilon_bits: int
-    cores: tuple
+class Binding(dict):
+    """Pending native fields with explicit Endpoint views for existing consumers."""
 
     @property
     def input_endpoints(self):
-        return self.inputs
+        result = {}
+        for name in ("kv_sum", "rotation", "gamma"):
+            fields = {}
+            for rank in range(32):
+                child = rank % 4
+                core = self["cores"][child][rank // 4]
+                tensor = (self["allocations"][child][core] + FIELDS[name][0]).tensor((FIELDS[name][1],), DataType.UINT8)
+                if name in ("kv_sum", "rotation") and isinstance(self["inputs"][child][name], tuple):
+                    tensor = self["inputs"][child][name][rank]
+                fields[rank] = endpoint(
+                    tensor,
+                    self["worker"].device_memory(worker_id=child),
+                    child=child,
+                    core=core,
+                    device_id=self["device_ids"][child],
+                )
+            result[name] = fields
+        return result
 
     @property
     def output_endpoints(self):
-        return self.outputs
-
-    def launch_prepare(self, orch, handle, config, *, dependencies=()):
-        dependencies = tuple(dependencies)
-        if self.requires_producer_dependency and not dependencies:
-            raise ValueError("deferred window cache inputs require a producer task dependency")
-        dependencies = self.resident_dependencies + dependencies
-        arguments = []
-        for child in range(4):
-            args = TaskArgs()
-            for local in range(8):
-                rank = 4 * local + child
-                for name, (shape, dtype, _) in CACHE_INPUTS.items():
-                    args.add_tensor(self.inputs[name][rank].tensor(shapes=shape, dtype=dtype), TensorArgType.INPUT)
-                args.add_tensor(self.outputs["shard"][rank].tensor(), TensorArgType.INOUT)
-            args.add_scalar(child)
-            args.add_scalar(self.rms_epsilon_bits)
-            for word in pack_core_list(self.cores[child]):
-                args.add_scalar(word)
-            for dependency in dependencies:
-                args.add_dep(dependency)
-            arguments.append(args)
-        return orch.submit_next_level_group(handle, arguments, config, workers=list(range(4)))
-
-    def launch_replicas(self, orch, config, *, dependencies=()):
-        return self.replicas.launch(orch, self.transfer_handles, config, dependencies=dependencies)
-
-    def launch(self, orch, handle, config, *, dependencies=()):
-        prepared = self.launch_prepare(orch, handle, config, dependencies=dependencies)
-        return self.launch_replicas(orch, config, dependencies=(prepared,))
-
-
-def gather_window_replicas(worker, shards, slots, windows, references, memories, *, device_ids, global_offset):
-    slots = np.asarray(slots)
-    if slots.shape != (8,) or np.any(slots >= 256) or np.any(slots < 0):
-        raise ValueError("window cache requires eight valid slot IDs")
-    latest = {int(slot): token for token, slot in enumerate(slots)}
-    spans = []
-    for slot, token in latest.items():
-        for chunk in range(4):
-            spans.append((80 + 4 * token + chunk, 0, slot * 544 + 128 * chunk, 128))
-            spans.append((80 + 4 * token + chunk, 128, slot * 544 + 512 + 8 * chunk, 8))
-    sources = tuple(shards[owner - 80] if 80 <= owner < 112 else shards[0] for owner in range(120))
-    receivers = tuple(
-        (owner, reference, reference, spans if owner in windows else ()) for owner, reference in references.items()
-    )
-    return prepare_gathers(
-        worker,
-        [dict(kind="segments", sources=sources, receivers=receivers)],
-        memories,
-        device_ids=device_ids,
-        global_offset=global_offset,
-        group_base=0,
-        local_barriers=True,
-    )
-
-
-def initialize_arenas(worker, arenas, windows, initial_window, payloads, cores, init_offset):
-    host = worker.create_buffer(ARENA_BYTES - init_offset)
-    try:
-        empty = bytes(ARENA_BYTES - init_offset)
-        for owner, arena in arenas.items():
-            host.host_view()[:] = empty
-            if arena.core in cores[arena.child]:
-                for name, parts in payloads.items():
-                    offset, size = FIELDS[name]
-                    start = offset - init_offset
-                    host.shm.buf[start : start + size] = parts[arena.child]
-            if owner in windows:
-                offset, size = FIELDS["window"]
-                start = offset - init_offset
-                host.shm.buf[start : start + size] = initial_window
-            worker.copy_to(arena.address + init_offset, host)
-    finally:
-        worker.release_buffer(host)
-
-
-def deploy_window_cache(
-    worker,
-    inputs,
-    *,
-    device_ids=(0, 1, 2, 3),
-    workspace_offset=0,
-    global_offset=128 * 1024 * 1024,
-    gather_program=None,
-    resident=None,
-    rms_epsilon=1e-6,
-    cores=None,
-):
-    rms_epsilon = np.float32(rms_epsilon)
-    if not np.isfinite(rms_epsilon) or rms_epsilon <= 0:
-        raise ValueError("window cache RMS epsilon must be finite and positive")
-    if gather_program is None:
-        raise ValueError("cache deploy requires an independently built common native exchange program")
-    if workspace_offset < 0 or workspace_offset % 64:
-        raise ValueError("cache workspace must be aligned")
-    cores = core_lists(cores, 8, first_core=20)
-    if "paths" in inputs:
-        inputs = dict(
-            inputs, **cache_inputs(inputs["paths"]), gamma=cache_gamma(inputs["paths"]), kv_sum=inputs.get("kv")
-        )
-    resident = {} if resident is None else resident
-    payloads = bind_kv_cache(inputs, resident)
-    init_offset = min(FIELDS[name][0] for name in (*payloads, "shard"))
-    initial_window = np.asarray(getattr(inputs["window"], "data", inputs["window"]), "u1").tobytes()
-    if len(initial_window) != FIELDS["window"][1]:
-        raise ValueError("initial window extent differs from source")
-
-    bound = {name: {} for name in CACHE_INPUTS}
-    dependencies = host_binding.resident_dependencies(
-        {name: binding for name, binding in resident.items() if binding["completion"] is not None}
-    )
-    shards = {}
-    windows = {}
-    references = {}
-    arenas = {}
-    live = []
-    memories = require_die(worker, device_ids)
-    for child in range(4):
-        for core in range(30):
-            arena = memories[child].get_base_addr(coreid=core) + workspace_offset
-            owner = 30 * child + core
-            arenas[owner] = Endpoint(arena, ARENA_BYTES, child, core, device_ids[child])
-            offset, size = FIELDS["window"]
-            references[owner] = Endpoint(arena + offset, size, child, core, device_ids[child])
-            if owner in FA_BLOCKS:
-                windows[owner] = references[owner]
-    for rank in range(32):
-        child = rank % 4
-        core = cores[child][rank // 4]
-        arena = arenas[30 * child + core]
-        offset, size = FIELDS["shard"]
-        shards[rank] = arena.slice(offset, size)
-        for name, (_, _, alignment) in CACHE_INPUTS.items():
-            offset, size = FIELDS[name]
-            if name in resident:
-                endpoint = resident[name]["endpoints"][rank]
-                if (
-                    not isinstance(endpoint, Endpoint)
-                    or (endpoint.child, endpoint.core) != (child, core)
-                    or endpoint.nbytes != size
-                    or endpoint.address.base % alignment
-                ):
-                    raise ValueError(f"resident {name}[{rank}] must match the cache Core, extent and alignment")
-                live.append((f"{name}[{rank}]", endpoint))
+        result = {}
+        for name, descriptor in self["outputs"].items():
+            if name == "window":
+                locations = ((owner, owner // 30, owner % 30) for owner in sorted({x for g in FA_GROUPS for x in g}))
             else:
-                endpoint = arena.slice(offset, size)
-            bound[name][rank] = endpoint
+                locations = ((rank, rank % 4, descriptor["cores"][rank % 4][rank // 4]) for rank in range(32))
+            result[name] = {
+                rank: endpoint(
+                    descriptor["windows"][child][core],
+                    memory=self["worker"].device_memory(worker_id=child),
+                    child=child,
+                    core=core,
+                    device_id=self["device_ids"][child],
+                )
+                for rank, child, core in locations
+            }
+        return result
 
-    host_binding.validate(
-        memories,
-        device_ids,
-        live=live,
-        writes=[
-            (f"cache arena owner {owner}", arena.slice(init_offset, ARENA_BYTES - init_offset))
-            for owner, arena in arenas.items()
-        ],
-    )
-    replicas = gather_window_replicas(
-        worker,
-        shards,
-        inputs["slots"],
-        windows,
-        references,
-        memories,
-        device_ids=device_ids,
-        global_offset=global_offset,
-    )
-    initialize_arenas(worker, arenas, windows, initial_window, payloads, cores, init_offset)
-    return Binding(
-        bound,
-        {"shard": shards, "window": windows},
-        replicas,
-        gather_program.register(worker, replicas.counts),
-        dependencies,
-        any(binding["completion"] is None for binding in resident.values()),
-        rms_epsilon.view(np.uint32).item(),
-        cores,
-    )
+    @property
+    def outputs(self):
+        return self.output_endpoints
+
+    @property
+    def inputs(self):
+        return self.input_endpoints
+
+    @property
+    def next_global_offset(self):
+        return self["next_global_offset"]
 
 
-def deploy(worker, inputs, **kwargs):
-    return deploy_window_cache(worker, inputs, **kwargs)
-
-
-def prepare_resident(worker, inputs, *, resident, **kwargs):
-    """Bind rank-indexed input Endpoints. A None completion is supplied at launch."""
-    if not resident or set(resident) - CACHE_INPUTS.keys():
-        raise ValueError("resident window cache requires known input bindings")
-    for name, binding in resident.items():
-        if set(binding["endpoints"]) != set(range(32)):
-            raise ValueError(f"resident {name} requires one endpoint for each of 32 ranks")
-    return deploy_window_cache(worker, inputs, resident=resident, **kwargs)
-
-
-def launch(worker, handle, binding, config):
-    return worker.submit(lambda orch, _args, _config: binding.launch(orch, handle, config))
+def arguments(binding, child):
+    """Route actual physical SRAM windows and complete input descriptors."""
+    args = TaskArgs()
+    for row in binding["windows"]:
+        for window in row:
+            args.add_tensor(window, TensorArgType.INOUT)
+    for name in SPECS:
+        value = binding["inputs"][child][name]
+        for tensor in value if isinstance(value, tuple) else (value,):
+            args.add_tensor(tensor, TensorArgType.INPUT)
+    for value in (child, binding["rms_epsilon_bits"], binding["group_id"], *binding["device_ids"]):
+        args.add_scalar(value)
+    for row in binding["cores"]:
+        for value in pack_core_list(row):
+            args.add_scalar(value)
+    args.add_scalar(int(binding["distributed_kv"]))
+    args.add_scalar(int(binding["distributed_rotation"]))
+    for dependency in binding.get("dependencies", ()):
+        args.add_dep(dependency)
+    return args

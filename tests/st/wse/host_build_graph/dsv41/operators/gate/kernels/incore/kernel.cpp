@@ -252,50 +252,160 @@ void pack_shared_input(
     }
 }
 
+#include "../../../../common/exchange/segments.cpp"
+#include "../orchestration/layout.h"
 namespace {
-template <class T>
-T *pointer(int64_t argument) {
-    const auto &tensor = *reinterpret_cast<const Tensor *>(argument);
-    return reinterpret_cast<T *>(tensor.buffer.addr + tensor.start_offset);
+uint8_t *operand_pointer(int64_t value) {
+    const auto &t = *reinterpret_cast<const Tensor *>(value);
+    return reinterpret_cast<uint8_t *>(t.buffer.addr + t.start_offset * get_element_size(t.dtype));
 }
 }  // namespace
 extern "C" void kernel_entry(int64_t *args) {
-    auto *arena = pointer<uint8_t>(args[0]);
-    const auto *offset = pointer<uint64_t>(args[1]);
-    const auto *endpoints = pointer<peer::Endpoint>(args[2]);
-    const unsigned entry = args[4], rank = offset[20], device = args[5], pe = get_pe_id();
-    auto *x = reinterpret_cast<__bf16 *>(arena + offset[0]);
-    auto *weight = reinterpret_cast<__bf16 *>(arena + offset[1]);
-    auto *bias = reinterpret_cast<float *>(arena + offset[2]);
-    auto *scores = reinterpret_cast<float *>(arena + offset[3]);
-    auto *selection = reinterpret_cast<Selection *>(arena + offset[4]);
-    auto *scratch = reinterpret_cast<gate_math::RadixScratch *>(arena + offset[5]);
-    auto *slot_meta = reinterpret_cast<uint32_t *>(arena + offset[6]);
-    auto *routes = reinterpret_cast<Origin *>(arena + offset[7]);
-    auto *external_q = arena + offset[8], *external_s = arena + offset[9];
-    auto *x_full = reinterpret_cast<__bf16 *>(arena + offset[10]);
-    auto *table = reinterpret_cast<Selection *>(arena + offset[11]);
-    auto *count = reinterpret_cast<uint64_t *>(arena + offset[12]);
-    auto *map = reinterpret_cast<Origin *>(arena + offset[13]);
-    auto *pair = reinterpret_cast<Pair *>(arena + offset[14]);
-    auto *packed_q = arena + offset[15], *packed_s = arena + offset[16];
-    auto *input_q = arena + offset[17], *input_s = arena + offset[18];
+    auto *arena = operand_pointer(args[0]);
+    const unsigned cap = args[11], external = args[12], rank = args[13], device = args[14], role = args[15],
+                   ids = args[16], pe = get_pe_id();
+    dsv41::gate::Layout layout(cap);
+    auto at = [&](unsigned field) {
+        return arena + layout.offset[field];
+    };
+    uint32_t meta[] = {role & 7, (role >> 3) & 127, role >> 10, external};
     operator_linx::invoke(args, [&] {
-        if (entry == 38) gate_partial(rank, pe, x, weight, scores);
-        else if (entry == 39 || entry == 139) {
-            constexpr unsigned members = 80;
-            const bool gather = entry == 139;
-            auto barrier = wse::init_group(args, pe);
+        if (rank < 80) {
+            auto barrier = wse::init_group(args, ids & 7);
             auto lane = peer::mixed_group(
-                reinterpret_cast<uint8_t *>(scores), 8 * 384 * 4, rank, members, endpoints, device, &barrier
+                at(dsv41::gate::Scores), layout.size[dsv41::gate::Scores], rank, 80,
+                reinterpret_cast<const peer::Endpoint *>(operand_pointer(args[1])), device, &barrier
             );
-            gate_sum(rank, pe, scores, lane, gather ? allreduce::Phase::Gather : allreduce::Phase::Reduce);
-        } else if (entry == 40) gate_select(rank, pe, scores, bias, selection, scratch);
-        else if (entry == 41) {
-            if (pe == 0) gate_route(offset[19], slot_meta, table, map, pair, routes, count);
-        } else if (entry == 42)
-            pack_routed_input(pe, slot_meta, count, map, packed_q, packed_s, external_q, external_s, x_full);
-        else if (entry == 43) pack_shared_input(pe, slot_meta, count, map, x_full, input_q, input_s);
-        else __builtin_trap();
+            peer::copy_tensor(*reinterpret_cast<const Tensor *>(args[5]), at(dsv41::gate::X), pe);
+            pipe_sync();
+            barrier.sync();
+            gate_partial(
+                rank, pe, reinterpret_cast<__bf16 *>(at(dsv41::gate::X)),
+                reinterpret_cast<__bf16 *>(operand_pointer(args[6])), reinterpret_cast<float *>(at(dsv41::gate::Scores))
+            );
+            pipe_sync();
+            barrier.sync();
+            gate_sum(rank, pe, reinterpret_cast<float *>(at(dsv41::gate::Scores)), lane, allreduce::Phase::Reduce);
+            pipe_sync();
+            barrier.sync();
+            gate_sum(rank, pe, reinterpret_cast<float *>(at(dsv41::gate::Scores)), lane, allreduce::Phase::Gather);
+            pipe_sync();
+            barrier.sync();
+            gate_select(
+                rank, pe, reinterpret_cast<float *>(at(dsv41::gate::Scores)),
+                reinterpret_cast<float *>(operand_pointer(args[7])),
+                reinterpret_cast<::Selection *>(at(dsv41::gate::SelectionField)),
+                reinterpret_cast<gate_math::RadixScratch *>(at(dsv41::gate::Scratch))
+            );
+        }
+        // Dispatch spans all 120 owners. The root gather addresses its own 91-member peer table.
+        auto dispatch = wse::init_group(args, (ids >> 3) & 7);
+        pipe_sync();
+        dispatch.sync();
+        if (rank < 91) {
+            const auto *x = reinterpret_cast<const peer::Endpoint *>(operand_pointer(args[2]));
+            const auto *selection = reinterpret_cast<const peer::Endpoint *>(operand_pointer(args[3]));
+            peer_regions::Region regions[171];
+            for (unsigned i = 0; i < 80; ++i)
+                regions[i] = {x[i].sram, 0, 1024, layout.offset[dsv41::gate::X], i, x[i].device_id, x[i].core_id, 1};
+            for (unsigned i = 0; i < 91; ++i)
+                regions[80 + i] = {
+                    selection[i].sram,    0, 48, layout.offset[dsv41::gate::SelectionField], i, selection[i].device_id,
+                    selection[i].core_id, 1
+                };
+            peer_regions::Group lane{arena, rank, 91, 171, device, regions, nullptr};
+            exchange::Segment spans[8 * 81];
+            unsigned count = 0;
+            if (meta[0] && !meta[1])
+                for (unsigned token = 0; token < 8; ++token) {
+                    spans[count++] = {
+                        token, unsigned(layout.offset[dsv41::gate::SelectionField]),
+                        unsigned(layout.offset[dsv41::gate::Table] + 48 * token), 48
+                    };
+                    for (unsigned source = 0; source < 80; ++source)
+                        spans[count++] = {
+                            source, unsigned(layout.offset[dsv41::gate::X] + 128 * token),
+                            unsigned(layout.offset[dsv41::gate::XFull] + 2 * (5120 * token + 64 * source)), 128
+                        };
+                }
+            exchange::gather_segments(lane, pe, spans, count, arena);
+        }
+        pipe_sync();
+        dispatch.sync();
+        if (!pe)
+            gate_route(
+                cap, meta, reinterpret_cast<::Selection *>(at(dsv41::gate::Table)),
+                reinterpret_cast<Origin *>(at(dsv41::gate::Map)),
+                reinterpret_cast<::Pair *>(at(dsv41::gate::PairField)),
+                reinterpret_cast<Origin *>(operand_pointer(args[8])),
+                reinterpret_cast<uint64_t *>(at(dsv41::gate::Count))
+            );
+        pipe_sync();
+        wse::init_block_group(args).sync();
+        // Slot roots publish full capacity. Inactive ranks expose empty resident views.
+        auto pad = [&](dsv41::gate::Field field, uint64_t rows, unsigned width) {
+            peer::zero_bytes(at(field) + rows * width, (cap - rows) * width, pe);
+        };
+        auto *rows = reinterpret_cast<uint64_t *>(at(dsv41::gate::Count));
+        if (!meta[1]) {
+            if (!meta[0] && !pe) *rows = 0;
+            const auto used = meta[0] ? *rows : 0;
+            pad(dsv41::gate::Map, used, 8);
+            pad(dsv41::gate::PairField, used, 8);
+            if (meta[0] != 4) {
+                pad(dsv41::gate::InputQ, used, 5120);
+                pad(dsv41::gate::InputS, used, 160);
+            }
+        }
+        pack_routed_input(
+            pe, meta, reinterpret_cast<uint64_t *>(at(dsv41::gate::Count)),
+            reinterpret_cast<Origin *>(at(dsv41::gate::Map)), at(dsv41::gate::InputQ), at(dsv41::gate::InputS),
+            operand_pointer(args[9]), operand_pointer(args[10]), reinterpret_cast<__bf16 *>(at(dsv41::gate::XFull))
+        );
+        {
+            auto lane = peer::mixed_group(
+                arena, layout.bytes, rank, 120, reinterpret_cast<const peer::Endpoint *>(operand_pointer(args[4])),
+                device
+            );
+            exchange::Segment spans[5];
+            unsigned count = 0;
+            if (meta[0]) {
+                const unsigned slot = meta[0] - 1, root = slot == 3 ? 90 : 30 * slot;
+                if (rank != root)
+                    for (unsigned field : {dsv41::gate::Count, dsv41::gate::Map, dsv41::gate::PairField})
+                        spans[count++] = {
+                            root, unsigned(layout.offset[field]), unsigned(layout.offset[field]),
+                            unsigned(layout.size[field])
+                        };
+                if (slot < 3 && rank != root) {
+                    spans[count++] = {
+                        root, unsigned(layout.offset[dsv41::gate::InputQ]),
+                        unsigned(layout.offset[dsv41::gate::InputQ]), unsigned(layout.size[dsv41::gate::InputQ])
+                    };
+                    spans[count++] = {
+                        root, unsigned(layout.offset[dsv41::gate::InputS]),
+                        unsigned(layout.offset[dsv41::gate::InputS]), unsigned(layout.size[dsv41::gate::InputS])
+                    };
+                } else if (rank != root)
+                    spans[count++] = {
+                        root, unsigned(layout.offset[dsv41::gate::XFull]), unsigned(layout.offset[dsv41::gate::XFull]),
+                        unsigned(layout.size[dsv41::gate::XFull])
+                    };
+            }
+            pipe_sync();
+            dispatch.sync();
+            exchange::gather_segments(lane, pe, spans, count, arena);
+            pipe_sync();
+            dispatch.sync();
+        }
+        if (meta[0] == 4) {
+            pad(dsv41::gate::InputQ, *rows, 5120);
+            pad(dsv41::gate::InputS, *rows, 160);
+        }
+        pack_shared_input(
+            pe, meta, reinterpret_cast<uint64_t *>(at(dsv41::gate::Count)),
+            reinterpret_cast<Origin *>(at(dsv41::gate::Map)), reinterpret_cast<__bf16 *>(at(dsv41::gate::XFull)),
+            at(dsv41::gate::InputQ), at(dsv41::gate::InputS)
+        );
     });
 }

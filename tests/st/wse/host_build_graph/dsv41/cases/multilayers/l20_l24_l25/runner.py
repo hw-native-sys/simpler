@@ -20,9 +20,11 @@ from simpler.task_interface import CallConfig
 from tests.st.wse.host_build_graph.dsv41.common.peer_binding import ENDPOINT_BYTES
 
 from ....common.deployment import LI_GROUPS
+from ....common.fixed_global_regions import native_span
 from ....common.host_binding import same_span, tensor_endpoint
 from ....common.sparse_attn.fetch import FIELDS
 from ....multilayers.l20_l24_l25 import program
+from ....operators.ffn import program as ffn_program
 from ...common.layer_outputs import (
     collect,
     measure_owner,
@@ -58,9 +60,10 @@ def fields(binding, expected):
                 endpoints=tuple(child.outputs["selected_records"]),
                 storage_dtype=values["selected_positions"].dtype.str,
             )
+        shards = ffn_program.resident_outputs(child.stages["ffn"])
         for slot in range(4):
             name = f"slot{slot}_result"
-            endpoints = tuple(child.stages["ffn"].resident_outputs()[name])
+            endpoints = shards[name]
             mapped[name] = dict(
                 owners=list(range(80, 120)) if slot == 3 else list(range(80)), endpoints=endpoints, storage_dtype="bf16"
             )
@@ -109,10 +112,10 @@ def verify_resident(binding, inputs):
     l20, l24, l25 = (binding.layers[layer] for layer in (20, 24, 25))
     for source, target in ((l20, l24), (l24, l25)):
         front = target.stages["front"].front
-        assert front.resident_transfer is None
         for name in ("x", "pre_mix"):
             for rank, endpoint in enumerate(source.outputs[name]):
-                assert same_span(endpoint, front.input_endpoints[name][rank])
+                tensor = front["inputs"][rank % 4][name][rank // 4]
+                assert native_span(tensor) == (endpoint.address.base, endpoint.nbytes)
     scan = l24.stages["reindex"]
     assert not scan.output_addresses["candidate_blocks"]
     pages = inputs[20].index["history"][0]

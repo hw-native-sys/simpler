@@ -18,13 +18,14 @@ from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArg
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...operators.sparse_attn.kernels.orchestration.deploy import (
+from ...operators.sparse_attn.kernels.orchestration.deploy import placement
+from ...operators.sparse_attn.kernels.orchestration.layout import WORKSPACE_BYTES
+from ...operators.sparse_attn.program import (
     bind_chained,
-    placement,
+    invoke_bound,
     upload,
     validate_fetch_inputs,
 )
-from ...operators.sparse_attn.kernels.orchestration.layout import WORKSPACE_BYTES
 from ...operators.sparse_attn.program import build_program as build_attention
 from .. import host_binding
 from ..deployment import CORE_LIST_WORDS, pack_core_list, require_die
@@ -110,7 +111,7 @@ class Deployment:
             dependencies = self.selection.launch(orch, handles["exchange"], config, dependencies=dependencies)
         tasks = [host_binding.invocation_args(blueprint, dependencies) for blueprint in self.fetch_args]
         fetched = orch.submit_next_level_group(handles["fetch"], tasks, config, workers=list(range(4)))
-        return self.attention.launch(orch, handles["attention"], config, dependencies=(fetched,))
+        return invoke_bound(orch, handles["attention"], self.attention, config, dependencies=(fetched,))
 
 
 def _pool_views(worker, inputs, memories, devices, offset, *, allow_views_only):

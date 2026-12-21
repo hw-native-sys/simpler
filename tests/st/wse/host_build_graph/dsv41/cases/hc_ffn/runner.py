@@ -19,6 +19,9 @@ from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 
+from ...common.exchange.native import upload
+from ...common.fixed_global_regions import native_span
+from ...common.host_binding import tensor_endpoint
 from ...operators.hc_ffn import program
 from ...operators.hc_ffn.kernels.orchestration import layout as L
 from . import golden
@@ -33,12 +36,12 @@ def _read(worker, address, size):
         worker.release_buffer(host)
 
 
-def _outputs(deployment):
+def _outputs(worker, deployment):
     result = {}
-    for name, views in deployment.output_bindings().items():
+    for name, views in program.output_bindings(worker, deployment).items():
         values = []
-        for address, size in views:
-            raw = _read(deployment.worker, address, size)
+        for endpoint in views:
+            raw = _read(worker, endpoint.address, endpoint.nbytes)
             if name == "ffn_coeff":
                 value = np.frombuffer(raw, "<f4").reshape(8, 24)
             else:
@@ -68,26 +71,53 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
     )
     try:
         compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)
-        entry = compiled.register(worker)
         worker.init()
 
+        deployment = None
+
         def run(inputs, owners):
-            deployment = program.prepare(
-                worker,
-                inputs,
-                build_dir=work / "communication-build",
-                pto_isa_root=None,
-                device_ids=device_ids,
-                owners=owners,
-            )
+            nonlocal deployment
+            if deployment is None:
+                deployment = program.prepare(worker, inputs, device_ids=device_ids, owners=owners)
+            else:
+                payload = program.encode(inputs)
+                base, extent = native_span(deployment["weights"])
+                assert len(payload) == extent
+                home = worker.device_memory(worker_id=0).get_base_addr(memory="global")
+                upload(worker, home + (base - home.base), payload)
+                frames = dict(zip(deployment["placement"], deployment["rank_frames"], strict=True))
+                worker.release_buffer(deployment["routing"])
+                deployment = program.prepare(
+                    worker,
+                    dict(inputs, weights=deployment["weights"]),
+                    device_ids=device_ids,
+                    owners=owners,
+                    frames=tuple(
+                        frames[child, owner // 4] for child in range(4) for owner in owners if owner % 4 == child
+                    ),
+                )
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
-            deployment.launch(entry, config=config).wait(timeout=600)
-            replicas = [_read(worker, address + L.STATISTICS, 1024) for address in deployment.addresses]
+            run_handle, registrations = program.launch(worker, compiled, deployment, config=config, group_id=0)
+            try:
+                run_handle.wait(timeout=600)
+            finally:
+                for registration in reversed(registrations):
+                    worker.unregister(registration)
+            replicas = []
+            for (child, core), tensor in zip(deployment["placement"], deployment["rank_frames"], strict=True):
+                frame = tensor_endpoint(
+                    tensor,
+                    worker.device_memory(worker_id=child),
+                    child=child,
+                    core=core,
+                    device_id=device_ids[child],
+                )
+                replicas.append(_read(worker, frame.address + L.STATISTICS, 1024))
             assert all(value == replicas[0] for value in replicas)
-            assert deployment.placement == tuple((owner % 4, owner // 4) for owner in owners)
-            return _outputs(deployment)
+            assert deployment["placement"] == tuple((owner % 4, owner // 4) for owner in owners)
+            return _outputs(worker, deployment)
 
         inputs = golden.make_inputs(case)
         for owners, amplitude in ((tuple(range(80)), 1.0), (tuple(range(1, 80)) + (0,), -(2.0**-13))):

@@ -13,11 +13,7 @@ import numpy as np
 
 from .....common.deployment import SOURCE_REVISION
 from .....common.sparse_attn.fetch import fetch_attention
-from ....l0_swa.kernels.orchestration.deploy import (
-    create_binding,
-    input_window,
-    output_ffn,
-)
+from ....l0_swa.program import create_binding, input_window, output_ffn
 
 MIB = 1024 * 1024
 
@@ -56,8 +52,8 @@ def deploy(
         raise ValueError("L3 file-backed inputs require verified predecessor provenance")
     binding = create_binding(
         worker,
-        stage_placements=stage_placements,
         built=built,
+        stage_placements=stage_placements,
         build_dir=build_dir,
         device_ids=device_ids,
         global_offset=global_offset,
@@ -100,8 +96,7 @@ def deploy(
         worker.submit(lambda orch, _args, _config: attention.launch(orch, handles, config)),
         registrations=(handles["fetch"], handles["attention"], *handles["exchange"].values()),
     )
-    endpoints = attention.output_endpoints
-    output_ffn(binding, dict(inputs, front=front, attention=endpoints))
+    output_ffn(binding, dict(inputs, front=front, attention=attention.output_endpoints))
     binding.outputs["window"] = tuple(front.outputs["window"][r] for r in sorted(front.outputs["window"]))
     binding.predecessor = native if native is not None else tuple(incoming["provenance"])
     return binding

@@ -8,39 +8,19 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "../../../../common/core_placement.h"
-#include <vector>
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    return {.expected_arg_count = 3 * args.scalar<unsigned>(0) + 6 + dsv41::CoreListWords};
+#include "deploy.h"
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
+    return {.expected_arg_count = 242 + 12};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    const unsigned count = args.scalar<unsigned>(0), entry = args.scalar<unsigned>(1), slot = args.scalar<unsigned>(2),
-                   capacity = args.scalar<unsigned>(3), barriers = args.scalar<unsigned>(4);
-    if (!count || count > 30) __builtin_trap();
-    const auto device = rt_wse_device_id();
-    const dsv41::CoreList cores(args, 5);
-    if (barriers)
-        for (unsigned pe = 0; pe < 4; ++pe) {
-            std::vector<wse::GroupMember> members;
-            for (unsigned i = 0; i < count; ++i)
-                members.push_back({device, cores.core_at(i), pe});
-            rt_define_wse_group(pe, members);
-        }
-    CoreTaskArgs blocks[30];
-    WseLaunchSpec launch;
-    launch.thread_num = 4;
-    if (barriers) launch.group_ids = {0, 1, 2, 3};
-    for (unsigned i = 0; i < count; ++i) {
-        blocks[i].add_inout(args.tensor(3 * i).ref());
-        blocks[i].add_input(args.tensor(3 * i + 1).ref());
-        blocks[i].add_input(args.tensor(3 * i + 2).ref());
-        blocks[i].add_input(args.tensor(3 * count).ref());
-        blocks[i].add_scalar(entry, device, slot, capacity);
-        launch.placement.emplace_back(cores.core_at(i));
-        launch.block_args.push_back(&blocks[i]);
-    }
-    CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(count);
-    if (barriers) invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(entry, invocation, launch);
+    dsv41::orchestration::Composition graph;
+    graph.call(args, dsv41::ffn::deploy);
+}
+
+extern "C" OrchestrationConfig aicpu_combine_config(const ChipTaskArgs &args) {
+    return {.expected_arg_count = 3 * args.scalar<unsigned>(0) + 6 + dsv41::CoreListWords};
+}
+extern "C" void aicpu_combine_entry(const ChipTaskArgs &args) {
+    dsv41::orchestration::Composition graph;
+    graph.call(args, dsv41::ffn::deploy_combine);
 }

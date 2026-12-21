@@ -15,10 +15,10 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.common.topology import COLUMNS, RETICLES, ROWS
-from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.deploy import (
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn import program
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.program import (
     bind_window,
 )
-from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.program import build_program
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
@@ -53,7 +53,6 @@ def test_swa(request, case, tmp_path, st_platform, st_device_ids, native_profile
     assert native_profile["hardware"]["pe_per_core"] == 4
     devices = tuple(st_device_ids)
     assert len(devices) == 4
-    program = build_program(tmp_path / "build")
     worker = Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
     )
@@ -77,8 +76,11 @@ def test_swa(request, case, tmp_path, st_platform, st_device_ids, native_profile
             deployment = bind_window(worker, values, device_ids=devices, chained=True)
             if case == "spread_window":
                 root = worker.device_memory(worker_id=0).get_base_addr(coreid=per_device - 1)
-                assert deployment.workspaces[0, 0, 0] == root
-            handles = worker.register(program)
+                assert deployment["cores"][0][0] == per_device - 1
+                workspace = deployment["allocations"][0][0]
+                assert deployment.output_endpoints[0].core == per_device - 1
+                assert root.base <= workspace.base and workspace.base + workspace.nbytes <= root.base + root.nbytes
+            handles = worker.register(program.build(deployment, st_platform, build_dir=tmp_path / "build"))
             previous = None
             for generation in range(2):
                 config = CallConfig()
@@ -86,7 +88,7 @@ def test_swa(request, case, tmp_path, st_platform, st_device_ids, native_profile
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
                 def launch(orch, _args, _config):
-                    deployment.launch(orch, handles, config)
+                    program.invoke(orch, handles, deployment, config)
 
                 worker.submit(launch).wait(timeout=1800)
                 bits = np.stack(

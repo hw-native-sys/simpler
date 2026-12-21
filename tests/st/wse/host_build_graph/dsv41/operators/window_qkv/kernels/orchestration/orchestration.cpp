@@ -8,14 +8,14 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "submit.h"
-
+#include "deploy.h"
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    return {.expected_arg_count = window_qkv::tensor_count(args.scalar<unsigned>(2)) + 3 + dsv41::CoreListWords};
+    return {
+        .expected_arg_count = dsv41::window_qkv::tensor_count(args.scalar<unsigned>(dsv41::window_qkv::MaskScalar)) +
+                              dsv41::window_qkv::Scalars
+    };
 }
-
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    window_qkv::submit(
-        args, 0, args.scalar<unsigned>(0), args.scalar<unsigned>(1), args.scalar<unsigned>(2), dsv41::CoreList(args, 3)
-    );
+    dsv41::orchestration::Composition graph;
+    graph.call(args, dsv41::window_qkv::deploy);
 }

@@ -321,9 +321,27 @@ uint8_t *bytes(int64_t value) {
     return reinterpret_cast<uint8_t *>(tensor.buffer.addr) + tensor.start_offset;
 }
 
+template <unsigned N>
+uint8_t *load_fields(int64_t *args, const uint64_t (&offsets)[N]) {
+    auto *local = bytes(args[N]);
+    for (unsigned field = 0; field < N; ++field) {
+        const auto &source = *reinterpret_cast<const Tensor *>(args[field]);
+        auto *target = local + offsets[field];
+        // MLA delivers the activations directly into their final local rows.
+        if (source.is_contiguous && source.buffer.addr + source.start_offset * get_element_size(source.dtype) ==
+                                        reinterpret_cast<uint64_t>(target))
+            continue;
+        peer::copy_tensor(source, target, get_pe_id(args));
+    }
+    pipe_sync();
+    wse::init_block_group(args).sync();
+    return local;
+}
+
 template <bool Compensated>
 void project_window_q(int64_t *args) {
-    auto *local = bytes(args[0]);
+    constexpr uint64_t offsets[] = {layout::QR_INPUT, layout::QR_SCALES, layout::WQ, layout::SQ, layout::ROTATION};
+    auto *local = load_fields(args, offsets);
     QProjectionArgs a{
         {reinterpret_cast<F8 *>(local + layout::QR_INPUT), reinterpret_cast<E8 *>(local + layout::QR_SCALES),
          reinterpret_cast<F8 *>(local + layout::WQ), reinterpret_cast<E8 *>(local + layout::SQ)},
@@ -336,9 +354,12 @@ void project_window_q(int64_t *args) {
 }
 
 void project_window_kv(int64_t *args) {
-    auto *local = bytes(args[0]);
-    auto *endpoints = reinterpret_cast<const peer::Endpoint *>(bytes(args[1]));
-    const unsigned rank = args[3], phase = args[4], device = args[5], pe = get_pe_id();
+    constexpr uint64_t offsets[] = {
+        0, layout::WKV - layout::HIDDEN, layout::SKV - layout::HIDDEN, layout::KV_ROTATION - layout::HIDDEN
+    };
+    auto *local = load_fields(args, offsets);
+    auto *endpoints = reinterpret_cast<const peer::Endpoint *>(bytes(args[5]));
+    const unsigned rank = args[6], device = args[7], group_id = args[8], pe = get_pe_id();
     KvProjectionArgs a{
         reinterpret_cast<BF *>(local),
         {reinterpret_cast<F8 *>(local + (layout::KV_CODES - layout::HIDDEN)),
@@ -350,27 +371,20 @@ void project_window_kv(int64_t *args) {
     constexpr unsigned RowBytes = HeadCols * sizeof(float);
     constexpr unsigned SumBytes = TokenRows * RowBytes;
 
-    if (phase == 0) {
-        auto block = wse::init_block_group(args);
-        quantize_kv(pe, a);
-        block.sync();
-        project_kv(pe, a);
-        block.sync();
-        auto lane =
-            peer::mixed_group(reinterpret_cast<uint8_t *>(a.partial), SumBytes, rank, KvBlocks, endpoints, device);
-        peer::publish_rows(lane, a.partial, TokenRows, RowBytes, RowBytes, pe);
-        return;
-    }
+    quantize_kv(pe, a);
+    pipe_sync();
+    wse::init_block_group(args).sync();
+    project_kv(pe, a);
+    pipe_sync();
 
-    auto barrier = wse::init_group(args, pe);
+    auto barrier = wse::init_group(args, group_id);
     auto lane = peer::mixed_group(
         reinterpret_cast<uint8_t *>(a.partial), SumBytes, rank, KvBlocks, endpoints, device, &barrier
     );
     allreduce::Fp32View<2, HeadCols, HeadCols> v{a.partial + 2 * HeadCols * pe};
-    allreduce::sum_inplace<2, HeadCols, HeadCols, KvBlocks>(
-        lane, v, phase == 1 ? allreduce::Phase::Reduce : allreduce::Phase::Gather
-    );
-    if (phase == 2) wse::init_block_group(args).sync();
+    allreduce::sum_inplace<2, HeadCols, HeadCols, KvBlocks>(lane, v, allreduce::Phase::Reduce);
+    allreduce::sum_inplace<2, HeadCols, HeadCols, KvBlocks>(lane, v, allreduce::Phase::Gather);
+    pipe_sync();
 }
 }  // namespace
 
