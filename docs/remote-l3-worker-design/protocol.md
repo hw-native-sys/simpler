@@ -21,7 +21,7 @@ FrameHeader:
   version = 10
   frame_type =
     HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | PEER_CANCEL
-    TASK_STAGE | TASK_STAGE_ACK | TASK_PROGRESS | TASK_PREPARE | TASK_LAUNCH | TASK_ACTIVATE | TASK_CANCEL
+    TASK_IMPORT_FD | TASK_STAGE | TASK_STAGE_ACK | TASK_PROGRESS | TASK_PREPARE | TASK_LAUNCH | TASK_ACTIVATE | TASK_CANCEL
   session_id
   worker_id
   sequence
@@ -267,7 +267,9 @@ Direct MPI selects a Host transport on each L4-to-L3 and L3-to-L2 hop.
 On Linux, each Worker-created Host Buffer uses an anonymous memory file.
 The scheduler retains the backing through completion and imports it only
 on children that need it. A forwarding L3 can pass its duplicate to L2.
-The ordered CONTROL lane synchronizes the local descriptor channel with TASK.
+The ordered CONTROL lane synchronizes descriptor imports with TASK.
+For early imports, a same-host L2 with `HELLO_FEATURE_STAGE_FD` acknowledges
+`TASK_IMPORT_FD` with `TASK_STAGE_ACK` before the scheduler sends `TASK_STAGE`.
 
 - `CONNECT_HOST_FD` (47) establishes one Unix sequence-packet socket per
   same-host edge during initialization. The child connects to the abstract
@@ -291,6 +293,17 @@ HOST/NONE views it copies only addressed elements, zeroes holes on upload
 and skips holes on writeback. Both inline and chunked copies expose only
 the access required by the L3 argument tag or L2 CHIP signature, within
 the original Buffer grant.
+
+A nested L3 with a local MPI child can retain private staging buffers for
+forwarded Host copies. Each task sees a fresh identity. After validating that
+identity, L3 binds the stable backing for downstream dispatch so a local L2
+can reuse its FD mapping. Only equal sizes and access modes share a slot.
+Inline slots retire after output capture, chunked slots on ordered stage close.
+Failed tasks discard their slots, and uncertain native uses remain pinned
+through teardown. The session retains at most 32 slots and 16 MiB. Excess
+views use per-task storage. Caller-owned buffers and imported FDs keep their
+original lifetimes.
+
 The 1 MiB inline budget covers existing inline payload bytes and copied
 view extents. Descriptors and CallConfig are encoded separately. Larger transfers
 use the ordered chunk protocol. A mixed group waits for both descriptor
@@ -406,9 +419,10 @@ Progress reports use the active command sequence on the reply tag.
 | Frame | Value | Payload and ordering |
 | ----- | ----- | -------------------- |
 | `TASK_STAGE` | 12 | TASK payload for a ready successor. The executor returns a staging receipt. |
-| `TASK_STAGE_ACK` | 13 | One byte on the reply tag. 1 means no native preparation, 2 means natively prepared, 3 confirms cancellation, and 4 means queued for promotion. |
+| `TASK_STAGE_ACK` | 13 | One byte on the reply tag. 1 means no native preparation, 2 means natively prepared, 3 confirms cancellation, 4 means queued for promotion, 5 confirms an FD import and 6 rejects it. |
 | `TASK_PROGRESS` | 16 | Empty for actual native launch of the active task. A little-endian `uint64` token reports a validated successor promoted to native preparation. |
 | `TASK_PREPARE` | 15 | Empty. Promote the queued head after its predecessor's activation and return another receipt. |
+| `TASK_IMPORT_FD` | 17 | One to eight 29-byte `IMPORT_HOST_FD` records. Pair each record with one socket packet in order. A rejected batch rolls back new mappings. |
 | `TASK_LAUNCH` | 14 | Empty. Authorize early submission of the natively prepared head in device order. No separate reply. |
 | `TASK_ACTIVATE` | 9 | Little-endian `uint64` dispatch token. The head returns its result and writeback via the ordered COMPLETION. |
 | `TASK_CANCEL` | 10 | Empty. Retire the token without writeback and acknowledge only after safe retirement. |
@@ -456,8 +470,16 @@ published peers and accounts for unsent members locally. Every published
 member still owns its terminal reply before the group can retire.
 
 A successor can use `TASK_STAGE` with inline arguments or already imported
-Host FDs. A first-use FD needs an ordered import acknowledgement before
-dispatch. Chunked Host transfers reserve their staging budget and open
+Host FDs. For an individual submission, a same-host L2 advertising
+`HELLO_FEATURE_STAGE_FD` (bit 4) can import first-use Host FDs while its
+predecessor runs. The scheduler reserves send credit before passing each
+descriptor. It consumes one import receipt at a time before reusing the token
+for another import or `TASK_STAGE`. Cancellation also waits for an outstanding
+receipt so accepted mappings can be retired.
+The ordered import path handles remaining descriptors at activation and
+peers without this feature.
+
+Chunked Host transfers reserve their staging budget and open
 the per-endpoint stage when their run reaches the head of the FIFO.
 A budget or preparation stall keeps the task at the head of its Worker
 queue. Independent Workers can still advance.

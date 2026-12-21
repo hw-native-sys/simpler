@@ -133,6 +133,7 @@ from _task_interface import (
 
 from . import _log as _simpler_log
 from . import buffer_export as _buffer_export
+from ._host_exports import HostMemfd
 from ._parent_cancel import RUN_CANCELLATION_ATTEMPTS as _RUN_CANCELLATION_ATTEMPTS
 from ._parent_cancel import MailboxCancellation, bind_parent_run
 from ._runtime_env import RuntimeEnvFields, a2a3_cleanup_timeout_s, pack_runtime_env
@@ -7049,6 +7050,9 @@ class Worker:
         self._device_group_directory: tempfile.TemporaryDirectory | None = None
         self._buffer_identity_allocator = LocalEndpointBufferIdentityAllocator(self._owner_instance_id)
         self._buffers: dict[int, Buffer] = {}
+        # A nested task sees a fresh descriptor. Only the private backing is
+        # registered for teardown and shared with downstream MPI endpoints.
+        self._mpi_host_loans: dict[CanonicalIdentity, tuple[Buffer, Buffer]] = {}
         self._shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = ()
         self._exec_chip = False
         # Local chip endpoint incarnation facts, frozen once per (chip index, deployment).
@@ -17569,9 +17573,33 @@ class Worker:
             sidecar = replace(sidecar, host_socket=link.fileno(), host_fds=tuple(fds))
         return bound, sidecar
 
+    def _lend_mpi_host_buffer(self, backing: Buffer) -> Buffer:
+        loan = replace(backing, identity=self._burn_buffer_identity())
+        with self._registry_lock:
+            self._mpi_host_loans[loan.identity] = (loan, backing)
+        return loan
+
+    def _retire_mpi_host_loan(self, loan: Buffer) -> Buffer | None:
+        # A Run pins its storage through native completion, including cancellation.
+        # Serialize the last pin check with binding a subsequent submission.
+        with self._registry_lock:
+            entry = self._mpi_host_loans.get(loan.identity)
+            if entry is None:
+                return None
+            current, backing = entry
+            if current is not loan or backing.closed or not isinstance(backing.shm, HostMemfd):
+                raise RuntimeError("invalid Host staging loan")
+            seal_host_mappings((backing.shm,), seal=False)
+            del self._mpi_host_loans[loan.identity]
+            loan.closed = True
+            loan.shm = None
+            loan.base = 0
+            return backing
+
     def _pin_mpi_host_view_locked(self, descriptor, resources: _RunResources) -> memoryview:
         identity = descriptor.identity
-        storage = self._buffers.get(int(identity.buffer_id))
+        entry = self._mpi_host_loans.get(identity)
+        storage = entry[0] if entry else self._buffers.get(int(identity.buffer_id))
         if storage is None or storage.shm is None or storage.closed or storage.to_descriptor() != descriptor:
             raise ValueError("Direct MPI Host tensor requires a live Buffer created by this Worker")
         if identity not in resources.mpi_host_views:
@@ -17582,8 +17610,8 @@ class Worker:
         shared = (BackendKind.POSIX_SHM, BackendKind.SHARED_FD_SLICE)
         if not any(args.tensor(i).buffer.backend_kind in shared for i in range(args.tensor_count())):
             return args
-        # C++ stages at dispatch and copies outputs back before completing the
-        # slot. Bind the local view here without changing its DAG identity.
+        # Caller-owned views keep their DAG identity. Staging loans bind to
+        # the private backing only in the downstream submission.
         resources = self._building_run_resources
         if resources is None:
             raise RuntimeError("Direct MPI Host tensor staging requires an active run")
@@ -17597,7 +17625,16 @@ class Worker:
                     view = self._pin_mpi_host_view_locked(descriptor, resources)
                     if fds and descriptor.backend_kind == BackendKind.SHARED_FD_SLICE:
                         fds[index] = int.from_bytes(descriptor.body[4:8], "little")
+                    entry = self._mpi_host_loans.get(identity)
+                    # Present the same physical identity on every downstream path,
+                    # including MAP and CPU tasks, only after validating the loan.
+                    if entry:
+                        identity = entry[1].identity
                     if args.transfer(index) == TensorTransfer.MAP:
+                        if entry:
+                            views[index] = entry[1].tensor(
+                                tensor.shapes, tensor.dtype, tensor.strides, tensor.byte_offset
+                            )
                         continue
                     alias = wrap_fork_inherited(
                         ctypes.addressof(ctypes.c_char.from_buffer(view)),
@@ -17900,6 +17937,13 @@ class Worker:
         swallowing it. A buffer whose close fails keeps its registry entry so the cleanup journal can
         retry it."""
         with self._registry_lock:
+            # An abandoned Run can defer its input callback until after this
+            # sweep. Detach aliases so it cannot close their storage twice.
+            for loan, _ in self._mpi_host_loans.values():
+                loan.closed = True
+                loan.shm = None
+                loan.base = 0
+            self._mpi_host_loans.clear()
             entries = list(self._buffers.items())
         errors: list[BaseException] = []
         for buffer_id, buffer in entries:

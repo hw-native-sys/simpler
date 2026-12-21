@@ -7,7 +7,10 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
+import ctypes
 import gc
+import os
+import sys
 import threading
 import weakref
 from contextlib import closing, contextmanager
@@ -15,7 +18,21 @@ from multiprocessing.shared_memory import SharedMemory
 
 import numpy as np
 import pytest
-from simpler._host_exports import HostSharedMemory, seal_host_mappings
+from simpler._host_exports import HostMemfd, HostSharedMemory, seal_host_mappings
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux memfd")
+def test_memfd_fallback_reuses_binding_with_independent_storage(monkeypatch):
+    monkeypatch.delattr(os, "memfd_create", raising=False)
+    with closing(HostMemfd(64)) as first:
+        monkeypatch.setattr(ctypes, "CDLL", lambda *args, **kwargs: pytest.fail("repeated libc lookup"))
+        with closing(HostMemfd(64)) as second:
+            assert not os.get_inheritable(second.fileno())
+            src, dst = first.buf, second.buf
+            assert src is not None and dst is not None
+            with src, dst:
+                src[0] = 42
+                assert dst[0] == 0
 
 
 @pytest.fixture

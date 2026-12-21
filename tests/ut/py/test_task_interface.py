@@ -1764,6 +1764,109 @@ class TestRemoteTaskArgsSidecar:
 
 
 class TestRemoteL3SessionTaskArgsMaterialization:
+    @pytest.mark.skipif(sys.platform != "linux", reason="Host memfd mapping")
+    @pytest.mark.parametrize("transfer", [TensorTransfer.H2D, TensorTransfer.MAP])
+    def test_forwarded_host_loan_pins_storage_and_rejects_stale_args(self, transfer, monkeypatch):
+        from simpler import remote_l3_protocol as wire
+        from simpler.remote_l3_session import _HostStage, _materialize_task_args
+        from simpler.worker import _RunResources
+
+        worker = Worker(level=3, num_sub_workers=0)
+        monkeypatch.setattr(worker, "create_buffer", lambda n: worker._new_mpi_host_buffer(n, AccessMode.READWRITE))
+        assert _HostStage(worker, False, forward=True).pool is None
+        monkeypatch.setattr(worker, "_mpi_host_links", {0: object()})
+        stage = _HostStage(worker, False, forward=True)
+        pool = stage.pool
+        assert pool is not None
+
+        def receive(data):
+            flags = wire.HOST_INLINE_L3_ARGS | (TensorArgType.INPUT.value << 4) | (TensorTransfer.H2D.value << 2)
+            desc = wire.RemoteTensorDesc(wire.RemoteAddressSpace.HOST_INLINE, 0, 0, 0, 16, 0, 0, 0, 0, 16, flags)
+            payload = wire.RemoteTaskArgsWire(
+                (_remote_arg_tensor((16,), nbytes=16),), (wire.RemoteTensorSidecar(True, desc),), (), data
+            )
+            _, (loan,) = _materialize_task_args(
+                payload, {}, 0, mint_inline_buffer=worker.create_buffer, stage=stage, forward_mapped_host=True
+            )
+            assert ctypes.string_at(loan.base, 16) == data
+            return loan
+
+        run = _RunResources()
+        worker._building_run_resources = run
+        try:
+            first = receive(b"a" * 16)
+            args = TaskArgs()
+            args.add_tensor(first.tensor((4,), DataType.UINT8, byte_offset=4), TensorArgType.INPUT, transfer=transfer)
+            original = worker._bind_mpi_host_buffers(args).tensor(0)
+            with pytest.raises(BufferError, match="live CPU exports"):
+                pool.release(first, reuse=True)
+            assert not pool.idle
+            run.release_mpi_host_backings()
+            pool.release(first, reuse=True)
+            second = receive(b"b" * 16)
+            assert first.closed and first.identity != second.identity
+            with pytest.raises(ValueError, match="live Buffer"):
+                worker._bind_mpi_host_buffers(args)
+            fresh = TaskArgs()
+            fresh.add_tensor(second.tensor((4,), DataType.UINT8, byte_offset=4), TensorArgType.INPUT, transfer=transfer)
+            rebound = worker._bind_mpi_host_buffers(fresh).tensor(0)
+            assert original.buffer.identity == rebound.buffer.identity
+            assert rebound.byte_offset == 4
+            run.release_mpi_host_backings()
+            pool.release(second)
+            assert not pool.idle and not worker._mpi_host_loans and not worker._buffers
+        finally:
+            run.release_mpi_host_backings()
+            worker._building_run_resources = None
+            worker._release_all_buffers()
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="Host memfd mapping")
+    @pytest.mark.parametrize(("limit", "value"), [("_MAX_SLOTS", 1), ("_MAX_BYTES", 4)])
+    def test_forwarded_host_stage_reuses_only_after_readback_and_resets_output(self, monkeypatch, limit, value):
+        from simpler.remote_l3_protocol import ControlName
+        from simpler.remote_l3_session import _HostStage
+
+        worker = Worker(level=3, num_sub_workers=0)
+        monkeypatch.setattr(worker, "create_buffer", lambda n: worker._new_mpi_host_buffer(n, AccessMode.READWRITE))
+        monkeypatch.setattr(worker, "_mpi_host_links", {0: object()})
+        stage = _HostStage(worker, False, forward=True)
+        pool = stage.pool
+        assert pool is not None
+        monkeypatch.setattr(pool, limit, value)
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(ctypes, "memset", lambda *args: pytest.fail("zeroing a new mapping"))
+                stage.control(ControlName.OPEN_HOST_STAGE, struct.pack("<QIIQIIQI", 1, 2, 0, 4, 2, 1, 4, 2))
+            first = stage.views[0].backing
+            ctypes.memmove(first.base, b"abcd", 4)
+            stage.complete = True
+            extra = stage.views[1].backing
+            assert extra.base != first.base and not pool.idle
+            assert stage.control(ControlName.READ_HOST_STAGE, struct.pack("<QIQI", 1, 0, 0, 4)) == b"abcd"
+            stage.control(ControlName.CLOSE_HOST_STAGE, struct.pack("<Q", 1))
+            assert extra.closed and len(pool.idle) == 1
+            stage.control(ControlName.OPEN_HOST_STAGE, struct.pack("<QIIQI", 2, 1, 0, 4, 2))
+            assert not pool.idle and ctypes.string_at(stage.views[0].backing.base, 4) == bytes(4)
+            # A failed discard must keep the original backing through retry.
+            release = worker.release_buffer
+            attempts = []
+
+            def fail_once(buf):
+                attempts.append(buf)
+                if len(attempts) == 1:
+                    raise RuntimeError("release refused")
+                release(buf)
+
+            monkeypatch.setattr(worker, "release_buffer", fail_once)
+            with pytest.raises(RuntimeError, match="release refused"):
+                stage.close()
+            assert not pool.idle and pool.discarding
+            stage.close()
+            assert attempts[0] is attempts[1] and not pool.discarding
+            assert not pool.idle and not worker._mpi_host_loans and not worker._buffers
+        finally:
+            worker._release_all_buffers()
+
     def test_tensor_extent_rejects_mismatched_shape_and_stride_counts(self):
         from simpler.remote_l3_session import _tensor_extent_bytes
 

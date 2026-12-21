@@ -17,6 +17,7 @@ import threading
 import weakref
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, ExitStack, nullcontext
+from functools import cache
 from multiprocessing.shared_memory import SharedMemory
 from typing import Any
 
@@ -89,13 +90,19 @@ class HostSharedMemory(SharedMemory):
             super().unlink()
 
 
-def _create_memfd() -> int:
-    if hasattr(os, "memfd_create"):
-        return os.memfd_create("simpler-host", os.MFD_CLOEXEC)
-    # Some Linux Python builds omit the wrapper even when libc provides it.
+@cache
+def _libc_memfd_create() -> Callable[[bytes, int], int]:
+    """Resolve the libc binding lazily on Python builds without os.memfd_create."""
     create = ctypes.CDLL(None, use_errno=True).memfd_create
     create.argtypes = [ctypes.c_char_p, ctypes.c_uint]
     create.restype = ctypes.c_int
+    return create
+
+
+def _create_memfd() -> int:
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create("simpler-host", os.MFD_CLOEXEC)
+    create = _libc_memfd_create()
     fd = create(b"simpler-host", 1)  # MFD_CLOEXEC
     if fd < 0:
         error = ctypes.get_errno()
