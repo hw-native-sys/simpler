@@ -87,20 +87,11 @@ extern "C" void framework_bind_runtime(RuntimeContext *rt);
 constexpr const char *DEFAULT_ORCH_ENTRY_SYMBOL = "aicpu_orchestration_entry";
 constexpr const char *DEFAULT_ORCH_CONFIG_SYMBOL = "aicpu_orchestration_config";
 
-static int32_t read_runtime_status(Runtime *runtime) {
-    if (runtime == nullptr) {
-        return 0;
-    }
-
-    void *sm = runtime->get_gm_sm_ptr();
-    if (sm == nullptr) {
-        return 0;
-    }
-
-    auto *header = static_cast<SharedMemoryHeader *>(sm);
-    int32_t orch_error_code = header->orch_error_code.load(std::memory_order_acquire);
-    int32_t sched_error_code = header->sched_error_code.load(std::memory_order_acquire);
-    return runtime_status_from_error_codes(orch_error_code, sched_error_code);
+static int32_t read_runtime_status(const SharedMemoryHeader *header) {
+    if (header == nullptr) return 0;
+    const int32_t orch_error = header->orch_error_code.load(std::memory_order_acquire);
+    const int32_t sched_error = header->sched_error_code.load(std::memory_order_acquire);
+    return runtime_status_from_error_codes(orch_error, sched_error);
 }
 
 // The diagnostic scene this run attaches to a failure, sized by the header's
@@ -111,6 +102,9 @@ static_assert(
 );
 
 static RuntimeContext *rt{nullptr};
+
+// The descriptor may still point to a previous run's diagnostics until reset succeeds.
+static const SharedMemoryHeader *active_run_header() { return rt != nullptr ? rt->orchestrator.sm_header : nullptr; }
 
 // Per-callable_id orchestration SO table. The executor dispatches
 // `orch_so_table_[active_callable_id_]` (created on first sighting of
@@ -199,7 +193,7 @@ struct AicpuExecutor {
     // Decide this run's terminal record while the state it reads is still
     // valid. Runs inside the completion gate's finalizer, on the last
     // participant out.
-    void snapshot_run_terminal(Runtime *runtime);
+    void snapshot_run_terminal();
     // Commit the decided record. Runs on the thread that claims cleanup, after
     // teardown and before it returns from the kernel.
     void handoff_run_terminal();
@@ -561,10 +555,8 @@ int32_t AicpuExecutor::load_orch_so(
  * state in the selected instance, call the entry, and hand the
  * submitted task count to the scheduler.
  *
- * Returns 0, or -1 after publishing `runtime_init_ready_` so the scheduler
- * peers stop spinning. `rt` is null on every failure path — deinit() leaves it
- * so between runs, and the paths that had already set it clear it again — which
- * is how those peers know to skip dispatch.
+ * Returns 0 on success. On setup failure, run() wakes the scheduler peers.
+ * They skip dispatch because only a successful reset binds rt.
  *
  * A failure returns to run() rather than out of it. The caller's teardown tail
  * is what retires this thread's cores and arrives at the completion gate, and
@@ -675,12 +667,12 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
                 LOG_ERROR("Thread %d: invalid runtime arena descriptor", thread_idx);
                 return -1;
             }
-            rt = reinterpret_cast<RuntimeContext *>(static_cast<char *>(base) + offset);
-            if (!runtime_reset_for_reuse(rt, sm_ptr)) {
+            auto *candidate = reinterpret_cast<RuntimeContext *>(static_cast<char *>(base) + offset);
+            if (!runtime_reset_for_reuse(candidate, sm_ptr)) {
                 LOG_ERROR("Thread %d: runtime_reset_for_reuse failed", thread_idx);
-                rt = nullptr;
                 return -1;
             }
+            rt = candidate;
 
             // Fill ops / core counts (host can't resolve s_runtime_ops's
             // device address nor know the SchedulerContext's core fan-out).
@@ -978,6 +970,8 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
 
     LOG_INFO("Thread %d: Completed", thread_idx);
 
+    // The last arrival clears rt. Keep this run's header across the gate.
+    const auto *header = runtime_init_ready_.load(std::memory_order_acquire) ? active_run_header() : nullptr;
     completion_gate_.arrive_and_finalize_if_last(aicpu_thread_num_, [&] {
         // Every other participant's writes are visible here — the gate's
         // arrival is acq_rel and this is the thread that closed it — and
@@ -991,7 +985,7 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
             terminal_.record(-1, DeviceRunCodeSource::ShutdownRc);
             if (run_rc == 0) run_rc = -1;
         }
-        snapshot_run_terminal(runtime);
+        snapshot_run_terminal();
         aicpu_publish_task_timing_tail_usage(aicpu_thread_num_);
         // Release execution-local bindings. The instance lives with its arena.
         if (rt != nullptr) {
@@ -1007,28 +1001,25 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         }
     });
 
-    return run_rc;
+    const auto status = read_runtime_status(header);
+    return status != 0 ? status : run_rc;
 }
 
-void AicpuExecutor::snapshot_run_terminal(Runtime *runtime) {
+void AicpuExecutor::snapshot_run_terminal() {
     // The shared header outranks a participant's own return: a thread can
     // finish with a zero return while the state it wrote — a scheduler timeout
     // latched beside a non-negative completed count — is the run's failure.
     terminal_.record_participant(0, sched_ctx_.retirement_error());
-    const int32_t header_status = read_runtime_status(runtime);
+    const auto *header = active_run_header();
+    const int32_t header_status = read_runtime_status(header);
     const bool normal_path = normal_path_claims_.load(std::memory_order_acquire) == aicpu_thread_num_;
     const RunTerminalSelection selection = run_terminal_select(normal_path, header_status, terminal_);
 
     const uint8_t *payload = nullptr;
     size_t payload_bytes = 0;
-    if (selection.verdict == DeviceRunVerdict::Error && runtime != nullptr) {
-        void *sm = runtime->get_gm_sm_ptr();
-        if (sm != nullptr) {
-            // The header is reset by whichever run occupies the arena next, so
-            // the scene is copied out of it here rather than read in place.
-            payload = reinterpret_cast<const uint8_t *>(sm) + SHARED_MEMORY_ERROR_TAIL_OFFSET;
-            payload_bytes = SHARED_MEMORY_ERROR_TAIL_BYTES;
-        }
+    if (selection.verdict == DeviceRunVerdict::Error && header != nullptr) {
+        payload = reinterpret_cast<const uint8_t *>(header) + SHARED_MEMORY_ERROR_TAIL_OFFSET;
+        payload_bytes = SHARED_MEMORY_ERROR_TAIL_BYTES;
     }
     terminal_publisher_.take(selection, payload, payload_bytes);
 }
@@ -1045,6 +1036,7 @@ void AicpuExecutor::handoff_run_terminal() {
 void AicpuExecutor::reset_entry_state() {
     // Only invocation-private coordination is reset. The terminal publisher
     // and resource owners remain valid through teardown and publication.
+    rt = nullptr;
     completion_gate_.reset();
     runtime_init_ready_.store(false, std::memory_order_release);
     terminal_.reset();
@@ -1069,8 +1061,6 @@ void AicpuExecutor::deinit(Runtime * /*runtime*/) {
     // orch_so_table_ entries are intentionally preserved across deinit: they
     // are loaded once by register_callable and consumed by every subsequent
     // run. The destructor releases them at process teardown.
-
-    rt = nullptr;
 
     // Clear dep_gen file-local bookkeeping. No-op when dep_gen is disabled.
     dep_gen_aicpu_finalize();
@@ -1144,7 +1134,6 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
 
     // Each phase is bracketed by its own scope so the start/end boundaries are
     // visible and an early `return` still records the end via the guard dtor.
-    // rc / runtime_rc are declared out here because they outlive their phase.
     {
         AicpuPhaseScope preamble(AicpuPhase::Preamble);
         // init() barriers every thread internally until init is complete on the
@@ -1171,9 +1160,6 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
     // threads are still draining) open the window at its early exit, so the
     // cross-thread max(end)-min(start) reduction would absorb the orch-waits-for-
     // sched overlap into post_orch — inflating it well past the actual teardown.
-    // read_runtime_status is two atomic loads every thread needs, so it stays
-    // outside the scope.
-    int32_t runtime_rc = read_runtime_status(runtime);
     // The finalizer publishes cleanup eligibility only after unbinding.
     // Exactly one thread reaches teardown and it observes
     // everything the finalizer wrote — including the terminal record it then
@@ -1186,11 +1172,6 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
             g_aicpu_executor.deinit(runtime);
         }
         g_aicpu_executor.handoff_run_terminal();
-    }
-
-    if (runtime_rc != 0) {
-        LOG_ERROR("aicpu_execute: simpler runtime failed with rc=%d", runtime_rc);
-        return runtime_rc;
     }
 
     if (rc != 0) {
