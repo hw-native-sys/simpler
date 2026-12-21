@@ -240,6 +240,8 @@ inline bool validate_calendar_invocations_and_order(
         control->callable_addresses_count * sizeof(uint64_t)
     );
     const uint64_t total = control->graph_invocation_count;
+    // Larger orders use the invocation records as scratch until validation finishes.
+    constexpr uint32_t ORDER_UNSEEN = UINT32_MAX;
     constexpr uint64_t BITMAP_CAPACITY = 4096;
     uint64_t seen_bitmap[BITMAP_CAPACITY / 64]{};
     const bool use_bitmap = total <= BITMAP_CAPACITY;
@@ -253,7 +255,7 @@ inline bool validate_calendar_invocations_and_order(
         if (task_count == 0 || task_count > SUB_TASK_MAX_NUM || body_end > control->task_count ||
             task_count > control->task_count - body_end)
             return false;
-        if (!use_bitmap) invocation.prep_state = PERCOUNTER_GRAPH_PREP_LOCALIZED;
+        if (!use_bitmap) invocation.prep_state = ORDER_UNSEEN;
         body_end += task_count;
     }
     if (body_end != control->task_count) return false;
@@ -267,12 +269,10 @@ inline bool validate_calendar_invocations_and_order(
             const uint64_t mask = uint64_t{1} << (rank & 63U);
             if ((seen_bitmap[rank >> 6U] & mask) != 0) return false;
             seen_bitmap[rank >> 6U] |= mask;
-        } else if (invocations[rank].prep_state != PERCOUNTER_GRAPH_PREP_LOCALIZED) {
+        } else if (invocations[rank].prep_state != ORDER_UNSEEN) {
             return false;
         }
-        invocations[rank].next_local_task = 0;
-        invocations[rank].completed_tasks = 0;
-        invocations[rank].prep_state = PERCOUNTER_GRAPH_PREP_UNLOCALIZED;
+        invocations[rank].prep_state = PERCOUNTER_GRAPH_PREP_PENDING;
     }
     uint64_t scheduled = 0;
     if (header.initial_graph_invocation != 0) {
@@ -305,8 +305,7 @@ inline bool validate_calendar_invocations_and_order(
 }
 
 inline void reset_calendar_graph_prepare_counters(PercounterGraphPrepare &prepare, uint32_t bootstrap_lane_cut) {
-    prepare.next_localize_step = 0;
-    prepare.next_bind_step = 0;
+    prepare.next_graph_step = 0;
     prepare.published_step = 0;
     prepare.publish_lock = 0;
     prepare.lane_cut_claim = uint64_t{bootstrap_lane_cut} << 32;
@@ -670,9 +669,7 @@ inline SchedulerGraphResult bind_calendar_graph_task(
     return SchedulerGraphResult::OK;
 }
 
-inline constexpr uint32_t CALENDAR_FIRST_GRAPH_TASKS_PER_CLAIM = 2;
-inline constexpr uint32_t CALENDAR_GRAPH_TASKS_PER_CLAIM = 8;
-inline constexpr uint64_t CALENDAR_GRAPH_LOCALIZE_LOOKAHEAD = 8;
+inline constexpr uint64_t CALENDAR_GRAPH_LOOKAHEAD = 8;
 inline constexpr uint32_t CALENDAR_INITIAL_LANE_WORKERS_PER_STEP = 4;
 inline constexpr uint32_t CALENDAR_LANE_WORKERS_PER_STEP = 8;
 
@@ -864,9 +861,11 @@ inline bool assemble_calendar_lane_cut_step(
     return true;
 }
 
+enum class CalendarPreparePhase { STARTUP, RUN };
+
 inline bool calendar_graph_prepare_step(
     Runtime *runtime, PercounterControl *control, int32_t thread, uint64_t *tasks_prepared,
-    uint64_t *bytes_written = nullptr, uint64_t max_steps = UINT64_MAX
+    uint64_t *bytes_written = nullptr, CalendarPreparePhase phase = CalendarPreparePhase::RUN
 ) {
     const uint64_t total = control->graph_invocation_count;
     if (total == 0) return false;
@@ -878,21 +877,21 @@ inline bool calendar_graph_prepare_step(
         reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(&header) + header.graph_order_offset);
 
     const uint64_t published = __atomic_load_n(&progress.published_step, __ATOMIC_ACQUIRE);
-    const uint64_t step_cap = std::min(total, max_steps);
     const uint64_t initial_steps = calendar_initial_ready_steps(header);
+    const bool startup = phase == CalendarPreparePhase::STARTUP;
+    const uint64_t step_cap = startup ? initial_steps : total;
     const bool urgent_first_graph = published == 0 && initial_steps != 0;
     const uint32_t initial_cut = calendar_initial_lane_cut(control, header, progress);
     const uint32_t assembled = __atomic_load_n(&progress.assembled_lane_cut, __ATOMIC_ACQUIRE);
     uint32_t required_cut = 0;
-    if (max_steps <= initial_steps || assembled < initial_cut || urgent_first_graph) {
+    if (startup || assembled < initial_cut || urgent_first_graph) {
         required_cut = initial_cut;
     } else {
-        const uint64_t cut_lookahead = published < 2 ? uint64_t{2} : CALENDAR_GRAPH_LOCALIZE_LOOKAHEAD;
+        const uint64_t cut_lookahead = published < 2 ? uint64_t{2} : CALENDAR_GRAPH_LOOKAHEAD;
         const uint64_t cut_steps = std::min(step_cap, published + cut_lookahead);
         required_cut = calendar_required_lane_cut(header, progress, invocations, order, cut_steps);
     }
-    const uint32_t target_final_cut =
-        (max_steps > initial_steps && step_cap >= total) ? calendar_full_lane_cut(header) : required_cut;
+    const uint32_t target_final_cut = startup ? initial_cut : calendar_full_lane_cut(header);
     const auto has_more_work = [&]() {
         if (calendar_prepare_stopped(progress)) return false;
         if (__atomic_load_n(&progress.assembled_lane_cut, __ATOMIC_ACQUIRE) < target_final_cut) return true;
@@ -904,128 +903,60 @@ inline bool calendar_graph_prepare_step(
         if (assemble_calendar_lane_cut_step(control, header, progress, required_cut, bytes_written, lane_batch))
             return has_more_work();
     }
-    if (max_steps == 0 || published >= step_cap) return has_more_work();
+    if (published >= step_cap) return has_more_work();
 
-    uint64_t bind_head = __atomic_load_n(&progress.next_bind_step, __ATOMIC_ACQUIRE);
-
-    // All Graph readers share the initializer's relocated base, even with separate RTS packets.
-    const auto *sm = static_cast<const SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
-    const auto *initial = sm ? sm->tasks.initial_storage : nullptr;
-    const uint64_t argument_base = control->argument_base_field ? reinterpret_cast<uint64_t>(initial) : 0;
-    const auto shell = [&](uint64_t id) -> ChipTaskStorage & {
-        if (initial) return reinterpret_cast<CalendarTaskBinding *>(control->graph_storage_address)[id].graph;
-        return reinterpret_cast<ChipTaskStorage *>(control->graph_storage_address)[id];
-    };
-    const auto view = graph_image_view_for_reader(*runtime);
-    const auto bind_chunk = [&](uint64_t rank, PercounterGraphInvocation &inv, GraphExecution &execution,
-                                const GraphImageValue &object, uint32_t task_count, uint32_t first, uint32_t last) {
-        if (!graph_execution_materialize_interval(
-                execution, view, object, static_cast<int32_t>(first), static_cast<int32_t>(last)
-            )) {
-            calendar_prepare_fail(control, progress, rank + 1, SchedulerGraphResult::INVALID_ARGUMENTS);
-            return;
-        }
-        uint64_t id = inv.body_base + first;
-        for (uint32_t local = first; local < last; ++local, ++id) {
-            const auto result =
-                bind_calendar_graph_task(control, header, execution, id, static_cast<int32_t>(local), argument_base);
-            if (result != SchedulerGraphResult::OK) {
-                calendar_prepare_fail(control, progress, rank + 1, result);
-                return;
-            }
-        }
-        const uint32_t chunk = last - first;
-        if (tasks_prepared != nullptr) *tasks_prepared += chunk;
-        if (__atomic_add_fetch(&inv.completed_tasks, chunk, __ATOMIC_ACQ_REL) == task_count) {
-            graph_execution_publish_materialized(execution);
-            if (auto *profile = calendar_graph_profile(control, rank)) {
-                cache_invalidate_range(profile, sizeof(*profile));
-                profile->materialize_end_cycles = get_sys_cnt_aicpu();
-                cache_flush_range(profile, sizeof(*profile));
-            }
-            __atomic_store_n(&inv.prep_state, PERCOUNTER_GRAPH_PREP_MATERIALIZED, __ATOMIC_SEQ_CST);
-            advance_published_calendar_graphs(control, progress, invocations, order, total);
-        }
-    };
-
-    const uint64_t loc_tail = std::min(step_cap, __atomic_load_n(&progress.next_localize_step, __ATOMIC_ACQUIRE));
-    for (uint64_t probe = bind_head; probe < loc_tail; ++probe) {
-        const uint64_t rank = order[probe];
-        auto &inv = invocations[rank];
-        const uint32_t state = __atomic_load_n(&inv.prep_state, __ATOMIC_ACQUIRE);
-        if (state == PERCOUNTER_GRAPH_PREP_UNLOCALIZED) continue;
-        if (state == PERCOUNTER_GRAPH_PREP_MATERIALIZED) {
-            if (probe == bind_head &&
-                __atomic_compare_exchange_n(
-                    &progress.next_bind_step, &bind_head, probe + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
-                ))
-                bind_head = probe + 1;
-            continue;
-        }
-        auto *execution = graph_execution_from_outer_slot(shell(inv.shell_task_id).slot);
-        const auto task_count = static_cast<uint32_t>(execution->task_count);
-        const uint32_t claim = probe == 0 ? CALENDAR_FIRST_GRAPH_TASKS_PER_CLAIM : CALENDAR_GRAPH_TASKS_PER_CLAIM;
-        const uint32_t first = __atomic_fetch_add(&inv.next_local_task, claim, __ATOMIC_RELAXED);
-        if (first >= task_count) {
-            if (probe == bind_head &&
-                __atomic_compare_exchange_n(
-                    &progress.next_bind_step, &bind_head, probe + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
-                ))
-                bind_head = probe + 1;
-            continue;
-        }
-        const uint32_t last = std::min(task_count, first + claim);
-        if (probe == bind_head && last >= task_count) {
-            uint64_t expected = probe;
-            (void)__atomic_compare_exchange_n(
-                &progress.next_bind_step, &expected, probe + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED
-            );
-        }
-        GraphImageValue object{};
-        if (!graph_image_decode_framed(view, execution->graph_image_offset, &object)) {
-            calendar_prepare_fail(control, progress, rank + 1, SchedulerGraphResult::INVALID_ARGUMENTS);
-            return false;
-        }
-        bind_chunk(rank, inv, *execution, object, task_count, first, last);
-        return has_more_work();
-    }
-
-    uint64_t loc_step = __atomic_load_n(&progress.next_localize_step, __ATOMIC_ACQUIRE);
-    const uint64_t loc_cap =
-        std::min(step_cap, urgent_first_graph ? uint64_t{1} : published + CALENDAR_GRAPH_LOCALIZE_LOOKAHEAD);
-    while (loc_step < loc_cap) {
+    const uint64_t claim_limit =
+        std::min(step_cap, urgent_first_graph ? uint64_t{1} : published + CALENDAR_GRAPH_LOOKAHEAD);
+    uint64_t step = __atomic_load_n(&progress.next_graph_step, __ATOMIC_ACQUIRE);
+    while (step < claim_limit && !calendar_prepare_stopped(progress)) {
         if (!__atomic_compare_exchange_n(
-                &progress.next_localize_step, &loc_step, loc_step + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+                &progress.next_graph_step, &step, step + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
             ))
             continue;
-        const uint64_t rank = order[loc_step];
+        const uint64_t rank = order[step];
         auto &inv = invocations[rank];
-        if (auto *profile = calendar_graph_profile(control, rank)) {
+        auto *profile = calendar_graph_profile(control, rank);
+        if (profile != nullptr) {
             cache_invalidate_range(profile, sizeof(*profile));
             profile->materializer_thread_id = static_cast<uint64_t>(thread);
             profile->materialize_start_cycles = get_sys_cnt_aicpu();
             cache_flush_range(profile, sizeof(*profile));
         }
-        auto &outer = shell(inv.shell_task_id);
+
+        // The initializer's relocated base is shared even with separate RTS packets.
+        const auto *sm = static_cast<const SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
+        const auto *initial = sm ? sm->tasks.initial_storage : nullptr;
+        const uint64_t argument_base = control->argument_base_field ? reinterpret_cast<uint64_t>(initial) : 0;
+        auto &outer =
+            initial ? reinterpret_cast<CalendarTaskBinding *>(control->graph_storage_address)[inv.shell_task_id].graph :
+                      reinterpret_cast<ChipTaskStorage *>(control->graph_storage_address)[inv.shell_task_id];
         cache_invalidate_range(&outer, sizeof(outer));
+        const auto view = graph_image_view_for_reader(*runtime);
         auto *execution = graph_execution_localize(outer.slot, view, GraphArgumentStorage::KERNEL_ARGUMENTS);
         const auto *definition = percounter_region<PercounterGraphTemplate>(control, inv.template_offset);
         cache_invalidate_range(definition, sizeof(*definition));
-        GraphImageValue object{};
         if (execution == nullptr || definition->task_count != inv.task_count ||
             static_cast<uint64_t>(execution->task_count) != inv.task_count ||
-            !graph_image_decode_framed(view, execution->graph_image_offset, &object) ||
-            !graph_execution_check_partition(*execution, view, object)) {
+            !graph_execution_materialize_body(*execution, view)) {
             calendar_prepare_fail(control, progress, rank + 1, SchedulerGraphResult::INVALID_ARGUMENTS);
             return false;
         }
-        const uint32_t task_count = inv.task_count;
-        const uint32_t claim = loc_step == 0 ? CALENDAR_FIRST_GRAPH_TASKS_PER_CLAIM : CALENDAR_GRAPH_TASKS_PER_CLAIM;
-        const uint32_t first_end = std::min(task_count, claim);
-        __atomic_store_n(&inv.next_local_task, first_end, __ATOMIC_RELAXED);
-        if (first_end < task_count)
-            __atomic_store_n(&inv.prep_state, PERCOUNTER_GRAPH_PREP_LOCALIZED, __ATOMIC_RELEASE);
-        bind_chunk(rank, inv, *execution, object, task_count, 0, first_end);
+        for (int32_t local = 0; local < execution->task_count; ++local) {
+            const auto result =
+                bind_calendar_graph_task(control, header, *execution, inv.body_base + local, local, argument_base);
+            if (result != SchedulerGraphResult::OK) {
+                calendar_prepare_fail(control, progress, rank + 1, result);
+                return false;
+            }
+        }
+        if (tasks_prepared != nullptr) *tasks_prepared += inv.task_count;
+        graph_execution_publish_materialized(*execution);
+        if (profile != nullptr) {
+            profile->materialize_end_cycles = get_sys_cnt_aicpu();
+            cache_flush_range(profile, sizeof(*profile));
+        }
+        __atomic_store_n(&inv.prep_state, PERCOUNTER_GRAPH_PREP_MATERIALIZED, __ATOMIC_SEQ_CST);
+        advance_published_calendar_graphs(control, progress, invocations, order, total);
         return has_more_work();
     }
 

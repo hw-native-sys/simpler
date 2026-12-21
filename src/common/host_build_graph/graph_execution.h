@@ -252,12 +252,11 @@ inline bool graph_execution_storage_bytes(
     return true;
 }
 
-// Both take the calling thread's own view of the Graph section: the bytes
+// Each reader takes the calling thread's own view of the Graph section: the bytes
 // live in that thread's launch arguments (or, in simulation, in the run-owned
 // host snapshot), and no view is ever stored where another thread could read it
 // after its owner returned. `graph_image_view.h` holds the view and its decoders.
 struct GraphImageView;
-struct GraphImageValue;
 
 // On A2/A3, M initializes and publishes the shell, then copies the recorded fanin
 // into the execution before publishing the first prepared task prefix.
@@ -275,14 +274,9 @@ GraphMaterializeResult graph_execution_materialize_slice(
     int32_t *tasks_materialized = nullptr
 );
 
-// A scheduler that materializes the whole Graph before dispatch may validate
-// the argument partition once, write disjoint intervals, then publish on join.
-bool graph_execution_check_partition(
-    const GraphExecution &execution, const GraphImageView &image, const GraphImageValue &object
-);
-bool graph_execution_materialize_interval(
-    GraphExecution &execution, const GraphImageView &image, const GraphImageValue &object, int32_t begin, int32_t end
-);
+// The A5 calendar owner builds a whole invocation and publishes it only after
+// binding every dispatch replica to the materialized kernel arguments.
+bool graph_execution_materialize_body(GraphExecution &execution, const GraphImageView &image);
 void graph_execution_publish_materialized(GraphExecution &execution);
 
 // M release-publishes the shell after initializing its execution header. A caller

@@ -26,9 +26,16 @@ records at lane exit without a trailing barrier. Non-leader AICPU threads
 overlap notification counter reset, per-cluster readiness reset, startup-prefix
 staging and any Phase-0 Graph materialization with leader handshake setup and
 topology configuration; once the startup prefix and any Phase-0 Graph are ready,
-the leader publishes START immediately and all AICPU threads stream subsequent
-lane row segments and Graph materializations in phase execution order
-concurrently with AICore execution. Each physical cluster polls its own 128-byte
+the leader publishes START immediately. AICPU threads continue assembling lane
+segments and preparing later Graphs concurrently with AICore execution.
+
+One cursor assigns invocations in calendar order across handshake, startup and
+execution. Each owner materializes every task and binds every dispatch replica
+before claiming another invocation. Preparation may finish out of order.
+A cluster sees only the continuous prefix for which both the Graphs and the
+required lane segments are ready. A startup prefix embedded by the Host counts
+as ready for publication. The leader waits for all partitions to finish copying
+it before issuing `START`. Each physical cluster polls its own 128-byte
 Graph-ready sector at a Graph-entry `SyncAll` before entering the invocation's
 rows. A lane checks each business row's dependencies and calls the
 bound kernel with its block index and block count.
