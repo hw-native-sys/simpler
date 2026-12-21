@@ -276,6 +276,7 @@ from .global_comm_domain import (
     GLOBAL_DOMAIN_MAX_STRING_BYTES,
     GLOBAL_DOMAIN_PROFILE_A3_FABRIC,
     GLOBAL_DOMAIN_PROFILE_IDS,
+    GLOBAL_DOMAIN_PROFILE_SIM,
     GLOBAL_DOMAIN_VERSION,
     LOCAL_COPY_REPLY,
     LOCAL_COPY_REQUEST,
@@ -3426,10 +3427,29 @@ def _handle_ctrl_global_domain_copy(
 
 
 def _sweep_l2_global_domains(cw: _ChipWorker, store: _L2GlobalDomainStore) -> None:
+    if not store.domains:
+        return
+
+    import _posixshmem  # noqa: PLC0415
+
+    # The exiting chip child owns only its local PREPARE names. Unlinking a
+    # simulator name leaves existing peer mappings and the owner window intact.
+    failures = []
+    for entry in store.domains.values():
+        if entry.descriptor.profile_id != GLOBAL_DOMAIN_PROFILE_IDS[GLOBAL_DOMAIN_PROFILE_SIM]:
+            continue
+        handle = entry.descriptor.handle
+        try:
+            _posixshmem.shm_unlink(handle.decode("ascii"))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            failures.append(f"shm_unlink({handle!r}) failed: {exc}")
+
     # Only the coordinator knows that every peer has revoked its imports.
     # A local shutdown must retain both the journal and the owner windows.
-    if store.domains:
-        raise RuntimeError(f"Global CommDomain cleanup requires coordinated unmap/release: {sorted(store.domains)}")
+    message = f"Global CommDomain cleanup requires coordinated unmap/release: {sorted(store.domains)}"
+    raise RuntimeError("; ".join([message, *failures]))
 
 
 def _provider_sweep_debt_errors(results: tuple[ProviderReleaseResult, ...]) -> list[BaseException]:

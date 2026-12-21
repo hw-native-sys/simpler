@@ -853,6 +853,12 @@ extern "C" int comm_global_domain_prepare(
 
     int fd = shm_open(shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd < 0) {
+        const int error = errno;
+        std::fprintf(
+            stderr, "[comm_sim domain_rank=%u] global_domain_prepare: shm_open(%s) failed: errno=%d (%s)\n",
+            domain_rank, shm_name.c_str(), error, std::strerror(error)
+        );
+        errno = error;
         return -1;
     }
     if (ftruncate(fd, static_cast<off_t>(window_size)) != 0) {

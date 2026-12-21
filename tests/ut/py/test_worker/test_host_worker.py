@@ -322,13 +322,20 @@ def test_chip_child_publishes_native_grant_and_reporting_capability(monkeypatch,
     assert published_grants == [FakeChipWorker._run_slot_grant]
 
 
-def _dummy_l2_domain(domain_id: int):
+def _dummy_l2_domain(domain_id: int, profile=worker_mod.GLOBAL_DOMAIN_PROFILE_A3_FABRIC, *, handle=None):
     return worker_mod._L2GlobalDomain(
         domain_id=domain_id,
         generation=1,
         domain_rank=0,
         rank_count=1,
-        descriptor=cast(Any, object()),
+        descriptor=worker_mod.GlobalDomainDescriptor(
+            version=worker_mod.GLOBAL_DOMAIN_VERSION,
+            profile_id=worker_mod.GLOBAL_DOMAIN_PROFILE_IDS[profile],
+            domain_rank=0,
+            rank_count=1,
+            mapping_size=8,
+            handle=handle if handle is not None else f"/local-{domain_id}".encode(),
+        ),
         local_window_base=0,
         mapping_size=8,
         requested_window_size=8,
@@ -449,6 +456,41 @@ def test_sweep_l2_global_domains_preserves_windows_until_coordinated_release():
         worker_mod._sweep_l2_global_domains(cast(Any, impl), store)
     assert impl.released == []
     assert sorted(store.domains) == [3, 5, 7]
+
+
+def test_exiting_chip_unlinks_only_local_sim_names_and_preserves_release_error(monkeypatch):
+    posixshmem = pytest.importorskip("_posixshmem")
+    impl = _RecordingDomainImpl()
+    sim = worker_mod.GLOBAL_DOMAIN_PROFILE_SIM
+    store = worker_mod._L2GlobalDomainStore(
+        domains={
+            1: _dummy_l2_domain(1, sim, handle=b"/bad-\xff"),
+            2: _dummy_l2_domain(2),
+            3: _dummy_l2_domain(3, sim),
+            4: _dummy_l2_domain(4, sim),
+            5: _dummy_l2_domain(5, sim),
+        }
+    )
+    attempted = []
+
+    def unlink(name):
+        attempted.append(name)
+        if name == "/local-3":
+            raise PermissionError("unlink denied")
+        if name == "/local-4":
+            raise ValueError("invalid name")
+        raise FileNotFoundError(name)
+
+    monkeypatch.setattr(posixshmem, "shm_unlink", unlink)
+    with pytest.raises(RuntimeError, match="requires coordinated unmap/release") as exc_info:
+        worker_mod._sweep_l2_global_domains(cast(Any, impl), store)
+    message = str(exc_info.value)
+    assert r"/bad-\xff" in message
+    assert "unlink denied" in message
+    assert "invalid name" in message
+    assert attempted == ["/local-3", "/local-4", "/local-5"]
+    assert impl.released == []
+    assert sorted(store.domains) == [1, 2, 3, 4, 5]
 
 
 def test_teardown_chip_process_resources_continues_and_aggregates_in_order():

@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from multiprocessing import get_context, shared_memory
 from pathlib import Path
@@ -31,6 +31,7 @@ import numpy as np
 import pytest
 import simpler.task_interface as task_interface_mod
 import simpler.worker as worker_mod
+from simpler._shared_memory import SharedMemoryAttachment
 from simpler.buffer import AccessMode, AddressSpace, buffer_reference, wrap_vmm_window
 from simpler.comm_domain import HostBufferMapping
 from simpler.orchestrator import _callback_run
@@ -1070,10 +1071,52 @@ def test_interrupted_pending_publication_preserves_owner(domain_worker, retained
     assert saved[0].freed
 
 
+@pytest.fixture(params=[3, 4])
+def worker_with_domain_teardown_checks(request, monkeypatch):
+    if request.param == 3:
+        with _domain_worker(3) as state:
+            yield state
+        return
+
+    peers = {}
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer, ExitStack() as mappings:
+        with _domain_worker(4) as (worker, members):
+            writer.close()
+            commit = worker._commit_global_domain_buffers
+
+            def attach_peer_windows(command, involved_nodes):
+                for descriptor in command.descriptors:
+                    name = descriptor.handle.decode("ascii")
+                    peer = SharedMemoryAttachment.from_name(name)
+                    mappings.callback(peer.close)
+                    peers[name] = peer
+                return commit(command, involved_nodes)
+
+            monkeypatch.setattr(worker, "_commit_global_domain_buffers", attach_peer_windows)
+            yield worker, members
+
+        # The L3 can exit before its L2 children. Every fork inherits the write end.
+        poller = select.poll()
+        poller.register(reader, select.POLLHUP)
+        assert poller.poll(10000), "chip descendants still hold the exit pipe"
+        assert reader.read(1) == b""
+        assert len(peers) == len(members)
+        for name, peer in peers.items():
+            with pytest.raises(FileNotFoundError):
+                SharedMemoryAttachment.from_name(name).close()
+            buf = peer.buf
+            assert buf is not None
+            buf[:4] = b"live"
+            assert bytes(buf[:4]) == b"live"
+
+
 @pytest.mark.parametrize("path", ["explicit", "automatic", "external", "failed_consumer", "close"])
 @pytest.mark.parametrize("outcome", ["unknown", "completed"])
-def test_failed_release_keeps_debt_without_blocking_tree_teardown(domain_worker, monkeypatch, path, outcome):
-    worker, members = domain_worker
+def test_failed_release_keeps_debt_without_blocking_tree_teardown(
+    worker_with_domain_teardown_checks, monkeypatch, path, outcome
+):
+    worker, members = worker_with_domain_teardown_checks
     saved, calls, cached = [], [], []
     backend = "_release_domain_claimed" if worker.level == 3 else "_release_global_domain_claimed"
     original = getattr(worker, backend)
@@ -1133,8 +1176,8 @@ def test_failed_release_keeps_debt_without_blocking_tree_teardown(domain_worker,
 
 
 @pytest.mark.parametrize("pending", [False, True])
-def test_interrupted_free_entry_remains_close_owned(domain_worker, monkeypatch, pending):
-    worker, members = domain_worker
+def test_interrupted_free_entry_remains_close_owned(worker_with_domain_teardown_checks, monkeypatch, pending):
+    worker, members = worker_with_domain_teardown_checks
     saved = []
 
     def build(orch, _args, _cfg):
