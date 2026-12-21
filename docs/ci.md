@@ -283,9 +283,9 @@ timing, dependency graphs and chip swimlanes for Calendar tuning.
 ### Multi-machine network1 jobs
 
 `st-network1-onboard-a2a3` runs in Daily and on PRs through
-`/run a3-network1`. The runner it
-lands on becomes the L4 parent and drives its peer entirely over ssh; the peer
-runs no workflow code at all. Everything that identifies either machine —
+`/run a3-network1`. The runner hosts the controller and drives its peer
+over SSH. The controller can be an L4 parent or a standalone L3 with one
+local and one remote L2. Everything that identifies either machine —
 addresses, the device split, ports, the staging root, proxies — comes from a
 `.env` the runner carries, so `_st-network1.yml` holds no machine-specific value.
 Adding or re-addressing a machine is an edit to that file. Only a machine

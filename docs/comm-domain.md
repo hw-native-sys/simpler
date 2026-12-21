@@ -531,14 +531,13 @@ call `domain.release()` after copying the results; `Worker.close()` is the
 final safety net.
 
 Repository CI exercises the complete transaction, rollback, and mixed
-local/remote paths with the `sim` backend. It also exercises the real
-`a3-fabric-v1` backend: the two-machine `st-network1-onboard-a2a3` job runs
-`global_tload_mixed_l3` and `compute_then_tload_mixed_l3`, whose default
-profile is `a3-fabric-v1` on real A3 devices. Those two examples are the
-in-repository harness for the Fabric path; a run that needs to know whether
-Fabric was covered should read that job rather than infer it from the
-simulation checks. The job now drives their `test_*.py` wrappers through
-`network1-run-pytest` rather than calling `run_parent.sh` directly.
+local/remote paths with the `sim` backend. For real `a3-fabric-v1` coverage,
+check the executed cases in the two-machine [Network1 job](ci.md#multi-machine-network1-jobs).
+It selects the L4 examples `global_tload_mixed_l3` and
+`compute_then_tload_mixed_l3` and the [standalone L3 peer-read test](../tests/st/a2a3/host_build_graph/worker_async_fifo/test_mpi_retained_peer.py).
+The latter pairs each of the three submission forms with every successor
+form. With one L2 per host, it checks early launch, independent delivery,
+peer data on both devices and deferred domain reclamation.
 
 ---
 
