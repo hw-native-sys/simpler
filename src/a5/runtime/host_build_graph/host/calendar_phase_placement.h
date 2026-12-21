@@ -51,10 +51,9 @@ inline uint64_t score_ordinary_phase(
     const CalendarPhase &phase, uint32_t clusters, const std::vector<CalendarRowCost> &costs,
     const CalendarPlan *trained = nullptr
 ) {
-    constexpr uint64_t invalid_score = UINT64_MAX / 4;
     constexpr uint64_t ordinary_phase_boundary =
         calendar_event_costs.barrier_entry_cycles + calendar_event_costs.barrier_exit_cycles;
-    uint64_t best = invalid_score;
+    uint64_t best = INVALID_PHASE_SCORE;
     const auto consider = [&](const CalendarPlan &plan) {
         uint64_t score = 0;
         if (evaluate_calendar_protocol(phase, clusters, plan, costs, calendar_event_costs, &score, true))
@@ -106,7 +105,7 @@ inline uint64_t score_ordinary_phase(
             }
         }
     }
-    return best < invalid_score - ordinary_phase_boundary ? best + ordinary_phase_boundary : invalid_score;
+    return best < INVALID_PHASE_SCORE - ordinary_phase_boundary ? best + ordinary_phase_boundary : INVALID_PHASE_SCORE;
 }
 
 struct PhaseMoveStats {
