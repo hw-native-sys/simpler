@@ -156,7 +156,7 @@ def _observed_kernels(trace, capture):
         return [
             (tuple(r[k] for k in ("task", "block", "core", "pe")), r["begin"], r["end"])
             for r in capture["activity"]
-            if r["actor"] == "pe"
+            if "task" in r
         ]
     return [
         (tuple(r[k] for k in ("task_id", "block_idx", "core_id", "pe_id")), r["begin_ns"], r["end_ns"])

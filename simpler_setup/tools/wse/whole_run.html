@@ -30,25 +30,26 @@
 </head>
 <body><main>
   <header><h1>WSE memory and synchronization</h1><p id="status"></p>
-    <p class="hint">Complete recorded workload, grouped by PE invocation, operation, direction and target window. Each observation contributes once to its group.</p>
+    <p class="hint">Each observation contributes once to its operation, direction and target window. Application PE traffic and synchronization are grouped by kernel invocation. Runtime accesses are grouped by issuer and SRAM section across the recording.</p>
     <a href="{{TRACE}}" download>Download the same-run Perfetto trace</a>
   </header>
   <section><h2>Coverage</h2><div id="coverage" class="stats"></div><p class="hint" id="settings"></p></section>
   <section><h2>Accesses</h2><div class="filters">
+    <label>Traffic<select id="traffic"></select></label>
     <label>Task<select id="task"></select></label><label>Core<select id="core"></select></label><label>PE<select id="pe"></select></label>
     <label>Access path<select id="path"></select></label><label>Direction<select id="direction"></select></label>
     <label>Business category<select id="kind"></select></label>
     <button id="reset" type="button">Reset filters</button>
   </div>
   <p class="hint" id="declarations" hidden></p><p class="hint" id="filter-info"></p>
-  <div class="scroll"><table><thead><tr><th>Path</th><th>Direction</th><th>Observations</th><th>Measured bytes</th></tr></thead><tbody id="totals"></tbody></table></div></section>
-  <section><h2>Traffic by issuing Core</h2>
+  <div class="scroll"><table><thead><tr><th>Traffic</th><th>Path</th><th>Direction</th><th>Observations</th><th>Measured bytes</th></tr></thead><tbody id="totals"></tbody></table></div></section>
+  <section><h2>Application traffic by issuing Core</h2>
     <p class="hint">Measured Local, Remote and GM bytes for the current filters, including DMA requests issued by a PE. Select a Core to inspect its observations.</p>
     <p><i class="key local"></i>Local <i class="key remote"></i>Remote <i class="key global"></i>GM</p><div id="cores" class="cores"></div>
   </section>
   <section><h2>Observed address and time bounds</h2>
     <p class="hint">Rows are ordered by first observation, relative to the Perfetto origin. Each byte range spans the lowest through highest observed offset in one window and may contain untouched gaps. A declared object is identified only when one declaration contains the entire offset range. Multiple or partial declarations leave object traffic unattributed. First and last timestamps can include idle time. A scalar or Host copy has one timestamp. Exact records remain in the raw capture.</p>
-    <div class="scroll"><table><thead><tr><th>First / last (µs)</th><th>Task</th><th>Issuer</th><th>Path · direction</th><th>Operation</th><th>Target</th><th>Declared object · kind</th><th>Offset bounds [start, end)</th><th>Observations</th><th>Measured bytes</th></tr></thead><tbody id="rows"></tbody></table></div>
+    <div class="scroll"><table><thead><tr><th>First / last (µs)</th><th>Task</th><th>Issuer</th><th>Traffic · path · direction</th><th>Operation</th><th>Target</th><th>Object or Runtime section</th><th>Offset bounds [start, end)</th><th>Observations</th><th>Measured bytes</th></tr></thead><tbody id="rows"></tbody></table></div>
     <div class="pager"><button id="previous" type="button">Previous</button><span id="page"></span><button id="next" type="button">Next</button></div>
   </section>
   <section id="drilldown"><h2>Inspect exact records</h2>
@@ -90,25 +91,31 @@ function addMetric(value, label) {
   el.append(cell("strong", integer(value)), cell("small", label));
   byId("coverage").append(el);
 }
-const taskIds = new Set(), coreIds = new Set(), peIds = new Set(), paths = new Set(),
+const taskIds = new Set(), coreIds = new Set(), peIds = new Set(), paths = new Set(), trafficTypes = new Set(),
       directions = new Set();
 const flat = [];
-let mem = 0, sync = 0, scopes = 0;
+let mem = 0, sync = 0, runtime = 0, scopes = 0;
 for (const r of data.rows) {
-  if (r.actor === "pe") {
+  if (r.task != null) {
     scopes++;
     taskIds.add(r.task);
   }
   if (r.core != null) coreIds.add(r.core);
   if (r.pe != null) peIds.add(r.pe);
   for (const g of r.groups) {
-    paths.add(g.path);
+    const traffic = r.runtime ? "Runtime" : g.path === "sync" ? "Sync" : "Application";
+    const path = !r.runtime ? g.path : r.actor === "host" ? "host" :
+        g.path === "runtime_remote" ? "remote" : "local";
+    trafficTypes.add(traffic);
+    paths.add(path);
     directions.add(g.direction);
-    if (g.path === "sync")
+    if (r.runtime)
+      runtime += g.count;
+    else if (g.path === "sync")
       sync += g.count;
     else
       mem += g.count;
-    flat.push({r, g});
+    flat.push({r, g, traffic, path});
   }
 }
 flat.sort((a, b) => a.g.first - b.g.first);
@@ -138,12 +145,15 @@ if (data.has_dma || !taskIds.size) {
 }
 addMetric(taskIds.size, "Observed tasks");
 addMetric(scopes, "PE invocations");
-addMetric(data.memory ? mem : null, "Memory observations");
+addMetric(data.memory ? mem : null, "Application observations");
+if (data.runtime) addMetric(runtime, "Runtime observations");
 addMetric(data.sync ? sync : null, "Sync word accesses");
 byId("settings").textContent = "Chip swimlane level " + data.chip + " · Memory " +
     (data.memory ? data.memory_mode + " / " + data.detail : "disabled") + " · Kernel sync " +
     (data.sync ? "enabled" : "disabled") +
     ". PTO observations count one recorded window and direction per call. Sync bytes count word widths separately from data traffic.";
+if (data.runtime)
+  byId("settings").textContent += " Runtime offsets start at the Core base. Host writes count deployed sections and PE accesses count machine operands, including those outside kernel intervals.";
 function options(id, vals, describe) {
   const el = byId(id);
   el.add(new Option("All", ""));
@@ -154,13 +164,16 @@ const kindLabels = {
   activation: "Activation",
   kv_cache: "KV cache",
   runtime_sync: "Runtime and synchronization",
+  runtime: "Runtime SRAM",
   mixed: "Multiple / partial",
   undeclared: "Undeclared"
 };
-const kind = g => g.object === null ? "undeclared" :
+const kind = g => g.path.startsWith("runtime") ? "runtime" :
+    g.object === null               ? "undeclared" :
     g.object < 0                    ? "mixed" :
                                       data.objects[g.object].kind;
 const sorted = values => Array.from(values).sort((a, b) => a - b);
+options("traffic", [...trafficTypes].sort(), t => t);
 options("task", sorted(taskIds), id => data.tasks[id] || ("T" + id));
 options("core", sorted(coreIds), id => "Core " + id);
 options("pe", sorted(peIds), id => "PE " + id);
@@ -181,18 +194,20 @@ let filtered = [], page = 0;
 function renderPage() {
   const table = byId("rows");
   table.replaceChildren();
-  for (const {r, g} of filtered.slice(page * size, (page + 1) * size)) {
+  for (const {r, g, traffic, path} of filtered.slice(page * size, (page + 1) * size)) {
     const issuer = r.actor === "host" ? "Host" :
         r.actor === "dma"             ? "Core " + r.core + " / DMA · PE " + r.pe :
                                         "Core " + r.core + " / PE " + r.pe;
     const bounds = "0x" + g.low.toString(16) + " – 0x" + g.high.toString(16);
-    const object = g.object === null ? "Undeclared" :
+    const operation = !r.runtime ? g.operation : r.actor === "host" ? "Deploy" : "Operand";
+    const object = r.runtime ? g.operation :
+        g.object === null            ? "Undeclared" :
         g.object < 0                 ? "Multiple / partial coverage" :
                        data.objects[g.object].name + " · " + kindLabels[data.objects[g.object].kind];
     addRow(table, [
       (g.first / 1000).toFixed(3) + " / " + (g.last / 1000).toFixed(3),
       r.task == null ? "—" : (data.tasks[r.task] || "T" + r.task), issuer,
-      (labels[g.path] || g.path) + " · " + g.direction, g.operation, g.target, object, bounds,
+      traffic + " · " + (labels[path] || path) + " · " + g.direction, operation, g.target, object, bounds,
       integer(g.count), integer(g.bytes)
     ]);
     table.lastChild.cells[6].className = "object";
@@ -241,20 +256,21 @@ function renderCores(records, selectedCore) {
     b.append(bar);
     grid.append(b);
   }
-  if (!values.size) grid.append(cell("small", "No measured data traffic matches this selection."));
+  if (!values.size) grid.append(cell("small", "No measured Application traffic matches this selection."));
 }
 function filter() {
   const selected = Object.fromEntries(
-      ["task", "core", "pe", "path", "direction", "kind"].map(id => [id, byId(id).value]));
+      ["traffic", "task", "core", "pe", "path", "direction", "kind"].map(id => [id, byId(id).value]));
   filtered = flat.filter(
-      ({r, g}) => ["task", "core", "pe"].every(
+      ({r, g, traffic, path}) => ["task", "core", "pe"].every(
                       k => selected[k] === "" || String(r[k]) === selected[k]) &&
-          ["path", "direction"].every(k => selected[k] === "" || String(g[k]) === selected[k]) &&
+          (!selected.traffic || selected.traffic === traffic) && (!selected.path || selected.path === path) &&
+          (!selected.direction || selected.direction === g.direction) &&
           (!selected.kind || selected.kind === kind(g)));
   const stats = new Map();
-  for (const {g} of filtered) {
-    const key = g.path + " / " + g.direction;
-    if (!stats.has(key)) stats.set(key, {path: g.path, dir: g.direction, count: 0, bytes: 0});
+  for (const {g, traffic, path} of filtered) {
+    const key = traffic + " / " + path + " / " + g.direction;
+    if (!stats.has(key)) stats.set(key, {traffic, path, dir: g.direction, count: 0, bytes: 0});
     const t = stats.get(key);
     t.count += g.count;
     t.bytes = t.bytes === null || g.bytes === null ? null : t.bytes + g.bytes;
@@ -262,11 +278,11 @@ function filter() {
   const totals = byId("totals");
   totals.replaceChildren();
   for (const [, t] of Array.from(stats).sort(([a], [b]) => a.localeCompare(b)))
-    addRow(totals, [labels[t.path] || t.path, t.dir, integer(t.count), integer(t.bytes)]);
+    addRow(totals, [t.traffic, labels[t.path] || t.path, t.dir, integer(t.count), integer(t.bytes)]);
   byId("filter-info").textContent = selected.kind && declaredKinds.has(selected.kind) && !filtered.length ?
       "No complete observed range in this selection maps uniquely to the selected category. Mixed or partial ranges may still touch it." :
       selected.task || selected.core || selected.pe ?
-      "Issuer filters show only attributable observations. Host transfers have no task or PE." :
+      "Task filters exclude Runtime traffic and Host transfers. Host transfers have no issuing PE." :
       "Totals include every observation matching these filters.";
   const task = selected.task || sorted(taskIds)[0];
   const commands = [

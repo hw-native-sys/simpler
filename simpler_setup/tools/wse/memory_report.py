@@ -23,11 +23,17 @@ from .memory_events import correlate_accesses
 def build_report(capture, annotations, swimlane):
     if capture.get("mode", "all") != "all":
         raise ValueError("replaying memory placement requires an all-access capture")
-    return correlate_accesses(capture, swimlane, annotations)
+    report = correlate_accesses(capture, swimlane, annotations)
+    origin = swimlane["metadata"]["timeline_origin_ns"]
+    for row in report.get("runtime_activity", ()):
+        for group in row["groups"]:
+            group["first"] -= origin
+            group["last"] -= origin
+    return report
 
 
 def _window_grid(windows: dict[str, int]) -> str:
-    labels = {"host": "Host", "global": "Global memory", "sync": "Synchronization SRAM"}
+    labels = {"host": "Host", "global": "Global memory", "sync": "Sync SRAM"}
     core_keys = sorted((k for k in windows if k.startswith("core-")), key=lambda k: int(k[5:]))
     keys = ["host", *sorted(windows.keys() - set(core_keys)), *core_keys]
     return "".join(
@@ -42,13 +48,21 @@ def _select_replay(report, capture, selection):
         raise ValueError("no captured PE invocation matches the replay selection")
     task, core, pe = (selection.get(k) for k in ("task_id", "core_id", "pe_id"))
 
+    def matches_pe(core_id, pe_id):
+        return (core is None or core_id == core) and (pe is None or pe_id == pe)
+
     def matches(task_id, core_id, pe_id):
-        return (task is None or task_id == task) and (core is None or core_id == core) and (pe is None or pe_id == pe)
+        return (task is None or task_id == task) and matches_pe(core_id, pe_id)
 
     accesses = report["accesses"]
     report["replay_selection"] = selection
     report["captured_pe_accesses"] = sum(a["actor"] == "pe" for a in accesses)
     report["accesses"] = [a for a in accesses if a["actor"] == "host" or matches(a.get("task"), a["core"], a["pe"])]
+    if "runtime_activity" in report:
+        # Runtime has physical issuers but no kernel task identity.
+        report["runtime_activity"] = [
+            r for r in report["runtime_activity"] if r["actor"] == "host" or matches_pe(r["core"], r["pe"])
+        ]
     sync = report["sync_accesses"]
     visible = [i for i, a in enumerate(sync) if matches(a["task_id"], a["issuer_core_id"], a["pe_id"])]
     report["sync_accesses"] = [sync[i] for i in visible]

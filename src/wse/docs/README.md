@@ -145,8 +145,8 @@ to check the actual execution order. Dependency capture also emits `deps.json`.
 capacity exhaustion, before the execution start gate opens. Device PMU, scope
 statistics and argument dumping are unsupported.
 
-See [wsesim memory capture and visualization](sram.md#trace-application-memory-in-wsesim)
-for measured Tile, scalar and Host transfers. See [sync SRAM capture](sync-capture.md)
+See [wsesim memory capture and visualization](sram.md#trace-application-and-runtime-memory-in-wsesim)
+for Application traffic and Runtime SRAM access. See [sync SRAM capture](sync-capture.md)
 for application synchronization, calendar words and the corresponding PE swimlane.
 
 ### Collect DFX from a run
@@ -156,7 +156,7 @@ The WSE test runner and the Qwen decode example accept three independent switche
 | Switch | Measurements | Output |
 | ------ | ------------ | ------ |
 | `--enable-chip-swimlane [0–4]` | PE kernel execution and the selected depth of calendar scheduling. Passing the switch alone selects 4. | `merged_swimlane.json` |
-| `--enable-memory-trace` | PTO and C++ accesses to local SRAM, remote SRAM and GM, Host copies, and DMA payloads. | The same Perfetto trace and `wse_memory_report.html` |
+| `--enable-memory-trace` | PTO and C++ accesses to local SRAM, remote SRAM and GM, Host copies, DMA payloads, Runtime deployments and PE accesses to reserved SRAM. | The same Perfetto trace and `wse_memory_report.html` |
 | `--enable-sync-trace` | PE kernel loads, stores and atomics in application sync SRAM, plus startup, Block and same-domain Group barrier rounds. | The same Perfetto trace |
 
 For example, run the cross-core exchange with all three enabled.
@@ -177,7 +177,7 @@ PE invocation, access path, operation, direction and target window. Select a mar
 and address bounds. The bounds can include untouched gaps. Each marker is placed at the first observation.
 For large chip timelines, repeated scheduler phases retain their count, total measured duration and last timestamp.
 Repeated calendar loads of the same value and target are counted per word and PE invocation. All kernel
-boundaries and dependency arrows remain individually accessible. The raw stream retains exact accesses for offline task-level inspection. See [the memory capture guide](sram.md#trace-application-memory-in-wsesim).
+boundaries and dependency arrows remain individually accessible. The raw stream retains exact accesses for offline task-level inspection. See [the memory capture guide](sram.md#trace-application-and-runtime-memory-in-wsesim).
 
 ### PE swimlane
 

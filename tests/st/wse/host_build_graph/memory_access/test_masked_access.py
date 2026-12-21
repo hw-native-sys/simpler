@@ -21,7 +21,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
 from simpler_setup.tools.wse.runner import run_capture
-from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.scene_helpers import DEFAULT_CORES, build_callable
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
@@ -37,8 +37,9 @@ def run_case(output, platform="wsesim", device=0):
         indices = memory.get_base_addr(coreid=2) + 64
         mask = memory.get_base_addr(coreid=2) + 96
         remote = memory.get_base_addr(coreid=6) + 128
-        observed = memory.get_base_addr(coreid=2) + 256
-        output_global = memory.get_base_addr(memory="global") + 512
+        last_core = memory.get_base_addr(coreid=DEFAULT_CORES - 1)
+        observed = last_core + (last_core.nbytes - 16)
+        output_global = memory.get_base_addr(memory="global")
         worker.copy_to(indices, array("i", [4, 2147483647, -2147483648, 12, 2147483647, -2147483648, 12, 2147483647]))
         worker.copy_to(mask, array("B", [1, 0, 0, 1, 0, 0, 1, 0]))
         worker.copy_to(remote, array("f", [*range(1, 9), *([0] * 8)]))
@@ -47,7 +48,7 @@ def run_case(output, platform="wsesim", device=0):
             (indices, 8, DataType.INT32, TensorArgType.INPUT),
             (mask, 8, DataType.UINT8, TensorArgType.INPUT),
             (remote, 16, DataType.FLOAT32, TensorArgType.INOUT),
-            (observed, 2, DataType.UINT32, TensorArgType.OUTPUT_EXISTING),
+            (observed, 4, DataType.UINT32, TensorArgType.OUTPUT_EXISTING),
         ]:
             args.add_tensor(address.tensor(shapes=(count,), dtype=dtype), role)
         args.add_scalar(output_global.base)
@@ -58,7 +59,7 @@ def run_case(output, platform="wsesim", device=0):
         for address, expected, code in [
             (output_global, [2, 0, 0, 4, 0, 0, 4, 0], "f"),
             (remote + 32, [0, 2, 0, 4, 0, 0, 0, 0], "f"),
-            (observed, [3, 3], "I"),
+            (observed, [3, 3, 2, 12], "I"),
         ]:
             actual = array(code, [0]) * len(expected)
             worker.copy_from(actual, address)
@@ -67,7 +68,29 @@ def run_case(output, platform="wsesim", device=0):
         worker.close()
 
 
-def verify_capture(directory):
+def _verify_runtime(directory, capture):
+    layout = json.loads((directory / "wse_sram.json").read_text())
+    cores = {c["owner"]: c for c in layout["cores"]}
+    runtime = capture["runtime_accesses"]
+    deployed = [
+        (r["core_id"], r["section"], cores[r["core_id"]]["base"] + r["offset"], r["bytes"])
+        for r in runtime
+        if r["actor"] == "host"
+    ]
+    expected = [(s["owner"], s["name"], s["address"], s["bytes"]) for s in layout["sections"]]
+    assert sorted(deployed) == sorted(expected)
+    for r in runtime:
+        core = cores[r["core_id"]]
+        assert core["capacity"] - core["reserve"] <= r["offset"] < r["offset"] + r["bytes"] <= core["capacity"]
+
+    (kernel,) = capture["kernel_scopes"]
+    lane = [r for r in runtime if r["actor"] == "pe" and (r["issuer_core_id"], r["pe_id"]) == (2, 3)]
+    assert any(r["section"] == "pe_calendar" and r["monotonic_ns"] < kernel["begin_ns"] for r in lane)
+    assert any(r["section"] == "tensors" and kernel["begin_ns"] <= r["monotonic_ns"] <= kernel["end_ns"] for r in lane)
+    assert any(r["op"] == "write" and r["monotonic_ns"] > kernel["end_ns"] for r in lane)
+
+
+def verify_capture(directory, *, require_sync=False):
     root = json.loads((directory / "memory_accesses.json").read_text())
     assert root["complete"] and root["mode"] == "all"
     events = [e for e in root["accesses"] if e.get("instruction") in ("MGATHER_MASK", "MSCATTER_MASK")]
@@ -77,6 +100,26 @@ def verify_capture(directory):
         base = 128 if event["instruction"] == "MGATHER_MASK" else 160
         assert event["ranges"] == [[base + 4, 4], [base + 12, 4]]
         assert event["bytes"] == 8 and event["measured_bytes"] == 12
+    (store,) = (e for e in root["accesses"] if e.get("instruction") == "TSTORE")
+    assert (store["locality"], store["offset"], store["measured_bytes"]) == ("global", 0, 32)
+    end = next(w["bytes"] for w in root["windows"] if w.get("core_id") == DEFAULT_CORES - 1)
+    scalars = [e for e in root["accesses"] if e.get("instruction") == "scalar"]
+    assert [(e["locality"], e["op"], e["offset"], e["bytes"]) for e in scalars] == [
+        ("remote", "write", end - 16, 4),
+        ("remote", "write", end - 12, 4),
+        ("remote", "write", end - 8, 4),
+        ("local", "read", 76, 4),
+        ("global", "write", 44, 4),
+        ("global", "read", 44, 4),
+        ("remote", "write", end - 4, 4),
+    ]
+    if require_sync:
+        assert root["sync_capture"]
+        _verify_runtime(directory, root)
+    if root["sync_capture"]:
+        write, read = root["sync_accesses"]
+        assert (write["op"], write["offset"], write["bytes"], write["written"]) == ("write", 12, 4, 12)
+        assert (read["op"], read["offset"], read["bytes"], read["observed"]) == ("read", 12, 4, 12)
 
 
 @pytest.mark.manual(["wsesim"])
@@ -94,7 +137,7 @@ def test_native_linx_masked_access_capture(tmp_path, st_device_ids):
         sync=True,
         chip_level=2,
     )
-    verify_capture(tmp_path)
+    verify_capture(tmp_path, require_sync=True)
 
 
 if __name__ == "__main__":

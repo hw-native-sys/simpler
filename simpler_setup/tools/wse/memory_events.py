@@ -18,6 +18,8 @@ from .memory_capture import RUN, SUMMARY
 from .sync_events import append_kernel_sync, kernel_sync_evidence, sync_write_words
 
 KINDS = {"weight", "kv_cache", "activation", "runtime_sync"}
+RUNTIME_PROCESS = "WSE Runtime · Core SRAM"
+_RUNTIME_BUCKET_NS = 50_000_000
 
 
 def _integer(row, key, minimum=0):
@@ -400,6 +402,41 @@ def _capture_settings(capture):
     return detail, mode
 
 
+def _runtime_activity(capture, windows):
+    from .whole_run import _Activity  # noqa: PLC0415
+
+    if capture.get("dispatch_only"):
+        return {}
+    records = capture.get("runtime_accesses", [])
+    count = capture.get("raw_record_counts", {}).get("runtime")
+    if count is not None and count != len(records):
+        raise ValueError("Runtime access count differs from the capture footer")
+    if not records:
+        return {}
+    reserves = {
+        _window(w): _integer(w, "runtime_bytes")
+        for w in capture["windows"]
+        if w["memory"] == "local" and w.get("runtime_bytes")
+    }
+    activity = _Activity()
+    for index, row in enumerate(records):
+        key = _window(row)
+        start, end = _span(row)
+        if key not in reserves or start < windows[key] or end > windows[key] + reserves[key]:
+            raise ValueError(f"Runtime access outside the reserve of {key} at [{start}, {end})")
+        if row["actor"] == "pe":
+            _integer(row, "issuer_core_id")
+            _integer(row, "pe_id")
+            if row["op"] not in ("read", "write"):
+                raise ValueError("invalid Runtime PE operation")
+        elif row["actor"] != "host" or row["op"] != "write":
+            raise ValueError("expected a Runtime PE access or Host deployment")
+        # Each published section is a distinct Host write, even at equal timestamps.
+        stamp = _integer(row, "monotonic_ns")
+        activity.runtime(row, bucket=index if row["actor"] == "host" else stamp // _RUNTIME_BUCKET_NS)
+    return {"runtime_windows": reserves, "runtime_activity": activity.finish(), "runtime_bucket_ns": _RUNTIME_BUCKET_NS}
+
+
 def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
     """Join measured byte ranges, caller descriptions, and timestamped physical PE intervals."""
     detail, mode = _capture_settings(capture)
@@ -579,6 +616,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         "complete": complete,
         "title": annotations.get("title", "WSE memory access report"),
         "windows": windows,
+        **_runtime_activity(capture, windows),
         "mapping_events": capture.get("mapping_events", []),
         "used": sorted(
             used, key=lambda key: int(key[5:]) if key.startswith("core-") else -1 if key == "global" else -2
@@ -734,6 +772,67 @@ def _append_empty_calls(events, joined, shift):
         )
 
 
+def _runtime_groups(activity, selection):
+    for row in activity:
+        for group in row["groups"]:
+            if selection == "all" or (selection == "remote" and group["path"] == "runtime_remote"):
+                yield row, group
+
+
+def append_runtime_tracks(trace, activity, selection):
+    """Mark the first observation of each group on its own Runtime issuer track."""
+    if selection == "none":
+        return
+    events = trace["traceEvents"]
+    for e in events:
+        if e["name"] == "process_name" and e["pid"] == 1:
+            e["args"] = {"name": e["args"]["name"] + " · Application"}
+            break
+    lanes = {(row["core"], row["pe"]) for row, _ in _runtime_groups(activity, selection)}
+    if not lanes:
+        return
+    origin = trace["metadata"]["timeline_origin_ns"]
+    pid = max(max(e["pid"], e.get("tid", 0)) for e in events) + 1
+    events.append({"ph": "M", "name": "process_name", "pid": pid, "args": {"name": RUNTIME_PROCESS}})
+    tracks = {}
+    for i, (core, pe) in enumerate(sorted(lanes, key=lambda lane: (-1, -1) if lane[0] is None else lane)):
+        tracks[core, pe] = tid = pid + 1 + i
+        name = "Host deployment" if core is None else f"Runtime · Core {core} / PE {pe}"
+        events.append({"ph": "M", "name": "thread_name", "pid": pid, "tid": tid, "args": {"name": name}})
+        events.append({"ph": "M", "name": "thread_sort_index", "pid": pid, "tid": tid, "args": {"sort_index": i}})
+    for row, group in _runtime_groups(activity, selection):
+        first = group["first"] - origin
+        args = {
+            "actor": row["actor"],
+            "path": group["path"],
+            "direction": group["direction"],
+            "target_window": group["target"],
+            "section": group["operation"],
+            "observations": group["count"],
+            "measured_bytes": group["bytes"],
+            "lowest_offset": group["low"],
+            "highest_exclusive_offset": group["high"],
+            "first_observation_ns": first,
+            "last_observation_ns": group["last"] - origin,
+        }
+        core, pe = row["core"], row["pe"]
+        if core is not None:
+            args.update(core_id=core, pe_id=pe)
+        label = "Deploy" if core is None else group["direction"].title()
+        events.append(
+            {
+                "ph": "i",
+                "s": "t",
+                "pid": pid,
+                "tid": tracks[core, pe],
+                "ts": first / 1000,
+                "cat": "wse.runtime",
+                "name": f"Runtime {label} · {group['operation']} · {group['target']} · {group['bytes']} B",
+                "args": args,
+            }
+        )
+
+
 def append_memory_events(trace, capture, selection, annotations=None):
     """Display Tile operations and uncovered machine operands on their issuing PE."""
     captured = capture.get("mode", "all")
@@ -751,6 +850,9 @@ def append_memory_events(trace, capture, selection, annotations=None):
     ]
     # An upload can predate the first kernel. Shift all tracks to keep its timestamp representable in Perfetto.
     earliest = min((row["stamp"] for row in selected), default=0)
+    runtime = joined.get("runtime_activity", ())
+    for _, group in _runtime_groups(runtime, selection):
+        earliest = min(earliest, group["first"] - metadata["timeline_origin_ns"])
     shift = max(0, -earliest)
     if shift:
         metadata["timeline_origin_ns"] -= shift
@@ -765,6 +867,8 @@ def append_memory_events(trace, capture, selection, annotations=None):
     _append_access_slices(events, selected, joined, host, shift)
     if selection == "all":
         _append_empty_calls(events, joined, shift)
+    if runtime or capture.get("raw_record_counts", {}).get("runtime"):
+        append_runtime_tracks(trace, runtime, selection)
     append_kernel_sync(
         trace, joined, competing_words=capture.get("sync_write_words", ()), device_id=capture.get("device_id")
     )
@@ -782,6 +886,8 @@ def append_memory_events(trace, capture, selection, annotations=None):
     metadata["wse_memory"].update(
         capture_id=joined["capture_id"], sync_capture=joined["sync_capture"], tile_detail=joined["tile_detail"]
     )
+    if runtime:
+        metadata["wse_memory"]["runtime_bucket_ns"] = joined["runtime_bucket_ns"]
     if "selected_tasks" in joined or "projected_tasks" in joined:
         metadata["wse_memory"]["measured_pe_scopes"] = joined["scope_count"]
         metadata["wse_memory"].update({k: joined[k] for k in ("selected_tasks", "projected_tasks") if k in joined})
@@ -832,6 +938,8 @@ def _dispatch_capture(capture, trace, device_id, *, competing_words=None):
     return {
         **stream,
         "dispatch_only": True,
+        # Runtime observations have no dispatch identity. The Device timeline owns them.
+        "runtime_accesses": [],
         "sync_write_words": (
             sync_write_words(capture["devices"], device_id) if competing_words is None else competing_words
         ),

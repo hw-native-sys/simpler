@@ -138,7 +138,7 @@ def verify_operations(output):
     events = [e["args"] for e in trace["traceEvents"] if e.get("cat") == "wse.memory"]
     remote = [r for r in events if r.get("access_path") == "remote"]
     tiles = sorted(
-        (r["instruction"], r["core_id"], r["pe_id"], r["target"], r["offset"], r["logical_bytes"], r["objects"])
+        (r["instruction"], r["core_id"], r["pe_id"], r["target"], r["offset"], r["footprint_bytes"], r["objects"])
         for r in remote
         if r["instruction"] in ("TLOAD", "TSTORE")
     )

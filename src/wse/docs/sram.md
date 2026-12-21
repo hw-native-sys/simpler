@@ -203,7 +203,7 @@ rows and the subsequent local Tile reads separately. These CPU timestamps
 describe the observed run; chip bandwidth and latency require a timing model.
 
 To capture a home-GM prefetch, run the [KV page scene](../../../tests/st/wse/host_build_graph/shared_gm/test_shared_gm.py)
-with `--dma-prefetch` under the [access capture launcher](#trace-application-memory-in-wsesim) in `--mode all`.
+with `--dma-prefetch` under the [access capture launcher](#trace-application-and-runtime-memory-in-wsesim) in `--mode all`.
 Device 1, Core 2, PE 2 submits a 4 KiB DMA from GM 1 and issues a direct `TLOAD`
 of the same page. After `dma_wait`, it loads the staged page from local SRAM.
 The scene checks both outputs against the original KV values. In the report,
@@ -273,13 +273,30 @@ allows a later valid submission on the same Worker.
 All runs use the configured Core count. Tensor ownership remains fixed when
 task placement changes.
 
-## Trace application memory in wsesim
+## Trace Application and Runtime memory in wsesim
 
-The optional Linux AArch64 collector measures application memory for a standalone
-Worker or the local Device children of one L3 Worker. It resolves each executed CPU ELF operand against
-the Worker's configured windows. An access to the issuing Core's SRAM is local,
-an access to another Core's SRAM is remote, and the Device's GM window has
-its own category. Host copies are recorded after a successful transfer.
+The Linux AArch64 collector follows one standalone Worker or the local Device
+children of an L3 Worker. Each Core has one contiguous SRAM window. The application
+owns the first `bytes` bytes and the Runtime owns the following `runtime_bytes`.
+Both use offsets from the same Core base.
+
+| Data | What the collector records | Where to inspect it |
+| ---- | -------------------------- | ------------------- |
+| Application | Host copies, DMA payloads, PTO transfers and C++ operands. Local and remote refer to the issuing Core. GM has its own category. | `accesses`, application replay and the issuing PE or DMA lane |
+| Runtime | One Host deployment per published section, then actual PE reads and writes to the reserve throughout calendar execution, including descriptors read inside a kernel. | `runtime_accesses`, Runtime section totals and the WSE Runtime tracks |
+| Synchronization | Calendar words at chip levels 2 and above. The Sync switch adds application sync words and startup, Block and Group barriers. | Calendar records and sync tracks, excluded from both memory totals |
+
+A Host deployment counts the payload once when preparation succeeds. Its timestamp
+marks publication. PE operands have their own timestamps and can precede the first
+kernel or follow the last one. Even an idle PE can read its Core control record.
+Compare a Runtime section's offset and size with `wse_sram.json`. The application's
+`remote_bytes` and annotation checks exclude all Runtime traffic.
+
+At calendar entry each PE snapshots the registered address windows. For fixed-width
+loads and stores up to 64 bytes, the collector can skip the callback when the
+entire operand falls outside the span of those windows. Potential hits, including
+accesses across a boundary, still undergo exact window checks. Atomic and
+predicated accesses retain their instruction-specific decoding.
 
 With the AArch64 DynamoRIO SDK installed, use the same run switches as other WSE cases.
 The runner builds the client, compiles PE kernels with their ordinary PTO calls instrumented,
@@ -304,8 +321,8 @@ the default `--decode events`. The summary discards individual events after
 validation and writes `memory_summary.json`. With `--tile-detail operands`, the
 summary tracks the disjoint address ranges of each active Tile. Repeated accesses
 to the same range add to the measured byte count without growing that range set.
-The summary reports measured read/write bytes
-by issuer class and access path, PE invocation count and kernel sync access count.
+The summary reports application bytes by issuer class and access path, Runtime
+bytes by actor and direction, PE invocation count and kernel sync access count.
 A disabled sync collector gives `null`, an enabled collector with zero accesses
 gives `0`, and Tile-only capture gives `null` for measured PE bytes. L3 summaries
 retain these fields per Device. Correlating individual events with the swimlane
@@ -322,7 +339,8 @@ view="${run_dir}-task-1"
 The decoder verifies every raw record and writes whole-run totals to
 `$run_dir/memory_summary.json`. The new sibling directory contains
 `memory_accesses.json` with that task's PE traffic and kernel sync accesses,
-all recorded Host transfers, and `projected_tasks` identifying the selection.
+all recorded Host transfers, whole-run Runtime context and `projected_tasks`
+identifying the selection. The collector does not assign a task to a Runtime operand.
 The PE timeline and capture ID are shared across views. Run the command with a
 different ID for a separate view, or repeat `--task` in one command for a joint
 view at `$run_dir-tasks`. Use `--output-dir` to choose a different fresh
@@ -364,7 +382,11 @@ The single-device report opens with the Host and the captured memory windows in 
 Selecting a read or write draws an arrow in the direction the data moves. A local access
 highlights its Core. The adjacent event details show the issuing PE, byte ranges and matched
 kernel interval, with a link to the Perfetto trace from the same capture.
-The overlap counter uses measured PTO call and DMA engine intervals in the selected
+The detailed Runtime view groups PE observations by issuer, target Core, section
+and direction within 50 ms intervals. Each marker gives the count, bytes and first
+and last observations. Its address bounds can include gaps. Raw records retain each
+operand. The compact view of a large capture aggregates across the run.
+The Application overlap counter uses measured PTO call and DMA engine intervals in the selected
 view. **Jump to peak** selects the first maximum and lists its participants.
 Each call or request counts once on the half-open interval from begin to end,
 including a transfer with several windows, two endpoints or disjoint rows.
@@ -446,7 +468,7 @@ a union of the byte ranges touched. An indexed read that visits one address
 three times counts all three reads. An atomic scatter can have read and
 write groups in the same slice. The JSON's `pto_call` joins those groups.
 `operands` also keeps individual machine accesses with PC and timestamp.
-`tile_only` reports footprints without measured totals or ordinary PE accesses.
+`tile_only` reports footprints without measured totals, ordinary PE accesses or Runtime traffic.
 The LINX collector derives these ranges from executed memory operands, including active lanes
 of masked operations. Times and byte totals
 refer to the instrumented CPU ELF execution.
@@ -467,6 +489,6 @@ measurement use the recorded windows directly.
 
 The native collector handles scalar and NEON operands, atomic operations and
 supported predicated SVE loads and stores. Unknown operand semantics, faults in
-a PE kernel and incomplete raw records invalidate the capture. Private runtime
-SRAM, PE temporaries and Host RAM outside the application windows are outside
-its coverage. The observed order alone does not establish data readiness.
+PE execution and incomplete raw records invalidate the capture. Instruction
+fetches, Tile storage, PE temporaries and Host RAM outside the registered
+windows are outside its coverage. The observed order alone does not establish data readiness.
