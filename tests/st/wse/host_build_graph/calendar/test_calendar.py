@@ -19,11 +19,12 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from tests.st.wse.host_build_graph.fixed_sram_layout import copy_from, copy_to, layout_view, release_view
-from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.scene_helpers import DEFAULT_PES_PER_CORE, build_callable
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
-PE_READY, BLOCK_BEGIN, BLOCK_END, TASK_DONE = 2, 4, 5, 6
+PE_READY, GO, BLOCK_BEGIN, BLOCK_END, TASK_DONE = 2, 3, 4, 5, 6
+QUIESCENT, CORE_RETIRED, RUN_DONE, STOP = 7, 8, 9, 10
 
 
 @lru_cache
@@ -70,10 +71,29 @@ def run_graph(worker, handle, path, instances, *, graph_variant=None, first_core
     return header, events
 
 
+def assert_pe_lifecycle(header, events):
+    ready = [e for e in events if e["kind"] == PE_READY]
+    quiet = [e for e in events if e["kind"] == QUIESCENT]
+    lanes = [(core, pe) for core in range(header["core_count"]) for pe in range(DEFAULT_PES_PER_CORE)]
+    assert sorted((e["core"], e["pe"]) for e in ready) == lanes
+    assert sorted((e["core"], e["pe"]) for e in quiet) == lanes
+    (go,) = [e["seq"] for e in events if e["kind"] == GO]
+    (stop,) = [e["seq"] for e in events if e["kind"] == STOP]
+    (done,) = [e for e in events if e["kind"] == RUN_DONE]
+    completed = [e["seq"] for e in events if e["kind"] == TASK_DONE]
+    assert len(completed) == done["value"] == header["expected_tasks"]
+    assert max(e["seq"] for e in ready) < go < max(completed) < stop
+    retired = [e for e in events if e["kind"] == CORE_RETIRED]
+    assert sorted(e["core"] for e in retired) == list(range(header["core_count"]))
+    retired_at = {e["core"]: e["seq"] for e in retired}
+    assert all(stop < e["seq"] < retired_at[e["core"]] < done["seq"] for e in quiet)
+
+
 def assert_calendar_matches_dispatch(path, header, events):
     calendar = json.loads((path / "calendar.json").read_text())
     assert calendar["pe_start_ns"] == header["pe_start_ns"]
     assert len(calendar["cores"]) == header["core_count"]
+    assert_pe_lifecycle(header, events)
     executions = sorted((e for e in events if e["kind"] in (16, 17)), key=lambda e: e["seq"])
     for core, queues in enumerate(calendar["pes"]):
         for pe, rows in enumerate(queues):
@@ -302,8 +322,6 @@ def test_120_blocks_on_one_144_core_device(tmp_path, st_platform, st_device_ids)
 
     header, *events = map(json.loads, (tmp_path / "wse_events.jsonl").read_text().splitlines())
     assert header["core_count"] == 144
-    ready = sorted((event["core"], event["pe"]) for event in events if event["kind"] == PE_READY)
-    assert ready == [(core, pe) for core in range(144) for pe in range(4)]
     assert_calendar_matches_dispatch(tmp_path, header, events)
     calendar = json.loads((tmp_path / "calendar.json").read_text())
     expected = [[] for _ in range(144)]

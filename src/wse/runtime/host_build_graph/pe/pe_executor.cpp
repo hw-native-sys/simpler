@@ -157,7 +157,7 @@ struct WseRun {
     bool configured = false, go = false, stop = false, failed = false;
     std::vector<WseEvent> host_events;
     std::mutex mutex;
-    std::condition_variable changed;
+    std::condition_variable changed, finished;
     std::atomic<uint64_t> sequence{0};
     std::vector<std::vector<WseEvent>> events;
     std::map<std::pair<uint64_t, uint32_t>, std::unique_ptr<wse::ReusableBarrier>> block_barriers;
@@ -195,8 +195,8 @@ struct WseRun {
     std::vector<WseMemorySection> sections;
 
     template <class Predicate>
-    void wait(std::unique_lock<std::mutex> &lock, Predicate ready) {
-        changed.wait(lock, [&] {
+    void wait(std::condition_variable &condition, std::unique_lock<std::mutex> &lock, Predicate ready) {
+        condition.wait(lock, [&] {
             return failed || ready();
         });
         if (failed) throw RunAborted{};
@@ -209,6 +209,7 @@ struct WseRun {
             failed = true;
         }
         changed.notify_all();
+        finished.notify_all();
         for (auto &[_, barrier] : block_barriers)
             barrier->abort();
         for (auto &[_, barrier] : start_barriers)
@@ -259,13 +260,16 @@ struct WseRun {
         return true;
     }
     void complete_task(uint32_t worker, wse::TaskRecord &task) {
-        record(worker, WseEventKind::TASK_DONE, task.ref, 0, ++completed, event_time_ns(2));
+        const auto count = ++completed;
+        record(worker, WseEventKind::TASK_DONE, task.ref, 0, count, event_time_ns(2));
         changed.notify_all();
+        if (count == expected_tasks) finished.notify_all();
     }
-    void advance_controls(uint32_t worker) {
+    bool advance_controls(uint32_t worker) {
         auto &first = local(worker / WSE_PE_PER_CORE).first_control;
-        // A blocked exit cannot trap an independent entry behind it. Unlink
-        // completed boundaries so later wake-ups only visit outstanding work.
+        bool pending = false;
+        // Controls follow dependency order. A later publication cannot release a skipped exit,
+        // but an independent entry behind that exit may already be ready.
         for (auto **link = &first; *link;) {
             auto &task = **link;
             if (dependencies_ready(worker, task, UINT32_MAX)) {
@@ -274,20 +278,28 @@ struct WseRun {
                 *link = task.next_control;
                 complete_task(worker, task);
             } else {
+                pending = true;
                 link = &task.next_control;
             }
         }
+        return pending;
     }
     wse::Work *wait_for_work(uint32_t worker, std::unique_lock<std::mutex> &lock) {
         auto &core = local(worker / WSE_PE_PER_CORE);
         auto &calendar = core.calendars[worker % WSE_PE_PER_CORE];
         bool first_check = true;
         while (!failed) {
-            advance_controls(worker);
+            const bool controls_pending = advance_controls(worker);
             if (calendar.head == calendar.size) {
-                if (completed_tasks() == expected_tasks) return nullptr;
-                changed.wait(lock);
-                continue;
+                // A Core's control list only shrinks. Any local PE can advance a pending Graph boundary.
+                if (controls_pending) {
+                    changed.wait(lock);
+                    continue;
+                }
+                wait(finished, lock, [&] {
+                    return completed_tasks() == expected_tasks;
+                });
+                return nullptr;
             }
             const uint64_t read_begin = event_time_ns(first_check ? 2 : 3);
             auto &work = core.blocks[calendar.rows[calendar.head]];
@@ -299,11 +311,15 @@ struct WseRun {
             bool inputs_ready = true;
             if (!calendar.arrived && task.predecessor_count) {
                 const uint64_t check_begin = event_time_ns(3);
+                const auto before_check = completed_tasks();
                 lock.unlock();
                 inputs_ready = dependencies_ready(worker, task, work.block);
                 lock.lock();
                 if (failed) throw RunAborted{};
                 record_phase(worker, WseEventKind::CHECK_PREDECESSORS, work, check_begin);
+                // A task completing during the unlocked check has already notified
+                // waiters. Recheck before sleeping on a potentially stale result.
+                if (!inputs_ready && completed_tasks() != before_check) continue;
             }
             if (inputs_ready) {
                 const auto start = start_barriers.find(task.ref);
@@ -321,8 +337,7 @@ struct WseRun {
                 return &work;
             }
             const uint64_t wait_begin = event_time_ns(3);
-            // A PE may publish between the unlocked acquire load and parking this lane.
-            // Periodic rechecks also let an ordinary store to a sync word release a waiter.
+            // Ordinary stores to sync words have no scheduler notification.
             changed.wait_for(lock, std::chrono::milliseconds(1));
             record_phase(worker, WseEventKind::WAIT_PREDECESSORS, work, wait_begin);
         }
@@ -547,7 +562,6 @@ struct WseRun {
                     } else if (phase == wse::BarrierPhase::READY) {
                         record(worker, WseEventKind::GROUP_START_READY, ref, block, members.size(), event_time_ns(2));
                     }
-                    changed.notify_all();
                 };
                 start_barriers.emplace(ref, std::move(barrier));
             }
@@ -823,7 +837,7 @@ static void execute_pe(WseRun *run) {
         run->go = true;
         run->changed.notify_all();
     }
-    run->wait(lock, [&] {
+    run->wait(run->changed, lock, [&] {
         return run->go;
     });
     auto &calendar = local.calendars[pe];
@@ -890,7 +904,6 @@ static void execute_pe(WseRun *run) {
             if (run->publish(worker, plan.ref, work.block, plan.completion, WseSyncRole::COMPLETION))
                 run->complete_task(worker, *work.task);
         }
-        run->changed.notify_all();
         run->record_phase(worker, WseEventKind::RETIRE_ROW, work, retire_begin);
         if (run->swimlane_level >= 2)
             run->record(worker, WseEventKind::ROW_RETIRED, plan.ref, work.block, 0, run->event_time_ns(2));
