@@ -205,6 +205,7 @@ class ScanPlan:
     live: list
     writes: list
     arenas: dict
+    local_inputs: dict
     selection_fa: dict
     split_table: np.ndarray
     sources: dict
@@ -215,8 +216,47 @@ class ScanPlan:
     local_k: int
     local_b: int
 
+    def metadata(self, token, stripe, query_stride=0):
+        """Keep the scan header and the summary order identical for both placements."""
+        arena = self.arenas[token, stripe]
+        data = np.zeros(64, "<u8")
+        data[:13] = (
+            self.inputs["start"],
+            self.inputs["ratio"],
+            len(self.split_table),
+            self.padded,
+            self.local_k,
+            self.local_b,
+            token,
+            stripe,
+            query_stride,
+            self.capacity,
+            arena.device_id,
+            self.mode is RetrievalMode.C1,
+            self.inputs.get("cand_pool") is not None,
+        )
+        offset = summary_offset(self.padded, self.capacity)
+        data[16:31] = [self.arenas[token, s].address.base + offset for s in range(15)]
+        words = 2 + 2 * (self.local_k + self.local_b)
+        data.view("<u4")[PREFIX // 4 : PREFIX // 4 + 16] = np.arange(16, dtype="<u4") * words * 4
+        return data
 
-def _plan_cache(inputs, memories, device_ids, physical, workspace_offset, history_blocks):
+    def output_views(self):
+        views = {name: {} for name in ("selected_positions", "candidate_blocks", "scan_weights", "scan_scores")}
+        geometry = self.padded, self.capacity, self.local_k, self.local_b
+        for (token, stripe), arena in self.arenas.items():
+            owner = LI_GROUPS[token][stripe]
+            if self.context is not None:
+                views["scan_weights"][owner] = self.local_inputs[token, stripe]["weight"]
+            views["scan_scores"][owner] = arena.slice(SCORES, max(16, self.padded) * 8 * 2)
+            if stripe == 0:
+                views["selected_positions"][owner] = arena.slice(selected_offset(*geometry), SELECTION * 4)
+                if self.local_b:
+                    views["candidate_blocks"][owner] = arena.slice(block_output_offset(*geometry), CAND_POOL * 4)
+        return views
+
+
+def _plan_cache(inputs, memories, device_ids, owners, workspace_offset, history_blocks):
     """Use full history bounds for addressing even when only candidate blocks are scored."""
     rescan = inputs.get("cand_pool") is not None
     live, cache_writes = [], []
@@ -251,20 +291,21 @@ def _plan_cache(inputs, memories, device_ids, physical, workspace_offset, histor
                 ("combined_pages", 0x3002000, np.asarray(cp).size * 4),
             ]
         for owner in range(8):
-            child, core = divmod(physical[owner], CORES_PER_DEVICE)
+            child, core = owners[owner]
+            window = memories[child].get_base_addr(coreid=core)
             for name, offset, size in fields:
-                endpoint = Endpoint(
-                    memories[child].get_base_addr(coreid=core) + workspace_offset + offset,
-                    size,
-                    child,
-                    core,
-                    device_ids[child],
-                )
+                begin = workspace_offset + offset
+                if begin + size > window.nbytes:
+                    raise ValueError(
+                        f"Retrieval {name} on Core {core} requires bytes [{begin}, {begin + size}), "
+                        f"exceeding the {window.nbytes}-byte application SRAM window"
+                    )
+                endpoint = Endpoint(window + begin, size, child, core, device_ids[child])
                 if name in sources:
                     sources[name][owner] = endpoint
                 cache_writes.append((f"initialize_{name}[{owner}]", endpoint))
     _validate_pages(inputs, sp, cp, history_blocks)
-    return np.asarray(sp, "<u4"), sources, live, cache_writes
+    return np.require(sp, "<u4", requirements=["C", "W"]), sources, live, cache_writes
 
 
 def _candidate_headers(cand_pool, start, ratio):
@@ -290,6 +331,11 @@ def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, wor
     memories = require_die(worker, device_ids)
     physical = scope_placement(inputs.get("scope_owners"))
     placement = _scan_placement(inputs, physical)
+    owners = tuple(divmod(core, CORES_PER_DEVICE) for core in physical)
+    return _plan_scan(inputs, mode, device_ids, memories, workspace_offset, owners, placement)
+
+
+def _plan_scan(inputs, mode, device_ids, memories, workspace_offset, owners, placement):
     ratio, start = inputs["ratio"], inputs["start"]
     history_blocks = _scan_blocks(start, ratio)
     cand_pool = inputs.get("cand_pool")
@@ -299,10 +345,10 @@ def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, wor
     headers = _candidate_headers(cand_pool, start, ratio)
     padded, capacity, local_k, local_b = _geometry(history_blocks, ratio, rescan=rescan)
     sp, sources, live, cache_writes = _plan_cache(
-        inputs, memories, device_ids, physical, workspace_offset, history_blocks
+        inputs, memories, device_ids, owners, workspace_offset, history_blocks
     )
     scan_writes = []
-    arenas, selection_fa = {}, {}
+    arenas, local_inputs, selection_fa = {}, {}, {}
     linked = "scan_q" in inputs
     rows = inputs.get("query_rows", 1)
     fields = [] if linked else [("query", 2176), ("weight", 64)]
@@ -345,13 +391,11 @@ def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, wor
                     if name == "scan_q":
                         bind_scan_query(source, rows)
                     live.append((f"{name}[{token},{stripe}]", source))
+            local_inputs[token, stripe] = {}
             for name, extent in fields:
-                scan_writes.append(
-                    (
-                        f"{name}[{token},{stripe}]",
-                        Endpoint(base + cursor, extent, child, core, device_ids[child]),
-                    )
-                )
+                endpoint = Endpoint(base + cursor, extent, child, core, device_ids[child])
+                local_inputs[token, stripe][name] = endpoint
+                scan_writes.append((f"{name}[{token},{stripe}]", endpoint))
                 cursor = align(cursor + extent)
     host_binding.validate(memories, device_ids, live=live, writes=cache_writes + scan_writes)
     host_binding.validate(memories, device_ids, live=cache_writes, writes=scan_writes)
@@ -364,6 +408,7 @@ def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, wor
         live=live,
         writes=cache_writes + scan_writes,
         arenas=arenas,
+        local_inputs=local_inputs,
         selection_fa=selection_fa,
         split_table=sp,
         sources=sources,
@@ -471,15 +516,7 @@ def bind_scan(worker, scan, *, global_offset=0):  # noqa: PLR0912,PLR0915
         publications.append(plan)
         global_offset = plan.next_global_offset
     task_args = []
-    addresses = {
-        name: {}
-        for name in (
-            "selected_positions",
-            "candidate_blocks",
-            "scan_weights",
-            "scan_scores",
-        )
-    }
+    addresses = scan.output_views()
     for child in range(4):
         task = TaskArgs()
         cores = []
@@ -490,19 +527,7 @@ def bind_scan(worker, scan, *, global_offset=0):  # noqa: PLR0912,PLR0915
                 arena = arenas[token, stripe]
                 cores.append(arena.core)
                 owner = LI_GROUPS[token][stripe]
-                cursor = arena.nbytes
-
-                def alloc(data, dtype, shape=None):
-                    nonlocal cursor
-                    payload = data if isinstance(data, bytes) else np.ascontiguousarray(data).tobytes()
-                    address = arena.address + cursor
-                    cursor = align(cursor + len(payload))
-                    upload(worker, address, payload)
-                    shape = (len(payload),) if shape is None else shape
-                    return address.tensor(shapes=shape, dtype=dtype), Endpoint(
-                        address, len(payload), child, arena.core, device_ids[child]
-                    )
-
+                local = scan.local_inputs[token, stripe]
                 query_stride = 0
                 if context is None:
                     query_source = inputs["scan_q"][token, stripe]
@@ -512,65 +537,26 @@ def bind_scan(worker, scan, *, global_offset=0):  # noqa: PLR0912,PLR0915
                     query = query_source.address.tensor(shapes=(rows, 2176), dtype=DataType.UINT8)
                     weight = weight_source.address.tensor(shapes=(1, 32), dtype=DataType.BFLOAT16)
                 else:
-                    query, _ = alloc(context["query"][token], DataType.UINT8, (1, 2176))
-                    weight, weight_endpoint = alloc(
-                        encode_bf16(context["weight"][token]),
-                        DataType.BFLOAT16,
-                        (1, 32),
-                    )
-                    addresses["scan_weights"][owner] = weight_endpoint
-                if cand_pool is None:
-                    # The kernel indexes by absolute page ID. Populate only this stripe's interval.
-                    page_range = scan_page_slice(start, ratio, token, stripe)
-                    table = arena.address + cursor
-                    if page_range.start < page_range.stop:
-                        upload(worker, table + 4 * page_range.start, sp[page_range])
-                    split_pages = table.tensor(shapes=(len(sp),), dtype=DataType.UINT32)
-                else:
-                    # Noncontiguous candidate blocks can address any visible page.
-                    split_pages, _ = alloc(sp, DataType.UINT32, sp.shape)
-                # The full scan never reads the candidate slot. Reuse a local input view.
+                    upload(worker, local["query"].address, context["query"][token])
+                    upload(worker, local["weight"].address, encode_bf16(context["weight"][token]))
+                    query = local["query"].tensor(shapes=(1, 2176))
+                    weight = local["weight"].tensor(shapes=(1, 32), dtype=DataType.BFLOAT16)
+                # Full scans use the stripe's absolute interval. Candidate rescoring can read any page.
+                page_range = scan_page_slice(start, ratio, token, stripe) if cand_pool is None else slice(0, len(sp))
+                table = local["split_pages"]
+                if page_range.start < page_range.stop:
+                    upload(worker, table.address + 4 * page_range.start, sp[page_range])
+                split_pages = table.tensor(shapes=sp.shape, dtype=DataType.UINT32)
                 candidates = split_pages
                 if scan.headers:
-                    candidates, _ = alloc(scan.headers[owner], DataType.INT32, (1, CAND_POOL))
+                    upload(worker, local["cand_pool"].address, scan.headers[owner])
+                    candidates = local["cand_pool"].tensor(shapes=(1, CAND_POOL), dtype=DataType.INT32)
                 elif cand_pool is not None:
                     candidates = cand_pool[owner].tensor(shapes=(1, CAND_POOL), dtype=DataType.INT32)
-                metadata = np.zeros(64, "<u8")
-                metadata[:13] = (
-                    start,
-                    ratio,
-                    len(sp),
-                    padded,
-                    local_k,
-                    local_b,
-                    token,
-                    stripe,
-                    query_stride,
-                    capacity,
-                    device_ids[child],
-                    scan.mode is RetrievalMode.C1,
-                    cand_pool is not None,
-                )
-                metadata[16:31] = [arenas[token, s].address.base + summary_offset(padded, capacity) for s in range(15)]
-                upload(worker, arena.address, metadata)
-                upload(
-                    worker,
-                    arena.address + PREFIX,
-                    np.arange(16, dtype="<u4") * words * 4,
-                )
+                upload(worker, arena.address, scan.metadata(token, stripe, query_stride))
                 task.add_tensor(arena.tensor(), TensorArgType.INOUT)
                 for value in (query, weight, split_pages, candidates):
                     task.add_tensor(value, TensorArgType.INPUT)
-                addresses["scan_scores"][owner] = arena.slice(SCORES, max(16, padded) * 8 * 2)
-                if stripe == 0:
-                    addresses["selected_positions"][owner] = arena.slice(
-                        selected_offset(padded, capacity, local_k, local_b), SELECTION * 4
-                    )
-                    if local_b:
-                        addresses["candidate_blocks"][owner] = arena.slice(
-                            block_output_offset(padded, capacity, local_k, local_b),
-                            CAND_POOL * 4,
-                        )
         for value in (
             peer_bindings[0].endpoints[child],
             peer_bindings[1].endpoints[child],

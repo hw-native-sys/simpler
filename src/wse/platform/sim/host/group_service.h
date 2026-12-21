@@ -82,7 +82,7 @@ private:
     friend class GroupService;
     explicit GroupRun(GroupService &service);
     struct Binding {
-        uint32_t id{};
+        uint32_t id{}, resource{};
         std::vector<GroupEndpoint> members;
         std::vector<uint32_t> remaining;
         uint64_t first_task{UINT64_MAX};
@@ -94,7 +94,7 @@ private:
     void activate_locked(Binding &binding);
     uint32_t rank(uint64_t task, uint32_t id, uint32_t core, uint32_t pe);
     void sync(uint64_t task, uint32_t id, uint32_t core, uint32_t pe);
-    void depart(uint64_t task, uint32_t group_mask, uint32_t core, uint32_t pe);
+    void depart(uint64_t task, uint32_t core, uint32_t pe);
     void trace(
         uint64_t task, const char *phase, const Binding &binding, uint64_t epoch, uint32_t rank, uint64_t stamp,
         const char *error = nullptr

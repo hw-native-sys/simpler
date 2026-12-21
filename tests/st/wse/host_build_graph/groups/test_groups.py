@@ -19,7 +19,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
 from simpler_setup.tools.wse.group_trace import generate_group_trace
-from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.scene_helpers import build_callable, requested_chip_level
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph")]
 
@@ -94,6 +94,11 @@ def test_group_exchange(tmp_path, mode, st_platform):
     (tmp_path / "groups.perfetto.json").write_text(json.dumps(trace))
 
 
+def group_errors(output, capfd):
+    captured = capfd.readouterr()
+    return captured.out + captured.err + "".join(p.read_text() for p in output.rglob("wse_group_error.txt"))
+
+
 @pytest.mark.parametrize(
     "mode",
     [
@@ -104,26 +109,86 @@ def test_group_exchange(tmp_path, mode, st_platform):
         pytest.param(9, marks=pytest.mark.manual(["wsesim"])),
         pytest.param(10, marks=pytest.mark.manual(["wsesim"])),
     ],
-    ids=["duplicate", "cross-device", "ninth-id", "member-failure", "wrong-pe", "unknown-device"],
+    ids=["duplicate", "cross-device", "out-of-range-id", "member-failure", "wrong-pe", "unknown-device"],
 )
 def test_group_rejects_invalid(tmp_path, mode, capfd, st_platform):
     with pytest.raises((RuntimeError, ValueError)):
         run_case(tmp_path, st_platform, mode)
-    captured = capfd.readouterr()
     expected = {
         2: "duplicate",
         3: "WSE Group members cross a GM domain",
-        5: "ID in [0,8)",
+        5: "ID in [0,72)",
         6: "injected group member failure",
         9: "concurrently resident",
         10: "outside this Worker system",
     }
-    details = captured.out + captured.err + "".join(p.read_text() for p in tmp_path.rglob("wse_group_error.txt"))
-    assert expected[mode] in details
+    assert expected[mode] in group_errors(tmp_path, capfd)
 
 
 def test_group_reordered_devices_and_reuse(tmp_path, st_platform):
     run_case(tmp_path, st_platform, reverse=True, repeats=3)
+
+
+@pytest.mark.device_count(1)
+@pytest.mark.parametrize("mode", [0, 1, 2, 3], ids=["full", "local-overflow", "cross-overflow", "unordered-rebind"])
+def test_group_capacity(tmp_path, st_platform, st_device_ids, request, capfd, mode):
+    built = build_callable(
+        st_platform,
+        Path(__file__).parent / "kernels",
+        "orchestration/capacity.cpp",
+        [D.INOUT, D.SCALAR],
+        [("incore/capacity.cpp", [D.INOUT, D.SCALAR, D.SCALAR])],
+    )
+    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
+        handle = worker.register(built)
+        worker.init()
+        markers = worker.device_memory().get_base_addr(memory="global")
+        expected = array("I", [0xFFFFFFFF]) * 144
+        actual = array("I", [0]) * 144
+        worker.copy_to(markers, expected)
+        args = TaskArgs()
+        args.add_tensor(markers.tensor(shapes=(144,), dtype=DataType.UINT32), TensorArgType.INOUT)
+        args.add_scalar(mode)
+        config = CallConfig()
+        config.output_prefix = str(tmp_path)
+        config.enable_chip_swimlane = requested_chip_level(request)
+        if mode:
+            with pytest.raises(RuntimeError):
+                worker.submit(handle, args, config).wait(timeout=90)
+            error = {
+                1: "WSE local Group capacity exceeded",
+                2: "WSE cross Group capacity exceeded",
+                3: "WSE Group 0 redefined without ordering all prior users",
+            }
+            assert error[mode] in group_errors(tmp_path, capfd)
+            worker.copy_from(actual, markers)
+            assert actual == expected
+            return
+        worker.submit(handle, args, config).wait(timeout=90)
+        worker.copy_from(actual, markers)
+
+    calendar = json.loads((tmp_path / "calendar.json").read_text())
+    assert calendar["waits"] == [[], [], [], [], [], [0], [4]]
+    assert len(calendar["groups"]) == 74
+    tasks = [
+        ((0, 1), range(16)),
+        ((37, 38), range(16, 32)),
+        ((72, 73), range(32, 48)),
+        ((142, 143), range(48, 64)),
+        ((35, 36), range(64, 72)),
+        ((2, 3), [0]),
+        ((71, 74), [71]),
+    ]
+    for task, ((a, b), ids) in enumerate(tasks):
+        expected[a] = expected[b] = sum(i + 1 for i in ids)
+        region = a // 36 if a // 36 == b // 36 else None
+        scope = "local" if region is not None else "cross"
+        rows = [r for r in calendar["groups"] if r["task"] == task]
+        assert sorted(r["group_id"] for r in rows) == list(ids)
+        assert all((r["scope"], r["region"]) == (scope, region) for r in rows)
+        slots = {r["slot"] for r in rows}
+        assert len(slots) == len(ids) and slots <= set(range(16 if scope == "local" else 8))
+    assert actual == expected
 
 
 @pytest.mark.manual(["wsesim"])

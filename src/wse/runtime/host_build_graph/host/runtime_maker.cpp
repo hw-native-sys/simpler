@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <sys/resource.h>
@@ -30,6 +31,7 @@
 #include <cctype>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -427,6 +429,94 @@ struct GraphHostStateBinding {
     OrchestratorState &orchestrator;
 };
 
+// A slot is reusable only after every task using its current declaration
+// has completed. Calendar ticks alone do not order independent PEs.
+bool groups_ordered(
+    const std::vector<wse::CalendarTask> &tasks, const std::vector<uint32_t> &before, const std::vector<uint32_t> &after
+) {
+    if (before.back() >= after.front()) return false;
+    for (auto user : after) {
+        auto pending = tasks[user].waits;
+        std::vector<bool> visited(user);
+        while (!pending.empty()) {
+            auto ref = pending.back();
+            pending.pop_back();
+            if (ref < before.front() || visited[ref]) continue;
+            visited[ref] = true;
+            const auto &waits = tasks[ref].waits;
+            pending.insert(pending.end(), waits.begin(), waits.end());
+        }
+        for (auto prior : before)
+            if (!visited[prior]) return false;
+    }
+    return true;
+}
+
+bool allocate_group_slots(
+    const std::vector<wse::CalendarTask> &tasks, const std::vector<const WseKernelLaunch *> &launches,
+    const std::vector<WseGroupDefinition> &definitions, std::vector<WseGroupPlan> &plans
+) {
+    std::vector<std::vector<uint32_t>> users(plans.size());
+    std::vector<uint32_t> order;
+    for (uint32_t task = 0; task < tasks.size(); ++task) {
+        if (!launches[task]) continue;
+        for (auto index : launches[task]->groups) {
+            if (users[index].empty()) order.push_back(index);
+            users[index].push_back(task);
+        }
+    }
+
+    // Each physical slot is a chain of non-overlapping declarations. Matching
+    // successors to predecessors lets a later task reclaim its only legal
+    // predecessor even if a less constrained task picked it first.
+    struct Pool {
+        std::vector<uint32_t> declarations;
+        uint32_t used{};
+    };
+    std::map<uint32_t, Pool> pools;
+    std::array<uint32_t, WSE_GROUP_COUNT> last;
+    last.fill(UINT32_MAX);
+    std::vector<uint32_t> next(plans.size(), UINT32_MAX), seen(plans.size(), UINT32_MAX);
+    for (auto index : order) {
+        auto &prior = last[plans[index].id];
+        if (prior != UINT32_MAX && !groups_ordered(tasks, users[prior], users[index])) {
+            std::fprintf(stderr, "WSE Group %u redefined without ordering all prior users\n", plans[index].id);
+            return false;
+        }
+        prior = index;
+        const auto &members = definitions[index].members;
+        const auto range = wse::group_pool(members.data(), members.size());
+        auto &pool = pools[range.begin];
+        auto match = [&](auto &&self, uint32_t current) -> bool {
+            for (auto it = pool.declarations.rbegin(); it != pool.declarations.rend(); ++it) {
+                const auto previous = *it;
+                if (seen[previous] == index || !groups_ordered(tasks, users[previous], users[current])) continue;
+                seen[previous] = index;
+                if (next[previous] == UINT32_MAX || self(self, next[previous])) {
+                    next[previous] = current;
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (!match(match, index)) {
+            if (pool.used == range.count) {
+                std::fprintf(
+                    stderr, "WSE %s Group capacity exceeded: task=%u group=%u core=%u capacity=%u\n",
+                    range.begin == wse::LOCAL_GROUP_COUNT ? "cross" : "local", users[index].front(), plans[index].id,
+                    members.front().core_id, range.count
+                );
+                return false;
+            }
+            plans[index].resource = range.begin + pool.used++;
+        }
+        pool.declarations.push_back(index);
+    }
+    for (auto index : order)
+        if (next[index] != UINT32_MAX) plans[next[index]].resource = plans[index].resource;
+    return true;
+}
+
 bool create_scheduler_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     uint64_t task_window_size, const sm_layout::SegmentOffsets &device_segments, NativeGraphHostPlan &native_plan,
@@ -474,7 +564,7 @@ bool create_scheduler_state(
     for (const auto &[id, members] : launch_records.groups) {
         group_plans.push_back(
             {id, static_cast<uint32_t>(members.size()),
-             reserve(members.size() * sizeof(wse::GroupEndpoint), alignof(wse::GroupEndpoint))}
+             reserve(members.size() * sizeof(wse::GroupEndpoint), alignof(wse::GroupEndpoint)), UINT32_MAX}
         );
         group_members.push_back(&members);
     }
@@ -620,6 +710,8 @@ bool create_scheduler_state(
         plan.waits_offset = task.waits.empty() ? 0 : reserve(task.waits.size() * sizeof(uint32_t), alignof(uint32_t));
         expected += !plan.host_done;
     }
+    if (!group_plans.empty() && !allocate_group_slots(tasks, launches, launch_records.groups, group_plans))
+        return false;
     wse::CoreCalendar calendar;
     wse::PeCalendar pe_calendar;
     if (!wse::build_core_calendar(tasks, core_count, calendar) ||

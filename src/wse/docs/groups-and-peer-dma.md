@@ -5,26 +5,38 @@ executing Device. A Block group covers the selected PEs of one Block. DMA can
 use home GM and other Cores' application SRAM. Group synchronization does not
 move payload data or bind peer SRAM addresses.
 
-## Eight IDs per Device and membership
+## Logical IDs and physical synchronization resources
 
-Each Device owns eight independent Group IDs (0–7). Orchestration defines an
-ordered list of `(core_id, pe_id)` pairs. The runtime binds those pairs to the
-Device running the orchestration. A kernel reads the same pair with
-`group.member(rank)`. Declaration order determines `Group::rank()`, and
-`size()` counts participating PEs. Each member must execute the same sequence
-of barriers. The same ID on another Device names an independent Group.
+Orchestration binds a logical Group ID (0–71) to an ordered list of
+`(core_id, pe_id)` pairs on the executing Device. Declaration order determines
+`rank()`, `member(rank)` and `size()`. Each member executes the same sequence
+of barriers. A `BlockGroup` uses only the selected PEs on its Core and consumes
+no explicit Group slot.
 
-A `BlockGroup` covers the current Block's selected PEs on one Core and uses no
-Device Group ID. Its rank follows the explicit PE list order. Four independent
-cross-Core PE lanes consume four Device Group IDs; two such lane families consume all
-eight. A barrier containing every selected PE across several Cores can use one ID.
-Those semantics are different: independent lanes are never silently merged into
-one wider barrier, and there are no hidden extra per-PE system group IDs.
+The Host chooses a physical slot from the actual membership. A region contains
+36 consecutive Cores. It changes synchronization capacity only. All 144 Cores
+remain in one Device with one GM and one set of PE calendars.
 
-IDs are leased to a collective invocation through physical completion and cleanup.
-Only then may an ID be reused with different members. Epochs and repeated handle
-initialization do not allocate or free IDs. Invalid IDs and live conflicting
-leases fail rather than falling back to another group.
+| Members | Slots available |
+| ------- | --------------- |
+| All members in the same region (Core ID divided by 36) | 16 in each of 0–35, 36–71, 72–107 and 108–143 |
+| Members span two or more regions | 8 shared across the Device |
+
+Four independent PE lanes across 15 Cores consume four slots. Retrieval
+places two such sets in each region, leaving eight local slots free per
+region and all eight cross-region slots free. A wider barrier would also
+synchronize the lanes with one another.
+
+Each declaration retains its slot across tasks and repeated barrier rounds.
+A new declaration may reuse the slot when every new user depends on all
+prior users. Rebinding an ID requires the same ordering. The Host rejects
+insufficient capacity before launching any PE. It never inserts serialization
+or borrows slots from another pool.
+
+The `groups` array in `calendar.json` records `task`, `group_id`, `scope`,
+`region` and `slot`. The scope is `local` with a region number or `cross` with
+a null region. The Group barrier slices in the swimlane carry the same
+physical placement and the lease generation.
 
 ## Orchestration declares and binds groups
 

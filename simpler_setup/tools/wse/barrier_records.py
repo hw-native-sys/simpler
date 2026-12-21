@@ -57,6 +57,30 @@ def _read_source(path, issue):
     return source
 
 
+def _valid_resource(row, limits):
+    if limits is None:
+        return "scope" not in row
+    if not isinstance(limits, dict) or not {"scope", "region", "slot"} <= row.keys():
+        return False
+    for name in ("cores_per_region", "local_slots_per_region", "local_slots", "cross_slots"):
+        if type(limits.get(name)) is not int or limits[name] <= 0:
+            return False
+    slot = row["slot"]
+    if type(slot) is not int or slot < 0:
+        return False
+    if row["scope"] == "cross":
+        return row["region"] is None and slot < limits["cross_slots"]
+    count = limits["local_slots_per_region"]
+    return (
+        row["scope"] == "local"
+        and type(row["region"]) is int
+        and type(row["core_id"]) is int
+        and row["region"] == row["core_id"] // limits["cores_per_region"]
+        and slot < count
+        and 0 <= row["region"] * count + slot < limits["local_slots"]
+    )
+
+
 def _dispatch_rows(source, header, path, issue):
     events = [row for row in source[1:] if row.get("record") == "event"]
     if source[-1].get("record") != "footer" or source[-1].get("events") != len(events):
@@ -88,6 +112,8 @@ def _dispatch_rows(source, header, path, issue):
             <= row.keys()
         ):
             issue("incomplete", path, "invalid barrier event")
+        elif row["kind"] == "group" and not _valid_resource(row, header.get("group_resources")):
+            issue("mismatched", path, "Group resource differs from the recorded topology")
         else:
             yield row
 
@@ -208,6 +234,15 @@ def _group_membership_errors(events, arrivals, membership, key):
     return errors
 
 
+def _binding(row):
+    if row["kind"] == "block":
+        return row["block_idx"]
+    if row["kind"] == "group" and "scope" in row:
+        # Generations are local to a physical slot. A logical ID can be rebound to another slot.
+        return row["group_id"], row["scope"], row["region"], row["slot"]
+    return row["group_id"]
+
+
 def associate(rows, issues, *, observed=None, chip=False, include_domain=True):
     bounds, rounds = defaultdict(dict), defaultdict(list)
     for row in rows:
@@ -217,7 +252,7 @@ def associate(rows, issues, *, observed=None, chip=False, include_domain=True):
                 issues.append({"status": "mismatched", "message": "duplicate kernel boundary"})
             pair[row["phase"]] = row
         elif row["phase"] in {"arrive", "release", "ready"}:
-            binding = row["block_idx"] if row["kind"] == "block" else row["group_id"]
+            binding = _binding(row)
             if row["kind"] == "group" and row["group_device_count"] > 1:
                 if not include_domain:
                     continue

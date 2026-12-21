@@ -25,7 +25,7 @@ struct WseBlockPlan {
     uint32_t core_id, thread_num;
     uint32_t thread_pes[WSE_PE_PER_CORE];
     uint32_t tensor_count, scalar_count;
-    uint32_t group_mask;
+    uint32_t group_count;
     uint64_t tensors_offset, scalars_offset;
 };
 
@@ -57,6 +57,7 @@ struct CalendarRow {
 struct WseGroupPlan {
     uint32_t id, member_count;
     uint64_t members_offset;
+    uint32_t resource;
 };
 static_assert(std::is_trivially_copyable_v<WseGroupPlan> && std::is_standard_layout_v<WseGroupPlan>);
 

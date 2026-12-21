@@ -51,19 +51,31 @@ def cache_slots(table, slots, start, rows):
     return mapped
 
 
+def _cache_memories(worker, device_ids):
+    if len(device_ids) == 1:
+        return (worker.device_memory(),)
+    return require_die(worker, device_ids)
+
+
+def _cache_placement(memories, device_ids, owners, placement):
+    if placement is None:
+        placement = {owner: (owner % len(memories), owner // len(memories)) for owner in owners}
+    if set(placement) != set(owners) or len(set(placement.values())) != len(owners):
+        raise ValueError("cache owner placement must name each logical owner's actual child and Core")
+    for child, core in placement.values():
+        if not 0 <= child < len(memories):
+            raise ValueError("cache owner placement must name an available child")
+        memories[child].get_base_addr(coreid=core, deviceid=device_ids[child])
+    return placement
+
+
 def _resident(worker, memories, device_ids, owners, offset, axes, data, *, owner_placement=None):
     """Bind an ordinary native SRAM Tensor at each explicitly selected owner."""
 
     values = np.ascontiguousarray(data)
     dtype = "u32" if values.dtype == np.dtype("<u4") else "u8"
     native = DataType.UINT32 if dtype == "u32" else DataType.UINT8
-    placement = {owner: (owner % 4, owner // 4) for owner in owners} if owner_placement is None else owner_placement
-    if (
-        set(placement) != set(owners)
-        or len(set(placement.values())) != len(owners)
-        or any(not 0 <= child < 4 or not 0 <= core < 30 for child, core in placement.values())
-    ):
-        raise ValueError("cache owner placement must name each logical owner's actual child and Core")
+    placement = _cache_placement(memories, device_ids, owners, owner_placement)
     addresses = {
         owner: memories[placement[owner][0]].get_base_addr(coreid=placement[owner][1]) + offset for owner in owners
     }
@@ -93,15 +105,9 @@ def bind_main_cache(worker, pool, table, *, owners, offset, page_offset, device_
     if pool.dtype != np.dtype("u1") or pool.ndim != 2 or pool.shape[1] != 320:
         raise ValueError("main pool must contain 320-byte records")
     table = _page_table(table, pool.shape[0])
-    memories = require_die(worker, device_ids)
+    memories = _cache_memories(worker, device_ids)
 
-    placement = {owner: (owner % 4, owner // 4) for owner in owners} if owner_placement is None else owner_placement
-    if (
-        set(placement) != set(owners)
-        or len(set(placement.values())) != len(owners)
-        or any(not 0 <= child < 4 or not 0 <= core < 30 for child, core in placement.values())
-    ):
-        raise ValueError("cache owner placement must name each logical owner's actual child and Core")
+    placement = _cache_placement(memories, device_ids, owners, owner_placement)
     addresses = {owner: memories[placement[owner][0]].get_base_addr(memory="global") + offset for owner in owners}
     if not addresses:
         raise ValueError("main cache requires at least one consumer owner")
@@ -111,7 +117,7 @@ def bind_main_cache(worker, pool, table, *, owners, offset, page_offset, device_
     if any(offset < 0 or offset > window.nbytes or pool.nbytes > window.nbytes - offset for window in home_windows):
         raise ValueError("main cache payload exceeds a selected home GM window")
     home_tensors = tuple((window + offset).tensor(shapes=pool.shape, dtype=DataType.UINT8) for window in home_windows)
-    # Four selected Devices share one payload with one canonical view per child.
+    # One payload with one canonical view per participating child.
     upload(worker, next(iter(addresses.values())), np.ascontiguousarray(pool).tobytes())
     binding = dict(
         worker=worker,
@@ -171,7 +177,7 @@ def bind_index_cache(
         packed = initial["combined_k"]
         packed[:, :512].reshape(-1, 8, 64)[combined // 8, combined % 8] = keys
         packed[:, 512:].reshape(-1, 8, 4)[combined // 8, combined % 8] = scales
-    memories = require_die(worker, device_ids)
+    memories = _cache_memories(worker, device_ids)
     result = dict(split_table=split_table, combined_table=combined_table)
     for name, (axes, _) in INDEX_LAYOUTS.items():
         data = np.asarray(initial[name])

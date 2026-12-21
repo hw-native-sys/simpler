@@ -36,7 +36,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     }
     for (unsigned id = 0; id < count; ++id)
         rt_define_wse_group(id, {{2, 0}, {4, 0}, {6, 0}, {8, 0}});
-    if (mode == 5) rt_define_wse_group(8, {{2, 0}});
+    if (mode == 5) rt_define_wse_group(WSE_GROUP_COUNT, {{2, 0}});
     auto left = submit(0, {{2, {0}}, {4, {0}}}, nullptr, 0);
     if (mode == 7) {
         // This would deadlock if the first task were released before admission.

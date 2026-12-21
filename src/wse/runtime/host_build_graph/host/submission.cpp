@@ -85,7 +85,7 @@ void define_group(OrchContext *ctx, uint32_t id, std::vector<wse::GroupEndpoint>
         if (active_graph_recording(ctx->orchestrator))
             throw std::invalid_argument("WSE groups cannot be defined during Graph recording");
         if (id >= WSE_GROUP_COUNT || members.empty())
-            throw std::invalid_argument("WSE group requires nonempty members and ID in [0,8)");
+            throw std::invalid_argument("WSE group requires nonempty members and ID in [0,72)");
         std::set<std::tuple<uint32_t, uint32_t, uint32_t>> unique;
         for (const auto &m : members) {
             if (m.core_id >= uint32_t(ctx->orchestrator->total_cluster_count) || m.pe_id >= WSE_PE_PER_CORE ||
@@ -125,21 +125,20 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
             throw std::invalid_argument("WSE sync_start is supported only for directly submitted SPMD tasks");
         std::vector<int32_t> first_block_on_core;
         if (sync_start) first_block_on_core.assign(orch.total_cluster_count, -1);
-        uint32_t group_mask = 0;
         if (recording && !launch.group_ids.empty())
             throw std::invalid_argument("WSE group launches cannot be recorded in a Graph");
         WseKernelLaunch captured;
         if (!launch.group_ids.empty()) {
             std::lock_guard lock(state.launches_mutex);
+            std::set<uint32_t> ids;
             for (auto id : launch.group_ids) {
                 auto found = state.launches.current_groups.find(id);
-                if (id >= WSE_GROUP_COUNT || found == state.launches.current_groups.end() || (group_mask & (1u << id)))
+                if (id >= WSE_GROUP_COUNT || found == state.launches.current_groups.end() || !ids.insert(id).second)
                     throw std::invalid_argument("WSE launch group is undefined, duplicated or out of range");
-                group_mask |= 1u << id;
                 captured.groups.push_back(found->second);
             }
         }
-        if (group_mask && args.predicate().op != PredicateOp::NONE)
+        if (!captured.groups.empty() && args.predicate().op != PredicateOp::NONE)
             throw std::invalid_argument("WSE group launches cannot be predicated");
         captured.blocks.resize(count);
         size_t tensor_count = 0;
@@ -153,7 +152,7 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
             if (input->tensor_count() != first->tensor_count() || input->scalar_count() != first->scalar_count())
                 throw std::invalid_argument("WSE Blocks must use the same Kernel argument signature");
             auto &block = captured.blocks[b];
-            block.plan.group_mask = group_mask;
+            block.plan.group_count = captured.groups.size();
             const auto &where = launch.placement[b];
             if (where.core_id >= static_cast<uint32_t>(orch.total_cluster_count) ||
                 where.thread_pes.size() > WSE_PE_PER_CORE)

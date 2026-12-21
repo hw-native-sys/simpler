@@ -12,8 +12,6 @@
 #include "intrinsic.h"
 #include "wse/group_types.h"
 #include <stdexcept>
-// IDs [0, WSE_GROUP_COUNT) share one namespace within one physical Device.
-#define WSE_GROUP_COUNT 8
 namespace wse {
 class Group {
 public:
@@ -51,10 +49,9 @@ private:
 };
 inline Group init_group(const int64_t *args, uint32_t group_id) {
     if (!args || group_id >= WSE_GROUP_COUNT || get_core_id() < 0)
-        throw std::invalid_argument("WSE group ID must be in [0,8) on an active PE");
+        throw std::invalid_argument("WSE group ID must be in [0,72) on an active PE");
     const auto *local = reinterpret_cast<const LocalContext *>(args[SPMD_LOCAL_CONTEXT_INDEX]);
-    if (!local || !(local->group_mask & (1u << group_id)))
-        throw std::invalid_argument("WSE group is not bound to this kernel invocation");
+    if (!local || !local->group_count) throw std::invalid_argument("WSE group is not bound to this kernel invocation");
     Group group(args, group_id);
     (void)group.rank();
     return group;

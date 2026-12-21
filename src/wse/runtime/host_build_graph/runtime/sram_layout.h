@@ -30,7 +30,7 @@ struct TaskRecord {
 struct Work {
     TaskRecord *task;
     uint32_t block, thread_num;
-    uint32_t group_mask, pe_rank[PE_PER_CORE];
+    uint32_t group_count, pe_rank[PE_PER_CORE];
     SyncCondition block_join;
     bool started, execute;
     uint32_t tensor_count, scalar_count;

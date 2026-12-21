@@ -29,29 +29,53 @@ class Program:
         return dict(scan=worker.register(self.scan), exchange=self.exchange.register(worker, deployment.counts))
 
 
-def build_program(work_dir, *, pto_isa_root=None):
+def _compile_scan(work_dir, pto_isa_root, incore, orch, signature, block_signature):
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     here = Path(__file__).parent
     compiler = KernelCompiler("wsesim")
     core = CoreCallable.build(
-        signature=[D.INOUT] + [D.IN] * 8 + [D.SCALAR],
+        signature=block_signature,
         binary=compiler.compile_incore(
-            str(here / "kernels/incore/kernel.cpp"),
+            str(here / "kernels/incore" / incore),
             core_type="",
             build_dir=str(work_dir),
             pto_isa_root=str(pto_isa_root) if pto_isa_root else None,
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
-    scan = ChipCallable.build(
-        signature=([D.INOUT] + [D.IN] * 4) * 30 + [D.IN] * 4 + [D.SCALAR] * 3,
+    return ChipCallable.build(
+        signature=signature,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=compiler.compile_orchestration(
-            "host_build_graph", str(here / "kernels/orchestration/orchestration.cpp"), build_dir=str(work_dir)
+            "host_build_graph", str(here / "kernels/orchestration" / orch), build_dir=str(work_dir)
         ),
         children=[(138, core)],
+    )
+
+
+def build_device_program(work_dir, *, pto_isa_root=None):
+    """One Chip call covers all eight tokens on the executing Device."""
+    return _compile_scan(
+        work_dir,
+        pto_isa_root,
+        "single_device.cpp",
+        "single_device.cpp",
+        [D.INOUT] * 120 + [D.IN] * 16 + [D.SCALAR] * 15,
+        [D.INOUT, D.IN, D.IN, D.SCALAR],
+    )
+
+
+def build_program(work_dir, *, pto_isa_root=None):
+    work_dir = Path(work_dir)
+    scan = _compile_scan(
+        work_dir,
+        pto_isa_root,
+        "kernel.cpp",
+        "orchestration.cpp",
+        ([D.INOUT] + [D.IN] * 4) * 30 + [D.IN] * 4 + [D.SCALAR] * 3,
+        [D.INOUT] + [D.IN] * 8 + [D.SCALAR],
     )
     return Program(
         scan,

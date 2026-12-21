@@ -1,5 +1,64 @@
 # DSv4.1 Block placement on WSE
 
+## Single-Device Retrieval
+
+Use `operators/retrieval/program.py::build_device_program` with a level-2
+Worker and the standard 144-Core wsesim runtime. The standalone C1 and C2
+full-history scans use 120 distinct Cores. Pass `core_ids[owner]` to
+`deploy_device` in logical owner order. The default maps each 30-owner
+set to the first 30 Cores in one 36-Core synchronization region, using
+Core IDs 0–29, 36–65, 72–101 and 108–137.
+`LI_GROUPS[token][stripe]` selects the logical owner. Physical Core numbers
+do not determine the order of scores, reductions or result rows.
+
+One Chip call submits a single task with 120 Blocks. All 480 PEs join
+the same synchronized start. Each token keeps four independent Groups,
+one per PE lane with 15 ordered members. Logical Group ID
+`4 * token + pe` selects the lane. Each region hosts two tokens and
+uses 8 of its 16 local slots. The 8 cross-region slots remain free.
+The 24 unselected Cores have empty PE calendars.
+
+| Chip argument | Slots | Content |
+| ------------- | ----: | ------- |
+| INOUT | 120 | One bounded SRAM view per stripe, including the scan workspace, query, weights and split page table |
+| IN | 16 | One split-key and one scale Tensor per token, read directly from their mapped SRAM owners |
+| Scalar | 15 | Eight Core IDs per 64-bit word, low byte first, in token and stripe order |
+
+The signature uses 151 of 256 slots. The compressed pool has one GM backing.
+The Host validates placement and SRAM bounds before upload. C1 also publishes
+the selected positions to ten attention readers per token. Candidate
+rescoring and the resident layer chain still use the multi-Device path below.
+
+The default test runs C1 with a history of 513 and permutes the selected
+Cores within each region, including Core 143.
+Include the manual tests to cover the C1 128K context and C2 cross-page
+selection. Each case checks the scores and ordered IDs against the NumPy
+reference, plus the physical placement, cache bindings and idle PE calendars.
+
+```bash
+python -m pytest tests/st/wse/host_build_graph/dsv41/test_retrieval.py \
+  --platform wsesim --runtime host_build_graph --device 0 --manual include
+```
+
+To join the PE swimlane and native synchronization barriers from one run,
+enable native recording and give the run a fresh capture ID. The combined
+trace covers task startup, Block and Group barriers. It does not instrument
+kernel memory instructions or synchronization words.
+
+```bash
+SIMPLER_WSE_CAPTURE_SYNC=1 SIMPLER_WSE_CAPTURE_MEMORY=0 \
+SIMPLER_WSE_MEMORY_CAPTURE_ID=$(python -c 'import uuid; print(uuid.uuid4().hex)') \
+python -m pytest tests/st/wse/host_build_graph/dsv41/test_retrieval.py \
+  --platform wsesim --runtime host_build_graph --device 0 --enable-chip-swimlane 2
+```
+
+Check `calendar.json` for the Core and PE assignments and the `groups` list
+for each Group's region and slot. Inspect `merged_swimlane.json` for the
+480 kernel intervals and synchronization events. Full instruction tracing
+with DynamoRIO can exceed the simulator's 15-second barrier deadline at this scale.
+
+## Multi-Device placement
+
 The test model has four Worker children with 30 physical Cores each. A placement
 is a tuple of four rows in Worker child order. Row entry `b` is the physical
 Core for local logical Block `b`. The child selects the Device through

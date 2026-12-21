@@ -76,13 +76,14 @@ def _events(rows, kernels, rounds, lanes, origin, *, include_kernels, bound_only
                         "tid": tid,
                         "ts": (row["monotonic_ns"] - origin) / 1000,
                         **({"bp": "e"} if ph == "f" else {}),
-                        "args": {k: row[k] for k in IDENTITY},
+                        "args": {k: row[k] for k in (*IDENTITY, "group_id", "scope", "region", "slot") if k in row},
                     }
                 )
     return result
 
 
 def _metadata(headers, kernels, rounds, issues):
+    resources = next(iter(headers.values()), {}).get("group_resources")
     return {
         "status": "mismatched"
         if any(i["status"] == "mismatched" for i in issues)
@@ -96,7 +97,7 @@ def _metadata(headers, kernels, rounds, issues):
         "block_rounds": sum(r["key"][1] == "block" for r in rounds),
         "startup_rounds": sum(r["key"][1] == "startup" for r in rounds),
         "member_waits": sum(len(r["arrivals"]) for r in rounds if r["key"][1] == "group"),
-        "group_ids_per_device": 8,
+        **({"group_resources": resources} if resources is not None else {}),
         "kernel_bindings": [
             {"dispatch": key[0], "task_id": key[1], "block_idx": key[2], "endpoint": key[3]} for key in kernels
         ],

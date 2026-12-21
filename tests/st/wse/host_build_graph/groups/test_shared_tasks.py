@@ -54,7 +54,7 @@ def expected_result(mode):
         "eight-ids",
         "reuse-definition",
         "invalid-later-member",
-        "ninth-id",
+        "out-of-range-id",
         "same-core-serial",
         "waits-for-member",
     ],

@@ -25,7 +25,7 @@ from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArg
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from .host_binding import CORE_CAPACITY, core_words, pack_cores
+from .host_binding import core_words, pack_cores
 from .peer_binding import _shared_home, prepare_publications, sram_visible
 
 MAX_BATCH = 80
@@ -40,10 +40,11 @@ class Endpoint:
     device_id: int
 
     def __post_init__(self):
+        # The fixed window supplies the Core bound. Packed transfer commands validate their own encoding.
         if (
             not 0 <= self.child < 4
             or type(self.core) is not int
-            or not 0 <= self.core < CORE_CAPACITY
+            or self.core < 0
             or self.nbytes <= 0
             or self.nbytes > self.address.nbytes
         ):

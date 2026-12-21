@@ -2,7 +2,9 @@
 
 The standard runtime provides one 144-Core Device per L2 with four PEs
 per Core and one GM domain per Device. Select a subset such as 120 Cores
-through Block placement on that runtime.
+through Block placement on that runtime. The
+[DSv4.1 Retrieval test](../host_build_graph/dsv41/README.md#single-device-retrieval)
+uses this standard configuration.
 
 The existing `l25_c1_reuse_30core.json` model supports tests that require
 four L2 Devices in one GM domain, including the original DSv4.1 deployment.

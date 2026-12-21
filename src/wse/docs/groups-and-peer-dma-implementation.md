@@ -6,7 +6,7 @@ can still publish to home GM and pull from that GM into Local SRAM.
 
 ## Feature summary
 
-Each Device owns eight independent Group IDs 0–7. The application declares
+Each Device has four regions of 16 local slots and eight cross-region slots. The application declares
 `GroupMember{core_id, pe_id}`. The orchestration wrapper adds the executing
 Device ID to form each `GroupEndpoint` in the launch image. Admission and DFX
 retain physical ownership. The kernel's `member(rank)` returns the original pair.
@@ -37,13 +37,13 @@ or hardware cycle accuracy.
 
 | Area | Files relative to this checkout | Behavior |
 | ---- | ------------------------------- | -------- |
-| Public API | `src/wse/platform/include/wse/{group.h,group_types.h}` | Eight IDs per physical Device, explicit initialization, rank/member queries, reusable Group and local BlockGroup barriers. |
+| Public API | `src/wse/platform/include/wse/{group.h,group_types.h}` | Logical IDs 0–71, explicit initialization, rank/member queries, reusable Group and local BlockGroup barriers. |
 | Orchestration | `src/wse/runtime/host_build_graph/common/{orchestration_api.h,launch_spec.h}`; `host/{submission.h,submission.cpp}` | Declare ordered physical members, bind group IDs to placed launches, reject invalid definitions and Graph recording. |
-| Graph image | `src/wse/runtime/host_build_graph/{runtime/launch.h,host/runtime_maker.cpp}` | Capture group plans/member tables with image-relative offsets, per-task declaration indices and per-Block masks. |
+| Graph image | `src/wse/runtime/host_build_graph/{runtime/launch.h,host/runtime_maker.cpp}` | Capture group plans/member tables with image-relative offsets, per-task declaration indices and per-Block binding counts. |
 | Device identity | `src/wse/platform/sim/host/host_runner.cpp`; WSE runtime maker | Supply the real physical device ID to orchestration without assuming child index equality. |
-| System service | `src/wse/platform/sim/host/group_service.{h,cpp}`; `sram_storage.h` | Retain the startup device mapping; initialize collective control storage on admission; lease eight Device-local IDs with immutable membership per generation. |
+| System service | `src/wse/platform/sim/host/group_service.{h,cpp}`; `sram_storage.h` | Retain the startup device mapping; initialize collective control storage on admission; lease physical slots with immutable membership per generation. |
 | Admission/lifecycle | `src/wse/platform/sim/host/{device_runner.h,device_runner.cpp,host_runner.h,runtime_api.cpp}` | Reuse existing parent task-group provenance; publish ready after local image admission; wait for all peers before launch; abort and drain before reuse. |
-| PE execution | `src/wse/runtime/host_build_graph/{common/global_context.h,common/intrinsic.h,runtime/sram_layout.h,pe/pe_executor.cpp}` | Bind the executing task's group mask and selected-PE BlockGroup; retain barriers within the same entry; fan out failures to waiters. |
+| PE execution | `src/wse/runtime/host_build_graph/{common/global_context.h,common/intrinsic.h,runtime/sram_layout.h,pe/pe_executor.cpp}` | Bind the executing task's Group bindings and selected-PE BlockGroup; retain barriers within the same entry; fan out failures to waiters. |
 | Observation | `src/wse/platform/sim/host/barrier_trace.h`; `simpler_setup/tools/wse/{barrier_records.py,group_trace.py,capture_export.py}` | Dispatch-owned runtime/Block/Group records, sync-only integration and Device/Core/PE Perfetto evidence. |
 | Build/tests | WSE Host CMake; `tests/st/wse/host_build_graph/groups/` | Build the service and exercise native compiled orchestration and in-core kernels. |
 
@@ -53,7 +53,17 @@ Host runtime and PE runtime must be rebuilt together after their context ABI cha
 
 ## Resource and failure behavior
 
-Each domain control image has eight resources per active Device and member
+During Host calendar construction, each distinct declaration enters the pool
+selected by its members. A slot covers a chain of declarations ordered by
+task completion. The planner matches each declaration to at most one later
+declaration whose users all wait for every earlier user. Reassigning matches
+avoids rejecting a valid placement when several users can reuse the same
+slot. The service checks the physical slot against the members and tracks
+each lease by slot. Kernels still look up their logical ID under the current
+task. Barrier generations belong to slots, so trace correlation includes the
+physical slot as well as the logical ID.
+
+Each domain control image has 72 resources per active Device and member
 storage sized from the actual domain Core/PE topology. This is simulator control
 metadata, not application GM payload. A root lease owns the parent Worker
 incarnation, run and grouped task, plus a monotonically increasing generation.
@@ -94,7 +104,7 @@ A PE that returns before a required round wakes its peers with an error.
 Explicit in-kernel barriers have a 15-second diagnostic for divergent calls.
 Host admission and runtime startup wait for a healthy participant or cancellation. ID release requires physical execution and context cleanup. Per-parent
 failure storage survives until all submitted participants finish preparation;
-unrelated invocations can reuse the eight leases without erasing that failure.
+unrelated invocations can reuse the leases without erasing that failure.
 Cleanup matches the lease generation and backing-file identity. Diagnostic output
 failures do not reject collectives, and abort wakes peers before writing traces.
 
@@ -129,7 +139,7 @@ python -m pytest tests/st/wse/host_build_graph/groups --platform wsesim --manual
   --require-pto-isa -q
 ```
 
-Tests cover same-domain cross-Device four-PE barriers, independent IDs, all eight IDs on one Device, one group containing all selected
+Tests cover same-domain cross-Device four-PE barriers, independent IDs, all 72 slots on one Device, one group containing all selected
 PEs, repeated in-kernel epochs, independent PE lanes combined with local Block
 barriers, reversed device ordering and ID reuse across submissions. Negative
 checks name duplicate/conflicting membership, an out-of-range ninth ID, missing

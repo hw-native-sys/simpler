@@ -206,6 +206,11 @@ def export_capture(directory, *, memory, sync, chip_level):
         return export_chip_devices(directory, chip_level)
     trace = build_trace(directory, capture, chip_level)
     trace["metadata"]["dfx"] = {"chip_swimlane_level": chip_level, "memory": memory, "sync": sync}
+    # A native PE recording can reference dispatch-owned barriers without an instruction capture.
+    metadata = trace["metadata"]
+    if capture is None and metadata.get("barrier_files") and metadata.get("memory_capture_id"):
+        append_barrier_events(trace, directory, {"capture_id": metadata["memory_capture_id"]})
+        metadata["dfx"]["native_barriers"] = True
     output = memory_capture._write_json(directory / "merged_swimlane.json", trace)
     if memory:
         if "activity" in capture:

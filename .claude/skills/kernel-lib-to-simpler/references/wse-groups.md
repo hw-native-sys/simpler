@@ -10,7 +10,7 @@ Declare only Groups containing members on the executing Device; do not copy unre
 
 On the default 144-Core Device, use the physical Core IDs directly. For a multi-Device deployment, split independent data shards before forming local member lists. Preserve dependencies across shards with an explicit inter-Device protocol. Host bindings, local SRAM and output ownership must use the same map.
 
-There are **eight system Group IDs (0–7) per Device**. The same ID on another Device identifies an independent Group. Four independent PE lanes within one Device normally use four IDs. The user explicitly authorizes merging them into one all-selected-PE group when that Device's eight-ID budget would otherwise be exceeded, provided the conditions below are met. Local `BlockGroup` consumes no system ID and covers only the Block's selected PEs, preserving their explicit order.
+There are **72 logical Group IDs (0–71) per Device**. A Group wholly within one 36-Core region uses one of its 16 local slots. A Group spanning regions uses one of eight Device-wide cross-region slots. Check all concurrent memberships against the relevant pool. The same ID on another Device identifies an independent Group. Four independent PE lanes within one Device normally use four IDs. The user explicitly authorizes merging them into one all-selected-PE group when the relevant pool would otherwise be exceeded, provided the conditions below are met. Local `BlockGroup` consumes no system ID and covers only the Block's selected PEs, preserving their explicit order.
 
 Submit concurrently ready ChipCallables via the same `submit_next_level_group`; its provenance identifies the submission for admission. It supplies whole-submission admission. Each native Group stays within its Device. Do not give independent Devices producer-completion dependencies on one another. Use explicit completion edges where actual inter-Device producer/consumer dependencies require them. Group membership and task bindings live in C++, not a Python replacement collective.
 
@@ -32,9 +32,9 @@ When a collective must span Devices, use native phase decomposition with explici
 
 Missing/divergent members have a bounded 15-second wait with endpoint diagnostics; errors abort and wake peers. This runtime bound does not permit changing membership or moving source barriers.
 
-## Fit the eight-ID budget by merging compatible PE lanes
+## Fit the physical Group budget by merging compatible PE lanes
 
-User direction: when a migration exceeds eight native IDs, try merging compatible groups; the four PEs of a Core can participate in one group. Prefer native `BlockGroup` for Core-local synchronization (zero system IDs). For a cross-Core family, a single native Group can contain all selected PEs of every participating Core. Keep the original computation, entry boundary, required replicas and ordered reduction; the stronger barrier changes synchronization granularity and must be disclosed.
+User direction: when a migration exceeds the available local or cross-region slots, try merging compatible groups; the four PEs of a Core can participate in one group. Prefer native `BlockGroup` for Core-local synchronization (zero system IDs). For a cross-Core family, a single native Group can contain all selected PEs of every participating Core. Keep the original computation, entry boundary, required replicas and ordered reduction; the stronger barrier changes synchronization granularity and must be disclosed.
 
 For core-major membership `[endpoint(r,0),...,endpoint(r,3)]`, native rank is `4*r+pe`. Derive original logical Core rank as `rank/4`, retain PE role as `rank%4`, and select peer `r` through native member `4*r+pe`. Do not interpret the flattened PE rank as a tensor shard rank. Noncontiguous PE lists require explicit rank maps instead of hardcoded division.
 
@@ -48,7 +48,7 @@ Record source-to-merged membership/rank maps and stronger ordering in the handof
 
 ## Preserve independent reticle work
 
-The eight-ID budget does not justify serializing originally concurrent reticles. Do not partition a ready collective stage into `batch0` on devices0/1 followed by a Host wait and `batch1` on devices2/3. Submit the originally independent participating reticles together, with compatible native groups, and preserve their source data-dependency graph. Distinguish unavoidable upstream dependencies from implementation-imposed waits. Do not manufacture concurrent-looking timestamps in the exporter to conceal serialized submissions.
+The physical Group budget does not justify serializing originally concurrent reticles. Do not partition a ready collective stage into `batch0` on devices0/1 followed by a Host wait and `batch1` on devices2/3. Submit the originally independent participating reticles together, with compatible native groups, and preserve their source data-dependency graph. Distinguish unavoidable upstream dependencies from implementation-imposed waits. Do not manufacture concurrent-looking timestamps in the exporter to conceal serialized submissions.
 
 Within one Device, group merging may extend beyond the four PEs of one logical Core family. Merge independent subgroups only after proving identical barrier sequence/round counts, no conditional-member omission or circular wait, and isolated data/reduction membership. A larger synchronization set does not merge logical tensors or arithmetic: retain each original subgroup's mailbox offsets, shard ownership, source rank reduction order and output copies. Derive native rank from the ordered merged member list; keep the original logical subgroup ID separately for addressing. Document the stronger synchronization between merged subgroups.
 
