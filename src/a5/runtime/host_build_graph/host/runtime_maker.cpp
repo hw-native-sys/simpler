@@ -88,6 +88,7 @@
 #include "host_build_graph/types.h"
 #include "host_build_graph/runtime.h"
 #include "state.h"
+#include "calendar_seed.h"
 #include "../../../../common/runtime_status/error_log.h"
 #include "runtime_status/kernel_validation_log.h"
 #include "../../../../common/task_interface/call_config.h"
@@ -811,19 +812,21 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     const uint64_t heap_bytes = plan.heap_bytes;
     const uint64_t image_bytes = plan.image_bytes;
     const int32_t total_tasks = plan.total_tasks;
-    const uint64_t upload_bytes = image_bytes;
+    // Graph shells remain indexed by their original task id.
+    const uint64_t slots = plan.packet_arguments() && !plan.packet.has_graph ? 0 : total_tasks;
+    const uint64_t working_bytes = plan.launch_image ? simpler::percounter::calendar_working_bytes(slots) : image_bytes;
     const BindPhaseMark static_arena_phase = bind_phase_begin();
     runtime->dev.sm_image_bytes = image_bytes;
     SharedMemoryHandle host_sm_handle;
     // The populated host mirror retains its reservation pitch across commit retries.
     if (!host_sm_handle.attach_populated(host_sm, plan.sm_size, task_capacity, task_capacity, plan.sm_size))
         return PTO_RUNTIME_ERR_INTERNAL;
-    if (const int rc = api->setup_static_arena(heap_bytes, /*gm_sm_size=*/0, upload_bytes); rc != 0) {
+    if (const int rc = api->setup_static_arena(heap_bytes, /*gm_sm_size=*/0, working_bytes); rc != 0) {
         return rc;
     }
     {
         char attrs[kBindAttrsCapacity];
-        snprintf(attrs, sizeof(attrs), "heap=%" PRIu64 " arena=%" PRIu64, heap_bytes, upload_bytes);
+        snprintf(attrs, sizeof(attrs), "heap=%" PRIu64 " arena=%" PRIu64, heap_bytes, working_bytes);
         record_bind_phase(HostPhaseKind::BindStaticArena, static_arena_phase, attrs);
     }
 
@@ -872,6 +875,10 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     const sm_layout::HeapRebase heap_rebase{reinterpret_cast<uint64_t>(gm_heap), heap_bytes};
 
     if (const int rc = create_scheduler_state(runtime, api, host_sm_handle, plan, heap_rebase); rc != 0) return rc;
+    for (const auto &input : plan.indirect_inputs) {
+        *input.slot = sm_layout::rebased_heap_addr(input.view_address, heap_rebase);
+    }
+    plan.indirect_inputs.clear();
     return total_tasks;
 }
 
@@ -917,6 +924,8 @@ int32_t run_host_orchestration(
     OrchContext orch_ctx{};
     orch_ctx.orchestrator = &orchestrator;
     orch_ctx.retain_graph_config_id = true;
+    orch_ctx.callable_content_hash = runtime->callable_content_hash();
+    orch_ctx.calendar_costs = &plan.calendar_costs;
     RAIIScopeGuard retained_storage_return([&storage, &orchestrator]() {
         storage.swap_storage(orchestrator);
     });
@@ -974,6 +983,13 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     orch_bind_ops(&orch_ctx);
+    OrchOps a5_ops = *orch_ctx.ops;
+    a5_ops.submit_indirect_task = [](OrchContext *ctx, const MixedKernels &kernels, const CoreTaskArgs &args,
+                                     const simpler::hbg::IndirectTensorInput *inputs, uint32_t count) {
+        return ctx->orchestrator->submit_task(kernels, args, inputs, count);
+    };
+    simpler::percounter::bind_calendar_cost_ops(a5_ops);
+    orch_ctx.ops = &a5_ops;
     orchestrator.total_cluster_count = block_dim * PLATFORM_AIC_CORES_PER_BLOCKDIM;
     orchestrator.total_aiv_count = block_dim * PLATFORM_AIV_CORES_PER_BLOCKDIM;
     // Host get/set operates only on explicit HOST/NONE arguments. Uploaded
@@ -1105,7 +1121,10 @@ int32_t run_host_orchestration(
         static_cast<uint64_t>(orch_state.tensor_pool_cursor),
         static_cast<uint64_t>(orch_state.scalar_pool_cursor),
     };
-    plan.device_segments = task_image::layout(static_cast<const char *>(host_sm), task_capacity, bind_usage);
+    plan.launch_image = nt != 0 && api->launch_owns_execution_image();
+    plan.device_segments = task_image::layout(
+        static_cast<const char *>(host_sm), task_capacity, bind_usage, plan.launch_image ? &plan.packet : nullptr
+    );
     const uint64_t image_bytes = plan.device_segments.end;
     runtime->dev.sm_image_bytes = image_bytes;
 
@@ -1132,6 +1151,7 @@ int32_t run_host_orchestration(
     plan.heap_bytes = heap_bytes;
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
+    plan.indirect_inputs = std::move(orchestrator.indirect_inputs);
     plan.phase_anchors = std::move(orchestrator.phase_anchors);
     plan.bind_usage = bind_usage;
     LOG_TIMING(
@@ -1616,10 +1636,8 @@ extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
         LOG_ERROR("publish_run_image_impl: no prepared runtime image to publish");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    // The platform snapshots the sources before this record dies. Onboard
-    // launches queue prerequisites before the fork. A caller-owned run can
-    // also restore the image body by D2D and keep only its header in the
-    // RTS packet. Synchronous backends copy all regions.
+    // Prerequisites precede the fork. The RTS packet owns the read-only
+    // task records through the last device reader.
     std::vector<HostMetadataRegion> metadata;
     static_assert(sizeof(SharedMemoryHeader) == HBG_SNAPSHOT_HEADER_BYTES);
     metadata.reserve(publication.prerequisites.size() + 1);
@@ -1627,7 +1645,8 @@ extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
         metadata.push_back({region.device_target, region.source, region.bytes});
     metadata.push_back(
         {publication.device_target, publication.source, publication.bytes, true, publication.mutable_prefix_bytes,
-         publication.image_references.data(), publication.image_references.size()}
+         publication.image_references.data(), publication.image_references.size(), publication.relocations.data(),
+         publication.relocations.size()}
     );
     const BindPhaseMark staging_phase = bind_phase_begin();
     const int metadata_rc =

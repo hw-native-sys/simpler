@@ -286,6 +286,8 @@ struct alignas(128) PercounterControl {
     uint64_t async_settled;
     uint64_t aicpu_profile_offset;
     uint64_t task_timing_offset;  // Optional task-timing tail with one private row per lane.
+    // Address of tasks.initial_storage, read once after START. Zero selects absolute Calendar references.
+    uint64_t argument_base_field;
     // The host upload clears these before either processor starts, including on replay.
     alignas(64) uint32_t rejected_exit[PLATFORM_MAX_CORES];
     // Published by AICPU before START; untouched by AICore Scalar DCache before START

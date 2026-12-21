@@ -187,6 +187,7 @@ int32_t AicoreLifecycle::pre_handshake_init(Runtime *runtime, int32_t aicpu_thre
     handshake_failed_.store(false, std::memory_order_release);
     oneshot_abort_claimed_.store(false, std::memory_order_relaxed);
     oneshot_teardown_deadline_.store(0, std::memory_order_relaxed);
+    started_.store(false, std::memory_order_relaxed);
     lifecycle_publish_state_.store(static_cast<uint8_t>(LifecyclePublishState::kNone), std::memory_order_relaxed);
     retired_core_count_.store(0, std::memory_order_release);
     if (runtime == nullptr || runtime->dev.worker_count <= 0 || runtime->dev.worker_count > kMaxWorkers) {
@@ -463,6 +464,7 @@ void AicoreLifecycle::publish_lifecycle_start() {
             l0_live_capture_task_start(core.physical_core_id);
         }
     }
+    started_.store(true, std::memory_order_release);
     publish_aicore_lifecycle_word(lifecycle_notify_, lifecycle_start_);
     lifecycle_publish_state_.store(static_cast<uint8_t>(LifecyclePublishState::kStart), std::memory_order_relaxed);
 }
@@ -540,6 +542,23 @@ int32_t AicoreLifecycle::finish_shutdown_partition(
                 hs_targets, count, lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT, deadline, released, poll_fn,
                 poll_context
             );
+            // A timeout is still an error. After START the RTS packet must
+            // outlive even a late descriptor read. Keep this callback alive
+            // until those lanes acknowledge EXIT or the device stops the job.
+            if (rc != 0 && runtime->dev.image_section.bytes && runtime->dev.host_total_tasks > 0 &&
+                started_.load(std::memory_order_acquire)) {
+                size_t pending = 0;
+                for (size_t i = 0; i < count; ++i)
+                    if (!released[i]) hs_targets[pending++] = hs_targets[i];
+                if (pending) {
+                    LOG_ERROR("AICore retirement: retaining launch arguments for %zu pending readers", pending);
+                    latch_task_image_error(runtime->get_gm_sm_ptr(), SchedulerGraphResult::TIMEOUT);
+                    if (platform_retire_calendar_handshake_group(
+                            hs_targets, pending, lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT, UINT64_MAX, nullptr
+                        ) == 0)
+                        std::fill_n(released, count, true);
+                }
+            }
         } else {
             AicoreExitTarget targets[kMaxWorkers];
             for (size_t i = 0; i < count; ++i) {

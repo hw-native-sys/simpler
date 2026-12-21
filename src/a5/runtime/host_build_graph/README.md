@@ -127,6 +127,73 @@ inside the same Graph so both operations can execute before the invocation exits
 Place a task that publishes a deferred condition before any same-lane task that
 waits for that condition and express the constraint in the submitted ordering.
 
+### Onboard task arguments and ACL Graph replay
+
+As on A3, the AICPU launch packet carries the read-only task records, fan-in
+lists, tensor descriptors and scalar pool for both Program and Kernel runs.
+On each A5 launch, AICPU restores the 128-byte shared header in GM. A nonempty
+task image has one reference that binds `tasks.initial_storage` to the task
+table at its actual device address in the RTS packet. Simpler pads small
+referenced packets past 4 KiB so RTS places the image on a 64-byte boundary.
+
+Host packs each ordinary task's aligned argument vector into the same
+packet. RTS fills its Tensor pointer slots using packet-relative offsets.
+Scalar words, including indirect table addresses, pass through by value.
+After START, each AICore lane reads the task table base once and adds the
+dispatch offset to find the vector. An ordinary Calendar can therefore
+replay without AICPU rebuilding these vectors in shared working memory.
+
+The RTS relocation count is 16 bits. If a launch needs more than 65,535
+ordinary Tensor pointers, AICPU binds that launch's vectors in working
+memory before START. Graph shells still need writable execution state.
+Graph materialization binds their child arguments in invocation storage.
+Treat descriptors and argument words as read-only. Order writes to tensor
+contents and indirect input tables before execution on the caller stream.
+
+Eager execution and capture use the same layout. The Calendar and other
+prerequisites have a [separate publication path](../../../../docs/design/native-hbg-resource-reset.md).
+A caller-owned run can upload them once during prepare and restore them by
+D2D before each launch. They can also require H2D copies from pinned storage.
+Replay uses the recorded bindings and current tensor contents. Each new run
+executes Host orchestration and builds its own tasks, dependencies, arguments
+and table addresses, even on a Calendar cache hit.
+
+### Indirect input tables
+
+When an outer task reads a tensor through a caller-owned argument table,
+declare that read on the same `rt_submit_task` call. The kernel still receives
+only its ordinary arguments. A table entry can refer to a nonempty DEVICE view
+of an output created in this run, a tensor allocated by `alloc_tensors`, or
+an external device tensor.
+
+```cpp
+// host_words belongs to the caller and outlives the orchestration callback.
+const auto view = producer.get_ref(0).slice(0, 3, 10);
+const simpler::hbg::IndirectTensorInput inputs[]{{view, host_words[0]}};
+CoreTaskArgs args;
+args.add_scalar(device_table_address);
+rt_submit_task(kernels, args, inputs, 1);
+```
+
+Each read follows the dependency rules of `add_input`. In a manual scope,
+provide the required edges with `set_dependencies`. Declare each reader,
+including readers of aliases. The heap planner keeps the backing allocation
+live through all of them. Readers can share a table word if they request the
+same address. A conflicting request fails the bind. The overload is unavailable
+inside an HBG Graph body.
+
+The input descriptors need only survive submission. Keep the Host words
+writable at stable addresses through prepare, including resource retries.
+After a successful prepare, each word contains the final device address of the
+view's first element. This includes the byte offset from `start_offset` exactly
+once. An external buffer keeps its original base. Supply shapes and strides
+separately if the kernel needs them.
+
+The caller publishes the table to the device in stream order before launch
+and keeps it valid through the last use. For ACL Graph replay, dedicate the
+table to the recording or restore its contents before each replay. A new run
+must declare its own inputs and use its own prepare result.
+
 ### Task completion
 
 Predicated multi-block and MIX tasks share one verdict per task and launch
@@ -198,10 +265,10 @@ off every cache line the AICPU can update.
 
 An ordinary calendar with hardware barriers can stage an entire lane that
 fits in one local window of at most twelve calls. The calls must have no
-predicates, software input waits or wide MIX joins. The Host binds
-all four ordinary dispatch replicas to equivalent read-only argument slots
-and descriptors. Every replica uses the same kernel entry, completion
-credits and tensor buffers. A lane divides the logical cluster range into
+predicates, software input waits or wide MIX joins. For onboard tasks, all
+four ordinary dispatch replicas share the task's argument vector
+and the same descriptors in the packet. Every replica uses the same kernel
+entry, completion credits and tensor buffers. A lane divides the logical cluster range into
 four reader groups and stages only a replica on its own physical die.
 A group on the other die, a partial window, Graph assembly, deferred work
 or diagnostic collection retains the normal binding and replica selection.
@@ -263,9 +330,13 @@ samples the current EXIT can acknowledge its matching slot and return. The
 run still reports incomplete retirement for those missing windows.
 The lease outlives every worker using it. START and EXIT use CntNotify.
 The supervisor or one-shot monitor observes the first lane error and requests
-shutdown for the whole run. On hardware, calendar dependency waits observe only
-their dependencies. Lanes sample EXIT in diagnostic waits and on abort. On
-runtime-owned Program streams, the host matches the AICPU exception to the
+shutdown for the whole run. Hardware and simulated lanes check their dependency
+first. After every 256 unsuccessful software polls they also sample EXIT.
+A failed producer never publishes DONE, so its waiting consumers can then
+retire without executing or publishing a completion. After START, AICPU keeps
+the RTS packet alive until every reader acknowledges retirement. A lane stuck
+inside a kernel or a hardware barrier can still require platform recovery.
+On runtime-owned Program streams, the host matches the AICPU exception to the
 submitted task and confirms the run's device result before aborting the
 AICore stream. A matched notice stays pending while live readback cannot
 confirm the run's result and the AICore boundary is outstanding. The
@@ -274,7 +345,6 @@ when the result stays undecided or the run uses external streams.
 Host abort propagation applies to runs on that stream pair without
 physical completion proof. Explicit observation of a completed predecessor
 uses the SDK verdict from its original streams.
-Simulated cores sample EXIT cooperatively because they are host threads.
 The terminal retains a latched failure even if ready rows publish completion
 during retirement. A failed run abandons pending completions. The runtime
 retains their backing while it lacks proof that every worker has stopped.
@@ -529,7 +599,7 @@ populate either cache.
 
 On a full-image hit or cacheable first build, `build_cached_range_calendar_shared`
 returns an immutable image. For samples and other bypasses it fills the
-run's private image. The Host copies the bytes once into the upload buffer
+run's own Calendar image. The Host copies the bytes once into the upload buffer
 and patches argument replica addresses there. `bind_range_calendar_to_buffer`
 binds the current notification leases, waits and dispatch addresses directly
 in that buffer. The cached bytes and patch tables remain unchanged.
@@ -578,3 +648,38 @@ Tasks tagged with `CoreTaskArgs::set_task_timing_slot` record kernel start and
 return with Chip Swimlane disabled. For each slot, the AICPU merges the earliest
 start and latest return across retired lanes. Tasks in Graph bodies contribute
 their own tags. Repeated tags produce one window on the device phase timeline.
+
+## Offline costs for the initial outer calendar
+
+After submitting the last ordinary task in the A5 Host orchestration callback,
+call `rt_calendar_cost_profile()`. Save the returned `graph_signature` with
+your measured costs outside the callable image. The returned `task_cycles`
+vector starts with one entry per submitted task, indexed by
+`TaskId::local_id()`. Replace the default ones with positive cycle estimates
+per block and active role. Each block and role of a task uses the same
+estimate. Keep entries for inline tasks so later task IDs still line up.
+
+On a later run, submit the current tasks and then pass the saved profile
+through `orchestration_api.h` before returning from the callback.
+
+```cpp
+simpler::hbg::CalendarCostProfile costs{saved_signature, measured_cycles};
+costs.stable_mix_blocks = true;  // Keep eligible full synchronized MIX blocks on their clusters.
+costs.fill_wait_gaps = true;     // Permit ready work to fill idle intervals. Defaults to false.
+bool accepted = rt_set_calendar_costs(costs);
+```
+
+The setter copies matching costs. A zero cost, wrong length or mismatched
+signature returns false and restores normal placement. The signature covers
+the callable image, task order, dependencies, kernel IDs, block counts, active
+masks, execution attributes, tensor geometry and cluster count. Addresses and scalar values
+stay local to the current bind. Explicit Graph submissions and recording
+callbacks return an empty profile and decline offline costs.
+Gap filling uses the same 20,000-cycle priority window as online backfill.
+An `A5 calendar: OFFLINE` INFO log reports the signature, row count and
+placement options when the Host builds a plan from these costs.
+
+An accepted profile only affects initial placement on a cache miss or when
+`disable_pgo=True`. A cached plan or an in-progress training seed takes
+precedence. Online PGO still samples the initial plan and can replace it.
+Use a new `outer_calendar_hash` to try another profile with caching enabled.

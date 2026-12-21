@@ -876,7 +876,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
             const int launch_rc = submit_kernel([&] {
                 return launch_aicpu_payload(
                     streams.aicpu, prepared.kernel_args.launch_payload(), prepared.kernel_args.launch_payload_bytes(),
-                    host::KernelNames::RunName, aicpu_launch_n
+                    host::KernelNames::RunName, aicpu_launch_n, prepared.kernel_args.launch_relocations()
                 );
             });
             if (launch_rc != 0) {

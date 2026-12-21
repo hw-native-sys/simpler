@@ -41,26 +41,38 @@ native completion. Header/admission rejection retains the gate's callback-zero
 cancellation owner. These rendezvous are per invocation, and reuse requires all
 previous native callbacks to have retired.
 
-A5 restores the mutable task prefix to the shared arena. For caller-owned
-Kernel runs, a fully mutable image with no references can use a private device
-snapshot. Its target and length must be aligned to the 128-byte shared header,
-the image must have a body, and no prerequisite may overlap the image.
-Prepare packs the prerequisites and body into one pinned source and uploads it
-once, independently of capture status. If the optional device snapshot or
-larger pinned source is unavailable, the existing source still covers the
-prerequisites and RTS carries the complete packet. Release errors and failures
-after an upload attempt fail preparation.
+On A5 the writable part of the task image is the 128-byte shared header,
+including the scheduler error state. AICPU restores and flushes it on every
+launch. A nonempty image carries one `HbgImageReference` for
+`tasks.initial_storage`. AICPU patches that field to the actual RTS task
+table address. Task records, fan-in lists, tensor descriptors and the scalar
+pool stay read-only in the launch packet. A5 reserves GM for the header and
+one writable `CalendarTaskBinding` per task. For each ordinary task, AICPU
+builds a GM argument vector with pointers to the delivered tensor descriptors
+and scalars passed by value. A Graph shell initializes only its execution
+workspace. The Graph materializer binds child arguments there.
 
-With a staged snapshot the packet retains both header cache lines, including
-the scheduler error state.
-The caller stream restores the prerequisites and then the image body by D2D
-before the fork on eager execution and every replay. AICPU still restores and
-flushes the header.
-Other images keep their complete packet and original publication order.
+A5 stages the Calendar tables and optional sample request separately in
+scheduler storage. For caller-owned Kernel runs, prepare can upload a
+snapshot of the prerequisites once from pinned memory. Eager execution and
+each replay restore those regions by D2D on the caller stream before the
+fork. The task image stays in the packet. The same snapshot helper also
+supports fully mutable, unreferenced images. In that case it appends the
+image body to the snapshot, restores it last and leaves the first 128 bytes
+in the packet for AICPU.
 
-Ordered copies stage the Calendar tables and any sample request in scheduler
-storage. AICPU assembles the executable lane calendars before START. The
-initializer holds the packet until all callbacks finish using it.
+Snapshot eligibility requires a 128-byte-aligned target and image length,
+an image larger than the header and a writable prefix of at least 128 bytes.
+For a partial reset, the image must have references and all of them must
+write entirely inside that prefix. A prerequisite overlapping the prefix
+disables the snapshot. If the image is ineligible or an optional device or
+pinned allocation fails, the stream copies prerequisites from pinned Host
+sources and RTS carries the full image. Release errors and failures after
+an upload attempt fail preparation.
+
+AICPU prepares the startup rows before START and streams later segments as
+the lanes execute. The initializer holds the packet until all callbacks
+finish using it.
 Each replay on either platform starts from the snapshot recorded for that launch.
 RTS retains the packet and the submission generation retains the copy sources
 through all recorded and in-flight uses.
@@ -68,13 +80,14 @@ through all recorded and in-flight uses.
 | Region | Preserved information | Per-execution state |
 | ------ | --------------------- | ------------------- |
 | Graph/task descriptions | Task topology, arguments, tensor/scalar bindings, shape, attributes and initial task kind | Scheduling progress and temporary execution links |
-| Shared task table | Used task count and prepared initial state for each task | Completion bytes, block claims, wake/early-dispatch lists and payload progress |
+| A2/A3 shared task table | Used task count and prepared initial state for each task | Completion bytes, block claims, wake/early-dispatch lists and payload progress |
+| A5 task bindings | Stable GM slot per task | Kernel arguments and predicate for ordinary tasks, execution state for Graph shells |
 | Shared header | Layout and prepared bindings | Scheduler error bitmap, code and reporting thread |
 | Runtime entry | Callable/code owners and prepared resources | Completion gate, initialization/classification counters and readiness flags |
 | Handshake | Core identity/report payload for observation | Report-valid and READY markers after acknowledged retirement |
 | Native result storage | Allocation and retained fault evidence | Current result publication and callback aggregation |
 
-The restored image contains the used task entries. Inline-completed tasks retain their
+The delivered image contains the used task entries. Inline-completed tasks retain their
 prepared completed initial state instead of being treated as pending device
 work. Weights and caller-owned persistent tensor contents are not workspace to
 clear. Address/scalar changes and Host-control changes are preparation changes,
@@ -167,9 +180,11 @@ mechanism.
 
 For onboard HBG runs, staging reserves the complete launch packet using the
 staged Graph section length, descriptor layout, image length, required image
-alignment, and reference count (covering both nonzero image references on A2/A3
-and zero-reference aligned images such as A5's 128-byte images via packet-base
-padding). The runtime compacts directly into its aligned image range.
+alignment and reference count. For a referenced image, Simpler aligns the
+image data to a 64-byte offset and pads the packet to at least 4 KiB + 64 bytes.
+This selects a cache-line-aligned RTS allocation on ARM, where small packets
+can otherwise have only 8-byte alignment. AICPU checks the actual image address
+before binding references. The runtime compacts directly into the aligned image range.
 Successful metadata staging seals the owned image; no caller may rewrite its
 const prepared source before submission. A later prepare reacquires writable
 staging. Ordinary caller-owned metadata is still snapshotted by copying.

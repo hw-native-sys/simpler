@@ -13,16 +13,62 @@
 #include <memory>
 #include <new>
 #include <thread>
+#include <vector>
 #include "acl/acl.h"
 #include "aicpu/hbg_execution_image.h"
 #include "aicpu/runtime_launch_view.h"
+#include "callable.h"
 #include "fixture.h"
+#include "host_build_graph/host/orch_ops.h"
+#include "host_build_graph/host/orchestrator.h"
+#include "host_build_graph/shared_memory.h"
 #include "kernel_platform_ops.h"
 
 namespace native_admission_test {
 namespace {
 class CaptureRunner : public Runner {
 public:
+    void use_ordinary_task() {
+        static OrchContext *current;
+        static struct {
+            void (*entry)(const ChipTaskArgs &);
+            void (*bind)(OrchContext *);
+            void (*finish)();
+        } callbacks{
+            [](const ChipTaskArgs &args) {
+                auto *ctx = current;
+                MixedKernels kernels{};
+                kernels.aiv0_kernel_id = 0;
+                CoreTaskArgs task;
+                task.add_input(args.tensor(0).ref());
+                task.add_scalar(args.scalar(0));
+                ASSERT_TRUE(ctx->ops->submit_task(ctx, kernels, task).task_id().is_valid());
+            },
+            [](OrchContext *ctx) {
+                current = ctx;
+            },
+            []() {
+                current = nullptr;
+            }
+        };
+        callables_[1].host_orch_func_ptr = &callbacks;
+        static auto binary = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+        static uint64_t entry = 0x1000;
+        reinterpret_cast<CoreCallable *>(binary.data())->set_resolved_addr(entry);
+        auto &table = chip_callable_buffers_[1];
+        table.object_table = {reinterpret_cast<uint64_t>(binary.data())};
+        table.object_table_dev = reinterpret_cast<uint64_t>(table.object_table.data());
+        table.entry_table_dev = reinterpret_cast<uint64_t>(&entry);
+        table.table_len = 1;
+    }
+    int prepare_execution(
+        Runtime &runtime, const CallConfig &config, uint32_t slot, const NativeRunIdentity &identity,
+        std::unique_ptr<PreparedExecution> *out
+    ) override {
+        int rc = Runner::prepare_execution(runtime, config, slot, identity, out);
+        if (rc == 0) rc = ensure_device_run_result_region(identity, (*out)->kernel_args, (*out)->dfx);
+        return rc == 0 ? init_runtime_args_with_metadata(runtime, (*out)->kernel_args, slot_persistent_args(slot)) : rc;
+    }
     auto retain_storage() const { return submission_storage_[0]; }
     int prepare_upload(Runtime &runtime, KernelArgsHelper &helper) {
         return helper.prepare_runtime_args(runtime, mem_alloc_, slot_persistent_args(0));
@@ -67,6 +113,20 @@ protected:
         return rc == 0 ? runner->prepare_upload(*runtime, helper) : rc;
     }
     int stage() { return runner->prepare_caller_resources(prepared); }
+    void record_image(Attempt &run, uint64_t value) {
+        auto &c = control();
+        run.caller_owned = true;
+        run.args.tensor(0).address_space = AddressSpace::DEVICE;
+        run.args.tensor(0).transfer = TensorTransfer::NONE;
+        run.args.add_scalar(value);
+        c.defer_async_copies = false;
+        ASSERT_EQ(run.prepare(), 0);
+        auto &args = static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage)->prepared_execution->kernel_args;
+        c.defer_async_copies = true;
+        LaunchProgressSink sink;
+        ASSERT_EQ(publish_for_launch(args, this, sink), 0);
+        ASSERT_FALSE(c.deferred_copies.empty());
+    }
     void expect_packet(size_t bytes) {
         RuntimeLaunchView view;
         ASSERT_NE(helper.launch_payload(), nullptr);
@@ -133,6 +193,84 @@ TEST_F(CaptureMetadataTest, RetainedGenerationsRestoreTheirOwnDeviceSnapshots) {
         EXPECT_EQ(target, i == 0 ? 123U : 456U);
         EXPECT_EQ(working[header], i == 0 ? 11 : 22);
     }
+}
+
+TEST_F(CaptureMetadataTest, RelocatesTensorArgumentsInEachDeliveredPacketAfterWorkingStorageIsOverwritten) {
+    runner->use_ordinary_task();
+    Attempt a(*runner, 0, 101), b(*runner, 1, 102);
+    ASSERT_NO_FATAL_FAILURE(record_image(a, 17));
+    ASSERT_NO_FATAL_FAILURE(record_image(b, 33));
+    auto *arena = static_cast<uint8_t *>(runner->acquire_pooled_runtime_arena(0));
+    ASSERT_NE(arena, nullptr);
+    for (const auto &copy : control().deferred_copies) {
+        EXPECT_EQ(copy.kind, RT_MEMCPY_DEVICE_TO_DEVICE);
+        EXPECT_NE(copy.destination, arena + header);
+    }
+    // Keep every delivery alive so a stale pointer cannot pass through allocator reuse.
+    std::vector<std::vector<uint8_t>> deliveries;
+    auto replay = [&](Attempt &run, uint64_t expected) {
+        auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage);
+        auto &args = state->prepared_execution->kernel_args;
+        RuntimeLaunchView view;
+        const auto *launch = static_cast<const KernelArgs *>(args.launch_payload());
+        ASSERT_NE(launch, nullptr);
+        ASSERT_NE(view.bind(*launch), nullptr);
+        ASSERT_NE(view.execution_image(), nullptr);
+        const auto bytes = view.execution_image_bytes();
+        auto &buffer = deliveries.emplace_back(bytes + HBG_IMAGE_ALIGNMENT);
+        const auto offset = hbg_execution_image_offset(reinterpret_cast<uintptr_t>(buffer.data()));
+        auto *packet = reinterpret_cast<uint8_t *>(offset);
+        std::memcpy(packet, view.execution_image(), bytes);
+        HbgExecutionImage image{};
+        std::memcpy(&image, packet, sizeof(image));
+        ASSERT_EQ(image.working_address, reinterpret_cast<uint64_t>(arena));
+        ASSERT_EQ(image.reference_count, 1U);
+        ASSERT_EQ(image.mutable_prefix_bytes, header);
+        ASSERT_EQ(image.bytes, state->runtime->dev.sm_image_bytes);
+        // RTS offsets name bytes in the whole launch. Only the image section lives in this copy.
+        const size_t section =
+            static_cast<const uint8_t *>(view.execution_image()) - reinterpret_cast<const uint8_t *>(launch);
+        ASSERT_EQ(args.launch_relocations().size(), 1U);
+        const auto &rel = args.launch_relocations().front();
+        const auto begin = section + sizeof(image) + header;
+        const auto end = section + sizeof(image) + image.bytes;
+        ASSERT_LE(end, section + bytes);
+        ASSERT_GE(rel.addrOffset, begin);
+        ASSERT_LE(rel.addrOffset + 2 * sizeof(uint64_t), end);
+        ASSERT_GE(rel.dataOffset, begin);
+        ASSERT_LE(rel.dataOffset + sizeof(simpler::hbg::Tensor), end);
+        auto *slot = packet + (rel.addrOffset - section);
+        const auto address = reinterpret_cast<uint64_t>(packet + (rel.dataOffset - section));
+        ASSERT_EQ(reinterpret_cast<uintptr_t>(slot) % HBG_IMAGE_ALIGNMENT, 0U);
+        ASSERT_EQ(address % alignof(simpler::hbg::Tensor), 0U);
+        std::memcpy(slot, &address, sizeof(address));
+        const std::vector<uint8_t> delivered(packet, packet + bytes);
+        std::memset(arena, 0xcc, header);
+        const auto maintain = [](const void *, size_t) {};
+        ASSERT_TRUE(valid_calendar_launch_image(packet, bytes, arena, image.bytes, maintain));
+        EXPECT_FALSE(valid_calendar_launch_image(packet, bytes, arena + header, image.bytes, maintain));
+        EXPECT_FALSE(valid_calendar_launch_image(packet, bytes, arena, image.bytes - header, maintain));
+        auto *ref = reinterpret_cast<HbgImageReference *>(packet + sizeof(image) + image.bytes);
+        ++ref->image_offset;
+        EXPECT_FALSE(valid_calendar_launch_image(packet, bytes, arena, image.bytes, maintain));
+        --ref->image_offset;
+        ASSERT_EQ(restore_calendar_execution_image(packet, bytes, maintain, maintain), 0);
+        const auto *initial = reinterpret_cast<SharedMemoryHeader *>(arena)->tasks.initial_storage;
+        ASSERT_EQ(reinterpret_cast<const uint8_t *>(initial), packet + sizeof(image) + header);
+        ASSERT_EQ(initial->payload.tensor_count, 1);
+        ASSERT_EQ(initial->payload.scalar_count, 1);
+        const auto *tensor = initial->payload.tensor_data();
+        ASSERT_EQ(reinterpret_cast<uint64_t>(tensor), address);
+        EXPECT_EQ(tensor->buffer.addr, reinterpret_cast<uint64_t>(run.bytes.data()));
+        const auto *argv = reinterpret_cast<const uint64_t *>(slot);
+        ASSERT_EQ(initial->payload.scalar_data(), argv + 1);
+        EXPECT_EQ(argv[0], reinterpret_cast<uint64_t>(tensor));
+        EXPECT_EQ(argv[1], expected);
+        EXPECT_EQ(std::memcmp(packet, delivered.data(), bytes), 0);
+    };
+    ASSERT_NO_FATAL_FAILURE(replay(a, 17));
+    ASSERT_NO_FATAL_FAILURE(replay(b, 33));
+    ASSERT_NO_FATAL_FAILURE(replay(a, 17));
 }
 
 TEST_F(CaptureMetadataTest, CallerPreparationPublishesTheSameImageBeforeOrDuringRecordingAndInEager) {

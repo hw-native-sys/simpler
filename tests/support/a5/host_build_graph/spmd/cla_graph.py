@@ -145,7 +145,7 @@ class TestClaHbgContract(SceneTestCase):
         rows = test_args.records.view(-1, _RECORD_WORDS)
         for n, _, base, tag, *_ in golden_args.plan.tolist():
             guard = rows[base + n * 3]
-            assert guard[0].item() == 0, f"CLA task {tag}: LocalContext/GlobalContext missing pointer"
+            assert guard[0].item() == 0, f"CLA task {tag}: missing invocation context"
             assert guard[1].item() == 0, f"CLA task {tag}: block_idx/block_num/slot does not match the plan"
         assert torch.count_nonzero(rows[:, 12]).item() == 0, (
             "predecessors are incomplete or outputs not visible at entry"

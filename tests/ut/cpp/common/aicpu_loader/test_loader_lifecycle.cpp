@@ -168,8 +168,16 @@ rtsLaunchCpuKernel(rtFuncHandle function, uint32_t, rtStream_t, const rtKernelLa
     ++transport->launches;
     if (transport->launch_error != 0 && !transport->execute_on_launch_error) return transport->launch_error;
     transport->launch_payload.resize(args->baseArgs.argsSize);
-    EXPECT_EQ(args->baseArgs.hostInputInfoNum, 0u);
-    EXPECT_EQ(args->baseArgs.hostInputInfoPtr, nullptr);
+    const auto &base = args->baseArgs;
+    EXPECT_EQ(base.hostInputInfoNum == 0, base.hostInputInfoPtr == nullptr);
+    for (size_t i = 0; i < base.hostInputInfoNum; ++i) {
+        const auto &rel = base.hostInputInfoPtr[i];
+        if (base.argsSize < sizeof(uint64_t) || rel.addrOffset > base.argsSize - sizeof(uint64_t) ||
+            rel.dataOffset >= base.argsSize)
+            return -1;
+        const uint64_t pointer = reinterpret_cast<uint64_t>(transport->launch_payload.data() + rel.dataOffset);
+        std::memcpy(static_cast<unsigned char *>(base.args) + rel.addrOffset, &pointer, sizeof(pointer));
+    }
     std::memcpy(transport->launch_payload.data(), args->baseArgs.args, args->baseArgs.argsSize);
     const int rc = reinterpret_cast<int (*)(void *)>(function)(transport->launch_payload.data());
     return transport->launch_error != 0 ? transport->launch_error : rc;
@@ -474,7 +482,27 @@ TEST_F(LoadOwnership, InvalidPacketSizeFailsBeforeRtsSubmission) {
     EXPECT_NE(
         loader.LaunchBuiltInOp(nullptr, &payload, static_cast<size_t>(UINT32_MAX) + 1, 1, host::KernelNames::RunName), 0
     );
+    const std::vector<rtHostInputInfo_t> oversized(UINT16_MAX + 1U);
+    EXPECT_NE(loader.LaunchBuiltInOp(nullptr, &payload, sizeof(payload), 1, host::KernelNames::RunName, oversized), 0);
     EXPECT_EQ(state.launches, launches);
+    EXPECT_EQ(Finalize(loader), 0);
+}
+
+TEST_F(LoadOwnership, RtsFillsOnlyTheRequestedPacketPointers) {
+    host::LoadAicpuOp loader;
+    ASSERT_EQ(Bootstrap(loader), 0);
+    ASSERT_EQ(Init(loader), 0);
+    uint64_t packet[]{0, 9, 0, 41, 73};
+    const std::vector<rtHostInputInfo_t> relocations{{0, 32}, {16, 24}};
+    ASSERT_EQ(loader.LaunchBuiltInOp(nullptr, packet, sizeof(packet), 1, host::KernelNames::RunName, relocations), 0);
+    ASSERT_EQ(state.launch_payload.size(), sizeof(packet));
+    const auto start = reinterpret_cast<uint64_t>(state.launch_payload.data());
+    EXPECT_EQ(packet[0], start + 32);
+    EXPECT_EQ(packet[1], 9U);
+    EXPECT_EQ(packet[2], start + 24);
+    EXPECT_EQ(packet[3], 41U);
+    EXPECT_EQ(packet[4], 73U);
+    EXPECT_EQ(std::memcmp(packet, state.launch_payload.data(), sizeof(packet)), 0);
     EXPECT_EQ(Finalize(loader), 0);
 }
 }  // namespace

@@ -54,6 +54,7 @@ inline constexpr uint64_t PERCOUNTER_EXIT_POLL_CYCLES = 384;
 struct LaneConfig {
     uint32_t dispatch_replica{0};
     mutable bool defer_enabled{true};
+    uint64_t argument_base{0};
     __gm__ volatile uint64_t *graph_ready_state{nullptr};
     __gm__ ChipSwimlaneActiveHead *profile_head{nullptr};
     ChipSwimlaneAicoreLocalState *profile{nullptr};
@@ -96,6 +97,10 @@ struct LaneConfig {
     uint32_t urma_sender_plus_one;
     PERCOUNTER_SSBUF PercounterSsbufRegion *ssbuf;
     PERCOUNTER_SSBUF PercounterInvocationContext *lane_context;
+
+    inline __aicore__ __gm__ uint64_t *argument_words(uint64_t reference) const {
+        return reinterpret_cast<__gm__ uint64_t *>(argument_base + reference);
+    }
 
     inline __aicore__ void bind_ssbuf(PERCOUNTER_SSBUF PercounterSsbufRegion *region) {
         ssbuf = region;
@@ -378,24 +383,33 @@ inline __aicore__ void percounter_preload_calendar_entry(uint64_t function) {
 }
 #endif
 
+inline __aicore__ uint64_t percounter_launch_argument_base(const __gm__ PercounterControl &control) {
+    const auto field = control.argument_base_field;
+    return field ? percounter_gm_read_immutable_word(reinterpret_cast<const __gm__ void *>(field)) : 0;
+}
+
 #if defined(__CCE_AICORE__)
-inline __aicore__ void percounter_prefetch_arguments(__gm__ DispatchPayload *payload, uint64_t prefetch_word) {
+inline __aicore__ void percounter_prefetch_arguments(__gm__ uint64_t *args, uint64_t prefetch_word) {
     const auto prefetch = calendar_decode_argument_prefetch(prefetch_word);
 #pragma clang loop unroll(disable)
     for (uint32_t offset = 0; offset < prefetch.argument_bytes; offset += CALENDAR_PREFETCH_LINE_BYTES)
-        dc_preload(payload->args, offset);
+        dc_preload(args, offset);
 
-    auto *tensors =
-        reinterpret_cast<__gm__ uint64_t *>(reinterpret_cast<uint64_t>(payload->args) - prefetch.tensor_distance);
+    if (prefetch.tensor_bytes == 0) return;
+    // Packet descriptors need not lie within 4 GiB of the working vector.
+    auto *tensors = reinterpret_cast<__gm__ uint64_t *>(
+        prefetch.tensor_distance ? reinterpret_cast<uint64_t>(args) - prefetch.tensor_distance : args[0]
+    );
 #pragma clang loop unroll(disable)
     for (uint32_t offset = 0; offset < prefetch.tensor_bytes; offset += sizeof(simpler::hbg::Tensor))
         dc_preload(tensors, offset);
 }
 
-inline __aicore__ bool percounter_prefetch_calendar_arguments(const __gm__ CalendarDispatch &dispatch) {
-    auto *payload = reinterpret_cast<__gm__ DispatchPayload *>(dispatch.args_address);
-    if (payload == nullptr) return false;
-    percounter_prefetch_arguments(payload, dispatch.prefetch_word);
+inline __aicore__ bool
+percounter_prefetch_calendar_arguments(const LaneConfig &cfg, const __gm__ CalendarDispatch &dispatch) {
+    const auto reference = dispatch.args_address;
+    if (reference == 0) return false;
+    percounter_prefetch_arguments(cfg.argument_words(reference), dispatch.prefetch_word);
     return true;
 }
 #endif
@@ -427,8 +441,8 @@ inline __aicore__ bool percounter_prepare_kernel_call(
 ) {
     ProfileScope scope(cfg.scalar, ProfilePhase::LoadBinding, entry);
     const uint64_t function = prefetched_entry != 0 ? prefetched_entry : dispatch.kernel_entry;
-    auto *payload = reinterpret_cast<__gm__ DispatchPayload *>(dispatch.args_address);
-    if (function == 0 || payload == nullptr) {
+    const auto reference = dispatch.args_address;
+    if (function == 0 || reference == 0) {
         percounter_fail(
             cfg, SchedulerGraphResult::INVALID_CALLABLE, PlainCalls ? dispatch.profile_task_id : extra->task_id,
             row_flags & CALENDAR_EXEC_ROLE_MASK
@@ -443,11 +457,12 @@ inline __aicore__ bool percounter_prepare_kernel_call(
         percounter_preload_calendar_entry(function);
     }
 #endif
+    auto *args = cfg.argument_words(reference);
 #if defined(__CCE_AICORE__)
-    if (!arguments_prefetched) percounter_prefetch_arguments(payload, dispatch.prefetch_word);
+    if (!arguments_prefetched) percounter_prefetch_arguments(args, dispatch.prefetch_word);
 #endif
     call.kernel = reinterpret_cast<PercounterKernelFunc>(function);
-    call.arguments = reinterpret_cast<__gm__ int64_t *>(payload->args);
+    call.arguments = reinterpret_cast<__gm__ int64_t *>(args);
     if (RecordDiagnostics && __builtin_expect(cfg.task_timing_slots != nullptr, false)) {
         const int32_t timing_slot = extra->timing_slot;
         if (timing_slot >= 0 && timing_slot < NUM_TASK_TIMING_SLOTS)
@@ -681,7 +696,7 @@ static inline __attribute__((noinline)) __aicore__ bool percounter_stage_launch_
         if (offset + displacement + sizeof(CalendarDispatch) > bytes) return false;
         dc_preload(reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ uint8_t *>(base) + offset), 0);
     }
-    if (percounter_bind_window(base, rows, total, 0, false, window.calls, &window.first_prefetch) != total)
+    if (percounter_bind_window(cfg, base, rows, total, 0, false, window.calls, &window.first_prefetch) != total)
         return false;
     window.dispatch_base = base;
     window.rows = rows;
@@ -1056,13 +1071,14 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
         percounter_ssbuf_store_field(&cluster->start[1], launch_signal);
 #endif
         write_reg(RegId::COND, AICORE_IDLE_VALUE);
+        if constexpr (!Empty) cfg.argument_base = percounter_launch_argument_base(*control);
 #if defined(__CCE_AICORE__)
         // START certifies the full worker count checked against the header.
         // The staged calls need no topology-dependent Graph patching.
         if (staged) {
             cfg.lifecycle_notify = lifecycle;
             percounter_prefetch_arguments(
-                reinterpret_cast<__gm__ DispatchPayload *>(window.calls[0].arguments), window.first_prefetch
+                cfg.argument_words(window.calls[0].argument_reference), window.first_prefetch
             );
             percounter_ssbuf_store_field(&cfg.lane_context->global.async_present, uint32_t{0});
             if (percounter_issue_window(

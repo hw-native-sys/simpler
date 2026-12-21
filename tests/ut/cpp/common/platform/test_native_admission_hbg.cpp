@@ -1308,7 +1308,7 @@ public:
                 auto &args = prepared.kernel_args;
                 const int launch_rc = launch_aicpu_payload(
                     prepared.streams.aicpu, args.launch_payload(), args.launch_payload_bytes(),
-                    host::KernelNames::RunName, 1
+                    host::KernelNames::RunName, 1, args.launch_relocations()
                 );
                 if (launch_rc != 0) return launch_rc;
                 sink.mark_submitted();
@@ -1660,20 +1660,17 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageRestoresThePreparedBytesThroughRepea
     ASSERT_LE(offset, packet.size());
     ASSERT_LE(desc.image_section.bytes, packet.size() - offset);
     EXPECT_EQ((offset + sizeof(HbgExecutionImage)) % 64, 0u);
-    const auto payload = PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT ? HBG_SNAPSHOT_HEADER_BYTES : expected.size();
+    const auto payload = expected.size();
     ASSERT_GE(desc.image_section.bytes, sizeof(HbgExecutionImage) + payload);
     HbgExecutionImage image{};
     std::memcpy(&image, packet.data() + offset, sizeof(image));
     ASSERT_EQ(image.working_address, reinterpret_cast<uint64_t>(working_arena));
     ASSERT_EQ(image.bytes, payload);
+    ASSERT_EQ(image.reference_count, 1u);
     if constexpr (PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT) {
-        ASSERT_EQ(image.reference_count, 0u);
-        ASSERT_EQ(image.mutable_prefix_bytes, payload);
-        ASSERT_GT(expected.size(), payload);
+        ASSERT_EQ(image.mutable_prefix_bytes, HBG_SNAPSHOT_HEADER_BYTES);
+        ASSERT_GT(payload, image.mutable_prefix_bytes);
         ASSERT_FALSE(control().deferred_copies.empty());
-        const auto &body = control().deferred_copies.back();
-        EXPECT_EQ(body.destination, static_cast<uint8_t *>(working_arena) + payload);
-        EXPECT_EQ(body.bytes, expected.size() - payload);
         for (const auto &copy : control().deferred_copies) {
             EXPECT_EQ(copy.stream, &caller);
             EXPECT_EQ(copy.kind, RT_MEMCPY_DEVICE_TO_DEVICE);
@@ -1705,7 +1702,7 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageRestoresThePreparedBytesThroughRepea
     const auto *image_data = image_packet + sizeof(image);
     ASSERT_LE(image.mutable_prefix_bytes, expected.size());
     ASSERT_EQ(std::memcmp(image_data, expected.data(), payload), 0);
-    const auto restored = PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT ? expected.size() : image.mutable_prefix_bytes;
+    const auto restored = image.mutable_prefix_bytes;
     for (int replay = 0; replay < 2; ++replay) {
         std::memset(working_arena, 0xa5, restored);
         for (const auto &copy : control().deferred_copies)
@@ -1724,7 +1721,7 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageRestoresThePreparedBytesThroughRepea
                 reinterpret_cast<uint64_t>(image_data + ref.image_offset)
             );
         }
-        if (image.reference_count == 0) EXPECT_EQ(std::memcmp(working_arena, expected.data(), restored), 0);
+        EXPECT_EQ(std::memcmp(image_data, expected.data(), payload), 0);
     }
     ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
 

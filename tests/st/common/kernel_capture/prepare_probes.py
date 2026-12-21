@@ -18,6 +18,7 @@ _HBG_VARIANTS = {
     "retained": {"retained_models": True},
     "heap": {"retained_models": True, "shared_heap": True},
     "args_dump": {"retained_models": True, "args_dump": True},
+    "direct_image": {"direct_image": True},
 }
 _CAPACITY_PROBES = ("capture_capacity", "capture_capacity_pressure")
 
@@ -49,6 +50,8 @@ def prepare(output, platform, *, selected=None):
     ):
         inputs[runtime] = {}
         for probe in probes:
+            if probe == "direct_image" and platform != "a5":
+                continue
             if selected is not None and probe not in selected:
                 continue
             build = output / runtime / probe

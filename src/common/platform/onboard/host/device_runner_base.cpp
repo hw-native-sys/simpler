@@ -3748,13 +3748,14 @@ void DeviceRunnerBase::publish_host_phase_records_to_swimlane(uint32_t pipeline_
 // =============================================================================
 
 int DeviceRunnerBase::launch_aicpu_payload(
-    rtStream_t stream, void *args, size_t args_size, const char *kernel_name, int aicpu_num
+    rtStream_t stream, void *args, size_t args_size, const char *kernel_name, int aicpu_num,
+    const std::vector<rtHostInputInfo_t> &relocations
 ) {
     // For the run entry, kernel_name is host::KernelNames::RunName — the runtime
     // SO's actual exported symbol (simpler_aicpu_exec). LaunchBuiltInOp
     // dispatches via rtsLaunchCpuKernel on the cached rtFuncHandle resolved by
     // LoadAicpuOp::Init at first-time bootstrap.
-    return load_aicpu_op_.LaunchBuiltInOp(stream, args, args_size, aicpu_num, kernel_name);
+    return load_aicpu_op_.LaunchBuiltInOp(stream, args, args_size, aicpu_num, kernel_name, relocations);
 }
 
 int DeviceRunnerBase::finalize_common() { return finalize_common_impl(false); }

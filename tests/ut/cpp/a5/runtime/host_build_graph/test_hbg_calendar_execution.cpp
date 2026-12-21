@@ -1011,16 +1011,13 @@ TEST_F(CalendarDeferTest, PacedWaitSeparatesExitCancellationFromInvalidMetadata)
 }
 
 TEST_F(CalendarDeferTest, WaitAcceptsAnInputThatBecomesReadyBeforeTheNextExitPoll) {
-    bool waiting = false;
+    uint32_t polls = 0;
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
     control.lane_error = static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT);
     EXPECT_TRUE(percounter_calendar_wait(producer, [&] {
-        if (!waiting) {
-            waiting = true;
-            return false;
-        }
-        lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
-        return true;
+        return ++polls == CALENDAR_EXIT_POLL_INTERVAL;
     }));
+    EXPECT_EQ(polls, CALENDAR_EXIT_POLL_INTERVAL);
     EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT));
 }
 
@@ -1143,6 +1140,7 @@ TEST_F(CalendarDeferTest, KernelValidationStopsTheLaneBeforeCompletionAndTheCons
                 producer, &run.control, 0, binding, {0, 0}, 1, PLATFORM_AIV_CORES_PER_BLOCKDIM
             );
             producer.lane_context->global.async_present = 0;
+            lifecycle = aicore_lifecycle_next_start(0U);
             done = 0;
             payload.args[0] = code;
             payload.args[4] = 0;
@@ -1158,6 +1156,17 @@ TEST_F(CalendarDeferTest, KernelValidationStopsTheLaneBeforeCompletionAndTheCons
             EXPECT_EQ(payload.args[4], code ? 0 : 1);
             EXPECT_EQ(run.control.lane_error, static_cast<uint64_t>(code));
             if (!code) continue;
+            // A peer waiting for 219's missing DONE sees EXIT after its first poll.
+            // Bound the predicate so a missed EXIT fails instead of hanging the test.
+            LaneConfig peer = producer;
+            peer.cluster_lane = 1;
+            uint32_t polls = 0;
+            EXPECT_FALSE(percounter_calendar_wait(peer, [&] {
+                if (++polls == CALENDAR_EXIT_POLL_INTERVAL + 1) lifecycle |= AICORE_LIFECYCLE_EXIT_BIT;
+                return done != 0 || polls > 2 * CALENDAR_EXIT_POLL_INTERVAL;
+            }));
+            EXPECT_EQ(polls, 2 * CALENDAR_EXIT_POLL_INTERVAL);
+            EXPECT_EQ(done, 0U);
             EXPECT_EQ(payload.args[1], 0);
             EXPECT_EQ(payload.args[2], 1);
             EXPECT_EQ(payload.args[3], 0);
@@ -1520,6 +1529,65 @@ SchedulerDispatchPredicate make_gt_zero_predicate(int32_t &value) {
     pred.elem_size = sizeof(int32_t);
     pred.op = 3;  // GT
     return pred;
+}
+
+TEST_F(CalendarDeferTest, PacketReplayResolvesCompactArgumentsAndPredicateFromOneBase) {
+    struct Packet {
+        uint64_t prefix[8];
+        SchedulerDispatchPredicate predicate;
+        alignas(64) uint64_t args[8];
+    } a{}, b{};
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow row;
+        CalendarDispatch dispatch;
+        CalendarExecutionExtra extra;
+    } program{};
+    alignas(32) int32_t first_gate = 1, second_gate = 0;
+    a.predicate = make_gt_zero_predicate(first_gate);
+    b.predicate = make_gt_zero_predicate(second_gate);
+    int64_t result = 0;
+    a.args[0] = b.args[0] = reinterpret_cast<uint64_t>(&result);
+    a.args[1] = 17;
+    b.args[1] = 33;
+    const PercounterKernelFunc read_scalar = [](int64_t *args) {
+        *reinterpret_cast<int64_t *>(args[0]) = args[1];
+    };
+    program.row = {offsetof(Program, dispatch), 0, 0, 1, 0, CALENDAR_EXEC_PREDICATE};
+    program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(read_scalar);
+    program.dispatch.args_address = offsetof(Packet, args);
+    program.dispatch.extra_offset = offsetof(Program, extra);
+    program.extra.predicate_address = offsetof(Packet, predicate);
+    const CalendarLane lane{offsetof(Program, row), 1, 1, 0, 0, 0, 0};
+    PercounterSsbufRegion cluster{};
+    producer.bind_ssbuf(&cluster);
+    uint64_t initial_storage = 0;
+    control.argument_base_field = reinterpret_cast<uint64_t>(&initial_storage);
+    const auto replay = [&](const Packet &packet) {
+        result = 0;
+        initial_storage = reinterpret_cast<uint64_t>(&packet);
+        producer.argument_base = percounter_launch_argument_base(control);
+        return execute_profiled_lane(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), lane);
+    };
+    ASSERT_TRUE(replay(a));
+    EXPECT_EQ(result, 17);
+    ASSERT_TRUE(replay(b));
+    EXPECT_EQ(result, 0);
+    second_gate = 1;
+    ASSERT_TRUE(replay(b));
+    EXPECT_EQ(result, 33);
+    ASSERT_TRUE(replay(a));
+    EXPECT_EQ(result, 17);
+
+    // The zero sentinel must not resolve to the beginning of the packet.
+    program.extra.predicate_address = 0;
+    SchedulerPredicateResult verdict{};
+    ASSERT_TRUE(percounter_calendar_predicate(producer, program.extra, verdict));
+    EXPECT_EQ(verdict, SchedulerPredicateResult::MALFORMED);
+    program.extra.predicate_address = offsetof(Packet, predicate);
+    program.dispatch.args_address = 0;
+    EXPECT_FALSE(replay(a));
+    EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_CALLABLE));
 }
 
 uint8_t *make_aligned_calendar_image_copy(const RangeCalendarImage &image, std::vector<uint8_t> &storage) {
@@ -2094,9 +2162,13 @@ TEST_F(CalendarDeferTest, GraphEntrySyncAllWaitsForLocalClusterSectorAndLateRepl
         const uint32_t replica = second_graph_replica ? 2U : 0U;
         const int32_t cluster = second_graph_replica ? 0 : 2;
         const uint64_t target_step = second_graph_replica ? 2U : 1U;
+        // Graph replicas can lie more than 4 GiB below the packet. Also exercise an absolute launch.
+        const uint64_t initial_storage = reinterpret_cast<uint64_t>(&second_args) + (uint64_t{1} << 33);
+        if (second_graph_replica) state.control.argument_base_field = reinterpret_cast<uint64_t>(&initial_storage);
+        const uint64_t base = second_graph_replica ? initial_storage : 0;
         constexpr uint32_t first_off = offsetof(Program, replicas);
         program.replicas[replica].records[0].kernel_entry = reinterpret_cast<uint64_t>(add_one);
-        program.replicas[replica].records[0].args_address = reinterpret_cast<uint64_t>(&first_args);
+        program.replicas[replica].records[0].args_address = reinterpret_cast<uint64_t>(&first_args) - base;
         program.replicas[replica].records[0].extra_offset = program.replicas[replica].records[1].extra_offset =
             offsetof(Program, extra);
         program.rows[0] = {first_off, 0, 0, 1, 0, CALENDAR_EXEC_NEXT_SYNC_ALL};
@@ -2117,7 +2189,9 @@ TEST_F(CalendarDeferTest, GraphEntrySyncAllWaitsForLocalClusterSectorAndLateRepl
 
         lifecycle = 0;
         PercounterSsbufRegion ssbuf{};
-        const auto cfg = state.bind_lane(producer, ssbuf, cluster, replica);
+        auto cfg = state.bind_lane(producer, ssbuf, cluster, replica);
+        cfg.argument_base = percounter_launch_argument_base(state.control);
+        ASSERT_EQ(cfg.argument_base, base);
         CalendarLane lane{};
         lane.rows_offset = offsetof(Program, rows);
         lane.row_count = lane.business_end = 3;
@@ -2146,7 +2220,7 @@ TEST_F(CalendarDeferTest, GraphEntrySyncAllWaitsForLocalClusterSectorAndLateRepl
         EXPECT_EQ(second_args.args[0], 41);
 
         program.replicas[replica].records[1].kernel_entry = reinterpret_cast<uint64_t>(add_one);
-        program.replicas[replica].records[1].args_address = reinterpret_cast<uint64_t>(&second_args);
+        program.replicas[replica].records[1].args_address = reinterpret_cast<uint64_t>(&second_args) - base;
         __atomic_thread_fence(__ATOMIC_RELEASE);
         percounter_gm_store(
             state.prepare.cluster_ready[cluster].state, target_step << PERCOUNTER_GRAPH_READY_STEP_SHIFT

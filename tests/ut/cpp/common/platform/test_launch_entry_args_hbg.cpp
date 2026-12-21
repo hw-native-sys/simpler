@@ -155,17 +155,152 @@ TEST_F(LaunchEntryArgs, DeviceSnapshotRestoresMetadataAndImageFromOnePrivateUplo
     EXPECT_EQ(static_cast<const HbgExecutionImage *>(view.execution_image())->bytes, image.size());
 }
 
+TEST_F(LaunchEntryArgs, ReferencedImageStaysInThePacketWhileOnlyPrerequisitesReplayFromDevice) {
+    constexpr size_t prefix = HBG_SNAPSHOT_HEADER_BYTES;
+    // The prerequisite starts just beyond the working prefix. The remaining
+    // image bytes have no allocation here and must stay in the RTS packet.
+    alignas(prefix) std::array<uint64_t, prefix / sizeof(uint64_t) + 1> working{};
+    const uint64_t prerequisite = 42;
+    const HbgImageReference ref{reinterpret_cast<uint64_t>(&working[1]), prefix};
+    constexpr size_t image_bytes = 3 * prefix;
+    std::array<uint64_t, image_bytes / sizeof(uint64_t)> image{};
+    image.front() = 0x37;
+    image.back() = 0x64;
+    auto owner = std::make_shared<RuntimeImageStorage>();
+    void *base = nullptr;
+    RuntimeImagePacketLayout layout{};
+    ASSERT_TRUE(RuntimeImagePacketLayout::make(RUNTIME_LAUNCH_DESCRIPTOR_BYTES, 0, image_bytes, 1, layout));
+    ASSERT_EQ(owner->acquire(layout.packet_bytes, HBG_IMAGE_ALIGNMENT, &base), 0);
+    owner->packet_base = static_cast<std::byte *>(base);
+    owner->packet_layout = layout;
+    owner->image_bytes = image_bytes;
+    auto *data = owner->packet_base + layout.data_offset;
+    std::memcpy(data, image.data(), image_bytes);
+    HbgImageRelocation relocation{prefix, 2 * prefix};
+    const HostMetadataRegion regions[] = {
+        {&working.back(), &prerequisite, sizeof(prerequisite)},
+        {working.data(), data, image_bytes, true, prefix, &ref, 1, &relocation, 1}
+    };
+    ASSERT_EQ(slot.staged_launch_metadata.prepare(&regions[1], 1, true, nullptr, owner), 0);
+    EXPECT_EQ(slot.staged_launch_metadata.snapshot_bytes(), 0U);
+    ASSERT_EQ(slot.staged_launch_metadata.prepare(regions, 2, true, nullptr, owner), 0);
+    relocation = {};
+    owner.reset();
+    ASSERT_EQ(prepare(), 0);
+    ASSERT_EQ(
+        helper.prepare_device_snapshot([](void *device, const void *host, size_t bytes, bool &) {
+            EXPECT_EQ(bytes, HBG_SNAPSHOT_HEADER_BYTES);
+            std::memcpy(device, host, bytes);
+            return 0;
+        }),
+        0
+    );
+    rts.recording = true;
+    ASSERT_EQ(publish(), 0);
+    EXPECT_EQ(helper.launch_payload(), base);
+    ASSERT_EQ(rts.copies, 1);
+    ASSERT_EQ(rts.device_copies.size(), 1U);
+    const auto &copy = rts.device_copies.front();
+    ASSERT_EQ(copy.target, &working.back());
+    ASSERT_EQ(copy.bytes, sizeof(prerequisite));
+    auto packet = copy_launch();
+    RuntimeLaunchView view;
+    ASSERT_NE(view.bind(*static_cast<const KernelArgs *>(packet.data())), nullptr);
+    const auto *binding = static_cast<const HbgExecutionImage *>(view.execution_image());
+    ASSERT_NE(binding, nullptr);
+    ASSERT_EQ(binding->bytes, image_bytes);
+    ASSERT_EQ(binding->mutable_prefix_bytes, prefix);
+    ASSERT_EQ(binding->reference_count, 1U);
+    const auto *source = reinterpret_cast<const unsigned char *>(binding + 1);
+    image[prefix / sizeof(uint64_t)] = reinterpret_cast<uint64_t>(source + 2 * prefix);
+    EXPECT_EQ(std::memcmp(source, image.data(), image_bytes), 0);
+    std::memset(slot.runtime_upload_source, 0, slot.runtime_upload_bytes);
+    auto noop = [](const void *, size_t) {};
+    for (uint64_t poison : {7U, 13U}) {
+        working.fill(poison);
+        std::memcpy(copy.target, copy.source, copy.bytes);
+        EXPECT_EQ(working.front(), poison);
+        ASSERT_EQ(restore_calendar_execution_image(binding, view.execution_image_bytes(), noop, noop), 0);
+        EXPECT_EQ(working.front(), image.front());
+        EXPECT_EQ(working[1], reinterpret_cast<uint64_t>(source + prefix));
+        EXPECT_EQ(working.back(), prerequisite);
+        EXPECT_EQ(std::memcmp(source, image.data(), image_bytes), 0);
+    }
+}
+
+TEST_F(LaunchEntryArgs, ImagePointersFollowEachRtsPacketAfterGraphAndHelperMove) {
+    constexpr uint32_t prefix = HBG_SNAPSHOT_HEADER_BYTES;
+    alignas(64) std::array<unsigned char, prefix> working{};
+    std::array<unsigned char, 3 * prefix> image{};
+    std::array<unsigned char, 2 * prefix> graph{};
+    const HbgImageReference ref{reinterpret_cast<uint64_t>(working.data()), prefix};
+    const HbgImageRelocation relocation{prefix + 8, 2 * prefix};
+    const HostMetadataRegion region{working.data(), image.data(), image.size(), true, prefix, &ref, 1, &relocation, 1};
+    ASSERT_EQ(slot.staged_launch_metadata.prepare(&region, 1, true), 0);
+    runtime.publish_graph_section(GraphSectionSource::LaunchEnvelope, 0, graph.size());
+    ASSERT_EQ(stage_graph_section(slot, graph.data(), graph.size()), 0);
+    ASSERT_EQ(run_once(), 0);
+    auto a = copy_launch();
+    auto b = copy_launch();
+    KernelArgsHelper moved(std::move(helper));
+    ASSERT_EQ(moved.launch_relocations().size(), 1U);
+    const auto &rel = moved.launch_relocations().front();
+    for (const auto *packet : {&a, &b}) {
+        RuntimeLaunchView view;
+        ASSERT_NE(view.bind(*static_cast<const KernelArgs *>(packet->data())), nullptr);
+        const auto *data = static_cast<const unsigned char *>(view.execution_image()) + sizeof(HbgExecutionImage);
+        const size_t offset = data - static_cast<const unsigned char *>(packet->data());
+        EXPECT_EQ(rel.addrOffset, offset + relocation.addr_offset);
+        EXPECT_EQ(rel.dataOffset, offset + relocation.data_offset);
+        uint64_t pointer = 0;
+        std::memcpy(&pointer, data + relocation.addr_offset, sizeof(pointer));
+        EXPECT_EQ(pointer, reinterpret_cast<uint64_t>(data + relocation.data_offset));
+    }
+    moved.release_run_view();
+    EXPECT_TRUE(moved.launch_relocations().empty());
+}
+
+TEST_F(LaunchEntryArgs, RejectsInvalidImageRelocationsBeforePublication) {
+    uint64_t working = 0;
+    unsigned char image[31]{};
+    const HbgImageReference ref{reinterpret_cast<uint64_t>(&working), 8};
+    HbgImageRelocation rel{8, 16};
+    HostMetadataRegion region{&working, image, sizeof(image), true, 8, &ref, 1, &rel, 1};
+    auto &metadata = slot.staged_launch_metadata;
+    ASSERT_EQ(metadata.prepare(&region, 1, true), 0);
+    constexpr HbgImageRelocation invalid[] = {{0, 16}, {9, 16}, {24, 16}, {8, 0}, {8, sizeof(image)}};
+    for (auto entry : invalid) {
+        rel = entry;
+        EXPECT_EQ(metadata.prepare(&region, 1, true), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    }
+    rel = {8, 16};
+    region.relocation_count = UINT16_MAX + 1U;
+    EXPECT_EQ(metadata.prepare(&region, 1, true), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    region.relocation_count = 1;
+    region.relocations = nullptr;
+    EXPECT_EQ(metadata.prepare(&region, 1, true), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    const auto retained = metadata.execution_image();
+    ASSERT_EQ(retained.relocation_count, 1U);
+    EXPECT_EQ(retained.relocations[0].addr_offset, 8U);
+}
+
 TEST_F(LaunchEntryArgs, DeviceSnapshotKeepsUnsupportedImagesInThePacket) {
     alignas(128) std::array<unsigned char, 512> working{};
     decltype(working) source{};
     uint64_t field = 0;
     const HbgImageReference ref{reinterpret_cast<uint64_t>(&field), 0};
+    const HbgImageReference in_prefix{reinterpret_cast<uint64_t>(working.data() + 8), 448};
+    const HbgImageReference past_prefix{reinterpret_cast<uint64_t>(working.data() + 128), 448};
     for (const HostMetadataRegion &image : std::vector<HostMetadataRegion>{
              {working.data(), source.data(), 128, true},
              {working.data(), source.data(), 257, true},
              {working.data() + 1, source.data(), 256, true},
              {working.data(), source.data(), 256, true, 128},
              {working.data(), source.data(), 256, true, 256, &ref, 1},
+             {working.data(), source.data(), 512, true, 512, &in_prefix, 1},
+             {working.data(), source.data(), 512, true, 64, &in_prefix, 1},
+             {working.data(), source.data(), 512, true, 128, &past_prefix, 1},
+             {working.data(), source.data(), 512, true, 448, &in_prefix, 1},
              {working.data(), source.data(), 512, true}
          }) {
         const HostMetadataRegion regions[] = {{working.data() + 384, &field, sizeof(field)}, image};
@@ -182,8 +317,10 @@ TEST_F(LaunchEntryArgs, DeviceSnapshotKeepsUnsupportedImagesInThePacket) {
         auto packet = copy_launch();
         RuntimeLaunchView view;
         ASSERT_NE(view.bind(*static_cast<const KernelArgs *>(packet.data())), nullptr);
-        ASSERT_NE(view.execution_image(), nullptr);
-        EXPECT_EQ(static_cast<const HbgExecutionImage *>(view.execution_image())->bytes, image.bytes);
+        const auto *binding = static_cast<const HbgExecutionImage *>(view.execution_image());
+        ASSERT_NE(binding, nullptr);
+        EXPECT_EQ(binding->bytes, image.bytes);
+        EXPECT_EQ(binding->reference_count, image.reference_count);
     }
     EXPECT_TRUE(rts.device_copies.empty());
 }

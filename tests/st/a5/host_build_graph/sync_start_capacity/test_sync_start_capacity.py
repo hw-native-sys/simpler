@@ -64,7 +64,8 @@ def _make_args(worker, buffers, values, blocks, mask, sync_mode):
         value.zero_()
         worker.copy_to(buffer, value)
         args.add_tensor(buffer.tensor(shapes=tuple(value.shape), dtype=DataType.INT64), TensorArgType.INOUT)
-    for scalar in (blocks, mask, 2, 0, sync_mode):
+    # Match the shared SPMD orchestration signature, including may_defer.
+    for scalar in (blocks, mask, 2, 0, sync_mode, 0):
         args.add_scalar(scalar)
     return args
 

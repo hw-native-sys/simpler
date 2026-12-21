@@ -199,7 +199,17 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
             state = Buffer.wrap(address=allocation.value, nbytes=nbytes, location=owner.device_location)
             view = Tensor(state, shapes=(16,), dtype=DataType.INT32)
             identity = state.identity
-        steps = [(0, 99, 7), (1, 11, 11), (4, 17, 17), (0, 123, 17), (8, 23, 23), (2, 29, 29), (0, 456, 29)]
+        # With HOST controls the two eight-task calls share every binding and Calendar key.
+        steps = [
+            (0, 99, 7),
+            (1, 11, 11),
+            (4, 17, 17),
+            (0, 123, 17),
+            (8, 23, 23),
+            (8, 27, 27),
+            (2, 29, 29),
+            (0, 456, 29),
+        ]
         if workspace_budget == 1024:
             steps = [(1, 11, 11)]
         for active, value, expected in steps:

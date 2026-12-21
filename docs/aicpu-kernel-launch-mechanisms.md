@@ -255,18 +255,20 @@ provenance information.
 
 The TMR entry tail carries tensor descriptors and scalar values, not tensor
 storage. Each HBG reader uses its own launch-envelope view of the Graph images.
-In onboard HBG Program and Kernel modes, the initial execution image or its
-control header occupies a separate section of the packet. The native AICPU entry checks the
-section bounds before restoration. A3 restores the mutable prefix to the working
-arena and binds the device fields to their offsets in the RTS snapshot. Large
-images use partitioned cache maintenance; all participants finish before reference
-repair and task initialization release scheduling. On A5 HBG, the entry restores
-the packet's mutable prefix to its working arena. Ordered prerequisite copies stage
-the Calendar and the optional sample request in scheduler state. AICPU
-assembles the executable lane calendars before START. When direct references are present, the
-snapshot data starts at an actual 64-byte-aligned device address. Simpler
-retains this arena separately so it stays valid through device retirement and
-any retained model use. Simulation delivers the image through a synchronous copy.
+In onboard HBG Program and Kernel modes, AICPU checks the execution image
+section bounds, restores the writable prefix to the working arena and patches
+references to point into the RTS packet. Referenced images require an actual
+64-byte-aligned device address. Simpler pads small packets past 4 KiB to
+select an aligned RTS allocation. Simpler retains the working arena through
+device retirement and any retained model use.
+
+On A3, large images use partitioned cache maintenance before reference repair
+and task initialization. On A5, AICPU restores a 128-byte header and uses one
+reference for a nonempty task table. Task records, fan-in lists, tensor
+descriptors and scalar data stay in the packet. On each launch AICPU builds
+the ordinary kernels' GM argument vectors with pointers to the delivered
+descriptors and scalars passed by value. Graph shells initialize only their
+execution workspace. Simulation delivers the image through a synchronous copy.
 Caller input/output buffers remain caller-owned.
 
 Kernel eager and capture use the same argument layout. Capture retains the RTS
@@ -275,12 +277,11 @@ The caller holds the original run until the model and its in-flight replays have
 its own delivered values while its external references obey the existing caller
 ordering and lifetime contract.
 
-RTS always carries the descriptor. For eligible A5 HBG caller-owned runs,
-preparation uploads the prerequisites and image body in one private transfer
-and waits before returning the run. On eager execution and each replay, the
-caller stream restores those regions by D2D before the fork. AICPU restores
-the 128-byte header from the packet. Other onboard HBG launches retain the
-full packet and publish prerequisites from pinned sources.
+The A5 Calendar and optional sample request use separate scheduler storage.
+For eligible caller-owned runs, prepare uploads these prerequisites once
+and waits for completion. The caller stream restores them by D2D before the
+fork on eager execution and each replay. Without a snapshot, the stream
+copies prerequisites from pinned Host sources.
 See [image reset](design/native-hbg-resource-reset.md).
 
 AICPU and AICore receive the address of the same Simpler-owned handshake

@@ -70,21 +70,21 @@ publish_run_image_impl:
 ```
 
 **Where to measure onboard transfers.** The phase artifact excludes
-`image_stage` from the device upload lane. RTS always carries the runtime
-descriptor. The [image delivery path](../design/native-hbg-resource-reset.md)
-determines which costs to measure separately.
+`image_stage` from the device upload lane. On A2/A3 and A5, the RTS packet
+carries the runtime descriptor, read-only task records and argument pools.
+On each A5 launch AICPU restores the 128-byte shared header and binds ordinary
+kernel arguments in GM. Measure [prerequisite transfers](../design/native-hbg-resource-reset.md)
+separately.
 
 - **A5 caller-owned runs with a device snapshot.** After the
   `chip.run.prepare_execution` span, `simpler_prepare_caller_run` uploads the
-  prerequisites and image body together on a private stream and waits for
-  that H2D to finish. `simpler_submit_run_on_stream` queues D2D copies on the
-  caller stream. Eager execution and each replay restore the prerequisites
-  and then the body before the entry fork. AICPU restores the 128-byte header
-  from the RTS packet. Replay reuses the private snapshot.
-- **Full image in the RTS packet.** This includes A2/A3, A5 Program runs and
-  A5 caller-owned runs without a device snapshot. Any prerequisites are copied
-  from pinned host memory before the fork. An idle A5 Calendar Program run
-  with exclusive ownership can complete this step inside `chip.run.prepare_execution`.
+  prerequisites on a private stream and waits for that H2D to finish.
+  `simpler_submit_run_on_stream` queues D2D copies of those regions on the
+  caller stream before the entry fork. Eager execution and each replay use
+  the same copies. The referenced task image stays entirely in the packet.
+- **Runs without a device snapshot.** Any prerequisites are copied from
+  pinned host memory before the fork. An idle A5 Calendar Program run with
+  exclusive ownership can complete this step inside `chip.run.prepare_execution`.
 
 A prepare-only measurement includes any early publication performed during
 prepare. Use a caller-owned run to measure the private upload and wait.
@@ -262,8 +262,10 @@ or larger recordings.
 **Read `bytes=` in the context of its segment.** `image_stage`'s
 `bytes=` describes the main image, partitioned by `copied=` and `sm=`; prerequisite
 metadata can also be snapshotted in the interval but is not part of that image
-size. On A5 the private upload includes prerequisites and excludes the
-128-byte header, so use the actual transfer size for bandwidth. A Graph invocation's
+size. For an A5 task image with a reference, the optional private upload
+covers only prerequisites and their padding. Use the actual transfer size
+for bandwidth. The `arena=` value in `static_arena` measures working storage
+for the header and task bindings. A Graph invocation's
 boundary values live inside `sm=` with the outer Graph task's ordinary argument
 pools. `shared_mem` also reports that image's size; neither figure is an additional
 device copy count. Historical `arena_h2d` logs measured the synchronous main-image

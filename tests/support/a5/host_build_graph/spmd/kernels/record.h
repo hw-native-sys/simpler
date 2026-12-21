@@ -32,9 +32,7 @@ static inline __aicore__ void record_execution(__gm__ int64_t *args, int32_t slo
     const auto expected_blocks = static_cast<int32_t>(args[1]);
     const auto mask = static_cast<uint32_t>(args[2]);
     const auto task = static_cast<int32_t>(args[3]);
-    // Inspect pointer presence only; read context values through the public accessors below.
-    // A missing context must fail the host assertion instead of crashing the kernel.
-    if (args[SPMD_LOCAL_CONTEXT_INDEX] == 0 || args[SPMD_GLOBAL_CONTEXT_INDEX] == 0) {
+    if (!has_invocation_context(args)) {
         percounter_gm_fetch_add(records[expected_blocks * 3].visits, 1);
         return;
     }

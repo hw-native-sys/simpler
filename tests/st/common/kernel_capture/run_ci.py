@@ -23,6 +23,7 @@ from tests.st.common.kernel_capture.prepare_probes import prepare
 _COMMON = "tests/st/common/kernel_capture"
 _HBG = "test_hbg_capture.py"
 _WINDOW = "tests/st/a5/kernel_capture/test_hbg_retained_window.py"
+_DIRECT_IMAGE = "tests/st/a5/kernel_capture/test_hbg_direct_image.py"
 
 # Each group owns the consumers of one native build, including parameterized
 # cases. The HBG driver also backs the standalone Program packet check.
@@ -49,6 +50,7 @@ _TESTS = {
 
 _CAPACITY_FIXTURE = ("capture_capacity", "tmr_program_packet")
 _GRAPH = ("hbg", "retained", "heap")
+_DRIVER = ("hbg", "direct_image")
 _SOURCES = {
     "test_capture_capacity.py": ("capture_capacity",),
     "test_kernel_capture.py": ("internal_streams",),
@@ -66,13 +68,13 @@ _SOURCES = {
     "_capture_capacity.py": _CAPACITY_FIXTURE,
     "native/tmr_program_packet.cpp": ("tmr_program_packet",),
     "native/tmr_program_packet_orchestration.cpp": ("tmr_program_packet",),
-    "native/capture_inline_packet.h": (*_CAPACITY_FIXTURE, "hbg"),
-    "native/capture_recovery.h": ("hbg",),
-    "native/capture_submit_fault.cpp": ("hbg",),
-    "native/capture_submit_fault.h": ("hbg",),
-    "native/hbg_driver.cpp": ("hbg",),
+    "native/capture_inline_packet.h": (*_CAPACITY_FIXTURE, *_DRIVER),
+    "native/capture_recovery.h": _DRIVER,
+    "native/capture_submit_fault.cpp": _DRIVER,
+    "native/capture_submit_fault.h": _DRIVER,
+    "native/hbg_driver.cpp": _DRIVER,
     "native/hbg_orchestration.cpp": _GRAPH,
-    "native/hbg_step.cpp": (*_CAPACITY_FIXTURE, "hbg", "heap"),
+    "native/hbg_step.cpp": (*_CAPACITY_FIXTURE, *_DRIVER, "heap"),
     "native/hbg_retained_models.cpp": ("retained", "heap", "args_dump"),
     "native/hbg_inout_step.cpp": ("retained", "args_dump"),
     "native/args_dump_orchestration.cpp": ("args_dump",),
@@ -84,7 +86,10 @@ def select_tests(platform, changes):
     dependencies = {
         **{f"{_COMMON}/{source}": groups for source, groups in _SOURCES.items()},
         f"{private}/native/capture_graph.h": _GRAPH,
-        f"{private}/native/capture_recovery.cpp": ("hbg",),
+        f"{private}/native/capture_recovery.cpp": _DRIVER,
+        _DIRECT_IMAGE: ("direct_image",),
+        f"{private}/native/direct_image_orchestration.cpp": ("direct_image",),
+        f"{private}/native/indirect_step.cpp": ("direct_image",),
     }
     groups = set()
     targets = set()
@@ -105,6 +110,10 @@ def select_tests(platform, changes):
             # and unknown dependencies need the whole platform suite.
             return _suite(private)
 
+    if platform == "a5" and "direct_image" in groups:
+        targets.add(_DIRECT_IMAGE)
+        probes.add("direct_image")
+    groups.discard("direct_image")
     for group in groups:
         targets.update(f"{_COMMON}/{case}" for case in _TESTS[group])
     if platform == "a5" and "retained" in groups:

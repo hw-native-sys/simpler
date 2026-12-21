@@ -319,6 +319,45 @@ void AicpuExecutor::prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nth
     (void)percounter_report_graph_prepare_error(progress, header);
 }
 
+// RTS has already relocated ordinary vectors. Only Graph shells, ArgsDump
+// references and packets beyond the RTS table limit need device binding.
+static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::PercounterControl *control) {
+    using namespace simpler::percounter;
+    auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
+    const bool direct = runtime->dev.image_section.bytes != 0 && runtime->dev.host_total_tasks > 0;
+    const bool relocated = control->argument_base_field != 0;
+    if (header == nullptr) return !direct && !relocated;
+    cache_invalidate_range(header, sizeof(*header));
+    const auto *tasks = header->tasks.initial_storage;
+    if (tasks == nullptr) return !direct && !relocated;
+    if (relocated && control->argument_base_field != reinterpret_cast<uint64_t>(&header->tasks.initial_storage))
+        return false;
+    const uint64_t count = control->graph_storage_count;
+    const uint64_t bytes = runtime->dev.sm_image_bytes;
+    if (header->tasks.total_tasks != runtime->dev.host_total_tasks ||
+        count != static_cast<uint64_t>(runtime->dev.host_total_tasks) || bytes < sizeof(*header) ||
+        count > (bytes - sizeof(*header)) / sizeof(*tasks) ||
+        control->graph_storage_address != reinterpret_cast<uint64_t>(header + 1))
+        return false;
+    if (relocated && !control->graph_invocation_count && !control->args_dump_offset) return true;
+    auto *bindings = reinterpret_cast<CalendarTaskBinding *>(header + 1);
+    cache_invalidate_range(tasks, bytes - sizeof(*header));
+    for (uint64_t i = 0; i < count; ++i) {
+        if (!relocated || tasks[i].slot.task_kind == TaskKind::GRAPH) {
+            if (!bind_calendar_launch_arguments(bindings[i], tasks[i])) return false;
+            if (relocated) cache_flush_range(&bindings[i], sizeof(bindings[i].graph));
+        }
+        if (control->args_dump_offset && !bind_calendar_args_dump_child(
+                                             percounter_region<void>(control, control->args_dump_offset), i, tasks[i],
+                                             reinterpret_cast<const uint8_t *>(tasks) - sizeof(*header), bytes
+                                         ))
+            return false;
+    }
+    if (!relocated) cache_flush_range(bindings, count * sizeof(*bindings));
+    wmb();
+    return true;
+}
+
 int32_t AicpuExecutor::init(Runtime *runtime) {
     if (runtime == nullptr) {
         LOG_ERROR("runtime is nullptr");
@@ -393,7 +432,10 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
                     );
                     simpler::percounter::clear_calendar_graph_prepare_error(*prepare);
                 }
-                if (control->graph_invocation_count != 0 && control->args_dump_offset == 0) {
+                if (!bind_packet_arguments(runtime, control)) {
+                    init_failed_.store(true, std::memory_order_release);
+                    early_state = kEarlyInvalid;
+                } else if (control->graph_invocation_count != 0 && control->args_dump_offset == 0) {
                     early_state = simpler::percounter::validate_calendar_graph_header(runtime, control) ? kEarlyGraph :
                                                                                                           kEarlyInvalid;
                     if (early_state > 0) graph_prepare_initialized_.store(true, std::memory_order_release);

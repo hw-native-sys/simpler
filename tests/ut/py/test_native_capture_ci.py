@@ -46,6 +46,25 @@ def test_capture_only_prepares_inputs_before_one_device_and_includes_manual(monk
     assert len(submitted) == 1
 
 
+@pytest.mark.parametrize(
+    "source", ["test_hbg_direct_image.py", "native/direct_image_orchestration.cpp", "native/indirect_step.cpp"]
+)
+def test_direct_image_sources_select_only_the_a5_probe(source):
+    case = "tests/st/a5/kernel_capture/test_hbg_direct_image.py"
+    tests, probes = run_ci.select_tests("a5", [f"tests/st/a5/kernel_capture/{source}"])
+    assert tests == [case]
+    assert probes == {"direct_image"}
+
+
+def test_direct_image_probe_follows_the_a5_driver_only():
+    case = "tests/st/a5/kernel_capture/test_hbg_direct_image.py"
+    shared_driver = f"{_COMMON}/native/hbg_driver.cpp"
+    for platform in ("a5", "a2a3"):
+        tests, probes = run_ci.select_tests(platform, [shared_driver])
+        assert (case in tests) == (platform == "a5")
+        assert probes == ({"hbg", "direct_image"} if platform == "a5" else {"hbg"})
+
+
 def test_capture_private_dependencies_are_filtered_before_union():
     paths = [
         f"{_COMMON}/native/capture_capacity_observer.cpp",

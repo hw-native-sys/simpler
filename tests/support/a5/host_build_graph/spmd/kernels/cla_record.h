@@ -47,7 +47,7 @@ static inline __aicore__ void cla_record_execution(__gm__ int64_t *args, uint32_
     auto *row = plan + args[3] * cla_contract::kPlanWidth;
     const int64_t n = row[static_cast<uint32_t>(cla_contract::Field::Blocks)];
     const auto mask = static_cast<uint32_t>(row[static_cast<uint32_t>(cla_contract::Field::Mask)]);
-    if (args[SPMD_LOCAL_CONTEXT_INDEX] == 0 || args[SPMD_GLOBAL_CONTEXT_INDEX] == 0) {
+    if (!has_invocation_context(args)) {
         percounter_gm_fetch_add(output[n * 3].visits, 1);
         return;
     }

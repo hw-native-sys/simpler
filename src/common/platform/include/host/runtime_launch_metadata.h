@@ -58,6 +58,19 @@ public:
             const auto &region = regions[i];
             if (region.device_target == nullptr || region.host_source == nullptr || region.bytes == 0)
                 return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+            if (region.relocation_count != 0) {
+                if (!deliver_execution_image || !region.execution_image || region.reference_count == 0 ||
+                    region.relocation_count > UINT16_MAX || region.relocations == nullptr ||
+                    region.bytes < sizeof(uint64_t))
+                    return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+                for (size_t j = 0; j < region.relocation_count; ++j) {
+                    const auto &rel = region.relocations[j];
+                    if (rel.addr_offset % alignof(uint64_t) != 0 || rel.addr_offset < region.mutable_prefix_bytes ||
+                        rel.addr_offset > region.bytes - sizeof(uint64_t) ||
+                        rel.data_offset < region.mutable_prefix_bytes || rel.data_offset >= region.bytes)
+                        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+                }
+            }
             if (deliver_execution_image && region.execution_image) {
                 if (image_seen || region.bytes > UINT32_MAX ||
                     (region.mutable_prefix_bytes != UINT64_MAX && region.mutable_prefix_bytes > region.bytes) ||
@@ -123,6 +136,10 @@ public:
                     region.references.assign(
                         regions[i].image_references, regions[i].image_references + regions[i].reference_count
                     );
+                if (regions[i].relocation_count != 0)
+                    region.relocations.assign(
+                        regions[i].relocations, regions[i].relocations + regions[i].relocation_count
+                    );
                 image = std::move(region);
             } else captured.push_back(std::move(region));
         }
@@ -160,37 +177,50 @@ public:
             true,
             execution_image_.mutable_prefix_bytes,
             execution_image_.references.data(),
-            execution_image_.references.size()
+            execution_image_.references.size(),
+            execution_image_.relocations.data(),
+            execution_image_.relocations.size()
         };
     }
     const std::shared_ptr<const RuntimeImageStorage> &execution_image_owner() const {
         return execution_image_.image_owner;
     }
-    // A private HBG snapshot leaves only the control header in the packet.
-    // A partial reset, a patched reference or an alias with a prerequisite
-    // requires the original image and its AICPU restoration order.
+    // A full reset can move the body out of the packet. A partial reset
+    // references the packet itself and can snapshot only its prerequisites.
+    bool snapshot_includes_image_body() const {
+        return execution_image_.mutable_prefix_bytes == execution_image_.size();
+    }
+
     size_t snapshot_bytes() const {
         const auto &image = execution_image_;
         constexpr size_t header = HBG_SNAPSHOT_HEADER_BYTES;
         const auto base = reinterpret_cast<uintptr_t>(image.target);
-        if (image.size() <= header || image.size() % header != 0 || base % header != 0 ||
-            image.size() > UINTPTR_MAX - base || image.mutable_prefix_bytes != image.size() ||
-            !image.references.empty())
+        const auto prefix = image.mutable_prefix_bytes;
+        if (image.size() <= header || image.size() % header != 0 || base % header != 0 || prefix < header ||
+            prefix > UINTPTR_MAX - base)
             return 0;
+        if (snapshot_includes_image_body()) {
+            if (!image.references.empty()) return 0;
+        } else {
+            if (image.references.empty()) return 0;
+            for (const auto &ref : image.references) {
+                if (ref.device_field_address < base || ref.device_field_address - base > prefix - sizeof(uint64_t))
+                    return 0;
+            }
+        }
         size_t total = 0;
         for (const auto &region : regions_) {
             const auto dst = reinterpret_cast<uintptr_t>(region.target);
-            if (region.size() > UINTPTR_MAX - dst || (dst < base + image.size() && base < dst + region.size()))
-                return 0;
+            if (region.size() > UINTPTR_MAX - dst || (dst < base + prefix && base < dst + region.size())) return 0;
             if (region.size() > SIZE_MAX - (header - 1) - total) return 0;
             total += snapshot_stride(region.size());
         }
-        const size_t body = image.size() - header;
+        const size_t body = snapshot_includes_image_body() ? image.size() - header : 0;
         return body > SIZE_MAX - total ? 0 : total + body;
     }
 
     // Packing the immutable source and recording its copies must use identical
-    // offsets. The image body is the last write before the launch fork.
+    // offsets. When included, the image body is the last write before the launch fork.
     template <typename Visit>
     int visit_snapshot_regions(Visit &&visit) const {
         if (execution_image_.size() <= HBG_SNAPSHOT_HEADER_BYTES) return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -200,6 +230,7 @@ public:
             if (rc != 0) return rc;
             offset += snapshot_stride(region.size());
         }
+        if (!snapshot_includes_image_body()) return 0;
         constexpr size_t header = HBG_SNAPSHOT_HEADER_BYTES;
         const auto &image = execution_image_;
         return visit(
@@ -270,6 +301,7 @@ private:
         std::vector<std::byte> bytes;
         uint64_t mutable_prefix_bytes{0};
         std::vector<HbgImageReference> references{};
+        std::vector<HbgImageRelocation> relocations{};
         std::shared_ptr<const RuntimeImageStorage> image_owner{};
         std::shared_ptr<const AlignedImageStorage> storage_owner{};
         const std::byte *image_source{nullptr};

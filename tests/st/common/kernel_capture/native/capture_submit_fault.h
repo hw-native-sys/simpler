@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "common/launch_entry_args.h"
+
 struct CaptureSubmitFaultResult {
     int accepted_core = 0;
     int cpu_calls = 0;
@@ -48,9 +50,14 @@ struct CapturedLaunch {
 
 struct CapturedCpuLaunch {
     bool inline_runtime = false;
+    uint32_t graph_bytes = 0;
     uint64_t image_bytes = 0;
     uint64_t working_address = 0;
     uint64_t references = 0;
+    uint64_t prefix_bytes = 0;
+    HbgImageReference reference{};
+    std::vector<uint64_t> argument_words;
+    std::vector<size_t> relocated_words;
 };
 
 struct CapturedSubmission {

@@ -53,6 +53,7 @@ def build_probe(
     retained_models: bool = False,
     shared_heap: bool = False,
     args_dump: bool = False,
+    direct_image: bool = False,
     runtime_name: str = "host_build_graph",
     platform: str = "a2a3",
 ):
@@ -66,18 +67,29 @@ def build_probe(
         extra_include_dirs=compiler.get_orchestration_include_dirs(runtime_name),
         build_dir=str(build),
     )
-    orch = compiler.compile_orchestration(
-        runtime_name,
-        str(_NATIVE / ("args_dump_orchestration.cpp" if args_dump else "hbg_orchestration.cpp")),
-        extra_include_dirs=[str(platform_native)],
-        build_dir=str(build),
-    )
     child = CoreCallable.build(
         signature=[D.INOUT, D.SCALAR] if retained_models and not shared_heap else [D.IN, D.OUT, D.SCALAR],
         binary=extract_text_section(kernel),
     )
+    children = [(0, child)]
+    signature = [D.INOUT, D.SCALAR] if retained_models else [D.IN, D.OUT, D.IN, D.SCALAR]
+    source = _NATIVE / ("args_dump_orchestration.cpp" if args_dump else "hbg_orchestration.cpp")
+    if direct_image:
+        source = platform_native / "direct_image_orchestration.cpp"
+        signature.append(D.SCALAR)
+        indirect = compiler.compile_incore(
+            str(platform_native / "indirect_step.cpp"),
+            core_type="aiv",
+            pto_isa_root=ensure_pto_isa_root(),
+            extra_include_dirs=compiler.get_orchestration_include_dirs(runtime_name),
+            build_dir=str(build),
+        )
+        children.append((1, CoreCallable.build(signature=[D.OUT, D.SCALAR], binary=extract_text_section(indirect))))
+    orch = compiler.compile_orchestration(
+        runtime_name, str(source), extra_include_dirs=[str(platform_native)], build_dir=str(build)
+    )
     chip = ChipCallable.build(
-        signature=[D.INOUT, D.SCALAR] if retained_models else [D.IN, D.OUT, D.IN, D.SCALAR],
+        signature=signature,
         func_name=(
             "args_dump_capture_orchestration"
             if args_dump
@@ -88,7 +100,7 @@ def build_probe(
             else "hbg_capture_orchestration"
         ),
         binary=orch,
-        children=[(0, child)],
+        children=children,
     )
 
     (build / "callable.bin").write_bytes(ctypes.string_at(int(chip.buffer_ptr()), int(chip.buffer_size())))
@@ -307,6 +319,8 @@ def _check_model_lifecycle(hbg_capture_probe, request, scenario):
         )
     result = _run_capture_probe([binaries[0], device, str(scenario), *binaries[1:]], run, env)
     assert result.returncode == 0, f"{result.stdout}\n{result.stderr}\nDevice logs: {logs}"
+    if scenario == 2:
+        assert "stage=kernel-graph-section rc=0" in result.stdout
     if scenario == 4:
         assert "stage=reject-duplicate-capture-launch rc=0" in result.stdout
     if scenario == 5:
@@ -332,6 +346,7 @@ def _check_model_lifecycle(hbg_capture_probe, request, scenario):
         assert "partial-capture core=1 cpu=0 after=0 boundary=0 conflict=107032 launch=107032" in result.stdout
         assert "stage=partial-capture-stops-submission rc=0" in result.stdout
         assert "finalize-after-last-use rc=107032 expected=107032" in result.stdout
+        assert result.stdout.count("stage=kernel-inline-packet rc=0") == 1
     if scenario in (12, 13):
         _check_fault_recovery(scenario, platform, result.stdout, logs)
     captures = 2 if 7 <= scenario <= 11 else 1
@@ -348,6 +363,7 @@ def _check_model_lifecycle(hbg_capture_probe, request, scenario):
     assert (
         f"hbg_capture PASS scenario={scenario} replays={replays} prepare={captures} launch={captures}" in result.stdout
     )
+    return result.stdout
 
 
 if __name__ == "__main__":

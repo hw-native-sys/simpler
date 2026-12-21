@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstring>
+#include <vector>
 
 #include "common/launch_entry_args.h"
 #include "host_build_graph/shared_memory.h"
@@ -36,7 +37,23 @@ inline bool pool_contains(const T *pool, uint64_t used, const T *data, int32_t c
     return index <= used && static_cast<uint64_t>(count) <= used - index;
 }
 
-inline sm_layout::SegmentOffsets layout(const char *source, uint64_t capacity, const sm_layout::BindUsage &used) {
+// One RTS host input per ordinary Tensor. A packet that exceeds the
+// uint16_t table must still run, using the working-memory binder.
+struct PacketLayout {
+    uint64_t tensor_slots{0};
+    bool has_graph{false};
+    bool relocatable() const { return tensor_slots <= UINT16_MAX; }
+};
+
+inline uint64_t packet_argument_words(const TaskPayload &payload, bool graph) {
+    const uint64_t words = payload.scalar_count + (graph ? 0 : payload.tensor_count);
+    // Even a zero-argument ordinary call needs a valid aligned args pointer.
+    constexpr auto line = alignof(DispatchPayload) / sizeof(uint64_t);
+    return CHIP_ALIGN_UP(words == 0 && !graph ? 1 : words, line);
+}
+
+inline sm_layout::SegmentOffsets
+layout(const char *source, uint64_t capacity, const sm_layout::BindUsage &used, PacketLayout *packet = nullptr) {
     const auto limits = sm_layout::mirror_extents(capacity);
     always_assert(
         used.submitted_tasks <= capacity && used.tensor_elems <= limits.tensor_elems &&
@@ -53,38 +70,48 @@ inline sm_layout::SegmentOffsets layout(const char *source, uint64_t capacity, c
     const auto *source_scalars = reinterpret_cast<const uint64_t *>(source + from.scalar_pool);
     const auto *source_fanins = reinterpret_cast<const int32_t *>(source + from.fanin_pool);
     uint64_t boundary_scalars = 0;
+    uint64_t packet_words = 0;
+    if (packet) *packet = {};
     for (uint64_t i = 0; i < used.submitted_tasks; ++i) {
         const auto &payload = storage[i].payload;
         always_assert(pool_contains(source_fanins, used.fanin_elems, payload.fanin_data(), payload.fanin_count));
         always_assert(pool_contains(source_tensors, used.tensor_elems, payload.tensor_data(), payload.tensor_count));
         always_assert(pool_contains(source_scalars, used.scalar_elems, payload.scalar_data(), payload.scalar_count));
-        if (storage[i].slot.task_kind == TaskKind::GRAPH) {
+        const bool graph = storage[i].slot.task_kind == TaskKind::GRAPH;
+        if (graph) {
             always_assert(static_cast<uint64_t>(payload.scalar_count) <= GRAPH_MAX_SCALAR_ARGS);
             boundary_scalars += static_cast<uint64_t>(payload.scalar_count);
         } else {
             always_assert(payload.tensor_count <= MAX_TENSOR_ARGS && payload.scalar_count <= MAX_SCALAR_ARGS);
         }
+        if (packet) {
+            packet->has_graph |= graph;
+            if (!graph) packet->tensor_slots += payload.tensor_count;
+            packet_words += packet_argument_words(payload, graph);
+        }
     }
-    // The private device snapshot requires the entire image to be a
-    // multiple of its header size, even when a pool ends on a half stride.
-    result.end = CHIP_ALIGN_UP(
-        result.scalar_pool + used.submitted_tasks * sizeof(DispatchPayload) + boundary_scalars * sizeof(uint64_t),
-        HBG_SNAPSHOT_HEADER_BYTES
-    );
+    const uint64_t argument_bytes =
+        packet ? (packet->relocatable() ? packet_words : used.scalar_elems) * sizeof(uint64_t) :
+                 used.submitted_tasks * sizeof(DispatchPayload) + boundary_scalars * sizeof(uint64_t);
+    result.end = CHIP_ALIGN_UP(result.scalar_pool + argument_bytes, HBG_SNAPSHOT_HEADER_BYTES);
     always_assert(result.end <= static_cast<uint64_t>(INT32_MAX));
     return result;
 }
 // The layout describes the validated host mirror and remains valid through prepare retries.
 inline uint64_t pack(
     const char *source, uint64_t capacity, const sm_layout::BindUsage &used, const sm_layout::SegmentOffsets &to,
-    const sm_layout::HeapRebase &heap, char *out, uint64_t device_base
+    const sm_layout::HeapRebase &heap, char *out, uint64_t device_base, bool launch_image = false,
+    std::vector<HbgImageRelocation> *relocations = nullptr
 ) {
     const auto from = sm_layout::segment_offsets(capacity);
+    always_assert(!relocations || launch_image);
+    if (relocations) relocations->clear();
     const auto copy = [&](uint64_t destination, uint64_t origin, uint64_t bytes) {
         std::memcpy(out + destination, source + origin, static_cast<size_t>(bytes));
     };
     copy(0, 0, to.storage);
     auto &tasks = reinterpret_cast<SharedMemoryHeader *>(out)->tasks;
+    tasks.initial_storage = nullptr;
     tasks.task_storage = nullptr;
     tasks.task_states = nullptr;
     copy(to.fanin_pool, from.fanin_pool, used.fanin_elems * sizeof(int32_t));
@@ -95,7 +122,7 @@ inline uint64_t pack(
     auto *tensors = reinterpret_cast<simpler::hbg::Tensor *>(out + to.tensor_pool);
     auto *fanins = reinterpret_cast<int32_t *>(out + to.fanin_pool);
     auto *arguments = reinterpret_cast<DispatchPayload *>(out + to.scalar_pool);
-    auto *boundary = reinterpret_cast<uint64_t *>(arguments + used.submitted_tasks);
+    auto *boundary = reinterpret_cast<uint64_t *>(arguments + (launch_image ? 0 : used.submitted_tasks));
 
     // Block-copy and patch ChipTaskStorage + DispatchPayload in L1-sized tiles so
     // each payload and argument vector is touched once instead of twice across L2.
@@ -111,15 +138,31 @@ inline uint64_t pack(
             const auto *input_scalars = src.scalar_data();
             const auto *input_fanins = src.fanin_data();
             auto *task_tensors = src.tensor_count == 0 ? nullptr : tensors + (input_tensors - source_tensors);
-            auto *task_scalars = graph ? boundary : arguments[i].args + src.tensor_count;
+            auto *task_scalars = (launch_image || graph) ? boundary : arguments[i].args + src.tensor_count;
+            if (relocations) {
+                const auto words = packet_argument_words(src, graph);
+                std::memset(boundary, 0, words * sizeof(uint64_t));
+                if (!graph) {
+                    // RTS fills absolute descriptor addresses at the final packet base.
+                    // The child kernel sees the usual [Tensor*, ..., scalar, ...] ABI.
+                    task_scalars += src.tensor_count;
+                    for (int32_t j = 0; j < src.tensor_count; ++j) {
+                        relocations->push_back(
+                            {static_cast<uint32_t>(reinterpret_cast<char *>(boundary + j) - out),
+                             static_cast<uint32_t>(reinterpret_cast<char *>(task_tensors + j) - out)}
+                        );
+                    }
+                }
+                boundary += words;
+            }
             dst.bind_regions(
                 task_tensors, task_scalars, src.fanin_count == 0 ? nullptr : fanins + (input_fanins - source_fanins)
             );
             if (src.scalar_count != 0)
                 std::memcpy(task_scalars, input_scalars, static_cast<size_t>(src.scalar_count) * sizeof(uint64_t));
-            if (graph) {
-                std::memset(&arguments[i], 0, sizeof(DispatchPayload));
-                boundary += src.scalar_count;
+            if (launch_image || graph) {
+                if (!launch_image) std::memset(&arguments[i], 0, sizeof(DispatchPayload));
+                if (!relocations) boundary += src.scalar_count;
             } else {
                 const uint64_t tensor_dev_base =
                     src.tensor_count == 0 ?

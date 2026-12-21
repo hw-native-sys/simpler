@@ -75,6 +75,12 @@ struct HbgImageReference {
     uint64_t image_offset;
 };
 
+// Host-only RTS fixup. Both byte offsets start at the first image byte after HbgExecutionImage.
+struct HbgImageRelocation {
+    uint32_t addr_offset;
+    uint32_t data_offset;
+};
+
 // The snapshot and then reference_count HbgImageReference records follow this header.
 struct HbgExecutionImage {
     uint64_t working_address;

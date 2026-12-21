@@ -20,24 +20,24 @@ percounter_calendar_table(const __gm__ uint8_t *image, uint64_t bytes, uint32_t 
     return reinterpret_cast<const __gm__ T *>(image + offset);
 }
 
+// A failed producer cannot publish DONE. AICPU must keep the launch packet
+// alive until its readers retire, so a blocked peer must observe EXIT even
+// before the operator watchdog fires. Keep short waits off the lifecycle word.
+inline constexpr uint32_t CALENDAR_EXIT_POLL_INTERVAL = 256;
+
 template <typename Ready>
 inline __aicore__ bool percounter_calendar_wait(const LaneConfig &cfg, Ready ready, const uint32_t &retry_cycles = 0) {
     uint32_t pending = 0;
-#if !defined(__CCE_AICORE__)
-    uint64_t last_exit_poll = 0;
-#endif
     while (!ready()) {
         ++pending;
-#if !defined(__CCE_AICORE__)
-        // Simulated cores are host threads, so EXIT must wake a blocked thread
-        // cooperatively. On-device execution has an operator watchdog.
-        if (percounter_exit_signalled(cfg, last_exit_poll)) {
+        if (__builtin_expect(pending % CALENDAR_EXIT_POLL_INTERVAL == 0, false) &&
+            (percounter_soc_sram_read(*cfg.lifecycle_notify) & AICORE_LIFECYCLE_EXIT_BIT)) {
             if constexpr (profile_compiled) {
                 if (cfg.scalar != nullptr) cfg.scalar->poll_loops += pending;
             }
             return false;
         }
-#else
+#if defined(__CCE_AICORE__)
         if (retry_cycles != 0 && pending > 2) {
             const uint64_t retry_start = get_sys_cnt_aicore();
             while (get_sys_cnt_aicore() - retry_start < retry_cycles) {}
@@ -981,8 +981,11 @@ inline __aicore__ bool percounter_calendar_predicate(
     const LaneConfig &cfg, const __gm__ CalendarExecutionExtra &extra, SchedulerPredicateResult &result
 ) {
     const auto evaluate = [&]() __aicore__ {
-        const auto address = percounter_gm_read_immutable_word(&extra.predicate_address);
-        return scheduler_evaluate_task_predicate(reinterpret_cast<__gm__ SchedulerDispatchPredicate *>(address));
+        const auto reference = percounter_gm_read_immutable_word(&extra.predicate_address);
+        if (reference == 0) return SchedulerPredicateResult::MALFORMED;
+        return scheduler_evaluate_task_predicate(
+            reinterpret_cast<__gm__ SchedulerDispatchPredicate *>(cfg.argument_base + reference)
+        );
     };
     if (!extra.shared_predicate) {
         result = evaluate();
@@ -1205,7 +1208,7 @@ inline __aicore__ void percounter_observe_calendar_range(__gm__ void *begin, __g
 // The block context becomes live at each call.
 struct CalendarLocalCall {
     PercounterKernelFunc kernel;
-    __gm__ int64_t *arguments;
+    uint64_t argument_reference;  // Startup windows bind before START publishes the base.
     uint64_t done;
     // The low half of each 32-bit field matches the SSBUF block
     // context. Its high halves are private to this interpreter.
@@ -1268,9 +1271,9 @@ static inline __aicore__ uint32_t percounter_prefetch_window(
 // binding. A speculative load can fall back to normal dispatch after START.
 template <bool Trace = false>
 static inline __aicore__ uint32_t percounter_bind_window(
-    const __gm__ uint8_t *base, const __gm__ CalendarExecutionRow *rows, uint32_t count, uint64_t prefetched_entry,
-    bool arguments_prefetched, CalendarLocalCall *calls, uint64_t *first_prefetch = nullptr,
-    const LaneConfig *profile = nullptr, uint64_t *entries = nullptr, uint32_t skip = 0
+    const LaneConfig &cfg, const __gm__ uint8_t *base, const __gm__ CalendarExecutionRow *rows, uint32_t count,
+    uint64_t prefetched_entry, bool arguments_prefetched, CalendarLocalCall *calls, uint64_t *first_prefetch = nullptr,
+    uint64_t *entries = nullptr, uint32_t skip = 0
 ) {
     uint64_t previous_entry = prefetched_entry;
     for (uint32_t i = 0; i < count; ++i) {
@@ -1279,22 +1282,20 @@ static inline __aicore__ uint32_t percounter_bind_window(
         const auto tag = row.dispatch_and_barriers;
         const auto *binding = reinterpret_cast<const __gm__ CalendarDispatch *>(base + calendar_dispatch_offset(tag));
         const uint64_t function = i == 0 && prefetched_entry ? prefetched_entry : binding->kernel_entry;
-        auto *payload = reinterpret_cast<__gm__ DispatchPayload *>(binding->args_address);
-        if (function == 0 || payload == nullptr) return i;
+        const auto reference = binding->args_address;
+        if (function == 0 || reference == 0) return i;
         if (function != previous_entry) percounter_preload_calendar_entry(function);
         previous_entry = function;
-        // Startup windows (first_prefetch != nullptr) defer all argument
-        // prefetches until START so Replica-0 lines are not fetched before
-        // AICPU restores the execution image; ordinary windows overlap
-        // argument prefetch with discovery.
+        // A startup window can read dispatch metadata before START. Only after
+        // START is the relocated base available to prefetch the argument words.
         if (first_prefetch != nullptr) {
             if (i == 0) *first_prefetch = binding->prefetch_word;
         } else if (i != 0 || !arguments_prefetched) {
-            percounter_prefetch_arguments(payload, binding->prefetch_word);
+            percounter_prefetch_arguments(cfg.argument_words(reference), binding->prefetch_word);
         }
         auto &call = calls[i];
         call.kernel = reinterpret_cast<PercounterKernelFunc>(function);
-        call.arguments = reinterpret_cast<__gm__ int64_t *>(payload->args);
+        call.argument_reference = reference;
         call.done = (row.flags & CALENDAR_EXEC_BARRIER_ONLY_COMPLETION) != 0 ? 0 : binding->done_add_cmd;
         const uint64_t block = row.block_index;
         const uint64_t blocks = row.block_count;
@@ -1326,9 +1327,8 @@ static inline __aicore__ uint32_t percounter_bind_window(
         call.control = block | (barriers << 16) | (blocks << 32) | (peer << 48);
         if constexpr (Trace) {
             entries[i] = percounter_order_entry(binding->profile_task_id, block, blocks);
-            auto &out = reinterpret_cast<__gm__ PercounterWindowTiming *>(
-                profile->task_records
-            )[*profile->profile_task_count + i + skip];
+            auto &out =
+                reinterpret_cast<__gm__ PercounterWindowTiming *>(cfg.task_records)[*cfg.profile_task_count + i + skip];
             out.bind_begin = begin;
             out.bind_end = get_sys_cnt_aicore();
         }
@@ -1401,7 +1401,7 @@ static inline __aicore__ bool percounter_issue_window(
         );
         CalendarKernelCall call{};
         call.kernel = local.kernel;
-        call.arguments = local.arguments;
+        call.arguments = reinterpret_cast<__gm__ int64_t *>(cfg.argument_words(local.argument_reference));
         const auto acquire = [&]() __aicore__ {
             // The previous MIX has signaled. Only private preparation
             // can precede this acquire. Release the next call after it.
@@ -1539,7 +1539,7 @@ static inline __aicore__ bool percounter_execute_call_window(
     const auto bound = staged ?
                            count :
                            percounter_bind_window<Trace>(
-                               base, rows, count, prefetched_entry, arguments_prefetched, calls, nullptr, &cfg, entries
+                               cfg, base, rows, count, prefetched_entry, arguments_prefetched, calls, nullptr, entries
                            );
     if (boundaries.issued && !boundaries.acquire(cfg, bound != count)) return false;
     if (bound != count) {
@@ -1579,7 +1579,7 @@ static inline __aicore__ bool percounter_execute_call_window(
             bool ignored = false;
             const auto n = percounter_prefetch_window<Trace>(cfg, start, length, base, boundaries, ignored, skip);
             if (n && percounter_bind_window<Trace>(
-                         base, start, n, 0, false, later.calls, nullptr, &cfg, later.entries, skip
+                         cfg, base, start, n, 0, false, later.calls, nullptr, later.entries, skip
                      ) == n) {
                 staged = n;
                 if (direct) early_count = n;
@@ -1970,7 +1970,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 if constexpr (PlainCalls) {
                     if (wait_count != 0 || mix_delta != 0 || pending_mix_release ||
                         (flags & CALENDAR_EXEC_SEPARATE_INPUT) != 0) {
-                        successor_arguments_prefetched = percounter_prefetch_calendar_arguments(*next_dispatch);
+                        successor_arguments_prefetched = percounter_prefetch_calendar_arguments(cfg, *next_dispatch);
                     }
                 }
 #endif
@@ -2000,7 +2000,7 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                             successor_prefetched_entry = function;
                         }
                     }
-                    successor_arguments_prefetched = percounter_prefetch_calendar_arguments(*next_dispatch);
+                    successor_arguments_prefetched = percounter_prefetch_calendar_arguments(cfg, *next_dispatch);
                 }
             }
         }

@@ -33,6 +33,7 @@
 #include "common/unified_log.h"
 #include "host_log.h"
 #include "host_build_graph/host/retained_prepare_plan.h"
+#include "host_build_graph/host/indirect_tensor.h"
 #include "host_build_graph/runtime.h"
 #include "host_build_graph/shared_memory.h"
 #include "intrinsic.h"
@@ -40,10 +41,12 @@
 #include "callable_entry.h"
 #include "image/image_pack.h"
 #include "scheduler/argument_metadata.h"
+#include "scheduler/launch_arguments.h"
 #include "calendar_args_dump.h"
 #include "calendar_cache.h"
 #include "calendar_image.h"
 #include "calendar_phase_placement.h"
+#include "calendar_seed.h"
 #include "graph_template.h"
 #include "region_plan.h"
 #include "profiling.h"
@@ -220,26 +223,34 @@ inline int checked_urma_bindings_layout(
 }
 
 struct HostPreparePlan : RetainedHostPrepareState {
+    std::vector<simpler::hbg::IndirectTensorUse> indirect_inputs;
+    simpler::hbg::CalendarCostProfile calendar_costs;
     sm_layout::SegmentOffsets device_segments{};
+    bool launch_image{false};
+    task_image::PacketLayout packet;
+    bool packet_arguments() const { return launch_image && packet.relocatable(); }
     std::map<int32_t, simpler::hbg::GraphCalendarHint> calendar_hints;
     std::vector<int32_t> phase_anchors;
 };
 
 // The scheduler reads the packed task records while it binds counters.
 struct CalendarTaskImage {
+    std::vector<HbgImageRelocation> relocations;
     void *data{nullptr};
     uint64_t bytes{0};
     int pack(const HostApi &api, const HostPreparePlan &plan, const sm_layout::HeapRebase &heap, void *device_sm) {
         bytes = plan.image_bytes;
         constexpr size_t alignment = std::max<uint64_t>(CHIP_ALIGN_SIZE, SCHEDULER_STATE_ALIGNMENT);
         static_assert(DeviceArena::kDefaultBaseAlign % alignment == 0);
-        if (api.acquire_run_image_staging(bytes, alignment, &data, 0) != 0 || data == nullptr) {
+        if (api.acquire_run_image_staging(bytes, alignment, &data, plan.launch_image ? 1 : 0) != 0 || data == nullptr) {
             LOG_ERROR("A5 HBG: staging for a %" PRIu64 "-byte task image is unavailable", bytes);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
+        if (plan.packet_arguments()) relocations.reserve(plan.packet.tensor_slots);
         const uint64_t packed = task_image::pack(
             static_cast<const char *>(plan.host_sm), plan.task_capacity, plan.bind_usage, plan.device_segments, heap,
-            static_cast<char *>(data), reinterpret_cast<uint64_t>(device_sm)
+            static_cast<char *>(data), reinterpret_cast<uint64_t>(device_sm), plan.launch_image,
+            plan.packet_arguments() ? &relocations : nullptr
         );
         always_assert(packed == plan.image_bytes);
         return 0;
@@ -582,8 +593,8 @@ inline int publish_calendar_state(
             if (!cache) {
                 for (size_t idx : ordinary_phase_positions) {
                     auto initial = std::make_shared<CalendarPlan>();
-                    if (!build_static_calendar(
-                            phases[idx].tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}
+                    if (!build_initial_outer_calendar(
+                            phases[idx], cluster_count, plan.calendar_costs, task_count, initial.get()
                         )) {
                         phase_build_ok = false;
                         break;
@@ -632,8 +643,8 @@ inline int publish_calendar_state(
                         const size_t idx = ordinary_phase_positions[s];
                         const auto &phase = phases[idx];
                         auto initial = std::make_shared<CalendarPlan>();
-                        if (!build_static_calendar(
-                                phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}
+                        if (!build_initial_outer_calendar(
+                                phase, cluster_count, plan.calendar_costs, task_count, initial.get()
                             )) {
                             phase_build_ok = false;
                             break;
@@ -865,7 +876,8 @@ inline int publish_calendar_state(
         const auto &input = inputs[id];
         if (input.graph_invocation >= 0 || input.inline_completed || input.active_mask == 0) continue;
         const auto &payload = task_image::payload(uploaded_sm, device_segments, id);
-        if ((payload.tensor_count || payload.scalar_count) && !reserve_copies(id, payload.tensor_count))
+        if (!plan.launch_image && (payload.tensor_count || payload.scalar_count) &&
+            !reserve_copies(id, payload.tensor_count))
             return PTO_RUNTIME_ERR_INTERNAL;
     }
     const uint64_t ordinary_copies_end = allocation_size;
@@ -956,6 +968,9 @@ inline int publish_calendar_state(
         std::memcpy(host_calendar + offset, &patch, sizeof(patch));
     }
     const auto address_space = simulated ? SchedulerCallableAddressSpace::HOST : SchedulerCallableAddressSpace::DEVICE;
+    const uint64_t storage_field = reinterpret_cast<uint64_t>(runtime->get_gm_sm_ptr()) +
+                                   offsetof(SharedMemoryHeader, tasks) +
+                                   offsetof(SharedMemoryTaskHeader, initial_storage);
     const uint64_t host_image = reinterpret_cast<uint64_t>(uploaded_sm);
     const uint64_t device_image = reinterpret_cast<uint64_t>(runtime->get_gm_sm_ptr());
     const auto image_address = [&](const void *address, uint64_t bytes, uint64_t &device_address) {
@@ -978,13 +993,27 @@ inline int publish_calendar_state(
         const uint32_t tensors = static_cast<uint32_t>(payload.tensor_count);
         const uint32_t scalars = static_cast<uint32_t>(payload.scalar_count);
         uint64_t arguments_address = 0;
-        const auto *arguments = reinterpret_cast<const DispatchPayload *>(
-            reinterpret_cast<const uint8_t *>(uploaded_sm) + device_segments.scalar_pool
-        );
-        if (!image_address(&arguments[id], sizeof(DispatchPayload), arguments_address)) return PTO_RUNTIME_ERR_INTERNAL;
-        if (input.has_predicate &&
-            !image_address(&payload.predicate, sizeof(payload.predicate), counters[id].predicate_address))
-            return PTO_RUNTIME_ERR_INTERNAL;
+        const DispatchPayload *arguments = nullptr;
+        if (plan.packet_arguments()) {
+            // The descriptor pool precedes the vectors. Both remain in this launch's image.
+            const uint64_t storage = host_image + device_segments.storage;
+            arguments_address = reinterpret_cast<uint64_t>(payload.scalar_data() - tensors) - storage;
+            if (input.has_predicate)
+                counters[id].predicate_address = reinterpret_cast<uint64_t>(&payload.predicate) - storage;
+        } else if (plan.launch_image) {
+            arguments_address = external.graph_storage + id * sizeof(CalendarTaskBinding);
+            if (input.has_predicate)
+                counters[id].predicate_address = arguments_address + offsetof(CalendarBoundArgs, predicate);
+        } else {
+            arguments = reinterpret_cast<const DispatchPayload *>(
+                            reinterpret_cast<const uint8_t *>(uploaded_sm) + device_segments.scalar_pool
+                        ) +
+                        id;
+            if (!image_address(arguments, sizeof(DispatchPayload), arguments_address)) return PTO_RUNTIME_ERR_INTERNAL;
+            if (input.has_predicate &&
+                !image_address(&payload.predicate, sizeof(payload.predicate), counters[id].predicate_address))
+                return PTO_RUNTIME_ERR_INTERNAL;
+        }
         uint64_t functions[PLATFORM_CORES_PER_BLOCKDIM]{};
         for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane)
             if (input.active_mask & (1U << lane)) {
@@ -994,13 +1023,19 @@ inline int publish_calendar_state(
                 );
             }
         const auto prepared = percounter_prepare_argument_metadata(
-            counters[id], functions, input.active_mask, arguments_address, arguments[id], tensors, scalars
+            counters[id], functions, input.active_mask, arguments_address, arguments, tensors, scalars
         );
         if (prepared != SchedulerGraphResult::OK) {
             LOG_ERROR(
                 "A5 HBG calendar: invalid argument metadata task=%zu status=%u", id, static_cast<unsigned>(prepared)
             );
             return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        if (plan.packet_arguments() && tensors != 0) {
+            const uint64_t distance = host_image + device_segments.storage + arguments_address -
+                                      reinterpret_cast<uint64_t>(payload.tensor_data());
+            always_assert(distance > 0 && distance <= UINT32_MAX);
+            counters[id].prefetch.tensor_distance = static_cast<uint32_t>(distance);
         }
         if (copy_offsets[id] != 0) {
             const auto first = copy_offsets[id];
@@ -1009,7 +1044,7 @@ inline int publish_calendar_state(
                 const auto offset = first + i * calendar_argument_copy_bytes(tensors);
                 calendar_copy_arguments(
                     static_cast<uint8_t *>(host_base) + offset, device_base + offset, payload.tensor_data(),
-                    arguments[id].args, tensors, scalars
+                    arguments->args, tensors, scalars
                 );
             }
         }
@@ -1023,6 +1058,7 @@ inline int publish_calendar_state(
 
     {
         auto *control = region_at<PercounterControl>(host_base, layout.control_offset);
+        control->argument_base_field = plan.packet_arguments() ? storage_field : 0;
         control->calendar_sample_armed = collect_sample;
         control->calendar_sample_complete = 0;
         if (!urma_domains.empty()) {
@@ -1182,6 +1218,11 @@ inline int publish_calendar_state(
         runtime->get_gm_sm_ptr(), image.data, image.bytes, plan.bind_usage.fanin_elems, plan.bind_usage.tensor_elems,
         plan.bind_usage.scalar_elems
     );
+    if (plan.launch_image) {
+        runtime->set_execution_image_binding(
+            sizeof(SharedMemoryHeader), {{storage_field, device_segments.storage}}, std::move(image.relocations)
+        );
+    }
     return 0;
 }
 

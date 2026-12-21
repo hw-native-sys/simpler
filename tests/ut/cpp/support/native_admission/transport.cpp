@@ -375,7 +375,10 @@ int LoadAicpuOp::BootstrapDispatcher(const void *, size_t, const void *, size_t,
 int LoadAicpuOp::Init(const std::vector<std::string> &) {
     return native_admission_transport::control().loader_start_rc;
 }
-int LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t bytes, int, const std::string &name) {
+int LoadAicpuOp::LaunchBuiltInOp(
+    rtStream_t stream, void *args, size_t bytes, int, const std::string &name,
+    const std::vector<rtHostInputInfo_t> &relocations
+) {
     auto &c = native_admission_transport::control();
     if (name == KernelNames::InitInstanceName) {
         if (args == nullptr || bytes == 0) return -1;
@@ -387,6 +390,12 @@ int LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t bytes, in
     if (name == KernelNames::RunName) {
         if (args == nullptr) return -1;
         auto &copy = c.aicpu_argument_copies.emplace_back(bytes);
+        for (const auto &rel : relocations) {
+            if (bytes < sizeof(uint64_t) || rel.addrOffset > bytes - sizeof(uint64_t) || rel.dataOffset >= bytes)
+                return -1;
+            const uint64_t pointer = reinterpret_cast<uint64_t>(copy.data() + rel.dataOffset);
+            std::memcpy(static_cast<unsigned char *>(args) + rel.addrOffset, &pointer, sizeof(pointer));
+        }
         std::memcpy(copy.data(), args, bytes);
         args = copy.data();
     }

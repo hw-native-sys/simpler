@@ -30,9 +30,11 @@
 #include "host/calendar_image.h"
 #include "host/calendar_phase_placement.h"
 #include "host/calendar_protocol_score.h"
+#include "host/calendar_seed.h"
 #include "host/graph_template.h"
 #include "scheduler/argument_replicas.h"
 #include "host_build_graph/host/graph_host_state.h"
+#include "host_build_graph/host/orch_ops.h"
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/shared_memory.h"
 #include "utils/device_arena.h"
@@ -48,6 +50,74 @@ std::vector<TaskInput> cube_tasks(const std::vector<std::vector<int32_t>> &fanin
         tasks[i].fanin_ids = fanins[i].data();
     }
     return tasks;
+}
+
+TEST(CalendarPhases, OfflineCostsSeedOnlyTheMatchingBoundTasks) {
+    DeviceArena arena;
+    auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+    ASSERT_NE(sm, nullptr);
+    std::vector<char> heap(4096);
+    OrchestratorState orch{};
+    OrchContext ctx{};
+    ctx.orchestrator = &orch;
+    simpler::hbg::CalendarCostProfile accepted;
+    ctx.calendar_costs = &accepted;
+    OrchOps ops{};
+    bind_calendar_cost_ops(ops);
+    ctx.ops = &ops;
+    auto prepare = [&](int kernel, uint32_t width, int blocks, bool vector, bool dependent) {
+        ASSERT_TRUE(orch.init(sm->sm_base, heap.data(), heap.size(), CHIP_DEFAULT_GRAPH_TASKS));
+        orch.total_cluster_count = 1;
+        orch.begin_scope();
+        CoreTaskArgs first;
+        TensorCreateInfo output(&width, 1, DataType::FLOAT32);
+        first.add_output(output);
+        const auto root = orch.submit_task(MixedKernels{1}, first).task_id();
+        ASSERT_TRUE(root.is_valid());
+        CoreTaskArgs second;
+        second.launch_spec.set_block_num(blocks);
+        if (dependent) second.set_dependencies(&root, 1);
+        const auto kernels = vector ? MixedKernels{INVALID_KERNEL_ID, kernel} : MixedKernels{kernel};
+        ASSERT_TRUE(orch.submit_task(kernels, second).task_id().is_valid());
+        orch.end_scope();
+    };
+    prepare(2, 16, 1, false, false);
+    auto profile = ctx.ops->calendar_cost_profile(&ctx);
+    ASSERT_EQ(profile.task_cycles.size(), 2U);
+    profile.task_cycles = {2, 100};
+    profile.fill_wait_gaps = true;
+    ASSERT_TRUE(ctx.ops->set_calendar_costs(&ctx, profile));
+    profile.task_cycles[1] = 0;
+    const std::vector<std::vector<int32_t>> fanins(2);
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(cube_tasks(fanins), {}, &phases));
+    CalendarPlan seeded;
+    ASSERT_TRUE(build_initial_outer_calendar(phases.front(), 1, accepted, 2, &seeded));
+    ASSERT_EQ(seeded.rows.size(), 2U);
+    EXPECT_EQ(percounter_order_task_id(seeded.rows.front().entry), 1);
+    // An additional submission after the setter invalidates even a copied profile.
+    CalendarPlan late;
+    ASSERT_TRUE(build_initial_outer_calendar(phases.front(), 1, accepted, 3, &late));
+    EXPECT_EQ(percounter_order_task_id(late.rows.front().entry), 0);
+    ASSERT_FALSE(ctx.ops->set_calendar_costs(&ctx, profile));
+    CalendarPlan cold;
+    ASSERT_TRUE(build_initial_outer_calendar(phases.front(), 1, accepted, 2, &cold));
+    ASSERT_EQ(cold.rows.size(), 2U);
+    EXPECT_EQ(percounter_order_task_id(cold.rows.front().entry), 0);
+    profile.task_cycles[1] = 100;
+    ctx.callable_content_hash = 9;
+    EXPECT_FALSE(ctx.ops->set_calendar_costs(&ctx, profile));
+    ctx.callable_content_hash = 0;
+    ASSERT_TRUE(ctx.ops->set_calendar_costs(&ctx, profile));
+    orch.sm_header->tasks.storage_at(0).slot.task_kind = TaskKind::GRAPH;
+    EXPECT_TRUE(ctx.ops->calendar_cost_profile(&ctx).task_cycles.empty());
+    EXPECT_FALSE(ctx.ops->set_calendar_costs(&ctx, profile));
+    for (int change = 0; change < 5; ++change) {
+        prepare(change == 0 ? 3 : 2, change == 1 ? 32 : 16, change == 2 ? 2 : 1, change == 3, change == 4);
+        EXPECT_FALSE(ctx.ops->set_calendar_costs(&ctx, profile));
+        EXPECT_TRUE(accepted.task_cycles.empty());
+        EXPECT_FALSE(orch.is_fatal());
+    }
 }
 
 TEST(CalendarPhases, TimingTagsDoNotSelectCounterWaits) {
@@ -369,6 +439,31 @@ CalendarPhase wave_phase(std::vector<Wave> waves, bool barriers = true) {
     }
     calendar_phase_detail::bind_fanins(phase);
     return phase;
+}
+
+TEST(CalendarPhases, OfflineCostsFillWaitGapsAndKeepFullSyncMixBlocksStable) {
+    const auto gap = wave_phase({vector_wave(1), cube_wave(1, {0}), cube_wave(1), vector_wave(1, {1}), cube_wave(1)});
+    simpler::hbg::CalendarCostProfile profile{1, {2, 2, 5, 5, 1}};
+    CalendarPlan ordinary, filled;
+    ASSERT_TRUE(build_initial_outer_calendar(gap, 1, profile, 5, &ordinary));
+    profile.fill_wait_gaps = true;
+    ASSERT_TRUE(build_initial_outer_calendar(gap, 1, profile, 5, &filled));
+    // Cube 4 fits the wait for the producer of cube 1. The longer cube 2 does not.
+    EXPECT_EQ(percounter_order_task_id(ordinary.rows.front().entry), 2);
+    EXPECT_EQ(percounter_order_task_id(filled.rows.front().entry), 4);
+    EXPECT_EQ(percounter_order_task_id(filled.rows[1].entry), 1);
+
+    const auto mix = wave_phase({cube_wave(1), mix_wave(2, {0}, true)});
+    profile.task_cycles = {20, 10};
+    for (bool stable : {true, false}) {
+        profile.stable_mix_blocks = stable;
+        CalendarPlan plan;
+        ASSERT_TRUE(build_initial_outer_calendar(mix, 2, profile, 2, &plan));
+        ASSERT_EQ(plan.rows.size(), 7U);
+        const auto entry = plan.rows[plan.indices[1]].entry;
+        ASSERT_EQ(percounter_order_task_id(entry), 1);
+        EXPECT_EQ(percounter_order_block_idx(entry), stable ? 1 : 0);
+    }
 }
 
 TEST(CalendarPhases, ReservesFullMixStartAheadOfOverlappingSideWave) {
