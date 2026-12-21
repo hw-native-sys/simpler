@@ -32,6 +32,7 @@ public:
     void drain(double timeout_s);
     void fail(const std::string &reason);
     void bind_parent(int rank);
+    bool has_parent_route() const noexcept override { return parent_rank_ >= 0; }
     void send_to_parent(int tag, std::vector<uint8_t> bytes, double timeout_s);
     std::optional<std::pair<int, std::vector<uint8_t>>> receive_from_parent(double timeout_s, bool health);
     bool request_scheduler_abort();

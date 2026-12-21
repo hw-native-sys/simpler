@@ -75,6 +75,7 @@ bool claim_for_dispatch(TaskSlotState &s);
 class SchedulerTransportProgress {
 public:
     virtual ~SchedulerTransportProgress() = default;
+    virtual bool has_parent_route() const noexcept { return false; }
     virtual void scheduler_started() noexcept = 0;
     virtual void scheduler_stopped() noexcept = 0;
     virtual void poll() noexcept = 0;
@@ -106,6 +107,8 @@ public:
         // Production workers expose exactly one whole-run FIFO head. Tests
         // that omit this callback retain the legacy unpartitioned queue path.
         std::function<RunId()> active_run_cb;
+        // Only an intermediate MPI scheduler owns a single parent request.
+        std::function<uint32_t(RunId)> nested_depth_cb;
         // All preparable successors in FIFO order.
         std::function<std::vector<RunId>()> preparable_runs_cb;
         std::function<RunId()> preparation_ordered_run_cb;
@@ -221,6 +224,7 @@ private:
     void release_active_cohort_if_ready(RunId active_run, const NextLevelGroupDispatchResult &group_result);
     void dispatch_preparable_next_level();
     void stage_preparable_run(RunId run_id);
+    void stage_nested_singles(RunId run_id);
     bool can_stage_on_worker(RunId run_id, WorkerThread *worker, int32_t worker_id) const;
     NextLevelGroupDispatchResult
     dispatch_next_level_group(const std::optional<RunId> &run_snapshot, bool prepare_only = false);

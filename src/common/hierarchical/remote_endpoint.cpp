@@ -2003,7 +2003,7 @@ size_t RemoteL3Endpoint::available_staging_transport() {
     return WorkerEndpoint::available_request_transport();
 }
 
-bool RemoteL3Endpoint::activate_progress(RunId run_id) {
+bool RemoteL3Endpoint::activate_dispatch(RunId run_id, uint64_t dispatch_id) {
     std::lock_guard<std::mutex> lock(command_mu_);
     if (progress_stop_requested_) return false;
     if (staged_tasks_.empty() || staged_tasks_.front().run_id != run_id || control_active_ || pending_lease_reply_ ||
@@ -2011,8 +2011,12 @@ bool RemoteL3Endpoint::activate_progress(RunId run_id) {
         return false;
     auto &front = staged_tasks_.front();
     using Phase = StagedTask::Phase;
+    if (dispatch_id && dispatch_id != front.dispatch.dispatch_id) return false;
     if (front.cancelled || front.phase == Phase::AWAITING_ACK || front.phase == Phase::QUEUED) return false;
     if (pending_task_.occupied) {
+        // A Run-wide acceptance fence would include our own successors.
+        // Use this endpoint's actual predecessor launch receipt instead.
+        if (pending_task_.run_id == run_id && !pending_task_.launch_reported) return false;
         auto &staged = front;
         if (staged.phase == Phase::PREPARED) {
             const remote_l3::FrameHeader header{
@@ -2133,6 +2137,11 @@ bool RemoteL3Endpoint::progress_staged_task(WorkerEndpointProgress &progress) {
                 };
                 if (staged.phase != Phase::LOCAL) {
                     if (staged.phase != Phase::CANCEL_SENT) {
+                        // A launched successor may wait on its predecessor's device event.
+                        // Keep its retirement behind PEER_CANCEL even when send credit runs out.
+                        if (pending_task_.run_id == staged.run_id && pending_task_.peer_cancel_requested &&
+                            !pending_task_.peer_cancel_sent)
+                            continue;
                         if (!transport_->try_submit_staging_frame(remote_l3::encode_frame(header, {}))) continue;
                         if (pending_task_.posted() && it == staged_tasks_.begin() && staged.phase == Phase::VALIDATED)
                             pending_task_.cancelling_promotion = staged.dispatch.dispatch_id;
@@ -2226,6 +2235,7 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
     progress.completion.task_slot = dispatch.task_slot;
     progress.completion.group_index = dispatch.group_index;
     auto &stage = pending_task_.stage;
+    const bool cancelled = caps_.kind == WorkerEndpointKind::REMOTE_L2 && pending_task_.peer_cancel_requested;
     const auto finish = [&] {
         // Retained views and an unconfirmed CLOSE both keep their reservation.
         if (stage.ownership != StageOwnership::NONE) {
@@ -2253,7 +2263,7 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
         }
         if (stage.phase != StagePhase::TASK) {
             if (!advance_stage()) return false;
-            if (stage.succeeded && stage.error.empty()) {
+            if (stage.succeeded && stage.error.empty() && !cancelled) {
                 for (const auto &v : stage.views)
                     if (v.range.writes)
                         copy_host_view(
@@ -2264,7 +2274,8 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
                 progress.completion.outcome = EndpointOutcome::SUCCESS;
             } else {
                 progress.completion.outcome = EndpointOutcome::TASK_FAILURE;
-                progress.completion.error_message = stage.error;
+                progress.completion.error_message =
+                    cancelled && stage.error.empty() ? "cancelled staged Host task" : stage.error;
             }
             finish();
             return true;
@@ -2338,16 +2349,20 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
             reply.payload.data(), reply.payload.size(), sequence, writeback_size,
             transport_->reports_task_capacity() ? &capacity : nullptr
         );
+        // A late success proves retirement but cannot commit a cancelled L2's Host output.
         if (stage.token) {
             command_lane_.finish_reply(sequence);
             pending_task_.sequence = 0;
             stage.capacity = std::min(capacity, caps_.max_inflight_tasks);
-            stage.succeeded = decoded.error_code == 0;
+            stage.succeeded = decoded.error_code == 0 && !cancelled;
             stage.error = decoded.error_message;
             stage.phase = stage.succeeded ? StagePhase::DOWNLOAD : StagePhase::RELEASE;
             return false;
         }
-        if (decoded.error_code == 0) {
+        if (cancelled && decoded.error_code == 0) {
+            progress.completion.outcome = EndpointOutcome::TASK_FAILURE;
+            progress.completion.error_message = "cancelled MPI L2 task";
+        } else if (decoded.error_code == 0) {
             size_t offset = 0;
             for (const auto &writeback : pending_task_.host_writebacks) {
                 const auto *source = decoded.host_writeback.data() + offset;

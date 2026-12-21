@@ -312,6 +312,11 @@ void Worker::init() {
     cfg.active_run_cb = [this] {
         return orchestrator_.dispatchable_run_id();
     };
+    if (transport_progress_ && transport_progress_->has_parent_route()) {
+        cfg.nested_depth_cb = [this](RunId id) {
+            return orchestrator_.nested_depth(id);
+        };
+    }
     cfg.preparable_runs_cb = [this] {
         return orchestrator_.preparable_run_ids();
     };
