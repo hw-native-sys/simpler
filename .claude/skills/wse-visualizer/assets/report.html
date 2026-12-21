@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>L1_SWA · Simpler #3778</title>
+<style>
+* { box-sizing:border-box }
+body { background:#f4f6f9; color:#192f43; font:15px/1.6 system-ui,sans-serif; margin:0 }
+main { max-width:1250px; margin:auto; padding:32px 3% }
+nav,.line,.legend { display:flex; align-items:center; flex-wrap:wrap; gap:10px }
+nav,.line { justify-content:space-between }
+nav b,h2 span,.green { color:#05796e }
+nav b { font:700 13px monospace; letter-spacing:1px }
+h1 { font-size:clamp(24px,3vw,40px); margin:20px 0 4px }
+h2 { font-size:21px; margin:0 }
+h3 { margin:5px 0 }
+p { color:#4a6075; margin:8px 0 }
+section { margin:34px 0 }
+a { color:#1259ae; text-decoration:none }
+a:hover { text-decoration:underline }
+button,select { font:inherit; font-size:14px; padding:7px 10px; border:1px solid #c7d6e5; border-radius:8px;
+  color:inherit; background:white; cursor:pointer; max-width:100% }
+button[aria-pressed=true],button:hover { background:#162e46; color:white }
+#summary { margin:16px 0; padding:12px 0; border-block:1px solid #ccd9e6; gap:20px }
+.grid { display:grid; grid-template-columns:minmax(0,5fr) minmax(0,3fr); gap:16px; align-items:start; margin-top:14px }
+.card { background:white; border:1px solid #dbe3ed; padding:16px; border-radius:14px; min-width:0 }
+aside { position:sticky; top:12px }
+.scroll { overflow:auto }
+table { width:100%; text-align:right; border-collapse:collapse; white-space:nowrap; font-variant-numeric:tabular-nums }
+th,td { padding:8px; border-bottom:1px solid #e7edf4 }
+th:first-child,td:first-child { text-align:left }
+th { background:#f4f7fb; font-size:13px }
+tr.active,.hot { background:#d9f3ee; color:#005d57 }
+#graph { width:100%; max-width:650px; min-width:0; margin:10px auto }
+svg { display:block; width:100%; font:600 13px system-ui }
+.node { cursor:pointer }
+.node rect { fill:#f0f5fe; stroke:#92afe2 }
+.node.comm rect { fill:#fff3e9; stroke:#d78942 }
+.node.selected rect,.node:focus rect { stroke:#152e47; stroke-width:3px }
+.node text { fill:#132e49 }
+.edge { font-size:12px; stroke:white; stroke-width:5px; paint-order:stroke }
+.matrix { font:12px monospace; text-align:center }
+.matrix th,.matrix td { padding:5px 2px; min-width:30px }
+.matrix th:not(:first-child) { writing-mode:vertical-rl }
+.matrix button { padding:3px; font:inherit }
+.owners { word-spacing:4px; color:#425975; overflow-wrap:anywhere }
+.mini { font-size:13px }
+#maps { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; margin-top:16px }
+.chip { display:grid; grid-template-columns:repeat(6,1fr); gap:4px; margin-top:6px }
+.cell { background:#edf1f5; color:#6a7889; border-radius:4px; text-align:center; font:12px/26px monospace }
+.local,.near,.far { color:white; padding:1px 4px; border-radius:4px }
+.local { background:#08796e }
+.near { background:#2262a3 }
+.far { background:#a94d0b }
+.dest { outline:2px solid #152e47; outline-offset:1px }
+.bar { height:10px; display:flex; min-width:90px }
+.bar i { padding:0; border-radius:0 }
+@media(max-width:850px) {
+  main { padding-top:15px }
+  .grid { grid-template-columns:minmax(0,1fr) }
+  aside { position:static }
+  .card { padding:10px }
+  #maps { grid-template-columns:minmax(0,1fr) }
+  .legend { gap:6px }
+  svg { font-size:17px }
+  .edge { font-size:16px }
+  .node text { font-size:16px }
+}
+</style>
+</head>
+<body>
+<main>
+<nav><b>SIMPLER / DSv4.1 / <a href="https://github.com/hw-native-sys/simpler/pull/3778">PR #3778 ↗</a></b>
+<div class="legend"><a href="#dag">依赖与数据</a><a href="#traffic">核映射</a><a href="#audit">证据</a></div></nav>
+<h1>L1_SWA 的任务依赖与跨核数据流</h1>
+<p>8 个 Token · 64 个 Head · 4 个 Device × 30 核 × 4 PE · <code id="sha"></code></p>
+<p>Engram 写回 HC 残差。两条投影分支分别准备 Query 和私有 Window，汇合后执行滑窗注意力。</p>
+<div id="summary" class="legend"></div>
+<section id="dag">
+<div class="line"><h2><span>01</span>　计算分支与数据依赖</h2>
+<div class="legend" id="modes"><button>张量流向</button><button>任务依赖</button><button>完整依赖矩阵</button></div></div>
+<div class="grid">
+<div class="card">
+<div class="line"><small id="key"></small><select id="device" aria-label="查看 Device"></select></div>
+<div class="scroll"><div id="graph"></div></div>
+</div>
+<aside class="card">
+<div id="detail" aria-live="polite"></div>
+<hr>
+<p>蓝色节点为计算任务，橙色为通信任务。计算任务也可能读取远端分片。</p>
+<p>K1 等待 K229，量化输入来自 K201。K216 等待 K20，Query 来自 K17。调度边与张量流向分别核对。</p>
+<p>点击节点查看任务、源码及核序列。矩阵的行表示前驱，列表示后继。</p>
+</aside>
+</div>
+</section>
+<section id="traffic">
+<h2><span>02</span>　跨算子搬运与核映射</h2>
+<p>按有效分片 × 接收次数推算逻辑字节数。只统计下列边界的读取，排除算子内部集合通信、同步开销和 Host 初始化。链路实测流量未知。</p>
+<div class="card scroll"><table>
+<thead><tr><th>边界 / 动作</th><th>接收角色</th><th>同核 B</th><th>同设备异核 B</th><th>跨设备 B</th><th>合计 B</th><th>来源占比</th></tr></thead>
+<tbody id="moves"></tbody></table></div>
+<div class="grid">
+<div class="card">
+<div class="line"><h3 id="route"></h3><select id="receiver" aria-label="接收角色"></select></div>
+<p id="rule"></p><p id="slice"></p>
+<div class="legend mini"><span class="local">同核源</span><span class="near">同设备源</span><span class="far">跨设备源</span><span class="dest">接收核</span></div>
+<div id="maps"></div>
+</div>
+<div class="card"><h3>设备间逻辑字节数</h3><p>行是来源，列是接收方。对角线包含同核读取。</p>
+<div class="scroll"><table id="bytes"></table></div>
+<p>全部接收角色合计。核格按本地编号排列，灰色表示未参与当前所选读取。</p>
+<p>同一核可承担多个角色。K244 只统计需要补读 count 的 Down 角色，Up 复用同址激活。</p></div>
+</div>
+</section>
+<section id="audit"><h2><span>03</span>　仿真与源码证据</h2>
+<div class="card"><h3 class="green" id="checks"></h3><p id="events"></p>
+<div class="scroll"><table><thead><tr><th>逻辑 Device</th><th>物理编号</th><th>Tasks</th><th>Blocks</th><th>直接依赖</th><th>约简后</th></tr></thead><tbody id="proof"></tbody></table></div>
+<p>原始数值检查取自 evidence.json。Host 事件核对 measurement.json，Task 和直接边取自各 rank 的 deps.json，核序列按 chip_swimlane_records.json 的 KERNEL_BEGIN 还原。每个 Block 已核对 4 个 PE。</p>
+<div id="links" class="legend"></div></div>
+</section>
+</main>
+<script type="application/json" id="data">__REPORT_DATA__</script>
+<script>
+const $ = id => document.getElementById(id)
+const {summary:s, checks, ranks, sources, routes, revision, base, communication} = JSON.parse($('data').textContent)
+const nodes = {
+  104: ["Engram", 0, 0],
+  201: ["HC 归一化", 0, 1],
+  229: ["Hidden 收集", 1, 2],
+  1: ["QA 投影", -1, 3],
+  18: ["KV 投影", 1, 3],
+  14: ["QA Norm", -1, 4],
+  20: ["KV 更新准备", 1, 4],
+  226: ["QR 收集", -1, 5],
+  17: ["Q 投影", -1, 6],
+  216: ["Query 重排", -1, 7],
+  221: ["Window 更新", 1, 7],
+  134: ["SWA 注意力", 0, 8],
+  26: ["WO 输入", 0, 9],
+  101: ["WO 投影", 0, 10],
+  234: ["HC 融合", 0, 11],
+  238: ["Gate 路由", 0, 12],
+  244: ["FFN 专家", 0, 13],
+}
+const flow = [
+  [104, 201, "HC 输入", "80 × [8,256] BF16 残差写回"],
+  [201, 1, "本核量化", "QA 输入和 scales"],
+  [201, 229, "norm", "80 × [8,64] BF16"],
+  [229, 18, "Hidden", "40 × [8,128] BF16"],
+  [1, 14, "QA", "本地 [8,1280] BF16"],
+  [14, 226, "QR", "80 × (128 B codes + 4 B scales)"],
+  [226, 17, "QR 副本", "每个 Head 10,560 B"],
+  [18, 20, "kv_sum", "32 份有效分片和旋转参数"],
+  [17, 216, "Query", "64 × [8,512] BF16"],
+  [20, 221, "更新分片", "32 × (128 B codes + 8 B scales)"],
+  [216, 134, "Q", "每核 [32,512] BF16"],
+  [221, 134, "Window", "本核 [256,544] 历史区，只更新 8 行"],
+  [134, 26, "注意力输出", "16 个 Lane 0 根核拆给 64 个 Head"],
+  [26, 101, "量化包", "64 × 33,792 B，按 Head 就地复用"],
+  [101, 234, "投影结果", "80 × [8,64] BF16"],
+  [104, 234, "残差", "Engram 写回的残差保留在原核"],
+  [1, 234, "系数", "本地 [8,24] FP32"],
+  [234, 238, "Xffn", "本地打分，4 个分发根核另读全部分片"],
+  [238, 244, "dispatch", "Up 就地复用，只有 Down 的角色补读 count"],
+]
+const link = (path, label) => `<a target="_blank" rel="noopener" href="https://github.com/hw-native-sys/simpler/blob/${revision}/${base}/${path}">${label} ↗</a>`
+const seq = n => Array.from({length:n}, (_, i) => i)
+const fmt = n => n.toLocaleString('en-US')
+const sum = values => values.reduce((a,b) => a+b, 0)
+const row = values => '<tr>' + values.map(v => '<td>'+v+'</td>').join('') + '</tr>'
+const site = ([d,c]) => 'D'+d+' · C'+c
+const rank = () => ranks[$('device').selectedIndex]
+const kernel = tid => rank().tasks[tid].kernels[0]
+const task = k => Object.keys(rank().tasks).find(id => kernel(id) === k)
+let mode = 0, selected = 134, current
+$('sha').textContent = revision.slice(0,9)
+$('summary').innerHTML = [s.runs+' Run', s.dispatches+' 次 Device 下发', s.tasks+' Tasks',
+  fmt(s.blocks)+' Blocks', checks+' 项检查通过'].map(v => '<strong>'+v+'</strong>').join('')
+$('device').replaceChildren(...ranks.map((r,i) => new Option('D'+i+' · 物理 '+r.device)))
+$('checks').textContent = 'L1 · with_engram　'+checks+' / '+checks+' 项通过'
+$('events').textContent = `Host 提交 ${s.host_submissions} 次 · NEXT_LEVEL 组 ${s.next_level} 个 · 等待 ${s.completion_waits} 次 · 计算 ${s.compute} · 通信 ${s.communication} · Directory ${s.directory} · Bind ${s.bind} · Copy ${s.copy}`
+$('proof').innerHTML = ranks.map((r,d) => row(['D'+d, r.device, Object.keys(r.tasks).length,
+  sum(Object.values(r.tasks).map(t => t.owners.length)), r.edges.length, r.reduced.length])).join('')
+$('links').innerHTML = [link('layers/sources.py','层号规则'), link('layers/l0_swa/program.py','整层入口'),
+  link('cases/layers/l0_swa/runner.py','采集验证'), link('cases/layers/l0_swa/tensor-shapes.md','张量契约'),
+  link('common/deployment.py','专家布局')].join(' ')
+
+function detail() {
+  const [title] = nodes[selected], [op, file] = sources[selected]
+  const id = task(selected), owners = rank().tasks[id].owners
+  const peers = i => rank().edges.filter(e => e[i] == id).map(e => 'K'+kernel(e[1-i])).join(' · ') || '无'
+  const tensors = flow.filter(([a,b]) => a===selected || b===selected)
+  $('detail').innerHTML = `<h3>K${selected}　${title}</h3>${link('operators/'+op+'/kernels/'+file,op)}
+    <p>Task ${id} · ${owners.length} Blocks</p><b>直接前驱</b>　${peers(1)}<br><b>直接后继</b>　${peers(0)}
+    <h3>张量交接</h3>` + tensors.map(([a,b,name,desc]) =>
+      `<p><b>K${a} → K${b}　${name}</b><br>${desc}</p>`).join('') +
+    '<b>Block 顺序对应的本地核</b><p class="owners">'+owners.join(' ')+'</p>'
+  const route = routes.find(r => r.k===selected)
+  if (route) {
+    const a = document.createElement('a')
+    a.href = '#traffic'
+    a.textContent = '查看对应核映射 ↓'
+    a.onclick = () => selectRoute(route)
+    $('detail').append(a)
+  }
+}
+
+function matrix() {
+  const ids = Object.keys(rank().tasks).map(Number)
+  const hot = new Set(rank().edges.map(pair => pair.join(',')))
+  const head = ids.map(i => '<th>K'+kernel(i)+'</th>').join('')
+  return '<table class="matrix"><tr><th>↓ →</th>'+head+'</tr>'+ids.map(i =>
+    `<tr><td><button data-k="${kernel(i)}">K${kernel(i)}</button></td>` + ids.map(j =>
+      hot.has(i+','+j) ? `<td class="hot" title="K${kernel(i)} → K${kernel(j)}">●</td>` : '<td>·</td>'
+    ).join('')+'</tr>').join('')+'</table>'
+}
+
+function diagram() {
+  const x = k => 310 + nodes[k][1]*165, y = k => 30 + nodes[k][2]*79
+  const edges = mode ? rank().reduced.map(([a,b]) => [kernel(a),kernel(b),'']) : flow
+  const paths = edges.map(([a,b,label]) => {
+    const bypass = b===234 && a!==101
+    const color = mode ? '#356fae' : bypass ? '#7754ae' : routes.some(r => r.k===b) ? '#ab520e' : '#08796e'
+    let tx = (x(a)+x(b))/2, ty = (y(a)+y(b))/2
+    let path = `M${x(a)} ${y(a)+21} V${ty} H${x(b)} V${y(b)-23}`
+    if (bypass) {
+      tx = a===104 ? 564 : 47
+      path = `M${x(a)} ${y(a)} H${tx} V${y(b)} H${x(b)+(a===104?72:-72)}`
+    } else if (y(a)===y(b)) {
+      path = `M${x(a)+70} ${ty} H${x(b)-72}`
+    } else if (a===20 && b===216) {
+      path = `M${x(a)} ${y(a)+21} V${y(b)-39} H${x(b)+90} V${y(b)} H${x(b)+72}`
+    }
+    return `<path d="${path}" stroke="${color}" fill="none" stroke-width="1.6" marker-end="url(#arrow)"/>
+      <text x="${tx}" y="${ty+4}" class="edge" fill="${color}">${label}</text>`
+  }).join('')
+  return `<svg viewBox="0 0 620 1090" text-anchor="middle">
+    <defs><marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
+      <path d="M0 0 L6 3 L0 6 Z" fill="#476778"/></marker></defs>${paths}` +
+    Object.keys(rank().tasks).map(kernel).map(k =>
+      `<g role="button" tabindex="0" class="node ${communication.includes(k)?'comm':''} ${selected===k?'selected':''}"
+        data-k="${k}" transform="translate(${x(k)},${y(k)})"><rect x="-70" y="-21" width="140" height="42" rx="9"/>
+        <text y="-2">${nodes[k][0]}</text><text y="14">K${k}</text></g>`).join('')+'</svg>'
+}
+
+function render() {
+  $('key').textContent = ['绿色同核 · 橙色含跨核读取 · 紫色旁路','传递约简 · 保留相同可达性','全部直接依赖 · 行 → 列'][mode]
+  Array.from($('modes').children).forEach((b,i) => b.setAttribute('aria-pressed',i===mode))
+  $('graph').innerHTML = mode===2 ? matrix() : diagram()
+  for (const n of $('graph').querySelectorAll('[data-k]')) {
+    n.onclick = () => {
+      selected = Number(n.dataset.k)
+      for (const el of $('graph').querySelectorAll('[data-k]')) el.classList.toggle('selected',el===n)
+      detail()
+    }
+    n.onkeydown = event => {
+      if (['Enter',' '].includes(event.key)) { event.preventDefault(); n.onclick() }
+    }
+  }
+  detail()
+}
+
+const colors = ['local','near','far']
+$('moves').innerHTML = routes.map(r => row([`<button>K${r.k}　${r.label}</button>`, r.rows.length,
+  ...r.split.map(fmt), fmt(sum(r.split)), '<div class="bar">'+r.split.map((n,i) =>
+  `<i class="${colors[i]}" style="width:${100*n/sum(r.split)}%"></i>`).join('')+'</div>'])).join('')
+
+function showReceiver() {
+  const [, [d,c], sources] = current.rows[$('receiver').selectedIndex]
+  $('slice').textContent = `${sources.length} 片 × ${fmt(current.size)} B → ${site([d,c])} · 共 ${fmt(sources.length*current.size)} B`
+  $('maps').innerHTML = ranks.map((r,i) => `<div>D${i} · 物理 ${r.device}<div class="chip">` +
+    seq(r.cores).map(j => {
+      const dest = i===d && j===c
+      const src = sources.some(([a,b]) => a===i && b===j)
+      const color = i!==d ? 'far' : dest ? 'local' : 'near'
+      return `<span title="${site([i,j])}" class="cell ${dest?'dest':''} ${src?'src '+color:''}">${j}</span>`
+    }).join('')+'</div></div>').join('')
+}
+
+const rules = {
+  229: 'KV 核 r 收集 HC 的 2r 与 2r+1 两个 norm 分片。120 核参与，40 核接收。',
+  226: '64 个 Head 分别收集全部 80 份 QR。每份含 128 B codes 和 4 B scales。',
+  216: '每个 Token 分两个半组。每组 5 个 Lane 各读取对应 32 个 Head 的一行 Query。',
+  221: '每个接收核更新 8 个槽，每槽 4 片。每片含 128 B codes 和 8 B scales，其他历史行保持原值。',
+  26: '每个 Head 取 8 个 Token 的输出。每个 Token 只读对应半组的 Lane 0 根核。',
+  238: '80 个打分角色读取同核 Xffn。4 个 Slot 分发根核各读取完整的 80 片。',
+  244: '四个 Slot 分别有 56、56、60、8 个仅执行 Down 的角色。每个角色从本 Slot 根核读取 8 B。'
+}
+function selectRoute(route) {
+  $('rule').textContent = rules[route.k]
+  current = route
+  $('route').textContent = 'K'+route.k+'　'+route.label
+  $('moves').querySelectorAll('button').forEach((b,i) => {
+    b.setAttribute('aria-pressed',routes[i]===route)
+    b.closest('tr').classList.toggle('active',routes[i]===route)
+  })
+  $('receiver').replaceChildren(...route.rows.map(([label,dst]) => new Option(label+' · '+site(dst))))
+  $('bytes').innerHTML = row(['源／目标',...ranks.map((_,i) => 'D'+i)]) +
+    route.matrix.map((values,i) => row(['D'+i,...values.map(fmt)])).join('')
+  showReceiver()
+}
+Array.from($('modes').children).forEach((b,i) => b.onclick = () => { mode=i; render() })
+$('device').onchange = render
+$('moves').querySelectorAll('button').forEach((b,i) => b.onclick = () => selectRoute(routes[i]))
+$('receiver').onchange = showReceiver
+render()
+selectRoute(routes.find(r => r.k===216))
+</script>
+</body>
+</html>
