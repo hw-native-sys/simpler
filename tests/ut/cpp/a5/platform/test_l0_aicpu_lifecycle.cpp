@@ -34,6 +34,7 @@ static bool ignore_global_en_disable = false;
 static bool advance_counter_on_armed_wptr_read = false;
 static bool always_advance_counter_on_armed_wptr_read = false;
 static int unavailable_core = -1;
+static uint64_t unavailable_readback = UINT64_MAX;
 static std::function<void(RegId)> register_read_hook;
 
 struct L0CaptureFixture {
@@ -57,6 +58,7 @@ struct L0CaptureFixture {
         advance_counter_on_armed_wptr_read = false;
         always_advance_counter_on_armed_wptr_read = false;
         unavailable_core = -1;
+        unavailable_readback = UINT64_MAX;
         register_read_hook = {};
         dfx->config.core_count = 2;
     }
@@ -85,7 +87,7 @@ uint64_t read_reg(uint64_t reg_base_addr, RegId reg) {
     if (register_read_hook) register_read_hook(reg);
     ++register_accesses;
     accesses_by_core.at(reg_base_addr - 1).emplace_back(Access::Read, reg);
-    if (reg_base_addr - 1 == static_cast<uint64_t>(unavailable_core)) return UINT64_MAX;
+    if (reg_base_addr - 1 == static_cast<uint64_t>(unavailable_core)) return unavailable_readback;
     auto &core = regs[reg_base_addr - 1];
     const uint64_t value = core[static_cast<uint8_t>(reg)];
     if ((advance_counter_on_armed_wptr_read || always_advance_counter_on_armed_wptr_read) && reg == RegId::L0_WPTR &&
@@ -149,30 +151,94 @@ TEST(L0AicpuLifecycle, TerminalSnapshotMarksUnavailablePhysicalSlotsComplete) {
     EXPECT_EQ(l0_dfx_state(capture.dfx, 1)->capture_error, L0_DFX_CAPTURE_OK);
 }
 
+TEST(L0AicpuLifecycle, HandshakeOnUnavailableSlotCannotProveStopOrPermitReuse) {
+    L0CaptureFixture capture;
+    constexpr uint32_t len = 128u << 10;
+    std::vector<uint32_t> ring(len / 4);
+    capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
+    unavailable_core = 1;
+    unavailable_readback = 0;
+    capture.configure(len);
+    ASSERT_TRUE(l0_slot_unavailable(capture.starts[1]));
+    accesses_by_core = {};
+    for (uint32_t core : {0u, 1u}) {
+        l0_live_capture_task_start(core);
+        l0_live_capture_note_core_type(core, true);
+    }
+    regs[0][static_cast<unsigned>(RegId::L0_WPTR)] = 16;
+    regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)] = 16;
+    checkpoint_core_swimlane_capture(1);
+    simpler_aicpu_l0_snapshot();
+
+    EXPECT_EQ(capture.ends[0].reserved, L0_DFX_STATUS_STAGED);
+    EXPECT_EQ(capture.ends[1].reserved, L0_DFX_STATUS_UNTRUSTWORTHY);
+    EXPECT_EQ(l0_dfx_state(capture.dfx, 1)->capture_error, L0_DFX_CAPTURE_RANGE_ERROR);
+    EXPECT_EQ(l0_dfx_state(capture.dfx, 1)->producer_stopped, 0u);
+    auto successor = capture.config(len);
+    successor.reuse_l0_layout = 1;
+    EXPECT_NE(configure_l0_capture(successor), 0);
+    EXPECT_TRUE(accesses_by_core[1].empty());
+}
+
+TEST(L0AicpuLifecycle, StoppedCursorRetriesOnlyUntilStableAndRejectsPersistentMovement) {
+    constexpr uint32_t len = 128u << 10;
+    for (bool persistent : {false, true}) {
+        L0CaptureFixture capture;
+        unavailable_core = 1;
+        std::vector<uint32_t> ring(len / 4);
+        capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
+        capture.configure(len);
+        l0_live_capture_task_start(0);
+        l0_live_capture_note_core_type(0, true);
+        unsigned reads = 0;
+        register_read_hook = [&](RegId reg) {
+            if (reg != RegId::L0_WPTR) return;
+            EXPECT_EQ(regs[0][static_cast<unsigned>(RegId::L0_GLOBAL_EN)], 0u);
+            if (++reads == 1 || persistent) {
+                regs[0][static_cast<unsigned>(RegId::L0_WPTR)] += 16;
+                regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)] += 16;
+            }
+        };
+        simpler_aicpu_l0_snapshot();
+        register_read_hook = {};
+        EXPECT_EQ(reads, persistent ? 4u : 2u);
+        EXPECT_EQ(capture.ends[0].reserved, persistent ? L0_DFX_STATUS_UNTRUSTWORTHY : L0_DFX_STATUS_STAGED);
+        EXPECT_EQ(l0_dfx_state(capture.dfx, 0)->producer_stopped, 1u);
+        if (!persistent) {
+            EXPECT_EQ(capture.ends[0].samp_wrt_before, 16u);
+            EXPECT_EQ(capture.ends[0].samp_wrt, 16u);
+            EXPECT_EQ(capture.ends[0].wptr, 16u);
+        }
+    }
+}
+
 TEST(L0AicpuLifecycle, OrdinaryHandshakeDiscardsPreTaskWrapsAndKeepsTheFirstTaskCursor) {
     L0CaptureFixture capture;
     unavailable_core = 1;
-    capture.configure(64);
+    constexpr uint32_t len = 128u << 10;
+    std::vector<uint32_t> ring(len / 4);
+    capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
+    capture.configure(len);
     EXPECT_EQ(regs[0][static_cast<unsigned>(RegId::L0_GLITCH_FILTER)], 10u);
     auto &ptr = regs[0][static_cast<unsigned>(RegId::L0_WPTR)];
     auto &count = regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)];
     ptr = 16;
-    count = 144;
+    count = 2 * len + 16;
     accesses_by_core = {};
     l0_live_capture_task_start(1);
     EXPECT_TRUE(accesses_by_core[1].empty());
     l0_live_capture_task_start(0);
     l0_live_capture_note_core_type(0, false);
     ptr = 32;
-    count = 160;
+    count = 2 * len + 32;
     l0_live_capture_task_start(0);
     simpler_aicpu_l0_snapshot();
     const auto &start = capture.starts[0];
     const auto &end = capture.ends[0];
     EXPECT_EQ(start.initial_wptr, 16u);
-    EXPECT_EQ(start.initial_samp_wrt, 144u);
+    EXPECT_EQ(start.initial_samp_wrt, 2 * len + 16);
     EXPECT_EQ(end.reserved, L0_DFX_STATUS_STAGED);
-    const auto range = l0_continuous_ring_range(start, end, 64, 64);
+    const auto range = core_swimlane_gm_ring_range(start.initial_wptr, end.wptr, len, len);
     EXPECT_TRUE(range.trustworthy());
     EXPECT_EQ(range.start, 16u);
     EXPECT_EQ(range.bytes, 16u);
@@ -405,11 +471,9 @@ TEST(L0AicpuLifecycle, LivePointerWindowSurvivesContinuouslyAdvancingCounter) {
     ASSERT_GT(start.initial_samp_wrt_after, start.initial_samp_wrt);
     ASSERT_GT(end.samp_wrt, end.samp_wrt_before);
     EXPECT_EQ(end.reserved, L0_DFX_STATUS_STAGED);
-    auto range = l0_continuous_ring_range(start, end, len, len);
+    auto range = core_swimlane_gm_ring_range(start.initial_wptr, end.wptr, len, len);
     EXPECT_TRUE(range.trustworthy());
     EXPECT_EQ(range.bytes, 264u);
-    end.samp_wrt += len;
-    EXPECT_FALSE(l0_continuous_ring_range(start, end, len, len).trustworthy());
     uint32_t ack = 0;
     L0ConfigArgs stop{};
     stop.reuse_l0_layout = L0_CONFIG_STOP_SESSION;
@@ -417,31 +481,334 @@ TEST(L0AicpuLifecycle, LivePointerWindowSurvivesContinuouslyAdvancingCounter) {
     EXPECT_EQ(configure_l0_capture(stop), 0);
 }
 
-TEST(L0AicpuLifecycle, LiveWindowRejectsPointersOutsideTheObservedByteCount) {
+TEST(L0AicpuLifecycle, MovingFirstCursorPublishesShortWrapOnFirstCheckpoint) {
+    constexpr uint32_t len = 2u << 20;
+    L0CaptureFixture capture;
+    std::vector<uint32_t> ring((len + L0_DFX_TAIL_HEADROOM_BYTES) / 4);
+    capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
+    unavailable_core = 1;
+    capture.configure(len, len + L0_DFX_TAIL_HEADROOM_BYTES);
+    auto &count = regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)];
+    auto &ptr = regs[0][static_cast<unsigned>(RegId::L0_WPTR)];
+    count = 1000;
+    ptr = len - 64;
+    always_advance_counter_on_armed_wptr_read = true;
+    l0_live_capture_task_start(0);
+    l0_live_capture_note_core_type(0, true);
+    ptr = 16;
+    count = 1112;
+    accesses_by_core = {};
+    checkpoint_core_swimlane_capture(1);
+    EXPECT_TRUE(accesses_by_core[1].empty());
+    checkpoint_core_swimlane_capture(0);
+    const auto &state = *l0_dfx_state(capture.dfx, 0);
+    EXPECT_EQ(state.offered, 1u);
+    EXPECT_EQ(state.begin.wptr, len - 64);
+    EXPECT_EQ(state.end.wptr, 16u);
+    EXPECT_EQ(accesses_by_core[0].size(), 3u);
+    const auto range =
+        core_swimlane_gm_ring_range(state.begin.wptr, state.end.wptr, len, len + L0_DFX_TAIL_HEADROOM_BYTES);
+    EXPECT_TRUE(range.trustworthy());
+    EXPECT_EQ(range.first_bytes, 96u);
+    EXPECT_EQ(range.second_bytes, 16u);
+    always_advance_counter_on_armed_wptr_read = false;
+    simpler_aicpu_l0_snapshot();
+    EXPECT_EQ(capture.ends[0].reserved, L0_DFX_STATUS_STAGED);
+}
+
+TEST(L0AicpuLifecycle, UnacceptedWrapKeepsAnchorDespiteExtraGeneratedBytes) {
     constexpr uint32_t len = 1u << 20;
-    L0CoreRegSnapshot start{};
-    start.initial_wptr = 128;
-    L0CoreEndSnapshot end{};
-    end.samp_wrt_before = end.samp_wrt = 256;
-    end.wptr = 128;
-    EXPECT_FALSE(l0_continuous_ring_range(start, end, len, len).trustworthy());
+    constexpr uint32_t capacity = len + L0_DFX_TAIL_HEADROOM_BYTES;
+    for (bool continuous : {false, true}) {
+        L0CaptureFixture capture;
+        std::vector<uint32_t> ring(capacity / 4);
+        capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
+        unavailable_core = 1;
+        auto config = capture.config(len, capacity);
+        config.reuse_l0_layout = continuous ? L0_CONFIG_CONTINUOUS_FIRST : 0;
+        ASSERT_EQ(configure_l0_capture(config), 0);
+        auto &ptr = regs[0][static_cast<unsigned>(RegId::L0_WPTR)];
+        auto &count = regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)];
+        ptr = len - 64;
+        count = 1000;
+        l0_live_capture_task_start(0);
+        l0_live_capture_note_core_type(0, true);
+        ptr = 64;
+        count = 1192;  // 160 GM bytes plus 32 generated bytes.
+        advance_counter_on_armed_wptr_read = true;
+        checkpoint_core_swimlane_capture(0);
+        const auto &state = *l0_dfx_state(capture.dfx, 0);
+        EXPECT_EQ(state.offered, 1u);
+        EXPECT_EQ(state.capture_error, L0_DFX_CAPTURE_OK);
+        ptr = 128;
+        count = 1256;
+        simpler_aicpu_l0_snapshot();
+        EXPECT_EQ(capture.ends[0].reserved, L0_DFX_STATUS_STAGED);
+        EXPECT_EQ(state.capture_error, L0_DFX_CAPTURE_OK);
+        EXPECT_EQ(state.accepted, 0u);
+        const auto range = core_swimlane_gm_ring_range(
+            core_swimlane_committed_cursor(state, capture.starts[0]).wptr, capture.ends[0].wptr, len, capacity
+        );
+        EXPECT_TRUE(range.trustworthy());
+        EXPECT_EQ(range.bytes, 224u);
+        if (continuous) {
+            uint32_t ack = 0;
+            L0ConfigArgs stop{};
+            stop.reuse_l0_layout = L0_CONFIG_STOP_SESSION;
+            stop.dfx_shm = reinterpret_cast<uint64_t>(&ack);
+            ASSERT_EQ(configure_l0_capture(stop), 0);
+        }
+    }
+}
 
-    end.samp_wrt = 264;
-    end.wptr = start.initial_wptr + 252;
-    EXPECT_FALSE(l0_continuous_ring_range(start, end, len, len).trustworthy());
-    end.wptr = start.initial_wptr + 268;
-    EXPECT_FALSE(l0_continuous_ring_range(start, end, len, len).trustworthy());
-    end.wptr = start.initial_wptr + 260;
-    EXPECT_TRUE(l0_continuous_ring_range(start, end, len, len).trustworthy());
+TEST(L0AicpuLifecycle, OnlyGmWritesAdvanceTheCopyThresholdAndGuard) {
+    constexpr uint32_t len = 1u << 20;
+    constexpr uint32_t batch = len / 8;
+    L0CaptureFixture capture;
+    unavailable_core = 1;
+    std::vector<uint32_t> ring((len + L0_DFX_TAIL_HEADROOM_BYTES) / 4);
+    capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
+    capture.configure(len, len + L0_DFX_TAIL_HEADROOM_BYTES);
+    l0_live_capture_task_start(0);
+    l0_live_capture_note_core_type(0, true);
+    auto &state = *l0_dfx_state(capture.dfx, 0);
+    auto &ptr = regs[0][static_cast<unsigned>(RegId::L0_WPTR)];
+    auto &count = regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)];
+    ptr = batch - 32;
+    count = batch;
+    checkpoint_core_swimlane_capture(0);
+    EXPECT_EQ(state.offered, 0u);
+    ptr += 32;
+    count += 32;
+    checkpoint_core_swimlane_capture(0);
+    ASSERT_EQ(state.offered, 1u);
+    EXPECT_EQ(state.end.wptr, batch);
+    state.acknowledged = 1;
+    checkpoint_core_swimlane_capture(0);
+    ASSERT_EQ(state.accepted, 1u);
+    EXPECT_EQ(ring[(batch - 4) / 4], L0_DFX_READBACK_GUARD);
+    ptr += 16;
+    count += 48;
+    simpler_aicpu_l0_snapshot();
+    EXPECT_EQ(capture.ends[0].reserved, L0_DFX_STATUS_STAGED);
+    EXPECT_EQ(capture.ends[0].wptr, batch + 16);
+}
 
-    // A stable counter can still prove a real wrap that skips a short tail.
-    start.initial_wptr = len - 128;
-    end.wptr = 160;
-    end.samp_wrt = end.samp_wrt_before = 256;
-    const auto wrapped = l0_continuous_ring_range(start, end, len, len);
-    EXPECT_TRUE(wrapped.trustworthy());
-    EXPECT_EQ(wrapped.first_bytes, 96u);
-    EXPECT_EQ(wrapped.second_bytes, 160u);
+TEST(L0AicpuLifecycle, AcknowledgedRangesMoveGuardAndRetireBeyondOneLap) {
+    constexpr uint32_t len = 1u << 20;
+    constexpr uint32_t batch = len / 8;
+    constexpr uint32_t wrap = len + 32;
+    for (const bool continuous : {false, true}) {
+        L0CaptureFixture capture;
+        std::vector<uint32_t> ring(wrap / 4);
+        capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
+        unavailable_core = 1;
+        auto config = capture.config(len, wrap);
+        config.reuse_l0_layout = continuous ? L0_CONFIG_CONTINUOUS_FIRST : 0;
+        ASSERT_EQ(configure_l0_capture(config), 0);
+        l0_live_capture_task_start(0);
+        l0_live_capture_note_core_type(0, true);
+        auto &state = *l0_dfx_state(capture.dfx, 0);
+        uint32_t written = 0;
+        auto emit = [&](uint32_t bytes) {
+            for (uint32_t i = 0; i < bytes; i += 4)
+                ring[((written + i) % wrap) / 4] = 0xf0000001;
+            written += bytes;
+            regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)] = written;
+            regs[0][static_cast<unsigned>(RegId::L0_WPTR)] = written % wrap;
+        };
+        for (uint32_t sequence = 1; sequence <= 10; ++sequence) {
+            // A wrap triggers an offer even before reaching the threshold.
+            if (written % wrap + batch - 4 < wrap) {
+                emit(batch - 4);
+                checkpoint_core_swimlane_capture(0);
+                ASSERT_EQ(state.offered, sequence - 1);
+                emit(4);
+            } else {
+                emit(batch);
+            }
+            checkpoint_core_swimlane_capture(0);
+            ASSERT_EQ(state.offered, sequence);
+            EXPECT_EQ(state.begin.before, written - batch);
+            EXPECT_EQ(state.end.after, written);
+            checkpoint_core_swimlane_capture(0);
+            ASSERT_EQ(state.accepted, sequence - 1);
+            state.acknowledged = sequence;
+            if (sequence < 10) {
+                checkpoint_core_swimlane_capture(0);
+                ASSERT_EQ(state.accepted, sequence);
+                EXPECT_EQ(ring[l0_readback_guard_offset(state.end.wptr, len) / 4], L0_DFX_READBACK_GUARD);
+            }
+        }
+        emit(8);
+        simpler_aicpu_l0_snapshot();
+        EXPECT_EQ(state.accepted, 10u);
+        EXPECT_EQ(capture.starts[0].initial_wptr, 0u);
+        EXPECT_EQ(capture.ends[0].reserved, L0_DFX_STATUS_STAGED);
+        const auto tail = core_swimlane_gm_ring_range(
+            core_swimlane_committed_cursor(state, capture.starts[0]).wptr, capture.ends[0].wptr, len, wrap
+        );
+        EXPECT_TRUE(tail.trustworthy());
+        EXPECT_EQ(tail.bytes, 8u);
+        if (continuous) {
+            uint32_t ack = 0;
+            L0ConfigArgs stop{};
+            stop.reuse_l0_layout = L0_CONFIG_STOP_SESSION;
+            stop.dfx_shm = reinterpret_cast<uint64_t>(&ack);
+            ASSERT_EQ(configure_l0_capture(stop), 0);
+        }
+    }
+}
+
+TEST(L0AicpuLifecycle, MovingWritePointerKeepsOrderedBytesAcrossTwoPhysicalWraps) {
+    constexpr uint32_t len = 1u << 20;
+    constexpr uint32_t batch = len / 8;
+    constexpr uint32_t wrap = len + 32;
+    L0CaptureFixture capture;
+    std::vector<uint32_t> ring(wrap / 4);
+    capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
+    unavailable_core = 1;
+    capture.configure(len, wrap);
+    advance_counter_on_armed_wptr_read = true;
+    l0_live_capture_task_start(0);
+    ASSERT_NE(capture.starts[0].initial_samp_wrt, capture.starts[0].initial_samp_wrt_after);
+    l0_live_capture_note_core_type(0, true);
+    auto &state = *l0_dfx_state(capture.dfx, 0);
+    auto &count = regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)];
+    auto &wptr = regs[0][static_cast<unsigned>(RegId::L0_WPTR)];
+    uint32_t written = 0;
+    uint32_t copied = 0;
+    const auto record = [](uint32_t offset) {
+        return 0xf0000000u | (offset / 4);
+    };
+    auto materialize_writes = [&] {
+        for (; written < count; written += 4)
+            ring[(written % wrap) / 4] = record(written);
+    };
+    for (uint32_t sequence = 1; sequence <= 18; ++sequence) {
+        count += batch;
+        wptr = count % wrap;
+        materialize_writes();
+        advance_counter_on_armed_wptr_read = true;
+        checkpoint_core_swimlane_capture(0);
+        materialize_writes();
+        checkpoint_core_swimlane_capture(0);
+        ASSERT_EQ(state.offered, sequence);
+        const auto range = core_swimlane_gm_ring_range(state.begin.wptr, state.end.wptr, len, wrap);
+        ASSERT_TRUE(range.trustworthy());
+        ASSERT_LT(state.end.before, state.end.after);
+        for (uint32_t i = 0; i < range.bytes; i += 4) {
+            uint32_t offset = i < range.first_bytes ? range.start + i : i - range.first_bytes;
+            ASSERT_EQ(ring[offset / 4], record(copied + i));
+        }
+        copied += range.bytes;
+        ASSERT_EQ(copied, state.end.before);
+        state.acknowledged = sequence;
+        checkpoint_core_swimlane_capture(0);
+        ASSERT_EQ(state.accepted, sequence);
+    }
+    simpler_aicpu_l0_snapshot();
+    EXPECT_EQ(capture.ends[0].reserved, L0_DFX_STATUS_STAGED);
+}
+
+TEST(L0AicpuLifecycle, RetainedTerminalKeepsFirstEndPointerAcrossWrap) {
+    constexpr uint32_t len = 1u << 20;
+    constexpr uint32_t wrap = len + 32;
+    L0CaptureFixture capture;
+    std::vector<uint32_t> ring(wrap / 4);
+    capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
+    unavailable_core = 1;
+    auto config = capture.config(len, wrap);
+    config.reuse_l0_layout = L0_CONFIG_CONTINUOUS_FIRST;
+    ASSERT_EQ(configure_l0_capture(config), 0);
+    auto &count = regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)];
+    auto &ptr = regs[0][static_cast<unsigned>(RegId::L0_WPTR)];
+    count = ptr = len * 7 / 8;
+    l0_live_capture_task_start(0);
+    l0_live_capture_note_core_type(0, false);
+    count += len / 4;
+    ptr = count % wrap;
+    const uint32_t end_ptr = ptr;
+    const uint32_t end_count = count;
+    advance_counter_on_armed_wptr_read = true;
+    simpler_aicpu_l0_snapshot();
+    const auto &end = capture.ends[0];
+    EXPECT_GT(ptr, end_ptr);
+    EXPECT_EQ(end.wptr, end_ptr);
+    EXPECT_EQ(end.samp_wrt_before, end_count);
+    EXPECT_EQ(end.samp_wrt, end_count + 8);
+    EXPECT_EQ(end.reserved, L0_DFX_STATUS_STAGED);
+    const auto range = core_swimlane_gm_ring_range(capture.starts[0].initial_wptr, end.wptr, len, wrap);
+    EXPECT_EQ(range.first_bytes, wrap - len * 7 / 8);
+    EXPECT_EQ(range.second_bytes, end_ptr);
+    uint32_t ack = 0;
+    L0ConfigArgs stop{};
+    stop.reuse_l0_layout = L0_CONFIG_STOP_SESSION;
+    stop.dfx_shm = reinterpret_cast<uint64_t>(&ack);
+    EXPECT_EQ(configure_l0_capture(stop), 0);
+}
+
+TEST(L0AicpuLifecycle, StoppedRangeRechecksBytesWhenSamplerReachesGuardBeforeItsFirstLap) {
+    constexpr uint32_t len = 1u << 20;
+    for (uint32_t total : {992u << 10, len + (32u << 10)}) {
+        L0CaptureFixture capture;
+        std::vector<uint32_t> ring(len / 4);
+        capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
+        unavailable_core = 1;
+        capture.configure(len);
+        l0_live_capture_task_start(0);
+        l0_live_capture_note_core_type(0, true);
+        auto &state = *l0_dfx_state(capture.dfx, 0);
+        for (uint32_t i = 0; i < total; i += 4)
+            ring[(i % len) / 4] = 0xf0000001;
+        regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)] = total;
+        regs[0][static_cast<unsigned>(RegId::L0_WPTR)] = total % len;
+        checkpoint_core_swimlane_capture(0);
+        ASSERT_EQ(state.capture_error, L0_DFX_CAPTURE_READBACK_UNVERIFIED);
+        simpler_aicpu_l0_snapshot();
+        EXPECT_EQ(capture.ends[0].reserved, total < len ? L0_DFX_STATUS_STAGED : L0_DFX_STATUS_UNTRUSTWORTHY);
+        EXPECT_EQ(state.capture_error == L0_DFX_CAPTURE_OK, total < len);
+    }
+}
+
+TEST(L0AicpuLifecycle, OverwrittenGuardPreventsAcceptingAnAcknowledgedRange) {
+    constexpr uint32_t len = 1u << 20;
+    L0CaptureFixture capture;
+    std::vector<uint32_t> ring(len / 4);
+    capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
+    capture.configure(len);
+    l0_live_capture_task_start(0);
+    l0_live_capture_note_core_type(0, false);
+    regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)] = len / 8;
+    regs[0][static_cast<unsigned>(RegId::L0_WPTR)] = len / 8;
+    checkpoint_core_swimlane_capture(0);
+    auto &state = *l0_dfx_state(capture.dfx, 0);
+    ASSERT_EQ(state.offered, 1u);
+    state.acknowledged = 1;
+    ring[l0_readback_guard_offset(0, len) / 4] = 0xf0000001;
+    simpler_aicpu_l0_snapshot();
+    EXPECT_EQ(state.accepted, 0u);
+    EXPECT_EQ(state.capture_error, L0_DFX_CAPTURE_READBACK_UNVERIFIED);
+    EXPECT_EQ(capture.ends[0].reserved, L0_DFX_STATUS_UNTRUSTWORTHY);
+    EXPECT_NE(ring[l0_readback_guard_offset(len / 8, len) / 4], L0_DFX_READBACK_GUARD);
+}
+
+TEST(L0RingRange, GmPointersBoundLinearAndWrappedCopies) {
+    for (const uint32_t len : {1u << 20, 2u << 20, 32u << 20, 4095u << 20}) {
+        const auto capacity = len + L0_DFX_TAIL_HEADROOM_BYTES;
+        EXPECT_FALSE(core_swimlane_gm_ring_range(len - 64, 16, len, len).trustworthy());
+        EXPECT_FALSE(core_swimlane_gm_ring_range(len + 36, 16, len, capacity).trustworthy());
+        EXPECT_FALSE(core_swimlane_gm_ring_range(0, len + 36, len, capacity).trustworthy());
+        EXPECT_FALSE(core_swimlane_gm_ring_range(0, 15, len, capacity).trustworthy());
+        EXPECT_FALSE(core_swimlane_gm_ring_range(8, 4, len, capacity).trustworthy());
+        const auto range = core_swimlane_gm_ring_range(len - 64, 16, len, capacity);
+        EXPECT_TRUE(core_swimlane_copy_due(range, len));
+        EXPECT_EQ(range.first_bytes, 96u);
+        EXPECT_EQ(range.second_bytes, 16u);
+        EXPECT_FALSE(core_swimlane_copy_due(core_swimlane_gm_ring_range(0, 112, len, capacity), len));
+        EXPECT_EQ(core_swimlane_gm_ring_range(128, 128, len, capacity).bytes, 0u);
+        EXPECT_EQ(core_swimlane_gm_ring_range(128, 384, len, capacity).bytes, 256u);
+    }
 }
 
 TEST(L0AicpuLifecycle, RetainedSuccessorRequiresTerminalStopBeforeAnyRegisterAccess) {
@@ -469,12 +836,22 @@ TEST(L0AicpuLifecycle, TerminalSnapshotPreservesAnExactlyFullRingAndRejectsOverw
     L0CaptureFixture capture;
     for (auto &core : regs)
         core[static_cast<uint8_t>(RegId::L0_WPTR)] = 8;
-    capture.configure(64);
+    constexpr uint32_t len = 128u << 10;
+    std::array<std::vector<uint32_t>, 2> rings{
+        std::vector<uint32_t>((len + 32) / 4), std::vector<uint32_t>((len + 32) / 4)
+    };
+    for (size_t i = 0; i < rings.size(); ++i)
+        capture.ring_addresses[i] = reinterpret_cast<uint64_t>(rings[i].data());
+    capture.configure(len, len + 32);
     l0_live_capture_task_start(0);
     l0_live_capture_task_start(1);
-    regs[0][static_cast<uint8_t>(RegId::L0_SAMP_WRT)] = 64;
-    regs[1][static_cast<uint8_t>(RegId::L0_SAMP_WRT)] = 72;
-    regs[1][static_cast<uint8_t>(RegId::L0_WPTR)] = 16;
+    // The first producer advances by len and stops in headroom. The
+    // second laps its original pointer, overwriting its guard.
+    std::fill_n(rings[0].begin() + 2, len / 4, 0xf0000001u);
+    std::fill(rings[1].begin(), rings[1].end(), 0xf0000001u);
+    regs[0][static_cast<uint8_t>(RegId::L0_SAMP_WRT)] = len;
+    regs[0][static_cast<uint8_t>(RegId::L0_WPTR)] = len + 8;
+    regs[1][static_cast<uint8_t>(RegId::L0_SAMP_WRT)] = len + 32;
 
     simpler_aicpu_l0_snapshot();
 
@@ -558,24 +935,84 @@ TEST(L0AicpuLifecycle, NewConfigurationRearmsTerminalSnapshot) {
     EXPECT_EQ(l0_dfx_state(second.dfx, 1)->producer_stopped, 1u);
 }
 
-TEST(L0AicpuLifecycle, ConfigRetriesTornCursorAnchor) {
+TEST(L0AicpuLifecycle, UnreportedCoresNeverReadCursorRegisters) {
     L0CaptureFixture capture;
-    advance_counter_on_armed_wptr_read = true;
+    unavailable_core = 1;
     capture.configure(2u << 20, (2u << 20) + L0_DFX_TAIL_HEADROOM_BYTES);
-
-    EXPECT_EQ(capture.starts[0].initial_wptr, 8u);
-    EXPECT_EQ(capture.starts[0].initial_samp_wrt, 8u);
+    checkpoint_core_swimlane_capture(0);
+    checkpoint_core_swimlane_capture(1);
     simpler_aicpu_l0_snapshot();
+    for (const auto &accesses : accesses_by_core) {
+        for (const auto &access : accesses) {
+            EXPECT_NE(access.second, RegId::L0_WPTR);
+            EXPECT_NE(access.second, RegId::L0_SAMP_WRT);
+        }
+    }
+    EXPECT_EQ(capture.ends[0].reserved, L0_DFX_STATUS_STAGED);
+    EXPECT_EQ(capture.ends[1].reserved, L0_DFX_STATUS_UNAVAILABLE);
 }
 
-TEST(L0AicpuLifecycle, ConfigRejectsUnstableCursorAnchor) {
-    L0CaptureFixture capture;
-    always_advance_counter_on_armed_wptr_read = true;
-    capture.configure(2u << 20, (2u << 20) + L0_DFX_TAIL_HEADROOM_BYTES);
-    EXPECT_EQ(capture.starts[0].preflight_status, L0_DFX_PREFLIGHT_UNSTABLE_CURSOR);
-    EXPECT_EQ(l0_dfx_state(capture.dfx, 0)->capture_error, L0_DFX_CAPTURE_RANGE_ERROR);
-
-    simpler_aicpu_l0_snapshot();
+TEST(L0AicpuLifecycle, TerminalOnlyCaptureSkipsCheckpointsButKeepsTaskCursors) {
+    using namespace simpler::dfx::device_execution;
+    constexpr uint32_t len = 128u << 10;
+    for (bool continuous : {false, true}) {
+        L0CaptureFixture capture;
+        unavailable_core = 1;
+        std::vector<uint32_t> ring(len / 4);
+        capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
+        L0ExecutionControl pool{};
+        pool.slot_count = continuous ? 2 : 1;
+        pool.continuous = continuous;
+        pool.incremental_copy = 0;
+        pool.configs[0] = capture.config(len);
+        pool.configs[0].execution_sequence = 0;
+        L0ConfigArgs warmup{};
+        warmup.reuse_l0_layout = L0_CONFIG_WARMUP;
+        warmup.dfx_shm = reinterpret_cast<uint64_t>(&pool);
+        ASSERT_EQ(configure_l0_capture(warmup), 0);
+        DfxExecutionEndQueue ends{};
+        ASSERT_EQ(
+            begin(
+                reinterpret_cast<uint64_t>(&ends), DFX_RECORDING_KEY_TAG | 7,
+                dfx_feature_bit(DfxExecutionFeature::CoreSwimlane)
+            ),
+            0
+        );
+        ASSERT_EQ(bind_core_swimlane_execution(reinterpret_cast<uint64_t>(&pool)), 0);
+        EXPECT_TRUE(is_l0_swimlane_enabled());
+        EXPECT_FALSE(is_core_swimlane_incremental_copy_enabled());
+        auto &ptr = regs[0][static_cast<unsigned>(RegId::L0_WPTR)];
+        auto &count = regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)];
+        ptr = count = 16;
+        l0_live_capture_task_start(0);
+        l0_live_capture_note_core_type(0, true);
+        EXPECT_EQ(ring[3], continuous ? L0_DFX_READBACK_GUARD : 0u);
+        ptr = count = 16 + len / 4;
+        const auto before = register_accesses;
+        checkpoint_core_swimlane_capture(0);
+        EXPECT_EQ(register_accesses, before);
+        EXPECT_EQ(l0_dfx_state(capture.dfx, 0)->offered, 0u);
+        unsigned terminal_reads = 0;
+        register_read_hook = [&](RegId reg) {
+            if (reg == RegId::L0_WPTR && ++terminal_reads == 1 && !continuous) {
+                ptr += 4;
+                count += 4;
+            }
+        };
+        simpler_aicpu_l0_snapshot();
+        register_read_hook = {};
+        EXPECT_EQ(terminal_reads, continuous ? 1u : 2u);
+        finish_dfx_execution_aicpu(0);
+        EXPECT_EQ(capture.starts[0].initial_wptr, 16u);
+        EXPECT_EQ(capture.ends[0].wptr, 16 + len / 4 + (continuous ? 0 : 4));
+        EXPECT_EQ(capture.ends[0].reserved, L0_DFX_STATUS_STAGED);
+        uint32_t ack = 0;
+        L0ConfigArgs stop{};
+        stop.reuse_l0_layout = L0_CONFIG_STOP_SESSION;
+        stop.dfx_shm = reinterpret_cast<uint64_t>(&ack);
+        ASSERT_EQ(configure_l0_capture(stop), 0);
+        EXPECT_EQ(ack, 1u);
+    }
 }
 
 TEST(L0AicpuLifecycle, DeviceSequenceClaimsEachRingAndPublishesItsResource) {
@@ -592,6 +1029,7 @@ TEST(L0AicpuLifecycle, DeviceSequenceClaimsEachRingAndPublishesItsResource) {
     L0ExecutionControl pool{};
     pool.slot_count = 2;
     pool.continuous = 1;
+    pool.incremental_copy = 1;
     pool.configs[0] = first.config(len, capacity);
     pool.configs[1] = second.config(len, capacity);
     for (auto &config : pool.configs) {
@@ -612,6 +1050,7 @@ TEST(L0AicpuLifecycle, DeviceSequenceClaimsEachRingAndPublishesItsResource) {
         ASSERT_EQ(begin(reinterpret_cast<uint64_t>(&ends), recording, dfx_feature_bit(feature)), 0);
         ASSERT_EQ(bind_core_swimlane_execution(reinterpret_cast<uint64_t>(&pool)), 0);
         EXPECT_TRUE(is_l0_swimlane_enabled());
+        EXPECT_TRUE(is_core_swimlane_incremental_copy_enabled());
         if (sequence == 1) EXPECT_EQ(register_accesses, accesses_before_first_claim);
         const auto index = (sequence - 1) % 2;
         EXPECT_EQ(pool.credits[index].device_lease_sequence, sequence);

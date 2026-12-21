@@ -42,6 +42,8 @@ struct L0LiveCapture {
 static L0LiveCapture g_l0_live;
 // Configuration publishes the capture; cancellation or the terminal snapshot consumes it.
 static std::atomic<bool> g_l0_live_enabled{false};
+// Fixed from session warmup through the last terminal snapshot.
+static bool g_incremental_copy = true;
 // The previous slot may already belong to the host writer when the successor
 // starts. Keep only its stop proof and unavailable-core map in resident storage.
 static std::atomic<bool> g_l0_reuse_ready{false};
@@ -61,21 +63,15 @@ struct ContinuousL0Session {
 static ContinuousL0Session g_continuous;
 static std::atomic<bool> g_continuous_retired{false};
 
-static bool sample_l0_cursor(uint64_t reg, uint32_t *wptr, uint32_t *samp_wrt) {
-    for (int attempt = 0; attempt < 4; ++attempt) {
-        const uint32_t before = static_cast<uint32_t>(read_reg(reg, RegId::L0_SAMP_WRT));
-        const uint32_t pointer = static_cast<uint32_t>(read_reg(reg, RegId::L0_WPTR));
-        const uint32_t after = static_cast<uint32_t>(read_reg(reg, RegId::L0_SAMP_WRT));
-        if (before == after) {
-            *wptr = pointer;
-            *samp_wrt = after;
-            return true;
-        }
-    }
-    return false;
+static CoreSwimlaneCursor read_core_swimlane_cursor(uint64_t reg) {
+    const auto before = static_cast<uint32_t>(read_reg(reg, RegId::L0_SAMP_WRT));
+    const auto wptr = static_cast<uint32_t>(read_reg(reg, RegId::L0_WPTR));
+    return {wptr, before, static_cast<uint32_t>(read_reg(reg, RegId::L0_SAMP_WRT))};
 }
 
 extern "C" bool is_l0_swimlane_enabled() { return g_l0_live_enabled.load(std::memory_order_acquire); }
+
+bool is_core_swimlane_incremental_copy_enabled() { return is_l0_swimlane_enabled() && g_incremental_copy; }
 
 void l0_live_capture_note_core_type(uint32_t physical_core_id, bool is_aic) {
     if (!g_l0_live_enabled.load(std::memory_order_acquire)) return;
@@ -192,6 +188,7 @@ static int warmup_l0_capture(uint64_t control_addr) {
     if (rc != 0) return rc;
     if (!g_l0_live_enabled.exchange(false, std::memory_order_acq_rel)) return -1;
     g_resident_control = &control;
+    g_incremental_copy = control.incremental_copy != 0;
     return 0;
 }
 
@@ -254,14 +251,17 @@ void l0_live_capture_task_start(uint32_t core) {
     const auto &live = g_l0_live;
     if (!is_l0_swimlane_enabled() || core >= live.core_count) return;
     auto &start = live.initial[core];
+    // A handshake proves participation even when configuration readback failed.
+    // The slot remains unsafe to probe for a cursor or a stop acknowledgement.
+    if (l0_slot_unavailable(start)) {
+        l0_dfx_state(live.dfx, core)->capture_error = L0_DFX_CAPTURE_RANGE_ERROR;
+        return;
+    }
     const bool continuous = g_continuous.regs != nullptr;
     if (continuous) {
         if (g_continuous.bases[core] == 0 || start.preflight_status != L0_DFX_PREFLIGHT_LIVE_HANDOFF) return;
     } else {
-        if ((start.preflight_status != L0_DFX_PREFLIGHT_OK &&
-             start.preflight_status != L0_DFX_PREFLIGHT_UNSTABLE_CURSOR) ||
-            l0_slot_unavailable(start))
-            return;
+        if (start.preflight_status != L0_DFX_PREFLIGHT_OK) return;
         if (start.observed_base != live.buffers[core] || start.observed_len != live.ring_len ||
             (start.observed_global_en & 1u) == 0) {
             start.preflight_status = L0_DFX_PREFLIGHT_LIVE_CURSOR_FAILED;
@@ -275,19 +275,85 @@ void l0_live_capture_task_start(uint32_t core) {
         start.preflight_status = L0_DFX_PREFLIGHT_LIVE_CURSOR_FAILED;
         return;
     }
-    if (continuous) {
+    if (continuous || g_incremental_copy) {
         const uint32_t guard = l0_readback_guard_offset(start.initial_wptr, live.ring_len);
         if (guard == UINT32_MAX) {
             start.preflight_status = L0_DFX_PREFLIGHT_LIVE_CURSOR_FAILED;
             return;
         }
         // A5 GM is coherent. Publish the guard before the first kernel can run.
-        *reinterpret_cast<volatile uint32_t *>(g_continuous.bases[core] + guard) = L0_DFX_READBACK_GUARD;
+        *reinterpret_cast<volatile uint32_t *>(live.buffers[core] + guard) = L0_DFX_READBACK_GUARD;
         wmb();
     }
     start.initial_samp_wrt_after = static_cast<uint32_t>(read_reg(reg, RegId::L0_SAMP_WRT));
     start.preflight_status = L0_DFX_PREFLIGHT_LIVE_MEASURED;
     l0_dfx_state(live.dfx, core)->capture_error = L0_DFX_CAPTURE_OK;
+}
+
+// Host has staged the bytes through end. The old marker protects the new
+// marker's installation against DMA lapping the producer during the handoff.
+static void accept_core_swimlane_copy(const L0LiveCapture &live, uint32_t core, L0BufferState &state) {
+    const uint32_t offer = state.offered;
+    if (offer == state.accepted || state.acknowledged != offer || state.capture_error != L0_DFX_CAPTURE_OK) return;
+    rmb();
+    const uint32_t old_guard = l0_readback_guard_offset(state.begin.wptr, live.ring_len);
+    const uint32_t new_guard = l0_readback_guard_offset(state.end.wptr, live.ring_len);
+    auto *ring = reinterpret_cast<volatile uint32_t *>(live.buffers[core]);
+    const auto range = core_swimlane_gm_ring_range(state.begin.wptr, state.end.wptr, live.ring_len, live.ring_capacity);
+    if (old_guard == UINT32_MAX || new_guard == UINT32_MAX || !range.trustworthy() || range.contains(old_guard) ||
+        ring[old_guard / 4] != L0_DFX_READBACK_GUARD) {
+        state.capture_error = L0_DFX_CAPTURE_READBACK_UNVERIFIED;
+        return;
+    }
+    if (new_guard != old_guard) {
+        // Only bytes already copied to Host may be reused as the guard.
+        if (!range.contains(new_guard)) {
+            state.capture_error = L0_DFX_CAPTURE_READBACK_UNVERIFIED;
+            return;
+        }
+        ring[new_guard / 4] = L0_DFX_READBACK_GUARD;
+        wmb();
+        if (ring[old_guard / 4] != L0_DFX_READBACK_GUARD) {
+            state.capture_error = L0_DFX_CAPTURE_READBACK_UNVERIFIED;
+            return;
+        }
+    }
+    wmb();
+    state.accepted = offer;
+}
+
+void checkpoint_core_swimlane_capture(uint32_t core) {
+    const auto &live = g_l0_live;
+    if (!is_core_swimlane_incremental_copy_enabled() || core >= live.core_count ||
+        live.initial[core].preflight_status != L0_DFX_PREFLIGHT_LIVE_MEASURED)
+        return;
+    auto &state = *l0_dfx_state(live.dfx, core);
+    accept_core_swimlane_copy(live, core, state);
+    if (state.offered != state.accepted || state.capture_error != L0_DFX_CAPTURE_OK) return;
+
+    const auto begin = core_swimlane_committed_cursor(state, live.initial[core]);
+    const auto end = read_core_swimlane_cursor(live.regs[core]);
+    const auto range = core_swimlane_gm_ring_range(begin.wptr, end.wptr, live.ring_len, live.ring_capacity);
+    if (!range.trustworthy()) {
+        state.capture_error = L0_DFX_CAPTURE_RANGE_ERROR;
+        return;
+    }
+    // A short displacement can hide a lap. Check the guard immediately
+    // when the counter permits a lap, without using it to size the copy.
+    const bool due = core_swimlane_copy_due(range, live.ring_len);
+    if (!due && end.after - begin.before < live.ring_len) return;
+    const uint32_t guard = l0_readback_guard_offset(begin.wptr, live.ring_len);
+    const auto *ring = reinterpret_cast<const volatile uint32_t *>(live.buffers[core]);
+    if (guard == UINT32_MAX || range.contains(guard) || ring[guard / 4] != L0_DFX_READBACK_GUARD ||
+        state.accepted == UINT32_MAX) {
+        state.capture_error = L0_DFX_CAPTURE_READBACK_UNVERIFIED;
+        return;
+    }
+    if (!due) return;
+    state.begin = begin;
+    state.end = end;
+    wmb();
+    state.offered = state.accepted + 1;
 }
 
 static int stop_sampler_session(uint64_t ack_addr) {
@@ -312,6 +378,7 @@ static int stop_sampler_session(uint64_t ack_addr) {
     g_continuous_retired.store(false, std::memory_order_release);
     g_continuous.regs = nullptr;
     g_resident_control = nullptr;
+    g_incremental_copy = true;
     g_live_slot = L0_EXECUTION_SLOT_COUNT;
     *reinterpret_cast<volatile uint32_t *>(ack_addr) = 1;
     wmb();
@@ -341,10 +408,7 @@ int configure_l0_capture(const L0ConfigArgs &config) {
     g_l0_live_enabled.store(false, std::memory_order_release);
     const auto *buffers = reinterpret_cast<const uint64_t *>(config.gm_addr_table);
     auto *snapshots = reinterpret_cast<L0CoreRegSnapshot *>(config.snapshots);
-    // Record inherited WPTR before configuring every addressable physical
-    // sub-core. Values above buf_len are diagnostic, not a reason to omit the
-    // base/len/global_en write; the host probes those GM buffers separately.
-    // An invalid address table still rejects the whole configuration.
+    // Validate the entire address table before programming the sampler.
     bool invalid_address = false;
     for (uint32_t i = 0; i < config.core_count; ++i) {
         auto &snapshot = snapshots[i];
@@ -356,10 +420,6 @@ int configure_l0_capture(const L0ConfigArgs &config) {
             snapshot.preflight_status = L0_DFX_PREFLIGHT_MISSING_ADDRESS;
             invalid_address = true;
             continue;
-        }
-        snapshot.pre_config_wptr = static_cast<uint32_t>(read_reg(regs[i], RegId::L0_WPTR));
-        if (snapshot.pre_config_wptr > config.buffer_capacity) {
-            snapshot.preflight_status = L0_DFX_PREFLIGHT_WPTR_OUT_OF_RANGE;
         }
     }
     if (invalid_address) {
@@ -382,9 +442,6 @@ int configure_l0_capture(const L0ConfigArgs &config) {
         snapshot.observed_len = static_cast<uint32_t>(read_reg(reg, RegId::L0_BUF_LEN));
         snapshot.observed_global_en = static_cast<uint32_t>(read_reg(reg, RegId::L0_GLOBAL_EN));
         snapshot.observed_en = static_cast<uint32_t>(read_reg(reg, RegId::L0_EN));
-        if (!sample_l0_cursor(reg, &snapshot.initial_wptr, &snapshot.initial_samp_wrt)) {
-            snapshot.preflight_status = L0_DFX_PREFLIGHT_UNSTABLE_CURSOR;
-        }
     }
     if (continuous) {
         g_continuous.regs = regs;
@@ -410,9 +467,7 @@ int configure_l0_capture(const L0ConfigArgs &config) {
     }
     for (uint32_t core = 0; core < config.core_count; ++core) {
         auto *state = l0_dfx_state(dfx, core);
-        state->capture_error = snapshots[core].preflight_status == L0_DFX_PREFLIGHT_UNSTABLE_CURSOR ?
-                                   L0_DFX_CAPTURE_RANGE_ERROR :
-                                   L0_DFX_CAPTURE_OK;
+        state->capture_error = L0_DFX_CAPTURE_OK;
         state->producer_stopped = 0;
         state->run_retired = 0;
         state->core_type = L0_DFX_CORE_TYPE_UNKNOWN;
@@ -447,21 +502,27 @@ extern "C" void simpler_aicpu_l0_snapshot() {
             auto &end = out[core];
             end = {};
             end.reserved = L0_DFX_STATUS_UNTRUSTWORTHY;
-            if (l0_slot_unavailable(start)) end.reserved = L0_DFX_STATUS_UNAVAILABLE;
-            else if (start.preflight_status == L0_DFX_PREFLIGHT_LIVE_HANDOFF &&
-                     state->core_type == L0_DFX_CORE_TYPE_UNKNOWN) {
+            if (l0_slot_unavailable(start)) {
+                if (state->capture_error == L0_DFX_CAPTURE_OK) end.reserved = L0_DFX_STATUS_UNAVAILABLE;
+                else g_continuous.verified = false;
+            } else if (start.preflight_status == L0_DFX_PREFLIGHT_LIVE_HANDOFF &&
+                       state->core_type == L0_DFX_CORE_TYPE_UNKNOWN) {
                 // This physical slot did not participate in the invocation.
                 start.initial_wptr = start.initial_samp_wrt = 0;
                 end.reserved = L0_DFX_STATUS_STAGED;
             } else if (start.preflight_status == L0_DFX_PREFLIGHT_LIVE_MEASURED) {
-                end.samp_wrt_before = static_cast<uint32_t>(read_reg(regs[core], RegId::L0_SAMP_WRT));
-                end.wptr = static_cast<uint32_t>(read_reg(regs[core], RegId::L0_WPTR));
-                end.samp_wrt = static_cast<uint32_t>(read_reg(regs[core], RegId::L0_SAMP_WRT));
-                const auto range = l0_continuous_ring_range(start, end, live.ring_len, live.ring_capacity);
+                if (g_incremental_copy) accept_core_swimlane_copy(live, core, *state);
+                const auto begin = core_swimlane_committed_cursor(*state, start);
+                const auto cursor = read_core_swimlane_cursor(regs[core]);
+                end.samp_wrt_before = cursor.before;
+                end.wptr = cursor.wptr;
+                end.samp_wrt = cursor.after;
+                const auto range =
+                    core_swimlane_gm_ring_range(begin.wptr, cursor.wptr, live.ring_len, live.ring_capacity);
                 if (range.trustworthy()) end.reserved = L0_DFX_STATUS_STAGED;
             }
-            state->capture_error =
-                end.reserved == L0_DFX_STATUS_UNTRUSTWORTHY ? L0_DFX_CAPTURE_RANGE_ERROR : L0_DFX_CAPTURE_OK;
+            if (state->capture_error != L0_DFX_CAPTURE_OK) end.reserved = L0_DFX_STATUS_UNTRUSTWORTHY;
+            else if (end.reserved == L0_DFX_STATUS_UNTRUSTWORTHY) state->capture_error = L0_DFX_CAPTURE_RANGE_ERROR;
             state->run_retired = 1;
         }
         wmb();
@@ -481,8 +542,20 @@ extern "C" void simpler_aicpu_l0_snapshot() {
         const bool stopped = (read_reg(reg, RegId::L0_GLOBAL_EN) & 1u) == 0;
         producer_stopped[core] = stopped;
         snapshot.observed_base = read_reg(reg, RegId::L0_BASE_LO) | (read_reg(reg, RegId::L0_BASE_HI) << 32);
-        if (!stopped || !sample_l0_cursor(reg, &snapshot.wptr, &snapshot.samp_wrt)) snapshot.global_en = 0;
-        snapshot.samp_wrt_before = snapshot.samp_wrt;  // Stable after GLOBAL_EN was cleared.
+        if (!stopped) snapshot.global_en = 0;
+        else if (live.initial[core].preflight_status == L0_DFX_PREFLIGHT_LIVE_MEASURED) {
+            // Only stopped producers can settle on a stable terminal count.
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                const auto cursor = read_core_swimlane_cursor(reg);
+                snapshot.wptr = cursor.wptr;
+                snapshot.samp_wrt_before = cursor.before;
+                snapshot.samp_wrt = cursor.after;
+                if (cursor.before == cursor.after) break;
+            }
+            if (snapshot.samp_wrt_before != snapshot.samp_wrt) {
+                l0_dfx_state(live.dfx, core)->capture_error = L0_DFX_CAPTURE_RANGE_ERROR;
+            }
+        }
         snapshot.buffer_len = static_cast<uint32_t>(read_reg(reg, RegId::L0_BUF_LEN));
         snapshot.reserved = L0_DFX_STATUS_SKIPPED;
     }
@@ -496,7 +569,8 @@ extern "C" void simpler_aicpu_l0_snapshot() {
         auto &start = initial[core];
         auto &end = out[core];
         auto *state = l0_dfx_state(dfx, core);
-        g_l0_unavailable[core] = l0_slot_unavailable(start);
+        // Only a nonparticipating unavailable slot can substitute for a confirmed stop.
+        g_l0_unavailable[core] = l0_slot_unavailable(start) && state->capture_error == L0_DFX_CAPTURE_OK;
         state->producer_stopped = producer_stopped[core] || g_l0_unavailable[core];
         if (!state->producer_stopped) all_stopped = false;
         if (g_l0_unavailable[core]) {
@@ -511,7 +585,8 @@ extern "C" void simpler_aicpu_l0_snapshot() {
             end.reserved = L0_DFX_STATUS_UNTRUSTWORTHY;
             continue;
         }
-        if (state->capture_error != L0_DFX_CAPTURE_OK) {
+        if (g_incremental_copy) accept_core_swimlane_copy(live, core, *state);
+        if (state->capture_error != L0_DFX_CAPTURE_OK && state->capture_error != L0_DFX_CAPTURE_READBACK_UNVERIFIED) {
             end.reserved = L0_DFX_STATUS_UNTRUSTWORTHY;
             continue;
         }
@@ -523,11 +598,36 @@ extern "C" void simpler_aicpu_l0_snapshot() {
             end.reserved = L0_DFX_STATUS_UNTRUSTWORTHY;
             continue;
         }
-        const auto range = l0_continuous_ring_range(start, end, live.ring_len, live.ring_capacity);
+        const auto begin = core_swimlane_committed_cursor(*state, start);
+        const auto range = core_swimlane_gm_ring_range(begin.wptr, end.wptr, live.ring_len, live.ring_capacity);
         if (end.observed_base != start.requested_base || end.buffer_len != live.ring_len || !range.trustworthy()) {
             state->capture_error = L0_DFX_CAPTURE_RANGE_ERROR;
             end.reserved = L0_DFX_STATUS_UNTRUSTWORTHY;
             continue;
+        }
+        // Without a guard, equal pointers can also mean the sampler lapped the
+        // reader. Only recover an overwritten conservative guard after stop
+        // when the counter bound excludes a full lap.
+        const bool within_ring = end.samp_wrt >= begin.before && end.samp_wrt - begin.before <= live.ring_len;
+        if (!g_incremental_copy && !within_ring) {
+            state->capture_error = L0_DFX_CAPTURE_RANGE_ERROR;
+            end.reserved = L0_DFX_STATUS_UNTRUSTWORTHY;
+            continue;
+        }
+        if (g_incremental_copy && start.preflight_status == L0_DFX_PREFLIGHT_LIVE_MEASURED) {
+            const uint32_t guard = l0_readback_guard_offset(begin.wptr, live.ring_len);
+            const uint32_t offered_guard = l0_readback_guard_offset(state->end.wptr, live.ring_len);
+            const auto *ring = reinterpret_cast<const volatile uint32_t *>(buffers[core]);
+            const bool intact = guard != UINT32_MAX && ring[guard / 4] == L0_DFX_READBACK_GUARD;
+            const bool safe =
+                range.contains(guard) ? within_ring && !intact : intact && state->capture_error == L0_DFX_CAPTURE_OK;
+            if (!safe || (state->offered != state->accepted && range.contains(offered_guard) &&
+                          ring[offered_guard / 4] == L0_DFX_READBACK_GUARD)) {
+                state->capture_error = L0_DFX_CAPTURE_READBACK_UNVERIFIED;
+                end.reserved = L0_DFX_STATUS_UNTRUSTWORTHY;
+                continue;
+            }
+            state->capture_error = L0_DFX_CAPTURE_OK;
         }
         end.reserved = L0_DFX_STATUS_STAGED;
     }

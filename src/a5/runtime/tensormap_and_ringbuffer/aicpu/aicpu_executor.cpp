@@ -929,7 +929,9 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
     // Scheduler thread (orchestrator thread skips dispatch and exits after orchestration)
     if (!sched_ctx_.is_completed() && thread_idx < sched_thread_num_) {
         // Device orchestration: wait for the primary orchestrator to initialize the SM header
+        CoreSwimlaneCheckpointTimer core_swimlane_timer;
         while (!runtime_init_ready_.load(std::memory_order_acquire)) {
+            if (core_swimlane_timer.due()) sched_ctx_.checkpoint_core_swimlane_partition(thread_idx);
             SPIN_WAIT_HINT();
         }
         if (rt == nullptr) {

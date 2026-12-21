@@ -38,8 +38,6 @@ struct L0ConfigArgs {
 
 constexpr uint32_t L0_DFX_PREFLIGHT_OK = 0;
 constexpr uint32_t L0_DFX_PREFLIGHT_MISSING_ADDRESS = 1;
-constexpr uint32_t L0_DFX_PREFLIGHT_WPTR_OUT_OF_RANGE = 2;
-constexpr uint32_t L0_DFX_PREFLIGHT_UNSTABLE_CURSOR = 3;
 constexpr uint32_t L0_DFX_PREFLIGHT_KNOWN_UNAVAILABLE = 4;
 // A live GM handoff has no measured start cursor.
 constexpr uint32_t L0_DFX_PREFLIGHT_LIVE_HANDOFF = 5;
@@ -52,7 +50,6 @@ struct L0CoreRegSnapshot {
     uint32_t observed_len{0};
     uint32_t observed_global_en{0};
     uint32_t observed_en{0};
-    uint32_t pre_config_wptr{0};
     uint32_t initial_wptr{0};
     uint32_t initial_samp_wrt{0};
     uint32_t preflight_status{L0_DFX_PREFLIGHT_OK};
@@ -62,13 +59,13 @@ struct L0CoreRegSnapshot {
 inline bool l0_slot_unavailable(const L0CoreRegSnapshot &snapshot) {
     if (snapshot.preflight_status == L0_DFX_PREFLIGHT_KNOWN_UNAVAILABLE) return true;
     if (snapshot.preflight_status >= L0_DFX_PREFLIGHT_LIVE_HANDOFF) return false;
-    const bool all_ones = snapshot.pre_config_wptr == UINT32_MAX && snapshot.initial_wptr == UINT32_MAX &&
-                          snapshot.observed_base == UINT64_MAX && snapshot.observed_len == UINT32_MAX &&
+    // Identify non-writable slots from configuration readback alone. Cursor
+    // registers are only sampled after a physical worker has reported in.
+    const bool all_ones = snapshot.observed_base == UINT64_MAX && snapshot.observed_len == UINT32_MAX &&
                           snapshot.observed_global_en == UINT32_MAX;
-    const bool unwritable_zero = snapshot.requested_base != 0 && snapshot.pre_config_wptr == 0 &&
-                                 snapshot.initial_wptr == 0 && snapshot.initial_samp_wrt == 0 &&
-                                 snapshot.observed_base == 0 && snapshot.observed_len == 0 &&
-                                 snapshot.observed_global_en == 0 && snapshot.observed_en == 0;
+    const bool unwritable_zero = snapshot.requested_base != 0 && snapshot.observed_base == 0 &&
+                                 snapshot.observed_len == 0 && snapshot.observed_global_en == 0 &&
+                                 snapshot.observed_en == 0;
     return all_ones || unwritable_zero;
 }
 
@@ -97,7 +94,6 @@ static_assert(std::is_trivially_copyable_v<L0CoreEndSnapshot> && std::is_standar
 static_assert(sizeof(L0ConfigArgs) == 64 && sizeof(L0CoreRegSnapshot) == 48);
 static_assert(sizeof(L0CoreEndSnapshot) == 40);
 
-// Host consumers read per-core metadata after the run's terminal snapshot.
 constexpr uint32_t L0_DFX_TAIL_HEADROOM_BYTES = 64u << 10;
 
 // BIU records use tags 0..6, E and F, plus the DDDDDDDD padding word.
@@ -111,17 +107,43 @@ inline uint32_t l0_readback_guard_offset(uint32_t start, uint32_t len) {
     return std::min(start == 0 ? wrap_floor : start, wrap_floor) - sizeof(uint32_t);
 }
 
+// The sampler byte count brackets the separate write-pointer read.
+struct CoreSwimlaneCursor {
+    uint32_t wptr;
+    uint32_t before;
+    uint32_t after;
+};
+
+static_assert(std::is_trivially_copyable_v<CoreSwimlaneCursor> && std::is_standard_layout_v<CoreSwimlaneCursor>);
+static_assert(sizeof(CoreSwimlaneCursor) == 12);
+
+inline CoreSwimlaneCursor core_swimlane_cursor(const L0CoreRegSnapshot &start) {
+    return {start.initial_wptr, start.initial_samp_wrt, start.initial_samp_wrt_after};
+}
+
+inline CoreSwimlaneCursor core_swimlane_cursor(const L0CoreEndSnapshot &end) {
+    return {end.wptr, end.samp_wrt_before, end.samp_wrt};
+}
+
 struct alignas(64) L0BufferState {
     uint32_t physical_core_id;
     uint32_t capture_error;
     volatile uint32_t producer_stopped;
     volatile uint32_t core_type;
     volatile uint32_t run_retired;
+    // AICPU publishes begin/end before offered and keeps them stable until Host
+    // acknowledges the copy. accepted names the prefix with a relocated guard.
+    volatile uint32_t offered;
+    volatile uint32_t acknowledged;
+    volatile uint32_t accepted;
+    CoreSwimlaneCursor begin;
+    CoreSwimlaneCursor end;
 };
 
 constexpr uint32_t L0_DFX_CAPTURE_OK = 0;
 constexpr uint32_t L0_DFX_CAPTURE_RANGE_ERROR = 2;
 constexpr uint32_t L0_DFX_CAPTURE_READBACK_UNVERIFIED = 3;
+constexpr uint32_t CORE_SWIMLANE_CAPTURE_HOST_IO_ERROR = 4;
 
 struct alignas(64) L0DataHeader {
     L0ConfigArgs config;
@@ -139,6 +161,7 @@ struct L0ExecutionControl {
     alignas(64) uint32_t slot_count;
     uint32_t continuous;
     L0ConfigArgs configs[L0_EXECUTION_SLOT_COUNT];
+    uint32_t incremental_copy;
     L0ExecutionSlotCredit credits[L0_EXECUTION_SLOT_COUNT];
     alignas(64) uint32_t stop_ack;
 };
@@ -146,6 +169,11 @@ struct L0ExecutionControl {
 static_assert(sizeof(L0ExecutionSlotCredit) == 128);
 static_assert(offsetof(L0ExecutionSlotCredit, device_lease_sequence) == 64);
 static_assert(std::is_trivially_copyable_v<L0ExecutionControl> && std::is_standard_layout_v<L0ExecutionControl>);
+static_assert(sizeof(L0ExecutionControl) == 512 && alignof(L0ExecutionControl) == 64);
+static_assert(offsetof(L0ExecutionControl, configs) == 8);
+static_assert(offsetof(L0ExecutionControl, incremental_copy) == 136);
+static_assert(offsetof(L0ExecutionControl, credits) == 192);
+static_assert(offsetof(L0ExecutionControl, stop_ack) == 448);
 
 inline size_t l0_dfx_data_size(uint32_t num_cores) {
     return sizeof(L0DataHeader) + static_cast<size_t>(num_cores) * sizeof(L0BufferState);
@@ -174,17 +202,19 @@ struct L0RingRange {
     bool pointer_mismatch{false};
     bool possible_overrun{false};
 
+    bool contains(uint32_t offset) const {
+        return (offset >= start && offset - start < first_bytes) || offset < second_bytes;
+    }
+
     bool trustworthy() const {
         return !counter_wrapped && !invalid_pointer && !pointer_mismatch && !possible_overrun && lost_bytes == 0;
     }
 };
 
-// samp_wrt counts written bytes, while a variable-size timestamp record may
-// force WPTR to wrap before reaching ring_len or extend into the allocated
-// guard after it. For one wrap, the written tail ends at initial_wptr +
-// produced - end_wptr. The GM allocation, not the programmed ring length,
-// bounds that final record. Multiple wraps cannot be reconstructed from two
-// snapshots and must be rejected by the caller's occupancy check.
+// Terminal snapshots without a measured live cursor assume every generated
+// byte reached GM. For one wrap, initial_wptr + produced - end_wptr locates
+// the tail of the last record, which may stop short of ring_len or extend
+// into the guard. Two snapshots cannot reconstruct multiple wraps.
 inline L0RingRange l0_plan_ring_range(
     uint32_t initial_wptr, uint32_t initial_samp_wrt, uint32_t end_samp_wrt, uint32_t end_wptr, uint32_t ring_len,
     uint32_t ring_capacity
@@ -233,37 +263,36 @@ inline L0RingRange l0_plan_ring_range(
     return l0_plan_ring_range(initial_wptr, initial_samp_wrt, end_samp_wrt, end_wptr, ring_len, ring_len);
 }
 
-// While the producer runs, the byte counter and WPTR are separate MMIO reads.
-// For a short, non-wrapping window the two WPTR observations give the byte
-// range directly. Use the bracketing counters to reject a possible lap; near
-// wrap the existing tail reconstruction requires stable counters.
-inline L0RingRange l0_continuous_ring_range(
-    const L0CoreRegSnapshot &start, const L0CoreEndSnapshot &end, uint32_t len, uint32_t capacity
-) {
-    L0RingRange rejected{};
-    rejected.pointer_mismatch = true;
-    if (!len || capacity < len || start.initial_wptr > capacity || end.wptr > capacity ||
-        start.initial_samp_wrt_after < start.initial_samp_wrt || end.samp_wrt_before < start.initial_samp_wrt_after ||
-        end.samp_wrt < end.samp_wrt_before)
-        return rejected;
-    const uint64_t upper = end.samp_wrt - start.initial_samp_wrt;
-    if (upper > len) return rejected;
-    if (start.initial_samp_wrt == start.initial_samp_wrt_after && end.samp_wrt_before == end.samp_wrt) {
-        return l0_plan_ring_range(start.initial_wptr, start.initial_samp_wrt, end.samp_wrt, end.wptr, len, capacity);
+// On A5 the observed GM wrap point includes one extra 32-byte write.
+constexpr uint32_t CORE_SWIMLANE_WRAP_EXTRA_BYTES = 32;
+
+// WPTR delimits the bytes in GM. SAMP_WRT bounds generated bytes, including
+// samples lost before the write. Callers check for overwrites separately.
+inline L0RingRange core_swimlane_gm_ring_range(uint32_t begin, uint32_t end, uint32_t len, uint32_t capacity) {
+    L0RingRange range{};
+    const uint64_t wrap = static_cast<uint64_t>(len) + CORE_SWIMLANE_WRAP_EXTRA_BYTES;
+    if (!len || capacity < len || begin > capacity || end > capacity || begin > wrap || end > wrap ||
+        ((begin | end) % sizeof(uint32_t)) != 0 || (end < begin && wrap > capacity)) {
+        range.invalid_pointer = true;
+        return range;
     }
-    if (end.wptr < start.initial_wptr || len <= L0_DFX_TAIL_HEADROOM_BYTES) return rejected;
-    const uint32_t bytes = end.wptr - start.initial_wptr;
-    const uint32_t lower = end.samp_wrt_before - start.initial_samp_wrt_after;
-    // The guard makes a possible wrap ambiguous. For a linear window the
-    // counter reads bracketing both pointers bound the byte count directly.
-    const uint64_t minimum_wrapped =
-        static_cast<uint64_t>(std::max(start.initial_wptr, len - L0_DFX_TAIL_HEADROOM_BYTES)) - start.initial_wptr +
-        end.wptr;
-    if (upper + L0_DFX_TAIL_HEADROOM_BYTES >= minimum_wrapped || bytes < lower || bytes > upper) return rejected;
-    L0RingRange result{};
-    result.start = start.initial_wptr;
-    result.bytes = result.first_bytes = bytes;
-    return result;
+    range.start = begin;
+    range.wrapped = end < begin;
+    range.first_bytes = range.wrapped ? static_cast<uint32_t>(wrap - begin) : end - begin;
+    range.second_bytes = range.wrapped ? end : 0;
+    range.bytes = range.first_bytes + range.second_bytes;
+    range.possible_overrun = range.bytes > len;
+    return range;
+}
+
+inline bool core_swimlane_copy_due(const L0RingRange &range, uint32_t len) {
+    return range.trustworthy() && range.bytes != 0 && (range.wrapped || range.bytes >= len / 8);
+}
+
+// Applies to retired state or on the sole checkpoint producer for this core.
+inline CoreSwimlaneCursor core_swimlane_committed_cursor(const L0BufferState &state, const L0CoreRegSnapshot &start) {
+    if (state.accepted == 0) return core_swimlane_cursor(start);
+    return state.accepted == state.offered ? state.end : state.begin;
 }
 
 // Called after all AICores have acknowledged retirement.
@@ -275,7 +304,30 @@ int bind_core_swimlane_execution(uint64_t control_addr);
 // Called once for each physical worker after its handshake, before task dispatch.
 void l0_live_capture_task_start(uint32_t physical_core_id);
 
+// Each physical core has one checkpoint producer between task start and retirement.
+void checkpoint_core_swimlane_capture(uint32_t physical_core_id);
+
 extern "C" bool is_l0_swimlane_enabled();
+bool is_core_swimlane_incremental_copy_enabled();
+
+uint64_t get_sys_cnt_aicpu();
+
+constexpr uint64_t CORE_SWIMLANE_CHECKPOINT_INTERVAL_CYCLES = PLATFORM_PROF_SYS_CNT_FREQ / 1000;  // 1 ms
+
+class CoreSwimlaneCheckpointTimer {
+public:
+    bool due() {
+        if (!enabled_) return false;
+        const uint64_t now = get_sys_cnt_aicpu();
+        if (now - last_ < CORE_SWIMLANE_CHECKPOINT_INTERVAL_CYCLES) return false;
+        last_ = now;
+        return true;
+    }
+
+private:
+    const bool enabled_{is_core_swimlane_incremental_copy_enabled()};
+    uint64_t last_{0};
+};
 
 // Publish the physical ID and type retained by handshake before taking the terminal snapshot.
 void l0_live_capture_note_core_type(uint32_t physical_core_id, bool is_aic);

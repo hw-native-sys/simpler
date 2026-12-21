@@ -469,6 +469,13 @@ void AicoreLifecycle::publish_lifecycle_start() {
     lifecycle_publish_state_.store(static_cast<uint8_t>(LifecyclePublishState::kStart), std::memory_order_relaxed);
 }
 
+void AicoreLifecycle::checkpoint_core_swimlane_partition(int32_t thread_idx) const {
+    const int32_t lo = (thread_idx * core_count_) / aicpu_thread_num_;
+    const int32_t hi = ((thread_idx + 1) * core_count_) / aicpu_thread_num_;
+    for (int32_t i = lo; i < hi; ++i)
+        checkpoint_core_swimlane_capture(cores_[i].physical_core_id);
+}
+
 int32_t AicoreLifecycle::release_partition(Runtime *runtime, int32_t thread_idx, bool start_execution) {
     if (core_count_ <= 0 || aicpu_thread_num_ <= 0) return -SIMPLER_ERROR_INVALID_ARGS;
     if (!start_execution) {

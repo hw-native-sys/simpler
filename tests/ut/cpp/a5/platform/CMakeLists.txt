@@ -60,6 +60,7 @@ set_target_properties(l0_test_hal PROPERTIES OUTPUT_NAME ascend_hal SUFFIX ".so"
 a5_platform_case(test_l0_capture_collector.cpp
     SOURCES
         test_l0_retained_runs.cpp
+        ${CMAKE_SOURCE_DIR}/support/chip_run_allocation_fault.cpp
         ${SIMPLER_SRC}/a5/platform/shared/host/l0_retained_runs.cpp
         ${SIMPLER_SRC}/a5/platform/shared/host/l0_capture_collector.cpp
         ${CMAKE_SOURCE_DIR}/common/platform/support/profiling_copy_fault.cpp

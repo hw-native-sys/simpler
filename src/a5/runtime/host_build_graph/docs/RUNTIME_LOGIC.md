@@ -22,8 +22,8 @@
 6. On normal completion in `Start`, each calendar lane derives `EXIT` from
    `START` and self-retires into coherent `Handshake::retired_lifecycle`
    (only pre-start `Retire` lanes retire from the observed
-   `EXIT` word). When diagnostic dumps and chip swimlane collection are
-   disabled, AICPU skips sink polling and unconditional `EXIT` broadcasts,
+   `EXIT` word). When argument dumps, chip swimlane and incremental Core
+   Swimlane capture are off, AICPU skips sink polling and unconditional `EXIT` broadcasts,
    instead monitoring `lane_error`, Graph prepare failures, and its two-stage
    stall watchdog (publishing `EXIT` on demand upon fault or timeout); otherwise
    AICPU observes sink thresholds and deferred settlement before requesting

@@ -55,6 +55,7 @@ public:
     int32_t validate_discovery();
     int32_t initialize_pmu(Runtime *runtime);
     void publish_lifecycle_start();
+    void checkpoint_core_swimlane_partition(int32_t thread_idx) const;
     int32_t release_partition(Runtime *runtime, int32_t thread_idx, bool start_execution);
     bool uses_lifecycle_broadcast() const { return lifecycle_notify_ != nullptr; }
     void signal_shutdown_partition(int32_t thread_idx);
