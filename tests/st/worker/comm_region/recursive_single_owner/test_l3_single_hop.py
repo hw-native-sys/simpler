@@ -49,7 +49,7 @@ def test_l3_single_hop_two_lifecycles(st_platform, st_device_ids):
 @pytest.mark.direct_mpi
 def test_mpi_l3_single_hop_two_lifecycles(st_platform, st_device_ids, require_mpi):
     require_mpi(native=True, default_mpich=True)
-    _check_l3_lifecycles(st_platform, st_device_ids, "mpi")
+    _check_l3_lifecycles(st_platform, st_device_ids, None)
 
 
 @pytest.mark.platforms(["a2a3sim"])
@@ -107,6 +107,8 @@ def _check_l3_lifecycles(st_platform, st_device_ids, transport):
         recorder = install_lifecycle_recorder(worker)
         chip_handle = worker.register(chip_callable)
         worker.init()
+        if transport is None:
+            assert worker._mpi_direct_worker_ids == [0]
         run_two_lifecycles(
             worker,
             provider_path="L3/L2[0]",

@@ -42,12 +42,15 @@ request 1's two. That is the point — a queue, not a call stack.
 
 ## Run
 
-Single device:
+Run on a single device. On Linux, the A2/A3 tests exercise the same Region
+with mailbox and Direct MPI. Select one with `-m "not direct_mpi"` or
+`-m direct_mpi`. Direct MPI requires MPICH, mpi4py and a native MPI build.
+Run the Host and L2 on the same machine so they can share the Region.
 
 ```bash
 pytest examples/workers/l3/worker_chip_message_queue --platform a2a3sim
 pytest examples/workers/l3/worker_chip_message_queue --platform a5sim
-pytest examples/workers/l3/worker_chip_message_queue --platform a2a3 --device <id>
+pytest examples/workers/l3/worker_chip_message_queue --platform a2a3 --manual include --device <id>
 pytest examples/workers/l3/worker_chip_message_queue --platform a5 --manual include --device <id>
 ```
 

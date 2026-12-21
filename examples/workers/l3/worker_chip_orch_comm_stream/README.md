@@ -29,11 +29,14 @@ mechanism.
 
 ## Run
 
-Single device, all four platforms:
+Run on a single device. On Linux, the A2/A3 tests exercise the same Region
+with mailbox and Direct MPI. Select one with `-m "not direct_mpi"` or
+`-m direct_mpi`. Direct MPI requires MPICH, mpi4py and a native MPI build.
+Run the Host and L2 on the same machine so they can share the Region.
 
 ```bash
 pytest examples/workers/l3/worker_chip_orch_comm_stream --platform a2a3sim
-pytest examples/workers/l3/worker_chip_orch_comm_stream --platform a2a3 --device 0
+pytest examples/workers/l3/worker_chip_orch_comm_stream --platform a2a3 --manual include --device 0
 ```
 
 The test file is also the example — `run_closed_loop_stream(platform,

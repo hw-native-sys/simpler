@@ -439,12 +439,11 @@ def install_lifecycle_recorder(worker: Worker) -> _LifecycleRecorder:
     original_release = worker._dispatch_delegated_release
     original_store_release = ProviderRegionStore.release
     original_dispatcher = comm_provider._closed_part_dispatcher
-    import_count = {"n": 0}
 
     def _import(worker_id: int, resource_id: int, export: Any, **kwargs) -> Any:
+        part = kwargs["part"]
+        assert part in (RegionPartKind.PAYLOAD, RegionPartKind.COUNTER)
         lease = original_import(worker_id, resource_id, export, **kwargs)
-        import_count["n"] += 1
-        part = RegionPartKind.PAYLOAD if import_count["n"] % 2 == 1 else RegionPartKind.COUNTER
         kind = (
             _LifecycleEventKind.IMPORT_PAYLOAD if part is RegionPartKind.PAYLOAD else _LifecycleEventKind.IMPORT_COUNTER
         )
