@@ -367,7 +367,11 @@ bool assemble_range_calendar(
         std::vector<uint32_t> fused_consumers;
         std::vector<bool> no_counter;
         materialize_fused_fanins(phase, waits, body_base, image, fused_consumers, no_counter);
-        if (!tmpl.barrier_schedule.empty() || has_graph) {
+        const bool has_barrier_only_observer =
+            std::any_of(tmpl.completion_observers.begin(), tmpl.completion_observers.end(), [](CompletionObserver obs) {
+                return obs == CompletionObserver::BarrierOnly;
+            });
+        if (!tmpl.barrier_schedule.empty() || has_graph || has_barrier_only_observer) {
             image.barrier_only_completion.resize(total_tasks);
             no_counter.resize(phase.tasks.size());
             for (uint32_t task = 0; task < phase.tasks.size(); ++task) {

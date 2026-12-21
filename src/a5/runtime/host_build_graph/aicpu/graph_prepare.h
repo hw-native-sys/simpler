@@ -95,6 +95,50 @@ inline bool validate_calendar_barrier_table_partition(
     return true;
 }
 
+inline bool validate_and_reset_calendar_direct_side_table(
+    const PercounterControl *control, const CalendarRangeHeader &calendar, int32_t thread, int32_t threads
+) {
+    if (calendar.direct_side_table_offset == 0) return true;
+    if (thread < 0 || threads <= 0 || thread >= threads || control == nullptr ||
+        control->image_bytes < control->calendar_offset)
+        return false;
+    const uint64_t calendar_bytes = control->image_bytes - control->calendar_offset;
+    const uint32_t off = calendar.direct_side_table_offset;
+    const uint32_t bytes = calendar.direct_side_table_bytes;
+    if (calendar.direct_side_table_version != CALENDAR_DIRECT_ABI_VERSION || off < sizeof(calendar) ||
+        (off % 16U) != 0 || bytes < sizeof(CalendarDirectSideTableHeader) || (bytes % 16U) != 0 ||
+        uint64_t{off} + uint64_t{bytes} > calendar_bytes)
+        return false;
+    const auto *side_base = reinterpret_cast<const uint8_t *>(&calendar) + off;
+    if (thread == 0) {
+        cache_invalidate_range(side_base, bytes);
+        if (calendar.worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0) return false;
+        const uint32_t clusters = calendar.worker_count / PLATFORM_CORES_PER_BLOCKDIM;
+        if (!validate_calendar_direct_side_table(side_base, bytes, calendar.worker_count, clusters, true)) return false;
+    }
+    // Clear leased SoC SRAM slots (24-bit counter + high 8-bit defer bits) once before START.
+    if (thread != 0) cache_invalidate_range(side_base, sizeof(CalendarDirectSideTableHeader));
+    const auto &hdr = *reinterpret_cast<const CalendarDirectSideTableHeader *>(side_base);
+    if (hdr.magic != CALENDAR_DIRECT_MAGIC || hdr.version != CALENDAR_DIRECT_ABI_VERSION ||
+        (hdr.sram_slots_off % 8U) != 0 || hdr.sram_slots_off > bytes ||
+        uint64_t{hdr.sram_slots_count} * sizeof(uint64_t) > uint64_t{bytes - hdr.sram_slots_off})
+        return false;
+    const uint32_t total = hdr.sram_slots_count;
+    const uint32_t lo =
+        static_cast<uint32_t>((uint64_t{total} * static_cast<uint32_t>(thread)) / static_cast<uint32_t>(threads));
+    const uint32_t hi =
+        static_cast<uint32_t>((uint64_t{total} * static_cast<uint32_t>(thread + 1)) / static_cast<uint32_t>(threads));
+    if (lo < hi) {
+        const auto *slots = reinterpret_cast<const uint64_t *>(side_base + hdr.sram_slots_off);
+        cache_invalidate_range(slots + lo, static_cast<size_t>(hi - lo) * sizeof(*slots));
+        for (uint32_t i = lo; i < hi; ++i) {
+            if (slots[i] == 0) return false;
+            *reinterpret_cast<volatile uint32_t *>(slots[i]) = 0;
+        }
+    }
+    return true;
+}
+
 inline void percounter_reset_calendar_notifications(const CalendarRangeHeader &calendar) {
     (void)percounter_reset_calendar_notifications_partition(calendar, 0, 1);
 }
@@ -423,6 +467,7 @@ inline bool prepare_calendar_graph_bootstrap_partition(
     );
     if (ok) ok = validate_calendar_barrier_table_partition(control, header, tidx, lane_workers);
     if (ok) ok = percounter_reset_calendar_notifications_partition(header, tidx, lane_workers);
+    if (ok) ok = validate_and_reset_calendar_direct_side_table(control, header, tidx, lane_workers);
     if (ok && !split_order_worker && tidx + 1 == nthreads) {
         if (host_bootstrapped) {
             for (uint32_t cluster = 0; cluster < SCHEDULER_CLUSTER_CAPACITY; ++cluster)

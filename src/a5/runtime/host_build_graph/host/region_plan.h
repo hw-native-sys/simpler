@@ -290,8 +290,15 @@ struct TaskInput {
     bool barrier_resources_available{false};
     bool may_defer{false};
     bool phase_anchor{false};
+    bool fixed_cluster{false};
+    uint16_t cluster_base{0};
+    int32_t lease_producer{-1};
+    uint8_t lease_space_mask{0};
 
-    bool can_move_between_phases() const { return !may_defer && !phase_anchor; }
+    bool has_cluster_lease() const { return lease_producer >= 0 && lease_space_mask != 0; }
+    bool can_move_between_phases() const {
+        return !may_defer && !phase_anchor && !fixed_cluster && !has_cluster_lease();
+    }
 };
 
 // Fold only top-level joins with no payload, predicate or sync-start.
@@ -358,7 +365,8 @@ inline bool percounter_fold_dependency_tasks(
     const size_t count = tasks.size();
     const auto is_control = [](const TaskInput &task) {
         return !task.inline_completed && task.graph_invocation < 0 && task.active_mask == 0 && task.block_num == 1 &&
-               task.subtask_count == 1 && !task.has_predicate && !task.sync_start && !task.is_mix;
+               task.subtask_count == 1 && !task.has_predicate && !task.sync_start && !task.is_mix &&
+               !task.fixed_cluster && !task.has_cluster_lease();
     };
     if (std::none_of(tasks.begin(), tasks.end(), is_control)) return true;
 

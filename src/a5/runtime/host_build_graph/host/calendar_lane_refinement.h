@@ -59,7 +59,8 @@ inline bool refine_sampled_vector_lanes(
     const auto movable = [&](uint32_t task) {
         const auto &t = tasks[task];
         return !t.is_mix && (t.active_mask == 2 || t.active_mask == 4) && !t.sync_start && !t.inline_completed &&
-               !t.has_predicate && !t.may_defer && t.block_num < static_cast<int32_t>(2 * clusters) &&
+               !t.has_predicate && !t.may_defer && !t.fixed_cluster && !t.has_cluster_lease() &&
+               t.block_num < static_cast<int32_t>(2 * clusters) &&
                calendar_barrier_kind(t, clusters) == CalendarBarrierKind::None;
     };
     uint64_t first_entry = UINT64_MAX;
