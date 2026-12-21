@@ -475,7 +475,8 @@ void prove_calendar_cut_waits(
 
 void extend_same_lane_input_proofs(
     const CalendarPhase &phase, const RangeCalendarTemplate &table,
-    const std::vector<std::vector<int32_t>> &ordinary_fanins, std::vector<std::vector<int32_t>> &covered
+    const std::vector<std::vector<int32_t>> &ordinary_fanins, const std::vector<bool> &local_lease_only,
+    std::vector<std::vector<int32_t>> &covered
 ) {
     const size_t task_count = phase.tasks.size();
     constexpr uint32_t absent = UINT32_MAX;
@@ -511,7 +512,9 @@ void extend_same_lane_input_proofs(
     std::vector<uint64_t> inputs(task_count * words, 0);
     for (size_t task = 0; task < task_count; ++task) {
         auto *proof = inputs.data() + task * words;
+        const bool has_local_lease = task < local_lease_only.size() && local_lease_only[task];
         for (int32_t producer : phase.fanins[task]) {
+            if (has_local_lease && producer == phase.tasks[task].lease_producer) continue;
             const auto &source = phase.tasks[producer];
             if (!source.has_predicate && source.active_mask != 0) {
                 const auto *earlier = inputs.data() + size_t{static_cast<uint32_t>(producer)} * words;
@@ -557,7 +560,8 @@ void extend_same_lane_input_proofs(
 template <typename Ordered>
 void plan_calendar_entry_barriers(
     const CalendarPhase &phase, RangeCalendarTemplate &table, const std::vector<uint32_t> &join_roles,
-    const std::vector<CalendarBarrierKind> &kinds, const Ordered &ordered
+    const std::vector<CalendarBarrierKind> &kinds, const std::vector<std::vector<int32_t>> &ordinary_fanins,
+    const Ordered &ordered
 ) {
     const size_t task_count = phase.tasks.size();
     auto &covered = table.barrier_predecessors;
@@ -569,7 +573,9 @@ void plan_calendar_entry_barriers(
     }
     for (size_t task = 0; task < task_count; ++task) {
         const auto &inputs = phase.fanins[task];
-        if (kinds[task] != CalendarBarrierKind::Mix || join_roles[task] != 7 || inputs.empty()) continue;
+        if (kinds[task] != CalendarBarrierKind::Mix || join_roles[task] != 7 || inputs.empty() ||
+            ordinary_fanins[task].empty())
+            continue;
         const int32_t producer = inputs.size() == 1 ? inputs.front() : covered[task];
         if (producer < 0 || static_cast<size_t>(producer) >= task ||
             (kinds[producer] != CalendarBarrierKind::Cube && kinds[producer] != CalendarBarrierKind::Vector) ||
@@ -1483,6 +1489,10 @@ bool plan_calendar_barriers(
     std::vector<uint64_t> via;
     std::optional<CalendarWaitChains> chains;
     WorkerRows blocks;
+    const auto local_lease_only = compute_local_lease_only(phase.tasks, table.rows, table.indexes, &table.joins);
+    const auto is_local_lease_edge = [&](size_t task, int32_t producer) {
+        return task < local_lease_only.size() && local_lease_only[task] && phase.tasks[task].lease_producer == producer;
+    };
     if (has_candidate) {
         previous_by_role.resize(task_count, {unplaced, unplaced, unplaced});
         join_roles.assign(task_count, any_role);
@@ -1495,8 +1505,8 @@ bool plan_calendar_barriers(
         }
         validate_calendar_wave_cuts(table, clusters, kinds);
         eligible.assign(task_count, true);
-        if (!calendar_transitive_waits(phase.tasks, via)) return false;
-        chains.emplace(phase.tasks);
+        if (!calendar_transitive_waits(phase.tasks, via, &local_lease_only)) return false;
+        chains.emplace(phase.tasks, &local_lease_only);
     }
 
     const auto is_input = [&](size_t task, int32_t producer) {
@@ -1506,7 +1516,7 @@ bool plan_calendar_barriers(
     const auto ordered = [&](int32_t task, int32_t producer) {
         if (producer >= task) return false;
         const auto distance = static_cast<size_t>(task - producer);
-        return is_input(task, producer) ||
+        return (is_input(task, producer) && !is_local_lease_edge(static_cast<size_t>(task), producer)) ||
                (distance <= calendar_wait_reach_width && (via[task] & (uint64_t{1} << (distance - 1))) != 0) ||
                chains->orders(task, producer);
     };
@@ -1525,7 +1535,7 @@ bool plan_calendar_barriers(
                 blocks[task].emplace_back(worker, row);
                 if (prior != first &&
                     (kinds[prior] != CalendarBarrierKind::None || kinds[task] != CalendarBarrierKind::None) &&
-                    !ordered(task, prior)) {
+                    !ordered(task, prior) && !is_local_lease_edge(static_cast<size_t>(task), prior)) {
                     if (kinds[prior] != CalendarBarrierKind::None) eligible[prior] = false;
                     if (kinds[task] != CalendarBarrierKind::None) eligible[task] = false;
                 }
@@ -1549,11 +1559,16 @@ bool plan_calendar_barriers(
         covered.assign(task_count, first);
         auto &exits = table.exit_barriers;
         exits.resize(task_count);
+        const auto is_proven_local_lease_edge = [&](size_t task, int32_t producer) {
+            if (!is_local_lease_edge(task, producer)) return false;
+            const auto &ord = ordinary_fanins[task];
+            return std::find(ord.begin(), ord.end(), producer) == ord.end();
+        };
         for (size_t task = 0; task < task_count; ++task) {
             if (phase.tasks[task].has_predicate) continue;
             const auto covers = [&](int32_t producer) {
                 return producer >= 0 && kinds[producer] != CalendarBarrierKind::None && eligible[producer] &&
-                       is_input(task, producer);
+                       is_input(task, producer) && !is_proven_local_lease_edge(task, producer);
             };
             if (covers(previous[task])) covered[task] = previous[task];
             else if (phase.tasks[task].is_mix) {
@@ -1585,7 +1600,7 @@ bool plan_calendar_barriers(
         const bool row_has_timing = std::any_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
             return task.timing_slot >= 0 && task.timing_slot < NUM_TASK_TIMING_SLOTS;
         });
-        if (!row_has_timing) plan_calendar_entry_barriers(phase, table, join_roles, kinds, ordered);
+        if (!row_has_timing) plan_calendar_entry_barriers(phase, table, join_roles, kinds, ordinary_fanins, ordered);
         for (size_t task = 0; phase.allow_cross_group_handoffs && !row_has_timing && task < task_count; ++task) {
             if (table.has_entry(task)) continue;
             const auto producer = covered[task];
@@ -1733,6 +1748,17 @@ bool plan_calendar_barriers(
         }
     }
 
+    std::vector<bool> entry_synced(task_count, false);
+    for (size_t t = 0; t < task_count; ++t) {
+        entry_synced[t] = table.has_entry(t) || (!table.aligned_entry.empty() && table.aligned_entry[t]);
+    }
+    const auto needs_aic_local_join = [&](size_t t) -> bool {
+        if (t >= local_lease_only.size() || !local_lease_only[t] || entry_synced[t]) return false;
+        const auto &cons = phase.tasks[t];
+        if (!cons.is_mix || (cons.active_mask & 1U) == 0 || (cons.active_mask & 6U) == 0) return false;
+        const auto &prod = phase.tasks[static_cast<size_t>(cons.lease_producer)];
+        return !prod.is_mix && (prod.active_mask & 1U) != 0;
+    };
     for (uint32_t worker = 0; worker < table.worker_count; ++worker) {
         const uint32_t role = worker < clusters ? 0U : 1U + (worker - clusters) % 2U;
         for (uint32_t i = table.indexes[worker]; i < table.indexes[worker + 1]; ++i) {
@@ -1745,6 +1771,7 @@ bool plan_calendar_barriers(
             const bool hardware_handoff =
                 (!table.handoffs.empty() && table.handoffs[task] != CalendarBarrierKind::None) ||
                 table.has_entry(task) || (!table.aligned_entry.empty() && table.aligned_entry[task]);
+            if (needs_aic_local_join(static_cast<size_t>(task))) continue;
             if (after_barrier && bridge_role[task] >= 0 && !hardware_handoff) {
                 const auto lead = static_cast<uint32_t>(bridge_role[task]);
                 const int32_t producer = covered[task];
@@ -1767,9 +1794,10 @@ bool plan_calendar_barriers(
         add_partial_barriers(phase, table, ordinary_fanins, blocks, schedule, ordered);
     auto wait_proofs = table.barrier_inputs;
     wait_proofs.resize(task_count);
-    extend_same_lane_input_proofs(phase, table, ordinary_fanins, wait_proofs);
+    extend_same_lane_input_proofs(phase, table, ordinary_fanins, local_lease_only, wait_proofs);
     return plan_calendar_waits(
-        phase.tasks, table.rows, table.indexes, table.joins.size(), table.barrier_waits, wait_proofs
+        phase.tasks, table.rows, table.indexes, table.joins.size(), table.barrier_waits, wait_proofs, &table.joins,
+        &entry_synced
     );
 }
 

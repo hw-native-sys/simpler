@@ -81,6 +81,16 @@ inline bool valid_outer(const std::vector<TaskInput> &outer, const GraphPlanInpu
             const int32_t producer = task.fanin_ids[e];
             if (producer < 0 || static_cast<size_t>(producer) >= id) return false;
         }
+        if (task.fixed_cluster && (task.graph_invocation >= 0 || task.inline_completed)) return false;
+        if (task.lease_producer >= 0 || task.lease_space_mask != 0) {
+            if (task.lease_producer < 0 || static_cast<size_t>(task.lease_producer) >= id ||
+                task.graph_invocation >= 0 || outer[task.lease_producer].graph_invocation >= 0 ||
+                task.inline_completed || outer[task.lease_producer].inline_completed || !task.fixed_cluster ||
+                !outer[task.lease_producer].fixed_cluster ||
+                (task.lease_space_mask & (SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_UB)) == 0 ||
+                (task.lease_space_mask & ~SIMPLER_CLUSTER_LEASE_MASK_VALID) != 0)
+                return false;
+        }
     }
     return true;
 }
@@ -170,26 +180,41 @@ filter_local_fanins(const TaskInput &task, const std::vector<int32_t> &local_ids
     }
 }
 
-inline void append_ordinary_phase(
+inline bool append_ordinary_phase(
     const std::vector<TaskInput> &outer, std::vector<uint32_t> ids, std::vector<int32_t> &local_ids,
     std::vector<CalendarPhase> &phases, bool phase_exit_sync
 ) {
-    if (ids.empty()) return;
+    if (ids.empty()) return true;
     auto &phase = phases.emplace_back();
     phase.phase_exit_sync = phase_exit_sync;
     phase.task_ids = std::move(ids);
     phase.tasks.reserve(phase.task_ids.size());
     phase.fanins.reserve(phase.task_ids.size());
+    bool ok = true;
     for (uint32_t id : phase.task_ids) {
-        const auto &task = outer[id];
+        TaskInput task = outer[id];
         auto &row = phase.fanins.emplace_back();
         filter_local_fanins(task, local_ids, row);
+        if (task.lease_producer >= 0) {
+            const int32_t local_prod = local_ids[task.lease_producer];
+            if (local_prod < 0) {
+                // Fail closed: cross-phase on-chip cluster lease cannot cross a Graph boundary.
+                ok = false;
+                break;
+            }
+            task.lease_producer = local_prod;
+        }
         local_ids[id] = static_cast<int32_t>(phase.tasks.size());
         phase.tasks.push_back(task);
     }
     for (uint32_t id : phase.task_ids)
         local_ids[id] = -1;
+    if (!ok) {
+        phases.pop_back();
+        return false;
+    }
     bind_fanins(phase);
+    return true;
 }
 
 }  // namespace calendar_phase_detail
@@ -230,10 +255,15 @@ inline bool plan_calendar_phases(
             phase.tasks.reserve(active_count);
             phase.fanins.reserve(active_count);
             for (size_t id = 0; id < outer.size(); ++id) {
-                const auto &task = outer[id];
+                TaskInput task = outer[id];
                 if (task.inline_completed) continue;
                 auto &row = phase.fanins.emplace_back();
                 filter_local_fanins(task, local_ids, row);
+                if (task.lease_producer >= 0) {
+                    const int32_t local_prod = local_ids[task.lease_producer];
+                    if (local_prod < 0) return false;
+                    task.lease_producer = local_prod;
+                }
                 local_ids[id] = static_cast<int32_t>(phase.tasks.size());
                 phase.task_ids.push_back(static_cast<uint32_t>(id));
                 phase.tasks.push_back(task);
@@ -279,7 +309,7 @@ inline bool plan_calendar_phases(
         for (size_t i = 0; i < ancestors.size(); ++i)
             collect_producers(outer[ancestors[i]]);
         std::sort(ancestors.begin(), ancestors.end());
-        append_ordinary_phase(outer, std::move(ancestors), local_ids, phases, true);
+        if (!append_ordinary_phase(outer, std::move(ancestors), local_ids, phases, true)) return false;
 
         const auto &invocation = graph.invocations[shell.graph_invocation];
         if (!build_graph_phase(graph.templates[invocation.template_index], shell.graph_invocation, phases))
@@ -291,7 +321,7 @@ inline bool plan_calendar_phases(
     for (uint32_t id = 0; id < outer.size(); ++id) {
         if (!scheduled[id]) tail.push_back(id);
     }
-    append_ordinary_phase(outer, std::move(tail), local_ids, phases, graph.invocation_count != 0);
+    if (!append_ordinary_phase(outer, std::move(tail), local_ids, phases, graph.invocation_count != 0)) return false;
     *out = std::move(phases);
     return true;
 }

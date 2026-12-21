@@ -18,6 +18,11 @@
 
 #pragma once
 
+#ifdef __cplusplus
+#include <string>
+#include <vector>
+#endif
+
 #include <stdint.h>
 
 #include "common/lane_mask.h"
@@ -200,4 +205,37 @@ private:
     void set_flag(uint8_t flag, bool v) {
         flags_ = v ? static_cast<uint8_t>(flags_ | flag) : static_cast<uint8_t>(flags_ & ~flag);
     }
+};
+
+// Cross-phase on-chip cluster lease spaces (used by rt_set_task_cluster_lease).
+inline constexpr uint8_t SIMPLER_CLUSTER_LEASE_L1 = 1u << 0;  // Exclusive AIC/MIX L1 lease on pinned clusters
+inline constexpr uint8_t SIMPLER_CLUSTER_LEASE_UB = 1u << 1;  // Exclusive AIV UB lease on pinned clusters
+inline constexpr uint8_t SIMPLER_CLUSTER_LEASE_LOCAL_DEP = 1u
+                                                           << 2;  // Consumer block c depends only on producer block c
+inline constexpr uint8_t SIMPLER_CLUSTER_LEASE_MASK_VALID =
+    SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_UB | SIMPLER_CLUSTER_LEASE_LOCAL_DEP;
+
+struct TaskClusterAffinity {
+    int32_t task_id{-1};
+    uint16_t cluster_base{0};
+    bool fixed_cluster{false};
+    int32_t lease_producer{-1};
+    uint8_t lease_space_mask{0};
+};
+
+// Additive per-role direct-call chain registration (RUN_ABI v1).
+// Original DAG, TaskId, and typed kernel ABI remain untouched; runtime verifies
+// physical lane placement and falls back cleanly before START if any condition fails.
+struct DirectRunChainRegistration {
+    uint32_t entry_func_id{0};
+    uint16_t role{0};
+    uint32_t run_flags{0};
+    std::vector<int32_t> task_ids;
+};
+
+// Compiler-emitted role-program shape and prefetch validation record (RUN_ABI v1).
+struct DirectRunRoleShapeV1 {
+    uint32_t entry_func_id{0};
+    uint32_t role_program{0};
+    std::string json;
 };

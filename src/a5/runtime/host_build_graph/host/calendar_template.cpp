@@ -166,6 +166,7 @@ bool emit_template(
     if (!calendar_detail::valid_calendar_indices(plan, workers) ||
         !plan.waits.has_dimensions(plan.rows.size(), phase.tasks.size()))
         return false;
+    if (!calendar_detail::validate_cluster_leases(phase.tasks, clusters, plan)) return false;
     result.worker_count = workers;
     result.indexes = plan.indices;
     result.rows = plan.rows;
@@ -366,6 +367,25 @@ bool emit_template(
                 if (observers[producer] != CompletionObserver::DoneWait)
                     observers[producer] = CompletionObserver::BarrierOnly;
             }
+        }
+    }
+    for (size_t task = 0; task < phase.tasks.size(); ++task) {
+        const auto &cons = phase.tasks[task];
+        if (!cons.has_cluster_lease() || (cons.lease_space_mask & SIMPLER_CLUSTER_LEASE_LOCAL_DEP) == 0 ||
+            cons.may_defer || cons.has_predicate || cons.inline_completed)
+            continue;
+        const int32_t prod_id = cons.lease_producer;
+        if (prod_id < 0 || static_cast<size_t>(prod_id) >= phase.tasks.size()) continue;
+        const auto &prod = phase.tasks[static_cast<size_t>(prod_id)];
+        if (observers[static_cast<size_t>(prod_id)] != CompletionObserver::PhaseExit || prod.may_defer ||
+            prod.has_predicate || prod.inline_completed || prod.is_mix != cons.is_mix ||
+            prod.core_type_index != cons.core_type_index || prod.active_mask != cons.active_mask ||
+            prod.block_num != cons.block_num || prod.cluster_base != cons.cluster_base || !prod.fixed_cluster ||
+            !cons.fixed_cluster)
+            continue;
+        const auto &ord = waits.task_fanins[task];
+        if (std::find(ord.begin(), ord.end(), prod_id) == ord.end()) {
+            observers[static_cast<size_t>(prod_id)] = CompletionObserver::BarrierOnly;
         }
     }
     if (phase.phase_exit_sync) {

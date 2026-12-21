@@ -52,9 +52,14 @@ struct alignas(64) PercounterSsbufRegion {
     // cube_progress can be visible before the other Cubes finish.
     // Only a completed Cube barrier may publish this ordinal.
     volatile uint32_t cube_exit;
+    // Active phase sequence_base (shared across all lanes in the cluster) for DirectRun SSBUF edges.
+    volatile uint32_t direct_run_seq_base;
+    // Per-lane DirectRun error-return channel (0=OK, 1=INVALID_ARGS, 2=TIMEOUT); avoids CCEC abort().
+    volatile uint32_t direct_run_status[PLATFORM_CORES_PER_BLOCKDIM];
     uint8_t reserved
         [PERCOUNTER_CONTEXT_SSBUF_OFFSET - PERCOUNTER_SSBUF_REGION_OFFSET - sizeof(PercounterMixSignal) -
-         sizeof(start) - sizeof(cube_progress) - sizeof(vector_progress) - sizeof(cube_exit)];
+         sizeof(start) - sizeof(cube_progress) - sizeof(vector_progress) - sizeof(cube_exit) -
+         sizeof(direct_run_seq_base) - sizeof(direct_run_status)];
     PercounterInvocationContextSlot contexts[PLATFORM_CORES_PER_BLOCKDIM];
 };
 static_assert(sizeof(PercounterSsbufRegion) <= PERCOUNTER_SSBUF_REGION_SIZE);
@@ -65,6 +70,14 @@ static_assert(
 inline __aicore__ PERCOUNTER_SSBUF PercounterSsbufRegion *percounter_ssbuf_region(uint64_t hardware_base) {
     return reinterpret_cast<PERCOUNTER_SSBUF PercounterSsbufRegion *>(hardware_base + PERCOUNTER_SSBUF_REGION_OFFSET);
 }
+
+inline constexpr uint32_t CALENDAR_DIRECT_SSBUF_SEQ_BASE_OFF =
+    PERCOUNTER_SSBUF_REGION_OFFSET + offsetof(PercounterSsbufRegion, direct_run_seq_base);
+inline constexpr uint32_t CALENDAR_DIRECT_SSBUF_STATUS_OFF =
+    PERCOUNTER_SSBUF_REGION_OFFSET + offsetof(PercounterSsbufRegion, direct_run_status);
+inline constexpr uint32_t CALENDAR_DIRECT_ERR_NONE = 0;
+inline constexpr uint32_t CALENDAR_DIRECT_ERR_INVALID_ARGS = 1;
+inline constexpr uint32_t CALENDAR_DIRECT_ERR_TIMEOUT = 2;
 
 // Each defer head owns its own GM atomic sector.
 struct alignas(128) PercounterCounter {
