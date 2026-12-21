@@ -56,7 +56,7 @@ the memory_access ST scene demonstrates same-Device reads/writes, and shared_sra
 demonstrates peer-Device access. Use WSE Group/BlockGroup
 readiness and reuse boundaries. DMA is an option when local staging is needed,
 not a mandatory GM round trip for same-domain communication. Cross-domain
-SRAM remains inaccessible. DMA may pull same-domain peer SRAM into the
+SRAM remains inaccessible. DMA may pull same-Device peer SRAM into the
 issuer's own application SRAM. Imported foreign GM is invalid for DMA.
 
 Inspect the actual launch adapter before retaining a Core4 instruction. At the

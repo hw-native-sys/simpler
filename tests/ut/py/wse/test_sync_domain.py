@@ -93,10 +93,17 @@ int main(int argc, char **argv) {
         wse::DmaEngine engine(0, allocations, gm, 4);
         engine.bind(slots, done, sync);
         auto port = engine.port();
+        rejected([&] { port.submit(port.engine, 0, {source.base, gm.base, 1, 4, 4, 4, sync.base}); });
+        // Even mapped SRAM on another Device in this GM domain is inaccessible to DMA.
+        for (const auto &peer : allocations) {
+            if (peer.device_id != 3) continue;
+            rejected([&] { port.submit(port.engine, 0, {source.base, peer.base, 1, 4, 4, 4}); });
+            rejected([&] { port.submit(port.engine, 0, {peer.base, source.base, 1, 4, 4, 4}); });
+        }
         for (uint32_t missing : {1u, 2u}) {
             const auto hole = source.base + missing * (8192 + 12288);
             rejected([&] { producer.check_application(hole, 4, false); });
-            rejected([&] { port.submit(port.engine, 0, {source.base, hole, 1, 4, 4, 4, 0, 0}); });
+            rejected([&] { port.submit(port.engine, 0, {source.base, hole, 1, 4, 4, 4}); });
         }
         engine.unbind();
     }

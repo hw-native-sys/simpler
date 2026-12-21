@@ -19,7 +19,7 @@
 
 namespace {
 struct Signals {
-    uint32_t consumer_ready, source_ready, a_submitted, a_complete, b_complete;
+    uint32_t consumer_ready, source_ready, a_submitted;
 };
 
 void publish(uint32_t &word) { __atomic_store_n(&word, 1u, __ATOMIC_RELEASE); }
@@ -68,40 +68,41 @@ extern "C" void kernel_entry(int64_t *args) {
         }
         return;
     }
+    const auto counter = reinterpret_cast<uint64_t>(dst + 112);
+    for (auto invalid : {reinterpret_cast<uint64_t>(src), counter + 1, reinterpret_cast<uint64_t>(&signals)}) {
+        try {
+            wse::dma_subscribe(args, invalid, 1);
+            throw std::runtime_error("Invalid DMA subscription accepted");
+        } catch (const std::out_of_range &) {}
+    }
+    try {
+        wse::dma_subscribe(args, counter, uint64_t{UINT32_MAX} + 1);
+        throw std::runtime_error("Oversized DMA byte threshold accepted");
+    } catch (const std::out_of_range &) {}
+    constexpr uint32_t total_bytes = 3 * 64 + 64;
+    const auto ready = wse::dma_subscribe(args, counter, total_bytes);
     if (get_pe_id() == 2) {
         publish(signals.consumer_ready);
         wait_one(signals.source_ready);
         const wse::DmaTransfer a{
-            reinterpret_cast<uint64_t>(dst),
-            reinterpret_cast<uint64_t>(src),
-            3,
-            64,
-            256,
-            96,
-            reinterpret_cast<uint64_t>(&signals.a_complete),
-            1
+            reinterpret_cast<uint64_t>(dst), reinterpret_cast<uint64_t>(src), 3, 64, 256, 96, counter
         };
         auto event = wse::dma_submit(args, a);
         out[64] = 2 * dst[111];  // Independent work on a previously placed value.
         publish(signals.a_submitted);
-        wait_one(signals.b_complete);
+        wse::dma_wait(args, ready);
         consume<1, 16>(dst + 80, out + 48);
         wse::dma_wait(args, event);
         wse::dma_release(args, event);
     } else {
         wait_one(signals.a_submitted);
         const wse::DmaTransfer b{
-            reinterpret_cast<uint64_t>(dst + 80),
-            reinterpret_cast<uint64_t>(src + 160),
-            1,
-            64,
-            64,
-            64,
-            reinterpret_cast<uint64_t>(&signals.b_complete),
-            1
+            reinterpret_cast<uint64_t>(dst + 80), reinterpret_cast<uint64_t>(src + 160), 1, 64, 64, 64, counter
         };
         auto event = wse::dma_submit(args, b);
-        wait_one(signals.a_complete);
+        wse::dma_wait(args, ready);
+        if (!wse::dma_test(args, wse::dma_subscribe(args, counter, total_bytes)))
+            throw std::runtime_error("Late DMA subscription missed a completed threshold");
         consume<3, 24>(dst, out);
         wse::dma_wait(args, event);
         wse::dma_release(args, event);

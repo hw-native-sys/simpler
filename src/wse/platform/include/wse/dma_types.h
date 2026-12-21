@@ -19,8 +19,8 @@ inline constexpr uint32_t DmaSlotsPerCore = PE_PER_CORE * DmaSlotsPerPe;
 // Strides measure bytes between the starts of successive rows.
 struct DmaTransfer {
     uint64_t dst, src, rows, row_bytes, src_stride_bytes, dst_stride_bytes;
+    // Aligned uint32_t address in destination application SRAM. Zero disables byte counting.
     uint64_t notify_address = 0;
-    uint32_t notify_value = 0;
 };
 
 struct DmaEvent {

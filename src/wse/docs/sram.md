@@ -156,9 +156,9 @@ directions. The runtime resolves both addresses against the admitted windows.
 | Consumer | Peer SRAM | Local SRAM | Pull |
 | Consumer | Home GM | Local SRAM | Prefetch |
 
-A peer may be on the same Device or another Device in the same physical GM
-domain. SRAM copies go directly between Cores. Kernel sync SRAM, runtime
-reserve and foreign-domain SRAM are excluded. Mapped foreign GM remains
+DMA accepts only SRAM on the issuing Device, even when a shared GM domain
+makes another Device's SRAM visible to direct PTO operations. Kernel sync SRAM,
+runtime reserves and other Devices' SRAM are excluded. Mapped foreign GM remains
 accessible to direct `TLOAD` only. Trace records identify the issuer and both
 endpoints, with offsets relative to their respective windows. Export Push
 recordings with the matching simulator tools. A reader that assumes every
@@ -166,10 +166,11 @@ destination is local can reject the capture or mislabel the write. Keep the
 raw recording to re-export it with a reader that uses the recorded destination.
 
 Bind the actual source and destination Tensors and preserve their lifetimes.
-With a push, the producer owns the event and must wait for completion before
-signalling a consumer on another Device. The optional notification word belongs
-to the issuing Device's application sync SRAM. There is no implicit group barrier.
-Releasing the event frees only a submission slot.
+The issuer owns the completion event and must keep the source stable until
+completion. Releasing the event frees only the submission slot. A push can
+signal the consumer directly through a counter in the destination Core's
+application SRAM. The receiver can consume the data before the issuer waits
+for its event.
 
 This example reads three 64-byte rows starting 256 bytes apart into three
 adjacent local rows.
@@ -188,13 +189,57 @@ before accepting a request. Each event identifies one transfer, and later
 requests can finish first. Retain the event until every user is done with it.
 Trying to submit with both of the issuing PE's slots occupied reports an error.
 
-The producer must publish source readiness before submission and keep the source
-stable until completion. For consumption by another PE, set `notify_address`
-to an aligned application sync word and `notify_value` to its expected value.
-The engine publishes it with release ordering after all destination rows are
-visible. The consumer can acquire that word and load its local Tile. Reuse the
-destination only after its consumers have finished. The completion notification
-and destination lifetime are separate.
+### Write with notify and receiver subscriptions
+
+Set `DmaTransfer::notify_address` to the absolute address of a naturally
+aligned `uint32_t` in the same application SRAM window as `dst`. Zero disables
+notification. The counter must be disjoint from all payload rows. A stride
+gap can hold a counter if all four bytes fit. Push, pull and GM prefetch
+use the same rule. The tag-free submission path needs only a `DmaTransfer`.
+
+After each copy the engine atomically adds the number of bytes just written
+to the counter with release ordering. Each request contributes exactly
+`rows * row_bytes`, excluding stride gaps. A short final copy contributes only
+its actual size. Four rows of 128 bytes with a 160-byte stride add 512 bytes.
+The engine samples Complete after the final addition and then publishes the
+issuer's event.
+
+Requests can complete out of order. An intermediate count gives no guarantee
+about which bytes are ready. The absolute threshold is the initial counter
+value plus the sum of each request's payload bytes. For example, three Cores
+sending 1024 bytes each to a zero-initialized counter use a threshold of 3072.
+Compute the sum in a wide type. Both the threshold and the accumulated byte
+count must fit in a `uint32_t`. Producers must write disjoint ranges.
+
+In the code below, two producers each send `bytes` bytes to separate ranges. The
+receiver initializes their shared counter to zero before either submission.
+
+```cpp
+// Each producer uses its own dst, src and destination counter mapping.
+wse::DmaTransfer transfer{dst, src, 1, bytes, 0, 0, remote_counter_addr};
+auto event = wse::dma_submit(args, transfer);
+wse::dma_wait(args, event);
+wse::dma_release(args, event);
+```
+
+```cpp
+// Destination Core
+auto ready = wse::dma_subscribe(args, local_counter_addr, 2ULL * bytes);
+// Independent work may run here.
+wse::dma_wait(args, ready);
+// Both payloads are now visible.
+```
+
+The nonblocking subscription holds a local counter address and an absolute
+threshold. `dma_test(args, ready)` uses an acquire load and returns true at
+`counter >= threshold`. `dma_wait` checks the same condition before sleeping,
+so late subscribers also observe completion. Linux uses a process-private
+futex with periodic cancellation checks. Other hosts yield between checks.
+Several PEs can wait on the same word. A subscription consumes no event slot
+and needs no release. It neither resets the counter nor reserves the buffer.
+Keep the counter and payloads alive through consumption. Prevent wraparound
+and future rounds from satisfying earlier waits. Reset only after all producers
+and consumers have finished, or use distinct counters for overlapping rounds.
 
 The [DMA exchange scene](../../../tests/st/wse/host_build_graph/dma/test_dma_exchange.py)
 exercises two PEs on Core 6 reading Core 2. Chip swimlane capture shows the
@@ -412,8 +457,11 @@ another Core's SRAM contributes to remote reads. A push contributes a local read
 The replay shows each DMA request from its measured engine start through completion and highlights the exact row ranges in both windows.
 For an example with two issuers and a strided request, run
 `tests.st.wse.host_build_graph.dma.test_dma_exchange` under the same launcher with `--sync`.
-The swimlane can link a DMA notification to a PE's measured acquire when the PE observed a
-value transition and the word has a unique publisher in the capture.
+DMA records identify the destination Core and Device. The issuer's
+`completion_sync_offset` identifies the event slot relative to its chip sync SRAM base. For a notified transfer,
+`notify_op` is `add_bytes` and `dst_counter_offset` is relative to the destination
+Core's application SRAM base. `notify_bytes` reports the total contribution of
+the request across all copies. Kernel sync words have a separate address space.
 
 The example submits an SS on Core 2 and a synchronized Group on Cores 2 and 6.
 Core 6 / PE 3 reads X on Core 2 with a 32-byte TLOAD and a 4-byte scalar

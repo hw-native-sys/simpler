@@ -1,7 +1,7 @@
 # WSE simulation
 
 For orchestration-defined groups and reusable in-kernel `group.sync()`, see
-[in-kernel groups](groups-and-peer-dma.md). For direct DMA from same-domain peer SRAM,
+[in-kernel groups](groups-and-peer-dma.md). For DMA between Cores on one Device,
 see [DMA sources and completion](sram.md#asynchronous-dma-pulls-and-pushes).
 
 `wsesim` is a peer platform of `a2a3sim` and `a5sim`. It implements

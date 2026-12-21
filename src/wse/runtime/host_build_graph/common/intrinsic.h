@@ -12,6 +12,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <atomic>
 #include "global_context.h"
 
 #include "wse/pe_identity.h"
@@ -81,6 +82,7 @@ struct LocalContext {
     uint32_t group_count{};
     uint64_t task_ref{};
     wse::BlockGroupPort block_group{};
+    const std::atomic<bool> *run_failed{};
 };
 
 static __aicore__ inline int32_t get_core_id(__gm__ int64_t *) { return get_core_id(); }

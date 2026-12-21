@@ -154,7 +154,8 @@ struct WseRun {
     const uint64_t application_base;  // Kernel ABI origin for the whole application Buffer.
     std::atomic<uint64_t> completed{0};
     uint32_t ready_pes = 0, retired_cores = 0;
-    bool configured = false, go = false, stop = false, failed = false;
+    bool configured = false, go = false, stop = false;
+    std::atomic<bool> failed{false};
     std::vector<WseEvent> host_events;
     std::mutex mutex;
     std::condition_variable changed, finished;
@@ -858,6 +859,7 @@ static void execute_pe(WseRun *run) {
             for (uint32_t i = 0; i < work.scalar_count; ++i)
                 args[index++] = reinterpret_cast<const uint64_t *>(core_base + work.scalars_offset)[i];
             LocalContext context{};
+            context.run_failed = &run->failed;
             context.block_idx = work.block;
             context.block_num = plan.blocks;
             context.thread_num = work.thread_num;

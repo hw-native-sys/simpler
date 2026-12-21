@@ -44,7 +44,7 @@ void busy(int64_t *) {
                 if (cancel) {
                     execution->changed.notify_all();
                     execution->changed.wait(lock, [] {
-                        return execution->failed;
+                        return execution->failed.load();
                     });
                     return;
                 }
