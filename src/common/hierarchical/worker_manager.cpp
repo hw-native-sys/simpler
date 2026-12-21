@@ -700,6 +700,12 @@ void WorkerThread::dispatch_prepared(WorkerDispatch d) {
             LaneState &staged = lane_at(staged_index);
             staged.occupied = true;
             staged.run_id = slot->run_id;
+            if (slot->queued_after != INVALID_SLOT) {
+                // All preceding members have been accepted. The endpoint
+                // still checks this Group's native preparation barrier.
+                d.prepare_only = false;
+                staged.activation_handed_off = true;
+            }
         }
     }
     if (staged_index >= lanes_.size()) {
@@ -953,6 +959,18 @@ bool WorkerThread::can_stage() const {
     return endpoint_->available_staging_transport() > 0;
 }
 
+bool WorkerThread::can_queue_after(TaskSlot predecessor) const {
+    if (!can_stage()) return false;
+    std::lock_guard<std::mutex> lk(lane_mu_);
+    // A fast rank may have already returned. A slow rank must have entered
+    // the native FIFO, not just consumed its mailbox frame.
+    for (size_t i = 1; i < lanes_.size(); ++i) {
+        if (lanes_[i].occupied) return false;
+    }
+    const auto &active = lane(LaneKind::ACTIVE);
+    return !active.occupied || (active.task_slot == predecessor && active.device_accepted);
+}
+
 bool WorkerThread::can_stage_in_run(const TaskSlotState &next, uint32_t depth) const {
     if (caps().kind != WorkerEndpointKind::REMOTE_L2 || execution_inflight_.load() >= depth || !can_stage())
         return false;
@@ -1189,6 +1207,12 @@ void WorkerThread::finish_progress_dispatch(const WorkerEndpointProgress &progre
 
     if (progress.kind == WorkerProgressKind::ACCEPTED) {
         if (!accepted_dispatch_ids_.insert(dispatch.dispatch_id).second) return;
+        {
+            std::lock_guard<std::mutex> lk(lane_mu_);
+            for (auto &member : lanes_) {
+                if (member.occupied && member.dispatch_id == dispatch.dispatch_id) member.device_accepted = true;
+            }
+        }
         try {
             if (on_accept_) on_accept_(dispatch);
         } catch (const std::exception &e) {

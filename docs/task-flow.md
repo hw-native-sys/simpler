@@ -723,19 +723,20 @@ runs `_child_worker_loop` instead, which re-exports rather than maps
 
 | Region | Lives in | Used by | Lifetime |
 | ------ | -------- | ------- | -------- |
-| `Ring` slot-state pool (`std::deque<unique_ptr<TaskSlotState>>`) | parent heap | Orchestrator, Scheduler, WorkerThread parent side | monotonic task-id; compacted only when globally quiescent |
-| Explicit `slot.task_args` (single) or `slot.task_args_list[N]` (group) | parent heap | same | until slot reaches CONSUMED |
+| `Ring` slot-state table (`std::unordered_map<TaskSlot, TaskSlotState>`) | parent heap | Orchestrator, Scheduler, WorkerThread parent side | until feedback retirement or global reset |
+| Explicit `slot.task_args` (single) or `slot.task_args_list[N]` (group) | parent heap | same | owned by the slot |
 | `slot.spmd_payload` (local CHIP template) | POSIX shm | L3 writes once, each L2 reads its own member | until slot reaches CONSUMED |
 | per-WT mailbox | shm MAP_SHARED | parent WorkerThread writes, child reads | lifetime of WorkerThread |
 | **HeapRing[0..3]** (user OUTPUT auto-alloc + `orch.alloc`) | **4 separate shm MAP_SHARED mmaps**, one per scope-layer ring | output to user code; inherited by forked children | per-ring FIFO via `rings_[r].last_alive`; scope depth picks the ring |
 | tensor data bytes (user-provided) | torch shm (`share_memory_()` or equiv) | kernel reads/writes | user-managed |
 | Registered callables (ChipCallable / orch fn / Python fn) | parent heap | child via fork COW or `CTRL_REGISTER` IPC | pre-fork or dynamically registered |
 
-Slot state lives inside `Ring` as `std::deque<std::unique_ptr<…>>` so
-`push_back` never invalidates pointers to live slots.
-`ring.slot_state(id)` hands out a stable pointer for every live slot. Each slot
-is reclaimed individually when it reaches CONSUMED. The deque is reset only
-when the worker has no registered runs or live slots.
+`ring.slot_state(id)` returns a stable pointer while the slot is live.
+Inserting or retiring other ids preserves that pointer. Between submissions
+a resident callback can retire a contiguous range of successful, consumed
+feedback Groups, including single-member Groups. Retirement destroys those
+slots and subsequent lookups return `nullptr`. The worker resets the remaining
+table and the task id counter when no registered runs or live slots remain.
 
 The HeapRing is **partitioned into `MAX_RING_DEPTH = 4` independent
 rings** (Strict-1; matches L2's `CHIP_MAX_RING_DEPTH`). Each ring is its
@@ -744,8 +745,10 @@ inherit all four at the same virtual addresses. The `heap_ring_size`
 knob on `Worker(...)` is the **per-ring** size (default 1 GiB → 4 GiB
 total VA reservation); physical pages remain lazy under
 `MAP_ANONYMOUS`. A task's ring is chosen by scope depth,
-`min(scope_depth, MAX_RING_DEPTH - 1)`, so inner-scope tasks
-reclaim independently of outer-scope tasks. See
+`min(scope_depth, MAX_RING_DEPTH - 1)` with zero-based depth. Scopes on
+different rings reclaim space independently. Scopes at depth 3 and deeper
+share one FIFO, where even a released position waits for earlier positions
+to drain. This FIFO bookkeeping is separate from slot retirement. See
 [orchestrator.md §5](orchestrator.md) for the allocator internals and
 [orchestrator.md §6](orchestrator.md) for the scope → ring mapping.
 

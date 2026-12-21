@@ -101,6 +101,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     WorkerType,
     _CallArgumentSnapshot,
     _ChipRun,
+    _CompletionCallbackThread,
     _decode_buffer_descriptor_wire,
     _DeviceBufferInUse,
     _DeviceLeaseControlNotSent,
@@ -5728,7 +5729,7 @@ class RunHandle:
         self._success_predecessor: RunHandle | None = None
         self._success_successors: list[int] = []
         self._completion_callback: Callable[[BaseException | None], None] | None = None
-        self._completion_callback_thread: int | None = None
+        self._completion_callback_thread: _CompletionCallbackThread | None = None
         self._outer_completion_pending = False
 
     @classmethod
@@ -5863,7 +5864,8 @@ class RunHandle:
                 self._outer_completion_pending = True
                 self._completion_callback = None
                 try:
-                    self._completion_callback_thread = threading.get_ident()
+                    if self._completion_callback_thread is not None:
+                        self._completion_callback_thread.set_active(True)
                     callback_outcome = (
                         RunReclamationUnconfirmed(effective_error) if self._finalization_abandoned else effective_error
                     )
@@ -5872,7 +5874,8 @@ class RunHandle:
                     if effective_error is None:
                         effective_error = callback_error
                 finally:
-                    self._completion_callback_thread = None
+                    if self._completion_callback_thread is not None:
+                        self._completion_callback_thread.set_active(False)
             if self._outer_completion_pending:
                 self._worker._complete_outer_callback(self)
                 self._outer_completion_pending = False
@@ -5980,7 +5983,7 @@ class RunHandle:
         try:
             with self._cv:
                 callback_thread = self._completion_callback_thread
-                if callback_thread is not None and callback_thread == threading.get_ident():
+                if callback_thread is not None and callback_thread.is_current:
                     raise RuntimeError("RunHandle.wait() cannot wait from this run's completion callback")
                 while not self._terminal and self._wait_in_progress:
                     remaining = None if deadline is None else deadline - _monotonic()
@@ -18614,12 +18617,20 @@ class Worker:
         assert self._worker is not None
         if getattr(cfg, "output_prefix", ""):
             _bind_host_log_session_directory()
-        run_id = self._orch._begin_run(True, True) if success_predecessor is not None else self._orch._begin_run()
+        if success_predecessor is not None and success_predecessor.finalized and success_predecessor._error is None:
+            success_predecessor = None
+        callback_thread = _CompletionCallbackThread() if completion_callback is not None else None
+        run_id = (
+            self._orch._begin_run(True, True, success_predecessor._completion_callback_thread)
+            if success_predecessor is not None
+            else self._orch._begin_run()
+        )
         if run_id == 0:
             raise _HeldFifoFull
         resources = _RunResources()
         handle = RunHandle(self, run_id, (callable, args, cfg), resources)
         handle._completion_callback = completion_callback
+        handle._completion_callback_thread = callback_thread
         with self._hierarchical_start_cv:
             self._accepted_run_handles.add(handle)
             self._hierarchical_start_cv.notify_all()
@@ -18787,7 +18798,8 @@ class Worker:
                 predecessor = held._success_predecessor
                 if predecessor is None or predecessor.finalized:
                     continue
-                if predecessor._completion_callback_thread == threading.get_ident():
+                callback_thread = predecessor._completion_callback_thread
+                if callback_thread is not None and callback_thread.is_current:
                     raise RuntimeError("Worker.wait_any() cannot wait for a run held by this completion callback")
                 raise ValueError("wait_any must include the pending success predecessor blocking the selected runs")
         # close first cancels this wait, then drains its operation lease before

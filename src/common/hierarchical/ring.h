@@ -25,14 +25,13 @@
  *      `mmap(MAP_SHARED)` region, bump cursor, FIFO reclamation pointer,
  *      mutex and cv. Slot → ring mapping is driven by scope depth:
  *         ring_idx = min(scope_depth, MAX_RING_DEPTH - 1)
- *      so tasks inside nested scopes reclaim independently of the outer
- *      scope's long-lived allocations. A mapping taken before any fork is
+ *      Scopes on different rings reclaim independently. Deeper scopes
+ *      share the innermost FIFO. A mapping taken before any fork is
  *      inherited by every child process at the same virtual address.
- *   3. The per-task scheduling state (`TaskSlotState`). Stored in a
- *      `std::deque<std::unique_ptr<...>>` so push_back never invalidates
- *      pointers, and destruction happens only at `reset_to_empty()` /
- *      process teardown. Slot state records its `ring_idx` and
- *      `ring_slot_idx` so `release(slot)` knows which ring to advance.
+ *   3. The per-task scheduling state (`TaskSlotState`). Live slot addresses
+ *      stay stable even when a resident orchestration discards earlier,
+ *      consumed Groups. The slot's `ring_idx` and `ring_slot_idx` select
+ *      which heap FIFO to advance on `release(slot)`.
  *
  * Back-pressure: only the heap can be full, and per-ring. `alloc(bytes,
  * scope_depth)` picks a ring, spin-waits on that ring's cv; if no progress
@@ -57,8 +56,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
-#include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "types.h"
@@ -130,11 +129,10 @@ public:
     // rings are untouched. Safe from any thread.
     void release(TaskSlot slot);
 
-    // Pointer to the slot's state. Stable for the slot's lifetime (i.e.
-    // until `reset_to_empty()` drops it). Returns nullptr for invalid ids.
+    // Stable for a live slot. Invalid and retired ids return nullptr.
     TaskSlotState *slot_state(TaskSlot slot);
 
-    // Rewind every ring's cursors + released/slot_heap_end vectors and drop
+    // Rewind every ring's cursors and drop
     // all slot states. Requires that no slots are currently live
     // (`active_count() == 0`) and no registered runs remain.
     void reset_to_empty();
@@ -151,8 +149,13 @@ public:
     void shutdown();
 
 private:
+    friend class Orchestrator;
+    // Only the builder may retire a consumed prefix, with scheduler access excluded.
+    void retire_consumed(TaskSlot first, TaskSlot end);
+    RunId slot_run_id(TaskSlot slot) const;
+
     // One scope-layer heap ring. `MAX_RING_DEPTH` instances live side by
-    // side; the slot deque and `next_task_id_` remain global (parent-heap
+    // side; the slot table and `next_task_id_` remain global (parent-heap
     // bookkeeping — see docs/orchestrator.md §5).
     struct HeapRing {
         // mmap region
@@ -163,11 +166,14 @@ private:
         bool mapped{false};
         int fd{-1};
 
-        // Per-ring FIFO ordering — vectors are indexed by a slot's
-        // ring_slot_idx (the order it was allocated into this ring).
-        std::vector<uint8_t> released;        // 0 = live, 1 = consumed
-        std::vector<uint64_t> slot_heap_end;  // byte-offset high-water within this ring
-        int32_t last_alive{0};                // FIFO frontier over released/slot_heap_end
+        // Keep only outstanding heap positions. A live slot's ring_slot_idx
+        // is absolute, so removing the FIFO prefix never renumbers it.
+        struct Position {
+            uint64_t heap_end;
+            bool released;
+        };
+        std::deque<Position> positions;
+        int32_t last_alive{0};
 
         mutable std::mutex mu;
         std::condition_variable cv;
@@ -182,9 +188,8 @@ private:
     // Monotonic across all rings within a run. Reset to 0 by `reset_to_empty`.
     int32_t next_task_id_{0};
 
-    // Parent-heap slot-state pool. push_back never invalidates pointers to
-    // existing elements, so slot_state(id) remains stable for every live id.
-    std::deque<std::unique_ptr<TaskSlotState>> slot_states_;
+    // Rehash and removal of other ids preserve live slot addresses.
+    std::unordered_map<TaskSlot, TaskSlotState> slot_states_;
 
     // Guards `next_task_id_` and `slot_states_`. Taken briefly during
     // `alloc()` (between picking the task id and pushing the state) and by

@@ -236,6 +236,15 @@ public:
         return view;
     }
 
+    // Check the compact metadata columns without walking tensor descriptors.
+    bool supports_local_device_order(int32_t worker_id) const {
+        if (!ccu_bindings_.empty() || tensor_usage().map) return false;
+        for (const auto &ref : storage_references_) {
+            if (ref && ref->source_worker_id != worker_id) return false;
+        }
+        return true;
+    }
+
     bool has_storage_references() const {
         for (const auto &entry : storage_references_)
             if (entry) return true;

@@ -52,7 +52,9 @@ from simpler.task_interface import (
     ChipCallable,
     CommMarkerCleanupError,
     DataType,
+    SpmdTaskArgs,
     TaskArgs,
+    TaskCompletion,
     TensorArgType,
     WorkerType,
     _Worker,
@@ -10459,6 +10461,45 @@ def test_parent_cancel_wakes_active_cohort_staged_member_and_finishes_run(monkey
             assert terminals == ([worker_mod._TASK_FAILED], [worker_mod._TASK_FAILED])
     finally:
         release_prepare_1.set()
+
+
+@pytest.mark.parametrize("spmd", [False, True], ids=["members", "shared-template"])
+def test_open_callback_receives_group_completion_after_both_chips(spmd):
+    from uuid import uuid4
+
+    with _two_card_cohort_worker() as (first, last, orch):
+        run_id = orch._begin_run()
+        orch._scope_begin()
+        completion = TaskCompletion()
+        chip = (first.digest, "CHIP_CALLABLE", "LOCAL_CHIP")
+        if spmd:
+            plan = SpmdTaskArgs()
+            plan.add_scalar([17, 41])
+            group, _ = plan._local_group([0, 1], [], uuid4().hex)
+            orch.submit_local_spmd(*chip, group, CallConfig(), [], completion=completion)
+        else:
+            members = [TaskArgs(), TaskArgs()]
+            for args, value in zip(members, (17, 41)):
+                args.add_scalar(value)
+            orch.submit_next_level_group(*chip, members, CallConfig(), [0, 1], completion=completion)
+        orch._scope_end()
+        try:
+            for harness, expected in ((first, 17), (last, 41)):
+                assert harness.cw.launched[0].wait(5.0)
+                assert harness.cw._runs[0].submission.args.scalar(0) == expected
+            first.cw.completed[0].set()
+            assert first.cw.finalized[0].wait(5.0)
+            assert not completion.wait(0)
+            last.cw.completed[0].set()
+            assert completion.wait(5.0)
+            assert last.cw.finalized[0].is_set()
+        finally:
+            first.cw.completed[0].set()
+            last.cw.completed[0].set()
+            orch._close_run_submission(run_id)
+            assert orch._wait_run_for(run_id, 5.0)
+            orch._release_run(run_id)
+        assert completion.done
 
 
 def test_two_card_mailbox_open_callback_receives_worker0_reply_before_returning():

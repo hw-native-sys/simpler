@@ -38,6 +38,7 @@
 #include <optional>
 #include <queue>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -139,6 +140,17 @@ enum class RunPhase : int32_t {
     FAILED = 5,
 };
 
+// A predecessor's outer callback may outlive its native run. Each held
+// successor shares only this identity, independent of the run's lifetime.
+class CompletionCallbackThread : public std::enable_shared_from_this<CompletionCallbackThread> {
+public:
+    void set_active(bool active) { owner_.store(active ? std::this_thread::get_id() : std::thread::id{}); }
+    bool is_current() const { return owner_.load() == std::this_thread::get_id(); }
+
+private:
+    std::atomic<std::thread::id> owner_{std::thread::id{}};
+};
+
 struct RunState {
     RunState(RunId run_id, PipelineSlotLease slot_lease) :
         id(run_id),
@@ -161,7 +173,11 @@ struct RunState {
     using DomainIdentity = std::tuple<std::array<uint8_t, 8>, uint64_t, uint64_t>;
     std::optional<DomainIdentity> ordered_mpi_domain;
     bool has_next_level_group{false};
-    bool activation_held{false};
+    std::atomic<bool> activation_held{false};
+    std::shared_ptr<CompletionCallbackThread> predecessor_callback;
+    // A gate can require progress from either the builder or its predecessor's callback.
+    std::thread::id builder;
+    std::vector<std::weak_ptr<RunState>> success_fences;
     bool enqueue_before_success{false};
     bool resource_sealed{false};
     bool resources_complete{false};
@@ -172,6 +188,10 @@ struct RunState {
     // run's `completion_mu`, so a reader holding either sees a whole value.
     // Generation zero means no native pipeline slot is held.
     PipelineSlotLease lease{};
+    PipelineSlotLease group_lease{};
+    // Builder-only. Allocations and SUB tasks never occupy a chip queue.
+    std::unordered_map<int32_t, TaskSlot> last_task_by_chip;
+    TaskSlot record_chip_submission(TaskSlot slot, const std::vector<int32_t> &targets);
     std::atomic<RunPhase> phase{RunPhase::RESERVED};
     std::atomic<int32_t> active_tasks{0};
     std::atomic<int32_t> pending_accepts{0};
@@ -414,7 +434,7 @@ struct WorkerCompletion {
 // One task's terminal result, independent of its ring slot's lifetime.
 class TaskCompletion {
 public:
-    void attach();
+    void attach(const std::shared_ptr<RunState> &run);
     bool done() const;
     bool wait(std::optional<double> timeout) const;
     void succeed();
@@ -426,6 +446,7 @@ private:
 
     mutable std::mutex mutex_;
     mutable std::condition_variable ready_;
+    std::weak_ptr<RunState> gated_run_;
     bool attached_{false};
     bool done_{false};
     std::exception_ptr error_;
@@ -444,6 +465,11 @@ struct TaskSlotState {
     std::atomic<TaskState> state{TaskState::FREE};
     RunId run_id{INVALID_RUN_ID};
     PipelineSlotLease pipeline_lease{};
+    // The preceding Group on these chips. Only a real Device edge retains it.
+    TaskSlot queued_after{INVALID_SLOT};
+    // Scheduler only. At most one local FIFO successor can deliver its
+    // output while this producer still awaits its own final result.
+    TaskSlot delivered_consumer{INVALID_SLOT};
 
     // --- Fanin ---
     // `fanin_count` is written once by submit's publication and read by every
@@ -452,7 +478,7 @@ struct TaskSlotState {
     // under `fanout_mu`, which also carries the state transition they decide
     // on. See try_mark_ready() for why they cannot be separated.
     std::atomic<int32_t> fanin_count{0};
-    std::atomic<int32_t> fanin_released{0};  // incremented by each completing producer
+    std::atomic<int32_t> fanin_released{0};  // one credit per satisfied dependency
 
     // Set when a BUILDING failure claim leaves propagation to submit, and by
     // cancellation when it claims a PENDING or READY slot itself. Fallible
@@ -466,6 +492,9 @@ struct TaskSlotState {
     // fields each of those decisions reads.
     std::mutex fanout_mu;
     std::vector<TaskSlot> fanout_consumers;
+    // Under fanout_mu. Only the next Group on the same chips can wait
+    // for this producer to enter dispatch rather than complete.
+    TaskSlot dispatch_consumer{INVALID_SLOT};
     int32_t fanout_total{0};                  // scope ref + retained consumer refs
     std::atomic<int32_t> fanout_released{0};  // incremented as each ref is released
 

@@ -4,7 +4,9 @@ A hierarchical `Worker.submit(..., success_predecessor=handle)` can build and
 stage its graph while the predecessor executes. Its activation remains held
 until the predecessor's complete result succeeds. Physical END, launch
 acceptance, and independent communication storage do not establish that success.
-Ordinary independent submissions do not acquire this dependency implicitly.
+An already finalized successful predecessor adds no hold, including during graph
+construction. Any earlier pending FIFO gates still apply. Ordinary independent
+submissions do not acquire this dependency implicitly.
 
 The synchronous `completion_callback(error)` extends the predecessor's completion boundary to
 an outer runtime's cleanup and output publication. It executes once after
@@ -12,9 +14,12 @@ Simpler finalization and before terminal publication or successor authorization.
 An earlier error is preserved; a callback failure becomes the result when no
 earlier error exists. The callback remains owned through close and cannot close
 its own Worker recursively. A `result()` or `wait()` from the callback that
-depends on this result fails immediately. A callback returning an awaitable
-fails the completion. After a synchronous graph construction failure, the
-callback runs after native cleanup and after the submit lock has been released.
+depends on this result fails immediately. This includes an unbounded
+`TaskCompletion.wait()` on a Group held by this callback, even after the
+Group's builder has returned. Polling and bounded Group waits remain available.
+A callback returning an awaitable fails the completion. After a synchronous
+graph construction failure, the callback runs after native cleanup and after
+the submit lock has been released.
 If cancellation or finalization cannot confirm reclamation, the callback receives
 `RunReclamationUnconfirmed` with the underlying error as its cause. The caller
 retains the run's resources until whole-worker teardown succeeds. The handle's

@@ -59,17 +59,16 @@ A task with an unsatisfied dependency requests result delivery for its run.
 This lets the producer release its dependent task even when a staged
 successor keeps the endpoint busy after physical END.
 
-Early activation requires all preceding submissions to close and all
+Cross-run early activation requires all preceding submissions to close and all
 their dispatches to reach acceptance without error. The scheduler offers
 the entire authorized prefix to the endpoints. Only natively prepared
 work can activate early.
 See [Orchestrator lifecycle](orchestrator.md#1-python-facade-and-c-internal-api).
 
 Root submission, run activation, stop requests, a worker publishing itself
-idle, and group-member completions that do not enqueue a terminal task
-completion all advance a wake generation under the Scheduler
-condition-variable mutex. Terminal task completions push the completion FIFO
-under the same mutex. The wait predicate checks for a completion or an
+idle, and group-member completions that do not enqueue an event advance
+a wake generation under the Scheduler condition-variable mutex. Failure
+notices and terminal results enter the completion FIFO under the same mutex. The wait predicate checks for a completion or an
 unconsumed wake generation.
 Blocked queue heads therefore remain queued without keeping the predicate
 permanently true. Ready queues have no blocking pop or shutdown state.
@@ -109,9 +108,7 @@ The Scheduler drains completions before dispatching new work:
 while (true) {
     wait_until_completion_or_new_wake_generation();
 
-    while (completion_queue has an item) {
-        on_task_complete(item);
-    }
+    drain_completions();  // Propagate failures before examining the ready queues.
 
     reserved_workers = dispatch_next_level_group();
     dispatch_next_level_singles(reserved_workers);
@@ -159,7 +156,7 @@ the following procedure.
 
 ```text
 resolve every target worker
-if every target has a free active lane and request capacity:
+if all targets are free with request capacity or all can queue in device order:
     pop the group
     initialize all member states
     READY -> RUNNING
@@ -169,9 +166,11 @@ else:
     reserve every target against single-task dispatch
 ```
 
-For a local successor, the same claim requires a free staged lane and
-request frame on every target. The active lanes can still be executing
-the predecessor.
+For [successive Groups on the same chips](orchestrator.md#group-ordering-within-a-run),
+each busy target must have accepted the preceding Group into its native
+queue and have room to stage the next member. Targets that already finished
+can use their active lanes. A Group in a later run needs a free staged
+lane and request frame on every target.
 
 In the active run, a blocked FIFO head reserves every target against new
 single-task dispatch while existing work drains. Singles on other workers
@@ -203,10 +202,14 @@ does not provide a compatibility path for omitted NEXT_LEVEL targets.
 
 ## 5. Dependency release and PENDING updates
 
-Submission records each live producer in the consumer's `fanin_count`. A
-consumer with live producers enters PENDING and is not placed on a ready
-queue. When a producer completes successfully, the Scheduler increments each
-consumer's `fanin_released`:
+Submission counts outstanding dependencies in `fanin_count`. A consumer
+with outstanding waits enters PENDING. Each dependency releases once.
+Ordinary dependencies wait for successful completion. An eligible local
+Device edge waits only until the producer leaves the Group FIFO for
+dispatch. If the producer is already running, that wait is satisfied at
+submission. The scheduler still checks acceptance on each target before
+dispatching the consumer. The Device edge retains the producer and
+propagates failure even after the consumer becomes READY.
 
 ```cpp
 if (++consumer.fanin_released >= consumer.fanin_count) {
@@ -230,13 +233,21 @@ Each `WorkerThread` reports a `WorkerCompletion` containing the slot,
 `group_index`, outcome, and error message. A single-task completion goes
 directly to the Scheduler completion FIFO.
 
-Group members update per-member terminal state under `group_mu`. Only when all
-members are terminal does `worker_done` enqueue one aggregate completion for
-the group slot. The first member failure determines the stored failure;
-members already running finish, and not-yet-dispatched SUB members are marked
-skipped. Directed NEXT_LEVEL groups are launched as a complete set.
+Group members update per-member terminal state under `group_mu`. If one
+member fails while peers are still running, `worker_done` queues a failure
+notice. The scheduler cancels unpublished descendants, propagating the error
+through running Device consumers. Those consumers keep their resources and
+cannot report success. Independent Groups remain eligible. Undispatched SUB
+members are marked skipped.
 
-On aggregate completion the Scheduler:
+The last member queues the aggregate result. If an early Device consumer
+delivers successfully while its producer is still awaiting a final result,
+the producer records that consumer in `delivered_consumer`. Only the next
+Group on the same chips can use this edge. The scheduler resumes delivery
+when the producer settles, including any inherited error. Sharing a FIFO
+without a dependency adds no such wait.
+
+When the result is settled, the Scheduler
 
 1. moves the slot to COMPLETED or FAILED;
 2. releases or poisons downstream consumers;

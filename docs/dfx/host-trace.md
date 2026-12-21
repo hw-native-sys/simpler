@@ -332,7 +332,7 @@ carries no key at all. Its own attributes are the counts:
 
 | Attribute | Meaning |
 | --------- | ------- |
-| `drained` `dispatched` | completions handled and tasks handed to a worker in this iteration |
+| `drained` `dispatched` | completion FIFO events (including early failure notices and resumed deliveries) and tasks handed to a worker in this iteration |
 | `drain_ns` | how much of the span was phase 1, so the two phases are separable from one record |
 | `spins` | iterations since the previous span that did neither |
 

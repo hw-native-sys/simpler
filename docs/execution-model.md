@@ -76,6 +76,14 @@ it infers from tensor access tags. Callers order conflicting accesses that
 these guarantees do not cover. Sharing an allocation alone does not establish
 a producer-consumer relationship between runs.
 
+Within one L3 run, [consecutive local Groups](orchestrator.md#group-ordering-within-a-run)
+can use per-chip execution order for inferred Device dependencies local
+to each chip. To require success of the entire producer Group before the consumer
+starts, add an explicit dependency. Success of a dependent result always
+requires producer success. A callback that reads Host results can
+[wait for that Group](user/reference/python-api.md#group-feedback)
+while other work continues.
+
 Callers keep their storage valid through its required lifetime. Simpler
 retains its own resources and registered loans through their last use. See
 [Buffer identity and views](buffer-abi.md) and

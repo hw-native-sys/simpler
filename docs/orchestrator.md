@@ -62,11 +62,13 @@ public:
                                           const CallConfig &config,
                                           const std::vector<int32_t> &workers,
                                           const std::vector<std::vector<int32_t>> &eligible_worker_ids = {},
-                                          const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {});
+                                          const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {},
+                                          std::shared_ptr<TaskCompletion> completion = {});
     SubmitResult submit_local_spmd(const CallableIdentity &callable,
                                    const LocalSpmdGroup &group,
                                    const CallConfig &config,
-                                   const std::vector<std::vector<int32_t>> &eligible_worker_ids);
+                                   const std::vector<std::vector<int32_t>> &eligible_worker_ids,
+                                   std::shared_ptr<TaskCompletion> completion = {});
     SubmitResult submit_sub(const CallableIdentity &callable,
                             const TaskArgs &args,
                             std::optional<int32_t> worker_id = std::nullopt,
@@ -109,11 +111,18 @@ submit-time error. Naming a producer that has already completed or reached
 The monotonic `run_id` prevents a stale handle from accidentally naming a slot
 reused after the Ring resets.
 
-For individual `submit_next_level` and `submit_sub` calls, callers can also supply
+For single tasks and NEXT_LEVEL Groups, callers can also supply
 a fresh `TaskCompletion`. The scheduler publishes its terminal outcome before
 reclaiming the task slot. This allows the caller to observe the result before
 the orchestration function returns, including after the task's nested scope
 has closed. The run fence still reports failures and covers run-wide cleanup.
+
+An unresolved success dependency on this or an earlier FIFO entry can
+require the submitting thread to return from the callback first. While
+that fence is held, an unbounded wait for a pending task raises a logic
+error in the task's own builder or in a completion callback that must
+return to release the fence. Other callers can wait after submission.
+Polling and bounded waits remain available.
 
 The run lifecycle and outer `scope_begin` / `scope_end` are invoked from Python
 `Worker.submit` through private bindings. They are not part of the user-facing
@@ -343,7 +352,9 @@ Tensor-derived and explicit `add_dep` edges additionally charge `fanout_total`
 and record a reverse edge so the consumer retains the producer until it
 finishes; `add_dep_wait` edges omit both lifetime operations. A completed
 producer contributes no live fanin. A completed wait-only dependency needs no
-notification edge at all.
+notification edge at all. A [device-ordered Group](#group-ordering-within-a-run)
+retains its producer and receives failure notifications without counting that
+producer as a live completion wait.
 
 **Step 6 — publication and READY routing**: `fanin_count` and the transition
 from BUILDING to PENDING or READY are published together under `fanout_mu`. An
@@ -357,8 +368,9 @@ when the final dependency completes. See [scheduler.md](scheduler.md) §1.
 ## 3. `submit_next_level_group` — N workers, 1 DAG node
 
 A group task is a single DAG node that executes in parallel on N workers.
-Each worker gets its own `TaskArgs`; the node only reaches COMPLETED when all
-N finish.
+Each worker gets its own `TaskArgs`. The node reaches COMPLETED when all
+N members finish. A [resident loop](user/reference/python-api.md#group-feedback)
+observes each Group via its own `TaskCompletion` while the run stays open.
 
 The Python facade also accepts a single [`SpmdTaskArgs` template](user/reference/python-api.md#spmdtaskargs)
 for a local or Direct MPI L3-to-L2 CHIP group, including an L3 under L4.
@@ -428,11 +440,12 @@ SubmitResult Orchestrator::submit_next_level_group(
     const CallableIdentity &callable, std::vector<TaskArgs> args_list,
     const CallConfig &config, const std::vector<int32_t> &worker_ids,
     const std::vector<std::vector<int32_t>> &eligible_worker_ids,
-    const std::vector<RemoteTaskArgsSidecar> &remote_sidecars
+    const std::vector<RemoteTaskArgsSidecar> &remote_sidecars,
+    std::shared_ptr<TaskCompletion> completion
 ) {
     return submit_impl(
         WorkerType::NEXT_LEVEL, callable, config, std::move(args_list), worker_ids,
-        eligible_worker_ids, remote_sidecars
+        eligible_worker_ids, remote_sidecars, std::move(completion)
     );
 }
 ```
@@ -446,10 +459,9 @@ prepared in local vectors before the claim and published only if the Scheduler
 wins; a losing claim cannot overwrite cancellation's terminal bookkeeping.
 
 The scheduler checks every target before claiming the group FIFO head.
-Active dispatch needs a free active lane and request capacity on each
-target. A local successor can prepare in FIFO order while those lanes
-are busy if each target has a free staged lane and request frame. Early
-activation follows the [A5 ordering rules](comm-domain.md#declaring-domains-for-early-enqueue).
+Ordinary dispatch uses a free active lane and request capacity on each
+target. A Group from a later run can prepare while those lanes are busy
+under the [cross-run ordering rules](comm-domain.md#declaring-domains-for-early-enqueue).
 
 Both [local request forms](worker-manager.md#34-frame-layout) dispatch
 member `i` to `workers[i]`. For an explicit multi-member group the endpoint
@@ -461,6 +473,40 @@ acknowledging its frame.
 The group slot reports one result after every member is terminal. Completion
 validates both bookkeeping-vector sizes. Repair preserves already-terminal
 and still-running members before indexing.
+
+### Group ordering within a run
+
+Local CHIP Groups can queue early when each target chip's previous
+submission is the same Group and the two Groups use the same chip set.
+Allocations, SUB work and work on other chips do not change that order.
+Group member order may differ. The Orchestrator checks the current
+arguments in each Group's own logical rank order, for both member lists
+and shared templates. The optional `TaskCompletion` only observes the result.
+
+| Relation to the preceding Group | Earliest dispatch |
+| ------------------------------- | ----------------- |
+| Independent | As soon as resources and other dependencies permit. Sharing workers adds no DAG edge. |
+| Only inferred Device dependencies local to each chip | Each chip can queue behind its own preceding work. The producer stays live until the consumer finishes. |
+| An inferred Host dependency or an explicit `add_dep` or `add_dep_wait` | After the whole preceding Group succeeds, even if a Device dependency also exists. |
+
+If a Device producer is waiting on another task when the consumer is
+submitted, its dispatch releases the consumer's queue-order wait.
+Other dependencies still apply. Producer completion propagates errors
+and does not release that wait a second time.
+
+The run needs a second pipeline slot to overlap Groups. L3 checks that
+every target has accepted or finished the preceding Group and can take
+the next request. L2 preserves execution order on each chip. When the
+endpoints or available capacity cannot support this, the scheduler uses
+ordinary dispatch and honors all completion waits.
+
+The first member failure cancels pending dependents even through an
+already queued Group. Published work keeps its resources until drained.
+A Device consumer can start early, but its successful feedback waits for
+the producer's final status. A producer error reaches both the dependent
+feedback and the run fence. The caller must
+[protect copyback and synchronize implicit cross-rank accesses](comm-domain.md#caller-responsibilities-for-asynchronous-runs)
+for overlapping Groups as well as overlapping runs.
 
 ---
 
@@ -503,18 +549,17 @@ SubmitResult Orchestrator::submit_sub(
    ring_idx = std::min(scope_depth, MAX_RING_DEPTH - 1);
    ```
 
-   so nested-scope tasks never share a FIFO head with outer-scope
-   long-lived allocations. The mapping is taken in the Worker ctor —
+   Scopes at zero-based depth 3 and deeper share the innermost FIFO.
+   The mapping is taken in the Worker ctor —
    *before* any fork — so forked child workers inherit every ring at
    the same virtual address range. `heap_ring_size` on the Worker ctor
    is the **per-ring** size (default 1 GiB → 4 GiB total VA reservation;
    physical pages stay lazy).
-3. The **per-task slot state** (`TaskSlotState`) — stored in a single
-   `std::deque<std::unique_ptr<...>>` shared across rings. Each slot
-   records its `ring_idx` and `ring_slot_idx` (position within that
-   ring's FIFO order). `std::deque::push_back` never invalidates pointers
-   to existing elements, so the pointer returned by `slot_state(id)`
-   stays valid until globally quiescent `reset_to_empty()` drops the deque.
+3. The **per-task slot state** (`TaskSlotState`) lives in a table keyed by
+   task id and shared across rings. Each slot records its `ring_idx` and
+   absolute `ring_slot_idx` within that ring. A live slot keeps its address
+   when other slots are added or removed. A lookup after retirement returns
+   `nullptr`.
 
 ```cpp
 struct AllocResult {
@@ -558,36 +603,51 @@ of deadlocking.
 **Alignment**: every heap allocation is rounded up to `HEAP_ALIGN = 1024 B`
 (matches L2's `PACKED_OUTPUT_ALIGN`, Strict-3).
 
-**FIFO reclamation per ring**: each `alloc()` appends the slot's
-`heap_end_offset` onto the selected ring's `slot_heap_end[]` vector, and
-pushes a `released=0` byte. `release(slot)` looks up the slot's ring via
-`slot.ring_idx` and advances **that ring's** `last_alive` as long as the
-next-oldest in-ring slot is released, walking the ring's `heap_tail`
-forward. Rings never touch each other — inner-scope tasks reclaim
-without waiting for an outer-scope task to finish.
+**Each heap ring reclaims in FIFO order.** An allocation appends the
+heap end offset and a release flag to that ring's `positions` deque.
+`release(slot)` marks the position at `ring_slot_idx - last_alive`,
+removes the released prefix and advances the ring's heap tail. Inner
+scopes can reclaim space independently of outer scopes on other rings.
 
-**Run completion and compaction**: every committed slot increments its owning
-`RunState.active_tasks`; `on_consumed` decrements that same run exactly once. A
-run becomes terminal only after submission is closed and its count reaches
-zero. Slot and heap reclamation still happens incrementally through
-`ring.release(slot)`. `release_run()` may call `ring.reset_to_empty()` only
-when no registered runs or live slots remain, so one run never resets storage
-owned by another.
+**Run completion and compaction.** Every committed slot increments
+`RunState.active_tasks`. The transition to `CONSUMED` decrements the
+owning run's count exactly once. The run fence requires closed submission
+and a zero count. `release_run()` may reset the entire ring only when
+no registered runs or live slots remain.
 
-**Locking**: each ring has its own `mu` / `cv`; the shared
-`next_task_id_` and slot deque are guarded by a separate `slots_mu_`.
+A resident callback can submit a Group with a fresh `TaskCompletion` in
+each nested scope. Closing the scope releases its reference. Consumers
+retain the producer until their own terminal events. Between submissions
+the builder periodically discards a contiguous range of successful,
+consumed Groups and their physical-end records, regardless of member
+count. A completed setup task or outer allocation may precede this range
+and remain live. The builder
+removes retired consumer ids from those producers and keeps the immediate
+predecessor for the next device-order check. The retired id range makes
+an old `TaskHandle` a satisfied dependency in the same run. Holding a
+`TaskCompletion` keeps its outcome available independently of slot storage.
+After retirement, a partial resource history cannot authorize early launch
+across runs. The runtime drops the cross-run index and keeps the live
+TensorMap for dependencies within the resident callback.
+The Python worker still tracks each distinct Buffer identity used during
+the run so that `release_buffer()` can reject premature release. Reusing
+the same two sets of buffers bounds that bookkeeping as well.
+
+**Locking.** Each ring has its own `mu` and `cv`. The shared
+`next_task_id_` and slot table are guarded by a separate `slots_mu_`.
 `alloc()` holds ring.mu (back-pressure wait + reserve in-ring position),
 releases it, then takes `slots_mu_` briefly to publish the new slot —
 no nested locking. `reset_to_empty()` takes `slots_mu_` first and each
-ring's mu sequentially (nested, outer is `slots_mu_`); readers that
-need both lock in the same order.
+ring's mu sequentially. Readers that need both lock in the same order.
+For Group retirement the builder excludes scheduler traversal before
+taking the run registry lock, run completion lock and slot table lock.
 
 **Ownership by role**:
 
 | Field | Writer | Reader |
 | ----- | ------ | ------ |
-| `next_task_id_`, `slot_states_` | `alloc` under `slots_mu_` | `slot_state`, `next_task_id`, `reset_to_empty` |
-| `rings_[r].top`, `rings_[r].released[]`, `rings_[r].slot_heap_end[]` | `alloc` under `rings_[r].mu` | `release` under `rings_[r].mu`, introspection accessors |
+| `next_task_id_`, `slot_states_` | `alloc`, `retire_consumed`, `reset_to_empty` under `slots_mu_` | `slot_state`, `slot_run_id`, `next_task_id` |
+| `rings_[r].top`, `rings_[r].positions` | `alloc`, `release` under `rings_[r].mu` | `release` under `rings_[r].mu`, introspection accessors |
 | `rings_[r].tail`, `rings_[r].last_alive` | `release` under `rings_[r].mu` | same; `reset_to_empty` |
 | `slot.ring_idx`, `slot.ring_slot_idx` | `alloc` (stamped before return) | `release` |
 
@@ -597,20 +657,16 @@ need both lock in the same order.
 
 Scope solves two concerns at once:
 
-1. **Lifetime anchoring** — release a task's ring slot even when it has no
-   downstream consumer, so leaf tasks don't strand heap bytes.
-2. **Per-scope reclamation** — tasks submitted inside an inner scope bind
-   to a deeper HeapRing (§5), so a long-lived outer-scope task cannot hold
-   the FIFO head against inner-scope churn.
+1. **Lifetime anchoring** — keep a producer available to later consumers
+   in its scope. The scope releases its reference at `scope_end`.
+2. **Per-scope reclamation** — an inner scope on a separate HeapRing (§5)
+   can reclaim positions independently of long-lived outer allocations.
 
-Every slot has a `fanout_total` counter: the number of outstanding lifetime
-references (retaining consumers + any scope refs). A slot transitions to
-`CONSUMED` (slot + heap slab freed) only when `fanout_released` meets the
-threshold (`>= total + 1`; see §8 fanout-release threshold).
-
-Without scope, a leaf task (no consumers, `fanout_total = 0`) would reach
-COMPLETED but never transition further. Scope adds a deferred reference
-that releases at `scope_end`:
+`fanout_total` counts retaining consumers and scope references. A terminal
+task reaches `CONSUMED` when `fanout_released >= fanout_total + 1`, including
+the task's own release (§8). This marks its heap position released. Actual
+heap reuse follows FIFO order, and slot metadata follows the retirement
+rules in §5.
 
 ```cpp
 class Scope {
@@ -733,12 +789,12 @@ insert, erase, and size operations across those threads.
 Each `TaskSlotState.state` progresses through:
 
 ```text
-FREE ─► BUILDING ─► PENDING ──► READY ──► RUNNING ──► COMPLETED ──► CONSUMED ──► FREE
+FREE ─► BUILDING ─► PENDING ──► READY ──► RUNNING ──► COMPLETED ──► CONSUMED
              │                │             │
-             └────────────────┴─────────────┴──► FAILED ─────► CONSUMED ──► FREE
+             └────────────────┴─────────────┴──► FAILED ─────► CONSUMED
 ```
 
-- **FREE**: slot in the ring pool, not allocated
+- **FREE**: initial state before the builder claims the slot
 - **BUILDING**: allocated; submit owns it. Step 3 registers its outputs in the
   TensorMap and step 5 appends it to its producers' fanout lists, so it is
   observable from other threads well before its fanin and fanout counters are
@@ -750,8 +806,8 @@ FREE ─► BUILDING ─► PENDING ──► READY ──► RUNNING ──► 
 - **COMPLETED**: worker(s) done; may still be referenced by fanout / scope
 - **FAILED**: a worker/endpoint failed, or a failed producer poisoned this
   slot. Failed slots are never dispatched if they were not already running.
-- **CONSUMED**: all references released; Scheduler calls `ring.release(sid)`
-  and the slot returns to FREE
+- **CONSUMED**: all references released. `ring.release(sid)` marks the heap
+  position released. The slot keeps this state until retirement or reset.
 
 State transitions are driven by atomic operations:
 
@@ -867,9 +923,10 @@ if (fanout_released >= fanout_total + 1 &&
 The `+1` accounts for the slot's own self-release contribution, which normal
 tasks emit from `on_task_complete` (`try_consume(slot)` self-call). Alloc
 slots (§8b) bypass the scheduler and pre-bump `fanout_released` to `1` at
-`alloc()` time to stand in for the self-release. Both paths use `on_consumed`,
-which CASes `state` from `COMPLETED` or `FAILED` to `CONSUMED` to remain
-idempotent when both fire concurrently at threshold.
+`alloc()` time to stand in for the self-release. Both paths use `on_consumed`.
+It holds `fanout_mu` while rechecking the threshold and transitioning to
+`CONSUMED`. A retaining consumer that joins between the two checks keeps the
+producer alive. A later submit sees `CONSUMED` and skips the satisfied edge.
 
 ---
 
@@ -947,7 +1004,13 @@ if (dep.retain) {
     ps.fanout_total++;
     s.fanin_producers.push_back(prod);
 }
-if (ps_state != TaskState::COMPLETED) live_fanins++;   // wait only if not yet done
+if (ps_state != TaskState::COMPLETED) {
+    if (prod == s.queued_after) {
+        if (ps_state == TaskState::RUNNING) continue;
+        ps.dispatch_consumer = slot;
+    }
+    live_fanins++;
+}
 ```
 
 ### Tag semantics for write-after-write

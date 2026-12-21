@@ -42,7 +42,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from typing import Any, cast
 
-from _task_interface import _group_host_sources, _SpmdExpander
+from _task_interface import _CompletionCallbackThread, _group_host_sources, _SpmdExpander
 from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[reportMissingImports]
 
 from ._callable_args import bind_arguments
@@ -610,6 +610,7 @@ class Orchestrator:
         *,
         workers: Sequence[int | WorkerTopology],
         ccu_bindings=None,
+        completion: TaskCompletion | None = None,
     ) -> TaskHandle:
         """Submit one group DAG node from a list of TaskArgs or a CHIP template.
 
@@ -624,6 +625,14 @@ class Orchestrator:
         a mapping from every submitted worker id to its own sequence (possibly empty).
         Only listed missions launch; algorithm participation is the caller's responsibility.
         Returns one opaque ``TaskHandle`` for the group DAG node.
+        A fresh ``completion`` lets the orchestration callback wait for the
+        whole group, including output delivery, while the run is open.
+
+        Eligible consecutive local groups can queue in device order on
+        each chip before the previous group returns. Host data dependencies
+        and explicit dependencies still wait for completion. Use an explicit
+        dependency when execution requires the whole group to succeed.
+        A late failure can reach the caller after more work has queued.
 
         Device-side push/notify peers belong in the same Run and should be
         submitted as one group with disjoint member buffers. Per-card blocking
@@ -671,7 +680,9 @@ class Orchestrator:
                 if group is not None:
                     eligible = [eligible_worker_ids] * len(worker_ids) if eligible_worker_ids else []
                     with _admit_next_level_submission(self._worker, callable_handle, worker_ids):
-                        return self._o.submit_local_spmd(digest, kind, target_namespace, group, cfg, eligible)
+                        return self._o.submit_local_spmd(
+                            digest, kind, target_namespace, group, cfg, eligible, completion
+                        )
             args_list = self._spmd_expander.expand(plan, worker_ids, contexts)
             if any(remote_chips) and domains:
                 _bind_spmd_domain_slots(plan, domains, worker_ids, args_list)
@@ -806,7 +817,15 @@ class Orchestrator:
                     )
             with _admit_next_level_submission(worker, callable_handle, worker_ids):
                 return self._o.submit_next_level_group(
-                    digest, kind, target_namespace, c_args_list, cfg, worker_ids, worker_id_sets, remote_sidecars
+                    digest,
+                    kind,
+                    target_namespace,
+                    c_args_list,
+                    cfg,
+                    worker_ids,
+                    worker_id_sets,
+                    remote_sidecars,
+                    completion,
                 )
 
     def submit_sub(
@@ -1380,8 +1399,13 @@ class Orchestrator:
                 return not handle.closed and original == descriptor
         return False
 
-    def _begin_run(self, hold_activation: bool = False, enqueue_before_success: bool = False) -> int:
-        return int(self._o._begin_run(hold_activation, enqueue_before_success))
+    def _begin_run(
+        self,
+        hold_activation: bool = False,
+        enqueue_before_success: bool = False,
+        predecessor_callback: _CompletionCallbackThread | None = None,
+    ) -> int:
+        return int(self._o._begin_run(hold_activation, enqueue_before_success, predecessor_callback))
 
     def _resolve_held_run(self, run_id: int, success: bool) -> None:
         self._o._resolve_held_run(run_id, success)

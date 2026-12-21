@@ -6,16 +6,18 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Public direct-L2 handles retain distinct Program outputs across slot reuse."""
+"""Check direct L2 and resident L3 results across slot reuse."""
 
 import copy
 import json
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import DataType, SpmdTaskArgs, TaskArgs, TaskCompletion, TensorArgType
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _build_l2_ref_args, compile_chip_callable_spec
@@ -112,6 +114,128 @@ class TestRunCompletionHbg(_RunCompletion):
 @scene_test(level=2, runtime="tensormap_and_ringbuffer")
 class TestRunCompletionTmr(_RunCompletion):
     CALLABLE = copy.deepcopy(_RunCompletion.CALLABLE)
+
+
+@scene_test(level=3, runtime="host_build_graph", automatic_admission=True)
+class TestResidentGroupCompletion(SceneTestCase):
+    """A single L3 callback must see both ranks' outputs before reusing a frame."""
+
+    CALLABLE = {
+        "callables": [
+            {"name": "add", **_callable_spec("x")},
+            {
+                "name": "accumulate",
+                "orchestration": {
+                    "source": "kernels/orchestration/accumulate.cpp",
+                    "function_name": "accumulate",
+                    "signature": [D.INOUT, D.IN, D.OUT],
+                },
+                "incores": _callable_spec("x")["incores"],
+            },
+        ]
+    }
+    CASES = [
+        {
+            "name": name,
+            "platforms": ["a5sim", "a5"],
+            "config": {"device_count": 2, "num_sub_workers": 0},
+            "params": {"recurrent": recurrent, "spmd": spmd},
+        }
+        for name, recurrent, spmd in (
+            ("two_slot_feedback", False, False),
+            ("two_slot_device_inout", True, False),
+            ("two_slot_spmd_device_inout", True, True),
+        )
+    ]
+
+    def _run_and_validate_l3(self, worker, compiled_callables, sub_handles, case, **kwargs):
+        config = self._build_config(case["config"])
+        recurrent = case["params"]["recurrent"]
+        chip = compiled_callables["accumulate" if recurrent else "add"]
+        tags = (
+            TensorArgType.INOUT if recurrent else TensorArgType.INPUT,
+            TensorArgType.INPUT,
+            TensorArgType.OUTPUT_EXISTING,
+        )
+        steps = 19
+        states = []
+        results = [None, None]
+        completed = []
+
+        def view(buffer):
+            return torch.frombuffer(buffer.shm.buf, dtype=torch.float32, count=_SIZE)
+
+        def consume(step):
+            slot = step % 2
+            assert results[slot].wait(30.0)
+            for rank in range(2):
+                value = view(frames[slot][rank][2])
+                # The snapshot includes two increments from every prior step and one from this step.
+                expected = (rank + 1) * (step + 1) ** 2 if recurrent else 10 * step + rank + 1
+                torch.testing.assert_close(value, torch.full_like(value, expected))
+            completed.append(step)
+
+        def build_args(frame):
+            if case["params"]["spmd"]:
+                template = SpmdTaskArgs()
+                for column, tag in enumerate(tags):
+                    template.add_tensor([row[column].tensor((_SIZE,), DataType.FLOAT32) for row in frame], tag)
+                return template
+            members = []
+            for row in frame:
+                args = TaskArgs()
+                for buffer, tag in zip(row, tags):
+                    args.add_tensor(buffer.tensor((_SIZE,), DataType.FLOAT32), tag)
+                members.append(args)
+            return members
+
+        def loop(orch, _args, cfg):
+            for step in range(steps):
+                if step >= 2:
+                    consume(step - 2)
+                slot = step % 2
+                for rank, (a, b, _) in enumerate(frames[slot]):
+                    if recurrent:
+                        view(b).fill_((step + 1) * (rank + 1))
+                    else:
+                        view(a).fill_(10 * step + rank)
+                        view(b).fill_(1)
+                with orch.scope():
+                    results[slot] = TaskCompletion()
+                    orch.submit_next_level_group(
+                        chip, build_args(frames[slot]), cfg, workers=[0, 1], completion=results[slot]
+                    )
+            consume(steps - 2)
+            consume(steps - 1)
+
+        with ExitStack() as cleanup:
+
+            def host_buffer():
+                buffer = worker.create_buffer(4 * _SIZE)
+                cleanup.callback(buffer.close)
+                return buffer
+
+            if recurrent:
+                staging = host_buffer()
+                view(staging).zero_()
+                for rank in range(2):
+                    memory = worker.device_memory(worker_id=rank)
+                    state = memory.malloc(4 * _SIZE)
+                    cleanup.callback(memory.free, state)
+                    states.append(state)
+                    worker.copy_to(state, staging)
+            frames = [
+                [(states[rank] if recurrent else host_buffer(), host_buffer(), host_buffer()) for rank in range(2)]
+                for _ in range(2)
+            ]
+            entry = worker.register(loop, kind="orch")
+            cleanup.callback(worker.unregister, entry)
+            worker.run(entry, config=config)
+            assert completed == list(range(steps))
+            for rank, state in enumerate(states):
+                worker.copy_from(staging, state)
+                expected = (rank + 1) * steps * (steps + 1)
+                torch.testing.assert_close(view(staging), torch.full_like(view(staging), expected))
 
 
 if __name__ == "__main__":

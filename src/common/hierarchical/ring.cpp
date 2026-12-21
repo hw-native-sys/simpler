@@ -61,8 +61,7 @@ void Ring::init_shared(uint64_t heap_bytes, const std::vector<int> &fds, uint32_
         r.top = 0;
         r.tail = 0;
         r.last_alive = 0;
-        r.released.clear();
-        r.slot_heap_end.clear();
+        r.positions.clear();
 
         if (heap_bytes > 0) {
             void *base = MAP_FAILED;
@@ -208,9 +207,8 @@ AllocResult Ring::alloc(uint64_t bytes, int32_t scope_depth) {
 
         // Capture the in-ring FIFO position BEFORE releasing ring.mu so
         // concurrent allocs on the same ring get strictly ordered positions.
-        ring_slot_idx = static_cast<int32_t>(ring.released.size());
-        ring.released.push_back(0);
-        ring.slot_heap_end.push_back(heap_end);
+        ring_slot_idx = ring.last_alive + static_cast<int32_t>(ring.positions.size());
+        ring.positions.push_back({heap_end, false});
     }
 
     // --- Phase 2: assign a global task id and park the slot state ---
@@ -220,9 +218,9 @@ AllocResult Ring::alloc(uint64_t bytes, int32_t scope_depth) {
     int32_t task_id;
     {
         std::lock_guard<std::mutex> slk(slots_mu_);
-        task_id = next_task_id_++;
-        slot_states_.emplace_back(std::make_unique<TaskSlotState>());
-        auto *s = slot_states_.back().get();
+        task_id = next_task_id_;
+        auto *s = &slot_states_.try_emplace(task_id).first->second;
+        ++next_task_id_;
         s->ring_idx = ring_idx;
         s->ring_slot_idx = ring_slot_idx;
     }
@@ -238,32 +236,43 @@ void Ring::release(TaskSlot slot) {
     int32_t ring_slot_idx = 0;
     {
         std::lock_guard<std::mutex> slk(slots_mu_);
-        if (slot < 0 || slot >= static_cast<int32_t>(slot_states_.size())) return;
-        TaskSlotState *s = slot_states_[static_cast<size_t>(slot)].get();
-        if (!s) return;
-        ring_idx = s->ring_idx;
-        ring_slot_idx = s->ring_slot_idx;
+        auto it = slot_states_.find(slot);
+        if (it == slot_states_.end()) return;
+        ring_idx = it->second.ring_idx;
+        ring_slot_idx = it->second.ring_slot_idx;
     }
 
     HeapRing &ring = rings_[static_cast<size_t>(ring_idx)];
     {
         std::lock_guard<std::mutex> rlk(ring.mu);
-        if (ring_slot_idx < 0 || ring_slot_idx >= static_cast<int32_t>(ring.released.size())) return;
-        if (ring.released[static_cast<size_t>(ring_slot_idx)] != 0) return;  // idempotent
-        ring.released[static_cast<size_t>(ring_slot_idx)] = 1;
+        const auto offset = static_cast<size_t>(ring_slot_idx - ring.last_alive);
+        if (offset >= ring.positions.size() || ring.positions[offset].released) return;
+        ring.positions[offset].released = true;
         advance_last_alive_locked(ring);
     }
     ring.cv.notify_all();
 }
 
 // ---------------------------------------------------------------------------
-// slot_state accessor — pointer-stable until reset_to_empty()
+// Slot table access
 // ---------------------------------------------------------------------------
 
 TaskSlotState *Ring::slot_state(TaskSlot slot) {
     std::lock_guard<std::mutex> slk(slots_mu_);
-    if (slot < 0 || slot >= static_cast<int32_t>(slot_states_.size())) return nullptr;
-    return slot_states_[static_cast<size_t>(slot)].get();
+    auto it = slot_states_.find(slot);
+    return it == slot_states_.end() ? nullptr : &it->second;
+}
+
+RunId Ring::slot_run_id(TaskSlot slot) const {
+    std::lock_guard<std::mutex> slk(slots_mu_);
+    auto it = slot_states_.find(slot);
+    return it == slot_states_.end() ? INVALID_RUN_ID : it->second.run_id;
+}
+
+void Ring::retire_consumed(TaskSlot first, TaskSlot end) {
+    std::lock_guard<std::mutex> slk(slots_mu_);
+    for (TaskSlot slot = first; slot < end; ++slot)
+        slot_states_.erase(slot);
 }
 
 // ---------------------------------------------------------------------------
@@ -278,7 +287,7 @@ void Ring::reset_to_empty() {
     // releases — we take the locks one at a time (no nesting between rings).
     for (HeapRing &r : rings_) {
         std::lock_guard<std::mutex> rlk(r.mu);
-        if (r.last_alive != static_cast<int32_t>(r.released.size())) {
+        if (!r.positions.empty()) {
             throw std::logic_error(
                 "Ring::reset_to_empty: tasks still live on at least one ring. "
                 "Did every registered run complete?"
@@ -297,8 +306,7 @@ void Ring::reset_to_empty() {
         r.top = 0;
         r.tail = 0;
         r.last_alive = 0;
-        r.released.clear();
-        r.slot_heap_end.clear();
+        r.positions.clear();
     }
 }
 
@@ -402,13 +410,9 @@ bool Ring::try_bump_ring_heap_locked(HeapRing &r, uint64_t aligned, void *&out_p
 }
 
 void Ring::advance_last_alive_locked(HeapRing &r) {
-    // Walk forward as long as the next-oldest in-ring slot is released.
-    // Slot-state entries and heap_end entries stay in their vectors — memory
-    // is reclaimed only by reset_to_empty() at drain time — so we never
-    // invalidate pointers that other threads may still hold.
-    while (r.last_alive < static_cast<int32_t>(r.released.size()) &&
-           r.released[static_cast<size_t>(r.last_alive)] == 1) {
-        r.tail = r.slot_heap_end[static_cast<size_t>(r.last_alive)];
-        r.last_alive++;
+    while (!r.positions.empty() && r.positions.front().released) {
+        r.tail = r.positions.front().heap_end;
+        r.positions.pop_front();
+        ++r.last_alive;
     }
 }

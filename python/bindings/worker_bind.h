@@ -437,6 +437,13 @@ inline void bind_worker(nb::module_ &m) {
         .value("FAILED", TaskState::FAILED)
         .value("CONSUMED", TaskState::CONSUMED);
 
+    nb::class_<CompletionCallbackThread>(m, "_CompletionCallbackThread")
+        .def(nb::new_([] {
+            return std::make_shared<CompletionCallbackThread>();
+        }))
+        .def("set_active", &CompletionCallbackThread::set_active)
+        .def_prop_ro("is_current", &CompletionCallbackThread::is_current);
+
     nb::class_<TaskCompletion>(m, "TaskCompletion")
         .def(nb::init<>())
         .def_prop_ro("done", &TaskCompletion::done)
@@ -471,25 +478,30 @@ inline void bind_worker(nb::module_ &m) {
             "submit_local_spmd",
             [](Orchestrator &self, nb::bytes digest, const std::string &kind, const std::string &target_namespace,
                const LocalSpmdGroup &group, const CallConfig &config,
-               const std::vector<std::vector<int32_t>> &eligible_worker_ids) -> TaskHandle {
+               const std::vector<std::vector<int32_t>> &eligible_worker_ids,
+               std::shared_ptr<TaskCompletion> completion) -> TaskHandle {
                 return self.submit_local_spmd(
-                    make_callable_identity(digest, kind, target_namespace), group, config, eligible_worker_ids
+                    make_callable_identity(digest, kind, target_namespace), group, config, eligible_worker_ids,
+                    std::move(completion)
                 );
-            }
+            },
+            nb::arg("digest"), nb::arg("kind"), nb::arg("target_namespace"), nb::arg("group"), nb::arg("config"),
+            nb::arg("eligible_worker_ids"), nb::arg("completion").none() = nb::none()
         )
         .def(
             "submit_next_level_group",
             [](Orchestrator &self, nb::bytes digest, const std::string &kind, const std::string &target_namespace,
                std::vector<TaskArgs> args_list, const CallConfig &config, const std::vector<int32_t> &worker_ids,
-               const std::vector<std::vector<int32_t>> &eligible_worker_ids, nb::object remote_sidecars) -> TaskHandle {
+               const std::vector<std::vector<int32_t>> &eligible_worker_ids, nb::object remote_sidecars,
+               std::shared_ptr<TaskCompletion> completion) -> TaskHandle {
                 return self.submit_next_level_group(
                     make_callable_identity(digest, kind, target_namespace), std::move(args_list), config, worker_ids,
-                    eligible_worker_ids, parse_remote_task_args_sidecars(remote_sidecars)
+                    eligible_worker_ids, parse_remote_task_args_sidecars(remote_sidecars), std::move(completion)
                 );
             },
             nb::arg("digest"), nb::arg("kind"), nb::arg("target_namespace"), nb::arg("args_list"), nb::arg("config"),
             nb::arg("workers"), nb::arg("eligible_worker_ids") = std::vector<std::vector<int32_t>>{},
-            nb::arg("remote_sidecars") = nb::none(),
+            nb::arg("remote_sidecars") = nb::none(), nb::arg("completion").none() = nb::none(),
             "Submit a group of NEXT_LEVEL tasks by registered callable digest. "
             "workers= selects one exact stable NEXT_LEVEL worker id per member."
         )
@@ -596,7 +608,8 @@ inline void bind_worker(nb::module_ &m) {
         .def_prop_ro("_active_run_id", &Orchestrator::active_run_id, "Current active run, or INVALID_RUN_ID.")
         .def(
             "_begin_run", &Orchestrator::begin_run, nb::arg("hold_activation") = false,
-            nb::arg("enqueue_before_success") = false, nb::call_guard<nb::gil_scoped_release>()
+            nb::arg("enqueue_before_success") = false, nb::arg("predecessor_callback") = nb::none(),
+            nb::call_guard<nb::gil_scoped_release>()
         )
         .def("_resolve_held_run", &Orchestrator::resolve_held_run, nb::call_guard<nb::gil_scoped_release>())
         .def("_wait_any_run", &Orchestrator::wait_any_run, nb::call_guard<nb::gil_scoped_release>())

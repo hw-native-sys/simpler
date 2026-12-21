@@ -191,12 +191,12 @@ public:
     SubmitResult submit_next_level_group(
         const CallableIdentity &callable, std::vector<TaskArgs> args_list, const CallConfig &config,
         const std::vector<int32_t> &worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids = {},
-        const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {}
+        const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {}, std::shared_ptr<TaskCompletion> completion = {}
     );
 
     SubmitResult submit_local_spmd(
         const CallableIdentity &callable, const LocalSpmdGroup &group, const CallConfig &config,
-        const std::vector<std::vector<int32_t>> &eligible_worker_ids
+        const std::vector<std::vector<int32_t>> &eligible_worker_ids, std::shared_ptr<TaskCompletion> completion = {}
     );
 
     // Submit a SUB task by registered callable identity.
@@ -210,7 +210,10 @@ public:
 
     // Only the calling orchestration thread builds a run at a time. INVALID_RUN_ID
     // asks the caller to resolve the full FIFO's held head and retry admission.
-    RunId begin_run(bool hold_activation = false, bool enqueue_before_success = false);
+    RunId begin_run(
+        bool hold_activation = false, bool enqueue_before_success = false,
+        std::shared_ptr<CompletionCallbackThread> predecessor_callback = nullptr
+    );
     // Resolve an explicitly requested predecessor-success dependency. Failure
     // cancels staged descriptors before their native launch or output delivery.
     void resolve_held_run(RunId run_id, bool success);
@@ -359,8 +362,8 @@ public:
     void scope_begin();
     void scope_end();
 
-    // Wire the Scheduler's loop mutex so release_run() can safely perform an
-    // optional allocator compaction when the whole worker is quiescent.
+    // Exclude scheduler traversal while retiring consumed Groups or
+    // compacting a quiescent worker.
     void set_scheduler_loop_mutex(std::mutex *m) { sched_loop_mu_ = m; }
 
     // Attach a scheduler/endpoint failure to the task's originating run.
@@ -375,8 +378,8 @@ public:
     // erases TensorMap entries, releases the allocator slot (and implicitly
     // the slot's heap slab via last_alive).
     // Returns true iff this call performed the COMPLETED/FAILED -> CONSUMED transition.
-    // Idempotent: concurrent callers (release_ref vs try_consume) race on a
-    // CAS — only the winner returns true and runs cleanup; losers return false.
+    // The fanout lock serializes consumption with late consumer attachment.
+    // Only the caller that transitions the state performs cleanup.
     bool on_consumed(TaskSlot slot);
 
     // Route a slot whose state is already READY to the queue that owns it.
@@ -429,8 +432,15 @@ private:
     RunId active_run_id_{INVALID_RUN_ID};
     size_t begin_run_waiters_{0};
 
-    // Scheduler's loop mutex (not owned). Held across optional quiescent
-    // compaction so the scheduler cannot retain a slot pointer being removed.
+    // Only the single builder submits dependencies. A half-open range identifies
+    // successful Groups no longer stored in the ring without reusing their ids.
+    TaskHandle retired_begin_{};
+    TaskSlot retired_end_{INVALID_SLOT};
+    bool retired_group(RunId run_id, TaskSlot slot) const;
+    void retire_feedback_groups(RunState &run);
+
+    // Scheduler's loop mutex (not owned). Held across compaction so the
+    // scheduler cannot retain a slot pointer being removed.
     std::mutex *sched_loop_mu_{nullptr};
 
     // Returns nullptr for an unknown id. Bookkeeping reached from the
@@ -551,9 +561,12 @@ private:
         std::vector<TaskArgs> &args_list, const std::vector<RemoteTaskArgsSidecar> &remote_sidecars
     );
 
+    bool assign_group_lease(RunState &run, TaskSlotState &next, const TaskSlotState &prev, bool device_edge);
+
     struct ProducerDependency {
         TaskSlot slot{INVALID_SLOT};
         bool retain{false};
+        bool device_only{false};
     };
 
     // Walk the tags of each TaskArgs in `args_list`, accumulating producer
