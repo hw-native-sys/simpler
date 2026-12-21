@@ -982,6 +982,75 @@ struct GraphAsyncRecordingStateTestPeer {
             return pool.test_shutdown_follower_waiting_count_ == expected;
         });
     }
+
+    static constexpr size_t prewarmed_worker_count() { return GraphAsyncRecordingState::kPrewarmedWorkerCount; }
+
+    static size_t worker_count(GraphAsyncRecordingState &pool) {
+        std::scoped_lock lock(pool.mutex_);
+        return pool.workers_.size();
+    }
+
+    static size_t ready_workers(GraphAsyncRecordingState &pool) {
+        std::scoped_lock lock(pool.mutex_);
+        return pool.ready_workers_;
+    }
+
+    static size_t prewarm_waiting_count(GraphAsyncRecordingState &pool) {
+        std::scoped_lock lock(pool.mutex_);
+        return pool.test_prewarm_waiting_count_;
+    }
+
+    static void delay_storage_init_for_worker(GraphAsyncRecordingState &pool, size_t worker_index) {
+        std::scoped_lock lock(pool.mutex_);
+        pool.test_delay_storage_init_worker_ = worker_index;
+        pool.test_delayed_worker_in_storage_init_ = false;
+        pool.test_release_delayed_worker_ = false;
+        pool.test_delayed_worker_storage_ok_ = true;
+    }
+
+    static void release_delayed_storage_init(GraphAsyncRecordingState &pool, bool storage_ok) {
+        {
+            std::scoped_lock lock(pool.mutex_);
+            pool.test_delayed_worker_storage_ok_ = storage_ok;
+            pool.test_release_delayed_worker_ = true;
+        }
+        pool.test_observer_cv_.notify_all();
+    }
+
+    static bool wait_for_delayed_worker_in_storage_init(GraphAsyncRecordingState &pool, std::chrono::seconds timeout) {
+        std::unique_lock<std::mutex> lock(pool.mutex_);
+        return pool.test_observer_cv_.wait_for(lock, timeout, [&]() {
+            return pool.test_delayed_worker_in_storage_init_;
+        });
+    }
+
+    static bool wait_for_prewarm_blocked(
+        GraphAsyncRecordingState &pool, size_t expected_ready, size_t expected_workers, std::chrono::seconds timeout
+    ) {
+        std::unique_lock<std::mutex> lock(pool.mutex_);
+        return pool.test_observer_cv_.wait_for(lock, timeout, [&]() {
+            return pool.test_prewarm_waiting_count_ == 1 && pool.ready_workers_ == expected_ready &&
+                   pool.workers_.size() == expected_workers &&
+                   pool.test_last_prewarm_false_ready_workers_ == expected_ready &&
+                   pool.test_last_prewarm_false_worker_count_ == expected_workers;
+        });
+    }
+
+    static bool wait_for_prewarm_rechecked(
+        GraphAsyncRecordingState &pool, size_t expected_ready, size_t expected_workers, std::chrono::seconds timeout
+    ) {
+        std::unique_lock<std::mutex> lock(pool.mutex_);
+        const bool settled = pool.test_observer_cv_.wait_for(lock, timeout, [&]() {
+            return pool.test_prewarm_waiting_count_ == 0 ||
+                   (pool.ready_workers_ == expected_ready && pool.workers_.size() == expected_workers &&
+                    pool.test_last_prewarm_false_ready_workers_ == expected_ready &&
+                    pool.test_last_prewarm_false_worker_count_ == expected_workers);
+        });
+        return settled && pool.test_prewarm_waiting_count_ == 1 && pool.ready_workers_ == expected_ready &&
+               pool.workers_.size() == expected_workers &&
+               pool.test_last_prewarm_false_ready_workers_ == expected_ready &&
+               pool.test_last_prewarm_false_worker_count_ == expected_workers;
+    }
 };
 
 TEST(HbgGraphAsyncSubmit, OwnerWaitReturnsWhenItsJobsDrainWhileAnotherOwnerIsActive) {
@@ -1597,4 +1666,131 @@ TEST(HbgGraphAsyncSubmit, FirstWorkerCreationFailureRollsBackAndDestroysClosureO
     pool.wait(&owner);
     EXPECT_TRUE(recovered_ran.load(std::memory_order_acquire));
     EXPECT_TRUE(pool.prewarm());
+}
+
+namespace {
+
+void verify_prewarm_waits_for_delayed_worker(bool delayed_worker_storage_ok) {
+    // Declaration order guarantees reverse-order unwinding releases the delayed
+    // worker and parked jobs first, joins the prewarm future next, and shuts down
+    // the pool before destroying captured state.
+    GraphTaskArgs args;
+    constexpr size_t kPrewarmedCount = GraphAsyncRecordingStateTestPeer::prewarmed_worker_count();
+
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    size_t parked_entered = 0;
+    bool release_parked = false;
+    std::atomic<size_t> jobs_completed{0};
+    std::atomic<bool> prewarm_returned{false};
+
+    GraphAsyncRecordingState pool;
+    std::future<bool> prewarm_future;
+    struct ReleaseGuard {
+        GraphAsyncRecordingState &pool;
+        std::mutex &mutex;
+        std::condition_variable &cv;
+        bool &release_parked;
+        ~ReleaseGuard() {
+            GraphAsyncRecordingStateTestPeer::release_delayed_storage_init(pool, true);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                release_parked = true;
+            }
+            cv.notify_all();
+        }
+    } guard{pool, gate_mutex, gate_cv, release_parked};
+
+    ASSERT_TRUE(pool.prewarm());
+    ASSERT_EQ(GraphAsyncRecordingStateTestPeer::worker_count(pool), kPrewarmedCount);
+    ASSERT_EQ(GraphAsyncRecordingStateTestPeer::ready_workers(pool), kPrewarmedCount);
+
+    auto submit_parked_job = [&]() {
+        return pool.start(args, [&](const GraphTaskArgs &) {
+            std::unique_lock<std::mutex> lock(gate_mutex);
+            ++parked_entered;
+            gate_cv.notify_all();
+            gate_cv.wait(lock, [&]() {
+                return release_parked;
+            });
+            jobs_completed.fetch_add(1, std::memory_order_acq_rel);
+        });
+    };
+
+    for (size_t i = 0; i < kPrewarmedCount; ++i) {
+        ASSERT_TRUE(submit_parked_job());
+    }
+    {
+        std::unique_lock<std::mutex> lock(gate_mutex);
+        ASSERT_TRUE(gate_cv.wait_for(lock, kHandshakeTimeout, [&]() {
+            return parked_entered == kPrewarmedCount;
+        }));
+    }
+    ASSERT_EQ(GraphAsyncRecordingStateTestPeer::active_jobs(pool), kPrewarmedCount);
+    ASSERT_EQ(GraphAsyncRecordingStateTestPeer::job_count(pool), 0U);
+
+    // Pause worker #9 (0-based index 8) inside storage initialization before it
+    // updates storage_failed_ or ready_workers_.
+    GraphAsyncRecordingStateTestPeer::delay_storage_init_for_worker(pool, kPrewarmedCount);
+    ASSERT_TRUE(submit_parked_job());
+    ASSERT_TRUE(GraphAsyncRecordingStateTestPeer::wait_for_delayed_worker_in_storage_init(pool, kHandshakeTimeout));
+    EXPECT_EQ(GraphAsyncRecordingStateTestPeer::worker_count(pool), kPrewarmedCount + 1);
+    EXPECT_EQ(GraphAsyncRecordingStateTestPeer::ready_workers(pool), kPrewarmedCount);
+
+    // Park prewarm() on wait_cv_ while worker #9 is still initializing.
+    prewarm_future = std::async(std::launch::async, [&]() {
+        const bool ok = pool.prewarm();
+        prewarm_returned.store(true, std::memory_order_release);
+        return ok;
+    });
+    ASSERT_TRUE(
+        GraphAsyncRecordingStateTestPeer::wait_for_prewarm_blocked(
+            pool, kPrewarmedCount, kPrewarmedCount + 1, kHandshakeTimeout
+        )
+    );
+    EXPECT_FALSE(prewarm_returned.load(std::memory_order_acquire));
+
+    // Create worker #10 and let it report ready first, advancing ready_workers_
+    // to 9 while worker #9 is still initializing (workers_.size() == 10).
+    ASSERT_TRUE(submit_parked_job());
+    EXPECT_TRUE(
+        GraphAsyncRecordingStateTestPeer::wait_for_prewarm_rechecked(
+            pool, kPrewarmedCount + 1, kPrewarmedCount + 2, kHandshakeTimeout
+        )
+    ) << "prewarm() must stay blocked when a later worker reports ready before an earlier one";
+    EXPECT_EQ(GraphAsyncRecordingStateTestPeer::ready_workers(pool), kPrewarmedCount + 1);
+    EXPECT_EQ(GraphAsyncRecordingStateTestPeer::worker_count(pool), kPrewarmedCount + 2);
+    EXPECT_EQ(GraphAsyncRecordingStateTestPeer::prewarm_waiting_count(pool), 1U);
+    EXPECT_FALSE(prewarm_returned.load(std::memory_order_acquire));
+    EXPECT_EQ(prewarm_future.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+
+    // Release worker #9 and verify prewarm() returns only after it publishes its outcome.
+    GraphAsyncRecordingStateTestPeer::release_delayed_storage_init(pool, delayed_worker_storage_ok);
+    ASSERT_EQ(prewarm_future.wait_for(kHandshakeTimeout), std::future_status::ready);
+    EXPECT_EQ(prewarm_future.get(), delayed_worker_storage_ok);
+    EXPECT_TRUE(prewarm_returned.load(std::memory_order_acquire));
+    EXPECT_EQ(GraphAsyncRecordingStateTestPeer::ready_workers(pool), kPrewarmedCount + 2);
+    EXPECT_EQ(GraphAsyncRecordingStateTestPeer::worker_count(pool), kPrewarmedCount + 2);
+    EXPECT_EQ(GraphAsyncRecordingStateTestPeer::prewarm_waiting_count(pool), 0U);
+    EXPECT_EQ(pool.prewarm(), delayed_worker_storage_ok);
+
+    {
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        release_parked = true;
+    }
+    gate_cv.notify_all();
+    pool.wait();
+    EXPECT_EQ(jobs_completed.load(std::memory_order_acquire), kPrewarmedCount + 2);
+    EXPECT_EQ(GraphAsyncRecordingStateTestPeer::active_jobs(pool), 0U);
+    EXPECT_EQ(GraphAsyncRecordingStateTestPeer::job_count(pool), 0U);
+}
+
+}  // namespace
+
+TEST(HbgGraphAsyncSubmit, PrewarmWaitsForDelayedWorkerWhenLaterWorkerReportsReadyFirst) {
+    verify_prewarm_waits_for_delayed_worker(/*delayed_worker_storage_ok=*/true);
+}
+
+TEST(HbgGraphAsyncSubmit, PrewarmReportsStorageFailureFromDelayedWorkerWhenLaterWorkerReportsReadyFirst) {
+    verify_prewarm_waits_for_delayed_worker(/*delayed_worker_storage_ok=*/false);
 }

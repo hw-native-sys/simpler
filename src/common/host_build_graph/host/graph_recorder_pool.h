@@ -82,11 +82,33 @@ public:
         while (workers_.size() < kPrewarmedWorkerCount) {
             if (!create_worker_locked()) break;
         }
-        const size_t target = workers_.size();
+        auto done = [&]() {
+            return stopping_ || ready_workers_ == workers_.size();
+        };
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
+        bool entered_wait = false;
+#endif
         wait_cv_.wait(lock, [&]() {
-            return ready_workers_ >= target || stopping_;
+            if (done()) return true;
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
+            if (!entered_wait) {
+                entered_wait = true;
+                ++test_prewarm_waiting_count_;
+            }
+            test_last_prewarm_false_ready_workers_ = ready_workers_;
+            test_last_prewarm_false_worker_count_ = workers_.size();
+            test_observer_cv_.notify_all();
+#endif
+            return false;
         });
-        return !stopping_ && !storage_failed_ && target >= kPrewarmedWorkerCount;
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
+        if (entered_wait) {
+            --test_prewarm_waiting_count_;
+            test_observer_cv_.notify_all();
+        }
+#endif
+        return !stopping_ && !storage_failed_ && workers_.size() >= kPrewarmedWorkerCount &&
+               ready_workers_ == workers_.size();
     }
 
     // `args` is the in-flight entry's own boundary and is only forwarded, never copied:
@@ -157,22 +179,24 @@ public:
         };
 #ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
         bool entered_wait = false;
+#endif
         wait_cv_.wait(lock, [&]() {
             if (done()) return true;
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
             if (!entered_wait) {
                 entered_wait = true;
                 ++test_wait_blocking_count_;
             }
             test_last_wait_false_pending_owners_ = pending_by_owner_.size();
             test_observer_cv_.notify_all();
+#endif
             return false;
         });
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
         if (entered_wait) {
             --test_wait_blocking_count_;
             test_observer_cv_.notify_all();
         }
-#else
-        wait_cv_.wait(lock, done);
 #endif
     }
 
@@ -278,16 +302,27 @@ private:
         if (test_fail_worker_creation_) return false;
 #endif
         try {
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
+            const size_t worker_index = workers_.size();
+            workers_.emplace_back([this, worker_index]() {
+                run(worker_index);
+            });
+#else
             workers_.emplace_back([this]() {
                 run();
             });
+#endif
             return true;
         } catch (...) {
             return false;
         }
     }
 
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
+    void run(size_t worker_index) {
+#else
     void run() {
+#endif
         // Named so a `top -H` or a debugger can tell these apart from the scheduler and
         // collector threads a Worker also holds -- there are eight of them and they are
         // idle most of a run, which otherwise looks like a leak.
@@ -308,9 +343,24 @@ private:
             // The ready handshake must complete even when TLS cannot bind.
         }
         {
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (test_delay_storage_init_worker_ == worker_index) {
+                test_delayed_worker_in_storage_init_ = true;
+                test_observer_cv_.notify_all();
+                test_observer_cv_.wait(lock, [&]() {
+                    return test_release_delayed_worker_ || stopping_;
+                });
+                if (!test_delayed_worker_storage_ok_) storage_ready = false;
+            }
+#else
             std::scoped_lock lock(mutex_);
+#endif
             if (!storage_ready) storage_failed_ = true;
             ready_workers_++;
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
+            test_observer_cv_.notify_all();
+#endif
         }
         wait_cv_.notify_all();
         for (;;) {
@@ -363,51 +413,60 @@ public:
                 std::terminate();
             }
             if (stopping_) {
+                auto done = [&]() {
+                    return stopped_;
+                };
 #ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
                 bool entered_wait = false;
-                wait_cv_.wait(lock, [&] {
-                    if (stopped_) return true;
+#endif
+                wait_cv_.wait(lock, [&]() {
+                    if (done()) return true;
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
                     if (!entered_wait) {
                         entered_wait = true;
                         ++test_shutdown_follower_waiting_count_;
                         test_observer_cv_.notify_all();
                     }
+#endif
                     return false;
                 });
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
                 if (entered_wait) {
                     --test_shutdown_follower_waiting_count_;
                     test_observer_cv_.notify_all();
                 }
-#else
-                wait_cv_.wait(lock, [&] {
-                    return stopped_;
-                });
 #endif
                 return;
             }
             stopping_ = true;
             wait_cv_.notify_all();
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
+            test_observer_cv_.notify_all();
+#endif
             if (job_count_ != 0 || active_jobs_ != 0) {
                 worker_cv_.notify_all();
+                auto done = [&]() {
+                    return job_count_ == 0 && active_jobs_ == 0;
+                };
 #ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
                 bool entered_drain_wait = false;
-                wait_cv_.wait(lock, [&] {
-                    if (job_count_ == 0 && active_jobs_ == 0) return true;
+#endif
+                wait_cv_.wait(lock, [&]() {
+                    if (done()) return true;
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
                     if (!entered_drain_wait) {
                         entered_drain_wait = true;
                         ++test_shutdown_leader_draining_count_;
                         test_observer_cv_.notify_all();
                     }
+#endif
                     return false;
                 });
+#ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
                 if (entered_drain_wait) {
                     --test_shutdown_leader_draining_count_;
                     test_observer_cv_.notify_all();
                 }
-#else
-                wait_cv_.wait(lock, [&] {
-                    return job_count_ == 0 && active_jobs_ == 0;
-                });
 #endif
             }
             // The handles leave workers_ under the lock and are joined without it.
@@ -446,9 +505,18 @@ private:
     size_t ready_workers_{0};
     size_t active_jobs_{0};
     bool stopping_{false};
+// Every translation unit in a target that includes this header must agree on
+// SIMPLER_HBG_RECORDER_TEST_HOOKS because the fields below change class layout.
 #ifdef SIMPLER_HBG_RECORDER_TEST_HOOKS
     friend struct GraphAsyncRecordingStateTestPeer;
     std::condition_variable test_observer_cv_;
+    size_t test_prewarm_waiting_count_{0};
+    std::optional<size_t> test_last_prewarm_false_ready_workers_;
+    std::optional<size_t> test_last_prewarm_false_worker_count_;
+    std::optional<size_t> test_delay_storage_init_worker_;
+    bool test_delayed_worker_in_storage_init_{false};
+    bool test_release_delayed_worker_{false};
+    bool test_delayed_worker_storage_ok_{true};
     size_t test_wait_blocking_count_{0};
     std::optional<size_t> test_last_wait_false_pending_owners_;
     size_t test_shutdown_leader_draining_count_{0};
