@@ -498,7 +498,8 @@ inline void search_ordinary_placement(
         }
         if (ids.empty()) return uint64_t{0};
         std::vector<CalendarPhase> phase;
-        append_ordinary_phase(outer, std::move(ids), local_ids, phase, phases[slot].phase_exit_sync);
+        if (!append_ordinary_phase(outer, std::move(ids), local_ids, phase, phases[slot].phase_exit_sync))
+            return INVALID_PHASE_SCORE;
         phase.front().allow_cross_group_handoffs = phases[slot].allow_cross_group_handoffs;
         return score_ordinary_phase(phase.front(), clusters, costs);
     };

@@ -64,7 +64,12 @@ struct CalendarWaitPlan {
 inline constexpr size_t calendar_wait_reach_width = std::numeric_limits<uint64_t>::digits;
 
 // A bit at distance d - 1 denotes a DONE dependency already ordered by another direct predecessor.
-inline bool calendar_transitive_waits(const std::vector<TaskInput> &tasks, std::vector<uint64_t> &covered) {
+// Edges listed in local_lease_only prove only block-local ordering (not whole-task completion) and
+// are excluded from whole-task transitive reachability.
+inline bool calendar_transitive_waits(
+    const std::vector<TaskInput> &tasks, std::vector<uint64_t> &covered,
+    const std::vector<bool> *local_lease_only = nullptr
+) {
     std::array<uint64_t, calendar_wait_reach_width> reachable{};
     covered.resize(tasks.size(), 0);
     for (size_t task = 0; task < tasks.size(); ++task) {
@@ -72,10 +77,13 @@ inline bool calendar_transitive_waits(const std::vector<TaskInput> &tasks, std::
         if (input.fanin_count < 0 || (input.fanin_count != 0 && input.fanin_ids == nullptr)) return false;
         uint64_t direct = 0;
         uint64_t via = 0;
+        const bool skip_local_lease = local_lease_only != nullptr && task < local_lease_only->size() &&
+                                      (*local_lease_only)[task] && input.has_cluster_lease();
         for (int32_t edge = 0; edge < input.fanin_count; ++edge) {
             const int32_t pred = input.fanin_ids[edge];
             if (pred < 0 || static_cast<size_t>(pred) >= task) return false;
             if (input.inline_completed || tasks[pred].inline_completed) continue;
+            if (skip_local_lease && pred == input.lease_producer) continue;
             const size_t distance = task - static_cast<size_t>(pred);
             if (distance > calendar_wait_reach_width) continue;
             direct |= uint64_t{1} << (distance - 1);
@@ -98,14 +106,24 @@ struct CalendarWaitChains {
     std::vector<uint32_t> chain_by_task;
     std::vector<Positions> via_parent;
 
-    explicit CalendarWaitChains(const std::vector<TaskInput> &tasks) :
+    explicit CalendarWaitChains(
+        const std::vector<TaskInput> &tasks, const std::vector<bool> *local_lease_only = nullptr
+    ) :
         chain_by_task(tasks.size(), unassigned),
         via_parent(tasks.size()) {
+        const auto is_local_lease_edge = [&](size_t task_idx, int32_t pred_id) {
+            return local_lease_only != nullptr && task_idx < local_lease_only->size() &&
+                   (*local_lease_only)[task_idx] && tasks[task_idx].has_cluster_lease() &&
+                   pred_id == tasks[task_idx].lease_producer;
+        };
         std::vector<size_t> weight(tasks.size(), 1);
-        for (const auto &task : tasks) {
+        for (size_t id = 0; id < tasks.size(); ++id) {
+            const auto &task = tasks[id];
             if (task.inline_completed || task.fanin_count < 2) continue;
-            for (int32_t edge = 0; edge < task.fanin_count; ++edge)
+            for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
+                if (is_local_lease_edge(id, task.fanin_ids[edge])) continue;
                 ++weight[task.fanin_ids[edge]];
+            }
         }
 
         // Greedily cover the paths with the most potential repeated waits.
@@ -119,7 +137,9 @@ struct CalendarWaitChains {
                 size_t longest = 0;
                 previous[id] = unassigned;
                 for (int32_t edge = 0; edge < tasks[id].fanin_count; ++edge) {
-                    const auto parent = static_cast<uint32_t>(tasks[id].fanin_ids[edge]);
+                    const int32_t raw_parent = tasks[id].fanin_ids[edge];
+                    if (is_local_lease_edge(id, raw_parent)) continue;
+                    const auto parent = static_cast<uint32_t>(raw_parent);
                     if (!tasks[parent].inline_completed && chain_by_task[parent] == unassigned &&
                         length[parent] > longest) {
                         longest = length[parent];
@@ -145,14 +165,18 @@ struct CalendarWaitChains {
             // A wait is removable only when reached through another input.
             auto &via = via_parent[id];
             for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
-                const auto parent = static_cast<uint32_t>(task.fanin_ids[edge]);
+                const int32_t raw_parent = task.fanin_ids[edge];
+                if (is_local_lease_edge(id, raw_parent)) continue;
+                const auto parent = static_cast<uint32_t>(raw_parent);
                 for (size_t chain = 0; chain < calendar_wait_chain_count; ++chain)
                     via[chain] = std::max(via[chain], ancestor[parent][chain]);
             }
             auto &strict = ancestor[id];
             strict = via;
             for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
-                const auto parent = static_cast<uint32_t>(task.fanin_ids[edge]);
+                const int32_t raw_parent = task.fanin_ids[edge];
+                if (is_local_lease_edge(id, raw_parent)) continue;
+                const auto parent = static_cast<uint32_t>(raw_parent);
                 const auto chain = chain_by_task[parent];
                 if (chain != unassigned) strict[chain] = std::max(strict[chain], parent + 1U);
             }
@@ -498,9 +522,113 @@ inline void plan_control_waits(
     }
 }
 
+inline bool proven_local_lease_edge(
+    const std::vector<TaskInput> &tasks, const std::vector<CalendarRow> &rows, const std::vector<uint32_t> &indexes,
+    size_t task, size_t pred, const std::vector<CalendarLocalJoin> *joins = nullptr,
+    const std::vector<bool> *entry_synced = nullptr
+) {
+    if (task >= tasks.size() || pred >= tasks.size() || indexes.size() < 2) return false;
+    const size_t worker_count = indexes.size() - 1;
+    const auto &cons = tasks[task];
+    if (!cons.has_cluster_lease() || cons.lease_producer != static_cast<int32_t>(pred) ||
+        (cons.lease_space_mask & SIMPLER_CLUSTER_LEASE_LOCAL_DEP) == 0)
+        return false;
+    const auto &prod = tasks[pred];
+    if (prod.may_defer || cons.may_defer || prod.has_predicate || cons.has_predicate || prod.inline_completed ||
+        cons.inline_completed)
+        return false;
+    if (!cons.fixed_cluster || !prod.fixed_cluster || worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0) return false;
+    const size_t clusters = worker_count / PLATFORM_CORES_PER_BLOCKDIM;
+    const auto find_task_row = [&](size_t w, size_t target, bool want_last) -> size_t {
+        size_t pos = SIZE_MAX;
+        for (size_t i = indexes[w]; i < indexes[w + 1]; ++i) {
+            if (static_cast<size_t>(percounter_order_task_id(rows[i].entry)) == target) {
+                pos = i;
+                if (!want_last) break;
+            }
+        }
+        return pos;
+    };
+    const auto precedes_on_worker = [&](size_t w) -> bool {
+        if (w >= worker_count) return false;
+        const size_t p_pos = find_task_row(w, pred, true);
+        const size_t c_pos = find_task_row(w, task, false);
+        return p_pos != SIZE_MAX && c_pos != SIZE_MAX && p_pos < c_pos;
+    };
+    if (!cons.is_mix && cons.core_type_index == 1) {
+        for (uint32_t b = 0; b < static_cast<uint32_t>(cons.block_num); ++b) {
+            const size_t aiv = 2U * static_cast<size_t>(cons.cluster_base) + b;
+            const size_t w = clusters + aiv;
+            if (!precedes_on_worker(w)) return false;
+        }
+        return true;
+    }
+    const auto prod_uses_aiv = [&](size_t c, uint32_t sub) -> bool {
+        if (!prod.is_mix && prod.core_type_index == 1) {
+            const size_t aiv = 2U * c + sub;
+            const size_t p_lo = 2U * static_cast<size_t>(prod.cluster_base);
+            const size_t p_hi = p_lo + static_cast<size_t>(prod.block_num);
+            return aiv >= p_lo && aiv < p_hi;
+        }
+        if ((prod.active_mask & (2U << sub)) == 0) return false;
+        const size_t p_lo = static_cast<size_t>(prod.cluster_base);
+        const size_t p_hi = p_lo + static_cast<size_t>(prod.block_num);
+        return c >= p_lo && c < p_hi;
+    };
+    const bool mix_aic_leader = cons.is_mix && (cons.active_mask & 1U) != 0 && (prod.active_mask & 1U) != 0;
+    const bool has_entry_sync = entry_synced != nullptr && task < entry_synced->size() && (*entry_synced)[task];
+    for (uint32_t b = 0; b < static_cast<uint32_t>(cons.block_num); ++b) {
+        const size_t c = static_cast<size_t>(cons.cluster_base) + b;
+        if (c >= clusters) return false;
+        if ((cons.active_mask & 1U) != 0 && !precedes_on_worker(c)) return false;
+        for (uint32_t sub = 0; sub < 2U; ++sub) {
+            if ((cons.active_mask & (2U << sub)) == 0) continue;
+            const size_t w_aiv = clusters + 2U * c + sub;
+            if (prod_uses_aiv(c, sub)) {
+                if (!precedes_on_worker(w_aiv)) return false;
+                continue;
+            }
+            if (!mix_aic_leader) return false;
+            if (has_entry_sync) continue;
+            const size_t aic_row = find_task_row(c, task, false);
+            const size_t aiv_row = find_task_row(w_aiv, task, false);
+            if (aic_row == SIZE_MAX || aiv_row == SIZE_MAX) return false;
+            const uint32_t join_id = rows[aic_row].local_join;
+            if (join_id == CALENDAR_NO_JOIN || rows[aiv_row].local_join != join_id) return false;
+            if (joins != nullptr) {
+                if (join_id >= joins->size()) return false;
+                const auto &j = (*joins)[join_id];
+                const bool aic_leads = (j.leader_lane & CALENDAR_JOIN_LANE_MASK) == 0;
+                const bool release_only = (j.leader_lane & CALENDAR_JOIN_RELEASE_ONLY) != 0;
+                if (j.arrive[0] == 0 || (release_only && !aic_leads)) return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline std::vector<bool> compute_local_lease_only(
+    const std::vector<TaskInput> &tasks, const std::vector<CalendarRow> &rows, const std::vector<uint32_t> &indexes,
+    const std::vector<CalendarLocalJoin> *joins = nullptr, const std::vector<bool> *entry_synced = nullptr
+) {
+    std::vector<bool> local_lease_only(tasks.size(), false);
+    for (size_t task = 0; task < tasks.size(); ++task) {
+        const auto &cons = tasks[task];
+        if (!cons.has_cluster_lease() || cons.lease_producer < 0 ||
+            static_cast<size_t>(cons.lease_producer) >= tasks.size())
+            continue;
+        if (proven_local_lease_edge(
+                tasks, rows, indexes, task, static_cast<size_t>(cons.lease_producer), joins, entry_synced
+            ))
+            local_lease_only[task] = true;
+    }
+    return local_lease_only;
+}
+
 inline bool plan_calendar_waits(
     const std::vector<TaskInput> &tasks, const std::vector<CalendarRow> &rows, const std::vector<uint32_t> &indexes,
-    size_t join_count, CalendarWaitPlan &result, const std::vector<std::vector<int32_t>> &barrier_inputs = {}
+    size_t join_count, CalendarWaitPlan &result, const std::vector<std::vector<int32_t>> &barrier_inputs = {},
+    const std::vector<CalendarLocalJoin> *joins = nullptr, const std::vector<bool> *entry_synced = nullptr
 ) {
     const size_t row_count = rows.size();
     if (indexes.size() < 2 || indexes.front() != 0 || indexes.back() != row_count ||
@@ -511,15 +639,17 @@ inline bool plan_calendar_waits(
     const size_t worker_count = indexes.size() - 1;
     constexpr size_t max_prefix_bytes = 64 * 1024 * 1024;
     const bool use_prefixes = events.count <= max_prefix_bytes / sizeof(uint32_t) / worker_count;
+    const auto local_lease_only = compute_local_lease_only(tasks, rows, indexes, joins, entry_synced);
     std::vector<uint64_t> covered;
-    if (!calendar_transitive_waits(tasks, covered)) return false;
-    const CalendarWaitChains chains(tasks);
+    if (!calendar_transitive_waits(tasks, covered, &local_lease_only)) return false;
+    const CalendarWaitChains chains(tasks, &local_lease_only);
     const auto needs_done = [&](size_t task, size_t pred) {
         if (!barrier_inputs.empty()) {
             const auto &inputs = barrier_inputs[task];
             if (std::find(inputs.begin(), inputs.end(), static_cast<int32_t>(pred)) != inputs.end()) return false;
         }
         if (tasks[pred].inline_completed || chains.orders(task, pred)) return false;
+        if (local_lease_only[task] && static_cast<int32_t>(pred) == tasks[task].lease_producer) return false;
         const size_t distance = task - pred;
         return distance > calendar_wait_reach_width || (covered[task] & (uint64_t{1} << (distance - 1))) == 0;
     };

@@ -295,6 +295,41 @@ static inline int32_t rt_available_aiv_count() {
     return ctx->ops->available_aiv_count(ctx);
 }
 
+/**
+ * Pin logical block i of task_id onto physical cluster (cluster_base + i)
+ * [or pure-AIV lane (2 * cluster_base + i) for standalone Vector tasks].
+ */
+static inline void rt_set_task_cluster_pin(int64_t task_id, uint16_t cluster_base) {
+    OrchContext *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return;
+    if (ctx->ops->set_task_cluster_pin == nullptr) {
+        ctx->ops->report_fatal(
+            ctx, SIMPLER_ERROR_INVALID_ARGS, "rt_set_task_cluster_pin",
+            "runtime does not support cluster-pinned placement"
+        );
+        return;
+    }
+    ctx->ops->set_task_cluster_pin(ctx, task_id, cluster_base);
+}
+
+/**
+ * Declare an exclusive cross-phase on-chip L1/UB cluster lease from producer_task_id
+ * to consumer_task_id on the exact same pinned physical clusters. Fails closed on
+ * any placement, clobber, or Graph-boundary violation.
+ */
+static inline void rt_set_task_cluster_lease(int64_t consumer_task_id, int64_t producer_task_id, uint8_t space_mask) {
+    OrchContext *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return;
+    if (ctx->ops->set_task_cluster_lease == nullptr) {
+        ctx->ops->report_fatal(
+            ctx, SIMPLER_ERROR_INVALID_ARGS, "rt_set_task_cluster_lease",
+            "runtime does not support cross-phase cluster leases"
+        );
+        return;
+    }
+    ctx->ops->set_task_cluster_lease(ctx, consumer_task_id, producer_task_id, space_mask);
+}
+
 static inline bool rt_is_fatal() {
     OrchContext *ctx = current_orch_context();
     return ctx->ops->is_fatal(ctx);
