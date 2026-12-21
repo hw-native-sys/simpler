@@ -178,7 +178,6 @@ public:
 
     size_t size() const { return entries_.size(); }
     bool empty() const { return entries_.empty(); }
-    size_t max_entries() const { return max_entries_; }
 
     void set_max_entries(size_t limit) {
         max_entries_ = std::max<size_t>(1, limit);
@@ -239,16 +238,6 @@ public:
     }
 
     std::pair<Value *, bool> emplace(Key key, Value value) { return try_emplace(std::move(key), std::move(value)); }
-
-    Value &insert_or_assign(Key key, Value value) {
-        if (auto *existing = find_and_touch(key); existing != nullptr) {
-            *existing = std::move(value);
-            return *existing;
-        }
-        return *try_emplace(std::move(key), std::move(value)).first;
-    }
-
-    Value &get_or_emplace(Key key) { return *try_emplace(std::move(key)).first; }
 
     bool erase(const Key &key) {
         const auto it = index_.find(&key);

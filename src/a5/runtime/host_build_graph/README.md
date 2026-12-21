@@ -87,9 +87,9 @@ After sampling, the Host can move ordinary tasks within their legal
 dependency windows when the calendar predicts a shorter combined duration.
 Each local search pass budgets actual phase recomputations, including the
 origin and destination, and bounds paired-candidate checks independently.
-The Host caches independent placements by outer DAG
-signature and collective placements by signature and participant group ID.
-Collective choices never replace the independent placement.
+Each chip caches the placement in its own outer calendar plan, keyed by
+`CallConfig.outer_calendar_hash` within the registered Callable.
+
 Set `args.launch_spec.set_phase_anchor(true)` on tasks that publish or wait
 for a remote signal, including tasks recorded inside a Graph. Mark both ends
 when the local DAG cannot express their ordering. In a phase with an anchor,
