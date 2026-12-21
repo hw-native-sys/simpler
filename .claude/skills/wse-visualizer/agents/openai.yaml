@@ -1,0 +1,4 @@
+interface:
+  display_name: "WSE Visualizer"
+  short_description: "Trace WSE layer dependencies and cross-core data movement"
+  default_prompt: "Use $wse-visualizer to build a standalone interactive WSE layer report from source and a matching capture."
