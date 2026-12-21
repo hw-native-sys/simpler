@@ -398,7 +398,35 @@ def _check_retired_chip(_orch, args, _cfg):
         get_inner_handle(_digest_from_args(args).hex())
 
 
-def _exercise_chip_registration(worker, platform):
+class _LocalChipRegistration:
+    def __init__(self, context):
+        self.worker = context.inner_worker
+        self.handle = self.worker.register(_build_chip_callable(context.parameters["platform"], RUNTIME))
+        self.child_first = context.rank == 0
+
+    @contextmanager
+    def task_scope(self, args):
+        if self.handle is not None:
+            assert self.handle.digest == _digest_from_args(args)
+            if self.child_first:
+                self.worker.unregister(self.handle)
+                self.handle = None
+        yield
+        # The retirement probe has no L2 worker ID and runs after the parent drops its last handle.
+        if self.handle is not None and args.scalar_count() == 4:
+            task = TaskArgs()
+            task.add_tensor(args.tensor(0), TensorArgType.INPUT)
+            task.add_tensor(args.tensor(1), TensorArgType.INPUT)
+            task.add_tensor(args.tensor(2), TensorArgType.OUTPUT_EXISTING)
+            self.worker.run(lambda orch, _, cfg: orch.submit_next_level(self.handle, task, cfg, worker=0))
+            self.worker.unregister(self.handle)
+            self.handle = None
+
+    def close(self):
+        self.handle = None
+
+
+def _exercise_chip_registration(worker, platform, *, local_chips=False):
     kernel = _build_chip_callable(platform, RUNTIME)
     first = worker.register(kernel)
     chip = worker.register(kernel)
@@ -408,29 +436,45 @@ def _exercise_chip_registration(worker, platform):
     worker.unregister(first)
     buffers = [worker.create_buffer(NBYTES) for _ in range(3)]
 
+    def vector_args(handle, lhs):
+        args = TaskArgs()
+        for index, value in enumerate((lhs, 3, -1)):
+            with buffers[index].host_view() as view:
+                view[:] = bytes(_array(value))
+            direction = TensorArgType.OUTPUT if index == 2 else TensorArgType.INPUT
+            args.add_tensor(buffers[index].tensor((ELEMENTS,), DataType.FLOAT32), direction)
+        _add_digest_scalars(args, bytes(handle.digest))
+        return args
+
     def check_registration(handle, lhs):
         for node in (0, 1):
-            args = TaskArgs()
-            for index, value in enumerate((lhs + node, 3, -1)):
-                with buffers[index].host_view() as view:
-                    view[:] = bytes(_array(value))
-                direction = TensorArgType.OUTPUT if index == 2 else TensorArgType.INPUT
-                args.add_tensor(buffers[index].tensor((ELEMENTS,), DataType.FLOAT32), direction)
-            _add_digest_scalars(args, bytes(handle.digest))
+            args = vector_args(handle, lhs + node)
             args.add_scalar(0)
-            worker.run(lambda orch, task, cfg: orch.submit_next_level(vector_add, task, cfg, worker=node), args=args)
+            run = worker.submit(
+                lambda orch, task, cfg: orch.submit_next_level(vector_add, task, cfg, worker=node), args=args
+            )
+            try:
+                with pytest.raises(RuntimeError, match="unretired run"):
+                    worker.unregister(handle)
+            finally:
+                run.wait()
             with buffers[2].host_view() as view:
                 assert bytes(view) == bytes(_array(lhs + node + 3))
 
         worker.unregister(handle)
 
+        local = vector_args(handle, 17) if local_chips and handle is chip else None
+
         def check_children(orch, args, cfg):
-            for node in (0, 1):
-                orch.submit_next_level(probe, args, cfg, worker=node)
+            orch.submit_next_level(probe, args, cfg, worker=0)
+            orch.submit_next_level(probe, local if local is not None else args, cfg, worker=1)
 
         args = TaskArgs()
         _add_digest_scalars(args, bytes(handle.digest))
         worker.run(check_children, args=args)
+        if local is not None:
+            with buffers[2].host_view() as view:
+                assert bytes(view) == bytes(_array(20))
 
     check_registration(chip, 1)
     replacement = worker.register(kernel)
@@ -443,7 +487,7 @@ def _exercise_chip_registration(worker, platform):
 
 
 def _chip_registration_controller(context):
-    _exercise_chip_registration(context.create_worker(), context.topology.children_of(0)[0].platform)
+    _exercise_chip_registration(context.create_worker(), context.topology.children_of(0)[0].platform, local_chips=True)
 
 
 @pytest.mark.platforms(["a2a3sim"])
@@ -457,7 +501,12 @@ def test_direct_mpi_chip_registration(st_platform, st_device_ids, tmp_path, requ
         path = _sim_topology(st_platform, st_device_ids, tmp_path)
         reports = {}
         controller = f"{_SCENE_MODULE}:_chip_registration_controller"
-        assert run_supervisor(str(path), controller, mpirun_path=launcher, cleanup_reports=reports) == 0
+        hook = NodeStartupHook(f"{_SCENE_MODULE}:_LocalChipRegistration", {"platform": st_platform})
+        startup = {rank: {"startup_hook": hook.to_manifest()} for rank in (1, 2)}
+        rc = run_supervisor(
+            str(path), controller, mpirun_path=launcher, cleanup_reports=reports, startup_by_rank=startup
+        )
+        assert rc == 0
         topology = json.loads(path.read_text(encoding="utf-8"))
         _check_cleanup_reports(MpiDirectTopology.from_dict(expand_l4_mpi_topology(topology)[0]), reports)
     else:

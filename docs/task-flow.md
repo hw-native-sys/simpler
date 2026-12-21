@@ -814,11 +814,11 @@ runs `_start_hierarchical()` — `init()` is the single startup point, and it
 returns only once the whole tree is READY:
 
 1. Forks one child process per L3 Worker child
-2. **Inside the child**: `inner_worker.init()` is eager and recursive — it
-   creates the L3 Worker (mmaps L3's own HeapRing), forks L3's sub/chip
-   children, and blocks on their `INIT_READY` before it returns.
+2. Inside each chip-backed child, acquire one [parent-owned handle](callable-identity-registration.md#registry-contract)
+   per registered chip digest. Then `inner_worker.init()` starts all L3
+   sub/chip children and waits for their `INIT_READY`.
 3. Child publishes `INIT_READY` (whole L3 subtree ready), then enters
-   `_child_worker_loop(mailbox, registry, inner_worker)` for dispatch
+   `_child_worker_loop()` for dispatch and registration control
 4. **Parent**: awaits each child's `INIT_READY`, then registers each mailbox
    with L4's Worker via `add_next_level_worker_at(worker_id, mailbox_addr, mailbox_bytes)`
 
@@ -831,7 +831,7 @@ L4 parent process
                                  │    └─ forks L3's sub/chip children, awaits
                                  │       their INIT_READY
                                  ├─ publish INIT_READY (subtree ready)
-                                 └─ _child_worker_loop(mbox, registry, inner_worker)
+                                 └─ _child_worker_loop()
                                       └─ on dispatch: inner_worker.run(orch_fn, args, cfg)
 ```
 

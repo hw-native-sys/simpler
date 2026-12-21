@@ -220,7 +220,7 @@ uses Direct MPI. Set `l2_transport="mailbox"` to use local mailboxes instead.
 | Method | Notes |
 | ------ | ----- |
 | `register(target, *, workers=None, disable_pgo=False) -> CallableHandle` | Accepts a `ChipCallable` or, at L3+, a Python callable. A5 HBG L2/L3 workers can opt a chip callable out of Calendar PGO. Pre-init registrations enter the startup snapshot; post-init registration installs the callable on eligible live targets before returning |
-| `unregister(handle_or_slot)` | Releases a registration; the last L2 use must be [safely retired](#native-framework-queue-submission) |
+| `unregister(handle_or_slot)` | Releases one [registration](../../callable-identity-registration.md#registry-contract). Wait for runs that may use it and [retire L2 prepared submissions](#native-framework-queue-submission) first. |
 | `add_worker(worker) -> int` | Attaches a child before `init()` in an individually assembled tree and returns its ID |
 | `init(runtime_env=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or starts children |
 | `close()` | Retires runtime resources and children; resets only an owned device. Put it in a `finally` |

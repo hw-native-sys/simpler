@@ -760,34 +760,34 @@ Multi-endpoint parent registration uses two-phase visibility:
 2. If every prepare succeeds, the parent sends `COMMIT_REGISTER_CALLABLE` to
    every selected worker. A successful commit makes the hashid visible to
    later TASK frames on that endpoint.
-3. If any prepare or commit fails, the parent sends `ABORT_REGISTER_CALLABLE`
-   to endpoints with prepared or uncertain state, keeps the hashid invisible,
-   and marks workers failed when their final registry state cannot be proven.
+3. If any prepare or commit fails, the parent withholds the handle. It uses
+   `ABORT_REGISTER_CALLABLE` to discard staged entries and
+   `UNREGISTER_CALLABLE` to release installed references. Aborting a staged
+   entry cannot remove a committed reference.
 
-Partial failure outcomes:
+The parent serializes registration and release of the same digest through
+the last control reply and any rollback. After a successful final release,
+a new registration installs the callable again. It never revives an old
+handle.
 
-- Prepare failure on an endpoint means that endpoint did not publish the
-  hashid. The parent aborts endpoints that prepared successfully and does not
-  publish the handle.
-- Commit failure or timeout means the parent cannot assume all endpoints have
-  the same visible state. It keeps the handle unpublished, sends cleanup to any
-  endpoint that may have prepared or committed, and removes endpoints with
-  uncertain cleanup from eligibility for that worker/hashid pair.
-- Abort or cleanup failure leaves only the affected worker/hashid pair in a
-  cleanup-uncertain state. Other worker/hashid pairs remain usable if their
-  state is confirmed.
-- Final unregister failure leaves the worker/hashid tombstone in place. The
-  same worker/hashid pair cannot be re-registered or dispatched until cleanup
-  is confirmed or the endpoint is failed for the session.
+Chip rollback depends on which registry owns the reference.
 
-Final unregister creates a parent-side tombstone for the selected
-worker/hashid pairs. The hashid remains dispatchable through any other live
-handle that still owns a reference. Once the final reference is dropped for an
-worker, that worker/hashid pair cannot be dispatched or published by a new
-handle until cleanup is confirmed, or until any non-responsive endpoint has
-been removed from eligibility and marked failed. If register rollback cleanup
-cannot be confirmed, that worker/hashid pair enters a cleanup-uncertain state
-and is unusable for the current session.
+- For `INNER_L3_WORKER`, the parent holds one reference per digest on each
+  device-bearing subtree. It sends unregister to every L3 where it attempted
+  commit, including one whose reply was lost. The L3 releases only the
+  parent's handle and reports whether its own cleanup succeeded. An L3
+  that only received prepare gets abort.
+- For a direct L2, each acquisition has a matching release. The parent
+  unregisters confirmed commits and aborts the other attempted prepares.
+  If a commit is unconfirmed, a decrement could consume an earlier
+  reference. The parent blocks the digest even if abort succeeds.
+
+When chip rollback or final release cannot be confirmed, the parent blocks
+that digest for the session. A dispatcher on an affected L3 could still
+look up the program, so the parent also rejects single and group submissions
+that include that L3. The control channel stays open for cleanup. Other
+live handles can still run on healthy children. Close and rebuild the
+session to recover.
 
 ### Resident buffer controls
 

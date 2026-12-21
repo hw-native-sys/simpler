@@ -125,7 +125,7 @@ def test_inner_chip_unregister_reports_l2_cleanup_failure(monkeypatch, transport
         with pytest.raises(KeyError, match="is not installed"):
             remote_l3_session.get_inner_handle(handle.hashid)
         with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
-            worker._register_child_chip(chip, digest=handle.digest, publish_handle=True)
+            worker._register_child_chip(chip, digest=handle.digest)
         yield wire.Frame(wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 0), b"")
 
     monkeypatch.setattr(remote_l3_session, "_control_reply", replies)

@@ -3349,7 +3349,7 @@ class TestLifecycle:
 
         result = hw._register_child_chip(callable_obj, digest=digest)
 
-        assert result is None
+        assert result.digest == digest
         assert observed == {
             "target": callable_obj,
             "digest": digest,
@@ -3608,7 +3608,7 @@ class TestLifecycle:
         handle_after_unregister = hw.register(target)
         assert _slot_for(hw, handle_after_unregister) == slot
 
-    def test_same_hashid_register_is_rejected_during_nonfinal_unregister(self):
+    def test_same_hashid_mutations_are_rejected_during_nonfinal_unregister(self):
         from simpler.worker import _CTRL_PY_REGISTER, _CTRL_PY_UNREGISTER  # noqa: PLC0415
 
         def target(args):
@@ -3647,6 +3647,8 @@ class TestLifecycle:
 
         with pytest.raises(RuntimeError, match="REGISTER_TOMBSTONE_ACTIVE"):
             hw.register(target)
+        with pytest.raises(KeyError, match="UNREGISTER_TOMBSTONE_ACTIVE"):
+            hw.unregister(second)
         assert hw._identity_registry[second.digest].ref_count == 1
 
         release_unregister.set()
@@ -3654,17 +3656,19 @@ class TestLifecycle:
         assert not t.is_alive()
         assert errors == []
         assert slot not in hw._pending_unregister_cids
+        hw.unregister(second)
 
-    def test_child_digest_unregister_tombstone_error_does_not_decrement_refcount(self):
+    def test_pending_unregister_does_not_decrement_refcount_twice(self):
         hw = Worker(level=3, num_sub_workers=0)
         handle = hw.register(lambda args: None)
+        hw._lifecycle = worker_mod._Lifecycle.READY
         slot = _slot_for(hw, handle)
         state = hw._identity_registry[handle.digest]
         initial_ref_count = state.ref_count
         hw._pending_unregister_cids.add(slot)
 
         with pytest.raises(KeyError, match="UNREGISTER_TOMBSTONE_ACTIVE"):
-            hw._unregister_child_digest(digest=handle.digest)
+            hw.unregister(handle)
 
         assert state.ref_count == initial_ref_count
         assert hw._identity_registry[handle.digest] is state
@@ -7115,19 +7119,15 @@ class TestDirectControlOrdering:
         native.submit_sub.assert_not_called()
         native.malloc.assert_called_once()
 
-    def test_native_submit_attempt_forbids_later_control_even_when_it_raises(self, monkeypatch):
-        worker = Worker(level=3, num_sub_workers=0)
+    def test_native_submit_attempt_forbids_later_control_even_when_it_raises(self):
+        worker = Worker(level=3, num_sub_workers=1)
+        handle = worker.register(lambda args: None)
         orch, native = self._orch(worker)
-        monkeypatch.setattr(
-            orch_mod,
-            "_require_handle",
-            lambda *_args, **_kwargs: (b"digest", "python", "LOCAL_PYTHON", ()),
-        )
         native.submit_sub.side_effect = RuntimeError("native submit failed")
 
         with orch_mod._callback_run(7, worker):
             with pytest.raises(RuntimeError, match="native submit failed"):
-                orch.submit_sub(object())
+                orch.submit_sub(handle)
             with pytest.raises(RuntimeError, match="cannot follow a task submission"):
                 self._alloc(worker)
 

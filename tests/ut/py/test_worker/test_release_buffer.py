@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import struct
 import threading
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -36,7 +35,7 @@ from simpler.buffer import (
 from simpler.host_ddr import _live_registries
 from simpler.orchestrator import Orchestrator
 from simpler.remote_l3_protocol import ControlName
-from simpler.task_interface import ArgDirection, CallConfig, SpmdTaskArgs, TaskArgs
+from simpler.task_interface import ArgDirection, CallConfig, ChipCallable, SpmdTaskArgs, TaskArgs
 from simpler.worker import RunHandle, Worker, _Lifecycle, _RunResources
 
 from ._harness import ObservedCondition, _FakeChipImpl, fake_chip_l3
@@ -185,6 +184,8 @@ class TestTouchedIdentityTracking:
     def test_group_file_backed_heap_slices_follow_the_allocating_scope(self, monkeypatch, template):
         w = Worker(level=3, num_sub_workers=0, heap_ring_size=65536)
         monkeypatch.setattr(w, "_uses_exec_chip", lambda: True)
+        monkeypatch.setattr(w, "_has_chip_target", lambda: True)
+        reader = w.register(ChipCallable.build(signature=[ArgDirection.IN], func_name="read", binary=b"x", children=[]))
         saved = None
 
         def graph(orch, args, config):
@@ -194,22 +195,22 @@ class TestTouchedIdentityTracking:
             with orch.scope():
                 inner = w.alloc_shared_tensor((16,), DataType.FLOAT32)
                 members = _group_args(outer, inner, template=template)
-                orch.submit_next_level_group(object(), members, workers=[1, 0])
+                orch.submit_next_level_group(reader, members, workers=[1, 0])
                 assert w._building_run_resources is not None
                 assert w._building_run_resources.touched_identities == {outer.identity, inner.identity}
             with pytest.raises(ValueError, match="rank 1.*released"):
-                orch.submit_next_level_group(object(), members, workers=[1, 0])
+                orch.submit_next_level_group(reader, members, workers=[1, 0])
             saved = _group_args(outer, outer, template=template)
-            orch.submit_next_level_group(object(), saved, workers=[1, 0])
+            orch.submit_next_level_group(reader, saved, workers=[1, 0])
 
         def successor(orch, args, config):
             current = orch.alloc((16,), DataType.FLOAT32)
             with pytest.raises(ValueError, match="rank 0.*released"):
-                orch.submit_next_level_group(object(), saved, workers=[1, 0])
+                orch.submit_next_level_group(reader, saved, workers=[1, 0])
             members = _group_args(current, current, template=template)
             current.close()
             with pytest.raises(ValueError, match="rank 0.*released"):
-                orch.submit_next_level_group(object(), members, workers=[1, 0])
+                orch.submit_next_level_group(reader, members, workers=[1, 0])
             assert w._building_run_resources is not None
             assert not w._building_run_resources.touched_identities
             assert orch._o.submit_next_level_group.call_count == 2
@@ -217,9 +218,8 @@ class TestTouchedIdentityTracking:
         w.init()
         try:
             # Keep real native heap allocations and scope fences, intercept only chip dispatch.
-            orch = _fake_orchestrator(w, monkeypatch)
             assert w._orch is not None
-            orch._o = MagicMock(wraps=w._orch._o)
+            orch = Orchestrator(MagicMock(wraps=w._orch._o), w)
             orch._o.submit_next_level_group = MagicMock()
             with monkeypatch.context() as scoped:
                 scoped.setattr(w, "_orch", orch)
@@ -331,18 +331,17 @@ def _l3_with_registered_buffer(nbytes: int = 64):
     return w, buf
 
 
-def _mpi_l3():
-    w = _l3()
+def _enable_mpi_l3(w: Worker) -> None:
     w._mpi_direct_worker_ids = [0]
     w._worker = MagicMock()
     w._lifecycle = _Lifecycle.READY
-    return w
 
 
 class TestDirectMPIHostLifetime:
     @pytest.mark.parametrize("to_device", [True, False], ids=["h2d", "d2h"])
     def test_copy_pins_only_the_live_host_mapping(self, monkeypatch, to_device):
-        w = _mpi_l3()
+        w = _l3()
+        _enable_mpi_l3(w)
         host = w.create_buffer(16)
         try:
             with host.host_view() as view:
@@ -383,18 +382,20 @@ class TestDirectMPIHostLifetime:
             host.close()
 
     @pytest.mark.parametrize("abandon", [False, True], ids=["fenced", "abandoned"])
-    def test_staged_host_tensor_lives_until_native_fence_or_teardown(self, monkeypatch, abandon):
-        w = _mpi_l3()
-        o = _fake_orchestrator(w, monkeypatch)
+    def test_staged_host_tensor_lives_until_native_fence_or_teardown(self, abandon):
+        w = _l3()
+        writer = w.register(
+            ChipCallable.build(signature=[ArgDirection.OUT], func_name="write", binary=b"x", children=[])
+        )
+        _enable_mpi_l3(w)
+        o = Orchestrator(MagicMock(), w)
         w._orch = o
-        chip = SimpleNamespace(sig_count=1, sig=lambda _i: ArgDirection.OUT)
-        monkeypatch.setattr(w, "_resolve_handle", lambda *_args, **_kwargs: SimpleNamespace(target=chip))
         host = w.create_buffer(64)
 
         def build(orch, _args, _cfg):
             args = TaskArgs()
             args.add_tensor(host.tensor((16,), DataType.FLOAT32), TensorArgType.OUTPUT)
-            orch.submit_next_level(object(), args, worker=0)
+            orch.submit_next_level(writer, args, worker=0)
             if abandon:
                 raise ValueError("stop graph")
 

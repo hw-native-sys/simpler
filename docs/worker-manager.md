@@ -486,7 +486,7 @@ L4 parent process
        │                                └─ _start_hierarchical() forks L3's
        │                                   sub/chip children and blocks on their
        │                                   INIT_READY, THEN publishes INIT_READY
-       │                              _child_worker_loop()  (dispatch only)
+       │                              _child_worker_loop()  (dispatch and registration control)
        ├─ await every L3 child's INIT_READY (whole subtree ready)
        └─ register mailbox with L4's Worker
 ```

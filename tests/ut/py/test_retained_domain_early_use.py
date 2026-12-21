@@ -13,17 +13,19 @@ import threading
 from unittest.mock import MagicMock
 
 import pytest
-import simpler.orchestrator as orch_mod
 import simpler.worker as worker_mod
 from simpler.buffer import wrap_vmm_window
-from simpler.orchestrator import Orchestrator
-from simpler.task_interface import CommDomainHandle, DataType, TaskArgs, TensorArgType
+from simpler.orchestrator import Orchestrator, _callback_run
+from simpler.task_interface import ArgDirection, ChipCallable, CommDomainHandle, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 
 @pytest.fixture(params=["host_build_graph", "tensormap_and_ringbuffer"])
-def cached_domain(monkeypatch, request):
+def cached_domain(request):
     worker = Worker(level=3, platform="a2a3", runtime=request.param, device_ids=[0, 1], num_sub_workers=0)
+    writer = worker.register(
+        ChipCallable.build(signature=[ArgDirection.OUT], func_name="write", binary=b"x", children=[])
+    )
     worker._chip_shms = [None, None]
     domain = CommDomainHandle(
         name="shared", workers=(0, 1), allocation_id=7, retain_after_run=True, _release_fn=lambda _handle: None
@@ -34,16 +36,11 @@ def cached_domain(monkeypatch, request):
     worker._live_domains[domain.name] = domain
     resources = worker_mod._RunResources()
     worker._building_run_resources = resources
-    monkeypatch.setattr(worker_mod, "_callback_frame_for", lambda _worker: object())
-    monkeypatch.setattr(
-        orch_mod, "_require_handle", lambda *_args, **_kwargs: (b"d" * 32, "NEXT_LEVEL", "LOCAL_CHIP", [])
-    )
-
-    monkeypatch.setattr(orch_mod, "_admit_task_submission", lambda _worker: None)
     args = TaskArgs()
     args.add_tensor(buffer.tensor([16], DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
     try:
-        yield worker, domain, resources, args
+        with _callback_run(1, worker):
+            yield worker, domain, resources, writer, args
     finally:
         worker._worker = None
         worker._building_run_resources = None
@@ -52,7 +49,7 @@ def cached_domain(monkeypatch, request):
 
 @pytest.mark.parametrize("group", [False, True])
 def test_cached_domain_use_is_registered_before_native_submission(cached_domain, group):
-    worker, domain, resources, args = cached_domain
+    worker, domain, resources, writer, args = cached_domain
     native = MagicMock()
 
     def observe_native_submit(*_args):
@@ -67,16 +64,16 @@ def test_cached_domain_use_is_registered_before_native_submission(cached_domain,
     native.submit_next_level_group.side_effect = observe_native_submit
     orch = Orchestrator(native, worker)
     if group:
-        orch.submit_next_level_group(object(), [args], None, workers=[0])
+        orch.submit_next_level_group(writer, [args], None, workers=[0])
     else:
-        orch.submit_next_level(object(), args, None, worker=0)
+        orch.submit_next_level(writer, args, None, worker=0)
 
 
 def test_rejected_group_does_not_register_a_partial_domain_use(cached_domain):
-    worker, domain, resources, args = cached_domain
+    worker, domain, resources, writer, args = cached_domain
     native = MagicMock()
     with pytest.raises(ValueError, match="not a live allocation"):
-        Orchestrator(native, worker).submit_next_level_group(object(), [args, args], None, workers=[0, 1])
+        Orchestrator(native, worker).submit_next_level_group(writer, [args, args], None, workers=[0, 1])
     native.submit_next_level_group.assert_not_called()
     assert resources.retained_domain_uses == {}
     assert domain._run_uses == {}
@@ -86,7 +83,7 @@ def test_rejected_group_does_not_register_a_partial_domain_use(cached_domain):
 def test_backend_release_does_not_hold_domain_lock_while_waiting_for_provenance(
     cached_domain, monkeypatch, release_path
 ):
-    worker, domain, resources, _args = cached_domain
+    worker, domain, resources, _writer, _args = cached_domain
     worker._worker = MagicMock()
     if release_path == "retire_last_use":
         worker._use_domain(domain)
@@ -127,7 +124,7 @@ def test_backend_release_does_not_hold_domain_lock_while_waiting_for_provenance(
 
 
 def test_failed_predecessor_revokes_new_submissions_while_successor_keeps_backing(cached_domain, monkeypatch):
-    worker, domain, successor, args = cached_domain
+    worker, domain, successor, _writer, args = cached_domain
     first = worker_mod._RunResources()
     for resources in (first, successor):
         worker._building_run_resources = resources
