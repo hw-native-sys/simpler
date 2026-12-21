@@ -1,0 +1,341 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Exclusive preparation and replay of local WSE SRAM operands."""
+
+from __future__ import annotations
+
+import threading
+from contextlib import ExitStack, contextmanager
+from typing import TYPE_CHECKING, Literal
+from weakref import ReferenceType, WeakKeyDictionary, ref
+
+from ..device_memory import FixedDeviceMemory
+from ..task_interface import TaskArgs, TensorArgType
+from ..worker import RunReclamationUnconfirmed
+from ._view import SramOperand, resolve, revalidate, validate_writes
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+    from ..buffer import FixedMemoryAddress
+    from ..task_interface import Tensor
+    from ..worker import RunHandle, Worker
+    from ._view import OperandRole
+
+
+_lock = threading.Lock()
+_owners: WeakKeyDictionary[Worker, ReferenceType[SramBinding] | None] = WeakKeyDictionary()
+
+
+def _owner(worker: Worker) -> SramBinding | None:
+    if worker not in _owners:
+        return None
+    owner = _owners[worker]
+    if owner is None:
+        raise RuntimeError("WSE Run cleanup is unconfirmed, Worker teardown required")
+    return owner()
+
+
+class SramBinding:
+    """Plan under exclusive ownership. Successful context exit finishes H2D."""
+
+    def __init__(self, worker: Worker):
+        self._worker = worker
+        self._state = "new"
+        self._resources = ExitStack()
+        self._roles: dict[SramOperand, OperandRole | None] = {}
+        self._init_writes: dict[SramOperand, bytes | None] = {}
+        self._indirect_inputs: dict[SramOperand, tuple[int, TaskArgs]] = {}
+        self._run: RunHandle | None = None
+        self._reclaimed = False
+
+    @property
+    def worker(self) -> Worker:
+        return self._worker
+
+    def _require_idle(self) -> None:
+        if self._state == "running" and self._reclaimed and self._run is not None and self._run.finalized:
+            return
+        raise RuntimeError("WSE Worker is busy or Run cleanup is unconfirmed")
+
+    def __enter__(self) -> SramBinding:
+        worker = self.worker
+        config = worker._config
+        if (
+            worker.level != 3
+            or config.get("platform") != "wsesim"
+            or config.get("runtime") != "host_build_graph"
+            or not config.get("device_ids")
+        ):
+            raise ValueError("SRAM preparation requires a local L3 wsesim host_build_graph Worker")
+        with _lock:
+            if self._state != "new":
+                raise RuntimeError("cannot re-enter an SRAM binding")
+            previous = _owner(worker)
+            if previous is not None:
+                previous._require_idle()
+                previous._state = "closed"
+            self._state = "acquiring"
+            _owners[worker] = ref(self)
+        try:
+            if previous is not None:
+                previous._resources.close()
+            if not isinstance(worker.device_memory(worker_id=0), FixedDeviceMemory):
+                raise ValueError("SRAM preparation requires local fixed memory")
+            self._planner = threading.get_ident()
+            self._state = "planning"
+            return self
+        except BaseException:
+            self._release()
+            raise
+
+    def _planning(self, view: SramOperand | None = None) -> None:
+        if self._state != "planning" or self._planner != threading.get_ident():
+            raise RuntimeError("SRAM registration requires the active preparation context")
+        with _lock:
+            if _owner(self.worker) is not self:
+                raise RuntimeError("inactive SRAM binding")
+        if view is not None and view not in self._roles:
+            raise ValueError("SRAM view belongs to a different binding")
+
+    def callback(self, fn: Callable, *args) -> None:
+        """Release an owned resource on failure, close or replacement."""
+        self._planning()
+        self._resources.callback(fn, *args)
+
+    def view(self, tensor: Tensor, *, child: int, core: int, address: FixedMemoryAddress) -> SramOperand:
+        """Resolve a writable view without reserving its contents for a role."""
+        self._planning()
+        if address is None:
+            raise ValueError("a neutral SRAM view requires the original writable address")
+        view = resolve(self.worker, tensor, child, core, address)
+        self._roles[view] = None
+        return view
+
+    def input(
+        self,
+        tensor: Tensor | SramOperand,
+        *,
+        child: int | None = None,
+        core: int | None = None,
+        address: FixedMemoryAddress | None = None,
+        data: bytes | Literal[0] | None = None,
+    ) -> SramOperand:
+        """Protect existing input bytes or initialize a writable input."""
+        return self._register("input", tensor, child, core, address, data)
+
+    def output(
+        self,
+        tensor: Tensor | SramOperand,
+        *,
+        child: int | None = None,
+        core: int | None = None,
+        address: FixedMemoryAddress | None = None,
+        data: bytes | Literal[0] | None = None,
+    ) -> SramOperand:
+        """Declare a writable result, optionally with initial contents."""
+        return self._register("output", tensor, child, core, address, data)
+
+    def workspace(
+        self,
+        tensor: Tensor | SramOperand,
+        *,
+        child: int | None = None,
+        core: int | None = None,
+        address: FixedMemoryAddress | None = None,
+        data: bytes | Literal[0] | None = None,
+    ) -> SramOperand:
+        """Declare temporary storage, optionally with initial contents."""
+        return self._register("workspace", tensor, child, core, address, data)
+
+    def _register(
+        self,
+        role: OperandRole,
+        tensor: Tensor | SramOperand,
+        child: int | None,
+        core: int | None,
+        address: FixedMemoryAddress | None,
+        data: bytes | Literal[0] | None,
+    ) -> SramOperand:
+        if isinstance(tensor, SramOperand):
+            view = tensor
+            self._planning(view)
+            if child is not None or core is not None or address is not None:
+                raise ValueError("an SRAM operand already specifies its placement")
+            if self._roles[view] is not None:
+                raise ValueError("SRAM operand already has a role")
+        else:
+            self._planning()
+            if child is None or core is None:
+                raise ValueError("SRAM tensor requires child and core")
+            if address is None and (role != "input" or data is not None):
+                raise ValueError("only an existing input can omit the writable address")
+            view = resolve(self.worker, tensor, child, core, address)
+
+        if data is not None:
+            if not view.contiguous:
+                raise ValueError("SRAM initialization requires a contiguous target")
+            if type(data) is int and data == 0:
+                self._init_writes[view] = None
+            elif isinstance(data, bytes) and len(data) == view.nbytes:
+                self._init_writes[view] = data
+            else:
+                raise ValueError("expected integer 0 or packed bytes matching the SRAM view length")
+        self._roles[view] = role
+        return view
+
+    def indirect_input(self, view: SramOperand) -> None:
+        """Pin an indirectly read operand for each Run without assigning a role."""
+        self._planning(view)
+        if view not in self._indirect_inputs:
+            args = TaskArgs()
+            args.add_tensor(view.tensor, TensorArgType.INPUT)
+            self._indirect_inputs[view] = (view.child, args)
+
+    def _validate(self) -> None:
+        for view in self._roles:
+            revalidate(self.worker, view)
+
+    def _initialize(self) -> None:
+        self._validate()
+        if self._roles:
+            validate_writes(self.worker, self._roles, self._init_writes)
+        if not self._init_writes:
+            return
+
+        # Each synchronous copy finishes reading the staging buffer before its next use.
+        host = self.worker.create_buffer(max(view.nbytes for view in self._init_writes))
+        try:
+            for view, data in self._init_writes.items():
+                assert view.address is not None
+                size = view.nbytes
+                host.host_view()[:size] = bytes(size) if data is None else data
+                self.worker.copy_to(view.address, host, nbytes=size)
+        finally:
+            self.worker.release_buffer(host)
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._planning()
+        self._state = "preparing"
+        if exc_type is not None:
+            self._release()
+            return
+        try:
+            self._initialize()
+        except BaseException:
+            self._release()
+            raise
+        self._init_writes.clear()
+        self._state = "ready"
+
+    def _quarantine(self) -> None:
+        # Quarantine must outlive this binding, even when submit returned no handle.
+        with _lock:
+            _owners[self.worker] = None
+            self._state = "quarantined"
+
+    def _cleanup_failed(self) -> bool:
+        with self.worker._hierarchical_start_cv:
+            return self.worker._ordered_cleanup_error is not None
+
+    def _completed(self, error: BaseException | None) -> None:
+        if isinstance(error, RunReclamationUnconfirmed) or self._cleanup_failed():
+            self._quarantine()
+            return
+        with _lock:
+            self._reclaimed = True
+
+    def _submission_failed(self, graph: Callable) -> None:
+        # An interrupted cancellation can leave the accepted graph without
+        # a public handle or a completion callback. Its keepalive owns us.
+        if self._state == "quarantined":
+            return
+        if not self._reclaimed:
+            with self.worker._hierarchical_start_cv:
+                for handle in self.worker._accepted_run_handles:
+                    keepalive = handle._keepalive
+                    if keepalive and keepalive[0] is graph:
+                        self._run = handle
+                        self._state = "interrupted"
+                        return
+            if self._cleanup_failed():
+                self._quarantine()
+                return
+        self._release()
+
+    def launch(self, root: Callable) -> RunHandle:
+        """Submit one native root. The returned handle owns the wait protocol."""
+        with _lock:
+            if _owner(self.worker) is not self:
+                raise RuntimeError("inactive SRAM binding")
+            if self._state != "ready":
+                self._require_idle()
+            self._state = "launching"
+
+        def graph(orch, args, config):
+            if self._indirect_inputs:
+                orch._retain_device_inputs(tuple(self._indirect_inputs.values()))
+            root(orch, args, config)
+
+        try:
+            # The completion callback precedes terminal publication. After
+            # _require_idle observes finalized, the cached outcome is immutable.
+            if self._run is not None and self._run._error is not None:
+                raise RuntimeError("previous WSE Run failed; prepare a new SRAM binding") from self._run._error
+            self._validate()
+            self._reclaimed = False
+            self._run = self.worker.submit(graph, completion_callback=self._completed)
+            self._state = "running"
+            return self._run
+        except BaseException:
+            self._submission_failed(graph)
+            raise
+
+    def _release(self) -> None:
+        try:
+            self._init_writes.clear()
+            self._resources.close()
+        finally:
+            with _lock:
+                self._state = "closed"
+                del _owners[self.worker]
+
+    def close(self) -> None:
+        """Wait out interrupted submission cleanup or retire an idle binding."""
+        with _lock:
+            if self._state == "closed":
+                return
+            if _owner(self.worker) is not self:
+                raise RuntimeError("inactive SRAM binding")
+            pending = self._run if self._state == "interrupted" else None
+            if pending is None and self._state != "ready":
+                self._require_idle()
+            self._state = "closing"
+        if pending is not None:
+            try:
+                pending._wait_for_handoff()
+                if not pending.finalized:
+                    raise RuntimeError("WSE Run cleanup is unconfirmed")
+            except BaseException:
+                with _lock:
+                    if self._state == "closing":
+                        self._state = "interrupted"
+                raise
+            if pending._finalization_abandoned or self._cleanup_failed():
+                self._quarantine()
+                raise RuntimeError("WSE Run cleanup is unconfirmed, Worker teardown required")
+        self._release()
+
+
+@contextmanager
+def exclusive(worker: Worker) -> Iterator[None]:
+    """Serialize other native operations with preparation and Run cleanup."""
+    with SramBinding(worker) as binding:
+        yield
+    binding.close()
