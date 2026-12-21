@@ -2431,13 +2431,12 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
     return true;
 }
 
-inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t offset, uint64_t image_bytes) {
-    if (cfg.aiv_per_cluster != 2 || offset < sizeof(PercounterControl) || offset % alignof(CalendarRangeHeader) != 0 ||
-        offset > image_bytes || image_bytes - offset < sizeof(CalendarRangeHeader)) {
+inline __aicore__ void
+percounter_calendar_loop(const LaneConfig &cfg, const __gm__ CalendarRangeHeader *calendar, uint64_t capacity) {
+    if (cfg.aiv_per_cluster != 2 || calendar == nullptr || capacity < sizeof(CalendarRangeHeader)) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
         return;
     }
-    const auto *calendar = scheduler_state_at<CalendarRangeHeader>(cfg.control, offset);
     const auto *image = reinterpret_cast<const __gm__ uint8_t *>(calendar);
     const uint64_t bytes = calendar->execution_bytes;
     const uint32_t workers = calendar->worker_count;
@@ -2446,8 +2445,8 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t 
     const uint32_t worker =
         lane_index == 0 ? cluster : cfg.cluster_count + cluster * cfg.aiv_per_cluster + lane_index - 1;
     const auto *lanes = percounter_calendar_table<CalendarLane>(image, bytes, calendar->lanes_offset, workers);
-    if (bytes > image_bytes - offset || workers != cfg.cluster_count * PLATFORM_CORES_PER_BLOCKDIM ||
-        worker >= workers || lanes == nullptr) {
+    if (bytes > capacity || workers != cfg.cluster_count * PLATFORM_CORES_PER_BLOCKDIM || worker >= workers ||
+        lanes == nullptr) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
         return;
     }

@@ -231,6 +231,30 @@ inline __aicore__ int32_t percounter_order_block_num(uint64_t entry) {
     return static_cast<int32_t>((entry >> PERCOUNTER_ORDER_BLOCK_NUM_SHIFT) & PERCOUNTER_ORDER_BLOCK_MASK);
 }
 
+// A synchronous launch carries only the fields needed to initialize its workspace,
+// its terminal notification targets and the bound, immutable Calendar rows.
+struct CalendarSink {
+    uint64_t address;
+    uint64_t target;
+};
+
+struct alignas(64) CalendarLaunch {
+    uint64_t workspace_bytes;
+    uint64_t async_groups_offset;
+    uint64_t async_entries_offset;
+    uint64_t sdma_guards_offset;
+    uint64_t argument_base_field;
+    uint64_t max_sync_blocks[3];
+    uint64_t mix_task_count;
+    uint64_t sink_count;
+    uint64_t calendar_bytes;
+
+    static constexpr uint64_t rows_offset(uint64_t sinks) {
+        return (sizeof(CalendarLaunch) + sinks * sizeof(CalendarSink) + 63) & ~uint64_t{63};
+    }
+};
+static_assert(sizeof(CalendarLaunch) == 128);
+
 struct alignas(128) PercounterControl {
     uint64_t task_count;
     // Top-level sinks: the tasks no task in the table consumes. Every task
@@ -288,7 +312,11 @@ struct alignas(128) PercounterControl {
     uint64_t task_timing_offset;  // Optional task-timing tail with one private row per lane.
     // Address of tasks.initial_storage, read once after START. Zero selects absolute Calendar references.
     uint64_t argument_base_field;
-    // The host upload clears these before either processor starts, including on replay.
+    // Borrowed after START. Zero selects the writable Calendar in the workspace.
+    uint64_t packet_calendar;
+    uint64_t packet_calendar_bytes;
+    uint64_t packet_sinks;
+    // Workspace publications clear these slots. Packet launches use the shared worker allocation.
     alignas(64) uint32_t rejected_exit[PLATFORM_MAX_CORES];
     // Published by AICPU before START; untouched by AICore Scalar DCache before START
     // so cached post-START reads observe topology and timeout without extra DCCI or bypass loads.
@@ -319,5 +347,19 @@ static_assert(
     std::is_trivially_copyable_v<kernel_validation::Failure> && std::is_standard_layout_v<kernel_validation::Failure>
 );
 static_assert(std::is_trivially_copyable_v<PercounterControl> && std::is_standard_layout_v<PercounterControl>);
+
+inline __aicore__ const __gm__ CalendarRangeHeader *calendar_header_at(const __gm__ PercounterControl *control) {
+    if (control->packet_calendar) return reinterpret_cast<const __gm__ CalendarRangeHeader *>(control->packet_calendar);
+    return reinterpret_cast<const __gm__ CalendarRangeHeader *>(
+        reinterpret_cast<const __gm__ uint8_t *>(control) + control->calendar_offset
+    );
+}
+
+inline __aicore__ uint64_t calendar_capacity(const __gm__ PercounterControl *control) {
+    if (control->packet_calendar) return control->packet_calendar_bytes;
+    const auto offset = control->calendar_offset;
+    if (offset < sizeof(*control) || offset % alignof(CalendarRangeHeader) || offset > control->image_bytes) return 0;
+    return control->image_bytes - offset;
+}
 
 }  // namespace simpler::percounter

@@ -44,8 +44,7 @@ static bool direct_task_image(const capture_test::CapturedCpuLaunch &cpu) {
            ref.image_offset >= cpu.prefix_bytes && ref.image_offset < cpu.image_bytes;
 }
 
-static void
-check_indirect_submission(const capture_test::CapturedSubmission &submission, uint64_t table, bool recorded) {
+static void check_indirect_submission(const capture_test::CapturedSubmission &submission, uint64_t table) {
     const auto &cpu = submission.cpu_launches.front();
     const auto &words = cpu.argument_words;
     const auto scalar = std::find(words.begin(), words.end(), table);
@@ -61,33 +60,16 @@ check_indirect_submission(const capture_test::CapturedSubmission &submission, ui
     );
     require(submission.launches.size() == 1, "calendar-launch");
     const auto &launch = submission.launches.front();
-    uint64_t d2d_bytes = 0, h2d_bytes = 0;
-    bool calendar_published = false, copied_body = false;
-    for (size_t i = 0; i < submission.publications.size(); ++i) {
-        const auto &copy = submission.publications[i];
-        const auto destination = reinterpret_cast<uintptr_t>(copy.destination);
-        // The former image-body copy started just beyond the writable header.
-        // Calendar storage is separate and still needs its ordered publication.
-        if (destination == cpu.working_address + HBG_SNAPSHOT_HEADER_BYTES) copied_body = true;
-        if (copy.source_kind == capture_test::PublicationSource::Host) {
-            h2d_bytes += copy.bytes;
-            continue;
-        }
-        d2d_bytes += copy.bytes;
-        if (i < launch.publication_count && launch.worker_context_base >= destination &&
-            launch.worker_context_base - destination < copy.bytes)
-            calendar_published = true;
-    }
-    require(!copied_body, "no-image-body-copy");
-    if (recorded) {
-        require(h2d_bytes == 0, "no-captured-metadata-h2d");
-        require(calendar_published && d2d_bytes > 0, "captured-calendar-d2d");
-    }
     std::printf(
-        "inline_image_bytes=%llu prefix_bytes=%llu metadata_d2d_bytes=%llu\n",
+        "inline_image_bytes=%llu prefix_bytes=%llu packet_calendar_offset=%llu metadata_copies=%zu\n",
         static_cast<unsigned long long>(cpu.image_bytes), static_cast<unsigned long long>(cpu.prefix_bytes),
-        static_cast<unsigned long long>(d2d_bytes)
+        static_cast<unsigned long long>(launch.packet_calendar_offset), submission.publications.size()
     );
+    require(
+        launch.worker_context_base && launch.packet_calendar_offset && launch.packet_calendar_offset < cpu.image_bytes,
+        "inline-calendar"
+    );
+    require(submission.publications.empty(), "no-metadata-copies");
 }
 
 static void replay(aclmdlRI model, aclrtStream caller, const char *label = nullptr) {
@@ -191,6 +173,11 @@ int main(int argc, char **argv) {
     auto ctx = create_device_context();
     require(ctx != nullptr, "context");
     CallConfig config{};
+    const bool indirect = scenario == 17;
+    const bool a5 = std::strcmp(get_platform(), "a5") == 0;
+    // Isolate the publication path from Calendar training, including eager B.
+    if (a5 && (scenario == 12 || scenario == 13 || indirect))
+        config.calendar_pgo_mode = CallConfig::kCalendarPgoDisabled;
     const RuntimeEnv capacity{};
     check(
         simpler_kernel_mode_init(
@@ -212,10 +199,14 @@ int main(int argc, char **argv) {
     );
     int32_t host_control = scenario == 6 ? 13 : 3;
     const uint32_t control_shape[]{1};
-    args.add_tensor(
-        make_tensor_external(&host_control, control_shape, 1, DataType::INT32, AddressSpace::HOST, TensorTransfer::NONE)
-    );
-    const bool indirect = scenario == 17;
+    if (a5 && scenario == 13) {
+        // A device predicate needs writable Calendar state for the boot fault injection.
+        args.add_tensor(args.tensor(0));
+    } else {
+        args.add_tensor(make_tensor_external(
+            &host_control, control_shape, 1, DataType::INT32, AddressSpace::HOST, TensorTransfer::NONE
+        ));
+    }
     // Two independent device tables survive until model destruction. The
     // Host scratch word can be reused after each synchronous publication.
     uint64_t address = 0;
@@ -250,7 +241,7 @@ int main(int argc, char **argv) {
         return eager_args;
     };
     uint64_t next_generation = 1;
-    if (scenario == 14 && std::strcmp(get_platform(), "a5") == 0) {
+    if (scenario == 14 && a5) {
         // The interleaved eager run uses the warm bucket and shared workspace.
         NativeRunDescriptor warmup{};
         warmup.generation = next_generation++;
@@ -316,7 +307,7 @@ int main(int argc, char **argv) {
             // Only the explicit HBG Graph adds a Graph section to the captured launch.
             require((submission.cpu_launches.front().graph_bytes != 0) == (scenario == 2), "kernel-graph-section");
         }
-        if (indirect) check_indirect_submission(submission, reinterpret_cast<uint64_t>(tables), true);
+        if (indirect) check_indirect_submission(submission, reinterpret_cast<uint64_t>(tables));
         capture_test::check_publications(scenario, submission);
         if (scenario == 4) {
             const int rc = simpler_submit_run_on_stream(ctx, run, caller);
@@ -507,8 +498,7 @@ int main(int argc, char **argv) {
                 const auto &original = submission.cpu_launches.front();
                 const auto &eager = eager_submission.cpu_launches.front();
                 require(direct_task_image(eager), "direct-b-image");
-                if (indirect)
-                    check_indirect_submission(eager_submission, reinterpret_cast<uint64_t>(tables) + bytes, record_b);
+                if (indirect) check_indirect_submission(eager_submission, reinterpret_cast<uint64_t>(tables) + bytes);
                 if (same_size) {
                     require(eager.image_bytes == original.image_bytes, "same-size-image");
                     require(

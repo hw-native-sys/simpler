@@ -576,8 +576,9 @@ resolve_dispatch_predicate(OrchestratorState *orch, const CoreTaskPredicate &pre
     return true;
 }
 
-// Check both the descriptor and its backing in this bind. Packed output slots
-// include padding, so a narrower shape may leave the same allocation size.
+// Packed output slots include padding, so the view must fit the current logical output.
+// Task IDs and virtual addresses repeat across binds. These checks cannot distinguish
+// a saved view from a fresh one with the same geometry and backing.
 static bool valid_indirect_view(OrchestratorState &orch, const simpler::hbg::Tensor &view) {
     const uint64_t element_size = get_element_size(view.dtype);
     if (!view.is_device_memory() || view.ndims == 0 || view.ndims > MAX_TENSOR_DIMS || element_size == 0 ||

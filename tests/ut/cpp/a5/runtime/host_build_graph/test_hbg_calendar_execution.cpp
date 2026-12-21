@@ -726,6 +726,45 @@ TEST(CalendarLifecycle, LateWorkerAcknowledgesRejectionWithoutCalendarControl) {
     EXPECT_EQ(request, 0u);
 }
 
+struct PacketAdmissionTestClock {
+    static inline thread_local std::function<uint64_t()> now;
+};
+
+TEST(CalendarLifecycle, PacketAdmissionUsesTheConfiguredTimeoutWhileWaitingForStart) {
+    const auto check = [](int32_t timeout_ms, int32_t start_ms, PercounterAdmission expected) {
+        SCOPED_TRACE(testing::Message() << "timeout_ms=" << timeout_ms << " start_ms=" << start_ms);
+        PercounterControl control{};
+        control.scheduler_timeout_cycles = 1;  // The packet workspace can still hold a prior run's timeout.
+        alignas(32) uint32_t signal = 1;
+        uint32_t start = 0, exit = 0;
+        int32_t elapsed_ms = 0;
+        PacketAdmissionTestClock::now = [&] {
+            if (elapsed_ms == start_ms) {
+                EXPECT_EQ(control.lane_error, 0U);
+                signal = 2;
+            } else if (elapsed_ms == 2 * start_ms) {
+                EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT));
+                signal = 3;
+            }
+            return static_cast<uint64_t>(elapsed_ms++) * (PLATFORM_PROF_SYS_CNT_FREQ / 1000);
+        };
+        const auto result = percounter_wait_for_admission<PacketAdmissionTestClock>(
+            &control, 0, nullptr, signal, 1, &start, nullptr, &exit, scheduler_timeout_cycles_from_ms(timeout_ms)
+        );
+        PacketAdmissionTestClock::now = {};
+        EXPECT_EQ(result, expected);
+        const bool admitted = expected == PercounterAdmission::Start;
+        EXPECT_EQ(start, admitted ? 2U : 0U);
+        EXPECT_EQ(exit, admitted ? 0U : 3U);
+        EXPECT_EQ(control.lane_error, admitted ? 0U : static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT));
+    };
+    constexpr int32_t delayed_start = SCHEDULER_TIMEOUT_MS * 3 / 2;
+    check(SCHEDULER_TIMEOUT_MS * 2, delayed_start, PercounterAdmission::Start);
+    check(0, delayed_start, PercounterAdmission::Retire);
+    check(0, SCHEDULER_TIMEOUT_MS / 2, PercounterAdmission::Start);
+    check(SCHEDULER_TIMEOUT_MS / 4, SCHEDULER_TIMEOUT_MS / 2, PercounterAdmission::Retire);
+}
+
 TEST(CalendarLifecycle, WatchdogStillWaitsForThisLaunchToRejectTheWorker) {
     PercounterControl control{};
     control.scheduler_timeout_cycles = 1;
@@ -848,7 +887,7 @@ TEST(CalendarSync, SingleGraphCreditsAnIdleLaneWithoutAnyBoundaries) {
     cfg.cluster_count = 1;
     cfg.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
     cfg.bind_ssbuf(&cluster);
-    percounter_calendar_loop(cfg, offset, sizeof(image));
+    percounter_calendar_loop(cfg, &image.calendar, sizeof(image) - offset);
     EXPECT_EQ(image.control.lane_error, 0U);
     EXPECT_EQ(progress, 1U);
 }

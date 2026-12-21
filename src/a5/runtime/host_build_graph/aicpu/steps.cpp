@@ -191,8 +191,7 @@ void AicpuExecutor::run_oneshot_partition(
 ) {
     auto *control = simpler::percounter::percounter_control(runtime);
     auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
-    const auto *calendar =
-        scheduler_state_at<simpler::percounter::CalendarRangeHeader>(control, control->calendar_offset);
+    const auto *calendar = simpler::percounter::calendar_header_at(control);
     auto *graph_prepare =
         control->graph_invocation_count != 0 && simpler::percounter::valid_calendar_graph_prepare_region(control) ?
             simpler::percounter::percounter_region<simpler::percounter::PercounterGraphPrepare>(

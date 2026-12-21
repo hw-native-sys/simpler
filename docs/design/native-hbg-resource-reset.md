@@ -17,9 +17,8 @@ Onboard Program and Kernel normally deliver the runtime descriptor and initial
 image in the AICPU launch. AICPU resolves both sections from checked offsets in
 the RTS-delivered packet. Native admission and image restoration
 initialize the writable state before schedulers start consuming the image.
-Caller-stream ordering also applies to prerequisite copies such as the A5
-scheduler state. A recorded model can run repeatedly or be destroyed before
-its first execution.
+The caller stream also orders any separate scheduler publications.
+A recorded model can run repeatedly or be destroyed before its first execution.
 
 On A2/A3, the AICPU entry restores the runtime and shared headers and binds the
 initial task table directly to the RTS snapshot. During attachment, AICPU
@@ -46,18 +45,28 @@ including the scheduler error state. AICPU restores and flushes it on every
 launch. A nonempty image carries one `HbgImageReference` for
 `tasks.initial_storage`. AICPU patches that field to the actual RTS task
 table address. Task records, fan-in lists, tensor descriptors and the scalar
-pool stay read-only in the launch packet. A5 reserves GM for the header and
-one writable `CalendarTaskBinding` per task. For each ordinary task, AICPU
-builds a GM argument vector with pointers to the delivered tensor descriptors
-and scalars passed by value. A Graph shell initializes only its execution
-workspace. The Graph materializer binds child arguments there.
+pool stay read-only in the launch packet.
 
-A5 stages the Calendar tables and optional sample request separately in
-scheduler storage. For caller-owned Kernel runs, prepare can upload a
-snapshot of the prerequisites once from pinned memory. Eager execution and
-each replay restore those regions by D2D on the caller stream before the
-fork. The task image stays in the packet. The same snapshot helper also
-supports fully mutable, unreferenced images. In that case it appends the
+For up to 65,535 ordinary Tensor pointers per launch, RTS fills the pointer
+slots in the packet's argument vectors. Above that limit AICPU builds
+the vectors in GM before START. This fallback and Graph shells require
+`CalendarTaskBinding` slots indexed by task ID. The Graph materializer binds
+child arguments in invocation storage. A fully relocated image without Graph
+shells needs only the shared header in its task workspace.
+
+Calendar placement is independent of the relocation count. For an eligible
+[static run](../../src/a5/runtime/host_build_graph/README.md#onboard-task-arguments-and-acl-graph-replay),
+`packet_calendar_offset` locates `CalendarLaunch` relative to the start of
+the shared-memory image. Completion targets and bound Calendar rows follow it.
+Before START the AICPU leader validates the layout, initializes the GM
+`PercounterControl`, clears SDMA guards and binds the delivered tables.
+The task image and Calendar require no separate H2D or D2D copy.
+
+A zero offset selects a Calendar in scheduler storage. For caller-owned
+Kernel runs, prepare can upload a snapshot of the prerequisites once from
+pinned memory. Eager execution and each replay restore those regions by D2D
+on the caller stream before the fork. The task image stays in the packet.
+For fully mutable, unreferenced images, the snapshot helper appends the
 image body to the snapshot, restores it last and leaves the first 128 bytes
 in the packet for AICPU.
 
@@ -70,18 +79,20 @@ pinned allocation fails, the stream copies prerequisites from pinned Host
 sources and RTS carries the full image. Release errors and failures after
 an upload attempt fail preparation.
 
-AICPU prepares the startup rows before START and streams later segments as
-the lanes execute. The initializer holds the packet until all callbacks
-finish using it.
-Each replay on either platform starts from the snapshot recorded for that launch.
-RTS retains the packet and the submission generation retains the copy sources
-through all recorded and in-flight uses.
+For Graph runs, AICPU prepares startup rows before START and streams later
+segments as lanes execute. RTS delivers the recorded image on each replay.
+The submission generation retains copy sources through all recorded and
+in-flight uses. The initializer holds the packet until all callbacks finish
+using it. After START, A5 records a retirement timeout as an error. AICPU
+keeps the packet alive until outstanding readers acknowledge EXIT or device
+recovery stops execution.
 
 | Region | Preserved information | Per-execution state |
 | ------ | --------------------- | ------------------- |
 | Graph/task descriptions | Task topology, arguments, tensor/scalar bindings, shape, attributes and initial task kind | Scheduling progress and temporary execution links |
 | A2/A3 shared task table | Used task count and prepared initial state for each task | Completion bytes, block claims, wake/early-dispatch lists and payload progress |
-| A5 task bindings | Stable GM slot per task | Kernel arguments and predicate for ordinary tasks, execution state for Graph shells |
+| A5 task arguments | Packed vectors and descriptors or source pools | RTS pointer relocation, fallback GM bindings and Graph shell state |
+| A5 Calendar | Bound rows and completion targets | GM control, topology, progress and Graph execution rows |
 | Shared header | Layout and prepared bindings | Scheduler error bitmap, code and reporting thread |
 | Runtime entry | Callable/code owners and prepared resources | Completion gate, initialization/classification counters and readiness flags |
 | Handshake | Core identity/report payload for observation | Report-valid and READY markers after acknowledged retirement |
@@ -115,12 +126,18 @@ in disjoint thread partitions; all participants reach the reset and classificati
 barriers even when attachment fails. A5 uses
 `SharedMemoryHeader::reset_execution_state` for its serial reset.
 
-A5 resident HBG has a different startup path. Before READY, Core can read stable
-configuration but must not consume a previous invocation's mutable error as its
-own. A recorded context-wait timeout is reported only against the context made
-available for this invocation. Initialization failure reports through its own
-owner and retirement path. A bounded watchdog is not permission to overwrite a
-context still used by a Core.
+On A5, a lane with a Calendar in the packet uses the bootstrap MIX flag
+during discovery. START publishes the current control block and its borrowed
+packet addresses. Only then can the lane read control, bind the Calendar and
+report a pending admission timeout. For a Calendar published in GM, discovery
+can overlap reads of stable scheduler metadata. Both paths wait for START
+before reading the task argument base.
+
+If discovery fails, AICPU posts EXIT requests before broadcasting EXIT.
+Packet launches use `RuntimeSharedState::rejected_exit`, cleared once per
+allocation. GM publication clears `PercounterControl::rejected_exit` on
+each execution. A rejected lane clears its matching request and withdraws
+its report. Its missing register window still leaves retirement unproved.
 
 AICPU invalidates a Core's report and READY marker only after acknowledged
 retirement establishes that the Core has finished the relevant report writes.
@@ -189,8 +206,8 @@ Successful metadata staging seals the owned image; no caller may rewrite its
 const prepared source before submission. A later prepare reacquires writable
 staging. Ordinary caller-owned metadata is still snapshotted by copying.
 Publication fills the prefix, descriptor, binding and reference table and keeps
-the allocation alive in `KernelArgsHelper` until the run view is released.
-Neither execution entry signature nor the RTS packet layout changes.
+the Host allocation alive in `KernelArgsHelper` until the run view is released.
+On A5 the Host translates Tensor relocations to packet-relative offsets for RTS.
 
 The internal HostApi staging request carries the actual reference count. WSE
 and simulator paths retain their ordinary staging behavior.

@@ -64,6 +64,59 @@ TEST_F(LaunchEntryArgs, PublishedGenerationFollowsTheSharedStateAllocation) {
     }
 }
 
+TEST_F(LaunchEntryArgs, PacketCalendarSharesRejectionSlotsWithBothKernelsAndStartupAbort) {
+    alignas(64) std::array<unsigned char, 256> image{}, working{};
+    const HostMetadataRegion region{working.data(), image.data(), image.size(), true};
+    ASSERT_EQ(slot.staged_launch_metadata.prepare(&region, 1, true), 0);
+    auto &bootstrap = runtime.dev.scheduler_bootstrap;
+    EXPECT_EQ(bootstrap.packet_calendar_offset, 0U);
+    EXPECT_EQ(bootstrap.packet_requires_mix_init, 0U);
+    runtime.set_aicpu_launch_count(1);
+    helper.args.regs = 1;
+    bootstrap.packet_calendar_offset = HBG_SNAPSHOT_HEADER_BYTES;
+    bootstrap.packet_requires_mix_init = 1;
+    slot.scheduler_timeout_ms = 45000;
+    ASSERT_EQ(prepare(), 0);
+    constexpr uint64_t control_slots = 0x12340000;
+    runtime.publish_scheduler_bootstrap(0, 0, 0, control_slots);
+    EXPECT_EQ(bootstrap.packet_calendar_offset, 0U);
+    EXPECT_EQ(bootstrap.packet_requires_mix_init, 0U);
+    ASSERT_EQ(publish(), 0);
+
+    auto packet = copy_launch();
+    auto *args = static_cast<KernelArgs *>(packet.data());
+    RuntimeLaunchView view;
+    const auto *device = view.bind(*args);
+    ASSERT_NE(device, nullptr);
+    const auto *shared = reinterpret_cast<const unsigned char *>(slot.shared_state);
+    const auto *slots = shared + offsetof(RuntimeSharedState, rejected_exit);
+    const auto address = reinterpret_cast<uint64_t>(slots);
+    EXPECT_EQ(device->dev.scheduler_bootstrap.packet_calendar_offset, HBG_SNAPSHOT_HEADER_BYTES);
+    EXPECT_EQ(device->dev.scheduler_bootstrap.packet_requires_mix_init, 1U);
+    EXPECT_EQ(device->dev.scheduler_bootstrap.packet_timeout_ms, 45000);
+    EXPECT_EQ(device->dev.scheduler_bootstrap.rejected_exit_address, address);
+    AicoreRuntimePacket core{};
+    ASSERT_TRUE(helper.read_aicore_descriptor(core.descriptor));
+    EXPECT_EQ(std::memcmp(core.descriptor, &device->dev, sizeof(core.descriptor)), 0);
+    for (size_t i = 0; i < sizeof(RuntimeSharedState::rejected_exit); ++i)
+        ASSERT_EQ(slots[i], 0U);
+    EXPECT_EQ(shared[offsetof(RuntimeSharedState, teardown_gates)], kDeviceMark);
+
+    --args->runtime_section.packet_bytes;
+    EXPECT_EQ(view.bind(*args), nullptr);
+    ASSERT_NE(view.control_for_rejection(), nullptr);
+    EXPECT_EQ(view.control_for_rejection()->dev.scheduler_bootstrap.rejected_exit_address, address);
+
+    ASSERT_EQ(run_once(), 0);
+    auto ordinary = copy_launch();
+    const auto *next = view.bind(*static_cast<const KernelArgs *>(ordinary.data()));
+    ASSERT_NE(next, nullptr);
+    EXPECT_EQ(next->dev.scheduler_bootstrap.rejected_exit_address, control_slots);
+    EXPECT_EQ(next->dev.scheduler_bootstrap.packet_timeout_ms, 0);
+    EXPECT_EQ(rts.shared_initializations, 1);
+    EXPECT_EQ(rts.copies, 0);
+}
+
 TEST_F(LaunchEntryArgs, RuntimeDescriptorPrecedesGraphImageInTheSamePackage) {
     std::array<unsigned char, 128> graph_image{};
     graph_image.fill(0x3b);

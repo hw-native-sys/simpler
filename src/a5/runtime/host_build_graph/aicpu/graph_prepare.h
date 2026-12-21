@@ -71,7 +71,7 @@ inline bool validate_calendar_barrier_table_partition(
 ) {
     if (thread < 0 || threads <= 0 || thread >= threads) return false;
     if (calendar.barrier_count == 0) return true;
-    const uint64_t calendar_bytes = control->image_bytes - control->calendar_offset;
+    const uint64_t calendar_bytes = calendar_capacity(control);
     const uint64_t barrier_offset = calendar.barrier_kinds_offset;
     const uint64_t barrier_bytes = uint64_t{calendar.barrier_count} * sizeof(CalendarBarrierKind);
     if (barrier_offset < sizeof(calendar) || barrier_offset % alignof(CalendarBarrierKind) != 0 ||
@@ -441,9 +441,10 @@ inline bool validate_calendar_assembly(
 ) {
     if (header.worker_count > PLATFORM_MAX_CORES || header.worker_count > SCHEDULER_WORKER_CAPACITY ||
         header.source_bytes < sizeof(header) || header.execution_bytes < header.source_bytes ||
-        !calendar_span<uint8_t>(control->calendar_offset, header.execution_bytes, control->image_bytes) ||
+        header.execution_bytes > calendar_capacity(control) ||
         !calendar_span<CalendarLane>(header.lanes_offset, header.worker_count, header.source_bytes))
         return false;
+    if (control->packet_calendar && (header.has_deferred_tasks || header.sample_index_offset)) return false;
     if (control->graph_invocation_count == 0)
         return header.boundary_count == 0 && header.boundary_graphs_offset == 0 && header.graph_order_offset == 0 &&
                header.initial_graph_invocation == 0 && header.bootstrap_lane_cut == 0 && header.progress_notify == 0 &&
@@ -472,13 +473,68 @@ inline bool validate_calendar_assembly(
     return true;
 }
 
-inline bool validate_calendar_static_header(const Runtime *runtime, PercounterControl *control) {
-    if (runtime == nullptr || control == nullptr || control->graph_invocation_count != 0) return false;
-    const uint64_t offset = control->calendar_offset;
-    if (offset < sizeof(*control) || offset % alignof(CalendarRangeHeader) != 0 || offset > control->image_bytes ||
-        sizeof(CalendarRangeHeader) > control->image_bytes - offset)
+// The restoring callback owns this packet until the last reader retires.
+// Initialize only writable state. Calendar rows and sink targets stay in RTS.
+inline bool bind_calendar_launch(Runtime *runtime, PercounterControl *control) {
+    const uint64_t offset = runtime->dev.scheduler_bootstrap.packet_calendar_offset;
+    if (!offset) return true;
+    auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
+    const uint64_t bytes = runtime->dev.sm_image_bytes;
+    if (!header || runtime->dev.host_total_tasks <= 0 || runtime->dev.image_section.bytes == 0 ||
+        offset < sizeof(*header) || !calendar_span<CalendarLaunch>(offset, 1, bytes))
         return false;
-    const auto &header = *percounter_region<CalendarRangeHeader>(control, offset);
+    cache_invalidate_range(header, sizeof(*header));
+    const auto *tasks = header->tasks.initial_storage;
+    const auto count = static_cast<uint64_t>(runtime->dev.host_total_tasks);
+    if (!tasks || count > (offset - sizeof(*header)) / sizeof(*tasks)) return false;
+    const auto *base = reinterpret_cast<const uint8_t *>(tasks) + (offset - sizeof(*header));
+    if (reinterpret_cast<uintptr_t>(base) % alignof(CalendarLaunch) != 0) return false;
+    const auto *launch = reinterpret_cast<const CalendarLaunch *>(base);
+    cache_invalidate_range(launch, sizeof(*launch));
+    if (launch->sink_count > count) return false;
+    const uint64_t rows = CalendarLaunch::rows_offset(launch->sink_count);
+    const auto workers = static_cast<uint32_t>(runtime->get_worker_count());
+    const uint64_t clusters = workers / PLATFORM_CORES_PER_BLOCKDIM;
+    using Guard = pto2::resident::AsyncSdmaSubmissionGuard;
+    if (workers > SCHEDULER_WORKER_CAPACITY || workers == 0 || launch->calendar_bytes < sizeof(CalendarRangeHeader) ||
+        !calendar_span<uint8_t>(rows, launch->calendar_bytes, bytes - offset) ||
+        launch->sdma_guards_offset < sizeof(*control) ||
+        !calendar_span<Guard>(launch->sdma_guards_offset, clusters, launch->async_groups_offset) ||
+        !calendar_span<pto2::resident::AsyncGroupData>(
+            launch->async_groups_offset, workers, launch->async_entries_offset
+        ) ||
+        !calendar_span<DeferredCompletionEntry>(
+            launch->async_entries_offset, workers * PERCOUNTER_ASYNC_CAPACITY, launch->workspace_bytes
+        ))
+        return false;
+
+    *control = PercounterControl{};
+    control->task_count = control->table_task_count = control->graph_storage_count = count;
+    control->graph_storage_address = reinterpret_cast<uint64_t>(header + 1);
+    control->argument_base_field = launch->argument_base_field;
+    control->mix_task_count = launch->mix_task_count;
+    control->requires_mix_init = runtime->dev.scheduler_bootstrap.packet_requires_mix_init;
+    std::copy_n(launch->max_sync_blocks, 3, control->max_sync_blocks);
+    control->image_bytes = launch->workspace_bytes;
+    control->async_groups_offset = launch->async_groups_offset;
+    control->async_entries_offset = launch->async_entries_offset;
+    control->sdma_guards_offset = launch->sdma_guards_offset;
+    control->sink_count = launch->sink_count;
+    control->packet_sinks = reinterpret_cast<uint64_t>(launch + 1);
+    control->packet_calendar = reinterpret_cast<uint64_t>(base + rows);
+    control->packet_calendar_bytes = launch->calendar_bytes;
+    auto *guards = percounter_region<Guard>(control, launch->sdma_guards_offset);
+    std::memset(guards, 0, clusters * sizeof(Guard));
+    cache_flush_range(guards, clusters * sizeof(Guard));
+    cache_flush_range(control, sizeof(*control));
+    return true;
+}
+
+inline bool validate_calendar_static_header(const Runtime *runtime, PercounterControl *control) {
+    if (runtime == nullptr || control == nullptr || control->graph_invocation_count != 0 ||
+        calendar_capacity(control) < sizeof(CalendarRangeHeader))
+        return false;
+    const auto &header = *calendar_header_at(control);
     cache_invalidate_range(&header, sizeof(header));
     return header.worker_count != 0 && header.worker_count == static_cast<uint32_t>(runtime->get_worker_count()) &&
            validate_calendar_assembly(control, header) &&

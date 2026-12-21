@@ -21,6 +21,7 @@
 #include <runtime/rt.h>
 
 #include <cstring>
+#include <type_traits>
 
 #include "acl/acl.h"
 #include "acl/error_codes/rt_error_codes.h"
@@ -128,11 +129,10 @@ int reserve_slot_runtime_args(
         slot.workers_initialized = false;
     }
     if (!slot.workers_initialized) {
-        // Only the host-initialized handshake region is copied; AICPU owns gate initialization.
-        const int copy_rc = rtMemcpy(
-            slot.shared_state, sizeof(RuntimeSharedState::workers), host_runtime.get_workers(),
-            sizeof(RuntimeSharedState::workers), RT_MEMCPY_HOST_TO_DEVICE
-        );
+        // AICPU owns the teardown gates beyond the host-initialized prefix.
+        constexpr size_t bytes = offsetof(RuntimeSharedState, teardown_gates);
+        const auto *source = reinterpret_cast<const RuntimeSharedState *>(host_runtime.dev.shared_state_addr);
+        const int copy_rc = rtMemcpy(slot.shared_state, bytes, source, bytes, RT_MEMCPY_HOST_TO_DEVICE);
         if (copy_rc != 0) return copy_rc;
         slot.workers_initialized = true;
     }
@@ -240,14 +240,21 @@ void *KernelArgsHelper::launch_payload() {
 
 // Only the runtime that owns Graph/Image sections has those fields.
 // The descriptor snapshot sent to AICore and AICPU remains identical.
-template <typename Desc>
-static void set_hbg_launch_fields(
-    std::byte *descriptor, uint32_t graph_offset, LaunchImageSection image, uint64_t shared_state_generation
-) {
+template <typename Desc, typename Slot>
+static void
+set_hbg_launch_fields(std::byte *descriptor, uint32_t graph_offset, LaunchImageSection image, const Slot &slot) {
     if constexpr (sizeof(Desc) == RUNTIME_LAUNCH_DESCRIPTOR_BYTES) {
-        constexpr size_t generation_offset = offsetof(Desc, scheduler_bootstrap) +
-                                             offsetof(decltype(Desc::scheduler_bootstrap), shared_state_generation);
-        std::memcpy(descriptor + generation_offset, &shared_state_generation, sizeof(shared_state_generation));
+        auto *data = descriptor + offsetof(Desc, scheduler_bootstrap);
+        decltype(Desc::scheduler_bootstrap) bootstrap;
+        std::memcpy(&bootstrap, data, sizeof(bootstrap));
+        bootstrap.shared_state_generation = slot.shared_state_generation;
+        if (bootstrap.packet_calendar_offset != 0) {
+            bootstrap.packet_timeout_ms = slot.scheduler_timeout_ms;
+            using Shared = std::remove_pointer_t<decltype(slot.shared_state)>;
+            bootstrap.rejected_exit_address =
+                reinterpret_cast<uint64_t>(slot.shared_state) + offsetof(Shared, rejected_exit);
+        }
+        std::memcpy(data, &bootstrap, sizeof(bootstrap));
         std::memcpy(descriptor + offsetof(Desc, graph_section_offset), &graph_offset, sizeof(graph_offset));
         std::memcpy(descriptor + offsetof(Desc, image_section), &image, sizeof(image));
     }
@@ -355,8 +362,7 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
     }
     set_hbg_launch_fields<DeviceRuntimeLaunchDesc>(
         runtime_launch_image_.data(), graph_bytes == 0 ? 0 : static_cast<uint32_t>(payload_offset),
-        {static_cast<uint32_t>(image_offset), static_cast<uint32_t>(image_section_bytes)},
-        slot_->shared_state_generation
+        {static_cast<uint32_t>(image_offset), static_cast<uint32_t>(image_section_bytes)}, *slot_
     );
 
     const auto image_owner = launch_metadata_.execution_image_owner();

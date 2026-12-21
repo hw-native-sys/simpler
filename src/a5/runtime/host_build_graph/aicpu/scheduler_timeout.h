@@ -16,8 +16,4 @@
 #include "aicpu/aicpu_device_config.h"
 #include "scheduler/scheduler_types.h"
 
-inline uint64_t scheduler_timeout_cycles() {
-    const int32_t timeout_ms = get_scheduler_timeout_ms();
-    return timeout_ms > 0 ? static_cast<uint64_t>(timeout_ms) * (PLATFORM_PROF_SYS_CNT_FREQ / 1000) :
-                            SCHEDULER_TIMEOUT_CYCLES;
-}
+inline uint64_t scheduler_timeout_cycles() { return scheduler_timeout_cycles_from_ms(get_scheduler_timeout_ms()); }

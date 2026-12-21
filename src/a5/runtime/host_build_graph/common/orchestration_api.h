@@ -20,6 +20,10 @@
 // address word receives the device view origin (including start_offset) at
 // prepare. Keep the Host words writable until prepare finishes, then publish
 // the table before launch. Only outer tasks may declare indirect inputs.
+// Obtain each view from the current inputs or outputs on every Host bind.
+// A saved view can pass validation when a later bind reuses the same layout.
+// Replaying one capture reuses its binding. Keep that recording's table valid
+// or restore its contents before each replay.
 static inline TaskOutputTensors rt_submit_task(
     const MixedKernels &mixed_kernels, const CoreTaskArgs &args, const simpler::hbg::IndirectTensorInput *inputs,
     uint32_t count

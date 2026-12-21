@@ -32,7 +32,7 @@ struct CapturedCalendarState {
 
 thread_local CapturedCalendarState calendar_state;
 
-CapturedCalendarState capture_calendar_state(const CapturedSubmission &submission) {
+CapturedCalendarState capture_calendar_state(int scenario, const CapturedSubmission &submission) {
     if (submission.launches.size() != 1 || submission.cpu_launches.size() != 1) return {};
     const auto &launch = submission.launches.front();
     const auto &cpu = submission.cpu_launches.front();
@@ -43,6 +43,17 @@ CapturedCalendarState capture_calendar_state(const CapturedSubmission &submissio
     }
 
     const auto address = launch.worker_context_base;
+    CapturedCalendarState state;
+    state.cluster_count = reinterpret_cast<const void *>(address + offsetof(PercounterControl, cluster_count));
+    state.error_code = reinterpret_cast<const void *>(cpu.working_address + TASK_IMAGE_ERROR_CODE_OFFSET);
+    if (scenario == 12) {
+        // AICPU initializes the shared control from the launch packet before START.
+        if (!launch.packet_calendar_offset || launch.packet_calendar_offset >= cpu.image_bytes ||
+            !submission.publications.empty())
+            return {};
+        return state;
+    }
+    if (launch.packet_calendar_offset) return {};
     const CapturedPublication *metadata = nullptr;
     for (size_t index = 0; index < launch.publication_count; ++index) {
         const auto &publication = submission.publications[index];
@@ -56,13 +67,9 @@ CapturedCalendarState capture_calendar_state(const CapturedSubmission &submissio
     if (metadata == nullptr) return {};
     const auto offset = address - reinterpret_cast<uintptr_t>(metadata->destination);
     auto *source = static_cast<std::byte *>(const_cast<void *>(metadata->source));
-    auto *sync_width_source = source + offset + offsetof(PercounterControl, max_sync_blocks);
-    return {
-        sync_width_source,
-        reinterpret_cast<const void *>(address + offsetof(PercounterControl, cluster_count)),
-        reinterpret_cast<const void *>(cpu.working_address + TASK_IMAGE_ERROR_CODE_OFFSET),
-        metadata->source_kind,
-    };
+    state.sync_width_source = source + offset + offsetof(PercounterControl, max_sync_blocks);
+    state.source_kind = metadata->source_kind;
+    return state;
 }
 
 template <typename T>
@@ -108,8 +115,9 @@ bool needs_publications(int scenario) { return scenario == 12 || scenario == 13;
 
 void check_publications(int scenario, const CapturedSubmission &submission) {
     if (!needs_publications(scenario)) return;
-    calendar_state = capture_calendar_state(submission);
-    require(calendar_state.sync_width_source != nullptr, "observed-calendar-publication");
+    calendar_state = capture_calendar_state(scenario, submission);
+    if (scenario == 12) require(calendar_state.cluster_count && calendar_state.error_code, "observed-packet-calendar");
+    else require(calendar_state.sync_width_source != nullptr, "observed-calendar-publication");
 }
 
 void release_boot_fault_source() {}

@@ -238,8 +238,13 @@ struct CalendarTaskImage {
     std::vector<HbgImageRelocation> relocations;
     void *data{nullptr};
     uint64_t bytes{0};
-    int pack(const HostApi &api, const HostPreparePlan &plan, const sm_layout::HeapRebase &heap, void *device_sm) {
-        bytes = plan.image_bytes;
+    int pack(
+        const HostApi &api, const HostPreparePlan &plan, const sm_layout::HeapRebase &heap, void *device_sm,
+        uint64_t calendar_bytes = 0
+    ) {
+        if (calendar_bytes > UINT32_MAX || plan.image_bytes > UINT32_MAX - calendar_bytes)
+            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        bytes = plan.image_bytes + calendar_bytes;
         constexpr size_t alignment = std::max<uint64_t>(CHIP_ALIGN_SIZE, SCHEDULER_STATE_ALIGNMENT);
         static_assert(DeviceArena::kDefaultBaseAlign % alignment == 0);
         if (api.acquire_run_image_staging(bytes, alignment, &data, plan.launch_image ? 1 : 0) != 0 || data == nullptr) {
@@ -815,20 +820,30 @@ inline int publish_calendar_state(
         }
         runtime->publish_graph_section(static_cast<GraphSectionSource>(source), base, graph.section_bytes);
     }
+    const auto calendar_header = calendar.load<CalendarRangeHeader>(0);
+    const auto dump_level = static_cast<DumpArgsLevel>(runtime->dev.dump_args_level);
+    // Graph assembly, deferred completions, shared predicates and instrumentation
+    // write scheduler tables. Only a fully bound read-only image can live in RTS.
+    const bool packet_calendar = plan.launch_image && graph.invocations.empty() && defer_rows == 0 &&
+                                 api->urma.domains.empty() && calendar_header.sample_index_offset == 0 &&
+                                 !calendar.has_task_timing && !api->pmu_enabled() &&
+                                 runtime->dev.chip_swimlane_level == 0 && dump_level == DumpArgsLevel::OFF &&
+                                 std::none_of(inputs.begin(), inputs.end(), [](const auto &input) {
+                                     return input.has_predicate;
+                                 });
     CalendarTaskImage image;
-    if (const int rc = image.pack(*api, plan, heap, runtime->get_gm_sm_ptr()); rc != 0) return rc;
-    const void *uploaded_sm = image.data;
+    if (!packet_calendar) {
+        if (const int rc = image.pack(*api, plan, heap, runtime->get_gm_sm_ptr()); rc != 0) return rc;
+    }
     const auto &device_segments = plan.device_segments;
     CalendarArgsDumpPlan dump{};
-    const auto dump_level = static_cast<DumpArgsLevel>(runtime->dev.dump_args_level);
     if (!plan_calendar_args_dump(
-            runtime, host_sm_handle, uploaded_sm, device_segments, task_metadata, graph_plan,
+            runtime, host_sm_handle, image.data, device_segments, task_metadata, graph_plan,
             GraphImageView{graph.section, graph.section_bytes}, &dump
         )) {
         LOG_ERROR("A5 HBG calendar: could not plan argument capture");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    const auto calendar_header = calendar.load<CalendarRangeHeader>(0);
     PercounterLayout layout{};
     if (!plan_layout(
             task_count, block_total, &layout, cluster_count, mix_task_count, graph.layout, defer_rows,
@@ -844,7 +859,7 @@ inline int publish_calendar_state(
         return PTO_RUNTIME_ERR_INTERNAL;
     const uint64_t calendar_offset = (layout.total_size + alignment - 1) & ~(alignment - 1);
     const size_t calendar_upload = calendar.bytes.size();
-    const uint64_t calendar_end = calendar_offset + calendar_header.execution_bytes;
+    const uint64_t calendar_end = calendar_offset + (packet_calendar ? 0 : calendar_header.execution_bytes);
     uint64_t bindings_offset = 0;
     uint64_t bindings_end = calendar_end;
     const auto &urma_domains = api->urma.domains;
@@ -863,7 +878,6 @@ inline int publish_calendar_state(
     if (allocation_size > SIZE_MAX - (alignment - 1)) return PTO_RUNTIME_ERR_INTERNAL;
     const uint64_t copies_begin = (allocation_size + alignment - 1) & ~(alignment - 1);
     allocation_size = copies_begin;
-    if (task_count != 0 && uploaded_sm == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     std::vector<uint64_t> copy_offsets(layout.task_count);
     const auto reserve_copies = [&](size_t id, uint32_t tensors) {
         const size_t bytes = (CALENDAR_DISPATCH_REPLICAS - 1) * calendar_argument_copy_bytes(tensors);
@@ -875,9 +889,9 @@ inline int publish_calendar_state(
     for (size_t id = 0; id < task_count; ++id) {
         const auto &input = inputs[id];
         if (input.graph_invocation >= 0 || input.inline_completed || input.active_mask == 0) continue;
-        const auto &payload = task_image::payload(uploaded_sm, device_segments, id);
-        if (!plan.launch_image && (payload.tensor_count || payload.scalar_count) &&
-            !reserve_copies(id, payload.tensor_count))
+        if (plan.launch_image) continue;
+        const auto &payload = task_image::payload(image.data, device_segments, id);
+        if ((payload.tensor_count || payload.scalar_count) && !reserve_copies(id, payload.tensor_count))
             return PTO_RUNTIME_ERR_INTERNAL;
     }
     const uint64_t ordinary_copies_end = allocation_size;
@@ -957,7 +971,23 @@ inline int publish_calendar_state(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    auto *host_calendar = region_at<std::byte>(host_base, calendar_offset);
+    auto *control = region_at<PercounterControl>(host_base, layout.control_offset);
+    std::byte *host_calendar = nullptr;
+    CalendarLaunch *launch = nullptr;
+    if (packet_calendar) {
+        const uint64_t rows = CalendarLaunch::rows_offset(control->sink_count);
+        const uint64_t tail = (rows + calendar_upload + alignment - 1) & ~(alignment - 1);
+        if (const int rc = image.pack(*api, plan, heap, runtime->get_gm_sm_ptr(), tail); rc != 0) return rc;
+        runtime->dev.sm_image_bytes = image.bytes;
+        auto *base = static_cast<std::byte *>(image.data) + plan.image_bytes;
+        launch = new (base) CalendarLaunch{};
+        host_calendar = base + rows;
+        std::memset(base + sizeof(*launch), 0, rows - sizeof(*launch));
+        std::memset(host_calendar + calendar_upload, 0, tail - rows - calendar_upload);
+    } else {
+        host_calendar = region_at<std::byte>(host_base, calendar_offset);
+    }
+    const void *uploaded_sm = image.data;
     std::memcpy(host_calendar, calendar.bytes.data(), calendar_upload);
     for (size_t id = task_count; id < copy_offsets.size(); ++id) {
         if (copy_offsets[id] == 0) continue;
@@ -1057,7 +1087,6 @@ inline int publish_calendar_state(
     }
 
     {
-        auto *control = region_at<PercounterControl>(host_base, layout.control_offset);
         control->argument_base_field = plan.packet_arguments() ? storage_field : 0;
         control->calendar_sample_armed = collect_sample;
         control->calendar_sample_complete = 0;
@@ -1099,10 +1128,28 @@ inline int publish_calendar_state(
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         if (notifications.owner != nullptr) runtime->retain_pending_resource(std::move(notifications.owner));
-        runtime->add_pending_metadata(
-            static_cast<std::byte *>(device_state) + calendar_offset, host_calendar, calendar_upload,
-            HostPhaseKind::Count, {}
-        );
+        if (launch) {
+            launch->workspace_bytes = allocation_size;
+            launch->async_groups_offset = layout.async_groups_offset;
+            launch->async_entries_offset = layout.async_entries_offset;
+            launch->sdma_guards_offset = layout.sdma_guards_offset;
+            launch->argument_base_field = control->argument_base_field;
+            launch->mix_task_count = control->mix_task_count;
+            std::copy_n(control->max_sync_blocks, 3, launch->max_sync_blocks);
+            launch->calendar_bytes = calendar_upload;
+            launch->sink_count = control->sink_count;
+            const auto *ids = region_at<uint64_t>(host_base, layout.sinks_offset);
+            auto *sinks = reinterpret_cast<CalendarSink *>(launch + 1);
+            for (uint64_t i = 0; i < control->sink_count; ++i) {
+                const auto &sink = counters[ids[i]];
+                sinks[i] = {sink.completion_notify_address, sink.completion_notify_target};
+            }
+        } else {
+            runtime->add_pending_metadata(
+                static_cast<std::byte *>(device_state) + calendar_offset, host_calendar, calendar_upload,
+                HostPhaseKind::Count, {}
+            );
+        }
         if (outer_event.has_value()) {
             LOG_INFO(
                 "A5 calendar: %s plan=%016" PRIx64 " rows=%zu pid=%d kind=outer key=%016" PRIx64 " variant=%s",
@@ -1211,9 +1258,14 @@ inline int publish_calendar_state(
             calendar.range_worker_end[0] | (calendar.range_worker_end[1] << 16);
     }
     if (api != nullptr) api->record_scheduler_runtime_mode(SCHEDULER_RUNTIME_MODE_CALENDAR);
-    runtime->add_pending_metadata(
-        device_state, host_base, static_cast<size_t>(layout.upload_size), HostPhaseKind::Count, {}
-    );
+    if (launch) {
+        runtime->dev.scheduler_bootstrap.packet_calendar_offset = plan.image_bytes;
+        runtime->dev.scheduler_bootstrap.packet_requires_mix_init = layout.requires_mix_init;
+    } else {
+        runtime->add_pending_metadata(
+            device_state, host_base, static_cast<size_t>(layout.upload_size), HostPhaseKind::Count, {}
+        );
+    }
     runtime->set_pending_publication(
         runtime->get_gm_sm_ptr(), image.data, image.bytes, plan.bind_usage.fanin_elems, plan.bind_usage.tensor_elems,
         plan.bind_usage.scalar_elems

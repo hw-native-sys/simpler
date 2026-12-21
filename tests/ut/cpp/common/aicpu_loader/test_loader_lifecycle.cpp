@@ -488,6 +488,26 @@ TEST_F(LoadOwnership, InvalidPacketSizeFailsBeforeRtsSubmission) {
     EXPECT_EQ(Finalize(loader), 0);
 }
 
+TEST_F(LoadOwnership, RtsAcceptsFullRelocationTable) {
+    host::LoadAicpuOp loader;
+    ASSERT_EQ(Bootstrap(loader), 0);
+    ASSERT_EQ(Init(loader), 0);
+    std::vector<uint64_t> packet(UINT16_MAX + 1U);
+    packet.back() = 73;
+    constexpr uint32_t data_offset = UINT16_MAX * sizeof(uint64_t);
+    std::vector<rtHostInputInfo_t> entries(UINT16_MAX);
+    for (uint32_t i = 0; i < entries.size(); ++i)
+        entries[i] = {static_cast<uint32_t>(i * sizeof(uint64_t)), data_offset};
+    const auto bytes = packet.size() * sizeof(uint64_t);
+    ASSERT_EQ(loader.LaunchBuiltInOp(nullptr, packet.data(), bytes, 1, host::KernelNames::RunName, entries), 0);
+    ASSERT_EQ(state.launch_payload.size(), bytes);
+    const auto address = reinterpret_cast<uint64_t>(state.launch_payload.data() + data_offset);
+    EXPECT_EQ(packet.front(), address);
+    EXPECT_EQ(packet[UINT16_MAX - 1], address);
+    EXPECT_EQ(packet.back(), 73U);
+    EXPECT_EQ(Finalize(loader), 0);
+}
+
 TEST_F(LoadOwnership, RtsFillsOnlyTheRequestedPacketPointers) {
     host::LoadAicpuOp loader;
     ASSERT_EQ(Bootstrap(loader), 0);

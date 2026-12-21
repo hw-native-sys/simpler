@@ -95,8 +95,8 @@ extern "C" rtError_t rtKernelLaunchWithHandleV2(
         std::memcpy(&descriptor, launch.descriptor, sizeof(launch.descriptor));
         captured_submission.launches.push_back(
             {descriptor.shared_state_addr, descriptor.scheduler_bootstrap.worker_context_base,
-             descriptor.scheduler_bootstrap.runtime_mode, descriptor.worker_count,
-             captured_submission.publications.size()}
+             descriptor.scheduler_bootstrap.packet_calendar_offset, descriptor.scheduler_bootstrap.runtime_mode,
+             descriptor.worker_count, captured_submission.publications.size()}
         );
     }
     return rc;
@@ -177,7 +177,18 @@ extern "C" aclError aclrtMemcpyAsync(
 ) {
     static auto real = next_symbol<decltype(&aclrtMemcpyAsync)>("aclrtMemcpyAsync");
     note_submission();
-    return real(destination, capacity, source, bytes, kind, stream);
+    if (!observe_publications || (kind != ACL_MEMCPY_HOST_TO_DEVICE && kind != ACL_MEMCPY_DEVICE_TO_DEVICE))
+        return real(destination, capacity, source, bytes, kind, stream);
+    // Some ACL versions call the interposed rtMemcpyAsync below. Record the copy once.
+    const auto before = captured_submission.publications.size();
+    const int rc = real(destination, capacity, source, bytes, kind, stream);
+    if (rc == 0 && captured_submission.publications.size() == before) {
+        using capture_test::PublicationSource;
+        const auto source_kind =
+            kind == ACL_MEMCPY_DEVICE_TO_DEVICE ? PublicationSource::Device : PublicationSource::Host;
+        captured_submission.publications.push_back({destination, source, bytes, source_kind});
+    }
+    return rc;
 }
 
 extern "C" rtError_t rtMemcpyAsync(

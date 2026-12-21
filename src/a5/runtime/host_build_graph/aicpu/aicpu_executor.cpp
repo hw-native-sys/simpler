@@ -65,6 +65,8 @@ extern "C" int32_t aicpu_release_callables() {
 }
 
 static UrmaDrainState finish_urma_queues(Runtime *runtime, bool cores_retired) {
+    // Packet launches exclude URMA and can fail before GM control is initialized.
+    if (runtime && runtime->dev.scheduler_bootstrap.packet_calendar_offset) return UrmaDrainState::READY;
     auto *control = simpler::percounter::percounter_control(runtime);
     if (control == nullptr || control->urma.count == 0) return UrmaDrainState::READY;
     return simpler::percounter::drain_urma_on_shutdown(*control, scheduler_timeout_cycles(), cores_retired);
@@ -183,9 +185,7 @@ bool AicpuExecutor::early_graph_idle_step(Runtime *runtime, int32_t tidx, int32_
         if (init_failed_.load(std::memory_order_acquire)) return false;
         auto *control = simpler::percounter::percounter_control(runtime);
         if (control == nullptr) return false;
-        const auto &calendar = *simpler::percounter::percounter_region<simpler::percounter::CalendarRangeHeader>(
-            control, control->calendar_offset
-        );
+        const auto &calendar = *simpler::percounter::calendar_header_at(control);
         bool wrote_any = false;
         const bool ok =
             simpler::percounter::validate_calendar_barrier_table_partition(control, calendar, tidx, nthreads) &&
@@ -333,7 +333,8 @@ static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::Percoun
     if (relocated && control->argument_base_field != reinterpret_cast<uint64_t>(&header->tasks.initial_storage))
         return false;
     const uint64_t count = control->graph_storage_count;
-    const uint64_t bytes = runtime->dev.sm_image_bytes;
+    const uint64_t calendar = runtime->dev.scheduler_bootstrap.packet_calendar_offset;
+    const uint64_t bytes = calendar ? calendar : runtime->dev.sm_image_bytes;
     if (header->tasks.total_tasks != runtime->dev.host_total_tasks ||
         count != static_cast<uint64_t>(runtime->dev.host_total_tasks) || bytes < sizeof(*header) ||
         count > (bytes - sizeof(*header)) / sizeof(*tasks) ||
@@ -423,7 +424,11 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
         int32_t early_state = kEarlyNone;
         if (!init_failed_.load(std::memory_order_acquire) && schedules_on_aicore(runtime)) {
             auto *control = simpler::percounter::percounter_control(runtime);
-            if (control != nullptr) {
+            if (control != nullptr && !simpler::percounter::bind_calendar_launch(runtime, control)) {
+                latch_task_image_error(runtime->get_gm_sm_ptr(), SchedulerGraphResult::INVALID_ARGUMENTS);
+                init_failed_.store(true, std::memory_order_release);
+                early_state = kEarlyInvalid;
+            } else if (control != nullptr) {
                 cache_invalidate_range(control, sizeof(*control));
                 if (control->calendar_sample_armed) aicpu_arm_success_flag(&control->calendar_sample_complete);
                 if (simpler::percounter::valid_calendar_graph_prepare_region(control)) {
@@ -598,13 +603,17 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
         }
     }
 
-    // START publishes the finalized rows, bindings, counters and topology.
-    if (!init_failed_.load(std::memory_order_acquire)) {
-        publish_partition(runtime, tidx, nthreads);
+    // Only the leader can publish START. A follower timing out concurrently
+    // must not issue EXIT before that publication or skip the late-reader ACK.
+    if (is_leader) {
+        const bool start = !init_failed_.load(std::memory_order_acquire);
+        if (start) publish_partition(runtime, tidx, nthreads);
+        start_decision_.store(start ? StartDecision::Started : StartDecision::Cancelled, std::memory_order_release);
     }
-
-    // Failed initialization signals EXIT and joins the per-core retirement acknowledgements.
-    const bool started = !init_failed_.load(std::memory_order_acquire);
+    StartDecision decision;
+    while ((decision = start_decision_.load(std::memory_order_acquire)) == StartDecision::Pending)
+        SPIN_WAIT_HINT();
+    const bool started = decision == StartDecision::Started;
     int32_t shutdown_rc = aicore_lifecycle_.release_partition(runtime, tidx, started);
     if (shutdown_rc != 0) {
         init_failed_.store(true, std::memory_order_release);
@@ -640,7 +649,9 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
 }
 
 int32_t AicpuExecutor::finish_failed_init(Runtime *runtime, int32_t shutdown_rc) {
-    if (schedules_on_aicore(runtime)) (void)settle_run_error(runtime);
+    if (schedules_on_aicore(runtime) && (!runtime->dev.scheduler_bootstrap.packet_calendar_offset ||
+                                         start_decision_.load(std::memory_order_acquire) == StartDecision::Started))
+        (void)settle_run_error(runtime);
     latch_task_image_error(runtime->get_gm_sm_ptr(), SchedulerGraphResult::INVALID_ARGUMENTS);
     const int32_t header_status = read_runtime_status(runtime);
     const int32_t init_rc = header_status != 0 ? header_status : -SIMPLER_ERROR_INVALID_ARGS;
@@ -672,6 +683,7 @@ int32_t AicpuExecutor::finish_failed_init(Runtime *runtime, int32_t shutdown_rc)
         init_done_.store(false, std::memory_order_relaxed);
         hs_setup_done_.store(false, std::memory_order_relaxed);
         hs_config_done_.store(false, std::memory_order_relaxed);
+        start_decision_.store(StartDecision::Pending, std::memory_order_relaxed);
         hs_arrived_.store(0, std::memory_order_relaxed);
         hs_release_arrived_.store(0, std::memory_order_relaxed);
         hs_thread_seq_.store(0, std::memory_order_relaxed);
@@ -854,6 +866,7 @@ void AicpuExecutor::reset_entry_state() {
     init_failed_.store(false, std::memory_order_relaxed);
     hs_setup_done_.store(false, std::memory_order_relaxed);
     hs_config_done_.store(false, std::memory_order_relaxed);
+    start_decision_.store(StartDecision::Pending, std::memory_order_relaxed);
     hs_arrived_.store(0, std::memory_order_relaxed);
     hs_release_arrived_.store(0, std::memory_order_relaxed);
     hs_thread_seq_.store(0, std::memory_order_relaxed);
@@ -915,7 +928,9 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
     const int32_t init_rc = g_aicpu_executor.init(runtime);
     if (init_rc != 0) {
         LOG_ERROR("%s", "aicpu_execute: Initialization failed, aborting execution");
-        const int32_t runtime_rc = g_aicpu_executor.settle_run_error(runtime);
+        const int32_t runtime_rc = runtime->dev.scheduler_bootstrap.packet_calendar_offset ?
+                                       read_runtime_status(runtime) :
+                                       g_aicpu_executor.settle_run_error(runtime);
         return runtime_rc != 0 ? runtime_rc : init_rc;
     }
 

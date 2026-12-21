@@ -16,7 +16,7 @@ namespace {
 template <typename Increment>
 void chain(
     const simpler::hbg::Tensor &input, const simpler::hbg::Tensor &output, bool early, Increment increment,
-    uint32_t scratch_elements = 16
+    uint32_t scratch_elements = 16, const simpler::hbg::Tensor *gate = nullptr
 ) {
     uint32_t shape[] = {scratch_elements};
     TensorCreateInfo intermediate(shape, 1, DataType::INT32);
@@ -25,6 +25,17 @@ void chain(
     first.add_output(intermediate);
     first.add_scalar(increment);
     first.set_allow_early_resolve(early);
+    if (gate) {
+        // The A5 boot fault case binds the replay input as its device gate.
+        // input[1] is positive on both failed attempts and all recovered runs.
+        CoreTaskPredicate predicate;
+        predicate.operand.tensor = gate;
+        predicate.operand.ndims = 1;
+        predicate.operand.indices[0] = 1;
+        predicate.op = PredicateOp::GT;
+        predicate.target = 0;
+        first.set_predicate(predicate);
+    }
     auto result = rt_submit_aiv_task(0, first);
     const auto &middle = result.get_ref(0);
     CoreTaskArgs second;
@@ -88,10 +99,11 @@ extern "C" void hbg_capture_orchestration(const ChipTaskArgs &args) {
     }
     if (scenario != 2) {
         const uint32_t index[]{0};
-        const auto increment = scenario == 6 ?
-                                   static_cast<uint64_t>(get_tensor_data<int32_t>(args.tensor(2).ref(), 1, index)) :
-                                   uint64_t{3};
-        chain(input, output, scenario == 1, increment);
+        const auto &control = args.tensor(2).ref();
+        const auto increment =
+            scenario == 6 ? static_cast<uint64_t>(get_tensor_data<int32_t>(control, 1, index)) : uint64_t{3};
+        const auto *gate = scenario == 13 && control.is_device_memory() ? &control : nullptr;
+        chain(input, output, scenario == 1, increment, 16, gate);
         return;
     }
     GraphTaskArgs boundary;
