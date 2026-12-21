@@ -199,17 +199,24 @@ local Host window.
 **Ordered activation on A3 Direct MPI.** A standalone L3 using
 `host_build_graph` can enqueue two adjacent runs that reuse one retained
 Fabric Device domain within the same `with domain.request():` scope.
-Create and initialize the domain first. In each callback, use
-`args.add_domain_context(domain, rank)` and one `submit_next_level` per
-participating chip. Both runs must target the same chips and bind the same
-owner, domain ID and generation. Device references must be registered.
-Shared Host buffers can participate once their FDs have been imported.
-A first-use FD still needs an ordered import.
+Create and initialize the domain first. Submit one task per participating
+chip in either form.
+
+- For individual calls or an explicit group, bind each member with
+  `args.add_domain_context(domain, rank)`.
+- For a [group template](user/reference/python-api.md#spmdtaskargs), use
+  `template.add_domain_context(domain)`. The target worker determines the
+  domain rank. The position in `workers` selects the tensors and scalars.
+
+Adjacent runs can switch forms or reorder group members. Both runs must
+target the same chips and bind the same owner, domain ID and generation.
+Device references must be registered. If any group member still needs to
+import a shared Host FD, the entire group waits for normal FIFO dispatch.
 
 As on A5, the predecessor must have finished submitting, every participating
 chip must have accepted its task, and all successor tasks must be natively
 prepared. A known error prevents early launch. This MPI path excludes
-groups, nested controllers, extra domains, communication workspaces,
+nested controllers, extra domains, communication workspaces,
 chunked Host staging, diagnostics and unresolved dependencies. Explicit
 success dependencies keep their existing ordering.
 
@@ -1374,7 +1381,7 @@ activate. Local completion cannot fence a remote read. Follow the
 For a successor made of singles, a complete declaration can independently
 authorize activation before all chips are prepared. The declaration must
 establish disjoint domains and no conflicting tensor accesses against
-every earlier parent. A local group always requires the full set of
+every earlier parent. A group always requires the full set of
 native preparations for ordered activation, even without a domain fence.
 If neither condition for early activation holds, the communication
 constraint keeps the whole-parent physical END fence.

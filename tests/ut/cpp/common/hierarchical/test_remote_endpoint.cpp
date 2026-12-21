@@ -787,6 +787,7 @@ TEST(RemoteEndpoint, HostFdImportRequiresAckAndReusesTheAcceptedIdentity) {
         3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), WorkerEndpointKind::REMOTE_L2, false, false, true
     );
     for (int attempt = 0; attempt < 3; ++attempt) {
+        EXPECT_EQ(endpoint.group_host_ready(args, sidecar), attempt == 2);
         transport->next_error_code = attempt == 0 ? 1 : 0;
         WorkerDispatch dispatch{slot, 0};
         dispatch.prepare_only = attempt != 0;
@@ -1100,6 +1101,45 @@ protected:
         hub->deliver(1, MpiDirectTag::COMMAND_REPLY, remote_l3::encode_frame({type, 17, 0, seq}, payload));
     }
 };
+
+TEST_F(StagedMpiRoute, OversizedGroupMemberDoesNotInterruptInFlightTask) {
+    using namespace remote_l3;
+    submit(1);
+    sent(FrameType::TASK, 1);
+    reply(FrameType::TASK_PROGRESS, 1, {});
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    ASSERT_EQ(event.kind, WorkerProgressKind::ACCEPTED);
+
+    const auto slot = make_slot(ring, scalar_args());
+    auto &group = *ring.slot_state(slot);
+    group.run_id = 2;
+    group.is_group_ = true;
+    group.task_args_list = {scalar_args(), TaskArgs{}};
+    group.remote_sidecars.resize(2);
+    for (uint32_t i = 0; i <= MAX_SCALARS; ++i)
+        group.task_args_list[1].add_scalar(i);
+    const auto credits = endpoint.available_staging_transport();
+    ASSERT_GT(credits, 0U);
+    EXPECT_THROW(endpoint.submit_progress(&ring, {slot, 1, 2, true}), TaskPublicationRefused);
+    EXPECT_EQ(endpoint.available_staging_transport(), credits);
+    EXPECT_FALSE(endpoint.poll_progress(event));
+    EXPECT_FALSE(hub->poll_outbound(0.0));
+
+    reply(FrameType::COMPLETION, 1, encode_completion({1, 0, "", {3, 0, 0, 0}}));
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    EXPECT_EQ(event.dispatch.dispatch_id, 1U);
+    EXPECT_EQ(event.completion.outcome, EndpointOutcome::SUCCESS);
+
+    // The refused member never consumed a command sequence or closed the route.
+    const auto next = make_slot(ring, scalar_args());
+    ring.slot_state(next)->run_id = 3;
+    endpoint.submit_progress(&ring, {next, 0, 3});
+    sent(FrameType::TASK, 2);
+    reply(FrameType::COMPLETION, 2, encode_completion({2, 0, "", {3, 0, 0, 0}}));
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    EXPECT_EQ(event.dispatch.dispatch_id, 3U);
+    EXPECT_EQ(event.completion.outcome, EndpointOutcome::SUCCESS);
+}
 
 TEST_F(StagedMpiRoute, RejectsPromotionArrivingAfterCancellationReceipt) {
     using namespace remote_l3;

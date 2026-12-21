@@ -264,6 +264,7 @@ public:
     );
 
     const WorkerEndpointCaps &caps() const override { return caps_; }
+    bool group_host_ready(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar) const override;
     const char *task_publication_blocker() override;
     void submit_progress(Ring *ring, const WorkerDispatch &dispatch) override;
     bool poll_progress(WorkerEndpointProgress &progress) override;
@@ -317,7 +318,7 @@ private:
     uint64_t session_id_{0};
     std::unique_ptr<RemoteL3Transport> transport_;
     remote_l3::OrderedCommandLane command_lane_;
-    std::mutex command_mu_;
+    mutable std::mutex command_mu_;
     std::condition_variable command_cv_;
 
     struct HostWriteback {

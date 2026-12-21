@@ -51,7 +51,7 @@ capacity. A blocked head reserves its targets against new singles. Other
 workers can dispatch singles. Later groups stay queued and reserve nothing.
 The scheduler checks the shared SUB FIFO before dispatching directed SUB tasks.
 
-For a successor, a local group can stage while the active lanes are busy.
+For a successor, local and Direct MPI L2 groups can stage while the active lanes are busy.
 Each target must have a free staged lane and request frame. Earlier tasks
 for that target must already be published.
 
@@ -62,9 +62,12 @@ Member order can differ across runs. In each run, `workers[i]` receives
 `args_list[i]`.
 
 A standalone A3 Direct MPI L3 using `host_build_graph` applies the same
-acceptance and preparation checks to adjacent runs with one single per
-participating chip. Each target must bind the same retained Device domain
-within its request. This route does not grant early launch to groups.
+acceptance and preparation checks to adjacent runs with one task per
+participating chip. Singles, explicit groups and `SpmdTaskArgs` groups can
+alternate within a retained Device domain request. A group requiring
+chunked Host staging or even one first-use Host FD stays at the FIFO head
+until normal dispatch. The scheduler checks the entire group before it
+reserves any target for early preparation.
 
 ## Invariants
 

@@ -52,7 +52,7 @@ from simpler.buffer import (
     wrap_vmm_window,
 )
 from simpler.callable_identity import CallableHandle
-from simpler.comm_domain import CommDomainRef
+from simpler.comm_domain import CommDomainRef, DomainConfig
 from simpler.global_comm_domain import GlobalDomainMember
 from simpler.orchestrator import Orchestrator
 from simpler.task_interface import (
@@ -794,6 +794,7 @@ class _GroupSink:
         self.groups = []
 
     def submit_next_level_group(self, _digest, _kind, _namespace, args_list, _config, workers, *_rest):
+        self.sidecars = _rest[-1]
         self.groups.append((workers, args_list))
         return workers, args_list
 
@@ -1002,6 +1003,56 @@ class TestSpmdTaskArgs:
         monkeypatch.setattr(orch, "get_domain", lambda _ref: None)
         with pytest.raises(ValueError, match="stale or foreign"):
             orch.submit_next_level_group(self.handle, template, workers=[1, 0])
+        assert len(sink.groups) == 2
+
+    def test_direct_mpi_template_binds_domain_by_target_and_scalars_by_position(self, monkeypatch):
+        worker = Worker(level=3, platform="a2a3sim", runtime="host_build_graph", num_sub_workers=0)
+        worker._mpi_direct_worker_ids = [0, 1, 2]
+        topology = SimpleNamespace(controller_level=3)
+        worker._mpi_direct_session = SimpleNamespace(topology=topology, unavailable_workers=())
+        state = SimpleNamespace(
+            target_namespace="LOCAL_CHIP",
+            kind="CHIP_CALLABLE",
+            digest=bytes(32),
+            eligible_worker_ids=(0, 1, 2),
+            target=SimpleNamespace(sig_count=0),
+        )
+        monkeypatch.setattr(worker, "_resolve_handle", lambda *a, **kw: state)
+        sink = _GroupSink()
+        orch = Orchestrator(sink, worker)
+        domain = CommDomainHandle(
+            name="tp",
+            workers=(2, 0),
+            members=(GlobalDomainMember(2, 0, 8, 0), GlobalDomainMember(0, 0, 5, 1)),
+            domain_id=71,
+            generation=3,
+            ref=CommDomainRef(worker._owner_instance_id, 71, 3),
+            _release_fn=lambda _: None,
+        )
+        domain._config = DomainConfig.capture(domain.workers, 64, (), True, ())
+        worker._live_global_domains[domain.name] = domain
+        monkeypatch.setattr(orch, "get_domain", lambda ref: worker.live_domains["tp"] if ref == domain.ref else None)
+        template = SpmdTaskArgs()
+        template.add_scalar([7, 9])
+        template.add_domain_context(domain)
+        template.add_scalar(0)
+        template.add_domain_context(domain)
+        for targets, ranks in [([0, 2], [1, 0]), ([2, 0], [0, 1])]:
+            _, args = orch.submit_next_level_group(self.handle, template, workers=targets)
+            assert [[m.scalar(i) for i in range(m.scalar_count())] for m in args] == [[7, 0, 0, 0], [9, 0, 0, 0]]
+            for sidecar, rank in zip(sink.sidecars, ranks):
+                assert [(b.domain_rank, b.scalar_index) for b in sidecar.domain_contexts] == [(rank, 1), (rank, 3)]
+                for binding in sidecar.domain_contexts:
+                    assert binding.owner_instance_id == domain.ref.owner_instance_id
+                    assert binding.domain_id == 71
+                    assert binding.generation == 3
+        with pytest.raises(ValueError, match="rank 1, worker 1"):
+            orch.submit_next_level_group(self.handle, template, workers=[0, 1])
+        with pytest.raises(ValueError, match="standalone Direct MPI"):
+            orch.submit_next_level_group(self.handle, template, workers=[0, 3])
+        topology.controller_level = 4
+        with pytest.raises(ValueError, match="standalone Direct MPI"):
+            orch.submit_next_level_group(self.handle, template, workers=[0, 2])
         assert len(sink.groups) == 2
 
     def test_scalar_conversion_can_mutate_source_list(self):

@@ -443,6 +443,18 @@ context and all mapped windows through native retirement. Launch follows
 local device order. Each completion and its output still belong to the
 corresponding command sequence, even while the next task is queued.
 
+Explicit groups and SPMD templates share the same per-target frames. The
+controller checks all targets before claiming a group for staging. Every
+required Host FD must already have a successful import acknowledgement
+on its own L2. A cold FD keeps the whole group on the ordered preparation
+barrier. The controller sends the domain identity, domain rank and scalar
+position for each context. Each L2 resolves its own device pointer.
+
+If a staged member fails local encoding, the controller rejects the
+successor and keeps the route open for the preceding run. It cancels
+published peers and accounts for unsent members locally. Every published
+member still owns its terminal reply before the group can retire.
+
 A successor can use `TASK_STAGE` with inline arguments or already imported
 Host FDs. A first-use FD needs an ordered import acknowledgement before
 dispatch. Chunked Host transfers reserve their staging budget and open

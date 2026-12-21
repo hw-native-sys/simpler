@@ -13,7 +13,7 @@ import struct
 from pathlib import Path
 
 import pytest
-from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
+from simpler.task_interface import CommBufferSpec, DataType, SpmdTaskArgs, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup import SceneTestLevel, scene_level
@@ -41,7 +41,10 @@ def _payload(slot, rank):
 @pytest.mark.precompile(prepare=_PeerScene._compile_l3_callables)
 @pytest.mark.manual(["a2a3"])
 @pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
-def test_mpi_same_domain_peer_enqueue_and_result(st_platform, st_device_ids, require_mpi, tmp_path, monkeypatch):
+@pytest.mark.parametrize("submission", ["single", "group", "spmd"])
+def test_mpi_same_domain_peer_enqueue_and_result(
+    st_platform, st_device_ids, require_mpi, tmp_path, monkeypatch, submission
+):
     require_mpi(native=True, default_mpich=True)
     fabric.require_a3_fabric(st_device_ids[0])
     chip = _PeerScene().build_callable(st_platform)["peer_read"]
@@ -58,10 +61,10 @@ def test_mpi_same_domain_peer_enqueue_and_result(st_platform, st_device_ids, req
     ):
         handle = worker.register(chip)
         worker.init()
-        _exercise_peer_reads(worker, handle, tmp_path)
+        _exercise_peer_reads(worker, handle, tmp_path, submission)
 
 
-def _exercise_peer_reads(worker, handle, directory):
+def _exercise_peer_reads(worker, handle, directory, submission):
     domains = []
     outputs = {}
 
@@ -83,15 +86,38 @@ def _exercise_peer_reads(worker, handle, directory):
 
     def graph(slot, *, warmup=False):
         def submit(orch, _args, cfg):
-            for rank in _RANKS:
-                buffers = domain.member(rank).buffers
+            # A group's logical order may change between slots. Each domain rank
+            # still belongs to the same worker and keeps its own output and gate.
+            ranks = list(reversed(_RANKS)) if slot and submission != "single" else list(_RANKS)
+            buffers = [domain.member(rank).buffers for rank in ranks]
+            payloads = [b[f"payload{slot}"].tensor((_COUNT,), DataType.FLOAT32) for b in buffers]
+            results = [outputs[slot, rank].tensor((_COUNT,), DataType.FLOAT32) for rank in ranks]
+            gates = [b[f"gate{slot}"].tensor((32,), DataType.INT64) for b in buffers]
+            markers = [0 if warmup else 1 + 2 * slot + rank for rank in ranks]
+            if submission == "spmd":
+                template = SpmdTaskArgs()
+                template.add_tensor(payloads)
+                template.add_tensor(results, TensorArgType.OUTPUT_EXISTING)
+                template.add_tensor(gates, TensorArgType.INOUT)
+                template.add_domain_context(domain)
+                template.add_scalar(markers)
+                orch.submit_next_level_group(handle, template, cfg, workers=ranks)
+                return
+
+            members = []
+            for index, rank in enumerate(ranks):
                 args = TaskArgs()
-                args.add_tensor(buffers[f"payload{slot}"].tensor((_COUNT,), DataType.FLOAT32))
-                args.add_tensor(outputs[slot, rank].tensor((_COUNT,), DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
-                args.add_tensor(buffers[f"gate{slot}"].tensor((32,), DataType.INT64), TensorArgType.INOUT)
+                args.add_tensor(payloads[index])
+                args.add_tensor(results[index], TensorArgType.OUTPUT_EXISTING)
+                args.add_tensor(gates[index], TensorArgType.INOUT)
                 args.add_domain_context(domain, rank)
-                args.add_scalar(0 if warmup else 1 + 2 * slot + rank)
-                orch.submit_next_level(handle, args, cfg, worker=rank)
+                args.add_scalar(markers[index])
+                if submission == "single":
+                    orch.submit_next_level(handle, args, cfg, worker=rank)
+                else:
+                    members.append(args)
+            if members:
+                orch.submit_next_level_group(handle, members, cfg, workers=ranks)
 
         return submit
 

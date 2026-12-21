@@ -148,6 +148,13 @@ void put_u64(std::vector<uint8_t> &out, uint64_t v) {
         out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xffU));
 }
 
+std::string host_import_key(const CanonicalIdentity &id) {
+    std::vector<uint8_t> key(std::begin(id.owner_instance_id), std::end(id.owner_instance_id));
+    put_u64(key, id.buffer_id);
+    put_u32(key, id.generation);
+    return std::string(key.begin(), key.end());
+}
+
 uint64_t get_u64(const std::vector<uint8_t> &data, size_t &offset) {
     if (offset > data.size() || data.size() - offset < 8) {
         throw std::runtime_error("RemoteL3Endpoint: truncated uint64 result");
@@ -1448,6 +1455,19 @@ MpiGroupMailboxEndpoint::MpiGroupMailboxEndpoint(
         std::make_unique<MpiGroupMailboxTransport>(std::move(channel), rank), WorkerEndpointKind::MPI_GROUP_MAILBOX
     ) {}
 
+bool RemoteL3Endpoint::group_host_ready(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar) const {
+    // Imported descriptors stay pinned to the run until its last use. A missing
+    // import keeps the entire group on the normal Host preparation barrier.
+    std::lock_guard<std::mutex> lock(command_mu_);
+    for (size_t i = 0; i < sidecar.host_fds.size(); ++i) {
+        if (sidecar.host_fds[i] < 0) continue;
+        if (i >= static_cast<size_t>(args.tensor_count()) ||
+            !host_imports_.count(host_import_key(args.tensor(static_cast<int32_t>(i)).buffer.identity)))
+            return false;
+    }
+    return true;
+}
+
 remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
     const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks, HostStage &stage
 ) {
@@ -1491,12 +1511,8 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
             desc.inline_payload_offset = inline_bytes.size();
             desc.inline_payload_len = size;
             if (staging.fd >= 0) {
-                const auto &id = ref.buffer.identity;
-                std::vector<uint8_t> key(std::begin(id.owner_instance_id), std::end(id.owner_instance_id));
-                put_u64(key, id.buffer_id);
-                put_u32(key, id.generation);
                 stage.imports.push_back(
-                    {sidecar.host_socket, staging.fd, std::string(key.begin(), key.end()), ref.buffer.nbytes,
+                    {sidecar.host_socket, staging.fd, host_import_key(ref.buffer.identity), ref.buffer.nbytes,
                      ref.buffer.access}
                 );
                 desc.flags |= remote_l3::HOST_FD;
@@ -1901,11 +1917,19 @@ void RemoteL3Endpoint::submit_progress(Ring *ring, const WorkerDispatch &dispatc
     if (slot == nullptr) throw std::out_of_range("RemoteL3Endpoint::submit_progress: invalid task slot");
     std::vector<HostWriteback> host_writebacks;
     HostStage stage;
-    auto payload = remote_l3::encode_task_payload(
-        caps_.kind == WorkerEndpointKind::MPI_SUB ?
-            build_sub_task_payload(*ring, *slot, dispatch.group_index, host_writebacks) :
-            build_task_payload(*slot, dispatch.group_index, host_writebacks, stage)
-    );
+    std::vector<uint8_t> payload;
+    try {
+        payload = remote_l3::encode_task_payload(
+            caps_.kind == WorkerEndpointKind::MPI_SUB ?
+                build_sub_task_payload(*ring, *slot, dispatch.group_index, host_writebacks) :
+                build_task_payload(*slot, dispatch.group_index, host_writebacks, stage)
+        );
+    } catch (const std::exception &e) {
+        // No staged frame or sequence exists yet. A malformed successor must
+        // leave the route open for the preceding run's terminal reply.
+        if (dispatch.prepare_only) throw TaskPublicationRefused(e.what());
+        throw;
+    }
 
     std::lock_guard<std::mutex> command_lk(command_mu_);
     if (pending_lease_reply_) {
