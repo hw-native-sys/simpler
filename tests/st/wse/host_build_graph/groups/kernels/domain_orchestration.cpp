@@ -19,12 +19,14 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     WseLaunchSpec launch;
     launch.placement = {{2, {2, 3}}};
     if (grouped) {
-        std::vector<wse::GroupMember> members{{left, 2, 2}, {left, 2, 3}, {right, 2, 2}, {right, 2, 3}};
+        std::vector<wse::GroupEndpoint> members{{left, 2, 2}, {left, 2, 3}, {right, 2, 2}, {right, 2, 3}};
         if (mode == 2 && device == right) members.push_back(members.back());
         if (mode == 3) members.back().device_id = other;
         if (mode == 4 && device == right) members.back().pe_id = 1;
         if (mode == 5 && device == right) std::swap(members[0], members[1]);
-        rt_define_wse_group(0, members);
+        // Exercise the multi-Device admission protocol directly on the shared-domain test profile.
+        auto *ctx = current_orch_context();
+        static_cast<const WseOrchOps *>(ctx->ops)->define_group(ctx, 0, std::move(members));
         launch.group_ids = {0};
     }
     CoreTaskArgs task;

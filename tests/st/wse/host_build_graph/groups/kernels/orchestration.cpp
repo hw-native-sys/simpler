@@ -17,14 +17,21 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     std::vector<wse::GroupMember> members;
     const uint32_t members_count = mode == 13 ? 4 : 2;
     for (uint32_t pe = 0; pe < members_count; ++pe)
-        members.push_back({device, 2, pe});
+        members.push_back({2, pe});
     if (mode == 9) members[0].pe_id = 3;
-    if (mode == 10) members.push_back({3, 2, 0});
     if (mode == 2) members.push_back(members.front());
-    if (mode == 3) members[0].device_id = (device + 1) % 2;
     const uint32_t groups = mode == 1 ? 8 : 1;
-    for (uint32_t g = 0; g < groups; ++g)
-        rt_define_wse_group(g, members);
+    if (mode == 3 || mode == 10) {
+        // Inject invalid physical endpoints below the Device-local API.
+        std::vector<wse::GroupEndpoint> endpoints{{device, 2, 0}, {device, 2, 1}};
+        if (mode == 3) endpoints.front().device_id = (device + 1) % 2;
+        else endpoints.push_back({3, 2, 0});
+        auto *ctx = current_orch_context();
+        static_cast<const WseOrchOps *>(ctx->ops)->define_group(ctx, 0, std::move(endpoints));
+    } else {
+        for (uint32_t g = 0; g < groups; ++g)
+            rt_define_wse_group(g, members);
+    }
     if (mode == 5) rt_define_wse_group(8, members);
     CoreTaskArgs task;
     task.add_inout(args.tensor(0).ref());

@@ -25,7 +25,7 @@ pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build
 POISON = 0xA5A5A5A5
 
 
-def expected_result(mode, device):
+def expected_result(mode):
     result = np.full((2, 8, 64), POISON, dtype=np.uint32)
     stages = 2 if mode in (1, 3, 6) else 1
     for stage in range(stages):
@@ -37,7 +37,7 @@ def expected_result(mode, device):
             row = result[stage, group]
             for rank, (core, pe) in enumerate(members):
                 row[rank] = group * 1000 + stage * 100 + 30 + rank
-                row[32 + 4 * rank : 36 + 4 * rank] = [device, core, pe, size]
+                row[32 + 4 * rank : 36 + 4 * rank] = [rank, core, pe, size]
                 for round_id in range(1, 4):
                     row[8 + 4 * (round_id - 1) + rank] = (
                         size * (group * 1000 + stage * 100 + 10 * round_id) + size * (size - 1) // 2
@@ -105,14 +105,14 @@ def test_shared_group_tasks(tmp_path, st_platform, st_device_ids, monkeypatch, m
                     worker.submit(launch).wait(timeout=90)
             else:
                 worker.submit(launch).wait(timeout=90)
-            for device, address in zip(st_device_ids, addresses, strict=True):
+            for address in addresses:
                 buffer = worker.create_buffer(4096)
                 try:
                     worker.copy_from(buffer, address)
                     actual = np.frombuffer(buffer.shm.buf, dtype=np.uint32).copy().reshape(2, 8, 64)
                 finally:
                     worker.release_buffer(buffer)
-                expected = np.full(actual.shape, POISON, dtype=np.uint32) if invalid else expected_result(mode, device)
+                expected = np.full(actual.shape, POISON, dtype=np.uint32) if invalid else expected_result(mode)
                 np.testing.assert_array_equal(actual, expected)
             records = [
                 json.loads(line) for p in output.rglob("wse_barriers.*.jsonl") for line in p.read_text().splitlines()

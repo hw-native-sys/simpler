@@ -37,7 +37,13 @@ static inline uint32_t rt_wse_device_id() {
 }
 static inline void rt_define_wse_group(uint32_t id, const std::vector<wse::GroupMember> &members) {
     auto *ctx = current_orch_context();
-    if (!ctx->ops->is_fatal(ctx)) static_cast<const WseOrchOps *>(ctx->ops)->define_group(ctx, id, members);
+    if (ctx->ops->is_fatal(ctx)) return;
+    const auto *ops = static_cast<const WseOrchOps *>(ctx->ops);
+    std::vector<wse::GroupEndpoint> endpoints;
+    endpoints.reserve(members.size());
+    for (const auto &member : members)
+        endpoints.push_back({ops->device_id, member.core_id, member.pe_id});
+    ops->define_group(ctx, id, std::move(endpoints));
 }
 static inline int32_t rt_available_core_count() { return rt_available_cluster_count(); }
 

@@ -15,7 +15,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     std::vector<wse::GroupMember> members;
     for (uint32_t core : {2u, 6u})
         for (uint32_t pe : {1u, 3u})
-            members.push_back({uint32_t(rt_wse_device_id()), core, pe});
+            members.push_back({core, pe});
     rt_define_wse_group(0, members);
     CoreTaskArgs blocks[2], invocation;
     WseLaunchSpec launch;

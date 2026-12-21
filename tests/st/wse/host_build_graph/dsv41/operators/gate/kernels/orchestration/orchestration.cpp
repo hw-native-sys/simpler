@@ -23,7 +23,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         for (unsigned pe = 0; pe < 4; ++pe) {
             std::vector<wse::GroupMember> members;
             for (unsigned i = 0; i < count; ++i)
-                members.push_back({device, cores.core_at(i), pe});
+                members.push_back({cores.core_at(i), pe});
             rt_define_wse_group(pe, members);
         }
     CoreTaskArgs blocks[30];

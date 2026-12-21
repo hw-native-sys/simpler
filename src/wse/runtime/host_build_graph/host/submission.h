@@ -25,7 +25,7 @@ struct WseBlockArguments {
 };
 struct WseGroupDefinition {
     uint32_t id;
-    std::vector<wse::GroupMember> members;
+    std::vector<wse::GroupEndpoint> members;
 };
 struct WseKernelLaunch {
     std::vector<uint32_t> groups;

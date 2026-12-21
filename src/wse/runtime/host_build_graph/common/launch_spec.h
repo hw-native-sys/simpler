@@ -38,7 +38,7 @@ struct WseOrchOps : OrchOps {
     uint32_t device_id;
     void *launch_state;
     uint64_t (*kernel_sync_address)(OrchContext *, uint32_t, uint64_t, uint32_t);
-    void (*define_group)(OrchContext *, uint32_t, const std::vector<wse::GroupMember> &);
+    void (*define_group)(OrchContext *, uint32_t, std::vector<wse::GroupEndpoint>);
     TaskOutputTensors (*submit_wse)(OrchContext *, int32_t, const CoreTaskArgs &, const WseLaunchSpec &);
     simpler::hbg::Tensor (*global_tensor)(OrchContext *, uint32_t, uint64_t, const uint32_t *, uint32_t, DataType);
 };

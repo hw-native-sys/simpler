@@ -20,8 +20,8 @@ namespace {
 // The busy SS may finish or fail only after the peer really entered the start gate.
 // Sampling under the PE's run mutex lets the production execution path run unmodified.
 WseRun *execution;
-constexpr uint32_t core_count = 7;
-constexpr uint32_t busy_core = 2, peer_core = 6, busy_pe = 3;
+constexpr uint32_t core_count = 144;
+constexpr uint32_t busy_core = 2, peer_core = 114, busy_pe = 3;
 bool fail, cancel, sync_start, predecessor, witnessed;
 void busy(int64_t *) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -68,7 +68,7 @@ struct Wire {
     WseNodePlan nodes[2]{};
     uint32_t producer = 0;
     WseBlockPlan placements[3]{};
-    uint32_t indices[core_count + 1]{0, 0, 0, 2, 2, 2, 2, 3};
+    uint32_t indices[core_count + 1]{};
     wse::CalendarRow rows[3]{{0, 0, 0}, {1, 0, 1}, {1, 1, 1}};
     uint32_t pe_indices[core_count * WSE_PE_PER_CORE + 1]{};
     uint32_t pe_rows[5]{1, 0, 1, 2, 2};
@@ -81,7 +81,8 @@ int main(int argc, char **argv) {
     fail = std::string_view(argv[1]) == "fail" || cancel;
     predecessor = std::string_view(argv[1]) == "predecessor";
     sync_start = std::string_view(argv[1]) == "sync_start" || fail;
-    alignas(128) std::byte tasks[2 * SCHEDULER_GRAPH_TASK_STORAGE_STRIDE]{}, sram[core_count][16384]{};
+    alignas(128) std::byte tasks[2 * SCHEDULER_GRAPH_TASK_STORAGE_STRIDE]{};
+    alignas(128) static std::byte sram[core_count][16384]{};
     wse::SramRegion regions[core_count];
     for (uint32_t core = 0; core < core_count; ++core) {
         const auto base = reinterpret_cast<uintptr_t>(sram[core]);
@@ -114,9 +115,13 @@ int main(int argc, char **argv) {
     wire.placements[0] = {busy_core, 1, {busy_pe}};
     wire.placements[1] = {busy_core, 2, {2, 3}};
     wire.placements[2] = {peer_core, 2, {2, 3}};
-    for (const auto &placement : wire.placements)
+    for (const auto &placement : wire.placements) {
+        ++wire.indices[placement.core_id + 1];
         for (uint32_t i = 0; i < placement.thread_num; ++i)
             ++wire.pe_indices[placement.core_id * WSE_PE_PER_CORE + placement.thread_pes[i] + 1];
+    }
+    for (size_t i = 1; i < std::size(wire.indices); ++i)
+        wire.indices[i] += wire.indices[i - 1];
     for (size_t i = 1; i < std::size(wire.pe_indices); ++i)
         wire.pe_indices[i] += wire.pe_indices[i - 1];
     alignas(uint32_t) std::byte sync_storage[128]{};

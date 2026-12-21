@@ -194,6 +194,8 @@ def test_pe_requires_explicit_core_matching_calendar_row(tmp_path, st_platform):
 
 
 def test_started_peer_waits_for_busy_core_completion_or_failure(tmp_path, st_platform):
+    busy_pe = (2, 3)
+    peers = [(2, 2), (114, 2), (114, 3)]
     probe = build_pe_probe(
         tmp_path,
         st_platform,
@@ -210,14 +212,14 @@ def test_started_peer_waits_for_busy_core_completion_or_failure(tmp_path, st_pla
             continue
         trace = convert_swimlane(output)["traceEvents"]
         (busy,) = [event for event in trace if event.get("name") == "SS · T0" and event["ph"] == "X"]
-        assert (busy["args"]["core_id"], busy["args"]["pe_id"]) == (2, 3)
+        assert (busy["args"]["core_id"], busy["args"]["pe_id"]) == busy_pe
         starts = [event for event in trace if event["ph"] == "X" and event["name"] == "Group · T1"]
-        assert sorted((e["args"]["core_id"], e["args"]["pe_id"]) for e in starts) == [(2, 2), (2, 3), (6, 2), (6, 3)]
+        assert sorted((e["args"]["core_id"], e["args"]["pe_id"]) for e in starts) == sorted([busy_pe, *peers])
         group_waits = [
             e for e in trace if e.get("cat") == "wse.scheduler.detail" and e["name"] == "Wait for Group start"
         ]
         if mode == "sync_start":
-            assert {(e["args"]["core_id"], e["args"]["pe_id"]) for e in group_waits} == {(2, 2), (6, 2), (6, 3)}
+            assert sorted((e["args"]["core_id"], e["args"]["pe_id"]) for e in group_waits) == peers
             assert all(e["dur"] > 0 for e in group_waits)
             arrivals = sorted(
                 (e for e in trace if e["ph"] == "i" and e["name"] == "Inputs satisfied" and e["args"]["task"] == 1),
@@ -226,12 +228,12 @@ def test_started_peer_waits_for_busy_core_completion_or_failure(tmp_path, st_pla
             assert len(arrivals) == 4
             assert arrivals[-2]["args"]["seq"] < busy["args"]["end_seq"] < arrivals[-1]["args"]["seq"]
             (release,) = [e for e in trace if e["ph"] == "i" and e["name"] == "Group start condition satisfied"]
-            assert (release["args"]["core_id"], release["args"]["pe_id"]) == (2, 3)
+            assert (release["args"]["core_id"], release["args"]["pe_id"]) == busy_pe
             assert arrivals[-1]["args"]["seq"] < release["args"]["seq"] < min(e["args"]["seq"] for e in starts)
         else:
             assert not group_waits
             early = [e for e in starts if e["args"]["end_seq"] < busy["args"]["end_seq"]]
-            assert sorted((e["args"]["core_id"], e["args"]["pe_id"]) for e in early) == [(2, 2), (6, 2), (6, 3)]
+            assert sorted((e["args"]["core_id"], e["args"]["pe_id"]) for e in early) == peers
 
     output = tmp_path / "predecessor"
     output.mkdir()
@@ -239,8 +241,8 @@ def test_started_peer_waits_for_busy_core_completion_or_failure(tmp_path, st_pla
     records = json.loads((output / "chip_swimlane_records.json").read_text())["pe_records"]
     (published,) = [r["monotonic_ns"] for r in records if r["kind"] == "TASK_DONE" and r["task_id"] == 0]
     waits = [r for r in records if r["kind"] == "WAIT_PREDECESSORS"]
-    assert {(r["core_id"], r["pe_id"]) for r in waits} == {(2, 2), (6, 2), (6, 3)}
-    for core, pe in ((2, 2), (6, 2), (6, 3)):
+    assert {(r["core_id"], r["pe_id"]) for r in waits} == set(peers)
+    for core, pe in peers:
         assert any(
             r["core_id"] == core
             and r["pe_id"] == pe

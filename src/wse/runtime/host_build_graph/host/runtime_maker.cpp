@@ -470,11 +470,11 @@ bool create_scheduler_state(
         return offset;
     };
     std::vector<WseGroupPlan> group_plans;
-    std::vector<const std::vector<wse::GroupMember> *> group_members;
+    std::vector<const std::vector<wse::GroupEndpoint> *> group_members;
     for (const auto &[id, members] : launch_records.groups) {
         group_plans.push_back(
             {id, static_cast<uint32_t>(members.size()),
-             reserve(members.size() * sizeof(wse::GroupMember), alignof(wse::GroupMember))}
+             reserve(members.size() * sizeof(wse::GroupEndpoint), alignof(wse::GroupEndpoint))}
         );
         group_members.push_back(&members);
     }
@@ -711,7 +711,7 @@ bool create_scheduler_state(
         for (size_t i = 0; i < group_plans.size(); ++i)
             std::memcpy(
                 descriptor_bytes + group_plans[i].members_offset, group_members[i]->data(),
-                group_members[i]->size() * sizeof(wse::GroupMember)
+                group_members[i]->size() * sizeof(wse::GroupEndpoint)
             );
     }
     runtime->publish_scheduler_bootstrap(
