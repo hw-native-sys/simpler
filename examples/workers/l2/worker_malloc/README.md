@@ -1,20 +1,20 @@
 # worker_malloc — Worker memory primitives, no kernels
 
 The smallest example that exercises every host<->device memory primitive on
-the `Worker` API in isolation:
+the `Worker` API. After initialization, `memory = worker.device_memory()` selects the local allocator.
 
 | Step | API | What it proves |
 | ---- | --- | -------------- |
-| 1 | `worker.malloc(n)` | Device allocator returns a non-null pointer. |
-| 2 | `worker.copy_to(dev, host, n)` | H2D byte copy. |
-| 3 | `worker.copy_from(host, dev, n)` | D2H byte copy. |
-| 4 | `worker.free(ptr)` | Slab returns to the allocator (we churn 8x). |
+| 1 | `memory.malloc(n)` | Device allocator returns a non-null pointer. |
+| 2 | `worker.copy_to(dev, host, nbytes=n)` | H2D byte copy. |
+| 3 | `worker.copy_from(host, dev, nbytes=n)` | D2H byte copy. |
+| 4 | `memory.free(dev)` | Slab returns to the allocator (we churn 8x). |
 
 There is **no `worker.run()` call** anywhere — that's deliberate. On real
 hardware the CANN device context is per-thread, so `rtMalloc` only succeeds
 on a thread previously bound by `rtSetDevice`. `Worker.init(...)` is the
 only thing that performs that bind for the Python caller thread; if that
-path is broken, `worker.malloc()` fails with CANN error 107002 *before*
+path is broken, `memory.malloc()` fails with CANN error 107002 *before*
 any kernel ever runs. Every example that does `init() -> run() -> ...`
 accidentally masks that bug because the run path re-binds the device on the
 same thread just before allocations happen. This example doesn't.

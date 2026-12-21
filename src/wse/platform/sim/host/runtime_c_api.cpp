@@ -12,7 +12,7 @@
  * simpler host-runtime C API — WSE sim arch-specific entries.
  *
  * The WSE C API glue (simpler_init / simpler_register_callable / simpler_run /
- * device_*_ctx / etc.) lives in `wse_runtime_api.cpp` and is linked into this
+ * device_*_ctx / etc.) lives in `runtime_api.cpp` and is linked into this
  * same libhost_runtime.so. This file keeps only the
  * entries that need the concrete WSE sim `DeviceRunner` subclass
  * (`create_device_context`) plus the ACL no-op stubs that ChipWorker dlsyms
@@ -21,20 +21,50 @@
  */
 
 #include "device_runner.h"
+#include "host_log.h"
 #include "runtime_c_api.h"
-#include <algorithm>
-#include <cstdio>
 #include <stdexcept>
 
 extern "C" {
 
 int requires_aicpu_executor(void) { return 0; }
 
+int get_fixed_memory_window_ctx(DeviceContextHandle ctx, int32_t core_id, uint64_t *base, uint64_t *bytes) {
+    if (!base || !bytes) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *base = *bytes = 0;
+    if (!ctx) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    auto *runner = static_cast<DeviceRunner *>(ctx);
+    try {
+        std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
+        if (!runner->program_initialized()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        const auto window = runner->fixed_memory_window(core_id);
+        if (!window.bytes) return PTO_RUNTIME_ERR_UNSUPPORTED;
+        *base = window.base;
+        *bytes = window.bytes;
+        return 0;
+    } catch (const std::invalid_argument &) {
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
 DeviceContextHandle create_device_context(void) {
     try {
         return static_cast<DeviceContextHandle>(new DeviceRunner());
     } catch (...) {
         return NULL;
+    }
+}
+
+DeviceContextHandle
+create_device_context_for_group(const char *directory, const int32_t *device_ids, size_t count, int32_t device_id) {
+    try {
+        wse::SramStorage::DeviceGroup group{directory ? directory : "", {}, device_id};
+        if (device_ids && count) group.devices.assign(device_ids, device_ids + count);
+        return new DeviceRunner(std::move(group));
+    } catch (...) {
+        return nullptr;
     }
 }
 

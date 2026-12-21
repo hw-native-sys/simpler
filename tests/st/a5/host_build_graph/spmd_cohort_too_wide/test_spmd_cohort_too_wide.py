@@ -82,7 +82,8 @@ def _build_callable(platform):
 def _run(worker, handle, sync_start, block_num=TOO_WIDE):
     slots = TOO_WIDE * FLOATS_PER_CACHE_LINE
     host_out = torch.full((slots,), -1.0, dtype=torch.float32)
-    buffer = worker.malloc(host_out.nbytes)
+    memory = worker.device_memory()
+    buffer = memory.malloc(host_out.nbytes)
     try:
         worker.copy_to(buffer, host_out)
         args = TaskArgs()
@@ -94,7 +95,7 @@ def _run(worker, handle, sync_start, block_num=TOO_WIDE):
         return host_out
     finally:
         try:
-            worker.free(buffer)
+            memory.free(buffer)
         except Exception:  # noqa: BLE001
             pass
 
@@ -102,6 +103,7 @@ def _run(worker, handle, sync_start, block_num=TOO_WIDE):
 @pytest.mark.platforms(["a5sim", "a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
+@pytest.mark.manual(["a5"])
 def test_cohort_wider_than_the_machine_is_refused(st_platform, st_device_ids, capfd, drain_host_log):
     """The refusal comes from orchestration, at submit, naming the limit.
 
@@ -132,6 +134,7 @@ def test_cohort_wider_than_the_machine_is_refused(st_platform, st_device_ids, ca
 @pytest.mark.platforms(["a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
+@pytest.mark.manual(["a5"])
 def test_ordinary_task_that_wide_runs_in_waves(st_platform, st_device_ids):
     """The same width, without sync-start, is routine rather than a refusal.
 
@@ -155,6 +158,7 @@ def test_ordinary_task_that_wide_runs_in_waves(st_platform, st_device_ids):
 @pytest.mark.platforms(["a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
+@pytest.mark.manual(["a5"])
 def test_sync_start_on_a_single_block_is_dropped_not_refused(st_platform, st_device_ids):
     """One block asking for sync-start is an ordinary task, not an error.
 

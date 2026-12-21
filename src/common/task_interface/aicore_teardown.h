@@ -15,12 +15,13 @@
 #include <cstdint>
 #include <type_traits>
 
+constexpr uint32_t AICORE_EXIT_ACKNOWLEDGED = 1;
 constexpr uint32_t AICORE_POST_CLOSE_RELEASE = 1;
 
-// Only AICPU writes this line. It clears both words before READY or EXIT,
-// publishes one reserved request per exclusively claimed core, and releases
-// only after the matching COND nonce and window-close/readback/drain.
-// AICore bypass-loads both words and never caches or writes this line.
+// Only AICPU writes this line. It clears the line before READY or EXIT
+// and releases a core only after its current exit ACK. Register paths also
+// require window close, readback and drain. A5 HBG Calendar uses a GM ACK
+// and skips window closure. AICore bypass-loads this line.
 struct alignas(64) AicoreTeardownControl {
     uint32_t post_close_release;
     uint32_t exit_request;
@@ -32,3 +33,16 @@ static_assert(offsetof(AicoreTeardownControl, exit_request) == 4);
 static_assert(alignof(AicoreTeardownControl) == 64);
 static_assert(std::is_standard_layout_v<AicoreTeardownControl>);
 static_assert(std::is_trivially_copyable_v<AicoreTeardownControl>);
+
+// The Core publishes the report last. A worker with a retirement target
+// keeps the marker until acknowledged retirement after its final writeback.
+template <typename Report>
+inline bool aicore_report_accepted(const volatile Report *report) {
+    return __atomic_load_n(&report->aicore_done, __ATOMIC_ACQUIRE) != 0;
+}
+
+template <typename Report>
+inline void aicore_invalidate_retired_report(Report *report) {
+    report->aicore_done = 0;
+    report->aicpu_ready = 0;
+}

@@ -33,34 +33,40 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from enum import IntEnum
-from functools import cache
+from functools import cache, cached_property
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypedDict
 
 from .compile_pool import compile_slot, current_compile_workers
 from .log_config import DEFAULT_LOG_LEVEL, LOG_LEVEL_CHOICES, TIMING, configure_logging
-from .pto_isa import ensure_pto_isa_root
+from .pto_isa import ensure_pto_isa_root, prepared_pto_isa_root
 from .scene_test_cache import (
     compile_artifact_key,
     compile_incore_artifact_key,
     get_or_compile,
     get_or_compile_incore,
+    load_cached_callable,
 )
+from .tools.dfx_output import execution_directories, execution_prefix, recording_directories
 
 logger = logging.getLogger(__name__)
 
 _compile_cache: dict[tuple, object] = {}
 
-_CASE_CONFIG_KEYS = frozenset(
-    {"aicpu_thread_num", "runtime_env", "device_count", "num_sub_workers", "launch_depth", "pipeline_depth"}
-)
+_CASE_CONFIG_KEYS = frozenset({"runtime_env", "device_count", "num_sub_workers"})
 _TORCH_BACKEND_AUTOLOAD_ENV = "TORCH_DEVICE_BACKEND_AUTOLOAD"
 _TORCH_BACKEND_AUTOLOAD_VALUE_LIMIT = 64
 _RUNTIME_ENV_KEYS = frozenset({"ring_task_window", "ring_heap", "ring_dep_pool"})
 
 
+class _CoreSwimlaneOptions(TypedDict, total=False):
+    enable_core_swimlane: bool
+    core_swimlane_ring_size_mib: int
+
+
 class _DiagnosticOptions(NamedTuple):
     chip_swimlane: int
+    core_swimlane: bool
     dump_args: int
     pmu: int
     dep_gen: bool
@@ -87,6 +93,11 @@ def dump_args_level(mode) -> int:
         raise ValueError(f"unknown --dump-args mode {mode!r} (expected one of {', '.join(DUMP_ARGS_MODES)})") from None
 
 
+def add_wse_trace_options(add):
+    add("--enable-memory-trace", action="store_true", help="Record wsesim data accesses")
+    add("--enable-sync-trace", action="store_true", help="Record wsesim kernel synchronization SRAM accesses")
+
+
 def _validate_diagnostic_flags(*, chip_swimlane: int, swimlane_overhead: bool) -> None:
     """Reject diagnostic combinations that can never produce their artifact.
 
@@ -102,6 +113,7 @@ def effective_diagnostic_options(
     rounds: int,
     *,
     chip_swimlane: int,
+    core_swimlane: bool = False,
     dump_args: int,
     pmu: int,
     dep_gen: bool,
@@ -112,10 +124,11 @@ def effective_diagnostic_options(
     """Return the diagnostics that may run for the requested round count."""
     _validate_diagnostic_flags(chip_swimlane=chip_swimlane, swimlane_overhead=swimlane_overhead)
     if rounds <= 1:
-        return _DiagnosticOptions(chip_swimlane, dump_args, pmu, dep_gen, scope_stats, swimlane_overhead)
+        return _DiagnosticOptions(chip_swimlane, core_swimlane, dump_args, pmu, dep_gen, scope_stats, swimlane_overhead)
 
     disabled = (
         ("chip swimlane", chip_swimlane),
+        ("Core Swimlane", core_swimlane),
         ("args dump", dump_args),
         ("PMU", pmu),
         ("dep_gen", dep_gen),
@@ -125,7 +138,7 @@ def effective_diagnostic_options(
     for name, enabled in disabled:
         if warn and enabled:
             logger.warning("%s disabled: --rounds > 1", name)
-    return _DiagnosticOptions(0, 0, 0, False, False, False)
+    return _DiagnosticOptions(0, False, 0, 0, False, False, False)
 
 
 @cache
@@ -168,9 +181,11 @@ def standalone_pytest_options(request) -> dict:
     return {
         "rounds": getoption("--rounds", default=1),
         "skip_golden": getoption("--skip-golden", default=False),
-        "enable_chip_swimlane": getoption("--enable-chip-swimlane", default=0),
+        "enable_chip_swimlane": getoption("--enable-chip-swimlane", default=0) or 0,
         "dump_args": dump_args_level(getoption("--dump-args", default="off")),
         "enable_pmu": getoption("--enable-pmu", default=0),
+        "enable_core_swimlane": getoption("--enable-core-swimlane", default=False),
+        "core_swimlane_ring_size_mib": getoption("--core-swimlane-ring-size-mib", default=0),
         "enable_dep_gen": getoption("--enable-dep-gen", default=False),
         "enable_scope_stats": getoption("--enable-scope-stats", default=False),
         "enable_swimlane_overhead": getoption("--enable-swimlane-overhead", default=False),
@@ -243,63 +258,17 @@ def _class_wants_sdma(cls) -> bool:
     return False
 
 
-def _class_pipeline_depth(cls, cases) -> int:
-    """The one native run-resource capacity a class asks for, or zero when it asks for none.
-
-    `pipeline_depth` belongs to the Worker and is granted before its first run, so a class whose
-    cases disagree has no single answer. The pytest fixture refuses the same mix for the same
-    reason; this is the standalone path's copy of that rule, which is why the message matches.
-    """
-    requested = {int(c.get("config", {}).get("pipeline_depth", 0)) for c in cases}
-    if len(requested) > 1:
-        raise SystemExit(
-            f"{cls.__name__} mixes pipeline_depth values {sorted(requested)} across its cases; "
-            f"pipeline_depth applies to the whole Worker, so split them into one class per capacity"
-        )
-    return requested.pop() if requested else 0
-
-
-def _scene_admission_kwargs(cls, cases) -> dict:
-    """Preserve explicit scene controls, or omit every control for a default-mode scene."""
-    controls = {"pipeline_depth", "launch_depth", "pending_run_depth", "workspace_budget_bytes"}
-    if getattr(cls, "_st_automatic_admission", False):
-        if cls._st_level != 3:
-            raise ValueError("automatic_admission scene metadata requires level 3")
-        for case in cases:
-            contradictory = controls.intersection(case.get("config", {}))
-            if contradictory:
-                raise ValueError(f"{cls.__name__} automatic_admission contradicts {sorted(contradictory)}")
-        return {}
-    depths = {int(c.get("config", {}).get("launch_depth", 1)) for c in cases}
-    if len(depths) > 1:
-        raise SystemExit(
-            f"{cls.__name__} mixes launch_depth values {sorted(depths)} across its cases; "
-            "launch_depth applies to the whole Worker, so split them into one class per depth"
-        )
-    capacity = _class_pipeline_depth(cls, cases)
-    return {"launch_depth": depths.pop() if depths else 1, **({"pipeline_depth": capacity} if capacity else {})}
-
-
 def _standalone_worker_groups(selected_by_cls):
-    """The classes that may share one Worker, keyed by runtime, level, capacity, retention and cold-start owner.
+    """Group by runtime, level, diagnostic retention and cold-start owner.
 
-    Capacity is part of the key rather than something reconciled after grouping: a Worker's
-    `pipeline_depth` is granted once, before its first run, so classes that ask for different
-    numbers cannot share one. Partitioning here runs every class of a mixed module against the
-    capacity it asked for, instead of handing the whole module the smallest of them.
-
-    Cross-run diagnostic retention is in the key for the same reason and one more: it is also
-    granted once, and it changes what `run()` returning means — with it on, a diagnostic
-    artifact is not written until `flush_diagnostics()`. A class that never asked for it must
-    not be moved onto that path by a neighbour that did.
+    Retention changes the diagnostic publication barrier. Admission probes
+    measure cold startup and each need their own Worker.
     """
-    # Automatic scenes measure cold startup, so each class owns a fresh Worker.
-    groups: dict[tuple[str, int, int, bool, type | None], list[type]] = {}
-    for cls, cases in selected_by_cls.items():
+    groups: dict[tuple[str, int, bool, type | None], list[type]] = {}
+    for cls in selected_by_cls:
         key = (
             cls._st_runtime,
             cls._st_level,
-            _class_pipeline_depth(cls, cases),
             bool(getattr(cls, "_st_collect_across_runs", False)),
             cls if getattr(cls, "_st_automatic_admission", False) else None,
         )
@@ -632,6 +601,15 @@ class ChildMemoryTaskArgs:
         self.tensors = {}
         self.directions = {}
 
+    @cached_property
+    def _memory(self):
+        from simpler.device_memory import FixedDeviceMemory  # noqa: PLC0415
+
+        memory = self.worker.device_memory()
+        if isinstance(memory, FixedDeviceMemory):
+            raise NotImplementedError("child_memory requires dynamically allocated device memory")
+        return memory
+
     def add(self, name, host, direction):
         from simpler.task_interface import ArgDirection as D  # noqa: PLC0415
 
@@ -649,14 +627,14 @@ class ChildMemoryTaskArgs:
             # it on the ordinary host-memory path, so `build_args` callers must
             # reconcile their own argument list -- see the count check there.
             return
-        buf = self.worker.malloc(size)
+        buf = self._memory.malloc(size)
         try:
             if direction != D.OUT:
                 self.worker.copy_to(buf, host)
             tensor = buf.tensor(tuple(host.shape), int(torch_dtype_to_datatype(host.dtype).value))
         except BaseException:
             try:
-                self.worker.free(buf)
+                self._memory.free(buf)
             except Exception as exc:  # noqa: BLE001 -- preserve the construction failure
                 logger.warning("Child-memory tensor cleanup failed: %s", exc)
             raise
@@ -698,7 +676,7 @@ class ChildMemoryTaskArgs:
         while self.buffers:
             _, buf = self.buffers.popitem()
             try:
-                self.worker.free(buf)
+                self._memory.free(buf)
             except Exception as exc:  # noqa: BLE001 -- attempt all frees, preserve the test result
                 logger.warning("Child-memory tensor cleanup failed: %s", exc)
 
@@ -1177,6 +1155,41 @@ def is_manual_for_platform(manual, platform: str | None) -> bool:
     return bool(manual)
 
 
+def manual_marker_applies(marker, platform: str | None) -> bool:
+    if marker is None:
+        return False
+
+    import pytest  # noqa: PLC0415
+
+    unknown_kwargs = set(marker.kwargs) - {"platforms"}
+    if unknown_kwargs:
+        names = ", ".join(sorted(unknown_kwargs))
+        raise pytest.UsageError(f"@pytest.mark.manual got unsupported keyword argument(s): {names}")
+    if marker.args and "platforms" in marker.kwargs:
+        raise pytest.UsageError(
+            "@pytest.mark.manual platforms must be passed either positionally or by keyword, not both"
+        )
+
+    if "platforms" in marker.kwargs:
+        platforms = marker.kwargs["platforms"]
+    elif marker.args:
+        platforms = marker.args[0] if len(marker.args) == 1 else marker.args
+    else:
+        return True
+    if platforms is None or platform is None:
+        return True
+    return is_manual_for_platform(platforms, platform)
+
+
+def is_manual_item(item, platform):
+    return any(manual_marker_applies(marker, platform) for marker in item.iter_markers("manual"))
+
+
+def is_manual_scene_case(item, case, platform):
+    """A pytest method or parameter may move all its matching scene cases to Daily."""
+    return is_manual_for_platform(case.get("manual"), platform) or is_manual_item(item, platform)
+
+
 def _select_cases(test_classes, platform: str, selectors: list[tuple], manual_mode: str):
     """Resolve (class, case) pairs to run. Validates selectors strictly.
 
@@ -1244,15 +1257,8 @@ def _outputs_dir() -> Path:
 def build_output_prefix(case_label: str) -> Path:
     """Per-case directory for diagnostic artifacts.
 
-    Each case gets its own ``outputs/<case_label>_<timestamp>/`` directory; the
-    runtime writes ``chip_swimlane_records.json``, ``args_dump/``, and ``pmu.csv``
-    under that root with fixed filenames. Two cases of the same name run in
-    the same second is not a contemplated scenario (parallel xdist runs differ
-    by class+method).
-
-    The directory is created here: the dep_gen host replay (and any other
-    writer) ``fopen``s ``<prefix>/<file>`` directly without an mkdir of its
-    own, so the prefix must exist before the runtime call.
+    Host writers use the prefix directly. Ascend Device collectors share
+    one recording_N/execution_M directory per execution below this prefix.
     """
     from datetime import datetime  # noqa: PLC0415
 
@@ -1279,9 +1285,8 @@ def _run_swimlane_converter(
     Returns whether it produced its output, so a caller with a narrower fallback
     than "give up" can take it.
 
-    When ``input_path`` is given, the converter derives its output filename from
-    the input's timestamp (see ``swimlane_converter._resolve_output_path``).
-    Without it, the converter auto-selects the latest ``chip_swimlane_records_*.json``.
+    For a single execution, the converter writes next to the input file.
+    Without an input it selects the latest ``chip_swimlane_records.json``.
 
     ``enable_overhead`` forwards the converter's ``--overhead`` flag — adds the
     8 Overhead Analysis counter tracks (per-engine idle/ready/overhead + system
@@ -1388,23 +1393,13 @@ def _convert_rank_swimlanes(
     relative timeline. Losing the common axis should cost the common axis, not
     the whole case's swimlane.
     """
-    from simpler_setup.tools.swimlane_converter import (  # noqa: PLC0415, PLC2701
-        _capture_records_paths,
-        discover_l3_conversion_targets,
-    )
+    from simpler_setup.tools.swimlane_converter import discover_l3_conversion_targets  # noqa: PLC0415
 
     def dump_name_map(capture_dir: Path) -> Path | None:
         if not callable_spec:
             return None
         safe_label = _sanitize_for_filename(case_label)
         return _dump_name_map(_extract_name_map(callable_spec), capture_dir / f"name_map_{safe_label}.json")
-
-    # Both shapes count: the fixed name the non-retained path writes, and a
-    # retained artifact the capture's own dispatch identity names.
-    captures = [path for path in _rank_capture_dirs(output_prefix) if _capture_records_paths(path)]
-    if not captures:
-        logger.warning(f"[{case_label}] no Rank capture is present under {output_prefix}")
-        return
 
     try:
         targets = discover_l3_conversion_targets(output_prefix)
@@ -1430,9 +1425,7 @@ def _convert_rank_swimlanes(
             publish_derived_host_logs=bool(host_logs),
         )
         if not merged:
-            # The files this target selected, never a fresh scan of its
-            # directories: a scan would offer the other form too, and could
-            # resurrect a capture discovery rejected for a duplicate identity.
+            # Keep the exact files verified during dispatch discovery.
             if len(target["capture_dirs"]) != len(target["records_paths"]):
                 raise ValueError("swimlane capture directories and record paths must have equal lengths")
             for capture_dir, records_path in zip(target["capture_dirs"], target["records_paths"]):
@@ -1450,13 +1443,7 @@ def _convert_case_swimlane(
     callable_spec: dict | None = None,
     enable_overhead: bool = False,
 ) -> None:
-    """Post-case: invoke the swimlane converter on the perf file the runtime
-    just wrote into ``<output_prefix>/chip_swimlane_records.json``. No diff/rename
-    dance — the path is known a priori from CallConfig.output_prefix.
-
-    A run whose chips are forked ChipWorker children writes below ``rankN/dN``
-    instead, and its presence is what selects the multi-Rank postprocessor.
-    """
+    """Convert each local execution or merge the Rank captures of an L3 case."""
     import logging  # noqa: PLC0415
 
     logger = logging.getLogger(__name__)
@@ -1472,19 +1459,24 @@ def _convert_case_swimlane(
         )
         return
 
-    perf_file = output_prefix / "chip_swimlane_records.json"
-    if not perf_file.exists():
-        logger.warning(f"[{case_label}] {perf_file} not produced; skipping conversion")
+    # WSE writes directly to the case prefix.
+    directories = execution_directories(output_prefix) or [output_prefix]
+    candidates = (directory / "chip_swimlane_records.json" for directory in directories)
+    records = [path for path in candidates if path.is_file()]
+    if not records:
+        logger.warning(f"[{case_label}] no Chip Swimlane records under {output_prefix}")
         return
 
-    # Dump callable name mapping if the CALLABLE spec provides names
+    # Another recording under the same prefix may use different function IDs.
+    prefix = execution_prefix(output_prefix) or output_prefix
     func_names_path = None
-    if callable_spec:
+    if callable_spec and len(recording_directories(prefix)) <= 1:
         mapping = _extract_name_map(callable_spec)
         safe_label = _sanitize_for_filename(case_label)
-        func_names_path = _dump_name_map(mapping, output_prefix / f"name_map_{safe_label}.json")
+        func_names_path = _dump_name_map(mapping, prefix / f"name_map_{safe_label}.json")
 
-    _run_swimlane_converter(input_path=perf_file, func_names_path=func_names_path, enable_overhead=enable_overhead)
+    for path in records:
+        _run_swimlane_converter(input_path=path, func_names_path=func_names_path, enable_overhead=enable_overhead)
 
 
 def _run_deps_viewer(
@@ -1520,9 +1512,7 @@ def _graph_case_dep_gen(
     output_prefix: Path,
     callable_spec: dict | None = None,
 ) -> None:
-    """Post-case: invoke deps_viewer on the deps.json the dep-gen host
-    replay just wrote into ``<output_prefix>/deps.json``.
-    """
+    """Render a Host or Device dependency graph using its call's name map."""
     import logging  # noqa: PLC0415
 
     logger = logging.getLogger(__name__)
@@ -1534,7 +1524,8 @@ def _graph_case_dep_gen(
     func_names_path = None
     if callable_spec:
         safe_label = _sanitize_for_filename(case_label)
-        name_map_path = output_prefix / f"name_map_{safe_label}.json"
+        prefix = execution_prefix(output_prefix) or output_prefix
+        name_map_path = prefix / f"name_map_{safe_label}.json"
         if name_map_path.exists():
             func_names_path = name_map_path
         else:
@@ -1545,10 +1536,7 @@ def _graph_case_dep_gen(
 
 
 def _plot_case_scope_stats(case_label: str, output_prefix: Path) -> None:
-    """Post-case: turn ``<output_prefix>/scope_stats/scope_stats.jsonl`` into
-    the self-contained scope_stats HTML report. Path is known a priori from
-    CallConfig.output_prefix.
-    """
+    """Render the scope stats of one Device execution."""
     import logging  # noqa: PLC0415
 
     logger = logging.getLogger(__name__)
@@ -1571,29 +1559,38 @@ def finalize_diagnostic_outputs(
     *,
     callable_spec: dict | None = None,
     chip_swimlane: int = 0,
+    core_swimlane_runtime: str | None = None,
     dep_gen: bool = False,
     scope_stats: bool = False,
     swimlane_overhead: bool = False,
 ) -> None:
     """Run the postprocessors shared by SceneTest and standalone drivers."""
     prefix = Path(output_prefix)
-    rank_capture_dirs = _rank_capture_dirs(prefix)
     if chip_swimlane:
         _convert_case_swimlane(case_label, prefix, callable_spec=callable_spec, enable_overhead=swimlane_overhead)
+    if not core_swimlane_runtime and not dep_gen and not scope_stats:
+        return
+
+    captures = _rank_capture_dirs(prefix) or [prefix]
+    executions = [execution for capture in captures for execution in execution_directories(capture)]
+    if core_swimlane_runtime:
+        from .tools._core_swimlane_convert import render_captures  # noqa: PLC0415
+
+        render_captures(executions, core_swimlane_runtime)
     if dep_gen:
-        dep_targets = [path for path in rank_capture_dirs if (path / "deps.json").is_file()]
-        if dep_targets:
-            for target in dep_targets:
-                _graph_case_dep_gen(case_label, target, callable_spec=callable_spec)
-        else:
-            _graph_case_dep_gen(case_label, prefix, callable_spec=callable_spec)
+        # HBG emits a Host graph even when no Device execution was launched.
+        prefixes = [execution_prefix(capture) or capture for capture in captures]
+        targets = [path for path in (*prefixes, *executions) if (path / "deps.json").is_file()]
+        shared = {path for path in prefixes if callable_spec and len(recording_directories(path)) > 1}
+        for target in targets or [prefix]:
+            spec = None if execution_prefix(target) in shared else callable_spec
+            _graph_case_dep_gen(case_label, target, callable_spec=spec)
     if scope_stats:
-        scope_targets = [path for path in rank_capture_dirs if (path / "scope_stats" / "scope_stats.jsonl").is_file()]
-        if scope_targets:
-            for target in scope_targets:
-                _plot_case_scope_stats(case_label, target)
-        else:
-            _plot_case_scope_stats(case_label, prefix)
+        targets = [path for path in executions if (path / "scope_stats" / "scope_stats.jsonl").is_file()]
+        if not targets:
+            logger.warning(f"[{case_label}] no scope stats under {prefix}")
+        for target in targets:
+            _plot_case_scope_stats(case_label, target)
 
 
 def _name_failing_case(exc: BaseException, cls_name: str, case_name: str) -> None:
@@ -1633,11 +1630,14 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
     rounds,
     skip_golden,
     enable_chip_swimlane,
+    enable_core_swimlane=False,
+    core_swimlane_ring_size_mib=0,
     enable_dump_args,
     enable_pmu,
     enable_dep_gen,
     enable_scope_stats,
     enable_swimlane_overhead=False,
+    capture_dir=None,
 ):
     """Execute a pre-filtered list of cases for one class (layers 5-6).
 
@@ -1646,11 +1646,17 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
     with the original exception preserved as their cause; the caller decides
     fail-fast vs collect semantics.
     """
+    core_swimlane_options: _CoreSwimlaneOptions = {"enable_core_swimlane": True} if enable_core_swimlane else {}
+    if enable_core_swimlane and core_swimlane_ring_size_mib:
+        core_swimlane_options["core_swimlane_ring_size_mib"] = core_swimlane_ring_size_mib
     cls_name = type(cls_inst).__name__
     callable_spec = getattr(type(cls_inst), "CALLABLE", None)
-    diagnostics_on = (
-        enable_chip_swimlane
+    framework_diagnostics = not getattr(cls_inst, "MANAGES_DIAGNOSTICS", False)
+    diagnostics_on = framework_diagnostics and (
+        capture_dir
+        or enable_chip_swimlane
         or enable_dump_args
+        or enable_core_swimlane
         or enable_pmu
         or enable_dep_gen
         or enable_scope_stats
@@ -1662,7 +1668,7 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
         # any diagnostic flag is on; CallConfig::validate() throws otherwise.
         # scope_stats writes below the per-case output prefix, so it uses the
         # same output-prefix allocation as the other diagnostics.
-        prefix = build_output_prefix(case_label) if diagnostics_on else Path("")
+        prefix = capture_dir or (build_output_prefix(case_label) if diagnostics_on else Path(""))
         try:
             cls_inst._run_and_validate(
                 worker,
@@ -1677,25 +1683,30 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
                 enable_dep_gen=enable_dep_gen,
                 enable_scope_stats=enable_scope_stats,
                 output_prefix=str(prefix) if diagnostics_on else "",
+                **core_swimlane_options,
             )
         except Exception as exc:
             _name_failing_case(exc, cls_name, case["name"])
             raise
         finally:
-            if enable_chip_swimlane and getattr(worker, "_config", {}).get("collect_across_runs"):
+            if (enable_chip_swimlane or enable_core_swimlane) and getattr(worker, "_config", {}).get(
+                "collect_across_runs"
+            ):
                 try:
                     worker.flush_diagnostics()
                 except RuntimeError as error:
                     logger.warning("[%s] diagnostic flush failed: %s", case_label, error)
-            finalize_diagnostic_outputs(
-                case_label,
-                prefix,
-                callable_spec=callable_spec,
-                chip_swimlane=enable_chip_swimlane,
-                dep_gen=enable_dep_gen,
-                scope_stats=enable_scope_stats,
-                swimlane_overhead=enable_swimlane_overhead,
-            )
+            if framework_diagnostics:
+                finalize_diagnostic_outputs(
+                    case_label,
+                    prefix,
+                    callable_spec=callable_spec,
+                    chip_swimlane=0 if capture_dir else enable_chip_swimlane,
+                    core_swimlane_runtime=cls_inst._st_runtime if enable_core_swimlane else None,
+                    dep_gen=enable_dep_gen,
+                    scope_stats=enable_scope_stats,
+                    swimlane_overhead=enable_swimlane_overhead,
+                )
 
 
 def _describe_mismatch(actual, expected, rtol, atol) -> str:
@@ -1774,14 +1785,15 @@ def _compare_outputs(test_args, golden_args, output_names, rtol, atol):
             raise AssertionError(f"Golden mismatch on '{name}': {_describe_mismatch(actual, expected, rtol, atol)}")
 
 
-def compile_chip_callable_spec(spec, platform, runtime, cache_key):
+def compile_chip_callable_spec(spec, platform, runtime, cache_key, *, cache_only=False):
     """Compile a chip entry spec into a memory- and disk-cached ``ChipCallable``.
 
     The one compile path for a `CALLABLE`-shaped spec dict, whoever owns the
     Worker: the `SceneTestCase` classes below, the `st_worker` pytest fixture,
     and standalone cases that drive an L3 Worker themselves. Key it through
     ``l3_compile_cache_key`` so every path shares one cache entry per
-    orchestration.
+    orchestration. With ``cache_only=True``, validate the checkout and the
+    current disk artifact without fetching dependencies or waiting on builds.
     """
     from simpler.task_interface import ChipCallable, CoreCallable  # noqa: PLC0415
 
@@ -1791,29 +1803,11 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key):
 
     orch = spec["orchestration"]
     incores = spec["incores"]
-    capability_keys = []
-    capabilities = []
-    for kernel in incores:
-        # Validate before cache lookup or compilation through the same public
-        # constructor that owns the serialized declaration contract.
-        capability = CoreCallable.build(
-            signature=[], binary=b"", async_capability=kernel.get("async_capability")
-        ).async_capability
-        capabilities.append(capability)
-        capability_keys.append(
-            (
-                kernel["func_id"],
-                capability["version"],
-                capability["mode"],
-                capability["max_conditions"],
-                capability["condition_types"],
-            )
-        )
-    cache_key = (cache_key, tuple(capability_keys))
-    if cache_key in _compile_cache:
+    cache_only = cache_only or os.environ.get("SIMPLER_REQUIRE_CACHED_CALLABLES") == "1"
+    if not cache_only and cache_key in _compile_cache:
         return _compile_cache[cache_key]
 
-    pto_isa_root = ensure_pto_isa_root()
+    pto_isa_root = prepared_pto_isa_root() if cache_only else ensure_pto_isa_root()
     kc = KernelCompiler(platform=platform)
     is_sim = platform.endswith("sim")
     inc_dirs = kc.get_orchestration_include_dirs(runtime)
@@ -1846,10 +1840,6 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key):
                 include_dirs,
             )
         )
-    if not (len(incores) == len(resolved_extra_dirs) == len(incore_artifact_keys) == len(capabilities)):
-        raise ValueError(
-            "incore specifications, include paths, artifact keys, and capabilities must have equal lengths"
-        )
     compiler_token = kc.compile_cache_token(runtime, [k["core_type"] for k in incores])
     artifact_key = compile_artifact_key(
         {
@@ -1870,14 +1860,22 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key):
                     "func_id": k["func_id"],
                     "core_type": k["core_type"],
                     "signature": k.get("signature", []),
-                    "async_capability": capability,
                     "artifact_key": incore_artifact_key,
                 }
-                for k, incore_artifact_key, capability in zip(incores, incore_artifact_keys, capabilities)
+                for k, incore_artifact_key in zip(incores, incore_artifact_keys)
             ],
         },
         orchestration_units,
     )
+
+    if cache_only:
+        cached = load_cached_callable(artifact_key)
+        if cached is None:
+            raise RuntimeError(
+                f"Missing prepared callable for {orch['source']}. "
+                "Run python -m simpler_setup.tools.scene_test_compile before allocating devices."
+            )
+        return cached
 
     def compile_callable():
         def compile_orchestration():
@@ -1896,7 +1894,7 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key):
                 # The cached representation is determined only by platform, which is in the artifact key.
                 return binary if is_sim else extract_text_section(binary)
 
-            return get_or_compile_incore(incore_artifact_key, compile_missing_incore)
+            return get_or_compile_incore(incore_artifact_key, compile_missing_incore, require_text_alignment=not is_sim)
 
         max_workers = min(current_compile_workers(), len(incores) + 1)
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -1913,17 +1911,16 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key):
             orch_binary = orch_future.result()
             incores_binary = [future.result() for future in incore_futures]
 
-        if not (len(incores_binary) == len(incores) == len(capabilities)):
+        if not (len(incores_binary) == len(incores)):
             raise AssertionError("compiled incore binaries must match the incore specification")
         kernel_binaries = []
-        for k, incore, capability in zip(incores, incores_binary, capabilities):
+        for k, incore in zip(incores, incores_binary):
             kernel_binaries.append(
                 (
                     k["func_id"],
                     CoreCallable.build(
                         signature=k.get("signature", []),
                         binary=incore,
-                        async_capability=capability,
                     ),
                 )
             )
@@ -1959,6 +1956,12 @@ def _validate_case_configs(cls: type) -> None:
                 f"{cls.__name__}.CASES[{index}] ({case_name!r}) config must be a mapping, got {type(config).__name__}"
             )
 
+        removed = sorted({"pipeline_depth", "launch_depth", "pending_run_depth"}.intersection(config))
+        if removed:
+            raise ValueError(
+                f"{cls.__name__}.CASES[{index}] ({case_name!r}) must omit {', '.join(removed)}. "
+                "The runtime determines admission from available resources."
+            )
         unknown_config = sorted(set(config) - _CASE_CONFIG_KEYS)
         if unknown_config:
             raise ValueError(
@@ -1991,9 +1994,9 @@ def scene_test(
 
     Platforms are declared per-case in CASES, not here.
 
-    ``automatic_admission`` is test-only metadata for an L3 Worker constructed
-    with all admission controls omitted. Explicit controls on such a class
-    are contradictory and rejected; existing scenes keep explicit launch depth.
+    ``automatic_admission`` isolates an L3 admission probe on a fresh Worker
+    so it can measure capacity growth from cold startup. All scenes use the
+    runtime's admission policy.
 
     ``collect_across_runs`` opts the class's Worker into cross-run diagnostic
     retention. It changes when a diagnostic file exists — with it on, ``run()``
@@ -2006,8 +2009,8 @@ def scene_test(
     def decorator(cls):
         level_decorator(cls)
         cls._st_automatic_admission = automatic_admission
-        if automatic_admission:
-            _scene_admission_kwargs(cls, cls.CASES)
+        if automatic_admission and cls._st_level != 3:
+            raise ValueError("automatic_admission scene metadata requires level 3")
         _validate_case_configs(cls)
         cls._st_runtime = runtime
         cls._st_collect_across_runs = collect_across_runs
@@ -2048,6 +2051,8 @@ class SceneTestCase:
     # self-describing enough to still be checked.
     SKIP_GOLDEN: bool = False
     RUNTIME_ENV: dict = {}
+    # A custom execution hook may capture separate passes and convert them off-card.
+    MANAGES_DIAGNOSTICS: bool = False
 
     def generate_args(self, params) -> TaskArgsBuilder:
         """Return TaskArgsBuilder with ordered TensorArg/Scalar specs."""
@@ -2079,15 +2084,19 @@ class SceneTestCase:
         return compile_chip_callable_spec(cls.CALLABLE, platform, cls._st_runtime, cache_key)
 
     @classmethod
+    def _compile_l3_chip_callable(cls, platform, entry):
+        """Load or compile one L3 chip callable before Worker initialization."""
+        cache_key = l3_compile_cache_key(cls.__module__, cls.__qualname__, entry["name"], platform, cls._st_runtime)
+        return compile_chip_callable_spec(entry, platform, cls._st_runtime, cache_key)
+
+    @classmethod
     def _compile_l3_callables(cls, platform):
         """Compile all ChipCallable entries in CALLABLE['callables'] (L3)."""
         compiled = {}
         for entry in cls.CALLABLE["callables"]:
             if "orchestration" in entry:
                 name = entry["name"]
-                cache_key = l3_compile_cache_key(cls.__module__, cls.__qualname__, name, platform, cls._st_runtime)
-                chip = compile_chip_callable_spec(entry, platform, cls._st_runtime, cache_key)
-                compiled[name] = chip
+                compiled[name] = cls._compile_l3_chip_callable(platform, entry)
                 compiled[f"{name}_sig"] = entry["orchestration"].get("signature", [])
         return compiled
 
@@ -2136,18 +2145,18 @@ class SceneTestCase:
         self,
         config_dict,
         enable_chip_swimlane=0,
+        enable_core_swimlane=False,
         enable_dump_args=False,
         enable_pmu=0,
         enable_dep_gen=False,
         enable_scope_stats=False,
         *,
         output_prefix="",
+        core_swimlane_ring_size_mib=0,
     ):
         from simpler.task_interface import CallConfig  # noqa: PLC0415
 
         config = CallConfig()
-        # 0 = auto: DeviceRunner uses the architecture default.
-        config.aicpu_thread_num = config_dict.get("aicpu_thread_num", 0)
         # Per-task ring sizing (tensormap_and_ringbuffer only; 0 = unset),
         # nested under the "runtime_env" key. This is the only way to size the
         # rings -- there is no process-wide env. Each value is either a scalar
@@ -2158,6 +2167,8 @@ class SceneTestCase:
         config.runtime_env.ring_heap = runtime_env.get("ring_heap", 0)
         config.runtime_env.ring_dep_pool = runtime_env.get("ring_dep_pool", 0)
         config.enable_chip_swimlane = enable_chip_swimlane
+        config.enable_core_swimlane = enable_core_swimlane
+        config.core_swimlane_ring_size_mib = core_swimlane_ring_size_mib
         config.enable_dump_args = enable_dump_args
         config.enable_pmu = enable_pmu  # 0=disabled, >0=enabled with event type
         config.enable_dep_gen = enable_dep_gen
@@ -2195,12 +2206,17 @@ class SceneTestCase:
         rounds=1,
         skip_golden=False,
         enable_chip_swimlane=0,
+        enable_core_swimlane=False,
         enable_dump_args=False,
         enable_pmu=0,
         enable_dep_gen=False,
         enable_scope_stats=False,
         output_prefix="",
+        core_swimlane_ring_size_mib=0,
     ):
+        core_swimlane_options: _CoreSwimlaneOptions = {"enable_core_swimlane": True} if enable_core_swimlane else {}
+        if enable_core_swimlane and core_swimlane_ring_size_mib:
+            core_swimlane_options["core_swimlane_ring_size_mib"] = core_swimlane_ring_size_mib
         if self._st_level == 2:
             self._run_and_validate_l2(
                 worker,
@@ -2214,6 +2230,7 @@ class SceneTestCase:
                 enable_dep_gen=enable_dep_gen,
                 enable_scope_stats=enable_scope_stats,
                 output_prefix=output_prefix,
+                **core_swimlane_options,
             )
         elif self._st_level == 3:
             self._run_and_validate_l3(
@@ -2229,6 +2246,7 @@ class SceneTestCase:
                 enable_dep_gen=enable_dep_gen,
                 enable_scope_stats=enable_scope_stats,
                 output_prefix=output_prefix,
+                **core_swimlane_options,
             )
 
     def _run_and_validate_l2(  # noqa: PLR0913 -- threads CLI diagnostic flags + case context
@@ -2239,11 +2257,13 @@ class SceneTestCase:
         rounds=1,
         skip_golden=False,
         enable_chip_swimlane=0,
+        enable_core_swimlane=False,
         enable_dump_args=False,
         enable_pmu=0,
         enable_dep_gen=False,
         enable_scope_stats=False,
         output_prefix="",
+        core_swimlane_ring_size_mib=0,
     ):
         params = case.get("params", {})
         config_dict = case.get("config", {})
@@ -2301,6 +2321,8 @@ class SceneTestCase:
                 config = self._build_config(
                     config_dict,
                     enable_chip_swimlane=enable_chip_swimlane,
+                    enable_core_swimlane=enable_core_swimlane,
+                    core_swimlane_ring_size_mib=core_swimlane_ring_size_mib,
                     enable_dump_args=enable_dump_args,
                     enable_pmu=enable_pmu,
                     enable_dep_gen=enable_dep_gen,
@@ -2326,11 +2348,13 @@ class SceneTestCase:
         rounds=1,
         skip_golden=False,
         enable_chip_swimlane=0,
+        enable_core_swimlane=False,
         enable_dump_args=False,
         enable_pmu=0,
         enable_dep_gen=False,
         enable_scope_stats=False,
         output_prefix="",
+        core_swimlane_ring_size_mib=0,
     ):
         params = case.get("params", {})
         config_dict = case.get("config", {})
@@ -2384,6 +2408,8 @@ class SceneTestCase:
                 config = self._build_config(
                     config_dict,
                     enable_chip_swimlane=enable_chip_swimlane,
+                    enable_core_swimlane=enable_core_swimlane,
+                    core_swimlane_ring_size_mib=core_swimlane_ring_size_mib,
                     enable_dump_args=enable_dump_args,
                     enable_pmu=enable_pmu,
                     enable_dep_gen=enable_dep_gen,
@@ -2422,7 +2448,7 @@ class SceneTestCase:
         """Return the multi-round-safe chip-swimlane level for extension hooks."""
         return effective_diagnostic_options(
             request.config.getoption("--rounds", default=1),
-            chip_swimlane=request.config.getoption("--enable-chip-swimlane", default=0),
+            chip_swimlane=request.config.getoption("--enable-chip-swimlane", default=0) or 0,
             dump_args=0,
             pmu=0,
             dep_gen=False,
@@ -2462,15 +2488,17 @@ class SceneTestCase:
 
         rounds = request.config.getoption("--rounds", default=1)
         skip_golden = request.config.getoption("--skip-golden", default=False)
-        enable_chip_swimlane = request.config.getoption("--enable-chip-swimlane", default=0)
+        enable_chip_swimlane = request.config.getoption("--enable-chip-swimlane", default=0) or 0
         enable_dump_args = dump_args_level(request.config.getoption("--dump-args", default="off"))
         enable_pmu = request.config.getoption("--enable-pmu", default=0)
+        enable_core_swimlane = request.config.getoption("--enable-core-swimlane", default=False)
         enable_dep_gen = request.config.getoption("--enable-dep-gen", default=False)
         enable_scope_stats = request.config.getoption("--enable-scope-stats", default=False)
         enable_swimlane_overhead = request.config.getoption("--enable-swimlane-overhead", default=False)
         diagnostics = effective_diagnostic_options(
             rounds,
             chip_swimlane=enable_chip_swimlane,
+            core_swimlane=enable_core_swimlane,
             dump_args=enable_dump_args,
             pmu=enable_pmu,
             dep_gen=enable_dep_gen,
@@ -2478,12 +2506,20 @@ class SceneTestCase:
             swimlane_overhead=enable_swimlane_overhead,
         )
         enable_chip_swimlane = diagnostics.chip_swimlane
+        enable_core_swimlane = diagnostics.core_swimlane
         enable_dump_args = diagnostics.dump_args
         enable_pmu = diagnostics.pmu
         enable_dep_gen = diagnostics.dep_gen
         enable_scope_stats = diagnostics.scope_stats
         enable_swimlane_overhead = diagnostics.swimlane_overhead
 
+        capture_dir = None
+        if request.config.getoption("--enable-memory-trace", False) or request.config.getoption(
+            "--enable-sync-trace", False
+        ):
+            from .tools.wse.runner import capture_directory  # noqa: PLC0415
+
+            capture_dir = capture_directory()
         callable_obj = self.build_callable(st_platform)
         sub_handles = getattr(type(self), "_st_sub_handles", {})
         # For L3, use registered chip handles instead of raw ChipCallable
@@ -2501,11 +2537,14 @@ class SceneTestCase:
             rounds=rounds,
             skip_golden=skip_golden,
             enable_chip_swimlane=enable_chip_swimlane,
+            enable_core_swimlane=enable_core_swimlane,
+            core_swimlane_ring_size_mib=request.config.getoption("--core-swimlane-ring-size-mib", default=0),
             enable_dump_args=enable_dump_args,
             enable_pmu=enable_pmu,
             enable_dep_gen=enable_dep_gen,
             enable_scope_stats=enable_scope_stats,
             enable_swimlane_overhead=enable_swimlane_overhead,
+            capture_dir=capture_dir,
         )
 
     def _matching_cases(self, st_platform, request):
@@ -2520,7 +2559,7 @@ class SceneTestCase:
                 continue
             if not _match_selectors(cls_name, case["name"], selectors):
                 continue
-            is_manual = is_manual_for_platform(case.get("manual"), st_platform)
+            is_manual = is_manual_scene_case(request.node, case, st_platform)
             if manual_mode == "exclude" and is_manual:
                 continue
             if manual_mode == "only" and not is_manual:
@@ -2576,6 +2615,7 @@ class SceneTestCase:
         )
         parser.add_argument("--rounds", type=int, default=1, help="Run each case N times (default: 1)")
         parser.add_argument("--skip-golden", action="store_true", help="Skip golden comparison (benchmark mode)")
+        add_wse_trace_options(parser.add_argument)
         parser.add_argument(
             "--enable-chip-swimlane",
             nargs="?",
@@ -2585,6 +2625,21 @@ class SceneTestCase:
             metavar="PERF_LEVEL",
             help="Enable chip swimlane. Bare flag=level 4 (full). "
             "1=AICore timing, 2=+dispatch/fanout, 3=+sched phases, 4=+orch phases",
+        )
+        parser.add_argument(
+            "--core-swimlane-ring-size-mib",
+            type=int,
+            default=0,
+            help="A5 Core Swimlane ring payload in MiB per physical sub-core. "
+            "Zero inherits the worker size (initially 4).",
+        )
+        parser.add_argument(
+            "--enable-core-swimlane",
+            action="store_true",
+            default=False,
+            help="Capture Core Swimlane on A5 hardware (writes "
+            "<output_prefix>/recording_N/execution_M/core_swimlane/core_swimlane.bin). Independent of "
+            "--enable-chip-swimlane; not implied by any chip-swimlane level.",
         )
         parser.add_argument(
             "--dump-args",
@@ -2617,7 +2672,8 @@ class SceneTestCase:
             "--enable-scope-stats",
             action="store_true",
             default=False,
-            help="Enable per-scope peak collection and emit <output_prefix>/scope_stats/scope_stats.jsonl "
+            help="Enable per-scope peak collection and emit "
+            "<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl "
             "(per-scope ring-fill peaks).",
         )
         parser.add_argument(
@@ -2668,6 +2724,8 @@ class SceneTestCase:
             help=f"Simpler logger level (debug/info/timing/warn/error/null; default {DEFAULT_LOG_LEVEL})",
         )
         args = parser.parse_args()
+        if (args.enable_memory_trace or args.enable_sync_trace) and args.platform != "wsesim":
+            parser.error("--enable-memory-trace and --enable-sync-trace require --platform wsesim")
         configure_logging(args.log_level)
 
         # Match the per-test kernel/orchestration compile to the runtime's
@@ -2695,8 +2753,9 @@ class SceneTestCase:
         # combination costs no clone.
         try:
             diagnostics = effective_diagnostic_options(
-                args.rounds,
+                1 if args.enable_memory_trace or args.enable_sync_trace else args.rounds,
                 chip_swimlane=args.enable_chip_swimlane,
+                core_swimlane=args.enable_core_swimlane,
                 dump_args=args.dump_args,
                 pmu=args.enable_pmu,
                 dep_gen=args.enable_dep_gen,
@@ -2706,6 +2765,7 @@ class SceneTestCase:
         except ValueError as e:
             parser.error(str(e))
         args.enable_chip_swimlane = diagnostics.chip_swimlane
+        args.enable_core_swimlane = diagnostics.core_swimlane
         args.dump_args = diagnostics.dump_args
         args.enable_pmu = diagnostics.pmu
         args.enable_dep_gen = diagnostics.dep_gen
@@ -2786,13 +2846,22 @@ class SceneTestCase:
                 ok = _dispatch_test_phases_standalone(module_name, selected_by_cls, args)
                 sys.exit(0 if ok else 1)
 
+        capture_dir = None
+        if args.enable_memory_trace or args.enable_sync_trace:
+            from .tools.wse.runner import capture_directory, capture_standalone_cases  # noqa: PLC0415
+
+            capture_dir = capture_directory()
+            if capture_dir is None:
+                capture_standalone_cases(module, selected, args)
+                return
+
         # ----- Inline execution (single group or child mode) -----
         by_rt_level = _standalone_worker_groups(selected_by_cls)
 
         ok = True
-        for (runtime, level, capacity, retention, _automatic), group in by_rt_level.items():
+        for (runtime, level, retention, _automatic), group in by_rt_level.items():
             retained = "  Cross-run retention: on" if retention else ""
-            print(f"\n=== Runtime: {runtime}  Level: {level}  Pipeline depth: {capacity or 'default'}{retained} ===")
+            print(f"\n=== Runtime: {runtime}  Level: {level}{retained} ===")
             worker, per_class_sub_handles, per_class_chip_handles = _create_standalone_worker(
                 group, level, args, selected_by_cls
             )
@@ -2823,11 +2892,14 @@ class SceneTestCase:
                                 rounds=args.rounds,
                                 skip_golden=args.skip_golden,
                                 enable_chip_swimlane=args.enable_chip_swimlane,
+                                enable_core_swimlane=args.enable_core_swimlane,
+                                core_swimlane_ring_size_mib=args.core_swimlane_ring_size_mib,
                                 enable_dump_args=args.dump_args,
                                 enable_pmu=args.enable_pmu,
                                 enable_dep_gen=args.enable_dep_gen,
                                 enable_scope_stats=args.enable_scope_stats,
                                 enable_swimlane_overhead=args.enable_swimlane_overhead,
+                                capture_dir=capture_dir,
                             )
                             print(f"  {label} PASSED")
                         except Exception as e:  # noqa: BLE001
@@ -2839,6 +2911,47 @@ class SceneTestCase:
                 worker.close()
 
         sys.exit(0 if ok else 1)
+
+
+def _print_capture_paths(args, result):
+    if args.platform == "wsesim" and (args.enable_memory_trace or args.enable_sync_trace):
+        for line in result.output.splitlines():
+            if line.startswith("WSE DFX: "):
+                print(line, flush=True)
+
+
+def _standalone_child_args(args):
+    common = ["-p", args.platform, "--manual", args.manual, "--log-level", args.log_level]
+    if args.exitfirst:
+        common.append("--exitfirst")
+    if args.sanitizer != "none":
+        common += ["--sanitizer", args.sanitizer]
+    if args.rounds != 1:
+        common += ["--rounds", str(args.rounds)]
+    if args.skip_golden:
+        common.append("--skip-golden")
+    if args.enable_chip_swimlane:
+        common += ["--enable-chip-swimlane", str(args.enable_chip_swimlane)]
+    if args.platform == "wsesim":
+        if args.enable_memory_trace:
+            common.append("--enable-memory-trace")
+        if args.enable_sync_trace:
+            common.append("--enable-sync-trace")
+    if args.dump_args:
+        common += ["--dump-args", str(args.dump_args)]
+    if args.enable_pmu:
+        common += ["--enable-pmu", str(args.enable_pmu)]
+    if args.enable_core_swimlane:
+        common.append("--enable-core-swimlane")
+    if args.core_swimlane_ring_size_mib:
+        common += ["--core-swimlane-ring-size-mib", str(args.core_swimlane_ring_size_mib)]
+    if args.enable_dep_gen:
+        common.append("--enable-dep-gen")
+    if args.enable_scope_stats:
+        common.append("--enable-scope-stats")
+    if args.enable_swimlane_overhead:
+        common.append("--enable-swimlane-overhead")
+    return common
 
 
 def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noqa: PLR0912 -- L3 + L2 phases + chunking + fail-fast
@@ -2856,25 +2969,7 @@ def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noq
     # Path to the user's test script — sys.argv[0] is the script they invoked.
     script = os.path.abspath(getattr(module, "__file__", sys.argv[0]))
 
-    common = ["-p", args.platform, "--manual", args.manual, "--log-level", args.log_level]
-    if args.sanitizer != "none":
-        common += ["--sanitizer", args.sanitizer]
-    if args.rounds != 1:
-        common += ["--rounds", str(args.rounds)]
-    if args.skip_golden:
-        common.append("--skip-golden")
-    if args.enable_chip_swimlane:
-        common += ["--enable-chip-swimlane", str(args.enable_chip_swimlane)]
-    if args.dump_args:
-        common += ["--dump-args", str(args.dump_args)]
-    if args.enable_pmu:
-        common += ["--enable-pmu", str(args.enable_pmu)]
-    if args.enable_dep_gen:
-        common.append("--enable-dep-gen")
-    if args.enable_scope_stats:
-        common.append("--enable-scope-stats")
-    if args.enable_swimlane_overhead:
-        common.append("--enable-swimlane-overhead")
+    common = _standalone_child_args(args)
 
     # ----- L3 phase: one subprocess per class (not per case).
     # The child's _create_standalone_worker allocates max(cls.CASES.device_count)
@@ -2891,15 +2986,19 @@ def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noq
         class_dev_count = max(int(c.get("config", {}).get("device_count", 1)) for c in cases)
         label = f"L3 {cls.__name__} (rt={cls._st_runtime}, dev={class_dev_count})"
 
-        def _build(ids, _cls=cls.__name__, _rt=cls._st_runtime):
+        # A class-wide selector would re-enable siblings excluded by the parent's --case.
+        filters = (f"{cls.__name__}::",)
+        if args.case and len(cases) < len(cls.CASES):
+            filters = tuple(f"{cls.__name__}::{case['name']}" for case in cases)
+
+        def _build(ids, _filters=filters, _rt=cls._st_runtime):
             return [
                 sys.executable,
                 script,
                 *common,
                 "-d",
                 format_device_range(ids),
-                "--case",
-                f"{_cls}::",
+                *(arg for selector in _filters for arg in ("--case", selector)),
                 "--runtime",
                 _rt,
                 "--level",
@@ -2919,6 +3018,7 @@ def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noq
         )
 
         def _on_done(res):
+            _print_capture_paths(args, res)
             tag = "PASSED" if res.returncode == 0 else f"FAILED (rc={res.returncode})"
             print(f"  {res.label}: {tag} on devices {res.device_ids}", flush=True)
 
@@ -3012,6 +3112,7 @@ def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noq
         # Use the same scheduler: pool=device_ids, fail_fast=exitfirst. This
         # gives us automatic parallelism + SIGTERM on fail-fast.
         def _on_l2_done(res):
+            _print_capture_paths(args, res)
             tag = "PASSED" if res.returncode == 0 else f"FAILED (rc={res.returncode})"
             print(f"  {res.label}: {tag}", flush=True)
 
@@ -3069,24 +3170,8 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
         (c.get("config", {}).get("num_sub_workers", 0) for cls in group for c in selected_by_cls.get(cls, [])),
         default=0,
     )
-    modes = {bool(getattr(cls, "_st_automatic_admission", False)) for cls in group}
-    if len(modes) > 1:
-        raise SystemExit("one Worker cannot serve both automatic and explicit admission scenes")
-    policies = [_scene_admission_kwargs(cls, selected_by_cls.get(cls, [])) for cls in group]
-    capacities = {policy.get("pipeline_depth", 0) for policy in policies}
-    if len(capacities) > 1:
-        raise SystemExit(f"one Worker cannot serve pipeline_depth values {sorted(capacities)}")
-    admission_kwargs = {}
-    if not modes.pop():
-        # Existing explicit classes sharing a Worker retain their conservative minimum.
-        admission_kwargs["launch_depth"] = min(policy["launch_depth"] for policy in policies)
-        capacity = capacities.pop()
-        if capacity:
-            admission_kwargs["pipeline_depth"] = capacity
-    # Not reconciled here either, and for a second reason on top of capacity's: retention changes
-    # what `run()` returning means, so neither answer is safe to pick for a class that chose the
-    # other. The caller partitions on it (see `_standalone_worker_groups`); this refusal is what a
-    # caller that grouped on runtime and level alone gets instead of a Worker.
+    if len(group) > 1 and any(getattr(cls, "_st_automatic_admission", False) for cls in group):
+        raise SystemExit("each admission probe requires a fresh Worker")
     retentions = {bool(getattr(cls, "_st_collect_across_runs", False)) for cls in group}
     if len(retentions) > 1:
         raise SystemExit(
@@ -3104,13 +3189,13 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
         device_ids = list(range(args.device, args.device + max_devices))
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=device_ids,
         num_sub_workers=max_subs,
         platform=args.platform,
         runtime=first_cls._st_runtime,
         enable_sdma=any(_class_wants_sdma(c) for c in group),
         collect_across_runs=collect_across_runs,
-        **admission_kwargs,
     )
     # Prepare sub callables per-class to avoid name collisions.
     per_class_sub_handles: dict[type, dict] = {}
@@ -3126,8 +3211,7 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
                 cls_sub_handles[entry["name"]] = handle
             elif "orchestration" in entry:
                 name = entry["name"]
-                cache_key = l3_compile_cache_key(cls.__module__, cls.__qualname__, name, args.platform, cls._st_runtime)
-                chip = compile_chip_callable_spec(entry, args.platform, cls._st_runtime, cache_key)
+                chip = cls._compile_l3_chip_callable(args.platform, entry)
                 handle = worker.register(chip)
                 cls_chip_handles[name] = handle
                 cls_chip_handles[f"{name}_sig"] = entry["orchestration"].get("signature", [])

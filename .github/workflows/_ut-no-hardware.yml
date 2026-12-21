@@ -19,6 +19,11 @@ on:
         description: github or self-cpu.
         required: true
         type: string
+      ut_arches:
+        description: Architectures whose no-hardware unit tests are affected.
+        type: string
+        required: false
+        default: a2a3,a5,wse
       python_version:
         description: Hosted Python version; CI requires Python 3.10 or newer.
         required: false
@@ -33,12 +38,13 @@ jobs:
     # Single-host CPU MPI tests must not select the runner's unsupported RDMA devices.
     env:
       UCX_TLS: "self,sm,tcp"
+      UT_ARCHES: ${{ inputs.ut_arches }}
     steps:
       - name: Checkout target
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           fetch-depth: ${{ inputs.setup_variant == 'self-cpu' && '100' || '1' }}
           persist-credentials: false
 
@@ -87,6 +93,7 @@ jobs:
         uses: ./.github/actions/setup-venv
         with:
           build-packages: "scikit-build-core nanobind<3 cmake>=3.20"
+          direct-mpi: ${{ runner.os == 'Linux' && 'true' || 'false' }}
           # Worker integration tests exercise both a2a3sim and a5sim.
           packages: "--no-build-isolation --config-settings=build.targets=build_package_sim -e .[test]"
           # CPU-pool runners provision their own CPU torch wheel.
@@ -117,26 +124,22 @@ jobs:
         if: inputs.setup_variant == 'github'
         uses: ./.github/actions/cache-ccache
 
-      - name: Install MPI for Linux unit tests
-        if: inputs.setup_variant == 'github' && runner.os == 'Linux'
-        run: |
-          # Use matching MPI wheels: Ubuntu 24.04's MPICH package cannot
-          # form a Hydra world (https://github.com/pmodels/mpich/issues/7064).
-          source .venv/bin/activate
-          pip install --only-binary=:all: 'mpi4py==4.1.2' 'mpich==4.3.2'
-          python -c "import mpi4py; mpi4py.rc.initialize=False; from mpi4py import MPI; vendor=MPI.get_vendor(); print(vendor); assert 'mpich' in vendor[0].lower()"
-          mpirun -n 3 python -c "from mpi4py import MPI; comm=MPI.COMM_WORLD; print(comm.Get_rank(), comm.Get_size()); assert comm.Get_size()==3; assert comm.allreduce(1)==3"
-
       - name: Run Python unit tests (sim)
         run: |
-          # mpirun lands in the venv during the MPI step; activation is what
-          # puts it on PATH for test_mpi_direct's launcher lookup.
           source .venv/bin/activate
           # The self-hosted pool has hundreds of threads; the 4-vCPU hosted
           # runner Daily uses does not.
           PARALLEL=()
           if [ "${{ inputs.setup_variant }}" = "self-cpu" ]; then PARALLEL=(-n 32); fi
-          .venv/bin/python -m pytest tests/ut -m "not requires_hardware" -q -rs "${PARALLEL[@]}"
+          # Finish runtime builds before tests read their published binaries in parallel.
+          builder=tests/ut/py/toolkit/test_runtime_builder_integration.py
+          cpu=(-m "not requires_hardware and not requires_toolkit" --ut-arches "$UT_ARCHES")
+          .venv/bin/python -m pytest "$builder" "${cpu[@]}" -q
+          if [ "$RUNNER_OS" = Linux ]; then
+            .venv/bin/python -m pytest tests/ut -m direct_mpi --ut-arches "$UT_ARCHES" --require-direct-mpi -q -rs -n 2
+            cpu=(-m "not direct_mpi and not requires_hardware and not requires_toolkit" --ut-arches "$UT_ARCHES")
+          fi
+          .venv/bin/python -m pytest tests/ut --ignore="$builder" "${cpu[@]}" -q -rs "${PARALLEL[@]}"
 
       - name: Build and run C++ unit tests (sim)
         run: |
@@ -178,7 +181,17 @@ jobs:
           if command -v ccache >/dev/null 2>&1; then
             ccache --show-stats
           fi
-          ctest --test-dir tests/ut/cpp/build -LE requires_hardware -j32 --output-on-failure --timeout 300
+          # CTest labels follow each target's coverage; the common unit tests run on every CPU leg.
+          scope="ut_common"
+          IFS=, read -ra arches <<< "$UT_ARCHES"
+          for arch in "${arches[@]}"; do
+            case "$arch" in
+              a2a3|a5|wse) scope+="|ut_$arch" ;;
+              *) echo "Unknown UT architecture: $arch" >&2; exit 1 ;;
+            esac
+          done
+          ctest --test-dir tests/ut/cpp/build -L "^($scope)$" -LE '^requires_(hardware|toolkit)' \
+            -j32 --output-on-failure --timeout 300 --no-tests=error
 
       - name: Verify C++ unit-test axis coverage (sim)
         run: |
@@ -217,4 +230,4 @@ jobs:
           # it runs here rather than in the pyut sweep above (which precedes this
           # build and skips it). Asserting the parser against hand-written JSON
           # would not catch the exporter and the reader drifting apart.
-          .venv/bin/python -m pytest tests/ut/py/test_swimlane_export_run_identity.py -v
+          .venv/bin/python -m pytest tests/ut/py/test_swimlane_export_run_identity.py --ut-arches "$UT_ARCHES" -v

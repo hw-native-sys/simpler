@@ -86,6 +86,8 @@ enum class GrowthAttempt : uint8_t {
     Served,
     /** Refused, and returning storage could change the answer. */
     Refused,
+    /** The refused attempt released its idle retained backing; a retry can use the returned bytes. */
+    SpaceReturned,
     /**
      * Refused by a ledger that will publish nothing further. Neither a retry
      * nor a wait can differ, so this is the caller's own failure to report.
@@ -127,7 +129,7 @@ public:
      *
      * @return 0 when this plan may grow now, else a typed resource-wait code
      */
-    int claim_permission(uint32_t slot, std::uint64_t run_epoch, AutoAdmissionState::Phase phase);
+    int claim_permission(uint32_t slot, const WorkspaceManager::Run &run, AutoAdmissionState::Phase phase);
 
     /** Whether a waiting plan may not yet try again. */
     bool still_blocked(uint32_t slot, AutoAdmissionState::Phase phase);

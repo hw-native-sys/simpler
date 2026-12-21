@@ -23,6 +23,7 @@ from tests.st.wse.host_build_graph.vector_example.test_vector_example import bui
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
 
+@pytest.mark.manual(["wsesim"])
 def test_vector_dependencies_and_rebinding(tmp_path, st_platform):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     worker.init()

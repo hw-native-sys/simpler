@@ -11,6 +11,7 @@
 #pragma once
 
 #include "host/scheduler_notifications.h"
+#include "runtime_status/error_codes.h"
 
 #include <algorithm>
 #include <map>
@@ -43,7 +44,7 @@ public:
     template <class Create>
     int acquire(
         uint32_t slot, SchedulerNotificationPurpose purpose, void *context, size_t count, Create create,
-        SchedulerDoneNotifications *out
+        SchedulerDoneNotifications *out, bool can_wait_for_retirement = true
     ) {
         if (out == nullptr || context == nullptr) return -1;
         *out = {};
@@ -75,18 +76,31 @@ public:
         }
         try {
             SchedulerDoneNotifications result;
-            try {
-                result = selected->prepare(count);
-            } catch (const SchedulerNotificationQuotaExceeded &) {
-                if (!scheduler_notification_is_required(purpose)) throw;
-                bool reclaimed = false;
-                const int rc = release_idle_optional(context, reclaimed);
-                if (rc != 0) {
-                    selected->retiring = true;
-                    return rc;
+            for (;;) {
+                try {
+                    result = selected->prepare(count);
+                    break;
+                } catch (const SchedulerNotificationQuotaExceeded &) {
+                    if (!scheduler_notification_is_required(purpose)) throw;
+                    bool reclaimed = false;
+                    bool leased = false;
+                    const auto calendar = purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER;
+                    const int rc = reclaim_idle(context, selected.get(), calendar, reclaimed, leased);
+                    if (rc != 0) {
+                        selected->retiring = true;
+                        return rc;
+                    }
+                    if (reclaimed) continue;
+                    if (calendar && leased && can_wait_for_retirement) {
+                        // Give back any partial growth while the saved plan waits.
+                        selected->retiring = true;
+                        const int release_rc = selected->release();
+                        if (release_rc != 0) return release_rc;
+                        bank.erase(std::find(bank.begin(), bank.end(), selected));
+                        return SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
+                    }
+                    throw;
                 }
-                if (!reclaimed) throw;
-                result = selected->prepare(count);
             }
             result.owner = selected;
             *out = std::move(result);
@@ -133,12 +147,18 @@ public:
 
 private:
     // Called under mutex_. The cache is the sole owner only after all run and replay leases expire.
-    int release_idle_optional(void *context, bool &reclaimed) {
+    int
+    reclaim_idle(void *context, SchedulerNotificationStorage *selected, bool calendar, bool &reclaimed, bool &leased) {
         for (auto &[key, bank] : pools_) {
-            if (scheduler_notification_is_required(key.second)) continue;
+            if (!calendar && scheduler_notification_is_required(key.second)) continue;
             for (auto it = bank.begin(); it != bank.end();) {
                 auto &pool = *it;
-                if (pool->context != context || pool.use_count() != 1 || pool->capacity() == 0) {
+                if (pool.get() == selected || pool->context != context || pool->capacity() == 0) {
+                    ++it;
+                    continue;
+                }
+                if (pool.use_count() != 1) {
+                    leased = true;
                     ++it;
                     continue;
                 }

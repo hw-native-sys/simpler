@@ -68,11 +68,11 @@ void HostGraphExporter::configure_retained_runs(bool retain_across_runs, size_t 
 
 bool HostGraphExporter::idle_locked() const { return queue_.empty() && !writer_busy_ && inline_writes_ == 0; }
 
-void HostGraphExporter::note_locked(runs::Verdict verdict, uint64_t run_epoch, const char *detail) {
+void HostGraphExporter::note_locked(runs::Verdict verdict, uint64_t capture_id, const char *detail) {
     // `ErrorSummary` takes its own lock and allocates nothing, so recording
     // while holding `mu_` adds no ordering beyond what the caller already needs:
     // the verdict must be visible before the operation stops being counted.
-    errors_.record(run_epoch, verdict, detail);
+    errors_.record(capture_id, verdict, detail);
 }
 
 bool HostGraphExporter::publish(const HostGraphExport &graph) noexcept {
@@ -157,20 +157,18 @@ bool HostGraphExporter::publish(const HostGraphExport &graph) noexcept {
     }
 }
 
-bool HostGraphExporter::seal(uint64_t run_epoch, const std::string &output_dir, TakeFn take) noexcept {
+bool HostGraphExporter::seal(const std::string &output_dir, TakeFn take) noexcept {
     if (!retain_across_runs_ || take == nullptr) return true;
 
     // --- the lease, before anything is read or touched -----------------------
+    uint64_t capture_id;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (admission_closed_) {
             // Torn down, or being torn down. Nothing may be published and no
             // state here may be read: there is no longer anyone to report to.
             stats_.lease_refused++;
-            LOG_WARN(
-                "host graph: run %llu arrived after diagnostics closed; no graph is written",
-                static_cast<unsigned long long>(run_epoch)
-            );
+            LOG_WARN("host graph: a capture arrived after diagnostics closed");
             return false;
         }
         if (!ready_) {
@@ -180,6 +178,11 @@ bool HostGraphExporter::seal(uint64_t run_epoch, const std::string &output_dir, 
             }
             ready_ = true;
         }
+        if (next_capture_id_ == 0) {
+            errors_.record_fatal("host graph capture IDs exhausted");
+            return false;
+        }
+        capture_id = next_capture_id_++;
         leases_++;
     }
 
@@ -211,7 +214,7 @@ bool HostGraphExporter::seal(uint64_t run_epoch, const std::string &output_dir, 
     if (!output_dir_fits(output_dir.size())) {
         std::lock_guard<std::mutex> lk(mu_);
         stats_.failed++;
-        note_locked(runs::Verdict::WriteFailed, run_epoch, "the output path exceeds the destination allowance");
+        note_locked(runs::Verdict::WriteFailed, capture_id, "the output path exceeds the destination allowance");
         LOG_ERROR(
             "host graph: output prefix of %zu bytes exceeds the %zu byte allowance", output_dir.size(),
             kMaxOutputDirBytes
@@ -220,20 +223,20 @@ bool HostGraphExporter::seal(uint64_t run_epoch, const std::string &output_dir, 
     }
     std::memcpy(graph->output_dir, output_dir.c_str(), output_dir.size() + 1);
     graph->output_dir_len = static_cast<uint32_t>(output_dir.size());
-    graph->run_epoch = run_epoch;
+    graph->capture_id = capture_id;
 
     const int outcome = take(graph.get());
     if (outcome != static_cast<int>(TakeOutcome::Complete)) {
         std::lock_guard<std::mutex> lk(mu_);
         stats_.not_captured++;
         note_locked(
-            runs::Verdict::WriteFailed, run_epoch,
+            runs::Verdict::WriteFailed, capture_id,
             outcome == static_cast<int>(TakeOutcome::Incomplete) ? "a task was left open, so the graph is incomplete" :
                                                                    "no host graph was captured on the sealing thread"
         );
         LOG_ERROR(
             "host graph: run %llu has no complete capture on this thread; no graph is written",
-            static_cast<unsigned long long>(run_epoch)
+            static_cast<unsigned long long>(capture_id)
         );
         return false;
     }
@@ -263,7 +266,7 @@ bool HostGraphExporter::seal(uint64_t run_epoch, const std::string &output_dir, 
             }
             if (queued) {
                 slots_[free_slot].occupied = true;
-                slots_[free_slot].run_epoch = run_epoch;
+                slots_[free_slot].capture_id = capture_id;
                 slots_[free_slot].charged = bytes;
                 stats_.open_slots++;
                 stats_.charged_bytes = budget_.charged();
@@ -290,10 +293,10 @@ bool HostGraphExporter::seal(uint64_t run_epoch, const std::string &output_dir, 
         if (published) {
             stats_.published++;
             stats_.inline_writes++;
-            note_locked(runs::Verdict::Published, run_epoch, nullptr);
+            note_locked(runs::Verdict::Published, capture_id, nullptr);
         } else {
             stats_.failed++;
-            note_locked(runs::Verdict::WriteFailed, run_epoch, "a host graph could not be published");
+            note_locked(runs::Verdict::WriteFailed, capture_id, "a host graph could not be published");
         }
     }
     return published;
@@ -349,7 +352,7 @@ void HostGraphExporter::writer_loop() {
         lk.unlock();
 
         const bool ok = publish(*graph);
-        const uint64_t epoch = graph->run_epoch;
+        const uint64_t capture_id = graph->capture_id;
         graph->release();
         graph.reset();
 
@@ -358,13 +361,13 @@ void HostGraphExporter::writer_loop() {
         // idle has already seen this result.
         if (ok) {
             stats_.published++;
-            note_locked(runs::Verdict::Published, epoch, nullptr);
+            note_locked(runs::Verdict::Published, capture_id, nullptr);
         } else {
             stats_.failed++;
-            note_locked(runs::Verdict::WriteFailed, epoch, "a host graph could not be published");
+            note_locked(runs::Verdict::WriteFailed, capture_id, "a host graph could not be published");
         }
         for (Slot &slot : slots_) {
-            if (!slot.occupied || slot.run_epoch != epoch) continue;
+            if (!slot.occupied || slot.capture_id != capture_id) continue;
             budget_.credit(slot.charged);
             slot = Slot{};
             if (stats_.open_slots > 0) stats_.open_slots--;

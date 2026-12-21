@@ -13,6 +13,7 @@
 #include <cstdint>
 using aclError = int;
 using aclrtStream = void *;
+using aclrtContext = void *;
 using aclrtEvent = void *;
 using aclmdlRI = void *;
 constexpr int ACL_SUCCESS = 0;
@@ -26,6 +27,7 @@ constexpr uint32_t ACL_EVENT_TIME_LINE = 8;
 constexpr int ACL_RT_DEV_RES_CUBE_CORE = 0;
 constexpr int ACL_RT_DEV_RES_VECTOR_CORE = 1;
 enum aclrtEventRecordedStatus { ACL_EVENT_RECORDED_STATUS_NOT_READY, ACL_EVENT_RECORDED_STATUS_COMPLETE };
+enum aclrtMemcpyKind { ACL_MEMCPY_HOST_TO_DEVICE = 1 };
 enum aclmdlRICaptureStatus {
     ACL_MODEL_RI_CAPTURE_STATUS_NONE,
     ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE,
@@ -39,6 +41,9 @@ enum aclmdlRICaptureMode {
 extern "C" {
 const char *aclGetRecentErrMsg();
 int aclFinalize();
+int aclrtGetDevice(int32_t *);
+int aclrtGetCurrentContext(aclrtContext *out);
+int aclrtSetCurrentContext(aclrtContext context);
 int aclrtGetMemInfo(int, size_t *, size_t *);
 int aclrtCreateEventExWithFlag(aclrtEvent *, uint32_t);
 int aclrtDestroyEvent(aclrtEvent);
@@ -53,6 +58,7 @@ int aclrtSynchronizeStreamWithTimeout(aclrtStream, int32_t);
 int aclrtGetStreamResLimit(aclrtStream, int, uint32_t *);
 int aclrtMemset(void *, size_t, int32_t, size_t);
 int aclrtMemsetAsync(void *, size_t, int32_t, size_t, aclrtStream);
+int aclrtMemcpyAsync(void *, size_t, const void *, size_t, aclrtMemcpyKind, aclrtStream);
 int aclrtSetOpExecuteTimeOutV2(uint64_t, uint64_t *);
 int aclrtStreamGetId(aclrtStream, int32_t *);
 int aclmdlRICaptureGetInfo(aclrtStream, aclmdlRICaptureStatus *, aclmdlRI *);

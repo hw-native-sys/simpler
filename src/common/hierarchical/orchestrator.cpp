@@ -23,16 +23,19 @@
 
 #include "common/host_span_names.h"
 #include "common/host_span_scope.h"
+#include "remote_wire.h"
 #include "worker_manager.h"
 
 void Orchestrator::init(
     TensorMap *tensormap, Ring *allocator, Scope *scope, ReadyQueue *ready_sub_queue,
-    NextLevelReadyQueues *ready_next_level_queues, WorkerManager *manager, std::function<void()> ready_notify_cb
+    NextLevelReadyQueues *ready_next_level_queues, WorkerManager *manager, std::function<void()> ready_notify_cb,
+    DirectedSubReadyQueues *targeted_sub_queues
 ) {
     tensormap_ = tensormap;
     allocator_ = allocator;
     scope_ = scope;
     ready_sub_queue_ = ready_sub_queue;
+    targeted_sub_queues_ = targeted_sub_queues;
     ready_next_level_queues_ = ready_next_level_queues;
     manager_ = manager;
     ready_notify_cb_ = std::move(ready_notify_cb);
@@ -40,7 +43,23 @@ void Orchestrator::init(
 
 bool Orchestrator::is_terminal(RunPhase phase) { return phase == RunPhase::COMPLETED || phase == RunPhase::FAILED; }
 
+namespace {
+void check_cancel_cleanup(const RunState &run) {
+    if (!run.cancel_cleanup_failed) return;
+    constexpr const char *reason = "parent cancellation cleanup failed";
+    try {
+        if (run.first_error) std::rethrow_exception(run.first_error);
+    } catch (const std::exception &exc) {
+        throw ParentCancelCleanupFailed(std::string(exc.what()) + ": " + reason);
+    } catch (...) {
+        // The run retains the original exception even when it has no diagnostic text.
+    }
+    throw ParentCancelCleanupFailed(std::string("parent dispatch failed (peer error 108): ") + reason);
+}
+}  // namespace
+
 bool Orchestrator::acceptance_ready(const std::shared_ptr<RunState> &run) {
+    check_cancel_cleanup(*run);
     return run->submission_closed && (run->pending_accepts.load(std::memory_order_acquire) == 0 ||
                                       is_terminal(run->phase.load(std::memory_order_acquire)));
 }
@@ -79,13 +98,14 @@ RunId Orchestrator::begin_run() {
             // pipeline-slot lease here; `refresh_leases_locked` hands one out
             // when a run reaches a role that can use it.
             runs_cv_.wait(lk, [this] {
-                return run_fifo_.size() < pending_run_limit_;
+                return run_fifo_.size() < admission_depth_ || cancel_cleanup_failed_;
             });
         } catch (...) {
             --begin_run_waiters_;
             throw;
         }
         --begin_run_waiters_;
+        if (cancel_cleanup_failed_) throw ParentCancelCleanupFailed("parent cancellation cleanup failed; close worker");
         // The pre-wait check was evaluated before the wait released the mutex,
         // so several callers can pass it and wake to find a builder published.
         if (building_run_id_ != INVALID_RUN_ID) {
@@ -129,32 +149,16 @@ RunId Orchestrator::begin_run() {
     return run_id;
 }
 
-void Orchestrator::configure_pipeline_depth(
-    uint32_t depth, uint32_t pending_depth, uint32_t launch_depth, uint32_t initial_admission_depth
-) {
-    if (depth == 0) {
-        throw std::invalid_argument("Orchestrator: pipeline depth is outside the supported range");
-    }
-    if (initial_admission_depth > depth) {
-        throw std::invalid_argument("Orchestrator: initial admission exceeds the directory");
-    }
-    if (launch_depth == 0 || launch_depth > depth) {
-        throw std::invalid_argument("Orchestrator: launch depth must be between one and the pipeline depth");
+void Orchestrator::configure_pipeline_depth(uint32_t granted_sets) {
+    if (granted_sets == 0) {
+        throw std::invalid_argument("Orchestrator: resource grant must be positive");
     }
     std::lock_guard<std::mutex> lk(runs_mu_);
     if (!runs_.empty() || building_run_id_ != INVALID_RUN_ID || active_run_id_ != INVALID_RUN_ID) {
-        throw std::logic_error("Orchestrator: pipeline depth cannot change after admission starts");
+        throw std::logic_error("Orchestrator: resource grant cannot change after admission starts");
     }
-    // The arena holds exactly the granted count: a set exists because a run can
-    // hold it, not because a layout reserved room for it.
-    run_resources_.regrant(depth);
-    admission_depth_ = initial_admission_depth == 0 ? depth : initial_admission_depth;
-    // Below `depth` is legal: it leaves the successor role unfillable, because
-    // that role needs a second FIFO entry to exist, and admission serializes.
-    // That is a caller's choice, not an error.
-    pending_run_limit_ = pending_depth == 0 ? admission_depth_ : pending_depth;
-    pending_run_limit_configured_ = pending_depth != 0;
-    launch_depth_ = launch_depth;
+    run_resources_.regrant(granted_sets);
+    admission_depth_ = granted_sets;
 }
 
 void Orchestrator::note_endpoint_capacity(int32_t worker_id, uint32_t sets) {
@@ -178,7 +182,6 @@ bool Orchestrator::apply_admissible_depth_locked(uint32_t sets) {
     const uint32_t clamped = sets == 0 ? 1u : (sets > grant ? grant : sets);
     const bool widened = clamped > admission_depth_;
     admission_depth_ = clamped;
-    if (!pending_run_limit_configured_) pending_run_limit_ = clamped;
     return widened;
 }
 
@@ -238,16 +241,15 @@ bool Orchestrator::refresh_leases_locked() {
     if (head == runs_.end()) return assigned;
     if (is_terminal(head->second->phase.load(std::memory_order_acquire))) return assigned;
     if (!acquire_lease_locked(head->second, &assigned)) return assigned;
-    // Then the runs behind it, in FIFO order, for as many leases as the pool holds. The head is
-    // leased first because a successor's preparation is judged against the run ahead of it, and
-    // the walk stops at the first run that cannot take one: a lease handed past a run that has
-    // none would let a successor prepare against a predecessor the device does not yet own.
-    for (size_t index = 1; index < run_fifo_.size(); ++index) {
+    // After a shrink, existing leases may be outside the new slot range.
+    // Count them toward capacity even if a lower-numbered slot is now free.
+    for (size_t index = 1; index < run_fifo_.size() && index < admission_depth_; ++index) {
         auto successor = runs_.find(run_fifo_[index]);
-        if (successor == runs_.end()) return assigned;
-        // Only a closed successor can be prepared, the same condition
-        // `preparable_run_id` reports on.
-        if (successor->second->phase.load(std::memory_order_acquire) != RunPhase::PREPARED) return assigned;
+        if (successor == runs_.end() ||
+            successor->second->phase.load(std::memory_order_acquire) != RunPhase::PREPARED ||
+            successor->second->parent_cancel_requested.load(std::memory_order_acquire)) {
+            break;
+        }
         if (!acquire_lease_locked(successor->second, &assigned)) return assigned;
     }
     return assigned;
@@ -258,7 +260,8 @@ void Orchestrator::finish_run_if_ready(const std::shared_ptr<RunState> &run) {
     {
         std::lock_guard<std::mutex> lk(run->completion_mu);
         RunPhase phase = run->phase.load(std::memory_order_acquire);
-        if (!run->submission_closed || run->active_tasks.load(std::memory_order_acquire) != 0 || is_terminal(phase) ||
+        if (run->cancel_cleanup_failed || !run->submission_closed ||
+            run->active_tasks.load(std::memory_order_acquire) != 0 || is_terminal(phase) ||
             (phase != RunPhase::EXECUTING && !run->submission_failed)) {
             return;
         }
@@ -274,6 +277,7 @@ void Orchestrator::finish_run_if_ready(const std::shared_ptr<RunState> &run) {
 
 void Orchestrator::clear_run_ready_queues(RunId run_id) {
     if (ready_sub_queue_ != nullptr) ready_sub_queue_->erase_run(run_id);
+    if (targeted_sub_queues_ != nullptr) targeted_sub_queues_->erase_run(run_id);
     if (ready_next_level_queues_ != nullptr) ready_next_level_queues_->erase_run(run_id);
 }
 
@@ -282,6 +286,7 @@ void Orchestrator::retire_terminal_run(const std::shared_ptr<RunState> &run) {
     bool authorized_early_launch = false;
     {
         std::lock_guard<std::mutex> lk(runs_mu_);
+        if (cancel_cleanup_failed_) return;
         if (active_run_id_ == run->id) active_run_id_ = INVALID_RUN_ID;
         auto pos = std::find(run_fifo_.begin(), run_fifo_.end(), run->id);
         if (pos != run_fifo_.end()) run_fifo_.erase(pos);
@@ -318,7 +323,7 @@ void Orchestrator::activate_fifo_head() {
     std::shared_ptr<RunState> run;
     {
         std::lock_guard<std::mutex> lk(runs_mu_);
-        if (active_run_id_ != INVALID_RUN_ID || run_fifo_.empty()) return;
+        if (active_run_id_ != INVALID_RUN_ID || run_fifo_.empty() || cancel_cleanup_failed_) return;
         auto it = runs_.find(run_fifo_.front());
         if (it == runs_.end()) return;
         run = it->second;
@@ -350,6 +355,16 @@ void Orchestrator::activate_fifo_head() {
 
 void Orchestrator::close_run_submission(RunId run_id) {
     auto run = get_run(run_id);
+    std::exception_ptr submit_build_error;
+    {
+        std::lock_guard<std::mutex> lk(run->completion_mu);
+        if (!run->submission_closed) submit_build_error = run->submit_build_error;
+    }
+    if (submit_build_error) {
+        fail_run_submission(run_id, submit_build_error);
+        return;
+    }
+    bool cancel_pending = false;
     {
         std::lock_guard<std::mutex> runs_lk(runs_mu_);
         if (building_run_id_ != run_id) {
@@ -364,6 +379,8 @@ void Orchestrator::close_run_submission(RunId run_id) {
             throw std::logic_error("Orchestrator::close_run_submission: submission already closed");
         }
         run->submission_closed = true;
+        cancel_pending = run->parent_cancel_requested.load(std::memory_order_relaxed);
+        if (cancel_pending) run->submission_failed = true;
         if (run->phase.load(std::memory_order_acquire) == RunPhase::BUILDING) {
             if (test_hook_) test_hook_(OrchestratorTestPoint::RUN_CLOSE_PHASE_OBSERVED);
             // Activation uses runs_mu_, so completion_mu alone cannot protect
@@ -372,6 +389,7 @@ void Orchestrator::close_run_submission(RunId run_id) {
             run->phase.compare_exchange_strong(expected, RunPhase::PREPARED, std::memory_order_acq_rel);
         }
     }
+    if (cancel_pending) cancel_unstarted_run(run, "parent dispatch failed (peer error 108)");
     run->completion_cv.notify_all();
     {
         // Before the wake, not after: the scheduler's wake is a generation
@@ -421,6 +439,75 @@ void Orchestrator::fail_run_submission(RunId run_id, std::exception_ptr error) {
     finish_run_if_ready(run);
 }
 
+void Orchestrator::request_parent_cancel(RunId run_id) {
+    // Finish a scheduler round already handing slots to endpoints before
+    // scanning their installed identities. The builder still owns its scope.
+    std::unique_lock<std::mutex> scheduler;
+    if (sched_loop_mu_ != nullptr) scheduler = std::unique_lock<std::mutex>(*sched_loop_mu_);
+    auto run = find_run(run_id);
+    if (!run) return;
+    const std::string message = "parent dispatch failed (peer error 108)";
+    bool cancel_pending = false;
+    {
+        std::lock_guard<std::mutex> lk(run->completion_mu);
+        if (run->cancel_cleanup_failed || is_terminal(run->phase.load(std::memory_order_acquire))) return;
+        if (!run->first_error) run->first_error = std::make_exception_ptr(std::runtime_error(message));
+        run->parent_cancel_requested.store(true, std::memory_order_release);
+        // While submission is open its owner can still be wiring a BUILDING
+        // slot. Closing submission takes responsibility for that sweep.
+        cancel_pending = run->submission_closed;
+        if (cancel_pending) run->submission_failed = true;
+    }
+    if (manager_ != nullptr) manager_->request_peer_cancel(run_id);
+    if (cancel_pending) cancel_unstarted_run(run, message);
+    run->completion_cv.notify_all();
+    if (ready_notify_cb_) ready_notify_cb_();
+    finish_run_if_ready(run);
+}
+
+void Orchestrator::abandon_parent_cancel(RunId run_id) {
+    std::unique_lock<std::mutex> scheduler;
+    if (sched_loop_mu_ != nullptr) scheduler = std::unique_lock<std::mutex>(*sched_loop_mu_);
+    abandon_from_progress(run_id, nullptr);
+}
+
+void Orchestrator::abandon_from_progress(RunId run_id, std::exception_ptr cause) {
+    std::lock_guard<std::mutex> lk(runs_mu_);
+    const auto failed = runs_.find(run_id);
+    if (failed == runs_.end() || cancel_cleanup_failed_) return;
+    std::exception_ptr first_error;
+    {
+        std::lock_guard<std::mutex> run_lk(failed->second->completion_mu);
+        if (is_terminal(failed->second->phase.load(std::memory_order_acquire))) return;
+        failed->second->cancel_cleanup_failed = true;
+        first_error = failed->second->first_error ? failed->second->first_error : cause;
+    }
+    // A nonterminal predecessor can no longer return its leases. Wake every
+    // admitted waiter without publishing a terminal fence or releasing resources.
+    cancel_cleanup_failed_ = true;
+    active_run_id_ = INVALID_RUN_ID;
+    for (auto &entry : runs_) {
+        auto &run = *entry.second;
+        std::lock_guard<std::mutex> run_lk(run.completion_mu);
+        if (is_terminal(run.phase.load(std::memory_order_acquire))) continue;
+        if (!run.first_error) run.first_error = first_error;
+        run.cancel_cleanup_failed = true;
+        run.parent_cancel_requested.store(true, std::memory_order_release);
+        // A graph callback may itself be waiting for a task. Only slots with
+        // outstanding physical members are still guaranteed to belong to us.
+        if (cause) {
+            for (const auto &task : run.physical_tasks) {
+                if (std::find(task.ended_members.begin(), task.ended_members.end(), 0) == task.ended_members.end())
+                    continue;
+                auto *state = allocator_->slot_state(task.slot);
+                if (state && state->completion) state->completion->fail(run.first_error);
+            }
+        }
+        run.completion_cv.notify_all();
+    }
+    runs_cv_.notify_all();
+}
+
 void Orchestrator::wait_run_accepted(RunId run_id) {
     // A released run is past acceptance by definition, so a waiter that raced
     // the run's completion returns instead of throwing.
@@ -456,6 +543,7 @@ void Orchestrator::wait_run(RunId run_id) {
             lk.lock();
         }
         run->completion_cv.wait(lk, [&run] {
+            check_cancel_cleanup(*run);
             return is_terminal(run->phase.load(std::memory_order_acquire));
         });
         error = run->first_error;
@@ -475,6 +563,7 @@ bool Orchestrator::wait_run_for(RunId run_id, double timeout_seconds) {
             lk.lock();
         }
         if (!run->completion_cv.wait_until(lk, deadline, [&run] {
+                check_cancel_cleanup(*run);
                 return is_terminal(run->phase.load(std::memory_order_acquire));
             }))
             return false;
@@ -486,6 +575,13 @@ bool Orchestrator::wait_run_for(RunId run_id, double timeout_seconds) {
 
 bool Orchestrator::run_done(RunId run_id) const {
     return is_terminal(get_run(run_id)->phase.load(std::memory_order_acquire));
+}
+
+bool Orchestrator::run_cancel_cleanup_failed(RunId run_id) const {
+    const auto run = find_run(run_id);
+    if (run == nullptr) return false;
+    std::lock_guard<std::mutex> lk(run->completion_mu);
+    return run->cancel_cleanup_failed;
 }
 
 bool Orchestrator::run_observation_requested(RunId run_id) const noexcept {
@@ -503,6 +599,7 @@ bool Orchestrator::dispatchable_locked(RunId run_id) const {
     if (active_run_id_ != run_id) return false;
     auto it = runs_.find(run_id);
     return it != runs_.end() && it->second->phase.load(std::memory_order_acquire) == RunPhase::EXECUTING &&
+           !it->second->parent_cancel_requested.load(std::memory_order_acquire) &&
            run_resources_.owns(it->second->lease);
 }
 
@@ -524,6 +621,11 @@ RunId Orchestrator::active_run_id() const {
     return active_run_id_;
 }
 
+bool Orchestrator::preparable_locked(const RunState &run) const {
+    return run.phase.load(std::memory_order_acquire) == RunPhase::PREPARED &&
+           !run.parent_cancel_requested.load(std::memory_order_acquire) && run_resources_.owns(run.lease);
+}
+
 std::vector<RunId> Orchestrator::preparable_run_ids() const {
     std::lock_guard<std::mutex> lk(runs_mu_);
     std::vector<RunId> ids;
@@ -535,9 +637,7 @@ std::vector<RunId> Orchestrator::preparable_run_ids() const {
     // is preparable either.
     for (size_t index = 1; index < run_fifo_.size(); ++index) {
         auto it = runs_.find(run_fifo_[index]);
-        if (it == runs_.end()) break;
-        if (it->second->phase.load(std::memory_order_acquire) != RunPhase::PREPARED) break;
-        if (!run_resources_.owns(it->second->lease)) break;
+        if (it == runs_.end() || !preparable_locked(*it->second)) break;
         ids.push_back(it->first);
     }
     return ids;
@@ -546,10 +646,7 @@ std::vector<RunId> Orchestrator::preparable_run_ids() const {
 bool Orchestrator::can_stage_run_on_worker(RunId run_id, int32_t worker_id) const {
     std::lock_guard<std::mutex> lk(runs_mu_);
     auto candidate = runs_.find(run_id);
-    if (candidate == runs_.end() || candidate->second->phase.load(std::memory_order_acquire) != RunPhase::PREPARED ||
-        !run_resources_.owns(candidate->second->lease)) {
-        return false;
-    }
+    if (candidate == runs_.end() || !preparable_locked(*candidate->second)) return false;
     for (RunId predecessor_id : run_fifo_) {
         if (predecessor_id == run_id) return true;
         const auto &predecessor = runs_.at(predecessor_id);
@@ -572,119 +669,63 @@ bool Orchestrator::can_stage_run_on_worker(RunId run_id, int32_t worker_id) cons
 
 std::vector<RunId> Orchestrator::early_launch_run_ids() const {
     std::lock_guard<std::mutex> lk(runs_mu_);
-    return early_launch_prefix_locked();
+    if (run_fifo_.size() < 2) return {};
+    const auto count = launchable_prefix_size_locked();
+    if (count < 2) return {};
+    return {run_fifo_.begin() + 1, run_fifo_.begin() + count};
 }
 
 bool Orchestrator::run_activation_authorized(RunId run_id) const noexcept {
     try {
         std::lock_guard<std::mutex> lk(runs_mu_);
-        if (dispatchable_locked(run_id)) return true;
-        if (launch_depth_ < 2 || !dispatchable_locked(active_run_id_) || run_fifo_.size() < 2 ||
-            run_fifo_.front() != active_run_id_) {
-            return false;
-        }
-        for (size_t index = 0; index + 1 < run_fifo_.size() && index + 1 < launch_depth_; ++index) {
-            const RunId candidate = early_launch_successor_locked(index);
-            if (candidate == INVALID_RUN_ID) break;
-            if (candidate == run_id) return true;
-        }
+        if (run_id == active_run_id_) return dispatchable_locked(run_id);
+        const auto end = run_fifo_.begin() + launchable_prefix_size_locked();
+        return std::find(run_fifo_.begin(), end, run_id) != end;
     } catch (...) {
         // Losing overlap is preferable to stranding an explicit observer.
+        return false;
     }
-    return false;
 }
 
-std::vector<RunId> Orchestrator::early_launch_prefix_locked() const {
-    std::vector<RunId> ids;
-    if (launch_depth_ < 2) return ids;
-    if (!dispatchable_locked(active_run_id_) || run_fifo_.size() < 2 || run_fifo_.front() != active_run_id_) {
-        return ids;
+size_t Orchestrator::launchable_prefix_size_locked() const {
+    if (run_fifo_.empty() || run_fifo_.front() != active_run_id_ || !dispatchable_locked(active_run_id_)) {
+        return 0;
     }
-    // A run may be authorized only once every run ahead of it has had all of
-    // its dispatches accepted: that is what makes the predecessor's work whole
-    // to be ordered behind. The walk stops at the first run that fails either
-    // test, so an authorization never skips a run.
-    for (size_t index = 0; index + 1 < run_fifo_.size() && ids.size() + 1 < launch_depth_; ++index) {
-        const RunId successor = early_launch_successor_locked(index);
-        if (successor == INVALID_RUN_ID) break;
-        ids.push_back(successor);
+    // Stop at the first gap. A successor must never be submitted ahead of
+    // an outstanding predecessor dispatch, even on a different endpoint.
+    auto predecessor = runs_.find(active_run_id_);
+    size_t count = 1;
+    for (; count < run_fifo_.size(); ++count) {
+        if (!all_dispatches_accepted(predecessor->second)) break;
+        auto candidate = runs_.find(run_fifo_[count]);
+        if (candidate == runs_.end() || !preparable_locked(*candidate->second)) break;
+        predecessor = candidate;
     }
-    return ids;
-}
-
-RunId Orchestrator::preparable_run_id() const {
-    std::lock_guard<std::mutex> lk(runs_mu_);
-    if (!dispatchable_locked(active_run_id_) || run_fifo_.size() < 2 || run_fifo_.front() != active_run_id_) {
-        return INVALID_RUN_ID;
-    }
-    auto it = runs_.find(run_fifo_[1]);
-    if (it == runs_.end() || it->second->phase.load(std::memory_order_acquire) != RunPhase::PREPARED ||
-        !run_resources_.owns(it->second->lease)) {
-        return INVALID_RUN_ID;
-    }
-    return it->first;
+    return count;
 }
 
 bool Orchestrator::quiescent_locked() const { return runs_.empty() && building_run_id_ == INVALID_RUN_ID; }
 
 bool Orchestrator::all_dispatches_accepted(const std::shared_ptr<RunState> &run) {
     if (run == nullptr) return false;
-    if (is_terminal(run->phase.load(std::memory_order_acquire))) return false;
     std::lock_guard<std::mutex> lk(run->completion_mu);
+    if (is_terminal(run->phase.load(std::memory_order_acquire))) return false;
     // An error already recorded against this run says its remaining work will
     // not produce the completion a successor would be ordered behind, so it
     // does not open the gate even while its dispatches have all reported.
-    if (run->first_error) return false;
+    if (run->submission_failed || run->first_error) return false;
     return run->submission_closed && run->pending_accepts.load(std::memory_order_acquire) == 0;
 }
 
 bool Orchestrator::refresh_early_launch_locked() {
-    // The whole authorized prefix, not one latched successor: at a launch depth
-    // above two several runs are authorized at once, and a single id could name
-    // only the first of them. The prefix is recomputed rather than remembered,
-    // so every reader gets the current answer; what is kept here is only what
-    // was already authorized, to decide which transitions owe a wake.
-    std::vector<RunId> authorized = early_launch_prefix_locked();
-    bool newly_authorized = false;
-    for (RunId run_id : authorized) {
-        if (std::find(early_launch_authorized_.begin(), early_launch_authorized_.end(), run_id) ==
-            early_launch_authorized_.end()) {
-            newly_authorized = true;
-            break;
-        }
-    }
-    early_launch_authorized_ = std::move(authorized);
-    // Only a *new* authorization owes a wake. Re-deriving the same answer on
-    // every transition would otherwise wake the scheduler for nothing, and a
-    // prefix that only shrank as its head retired authorizes nobody new.
+    // Run IDs strictly increase and the FIFO only appends or erases. Any
+    // newly authorized successor must therefore extend the previous prefix
+    // past its last ID. Keep just that ID across progress callbacks.
+    const size_t count = run_fifo_.size() < 2 ? 0 : launchable_prefix_size_locked();
+    const RunId last = count > 1 ? run_fifo_[count - 1] : INVALID_RUN_ID;
+    const bool newly_authorized = last > last_authorized_successor_;
+    last_authorized_successor_ = last;
     return newly_authorized;
-}
-
-RunId Orchestrator::early_launch_run_id() const {
-    std::lock_guard<std::mutex> lk(runs_mu_);
-    return early_launch_first_locked();
-}
-
-RunId Orchestrator::early_launch_first_locked() const {
-    if (launch_depth_ < 2 || !dispatchable_locked(active_run_id_) || run_fifo_.size() < 2 ||
-        run_fifo_.front() != active_run_id_) {
-        return INVALID_RUN_ID;
-    }
-    return early_launch_successor_locked(0);
-}
-
-RunId Orchestrator::early_launch_successor_locked(size_t predecessor_index) const {
-    if (predecessor_index + 1 >= run_fifo_.size()) return INVALID_RUN_ID;
-    auto predecessor = runs_.find(run_fifo_[predecessor_index]);
-    if (predecessor == runs_.end() || !all_dispatches_accepted(predecessor->second)) return INVALID_RUN_ID;
-    auto candidate = runs_.find(run_fifo_[predecessor_index + 1]);
-    if (candidate == runs_.end()) return INVALID_RUN_ID;
-    const std::shared_ptr<RunState> &successor = candidate->second;
-    if (successor->phase.load(std::memory_order_acquire) != RunPhase::PREPARED ||
-        !run_resources_.owns(successor->lease)) {
-        return INVALID_RUN_ID;
-    }
-    return successor->id;
 }
 
 void Orchestrator::compact_if_quiescent() {
@@ -702,6 +743,7 @@ void Orchestrator::compact_if_quiescent() {
 void Orchestrator::release_run(RunId run_id) {
     int64_t terminal_ns = 0;
     PipelineSlotLease lease{};
+    bool may_compact = false;
     {
         std::lock_guard<std::mutex> lk(runs_mu_);
         auto it = runs_.find(run_id);
@@ -712,9 +754,11 @@ void Orchestrator::release_run(RunId run_id) {
         terminal_ns = it->second->trace_terminal_ns;
         lease = it->second->lease;
         runs_.erase(it);
+        may_compact = quiescent_locked();
     }
 
-    compact_if_quiescent();
+    // The last release handles compaction. Only take the scheduler lock when a reset is possible.
+    if (may_compact) compact_if_quiescent();
 #if SIMPLER_HOST_STRACE
     if (terminal_ns != 0 && simpler::host_trace::enabled()) {
         std::ostringstream retire_attrs;
@@ -730,6 +774,10 @@ void Orchestrator::release_run(RunId run_id) {
 
 void Orchestrator::register_run_slot(const std::shared_ptr<RunState> &run, TaskSlot slot, size_t members) {
     std::lock_guard<std::mutex> lk(run->completion_mu);
+    if (run->parent_cancel_requested.load(std::memory_order_relaxed)) {
+        check_cancel_cleanup(*run);
+        std::rethrow_exception(run->first_error);
+    }
     // Registration and the identity stamp are one step, paired with the
     // publication in `acquire_lease_locked`: whichever of the two runs second
     // sees the other's effect.
@@ -746,9 +794,12 @@ void Orchestrator::register_run_slot(const std::shared_ptr<RunState> &run, TaskS
 }
 
 void Orchestrator::cancel_unstarted_run(const std::shared_ptr<RunState> &run, const std::string &message) {
+    // Graph close and the cancel lane can both resume an interrupted sweep.
+    std::lock_guard<std::mutex> sweep(run->cancel_sweep_mu);
     std::vector<TaskSlot> slots;
     {
         std::lock_guard<std::mutex> lk(run->completion_mu);
+        check_cancel_cleanup(*run);
         slots.assign(run->task_slots.begin(), run->task_slots.end());
     }
 
@@ -973,6 +1024,7 @@ void Orchestrator::await_run_admission(RunId run_id) {
     if (run_id == INVALID_RUN_ID) return;
     std::unique_lock<std::mutex> lk(runs_mu_);
     runs_cv_.wait(lk, [this, run_id] {
+        if (cancel_cleanup_failed_) throw ParentCancelCleanupFailed("parent cancellation cleanup failed; close worker");
         if (active_run_id_ == run_id) return true;
         auto it = runs_.find(run_id);
         return it == runs_.end() || is_terminal(it->second->phase.load(std::memory_order_acquire));
@@ -1108,16 +1160,17 @@ uint64_t Orchestrator::alloc(const std::vector<uint32_t> &shape, DataType dtype,
 
 SubmitResult Orchestrator::submit_next_level(
     const CallableIdentity &callable, const TaskArgs &args, const CallConfig &config, int32_t worker_id,
-    const std::vector<int32_t> &eligible_worker_ids, const RemoteTaskArgsSidecar &remote_sidecar
+    const std::vector<int32_t> &eligible_worker_ids, const RemoteTaskArgsSidecar &remote_sidecar,
+    std::shared_ptr<TaskCompletion> completion
 ) {
     std::vector<int32_t> target_worker_ids{worker_id};
     std::vector<std::vector<int32_t>> worker_id_sets;
     if (!eligible_worker_ids.empty()) worker_id_sets = {eligible_worker_ids};
     std::vector<RemoteTaskArgsSidecar> sidecars;
-    if (!remote_sidecar.tensors.empty() || !remote_sidecar.inline_payload.empty()) sidecars = {remote_sidecar};
+    if (!remote_sidecar.tensors.empty() || !remote_sidecar.empty()) sidecars = {remote_sidecar};
     return submit_impl(
         WorkerType::NEXT_LEVEL, callable, config, {args}, std::move(target_worker_ids), std::move(worker_id_sets),
-        std::move(sidecars)
+        std::move(sidecars), std::move(completion)
     );
 }
 
@@ -1131,8 +1184,15 @@ SubmitResult Orchestrator::submit_next_level_group(
     );
 }
 
-SubmitResult Orchestrator::submit_sub(const CallableIdentity &callable, const TaskArgs &args) {
-    return submit_impl(WorkerType::SUB, callable, CallConfig{}, {args});
+SubmitResult Orchestrator::submit_sub(
+    const CallableIdentity &callable, const TaskArgs &args, std::optional<int32_t> worker_id,
+    std::shared_ptr<TaskCompletion> completion
+) {
+    std::vector<int32_t> targets;
+    if (worker_id) targets.push_back(*worker_id);
+    return submit_impl(
+        WorkerType::SUB, callable, CallConfig{}, {args}, std::move(targets), {}, {}, std::move(completion)
+    );
 }
 
 SubmitResult Orchestrator::submit_sub_group(const CallableIdentity &callable, const std::vector<TaskArgs> &args_list) {
@@ -1146,7 +1206,7 @@ SubmitResult Orchestrator::submit_sub_group(const CallableIdentity &callable, co
 SubmitResult Orchestrator::submit_impl(
     WorkerType worker_type, const CallableIdentity &callable, const CallConfig &config, std::vector<TaskArgs> args_list,
     std::vector<int32_t> target_worker_ids, std::vector<std::vector<int32_t>> eligible_worker_ids,
-    std::vector<RemoteTaskArgsSidecar> remote_sidecars
+    std::vector<RemoteTaskArgsSidecar> remote_sidecars, std::shared_ptr<TaskCompletion> completion
 ) {
     auto run = current_building_run();
     if (args_list.empty()) throw std::invalid_argument("Orchestrator: args_list must not be empty");
@@ -1159,7 +1219,31 @@ SubmitResult Orchestrator::submit_impl(
     {
         std::lock_guard<std::mutex> lk(run->completion_mu);
         if (run->first_error) std::rethrow_exception(run->first_error);
+        if (run->submit_build_error) std::rethrow_exception(run->submit_build_error);
     }
+    if (completion) completion->attach();
+    try {
+        return build_task_slot(
+            run, worker_type, callable, config, std::move(args_list), std::move(target_worker_ids),
+            std::move(remote_sidecars), completion
+        );
+    } catch (...) {
+        auto error = std::current_exception();
+        {
+            std::lock_guard<std::mutex> lk(run->completion_mu);
+            run->submit_build_error = error;
+        }
+        if (completion) completion->fail(error);
+        throw;
+    }
+}
+
+SubmitResult Orchestrator::build_task_slot(
+    const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
+    const CallConfig &config, std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids,
+    std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion
+) {
+    if (completion) request_run_observation(run);
 
     // --- Step 1: Atomically claim slot + auto-alloc any OUTPUT tensors that
     // arrived with a null data pointer. Both resources come from the same
@@ -1191,6 +1275,7 @@ SubmitResult Orchestrator::submit_impl(
     TaskSlotState &s = slot_state(slot);
     s.reset();
     s.run_id = run->id;
+    s.completion = completion;
     // BUILDING until the publication at the end of this function. Step 2
     // registers this slot's outputs in the tensormap and Step 5 appends it to
     // its producers' fanout lists, so it is observable well before its
@@ -1428,7 +1513,11 @@ void Orchestrator::enqueue_ready(TaskSlot slot) {
         }
         return;
     }
-    ready_sub_queue_->push(s.run_id, slot);
+    if (s.target_worker_ids.empty()) {
+        ready_sub_queue_->push(s.run_id, slot);
+    } else {
+        targeted_sub_queues_->push_single(s.target_worker_id(0), s.run_id, slot);
+    }
 }
 
 void Orchestrator::validate_worker_eligibility(
@@ -1436,8 +1525,15 @@ void Orchestrator::validate_worker_eligibility(
     const std::vector<std::vector<int32_t>> &eligible_worker_ids
 ) const {
     if (worker_type == WorkerType::SUB) {
-        if (!target_worker_ids.empty() || !eligible_worker_ids.empty()) {
-            throw std::invalid_argument("Orchestrator: SUB tasks do not accept worker-selection metadata");
+        if (!eligible_worker_ids.empty() || (!target_worker_ids.empty() && args_count != 1)) {
+            throw std::invalid_argument("Orchestrator: SUB worker selection requires a single target and task");
+        }
+        if (!target_worker_ids.empty()) {
+            const int32_t worker_id = target_worker_ids.front();
+            if (targeted_sub_queues_ == nullptr || manager_ == nullptr ||
+                manager_->get_worker_by_id(WorkerType::SUB, worker_id) == nullptr) {
+                throw std::invalid_argument("Orchestrator: unknown SUB worker id " + std::to_string(worker_id));
+            }
         }
         return;
     }
@@ -1481,11 +1577,17 @@ void Orchestrator::validate_worker_eligibility(
                     );
                 }
             }
-            if (manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, target_worker_ids[i]) == nullptr) {
+            auto *target = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, target_worker_ids[i]);
+            if (target == nullptr) {
                 throw std::invalid_argument(
                     "Orchestrator: target worker " + std::to_string(target_worker_ids[i]) +
                     " is not a registered worker"
                 );
+            }
+            // A collective needs every member. Device lease controls run before
+            // the run submits tasks, so reject a blocked group before queuing it.
+            if (args_count > 1) {
+                if (const char *reason = target->task_publication_blocker()) throw TaskPublicationRefused(reason);
             }
         }
 
@@ -1524,10 +1626,22 @@ void Orchestrator::validate_remote_sidecars(
     for (size_t g = 0; g < args_list.size(); ++g) {
         const TaskArgs &args = args_list[g];
         const RemoteTaskArgsSidecar &sidecar = remote_sidecars[g];
+        if (sidecar.inline_payload.size() > remote_l3::MAX_INLINE_PAYLOAD_BYTES) {
+            throw std::invalid_argument("Orchestrator: Host tensor staging exceeds the inline byte limit");
+        }
         if (sidecar.empty() && args.tensor_count() == 0) continue;
+        if (sidecar.empty() && manager_ != nullptr && !eligible_worker_ids[g].empty()) {
+            const bool local_only =
+                std::all_of(eligible_worker_ids[g].begin(), eligible_worker_ids[g].end(), [this](int32_t worker_id) {
+                    const auto *worker = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+                    return worker != nullptr && !worker->caps().remote;
+                });
+            if (local_only) continue;
+        }
         if (sidecar.tensors.size() != static_cast<size_t>(args.tensor_count())) {
             throw std::invalid_argument("Orchestrator: remote sidecar tensor count does not match TaskArgs");
         }
+        bool stages_host = false;
         for (int32_t worker_id : eligible_worker_ids[g]) {
             if (manager_ == nullptr) continue;
             WorkerThread *wt = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
@@ -1553,6 +1667,16 @@ void Orchestrator::validate_remote_sidecars(
                 throw std::invalid_argument("Orchestrator: remote tensor metadata must not carry a local backing");
             }
             if (!tensor_sidecar.present && has_local_backing) {
+                // MPI builds the wire backing at dispatch time. Keep the local
+                // descriptor here so the dependency graph uses the original identity.
+                const auto &targets = eligible_worker_ids[g];
+                if (is_fork_host_buffer(ref.buffer) && manager_ != nullptr && !targets.empty() &&
+                    std::all_of(targets.begin(), targets.end(), [this](int32_t id) {
+                        return manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id)->caps().supports_host_staging;
+                    })) {
+                    stages_host = true;
+                    continue;
+                }
                 throw std::invalid_argument("Orchestrator: remote tensor uses a local backing without sidecar");
             }
             if (args.tag(i) == TensorArgType::OUTPUT && !has_local_backing && !tensor_sidecar.present) {
@@ -1580,6 +1704,13 @@ void Orchestrator::validate_remote_sidecars(
                     throw std::invalid_argument("Orchestrator: remote tensor has no final eligible worker");
                 }
             }
+        }
+        if (stages_host) {
+            const auto *endpoint = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, eligible_worker_ids[g].front());
+            const auto &caps = endpoint->caps();
+            (void)remote_l3::plan_host_staging(
+                args, sidecar, caps.kind == WorkerEndpointKind::REMOTE_L3, caps.supports_host_none
+            );
         }
     }
 }

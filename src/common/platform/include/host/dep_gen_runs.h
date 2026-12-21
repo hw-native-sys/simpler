@@ -89,6 +89,7 @@ inline constexpr int32_t kMaxTaskLocalId = (1 << 30) - 1;
  * same set through its own channel.
  */
 struct ReconcileReport {
+    uint64_t execution_sequence{0};
     bool clean{false};               // every check below passed
     bool region_read_failed{false};  // the shared region D2H reported failure
     bool buffer_read_failed{false};  // the in-flight buffer's D2H reported failure
@@ -98,7 +99,7 @@ struct ReconcileReport {
     bool identity_broken{false};     // collected + dropped != total + overflow
     bool device_dropped{false};      // the device dropped at least one submit
     bool host_clamped{false};        // a buffer's count exceeded the slot capacity and was clamped
-    bool identity_foreign{false};    // a record arrived stamped with a non-admitted epoch
+    bool identity_foreign{false};    // a record arrived stamped with a non-admitted recording
     bool reset_unpublished{false};   // this run's counter reset did not reach the device
     uint64_t total_device{0};
     uint64_t dropped_device{0};
@@ -229,7 +230,7 @@ private:
  * says by the time the writer gets here.
  */
 struct RunExport {
-    uint64_t run_epoch{0};
+    uint64_t recording_key{0};
     std::string output_dir;
     ReconcileReport report;
     RecordBlocks records;

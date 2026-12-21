@@ -37,6 +37,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -71,6 +72,15 @@ struct WorkerDispatch;
  */
 bool claim_for_dispatch(TaskSlotState &s);
 
+class SchedulerTransportProgress {
+public:
+    virtual ~SchedulerTransportProgress() = default;
+    virtual void scheduler_started() noexcept = 0;
+    virtual void scheduler_stopped() noexcept = 0;
+    virtual void poll() noexcept = 0;
+    virtual void post() noexcept = 0;
+};
+
 class Scheduler {
 public:
     struct ReservationStallDiagnostic {
@@ -87,35 +97,24 @@ public:
     struct Config {
         Ring *ring;  // owns slot state storage; Scheduler reads via ring->slot_state(id)
         ReadyQueue *ready_sub_queue;
+        DirectedSubReadyQueues *targeted_sub_queues{nullptr};
         NextLevelReadyQueues *ready_next_level_queues;
         WorkerManager *manager;  // not owned — Scheduler calls manager for dispatch
+        std::shared_ptr<SchedulerTransportProgress> transport_progress;
         // Shared READY routing path owned by Orchestrator.
         std::function<void(TaskSlot)> enqueue_ready_cb;
         // Production workers expose exactly one whole-run FIFO head. Tests
         // that omit this callback retain the legacy unpartitioned queue path.
         std::function<RunId()> active_run_cb;
-        std::function<RunId()> preparable_run_cb;
-        // Every preparable successor, in FIFO order. Set alongside
-        // `preparable_run_cb`; the single-run form stays for callers that only
-        // ever have one.
+        // All preparable successors in FIFO order.
         std::function<std::vector<RunId>()> preparable_runs_cb;
         // An earlier run's undispatched work on this endpoint must precede a
         // staged successor in the endpoint's dispatch-id FIFO.
         std::function<bool(RunId, int32_t)> can_stage_run_on_worker_cb;
         // Every staged successor authorized to launch early, in FIFO order.
         std::function<std::vector<RunId>()> early_launch_runs_cb;
-        // The staged successor authorized to launch its device work while the
-        // active run is still executing, or INVALID_RUN_ID. Omitted by callers
-        // configured at launch depth one, which authorize nothing.
-        std::function<RunId()> early_launch_run_cb;
         // Called when a task reaches CONSUMED (TensorMap cleanup + ring release).
         std::function<void(TaskSlot)> on_consumed_cb;
-        /**
-         * What one endpoint reports it can hold, taken where that endpoint's
-         * identity is still in hand. Optional: unset on every route whose
-         * endpoints do not size themselves.
-         */
-        std::function<void(int32_t, uint32_t)> note_endpoint_capacity_cb;
         // Called as soon as an endpoint reports failure so the error is
         // attached to the task's run even when a group has other members live.
         std::function<void(TaskSlot, const std::string &)> on_task_failed_cb;
@@ -137,6 +136,9 @@ public:
     };
 
     void start(const Config &cfg);
+    void stop_dispatch_for_close();
+    // Scheduler progress already owns loop_mu_.
+    void stop_dispatch_from_progress();
     void request_stop();
     void stop();
 
@@ -172,7 +174,8 @@ private:
     uint64_t wake_generation_{0};
 
     std::thread sched_thread_;
-    std::atomic<bool> stop_requested_{false};
+    enum class DispatchMode { RUNNING, CONTROL_ONLY, STOPPING };
+    std::atomic<DispatchMode> dispatch_mode_{DispatchMode::RUNNING};
     std::atomic<bool> running_{false};
     struct NextLevelGroupDispatchResult {
         std::unordered_set<int32_t> reserved_worker_ids;
@@ -206,7 +209,9 @@ private:
 
     void try_consume(TaskSlot slot);
     void dispatch_ready(bool scan_preparable);
-    void dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, bool prepared);
+    void dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, bool prepared, bool active_prepare = false);
+    bool use_active_cohort_prepare(const std::optional<RunId> &run_snapshot, const WorkerThread *worker) const;
+    void release_active_cohort_if_ready(RunId active_run, const NextLevelGroupDispatchResult &group_result);
     void dispatch_preparable_next_level_singles();
     void stage_preparable_run(RunId run_id);
     NextLevelGroupDispatchResult dispatch_next_level_group(const std::optional<RunId> &run_snapshot);
@@ -215,6 +220,7 @@ private:
         bool verify_group_barrier
     );
     void dispatch_sub_ready(const std::optional<RunId> &run_snapshot);
+    void dispatch_targeted_sub_ready(const std::optional<RunId> &run_snapshot);
     void update_reservation_stall(const NextLevelGroupDispatchResult &dispatch_result);
     std::optional<std::chrono::steady_clock::time_point> reservation_stall_deadline() const;
 };

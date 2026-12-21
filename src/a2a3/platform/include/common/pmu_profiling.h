@@ -208,24 +208,21 @@ struct PmuRecord {
 struct PmuBuffer {
     PmuRecord records[PLATFORM_PMU_RECORDS_PER_BUFFER];
     volatile uint32_t count;
-    uint32_t pad_align;  // Aligns run_epoch to 8 B
+    uint32_t pad_align;  // Aligns recording_key to 8 B
 
-    // Which run produced these records. AICPU stamps it when it acquires the
-    // buffer, so it is fixed before the first record lands; the AICPU thread
-    // that acquired the buffer is its only reader until the ready queue
-    // publishes it, so no barrier is needed between the stamp and the
-    // acquisition. It has to be consumed with the records: the pool reuses this
-    // storage and a later run re-stamps it in place, so nothing may read it back
-    // after the buffer is recycled.
-    volatile uint64_t run_epoch;  // 0 when the producer had no run identity
+    // AICPU stamps both identifiers on acquisition. The key selects
+    // the recording and the sequence selects one execution within it.
+    // The host consumes both before returning the buffer to the pool.
+    volatile uint64_t recording_key;
     volatile uint32_t local_seq;  // Buffer's position within its own run
+    uint64_t execution_sequence;
 } __attribute__((aligned(64)));
 
 // Identity lives in the alignment tail `count` already had, so the buffer does
 // not grow — it is 32 KB per core.
 static_assert(
     sizeof(PmuBuffer) == sizeof(PmuRecord) * PLATFORM_PMU_RECORDS_PER_BUFFER + 64,
-    "run identity grew PmuBuffer past its former alignment tail"
+    "DFX identity grew PmuBuffer past its former alignment tail"
 );
 static_assert(offsetof(PmuBuffer, records) == 0, "PmuBuffer::records must stay first");
 
@@ -283,13 +280,15 @@ static_assert(sizeof(PmuBufferState) == 192, "PmuBufferState must be 192 bytes")
  * When a PmuBuffer is full, AICPU adds this entry to the thread's ready queue.
  */
 struct PmuReadyQueueEntry {
-    uint32_t core_index;  // Core index (0 ~ num_cores-1)
-    uint32_t pad0;
-    uint64_t buffer_ptr;  // Device pointer to the full PmuBuffer
-    uint32_t buffer_seq;  // Sequence number for ordering
-    uint32_t pad1;
+    uint16_t core_index;
+    uint16_t record_count;
+    uint32_t buffer_seq;
+    uint64_t buffer_ptr;
+    uint64_t recording_key;
+    uint64_t execution_sequence;
 } __attribute__((aligned(32)));
 
+static_assert(PLATFORM_MAX_CORES <= UINT16_MAX && PLATFORM_PMU_RECORDS_PER_BUFFER <= UINT16_MAX);
 static_assert(sizeof(PmuReadyQueueEntry) == 32, "PmuReadyQueueEntry must be 32 bytes");
 
 /**

@@ -195,6 +195,20 @@ pip install --no-build-isolation -e .
 
 This builds the nanobind `_task_interface` extension **and** pre-builds runtime binaries for available toolchains into `build/lib/`. Sim platforms (a2a3sim, a5sim) are built when `gcc`/`g++` are available; onboard platforms (a2a3, a5) are built when `ccec` and the cross-compiler under `ASCEND_HOME_PATH` are available. Each architecture has its own sources, compiler target, and output directory.
 
+### Building with MPI
+
+`SIMPLER_NATIVE_MPI` defaults to `ON`. CMake enables Direct MPI when it finds
+MPI C++ development libraries. In that build, `_task_interface` links to the
+MPI shared libraries. At runtime the loader must find those libraries on
+every machine importing the wheel, even for mailbox-only applications.
+For an MPI installation outside the system library paths, configure the
+loader search path, such as `LD_LIBRARY_PATH` on Linux, before starting Python.
+Use the same MPI installation for Simpler, the launcher and `mpi4py`.
+
+For a build without that import-time dependency, set
+`CMAKE_ARGS="-DSIMPLER_NATIVE_MPI=OFF"` when building or installing Simpler.
+This build supports mailbox execution. Direct MPI requires an MPI-enabled build.
+
 ### No rebuild on import
 
 `pyproject.toml` sets `editable.rebuild = false`, so importing the package does **not** trigger a `cmake --build`. (Enabling it breaks under build isolation: the cmake path baked into `build.ninja` points into pip's deleted ephemeral env, so the next import fails with `cmake: No such file or directory` — see [Python packaging](python-packaging.md).) Therefore **any** C++ change — nanobind bindings or runtime/platform sources — only takes effect after re-running `pip install --no-build-isolation -e .`. The rebuild is incremental via the persistent cmake caches under `build/cache/` (~1-2s for a one-file change). CI should never use editable installs.
@@ -233,13 +247,46 @@ A `pto_isa.pin` bump changes the SDMA headers embedded by
 `host_runtime.so`. Install-time runtime builds and run-time kernel compilation
 both read `pto_isa.pin`; use a different ISA revision by updating that file.
 
-The a5 RDMA workspace is an explicit opt-in overlay enabled with
-`SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON`. It requires a `pto_isa.pin` revision
-that provides the PTO-ISA RDMA/HNS1825 headers. SDMA and URMA are always compiled
-on A5; their resources are initialized only when requested by a domain. All three providers
-can be compiled together. A5 domains select resources with `workspace_engines`;
-RDMA uses a separate domain because its window has no mapped peer VAs. See
+The A3 IN_DIE and A5 HNS1825 RDMA providers are always compiled for their onboard
+platforms with the pinned PTO-ISA headers. A3 uses TMR and a dedicated DEVICE
+domain. Its Host provider uses the normal C++ compiler and requires matching
+HCCP, verbs, HCCL, driver and TSD declarations. No AIV intrinsic is compiled into
+the AICPU observer. SDMA and URMA are also always compiled on A5. Compilation
+creates no domain resources; domains request their engines explicitly with
+`workspace_engines`. RDMA uses a separate domain because its window has no
+mapped peer VAs. See
 [communication domains](comm-domain.md#4-backends).
+
+A2/A3 builds require HCCP development headers matching the installed HCOMM version
+and the libibverbs development headers, even when the application uses only SDMA.
+If these headers are outside the system include paths, point CMake at them before
+installing:
+
+```bash
+export PTO_HCCP_INCLUDE_DIR=/path/to/matching/hcomm/hccp/inc/network
+export CMAKE_INCLUDE_PATH=/path/to/rdma-core/include
+pip install --no-build-isolation -e . --config-settings=build.targets=build_package_a2a3
+```
+
+`PTO_HCCP_INCLUDE_DIR` must contain `hccp.h` and `hccp_common.h`; `CMAKE_INCLUDE_PATH` must contain
+`infiniband/verbs.h`. Missing headers fail the build rather than producing a
+runtime without RDMA support.
+
+CI temporarily obtains the HCCP headers at the [pinned revision](../hcomm.pin) of
+[HCOMM on GitHub](https://github.com/hicann/hcomm) while supported CANN packages
+omit them. To use the same preparation from a source checkout:
+
+```bash
+bash tools/ci/prepare_a2a3_rdma.sh
+source build/ci-rdma/env.sh
+```
+
+The script verifies the checkout against `hcomm.pin` and exports `PTO_HCCP_INCLUDE_DIR`
+through the generated environment file. Provision the libibverbs development
+headers when setting up the build host, or point `CMAKE_INCLUDE_PATH` at an
+existing installation. Execution uses the installed CANN libraries. This is a
+temporary build dependency; remove the source-fetch preparation once supported
+CANN packages provide the public headers. See [CI preparation](ci.md).
 
 ### Runtime binary lookup
 
@@ -278,8 +325,8 @@ kernel_binary = compiler.compile_incore("path/to/kernel.cpp", core_type="aiv")
 ```
 
 CPU simulator kernels select their PTO instruction family from the platform:
-`a2a3sim` defines `PTO_CPU_SIM_TARGET_A2A3`, and `a5sim` defines
-`PTO_CPU_SIM_TARGET_A5`. Both AIC and AIV compilation force-include
+`a2a3sim` defines `PTO_CPU_SIM_TARGET_A2A3`, `a5sim` defines
+`PTO_CPU_SIM_TARGET_A5`, and `wsesim` defines `PTO_CPU_SIM_TARGET_LINX`. Simulation kernels force-include
 `pto/cpu/target_config.hpp` from the supplied `pto_isa_root` checkout, or from
 the managed pinned checkout when `pto_isa_root` is omitted. An explicit root
 selects that checkout's headers and ISA revision. The selected family
@@ -289,7 +336,7 @@ An ISA checkout without this interface fails compilation. Compiler flags,
 compiler logic, and the ISA pin participate in the managed kernel cache keys;
 previous artifacts are rebuilt after the interface or pin changes.
 Each compiled kernel also exports `simpler_cpu_sim_target()` through
-`cpu_sim_target.h`, returning the platform name (`a2a3sim` or `a5sim`).
+`cpu_sim_target.h`, returning the platform name (`a2a3sim`, `a5sim`, or `wsesim`).
 The simulator loader checks this marker before resolving
 the kernel entry or registering hooks. It rejects prebuilt kernels from the
 other family, unknown families, and older kernels without a marker; rebuild
@@ -316,3 +363,12 @@ registration owns; a run references those vectors' own addresses.
 - **Full Python API** via nanobind with torch integration
 - **Modular design** enables parallel component development
 - **Runtime linking** via binary loading
+
+### Communication context ABI query
+
+`simpler.task_interface.COMM_CONTEXT_ABI` exposes the native tuple
+`(sizeof(CommContext), offsetof(rankId), offsetof(windowsIn), offsetof(windowsOut))`.
+Artifact loaders can compare it with the layout embedded by their compiler
+before preparing workers. Rebuild the native extension and its consumers
+together when these values change. The query describes the compiled layout;
+it does not initialize devices or create a session.

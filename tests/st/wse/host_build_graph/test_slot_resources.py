@@ -27,7 +27,7 @@ def test_two_slots_keep_distinct_carriers_and_fixed_outputs(st_platform):
     try:
         worker.init()
         chip = worker._chip_worker
-        assert chip.pipeline_depth == chip.runtime_slot_count == 2
+        assert chip._run_slot_grant == 2
         handle = worker.register(build_vector(st_platform))
         state = worker._resolve_handle(handle)
         addresses = []
@@ -40,7 +40,7 @@ def test_two_slots_keep_distinct_carriers_and_fixed_outputs(st_platform):
                 state.slot_id, chip_args, config=CallConfig(), slot_id=slot, generation=index + 1
             )
             pending.append((run, args, chip_args, windows, values, expected))
-            storage = chip.runtime_buffer_addrs[slot]
+            storage = chip.runtime_buffer_addr(run)
             assert storage and storage not in addresses
             addresses.append(storage)
             chip._launch_native_run(run)
@@ -49,13 +49,15 @@ def test_two_slots_keep_distinct_carriers_and_fixed_outputs(st_platform):
                 assert time.monotonic() < deadline, "native execution did not retire"
                 time.sleep(0)
             # Explicit device outputs do not overwrite the caller's Host mirror at poll.
-            for _, _, _, _, retained, _ in pending:
+            for (owner, _, _, _, retained, _), address in zip(pending, addresses):
+                assert chip.runtime_buffer_addr(owner) == address
                 assert bool(torch.all(retained[2] < 0))
         while pending:
             run, _, _, windows, values, expected = pending[-1]
             chip._wait_native_run(run)
             chip._finalize_native_run(run)
             pending.pop()
+            assert chip.runtime_buffer_addr(run) == 0
             check_vector(worker, windows, values, expected)
         for window in windows_all:
             release_view(worker, window)

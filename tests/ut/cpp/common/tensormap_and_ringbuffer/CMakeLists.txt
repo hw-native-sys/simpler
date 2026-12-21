@@ -70,7 +70,7 @@ add_library(a5_tmr_objs OBJECT
     ${CMAKE_SOURCE_DIR}/support/device_time_stub.cpp
 )
 simpler_ut_includes(a5 tensormap_and_ringbuffer aicpu _a5_tmr_inc)
-target_include_directories(a5_tmr_objs PUBLIC ${_a5_tmr_inc} ${SIMPLER_SRC}/a5/runtime)
+target_include_directories(a5_tmr_objs PUBLIC ${_a5_tmr_inc} ${SIMPLER_SRC}/a5/runtime/common)
 target_link_libraries(a5_tmr_objs PUBLIC a5_ut_support)
 
 #
@@ -126,6 +126,7 @@ tmr_case(test_scheduler_dispatch_diagnostics.cpp
         ${SIMPLER_SRC}/@arch@/runtime/tensormap_and_ringbuffer/runtime/scheduler/scheduler_completion.cpp
         ${SIMPLER_SRC}/@arch@/runtime/tensormap_and_ringbuffer/runtime/scheduler/scheduler_cold_path.cpp
         ${SIMPLER_SRC}/common/platform/shared/aicpu/device_phase_aicpu.cpp
+        ${SIMPLER_SRC}/common/platform/shared/aicpu/device_run_result_base_aicpu.cpp
         ${SIMPLER_SRC}/common/platform/shared/aicpu/aicpu_device_config.cpp
         ${CMAKE_SOURCE_DIR}/support/device_time_stub.cpp
         ${SIMPLER_SRC}/@arch@/platform/sim/aicpu/inner_platform_regs.cpp
@@ -135,6 +136,9 @@ tmr_case(test_scheduler_dispatch_diagnostics.cpp
     COMPILE_OPTIONS -ffunction-sections -fdata-sections
     LINK_OPTIONS ${_mix_admission_gc}
     TIMEOUT 30)
+
+target_sources(test_a2a3_tmr_scheduler_dispatch_diagnostics PRIVATE
+    ${SIMPLER_SRC}/common/platform/shared/aicpu/device_run_result_base_aicpu.cpp)
 
 tmr_case(test_async_wait_poll_hint.cpp TIMEOUT 30)
 
@@ -151,6 +155,7 @@ tmr_case(test_early_dispatch_deferred_completion.cpp
         ${SIMPLER_SRC}/@arch@/runtime/tensormap_and_ringbuffer/runtime/scheduler/scheduler_completion.cpp
         ${SIMPLER_SRC}/@arch@/runtime/tensormap_and_ringbuffer/runtime/scheduler/scheduler_cold_path.cpp
         ${SIMPLER_SRC}/common/platform/shared/aicpu/device_phase_aicpu.cpp
+        ${SIMPLER_SRC}/common/platform/shared/aicpu/device_run_result_base_aicpu.cpp
         ${SIMPLER_SRC}/common/platform/shared/aicpu/aicpu_device_config.cpp
         ${CMAKE_SOURCE_DIR}/support/device_time_stub.cpp
         ${SIMPLER_SRC}/@arch@/platform/sim/aicpu/inner_platform_regs.cpp
@@ -178,7 +183,7 @@ tmr_case(test_dep_gen_retained_runs.cpp
 
 # TaskId is arch-agnostic (src/common/tensormap_and_ringbuffer/task_id.h) and
 # header-only, so one arch's include path exercises the whole handle.
-tmr_case(test_task_id.cpp ARCHS a2a3)
+tmr_case(test_task_id.cpp ARCHS a2a3 SCOPE common)
 
 tmr_case(test_trb_runtime_temp_buffer.cpp
     SOURCES

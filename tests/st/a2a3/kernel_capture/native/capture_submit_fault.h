@@ -29,10 +29,13 @@ CaptureSubmitFaultResult finish_capture_submit_fault();
 
 namespace simpler::capture_test {
 
+enum class PublicationSource { Host, Device };
+
 struct CapturedPublication {
     void *destination = nullptr;
     const void *source = nullptr;
     uint64_t bytes = 0;
+    PublicationSource source_kind = PublicationSource::Host;
 };
 
 struct CapturedLaunch {

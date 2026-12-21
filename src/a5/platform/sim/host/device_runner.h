@@ -53,14 +53,17 @@ public:
     void configure_dep_gen_retention(bool enabled, std::size_t budget_bytes) override;
     bool dep_gen_retains_runs() const override;
     int admit_dep_gen_run(
-        const DfxRunConfig &dfx, uint64_t run_epoch, simpler::dfx::runs::AdmissionRefusal *why = nullptr
+        const DfxRunConfig &dfx, uint64_t recording_key, simpler::dfx::runs::AdmissionRefusal *why = nullptr
     ) override;
-    bool dep_gen_can_admit_joined_run(uint64_t run_epoch) const override;
-    uint64_t dep_gen_run_terminal_bank(uint64_t run_epoch) const override;
+    bool dep_gen_can_admit_joined_run(uint64_t recording_key) const override;
+    bool settle_dep_gen_execution(uint64_t key, const DfxExecutionEndRecord &end) override {
+        return dep_gen_collector_.settle_execution_end(key, end);
+    }
+    uint64_t dep_gen_run_terminal_bank(uint64_t recording_key) const override;
     int open_dep_gen_run_terminal_banks(const DfxRunConfig &dfx) override;
     void install_dep_gen_credit_release_notifier(const std::function<void()> &notify) override;
     bool dep_gen_retained_runs_outstanding() const override;
-    void withdraw_dep_gen_run(uint64_t run_epoch) noexcept override;
+    void withdraw_dep_gen_run(uint64_t recording_key) noexcept override;
     bool dep_gen_flush_retained(int timeout_ms, std::string *error) override;
     void dep_gen_finish_retained() override;
 
@@ -100,8 +103,8 @@ private:
      * shared and publishes nothing.
      */
     void emit_device_dep_gen_graph(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
-    );
+        const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
+    ) override;
 
     // Per-run collector teardown: stop + release shm so a session-scoped Worker
     // can re-init collectors on the next enqueue. Matches a2a3 sim.
@@ -117,7 +120,7 @@ private:
     // not have; the base calls this between the host-phase handoff and the
     // export, the only point where the collector holds this run's records and
     // has not yet serialized them.
-    void publish_chip_swimlane_runtime_extensions() override;
+    void publish_chip_swimlane_runtime_extensions(uint64_t recording_key) override;
 
     // a5 sim's dlsym'd function-pointer table. Loaded once via
     // ensure_binaries_loaded(), nulled on unload_executor_binaries().
@@ -133,7 +136,6 @@ private:
     void (*set_scheduler_timeout_ms_func_)(int){nullptr};
     void (*set_platform_dump_base_func_)(uint64_t){nullptr};
     void (*set_platform_phase_base_func_)(uint64_t){nullptr};
-    void (*set_platform_run_result_func_)(uint64_t, uint64_t){nullptr};
     void (*set_platform_pmu_base_func_)(uint64_t){nullptr};
     void (*set_dump_args_enabled_func_)(bool){nullptr};
     void (*set_platform_chip_swimlane_base_func_)(uint64_t){nullptr};

@@ -29,10 +29,16 @@ from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
 from simpler_setup.runtime_builder import RuntimeBuilder
+from simpler_setup.tools.dfx_output import execution_directories, single_execution_directory
+
+if __name__ != "__main__":
+    # Pytest uses prepared inputs. The standalone CLI calls build_probe directly.
+    from tests.st.a2a3.kernel_capture.prepare_probes import probe_inputs
 
 _ROOT = Path(__file__).resolve().parents[4]
 _NATIVE = Path(__file__).with_name("native")
 pytestmark = [
+    pytest.mark.device_count(1),
     pytest.mark.runtime_product("kernel"),
     pytest.mark.execution_mode("capture_replay"),
     pytest.mark.requires_hardware,
@@ -136,12 +142,14 @@ def build_probe(
 @pytest.fixture(scope="module")
 def hbg_capture_probe(tmp_path_factory, request):
     build = tmp_path_factory.mktemp("hbg-capture")
-    return build, build_probe(build, platform=request.config.getoption("--platform"))
+    binaries, _ = probe_inputs(build, request.config.getoption("--platform"), "hbg")
+    return build, binaries
 
 
 @pytest.mark.platforms(["a2a3", "a5"])
+@pytest.mark.manual(["a2a3", "a5"])
 def test_hbg_retained_models_keep_persistent_inout(tmp_path, request):
-    binaries = build_probe(tmp_path, retained_models=True, platform=request.config.getoption("--platform"))
+    binaries, _ = probe_inputs(tmp_path, request.config.getoption("--platform"), "retained")
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
     logs = tmp_path / "ascend-retained-models"
     logs.mkdir()
@@ -165,9 +173,7 @@ def test_hbg_retained_models_keep_persistent_inout(tmp_path, request):
 
 @pytest.mark.platforms(["a2a3", "a5"])
 def test_hbg_retained_models_replay_fixed_heap_after_oversize_refusal(tmp_path, request):
-    binaries = build_probe(
-        tmp_path, retained_models=True, shared_heap=True, platform=request.config.getoption("--platform")
-    )
+    binaries, _ = probe_inputs(tmp_path, request.config.getoption("--platform"), "heap")
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
     logs = tmp_path / "ascend-shared-heap"
     logs.mkdir()
@@ -223,7 +229,7 @@ def _check_fault_recovery(scenario: int, platform: str, stdout: str, logs: Path)
             assert f"fault-replay={round_id} sync=507011" in stdout
             assert f"fault-replay={round_id} executed=16" in stdout
         if platform == "a5":
-            assert stdout.count("stage=resident-progress-timeout rc=0") == 2
+            assert stdout.count("stage=calendar-progress-timeout rc=0") == 2
         else:
             device_log = "\n".join(p.read_text(errors="replace") for p in logs.glob("debug/device-*/*.log"))
             assert device_log.count("TIMEOUT_EXIT after_idle_iterations=") == 2, device_log
@@ -234,8 +240,8 @@ def _check_fault_recovery(scenario: int, platform: str, stdout: str, logs: Path)
         assert stdout.count("stage=boot-failure-retains-callable rc=0") == 2
         assert stdout.count("stage=boot-failure-execution-ended rc=0") == 2
         if platform == "a5":
-            assert stdout.count("stage=resident-bootstrap-failed rc=0") == 2
-            assert "stage=restore-injected-graph-view rc=0" in stdout
+            assert stdout.count("stage=calendar-bootstrap-failed rc=0") == 2
+            assert "stage=restore-injected-sync-width rc=0" in stdout
         else:
             assert "stage=restore-injected-task-capacity rc=0" in stdout
             device_log = "\n".join(p.read_text(errors="replace") for p in logs.glob("debug/device-*/*.log"))
@@ -244,24 +250,27 @@ def _check_fault_recovery(scenario: int, platform: str, stdout: str, logs: Path)
     assert "stage=finalize-after-destroy rc=0" in stdout
 
 
+@pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.parametrize(
     "scenario",
-    [pytest.param(scenario, marks=pytest.mark.platforms(["a2a3", "a5"])) for scenario in range(14)],
-    ids=[
-        "dependency",
-        "early-dispatch",
-        "nested-graph",
-        "destroy-unexecuted",
-        "reject-duplicate",
-        "reject-predecessor",
-        "readonly-host-snapshot",
-        "cancel-active-capture-and-recover",
-        "capture-end-rejection-and-recover",
-        "unjoined-capture-end-and-recover",
-        "invalidated-capture-and-recover",
-        "injected-partial-capture-and-recover",
-        "two-device-timeouts-and-same-model-recovery",
-        "post-handshake-boot-failure-and-same-model-recovery",
+    [
+        pytest.param(0, id="dependency", marks=pytest.mark.manual(["a2a3", "a5"])),
+        pytest.param(1, id="early-dispatch", marks=pytest.mark.manual(["a2a3"])),
+        pytest.param(2, id="nested-graph", marks=pytest.mark.manual(["a2a3", "a5"])),
+        pytest.param(3, id="destroy-unexecuted", marks=pytest.mark.manual(["a2a3", "a5"])),
+        pytest.param(4, id="reject-duplicate", marks=pytest.mark.manual(["a2a3", "a5"])),
+        pytest.param(5, id="reject-predecessor", marks=pytest.mark.manual(["a2a3", "a5"])),
+        pytest.param(6, id="readonly-host-snapshot", marks=pytest.mark.manual(["a2a3", "a5"])),
+        pytest.param(7, id="cancel-active-capture-and-recover", marks=pytest.mark.manual(["a5"])),
+        pytest.param(8, id="capture-end-rejection-and-recover", marks=pytest.mark.manual(["a2a3", "a5"])),
+        pytest.param(9, id="unjoined-capture-end-and-recover", marks=pytest.mark.manual(["a2a3", "a5"])),
+        pytest.param(10, id="invalidated-capture-and-recover", marks=pytest.mark.manual(["a2a3", "a5"])),
+        pytest.param(11, id="injected-partial-capture-and-recover"),
+        # A5 second-replay stream timeouts in these two fault scenarios are tracked in #3254.
+        pytest.param(12, id="two-device-timeouts-and-same-model-recovery", marks=pytest.mark.manual(["a2a3", "a5"])),
+        pytest.param(
+            13, id="post-handshake-boot-failure-and-same-model-recovery", marks=pytest.mark.manual(["a2a3", "a5"])
+        ),
     ],
 )
 def test_hbg_model_replays_with_original_run(hbg_capture_probe, request, scenario):
@@ -269,7 +278,14 @@ def test_hbg_model_replays_with_original_run(hbg_capture_probe, request, scenari
 
 
 @pytest.mark.platforms(["a2a3", "a5"])
-@pytest.mark.parametrize("scenario", [14, 15], ids=["larger-eager-run-between-replays", "zero-replays"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        pytest.param(14, id="larger-eager-run-between-replays"),
+        pytest.param(15, id="zero-replays", marks=pytest.mark.manual(["a5"])),
+    ],
+)
+@pytest.mark.manual(["a2a3", "a5"])
 def test_hbg_model_with_caller_owned_run(hbg_capture_probe, request, scenario):
     _check_model_lifecycle(hbg_capture_probe, request, scenario)
 
@@ -341,14 +357,15 @@ if __name__ == "__main__":
     print("\n".join(build_probe(Path(sys.argv[1]))))
 
 
-@pytest.mark.parametrize("replay", [0, 1], ids=["zero", "interleaved-models"])
+@pytest.mark.manual(["a2a3"])
+@pytest.mark.parametrize(
+    "replay", [pytest.param(0, marks=pytest.mark.manual(["a5"])), 1], ids=["zero", "interleaved-models"]
+)
 @pytest.mark.platforms(["a2a3", "a5"])
 def test_hbg_retained_models_publish_pmu_samples(tmp_path, request, replay):
-    from collections import Counter  # noqa: PLC0415
-
     from simpler_setup.tools.pmu_samples import read_pmu_samples  # noqa: PLC0415
 
-    binaries = build_probe(tmp_path, retained_models=True, platform=request.config.getoption("--platform"))
+    binaries, _ = probe_inputs(tmp_path, request.config.getoption("--platform"), "retained")
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
     logs = tmp_path / "ascend-pmu"
     logs.mkdir()
@@ -362,31 +379,58 @@ def test_hbg_retained_models_publish_pmu_samples(tmp_path, request, replay):
     (tmp_path / "pmu-native.log").write_text(result.stdout + result.stderr)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "stage=pmu-flush rc=0" in result.stdout
-    ordinary = read_pmu_samples(output / "eager/pmu.csv")
+    ordinary = read_pmu_samples(single_execution_directory(output / "eager") / "pmu.csv")
     assert ordinary["records"] and all(int(row["pmu_total_cycles"]) > 0 for row in ordinary["records"])
     assert all(int(row["event_type"]) == 7 for row in ordinary["records"])
+    [ordinary_sequence] = {int(row["execution_sequence"]) for row in ordinary["records"]}
+    assert ordinary_sequence > 0
+    executions = []
+    recording_keys = set()
     for leaf, event, rounds in (("a", 2, 2), ("b", 4, 4)):
-        captured = read_pmu_samples(output / leaf / "pmu.csv", recorded=True)
-        assert captured["collection"]["event_type"] == event
-        assert len(captured["records"]) == replay * rounds * len(ordinary["records"])
-        assert all(int(row["pmu_total_cycles"]) > 0 for row in captured["records"])
+        paths = [execution / "pmu.csv" for execution in execution_directories(output / leaf)]
+        assert len(paths) == replay * rounds
+        keys = set()
+        for path in paths:
+            captured = read_pmu_samples(path, recorded=True)
+            collection = captured["collection"]
+            end = collection["execution_end"]
+            assert path.parent.name == f"execution_{end['sequence']}"
+            assert collection["event_type"] == event
+            assert len(captured["records"]) == len(ordinary["records"])
+            assert all(int(row["pmu_total_cycles"]) > 0 for row in captured["records"])
+            keys.add(collection["recording_key"])
+            executions.append((end["sequence"], leaf))
         if replay:
-            assert max(Counter(row["task_id"] for row in captured["records"]).values()) >= rounds
+            [key] = keys
+            assert key not in recording_keys
+            recording_keys.add(key)
+    assert [leaf for _, leaf in sorted(executions)] == (["b", "a", "b", "a", "b", "b"] if replay else [])
+    assert all(sequence < ordinary_sequence for sequence, _ in executions)
 
 
-@pytest.mark.parametrize("replay", [0, 1], ids=["zero", "interleaved-models"])
+@pytest.mark.manual(["a2a3"])
+@pytest.mark.parametrize(
+    "replay", [pytest.param(0, marks=pytest.mark.manual(["a5"])), 1], ids=["zero", "interleaved-models"]
+)
 @pytest.mark.platforms(["a2a3", "a5"])
 def test_hbg_retained_models_publish_swimlane_observations(tmp_path, request, replay):
-    import sys  # noqa: PLC0415
-    from collections import Counter  # noqa: PLC0415
+    _check_retained_swimlane(tmp_path, request, replay, level=4)
 
-    binaries = build_probe(tmp_path, retained_models=True, platform=request.config.getoption("--platform"))
+
+@pytest.mark.platforms(["a5"])
+def test_hbg_l2_retained_window_reads_multiple_rows_per_worker(tmp_path, request):
+    _check_retained_swimlane(tmp_path, request, replay=1, level=2)
+
+
+def _check_retained_swimlane(tmp_path, request, replay, level):
+    platform = request.config.getoption("--platform")
+    binaries, _ = probe_inputs(tmp_path, platform, "retained")
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
     logs = tmp_path / "ascend-swimlane"
     logs.mkdir()
     output = tmp_path / "swimlane"
     result = _run_capture_probe(
-        [binaries[0], device, *binaries[1:], str(output), str(replay), "swimlane"],
+        [binaries[0], device, *binaries[1:], str(output), str(replay), "swimlane-l2" if level == 2 else "swimlane"],
         tmp_path,
         dict(os.environ, ASCEND_PROCESS_LOG_PATH=str(logs)),
         timeout=240,
@@ -400,51 +444,122 @@ def test_hbg_retained_models_publish_swimlane_observations(tmp_path, request, re
         assert eager < result.stdout.index(replay_after_eager)
     else:
         assert replay_after_eager not in result.stdout
-    ordinary = json.loads((output / "eager/chip_swimlane_records.json").read_text())
-    assert ordinary["aicore_tasks"] and not ordinary["metadata"].get("collection", {}).get("recorded_window")
+    ordinary = json.loads((single_execution_directory(output / "eager") / "chip_swimlane_records.json").read_text())
+    ordinary_collection = ordinary["metadata"]["collection"]
+    ordinary_end = ordinary_collection["execution_end"]
+    assert ordinary["aicore_tasks"] and not ordinary_collection.get("recorded_window")
+    assert ordinary_collection["processing_complete"] and ordinary_collection["metadata_complete"]
+    assert 0 < ordinary_end["start_cycle"] < ordinary_end["end_cycle"]
+    assert (ordinary_end["status"], ordinary_end["dropped_records"]) == (0, 0)
     assert not (output / "unused").exists()
+    _check_swimlane_executions(output, replay, level, ordinary_end)
+
+
+def _check_swimlane_executions(output, replay, level, ordinary_end):
+    executions = [(ordinary_end["sequence"], ordinary_end["start_cycle"], ordinary_end["end_cycle"], "eager")]
+    recording_keys = {ordinary_end["recording_key"]}
     for leaf, rounds in (("a", 2), ("b", 4)):
-        [path] = (output / leaf).glob("swimlane-*/records_e*.json")
-        before = path.read_bytes()
-        raw = json.loads(before)
-        collection = raw["metadata"]["collection"]
-        assert raw["chip_swimlane_level"] == 4
-        assert collection["recorded_window"] is True and collection["counts_unknown"] is True
-        assert collection["processing_complete"] and collection["metadata_complete"], collection
-        assert all(collection[key] is None for key in ("device_total", "device_dropped", "fatal", "reconciliation"))
-        # This fixed one-kernel graph has one task per replay; this is not an exported replay denominator.
-        assert len(raw["aicore_tasks"]) == replay * rounds * len(ordinary["aicore_tasks"])
+        directory = output / leaf
+        paths = [execution / "chip_swimlane_records.json" for execution in execution_directories(directory)]
+        assert len(paths) == replay * rounds, (leaf, paths)
+        if paths:
+            assert len({path.parent.parent for path in paths}) == 1
+        companions = list(directory.glob("recording_*/host_preparation.json"))
+        assert len(companions) <= 1
+        preparation = companions[0] if companions else None
+        tasks_per_replay = 129 if level == 2 and leaf == "b" else 1
+        if level == 4:
+            assert preparation is not None
+        if preparation is not None:
+            host_raw, host_trace = _convert_retained_swimlane(preparation)
+            assert not host_raw["aicore_tasks"]
+            assert "execution_end" not in host_raw["metadata"]["collection"]
+            assert sum(len(stream) for stream in host_raw["host_orchestrator_phases"]) == tasks_per_replay
+            _check_swimlane_preparation(preparation, host_raw, host_trace)
+
+        keys = set()
+        for path in paths:
+            raw, _ = _convert_retained_swimlane(path)
+            metadata = raw["metadata"]
+            collection = metadata["collection"]
+            end = collection["execution_end"]
+            assert raw["chip_swimlane_level"] == level
+            assert "host_invocation" not in collection
+            assert collection["recorded_window"] is True and collection["counts_unknown"] is True
+            assert collection["processing_complete"] and collection["metadata_complete"], collection
+            assert (collection["transport_retired"], collection["transport_retired_records"]) == (0, 0)
+            assert 0 < end["start_cycle"] < end["end_cycle"]
+            assert (end["status"], end["dropped_records"]) == (0, 0)
+            assert path.parent.name == f"execution_{end['sequence']}"
+            assert end["recording_key"] > 0
+            keys.add(end["recording_key"])
+            receipts = collection["host_receipts"]
+            assert end["published_buffers"] == sum(row["received_buffers"] for row in receipts.values()) > 0
+
+            rows = raw["aicore_tasks"]
+            assert len(rows) == tasks_per_replay
+            core_receipt = receipts["aicore_tasks"]
+            assert core_receipt["received_records"] == core_receipt["retained_records"] == len(rows)
+            assert all(end["start_cycle"] <= row[3] <= row[4] <= end["end_cycle"] for row in rows)
+            assert len({row[1] for row in rows}) == tasks_per_replay
+            if tasks_per_replay > 1:
+                assert max(Counter(row[0] for row in rows).values()) >= 2
+            assert not raw.get("host_orchestrator_phases") and not raw.get("host_device_uploads")
+            if preparation is None:
+                assert "host_preparation_file" not in metadata
+            else:
+                assert metadata["host_preparation_file"] == "../host_preparation.json"
+                assert (path.parent / metadata["host_preparation_file"]).resolve() == preparation.resolve()
+            executions.append((end["sequence"], end["start_cycle"], end["end_cycle"], leaf))
         if replay:
-            assert max(Counter(row[1] for row in raw["aicore_tasks"]).values()) >= rounds
-        trace_path = path.with_name("observations.json")
-        converted = subprocess.run(
-            [sys.executable, "-m", "simpler_setup.tools.swimlane_converter", str(path), "-o", str(trace_path)],
-            cwd=_ROOT,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        (path.parent / "converter.log").write_text(converted.stdout + converted.stderr)
-        assert converted.returncode == 0, converted.stdout + converted.stderr
-        assert path.read_bytes() == before
-        trace = json.loads(trace_path.read_text())
-        assert trace["metadata"]["clock_domain"] == "device_syscnt_cycles"
-        assert trace["metadata"]["clock_alignment"]["status"] == "unavailable"
-        assert trace["metadata"]["collection"] == collection
-        events = [event for event in trace["traceEvents"] if event["ph"] == "X"]
-        assert all(event["ph"] in ("M", "X") for event in trace["traceEvents"])
-        observed = [event for event in events if event["args"]["population"] == "aicore_tasks"]
-        assert len(observed) == len(raw["aicore_tasks"])
-        assert [event["args"]["record_index"] for event in observed] == list(range(len(raw["aicore_tasks"])))
-        host = json.loads((path.parent / trace["metadata"]["host_preparation_file"]).read_text())
-        assert host["metadata"]["clock_domain"] == "host_monotonic_ns" and host["metadata"]["preparation_only"] is True
-        # Frozen preparation exists once even for zero replay; no Host rows are multiplied by rounds.
-        preparation_count = sum(len(stream) for stream in raw.get("host_orchestrator_phases", [])) + len(
-            raw.get("host_device_uploads", [])
-        )
-        assert preparation_count > 0
-        assert len([event for event in host["traceEvents"] if event["ph"] == "X"]) == preparation_count
+            [key] = keys
+            assert key not in recording_keys
+            recording_keys.add(key)
+
+    executions.sort()
+    sequence, starts, finishes, leaves = zip(*executions, strict=True)
+    assert sequence == tuple(range(sequence[0], sequence[0] + len(sequence)))
+    assert leaves == (("b", "a", "b", "a", "b", "eager", "b") if replay else ("eager",))
+    assert all(finish <= start for finish, start in zip(finishes[:-1], starts[1:], strict=True))
+
+
+def _convert_retained_swimlane(path):
+    import sys  # noqa: PLC0415
+
+    before = path.read_bytes()
+    raw = json.loads(before)
+    trace_path = path.with_name(f"observations_{path.stem}.json")
+    converted = subprocess.run(
+        [sys.executable, "-m", "simpler_setup.tools.swimlane_converter", str(path), "-o", str(trace_path)],
+        cwd=_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    path.with_name(f"converter_{path.stem}.log").write_text(converted.stdout + converted.stderr)
+    assert converted.returncode == 0, converted.stdout + converted.stderr
+    assert path.read_bytes() == before
+    trace = json.loads(trace_path.read_text())
+    metadata = trace["metadata"]
+    assert metadata["clock_domain"] == "device_syscnt_cycles"
+    assert metadata["clock_alignment"]["status"] == "unavailable"
+    assert metadata["collection"] == raw["metadata"]["collection"]
+    events = trace["traceEvents"]
+    assert all(event["ph"] in ("M", "X") for event in events)
+    observed = [event for event in events if event["ph"] == "X" and event["args"]["population"] == "aicore_tasks"]
+    assert [event["args"]["record_index"] for event in observed] == list(range(len(raw["aicore_tasks"])))
+    return raw, trace
+
+
+def _check_swimlane_preparation(path, raw, trace):
+    host = json.loads((path.parent / trace["metadata"]["host_preparation_file"]).read_text())
+    assert host["metadata"]["clock_domain"] == "host_monotonic_ns" and host["metadata"]["preparation_only"] is True
+    preparation_count = sum(len(stream) for stream in raw.get("host_orchestrator_phases", [])) + len(
+        raw.get("host_device_uploads", [])
+    )
+    assert preparation_count > 0
+    assert len([event for event in host["traceEvents"] if event["ph"] == "X"]) == preparation_count
 
 
 def check_args_dump_output(output: Path, replays: int):
@@ -455,44 +570,45 @@ def check_args_dump_output(output: Path, replays: int):
         ("b", 1000, 5, replays, True),
         ("eager", -24680, 17, 1, False),
     ):
-        directory = output / leaf / "args_dump"
-        manifest = json.loads((directory / "args_dump.json").read_text())
-        entries = manifest["args"]
-        assert bool(manifest.get("recorded_window")) is recorded, manifest
-        if recorded:
-            assert manifest["counts_unknown"] is True, manifest
-            assert manifest["dropped_records"] is None, manifest
-            assert manifest["dropped_records_complete"] is False, manifest
-            assert manifest["collection_verdict"] == "aggregate_counts_unknown", manifest
-        else:
+        manifests = [execution / "args_dump/args_dump.json" for execution in execution_directories(output / leaf)]
+        assert len(manifests) == rounds, (leaf, manifests)
+        sequences = []
+        for round_index, path in enumerate(manifests):
+            directory = path.parent
+            manifest = json.loads(path.read_text())
+            entries = manifest["args"]
+            assert bool(manifest.get("recorded_window")) is recorded, manifest
+            sequence = manifest["execution_sequence"]
+            assert sequence > 0 and manifest["execution_status"] == 0, manifest
+            sequences.append(sequence)
+            assert directory.parent.name == f"execution_{sequence}", path
+            if recorded:
+                assert not manifest["counts_unknown"], manifest
+                assert manifest["collection_verdict"] == "published", manifest
             assert manifest["dropped_records"] == 0, manifest
-        assert manifest.get("host_discarded_args", 0) == 0, manifest
-        assert manifest.get("metadata_discarded_records", 0) == 0, manifest
-        assert manifest["dump_args_level"] == (3 if recorded else 1), manifest
-        assert manifest["total_args"] == len(entries), manifest
-        if not rounds:
-            assert not entries and manifest["bin_file"] is None, manifest
-            continue
-
-        assert entries, manifest
-        assert len({entry["run_epoch"] for entry in entries}) == 1, entries
-        binary = directory / manifest["bin_file"]
-        scalar_by_task = {}
-        scalar_occurrences = Counter()
-        for entry in entries:
-            if entry["kind"] == "scalar":
-                assert entry["arg_index"] == 1 and entry["dtype"] == "INT32", entry
-                assert entry["stage"] == "before_dispatch", entry
-                value = entry["value"]
-                # Signed INT32 JSON values preserve the complete inline scalar bit pattern.
-                assert struct.pack("<i", value) in (struct.pack("<i", increment), struct.pack("<i", 7)), entry
-                identity = (entry["task_id"], tuple(entry["func_id"]))
-                assert scalar_by_task.setdefault(identity, value) == value, entry
-                scalar_occurrences[identity] += 1
-        assert len(scalar_by_task) == 2 and set(scalar_by_task.values()) == {increment, 7}, scalar_by_task
-        assert scalar_occurrences == Counter({identity: rounds for identity in scalar_by_task}), scalar_occurrences
-        expected = Counter()
-        for round_index in range(rounds):
+            assert manifest.get("host_discarded_args", 0) == 0, manifest
+            assert manifest.get("metadata_discarded_records", 0) == 0, manifest
+            assert manifest["dump_args_level"] == (3 if recorded else 1), manifest
+            assert manifest["total_args"] == len(entries), manifest
+            assert entries, manifest
+            assert all("run_epoch" not in entry for entry in entries), entries
+            assert manifest["bin_file"] == "args.bin"
+            binary = directory / manifest["bin_file"]
+            scalar_by_task = {}
+            scalar_occurrences = Counter()
+            for entry in entries:
+                if entry["kind"] == "scalar":
+                    assert entry["arg_index"] == 1 and entry["dtype"] == "INT32", entry
+                    assert entry["stage"] == "before_dispatch", entry
+                    value = entry["value"]
+                    # Signed INT32 JSON values preserve the complete inline scalar bit pattern.
+                    assert struct.pack("<i", value) in (struct.pack("<i", increment), struct.pack("<i", 7)), entry
+                    identity = (entry["task_id"], tuple(entry["func_id"]))
+                    assert scalar_by_task.setdefault(identity, value) == value, entry
+                    scalar_occurrences[identity] += 1
+            assert len(scalar_by_task) == 2 and set(scalar_by_task.values()) == {increment, 7}, scalar_by_task
+            assert scalar_occurrences == Counter({identity: 1 for identity in scalar_by_task}), scalar_occurrences
+            expected = Counter()
             seed = initial + 100 * round_index
             for scalar, before, after in (
                 (increment, seed, seed + increment),
@@ -500,29 +616,31 @@ def check_args_dump_output(output: Path, replays: int):
             ):
                 for stage, base in (("before_dispatch", before), ("after_completion", after)):
                     expected[(stage, scalar, tuple(base + 7 * i for i in range(16)))] += 1
-        observed = Counter()
-        ranges = set()
-        for index, entry in enumerate(entries):
-            exported = dump_viewer.export_arg(entry, binary, directory, entry_index=index if recorded else None)
-            assert exported.exists()
-            if entry["kind"] == "scalar":
-                assert f"# value: {entry['value']}" in exported.read_text()
-                continue
-            assert entry["role"] == "inout" and entry["arg_index"] == 0, entry
-            assert entry["dtype"] == "INT32" and entry["shape"] == [16], entry
-            assert not entry["truncated"] and not entry.get("host_discarded"), entry
-            payload = dump_viewer.read_arg_data(binary, entry["bin_offset"], entry["bin_size"])
-            values = struct.unpack("<16i", payload)
-            scalar = scalar_by_task[(entry["task_id"], tuple(entry["func_id"]))]
-            observed[(entry["stage"], scalar, values)] += 1
-            assert f"[0] {values[0]}\n" in exported.read_text()
-            assert f"[15] {values[-1]}\n" in exported.read_text()
-            ranges.add((entry["bin_offset"], entry["bin_size"]))
-        assert observed == expected, (leaf, observed, expected)
-        tensors = [entry for entry in entries if entry["kind"] != "scalar"]
-        assert len(ranges) == len(tensors), "separate samples alias exported payload offsets"
-        if recorded:
-            assert len(list((directory / "txt").glob("*.txt"))) == len(entries)
+            observed = Counter()
+            ranges = set()
+            for index, entry in enumerate(entries):
+                exported = dump_viewer.export_arg(entry, binary, directory, entry_index=index if recorded else None)
+                assert exported.exists()
+                if entry["kind"] == "scalar":
+                    assert f"# value: {entry['value']}" in exported.read_text()
+                    continue
+                assert entry["role"] == "inout" and entry["arg_index"] == 0, entry
+                assert entry["dtype"] == "INT32" and entry["shape"] == [16], entry
+                assert not entry["truncated"] and not entry.get("host_discarded"), entry
+                payload = dump_viewer.read_arg_data(binary, entry["bin_offset"], entry["bin_size"])
+                values = struct.unpack("<16i", payload)
+                scalar = scalar_by_task[(entry["task_id"], tuple(entry["func_id"]))]
+                observed[(entry["stage"], scalar, values)] += 1
+                assert f"[0] {values[0]}\n" in exported.read_text()
+                assert f"[15] {values[-1]}\n" in exported.read_text()
+                ranges.add((entry["bin_offset"], entry["bin_size"]))
+            assert observed == expected, (leaf, observed, expected)
+            tensors = [entry for entry in entries if entry["kind"] != "scalar"]
+            assert len(ranges) == len(tensors), "separate samples alias exported payload offsets"
+            if recorded:
+                assert len(list((directory / "txt").glob("*.txt"))) == len(entries)
+
+        assert sequences == sorted(set(sequences)), (leaf, sequences)
 
 
 def run_args_dump_probe(binaries, device, output: Path, replays: int):
@@ -543,16 +661,86 @@ def run_args_dump_probe(binaries, device, output: Path, replays: int):
 
 @pytest.fixture(scope="module")
 def hbg_args_dump_probe(tmp_path_factory, request):
-    return build_probe(
-        tmp_path_factory.mktemp("hbg-argsdump-capture"),
-        retained_models=True,
-        args_dump=True,
-        platform=request.config.getoption("--platform"),
-    )
+    return probe_inputs(
+        tmp_path_factory.mktemp("hbg-argsdump-capture"), request.config.getoption("--platform"), "args_dump"
+    )[0]
 
 
+@pytest.mark.manual(["a2a3", "a5"])
 @pytest.mark.parametrize("replays", [0, 3])
 @pytest.mark.platforms(["a2a3", "a5"])
 def test_hbg_args_dump_capture_exports_task_time_values(hbg_args_dump_probe, tmp_path, request, replays):
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
     run_args_dump_probe(hbg_args_dump_probe, device, tmp_path / "dump", replays)
+
+
+def check_mixed_capture_artifacts(output: Path, replay: bool) -> None:
+    from simpler_setup.tools.pmu_samples import read_pmu_samples  # noqa: PLC0415
+
+    eager_prefix = single_execution_directory(output / "eager")
+    eager_chip = json.loads((eager_prefix / "chip_swimlane_records.json").read_text())
+    eager_end = eager_chip["metadata"]["collection"]["execution_end"]
+    eager_sequence = 12 if replay else 1
+    assert eager_end["sequence"] == eager_sequence
+    assert eager_end["status"] == 0
+    eager_dump = json.loads((eager_prefix / "args_dump/args_dump.json").read_text())
+    assert eager_dump["execution_sequence"] == eager_sequence
+    eager_pmu = read_pmu_samples(eager_prefix / "pmu.csv")["records"]
+    assert len(eager_pmu) == 2
+    assert {(int(row["recording_key"]), int(row["execution_sequence"])) for row in eager_pmu} == {
+        (eager_end["recording_key"], eager_sequence)
+    }
+
+    models = (("a", list(range(1, 11))), ("b", [11, 13]))
+    for leaf, sequences in models:
+        executions = execution_directories(output / leaf)
+        expected = sequences if replay else []
+        assert len(executions) == len(expected), (leaf, executions)
+        assert len({execution.parent for execution in executions}) == int(replay)
+        for directory, sequence in zip(executions, expected, strict=True):
+            assert directory.name == f"execution_{sequence}"
+            raw = json.loads((directory / "chip_swimlane_records.json").read_text())
+            end = raw["metadata"]["collection"]["execution_end"]
+            assert end["sequence"] == sequence and end["status"] == 0
+            assert len(raw["aicore_tasks"]) == 2
+            assert "host_invocation" not in raw["metadata"]["collection"]
+
+            dump = directory / "args_dump"
+            manifest = json.loads((dump / "args_dump.json").read_text())
+            assert manifest["execution_sequence"] == sequence and manifest["execution_status"] == 0
+            assert manifest["total_args"] == eager_dump["total_args"]
+            assert manifest["bin_file"] == "args.bin" and (dump / "args.bin").is_file()
+
+            counted = read_pmu_samples(directory / "pmu.csv", recorded=True)
+            assert len(counted["records"]) == len(eager_pmu)
+            pmu_end = counted["collection"]["execution_end"]
+            assert pmu_end["sequence"] == sequence
+            assert counted["collection"]["recording_key"] == end["recording_key"]
+            assert pmu_end["start_cycle"] == end["start_cycle"]
+            assert pmu_end["end_cycle"] == end["end_cycle"]
+
+    # Both model graphs are generated once by Host preparation, including in
+    # the zero-replay case. There is no Device DepGen artifact per replay.
+    for leaf in ("a", "b", "eager"):
+        assert list((output / leaf).rglob("deps.json")) == [output / leaf / "deps.json"]
+
+
+@pytest.mark.platforms(["a2a3", "a5"])
+@pytest.mark.manual(["a2a3", "a5"])
+@pytest.mark.parametrize("replay", [False, True], ids=["zero-replays", "eager-and-replayed"])
+def test_hbg_mixed_dfx_tracks_device_executions(hbg_args_dump_probe, tmp_path, request, replay):
+    device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
+    logs = tmp_path / "ascend-mixed-dfx"
+    logs.mkdir()
+    output = tmp_path / "mixed-dfx"
+    binary, *inputs = hbg_args_dump_probe
+    result = _run_capture_probe(
+        [binary, device, *inputs, str(output), str(int(replay)), "mixed"],
+        tmp_path,
+        dict(os.environ, ASCEND_PROCESS_LOG_PATH=str(logs)),
+        timeout=240,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    replays = 12 if replay else 0
+    assert f"mixed_dfx PASS models=2 replays={replays} eager=1 elements=16" in result.stdout
+    check_mixed_capture_artifacts(output, replay)

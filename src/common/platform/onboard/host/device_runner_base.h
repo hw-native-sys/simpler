@@ -41,11 +41,11 @@
 
 #include <runtime/rt.h>
 
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -78,6 +78,8 @@
 #include "host/diagnostic_credit_signal.h"
 #include "host/device_fault_monitor.h"
 #include "host/device_health_state.h"
+#include "host/dfx_execution_coordinator.h"
+#include "platform_comm/urma_run_lease.h"
 #include "host/dfx_run_config.h"
 #include "host/caller_device_buffers.h"
 #include "host/child_memory_host_view.h"
@@ -96,8 +98,7 @@
 #include "host/queued_stream_waits.h"
 #include "host/queued_wait_discharge.h"
 #include "host/run_boundary_marks.h"
-#include "host/run_evidence_retention.h"
-#include "host/run_progress_slots.h"
+#include "host/run_progress.h"
 #include "host/run_resource_slots.h"
 #include "host/run_stream_pair.h"
 #include "host/run_completion_fence.h"
@@ -123,6 +124,25 @@ struct PreparedSubmissionStorage {
     void *device_wall{nullptr};
 };
 
+class CalendarFaultWatch;
+
+// The slot identifies where to retry a failed allocation's checked free.
+struct OnboardRunResult {
+    explicit OnboardRunResult(uint32_t slot) :
+        pipeline_slot(slot) {}
+
+    const uint32_t pipeline_slot;
+    ReportedPool::Lease lease;
+    DeviceRunResultRegion region{};
+    RunRecordRead read{RunRecordRead::NotAttempted};
+    int transfer_rc{0};
+    bool retain_evidence{false};
+    bool cancel_attempted{false};
+    bool evidence_observed{false};
+    NativeInvocationEvidence::Snapshot observed_evidence{};
+};
+
+enum class SchedulerStorageKind;
 struct HostApi;  // common/host_api.h — fwd-declared to keep task_interface headers out
 
 /**
@@ -185,27 +205,6 @@ public:
      * than folding it into the answer.
      */
     int predecessor_boundary_unfired(const NativeRunJoin &join, bool *unfired) const;
-
-    /**
-     * Record this run's passive device-timestamp marker for one stream position.
-     *
-     * Adds no stream ordering and no device wait — see host/run_boundary_marks.h for the two
-     * positions, why each latches its own recording run, and why a record failure is remembered
-     * against the position instead of failing the run.
-     */
-    int mark_run_boundary(RunBoundaryMarks::Position position, const NativeRunIdentity &identity, void *stream);
-
-    /**
-     * What one position's marker says for one run, or unavailable with the reason.
-     *
-     * Call once that run's own completion has been established, which is where every caller reads
-     * it: retrieval establishes the marker event's own completion first, a host-blocking step
-     * bounded by the configured stream-synchronize timeout. Whether the reading belongs to the run
-     * that asked is `RunBoundaryMarks`' decision, and it answers unavailable when it cannot tell.
-     * Not `const` because a read advances the attribution state that keeps one run's reading from
-     * being returned as another's.
-     */
-    RunBoundaryMarks::Mark run_boundary_mark(RunBoundaryMarks::Position position, const NativeRunIdentity &identity);
 
     /**
      * Whether every stream that could have recorded a boundary marker is proven retired.
@@ -276,13 +275,15 @@ public:
         bool independent_preparation = false, const NativeRunIdentity &identity = {}
     );
     /** Publish preparation only after its backing owner and resource plan are complete. */
-    void mark_native_run_prepared(const void *owner);
+    void mark_native_run_prepared(const void *owner, const PreparedRunUse &use);
     void release_native_run_reservation(const void *owner);
     void release_native_run_observation(const void *owner);
     bool owns_native_run_observation(const void *owner) const;
-    bool
-    retire_run_workspace(uint32_t slot, uint64_t run_epoch, bool retain_host_outputs, void **retired_unmanaged_staging);
+    bool retire_run_workspace(
+        uint32_t slot, const WorkspaceManager::Run &run, bool retain_host_outputs, void **retired_unmanaged_staging
+    );
     bool native_runs_outstanding(bool include_caller_owners = true) const;
+    bool has_retirable_predecessor(uint32_t preparing_slot) const;
     struct RunStreams;
     // Only fresh callable additions may ignore already-retired observer debt.
     bool fresh_callable_addition_allowed() const;
@@ -310,19 +311,15 @@ public:
         const void *owner{nullptr};
         uint32_t pipeline_slot{0};
         uint32_t arena_bank{0};
-        uint64_t run_epoch{0};
-        bool holds_claim{false};
+        // Trace-only address snapshot. This row holds no heap lease.
+        const void *prepared_heap_base{nullptr};
     };
 
     /**
      * Copy every live reservation into `rows`, and return how many were written.
      *
-     * A snapshot rather than a view: the reservation table and the claim order
-     * are read under the one mutex that guards them and nothing is retained, so
-     * a caller may format the result — or ask for an arena base, which takes no
-     * such lock — without holding it. `run_epoch` is 0 and `holds_claim` false
-     * for a reservation whose run has not taken the execution claim, because the
-     * identity is recorded with the claim rather than with the reservation.
+     * Snapshot the table under its mutex so the caller can format the
+     * result and look up arena bases after releasing the lock.
      *
      * Writes at most `capacity` rows and allocates nothing, so the caller's
      * storage bounds the cost.
@@ -351,6 +348,7 @@ public:
      * per-thread device bind off a borrowed device.
      */
     ExecutionModeLatch &execution_mode_latch() { return execution_mode_latch_; }
+    const ExecutionModeLatch &execution_mode_latch() const { return execution_mode_latch_; }
 
     /** True only after simpler_init succeeds and before teardown begins. */
     bool program_initialized() const { return program_initialized_; }
@@ -402,7 +400,7 @@ public:
     // device and RTS context without changing them. Also used for abandoning
     // an unlaunched run.
     int enter_run_thread();
-    int validate_caller_stream(rtStream_t caller);
+    int validate_caller_stream(rtStream_t caller, bool reject_capture = false);
     // A borrowed environment must be current before resource mutation. An
     // owned environment has no caller binding to validate; enter_run_thread
     // performs its thread attachment before device work.
@@ -484,6 +482,9 @@ public:
 
     int free_tensor(void *dev_ptr);
     int copy_to_device(void *dev_ptr, const void *host_ptr, std::size_t bytes);
+    void configure_arena_initialization(uint32_t slot, bool enabled);
+    int revalidate_reused_arena(uint32_t slot);
+    void invalidate_arena_initialization() { prebuilt_runtime_arena_cache_.forget_initialization(); }
     int stage_launch_metadata(
         uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count,
         std::vector<HbgImageReference> *owner = nullptr
@@ -531,6 +532,51 @@ public:
     /** Drop `identity`'s borrow, or keep it for good when its last consumer is unproven. */
     void release_caller_buffers(uint64_t identity, bool keep);
 
+    bool register_domain_buffer_owner(
+        uint64_t session, uint64_t allocation, const CallerDeviceBuffers::Span *spans, std::size_t count
+    ) {
+        return caller_device_buffers_.register_domain_owner(session, allocation, spans, count);
+    }
+
+    bool has_domain_buffer_owner(uint64_t session, uint64_t allocation) const {
+        return caller_device_buffers_.has_domain_owner(session, allocation);
+    }
+
+    CallerDeviceBuffers::DomainReleaseStartStatus start_domain_session_release(uint64_t session) {
+        return caller_device_buffers_.start_domain_session_release(session);
+    }
+
+    bool begin_domain_session_release(uint64_t session) {
+        return caller_device_buffers_.begin_domain_session_release(session);
+    }
+
+    bool finish_domain_session_release(uint64_t session, int outcome) {
+        if (outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED)
+            return caller_device_buffers_.defer_domain_session_release(session);
+        if (outcome != SIMPLER_DOMAIN_RELEASE_CONFIRMED && outcome != SIMPLER_DOMAIN_RELEASE_UNCONFIRMED) return false;
+        return caller_device_buffers_.finish_domain_session_release(
+            session, outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED
+        );
+    }
+
+    CallerDeviceBuffers::DomainReleaseStartStatus start_domain_buffer_release(uint64_t session, uint64_t allocation) {
+        return caller_device_buffers_.start_domain_release(session, allocation);
+    }
+
+    bool begin_domain_buffer_release(uint64_t session, uint64_t allocation) {
+        return caller_device_buffers_.begin_domain_release(session, allocation);
+    }
+
+    bool finish_domain_buffer_release(uint64_t session, uint64_t allocation, int outcome) {
+        if (outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED)
+            return caller_device_buffers_.defer_domain_release(session, allocation);
+        if (outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED)
+            return caller_device_buffers_.finish_domain_release(session, allocation);
+        if (outcome == SIMPLER_DOMAIN_RELEASE_UNCONFIRMED)
+            return caller_device_buffers_.mark_domain_release_unconfirmed(session, allocation);
+        return false;
+    }
+
     /** Detach only the exact currently reserved capture carrier from its retained references. */
     bool retire_caller_buffer_carrier(const void *owner, const NativeRunIdentity &identity);
 
@@ -553,7 +599,7 @@ public:
     }
 
     /** The caller allocations this context has recorded, for teardown reporting and tests. */
-    std::size_t caller_buffer_count() const { return caller_device_buffers_.allocation_count(); }
+    std::size_t caller_buffer_count() const { return caller_device_buffers_.caller_allocation_count(); }
     std::size_t caller_buffer_borrow_count() const { return caller_device_buffers_.borrow_count(); }
     std::size_t caller_buffer_retained_count() const { return caller_device_buffers_.retained_count(); }
 
@@ -561,9 +607,9 @@ public:
     void get_retained_temp_buffer(uint32_t pipeline_slot, void **addr, std::size_t *size);
     void set_retained_temp_buffer(uint32_t pipeline_slot, void *addr, std::size_t size);
     int acquire_graph_staging(uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **staging_out);
-    void get_graph_definition_staging(uint32_t pipeline_slot, void **addr, std::size_t *size);
+    void get_graph_staging(uint32_t pipeline_slot, void **addr, std::size_t *size);
     /**
-     * Take this run's packed Definition section into the slot's launch package.
+     * Take this run's packed Graph section into the slot's launch package.
      *
      * The bytes are copied into the package the AICPU launch carries, and the
      * run's `KernelArgs` is stamped with the section's offset, length and
@@ -579,12 +625,14 @@ public:
     );
     /**
      * Prepare slot-local initialization bytes and select a device destination.
-     * Serialized launches share a capacity-fitting destination. Profiling reads
-     * its device image after execution and therefore uses a run-owned target.
+     * Serialized launches share a capacity-fitting scratch destination.
+     * Profiling storage remains private to the run through readback.
      */
     int acquire_scheduler_state_storage(
-        uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **device_out, void **host_out
+        uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **device_out, void **host_out,
+        SchedulerStorageKind kind, std::shared_ptr<void> *sample_owner = nullptr
     );
+    void submit_calendar_feedback(std::function<void()> feedback);
     virtual int
     acquire_scheduler_notifications(uint32_t, SchedulerNotificationPurpose, size_t, SchedulerDoneNotifications *) {
         return -1;
@@ -599,12 +647,7 @@ public:
     std::shared_ptr<void> get_prepare_plan(uint32_t slot) const {
         return slot < prepare_plans_.size() ? prepare_plans_[slot] : std::shared_ptr<void>{};
     }
-    void set_prepare_plan(uint32_t slot, uint64_t epoch, std::shared_ptr<void> plan) {
-        if (!auto_admission_.enabled() || slot >= prepare_plans_.size()) return;
-        auto_admission_.begin_plan(slot, epoch, AutoAdmissionState::Phase::Planned);
-        auto_admission_.note_plan_stamped(slot);
-        prepare_plans_[slot] = std::move(plan);
-    }
+    void set_prepare_plan(uint32_t slot, std::shared_ptr<void> plan);
     int acquire_sm_mirror(uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **addr_out);
     /**
      * Retain the host buffer a run assembles its device execution image in.
@@ -614,7 +657,9 @@ public:
      * separate step, so the source has to outlive the preparation that wrote
      * it rather than dying with the caller's frame.
      */
-    int acquire_run_image_staging(uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **addr_out);
+    int acquire_run_image_staging(
+        uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **addr_out, size_t image_reference_count
+    );
     int clear_temporary_buffer();
 
     /**
@@ -669,15 +714,22 @@ public:
     /** Mark this context's ownership state unproven. */
     void mark_teardown_unresolved() noexcept { teardown_proof_ = TeardownProof::Unresolved; }
 
+    using RetainedStagingBytes = size_t (*)(const ChipStorageTaskArgs *, const ArgDirection *, size_t);
+
     /**
      * Release obsolete workspace generations whose consumers have all
-     * finished, and compact fully released ledger records.
+     * finished, and compact fully released ledger records. A nonzero staging
+     * request may retain one exact match if the slot lacks an idle block
+     * large enough for the next bind.
      *
      * The caller must have attached this thread to the device: the releases
      * are device calls. A no-op on an unmanaged context and when the ledger
      * has nothing reclaimable.
      */
-    int reclaim_workspace_obsolete();
+    int reclaim_workspace_obsolete(
+        uint32_t staging_slot = 0, const ChipStorageTaskArgs *args = nullptr, int32_t callable_id = -1,
+        RetainedStagingBytes retained_staging_bytes = nullptr
+    );
 
     /**
      * Fill one workspace report. False when this context is not managed.
@@ -693,10 +745,8 @@ public:
     /**
      * Let this context size its own concurrency from the resources it proves.
      *
-     * Requested once, before anything is prepared, by a context whose caller
-     * configured no depth and no budget. An explicitly configured context, a
-     * borrowed one and a simulated one never ask, and every admission figure
-     * below then reports what it reported before.
+     * Both owned and borrowed contexts can request this once their workspace
+     * owner is installed and before preparing any run.
      */
     void enable_automatic_admission() { auto_admission_.configure(granted_run_resource_sets_); }
 
@@ -728,38 +778,16 @@ public:
         return cost != nullptr ? *cost : RunResourceCost{};
     }
 
-    /**
-     * Give up every resource a saved plan still holds, at whatever stage it
-     * reached, and forget it.
-     *
-     * The one path every abandonment uses — a caller's, a close, a poison —
-     * because a plan that waited owns things an unprepared run does not: its
-     * input staging reference, its growth permission, and whatever its
-     * in-flight transaction had staged. Refuses rather than guessing when the
-     * run could still have reached the device, since releasing a borrow then
-     * would hand back pages device work may still name.
-     *
-     * Idempotent: a second call for a slot whose plan is gone, or for an epoch
-     * that no longer owns it, reports success and does nothing.
-     *
-     * @return 0 when the slot holds no plan for this epoch afterwards
-     */
-    // Called only after native reservation proves exclusive ownership of slot.
-    void adopt_run_plan_attempt(uint32_t pipeline_slot, std::uint64_t run_epoch) {
-        auto_admission_.adopt_plan_attempt(pipeline_slot, run_epoch);
-    }
-    int abort_run_plan(uint32_t pipeline_slot, std::uint64_t run_epoch);
+    // Only a parked attempt can be cancelled externally. Failed preparation
+    // already owns the slot reservation, including any unpublished heap lease.
+    int abort_run_plan(uint32_t pipeline_slot, const void *wait_owner);
+    void rollback_run_plan(uint32_t pipeline_slot);
 
-    /**
-     * Give back what one prepare attempt took under its own identity, keeping
-     * the slot's saved plan for the attempt that continues it.
-     *
-     * The wait path's counterpart to `abort_run_plan`: a retry takes its own
-     * claims and its own input-staging reference under its own identity, so the
-     * attempt that stood down must hand its back. The plan, the wait set it
-     * captured and the growth permission it holds all stay.
-     */
-    void release_plan_epoch_refs(uint32_t pipeline_slot, std::uint64_t run_epoch);
+    WorkspaceManager::Run adopt_run_plan_attempt(
+        uint32_t pipeline_slot, bool retain_fixed_plan,
+        WorkspaceRun::RetirementOwner owner = WorkspaceRun::RetirementOwner::Worker
+    );
+    void release_attempt_refs(uint32_t pipeline_slot, const WorkspaceManager::Run &run, const void *wait_owner);
 
     /** Withdraw a slot's resource proof. */
     void clear_run_resource_proof(uint32_t pipeline_slot) {
@@ -807,7 +835,7 @@ public:
      * state ends with it: from here the run owns its resources as a prepared
      * run, not as a plan that might still resume.
      */
-    void note_run_resources_proven(uint32_t pipeline_slot, std::uint64_t run_epoch);
+    void note_run_resources_proven(uint32_t pipeline_slot);
 
     /**
      * Report one run fact at the boundary that produced it.
@@ -815,7 +843,8 @@ public:
      * Called from the run phase entries, never derived from a phase word or
      * from the code a caller received.
      */
-    void note_workspace_run_fact(const NativeRunIdentity &identity, WorkspaceManager::RunFact fact);
+    void note_workspace_run_fact(const WorkspaceManager::Run &run, WorkspaceManager::RunFact fact);
+    void note_prepared_run_fact(const std::shared_ptr<PreparedRunUse> &use, WorkspaceManager::RunFact fact);
 
     /**
      * Name the consumer region this thread's next workspace request serves.
@@ -836,7 +865,7 @@ public:
     static WorkspaceManager::RegionKey workspace_plan_region() noexcept;
 
     struct WorkspacePrepareState {
-        std::uint64_t epoch{0};
+        WorkspaceManager::Run run;
         uint32_t pipeline_slot{0};
         WorkspaceManager::RegionKey region{};
         void *region_backing{nullptr};
@@ -849,10 +878,10 @@ public:
     // claims explicitly before this scope ends.
     class PrepareWorkspaceScope {
     public:
-        explicit PrepareWorkspaceScope(uint32_t pipeline_slot = 0, std::uint64_t run_epoch = 0);
+        explicit PrepareWorkspaceScope(uint32_t pipeline_slot = 0, const WorkspaceManager::Run &run = {});
         ~PrepareWorkspaceScope();
         // Assign after native-run admission, before callbacks acquire workspace.
-        void set_run_identity(uint32_t pipeline_slot, std::uint64_t run_epoch) noexcept;
+        void set_run(uint32_t pipeline_slot, const WorkspaceManager::Run &run) noexcept;
         PrepareWorkspaceScope(const PrepareWorkspaceScope &) = delete;
         PrepareWorkspaceScope &operator=(const PrepareWorkspaceScope &) = delete;
 
@@ -870,12 +899,15 @@ public:
      *
      * Managed contexts answer from the ledger; unmanaged ones allocate exactly
      * as `RetainedTempBump` did on its own. Either way the slot ends up naming
-     * the returned block, and a failure leaves the previous block named and
-     * intact.
+     * the returned block on success. Under pressure, a managed slot can
+     * release its idle, undersized backing before retrying.
      *
      * @return 0 on success, non-zero when no block of `bytes` could be had
      */
     int acquire_retained_temp(uint32_t pipeline_slot, std::size_t bytes, void **addr_out, std::size_t *size_out);
+    int acquire_split_staging(
+        uint32_t slot, std::size_t input_bytes, std::size_t retained_bytes, void **input, void **retained
+    );
     /**
      * Map a device buffer into the host address space and return a
      * host-readable VA (or nullptr on failure); the paired unregister releases
@@ -995,8 +1027,6 @@ public:
     void *acquire_pooled_runtime_arena(uint32_t arena_bank);
     /** The fixed pooled heap base, or nullptr when unpooled. */
     void *pooled_heap_base() const { return heap_pool_ ? heap_pool_->current_base() : nullptr; }
-    /** The pooled heap pinned by this prepared run, or nullptr before publication. */
-    void *prepared_heap_base(uint32_t pipeline_slot, uint64_t run_epoch) const;
     /** Release a pooled heap lease that no prepared resource took ownership of. */
     void release_heap_lease(uint32_t pipeline_slot);
     /** Hand the context heap block back to the workspace ledger. */
@@ -1204,82 +1234,20 @@ public:
     static uint64_t device_sys_cnt_frequency_hz() { return PLATFORM_PROF_SYS_CNT_FREQ; }
 
     /**
-     * This slot's last run's device-published result payload, or `nullptr` when
-     * that run published none.
+     * Explicit observation caches its transfer status and the diagnostic
+     * record through last use. A live fault probe can retry an inconclusive
+     * read and caches only a failure published by this execution.
      *
-     * `run_epoch` is the epoch of the run whose result is wanted: a region still
-     * holding an earlier run's epoch is reported as absent rather than returned,
-     * so a caller cannot read a predecessor's payload as this run's. `*bytes_out`
-     * receives the published length.
-     *
-     * Absent carries no verdict. A producer attaches a payload only to a
-     * failure, so a successful run, a run that reported no detail and a run
-     * that never reached its publish point — one the op-execute watchdog
-     * reaped, say — all read as absent here. This payload and the cached terminal
-     * describe diagnostic claims; the explicit stream observer supplies the
-     * execution verdict. Shared device state may already belong to a successor.
+     * The observer or recovery pin protects the allocation during the copy.
+     * Missing backing records no attempt and returns zero. A transfer failure
+     * remains distinct from missing or unpublished detail.
      */
-    const uint8_t *device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, size_t *bytes_out) const;
-
-    /**
-     * Copy this slot's result region into the host-side copy `device_run_result`
-     * and `device_run_terminal` read. Public wait/finalize requests this only
-     * for error detail after the stream observer fails. The live call retains
-     * its original result allocation independently of execution-slot reuse.
-     *
-     * One read per run. A repeat call for an epoch already read is a no-op, so
-     * every later consumer sees the same bytes and no path pays a second D2H —
-     * in particular a read must not be retried after a device recovery, which
-     * would sample a generation this run never wrote.
-     *
-     * Leaves the host copy empty when there is no region or the copy fails; a
-     * failed copy is recorded as such, so it reads as undecided rather than as
-     * an absent record, and a slot with no region records no attempt at all.
-     *
-     * Returns the status the transfer itself reported for this run: zero when
-     * the bytes landed, when there was no region, and when no read is owned
-     * here. A non-zero answer is an error this host thread has already
-     * observed from the SDK, and the same value is returned by every later
-     * call for the same run — so a caller may act on it without a
-     * deduplicated call looking like a transfer that succeeded. Pair it with
-     * `device_run_result_read_status` rather than reading zero as proof a
-     * transfer happened.
-     */
-    int read_device_run_result(uint32_t pipeline_slot, uint64_t run_epoch);
-    int release_device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, bool last_use_proved);
-
-    /**
-     * What this slot's cached region says about the run whose epoch is
-     * `run_epoch`: succeeded, failed with the runtime's own signed code, or
-     * undecided with the reason.
-     *
-     * This interprets the cached record, not the explicit stream verdict. It
-     * does not say the device is healthy or the resources are retirable — a device
-     * can publish a failure and keep tearing down. Quiescence comes from the
-     * run's completion boundaries and its outstanding wait references.
-     */
-    DeviceRunTerminal device_run_terminal(uint32_t pipeline_slot, uint64_t run_epoch) const;
-
-    /**
-     * Which of the three read states this slot holds for `run_epoch`.
-     *
-     * The three answers are distinct evidence, which is why the caller gets
-     * them rather than a bool: a read that never happened, a copy that failed,
-     * and a copy that succeeded onto a region no run published into all leave
-     * the same empty bytes behind. A slot holding no region is the first of
-     * those, not the second — nothing was copied, so nothing was lost.
-     */
-    RunRecordRead device_run_result_read_status(uint32_t pipeline_slot, uint64_t run_epoch) const;
-
-    /**
-     * The boundary completion this run's own drain or poll observed, or
-     * `Pending` when none did.
-     *
-     * Retained from the observation rather than re-derived: by the time a
-     * caller asks, the drain's cleanup has retired the fence's arming, so the
-     * fence can no longer answer for this run. Reads no device state.
-     */
-    RunCompletionFence::Completion observed_run_boundaries(const NativeRunIdentity &identity) const;
+    int read_device_run_result(const OnboardRunResultHandle &result, bool failure_only = false);
+    int release_device_run_result(const OnboardRunResultHandle &result, bool last_use_proved);
+    DeviceRunTerminal device_run_terminal(const OnboardRunResultHandle &result) const;
+    RunRecordRead device_run_result_read_status(const OnboardRunResultHandle &result) const;
+    int stream_sync_timeout_ms() const { return timeout_config_.stream_sync_timeout_ms; }
+    int peer_cancel_wait_timeout_ms() const { return stream_sync_timeout_ms(); }
 
     /**
      * Consume every notification reported since this runner last looked, and
@@ -1347,7 +1315,6 @@ public:
      * @return Device GM address of the ChipCallable header, or 0 on failure.
      */
     uint64_t upload_chip_callable_buffer(const ChipCallable *callable);
-    bool get_callable_async_capabilities(int32_t callable_id, const CoreAsyncCapability **data, uint32_t *count) const;
     int release_chip_callable_buffer(uint64_t hash);
 
     /**
@@ -1384,7 +1351,7 @@ public:
      */
     int record_host_orch_callable(
         int32_t callable_id, uint64_t chip_buffer_hash, uint64_t aicore_image_hash, void *host_dlopen_handle,
-        void *host_orch_func_ptr, std::vector<ArgDirection> signature
+        void *host_orch_func_ptr, std::vector<ArgDirection> signature, bool calendar_pgo_disabled
     );
 
     /**
@@ -1395,6 +1362,9 @@ public:
      * @return 0 on success or if the id was not registered.
      */
     int unregister_callable(int32_t callable_id);
+    std::shared_ptr<void>
+    acquire_callable_host_state(int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory);
+    void disable_calendar_pgo() { calendar_pgo_disabled_ = true; }
 
     /**
      * True iff `callable_id` has registered state staged via
@@ -1428,7 +1398,7 @@ public:
      * Publish this run's core geometry onto `Runtime` before the graph is
      * built: resolves `block_dim`, derives `num_aicore = block_dim *
      * cores_per_blockdim_`, range-checks against `RUNTIME_MAX_WORKER`,
-     * publishes the Runtime's `worker_count` / `aicpu_thread_num`,
+     * publishes the Runtime's `worker_count`,
      * and zero-initializes the handshake worker array with AIC/AIV core
      * typing (first `block_dim` cores are AIC, remaining are AIV).
      *
@@ -1437,7 +1407,7 @@ public:
      * the zeros a freshly constructed `Runtime` carries. Needs
      * `ensure_device_initialized()` to have latched `max_block_dim_`.
      *
-     * Returns 0 on success, -1 on a bad `block_dim` / `aicpu_thread_num`.
+     * Returns 0 on success, -1 on a bad `block_dim`.
      */
     int prepare_launch_shape(Runtime &runtime, const CallConfig &config);
 
@@ -1558,6 +1528,8 @@ public:
      */
     virtual bool can_accept_run() const = 0;
 
+    const std::shared_ptr<UrmaCommContext> &urma_comm_context() const { return urma_comm_; }
+
     /**
      * Whether the shared c_api may admit a new run on this runner.
      *
@@ -1623,7 +1595,6 @@ public:
             dfx(DfxRunConfig::from(config_in)),
             scope_stats_capacity(runtime_in.scope_stats_capacity()),
             pipeline_slot(pipeline_slot_in) {
-            kernel_args.set_entry_cache_epoch(identity.run_epoch);
             // Device publication and host export share one resolved selection.
             runtime_in.dev.pmu_event_type = dfx.pmu_enabled ? static_cast<uint32_t>(dfx.pmu_event_type) : 0;
         }
@@ -1639,22 +1610,38 @@ public:
             num_aicore(other.num_aicore),
             launch_aicpu_num(other.launch_aicpu_num),
             kernel_args(std::move(other.kernel_args)),
-            prepared_resources(std::move(other.prepared_resources)),
+            prepared_use(std::move(other.prepared_use)),
+            urma_report_source(std::exchange(other.urma_report_source, 0)),
+            urma_report_target(std::exchange(other.urma_report_target, nullptr)),
             streams(std::exchange(other.streams, RunStreams{})),
+            stream_owner(std::exchange(other.stream_owner, nullptr)),
             stream_lifetime(std::move(other.stream_lifetime)),
+            host_invocation(other.host_invocation),
             artifact_identity(other.artifact_identity),
             caller_stream(std::exchange(other.caller_stream, nullptr)),
             caller_owns_submission(other.caller_owns_submission),
             diagnostic_window_open(std::exchange(other.diagnostic_window_open, false)),
+            caller_dfx_open(std::exchange(other.caller_dfx_open, 0)),
+            caller_dfx_error(other.caller_dfx_error),
+            dfx_execution_sealed(other.dfx_execution_sealed),
+            dfx_execution_ends(std::move(other.dfx_execution_ends)),
             closing_backing(std::move(other.closing_backing)),
             closing_callable(std::move(other.closing_callable)),
             resources_owned(std::exchange(other.resources_owned, false)),
             aicore_retirement_attempted(std::exchange(other.aicore_retirement_attempted, false)),
             joinable_boundary(other.joinable_boundary),
             join(other.join),
-            physical_complete(other.physical_complete),
+            device_progress(std::move(other.device_progress)),
+            boundary_marks(std::exchange(other.boundary_marks, {})),
+            join_admitted_logged(other.join_admitted_logged.load(std::memory_order_relaxed)),
+            join_declined_logged(other.join_declined_logged.load(std::memory_order_relaxed)),
+            boundary_completion(std::exchange(other.boundary_completion, RunCompletionFence::Completion::Pending)),
+            physical_complete(std::exchange(other.physical_complete, false)),
             retirement_diagnostics_rc(other.retirement_diagnostics_rc),
-            scheduler_runtime_mode(other.scheduler_runtime_mode) {}
+            retirement_device_rc(other.retirement_device_rc),
+            scheduler_runtime_mode(other.scheduler_runtime_mode),
+            aicpu_fault_watch(std::move(other.aicpu_fault_watch)),
+            aicpu_fault_sdk_rc(other.aicpu_fault_sdk_rc) {}
         PreparedExecution &operator=(PreparedExecution &&) = delete;
 
         NativeRunIdentity identity{};
@@ -1677,13 +1664,20 @@ public:
         int num_aicore{0};
         int launch_aicpu_num{0};
         KernelArgsHelper kernel_args{};
-        std::shared_ptr<const PreparedRunResources> prepared_resources;
+        std::shared_ptr<PreparedRunUse> prepared_use;
+        uint64_t urma_report_source{0};
+        void *urma_report_target{nullptr};
         // Bound before publication under the execution claim, unchanged through
         // retirement. The runner retains its Core stream and the caller owns
         // an aliased CPU stream. Neither preparation nor moving this state
         // transfers ownership of the streams themselves.
         RunStreams streams{};
+        // The runner owns this pair until teardown; the call's lifetime lease
+        // retains its actual handles. An exclusive pool also excludes reuse
+        // while the call still holds that lease.
+        RunStreamPair *stream_owner{nullptr};
         std::shared_ptr<void> stream_lifetime;
+        simpler::dfx::HostInvocation host_invocation{};
         /**
          * This run's whole published identity, copied from its descriptor.
          *
@@ -1696,6 +1690,10 @@ public:
         rtStream_t caller_stream{nullptr};
         bool caller_owns_submission{false};
         bool diagnostic_window_open{false};
+        uint32_t caller_dfx_open{0};
+        int caller_dfx_error{0};
+        bool dfx_execution_sealed{false};
+        std::vector<DfxExecutionEndRecord> dfx_execution_ends;
         std::vector<WorkspaceManager::BackingIdentity> closing_backing;
         std::shared_ptr<const PreparedRunResources::CallableUse> closing_callable;
         bool resources_owned{false};
@@ -1705,11 +1703,8 @@ public:
          * intra-run wait for its own AICore boundary queued ahead of its AICPU
          * boundary record, so that the AICPU boundary covers both kernels.
          *
-         * A property of the launching Worker's configured depth rather than of
-         * this run, because a predecessor is launched before any successor can
-         * be authorized to join it — a boundary constructed only once a join is
-         * known would never exist when it is needed. At depth one it stays
-         * false and the launch path is the one that shipped without it.
+         * Multi-slot workers request it for every run because a successor
+         * may become admissible after the predecessor has launched.
          */
         bool joinable_boundary{false};
         /**
@@ -1719,10 +1714,25 @@ public:
          * decided at prepare would by then name a run that is gone.
          */
         NativeRunJoin join{};
+        RunProgress device_progress{};
+        RunBoundaryMarks::Recording boundary_marks{};
+        mutable std::atomic<bool> join_admitted_logged{false};
+        mutable std::atomic<bool> join_declined_logged{false};
+        // The last event observation survives fence retirement. Stream sync can prove last use independently.
+        RunCompletionFence::Completion boundary_completion{RunCompletionFence::Completion::Pending};
         bool physical_complete{false};
         int retirement_diagnostics_rc{0};
+        // Sticky device failure discovered during retirement, after the run
+        // boundary completed. Later poll/wait calls must preserve this result.
+        int retirement_device_rc{0};
         uint32_t scheduler_runtime_mode{0};
+        std::shared_ptr<CalendarFaultWatch> aicpu_fault_watch;
+        int aicpu_fault_sdk_rc{0};
     };
+
+    // Passive timestamps are recorded and read while this execution still holds its slot.
+    int mark_run_boundary(RunBoundaryMarks::Position position, PreparedExecution &prepared, void *stream);
+    RunBoundaryMarks::Mark run_boundary_mark(RunBoundaryMarks::Position position, PreparedExecution &prepared);
 
     virtual int prepare_collector_storage(const Runtime &, PreparedExecution &) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
 
@@ -1740,7 +1750,13 @@ public:
 
         std::unique_ptr<PreparedExecution> prepared;
         LaunchProgress progress{LaunchProgress::NotStarted};
+        RunStreamPair::RetirementReceipt stream_retirement;
     };
+
+    bool observes_shared_program_streams(const PreparedExecution &run) const {
+        return !execution_mode_latch().is_kernel() && !run.caller_owns_submission && run.caller_stream == nullptr &&
+               run.streams.ready() && run.streams.aicpu == stream_aicpu_ && run.streams.aicore == stream_aicore_;
+    }
 
     /**
      * Whether `succ` may be ordered behind `pred` while both collect swimlane
@@ -1796,7 +1812,7 @@ public:
      * pair, because a run admitted to some owners and not others would publish
      * a partial diagnostic nothing names as partial.
      */
-    bool every_enabled_owner_can_admit(const DfxRunConfig &dfx, uint64_t run_epoch, const char **declined_by) const;
+    bool every_enabled_owner_can_admit(const DfxRunConfig &dfx, uint64_t recording_key, const char **declined_by) const;
 
     /**
      * The pair decision, with the term that declined.
@@ -1808,12 +1824,6 @@ public:
     bool classify_joined_diagnostic_run(
         const PreparedExecution &succ, const PreparedExecution &pred, const char **declined_by
     ) const;
-
-    // The successor a decline was last reported for, so the reason is logged
-    // once per run rather than once per scheduling round it waits through.
-    mutable std::atomic<uint64_t> joined_decline_logged_epoch_{0};
-    // The same, for the successor this layer last agreed to join.
-    mutable std::atomic<uint64_t> joined_agreed_logged_epoch_{0};
 
     /**
      * Fill this run's four queue-pair terminal bank addresses into its kernel
@@ -1829,7 +1839,8 @@ public:
      * off, or it holds no bank — and the device publishes no accounting for it
      * rather than deriving an address.
      */
-    void resolve_run_terminal_banks(const DfxRunConfig &dfx, uint64_t run_epoch, KernelArgsHelper &kernel_args) const;
+    void
+    resolve_run_terminal_banks(const DfxRunConfig &dfx, uint64_t recording_key, KernelArgsHelper &kernel_args) const;
 
     /**
      * Initialize each enabled retained owner's terminal array, once per collector.
@@ -1881,17 +1892,18 @@ public:
         return prepared.streams.ready() ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
     }
     virtual int reclaim_execution_streams() { return 0; }
-    int prepare_run_storage(uint32_t pipeline_slot);
+    int prepare_run_storage(uint32_t pipeline_slot, bool caller_owned);
     int retain_prepared_run_resources(PreparedExecution &prepared, RegionBanks banks, int32_t callable_id = -1);
     int retain_prepared_run_resources(PreparedExecution &prepared, uint32_t arena_bank, int32_t callable_id = -1) {
         return retain_prepared_run_resources(prepared, RegionBanks{arena_bank, arena_bank, arena_bank}, callable_id);
     }
-    int prepare_caller_diagnostics(PreparedExecution &prepared);
+    int prepare_caller_resources(PreparedExecution &prepared);
     int reclaim_caller_backing(PreparedExecution &prepared);
-    int close_caller_diagnostics(PreparedExecution &prepared);
+    int close_caller_diagnostics(const void *owner, PreparedExecution &prepared);
     int prepare_caller_submission(void *owner, PreparedExecution &prepared);
     void yield_caller_submission(void *owner, const NativeRunIdentity &identity);
     int finish_caller_submission(ActiveExecution &active);
+    int request_peer_cancel(const ActiveExecution &active);
     void release_caller_submission(void *owner) { caller_device_buffers_.release_reference(owner, false); }
     bool caller_diagnostics_supported(const PreparedExecution &prepared) const;
     virtual bool supports_caller_scope_stats() const { return false; }
@@ -1903,7 +1915,8 @@ public:
 
     /**
      * Prepare host-owned execution state without crossing the device launch
-     * boundary. The returned object owns everything needed by launch.
+     * boundary. On failure the caller can still own a partial preparation
+     * and must release its result through the checked rollback path.
      */
     virtual int prepare_execution(
         Runtime &runtime, const CallConfig &config, uint32_t pipeline_slot, const NativeRunIdentity &identity,
@@ -1925,7 +1938,12 @@ public:
     // Releases execution resources only after a nonblocking last-use proof.
     // The live call retains its original streams and result storage for wait.
     virtual int retire_completed_execution(ActiveExecution &active) { return poll_execution(active); }
-    int wait_execution_completion(ActiveExecution &active);
+    // Called only after wait_execution_proofs succeeds.
+    virtual int retire_execution_after_wait(ActiveExecution &active) { return retire_completed_execution(active); }
+    // Prove the own boundaries and named waits. The native run context owns
+    // the subsequent execution and workspace retirement as one sequence.
+    virtual int wait_execution_proofs(ActiveExecution &active);
+    virtual std::optional<int> progress_execution_proofs(ActiveExecution &active);
 
     /**
      * Observe the actual streams, publish any remaining DFX, and retire proved
@@ -1954,6 +1972,12 @@ public:
      */
     virtual void fill_init_arch_fields(InitArgs & /*init_args*/) {}
 
+    // L0 has a device-wide sampler and per-run GM backing on A5 TMR.
+    virtual int validate_l0_ring_size(uint32_t /*requested_mib*/) const { return 0; }
+    virtual bool l0_can_admit_joined_run() const { return false; }
+    virtual bool withdraw_l0_run(uint64_t /*recording_key*/) noexcept { return true; }
+    virtual bool flush_l0_runs(int /*timeout_ms*/, std::string * /*error*/) { return true; }
+
     /**
      * Cross-run retention for the DepGen collector, which lives on the arch
      * `DeviceRunner` rather than on this base.
@@ -1973,7 +1997,8 @@ public:
      * reaches a boundary.
      */
     virtual int admit_dep_gen_run(
-        const DfxRunConfig & /*dfx*/, uint64_t /*run_epoch*/, simpler::dfx::runs::AdmissionRefusal * /*why*/ = nullptr
+        const DfxRunConfig & /*dfx*/, uint64_t /*recording_key*/,
+        simpler::dfx::runs::AdmissionRefusal * /*why*/ = nullptr
     ) {
         return 0;
     }
@@ -1985,11 +2010,11 @@ public:
      * has no device producer at all, which is also the default for a runner
      * that owns no dep_gen collector.
      */
-    virtual bool dep_gen_can_admit_joined_run(uint64_t /*run_epoch*/) const { return false; }
+    virtual bool dep_gen_can_admit_joined_run(uint64_t /*recording_key*/) const { return false; }
     /** Resolve this run's dep_gen terminal bank, 0 when it holds none. */
-    virtual uint64_t dep_gen_run_terminal_bank(uint64_t /*run_epoch*/) const { return 0; }
+    virtual uint64_t dep_gen_run_terminal_bank(uint64_t /*recording_key*/) const { return 0; }
     /** Release an admitted run whose launch submitted nothing. */
-    virtual void withdraw_dep_gen_run(uint64_t /*run_epoch*/) noexcept {}
+    virtual void withdraw_dep_gen_run(uint64_t /*recording_key*/) noexcept {}
     virtual bool dep_gen_flush_retained(int /*timeout_ms*/, std::string * /*error*/) { return true; }
     virtual void dep_gen_finish_retained() {}
 
@@ -2004,7 +2029,7 @@ public:
      * Reports whether a graph that should have been published was. A failure is
      * sticky until a flush reports it and never changes the run's result.
      */
-    bool seal_host_dep_gen_graph(const DfxRunConfig &dfx, uint64_t run_epoch) noexcept;
+    bool seal_host_dep_gen_graph(const DfxRunConfig &dfx) noexcept;
     bool host_graph_retains_runs() const { return host_graph_exporter_.retains_runs(); }
 
     /**
@@ -2094,20 +2119,14 @@ public:
      * while the runner can still hold the active predecessor's selection.
      */
     bool pmu_enabled() const { return pmu_enabled_; }
-    /**
-     * One run's host-side JSON section, addressed by that run's epoch.
-     *
-     * The epoch is the caller's, not this runner's: a runner serves every run
-     * it is given, and a retained predecessor publishes after its successor has
-     * been admitted, so nothing here knows whose section this is.
-     */
+    /** Publish to the caller's recording even if a successor has been admitted. */
     bool publish_chip_swimlane_extension(
-        uint64_t run_epoch, ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
+        uint64_t recording_key, ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
     ) {
         // Handed on as the caller's bytes: the collector copies them once,
         // inside the charge its per-run budget admitted, so no payload-sized
         // temporary is materialized on a path that may refuse it.
-        return chip_swimlane_collector_.set_json_extension(run_epoch, section, json_value, json_size);
+        return chip_swimlane_collector_.set_json_extension(recording_key, section, json_value, json_size);
     }
     /**
      * Hand one pipeline slot's host-phase state to the run about to bind into
@@ -2124,7 +2143,7 @@ public:
     bool host_clock_alignment_log_required(uint32_t pipeline_slot) const {
         return pipeline_slot < host_phase_runs_.size() && host_phase_runs_[pipeline_slot].needs_clock_alignment();
     }
-    void publish_host_phase_records_to_swimlane(uint32_t pipeline_slot);
+    void publish_host_phase_records_to_swimlane(uint32_t pipeline_slot, uint64_t recording_key);
     /**
      * Hand this run's host-phase state to the resident collector, under the
      * execution claim — the first point at which writing the collector cannot
@@ -2170,6 +2189,51 @@ public:
     const std::string &output_prefix() const { return output_prefix_; }
 
 protected:
+    // No value means one physical synchronization still needs progress.
+    std::optional<int> advance_execution_proofs(ActiveExecution &active, bool cooperative);
+
+    int poll_stream_pair_execution(const ActiveExecution &active);
+
+    template <typename Diagnose, typename Cleanup>
+    int retire_stream_pair_execution(ActiveExecution &active, bool after_wait, Diagnose diagnose, Cleanup cleanup) {
+        if (!active.prepared || (after_wait && !active.prepared->physical_complete))
+            return after_wait ? static_cast<int>(PTO_RUNTIME_ERR_INVALID_STATE) : SIMPLER_NATIVE_RUN_POLL_ERROR;
+        auto &prepared = *active.prepared;
+        if (!prepared.resources_owned)
+            return prepared.physical_complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_ERROR;
+        if (!prepared.stream_owner)
+            return after_wait ? static_cast<int>(PTO_RUNTIME_ERR_INVALID_STATE) : SIMPLER_NATIVE_RUN_POLL_ERROR;
+        if (after_wait) {
+            if (!prepared.aicore_retirement_attempted) {
+                const int rc = prepared.stream_owner->retire_proven(
+                    &prepared, std::chrono::milliseconds(timeout_config_.stream_sync_timeout_ms),
+                    active.stream_retirement
+                );
+                if (rc != 0) {
+                    LOG_ERROR("Could not retire proven stream owner for slot %u: %d", prepared.pipeline_slot, rc);
+                    return rc;
+                }
+                prepared.aicore_retirement_attempted = true;
+            }
+            note_prepared_waits_consumed(prepared.prepared_use);
+        } else {
+            const int poll_rc = poll_stream_pair_execution(active);
+            if (poll_rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return poll_rc;
+            prepared.physical_complete = true;
+            const int wait_rc = poll_boundary_waits(prepared);
+            if (wait_rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return wait_rc;
+        }
+        // The execution holds its slot and original lease while diagnostics can throw.
+        diagnose(prepared);
+        if (!prepared.aicore_retirement_attempted) {
+            const int rc = prepared.stream_owner->retire(RunStreamPair::CompletionStatus::Complete, &prepared);
+            if (rc != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+            prepared.aicore_retirement_attempted = true;
+        }
+        cleanup(prepared);
+        return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+    }
+
     // Architecture-specific bind used by attach_current_thread and teardown.
     virtual int bind_current_thread(int device_id);
 
@@ -2287,15 +2351,14 @@ protected:
     /** Whether a waiting plan may not yet try again. */
     bool growth_still_blocked(uint32_t pipeline_slot, AutoAdmissionState::Phase phase);
     /** Take the context's growth permission, or report that a plan must wait. */
-    int claim_growth_permission(uint32_t pipeline_slot, std::uint64_t run_epoch, AutoAdmissionState::Phase phase);
+    int claim_growth_permission(uint32_t pipeline_slot, AutoAdmissionState::Phase phase);
     /** Turn a refused growth into a bounded wait on named consumers, or a failure. */
     int report_growth_refusal(
         uint32_t pipeline_slot, AutoAdmissionState::Phase phase, std::size_t shortfall, GrowthAttempt outcome
     );
-    /** Whether any run holding the native execution claim is this epoch. */
-    bool native_run_is_live(std::uint64_t run_epoch) const;
+    ScratchPool::Lease take_heap_lease(uint32_t pipeline_slot);
     /** Withdraw a slot's saved graph plan without freeing its storage. */
-    void invalidate_graph_definition_staging(uint32_t pipeline_slot);
+    void invalidate_graph_staging(uint32_t pipeline_slot);
 
     /**
      * Configure STARS op execution timeout (once per DeviceRunner lifetime).
@@ -2376,23 +2439,6 @@ protected:
     // cover the byte-identical sub-sequences at the head and tail.
 
     /**
-     * Validate the caller's `launch_aicpu_num` against
-     * `PLATFORM_MAX_AICPU_THREADS`. Returns 0 on success, -1 on
-     * out-of-range with a logged error.
-     */
-    int validate_launch_aicpu_num(int launch_aicpu_num);
-
-    /**
-     * Resolve the active AICPU thread count for partial-good tolerance.
-     * requested == 0 means auto (use arch_default = 1 orch + N sched); the
-     * result is clamped to `usable` (the probed AICPU count — PG/OS cores are
-     * absent from OCCUPY) so a degraded die runs with fewer schedulers, and
-     * returns <0 if usable < 2 (need >=1 orch + >=1 sched). Returns the active
-     * total otherwise.
-     */
-    int resolve_aicpu_thread_num(int requested, int usable, int arch_default);
-
-    /**
      * Prepare the device-phase/task-timing buffer for one run, in that run's
      * pipeline slot. Capture-disabled runs publish a null device base.
      * Enabled runs allocate lazily and snapshot a full reset into pending
@@ -2426,7 +2472,11 @@ protected:
      * reports no retained snapshot, and the existing reconcile remains the
      * authoritative accounting either way.
      */
-    uint64_t arm_chip_swimlane_run_terminal_bank(uint64_t run_epoch);
+    int bind_dfx_execution(KernelArgs &args, uint32_t features);
+    int open_dfx_execution(const KernelArgs &args);
+    int settle_dfx_execution(PreparedExecution &prepared, bool device_execution_complete);
+    const DfxExecutionEndRecord *program_dfx_end(const PreparedExecution &prepared) const;
+    uint64_t arm_chip_swimlane_run_terminal_bank(uint64_t recording_key);
 
     /**
      * Resolve this run's block_dim: every cluster the device has, i.e.
@@ -2476,7 +2526,7 @@ protected:
      * still submitted nothing and can roll back.
      */
     int arm_run_fence(const PreparedExecution &prepared);
-    int queue_run_entry(PreparedExecution &prepared, LaunchProgressSink &sink);
+    int queue_run_entry(PreparedExecution &prepared, LaunchProgressSink &sink, std::function<int()> after_publish = {});
     int queue_caller_exit(const PreparedExecution &prepared);
     RunStreams borrowed_run_streams() const;
 
@@ -2485,7 +2535,10 @@ protected:
      * kernel submission was accepted. Notes the submission first, so a record
      * failure cannot be mistaken for a kernel that never launched.
      */
-    int record_run_boundary(const PreparedExecution &prepared, RunCompletionFence::StreamRole role);
+    int record_run_boundary(
+        const PreparedExecution &prepared, RunCompletionFence::StreamRole role, int32_t known_stream_id = -1,
+        bool whole_operator = false
+    );
 
     /**
      * Query this run's boundaries without waiting, as one of the
@@ -2499,7 +2552,7 @@ protected:
      * Event completion is only a physical fact. It never caches a semantic
      * result or reads a private terminal record.
      */
-    int poll_run_fence(const PreparedExecution &prepared);
+    int poll_run_fence(PreparedExecution &prepared);
 
     /**
      * Observe this call's original stream pair under the resolved timeout.
@@ -2543,17 +2596,6 @@ protected:
      */
     int open_cross_run_wait(const PreparedExecution &prepared, void **predecessor_boundary_out);
 
-    /**
-     * Publish that this run's AICPU boundary covers its whole operator, which is
-     * what makes the run joinable. Called once the intra-run wait is committed
-     * and the boundary behind it recorded — never on a launch that skipped or
-     * failed either step, so a run whose construction degraded is simply not
-     * joined rather than joined unsafely.
-     */
-    void note_whole_operator_boundary(const PreparedExecution &prepared);
-    /** Withdraw that publication as the run ends. */
-    void clear_whole_operator_boundary(const PreparedExecution &prepared) noexcept;
-
     /** Promote a queued wait, or drop one that was never queued. */
     int commit_boundary_wait(QueuedStreamWaits::Shape shape, const PreparedExecution &prepared);
     int revoke_boundary_wait(QueuedStreamWaits::Shape shape, const PreparedExecution &prepared);
@@ -2589,6 +2631,9 @@ protected:
      * its device bring-up runs.
      */
     int acquire_device_fault_monitor();
+
+    /** Return this process's monitor, dropping any inherited reference after a fork. */
+    DeviceFaultMonitor *fault_monitor_if_held() noexcept;
 
     /** Drop it. A no-op for a runner that never took one. */
     void release_device_fault_monitor() noexcept;
@@ -2677,8 +2722,7 @@ protected:
     };
 
     int start_shared_collectors_for_run(
-        const DfxRunConfig &dfx, uint64_t run_epoch, const RunLocalDfxMetadata &run_metadata,
-        DiagnosticAdmission *admission = nullptr
+        const DfxRunConfig &dfx, const RunLocalDfxMetadata &run_metadata, DiagnosticAdmission *admission = nullptr
     );
 
     /**
@@ -2692,7 +2736,7 @@ protected:
      * does not, because that run held its admission while others observed it
      * taken.
      */
-    void undo_admission_attempt(const DfxRunConfig &dfx, uint64_t run_epoch) noexcept;
+    void undo_admission_attempt(const DfxRunConfig &dfx, uint64_t recording_key) noexcept;
 
     /**
      * Give back what `start_shared_collectors_for_run` admitted for a run that
@@ -2709,11 +2753,11 @@ protected:
      * restoration — the state every waiter already saw — from a quarantine,
      * where the capacity they saw is gone for good and they must be told.
      */
-    bool withdraw_unlaunched_collectors_for_run(const DfxRunConfig &dfx, uint64_t run_epoch) noexcept;
+    bool withdraw_unlaunched_collectors_for_run(const DfxRunConfig &dfx, uint64_t recording_key) noexcept;
 
     /**
      * Close one run's PMU window: either today's drain and reconcile, or, when
-     * PMU retains runs, the claim-time snapshot that hands the epoch to its
+     * PMU retains runs, the claim-time snapshot that hands the recording to its
      * background writer.
      *
      * `device_producers_stopped` settles this run's terminal bank on the
@@ -2723,10 +2767,10 @@ protected:
      * teardown, which is the same reason its swimlane close states `false`.
      */
     void close_pmu_run_boundary(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+        const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
     );
     void close_scope_stats_run_boundary(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+        const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
     );
 
     /**
@@ -2742,7 +2786,7 @@ protected:
      * publishes an incomplete file.
      */
     int close_args_dump_run_boundary(
-        const DfxRunConfig &dfx, uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+        const DfxRunConfig &dfx, uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
     );
 
     /**
@@ -2756,7 +2800,7 @@ protected:
      * `dep_gen_replay_emit_deps_json` export) inline their own teardown after
      * calling this helper. The sim base carries the same split.
      *
-     * `run_epoch` identifies the run whose retained terminal snapshot is read
+     * `recording_key` identifies the run whose retained terminal snapshot is read
      * back, which happens only when `device_execution_complete` says the caller
      * observed this run's completion fence.
      */
@@ -2767,7 +2811,7 @@ protected:
      * diagnosis.
      */
     int teardown_shared_collectors_after_run(
-        const DfxRunConfig &dfx, uint32_t pipeline_slot, uint64_t run_epoch, bool device_execution_complete
+        const DfxRunConfig &dfx, uint32_t pipeline_slot, uint64_t recording_key, bool device_execution_complete
     );
 
     /**
@@ -2840,7 +2884,7 @@ protected:
     int finalize_common();
     int recover_failed_close(int rc);
 
-    void release_graph_definition_staging();
+    void release_graph_staging();
 
     // After retired generations have drained, release the current shared block.
     int release_scheduler_state_storage();
@@ -2884,8 +2928,9 @@ protected:
     // bytes share one entry across cids; refcount drops on unregister and
     // finalize bulk-frees any leftovers.
     struct ChipCallableBuffer {
-        uint64_t chip_dev{0};  // device GM address of the ChipCallable header
-        size_t total_size{0};  // byte size of the device allocation, tables included
+        uint64_t chip_dev{0};       // aligned device GM address of the ChipCallable header
+        void *alloc_base{nullptr};  // raw device allocation returned by mem_alloc_.alloc()
+        size_t total_size{0};       // byte size of the device allocation, alignment headroom and tables included
         int refcount{0};
         // The entry exists only so a release whose free failed still has an
         // owner to retry through, and names no callable a caller may use: its
@@ -2898,13 +2943,16 @@ protected:
         // never CHIP_MAX_FUNC_ID: the content hash covers the child func_ids
         // and offsets, so every cid sharing this entry has exactly this table.
         std::vector<uint64_t> object_table;
-        std::vector<CoreAsyncCapability> async_capabilities;
         std::vector<CoreInputCacheProof> input_cache_proofs;
         uint64_t object_table_dev{0};
         // The same domain resolved to kernel-entry addresses, present only on a
         // runtime whose device scheduler dispatches from them.
         uint64_t entry_table_dev{0};
         uint32_t table_len{0};
+
+        void *allocation_ptr() const noexcept {
+            return alloc_base != nullptr ? alloc_base : reinterpret_cast<void *>(chip_dev);
+        }
     };
     std::unordered_map<uint64_t, ChipCallableBuffer> chip_callable_buffers_;
 
@@ -2933,6 +2981,9 @@ protected:
         // hbg path (host already dlopen'd the orch SO)
         void *host_dlopen_handle{nullptr};
         void *host_orch_func_ptr{nullptr};
+        bool calendar_pgo_disabled{false};
+        std::shared_ptr<void> calendar_cache;
+        std::shared_ptr<void> graph_config_structures;
     };
     std::unordered_map<int32_t, CallableState> callables_;
     // Held by every registration/unregistration entry point and by
@@ -2940,6 +2991,7 @@ protected:
     // an explicit-ID claim of the same slot; runs, initialization and destroy
     // are serialized by their callers instead.
     std::mutex callable_registration_mu_;
+    bool calendar_pgo_disabled_{false};
     uint64_t next_callable_generation_{1};
     // Opaque provider handle from dma_workspace_provision(), owned for the
     // Worker's life and released by finalize_common(). Null unless the Worker
@@ -2981,8 +3033,10 @@ protected:
         bool permits_prepared_successor{false};
         bool independent_preparation{false};
         NativeRunPreparationState preparation_state{NativeRunPreparationState::Preparing};
+        const void *prepared_heap_base{nullptr};
         NativeRunIdentity identity{};
     };
+    const std::shared_ptr<UrmaCommContext> urma_comm_ = std::make_shared<UrmaCommContext>();
     mutable std::mutex native_run_mu_;
     RunResourceSlots<NativeRunReservation> native_run_reservations_;
     struct NativeRunObservation {
@@ -3109,8 +3163,7 @@ protected:
     host::LoadAicpuOp load_aicpu_op_;
 
     MemoryAllocator mem_alloc_;
-    // Run-result regions keyed by run epoch, so a successor reusing the slot
-    // cannot inherit or overwrite an unobserved predecessor result.
+    // Only idle storage and deferred frees are shared between calls.
     ReportedPool reported_pool_{mem_alloc_};
 
     // The device allocations a caller minted through this context, and which
@@ -3140,24 +3193,42 @@ protected:
     RunResourceSlots<std::shared_ptr<PreparedRunResources::TemporaryStorage>> temporary_storage_;
     std::vector<std::shared_ptr<PreparedRunResources::TemporaryStorage>> retired_temporary_storage_;
     int detach_retained_temporary(uint32_t slot);
-    // One pipeline slot's Graph Definition staging: host bytes the recorders
+    struct StagingRequest {
+        WorkspaceManager::RegionKey region;
+        size_t bytes;
+        void **address;
+    };
+    int
+    acquire_managed_staging(uint32_t slot, StagingRequest request, void *exclude = nullptr, void **deferred = nullptr);
+    void *
+    reuse_staging(uint32_t slot, WorkspaceManager::RegionKey target, size_t &capacity, void *exclude, void **deferred);
+    int grow_staging(uint32_t slot, WorkspaceManager::RegionKey region, size_t bytes, void **address);
+    // One pipeline slot's recorded Graph staging: host bytes the recorders
     // build their objects into and the bind packs into the run's AICPU launch
     // package. Grow-only and content-preserving, because a bind knows the run's
     // total only after every recording has already written its own object into
     // the prefix. No device member: the packed bytes reach the device inside the
-    // launch arguments RTS copies, so this slot owns no device Definition block
+    // launch arguments RTS copies, so this slot owns no device Graph block
     // to grow, publish or release.
     struct RetainedGraphStaging {
         std::vector<std::byte> bytes;
     };
-    RunResourceSlots<RetainedGraphStaging> graph_definition_staging_;
-    struct SchedulerBindStorage {
+    RunResourceSlots<RetainedGraphStaging> graph_staging_;
+    struct SchedulerBindRegion {
         AlignedImageStorage host;
         // Holds the chosen generation across bind until the prepared run takes it.
         std::shared_ptr<RetainedSchedulerStorage> device;
     };
+    struct SchedulerBindStorage {
+        SchedulerBindRegion execution;
+        SchedulerBindRegion profiling;
+    };
     RunResourceSlots<SchedulerBindStorage> scheduler_state_storage_;
     std::shared_ptr<RetainedSchedulerStorage> shared_scheduler_state_;
+    std::mutex calendar_feedback_mutex_;
+    std::future<void> calendar_feedback_;
+    bool can_start_calendar_feedback_locked() const;
+    void drain_calendar_feedback();
     // Host mirror of the runtime shared memory, one retained buffer per pipeline
     // slot — see HostApi acquire_sm_mirror. A host-side orchestrator writes its
     // whole shared-memory image here and the bind ships the live prefix, so the
@@ -3212,15 +3283,13 @@ protected:
     mutable std::mutex prepared_storage_mutex_;
     std::vector<PreparedRunResources::RetiredRegion> retired_prepared_regions_;
     std::vector<std::shared_ptr<RetainedSchedulerStorage>> retired_prepared_schedulers_;
-    struct PreparedUseRecord {
-        NativeRunIdentity identity;
-        PreparedRunUse use;
-    };
-    std::vector<PreparedUseRecord> prepared_uses_;
-    // Registered published owners; internal use records never own this lifetime.
+    // Unsettled uses retain their backing even if the execution owner disappears.
+    std::vector<std::shared_ptr<PreparedRunUse>> prepared_uses_;
+    // External owners can still hold the backing after the last proof arrives.
     std::vector<std::weak_ptr<const PreparedRunResources>> prepared_resource_owners_;
     bool has_live_prepared_owners_locked() const;
-    void note_prepared_waits_consumed(const NativeRunIdentity &identity);
+    void note_prepared_waits_consumed(const std::shared_ptr<PreparedRunUse> &use);
+    void release_settled_use_locked(const std::shared_ptr<PreparedRunUse> &use);
     int reclaim_prepared_storage();
     ArenaBank &arena_bank(uint32_t bank_id) { return *arena_banks_[bank_id]; }
 
@@ -3242,7 +3311,6 @@ protected:
      * commit phase. A runner with no per-set storage of its own leaves it empty.
      */
     struct ArchRunResourceStaging {
-        RunProgressSlots::Storage run_progress;
         RunStreamPair::Storage run_streams;
     };
 
@@ -3251,7 +3319,7 @@ protected:
         RunResourceSlots<NativeRunReservation>::Storage native_run_reservations;
         RunResourceSlots<NativeRunClaim>::Storage active_native_runs;
         RunResourceSlots<std::shared_ptr<PreparedRunResources::TemporaryStorage>>::Storage temporary_storage;
-        RunResourceSlots<RetainedGraphStaging>::Storage graph_definition_staging;
+        RunResourceSlots<RetainedGraphStaging>::Storage graph_staging;
         RunResourceSlots<SchedulerBindStorage>::Storage scheduler_state_storage;
         RunResourceSlots<std::shared_ptr<void>>::Storage orchestration_scratch;
         RunResourceSlots<std::shared_ptr<void>>::Storage prepare_plans;
@@ -3259,15 +3327,12 @@ protected:
         RunResourceSlots<std::shared_ptr<PreparedRunResources::ImageStorage>>::Storage run_image_stagings;
         RunResourceSlots<std::shared_ptr<ArenaBank>>::Storage arena_banks;
         RunResourceSlots<std::shared_ptr<PreparedSubmissionStorage>>::Storage submission_storage;
-        RunResourceSlots<NativeRunIdentity>::Storage whole_operator_boundaries;
         RunResourceSlots<DeviceRunTiming>::Storage device_run_timing;
         RunResourceSlots<bool>::Storage device_timing_armed;
         RunResourceSlots<HostPhaseRunState>::Storage host_phase_runs;
         RunResourceSlots<RunResourceCost>::Storage run_resource_costs;
-        RunBoundaryLedger::Storage run_boundaries_observed;
         QueuedStreamWaits::Storage queued_waits;
         RunBoundaryMarks::Storage boundary_marks;
-        WorkspaceManager::Storage workspace_runs;
         ArchRunResourceStaging arch;
     };
 
@@ -3304,13 +3369,6 @@ protected:
     // completion flag does not promise and the fence contract must not change to borrow it.
     std::unique_ptr<RunBoundaryMarks> boundary_marks_;
 
-    // Which run of each slot has published a whole-operator AICPU boundary, or
-    // an empty identity while that slot's run has not. Held beside the claim
-    // because it is read by a *successor's* launch to decide whether the run it
-    // was ordered behind can be joined at all.
-    mutable std::mutex whole_operator_mu_;
-    RunResourceSlots<NativeRunIdentity> whole_operator_boundaries_;
-
     // What this runner's finalize() observed about its own device teardown.
     // Outlives nothing: `copy_teardown_report` must be called while the runner
     // is alive, which is why the C entry sits before context destruction.
@@ -3343,15 +3401,6 @@ protected:
     // replaced. Retired with the generation.
     RunStreamIdentities run_stream_ids_;
 
-    /**
-     * The process monitor this runner holds a reference on, or `nullptr`.
-     *
-     * Answers `nullptr` for a reference inherited across a fork, and drops the
-     * inherited bookkeeping on the way out so the next `acquire` takes a real
-     * reference for this process.
-     */
-    DeviceFaultMonitor *fault_monitor_if_held() noexcept;
-
 public:
     /** The persistent device blocks belonging to one pipeline slot. */
     SlotPersistentArgs &slot_persistent_args(uint32_t pipeline_slot) {
@@ -3364,6 +3413,7 @@ protected:
     // publication that moved a base leaves it invalid and a transaction that
     // changed nothing leaves it answerable.
     PrebuiltRuntimeArenaCache prebuilt_runtime_arena_cache_;
+    HostMetadataRegion initialized_arena_image_{};
 
     // Persistent AICPU / AICore streams created in
     // `initialize_program_device()` and torn down in the subclass's
@@ -3414,28 +3464,10 @@ protected:
     // Preparation cannot overwrite an armed slot. Failed publication leaves it
     // unarmed, so readback cannot misattribute a predecessor's timing.
     RunResourceSlots<bool> device_timing_armed_;
-    // Each live call owns its epoch's result lease and optional host read. The
-    // pool keeps one idle region for a sequential successor.
-    struct RunResultStorage {
-        uint32_t pipeline_slot{UINT32_MAX};
-        ReportedPool::Lease lease;
-        DeviceRunResultRegion region{};
-        RunRecordRead read{RunRecordRead::NotAttempted};
-        int transfer_rc{0};
-        bool initialized{false};
-        bool retain_evidence{false};
-        bool evidence_observed{false};
-        // The run's own lease ends at finalize; each external retain adds one.
-        // The pool region stays owned until both are gone.
-        NativeInvocationEvidence::Snapshot observed_evidence{};
-    };
-    // Owned by the live call, independently of its reusable execution slot.
-    std::unordered_map<uint64_t, RunResultStorage> run_result_storage_;
+    // Keep every unreturned lease available for checked context close, including
+    // failed preparations whose native carrier has already been destroyed.
+    std::unordered_set<OnboardRunResultHandle> outstanding_results_;
     mutable std::mutex run_result_mu_;
-    // The boundary completion each run's own drain or poll observed, retained
-    // because the drain's cleanup retires the fence that could otherwise be
-    // asked. See host/run_evidence_retention.h.
-    RunBoundaryLedger run_boundaries_observed_;
     // AICPU runtime registration and entry handles are ready.
     bool aicpu_runtime_registered_{false};
     // The control stream has completed simpler_aicpu_init.
@@ -3466,6 +3498,8 @@ protected:
     bool credit_notifiers_installed_{false};
 
     ChipSwimlaneCollector chip_swimlane_collector_;
+    std::mutex dfx_execution_setup_mu_;
+    void *dfx_execution_gm_{nullptr};
     // Not a collector: the state the runtime's bind writes into, read by
     // whichever per-event views the run enabled. Its two readers are gated
     // independently, so it belongs to neither. One per pipeline slot, because a
@@ -3483,6 +3517,8 @@ protected:
     // successor is still counting under.
     AicorePmuLease pmu_lease_;
     ScopeStatsCollector scope_stats_collector_;
+    // Stop publication before any collector captured by its callbacks is destroyed.
+    simpler::dfx::ExecutionCoordinator dfx_execution_;
     // The host-built graph's owner. Not a device collector: nothing it holds
     // is written by the device, and no run boundary reads it.
     simpler::dfx::host_graph::HostGraphExporter host_graph_exporter_;
@@ -3492,7 +3528,7 @@ protected:
     bool pmu_enabled_{false};                                             // resolved from set_pmu_enabled()
     std::string output_prefix_{};                                         // diagnostic artifact root directory
 protected:
-    // Test-visible snapshot of one epoch's result region. Production callers
+    // Test-visible snapshot of one execution's result region. Production callers
     // reach the same state through the run-result API.
     struct ResultRegionSnapshot {
         bool found{false};
@@ -3502,23 +3538,28 @@ protected:
         bool evidence_observed{false};
         NativeInvocationEvidence::Snapshot observed_evidence{};
     };
-    ResultRegionSnapshot result_region_snapshot(uint64_t run_epoch, uint32_t pipeline_slot) const;
-    // The most recent evidence read, kept after its epoch is released so the
+    ResultRegionSnapshot result_region_snapshot(const OnboardRunResultHandle &result) const;
+    // The most recent evidence read, kept after its lease is released so the
     // observation remains inspectable. Test-visible; production reads the log.
     const ResultRegionSnapshot &last_observed_result_region() const { return last_observed_result_region_; }
-    void *idle_result_device_ptr() const { return reported_pool_.idle_device_ptr(); }
-    bool idle_result_initialized() const { return reported_pool_.idle_region_initialized(); }
-    void *pending_failed_result_device_ptr() const { return reported_pool_.pending_failed_device_ptr(); }
-    // Called under run_result_mu_; records that this epoch's evidence tail is
-    // worth reading even when the run is not a diagnostic recording.
-    void set_result_retain_evidence(uint64_t run_epoch, uint32_t pipeline_slot);
+    void *idle_result_device_ptr() const {
+        std::lock_guard<std::mutex> lock(run_result_mu_);
+        return reported_pool_.idle_device_ptr();
+    }
+    bool idle_result_initialized() const {
+        std::lock_guard<std::mutex> lock(run_result_mu_);
+        return reported_pool_.idle_region_initialized();
+    }
+    void *pending_failed_result_device_ptr() const {
+        std::lock_guard<std::mutex> lock(run_result_mu_);
+        return reported_pool_.pending_failed_device_ptr();
+    }
+    void set_result_retain_evidence(const OnboardRunResultHandle &result);
 
 private:
     int prepare_submission_slot_resources(uint32_t pipeline_slot);
-    // Called under run_result_mu_; no-op when the epoch has no unread evidence.
-    int read_result_evidence(RunResultStorage &storage);
-    // Called under run_result_mu_; releases the pool region once every lease
-    // has ended and the evidence has been read.
-    int finish_result_release(RunResultStorage &storage);
+    // Called under run_result_mu_; no-op when the call has no unread evidence.
+    int read_result_evidence(OnboardRunResult &storage);
+    int finalize_device_run_results();
     ResultRegionSnapshot last_observed_result_region_;
 };

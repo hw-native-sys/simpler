@@ -15,6 +15,7 @@
 #include "common/launch_entry_args.h"
 #include "common/kernel_args.h"
 #include "runtime.h"
+#include "task_interface/task_args.h"
 #include "runtime/rts/rts_kernel.h"
 
 namespace simpler::capture_test {
@@ -27,6 +28,35 @@ struct InlineCpuPacket {
     bool valid = false;
 };
 
+template <typename Desc>
+inline void observe_inline_payload(
+    InlineCpuPacket &result, const unsigned char *packet, uint32_t bytes, const KernelArgs &header, const Desc &desc
+) {
+    const auto offset = runtime_launch_payload_offset(header.runtime_descriptor_bytes);
+    if (offset > bytes) return;
+    if constexpr (sizeof(Desc) != RUNTIME_LAUNCH_DESCRIPTOR_BYTES) {
+        if (desc.entry_args_source_ != static_cast<uint32_t>(EntryArgsSource::RuntimeLaunch) ||
+            desc.entry_tensor_count_ > CHIP_MAX_TENSOR_ARGS || desc.entry_scalar_count_ > CHIP_MAX_SCALAR_ARGS)
+            return;
+        result.valid = bytes - offset == size_t(desc.entry_tensor_count_) * sizeof(ChipTensor) +
+                                             size_t(desc.entry_scalar_count_) * sizeof(uint64_t);
+    } else {
+        const auto section = desc.image_section;
+        const uint64_t graph_end = uint64_t(offset) + desc.graph_section_bytes;
+        if (graph_end > bytes || section.offset != hbg_execution_image_offset(graph_end) || section.offset > bytes ||
+            section.bytes > bytes - section.offset || section.bytes < sizeof(HbgExecutionImage))
+            return;
+        result.image_section = packet + section.offset;
+        auto &image = result.image;
+        std::memcpy(&image, result.image_section, sizeof(image));
+        const uint64_t payload = section.bytes - sizeof(image);
+        result.valid = image.working_address != 0 && image.bytes > 0 && image.bytes <= payload &&
+                       image.mutable_prefix_bytes <= image.bytes &&
+                       (payload - image.bytes) % sizeof(HbgImageReference) == 0 &&
+                       image.reference_count == (payload - image.bytes) / sizeof(HbgImageReference);
+    }
+}
+
 inline InlineCpuPacket observe_inline_cpu_packet(const rtCpuKernelArgs_t *args) {
     InlineCpuPacket result{};
     if (!args || !args->baseArgs.args || args->baseArgs.argsSize < sizeof(KernelArgs) ||
@@ -37,34 +67,14 @@ inline InlineCpuPacket observe_inline_cpu_packet(const rtCpuKernelArgs_t *args) 
     std::memcpy(&header, packet, sizeof(header));
     const auto bytes = args->baseArgs.argsSize;
     const auto descriptor = header.runtime_section;
-    if (descriptor.packet_bytes != bytes || descriptor.descriptor_offset < sizeof(header) ||
+    if (descriptor.packet_bytes != bytes || descriptor.descriptor_offset != LAUNCH_ENVELOPE_HEADER_BYTES ||
         descriptor.descriptor_offset > bytes || header.runtime_descriptor_bytes != RUNTIME_LAUNCH_DESCRIPTOR_BYTES ||
         header.runtime_descriptor_bytes > bytes - descriptor.descriptor_offset)
         return result;
-    constexpr size_t workspace_field = offsetof(DeviceRuntimeLaunchDesc, gm_sm_ptr_);
-    static_assert(workspace_field + sizeof(void *) <= RUNTIME_LAUNCH_DESCRIPTOR_BYTES);
-    void *workspace;
-    std::memcpy(&workspace, packet + descriptor.descriptor_offset + workspace_field, sizeof(workspace));
-    result.workspace_address = reinterpret_cast<uint64_t>(workspace);
-    const auto section = header.image_section;
-    const auto descriptor_end = descriptor.descriptor_offset + header.runtime_descriptor_bytes;
-    if (section.bytes == 0) {
-        result.valid = section.offset == 0 && descriptor_end == bytes &&
-                       header.entry_args_source == static_cast<uint32_t>(EntryArgsSource::KernelInvocation);
-        return result;
-    }
-    if (header.entry_args_source != static_cast<uint32_t>(EntryArgsSource::Descriptor) ||
-        section.offset != hbg_execution_image_offset(descriptor_end) || section.offset > bytes ||
-        section.bytes > bytes - section.offset || section.bytes < sizeof(HbgExecutionImage))
-        return result;
-    result.image_section = packet + section.offset;
-    auto &image = result.image;
-    std::memcpy(&image, result.image_section, sizeof(image));
-    const uint64_t payload = section.bytes - sizeof(image);
-    result.valid = image.working_address != 0 && image.bytes > 0 && image.bytes <= payload &&
-                   image.mutable_prefix_bytes <= image.bytes &&
-                   (payload - image.bytes) % sizeof(HbgImageReference) == 0 &&
-                   image.reference_count == (payload - image.bytes) / sizeof(HbgImageReference);
+    DeviceRuntimeLaunchDesc desc{};
+    std::memcpy(&desc, packet + descriptor.descriptor_offset, header.runtime_descriptor_bytes);
+    result.workspace_address = reinterpret_cast<uint64_t>(desc.gm_sm_ptr_);
+    observe_inline_payload(result, packet, bytes, header, desc);
     return result;
 }
 }  // namespace simpler::capture_test

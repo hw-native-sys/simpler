@@ -49,6 +49,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _build_l3_task_args, _outputs_dir, _sanitize_for_filename
+from simpler_setup.tools.dfx_output import single_execution_directory
 
 VECTOR_KERNELS = "../../../../../../examples/a2a3/tensormap_and_ringbuffer/vector_example/kernels"
 DUMMY_KERNELS = "../../dummy_task/kernels"
@@ -158,15 +159,15 @@ class TestDepGenAcrossRuns(SceneTestCase):
         {
             "name": "vector",
             "platforms": ["a2a3sim", "a2a3"],
-            "manual": ["a2a3sim"],
+            "manual": ["a2a3sim", "a2a3"],
             "config": {"device_count": 1, "num_sub_workers": 0},
             "params": {"graph": "vector"},
         },
         {
             "name": "barrier",
             "platforms": ["a2a3sim", "a2a3"],
-            "manual": ["a2a3sim"],
-            "config": {"device_count": 1, "num_sub_workers": 0, "aicpu_thread_num": 2},
+            "manual": ["a2a3sim", "a2a3"],
+            "config": {"device_count": 1, "num_sub_workers": 0},
             "params": {"graph": "barrier"},
         },
     ]
@@ -282,7 +283,7 @@ class TestDepGenAcrossRuns(SceneTestCase):
         out_dir = matches[0]
         # One chip invocation per run, so one per-run directory holding one
         # graph. The name is fixed inside it; the directory is the identity.
-        deps_paths = sorted(out_dir.glob("rank*/d*/deps.json"))
+        deps_paths = [single_execution_directory(prefix) / "deps.json" for prefix in sorted(out_dir.glob("rank*/d*"))]
         assert len(deps_paths) == 1, (
             f"flush_diagnostics() returned but {case['name']!r} has {len(deps_paths)} graphs under "
             f"{out_dir} — expected exactly this run's one"

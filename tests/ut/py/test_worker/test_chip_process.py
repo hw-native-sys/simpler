@@ -28,7 +28,6 @@ from ._harness import TEST_WALL_BUDGET_S, chip_callable, hard_timeout
 
 def test_bootstrap_config_keeps_per_ring_sizes_and_diagnostics():
     config = CallConfig()
-    config.aicpu_thread_num = 2
     config.enable_chip_swimlane = 3
     config.enable_scope_stats = True
     config.output_prefix = "capture"
@@ -140,11 +139,11 @@ def test_exec_startup_failure_reaps_created_chip(monkeypatch, child_bootstrap):
 
 
 def test_bootstrap_bad_digest_rolls_back_before_ready(monkeypatch):
-    def corrupt(worker, index, device_id, snapshots, log_level, requested_depth, deadline):
+    def corrupt(worker, index, device_id, snapshots, log_level, deadline):
         snapshots = [
             (bytes(32), target, count, kind, namespace) for _digest, target, count, kind, namespace in snapshots
         ]
-        return launch_chip(worker, index, device_id, snapshots, log_level, requested_depth, deadline)
+        return launch_chip(worker, index, device_id, snapshots, log_level, deadline)
 
     monkeypatch.setattr(Worker, "_launch_chip_process", corrupt)
     worker = Worker(
@@ -166,8 +165,8 @@ def test_bootstrap_bad_digest_rolls_back_before_ready(monkeypatch):
 
 
 def test_expired_bootstrap_rejects_without_initializing_chip(monkeypatch):
-    def expired(worker, index, device_id, snapshots, log_level, requested_depth, deadline):
-        return launch_chip(worker, index, device_id, snapshots, log_level, requested_depth, monotonic() - 1)
+    def expired(worker, index, device_id, snapshots, log_level, deadline):
+        return launch_chip(worker, index, device_id, snapshots, log_level, monotonic() - 1)
 
     monkeypatch.setattr(Worker, "_launch_chip_process", expired)
     worker = Worker(
@@ -266,7 +265,7 @@ def test_default_chip_launcher_scope(monkeypatch, platform, runtime, exec_chip):
     monkeypatch.setattr(worker_module, "_a5_l2_initialized", True)
     worker._exec_chip = worker._uses_exec_chip()
     assert worker._exec_chip is exec_chip
-    assert worker._launch_chip_process(0, 0, [], 25, 1, monotonic() + 30) == (123 if exec_chip else 456)
+    assert worker._launch_chip_process(0, 0, [], 25, monotonic() + 30) == (123 if exec_chip else 456)
     worker._is_startup_root = False
     assert not worker._uses_exec_chip()
 

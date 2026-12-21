@@ -20,25 +20,25 @@ from __future__ import annotations
 import pytest
 
 
-def _sim_binaries():
-    """Resolve pre-built a2a3sim runtime binaries, or skip if unavailable."""
+def _sim_binaries(platform):
+    """Resolve pre-built sim runtime binaries, or skip if unavailable."""
     from simpler_setup.runtime_builder import RuntimeBuilder
 
     try:
-        bins = RuntimeBuilder(platform="a2a3sim").get_binaries("tensormap_and_ringbuffer")
+        bins = RuntimeBuilder(platform=platform).get_binaries("tensormap_and_ringbuffer")
     except FileNotFoundError as e:
-        pytest.skip(f"a2a3sim runtime binaries unavailable: {e}")
+        pytest.skip(f"{platform} runtime binaries unavailable: {e}")
     return bins
 
 
-def _make_l2_worker():
+def _make_l2_worker(platform="a2a3sim"):
     from simpler.worker import Worker
 
-    _sim_binaries()  # trigger the skip on absence
+    _sim_binaries(platform)  # trigger the skip on absence
     return Worker(
         level=2,
         device_id=0,
-        platform="a2a3sim",
+        platform=platform,
         runtime="tensormap_and_ringbuffer",
     )
 
@@ -48,34 +48,113 @@ class TestCommittedDeviceMemory:
         worker = _make_l2_worker()
         try:
             worker.init()
+            memory = worker.device_memory()
             with pytest.raises(ValueError, match="onboard ChipWorker"):
-                worker.malloc(256, exportable=True)
-            ordinary = worker.malloc(256)
-            worker.free(ordinary)
+                memory.malloc(256, exportable=True)
+            ordinary = memory.malloc(256)
+            memory.free(ordinary)
         finally:
             worker.close()
 
-    def test_rises_on_malloc_and_falls_on_free(self):
-        worker = _make_l2_worker()
+    @pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+    def test_rises_on_malloc_and_falls_on_free(self, platform):
+        worker = _make_l2_worker(platform)
         worker.init()
         try:
             baseline = worker.committed_device_memory()
             assert isinstance(baseline, int)
             assert baseline >= 0  # arenas lazily committed on sim (>=0); device path verified in serving (43.44 GB)
 
+            memory = worker.device_memory()
+            assert not hasattr(memory, "get_base_addr")
+            empty = memory.malloc(nbytes=0)
+            assert empty.nbytes == 0
+            memory.free(empty)
+            for invalid, error in ((True, TypeError), (1.5, TypeError), (-1, ValueError), (1 << 100, OverflowError)):
+                with pytest.raises(error):
+                    memory.malloc(invalid)  # type: ignore[arg-type] -- invalid caller input
             size = 1 << 20  # 1 MiB
-            handle = worker.malloc(size)
+            handle = memory.malloc(size)
             assert handle.base != 0
+            worker.copy_to(handle, bytearray(b"data"), dst_offset=4)
+            out = bytearray(4)
+            worker.copy_from(out, handle, src_offset=4)
+            assert out == b"data"
             after_alloc = worker.committed_device_memory()
             # The allocator tracks the requested size, so the total must have
             # grown by at least the malloc'd bytes on top of the init baseline.
             assert after_alloc >= baseline + size, (baseline, after_alloc, size)
 
-            worker.free(handle)
+            memory.free(handle)
             after_free = worker.committed_device_memory()
             assert after_free <= after_alloc - size, (after_alloc, after_free, size)
         finally:
             worker.close()
+
+        with pytest.raises(RuntimeError, match="READY"):
+            memory.malloc(1)
+
+    @pytest.mark.parametrize(
+        "transport", ["mailbox", pytest.param(None, marks=pytest.mark.direct_mpi)], ids=["mailbox", "default-mpi"]
+    )
+    def test_l3_memory_is_bound_to_its_child_rank(self, transport, require_mpi):
+        from simpler.worker import Worker
+
+        if transport is None:
+            require_mpi(native=True, default_mpich=True)
+
+        platform = "a2a3sim"
+        _sim_binaries(platform)
+        with (
+            Worker(
+                level=3,
+                l2_transport=transport,
+                device_ids=[3, 1],
+                num_sub_workers=0,
+                platform=platform,
+                runtime="tensormap_and_ringbuffer",
+            ) as worker,
+            _make_l2_worker(platform) as other,
+        ):
+            worker.init()
+            other.init()
+            with pytest.raises(TypeError, match="worker_id"):
+                worker.device_memory()
+            with pytest.raises(IndexError):
+                worker.device_memory(worker_id=3)
+
+            first = worker.device_memory(worker_id=0)
+            second = worker.device_memory(worker_id=1)
+            empty = second.malloc(nbytes=0)
+            assert empty.nbytes == 0
+            second.free(empty)
+            baseline = [worker.committed_device_memory(i) for i in (0, 1)]
+            handle = first.malloc(nbytes=13)
+            assert handle.nbytes == 13
+            assert worker.committed_device_memory(0) >= baseline[0] + 13
+            assert worker.committed_device_memory(1) == baseline[1]
+
+            def check_accounting(orch, _args, _config):
+                for rank in (0, 1):
+                    assert orch.committed_device_memory(rank) == worker.committed_device_memory(rank)
+
+            worker.run(check_accounting)
+            with pytest.raises(ValueError):
+                second.free(handle)
+            with pytest.raises(ValueError):
+                other.device_memory().free(handle)
+            host = worker.create_buffer(4)
+            with host.host_view() as view:
+                view[:] = b"rank"
+                worker.copy_to(handle, host, dst_offset=9)
+                view[:] = bytes(4)
+                worker.copy_from(host, handle, src_offset=9)
+                assert bytes(view) == b"rank"
+            with pytest.raises(ValueError):
+                worker.copy_to(handle, host, dst_offset=10)
+            worker.release_buffer(host)
+            first.free(handle)
+            assert worker.committed_device_memory(0) == baseline[0]
 
     def test_l3_raises_not_implemented(self):
         from simpler.worker import Worker
@@ -86,7 +165,45 @@ class TestCommittedDeviceMemory:
         worker = Worker(level=3, num_sub_workers=0)
         worker.init()
         try:
-            with pytest.raises(NotImplementedError, match="requires at least one forked chip worker"):
+            with pytest.raises(NotImplementedError, match="requires at least one chip worker"):
                 worker.committed_device_memory()
         finally:
             worker.close()
+
+
+@pytest.mark.parametrize("lose_reply", [False, True], ids=["before-delivery", "after-release"])
+@pytest.mark.direct_mpi
+def test_mpi_device_free_retries_the_same_allocation(monkeypatch, lose_reply, require_mpi):
+    from simpler.remote_l3_protocol import ControlName
+    from simpler.worker import Worker
+
+    require_mpi(native=True, default_mpich=True)
+    _sim_binaries("a2a3sim")
+    with Worker(level=3, device_ids=[0], num_sub_workers=0, platform="a2a3sim") as worker:
+        worker.init()
+        memory = worker.device_memory(worker_id=0)
+        baseline = worker.committed_device_memory(0)
+        buf = memory.malloc(128)
+        control = worker._mpi_device_control
+        releases = []
+
+        def interrupt_once(rank, command, payload):
+            if command == ControlName.FREE_REMOTE_BUFFER:
+                releases.append((rank, payload))
+                if len(releases) == 1:
+                    if lose_reply:
+                        control(rank, command, payload)
+                    raise RuntimeError("release interrupted")
+            return control(rank, command, payload)
+
+        monkeypatch.setattr(worker, "_mpi_device_control", interrupt_once)
+        with pytest.raises(RuntimeError, match="release interrupted"):
+            memory.free(buf)
+        with pytest.raises(ValueError, match="not a live device allocation"):
+            worker.copy_to(buf, bytearray(1))
+        assert worker.committed_device_memory(0) == baseline + (0 if lose_reply else 128)
+        memory.free(buf)
+        assert len(releases) == 2 and releases[0] == releases[1]
+        assert worker.committed_device_memory(0) == baseline
+        with pytest.raises(ValueError, match="not a live device allocation"):
+            memory.free(buf)

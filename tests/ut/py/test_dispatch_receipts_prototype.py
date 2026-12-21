@@ -180,12 +180,29 @@ def test_top_level_xdist_requires_parent_plan(execution):
     assert "parent plan" in result.stderr
 
 
+def test_standalone_pytest_keeps_device_pool_with_inherited_worker_id(execution, monkeypatch):
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+    source = """
+import pytest
+
+@pytest.mark.device_count(2)
+@pytest.mark.execution_mode("eager")
+def test_pair(request):
+    assert request.config.getoption("--device") == "3,5"
+"""
+    result, plan, paths = execution(source, "--device", "3,5", require_capture=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    verify_result_files(plan, paths, dispatcher=True)
+
+
 PARALLEL = CASES.replace(
     "def test_run(self):\n        pass",
     """@pytest.mark.parametrize("index", range(8))
     def test_run(self, request, index):
         import os
-        request.node.user_properties.append(("worker", os.environ["PYTEST_XDIST_WORKER"]))""",
+        worker = os.environ["PYTEST_XDIST_WORKER"]
+        assert request.config.getoption("--device") == {"gw0": "0", "gw1": "1"}[worker]
+        request.node.user_properties.append(("worker", worker))""",
 )
 
 

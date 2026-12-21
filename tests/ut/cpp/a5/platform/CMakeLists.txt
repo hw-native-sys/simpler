@@ -22,14 +22,8 @@ macro(a5_platform_case src)
         LABEL no_hardware ${ARGN})
 endmacro()
 
-# Host logger silent/off behavior — no runtime deps, just compile the same
-# self-contained host logger sources used by production consumers. It carries no
-# arch token: the logger is arch-agnostic and this is where the case happens to
-# live.
-simpler_ut_add_target(NAME test_host_log_off
-    SOURCES test_host_log_off.cpp ${HOST_LOG_TEST_SOURCES}
-    INCLUDES ${SIMPLER_SRC}/common/task_interface ${SIMPLER_LOG_DIR} ${SIMPLER_LOG_DIR}/include
-    LABEL no_hardware)
+a5_platform_case(test_l0_trace_decoder.cpp
+    SOURCES ${SIMPLER_SRC}/a5/platform/shared/host/l0_trace_records.cpp)
 
 # a5 CPU_TOPO fallback and affinity selection. Pure logic; packaged fallback
 # entries enforce their own verified SoC, host-architecture and OCCUPY constraints.
@@ -53,6 +47,34 @@ a5_platform_case(test_aicore_retirement.cpp
         ${HOST_LOG_TEST_SOURCES}
     INCLUDES ${SIMPLER_SRC}/common/platform/sim/aicpu)
 set_tests_properties(test_a5_aicore_retirement PROPERTIES TIMEOUT 20)
+
+a5_platform_case(test_l0_aicpu_lifecycle.cpp
+    SOURCES ${SIMPLER_SRC}/a5/platform/shared/aicpu/l0_collector_aicpu.cpp
+        ${SIMPLER_SRC}/common/platform/sim/aicpu/device_time.cpp
+        ${SIMPLER_SRC}/common/platform/sim/aicpu/cache_ops.cpp
+        ${HOST_LOG_TEST_SOURCES}
+    INCLUDES ${SIMPLER_SRC}/common/platform/sim/aicpu)
+add_library(l0_test_hal SHARED support/l0_capture/hal_fixture.cpp)
+set_target_properties(l0_test_hal PROPERTIES OUTPUT_NAME ascend_hal SUFFIX ".so"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/l0_test_driver")
+a5_platform_case(test_l0_capture_collector.cpp
+    SOURCES
+        test_l0_retained_runs.cpp
+        ${SIMPLER_SRC}/a5/platform/shared/host/l0_retained_runs.cpp
+        ${SIMPLER_SRC}/a5/platform/shared/host/l0_capture_collector.cpp
+        ${CMAKE_SOURCE_DIR}/common/platform/support/profiling_copy_fault.cpp
+        ${SIMPLER_SRC}/common/platform/sim/aicpu/device_time.cpp
+        ${HOST_LOG_TEST_SOURCES}
+    INCLUDES_BEFORE ${CMAKE_SOURCE_DIR}/support/kernel_args
+    INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/support/l0_capture
+    LINK l0_test_hal ${CMAKE_DL_LIBS})
+if(APPLE)
+    set(l0_test_library_path DYLD_LIBRARY_PATH)
+else()
+    set(l0_test_library_path LD_LIBRARY_PATH)
+endif()
+set_tests_properties(test_a5_l0_capture_collector PROPERTIES ENVIRONMENT
+    "${l0_test_library_path}=$<TARGET_FILE_DIR:l0_test_hal>:$ENV{${l0_test_library_path}}")
 
 # The AICore half of the return gate: it compiles the real a5sim
 # aicore/inner_kernel.h (so the sim include directory is on the path) and the
@@ -90,5 +112,50 @@ foreach(runtime ${SIMPLER_RUNTIMES})
         LABEL no_hardware
         TIMEOUT 30)
 endforeach()
+
+a5_platform_case(test_calendar_fault_recovery.cpp
+    INCLUDES ${A5_ONBOARD_HOST_DIR} ${SIMPLER_SRC}/common/worker)
+set_tests_properties(test_a5_calendar_fault_recovery PROPERTIES TIMEOUT 20)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(ccu_native_test_module SHARED support/ccu_native_test_module.cpp)
+    target_include_directories(ccu_native_test_module PRIVATE
+        ${SIMPLER_SRC}/a5/platform/include ${SIMPLER_SRC}/common)
+    add_library(ccu_native_test_module_other SHARED support/ccu_native_test_module.cpp)
+    target_include_directories(ccu_native_test_module_other PRIVATE
+        ${SIMPLER_SRC}/a5/platform/include ${SIMPLER_SRC}/common)
+    target_compile_definitions(ccu_native_test_module_other PRIVATE CCU_TEST_ENTRY_RESULT=33)
+
+    a5_platform_case(test_ccu_native_module.cpp
+        SOURCES ${SIMPLER_SRC}/a5/platform/shared/host/ccu/ccu_native_module.cpp
+        LINK ccu_native_test_module ${CMAKE_DL_LIBS}
+        DEPENDS ccu_native_test_module ccu_native_test_module_other)
+    target_compile_definitions(test_a5_ccu_native_module PRIVATE
+        CCU_TEST_OTHER_MODULE_PATH="$<TARGET_FILE:ccu_native_test_module_other>")
+    set_target_properties(test_a5_ccu_native_module PROPERTIES ENABLE_EXPORTS ON)
+else()
+    simpler_ut_exclude_case(test_ccu_native_module.cpp)
+endif()
+
+a5_platform_case(test_ccu_domain_registration.cpp
+    SOURCES ${SIMPLER_SRC}/a5/platform/shared/host/ccu/ccu_domain_registration.cpp)
+
+a5_platform_case(test_ccu_domain_owner.cpp
+    SOURCES
+        ${SIMPLER_SRC}/a5/platform/shared/host/ccu/ccu_domain_owner.cpp
+        ${SIMPLER_SRC}/a5/platform/shared/host/ccu/ccu_run_lifecycle.cpp)
+
+a5_platform_case(test_ccu_run_lifecycle.cpp
+    SOURCES ${SIMPLER_SRC}/a5/platform/shared/host/ccu/ccu_run_lifecycle.cpp)
+
+a5_platform_case(test_ccu_completion.cpp)
+
+a5_platform_case(test_ccu_device_submission.cpp)
+
+# URMA submit.h includes PTO URMA request types.
+simpler_ut_includes(a5 tensormap_and_ringbuffer host _async_backend_pto)
+get_property(_pto_root GLOBAL PROPERTY SIMPLER_UT_PTO_ISA_ROOT)
+a5_platform_case(test_async_backends.cpp
+    INCLUDES "${_pto_root}/include" "${_pto_root}/pkg_inc")
 
 simpler_ut_glob_cases(a5_platform_case)

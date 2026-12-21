@@ -216,7 +216,7 @@ TEST(KernelEntryValidation, CallableImageValidatesCcuPackageBeforeHashing) {
         auto *callable = reinterpret_cast<ChipCallable *>(image.data());
         switch (variant) {
         case 0:
-            ++callable->wire_version_;
+            ++callable->wire_version_and_flags_;
             break;
         case 1:
             callable->ccu_modules_offset_ = UINT32_MAX;
@@ -241,6 +241,26 @@ TEST(KernelEntryValidation, CallableImageValidatesCcuPackageBeforeHashing) {
     callable->ccu_modules_offset_ = UINT32_MAX;
     callable->ccu_modules_size_ = UINT32_MAX;
     EXPECT_EQ(validate_kernel_callable_image(forged.data(), forged.size()), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+}
+
+TEST(KernelEntryValidation, CallableImageValidatesPerChildBinaryAlignment) {
+    std::vector<uint8_t> children[3] = {
+        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, kBinary, sizeof(kBinary), 16),
+        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, kBinary, sizeof(kBinary), 256),
+        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, kBinary, sizeof(kBinary), 4096),
+    };
+    const int32_t ids[3] = {0, 1, 2};
+    const auto valid = make_chip_callable(nullptr, 0, "orch", kBinary, sizeof(kBinary), ids, children, 3, "");
+    ASSERT_EQ(validate_kernel_callable_image(valid.data(), valid.size()), 0);
+
+    for (uint32_t bad_align : {0u, 3u, 8u, 128u, CALLABLE_MAX_BINARY_ALIGN * 2u}) {
+        auto mutated = valid;
+        auto *callable = reinterpret_cast<ChipCallable *>(mutated.data());
+        auto *child1 = reinterpret_cast<CoreCallable *>(callable->storage_ + callable->child_offsets_[1]);
+        child1->binary_align_ = bad_align;
+        EXPECT_EQ(validate_kernel_callable_image(mutated.data(), mutated.size()), PTO_RUNTIME_ERR_INVALID_ARGUMENT)
+            << "bad_align=" << bad_align;
+    }
 }
 
 }  // namespace

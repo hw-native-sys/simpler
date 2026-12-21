@@ -573,7 +573,7 @@ TEST(DiagnosticRunReconcile, PayloadBytesTravelWithTheRunThatProducedThem) {
     publish(bank[0], 9, counts);
 
     ASSERT_EQ(bank[0].published_payload_bytes, 4096u);
-    ASSERT_EQ(bank[0].run_epoch, 9u);
+    ASSERT_EQ(bank[0].recording_key, 9u);
     const credit::RunReconciliation out = credit::reconcile_run(bank.data(), kStride, /*expected=*/1, 9, 2);
     EXPECT_EQ(out.verdict, runs::Verdict::Published);
 }
@@ -670,10 +670,10 @@ TEST(DiagnosticRunTerminalLayout, BankMajorKeepsOneRunsProducersContiguous) {
 TEST(DiagnosticRunTerminalLayout, ResetLeavesNothingAttributable) {
     auto bank = make_bank(1);
     publish(bank[0], 9, clean_counts(3));
-    ASSERT_EQ(bank[0].run_epoch, 9u);
+    ASSERT_EQ(bank[0].recording_key, 9u);
 
     diagnostic_terminal_reset(&bank[0]);
-    EXPECT_EQ(bank[0].run_epoch, 0u);
+    EXPECT_EQ(bank[0].recording_key, 0u);
     EXPECT_EQ(bank[0].total, 0u);
     EXPECT_EQ(bank[0].published_records, 0u);
     EXPECT_EQ(bank[0].counts_unknown, 0u);
@@ -687,7 +687,7 @@ TEST(DiagnosticRunTerminalLayout, StoringCountsLeavesTheIdentityUnpublished) {
     const DiagnosticRunTerminalCounts counts = clean_counts(3);
     diagnostic_terminal_store_counts(&bank[0], &counts);
 
-    EXPECT_EQ(bank[0].run_epoch, 0u);
+    EXPECT_EQ(bank[0].recording_key, 0u);
     EXPECT_EQ(bank[0].total, 3u);
     const credit::RunReconciliation before = credit::reconcile_run(bank.data(), 1, 1, 9, 0);
     EXPECT_FALSE(before.terminal_seen);
@@ -1000,14 +1000,14 @@ TEST(DiagnosticRunBanks, AReadRuleWithNeitherAddressFailsRatherThanMirroringZero
     // device address says.
     DiagnosticRunTerminal mapped{};
     diagnostic_terminal_reset(&mapped);
-    mapped.run_epoch = 4242;
+    mapped.recording_key = 4242;
     EXPECT_EQ(
         simpler::dfx::credit::read_run_terminal_bank(
             &mirror, /*device_src=*/nullptr, &mapped, sizeof(mapped), /*copy_from_device=*/{}
         ),
         0
     );
-    EXPECT_EQ(mirror.run_epoch, 4242u);
+    EXPECT_EQ(mirror.recording_key, 4242u);
 }
 
 TEST(DiagnosticRunBanks, AMappingTakenDownOnceIsNotTakenDownAgainByARetry) {
@@ -1621,7 +1621,7 @@ TEST(DiagnosticRunBanks, InitializedBackingPreservesSparseClaimsAndUnclosedUnkno
         ASSERT_EQ(next.index(), bank);
         // Reservation cannot wipe a previously copied snapshot. Only the
         // producer's new epoch claim may replace its own entry.
-        EXPECT_EQ(device.entry_at(72, bank, 53)->run_epoch, 1u);
+        EXPECT_EQ(device.entry_at(72, bank, 53)->recording_key, 1u);
         EXPECT_EQ(device.entry_at(72, bank, 53)->total, 9u);
         device.claim_into(72, bank, 28, 2);
         settled = banks.settle(next, 2, 0);

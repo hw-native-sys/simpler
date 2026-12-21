@@ -17,6 +17,7 @@
 namespace payload_case {
 constexpr uint32_t kMaxBlocks = 128;
 constexpr uint32_t kInfoWords = 32;
+constexpr uint32_t kWordsPerCacheLine = 64 / sizeof(uint32_t);
 inline __aicore__ __gm__ uint32_t *words(__gm__ int64_t *args, uint32_t index) {
     const auto *tensor = reinterpret_cast<__gm__ Tensor *>(args[index]);
     return reinterpret_cast<__gm__ uint32_t *>(tensor->buffer.addr) + tensor->start_offset;
@@ -62,12 +63,16 @@ inline __aicore__ void gather(__gm__ int64_t *args) {
     if (block >= kMaxBlocks) return;
     const uint32_t rank = static_cast<uint32_t>(args[9]);
     for (uint32_t channel = 0; channel < 4; ++channel) {
-        auto *source = reinterpret_cast<volatile __gm__ uint32_t *>(words(args, channel));
         auto *output = words(args, channel + 4) + block * ranks * count;
         for (uint32_t peer = 0; peer < ranks; ++peer) {
             if (peer == rank) continue;
+            auto *source = words(args, channel) + peer * count;
+            for (uint32_t index = 0; index < count; index += kWordsPerCacheLine)
+                dcci(source + index, cache_line_t::SINGLE_CACHE_LINE);
+            dsb((mem_dsb_t)0);
+            const auto *received = reinterpret_cast<volatile __gm__ uint32_t *>(source);
             for (uint32_t index = 0; index < count; ++index)
-                output[peer * count + index] = source[peer * count + index];
+                output[peer * count + index] = received[index];
         }
     }
     auto *info = words(args, 8) + block * kInfoWords;

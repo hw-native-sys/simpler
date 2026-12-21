@@ -21,6 +21,7 @@ own independent check in ``release_buffer``.
 
 from __future__ import annotations
 
+import struct
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -29,8 +30,9 @@ import pytest
 from _task_interface import DataType, TensorArgType
 from simpler.buffer import AccessMode, create_host_shared_buffer, mint_owner_instance_id, wrap_device_malloc
 from simpler.orchestrator import Orchestrator
-from simpler.task_interface import CallConfig, TaskArgs
-from simpler.worker import RunHandle, Worker, _RunResources
+from simpler.remote_l3_protocol import ControlName
+from simpler.task_interface import ArgDirection, CallConfig, TaskArgs
+from simpler.worker import RunHandle, Worker, _Lifecycle, _RunResources
 
 from ._harness import ObservedCondition, fake_chip_l3
 
@@ -175,6 +177,106 @@ def _l3_with_registered_buffer(nbytes: int = 64):
     w._chip_shms = [object()]
     buf = w._create_buffer_locked(nbytes)
     return w, buf
+
+
+def _mpi_l3():
+    w = _l3()
+    w._mpi_direct_worker_ids = [0]
+    w._worker = MagicMock()
+    w._lifecycle = _Lifecycle.READY
+    return w
+
+
+class TestDirectMPIHostLifetime:
+    @pytest.mark.parametrize("to_device", [True, False], ids=["h2d", "d2h"])
+    def test_copy_pins_only_the_live_host_mapping(self, monkeypatch, to_device):
+        w = _mpi_l3()
+        host = w.create_buffer(16)
+        try:
+            with host.host_view() as view:
+                view[2:6] = b"send"
+            host.access = AccessMode.READ if to_device else AccessMode.WRITE
+            calls = []
+
+            def control(_worker_id, command, payload):
+                if command == ControlName.ALLOC_L2_DEVICE_BUFFER:
+                    return struct.pack("<QQ", 10, 1)
+                calls.append(command)
+                with pytest.raises(BufferError, match="live CPU exports"):
+                    host.close()
+                if to_device:
+                    assert payload.endswith(b"send")
+                return b"recv" if not to_device else b""
+
+            monkeypatch.setattr(w, "_mpi_device_control", control)
+            device = w.device_memory(worker_id=0).malloc(16)
+            if to_device:
+                w.copy_to(device, host, dst_offset=1, src_offset=2, nbytes=4)
+            else:
+                w.copy_from(host, device, dst_offset=3, src_offset=2, nbytes=4)
+                assert host.shm is not None
+                written = host.shm.buf
+                assert written is not None
+                with written:
+                    assert bytes(written[3:7]) == b"recv"
+            assert calls == [ControlName.COPY_TO_REMOTE if to_device else ControlName.COPY_FROM_REMOTE]
+            host.close()
+            with pytest.raises(ValueError, match="live"):
+                if to_device:
+                    w.copy_to(device, host, nbytes=0)
+                else:
+                    w.copy_from(host, device, nbytes=0)
+            assert len(calls) == 1
+        finally:
+            host.close()
+
+    @pytest.mark.parametrize("abandon", [False, True], ids=["fenced", "abandoned"])
+    def test_staged_host_tensor_lives_until_native_fence_or_teardown(self, monkeypatch, abandon):
+        w = _mpi_l3()
+        o = _fake_orchestrator(w, monkeypatch)
+        w._orch = o
+        chip = SimpleNamespace(sig_count=1, sig=lambda _i: ArgDirection.OUT)
+        monkeypatch.setattr(w, "_resolve_handle", lambda *_args, **_kwargs: SimpleNamespace(target=chip))
+        host = w.create_buffer(64)
+
+        def build(orch, _args, _cfg):
+            args = TaskArgs()
+            args.add_tensor(host.tensor((16,), DataType.FLOAT32), TensorArgType.OUTPUT)
+            orch.submit_next_level(object(), args, worker=0)
+            if abandon:
+                raise ValueError("stop graph")
+
+        try:
+            if abandon:
+                o._o._fail_run_submission.side_effect = RuntimeError("no cancellation acknowledgement")
+                with pytest.raises(ValueError, match="stop graph"):
+                    w._submit_l3_locked(build, None, CallConfig())
+            else:
+                handle = w._submit_l3_locked(build, None, CallConfig())
+            with pytest.raises(BufferError, match="live CPU exports"):
+                host.close()
+            if abandon:
+                native = w._worker
+                assert isinstance(native, MagicMock)
+
+                def native_close():
+                    with pytest.raises(BufferError, match="live CPU exports"):
+                        host.close()
+                    if native.close.call_count == 1:
+                        raise RuntimeError("native close unconfirmed")
+
+                native.close.side_effect = native_close
+                with pytest.raises(RuntimeError, match="native close unconfirmed"):
+                    w.close()
+                with pytest.raises(BufferError, match="live CPU exports"):
+                    host.close()
+                w.close()
+            else:
+                handle.wait()
+                host.close()
+            assert host.closed
+        finally:
+            host.close()
 
 
 class TestReleaseBuffer:

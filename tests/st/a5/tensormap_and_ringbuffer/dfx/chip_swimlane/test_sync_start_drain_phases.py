@@ -17,6 +17,7 @@ import torch
 from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
+from simpler_setup.tools.dfx_output import single_execution_directory
 from simpler_setup.tools.swimlane_converter import read_perf_data
 
 FLOATS_PER_CACHE_LINE = 16
@@ -68,7 +69,7 @@ class TestSyncStartDrainPhases(SceneTestCase):
         config = super()._build_config(config_dict, *args, **kwargs)
         self._trace_perf_level = int(kwargs.get("enable_chip_swimlane", args[0] if args else 0))
         output_prefix = kwargs.get("output_prefix", "")
-        self._trace_perf_path = Path(output_prefix) / "chip_swimlane_records.json" if output_prefix else None
+        self._trace_prefix = Path(output_prefix) if output_prefix else None
         return config
 
     def compare_outputs(self, test_args, golden_args, output_names, params):
@@ -84,8 +85,9 @@ class TestSyncStartDrainPhases(SceneTestCase):
 
         if getattr(self, "_trace_perf_level", 0) < 3:
             return
-        perf_path = self._trace_perf_path
-        assert perf_path is not None and perf_path.exists(), "chip swimlane scheduler capture is missing"
+        assert self._trace_prefix is not None, "chip swimlane enabled without an output prefix"
+        perf_path = single_execution_directory(self._trace_prefix) / "chip_swimlane_records.json"
+        assert perf_path.exists(), "chip swimlane scheduler capture is missing"
         perf = read_perf_data(perf_path)
         phase_records = [record for thread in perf.get("scheduler_records", []) for record in thread]
         sync_start_blocks = layout[0] + layout[2] + layout[2 * (NUM_TASKS - 1)]

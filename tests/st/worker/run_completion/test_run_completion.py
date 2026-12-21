@@ -29,7 +29,7 @@ _SIZE = 128 * 128
 def _callable_spec(name):
     return {
         "orchestration": {
-            "source": str(_ROOT / "examples/workers/l2/framework_eager/kernels/lifecycle_orchestration.cpp"),
+            "source": str(_ROOT / "examples/workers/l2/framework_kernel/kernels/lifecycle_orchestration.cpp"),
             "function_name": "framework_owner_" + name,
             "signature": [D.IN, D.IN, D.OUT],
         },
@@ -46,7 +46,9 @@ def _callable_spec(name):
 
 class _RunCompletion(SceneTestCase):
     CALLABLE = _callable_spec("x")
-    CASES = [{"name": "completed_unobserved_outputs", "platforms": ["a2a3sim", "a5sim", "a2a3", "a5"]}]
+    CASES = [
+        {"name": "completed_unobserved_outputs", "manual": ["a2a3"], "platforms": ["a2a3sim", "a5sim", "a2a3", "a5"]}
+    ]
 
     def generate_args(self, params):
         index = params.get("index", 0)

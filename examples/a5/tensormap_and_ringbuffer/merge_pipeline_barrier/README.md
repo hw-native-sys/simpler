@@ -68,7 +68,7 @@ def compare_outputs(self, test_args, golden_args, output_names, params):
 ## Run
 
 ```bash
-pytest examples/a5/tensormap_and_ringbuffer/merge_pipeline_barrier --platform a5 --device 0
+pytest examples/a5/tensormap_and_ringbuffer/merge_pipeline_barrier --platform a5 --device 0 --manual include
 ```
 
 **Onboard only, and it cannot be otherwise.** The barrier is a busy-wait, so

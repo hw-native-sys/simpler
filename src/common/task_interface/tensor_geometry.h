@@ -10,9 +10,35 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 #include "data_type.h"
+
+// In a size-one dimension the only valid index is zero, so any positive stride is dense.
+inline bool tensor_stride_is_contiguous(uint32_t size, uint32_t stride, uint64_t expected) {
+    return stride == expected || (size == 1 && stride != 0);
+}
+
+// Copy the active view strides and return the element extent. For a dense, zero-offset
+// view with every dimension larger than one, cache line 1 fully determines the layout.
+template <typename Tensor>
+inline uint64_t copy_tensor_view_strides(const Tensor &source, uint32_t *strides) {
+    if (source.is_contiguous && source.start_offset == 0 &&
+        std::all_of(source.shapes, source.shapes + source.ndims, [](uint32_t size) {
+            return size > 1;
+        })) {
+        uint64_t extent = 1;
+        for (int32_t i = static_cast<int32_t>(source.ndims) - 1; i >= 0; --i) {
+            strides[i] = static_cast<uint32_t>(extent);
+            extent *= source.shapes[i];
+        }
+        return extent;
+    }
+    for (uint32_t i = 0; i < source.ndims; ++i)
+        strides[i] = source.strides[i];
+    return source.extent_elem_cache;
+}
 
 // Saturating u64 arithmetic for tensor offsets and extents. Shapes and strides are u32;
 // their products and sums can exceed a representable byte extent.

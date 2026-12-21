@@ -25,6 +25,7 @@
 #include "aicpu/args_dump_aicpu.h"
 #include "common/memory_barrier.h"
 #include "common/chip_swimlane_profiling.h"
+#include "common/l0_profiling.h"
 #include "common/platform_config.h"
 #include "runtime_core.h"
 #include "shared_memory.h"
@@ -752,6 +753,22 @@ int32_t SchedulerContext::shutdown(int32_t thread_idx) {
     return retire_cores(core_trackers_[thread_idx].core_ids(), core_trackers_[thread_idx].core_num());
 }
 
+// Called by the last completion-gate participant. Each release word was cleared
+// at run setup and is set only after the matching exit nonce and window close.
+bool SchedulerContext::snapshot_retired_l0_cores(const Runtime &runtime) const {
+    if (cores_total_num_ <= 0 || teardown_gates_ == nullptr) return false;
+    for (int32_t i = 0; i < cores_total_num_; ++i) {
+        if (__atomic_load_n(&teardown_gates_[i].post_close_release, __ATOMIC_RELAXED) != AICORE_POST_CLOSE_RELEASE)
+            return false;
+    }
+    const Handshake *workers = runtime.get_workers();
+    for (int32_t i = 0; i < cores_total_num_; ++i) {
+        l0_live_capture_note_core_type(workers[i].physical_core_id, workers[i].core_type == CoreType::AIC);
+    }
+    simpler_aicpu_l0_snapshot();
+    return true;
+}
+
 void SchedulerContext::publish_retirement_group(int32_t owner_thread) {
     int32_t ids[PLATFORM_MAX_CORES];
     const int32_t count = retirement_group_ids(owner_thread, ids);
@@ -824,6 +841,12 @@ int32_t SchedulerContext::retire_claimed_cores(const int32_t *core_ids, int32_t 
     bool released[PLATFORM_MAX_CORES];
     const uint64_t deadline = platform_aicore_exit_deadline();
     const int32_t rc = platform_retire_aicore_group(targets, count, deadline, released);
+    // The nonce follows the Core's last report writeback. Unreleased workers
+    // remain with device recovery.
+    for (size_t i = 0; i < count; ++i) {
+        if (released[i]) aicore_invalidate_retired_report(&worker_reports_[claimed_ids[i]]);
+    }
+    wmb();
     if (rc != 0) {
         // Naming the cores is the only signal an unretired core leaves: the host
         // sees just a stream timeout.
@@ -847,61 +870,23 @@ int32_t SchedulerContext::retire_all_cores() {
 }
 
 // =============================================================================
-// Handshake a contiguous slice of AICore workers. Runs on every AICPU thread in
-// parallel (partitioned by tidx/nthreads); the leader's pre_handshake_init has
-// already zeroed state, set cores_total_num_, and reset the counts/flag. The
-// per-core work here — releasing the core, then opening its register window over
-// serial MMIO — is what dominates preamble, so splitting the slice across
-// threads is the whole point. Within a slice we still sweep (poll every
-// outstanding core per pass, service whichever reported) so one slow core's
-// wakeup overlaps its neighbours' instead of blocking them. Worker-id lists are
-// built serially in post_handshake_init (core-index order) once every slice has
-// landed, so the shared aic_count_/aiv_count_ are written by one thread only.
+// Each AICPU thread collects one contiguous slice of GM reports. Splitting
+// the work parallelizes the MMIO window opens. Once all slices finish,
+// post_handshake_init builds the AIC/AIV lists in worker order.
 // =============================================================================
 void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32_t nthreads) {
     Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->get_workers());
-    // This run's identity, latched from KernelArgs at AICPU entry. Non-zero on a
-    // native program launch, so only a report stamped with it is this run's;
-    // zero on a kernel/persistent launch, which keeps the aicore_done predicate.
-    const uint64_t report_epoch = get_platform_run_result_epoch();
     const int32_t total = cores_total_num_;
     const int32_t lo = static_cast<int32_t>((static_cast<int64_t>(tidx) * total) / nthreads);
     const int32_t hi = static_cast<int32_t>((static_cast<int64_t>(tidx + 1) * total) / nthreads);
 
-    // The AICore publishes {physical_core_id, core_type, aicore_done} on launch,
-    // gated by nothing. task is not published here: the AICore's aicore_done
-    // report flushes its whole handshake cache line, so a task stored before the
-    // report would be clobbered. task is written per core in the sweep below,
-    // after that core's aicore_done is observed and before its window opens (the
-    // point the AICore reads task).
-
-    // Get platform physical cores count for validation
     uint32_t max_physical_cores_count = platform_get_physical_cores_count();
-
-    // Step 2: collect responses from this slice. Each core reports
-    // {physical_core_id, core_type, aicore_done} in one write, then waits — by
-    // polling its own DATA_MAIN_BASE SPR — for us to open its register window.
-    // We sweep the slice: poll every outstanding core per pass and service
-    // whichever have reported, rather than blocking on core i before looking at
-    // core i+1, so per-core wakeups overlap (≈ max, not Σ). aicore_done is a GM
-    // read (not the nGnRE MMIO reg window), so sweeping is not forced serial the
-    // way RegId::COND polling is.
-    //
-    // Servicing a core = validate its physical_core_id, then open its register
-    // window (platform_init_aicore_regs: DATA_MAIN_BASE=IDLE). That
-    // IDLE write is *also* the signal the core polls for to leave its
-    // post-report wait — so opening the window IS the acknowledgement. There is
-    // no separate aicpu_regs_ready ack and no second round-trip. AIC/AIV
-    // classification is deferred to post_handshake_init (serial) so aic_count_/
-    // aiv_count_ are never incremented from more than one thread.
     uint64_t *regs = reinterpret_cast<uint64_t *>(regs_);
     bool core_serviced[RUNTIME_MAX_WORKER] = {false};
 
-    // Every core publishes aicore_done on launch, so the whole slice is already
-    // reported when the AICPU sweeps it. The reported cores are collected first,
-    // then serviced in batched phases (publish tasks, open windows, store
-    // CoreExecStates); each phase issues its stores without interleaving another
-    // phase's, so posted MMIO STRs and write-through GM stores do not serialize.
+    // Reports can arrive across multiple sweeps. Collect the full slice before
+    // batching task stores, window opens and scheduler state updates. Opening
+    // DATA_MAIN_BASE with IDLE acknowledges the report to the waiting Core.
     struct ReadyCore {
         int32_t i;
         uint32_t pcid;
@@ -917,7 +902,7 @@ void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32
         for (int32_t i = lo; i < hi; i++) {
             if (core_serviced[i]) continue;
             Handshake *hank = &all_handshakes[i];
-            if (!aicore_report_accepted(hank, report_epoch)) {
+            if (!aicore_report_accepted(hank)) {
                 SPIN_WAIT_HINT();
                 continue;
             }
@@ -942,6 +927,12 @@ void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32
             core_serviced[i] = true;
             remaining--;
         }
+    }
+
+    // Only reported workers can run tasks. Latch their L0 cursors before publishing payloads or opening windows.
+    if (is_l0_swimlane_enabled()) {
+        for (int32_t r = 0; r < n_ready; ++r)
+            l0_live_capture_task_start(ready[r].pcid);
     }
 
     // Phase 2: publish every task pointer, then ONE barrier. The core reads task
@@ -990,10 +981,6 @@ void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32
 // set instead of a contiguous slice.
 void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, int32_t active_threads) {
     Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->get_workers());
-    // This run's identity, latched from KernelArgs at AICPU entry. Non-zero on a
-    // native program launch, so only a report stamped with it is this run's;
-    // zero on a kernel/persistent launch, which keeps the aicore_done predicate.
-    const uint64_t report_epoch = get_platform_run_result_epoch();
     const int32_t aic_n = cores_total_num_ / PLATFORM_CORES_PER_BLOCKDIM;
 
     int32_t owned[RUNTIME_MAX_WORKER];
@@ -1027,7 +1014,7 @@ void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, 
             int32_t i = owned[k];
             if (core_serviced[i]) continue;
             Handshake *hank = &all_handshakes[i];
-            if (!aicore_report_accepted(hank, report_epoch)) {
+            if (!aicore_report_accepted(hank)) {
                 SPIN_WAIT_HINT();
                 continue;
             }
@@ -1050,6 +1037,12 @@ void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, 
             core_serviced[i] = true;
             remaining--;
         }
+    }
+
+    // Only reported workers can run tasks. Latch their L0 cursors before publishing payloads or opening windows.
+    if (is_l0_swimlane_enabled()) {
+        for (int32_t r = 0; r < n_ready; ++r)
+            l0_live_capture_task_start(ready[r].pcid);
     }
 
     // Phase 2: publish every task pointer, then ONE barrier. The core reads task
@@ -1111,8 +1104,7 @@ void SchedulerContext::assign_own_clusters(int32_t tidx) {
     // sent AICORE_EXIT to a core the scheduler was still dispatching to.
     if (own_n > CoreTracker::MAX_CLUSTERS) {
         LOG_ERROR(
-            "Thread %d owns %d clusters, exceeding CoreTracker capacity %d (raise aicpu_thread_num)", tidx, own_n,
-            CoreTracker::MAX_CLUSTERS
+            "Thread %d owns %d clusters, exceeding CoreTracker capacity %d", tidx, own_n, CoreTracker::MAX_CLUSTERS
         );
         handshake_failed_.store(true, std::memory_order_release);
         publish_retirement_group(tidx);
@@ -1150,7 +1142,6 @@ void SchedulerContext::assign_own_clusters(int32_t tidx) {
                 ac.completion_error_code = &slab->error_code;
                 ac.completion_entries = &slab->entries[0];
                 ac.completion_capacity = MAX_COMPLETIONS_PER_TASK;
-                ac.urma_sender_id = core_id >= aic_n ? static_cast<uint32_t>(core_id - aic_n) : UINT32_MAX;
                 slab->count = 0;
                 slab->error_code = SIMPLER_ERROR_NONE;
                 for (int k = 0; k < DMA_WORKSPACE_KIND_COUNT; ++k) {
@@ -1349,6 +1340,7 @@ int32_t SchedulerContext::pre_handshake_init(
     // their owned clusters (assign_own_clusters) without the post-handshake
     // discovery pass and its all-thread barrier.
     const int32_t cluster_num = cores_total_num_ / PLATFORM_CORES_PER_BLOCKDIM;
+    worker_reports_ = runtime->get_workers();
     teardown_gates_ = runtime->get_teardown_gates();
     memset(teardown_gates_, 0, sizeof(AicoreTeardownControl) * cores_total_num_);
     wmb();
@@ -1463,7 +1455,7 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
 
     // Prefill the per-dispatch AsyncCtx constant fields once. The three pointers
     // target fixed deferred_slab_per_core_[core][buf] members, capacity is
-    // MAX_COMPLETIONS_PER_TASK, and the sender identity belongs to the resident AIV.
+    // MAX_COMPLETIONS_PER_TASK.
     // Only task_token varies per dispatch, so build_payload
     // writes just that; these constants survive across dispatches because the
     // payload buffer is never zeroed between them.
@@ -1472,13 +1464,7 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
     // here too and drop them from the per-dispatch build_payload writes. This keeps
     // the per-dispatch write footprint on the CL0 control block only (args[48]/[49]
     // live on a later line).
-    uint32_t next_urma_sender = 0;
     for (int32_t core_id = 0; core_id < RUNTIME_MAX_WORKER; core_id++) {
-        // Match the discovered aiv_worker_ids_ order, including non-blocked layouts.
-        const uint32_t urma_sender =
-            core_id < cores_total_num_ && static_cast<CoreType>(core_type_compact_[core_id]) == CoreType::AIV ?
-                next_urma_sender++ :
-                UINT32_MAX;
         for (int32_t buf = 0; buf < 2; buf++) {
             DispatchPayload &dp = payload_per_core_[core_id][buf];
             AsyncCtx &ac = dp.local_context.async_ctx;
@@ -1487,7 +1473,6 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
             ac.completion_error_code = &slab->error_code;
             ac.completion_entries = &slab->entries[0];
             ac.completion_capacity = MAX_COMPLETIONS_PER_TASK;
-            ac.urma_sender_id = urma_sender;
             // Clear the slab once here; thereafter only the completion path re-clears
             // count (and only when a deferred task dirtied it), never per dispatch.
             slab->count = 0;
@@ -1550,6 +1535,8 @@ void SchedulerContext::deinit() {
     aic_count_ = 0;
     aiv_count_ = 0;
     cores_total_num_ = 0;
+    worker_reports_ = nullptr;
+    teardown_gates_ = nullptr;
     aicpu_thread_num_ = 0;
     sched_thread_num_ = 0;
     active_sched_threads_ = 0;

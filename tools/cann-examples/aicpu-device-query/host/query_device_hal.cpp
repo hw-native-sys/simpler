@@ -518,7 +518,7 @@ int main(int argc, char **argv) {
 
         simpler::a5::AicpuLaunchPlan launch_plan;
         std::string plan_error;
-        if (!simpler::a5::build_aicpu_launch_plan(topology, 0, launch_plan, plan_error)) {
+        if (!simpler::a5::build_aicpu_launch_plan(topology, launch_plan, plan_error)) {
             std::fprintf(stderr, "A5 AICPU launch planning failed: %s\n", plan_error.c_str());
             return 1;
         }

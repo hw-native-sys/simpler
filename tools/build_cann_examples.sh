@@ -29,6 +29,8 @@
 # Usage:
 #   ASCEND_HOME_PATH=... tools/build_cann_examples.sh [cube-arch]
 #   ASCEND_HOME_PATH=... tools/build_cann_examples.sh [cube-arch] --run <device-id>
+#   ASCEND_HOME_PATH=... tools/build_cann_examples.sh <cube-arch> --build-for-smoke <manifest>
+#   ASCEND_HOME_PATH=... tools/build_cann_examples.sh <cube-arch> --run-only <device-list> <manifest>
 #
 # `cube-arch` is the ccec target for the AICore halves: dav-c220-cube for a2a3
 # (the default), dav-c310-cube for a5.
@@ -42,9 +44,20 @@ set -uo pipefail
 
 ARCH="${1:-dav-c220-cube}"
 RUN_DEVICE=""
-if [ "${2:-}" = "--run" ]; then
-    RUN_DEVICE="${3:?--run needs a device id}"
-fi
+inventory=""
+case "${2:-}" in
+    --run) RUN_DEVICE="${3:?expected device id}" ;;
+    --build-for-smoke)
+        inventory="${3:?expected inventory path}"
+        : > "$inventory" || exit 1
+        ;;
+    --run-only)
+        RUN_DEVICE="${3:?expected device list}"
+        inventory="${4:?expected inventory path}"
+        ;;
+    "") ;;
+    *) echo "unknown mode: $2" >&2; exit 2 ;;
+esac
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 # Per-tool wall-clock bound on a smoke run. Every tool here finishes in a few
@@ -73,6 +86,10 @@ if [ -n "$RUN_DEVICE" ] && [ -z "${SIMPLER_DISPATCHER_SO:-}" ]; then
         exit 1
     fi
     export SIMPLER_DISPATCHER_SO="$ROOT/build/lib/$DISPATCHER_ARCH/dispatcher/libsimpler_aicpu_dispatcher.so"
+fi
+
+if [[ "${2:-}" == --run-only ]]; then
+    exec python3 "$ROOT/tools/run_cann_smoke.py" "$ARCH" "$RUN_DEVICE" "$inventory" "$SMOKE_TIMEOUT"
 fi
 
 # Build one cmake project, printing the tail of the real error on failure —
@@ -201,4 +218,8 @@ if [ -n "$RUN_DEVICE" ]; then
     echo "no smoke.sh (${#no_smoke[@]}): ${no_smoke[*]:-none}"
 fi
 echo "failed to build or run (${#failed[@]}): ${failed[*]:-none}"
-[ "${#failed[@]}" -eq 0 ]
+(( ${#failed[@]} == 0 )) || exit 1
+if [[ -n "$inventory" ]]; then
+    (( ${#built[@]} > 0 )) || exit 1
+    printf '%s\n' "$ARCH" "${built[@]}" > "$inventory"
+fi

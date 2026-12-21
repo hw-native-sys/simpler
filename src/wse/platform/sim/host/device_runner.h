@@ -9,16 +9,24 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include "wse_host_runner.h"
+#include "host_runner.h"
 #include "sim_run_completion.h"
-#include "wse_launch.h"
+#include "launch.h"
 #include "sram_storage.h"
+#include "dma_engine.h"
+#include "group_service.h"
 
 class DeviceRunner : public WseHostRunner {
 public:
     DeviceRunner();
+    explicit DeviceRunner(wse::SramStorage::DeviceGroup group);
+    void bind_group_memory(int32_t device_id) override;
     void *allocate_tensor(size_t bytes) override;
-    void *allocate_caller_storage(size_t bytes) override;
+    void initialize_fixed_memory() override;
+    std::vector<wse::GlobalMemoryWindow> global_memory_windows() const override {
+        return sram_.global_memory_windows();
+    }
+    wse::MemoryWindow fixed_memory_window(int32_t core) const { return sram_.window(core); }
     void *allocate_graph_storage(size_t bytes) override;
     void free_graph_storage(void *ptr) override;
     size_t committed_device_memory() const override;
@@ -30,11 +38,17 @@ public:
     ~DeviceRunner() override;
     const char *cpu_sim_target_family() const override { return "wsesim"; }
     int prepare_launch_shape(Runtime &, const CallConfig &) override;
+    std::unique_ptr<wse::GroupRun> begin_submission(const NativeRunDescriptor &native) override {
+        if (!group_service_) throw std::logic_error("WSE Device has no initialized group service");
+        return group_service_->begin_submission(native);
+    }
     int prepare_execution(
-        Runtime &, const CallConfig &, uint32_t, const NativeRunIdentity &, std::unique_ptr<PreparedExecution> *
+        Runtime &, const CallConfig &, const NativeRunIdentity &, const NativeRunDescriptor &,
+        std::unique_ptr<wse::GroupRun>, std::unique_ptr<PreparedExecution> *
     ) override;
     void abandon_prepared_execution(PreparedExecution &) noexcept override;
     int poll_execution(const ActiveExecution &) override;
+    int request_peer_cancel(const ActiveExecution &active) override;
     DrainOutcome drain_execution(ActiveExecution &) override;
     int finalize() override;
 
@@ -42,18 +56,23 @@ private:
     WseLaunchTransactionResult launch_execution_impl(PreparedExecution &, WseLaunchPermit) override;
     int ensure_binaries_loaded() override;
     void cleanup_run() noexcept;
+    void clear_fixed_memory();
     void unload_executor();
     wse::SramStorage sram_;
+    std::unique_ptr<wse::GroupService> group_service_;
+    std::vector<std::unique_ptr<wse::DmaEngine>> dma_engines_;
     MemoryAllocator host_graph_storage_;
     struct ActiveRun;
     std::unique_ptr<ActiveRun> active_run_;
     simpler::common::sim_host::SimRunCompletion completion_;
-    decltype(&wse_create_run) create_run_{nullptr};
+    decltype(&wse_create_run_with_gm_windows) create_run_{nullptr};
     decltype(&wse_destroy_run) destroy_run_{nullptr};
+    decltype(&wse_cancel_run) cancel_run_{nullptr};
     decltype(&wse_execute_pe) execute_pe_{nullptr};
     decltype(&wse_run_events) run_events_{nullptr};
     decltype(&wse_completed_tasks) completed_tasks_{nullptr};
     decltype(&wse_runtime_used) runtime_used_{nullptr};
     decltype(&wse_memory_sections) memory_sections_{nullptr};
+    decltype(&wse_sync_records) sync_records_{nullptr};
     decltype(&wse_control_address) control_address_{nullptr};
 };

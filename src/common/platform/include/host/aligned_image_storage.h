@@ -15,7 +15,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
-#include "runtime_c_api.h"
+#include "../../../worker/runtime_c_api.h"
 
 struct AlignedImageStorage {
     std::unique_ptr<std::byte[]> storage;

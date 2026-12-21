@@ -86,7 +86,15 @@ python test_foo.py -p a2a3sim --level 2 --runtime tensormap_and_ringbuffer --cas
 
 ### Device-count constraints
 
-If any L3 case declares `device_count > len(--device pool)` the dispatcher fails the whole batch up front rather than deadlocking the scheduler. Either widen `--device` or reduce the case's `device_count`. When `device_count` exceeds the *currently free* pool (but fits within the total), the case waits for an in-flight job to finish and then claims its slot.
+Every resource job must fit the full `--device` pool. The dispatcher rejects
+the batch before launch if any request is impossible. Jobs that fit the pool
+wait for the required devices to become free.
+
+By default, `@pytest.mark.device_count(n)` accepts any `n` free IDs.
+`@pytest.mark.device_count(n, aligned=True)` requests consecutive IDs starting
+at a multiple of `n`. The WSE DSv4.1 cases use `n=4` to keep all four reticles
+in one GM domain. With `--device 4-8` they wait for IDs 4 through 7 even if
+IDs 5 through 8 are already free.
 
 ### Device pool size and maximum parallelism
 
@@ -119,21 +127,23 @@ functions. L2 classes run in the L2 phase with a shared Worker per device.
 
 ### Profiling under parallelism
 
-Each test case sets its own `CallConfig.output_prefix` (chosen by `scene_test.py::build_output_prefix` as `outputs/<ClassName>_<case>_<YYYYMMDD_HHMMSS>/`). The C++ runtime writes all diagnostic artifacts under that prefix with fixed filenames:
-
-- `outputs/<case>_<ts>/chip_swimlane_records.json` — swimlane (`--enable-chip-swimlane`)
-- `outputs/<case>_<ts>/args_dump/` — args dump (`--dump-args`)
-- `outputs/<case>_<ts>/pmu.csv` — PMU counters (`--enable-pmu`)
+Each test case sets its own `CallConfig.output_prefix` (chosen by `scene_test.py::build_output_prefix` as `outputs/<ClassName>_<case>_<YYYYMMDD_HHMMSS>/`). The runtime writes Device diagnostics such as
+`chip_swimlane_records.json`, `args_dump/` and `pmu.csv` under
+`recording_N/execution_M/` within that prefix. See the
+[Ascend output layout](../dfx/README.md#ascend-output-layout).
 
 The directory name combines the class-and-case label with a timestamp at
 one-second resolution. Independent runs of the same label within the same
-second can share a directory; use separate checkouts to isolate such runs.
+second can share a call prefix. Separate recordings keep their Device files
+apart. Choose distinct prefixes to isolate Host files as well.
 There is no per-file timestamp, env-var scoping, or post-run flatten step.
 `CallConfig::validate()` throws if any diagnostic flag is enabled but
 `output_prefix` is empty; `scene_test.py::run_class_cases` fills it from the
 case label.
 
-Standalone invocations of CLIs (`python -m simpler_setup.tools.swimlane_converter`, etc.) auto-detect the latest `outputs/*/chip_swimlane_records.json` (sorted by mtime); pass `--input <path>` to override.
+When multiple runs are active, pass the exact execution file to
+`python -m simpler_setup.tools.swimlane_converter` as a positional argument
+to avoid picking another run by modification time.
 
 ### Dispatcher skip conditions (normal pytest runs)
 
@@ -192,7 +202,7 @@ pytest <nodeid> --resource-child --runtime <rt> --level 3 --device <alloc-range>
 pytest <nodeid> --resource-child --runtime <rt> --device <alloc-range>
 ```
 
-When a subprocess completes, its devices return to the free set and the queue is re-tried. Jobs that need more devices than currently free **wait**; jobs that need more than the whole pool **fail the batch up front**.
+When a subprocess completes, its devices return to the free set. The scheduler retries the head of the queue under the [device-count constraints](#device-count-constraints).
 
 ### L2 phase xdist fanout per device
 

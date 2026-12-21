@@ -40,7 +40,6 @@ static pthread_key_t g_aicore_profiling_flag_key;
 // aicore_profiling_state.h for the lazy-deref contract.
 static pthread_key_t g_chip_swimlane_aicore_head_slot_key;
 static pthread_key_t g_chip_swimlane_aicore_head_key;
-static pthread_key_t g_aicore_report_epoch_key;
 static pthread_once_t g_tls_once = PTHREAD_ONCE_INIT;
 static pthread_key_t *const g_tls_keys[] = {
     &g_reg_base_key,
@@ -48,7 +47,6 @@ static pthread_key_t *const g_tls_keys[] = {
     &g_aicore_profiling_flag_key,
     &g_chip_swimlane_aicore_head_slot_key,
     &g_chip_swimlane_aicore_head_key,
-    &g_aicore_report_epoch_key,
 };
 static size_t g_tls_key_count = 0;
 static int g_tls_init_result = 0;
@@ -101,13 +99,6 @@ __aicore__ uint32_t get_aicore_profiling_flag() {
     return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(sim_tls_value(g_aicore_profiling_flag_key)));
 }
 
-__aicore__ void set_aicore_report_epoch(uint64_t epoch) {
-    sim_set_tls_value(g_aicore_report_epoch_key, reinterpret_cast<void *>(static_cast<uintptr_t>(epoch)));
-}
-__aicore__ uint64_t get_aicore_report_epoch() {
-    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sim_tls_value(g_aicore_report_epoch_key)));
-}
-
 __aicore__ void set_chip_swimlane_aicore_head_slot(__gm__ uint64_t *slot_ptr) {
     sim_set_tls_value(g_chip_swimlane_aicore_head_slot_key, reinterpret_cast<void *>(slot_ptr));
     sim_set_tls_value(g_chip_swimlane_aicore_head_key, nullptr);  // force lazy resolve on next get
@@ -144,8 +135,8 @@ void aicore_execute(__gm__ Runtime *runtime, int block_idx, CoreType core_type);
 // executor with its original signature.
 extern "C" int aicore_execute_wrapper_checked(
     __gm__ Runtime *runtime, int block_idx, CoreType core_type, uint32_t physical_core_id, uint64_t regs,
-    uint32_t enable_profiling_flag, uint64_t chip_swimlane_aicore_rotation_table, uint64_t report_epoch,
-    SimAdmissionReportFn ready, void *startup
+    uint32_t enable_profiling_flag, uint64_t chip_swimlane_aicore_rotation_table, SimAdmissionReportFn ready,
+    void *startup
 ) {
     SimAicoreTlsBinding state(g_tls_keys);
     int error = initialize_aicore_sim_tls();
@@ -167,7 +158,6 @@ extern "C" int aicore_execute_wrapper_checked(
 
     // Publish per-core profiling state before the executor runs.
     set_aicore_profiling_flag(enable_profiling_flag);
-    set_aicore_report_epoch(report_epoch);
     if (chip_swimlane_aicore_rotation_table != 0) {
         // Stash only the slot pointer; the executor dereferences it via
         // get_chip_swimlane_aicore_head() after observing Phase 2 window-open.

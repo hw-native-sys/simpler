@@ -12,10 +12,12 @@
 namespace {
 struct PredicateConfig : simpler::hbg::ConfigBase {
     bool enabled;
-    explicit PredicateConfig(bool value) :
-        enabled(value) {}
-    uint64_t hash() const { return simpler::hbg::config_hash(enabled); }
-    bool operator==(const PredicateConfig &other) const { return enabled == other.enabled; }
+    uint32_t core_id;
+    PredicateConfig(bool value, uint32_t core) :
+        enabled(value),
+        core_id(core) {}
+    uint64_t hash() const { return simpler::hbg::config_hash(enabled, core_id); }
+    bool operator==(const PredicateConfig &other) const { return enabled == other.enabled && core_id == other.core_id; }
 };
 void body(const GraphTaskArgs &args, const PredicateConfig &config) {
     for (uint32_t stage = 0; stage < 2; ++stage) {
@@ -25,7 +27,7 @@ void body(const GraphTaskArgs &args, const PredicateConfig &config) {
         task.add_scalar(stage);
         task.add_scalar(args.scalar(0));
         WseLaunchSpec launch;
-        launch.placement = {{39, {3 - stage}}};
+        launch.placement = {{config.core_id, {3 - stage}}};
         CoreTaskPredicate predicate;
         predicate.operand.tensor = &args.tensor(2).ref();
         predicate.operand.ndims = 3;
@@ -43,7 +45,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     graph.add_input(args.tensor(0).ref());
     graph.add_inout(args.tensor(1).ref(), args.tensor(2).ref());
     graph.add_scalar(args.scalar(3));
-    const PredicateConfig config(args.scalar<int64_t>(1) != 0);
+    const PredicateConfig config(args.scalar<int64_t>(1) != 0, rt_available_core_count() - 1);
     if (args.scalar<int64_t>(2)) rt_submit_graph(&body, graph, config);
     else body(graph, config);
 }

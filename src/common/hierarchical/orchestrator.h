@@ -37,6 +37,8 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -90,12 +92,17 @@ enum class OrchestratorTestPoint : int32_t {
 // Orchestrator
 // ---------------------------------------------------------------------------
 
+class ParentCancelCleanupFailed : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class Orchestrator {
 public:
     void init(
         TensorMap *tensormap, Ring *allocator, Scope *scope, ReadyQueue *ready_sub_queue,
         NextLevelReadyQueues *ready_next_level_queues, WorkerManager *manager = nullptr,
-        std::function<void()> ready_notify_cb = {}
+        std::function<void()> ready_notify_cb = {}, DirectedSubReadyQueues *targeted_sub_queues = nullptr
     );
 
     // Allocate an intermediate buffer from the Worker's HeapRing (MAP_SHARED, visible to forked child
@@ -136,7 +143,8 @@ public:
     // `worker_id`: exact stable NEXT_LEVEL worker id that runs this task.
     SubmitResult submit_next_level(
         const CallableIdentity &callable, const TaskArgs &args, const CallConfig &config, int32_t worker_id,
-        const std::vector<int32_t> &eligible_worker_ids = {}, const RemoteTaskArgsSidecar &remote_sidecar = {}
+        const std::vector<int32_t> &eligible_worker_ids = {}, const RemoteTaskArgsSidecar &remote_sidecar = {},
+        std::shared_ptr<TaskCompletion> completion = {}
     );
 
     // Submit a group of NEXT_LEVEL tasks: N args -> N worker selections, 1 DAG node.
@@ -148,7 +156,10 @@ public:
     );
 
     // Submit a SUB task by registered callable identity.
-    SubmitResult submit_sub(const CallableIdentity &callable, const TaskArgs &args);
+    SubmitResult submit_sub(
+        const CallableIdentity &callable, const TaskArgs &args, std::optional<int32_t> worker_id = std::nullopt,
+        std::shared_ptr<TaskCompletion> completion = {}
+    );
 
     // Submit a group of SUB tasks: N args -> N workers, 1 DAG node.
     SubmitResult submit_sub_group(const CallableIdentity &callable, const std::vector<TaskArgs> &args_list);
@@ -157,35 +168,10 @@ public:
     RunId begin_run();
 
     /**
-     * Set how many runs may hold a native pipeline-slot lease at once
-     * (`depth`) and how many physically unretired runs may be admitted
-     * (`pending_depth`).
-     *
-     * The two are separate budgets. `depth` bounds a device resource: the
-     * leases handed to the active run and to the first eligible preparable
-     * successor. `pending_depth` bounds only the count of entries in the
-     * admission FIFO, which is host bookkeeping — it is not a byte budget, and
-     * it does not bound terminal runs whose `RunState` a caller has not yet
-     * released.
-     *
-     * `initial_admission_depth` narrows the initial usable prefix without
-     * reducing the identity directory; zero uses all of `depth`. Automatic
-     * admission starts at one until endpoint reports prove further capacity.
-     * `pending_depth == 0` follows that usable prefix. A
-     * positive value below `depth` is legal and simply leaves the successor
-     * role unfillable, because that role needs a second FIFO entry to exist.
-     *
-     * `launch_depth` bounds how many runs may have their device work launched
-     * at once. One — the default — is the serial behaviour: a successor's work
-     * reaches a child only once its predecessor physically retires. Two authorizes the
-     * staged successor of a run whose every dispatch has already reached an
-     * endpoint outcome, so its work reaches the device while the predecessor is
-     * still executing. It cannot exceed `depth`, since a launched run holds a
-     * pipeline lease through its physical execution.
+     * Size the lease pool before admission using the endpoints' common grant.
+     * The FIFO tracks this capacity until endpoint reports refine it.
      */
-    void configure_pipeline_depth(
-        uint32_t depth, uint32_t pending_depth = 0, uint32_t launch_depth = 1, uint32_t initial_admission_depth = 0
-    );
+    void configure_pipeline_depth(uint32_t granted_sets);
 
     /**
      * Narrow or widen what future admissions may take, from what the workers
@@ -222,11 +208,16 @@ public:
     void note_endpoint_capacity(int32_t worker_id, uint32_t sets);
     void close_run_submission(RunId run_id);
     void fail_run_submission(RunId run_id, std::exception_ptr error = nullptr);
+    void request_parent_cancel(RunId run_id);
+    void abandon_parent_cancel(RunId run_id);
+    // Caller holds the scheduler loop lock. Wake waiters without releasing leases.
+    void abandon_from_progress(RunId run_id, std::exception_ptr cause);
     void wait_run_accepted(RunId run_id);
     bool run_accepted(RunId run_id) const;
     void wait_run(RunId run_id);
     bool wait_run_for(RunId run_id, double timeout_seconds);
     bool run_done(RunId run_id) const;
+    bool run_cancel_cleanup_failed(RunId run_id) const;
     // Non-allocating query after endpoint publication, outside admission locks.
     bool run_observation_requested(RunId run_id) const noexcept;
     bool run_failed(RunId run_id) const;
@@ -251,17 +242,8 @@ public:
      */
     void await_run_admission(RunId run_id);
     RunId active_run_id() const;
-    RunId preparable_run_id() const;
 
-    /**
-     * Every FIFO successor that may be prepared beside the active run, in order.
-     *
-     * The same test `preparable_run_id` applies to the first successor, applied
-     * to each one behind it as well: a run is prepared beside the run ahead of
-     * it, so the list stops at the first successor that is not yet PREPARED or
-     * holds no lease. At a granted capacity of two it holds at most the one id
-     * `preparable_run_id` reports.
-     */
+    // All consecutive, leased PREPARED runs behind the active head.
     std::vector<RunId> preparable_run_ids() const;
 
     // Scheduler-only: staging must follow every earlier run's publication on
@@ -269,35 +251,12 @@ public:
     // The scheduler loop mutex keeps RUNNING claims and publication indivisible.
     bool can_stage_run_on_worker(RunId run_id, int32_t worker_id) const;
 
-    /**
-     * Every staged successor authorized to launch early, in FIFO order.
-     *
-     * Each entry needs every run ahead of it to have had all of its dispatches
-     * accepted, and itself to be PREPARED with a lease; the list is bounded by
-     * the configured launch depth. At depth two it holds at most the one id
-     * `early_launch_run_id` reports.
-     */
+    // Preparable successors whose predecessors have all closed submission
+    // and had every dispatch accepted without error, in FIFO order.
     std::vector<RunId> early_launch_run_ids() const;
     // Current normal or early activation permission, from one policy snapshot.
     // Used outside endpoint/admission locks when handing over observation demand.
     bool run_activation_authorized(RunId run_id) const noexcept;
-
-    /**
-     * The staged successor authorized to launch its device work while the
-     * active run is still executing, or INVALID_RUN_ID when there is none.
-     *
-     * Authorization needs all of: a configured launch depth above one; an
-     * active, dispatchable, error-free FIFO head whose every dispatch has
-     * reached an endpoint outcome — so no further dispatch of it can be issued;
-     * and a second FIFO entry that is PREPARED and owns a pipeline lease.
-     *
-     * "Every dispatch reached an outcome" is `submission_closed` *and* a zero
-     * acceptance count *and* not terminal. Neither of the first two alone says
-     * it: the flag closes only the build declaration, and the count reads zero
-     * before anything is published. Terminal is excluded because a failed head
-     * must not open the gate.
-     */
-    RunId early_launch_run_id() const;
 
     /**
      * A run's dispatch reached a child and was staged there.
@@ -366,40 +325,26 @@ private:
     std::function<void()> ready_notify_cb_;
     std::function<void(OrchestratorTestPoint)> test_hook_;
     ReadyQueue *ready_sub_queue_ = nullptr;
+    DirectedSubReadyQueues *targeted_sub_queues_ = nullptr;
     NextLevelReadyQueues *ready_next_level_queues_ = nullptr;
 
     mutable std::mutex runs_mu_;
+    bool cancel_cleanup_failed_ = false;  // Protected by runs_mu_. Only whole-worker teardown can recover.
     std::condition_variable runs_cv_;
     std::unordered_map<RunId, std::shared_ptr<RunState>> runs_;
     std::deque<RunId> run_fifo_;
-    // The standing default, not a layout ceiling: an Orchestrator nobody
-    // configured admits what every Orchestrator admitted before the count could
-    // be requested. `configure_pipeline_depth` carries a granted capacity here
-    // and rebuilds the arena to it, which it may do because it refuses once
-    // admission has started.
     RunResourceArena run_resources_{kDefaultRunResourceSets};
+    // Bounds both unretired FIFO entries and new leases. A shrink leaves
+    // existing leases valid until retirement.
     uint32_t admission_depth_{kDefaultRunResourceSets};
-    // How many non-terminal runs `run_fifo_` may hold. Derived from
-    // `admission_depth_` unless a caller configured it, so the default admits
-    // exactly the runs a lease was available for before the two budgets split.
-    uint32_t pending_run_limit_{kDefaultRunResourceSets};
-    // Whether a caller chose the queue bound. An automatic capacity report
-    // moves the bound it derives, and must not overwrite a figure a caller set.
-    bool pending_run_limit_configured_{false};
     // What each endpoint last reported it can hold, by worker id. Folded by
     // `min` at whole-run retirement: one lease names a slot on every endpoint,
     // so the tightest endpoint is what the context can actually admit. An
-    // endpoint that has never reported is absent and constrains nothing, which
-    // is safe because the depth starts at one and only a fold moves it.
+    // endpoint without a report is absent from the fold. The arena grant
+    // bounds the resulting admission depth.
     std::unordered_map<int32_t, uint32_t> endpoint_capacity_;
-    // How many runs may have their device work launched at once. One is the
-    // serial behaviour, and at one nothing below authorizes an early launch.
-    uint32_t launch_depth_{1};
-    // Which runs were already authorized to launch early. Not the answer to
-    // "who may launch" — that is `early_launch_prefix_locked`, recomputed on
-    // demand — only the comparison that says which transition authorized
-    // someone new and therefore owes the scheduler a wake.
-    std::vector<RunId> early_launch_authorized_;
+    // Only for detecting newly authorized successors and waking the scheduler.
+    RunId last_authorized_successor_{INVALID_RUN_ID};
     RunId next_run_id_{1};
     RunId building_run_id_{INVALID_RUN_ID};
     RunId active_run_id_{INVALID_RUN_ID};
@@ -438,12 +383,8 @@ private:
     /** The tightest endpoint report, or 0 when no endpoint has reported. */
     uint32_t folded_endpoint_capacity_locked() const;
 
-    /**
-     * Hand leases to the two roles that may hold one: the FIFO head and the
-     * first eligible preparable successor. Returns whether any lease was newly
-     * assigned, which is what a caller uses to decide it owes the scheduler a
-     * wake.
-     */
+    // Lease the head and consecutive closed successors in FIFO order.
+    // New leases need a scheduler wake.
     bool refresh_leases_locked();
 
     /**
@@ -473,12 +414,10 @@ private:
      * endpoint's staging event.
      */
     bool refresh_early_launch_locked();
-    /** Callers hold `runs_mu_`; return the first currently authorized successor. */
-    RunId early_launch_first_locked() const;
-    /** Callers hold `runs_mu_`; return the authorized successor after a FIFO index. */
-    RunId early_launch_successor_locked(size_t predecessor_index) const;
-    /** The FIFO prefix authorized to launch early right now; `runs_mu_` is held. */
-    std::vector<RunId> early_launch_prefix_locked() const;
+    bool preparable_locked(const RunState &run) const;
+    // Number of consecutive runs eligible for activation, including the
+    // active head. Both the scheduler and observation path hold runs_mu_.
+    size_t launchable_prefix_size_locked() const;
     void activate_fifo_head();
     void retire_terminal_run(const std::shared_ptr<RunState> &run);
     void retire_execution_if_ready(const std::shared_ptr<RunState> &run);
@@ -503,7 +442,12 @@ private:
         WorkerType worker_type, const CallableIdentity &callable, const CallConfig &config,
         std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids = {},
         std::vector<std::vector<int32_t>> eligible_worker_ids = {},
-        std::vector<RemoteTaskArgsSidecar> remote_sidecars = {}
+        std::vector<RemoteTaskArgsSidecar> remote_sidecars = {}, std::shared_ptr<TaskCompletion> completion = {}
+    );
+    SubmitResult build_task_slot(
+        const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
+        const CallConfig &config, std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids,
+        std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion
     );
 
     // Size, in aligned bytes, an OUTPUT tensor should occupy in the HeapRing.

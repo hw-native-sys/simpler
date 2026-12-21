@@ -27,15 +27,14 @@ task-submit --device auto --device-num 2 --timeout 1200 --max-time 1200 \
   Device consumer and CPU updates across rounds.
 - `run_mx.py`: Host MXFP8 payload with an offset, local MTE gather, Device E8M0
   scales and the existing Device matrix consumer.
-- Add `--staged` to hold two accepted L3 runs; BF16 uses different backings in
-  the two calls, including cold mappings in the first round. Each BF16 invocation
-  has distinct table values, outputs, status and golden checks. A SubWorker socket
-  gate keeps the first L3 run incomplete until the second graph submission returns.
-  Both calls are submitted before waiting, then checked independently. This proves
-  overlapping L3 admission/graph construction, not overlapping child MAP preparation
-  or simultaneous execution of Device kernels. BF16
-  forwards outer HOST/NONE views; MXFP8 uses empty outer args. Both select MAP only
-  in child args.
+- Add `--staged` to submit each pair before waiting on either handle. The two
+  BF16 calls use distinct backings, outputs, status and golden checks. On the
+  first pair a SubWorker gate holds the first run until the second graph has
+  been submitted. This checks overlapping L3 admission with cold mappings.
+  Later pairs reuse the mappings. A child can reclaim idle staging and reduce
+  the next admission grant to one, so those submissions allow backpressure.
+  BF16 forwards outer HOST/NONE views. MXFP8 uses empty outer args. Both
+  select MAP only in child args.
 - `--prepare` compiles without initializing hardware. `--output-prefix` enables
   dependency and chip-swimlane diagnostics for each round.
 

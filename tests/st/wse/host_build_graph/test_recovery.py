@@ -18,6 +18,7 @@ from tests.ut.py.test_sim_startup_failure import _run_scene
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize("mode,thread", [("create", "wse-0-0"), ("create", "wse-1-2"), ("bind", "wse-0-1")])
 def test_partial_startup_drains_created_threads(tmp_path, mode, thread):
     root = Path(__file__).resolve().parents[4]

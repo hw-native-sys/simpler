@@ -85,19 +85,15 @@ class TestPredicatedDispatch(SceneTestCase):
         ],
     }
 
-    # One scheduler owns every core, so both cases isolate predicate routing
-    # and retirement from cross-scheduler ownership changes.
     CASES = [
         {
             "name": "PredicateFalseSkips",
             "platforms": ["a5sim", "a5"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 1},
         },
         {
             "name": "PredicateTrueDispatches",
             "platforms": ["a5sim", "a5"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 2},
         },
     ]

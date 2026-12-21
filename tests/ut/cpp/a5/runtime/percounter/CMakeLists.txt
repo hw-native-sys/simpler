@@ -6,62 +6,36 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+#
 
-set(percounter_wire_header "${SIMPLER_SRC}/a5/runtime/percounter/runtime/scheduler/wire_types.h")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${percounter_wire_header}")
-file(READ "${percounter_wire_header}" percounter_wire_source)
-foreach(capacity IN ITEMS 1 2 4)
-    set(payload_target test_a5_percounter_payload)
-    if(NOT capacity EQUAL 1)
-        string(APPEND payload_target "_x${capacity}")
-    endif()
-    simpler_ut_add_target(NAME ${payload_target}
-        SOURCES test_payload.cpp
-        ARCH a5 RUNTIME percounter
-        INCLUDES
-            ${SIMPLER_SRC}/a5/runtime/percounter/runtime
-            ${SIMPLER_SRC}/a5/runtime/percounter/aicore
-            ${SIMPLER_SRC}/a5/runtime/host_build_graph/runtime
-            ${SIMPLER_SRC}/a5/runtime/host_build_graph/common
-            ${SIMPLER_SRC}/common/host_build_graph
-            ${SIMPLER_SRC}/a5/platform/sim/aicore
-        DEFINES __CPU_SIM SIMPLER_PLATFORM_NAME="a5sim"
-        LABEL no_hardware TIMEOUT 20 PRIVATE_WORKDIR)
-    if(NOT capacity EQUAL 1)
-        # Compile the real protocol at each supported slot capacity. The copy is
-        # regenerated from the source header; production defaults stay unchanged.
-        string(REGEX REPLACE "PERCOUNTER_PENDING_CAPACITY = [0-9]+;"
-            "PERCOUNTER_PENDING_CAPACITY = ${capacity};" capacity_wire_source "${percounter_wire_source}")
-        set(capacity_include "${CMAKE_CURRENT_BINARY_DIR}/x${capacity}")
-        file(CONFIGURE OUTPUT "${capacity_include}/scheduler/wire_types.h"
-            CONTENT "${capacity_wire_source}" @ONLY)
-        target_include_directories(${payload_target} BEFORE PRIVATE "${capacity_include}")
+# Quoted includes in lane_loop.h and calendar_bind.cpp must see the same
+# private headers as the prototype. Stage the unit test's inputs together.
+set(pc_src "${SIMPLER_SRC}/a5/runtime/percounter")
+set(pc_stage "${CMAKE_CURRENT_BINARY_DIR}/runtime_sources")
+file(GLOB_RECURSE headers CONFIGURE_DEPENDS RELATIVE "${A5_HBG_DIR}" "${A5_HBG_DIR}/*.h")
+set(inputs ${headers})
+set(sources)
+foreach(source IN LISTS A5_HBG_CALENDAR_SOURCES)
+    file(RELATIVE_PATH path "${A5_HBG_DIR}" "${source}")
+    list(APPEND inputs "${path}")
+    list(APPEND sources "${pc_stage}/${path}")
+endforeach()
+foreach(path IN LISTS inputs)
+    if(EXISTS "${pc_src}/${path}")
+        configure_file("${pc_src}/${path}" "${pc_stage}/${path}" COPYONLY)
+    else()
+        configure_file("${A5_HBG_DIR}/${path}" "${pc_stage}/${path}" COPYONLY)
     endif()
 endforeach()
 
-simpler_ut_add_target(NAME test_a5_percounter_scalar_memory
-    SOURCES scalar_memory_unprofiled.cpp test_scalar_memory.cpp
-    ARCH a5 RUNTIME percounter
-    INCLUDES
-        ${SIMPLER_SRC}/a5/runtime/percounter/runtime
-        ${SIMPLER_SRC}/a5/runtime/percounter/aicore
-        ${SIMPLER_SRC}/a5/runtime/host_build_graph/runtime
-        ${SIMPLER_SRC}/a5/runtime/host_build_graph/common
-        ${SIMPLER_SRC}/common/host_build_graph
-        ${SIMPLER_SRC}/a5/platform/sim/aicore
-    DEFINES __CPU_SIM SIMPLER_PLATFORM_NAME="a5sim"
-    LABEL no_hardware TIMEOUT 20 PRIVATE_WORKDIR)
+simpler_ut_add_target(NAME test_a5_percounter_calendar_execution ARCH a5 RUNTIME host_build_graph
+    SOURCES test_hbg_calendar_execution.cpp ../host_build_graph/test_hbg_calendar_profile_events.cpp ${sources}
+    INCLUDES_BEFORE "${pc_stage}" "${pc_stage}/aicore" "${pc_stage}/host" "${pc_stage}/runtime"
+    INCLUDES "${SIMPLER_SRC}/a5/platform/sim/aicore"
+    DEFINES __CPU_SIM
+    TIMEOUT 20)
 
-# The final Percounter image owns the kernel vectors and their Scalar tails.
-simpler_ut_add_target(NAME test_a5_percounter_task_image
-    SOURCES test_task_image.cpp
-        ${SIMPLER_SRC}/common/host_build_graph/shared/shared_memory.cpp
-        ${CMAKE_SOURCE_DIR}/support/assert_stubs.cpp
-        ${CMAKE_SOURCE_DIR}/support/unified_log_stubs.cpp
-    ARCH a5 RUNTIME percounter
-    INCLUDES
-        ${SIMPLER_SRC}/a5/runtime/percounter/host/image
-        ${SIMPLER_SRC}/a5/runtime/percounter/runtime
-        ${SIMPLER_SRC}/a5/runtime/host_build_graph/runtime
-        ${SIMPLER_SRC}/a5/runtime/host_build_graph/common
-    LABEL no_hardware TIMEOUT 20 PRIVATE_WORKDIR)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_include_directories(test_a5_percounter_calendar_execution PRIVATE ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu)
+    target_link_options(test_a5_percounter_calendar_execution PRIVATE -Wl,--wrap=sched_yield)
+endif()

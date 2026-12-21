@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Mixed SDMA/COUNTER groups with real peers and shared Graph definitions."""
+"""Mixed SDMA/COUNTER groups with real peers and shared Graphs."""
 
 from copy import deepcopy
 

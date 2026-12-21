@@ -12,6 +12,8 @@
 #include "types.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <stdexcept>
 
 // =============================================================================
@@ -34,6 +36,7 @@ void TaskSlotState::reset() {
     output_keys.clear();
     fanin_producers.clear();
     failure_message.clear();
+    completion.reset();
     worker_type = WorkerType::NEXT_LEVEL;
     callable = CallableIdentity{};
     config = CallConfig{};
@@ -56,6 +59,63 @@ void TaskSlotState::reset() {
         group_first_failure_message.clear();
     }
     group_terminal_count.store(0, std::memory_order_relaxed);
+}
+
+void TaskCompletion::attach() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (attached_) throw std::invalid_argument("TaskCompletion is already attached to a submission");
+    attached_ = true;
+}
+
+bool TaskCompletion::done() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return done_;
+}
+
+bool TaskCompletion::wait(std::optional<double> timeout) const {
+    using Clock = std::chrono::steady_clock;
+    if (timeout && (!std::isfinite(*timeout) || *timeout < 0)) {
+        throw std::invalid_argument("TaskCompletion timeout must be finite and non-negative");
+    }
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!attached_) throw std::logic_error("TaskCompletion has no submission");
+    const auto ready = [this] {
+        return done_;
+    };
+    if (timeout) {
+        const auto now = Clock::now();
+        const auto duration = std::chrono::duration<double>(*timeout);
+        const auto limit = Clock::time_point::max() - now;
+        const auto deadline =
+            duration >= limit ? Clock::time_point::max() : now + std::chrono::duration_cast<Clock::duration>(duration);
+        if (!ready_.wait_until(lock, deadline, ready)) return false;
+    } else {
+        ready_.wait(lock, ready);
+    }
+    if (error_) std::rethrow_exception(error_);
+    return true;
+}
+
+void TaskCompletion::publish(std::exception_ptr error) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (done_) return;
+        error_ = std::move(error);
+        done_ = true;
+    }
+    ready_.notify_all();
+}
+
+void TaskCompletion::succeed() { publish(nullptr); }
+
+void TaskCompletion::fail(std::exception_ptr error) { publish(std::move(error)); }
+
+void TaskCompletion::fail(const std::string &message) {
+    try {
+        throw std::runtime_error(message);
+    } catch (...) {
+        publish(std::current_exception());
+    }
 }
 
 bool try_mark_ready(TaskSlotState &s) {
@@ -83,6 +143,7 @@ std::optional<TaskState> claim_task_failure(TaskSlotState &s, const std::string 
                 current, TaskState::FAILED, std::memory_order_acq_rel, std::memory_order_acquire
             )) {
             s.failure_message.swap(durable_message);
+            if (s.completion) s.completion->fail(s.failure_message);
             // The debt remains set while propagation takes every fallible
             // snapshot for a BUILDING slot. PENDING and READY claims remain
             // exclusively owned by their claimant, so cancellation cannot
@@ -299,4 +360,42 @@ void NextLevelReadyQueues::erase_run(RunId run_id) {
     group_queue_.erase_run(run_id);
     for (const auto &queue : queues_)
         queue->erase_run(run_id);
+}
+
+void DirectedSubReadyQueues::push_single(int32_t worker_id, RunId run_id, TaskSlot slot) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto [it, inserted] = pending_.try_emplace(worker_id);
+    try {
+        it->second.push(run_id, slot);
+    } catch (...) {
+        if (inserted) pending_.erase(it);
+        throw;
+    }
+}
+
+bool DirectedSubReadyQueues::try_pop_single(int32_t worker_id, std::optional<RunId> run_id, TaskSlot &out) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = pending_.find(worker_id);
+    if (it == pending_.end()) return false;
+    const bool found = run_id ? it->second.try_pop(*run_id, out) : it->second.try_pop(out);
+    if (it->second.empty()) pending_.erase(it);
+    return found;
+}
+
+std::vector<int32_t> DirectedSubReadyQueues::pending_worker_ids() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<int32_t> result;
+    result.reserve(pending_.size());
+    for (const auto &entry : pending_)
+        result.push_back(entry.first);
+    return result;
+}
+
+void DirectedSubReadyQueues::erase_run(RunId run_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = pending_.begin(); it != pending_.end();) {
+        it->second.erase_run(run_id);
+        if (it->second.empty()) it = pending_.erase(it);
+        else ++it;
+    }
 }

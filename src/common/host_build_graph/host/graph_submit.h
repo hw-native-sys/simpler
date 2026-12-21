@@ -36,7 +36,7 @@ GraphRecording *active_graph_recording(OrchestratorState *orch);
 // submit_task_common would, but assigns output buffers from the recording's own
 // address space and derives internal fanins from each argument's owner — so
 // no task-table slot, tensormap entry, fanin-pool entry, or upload is produced for
-// it. The resulting Definition is later attached to the outer GRAPH shells already
+// it. The resulting Graph is later attached to the outer GRAPH shells already
 // submitted by the main thread. The returned TaskOutputTensors point into the
 // recording's tensor pool, which is allocated at the cap and never grows, so they
 // stay valid for the rest of the recording.

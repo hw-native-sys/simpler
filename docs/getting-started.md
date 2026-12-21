@@ -19,12 +19,12 @@ file.
 The test framework automatically handles PTO-ISA setup:
 
 1. Reads the required commit from `pto_isa.pin`.
-2. Reuses `build/pto-isa` as-is when it already sits at exactly the pinned
-   commit.
-3. Otherwise (missing, wrong revision, or a dirty working tree) re-clones
-   `build/pto-isa` fresh over HTTPS directly at the pinned commit, rather than
-   `git checkout`-ing over the existing checkout — a checkout aborts on local
-   modifications and would strand the clone at the wrong revision.
+2. Reuses `build/pto-isa` only when the working tree is clean and HEAD
+   matches the pinned commit.
+3. Otherwise, creates a fresh checkout. Self-hosted CI first tries the
+   [runner's local Git cache](ci.md#hardware-classification). A cache hit
+   works offline. Setup uses HTTPS when the cache cannot supply the pin
+   or is disabled.
 4. Passes that managed checkout to the kernel/runtime compilers.
 
 **Automatic Setup (Recommended):**
@@ -227,8 +227,7 @@ class TestVectorExample(SceneTestCase):
     ]
 ```
 
-Omitting `aicpu_thread_num` selects the architecture default. Set it only when
-the workload intentionally requires a particular AICPU thread topology.
+The runtime selects the AICPU thread count from the device topology and workload.
 Programmatic users select the runtime when constructing `Worker` and may pass a
 `CallConfig` to `worker.run()` for the same per-run overrides.
 

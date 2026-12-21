@@ -133,6 +133,7 @@ def run(device_ids: list[int], platform: str = "a2a3") -> int:
 
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         platform=platform,
         runtime="tensormap_and_ringbuffer",
         device_ids=device_ids,

@@ -122,7 +122,7 @@ int supports_successor(void *) { return 1; }
 /**
  * Joined launch, declined.
  *
- * A worker whose contract and launch depth both exceed one is asked this on
+ * A worker granted more than one slot is asked this on
  * every scheduling round, through a call with no null guard. Zero is this
  * fixture's answer: the stubs here implement the ordinary launch path only, and
  * `launch_run_joined_fn_` is reached only once this answers non-zero.
@@ -169,7 +169,7 @@ void finalize_worker(ChipWorker &worker) {
     EXPECT_EQ(worker.device_ctx_, nullptr);
 }
 
-void prime_worker(ChipWorker &worker, unsigned launch_depth = 2) {
+void prime_worker(ChipWorker &worker) {
     g_slots.clear();
     g_complete = {};
     g_launch_rc = {};
@@ -181,15 +181,13 @@ void prime_worker(ChipWorker &worker, unsigned launch_depth = 2) {
     g_finalize_throws = false;
     g_validate_rc = 0;
     g_destroy_calls = 0;
-    worker.launch_depth_ = launch_depth;
     worker.initialized_ = true;
     worker.pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 2, {}};
     // Sized the way `init` sizes it from the resolved contract. Unsized, every
     // lease names a slot the filter has no row for and is refused as stale, so
     // no run in this case would reach the backend at all.
     worker.pipeline_generations_.resize(worker.pipeline_contract_.pipeline_depth);
-    worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), nullptr);
-    worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), nullptr);
+    worker.configure_runtime_storage(worker.pipeline_contract_.pipeline_depth, 64, alignof(std::max_align_t));
     worker.prepare_run_fn_ = prepare_run;
     worker.launch_run_fn_ = launch_run;
     worker.poll_run_fn_ = poll_run;
@@ -281,6 +279,32 @@ TEST(ChipRunLaneCreditBlockTest, ACapacityRefusalLeavesTheRunPreparedRatherThanF
     g_launch_rc[0] = 0;
     g_generation.fetch_add(1);
     EXPECT_TRUE(run.wait_until(std::chrono::steady_clock::now() + std::chrono::seconds(5)) || run.launched());
+    lane.close();
+    finalize_worker(worker);
+}
+
+TEST(ChipRunLaneCreditBlockTest, PeerCancelBeforeCreditRetryRetiresWithoutAnotherSubmission) {
+    ChipWorker worker;
+    prime_worker(worker);
+    ChipRunLane lane(worker);
+    int32_t cancel = 0;
+    int32_t accepted = 0;
+    g_launch_rc[0] = SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
+    auto run =
+        lane.submit(1, host_args(), diagnostic_config(), PipelineSlotLease{0, 0, 321}, 321, 321, &accepted, 1, false);
+    run.bind_peer_cancel(&cancel);
+    run.activate();
+    ASSERT_FALSE(run.launched());
+    ASSERT_EQ(g_events.back(), "launch0");
+    const auto attempts = std::count(g_events.begin(), g_events.end(), "launch0");
+    __atomic_store_n(&cancel, 1, __ATOMIC_RELEASE);
+    g_launch_rc[0] = 0;
+    g_generation.fetch_add(1);
+    EXPECT_THROW(run.wait_until(std::chrono::steady_clock::now() + std::chrono::seconds(1)), std::runtime_error);
+    EXPECT_EQ(accepted, 0);
+    EXPECT_FALSE(run.launched());
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "launch0"), attempts);
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 1);
     lane.close();
     finalize_worker(worker);
 }

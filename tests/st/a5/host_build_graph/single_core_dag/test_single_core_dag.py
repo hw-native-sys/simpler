@@ -11,7 +11,7 @@
 
 import ctypes
 import json
-from collections import Counter
+from collections import defaultdict
 
 import pytest
 import torch
@@ -19,6 +19,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _outputs_dir, _sanitize_for_filename
+from simpler_setup.tools.dfx_output import single_execution_directory
 
 GRAPH_CASES = {
     "chain_64": (0, 64),
@@ -32,7 +33,7 @@ GRAPH_CASES = {
 AUTOMATIC_CASES = {"aic_chain_64", "aiv_chain_64", "mixed_diamond_8"}
 
 
-@pytest.mark.scheduler_mode("resident")
+@pytest.mark.scheduler_mode("calendar")
 @scene_test(level=2, runtime="host_build_graph")
 class TestHbgSingleCoreDag(SceneTestCase):
     RTOL = 0
@@ -111,7 +112,7 @@ class TestHbgSingleCoreDag(SceneTestCase):
         if level == 0:
             return
 
-        record_fields = {"start_cycles", "end_cycles", "run_epoch", "loop_iter", "kind", "tasks_processed", "task_id"}
+        record_fields = {"start_cycles", "end_cycles", "loop_iter", "kind", "tasks_processed", "task_id"}
         for case in self._matching_cases(st_platform, request):
             case_label = _sanitize_for_filename(f"TestHbgSingleCoreDag_{case['name']}")
             matches = [
@@ -121,8 +122,11 @@ class TestHbgSingleCoreDag(SceneTestCase):
             ]
             assert matches, f"no output directory created for {case_label}"
             output_prefix = max(matches, key=lambda path: path.stat().st_mtime_ns)
-            perf_path = output_prefix / "chip_swimlane_records.json"
+            perf_path = single_execution_directory(output_prefix) / "chip_swimlane_records.json"
             raw = json.loads(perf_path.read_text())
+            assert raw["metadata"]["scheduler_model"] == "calendar"
+            end = raw["metadata"]["collection"]["execution_end"]
+            assert end["sequence"] > 0 and end["status"] == 0
             aicore_rows = raw["aicore_tasks"]
             assert aicore_rows, "AICore task records are missing"
             if level >= 2:
@@ -131,12 +135,12 @@ class TestHbgSingleCoreDag(SceneTestCase):
                 scheduler_rows = scheduler_tasks["records"]
                 aicore_by_key = {(int(row[0]), int(row[2])): row for row in aicore_rows}
                 assert {(int(row[0]), int(row[1])) for row in scheduler_rows} == set(aicore_by_key)
-                # HBG stamps both streams from the same host-side run epoch.
-                assert {int(row[6]) for row in aicore_rows} == {int(row[4]) for row in scheduler_rows}
-                for core_id, reg_task_id, dispatch_cycles, finish_cycles, _run_epoch in scheduler_rows:
+                assert all(len(row) == 8 for row in aicore_rows)
+                for core_id, reg_task_id, dispatch_cycles, finish_cycles in scheduler_rows:
                     aicore_row = aicore_by_key[(int(core_id), int(reg_task_id))]
                     assert 0 < dispatch_cycles <= aicore_row[3] <= aicore_row[4] <= finish_cycles
                 assert raw["aicpu_lifecycle_records"], "AICPU lifecycle records are missing"
+                _assert_calendar_events(raw["calendar_task_events"], aicore_rows, level)
             if level < 3:
                 continue
             streams = raw["scheduler_records"]["streams"]
@@ -147,32 +151,39 @@ class TestHbgSingleCoreDag(SceneTestCase):
             records = [record for stream in streams for record in stream["records"]]
             assert all(set(record) == record_fields for record in records)
             assert all(0 < record["start_cycles"] <= record["end_cycles"] for record in records)
-            required_kinds = {"bootstrap", "state_probe", "dispatch", "complete", "idle"}
+            assert all(stream["capture"]["dropped"] == 0 for stream in streams)
             emitted_kinds = {record["kind"] for record in records}
-            assert required_kinds <= emitted_kinds, f"missing Scheduler kinds: {sorted(required_kinds - emitted_kinds)}"
-            assert not ({"resolve", "refill", "worksteal"} & emitted_kinds)
-            profiled_task_ids = {int(row[1]) for row in raw["aicore_tasks"]}
-            launches_by_task = Counter(
-                int(record["task_id"])
-                for record in records
-                if record["kind"] == "dispatch" and record["task_id"] is not None
-            )
-            assert set(launches_by_task) == profiled_task_ids, (
-                "launch records do not cover every profiled task: "
-                f"missing={sorted(profiled_task_ids - set(launches_by_task))} "
-                f"unexpected={sorted(set(launches_by_task) - profiled_task_ids)}"
-            )
-            assert set(launches_by_task.values()) == {1}
-            completions_by_task = Counter(int(record["task_id"]) for record in records if record["kind"] == "complete")
-            assert completions_by_task == launches_by_task, "each execution token needs one completion record"
-            probes_by_task = Counter(int(record["task_id"]) for record in records if record["kind"] == "state_probe")
-            assert probes_by_task == launches_by_task, "each execution token needs one acquisition record"
-            probe_by_task = {int(record["task_id"]): record for record in records if record["kind"] == "state_probe"}
-            launch_by_task = {int(record["task_id"]): record for record in records if record["kind"] == "dispatch"}
-            assert all(
-                probe["end_cycles"] <= launch_by_task[task_id]["start_cycles"]
-                for task_id, probe in probe_by_task.items()
-            )
+            assert {"scalar_window", "scalar_trace_finish"} <= emitted_kinds
+
+
+def _assert_calendar_events(events, aicore_rows, level):
+    assert events["dropped"] == events["unmatched_deferred_updates"] == 0
+    milestones = {"kernel_end", "completion_issue"}
+    if level >= 3:
+        milestones.update(("row_begin", "inputs_ready", "ready", "local_retired"))
+    expected = {(row[0], row[1]) for row in aicore_rows}
+    handoffs = set()
+    by_execution = defaultdict(dict)
+    for event in events["records"]:
+        assert event["block_index"] == 0 and event["block_count"] == 1
+        key = (event["worker_id"], event["task_id"])
+        if event["kind"].startswith("handoff_"):
+            assert level == 2 and key in expected
+            assert 0 < event["cycles"] <= event["end_cycles"]
+            handoffs.add(event["kind"])
+            continue
+        assert event["kind"] not in by_execution[key]
+        by_execution[key][event["kind"]] = event["cycles"]
+    if level == 2:
+        assert "handoff_load_binding" in handoffs
+    assert by_execution.keys() == expected
+    for worker, task, _, start, end, _, _, _ in aicore_rows:
+        timing = by_execution[(worker, task)]
+        assert timing.keys() == milestones
+        assert 0 < start <= end == timing["kernel_end"] <= timing["completion_issue"]
+        if level >= 3:
+            assert 0 < timing["row_begin"] <= timing["inputs_ready"] <= timing["ready"] <= start
+            assert timing["completion_issue"] <= timing["local_retired"]
 
 
 if __name__ == "__main__":

@@ -169,7 +169,7 @@ TEST_F(HbgTensorMapTest, PoolOccupancyOnlyGrows) {
 // A recorder thread empties its map between bodies instead of allocating a new one, so
 // reset() must leave it indistinguishable from a freshly init'd map: nothing found, the
 // whole pool free, and the next body's inserts starting from entry 0. A leftover bucket
-// chain here would give the next Definition a producer the body never had.
+// chain here would give the next Graph a producer the body never had.
 TEST_F(HbgTensorMapTest, ResetLeavesTheMapAsFreshlyInitialized) {
     simpler::hbg::Tensor t = make_test_tensor(0x1000, 256);
     for (int32_t i = 0; i < 8; i++) {

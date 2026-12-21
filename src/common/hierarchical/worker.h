@@ -87,10 +87,13 @@ public:
     // the Python child loop.
     // `child_pid` is the forked child servicing `mailbox`, or -1 when the
     // caller owns no waitable child.
-    void
-    add_worker(WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1);
+    void add_worker(
+        WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
+        bool supports_cohort_prepare = false
+    );
     void add_next_level_worker(
-        int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1
+        int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
+        bool supports_cohort_prepare = false
     );
 
     // Register a REMOTE_L3 endpoint only after its session runner completed
@@ -106,20 +109,24 @@ public:
     );
     void add_remote_l3_mpi(
         int32_t worker_id, uint64_t session_id, const std::string &transport_name,
-        const std::shared_ptr<class MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s
+        const std::shared_ptr<class MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
+        int32_t remote_worker_level = 3, bool stage_l3_host_buffers = false, bool stage_l2_host_none = false
     );
+
+    void set_transport_progress(std::shared_ptr<SchedulerTransportProgress> progress);
 
     // Start the scheduler thread. Must be called AFTER the parent has forked
     // any child workers — init() spins up threads in the parent that would
     // otherwise be accidentally inherited across fork.
     void init();
 
-    void configure_pipeline_depth(
-        uint32_t depth, uint32_t pending_depth = 0, uint32_t launch_depth = 1, uint32_t initial_admission_depth = 0
-    ) {
+    void configure_pipeline_depth(uint32_t granted_sets) {
         if (initialized_) throw std::logic_error("Worker: configure_pipeline_depth after init");
-        orchestrator_.configure_pipeline_depth(depth, pending_depth, launch_depth, initial_admission_depth);
+        orchestrator_.configure_pipeline_depth(granted_sets);
     }
+
+    // Stop new dispatches while keeping child control endpoints available for terminal recovery.
+    void stop_dispatch_for_close() { scheduler_.stop_dispatch_for_close(); }
 
     // Shut down the Scheduler thread and release resources.
     void close();
@@ -211,6 +218,12 @@ public:
         return manager_.control_remote_domain(worker_id, control_name, command_bytes, group_target);
     }
 
+    std::vector<uint8_t> remote_l2_memory_control(
+        int worker_id, remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes
+    ) {
+        return manager_.control_remote_l2_memory(worker_id, control_name, command_bytes);
+    }
+
     // Device memory on a next-level worker. The Worker is the sole owner of buffer lifecycle; the
     // Python Orchestrator's malloc/free/copy are thin wrappers that route back here. Each resolves
     // the target worker thread and forwards to its control-plane op (CTRL_MALLOC / FREE / COPY).
@@ -254,9 +267,9 @@ public:
     }
     std::vector<ControlResult> broadcast_control_all(
         WorkerType type, uint64_t sub_cmd, const void *payload, size_t payload_size, const uint8_t *digest,
-        double timeout_s
+        double timeout_s, const std::vector<int32_t> &selected = {}
     ) {
-        return manager_.broadcast_control_all(type, sub_cmd, payload, payload_size, digest, timeout_s);
+        return manager_.broadcast_control_all(type, sub_cmd, payload, payload_size, digest, timeout_s, selected);
     }
 
 private:
@@ -278,7 +291,9 @@ private:
     // FIFO whose head launches only when every requested worker is idle.
     NextLevelReadyQueues ready_next_level_queues_;
     ReadyQueue ready_sub_queue_;
+    DirectedSubReadyQueues targeted_sub_queues_;
     Orchestrator orchestrator_;
+    std::shared_ptr<SchedulerTransportProgress> transport_progress_;
     Scheduler scheduler_;
     WorkerManager manager_;
 };

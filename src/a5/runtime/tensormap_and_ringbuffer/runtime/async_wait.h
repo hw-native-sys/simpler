@@ -17,12 +17,11 @@
 
 #include "aicpu/platform_regs.h"
 #include "backend/rdma/rdma_completion_scheduler.h"
-#include "backend/sdma/sdma_completion_scheduler.h"
-#include "backend/urma/urma_completion_scheduler.h"
 #include "intrinsic.h"
 #include "aicore_completion_mailbox.h"
 #include "completion_token.h"
-#include "platform_comm/ccu/ccu_completion.h"
+#include "comm/async/arch_backends.h"
+#include "platform_comm/async/io.h"
 #include "runtime_types.h"
 #include "common/unified_log.h"
 
@@ -36,16 +35,6 @@ inline constexpr int32_t MAX_ASYNC_WAITS = 64;
 // functions in aicore_completion_mailbox.h. This file only holds the
 // application layer: translating drained messages into wait-list state.
 
-struct CompletionCondition;
-
-using CompletionPollFn = CompletionPollResult (*)(const CompletionCondition &);
-using CompletionRetireFn = void (*)(CompletionCondition &);
-
-struct CompletionBackendOps {
-    CompletionPollFn poll;
-    CompletionRetireFn retire;
-};
-
 struct CompletionCondition {
     AsyncEngine engine{ASYNC_ENGINE_SDMA};
     int32_t completion_type{COMPLETION_TYPE_COUNTER};
@@ -58,92 +47,101 @@ struct CompletionCondition {
 
     CompletionPollResult test() const;
     void retire();
+    // Two conditions share one completion resource. SDMA keys on the post-done
+    // record address; URMA keys on the workspace handle and queue row. COUNTER,
+    // RDMA and CCU never merge.
+    bool same_group(const CompletionCondition &other) const;
+
+    // This condition's target is at least as late as `other`'s on the same
+    // resource. URMA compares both the CQE and WQ watermarks; SDMA compares the
+    // post-done id.
+    bool covers(const CompletionCondition &other) const;
+
+    // Replace this condition's target with a later one from the same resource.
+    // The resource key fields stay untouched because same_group() already
+    // matched them.
+    void take_later_target(const CompletionCondition &later);
 };
 
-// Per-completion-type ops. SDMA_EVENT_RECORD detail lives in
-// backend/sdma/sdma_completion_scheduler.h; the op wrappers below are thin
-// glue mapping CompletionCondition.addr into the backend's raw-addr helpers.
-inline CompletionPollResult counter_poll_op(const CompletionCondition &cond) {
-    if (cond.counter_addr == nullptr) {
-        return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
+struct TmrPollEnv {
+    pto2::rdma_backend::LogFailedCqe on_cqe_error;
+};
+
+inline bool CompletionCondition::same_group(const CompletionCondition &other) const {
+    if (completion_type != other.completion_type) return false;
+    switch (completion_type) {
+    case COMPLETION_TYPE_URMA_EVENT_HANDLE:
+        return backend_cookie == other.backend_cookie && (addr >> 32) == (other.addr >> 32);
+    case COMPLETION_TYPE_SDMA_EVENT_RECORD:
+        return addr == other.addr;
+    default:
+        return false;
     }
-    return {
-        *cond.counter_addr >= cond.expected_value ? CompletionPollState::READY : CompletionPollState::PENDING,
-        SIMPLER_ERROR_NONE
-    };
 }
 
-inline void counter_retire_op(CompletionCondition & /*cond*/) {}
-
-inline CompletionPollResult sdma_event_record_poll_op(const CompletionCondition &cond) {
-    return poll_sdma_post_done_record(cond.addr, cond.backend_cookie);
+inline bool CompletionCondition::covers(const CompletionCondition &other) const {
+    if (completion_type != other.completion_type) return false;
+    switch (completion_type) {
+    case COMPLETION_TYPE_URMA_EVENT_HANDLE: {
+        const uint32_t bb = static_cast<uint32_t>(addr);
+        const uint32_t other_bb = static_cast<uint32_t>(other.addr);
+        if (!simpler::comm::async::urma::has_reached(expected_value, other.expected_value) ||
+            !simpler::comm::async::urma::has_reached(bb, other_bb)) {
+            return false;
+        }
+        // Each additional CQE must advance at least one SQ basic block. If the
+        // deltas disagree, keep the pair separate so poll_row can reject the
+        // inconsistent target instead of folding it away.
+        return (expected_value - other.expected_value) <= (bb - other_bb);
+    }
+    case COMPLETION_TYPE_SDMA_EVENT_RECORD:
+        return backend_cookie >= other.backend_cookie;
+    default:
+        return false;
+    }
 }
 
-inline void sdma_event_record_retire_op(CompletionCondition &cond) {
-    retire_sdma_post_done_record(cond.addr, cond.backend_cookie);
-}
-
-inline CompletionPollResult urma_event_handle_poll_op(const CompletionCondition &cond) {
-    return pto2::urma_backend::poll_urma_event_handle(cond.addr, cond.backend_cookie, cond.expected_value);
-}
-
-inline void urma_event_handle_retire_op(CompletionCondition &cond) {
-    pto2::urma_backend::retire_urma_event_handle(cond.addr, cond.backend_cookie);
-}
-
-inline CompletionPollResult rdma_event_handle_poll_op(const CompletionCondition &cond) {
-    return pto2::rdma_backend::poll_rdma_event_handle(cond.addr, cond.backend_cookie);
-}
-
-inline void rdma_event_handle_retire_op(CompletionCondition &cond) {
-    pto2::rdma_backend::retire_rdma_event_handle(cond.addr, cond.backend_cookie);
-}
-
-inline CompletionPollResult ccu_poll_op(const CompletionCondition &cond) {
-    const auto result = simpler::ccu::poll_completion(cond.addr, cond.backend_cookie);
-    if (result.state == simpler::ccu::CompletionPollState::pending)
-        return {CompletionPollState::PENDING, SIMPLER_ERROR_NONE};
-    if (result.state == simpler::ccu::CompletionPollState::ready)
-        return {CompletionPollState::READY, SIMPLER_ERROR_NONE};
-    LOG_ERROR(
-        "CCU completion failed: event=0x%llx mask=%llu native_error=%lld", static_cast<unsigned long long>(cond.addr),
-        static_cast<unsigned long long>(cond.backend_cookie), static_cast<long long>(result.native_error)
-    );
-    return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
-}
-
-inline void ccu_retire_op(CompletionCondition & /*cond*/) {}
-
-inline const CompletionBackendOps *completion_backend_ops_for(int completion_type) {
-    static const CompletionBackendOps kOps[] = {
-        {counter_poll_op, counter_retire_op},                      // COMPLETION_TYPE_COUNTER = 0
-        {sdma_event_record_poll_op, sdma_event_record_retire_op},  // COMPLETION_TYPE_SDMA_EVENT_RECORD = 1
-        {urma_event_handle_poll_op, urma_event_handle_retire_op},  // COMPLETION_TYPE_URMA_EVENT_HANDLE = 2
-        {rdma_event_handle_poll_op, rdma_event_handle_retire_op},  // COMPLETION_TYPE_RDMA_EVENT_HANDLE = 3
-        {ccu_poll_op, ccu_retire_op},                              // COMPLETION_TYPE_CCU = 4
-    };
-    constexpr int kOpsCount = static_cast<int>(sizeof(kOps) / sizeof(kOps[0]));
-    if (completion_type < 0 || completion_type >= kOpsCount) return nullptr;
-    return &kOps[completion_type];
+inline void CompletionCondition::take_later_target(const CompletionCondition &later) {
+    addr = later.addr;
+    expected_value = later.expected_value;
+    backend_cookie = later.backend_cookie;
+    counter_addr = later.counter_addr;
 }
 
 inline CompletionPollResult CompletionCondition::test() const {
     if (satisfied) {
         return {CompletionPollState::READY, SIMPLER_ERROR_NONE};
     }
-    const CompletionBackendOps *ops = completion_backend_ops_for(completion_type);
-    if (ops == nullptr || ops->poll == nullptr) {
+    if (completion_type == COMPLETION_TYPE_COUNTER && counter_addr == nullptr) {
         return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
     }
-    return ops->poll(*this);
+    simpler::comm::async::HostAtomicIo io;
+    simpler::comm::async::CompletionToken token;
+    token.addr = addr;
+    token.expected_value = expected_value;
+    token.engine = static_cast<uint32_t>(engine);
+    token.completion_type = completion_type;
+    token.backend_cookie = backend_cookie;
+    const auto result = simpler::comm::async::poll_completion(token, io, TmrPollEnv{});
+    if (result.state == CompletionPollState::FAILED) {
+        LOG_ERROR(
+            "async completion failed: type=%d engine=%u addr=0x%llx cookie=%llu expected=%u error=%d", completion_type,
+            static_cast<unsigned>(engine), static_cast<unsigned long long>(addr),
+            static_cast<unsigned long long>(backend_cookie), expected_value, result.error_code
+        );
+    }
+    return result;
 }
 
 inline void CompletionCondition::retire() {
     if (retired) return;
-    const CompletionBackendOps *ops = completion_backend_ops_for(completion_type);
-    if (ops != nullptr && ops->retire != nullptr) {
-        ops->retire(*this);
-    }
+    simpler::comm::async::CompletionToken token;
+    token.addr = addr;
+    token.expected_value = expected_value;
+    token.engine = static_cast<uint32_t>(engine);
+    token.completion_type = completion_type;
+    token.backend_cookie = backend_cookie;
+    simpler::comm::async::retire_completion(token, TmrPollEnv{});
     retired = true;
 }
 
@@ -319,6 +317,68 @@ struct AsyncWaitList {
         AsyncWaitEntry &entry, uint64_t addr, uint64_t backend_cookie, uint32_t expected_value, AsyncEngine engine,
         int32_t completion_type, int32_t &error_code
     ) {
+        // Merge only the backends whose poll is expensive enough to pay for
+        // the append-time scan. COUNTER/RDMA/CCU keep the baseline append:
+        // their poll is a single load+compare, or has no measured benefit.
+        const bool mergeable = completion_type == COMPLETION_TYPE_SDMA_EVENT_RECORD ||
+                               completion_type == COMPLETION_TYPE_URMA_EVENT_HANDLE;
+
+        // Fast path: non-mergeable backends append identically to the baseline,
+        // so a one-load backend pays no scan and no temporary condition.
+        if (!mergeable) {
+            if (entry.condition_count >= MAX_COMPLETIONS_PER_TASK) {
+                error_code = SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
+                return false;
+            }
+            CompletionCondition &cond = entry.conditions[entry.condition_count++];
+            cond.engine = engine;
+            cond.completion_type = completion_type;
+            cond.satisfied = false;
+            cond.retired = false;
+            cond.addr = addr;
+            cond.backend_cookie = backend_cookie;
+            cond.counter_addr = completion_type == COMPLETION_TYPE_COUNTER ?
+                                    reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(addr)) :
+                                    nullptr;
+            cond.expected_value = expected_value;
+            entry.waiting_completion_count++;
+            return true;
+        }
+
+        CompletionCondition incoming;
+        incoming.engine = engine;
+        incoming.completion_type = completion_type;
+        incoming.satisfied = false;
+        incoming.retired = false;
+        incoming.addr = addr;
+        incoming.backend_cookie = backend_cookie;
+        incoming.counter_addr = nullptr;
+        incoming.expected_value = expected_value;
+
+        for (int32_t i = 0; i < entry.condition_count; ++i) {
+            CompletionCondition &existing = entry.conditions[i];
+            if (!existing.same_group(incoming)) continue;
+
+            if (existing.covers(incoming)) {
+                // The existing target already covers this request. It needs
+                // no slot: when the existing condition retires, this request
+                // is known complete.
+                return true;
+            }
+            if (incoming.covers(existing)) {
+                if (!existing.satisfied) {
+                    // Fold the later target into the pending slot.
+                    existing.take_later_target(incoming);
+                    return true;
+                }
+                // The slot already retired. Do not resurrect it; keep
+                // scanning in case another slot for this resource is still
+                // pending, otherwise append a new one.
+                continue;
+            }
+            // Incomparable watermarks on the same resource: do not merge.
+        }
+
         if (entry.condition_count >= MAX_COMPLETIONS_PER_TASK) {
             error_code = SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
             return false;

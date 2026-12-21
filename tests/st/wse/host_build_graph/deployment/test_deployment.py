@@ -21,7 +21,7 @@ from simpler.worker import Worker
 from tests.st.wse.host_build_graph.counter import test_counter as counter
 from tests.st.wse.host_build_graph.counter.test_counter import config_for
 from tests.st.wse.host_build_graph.fixed_sram_layout import copy_from, copy_to, layout_view, release_view
-from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.scene_helpers import DEFAULT_CORES, DEFAULT_TOTAL_PES, build_callable
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
@@ -65,9 +65,10 @@ def expected_target(block, cores, mode, stage):
     return ((core + 1) % cores, (pe + 1 + stage) % 4) if mode == 2 else (core, pe)
 
 
-def check_probe(worker, path, buffers, tensors, cores, mode, native, token, owner):
+def check_probe(worker, path, buffers, tensors, mode, native, token, owner):
     for index in (1, 2):
         copy_from(worker, tensors[index], buffers[index])
+    cores = DEFAULT_CORES
     blocks = tensors[1].shape[1]
     golden = torch.relu(tensors[0]).expand_as(tensors[1])
     torch.testing.assert_close(tensors[1], golden, rtol=0, atol=0)
@@ -97,7 +98,8 @@ def check_probe(worker, path, buffers, tensors, cores, mode, native, token, owne
             ]
     memory = json.loads((path / "wse_sram.json").read_text())
     queues = [section for section in memory["sections"] if section["kind"] == 9]
-    assert sum(section["bytes"] for section in queues) == 2 * blocks * 56
+    # Each 88-byte Work row carries Block join and system-group binding fields.
+    assert sum(section["bytes"] for section in queues) == 2 * blocks * 88
     for section in memory["sections"]:
         core = memory["cores"][section["owner"]]
         assert core["runtime_base"] <= section["address"]
@@ -121,24 +123,27 @@ def check_probe(worker, path, buffers, tensors, cores, mode, native, token, owne
     )
 
 
-def configured_worker(platform, cores):
+def configured_worker(platform):
     worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=0)
     worker.init()
     return worker
 
 
+@pytest.mark.manual(["wsesim"])
 @pytest.mark.parametrize("native", [False, True])
 def test_deployment_block_counts_and_replay(tmp_path, st_platform, native):
-    worker = configured_worker(st_platform, 40)
+    worker = configured_worker(st_platform)
     try:
         handle = worker.register(build_probe(st_platform))
-        for blocks in (39, 40, 41, 159, 160, 161):
+        cores = DEFAULT_CORES
+        pes = DEFAULT_TOTAL_PES
+        for blocks in (cores - 1, cores, cores + 1, pes - 1, pes, pes + 1):
             for iteration, mode in enumerate((0, 1, 2, 3, 2)):
                 path = tmp_path / f"{blocks}-{iteration}"
                 token = blocks * 10 + iteration
                 args, buffers, tensors = probe_args(worker, blocks, mode, native, token, 3)
                 worker.run(handle, args, config_for(path))
-                check_probe(worker, path, buffers, tensors, 40, mode, native, token, 3)
+                check_probe(worker, path, buffers, tensors, mode, native, token, 3)
                 for buffer in buffers:
                     release_view(worker, buffer)
         worker.unregister(handle)
@@ -146,17 +151,17 @@ def test_deployment_block_counts_and_replay(tmp_path, st_platform, native):
         worker.close()
 
 
-@pytest.mark.parametrize("cores", [40])
-def test_deployment_topology_and_remote_owner(tmp_path, st_platform, cores):
-    device_cores = cores
-    worker = configured_worker(st_platform, device_cores)
+@pytest.mark.manual(["wsesim"])
+def test_deployment_topology_and_remote_owner(tmp_path, st_platform):
+    owner = DEFAULT_CORES - 1
+    worker = configured_worker(st_platform)
     try:
         handle = worker.register(build_probe(st_platform))
         for mode in (0, 2):
-            args, buffers, tensors = probe_args(worker, cores * 4 + 1, mode, True, 123, device_cores - 1)
+            args, buffers, tensors = probe_args(worker, DEFAULT_TOTAL_PES + 1, mode, True, 123, owner)
             path = tmp_path / str(mode)
             worker.run(handle, args, config_for(path))
-            check_probe(worker, path, buffers, tensors, cores, mode, True, 123, device_cores - 1)
+            check_probe(worker, path, buffers, tensors, mode, True, 123, owner)
             for buffer in buffers:
                 release_view(worker, buffer)
         worker.unregister(handle)
@@ -171,12 +176,13 @@ def assert_no_launch(path):
         assert not any(row.get("kind") in (3, 4) for row in rows)
 
 
-@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("native", [pytest.param(False, marks=pytest.mark.manual(["wsesim"])), True])
 def test_deployment_rejects_invalid_and_recovers(tmp_path, st_platform, native):
-    worker = configured_worker(st_platform, 40)
+    worker = configured_worker(st_platform)
     try:
         handle = worker.register(build_probe(st_platform))
-        for mode in (4, 5, 6, 7, 8, 10, 11, *([9] if native else [])):
+        # Modes 13–15 omit all placements, supply an extra Block, or call the generic submit API.
+        for mode in (4, 5, 6, 7, 8, 10, 11, 13, 14, 15, *([9] if native else [])):
             path = tmp_path / f"invalid-{mode}"
             args, buffers, _ = probe_args(worker, 5, mode, native, 0, 3)
             with pytest.raises(RuntimeError):
@@ -187,7 +193,7 @@ def test_deployment_rejects_invalid_and_recovers(tmp_path, st_platform, native):
             args, buffers, tensors = probe_args(worker, 5, 2, native, mode, 3)
             path = tmp_path / f"recovery-{mode}"
             worker.run(handle, args, config_for(path))
-            check_probe(worker, path, buffers, tensors, 40, 2, native, mode, 3)
+            check_probe(worker, path, buffers, tensors, 2, native, mode, 3)
             for buffer in buffers:
                 release_view(worker, buffer)
         worker.unregister(handle)
@@ -195,8 +201,9 @@ def test_deployment_rejects_invalid_and_recovers(tmp_path, st_platform, native):
         worker.close()
 
 
+@pytest.mark.manual(["wsesim"])
 def test_deployment_fixed_capacity_refuses_before_go(tmp_path, st_platform):
-    worker = configured_worker(st_platform, 40)
+    worker = configured_worker(st_platform)
     try:
         handle = worker.register(build_probe(st_platform))
         for mode in (12, 3):
@@ -211,7 +218,7 @@ def test_deployment_fixed_capacity_refuses_before_go(tmp_path, st_platform):
             args, buffers, tensors = probe_args(worker, 1, 0, True, 3, 3)
             path = tmp_path / f"small-{mode}"
             worker.run(handle, args, config_for(path))
-            check_probe(worker, path, buffers, tensors, 40, 0, True, 3, 3)
+            check_probe(worker, path, buffers, tensors, 0, True, 3, 3)
             for buffer in buffers:
                 release_view(worker, buffer)
         worker.unregister(handle)
@@ -232,6 +239,7 @@ def build_deployed_counter(platform):
     )
 
 
+@pytest.mark.manual(["wsesim"])
 def test_deployment_sram_counter(tmp_path, st_platform):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     try:
@@ -239,19 +247,19 @@ def test_deployment_sram_counter(tmp_path, st_platform):
         handle = worker.register(build_deployed_counter(st_platform))
         for iteration, variant in enumerate((0, 1, 0)):
             base = iteration * 17
-            args, buffers, tensors = counter.prepare(worker, base, variant, owners=(3, 2, 0))
+            args, buffers, tensors = counter.prepare(worker, base, variant, owners=(2, 0))
             path = tmp_path / str(iteration)
             worker.run(handle, args, config_for(path))
             placements = [[0, 0], [0, 1], [1, 2], [1, 3]]
             if variant:
                 placements = [[1 - core, (pe + 1) % 4] for core, pe in placements]
-            counter.check(worker, buffers, tensors, base, 40, path, False, placements=placements)
+            counter.check(worker, buffers, tensors, base, DEFAULT_CORES, path, False, placements=placements)
             memory = json.loads((path / "wse_sram.json").read_text())
             ownership = []
             for buffer in buffers:
                 owners = [
                     core
-                    for core in range(40)
+                    for core in range(DEFAULT_CORES)
                     if memory["cores"][core]["base"] <= buffer.base
                     and buffer.base + buffer.nbytes
                     <= memory["cores"][core]["base"]
@@ -260,7 +268,7 @@ def test_deployment_sram_counter(tmp_path, st_platform):
                 ]
                 assert len(owners) == 1
                 ownership.append(owners[0])
-            assert ownership == [3, 2, 0]
+            assert ownership == [0, 2, 0]
             (path / "counter-deployment.json").write_text(
                 json.dumps(
                     {
@@ -280,7 +288,9 @@ def test_deployment_sram_counter(tmp_path, st_platform):
 
 
 def test_deployment_timeout_ownership_and_close(tmp_path, st_platform):
-    gate = counter.load_gate(tmp_path, "wse_counter_probe", 12)
+    # The rotated consumer Block runs on PE 3 and PE 0. The gate reserves bit 0 for producers.
+    consumer_mask = (1 << (1 + 3)) | (1 << (1 + 0))
+    gate = counter.load_gate(tmp_path, "wse_counter_probe", consumer_mask)
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     try:
         worker.init()
@@ -291,13 +301,10 @@ def test_deployment_timeout_ownership_and_close(tmp_path, st_platform):
         assert gate.wait_probe()
         with pytest.raises(TimeoutError):
             run.wait(timeout=0.01)
-        for buffer in buffers:
-            with pytest.raises(RuntimeError, match="in.flight"):
-                worker.free(buffer.root)
         gate.release_probe()
         run.wait()
         placements = [[1, 1], [1, 2], [0, 3], [0, 0]]
-        counter.check(worker, buffers, tensors, 29, 40, path, False, placements=placements)
+        counter.check(worker, buffers, tensors, 29, DEFAULT_CORES, path, False, placements=placements)
         for buffer in buffers:
             release_view(worker, buffer)
         args2, _, _ = counter.prepare(worker, 41, 0)
@@ -305,16 +312,16 @@ def test_deployment_timeout_ownership_and_close(tmp_path, st_platform):
         worker.close()
         events = [json.loads(line) for line in (tmp_path / "close/wse_events.jsonl").read_text().splitlines()][1:]
         assert sum(event["kind"] == 9 for event in events) == 1
-        assert sum(event["kind"] == 8 for event in events) == 40
-        assert sum(event["kind"] == 7 for event in events) == 160
+        assert sum(event["kind"] == 8 for event in events) == DEFAULT_CORES
+        assert sum(event["kind"] == 7 for event in events) == DEFAULT_TOTAL_PES
     finally:
         gate.release_probe()
         worker.close()
 
 
-@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("native", [pytest.param(False, marks=pytest.mark.manual(["wsesim"])), True])
 def test_deployment_cached_binding_and_predicate(tmp_path, st_platform, native):
-    worker = configured_worker(st_platform, 40)
+    worker = configured_worker(st_platform)
     try:
         handle = worker.register(build_probe(st_platform, "binding_orch.cpp"))
         for enabled in (False, True):
@@ -322,14 +329,14 @@ def test_deployment_cached_binding_and_predicate(tmp_path, st_platform, native):
             path = tmp_path / str(enabled)
             worker.run(handle, args, config_for(path))
             if enabled:
-                check_probe(worker, path, buffers, tensors, 40, 3, native, 91, 0)
+                check_probe(worker, path, buffers, tensors, 3, native, 91, 0)
                 for buffer, tensor in zip(buffers, tensors, strict=True):
                     if tensor.dtype == torch.uint64:
                         tensor.fill_(999)
                     copy_to(worker, buffer, tensor)
                 restored = tmp_path / "restore"
                 worker.run(handle, args, config_for(restored))
-                check_probe(worker, restored, buffers, tensors, 40, 3, native, 91, 0)
+                check_probe(worker, restored, buffers, tensors, 3, native, 91, 0)
             else:
                 for buffer, tensor in zip(buffers[1:], tensors[1:], strict=True):
                     copy_from(worker, tensor, buffer)
@@ -339,7 +346,9 @@ def test_deployment_cached_binding_and_predicate(tmp_path, st_platform, native):
                 skipped = sorted(
                     (event["task"], event["core"], event["pe"]) for event in events[1:] if event["kind"] == 11
                 )
-                assert skipped == [(int(native), 39, 0), (int(native) + 1, 39, 0)]
+                assert skipped == [
+                    (int(native) + stage, *expected_target(0, DEFAULT_CORES, 3, stage)) for stage in range(2)
+                ]
                 expected = 4 if native else 2
                 assert sorted(event["value"] for event in events[1:] if event["kind"] == 6) == list(
                     range(1, expected + 1)

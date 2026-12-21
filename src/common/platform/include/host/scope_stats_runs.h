@@ -30,6 +30,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <optional>
@@ -37,6 +38,7 @@
 #include <vector>
 
 #include "common/scope_stats.h"
+#include "common/dfx_execution.h"
 #include "host/chip_swimlane_runs.h"
 #include "host/diagnostic_run_credit.h"
 #include "host/scope_stats_capacity.h"
@@ -61,7 +63,7 @@ static_assert(kRecordsPerBlock > 0, "a record block must hold at least one recor
 /**
  * Values owned by one artifact. Retained runs take counters from their completed
  * terminal bank and capacities from the immutable host binding admitted into
- * their epoch slot. The default path copies both from the shared header while
+ * their recording slot. The default path copies both from the shared header while
  * the run still holds its execution claim. `valid` requires checked terminal
  * accounting; it is not permission to read the current shared header.
  */
@@ -155,7 +157,22 @@ struct Collection {
     uint64_t received{0};
     uint64_t retained{0};
     bool recorded_window{false};
+    uint64_t execution_sequence{0};
+    int32_t execution_status{0};
+    uint64_t execution_dropped_records{0};
 };
+
+struct ExecutionReceipt {
+    RecordBlocks records;
+    uint64_t received_buffers{0};
+    uint64_t retired_buffers{0};
+    uint64_t received_records{0};
+    uint64_t retired_records{0};
+    uint64_t retained_records{0};
+};
+
+inline constexpr size_t kExecutionReceiptBytes =
+    sizeof(std::pair<const uint64_t, ExecutionReceipt>) + 4 * sizeof(void *);
 
 /**
  * One run's whole artifact, owned by the writer thread once it is handed over.
@@ -164,7 +181,7 @@ struct Collection {
  * mutate and nothing the device can still write.
  */
 struct RunExport {
-    uint64_t run_epoch{0};
+    uint64_t recording_key{0};
     std::optional<CapacityMetadata> aggregate_capacities;
     /** The export slot this run holds until its artifact is published. */
     size_t slot{0};
@@ -172,6 +189,13 @@ struct RunExport {
     DeviceSnapshot device{};
     Collection collection{};
     RecordBlocks records{};
+    std::map<uint64_t, ExecutionReceipt> executions;
+    size_t execution_metadata_bytes{0};
+
+    size_t release() noexcept {
+        executions.clear();
+        return records.release() + std::exchange(execution_metadata_bytes, 0);
+    }
 };
 
 /**

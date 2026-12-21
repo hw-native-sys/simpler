@@ -22,6 +22,12 @@ macro(a2a3_platform_case src)
         LABEL no_hardware ${ARGN})
 endmacro()
 
+# The host compiler ignores the device entry's [[block_local]] storage attribute.
+a2a3_platform_case(test_aiv_launch_mask.cpp
+    ARCH a2a3 RUNTIME tensormap_and_ringbuffer
+    COMPILE_OPTIONS -Wno-attributes
+    INCLUDES ${SIMPLER_SRC}/a2a3/platform ${SIMPLER_SRC}/a2a3/platform/sim/aicore)
+
 # aicpu_affinity_select.cpp holds the arithmetic half of the probe and reaches
 # for neither CANN nor libdl, so it compiles here as-is; its sibling
 # aicpu_topology_probe.cpp owns the driver queries and includes ascend_hal.h,
@@ -41,5 +47,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 else()
     simpler_ut_exclude_case(test_thread_scheduling.cpp)
 endif()
+
+# SDMA submit.h includes PTO SDMA request types.
+simpler_ut_includes(a2a3 tensormap_and_ringbuffer host _async_backend_pto)
+get_property(_pto_root GLOBAL PROPERTY SIMPLER_UT_PTO_ISA_ROOT)
+a2a3_platform_case(test_async_backends.cpp
+    INCLUDES "${_pto_root}/include" "${_pto_root}/pkg_inc")
+
+# In-die submit.h includes the pinned PTO RDMA request types.
+a2a3_platform_case(test_rdma_in_die_submit.cpp
+    INCLUDES "${_pto_root}/include" "${_pto_root}/pkg_inc"
+        "${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/runtime")
 
 simpler_ut_glob_cases(a2a3_platform_case)

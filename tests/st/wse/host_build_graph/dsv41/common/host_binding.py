@@ -1,0 +1,167 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Host input encoding, live SRAM validation and resident completion dependencies."""
+
+import numpy as np
+
+
+def pack_cores(cores):
+    """Pack up to 30 physical core IDs in block order, twelve 5-bit IDs per word."""
+    words = [0, 0, 0]
+    seen = set()
+    for index, core in enumerate(cores):
+        if not 0 <= core < 30 or core in seen:
+            raise ValueError("expected distinct physical cores in [0, 30)")
+        seen.add(core)
+        words[index // 12] |= int(core) << (5 * (index % 12))
+    return words
+
+
+# Host input encoding.
+def bf16_bytes(values):
+    """Pack logical floats as little-endian, nearest-even BF16, preserving Inf/NaN."""
+    bits = np.asarray(values, dtype="<f4").view("<u4")
+    rounded = (bits + np.uint32(0x7FFF) + ((bits >> 16) & 1)) >> 16
+    special = (bits & 0x7F800000) == 0x7F800000
+    return np.where(special, bits >> 16, rounded).astype("<u2").tobytes()
+
+
+def encode_bf16(values):
+    values = np.asarray(values)
+    if values.dtype.kind == "u" and values.dtype.itemsize == 2:
+        return values.astype("<u2", copy=False).tobytes()
+    return bf16_bytes(values)
+
+
+# Live SRAM bounds and overlap validation.
+def same_span(left, right):
+    return (
+        left.child == right.child
+        and left.core == right.core
+        and left.device_id == right.device_id
+        and left.address.base == right.address.base
+        and left.nbytes == right.nbytes
+    )
+
+
+def validate(memories, device_ids, *, live, writes):
+    """Check named Endpoint pairs against actual Core windows and each other.
+
+    Both arguments are flat iterables of (source-field-name, Endpoint). They
+    include every deployment member before any write begins. GM-only inputs
+    must be checked by their owning GM interface, not described as SRAM here.
+    No binding, copying, allocation, completion wait or upload occurs here.
+    """
+
+    from .tensor_transfer import Endpoint  # noqa: PLC0415
+
+    devices = tuple(device_ids)
+    if len(memories) != len(devices) or len(set(devices)) != len(devices):
+        raise ValueError("SRAM preflight memory views and physical Devices differ")
+    live, writes = tuple(live), tuple(writes)
+    windows = {}
+    for name, endpoint in live + writes:
+        if not isinstance(endpoint, Endpoint):
+            raise TypeError(f"{name}: SRAM preflight requires an explicit Endpoint")
+        if not 0 <= endpoint.child < len(memories) or endpoint.device_id != devices[endpoint.child]:
+            raise ValueError(f"{name}: physical Device differs from its Worker child")
+        key = endpoint.child, endpoint.core
+        if key not in windows:
+            windows[key] = memories[endpoint.child].get_base_addr(coreid=endpoint.core)
+        window = windows[key]
+        if endpoint.address.identity != window.identity:
+            raise ValueError(f"{name}: endpoint backing differs from its actual Core SRAM window")
+        relative = endpoint.address.base - window.base
+        if relative < 0 or relative > window.nbytes or endpoint.nbytes > window.nbytes - relative:
+            raise ValueError(f"{name}: endpoint exceeds its actual Core application SRAM")
+    for source_name, source in live:
+        for target_name, target in writes:
+            if (source.device_id, source.core) != (target.device_id, target.core):
+                continue
+            if max(source.address.base, target.address.base) < min(
+                source.address.base + source.nbytes, target.address.base + target.nbytes
+            ):
+                raise ValueError(
+                    f"live SRAM {source_name} overlaps writable {target_name}; choose a disjoint arena offset"
+                )
+
+
+def tensor_endpoint(tensor, memory, *, child, core, device_id, allow_global=False):
+    """Resolve an ordinary public Tensor against its declared actual fixed window.
+
+    A permitted GM view is validated against the actual GM descriptor and
+    returns None. It is never mislabeled as application SRAM. Strided views
+    retain their complete bounding byte extent, including row gaps.
+    """
+
+    from simpler.task_interface import DataType, Tensor, get_element_size  # noqa: PLC0415
+
+    from .tensor_transfer import Endpoint  # noqa: PLC0415
+
+    if not isinstance(tensor, Tensor):
+        raise TypeError("resident field must be an ordinary Tensor")
+    extent = (1 + sum((shape - 1) * stride for shape, stride in zip(tensor.shapes, tensor.strides, strict=True))) * int(
+        get_element_size(tensor.dtype)
+    )
+    window = memory.get_base_addr(coreid=core)
+    descriptor = window.tensor(shapes=(1,), dtype=DataType.UINT8).buffer
+    if tensor.buffer == descriptor:
+        return Endpoint(window + tensor.byte_offset, extent, child, core, device_id)
+    if allow_global:
+        gm = memory.get_base_addr(memory="global")
+        gm_descriptor = gm.tensor(shapes=(1,), dtype=DataType.UINT8).buffer
+        if tensor.buffer == gm_descriptor:
+            relative = tensor.byte_offset
+            if relative > gm.nbytes or extent > gm.nbytes - relative:
+                raise ValueError("resident Tensor exceeds actual home GM")
+            return None
+    raise ValueError("resident Tensor does not name its declared actual Core SRAM or permitted home GM")
+
+
+# Resident producer completion dependencies.
+def invocation_args(blueprint, dependencies):
+    """Bind the prepared operands to this invocation's dependencies only."""
+    from simpler.task_interface import TaskArgs  # noqa: PLC0415
+
+    args = TaskArgs()
+    for index in range(blueprint.tensor_count()):
+        args.add_tensor(blueprint.tensor(index), blueprint.tag(index), transfer=blueprint.transfer(index))
+    for index in range(blueprint.scalar_count()):
+        args.add_scalar(blueprint.scalar(index))
+    if dependencies:
+        args.add_dep(*dependencies)
+    return args
+
+
+def resident_dependencies(inputs):
+    """Wait submitted producers and retain genuine native task dependencies.
+
+    Call before querying Device memory or performing any initialization upload.
+    A successful RunHandle.wait() fences execution and cleanup and propagates
+    producer failure. Even a handle reporting done must be waited. The native
+    scheduler remains responsible for validating TaskHandle scope and lifetime.
+    """
+
+    from simpler.task_interface import TaskHandle  # noqa: PLC0415
+    from simpler.worker import RunHandle  # noqa: PLC0415
+
+    completions = []
+    for name, value in inputs.items():
+        if not isinstance(value, dict) or "endpoints" not in value:
+            continue
+        completion = value["completion"]
+        if not isinstance(completion, (RunHandle, TaskHandle)):
+            raise TypeError(f"{name}: resident completion must be RunHandle or native TaskHandle")
+        if not any(completion is previous for previous in completions):
+            completions.append(completion)
+    for completion in completions:
+        if isinstance(completion, RunHandle):
+            completion.wait()
+    return tuple(completion for completion in completions if isinstance(completion, TaskHandle))

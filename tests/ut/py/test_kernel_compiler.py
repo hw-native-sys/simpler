@@ -102,6 +102,24 @@ def test_host_orchestration_is_a_self_contained_log_consumer(
         assert "runtime_init.cpp" not in source_names
 
 
+@pytest.mark.parametrize("platform", ["a5", "a5sim"])
+def test_percounter_orchestration_uses_read_only_hbg_config(monkeypatch, platform):
+    from simpler_setup.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    compiler = KernelCompiler.__new__(KernelCompiler)
+    compiler.platform = platform
+    compiler.project_root = Path(__file__).resolve().parents[3]
+    expected = compiler._get_orchestration_config("host_build_graph")
+    assert expected[0] and expected[1]
+
+    def read_only(*args, **kwargs):
+        raise PermissionError("The installed runtime source tree is read-only")
+
+    monkeypatch.setattr(Path, "mkdir", read_only)
+    monkeypatch.setattr(Path, "symlink_to", read_only)
+    assert compiler._get_orchestration_config("percounter") == expected
+
+
 def test_direct_compiler_command_uses_checkout_relative_paths(monkeypatch, tmp_path):
     from simpler_setup import kernel_compiler  # noqa: PLC0415
     from simpler_setup.environment import PROJECT_ROOT  # noqa: PLC0415
@@ -163,6 +181,7 @@ def test_ascend_incore_include_search_runs_once_per_install(monkeypatch, tmp_pat
     assert searches == ["kernel_operator_sys_var_intf.h", "kernel_operator_sys_var_intf_impl.h"]
 
 
+@pytest.mark.parametrize("host_platform", ["linux", "darwin"])
 @pytest.mark.parametrize("core_type", ["aic", "aiv"])
 @pytest.mark.parametrize(
     ("platform", "expected_target", "other_target"),
@@ -172,7 +191,7 @@ def test_ascend_incore_include_search_runs_once_per_install(monkeypatch, tmp_pat
     ],
 )
 def test_sim_target_flag_matches_platform_in_command_and_cache(
-    monkeypatch, tmp_path, core_type, platform, expected_target, other_target
+    monkeypatch, tmp_path, core_type, platform, expected_target, other_target, host_platform
 ):
     from simpler_setup import kernel_compiler  # noqa: PLC0415
     from simpler_setup.environment import PROJECT_ROOT  # noqa: PLC0415
@@ -189,7 +208,8 @@ def test_sim_target_flag_matches_platform_in_command_and_cache(
 
     monkeypatch.setattr(compiler, "_compile_to_bytes", capture_compile)
 
-    assert compiler._compile_incore_sim(str(source), core_type=core_type) == b"compiled"
+    monkeypatch.setattr(kernel_compiler.sys, "platform", host_platform)
+    assert compiler.compile_incore(str(source), core_type=core_type, pto_isa_root=str(tmp_path)) == b"compiled"
     cache_flags = compiler.incore_compile_cache_token(core_type)["flags"]
     assert isinstance(cache_flags, list)
     command_flags = captured["cmd"][1 : 1 + len(cache_flags)]
@@ -197,6 +217,9 @@ def test_sim_target_flag_matches_platform_in_command_and_cache(
     assert command_flags == cache_flags
     assert cache_flags.count(expected_target) == 1
     assert other_target not in cache_flags
+    assert ("-Wl,-U,_pto_cpu_sim_cancel_requested" in cache_flags) == (
+        host_platform == "darwin" and platform == "a2a3sim"
+    )
     forced_include = cache_flags.index("-include")
     assert cache_flags[forced_include + 1] == "pto/cpu/target_config.hpp"
     assert cache_flags[forced_include + 2 : forced_include + 4] == ["-include", "cpu_sim_target.h"]
@@ -213,6 +236,27 @@ def test_sim_incore_cache_tracks_isa_pin(monkeypatch):
     second = compiler.incore_compile_cache_token("aiv")
 
     assert first != second
+
+
+@pytest.mark.parametrize(("platform", "backend"), [("a2a3", "IN_DIE"), ("a5", "HNS_1825")])
+def test_incore_cache_includes_rdma_backend_by_architecture(monkeypatch, platform, backend):
+    from simpler_setup import kernel_compiler  # noqa: PLC0415
+
+    compiler = kernel_compiler.KernelCompiler.__new__(kernel_compiler.KernelCompiler)
+    compiler.platform = platform
+    compiler.ccec = SimpleNamespace(
+        cxx_path="ccec", linker_path="ld.lld", get_compile_flags=lambda **_kwargs: ["-device"]
+    )
+    monkeypatch.setattr(kernel_compiler, "_executable_cache_identity", lambda path: {"name": path})
+    monkeypatch.setattr(kernel_compiler, "read_pto_isa_pin", lambda: "a" * 40)
+    default = compiler.incore_compile_cache_token("aiv")
+
+    assert "-DPTO_RDMA_SUPPORTED" in default["flags"]
+    assert f"-DPTO_RDMA_BACKEND_{backend}_SUPPORTED" in default["flags"]
+    other_backend = "HNS_1825" if backend == "IN_DIE" else "IN_DIE"
+    assert f"-DPTO_RDMA_BACKEND_{other_backend}_SUPPORTED" not in default["flags"]
+    monkeypatch.setattr(kernel_compiler, "read_pto_isa_pin", lambda: "b" * 40)
+    assert compiler.incore_compile_cache_token("aiv") != default
 
 
 def test_compiler_subprocess_runs_from_checkout_root(monkeypatch):

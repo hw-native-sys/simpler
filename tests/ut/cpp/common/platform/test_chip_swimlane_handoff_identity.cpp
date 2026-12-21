@@ -56,12 +56,13 @@ namespace {
 TEST(SwimlaneHandoffIdentityTest, ReadyEntryCarriesIdentityWithoutGrowing) {
     // The device queue arrays are sized from this, so a change here is a change
     // to every ready queue's footprint on the device.
-    EXPECT_EQ(sizeof(ReadyQueueEntry), 32u);
-    EXPECT_EQ(alignof(ReadyQueueEntry), 32u);
+    EXPECT_EQ(sizeof(ReadyQueueEntry), 64u);
+    EXPECT_EQ(alignof(ReadyQueueEntry), 64u);
     EXPECT_EQ(offsetof(ReadyQueueEntry, buffer_ptr), 8u);
     EXPECT_EQ(offsetof(ReadyQueueEntry, buffer_seq), 16u);
     EXPECT_EQ(offsetof(ReadyQueueEntry, record_count), 20u);
-    EXPECT_EQ(offsetof(ReadyQueueEntry, run_epoch), 24u);
+    EXPECT_EQ(offsetof(ReadyQueueEntry, recording_key), 24u);
+    EXPECT_EQ(offsetof(ReadyQueueEntry, execution_sequence), 32u);
 }
 
 TEST(SwimlaneHandoffIdentityTest, OnlyADeclaredSchemaMakesTheIdentityFieldsReadable) {
@@ -291,13 +292,13 @@ TEST(SwimlaneSchemaTransportTest, IdentitySurvivesResolveOnlyAfterTheRefresh) {
     entry.buffer_ptr = reinterpret_cast<uint64_t>(&payload);
     entry.buffer_seq = 3;
     entry.record_count = 2;
-    entry.run_epoch = 0x4242;
+    entry.recording_key = 0x4242;
 
     // Untrusted is the state before the owning shard has confirmed a
     // declaration -- the A5 shape that silently discarded every epoch.
     auto before = ChipSwimlaneModule::resolve_entry(&mgr.host, &mgr.host, 0, entry, /*identity_trusted=*/false);
     ASSERT_TRUE(before.has_value());
-    EXPECT_EQ(before->info.run_epoch, 0u);
+    EXPECT_EQ(before->info.recording_key, 0u);
     EXPECT_EQ(before->info.record_count, 0u);
 
     ASSERT_EQ(
@@ -305,7 +306,7 @@ TEST(SwimlaneSchemaTransportTest, IdentitySurvivesResolveOnlyAfterTheRefresh) {
     );
     auto after = ChipSwimlaneModule::resolve_entry(&mgr.host, &mgr.host, 0, entry, /*identity_trusted=*/true);
     ASSERT_TRUE(after.has_value());
-    EXPECT_EQ(after->info.run_epoch, 0x4242u);
+    EXPECT_EQ(after->info.recording_key, 0x4242u);
     EXPECT_EQ(after->info.record_count, 2u);
     EXPECT_EQ(after->info.buffer_seq, 3u);
 }
@@ -323,7 +324,7 @@ TEST(SwimlaneSchemaTransportTest, AnOverCapacityCountRejectsTheEntry) {
     entry.core_index = 0;
     entry.kind = ChipSwimlaneBufferKind::AicpuTask;
     entry.buffer_ptr = reinterpret_cast<uint64_t>(&payload);
-    entry.run_epoch = 7;
+    entry.recording_key = 7;
     entry.record_count = UINT32_MAX;  // no buffer holds this many
 
     EXPECT_FALSE(
@@ -545,7 +546,7 @@ std::thread loss_thread(std::function<void()> fn) { return std::thread(std::move
 profiling_common::RetiredHandoff<ChipSwimlaneModule> handoff(uint64_t epoch, uint32_t records) {
     profiling_common::RetiredHandoff<ChipSwimlaneModule> r;
     r.identified = true;
-    r.info.run_epoch = epoch;
+    r.info.recording_key = epoch;
     r.info.record_count = records;
     return r;
 }
@@ -804,7 +805,7 @@ struct DrainModule {
         site.info.dev_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
         site.info.buffer_seq = entry.buffer_seq;
         site.info.record_count = identity_trusted ? entry.record_count : 0;
-        site.info.run_epoch = identity_trusted ? entry.run_epoch : 0;
+        site.info.recording_key = identity_trusted ? entry.recording_key : 0;
         return site;
     }
 
@@ -872,7 +873,7 @@ struct DrainBed {
         entry.buffer_ptr = 0x5000;  // never mapped on this host
         entry.buffer_seq = 77;
         entry.record_count = records;
-        entry.run_epoch = epoch;
+        entry.recording_key = epoch;
         device.queues[q][device.queue_tails[q]] = entry;
         device.queue_tails[q] = (device.queue_tails[q] + 1) % 2;
     }
@@ -892,7 +893,7 @@ TEST(SwimlaneDrainIdentityTest, AShardThatNeverOwnedQueueZeroStillKeepsTheIdenti
 
     ASSERT_EQ(probe.retired.size(), 1u);
     EXPECT_TRUE(probe.retired[0].identified);
-    EXPECT_EQ(probe.retired[0].info.run_epoch, 0x900du) << "the producer named this run; the drain must keep it";
+    EXPECT_EQ(probe.retired[0].info.recording_key, 0x900du) << "the producer named this run; the drain must keep it";
     EXPECT_EQ(probe.retired[0].info.record_count, 6u);
     EXPECT_EQ(bed.schema_reads, 1);
 }
@@ -916,7 +917,7 @@ TEST(SwimlaneDrainIdentityTest, NoDeclarationIsSampledBeforeAnEntryExists) {
 
     EXPECT_EQ(bed.schema_reads, 1);
     ASSERT_EQ(probe.retired.size(), 1u);
-    EXPECT_EQ(probe.retired[0].info.run_epoch, 0xbeefu);
+    EXPECT_EQ(probe.retired[0].info.recording_key, 0xbeefu);
     EXPECT_EQ(probe.retired[0].info.record_count, 2u);
 }
 
@@ -932,7 +933,7 @@ TEST(SwimlaneDrainIdentityTest, ALegacyProducerIsSettledOnceAndCarriesNoIdentity
 
     ASSERT_EQ(probe.retired.size(), 1u);
     EXPECT_TRUE(probe.retired[0].identified);
-    EXPECT_EQ(probe.retired[0].info.run_epoch, 0u) << "an undeclared producer's bytes are not an identity";
+    EXPECT_EQ(probe.retired[0].info.recording_key, 0u) << "an undeclared producer's bytes are not an identity";
     EXPECT_EQ(probe.retired[0].info.record_count, 0u);
     EXPECT_EQ(probe.handoff_trust(), profiling_common::HandoffTrust::kUndeclared);
 
@@ -954,7 +955,7 @@ TEST(SwimlaneDrainIdentityTest, ARefusedDeclarationHoldsTheEntryAndThenGivesUp) 
     bed.schema_refusals = static_cast<int>(DrainProbe::kMaxSchemaReadAttempts) - 1;
     probe.mgmt_drain_loop(0, 1);
     ASSERT_EQ(probe.retired.size(), 1u);
-    EXPECT_EQ(probe.retired[0].info.run_epoch, 9u) << "a link that answers late still answers";
+    EXPECT_EQ(probe.retired[0].info.recording_key, 9u) << "a link that answers late still answers";
     EXPECT_EQ(probe.handoff_trust(), profiling_common::HandoffTrust::kDeclared);
 
     // A link that never answers must not stall the drain for good.
@@ -969,7 +970,7 @@ TEST(SwimlaneDrainIdentityTest, ARefusedDeclarationHoldsTheEntryAndThenGivesUp) 
     EXPECT_EQ(dead.schema_reads, static_cast<int>(DrainProbe::kMaxSchemaReadAttempts))
         << "the refused read is bounded, not retried forever";
     ASSERT_EQ(stuck.retired.size(), 1u);
-    EXPECT_EQ(stuck.retired[0].info.run_epoch, 0u);
+    EXPECT_EQ(stuck.retired[0].info.recording_key, 0u);
     EXPECT_EQ(stuck.handoff_trust(), profiling_common::HandoffTrust::kUnreadable)
         << "a link that could not answer is not the same state as a producer that declared nothing";
 }

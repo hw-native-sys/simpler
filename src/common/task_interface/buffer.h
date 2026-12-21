@@ -198,6 +198,12 @@ static_assert(offsetof(BufferDescriptor, owner_worker_path_id) == 48);
 static_assert(offsetof(BufferDescriptor, body_len) == 52);
 static_assert(offsetof(BufferDescriptor, body) == 56);
 
+inline bool is_fork_host_buffer(const BufferDescriptor &descriptor) {
+    const auto kind = static_cast<BackendKind>(descriptor.backend_kind);
+    return descriptor.address_space == static_cast<uint8_t>(AddressSpace::HOST) &&
+           (kind == BackendKind::FORK_SHM || kind == BackendKind::FORK_COW);
+}
+
 // Field-wise, so neither the struct padding nor the unused tail of `body` takes part: two decodes of
 // one backing describe the same buffer whatever bytes sit outside the fields that carry meaning.
 // `body_len` is clamped rather than trusted: this is the one length field in the header, and an

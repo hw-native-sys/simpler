@@ -45,7 +45,7 @@ AICPU 监督本轮预期/汇总数量、首错和 dump service；不再逐任务
 首错禁止新成功执行，未执行责任可以取消，在途 kernel 的真实资源责任仍必须退休。
 失败 terminal 同时保留首个执行错误与清退结果，不能拿后来的关闭失败覆盖首错。
 
-清退按寄存器窗口的唯一 owner 分区发送 EXIT，核观察后发布 nonce/ACK，
+清退对已发现核的唯一 owner 分区发送 EXIT，日历模式核观察后通过 GM `Handshake::retired_lifecycle` 回显本轮 `EXIT` 代（非日历与 TMR 走 COND nonce），
 AICPU 等待本轮 ACK 并完成 teardown，随后开放 post-close release。
 核看到 release 后才返回。缺失报告或缺失 ACK 都不是已经退出的证明。
 本轮确实初始化的 PMU/DFX 状态才由该 run 结算；错误启动不访问未建立的诊断所有权。

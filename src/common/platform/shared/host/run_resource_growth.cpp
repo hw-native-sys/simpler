@@ -23,11 +23,13 @@ constexpr std::size_t kBankRegionCount = static_cast<std::size_t>(WorkspaceManag
 
 }  // namespace
 
-int RunResourceGrowth::claim_permission(uint32_t slot, std::uint64_t run_epoch, AutoAdmissionState::Phase phase) {
+int RunResourceGrowth::claim_permission(
+    uint32_t slot, const WorkspaceManager::Run &run, AutoAdmissionState::Phase phase
+) {
     if (!admission_.enabled()) return 0;
-    admission_.begin_plan(slot, run_epoch, phase);
+    admission_.begin_plan(slot, run, phase);
     if (still_blocked(slot, phase)) return SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
-    if (admission_.acquire_growth_token(slot, run_epoch) == AutoAdmissionState::Growth::WaitForToken) {
+    if (admission_.acquire_growth_token(slot) == AutoAdmissionState::Growth::WaitForToken) {
         // One grower per endpoint: two plans replacing regions at once would
         // each hold their old blocks beside their new ones, so neither would be
         // asking the allocator the question it answers, and a refusal could not
@@ -50,7 +52,7 @@ bool RunResourceGrowth::still_blocked(uint32_t slot, AutoAdmissionState::Phase p
     // it first could not proceed releases it, and each identity is spent once.
     // An unrelated run finishing changes nothing here, and a run that starts
     // afterwards is not added — so the waits are bounded by the set's own size.
-    return !admission_.consume_finished_holder(slot, phase, [this](std::uint64_t holder) {
+    return !admission_.consume_finished_holder(slot, phase, [this](const WorkspaceManager::Run &holder) {
         return ledger_.holds_references(holder);
     });
 }
@@ -132,12 +134,15 @@ GrowthAttempt RunResourceGrowth::attempt_with_one_retry(
 ) {
     if (attempt == nullptr) return GrowthAttempt::Degraded;
     GrowthAttempt outcome = attempt(ctx);
-    if (outcome != GrowthAttempt::Refused) return outcome;
-    // An endpoint that does not size itself keeps the single attempt it always
-    // had: the trim exists to serve a capacity this endpoint derives, and a
-    // caller who configured its own has not asked for storage to be moved
-    // underneath it.
-    if (!admission_.enabled()) return outcome;
+    if (outcome != GrowthAttempt::Refused && outcome != GrowthAttempt::SpaceReturned) return outcome;
+    if (!admission_.enabled()) {
+        // Fixed grants may relinquish unused split staging. Their arena and configured sets remain published.
+        size_t freed_bytes = 0;
+        if (ledger_.reclaim_unused_staging(freed_bytes) != 0) return GrowthAttempt::Degraded;
+        if (freed_bytes == 0 && outcome != GrowthAttempt::SpaceReturned) return outcome;
+        if (rollback_before_retry) rollback_claims();
+        return attempt(ctx);
+    }
     // Give back what this attempt claimed, take back the sets nothing can
     // reach, reclaim what this endpoint has provably finished with — which
     // includes both the blocks the rollback just made recoverable and the sets
@@ -158,11 +163,8 @@ int RunResourceGrowth::report_refusal(
     // a predecessor occupying another set holds bytes this request can receive.
     // Its region keys are that set's and never the candidate's, and a set being
     // offered for the first time has no prior holder of its own keys at all.
-    const std::uint64_t self = admission_.plan(slot).epoch;
-    std::vector<std::uint64_t> holders;
-    ledger_.eligible_holders(self, &holders);
-    if (admission_.capture_wait_set(slot, phase, holders)) {
-        const std::vector<std::uint64_t> pending = admission_.pending_wait_set(slot, phase);
+    if (admission_.capture_wait_set(slot, phase, ledger_.eligible_holders())) {
+        const auto pending = admission_.pending_wait_set(slot, phase);
         LOG_INFO(
             "run resources: slot %u needs %zu more bytes than this endpoint can take now; waiting for %zu launched "
             "consumer(s) on this endpoint to finish",

@@ -1,0 +1,93 @@
+name: HCOMM header watch
+
+on:
+  schedule:
+    - cron: "23 19 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hcomm-watch-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: github.repository == 'hw-native-sys/simpler' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      pin: ${{ steps.compare.outputs.pin }}
+      candidate: ${{ steps.compare.outputs.candidate }}
+      changed: ${{ steps.compare.outputs.changed }}
+      header_key: ${{ steps.compare.outputs.header_key }}
+      verified: ${{ steps.compare.outputs.verified }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/ci/hcomm_watch.py probe
+
+  validate:
+    needs: probe
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (needs.probe.outputs.changed == 'true' && needs.probe.outputs.verified != 'true')
+    runs-on: [self-hosted, "${{ vars.HCOMM_ROCE_RUNNER || 'a2a3' }}"]
+    timeout-minutes: 60
+    outputs:
+      baseline: ${{ steps.baseline.outcome }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build and test the current pin
+        id: baseline
+        uses: ./.github/actions/check-hcomm
+        with:
+          revision: ${{ needs.probe.outputs.pin }}
+      - name: Start the candidate from a clean checkout on the same runner
+        if: needs.probe.outputs.candidate != needs.probe.outputs.pin
+        uses: actions/checkout@v5
+        with:
+          clean: true
+          persist-credentials: false
+      - name: Build and test the candidate
+        if: needs.probe.outputs.candidate != needs.probe.outputs.pin
+        uses: ./.github/actions/check-hcomm
+        with:
+          revision: ${{ needs.probe.outputs.candidate }}
+
+  report:
+    needs: [probe, validate]
+    if: "!cancelled() && needs.probe.result != 'skipped'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Update the HCOMM tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIN: ${{ needs.probe.outputs.pin }}
+          CANDIDATE: ${{ needs.probe.outputs.candidate }}
+          HEADER_KEY: ${{ needs.probe.outputs.header_key }}
+          CHANGED: ${{ needs.probe.outputs.changed }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          STAGE: >-
+            ${{ needs.probe.result != 'success' && 'discovery' ||
+                needs.validate.result == 'skipped' && 'skipped' ||
+                needs.validate.outputs.baseline != 'success' && 'baseline' ||
+                needs.validate.result != 'success' && 'candidate' || 'passed' }}
+        run: python3 tools/ci/hcomm_watch.py report

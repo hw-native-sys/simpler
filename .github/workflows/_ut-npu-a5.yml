@@ -15,16 +15,24 @@ on:
       runs_on:
         required: true
         type: string
-      include_cann_examples:
-        required: false
-        default: false
+      run_hardware:
+        description: Run tests that allocate A5 devices.
         type: boolean
+        default: true
+      run_sdk:
+        description: Run CPU tests that require the A5 CANN SDK.
+        type: boolean
+        default: true
+      include_cann_examples:
+        description: Build and smoke-test the A5 CANN examples.
+        type: boolean
+        default: false
 
 jobs:
   run:
     name: ut-a5
     runs-on: ${{ fromJSON(inputs.runs_on) }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       SIMPLER_SCHEDULER_TIMEOUT_MS: "2000"
       SIMPLER_OP_EXECUTE_TIMEOUT_US: "3000000"
@@ -34,39 +42,100 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Set up environment
+        id: setup
         uses: ./.github/actions/setup-venv
         with:
           build-packages: "scikit-build-core nanobind<3 cmake>=3.20"
-          packages: "--no-build-isolation --config-settings=build.targets=build_package_a5 .[test]"
+          packages: "--no-build-isolation --config-settings=build.targets=build_package_a5 ${{ (inputs.run_sdk || inputs.run_hardware) && '.[test]' || '.' }}"
           install-torch: "false"
           system-site-packages: "true"
           source-cann: "true"
 
-      - name: Run unit tests (a5)
+      - name: Run SDK Python unit tests on the host (a5)
+        id: sdk_py
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_sdk }}
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          .venv/bin/python -m pytest tests/ut -m requires_toolkit --ut-arches a5 -q
+
+      - name: Build and run SDK C++ unit tests on the host (a5)
+        id: sdk_cpp
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_sdk && hashFiles('tests/ut/cpp/a5/toolkit/**/test_*.cpp') != '' }}
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           source .venv/bin/activate
-          # RuntimeBuilder integration can refresh build/cache while publication probes read it.
-          ut_command="python -m pytest tests/ut -m 'requires_hardware and device_count' --platform a5 --device \$TASK_DEVICE -q &&"
-          ut_command+=" python -m pytest tests/ut -m 'requires_hardware and not device_count' -k TestRuntimeBuilderIntegration --platform a5 --device \$TASK_DEVICE -q &&"
-          ut_command+=" python -m pytest tests/ut -m 'requires_hardware and not device_count' -k 'not TestRuntimeBuilderIntegration' --platform a5 --device \$TASK_DEVICE -n $DEVICE_NUM -q"
-          task-submit --timeout 1800 --max-time 1800 --device auto --device-num "$DEVICE_NUM" \
-            --run "$ut_command"
+          bash tools/ci/build_npu_ut.sh a5 toolkit
+          ctest --test-dir build/ut-toolkit -L '^requires_toolkit$' -L '^ut_a5$' \
+            --output-on-failure --timeout 300 --no-tests=error
 
-      # Every tool under tools/cann-examples, discovered rather than named, and
-      # each one smoke-run on a locked device via its own smoke.sh. The by-name
-      # list this replaces grew one entry per rot incident, so a tool nobody had
-      # listed was a tool nobody compiled: aicore-notification-perf had stopped
-      # building on CANN 9.x (#2333) and aicpu-mmio-probes was failing to link,
-      # both unnoticed. Adding a tool now needs no workflow edit, and a tool that
-      # builds but cannot run is a failure rather than a silent pass.
-      - name: Build and smoke-run tools/cann-examples (a5)
-        if: inputs.include_cann_examples
+      - name: Build hardware C++ unit tests (a5)
+        id: hardware_cpp
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_hardware && hashFiles('tests/ut/cpp/a5/hardware/**/test_*.cpp') != '' }}
         run: |
           source /usr/local/Ascend/cann/set_env.sh
-          task-submit --timeout 1800 --max-time 1800 --device auto --device-num 1 \
-            --run "tools/build_cann_examples.sh dav-c310-cube --run \$TASK_DEVICE"
+          source .venv/bin/activate
+          bash tools/ci/build_npu_ut.sh a5 hardware
+
+      - name: Build hardware UT fixtures on the host (a5)
+        id: prepare
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_hardware }}
+        env:
+          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          source .venv/bin/activate
+          export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+          directory=$(mktemp -d "$RUNNER_TEMP/a5-ut-XXXXXXXX")
+          python -m tests.ut.py.hardware.a5_ut_fixtures "$directory/fixtures"
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
+
+      - name: Run SDK-backed runtime probes on the host (a5)
+        id: host_probes
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_hardware }}
+        env:
+          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          source .venv/bin/activate
+          export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+          probe_dir=$(mktemp -d "$RUNNER_TEMP/a5-probes-XXXXXXXX")
+          python -m tests.ut.py.hardware.runtime_publication_probes a5 "$probe_dir"
+          SIMPLER_UT_PROBE_DIR="$probe_dir" bash tools/run_hardware_ut.sh a5 --host-probes
+
+      - name: Run hardware unit tests (a5)
+        id: hardware
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        env:
+          SIMPLER_UT_FIXTURE_DIR: ${{ steps.prepare.outputs.directory }}/fixtures
+          SIMPLER_REQUIRE_CACHED_CALLABLES: "1"
+          RUN_CPP: ${{ steps.hardware_cpp.outcome == 'success' }}
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          source .venv/bin/activate
+          export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+          task-submit --timeout 3600 --max-time 1800 --device auto --device-num 4 \
+            --env PYTHONPATH --env SIMPLER_UT_FIXTURE_DIR --env SIMPLER_REQUIRE_CACHED_CALLABLES \
+            --run "bash .claude/skills/onboard-arch-precheck/check.sh a5 && bash tools/run_hardware_ut.sh a5 $RUN_CPP --skip-host-probes"
+
+      - name: Build CANN examples on the host (a5)
+        id: smoke_build
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.include_cann_examples }}
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          source .venv/bin/activate
+          inventory=$(mktemp "$RUNNER_TEMP/a5-cann-smoke-XXXXXXXX")
+          tools/build_cann_examples.sh dav-c310-cube --build-for-smoke "$inventory"
+          echo "SMOKE_INVENTORY=$inventory" >> "$GITHUB_ENV"
+
+      - name: Run prebuilt CANN smokes on four devices (a5)
+        id: smoke
+        if: ${{ !cancelled() && steps.smoke_build.outcome == 'success' }}
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          source .venv/bin/activate
+          task-submit --timeout 3600 --max-time 1800 --device auto --device-num 4 --env SMOKE_INVENTORY \
+            --run 'bash .claude/skills/onboard-arch-precheck/check.sh a5 && tools/build_cann_examples.sh dav-c310-cube --run-only "$TASK_DEVICE" "$SMOKE_INVENTORY"'

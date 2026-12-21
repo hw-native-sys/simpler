@@ -57,6 +57,7 @@ static void init_header_fields(
     header->orch_error_code.store(SIMPLER_ERROR_NONE, std::memory_order_relaxed);
     header->sched_error_bitmap.store(0, std::memory_order_relaxed);
     header->sched_error_code.store(SIMPLER_ERROR_NONE, std::memory_order_relaxed);
+    header->kernel_failure.code = 0;
     header->sched_error_thread.store(-1, std::memory_order_relaxed);
     header->sched_stall_detail.store(SIMPLER_STALL_DETAIL_NONE, std::memory_order_relaxed);
     header->sched_stall_completed.store(0, std::memory_order_relaxed);
@@ -166,6 +167,76 @@ bool SharedMemoryHandle::init_prepared(
     }
     init_header_fields<true>(header, sm_size, task_window_sizes, heap_sizes, &prepared);
     return true;
+}
+
+static_assert(
+    SHARED_MEMORY_ERROR_TAIL_BYTES == 112, "Update is_error_tail_clean() when SharedMemoryHeader error tail changes"
+);
+
+static bool is_error_tail_clean(const SharedMemoryHeader *h) {
+    return h->orch_error_code.load(std::memory_order_relaxed) == SIMPLER_ERROR_NONE &&
+           h->sched_error_bitmap.load(std::memory_order_relaxed) == 0 &&
+           h->sched_error_code.load(std::memory_order_relaxed) == SIMPLER_ERROR_NONE && h->kernel_failure.code == 0 &&
+           h->sched_error_thread.load(std::memory_order_relaxed) == -1 &&
+           h->sched_stall_detail.load(std::memory_order_relaxed) == SIMPLER_STALL_DETAIL_NONE &&
+           h->sched_stall_completed.load(std::memory_order_relaxed) == 0 &&
+           h->sched_stall_total.load(std::memory_order_relaxed) == 0 &&
+           h->sched_stall_cnt_running.load(std::memory_order_relaxed) == 0 &&
+           h->sched_stall_cnt_ready.load(std::memory_order_relaxed) == 0 &&
+           h->sched_stall_cnt_waiting.load(std::memory_order_relaxed) == 0 &&
+           h->sched_stall_cnt_async_wait.load(std::memory_order_relaxed) == 0 &&
+           h->sched_stall_orch_done.load(std::memory_order_relaxed) == 0 &&
+           h->sched_stall_task_id.load(std::memory_order_relaxed) == TaskId::invalid() &&
+           h->sched_stall_core.load(std::memory_order_relaxed) == -1;
+}
+
+bool SharedMemoryHandle::reset_prepared_fast(
+    void *sm_base_arg, uint64_t sm_size_arg, const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH],
+    const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const PreparedRunLayout &prepared
+) {
+    const uint64_t required_sm = prepared.sm_bytes;
+    if (!sm_base_arg || sm_size_arg == 0 || required_sm == 0 || sm_size_arg < required_sm) return false;
+    if (is_owner || sm_base != sm_base_arg || sm_size != sm_size_arg) return false;
+    if (header == nullptr || reinterpret_cast<void *>(header) != sm_base_arg) return false;
+    if (header->total_size != sm_size_arg) return false;
+    if (!is_error_tail_clean(header)) return false;
+
+    const char *base = static_cast<const char *>(sm_base_arg);
+    for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
+        const auto &off = prepared.rings[r];
+        const auto &ring = header->rings[r];
+        if (ring.task_window_size != task_window_sizes[r] ||
+            ring.task_window_mask != static_cast<int32_t>(task_window_sizes[r] - 1) ||
+            ring.heap_size != heap_sizes[r] || ring.task_descriptors_offset != off.descriptors ||
+            ring.task_descriptors != reinterpret_cast<const TaskDescriptor *>(base + off.descriptors) ||
+            ring.task_payloads != reinterpret_cast<const TaskPayload *>(base + off.payloads) ||
+            ring.slot_states != reinterpret_cast<const ChipTaskSlotState *>(base + off.slot_states)) {
+            return false;
+        }
+    }
+
+    if (header->orchestrator_done.load(std::memory_order_relaxed) != 0) {
+        header->orchestrator_done.store(0, std::memory_order_relaxed);
+    }
+    for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
+        auto &fc = header->rings[r].fc;
+        if (fc.current_task_index.load(std::memory_order_relaxed) != 0 ||
+            fc.last_task_alive.load(std::memory_order_relaxed) != 0) {
+            fc.init();
+        }
+    }
+    return true;
+}
+
+bool SharedMemoryHandle::reset_or_init_prepared(
+    void *sm_base_arg, uint64_t sm_size_arg, const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH],
+    const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH], const PreparedRunLayout &prepared
+) {
+    if (reset_prepared_fast(sm_base_arg, sm_size_arg, task_window_sizes, heap_sizes, prepared)) {
+        return true;
+    }
+    memset(this, 0, sizeof(*this));
+    return init_prepared(sm_base_arg, sm_size_arg, task_window_sizes, heap_sizes, prepared);
 }
 
 SharedMemoryHandle *SharedMemoryHandle::create_and_init_default(DeviceArena &arena) {

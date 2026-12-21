@@ -239,3 +239,21 @@ def test_main_runs_pytest_collection_only(monkeypatch):
         "--collect-only",
     ]
     assert len(captured["plugins"]) == 1
+
+
+def test_prepared_capture_probes_reuse_runtime_specific_commands_and_identities(tmp_path, monkeypatch):
+    from tests.st.a2a3.kernel_capture import prepare_probes  # noqa: PLC0415
+
+    def build(build_dir, platform, probe, runtime):
+        return [str(build_dir / probe), runtime], {"runtime": runtime}
+
+    monkeypatch.setattr(prepare_probes, "_build_inputs", build)
+    prepare_probes.prepare(tmp_path, "a5")
+    monkeypatch.setattr(prepare_probes, "_build_inputs", lambda *args: pytest.fail("compiled a prepared probe"))
+    monkeypatch.setenv("SIMPLER_CAPTURE_PROBES", str(tmp_path / "inputs.json"))
+    for runtime in ("host_build_graph", "tensormap_and_ringbuffer"):
+        command, identity = prepare_probes.probe_inputs(tmp_path, "a5", "capture_capacity", runtime)
+        assert command == [str(tmp_path / runtime / "capture_capacity" / "capture_capacity"), runtime]
+        assert identity == {"runtime": runtime}
+    with pytest.raises(KeyError, match="a2a3"):
+        prepare_probes.probe_inputs(tmp_path, "a2a3", "capture_capacity")

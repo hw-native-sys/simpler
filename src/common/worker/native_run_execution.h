@@ -22,13 +22,12 @@ class RunRetentionProbePeer;
 class SimDeviceRunnerBase;
 
 struct NativeRunIdentity {
-    uint64_t run_epoch{0};
     uint64_t generation{0};
     uint64_t dispatch_id{0};
     uint32_t pipeline_slot{0};
 
     bool operator==(const NativeRunIdentity &other) const {
-        return run_epoch == other.run_epoch && generation == other.generation && dispatch_id == other.dispatch_id &&
+        return generation == other.generation && dispatch_id == other.dispatch_id &&
                pipeline_slot == other.pipeline_slot;
     }
     bool operator!=(const NativeRunIdentity &other) const { return !(*this == other); }
@@ -38,12 +37,9 @@ struct NativeRunIdentity {
  * A successor's statement that it has been ordered behind one named predecessor
  * on the device.
  *
- * Both halves are load-bearing. The owner pointer is what the execution claim
- * matches against its newest holder, so a join can only ever name the run
- * immediately ahead of this one; the identity is what makes that holder the run
- * the caller meant rather than whichever run happens to occupy the slot, since a
- * pipeline slot is reused and only `run_epoch` is unique for the process
- * lifetime.
+ * The execution claim checks its newest live owner. The lease metadata
+ * must also match that owner. Independently prepared calls may have
+ * identical metadata, so a match by value alone cannot authorize a join.
  *
  * Carrying no device handle is deliberate: the predecessor's completion
  * boundary is owned by its own slot's fence, and the successor reaches it

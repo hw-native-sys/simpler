@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 from simpler.buffer import (
@@ -29,6 +31,8 @@ from simpler.buffer import (
     LocalEndpointBufferIdentityAllocator,
     mint_owner_instance_id,
 )
+from simpler.mpi_direct_topology import MpiDirectTopology, build_l4_mpi_topology
+from simpler.task_interface import WorkerType
 from simpler.worker import Worker, _Lifecycle, _NoBufferConsumerError, _SharedExclusiveLock
 
 
@@ -38,6 +42,7 @@ def _bare_worker(level: int, *, chip: int = 0, sub: int = 0, next_level: int = 0
     w._chip_shms = [object()] * chip
     w._sub_shms = [object()] * sub
     w._next_level_shms = [object()] * next_level
+    w._mpi_direct_worker_ids = []
     w._registry_lock = threading.Lock()
     w._owner_instance_id = mint_owner_instance_id()
     w._buffer_identity_allocator = LocalEndpointBufferIdentityAllocator(w._owner_instance_id)
@@ -80,6 +85,33 @@ def test_any_forked_child_admits_a_buffer(kwargs):
         assert buffer.nbytes == 64
         assert buffer.backend_kind == BackendKind.POSIX_SHM
         assert buffer.address_space == AddressSpace.HOST
+    finally:
+        _drain(w)
+
+
+@pytest.mark.parametrize("sub", [0, 1])
+def test_l4_mpi_tree_creates_and_releases_host_buffer(monkeypatch, capsys, sub):
+    w = _bare_worker(4, sub=sub)
+    topology = MpiDirectTopology.from_dict(build_l4_mpi_topology({"children": [{"device_ids": [0]}]}))
+    w._mpi_direct_worker_ids = [0]
+    monkeypatch.setattr(w, "_mpi_direct_session", SimpleNamespace(topology=topology, parent_rank=0), raising=False)
+    monkeypatch.setattr(w, "_operation_lease", lambda *_args, **_kwargs: nullcontext())
+    targets = []
+
+    def broadcast(worker_type, *_args, **_kwargs):
+        targets.append(worker_type)
+        return []
+
+    w._worker = SimpleNamespace(broadcast_control_all=broadcast)
+    w._py_control_timeout_s = 1
+    try:
+        buffer = w.create_buffer(64)
+        assert buffer.backend_kind == BackendKind.POSIX_SHM
+        w.release_buffer(buffer)
+        assert buffer.closed
+        assert not w._buffers
+        assert targets == ([WorkerType.SUB] if sub else [])
+        assert not capsys.readouterr().err
     finally:
         _drain(w)
 
@@ -322,23 +354,23 @@ def _ready_l3() -> Worker:
     return worker
 
 
-def test_alloc_child_tensor_exhaustion_does_not_malloc():
+def test_exhausted_child_buffer_identity_skips_native_malloc():
     worker = _ready_l3()
     native = _CountingMalloc()
     worker._worker = native  # type: ignore[assignment]
     worker._buffer_identity_allocator._next_buffer_id = 1 << 64
     with pytest.raises(BufferIdentityExhaustedError):
-        worker.alloc_child_tensor(0, (4,), 0)
+        worker.device_memory(worker_id=0).malloc(16)
     assert native.calls == 0
     assert len(worker._child_alloc) == 0
 
 
-def test_alloc_child_tensor_malloc_failure_consumes_the_burned_id():
+def test_child_malloc_failure_consumes_the_burned_id():
     worker = _ready_l3()
     native = _CountingMalloc(fail=True)
     worker._worker = native  # type: ignore[assignment]
     with pytest.raises(RuntimeError, match="native malloc failed"):
-        worker.alloc_child_tensor(0, (4,), 0)
+        worker.device_memory(worker_id=0).malloc(16)
     assert native.calls == 1
     assert len(worker._child_alloc) == 0
     nxt = worker._burn_buffer_identity()

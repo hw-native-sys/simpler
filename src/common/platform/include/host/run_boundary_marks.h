@@ -20,7 +20,6 @@
 
 #include "run_resource_arena.h"
 #include "runtime_c_api.h"
-#include "worker/native_run_execution.h"
 
 /**
  * Two passive device-timestamp markers per pipeline slot.
@@ -61,24 +60,11 @@
  * `retain()`ed for the process's remaining life and the caller reports it. The bootstrap stream
  * pair records none of these and is not part of that condition.
  *
- * **A reading is accepted only when it can be attributed to the run that asked.** Three conditions,
- * all per position:
- *
- * - that run recorded *this* position. The two positions are not recorded together — every run
- *   records `AicoreStart`, while `WholeOperatorEnd` exists only for a run that built a
- *   whole-operator boundary — so a run that recorded only the first must not be handed its
- *   predecessor's second, which no count could catch since no new record advanced it.
- * - exactly one record has happened since the last attributed reading. More means a generation
- *   went unread, and any value now may be that one.
- * - the value advances past the last attributed one.
- *
- * Failing either of the last two latches the position `uncertain` for good, as does a failed
- * synchronize or retrieval: once a recorded generation has gone unread, nothing later can be tied
- * to a generation. A bare "greater than the last successful reading" test does none of this — with
- * A read as 100, B recording 200 but its read failing, and C reading 200, it credits C with B's
- * time. The record count advances whenever `record` is *called*, whatever it returns, since a
- * failed record carries no promise the stream did not take it. Only `rc` is run-scoped; the counts,
- * the value bound and the latch belong to the event.
+ * Each execution owns its two recording outcomes and any timestamps read back. A position
+ * skipped by this execution stays unavailable even when it reuses every field of a descriptor.
+ * Only the event and its history survive slot reuse. A second record before a successful read
+ * makes attribution ambiguous, as does a timestamp that fails to advance. The event stays
+ * uncertain until teardown. Even a failed record may have reached the stream.
  *
  * **Every answer is explicit.** Not recorded by this run, event not created, record failed,
  * synchronize failed, retrieval failed, value did not advance, or uncertain — each is *unavailable*
@@ -103,125 +89,59 @@ public:
 
     /** One position's answer. `available` is the only thing that licenses reading `timestamp`. */
     struct Mark {
-        bool available{false};
         uint64_t timestamp{0};
-        int rc{0};
+        int rc{PTO_RUNTIME_ERR_INTERNAL};
+        bool available{false};
     };
+
+    using Recording = std::array<Mark, static_cast<size_t>(Position::kCount)>;
 
     explicit RunBoundaryMarks(DeviceEventOps ops) :
         ops_(std::move(ops)) {}
 
-    /**
-     * Record one position for `identity` on `stream`.
-     *
-     * The first record for an identity claims *this position*, so a later read cannot mix two
-     * runs. A create or record failure is remembered against that position rather than
-     * propagated: the caller's run does not depend on a marker, and a marker the device may hold
-     * must still be destroyed at teardown rather than dropped here.
-     *
-     * The record count advances whenever `ops_.record` is *called*, whatever it returns. A failed
-     * record carries no promise that the stream did not take it, so it may still advance the
-     * event's value — and a generation that may exist must be counted, or a later reading could be
-     * attributed to the wrong run.
-     */
-    int record(Position position, const NativeRunIdentity &identity, void *stream) {
-        if (identity.pipeline_slot >= slots_.size() || position == Position::kCount) {
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
+    int record(Position position, uint32_t slot, Recording &recording, void *stream) {
+        const size_t index = static_cast<size_t>(position);
+        if (slot >= slots_.size() || index >= recording.size()) return PTO_RUNTIME_ERR_INTERNAL;
         std::lock_guard<std::mutex> lock(mutex_);
-        PositionState &state = slots_[identity.pipeline_slot].positions[static_cast<size_t>(position)];
-        // Claimed per position, not per slot: a run records `AicoreStart` always but
-        // `WholeOperatorEnd` only when it built a whole-operator boundary, so the two positions of
-        // one slot routinely belong to different runs. Only `rc` is run-scoped; the counters, the
-        // value bound and the latch belong to the event, which outlives every run on this slot.
-        if (state.recorded_by != identity) {
-            state.recorded_by = identity;
-            state.rc = 0;
-        }
+        auto &state = slots_[slot].positions[index];
+        Mark &mark = recording[index];
+        mark = {};
         if (state.event == nullptr) {
-            int rc = ops_.create(&state.event);
-            if (rc != 0) {
+            mark.rc = ops_.create(&state.event);
+            if (mark.rc != 0) {
                 state.event = nullptr;
-                state.rc = rc;
-                return rc;
+                return mark.rc;
             }
         }
-        int rc = ops_.record(state.event, stream);
-        ++state.records;
-        state.rc = rc;
-        return rc;
+        if (state.pending) state.uncertain = true;
+        state.pending = true;
+        mark.rc = ops_.record(state.event, stream);
+        return mark.rc;
     }
 
-    /**
-     * What one position says for `identity`, or unavailable with the reason.
-     *
-     * `timeout_ms` bounds this event's own completion step, which blocks the calling host thread
-     * and is taken under this object's mutex. Call at a run's finalize, once that run's own
-     * completion has been established.
-     */
-    Mark read(Position position, const NativeRunIdentity &identity, int timeout_ms) {
-        Mark mark;
-        if (identity.pipeline_slot >= slots_.size() || position == Position::kCount) {
-            mark.rc = PTO_RUNTIME_ERR_INTERNAL;
-            return mark;
-        }
+    /** Called after completion and before releasing the slot. Repeated reads use this execution's answer. */
+    Mark read(Position position, uint32_t slot, Recording &recording, int timeout_ms) {
+        const size_t index = static_cast<size_t>(position);
+        if (slot >= slots_.size() || index >= recording.size()) return {};
         std::lock_guard<std::mutex> lock(mutex_);
-        PositionState &state = slots_[identity.pipeline_slot].positions[static_cast<size_t>(position)];
-        // Before anything cached or fresh: this run has to be the one that recorded *this*
-        // position. A run that records only `AicoreStart` must not be handed the predecessor's
-        // `WholeOperatorEnd`, and the attribution count alone would do exactly that — it would
-        // still read as already-attributed, because no new record advanced it.
-        if (state.recorded_by != identity) {
-            mark.rc = PTO_RUNTIME_ERR_INTERNAL;
-            return mark;
-        }
-        if (state.uncertain) {
+        Mark &mark = recording[index];
+        if (mark.available || mark.rc != 0) return mark;
+
+        auto &state = slots_[slot].positions[index];
+        if (state.uncertain || !state.pending || state.event == nullptr) {
             mark.rc = PTO_RUNTIME_ERR_INVALID_STATE;
             return mark;
         }
-        if (state.records == 0 || state.event == nullptr || state.rc != 0) {
-            mark.rc = state.rc != 0 ? state.rc : PTO_RUNTIME_ERR_INTERNAL;
-            return mark;
-        }
-        // Already attributed to this record. Answered from what was stored rather than read again,
-        // so a second call is idempotent instead of failing the advance check below.
-        if (state.records == state.attributed) {
-            mark.timestamp = state.last_timestamp;
-            mark.available = true;
-            return mark;
-        }
-        // More than one record since the last attributed reading means a generation was never
-        // read, and any value now may be that one. Nothing after it can be attributed.
-        if (state.records != state.attributed + 1) {
-            state.uncertain = true;
-            mark.rc = PTO_RUNTIME_ERR_INVALID_STATE;
-            return mark;
-        }
-        // This event's own completion, then its timestamp: the device having passed the record
-        // does not by itself make the timestamp retrievable. The completion step blocks this
-        // thread, bounded by `timeout_ms`, and queues nothing on any stream.
-        int rc = ops_.synchronize(state.event, timeout_ms);
-        if (rc != 0) {
-            state.uncertain = true;
-            mark.rc = rc;
-            return mark;
-        }
+        // The timestamp is retrievable only after this event's own completion.
         uint64_t timestamp = 0;
-        rc = ops_.read_timestamp(state.event, &timestamp);
-        if (rc != 0) {
-            // This generation will never be attributed, so a later value could be it.
+        mark.rc = ops_.synchronize(state.event, timeout_ms);
+        if (mark.rc == 0) mark.rc = ops_.read_timestamp(state.event, &timestamp);
+        if (mark.rc == 0 && timestamp <= state.last_timestamp) mark.rc = PTO_RUNTIME_ERR_INVALID_STATE;
+        if (mark.rc != 0) {
             state.uncertain = true;
-            mark.rc = rc;
             return mark;
         }
-        if (timestamp <= state.last_timestamp) {
-            // Either the record has not taken effect for the host yet or the value is the previous
-            // generation's. Nothing here can tell those apart, and neither can a later read.
-            state.uncertain = true;
-            mark.rc = PTO_RUNTIME_ERR_INVALID_STATE;
-            return mark;
-        }
-        state.attributed = state.records;
+        state.pending = false;
         state.last_timestamp = timestamp;
         mark.timestamp = timestamp;
         mark.available = true;
@@ -299,22 +219,11 @@ public:
     }
 
 private:
-    // Everything but `rc` belongs to the event rather than to a run, because the event outlives
-    // every run on its slot and a reading has to be attributable across that reuse.
     struct PositionState {
         void *event{nullptr};
-        /** The run whose record this position currently holds, and the only one it answers for. */
-        NativeRunIdentity recorded_by{};
-        /** How many times this position has been recorded on this event. */
-        uint64_t records{0};
-        /** The record count the last attributed reading belonged to. */
-        uint64_t attributed{0};
-        /** That reading's value, and the lower bound the next one must pass. */
         uint64_t last_timestamp{0};
-        /** A recorded generation went unread, so no later value can be tied to one. Latched. */
+        bool pending{false};
         bool uncertain{false};
-        /** This run's own create/record outcome. The one field a new run resets. */
-        int rc{0};
     };
 
     struct SlotState {
@@ -338,7 +247,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         for (const SlotState &slot : slots_) {
             for (const PositionState &state : slot.positions) {
-                if (state.event != nullptr || state.records != 0) return false;
+                if (state.event != nullptr || state.pending) return false;
             }
         }
         return true;

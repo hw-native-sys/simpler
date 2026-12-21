@@ -20,30 +20,26 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from tests.st.wse.host_build_graph.fixed_sram_layout import copy_from, copy_to, layout_view, release_view
-from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.scene_helpers import build_callable, convert_swimlane
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
 
 @lru_cache
 def build_predicate(platform):
-    here = Path(__file__).resolve().parents[3] / "a5/host_build_graph/predicated_dispatch"
+    here = Path(__file__).parent / "kernels"
     return build_callable(
         platform,
         here,
-        "kernels/orchestration/predicated_dispatch_orch.cpp",
+        "predicate_orch.cpp",
         [D.INOUT] * 3,
-        [
-            ("kernels/aic/kernel_write_const.cpp", [D.INOUT]),
-            ("kernels/aic/kernel_copy_first.cpp", [D.IN, D.INOUT]),
-            ("kernels/aic/kernel_clobber.cpp", [D.INOUT]),
-            ("kernels/aic/kernel_write_gate.cpp", [D.INOUT]),
-        ],
+        [("predicate_value.cpp", [D.INOUT, D.IN, D.IN])],
     )
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_predicate_fixed_sram(tmp_path, st_platform, enabled):
+@pytest.mark.manual(["wsesim"])
+@pytest.mark.parametrize(("enabled", "level"), [(False, 1), (False, 2), (True, 2)])
+def test_predicate_fixed_sram(tmp_path, st_platform, enabled, level):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     worker.init()
     try:
@@ -60,6 +56,7 @@ def test_predicate_fixed_sram(tmp_path, st_platform, enabled):
             windows.append(window)
         args.add_scalar(2 if enabled else 1)
         config = CallConfig()
+        config.enable_chip_swimlane = level
         config.output_prefix = str(tmp_path)
         worker.run(handle, args, config)
         for value, window in zip(values, windows, strict=True):
@@ -74,6 +71,19 @@ def test_predicate_fixed_sram(tmp_path, st_platform, enabled):
         assert len(done) == rows[0]["expected_tasks"] == 4
         skipped = [e for e in events if e["kind"] == 11]
         assert len(skipped) == (0 if enabled else 1)
+        trace = convert_swimlane(tmp_path)["traceEvents"]
+        intervals = [e for e in trace if e.get("cat") == "wse.kernel"]
+        assert len(intervals) == 4 - len(skipped)
+        skipped_blocks = {(e["task"], e["core"], e["pe"]) for e in skipped}
+
+        def placement(e):
+            return e["args"]["task"], e["args"]["core_id"], e["args"]["pe_id"]
+
+        if level == 1:
+            assert all(e["ph"] == "M" or e.get("cat") == "wse.kernel" for e in trace)
+        else:
+            assert skipped_blocks == {placement(e) for e in trace if e["name"] == "Block skipped"}
+        assert skipped_blocks.isdisjoint(placement(e) for e in intervals)
         assert done[0] < done[2] < done[3]
         assert done[1] < done[2]
         for window in windows:

@@ -81,10 +81,12 @@ Each sub-level macro requires `SIMPLER_DFX=1`:
 
 ### Level 1: Basic Profiling (SIMPLER_DFX=1)
 
-host_build_graph boots **scheduler-only** — the orchestrator runs on the host,
-so the device log carries no `orch_start`/`orch_end`/`orch_cost` lines and no
-`total submitted tasks` line (see the note at the top of this file). Every
-AICPU thread schedules its own core slice, so `N_sched == aicpu_thread_num`.
+The host runs orchestration, so the device log carries no
+`orch_start`/`orch_end`/`orch_cost` lines and no `total submitted tasks` line.
+`N_sched` counts only core-owning schedulers. With recorded Graphs, three
+schedulers work alongside a completion resolver and a materializer. Other
+runs reserve one active thread for completion resolution, leaving
+`min(4, usable) - 1` schedulers.
 
 **What's compiled:**
 
@@ -109,7 +111,8 @@ AICPU thread schedules its own core slice, so `N_sched == aicpu_thread_num`.
 
 > See the table at the end for concrete counts based on the `paged_attention` example.
 
-**Example log output** (`paged_attention`, `aicpu_thread_num=4`, scheduler-only):
+**Historical log example** (`paged_attention`, four scheduler threads).
+The current plan emits at most three of these timing and summary pairs.
 
 ```text
 Thread 0: sched_start=48214752948200 sched_end=48214752963571 sched_cost=320.000us
@@ -233,20 +236,21 @@ Thread X:   overlap checks : XXX, hits=XXX (XX.X%)
 
 ## Prepare-Path Timing: One Pool, Three Views
 
-`host_build_graph` times its prepare path — the `chip.run.bind` stage's
-segments, and the host orchestrator's submit-level operations inside it. One
+`host_build_graph` times the segments of `chip.run.bind`, the host orchestrator's
+submit-level operations and image staging in `chip.run.publish_image`. One
 recorder feeds three views, and three independent switches decide which of them
 appear.
 
 ### What is recorded
 
-Twenty-one kinds, all on the host monotonic clock the `[STRACE]` host spans use,
+The 21 current kinds use the same host monotonic clock as `[STRACE]` host spans,
 so records and spans read against each other with no alignment step.
 
 | Group | Kinds |
 | ----- | ----- |
-| Bind segments (one interval each, inside the stage) | `args`, `arena_build`, `static_arena`, `gm_heap`, `shared_mem`, `runtime_init`, `host_orch`, `graph_pack`, `arena_h2d`, `host_view_close` |
-| Orchestrator operations (inside `host_orch`) | `submit_task`, `alloc_tensors`, `record_sub_task`, `graph_submit`, `build_definition`, `graph_begin`, `recording_wait`, `graph_commit`, `submit_admit`, `record_handoff`, `generated_args` |
+| Inside `chip.run.bind` | `args`, `arena_build`, `static_arena`, `gm_heap`, `shared_mem`, `runtime_init`, `host_orch`, `graph_pack`, `host_view_close` |
+| Inside `chip.run.publish_image` | `image_stage` |
+| Orchestrator operations (inside `host_orch`) | `submit_task`, `alloc_tensors`, `record_sub_task`, `graph_submit`, `build_graph_image`, `graph_begin`, `recording_wait`, `graph_commit`, `submit_admit`, `record_handoff`, `generated_args` |
 
 Three of the orchestrator kinds end with a task submitted — `submit_task`,
 `alloc_tensors`, `graph_submit` — so their count is the bind's `total_tasks`
@@ -266,7 +270,7 @@ the wrong one produces a number that reads as data and is not:
 
 - **A record is an interval** — one operation, start to end. Its `detail` says
   *which* operation (a task id, a Graph key, the submission index) or *how much*
-  it covered (`build_definition`'s sub-task count, `recording_wait`'s in-flight
+  it covered (`build_graph_image`'s sub-task count, `recording_wait`'s in-flight
   count). That is the whole contract.
 - **A quantity about a segment is an attribute** — `bytes=`, `heap_used=`,
   `spilled=`, `minflt=`, `nvcsw=`. It goes in the segment's attribute string,
@@ -327,7 +331,7 @@ python -m pytest <case> --platform <platform> --device 0 --enable-chip-swimlane 
   `SIMPLER_HBG_BIND_BREAKDOWN_ENABLE`. Two shapes, because a segment and a cost
   share are different things: one `[STRACE]` span named
   `chip.run.bind.<segment>` per segment, carrying `ts` / `dur` / `<attrs>` at
-  depth 2 inside the `chip.run.bind` span; and one `host-orch phase=<p>
+  depth 2 under the spans listed above, and one `host-orch phase=<p>
   total_ns=<n> count=<k> detail_sum=<n> dropped=<n>` `LOG_TIMING` line per
   orchestrator kind, which stays a line because those kinds nest inside each
   other and a total over them is not an interval.
@@ -342,8 +346,8 @@ python -m pytest <case> --platform <platform> --device 0 --enable-chip-swimlane 
   makes this the channel for steady state, where `--rounds > 1` switches every
   artifact collector off.
 
-  Both are written at the end of the bind, keeping the write off the path being
-  measured. The span therefore carries its own `ts`, taken when the segment
+  The recorder emits both when image publication closes the trace, or during
+  cleanup if preparation stops early. Each span carries its own `ts`, taken when the segment
   opened, rather than leaving its start to be inferred from when the record was
   written — `STRACE_HOST_SPAN_AT_A` exists for that, and `chip.run` itself is
   emitted the same way.
@@ -354,7 +358,7 @@ python -m pytest <case> --platform <platform> --device 0 --enable-chip-swimlane 
   This is the channel to read for a distribution or a per-event timeline; the
   summed lines cannot express either. Every record carries its producer Linux
   tid. `strace_timing.py --swimlane --host-phase-records <path>` draws each record
-  inside the matching `chip.run.bind`; `record_sub_task` and `build_definition`
+  inside the matching `chip.run.bind`; `record_sub_task` and `build_graph_image`
   appear on the `graph record worker` lane, while outer `graph_submit` events
   appear on the `graph submit main` lane.
 
@@ -375,25 +379,21 @@ python -m pytest <case> --platform <platform> --device 0 --enable-chip-swimlane 
   | Key | Kinds | Rendered as |
   | --- | ----- | ----------- |
   | `host_orchestrator_phases` | the task-submitting kinds | `Host Orchestrator` process |
-  | `host_device_uploads` | `arena_h2d`, with byte counts | `Host Prepare` / `H2D` lane |
+  | `host_device_uploads` | Historical `arena_h2d` records with byte counts | `Host Prepare` / `H2D` lane |
 
-  The upload lane is the one place the whole question — orchestration plus H2D
-  inside a millisecond — is visible against the device execution it precedes; the
-  rest of the bind stage is host-only setup with no device counterpart.
+  Current onboard `image_stage` records measure host snapshotting. They do
+  not populate the upload lane. See [HBG bind phases](../../../../../docs/dfx/hbg-bind-phases.md)
+  for the timing boundaries of staging and device transfer.
 
   The `host_capture` block reports `expected_records` (the bind's task count)
   against `recorded_records` (the submit projection), plus `pool_records` for the
   whole population — a pool count above the projection is normal, not incomplete.
 
-The stage's *duration* is the `chip.run.bind` `[STRACE]` span, and its segments
-are `[STRACE]` spans one level below it, so the two are a stage and its parts in
-one format. A runtime subdividing a stage it owns is ordinary: the tensormap
-runtime's `chip.run.bind.args` and `chip.run.bind.prebuilt` do it, and the device
-sub-phases are that runtime's own AICPU breakdown, read back from a cycle buffer
-and re-emitted as spans (see `runtime_c_api.h` and
-[docs/dfx/host-trace.md](../../../../../docs/dfx/host-trace.md)). What is *not*
-a span is a summed cost share over kinds that nest inside each other — those have
-no honest position on a timeline, and they are the `host-orch phase=` lines.
+The `chip.run.bind` span ends before `chip.run.bind.image_stage` begins.
+Group the segments by `(pid, inv)` across the two parent spans. The
+[host trace](../../../../../docs/dfx/host-trace.md) also documents the
+tensormap runtime's bind segments and AICPU sub-phases. The `host-orch phase=`
+lines report sums over nested operations, which can overlap on a timeline.
 
 ### Cost and capacity
 
@@ -594,14 +594,13 @@ definitions to runtime headers.
 
 ## Log Output Summary
 
-> Example: `paged_attention` on Ascend hardware, `aicpu_thread_num=4`, normal
-> run (no stall/timeout). host_build_graph boots scheduler-only, so the Level-1
-> count is `N_sched*2` with no orchestrator lines (`N_sched == aicpu_thread_num`).
+> For a normal `paged_attention` run with three core-owning schedulers,
+> the Level-1 timing and summary records total `N_sched * 2` lines.
 
 | Level | Macro Settings | LOG_INFO Count | Description |
 | ----- | -------------- | -------------- | ----------- |
 | 0 | `SIMPLER_DFX=0` | 0 | No timing output |
-| 1 | `SIMPLER_DFX=1` | 8 | Scheduler timing + summary (4 threads × 2) |
+| 1 | `SIMPLER_DFX=1` | 6 | Scheduler timing + summary (3 schedulers × 2) |
 | 2 | `+SIMPLER_SCHED_PROFILING=1` | — | Scheduler detailed phase breakdown |
 | 3 | `+SIMPLER_ORCH_PROFILING=1` | — | Orchestrator detailed phase breakdown |
 | 4 | `+SIMPLER_TENSORMAP_PROFILING=1` | — | TensorMap lookup stats |

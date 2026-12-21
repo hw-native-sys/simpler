@@ -115,6 +115,8 @@ public:
     // Orchestrator threads (core_trackers_[thread_idx].core_num() == 0) are a no-op.
     int32_t shutdown(int32_t thread_idx);
 
+    bool snapshot_retired_l0_cores(const Runtime &runtime) const;
+
     // Claim each core independently; requests for unpublished cores stay pending.
     int32_t retire_cores(const int32_t *core_ids, int32_t core_num);
 
@@ -211,6 +213,7 @@ private:
     static constexpr uint8_t RETIREMENT_READY = 1;
     static constexpr uint8_t RETIREMENT_REQUESTED = 2;
     uint8_t retirement_state_[PLATFORM_MAX_CORES]{};
+    Handshake *worker_reports_{nullptr};
     AicoreTeardownControl *teardown_gates_{nullptr};
     bool retirement_blocked_layout_{false};
     bool retirement_unassigned_{false};

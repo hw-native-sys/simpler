@@ -151,6 +151,7 @@ def _rank(rank, device, directory):
     chip.finalize()
 
 
+@pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(2)

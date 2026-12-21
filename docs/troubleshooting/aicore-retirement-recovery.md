@@ -1,16 +1,22 @@
 # AICore retirement failure and device-owner recovery
 
-An AICore exit ACK is not a completion fence. The retirement owner must
-observe this request's nonce, close/read back the window, drain that close,
-and publish the post-close release before the Core may return.
+The retirement owner checks `exit_ack` on A2/A3 TMR, the full EXIT word
+in `Handshake::retired_lifecycle` on A5 HBG Calendar, or the current COND
+nonce on the remaining register paths. On register paths, the owner closes
+each acknowledged window, reads it back and drains the close. All paths
+publish `post_close_release` for acknowledged cores before they can return.
+Reusing the worker array also requires stream completion or confirmed
+device recovery.
 
 ## ACK after the retirement deadline
 
-`platform_retire_aicore_group` broadcasts EXIT and sweeps the claimed group
-against one shared deadline. A Core not acknowledged by that sweep remains
-unclosed and unreleased. The helper returns failure and the scheduler's
-exclusive claim remains consumed. A matching ACK written after the helper
-returns does not elect another owner or perform close/drain/release.
+`platform_retire_aicore_group` (after opening/signaling register windows) and
+`platform_retire_calendar_handshake_group` (after the caller publishes EXIT on the
+lifecycle slot) sweep the claimed group against one shared deadline.
+A Core not acknowledged by that sweep remains unreleased (and unclosed on
+register paths). The helper returns failure and the scheduler's exclusive claim
+remains consumed. A matching ACK written after the helper returns does not
+elect another owner or perform close/drain/release.
 
 This is a terminal retirement failure, not an automatic same-generation
 retry contract. Normal Core join cannot complete through that path alone.

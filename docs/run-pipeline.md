@@ -23,7 +23,7 @@ observed later through the run's stream pair and the completion/finalize path.
 
 `rtKernelLaunch` copies its argument struct; it does not snapshot the memory
 that struct points at. A run's device segment reads a `Runtime` image, graph
-definitions, task arguments, staging and DFX regions that live in device
+images, task arguments, staging and DFX regions that live in device
 memory. The host writes some of those regions while preparing a run. If the
 next run prepared into the same bytes, the device could still be reading the
 previous run's content.
@@ -38,9 +38,9 @@ The resource contract classifies storage by its data flow and ownership:
   Run retirement and memory pressure never release this allocation; context
   teardown releases it after retained models and in-flight uses have ended.
   The HBG execution arena can grow when a graph needs more writable storage.
-- `REPORTED` storage holds device-written results for host observation. The
-  result pool keys ownership by run epoch; no runtime contract declares this
-  resource class yet.
+- `REPORTED` storage holds device-written results for host observation.
+  Each live call owns its result lease through last use. The pool retains
+  one idle region for reuse.
 - `EXEC_HANDLE` names an execution stream, independent of the pipeline slot.
 
 HBG Program and Kernel modes pool their GM heap within each context and deliver
@@ -52,23 +52,27 @@ their publication and complete device execution must not overlap. Retained
 preparations retain the heap through all future and in-flight model uses.
 
 During onboard HBG prepare, the Host packs the initial execution image for
-both Program and Kernel mode.
-RTS delivers the snapshot with the Kernel arguments. On each execution,
-including replay, AICPU restores the writable execution arena from this
-snapshot before scheduling. Runs that fit the current writable arena use the
-same device address across pipeline slots. Growth preserves any old allocation
-referenced by a run or a model. Prerequisite scheduler and graph-argument
-uploads execute in order on the launch stream. Eager execution and capture
-use the same delivery path. AICPU and AICore refer to the same Simpler-owned
-shared state. Scheduler notification and
-counter owners stay with the prepared execution after the Host image staging
-ends.
+both Program and Kernel modes. RTS always carries the runtime descriptor.
+Eager execution and capture use the same delivery rules.
 
-A5 appends the read-only Native Graph plan to the compact task image. On the
-ordinary resident path, the worker context points into the RTS copy of that plan.
-The scheduler also uses a writable device allocation for run control and ready
-queues. Ordered runs reuse that allocation while it fits. Runs whose scheduler
-state must be read back for profiling retain separate device storage.
+- With an A5 caller-owned [device snapshot](design/native-hbg-resource-reset.md),
+  prepare uploads the prerequisites and image body once on a private stream
+  and waits for completion. On eager execution and every replay, the caller
+  stream restores the prerequisites and then the body by D2D before the entry
+  fork. AICPU restores the 128-byte header from the RTS packet.
+- Otherwise the RTS packet carries the full image. Any prerequisites are
+  copied from pinned Host memory before the fork.
+
+Runs that fit the current writable arena use the same device address across
+pipeline slots. Growth preserves any allocation still referenced by a run or
+model. AICPU and AICore refer to the same Simpler-owned shared state.
+Scheduler notification and counter owners stay with the prepared execution
+after Host image staging ends.
+
+On A5, ordered prerequisite copies populate the Calendar tables and optional sample request
+in scheduler storage. AICPU assembles the executable lane calendars there
+before START. Ordered runs reuse that allocation while it fits. Runs whose
+scheduler state must be read back for profiling retain separate device storage.
 
 A2/A3 and A5 HBG use `CallConfig.runtime_env.ring_heap[0]` as the context heap capacity in
 bytes (a Python scalar broadcasts to all entries; HBG ignores entries 1–3).
@@ -79,14 +83,14 @@ requires a new context. After orchestration, the aligned required span must fit
 this capacity or prepare reports required/configured bytes and fails before
 submission. There is no automatic growth. Small workloads should configure a
 smaller capacity: fixed reservation can use more memory than demand-sized heaps.
-The earlier 32 MiB and approximately 38.4 MiB heap workloads fit the default;
-this is headroom, not a guarantee for arbitrary graphs. Across pipeline depth D,
-heap storage is one configured capacity C rather than D independently owned C
-allocations (saving `(D - 1) * C` when comparing equal capacities).
+The earlier 32 MiB and approximately 38.4 MiB heap workloads fit the default.
+Check the required span for each graph. Across D live slots, sharing one
+heap of capacity C saves `(D - 1) * C` bytes compared with separate heaps
+of equal capacity.
 
 TMR declares its heap, shared memory and
-runtime image as scratch and delivers per-run task arguments. Resource sets
-are granted on demand; the declared depth is not a preallocation count.
+runtime image as scratch and delivers per-run task arguments. The runtime
+allocates or reuses the storage for each admitted run at prepare time.
 Prepared runs retain only their selected, committed regions. Heap, shared
 memory and runtime image have independent owners even when their bank number
 is the same; retaining one does not force replacement of the others.
@@ -121,10 +125,9 @@ A run is not only a device segment. It has:
 3. a host tail: observe completion, validate results, copy back outputs, drain
    DFX, release the runtime image and return the resource lease.
 
-A stream has no host completion callback. The host state machine that spans
-these three parts is real work, and the number of simultaneously live states is
-the pipeline depth. A complete run also needs a place to keep its host-owned
-state while the previous run's device segment is still executing.
+The host owns state across these phases. An execution slot may return to
+the pool before its caller receives the result. The retained handle keeps
+the data required for finalization alive.
 
 ### One run uses two streams that cannot be merged
 
@@ -137,54 +140,60 @@ on both execution roles; sharing scratch requires that device order.
 
 ## What overlaps today
 
-The current onboard program pipeline overlaps **host preparation** with device
-execution. At a granted depth of two, run N can be executing while run N+1 is
-prepared; run N+2 blocks before its host callback until an admission slot is
-free. Whole-run FIFO admission and queued device waits keep the device segments
-ordered even when several submitted runs await host finalization.
+Program and Kernel submissions share the native lane's ordering checks.
+With two available slots, the host can prepare and enqueue a successor
+while the previous run executes. Each successor still waits on the previous
+run's whole-execution event on the device. If a required stream, borrow,
+diagnostic record or other resource is unavailable, the lane keeps FIFO
+order until progress is safe.
+
+On A2/A3 TMR, a Kernel successor may retain an already initialized arena image
+while one predecessor is active. Preparation records the exact image identity
+and cache generation; it does not upload into the predecessor's live arena.
+Launch must acquire an ordered claim naming the predecessor's owner and full
+run identity. It rechecks the image and generation before submission. A revoked
+initialization proof refuses a joined launch; only an exclusively owned arena
+can be refreshed. A replaced image is refused even after the predecessor retires.
+This does not enable arena reuse on A5 or HBG, or concurrent device execution.
+
+On A2/A3, Kernel joined-launch readiness follows its context-owned hidden
+streams, not the Program stream pool. Stream readiness alone grants no storage ownership:
+borrowed buffers must still have registered native owners and retained loans
+through completion and error cleanup. Framework adapters own any framework
+storage references and release callbacks; retaining a Python tensor wrapper is
+not a substitute for registering its storage with the native owner table.
+Captured submissions keep their caller-ordered publication and retained-model
+lifetime contract; the eager reuse check does not relax it.
 
 The op-execute watchdog is not a reason to avoid queueing. It counts execution
 time, not time spent waiting behind another operation: on a2a3, three two-second
 operations queued on one stream under a three-second budget all completed, while
 a single six-second operation was reaped with `507018`.
 
-## Why the common depth is two
+## How many runs can be in flight?
 
-A run occupies the whole device — a run is never narrower than the device — so
-adding submission depth does not add device parallelism. The resource that can
-be idle is the host: while run N executes, the host could be preparing run N+1.
-One executing run plus one prepared run covers that overlap. A third slot buys
-no additional host preparation parallelism and costs another copy of every
-`DELIVERED` resource, though it can decouple submission from host finalization.
+The runtime grant bounds the number of execution slots. A direct L2 Worker
+can prepare a successor as soon as a slot and the predecessor allow it.
+Preparation tries to reuse or allocate the resources the call actually needs.
+An outstanding allocation wait keeps its place in the queue. Other submissions
+cannot bypass it. A slot can become reusable before the application collects
+its result.
 
-Depth is a **grant**, not a global constant. A2/A3 and A5 Program contracts
-publish `UINT32_MAX` as their resource-set ceiling; the context selects its
-actual grant. Kernel contracts retain their runtime-specific ceilings. The
-contract does not itself promise concurrent device execution.
+A local L3 root must limit the queue before running the graph callback.
+It starts with the smallest chip grant and updates the limit from endpoint
+capacity reports at physical retirement. A full FIFO blocks the next callback.
+When capacity shrinks, earlier leases stay valid and new work waits for space.
 
-## Target direction, not current behavior
-
-The following is the direction from the [run pipeline design
-discussion](https://github.com/hw-native-sys/simpler/issues/1853) and the
-interface review recorded on
-[#2223](https://github.com/hw-native-sys/simpler/issues/2223); it is not a
-description of the current implementation.
-
-- Unify device submission across Program and Kernel modes on a
-  `kernel_launch`-style layer, while preserving Program mode's concurrent host
-  orchestration.
-- Order simpler-owned uploads, clears and rebuilds—not just kernels—and keep
-  the caller-stream predecessor/successor relationships explicit. Accepting a
-  request into a host queue is not the same as submitting it to the caller's
-  stream.
-
-Device execution parallelism, host preparation concurrency and submission depth
-are separate quantities. A run occupying the whole device does not imply a
-two-slot lifetime limit; removing that limit also does not make the RTS queue or
-device memory unbounded.
+Every prepared run already holds a slot. The lane may enqueue consecutive
+eligible successors without a separate limit on launches. L3 still requires
+FIFO authorization, and every backend retains its preparation and launch
+checks. Applications that need one outstanding run can wait on each handle
+before submitting the next. See [automatic run admission](task-flow.md#automatic-run-admission)
+for migration and byte-budget details.
 
 ## Related
 
+- [Interface review](https://github.com/hw-native-sys/simpler/issues/2223).
 - [task-flow.md](task-flow.md) — pipeline resource leases and whole-run FIFO
   admission in the current execution leaf.
 - [chip-level-arch.md](chip-level-arch.md) — the host/AICPU/AICore split and

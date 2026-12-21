@@ -36,6 +36,7 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <optional>
 #include <type_traits>
 
 // Type headers needed by orchestration
@@ -112,11 +113,11 @@ static inline void rt_graph_commit();
 // An ordinary submission depends on nothing a recording produces. The outer
 // Graph shell entered the task sequence and registered its TensorMap producers
 // at graph_begin, so fanin against it is already correct; the recording only
-// builds the Definition image, and the deferred heap block a shell still needs is
+// builds the Graph image, and the deferred heap block a shell still needs is
 // an independent bump allocation that orchestration completion reserves. So none
 // of the three wrappers below joins the recorders — a barrier here stalls the
 // submitting thread for the rest of every recording in flight, which on the
-// four-Definition DeepSeek-V4 decode was a third of the orchestration window.
+// four-Graph DeepSeek-V4 decode was a third of the orchestration window.
 static inline TaskOutputTensors alloc_tensors(const CoreTaskArgs &args) {
     OrchContext *ctx = current_orch_context();
     if (ctx->ops->is_fatal(ctx)) {
@@ -208,7 +209,9 @@ static inline TaskOutputTensors rt_submit_dummy_task(const CoreTaskArgs &args) {
     return ctx->ops->submit_dummy_task(ctx, args);
 }
 
-static inline GraphScopeResult rt_graph_begin(uint64_t graph_key, const GraphTaskArgs &args) {
+static inline GraphScopeResult rt_graph_begin(
+    uint64_t graph_key, const GraphTaskArgs &args, const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint
+) {
     OrchContext *ctx = current_orch_context();
     // Every runtime reaching this header implements graph_begin, so a null one means the ops
     // table is not the one this call belongs to. Asserted rather than reported: the default
@@ -224,7 +227,7 @@ static inline GraphScopeResult rt_graph_begin(uint64_t graph_key, const GraphTas
         rejected.has_error = true;
         return rejected;
     }
-    return ctx->ops->graph_begin(ctx, graph_key, args);
+    return ctx->ops->graph_begin(ctx, graph_key, args, calendar_hint);
 }
 
 // Bind the calling thread to the recording `graph_key` opened. The handle comes
@@ -240,13 +243,13 @@ static inline void rt_graph_abort(void *recording_handle) {
     if (ctx->ops->graph_abort != nullptr) ctx->ops->graph_abort(ctx, recording_handle);
 }
 
-// Finish the recording pass and publish its Definition. The calling thread
+// Finish the recording pass and publish its Graph. The calling thread
 // finalizes the already-submitted outer Graph shells in rt_graph_commit.
 //
 // No is_fatal() short-circuit: a prepared recording has to leave RECORDING even when
 // the run has already failed, or graph_commit's drain never completes. graph_end
 // retires the entry it bound on every path that has one — published, unsupported,
-// key-mismatched, or fatal — so `false` here means "no Definition", never "the entry
+// key-mismatched, or fatal — so `false` here means "no Graph", never "the entry
 // is still yours to retire". That is why no caller pairs this with an abort.
 //
 // The null-op guard is defensive only: hbg's ops table always carries graph_end
@@ -449,7 +452,10 @@ static inline uint64_t rt_graph_function_id(Function function) {
 // including the boundary `args` — is a use-after-free; the recorded body receives
 // its own boundary copy as a parameter for exactly that reason.
 template <typename Invoke>
-static inline GraphSubmitResult rt_submit_graph_impl(uint64_t graph_key, const GraphTaskArgs &args, Invoke invoke) {
+static inline GraphSubmitResult rt_submit_graph_impl(
+    uint64_t graph_key, const GraphTaskArgs &args, Invoke invoke,
+    const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint = {}
+) {
     // A boundary cannot hold a runtime-allocated output: GraphTaskArgs::add_output rejects a
     // TensorCreateInfo at compile time, so this tag is reachable only by a bug.
     //
@@ -482,7 +488,7 @@ static inline GraphSubmitResult rt_submit_graph_impl(uint64_t graph_key, const G
     // the body quietly: the caller declared a Graph and gets told why it is not one.
     //
     // Invocation predecessors order the outer shell and do not participate in
-    // the Definition's boundary shape or Config key. graph_begin consumes them
+    // the Graph's boundary shape or Config key. graph_begin consumes them
     // before the caller's borrowed dependency storage can go out of scope.
     if (!rt_graph_args_cacheable(args)) {
         rt_report_fatal(
@@ -496,7 +502,7 @@ static inline GraphSubmitResult rt_submit_graph_impl(uint64_t graph_key, const G
     }
     const uint64_t _admitted_ns = rt_orch_phase_now_ns();
     rt_record_orch_phase(HostPhaseKind::OrchSubmitAdmit, _entry_ns, _admitted_ns, graph_key);
-    GraphScopeResult result = rt_graph_begin(graph_key, args);
+    GraphScopeResult result = rt_graph_begin(graph_key, args, calendar_hint);
     // A failed submission has latched a fatal, so there is no body to run and no phase
     // worth recording: the orchestration it belongs to will not produce a timeline.
     if (result.has_error) return result;
@@ -566,52 +572,25 @@ static inline GraphSubmitResult rt_submit_graph_impl(uint64_t graph_key, const G
 }
 
 template <typename ConfigT>
-static inline GraphSubmitResult
-rt_submit_graph(uint64_t graph_id, GraphFunction function, const GraphTaskArgs &args, const ConfigT &config) {
-    simpler::hbg::assert_config<ConfigT>();
-    if (function == nullptr) {
-        // Reported rather than asserted: debug_assert is a no-op in release, where a null
-        // body would otherwise drop the Graph silently and let the orchestration carry on.
-        rt_report_fatal(
-            SIMPLER_ERROR_INVALID_ARGS, "%s",
-            "[GraphExecution] a Graph was submitted with a null body, which names nothing to record"
-        );
-        GraphSubmitResult rejected;
-        rejected.has_error = true;
-        return rejected;
+static inline uint64_t rt_graph_retain_config(
+    uint64_t graph_id, const ConfigT &config, const simpler::hbg::GraphSubmitOptions &options,
+    simpler::hbg::GraphIdSource source, std::optional<simpler::hbg::GraphCalendarHint> &hint
+) {
+    OrchContext *ctx = current_orch_context();
+    const auto retain_id = ctx->ops->retain_graph_config_id;
+    uint64_t config_id = 0;
+    const uint64_t graph_key =
+        simpler::hbg::retain_config(graph_id, config, retain_id && retain_id(ctx) ? &config_id : nullptr);
+    if (config_id != 0 || options.calendar_hash.has_value()) {
+        hint = simpler::hbg::GraphCalendarHint{graph_id, options.calendar_hash, config_id, source};
     }
-    const uint64_t graph_key = simpler::hbg::retain_config(graph_id, config);
-    return rt_submit_graph_impl(graph_key, args, [function](const GraphTaskArgs &record_args) {
-        function(record_args);
-    });
+    return graph_key;
 }
 
-// Submitting without a Config and submitting a DefaultConfig are the same submission. They
-// share this one path rather than computing a key each, so the two spellings cannot drift
-// into two keys for one Graph.
-static inline GraphSubmitResult rt_submit_graph(uint64_t graph_id, GraphFunction function, const GraphTaskArgs &args) {
-    return rt_submit_graph(graph_id, function, args, simpler::hbg::DefaultConfig{});
-}
-
-static inline GraphSubmitResult rt_submit_graph(GraphFunction function, const GraphTaskArgs &args) {
-    return rt_submit_graph(rt_graph_function_id(function), function, args, simpler::hbg::DefaultConfig{});
-}
-
-template <typename ConfigT>
-static inline GraphSubmitResult
-rt_submit_graph(GraphFunction function, const GraphTaskArgs &args, const ConfigT &config) {
-    return rt_submit_graph(rt_graph_function_id(function), function, args, config);
-}
-
-// A Graph whose body reads construction parameters. The body takes the Config by its own
-// type, so a call that pairs a body with the wrong Config fails to deduce ConfigT rather
-// than compiling into a wrong read.
-template <typename ConfigT>
-using GraphFunctionWithConfig = void (*)(const GraphTaskArgs &, const ConfigT &);
-
-template <typename ConfigT>
-static inline GraphSubmitResult rt_submit_graph(
-    uint64_t graph_id, GraphFunctionWithConfig<ConfigT> function, const GraphTaskArgs &args, const ConfigT &config
+template <typename Function, typename ConfigT>
+static inline GraphSubmitResult rt_submit_configured_graph(
+    uint64_t graph_id, simpler::hbg::GraphIdSource source, Function function, const GraphTaskArgs &args,
+    const ConfigT &config, const simpler::hbg::GraphSubmitOptions &options
 ) {
     simpler::hbg::assert_config<ConfigT>();
     if (function == nullptr) {
@@ -625,26 +604,89 @@ static inline GraphSubmitResult rt_submit_graph(
         rejected.has_error = true;
         return rejected;
     }
-    const uint64_t graph_key = simpler::hbg::retain_config(graph_id, config);
-    // The lambda captures its own copy: the recording job runs on a recorder thread that
-    // outlives this call, so it may hold nothing of the caller's frame -- `config` included.
-    return rt_submit_graph_impl(graph_key, args, [function, config](const GraphTaskArgs &record_args) {
-        function(record_args, config);
-    });
+    std::optional<simpler::hbg::GraphCalendarHint> hint;
+    const uint64_t graph_key = rt_graph_retain_config(graph_id, config, options, source, hint);
+    if constexpr (std::is_invocable_v<Function, const GraphTaskArgs &, const ConfigT &>) {
+        // The recording job can outlive the caller's frame, so it owns its Config.
+        return rt_submit_graph_impl(
+            graph_key, args,
+            [function, config](const GraphTaskArgs &record_args) {
+                function(record_args, config);
+            },
+            hint
+        );
+    } else {
+        return rt_submit_graph_impl(graph_key, args, function, hint);
+    }
 }
 
 template <typename ConfigT>
-static inline GraphSubmitResult
-rt_submit_graph(GraphFunctionWithConfig<ConfigT> function, const GraphTaskArgs &args, const ConfigT &config) {
-    return rt_submit_graph(rt_graph_function_id(function), function, args, config);
+static inline GraphSubmitResult rt_submit_graph(
+    uint64_t graph_id, GraphFunction function, const GraphTaskArgs &args, const ConfigT &config,
+    const simpler::hbg::GraphSubmitOptions &options = {}
+) {
+    return rt_submit_configured_graph(graph_id, simpler::hbg::GraphIdSource::Explicit, function, args, config, options);
+}
+
+// Submitting without a Config and submitting a DefaultConfig are the same submission. They
+// share this one path rather than computing a key each, so the two spellings cannot drift
+// into two keys for one Graph.
+static inline GraphSubmitResult rt_submit_graph(
+    uint64_t graph_id, GraphFunction function, const GraphTaskArgs &args,
+    const simpler::hbg::GraphSubmitOptions &options = {}
+) {
+    return rt_submit_graph(graph_id, function, args, simpler::hbg::DefaultConfig{}, options);
+}
+
+static inline GraphSubmitResult rt_submit_graph(
+    GraphFunction function, const GraphTaskArgs &args, const simpler::hbg::GraphSubmitOptions &options = {}
+) {
+    return rt_submit_configured_graph(
+        rt_graph_function_id(function), simpler::hbg::GraphIdSource::Function, function, args,
+        simpler::hbg::DefaultConfig{}, options
+    );
+}
+
+template <typename ConfigT>
+static inline GraphSubmitResult rt_submit_graph(
+    GraphFunction function, const GraphTaskArgs &args, const ConfigT &config,
+    const simpler::hbg::GraphSubmitOptions &options = {}
+) {
+    return rt_submit_configured_graph(
+        rt_graph_function_id(function), simpler::hbg::GraphIdSource::Function, function, args, config, options
+    );
+}
+
+// A Graph whose body reads construction parameters. The body takes the Config by its own
+// type, so a call that pairs a body with the wrong Config fails to deduce ConfigT rather
+// than compiling into a wrong read.
+template <typename ConfigT>
+using GraphFunctionWithConfig = void (*)(const GraphTaskArgs &, const ConfigT &);
+
+template <typename ConfigT>
+static inline GraphSubmitResult rt_submit_graph(
+    uint64_t graph_id, GraphFunctionWithConfig<ConfigT> function, const GraphTaskArgs &args, const ConfigT &config,
+    const simpler::hbg::GraphSubmitOptions &options = {}
+) {
+    return rt_submit_configured_graph(graph_id, simpler::hbg::GraphIdSource::Explicit, function, args, config, options);
+}
+
+template <typename ConfigT>
+static inline GraphSubmitResult rt_submit_graph(
+    GraphFunctionWithConfig<ConfigT> function, const GraphTaskArgs &args, const ConfigT &config,
+    const simpler::hbg::GraphSubmitOptions &options = {}
+) {
+    return rt_submit_configured_graph(
+        rt_graph_function_id(function), simpler::hbg::GraphIdSource::Function, function, args, config, options
+    );
 }
 
 // Release what this .so holds for the bind that just ended. The host calls it once per bind,
 // after the orchestration entry returns, so anything retained here covers the same window as
-// the host's Definition cache -- which is a local of run_host_orchestration and dies with it.
+// the host's Graph cache -- which is a local of run_host_orchestration and dies with it.
 //
-// Currently that is the Graph Config registry. Its internal keys share the lifetime of
-// the host Definition cache; clearing both lets the next bind start a fresh key namespace.
+// The bind-local Config keys share the lifetime of the host Graph cache.
+// Callable Config identities, when used, stay alive with this library.
 //
 // `used` because this is an inline definition nothing inside the .so calls: the host reaches
 // it by dlsym, so the symbol has to be emitted anyway.

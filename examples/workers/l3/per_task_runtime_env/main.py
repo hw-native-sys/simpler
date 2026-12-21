@@ -153,8 +153,9 @@ def _l2_config(base: CallConfig, spec: dict) -> CallConfig:
     child L2. So copy those over and override only the ring sizing.
     """
     cfg = CallConfig()
-    cfg.aicpu_thread_num = base.aicpu_thread_num
     cfg.enable_chip_swimlane = base.enable_chip_swimlane
+    cfg.enable_core_swimlane = base.enable_core_swimlane
+    cfg.core_swimlane_ring_size_mib = base.core_swimlane_ring_size_mib
     cfg.enable_dump_args = base.enable_dump_args
     cfg.enable_pmu = base.enable_pmu
     cfg.enable_dep_gen = base.enable_dep_gen
@@ -179,6 +180,7 @@ def run(platform: str, device_id: int) -> int:
 
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         platform=platform,
         runtime="tensormap_and_ringbuffer",
         device_ids=[device_id],

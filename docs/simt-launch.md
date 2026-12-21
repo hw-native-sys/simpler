@@ -153,41 +153,31 @@ chip_dev + offsetof(ChipCallable, storage_) + child_offset(i) + CoreCallable::bi
 (see [chip_callable_layout.h](../src/common/task_interface/chip_callable_layout.h)
 `patch_chip_callable_scratch_for_device`). Of the four terms:
 
-- `chip_dev` — `rtMalloc` result, ≥512 B aligned (asserted ≥ `CALLABLE_ALIGN`).
-- `child_offset(i)` — `callable_align_up` → multiple of `CALLABLE_ALIGN` (64).
-- `binary_data_offset()` — rounds up to 64 → 128.
+- `chip_dev` — aligned at upload to `max(CALLABLE_ALIGN, max_i child.binary_align())`
+  (over-allocating when a child requires alignment stricter than `CALLABLE_ALIGN`).
+- `offsetof(ChipCallable, storage_)` — aligned to `CALLABLE_CHILD_ALIGN` (`16`), currently `17568`.
+- `CoreCallable::binary_data_offset()` — rounds up to `CALLABLE_ALIGN` (`64`), currently `192`.
+- `child_offset(i)` — padded per child in `make_callable` so that
+  `offsetof(ChipCallable, storage_) + child_offset(i) + CoreCallable::binary_data_offset()`
+  is a multiple of the child's effective alignment,
+  `max(elf_sh_addralign, CALLABLE_CHILD_ALIGN)`. The ELF requirement is read
+  during text extraction and cannot be overridden by the caller. Onboard
+  registration rejects a child with no extracted alignment before upload.
 
-Three of the four are already multiples of 64, hence 16-aligned. **Only
-`offsetof(ChipCallable, storage_)` decides the binary's final alignment.**
-
-### Why it was misaligned
+### Why a 16-byte floor is still required
 
 `ChipCallable`'s header is all `int32`/`uint32`/`char[]` fields
-([callable.h](../src/common/task_interface/callable.h)), so the natural offset
-of `storage_` is **8852 = 4 mod 8**. A SIMT instruction requires its operand /
-code address aligned more strictly than the 4 bytes the all-uint32 header
-yields — SIMT needs ≥8 B (and the next generation needs 16 B), versus SIMD's
-4 B. Binding a `const CoreCallable&` to a 4-mod-8 address is also undefined
-behaviour (the struct has a `uint64`), which UBSan flagged independently.
+([callable.h](../src/common/task_interface/callable.h)), so without an
+alignment specifier `storage_` can land at `4 mod 8` or `8 mod 16`. In
+addition, a SIMT kernel's ELF `.text` `sh_addralign` can be emitted as `8` by
+older toolchains even when SIMT fetch hardware requires `16`-byte alignment,
+and binding a `const CoreCallable&` requires at least `alignof(CoreCallable) = 8`.
 
-This is exactly why the SIMT path "used to work, then silently broke": its
-correctness rode on whatever alignment `offsetof(storage_)` happened to have,
-and nothing pinned it.
+### The floor plus per-ELF alignment
 
-### How #979 "accidentally" fixed it — and why that wasn't enough
-
-PR #979 (`align Callable.storage_ for 8-byte child structs`) added
-`alignas(alignof(Child))` to `storage_` to fix the UBSan reference-binding
-report. `alignof(CoreCallable)` is 8 (it has a `uint64`), so `offsetof`
-moved **8852 → 8856 (8-aligned)**. That happened to satisfy the 8-byte SIMT
-requirement of the time — so our SIMT change started passing again without us
-touching it. But **8856 = 8 mod 16**: still only 8-byte aligned. The next SIMT
-instruction generation needs 16-byte alignment, which 8856 would again fail.
-
-### The fix — make it explicit and 16-byte
-
-Replace the implicit `alignof(Child)` with a named constant
-([arg_direction.h](../src/common/task_interface/arg_direction.h)):
+`CALLABLE_CHILD_ALIGN = 16` ([arg_direction.h](../src/common/task_interface/arg_direction.h))
+sets both `alignas(CALLABLE_CHILD_ALIGN) char storage_[];` on `ChipCallable` and
+the minimum `CoreCallable::binary_align()` floor:
 
 ```cpp
 inline constexpr uint32_t CALLABLE_CHILD_ALIGN = 16;
@@ -195,22 +185,13 @@ inline constexpr uint32_t CALLABLE_CHILD_ALIGN = 16;
 alignas(CALLABLE_CHILD_ALIGN) char storage_[];   // callable.h
 ```
 
-This moves `offsetof(storage_)` **8856 → 8864 (16-aligned)**, so the child
-kernel binary lands 16-byte aligned. Two `static_assert`s lock the invariant:
-`CALLABLE_CHILD_ALIGN >= alignof(CoreCallable)` (never under-align the child's
-`uint64` reference — keeps #979's fix) and
+Kernels whose ELF `.text` `sh_addralign` is `<= 16` (plain scalar, Cube, MTE,
+or SIMT) receive at least 16-byte alignment, while kernels whose ELF `.text`
+declares stricter alignment (such as 256-byte A5 SIMD VF `.vector.thread`
+sections) are padded individually to their exact `sh_addralign` without
+inflating `alignof(ChipCallable)` on host buffers. Two `static_assert`s lock
+the floor invariant: `CALLABLE_CHILD_ALIGN >= alignof(CoreCallable)` and
 `offsetof(ChipCallable, storage_) % CALLABLE_CHILD_ALIGN == 0`.
-
-Cost is +8 bytes per `ChipCallable` (header padding only; children are already
-64-B aligned, so no per-child padding is added), deduped once each — negligible.
-
-### `offsetof(ChipCallable, storage_)` across versions
-
-| state | alignment of `storage_` | `offsetof` | mod 16 | SIMT result |
-| ----- | ----------------------- | ---------- | ------ | ----------- |
-| pre-#979 | none | 8852 | 4 | 4-byte → misaligned, fails (and UB) |
-| #979 | `alignof(CoreCallable)` = 8 | 8856 | 8 | 8-byte → passes by luck; 16-byte SIMT would fail |
-| now | `CALLABLE_CHILD_ALIGN` = 16 | 8864 | 0 | 16-byte → robust |
 
 ## What we deliberately did not change
 

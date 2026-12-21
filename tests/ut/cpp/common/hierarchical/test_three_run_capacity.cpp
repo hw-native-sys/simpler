@@ -174,24 +174,21 @@ void release_caller_buffers(void *, uint64_t borrow_id, int keep) { g_releases.p
 int supports_successor(void *) { return 1; }
 int supports_joined(void *) { return g_supports_joined ? 1 : 0; }
 
-/** A worker whose granted capacity is `depth`, with `launch_depth` of those launchable at once. */
-void prime_worker(ChipWorker &worker, uint32_t depth, unsigned launch_depth) {
+/** A worker with one runtime buffer per granted resource set. */
+void prime_worker(ChipWorker &worker, uint32_t depth) {
     g_slots.clear();
     g_complete = {};
     g_events.clear();
     g_supports_joined = true;
     g_finalize_fails_slot = kNoFailingSlot;
     g_releases.clear();
-    worker.launch_depth_ = launch_depth;
     worker.initialized_ = true;
     worker.pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, depth, {}};
     // One generation per granted set, as `init` sizes it: an unsized filter has no entry for
     // slot 0, and `is_admissible` refuses a lease outside it, so every preparation would be
     // refused as stale before reaching the stubs below.
     worker.pipeline_generations_.resize(depth);
-    for (uint32_t slot = 0; slot < depth; ++slot) {
-        worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), nullptr);
-    }
+    worker.configure_runtime_storage(depth, 64, alignof(std::max_align_t));
     worker.prepare_run_fn_ = prepare_run;
     worker.launch_run_fn_ = launch_run;
     worker.launch_run_joined_fn_ = launch_run_joined;
@@ -226,7 +223,7 @@ using Events = std::vector<std::string>;
 
 TEST(ThreeRunCapacityLaneTest, AThirdRunIsPreparedAndLaunchedBehindTheSecond) {
     ChipWorker worker;
-    prime_worker(worker, /*depth=*/3, /*launch_depth=*/3);
+    prime_worker(worker, /*depth=*/3);
     ChipRunLane lane(worker);
 
     ChipRun first = submit_at(lane, 1, 0, CallConfig{}, /*activate=*/true);
@@ -259,7 +256,7 @@ TEST(ThreeRunCapacityLaneTest, AThirdRunIsPreparedAndLaunchedBehindTheSecond) {
 
 TEST(ThreeRunCapacityLaneTest, TheRunPastTheGrantedCapacityIsRefusedRatherThanQueued) {
     ChipWorker worker;
-    prime_worker(worker, /*depth=*/3, /*launch_depth=*/3);
+    prime_worker(worker, /*depth=*/3);
     ChipRunLane lane(worker);
 
     ChipRun first = submit_at(lane, 1, 0, CallConfig{}, /*activate=*/true);
@@ -286,7 +283,7 @@ TEST(ThreeRunCapacityLaneTest, TheUnobservedCompletedBacklogIsCountedAndItsPeakR
     // the caller's to take. The count is what makes that retention visible, and
     // the peak survives the drain that empties the count.
     ChipWorker worker;
-    prime_worker(worker, /*depth=*/3, /*launch_depth=*/3);
+    prime_worker(worker, /*depth=*/3);
     ChipRunLane lane(worker);
 
     EXPECT_EQ(worker.unobserved_completed_run_count(), 0u);
@@ -331,7 +328,7 @@ TEST(ThreeRunCapacityLaneTest, AMiddleRunsResultFailurePreservesConfirmedResults
     // The native CPU leaf injects the result failure; each run still needs its
     // own physical last-use proof and cleanup.
     ChipWorker worker;
-    prime_worker(worker, /*depth=*/3, /*launch_depth=*/3);
+    prime_worker(worker, /*depth=*/3);
     g_finalize_fails_slot = 1;
     ChipRunLane lane(worker);
 
@@ -384,7 +381,7 @@ TEST(ThreeRunCapacityLaneTest, AMiddleRunsResultFailurePreservesConfirmedResults
 
 TEST(ThreeRunCapacityLaneTest, AGrantOfTwoStillAdmitsOnlyTwo) {
     ChipWorker worker;
-    prime_worker(worker, /*depth=*/2, /*launch_depth=*/2);
+    prime_worker(worker, /*depth=*/2);
     ChipRunLane lane(worker);
 
     ChipRun first = submit_at(lane, 1, 0, CallConfig{}, /*activate=*/true);
@@ -403,7 +400,7 @@ TEST(ThreeRunCapacityLaneTest, AGrantOfTwoStillAdmitsOnlyTwo) {
 
 TEST(ThreeRunCapacityLaneTest, DiagnosticsStayExclusiveToOneLaunchedRunAtCapacityThree) {
     ChipWorker worker;
-    prime_worker(worker, /*depth=*/3, /*launch_depth=*/3);
+    prime_worker(worker, /*depth=*/3);
     ChipRunLane lane(worker);
 
     CallConfig diagnostic;
@@ -509,7 +506,7 @@ TaskSlot capacity_progress_slot(Ring &ring, RunId run_id, uint32_t pipeline_slot
 // the preparation it gets once B launches must be the one the parent sees.
 TEST(ThreeRunCapacityLaneTest, ARunStagedBeforeItsPredecessorLaunchesIsPreparedWhenItDoes) {
     ChipWorker worker;
-    prime_worker(worker, /*depth=*/3, /*launch_depth=*/3);
+    prime_worker(worker, /*depth=*/3);
     ChipRunLane lane(worker);
 
     ChipRun first = submit_at(lane, 1, 0, CallConfig{}, /*activate=*/true);
@@ -630,11 +627,11 @@ struct CapacityHarness {
     ReadyQueue rq_sub;
     Orchestrator orch;
 
-    CapacityHarness(uint32_t depth, uint32_t launch_depth) {
+    explicit CapacityHarness(uint32_t grant) {
         allocator.init(/*heap_bytes=*/1ULL << 20);
         rq_next_level.reset({0});
         orch.init(&tm, &allocator, &scope, &rq_sub, &rq_next_level, nullptr, [] {});
-        orch.configure_pipeline_depth(depth, depth, launch_depth);
+        orch.configure_pipeline_depth(grant);
     }
 
     ~CapacityHarness() { allocator.shutdown(); }
@@ -780,7 +777,7 @@ int isolated_admission_outcome(const std::function<int()> &scenario, unsigned al
  * always has a thread to join and never leaves one behind.
  */
 int parks_until_one_of_three_retires() {
-    CapacityHarness h(/*depth=*/3, /*launch_depth=*/3);
+    CapacityHarness h(/*depth=*/3);
     const auto first = h.build_closed_run(1);
     const auto second = h.build_closed_run(2);
     const auto third = h.build_closed_run(3);
@@ -824,7 +821,7 @@ int parks_until_one_of_three_retires() {
 
 /** The same boundary one set lower, where the run this admits third is the one that waits. */
 int parks_until_one_of_two_retires() {
-    CapacityHarness h(/*depth=*/2, /*launch_depth=*/2);
+    CapacityHarness h(/*depth=*/2);
     const auto first = h.build_closed_run(1);
     const auto second = h.build_closed_run(2);
     h.accept(first);
@@ -879,7 +876,7 @@ TEST(ThreeRunCapacityOrchestratorTest, AGrantOfTwoParksTheThirdRunInAdmission) {
 #if defined(__linux__) && defined(__GLIBCXX__)
 TEST(ThreeRunCapacityOrchestratorTest, DirectControlReturnsWhenItsBuildingRunBecomesHead) {
     const int outcome = isolated_admission_outcome([] {
-        CapacityHarness h(/*depth=*/2, /*launch_depth=*/1);
+        CapacityHarness h(/*depth=*/2);
         const auto first = h.build_closed_run(1);
         const RunId second = h.orch.begin_run();
         h.accept(first);
@@ -921,21 +918,18 @@ TEST(ThreeRunCapacityOrchestratorTest, DirectControlReturnsWhenItsBuildingRunBec
 #endif
 
 TEST(ThreeRunCapacityOrchestratorTest, BothSuccessorsArePreparableAtCapacityThree) {
-    CapacityHarness h(/*depth=*/3, /*launch_depth=*/3);
+    CapacityHarness h(/*depth=*/3);
     const auto first = h.build_closed_run(1);
     const auto second = h.build_closed_run(2);
     const auto third = h.build_closed_run(3);
     h.accept(first);
 
     ASSERT_EQ(h.orch.active_run_id(), first.id);
-    // The single-run query keeps answering with the first successor; the list is what lets the
-    // scheduler stage the one behind it in the same round.
-    EXPECT_EQ(h.orch.preparable_run_id(), second.id);
     EXPECT_EQ(h.orch.preparable_run_ids(), (std::vector<RunId>{second.id, third.id}));
 }
 
 TEST(ThreeRunCapacityOrchestratorTest, AuthorizationReachesTheThirdRunOnlyOnceTheSecondIsAccepted) {
-    CapacityHarness h(/*depth=*/3, /*launch_depth=*/3);
+    CapacityHarness h(/*depth=*/3);
     const auto first = h.build_closed_run(1);
     const auto second = h.build_closed_run(2);
     const auto third = h.build_closed_run(3);
@@ -949,29 +943,30 @@ TEST(ThreeRunCapacityOrchestratorTest, AuthorizationReachesTheThirdRunOnlyOnceTh
     EXPECT_EQ(h.orch.early_launch_run_ids(), (std::vector<RunId>{second.id, third.id}));
 }
 
-TEST(ThreeRunCapacityOrchestratorTest, ALaunchDepthOfTwoAuthorizesOneSuccessorOutOfTwoPreparable) {
-    CapacityHarness h(/*depth=*/3, /*launch_depth=*/2);
+TEST(ThreeRunCapacityOrchestratorTest, AFailedMiddleRunBlocksLaterActivationButNotPreparation) {
+    CapacityHarness h(3);
     const auto first = h.build_closed_run(1);
     const auto second = h.build_closed_run(2);
     const auto third = h.build_closed_run(3);
     h.accept(first);
+    h.orch.report_task_error(second.task.task_slot, "failed dispatch");
     h.accept(second);
 
-    // Capacity and launch depth are separate budgets: three runs hold resources, two reach the
-    // device.
     EXPECT_EQ(h.orch.preparable_run_ids(), (std::vector<RunId>{second.id, third.id}));
     EXPECT_EQ(h.orch.early_launch_run_ids(), (std::vector<RunId>{second.id}));
+    EXPECT_TRUE(h.orch.run_activation_authorized(second.id));
+    EXPECT_FALSE(h.orch.run_activation_authorized(third.id));
 }
 
 TEST(ThreeRunCapacityOrchestratorTest, ADepthOfTwoStillLeasesAndAuthorizesOneSuccessor) {
-    CapacityHarness h(/*depth=*/2, /*launch_depth=*/2);
+    CapacityHarness h(/*depth=*/2);
     const auto first = h.build_closed_run(1);
     const auto second = h.build_closed_run(2);
     h.accept(first);
 
     EXPECT_EQ(h.orch.preparable_run_ids(), (std::vector<RunId>{second.id}));
     EXPECT_EQ(h.orch.early_launch_run_ids(), (std::vector<RunId>{second.id}));
-    EXPECT_EQ(h.orch.early_launch_run_id(), second.id);
+    EXPECT_TRUE(h.orch.run_activation_authorized(second.id));
 }
 
 }  // namespace
@@ -1015,6 +1010,91 @@ TEST(ThreeRunCapacityEndpointTest, PhysicalEndRetainsTheEntryUntilStrongTerminal
     EXPECT_EQ(entry->observation_requested, 0);
     endpoint.request_observation(171);  // Old run identity cannot request its successor.
     EXPECT_EQ(entry->observation_requested, 0);
+    // A failure before launch carries no measurement from this generation.
+    set_capacity_entry_state(entry, MailboxState::TASK_FAILED);
+    ASSERT_TRUE(endpoint.poll_progress(progress));
+    EXPECT_EQ(progress.kind, WorkerProgressKind::COMPLETED);
+    EXPECT_EQ(progress.dispatch.dispatch_id, 182u);
+    EXPECT_EQ(progress.completion.admissible_run_resource_sets, 0u);
+    allocator.shutdown();
+}
+
+TEST(ThreeRunCapacityEndpointTest, PeerCancellationWakesASuccessorBeforeOrAfterStaging) {
+    for (const bool cancel_before_staging : {false, true}) {
+        for (const auto disposition :
+             {MailboxPreparationDisposition::VALIDATED_ONLY, MailboxPreparationDisposition::NATIVE_PREPARED}) {
+            SCOPED_TRACE(cancel_before_staging);
+            SCOPED_TRACE(static_cast<int>(disposition));
+            alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
+            Ring allocator;
+            allocator.init(0);
+            const TaskSlot slot = capacity_progress_slot(allocator, 172, 1, 16);
+            LocalMailboxEndpoint endpoint(0, mailbox.data(), mailbox.size(), -1, 2);
+            endpoint.submit_progress(&allocator, WorkerDispatch{slot, 0, 182, /*prepare_only=*/true});
+            auto *entry = capacity_entry(mailbox, 0);
+            WorkerEndpointProgress progress;
+            if (cancel_before_staging) {
+                endpoint.request_peer_cancel(172);
+                ASSERT_EQ(capacity_entry_state(entry), MailboxState::IDLE);
+            }
+            capacity_consume_frame(mailbox, 0, disposition);
+            ASSERT_TRUE(endpoint.poll_progress(progress));
+            ASSERT_EQ(progress.kind, WorkerProgressKind::FRAME_STAGED);
+            if (!cancel_before_staging) endpoint.request_peer_cancel(172);
+            // The child checks cancellation on ACTIVATE and abandons the unlaunched run.
+            EXPECT_EQ(capacity_entry_state(entry), MailboxState::ACTIVATE);
+            EXPECT_EQ(entry->peer_cancel_requested, 1);
+            EXPECT_EQ(entry->accepted, 0);
+            EXPECT_FALSE(endpoint.poll_progress(progress));
+            set_capacity_entry_state(entry, MailboxState::TASK_FAILED);
+            ASSERT_TRUE(endpoint.poll_progress(progress));
+            EXPECT_EQ(progress.kind, WorkerProgressKind::COMPLETED);
+            EXPECT_EQ(progress.completion.outcome, EndpointOutcome::TASK_FAILURE);
+            EXPECT_EQ(capacity_entry_state(entry), MailboxState::IDLE);
+            allocator.shutdown();
+        }
+    }
+}
+
+TEST(ThreeRunCapacityEndpointTest, PeerCancellationNamesOnlyTheLiveRunAndDoesNotRetireIt) {
+    alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
+    Ring allocator;
+    allocator.init(0);
+    const TaskSlot first = capacity_progress_slot(allocator, 171, 0, 15);
+    const TaskSlot second = capacity_progress_slot(allocator, 172, 1, 16);
+    const TaskSlot replacement = capacity_progress_slot(allocator, 173, 0, 17);
+    LocalMailboxEndpoint endpoint(0, mailbox.data(), mailbox.size(), -1, 3);
+    endpoint.submit_progress(&allocator, WorkerDispatch{first, 0, 181, false});
+    capacity_consume_frame(mailbox, 0, MailboxPreparationDisposition::NATIVE_PREPARED);
+    endpoint.submit_progress(&allocator, WorkerDispatch{second, 0, 182, false});
+    capacity_consume_frame(mailbox, 1, MailboxPreparationDisposition::NATIVE_PREPARED);
+    auto *entry = capacity_entry(mailbox, 0);
+    auto *other = capacity_entry(mailbox, 1);
+    const auto state = capacity_entry_state(entry);
+    const auto generation = entry->entry_generation;
+    endpoint.request_peer_cancel(171);
+    EXPECT_EQ(entry->peer_cancel_requested, 1);
+    EXPECT_EQ(other->peer_cancel_requested, 0);
+    EXPECT_EQ(entry->entry_generation, generation);
+    EXPECT_EQ(capacity_entry_state(entry), state);
+
+    // A damaged/stale identity never grants a write into the occupied entry.
+    const auto dispatch = other->dispatch_id;
+    other->dispatch_id++;
+    endpoint.request_peer_cancel(172);
+    EXPECT_EQ(other->peer_cancel_requested, 0);
+    other->dispatch_id = dispatch;
+    set_capacity_entry_state(entry, MailboxState::TASK_FAILED);
+    WorkerEndpointProgress progress;
+    while (endpoint.poll_progress(progress)) {
+        if (progress.kind == WorkerProgressKind::COMPLETED) break;
+    }
+    ASSERT_EQ(progress.kind, WorkerProgressKind::COMPLETED);
+    endpoint.submit_progress(&allocator, WorkerDispatch{replacement, 0, 183, false});
+    ASSERT_NE(entry->entry_generation, generation);
+    EXPECT_EQ(entry->peer_cancel_requested, 0);
+    endpoint.request_peer_cancel(171);
+    EXPECT_EQ(entry->peer_cancel_requested, 0);
     allocator.shutdown();
 }
 
@@ -1114,10 +1194,11 @@ void complete_capacity_requests(
 TEST(ThreeRunCapacityEndpointTest, PhysicalEndFoldsMeasuredCapacityBeforeSemanticDelivery) {
     alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
     Worker worker(3, 1ULL << 20);
-    worker.configure_pipeline_depth(3, 0, 3, 1);
+    worker.configure_pipeline_depth(3);
     worker.add_next_level_worker(0, mailbox.data(), mailbox.size(), -1, 3);
     worker.init();
     Orchestrator &orch = worker.get_orchestrator();
+    orch.update_admissible_depth(1);
     const RunId first = orch.begin_run();
     CallableIdentity callable;
     callable.digest.fill(219);
@@ -1184,7 +1265,7 @@ TEST(ThreeRunCapacityEndpointTest, TerminalFallbackRegistersNarrowingBeforePromo
         SCOPED_TRACE(reported);
         alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
         Worker worker(3, 1ULL << 20);
-        worker.configure_pipeline_depth(3, 0, 3);
+        worker.configure_pipeline_depth(3);
         worker.add_next_level_worker(0, mailbox.data(), mailbox.size(), -1, 3);
         worker.init();
         auto &orch = worker.get_orchestrator();
@@ -1235,11 +1316,12 @@ TEST(ThreeRunCapacityEndpointTest, GroupCapacityWaitsForEveryPhysicalMemberAndCl
         alignas(8) std::array<char, MAILBOX_SIZE> first_mailbox{};
         alignas(8) std::array<char, MAILBOX_SIZE> second_mailbox{};
         Worker worker(3, 1ULL << 20);
-        worker.configure_pipeline_depth(3, 0, 3, 1);
+        worker.configure_pipeline_depth(3);
         worker.add_next_level_worker(0, first_mailbox.data(), first_mailbox.size(), -1, 3);
         worker.add_next_level_worker(1, second_mailbox.data(), second_mailbox.size(), -1, 3);
         worker.init();
         auto &orch = worker.get_orchestrator();
+        orch.update_admissible_depth(1);
         const RunId run = orch.begin_run();
         CallableIdentity callable;
         callable.digest.fill(223);
@@ -1297,7 +1379,7 @@ TEST(ThreeRunCapacityEndpointTest, GroupCapacityWaitsForEveryPhysicalMemberAndCl
 }
 
 TEST(ThreeRunCapacityEndpointTest, PersistentDemandWaitsOnlyThroughAuthorizedActivationPublication) {
-    CapacityHarness h(2, 2);
+    CapacityHarness h(2);
     const auto first = h.build_closed_run(301);
     const auto second = h.build_closed_run(302);
     h.accept(first);

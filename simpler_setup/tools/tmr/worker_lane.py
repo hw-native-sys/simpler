@@ -31,7 +31,7 @@ _MARKER_MIN_DUR_US = 0.02
 def contribute_worker_lane_events(records, thread_idx, ctx):
     """``(events, anchors)`` for the markers in one scheduler thread's records.
 
-    An anchor is ``(run_epoch, task_id, row)``: the caller keys them by run,
+    An anchor is ``(execution_sequence, task_id, row)``: the caller keys them by run,
     because a dependency arrow must land on the marker drawn for its own run.
     """
     events = []
@@ -60,7 +60,7 @@ def contribute_worker_lane_events(records, thread_idx, ctx):
             # A rendered predicated_skip is by definition the failing branch:
             # a passing predicate runs the task and records it as one.
             event_args["predicated_pass"] = False
-        ctx.with_run_epoch(event_args, record)
+        ctx.with_execution_sequence(event_args, record)
         event_id = ctx.next_event_id()
         events.append(
             {
@@ -78,11 +78,11 @@ def contribute_worker_lane_events(records, thread_idx, ctx):
         if task_id is not None:
             anchors.append(
                 (
-                    record.get("run_epoch"),
+                    record.get("execution_sequence"),
                     task_id,
                     {
                         "task_id": task_id,
-                        "run_epoch": record.get("run_epoch"),
+                        "execution_sequence": record.get("execution_sequence"),
                         "start_time_us": start_us,
                         "end_time_us": start_us + dur,
                         "receive_time_us": start_us,

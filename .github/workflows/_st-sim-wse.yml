@@ -66,7 +66,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Validate manual mode
@@ -136,10 +136,10 @@ jobs:
             --pto-session-timeout ${{ inputs.session_timeout_seconds }} --require-pto-isa \
             --manual "$MANUAL_MODE"
 
-      - name: Run dependency capture smoke (wsesim)
+      - name: Run dependency and PE swimlane capture smoke (wsesim)
         if: inputs.include_dfx_smokes
         run: |
           .venv/bin/python -m pytest tests/st/wse/host_build_graph/vector_example \
-            --platform wsesim --device 0-15 --max-parallel "$ST_MAX_PARALLEL" --enable-dep-gen \
+            --platform wsesim --device 0-15 --max-parallel "$ST_MAX_PARALLEL" --enable-dep-gen --enable-chip-swimlane \
             --pto-session-timeout ${{ inputs.session_timeout_seconds }} --require-pto-isa \
             --manual "${{ inputs.manual_mode == 'only' && 'only' || 'include' }}"

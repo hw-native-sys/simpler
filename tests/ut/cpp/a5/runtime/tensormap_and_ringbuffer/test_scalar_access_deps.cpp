@@ -21,6 +21,7 @@
 #include <tuple>
 #include <vector>
 
+#include "common/platform_config.h"
 #include "utils/device_arena.h"
 #include "runtime_core.h"
 #include <functional>
@@ -120,6 +121,60 @@ protected:
         sm_arena.release();
     }
 };
+
+class TensorOwnerWait : public ScalarAccessDeps,
+                        public ::testing::WithParamInterface<bool> {};
+
+TEST_P(TensorOwnerWait, ReadChecksTheSimulatorDeadline) {
+    orch.begin_scope();
+    uint32_t shape[] = {1}, index[] = {0};
+    TensorCreateInfo info(shape, 1, DataType::INT32);
+    CoreTaskArgs args;
+    args.add_output(info);
+    auto output = orch.submit_dummy_task(args);
+    TaskId owner = output.task_id();
+    ASSERT_TRUE(owner.is_valid());
+    CoreTaskArgs other_args;
+    TaskId other = orch.submit_dummy_task(other_args).task_id();
+    ASSERT_TRUE(other.is_valid());
+    ASSERT_EQ(other.ring(), owner.ring());
+    auto &ring = sm_handle->header->rings[owner.ring()];
+    auto &slot = ring.get_slot_state_by_task_id(owner.local_id());
+    auto &sibling = ring.get_slot_state_by_task_id(other.local_id());
+    slot.task_state.store(CHIP_TASK_PENDING);
+    sibling.task_state.store(CHIP_TASK_PENDING);
+    const auto &tensor = output.get_ref(0);
+    ASSERT_EQ(tensor.owner_task_id, owner);
+    ASSERT_NE(tensor.buffer.addr, 0U);
+    auto *data = reinterpret_cast<int32_t *>(tensor.buffer.addr) + tensor.start_offset;
+    *data = 0;
+
+    // Advance only the fake counter. An unrelated completion must neither
+    // release this read nor restart the owner's deadline.
+    static_assert(PLATFORM_SIM_TENSOR_DATA_WAIT_TIMEOUT_MS > PLATFORM_ONBOARD_TENSOR_DATA_WAIT_TIMEOUT_MS);
+    constexpr uint64_t deadline = PLATFORM_SIM_TENSOR_DATA_WAIT_TIMEOUT_MS * (PLATFORM_PROF_SYS_CNT_FREQ / 1000);
+    const bool late = GetParam();
+    clock_calls = 0;
+    clock_hook = [&] {
+        if (clock_calls == 2) {
+            clock_value = deadline / 2;
+            sibling.task_state.store(CHIP_TASK_COMPLETED);
+        } else if (clock_calls >= 3) {
+            clock_value = deadline + (late ? 1 : 0);
+            // Release on an unexpected extra poll too, so a missed timeout fails without hanging.
+            if (!late || clock_calls > 3) {
+                *data = 7;
+                slot.task_state.store(CHIP_TASK_COMPLETED);
+            }
+        }
+    };
+    EXPECT_EQ(get_tensor_data(&rt, tensor, 1, index), late ? 0U : 7U);
+    EXPECT_EQ(clock_calls, 3);
+    EXPECT_EQ(orch.fatal, late);
+    EXPECT_EQ(sm_handle->header->orch_error_code.load(), late ? SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT : 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(Deadline, TensorOwnerWait, ::testing::Bool());
 
 TEST_F(ScalarAccessDeps, ReadWaitsForEveryDeclaredTask) {
     orch.begin_scope(ScopeMode::MANUAL);

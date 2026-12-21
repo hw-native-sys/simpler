@@ -29,6 +29,7 @@
 
 #include "graph_execution.h"
 #include "graph_host_state.h"
+#include "graph_recording.h"
 #include "graph_submit.h"
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/shared_memory.h"
@@ -42,7 +43,7 @@ protected:
     OrchestratorState orch{};
     GraphHostStatePtr graph_state;
     std::vector<char> gm_heap;
-    std::vector<std::byte> definition_staging;
+    std::vector<std::byte> graph_staging;
 
     static constexpr size_t HEAP_BYTES = 8 * 1024 * 1024;
     static constexpr size_t STAGING_BYTES = 256 * 1024;
@@ -54,12 +55,12 @@ protected:
 
         ASSERT_TRUE(orch.init(sm_handle->sm_base, gm_heap.data(), HEAP_BYTES, CHIP_DEFAULT_GRAPH_TASKS));
 
-        definition_staging.assign(STAGING_BYTES, std::byte{0});
+        graph_staging.assign(STAGING_BYTES, std::byte{0});
         GraphImageArena arena{};
-        arena.base = definition_staging.data();
-        arena.capacity = definition_staging.size();
+        arena.base = graph_staging.data();
+        arena.capacity = graph_staging.size();
         arena.object_prefix_bytes = sizeof(GraphImageHeader);
-        arena.object_align = GRAPH_DEFINITION_OBJECT_ALIGN;
+        arena.object_align = GRAPH_IMAGE_OBJECT_ALIGN;
         graph_state = make_graph_host_state(arena);
         ASSERT_NE(graph_state, nullptr);
         orch.graph_host_state = graph_state.get();
@@ -71,6 +72,35 @@ protected:
         sm_arena.release();
     }
 };
+
+TEST_F(HbgGraphRecordingBoundsTest, PackedImageIsIndependentOfPreviousBufferContents) {
+    std::array<uint32_t, 16> storage{};
+    uint32_t shape[] = {static_cast<uint32_t>(storage.size())};
+    auto boundary = simpler::hbg::make_tensor_external(storage.data(), shape, 1);
+
+    orch.begin_scope();
+    GraphTaskArgs boundary_args;
+    boundary_args.add_input(boundary);
+    const auto graph = orch.graph_begin(0x6B0D5A22, boundary_args);
+    ASSERT_TRUE(graph.recording);
+    ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary_args));
+
+    CoreTaskArgs task_args;
+    task_args.add_input(graph.params->tensor(0).ref());
+    ASSERT_TRUE(orch.submit_dummy_task(task_args).task_id().is_valid());
+
+    const auto *recording = active_graph_recording(&orch);
+    ASSERT_NE(recording, nullptr);
+    const auto layout = graph_layout_image(*recording);
+    ASSERT_TRUE(layout.has_value());
+    std::vector<std::byte> first(layout->total_bytes, std::byte{0x2A});
+    std::vector<std::byte> second(layout->total_bytes, std::byte{0x7F});
+    ASSERT_TRUE(graph_pack_image(*recording, *layout, first.data()));
+    ASSERT_TRUE(graph_pack_image(*recording, *layout, second.data()));
+    ASSERT_TRUE(orch.graph_end());
+
+    EXPECT_TRUE(std::equal(first.begin(), first.end(), second.begin()));
+}
 
 // A Graph recorded after SUB_TASK_MAX_NUM ordinary tasks. Its recorded task registers
 // its outputs in the recording hazard map keyed on its own id, so that id decides
@@ -121,7 +151,7 @@ TEST_F(HbgGraphRecordingBoundsTest, RecordedTaskIsKeyedByItsIndexNotByTheRunsNum
 
 // Channel the outer shell owns: a boundary tensor allocated before the Graph makes
 // compute_task_fanin emit that pre-Graph producer for every task reading it. No edge
-// in the Definition may name it — the shell was submitted through the ordinary path
+// in the Graph may name it — the shell was submitted through the ordinary path
 // against the same boundary, so its own fanin orders the whole body behind it.
 TEST_F(HbgGraphRecordingBoundsTest, PreGraphProducerOfABoundaryTensorContributesNoEdge) {
     std::array<uint32_t, 16> storage{};
@@ -150,23 +180,23 @@ TEST_F(HbgGraphRecordingBoundsTest, PreGraphProducerOfABoundaryTensorContributes
     ASSERT_TRUE(orch.submit_dummy_task(task_args).task_id().is_valid());
     ASSERT_TRUE(orch.graph_end());
 
-    const std::vector<GraphHostImage> published = graph_host_definitions(*graph_state);
+    const std::vector<GraphHostImage> published = graph_host_images(*graph_state);
     ASSERT_EQ(published.size(), 1u);
     const GraphHostImage &entry = published.front();
     ASSERT_NE(entry.object_offset, GRAPH_NO_OBJECT_OFFSET) << "the staging arena is sized to hold this image";
-    const auto *definition =
-        reinterpret_cast<const Graph *>(definition_staging.data() + entry.object_offset + sizeof(GraphImageHeader));
-    EXPECT_EQ(definition->task_count, 1u);
-    EXPECT_EQ(definition->edge_count, 0u) << "the pre-Graph producer is reached through the shell, not through an "
-                                             "edge the Definition carries";
-    EXPECT_EQ(definition->root_count, 1u);
+    const auto *recorded_graph =
+        reinterpret_cast<const Graph *>(graph_staging.data() + entry.object_offset + sizeof(GraphImageHeader));
+    EXPECT_EQ(recorded_graph->task_count, 1u);
+    EXPECT_EQ(recorded_graph->edge_count, 0u) << "the pre-Graph producer is reached through the shell, not through an "
+                                                 "edge the Graph carries";
+    EXPECT_EQ(recorded_graph->root_count, 1u);
 }
 
 // Two parameters over one buffer are one alias partition and must land in one
 // parameter window. The shadow tensor map infers WAR/WAW edges by buffer address, so
 // giving them separate windows would tell the recorder they are unrelated memory and
 // the edge between a write through one and a read through the other would vanish --
-// silently, into a Definition that replays a DAG the body never had.
+// silently, into a Graph that replays a DAG the body never had.
 TEST_F(HbgGraphRecordingBoundsTest, TwoViewsOfOneBufferShareAWindowAndKeepTheEdgeBetweenThem) {
     std::array<uint32_t, 16> storage{};
     uint32_t shape[] = {static_cast<uint32_t>(storage.size())};
@@ -196,14 +226,14 @@ TEST_F(HbgGraphRecordingBoundsTest, TwoViewsOfOneBufferShareAWindowAndKeepTheEdg
     ASSERT_TRUE(orch.submit_dummy_task(reader_args).task_id().is_valid());
     ASSERT_TRUE(orch.graph_end());
 
-    const std::vector<GraphHostImage> published = graph_host_definitions(*graph_state);
+    const std::vector<GraphHostImage> published = graph_host_images(*graph_state);
     ASSERT_EQ(published.size(), 1u);
     const GraphHostImage &entry = published.front();
     ASSERT_NE(entry.object_offset, GRAPH_NO_OBJECT_OFFSET);
-    const auto *definition =
-        reinterpret_cast<const Graph *>(definition_staging.data() + entry.object_offset + sizeof(GraphImageHeader));
-    EXPECT_EQ(definition->task_count, 2u);
-    EXPECT_EQ(definition->edge_count, 1u) << "the reader depends on the writer through the buffer they share";
+    const auto *recorded_graph =
+        reinterpret_cast<const Graph *>(graph_staging.data() + entry.object_offset + sizeof(GraphImageHeader));
+    EXPECT_EQ(recorded_graph->task_count, 2u);
+    EXPECT_EQ(recorded_graph->edge_count, 1u) << "the reader depends on the writer through the buffer they share";
 }
 
 // A boundary of no tensors records and publishes. This is the shape a Config-driven Graph has:
@@ -212,7 +242,7 @@ TEST_F(HbgGraphRecordingBoundsTest, TwoViewsOfOneBufferShareAWindowAndKeepTheEdg
 //
 // The whole path, through the real recorder rather than a hand-built image: the admission
 // `rt_graph_args_cacheable` decides, then graph_prepare, a recorded sub-task, graph_end, and the
-// published Definition. Entering at replay would prove nothing here — the two ends disagreeing
+// published Graph. Entering at replay would prove nothing here — the two ends disagreeing
 // about a zero-tensor boundary is exactly the defect this pins, and a submission admitted at one
 // end and refused at the other records a whole body before failing at graph_end.
 TEST_F(HbgGraphRecordingBoundsTest, ABoundaryOfNoTensorsRecordsAndPublishes) {
@@ -240,20 +270,59 @@ TEST_F(HbgGraphRecordingBoundsTest, ABoundaryOfNoTensorsRecordsAndPublishes) {
 
     ASSERT_TRUE(orch.graph_end()) << "the recording end must publish what the submission end admitted";
 
-    const std::vector<GraphHostImage> published = graph_host_definitions(*graph_state);
-    ASSERT_EQ(published.size(), 1u) << "a zero-tensor boundary yields a Definition like any other";
+    const std::vector<GraphHostImage> published = graph_host_images(*graph_state);
+    ASSERT_EQ(published.size(), 1u) << "a zero-tensor boundary yields a Graph like any other";
     const GraphHostImage &entry = published.front();
     ASSERT_NE(entry.object_offset, GRAPH_NO_OBJECT_OFFSET);
-    const auto *definition =
-        reinterpret_cast<const Graph *>(definition_staging.data() + entry.object_offset + sizeof(GraphImageHeader));
-    EXPECT_EQ(definition->boundary_tensor_count, 0);
-    EXPECT_EQ(definition->boundary_scalar_count, 1);
-    EXPECT_EQ(definition->task_count, 1u);
+    const auto *recorded_graph =
+        reinterpret_cast<const Graph *>(graph_staging.data() + entry.object_offset + sizeof(GraphImageHeader));
+    EXPECT_EQ(recorded_graph->boundary_tensor_count, 0);
+    EXPECT_EQ(recorded_graph->boundary_scalar_count, 1);
+    EXPECT_EQ(recorded_graph->task_count, 1u);
+}
+
+TEST_F(HbgGraphRecordingBoundsTest, PublishesReusedHeapOffsetsInTheGraph) {
+    orch.begin_scope();
+    GraphTaskArgs boundary;
+    const auto graph = orch.graph_begin(0x20E50A12, boundary);
+    ASSERT_TRUE(graph.recording);
+    ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
+
+    uint32_t shape[] = {16};
+    const TensorCreateInfo output(shape, 1, DataType::UINT32);
+    MixedKernels kernel{};
+    kernel.aiv0_kernel_id = 0;
+    CoreTaskArgs first_args;
+    first_args.add_output(output);
+    const auto first = orch.submit_task(kernel, first_args);
+    ASSERT_TRUE(first.task_id().is_valid());
+
+    CoreTaskArgs middle_args;
+    middle_args.add_input(first.get_ref(0));
+    middle_args.add_output(output);
+    const auto middle = orch.submit_task(kernel, middle_args);
+    ASSERT_TRUE(middle.task_id().is_valid());
+
+    CoreTaskArgs last_args;
+    last_args.add_input(middle.get_ref(0));
+    last_args.add_output(output);
+    last_args.add_output(output);
+    ASSERT_TRUE(orch.submit_task(kernel, last_args).task_id().is_valid());
+    ASSERT_TRUE(orch.graph_end());
+
+    const auto images = graph_host_images(*graph_state);
+    ASSERT_EQ(images.size(), 1U);
+    const auto *base = graph_staging.data() + images.front().object_offset + sizeof(GraphImageHeader);
+    const auto &recorded_graph = *reinterpret_cast<const Graph *>(base);
+    ASSERT_EQ(recorded_graph.task_count, 3U);
+    const auto *offsets = reinterpret_cast<const uint64_t *>(base + recorded_graph.off_sub_task_offsets);
+    EXPECT_EQ(offsets[0], offsets[2]);
+    EXPECT_NE(offsets[0], offsets[1]);
 }
 
 // A manual-scope producer has no tensor-map output edge. The Graph shell must
 // preserve its explicit predecessor on the first recording, an in-flight reuse,
-// and a published cache hit. Those invocation edges never enter the Definition.
+// and a published cache hit. Those invocation edges never enter the Graph.
 TEST_F(HbgGraphRecordingBoundsTest, ExplicitPredecessorsBelongToEachOuterShell) {
     std::array<uint32_t, 16> storage{};
     uint32_t shape[] = {static_cast<uint32_t>(storage.size())};
@@ -314,13 +383,60 @@ TEST_F(HbgGraphRecordingBoundsTest, ExplicitPredecessorsBelongToEachOuterShell) 
         std::sort(actual.begin(), actual.end());
         EXPECT_EQ(actual, want[i]) << "shell " << i;
     }
-    const auto published = graph_host_definitions(*graph_state);
+    const auto published = graph_host_images(*graph_state);
     ASSERT_EQ(published.size(), 1U);
     const auto &entry = published.front();
-    const auto *definition =
-        reinterpret_cast<const Graph *>(definition_staging.data() + entry.object_offset + sizeof(GraphImageHeader));
-    EXPECT_EQ(definition->task_count, 1U);
-    EXPECT_EQ(definition->edge_count, 0U);
+    const auto *recorded_graph =
+        reinterpret_cast<const Graph *>(graph_staging.data() + entry.object_offset + sizeof(GraphImageHeader));
+    EXPECT_EQ(recorded_graph->task_count, 1U);
+    EXPECT_EQ(recorded_graph->edge_count, 0U);
+}
+
+TEST_F(HbgGraphRecordingBoundsTest, CalendarHintsBelongToIndividualInvocationsOfOneGraph) {
+    const uint64_t graph_key = 0x2010;
+    const uint64_t graph_id = 0xA62010;
+    orch.begin_scope();
+    const GraphTaskArgs boundary{};
+
+    const auto first = orch.graph_begin(graph_key, boundary, simpler::hbg::GraphCalendarHint{graph_id, 0});
+    ASSERT_FALSE(first.has_error);
+    ASSERT_TRUE(first.recording);
+    const auto inflight = orch.graph_begin(graph_key, boundary, simpler::hbg::GraphCalendarHint{graph_id, 11});
+    ASSERT_FALSE(inflight.has_error);
+    EXPECT_FALSE(inflight.recording);
+
+    ASSERT_TRUE(orch.graph_prepare(first.recording_handle, boundary));
+    ASSERT_TRUE(orch.submit_dummy_task(CoreTaskArgs{}).task_id().is_valid());
+    ASSERT_TRUE(orch.graph_end());
+
+    const auto cached = orch.graph_begin(graph_key, boundary, simpler::hbg::GraphCalendarHint{graph_id, 22});
+    ASSERT_FALSE(cached.has_error);
+    EXPECT_FALSE(cached.recording);
+    const auto default_options = orch.graph_begin(graph_key, boundary);
+    ASSERT_FALSE(default_options.has_error);
+    EXPECT_FALSE(default_options.recording);
+    orch.end_scope();
+    orch.graph_commit();
+    ASSERT_FALSE(orch.is_fatal());
+
+    ASSERT_EQ(graph_host_images(*graph_state).size(), 1u);
+    const std::array<TaskId, 4> shells{first.task_id, inflight.task_id, cached.task_id, default_options.task_id};
+    const std::array<uint64_t, 3> hashes{0, 11, 22};
+    ASSERT_EQ(graph_host_upload_count(*graph_state), shells.size());
+    for (size_t i = 0; i < shells.size(); ++i) {
+        ASSERT_TRUE(shells[i].is_valid());
+        const auto upload = graph_host_upload(*graph_state, i);
+        ASSERT_TRUE(upload.has_value());
+        EXPECT_EQ(upload->graph_key, graph_key);
+        EXPECT_EQ(upload->outer_slot, &orch.sm_header->tasks.storage_at(shells[i].local_id()).slot);
+        if (i < hashes.size()) {
+            ASSERT_TRUE(upload->calendar_hint.has_value());
+            EXPECT_EQ(upload->calendar_hint->graph_id, graph_id);
+            EXPECT_EQ(upload->calendar_hint->calendar_hash, hashes[i]);
+        } else {
+            EXPECT_FALSE(upload->calendar_hint.has_value());
+        }
+    }
 }
 
 class HbgGraphExplicitDependencyRejectionTest : public HbgGraphRecordingBoundsTest,

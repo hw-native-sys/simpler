@@ -13,20 +13,37 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace wse {
-// One device-owned backing: contiguous application windows followed by private runtime windows.
+// Local SRAM belongs to each Core, sync SRAM to the device and global memory to its sharing domain.
 class SramStorage {
 public:
+    struct GlobalMemoryBacking {
+        uint32_t domain_id;
+        uint64_t file_device;
+        uint64_t file_inode;
+        bool charge_capacity;
+    };
+    struct DeviceGroup {
+        std::string directory;
+        std::vector<int32_t> devices;
+        int32_t device_id;
+    };
     SramStorage();
-    void freeze();
+    explicit SramStorage(DeviceGroup group);
+    void bind_group_memory(int32_t device_id);
+    std::vector<GlobalMemoryWindow> global_memory_windows() const;
+    GlobalMemoryBacking global_memory_backing() const;
+    void initialize(uint32_t device_id);
+    MemoryWindow window(int32_t core) const;
+    SramRegion sync_region() const;
     uint32_t core_count() const;
+    std::optional<DeviceGroup> device_group() const { return group_; }
     std::vector<uint64_t> configuration() const;
     std::vector<uint64_t> info(uint32_t core) const;
-    void *claim(size_t bytes);
-    bool owns(const void *ptr) const;
-    void release(void *ptr);
     void check_application(uint64_t address, uint64_t bytes) const;
     std::vector<SramAllocation> allocations() const;
     std::vector<SramRegion> regions() const;
@@ -36,15 +53,21 @@ public:
     size_t committed_bytes() const;
 
 private:
-    struct Free {
+    struct Unmap {
+        size_t bytes;
         void operator()(std::byte *p) const noexcept;
     };
     mutable std::mutex mutex_;
-    std::unique_ptr<std::byte, Free> backing_;
+    using Mapping = std::unique_ptr<std::byte, Unmap>;
+    static Mapping map(size_t bytes, int shared_fd = -1);
+    std::optional<DeviceGroup> group_;
+    std::optional<GlobalMemoryBacking> global_backing_;
+    std::vector<GlobalMemoryWindow> global_windows_;
+    size_t home_slot_{0};
+    Mapping local_{nullptr, Unmap{0}}, global_{nullptr, Unmap{0}}, sync_{nullptr, Unmap{0}};
     std::vector<uint64_t> capacities_, reserves_, runtime_used_;
-    uint64_t application_bytes_{0};
+    std::vector<uint64_t> starts_;
     uint64_t total_bytes_{0};
-    bool claimed_{false};
-    void initialize_locked();
+    MemoryWindow local_window_locked(uint32_t core) const;
 };
 }  // namespace wse

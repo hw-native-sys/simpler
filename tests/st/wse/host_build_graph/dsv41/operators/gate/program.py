@@ -1,0 +1,85 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Native reusable compilation/registration interface; Worker ownership stays with the caller."""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import ChipCallable, CoreCallable
+
+from simpler_setup.kernel_compiler import KernelCompiler
+
+from ...common import tensor_transfer
+from ...common.exchange import native
+from .kernels.orchestration.deploy import prepare
+
+__all__ = ["Program", "build", "prepare"]
+
+
+class Compiler(KernelCompiler):
+    def __init__(self, platform, *, recipes_dispatch):
+        super().__init__(platform)
+        self.recipes_dispatch = recipes_dispatch
+
+    def _sim_incore_compile_flags(self, core_type):
+        return [
+            *super()._sim_incore_compile_flags(core_type),
+            *(["-DDSV41_GATE_RECIPES_DISPATCH"] if self.recipes_dispatch else []),
+        ]
+
+
+@dataclass
+class Program:
+    core: object
+    orchestration: bytes
+    exchange: object
+    transfer: object
+    entries: tuple
+
+    def register(self, worker, counts):
+        return {
+            count: worker.register(
+                ChipCallable.build(
+                    signature=[direction for _ in range(count) for direction in (D.INOUT, D.IN, D.IN, D.INOUT, D.INOUT)]
+                    + [D.SCALAR] * 8,
+                    func_name="aicpu_orchestration_entry",
+                    config_name="aicpu_orchestration_config",
+                    binary=self.orchestration,
+                    children=[(entry, self.core) for entry in self.entries],
+                )
+            )
+            for count in sorted(set(counts))
+        }
+
+
+def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_dispatch=True):
+    Path(build_dir).mkdir(parents=True, exist_ok=True)
+    compiler = Compiler(platform, recipes_dispatch=recipes_dispatch)
+    root = Path(__file__).parent / "kernels"
+    core = CoreCallable.build(
+        signature=[D.INOUT, D.IN, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 4,
+        binary=compiler.compile_incore(
+            str(root / "incore/kernel.cpp"),
+            core_type="",
+            build_dir=build_dir,
+            pto_isa_root=pto_isa_root,
+            extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+        ),
+    )
+    return Program(
+        core,
+        compiler.compile_orchestration(
+            "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
+        ),
+        native.build(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
+        tensor_transfer.build(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
+        (38, 39, 139, 40, 41, 42, 43),
+    )

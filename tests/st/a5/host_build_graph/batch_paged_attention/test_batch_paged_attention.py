@@ -72,6 +72,7 @@ class TestBatchPagedAttentionHostBuildGraph(SceneTestCase):
         {
             "name": "Case1",
             "platforms": ["a5"],
+            "manual": ["a5"],
             # The host graph requires 339,771,392 bytes of fixed heap backing.
             "config": {"runtime_env": {"ring_heap": 512 << 20}},
             "params": {

@@ -160,18 +160,22 @@ Worker::~Worker() {
     if (initialized_) close();
 }
 
-void Worker::add_worker(WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets) {
+void Worker::add_worker(
+    WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets,
+    bool supports_cohort_prepare
+) {
     if (initialized_) throw std::runtime_error("Worker: add_worker after init");
     if (type == WorkerType::NEXT_LEVEL) {
-        manager_.add_next_level(mailbox, mailbox_bytes, child_pid, granted_sets);
+        manager_.add_next_level(mailbox, mailbox_bytes, child_pid, granted_sets, supports_cohort_prepare);
     } else manager_.add_sub(mailbox, mailbox_bytes, child_pid);
 }
 
 void Worker::add_next_level_worker(
-    int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets
+    int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets,
+    bool supports_cohort_prepare
 ) {
     if (initialized_) throw std::runtime_error("Worker: add_next_level_worker after init");
-    manager_.add_next_level_at(worker_id, mailbox, mailbox_bytes, child_pid, granted_sets);
+    manager_.add_next_level_at(worker_id, mailbox, mailbox_bytes, child_pid, granted_sets, supports_cohort_prepare);
 }
 
 void Worker::add_remote_l3_socket(
@@ -210,14 +214,34 @@ void Worker::add_mpi_group_mailbox(
 
 void Worker::add_remote_l3_mpi(
     int32_t worker_id, uint64_t session_id, const std::string &transport_name,
-    const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s
+    const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
+    int32_t remote_worker_level, bool stage_l3_host_buffers, bool stage_l2_host_none
 ) {
     if (initialized_) throw std::runtime_error("Worker: add_remote_l3_mpi after init");
-    auto transport = std::make_unique<MpiDirectTransport>(hub, worker_id, attach_timeout_s, runtime_timeout_s);
-    transport->expect_hello_ready();
-    manager_.add_next_level_endpoint(
-        std::make_unique<RemoteL3Endpoint>(worker_id, session_id, transport_name, std::move(transport))
+    const bool subworker = remote_worker_level == 0;
+    if (!subworker && remote_worker_level != 2 && remote_worker_level != 3) {
+        throw std::invalid_argument("MPI executor must be an L2, L3 or CPU SubWorker");
+    }
+    const auto kind = subworker                ? WorkerEndpointKind::MPI_SUB :
+                      remote_worker_level == 2 ? WorkerEndpointKind::REMOTE_L2 :
+                                                 WorkerEndpointKind::REMOTE_L3;
+    const bool deferred_progress = subworker || remote_worker_level == 2 || transport_progress_ != nullptr;
+    auto transport =
+        std::make_unique<MpiDirectTransport>(hub, worker_id, attach_timeout_s, runtime_timeout_s, deferred_progress);
+    transport->expect_hello_ready(remote_worker_level == 2, stage_l3_host_buffers);
+    auto endpoint = std::make_unique<RemoteL3Endpoint>(
+        worker_id, session_id, transport_name, std::move(transport), kind, stage_l3_host_buffers, stage_l2_host_none
     );
+    if (subworker) {
+        manager_.add_sub_endpoint(std::move(endpoint));
+    } else {
+        manager_.add_next_level_endpoint(std::move(endpoint));
+    }
+}
+
+void Worker::set_transport_progress(std::shared_ptr<SchedulerTransportProgress> progress) {
+    if (initialized_ || transport_progress_) throw std::logic_error("Worker: transport progress already configured");
+    transport_progress_ = std::move(progress);
 }
 
 void Worker::init() {
@@ -228,6 +252,17 @@ void Worker::init() {
     manager_.start(
         &allocator_,
         [this](WorkerCompletion completion) {
+            if (completion.execution_unconfirmed) {
+                // Route shutdown is a local event. Retain the run, ring slots
+                // and Python keepalives for whole-tree teardown.
+                const auto run = allocator_.slot_state(completion.task_slot)->run_id;
+                scheduler_.stop_dispatch_from_progress();
+                orchestrator_.abandon_from_progress(
+                    run, std::make_exception_ptr(std::runtime_error(completion.error_message))
+                );
+                manager_.request_peer_cancel(run);
+                return;
+            }
             // Terminal-only host/remote endpoints retain their existing quiesced
             // completion fallback. Local device ENDED arrives earlier, separately.
             // A terminal-only endpoint also returns physical credit here.
@@ -256,24 +291,25 @@ void Worker::init() {
     );
     ready_next_level_queues_.reset(manager_.next_level_worker_ids());
     orchestrator_.init(
-        &tensormap_, &allocator_, &scope_, &ready_sub_queue_, &ready_next_level_queues_, &manager_, [this] {
+        &tensormap_, &allocator_, &scope_, &ready_sub_queue_, &ready_next_level_queues_, &manager_,
+        [this] {
             scheduler_.notify_ready();
-        }
+        },
+        &targeted_sub_queues_
     );
 
     Scheduler::Config cfg;
     cfg.ring = &allocator_;
     cfg.ready_sub_queue = &ready_sub_queue_;
+    cfg.targeted_sub_queues = &targeted_sub_queues_;
     cfg.ready_next_level_queues = &ready_next_level_queues_;
     cfg.manager = &manager_;
+    cfg.transport_progress = transport_progress_;
     cfg.enqueue_ready_cb = [this](TaskSlot slot) {
         orchestrator_.enqueue_ready(slot);
     };
     cfg.active_run_cb = [this] {
         return orchestrator_.dispatchable_run_id();
-    };
-    cfg.preparable_run_cb = [this] {
-        return orchestrator_.preparable_run_id();
     };
     cfg.preparable_runs_cb = [this] {
         return orchestrator_.preparable_run_ids();
@@ -281,17 +317,11 @@ void Worker::init() {
     cfg.can_stage_run_on_worker_cb = [this](RunId run_id, int32_t worker_id) {
         return orchestrator_.can_stage_run_on_worker(run_id, worker_id);
     };
-    cfg.early_launch_run_cb = [this] {
-        return orchestrator_.early_launch_run_id();
-    };
     cfg.early_launch_runs_cb = [this] {
         return orchestrator_.early_launch_run_ids();
     };
     cfg.on_consumed_cb = [this](TaskSlot slot) {
         orchestrator_.on_consumed(slot);
-    };
-    cfg.note_endpoint_capacity_cb = [this](int32_t worker_id, uint32_t sets) {
-        orchestrator_.note_endpoint_capacity(worker_id, sets);
     };
     cfg.on_task_failed_cb = [this](TaskSlot slot, const std::string &message) {
         orchestrator_.report_task_error(slot, message);

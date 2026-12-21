@@ -87,7 +87,11 @@ public:
     static void
     bind(SchedulerContext &c, SchedulerState &s, uint64_t *callables, uint64_t *regs, size_t words, bool pending) {
         c.sched_ = &s;
+#ifdef PTO_ASYNC_WAIT_H
         c.active_sched_threads_ = 1;
+#else
+        c.thread_plan_ = {2, false};
+#endif
         c.func_id_to_addr_ = callables;
         c.func_id_to_addr_count_ = 1;
         c.completed_.store(false);

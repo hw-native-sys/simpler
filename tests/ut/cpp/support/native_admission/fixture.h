@@ -27,6 +27,7 @@
 #include "pipeline_contract.h"
 #include "task_args.h"
 #include "transport.h"
+#include "support/calendar_notification_lease.h"
 #include "utils/retained_temp_bump.h"
 
 namespace native_admission_test {
@@ -68,15 +69,19 @@ public:
         callables_[1] = std::move(callable);
         chip_callable_buffers_[1] = ChipCallableBuffer{};
     }
+    void set_max_block_dim(int limit) { max_block_dim_ = limit; }
+    void use_inout_argument() { callables_.at(1).signature = {ArgDirection::INOUT}; }
     size_t scheduler_capacity(uint32_t slot) const { return run_resource_cost(slot).scheduler_bytes; }
+    using DeviceRunnerBase::ensure_device_run_result_region;
     int prepare_result(uint32_t slot = 0, uint64_t epoch = 1) {
         KernelArgsHelper args;
         // This low-level evidence fixture explicitly requests the native record.
         DfxRunConfig dfx;
         dfx.scope_stats_enabled = true;
-        last_result_epoch_[slot] = epoch;
-        const int rc = ensure_device_run_result_region(NativeRunIdentity{epoch, epoch, epoch, slot}, args, dfx);
-        if (rc == 0) set_result_retain_evidence(epoch, slot);
+        args.run_result = results_[slot];
+        const int rc = ensure_device_run_result_region(NativeRunIdentity{epoch, epoch, slot}, args, dfx);
+        results_[slot] = args.run_result;
+        if (rc == 0) set_result_retain_evidence(args.run_result);
         return rc;
     }
     int warm_capture_result_caches() {
@@ -89,19 +94,19 @@ public:
         for (uint32_t slot = 0; slot < submission_storage_.size(); ++slot) {
             const uint64_t epoch = std::numeric_limits<uint64_t>::max() - slot;
             KernelArgsHelper args;
-            const int rc = ensure_device_run_result_region(NativeRunIdentity{epoch, epoch, epoch, slot}, args, dfx);
+            const int rc = ensure_device_run_result_region(NativeRunIdentity{epoch, epoch, slot}, args, dfx);
             if (rc != 0) return rc;
-            release_device_run_result(slot, epoch, true);
+            release_device_run_result(args.run_result, true);
         }
         return 0;
     }
     PreparedSubmissionStorage &result_storage(uint32_t slot = 0) { return *submission_storage_[slot]; }
     using ResultRegionSnapshot = DeviceRunnerBase::ResultRegionSnapshot;
-    ResultRegionSnapshot result_region(uint32_t slot = 0) const {
-        return result_region_snapshot(last_result_epoch_[slot], slot);
-    }
-    ResultRegionSnapshot result_region(uint32_t slot, uint64_t epoch) const {
-        return result_region_snapshot(epoch, slot);
+    ResultRegionSnapshot result_region(uint32_t slot = 0) const { return result_region_snapshot(results_[slot]); }
+    OnboardRunResultHandle take_result(uint32_t slot) { return std::move(results_[slot]); }
+    size_t outstanding_result_count() const {
+        std::lock_guard<std::mutex> lock(run_result_mu_);
+        return outstanding_results_.size();
     }
     void *idle_result_ptr() const { return DeviceRunnerBase::idle_result_device_ptr(); }
     bool idle_result_initialized() const { return DeviceRunnerBase::idle_result_initialized(); }
@@ -109,13 +114,13 @@ public:
     const ResultRegionSnapshot &last_observed_result_region() const {
         return DeviceRunnerBase::last_observed_result_region();
     }
-    void note_result_epoch(uint32_t slot, uint64_t epoch) { last_result_epoch_[slot] = epoch; }
-    int close_result(uint32_t slot = 0) { return release_device_run_result(slot, last_result_epoch_[slot], true); }
+    void note_result(uint32_t slot, const OnboardRunResultHandle &result) { results_[slot] = result; }
+    int close_result(uint32_t slot = 0) { return release_device_run_result(results_[slot], true); }
     void use_other_entry() { callables_[1].host_orch_func_ptr = alternate_entry_points(); }
     void allocate_callable() {
         void *allocation = mem_alloc_.alloc(64);
         ASSERT_NE(allocation, nullptr);
-        chip_callable_buffers_[1] = ChipCallableBuffer{reinterpret_cast<uint64_t>(allocation), 64, 1};
+        chip_callable_buffers_[1] = ChipCallableBuffer{reinterpret_cast<uint64_t>(allocation), allocation, 64, 1};
     }
     int callable_refcount() const { return chip_callable_buffers_.at(1).refcount; }
     void note_device_suspicion() { device_health_.note_own_device_fault(1); }
@@ -135,12 +140,9 @@ public:
     }
     bool ready_to_join_launch() const override { return true; }
     int acquire_scheduler_notifications(
-        uint32_t, SchedulerNotificationPurpose, size_t count, SchedulerDoneNotifications *out
+        uint32_t, SchedulerNotificationPurpose purpose, size_t count, SchedulerDoneNotifications *out
     ) override {
-        if (out == nullptr) return -1;
-        // The CPU transport has no notification SRAM; exercise the GM fallback.
-        *out = {std::vector<uint64_t>(count, 0), std::vector<uint64_t>(count, 0), {}};
-        return 0;
+        return scheduler_test::acquire_notifications(purpose, count, out);
     }
     int prepare_execution_streams(PreparedExecution &prepared, std::shared_ptr<const void> *lease) override {
         if (execution_mode_latch().is_kernel()) return DeviceRunnerBase::prepare_execution_streams(prepared, lease);
@@ -223,7 +225,13 @@ public:
             return b.runtime_pool->arena.total_size();
         }
     }
-    bool holds_epoch(uint64_t epoch) const { return workspace_.holds_references(epoch); }
+    bool holds(const WorkspaceManager::Run &run) const { return workspace_.holds_references(run); }
+
+    // Low-level staging and arena tests prepare directly without a native context.
+    WorkspaceManager::Run begin_workspace(uint32_t slot) {
+        return direct_runs[slot] = adopt_run_plan_attempt(slot, false);
+    }
+    std::array<WorkspaceManager::Run, 16> direct_runs{};
     bool arena_referenced(uint32_t bank, size_t region) const {
         void *backing = arena_region_backing(bank, region);
         return backing != nullptr && workspace_.block_state(backing) == WorkspaceManager::BlockState::Referenced;
@@ -236,16 +244,16 @@ public:
             n += r.owner != nullptr;
         return n;
     }
-    void retire(uint32_t slot, uint64_t epoch) {
+    void retire(uint32_t slot) {
         for (auto fact :
              {Fact::DrainAttempted, Fact::DrainProvedComplete, Fact::CopybackReturned, Fact::BindingsReleased,
               Fact::ContextDestroyed})
-            note_workspace_run_fact(NativeRunIdentity{epoch, epoch, epoch, slot}, fact);
+            note_workspace_run_fact(direct_runs[slot], fact);
     }
     void stop_serving() { workspace_.enter_closed(); }
 
 private:
-    std::array<uint64_t, 16> last_result_epoch_{};
+    std::array<OnboardRunResultHandle, 16> results_{};
 };
 
 struct Attempt {
@@ -254,12 +262,10 @@ struct Attempt {
         bytes(payload, 0x71) {
         storage = ::operator new(get_runtime_size(), std::align_val_t(get_runtime_alignment()));
         std::memset(storage, 0, get_runtime_size());
-        descriptor.run_epoch = epoch;
         descriptor.generation = epoch;
         descriptor.dispatch_id = epoch;
         descriptor.pipeline_slot = slot;
         descriptor.arena_bank = arena_bank(slot);
-        config.aicpu_thread_num = 2;
         for (int i = 0; i < RUNTIME_ENV_RING_COUNT; ++i) {
             config.runtime_env.ring_task_window[i] = 4;
             config.runtime_env.ring_heap[i] = test_heap_capacity();
@@ -277,18 +283,28 @@ struct Attempt {
         else if (magic != 0) EXPECT_EQ(simpler_finalize_run(&runner, storage), 0);
         ::operator delete(storage, std::align_val_t(get_runtime_alignment()));
     }
-    int prepare() {
-        runner.note_result_epoch(descriptor.pipeline_slot, descriptor.run_epoch);
+    int prepare(NativeRunDescriptor *attempt = nullptr) {
         auto prepare_run = caller_owned ? simpler_prepare_caller_run : simpler_prepare_run;
-        return prepare_run(&runner, storage, 1, &args, &config, &descriptor);
+        if (attempt) {
+            *attempt = descriptor;
+            attempt->wait_owner = attempt;
+        }
+        const int rc = prepare_run(&runner, storage, 1, &args, &config, attempt ? attempt : &descriptor);
+        if (rc == 0) {
+            const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(storage);
+            workspace = state->workspace;
+            runner.note_result(descriptor.pipeline_slot, state->prepared_execution->kernel_args.run_result);
+        }
+        return rc;
     }
-    bool consume_release() { return consume_released_preparation(storage, get_runtime_size(), descriptor.run_epoch); }
+    bool consume_release() { return consume_released_preparation(storage, get_runtime_size(), &runner); }
     bool empty() const {
         uint64_t magic;
         std::memcpy(&magic, storage, sizeof(magic));
         return magic == 0;
     }
     Runner &runner;
+    WorkspaceManager::Run workspace;
     bool caller_owned{false};
     void *storage;
     std::vector<uint8_t> bytes;
@@ -323,15 +339,15 @@ protected:
         std::strncpy(attempt.config.output_prefix, diagnostic_path.c_str(), sizeof(attempt.config.output_prefix) - 1);
     }
     std::string diagnostic_path;
-    static int staging(Runner &r, uint32_t slot, uint64_t epoch, size_t bytes) {
-        DeviceRunnerBase::PrepareWorkspaceScope plan(slot, epoch);
+    static int staging(Runner &r, uint32_t slot, size_t bytes) {
+        DeviceRunnerBase::PrepareWorkspaceScope plan(slot, r.begin_workspace(slot));
         void *ptr = nullptr;
         size_t capacity = 0;
         return r.acquire_retained_temp(slot, bytes, &ptr, &capacity);
     }
-    static void launched(Runner &r, uint32_t slot, uint64_t epoch) {
-        r.note_run_resources_proven(slot, epoch);
-        r.note_workspace_run_fact(NativeRunIdentity{epoch, epoch, epoch, slot}, Fact::Launched);
+    static void launched(Runner &r, uint32_t slot) {
+        r.note_run_resources_proven(slot);
+        r.note_workspace_run_fact(r.direct_runs[slot], Fact::Launched);
     }
 };
 

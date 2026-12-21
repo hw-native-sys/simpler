@@ -13,7 +13,7 @@ Two runtime implementations live under `src/a2a3/runtime/`, each providing a dif
 | Concurrent build+schedule | No | Yes (always) |
 | Profiling support | Basic | Multi-level hierarchy |
 | Batch/streaming | No | Yes (flow control, back-pressure) |
-| Thread model | N scheduler threads | 1 orchestrator + 3 schedulers |
+| Active AICPU roles | 1 completion resolver and up to 3 schedulers, plus 1 materializer for recorded Graphs | 1 orchestrator and up to 3 schedulers |
 | Use case | Development, debugging | Production workloads |
 
 ## host_build_graph
@@ -33,7 +33,7 @@ The primary production runtime. Uses ring buffers for task slots and output memo
 - Task storage: `TaskDescriptor[]` in shared memory ring buffer
 - Memory: GM Heap ring for output buffer allocation
 - Dependencies: automatically derived from tensor read/write patterns via TensorMap
-- Thread model: 3 scheduler threads + 1 orchestrator thread on AICPU
+- The runtime selects `min(4, usable)` active AICPU threads and requires at least two usable CPUs.
 - Multi-ring: HeapRing, TaskRing, and DepPool split into 4 independent instances for nested scope isolation
 - Supports streaming, flow control, large batch sizes, and multi-level profiling
 

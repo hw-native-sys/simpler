@@ -27,6 +27,7 @@ import pytest
 
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.runtime_builder import RuntimeBuilder
+from tests.st.a2a3.kernel_capture.prepare_probes import probe_inputs
 
 _ROOT = Path(__file__).resolve().parents[4]
 _SOURCE = Path(__file__).with_name("native")
@@ -141,7 +142,11 @@ def build_capture_probe(build: Path, device_platform: str):
 
 @pytest.fixture(scope="module")
 def capture_probe(tmp_path_factory, request):
-    return build_capture_probe(tmp_path_factory.mktemp("kernel-capture"), request.config.getoption("--platform"))
+    build = tmp_path_factory.mktemp("kernel-capture")
+    command, _ = probe_inputs(
+        build, request.config.getoption("--platform"), "internal_streams", "tensormap_and_ringbuffer"
+    )
+    return (*map(Path, command), build)
 
 
 def test_kernel_context_captures_both_internal_streams(capture_probe, request):

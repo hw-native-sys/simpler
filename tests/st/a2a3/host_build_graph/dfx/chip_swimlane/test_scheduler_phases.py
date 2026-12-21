@@ -17,6 +17,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _outputs_dir, _sanitize_for_filename
+from simpler_setup.tools.dfx_output import single_execution_directory
 from simpler_setup.tools.swimlane_converter import read_perf_data
 
 
@@ -42,7 +43,7 @@ class TestSchedulerPhases(SceneTestCase):
         {
             "name": "resolve_dummy",
             "platforms": ["a2a3sim", "a2a3"],
-            "manual": ["a2a3sim"],
+            "manual": ["a2a3sim", "a2a3"],
             "params": {},
         },
     ]
@@ -65,7 +66,9 @@ class TestSchedulerPhases(SceneTestCase):
             case_label = _sanitize_for_filename(f"TestSchedulerPhases_{case['name']}")
             matches = [p for p in _outputs_dir().glob(f"{case_label}_*") if p.stat().st_mtime >= run_marker]
             assert matches, f"no output directory created for {case_label}"
-            perf_path = max(matches, key=lambda p: p.stat().st_mtime) / "chip_swimlane_records.json"
+            perf_path = (
+                single_execution_directory(max(matches, key=lambda p: p.stat().st_mtime)) / "chip_swimlane_records.json"
+            )
             assert perf_path.exists(), f"missing chip swimlane artifact: {perf_path}"
 
             data = read_perf_data(perf_path)
@@ -79,14 +82,20 @@ class TestSchedulerPhases(SceneTestCase):
             ]
             assert len(resolution_threads) == 1, f"expected one core-less P thread, found {len(resolution_threads)}"
             resolution_thread = resolution_threads[0]
-            required = {"resolve_standalone", "dummy"}
+            required = {"resolution_intake", "resolve_standalone", "dummy"}
             emitted = {record.get("phase") for record in resolution_thread}
             assert required <= emitted, f"missing P-thread phases: {sorted(required - emitted)}"
 
             records = [record for record in resolution_thread if record.get("phase") in required]
             assert all(record["loop_iter"] > 0 for record in records)
             assert all(record["end_time_us"] >= record["start_time_us"] for record in records)
-            assert sum(record["tasks_processed"] for record in records if record["phase"] == "resolve_standalone") >= 1
+            # The outer slots are three AIV producers and their dummy join.
+            # The core-less P thread takes the final slot in each complete stride.
+            intake_stride = len(assigned_threads) + 1
+            assert sum(record["tasks_processed"] for record in records if record["phase"] == "resolution_intake") == (
+                4 // intake_stride
+            )
+            assert sum(record["tasks_processed"] for record in records if record["phase"] == "resolve_standalone") == 3
             assert sum(record["tasks_processed"] for record in records if record["phase"] == "dummy") == 1
             assert len(resolution_thread) < 64, "P-thread phase aggregation produced excessive records"
 

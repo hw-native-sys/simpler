@@ -141,28 +141,21 @@ static_assert(
 struct DumpMetaBuffer {
     ArgsDumpRecord records[PLATFORM_DUMP_RECORDS_PER_BUFFER];
     volatile uint32_t count;  // Current record count
-    uint32_t pad_align;       // Aligns run_epoch to 8 B
+    uint32_t pad_align;       // Aligns recording_key to 8 B
 
-    // Which run produced these records. AICPU stamps it when it acquires the
-    // buffer, so it is fixed before the first record lands; the AICPU thread
-    // that acquired the buffer is its only reader until the ready queue
-    // publishes it, so no barrier is needed between the stamp and the
-    // acquisition. It has to be copied out with the records: the pool reuses
-    // this storage, and a later run re-stamps it in place, so a host copy that
-    // pointed back here would report the wrong run.
-    //
-    // Payload bytes need no identity of their own — `arena_write_offset` is a
-    // monotonic cursor the host never resets, so a record's `payload_offset`
-    // stays unique across runs and its identity is the record's.
-    volatile uint64_t run_epoch;  // 0 when the producer had no run identity
+    // AICPU stamps both identifiers on acquisition. The key selects
+    // the recording and the sequence selects one execution within it.
+    // The host consumes both before returning the buffer to the pool.
+    volatile uint64_t recording_key;
     volatile uint32_t local_seq;  // Buffer's position within its own run
+    uint64_t execution_sequence;
 } __attribute__((aligned(64)));
 
 // Identity lives in the alignment tail `count` already had, so the buffer does
 // not grow — device memory here is per dump thread and this struct is 32 KB.
 static_assert(
     sizeof(DumpMetaBuffer) == sizeof(ArgsDumpRecord) * PLATFORM_DUMP_RECORDS_PER_BUFFER + 64,
-    "run identity grew DumpMetaBuffer past its former alignment tail"
+    "DFX identity grew DumpMetaBuffer past its former alignment tail"
 );
 static_assert(offsetof(DumpMetaBuffer, records) == 0, "DumpMetaBuffer::records must stay first");
 
@@ -204,7 +197,7 @@ static_assert(sizeof(DumpFreeQueue) == 128, "DumpFreeQueue must be 128 bytes");
  * - dropped_record_count: Device writes (lifetime records lost before host export)
  * - run_published_payload_base: Device snapshots the lifetime payload cursor at init
  * - run_dropped_record_count: Device counts losses for this invocation
- * - run_epoch: Device publishes the initialized baseline identity before dispatch
+ * - recording_key: Device publishes the initialized baseline identity before dispatch
  */
 struct DumpBufferState {
     DumpFreeQueue free_queue;                   // SPSC queue of free DumpMetaBuffer addresses
@@ -221,8 +214,8 @@ struct DumpBufferState {
     volatile uint64_t run_published_payload_base;  // Lifetime payload cursor at invocation init
     volatile uint32_t run_dropped_record_count;    // Losses in this invocation
     uint32_t pad2;
-    volatile uint64_t run_epoch;  // Initialized invocation identity
-    uint8_t pad3[40];             // Pad to 256 bytes (216 + 40)
+    volatile uint64_t recording_key;  // Initialized invocation identity
+    uint8_t pad3[40];                 // Pad to 256 bytes (216 + 40)
 } __attribute__((aligned(64)));
 
 static_assert(
@@ -235,7 +228,7 @@ static_assert(offsetof(DumpBufferState, arena_base) == 144, "DumpBufferState are
 static_assert(offsetof(DumpBufferState, completed_payload_count) == 176, "completed payload offset changed");
 static_assert(offsetof(DumpBufferState, dropped_record_count) == 184, "dropped record offset changed");
 static_assert(offsetof(DumpBufferState, run_published_payload_base) == 192, "run baseline offset changed");
-static_assert(offsetof(DumpBufferState, run_epoch) == 208, "run epoch offset changed");
+static_assert(offsetof(DumpBufferState, recording_key) == 208, "recording key offset changed");
 
 // =============================================================================
 // DumpReadyQueueEntry - Ready Queue Entry
@@ -250,10 +243,12 @@ struct DumpReadyQueueEntry {
     uint32_t pad0;
     uint64_t buffer_ptr;  // Device pointer to the full DumpMetaBuffer
     uint32_t buffer_seq;  // Sequence number for ordering
-    uint32_t pad1;
-} __attribute__((aligned(32)));
+    uint32_t record_count;
+    uint64_t recording_key;
+    uint64_t execution_sequence;
+} __attribute__((aligned(64)));
 
-static_assert(sizeof(DumpReadyQueueEntry) == 32, "DumpReadyQueueEntry must be 32 bytes");
+static_assert(sizeof(DumpReadyQueueEntry) == 64, "DumpReadyQueueEntry must occupy one cache line");
 
 // =============================================================================
 // DumpDataHeader - Fixed Header

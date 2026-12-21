@@ -9,7 +9,6 @@
 """The tensormap_and_ringbuffer half of the per-runtime DFX contract (see ``tools._runtime_dispatch``)."""
 
 from .formatter import display, make_formatter, scope_key, task_id_fields
-from .graph_lane import contribute_events
 from .phases import (
     MARKER_PHASES,
     OUTER_PHASES,
@@ -42,7 +41,6 @@ __all__ = [
     "WORK_PHASES",
     "TaskId",
     "canonical_sched_phase",
-    "contribute_events",
     "contribute_worker_lane_events",
     "display",
     "has_standalone_resolve",

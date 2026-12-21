@@ -20,8 +20,7 @@
  * - sim: Host-based simulation using std::chrono
  */
 
-#ifndef SRC_COMMON_PLATFORM_INCLUDE_AICPU_DEVICE_TIME_H_
-#define SRC_COMMON_PLATFORM_INCLUDE_AICPU_DEVICE_TIME_H_
+#pragma once
 
 #if !defined(__aarch64__)
 #include <chrono>
@@ -66,17 +65,30 @@ inline uint64_t device_time_frequency_hz() {
 inline uint64_t get_sys_cnt_aicpu_frequency_hz() { return PLATFORM_PROF_SYS_CNT_FREQ; }
 
 // device_time_now_ticks() expressed in the PLATFORM_PROF_SYS_CNT_FREQ unit that
-// get_sys_cnt_aicpu()/get_sys_cnt_aicore() report in. Rescaling by the clock's
-// own frequency makes it correct without knowing whether this is the device or
-// a host: on the device cntfrq == PROF (identity); on an aarch64 host cntvct
-// runs at that host's cntfrq; on x86 the clock is nanoseconds (1 GHz). The
-// __uint128_t intermediate keeps ticks * PROF from overflowing.
-inline uint64_t sys_cnt_now_ticks() {
-    const uint64_t freq = device_time_frequency_hz();
+// get_sys_cnt_aicpu()/get_sys_cnt_aicore() report in. When freq matches
+// PLATFORM_PROF_SYS_CNT_FREQ (e.g. a2a3 onboard at 50 MHz, a5/x86 at 1 GHz),
+// the identity branch returns the counter directly without 128-bit division;
+// when freq differs (e.g. 1 GHz x86 sim on a2a3 or an aarch64 host with a
+// different cntfrq_el0) the __uint128_t intermediate keeps ticks * PROF from
+// overflowing.
+template <typename TickReader>
+inline uint64_t sys_cnt_now_ticks_with(TickReader read_ticks, uint64_t freq) {
     if (freq == 0) {  // cntfrq_el0 unset on a misconfigured/virtualized host — avoid SIGFPE
         return 0;
     }
-    return static_cast<uint64_t>(static_cast<__uint128_t>(device_time_now_ticks()) * PLATFORM_PROF_SYS_CNT_FREQ / freq);
+    if (__builtin_expect(freq == PLATFORM_PROF_SYS_CNT_FREQ, 1)) {
+        return read_ticks();
+    }
+    return static_cast<uint64_t>(static_cast<__uint128_t>(read_ticks()) * PLATFORM_PROF_SYS_CNT_FREQ / freq);
+}
+
+inline uint64_t sys_cnt_now_ticks() {
+    return sys_cnt_now_ticks_with(
+        []() {
+            return device_time_now_ticks();
+        },
+        device_time_frequency_hz()
+    );
 }
 
 inline uint64_t sys_cnt_ticks_to_ns(uint64_t ticks, uint64_t frequency_hz) {
@@ -93,5 +105,3 @@ inline uint64_t sys_cnt_ticks_to_ns(uint64_t ticks, uint64_t frequency_hz) {
 inline uint64_t sys_cnt_elapsed_ns(uint64_t start, uint64_t end, uint64_t frequency_hz) {
     return sys_cnt_ticks_to_ns(end - start, frequency_hz);
 }
-
-#endif  // SRC_COMMON_PLATFORM_INCLUDE_AICPU_DEVICE_TIME_H_

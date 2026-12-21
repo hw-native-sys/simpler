@@ -25,6 +25,7 @@
  */
 
 #include "host/args_dump_collector.h"
+#include "host/raii_scope_guard.h"
 
 #include "data_type.h"
 
@@ -82,18 +83,27 @@ size_t ArgsDumpCollector::normalize_collector_shard(int collector_shard) const {
     return static_cast<size_t>(collector_shard);
 }
 
-void ArgsDumpCollector::begin_run(const std::string &output_prefix, DumpArgsLevel dump_args_level, uint64_t run_epoch) {
+void ArgsDumpCollector::begin_run(
+    const std::string &output_prefix, DumpArgsLevel dump_args_level, uint64_t recording_key
+) {
     std::scoped_lock<std::mutex> configuration(writer_start_mutex_);
     if (retain_across_runs_) {
         LOG_ERROR("Args dump: begin_run reached on a collector that retains runs; run_begin owns admission");
         return;
     }
-    auto run_dir = resolve_run_directory(output_prefix);
+    auto run_dir = resolve_run_directory(output_prefix, recording_key);
     if (!destination_available(run_dir))
         throw std::runtime_error("Args dump destination is owned by an open collection window");
-    std::filesystem::remove(run_dir / "args_dump.json");
+    if ((recording_key & DFX_RECORDING_KEY_TAG) != 0) {
+        if (!std::filesystem::create_directory(run_dir))
+            throw std::runtime_error("Args dump staging directory occupied");
+    } else {
+        std::filesystem::remove(run_dir / "args_dump.json");
+    }
     run_dir_ = std::move(run_dir);
-    run_epoch_ = run_epoch;
+    recording_key_ = recording_key;
+    ordinary_execution_end_.reset();
+    ordinary_execution_buffers_.store(0, std::memory_order_relaxed);
     dump_args_level_ = dump_args_level;
     reset_collector_shards();
     total_dropped_record_count_.store(0, std::memory_order_relaxed);
@@ -386,8 +396,16 @@ void ArgsDumpCollector::process_dump_buffer(
 
     // Read the identity before the loop: the device buffer goes back to the pool
     // after this and a later run re-stamps it, so it may not be consulted again.
-    const uint64_t run_epoch = buf->run_epoch;
+    const uint64_t recording_key = buf->recording_key;
     const uint32_t local_seq = buf->local_seq;
+    const uint64_t execution_sequence = buf->execution_sequence;
+    if (transport_published && ((recording_key | info.recording_key) & DFX_RECORDING_KEY_TAG) != 0 &&
+        (info.recording_key != recording_key || info.execution_sequence == 0 ||
+         info.execution_sequence != execution_sequence || info.record_count != count || info.buffer_seq != local_seq)) {
+        record_execution_handoff(info, true);
+        retained_errors_.record_unknown_recording(info.recording_key, info.record_count);
+        return;
+    }
 
     // The buffer stamp selects its retained or recorded window before any
     // record is read. Ordinary retained runs fold every delivery into their
@@ -395,13 +413,19 @@ void ArgsDumpCollector::process_dump_buffer(
     // producer-held data at close. Recorded windows only compare the delivery
     // witness with the buffer header: sequences repeat across graph replays.
     RetainedEpoch *epoch = forced_epoch;
+    ExecutionReceipt *execution = nullptr;
+    auto finish_receive = RAIIScopeGuard([&] {
+        if (execution) execution->pending.fetch_sub(1, std::memory_order_release);
+    });
     size_t shard = forced_bucket;
     if (forced_epoch == nullptr) {
         shard = normalize_collector_shard(collector_shard);
         if (shard >= shard_views_.size()) return;
-        const int slot = shard_views_[shard].slot_for(run_epoch);
+        const int slot = shard_views_[shard].slot_for(recording_key);
         if (slot >= 0) {
             epoch = &retained_epochs_[static_cast<size_t>(slot)];
+            if (execution_sequence != 0 && !record_execution_handoff(info, false, &execution))
+                epoch->recorded_transport_loss.store(true, std::memory_order_release);
             const auto lane = static_cast<size_t>(info.thread_index);
             if (lane < epoch->receipts.size()) {
                 if (epoch->recorded_window) {
@@ -412,11 +436,13 @@ void ArgsDumpCollector::process_dump_buffer(
                 }
             }
         } else if (retain_across_runs_ ||
-                   (retained_ready_.load(std::memory_order_acquire) && run_epoch != run_epoch_)) {
-            retained_errors_.record_unknown_epoch(run_epoch, count);
+                   (retained_ready_.load(std::memory_order_acquire) && recording_key != recording_key_)) {
+            retained_errors_.record_unknown_recording(recording_key, count);
             return;
         } else if (shard >= collected_by_collector_.size()) {
             return;
+        } else if (execution_sequence != 0) {
+            ordinary_execution_buffers_.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -511,8 +537,6 @@ void ArgsDumpCollector::process_dump_buffer(
     for (uint32_t i = 0; i < count; i++) {
         const ArgsDumpRecord &rec = buf->records[i];
         DumpedArg dt{};
-        dt.run_epoch = run_epoch;
-        dt.local_seq = local_seq;
         dt.task_id = rec.task_id;
         // rec is read from device shared memory (untrusted): clamp func_count so a
         // corrupt oversized value can't drive an out-of-bounds read of the
@@ -562,7 +586,7 @@ void ArgsDumpCollector::process_dump_buffer(
         // The metadata slot is charged and reserved before anything else this
         // record needs, so every failure below can record the loss without
         // allocating: the append it lands in cannot fail afterwards.
-        if (epoch != nullptr && !retained_bucket_reserve_one(*epoch, shard)) {
+        if (epoch != nullptr && !retained_bucket_reserve_one(*epoch, shard, execution)) {
             epoch->discarded_metadata_records.fetch_add(1, std::memory_order_relaxed);
             // A published payload is settled here or its arena barrier would
             // never clear; a recovered one was never in the equation.
@@ -647,7 +671,7 @@ void ArgsDumpCollector::process_dump_buffer(
         bool has_payload = dt.kind == ArgsDumpKind::TENSOR && !dt.bytes.empty();
         if (epoch != nullptr) {
             if (!retained_append_record(
-                    *epoch, shard, std::move(dt), info.thread_index, has_payload, transport_published
+                    *epoch, shard, execution, std::move(dt), info.thread_index, has_payload, transport_published
                 ) &&
                 payload_charged) {
                 // The commit released the bytes and its own charge.
@@ -709,8 +733,9 @@ void ArgsDumpCollector::on_buffer_collected(const DumpReadyBufferInfo &info, int
     // The retained path opens each run's own payload file at admission, so the
     // one lazily-opened `args.bin` and its shared cursor belong to the default
     // path alone.
-    if (!retain_across_runs_ && static_cast<const DumpMetaBuffer *>(info.host_buffer_ptr)->run_epoch == run_epoch_ &&
-        !recorded_window_open(run_epoch_))
+    if (!retain_across_runs_ &&
+        static_cast<const DumpMetaBuffer *>(info.host_buffer_ptr)->recording_key == recording_key_ &&
+        !recorded_window_open(recording_key_))
         start_writer_thread_once();
     process_dump_buffer(info, collector_shard);
 
@@ -766,7 +791,9 @@ void ArgsDumpCollector::reconcile_counters() {
     if (shared_readers) lane_snapshots.resize(static_cast<size_t>(num_dump_threads_));
     if (!shared_readers && manager_.shared_mem_dev() != nullptr && shm_size_ > 0) {
         if (profiling_copy_from_device(shm_host_, manager_.shared_mem_dev(), shm_size_) != 0) {
-            LOG_ERROR("Args dump: cannot read device state for run %llu", static_cast<unsigned long long>(run_epoch_));
+            LOG_ERROR(
+                "Args dump: cannot read device state for run %llu", static_cast<unsigned long long>(recording_key_)
+            );
             return;
         }
     }
@@ -776,7 +803,7 @@ void ArgsDumpCollector::reconcile_counters() {
     bool counts_complete = !ordinary_drain_loss_;
     int recovered_threads = 0;
     // A stopped producer may leave records in its unpublished current buffer.
-    // Recovery reads require the current lane/buffer epoch and successful
+    // Recovery reads require the matching lane and buffer keys and successful
     // copies; a failed fence alone supplies none of the stop proof.
     for (int t = 0; t < num_dump_threads_; t++) {
         DumpBufferState *state = get_dump_buffer_state(shm_host_, t);
@@ -791,13 +818,14 @@ void ArgsDumpCollector::reconcile_counters() {
                 continue;
             }
         }
-        if (state->run_epoch != run_epoch_) {
+        if (state->recording_key != recording_key_) {
             // The pool includes non-scheduler AICPU lanes that never initialize.
             // A prior held buffer or loss count still needs an attributable run.
             if (state->current_buf_ptr != 0 || state->run_dropped_record_count != 0) {
                 counts_complete = false;
                 LOG_ERROR(
-                    "Args dump: lane %d did not initialize for run %llu", t, static_cast<unsigned long long>(run_epoch_)
+                    "Args dump: lane %d did not initialize for run %llu", t,
+                    static_cast<unsigned long long>(recording_key_)
                 );
             }
             continue;
@@ -822,11 +850,13 @@ void ArgsDumpCollector::reconcile_counters() {
 
         if (profiling_copy_from_device(host_ptr, reinterpret_cast<void *>(cur_ptr), sizeof(DumpMetaBuffer)) != 0) {
             counts_complete = false;
-            LOG_ERROR("Args dump: cannot recover lane %d for run %llu", t, static_cast<unsigned long long>(run_epoch_));
+            LOG_ERROR(
+                "Args dump: cannot recover lane %d for run %llu", t, static_cast<unsigned long long>(recording_key_)
+            );
             continue;
         }
         const auto *buffer = static_cast<const DumpMetaBuffer *>(host_ptr);
-        if (buffer->run_epoch != run_epoch_) {
+        if (buffer->recording_key != recording_key_) {
             counts_complete = false;
             continue;
         }
@@ -937,11 +967,19 @@ int ArgsDumpCollector::export_dump_files() {
             bin_file_.clear();
         }
     }
-    const bool artifact_failed = ordinary_artifact_failed_.load(std::memory_order_acquire);
+    const bool end_mismatch =
+        ordinary_execution_end_ &&
+        ordinary_execution_buffers_.load(std::memory_order_acquire) !=
+            dfx_feature_end(*ordinary_execution_end_, DfxExecutionFeature::ArgsDump).published_buffers;
+    const bool artifact_failed = ordinary_artifact_failed_.load(std::memory_order_acquire) || end_mismatch;
 
     merge_collector_shards();
     if (collected_.empty() && ordinary_discarded_metadata_.load(std::memory_order_relaxed) == 0) {
         LOG_WARN("No args dump data to export");
+        if ((recording_key_ & DFX_RECORDING_KEY_TAG) != 0) {
+            std::error_code ec;
+            std::filesystem::remove(run_dir_, ec);
+        }
         reset_collector_shards();
         total_dropped_record_count_.store(0, std::memory_order_relaxed);
         dropped_records_complete_ = false;
@@ -987,9 +1025,8 @@ int ArgsDumpCollector::export_dump_files() {
         }
     }
 
-    std::string run_dir_name = run_dir_.filename().string();
     simpler::dfx::args_dump::ManifestMeta meta;
-    meta.run_dir_name = run_dir_name;
+    meta.run_dir_name = "args_dump";
     meta.dump_args_level = static_cast<uint32_t>(dump_args_level_);
     meta.total_args = collected_.size();
     meta.before_dispatch = num_before_dispatch;
@@ -1002,11 +1039,15 @@ int ArgsDumpCollector::export_dump_files() {
     meta.metadata_discarded_records = ordinary_discarded_metadata_.load(std::memory_order_relaxed);
     meta.dropped_records = total_dropped_record_count_.load(std::memory_order_relaxed);
     meta.dropped_records_complete = dropped_records_complete_;
+    if (ordinary_execution_end_) {
+        meta.execution_sequence = ordinary_execution_end_->execution_sequence;
+        meta.execution_status = dfx_feature_end(*ordinary_execution_end_, DfxExecutionFeature::ArgsDump).status;
+    }
     if (dump_args_level_ != DumpArgsLevel::HYBRID || bytes_written_.load() != 0) {
         meta.bin_file = "args.bin";
     }
 
-    std::ofstream json(run_dir_ / "args_dump.json");
+    std::ofstream json(run_dir_ / "args_dump.json.tmp");
     simpler::dfx::args_dump::write_manifest_prologue(json, meta);
 
     bool first_entry = true;
@@ -1021,13 +1062,14 @@ int ArgsDumpCollector::export_dump_files() {
     json.flush();
     const bool manifest_failed = !json.good();
     json.close();
-    const bool publication_failed = manifest_failed || json.fail();
+    const bool publication_failed =
+        manifest_failed || json.fail() || !publish_dump(run_dir_, recording_key_, ordinary_execution_end_);
     if (artifact_failed || publication_failed)
         retained_errors_.record_fatal("ordinary ArgsDump artifact publication failed");
 
     auto export_end = std::chrono::steady_clock::now();
     auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(export_end - export_start).count();
-    LOG_INFO("Wrote JSON manifest (%zu args) to %s (%ldms)", collected_.size(), run_dir_.c_str(), total_ms);
+    if (!publication_failed) LOG_INFO("Published Args dump manifest (%zu args, %ldms)", collected_.size(), total_ms);
 
     uint32_t truncated = total_truncated_count_.load(std::memory_order_relaxed);
     uint32_t dropped = total_dropped_record_count_.load(std::memory_order_relaxed);

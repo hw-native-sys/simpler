@@ -211,18 +211,16 @@ inline int dep_gen_records_needed_for(int dc) {
 struct DepGenBuffer {
     // Header (first 64 bytes) — host copies this alone first to learn count.
     volatile uint32_t count;  // Number of valid records committed
-    uint32_t _pad_align;      // Aligns run_epoch to 8 B
+    uint32_t _pad_align;      // Aligns recording_key to 8 B
 
-    // Which run produced these records. AICPU stamps it when it acquires the
-    // buffer, so it is fixed before the first record lands; the AICPU thread
-    // that acquired the buffer is its only reader until the ready queue
-    // publishes it, so no barrier is needed between the stamp and the
-    // acquisition. It has to be copied out with the records: the pool reuses
-    // this storage, and a later run re-stamps it in place, so a host copy that
-    // pointed back here would report the wrong run.
-    volatile uint64_t run_epoch;  // 0 when the producer had no run identity
+    // AICPU stamps both identifiers on acquisition. The key selects
+    // the recording and the sequence selects one execution within it.
+    // The host consumes both before returning the buffer to the pool.
+    volatile uint64_t recording_key;
     volatile uint32_t local_seq;  // Buffer's position within its own run
-    uint32_t _pad0[11];           // Pad the header to 64 B; isolates count's cache line.
+    uint32_t _pad0;
+    uint64_t execution_sequence;
+    uint32_t _pad1[8];  // Pad the header to one cache line.
 
     // Records (flexible-size, up to PLATFORM_DEP_GEN_RECORDS_PER_BUFFER)
     DepGenRecord records[PLATFORM_DEP_GEN_RECORDS_PER_BUFFER];
@@ -230,8 +228,8 @@ struct DepGenBuffer {
 
 static_assert(offsetof(DepGenBuffer, records) == 64, "DepGenBuffer header must be exactly 64 bytes");
 static_assert(
-    offsetof(DepGenBuffer, run_epoch) == 8 && offsetof(DepGenBuffer, local_seq) == 16,
-    "run identity moved inside the DepGenBuffer header"
+    offsetof(DepGenBuffer, recording_key) == 8 && offsetof(DepGenBuffer, local_seq) == 16,
+    "DFX identity moved inside the DepGenBuffer header"
 );
 
 // =============================================================================
@@ -308,13 +306,15 @@ static_assert(sizeof(DepGenBufferState) == 192, "DepGenBufferState must be 192 b
  * onto the per-thread ready queue for host pickup.
  */
 struct DepGenReadyQueueEntry {
-    uint32_t instance_index;  // Always 0 for dep_gen (single instance)
-    uint32_t _pad0;
-    uint64_t buffer_ptr;  // Device pointer to the full DepGenBuffer
+    uint16_t instance_index;
+    uint16_t record_count;
     uint32_t buffer_seq;
-    uint32_t _pad1;
+    uint64_t buffer_ptr;
+    uint64_t recording_key;
+    uint64_t execution_sequence;
 } __attribute__((aligned(32)));
 
+static_assert(PLATFORM_DEP_GEN_RECORDS_PER_BUFFER <= UINT16_MAX);
 static_assert(sizeof(DepGenReadyQueueEntry) == 32, "DepGenReadyQueueEntry must be 32 bytes");
 
 // =============================================================================

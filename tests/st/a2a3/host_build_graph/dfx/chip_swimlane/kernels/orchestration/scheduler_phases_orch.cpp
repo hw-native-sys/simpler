@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <array>
 #include <cstdint>
 
 #include "orchestration_api.h"
@@ -29,13 +30,18 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const simpler::hbg::Tensor &input = args.tensor(0).ref();
 
-    CoreTaskArgs normal_args;
-    normal_args.add_input(input);
-    normal_args.launch_spec.set_block_num(1);
-    const TaskId normal_task = rt_submit_aiv_task(kNoopKernel, normal_args).task_id();
+    // P takes the last slot of each S/P intake stride. Three producers
+    // plus their join give P work even with all three schedulers active.
+    std::array<TaskId, 3> producers;
+    for (auto &producer : producers) {
+        CoreTaskArgs normal_args;
+        normal_args.add_input(input);
+        normal_args.launch_spec.set_block_num(1);
+        producer = rt_submit_aiv_task(kNoopKernel, normal_args).task_id();
+    }
 
     CoreTaskArgs dummy_args;
-    dummy_args.set_dependencies(&normal_task, 1);
+    dummy_args.set_dependencies(producers.data(), producers.size());
     rt_submit_dummy_task(dummy_args);
 }
 

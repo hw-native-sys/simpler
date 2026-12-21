@@ -129,7 +129,7 @@ protected:
     }
 
     FakeSlot slot_;
-    HostApi api_{nullptr, 0, 0, 0, &fake_ops()};
+    HostApi api_{nullptr, 0, 0, &fake_ops()};
 };
 
 constexpr size_t kAlign = RetainedTempBump::kAlignment;
@@ -141,6 +141,12 @@ TEST_F(RetainedTempBumpTest, AlignUpRoundsToTheSliceAlignment) {
     EXPECT_EQ(RetainedTempBump::align_up(1), kAlign);
     EXPECT_EQ(RetainedTempBump::align_up(kAlign), kAlign);
     EXPECT_EQ(RetainedTempBump::align_up(kAlign + 1), 2 * kAlign);
+}
+
+TEST_F(RetainedTempBumpTest, AllocationBytesIncludeHeadroomOnlyForNonemptyRuns) {
+    EXPECT_EQ(RetainedTempBump::allocation_bytes(0), 0u);
+    EXPECT_EQ(RetainedTempBump::allocation_bytes(1), RetainedTempBump::kAlignment);
+    EXPECT_EQ(RetainedTempBump::allocation_bytes(2048), 2048 + RetainedTempBump::kAlignment - 1);
 }
 
 TEST_F(RetainedTempBumpTest, FirstRunAllocatesAndPublishesTheSlot) {

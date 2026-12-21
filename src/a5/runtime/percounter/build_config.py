@@ -6,87 +6,57 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-# percounter Runtime build configuration
-# All paths are relative to this file's directory (src/a5/runtime/percounter/)
-#
-# Percounter shares host orchestration and the AICPU lifecycle with HBG. Its
-# independently selected image packer retains ChipTaskStorage for AICPU Graph
-# materialization; lane loops read that format through its own task_image_layout.h.
-# HBG's resident image and native Graph Host plans do not belong to this runtime.
-# Shared entry points use strong percounter definitions against weak HBG hooks.
-#
-# A runtime is whatever directory under src/{arch}/runtime/ holds a build_config.py
-# (platform_info.discover_runtimes), and each one builds its own aicore .o, aicpu .so
-# and host .so. One device runs one runtime per CANN process context, so a change here
-# cannot reach a host_build_graph run.
-#
-# This file's own directories come first on every include path: a header placed here
-# shadows the same-named one under host_build_graph, which is how this runtime replaces
-# a header without editing its sibling. A .cpp cannot be shadowed that way — two
-# definitions of one symbol is a link error, not an override — so a replaced
-# translation unit relies on the weak marker on the sibling's definition instead.
-#
-# HBG's own build_config explains why "runtime" must precede SHARED and why the
-# orchestration .so names assert_support.cpp file-wise; both apply here unchanged.
-# Default A5 packages include the runtime required by automatically collected
-# percounter scene tests. Explicit runtime selections can still narrow a build.
-BUILD_BY_DEFAULT = True
+"""A5 Calendar runtime with the PerCounter task-claim implementation."""
 
-# Present under a5 and not under a2a3, and meant to be.
-#
-# The unit tests reject that state unless the runtime claims it here. The
-# arch-independent cases -- the platform tree's, which compile into every
-# runtime's image -- are built once per runtime under both archs, so a runtime
-# one arch lacks would send them looking for a directory that is not there.
-# They are therefore built for the runtimes both archs carry. Percounter's
-# own lane/payload unit tests are registered separately under a5.
-#
-# Saying nothing is what a runtime added to one arch by mistake does, and that
-# is the case worth stopping: the build would otherwise drop those cases for it
-# and say so in a line nobody reads.
+import hashlib
+import os
+from pathlib import Path
+from runpy import run_path
+
 ARCH_EXCLUSIVE = True
+BUILD_BY_DEFAULT = os.getenv("SIMPLER_BUILD_PERCOUNTER") == "1"
 
-HBG = "../host_build_graph"
-SHARED = "../../../common/host_build_graph"
 
-BUILD_CONFIG = {
-    "aicore": {
-        "include_dirs": ["aicore", "runtime", f"{HBG}/runtime", f"{HBG}/common", "..", SHARED],
-        "source_dirs": ["aicore"],
-    },
-    "aicpu": {
-        "include_dirs": ["aicpu", "runtime", f"{HBG}/aicpu", f"{HBG}/runtime", f"{HBG}/common", "..", SHARED],
-        "source_dirs": [
-            "aicpu",
-            f"{HBG}/aicpu",
-            f"{HBG}/runtime",
-            # Percounter materializes GraphExecution on AICPU.
-            f"{SHARED}/device",
-            f"{SHARED}/shared/assert",
-        ],
-    },
-    "host": {
-        "include_dirs": [
-            "host/image",
-            "host",
-            "runtime",
-            f"{HBG}/host/image",
-            f"{HBG}/host",
-            f"{HBG}/runtime",
-            f"{HBG}/common",
-            "..",
-            SHARED,
-        ],
-        "source_dirs": [
-            "host",
-            f"{HBG}/host",
-            f"{SHARED}/host",
-            f"{SHARED}/shared",
-        ],
-    },
-    "orchestration": {
-        "include_dirs": [f"{HBG}/runtime", f"{HBG}/common", "..", SHARED, f"{SHARED}/host/orchestration"],
-        "source_dirs": [f"{SHARED}/host/orchestration"],
-        "source_files": [f"{SHARED}/shared/assert/assert_support.cpp"],
-    },
-}
+def _build_config():
+    private = Path(__file__).resolve().parent
+    shared = private.with_name("host_build_graph")
+    root = private.parents[3]
+    # Quoted includes in a shared .cpp or .h start in its own directory.
+    # Present a single source tree so every compiler picks the private override.
+    sources = {}
+    for directory in (shared, private):
+        for path in directory.rglob("*"):
+            if path.suffix in {".cpp", ".h"}:
+                sources[path.relative_to(directory)] = path
+    manifest = "\n".join(str(sources[key].relative_to(root)) for key in sorted(sources))
+    version = hashlib.sha256(manifest.encode()).hexdigest()[:16]
+    tree = root / "build" / "cache" / "percounter-sources" / version
+    for relative, source in sources.items():
+        link = tree / relative
+        if not link.is_symlink():
+            link.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                link.symlink_to(os.path.relpath(source, link.parent))
+            except FileExistsError:
+                if link.resolve() != source:
+                    raise
+
+    config = run_path(str(shared / "build_config.py"))["BUILD_CONFIG"]
+    for target, fields in config.items():
+        for key, paths in fields.items():
+            remapped = []
+            for path in paths:
+                original = (shared / path).resolve()
+                resolved = tree / original.relative_to(shared) if original.is_relative_to(shared) else original
+                remapped.append(str(resolved))
+            fields[key] = remapped
+        if target in ("aicore", "aicpu"):
+            fields["include_dirs"].append(str(root / "build" / "pto-isa" / "include"))
+    return config
+
+
+def __getattr__(name):
+    # Runtime discovery reads only BUILD_BY_DEFAULT, including on read-only installs.
+    if name == "BUILD_CONFIG":
+        return _build_config()
+    raise AttributeError(name)

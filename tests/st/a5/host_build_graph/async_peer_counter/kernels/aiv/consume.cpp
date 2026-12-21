@@ -30,8 +30,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
         if (seen_signal < epoch) record(diagnostic, Field::EARLY);
         error(diagnostic, Error::EARLY_SIGNAL);
     }
-    // No payload DCCI here. The executing worker's common kernel-entry acquire
-    // must make these actual peer-written values visible.
+#ifndef PTO_CPUSTUB_HPP
+    dcci(payload, SINGLE_CACHE_LINE);
+    dcci(payload + kDataWords / 2, SINGLE_CACHE_LINE);
+    dsb(DSB_DDR);
+#endif
     const auto *received = reinterpret_cast<volatile __gm__ const int32_t *>(payload);
     int64_t checksum = 0;
     for (uint32_t element = 0; element < kDataWords; ++element) {

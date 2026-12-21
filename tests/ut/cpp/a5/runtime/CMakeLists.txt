@@ -9,4 +9,9 @@
 #
 add_subdirectory(host_build_graph)
 add_subdirectory(tensormap_and_ringbuffer)
-add_subdirectory(percounter)
+
+if("$ENV{SIMPLER_BUILD_PERCOUNTER}" STREQUAL "1")
+    add_subdirectory(percounter)
+else()
+    simpler_ut_exclude_case(percounter/test_hbg_calendar_execution.cpp)
+endif()

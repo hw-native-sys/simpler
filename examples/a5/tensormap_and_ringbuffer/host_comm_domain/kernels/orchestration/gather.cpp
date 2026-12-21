@@ -11,6 +11,19 @@
 
 #include "orchestration_api.h"
 
+namespace {
+
+template <typename Spec>
+auto enable_deferred_completion(Spec &spec, int) -> decltype(spec.set_may_defer(true)) {
+    spec.set_may_defer(true);
+}
+
+// TMR supplies completion slots without a launch declaration.
+template <typename Spec>
+void enable_deferred_completion(Spec &, long) {}
+
+}  // namespace
+
 extern "C" {
 __attribute__((visibility("default"))) OrchestrationConfig host_comm_domain_config(const ChipTaskArgs &args) {
     (void)args;
@@ -29,6 +42,7 @@ __attribute__((visibility("default"))) void host_comm_domain(const ChipTaskArgs 
     const auto blocks = args.scalar<int32_t>(1);
     gather.launch_spec.set_block_num(static_cast<int16_t>(blocks));
     gather.launch_spec.set_require_sync_start(blocks > 1);
+    enable_deferred_completion(gather.launch_spec, 0);
     rt_submit_aiv_task(0, gather);
 
     CoreTaskArgs consume;

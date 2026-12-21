@@ -16,7 +16,7 @@ passed, because the only thing checking the document's shape was the tool
 under test, which the fixture was written against.
 
 So the shape is stated here once. A caller describes a task or a phase; the
-column order, the row width, the join key and ``run_epoch`` come from this
+column order, the row width, the join key and execution sequence come from this
 module. What a caller cannot express is a document that contradicts itself.
 
 Four things are enforced, each for a fixture that got them wrong:
@@ -29,7 +29,7 @@ Four things are enforced, each for a fixture that got them wrong:
   producer, so this reads them rather than keeping a third list. One stream holds
   one producer's records, because the exporter writes it from one collector.
 
-  Row widths and ``run_epoch`` are generated, never passed in.
+  Row widths and the execution end are generated, never passed in.
 
   A task's AICore row and scheduler row are written together by ``task()``, so
   their join key agrees by construction.
@@ -49,7 +49,7 @@ first.
 
 from __future__ import annotations
 
-from simpler_setup.tools._runtime_dispatch import HBG_RUNTIME, PERCOUNTER_RUNTIME, get, resolve_runtime
+from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL, HBG_RUNTIME, get, resolve_runtime
 
 _DEFAULT_CLOCK_FREQ_HZ = 50_000_000
 # The arch a stream reports. Fixed because it is a label on the capture rather
@@ -58,10 +58,10 @@ _DEFAULT_CLOCK_FREQ_HZ = 50_000_000
 _PLATFORM = "a5"
 
 
-def sched_record(*, phase, start, end, run_epoch=0, **fields):
+def sched_record(*, phase, start, end, execution_sequence=1, **fields):
     """One scheduler-phase record in decoded form, for a renderer's input.
 
-    ``run_epoch`` is stated because the renderer reads it off every record to
+    ``execution_sequence`` is stated because the renderer reads it off every record to
     stamp the event it draws -- a record without one is not something a decode
     emits. The rest of a record's fields vary by phase and are passed through.
     """
@@ -69,12 +69,12 @@ def sched_record(*, phase, start, end, run_epoch=0, **fields):
         "phase": phase,
         "start_time_us": start,
         "end_time_us": end,
-        "run_epoch": run_epoch,
+        "execution_sequence": execution_sequence,
         **fields,
     }
 
 
-def legal_phase_names(runtime_name, producer=None):
+def legal_phase_names(runtime_name, producer=None, scheduler_model=None):
     """Every phase name a capture of this runtime may carry, narrowed to one producer if given.
 
     Read from the runtime's own wire vocabulary (``PHASES`` / ``PHASES_BY_PRODUCER``)
@@ -90,7 +90,7 @@ def legal_phase_names(runtime_name, producer=None):
     Raises:
         ValueError: this runtime records no stream with that producer.
     """
-    runtime = get(runtime_name)
+    runtime = get(runtime_name, scheduler_model)
     if producer is None:
         return runtime.PHASES
     try:
@@ -109,13 +109,18 @@ class Capture:
         self,
         *,
         runtime,
+        scheduler_model=None,
         level=2,
         clock_freq_hz=_DEFAULT_CLOCK_FREQ_HZ,
         core_types=("aiv",),
         scheduler_producer="aicpu",
+        execution_sequence=1,
     ):
         self.runtime = resolve_runtime(runtime, source="Capture(runtime=...)")
+        get(self.runtime, scheduler_model)
+        self.scheduler_model = scheduler_model
         self.level = level
+        self.execution_sequence = execution_sequence
         self.clock_freq_hz = clock_freq_hz
         self.core_types = list(core_types)
         self._aicore_rows = []
@@ -125,7 +130,7 @@ class Capture:
         self._aicpu_orch_phases = {}
         self._host_uploads = []
         self._lifecycle_records = []
-        self._metadata_extra = {}
+        self._metadata_extra = {} if scheduler_model is None else {"scheduler_model": scheduler_model}
         # Who timed the per-task rows. Below the level that captures phase
         # streams this is all a capture says about its scheduler, so it is
         # stated here; adding an AICore stream sets it to match.
@@ -182,7 +187,6 @@ class Capture:
         dispatch=None,
         finish=None,
         receive_to_start=0,
-        run_epoch=0,
         reg_task_id=None,
     ):
         """One task's AICore and scheduler rows, sharing a join key.
@@ -200,7 +204,6 @@ class Capture:
             start=start,
             end=end,
             receive_to_start=receive_to_start,
-            run_epoch=run_epoch,
             reg_task_id=reg,
         )
         self.scheduler_task(
@@ -208,21 +211,23 @@ class Capture:
             reg_task_id=reg,
             dispatch=start - 1 if dispatch is None else dispatch,
             finish=end + 1 if finish is None else finish,
-            run_epoch=run_epoch,
         )
         return self
 
-    def aicore_task(self, *, task_id, core_id=0, start, end, receive_to_start=0, run_epoch=0, reg_task_id=None):
+    def aicore_task(self, *, task_id, core_id=0, start, end, receive_to_start=0, reg_task_id=None):
         """An AICore row on its own, for a capture that has no scheduler timing."""
         reg = self._next_reg_task_id if reg_task_id is None else reg_task_id
         if reg_task_id is None:
             self._next_reg_task_id += 1
-        self._aicore_rows.append([core_id, task_id, reg, start, end, receive_to_start, run_epoch])
+        row = [core_id, task_id, reg, start, end, receive_to_start]
+        if self.scheduler_model == CALENDAR_MODEL:
+            row.extend((0, 1))
+        self._aicore_rows.append(row)
         return self
 
-    def scheduler_task(self, *, core_id=0, reg_task_id, dispatch, finish, run_epoch=0):
+    def scheduler_task(self, *, core_id=0, reg_task_id, dispatch, finish):
         """A scheduler row on its own, for a task whose AICore row is elsewhere."""
-        self._scheduler_rows.append([core_id, reg_task_id, dispatch, finish, run_epoch])
+        self._scheduler_rows.append([core_id, reg_task_id, dispatch, finish])
         return self
 
     # -- phase records ----------------------------------------------------
@@ -237,7 +242,6 @@ class Capture:
         task_id=None,
         tasks_processed=1,
         loop_iter=1,
-        run_epoch=0,
         producer="aicpu",
         metrics=None,
     ):
@@ -250,7 +254,7 @@ class Capture:
             ValueError: this runtime's named producer does not record this phase, or
                 the thread's stream already belongs to a different producer.
         """
-        legal = legal_phase_names(self.runtime, producer)
+        legal = legal_phase_names(self.runtime, producer, self.scheduler_model)
         if phase not in legal:
             raise ValueError(
                 f"{self.runtime}'s {producer} producer does not record the phase {phase!r}; "
@@ -282,7 +286,6 @@ class Capture:
             {
                 "start_cycles": start,
                 "end_cycles": end,
-                "run_epoch": run_epoch,
                 "loop_iter": loop_iter,
                 "kind": phase,
                 "tasks_processed": tasks_processed,
@@ -319,10 +322,10 @@ class Capture:
         Raises:
             ValueError: this runtime has no AICore scheduler.
         """
-        if self.runtime not in (HBG_RUNTIME, PERCOUNTER_RUNTIME):
+        if self.runtime != HBG_RUNTIME:
             raise ValueError(
                 f"{self.runtime} has no AICore scheduler, so it records no stream with producer 'aicore'. "
-                "host_build_graph and percounter schedule on AICore."
+                "host_build_graph on A5 schedules on AICore."
             )
         self.sched_phase(
             phase=phase,
@@ -363,7 +366,7 @@ class Capture:
         )
         return self
 
-    def aicpu_orch_phase(self, *, task_id, start, end, thread=0, submit_idx=0, run_epoch=0):
+    def aicpu_orch_phase(self, *, task_id, start, end, thread=0, submit_idx=0):
         """One AICPU-orchestrator submit record."""
         self._aicpu_orch_phases.setdefault(thread, []).append(
             {
@@ -371,7 +374,6 @@ class Capture:
                 "task_id": task_id,
                 "start_cycles": start,
                 "end_cycles": end,
-                "run_epoch": run_epoch,
             }
         )
         return self
@@ -389,6 +391,7 @@ class Capture:
             "chip_swimlane_level": self.level,
             "metadata": {
                 "runtime": self.runtime,
+                "collection": {"execution_end": {"sequence": self.execution_sequence}},
                 "clock_freq_hz": self.clock_freq_hz,
                 "num_cores": len(self.core_types),
                 "core_types": list(self.core_types),

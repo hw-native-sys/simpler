@@ -45,6 +45,7 @@ set(HOST_RUNTIME_SOURCES "")
 list(APPEND HOST_RUNTIME_SOURCES ${SIMPLER_HOST_LOG_SOURCES})
 list(APPEND HOST_RUNTIME_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/device_runner.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/swimlane_records.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/sram_storage.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../../a5/platform/sim/host/profiling_copy.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime_c_api.cpp"
@@ -66,8 +67,10 @@ list(APPEND HOST_RUNTIME_SOURCES
 )
 # WSE owns its runner and C API; the Host scratch allocator is shared unchanged.
 list(APPEND HOST_RUNTIME_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/wse_host_runner.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/wse_runtime_api.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/host_runner.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/dma_engine.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/group_service.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime_api.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/platform/sim/host/memory_allocator.cpp"
 )
 

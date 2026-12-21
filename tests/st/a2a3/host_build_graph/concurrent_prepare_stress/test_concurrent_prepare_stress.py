@@ -49,6 +49,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _build_chip_task_args, _compare_outputs
+from simpler_setup.tools.dfx_output import single_execution_directory
 from simpler_setup.tools.strace_timing import NativeOverlapError, assert_native_overlap, parse_spans
 
 _VECTOR_KERNELS = "../vector_example/kernels"
@@ -104,6 +105,7 @@ class TestConcurrentPrepareStressHbg(SceneTestCase):
         {
             "name": "overlap_stress",
             "platforms": _PLATFORMS,
+            "manual": ["a2a3"],
             # Consumed by the framework's default test_run (a plain blocking run);
             # the overlap loop below builds its own per-iteration params.
             "params": {"a": 2.0, "b": 3.0},
@@ -127,15 +129,10 @@ class TestConcurrentPrepareStressHbg(SceneTestCase):
     def _chip_worker(self, worker):
         """Return the L2 ChipWorker backing ``worker``, ready to stage a successor.
 
-        The property folds ``initialized_``, the runtime PipelineContract's
-        ``pipeline_depth > 1``, and the runtime's concurrent-prepare capability
-        symbol. On a2a3 host_build_graph all three hold unconditionally — the
-        contract declares no limit of its own and this Worker is granted the
-        standing default of two — and the capability impl returns 1 outright —
-        so a false here means one of them regressed, not that this box is
-        differently configured. Neither is reachable from a CallConfig, which is
-        why this is an assert and not a skip: skipping would report green for the
-        one state in which the arms below cannot hold.
+        Concurrent preparation requires an initialized Worker, a grant of at
+        least two slots and runtime support. A2/A3 HBG provides those capabilities
+        on hardware. The current number of admissible runs grows as preparation
+        acquires workspace.
 
         The sim platform hardcodes the capability to 0, so overlap never happens
         there. Each arm's platform gate runs before this assert for that reason.
@@ -143,7 +140,7 @@ class TestConcurrentPrepareStressHbg(SceneTestCase):
         chip_worker = worker._chip_worker
         assert chip_worker is not None
         assert chip_worker.supports_concurrent_native_prepare, (
-            f"a2a3 host_build_graph must be able to stage a successor, have pipeline_depth={chip_worker.pipeline_depth}"
+            f"a2a3 host_build_graph must be able to stage a successor, granted slots={chip_worker._run_slot_grant}"
         )
         return chip_worker
 
@@ -353,7 +350,7 @@ class TestConcurrentPrepareStressHbg(SceneTestCase):
                 captured = drain_host_log(capfd)
 
             for iteration, run_dir in enumerate(run_dirs):
-                artifact = run_dir / "chip_swimlane_records.json"
+                artifact = single_execution_directory(run_dir) / "chip_swimlane_records.json"
                 assert artifact.exists(), f"run {iteration}: {artifact} missing"
                 assert '"orchestrator_source": "host"' in artifact.read_text(), (
                     f"run {iteration}: its host-orchestration phase records never reached the collector. "

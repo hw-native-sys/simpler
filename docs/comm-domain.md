@@ -78,15 +78,27 @@ wrappers; `workers=` remains the legacy L3 allocation spelling.
 Domain creation and configuration reuse occur in an orchestration callback.
 L3 creation and staging precede its first submission; a reuse hit performs no device control and remains valid afterwards.
 A successful run preserves domains created with `retain_after_run=True`.
+An L3 run that only reuses an existing retained domain can prepare ahead of
+its predecessor. Per-run use records keep the backing alive through every
+accepted consumer's native fence; whole-parent FIFO still orders execution.
+Initial allocation, nonretained domains and explicit release retain their
+ordered cleanup, and Host staging/reset follows the existing direct-control
+ordering. Failed uses revoke new submissions before deferred physical release.
 Later runs can submit cached Buffers/Tensors directly. Submission and ordinary copies enroll
 the current run; release waits for it and its descendants, while a failed run closes its used domains.
 Use `with` only when the scope should release the shared handle: context exit
 releases a reused handle too. After release, callers must not submit new uses
 of previously obtained Buffers; lookup, submission and local resolution reject revoked references.
-Physical release still waits for accepted tasks and their children to complete.
-After run completion, retained handles can be inspected, copied through a
-matching Orchestrator and released serially outside a callback; successful release
-reclaims the backend resources synchronously and repeated release is a no-op.
+At L3, accepting a release makes the local name available for a new allocation.
+Each previously accepted consumer keeps the old allocation alive until its fence completes.
+Retained handles can be inspected and copied through a matching Orchestrator after run completion.
+Releasing outside a callback reclaims the backend resources synchronously once all consumers
+have reached their fences. Repeated `release()` is a no-op after successful reclamation or an
+accepted in-callback release mark. If all ranks defer collective teardown
+(`CommTeardownDeferred`), views stay revoked and a later `release()` or `Worker.close()`
+retries teardown; after a terminal cleanup failure, subsequent `release()` returns without
+re-running backend teardown. Check `handle.freed` for physical reclamation, while any
+unconfirmed cleanup obligation remains tracked for `Worker.close()`.
 Only the creating Worker owns release. Lookup, creation, publication and release share
 the callback serializer; concurrent matching requests share one transaction and conflicts fail.
 `Worker.close()` attempts to free remaining owned domains after its existing lease/fence drain.
@@ -148,12 +160,12 @@ rollback releases the partial allocation.
 
 ### A5 Host-source windows
 
-L3 A5 `tensormap_and_ringbuffer`, `host_build_graph`, and `percounter` domains
+L3 A5 `tensormap_and_ringbuffer` and `host_build_graph` domains
 accept `memory_source=AddressSpace.HOST` with `workspace_engines=()` for
 synchronous peer MTE reads on PR and DT.
 The default remains `AddressSpace.DEVICE`. Each participating L2 owns independent
 Host shared memory, maps it to its Device, and optionally registers an URMA
-workspace with `workspace_engines=("urma",)` on TMR. Other Host workspace engines and
+workspace with `workspace_engines=("urma",)` on TMR or HBG. Other Host workspace engines and
 L4 Host domains are rejected before allocation.
 
 The L3 creator accesses the rank's entire Host window through
@@ -377,7 +389,12 @@ task that could reference the window has completed.
 
 When a retained domain is released serially after its run has completed,
 the backend free is synchronous: successful `release()` returns with `freed=True`,
-including release at context-manager exit. Repeated release is a no-op.
+including release at context-manager exit. Repeated `release()` is a no-op after
+successful reclamation or an accepted in-callback mark. An all-rank
+`CommTeardownDeferred` remains retryable via a later `release()` or `Worker.close()`.
+After a terminal cleanup failure, subsequent `release()` returns without re-running
+backend teardown, while any unconfirmed cleanup obligation remains tracked for
+`Worker.close()`.
 Use `handle.released` to guard against accidental reuse; use `handle.freed`
 to check physical teardown.
 
@@ -401,6 +418,14 @@ controls on its native chip binding. Failed initialization leaves the loop's
 previous handle unchanged. Native
 finalization retains ownership of communicator teardown.
 
+Simulator communication paths use a private directory per startup token and
+owner process group. Worker teardown scans only those owned directories after
+their readers exit, without scanning `/tmp`. It also reclaims rootinfo and barrier
+files left by failed initialization, including temporary files, and removes empty
+directories. Failed cleanup remains tracked for retry.
+Onboard communicators use the
+[leased generation lifecycle](#file-handshake-retirement-on-onboard-backends).
+
 Consequently, when a `Worker` runs multiple times, or `allocate_domain` is
 called many times:
 
@@ -423,7 +448,7 @@ symmetric window is realized:
 | Window memory | POSIX shm + `ftruncate`, mmap'd per rank | a2a3: Fabric V2 handle exchange (`ACL_MEM_SHARE_HANDLE_TYPE_FABRIC`), falling back to VMM + shareable-handle IPC where Fabric is unsupported. a5: VMM shareable handles for peer-mapped windows. Explicit P2P enablement applies to the a2a3 IPC fallback and the a5 peer-mapped Device path. Successful a2a3 Fabric V2 imports skip this step. A5 URMA and RDMA use peer MRs |
 | Subset barrier | shm-header atomic, `allocation_id`-scoped | file barriers, `allocation_id`-scoped |
 | Window init | window zeroed before the subset barrier (`memset`) | window zeroed before the handle is announced (`aclrtMemset`) |
-| Async-DMA workspace | opt-in per Worker (`enable_sdma`, provisions inert 16 KiB scratch without STARS streams) | a2a3: opt-in per Worker (`enable_sdma`); a5: domain-selected SDMA/URMA/RDMA; RDMA retains its optional build gate |
+| Async-DMA workspace | opt-in per Worker (`enable_sdma`, provisions inert 16 KiB scratch without STARS streams) | a2a3: Worker-owned SDMA and A3 TMR domain-owned IN_DIE RDMA; a5: domain-selected SDMA/URMA/RDMA. Both onboard builds always compile their RDMA provider; domains explicitly request its resources |
 
 The window is zero-initialized on both backends so scratch/signal protocols see
 a known starting state (matching the historical static-path contract).
@@ -436,8 +461,7 @@ point can erase a signal the owner has not yet waited on, and the owner then
 waits on it forever. The rank skew that opens that window grows with host load,
 so the resulting hang shows up only under a loaded box.
 
-On a2a3, async-DMA resources are a Worker-level opt-in, not a
-communication-domain property. Construct the Worker with `enable_sdma=True` and
+On a2a3, SDMA resources are a Worker-level opt-in. Construct the Worker with `enable_sdma=True` and
 the runtime provisions the SDMA workspace once at init, latches its address into
 the resident `KernelArgs`, and injects it into every run's kernel
 `GlobalContext` (`get_dma_workspace`). A Worker without `enable_sdma` creates no
@@ -452,7 +476,71 @@ it borrows the device workspace allocated by simpler. These are separate
 lifetimes. On A2/A3, the opaque Worker owner records both the manager and the
 original allocation, including when `Init` fails before binding the address.
 On A5, SDMA's manager/allocation belong to the communication handle; URMA and
-RDMA's belong to each domain allocation.
+RDMA's belong to each domain allocation. A3 IN_DIE RDMA also belongs to each
+domain allocation, independently of Worker SDMA provisioning.
+
+### A3 IN_DIE RDMA domains
+
+For same-Host, two-rank A3 `a2a3` TMR, request a dedicated DEVICE domain with
+`workspace_engines={"rdma": RdmaConfig(qp_num=2)}` (or `("rdma",)` for defaults).
+`RdmaConfig` is exported by `simpler.workspace_config`; its immutable fields are
+`qp_num` (1–8), optional `base_port` (1–65535), and optional `roce_ips` in member
+order, using fewer than 64 ASCII bytes per address without embedded NULs.
+Invalid addresses are rejected before collective allocation. Nondefault RDMA options are rejected on A5 until that provider supports
+them. RDMA cannot be combined with peer-mapping engines in the same domain.
+
+The A3 IN_DIE provider is compiled by default. When a domain explicitly requests
+RDMA, the allocator reserves a device/port lock, confirms the candidate across
+the domain's members, allocates the local HBM window, and gathers member RoCE addresses,
+physical device IDs and registered window bases. It builds a `WorkspaceRequest`,
+sizes the workspace with `PtoCommGetWorkspaceSize`, and invokes PTO
+`CreateWorkspace(DmaEngine::RDMA, ...)`. A subset Host exchange carries metadata;
+it does not use the base communicator's
+full-rank collective. No per-transfer Host network proxy is involved. Peer window
+addresses are MR addresses for AIV RDMA and must not be dereferenced locally.
+
+A3 RDMA AIV kernels use the IN_DIE submission-only adapter: a full SQ or CQ
+returns an unsubmitted result without consuming CQEs. The AICPU scheduler alone
+checks registered targets and returns successful CQ/SQ credits using the backend
+CQ doorbell encoding. External PTO `Progress/Wait/Test` consumers must not share
+these QPs. The standalone builtin reports an unsubmitted request as a task error;
+fused callers can handle its false return before deciding whether to retry.
+
+`get_or_allocate_domain` compares the original port request, not the chosen
+automatic port. Reuse preserves the business window, MR, QPs and workspace;
+`device_context(worker, workspace_engines=("rdma",))` records the domain's use in
+each run, including scalar-only submissions. After producers stop, A3 RDMA
+cleanup reads every local peer/QP's SQ head, SQ tail and CQ tail before entering
+the release barrier. All three counters must match; unreadable or invalid queue
+state retains the entire domain and returns `COMM_RECLAMATION_UNCONFIRMED`.
+Run exit alone, including after a cancellation timeout, is not a drain proof.
+The Host does not consume CQEs or advance queue counters. Only after every member
+passes this check and the barrier may cleanup destroy PTO resources and release
+external GM and the port. The current `DestroyWorkspace` API
+returns void; checked provider cleanup and failure recovery are tracked separately
+in [#2823](https://github.com/hw-native-sys/simpler/issues/2823).
+
+The [two-rank TMR L3 example](../examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/)
+stages distinct data in each rank's domain window. The host validates the
+registered windows before publishing the RDMA workspace in `CommContext`.
+The A3 and A5 AIV kernels read that workspace once and submit both transfers
+through the [shared request interface](../src/common/platform_comm/async/backends/rdma/request.h).
+
+```cpp
+send_request_entry(async, RdmaTput(peer_dst, local_src, scratch, workspace, peer_rank, local_rank));
+send_request_entry(async, RdmaTget(local_dst, peer_src, scratch, workspace, peer_rank, local_rank));
+```
+
+`RdmaPeerTensor(slot, workspace, peer_rank, local_rank)` maps a local tensor
+view to the corresponding slot in the peer's registered window. A3 accepts
+packed 1-D tensors of the same element type and layout. The source determines
+the byte count. IN_DIE validates the ranks, destination capacity, registered
+address ranges and 64-byte alignment before posting.
+Each rank posts one 256-byte PUT and one 256-byte GET on QP 0. After both
+ranks complete, the host checks each rank's `put_dst` against the peer's
+`put_src` and its `get_dst` against the peer's `get_src`.
+CQ wrap under load, concurrent producers, controlled FIN/CQ ordering and fault
+recovery remain hardware acceptance tasks.
 
 Initialization rollback and normal teardown check the external `aclrtFree`
 result. When reclamation is unconfirmed, the owner and allocation identity stay
@@ -508,8 +596,7 @@ its communication-context SDMA workspace only when a domain explicitly requests 
 this is separate from
 the Worker-level workspace mechanism controlled by `enable_sdma`.
 
-On a5, SDMA and URMA providers are always compiled. RDMA remains optional through
-`SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON`, defaulting to OFF. Compilation alone creates
+On a5, SDMA, URMA and RDMA providers are always compiled. Compilation alone creates
 no streams or domain resources. `allocate_domain` and `get_or_allocate_domain`
 create synchronous mapped-window communication by default, without initializing
 any asynchronous provider. `workspace_engines=("sdma",)`, `("urma",)`, or `("rdma",)`
@@ -556,7 +643,8 @@ and size.
 Before submitting a URMA task, obtain its context through the checked host API:
 
 ```python
-args.add_scalar(handle.device_context(rank, workspace_engines=("urma",)))
+worker_id = handle.member(rank).local_worker_id
+args.add_scalar(handle.device_context(worker_id, workspace_engines=("urma",)))
 ```
 
 The required engines must have been selected when allocating that live domain.
@@ -569,27 +657,80 @@ or zero size before publishing the context, and propagates initialization failur
 as host errors. Callers must treat handle/context metadata as read-only and obtain
 the checked context in every orchestration run rather than caching its raw address.
 
-URMA requests require A5 TMR L3 domains. Device domains take an ordered subset of
+A5 TMR and HBG L3 Device domains take an ordered subset of
 the Worker's chips. For example, chip 1 has domain rank 0 in `[1, 2]` and domain
 rank 1 in `[2, 1]`. The HCCL child communicator and the window and peer MR tables
 use that same domain-rank order. Overlapping Device domains can stay live and be
 used in successive runs, with each domain owning its communicator and URMA
 workspace. Host-source URMA domains require ranks in dense prefix order.
 
+On A5, the Worker associates its base communicator with its device context at creation.
+HBG prepare looks up domain-context scalars in that communicator and retains each matching
+domain until the Run finishes. The three native Run entry points use the 96-byte
+`NativeRunDescriptor`.
+PTO selects the submitting AIV's queue group in the native workspace. HBG also
+allocates a separate 128-byte owner record for each physical queue row. The
+domain retains these records together with its workspace. A Core that
+observes the deferred condition owns the row while advancing its SQ and CQ tails
+and ringing its CQ doorbell. The next Run can submit to the same domain once the
+previous chip execution and its queues have drained. Any Host copy-back still
+holds the domain backing until its original Run finalizes.
+
+The AICore consumes CQEs on the normal path. After every core acknowledges
+retirement, the last AICPU participant checks the Run's bound URMA queues
+before the AICPU stream ends. It can finish a verified partial publication
+and clear an abandoned row owner. For a late CQE it checks the CQE owner,
+status and SQ basic-block index before advancing the CQ tail, ringing the
+software CQ doorbell and advancing the SQ tail. The existing scheduler
+timeout bounds this work. A Run with no URMA bindings skips the queue check.
+
+When all participating chips defer collective release, Worker raises
+`simpler.task_interface.CommTeardownDeferred` (subclass of `RuntimeError`) and allows a later
+`release()` or `close()` after active uses retire. Inside `with domain.request():`, an
+exception already raised by the request body takes precedence over an exit-time
+`CommTeardownDeferred`, while normal exit propagates `CommTeardownDeferred`. The domain's views
+and CPU exports remain revoked while the underlying resources are retained. A partial or
+terminal failure keeps the existing unconfirmed-cleanup handling.
+
+A5 HBG URMA bindings are supported by Worker and eager native runs
+(`simpler_prepare_run`). Caller-owned preparation
+(`simpler_prepare_caller_run`) returns `PTO_RUNTIME_ERR_UNSUPPORTED`
+for a matching live URMA domain context before acquiring its queue claim or
+domain lease.
+
+AICPU publishes a 64-byte report for this image's epoch. The eager AICPU stream
+copies it to Run-owned Host storage ahead of its existing completion event.
+A physical poll reads the completed report from Host storage.
+A matching `READY` report releases the queue claim. Host copy-back still
+holds the domain and its operands through their last use.
+
+If the cores do not acknowledge retirement or AICPU cannot prove the queues
+empty, the Run keeps its queue claim, domain and borrowed buffers. A missing
+or stale report gives the same ownership outcome. The observer preserves an
+earlier execution error and otherwise reports a URMA drain failure.
+
+An AIV can stop while preparing an SQ submission. Advancing only
+`submittedWqeCount` while the SQ head still matches the tail gives
+`invalid-queue`, and leaving `sq_head` ahead of `sq_tail` with
+`submittedWqeCount` still equal to `cq_tail` after core retirement fails
+immediately with `invalid-queue`. A submitted WQE whose CQE does not arrive
+stays `cqe-not-ready` until the scan deadline. The drain only rings the CQ
+doorbell for verified completions. Uncertain SQ work remains owned.
+
 Single-rank requests reach the provider, and initialization failures are
 reported on the host. The currently pinned PTO URMA manager rejects single-rank
 initialization. The successful
 [single-device CANN Hcomm loopback probe](https://github.com/hw-native-sys/simpler/pull/2714#issuecomment-6491020508)
 uses two endpoints and has not been integrated into that provider; the provider
-restriction is not a hardware limitation. HBG URMA completion and L4 async
-domains are unsupported.
+restriction is not a hardware limitation. L4 async domains are unsupported.
 
 URMA domains use `PER_PEER`: each resident AIV owns a separate queue group
 for each remote peer. `UrmaConfig(jetties_per_aiv=1, sq_depth=0)` preserves one
 jetty per AIV and the provider's default SQ depth. Increasing the jetty count
 is opt-in per domain. `sq_depth` is optional: zero keeps the provider default;
-an explicit value must be a positive power of two below 2**31 and supported by
-the provider. CQ capacity is provider-selected and checked independently.
+an explicit value must be a positive power of two up to 65536 and supported by
+the provider. A 16-bit CQE entry index can address up to 65536 SQ entries.
+CQ capacity is provider-selected and checked independently.
 `sq_depth` is forwarded as a provider configuration request; it is not a promise
 of an identical number of hardware SQ entries. The runtime uses the returned
 SQ/CQ capacities for admission, and resource comparisons must use those actual
@@ -604,37 +745,36 @@ storage scales with their actual depths. Workspace descriptor bytes exclude
 HCCL-owned queue storage and must not be reported as total communication memory.
 Different AIVs never share a producer queue.
 
-Each GET/PUT request is split into chunks of at most 256 MiB. Chunk `i` uses
-jetty `i % J` within that sender's group; its absolute row is
-`peer * rowsPerPeer + urma_sender_id * J + i % J`. Every request restarts at
-jetty zero, including consecutive small requests. There is no persistent
-round-robin cursor and no implicit ordering across different queues. Requests
-that require ordering must establish completion dependencies.
+Each GET/PUT request is split into chunks of at most 256 MiB. A fresh
+session starts at jetty zero. A reused session continues from its native
+`nextWqeSeq` cursor. Chunk `i` uses jetty `(start + i) % J` in the executing
+AIV's group, where `start` is the initial 32-bit cursor and the addition
+wraps at 32 bits. The absolute row is
+`peer * rowsPerPeer + session.qpIdxBase + jetty`. Requests that require
+ordering across queues must establish completion dependencies.
 
 Before posting, the runtime checks the entire request against each queue's
 actual chunk count and the task's remaining completion capacity. Each chunk
-uses one completion slot (64 slots per task, shared with other deferred work).
+uses one completion slot. TMR provides 64 slots per task. The HBG calendar provides
+64 per physical kernel invocation, shared with its other deferred conditions.
 All participating queue targets must complete before dependent tasks start.
 See the [multi-jetty acceptance tests](../tests/st/a5/tensormap_and_ringbuffer/urma_multi_jetty/README.md)
 for real queue-counter checks, boundary cases and the timing comparison.
 
-`get_async_ctx(args)` carries `urma_sender_id`, the scheduler's contiguous
-resident AIV ordinal, including distinct identities for both lanes of a MIX
-cluster. It remains the same across tasks and both dispatch buffers. It is
-neither a hardware core ID nor a task-local block index. AIC and unbound
-contexts have no valid sender and cannot submit URMA requests.
+PTO ISA constructs the session on the executing AIV using
+`pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>`. The builder
+selects the queue group from the physical block and subblock, including both
+AIVs in a MIX block. AIC requests are rejected before posting. Gather PUT and
+contiguous GET use the same physical AIV to select their staging slice.
+AIVs in one domain share the workspace base. A kernel can
+supply the domain workspace with each request or reuse a native
+`pto::comm::AsyncSession` built on the same AIV and workspace.
 
-The URMA adapter constructs its session directly from this identity and the
-chosen workspace; it does not use CCE block IDs. It checks the workspace
-layout, peer and queue bounds before posting. The same adapter binds AIV
-requests to Host or Device URMA workspaces without changing peer MR addressing.
-ISA-specific session activation is isolated in the adapter's session helper
-and must be checked when updating the ISA pin.
-
-The A5 common request layer (`src/a5/runtime/urma/urma_request.h`) handles
-session binding, queue preflight, chunking and conversion of ISA events into
-workspace/queue-row/BB/CQE completion targets. Its runtime adapter supplies the
-sender identity, checks and reserves completion capacity before the first post,
+The A5 common request layer
+(`src/a5/platform/include/comm/async/backends/urma/detail/request.h`) checks
+workspace layout, peer and queue bounds, splits tensor transfers into chunks
+and converts ISA events into workspace/queue-row/BB/CQE completion targets.
+Its runtime adapter checks and reserves completion capacity before the first post,
 registers each actual target, finishes the reservation on success or partial
 failure, and records the first error. TMR converts these targets into its
 existing completion tokens and publishes the slab at the kernel request entry.
@@ -650,11 +790,12 @@ requests and enter its failure-recovery path. `finish` ends the reservation;
 it does not establish network completion or permit freeing resources still
 used by submitted work.
 
-The queue's submitted and completed counters persist across task switches;
-the AICPU completion poller is the only tail publisher. An AIV returning does
-not complete its network requests: dependencies and buffer lifetimes remain
-protected by the existing deferred-completion protocol. Requests that exceed
-the available queue or completion-slab capacity fail before posting.
+The queue's submitted and completed counters persist across task switches.
+TMR's AICPU publishes its queue tails. HBG's deferred Core observers
+serialize updates per physical queue row and check cumulative BB and CQE targets.
+An AIV can return after submission. Downstream tasks wait for all targets, and a
+failed Run retains operands and domains until physical stop is confirmed.
+Requests that exceed the available queue or completion capacity fail before posting.
 
 The legacy `device_ctx` field remains a raw address for synchronous consumers;
 it does not declare or validate an asynchronous engine requirement. No compiled
@@ -750,23 +891,35 @@ Confirmed cleanup preserves successful execution and returns streams to the pool
 failed confirmation retains resources and reports failure. L2 finalization
 releases the pool after HCOMM registration resources.
 
+A failed CCU run permanently closes admission, even when stopping its missions
+succeeds. Terminal Worker cleanup first checks that every participating chip's
+native execution has ended, then confirms SDK stops across the participants
+before discarding run storage and releasing domains and buffers. An execution
+error remains the run's result; it does not by itself prevent successful close.
+Missing acknowledgements and visible SDK stop/query/destroy errors retain the
+affected owners and report unconfirmed cleanup.
+
+Simpler uses public SDK results for this boundary. It releases its own memory
+and public handles in ownership order; assigned CCU instances are destroyed by
+their owning communicator. Physical CCU resource reclamation remains the SDK's
+responsibility, with no additional driver-internal release performed by simpler.
+
 See [the native CCU contract](design/ccu-native-abi.md) for ABI versioning,
 registration ownership and stream-stop confirmation.
 
 All runtime libraries, bindings, communication-context producers and compiled
 kernels must come from the same simpler build and be updated together. This
 follows the same-build contract used by `BufferDescriptor` and
-`SimplerKernelInvocationHeader`. There is no per-context ABI version check,
+`DeviceRuntimeLaunchDesc`. There is no per-context ABI version check,
 layout negotiation or support for mixing old and new runtime artifacts, including
 on global-domain paths. Rebuild/reinstall the complete artifact set after a
 layout or C API change. The global-domain descriptor wire version is a separate
 protocol field and does not establish build compatibility.
 
-SDMA domains reference the shared CommHandle-owned manager; URMA/RDMA managers
-belong to individual dynamic domains. URMA/RDMA deferred-completion kernels
-remain specific to `tensormap_and_ringbuffer`; workspace storage does not add
-completion backends to `host_build_graph`. Domain cleanup does not release another
-domain's workspace or the shared SDMA resource.
+SDMA domains reference the shared CommHandle-owned manager. URMA and RDMA managers
+belong to individual dynamic domains. TMR and HBG implement URMA deferred
+completion, and TMR also implements RDMA deferred completion. Domain cleanup
+reclaims the resources of its own domain.
 
 Each A5 URMA domain owns an HCCL subcommunicator, including its registrations
 and channels. The L2 host process keeps that owner from the first initialization
@@ -798,8 +951,10 @@ The workspace coverage is split by platform and execution layer:
 
 | Platform / layer | Supported behavior | Coverage |
 | ---------------- | ------------------ | -------- |
-| A5 host | SDMA and URMA plus optional RDMA in one build; URMA and RDMA each require a dedicated domain | RDMA on/off builds, domain isolation, invalid URMA descriptors, initialization failure rollback and finalization in `tests/ut/py/test_comm_workspaces.py` |
+| A5 host | SDMA, URMA and RDMA in one build; URMA and RDMA each require a dedicated domain | Default-build providers, domain isolation, invalid URMA descriptors, initialization failure rollback and finalization in `tests/ut/py/a5/toolkit/test_a5_comm_workspaces.py` |
 | A5 TMR | URMA peer MR addressing | Two-rank transfer with a nonzero input offset in `urma_deferred_completion_demo` |
+| A5 TMR | HNS_1825 RDMA completion on the selected QP | Pinned v3 workspace, shared CQ lock, wraparound and error CQEs in `test_rdma_completion_scheduler.cpp` |
+| A5 HBG | Retained Device and Host URMA domains, Core CQ observation | Device GET/PUT and row reuse in `tests/st/a5/host_build_graph/urma_device` and `urma_row_reuse`, Host table reuse and CPU updates in `urma_host` |
 | A5 completion scheduler | A task waits for every registered backend condition | Controlled SDMA-first / URMA-first completion and failure in `test_urma_completion_scheduler.cpp` |
 | A2/A3 | Worker-owned SDMA and optional peer mappings for L3 TMR Host domains | SDMA and prefetch examples, and `test_a3_host_source_domain.py` for Host MTE and peer SDMA |
 | Simulation | Communication windows and zero backend descriptors | Existing domain/window tests; explicit nonempty engine selections are rejected |
@@ -813,7 +968,7 @@ When migrating a mixed SDMA/URMA kernel, order the transfers so that cross-card
 UBMEM access and URMA transfers never run concurrently within the same kernel,
 even when they use separate domain contexts and access different addresses.
 
-RDMA selection uses the HNS1825 backend. The RDMA integration only supports `orch.allocate_domain()`
+A5 RDMA selection uses the HNS1825 backend. This integration only supports `orch.allocate_domain()`
 dynamic domains; it does not support `comm_derive_context()`, sim platforms,
 a2a3, or `host_build_graph`. RDMA kernels derive remote WQE addresses from the
 RDMA workspace peer MR base plus a local-window offset, not from
@@ -828,28 +983,36 @@ for a peer's window. A peer MR address (`rkey` + VA) is not a substitute — onl
 the NIC can dereference it. Consequently, a kernel that computes
 `windowsIn[peer] + offset` and issues a synchronous `TPUT`/`TGET` against that
 address cannot run on an RDMA domain unchanged; it must use the asynchronous
-RDMA path (`TGET_ASYNC`/`TPUT_ASYNC<DmaEngine::RDMA>`), which carries the peer
-MR base and rkey instead of a local VA. Switching a workload from SDMA/URMA to
-RDMA is therefore a kernel contract change, not a configuration flip.
+RDMA path. The [A5 TMR L3 example](../examples/a5/tensormap_and_ringbuffer/rdma_deferred_completion_demo/)
+maps the peer view with `RdmaPeerTensor`, builds a shared
+`RdmaTget` or `RdmaTput` descriptor, and calls `send_request_entry` inside the
+AIV kernel. The backend uses the peer MR base and rkey to post the transfer.
 
-**Single-producer submission (caller precondition).** Multiple AICores (AIVs)
-submitting through the same workspace and the same peer/QP read and write the
-same SQ head and WQE slot with no multi-producer reservation — the posting path
-reads the SQ head, fills the WQE at that slot, and advances the head. Concurrent
-submissions to one peer/QP can therefore overwrite or lose a request. Callers
-must serialize submissions to a given peer/QP; the `rdma_deferred_completion_demo`
-relies on its inter-kernel marker dependencies to order the submissions it makes
-to each peer. This is a documented constraint, not a supported multi-producer
-contract.
+**Single-producer submission (caller precondition).** Simpler callers serialize
+submissions to a given peer/QP. In `rdma_deferred_completion_demo`, one AIV
+per rank posts a 256-byte PUT followed by a 256-byte GET on QP 0. The host
+checks both destinations after `Worker.run()` completes for both ranks.
+The pinned ISA reserves WQE slots through `QueueState::reserveHead` and can
+poll the CQ when a reservation needs more SQ or CQ capacity.
 
-**Completion consumption.** Deferred completions are consumed by the AICPU
-scheduler poller, which advances the shared CQ consumer index and mirrors it
-into the CQ tail and the SQ tail record (matching the pinned PTO
-`RingCqDoorbell`). The AICore post path reads that same SQ tail to decide when
-to drain the CQ before the SQ fills (`head - tail >= depth - threshold`).
-Because both the poller and the AICore-side drain advance the same monotonic
-index, a submission that triggers an AICore-side drain consumes only the CQEs
-still outstanding at that point; the AICPU poller never re-consumes them.
+**Completion consumption.** When registering a nonzero event, the AICore uses
+the pinned ISA to decode the queue row (`peer * qpNum + qp`) and target head.
+`RDMA_QUEUE_TARGET` (mailbox type 3) carries the row in `addr`, the target in
+`expected_value`, and the v3 workspace in `backend_cookie`. A zero handle
+completes synchronously. An ISA error handle produces a failed target with a
+zero workspace and the ISA status in `expected_value`. Precompiled A5 HNS
+kernels that emit raw-handle entries must be rebuilt.
+
+The AICPU poller and the native AICore `Wait`, `Test` and capacity paths share
+that QP's `QueueState::cqLock`. If the lock is busy the scheduler returns
+pending. Once it acquires the lock, it reads `completedHead` and `error`, then
+scans posted CQEs only as far as the target and the provider's batch limit.
+
+For consumed CQEs the poller writes the CQ and SQ tail records and rings the
+big-endian CQ software doorbell. An error CQE advances this physical consumer
+index by one. `completedHead` covers the successful prefix, so earlier events
+can still complete. The queue retains its first error and subsequent polls for
+targets beyond that prefix fail.
 
 ---
 
@@ -963,3 +1126,66 @@ simpler stays framework-free — torch/numpy appear only on the caller's side.
 - `examples/a2a3/tensormap_and_ringbuffer/sdma_async_completion_demo/` — host
   staging via `copy_to` + cross-rank `SdmaTget`; the SDMA workspace is
   provisioned by constructing the `Worker` with `enable_sdma=True`.
+
+### File-handshake retirement on onboard backends
+
+A2/A3 and A5 dynamic allocation IDs increase strictly within each base
+communicator. Reusing or decreasing an ID is rejected before publishing files.
+The Worker allocates these IDs monotonically. Native callers serialize calls
+on a communicator and use the same ordering contract.
+
+After the subset release barrier, every member publishes a consumption ACK and
+ceases reading that allocation's handshake files. Subset domain rank zero waits
+for all ACKs and deletes the exact allocation/token's announce, readiness,
+release and ACK paths. A failed allocation stops admission until the parent
+joins the initializers and confirms the local abort; requests rejected by every
+rank before acquiring resources permit an immediate retry. Abort does not enter a
+marker collective. Confirmation clears only that allocation's pending failure;
+bootstrap and release failures remain latched across unrelated aborts.
+Failed release or retirement keeps admission stopped. On A5, a marker unlink
+failure after all consumption ACKs and successful resource closure is reported
+as a filesystem error; the enclosing communicator can still be destroyed.
+Cleanup errors identify the path, stage and system error;
+rootinfo retirement and marker-sweep diagnostics remain distinct so a sweep
+error cannot strand a follower after the rootinfo fence succeeds.
+
+Local onboard Workers use private per-user communication generation directories
+on the local temporary filesystem. The parent and every native communicator
+hold shared `flock` leases. A subsequent Worker reclaims a managed generation
+only after obtaining its exclusive lease; a late native join validates the
+lease inode after acquiring its lock and refuses an unlinked generation.
+Admission permits at most 64 live managed generations per user and refuses new
+generations when reclamation fails. Crash recovery therefore depends on kernel
+lease lifetime, including surviving ranks, rather than PID or file age. Lease
+retirement proves file-protocol quiescence, not device resource reclamation.
+
+This recovery contract requires local POSIX filesystem locking. External rootinfo
+paths retain caller ownership, and existing flat `/tmp` handshake files require
+separate operator recovery. Shared-filesystem/multi-host generation recovery and
+simulator shared-memory crash recovery are separate contracts.
+
+Marker retirement removes the published marker paths. Temporary publication
+files are reclaimed with an abandoned managed generation after exclusive lease
+acquisition; temporary files for external rootinfo paths retain caller ownership.
+Initialization rejects sweep errors even after rootinfo retirement so a new
+communicator cannot start with unreported cleanup debt. During destruction,
+rootinfo retirement permits the follower handoff while sweep errors remain visible.
+
+The repeated A2/A3 allocation-retirement qualification covers Device windows.
+Failed-initialization markers and A2/A3 Host-SDMA `host_window` retirement
+require separate qualification. Concurrent first-time CCU registration on a
+single Worker also requires separate bootstrap synchronization coverage.
+
+Native domain storage is enrolled in the device context only after the communication backend attests its allocation-owned context and window extents. Mutable CommContext fields are not allocation evidence. These grants share caller-storage run loans and producer fences, but cannot be freed through the caller allocator. Explicit allocation release and implicit session close revoke new uses before checking outstanding loans; unconfirmed backend release quarantines the grants instead of retrying a possibly consumed handle. Existing native-run reclamation checks and the separate live-communication joined-launch restriction remain in effect.
+
+The query `comm_query_domain_allocation` takes a communication session and an allocation ID and returns the address ranges for that allocation's context and windows. The Worker uses those ranges to associate a task's device span with its allocation and holds a loan through the task's last use. A supported runtime that omits all six native domain-owner entry points uses the existing serial fallback for untracked domain spans. A runtime that exports any of the six must export all six plus `comm_query_domain_allocation`. Initialization rejects an incomplete set.
+
+### Retained-domain control ordering
+
+Retained-state preparation can overlap an active predecessor. Allocation and
+release RPC fanouts nevertheless complete one whole participating-chip round
+before the next round starts, including failure cleanup. This ordering prevents
+different ranks from entering different collectives; it does not serialize host
+preparation outside the control RPC. Initialization abort retires enrolled owner
+grants. A backend release or destruction exception leaves ownership unconfirmed
+and stops further worker admission instead of reusing uncertain storage.

@@ -8,25 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-/**
- * Which tensor type this runtime deals in.
- *
- * Four directories on a kernel or orchestration include path hold a `tensor.h`,
- * and only a runtime's own says which one its sources mean. This runtime takes
- * host_build_graph's sources and so its tensor, but it still has to say so
- * here: a runtime that owns no `tensor.h` resolves the bare include to
- * task_interface's, which declares no `Tensor` at all.
- *
- * It sits first on this runtime's include path, so a `#include "tensor.h"` from
- * runtime, orchestration or kernel sources lands here.
- */
 
 #pragma once
 
-#include "task_interface/tensor.h"
-#include "host_build_graph/tensor.h"
-
-// The name is unqualified for the same reason host_build_graph's own shim gives:
-// nothing on a kernel or orchestration include path reaches task_interface/buffer.h,
-// which declares a different `Tensor` at global scope.
-using Tensor = simpler::hbg::Tensor;
+#include "host_build_graph/runtime/tensor.h"

@@ -32,6 +32,7 @@
 
 #include "common/memory_barrier.h"
 #include "common/unified_log.h"
+#include "host/dfx_execution_service.h"
 #include "../../../../common/worker/runtime_c_api.h"
 
 namespace {
@@ -131,9 +132,6 @@ int PmuCollector::init(
 
     reset_collector_shards();
     execution_complete_.store(false, std::memory_order_release);
-    if (csv_file_.is_open()) {
-        csv_file_.close();
-    }
     constexpr int kPmuSurplusPerCore = (PLATFORM_PMU_BUFFERS_PER_CORE > PLATFORM_PMU_SLOT_COUNT) ?
                                            (PLATFORM_PMU_BUFFERS_PER_CORE - PLATFORM_PMU_SLOT_COUNT) :
                                            0;
@@ -274,7 +272,7 @@ std::string PmuCollector::build_csv_header(const PmuEventConfig *events) const {
         header += ',';
         header += name;
     }
-    header += ",event_type,run_epoch\n";
+    header += ",event_type,recording_key,execution_sequence\n";
     return header;
 }
 
@@ -296,7 +294,7 @@ void PmuCollector::rebuild_csv_header() {
     csv_header_ = build_csv_header(pmu_resolve_event_config_a2a3(event_type_));
 }
 
-bool PmuCollector::begin_run(const std::string &csv_path, PmuEventType event_type, uint64_t run_epoch) {
+bool PmuCollector::begin_run(const std::string &csv_path, PmuEventType event_type, uint64_t recording_key) {
     const auto destination = retained_runs_.available_destination(csv_path);
     if (!destination) return false;
     if (!simpler::dfx::pmu::invalidate_collection_metadata(*destination)) {
@@ -306,12 +304,13 @@ bool PmuCollector::begin_run(const std::string &csv_path, PmuEventType event_typ
     // Before reset_collector_shards(): it rebuilds the shard paths from csv_path_.
     csv_path_ = *destination;
     event_type_ = event_type;
-    ordinary_run_epoch_ = run_epoch;
+    ordinary_recording_key_ = recording_key;
+    ordinary_execution_sequence_.store(0, std::memory_order_relaxed);
+    ordinary_received_buffers_.store(0, std::memory_order_relaxed);
+    ordinary_execution_mismatch_.store(false, std::memory_order_relaxed);
+    ordinary_execution_end_.reset();
 
     reset_collector_shards();
-    if (csv_file_.is_open()) {
-        csv_file_.close();
-    }
     execution_complete_.store(false, std::memory_order_release);
     rebuild_csv_header();
     set_run_config(event_type);
@@ -370,7 +369,7 @@ bool PmuCollector::open_run_terminal_banks(int expected_producers) {
 }
 
 simpler::dfx::pmu::RecordProofs PmuCollector::snapshot_run_records_from_terminal(
-    bool device_execution_complete, simpler::dfx::credit::Reservation &bank, uint64_t run_epoch
+    bool device_execution_complete, simpler::dfx::credit::Reservation &bank, uint64_t recording_key
 ) {
     simpler::dfx::pmu::RecordProofs proofs;
     proofs.device_execution_complete = device_execution_complete;
@@ -395,10 +394,10 @@ simpler::dfx::pmu::RecordProofs PmuCollector::snapshot_run_records_from_terminal
     simpler::dfx::credit::ProducerNote notes[PLATFORM_MAX_CORES];
     int note_count = 0;
     const simpler::dfx::credit::RunReconciliation settled =
-        terminal_banks_.settle(bank, run_epoch, /*received=*/0, notes, PLATFORM_MAX_CORES, &note_count);
+        terminal_banks_.settle(bank, recording_key, /*received=*/0, notes, PLATFORM_MAX_CORES, &note_count);
     // One line per run, from the host, where CI keeps it: what each of this
     // run's own cores observed of its counting window at its own init, taken
-    // from the entries that carry this run's epoch.
+    // from the entries that carry this recording's key.
     //
     // At LOG_TIMING because that is the default threshold (`InitArgs::log_level`
     // and `simpler::log::kDefaultThreshold` are both 25): an INFO line is below
@@ -424,7 +423,7 @@ simpler::dfx::pmu::RecordProofs PmuCollector::snapshot_run_records_from_terminal
             "PMU_CTRL_0 0x%x at init, 0x%x at close. Every figure is read back from the address this run "
             "programmed, so none distinguishes a wrong-but-writable window, and none observes whether the AICore "
             "opened its own per-task gate; the physical id is what selected that window",
-            static_cast<unsigned long long>(run_epoch), settled.reported_producers,
+            static_cast<unsigned long long>(recording_key), settled.reported_producers,
             settled.notes_by_code[PMU_NOTE_ENABLED], settled.notes_by_code[PMU_NOTE_DISABLED],
             settled.notes_by_code[PMU_NOTE_NO_WINDOW], settled.close_notes_by_code[PMU_NOTE_HELD],
             settled.close_notes_by_code[PMU_NOTE_LOST],
@@ -439,7 +438,7 @@ simpler::dfx::pmu::RecordProofs PmuCollector::snapshot_run_records_from_terminal
         LOG_TIMING(
             "PmuCollector terminal: run %llu core %d recorded %llu task(s); physical core %u, PMU_CTRL_0 0x%x "
             "at init (code %u) and 0x%x at close (code %u)",
-            static_cast<unsigned long long>(run_epoch), notes[i].producer,
+            static_cast<unsigned long long>(recording_key), notes[i].producer,
             static_cast<unsigned long long>(notes[i].records), payload & PMU_NOTE_PHYSICAL_MASK,
             payload >> PMU_NOTE_PHYSICAL_BITS, diagnostic_terminal_note_code(notes[i].note),
             close_payload >> PMU_NOTE_PHYSICAL_BITS, diagnostic_terminal_note_code(notes[i].close_note)
@@ -478,22 +477,6 @@ void PmuCollector::reset_collector_shards() {
     csv_shards_finalized_ = false;
 }
 
-bool PmuCollector::ensure_csv_open() {
-    if (csv_file_.is_open()) return csv_file_.good();
-    csv_file_.clear();
-    csv_file_.open(csv_path_, std::ios::out | std::ios::trunc);
-    if (!csv_file_.is_open()) {
-        LOG_ERROR("PmuCollector: failed to open CSV file: %s", csv_path_.c_str());
-        return false;
-    }
-    csv_file_ << csv_header_;
-    if (!csv_file_.good()) {
-        LOG_ERROR("PmuCollector: failed to write CSV header: %s", csv_path_.c_str());
-        return false;
-    }
-    return true;
-}
-
 bool PmuCollector::ensure_csv_shard_open(size_t shard) {
     if (shard >= csv_shard_files_.size() || shard >= csv_shard_paths_.size()) {
         LOG_ERROR("PmuCollector: invalid CSV shard index %zu", shard);
@@ -529,7 +512,7 @@ void PmuCollector::append_buffer_to_csv_shard(
         evt = &PMU_EVENTS_A2A3_PIPE_UTIL;
     }
 
-    const uint64_t run_epoch = buf->run_epoch;
+    const uint64_t ordinal = simpler::dfx::ExecutionService::recording_ordinal(buf->recording_key);
 
     auto &rows = csv_shard_files_[shard];
     for (uint32_t i = 0; i < n; i++) {
@@ -545,7 +528,7 @@ void PmuCollector::append_buffer_to_csv_shard(
             }
             rows << ',' << r.pmu_counters[k];
         }
-        rows << ',' << static_cast<uint32_t>(event_type_) << ',' << run_epoch << '\n';
+        rows << ',' << static_cast<uint32_t>(event_type_) << ',' << ordinal << ',' << buf->execution_sequence << '\n';
     }
     if (!rows.good()) {
         LOG_ERROR("PmuCollector: failed to write CSV shard file: %s", csv_shard_paths_[shard].c_str());
@@ -567,51 +550,17 @@ bool PmuCollector::flush_collector_shards_to_csv() {
     }
 
     uint64_t collected_candidate = 0;
-    bool has_rows = false;
-    for (size_t shard = 0; shard < collector_counters_.size(); shard++) {
-        collected_candidate += collector_counters_[shard].total_collected;
-        has_rows = has_rows || collector_counters_[shard].total_collected != 0;
-    }
-
-    if (has_rows) {
-        if (csv_file_.is_open()) {
-            csv_file_.close();
-        }
-        if (!ensure_csv_open()) {
-            if (csv_file_.is_open()) {
-                csv_file_.close();
-                std::error_code ec;
-                std::filesystem::remove(csv_path_, ec);
-            }
+    for (const auto &shard : collector_counters_)
+        collected_candidate += shard.total_collected;
+    if (collected_candidate > 0) {
+        const auto key = ordinary_recording_key_.load(std::memory_order_relaxed);
+        const auto csv = simpler::dfx::pmu::program_csv(csv_path_, key, ordinary_execution_end_);
+        std::vector<uint64_t> rows;
+        rows.reserve(collector_counters_.size());
+        for (const auto &shard : collector_counters_)
+            rows.push_back(shard.total_collected);
+        if (csv.empty() || !simpler::dfx::pmu::merge_shards_and_publish(csv, key, csv_header_, csv_shard_paths_, rows))
             return false;
-        }
-        for (size_t shard = 0; shard < csv_shard_paths_.size(); shard++) {
-            if (collector_counters_[shard].total_collected == 0) continue;
-            std::ifstream shard_file(csv_shard_paths_[shard], std::ios::binary);
-            if (!shard_file.is_open()) {
-                LOG_ERROR("PmuCollector: failed to read CSV shard file: %s", csv_shard_paths_[shard].c_str());
-                csv_file_.close();
-                std::error_code ec;
-                std::filesystem::remove(csv_path_, ec);
-                return false;
-            }
-            csv_file_ << shard_file.rdbuf();
-            if (shard_file.bad() || !csv_file_.good()) {
-                LOG_ERROR("PmuCollector: failed to merge CSV shard file: %s", csv_shard_paths_[shard].c_str());
-                csv_file_.close();
-                std::error_code ec;
-                std::filesystem::remove(csv_path_, ec);
-                return false;
-            }
-        }
-        csv_file_.flush();
-        if (!csv_file_.good()) {
-            LOG_ERROR("PmuCollector: failed to flush merged CSV file: %s", csv_path_.c_str());
-            csv_file_.close();
-            std::error_code ec;
-            std::filesystem::remove(csv_path_, ec);
-            return false;
-        }
     }
     total_collected_ = collected_candidate;
     cleanup_csv_shards();
@@ -624,6 +573,15 @@ bool PmuCollector::flush_collector_shards_to_csv() {
 // ---------------------------------------------------------------------------
 
 void PmuCollector::on_buffer_collected(const PmuReadyBufferInfo &info, int collector_shard) {
+    const auto *buffer = static_cast<const PmuBuffer *>(info.host_buffer_ptr);
+    if (buffer == nullptr) return;
+    if ((info.execution_sequence != 0 || buffer->execution_sequence != 0) &&
+        (info.recording_key != buffer->recording_key || info.execution_sequence != buffer->execution_sequence ||
+         info.record_count != buffer->count)) {
+        retained_runs_.note_execution_buffer_loss(info.recording_key, info.execution_sequence, info.record_count);
+        LOG_ERROR("PMU ready descriptor and copied payload disagree");
+        return;
+    }
     // A retaining collector routes by the buffer's own run identity, so a
     // predecessor's late buffer lands in that run's file with that run's
     // columns rather than in whatever run is currently admitting.
@@ -632,13 +590,22 @@ void PmuCollector::on_buffer_collected(const PmuReadyBufferInfo &info, int colle
             collector_shard
         ))
         return;
-    if (retains_runs() || (retained_runs_.ready() && buffer_run_epoch(info.host_buffer_ptr) !=
-                                                         ordinary_run_epoch_.load(std::memory_order_acquire))) {
+    if (retains_runs() || (retained_runs_.ready() && buffer_recording_key(info.host_buffer_ptr) !=
+                                                         ordinary_recording_key_.load(std::memory_order_acquire))) {
         retained_runs_.route_buffer(
             info.host_buffer_ptr, static_cast<int>(info.core_index), static_cast<int>(info.thread_index),
             collector_shard
         );
         return;
+    }
+    if (info.execution_sequence != 0) {
+        uint64_t expected = 0;
+        if ((!ordinary_execution_sequence_.compare_exchange_strong(expected, info.execution_sequence) &&
+             expected != info.execution_sequence) ||
+            info.recording_key != ordinary_recording_key_.load(std::memory_order_relaxed)) {
+            ordinary_execution_mismatch_.store(true, std::memory_order_relaxed);
+        }
+        ordinary_received_buffers_.fetch_add(1, std::memory_order_relaxed);
     }
     append_buffer_to_csv_shard(
         static_cast<int>(info.core_index), static_cast<int>(info.thread_index), info.host_buffer_ptr, collector_shard
@@ -656,6 +623,15 @@ void PmuCollector::on_buffer_collected(const PmuReadyBufferInfo &info, int colle
 // the next run's init is its only return. Host's job here is purely accounting +
 // sanity assertion — recovering would mask AICPU flush bugs.
 
+bool PmuCollector::settle_execution_end(uint64_t key, const DfxExecutionEndRecord &end) {
+    if (retains_runs()) return retained_runs_.settle_execution_end(key, end);
+    if (key != ordinary_recording_key_.load(std::memory_order_relaxed) || key != end.recording_key ||
+        end.execution_sequence == 0 || (end.enabled_features & dfx_feature_bit(DfxExecutionFeature::Pmu)) == 0)
+        return false;
+    ordinary_execution_end_ = end;
+    return true;
+}
+
 void PmuCollector::reconcile_counters() {
     if (shm_host_ == nullptr) return;
     // A retaining collector reconciles per epoch, at its close and in its
@@ -664,10 +640,22 @@ void PmuCollector::reconcile_counters() {
     // teardown rather than per run. Reaching here would read a successor's
     // counters and merge in place under a path an epoch owns.
     if (retains_runs()) return;
+    if (ordinary_execution_end_.has_value()) {
+        const auto &end = *ordinary_execution_end_;
+        const auto &counts = dfx_feature_end(end, DfxExecutionFeature::Pmu);
+        const uint64_t sequence = ordinary_execution_sequence_.load(std::memory_order_relaxed);
+        if (ordinary_execution_mismatch_.load(std::memory_order_relaxed) ||
+            (sequence != 0 && sequence != end.execution_sequence) ||
+            ordinary_received_buffers_.load(std::memory_order_relaxed) != counts.published_buffers || end.status != 0 ||
+            counts.status != 0) {
+            retained_runs_.note_collector_failure("ordinary PMU execution end does not match settled ready buffers");
+        }
+    }
     retained_runs_.reconcile_transport();
 
     rmb();
-    flush_collector_shards_to_csv();
+    if (!flush_collector_shards_to_csv())
+        retained_runs_.note_publication_failure(ordinary_recording_key_.load(std::memory_order_relaxed));
 
     // After stop(), a buffer the core still holds must hold no records. Two
     // outcomes leave the pointer set and both are legitimate: a core with
@@ -774,10 +762,6 @@ void PmuCollector::finalize(PmuUnregisterCallback unregister_cb, const PmuFreeCa
         flush_collector_shards_to_csv();
     }
 
-    if (csv_file_.is_open()) {
-        csv_file_.close();
-    }
-
     // Release per-buffer mappings tracked by the framework. PMU registered
     // each PmuBuffer individually at init time (when register_cb was set), so
     // unregister each one here before freeing.
@@ -882,8 +866,8 @@ simpler::dfx::pmu::RecordProofs PmuCollector::snapshot_run_records(bool device_e
     return proofs;
 }
 
-uint64_t PmuCollector::buffer_run_epoch(const void *buf_host_ptr) const {
-    return reinterpret_cast<const PmuBuffer *>(buf_host_ptr)->run_epoch;
+uint64_t PmuCollector::buffer_recording_key(const void *buf_host_ptr) const {
+    return reinterpret_cast<const PmuBuffer *>(buf_host_ptr)->recording_key;
 }
 
 uint64_t PmuCollector::buffer_record_count(const void *buf_host_ptr) const {
@@ -896,7 +880,7 @@ uint64_t PmuCollector::buffer_record_count(const void *buf_host_ptr) const {
 
 uint64_t PmuCollector::write_buffer_rows(
     std::ofstream &out, const FrozenRunConfig &frozen, int core_id, int thread_idx, const void *buf_host_ptr,
-    uint64_t buffer_epoch, bool *clamped
+    uint64_t buffer_key, bool *clamped
 ) {
     const PmuBuffer *buf = reinterpret_cast<const PmuBuffer *>(buf_host_ptr);
     uint32_t n = buf->count;
@@ -908,6 +892,7 @@ uint64_t PmuCollector::write_buffer_rows(
     // Frozen at admission, so a successor's event type cannot reach these rows.
     const PmuEventConfig *evt = frozen.events;
     const uint32_t event_type = static_cast<uint32_t>(frozen.event_type);
+    const uint64_t ordinal = simpler::dfx::ExecutionService::recording_ordinal(buffer_key);
     for (uint32_t i = 0; i < n; i++) {
         const PmuRecord &r = buf->records[i];
         out << thread_idx << ',' << core_id << ',';
@@ -921,7 +906,7 @@ uint64_t PmuCollector::write_buffer_rows(
             }
             out << ',' << r.pmu_counters[k];
         }
-        out << ',' << event_type << ',' << buffer_epoch << '\n';
+        out << ',' << event_type << ',' << ordinal << ',' << buf->execution_sequence << '\n';
     }
     return n;
 }

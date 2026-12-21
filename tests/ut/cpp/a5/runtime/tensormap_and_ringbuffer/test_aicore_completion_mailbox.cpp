@@ -35,6 +35,13 @@ namespace {
 // factories differ, so the mint comes from whichever one the build resolved.
 TaskId make_token(int32_t local) { return simpler::ut::test_task_id(local); }
 
+CompletionPollResult poll_sdma_record(uint64_t record_addr, uint64_t expected_post_id) {
+    simpler::comm::async::HostAtomicIo io;
+    return simpler::comm::async::sdma::poll(
+        simpler::comm::async::sdma::post_done_token(record_addr, expected_post_id), io
+    );
+}
+
 AICoreCompletionMailbox *fresh_mailbox() {
     void *raw = ::operator new(sizeof(AICoreCompletionMailbox));
     auto *mb = new (raw) AICoreCompletionMailbox{};
@@ -176,8 +183,8 @@ TEST(A5AICoreCompletionMailbox, SdmaPostDoneRecordUsesMonotonicPostId) {
     EXPECT_EQ(cond.test().state, CompletionPollState::READY);
     completed_post_id += 1;
     EXPECT_EQ(cond.test().state, CompletionPollState::READY);
-    EXPECT_EQ(poll_sdma_post_done_record(/*record_addr=*/0, cond.backend_cookie).state, CompletionPollState::FAILED);
-    EXPECT_EQ(poll_sdma_post_done_record(cond.addr, /*expected_post_id=*/0).state, CompletionPollState::FAILED);
+    EXPECT_EQ(poll_sdma_record(/*record_addr=*/0, cond.backend_cookie).state, CompletionPollState::FAILED);
+    EXPECT_EQ(poll_sdma_record(cond.addr, /*expected_post_id=*/0).state, CompletionPollState::FAILED);
 
     cond.retire();
     EXPECT_EQ(completed_post_id, (uint64_t{1} << 40) + 18);

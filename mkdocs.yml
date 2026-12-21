@@ -120,7 +120,7 @@ nav:
       - HBG host data access: hbg-host-data-access.md
       - Orchestrator: orchestrator.md
       - Scheduler: scheduler.md
-      - A5 HBG AICore Walkthrough:
+      - Historical A5 HBG Resident Walkthrough:
           - Execution flow: zh-cn/a5-hbg-aicore-walkthrough/README.md
           - Structure scopes: zh-cn/a5-hbg-aicore-walkthrough/00-data-structure-scopes.md
           - Initialization: zh-cn/a5-hbg-aicore-walkthrough/01-initialization.md
@@ -129,12 +129,14 @@ nav:
           - Native graphs and async completion: zh-cn/a5-hbg-aicore-walkthrough/04-native-async.md
       - TMR A2/A3 vs A5: tensormap-and-ringbuffer-a2a3-vs-a5.md
       - A5 AICPU core selection: design/a5-fg-pg-core-selection.en.md
+      - A5 HBG Calendar 的 Graph heap 复用设计: zh-cn/design/a5-hbg-calendar-graph-heap-reuse.md
+      - A5 HBG Calendar 的 Graph 全展开设计: zh-cn/design/a5-hbg-calendar-graph-expansion.md
       - Local Host DDR access: design/a5-host-ddr.md
       - Run completion fences: design/run-completion-fence.md
       - Native framework submission: design/native-framework-submission.md
       - Native CCU ABI: design/ccu-native-abi.md
       - CCU Window Validation: design/ccu-window-validation.md
-      - A5 HBG Graph task 设计:
+      - 历史 A5 HBG Resident Graph 设计:
           - 设计总览: zh-cn/design/a5-hbg-graph-task.md
           - 数据布局与 Host 绑定: zh-cn/design/a5-hbg-graph-task/data-layout.md
           - 调度与发布协议: zh-cn/design/a5-hbg-graph-task/protocol.md
@@ -152,6 +154,8 @@ nav:
           - HBG L0 kernel 首尾计时: zh-cn/investigations/2026-11-a5-hbg-l0-aicore-wall.md
           - HBG 固定版本 L0 实测: zh-cn/investigations/2026-11-a5-hbg-latest-aicore-wall.md
           - Percounter L0 kernel 首尾实测: zh-cn/investigations/2026-11-a5-percounter-kernel-wall.md
+          - DSV4.1 Percounter 日历优化: zh-cn/investigations/2026-11-dsv41-percounter-calendar-optimization.md
+          - Graph Calendar PGO 分桶缓存: zh-cn/design/a5-graph-calendar-pgo-cache.md
           - 设计复审: zh-cn/design/a5-hbg-graph-task/review.md
           - 已否定的性能尝试: zh-cn/design/a5-hbg-graph-task/rejected-optimizations.md
           - 固定前缀成员历史测量: zh-cn/design/a5-hbg-graph-task/fixed-prefix-members.md
@@ -163,7 +167,7 @@ nav:
           - Execution and API: design/native-capture-common-contract.md
           - Resource lifetime: design/native-hbg-prepared-lifetime.md
           - HBG state restoration: design/native-hbg-resource-reset.md
-      - A5 HBG 异步完成设计:
+      - 历史 A5 HBG Resident 异步完成设计:
           - 设计总览: zh-cn/design/a5-hbg-async-completion.md
           - 接口与数据布局: zh-cn/design/a5-hbg-async-completion/interfaces-and-layout.md
           - 调度与完成协议: zh-cn/design/a5-hbg-async-completion/protocol.md
@@ -195,6 +199,8 @@ nav:
       - Python Callable Serialization: python-callable-serialization.md
   - Multi-chip and comm:
       - Communication Domains: comm-domain.md
+      - A3 IN_DIE RDMA:
+          - 设计与接口: zh-cn/design/rdma-a3-simpler.md
       - A5 Host-source Domains: a5-host-comm-domain.md
       - L3-L2 Orchestrator Comm: l3-l2-orch-comm.md
       - L3-L2 Message Queue: l3-l2-message-queue.md
@@ -234,6 +240,7 @@ nav:
           - Adding a C++ unit test: testing/adding-a-cpp-unit-test.md
           - Scene-test device-memory fixtures: testing/child-memory.md
       - CI Pipeline: ci.md
+      - PR hardware test commands: ci/pr-commands.md
       - Python Packaging: python-packaging.md
       - Sanitizers: sanitizers.md
       - Sim Multi-Device Isolation: sim-multi-device-isolation.md

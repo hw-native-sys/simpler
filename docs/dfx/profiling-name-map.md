@@ -41,6 +41,7 @@ Every level uses the same structure:
 | `level` | Which level this mapping describes |
 | `orchestrator_name` | Display name for the orchestrator at this level (optional, from `"name"` in CALLABLE) |
 | `callable_id_to_name` | Maps next-level-down callable IDs to human-readable names |
+| `task_id_to_name` | Optional WSE task names keyed by task ID within the captured run |
 
 ### L2 (Orchestration + Incores)
 
@@ -72,6 +73,23 @@ ChipCallable entries and SubWorker entries share this index space.
   "callable_id_to_name": {
     "0": "vector_kernel",
     "1": "verify"
+  }
+}
+```
+
+### WSE task names
+
+A WSE application can write `task_id_to_name` to its `name_map_<case>.json`.
+Use each calendar task ID as a decimal string and a non-empty display name as its value.
+The swimlane converter appends the task ID to the display name on each kernel slice.
+Tasks without a name use the standard `SS` or `Group` label.
+
+```json
+{
+  "level": 2,
+  "task_id_to_name": {
+    "0": "Embedding",
+    "9": "Decode"
   }
 }
 ```
@@ -146,27 +164,32 @@ so without `deps.json` tasks cannot be told apart by function — see
 
 The `--func-names` flag is available on both visualization tools. It takes
 precedence over `-k` (kernel_config.py). When neither option is specified,
-`swimlane_converter` automatically loads a unique sibling `name_map*.json`;
-multiple sibling candidates require an explicit `--func-names` selection.
+`swimlane_converter` loads a Program trace's unique `name_map*.json` at an
+L2 prefix with one recording or a verified L3 dispatch. Multiple name maps
+or multiple recordings at one L2 prefix require an explicit `--func-names`
+selection in single-file mode.
 
 ```bash
 # Automatic (via SceneTest profiling)
 pytest tests/st/... --platform a5onboard --enable-chip-swimlane
 
-# Manual (paths land alongside chip_swimlane_records.json inside the same
-# <output_prefix> directory)
+# The Host writes the name map at the call prefix.
+PREFIX=outputs/TestPA_basic_20260416_151301
+EXECUTION="$PREFIX/recording_0/execution_1"
 python -m simpler_setup.tools.swimlane_converter \
-    outputs/<case>_<ts>/chip_swimlane_records.json \
-    --func-names outputs/<case>_<ts>/name_map_TestPA_basic.json
+    "$EXECUTION/chip_swimlane_records.json" \
+    --func-names "$PREFIX/name_map_TestPA_basic.json"
+
+# For HBG use "$PREFIX/deps.json". This example uses TMR.
+DEPS="$EXECUTION/deps.json"
+python -m simpler_setup.tools.deps_viewer \
+    "$DEPS" \
+    --func-names "$PREFIX/name_map_TestPA_basic.json"
 
 python -m simpler_setup.tools.deps_viewer \
-    outputs/<case>_<ts>/deps.json \
-    --func-names outputs/<case>_<ts>/name_map_TestPA_basic.json
-
-python -m simpler_setup.tools.deps_viewer \
-    outputs/<case>_<ts>/deps.json \
+    "$DEPS" \
     --format html \
-    --func-names outputs/<case>_<ts>/name_map_TestPA_basic.json
+    --func-names "$PREFIX/name_map_TestPA_basic.json"
 ```
 
 ## File Layout
@@ -174,13 +197,13 @@ python -m simpler_setup.tools.deps_viewer \
 Each test case writes its diagnostic artifacts under
 `CallConfig::output_prefix` (chosen by
 `scene_test.py::_build_output_prefix` as
-`outputs/<ClassName>_<case>_<YYYYMMDD_HHMMSS>/`). Filenames are fixed —
-the per-case directory is the uniqueness boundary, so parallel runs
-cannot collide.
+`outputs/<ClassName>_<case>_<YYYYMMDD_HHMMSS>/`). The Host map is shared by the
+[execution directories](README.md#ascend-output-layout) below that prefix.
 
 ```text
 outputs/TestPA_basic_20260416_151301/
-  chip_swimlane_records.json         # perf data (runtime)
-  name_map_TestPA_basic.json   # name mapping (SceneTest)
-  merged_swimlane.json         # Perfetto trace (converter)
+  name_map_TestPA_basic.json         # name mapping (SceneTest)
+  recording_0/execution_1/
+    chip_swimlane_records.json       # perf data (runtime)
+    merged_swimlane.json             # Perfetto trace (converter)
 ```

@@ -18,9 +18,10 @@ versioned frame header:
 ```text
 FrameHeader:
   magic = "SLR3"
-  version = 1
+  version
   frame_type =
-    HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN
+    HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | PEER_CANCEL
+    TASK_STAGE | TASK_STAGE_ACK | TASK_PROGRESS | TASK_PREPARE | TASK_LAUNCH | TASK_ACTIVATE | TASK_CANCEL
   session_id
   worker_id
   sequence
@@ -32,8 +33,11 @@ Rules:
 
 - `magic` and `version` are validated before reading payload fields.
 - `session_id` protects against stale frames from prior sessions.
-- `worker_id` must match the logical NEXT_LEVEL worker selected by the
-  parent scheduler.
+- `worker_id` must match the logical endpoint selected by the parent scheduler.
+  In Direct MPI, each CPU SubWorker of an L3 or L4 has a level-0 rank and
+  its own command lane. Python maps a declared `subworker_id` to a dense
+  `worker_id` slot for registration and submission. Control errors and
+  cleanup reports identify the SubWorker by its declared ID.
 - For parent-to-runner command requests, `sequence` is monotonic per endpoint
   on the ordered command lane. This includes `TASK`, state-changing `CONTROL`,
   and `SHUTDOWN`.
@@ -69,24 +73,33 @@ Encoding rules:
 - Reserved fields must be written as zero and rejected when non-zero unless a
   later protocol version assigns them.
 
-`CallConfigWire v2` encodes the current `CallConfig` fields explicitly (v1
-carried a leading `block_dim: int32`, dropped when a run became
-whole-device):
+The remote encoder writes `CallConfigWire` fields in the order shown below.
+Every TASK carries the L0 switch, the per-physical-subcore ring size, and the
+per-dispatch A5 HBG Calendar PGO mode (`0 = default`, `1 = graph_only`,
+`2 = disabled`). A ring size of zero leaves the size unspecified; positive
+sizes are expressed in MiB.
 
 ```text
-aicpu_thread_num: int32
 enable_chip_swimlane: int32
+enable_core_swimlane: int32
 enable_dump_args: int32
 enable_pmu: int32
 enable_dep_gen: int32
 enable_scope_stats: int32
+core_swimlane_ring_size_mib: int32
+calendar_pgo_mode: int32
 output_prefix: string(max=1024)
 ```
 
-The local codec implementation in `src/common/hierarchical/remote_wire.*`
-encodes these fields explicitly and rejects drift through decode-time bounds
-checks. The local fork/shm mailbox continues to memcpy the packed `CallConfig`
-POD because it is same-binary IPC, not the cross-host protocol.
+The remote codec in `src/common/hierarchical/remote_wire.*` writes the eight
+integers followed by a length-prefixed `output_prefix`. It omits `runtime_env`.
+
+The local fork/shm mailbox copies all 1,152 bytes of `CallConfig` directly.
+The same eight integers occupy bytes 0–31. `enable_core_swimlane` starts at
+offset 4, `core_swimlane_ring_size_mib` at 24 and `calendar_pgo_mode` at 28.
+The 8-byte-aligned `runtime_env` starts at offset 32 and the 1,024-byte
+`output_prefix` at offset 128. The [local run-state entry](../worker-manager.md#34-frame-layout)
+holds dispatch identity separately from the request frame.
 
 A remote TASK argument is a `TensorWire`, defined with the rest of the TASK
 payload below.
@@ -126,23 +139,46 @@ and compatible protocol and feature sets.
 has not completed prestart reports a non-ready state and must not receive TASK
 frames.
 
+For standalone A3 Direct MPI L2 routes, bit 3 of the HELLO feature flags
+advertises task staging. Bits 32–63 carry the unsigned resource grant,
+including the running task. The controller caps it by its own per-route
+budget. A grant of one permits serial execution. A negotiated positive
+grant enables capacity reporting on successful completions. A staging route
+requires both the capability bit and a positive grant. Both fields must be
+zero on routes that did not request staging.
+
 ## TASK Payload
 
 ```text
 callable_hash_digest: uint8[32]
-config: CallConfigWire v1
-args: RemoteTaskArgsWire v1
+config: CallConfigWire
+args: RemoteTaskArgsWire
 ```
 
 The TASK payload has exactly these top-level fields: callable digest,
 `CallConfigWire`, and `RemoteTaskArgsWire`. `RemoteTaskArgsWire` then carries
-the argument tensors, remote tensor descriptors, scalars, and optional inline
-bytes.
+the argument tensors, remote tensor descriptors, scalars, domain context
+bindings, and optional inline bytes.
 
 TASK frames carry the raw digest from the submitted parent-facing
 `CallableHandle.hashid`. Parent-side dependency inference has already consumed
-`TaskArgs` tags; tags are Orchestrator input, not the remote L3 wire contract.
-A TASK frame always resolves `callable_hash_digest` in the remote TASK
+`TaskArgs` tags. For a staged Host argument sent to a nested Direct MPI L3,
+`HOST_INLINE_L3_ARGS` also carries the tag so the receiver can restore it for
+inner orchestration.
+
+Local and remote Direct MPI CPU SubWorkers use the standard TASK payload with
+inline Host staging. The parent Scheduler copies readable views at dispatch, once
+their dependencies are ready. Views of the same backing share one staged byte
+range and keep their byte offsets. On success, the completion carries writable
+views back to the parent, which applies them before releasing dependent tasks.
+A failed task returns an error without Host writes. The staged arena and the
+writeback payload each have a 1 MiB per-task limit. The arena counts each
+backing through its highest referenced byte.
+The ordered `MPI_SUB_CONTROL` command carries the Python callable registration or
+unregistration before dispatch. CPU ranks may run on a different host from
+their direct parent. They own no devices and do not participate in Fabric domains.
+
+A remote L3 TASK frame resolves `callable_hash_digest` in the remote TASK
 dispatcher registry. The dispatcher is not a Worker: it resolves the digest to
 its private orchestration callable slot, materializes the remote arguments, and
 then invokes the embedded `inner_worker = Worker(level=3)`. The endpoint uses
@@ -155,7 +191,7 @@ encoded frame through `RemoteL3Transport`. The simulation session runner
 resolves the digest in its dispatcher registry, materializes the sidecar
 descriptors, and calls `inner_worker.run()`.
 
-`RemoteTaskArgsWire v1` contains:
+`RemoteTaskArgsWire` contains the following fields.
 
 ```text
 tensor_count: uint32
@@ -163,8 +199,41 @@ scalar_count: uint32
 tensors: TensorWire[tensor_count]
 remote_desc: OptionalRemoteTensorDescWire[tensor_count]
 scalars: uint64[scalar_count]
+domain_count: uint32
+domain_contexts: DomainContextBindingWire[domain_count]
 inline_payload_bytes_len: uint32
 inline_payload_bytes: uint8[inline_payload_bytes_len]
+```
+
+Each domain context binding occupies 32 bytes. Integer fields use little-endian
+encoding.
+
+```text
+owner_instance_id: uint8[8]
+domain_id: uint64
+generation: uint64
+domain_rank: uint32
+scalar_index: uint32
+```
+
+`domain_count` is present even when there are zero bindings and cannot exceed
+`scalar_count`. Each binding requires a non-zero owner identity, domain ID, and
+generation. `domain_rank` is in `[0, 64)`. Every `scalar_index` must fall within
+the scalar array, must occur once at most, and must reference a zero scalar. The
+target L2 resolves that placeholder to its device-local communication context.
+
+For an unbound scalar `7` with no inline bytes, the bytes following the scalar
+array are `00 00 00 00` for `domain_count` and `00 00 00 00` for the inline
+length. To bind a single zero scalar, the same tail decodes as follows.
+
+```text
+01 00 00 00              domain_count = 1
+01 02 03 04 05 06 07 08  owner_instance_id
+09 00 00 00 00 00 00 00  domain_id = 9
+02 00 00 00 00 00 00 00  generation = 2
+01 00 00 00              domain_rank = 1
+00 00 00 00              scalar_index = 0
+00 00 00 00              inline_payload_bytes_len = 0
 ```
 
 `TensorWire` is the wire `Tensor` of `src/common/task_interface/buffer.h`: the
@@ -234,6 +303,15 @@ Rules:
   inside `inline_payload_bytes_len`, and `inline_payload_len` must equal
   `nbytes`. Remote handle fields (`owner_worker_id`, `buffer_id`,
   `remote_addr`, `rkey_or_token`, `generation`) are reserved and must be zero.
+  Bit 0 (`HOST_INLINE_WRITEBACK`) requests a Host writeback on successful
+  completion. Direct MPI sets this bit for writable staged arguments.
+  For staged Host arguments on a nested Direct MPI L3 route, bit 1 indicates
+  that bits 2–3 carry `TensorTransfer` (`NONE` or `H2D`) and bits 4–6 carry
+  `TensorArgType`. The receiving L3 advertises this support in HELLO and
+  restores both values before invoking its orchestration.
+  A Direct MPI A2/A3 `host_build_graph` L2 also accepts this metadata with
+  `NONE` so its Host graph can read a staged control tensor. The CHIP
+  signature supplies the copy direction and the corresponding wire tag.
 - For non-`HOST_INLINE` descriptors, `inline_payload_len` must be zero.
 - A tensor owned by endpoint 3 cannot be submitted to endpoint 5 unless the
   parent has first created an imported peer handle through `IMPORT_BUFFER`.
@@ -244,6 +322,35 @@ Rules:
   next-level worker. For remote workers, ownership is resolved through the
   remote sidecar, not through a local pointer alone.
 
+## Direct MPI L2 staging
+
+The controller sends staging frames on the command request tag. Their
+header sequence is the dispatch token, except for `TASK_ACTIVATE`, which
+uses the next ordered command sequence. Tokens belong to a single route.
+Progress reports use the active command sequence on the reply tag.
+
+| Frame | Value | Payload and ordering |
+| ----- | ----- | -------------------- |
+| `TASK_STAGE` | 12 | TASK payload for a ready successor. The executor returns a staging receipt. |
+| `TASK_STAGE_ACK` | 13 | One byte on the reply tag. 1 means no native preparation, 2 means natively prepared, 3 confirms cancellation, and 4 means queued for promotion. |
+| `TASK_PROGRESS` | 16 | Empty for actual native launch of the active task. A little-endian `uint64` token reports a validated successor promoted to native preparation. |
+| `TASK_PREPARE` | 15 | Empty. Promote the queued head after its predecessor's activation and return another receipt. |
+| `TASK_LAUNCH` | 14 | Empty. Authorize early submission of the natively prepared head in device order. No separate reply. |
+| `TASK_ACTIVATE` | 9 | Little-endian `uint64` dispatch token. The head returns its result and writeback via the ordered COMPLETION. |
+| `TASK_CANCEL` | 10 | Empty. Retire the token without writeback and acknowledge only after safe retirement. |
+
+Each device reports launch independently, including devices without a
+successor. Completion also confirms acceptance for a fast task. Progress
+and staging receipts leave the ordered completion deadline unchanged.
+Before early launch the executor checks for an already queued cancellation
+of the same token. It consumes commands and acknowledges retirement in order.
+
+Staging requires a negotiated grant above one. Invalid command phases,
+tokens and payload lengths fail the endpoint. If successor processing
+fails during execution, the executor requests cancellation and waits for
+the active run to drain. The controller retains unconfirmed run resources
+until teardown.
+
 ## COMPLETION Payload
 
 ```text
@@ -251,14 +358,28 @@ sequence
 error_code
 error_message_len
 error_message bytes
+admissible_sets (uint32, negotiated success only)
+host_writeback bytes (success only)
 ```
 
 Rules:
 
 - `sequence` must match the request being waited on.
 - `error_code=0` means task success.
+- The fixed header is 16 bytes: little-endian `uint64` sequence, `int32` error
+  code, and `uint32` error-message length. When capacity reporting is
+  negotiated, success carries a positive little-endian `uint32` count of
+  admissible run resource sets immediately after the message. Optional
+  Host writeback follows this field or, on other routes, the message.
+  The tail concatenates the views marked
+  `HOST_INLINE_WRITEBACK` in the original TASK tensor order. There is no
+  separate tail length field. The receiver requires exactly the sum of those
+  views' `nbytes`, bounded by the 1 MiB inline limit, before copying any output.
+  With an empty message and no writeback, success is 20 bytes with
+  capacity reporting and 16 bytes otherwise. A four-byte writeback
+  increases those sizes to 24 and 20 bytes respectively.
 - Non-zero error means task failure. The parent marks the slot failed/poisoned
-  and does not dispatch downstream consumers.
+  and does not dispatch downstream consumers. Error replies carry no writeback.
 - `error_message` is bounded UTF-8. It should include remote host,
   `worker_id`, callable hashid, and `sequence`.
 - If health expires or the process exits, the parent fabricates an endpoint
@@ -508,6 +629,30 @@ and is unusable for the current session.
 
 ### Remote Buffer Export and Import Controls
 
+Direct MPI shares an L2 device allocation with another process on its host:
+
+- `ALLOC_SHARED_L2_DEVICE_BUFFER` takes a `uint64` size and returns four `uint64`
+  fields (buffer id, generation, VMM shareable handle, extent) plus a `uint32` device id.
+- `LEASE_L2_DEVICE_BUFFER` takes `uint64` buffer id, generation and token, then a
+  byte (1 for retain, 0 for release). L2 validates the allocation and token.
+  On timeout the transport discards the late L2 reply. Release the exact token
+  after consumer access and unmapping finish, even when retain was unconfirmed.
+  An unconfirmed release keeps the allocation pinned until the release succeeds.
+
+`RETIRE_L3_DEVICE_EXPORT` carries a `uint64` token, `uint8` operation (RETIRE=0,
+ACK=1), then the exact buffer descriptor. L3 relays retirement to L2 without a run;
+allocation teardown stays with L3. Unlike L2 release, a timed-out forwarded
+command keeps its original sequence and reply until an identical retry drains it.
+A terminal MPI session cannot supply missing proof. L4 retains worker/token/descriptor and phase
+through pending replies; `close()` keeps the route available for matching retry.
+A confirmed rejection consumes the command. Only one call per identity is in flight;
+matched cleanup needing bookkeeping returns retry, and job failure reports unknown.
+Successful RETIRE persists ACK with that identity before sending it. Normal L3 releases
+must complete this handshake too. ACK discards only matching history with no active
+lease. Lost ACK replies retry ACK alone. Repeated ACK can confirm history is absent,
+not that a stranger token was retired. API return ends replay eligibility and keeps
+acknowledged history bounded; unknown results retain their records.
+
 Remote buffer export/import uses owner-stable identity plus importer-local
 mapping ids. Public Python handles remain opaque; raw transport keys, HCOMM
 descriptors, and UB addresses are protocol/session data, not user-visible
@@ -713,6 +858,15 @@ frames serialize with that TASK and are not applied concurrently with
 `inner_worker.run()`. This keeps callable registry visibility, buffer release,
 import release, and domain lifetime consistent with the local one-mailbox
 model.
+
+A Direct MPI controller can send a header-only `PEER_CANCEL` with the in-flight
+L2 task's sequence on the command request tag. Before submission or ordered
+activation, the executor checks queued cancellations and buffers successor
+frames in FIFO order. It forwards cancellation to its native run and replies
+through the task's ordinary
+`COMPLETION`. Completion or a cancellation request alone carries no Fabric
+reclamation proof. A global domain owner releases its window only after
+every participant confirms unmap.
 
 `HEALTH` frames are not state-changing command-lane requests. The parent uses a
 separate health lane, RDMA completion health signal, or transport-native

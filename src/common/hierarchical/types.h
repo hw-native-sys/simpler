@@ -35,6 +35,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -156,12 +157,16 @@ struct RunState {
     // Explicit observation is a run-lifetime demand, including tasks not yet
     // dispatched when the waiter arrives. Publication reads it once per entry.
     std::atomic<bool> observation_requested{false};
+    std::atomic<bool> parent_cancel_requested{false};
+    std::mutex cancel_sweep_mu;
     mutable std::mutex completion_mu;
     std::condition_variable completion_cv;
     std::exception_ptr first_error;
+    std::exception_ptr submit_build_error;
     std::vector<TaskSlot> task_slots;
     bool submission_closed{false};
     bool submission_failed{false};
+    bool cancel_cleanup_failed{false};  // Protected by completion_mu. Resources remain owned until teardown.
     bool lease_released{false};
     // Protected by completion_mu. Physical ends release execution admission;
     // semantic active_tasks and IO references remain until normal delivery.
@@ -310,12 +315,23 @@ struct RemoteTensorSidecar {
     RemoteTensorDesc desc{};
 };
 
+struct DomainContextBinding {
+    std::array<uint8_t, 8> owner_instance_id{};
+    uint64_t domain_id{0};
+    uint64_t generation{0};
+    uint32_t domain_rank{0};
+    uint32_t scalar_index{0};
+};
+
 struct RemoteTaskArgsSidecar {
     std::vector<RemoteTensorSidecar> tensors;
     std::vector<uint8_t> inline_payload;
+    std::vector<DomainContextBinding> domain_contexts;
+    // Local CHIP signature for Direct MPI staging. Dependency tags stay on TaskArgs.
+    std::vector<ArgDirection> host_directions;
 
     bool empty() const {
-        if (!inline_payload.empty()) return false;
+        if (!inline_payload.empty() || !domain_contexts.empty()) return false;
         for (const auto &tensor : tensors) {
             if (tensor.present) return false;
         }
@@ -325,6 +341,8 @@ struct RemoteTaskArgsSidecar {
     void clear() {
         tensors.clear();
         inline_payload.clear();
+        domain_contexts.clear();
+        host_directions.clear();
     }
 };
 
@@ -351,6 +369,28 @@ struct WorkerCompletion {
      * transfers ownership of the entry and its final capacity report.
      */
     uint32_t admissible_run_resource_sets{0};
+    // Route loss wakes waiters but cannot return the run's physical lease.
+    bool execution_unconfirmed{false};
+};
+
+// One task's terminal result, independent of its ring slot's lifetime.
+class TaskCompletion {
+public:
+    void attach();
+    bool done() const;
+    bool wait(std::optional<double> timeout) const;
+    void succeed();
+    void fail(const std::string &message);
+    void fail(std::exception_ptr error);
+
+private:
+    void publish(std::exception_ptr error);
+
+    mutable std::mutex mutex_;
+    mutable std::condition_variable ready_;
+    bool attached_{false};
+    bool done_{false};
+    std::exception_ptr error_;
 };
 
 // =============================================================================
@@ -394,8 +434,7 @@ struct TaskSlotState {
     // --- TensorMap keys registered by this task (for cleanup on CONSUMED) ---
     std::vector<TensorKey> output_keys;
 
-    // Exact stable NEXT_LEVEL worker id for each task/group member. SUB slots
-    // leave this empty because SUB has no worker-selection API.
+    // Exact worker id for each member, or empty for an untargeted SUB task.
     std::vector<int32_t> target_worker_ids;
 
     int32_t target_worker_id(int32_t i) const { return target_worker_ids.at(static_cast<size_t>(i)); }
@@ -414,13 +453,14 @@ struct TaskSlotState {
     // and reads the consumer list under one acquisition, so a consumer that
     // sees FAILED while wiring itself in also sees the reason.
     std::string failure_message;
+    std::shared_ptr<TaskCompletion> completion;
 
     // --- Task data (stored on parent heap, lives until slot CONSUMED) ---
     WorkerType worker_type{WorkerType::NEXT_LEVEL};
     // Stable callable identity submitted by the parent. Child-local integer
     // execution slots stay private to the target process.
     CallableIdentity callable{};
-    CallConfig config{};  // NEXT_LEVEL config (block_dim, aicpu_thread_num, diagnostics sub-features)
+    CallConfig config{};  // NEXT_LEVEL diagnostics, calendar PGO mode and ring sizing
 
     // Unified task-args storage: `task_args` is the single-task builder;
     // when `is_group_` is true, `task_args_list` carries one TaskArgs per
@@ -583,4 +623,16 @@ private:
     std::vector<int32_t> worker_ids_;
     std::vector<std::unique_ptr<ReadyQueue>> queues_;
     ReadyQueue group_queue_;
+};
+
+class DirectedSubReadyQueues {
+public:
+    void push_single(int32_t worker_id, RunId run_id, TaskSlot slot);
+    bool try_pop_single(int32_t worker_id, std::optional<RunId> run_id, TaskSlot &out);
+    std::vector<int32_t> pending_worker_ids() const;
+    void erase_run(RunId run_id);
+
+private:
+    mutable std::mutex mutex_;
+    std::map<int32_t, ReadyQueue> pending_;
 };

@@ -61,25 +61,21 @@ class TestScalarAccessDeps(SceneTestCase):
         {
             "name": "read_manual_scope_producer",
             "platforms": ["a5sim", "a5"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 1},
         },
         {
             "name": "write_after_manual_scope_readers",
             "platforms": ["a5sim", "a5"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 2},
         },
         {
             "name": "read_automatic_scope_manual_dep",
             "platforms": ["a5sim", "a5"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 5},
         },
         {
             "name": "write_after_automatic_scope_manual_dep_readers",
             "platforms": ["a5sim", "a5"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 6},
         },
     ]
@@ -141,7 +137,6 @@ class TestScalarAccessDepsUnsubmitted(_InvalidDepMixin, SceneTestCase):
         {
             "name": "unsubmitted_task_id",
             "platforms": ["a5sim"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 3},
         },
     ]
@@ -155,7 +150,6 @@ class TestScalarAccessDepsNull(_InvalidDepMixin, SceneTestCase):
         {
             "name": "null_deps_with_count",
             "platforms": ["a5sim"],
-            "config": {"aicpu_thread_num": 2},
             "params": {"case": 4},
         },
     ]

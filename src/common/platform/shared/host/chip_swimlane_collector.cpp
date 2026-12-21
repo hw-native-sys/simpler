@@ -38,9 +38,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "common/memory_barrier.h"
@@ -107,17 +109,18 @@ void ChipSwimlaneCollector::stop_for_device_failure() {
     stop_run_writer();
     profiling_common::ProfilerBase<ChipSwimlaneCollector, ChipSwimlaneModule>::stop(false);
     size_t held = 0;
-    uint64_t first_epoch = 0;
+    uint64_t first_key = 0;
     for (const auto &bucket : retained_runs_) {
         const int state = bucket.state.load(std::memory_order_acquire);
-        if (state == static_cast<int>(EpochState::Free) || state == static_cast<int>(EpochState::Quarantined)) continue;
-        if (held++ == 0) first_epoch = bucket.epoch.load(std::memory_order_acquire);
+        if (state == static_cast<int>(RecordingState::Free) || state == static_cast<int>(RecordingState::Quarantined))
+            continue;
+        if (held++ == 0) first_key = bucket.recording_key.load(std::memory_order_acquire);
     }
     if (held != 0) {
         char detail[192];
         std::snprintf(
             detail, sizeof(detail), "fatal stop left %zu unpublished run(s), first run %llu", held,
-            static_cast<unsigned long long>(first_epoch)
+            static_cast<unsigned long long>(first_key)
         );
         publish_fatal(detail);
     }
@@ -136,7 +139,7 @@ ChipSwimlaneCollector::~ChipSwimlaneCollector() {
 }
 
 bool ChipSwimlaneCollector::set_json_extension(
-    uint64_t run_epoch, ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
+    uint64_t recording_key, ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
 ) {
     if (json_value == nullptr) return false;
     const std::string_view payload_view(json_value, json_size);
@@ -156,21 +159,21 @@ bool ChipSwimlaneCollector::set_json_extension(
     // predecessor publishes after the successor was admitted, and the next
     // `begin_run` that would have cleared the slot has already happened. The
     // publication therefore names its run and lands in that run's own bucket.
-    std::lock_guard<std::mutex> lk(retained_mu_);
+    std::scoped_lock lk(retained_mu_);
     for (size_t slot_index = 0; slot_index < retained_runs_.size(); slot_index++) {
-        EpochBucket &bucket = retained_runs_[slot_index];
+        RecordingBucket &bucket = retained_runs_[slot_index];
         // `Admitting` only, which is this bucket's documented readable window:
         // `run_close` hands `pending` to the writer, so a `Sealed` bucket's
         // storage is the writer's and may be released at any moment after that.
         // A publication that arrived then would be a second writer on it.
-        if (bucket.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Admitting)) continue;
-        if (bucket.epoch.load(std::memory_order_acquire) != run_epoch) continue;
-        if (bucket.recorded_window) return false;
+        if (bucket.state.load(std::memory_order_acquire) != static_cast<int>(RecordingState::Admitting)) continue;
+        if (bucket.recording_key.load(std::memory_order_acquire) != recording_key) continue;
+        if (bucket.recorded_window || bucket.host_inputs_closed) return false;
         std::string &slot = bucket.pending.json_extensions[index];
         if (!slot.empty()) {
             LOG_ERROR(
                 "ChipSwimlane: run %lu publishes its %s extension twice; the first is kept",
-                static_cast<unsigned long>(run_epoch), chip_swimlane_extension_section_name(section)
+                static_cast<unsigned long>(recording_key), chip_swimlane_extension_section_name(section)
             );
             return false;
         }
@@ -182,7 +185,7 @@ bool ChipSwimlaneCollector::set_json_extension(
         //
         // The budget is taken directly rather than through `charge_run_bytes`,
         // whose refusal also withdraws record retention for the rest of the
-        // epoch. That is the right answer for a drain shard, which must not
+        // recording. That is the right answer for a drain shard, which must not
         // park; a section this run cannot pay for is a metadata loss and must
         // not take that run's records with it. The charge is credited back with
         // every other byte this bucket holds when its slot is released.
@@ -194,7 +197,7 @@ bool ChipSwimlaneCollector::set_json_extension(
             bucket.admission_metadata_complete = false;
             LOG_ERROR(
                 "ChipSwimlane: run %lu cannot publish its %s extension — %zu B would exceed the %zu B budget",
-                static_cast<unsigned long>(run_epoch), chip_swimlane_extension_section_name(section), charge,
+                static_cast<unsigned long>(recording_key), chip_swimlane_extension_section_name(section), charge,
                 host_budget_.limit()
             );
             return false;
@@ -208,7 +211,7 @@ bool ChipSwimlaneCollector::set_json_extension(
     // landing there is the defect this addressing exists to remove.
     LOG_ERROR(
         "ChipSwimlane: a %s extension names run %lu, which no open bucket holds",
-        chip_swimlane_extension_section_name(section), static_cast<unsigned long>(run_epoch)
+        chip_swimlane_extension_section_name(section), static_cast<unsigned long>(recording_key)
     );
     return false;
 }
@@ -257,6 +260,7 @@ int ChipSwimlaneCollector::initialize(
 
     num_aicore_ = num_aicore;
     aicpu_thread_num_ = aicpu_thread_num;
+    execution_end_windows_.store(0, std::memory_order_relaxed);
     total_perf_collected_ = 0;
     total_sched_phase_collected_ = 0;
     total_orch_phase_collected_ = 0;
@@ -615,7 +619,7 @@ int ChipSwimlaneCollector::initialize(
 // ---------------------------------------------------------------------------
 
 size_t ChipSwimlaneCollector::normalize_collector_shard(int collector_shard) const {
-    const size_t shard_count = epoch_stores_[0].counters.size();
+    const size_t shard_count = recording_stores_[0].counters.size();
     const bool valid_shard = collector_shard >= 0 && static_cast<size_t>(collector_shard) < shard_count;
     if (!valid_shard) {
         assert(false && "collector_shard out of range");
@@ -696,9 +700,9 @@ int ChipSwimlaneCollector::ensure_device_orch_pool(ChipSwimlaneLevel chip_swimla
     return 0;
 }
 
-void ChipSwimlaneCollector::reset_collector_shards() { reset_epoch_store(0, /*reset_merged_view=*/true); }
+void ChipSwimlaneCollector::reset_collector_shards() { reset_recording_store(0, /*reset_merged_view=*/true); }
 
-void ChipSwimlaneCollector::reset_epoch_store(size_t slot, bool reset_merged_view) {
+void ChipSwimlaneCollector::reset_recording_store(size_t slot, bool reset_merged_view) {
     const size_t shard_count = static_cast<size_t>(manager_.shard_count());
 
     if (reset_merged_view) {
@@ -757,9 +761,9 @@ static void merge_record_shards(
     }
 }
 
-void ChipSwimlaneCollector::merge_collector_shards() { merge_epoch_store(0); }
+void ChipSwimlaneCollector::merge_collector_shards() { merge_recording_store(0); }
 
-void ChipSwimlaneCollector::merge_epoch_store(size_t slot) {
+void ChipSwimlaneCollector::merge_recording_store(size_t slot) {
     if (merged_slot_ == static_cast<int>(slot)) {
         return;
     }
@@ -803,7 +807,7 @@ void ChipSwimlaneCollector::merge_epoch_store(size_t slot) {
             const HandoffReceipt &src = counter.receipt[k];
             dst.observed_buffers += src.observed_buffers;
             dst.invalid_index_buffers += src.invalid_index_buffers;
-            dst.foreign_epoch_buffers += src.foreign_epoch_buffers;
+            dst.foreign_recording_buffers += src.foreign_recording_buffers;
             dst.malformed_count_buffers += src.malformed_count_buffers;
             dst.received_buffers += src.received_buffers;
             dst.received_records += src.received_records;
@@ -824,9 +828,7 @@ void ChipSwimlaneCollector::copy_perf_buffer(const ReadyBufferInfo &info, int co
     if (core_index < static_cast<uint32_t>(num_aicore_) && shard < store(slot).perf.size()) {
         auto &dst = store(slot).perf[shard][core_index];
         if (!reserve_run_records(dst, count, slot)) return;
-        for (uint32_t i = 0; i < count; i++) {
-            dst.push_back({buf->records[i], buf->run_epoch, buf->local_seq, 0});
-        }
+        dst.insert(dst.end(), buf->records, buf->records + count);
         if (!simpler::dfx::runs::checked_increment(store(slot).counters[shard].total_perf_collected, count)) {
             set_fatal("aicpu-task record counter is out of headroom");
         }
@@ -845,9 +847,7 @@ void ChipSwimlaneCollector::copy_sched_phase_buffer(const ReadyBufferInfo &info,
     if (shard < store(slot).sched_phase.size() && tidx < store(slot).sched_phase[shard].size()) {
         auto &dst = store(slot).sched_phase[shard][tidx];
         if (!reserve_run_records(dst, count, slot)) return;
-        for (uint32_t i = 0; i < count; i++) {
-            dst.push_back({buf->records[i], buf->run_epoch, buf->local_seq, 0});
-        }
+        dst.insert(dst.end(), buf->records, buf->records + count);
         if (!simpler::dfx::runs::checked_increment(store(slot).counters[shard].total_sched_phase_collected, count)) {
             set_fatal("sched-phase record counter is out of headroom");
         }
@@ -869,9 +869,7 @@ void ChipSwimlaneCollector::copy_orch_phase_buffer(const ReadyBufferInfo &info, 
     if (shard < store(slot).orch_phase.size() && tidx < store(slot).orch_phase[shard].size()) {
         auto &dst = store(slot).orch_phase[shard][tidx];
         if (!reserve_run_records(dst, count, slot)) return;
-        for (uint32_t i = 0; i < count; i++) {
-            dst.push_back({buf->records[i], buf->run_epoch, buf->local_seq, 0});
-        }
+        dst.insert(dst.end(), buf->records, buf->records + count);
         if (!simpler::dfx::runs::checked_increment(store(slot).counters[shard].total_orch_phase_collected, count)) {
             set_fatal("orch-phase record counter is out of headroom");
         }
@@ -901,28 +899,12 @@ void ChipSwimlaneCollector::copy_orch_phase_buffer(const ReadyBufferInfo &info, 
 //     allocate_single_buffer memsets at allocation.
 //   - Flush-path partial buffer whose tail wasn't reached.
 void ChipSwimlaneCollector::copy_aicore_buffer(
-    const ReadyBufferInfo &info, int collector_shard, size_t slot, uint64_t expected_epoch
+    const ReadyBufferInfo &info, int collector_shard, size_t slot, bool attributed
 ) {
-    ChipSwimlaneAicoreTaskBuffer *buf = reinterpret_cast<ChipSwimlaneAicoreTaskBuffer *>(info.host_buffer_ptr);
+    const auto *buf = reinterpret_cast<const ChipSwimlaneAicoreTaskBuffer *>(info.host_buffer_ptr);
     rmb();
-    uint32_t core_index = info.index;
-    // A shard index outside `store(slot).counters` is a contract violation, not
-    // an accountable loss class: the counters are per-shard and non-atomic, so
-    // charging the reduction to any other shard would race that shard's own
-    // live collector thread. Report and return without touching one.
-    size_t shard = normalize_collector_shard(collector_shard);
-    if (shard >= store(slot).counters.size() || shard >= store(slot).aicore.size()) {
-        LOG_ERROR(
-            "ChipSwimlane: AICore buffer delivered on collector shard %d, outside [0, %zu) — "
-            "precondition violated, buffer not accounted",
-            collector_shard, store(slot).counters.size()
-        );
-        return;
-    }
-    if (core_index >= static_cast<uint32_t>(num_aicore_)) {
-        store(slot).counters[shard].aicore_skipped_bad_core += buf->count;
-        return;
-    }
+    const uint32_t core_index = info.index;
+    const size_t shard = normalize_collector_shard(collector_shard);
     uint32_t count = buf->count;
     uint32_t overflow = 0;
     if (count > static_cast<uint32_t>(PLATFORM_AICORE_BUFFER_SIZE)) {
@@ -930,22 +912,12 @@ void ChipSwimlaneCollector::copy_aicore_buffer(
         count = PLATFORM_AICORE_BUFFER_SIZE;
     }
 
-    // A buffer's records all carry the stamp the producer wrote when it
-    // acquired the buffer, so the identity decision is per buffer, and it is
-    // made against the epoch that owns the slot this buffer resolved to.
-    // `armed_run_epoch_` is a different thing: the newest armed run, which
-    // while a run is retained is the successor of every late predecessor buffer.
-    // The caller passes that field itself when no run is retained, so the
-    // default path compares against the only identity it has.
-    const uint64_t buffer_epoch = buf->run_epoch;
-    const bool identity_matches = expected_epoch != 0 && buffer_epoch == expected_epoch;
-
     uint32_t skipped = 0;
     uint32_t accepted = 0;
     auto &dst = store(slot).aicore[shard][core_index];
     if (!reserve_run_records(dst, count, slot)) {
-        // The budget declined this epoch's records. The receipt for this buffer
-        // is already taken, so the loss is accounted; the epoch's verdict says
+        // The budget declined this recording's records. The receipt for this buffer
+        // is already taken, so the loss is accounted; the recording's verdict says
         // its content is incomplete.
         return;
     }
@@ -955,24 +927,16 @@ void ChipSwimlaneCollector::copy_aicore_buffer(
             skipped++;
             continue;
         }
-        // Collected either way, with its own stamp: the artifact keeps every
-        // record the device produced, and the export reads these vectors.
-        dst.push_back({r, buffer_epoch, buf->local_seq, 0});
+        dst.push_back(r);
         accepted++;
     }
 
-    if (identity_matches) {
+    if (attributed) {
         const bool ok =
             simpler::dfx::runs::checked_increment(store(slot).counters[shard].total_aicore_collected, accepted) &&
             simpler::dfx::runs::checked_increment(store(slot).counters[shard].aicore_skipped_unwritten, skipped) &&
             simpler::dfx::runs::checked_increment(store(slot).counters[shard].aicore_skipped_overflow, overflow);
         if (!ok) set_fatal("aicore record counter is out of headroom");
-    } else {
-        // Counted apart from both sides of the conservation check. A record
-        // another run produced is not this run's `collected`, and it is not a
-        // device drop either — folding it into `host_skipped` would let it
-        // balance away as though this run had accounted for it.
-        store(slot).counters[shard].aicore_foreign_identity += accepted + skipped + overflow;
     }
 
     if (skipped > 0) {
@@ -1002,17 +966,12 @@ bool ChipSwimlaneCollector::producer_index_in_range(ProfBufferType type, uint32_
 // matches the kind. `count` sits after records[] in TypedBuffer, so a fixed
 // cast would read the wrong offset for three of the four kinds.
 bool ChipSwimlaneCollector::handoff_identity_agrees(
-    const ReadyBufferInfo &info, uint64_t buffer_epoch, uint32_t buffer_count, uint32_t buffer_seq,
+    const ReadyBufferInfo &info, uint64_t buffer_key, uint32_t buffer_count, uint32_t buffer_seq,
     const char **reason_out
 ) {
-    // No identity reached this host for this hand-off -- an unsupported
-    // producer, or one that published none. There is nothing to compare, so
-    // this is not a disagreement: the buffer is still routed by its own stamp,
-    // exactly as it was before descriptors carried identity. What is lost is
-    // the cross-check, and the caller records that separately rather than
-    // discarding records it can still place.
-    if (info.run_epoch == 0) return true;
-    if (info.run_epoch != buffer_epoch) {
+    // The caller reports a missing descriptor identity separately.
+    if (info.recording_key == 0) return true;
+    if (info.recording_key != buffer_key) {
         *reason_out = "entry and buffer name different runs";
         return false;
     }
@@ -1028,42 +987,46 @@ bool ChipSwimlaneCollector::handoff_identity_agrees(
 }
 
 bool ChipSwimlaneCollector::read_buffer_identity(
-    const ReadyBufferInfo &info, uint64_t *epoch_out, uint32_t *count_out, uint32_t *capacity_out,
-    uint32_t *local_seq_out
+    const ReadyBufferInfo &info, uint64_t *key_out, uint32_t *count_out, uint32_t *capacity_out,
+    uint32_t *local_seq_out, uint64_t *execution_sequence_out
 ) const {
     if (info.host_buffer_ptr == nullptr) return false;
     rmb();
     switch (info.type) {
     case ProfBufferType::AICPU_TASK: {
         auto *b = reinterpret_cast<ChipSwimlaneAicpuTaskBuffer *>(info.host_buffer_ptr);
-        *epoch_out = b->run_epoch;
+        *key_out = b->recording_key;
         *count_out = b->count;
         *capacity_out = PLATFORM_PROF_BUFFER_SIZE;
         if (local_seq_out != nullptr) *local_seq_out = b->local_seq;
+        if (execution_sequence_out != nullptr) *execution_sequence_out = b->execution_sequence;
         return true;
     }
     case ProfBufferType::AICORE_TASK: {
         auto *b = reinterpret_cast<ChipSwimlaneAicoreTaskBuffer *>(info.host_buffer_ptr);
-        *epoch_out = b->run_epoch;
+        *key_out = b->recording_key;
         *count_out = b->count;
         *capacity_out = PLATFORM_AICORE_BUFFER_SIZE;
         if (local_seq_out != nullptr) *local_seq_out = b->local_seq;
+        if (execution_sequence_out != nullptr) *execution_sequence_out = b->execution_sequence;
         return true;
     }
     case ProfBufferType::AICPU_SCHED_PHASE: {
         auto *b = reinterpret_cast<ChipSwimlaneAicpuSchedPhaseBuffer *>(info.host_buffer_ptr);
-        *epoch_out = b->run_epoch;
+        *key_out = b->recording_key;
         *count_out = b->count;
         *capacity_out = PLATFORM_PHASE_RECORDS_PER_THREAD;
         if (local_seq_out != nullptr) *local_seq_out = b->local_seq;
+        if (execution_sequence_out != nullptr) *execution_sequence_out = b->execution_sequence;
         return true;
     }
     case ProfBufferType::AICPU_ORCH_PHASE: {
         auto *b = reinterpret_cast<ChipSwimlaneAicpuOrchPhaseBuffer *>(info.host_buffer_ptr);
-        *epoch_out = b->run_epoch;
+        *key_out = b->recording_key;
         *count_out = b->count;
         *capacity_out = PLATFORM_PHASE_RECORDS_PER_THREAD;
         if (local_seq_out != nullptr) *local_seq_out = b->local_seq;
+        if (execution_sequence_out != nullptr) *execution_sequence_out = b->execution_sequence;
         return true;
     }
     }
@@ -1079,7 +1042,7 @@ bool ChipSwimlaneCollector::read_buffer_identity(
 // host declines for any reason is still accounted somewhere. Validation then
 // decides whether this run's producer may also count it as received — an
 // invalid index must never be used to address a per-producer figure, and a
-// foreign epoch must never discharge this run's handoff.
+// foreign recording must never discharge this run's handoff.
 //
 // This is not the whole transport boundary and does not claim to be.
 // `ChipSwimlaneModule::resolve_entry` validates each ready entry's kind and
@@ -1087,43 +1050,48 @@ bool ChipSwimlaneCollector::read_buffer_identity(
 // here; `drain_dropped_buffers()` is their tally and reconcile captures it into
 // the report as `transport_retired_buffers`. What is counted here is what was
 // presented to the collector.
-void ChipSwimlaneCollector::note_buffer_observed(
-    const ReadyBufferInfo &info, int collector_shard, size_t slot, uint64_t expected_epoch
+bool ChipSwimlaneCollector::note_buffer_observed(
+    const ReadyBufferInfo &info, int collector_shard, size_t slot, uint64_t expected_key
 ) {
     const size_t shard = normalize_collector_shard(collector_shard);
-    if (shard >= store(slot).counters.size()) return;
+    if (shard >= store(slot).counters.size()) return false;
     CollectorShardCounters &counters = store(slot).counters[shard];
     counters.buffers_presented++;
 
     const size_t klass = static_cast<size_t>(info.type);
     if (klass >= kProducerClasses) {
         counters.unroutable_buffers++;
-        return;
+        return false;
     }
     HandoffReceipt &r = counters.receipt[klass];
     r.observed_buffers++;
 
-    if (!producer_index_in_range(info.type, info.index)) {
-        r.invalid_index_buffers++;
-        return;
-    }
-    uint64_t buffer_epoch = 0;
+    uint64_t buffer_key = 0;
     uint32_t raw_count = 0;
     uint32_t capacity = 0;
-    if (!read_buffer_identity(info, &buffer_epoch, &raw_count, &capacity)) {
+    if (!read_buffer_identity(info, &buffer_key, &raw_count, &capacity)) {
         r.invalid_index_buffers++;
-        return;
+        return false;
     }
-    if (expected_epoch == 0 || buffer_epoch != expected_epoch) {
-        r.foreign_epoch_buffers++;
-        return;
+    if (!producer_index_in_range(info.type, info.index)) {
+        r.invalid_index_buffers++;
+        if (info.type == ProfBufferType::AICORE_TASK) counters.aicore_skipped_bad_core += raw_count;
+        return false;
+    }
+    if (expected_key == 0 || buffer_key != expected_key) {
+        r.foreign_recording_buffers++;
+        if (info.type == ProfBufferType::AICORE_TASK) counters.aicore_foreign_identity += raw_count;
+        // An unarmed collector can inspect raw rows. A known owner must
+        // never export another recording's rows as its own.
+        return expected_key == 0;
     }
     r.received_buffers++;
     if (raw_count > capacity) {
         r.malformed_count_buffers++;
-        return;
+    } else {
+        r.received_records += raw_count;
     }
-    r.received_records += raw_count;
+    return true;
 }
 
 /**
@@ -1133,7 +1101,7 @@ void ChipSwimlaneCollector::note_buffer_observed(
  *
  *  - a descriptor that validated and named an open run: the loss is that run's,
  *    with the record count the producer published.
- *  - a descriptor that validated but named no open run -- epoch zero, an epoch
+ *  - a descriptor that validated but named no open run -- a zero key, a recording
  *    this collector never admitted, or one whose run has already sealed. The
  *    identity cannot be acted on, so it is reported and charged to nobody.
  *  - a descriptor that did not validate at all: nothing in it is trustworthy.
@@ -1158,7 +1126,7 @@ void ChipSwimlaneCollector::note_buffer_observed(
 void ChipSwimlaneCollector::on_handoff_retired(const profiling_common::RetiredHandoff<ChipSwimlaneModule> &retired) {
     if (!retired.identified) {
         // Logged here whether or not it becomes sticky: this branch and the
-        // epoch-zero one below are the two that return without reaching an
+        // zero-key one below are the two that return without reaching an
         // existing log line, and a loss observed in the final drain has no
         // other way to be seen -- the flush that would have reported it has
         // already returned by then.
@@ -1173,37 +1141,55 @@ void ChipSwimlaneCollector::on_handoff_retired(const profiling_common::RetiredHa
         return;
     }
 
-    const uint64_t epoch = retired.info.run_epoch;
+    const uint64_t recording_key = retired.info.recording_key;
     bool charged = false;
     bool sealed_owner = false;
+    bool execution_receipt_refused = false;
+    bool late = false;
     if (auto hook = pre_charge_hook()) (*hook)();
-    if (epoch != 0 && retained_ready_.load(std::memory_order_acquire)) {
+    if (recording_key != 0 && retained_ready_.load(std::memory_order_acquire)) {
         for (size_t i = 0; i < active_epoch_limit_; i++) {
-            EpochBucket &bucket = retained_runs_[i];
-            std::lock_guard<std::mutex> lk(bucket.loss_mu);
+            RecordingBucket &bucket = retained_runs_[i];
+            std::scoped_lock lk(bucket.loss_mu);
             // Generation and authority are read as one pair: a slot that has
             // been released holds no run, so its stale identity may not be
-            // matched even by the epoch that once owned it.
-            if (bucket.loss_state == LossState::Free || bucket.loss_epoch != epoch) continue;
+            // matched even by the recording that once owned it.
+            if (bucket.loss_state == LossState::Free || bucket.loss_key != recording_key) continue;
             if (bucket.loss_state == LossState::Sealed) {
                 sealed_owner = true;
                 break;
             }
             saturating_add(bucket.transport_retired, 1);
             saturating_add(bucket.transport_retired_records, retired.info.record_count);
+            if (bucket.device_execution_ends) {
+                auto *receipt = get_execution_receipt(i, retired.info.execution_sequence, &late);
+                if (receipt == nullptr) {
+                    execution_receipt_refused = true;
+                } else {
+                    saturating_add(receipt->retired_buffers, 1);
+                    saturating_add(receipt->retired_records, retired.info.record_count);
+                }
+            }
             charged = true;
             break;
         }
     }
+    if (late) {
+        run_errors_.record(
+            recording_key, simpler::dfx::runs::Verdict::WriteFailed, "late retirement after execution END"
+        );
+    } else if (execution_receipt_refused) {
+        publish_fatal("failed to retain an execution handoff receipt");
+    }
     if (charged) {
         LOG_ERROR(
             "ChipSwimlane: run %llu lost a handed-over buffer of %u record(s) in transport",
-            static_cast<unsigned long long>(epoch), retired.info.record_count
+            static_cast<unsigned long long>(recording_key), retired.info.record_count
         );
         return;
     }
 
-    if (epoch == 0) {
+    if (recording_key == 0) {
         LOG_ERROR(
             "ChipSwimlane: a retired ready entry of %u record(s) carried no run identity", retired.info.record_count
         );
@@ -1216,17 +1202,17 @@ void ChipSwimlaneCollector::on_handoff_retired(const profiling_common::RetiredHa
     }
     LOG_ERROR(
         "ChipSwimlane: run %llu lost a handed-over buffer of %u record(s) that this collector can no longer charge",
-        static_cast<unsigned long long>(epoch), retired.info.record_count
+        static_cast<unsigned long long>(recording_key), retired.info.record_count
     );
     if (!charge_unattributable_handoff()) return;
     const char *why;
     if (sealed_owner) {
         why = "a retired ready entry named a run already sealed; its published artifact understates its loss";
-    } else if (run_is_tombstoned(epoch)) {
+    } else if (run_is_tombstoned(recording_key)) {
         // Covers both ways a run finishes: a sealed run whose slot has since
         // been released, and one withdrawn before it ever launched. A tombstone
         // sharpens the message; it never exempts the receipt, because a named
-        // epoch does not establish that a retained run owned the records.
+        // recording does not establish that a retained run owned the records.
         why = "a retired ready entry named a run this collector has already finished; its records are outside that "
               "run's accounting";
     } else {
@@ -1237,7 +1223,7 @@ void ChipSwimlaneCollector::on_handoff_retired(const profiling_common::RetiredHa
 
 bool ChipSwimlaneCollector::charge_unattributable_handoff() {
     {
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         if (!ever_retained_.load(std::memory_order_relaxed)) {
             // Counted under the lock the first activation also holds, so this
             // increment is either erased by that activation's clear or is not
@@ -1252,23 +1238,122 @@ bool ChipSwimlaneCollector::charge_unattributable_handoff() {
     return true;
 }
 
+ChipSwimlaneCollector::ExecutionReceipt *
+ChipSwimlaneCollector::get_execution_receipt(size_t slot, uint64_t sequence, bool *late) {
+    RecordingBucket &bucket = retained_runs_[slot];
+    if (sequence == 0) return nullptr;
+    if (sequence <= bucket.last_published_sequence) {
+        if (late) *late = true;
+        return nullptr;
+    }
+    if (auto found = bucket.executions.find(sequence); found != bucket.executions.end()) return &found->second;
+    if (!bucket.recorded_window && !bucket.executions.empty()) return nullptr;
+    size_t charge = sizeof(std::pair<const uint64_t, ExecutionReceipt>) + 4 * sizeof(void *);
+    if (bucket.recorded_window) {
+        const size_t streams = 2 * (static_cast<size_t>(num_aicore_) + PLATFORM_MAX_AICPU_THREADS);
+        charge += retained_run_fixed_bytes() + streams * sizeof(std::vector<ChipSwimlaneAicoreTaskRecord>);
+    }
+    if (!host_budget_.charge(charge)) return nullptr;
+    try {
+        std::unique_ptr<RunExport> live;
+        if (bucket.recorded_window) {
+            live = std::make_unique<RunExport>();
+            live->perf_records.resize(num_aicore_);
+            live->aicore_records.resize(num_aicore_);
+            live->sched_phase_records.resize(PLATFORM_MAX_AICPU_THREADS);
+            live->orch_phase_records.resize(PLATFORM_MAX_AICPU_THREADS);
+        }
+        auto &receipt = bucket.executions.try_emplace(sequence).first->second;
+        receipt.live = std::move(live);
+        receipt.charged_bytes = charge;
+        bucket.charged_bytes.fetch_add(charge, std::memory_order_acq_rel);
+        return &receipt;
+    } catch (...) {
+        host_budget_.credit(charge);
+        return nullptr;
+    }
+}
+
+bool ChipSwimlaneCollector::accept_execution_end(const DfxExecutionEndRecord &record) {
+    const int index = find_run_slot(record.recording_key);
+    if (index < 0) return false;
+    const size_t slot = static_cast<size_t>(index);
+    RecordingBucket &bucket = retained_runs_[slot];
+    std::lock_guard<std::mutex> lock(bucket.loss_mu);
+    if (bucket.recorded_window || !bucket.device_execution_ends || bucket.loss_key != record.recording_key ||
+        bucket.loss_state != LossState::Open) {
+        return false;
+    }
+    auto *receipt = get_execution_receipt(slot, record.execution_sequence);
+    if (receipt == nullptr) return false;
+    if (receipt->end.has_value()) return receipt->end->execution_sequence == record.execution_sequence;
+    receipt->end = record;
+    return true;
+}
+
+void ChipSwimlaneCollector::collect_execution_rows(
+    size_t slot, ExecutionReceipt &receipt, const ReadyBufferInfo &info, uint32_t count
+) {
+    auto append = [&](const auto *buffer, auto &streams, uint64_t &kept) {
+        if (info.index >= streams.size()) return;
+        auto &rows = streams[info.index];
+        if (!reserve_run_records(rows, count, slot, &receipt)) return;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &row = buffer->records[i];
+            if constexpr (std::is_same_v<std::decay_t<decltype(row)>, ChipSwimlaneAicoreTaskRecord>) {
+                if (row.start_time == 0) continue;  // An unwritten AICore slot.
+            }
+            rows.push_back(row);
+            ++kept;
+        }
+    };
+    RunExport &data = *receipt.live;
+    switch (info.type) {
+    case ProfBufferType::AICPU_TASK:
+        append(
+            reinterpret_cast<const ChipSwimlaneAicpuTaskBuffer *>(info.host_buffer_ptr), data.perf_records,
+            data.total_perf_collected
+        );
+        break;
+    case ProfBufferType::AICPU_SCHED_PHASE:
+        append(
+            reinterpret_cast<const ChipSwimlaneAicpuSchedPhaseBuffer *>(info.host_buffer_ptr), data.sched_phase_records,
+            data.total_sched_phase_collected
+        );
+        break;
+    case ProfBufferType::AICPU_ORCH_PHASE:
+        append(
+            reinterpret_cast<const ChipSwimlaneAicpuOrchPhaseBuffer *>(info.host_buffer_ptr), data.orch_phase_records,
+            data.total_orch_phase_collected
+        );
+        break;
+    case ProfBufferType::AICORE_TASK:
+        append(
+            reinterpret_cast<const ChipSwimlaneAicoreTaskBuffer *>(info.host_buffer_ptr), data.aicore_records,
+            data.total_aicore_collected
+        );
+        break;
+    }
+}
+
 void ChipSwimlaneCollector::on_buffer_collected(const ReadyBufferInfo &info, int collector_shard) {
     size_t slot = 0;
-    uint64_t expected_epoch = armed_run_epoch_;
+    uint64_t expected_key;
     bool retain = true;
     if (retained_ready_.load(std::memory_order_acquire)) {
         // Route by the identity the producer stamped on the buffer, using only
-        // this shard's private view of the epoch table. A buffer whose epoch is
+        // this shard's private view of the recording table. A buffer whose recording is
         // not in that view belongs to a sealed run or to none, and either way it
         // is counted and dropped — never appended, and never able to reopen a
         // slot the writer has already moved.
-        uint64_t buffer_epoch = 0;
+        uint64_t buffer_key = 0;
         uint32_t raw_count = 0;
         uint32_t capacity = 0;
         const size_t shard = normalize_collector_shard(collector_shard);
         uint32_t buffer_seq = 0;
+        uint64_t execution_sequence = 0;
         if (shard >= shard_views_.size() ||
-            !read_buffer_identity(info, &buffer_epoch, &raw_count, &capacity, &buffer_seq)) {
+            !read_buffer_identity(info, &buffer_key, &raw_count, &capacity, &buffer_seq, &execution_sequence)) {
             no_run_slot_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -1278,10 +1363,10 @@ void ChipSwimlaneCollector::on_buffer_collected(const ReadyBufferInfo &info, int
         // went wrong somewhere between them, and silently preferring either
         // side would publish one run's records under the other's name — so the
         // records are declined and the collector's completeness is marked
-        // instead. The descriptor's epoch is only compared, never substituted:
+        // instead. The descriptor's recording is only compared, never substituted:
         // routing stays on the payload, which is the side the record vectors
         // are appended from.
-        if (info.run_epoch == 0) {
+        if (info.recording_key == 0) {
             // Placed by the payload alone, so a payload that lies cannot be
             // contradicted. Recorded as a property of the transport and
             // published on every artifact this collector writes -- not as a
@@ -1296,16 +1381,24 @@ void ChipSwimlaneCollector::on_buffer_collected(const ReadyBufferInfo &info, int
             }
         }
         const char *disagreement = nullptr;
-        if (!handoff_identity_agrees(info, buffer_epoch, raw_count, buffer_seq, &disagreement)) {
+        const bool identity_agrees = handoff_identity_agrees(info, buffer_key, raw_count, buffer_seq, &disagreement);
+        if (!identity_agrees || info.execution_sequence != execution_sequence) {
+            if (disagreement == nullptr) disagreement = "entry and buffer name different executions";
             LOG_ERROR(
-                "ChipSwimlane: handoff identity mismatch (%s): entry run=%llu seq=%u count=%u, buffer run=%llu seq=%u "
+                "ChipSwimlane: handoff identity mismatch (%s): entry key=%llu seq=%u count=%u, buffer key=%llu seq=%u "
                 "count=%u",
-                disagreement, static_cast<unsigned long long>(info.run_epoch), info.buffer_seq, info.record_count,
-                static_cast<unsigned long long>(buffer_epoch), buffer_seq, raw_count
+                disagreement, static_cast<unsigned long long>(info.recording_key), info.buffer_seq, info.record_count,
+                static_cast<unsigned long long>(buffer_key), buffer_seq, raw_count
             );
-            // Declined in both policies -- a descriptor and its payload that
-            // disagree name nothing this collector can trust. Only whether the
-            // refusal becomes sticky depends on the boundary.
+            // The transport validated the ready descriptor before delivery.
+            // Its execution END counts this handoff even if the payload has
+            // been overwritten, just as for an unreadable buffer.
+            const int owner = shard_views_[shard].slot_for(info.recording_key, &retain);
+            if (owner >= 0 && retained_runs_[static_cast<size_t>(owner)].recorded_window &&
+                simpler::dfx::ExecutionService::is_recording_key(info.recording_key) && info.execution_sequence != 0) {
+                on_handoff_retired({true, info});
+                return;
+            }
             if (charge_unattributable_handoff()) {
                 run_errors_.record_fatal(
                     "a ready entry and its buffer disagreed about the hand-off; it is not delivered"
@@ -1313,20 +1406,54 @@ void ChipSwimlaneCollector::on_buffer_collected(const ReadyBufferInfo &info, int
             }
             return;
         }
-        const int resolved = shard_views_[shard].slot_for(buffer_epoch, &retain);
+        const int resolved = shard_views_[shard].slot_for(buffer_key, &retain);
         if (resolved < 0) {
-            if (run_is_tombstoned(buffer_epoch)) {
+            if (run_is_tombstoned(buffer_key)) {
                 late_after_seal_.fetch_add(1, std::memory_order_relaxed);
             } else {
-                unknown_epoch_.fetch_add(1, std::memory_order_relaxed);
+                unknown_recording_.fetch_add(1, std::memory_order_relaxed);
             }
             return;
         }
         slot = static_cast<size_t>(resolved);
-        expected_epoch = buffer_epoch;
+        expected_key = buffer_key;
+        bool execution_receipt_refused = false;
+        bool late = false;
+        if (execution_sequence != 0 || execution_end_windows_.load(std::memory_order_relaxed) != 0) {
+            RecordingBucket &bucket = retained_runs_[slot];
+            std::lock_guard<std::mutex> lock(bucket.loss_mu);
+            if (bucket.device_execution_ends) {
+                const size_t kind = static_cast<size_t>(info.type);
+                auto *receipt = kind < kProducerClasses && info.recording_key != 0 ?
+                                    get_execution_receipt(slot, execution_sequence, &late) :
+                                    nullptr;
+                if (receipt == nullptr) {
+                    execution_receipt_refused = true;
+                } else {
+                    saturating_add(receipt->received_buffers[kind], 1);
+                    saturating_add(receipt->received_records[kind], raw_count);
+                    if (receipt->live) {
+                        // The writer tests the receipt under the same lock, so
+                        // it cannot detach until the final copy has completed.
+                        collect_execution_rows(slot, *receipt, info, std::min(raw_count, capacity));
+                        return;
+                    }
+                }
+            }
+        }
+        if (late) {
+            run_errors_.record(buffer_key, simpler::dfx::runs::Verdict::WriteFailed, "late buffer after execution END");
+            return;
+        }
+        if (execution_receipt_refused) {
+            publish_fatal("failed to retain an execution handoff receipt");
+            return;
+        }
+    } else {
+        expected_key = armed_recording_key_;
     }
 
-    note_buffer_observed(info, collector_shard, slot, expected_epoch);
+    if (!note_buffer_observed(info, collector_shard, slot, expected_key)) return;
     // A budget refusal declines the records, never the transport: the buffer is
     // still received, still counted and still recycled by the caller.
     if (!retain) return;
@@ -1341,7 +1468,7 @@ void ChipSwimlaneCollector::on_buffer_collected(const ReadyBufferInfo &info, int
         copy_orch_phase_buffer(info, collector_shard, slot);
         break;
     case ProfBufferType::AICORE_TASK:
-        copy_aicore_buffer(info, collector_shard, slot, expected_epoch);
+        copy_aicore_buffer(info, collector_shard, slot, expected_key != 0);
         break;
     }
 }
@@ -1559,14 +1686,14 @@ void ChipSwimlaneCollector::reconcile_aicore_counters() {
     // match it. With none, `identity_ok` is false however few records
     // arrived — zero records under no expected identity is unknown, not a
     // clean run.
-    aicore_accounting_.identity_ok = armed_run_epoch_ != 0 && aicore_foreign_identity_ == 0;
+    aicore_accounting_.identity_ok = armed_recording_key_ != 0 && aicore_foreign_identity_ == 0;
     aicore_accounting_.device_total = total_device;
     aicore_accounting_.device_dropped = dropped_device;
     aicore_accounting_.host_collected = total_aicore_collected_;
     aicore_accounting_.host_skipped = host_skipped;
     aicore_accounting_.foreign_identity = aicore_foreign_identity_;
 
-    if (armed_run_epoch_ == 0) {
+    if (armed_recording_key_ == 0) {
         // No expected identity: nothing here can be attributed to a run, so the
         // figures are recorded but carry no verdict.
         LOG_WARN(
@@ -1588,8 +1715,8 @@ void ChipSwimlaneCollector::reconcile_aicore_counters() {
         // so they cannot establish that this run balanced — whatever they sum to.
         LOG_ERROR(
             "ChipSwimlane reconcile: %lu AICORE record(s) carried an identity other than this run's "
-            "(expected epoch=%lu) — AICORE accounting is not evidence about this run",
-            static_cast<unsigned long>(aicore_foreign_identity_), static_cast<unsigned long>(armed_run_epoch_)
+            "(expected recording=%lu) — AICORE accounting is not evidence about this run",
+            static_cast<unsigned long>(aicore_foreign_identity_), static_cast<unsigned long>(armed_recording_key_)
         );
     }
 
@@ -1651,30 +1778,31 @@ void ChipSwimlaneCollector::reconcile_aicore_counters() {
 // nothing clears it between runs, so the previous occupant's snapshot stays
 // readable until this run's producers overwrite their own entries.
 
-int ChipSwimlaneCollector::acquire_run_terminal_bank(uint64_t run_epoch) {
-    if (run_epoch == 0) return -1;
+int ChipSwimlaneCollector::acquire_run_terminal_bank(uint64_t recording_key) {
+    if (recording_key == 0) return -1;
     for (int bank = 0; bank < PLATFORM_RUN_TERMINAL_BANKS; ++bank) {
-        if (bank_epoch_[bank] == run_epoch) return bank;
+        if (bank_key_[bank] == recording_key) return bank;
     }
     for (int bank = 0; bank < PLATFORM_RUN_TERMINAL_BANKS; ++bank) {
-        if (bank_epoch_[bank] == 0 && !bank_quarantined_[bank]) {
-            bank_epoch_[bank] = run_epoch;
+        if (bank_key_[bank] == 0 && !bank_quarantined_[bank]) {
+            bank_key_[bank] = recording_key;
             return bank;
         }
     }
     return -1;
 }
 
-void ChipSwimlaneCollector::quarantine_run_terminal_bank(uint64_t run_epoch) {
-    if (run_epoch == 0) return;
+void ChipSwimlaneCollector::quarantine_run_terminal_bank(uint64_t recording_key) {
+    if (recording_key == 0) return;
     for (int bank = 0; bank < PLATFORM_RUN_TERMINAL_BANKS; ++bank) {
-        if (bank_epoch_[bank] != run_epoch) continue;
+        if (bank_key_[bank] != recording_key) continue;
         bank_quarantined_[bank] = true;
-        bank_epoch_[bank] = 0;
+        bank_key_[bank] = 0;
         LOG_WARN(
-            "ChipSwimlane terminal: bank %d is withdrawn — epoch %lu could not prove its device work finished, so a "
+            "ChipSwimlane terminal: bank %d is withdrawn — recording %lu could not prove its device work finished, so "
+            "a "
             "producer may still be writing into it",
-            bank, static_cast<unsigned long>(run_epoch)
+            bank, static_cast<unsigned long>(recording_key)
         );
     }
 }
@@ -1687,49 +1815,52 @@ int ChipSwimlaneCollector::quarantined_run_terminal_banks() const {
     return withdrawn;
 }
 
-int ChipSwimlaneCollector::run_terminal_bank_of(uint64_t run_epoch) const {
-    if (run_epoch == 0) return -1;
+int ChipSwimlaneCollector::run_terminal_bank_of(uint64_t recording_key) const {
+    if (recording_key == 0) return -1;
     for (int bank = 0; bank < PLATFORM_RUN_TERMINAL_BANKS; ++bank) {
-        if (bank_epoch_[bank] == run_epoch) return bank;
+        if (bank_key_[bank] == recording_key) return bank;
     }
     return -1;
 }
 
-bool ChipSwimlaneCollector::can_take_run_terminal_bank(uint64_t run_epoch) const {
-    if (run_epoch == 0) return false;
+bool ChipSwimlaneCollector::can_take_run_terminal_bank(uint64_t recording_key) const {
+    return recording_key != 0 && (run_terminal_bank_of(recording_key) >= 0 || has_free_run_terminal_bank());
+}
+
+bool ChipSwimlaneCollector::has_free_run_terminal_bank() const {
     for (int bank = 0; bank < PLATFORM_RUN_TERMINAL_BANKS; ++bank) {
-        if (bank_epoch_[bank] == run_epoch) return true;
-        if (bank_epoch_[bank] == 0 && !bank_quarantined_[bank]) return true;
+        if (bank_key_[bank] == 0 && !bank_quarantined_[bank]) return true;
     }
     return false;
 }
 
-void ChipSwimlaneCollector::release_run_terminal_bank(uint64_t run_epoch) {
-    if (run_epoch == 0) return;
+void ChipSwimlaneCollector::release_run_terminal_bank(uint64_t recording_key) {
+    if (recording_key == 0) return;
     for (int bank = 0; bank < PLATFORM_RUN_TERMINAL_BANKS; ++bank) {
-        if (bank_epoch_[bank] == run_epoch) bank_epoch_[bank] = 0;
+        if (bank_key_[bank] == recording_key) bank_key_[bank] = 0;
     }
 }
 
-void ChipSwimlaneCollector::discard_run_terminal_bank(uint64_t run_epoch) {
-    if (run_epoch == 0) return;
+void ChipSwimlaneCollector::discard_run_terminal_bank(uint64_t recording_key) {
+    if (recording_key == 0) return;
     for (int bank = 0; bank < PLATFORM_RUN_TERMINAL_BANKS; ++bank) {
-        if (bank_epoch_[bank] != run_epoch) continue;
-        bank_epoch_[bank] = 0;
+        if (bank_key_[bank] != recording_key) continue;
+        bank_key_[bank] = 0;
         LOG_INFO(
-            "ChipSwimlane terminal: bank %d returns unread — epoch %lu failed with every producer proved stopped, so "
+            "ChipSwimlane terminal: bank %d returns unread — recording %lu failed with every producer proved stopped, "
+            "so "
             "its entries are discarded rather than withdrawn",
-            bank, static_cast<unsigned long>(run_epoch)
+            bank, static_cast<unsigned long>(recording_key)
         );
     }
 }
 
-void *ChipSwimlaneCollector::arm_run_terminal_bank(uint32_t bank_index, uint64_t run_epoch) {
+void *ChipSwimlaneCollector::arm_run_terminal_bank(uint32_t bank_index, uint64_t recording_key) {
     // Any outcome other than a successful arm leaves this collector with no
     // expected identity. Keeping the previous run's would make the next run's
     // records look like they matched, and would make an unarmed collector claim
     // an identity it was never given.
-    armed_run_epoch_ = 0;
+    armed_recording_key_ = 0;
     if (shm_host_ == nullptr || perf_shared_mem_dev_ == nullptr) return nullptr;
     if (bank_index >= static_cast<uint32_t>(PLATFORM_RUN_TERMINAL_BANKS)) {
         LOG_ERROR(
@@ -1741,29 +1872,29 @@ void *ChipSwimlaneCollector::arm_run_terminal_bank(uint32_t bank_index, uint64_t
     // Zero is the entries' "no snapshot" state, so it cannot also be a run's
     // identity; a run without one publishes no bank rather than claiming this
     // one.
-    if (run_epoch == 0) return nullptr;
+    if (recording_key == 0) return nullptr;
 
     // The run this collector is arming for. On the default path it is also the
     // identity each arriving record's stamp is compared against, so a record
     // produced under another run cannot count toward this one's accounting.
     // Arming precedes `begin_run` in every runner, so this is the only point in
-    // the existing host flow where the epoch is in hand before records arrive.
-    // With a retained run the comparison uses the epoch that owns the buffer's
+    // the existing host flow where the recording is in hand before records arrive.
+    // With a retained run the comparison uses the recording that owns the buffer's
     // slot instead: this field names the newest armed run, which is not the
     // owner of a predecessor's late buffer.
-    armed_run_epoch_ = run_epoch;
+    armed_recording_key_ = recording_key;
 
     return get_run_terminal_bank(perf_shared_mem_dev_, static_cast<int>(bank_index));
 }
 
 ChipSwimlaneCollector::RunTerminalSnapshot
-ChipSwimlaneCollector::read_run_terminal_snapshot(uint32_t bank_index, uint64_t run_epoch) {
+ChipSwimlaneCollector::read_run_terminal_snapshot(uint32_t bank_index, uint64_t recording_key) {
     RunTerminalSnapshot snapshot;
-    snapshot.run_epoch = run_epoch;
+    snapshot.recording_key = recording_key;
 
     if (shm_host_ == nullptr) return snapshot;
     if (bank_index >= static_cast<uint32_t>(PLATFORM_RUN_TERMINAL_BANKS)) return snapshot;
-    if (run_epoch == 0) return snapshot;
+    if (recording_key == 0) return snapshot;
 
     ChipSwimlaneRunTerminal *host_bank = get_run_terminal_bank(shm_host_, static_cast<int>(bank_index));
     // Narrow and checked, rather than relying on the bulk mirror reconcile does:
@@ -1780,8 +1911,8 @@ ChipSwimlaneCollector::read_run_terminal_snapshot(uint32_t bank_index, uint64_t 
         int rc = profiling_copy_from_device(host_bank, dev_bank, calc_run_terminal_bank_size());
         if (rc != 0) {
             LOG_WARN(
-                "ChipSwimlane terminal: bank %u copy-from-device failed (rc=%d) — snapshot unknown for epoch %lu",
-                bank_index, rc, static_cast<unsigned long>(run_epoch)
+                "ChipSwimlane terminal: bank %u copy-from-device failed (rc=%d) — snapshot unknown for recording %lu",
+                bank_index, rc, static_cast<unsigned long>(recording_key)
             );
             return snapshot;
         }
@@ -1792,9 +1923,9 @@ ChipSwimlaneCollector::read_run_terminal_snapshot(uint32_t bank_index, uint64_t 
     auto accumulate = [&](RunTerminalClassSnapshot &cls, int base, int count) {
         for (int i = 0; i < count; i++) {
             const ChipSwimlaneRunTerminal *entry = get_run_terminal(host_bank, base + i);
-            uint64_t entry_epoch = entry->run_epoch;
-            if (entry_epoch == 0) continue;  // producer never closed into this entry
-            if (entry_epoch != run_epoch) {
+            uint64_t entry_key = entry->recording_key;
+            if (entry_key == 0) continue;  // producer never closed into this entry
+            if (entry_key != recording_key) {
                 snapshot.foreign_entries++;
                 continue;
             }
@@ -1808,6 +1939,9 @@ ChipSwimlaneCollector::read_run_terminal_snapshot(uint32_t bank_index, uint64_t 
             cls.published_records += entry->published_records;
             cls.published_buffers += entry->published_buffers;
             cls.live_at_close += entry->live_at_close;
+            if (base == PLATFORM_RUN_TERMINAL_SCHED_PHASE_BASE) {
+                snapshot.scheduler_dropped_records[static_cast<size_t>(i)] = entry->dropped;
+            }
             // UINT32_MAX is the device's saturation sentinel: past that point
             // the producer stopped counting rather than wrapping, so no exact
             // figure can be derived from this entry.
@@ -1988,10 +2122,10 @@ ChipSwimlaneCollector::run_terminal_consistency(const RunTerminalSnapshot &snaps
     return result;
 }
 
-void ChipSwimlaneCollector::report_run_terminal_snapshot(uint32_t bank_index, uint64_t run_epoch) {
+void ChipSwimlaneCollector::report_run_terminal_snapshot(uint32_t bank_index, uint64_t recording_key) {
     if (shm_host_ == nullptr) return;
 
-    RunTerminalSnapshot snapshot = read_run_terminal_snapshot(bank_index, run_epoch);
+    RunTerminalSnapshot snapshot = read_run_terminal_snapshot(bank_index, recording_key);
     // Retained before the readability branch: an unreadable bank is itself this
     // run's terminal fact, and the default verdict for it is Unknown.
     terminal_snapshot_ = snapshot;
@@ -2006,9 +2140,10 @@ void ChipSwimlaneCollector::report_run_terminal_snapshot(uint32_t bank_index, ui
     handoff_report_ = build_handoff_report(snapshot, 0);
     if (handoff_report_.unroutable_buffers > 0 || handoff_report_.transport_retired_buffers > 0) {
         LOG_WARN(
-            "ChipSwimlane handoff: epoch %lu transport presented %lu buffer(s), %lu of an unroutable kind; a further "
+            "ChipSwimlane handoff: recording %lu transport presented %lu buffer(s), %lu of an unroutable kind; a "
+            "further "
             "%lu were retired by the drain path and never presented",
-            static_cast<unsigned long>(run_epoch), static_cast<unsigned long>(handoff_report_.presented_buffers),
+            static_cast<unsigned long>(recording_key), static_cast<unsigned long>(handoff_report_.presented_buffers),
             static_cast<unsigned long>(handoff_report_.unroutable_buffers),
             static_cast<unsigned long>(handoff_report_.transport_retired_buffers)
         );
@@ -2016,8 +2151,8 @@ void ChipSwimlaneCollector::report_run_terminal_snapshot(uint32_t bank_index, ui
 
     if (!snapshot.transport_ok) {
         LOG_INFO(
-            "ChipSwimlane terminal: bank %u unreadable for epoch %lu — no snapshot and no consistency verdict",
-            bank_index, static_cast<unsigned long>(run_epoch)
+            "ChipSwimlane terminal: bank %u unreadable for recording %lu — no snapshot and no consistency verdict",
+            bank_index, static_cast<unsigned long>(recording_key)
         );
         return;
     }
@@ -2025,8 +2160,8 @@ void ChipSwimlaneCollector::report_run_terminal_snapshot(uint32_t bank_index, ui
     auto log_class = [&](const char *kind, const RunTerminalClassSnapshot &cls) {
         if (cls.producers == 0) return;
         LOG_INFO(
-            "ChipSwimlane terminal: epoch %lu %s retained total=%lu dropped=%lu across %d producer(s)",
-            static_cast<unsigned long>(run_epoch), kind, static_cast<unsigned long>(cls.total),
+            "ChipSwimlane terminal: recording %lu %s retained total=%lu dropped=%lu across %d producer(s)",
+            static_cast<unsigned long>(recording_key), kind, static_cast<unsigned long>(cls.total),
             static_cast<unsigned long>(cls.dropped), cls.producers
         );
     };
@@ -2053,9 +2188,9 @@ void ChipSwimlaneCollector::report_run_terminal_snapshot(uint32_t bank_index, ui
     terminal_consistency_ = consistency;
     auto log_verdict = [&](const char *kind, const RunTerminalClassConsistency &c) {
         LOG_INFO(
-            "ChipSwimlane terminal: epoch %lu %s snapshot-vs-live %s "
+            "ChipSwimlane terminal: recording %lu %s snapshot-vs-live %s "
             "(expected=%d reported=%d missing=%d unexpected=%d)",
-            static_cast<unsigned long>(run_epoch), kind, run_terminal_verdict_name(c.verdict), c.expected_count,
+            static_cast<unsigned long>(recording_key), kind, run_terminal_verdict_name(c.verdict), c.expected_count,
             c.reported_count, c.missing_count, c.unexpected_count
         );
     };
@@ -2068,22 +2203,22 @@ void ChipSwimlaneCollector::report_run_terminal_snapshot(uint32_t bank_index, ui
         // state; anything else does, including an incomplete one.
         if (r.verdict == HandoffVerdict::Unknown && r.reported_producers == 0 && r.observed_buffers == 0) return;
         LOG_INFO(
-            "ChipSwimlane handoff: epoch %lu %s %s (coverage %s expected=%d reported=%d missing=%d unexpected=%d; "
+            "ChipSwimlane handoff: recording %lu %s %s (coverage %s expected=%d reported=%d missing=%d unexpected=%d; "
             "published buffers=%lu records=%lu; received buffers=%lu records=%lu %s; observed=%lu invalid_index=%lu "
-            "foreign_epoch=%lu malformed=%lu live_at_close=%lu)",
-            static_cast<unsigned long>(run_epoch), kind, handoff_verdict_name(r.verdict),
+            "foreign_recording=%lu malformed=%lu live_at_close=%lu)",
+            static_cast<unsigned long>(recording_key), kind, handoff_verdict_name(r.verdict),
             handoff_coverage_name(r.coverage), r.expected_producers, r.reported_producers, r.missing_producers,
             r.unexpected_producers, static_cast<unsigned long>(r.published_buffers),
             static_cast<unsigned long>(r.published_records), static_cast<unsigned long>(r.received_buffers),
             static_cast<unsigned long>(r.received_records), r.records_trusted ? "trusted" : "untrusted",
             static_cast<unsigned long>(r.observed_buffers), static_cast<unsigned long>(r.invalid_index_buffers),
-            static_cast<unsigned long>(r.foreign_epoch_buffers), static_cast<unsigned long>(r.malformed_count_buffers),
-            static_cast<unsigned long>(r.live_at_close)
+            static_cast<unsigned long>(r.foreign_recording_buffers),
+            static_cast<unsigned long>(r.malformed_count_buffers), static_cast<unsigned long>(r.live_at_close)
         );
         if (r.silent_loss_known && r.silent_loss > 0) {
             LOG_WARN(
-                "ChipSwimlane handoff: epoch %lu %s %lu record(s) the device never handed over",
-                static_cast<unsigned long>(run_epoch), kind, static_cast<unsigned long>(r.silent_loss)
+                "ChipSwimlane handoff: recording %lu %s %lu record(s) the device never handed over",
+                static_cast<unsigned long>(recording_key), kind, static_cast<unsigned long>(r.silent_loss)
             );
         }
     };
@@ -2108,7 +2243,7 @@ ChipSwimlaneCollector::HandoffClassReport ChipSwimlaneCollector::classify_handof
     out.received_records = receipt.received_records;
     out.observed_buffers = receipt.observed_buffers;
     out.invalid_index_buffers = receipt.invalid_index_buffers;
-    out.foreign_epoch_buffers = receipt.foreign_epoch_buffers;
+    out.foreign_recording_buffers = receipt.foreign_recording_buffers;
     out.malformed_count_buffers = receipt.malformed_count_buffers;
     out.live_at_close = cls.live_at_close;
     out.coverage = coverage.state;
@@ -2185,7 +2320,7 @@ ChipSwimlaneCollector::HandoffClassReport ChipSwimlaneCollector::classify_handof
 
 ChipSwimlaneCollector::HandoffReport
 ChipSwimlaneCollector::build_handoff_report(const RunTerminalSnapshot &snapshot, size_t slot) {
-    merge_epoch_store(slot);
+    merge_recording_store(slot);
     HandoffReport report;
     report.presented_buffers = merged_presented_buffers_;
     report.unroutable_buffers = merged_unroutable_buffers_;
@@ -2330,6 +2465,71 @@ void ChipSwimlaneCollector::set_host_phase_records(
     host_phase_records_present_ = true;
 }
 
+bool ChipSwimlaneCollector::set_host_phase_records_for_run(
+    uint64_t key, const simpler::dfx::HostPhaseRecordStore &records
+) {
+    if (!records.finished()) return true;
+    std::lock_guard<std::mutex> lock(retained_mu_);
+    const int found = find_run_slot(key);
+    if (found < 0) return false;
+    const size_t slot = static_cast<size_t>(found);
+    RecordingBucket &bucket = retained_runs_[slot];
+    if (bucket.state.load(std::memory_order_acquire) != static_cast<int>(RecordingState::Admitting) ||
+        bucket.host_inputs_closed || bucket.recorded_window) {
+        return false;
+    }
+    RunExport &data = bucket.pending;
+    if (data.host_phase_records_present) return true;
+    size_t submits = 0;
+    size_t uploads = 0;
+    uint64_t stored = 0;
+    records.for_each_finished_record([&](const HostPhaseRecord &record) {
+        ++stored;
+        const auto kind = static_cast<HostPhaseKind>(record.kind);
+        if (host_phase_kind_submits_task(kind)) ++submits;
+        if (host_phase_kind_is_device_upload(kind)) ++uploads;
+    });
+    size_t bytes = 0;
+    if (submits > SIZE_MAX - uploads ||
+        !simpler::dfx::runs::checked_bytes(submits + uploads, sizeof(HostPhaseRecord), &bytes) ||
+        !host_budget_.charge(bytes)) {
+        bucket.admission_metadata_complete = false;
+        return false;
+    }
+    bucket.charged_bytes.fetch_add(bytes, std::memory_order_acq_rel);
+    try {
+        std::vector<HostPhaseRecord> submit_records;
+        std::vector<HostPhaseRecord> upload_records;
+        submit_records.reserve(submits);
+        upload_records.reserve(uploads);
+        records.for_each_finished_record([&](const HostPhaseRecord &record) {
+            const auto kind = static_cast<HostPhaseKind>(record.kind);
+            if (host_phase_kind_submits_task(kind)) submit_records.push_back(record);
+            if (host_phase_kind_is_device_upload(kind)) upload_records.push_back(record);
+        });
+        const auto earlier = [](const HostPhaseRecord &left, const HostPhaseRecord &right) {
+            return left.start_ns < right.start_ns;
+        };
+        std::sort(submit_records.begin(), submit_records.end(), earlier);
+        std::sort(upload_records.begin(), upload_records.end(), earlier);
+        data.host_submit_records = std::move(submit_records);
+        data.host_upload_records = std::move(upload_records);
+    } catch (const std::bad_alloc &) {
+        credit_run_bytes(slot, bytes);
+        bucket.admission_metadata_complete = false;
+        return false;
+    }
+    data.host_phase_submitted_tasks = records.submitted_tasks();
+    data.host_phase_dropped_records = records.dropped_records();
+    data.host_phase_total_records = stored;
+    saturating_add(data.host_phase_total_records, data.host_phase_dropped_records);
+    data.host_phase_records_present = true;
+    if (data.host_phase_dropped_records != 0 || submits != data.host_phase_submitted_tasks) {
+        bucket.admission_metadata_complete = false;
+    }
+    return true;
+}
+
 void ChipSwimlaneCollector::reset_host_phase_records() {
     host_submit_records_.clear();
     host_upload_records_.clear();
@@ -2339,12 +2539,12 @@ void ChipSwimlaneCollector::reset_host_phase_records() {
     host_phase_dropped_records_ = 0;
 }
 
-ChipSwimlaneCollector::RunExport ChipSwimlaneCollector::seal_run_export() { return seal_epoch_store(0); }
+ChipSwimlaneCollector::RunExport ChipSwimlaneCollector::seal_run_export() { return seal_recording_store(0); }
 
-ChipSwimlaneCollector::RunExport ChipSwimlaneCollector::seal_epoch_store(size_t slot) {
+ChipSwimlaneCollector::RunExport ChipSwimlaneCollector::seal_recording_store(size_t slot) {
     RunExport data;
 
-    merge_epoch_store(slot);
+    merge_recording_store(slot);
 
     data.output_prefix = output_prefix_;
     data.level = chip_swimlane_level_;
@@ -2413,7 +2613,7 @@ ChipSwimlaneCollector::RunExport ChipSwimlaneCollector::seal_epoch_store(size_t 
                               aicore_skipped_unwritten_,         aicore_skipped_overflow_,
                               aicore_skipped_bad_core_,          aicore_foreign_identity_};
     data.has_phase_data = has_phase_data_;
-    data.armed_run_epoch = armed_run_epoch_;
+    data.armed_recording_key = armed_recording_key_;
     data.terminal_reported = terminal_reported_;
     data.terminal_snapshot = terminal_snapshot_;
     data.terminal_consistency = terminal_consistency_;
@@ -2443,9 +2643,10 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
     const std::string *aicore_tasks_extension = extension(ChipSwimlaneExtensionSection::AicoreTasks);
     const std::string *scheduler_tasks_extension = extension(ChipSwimlaneExtensionSection::SchedulerTasks);
     const std::string *aicpu_lifecycle_extension = extension(ChipSwimlaneExtensionSection::AicpuLifecycleRecords);
-    const std::string *execution_identity_extension =
-        extension(ChipSwimlaneExtensionSection::AicoreExecutionIdentities);
-    const std::string *protocol_extension = extension(ChipSwimlaneExtensionSection::AicoreProtocol);
+    constexpr bool calendar =
+        (std::string_view{SIMPLER_RUNTIME_NAME} == "host_build_graph" ||
+         std::string_view{SIMPLER_RUNTIME_NAME} == "percounter") &&
+        (std::string_view{SIMPLER_PLATFORM_NAME} == "a5" || std::string_view{SIMPLER_PLATFORM_NAME} == "a5sim");
 
     // Every stream is independently useful for DFX. In particular, a legal
     // HBG can contain only host-side dummy/hidden-allocation records and no
@@ -2490,12 +2691,19 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
     if (!has_any_records) {
         // A retained run has already promised this file exists, and its `collection`
         // object is what reports why the run carries no records — a refused
-        // budget, an evicted epoch, a run that produced nothing. Refusing to
+        // budget, an evicted recording, a run that produced nothing. Refusing to
         // write would turn an accounted emptiness into a missing artifact.
-        LOG_WARN(
-            "ChipSwimlane: epoch %lu has no records; publishing its verdict alone",
-            static_cast<unsigned long>(data.collection.run_epoch)
-        );
+        if (data.execution_end) {
+            LOG_INFO(
+                "ChipSwimlane: execution %lu has no records; publishing its end alone",
+                static_cast<unsigned long>(data.execution_end->execution_sequence)
+            );
+        } else {
+            LOG_WARN(
+                "ChipSwimlane: recording %lu has no records; publishing its verdict alone",
+                static_cast<unsigned long>(data.recording_ordinal)
+            );
+        }
     }
     if (has_aicpu_orch_phases && data.host_orchestrated) {
         LOG_ERROR("Both host and AICPU orchestrator records are present; refusing mixed clock-domain export");
@@ -2509,8 +2717,7 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    // A retained run names its own file inside the directory it reserved; with the
-    // retention off this is empty and the legacy name is what it always was.
+    // A retained run names its own file inside the directory it reserved.
     std::string filepath =
         data.artifact_path.empty() ? data.output_prefix + "/chip_swimlane_records.json" : data.artifact_path;
     std::ofstream outfile(filepath);
@@ -2532,10 +2739,23 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
     // runtime uses and nothing in the value says which, so a reader that decodes one
     // has to be told; the name is a compile-time property of this host_runtime.so.
     outfile << "    \"runtime\": \"" << SIMPLER_RUNTIME_NAME << "\",\n";
+    if constexpr (calendar) outfile << "    \"scheduler_model\": \"calendar\",\n";
     if (data.collection.present) {
-        // Additive: a reader that does not know this key is unaffected, and the
-        // default path never emits it.
         outfile << "    \"collection\": {\n";
+        if (data.execution_end.has_value()) {
+            const auto &end = *data.execution_end;
+            outfile << "      \"execution_end\": {\"sequence\": " << end.execution_sequence
+                    << ", \"recording_key\": " << data.recording_ordinal << ", \"start_cycle\": " << end.start_cycle
+                    << ", \"end_cycle\": " << end.end_cycle << ", \"status\": "
+                    << (end.status != 0 ? end.status : dfx_feature_end(end, DfxExecutionFeature::ChipSwimlane).status)
+                    << ", \"published_buffers\": "
+                    << dfx_feature_end(end, DfxExecutionFeature::ChipSwimlane).published_buffers
+                    << ", \"dropped_records\": "
+                    << dfx_feature_end(end, DfxExecutionFeature::ChipSwimlane).dropped_records << "},\n";
+        } else {
+            // A Host preparation or a collection without an execution END.
+            outfile << "      \"recording_key\": " << data.recording_ordinal << ",\n";
+        }
         if (data.recorded_window) {
             outfile << "      \"recorded_window\": true,\n";
             outfile << "      \"counts_unknown\": true,\n";
@@ -2561,12 +2781,15 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
                         << ", \"received_buffers\": " << reports[i]->received_buffers
                         << ", \"observed_buffers\": " << reports[i]->observed_buffers
                         << ", \"invalid_index_buffers\": " << reports[i]->invalid_index_buffers
-                        << ", \"foreign_epoch_buffers\": " << reports[i]->foreign_epoch_buffers
+                        << ", \"foreign_recording_buffers\": " << reports[i]->foreign_recording_buffers
                         << ", \"malformed_count_buffers\": " << reports[i]->malformed_count_buffers << "}";
             }
             outfile << "},\n";
         }
-        outfile << "      \"run_epoch\": " << data.collection.run_epoch << ",\n";
+        if (data.host_invocation.pid != 0 && data.host_invocation.inv != 0) {
+            outfile << "      \"host_invocation\": {\"pid\": " << data.host_invocation.pid
+                    << ", \"inv\": " << data.host_invocation.inv << "},\n";
+        }
         outfile << "      \"session_id\": " << data.collection.session_id << ",\n";
         outfile << "      \"processing_complete\": " << (data.collection.processing_complete ? "true" : "false")
                 << ",\n";
@@ -2640,6 +2863,7 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
         outfile << "    \"clock_alignment\": {\"status\": \"unavailable\", \"reason\": \"recorded window has no "
                    "replay-local Host anchors\"},\n";
     }
+    if (data.has_host_preparation_file) outfile << "    \"host_preparation_file\": \"../host_preparation.json\",\n";
     outfile << "    \"clock_freq_hz\": " << PLATFORM_PROF_SYS_CNT_FREQ << ",\n";
     outfile << "    \"num_cores\": " << data.num_aicore << ",\n";
     outfile << "    \"core_types\": [";
@@ -2706,20 +2930,8 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
     }
     outfile << "\n  },\n";
 
-    // Per-stream raw records. Flat array of tuples — compact at scale (a real
-    // PA trace has ~100K records, and per-field JSON keys would dominate the
-    // file size). Column order is documented in the schema comment at the top
-    // of swimlane_converter.py's v2 reader.
-    //
-    //   aicore_tasks: [core_id, task_token, reg_task_id, start_cycles, end_cycles, receive_to_start_cycles,
-    //                  run_epoch]
-    //   scheduler_tasks.records: [core_id, reg_task_id, dispatch_cycles, finish_cycles, run_epoch]
-    //
-    // `run_epoch` is the trailing column on every per-task row and the join key's
-    // first component: reg_task_id restarts at 0 each run, so (core_id,
-    // reg_task_id) alone collides across runs sharing one file. A row whose epoch
-    // is absent is a pre-identity capture, not epoch 0 — the reader distinguishes
-    // by column count, never by value.
+    // A file owns one execution. Within it (core_id, reg_task_id) joins
+    // the compact task rows. Calendar appends block index and block count.
     {
         // copy_aicore_buffer already drops r.start_time == 0 slots when
         // collecting from the device side, so no defensive filter here.
@@ -2731,12 +2943,17 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
             bool first = true;
             size_t total = 0;
             for (size_t core_idx = 0; core_idx < data.aicore_records.size(); core_idx++) {
-                for (const auto &collected : data.aicore_records[core_idx]) {
-                    const ChipSwimlaneAicoreTaskRecord &r = collected.record;
+                for (const auto &r : data.aicore_records[core_idx]) {
                     if (!first) outfile << ",";
                     outfile << "\n    [" << core_idx << ", " << TaskId::to_uint64(r.task_token) << ", " << r.reg_task_id
-                            << ", " << r.start_time << ", " << r.end_time << ", " << r.receive_to_start_cycles << ", "
-                            << collected.run_epoch << "]";
+                            << ", " << r.start_time << ", " << r.end_time << ", ";
+                    if constexpr (calendar) {
+                        outfile << "0, " << (r.percounter_block_shape & 0xffffU) << ", "
+                                << (r.percounter_block_shape >> 16);
+                    } else {
+                        outfile << r.receive_to_start_cycles;
+                    }
+                    outfile << "]";
                     first = false;
                     total++;
                 }
@@ -2746,14 +2963,14 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
             LOG_INFO("  aicore_tasks: %zu records", total);
         }
     }
-    if (execution_identity_extension != nullptr) {
-        outfile << ",\n  \"aicore_execution_identities\": " << *execution_identity_extension;
+    if (const auto *graphs = extension(ChipSwimlaneExtensionSection::GraphInstances))
+        outfile << ",\n  \"graph_instances\": " << *graphs;
+    if (const auto *ranges = extension(ChipSwimlaneExtensionSection::CalendarTaskIdRanges)) {
+        outfile << ",\n  \"" << chip_swimlane_extension_section_name(ChipSwimlaneExtensionSection::CalendarTaskIdRanges)
+                << "\": " << *ranges;
     }
-    if (protocol_extension != nullptr) {
-        outfile << ",\n  \"aicore_protocol\": " << *protocol_extension;
-    }
-    if (const auto *task_events = extension(ChipSwimlaneExtensionSection::PercounterTaskEvents)) {
-        outfile << ",\n  \"" << chip_swimlane_extension_section_name(ChipSwimlaneExtensionSection::PercounterTaskEvents)
+    if (const auto *task_events = extension(ChipSwimlaneExtensionSection::CalendarTaskEvents)) {
+        outfile << ",\n  \"" << chip_swimlane_extension_section_name(ChipSwimlaneExtensionSection::CalendarTaskEvents)
                 << "\": " << *task_events;
     }
     if (data.level >= ChipSwimlaneLevel::SCHEDULE_TIMING) {
@@ -2762,28 +2979,21 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
         if (scheduler_tasks_extension != nullptr) {
             outfile << *scheduler_tasks_extension;
         } else {
-            // The native A5 HBG owner publishes execution identities for this
-            // run. Its staged timing uses the AICPU pool only as transport;
-            // legacy scheduling and recorded windows retain their own contract.
-            const bool aicore_scheduler =
-                std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph" && execution_identity_extension != nullptr;
-            outfile << "{\n    \"producer\": \"" << (aicore_scheduler ? "aicore" : "aicpu")
-                    << "\",\n    \"records\": [";
+            outfile << "{\n    \"producer\": \"aicpu\",\n    \"records\": [";
             bool first = true;
             size_t total = 0;
             for (size_t core_idx = 0; core_idx < data.perf_records.size(); core_idx++) {
-                for (const auto &collected : data.perf_records[core_idx]) {
-                    const ChipSwimlaneAicpuTaskRecord &r = collected.record;
+                for (const auto &r : data.perf_records[core_idx]) {
                     if (!first) outfile << ",";
                     outfile << "\n    [" << core_idx << ", " << r.reg_task_id << ", " << r.dispatch_time << ", "
-                            << r.finish_time << ", " << collected.run_epoch << "]";
+                            << r.finish_time << "]";
                     first = false;
                     total++;
                 }
             }
             if (!first) outfile << "\n    ";
             outfile << "]\n  }";
-            LOG_INFO("  scheduler_tasks: %zu %s records", total, aicore_scheduler ? "AICore" : "AICPU");
+            LOG_INFO("  scheduler_tasks: %zu AICPU records", total);
         }
     }
 
@@ -2804,13 +3014,11 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
             for (size_t t = 0; t < orch_lanes; t++) {
                 outfile << "    [";
                 bool first = true;
-                for (const auto &collected : data.orch_phase_records[t]) {
-                    const ChipSwimlaneAicpuOrchPhaseRecord &pr = collected.record;
+                for (const auto &pr : data.orch_phase_records[t]) {
                     if (!first) outfile << ",";
                     outfile << "\n      {\"submit_idx\": " << pr.submit_idx
                             << ", \"task_id\": " << TaskId::to_uint64(pr.task_id)
-                            << ", \"start_cycles\": " << pr.start_time << ", \"end_cycles\": " << pr.end_time
-                            << ", \"run_epoch\": " << collected.run_epoch << "}";
+                            << ", \"start_cycles\": " << pr.start_time << ", \"end_cycles\": " << pr.end_time << "}";
                     first = false;
                 }
                 if (!first) outfile << "\n    ";
@@ -2820,6 +3028,9 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
             }
             outfile << "  ]";
         }
+    }
+    if (data.level >= ChipSwimlaneLevel::SCHED_PHASES ||
+        (data.device_execution_ends && data.host_phase_records_present)) {
         if (!data.host_submit_records.empty()) {
             outfile << ",\n  \"host_orchestrator_phases\": [[";
             bool first = true;
@@ -2998,7 +3209,7 @@ int ChipSwimlaneCollector::finalize(
     collected_sched_phase_records_.clear();
     collected_orch_phase_records_.clear();
     reset_host_phase_records();
-    for (EpochStore &slot_store : epoch_stores_) {
+    for (RecordingStore &slot_store : recording_stores_) {
         slot_store.perf.clear();
         slot_store.aicore.clear();
         slot_store.sched_phase.clear();
@@ -3016,13 +3227,13 @@ int ChipSwimlaneCollector::finalize(
     aicore_skipped_bad_core_ = 0;
     aicore_foreign_identity_ = 0;
     // The region this identity was armed against is gone.
-    armed_run_epoch_ = 0;
+    armed_recording_key_ = 0;
     // And so is every bank inside it, including the ones withdrawn from service:
     // what made a quarantined bank unsafe was a producer writing into storage
     // that no longer exists, so a reinitialized collector starts with all of
     // them again rather than inheriting a permanently narrowed capacity.
     for (int bank = 0; bank < PLATFORM_RUN_TERMINAL_BANKS; ++bank) {
-        bank_epoch_[bank] = 0;
+        bank_key_[bank] = 0;
         bank_quarantined_[bank] = false;
     }
     // Read out of the same region, so it goes with it.
@@ -3048,15 +3259,15 @@ int ChipSwimlaneCollector::finalize(
 // claim. The boundary drains no pipeline and wipes no record store, so a
 // predecessor's buffers keep arriving into a store of its own.
 //
-// Threads: the runtime thread opens and closes epochs, the drain owners
-// capture the per-queue cut, the collector shards copy into the epoch their
+// Threads: the runtime thread opens and closes recordings, the drain owners
+// capture the per-queue cut, the collector shards copy into the recording their
 // buffer names, and one writer seals and publishes. The writer
 // never waits on a caller, which is what keeps the capacity backstop free of a
 // cycle.
 
 namespace {
 
-// Bounded, monotonic artifact-directory identity. A process-local run epoch repeats
+// Bounded, monotonic artifact-directory identity. A service-local sequence repeats
 // across processes, so the directory reservation below is what actually makes
 // an artifact path unique; this only labels the file's contents.
 std::atomic<uint64_t> g_artifact_dir_seq{0};
@@ -3064,9 +3275,9 @@ std::atomic<uint64_t> g_artifact_dir_seq{0};
 }  // namespace
 
 size_t ChipSwimlaneCollector::retained_run_fixed_bytes() const {
-    // Everything an admitted epoch holds whose size a platform maximum already
+    // Everything an admitted recording holds whose size a platform maximum already
     // bounds, plus an allowance for the three paths a run, its reserved
-    // directory and its writer keep. Reserved rather than charged, so an epoch
+    // directory and its writer keep. Reserved rather than charged, so a recording
     // that has been admitted can never be refused the storage its own artifact
     // needs — a refusal there could only answer by omitting metadata the file is
     // not readable without.
@@ -3091,24 +3302,24 @@ size_t ChipSwimlaneCollector::retained_fixed_overhead() const {
     const size_t shards = static_cast<size_t>(manager_.shard_count() > 0 ? manager_.shard_count() : 1);
     const size_t instances = static_cast<size_t>(num_aicore_) + static_cast<size_t>(PLATFORM_MAX_AICPU_THREADS);
     // Two record classes per instance group, one vector header each, in every
-    // slot; plus the per-shard counters, the per-shard epoch views (a shard
+    // slot; plus the per-shard counters, the per-shard recording views (a shard
     // holds its current view and, across one refresh, the new one), the
     // permanent error summary, each slot's bounded run metadata, and the
     // writer's scratch.
     //
     // Four of these scale with how many runs this collector may hold, so a
     // collector left at the default reserves what it always did. `views` does
-    // not: `ShardEpochView` carries its entry array inline, sized to the module
+    // not: `ShardRecordingView` carries its entry array inline, sized to the module
     // ceiling, so its figure rises by one entry per shard view whatever the
     // active limit is. The remaining three are constants.
-    const size_t epochs = active_epoch_limit_;
-    const size_t skeleton = epochs * shards * 2 * instances * sizeof(std::vector<CollectedRecord<int>>);
-    const size_t counters = epochs * shards * sizeof(CollectorShardCounters);
-    const size_t views = (2 * shards + 1) * sizeof(ShardEpochView);
-    const size_t buckets = epochs * sizeof(EpochBucket);
+    const size_t recordings = active_epoch_limit_;
+    const size_t skeleton = recordings * shards * 2 * instances * sizeof(std::vector<ChipSwimlaneAicoreTaskRecord>);
+    const size_t counters = recordings * shards * sizeof(CollectorShardCounters);
+    const size_t views = (2 * shards + 1) * sizeof(ShardRecordingView);
+    const size_t buckets = recordings * sizeof(RecordingBucket);
     const size_t tombstones = simpler::dfx::runs::kMaxTombstones * sizeof(uint64_t);
-    const size_t epoch_metadata = epochs * retained_run_fixed_bytes();
-    return skeleton + counters + views + buckets + tombstones + epoch_metadata + sizeof(run_errors_) +
+    const size_t recording_metadata = recordings * retained_run_fixed_bytes();
+    return skeleton + counters + views + buckets + tombstones + recording_metadata + sizeof(run_errors_) +
            simpler::dfx::runs::kWriterScratchBytes;
 }
 
@@ -3153,8 +3364,8 @@ bool ChipSwimlaneCollector::set_retained_epoch_limit(size_t limit) {
     // moment: the checks are what establish the moment, not a convention.
     if (limit < simpler::dfx::runs::kMaxOpenEpochs || limit > ChipSwimlaneModule::kMaxOpenEpochs) {
         LOG_ERROR(
-            "ChipSwimlane: retained epoch limit %zu is outside [%zu, %zu]", limit, simpler::dfx::runs::kMaxOpenEpochs,
-            ChipSwimlaneModule::kMaxOpenEpochs
+            "ChipSwimlane: retained recording limit %zu is outside [%zu, %zu]", limit,
+            simpler::dfx::runs::kMaxOpenEpochs, ChipSwimlaneModule::kMaxOpenEpochs
         );
         return false;
     }
@@ -3162,17 +3373,17 @@ bool ChipSwimlaneCollector::set_retained_epoch_limit(size_t limit) {
     // mean somebody is already reading the table this would resize.
     if (is_initialized() || collector_threads_started() || writer_thread_.joinable() ||
         retained_ready_.load(std::memory_order_acquire)) {
-        LOG_ERROR("ChipSwimlane: retained epoch limit cannot change once the collector is in use");
+        LOG_ERROR("ChipSwimlane: retained recording limit cannot change once the collector is in use");
         return false;
     }
     {
         // Nothing may be held even if the three tests above were somehow
         // passed by a collector torn down out of order: a slot that is not
         // Free owns records, an identity and possibly a cut.
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         for (const auto &bucket : retained_runs_) {
-            if (bucket.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Free)) {
-                LOG_ERROR("ChipSwimlane: retained epoch limit cannot change while a run is held");
+            if (bucket.state.load(std::memory_order_acquire) != static_cast<int>(RecordingState::Free)) {
+                LOG_ERROR("ChipSwimlane: retained recording limit cannot change while a run is held");
                 return false;
             }
         }
@@ -3182,7 +3393,7 @@ bool ChipSwimlaneCollector::set_retained_epoch_limit(size_t limit) {
     return true;
 }
 
-bool ChipSwimlaneCollector::ensure_retained_runs_ready(const std::string &output_root) {
+bool ChipSwimlaneCollector::ensure_retained_runs_ready() {
     if (retained_ready_.load(std::memory_order_acquire)) return true;
     if (shm_host_ == nullptr) {
         LOG_ERROR("ChipSwimlane: collector is not initialized, so it can retain no runs");
@@ -3197,17 +3408,6 @@ bool ChipSwimlaneCollector::ensure_retained_runs_ready(const std::string &output
         LOG_ERROR(
             "ChipSwimlane: refused to retain runs, an earlier buffer release did not report success and its paired "
             "occupancy cannot be established"
-        );
-        return false;
-    }
-    // The per-epoch reservation covers a path of at most this length, and an
-    // artifact name is that run's reserved directory plus a bounded suffix.
-    // Checked again per run in `run_begin`, because each run reserves under its
-    // own prefix and this one only sees the first.
-    if (output_root.size() + 64 > simpler::dfx::runs::kPathAllowanceBytes) {
-        LOG_ERROR(
-            "ChipSwimlane: output root of %zu bytes exceeds the %zu byte path allowance", output_root.size(),
-            simpler::dfx::runs::kPathAllowanceBytes
         );
         return false;
     }
@@ -3244,10 +3444,10 @@ bool ChipSwimlaneCollector::ensure_retained_runs_ready(const std::string &output
     for (auto &t : tombstones_)
         t.store(0, std::memory_order_relaxed);
     for (size_t slot = 0; slot < active_epoch_limit_; slot++) {
-        retained_runs_[slot].state.store(static_cast<int>(EpochState::Free), std::memory_order_relaxed);
-        retained_runs_[slot].epoch.store(0, std::memory_order_relaxed);
+        retained_runs_[slot].state.store(static_cast<int>(RecordingState::Free), std::memory_order_relaxed);
+        retained_runs_[slot].recording_key.store(0, std::memory_order_relaxed);
         retained_runs_[slot].charged_bytes.store(0, std::memory_order_relaxed);
-        reset_epoch_store(slot, /*reset_merged_view=*/slot == 0);
+        reset_recording_store(slot, /*reset_merged_view=*/slot == 0);
     }
     set_drain_quantum(simpler::dfx::runs::kDrainQuantum);
     // Armed before the first run is admitted, not at the first cut: a target is
@@ -3282,16 +3482,13 @@ bool ChipSwimlaneCollector::ensure_retained_runs_ready(const std::string &output
         // and against runs that never saw them. It happens exactly once -- the
         // latch guards it -- so no later disable and re-enable can erase a loss
         // recorded under retention.
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         if (!ever_retained_.load(std::memory_order_relaxed)) {
             unattributable_handoffs_.store(0, std::memory_order_relaxed);
             ever_retained_.store(true, std::memory_order_release);
         }
     }
-    LOG_INFO(
-        "ChipSwimlane: retaining runs under %s, budget %zu B (fixed %zu B)", output_root.c_str(),
-        retained_budget_bytes_, fixed
-    );
+    LOG_INFO("ChipSwimlane: retaining runs, budget %zu B (fixed %zu B)", retained_budget_bytes_, fixed);
     return true;
 }
 
@@ -3325,7 +3522,7 @@ void ChipSwimlaneCollector::start_run_writer() {
 void ChipSwimlaneCollector::stop_run_writer() {
     if (!writer_thread_.joinable()) return;
     {
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         writer_running_.store(false, std::memory_order_release);
         progress_++;
     }
@@ -3341,7 +3538,7 @@ void ChipSwimlaneCollector::finish_retained_runs() {
     // shards' acknowledgement, and those are still running. `stop()` joins the
     // writer; `finalize()` frees.
     {
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         close_watermark_.store(UINT64_MAX, std::memory_order_release);
         progress_++;
     }
@@ -3372,13 +3569,13 @@ void ChipSwimlaneCollector::release_retained_run_resources() {
     // writing. `release_deferred_run_storage()` is the only place that may
     // touch it, and it runs from the same `finalize()` after the joins.
     for (size_t slot = 0; slot < retained_runs_.size(); slot++) {
-        if (retained_runs_[slot].state.load(std::memory_order_acquire) == static_cast<int>(EpochState::Free)) {
+        if (retained_runs_[slot].state.load(std::memory_order_acquire) == static_cast<int>(RecordingState::Free)) {
             continue;
         }
         release_deferred_.store(true, std::memory_order_release);
         LOG_WARN(
             "ChipSwimlane: run %lu storage is held until the collector threads are joined",
-            static_cast<unsigned long>(retained_runs_[slot].epoch.load(std::memory_order_acquire))
+            static_cast<unsigned long>(retained_runs_[slot].recording_key.load(std::memory_order_acquire))
         );
     }
     host_budget_.close();
@@ -3389,10 +3586,10 @@ void ChipSwimlaneCollector::release_retained_run_resources() {
 void ChipSwimlaneCollector::release_deferred_run_storage() {
     if (!release_deferred_.exchange(false, std::memory_order_acq_rel)) return;
     for (size_t slot = 0; slot < retained_runs_.size(); slot++) {
-        if (retained_runs_[slot].state.load(std::memory_order_acquire) == static_cast<int>(EpochState::Free)) {
+        if (retained_runs_[slot].state.load(std::memory_order_acquire) == static_cast<int>(RecordingState::Free)) {
             continue;
         }
-        reset_epoch_store(slot, /*reset_merged_view=*/false);
+        reset_recording_store(slot, /*reset_merged_view=*/false);
         release_run_slot(slot);
     }
 }
@@ -3402,6 +3599,17 @@ void ChipSwimlaneCollector::note_host_state_incomplete() {
     host_state_incomplete_ = true;
 }
 
+void ChipSwimlaneCollector::note_host_state_incomplete(uint64_t key) {
+    std::lock_guard<std::mutex> lock(retained_mu_);
+    const int found = find_run_slot(key);
+    if (found < 0) return;
+    auto &bucket = retained_runs_[static_cast<size_t>(found)];
+    if (bucket.state.load(std::memory_order_acquire) == static_cast<int>(RecordingState::Admitting) &&
+        !bucket.host_inputs_closed) {
+        bucket.admission_metadata_complete = false;
+    }
+}
+
 void ChipSwimlaneCollector::publish_fatal(const char *reason) {
     if (reason == nullptr) reason = "unnamed";
     bool first = false;
@@ -3409,7 +3617,7 @@ void ChipSwimlaneCollector::publish_fatal(const char *reason) {
         // The flag is published under the same mutex a capacity or flush waiter
         // holds across its check and its wait, so a fatal cannot land in the
         // window between them and leave that waiter asleep for good.
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         if (!fatal_.load(std::memory_order_relaxed)) {
             fatal_.store(true, std::memory_order_release);
             first = true;
@@ -3424,7 +3632,7 @@ void ChipSwimlaneCollector::publish_fatal(const char *reason) {
         progress_++;
     }
     // Recorded in the permanent summary, not only in the flag: a writer that
-    // died before sealing anything leaves no epoch-scoped verdict, and a flush
+    // died before sealing anything leaves no recording-scoped verdict, and a flush
     // that tested only those rows would call that a clean collector. The
     // summary writes through snprintf into its own fixed buffer, so it needs
     // nothing this path may be out of.
@@ -3449,7 +3657,7 @@ void ChipSwimlaneCollector::note_boundary_close_failed() {
     // A fixed reason, not a composed one: the caller reaches here from a
     // publication that already failed, so nothing a waiter reads may depend on
     // building a string.
-    static constexpr const char *kReason = "a run boundary could not close its epoch";
+    static constexpr const char *kReason = "a run boundary could not close its recording";
     publish_fatal(kReason);
 }
 
@@ -3458,7 +3666,7 @@ void ChipSwimlaneCollector::set_fatal(const std::string &reason) { publish_fatal
 void ChipSwimlaneCollector::note_transport_progress() {
     if (!retained_ready_.load(std::memory_order_acquire)) return;
     {
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         progress_++;
     }
     retained_cv_.notify_all();
@@ -3470,15 +3678,16 @@ bool ChipSwimlaneCollector::charge_run_bytes(size_t slot, size_t bytes) {
     if (bytes == 0) return true;
     if (slot >= retained_runs_.size()) return false;
     if (!host_budget_.charge(bytes)) {
-        EpochBucket &bucket = retained_runs_[slot];
-        // Withdraw retention for the rest of this epoch rather than blocking
+        RecordingBucket &bucket = retained_runs_[slot];
+        // Withdraw retention for the rest of this recording rather than blocking
         // this shard: a shard parked here is a shard that cannot acknowledge a
         // reference release, which is exactly what the publisher is waiting
         // for. Receipts keep counting and the verdict reports the loss.
         if (bucket.retain.exchange(false, std::memory_order_acq_rel)) {
             LOG_WARN(
                 "ChipSwimlane: run %lu stops retaining records — %zu B would exceed the %zu B budget",
-                static_cast<unsigned long>(bucket.epoch.load(std::memory_order_acquire)), bytes, host_budget_.limit()
+                static_cast<unsigned long>(bucket.recording_key.load(std::memory_order_acquire)), bytes,
+                host_budget_.limit()
             );
         }
         return false;
@@ -3490,7 +3699,7 @@ bool ChipSwimlaneCollector::charge_run_bytes(size_t slot, size_t bytes) {
 void ChipSwimlaneCollector::credit_run_bytes(size_t slot, size_t bytes) {
     if (bytes == 0 || slot >= retained_runs_.size()) return;
     host_budget_.credit(bytes);
-    EpochBucket &bucket = retained_runs_[slot];
+    RecordingBucket &bucket = retained_runs_[slot];
     size_t held = bucket.charged_bytes.load(std::memory_order_acquire);
     while (true) {
         const size_t next = bytes > held ? 0 : held - bytes;
@@ -3547,26 +3756,27 @@ bool ChipSwimlaneCollector::read_shm_field(const volatile void *host_field, void
     return profiling_copy_from_device(dst, dev_field, size) == 0;
 }
 
-int ChipSwimlaneCollector::find_run_slot(uint64_t run_epoch) const {
+int ChipSwimlaneCollector::find_run_slot(uint64_t recording_key) const {
     for (size_t slot = 0; slot < active_epoch_limit_; slot++) {
-        if (retained_runs_[slot].state.load(std::memory_order_acquire) == static_cast<int>(EpochState::Free)) {
+        if (retained_runs_[slot].state.load(std::memory_order_acquire) == static_cast<int>(RecordingState::Free)) {
             continue;
         }
-        if (retained_runs_[slot].epoch.load(std::memory_order_acquire) == run_epoch) return static_cast<int>(slot);
+        if (retained_runs_[slot].recording_key.load(std::memory_order_acquire) == recording_key)
+            return static_cast<int>(slot);
     }
     return -1;
 }
 
-bool ChipSwimlaneCollector::run_is_tombstoned(uint64_t run_epoch) const {
+bool ChipSwimlaneCollector::run_is_tombstoned(uint64_t recording_key) const {
     for (const auto &t : tombstones_) {
-        if (t.load(std::memory_order_relaxed) == run_epoch) return true;
+        if (t.load(std::memory_order_relaxed) == recording_key) return true;
     }
     return false;
 }
 
-void ChipSwimlaneCollector::record_run_tombstone(uint64_t run_epoch) {
+void ChipSwimlaneCollector::record_run_tombstone(uint64_t recording_key) {
     const size_t cursor = tombstone_cursor_.fetch_add(1, std::memory_order_relaxed);
-    tombstones_[cursor % tombstones_.size()].store(run_epoch, std::memory_order_relaxed);
+    tombstones_[cursor % tombstones_.size()].store(recording_key, std::memory_order_relaxed);
 }
 
 void ChipSwimlaneCollector::bump_control_view() {
@@ -3574,24 +3784,39 @@ void ChipSwimlaneCollector::bump_control_view() {
     // shard reads the control epoch before refreshing, so an ack can never
     // describe a view taken before this change.
     if (!request_run_reference_release(simpler::dfx::runs::kControlAckBudgetMs)) {
-        set_fatal("a collector shard did not acknowledge the epoch table in time");
+        set_fatal("a collector shard did not acknowledge the recording table in time");
     }
 }
 
 bool ChipSwimlaneCollector::run_begin(
-    uint64_t run_epoch, const std::string &output_prefix, ChipSwimlaneLevel level, const CoreType *core_types,
+    uint64_t recording_key, const std::string &output_prefix, ChipSwimlaneLevel level, const CoreType *core_types,
     int core_type_count, bool host_orchestrated, const NativeRunArtifactIdentity *artifact_identity,
     simpler::dfx::runs::AdmissionRefusal *why
 ) {
     if (!retain_across_runs_ && !retained_ready_.load(std::memory_order_acquire)) return false;
     return begin_run_window(
-        run_epoch, output_prefix, level, core_types, core_type_count, host_orchestrated, artifact_identity, why, nullptr
+        recording_key, output_prefix, level, core_types, core_type_count, host_orchestrated, artifact_identity, why,
+        nullptr
+    );
+}
+
+bool ChipSwimlaneCollector::run_begin_execution(
+    uint64_t key, const std::string &output_prefix, ChipSwimlaneLevel level, const CoreType *core_types,
+    int core_type_count, bool host_orchestrated, const NativeRunArtifactIdentity *artifact_identity,
+    simpler::dfx::runs::AdmissionRefusal *why, simpler::dfx::HostInvocation host_invocation
+) {
+    if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Fatal;
+    if (!simpler::dfx::ExecutionService::is_recording_key(key)) return false;
+    return begin_run_window(
+        key, output_prefix, level, core_types, core_type_count, host_orchestrated, artifact_identity, why, nullptr,
+        nullptr, host_invocation
     );
 }
 
 bool ChipSwimlaneCollector::begin_recorded_window(
-    uint64_t run_epoch, const RunExport &metadata, const CoreType *core_types, int core_type_count,
-    const simpler::dfx::HostPhaseRecordStore *host_records, simpler::dfx::runs::AdmissionRefusal *why
+    uint64_t recording_key, const RunExport &metadata, const CoreType *core_types, int core_type_count,
+    const simpler::dfx::HostPhaseRecordStore *host_records, simpler::dfx::runs::AdmissionRefusal *why,
+    simpler::dfx::RecordingOutput output
 ) {
     if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Fatal;
     if (metadata.num_aicore < 0 || metadata.num_aicore > num_aicore_ ||
@@ -3611,48 +3836,52 @@ bool ChipSwimlaneCollector::begin_recorded_window(
     }
     if (core_type_count < 0 || core_type_count > num_aicore_) return false;
     return begin_run_window(
-        run_epoch, metadata.output_prefix, metadata.level, core_types, core_type_count, metadata.host_orchestrated,
-        &metadata.artifact_identity, why, &metadata, host_records
+        recording_key, metadata.output_prefix, metadata.level, core_types, core_type_count, metadata.host_orchestrated,
+        &metadata.artifact_identity, why, &metadata, host_records, {}, std::move(output)
     );
 }
 
 bool ChipSwimlaneCollector::begin_run_window(
-    uint64_t run_epoch, const std::string &output_prefix, ChipSwimlaneLevel level, const CoreType *core_types,
+    uint64_t recording_key, const std::string &output_prefix, ChipSwimlaneLevel level, const CoreType *core_types,
     int core_type_count, bool host_orchestrated, const NativeRunArtifactIdentity *artifact_identity,
     simpler::dfx::runs::AdmissionRefusal *why, const RunExport *recorded_metadata,
-    const simpler::dfx::HostPhaseRecordStore *host_records
+    const simpler::dfx::HostPhaseRecordStore *host_records, simpler::dfx::HostInvocation host_invocation,
+    simpler::dfx::RecordingOutput output
 ) {
     if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Fatal;
+    const bool device_execution_ends = simpler::dfx::ExecutionService::is_recording_key(recording_key);
+    if (recorded_metadata != nullptr && recorded_metadata->device_execution_ends != device_execution_ends) {
+        return false;
+    }
     std::error_code path_error;
     const auto absolute_root = std::filesystem::absolute(output_prefix, path_error);
     if (path_error) return false;
     const auto resolved_root = std::filesystem::weakly_canonical(absolute_root, path_error);
     if (path_error) return false;
     const std::string frozen_prefix = resolved_root.string();
-    if (!ensure_retained_runs_ready(frozen_prefix)) return false;
-    // Refused before a slot is claimed or a byte copied: the path an admitted
-    // run retains is reserved, not charged, so a prefix the reservation
-    // cannot hold has to be turned away here rather than discovered later by a
-    // charge that would have to keep what it could not pay for.
-    //
-    // The allowance has to cover the appended suffix too, not just the prefix:
-    // this run's artifact is `<prefix>/swimlane-<k>/records_e<epoch>.json`, so
-    // 64 bytes of headroom is what makes every later path reservable.
-    if (frozen_prefix.size() + 64 > simpler::dfx::runs::kPathAllowanceBytes) {
+    // The fixed per-run budget includes the longest temporary file path.
+    constexpr size_t digits = std::numeric_limits<uint64_t>::digits10 + 1;
+    constexpr size_t execution_suffix = sizeof("/execution_/chip_swimlane_records.json.tmp") + digits;
+    constexpr size_t recording_suffix = sizeof("/recording_") - 1 + digits;
+    const size_t suffix = device_execution_ends ? execution_suffix + (recorded_metadata ? recording_suffix : 0) :
+                                                  sizeof("/swimlane-4095/records_e.json.tmp") + digits;
+    if (frozen_prefix.size() + suffix > simpler::dfx::runs::kPathAllowanceBytes) {
         LOG_ERROR(
             "ChipSwimlane: run %lu refused, its output prefix of %zu bytes exceeds the %zu byte allowance",
-            static_cast<unsigned long>(run_epoch), frozen_prefix.size(), simpler::dfx::runs::kPathAllowanceBytes
+            static_cast<unsigned long>(recording_key), frozen_prefix.size(), simpler::dfx::runs::kPathAllowanceBytes
         );
         return false;
     }
-    // This run's own artifact directory, reserved under its own prefix before a
-    // slot is claimed or a byte charged, and owned by this run alone: no other
-    // run publishes into it, so withdrawing this one can give it back without
-    // asking what anybody else is doing. Held locally until it is installed on
-    // the bucket, so every refusal below gives it back and nothing else owns
-    // it; from installation on it is the bucket's.
+    if (!ensure_retained_runs_ready()) return false;
+    // A shared recording directory belongs to the DFX service. Only the
+    // collector's own reservation may be removed on admission failure.
     std::string reserved_dir;
-    if (!reserve_artifact_directory(frozen_prefix, &reserved_dir)) return false;
+    if (!device_execution_ends) {
+        if (!reserve_artifact_directory(frozen_prefix, &reserved_dir)) return false;
+    } else if (recorded_metadata && !output) {
+        output = simpler::dfx::RecordingOutput(resolved_root);
+    }
+    const bool direct_destination = !device_execution_ends && !retain_across_runs_ && !recorded_metadata;
     // Given back by `rmdir` alone, never recursively and never by unlinking a
     // file: nothing has published into it yet, and anything that has is not
     // this reservation's to remove.
@@ -3677,14 +3906,17 @@ bool ChipSwimlaneCollector::begin_run_window(
         // granted a slot by that decision; a refusal is reported so the caller
         // can park outside both locks and re-attempt.
         if (fatal_.load(std::memory_order_acquire)) {
-            LOG_ERROR("ChipSwimlane: run %lu refused, the collector is fatal", static_cast<unsigned long>(run_epoch));
+            LOG_ERROR(
+                "ChipSwimlane: run %lu refused, the collector is fatal", static_cast<unsigned long>(recording_key)
+            );
             discard_reservation();
             return false;
         }
-        if (!retain_across_runs_ && recorded_metadata == nullptr) {
+        if (device_execution_ends && find_run_slot(recording_key) >= 0) return false;
+        if (direct_destination) {
             for (const auto &existing : retained_runs_) {
-                if (existing.state.load(std::memory_order_acquire) == static_cast<int>(EpochState::Free)) continue;
-                if (existing.pending.legacy_destination && existing.pending.output_prefix == frozen_prefix) {
+                if (existing.state.load(std::memory_order_acquire) == static_cast<int>(RecordingState::Free)) continue;
+                if (existing.pending.direct_destination && existing.pending.output_prefix == frozen_prefix) {
                     if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Capacity;
                     discard_reservation();
                     return false;
@@ -3693,7 +3925,7 @@ bool ChipSwimlaneCollector::begin_run_window(
         }
         bool found = false;
         for (size_t i = 0; i < active_epoch_limit_; i++) {
-            if (retained_runs_[i].state.load(std::memory_order_acquire) == static_cast<int>(EpochState::Free)) {
+            if (retained_runs_[i].state.load(std::memory_order_acquire) == static_cast<int>(RecordingState::Free)) {
                 slot = i;
                 found = true;
                 break;
@@ -3703,22 +3935,24 @@ bool ChipSwimlaneCollector::begin_run_window(
             if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Capacity;
             LOG_ERROR(
                 "ChipSwimlane: run %lu refused, every retained bucket is still unpublished",
-                static_cast<unsigned long>(run_epoch)
+                static_cast<unsigned long>(recording_key)
             );
             discard_reservation();
             return false;
         }
 
-        EpochBucket &bucket = retained_runs_[slot];
+        RecordingBucket &bucket = retained_runs_[slot];
         auto admission_guard = RAIIScopeGuard([&] {
             bucket.pending = RunExport{};
+            bucket.output = {};
             if (!bucket.artifact_dir.empty()) (void)::rmdir(bucket.artifact_dir.c_str());
             bucket.artifact_dir.clear();
             host_budget_.credit(bucket.charged_bytes.exchange(0, std::memory_order_acq_rel));
-            bucket.epoch.store(0, std::memory_order_release);
-            std::lock_guard<std::mutex> loss_lock(bucket.loss_mu);
+            bucket.recording_key.store(0, std::memory_order_release);
+            std::scoped_lock loss_lock(bucket.loss_mu);
             bucket.loss_state = LossState::Free;
-            bucket.loss_epoch = 0;
+            bucket.loss_key = 0;
+            bucket.device_execution_ends = false;
         });
         {
             // The identity this bucket's loss is charged against moves to the
@@ -3727,24 +3961,29 @@ bool ChipSwimlaneCollector::begin_run_window(
             // the predecessor before the reset or fails the identity check
             // after it. There is no state in which it can add to the
             // successor's figures.
-            std::lock_guard<std::mutex> loss_lk(bucket.loss_mu);
-            bucket.loss_epoch = run_epoch;
+            std::scoped_lock loss_lk(bucket.loss_mu);
+            bucket.loss_key = recording_key;
             bucket.loss_state = LossState::Open;
             bucket.transport_retired = 0;
             bucket.transport_retired_records = 0;
+            bucket.last_published_sequence = 0;
+            bucket.recorded_window = recorded_metadata != nullptr;
+            bucket.device_execution_ends = device_execution_ends;
         }
-        bucket.epoch.store(run_epoch, std::memory_order_release);
+        bucket.recording_key.store(recording_key, std::memory_order_release);
         bucket.retain.store(true, std::memory_order_relaxed);
         bucket.target_installed = false;
-        bucket.recorded_window = recorded_metadata != nullptr;
         bucket.cut_slot = -1;
         bucket.cut_request = 0;
         bucket.pending = RunExport{};
         bucket.pending.output_prefix = frozen_prefix;
         bucket.pending.level = level;
-        bucket.pending.armed_run_epoch = run_epoch;
+        bucket.pending.armed_recording_key = recording_key;
         bucket.pending.recorded_window = recorded_metadata != nullptr;
-        bucket.pending.legacy_destination = !retain_across_runs_ && recorded_metadata == nullptr;
+        bucket.pending.device_execution_ends = bucket.device_execution_ends;
+        bucket.pending.host_invocation = host_invocation;
+        bucket.host_inputs_closed = false;
+        bucket.pending.direct_destination = direct_destination;
         // The submission this run's records belong to, owned by the export the
         // writer publishes from. A caller with none to state leaves the
         // all-zero nonce, which is the only value a reader may not match on.
@@ -3754,13 +3993,14 @@ bool ChipSwimlaneCollector::begin_run_window(
         // The directory becomes the bucket's here, under the same lock that
         // installs the identity, so no exit after this point can leave it owned
         // by nobody.
+        bucket.output = std::move(output);
         bucket.artifact_dir = std::move(reserved_dir);
         reserved_dir.clear();
         bucket.terminal_ok = false;
         bucket.charged_bytes.store(0, std::memory_order_relaxed);
         bucket.verdict = simpler::dfx::runs::CollectionVerdict{};
         // After the charge ledger is zeroed and the verdict is initialized, or
-        // this epoch's first charge would be erased by its own reset and a
+        // this recording's first charge would be erased by its own reset and a
         // refusal recorded here would be overwritten a line later.
         //
         // This run's own metadata, from its own prepared runtime: the resident
@@ -3784,7 +4024,7 @@ bool ChipSwimlaneCollector::begin_run_window(
                 bucket.admission_metadata_complete = false;
                 LOG_ERROR(
                     "ChipSwimlane: run %lu publishes without its core types -- the %zu B budget cannot admit %zu B",
-                    static_cast<unsigned long>(run_epoch), host_budget_.limit(), core_type_bytes
+                    static_cast<unsigned long>(recording_key), host_budget_.limit(), core_type_bytes
                 );
             }
         }
@@ -3851,7 +4091,7 @@ bool ChipSwimlaneCollector::begin_run_window(
                 bucket.admission_metadata_complete = false;
             bucket.verdict.metadata_complete = bucket.admission_metadata_complete;
         }
-        reset_epoch_store(slot, /*reset_merged_view=*/false);
+        reset_recording_store(slot, /*reset_merged_view=*/false);
 
         // The per-run collector state a producer and an exporter both read.
         // Deliberately not `begin_run`: that clears the one record store, which
@@ -3861,38 +4101,39 @@ bool ChipSwimlaneCollector::begin_run_window(
         json_extensions_.fill({});
         // Host-side per-run state, cleared for the same reason the extensions
         // are. `run_close` copies whatever the collector holds into
-        // this epoch's metadata, and the collector holds one copy across every
+        // this recording's metadata, and the collector holds one copy across every
         // run it serves, so a run that produces none of it carries none rather
         // than its predecessor's. The vectors keep their capacity: the
         // metadata charge is taken from capacity and is conservative by
         // design, so carrying it forward can only over-charge.
         reset_host_phase_records();
         host_state_incomplete_ = false;
-        bucket.state.store(static_cast<int>(EpochState::Admitting), std::memory_order_release);
+        bucket.state.store(static_cast<int>(RecordingState::Admitting), std::memory_order_release);
+        if (bucket.pending.device_execution_ends) execution_end_windows_.fetch_add(1, std::memory_order_release);
         admission_guard.dismiss();
     }
     validate_run_pool();
-    // Every shard must see this epoch before the device can publish into it,
+    // Every shard must see this recording before the device can publish into it,
     // or its first buffers would be classified as belonging to no bucket.
     bump_control_view();
     return !fatal_.load(std::memory_order_acquire);
 }
 
 void ChipSwimlaneCollector::run_close(
-    uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped
+    uint64_t recording_key, bool device_execution_complete, bool device_producers_stopped
 ) {
     if (!retained_ready_.load(std::memory_order_acquire)) return;
-    const int found = find_run_slot(run_epoch);
+    const int found = find_run_slot(recording_key);
     if (found < 0) return;
     const size_t slot = static_cast<size_t>(found);
-    EpochBucket &bucket = retained_runs_[slot];
+    RecordingBucket &bucket = retained_runs_[slot];
 
     // Device-side capture, on the teardown thread, past this run's device
     // completion. A successor may already have launched and be producing into
     // the same ready queues; the cut's target stays sound because those queues
     // are FIFO and every entry this run will publish was queued before any of
     // the successor's. The terminal bank is this run's either way — a bank is
-    // held by the epoch that acquired it and is settled only by that epoch's
+    // held by the recording that acquired it and is settled only by that recording's
     // own close, so a successor cannot be holding the one resolved below.
     //
     // Every read below lands in this bucket's own storage. Nothing is written
@@ -3903,7 +4144,7 @@ void ChipSwimlaneCollector::run_close(
     // No scalar is taken here. The collector-wide counter has no identity and
     // the drain thread may retire a predecessor's hand-off long after that run
     // closed, so reading it at a run boundary charges whichever run happens to
-    // be closing. This epoch's own figure was accumulated by
+    // be closing. This recording's own figure was accumulated by
     // `on_handoff_retired`, from the identity each descriptor published.
     bool reads_ok = true;
     uint64_t total_device = 0;
@@ -3927,8 +4168,8 @@ void ChipSwimlaneCollector::run_close(
     // refusal after the copy could only answer by keeping storage the budget
     // said it could not pay for, or by freeing records whose readers have not
     // been released yet — neither of which the hard total bound survives.
-    const bool metadata_admitted = admit_run_metadata(slot);
-    // Three ways this epoch's metadata can fall short of its run: a budget that
+    const bool metadata_admitted = bucket.device_execution_ends || admit_run_metadata(slot);
+    // Three ways this recording's metadata can fall short of its run: a budget that
     // could not admit the caller-sized part at admission, one that could not
     // admit it at close, and a host-side publication that did not complete.
     // They settle the same way — the artifact carries what there is and says so
@@ -3937,8 +4178,12 @@ void ChipSwimlaneCollector::run_close(
     // recomputed: a sibling bucket publishing in between can credit enough for
     // the close's own charge to succeed, which would otherwise make this flag
     // claim completeness for a run whose core types were dropped.
-    bucket.verdict.metadata_complete =
-        bucket.admission_metadata_complete && metadata_admitted && !host_state_incomplete_;
+    {
+        std::lock_guard<std::mutex> lock(retained_mu_);
+        bucket.host_inputs_closed = true;
+        bucket.verdict.metadata_complete = bucket.admission_metadata_complete && metadata_admitted &&
+                                           (bucket.device_execution_ends || !host_state_incomplete_);
+    }
 
     ChipSwimlaneDataHeader *header = get_chip_swimlane_header(shm_host_);
     uint32_t num_orch_phase_threads = 0;
@@ -3957,10 +4202,10 @@ void ChipSwimlaneCollector::run_close(
     // launched last, so under an early-enqueued successor this close would
     // publish the successor's values as this run's. `run_begin` captured this
     // run's own at admission.
-    if (metadata_admitted) {
+    if (!bucket.device_execution_ends && metadata_admitted) {
         // `json_extensions` is deliberately not copied from the collector here.
         // A retained run's sections were charged and stored into this bucket by
-        // `set_json_extension` under this run's own epoch, because a publication
+        // `set_json_extension` under this run's own recording, because a publication
         // lands before the close and after a successor's admission; reading the
         // resident copy would publish whichever run last filled it.
         bucket.pending.host_submit_records = host_submit_records_;
@@ -3973,18 +4218,18 @@ void ChipSwimlaneCollector::run_close(
         bucket.pending.host_phase_submitted_tasks = host_phase_submitted_tasks_;
         bucket.pending.host_phase_total_records = host_phase_total_records_;
         bucket.pending.host_phase_dropped_records = host_phase_dropped_records_;
-    } else {
+    } else if (!metadata_admitted) {
         // Reported in the artifact rather than left to be inferred from a
-        // missing section. The records this epoch already holds are untouched:
+        // missing section. The records this recording already holds are untouched:
         // nothing may be freed before its readers are proved released.
         LOG_ERROR(
             "ChipSwimlane: run %lu publishes without its caller-sized metadata — the %zu B budget "
             "cannot admit it",
-            static_cast<unsigned long>(run_epoch), host_budget_.limit()
+            static_cast<unsigned long>(recording_key), host_budget_.limit()
         );
     }
     bucket.pending.sched_phase_dropped_records.assign(static_cast<size_t>(PLATFORM_MAX_AICPU_THREADS), 0);
-    for (int t = 0; t < PLATFORM_MAX_AICPU_THREADS; t++) {
+    for (int t = 0; !bucket.device_execution_ends && t < PLATFORM_MAX_AICPU_THREADS; t++) {
         ChipSwimlaneAicpuSchedPhasePool *state = get_sched_phase_buffer_state(shm_host_, t);
         uint32_t dropped = 0;
         if (!read_shm_field(&state->head.dropped_record_count, &dropped, sizeof(dropped))) {
@@ -3994,7 +4239,7 @@ void ChipSwimlaneCollector::run_close(
         bucket.pending.sched_phase_dropped_records[static_cast<size_t>(t)] = dropped;
     }
 
-    // The bank this run holds, by epoch. A retained run's snapshot is consumed
+    // The bank this run holds, by recording. A retained run's snapshot is consumed
     // into its own bucket rather than reported, and the bucket outlives the
     // bank — so that copy is this path's consumer proof and the bank is handed
     // on straight after it. A run that did not complete reads nothing, and then
@@ -4002,18 +4247,22 @@ void ChipSwimlaneCollector::run_close(
     // every producer proved stopped the bank is free and its contents are
     // discarded unread, and without that proof it is withdrawn, because a
     // producer may still be writing into it.
-    const int held_bank = run_terminal_bank_of(run_epoch);
+    const int held_bank = run_terminal_bank_of(recording_key);
     if (device_execution_complete) {
         if (held_bank >= 0) {
-            bucket.terminal = read_run_terminal_snapshot(static_cast<uint32_t>(held_bank), run_epoch);
+            bucket.terminal = read_run_terminal_snapshot(static_cast<uint32_t>(held_bank), recording_key);
             bucket.terminal_ok = bucket.terminal.transport_ok;
-            release_run_terminal_bank(run_epoch);
+            if (bucket.device_execution_ends && bucket.terminal_ok) {
+                const auto &dropped = bucket.terminal.scheduler_dropped_records;
+                bucket.pending.sched_phase_dropped_records.assign(dropped.begin(), dropped.end());
+            }
+            release_run_terminal_bank(recording_key);
         }
     } else if (held_bank >= 0) {
         if (device_producers_stopped) {
-            discard_run_terminal_bank(run_epoch);
+            discard_run_terminal_bank(recording_key);
         } else {
-            quarantine_run_terminal_bank(run_epoch);
+            quarantine_run_terminal_bank(recording_key);
         }
     }
 
@@ -4021,8 +4270,8 @@ void ChipSwimlaneCollector::run_close(
 }
 
 void ChipSwimlaneCollector::install_run_cut(size_t slot) {
-    EpochBucket &bucket = retained_runs_[slot];
-    const uint64_t run_epoch = bucket.epoch.load(std::memory_order_acquire);
+    RecordingBucket &bucket = retained_runs_[slot];
+    const uint64_t recording_key = bucket.recording_key.load(std::memory_order_acquire);
     // Arm the per-queue cut. Every buffer this run will ever publish is already
     // in a device ready queue at this instant, so each queue's target is finite
     // and a successor's later traffic cannot discharge it.
@@ -4030,21 +4279,21 @@ void ChipSwimlaneCollector::install_run_cut(size_t slot) {
     bucket.cut_slot = cut_arm(&request);
     bucket.cut_request = request;
     if (bucket.cut_slot < 0) {
-        LOG_WARN("ChipSwimlane: no cut slot for epoch %lu", static_cast<unsigned long>(run_epoch));
+        LOG_WARN("ChipSwimlane: no cut slot for recording %lu", static_cast<unsigned long>(recording_key));
     } else if (!cut_wait_for_ack(request, simpler::dfx::runs::kCutAckBudgetMs)) {
         LOG_WARN(
-            "ChipSwimlane: epoch %lu cut capture did not complete in %d ms", static_cast<unsigned long>(run_epoch),
-            simpler::dfx::runs::kCutAckBudgetMs
+            "ChipSwimlane: recording %lu cut capture did not complete in %d ms",
+            static_cast<unsigned long>(recording_key), simpler::dfx::runs::kCutAckBudgetMs
         );
     }
 
     {
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         bucket.target_installed = true;
         bucket.closed_at = std::chrono::steady_clock::now();
         uint64_t watermark = close_watermark_.load(std::memory_order_acquire);
-        if (watermark != UINT64_MAX && run_epoch > watermark) {
-            close_watermark_.store(run_epoch, std::memory_order_release);
+        if (watermark != UINT64_MAX && recording_key > watermark) {
+            close_watermark_.store(recording_key, std::memory_order_release);
         }
         progress_++;
     }
@@ -4052,28 +4301,28 @@ void ChipSwimlaneCollector::install_run_cut(size_t slot) {
     if (credit_notifier_) credit_notifier_();
 }
 
-bool ChipSwimlaneCollector::recorded_window_open(uint64_t run_epoch) const {
-    std::lock_guard<std::mutex> lock(retained_mu_);
-    const int slot = find_run_slot(run_epoch);
+bool ChipSwimlaneCollector::recorded_window_open(uint64_t recording_key) const {
+    std::scoped_lock lock(retained_mu_);
+    const int slot = find_run_slot(recording_key);
     return slot >= 0 && retained_runs_[static_cast<size_t>(slot)].recorded_window;
 }
 
-bool ChipSwimlaneCollector::close_recorded_window(uint64_t run_epoch, int timeout_ms) {
+bool ChipSwimlaneCollector::close_recorded_window(uint64_t recording_key, int timeout_ms) {
     if (timeout_ms < 0) return false;
     std::unique_lock<std::mutex> lock(retained_mu_);
-    const int found = find_run_slot(run_epoch);
+    const int found = find_run_slot(recording_key);
     if (found < 0) return true;
     const size_t slot = static_cast<size_t>(found);
-    EpochBucket &bucket = retained_runs_[slot];
+    RecordingBucket &bucket = retained_runs_[slot];
     if (!bucket.recorded_window) return true;
-    const auto state = static_cast<EpochState>(bucket.state.load(std::memory_order_acquire));
-    if (state == EpochState::Sealed) return true;
+    const auto state = static_cast<RecordingState>(bucket.state.load(std::memory_order_acquire));
+    if (state == RecordingState::Sealed) return true;
     if (fatal_.load(std::memory_order_acquire)) {
         release_deferred_.store(true, std::memory_order_release);
         return false;
     }
-    if (state != EpochState::Admitting) return false;
-    if (!bucket.target_installed) {
+    if (state != RecordingState::Admitting || cut_counters_exhausted()) return false;
+    if (bucket.cut_slot < 0) {
         lock.unlock();
         install_run_cut(slot);
         lock.lock();
@@ -4082,8 +4331,22 @@ bool ChipSwimlaneCollector::close_recorded_window(uint64_t run_epoch, int timeou
     while (true) {
         int failed = 0;
         if (bucket.cut_slot < 0 || cut_counters_exhausted() ||
-            !cut_failed_queues(bucket.cut_slot, bucket.cut_request, &failed) || failed != 0)
+            !cut_failed_queues(bucket.cut_slot, bucket.cut_request, &failed))
             return false;
+        if (failed != 0) {
+            // Only an acknowledged capture can establish failure. An
+            // unacknowledged or still draining cut keeps its slot on retry.
+            lock.unlock();
+            if (!cut_release(bucket.cut_slot, simpler::dfx::runs::kCutAckBudgetMs)) {
+                release_deferred_.store(true, std::memory_order_release);
+                publish_fatal("a failed recorded window cut could not retire its readers");
+                return false;
+            }
+            lock.lock();
+            bucket.cut_slot = -1;
+            bucket.cut_request = 0;
+            return false;
+        }
         if (cut_stage2_done(bucket.cut_slot)) break;
         if (retained_cv_.wait_until(lock, deadline) == std::cv_status::timeout && !cut_stage2_done(bucket.cut_slot))
             return false;
@@ -4102,24 +4365,24 @@ bool ChipSwimlaneCollector::close_recorded_window(uint64_t run_epoch, int timeou
     }
 }
 
-bool ChipSwimlaneCollector::abandon_run(uint64_t run_epoch) {
+bool ChipSwimlaneCollector::abandon_run(uint64_t recording_key) {
     // The bank goes back whatever the retained bookkeeping then says. This run
     // submitted nothing, so no producer can hold its bank, and the credit it
     // took at arm would otherwise never come back: three such rollbacks and no
     // later diagnostic run could ever be armed.
-    release_run_terminal_bank(run_epoch);
+    release_run_terminal_bank(recording_key);
     if (!retained_ready_.load(std::memory_order_acquire)) return true;
     size_t slot = 0;
     {
-        std::lock_guard<std::mutex> lk(retained_mu_);
-        const int found = find_run_slot(run_epoch);
+        std::scoped_lock lk(retained_mu_);
+        const int found = find_run_slot(recording_key);
         // No slot under this identity: the admission never happened, so there
         // is nothing of this run's to withdraw and nothing of anyone else's
         // that this may touch.
         if (found < 0) return true;
         slot = static_cast<size_t>(found);
-        const EpochBucket &bucket = retained_runs_[slot];
-        if (bucket.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Admitting)) return true;
+        const RecordingBucket &bucket = retained_runs_[slot];
+        if (bucket.state.load(std::memory_order_acquire) != static_cast<int>(RecordingState::Admitting)) return true;
         // A target makes the run the writer's; only an unclosed one is still
         // this thread's to withdraw.
         if (bucket.target_installed) return false;
@@ -4131,12 +4394,12 @@ bool ChipSwimlaneCollector::abandon_run(uint64_t run_epoch) {
         release_deferred_.store(true, std::memory_order_release);
         return false;
     }
-    EpochBucket &bucket = retained_runs_[slot];
+    RecordingBucket &bucket = retained_runs_[slot];
     // Withdraw admission, then wait for every shard to drop its reference —
     // the sequence a seal uses, minus the publication: this run submitted
     // nothing, so it produced no records to seal and promised no file.
-    record_run_tombstone(run_epoch);
-    bucket.state.store(static_cast<int>(EpochState::Closing), std::memory_order_release);
+    record_run_tombstone(recording_key);
+    bucket.state.store(static_cast<int>(RecordingState::Closing), std::memory_order_release);
     bool released = false;
     try {
         released = request_run_reference_release(simpler::dfx::runs::kControlAckBudgetMs);
@@ -4147,7 +4410,7 @@ bool ChipSwimlaneCollector::abandon_run(uint64_t run_epoch) {
         released = false;
     }
     if (!released) {
-        bucket.state.store(static_cast<int>(EpochState::Quarantined), std::memory_order_release);
+        bucket.state.store(static_cast<int>(RecordingState::Quarantined), std::memory_order_release);
         finish_retained_run(
             slot, simpler::dfx::runs::Verdict::Quarantined,
             "a collector shard still holds an unlaunched run's reference"
@@ -4161,7 +4424,7 @@ bool ChipSwimlaneCollector::abandon_run(uint64_t run_epoch) {
     // else ever frees it — so the collector would lose that slot for good with
     // no fatal and no wakeup to say so.
     //
-    // Both remaining steps can throw. `reset_epoch_store` assigns its
+    // Both remaining steps can throw. `reset_recording_store` assigns its
     // per-shard vectors, and the host logger is not a non-throwing call: with
     // no writer bound it writes synchronously through a file sink it
     // constructs on first use. So the reset is attempted first and its failure
@@ -4169,7 +4432,7 @@ bool ChipSwimlaneCollector::abandon_run(uint64_t run_epoch) {
     // costs memory until then and nothing else — and the log line comes after
     // the slot is already back.
     try {
-        reset_epoch_store(slot, /*reset_merged_view=*/false);
+        reset_recording_store(slot, /*reset_merged_view=*/false);
     } catch (...) {}
     // This run promised no file, and the directory it reserved is its own and
     // still empty, so removing it releases nothing anybody holds. Attempted
@@ -4188,7 +4451,7 @@ bool ChipSwimlaneCollector::abandon_run(uint64_t run_epoch) {
     try {
         LOG_WARN(
             "ChipSwimlane: run %lu was admitted and never launched; its slot is released without an artifact",
-            static_cast<unsigned long>(run_epoch)
+            static_cast<unsigned long>(recording_key)
         );
     } catch (...) {}
     return true;
@@ -4196,13 +4459,13 @@ bool ChipSwimlaneCollector::abandon_run(uint64_t run_epoch) {
 
 void ChipSwimlaneCollector::refresh_retained_run_view(int collector_shard) {
     if (collector_shard < 0 || static_cast<size_t>(collector_shard) >= shard_views_.size()) return;
-    ShardEpochView view;
+    ShardRecordingView view;
     {
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         for (size_t slot = 0; slot < active_epoch_limit_; slot++) {
             const int state = retained_runs_[slot].state.load(std::memory_order_acquire);
-            if (state != static_cast<int>(EpochState::Admitting)) continue;
-            view.entries[view.count].epoch = retained_runs_[slot].epoch.load(std::memory_order_acquire);
+            if (state != static_cast<int>(RecordingState::Admitting)) continue;
+            view.entries[view.count].recording_key = retained_runs_[slot].recording_key.load(std::memory_order_acquire);
             view.entries[view.count].slot = static_cast<int>(slot);
             view.entries[view.count].retain = retained_runs_[slot].retain.load(std::memory_order_acquire);
             view.count++;
@@ -4212,10 +4475,10 @@ void ChipSwimlaneCollector::refresh_retained_run_view(int collector_shard) {
 }
 
 void ChipSwimlaneCollector::release_run_slot(size_t slot) {
-    EpochBucket &bucket = retained_runs_[slot];
-    // Legacy output lives outside this reservation. The owning close/publisher
+    RecordingBucket &bucket = retained_runs_[slot];
+    // Direct output lives outside this reservation. The owning close/publisher
     // keeps the slot non-Free during this empty-directory removal.
-    if (bucket.pending.legacy_destination && !bucket.artifact_dir.empty()) (void)::rmdir(bucket.artifact_dir.c_str());
+    if (bucket.pending.direct_destination && !bucket.artifact_dir.empty()) (void)::rmdir(bucket.artifact_dir.c_str());
     {
         // Accounting authority is retired before anything else, and under the
         // same lock a charge takes: every path back to `Free` passes here, so
@@ -4223,26 +4486,31 @@ void ChipSwimlaneCollector::release_run_slot(size_t slot) {
         // collector does not hold, whether it was sealed and published or
         // withdrawn before it ever launched. Taken in its own scope so the
         // leaf lock is never held while `retained_mu_` is acquired below.
-        std::lock_guard<std::mutex> loss_lk(bucket.loss_mu);
+        std::scoped_lock loss_lk(bucket.loss_mu);
         bucket.loss_state = LossState::Free;
-        bucket.loss_epoch = 0;
+        bucket.loss_key = 0;
         bucket.transport_retired = 0;
         bucket.transport_retired_records = 0;
+        bucket.executions.clear();
+        bucket.last_published_sequence = 0;
+        bucket.device_execution_ends = false;
     }
     {
         // Admission inspects destination metadata under this mutex. Retire the
         // same metadata and publish Free atomically with respect to that scan.
         // Destruction only frees detached Host containers; no reader ACK, file
         // operation or callback occurs while the table is locked.
-        std::lock_guard<std::mutex> lk(retained_mu_);
+        std::scoped_lock lk(retained_mu_);
         // Published retained artifacts remain in their reserved directory.
         bucket.artifact_dir.clear();
+        bucket.output = {};
+        if (bucket.pending.device_execution_ends) execution_end_windows_.fetch_sub(1, std::memory_order_release);
         bucket.pending = RunExport{};
         // Credit follows actual deallocation, so a new admission never spends
         // headroom still occupied by its predecessor.
         const size_t charged = bucket.charged_bytes.exchange(0, std::memory_order_acq_rel);
         if (charged > 0) host_budget_.credit(charged);
-        bucket.state.store(static_cast<int>(EpochState::Free), std::memory_order_release);
+        bucket.state.store(static_cast<int>(RecordingState::Free), std::memory_order_release);
         progress_++;
     }
     retained_cv_.notify_all();
@@ -4250,7 +4518,7 @@ void ChipSwimlaneCollector::release_run_slot(size_t slot) {
 }
 
 int ChipSwimlaneCollector::publish_run_file(RunExport &data, const std::string &path) {
-    if (data.legacy_destination) {
+    if (data.direct_destination) {
         data.artifact_path = path;
         return write_swimlane_json(data);
     }
@@ -4274,7 +4542,7 @@ int ChipSwimlaneCollector::publish_run_file(RunExport &data, const std::string &
         return rc;
     }
     // Publication that cannot replace: `link` fails EEXIST atomically, so a
-    // second epoch targeting an occupied path reports a collision instead of
+    // second recording targeting an occupied path reports a collision instead of
     // overwriting somebody's artifact. No fsync — this is crash atomicity
     // against process death, not durability.
     if (::link(tmp.c_str(), path.c_str()) != 0) {
@@ -4287,16 +4555,16 @@ int ChipSwimlaneCollector::publish_run_file(RunExport &data, const std::string &
 }
 
 bool ChipSwimlaneCollector::seal_run_for_export(size_t slot, simpler::dfx::runs::Verdict verdict) {
-    std::lock_guard<std::mutex> seal_lock(seal_mutex_);
-    EpochBucket &bucket = retained_runs_[slot];
-    const uint64_t epoch = bucket.epoch.load(std::memory_order_acquire);
+    std::scoped_lock seal_lock(seal_mutex_);
+    RecordingBucket &bucket = retained_runs_[slot];
+    const uint64_t recording_key = bucket.recording_key.load(std::memory_order_acquire);
 
     // Withdraw admission, then wait for every shard to drop its reference.
     // Nothing is moved or freed before the last ack; a timeout quarantines.
-    record_run_tombstone(epoch);
-    bucket.state.store(static_cast<int>(EpochState::Closing), std::memory_order_release);
+    record_run_tombstone(recording_key);
+    bucket.state.store(static_cast<int>(RecordingState::Closing), std::memory_order_release);
     if (!request_run_reference_release(simpler::dfx::runs::kControlAckBudgetMs)) {
-        bucket.state.store(static_cast<int>(EpochState::Quarantined), std::memory_order_release);
+        bucket.state.store(static_cast<int>(RecordingState::Quarantined), std::memory_order_release);
         finish_retained_run(
             slot, simpler::dfx::runs::Verdict::Quarantined, "a collector shard still holds a reference"
         );
@@ -4305,7 +4573,7 @@ bool ChipSwimlaneCollector::seal_run_for_export(size_t slot, simpler::dfx::runs:
 
     if (bucket.pending.recorded_window && bucket.cut_slot >= 0) {
         if (!cut_release(bucket.cut_slot, simpler::dfx::runs::kCutAckBudgetMs)) {
-            bucket.state.store(static_cast<int>(EpochState::Quarantined), std::memory_order_release);
+            bucket.state.store(static_cast<int>(RecordingState::Quarantined), std::memory_order_release);
             finish_retained_run(
                 slot, simpler::dfx::runs::Verdict::Quarantined, "a drain owner still holds the recorded window cut"
             );
@@ -4318,7 +4586,7 @@ bool ChipSwimlaneCollector::seal_run_for_export(size_t slot, simpler::dfx::runs:
     // The merged copy every record needs here was charged when the record was
     // retained, so this cannot run out of budget and cannot answer by dropping
     // records it has already accepted.
-    merge_epoch_store(slot);
+    merge_recording_store(slot);
     RunExport &data = bucket.pending;
     data.perf_records = std::move(collected_perf_records_);
     data.aicore_records = std::move(collected_aicore_records_);
@@ -4352,7 +4620,7 @@ bool ChipSwimlaneCollector::seal_run_for_export(size_t slot, simpler::dfx::runs:
     data.total_sched_phase_collected = total_sched_phase_collected_;
     data.total_orch_phase_collected = total_orch_phase_collected_;
     data.total_aicore_collected = total_aicore_collected_;
-    // The merged view is this epoch's, so these are its figures. Accumulated
+    // The merged view is this recording's, so these are its figures. Accumulated
     // because the artifact carries the AICore rows and not the count behind
     // them, so this is where that count is observable.
     retained_aicore_collected_.fetch_add(total_aicore_collected_, std::memory_order_relaxed);
@@ -4373,7 +4641,7 @@ bool ChipSwimlaneCollector::seal_run_for_export(size_t slot, simpler::dfx::runs:
             result.received_records = receipt.received_records;
             result.observed_buffers = receipt.observed_buffers;
             result.invalid_index_buffers = receipt.invalid_index_buffers;
-            result.foreign_epoch_buffers = receipt.foreign_epoch_buffers;
+            result.foreign_recording_buffers = receipt.foreign_recording_buffers;
             result.malformed_count_buffers = receipt.malformed_count_buffers;
             return result;
         };
@@ -4383,11 +4651,11 @@ bool ChipSwimlaneCollector::seal_run_for_export(size_t slot, simpler::dfx::runs:
         data.handoff.orch_phase = received(ProfBufferType::AICPU_ORCH_PHASE);
     }
     // The merged view's records have been moved out, so it describes no slot.
-    // The next epoch's merge tests this, and a stale slot number would make it
+    // The next recording's merge tests this, and a stale slot number would make it
     // short-circuit and seal an empty artifact.
     merged_slot_ = -1;
     data.collection.present = true;
-    data.collection.run_epoch = epoch;
+    data.recording_ordinal = simpler::dfx::ExecutionService::recording_ordinal(recording_key);
     data.collection.session_id = artifact_dir_index_;
     data.collection.processing_complete =
         verdict == simpler::dfx::runs::Verdict::Published || verdict == simpler::dfx::runs::Verdict::PartialSafe;
@@ -4395,7 +4663,7 @@ bool ChipSwimlaneCollector::seal_run_for_export(size_t slot, simpler::dfx::runs:
         // Snapshot and seal in one critical section: a charge that already holds
         // `loss_mu` is included in these figures, and one that arrives after is
         // refused rather than changing a run whose artifact is being written.
-        std::lock_guard<std::mutex> loss_lk(bucket.loss_mu);
+        std::scoped_lock loss_lk(bucket.loss_mu);
         data.collection.transport_retired = bucket.transport_retired;
         data.collection.transport_retired_records = bucket.transport_retired_records;
         bucket.loss_state = LossState::Sealed;
@@ -4403,7 +4671,7 @@ bool ChipSwimlaneCollector::seal_run_for_export(size_t slot, simpler::dfx::runs:
     data.collection.unattributable_handoffs = unattributable_handoffs_.load(std::memory_order_relaxed);
     data.collection.handoff_identity_verified = !unverified_handoff_reported_.load(std::memory_order_relaxed);
     data.collection.metadata_complete = bucket.verdict.metadata_complete;
-    // Decided when this epoch was serviced, against that cut's own request. A
+    // Decided when this recording was serviced, against that cut's own request. A
     // second reading here could find a count the retirement below has already
     // made meaningless.
     data.collection.cut_failed_queues = bucket.verdict.cut_failed_queues;
@@ -4424,7 +4692,7 @@ bool ChipSwimlaneCollector::seal_run_for_export(size_t slot, simpler::dfx::runs:
         for (size_t i = 0; i < classes.size(); ++i) {
             const auto &receipt = *classes[i];
             recorded_host_loss = recorded_host_loss || receipt.invalid_index_buffers != 0 ||
-                                 receipt.foreign_epoch_buffers != 0 || receipt.malformed_count_buffers != 0 ||
+                                 receipt.foreign_recording_buffers != 0 || receipt.malformed_count_buffers != 0 ||
                                  receipt.received_records != kept[i];
         }
     }
@@ -4437,8 +4705,8 @@ bool ChipSwimlaneCollector::seal_run_for_export(size_t slot, simpler::dfx::runs:
     data.collection.verdict = verdict;
 
     {
-        std::lock_guard<std::mutex> lock(retained_mu_);
-        bucket.state.store(static_cast<int>(EpochState::Sealed), std::memory_order_release);
+        std::scoped_lock lock(retained_mu_);
+        bucket.state.store(static_cast<int>(RecordingState::Sealed), std::memory_order_release);
         ++progress_;
     }
     retained_cv_.notify_all();
@@ -4456,16 +4724,52 @@ bool ChipSwimlaneCollector::seal_run_for_export(size_t slot, simpler::dfx::runs:
 }
 
 bool ChipSwimlaneCollector::publish_sealed_run(size_t slot) {
-    EpochBucket &bucket = retained_runs_[slot];
+    RecordingBucket &bucket = retained_runs_[slot];
     RunExport &data = bucket.pending;
-    const uint64_t epoch = bucket.epoch.load(std::memory_order_acquire);
-    const auto verdict = data.collection.verdict;
-    // This run's own reserved directory, taken at its admission from its own
-    // output prefix, so the artifact lands beside the dispatch companions that
-    // submission produced.
-    const std::string path = data.legacy_destination ?
-                                 data.output_prefix + "/chip_swimlane_records.json" :
-                                 bucket.artifact_dir + "/records_e" + std::to_string(epoch) + ".json";
+    const uint64_t recording_key = bucket.recording_key.load(std::memory_order_acquire);
+    auto verdict = data.collection.verdict;
+    if (data.device_execution_ends && data.recorded_window) {
+        // Live ENDs were drained before close. Only one-time Host data from
+        // an unreplayed recording can still need a file here.
+        const int rc = publish_host_preparation(bucket);
+        const bool complete = rc == 0 && bucket.executions.empty();
+        finish_retained_run(
+            slot, complete ? verdict : simpler::dfx::runs::Verdict::WriteFailed,
+            complete ? nullptr : "recorded execution archive was not completed"
+        );
+        return complete;
+    }
+    std::string path;
+    if (data.device_execution_ends) {
+        const auto execution = bucket.executions.begin();
+        const auto end = bucket.executions.size() == 1 ? execution->second.end : std::nullopt;
+        if (!end || !execution_receipt_settled(execution->first, execution->second)) {
+            finish_retained_run(slot, simpler::dfx::runs::Verdict::WriteFailed, "one device execution was not settled");
+            return false;
+        }
+        data.execution_end = end;
+        const auto directory = simpler::dfx::execution_directory(data.output_prefix, end->execution_sequence);
+        if (directory.empty()) {
+            finish_retained_run(slot, simpler::dfx::runs::Verdict::WriteFailed, "cannot create execution directory");
+            return false;
+        }
+        path = (directory / "chip_swimlane_records.json").string();
+        const std::array<uint64_t, kProducerClasses> rows{
+            data.total_perf_collected, data.total_sched_phase_collected, data.total_orch_phase_collected,
+            data.total_aicore_collected
+        };
+        const auto &counts = dfx_feature_end(*end, DfxExecutionFeature::ChipSwimlane);
+        if (verdict == simpler::dfx::runs::Verdict::Published &&
+            (end->status != 0 || counts.status != 0 || counts.dropped_records != 0 ||
+             rows != execution->second.received_records)) {
+            verdict = simpler::dfx::runs::Verdict::PartialSafe;
+            data.collection.verdict = verdict;
+        }
+    } else if (data.direct_destination) {
+        path = data.output_prefix + "/chip_swimlane_records.json";
+    } else {
+        path = bucket.artifact_dir + "/records_e" + std::to_string(recording_key) + ".json";
+    }
     const int rc = publish_run_file(data, path);
     if (rc != 0) {
         finish_retained_run(slot, simpler::dfx::runs::Verdict::WriteFailed, path.c_str());
@@ -4475,13 +4779,156 @@ bool ChipSwimlaneCollector::publish_sealed_run(size_t slot) {
     return true;
 }
 
+uint64_t ChipSwimlaneCollector::ExecutionReceipt::settled_buffers() const {
+    uint64_t settled = retired_buffers;
+    for (const uint64_t count : received_buffers)
+        saturating_add(settled, count);
+    return settled;
+}
+
+bool ChipSwimlaneCollector::execution_receipt_settled(uint64_t sequence, const ExecutionReceipt &receipt) {
+    const uint64_t settled = receipt.settled_buffers();
+    if (receipt.end.has_value() &&
+        dfx_feature_end(*receipt.end, DfxExecutionFeature::ChipSwimlane).published_buffers == settled)
+        return true;
+    LOG_ERROR(
+        "ChipSwimlane: execution %llu has %llu settled buffers and an absent or inconsistent end",
+        static_cast<unsigned long long>(sequence), static_cast<unsigned long long>(settled)
+    );
+    return false;
+}
+
+int ChipSwimlaneCollector::publish_host_preparation(RecordingBucket &bucket) {
+    RunExport &data = bucket.pending;
+    if (!data.host_phase_records_present) return 0;
+    if (data.host_submit_records.empty() && data.host_upload_records.empty() && data.host_phase_total_records == 0 &&
+        data.host_phase_submitted_tasks == 0 && data.host_phase_dropped_records == 0)
+        return 0;
+    const auto directory = bucket.output.directory();
+    if (directory.empty()) return PTO_RUNTIME_ERR_INTERNAL;
+    const int rc = publish_run_file(data, (directory / "host_preparation.json").string());
+    data.host_phase_records_present = false;
+    data.has_host_preparation_file = rc == 0;
+    data.host_submit_records.clear();
+    data.host_upload_records.clear();
+    return rc;
+}
+
+simpler::dfx::PublishResult ChipSwimlaneCollector::publish_execution(const DfxExecutionEndRecord &end) {
+    using simpler::dfx::PublishResult;
+    using simpler::dfx::runs::Verdict;
+    const int index = find_run_slot(end.recording_key);
+    if (index < 0 || !(end.enabled_features & dfx_feature_bit(DfxExecutionFeature::ChipSwimlane))) {
+        return PublishResult::Failed;
+    }
+    const size_t slot = static_cast<size_t>(index);
+    RecordingBucket &bucket = retained_runs_[slot];
+    const auto &counts = dfx_feature_end(end, DfxExecutionFeature::ChipSwimlane);
+    decltype(bucket.executions)::node_type detached;
+    auto release = RAIIScopeGuard([&] {
+        if (detached.empty()) return;
+        const size_t bytes = detached.mapped().charged_bytes;
+        detached = {};
+        credit_run_bytes(slot, bytes);
+    });
+    {
+        std::lock_guard<std::mutex> lock(bucket.loss_mu);
+        if (!bucket.recorded_window || !bucket.device_execution_ends || bucket.loss_key != end.recording_key ||
+            bucket.loss_state != LossState::Open || end.execution_sequence <= bucket.last_published_sequence)
+            return PublishResult::Failed;
+
+        // ENDs and ready buffers have independent readers. Wait for all
+        // buffers, including those retired without any deliverable rows.
+        const auto found = bucket.executions.find(end.execution_sequence);
+        const auto settled = found == bucket.executions.end() ? 0 : found->second.settled_buffers();
+        if (settled < counts.published_buffers)
+            return fatal_.load(std::memory_order_acquire) ? PublishResult::Failed : PublishResult::Pending;
+        if (found == bucket.executions.end() && !get_execution_receipt(slot, end.execution_sequence))
+            return PublishResult::Failed;
+        bucket.last_published_sequence = end.execution_sequence;
+        detached = bucket.executions.extract(end.execution_sequence);
+    }
+    // The service serializes ENDs for this recording and drains them before
+    // close. The readers can now ingest the next execution throughout I/O.
+    auto &receipt = detached.mapped();
+    if (receipt.settled_buffers() != counts.published_buffers) {
+        run_errors_.record(end.recording_key, Verdict::WriteFailed, "more buffers received than published");
+        return PublishResult::Failed;
+    }
+    RunExport &prepared = bucket.pending;
+    prepared.recording_ordinal = simpler::dfx::ExecutionService::recording_ordinal(end.recording_key);
+    auto &collection = prepared.collection;
+    collection.present = true;
+    collection.processing_complete = true;
+    collection.metadata_complete = bucket.verdict.metadata_complete;
+    collection.session_id = artifact_dir_index_;
+    collection.handoff_identity_verified = !unverified_handoff_reported_.load(std::memory_order_relaxed);
+    collection.unattributable_handoffs = unattributable_handoffs_.load(std::memory_order_relaxed);
+    collection.verdict = collection.metadata_complete && collection.unattributable_handoffs == 0 ? Verdict::Published :
+                                                                                                   Verdict::PartialSafe;
+    if (publish_host_preparation(bucket) != 0) {
+        run_errors_.record(end.recording_key, Verdict::WriteFailed, "host_preparation.json");
+        return PublishResult::Failed;
+    }
+
+    RunExport &data = *receipt.live;
+    data.output_prefix = prepared.output_prefix;
+    data.level = prepared.level;
+    data.num_aicore = prepared.num_aicore;
+    data.core_types = prepared.core_types;
+    data.core_to_thread = prepared.core_to_thread;
+    data.host_orchestrated = prepared.host_orchestrated;
+    data.num_orch_phase_threads = prepared.num_orch_phase_threads;
+    data.has_phase_data = data.total_sched_phase_collected > 0 || data.total_orch_phase_collected > 0;
+    data.recorded_window = true;
+    data.device_execution_ends = true;
+    data.recording_ordinal = prepared.recording_ordinal;
+    data.has_host_preparation_file = prepared.has_host_preparation_file;
+    data.execution_end = end;
+    data.collection = collection;
+    data.collection.transport_retired = receipt.retired_buffers;
+    data.collection.transport_retired_records = receipt.retired_records;
+    const std::array<HandoffClassReport *, kProducerClasses> reports = {
+        &data.handoff.aicpu_task, &data.handoff.sched_phase, &data.handoff.orch_phase, &data.handoff.aicore_task
+    };
+    const std::array<uint64_t, kProducerClasses> rows = {
+        data.total_perf_collected, data.total_sched_phase_collected, data.total_orch_phase_collected,
+        data.total_aicore_collected
+    };
+    for (size_t i = 0; i < reports.size(); ++i) {
+        reports[i]->received_buffers = receipt.received_buffers[i];
+        reports[i]->observed_buffers = receipt.received_buffers[i];
+        reports[i]->received_records = receipt.received_records[i];
+    }
+    if (receipt.retired_buffers != 0 || end.status != 0 || counts.status != 0 || counts.dropped_records != 0 ||
+        rows != receipt.received_records) {
+        data.collection.verdict = Verdict::PartialSafe;
+    }
+    retained_aicore_collected_.fetch_add(data.total_aicore_collected, std::memory_order_relaxed);
+    const auto directory = bucket.output.execution(end.execution_sequence);
+    if (directory.empty()) {
+        run_errors_.record(end.recording_key, Verdict::WriteFailed, "cannot create execution directory");
+        return PublishResult::Failed;
+    }
+    const auto path = (directory / "chip_swimlane_records.json").string();
+    if (publish_run_file(data, path) != 0) {
+        run_errors_.record(end.recording_key, Verdict::WriteFailed, path.c_str());
+        return PublishResult::Failed;
+    }
+    if (data.collection.verdict == Verdict::PartialSafe) {
+        run_errors_.record(end.recording_key, Verdict::PartialSafe, path.c_str(), true);
+        return PublishResult::Failed;
+    }
+    return PublishResult::Published;
+}
+
 void ChipSwimlaneCollector::finish_retained_run(size_t slot, simpler::dfx::runs::Verdict verdict, const char *detail) {
-    EpochBucket &bucket = retained_runs_[slot];
-    const uint64_t epoch = bucket.epoch.load(std::memory_order_acquire);
+    RecordingBucket &bucket = retained_runs_[slot];
+    const uint64_t recording_key = bucket.recording_key.load(std::memory_order_acquire);
     // Recorded windows cannot infer complete device totals, but known Host
     // loss still fails diagnostic quality without holding reader resources.
     // Ordinary published-partial accounting keeps its existing policy.
-    run_errors_.record(epoch, verdict, detail, bucket.recorded_window);
+    run_errors_.record(recording_key, verdict, detail, bucket.recorded_window);
     if (bucket.cut_slot >= 0) {
         // Retiring waits for every drain owner to prove it is out of this
         // slot's arrays. A failure leaves the slot retired for good rather than
@@ -4501,7 +4948,7 @@ void ChipSwimlaneCollector::finish_retained_run(size_t slot, simpler::dfx::runs:
         // reader join" is true from the moment it becomes true.
         release_deferred_.store(true, std::memory_order_release);
         // A fixed reason, and the whole fatal state goes out through it: this
-        // epoch and the detail the caller gave are already in the summary row
+        // recording and the detail the caller gave are already in the summary row
         // recorded above, so naming them again in the display value would put
         // a string nobody needs ahead of the flag and the wakeup a capacity
         // claim or a flush barrier is waiting for.
@@ -4514,38 +4961,39 @@ void ChipSwimlaneCollector::finish_retained_run(size_t slot, simpler::dfx::runs:
         // Sealed already moved the records out of the shards, so the memory is
         // this thread's to release even though no file exists.
         LOG_ERROR(
-            "ChipSwimlane: epoch %lu ended %s (%s)", static_cast<unsigned long>(epoch),
+            "ChipSwimlane: recording %lu ended %s (%s)", static_cast<unsigned long>(recording_key),
             simpler::dfx::runs::verdict_name(verdict), detail != nullptr ? detail : ""
         );
     } else {
         LOG_INFO(
-            "ChipSwimlane: epoch %lu %s", static_cast<unsigned long>(epoch), simpler::dfx::runs::verdict_name(verdict)
+            "ChipSwimlane: recording %lu %s", static_cast<unsigned long>(recording_key),
+            simpler::dfx::runs::verdict_name(verdict)
         );
     }
-    reset_epoch_store(slot, /*reset_merged_view=*/false);
+    reset_recording_store(slot, /*reset_merged_view=*/false);
     release_run_slot(slot);
 }
 
 void ChipSwimlaneCollector::service_retained_runs() {
     for (size_t slot = 0; slot < active_epoch_limit_; slot++) {
-        EpochBucket &bucket = retained_runs_[slot];
-        EpochState state;
+        RecordingBucket &bucket = retained_runs_[slot];
+        RecordingState state;
         {
-            std::lock_guard<std::mutex> lk(retained_mu_);
-            state = static_cast<EpochState>(bucket.state.load(std::memory_order_acquire));
-            if (state != EpochState::Sealed &&
-                (state != EpochState::Admitting || bucket.recorded_window || !bucket.target_installed))
+            std::scoped_lock lk(retained_mu_);
+            state = static_cast<RecordingState>(bucket.state.load(std::memory_order_acquire));
+            if (state != RecordingState::Sealed &&
+                (state != RecordingState::Admitting || bucket.recorded_window || !bucket.target_installed))
                 continue;
             // A closed ordinary run cannot be abandoned or reused. A sealed
             // run belongs exclusively to this publisher until retirement.
         }
-        if (state == EpochState::Sealed) {
+        if (state == RecordingState::Sealed) {
             (void)publish_sealed_run(slot);
             continue;
         }
 
         // Every terminal input acts, not only a pass: a cut that can never
-        // settle still has to release its slot, or two failed epochs would
+        // settle still has to release its slot, or two failed recordings would
         // strand the capacity for good.
         simpler::dfx::runs::Verdict verdict = simpler::dfx::runs::Verdict::Published;
         int failed = 0;
@@ -4570,15 +5018,15 @@ void ChipSwimlaneCollector::service_retained_runs() {
 }
 
 std::optional<std::chrono::steady_clock::time_point> ChipSwimlaneCollector::next_writer_wakeup() const {
-    // The only thing this thread ever needs a clock for: an epoch whose cut has
+    // The only thing this thread ever needs a clock for: a recording whose cut has
     // not settled gives up after a bounded wait, and that expiry is not an
     // event anybody can signal. Everything else — a target landing, stage 1
     // publishing, a shard reaching its watermark, a fatal, a close — bumps
     // `progress_` and wakes this thread on the spot.
     std::optional<std::chrono::steady_clock::time_point> earliest;
     for (size_t slot = 0; slot < active_epoch_limit_; slot++) {
-        const EpochBucket &bucket = retained_runs_[slot];
-        if (bucket.state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Admitting)) continue;
+        const RecordingBucket &bucket = retained_runs_[slot];
+        if (bucket.state.load(std::memory_order_acquire) != static_cast<int>(RecordingState::Admitting)) continue;
         if (bucket.recorded_window || !bucket.target_installed) continue;
         const auto expiry = bucket.closed_at + std::chrono::milliseconds(simpler::dfx::runs::kCutAckBudgetMs * 4);
         if (!earliest.has_value() || expiry < earliest.value()) earliest = expiry;
@@ -4590,7 +5038,7 @@ void ChipSwimlaneCollector::writer_main() {
     while (writer_running_.load(std::memory_order_acquire)) {
         uint64_t seen = 0;
         {
-            std::lock_guard<std::mutex> lk(retained_mu_);
+            std::scoped_lock lk(retained_mu_);
             seen = progress_;
         }
         try {
@@ -4616,10 +5064,10 @@ void ChipSwimlaneCollector::writer_main() {
     }
 }
 
-bool ChipSwimlaneCollector::flush_retained_runs(int timeout_ms, std::string *error, uint64_t run_epoch) {
+bool ChipSwimlaneCollector::flush_retained_runs(int timeout_ms, std::string *error, uint64_t recording_key) {
     // Readiness gates the wait and nothing else: a collector whose retention
     // was reconfigured off, or whose resources a rebuild already released, has
-    // no epoch to wait for but may still hold a failure recorded while it did.
+    // no recording to wait for but may still hold a failure recorded while it did.
     // The permanent policy latch is what decides whether the summary is
     // consulted at all, so a collector that never retained keeps answering
     // success for the losses its own runs already reported.
@@ -4632,18 +5080,19 @@ bool ChipSwimlaneCollector::flush_retained_runs(int timeout_ms, std::string *err
                 std::unique_lock<std::mutex> lk(retained_mu_);
                 for (size_t slot = 0; slot < active_epoch_limit_; slot++) {
                     const int state = retained_runs_[slot].state.load(std::memory_order_acquire);
-                    if (state == static_cast<int>(EpochState::Free)) continue;
-                    if (state == static_cast<int>(EpochState::Quarantined)) continue;  // terminal, reported below
-                    const uint64_t epoch = retained_runs_[slot].epoch.load(std::memory_order_acquire);
-                    if (run_epoch != 0 && epoch != run_epoch) continue;
-                    if (epoch <= watermark && retained_runs_[slot].target_installed) pending = true;
+                    if (state == static_cast<int>(RecordingState::Free)) continue;
+                    if (state == static_cast<int>(RecordingState::Quarantined)) continue;  // terminal, reported below
+                    const uint64_t held_key = retained_runs_[slot].recording_key.load(std::memory_order_acquire);
+                    if (recording_key != 0 && held_key != recording_key) continue;
+                    if (held_key <= watermark && retained_runs_[slot].target_installed) pending = true;
                 }
                 if (!pending) break;
                 if (fatal_.load(std::memory_order_acquire)) break;
                 if (retained_cv_.wait_until(lk, deadline) == std::cv_status::timeout &&
                     std::chrono::steady_clock::now() >= deadline) {
                     if (error != nullptr) {
-                        *error = "chip swimlane flush timed out with epochs still unpublished; " + run_errors_.report();
+                        *error =
+                            "chip swimlane flush timed out with recordings still unpublished; " + run_errors_.report();
                     }
                     return false;
                 }
@@ -4652,18 +5101,18 @@ bool ChipSwimlaneCollector::flush_retained_runs(int timeout_ms, std::string *err
     }
     if (!ever_retained_.load(std::memory_order_acquire)) return true;
     // A fatal is a failure of the collector itself and is reported as one even
-    // when no epoch has a verdict yet: a writer that died before sealing
-    // anything leaves no per-epoch row, and a promised file does not exist.
+    // when no recording has a verdict yet: a writer that died before sealing
+    // anything leaves no per-recording row, and a promised file does not exist.
     if (fatal_.load(std::memory_order_acquire)) {
         if (error != nullptr) {
-            std::lock_guard<std::mutex> lk(retained_mu_);
+            std::scoped_lock lk(retained_mu_);
             *error = "chip swimlane collector is fatal: " + fatal_reason_ + "; " + run_errors_.report();
         }
         return false;
     }
     // A published partial is a verdict, not a failure; anything that left no
     // file is reported, and the permanent summary is what remembers a failure
-    // from more than `kMaxTombstones` epochs ago. This read is the observation
+    // from more than `kMaxTombstones` recordings ago. This read is the observation
     // point: an error committed before it fails this flush and every later one,
     // and one committed after it belongs to the next.
     if (run_errors_.has_error()) {
@@ -4681,11 +5130,11 @@ bool ChipSwimlaneCollector::can_admit_retained_run() const {
     // that moves them, so the answer describes a state this collector was
     // actually in. A free bucket alone proves neither of the other two, and a
     // fatal collector refuses admission however much capacity it has.
-    std::lock_guard<std::mutex> lk(retained_mu_);
+    std::scoped_lock lk(retained_mu_);
     if (!retained_ready_.load(std::memory_order_acquire)) return false;
     if (fatal_.load(std::memory_order_acquire)) return false;
     for (size_t slot = 0; slot < active_epoch_limit_; slot++) {
-        if (retained_runs_[slot].state.load(std::memory_order_acquire) == static_cast<int>(EpochState::Free)) {
+        if (retained_runs_[slot].state.load(std::memory_order_acquire) == static_cast<int>(RecordingState::Free)) {
             return true;
         }
     }
@@ -4697,7 +5146,7 @@ ChipSwimlaneCollector::RetainedRunStats ChipSwimlaneCollector::retained_run_stat
     stats.ready = retained_ready_.load(std::memory_order_acquire);
     stats.fatal = fatal_.load(std::memory_order_acquire);
     stats.late_after_seal = late_after_seal_.load(std::memory_order_relaxed);
-    stats.unknown_epoch = unknown_epoch_.load(std::memory_order_relaxed);
+    stats.unknown_recording = unknown_recording_.load(std::memory_order_relaxed);
     stats.no_bucket = no_run_slot_.load(std::memory_order_relaxed);
     stats.aicore_collected = retained_aicore_collected_.load(std::memory_order_relaxed);
     stats.aicore_foreign = retained_aicore_foreign_.load(std::memory_order_relaxed);
@@ -4705,12 +5154,12 @@ ChipSwimlaneCollector::RetainedRunStats ChipSwimlaneCollector::retained_run_stat
     stats.budget_refusals = host_budget_.refusals();
     stats.release_deferred = release_deferred_.load(std::memory_order_acquire);
     for (size_t slot = 0; slot < active_epoch_limit_; slot++) {
-        if (retained_runs_[slot].state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Free)) {
+        if (retained_runs_[slot].state.load(std::memory_order_acquire) != static_cast<int>(RecordingState::Free)) {
             stats.open_slots++;
         }
     }
     // One locked read, so the per-verdict rows and the aggregate cannot
-    // disagree. `published` is every epoch that left a readable artifact:
+    // disagree. `published` is every recording that left a readable artifact:
     // settled, content-partial and cut-unknown together.
     const auto counts = run_errors_.counts();
     stats.partial = counts.partial;
@@ -4724,9 +5173,9 @@ ChipSwimlaneCollector::RetainedRunStats ChipSwimlaneCollector::retained_run_stat
 
 bool ChipSwimlaneCollector::retained_runs_idle() const {
     if (!retained_ready_.load(std::memory_order_acquire)) return true;
-    std::lock_guard<std::mutex> lk(retained_mu_);
+    std::scoped_lock lk(retained_mu_);
     for (size_t slot = 0; slot < active_epoch_limit_; slot++) {
-        if (retained_runs_[slot].state.load(std::memory_order_acquire) != static_cast<int>(EpochState::Free)) {
+        if (retained_runs_[slot].state.load(std::memory_order_acquire) != static_cast<int>(RecordingState::Free)) {
             return false;
         }
     }

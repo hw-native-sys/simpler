@@ -72,6 +72,7 @@ from collections import deque
 from pathlib import Path
 
 from ._runtime_dispatch import get, normalize_task_id_int, raw_halves, resolve_runtime
+from .swimlane_converter import _capture_records_path, _companion_directory, read_perf_data
 
 
 def _deps_runtime(deps_path):
@@ -692,17 +693,10 @@ def _load_task_meta(deps_path, func_names=None):
     Returns {} if no sidecar present. ``func_names`` (optional dict) overrides
     the default ``f{func_id}`` label with a human name.
     """
-    perf_path = Path(deps_path).parent / "chip_swimlane_records.json"
-    if not perf_path.exists():
+    perf_path = _capture_records_path(Path(deps_path).parent)
+    if perf_path is None:
         return {}
     try:
-        # Route through swimlane_converter.read_perf_data so raw on-disk
-        # JSON (AICore and Scheduler tuples in the cycle domain) gets
-        # joined into the v1-shape dict this function expects. Direct
-        # json.load would see no top-level `tasks` array on v2 and silently
-        # return {} — leaving every node uncolored / unlabeled.
-        from .swimlane_converter import read_perf_data  # noqa: PLC0415
-
         perf = read_perf_data(perf_path)
     except (OSError, ValueError) as e:
         print(f"Warning: couldn't read {perf_path}: {e}", file=sys.stderr)
@@ -1727,9 +1721,11 @@ def _load_func_names_json(path):
 
 
 def _autoload_name_map(deps_path):
-    """Look for a ``name_map*.json`` next to deps.json."""
+    """Find the Host name map for either a Host or device graph."""
+    directory = Path(deps_path).parent
+    prefix = _companion_directory(directory / "chip_swimlane_records.json")
     candidates = sorted(
-        (path for path in Path(deps_path).parent.glob("name_map*.json") if path.is_file()),
+        (path for path in prefix.glob("name_map*.json") if path.is_file()),
         key=lambda path: (path.stat().st_mtime, path.name),
     )
     if not candidates:

@@ -32,6 +32,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cerrno>
 #include <cstddef>
@@ -52,23 +53,28 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #include "arg_direction.h"
+#include "comm_teardown_error.h"
 #include "call_argument_snapshot.h"
 #include "callable.h"
 #include "callable_protocol.h"
 #include "chip_run_lane.h"
 #include "chip_worker.h"
+#include "comm_context.h"
 #include "host/caller_device_buffers.h"
 #include "host/raii_scope_guard.h"
+#include "native_storage.h"
 #include "native_submission_bind.h"
 #include "common/host_span_names.h"
 #include "common/host_span_scope.h"
 #include "common/log_clock.h"
+#include "common/unified_log.h"
 #include "host_log.h"
 #include "data_type.h"
 #include "worker_chip_orch_comm.h"
@@ -156,6 +162,8 @@ public:
     int (*aclrtMapMem)(void *, size_t, size_t, void *, uint64_t){nullptr};
     int (*aclrtUnmapMem)(void *){nullptr};
     int (*aclrtMemSetAccess)(void *, size_t, LocalAclMemAccessDesc *, size_t){nullptr};
+    int (*aclrtGetDeviceInfo)(uint32_t, int, int64_t *){nullptr};
+    int (*aclrtMemMapSetLink)(void *, int){nullptr};
     int (*aclrtMemExportToShareableHandle)(void *, int, uint64_t, uint64_t *){nullptr};
     int (*aclrtMemImportFromShareableHandle)(uint64_t, int32_t, void **){nullptr};
 
@@ -189,8 +197,10 @@ public:
             reinterpret_cast<int (*)(void *, size_t, size_t, void *, uint64_t)>(resolve_symbol("aclrtMapMem"));
         aclrtUnmapMem = reinterpret_cast<int (*)(void *)>(resolve_symbol("aclrtUnmapMem"));
         aclrtMemSetAccess = reinterpret_cast<int (*)(void *, size_t, LocalAclMemAccessDesc *, size_t)>(
-            resolve_symbol("aclrtMemSetAccess")
+            find_symbol("aclrtMemSetAccess")
         );
+        aclrtGetDeviceInfo = reinterpret_cast<int (*)(uint32_t, int, int64_t *)>(find_symbol("aclrtGetDeviceInfo"));
+        aclrtMemMapSetLink = reinterpret_cast<int (*)(void *, int)>(find_symbol("aclrtMemMapSetLink"));
         aclrtMemExportToShareableHandle = reinterpret_cast<int (*)(void *, int, uint64_t, uint64_t *)>(
             resolve_symbol("aclrtMemExportToShareableHandle")
         );
@@ -271,9 +281,12 @@ public:
         return handle;
     }
 
-    void *vmm_reserve_with_check(uint64_t bytes) const {
+    void *vmm_reserve_with_check(uint64_t bytes, bool huge_pages = false) const {
         void *va = nullptr;
-        acl_check(aclrtReserveMemAddress(&va, static_cast<size_t>(bytes), 0, nullptr, 0), "aclrtReserveMemAddress");
+        acl_check(
+            aclrtReserveMemAddress(&va, static_cast<size_t>(bytes), 0, nullptr, huge_pages ? kAclHugePageType : 0),
+            "aclrtReserveMemAddress"
+        );
         return va;
     }
 
@@ -281,17 +294,34 @@ public:
         acl_check(aclrtMapMem(va, static_cast<size_t>(bytes), 0, handle, 0), "aclrtMapMem");
     }
 
-    // Grants read/write access to a device through `access_location_id`. The id
-    // is in the namespace the installed Runtime consumes for
-    // aclrtMemAccessDesc::location.id (A2/A3: 9.0 driver-visible, 9.3
-    // ACL-logical; #2884). A mapping's owner device already receives access
-    // from aclrtMapMem and needs no grant.
-    void vmm_set_access_with_check(void *va, uint64_t bytes, uint32_t access_location_id) const {
+    bool try_vmm_set_host_access(void *va, uint64_t bytes) const {
+        if (aclrtMemSetAccess == nullptr) return false;
         LocalAclMemAccessDesc access{};
         access.flags = kAclRtMemAccessReadwrite;
-        access.location.type = kAclMemLocationTypeDevice;
-        access.location.id = access_location_id;
-        acl_check(aclrtMemSetAccess(va, static_cast<size_t>(bytes), &access, 1), "aclrtMemSetAccess");
+        access.location.type = kAclMemLocationTypeHost;
+        const int rc = aclrtMemSetAccess(va, static_cast<size_t>(bytes), &access, 1);
+        LOG_INFO("aclrtMemSetAccess Host returned %d", rc);
+        return rc == kAclSuccess;
+    }
+
+    bool uses_ub(int device_id) const {
+        if (aclrtGetDeviceInfo == nullptr) return false;
+        int64_t type = -1;
+        const int rc = aclrtGetDeviceInfo(static_cast<uint32_t>(device_id), kAclDevAttrHdConnectType, &type);
+        LOG_INFO("Host-device connection for device %d: rc=%d type=%lld", device_id, rc, static_cast<long long>(type));
+        return rc == kAclSuccess && type == kHdConnectUb;
+    }
+
+    bool try_set_ub_map_link(void *handle) const {
+        if (aclrtMemMapSetLink == nullptr) return false;
+        // The driver checks availability for this imported memory before setting the route.
+        int rc = aclrtMemMapSetLink(handle, kAclUbOnePortPath);
+        LOG_INFO("aclrtMemMapSetLink UB single-port returned %d", rc);
+        if (rc == kAclLinkTypeNotSupported) {
+            rc = aclrtMemMapSetLink(handle, kAclUbMultiPortPath);
+            LOG_INFO("aclrtMemMapSetLink UB multi-port returned %d", rc);
+        }
+        return rc == kAclSuccess;
     }
 
     uint64_t vmm_export_shareable_with_check(void *handle) const {
@@ -313,40 +343,33 @@ public:
         return handle;
     }
 
+    void *vmm_import_fabric_with_check(std::string_view fabric) const {
+        std::array<uint8_t, 128> mutable_handle{};
+        if (fabric.size() != mutable_handle.size()) {
+            throw std::invalid_argument("invalid ACL fabric handle size");
+        }
+        std::memcpy(mutable_handle.data(), fabric.data(), mutable_handle.size());
+        auto import = reinterpret_cast<int (*)(void *, int, uint64_t, void **)>(
+            resolve_symbol("aclrtMemImportFromShareableHandleV2")
+        );
+        void *physical_handle = nullptr;
+        acl_check(
+            import(mutable_handle.data(), kAclMemShareHandleTypeFabric, 0, &physical_handle),
+            "aclrtMemImportFromShareableHandleV2"
+        );
+        return physical_handle;
+    }
+
     int vmm_unmap(void *va) const { return aclrtUnmapMem(va); }
     void vmm_unmap_with_check(void *va) const { acl_check(vmm_unmap(va), "aclrtUnmapMem"); }
 
     int vmm_release_address(void *va) const { return aclrtReleaseMemAddress(va); }
-    void vmm_release_address_with_check(void *va) const {
-        acl_check(vmm_release_address(va), "aclrtReleaseMemAddress");
-    }
-
     int vmm_free_physical(void *handle) const { return aclrtFreePhysical(handle); }
-    void vmm_free_physical_with_check(void *handle) const { acl_check(vmm_free_physical(handle), "aclrtFreePhysical"); }
 
     void vmm_zero_bytes(void *va, uint64_t offset, uint64_t nbytes) const {
         std::vector<uint8_t> zeros(static_cast<size_t>(nbytes), 0);
         void *dst = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(va) + static_cast<uintptr_t>(offset));
         memcpy_h2d_with_check(dst, static_cast<size_t>(nbytes), zeros.data(), static_cast<size_t>(nbytes));
-    }
-
-    void vmm_release_collecting(void *va, void *handle, std::string &cleanup_error) const {
-        if (va != nullptr) {
-            int rc = aclrtUnmapMem(va);
-            if (rc != kAclSuccess) {
-                append_cleanup_error(cleanup_error, "aclrtUnmapMem failed with code " + std::to_string(rc));
-            }
-            rc = aclrtReleaseMemAddress(va);
-            if (rc != kAclSuccess) {
-                append_cleanup_error(cleanup_error, "aclrtReleaseMemAddress failed with code " + std::to_string(rc));
-            }
-        }
-        if (handle != nullptr) {
-            int rc = aclrtFreePhysical(handle);
-            if (rc != kAclSuccess) {
-                append_cleanup_error(cleanup_error, "aclrtFreePhysical failed with code " + std::to_string(rc));
-            }
-        }
     }
 
 private:
@@ -357,19 +380,32 @@ private:
     static constexpr int kAclMemHandleTypeNone = 0;
     static constexpr int kAclMemAllocationTypePinned = 0;
     static constexpr int kAclHbmMemNormal = 5;
+    static constexpr int kAclMemLocationTypeHost = 0;
     static constexpr int kAclMemLocationTypeDevice = 1;
     static constexpr int kAclRtMemAllocGranularityMinimum = 0;
     static constexpr int kAclRtMemAccessReadwrite = 0x3;
+    static constexpr int kAclMemShareHandleTypeFabric = 0x2;
+    static constexpr uint64_t kAclHugePageType = 1;
+    static constexpr int kAclDevAttrHdConnectType = 408;
+    static constexpr int64_t kHdConnectUb = 2;
+    static constexpr int kAclUbOnePortPath = 2;
+    static constexpr int kAclUbMultiPortPath = 3;
+    static constexpr int kAclLinkTypeNotSupported = 207021;
     static constexpr uint64_t kAclRtVmmExportFlagDisablePidValidation = 0x1ULL;
 
     void *lib_{nullptr};
     bool initialized_{false};
 
-    void *resolve_symbol(const char *name) const {
+    void *find_symbol(const char *name) const {
         void *sym = dlsym(RTLD_DEFAULT, name);
         if (sym == nullptr && lib_ != nullptr) {
             sym = dlsym(lib_, name);
         }
+        return sym;
+    }
+
+    void *resolve_symbol(const char *name) const {
+        void *sym = find_symbol(name);
         if (sym == nullptr) {
             throw std::runtime_error(std::string("CANN ACL symbol not found: ") + name);
         }
@@ -509,6 +545,8 @@ public:
     uint64_t mapping_bytes{0};
     void *borrowed_context{nullptr};
     bool vmm_mapped{false};
+    uint64_t host_counter_addr{0};
+    bool copy_counter{false};
 
     void close() {
         std::string cleanup_error;
@@ -525,14 +563,28 @@ public:
         if (vmm_mapped) {
             api.vmm_unmap_with_check(reinterpret_cast<void *>(device_addr));
             vmm_mapped = false;
+            host_counter_addr = 0;
+        }
+        // After unmap the two resources are independent. Only failed releases need a retry.
+        std::string cleanup_error;
+        if (vmm_handle != nullptr) {
+            const int rc = api.vmm_free_physical(vmm_handle);
+            if (rc == 0) {
+                vmm_handle = nullptr;
+            } else {
+                append_cleanup_error(cleanup_error, "aclrtFreePhysical failed with code " + std::to_string(rc));
+            }
         }
         if (device_addr != 0) {
-            api.vmm_release_address_with_check(reinterpret_cast<void *>(device_addr));
-            device_addr = 0;
+            const int rc = api.vmm_release_address(reinterpret_cast<void *>(device_addr));
+            if (rc == 0) {
+                device_addr = 0;
+            } else {
+                append_cleanup_error(cleanup_error, "aclrtReleaseMemAddress failed with code " + std::to_string(rc));
+            }
         }
-        if (vmm_handle != nullptr) {
-            api.vmm_free_physical_with_check(vmm_handle);
-            vmm_handle = nullptr;
+        if (!cleanup_error.empty()) {
+            throw std::runtime_error(cleanup_error);
         }
     }
 
@@ -578,12 +630,26 @@ public:
     }
 
     int32_t load_counter(uint64_t offset) const {
-        int32_t value = 0;
-        copy_from(&value, offset, sizeof(value));
+        if (copy_counter) {
+            int32_t value = 0;
+            copy_from(&value, offset, sizeof(value));
+            return value;
+        }
+        int32_t value = __atomic_load_n(counter_address(offset), __ATOMIC_ACQUIRE);
+        counter_fence();
         return value;
     }
 
-    void store_counter(uint64_t offset, int32_t value) const { copy_to(offset, &value, sizeof(value)); }
+    void store_counter(uint64_t offset, int32_t value) const {
+        if (copy_counter) {
+            copy_to(offset, &value, sizeof(value));
+            return;
+        }
+        volatile int32_t *address = counter_address(offset);
+        counter_fence();
+        __atomic_store_n(address, value, __ATOMIC_RELEASE);
+        counter_fence();
+    }
 
     void notify_counter(uint64_t offset, int32_t value, WorkerChipOrchNotifyOp op) const {
         if (offset % sizeof(int32_t) != 0) {
@@ -593,7 +659,7 @@ public:
             throw std::invalid_argument("region counter notify op is invalid");
         }
         if (op == WorkerChipOrchNotifyOp::Add) {
-            value = load_counter(offset) + value;
+            value = static_cast<int32_t>(static_cast<uint32_t>(load_counter(offset)) + static_cast<uint32_t>(value));
         }
         store_counter(offset, value);
     }
@@ -617,23 +683,41 @@ public:
         if (!worker_chip_orch_comm::valid_wait_cmp(cmp)) {
             throw std::invalid_argument("region counter wait comparison is invalid");
         }
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns);
+        const auto start = std::chrono::steady_clock::now();
+        const auto timeout = std::chrono::duration<uint64_t, std::nano>(timeout_ns);
         while (true) {
             int32_t observed = load_counter(offset);
             bool matched = worker_chip_orch_comm::compare_counter(observed, operand, cmp);
             if (matched) {
                 return std::make_tuple(kWaitStatusOk, kWaitErrorNone, observed, true, std::string{});
             }
-            if (std::chrono::steady_clock::now() >= deadline) {
+            if (std::chrono::steady_clock::now() - start >= timeout) {
                 return std::make_tuple(
                     kWaitStatusTimeout, kWaitErrorSignalTimeout, observed, false, std::string{"SIGNAL_WAIT timed out"}
                 );
             }
-            std::this_thread::sleep_for(std::chrono::nanoseconds(kWaitPollIntervalNs));
+            std::this_thread::sleep_for(std::chrono::microseconds(copy_counter ? 50 : 5));
         }
     }
 
 private:
+    volatile int32_t *counter_address(uint64_t offset) const {
+        validate_mapping_range_or_throw(offset, sizeof(int32_t));
+        uint64_t base = profile == RegionMappingProfile::SimPosixShm ? device_addr : host_counter_addr;
+        if (base == 0) {
+            throw std::runtime_error("region COUNTER has no Host mapping");
+        }
+        return reinterpret_cast<volatile int32_t *>(static_cast<uintptr_t>(base + offset));
+    }
+
+    static void counter_fence() {
+#if defined(__aarch64__)
+        __asm__ volatile("dsb sy" ::: "memory");
+#else
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+    }
+
     void close_collecting(std::string &cleanup_error) {
         if (borrowed_context != nullptr) {
             try {
@@ -655,32 +739,17 @@ private:
             }
             return;
         }
-        uint64_t mapped_addr = std::exchange(device_addr, 0);
-        uint64_t mapped_bytes = std::exchange(mapping_bytes, 0);
-        void *physical_handle = std::exchange(vmm_handle, nullptr);
-        int mapped_device_id = std::exchange(device_id, -1);
-        int mapped_fd = std::exchange(fd, -1);
-
         if (profile == RegionMappingProfile::OnboardVmm) {
-            if (mapped_addr == 0 && physical_handle == nullptr) {
-                return;
-            }
             try {
-                if (mapped_device_id < 0) {
-                    throw std::runtime_error("onboard mapped-region handle has no device id");
-                }
-                AclRuntimeApi &api = acl_api();
-                api.bind_device_with_check(mapped_device_id);
-                api.vmm_release_collecting(
-                    reinterpret_cast<void *>(static_cast<uintptr_t>(mapped_addr)), physical_handle, cleanup_error
-                );
-            } catch (const std::exception &exc) {
-                append_cleanup_error(cleanup_error, exc.what());
-            } catch (...) {
-                append_cleanup_error(cleanup_error, "onboard mapped-region cleanup failed");
+                close_buffer_mapping();
+            } catch (const std::exception &error) {
+                append_cleanup_error(cleanup_error, error.what());
             }
             return;
         }
+        uint64_t mapped_addr = std::exchange(device_addr, 0);
+        uint64_t mapped_bytes = std::exchange(mapping_bytes, 0);
+        int mapped_fd = std::exchange(fd, -1);
 
         if (mapped_addr != 0 &&
             munmap(reinterpret_cast<void *>(static_cast<uintptr_t>(mapped_addr)), mapped_bytes) != 0) {
@@ -697,7 +766,6 @@ private:
     static constexpr int kWaitStatusTimeout = -1;
     static constexpr int kWaitErrorNone = 0;
     static constexpr int kWaitErrorSignalTimeout = 7;
-    static constexpr int64_t kWaitPollIntervalNs = 50000;
 };
 
 class RegionEntry {
@@ -933,6 +1001,12 @@ public:
 
     uint64_t value() const { return handle_; }
 
+    const char *counter_access() const {
+        auto mapping = region_registry().lease(handle_);
+        if (mapping->copy_counter) return "copy";
+        return mapping->host_counter_addr == 0 ? "none" : "map";
+    }
+
 private:
     uint64_t handle_{0};
     std::string owner_token_;
@@ -970,8 +1044,12 @@ RegionHandle import_sim_region(
 
 RegionHandle import_onboard_region(
     int device_id, uint64_t shareable_handle, uint64_t mapping_bytes, const std::string &owner_token,
-    const char *device_error, const char *size_error, const char *owner_error, void *borrowed_context = nullptr
+    const char *device_error, const char *size_error, const char *owner_error, void *borrowed_context = nullptr,
+    std::string_view fabric_handle = {}, bool map_counters = false, bool copy_counter = false
 ) {
+    if (map_counters && copy_counter) {
+        throw std::invalid_argument("counter import must select one access mode");
+    }
     if (device_id < 0) {
         throw std::invalid_argument(device_error);
     }
@@ -985,6 +1063,7 @@ RegionHandle import_onboard_region(
     auto mapping = std::make_unique<RegionMapping>();
     mapping->owner_token = owner_token;
     mapping->profile = RegionMappingProfile::OnboardVmm;
+    mapping->copy_counter = copy_counter;
     mapping->borrowed_context = borrowed_context;
     mapping->device_id = device_id;
     mapping->mapping_bytes = mapping_bytes;
@@ -992,12 +1071,44 @@ RegionHandle import_onboard_region(
         region.bind_acl_device();
         auto &api = acl_api();
         region.shareable_handle = shareable_handle;
-        region.vmm_handle = api.vmm_import_shareable_with_check(shareable_handle, device_id);
-        void *mapped_addr = api.vmm_reserve_with_check(mapping_bytes);
-        region.device_addr = reinterpret_cast<uint64_t>(mapped_addr);
-        api.vmm_map_with_check(mapped_addr, mapping_bytes, region.vmm_handle);
-        // MapMem grants access to the importing device.
-        region.vmm_mapped = true;
+        const bool fabric = !fabric_handle.empty();
+        const bool probe_ub = map_counters && api.uses_ub(device_id);
+        auto import_and_map = [&](bool select_ub_link) {
+            region.vmm_handle = fabric ? api.vmm_import_fabric_with_check(fabric_handle) :
+                                         api.vmm_import_shareable_with_check(shareable_handle, device_id);
+            const bool explicit_link = select_ub_link && api.try_set_ub_map_link(region.vmm_handle);
+            if (select_ub_link && !explicit_link) region.copy_counter = true;
+
+            void *mapped_addr = api.vmm_reserve_with_check(mapping_bytes, fabric);
+            region.device_addr = reinterpret_cast<uint64_t>(mapped_addr);
+            try {
+                api.vmm_map_with_check(mapped_addr, mapping_bytes, region.vmm_handle);
+            } catch (const std::runtime_error &error) {
+                if (!explicit_link) throw;
+                LOG_INFO("Explicit UB mapping failed (%s); retrying with the default link", error.what());
+                return false;
+            }
+            // MapMem already grants device access, which is sufficient for ACL copies.
+            region.vmm_mapped = true;
+            if (map_counters && !region.copy_counter) {
+                if (api.try_vmm_set_host_access(mapped_addr, mapping_bytes)) {
+                    region.host_counter_addr = region.device_addr;
+                } else {
+                    region.copy_counter = true;
+                    return !explicit_link;
+                }
+            }
+            return true;
+        };
+        if (!import_and_map(probe_ub)) {
+            // A successful SetLink remains attached to the imported handle.
+            region.close_buffer_mapping();
+            region.copy_counter = true;
+            import_and_map(false);
+        }
+        if (map_counters || copy_counter) {
+            LOG_INFO("Counter access for device %d: %s", device_id, region.copy_counter ? "copy" : "map");
+        }
     };
     if (borrowed_context != nullptr) {
         // Register before acquiring native resources so failed imports have a retry owner.
@@ -1667,6 +1778,84 @@ RegionVmmExport allocate_shared_buffer(ChipWorker &worker, uint64_t nbytes) {
     }
 }
 
+// One receipt per registration. Native transitions precede delivery of pending
+// Python signals, even when the caller never receives the return value.
+struct StorageReceipt {
+    enum class State { EMPTY, LIVE, RELEASING, RELEASED };
+    std::shared_ptr<std::atomic<State>> state = std::make_shared<std::atomic<State>>(State::EMPTY);
+    ChipWorker *registrar = nullptr;
+    uint64_t base = 0;
+
+    bool live() const { return state->load() == State::LIVE; }
+    bool inactive() const {
+        const auto current = state->load();
+        return current == State::EMPTY || current == State::RELEASED;
+    }
+
+    void release(ChipWorker &worker) {
+        if (registrar != &worker) throw std::invalid_argument("native storage belongs to another worker");
+        if (inactive()) return;
+        State expected = State::LIVE;
+        if (!state->compare_exchange_strong(expected, State::RELEASING))
+            throw std::runtime_error("native storage release is unconfirmed");
+        try {
+            worker.free(base);
+        } catch (const DeviceBufferInUse &) {
+            state->store(State::LIVE);
+            throw;
+        } catch (const ExecutionContextRefused &) {
+            state->store(State::LIVE);
+            throw;
+        }
+        if (!inactive()) throw std::runtime_error("native storage release is unconfirmed");
+    }
+};
+
+void adopt_device_storage(
+    ChipWorker &worker, nb::handle capsule, uint64_t address, uint64_t nbytes, StorageReceipt &receipt
+) {
+    if (receipt.base) throw std::invalid_argument("native storage receipt already used");
+    if (!PyCapsule_IsValid(capsule.ptr(), SIMPLER_NATIVE_STORAGE_CAPSULE))
+        throw std::invalid_argument("expected a simpler.NativeStorage capsule");
+    const auto &storage =
+        *static_cast<const SimplerNativeStorage *>(PyCapsule_GetPointer(capsule.ptr(), SIMPLER_NATIVE_STORAGE_CAPSULE));
+    const auto environment = worker.execution_environment();
+    if (!environment || !environment->borrowed || environment->process_id != storage.process_id ||
+        environment->device_id != storage.device_id || environment->context_generation != storage.context_generation ||
+        !address || !nbytes || address != storage.address || nbytes != storage.nbytes || !storage.context ||
+        !storage.retain || !storage.release)
+        throw std::invalid_argument("native storage does not match the borrowed context or allocation");
+
+    // The capsule can disappear immediately after registration. Transfer a
+    // separate native reference only when the allocation table accepts it.
+    struct Owner {
+        SimplerNativeStorage api;
+        std::shared_ptr<std::atomic<StorageReceipt::State>> state;
+        Owner(const SimplerNativeStorage &value, const StorageReceipt &receipt) :
+            api(value),
+            state(receipt.state) {
+            api.retain(api.context);
+        }
+        ~Owner() {
+            api.release(api.context);
+            state->store(StorageReceipt::State::RELEASED);
+        }
+        Owner(const Owner &) = delete;
+        Owner &operator=(const Owner &) = delete;
+    };
+    receipt.registrar = &worker;
+    receipt.base = address;
+    auto owner = std::make_unique<Owner>(storage, receipt);
+    auto release = [](void *value, void *) noexcept {
+        delete static_cast<Owner *>(value);
+        return 0;
+    };
+    worker.adopt_shared_buffer(address, nbytes, nbytes, release, owner.get());
+    owner.release();
+    auto expected = StorageReceipt::State::EMPTY;
+    receipt.state->compare_exchange_strong(expected, StorageReceipt::State::LIVE);
+}
+
 void region_vmm_zero_range(uint64_t handle, uint64_t offset, uint64_t nbytes) {
     std::lock_guard<std::mutex> lk(region_vmm_mu());
     auto it = g_region_vmm_allocations().find(handle);
@@ -2195,8 +2384,13 @@ NB_MODULE(_task_interface, m) {
     // silently — struct layouts differ and fields read as garbage.
     m.attr("__build_commit__") = SIMPLER_BUILD_COMMIT;
 
+    nb::exception<DeviceBufferInUse>(m, "_DeviceBufferInUse", PyExc_RuntimeError);
     nb::exception<ExecutionContextRefused>(m, "ExecutionContextRefused", PyExc_RuntimeError);
+    nb::exception<CoreSwimlaneCaptureFailed>(m, "CoreSwimlaneCaptureFailed", PyExc_RuntimeError);
+    nb::exception<UnadmittedAllocationError>(m, "_UnadmittedAllocationError", PyExc_MemoryError);
     nb::exception<RunPreparationRefused>(m, "RunPreparationRefused", PyExc_RuntimeError);
+    nb::exception<CommMarkerCleanupError>(m, "CommMarkerCleanupError", PyExc_RuntimeError);
+    nb::exception<CommTeardownDeferred>(m, "CommTeardownDeferred", PyExc_RuntimeError);
 
     // --- DataType enum ---
     nb::enum_<DataType>(m, "DataType")
@@ -2231,7 +2425,12 @@ NB_MODULE(_task_interface, m) {
     );
 
     // --- Constants ---
+    m.attr("_DEFAULT_RUN_RESOURCE_SETS") = kDefaultRunResourceSets;
     m.attr("MAX_TENSOR_DIMS") = MAX_TENSOR_DIMS;
+    m.attr("COMM_CONTEXT_ABI") = nb::make_tuple(
+        sizeof(CommContext), offsetof(CommContext, rankId), offsetof(CommContext, windowsIn),
+        offsetof(CommContext, windowsOut)
+    );
     m.attr("MAX_REGISTERED_CALLABLE_IDS") = MAX_REGISTERED_CALLABLE_IDS;
     m.attr("RUNTIME_ENV_RING_COUNT") = RUNTIME_ENV_RING_COUNT;
 #if SIMPLER_HOST_STRACE
@@ -2942,6 +3141,24 @@ NB_MODULE(_task_interface, m) {
     // --- TaskArgs (unified vector-backed builder with per-tensor TensorArgType tags) ---
     nb::class_<TaskArgs>(m, "TaskArgs", nb::is_weak_referenceable())
         .def(nb::init<>())
+        .def("_with_scalar_values", &TaskArgs::with_scalar_values, nb::arg("values"))
+        .def(
+            "_with_tensor_views",
+            [](const TaskArgs &self, const nb::dict &views) {
+                TaskArgs result = self;
+                for (auto [key, value] : views) {
+                    const size_t index = nb::cast<size_t>(key);
+                    if (index >= static_cast<size_t>(self.tensor_count()))
+                        throw std::out_of_range("TaskArgs tensor index");
+                    const auto view = nb::cast<Tensor>(value);
+                    validate_tensor(view);
+                    check_access_subset(view.buffer.access, self.tag(static_cast<int32_t>(index)));
+                    result.set_tensor(index, view);
+                }
+                return result;
+            },
+            nb::arg("views")
+        )
         .def(
             "with_ccu_bindings",
             [](const TaskArgs &self, nb::list entries) {
@@ -3110,6 +3327,21 @@ NB_MODULE(_task_interface, m) {
         )
 
         .def("clear", &TaskArgs::clear)
+        .def(
+            "snapshot_for_replay",
+            [](const TaskArgs &args) -> std::optional<TaskArgs> {
+                if (args.explicit_dep_count() != 0 || !args.ccu_bindings().empty()) return std::nullopt;
+                for (int32_t i = 0; i < args.tensor_count(); ++i) {
+                    const auto backend = static_cast<BackendKind>(args.tensor(i).buffer.backend_kind);
+                    if (args.transfer(i) == TensorTransfer::MAP || backend == BackendKind::REMOTE_SIDECAR ||
+                        backend == BackendKind::SHARED_FD_SLICE || backend == BackendKind::VMM_SHAREABLE) {
+                        return std::nullopt;
+                    }
+                }
+                return args;
+            },
+            "Copy local argument descriptors for replay, or return None for unsupported metadata."
+        )
 
         .def(
             "__len__",
@@ -3218,38 +3450,6 @@ NB_MODULE(_task_interface, m) {
         nb::arg("direction"), "Return the string name of an ArgDirection."
     );
 
-    const auto parse_core_async_capability = [](const nb::object &value) {
-        CoreAsyncCapability result{};
-        if (value.is_none()) return normalize_core_async_capability(result);
-        if (!nb::isinstance<nb::dict>(value))
-            throw std::invalid_argument("async_capability must be a version-1 dictionary");
-        const auto dictionary = nb::cast<nb::dict>(value);
-        if (dictionary.size() != 4 || !dictionary.contains("version") || !dictionary.contains("mode") ||
-            !dictionary.contains("max_conditions") || !dictionary.contains("condition_types"))
-            throw std::invalid_argument("invalid async_capability fields");
-        const auto integer = [&](const char *key) -> int64_t {
-            const auto field = dictionary[key];
-            if (!PyLong_CheckExact(field.ptr()))
-                throw std::invalid_argument("async_capability fields must be integers");
-            return nb::cast<int64_t>(field);
-        };
-        const int64_t version = integer("version");
-        const int64_t count = integer("max_conditions");
-        const int64_t types = integer("condition_types");
-        if (version != 1 || count < 0 || count > 64 || types < 0 || types > 3 ||
-            !nb::isinstance<nb::str>(dictionary["mode"]))
-            throw std::invalid_argument("invalid async_capability version, mode, or bounds");
-        const auto mode = nb::cast<std::string>(dictionary["mode"]);
-        if (mode == "SYNCHRONOUS") result.mode = CoreAsyncMode::SYNCHRONOUS;
-        else if (mode == "DEFERRED") result.mode = CoreAsyncMode::DEFERRED;
-        else if (mode == "UNKNOWN") result.mode = static_cast<CoreAsyncMode>(0);
-        else throw std::invalid_argument("invalid async_capability mode");
-        result.version = 1;
-        result.max_conditions = static_cast<uint8_t>(count);
-        result.condition_types = static_cast<uint8_t>(types);
-        return normalize_core_async_capability(result);
-    };
-
     // --- PyCoreCallable wrapper ---
     struct PyCoreCallable {
         std::vector<uint8_t> buffer_;
@@ -3259,33 +3459,28 @@ NB_MODULE(_task_interface, m) {
     nb::class_<PyCoreCallable>(m, "CoreCallable")
         .def_static(
             "build",
-            [parse_core_async_capability](
-                std::vector<ArgDirection> signature, nb::bytes binary, nb::object async_capability
-            ) -> PyCoreCallable {
+            [](std::vector<ArgDirection> signature, nb::bytes binary) -> PyCoreCallable {
+                if (binary.size() > std::numeric_limits<uint32_t>::max())
+                    throw std::invalid_argument("CoreCallable binary exceeds wire size limit");
+                uint32_t binary_align = CALLABLE_BINARY_ALIGN_UNKNOWN;
+                if (!PyBytes_CheckExact(binary.ptr())) {
+                    const nb::object extracted_type =
+                        nb::module_::import_("simpler_setup.elf_parser").attr("ExtractedText");
+                    if (reinterpret_cast<PyObject *>(Py_TYPE(binary.ptr())) == extracted_type.ptr()) {
+                        binary_align = nb::cast<uint32_t>(nb::getattr(binary, "alignment"));
+                    }
+                }
                 auto bin_ptr = reinterpret_cast<const void *>(binary.c_str());
                 auto bin_size = static_cast<uint32_t>(binary.size());
                 auto buf = make_callable<CORE_MAX_TENSOR_ARGS>(
-                    signature.data(), static_cast<int32_t>(signature.size()), bin_ptr, bin_size,
-                    parse_core_async_capability(async_capability)
+                    signature.data(), static_cast<int32_t>(signature.size()), bin_ptr, bin_size, binary_align
                 );
                 return PyCoreCallable{std::move(buf)};
             },
-            nb::arg("signature"), nb::arg("binary"), nb::arg("async_capability") = nb::none(),
-            "Build a CoreCallable from a signature list and binary bytes. The dump "
-            "maps signature entry i to payload slot i positionally."
-        )
-
-        .def_prop_ro(
-            "async_capability",
-            [](const PyCoreCallable &self) {
-                const auto value = normalize_core_async_capability(self.get().async_capability());
-                nb::dict result;
-                result["version"] = 1;
-                result["mode"] = value.mode == CoreAsyncMode::SYNCHRONOUS ? "SYNCHRONOUS" : "DEFERRED";
-                result["max_conditions"] = value.max_conditions;
-                result["condition_types"] = value.condition_types;
-                return result;
-            }
+            nb::arg("signature"), nb::arg("binary"),
+            "Build a CoreCallable from a signature list and binary bytes. Hardware kernels require the result of "
+            "extract_text_section(); simulator shared libraries use plain bytes. "
+            "The dump maps signature entry i to payload slot i positionally."
         )
 
         .def(
@@ -3312,6 +3507,14 @@ NB_MODULE(_task_interface, m) {
             "Size of the binary payload in bytes."
         )
 
+        .def_prop_ro(
+            "binary_align",
+            [](const PyCoreCallable &self) -> uint32_t {
+                return self.get().binary_align();
+            },
+            "Effective hardware code alignment in bytes, or 0 for input without extracted alignment."
+        )
+
         .def(
             "buffer_ptr",
             [](const PyCoreCallable &self) -> uint64_t {
@@ -3331,7 +3534,8 @@ NB_MODULE(_task_interface, m) {
         .def("__repr__", [](const PyCoreCallable &self) -> std::string {
             const auto &c = self.get();
             std::ostringstream os;
-            os << "CoreCallable(sig_count=" << c.sig_count() << ", binary_size=" << c.binary_size() << ")";
+            os << "CoreCallable(sig_count=" << c.sig_count() << ", binary_size=" << c.binary_size()
+               << ", binary_align=" << c.binary_align() << ")";
             return os.str();
         });
 
@@ -3399,7 +3603,7 @@ NB_MODULE(_task_interface, m) {
                     reinterpret_cast<const uint8_t *>(raw.c_str()),
                     reinterpret_cast<const uint8_t *>(raw.c_str()) + raw.size()
                 );
-                normalize_chip_callable_buffer(buf.data(), buf.size());
+                validate_chip_callable_buffer(buf.data(), buf.size());
                 return PyChipCallable{std::move(buf)};
             },
             nb::arg("raw"),
@@ -3407,6 +3611,15 @@ NB_MODULE(_task_interface, m) {
             "buffer_ptr() points to (size buffer_size()). Inverse of the "
             "serialisation used to ship a ChipCallable across the L4 "
             "cascade IPC channel."
+        )
+
+        .def(
+            "_with_calendar_pgo_disabled",
+            [](const PyChipCallable &self) {
+                auto copy = self;
+                reinterpret_cast<ChipCallable *>(copy.buffer_.data())->disable_calendar_pgo();
+                return copy;
+            }
         )
 
         .def(
@@ -3531,8 +3744,6 @@ NB_MODULE(_task_interface, m) {
                 const uint8_t *child_start = reinterpret_cast<const uint8_t *>(parent.storage_ + offset);
                 const size_t child_size = CoreCallable::binary_data_offset() + c.binary_size();
                 std::vector<uint8_t> child_buf(child_start, child_start + child_size);
-                reinterpret_cast<CoreCallable *>(child_buf.data())->async_capability_ =
-                    normalize_core_async_capability(c.async_capability());
                 return PyCoreCallable{std::move(child_buf)};
             },
             nb::arg("i"), "Return the CoreCallable child at index i."
@@ -3543,7 +3754,8 @@ NB_MODULE(_task_interface, m) {
             [](const PyChipCallable &self, int32_t i) -> uint32_t {
                 return self.get().child_offset(i);
             },
-            nb::arg("i"), "Return the byte offset of child i within storage (must be multiple of 64)."
+            nb::arg("i"),
+            "Return the byte offset of child i's CoreCallable object from the start of ChipCallable storage."
         )
 
         .def(
@@ -3667,7 +3879,6 @@ NB_MODULE(_task_interface, m) {
     // --- CallConfig ---
     nb::class_<CallConfig>(m, "CallConfig")
         .def(nb::init<>())
-        .def_rw("aicpu_thread_num", &CallConfig::aicpu_thread_num)
         // runtime_env returns an internal reference so `cfg.runtime_env.ring_heap = X`
         // writes through to the owning CallConfig (rv_policy::reference_internal).
         .def_prop_rw(
@@ -3696,6 +3907,58 @@ NB_MODULE(_task_interface, m) {
                     c.enable_chip_swimlane = (level < 0) ? 0 : (level > 4) ? 4 : level;
                 }
             }
+        )
+        .def_prop_rw(
+            "enable_core_swimlane",
+            [](const CallConfig &c) {
+                return static_cast<bool>(c.enable_core_swimlane);
+            },
+            [](CallConfig &c, bool v) {
+                c.enable_core_swimlane = v ? 1 : 0;
+            }
+        )
+        .def_prop_rw(
+            "core_swimlane_ring_size_mib",
+            [](const CallConfig &c) {
+                return c.core_swimlane_ring_size_mib;
+            },
+            [](CallConfig &c, int32_t value) {
+                CallConfig::validate_core_swimlane_ring_size_mib(value);
+                c.core_swimlane_ring_size_mib = value;
+            },
+            "Core Swimlane ring size in MiB per physical subcore (0 leaves it unspecified)."
+        )
+        .def_prop_rw(
+            "calendar_pgo_mode",
+            [](const CallConfig &c) {
+                return c.calendar_pgo_mode;
+            },
+            [](CallConfig &c, nb::object v) {
+                if (PyBool_Check(v.ptr())) {
+                    throw std::invalid_argument(
+                        "calendar_pgo_mode: expected 'default' / 'graph_only' / 'disabled' or int 0..2, not bool"
+                    );
+                }
+                if (nb::isinstance<nb::str>(v)) {
+                    const std::string name = nb::cast<std::string>(v);
+                    if (name == "default") {
+                        c.calendar_pgo_mode = CallConfig::kCalendarPgoDefault;
+                    } else if (name == "graph_only") {
+                        c.calendar_pgo_mode = CallConfig::kCalendarPgoGraphOnly;
+                    } else if (name == "disabled") {
+                        c.calendar_pgo_mode = CallConfig::kCalendarPgoDisabled;
+                    } else {
+                        throw std::invalid_argument(
+                            "calendar_pgo_mode: unknown mode '" + name + "' (default / graph_only / disabled)"
+                        );
+                    }
+                    return;
+                }
+                const int32_t mode = nb::cast<int32_t>(v);
+                CallConfig::validate_calendar_pgo_mode(mode);
+                c.calendar_pgo_mode = mode;
+            },
+            "A5 HBG calendar PGO mode: 0/'default', 1/'graph_only', or 2/'disabled'."
         )
         // Accepts the mode's name ("off" / "partial" / "hybrid" / "full"), a
         // Python bool (`True` == "partial", the mode a bare `--dump-args`
@@ -3781,11 +4044,15 @@ NB_MODULE(_task_interface, m) {
         )
         .def("__repr__", [append_ring_values](const CallConfig &self) -> std::string {
             std::ostringstream os;
-            os << "CallConfig(aicpu_thread_num=" << self.aicpu_thread_num
-               << ", enable_chip_swimlane=" << self.enable_chip_swimlane
+            os << "CallConfig(enable_chip_swimlane=" << self.enable_chip_swimlane
+               << ", enable_core_swimlane=" << (self.enable_core_swimlane ? "True" : "False")
+               << ", core_swimlane_ring_size_mib=" << self.core_swimlane_ring_size_mib
                << ", enable_dump_args=" << self.enable_dump_args << ", enable_pmu=" << self.enable_pmu
                << ", enable_dep_gen=" << (self.enable_dep_gen ? "True" : "False")
                << ", enable_scope_stats=" << (self.enable_scope_stats ? "True" : "False");
+            if (self.calendar_pgo_mode != CallConfig::kCalendarPgoDefault) {
+                os << ", calendar_pgo_mode=" << self.calendar_pgo_mode;
+            }
             if (self.runtime_env.any()) {
                 append_ring_values(os, "runtime_env.ring_task_window", true, self.runtime_env.ring_task_window);
                 append_ring_values(os, "runtime_env.ring_heap", true, self.runtime_env.ring_heap);
@@ -3822,22 +4089,34 @@ NB_MODULE(_task_interface, m) {
         });
 
     nb::class_<ChipWorkerNativeRun>(m, "_ChipWorkerNativeRun")
-        .def_ro("slot_id", &ChipWorkerNativeRun::slot_id)
-        .def_ro("generation", &ChipWorkerNativeRun::generation)
-        .def_ro("run_epoch", &ChipWorkerNativeRun::run_epoch)
-        .def_ro("run_id", &ChipWorkerNativeRun::run_id)
-        .def_ro("dispatch_id", &ChipWorkerNativeRun::dispatch_id);
+        .def_prop_ro("slot_id", &ChipWorkerNativeRun::slot_id)
+        .def_prop_ro("generation", &ChipWorkerNativeRun::generation)
+        .def_prop_ro("run_id", &ChipWorkerNativeRun::run_id)
+        .def_prop_ro("dispatch_id", &ChipWorkerNativeRun::dispatch_id);
 
     nb::enum_<ChipRunPreparationDisposition>(m, "_ChipRunPreparationDisposition")
         .value("VALIDATED_ONLY", ChipRunPreparationDisposition::VALIDATED_ONLY)
         .value("NATIVE_PREPARED", ChipRunPreparationDisposition::NATIVE_PREPARED);
 
+    nb::class_<ChipRunCancelFlag>(m, "_ChipRunCancelFlag")
+        .def(nb::init<>())
+        .def("request", &ChipRunCancelFlag::request);
+
     nb::class_<ChipRun>(m, "_ChipRun")
         .def("done", &ChipRun::done)
+        .def("_progress_observation", &ChipRun::progress_observation, nb::call_guard<nb::gil_scoped_release>())
+        .def("_prepare_front", &ChipRun::prepare_front)
         .def("activate", &ChipRun::activate)
+        .def(
+            "bind_peer_cancel",
+            [](ChipRun &self, uint64_t address) {
+                self.bind_peer_cancel(reinterpret_cast<const int32_t *>(address));
+            }
+        )
         .def("abandon", &ChipRun::abandon, nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("launched", &ChipRun::launched)
         .def_prop_ro("_execution_ended", &ChipRun::execution_ended)
+        .def_prop_ro("_runtime_buffer_addr", &ChipRun::runtime_buffer_addr)
         .def_prop_ro("lane_poisoned", &ChipRun::lane_poisoned)
         .def_prop_ro("_owner_recovery_required", &ChipRun::owner_recovery_required)
         .def_prop_ro("preparation_disposition", &ChipRun::preparation_disposition)
@@ -3878,30 +4157,38 @@ NB_MODULE(_task_interface, m) {
 
     // --- ChipWorker ---
     bind_native_submission(m);
+    nb::class_<StorageReceipt>(m, "_StorageReceipt")
+        .def(nb::init<>())
+        .def_prop_ro("live", &StorageReceipt::live)
+        .def_prop_ro("inactive", &StorageReceipt::inactive)
+        .def("release", &StorageReceipt::release);
+
     nb::class_<ChipWorker>(m, "_ChipWorker")
         .def(nb::new_([] {
             return std::make_shared<ChipWorker>();
         }))
+        .def_static("_for_device_group", &ChipWorker::for_device_group, nb::arg("directory"), nb::arg("device_ids"))
         .def(
             "init",
             [](ChipWorker &self, const std::string &host_lib_path, const std::string &aicpu_path,
                const std::string &aicore_path, const std::string &dispatcher_path, int device_id,
                std::optional<CallConfig> prewarm_config, bool enable_sdma, const std::string &sim_context_path,
                const std::string &sdma_warmup_path, bool collect_across_runs, uint64_t workspace_budget_bytes,
-               bool manage_workspace, uint32_t requested_pipeline_depth,
-               std::optional<uint64_t> borrowed_context_generation) {
+               bool manage_workspace, uint32_t slot_directory_size, std::optional<uint64_t> borrowed_context_generation,
+               bool disable_pgo) {
                 self.init(
                     host_lib_path, aicpu_path, aicore_path, dispatcher_path, device_id,
                     prewarm_config.has_value() ? &(*prewarm_config) : nullptr, enable_sdma, sim_context_path,
                     sdma_warmup_path, collect_across_runs, workspace_budget_bytes, manage_workspace,
-                    requested_pipeline_depth, borrowed_context_generation
+                    slot_directory_size, borrowed_context_generation, disable_pgo
                 );
             },
             nb::arg("host_lib_path"), nb::arg("aicpu_path"), nb::arg("aicore_path"), nb::arg("dispatcher_path"),
             nb::arg("device_id"), nb::arg("prewarm_config") = nb::none(), nb::arg("enable_sdma") = false,
             nb::arg("sim_context_path") = "", nb::arg("sdma_warmup_path") = "", nb::arg("collect_across_runs") = false,
             nb::arg("workspace_budget_bytes") = 0, nb::arg("manage_workspace") = false,
-            nb::arg("requested_pipeline_depth") = 0, nb::kw_only(), nb::arg("borrowed_context_generation") = nb::none(),
+            nb::arg("slot_directory_size") = 0, nb::kw_only(), nb::arg("borrowed_context_generation") = nb::none(),
+            nb::arg("disable_pgo") = false,
             // Release the GIL for the (potentially long) native device attach so
             // another Python thread can run during it — e.g. a concurrent close()
             // observing INITIALIZING and failing fast (a GIL held for the whole
@@ -3916,7 +4203,9 @@ NB_MODULE(_task_interface, m) {
             "kernels can use get_dma_workspace; init raises if the platform lacks support for the requested workspace. "
             "borrowed_context_generation selects the already-current caller RTS context; it must be nonzero. "
             "The caller keeps that context current and alive through successful finalize. Failed rollback "
-            "retains the binding for explicit finalize and prevents reinitialization."
+            "retains the binding for explicit finalize and prevents reinitialization. "
+            "disable_pgo=True disables A5 HBG online Calendar PGO for temporary DFX use. "
+            "Its use is discouraged in production releases."
         )
         .def("finalize", &ChipWorker::finalize)
         .def("_validate_execution_context", &ChipWorker::validate_execution_context)
@@ -4039,6 +4328,7 @@ NB_MODULE(_task_interface, m) {
             nb::call_guard<nb::gil_scoped_release>(),
             "Drain active native ownership, abandon unlaunched work, and close the chip run lane."
         )
+        .def("_fence_chip_run_lane", &ChipWorker::fence_chip_run_lane, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "_stop_chip_run_lane_admission", &ChipWorker::stop_chip_run_lane_admission,
             nb::call_guard<nb::gil_scoped_release>(),
@@ -4060,16 +4350,20 @@ NB_MODULE(_task_interface, m) {
         .def(
             "_submit_chip_run_direct",
             [](ChipWorker &self, int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
-               uintptr_t caller_stream) {
+               uintptr_t caller_stream, std::shared_ptr<ChipRunCancelFlag> peer_cancel, bool defer_launch) {
                 return self.submit_chip_run(
-                    callable_id, args, config, nullptr, 0, reinterpret_cast<void *>(caller_stream)
+                    callable_id, args, config, nullptr, 0, reinterpret_cast<void *>(caller_stream), nullptr, false,
+                    std::move(peer_cancel), defer_launch
                 );
             },
             nb::arg("callable_id"), nb::arg("args"), nb::arg("config"), nb::kw_only(), nb::arg("caller_stream") = 0,
+            nb::arg("peer_cancel").none() = nb::none(), nb::arg("defer_launch") = false,
             nb::call_guard<nb::gil_scoped_release>(),
             "Submit materialized task args to the chip native-run lane without a pipeline lease and return the live "
             "run. The lane follows the runtime PipelineContract: compatible runs admit one active plus one prepared "
-            "successor; otherwise this call drains its predecessor before admitting. With caller_stream, "
+            "successor. With defer_launch=True, unavailable successor capacity raises RunPreparationRefused instead "
+            "of draining the predecessor. Activate a deferred run explicitly or abandon it. With defer_launch=False, "
+            "the lane drains the predecessor when required for admission. With caller_stream, "
             "success means both kernels and the caller exit wait are enqueued; launch failures throw. "
             "The caller keeps its stream and buffers alive through retirement. Host copy-back still requires wait."
         )
@@ -4119,9 +4413,10 @@ NB_MODULE(_task_interface, m) {
         .def(
             "_probe_run_retention",
             [](ChipWorker &self, const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &successor,
-               bool launch_successor, uint32_t boundary_timeout_ms, uint32_t successor_start_timeout_ms,
-               bool use_retained_sync) {
+               uint64_t successor_gate_addr, bool launch_successor, uint32_t boundary_timeout_ms,
+               uint32_t successor_start_timeout_ms, bool use_retained_sync) {
                 RunRetentionProbeConfig config{};
+                config.successor_gate_addr = successor_gate_addr;
                 config.launch_successor = launch_successor ? 1u : 0u;
                 config.boundary_timeout_ms = boundary_timeout_ms;
                 config.successor_start_timeout_ms = successor_start_timeout_ms;
@@ -4148,6 +4443,7 @@ NB_MODULE(_task_interface, m) {
                 out["execution_reason"] = report.execution_reason;
                 out["successor_completion_before_read"] = report.successor_completion_before_read;
                 out["successor_completion_after_read"] = report.successor_completion_after_read;
+                out["successor_gate_rc"] = report.successor_gate_rc;
                 out["successor_started"] = report.successor_started != 0;
                 out["boundary_wait_ns"] = report.boundary_wait_ns;
                 out["successor_start_ns"] = report.successor_start_ns;
@@ -4158,7 +4454,7 @@ NB_MODULE(_task_interface, m) {
                 out["successor_drain_ns"] = report.successor_drain_ns;
                 return out;
             },
-            nb::arg("run"), nb::arg("successor"), nb::arg("launch_successor") = true,
+            nb::arg("run"), nb::arg("successor"), nb::arg("successor_gate_addr"), nb::arg("launch_successor") = true,
             nb::arg("boundary_timeout_ms") = 0, nb::arg("successor_start_timeout_ms") = 0,
             nb::arg("use_retained_sync") = false,
             "Run #2267's late-read retention fixture over a launched predecessor and a prepared successor."
@@ -4261,26 +4557,17 @@ NB_MODULE(_task_interface, m) {
             "context manages no workspace, \"unavailable\" when it does but its accounting could not be "
             "read, and \"available\" otherwise. The two failure statuses are distinct on purpose: a "
             "caller protecting teardown must refuse on \"unavailable\" rather than treat it as "
-            "unmanaged. limit_bytes covers the retained temporary buffer and the three pooled arena "
+            "unmanaged. limit_bytes covers HOST argument staging and the pooled arena "
             "regions only (coverage_is_partial is always 1), so it is not a device-wide ceiling."
         )
-        .def_prop_ro("pipeline_depth", &ChipWorker::pipeline_depth)
-        .def_prop_ro("runtime_slot_count", &ChipWorker::runtime_slot_count)
-        .def(
-            "_enable_automatic_admission", &ChipWorker::enable_automatic_admission,
-            "Let this worker's device context size its own run concurrency from the resources it "
-            "proves. False when the loaded module or the context cannot, in which case the worker "
-            "keeps admitting exactly what it was granted."
-        )
+        .def_prop_ro("_run_slot_grant", &ChipWorker::runtime_slot_count)
         .def_prop_ro(
             "automatic_admission", &ChipWorker::automatic_admission,
             "Whether this worker's context sizes its own run concurrency."
         )
         .def_prop_ro(
-            "admissible_run_resource_sets", &ChipWorker::admissible_run_resource_sets,
-            "Run-resource sets this context reports it can hold right now: a count of identities, "
-            "never a byte figure. One until a run has completed its resource commit; the granted "
-            "count on a context that does not size itself."
+            "_admissible_run_resource_sets", &ChipWorker::admissible_run_resource_sets,
+            "Capacity report for the parent worker's admission queue."
         )
         .def_prop_ro(
             "supports_concurrent_native_prepare", &ChipWorker::supports_concurrent_native_prepare,
@@ -4291,19 +4578,9 @@ NB_MODULE(_task_interface, m) {
         .def("_unmap_host_ddr", &ChipWorker::unmap_host_ddr, nb::call_guard<nb::gil_scoped_release>())
         .def("_quiesce_host_uses", &ChipWorker::quiesce_host_uses, nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro(
-            "launch_depth", &ChipWorker::launch_depth,
-            "How many runs this worker may have launched at once, after its request was resolved "
-            "against the runtime's pipeline contract."
-        )
-        .def_prop_ro(
             "supports_joined_native_launch", &ChipWorker::supports_joined_native_launch,
             "Whether this worker may order one run's native submission behind another's right now. "
             "Both a runtime capability and a moment-to-moment fact about the device streams."
-        )
-        .def(
-            "configure_launch_depth", &ChipWorker::configure_launch_depth, nb::arg("depth"),
-            "Ask, before init, for a launch depth. Depth 1 is the serial path: nothing is ordered "
-            "behind anything, and no run constructs the boundary that would let it be."
         )
         .def(
             "set_exported_device_regions_live", &ChipWorker::set_exported_device_regions_live, nb::arg("live"),
@@ -4311,10 +4588,9 @@ NB_MODULE(_task_interface, m) {
             "does, no run is ordered behind another: those regions are released before the child's "
             "device reset."
         )
-        .def_prop_ro(
-            "runtime_buffer_addrs", &ChipWorker::runtime_buffer_addrs,
-            "Host Runtime staging buffer address of every copy the runtime's "
-            "PipelineContract asked for, in slot order."
+        .def(
+            "runtime_buffer_addr", &ChipWorker::runtime_buffer_addr, nb::arg("run"),
+            "Snapshot of the native run's host storage address, or zero when unavailable."
         )
         .def(
             "retained_temp_addr", &ChipWorker::retained_temp_addr, nb::arg("slot_id"),
@@ -4404,6 +4680,20 @@ NB_MODULE(_task_interface, m) {
             },
             "Return the ACL_HBM_MEM free/total byte snapshot for this worker's device."
         )
+        .def_prop_ro("has_fixed_memory_windows", &ChipWorker::has_fixed_memory_windows)
+        .def(
+            "get_fixed_memory_window",
+            [](const ChipWorker &self, int32_t core_id) {
+                try {
+                    return self.get_fixed_memory_window(core_id);
+                } catch (const UnsupportedRuntimeOperation &e) {
+                    PyErr_SetString(PyExc_NotImplementedError, e.what());
+                    throw nb::python_error();
+                }
+            },
+            nb::arg("core_id")
+        )
+        .def("_adopt_device_storage", &adopt_device_storage)
         .def("_malloc_shareable", &allocate_shared_buffer, nb::arg("nbytes"))
         .def(
             "_vmm_borrow",
@@ -4453,11 +4743,16 @@ NB_MODULE(_task_interface, m) {
             [](ChipWorker &self, uint64_t comm_handle, uint64_t allocation_id, const std::vector<uint32_t> &rank_ids,
                uint32_t domain_rank, size_t window_size, uint64_t commit_flag_address, uint32_t workspace_mask,
                const std::string &host_shm_name, uint32_t urma_jetties_per_aiv, uint32_t urma_sq_depth,
-               uint32_t ccu_mode) {
+               uint32_t ccu_mode, uint32_t rdma_qp_num, uint32_t rdma_base_port, const std::string &rdma_local_ip) {
                 if (commit_flag_address == 0 || commit_flag_address % alignof(uint64_t) != 0) {
                     throw std::invalid_argument("comm_alloc_domain_windows: commit flag address is invalid");
                 }
-                const CommWorkspaceConfig config{urma_jetties_per_aiv, urma_sq_depth, ccu_mode};
+                if (rdma_local_ip.size() >= 64 || rdma_local_ip.find('\0') != std::string::npos) {
+                    throw std::invalid_argument("rdma_local_ip must fit the NUL-terminated workspace configuration");
+                }
+                CommWorkspaceConfig config{urma_jetties_per_aiv, urma_sq_depth,  ccu_mode,
+                                           rdma_qp_num,          rdma_base_port, {}};
+                std::memcpy(config.rdma_local_ip, rdma_local_ip.data(), rdma_local_ip.size());
                 auto [device_ctx, local_window_base, actual_window_size] = self.comm_alloc_domain_windows(
                     comm_handle, allocation_id, rank_ids, domain_rank, window_size, workspace_mask,
                     reinterpret_cast<uint64_t *>(static_cast<uintptr_t>(commit_flag_address)), host_shm_name, &config
@@ -4467,12 +4762,19 @@ NB_MODULE(_task_interface, m) {
             nb::arg("comm_handle"), nb::arg("allocation_id"), nb::arg("rank_ids"), nb::arg("domain_rank"),
             nb::arg("window_size"), nb::arg("commit_flag_address"), nb::arg("workspace_mask") = 0,
             nb::arg("host_shm_name") = "", nb::arg("urma_jetties_per_aiv") = 1, nb::arg("urma_sq_depth") = 0,
-            nb::arg("ccu_mode") = uint32_t{COMM_CCU_MODE_SCHED},
+            nb::arg("ccu_mode") = uint32_t{COMM_CCU_MODE_SCHED}, nb::arg("rdma_qp_num") = 1,
+            nb::arg("rdma_base_port") = 0, nb::arg("rdma_local_ip") = "",
             "Collectively allocate a fresh per-rank pool for a subset; returns "
-            "(device_ctx, local_window_base, actual_window_size) for this rank. The commit flag records cleanup "
-            "responsibility before result conversion or an allocation error; it does not imply a usable context."
+            "(device_ctx, local_window_base, actual_window_size) for this rank. The ownership reply is 1 for retained "
+            "resources or 2 for a confirmed rejection without resources; zero means no reply. Ownership does not "
+            "imply a usable context."
         )
         .def("communication_cleanup_confirmed", &ChipWorker::communication_cleanup_confirmed)
+        .def(
+            "reclaim_stopped_ccu_owners", &ChipWorker::reclaim_stopped_ccu_owners,
+            nb::call_guard<nb::gil_scoped_release>()
+        )
+        .def("control_ccu_terminal", &ChipWorker::control_ccu_terminal, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "register_ccu_callable",
             [](ChipWorker &self, uint64_t comm_handle, uint64_t collective_id, int32_t callable_id,
@@ -4520,6 +4822,14 @@ NB_MODULE(_task_interface, m) {
             "Pair to comm_alloc_domain_windows: collectively release the per-rank pool."
         )
         .def(
+            "comm_query_domain_fabric_handle",
+            [](ChipWorker &self, uint64_t comm_handle, uint64_t allocation_id) {
+                const auto handle = self.comm_query_domain_fabric_handle(comm_handle, allocation_id);
+                return nb::bytes(handle.empty() ? "" : reinterpret_cast<const char *>(handle.data()), handle.size());
+            },
+            nb::arg("comm_handle"), nb::arg("allocation_id")
+        )
+        .def(
             "comm_abort_domain_windows", &ChipWorker::comm_abort_domain_windows, nb::arg("comm_handle"),
             nb::arg("allocation_id"), nb::arg("rank_count"), nb::arg("domain_rank"),
             "Locally roll back a domain the coordinating owner has never published to device users."
@@ -4552,7 +4862,11 @@ NB_MODULE(_task_interface, m) {
         )
         .def(
             "comm_global_domain_release", &ChipWorker::comm_global_domain_release, nb::arg("domain_id"),
-            "Release a prepared or imported Global CommDomain."
+            "Release the owner window after the coordinator confirms unmap on every participating rank."
+        )
+        .def(
+            "comm_global_domain_unmap", &ChipWorker::comm_global_domain_unmap, nb::arg("domain_id"),
+            "Revoke peer imports after tasks using the domain have stopped, retaining the owner window."
         )
         .def("comm_barrier", &ChipWorker::comm_barrier, nb::arg("comm_handle"), "Synchronize all ranks.")
         .def(
@@ -4651,13 +4965,26 @@ NB_MODULE(_task_interface, m) {
         .def_ro("first_cleanup_failure", &RegionVmmInspect::first_cleanup_failure)
         .def_ro("local_cleanup_details", &RegionVmmInspect::local_cleanup_details);
 
-    nb::class_<RegionHandle>(m, "_RegionHandle").def("__int__", &RegionHandle::value);
+    nb::class_<RegionHandle>(m, "_RegionHandle")
+        .def("__int__", &RegionHandle::value)
+        .def_prop_ro(
+            "counter_access", &RegionHandle::counter_access,
+            "Return the effective onboard counter access: 'map', 'copy', or 'none' for other imports."
+        );
 
     m.def("_buffer_import_vmm", [](int device, uint64_t shareable, uint64_t size, const std::string &token) {
         void *context = acl_api().current_context_with_check(device);
         return import_onboard_region(
             device, shareable, size, token, "invalid buffer device", "invalid mapping size",
             "missing buffer export identity", context
+        );
+    });
+    m.def("_buffer_import_fabric", [](int device, const nb::bytes &shareable, uint64_t size, const std::string &token) {
+        if (shareable.size() == 0) throw std::invalid_argument("empty ACL fabric handle");
+        void *context = acl_api().current_context_with_check(device);
+        return import_onboard_region(
+            device, 0, size, token, "invalid domain window device", "invalid window mapping size",
+            "missing domain window lease identity", context, {shareable.c_str(), shareable.size()}
         );
     });
     m.def("_buffer_mapped_base", [](uint64_t handle) {
@@ -4700,17 +5027,19 @@ NB_MODULE(_task_interface, m) {
     );
     m.def(
         "_region_import_onboard",
-        [](int device_id, uint64_t shareable_handle, uint64_t mapping_bytes,
-           const std::string &owner_token) -> RegionHandle {
+        [](int device_id, uint64_t shareable_handle, uint64_t mapping_bytes, const std::string &owner_token,
+           bool map_counters, bool copy_counter) -> RegionHandle {
             return import_onboard_region(
                 device_id, shareable_handle, mapping_bytes, owner_token,
                 "onboard mapped-region import requires a non-negative device id",
                 "onboard mapped-region import requires a positive mapping size",
-                "mapped-region import requires a non-empty owner token"
+                "mapped-region import requires a non-empty owner token", nullptr, {}, map_counters, copy_counter
             );
         },
         nb::arg("device_id"), nb::arg("shareable_handle"), nb::arg("mapping_bytes"), nb::arg("owner_token"),
-        nb::call_guard<nb::gil_scoped_release>(), "Import an onboard VMM mapped region."
+        nb::arg("map_counters") = false, nb::arg("copy_counter") = false, nb::call_guard<nb::gil_scoped_release>(),
+        "Import a VMM range for payload copies or counter access. "
+        "With map_counters, try direct Host access and fall back to four-byte copies."
     );
     m.def(
         "_region_close",
@@ -4825,7 +5154,7 @@ NB_MODULE(_task_interface, m) {
             mapping->notify_counter(counter_offset, value, checked_region_notify_op(op));
         },
         nb::arg("handle"), nb::arg("counter_offset"), nb::arg("value"), nb::arg("op"),
-        nb::call_guard<nb::gil_scoped_release>(), "Store or add one mapped-region signal counter."
+        nb::call_guard<nb::gil_scoped_release>(), "Store or add one imported signal counter."
     );
     m.def(
         "_region_counter_test",
@@ -4834,7 +5163,7 @@ NB_MODULE(_task_interface, m) {
             return mapping->test_counter(counter_offset, operand, checked_region_wait_cmp(cmp));
         },
         nb::arg("handle"), nb::arg("counter_offset"), nb::arg("operand"), nb::arg("cmp"),
-        nb::call_guard<nb::gil_scoped_release>(), "Load and compare one mapped-region signal counter."
+        nb::call_guard<nb::gil_scoped_release>(), "Load and compare one imported signal counter."
     );
     m.def(
         "_region_counter_wait",
@@ -4844,7 +5173,7 @@ NB_MODULE(_task_interface, m) {
             return mapping->wait_counter(counter_offset, operand, checked_region_wait_cmp(cmp), timeout_ns);
         },
         nb::arg("handle"), nb::arg("counter_offset"), nb::arg("operand"), nb::arg("cmp"), nb::arg("timeout_ns"),
-        nb::call_guard<nb::gil_scoped_release>(), "Poll one mapped-region signal counter until match or timeout."
+        nb::call_guard<nb::gil_scoped_release>(), "Poll one imported signal counter until match or timeout."
     );
 
     m.def(
@@ -4862,18 +5191,42 @@ NB_MODULE(_task_interface, m) {
         "Import a sim L3-L2 POSIX shm region for L3 Host mapped-region access."
     );
     m.def(
+        "_worker_host_counter_map_supported",
+        [](int device_id) {
+            try {
+                return device_id >= 0 && acl_api().aclrtMemSetAccess != nullptr;
+            } catch (const std::runtime_error &) {
+                // Planning can run without an installed or initialized CANN runtime.
+                return false;
+            }
+        },
+        nb::arg("device_id"), nb::call_guard<nb::gil_scoped_release>(),
+        "Check whether the runtime exposes aclrtMemSetAccess for a Host counter grant attempt."
+    );
+    m.def(
+        "_worker_host_mapped_region_bind_device",
+        [](int device_id) {
+            acl_api().bind_device_with_check(device_id);
+        },
+        nb::arg("device_id"), nb::call_guard<nb::gil_scoped_release>(),
+        "Bind the Host device context before provider allocation."
+    );
+    m.def(
         "_worker_host_mapped_region_import_onboard",
-        [](int device_id, uint64_t shareable_handle, uint64_t mapping_bytes,
-           const std::string &owner_token) -> RegionHandle {
+        [](int device_id, uint64_t shareable_handle, uint64_t mapping_bytes, const std::string &owner_token,
+           bool map_counters, bool copy_counter) -> RegionHandle {
             return import_onboard_region(
                 device_id, shareable_handle, mapping_bytes, owner_token,
                 "L3-L2 onboard mapped-region import requires a non-negative device id",
                 "L3-L2 onboard mapped-region import requires a positive mapping size",
-                "L3-L2 mapped-region import requires a non-empty Worker owner token"
+                "L3-L2 mapped-region import requires a non-empty Worker owner token", nullptr, {}, map_counters,
+                copy_counter
             );
         },
         nb::arg("device_id"), nb::arg("shareable_handle"), nb::arg("mapping_bytes"), nb::arg("owner_token"),
-        nb::call_guard<nb::gil_scoped_release>(), "Import an onboard VMM L3-L2 region for L3 Host mapped-region access."
+        nb::arg("map_counters") = false, nb::arg("copy_counter") = false, nb::call_guard<nb::gil_scoped_release>(),
+        "Import an L2-owned VMM range for payload copies or counter access. "
+        "With map_counters, the link and Host grant results determine the effective counter access."
     );
     m.def(
         "_worker_host_mapped_region_close",

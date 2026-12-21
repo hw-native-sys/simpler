@@ -7,30 +7,25 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Which Workers let their endpoints size their own run concurrency, and which keep today's shape.
+"""Local L3 roots with onboard chips receive measured capacity updates."""
 
-A Worker that configured none of the capacity knobs and owns its own admission asks its endpoints
-to measure what they can hold: the capacity admitted then starts at one and grows only as a
-resource commit proves a set. Every other shape is excluded, and each exclusion is a fact about
-who has already decided rather than a preference — an explicit depth, queue bound or byte budget
-is a caller's decision, and a Worker that is not the root of its own startup does not own the
-admission its endpoints would be reporting to.
-
-The identity directory is the separate number: how many runs can ever be *named*. It is finite,
-internal, and much larger than the capacity, because a named-but-unproven identity costs one table
-entry and no device memory.
-"""
+import time
+from multiprocessing.shared_memory import SharedMemory
 
 import pytest
 from simpler.worker import (
     _AUTOMATIC_IDENTITY_DIRECTORY_SETS,
-    _DEFAULT_PIPELINE_DEPTH_REQUEST,
+    _BOOTSTRAP_SETS,
+    _CHIP_STARTUP_FMT,
+    _OFF_PIPELINE_LEASE,
     MAILBOX_REQUEST_FRAMES,
     MAILBOX_RUN_ENTRY_STRIDE,
     RemoteWorkerSpec,
     Worker,
     mailbox_size,
 )
+
+from ._harness import fake_chip_l3
 
 
 def _default_worker(**overrides):
@@ -44,45 +39,21 @@ def test_the_directory_is_a_64_kib_entry_table_not_a_device_budget():
     # instead of silently disagreeing with it. The table is the cost: ~384 B per identity.
     expected = (64 * 1024) // MAILBOX_RUN_ENTRY_STRIDE - MAILBOX_REQUEST_FRAMES
     assert _AUTOMATIC_IDENTITY_DIRECTORY_SETS == expected
-    assert _AUTOMATIC_IDENTITY_DIRECTORY_SETS > _DEFAULT_PIPELINE_DEPTH_REQUEST
+    assert _AUTOMATIC_IDENTITY_DIRECTORY_SETS > _BOOTSTRAP_SETS
     # The whole directory's table stays inside the budget it was derived from.
     table_bytes = MAILBOX_RUN_ENTRY_STRIDE * (_AUTOMATIC_IDENTITY_DIRECTORY_SETS + MAILBOX_REQUEST_FRAMES)
     assert table_bytes <= 64 * 1024
 
 
-def test_an_unconfigured_local_l3_worker_sizes_itself():
-    worker = _default_worker()
-    assert worker._pipeline_depth_scope_refusal() is None
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
+@pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
+def test_a_local_l3_worker_sizes_itself(platform, runtime):
+    worker = _default_worker(platform=platform, runtime=runtime, l2_transport="mailbox")
     assert worker._automatic_admission_requested is True
-    # The children are asked for the directory, not the old fixed default: the directory bounds
-    # what can be named, and the capacity actually admitted is measured later.
-    assert worker._requested_chip_pipeline_depth() == _AUTOMATIC_IDENTITY_DIRECTORY_SETS
+    assert worker._chip_directory_size() == _AUTOMATIC_IDENTITY_DIRECTORY_SETS
 
 
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"pipeline_depth": 4},
-        {"pending_run_depth": 2},
-        {"launch_depth": 2},
-    ],
-    ids=["pipeline_depth", "pending_run_depth", "launch_depth"],
-)
-def test_a_caller_who_set_a_capacity_knob_keeps_it(overrides):
-    # Already decided: deriving a capacity here would override the caller's own figure.
-    worker = _default_worker(**overrides)
-    assert worker._automatic_admission_requested is False
-
-
-def test_a_caller_who_set_a_byte_budget_keeps_todays_behaviour():
-    # The byte policy is the caller's too, and that route refuses chip children anyway — so this
-    # asserts the predicate rather than a startup that cannot happen.
-    worker = _default_worker()
-    worker._config["workspace_budget_bytes"] = 1 << 20
-    assert worker._automatic_admission_requested is False
-
-
-@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim", "wsesim"])
 def test_a_simulated_platform_is_excluded_here_and_not_inside_the_endpoint(platform):
     """The exclusion has to be the parent's, because the parent decides first.
 
@@ -92,15 +63,8 @@ def test_a_simulated_platform_is_excluded_here_and_not_inside_the_endpoint(platf
     it can hold. Every simulated route therefore keeps the depth it had.
     """
     worker = _default_worker(platform=platform)
-    assert worker._pipeline_depth_scope_refusal() is None, "the shape is in scope; the platform is what excludes it"
     assert worker._automatic_admission_requested is False
-    assert worker._requested_chip_pipeline_depth() == _DEFAULT_PIPELINE_DEPTH_REQUEST
-
-
-def test_an_explicit_depth_still_sizes_the_mailbox_to_that_depth():
-    worker = _default_worker(pipeline_depth=3)
-    assert worker._requested_chip_pipeline_depth() == 3
-    assert worker._pipeline_depth_request == 3
+    assert worker._chip_directory_size() == _BOOTSTRAP_SETS
 
 
 def test_a_nested_worker_does_not_own_the_admission_it_would_report_to():
@@ -108,7 +72,7 @@ def test_a_nested_worker_does_not_own_the_admission_it_would_report_to():
     child = _default_worker(device_ids=[1])
     parent.add_worker(child)
     assert child._automatic_admission_requested is False
-    assert child._requested_chip_pipeline_depth() == _DEFAULT_PIPELINE_DEPTH_REQUEST
+    assert child._chip_directory_size() == _BOOTSTRAP_SETS
 
 
 def test_a_worker_another_startup_initializes_does_not_size_itself():
@@ -118,7 +82,7 @@ def test_a_worker_another_startup_initializes_does_not_size_itself():
     assert worker._automatic_admission_requested is True
     worker._is_startup_root = False
     assert worker._automatic_admission_requested is False
-    assert worker._requested_chip_pipeline_depth() == _DEFAULT_PIPELINE_DEPTH_REQUEST
+    assert worker._chip_directory_size() == _BOOTSTRAP_SETS
 
 
 def test_a_parent_holding_a_remote_endpoint_does_not_size_itself():
@@ -136,8 +100,40 @@ def test_only_level_three_has_chip_endpoints_of_its_own_to_measure(level):
 def test_the_directory_sized_mailbox_is_a_table_not_more_frames():
     # The whole point of the two numbers being allowed to differ: going from the old default to
     # the directory adds entry-table bytes only, and stays within one frame's worth of them.
-    small = mailbox_size(_DEFAULT_PIPELINE_DEPTH_REQUEST)
+    small = mailbox_size(_BOOTSTRAP_SETS)
     directory = mailbox_size(_AUTOMATIC_IDENTITY_DIRECTORY_SETS)
     added = directory - small
-    assert added == MAILBOX_RUN_ENTRY_STRIDE * (_AUTOMATIC_IDENTITY_DIRECTORY_SETS - _DEFAULT_PIPELINE_DEPTH_REQUEST)
+    assert added == MAILBOX_RUN_ENTRY_STRIDE * (_AUTOMATIC_IDENTITY_DIRECTORY_SETS - _BOOTSTRAP_SETS)
     assert added <= 64 * 1024
+
+
+def test_external_startup_uses_the_native_grant(monkeypatch):
+    with fake_chip_l3(monkeypatch, init=False) as worker:
+        assert worker._is_startup_root
+        worker.init(_startup_deadline=time.monotonic() + 20.0)
+        assert not worker._is_startup_root
+        assert worker._chip_directory_size() == _BOOTSTRAP_SETS
+
+
+@pytest.mark.parametrize("level", [2, 3, 4])
+@pytest.mark.parametrize("key", ["pipeline_depth", "pending_run_depth", "launch_depth"])
+@pytest.mark.parametrize("value", [0, 1, 4, None, False])
+def test_removed_controls_are_rejected_before_startup(level, key, value):
+    with pytest.raises(TypeError, match=rf"Worker.{key} was removed.*resource-based admission"):
+        Worker(level=level, **{key: value})
+
+
+@pytest.mark.parametrize("grant", [0, _AUTOMATIC_IDENTITY_DIRECTORY_SETS + 1])
+def test_child_grants_must_fit_the_shared_directory(grant):
+    worker = _default_worker()
+    worker._mailbox_granted_sets = worker._chip_directory_size()
+    mailbox = SharedMemory(create=True, size=mailbox_size(worker._mailbox_granted_sets))
+    try:
+        assert mailbox.buf is not None
+        _CHIP_STARTUP_FMT.pack_into(mailbox.buf, _OFF_PIPELINE_LEASE, grant, 0)
+        worker._chip_shms = [mailbox]
+        with pytest.raises(RuntimeError, match=f"invalid run-slot grant {grant}"):
+            worker._read_chip_startup_grants()
+    finally:
+        mailbox.close()
+        mailbox.unlink()

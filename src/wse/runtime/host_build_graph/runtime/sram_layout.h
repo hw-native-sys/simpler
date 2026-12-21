@@ -10,40 +10,46 @@
  */
 #pragma once
 #include "sram_access.h"
+#include "global_context.h"
 #include "scheduler/scheduler_graph.h"
 
 namespace wse {
+// Immutable calendar operands. Only the pointed-to words carry inter-PE state.
+struct SyncCondition {
+    uint32_t *address;
+    uint32_t target, increments;
+};
+struct TaskRecord {
+    uint64_t ref, entry;
+    SyncCondition completion;
+    SyncCondition *predecessors;
+    TaskRecord *next_control;
+    uint32_t blocks, has_predicate, predecessor_count;
+    SchedulerDispatchPredicate predicate;
+};
 struct Work {
-    uint64_t task;
+    TaskRecord *task;
     uint32_t block, thread_num;
-    uint32_t thread_pes[PE_PER_CORE];
+    uint32_t group_mask, pe_rank[PE_PER_CORE];
+    SyncCondition block_join;
+    bool started, execute;
     uint32_t tensor_count, scalar_count;
     uint64_t tensors_offset, scalars_offset;
 };
-struct Queue {
-    uint64_t work_offset, capacity, head, tail;
+struct PeCalendar {
+    uint32_t *rows;
+    uint32_t head, size;
+    bool arrived;
 };
 struct CoreControl {
     uint32_t initialized, ready, quiet, retired;
-    uint64_t expected_tasks;
-    Queue queue;
-    uint64_t block_epoch, block_serial;
-    uint32_t active, started, finished, execute;
-};
-struct TaskRecord {
-    uint64_t entry, predecessors_offset;
-    uint32_t blocks, host_done, has_predicate, predecessor_count;
-    uint32_t remaining_blocks, completed;
-    SchedulerDispatchPredicate predicate;
-};
-struct RunControl {
-    uint64_t epoch, expected_tasks, completed;
-    uint64_t tasks_offset, core_offsets_offset;
+    uint64_t base;
+    Work *blocks;
+    PeCalendar calendars[PE_PER_CORE];
     SramAccess access;
-    uint32_t core_count, task_count, configured, go, stop;
-    int32_t init_error;
+    GlobalContext global;
+    TaskRecord *first_control;
 };
-static_assert(std::is_standard_layout_v<RunControl> && std::is_trivially_copyable_v<RunControl>);
 static_assert(std::is_standard_layout_v<TaskRecord> && std::is_trivially_copyable_v<TaskRecord>);
 static_assert(std::is_standard_layout_v<CoreControl> && std::is_trivially_copyable_v<CoreControl>);
 }  // namespace wse

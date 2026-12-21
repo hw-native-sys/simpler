@@ -19,6 +19,7 @@
 #include <memory>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <thread>
 #include <vector>
@@ -59,6 +60,7 @@ struct FakeRuntime {
     int four_prepare_overlaps{0};
     int prepare_overlaps{0};
     int begin_calls{0};
+    std::optional<simpler::hbg::GraphCalendarHint> begin_calendar_hint;
     uint32_t begin_explicit_dep_count{0};
     TaskId begin_first_explicit_dep{TaskId::invalid()};
     int prepare_calls{0};
@@ -123,10 +125,14 @@ void fake_report_fatal(OrchContext *ctx, int32_t error_code, const char * /*func
     fake.fatal.store(true, std::memory_order_release);
 }
 
-GraphScopeResult fake_graph_begin(OrchContext *ctx, uint64_t, const GraphTaskArgs &args) {
+GraphScopeResult fake_graph_begin(
+    OrchContext *ctx, uint64_t, const GraphTaskArgs &args,
+    const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint
+) {
     FakeRuntime &fake = *as_fake(ctx);
     std::lock_guard<std::mutex> lock(fake.mutex);
     fake.begin_calls++;
+    fake.begin_calendar_hint = calendar_hint;
     fake.begin_explicit_dep_count = args.explicit_dep_count();
     fake.begin_first_explicit_dep = args.explicit_dep_count() == 0 ? TaskId::invalid() : args.explicit_dep(0);
     GraphScopeResult result;
@@ -223,7 +229,7 @@ bool fake_graph_end(OrchContext *ctx) {
     fake.end_calls++;
     fake.submit_thread = std::this_thread::get_id();
     // Mirrors the real graph_end's contract: on a fatal it retires the entry itself
-    // and reports that no Definition was published.
+    // and reports that no Graph was published.
     fake.end_saw_fatal = fake.fatal.load(std::memory_order_acquire);
     return !fake.end_saw_fatal;
 }
@@ -352,7 +358,7 @@ TEST(HbgGraphAsyncSubmit, OwnerWaitCountsQueuedJobsAndExcludesRejectedJobs) {
     int running_owner = 0, queued_owner = 0, rejected_owner = 0;
     std::promise<void> release;
     auto released = release.get_future().share();
-    std::array<std::promise<void>, GRAPH_MAX_DEFINITIONS> entered;
+    std::array<std::promise<void>, MAX_RECORDED_GRAPHS_PER_RUN> entered;
     std::atomic<size_t> completed{0};
     for (auto &signal : entered) {
         EXPECT_TRUE(pool.start(
@@ -367,7 +373,7 @@ TEST(HbgGraphAsyncSubmit, OwnerWaitCountsQueuedJobsAndExcludesRejectedJobs) {
     for (auto &signal : entered) {
         EXPECT_EQ(signal.get_future().wait_for(kHandshakeTimeout), std::future_status::ready);
     }
-    for (size_t i = 0; i < GRAPH_MAX_DEFINITIONS; ++i) {
+    for (size_t i = 0; i < MAX_RECORDED_GRAPHS_PER_RUN; ++i) {
         EXPECT_TRUE(pool.start(
             args,
             [&](const GraphTaskArgs &) {
@@ -395,7 +401,7 @@ TEST(HbgGraphAsyncSubmit, OwnerWaitCountsQueuedJobsAndExcludesRejectedJobs) {
     pool.wait(&running_owner);
     EXPECT_EQ(rejected_status, std::future_status::ready);
     EXPECT_EQ(queued_status, std::future_status::timeout);
-    EXPECT_EQ(completed.load(), GRAPH_MAX_DEFINITIONS);
+    EXPECT_EQ(completed.load(), MAX_RECORDED_GRAPHS_PER_RUN);
 }
 
 TEST(HbgGraphAsyncSubmit, FourDistinctGraphMissesDoNotInsertAnIntermediateCommit) {
@@ -428,7 +434,7 @@ TEST(HbgGraphAsyncSubmit, FourDistinctGraphMissesDoNotInsertAnIntermediateCommit
 
     EXPECT_EQ(fake.begin_calls, 4);
     EXPECT_EQ(fake.prepare_calls, 4);
-    EXPECT_EQ(fake.four_prepare_overlaps, 4) << "all four recorders must enter before commit waits for any Definition";
+    EXPECT_EQ(fake.four_prepare_overlaps, 4) << "all four recorders must enter before commit waits for any Graph";
     EXPECT_EQ(fake.end_calls, 4);
     EXPECT_EQ(fake.commit_calls, 1) << "only the explicit final commit may wait for the recorder pool";
     EXPECT_EQ(body_calls, 4);
@@ -641,11 +647,12 @@ struct SubmitConfig : simpler::hbg::ConfigBase {
 };
 
 void config_graph_body(const GraphTaskArgs & /*args*/, const SubmitConfig & /*config*/) {}
+void default_graph_body(const GraphTaskArgs & /*args*/) {}
 
 }  // namespace
 
 // Submitting with a Config retains it, and framework_finish_orch releases it. Those two
-// together are what keeps the registry covering the same window as the host's Definition
+// together are what keeps the registry covering the same window as the host's Graph
 // cache, which lives and dies inside one bind.
 TEST(HbgGraphAsyncSubmit, SubmittingWithAConfigRetainsItUntilTheBindFinishes) {
     std::array<FakeBoundary, 4> boundaries;
@@ -681,6 +688,50 @@ TEST(HbgGraphAsyncSubmit, SubmittingWithAConfigRetainsItUntilTheBindFinishes) {
     framework_finish_orch();
     EXPECT_TRUE(simpler::hbg::config_registry().empty()) << "the bind's teardown must release every retained Config";
 
+    framework_bind_orch_context(nullptr);
+}
+
+TEST(HbgGraphAsyncSubmit, CalendarOptionsCarryThePublicGraphIdentityAndPreserveZero) {
+    FakeBoundary boundary;
+    FakeRuntime fake{};
+    fake.ops = &kFakeOps;
+    fake.boundaries = &boundary;
+    fake.boundary_capacity = 1;
+    fake.later_submit_entered = true;
+    framework_bind_orch_context(reinterpret_cast<OrchContext *>(&fake));
+
+    const GraphTaskArgs args{};
+    const simpler::hbg::GraphSubmitOptions zero{uint64_t{0}};
+    const simpler::hbg::GraphSubmitOptions other{uint64_t{31}};
+    // The explicit ID is also a real loaded function address.
+    const uint64_t explicit_id = rt_graph_function_id(&default_graph_body);
+    using simpler::hbg::GraphIdSource;
+    const SubmitConfig config{1};
+    const auto expect_hint = [&](uint64_t graph_id, uint64_t calendar_hash, GraphIdSource source) {
+        ASSERT_TRUE(fake.begin_calendar_hint.has_value());
+        EXPECT_EQ(fake.begin_calendar_hint->graph_id, graph_id);
+        EXPECT_EQ(fake.begin_calendar_hint->calendar_hash, calendar_hash);
+        EXPECT_EQ(fake.begin_calendar_hint->id_source, source);
+    };
+    {
+        ScopeGuard scope;
+        EXPECT_FALSE(rt_submit_graph(&default_graph_body, args, zero).has_error);
+        expect_hint(rt_graph_function_id(&default_graph_body), 0, GraphIdSource::Function);
+        EXPECT_FALSE(rt_submit_graph(explicit_id, &default_graph_body, args, other).has_error);
+        expect_hint(explicit_id, 31, GraphIdSource::Explicit);
+        EXPECT_FALSE(rt_submit_graph(&default_graph_body, args, config, zero).has_error);
+        expect_hint(rt_graph_function_id(&default_graph_body), 0, GraphIdSource::Function);
+        EXPECT_FALSE(rt_submit_graph(explicit_id, &default_graph_body, args, config, other).has_error);
+        expect_hint(explicit_id, 31, GraphIdSource::Explicit);
+        EXPECT_FALSE(rt_submit_graph(&config_graph_body, args, config, other).has_error);
+        expect_hint(rt_graph_function_id(&config_graph_body), 31, GraphIdSource::Function);
+        EXPECT_FALSE(rt_submit_graph(explicit_id, &config_graph_body, args, config, zero).has_error);
+        expect_hint(explicit_id, 0, GraphIdSource::Explicit);
+        EXPECT_FALSE(rt_submit_graph(&default_graph_body, args).has_error);
+        EXPECT_FALSE(fake.begin_calendar_hint.has_value());
+    }
+    rt_graph_commit();
+    framework_finish_orch();
     framework_bind_orch_context(nullptr);
 }
 

@@ -27,6 +27,8 @@ inline constexpr int32_t INVALID_KERNEL_ID = -1;
 namespace simpler::hbg::recorded_dispatch {
 inline constexpr uint8_t candidate = 1u << 0;
 inline constexpr uint8_t tracked = 1u << 1;
+inline constexpr uint8_t frontier = 1u << 3;
+inline constexpr uint8_t known_flags = candidate | tracked | frontier;
 }  // namespace simpler::hbg::recorded_dispatch
 
 // Dispatch-predicate comparison operator. The scheduler evaluates the predicate
@@ -178,7 +180,24 @@ public:
     bool require_sync_start() const { return require_sync_start_; }
     void set_require_sync_start(bool v) { require_sync_start_ = v; }
 
+    // Covers every kernel role of this launch. A5 HBG can omit deferred
+    // completion handling when all roles are declared synchronous.
+    bool may_defer() const { return (flags_ & MAY_DEFER) != 0; }
+    void set_may_defer(bool v) { set_flag(MAY_DEFER, v); }
+
+    // Preserve the submitted order relative to Graph invocations for an
+    // ordinary task with ordering constraints outside the local DAG.
+    bool phase_anchor() const { return (flags_ & PHASE_ANCHOR) != 0; }
+    void set_phase_anchor(bool v) { set_flag(PHASE_ANCHOR, v); }
+
 private:
     int16_t block_num_{1};
     bool require_sync_start_{false};
+    static constexpr uint8_t MAY_DEFER = 1u << 0;
+    static constexpr uint8_t PHASE_ANCHOR = 1u << 1;
+    uint8_t flags_{0};
+
+    void set_flag(uint8_t flag, bool v) {
+        flags_ = v ? static_cast<uint8_t>(flags_ | flag) : static_cast<uint8_t>(flags_ & ~flag);
+    }
 };

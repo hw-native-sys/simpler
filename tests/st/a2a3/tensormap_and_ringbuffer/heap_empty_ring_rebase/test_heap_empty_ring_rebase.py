@@ -54,14 +54,11 @@ class TestHeapEmptyRingRebase(SceneTestCase):
         ],
     }
 
-    # One scheduler owns every core, so both scopes drain under the same
-    # scheduler topology while only the ring-1 heap capacity forces the rebase.
     CASES = [
         {
             "name": "EmptyRingRebase",
             "platforms": ["a2a3sim", "a2a3"],
             "config": {
-                "aicpu_thread_num": 2,
                 "runtime_env": {
                     "ring_heap": [268435456, 1572864, 268435456, 268435456],
                 },

@@ -9,10 +9,13 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <chrono>
 #include <utility>
 #include <vector>
 #include <future>
 #include <memory>
+#include <thread>
 #include "host/raii_scope_guard.h"
 #include "aicpu/native_invocation_completion.h"
 
@@ -20,14 +23,23 @@
 // production test hook or an alternative teardown implementation.
 // NOLINTNEXTLINE(bugprone-suspicious-include)
 #include "aicpu/aicpu_executor.cpp"
+#include "platform_comm/async/backends/sdma/completion.h"
+#include "platform_comm/async/io.h"
 
 namespace {
 std::vector<std::pair<const void *, size_t>> invalidations;
+struct RetirementBatch {
+    std::vector<const void *> lines;
+    std::promise<void> *started = nullptr;
+    std::shared_future<void> resume;
+};
+thread_local RetirementBatch *current_batch = nullptr;
 thread_local std::promise<void> *pending_poll = nullptr;
 thread_local std::shared_future<void> release_pending;
 NativeInvocationCompletion *native_completion = nullptr;
+NativeInvocationResultStorage *cancel_storage = nullptr;
 }  // namespace
-// A clock read in drain follows a real PENDING poll of the SDMA record.
+// A clock read in drain follows a real PENDING poll of a completion condition.
 uint64_t get_sys_cnt_aicpu() {
     if (pending_poll != nullptr) {
         auto *signal = pending_poll;
@@ -38,13 +50,52 @@ uint64_t get_sys_cnt_aicpu() {
     return 1;
 }
 uint64_t platform_aicore_exit_deadline() { return UINT64_MAX; }
-extern "C" uint64_t get_platform_run_result_epoch() { return 41; }
+extern "C" const uint32_t *aicpu_peer_cancel_flag() {
+    return cancel_storage ? &cancel_storage->peer_cancel_requested : nullptr;
+}
+uint64_t read_reg(uint64_t, RegId) {
+    ADD_FAILURE() << "cancel selection must not read core registers";
+    return 0;
+}
+int32_t platform_retire_aicore_group(
+    const AicoreExitTarget *targets, size_t count, uint64_t, bool *released, AicoreExitReadiness
+) {
+    if (current_batch != nullptr) {
+        for (size_t i = 0; i < count; ++i) {
+            targets[i].teardown->post_close_release = AICORE_POST_CLOSE_RELEASE;
+            released[i] = true;
+        }
+        return 0;
+    }
+    ADD_FAILURE() << "cancel selection must not retire a device core";
+    return -1;
+}
+void AsyncWaitList::log_diagnostics(AICoreCompletionMailbox *, const char *) {
+    ADD_FAILURE() << "cancel selection must not enter the device stall dump";
+}
 extern "C" bool aicpu_accept_runtime_terminal(RunTerminalSelection selection, const void *payload, size_t bytes) {
     return native_completion != nullptr && native_completion->accept_runtime_terminal(selection, payload, bytes);
 }
 
 class SchedulerContextTestPeer {
 public:
+    static void report_local_failure(SharedMemoryHeader &header) {
+        SchedulerContext::latch_scheduler_error(&header, 1, SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
+    }
+    static LoopAction check_cancel(SchedulerContext &context, SharedMemoryHeader &header) {
+        context.completed_.store(false);
+        // Exercise fatal selection without requiring a device core in this test.
+        context.fatal_shutdown_started_.store(true);
+        return context.check_idle_fatal_error(0, &header, nullptr);
+    }
+    static int32_t idle_deadline(SchedulerContext &context, SharedMemoryHeader &header, SchedulerState &scheduler) {
+        context.sched_ = &scheduler;
+        // Isolate error selection from device shutdown and its diagnostic dump.
+        context.fatal_shutdown_started_.store(true);
+        for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r)
+            scheduler.ring_sched_states[r].ring = &header.rings[r];
+        return context.handle_timeout_exit(0, &header, nullptr, 1, 0);
+    }
     static DeferredCompletionSlab &prepare(SchedulerContext &context, RuntimeContext &runtime, TaskId task) {
         context.rt_ = &runtime;
         context.sched_ = &runtime.scheduler;
@@ -64,6 +115,46 @@ public:
             state.pending_reg_task_id = 19;
         }
     }
+    static void publish_workers(SchedulerContext &context, Runtime &runtime, int32_t count) {
+        context.cores_total_num_ = count;
+        runtime.set_worker_count(count);
+        for (int32_t i = 0; i < count; ++i) {
+            context.core_exec_states_[i].reg_addr = i + 1;
+            context.publish_retirement_cores(&runtime, &i, 1);
+        }
+    }
+    static int32_t retire(SchedulerContext &context, Runtime &runtime, int32_t first, RetirementBatch &batch) {
+        std::vector<int32_t> ids;
+        for (int32_t i = first; i < context.cores_total_num_; i += 2)
+            ids.push_back(i);
+        current_batch = &batch;
+        auto clear = RAIIScopeGuard([] {
+            current_batch = nullptr;
+        });
+        return context.retire_cores(&runtime, ids.data(), static_cast<int32_t>(ids.size()));
+    }
+    static void set_retirement_state(
+        SchedulerContext &context, int32_t core_count, uint8_t state_mask, int32_t error = 0,
+        int32_t incomplete_core = -1, uint8_t incomplete_mask = 0, bool fatal_shutdown = false,
+        bool handshake_failed = false
+    ) {
+        context.cores_total_num_ = core_count;
+        context.retirement_error_.store(error, std::memory_order_release);
+        context.fatal_shutdown_started_.store(fatal_shutdown, std::memory_order_release);
+        context.handshake_failed_.store(handshake_failed, std::memory_order_release);
+        for (int32_t i = 0; i < RUNTIME_MAX_WORKER; ++i) {
+            if (i < core_count) {
+                context.retirement_state_[i] = (i == incomplete_core) ? incomplete_mask : state_mask;
+            } else {
+                context.retirement_state_[i] = 0;
+            }
+        }
+    }
+    static uint8_t full_retirement_mask() { return SchedulerContext::RETIREMENT_STATE_MASK; }
+    static uint8_t claimed_without_release_mask() {
+        return SchedulerContext::RETIREMENT_READY | SchedulerContext::RETIREMENT_REQUESTED;
+    }
+    static uint8_t released_only_mask() { return SchedulerContext::RETIREMENT_RELEASED; }
     static void expect_entry_reset(const SchedulerContext &context) {
         for (const auto &state : context.core_exec_states_) {
             EXPECT_EQ(state.reg_addr, 0u);
@@ -76,48 +167,288 @@ public:
 };
 namespace aicpu_cache_maintenance {
 void invalidate_range_impl(const void *address, size_t bytes) { invalidations.emplace_back(address, bytes); }
+void invalidate_ranges_impl(const void *const *ranges, size_t count, size_t bytes) {
+    if (current_batch == nullptr) {
+        for (size_t i = 0; i < count; ++i)
+            invalidations.emplace_back(ranges[i], bytes);
+        return;
+    }
+    EXPECT_EQ(bytes, sizeof(Handshake));
+    current_batch->lines.insert(current_batch->lines.end(), ranges, ranges + count);
+    if (current_batch->started != nullptr) {
+        current_batch->started->set_value();
+        current_batch->resume.wait();
+    }
+}
 void flush_range_impl(const void *, size_t) {}
+void flush_ranges_impl(const void *const *, size_t, size_t) {}
 }  // namespace aicpu_cache_maintenance
 
-TEST(EntryCacheDeinit, FailedSnapshotFallsBackToFullThroughExecutor) {
-    Runtime runtime;
-    runtime.dev.entry_args_source_ = static_cast<uint32_t>(EntryArgsSource::LaunchEnvelope);
-    runtime.dev.entry_tensor_count_ = 4;
-    PlatformEntryArgs view{
-        &runtime, LAUNCH_ENVELOPE_HEADER_BYTES, 4, 0, static_cast<uint32_t>(EntryArgsSource::LaunchEnvelope)
+TEST(EntryCacheDeinit, CancellationPayloadCarriesOnlyRetirementDetails) {
+    EXPECT_EQ(offsetof(KernelErrorCleanup, task_token), 0u);
+    EXPECT_EQ(sizeof(KernelErrorCleanup), 40u);
+}
+
+TEST(EntryCacheDeinit, PeerCancellationPreservesPriorError) {
+    NativeInvocationResultStorage storage;
+    cancel_storage = &storage;
+    auto unbind = RAIIScopeGuard([] {
+        cancel_storage = nullptr;
+    });
+    for (bool requested : {false, true}) {
+        for (const int prior_orch : {0, 9}) {
+            for (const int prior_sched : {0, 106}) {
+                auto executor = std::make_unique<AicpuExecutor>();
+                SharedMemoryHeader header;
+                header.orch_error_code.store(prior_orch);
+                header.sched_error_code.store(prior_sched);
+                storage.peer_cancel_requested = requested;
+                const auto action = SchedulerContextTestPeer::check_cancel(executor->sched_ctx_, header);
+                EXPECT_EQ(
+                    header.orch_error_code.load(),
+                    prior_orch != 0 ? prior_orch : (requested ? (prior_sched != 0 ? prior_sched : 108) : 0)
+                );
+                EXPECT_EQ(header.sched_error_code.load(), prior_sched != 0 ? prior_sched : (requested ? 108 : 0));
+                EXPECT_EQ(action, requested || prior_orch || prior_sched ? LoopAction::BREAK_LOOP : LoopAction::NONE);
+            }
+        }
+    }
+}
+
+TEST(EntryCacheDeinit, IdleDeadlineHonorsPeerCancellation) {
+    NativeInvocationResultStorage storage{};
+    cancel_storage = &storage;
+    auto unbind = RAIIScopeGuard([] {
+        cancel_storage = nullptr;
+    });
+    for (bool requested : {false, true}) {
+        auto executor = std::make_unique<AicpuExecutor>();
+        auto scheduler = std::make_unique<SchedulerState>();
+        SharedMemoryHeader header{};
+        storage.peer_cancel_requested = requested;
+        const int32_t expected = requested ? SIMPLER_ERROR_PEER_RUN_FAILED : SIMPLER_ERROR_SCHEDULER_TIMEOUT;
+        EXPECT_EQ(SchedulerContextTestPeer::idle_deadline(executor->sched_ctx_, header, *scheduler), -expected);
+        EXPECT_EQ(header.sched_error_code.load(), expected);
+        EXPECT_EQ(header.orch_error_code.load(), requested ? SIMPLER_ERROR_PEER_RUN_FAILED : SIMPLER_ERROR_NONE);
+    }
+}
+
+TEST(EntryCacheDeinit, RacingPeerAndLocalFailureKeepTheWinningSchedulerCode) {
+    NativeInvocationResultStorage storage;
+    storage.peer_cancel_requested = 1;
+    cancel_storage = &storage;
+    auto unbind = RAIIScopeGuard([] {
+        cancel_storage = nullptr;
+    });
+    auto executor = std::make_unique<AicpuExecutor>();
+    SharedMemoryHeader header;
+    std::atomic<int> round{0};
+    std::atomic<int> finished{0};
+    constexpr int rounds = 20000;
+    auto racer = [&](bool peer) {
+        for (int iteration = 1; iteration <= rounds; ++iteration) {
+            while (round.load(std::memory_order_acquire) < iteration) {}
+            if (peer) SchedulerContextTestPeer::check_cancel(executor->sched_ctx_, header);
+            else SchedulerContextTestPeer::report_local_failure(header);
+            finished.fetch_add(1, std::memory_order_release);
+        }
     };
-    view.cache_maintenance = static_cast<uint32_t>(EntryCacheMaintenance::Live);
-    // Direct executor tests provide the affinity cell normally bound by the wrapper.
+    std::thread peer(racer, true);
+    std::thread local(racer, false);
+    int overwritten = 0;
+    for (int iteration = 1; iteration <= rounds; ++iteration) {
+        header.orch_error_code.store(0);
+        header.sched_error_code.store(0);
+        finished.store(0);
+        round.store(iteration, std::memory_order_release);
+        while (finished.load(std::memory_order_acquire) != 2) {}
+        if (header.orch_error_code.load() != header.sched_error_code.load()) ++overwritten;
+    }
+    peer.join();
+    local.join();
+    EXPECT_EQ(overwritten, 0);
+}
+
+TEST(EntryCacheDeinit, OnboardControlIsLocalAndSimResidentDescriptorIsMaintained) {
+    Runtime runtime;
     int32_t affinity_index = 0;
     ASSERT_EQ(platform_aicpu_affinity_bind_thread(&affinity_index), 0);
     auto unbind = RAIIScopeGuard([] {
         platform_aicpu_affinity_bind_thread(nullptr);
     });
-    set_platform_entry_args(0, view);
     AicpuExecutor executor;
-    for (auto verdict : {DeviceRunVerdict::Ok, DeviceRunVerdict::Error, DeviceRunVerdict::None, DeviceRunVerdict::Ok}) {
-        const bool success = verdict == DeviceRunVerdict::Ok;
-        executor.terminal_publisher_.take(
-            RunTerminalSelection{
-                verdict, success ? 0 : -7, success ? DeviceRunCodeSource::None : DeviceRunCodeSource::ThreadRc
-            },
-            nullptr, 0
-        );
-        invalidations.clear();
-        executor.deinit(&runtime);
-        if (success) {
-            ASSERT_EQ(invalidations.size(), 2u);
-            EXPECT_EQ(invalidations[0].first, &runtime);
-            EXPECT_EQ(invalidations[0].second, simpler::tmr::entry_tensor_offset + 4 * sizeof(Tensor));
-            EXPECT_EQ(invalidations[1].first, runtime.get_workers());
-        } else {
-            ASSERT_EQ(invalidations.size(), 2u);
-            EXPECT_EQ(invalidations[0].first, &runtime);
-            EXPECT_EQ(invalidations[0].second, sizeof(runtime.dev));
+    for (bool onboard : {false, true}) {
+        PlatformEntryArgs view{};
+        view.source = static_cast<uint32_t>(onboard ? EntryArgsSource::RuntimeLaunch : EntryArgsSource::Descriptor);
+        if (onboard) view.runtime_descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
+        set_platform_entry_args(0, view);
+        for (auto verdict : {DeviceRunVerdict::Ok, DeviceRunVerdict::Error, DeviceRunVerdict::None}) {
+            const bool success = verdict == DeviceRunVerdict::Ok;
+            executor.terminal_publisher_.take(
+                RunTerminalSelection{
+                    verdict, success ? 0 : -7, success ? DeviceRunCodeSource::None : DeviceRunCodeSource::ThreadRc
+                },
+                nullptr, 0
+            );
+            invalidations.clear();
+            executor.deinit(&runtime);
+            ASSERT_EQ(invalidations.size(), onboard ? 1u : 2u);
+            if (!onboard) {
+                EXPECT_EQ(invalidations.front().first, &runtime);
+                EXPECT_EQ(invalidations.front().second, sizeof(runtime.dev));
+            }
+            EXPECT_EQ(invalidations.back().first, runtime.get_workers());
+            EXPECT_EQ(invalidations.back().second, sizeof(RuntimeSharedState));
+            EXPECT_EQ(executor.terminal_publisher_.snapshot_is_ok(), success);
         }
-        EXPECT_EQ(executor.terminal_publisher_.snapshot_is_ok(), success);
     }
     set_platform_entry_args(0, {});
+}
+
+TEST(EntryCacheDeinit, ParallelRetirementCleansActiveWorkersAndDeinitOnlyCleansUnusedSlots) {
+    Runtime runtime;
+    int32_t affinity_index = 0;
+    ASSERT_EQ(platform_aicpu_affinity_bind_thread(&affinity_index), 0);
+    auto unbind = RAIIScopeGuard([] {
+        platform_aicpu_affinity_bind_thread(nullptr);
+    });
+    auto clear_args = RAIIScopeGuard([] {
+        set_platform_entry_args(0, {});
+    });
+
+    PlatformEntryArgs onboard_view{};
+    onboard_view.source = static_cast<uint32_t>(EntryArgsSource::RuntimeLaunch);
+    onboard_view.runtime_descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
+    set_platform_entry_args(0, onboard_view);
+
+    for (const int32_t active : {RUNTIME_MAX_WORKER, RUNTIME_MAX_WORKER - 12, 6}) {
+        SCOPED_TRACE(active);
+        AicpuExecutor executor;
+        auto &context = executor.sched_ctx_;
+        SchedulerContextTestPeer::publish_workers(context, runtime, active);
+        std::promise<void> started, resume;
+        auto entered = started.get_future();
+        RetirementBatch even, odd;
+        even.started = &started;
+        even.resume = resume.get_future().share();
+        auto first = std::async(std::launch::async, [&] {
+            return SchedulerContextTestPeer::retire(context, runtime, 0, even);
+        });
+        EXPECT_EQ(entered.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+        EXPECT_EQ(SchedulerContextTestPeer::retire(context, runtime, 1, odd), 0);
+        EXPECT_FALSE(context.active_workers_clean_invalidated());
+        resume.set_value();
+        ASSERT_EQ(first.get(), 0);
+        EXPECT_EQ(even.lines.size() + odd.lines.size(), 2u * active);
+        for (int32_t i = 0; i < active; ++i) {
+            const auto &lines = i % 2 == 0 ? even.lines : odd.lines;
+            EXPECT_EQ(std::count(lines.begin(), lines.end(), &runtime.get_workers()[i]), 1);
+            EXPECT_EQ(std::count(lines.begin(), lines.end(), &runtime.get_teardown_gates()[i]), 1);
+        }
+        EXPECT_TRUE(context.active_workers_clean_invalidated());
+        invalidations.clear();
+        executor.deinit(&runtime);
+        if (active == RUNTIME_MAX_WORKER) {
+            EXPECT_TRUE(invalidations.empty());
+        } else {
+            const size_t bytes = (RUNTIME_MAX_WORKER - active) * sizeof(Handshake);
+            ASSERT_EQ(invalidations.size(), 2u);
+            EXPECT_EQ(invalidations[0].first, &runtime.get_workers()[active]);
+            EXPECT_EQ(invalidations[1].first, &runtime.get_teardown_gates()[active]);
+            EXPECT_EQ(invalidations[0].second, bytes);
+            EXPECT_EQ(invalidations[1].second, bytes);
+        }
+        EXPECT_EQ(context.cores_total_num(), 0);
+        EXPECT_FALSE(context.active_workers_clean_invalidated());
+    }
+}
+
+TEST(EntryCacheDeinit, DeinitRetainsSharedStateInvalidationOnIncompleteRetirementErrorOrSim) {
+    Runtime runtime;
+    int32_t affinity_index = 0;
+    ASSERT_EQ(platform_aicpu_affinity_bind_thread(&affinity_index), 0);
+    auto unbind = RAIIScopeGuard([] {
+        platform_aicpu_affinity_bind_thread(nullptr);
+    });
+    auto clear_args = RAIIScopeGuard([] {
+        set_platform_entry_args(0, {});
+    });
+
+    PlatformEntryArgs onboard_view{};
+    onboard_view.source = static_cast<uint32_t>(EntryArgsSource::RuntimeLaunch);
+    onboard_view.runtime_descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
+    set_platform_entry_args(0, onboard_view);
+
+    AicpuExecutor executor;
+    auto expect_full_shared_state_invalidation = [&] {
+        EXPECT_FALSE(executor.sched_ctx_.active_workers_clean_invalidated());
+        invalidations.clear();
+        executor.deinit(&runtime);
+        ASSERT_EQ(invalidations.size(), 1u);
+        EXPECT_EQ(invalidations[0].first, runtime.get_workers());
+        EXPECT_EQ(invalidations[0].second, sizeof(RuntimeSharedState));
+    };
+
+    // One missing release invalidates the entire active prefix, even for a partial launch.
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, 6, SchedulerContextTestPeer::full_retirement_mask(), 0, 5,
+        SchedulerContextTestPeer::claimed_without_release_mask()
+    );
+    expect_full_shared_state_invalidation();
+
+    // Fatal emergency shutdown retains full invalidation even if every worker released.
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, RUNTIME_MAX_WORKER, SchedulerContextTestPeer::full_retirement_mask(), 0, -1, 0, true, false
+    );
+    expect_full_shared_state_invalidation();
+
+    // Handshake failure retains full invalidation even if every worker released.
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, RUNTIME_MAX_WORKER, SchedulerContextTestPeer::full_retirement_mask(), 0, -1, 0, false, true
+    );
+    expect_full_shared_state_invalidation();
+
+    // Missing RETIREMENT_RELEASED on one worker.
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, RUNTIME_MAX_WORKER, SchedulerContextTestPeer::full_retirement_mask(), 0, 1,
+        SchedulerContextTestPeer::claimed_without_release_mask()
+    );
+    expect_full_shared_state_invalidation();
+
+    // Missing READY/REQUESTED claim bits on one worker.
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, RUNTIME_MAX_WORKER, SchedulerContextTestPeer::full_retirement_mask(), 0, 0,
+        SchedulerContextTestPeer::released_only_mask()
+    );
+    expect_full_shared_state_invalidation();
+
+    // Non-zero retirement error even when all worker states carry the full mask.
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, RUNTIME_MAX_WORKER, SchedulerContextTestPeer::full_retirement_mask(), -1
+    );
+    expect_full_shared_state_invalidation();
+
+    // Out-of-bounds worker count guard.
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, RUNTIME_MAX_WORKER + 1, SchedulerContextTestPeer::full_retirement_mask()
+    );
+    expect_full_shared_state_invalidation();
+
+    // Simulator path always retains both dev and RuntimeSharedState invalidations.
+    PlatformEntryArgs sim_view{};
+    sim_view.source = static_cast<uint32_t>(EntryArgsSource::Descriptor);
+    set_platform_entry_args(0, sim_view);
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, RUNTIME_MAX_WORKER, SchedulerContextTestPeer::full_retirement_mask()
+    );
+    EXPECT_TRUE(executor.sched_ctx_.active_workers_clean_invalidated());
+    invalidations.clear();
+    executor.deinit(&runtime);
+    ASSERT_EQ(invalidations.size(), 2u);
+    EXPECT_EQ(invalidations[0].first, &runtime);
+    EXPECT_EQ(invalidations[0].second, sizeof(runtime.dev));
+    EXPECT_EQ(invalidations[1].first, runtime.get_workers());
+    EXPECT_EQ(invalidations[1].second, sizeof(RuntimeSharedState));
 }
 
 TEST(EntryCacheDeinit, AsyncSubmissionFailureDrainsPendingRecordsAndReturnsOriginalError) {
@@ -141,7 +472,11 @@ TEST(EntryCacheDeinit, AsyncSubmissionFailureDrainsPendingRecordsAndReturnsOrigi
                                    COMPLETION_TYPE_SDMA_EVENT_RECORD,   0};
                 slab.count = 1;
                 ASSERT_EQ(slab.count, 1u);
-                ASSERT_EQ(poll_sdma_post_done_record(slab.entries[0].addr, 7).state, CompletionPollState::PENDING);
+                simpler::comm::async::HostAtomicIo io;
+                const auto pending = simpler::comm::async::sdma::poll(
+                    simpler::comm::async::sdma::post_done_token(slab.entries[0].addr, 7), io
+                );
+                ASSERT_EQ(pending.state, CompletionPollState::PENDING);
                 // The post boundary has accepted A; B fails while A is provably pending.
                 if (failed_with_records) {
                     slab.entries[1] = slab.entries[0];
@@ -193,6 +528,26 @@ TEST(EntryCacheDeinit, AsyncSubmissionFailureDrainsPendingRecordsAndReturnsOrigi
     }
 }
 
+TEST(EntryCacheDeinit, DetailedKernelFailureDrainsItsPendingRecord) {
+    auto executor = std::make_unique<AicpuExecutor>();
+    auto runtime = std::make_unique<RuntimeContext>();
+    auto &slab = SchedulerContextTestPeer::prepare(executor->sched_ctx_, *runtime, TaskId::make(0, 19));
+    alignas(CHIP_ALIGN_SIZE) uint64_t record = 0;
+    slab.count = 1;
+    slab.error_code = static_cast<int32_t>(KernelErrorCode::INDEX_OUT_OF_RANGE) | kernel_validation::detail_bit;
+    slab.entries[0] = {reinterpret_cast<uint64_t>(&record), 7, 0, COMPLETION_ENGINE_SDMA,
+                       COMPLETION_TYPE_SDMA_EVENT_RECORD,   0};
+    KernelErrorCleanup cleanup{};
+    executor->sched_ctx_.drain_cancelled_run(0, cleanup);
+    EXPECT_EQ(cleanup.async_error, SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_EQ(cleanup.complete, 0u);
+    __atomic_store_n(&record, 7, __ATOMIC_RELEASE);
+    executor->sched_ctx_.drain_cancelled_run(UINT64_MAX, cleanup);
+    EXPECT_EQ(cleanup.async_error, 0);
+    EXPECT_EQ(cleanup.drained_conditions, 1u);
+    EXPECT_EQ(cleanup.complete, 1u);
+}
+
 TEST(EntryCacheDeinit, AsyncFailureRetainsPendingAndInvalidRecords) {
     for (const int code : {101, 102}) {
         auto executor = std::make_unique<AicpuExecutor>();
@@ -215,6 +570,56 @@ TEST(EntryCacheDeinit, AsyncFailureRetainsPendingAndInvalidRecords) {
         EXPECT_EQ(cleanup.complete, 0u);
         EXPECT_EQ(cleanup.drained_conditions, 0u);
         EXPECT_EQ(slab.error_code, code);
+    }
+}
+
+TEST(EntryCacheDeinit, RdmaCancellationReclaimsOnlySuccessfulCqes) {
+    for (const bool failed : {false, true}) {
+        using pto::comm::rdma::RdmaInfo;
+        using pto::comm::rdma::in_die::Queue;
+        struct Workspace {
+            RdmaInfo info{};
+            Queue queues[2]{};
+        } workspace;
+        uint32_t cqe[2][8]{};
+        alignas(128) uint32_t head = 1;
+        alignas(128) uint32_t tail = 0;
+        alignas(128) uint32_t sq_tail = 0;
+        uint64_t doorbell = 0;
+        workspace.info.magic = pto::comm::rdma::kRdmaWorkspaceMagic;
+        workspace.info.version = pto::comm::rdma::kRdmaWorkspaceVersion;
+        workspace.info.backend = pto::comm::RdmaBackend::IN_DIE;
+        workspace.info.rankCount = 2;
+        workspace.info.qpNum = 1;
+        workspace.info.sqPtr = reinterpret_cast<uint64_t>(workspace.queues);
+        workspace.info.scqPtr = workspace.info.sqPtr;
+        workspace.info.memPtr = workspace.info.sqPtr + sizeof(workspace.queues);
+        auto &queue = workspace.queues[1];
+        queue.cq.buffer = reinterpret_cast<uint64_t>(cqe);
+        queue.cq.depth = 2;
+        queue.cq.stride = 32;
+        queue.cq.tail = reinterpret_cast<uint64_t>(&tail);
+        queue.cq.doorbell = reinterpret_cast<uint64_t>(&doorbell);
+        queue.sq.head = reinterpret_cast<uint64_t>(&head);
+        queue.sq.tail = reinterpret_cast<uint64_t>(&sq_tail);
+        auto executor = std::make_unique<AicpuExecutor>();
+        auto runtime = std::make_unique<RuntimeContext>();
+        auto &slab = SchedulerContextTestPeer::prepare(executor->sched_ctx_, *runtime, TaskId::make(0, 19));
+        slab.count = 1;
+        slab.entries[0] = {(uint64_t{1} << 32) | 1, reinterpret_cast<uint64_t>(&workspace),   0,
+                           COMPLETION_ENGINE_ROCE,  COMPLETION_TYPE_RDMA_IN_DIE_EVENT_HANDLE, 0};
+        KernelErrorCleanup cleanup{};
+        executor->sched_ctx_.drain_cancelled_run(0, cleanup);
+        EXPECT_EQ(cleanup.complete, 0U);
+        EXPECT_EQ(cleanup.async_error, SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+        cqe[0][0] = failed ? 0x380 : 0x80;
+        cleanup = {};
+        executor->sched_ctx_.drain_cancelled_run(UINT64_MAX, cleanup);
+        EXPECT_EQ(cleanup.complete, failed ? 0U : 1U);
+        EXPECT_EQ(cleanup.async_error, failed ? SIMPLER_ERROR_ASYNC_COMPLETION_INVALID : SIMPLER_ERROR_NONE);
+        EXPECT_EQ(cleanup.drained_conditions, failed ? 0U : 1U);
+        EXPECT_EQ(tail, failed ? 0U : 1U);
+        EXPECT_EQ(slab.count, 1U);
     }
 }
 
@@ -255,4 +660,112 @@ TEST(EntryCacheDeinit, SchedulerEntryResetsPreviousRunStateBeforeValidation) {
         EXPECT_EQ(context.pre_handshake_init(&runtime, 2, 1, 0), workers > 0 && workers % 3 == 0 ? 0 : -1);
         SchedulerContextTestPeer::expect_entry_reset(context);
     }
+}
+
+TEST(EntryCacheDeinit, PeerCounterMustArriveBeforeFailedRunFinishes) {
+    for (const bool in_wait_list : {false, true}) {
+        SCOPED_TRACE(in_wait_list);
+        auto executor = std::make_unique<AicpuExecutor>();
+        auto runtime = std::make_unique<Runtime>();
+        auto context = std::make_unique<RuntimeContext>();
+        auto header = std::make_unique<SharedMemoryHeader>();
+        runtime->set_gm_sm_ptr(header.get());
+        context->scheduler.sm_header = header.get();
+        header->sched_error_code.store(SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
+        const auto task = TaskId::make(0, 23);
+        auto &slab = SchedulerContextTestPeer::prepare(executor->sched_ctx_, *context, task);
+        alignas(CHIP_ALIGN_SIZE) uint32_t counter = 0;
+        auto &waits = context->scheduler.async_wait_list;
+        if (in_wait_list) {
+            waits.count.store(1);
+            auto &entry = waits.entries[0];
+            entry.task_token = task;
+            entry.condition_count = 1;
+            entry.waiting_completion_count = 1;
+            entry.conditions[0].counter_addr = &counter;
+            entry.conditions[0].addr = reinterpret_cast<uint64_t>(&counter);
+            entry.conditions[0].expected_value = 1;
+        } else {
+            slab.count = 1;
+            slab.error_code = SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE;
+            slab.entries[0] = {
+                reinterpret_cast<uint64_t>(&counter), 0, 1, COMPLETION_ENGINE_SDMA, COMPLETION_TYPE_COUNTER, 0
+            };
+        }
+        std::promise<void> polled, release;
+        auto polled_future = polled.get_future();
+        auto release_future = release.get_future().share();
+        auto snapshot = std::async(std::launch::async, [&] {
+            pending_poll = &polled;
+            release_pending = release_future;
+            executor->snapshot_run_terminal(runtime.get());
+            pending_poll = nullptr;
+        });
+        EXPECT_EQ(polled_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        EXPECT_EQ(snapshot.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+        __atomic_store_n(&counter, 1, __ATOMIC_RELEASE);
+        release.set_value();
+        snapshot.get();
+        NativeInvocationCompletion completion;
+        ASSERT_TRUE(completion.begin(1));
+        native_completion = &completion;
+        auto clear_completion = RAIIScopeGuard([] {
+            native_completion = nullptr;
+        });
+        ASSERT_TRUE(executor->terminal_publisher_.handoff());
+        native_completion = nullptr;
+        EXPECT_EQ(
+            completion.finish(
+                0, 0,
+                [](RunTerminalSelection selection, const void *, size_t) {
+                    EXPECT_EQ(selection.code, -SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
+                    return NativeTerminalPublication::Published;
+                }
+            ),
+            -SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE
+        );
+        KernelErrorCleanup cleanup{};
+        executor->sched_ctx_.drain_cancelled_run(UINT64_MAX, cleanup);
+        EXPECT_EQ(cleanup.complete, 1u);
+        EXPECT_EQ(cleanup.drained_conditions, 1u);
+        EXPECT_EQ(counter, 1u);
+        if (in_wait_list) {
+            EXPECT_EQ(waits.count.load(), 1);
+            EXPECT_EQ(waits.entries[0].waiting_completion_count, 1);
+            EXPECT_TRUE(waits.entries[0].conditions[0].retired);
+        } else {
+            EXPECT_EQ(slab.count, 1u);
+            EXPECT_EQ(slab.error_code, SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
+        }
+    }
+}
+
+TEST(EntryCacheDeinit, MissingPeerCounterRetainsIdentityAndOriginalError) {
+    auto executor = std::make_unique<AicpuExecutor>();
+    auto context = std::make_unique<RuntimeContext>();
+    auto header = std::make_unique<SharedMemoryHeader>();
+    context->scheduler.sm_header = header.get();
+    header->sched_error_code.store(SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
+    const auto task = TaskId::make(0, 23);
+    auto &slab = SchedulerContextTestPeer::prepare(executor->sched_ctx_, *context, task);
+    alignas(CHIP_ALIGN_SIZE) uint32_t counter = 0;
+    slab.count = 1;
+    slab.error_code = SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE;
+    slab.entries[0] = {reinterpret_cast<uint64_t>(&counter), 0, 1, COMPLETION_ENGINE_SDMA, COMPLETION_TYPE_COUNTER, 0};
+    KernelErrorCleanup cleanup{};
+    executor->sched_ctx_.drain_cancelled_run(0, cleanup);
+    EXPECT_EQ(cleanup.complete, 0u);
+    EXPECT_EQ(cleanup.drained_conditions, 0u);
+    EXPECT_EQ(cleanup.async_error, SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    EXPECT_EQ(cleanup.task_token, TaskId::to_uint64(task));
+    EXPECT_EQ(counter, 0u);
+    EXPECT_EQ(slab.count, 1u);
+    EXPECT_EQ(slab.entries[0].addr, reinterpret_cast<uint64_t>(&counter));
+    EXPECT_EQ(slab.entries[0].expected_value, 1u);
+    EXPECT_EQ(header->sched_error_code.load(), SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
+    counter = 1;
+    executor->sched_ctx_.drain_cancelled_run(UINT64_MAX, cleanup);
+    EXPECT_EQ(cleanup.complete, 1u);
+    EXPECT_EQ(cleanup.drained_conditions, 1u);
+    EXPECT_EQ(header->sched_error_code.load(), SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
 }

@@ -48,7 +48,7 @@ struct alignas(64) SchedulerNativeGraphHeader {
     uint64_t image_bytes;
     uint64_t node_count;
     uint64_t original_task_count;
-    uint64_t definition_count;
+    uint64_t template_count;
     uint64_t instance_count;
     uint64_t bindings_offset;
     uint64_t completion_refs_offset;
@@ -57,13 +57,12 @@ struct alignas(64) SchedulerNativeGraphHeader {
     uint64_t control_inboxes_offset;
     uint64_t control_inbox_count;
     uint64_t readonly_end_offset;
-    uint64_t run_epoch;
     uint64_t reserved;
 };
 
 struct alignas(64) SchedulerGraphTemplate {
-    uint64_t definition_offset;
-    uint64_t definition_bytes;
+    uint64_t graph_image_offset;
+    uint64_t graph_image_bytes;
     uint64_t child_plans_offset;
     uint64_t fanin_offsets_offset;
     uint64_t fanin_indices_offset;
@@ -91,7 +90,7 @@ struct alignas(64) SchedulerGraphChildPlan {
 };
 
 struct alignas(64) SchedulerGraphInstance {
-    uint32_t definition_index;
+    uint32_t template_index;
     uint32_t original_shell_id;
     uint32_t enter_ref;
     uint32_t child_begin;

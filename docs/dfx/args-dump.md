@@ -101,8 +101,8 @@ manifest's `bin_file` is `null`, and every `bin_size` is `0`.
 `hybrid` deliberately inherits `partial`'s selector semantics; it does not add
 a second mask. `tensormap_and_ringbuffer` registers selection metadata in its
 AICPU per-task table. `host_build_graph` embeds the same mask, ambiguity flags,
-and scalar dtypes in each H2D task image, including cached sub-task
-definitions. The device collector consumes either source identically.
+and scalar dtypes in each H2D task image, including sub-tasks in cached Graphs.
+The device collector consumes either source identically.
 
 ```bash
 # Standalone runner
@@ -137,9 +137,9 @@ failure stops kernel submission. Host admission only resets its local collection
 window. Device entry records the payload-credit baseline used by ordinary collectors
 and clears per-invocation drop accounting; transport counters and queue/arena cursors remain
 monotonic for both ordinary and retained collection. Device entry publishes the
-initialized epoch after the baseline is ready. Ordinary arena acknowledgements
-and leftover recovery require that epoch to match the host invocation; recovery
-reads must succeed before cached bytes can be consumed. Already collected records
+DFX recording key after the baseline is ready. Ordinary arena acknowledgements
+and leftover recovery require that key to match the collector's recording.
+Recovery reads must succeed before cached bytes can be consumed. Already collected records
 remain best-effort output; retained error reporting is unchanged. The runtime resolves the mask before each
 record reaches the platform writer, so the writer does not depend on a second
 task-id lookup. Because the
@@ -175,21 +175,23 @@ native children's public parent/local `TaskId`, rather than their private
 scheduler index. Mix tasks include all active AIC/AIV participants and emit one
 argument set per task, rather than one per block or core.
 
-Each task boundary has one publisher identified by run epoch, task reference,
-stage and worker. Request/Ack records carry that publisher and the existing
+The Host builds the selection image with an empty recording key. Before
+releasing the AICore START gate, the AICPU leader binds the image to the
+current DFX recording. Each task boundary has one publisher identified by
+recording key, task reference, stage and worker. Request/Ack records carry that publisher and the existing
 monotonic request tick; they carry no execution-slot generation. The ACK commit
 encodes `(task_ref + 1) << 32 | stage << 8 | status`. The service clears commit,
 publishes the body and echoed tick, then publishes commit. Readers double-check
 commit and tick. Waiting participants track monotonic copy progress for the full
 boundary identity even after the publisher advances to the next request tick.
 Publisher request advancement and sealing require the current request tick.
-Stale epochs, tasks, stages, publishers, chunks and torn ACKs cannot seal a boundary.
+Stale recording keys, tasks, stages, publishers, chunks and torn ACKs cannot seal a boundary.
 The last returning participant remains EXECUTING until its AFTER seal and return
 gate permit direct slot retirement.
 
 The runtime answers `args_dump_capture_supported_impl = 1`. A5 HBG uses
 resident scheduling with or without argument dumping. Invalid shapes or
-Definition layouts fail preparation under the same input contract; a dump flag
+Graph image layouts fail preparation under the same input contract; a dump flag
 does not select a different execution path.
 
 The copy service uses the existing bounded metadata buffers and payload arena.
@@ -202,8 +204,8 @@ unsettled rather than reading or closing a possibly active producer.
 
 `tests/st/a5/host_build_graph/dump_args` checks intermediate values, native child
 identities, a 73-block Mix child and empty views in FULL, HYBRID and PARTIAL.
-The A5 DFX smoke action explicitly selects these cases when `/run-a5` or a
-scheduled sweep requests its DFX jobs; default PR CI does not acquire an A5.
+A5 simulation runs these cases in HYBRID on affected PRs. Daily runs all
+three modes on A5 hardware.
 See [the boundary and storage contract](../investigations/2026-10-a5-resident-per-task-args-capture.md)
 for memory ownership and failure details.
 
@@ -278,34 +280,34 @@ I marked" contract. Use `--dump-args full` when you want everything.
 
 ### 3.3 Output
 
-The dump artifacts land under the per-task output prefix
-(`CallConfig::output_prefix`, set by
-`scene_test.py::_build_output_prefix` to
-`outputs/<ClassName>_<case>_<YYYYMMDD_HHMMSS>/` for SceneTest runs):
+Ascend Program and Kernel executions use the same directory layout. The
+scene test runner sets `CallConfig.output_prefix` to
+`outputs/<ClassName>_<case>_<YYYYMMDD_HHMMSS>/`.
 
 ```text
 <output_prefix>/
-└── args_dump/
-    ├── args_dump.json  # unified argument manifest (`--dump-args`)
-    └── [args.bin]      # eager for partial/full; present for hybrid only with selected tensor payload
+└── recording_<N>/
+    └── execution_<sequence>/
+        └── args_dump/
+            ├── args_dump.json
+            └── args.bin          # optional tensor payload
 ```
 
-Ordinary non-retained filenames are fixed (no per-file timestamp). Recorded
-windows and ordinary calls with `collect_across_runs=True` use distinct named
-payload files; always follow `bin_file` in the published manifest. With ordinary
-retention disabled, once at least one record reaches the collector,
-`partial` and `full` create `args.bin`, which may be empty when no tensor
-payload was selected or recorded. `hybrid` with records but no selected tensor
-payload emits only `args_dump.json`; otherwise it also emits `args.bin`.
+The host reserves a fresh `recording_<N>` under the prefix shared by all
+enabled device diagnostics. Each Program call owns one recording. A captured
+Kernel graph can produce many execution directories in one recording.
+A graph that never executes creates none. The device supplies the sequence
+in its execution end record. The same number appears as `execution_sequence`
+in the manifest.
 
 #### `args_dump.json` — Unified manifest
 
-`args_dump.json` is the manifest; its `bin_file` field points at
-the sibling binary payload. A `hybrid` capture with no marked tensors has
-`bin_file: null`, no `.bin`, and `bin_size: 0` for every entry. A `hybrid`
-capture with marked tensors names its payload in `bin_file` (`"args.bin"` for
-ordinary calls with retention disabled); only the
-`CoreTaskArgs::dump(...)`-marked tensor records have a non-zero `bin_size`.
+Read `args_dump.json` once it appears and follow its `bin_file` field.
+A null value means there are no payload bytes to read. When a tensor has
+captured bytes, `bin_file` names the sibling `args.bin`. Byte offsets are
+local to this execution. In `hybrid` mode, only tensors marked with
+`CoreTaskArgs::dump(...)` have nonzero `bin_size`. Ordinary `partial` and
+`full` runs with records create `args.bin` even when the file is empty.
 
 Example manifest, from a `full` capture (one input tensor captured before
 dispatch):
@@ -388,9 +390,10 @@ Key fields:
 
 ### 3.3 Inspect with `dump_viewer`
 
-The viewer auto-picks the latest `outputs/*/args_dump` directory
-when invoked without arguments. It loads `args_dump.json` and
-uses its `bin_file` field to find the payload:
+Without an argument, the viewer selects the most recently published
+Args Dump manifest under `outputs/`. You can pass a prefix containing
+one execution, an execution directory or its `args_dump/` directory.
+When the prefix contains multiple executions, specify the desired one.
 
 ```bash
 # List every dumped arg in the latest run
@@ -403,7 +406,7 @@ python -m simpler_setup.tools.dump_viewer --stage before --role input --export
 python -m simpler_setup.tools.dump_viewer --index 42
 
 # Pin to a specific dump directory
-python -m simpler_setup.tools.dump_viewer outputs/<case>_<ts>/args_dump \
+python -m simpler_setup.tools.dump_viewer outputs/<case>_<ts>/recording_0/execution_1/args_dump \
     --task 0x0000000200000a00 --export
 ```
 
@@ -412,14 +415,12 @@ with aligned columns, and a detail listing with multi-dim indices —
 diff-friendly against golden tensors and pasteable into a
 spreadsheet.
 
-For a recorded window, the viewer first reports unknown aggregate accounting
-and observed host/metadata losses. Printed indices refer to the original
-manifest, even after filtering. `--index N` selects that same entry. Recorded
-exports include `entry_NNNNNN` in each filename: equal task, stage and argument
-IDs from different executions remain separate files. Ordinary export filenames
-are unchanged. A host-discarded payload is explicitly labelled; selected
-payload ranges must fit the binary named by the manifest. An empty recorded
-window is valid and contains no samples to export.
+Pass a recorded execution directory to the viewer to see its Device sequence,
+sample count and observed loss. Printed indices refer to the original
+manifest after filtering. `--index N` selects that entry. Recorded exports
+include `entry_NNNNNN` in each filename to distinguish samples with equal task,
+stage and argument IDs. The viewer labels host-discarded payloads explicitly and
+checks selected payload ranges against the binary named by the manifest.
 
 ### 3.4 Add dump support to a new test
 
@@ -459,53 +460,57 @@ The A5 mirror at `tests/st/a5/host_build_graph/dump_args` checks the same
 intermediate payloads through the AICore-scheduled ordinary and native Graph
 paths, including Mix waves and ranked empty views (§3.1.1).
 
-### 3.5 Native A3 capture/replay collection
+### 3.5 Native Kernel capture/replay collection
 
-ArgsDump alone can accompany native Kernel capture on A3 TMR and HBG. It uses
-the [common capture and resource lifetime](../design/native-capture-common-contract.md)
-path. Prepare the caller-owned run before `CaptureBegin` and record its stream
-submission. The original run holds the dump pool and output window for replay
-through finalization after model destruction. Caller
-IO remains caller-owned and stream-ordered. Program remains eager-only.
+Args Dump supports native Kernel capture on Ascend TMR and HBG where task-time
+argument capture is supported. The
+[common capture and resource lifetime](../design/native-capture-common-contract.md)
+describes which diagnostic combinations are available. Prepare the caller-owned
+run before `CaptureBegin` and record its stream submission. Caller IO stays
+stream-ordered. Diagnostic producers sharing a context's collector pool execute
+serially in one caller-ordered domain. Finish all producers sharing that pool
+before finalizing any model run and wait until finalization returns before
+starting another. Multiple models may retain their recording keys independently.
 
-Diagnostic producers sharing a context's collector pool execute serially in one
-caller-ordered domain. Before finalizing any model run, finish
-all producers sharing that pool and start none until finalization returns. Multiple
-model windows may remain retained; closing one does not close the others.
+The device samples inputs before dispatch and outputs after completion,
+including INOUT at both points. Each actual execution publishes a shared DFX
+end record with its sequence, status, published buffer count and dropped sample
+count. The host receives the end record and argument buffers on independent
+queues. As each payload reaches host memory, the collector can acknowledge its
+device arena space. A background writer appends the bytes directly to that
+execution's `args.bin`.
 
-The task hooks sample inputs before dispatch and outputs after completion,
-including INOUT at both points. Replaying a model repeats these hooks without
-Host orchestration or a new Host-side run. Captured task IDs and diagnostic
-`run_epoch` may repeat: the epoch routes the window and is not a replay number.
-Manifest order is export order, not a cross-lane execution timeline.
+The DFX service waits for the announced buffers and their payload writes, then
+publishes
+`<output_prefix>/recording_<N>/execution_<sequence>/args_dump/args_dump.json`
+by atomic rename. The manifest marks the execution ready for readers. Its
+`bin_file`, when present, names the payload beside it. Offsets address only
+bytes from that execution. Task IDs can repeat across files.
 
-The settled artifact is the existing `args_dump.json` plus its named `bin_file`.
-Do not assume the payload is named `args.bin`. A healthy recorded manifest has:
+Publication releases the execution's host metadata and buffer receipts while
+the recording stays open. Later replays can already be collecting. Finalization
+checks for unmatched buffers and releases the recording. It does not copy
+payloads again or republish earlier executions.
+
+A healthy recorded manifest includes the following fields.
 
 ```json
 {
   "recorded_window": true,
-  "counts_unknown": true,
-  "dropped_records": null,
-  "dropped_records_complete": false,
-  "collection_verdict": "aggregate_counts_unknown"
+  "execution_sequence": 23,
+  "execution_status": 0,
+  "dropped_records": 0,
+  "collection_verdict": "published"
 }
 ```
 
-Observed entry, role, stage, truncation and host-loss counts remain meaningful.
-The final replay's device counters cannot certify an aggregate replay total.
-Healthy recorded publication can therefore settle with
-`flush_diagnostics() == 0` while aggregate completeness remains unknown. Known
-collection loss or file publication failure still fails the diagnostic flush;
-it does not decide whether ordinary task computation executes. A zero-replay
-model publishes zero entries and `bin_file: null`. Truncated or discarded data
-never certifies a complete tensor.
-
-Repeated entries are raw samples, not paired replay invocations. Inspect them
-with `dump_viewer --index N` or export them all. `core_swimlane` refuses to
-reconstruct a task from a recorded aggregate before grouping task IDs, because
-that grouping could combine arguments from different executions. Ordinary
-single-run reconstruction remains available.
+An execution that produced no samples still publishes a manifest with no
+entries. Destroying a model before its first replay produces no Args Dump
+execution artifact. Truncated and discarded samples identify incomplete tensors.
+The diagnostic flush reports collection or publication failure separately from
+task computation. Run `dump_viewer` on a specific execution directory to
+inspect or export its arguments. Pass that execution's `args_dump.json` to
+`core_swimlane --dump-json` to reconstruct a selected task for the simulator.
 
 ## 4. Capabilities
 
@@ -546,22 +551,16 @@ What changes for a caller:
   existing `flush_diagnostics(timeout)` before reading them. It returns
   normally only when, for every run closed before the call, both its payload
   bytes reached its payload file and its manifest was published.
-- **Each run owns an exclusive file pair.** The payload is
-  `args.e<run_epoch>.bin` (with a `.1`, `.2`, … suffix if a name is already
-  taken, which happens only when another process reaches the same destination
-  with the same epoch number), and the manifest still names it through
-  `bin_file`. A reader takes the payload's name from the manifest, as it
-  already does.
-- **The manifest is the signal, not the payload file.** A payload file may
-  exist and still be growing; the manifest appears only at publication, by
-  atomic rename, so whichever `args_dump.json` a reader sees is always
-  consistent with the payload file it names.
-- **Nothing is deleted.** A published payload file is kept so a reader holding
-  an older manifest does not lose its bytes, and a failed run keeps its payload
-  and its `args_dump.json.<token>.tmp` as evidence. A reused output prefix
-  therefore accumulates files until you remove them, and a destination that
-  still holds a failed run's `.tmp` refuses the next run rather than publishing
-  beside evidence nobody has read.
+- **Program output is staged per recording.** During execution the writer
+  streams bytes to `recording_<N>/.args_dump/args.bin`. Once the execution
+  end record has arrived and writes have completed, the writer moves the
+  staging directory into `execution_<sequence>/args_dump/` and atomically
+  renames `args_dump.json.tmp` to `args_dump.json`. Readers can use the
+  published manifest as the completion signal.
+- **Published outputs remain readable.** A new recording can reuse the
+  same prefix while readers still hold an earlier manifest. Failed writes
+  can leave a private staging directory or temporary manifest for inspection.
+  A subsequent recording has its own directory.
 - **A run's boundary still does finite work.** Before it returns, the close
   reads this run's terminal lane state and waits — bounded — for proof that
   every buffer the run published has been received into host-owned storage.
@@ -571,9 +570,8 @@ What changes for a caller:
   completeness nothing established.
 - **Two runs may be unpublished at once.** A third is refused *before the
   device is handed anything*, so a slow disk fails a launch instead of silently
-  queueing behind it. The same refusal happens when a destination is owned by
-  an open run, when no exclusive name pair is available, or when the retained
-  host budget cannot admit the run's fixed state.
+  queueing behind it. Admission also checks that the staging directory
+  is available and the retained host budget covers the run's fixed state.
 - **Retained host memory is bounded.** One ArgsDump collector charges its
   retained metadata, payload copies and queue nodes against its own
   **256 MiB** budget, charged before each allocation and including the
@@ -652,7 +650,7 @@ DumpBufferState[num_dump_threads]               (per-thread)
 ├── dropped_record_count       (lifetime, retained fallback accounting)
 ├── run_published_payload_base  (device-entry lifetime cursor)
 ├── run_dropped_record_count    (this invocation only)
-└── run_epoch                   (initialized baseline identity)
+└── recording_key               (initialized baseline identity)
 
 DumpMetaBuffer pool (rotated)                   (BUFFERS_PER_THREAD per thread)
 └── ArgsDumpRecord records[RECORDS_PER_BUFFER] + count   ← 128 B each
@@ -764,11 +762,11 @@ remaining watermark deficit is batch-allocated without writing device free
 queues.
 
 Each collector appends metadata to its own vector, so collectors do not
-serialize on the manifest accumulator. Captured payloads share one `args.bin`:
-the narrow writer lock assigns the next binary offset and enqueues the payload
-in the same order, while metadata insertion stays outside that lock. Export
-joins the writer, folds the shard-local vectors together, and sorts the merged
-metadata by `(task_id, stage, arg_index, role)` before writing JSON.
+serialize on the manifest accumulator. Captured payloads share one `args.bin` per
+execution. The writer lock assigns the next binary offset and enqueues the
+payload in the same order. Metadata insertion stays outside that lock.
+Ordinary export waits for its queued writes, folds the shard-local vectors
+together and sorts the merged metadata by `(task_id, stage, arg_index, role)` before writing JSON.
 
 ```text
         HOST                                         DEVICE
@@ -799,7 +797,7 @@ metadata by `(task_id, stage, arg_index, role)` before writing JSON.
 │     no held recovery     │
 │                          │
 │ export_dump_files()      │
-│   → <output_prefix>/     │
+│   → execution_<seq>/     │
 │     args_dump/           │
 │       args_dump.json     │
 │       args.bin           │
@@ -810,12 +808,14 @@ metadata by `(task_id, stage, arg_index, role)` before writing JSON.
 
 ```text
 init_args_dump()
-  dump_collector_.initialize(..., output_prefix_)
+  dump_collector_.initialize(...)
   kernel_args_.args.dump_data_base = dump_collector_.get_dump_shm_device_ptr()
+dump_collector_.begin_run(recording_dir, level, recording_key)
 start()                          ← spawn split mgmt threads (drain/refill
                                    + replenish), then collector shards
 launch AICPU / AICore
 observe run completion
+dump_collector_.settle_execution_end(recording_key, end)
 close_ordinary_run(completed || producers_joined)
   proof: quiesce() → reconcile_counters() → export_dump_files()
          collector threads remain resident
@@ -909,7 +909,7 @@ per-thread, so one lane's outstanding payload never holds up another's arena.
 │   unknown: stop(false)   │               │                          │
 │     no held recovery     │               │                          │
 │ export_dump_files()      │               │                          │
-│   → <output_prefix>/     │               │                          │
+│   → execution_<seq>/     │               │                          │
 │     args_dump/...        │               │                          │
 └──────────────────────────┘               └──────────────────────────┘
 ```
@@ -918,11 +918,13 @@ per-thread, so one lane's outstanding payload never holds up another's arena.
 
 ```text
 init_args_dump()
-  dump_collector_.initialize(num_dump_threads, ..., output_prefix_)
+  dump_collector_.initialize(num_dump_threads, ...)
   kernel_args_.args.dump_data_base = dump_collector_.get_dump_shm_device_ptr()
+dump_collector_.begin_run(recording_dir, level, recording_key)
 dump_collector_.start(thread_factory)   ← split mgmt + collector shards
 launch AICPU / AICore
 observe run completion
+dump_collector_.settle_execution_end(recording_key, end)
 dump_collector_.close_ordinary_run(completed || producers_joined)
   proof: quiesce → reconcile counters → export; keep host threads resident
   unknown: stop(false) → export host-owned records; no held recovery
@@ -940,8 +942,8 @@ inside `on_buffer_collected`.
 
 a5 normally relies on per-thread AICPU flush (`dump_args_flush`) to move
 the current buffer into the ready queue. Recovery of a non-empty
-`current_buf_ptr` requires proof that producers stopped, plus current-epoch
-and successful-read checks. A failed onboard fence supplies no independent
+`current_buf_ptr` requires proof that producers stopped, matching
+recording keys and successful reads. A failed onboard fence supplies no independent
 stop proof: close exports host-owned records, skips held recovery and marks
 the dropped-record count incomplete.
 
@@ -1036,19 +1038,12 @@ buffer, then waits for the host to acknowledge the payloads it has published.
 
 At each RQ publish point, AICPU counts the non-empty tensor payload records in
 that metadata buffer and adds them to that thread's `published_payload_count`.
-The host's single writer increments the originating thread's completion count
-only after `args.bin` accepts a payload, and `publish_arena_acks()` — run once
-per replenish tick — writes that watermark back as the thread's
-`completed_payload_count`. The waiting thread proceeds once its own
-`completed_payload_count` reaches the value it published, then aligns its
-monotonic logical offset to the next physical arena boundary and writes the
-pending payload from the arena start.
-
-The ordinary host window counts writes from zero. Device initialization snapshots
-the lifetime published cursor into `run_published_payload_base`; adding that
-baseline converts current-window disk completions to lifetime transport credits.
-The retained path continues using lifetime receipt/discard credits. Neither host
-admission nor device entry resets published/completed cursors.
+The collector counts payloads copied into host-owned storage and payloads
+explicitly discarded. On each replenish tick, `publish_arena_acks()` advances
+the lane's `completed_payload_count` once those counts cover its published
+watermark. The producer can then reuse its arena space while disk writes
+continue in the background. Each lane's published and completed cursors
+remain monotonic across calls.
 
 Every quantity here is per-thread: each AICPU thread owns its own arena, so
 thread *t* may wrap as soon as thread *t*'s own payloads are on disk. The cursor
@@ -1140,8 +1135,8 @@ Per-thread arena =
 
 ## 8. FAQ and Debug Guide
 
-**No `args_dump/` directory or `args_dump.json` in the output.** Check that
-`--dump-args` was passed; without it the host does not allocate dump storage.
+**No `args_dump/` directory or `args_dump.json` in the output.** Look under
+`recording_<N>/execution_<sequence>/` and check that `--dump-args` was passed.
 An ordinary collector exports files only after receiving at least one record, so the
 same result is expected when the kernel dispatches no arguments or when
 `partial` has no `CoreTaskArgs::dump(...)` markers. Add markers (§3.2), or pass
@@ -1180,15 +1175,16 @@ On a5 raise `PLATFORM_DUMP_RECORDS_PER_BUFFER`; on a2a3 raise
 `PLATFORM_DUMP_BUFFERS_PER_THREAD` and/or
 `PLATFORM_DUMP_READYQUEUE_SIZE`.
 
-**Viewer reports "no `outputs/*/args_dump` directory found".**
-Either the run did not produce one (see first question), or the
-viewer's working directory differs from the run's. Pass the
-explicit dump-dir path to the viewer:
-`python -m simpler_setup.tools.dump_viewer outputs/<case>_<ts>/args_dump`.
+**Viewer reports "no published Args Dump found under outputs/".**
+Check that `args_dump.json` has been published and that you are running
+the viewer from the correct working directory. You can also pass the path
+directly with `python -m simpler_setup.tools.dump_viewer outputs/<case>_<ts>/recording_0/execution_1/args_dump`.
 
 **The run hung (AICore op-timeout / scheduler timeout) — is there
-still a dump?** Yes. The host exports the manifest even though `run()` returns
-the timeout error. Within the selected level's record scope, it contains task
+still a dump?** If the host receives a valid execution end record, it can
+publish a partial dump even when `run()` reports a timeout. Without that
+record, Program data can remain in `recording_<N>/.args_dump/` because the
+host cannot assign an execution sequence. A partial dump can include task
 inputs captured at `BEFORE_DISPATCH`, outputs from tasks that completed before
 the hang, and any recoverable partial output from an in-flight task. This rests
 on the opportunity for the AICPU to detect and dump the hang before a hardware
@@ -1243,9 +1239,8 @@ the operator value; its reported setting is not a measured firing deadline.
   Only after observed execution completion or independent producer termination
   may `reconcile_counters` recover its records from the device buffer and arena.
   An onboard failed fence provides neither proof, so it does not enable this backstop. Recovery
-  requires the current invocation's initialized lane and buffer epochs and
-  successful shared-state and buffer reads; failed reads do not authorize
-  cached-shadow recovery. Records already owned by the host retain best-effort
+  requires matching lane and buffer recording keys and successful shared-state
+  and buffer reads. Failed reads do not authorize cached-shadow recovery. Records already owned by the host retain best-effort
   export. Unread producer accounting or an unreadable held buffer leaves
   `dropped_records_complete: false`; `dropped_records: 0` alone does not prove no loss.
   Recovery requires either observed execution completion or independently joined
@@ -1254,7 +1249,7 @@ the operator value; its reported setting is not a measured firing deadline.
   skips the final device-queue drain and recovery of producer-held buffers.
   Entries already handed to host collectors finish; later device publications
   remain on the device. This host shutdown does not establish
-  device completion or authorize freeing device storage. Epoch and read checks
+  device completion or authorize freeing device storage. Key and read checks
   alone do not establish quiescence.
 
 If STARS reaps the operator before the AICPU publishes its dump, recovery may
