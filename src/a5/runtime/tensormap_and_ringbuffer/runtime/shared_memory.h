@@ -99,11 +99,7 @@ struct alignas(64) SharedMemoryRingHeader {
 
     int32_t get_slot_by_task_id(int32_t local_task_id) { return local_task_id & task_window_mask; }
 
-    TaskDescriptor &get_task_by_slot(int32_t slot) { return task_descriptors[slot]; }
-
     TaskDescriptor &get_task_by_task_id(int32_t local_id) { return task_descriptors[get_slot_by_task_id(local_id)]; }
-
-    TaskPayload &get_payload_by_slot(int32_t slot) { return task_payloads[slot]; }
 
     TaskPayload &get_payload_by_task_id(int32_t local_id) { return task_payloads[get_slot_by_task_id(local_id)]; }
 

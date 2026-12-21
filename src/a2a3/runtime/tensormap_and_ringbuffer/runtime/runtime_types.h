@@ -290,7 +290,7 @@ struct TaskPayload {
     // === Cache lines 0-8 (576B) — metadata + inline fanin ===
     int32_t tensor_count{0};
     int32_t scalar_count{0};
-    int32_t fanin_actual_count{0};  // Actual fanin count (without the +1 redundance)
+    int32_t fanin_actual_count{0};  // All stored edges, including those without DEP_WAIT
     int32_t fanin_spill_start{0};   // Linear start index in fanin spill pool (0 = no spill)
     FaninPool *fanin_spill_pool{nullptr};
     // Inline fanin edges (producer slot + packed DepFlags). Spill beyond
@@ -524,8 +524,8 @@ struct alignas(64) ChipTaskSlotState {
     std::atomic<ChipTaskState> task_state;  // PENDING/COMPLETED/CONSUMED
 
     // Fanin (accessed together in release_fanin_and_check_ready)
-    std::atomic<int32_t> fanin_refcount;  // Dynamic: counts completed producers
-    int32_t fanin_count;                  // Number of producer dependencies (set once by wiring)
+    std::atomic<int32_t> fanin_refcount;  // Satisfied DEP_WAIT edges plus one when wiring completes
+    int32_t fanin_count;                  // DEP_WAIT edges after reduction plus one for wiring
 
     // Fanout refcount (accessed with fanout_count in check_and_handle_consumed)
     std::atomic<uint32_t> fanout_refcount;  // Dynamic: low bits = released consumers, bit31 = scope released
@@ -546,7 +546,7 @@ struct alignas(64) ChipTaskSlotState {
     // fanin walks and the completion path read them off the already-hot producer
     // slot_state cache line. Packed into the padding before dep_pool_mark to keep
     // ChipTaskSlotState at 64 bytes. The orchestrator writes this byte before
-    // ready publication. It must stay separate from atomic lifecycle_flags.
+    // wiring. It must stay separate from atomic lifecycle_flags.
     TaskAttrs task_attrs{};
     // Concurrent lifecycle updates preserve unrelated bits. Slot reuse clears
     // the byte only after the previous task lifetime is quiescent.
@@ -634,9 +634,9 @@ struct alignas(64) ChipTaskSlotState {
                has_any_subtask_deferred();
     }
 
-    // The allocator owns the slot and publishes PENDING to reclaim scans
-    // through the ring head. Dispatch reads the payload, active_mask and
-    // task_attrs only after dependency wiring and ready publication.
+    // Publishing the ring head exposes PENDING to reclaim scans. Early
+    // dispatch can read the prepared payload and reserve cores before
+    // readiness. Execution waits for wiring and all DEP_WAIT edges.
     void reset_for_reuse(uint8_t rid) {
         ring_id = rid;
         task_state.store(CHIP_TASK_PENDING, std::memory_order_relaxed);

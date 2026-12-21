@@ -99,15 +99,13 @@ struct alignas(64) SharedMemoryRingHeader {
     uint64_t heap_size;
     uint64_t task_descriptors_offset;
 
-    // Per-ring data pointers (host-side, set by setup_pointers)
+    // Ring storage in the current shared memory region
     TaskDescriptor *task_descriptors;
     TaskPayload *task_payloads;
     ChipTaskSlotState *slot_states;
 
     // Accessors (slot = local_id & task_window_mask)
-    TaskDescriptor &get_task_by_slot(int32_t slot);
     TaskDescriptor &get_task_by_task_id(int32_t local_id);
-    TaskPayload &get_payload_by_slot(int32_t slot);
     TaskPayload &get_payload_by_task_id(int32_t local_id);
     ChipTaskSlotState &get_slot_state_by_slot(int32_t slot);
     ChipTaskSlotState &get_slot_state_by_task_id(int32_t local_id);

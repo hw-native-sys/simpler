@@ -118,26 +118,6 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
     return &contract;
 }
 
-extern "C" int concurrent_native_prepare_supported_impl(void) {
-    // HBG can materialize a complete graph into the lease-selected unpublished
-    // arena bank.
-    return PTO_NATIVE_PREPARE_CONCURRENT;
-}
-
-extern "C" int joined_native_launch_supported_impl(void) {
-    // Every per-run device region this runtime names is selected by the run's
-    // own lease — the graph heap and the runtime image are both DELIVERED
-    // above — so a second launched run reads and writes nothing the first is
-    // still executing against. What orders the two on the device is a queued
-    // event wait, not this answer.
-    return 1;
-}
-
-extern "C" int joined_diagnostic_launch_supported_impl(void) {
-    // DeviceRunner exposes no joined diagnostic launch through the runtime C ABI.
-    return 1;
-}
-
 extern "C" int args_dump_capture_supported_impl(void) {
     // WSE has no task-boundary argument-dump producer.
     return 0;

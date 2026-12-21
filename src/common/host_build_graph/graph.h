@@ -246,8 +246,3 @@ inline const T *graph_image_array(const Graph &recorded_graph, uint32_t offset, 
     if (static_cast<size_t>(count) > remaining / sizeof(T)) return nullptr;
     return reinterpret_cast<const T *>(reinterpret_cast<const uint8_t *>(&recorded_graph) + offset);
 }
-
-template <typename T>
-inline const T *graph_image_ptr(const Graph &recorded_graph, uint32_t offset) {
-    return graph_image_array<T>(recorded_graph, offset, 1);
-}
