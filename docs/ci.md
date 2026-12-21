@@ -216,6 +216,8 @@ Set up environment             (setup-venv)
 NPU template (jobs that hold a device):
 
 ```text
+[Record Network1 job start]   (Network1 only)
+[Checkout trusted PR checks → Recheck the PR before checkout]   (PR commands only)
 Checkout target
 [Validate manual mode]
 Set up environment             (setup-venv, or setup-framework)
@@ -248,6 +250,9 @@ NPU jobs:
 
 | Step `name:` | st-onboard-a2a3 | st-onboard-a5 | ut-a2a3 | ut-a5 | `st-framework-<platform>` | `st-network1-onboard-<platform>` | `st-model-onboard-<platform>` |
 | ------------ | --------------- | ------------- | ------- | ----- | ------------------------- | -------------------------------- | ----------------------------- |
+| `Record Network1 job start` | — | — | — | — | — | ✓ | — |
+| `Checkout trusted PR checks` | — | command | — | command | — | command | — |
+| `Recheck the PR before checkout` | — | command | — | command | — | command | — |
 | `Checkout target` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `Validate manual mode` | ✓ | ✓ | — | — | ✓ | — | — |
 | `Set up environment` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
@@ -255,9 +260,13 @@ NPU jobs:
 | `Checkout diagnostic upload action` | ✓ | ✓ | — | — | ✓ | ✓ | — |
 | `Upload logs` | ✓ | ✓ | — | — | ✓ | ✓ | — |
 
-A bracketed step appears only where the workflow declares the input it
-consumes. The two templates line up where it matters: `Checkout target` is
-always first, `Set up environment` is the one step that installs the project
+Network1 records the job start before any checkout on both Daily and PR runs.
+The two steps marked `command` run immediately before `Checkout target` when
+`inputs.pr_number` is nonempty so the runner can recheck the queued PR before
+loading its code. Automatic PR CI and Daily skip both checks.
+The A5 comment command remains disabled.
+
+`Set up environment` is the one step that installs the project
 itself, and everything the environment needs (compiler, apt packages) is
 installed before it. Only dependencies the run payload itself needs —
 GoogleTest and ccache — follow it. CPU jobs have
@@ -295,7 +304,7 @@ result.
 | `_pre-commit.yml` | A lint-only diff swaps `Set up environment` for `Lint-only venv` + `Use lint venv`, and preparation resolves the base SHA and lint build target first. It is CPU-pool only, so it has no Python setup, and it installs a compiler only when the image lacks one (`Find missing build and lint tools`) — `Verify provisioned toolchain` then asserts the result on both paths. Those names are pinned by `test_pre_commit_build_selection.py`. |
 | `_profiling-flags-smoke.yml` | CPU-pool only: no hosted variant, so no Python setup and no compiler install; `Verify provisioned toolchain` checks the image unconditionally before `Set up environment`. |
 | `_packaging.yml` | The apt compiler install sits between `Set up C++ compiler` and `Set up environment`: the matrix installs the project, which needs the compiler, so the venv must come after it. It has no `Verify provisioned toolchain` because its venv installs cmake and ninja itself, so the pool image carries no toolchain contract to check. |
-| `_st-framework.yml`, `_st-network1.yml` | Same preparation skeleton; the run phase is a job-specific protocol — one exclusive `task-submit` for framework, stage → run → teardown across two machines for network1. |
+| `_st-framework.yml`, `_st-network1.yml` | Framework runs one exclusive `task-submit`. Network1 stages, runs and tears down across two machines. |
 | `_st-model-a2a3.yml` | Takes no `manual_mode` input (its run is `--manual only` by construction), so it has no `Validate manual mode` step; and its suite consists of standalone model tests, which the feature-coverage policy does not cover, so it has neither `--environment-receipts` nor a `Verify ... environment coverage` step. Qwen computes its torch golden and compares `out`, `k_cache`, and `v_cache`; only the DeepSeek wrappers pass `skip_golden=True`. The task explicitly receives `OMP_NUM_THREADS=16` and `MKL_NUM_THREADS=16` for torch input generation, golden computation and comparison. Kernel compilation stays outside the task with 32 workers for Qwen and 64 for DeepSeek. No post-run phase: it retains no artifact. |
 | `_st-model-a5.yml` | The job builds the checked-in EP2 K5 HBG sources and verifies native reuse before allocating devices. It retains functional test receipts and logs for seven days. |
 | `_ut-npu-a2a3.yml`, `_ut-npu-a5.yml` | No post-run phase: they emit no retained artifacts. |
@@ -336,7 +345,17 @@ Its body splits by what is per-run and what is per-pytest session:
 | ------ | ------ | ------------ |
 | `network1-stage` | once | rsync this run's tree onto the peer and build it there |
 | `network1-run-pytest` | once | reserve both device pools through `task-submit`, launch pytest on the controller and collect logs |
-| `network1-teardown` | once, `if: always()` | remove the peer tree after both tasks end and logs are copied |
+| `network1-teardown` | once after a successful target checkout if staging was not skipped | remove the peer tree only when `cleanup.json` records `complete: true` |
+
+If staging fails before it provides the remote path and SSH helper, teardown
+exits without deleting anything. Once both are available, a missing or
+incomplete `cleanup.json` makes teardown fail and retain the peer tree for
+diagnosis. A failed test can still leave a complete cleanup record if both
+tasks have stopped and log collection succeeded.
+
+If preflight or target checkout fails, Network1 skips staging, teardown,
+diagnostic setup and log upload. After checkout, a failed or cancelled
+job uploads logs only if diagnostic setup succeeded.
 
 Staging and the peer-side build are the job's whole cost, and every network1 test
 runs against that same tree and venv, so they happen once. The pytest command
@@ -370,12 +389,12 @@ the runner confirms the ID, it submits local pytest. The peer holds its
 allocation until pytest finishes and its MPI ranks shut down.
 The job requires the marked Direct MPI cases to run.
 
-The first workflow step records this job's start. Queue waiting can use the
-remaining 60-minute job, except for 90 seconds reserved for task cleanup and
-log collection. Pytest calculates its timeout when its task actually starts,
-so waiting in the queue leaves it whatever time remains. Both task bodies
-refuse to run if they start after that deadline. The runner records task IDs;
-cleanup cancels pending tasks or kills running ones and waits for terminal status.
+The first step starts the 60-minute budget. Checkouts, PR preflight, builds
+and queue waits all count against it. The task deadline reserves the last
+90 seconds for cleanup and log collection. Pytest uses the time remaining
+when its task starts. Both task bodies refuse to run at or after the deadline.
+The runner records task IDs. Cleanup cancels pending tasks or kills running
+ones and waits for terminal status.
 If terminal status cannot be confirmed, it retains the peer tree for diagnosis.
 
 MPI ranks started over SSH source a run-specific file with their host task's
@@ -682,16 +701,20 @@ dispatcher, xdist workers and JUnit verifier.
 Workflow triggers, environment setup, device leases and SDMA isolation use the
 same contracts across the environment suites. Default A2/A3 writes independent `main`, `sdma`
 and `sdma_fault` plans and receipts under `outputs/default-ci`; A5 writes `main`.
-Framework results remain under `outputs/framework-ci`. Each job's final
-verification step runs with `always()`, rechecks the original JUnit files against
-the plan, and writes `coverage-summary.md`, `coverage-summary.json` and the GitHub step summary. It fails
+Framework results remain under `outputs/framework-ci`. Final verification
+uses `always()` to recheck the original JUnit files against the plan even after
+a test failure. The default onboard jobs skip this step for capture-only runs.
+The A5 default job also requires a successful target checkout. Verification
+writes `coverage-summary.md`, `coverage-summary.json` and the GitHub step summary. It fails
 if any expected partition is missing or its scope differs from the invocation.
 For A2/A3 manual-only runs, the two SDMA steps are outside scope; Daily retains
 their existing default manual exclusion. An empty framework manual-only run is
 not successful qualification.
 
-A failed or cancelled run uploads its plans, parent/child receipts, retry
-manifests and summaries as partial evidence; a passing run uploads nothing.
+A failed or cancelled run can upload its plans, parent/child receipts, retry
+manifests and summaries as partial evidence. A passing run uploads nothing.
+In the A5 default job, preflight or target checkout failure skips verification,
+diagnostic setup and log upload. Upload also requires successful diagnostic setup.
 Default artifact names include platform,
 host architecture, run ID and attempt. Artifact upload failure does not override
 the test verdict. Sim, Network1, standalone model tests and DFX smokes keep their
@@ -948,8 +971,10 @@ Qualification is limited to the actual platform and environment in each receipt.
 ### PR hardware test commands
 
 Maintainers and admins can request the A3 two-machine Network1 suite with
-`/run a3-network1` or `/run-a3-network1`. The controller pins the PR test merge
-and reports the result and job-log link under `ci/run/a3-network1` in PR Checks.
+`/run a3-network1` or `/run-a3-network1`. Network1 tests the merge recorded by
+automatic CI for this PR head. A clean advance of `main` keeps that snapshot
+valid. A merge conflict with current `main` blocks a new request.
+PR Checks shows the result and job-log link under `ci/run/a3-network1`.
 A5 UT and onboard scene tests run through automatic PR CI on affected changes.
 The A5 comment command is disabled.
 

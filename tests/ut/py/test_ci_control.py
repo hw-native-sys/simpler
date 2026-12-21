@@ -10,8 +10,11 @@
 
 import copy
 import importlib.util
+import io
 import json
 import subprocess
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,7 +43,30 @@ def test_a5_command_requires_maintain_or_admin(controller, monkeypatch, event, p
 
 
 @pytest.fixture
-def a5_api(controller, monkeypatch, pr, tmp_path):
+def ci_run():
+    return {
+        "id": 42,
+        "run_attempt": 1,
+        "run_number": 5,
+        "workflow_id": 18,
+        "path": ".github/workflows/ci.yml",
+        "event": "pull_request",
+        "repository": {"id": 1},
+        "head_repository": {"id": 2},
+        "pull_requests": [],
+        "head_sha": HEAD,
+        "referenced_workflows": [
+            {
+                "ref": "refs/pull/123/merge",
+                "path": f"{REPO}/.github/workflows/_detect-changes.yml@{MERGE}",
+                "sha": MERGE,
+            }
+        ],
+    }
+
+
+@pytest.fixture
+def a5_api(controller, monkeypatch, pr, tmp_path, ci_run):
     access = {"permission": "admin", "role_name": "admin"}
     parent = {
         "id": 900,
@@ -55,7 +81,7 @@ def a5_api(controller, monkeypatch, pr, tmp_path):
     }
     jobs = [
         {"name": "route", "conclusion": "success"},
-        {"name": f"Dispatch a5 PR #123 @{HEAD}", "conclusion": None},
+        {"name": f"Dispatch a5 PR #123 @{HEAD} ci:42", "conclusion": None},
     ]
     calls, comments = [], []
 
@@ -65,10 +91,14 @@ def a5_api(controller, monkeypatch, pr, tmp_path):
             return access
         if path.endswith("/pulls/123"):
             return pr
+        if "/actions/workflows/ci.yml" in path:
+            return {"workflow_runs": [ci_run]} if "/runs?" in path else {"id": 18}
+        if path.endswith("/runs/42/attempts/1"):
+            return ci_run
         if path.endswith("/git/ref/heads/main"):
             return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": BASE}}
         if path.endswith(f"/git/commits/{MERGE}"):
-            return {"parents": [{"sha": BASE}, {"sha": HEAD}]}
+            return {"sha": MERGE, "parents": [{"sha": BASE}, {"sha": HEAD}]}
         if path.endswith("/runs/900/attempts/1"):
             return parent
         if path.endswith("/workflows/ci-command.yml"):
@@ -113,7 +143,14 @@ def test_a5_dispatch_binds_pending_before_tests_and_progress(controller, event, 
     assert writes[1][1] == {
         "ref": "main",
         "return_run_details": True,
-        "inputs": {"pr_number": "123", "head_sha": HEAD, "base_sha": BASE, "merge_sha": MERGE, "request_id": "900-1"},
+        "inputs": {
+            "pr_number": "123",
+            "head_sha": HEAD,
+            "base_sha": BASE,
+            "merge_sha": MERGE,
+            "ci_run_id": "42",
+            "request_id": "900-1",
+        },
     }
     assert writes[2][1]["state"] == "pending"
     assert writes[2][1]["target_url"].endswith("/runs/50/attempts/1")
@@ -151,11 +188,13 @@ def test_dispatch_keeps_the_snapshot_admitted_before_queueing(controller, monkey
     original = controller.api
     controller.command_route(REPO, event)
     routed = dict(line.split("=", 1) for line in a5_api[-1].read_text().splitlines())
-    for key, expected in {"head": HEAD, "base": BASE, "merge": MERGE}.items():
+    for key, expected in {"head": HEAD, "base": BASE, "merge": MERGE, "ci_run_id": "42", "checked_main": BASE}.items():
         assert routed[key] == expected
         monkeypatch.setenv(f"CI_ROUTED_{key.upper()}", routed[key])
 
     new_base = "d" * 40 if changed == "base" else BASE
+    checked = []
+    monkeypatch.setattr(controller, "check_live_merge", lambda repo, head, base, live: checked.append((base, live)))
     new_head = "e" * 40 if changed == "head" else HEAD
     pr["head"]["sha"] = new_head
     pr["merge_commit_sha"] = "f" * 40
@@ -168,9 +207,16 @@ def test_dispatch_keeps_the_snapshot_admitted_before_queueing(controller, monkey
         return original(path, payload)
 
     monkeypatch.setattr(controller, "api", api)
-    with pytest.raises(ValueError, match="snapshot changed"):
+    if changed == "head":
+        with pytest.raises(ValueError, match="snapshot changed"):
+            controller.dispatch(REPO, event)
+        assert not any(payload for _, payload in a5_api[3])
+    else:
         controller.dispatch(REPO, event)
-    assert not any(payload for _, payload in a5_api[3])
+        hardware = next(data for path, data in a5_api[3] if path.endswith("/ci-a5-comment.yml/dispatches"))
+        assert hardware["inputs"]["merge_sha"] == MERGE
+        assert hardware["inputs"]["base_sha"] == BASE
+        assert checked == ([(BASE, new_base)] if changed == "base" else [])
 
 
 @pytest.mark.parametrize("still_owned", [True, False])
@@ -198,13 +244,14 @@ def test_dispatch_rejection_closes_only_its_own_marker(controller, monkeypatch, 
         assert "900-1" in statuses[-1]["description"]
 
 
+@pytest.mark.parametrize("reason", ["rejected", "abandoned"])
 @pytest.mark.parametrize("created,protected", [("01", True), ("03", False)])
-def test_rejected_request_protects_status_from_late_completions(controller, monkeypatch, created, protected):
+def test_closed_request_protects_status_from_late_completions(controller, monkeypatch, created, protected, reason):
     marker = {
         "context": controller.STATUS_CONTEXT,
         "state": "failure",
         "created_at": "02",
-        "description": "A5 CI dispatch rejected (request 900-1)",
+        "description": f"A5 CI dispatch {reason} (request 900-1)",
         "target_url": f"https://github.com/{REPO}/actions/runs/900/attempts/1",
     }
     monkeypatch.setattr(controller, "pages", lambda *args: [marker])
@@ -238,7 +285,7 @@ def test_lost_dispatch_response_recovers_indexed_admitted_run(controller, monkey
                         "workflow_id": 33,
                         "run_attempt": 1,
                         "path": controller.WORKFLOW,
-                        "display_title": f"CI a5 PR #123 @{HEAD} base:{BASE} request:900-1",
+                        "display_title": f"CI a5 PR #123 @{HEAD} base:{BASE} ci:42 request:900-1",
                         "actor": {"login": "github-actions[bot]"},
                     }
                 ]
@@ -318,12 +365,13 @@ def test_a5_prepare_accepts_only_the_admitted_pr_head(controller, monkeypatch, a
             "head_sha": HEAD,
             "base_sha": BASE,
             "merge_sha": MERGE,
+            "ci_run_id": "42",
             "request_id": "900-1",
         },
     }
     controller.authorize_dispatch(REPO, event)
     controller.prepare(REPO, event)
-    assert a5_api[-1].read_text() == f"checkout_sha={MERGE}\n"
+    assert a5_api[-1].read_text() == f"checkout_sha={MERGE}\nchecked_main={BASE}\n"
 
 
 def test_bot_dispatch_without_a_command_request_cannot_run_a5(controller, a5_api):
@@ -342,7 +390,7 @@ def test_a5_prepare_rejects_a_merge_with_different_parents(controller, monkeypat
 
     def api(path, payload=None):
         if path.endswith(f"/git/commits/{MERGE}"):
-            return {"parents": [{"sha": value} for value in parents]}
+            return {"sha": MERGE, "parents": [{"sha": value} for value in parents]}
         return original_api(path, payload)
 
     monkeypatch.setattr(controller, "api", api)
@@ -353,6 +401,7 @@ def test_a5_prepare_rejects_a_merge_with_different_parents(controller, monkeypat
             "head_sha": HEAD,
             "base_sha": BASE,
             "merge_sha": MERGE,
+            "ci_run_id": "42",
             "request_id": "900-1",
         },
     }
@@ -362,27 +411,28 @@ def test_a5_prepare_rejects_a_merge_with_different_parents(controller, monkeypat
 
 
 @pytest.mark.parametrize("transition", ["refresh", "changed-head", "timeout"])
-def test_a5_admission_wait_keeps_the_original_revision(controller, monkeypatch, event, pr, a5_api, transition):
-    pr["mergeable"] = None
-    clock = [0]
+def test_wait_for_pr_ci_keeps_the_original_revision(
+    controller, monkeypatch, event, pr, a5_api, transition, merge_clock
+):
+    original_api = controller.api
 
-    def sleep(seconds):
-        clock[0] += seconds
-        if transition == "refresh":
-            pr["mergeable"] = True
-        elif transition == "changed-head":
-            pr["head"]["sha"] = "d" * 40
+    def api(path, payload=None, **kwargs):
+        if "/workflows/ci.yml/runs?" in path and (transition != "refresh" or not merge_clock):
+            if transition == "changed-head":
+                pr["head"]["sha"] = "d" * 40
+            return {"workflow_runs": []}
+        return original_api(path, payload)
 
-    monkeypatch.setattr(controller, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+    monkeypatch.setattr(controller, "api", api)
     if transition == "refresh":
-        controller.dispatch(REPO, event)
-        assert clock[0] == 5
-        assert any(path.endswith("/dispatches") for path, _ in a5_api[3])
+        controller.command_route(REPO, event)
+        assert merge_clock == [5]
+        assert "ci_run_id=42" in a5_api[-1].read_text()
     else:
-        with pytest.raises(ValueError, match="changed" if transition == "changed-head" else "60 seconds"):
-            controller.dispatch(REPO, event)
-        assert not any(payload is not None for _, payload in a5_api[3])
-        assert clock[0] <= 60
+        with pytest.raises(ValueError, match="changed" if transition == "changed-head" else "No matching PR CI"):
+            controller.command_route(REPO, event)
+        assert not a5_api[-1].exists()
+        assert sum(merge_clock) == (60 if transition == "timeout" else 5)
 
 
 @pytest.mark.parametrize("invalid", ["foreign-repo", "workflow", "branch", "event", "unadmitted", "head", "permission"])
@@ -395,6 +445,7 @@ def test_untrusted_dispatch_never_produces_a_test_checkout(controller, a5_api, i
             "head_sha": HEAD,
             "base_sha": BASE,
             "merge_sha": MERGE,
+            "ci_run_id": "42",
             "request_id": "900-1",
         },
     }
@@ -454,6 +505,7 @@ def controller(monkeypatch, request):
     monkeypatch.setenv("CI_ROUTED_HEAD", HEAD)
     monkeypatch.setenv("CI_ROUTED_BASE", BASE)
     monkeypatch.setenv("CI_ROUTED_MERGE", MERGE)
+    monkeypatch.setenv("CI_ROUTED_CI_RUN_ID", "42")
     monkeypatch.setenv("GITHUB_RUN_ID", "900")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
     monkeypatch.setattr(module.subprocess, "run", lambda *a, **k: pytest.fail("Unexpected subprocess"))
@@ -514,7 +566,7 @@ def publication(control, monkeypatch, pr):
         "id": 50,
         "run_attempt": 2,
         "run_number": 8,
-        "display_title": f"CI {control.COMMAND} PR #123 @{HEAD} base:{BASE}",
+        "display_title": f"CI {control.COMMAND} PR #123 @{HEAD} base:{BASE} ci:42",
         "created_at": "2026-11-05T01:00:00Z",
         "event": "workflow_dispatch",
         "path": control.WORKFLOW,
@@ -740,15 +792,17 @@ def test_pagination_reads_every_job(control, monkeypatch):
     assert len(calls) == 2
 
 
-def test_forged_merge_with_correct_parents_is_rejected(control, pr):
-    with pytest.raises(ValueError, match="current test merge"):
-        control.verify_merge(REPO, pr, HEAD, BASE, "d" * 40)
+def test_forged_merge_with_correct_parents_is_rejected(controller, a5_api):
+    inputs = {"pr_number": "123", "head_sha": HEAD, "base_sha": BASE, "merge_sha": "d" * 40, "ci_run_id": "42"}
+    with pytest.raises(ValueError, match="original PR CI merge"):
+        controller.prepare(REPO, {"inputs": inputs})
+    assert not a5_api[-1].exists()
 
 
 def test_new_request_on_another_base_supersedes_old_run(control, publication):
     run, _, candidates, writes = publication
     newer = copy.deepcopy(run)
-    newer.update(id=51, run_number=9, display_title=f"CI a5 PR #123 @{HEAD} base:{'d' * 40}")
+    newer.update(id=51, run_number=9, display_title=f"CI a5 PR #123 @{HEAD} base:{'d' * 40} ci:42")
     candidates.append(newer)
     control.publish(REPO, {"workflow_run": {"id": 50}})
     assert not writes
@@ -769,7 +823,7 @@ def test_publication_history_is_bounded_by_creation_time(control, monkeypatch):
         return {
             "workflow_runs": [
                 {
-                    "display_title": f"CI a5 PR #123 @{HEAD} base:{BASE}",
+                    "display_title": f"CI a5 PR #123 @{HEAD} base:{BASE} ci:42",
                     "run_number": 10,
                     "workflow_id": 99,
                     "path": control.WORKFLOW,
@@ -1050,7 +1104,7 @@ def test_unbound_request_marker_survives_old_publisher(
             {
                 "context": "ci/run/a5",
                 "state": "pending",
-                "description": f"A5 CI requested{marker} base:{BASE}",
+                "description": f"A5 CI requested{marker} base:{BASE} ci:42",
                 "target_url": f"https://github.com/{REPO}/pull/123",
             }
         ],
@@ -1067,10 +1121,10 @@ def test_accepted_full_recovers_unbound_request(control, monkeypatch, pr, event,
     run["conclusion"] = jobs[0]["conclusion"] = result
     gate = {}
     original_api, original_pages = control.api, control.pages
-    monkeypatch.setattr(control, "validated_request", lambda *args: (pr, BASE))
+    monkeypatch.setattr(control, "validated_request", lambda *args: pr)
     monkeypatch.setattr(control, "already_running_or_passed", lambda *args: False)
     monkeypatch.setattr(control, "unfinished_request_exists", lambda *args: False)
-    monkeypatch.setattr(control, "verify_merge", lambda *args: BASE)
+    monkeypatch.setattr(control, "verify_snapshot", lambda *args: None)
 
     def api(path, payload=None):
         if payload is not None and path.endswith(f"/statuses/{HEAD}"):
@@ -1097,7 +1151,7 @@ def test_accepted_full_recovers_unbound_request(control, monkeypatch, pr, event,
     # A new command attempt must still exclude this now-completed source run.
     gate.update(
         state="pending",
-        description=f"A5 CI requested (request 900-2) base:{BASE}",
+        description=f"A5 CI requested (request 900-2) base:{BASE} ci:42",
         target_url=f"https://github.com/{REPO}/pull/123",
     )
     before = len(writes)
@@ -1139,7 +1193,7 @@ def test_shared_head_preserves_newer_owner_from_another_pr(control, monkeypatch,
         "id": 51,
         "run_number": 9,
         "run_attempt": 1,
-        "display_title": f"CI a5 PR #124 @{HEAD} base:{BASE}",
+        "display_title": f"CI a5 PR #124 @{HEAD} base:{BASE} ci:42",
     }
     original_api = control.api
 
@@ -1168,7 +1222,7 @@ def test_shared_head_preserves_newer_owner_from_another_pr(control, monkeypatch,
             {
                 "context": "ci/run/a5",
                 "state": "pending",
-                "description": f"A5 CI requested (request 901-1) base:{BASE}",
+                "description": f"A5 CI requested (request 901-1) base:{BASE} ci:42",
                 "target_url": f"https://github.com/{REPO}/pull/124",
             }
         ],
@@ -1190,7 +1244,9 @@ def test_verified_event_routes_all_attempts_and_bases_to_same_head(
     monkeypatch.setattr(control, "api", lookup)
     publication_event["action"] = action
     control.route(REPO, publication_event)
-    publication_event["workflow_run"].update(run_attempt=2, display_title=f"CI a5 PR #123 @{HEAD} base:{'d' * 40}")
+    publication_event["workflow_run"].update(
+        run_attempt=2, display_title=f"CI a5 PR #123 @{HEAD} base:{'d' * 40} ci:42"
+    )
     control.route(REPO, publication_event)
     lines = output_file.read_text().splitlines()
     assert lines[::2] == [f"key=a5-{HEAD}"] * 2
@@ -1344,7 +1400,7 @@ def test_same_or_older_attempt_url_cannot_preserve_success(control, monkeypatch,
 def test_duplicate_scan_splits_large_history_without_losing_old_reruns(control, monkeypatch, unfinished):
     start = datetime(2026, 1, 1, tzinfo=timezone.utc)
     end = start + timedelta(seconds=1100)
-    title = f"CI a5 PR #123 @{HEAD} base:{BASE}"
+    title = f"CI a5 PR #123 @{HEAD} base:{BASE} ci:42"
     calls = []
     runs = [
         {
@@ -1423,7 +1479,7 @@ def test_effective_jobs_preserves_successful_dependencies(control, monkeypatch):
     assert {job["name"]: job["id"] for job in jobs} == {"pre-commit": 1, "clang-tidy": 3}
 
 
-@pytest.mark.parametrize("title", [None, "", "CI", f"CI a5 PR #456 @{'d' * 40} base:{BASE}"])
+@pytest.mark.parametrize("title", [None, "", "CI", f"CI a5 PR #456 @{'d' * 40} base:{BASE} ci:42"])
 def test_router_resolves_webhook_title_from_exact_api_attempt(
     control, monkeypatch, publication, publication_event, tmp_path, title
 ):
@@ -1576,7 +1632,7 @@ def test_failed_route_preserves_newer_status_owner(
     if newer == "unbound":
         status.update(
             state="pending",
-            description=f"A5 CI requested (request 900-2) base:{BASE}",
+            description=f"A5 CI requested (request 900-2) base:{BASE} ci:42",
             target_url=f"https://github.com/{REPO}/pull/123",
         )
 
@@ -1628,7 +1684,7 @@ def test_progress_resolution_keeps_api_failure_for_retry(control, monkeypatch, p
 def test_running_request_reused_only_for_admitted_base(control, pr, publication, same_base, phase):
     run = publication[0]
     run["status"] = phase
-    assert control.already_running_or_passed(REPO, pr, BASE if same_base else "d" * 40) is same_base
+    assert control.already_running_or_passed(REPO, pr, BASE if same_base else "d" * 40, "42") is same_base
 
 
 def test_denied_manual_dispatch_cannot_supersede_or_publish(control, monkeypatch, publication, admission_check):
@@ -1660,22 +1716,13 @@ def test_denied_manual_dispatch_cannot_supersede_or_publish(control, monkeypatch
     assert [payload["state"] for _, payload in writes] == ["success"]
 
 
-def test_stale_merge_timeout_identifies_actual_base_and_recovery(controller, monkeypatch, pr, event, a5_api):
-    stale = "f" * 40
-    original = controller.api
-
-    def api(path, payload=None):
-        if path.endswith(f"/git/commits/{MERGE}"):
-            return {"parents": [{"sha": stale}, {"sha": HEAD}]}
-        return original(path, payload)
-
-    monkeypatch.setattr(controller, "api", api)
-    clock = iter([0, 1, 61])
-    monkeypatch.setattr(controller, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
-    with pytest.raises(ValueError) as failed:
-        controller.dispatch(REPO, event)
-    for expected in (stale, BASE, HEAD, MERGE, "Update the PR branch", "/run a5"):
-        assert expected in str(failed.value)
+@pytest.mark.parametrize("controller", ["a3-network1"], indirect=True)
+def test_current_conflict_rejects_an_existing_ci_merge(controller, pr, event, a5_api):
+    event["comment"]["body"] = "/run a3-network1"
+    pr["mergeable"] = False
+    with pytest.raises(ValueError, match="GitHub reports merge conflicts.*retry"):
+        controller.command_route(REPO, event)
+    assert not a5_api[-1].exists()
     assert not any(payload for _, payload in a5_api[3])
 
 
@@ -1705,13 +1752,13 @@ def test_repeated_comment_dispatch_count(controller, monkeypatch, pr, event, a5_
         "head_branch": "main",
         "repository": pr["base"]["repo"],
         "head_repository": pr["base"]["repo"],
-        "display_title": f"CI a5 PR #123 @{HEAD} base:{BASE} request:800-1",
+        "display_title": f"CI a5 PR #123 @{HEAD} base:{BASE} ci:42 request:800-1",
     }
     marker = {
         "context": controller.STATUS_CONTEXT,
         "state": "pending",
         "created_at": "2026-11-01T00:00:00Z",
-        "description": f"A5 CI requested (request 800-1) base:{BASE}",
+        "description": f"A5 CI requested (request 800-1) base:{BASE} ci:42",
         "target_url": f"https://github.com/{REPO}/pull/123"
         if unbound
         else f"https://github.com/{REPO}/actions/runs/77/attempts/1",
@@ -1741,16 +1788,77 @@ def test_repeated_comment_dispatch_count(controller, monkeypatch, pr, event, a5_
 
 
 @pytest.mark.parametrize("controller", ["a5", "a3-network1"], indirect=True)
+@pytest.mark.parametrize("previous_base", [BASE, "d" * 40])
+@pytest.mark.parametrize("indexed", [False, True])
+def test_newer_ci_cannot_displace_an_unbound_request(
+    controller, monkeypatch, event, pr, a5_api, previous_base, indexed
+):
+    event["comment"]["body"] = f"/run {controller.COMMAND}"
+    pending = {
+        "context": controller.STATUS_CONTEXT,
+        "state": "pending",
+        "created_at": "2026-11-01T00:00:00Z",
+        "description": f"{controller.LABEL} CI requested (request 800-1) base:{previous_base} ci:41",
+        "target_url": f"https://github.com/{REPO}/pull/123",
+    }
+    original = controller.api
+
+    def api(path, payload=None):
+        if "/status?" in path:
+            return {"statuses": [pending]}
+        return original(path, payload)
+
+    def lookup(repo, title, since):
+        assert title == f"CI {controller.COMMAND} PR #123 @{HEAD} base:{previous_base} ci:41 request:800-1"
+        return {"id": 77, "status": "queued"} if indexed else None
+
+    monkeypatch.setattr(controller, "api", api)
+    monkeypatch.setattr(controller, "find_dispatched_run", lookup)
+    # The ordinary retry has been routed to CI 42. It must preserve CI 41's claim.
+    with pytest.raises(ValueError, match="800-1"):
+        controller.dispatch(REPO, event)
+    assert not any(payload for _, payload in a5_api[3])
+    with pytest.raises(ValueError, match="no longer the pending request"):
+        controller.already_running_or_passed(REPO, pr, BASE, "42", "800-1")
+    monkeypatch.setenv("GITHUB_RUN_ID", "77")
+    controller.claim_dispatch(
+        REPO,
+        {"pr_number": "123", "head_sha": HEAD, "base_sha": previous_base, "ci_run_id": "41", "request_id": "800-1"},
+    )
+    assert a5_api[3][-1][1]["target_url"].endswith("/runs/77/attempts/1")
+
+
+@pytest.mark.parametrize("number", [123, 124])
+def test_completed_or_foreign_request_does_not_block_a_new_snapshot(control, publication, monkeypatch, pr, number):
+    run = publication[0]
+    marker = {
+        "context": control.STATUS_CONTEXT,
+        "state": "pending",
+        "created_at": "2026-11-01T00:00:00Z",
+        "description": f"A5 CI requested (request 800-1) base:{BASE} ci:42",
+        "target_url": f"https://github.com/{REPO}/pull/{number}",
+    }
+    monkeypatch.setattr(control, "pages", lambda path, key: [marker])
+
+    def lookup(repo, title, since):
+        assert number == 123
+        return {**run, "display_title": title}
+
+    monkeypatch.setattr(control, "find_dispatched_run", lookup)
+    assert not control.already_running_or_passed(REPO, pr, BASE, "43")
+
+
+@pytest.mark.parametrize("controller", ["a5", "a3-network1"], indirect=True)
 @pytest.mark.parametrize("child_first", [False, True])
 def test_recover_terminated_command_admits_only_one_hardware_run(controller, monkeypatch, event, a5_api, child_first):
     _, parent, jobs, calls, _, _ = a5_api
-    jobs[1]["name"] = f"Dispatch {controller.COMMAND} PR #123 @{HEAD}"
+    jobs[1]["name"] = f"Dispatch {controller.COMMAND} PR #123 @{HEAD} ci:42"
     original = controller.api
     history = [
         {
             "context": controller.STATUS_CONTEXT,
             "state": "pending",
-            "description": f"{controller.LABEL} CI requested (request 900-1) base:{BASE}",
+            "description": f"{controller.LABEL} CI requested (request 900-1) base:{BASE} ci:42",
             "target_url": f"https://github.com/{REPO}/pull/123",
             "created_at": "2026-11-01T00:00:00Z",
         }
@@ -1772,7 +1880,14 @@ def test_recover_terminated_command_admits_only_one_hardware_run(controller, mon
         return original(path, payload)
 
     monkeypatch.setattr(controller, "api", api)
-    inputs = {"pr_number": "123", "head_sha": HEAD, "base_sha": BASE, "merge_sha": MERGE, "request_id": "900-1"}
+    inputs = {
+        "pr_number": "123",
+        "head_sha": HEAD,
+        "base_sha": BASE,
+        "merge_sha": MERGE,
+        "ci_run_id": "42",
+        "request_id": "900-1",
+    }
     child = {"inputs": inputs, "sender": {"login": "github-actions[bot]"}}
     event["comment"]["body"] = f"/run {controller.COMMAND}"
     monkeypatch.setenv("GITHUB_RUN_ID", "901")
@@ -1803,3 +1918,647 @@ def test_recover_terminated_command_admits_only_one_hardware_run(controller, mon
         # An already bound child retains admission after another request owns the visible status.
         history.insert(0, current)
         controller.authorize_dispatch(REPO, child)
+
+
+@pytest.fixture
+def pending_command(controller, monkeypatch, event, a5_api):
+    _, parent, jobs, _, _, _ = a5_api
+    parent["status"] = "completed"
+    jobs[1]["name"] = f"Dispatch {controller.COMMAND} PR #123 @{HEAD} ci:41"
+    marker = {
+        "context": controller.STATUS_CONTEXT,
+        "state": "pending",
+        "description": f"{controller.LABEL} CI requested (request 900-1) base:{'d' * 40} ci:41",
+        "target_url": f"https://github.com/{REPO}/pull/123",
+        "created_at": "2026-11-01T00:00:00Z",
+    }
+    history = [marker]
+    original = controller.api
+
+    def api(path, payload=None, **kwargs):
+        if "/status?" in path:
+            return {"statuses": [history[0]]}
+        if "/statuses?" in path:
+            return history
+        if path.endswith(f"/statuses/{HEAD}") and payload:
+            history.insert(0, {**payload, "creator": {"login": "github-actions[bot]"}})
+        if path.endswith("/runs/41/attempts/1"):
+            raise subprocess.CalledProcessError(1, ["gh", "api"], stderr="HTTP 404")
+        return original(path, payload, **kwargs)
+
+    monkeypatch.setattr(controller, "api", api)
+    monkeypatch.setenv("GITHUB_RUN_ID", "901")
+    event["comment"]["body"] = f"/run {controller.COMMAND} abandon 900-1"
+    return history
+
+
+@pytest.mark.parametrize("controller", ["a5", "a3-network1"], indirect=True)
+def test_abandon_deleted_ci_unblocks_new_snapshot_and_excludes_late_child(
+    controller, monkeypatch, event, a5_api, pending_command
+):
+    _, _, _, calls, _, output = a5_api
+    command = f"/run {controller.COMMAND}"
+    event["comment"]["body"] = f"{command} recover 900-1"
+    with pytest.raises(ValueError, match="Cannot read the original PR CI run 41"):
+        controller.command_route(REPO, event)
+    event["comment"]["body"] = command
+    with pytest.raises(ValueError, match="awaiting confirmation"):
+        controller.dispatch(REPO, event)
+    assert not any(payload for _, payload in calls)
+
+    event["comment"]["body"] = f"{command} abandon 900-1"
+    controller.command_route(REPO, event)
+    assert output.exists() and f"key={controller.COMMAND}-{HEAD}" in output.read_text()
+    controller.dispatch(REPO, event)
+    terminal = pending_command[0]
+    assert terminal["state"] == "failure" and "abandoned (request 900-1)" in terminal["description"]
+    assert terminal["target_url"].endswith("/runs/900/attempts/1")
+    assert not any(path.endswith("/dispatches") for path, _ in calls)
+    late_child = {
+        "sender": {"login": "github-actions[bot]"},
+        "inputs": {
+            "pr_number": "123",
+            "head_sha": HEAD,
+            "base_sha": "d" * 40,
+            "ci_run_id": "41",
+            "request_id": "900-1",
+        },
+    }
+    monkeypatch.setenv("GITHUB_RUN_ID", "49")
+    with pytest.raises(controller.UntrustedRunError, match="superseded"):
+        controller.authorize_dispatch(REPO, late_child)
+
+    monkeypatch.setenv("GITHUB_RUN_ID", "902")
+    event["comment"]["body"] = command
+    controller.command_route(REPO, event)
+    controller.dispatch(REPO, event)
+    requests = [data["inputs"] for path, data in calls if path.endswith(f"/{controller.CONFIG['workflow']}/dispatches")]
+    assert [(item["ci_run_id"], item["request_id"]) for item in requests] == [("42", "902-1")]
+    assert pending_command[0]["target_url"].endswith("/runs/50/attempts/1")
+
+
+@pytest.mark.parametrize(
+    "case,reason",
+    [
+        ("permission", "maintain or admin"),
+        ("changed-head", "head changed"),
+        ("wrong-request", "no longer the pending request"),
+        ("other-pr", "no longer the pending request"),
+        ("active", "to finish"),
+        ("indexed", "hardware run 77"),
+        ("bound", "changed while checking"),
+        ("unavailable", "HTTP 502"),
+    ],
+)
+def test_abandon_requires_confirmed_unbound_owner(
+    controller, monkeypatch, event, pr, a5_api, pending_command, case, reason
+):
+    access, parent, _, calls, _, _ = a5_api
+    if case == "permission":
+        access.update(permission="write", role_name="write")
+    elif case == "changed-head":
+        pr["head"]["sha"] = "e" * 40
+    elif case == "wrong-request":
+        event["comment"]["body"] = "/run a5 abandon 900-2"
+    elif case == "other-pr":
+        pending_command[0]["target_url"] = f"https://github.com/{REPO}/pull/124"
+    elif case == "active":
+        parent["status"] = "in_progress"
+    original = controller.api
+
+    def api(path, payload=None):
+        if "/ci-a5-comment.yml/runs?" in path:
+            if case == "unavailable":
+                raise subprocess.CalledProcessError(1, ["gh", "api", "HTTP 502"])
+            if case == "bound":
+                pending_command.insert(
+                    0, {**pending_command[0], "target_url": f"https://github.com/{REPO}/actions/runs/77/attempts/1"}
+                )
+            if case == "indexed":
+                run = {
+                    "id": 77,
+                    "actor": {"login": "github-actions[bot]"},
+                    "display_title": f"CI a5 PR #123 @{HEAD} base:{'d' * 40} ci:41 request:900-1",
+                    "path": controller.WORKFLOW,
+                    "workflow_id": 33,
+                }
+                return {"workflow_runs": [run]}
+        if path.endswith("/workflows/ci-a5-comment.yml"):
+            return {"id": 33}
+        return original(path, payload)
+
+    monkeypatch.setattr(controller, "api", api)
+    with pytest.raises(subprocess.CalledProcessError if case == "unavailable" else ValueError, match=reason):
+        controller.dispatch(REPO, event)
+    assert not any(payload for _, payload in calls)
+
+
+@pytest.mark.parametrize("controller", ["a3-network1"], indirect=True)
+def test_network1_uses_original_ci_merge_after_github_refresh(controller, monkeypatch, event, pr, a5_api):
+    """The live merge can change after ordinary CI even with the same PR head."""
+    event["comment"]["body"] = "/run a3-network1"
+    pr["merge_commit_sha"] = "d" * 40
+    pr["mergeable"] = None
+    original = controller.api
+
+    def api(path, payload=None, **kwargs):
+        if path.endswith("/git/commits/" + pr["merge_commit_sha"]):
+            return {"sha": MERGE, "parents": [{"sha": BASE}, {"sha": HEAD}]}
+        return original(path, payload)
+
+    monkeypatch.setattr(controller, "api", api)
+    controller.command_route(REPO, event)
+    routed = dict(line.split("=", 1) for line in a5_api[-1].read_text().splitlines())
+    assert routed["merge"] == MERGE
+    assert routed["ci_run_id"] == "42"
+
+
+@pytest.mark.parametrize("merge_tree", [True, False])
+def test_live_merge_checks_history_and_real_conflicts(tmp_path, monkeypatch, merge_tree):
+    """A previously clean PR can conflict with newer main even if GitHub's merge is stale."""
+    spec = importlib.util.spec_from_file_location("ci_control", ROOT / ".github/scripts/ci_control.py")
+    assert spec and spec.loader
+    control = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(control)
+    remote = tmp_path / "remote"
+    remote.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", remote, *args], text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "ci@example.org")
+    git("config", "user.name", "Test")
+    git("config", "uploadpack.allowFilter", "true")
+    git("config", "uploadpack.allowAnySHA1InWant", "true")
+
+    def commit(name, text):
+        (remote / name).write_text(text)
+        git("add", name)
+        git("commit", "-qm", text)
+        return git("rev-parse", "HEAD")
+
+    base = commit("value", "original")
+    git("checkout", "-qb", "pr")
+    head = commit("value", "PR edit")
+    git("checkout", "-q", "main")
+    clean = commit("other", "independent")
+    conflict = commit("value", "main edit")
+    monkeypatch.setenv("GH_TOKEN", "test")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{remote.as_uri()}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", f"https://github.com/{REPO}.git")
+
+    if not merge_tree:
+        original = subprocess.run
+
+        def old_git(cmd, **kwargs):
+            if "merge-tree" in cmd:
+                return subprocess.CompletedProcess(cmd, 129, b"", b"usage: git merge-tree <base> <a> <b>")
+            return original(cmd, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", old_git)
+    control.check_live_merge(REPO, head, base, clean)
+    monkeypatch.setattr(control, "MERGE_CHECK_DEPTH", 1)
+    control.check_live_merge(REPO, head, base, clean)
+    with pytest.raises(ValueError, match="conflicts"):
+        control.check_live_merge(REPO, head, base, conflict)
+    for _ in range(11):
+        git("commit", "--allow-empty", "-qm", "advance main past both shallow boundaries")
+    with pytest.raises(ValueError, match="conflicts"):
+        control.check_live_merge(REPO, head, base, git("rev-parse", "main"))
+    with pytest.raises(ValueError, match="ancestor"):
+        control.check_live_merge(REPO, head, head, clean)
+    with pytest.raises(ValueError, match="verify"):
+        control.check_live_merge(REPO, head, base, "f" * 40)
+
+
+@pytest.mark.parametrize("change", ["closed", "retargeted", "deleted", "new-head", "conflict"])
+def test_queued_revision_is_revalidated_before_hardware(controller, pr, a5_api, change):
+    if change == "closed":
+        pr["state"] = "closed"
+    elif change == "retargeted":
+        pr["base"]["ref"] = "release"
+    elif change == "deleted":
+        pr["head"]["repo"] = None
+    elif change == "new-head":
+        pr["head"]["sha"] = "f" * 40
+    else:
+        pr["mergeable"] = False
+    inputs = {"pr_number": "123", "head_sha": HEAD, "base_sha": BASE, "merge_sha": MERGE, "ci_run_id": "42"}
+    with pytest.raises(ValueError, match="open PR|changed|conflicts"):
+        controller.prepare(REPO, {"inputs": inputs})
+    assert not a5_api[-1].exists()
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"event": "push"},
+        {"path": ".github/workflows/unrelated.yml"},
+        {"workflow_id": 19},
+        {"id": 43},
+        {"repository": {"id": 5}},
+        {"head_repository": {"id": 5}},
+        {"head_sha": "d" * 40},
+        {"run_attempt": 2},
+        {"referenced_workflows": []},
+    ],
+)
+def test_pinned_pr_ci_must_match_the_original_run(controller, ci_run, pr, a5_api, invalid):
+    ci_run.update(invalid)
+    with pytest.raises(ValueError, match="does not match|missing the change detector"):
+        controller.ci_snapshot(REPO, pr, "42")
+
+
+def test_ci_lookup_separates_prs_with_the_same_head_and_keeps_attempt_one(controller, monkeypatch, pr, a5_api, ci_run):
+    foreign = copy.deepcopy(ci_run)
+    foreign.update(id=50, run_number=10)
+    foreign["referenced_workflows"][0]["ref"] = "refs/pull/456/merge"
+    earlier = {**ci_run, "id": 36, "run_number": 4}
+    rerun = {**ci_run, "run_attempt": 3}
+    monkeypatch.setattr(controller, "pages", lambda path, key, **kwargs: [earlier, foreign, rerun])
+    assert controller.select_snapshot(REPO, pr, None) == controller.Snapshot(HEAD, BASE, MERGE, "42")
+    assert any(path.endswith("/runs/42/attempts/1") for path, _ in a5_api[3])
+
+
+def test_recover_reuses_the_pending_ci_run_even_after_newer_ci(controller, monkeypatch, pr, a5_api):
+    marker = {
+        "state": "pending",
+        "context": controller.STATUS_CONTEXT,
+        "description": f"A5 CI requested (request 900-1) base:{BASE} ci:42",
+        "target_url": f"https://github.com/{REPO}/pull/123",
+    }
+
+    def pages(path, key):
+        assert key == "statuses"  # Do not resolve the latest PR CI run again.
+        return [marker]
+
+    monkeypatch.setattr(controller, "pages", pages)
+    assert controller.select_snapshot(REPO, pr, "900-1").ci_run_id == "42"
+    marker["target_url"] = f"https://github.com/{REPO}/pull/456"
+    with pytest.raises(ValueError, match="no longer the pending request"):
+        controller.select_snapshot(REPO, pr, "900-1")
+
+
+def test_success_for_a_different_ci_run_cannot_satisfy_the_request(control, publication, pr):
+    assert control.already_running_or_passed(REPO, pr, BASE, "42")
+    assert not control.already_running_or_passed(REPO, pr, BASE, "43")
+
+
+@pytest.mark.parametrize("failure", ["timeout", "server", "denied", "dispatch", "progress"])
+def test_only_transient_reads_are_retried(controller, monkeypatch, merge_clock, failure):
+    calls = []
+
+    def gh(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(command, 20)
+            code = 403 if failure == "denied" else 502
+            raise subprocess.CalledProcessError(1, command, stderr=f"gh: error (HTTP {code})")
+        return SimpleNamespace(stdout='{"id": 42}')
+
+    monkeypatch.setattr(controller.subprocess, "run", gh)
+    if failure in {"dispatch", "denied", "progress"}:
+        with pytest.raises(subprocess.CalledProcessError):
+            if failure == "dispatch":
+                controller.api("repos/owner/repo/dispatches", {})
+            elif failure == "progress":
+                controller.api("rate_limit")
+            else:
+                controller.snapshot_read("repos/owner/repo/actions/runs/42", deadline=60)
+        assert len(calls) == 1
+    else:
+        assert controller.snapshot_read("repos/owner/repo/actions/runs/42", deadline=60) == {"id": 42}
+        assert len(calls) == 2
+
+
+@pytest.mark.parametrize("delay", [0, 2, 7])
+def test_snapshot_deadline_includes_queries_pagination_and_retries(controller, pr, monkeypatch, merge_clock, delay):
+    calls = []
+
+    def gh(command, *, timeout, **kwargs):
+        now = controller.time.monotonic()
+        assert now < 60
+        assert 0 < timeout <= min(20, 60 - now)
+        calls.append(command[-1])
+        controller.time.sleep(min(timeout, delay))
+        if len(calls) == 1:
+            raise subprocess.CalledProcessError(1, command, stderr="HTTP 502")
+        if "/runs?" in command[-1]:
+            runs = [{"run_number": 10, "event": "push"}] * 100 if command[-1].endswith("&page=1") else []
+            return SimpleNamespace(stdout=json.dumps({"workflow_runs": runs}))
+        if command[-1].endswith("/pulls/123"):
+            return SimpleNamespace(stdout=json.dumps(pr))
+        return SimpleNamespace(stdout='{"id": 18}')
+
+    monkeypatch.setattr(controller.subprocess, "run", gh)
+    with pytest.raises(ValueError, match="No matching PR CI"):
+        controller.select_snapshot(REPO, pr, None)
+    assert sum(merge_clock) == 60
+    assert any(path.endswith("&page=2") for path in calls)
+
+
+@pytest.mark.parametrize("suffix", ["", " request:900-1"])
+def test_missing_ci_run_id_cannot_publish_or_be_reused(control, publication, pr, suffix):
+    run, _, _, writes = publication
+    run["display_title"] = f"CI a5 PR #123 @{HEAD} base:{BASE}{suffix}"
+    control.publish(REPO, {"workflow_run": {"id": 50}})
+    assert not writes
+    assert not control.already_running_or_passed(REPO, pr, BASE, "42")
+
+
+def test_missing_ci_run_id_cannot_establish_pending_ownership(control, monkeypatch, publication, pr):
+    marker = {
+        "context": control.STATUS_CONTEXT,
+        "state": "pending",
+        "description": f"A5 CI requested (request 900-1) base:{BASE}",
+        "target_url": f"https://github.com/{REPO}/pull/123",
+    }
+    monkeypatch.setattr(control, "pages", lambda *args: [marker])
+    assert not control.newer_status_exists(REPO, 123, HEAD, publication[0])
+    with pytest.raises(ValueError, match="no longer the pending request"):
+        control.select_snapshot(REPO, pr, "900-1")
+
+
+def test_dispatch_blocks_a_conflict_when_main_advances_during_queueing(controller, monkeypatch, event, a5_api):
+    monkeypatch.setenv("CI_ROUTED_CHECKED_MAIN", BASE)
+    monkeypatch.setattr(controller, "current_base", lambda repo: "e" * 40)
+
+    def conflict(repo, head, base, live):
+        assert head == HEAD and base == BASE and live == "e" * 40
+        raise ValueError("PR has merge conflicts")
+
+    monkeypatch.setattr(controller, "check_live_merge", conflict)
+    with pytest.raises(ValueError, match="conflicts"):
+        controller.dispatch(REPO, event)
+    assert not any(payload for _, payload in a5_api[3])
+
+
+@pytest.mark.parametrize("state", ["clean", "closed", "conflict", "push", "retarget", "deleted", "advanced", "stale"])
+@pytest.mark.parametrize("controller", ["a3-network1", "a5"], indirect=True)
+def test_command_rechecks_queued_pr_on_the_runner(controller, monkeypatch, pr, state):
+    monkeypatch.setenv("CI_PR_NUMBER", "123")
+    monkeypatch.setenv("CI_HEAD_SHA", HEAD)
+    monkeypatch.setenv("CI_CHECKOUT_SHA", MERGE)
+    monkeypatch.setenv("CI_CHECKED_MAIN", BASE)
+    monkeypatch.setenv("GITHUB_API_URL", "https://api.github.com")
+    monkeypatch.setenv("GH_TOKEN", "test")
+    live = "d" * 40 if state in {"advanced", "stale"} else BASE
+    pr["state"] = "closed" if state == "closed" else "open"
+    pr["mergeable"] = state != "conflict"
+    if state == "deleted":
+        pr["head"]["repo"] = None
+    if state == "push":
+        pr["head"]["sha"] = "e" * 40
+    if state == "retarget":
+        pr["base"]["ref"] = "release"
+
+    def get(request, timeout):
+        assert request.get_header("Authorization") == "Bearer test"
+        data = {
+            f"https://api.github.com/repos/{REPO}/pulls/123": pr,
+            f"https://api.github.com/repos/{REPO}/git/ref/heads/main": {
+                "ref": "refs/heads/main",
+                "object": {"type": "commit", "sha": live},
+            },
+        }
+        return io.BytesIO(json.dumps(data[request.full_url]).encode())
+
+    checks = []
+
+    def check(repo, head, base, tip):
+        checks.append((head, base, tip))
+        if state == "stale":
+            raise ValueError("PR has merge conflicts")
+
+    monkeypatch.setattr(urllib.request, "urlopen", get)
+    monkeypatch.setattr(controller, "check_live_merge", check)
+    if state in {"clean", "advanced"}:
+        controller.preflight(REPO, {})
+    else:
+        with pytest.raises(ValueError, match="open PR|changed|conflicts"):
+            controller.preflight(REPO, {})
+    assert checks == ([(HEAD, BASE, live)] if live != BASE else [])
+
+
+def test_empty_checkout_cannot_fall_back_to_daily_main(controller, monkeypatch):
+    monkeypatch.setenv("CI_PR_NUMBER", "123")
+    monkeypatch.setenv("CI_CHECKOUT_SHA", "")
+    with pytest.raises(ValueError, match="SHA"):
+        controller.preflight(REPO, {})
+
+
+@pytest.mark.parametrize("missing", ["runs/42/attempts/1", f"git/commits/{MERGE}"])
+def test_missing_original_metadata_never_switches_to_another_checkout(controller, monkeypatch, a5_api, missing):
+    original = controller.api
+
+    def api(path):
+        if path.endswith(missing):
+            raise subprocess.CalledProcessError(1, ["gh", "api"], stderr="HTTP 404")
+        return original(path)
+
+    monkeypatch.setattr(controller, "api", api)
+    inputs = {"pr_number": "123", "head_sha": HEAD, "base_sha": BASE, "merge_sha": MERGE, "ci_run_id": "42"}
+    with pytest.raises(ValueError, match="Cannot read .*PR CI run 42"):
+        controller.prepare(REPO, {"inputs": inputs})
+    assert not a5_api[-1].exists()
+
+
+@pytest.mark.parametrize("status,conclusion", [("queued", None), ("completed", "cancelled"), ("completed", "failure")])
+@pytest.mark.parametrize("foreign", [False, True])
+def test_newer_ci_without_merge_metadata_does_not_silently_select_an_older_run(
+    controller, monkeypatch, pr, a5_api, ci_run, foreign, status, conclusion, merge_clock
+):
+    newer = {
+        **ci_run,
+        "id": 43,
+        "run_number": 6,
+        "referenced_workflows": [],
+        "status": status,
+        "conclusion": conclusion,
+    }
+    if foreign:
+        newer["pull_requests"] = [{"number": 124}]
+    monkeypatch.setattr(controller, "pages", lambda path, key, **kwargs: [ci_run, newer])
+    if foreign:
+        assert controller.select_snapshot(REPO, pr, None).ci_run_id == "42"
+    else:
+        with pytest.raises(ValueError, match="No matching PR CI"):
+            controller.select_snapshot(REPO, pr, None)
+        assert sum(merge_clock) == 60
+        # An explicitly pinned job or recovery must still verify run 42 directly.
+        assert controller.ci_snapshot(REPO, pr, "42").merge == MERGE
+
+
+@pytest.mark.parametrize(
+    "code,headers,reason",
+    [
+        (403, {}, "permission"),
+        (403, {"X-RateLimit-Remaining": "0"}, "rate limit"),
+        (404, {}, "not found"),
+        (502, {}, "HTTP 502"),
+        (None, {}, "proxy"),
+    ],
+)
+def test_runner_read_reports_public_causes_without_credentials(
+    controller, monkeypatch, merge_clock, code, headers, reason
+):
+    monkeypatch.setenv("GITHUB_API_URL", "https://api.github.com")
+    monkeypatch.setenv("GH_TOKEN", "test")
+
+    def unavailable(request, timeout):
+        if code:
+            raise urllib.error.HTTPError(request.full_url, code, "private-detail", headers, None)
+        raise urllib.error.URLError("private-detail")
+
+    monkeypatch.setattr(urllib.request, "urlopen", unavailable)
+    with pytest.raises(ValueError, match=reason) as failure:
+        controller.runner_read("repos/owner/repo/pulls/123")
+    assert "private-detail" not in str(failure.value)
+    assert merge_clock == ([1] if code in {None, 502} else [])
+
+
+@pytest.mark.parametrize("controller", ["a3-network1"], indirect=True)
+@pytest.mark.parametrize("custom", [False, True])
+def test_preflight_uses_only_local_proxy_defaults(controller, monkeypatch, tmp_path, custom):
+    config = tmp_path / ("runner.env" if custom else ".env")
+    config.write_text(
+        "POD_HTTP_PROXY=http://local\nNETWORK1_HTTPS_PROXY=https://local\n"
+        "POD_NO_PROXY=localhost\nNETWORK1_REMOTE_HTTPS_PROXY=https://peer\nPOD_DEVICE=skip\n"
+    )
+    monkeypatch.setenv("RUNNER_WORKSPACE", str(tmp_path / "_work" / "repo"))
+    monkeypatch.delenv("NETWORK1_ENV_FILE", raising=False)
+    monkeypatch.delenv("POD_ENV_FILE", raising=False)
+    if custom:
+        monkeypatch.setenv("NETWORK1_ENV_FILE", str(config))
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    monkeypatch.setenv("https_proxy", "https://original")
+    controller.runner_proxy_defaults()
+    assert controller.os.environ["HTTP_PROXY"] == "http://local"
+    assert controller.os.environ["NO_PROXY"] == "localhost"
+    assert controller.os.environ["https_proxy"] == "https://original"
+    assert "HTTPS_PROXY" not in controller.os.environ and "POD_DEVICE" not in controller.os.environ
+
+
+def test_git_commands_share_a_merge_check_deadline(controller, monkeypatch, merge_clock):
+    timeouts = []
+
+    def git(cmd, *, timeout, **kwargs):
+        timeouts.append(timeout)
+        if timeout < 80:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        controller.time.sleep(80)
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(controller.subprocess, "run", git)
+    with pytest.raises(ValueError, match="Git timed out"):
+        controller.check_live_merge(REPO, HEAD, BASE, "e" * 40)
+    assert timeouts == [90, 90, 20]
+
+
+@pytest.mark.parametrize("oid", [True, False])
+def test_merge_tree_uses_status_and_tree_instead_of_english_messages(controller, monkeypatch, oid):
+    def git(cmd, **kwargs):
+        if "merge-tree" in cmd and "-h" in cmd:
+            return subprocess.CompletedProcess(cmd, 129, b"--write-tree", b"")
+        if "merge-tree" in cmd:
+            data = (b"a" * 40 + b"\x00\x00arbitrary localized text") if oid else b""
+            return subprocess.CompletedProcess(cmd, 1, data, b"")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(controller.subprocess, "run", git)
+    with pytest.raises(ValueError, match="conflicts" if oid else "Could not verify"):
+        controller.check_live_merge(REPO, HEAD, BASE, "e" * 40)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_newest_ci_wins_when_its_metadata_arrives_after_reopen(
+    controller, monkeypatch, pr, a5_api, ci_run, merge_clock, partial
+):
+    newer = {**ci_run, "id": 43, "run_number": 6}
+    original = controller.api
+    refs = copy.deepcopy(ci_run["referenced_workflows"])
+    refs[0]["path"] = refs[0]["path"].replace("_detect-changes", "_ut-no-hardware")
+
+    def api(path, payload=None, **kwargs):
+        if "/workflows/ci.yml/runs?" in path:
+            candidate = newer if merge_clock else {**newer, "referenced_workflows": refs if partial else None}
+            return {"workflow_runs": [ci_run, candidate]}
+        if path.endswith("/runs/43/attempts/1"):
+            return newer
+        return original(path, payload)
+
+    monkeypatch.setattr(controller, "api", api)
+    assert controller.select_snapshot(REPO, pr, None).ci_run_id == "43"
+    assert merge_clock == [5]
+
+
+def test_disappearing_candidate_cannot_fall_back_to_older_ci(controller, monkeypatch, pr, a5_api, ci_run, merge_clock):
+    older = {**ci_run, "id": 41, "run_number": 4}
+    results = iter([[older, {**ci_run, "referenced_workflows": []}], [older], [older, ci_run]])
+    monkeypatch.setattr(controller, "pages", lambda *args, **kwargs: next(results))
+    assert controller.select_snapshot(REPO, pr, None).ci_run_id == "42"
+    assert merge_clock == [5, 5]
+
+
+@pytest.mark.parametrize(
+    "detail", ["empty", "partial", "wrong-pr", "different-merge", "conflicting-partial", "wrong-id"]
+)
+def test_first_attempt_must_agree_with_list_before_checkout(
+    controller, monkeypatch, pr, a5_api, ci_run, merge_clock, detail
+):
+    original = controller.api
+    first = copy.deepcopy(ci_run)
+    ref = first["referenced_workflows"][0]
+    if detail == "empty":
+        first["referenced_workflows"] = []
+    elif detail == "partial":
+        ref["path"] = ref["path"].replace("_detect-changes", "_ut-no-hardware")
+    elif detail == "wrong-pr":
+        ref["ref"] = "refs/pull/124/merge"
+    elif detail == "wrong-id":
+        first.update(id=43, referenced_workflows=[])
+    else:
+        ref.update(sha="e" * 40, path=ref["path"].replace(MERGE, "e" * 40))
+        if detail == "conflicting-partial":
+            ref["path"] = ref["path"].replace("_detect-changes", "_ut-no-hardware")
+
+    def api(path, payload=None, **kwargs):
+        if path.endswith("/runs/42/attempts/1") and not merge_clock:
+            return first
+        if "/workflows/ci.yml/runs?" in path and merge_clock:
+            return {"workflow_runs": [{**ci_run, "id": 41, "run_number": 4}]}
+        return original(path, payload, **kwargs)
+
+    monkeypatch.setattr(controller, "api", api)
+    if detail in {"empty", "partial"}:
+        with pytest.raises(ValueError, match="change detector|does not match"):
+            controller.ci_snapshot(REPO, pr, "42")
+        assert controller.select_snapshot(REPO, pr, None) == controller.Snapshot(HEAD, BASE, MERGE, "42")
+        assert merge_clock == [5]
+    else:
+        with pytest.raises(ValueError, match="does not match|Inconsistent merge"):
+            controller.select_snapshot(REPO, pr, None)
+        assert not merge_clock
+
+
+def test_partial_ci_metadata_cannot_validate_a_pinned_merge(controller, pr, a5_api, ci_run, merge_clock):
+    ref = ci_run["referenced_workflows"][0]
+    ref["path"] = ref["path"].replace("_detect-changes", "_ut-no-hardware")
+    with pytest.raises(ValueError, match="change detector|does not match"):
+        controller.ci_snapshot(REPO, pr, "42")
+    with pytest.raises(ValueError, match="No matching PR CI"):
+        controller.select_snapshot(REPO, pr, None)
+    assert sum(merge_clock) == 60
+    merge_clock.clear()
+    ref["path"] = f"{REPO}/.github/workflows/_detect-changes.yml@{'e' * 40}"
+    with pytest.raises(ValueError, match="Cannot verify"):
+        controller.select_snapshot(REPO, pr, None)
+    ci_run["referenced_workflows"].append({**ref, "sha": "e" * 40})
+    with pytest.raises(ValueError, match="Inconsistent merge revisions"):
+        controller.select_snapshot(REPO, pr, None)
+    assert not merge_clock

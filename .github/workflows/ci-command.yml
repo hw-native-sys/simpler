@@ -21,12 +21,16 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: read
+      statuses: read
     outputs:
       command: ${{ steps.route.outputs.command }}
       key: ${{ steps.route.outputs.key }}
       head: ${{ steps.route.outputs.head }}
       base: ${{ steps.route.outputs.base }}
       merge: ${{ steps.route.outputs.merge }}
+      ci_run_id: ${{ steps.route.outputs.ci_run_id }}
+      checked_main: ${{ steps.route.outputs.checked_main }}
       error: ${{ steps.route.outputs.command_error }}
     steps:
       - name: Checkout trusted command router
@@ -46,7 +50,8 @@ jobs:
 
   dispatch:
     name: >-
-      Dispatch ${{ needs.route.outputs.command }} PR #${{ github.event.issue.number }} @${{ needs.route.outputs.head }}
+      Dispatch ${{ needs.route.outputs.command }} PR #${{ github.event.issue.number }}
+      @${{ needs.route.outputs.head }} ci:${{ needs.route.outputs.ci_run_id }}
     needs: route
     if: needs.route.outputs.key != ''
     runs-on: ubuntu-latest
@@ -77,6 +82,8 @@ jobs:
         env:
           CI_ROUTED_HEAD: ${{ needs.route.outputs.head }}
           CI_ROUTED_BASE: ${{ needs.route.outputs.base }}
+          CI_ROUTED_CHECKED_MAIN: ${{ needs.route.outputs.checked_main }}
+          CI_ROUTED_CI_RUN_ID: ${{ needs.route.outputs.ci_run_id }}
           CI_ROUTED_MERGE: ${{ needs.route.outputs.merge }}
           GH_TOKEN: ${{ github.token }}
         run: python .github/scripts/ci_control.py dispatch

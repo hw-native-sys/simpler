@@ -44,7 +44,7 @@ def event(progress):
         "run_number": 8,
         "run_attempt": 1,
         "workflow_id": 99,
-        "display_title": f"CI {progress.control.COMMAND} PR #123 @{HEAD} base:{BASE}",
+        "display_title": f"CI {progress.control.COMMAND} PR #123 @{HEAD} base:{BASE} ci:42",
         "event": "workflow_dispatch",
         "path": progress.control.WORKFLOW,
         "head_branch": "main",

@@ -10,10 +10,9 @@
 """Keep every reusable CI job on the shared preparation order.
 
 The skeleton is copied into each workflow on purpose: the run payload is the
-job's own content. The preparation order is the shared part, so that is what
-these tests read. A job may omit a preparation step; it must not reorder the
-ones it has, start with anything but its target checkout, or install the
-environment more than once.
+job's own content. Only the Network1 timer and the two conditional PR checks
+may precede the target checkout. Jobs keep the shared order of the preparation
+steps they include and install the environment exactly once.
 """
 
 from pathlib import Path
@@ -22,6 +21,8 @@ import pytest
 import yaml
 
 WORKFLOW_DIR = Path(__file__).parents[3] / ".github/workflows"
+
+PR_CHECKS = ("Checkout trusted PR checks", "Recheck the PR before checkout")
 
 PREPARATION = (
     "Checkout target",
@@ -48,7 +49,18 @@ def test_preparation_steps_keep_their_order(workflow: str) -> None:
     document = yaml.load((WORKFLOW_DIR / workflow).read_text(), Loader=yaml.BaseLoader)
     jobs = list(document["jobs"].values())
     assert len(jobs) == 1, workflow
-    names = [step["name"] for step in jobs[0]["steps"]]
+    steps = jobs[0]["steps"]
+    if workflow == "_st-network1.yml":
+        timer, *steps = steps
+        assert timer["name"] == "Record Network1 job start"
+        assert "if" not in timer
+        assert all("network1-job-start" not in step.get("run", "") for step in steps)
+    if "pr_number" in document["on"]["workflow_call"].get("inputs", {}):
+        checks, steps = steps[: len(PR_CHECKS)], steps[len(PR_CHECKS) :]
+        assert tuple(step["name"] for step in checks) == PR_CHECKS, workflow
+        assert all(step.get("if") == "inputs.pr_number != ''" for step in checks), workflow
+    names = [step["name"] for step in steps]
+    assert set(PR_CHECKS).isdisjoint(names), workflow
     assert names[0] == "Checkout target", workflow
     present = [name for name in names if name in PREPARATION]
     assert present == [name for name in PREPARATION if name in present], workflow

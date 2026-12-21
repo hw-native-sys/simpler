@@ -1,7 +1,7 @@
 name: CI A3 Network1
 run-name: >-
-  ${{ format('CI a3-network1 PR #{0} @{1} base:{2}{3}', inputs.pr_number, inputs.head_sha, inputs.base_sha,
-      inputs.request_id && format(' request:{0}', inputs.request_id) || '') }}
+  ${{ format('CI a3-network1 PR #{0} @{1} base:{2} ci:{3}{4}', inputs.pr_number, inputs.head_sha, inputs.base_sha,
+      inputs.ci_run_id, inputs.request_id && format(' request:{0}', inputs.request_id) || '') }}
 
 on:
   workflow_dispatch:
@@ -20,6 +20,10 @@ on:
         required: true
       merge_sha:
         description: Pinned test merge with the authorized base and head parents
+        type: string
+        required: true
+      ci_run_id:
+        description: Ordinary PR CI run that supplied the test merge
         type: string
         required: true
       request_id:
@@ -48,6 +52,7 @@ jobs:
       statuses: write
     outputs:
       checkout_sha: ${{ steps.target.outputs.checkout_sha }}
+      checked_main: ${{ steps.target.outputs.checked_main }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -69,6 +74,9 @@ jobs:
 
   st-network1-onboard-a2a3:
     needs: prepare
+    permissions:
+      contents: read
+      pull-requests: read
     concurrency:
       group: ci-a3-network1-${{ inputs.pr_number }}
       queue: max
@@ -77,6 +85,9 @@ jobs:
     with:
       repository: ${{ github.repository }}
       ref: ${{ needs.prepare.outputs.checkout_sha }}
+      pr_number: ${{ inputs.pr_number }}
+      head_sha: ${{ inputs.head_sha }}
+      checked_main: ${{ needs.prepare.outputs.checked_main }}
       platform: a2a3
       runs_on: '["self-hosted","Linux","ARM64","a2a3pod"]'
 

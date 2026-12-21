@@ -1,7 +1,7 @@
 name: NPU Scene Tests (a5)
 
-permissions:
-  contents: read
+# Inherit contents: read from CI and Daily. Comment CI additionally grants
+# pull-requests: read for the check before the pinned checkout.
 
 on:
   workflow_call:
@@ -10,6 +10,15 @@ on:
         required: false
         type: string
       ref:
+        required: false
+        type: string
+      pr_number:
+        required: false
+        type: string
+      head_sha:
+        required: false
+        type: string
+      checked_main:
         required: false
         type: string
       runs_on:
@@ -58,7 +67,35 @@ jobs:
       SIMPLER_OP_EXECUTE_TIMEOUT_US: "3000000"
       SIMPLER_STREAM_SYNC_TIMEOUT_MS: "6000"
     steps:
+      # A PR can change while this suite waits for a runner. A failed-job
+      # rerun can also reuse an earlier successful prepare job.
+      - name: Checkout trusted PR checks
+        timeout-minutes: 10
+        if: inputs.pr_number != ''
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ci-command
+          sparse-checkout: |
+            .github/scripts/ci_control.py
+            .github/ci-commands.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Recheck the PR before checkout
+        timeout-minutes: 6
+        if: inputs.pr_number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_COMMAND: a5
+          CI_PR_NUMBER: ${{ inputs.pr_number }}
+          CI_HEAD_SHA: ${{ inputs.head_sha }}
+          CI_CHECKOUT_SHA: ${{ inputs.ref }}
+          CI_CHECKED_MAIN: ${{ inputs.checked_main }}
+        run: python3 -I .ci-command/.github/scripts/ci_control.py preflight
+
       - name: Checkout target
+        id: checkout
         timeout-minutes: 10
         uses: actions/checkout@v5
         with:
@@ -170,7 +207,7 @@ jobs:
 
       - name: Verify default environment coverage (a5)
         timeout-minutes: 10
-        if: always() && inputs.capture_changes == ''
+        if: always() && inputs.capture_changes == '' && steps.checkout.outcome == 'success'
         run: |
           .venv/bin/python -m simpler_setup.tools.feature_coverage_report \
             --root outputs/default-ci --environment default --platform a5 --manual "$MANUAL_MODE"
@@ -178,7 +215,7 @@ jobs:
       - name: Checkout diagnostic upload action
         timeout-minutes: 10
         id: diagnostics
-        if: always()
+        if: always() && steps.checkout.outcome == 'success'
         continue-on-error: true
         uses: actions/checkout@v5
         with:
