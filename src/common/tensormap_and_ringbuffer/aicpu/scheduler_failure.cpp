@@ -21,6 +21,31 @@
 using simpler::tmr::OrchestrationSetupFailure;
 using simpler::tmr::SharedFailure;
 
+bool SchedulerContext::self_owns_running_task(int32_t thread_idx) const {
+    const int32_t *cores = core_trackers_[thread_idx].core_ids();
+    int32_t core_num = core_trackers_[thread_idx].core_num();
+    for (int32_t i = 0; i < core_num; i++) {
+        if (core_exec_states_[cores[i]].running_slot_state != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SchedulerContext::should_latch_timeout(int32_t thread_idx, int32_t task_count) const {
+    // A running dispatch is subject to its owner's own idle budget.
+    if (self_owns_running_task(thread_idx)) return true;
+
+    // Only diagnose a WAIT-only deadlock after this dispatch iteration
+    // observed the final count. Work published mid-iteration must get a
+    // chance to dispatch before an idle thread can declare it stuck.
+    if (task_count == 0 || completed_tasks_.load(std::memory_order_relaxed) >= task_count) return false;
+    for (int32_t t = 0; t < aicpu_thread_num_; ++t) {
+        if (t != thread_idx && self_owns_running_task(t)) return false;
+    }
+    return true;
+}
+
 void SchedulerContext::handle_failure(int32_t thread_idx, simpler::tmr::LocalSchedulerFailure failure) {
     // The detecting thread publishes the first code before waking the other schedulers to retire their own cores.
     latch_scheduler_error(failure.header, thread_idx, failure.code);

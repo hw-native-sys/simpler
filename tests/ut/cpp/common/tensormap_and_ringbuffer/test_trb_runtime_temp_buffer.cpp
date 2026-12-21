@@ -569,7 +569,7 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionReadsThisRunsPublishedSnapshot) 
     }));
 }
 
-TEST_F(TrbRuntimeTempBufferTest, FailedExecutionWithoutASnapshotKeepsItsExecutionError) {
+TEST_F(TrbRuntimeTempBufferTest, ThreadFailureWithoutAHeaderSnapshotKeepsItsExecutionError) {
     fake_.reset();
     Runtime runtime = make_runtime();
     std::vector<uint8_t> output(64, 0);
@@ -586,17 +586,17 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionWithoutASnapshotKeepsItsExecutio
     ASSERT_NE(header, nullptr);
     header->orch_error_code.store(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL, std::memory_order_relaxed);
 
-    // The header's code is not read at all: the header is one instance across
-    // runs, so a launched successor resets and refills it as soon as this run's
-    // boundary releases it, and that boundary is the same fence that lets this
-    // call proceed. The run keeps the execution error its caller already holds.
-    // Both runtimes declare joined launch, so both answer this way; the planted
-    // code above is what a header read would wrongly report as this run's.
+    // Setup can fail before the header is ready. The run still has a terminal
+    // record with the participant's return code and an empty payload.
+    result_.completion_code = -1;
+    result_.code_source = static_cast<uint32_t>(DeviceRunCodeSource::ThreadRc);
+    result_.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
+    api_.bind_run_result(result_);
     testing::internal::CaptureStderr();
     const int rc = finish_run(runtime, -1);
     const std::string diagnostic = testing::internal::GetCapturedStderr();
     EXPECT_EQ(rc, 0);
-    EXPECT_NE(diagnostic.find("this run published no terminal record"), std::string::npos);
+    EXPECT_NE(diagnostic.find("rc=-1) with no shared-header error code"), std::string::npos) << diagnostic;
     EXPECT_EQ(diagnostic.find("simpler runtime failed:"), std::string::npos);
     EXPECT_EQ(fake_.copy_from_count, 0);
     // The failure skips the tensor copy-back either way, so the caller's buffer

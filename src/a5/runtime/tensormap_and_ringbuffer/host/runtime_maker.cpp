@@ -123,14 +123,9 @@ static int64_t _now_ms() {
 }
 
 /**
- * This run's own error tail, published by its device side into storage the run
- * owns, or 0 when the run published none.
- *
- * The only channel a reported status may come from. It cannot have been
- * overwritten: the device copied it before its kernel returned, hence before
- * the fence that releases a successor to reset the shared header. `host_header`
- * receives the tail at its own offset, leaving the rest zeroed, so every field
- * the log lines below read resolves as it always did.
+ * Decode the header snapshot owned by this run. A thread can report failure
+ * without a header payload. Never consult the live header here because a
+ * successor may already have reset it.
  */
 static int32_t read_published_run_status(const HostApi *api, SharedMemoryHeader *host_header) {
     if (api == nullptr || host_header == nullptr) return 0;
@@ -467,8 +462,8 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
             }
         } else {
             LOG_WARN(
-                "this run published no terminal record; its execution status stands and the device-side detail is "
-                "in the device log"
+                "Execution failed (rc=%d) with no shared-header error code. Check the device log for details.",
+                execution_rc
             );
         }
     }

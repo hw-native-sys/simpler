@@ -22,7 +22,7 @@ struct StallClassification {
     int32_t cnt_waiting;     // still waiting on fanin
     int32_t cnt_async_wait;  // all AICore subtasks finished, deferred completion pending
     int32_t completed;       // completed_tasks_ snapshot
-    int32_t total;           // total_tasks_ snapshot
+    int32_t total;           // current run ring heads summed at timeout
     int32_t orch_done;       // orchestrator_done flag (0/1)
     TaskId stuck_task_id;    // S1/S6: first task in the dominant class, invalid() if none
     int32_t stuck_core;      // S1: core hosting it (-1 if none)

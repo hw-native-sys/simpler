@@ -102,6 +102,16 @@ public:
 
     static CoreExecState &core(SchedulerContext &context, int core) { return context.core_exec_states_[core]; }
 
+    static int32_t poll_task_count(SchedulerContext &context, SharedMemoryHeader *header) {
+        int32_t count = 0;
+        EXPECT_EQ(context.handle_orchestrator_exit(0, header, nullptr, count), LoopAction::NONE);
+        return count;
+    }
+
+    static bool should_latch_timeout(SchedulerContext &context, int32_t count) {
+        return context.should_latch_timeout(0, count);
+    }
+
     static auto classification(SchedulerContext &context) { return context.classify_stall_reason(); }
 
     static std::string stall_dump(SchedulerContext &context) {
@@ -353,6 +363,33 @@ protected:
     }
 };
 
+TEST_F(EarlyDispatchDeferredCompletion, ReusedRingDoesNotPublishThePreviousRunsTaskCount) {
+    Runtime launch;
+    launch.set_worker_count(core_count);
+    launch.set_gm_sm_ptr(shared.sm_base);
+    // The leader handshakes before the orchestrator resets the retired ring.
+    auto &fc = shared.header->rings[0].fc;
+    fc.current_task_index.store(7);
+    fc.last_task_alive.store(7);
+    ASSERT_EQ(context->pre_handshake_init(&launch, 2, 1, 0), 0);
+    fc.init();
+
+    const int32_t before = MixAdmissionTestPeer::poll_task_count(*context, shared.header);
+    EXPECT_EQ(before, 0);
+    EXPECT_EQ(MixAdmissionTestPeer::classification(*context).total, 0);
+    EXPECT_FALSE(MixAdmissionTestPeer::should_latch_timeout(*context, before));
+
+    // Publication can fall between the exit check and the timeout check.
+    // The next iteration gets the first chance to dispatch this task.
+    submit(KernelKind::Aic);
+    EXPECT_EQ(MixAdmissionTestPeer::classification(*context).total, 1);
+    context->on_orchestration_done(&launch, runtime.get(), 1, 1);
+    EXPECT_FALSE(MixAdmissionTestPeer::should_latch_timeout(*context, before));
+    const int32_t after = MixAdmissionTestPeer::poll_task_count(*context, shared.header);
+    EXPECT_EQ(after, 1);
+    EXPECT_TRUE(MixAdmissionTestPeer::should_latch_timeout(*context, after));
+}
+
 TEST_F(EarlyDispatchDeferredCompletion, RejectedFlushDoesNotCreditBlocksOrTriggerFollowupDispatch) {
     const TaskId producer = submit(KernelKind::Aic, 1, true);
     const TaskId consumer = submit(KernelKind::Aiv, 1, false, &producer);
@@ -470,6 +507,7 @@ TEST_F(EarlyDispatchDeferredCompletion, RunningAndAsyncWaitRemainSeparateAndTime
     ASSERT_EQ(poll(), 0);
     const auto mixed = MixAdmissionTestPeer::classification(*context);
     EXPECT_EQ(mixed.cnt_running, 1);
+    EXPECT_TRUE(MixAdmissionTestPeer::should_latch_timeout(*context, 0));
     EXPECT_EQ(mixed.cnt_async_wait, 1);
     EXPECT_EQ(mixed.cnt_ready, 0);
     EXPECT_EQ(mixed.detail, SIMPLER_STALL_DETAIL_RUNNING_STALLED);

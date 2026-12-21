@@ -149,7 +149,7 @@ struct alignas(CHIP_ALIGN_SIZE) SharedMemoryHeader {
     // this one class + a few locator ints cross the boundary.
     std::atomic<int32_t> sched_stall_detail;          // SIMPLER_STALL_DETAIL_* (NONE when no timeout)
     std::atomic<int32_t> sched_stall_completed;       // completed_tasks_ at timeout
-    std::atomic<int32_t> sched_stall_total;           // total_tasks_ at timeout
+    std::atomic<int32_t> sched_stall_total;           // current run ring heads summed at timeout
     std::atomic<int32_t> sched_stall_cnt_running;     // tasks observed RUNNING (on a core)
     std::atomic<int32_t> sched_stall_cnt_ready;       // tasks fanin-satisfied but not dispatched
     std::atomic<int32_t> sched_stall_cnt_waiting;     // tasks still waiting on fanin

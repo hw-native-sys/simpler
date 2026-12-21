@@ -90,7 +90,7 @@ public:
     void post_handshake_profiling_init(Runtime *runtime);
     bool handshake_failed() const { return handshake_failed_.load(std::memory_order_acquire); }
     // Leader-only, after the handshake barrier: build worker-id lists, assign
-    // cores, init profiling subsystems, read task counts, init payloads.
+    // cores, and initialize profiling subsystems and payloads.
     int32_t post_handshake_init(Runtime *runtime);
 
     // Reset run coordination and bindings. Per-core state is initialized on entry.
@@ -141,7 +141,7 @@ public:
 
     // Run all post-orchestration scheduler bookkeeping:
     //  - publishes core assignments to the perf collector (SIMPLER_DFX)
-    //  - latches submitted task count from shared memory
+    //  - stores the final task count supplied by the orchestrator
     //  - folds inline_completed_tasks into completed_tasks_
     //  - flips orchestrator_done_ and triggers core transition
     //    (skipped on fatal error — emergency_shutdown runs instead)
@@ -221,6 +221,8 @@ private:
 
     // --- Task-execution tracking ---
     std::atomic<int32_t> completed_tasks_{0};
+    // Only on_orchestration_done publishes the final count. Readers must
+    // acquire orchestrator_done_ before using it, including for an empty run.
     int32_t total_tasks_{0};
     // Device orchestration: set by last orchestrator when graph is built; schedulers poll it.
     std::atomic<bool> orchestrator_done_{false};
@@ -570,20 +572,9 @@ private:
     // the cold diagnostic path.
     int32_t find_core_owner_thread(int32_t core_id) const;
 
-    // Does this thread own any core with a RUNNING task (running_slot_state set)?
-    // Gates the scheduler timeout fatal latch: a thread without an owned
-    // RUNNING task has no first-hand evidence of a stuck dispatch and must
-    // not declare global fatal on its own idle observation. The thread that
-    // does own the stuck task will reach the budget on its own polls and
-    // latch with valid evidence (or recover when the COND register flips).
     bool self_owns_running_task(int32_t thread_idx) const;
-
-    // Does *any* scheduler thread own a RUNNING task? Used as the second
-    // fatal-latch condition: if the wall-clock budget elapsed AND no thread
-    // owns RUNNING work AND tasks remain incomplete, the system is in a
-    // pre-dispatch / WAIT-only deadlock (e.g. dependency cycle) and the
-    // ownerless idle threads are the only observers — let one of them latch.
-    bool no_thread_owns_running_task() const;
+    // Evaluated only after the idle budget expires.
+    bool should_latch_timeout(int32_t thread_idx, int32_t task_count) const;
 
     // Scan the rings once (same ground truth as log_global_stall_diagnostics: a slot is
     // RUNNING iff a core holds it as running_slot_state) and reduce to a
