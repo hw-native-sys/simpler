@@ -925,6 +925,28 @@ def test_multi_host_rank_wrapper_starts_in_a_common_directory(python_executable,
     assert command[command.index("--controller") + 1] == expected_controller
 
 
+@pytest.mark.parametrize("directory", [["-wdir", "/tmp"], ["--wdir", "/tmp"], ["-wdir=/tmp"], ["--wdir=/tmp"]])
+def test_mpich_rank_wrapper_preserves_explicit_working_directory(directory, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path("case.py").touch()
+    config = _topology_dict(second_host="host-b")
+    config["launcher_args"] = directory
+    command = _build_command(
+        MpiDirectTopology.from_dict(config),
+        mpirun_path="mpiexec",
+        controller="case.py",
+        launcher_family="mpich",
+        hostfile_path="/tmp/hosts",
+        manifest_json="encoded-manifest",
+        python_executable="/opt/simpler-rank-python",
+        startup_port=4567,
+    )
+    options = command[: command.index("-np")]
+    assert sum(arg.partition("=")[0] in ("-wdir", "--wdir") for arg in options) == 1
+    assert options[-len(directory) :] == directory
+    assert command[command.index("--controller") + 1] == str(tmp_path / "case.py")
+
+
 def test_startup_token_is_exported_without_appearing_in_launcher_args(monkeypatch):
     monkeypatch.setenv(MPI_DIRECT_STARTUP_TOKEN_ENV, "secret-token")
     topology = MpiDirectTopology.from_dict(_topology_dict(second_host="host-b"))
