@@ -1729,6 +1729,20 @@ class TestRemoteTaskArgsSidecar:
         with pytest.raises(ValueError, match="exceeds"):
             RemoteTensorRef(handle=handle, offset=2, shape=(4,), dtype=DataType.UINT8)
 
+    def test_remote_ref_explicit_nbytes_must_cover_tensor_view(self):
+        handle = RemoteBufferHandle._from_remote_allocation(
+            worker_id=1,
+            buffer_id=2,
+            generation=1,
+            address_space=RemoteAddressSpace.REMOTE_DEVICE,
+            nbytes=16,
+        )
+        with pytest.raises(ValueError, match="nbytes is smaller than the tensor view"):
+            RemoteTensorRef(handle, offset=4, shape=(2,), dtype=DataType.FLOAT32, nbytes=7)
+
+        ref = RemoteTensorRef(handle, offset=4, shape=(2,), dtype=DataType.FLOAT32, nbytes=12)
+        assert ref.nbytes == 12
+
     def test_remote_buffer_export_is_opaque_to_public_constructor_and_repr(self):
         with pytest.raises(TypeError, match="Worker.remote_export"):
             RemoteBufferExport(

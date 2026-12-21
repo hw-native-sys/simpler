@@ -73,7 +73,7 @@ struct TensorStorageReference {
     uint64_t nbytes;
 };
 
-inline bool access_permits(uint8_t granted, TensorArgType tag);
+inline bool access_permits(const BufferDescriptor &buffer, TensorArgType tag);
 
 class TaskArgs : private TaskArgsTpl<Tensor, uint64_t, 0, 0, TensorArgType> {
     using Base = TaskArgsTpl<Tensor, uint64_t, 0, 0, TensorArgType>;
@@ -99,7 +99,7 @@ public:
             const auto space = static_cast<AddressSpace>(t.buffer.address_space);
             const auto kind = static_cast<BackendKind>(t.buffer.backend_kind);
             map |= request == TensorTransfer::MAP;
-            host_control |= space == AddressSpace::HOST && request != TensorTransfer::H2D;
+            host_control |= space == AddressSpace::HOST && (request != TensorTransfer::H2D || is_host_window(t.buffer));
             device_allocation |= kind == BackendKind::DEVICE_MALLOC || kind == BackendKind::VMM_WINDOW;
             device_reference |= space == AddressSpace::DEVICE && kind == BackendKind::REMOTE_SIDECAR;
         }
@@ -182,7 +182,7 @@ public:
         Base::add_tensor(value, tag);
         transfers_.push_back(transfer);
         usage_.include(value, transfer);
-        recheck_ |= !access_permits(value.buffer.access, tag);
+        recheck_ |= !access_permits(value.buffer, tag);
     }
 
     void set_tensor(size_t i, const Tensor &value) {
@@ -436,16 +436,21 @@ inline TaskArgsView read_blob(const uint8_t *src, size_t capacity) {
 
 // access ⊆ granted: an arg's TensorArgType may only request what the backing grants.
 //   INPUT -> READ, OUTPUT_EXISTING -> WRITE, INOUT -> READWRITE; READWRITE grants everything.
-//   NO_DEP / OUTPUT are unconstrained.
+//   Imported Host windows also require WRITE for OUTPUT and READWRITE for NO_DEP.
 // Catches e.g. a READ-only copy-on-write backing tagged OUTPUT_EXISTING, whose writes in a forked
 // child would silently never reach the parent.
-inline bool access_permits(uint8_t granted, TensorArgType tag) {
+inline bool access_permits(const BufferDescriptor &buffer, TensorArgType tag) {
+    const auto granted = buffer.access;
     auto granted_has = [&](AccessMode need) {
         return granted == static_cast<uint8_t>(AccessMode::READWRITE) || granted == static_cast<uint8_t>(need);
     };
     switch (tag) {
     case TensorArgType::INPUT:
         return granted_has(AccessMode::READ);
+    case TensorArgType::OUTPUT:
+        return !is_host_window(buffer) || granted_has(AccessMode::WRITE);
+    case TensorArgType::NO_DEP:
+        return !is_host_window(buffer) || granted == static_cast<uint8_t>(AccessMode::READWRITE);
     case TensorArgType::OUTPUT_EXISTING:
         return granted_has(AccessMode::WRITE);
     case TensorArgType::INOUT:
@@ -472,7 +477,7 @@ inline void validate_submit_access(const std::vector<TaskArgs> &args_list) {
                     args.tensor(i).buffer.nbytes > storage->nbytes - storage->byte_origin)
                     throw std::invalid_argument("storage reference no longer covers the operand backing");
             }
-            if (!access_permits(args.tensor(i).buffer.access, args.tag(i))) {
+            if (!access_permits(args.tensor(i).buffer, args.tag(i))) {
                 throw std::invalid_argument(
                     "submit: an argument's TensorArgType requests access the backing does not grant"
                 );

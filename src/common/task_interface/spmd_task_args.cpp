@@ -44,7 +44,7 @@ void SpmdTaskArgs::TensorSlot::append(TaskArgs &args, size_t rank, size_t count)
          view.buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST))) {
         throw std::invalid_argument("expected a local CHIP tensor descriptor");
     }
-    if (!access_permits(view.buffer.access, tag)) {
+    if (!access_permits(view.buffer, tag)) {
         throw std::invalid_argument("TensorArgType requires access not granted by the buffer");
     }
     const auto request =

@@ -518,6 +518,8 @@ gates, or keys on it.
 | Backend | Materializes to | `body` must be | Used for |
 | ------- | --------------- | -------------- | -------- |
 | `POSIX_SHM` | a named shm mapped into the consumer | the shm name: 1–32 bytes of printable ASCII, no `/` | named Host exports and local POSIX buffers |
+| `POSIX_SHM_WINDOW` | a window in a named mapping | a 1–24 byte shm name followed by the window's byte origin (u64 LE) | a peer import on a Direct MPI L3 |
+| `FORK_SHM_WINDOW` | the local address of the window | the nonzero window base and the byte origin in the owner allocation (two u64 LE values) | a Direct MPI L3 staging a peer window for a child |
 | `SHARED_FD_SLICE` | a view of an anonymous memory file or a shared heap mapping | producer PID (u32), inherited fd (u32), slab offset (u64), all LE | Linux Direct MPI `create_buffer` and `Orchestrator.alloc` / `alloc_shared_tensor` in an L3 Worker with exec chip children |
 | `FORK_SHM` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork `MAP_SHARED` host buffer (e.g. `share_memory_()`), writable from the child |
 | `FORK_COW` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork plain host buffer: copy-on-write, so **READ only** |
@@ -542,12 +544,19 @@ received. Two consequences worth knowing:
   import.** Every view bound check is `byte_offset + extent <= nbytes`, so an
   unverified `nbytes` makes all of them vacuous.
 
+For both Host window descriptors, `nbytes` is the window length and
+`Tensor.byte_offset` is relative to the window. The scheduler adds the
+window origin when comparing views of the same allocation. A consumer
+that maps the allocation by name checks that the entire window fits the
+mapping, including when reusing a mapping for another window.
+
 ## What a submit checks
 
 Every submitted argument list must satisfy two conditions.
 
 - **`access ⊆ granted`.** A tag may only request what the backing grants.
-  `INPUT` needs READ, `OUTPUT_EXISTING` needs WRITE, `INOUT` needs READWRITE. Python
+  `INPUT` needs READ, `OUTPUT_EXISTING` needs WRITE, `INOUT` needs READWRITE.
+  For imported Host windows, `OUTPUT` also needs WRITE and `NO_DEP` needs READWRITE. Python
   checks the grant in `add_tensor`. Changing a tag or replacing a view forces a
   new check at submit. A child writing through a read-only copy-on-write
   backing would otherwise silently lose its writes.

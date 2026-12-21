@@ -1017,6 +1017,41 @@ def test_posix_shm_mapping_keeps_backing_view():
         backing.close()
 
 
+def test_imported_windows_share_mapping_but_keep_their_own_bounds_and_access():
+    backing = create_host_shared_buffer(8, mint_owner_instance_id(), 1)
+    registry = ImportRegistry(ImportContext(deployment=HOST_CPU))
+
+    def window(start, access):
+        return BufferDescriptor(
+            backing.identity,
+            AddressSpace.HOST,
+            access,
+            BackendKind.POSIX_SHM_WINDOW,
+            4,
+            backing.body + start.to_bytes(8, "little"),
+        )
+
+    try:
+        with backing.host_view() as data:
+            data[:] = b"abcdefgh"
+        with pytest.raises(ValueError, match="short of"):
+            registry.materialize(window(5, AccessMode.READ))
+        reader = registry.materialize(window(2, AccessMode.READ))
+        writer = registry.materialize(window(3, AccessMode.WRITE))
+        assert reader.shm is writer.shm
+        assert BufferCapability.DIRECT_STORE not in reader.capabilities
+        assert BufferCapability.DIRECT_LOAD not in writer.capabilities
+        with MappedArg(writer, 0, (4,), (1,), DataType.UINT8.value).buffer as output:
+            output[:] = b"WXYZ"
+        with MappedArg(reader, 0, (4,), (1,), DataType.UINT8.value).buffer as view:
+            assert view.readonly and bytes(view) == b"cWXY"
+        with pytest.raises(ValueError, match="short of"):
+            registry.materialize(window(5, AccessMode.WRITE))
+    finally:
+        registry.close()
+        backing.close()
+
+
 def test_owner_instance_ids_are_distinct():
     ids = {mint_owner_instance_id() for _ in range(64)}
     assert len(ids) == 64

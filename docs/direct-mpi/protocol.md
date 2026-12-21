@@ -110,12 +110,11 @@ payload below.
 
 The session runner decodes these wire records into a local `CallConfig` and a
 wire `TaskArgs` before calling `inner_worker.run()`. Each tensor becomes a
-`Tensor` over a backing the runner holds: the validated descriptor selects the
-entry in its buffer/import registry, and an interior range becomes the view's
-`byte_offset` over that whole backing rather than a second identity. An
-orchestration function therefore receives the same container at a remote L3 as
-at any other level and forwards its args to a child unchanged; the
-`ChipTensor` conversion happens where it does everywhere else, at the L2 leaf.
+`Tensor` over the allocation or import window selected by the validated
+descriptor. Its `byte_offset` is relative to that allocation or window.
+An imported buffer keeps the owner's identity, the window origin and
+length, and the access granted at import. L3 can forward this tensor to
+a child. Conversion to `ChipTensor` happens at the L2 leaf.
 
 ## HELLO Payload
 
@@ -363,8 +362,8 @@ Rules:
 - An owner or imported descriptor must match a live generation on the
   target worker. Its range must fit the handle. The sidecar stores the
   absolute offset in the owner's allocation. The tensor stores the view
-  offset relative to its handle. For an import, the executor adds the
-  window origin to the tensor offset and checks equality with the sidecar.
+  offset relative to its handle. For an import, the executor checks that
+  the window origin plus the tensor offset equals the sidecar offset.
   A view at offset 4 in a window starting at byte 2048 therefore names
   byte 2052 on both the owner and the importer.
 - For `HOST_INLINE`, `inline_payload_offset + inline_payload_len` must fit

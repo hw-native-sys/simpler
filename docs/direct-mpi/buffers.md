@@ -68,6 +68,10 @@ must fit the allocation. The default offset is zero. The
 [supervisor example](../../examples/workers/l4/vector_add_mpi_direct_l3/README.md)
 also passes `RemoteTensorRef` views of resident buffers to two L3 ranks.
 
+`RemoteTensorRef` computes the byte count from `shape` and `dtype` by
+default. An explicit `nbytes` may be larger if the range fits the handle.
+Construction raises `ValueError` if it is too small to hold the view.
+
 ### Share a window between two L3 ranks on one host
 
 For an explicit peer import, the two ranks must share a POSIX shared
@@ -110,6 +114,12 @@ describing the window. Export and import can narrow access. `INPUT` needs
 read access, `OUTPUT` and `OUTPUT_EXISTING` need write access, and `INOUT`
 and `NO_DEP` need both. For grouped submissions the parent checks every
 handle against its target before publishing the group.
+
+On worker 1, `args.tensor(0).buffer` spans the 2048-byte window. A new
+view at byte offset zero starts at owner byte 2048. Re-slicing and
+forwarding preserve the access granted at import, so adding this tensor
+as an `INOUT` argument or extending a view past the window raises
+`ValueError`.
 
 ### Release policy
 

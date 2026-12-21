@@ -2926,13 +2926,31 @@ def test_fork_fd_snapshot_does_not_close_a_reused_descriptor(tmp_path):
 
 
 def _check_read_only_window(_orch, args, _config):
-    from simpler.buffer import ImportContext, ImportRegistry  # noqa: PLC0415
+    from simpler.buffer import AccessMode, ImportContext, ImportRegistry, MappedArg  # noqa: PLC0415
     from simpler.comm_endpoints import HOST_CPU  # noqa: PLC0415
+    from simpler.task_interface import ArgDirection, TensorTransfer, _validate_host_control_access  # noqa: PLC0415
 
     tensor = args.tensor(0)
+    assert tensor.buffer.access == AccessMode.READ
+    for tag in (TensorArgType.INOUT, TensorArgType.OUTPUT_EXISTING, TensorArgType.OUTPUT, TensorArgType.NO_DEP):
+        with pytest.raises(ValueError, match="access"):
+            TaskArgs().add_tensor(tensor, tag)
+    with pytest.raises(ValueError, match="extends past"):
+        tensor.buffer.tensor((1,), DataType.UINT8, byte_offset=4)
+    window = tensor.buffer.tensor((4,), DataType.UINT8)
+    child = TaskArgs()
+    child.add_tensor(window, TensorArgType.INPUT, transfer=TensorTransfer.H2D)
+    # An INPUT tag must not let a CHIP callable write the read-only window.
+    writer = ChipCallable.build(signature=[ArgDirection.OUT], func_name="write", binary=b"x", children=[])
+    with pytest.raises(ValueError, match="HOST/H2D.*grant"):
+        _validate_host_control_access(writer, child)
     with closing(ImportRegistry(ImportContext(deployment=HOST_CPU))) as imports:
-        base = imports.materialize(tensor.buffer).base
-        assert ctypes.string_at(base + tensor.byte_offset, 2) == bytes((args.scalar(0), 44))
+        imported = imports.materialize(tensor.buffer)
+        assert ctypes.string_at(imported.base + tensor.byte_offset, 2) == bytes((args.scalar(0), 44))
+        mapped = MappedArg(imported, window.byte_offset, window.shapes, window.strides, window.dtype)
+        with mapped.buffer as data:
+            assert data.readonly
+            assert bytes(data) == bytes((42, args.scalar(0), 44, 45))
 
 
 @pytest.mark.direct_mpi
@@ -2975,6 +2993,53 @@ def test_direct_mpi_read_only_window_survives_owner_free_until_last_run(require_
         assert not worker._pending_remote_import_releases
         assert not worker._pending_remote_buffer_frees
         assert peer._live_slot_refs == owner._live_import_refs == 0
+
+
+def _write_window(args):
+    struct.pack_into("BB", args[0].buffer, 0, 71, 72)
+
+
+def _forward_window_output(orch, args, _config):
+    from simpler.remote_l3_session import get_inner_handle  # noqa: PLC0415
+
+    tensor = args.tensor(0)
+    with pytest.raises(ValueError, match="access"):
+        TaskArgs().add_tensor(tensor, TensorArgType.INPUT)
+    with pytest.raises(ValueError, match="extends past"):
+        tensor.buffer.tensor((2,), DataType.UINT8, byte_offset=3)
+    child = TaskArgs()
+    child.add_tensor(tensor, TensorArgType.OUTPUT_EXISTING)
+    digest = b"".join(args.scalar(i).to_bytes(8, "little") for i in range(4)).hex()
+    orch.submit_sub(get_inner_handle(digest), child, worker=15)
+
+
+@pytest.mark.direct_mpi
+def test_direct_mpi_forwarded_window_honors_narrower_import_access(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    deployment = {"children": [{"num_sub_workers": 1}, {"subworker_ids": [15], "subworker_ips": [None]}]}
+    with Worker(level=4, platform="a2a3sim", deployment=deployment) as worker:
+        write = worker.register(_write_window)
+        forward = worker.register(RemoteCallable("tests.ut.py.test_mpi_direct:_forward_window_output"), workers=[1])
+        worker.init()
+        owner = worker.remote_malloc(worker=0, nbytes=8)
+        worker.remote_copy_to(owner, (ctypes.c_ubyte * 8)(*range(40, 48)), 8)
+        exported = worker.remote_export(owner, offset=2, nbytes=4, access="readwrite")
+        peer = worker.remote_import(exported, worker=1, access="write")
+
+        def dispatch(orch, _args, config):
+            task = TaskArgs()
+            view = RemoteTensorRef(peer, offset=1, shape=(2,), dtype=DataType.UINT8)
+            task.add_tensor(view, TensorArgType.OUTPUT_EXISTING)
+            for offset in range(0, len(write.digest), 8):
+                task.add_scalar(int.from_bytes(write.digest[offset : offset + 8], "little"))
+            orch.submit_next_level(forward, task, config, worker=1)
+
+        worker.run(dispatch)
+        worker.remote_release_import(peer)
+        result = (ctypes.c_ubyte * 8)()
+        worker.remote_copy_from(owner, result, 8)
+        assert tuple(result) == (40, 41, 42, 71, 72, 45, 46, 47)
+        worker.remote_free(owner)
 
 
 def mpi_direct_cpu_orch(_orch, args, _config):

@@ -1153,7 +1153,7 @@ def _resolve_body_as_va(desc: BufferDescriptor) -> tuple[int, SharedMemory | Non
     chip — a topology invariant). ``select_adapter`` enforces the owning-Worker half of that; the
     exact-chip half for a Worker with several chips is submit-time's job, not this cache's.
     """
-    return int.from_bytes(desc.body, "little"), None
+    return int.from_bytes(desc.body[:8], "little"), None
 
 
 def _host_file_attached(desc: BufferDescriptor, context: ImportContext) -> bool:
@@ -1184,9 +1184,23 @@ def _shared_mapping_key(desc: BufferDescriptor) -> tuple[bytes, int, int]:
     )
 
 
+def _shm_name(desc: BufferDescriptor) -> str:
+    name = desc.body[:-8] if desc.backend_kind == BackendKind.POSIX_SHM_WINDOW else desc.body
+    return name.decode("utf-8")
+
+
+def _shm_base(desc: BufferDescriptor, shm: SharedMemoryAttachment) -> int:
+    end = desc.window_origin + desc.nbytes
+    if end > shm.size:
+        raise ValueError(
+            f"ImportRegistry: shm object {shm.name!r} is {shm.size} bytes, short of the {end} its descriptor claims"
+        )
+    return shm.address + desc.window_origin
+
+
 def _resolve_host_shm_map(desc: BufferDescriptor) -> tuple[int, SharedMemoryAttachment]:
     """Map the named POSIX shm object into this process."""
-    name = desc.body.decode("utf-8")
+    name = _shm_name(desc)
     try:
         # An MPI importer has its own resource tracker. Only the creating process may unlink.
         shm = SharedMemoryAttachment.from_name(name)
@@ -1198,16 +1212,11 @@ def _resolve_host_shm_map(desc: BufferDescriptor) -> tuple[int, SharedMemoryAtta
             f"ImportRegistry: shm object {name!r} for {desc.identity} does not exist — its "
             f"owner has released the buffer, or it was never created"
         ) from exc
-    # A mapping post-condition, not a capability: `validate_tensor` admits a view when
-    # byte_offset + extent <= nbytes, so a backing smaller than the nbytes its own descriptor
-    # advertises turns every one of those checks into a comparison against a number no memory
-    # stands behind. The object's real size is the only thing here the owner cannot overstate.
-    if shm.size < desc.nbytes:
+    try:
+        return _shm_base(desc, shm), shm
+    except ValueError:
         shm.close()
-        raise ValueError(
-            f"ImportRegistry: shm object {name!r} is {shm.size} bytes, short of the {desc.nbytes} its descriptor claims"
-        )
-    return shm.address, shm
+        raise
 
 
 # One resolver per mechanism, so a mechanism shared by several backends is carried out once.
@@ -1276,7 +1285,9 @@ class MappedArg:
         elif ib.shm is not None:
             base = ib.shm.buf
             assert base is not None
-            if ib.mapping_key is not None:
+            if ib.mapping_key is not None or (
+                ib.descriptor is not None and ib.descriptor.backend_kind == BackendKind.POSIX_SHM_WINDOW
+            ):
                 base = base[ib.mapping_offset : ib.mapping_offset + ib.nbytes]
         else:
             # FORK_SHM / FORK_COW: no shm object — the base is a host VA inherited across the
@@ -1396,9 +1407,8 @@ class ImportRegistry:
         there is no Python path from raw bytes to a descriptor at all, which is what keeps
         ``validate_buffer_descriptor`` a gate rather than a habit.
 
-        Rejects a descriptor that conflicts with the one already mapped under its identity, and a
-        POSIX shm object smaller than the ``nbytes`` its descriptor claims — every view bound check
-        is computed against that number, so an unverified one makes them all vacuous.
+        Windows of one named allocation share its mapping. Each materialization keeps its own
+        validated byte range and access grant. A conflicting backing is rejected.
 
         Selection is the capability judgment: ``select_adapter`` either names the mechanism that
         reaches this backing from this endpoint or refuses. A shared-file slice uses a cached
@@ -1416,6 +1426,19 @@ class ImportRegistry:
             # like two. The mapping that exists wins: it is the one already handed out, and callers
             # may hold addresses into it.
             if cached.descriptor is not None and cached.descriptor != desc:
+                if (
+                    desc.backend_kind == cached.descriptor.backend_kind == BackendKind.POSIX_SHM_WINDOW
+                    and isinstance(cached.shm, SharedMemoryAttachment)
+                    and cached.shm.name == _shm_name(desc)
+                ):
+                    return replace(
+                        cached,
+                        base=_shm_base(desc, cached.shm),
+                        mapping_offset=desc.window_origin,
+                        nbytes=desc.nbytes,
+                        descriptor=desc,
+                        capabilities=capabilities_for_adapter(AdapterKind.DIRECT_MAP, desc.access),
+                    )
                 raise ValueError(
                     f"ImportRegistry: identity {desc.identity} is already materialized from a "
                     f"different descriptor ({_descriptor_delta(cached.descriptor, desc)}); one "
@@ -1435,7 +1458,7 @@ class ImportRegistry:
                 f"backing's owner",
             )
         mapping_key = None
-        mapping_offset = 0
+        mapping_offset = desc.window_origin
         if desc.backend_kind is BackendKind.SHARED_FD_SLICE:
             mapping_offset = int.from_bytes(bytes(desc.body)[8:16], "little")
             mapping_key = _shared_mapping_key(desc)
@@ -1476,7 +1499,10 @@ class ImportRegistry:
             mapping_offset,
             mapping_key,
         )
-        self._by_identity[key] = imported
+        # A borrowed address belongs to a single MPI import. A later import of
+        # the same owner allocation may use a different process-local mapping.
+        if desc.backend_kind != BackendKind.FORK_SHM_WINDOW:
+            self._by_identity[key] = imported
         return imported
 
     def materialize_args(self, args) -> list[tuple[int, int, int]]:

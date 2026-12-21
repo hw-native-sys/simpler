@@ -2631,8 +2631,8 @@ constexpr int PROV_DESCRIPTOR_MISMATCH = 1;
 
 // The same rule the submit point enforces, applied early so a mistake surfaces at the offending
 // add_tensor call rather than at submit. A tag can change afterwards, which is why submit re-checks.
-void check_access_subset(uint8_t granted, TensorArgType tag) {
-    if (!access_permits(granted, tag)) {
+void check_access_subset(const BufferDescriptor &buffer, TensorArgType tag) {
+    if (!access_permits(buffer, tag)) {
         throw std::invalid_argument("TaskArgs.add_tensor: arg TensorArgType requires access not granted by the buffer");
     }
 }
@@ -2978,7 +2978,9 @@ NB_MODULE(_task_interface, m) {
         .value("DEVICE_MALLOC", BackendKind::DEVICE_MALLOC)
         .value("FORK_COW", BackendKind::FORK_COW)
         .value("VMM_SHAREABLE", BackendKind::VMM_SHAREABLE)
-        .value("SHARED_FD_SLICE", BackendKind::SHARED_FD_SLICE);
+        .value("SHARED_FD_SLICE", BackendKind::SHARED_FD_SLICE)
+        .value("POSIX_SHM_WINDOW", BackendKind::POSIX_SHM_WINDOW)
+        .value("FORK_SHM_WINDOW", BackendKind::FORK_SHM_WINDOW);
 
     // --- CanonicalIdentity ---
     // Equality and hashing fold exactly the three meaningful fields, so a decode with dirty wire
@@ -3091,6 +3093,7 @@ NB_MODULE(_task_interface, m) {
             }
         )
         .def_ro("nbytes", &BufferDescriptor::nbytes)
+        .def_prop_ro("window_origin", &host_window_origin)
         .def_ro("owner_worker_path_id", &BufferDescriptor::owner_worker_path_id)
         .def_prop_ro(
             "body",
@@ -3632,7 +3635,7 @@ NB_MODULE(_task_interface, m) {
                         throw std::out_of_range("TaskArgs tensor index");
                     const auto view = nb::cast<Tensor>(value);
                     validate_tensor(view);
-                    check_access_subset(view.buffer.access, self.tag(static_cast<int32_t>(index)));
+                    check_access_subset(view.buffer, self.tag(static_cast<int32_t>(index)));
                     result.set_tensor(index, view);
                 }
                 return result;
@@ -3670,7 +3673,7 @@ NB_MODULE(_task_interface, m) {
             [](TaskArgs &self, const Tensor &t, TensorArgType tag, nb::object transfer) {
                 // Python Tensor construction and mailbox decoding validate the read-only view.
                 if constexpr (TaskArgs::kFullValidation) validate_tensor(t);
-                check_access_subset(t.buffer.access, tag);
+                check_access_subset(t.buffer, tag);
                 const auto request = transfer.is_none() ?
                                          legacy_tensor_transfer(static_cast<AddressSpace>(t.buffer.address_space)) :
                                          nb::cast<TensorTransfer>(transfer);
