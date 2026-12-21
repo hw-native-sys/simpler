@@ -20,10 +20,14 @@
 #include <thread>
 
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/platform_aicpu_affinity.h"
 #include "common/l0_profiling.h"
+#include "common/native_invocation_evidence.h"
 #include "runtime.h"
 #include "runtime_core.h"
 #include "scheduler/scheduler_context.h"
+
+extern "C" int32_t aicpu_execute(Runtime *runtime);
 
 namespace {
 constexpr int kCores = 6;
@@ -59,6 +63,10 @@ void l0_live_capture_task_start(uint32_t physical_id) {
     ++start_cursors[physical_id];
 }
 
+uint64_t get_platform_regs() {
+    static const uint64_t regs[kCores] = {1, 2, 3, 4, 5, 6};
+    return reinterpret_cast<uint64_t>(regs);
+}
 uint32_t platform_get_physical_cores_count() { return kCores; }
 void platform_init_aicore_regs(uint64_t reg_addr) {
     ASSERT_GE(reg_addr, 1u);
@@ -75,6 +83,7 @@ void l0_live_capture_note_core_type(uint32_t physical_id, bool is_aic) {
 }
 
 uint64_t platform_aicore_exit_deadline() { return ++deadlines; }
+uint32_t reg_load_acquire(const volatile uint32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 uint64_t read_reg(uint64_t address, RegId reg) {
     if (!diagnostic_registers) return AICORE_EXITED_VALUE;
     EXPECT_EQ(address, 1u);
@@ -465,6 +474,39 @@ TEST_F(SchedulerRetirement, OrchestrationSetupFailureReleasesPeersForPerThreadRe
     EXPECT_EQ(context->shutdown(0), 0);
     EXPECT_EQ(context->shutdown(1), 0);
     expect_once();
+}
+
+TEST_F(SchedulerRetirement, SetupFailureCannotPublishThePreviousRunsHeader) {
+    runtime->set_aicpu_thread_num(1);
+    runtime->set_active_callable_id(-1);  // Reject the invocation before shared memory reset.
+    auto *workers = runtime->get_workers();
+    for (int i = 0; i < kCores; ++i) {
+        reports_by_physical_id[i] = &workers[i];
+        workers[i].physical_core_id = i;
+        workers[i].core_type = i < 2 ? CoreType::AIC : CoreType::AIV;
+        workers[i].aicore_done = i + 1;
+    }
+    SharedMemoryHeader previous{};
+    previous.orch_error_code.store(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL);
+    runtime->set_gm_sm_ptr(&previous);
+
+    NativeInvocationResultStorage storage{};
+    ASSERT_EQ(aicpu_begin_native_invocation(1, reinterpret_cast<uint64_t>(&storage)), 0);
+    int32_t affinity_index = 0;
+    ASSERT_EQ(platform_aicpu_affinity_bind_thread(&affinity_index), 0);
+    aicpu_reset_execution_entry();
+    const auto rc = aicpu_execute(runtime.get());
+    EXPECT_EQ(platform_aicpu_affinity_bind_thread(nullptr), 0);
+    EXPECT_EQ(rc, -1);
+    // A neutral callback status keeps a missing runtime handoff observable.
+    EXPECT_EQ(aicpu_finish_native_invocation(0, 0), -1);
+
+    const auto result = device_run_result_terminal(storage.result);
+    EXPECT_EQ(result.state, DeviceRunTerminalState::Failed);
+    EXPECT_EQ(result.code, -1);
+    EXPECT_EQ(result.source, DeviceRunCodeSource::ThreadRc);
+    EXPECT_EQ(storage.result.payload_bytes, 0U);
+    EXPECT_EQ(previous.orch_error_code.load(), SIMPLER_ERROR_EXPLICIT_ORCH_FATAL);
 }
 
 TEST_F(SchedulerRetirement, SharedOrchestratorErrorRetiresOnceAndSurvivesParticipantShutdown) {

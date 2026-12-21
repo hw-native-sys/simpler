@@ -56,15 +56,29 @@ else()
     target_link_options(test_a5_tmr_mix_spare_lane PRIVATE -Wl,--gc-sections)
 endif()
 
-# Exercise the production cold path with an observable platform retirement sink.
-a5_tmr_case(test_scheduler_retirement.cpp NO_OBJS LINK a5_ut_support
+# Exercise the executor through terminal publication with an observable platform retirement sink.
+a5_tmr_case(test_scheduler_retirement.cpp NO_OBJS LINK a5_ut_support ${CMAKE_DL_LIBS}
     SOURCES
-        ${SIMPLER_SRC}/common/tensormap_and_ringbuffer/aicpu/scheduler_failure.cpp
-        ${A5_RUNTIME_DIR}/scheduler/scheduler_cold_path.cpp
+        ${SIMPLER_SRC}/a5/runtime/tensormap_and_ringbuffer/aicpu/aicpu_executor.cpp
+        ${SIMPLER_SRC}/a5/runtime/tensormap_and_ringbuffer/orchestration/common.cpp
         ${A5_RUNTIME_DIR}/shared/runtime.cpp
-        ${SIMPLER_SRC}/common/platform/shared/aicpu/aicpu_device_config.cpp
+        ${A5_RUNTIME_DIR}/shared/runtime_init.cpp
+        ${A5_RUNTIME_DIR}/shared/shared_memory.cpp
+        ${A5_RUNTIME_DIR}/shared/tensormap.cpp
+        ${A5_RUNTIME_DIR}/runtime_core.cpp
+        ${A5_RUNTIME_DIR}/ring_buffer.cpp
+        ${A5_RUNTIME_DIR}/orchestrator.cpp
         ${A5_RUNTIME_DIR}/scheduler/scheduler.cpp
+        ${A5_RUNTIME_DIR}/scheduler/scheduler_cold_path.cpp
+        ${A5_RUNTIME_DIR}/scheduler/scheduler_dispatch.cpp
+        ${A5_RUNTIME_DIR}/scheduler/scheduler_completion.cpp
+        ${SIMPLER_SRC}/common/tensormap_and_ringbuffer/aicpu/scheduler_failure.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/aicpu_device_config.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_run_result_base_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/dep_gen_collector_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/platform_entry_args.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/platform_aicpu_affinity.cpp
+        ${CMAKE_SOURCE_DIR}/support/device_time_stub.cpp
     DEFINES SIMPLER_DFX=0
     COMPILE_OPTIONS -ffunction-sections -fdata-sections
     TIMEOUT 20)
