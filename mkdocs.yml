@@ -115,6 +115,8 @@ nav:
       - Execution Model: execution-model.md
       - Chip-Level Architecture: chip-level-arch.md
       - Hierarchical Level Runtime: hierarchical-level-runtime.md
+      - Worker topology: worker-topology.md
+      - Worker 拓扑: zh-cn/worker-topology.md
       - Task Flow: task-flow.md
       - Run Pipeline and the KernelLaunch Stream: run-pipeline.md
       - Buffer Memory Model: buffer-abi.md

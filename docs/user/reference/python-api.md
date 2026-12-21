@@ -22,6 +22,13 @@ from simpler.task_interface import (
 from simpler_setup import KernelCompiler, SceneTestCase, scene_test
 ```
 
+## `WorkerSpec` and `WorkerTopology`
+
+Use `from simpler import WorkerSpec, WorkerTopology` to declare a tree and
+inspect the `WorkerTopology` returned by `spec.resolve()`. See
+[Worker topology](../../worker-topology.md) for placement, IDs and examples.
+Resolution is independent of the `Worker` execution API below.
+
 ## `Worker`
 
 ```python

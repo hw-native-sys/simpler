@@ -26,6 +26,7 @@ from ipaddress import IPv4Address
 from typing import Any, TypeVar
 
 from ._runtime_env import RuntimeEnvFields
+from ._worker_tree import resolve_hosts
 from .mpi_direct_cleanup import (
     SUPERVISOR_EXIT_GRACE_S,
     MpiDirectCleanupReport,
@@ -60,16 +61,6 @@ _restart_required = False
 _retained_progress: list[_L3SchedulerProgress] = []
 
 
-def _source_address(peer: str) -> str | None:
-    """Ask the kernel for the route's source address without sending a packet."""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        try:
-            probe.connect((peer, 9))
-        except OSError:
-            return None
-        return str(probe.getsockname()[0])
-
-
 def _resolve_placement(
     device_ids: Sequence[int],
     device_ips: Sequence[str | None] | None,
@@ -81,22 +72,12 @@ def _resolve_placement(
         raise ValueError("device_ids must contain non-negative int32 values")
     controller = str(IPv4Address(controller_host)) if controller_host is not None else None
     addresses = _normalize_device_ips(device_ips, len(devices))
-    routes = {
-        ip: _source_address(ip)
-        for ip in dict.fromkeys(addresses + tuple(ip for _, ip in subworkers))
-        if ip is not None and ip != controller and not IPv4Address(ip).is_loopback
-    }
-    peers = {ip: source for ip, source in routes.items() if ip != source}
-    if controller is None:
-        sources = set(peers.values())
-        if None in sources:
-            raise ValueError("cannot select a route to every remote host; set controller_host explicitly")
-        if len(sources) > 1:
-            raise ValueError("remote hosts use different local addresses; set controller_host explicitly")
-        controller = next(iter(sources), None) or "127.0.0.1"
+    controller, hosts = resolve_hosts(
+        addresses + tuple(ip for _, ip in subworkers), controller, field="controller_host"
+    )
 
     def host(ip: str | None) -> str:
-        return ip if ip is not None and ip in peers else controller
+        return hosts.get(ip, controller) if ip is not None else controller
 
     placement = [(host(ip), device) for device, ip in zip(devices, addresses)]
     return controller, placement, tuple((sub_id, host(ip)) for sub_id, ip in subworkers)
