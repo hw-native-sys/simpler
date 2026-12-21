@@ -352,9 +352,14 @@ inline uint32_t advance_seen_epoch_base(std::vector<uint32_t> &seen, uint32_t &s
     return run_base;
 }
 
-inline bool percounter_fold_dependency_tasks(
-    std::vector<TaskInput> &tasks, std::vector<std::vector<int32_t>> &rows, std::vector<int64_t> &folded
+// Flat-storage control folding: unmodified tasks keep their original fanin_ids pointers,
+// while modified consumers store merged rows in fanin_storage. Caller must keep both
+// original fanin buffers and fanin_storage alive while tasks are read.
+inline bool percounter_fold_dependency_tasks_flat(
+    std::vector<TaskInput> &tasks, std::vector<int32_t> &fanin_storage, std::vector<int64_t> &folded
 ) {
+    fanin_storage.clear();
+    folded.clear();
     const size_t count = tasks.size();
     const auto is_control = [](const TaskInput &task) {
         return !task.inline_completed && task.graph_invocation < 0 && task.active_mask == 0 && task.block_num == 1 &&
@@ -362,72 +367,214 @@ inline bool percounter_fold_dependency_tasks(
     };
     if (std::none_of(tasks.begin(), tasks.end(), is_control)) return true;
 
-    // Validate edges and check whether any control task has <= 1 distinct active
-    // consumer before materializing per-task fanin rows. If every control task is
-    // shared by >= 2 consumers (e.g., phase-fence barriers), no task can fold.
-    constexpr uint32_t kNoConsumer = UINT32_MAX;
-    constexpr uint32_t kMultiConsumer = UINT32_MAX - 1;
-    struct FoldControlScratch {
+    struct FlatFoldScratch {
         std::vector<uint8_t> is_ctrl;
         std::vector<uint32_t> control_ids;
-        std::vector<uint32_t> first_consumer;
+        std::vector<uint32_t> ctrl_slot;
+        std::vector<uint32_t> consumer_count;
+        std::vector<uint32_t> consumer_xor;
+        std::vector<uint32_t> seen_mark;
+        std::vector<uint8_t> active;
+        std::vector<uint8_t> queued;
+        std::vector<uint32_t> pending;
+        std::vector<size_t> row_offset;
+        std::vector<uint32_t> row_count;
+        std::vector<uint32_t> modified_consumers;
+        std::vector<int32_t> merged;
+        std::vector<int32_t> affected;
     };
-    static BoundedScratchPool<FoldControlScratch> fold_scratch_pool;
-    BoundedScratchLease<FoldControlScratch> fold_lease(fold_scratch_pool);
-    auto &is_ctrl = fold_lease.item->is_ctrl;
-    auto &control_ids = fold_lease.item->control_ids;
-    auto &first_consumer = fold_lease.item->first_consumer;
-    is_ctrl.assign(count, 0);
-    control_ids.clear();
+    static BoundedScratchPool<FlatFoldScratch> flat_fold_scratch_pool;
+    BoundedScratchLease<FlatFoldScratch> lease(flat_fold_scratch_pool);
+    auto &s = *lease.item;
+
+    s.is_ctrl.assign(count, 0);
+    s.control_ids.clear();
+    s.ctrl_slot.assign(count, UINT32_MAX);
+    uint32_t ctrl_count = 0;
     for (size_t id = 0; id < count; ++id) {
         if (is_control(tasks[id])) {
-            is_ctrl[id] = 1;
-            control_ids.push_back(static_cast<uint32_t>(id));
+            s.is_ctrl[id] = 1;
+            s.ctrl_slot[id] = ctrl_count++;
+            s.control_ids.push_back(static_cast<uint32_t>(id));
         }
     }
-    first_consumer.assign(count, kNoConsumer);
+
+    s.consumer_count.assign(ctrl_count, 0);
+    s.consumer_xor.assign(ctrl_count, 0);
+    s.seen_mark.assign(ctrl_count, 0);
+    uint32_t mark_epoch = 0;
+    const auto next_mark_epoch = [&]() -> uint32_t {
+        if (++mark_epoch == 0) {
+            std::fill(s.seen_mark.begin(), s.seen_mark.end(), 0U);
+            mark_epoch = 1;
+        }
+        return mark_epoch;
+    };
+
     for (size_t id = 0; id < count; ++id) {
         const auto &task = tasks[id];
         if (task.inline_completed) continue;
         if (task.fanin_count < 0 || (task.fanin_count > 0 && task.fanin_ids == nullptr)) return false;
+        if (task.fanin_count == 0) continue;
         const auto consumer_id = static_cast<uint32_t>(id);
+        const uint32_t epoch = next_mark_epoch();
         for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
             const int32_t producer = task.fanin_ids[edge];
             if (producer < 0 || static_cast<size_t>(producer) >= id) return false;
-            if (!is_ctrl[static_cast<size_t>(producer)]) continue;
-            uint32_t &slot = first_consumer[static_cast<size_t>(producer)];
-            if (slot == kNoConsumer) {
-                slot = consumer_id;
-            } else if (slot != consumer_id) {
-                slot = kMultiConsumer;
-            }
+            const uint32_t cs = s.ctrl_slot[static_cast<size_t>(producer)];
+            if (cs == UINT32_MAX || s.seen_mark[cs] == epoch) continue;
+            s.seen_mark[cs] = epoch;
+            ++s.consumer_count[cs];
+            s.consumer_xor[cs] ^= consumer_id;
         }
     }
-    const bool any_foldable = std::any_of(control_ids.begin(), control_ids.end(), [&](uint32_t id) {
-        return first_consumer[id] != kMultiConsumer;
+
+    const bool any_foldable = std::any_of(s.consumer_count.begin(), s.consumer_count.end(), [](uint32_t consumers) {
+        return consumers <= 1;
     });
     if (!any_foldable) return true;
 
-    // Materialize the complete active fanin table so callers that swap `rows`
-    // into phase storage (e.g. build_graph_phase) keep valid pointers for every task.
-    rows.resize(count);
-    std::vector<bool> active(count), controls(count);
+    s.active.resize(count);
+    s.queued.assign(count, 0);
+    s.pending.clear();
     for (size_t id = 0; id < count; ++id) {
-        const auto &task = tasks[id];
-        active[id] = !task.inline_completed;
-        controls[id] = is_ctrl[id] != 0;
-        if (!active[id] || task.fanin_count == 0) continue;
-        rows[id].assign(task.fanin_ids, task.fanin_ids + task.fanin_count);
+        s.active[id] = static_cast<uint8_t>(!tasks[id].inline_completed);
     }
-    folded = scheduler_fold_control_fanin(rows, active, controls, CHIP_MAX_FANIN);
+    for (const uint32_t ref : s.control_ids) {
+        s.queued[ref] = 1;
+        s.pending.push_back(ref);
+    }
+
+    constexpr size_t kUnmodifiedRow = SIZE_MAX;
+    s.row_offset.assign(count, kUnmodifiedRow);
+    s.row_count.assign(count, 0);
+    s.modified_consumers.clear();
+
+    struct RowSlice {
+        const int32_t *data;
+        size_t len;
+    };
+    const auto row_slice = [&](uint32_t id) -> RowSlice {
+        if (s.row_offset[id] == kUnmodifiedRow) {
+            return {tasks[id].fanin_ids, static_cast<size_t>(tasks[id].fanin_count)};
+        }
+        const uint32_t len = s.row_count[id];
+        return {len == 0 ? nullptr : fanin_storage.data() + s.row_offset[id], len};
+    };
+    const auto add_row_consumers = [&](uint32_t consumer_id, const int32_t *row, size_t len) {
+        if (len == 0) return;
+        const uint32_t epoch = next_mark_epoch();
+        for (size_t i = 0; i < len; ++i) {
+            const uint32_t cs = s.ctrl_slot[static_cast<size_t>(row[i])];
+            if (cs == UINT32_MAX || s.seen_mark[cs] == epoch) continue;
+            s.seen_mark[cs] = epoch;
+            ++s.consumer_count[cs];
+            s.consumer_xor[cs] ^= consumer_id;
+        }
+    };
+    const auto remove_row_consumers = [&](uint32_t consumer_id, const int32_t *row, size_t len) {
+        if (len == 0) return;
+        const uint32_t epoch = next_mark_epoch();
+        for (size_t i = 0; i < len; ++i) {
+            const uint32_t cs = s.ctrl_slot[static_cast<size_t>(row[i])];
+            if (cs == UINT32_MAX || s.seen_mark[cs] == epoch) continue;
+            s.seen_mark[cs] = epoch;
+            --s.consumer_count[cs];
+            s.consumer_xor[cs] ^= consumer_id;
+        }
+    };
+    const auto enqueue = [&](uint32_t ref) {
+        if (s.active[ref] && s.is_ctrl[ref] && !s.queued[ref]) {
+            s.queued[ref] = 1;
+            s.pending.push_back(ref);
+        }
+    };
+
+    size_t pending_head = 0;
+    while (pending_head < s.pending.size()) {
+        const uint32_t ref = s.pending[pending_head++];
+        s.queued[ref] = 0;
+        const uint32_t ref_cs = s.ctrl_slot[ref];
+        if (!s.active[ref] || ref_cs == UINT32_MAX || s.consumer_count[ref_cs] > 1) continue;
+        const uint32_t consumer = s.consumer_count[ref_cs] == 0 ? UINT32_MAX : s.consumer_xor[ref_cs];
+
+        if (consumer != UINT32_MAX) {
+            const RowSlice consumer_row = row_slice(consumer);
+            const RowSlice ref_row = row_slice(ref);
+            s.merged.clear();
+            s.merged.reserve(consumer_row.len + ref_row.len);
+            for (size_t i = 0; i < consumer_row.len; ++i) {
+                const int32_t producer = consumer_row.data[i];
+                if (producer != static_cast<int32_t>(ref)) s.merged.push_back(producer);
+            }
+            if (ref_row.len != 0) s.merged.insert(s.merged.end(), ref_row.data, ref_row.data + ref_row.len);
+            std::sort(s.merged.begin(), s.merged.end());
+            s.merged.erase(std::unique(s.merged.begin(), s.merged.end()), s.merged.end());
+            if (s.merged.size() > CHIP_MAX_FANIN) continue;
+        }
+
+        s.affected.clear();
+        const RowSlice ref_row = row_slice(ref);
+        if (ref_row.len != 0) {
+            s.affected.insert(s.affected.end(), ref_row.data, ref_row.data + ref_row.len);
+            remove_row_consumers(ref, ref_row.data, ref_row.len);
+        }
+        if (consumer != UINT32_MAX) {
+            const RowSlice consumer_row = row_slice(consumer);
+            if (consumer_row.len != 0) {
+                s.affected.insert(s.affected.end(), consumer_row.data, consumer_row.data + consumer_row.len);
+                remove_row_consumers(consumer, consumer_row.data, consumer_row.len);
+            }
+            const size_t new_offset = fanin_storage.size();
+            fanin_storage.insert(fanin_storage.end(), s.merged.begin(), s.merged.end());
+            if (s.row_offset[consumer] == kUnmodifiedRow) s.modified_consumers.push_back(consumer);
+            s.row_offset[consumer] = new_offset;
+            s.row_count[consumer] = static_cast<uint32_t>(s.merged.size());
+            add_row_consumers(consumer, s.merged.data(), s.merged.size());
+            enqueue(consumer);
+        }
+        s.active[ref] = 0;
+        s.row_offset[ref] = 0;
+        s.row_count[ref] = 0;
+        folded.push_back(static_cast<int64_t>(ref));
+        for (const int32_t producer : s.affected)
+            enqueue(static_cast<uint32_t>(producer));
+    }
+
     if (folded.empty()) return true;
-    for (size_t id = 0; id < count; ++id) {
-        if (!active[id]) continue;
-        tasks[id].fanin_count = static_cast<int32_t>(rows[id].size());
-        tasks[id].fanin_ids = rows[id].empty() ? nullptr : rows[id].data();
+    for (const uint32_t consumer : s.modified_consumers) {
+        const uint32_t len = s.row_count[consumer];
+        tasks[consumer].fanin_count = static_cast<int32_t>(len);
+        tasks[consumer].fanin_ids = len == 0 ? nullptr : fanin_storage.data() + s.row_offset[consumer];
     }
-    for (const int64_t id : folded)
-        tasks[id].inline_completed = true;
+    for (const int64_t id : folded) {
+        auto &task = tasks[static_cast<size_t>(id)];
+        task.fanin_count = 0;
+        task.fanin_ids = nullptr;
+        task.inline_completed = true;
+    }
+    return true;
+}
+
+// Materializes a complete owned per-task fanin table when any control task folds so
+// callers that swap `rows` into phase storage keep valid pointers for every active task.
+inline bool percounter_fold_dependency_tasks(
+    std::vector<TaskInput> &tasks, std::vector<std::vector<int32_t>> &rows, std::vector<int64_t> &folded
+) {
+    std::vector<int32_t> flat_storage;
+    if (!percounter_fold_dependency_tasks_flat(tasks, flat_storage, folded)) return false;
+    if (folded.empty()) return true;
+    rows.clear();
+    rows.resize(tasks.size());
+    for (size_t id = 0; id < tasks.size(); ++id) {
+        if (tasks[id].inline_completed) continue;
+        if (tasks[id].fanin_count > 0) {
+            rows[id].assign(tasks[id].fanin_ids, tasks[id].fanin_ids + tasks[id].fanin_count);
+            tasks[id].fanin_ids = rows[id].data();
+        } else {
+            tasks[id].fanin_ids = nullptr;
+        }
+    }
     return true;
 }
 
@@ -455,20 +602,33 @@ inline bool build_tables(
     }
     auto *control = region_at<PercounterControl>(base, layout.control_offset);
     auto *sinks = region_at<uint64_t>(base, layout.sinks_offset);
-    std::vector<uint8_t> consumed(tasks.size(), 0);
-    for (size_t id = 0; id < tasks.size(); ++id) {
-        const auto &task = tasks[id];
-        if (task.inline_completed) continue;
-        if (task.fanin_count < 0 || (task.fanin_count != 0 && task.fanin_ids == nullptr)) return false;
-        for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
-            const int32_t producer = task.fanin_ids[edge];
-            if (producer < 0 || static_cast<size_t>(producer) >= id) return false;
-            consumed[producer] = 1;
+    const auto validate_edges = [&](auto &&record_producer) {
+        for (size_t id = 0; id < tasks.size(); ++id) {
+            const auto &task = tasks[id];
+            if (task.inline_completed) continue;
+            if (task.fanin_count < 0 || (task.fanin_count != 0 && task.fanin_ids == nullptr)) return false;
+            for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
+                const int32_t producer = task.fanin_ids[edge];
+                if (producer < 0 || static_cast<size_t>(producer) >= id) return false;
+                record_producer(producer);
+            }
         }
-    }
-    if (graph.invocation_count == 0)
+        return true;
+    };
+    if (graph.invocation_count != 0) {
+        if (!validate_edges([](int32_t) {})) return false;
+    } else {
+        static BoundedScratchPool<std::vector<uint8_t>> consumed_pool;
+        BoundedScratchLease<std::vector<uint8_t>> consumed_lease(consumed_pool);
+        auto &consumed = *consumed_lease.item;
+        consumed.assign(tasks.size(), 0);
+        if (!validate_edges([&](int32_t producer) {
+                consumed[producer] = 1;
+            }))
+            return false;
         for (size_t id = 0; id < tasks.size(); ++id)
             if (!tasks[id].inline_completed && !consumed[id]) sinks[control->sink_count++] = id;
+    }
 
     auto *templates = region_at<PercounterGraphTemplate>(base, layout.graph_templates_offset);
     for (size_t i = 0; i < graph.template_count; ++i)

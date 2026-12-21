@@ -47,6 +47,68 @@ inline void apply_ordinary_placement(
     phases = std::move(replanned);
 }
 
+inline void apply_ordinary_placement_skeleton(
+    const std::vector<TaskInput> &outer, const std::vector<uint32_t> &positions, std::vector<CalendarPhase> &phases
+) {
+    if (positions.empty()) return;
+    struct PlacementSkeletonScratch {
+        std::vector<uint32_t> counts;
+        std::vector<uint32_t> write_cursor;
+        std::vector<uint32_t> flat_ids;
+    };
+    static BoundedScratchPool<PlacementSkeletonScratch> placement_scratch_pool;
+    BoundedScratchLease<PlacementSkeletonScratch> lease(placement_scratch_pool);
+    auto &s = *lease.item;
+
+    const size_t phase_count = phases.size();
+    s.counts.assign(phase_count, 0);
+    size_t total_placed = 0;
+    for (uint32_t task = 0; task < positions.size(); ++task) {
+        const uint32_t target = positions[task];
+        if (target != UINT32_MAX) {
+            ++s.counts[target];
+            ++total_placed;
+        }
+    }
+    s.write_cursor.resize(phase_count);
+    uint32_t running = 0;
+    for (size_t p = 0; p < phase_count; ++p) {
+        s.write_cursor[p] = running;
+        running += s.counts[p];
+    }
+    s.flat_ids.resize(total_placed);
+    for (uint32_t task = 0; task < positions.size(); ++task) {
+        const uint32_t target = positions[task];
+        if (target != UINT32_MAX) s.flat_ids[s.write_cursor[target]++] = task;
+    }
+
+    std::vector<CalendarPhase> replanned;
+    replanned.reserve(phase_count);
+    uint32_t begin = 0;
+    for (size_t phase = 0; phase < phase_count; ++phase) {
+        const uint32_t count = s.counts[phase];
+        if (phases[phase].invocation >= 0) {
+            replanned.push_back(std::move(phases[phase]));
+        } else if (count != 0) {
+            auto &dst = replanned.emplace_back();
+            dst.invocation = -1;
+            dst.phase_exit_sync = phases[phase].phase_exit_sync;
+            dst.allow_cross_group_handoffs = phases[phase].allow_cross_group_handoffs;
+            dst.materialized = false;
+            dst.task_ids.assign(s.flat_ids.begin() + begin, s.flat_ids.begin() + begin + count);
+            dst.skeleton_task_count = count;
+            size_t rows = 0;
+            for (uint32_t id : dst.task_ids) {
+                const auto &task = outer[id];
+                if (!task.inline_completed) rows += static_cast<size_t>(task.block_num) * task.subtask_count;
+            }
+            dst.execution_rows = rows;
+        }
+        begin += count;
+    }
+    phases = std::move(replanned);
+}
+
 inline uint64_t score_ordinary_phase(
     const CalendarPhase &phase, uint32_t clusters, const std::vector<CalendarRowCost> &costs,
     const CalendarPlan *trained = nullptr

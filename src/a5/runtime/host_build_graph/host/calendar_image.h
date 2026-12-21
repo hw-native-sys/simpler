@@ -47,6 +47,7 @@ struct RangeCalendarImage {
         WaitKind kind;
         uint32_t index;
         uint32_t target;
+        bool inlined{false};
     };
 
     struct DispatchPatch {
@@ -55,6 +56,7 @@ struct RangeCalendarImage {
         bool graph_body;
         uint32_t role;
         uint32_t replica_stride;
+        uint32_t inline_wait_index{UINT32_MAX};
     };
 
     struct ExtraPatch {
@@ -136,6 +138,16 @@ bool build_cached_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
     uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache,
     uint64_t outer_plan_uid = 0
+);
+
+enum class RangeCalendarLookupStatus : uint8_t { HIT, MISS, ERROR };
+
+// Validate phase dimensions and look up a reusable full RangeCalendarImage without
+// requiring `phase->tasks` or `phase->fanins` to be materialized on a cache hit.
+RangeCalendarLookupStatus lookup_cached_range_calendar(
+    const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
+    uint32_t clusters, std::shared_ptr<const RangeCalendarImage> *out_cached,
+    const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache, uint64_t outer_plan_uid
 );
 
 // Zero-copy variant shared by both ordinary and Graph submissions:

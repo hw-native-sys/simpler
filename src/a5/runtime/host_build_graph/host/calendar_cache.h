@@ -309,6 +309,22 @@ extract_outer_graph_slots(const std::vector<CalendarPhase> &phases, const GraphP
     return slots;
 }
 
+inline bool outer_graph_slots_match(
+    const std::vector<OuterGraphSlot> &expected, const std::vector<CalendarPhase> &phases, const GraphPlanInput &graph
+) {
+    size_t idx = 0;
+    for (uint32_t p = 0; p < phases.size(); ++p) {
+        const auto inv = phases[p].invocation;
+        if (inv < 0) continue;
+        const int64_t shell_id = (static_cast<size_t>(inv) < graph.invocation_count && graph.invocations != nullptr) ?
+                                     graph.invocations[inv].shell_task_id :
+                                     -1;
+        if (idx >= expected.size() || expected[idx] != OuterGraphSlot{p, shell_id}) return false;
+        ++idx;
+    }
+    return idx == expected.size();
+}
+
 // Top-level outer calendar plan owned by one CallConfig.outer_calendar_hash bucket.
 // Captures the complete outer phase skeleton (including fixed Graph invocation slots
 // and cross-phase ordinary task membership) plus immutable CalendarPlans for every
@@ -437,10 +453,28 @@ struct CachedRangeCalendar {
         uint64_t outer_plan_uid{0};
         std::vector<uint64_t> phase_plan_uids;
 
+        template <typename PhaseUidAt>
+        bool matches(
+            uint32_t other_clusters, bool other_allow_cross_group_handoffs, bool other_pmu_enabled,
+            uint64_t other_outer_plan_uid, size_t phase_count, PhaseUidAt &&phase_uid_at
+        ) const {
+            if (clusters != other_clusters || allow_cross_group_handoffs != other_allow_cross_group_handoffs ||
+                pmu_enabled != other_pmu_enabled || outer_plan_uid != other_outer_plan_uid ||
+                phase_plan_uids.size() != phase_count)
+                return false;
+            for (size_t i = 0; i < phase_count; ++i) {
+                if (phase_plan_uids[i] != phase_uid_at(i)) return false;
+            }
+            return true;
+        }
+
         bool operator==(const RangeImageKey &other) const {
-            return clusters == other.clusters && allow_cross_group_handoffs == other.allow_cross_group_handoffs &&
-                   pmu_enabled == other.pmu_enabled && outer_plan_uid == other.outer_plan_uid &&
-                   phase_plan_uids == other.phase_plan_uids;
+            return matches(
+                other.clusters, other.allow_cross_group_handoffs, other.pmu_enabled, other.outer_plan_uid,
+                other.phase_plan_uids.size(), [&](size_t i) {
+                    return other.phase_plan_uids[i];
+                }
+            );
         }
         bool operator!=(const RangeImageKey &other) const { return !(*this == other); }
     };
@@ -667,6 +701,8 @@ inline void copy_calendar_phase_deep(const CalendarPhase &source, CalendarPhase 
     dest.tasks = source.tasks;
     dest.fanins = source.fanins;
     calendar_phase_detail::bind_fanins(dest);
+    dest.skeleton_task_count = dest.tasks.size();
+    dest.materialized = true;
 }
 
 inline bool read_sampled_phase_costs(
