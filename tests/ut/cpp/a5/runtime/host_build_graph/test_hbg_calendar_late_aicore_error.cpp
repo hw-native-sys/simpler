@@ -29,6 +29,7 @@
 // with simulated registers. FailedInitBarrier holds back the last participant
 // until the first has returned from the timed wait.
 #include "aicpu/aicpu_device_config.h"
+#include "aicpu/hbg_execution_image.h"
 #include "aicpu/native_invocation_entry.h"
 #include "common/host_build_graph/hbg_urma_shutdown_fixture.h"
 #include "common/native_invocation_evidence.h"
@@ -702,6 +703,91 @@ TEST_F(FailedInitBarrier, NonLastParticipantExitsBoundedlyWithUrmaBeforeLastArri
     run_non_last_timeout_case(true);
 }
 
+struct CalendarLaunchWorkspace {
+    simpler::percounter::PercounterControl control;
+    pto2::resident::AsyncSdmaSubmissionGuard guard;
+    pto2::resident::AsyncGroupData groups[PLATFORM_CORES_PER_BLOCKDIM];
+    DeferredCompletionEntry entries[PLATFORM_CORES_PER_BLOCKDIM * simpler::percounter::PERCOUNTER_ASYNC_CAPACITY];
+};
+
+struct alignas(128) PacketCalendar {
+    simpler::percounter::CalendarLaunch launch;
+    simpler::percounter::CalendarSink sink;
+    alignas(64) simpler::percounter::CalendarRangeHeader calendar;
+    simpler::percounter::CalendarLane lanes[PLATFORM_CORES_PER_BLOCKDIM];
+    uint64_t notify_slot;
+
+    void init(uint64_t argument_base_field, uint32_t &done, uint64_t target) {
+        launch.workspace_bytes = sizeof(CalendarLaunchWorkspace);
+        launch.sdma_guards_offset = offsetof(CalendarLaunchWorkspace, guard);
+        launch.async_groups_offset = offsetof(CalendarLaunchWorkspace, groups);
+        launch.async_entries_offset = offsetof(CalendarLaunchWorkspace, entries);
+        launch.argument_base_field = argument_base_field;
+        launch.sink_count = 1;
+        notify_slot = reinterpret_cast<uint64_t>(&done);
+        sink = {notify_slot, target};
+        calendar.worker_count = PLATFORM_CORES_PER_BLOCKDIM;
+        calendar.lanes_offset = offsetof(PacketCalendar, lanes) - offsetof(PacketCalendar, calendar);
+        calendar.notify_slots_offset = offsetof(PacketCalendar, notify_slot) - offsetof(PacketCalendar, calendar);
+        calendar.notify_slots_count = 1;
+        launch.calendar_bytes = sizeof(PacketCalendar) - offsetof(PacketCalendar, calendar);
+        calendar.source_bytes = calendar.execution_bytes = launch.calendar_bytes;
+    }
+};
+static_assert(offsetof(PacketCalendar, calendar) == simpler::percounter::CalendarLaunch::rows_offset(1));
+
+TEST(CalendarLaunchBinding, RestoresWorkspaceAndBorrowsCalendarAndSinks) {
+    using namespace simpler::percounter;
+    CalendarLaunchWorkspace workspace{};
+    struct Packet {
+        ChipTaskStorage task;
+        PacketCalendar data;
+    } packet{};
+    SharedMemoryHeader header{};
+    header.tasks.initial_storage = &packet.task;
+    Runtime runtime;
+    runtime.set_gm_sm_ptr(&header);
+    runtime.set_worker_count(PLATFORM_CORES_PER_BLOCKDIM);
+    runtime.dev.host_total_tasks = 1;
+    runtime.dev.sm_image_bytes = sizeof(header) + sizeof(packet);
+    runtime.dev.image_section.bytes =
+        sizeof(HbgExecutionImage) + runtime.dev.sm_image_bytes + sizeof(HbgImageReference);
+    auto &bootstrap = runtime.dev.scheduler_bootstrap;
+    bootstrap.packet_calendar_offset = sizeof(header) + offsetof(Packet, data);
+    bootstrap.packet_requires_mix_init = 1;
+    uint32_t done = 0;
+    packet.data.init(reinterpret_cast<uint64_t>(&header.tasks.initial_storage), done, 1);
+    auto &launch = packet.data.launch;
+    std::array<uint8_t, sizeof(packet)> original{};
+    std::memcpy(original.data(), &packet, sizeof(packet));
+
+    std::memset(static_cast<void *>(&workspace), 0xa5, sizeof(workspace));
+    auto *control = &workspace.control;
+    ASSERT_TRUE(bind_calendar_launch(&runtime, control));
+    EXPECT_EQ(control->lane_error, 0U);
+    EXPECT_EQ(workspace.guard.word, 0U);
+    EXPECT_EQ(control->requires_mix_init, 1U);
+    EXPECT_EQ(control->argument_base_field, launch.argument_base_field);
+    ASSERT_EQ(calendar_header_at(control), &packet.data.calendar);
+    EXPECT_TRUE(validate_calendar_static_header(&runtime, control));
+    ASSERT_EQ(control->sink_count, 1U);
+    ASSERT_EQ(control->packet_sinks, reinterpret_cast<uint64_t>(&packet.data.sink));
+    const CalendarSinks sinks(control);
+    EXPECT_FALSE(percounter_task_published(sinks[0]));
+    done = 1;
+    EXPECT_TRUE(percounter_task_published(sinks[0]));
+    EXPECT_EQ(std::memcmp(original.data(), &packet, sizeof(packet)), 0);
+
+    --runtime.dev.sm_image_bytes;
+    EXPECT_FALSE(bind_calendar_launch(&runtime, control));
+    ++runtime.dev.sm_image_bytes;
+    --bootstrap.packet_calendar_offset;
+    EXPECT_FALSE(bind_calendar_launch(&runtime, control));
+    ++bootstrap.packet_calendar_offset;
+    launch.sdma_guards_offset = 0;
+    EXPECT_FALSE(bind_calendar_launch(&runtime, control));
+}
+
 struct alignas(128) OneshotMockImage {
     static constexpr int32_t kWorkers = 3;
     simpler::percounter::PercounterControl control{};
@@ -791,6 +877,11 @@ protected:
 
     void start(int participants, bool with_urma = false) {
         prepare(participants, with_urma);
+        start_prepared();
+    }
+
+    void start_prepared() {
+        const int participants = runtime.dev.aicpu_thread_num;
         ASSERT_EQ(aicpu_begin_native_invocation(participants, reinterpret_cast<uint64_t>(&result_storage)), 0);
         std::future<int> peer;
         if (participants == 2)
@@ -1170,6 +1261,124 @@ TEST_F(OneshotRun, OneshotLaneErrorBroadcastsExitToUnblockPeersAndIsolatesSilent
     const auto terminal = finish(rc, peer_rc);
     EXPECT_EQ(terminal.state, DeviceRunTerminalState::Failed);
     EXPECT_EQ(terminal.code, -SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+}
+
+TEST_F(OneshotRun, AbortedLaunchRetainsPacketUntilLateAckThenReusesItForNextSubmission) {
+    using namespace simpler::percounter;
+    CalendarLaunchWorkspace workspace{};
+    auto &control = workspace.control;
+    struct Packet {
+        std::array<uint8_t, HBG_IMAGE_ALIGNMENT - sizeof(HbgExecutionImage)> padding{};
+        HbgExecutionImage section{};
+        SharedMemoryHeader header{};
+        ChipTaskStorage tasks[2]{};
+        uint64_t arguments[HBG_SNAPSHOT_HEADER_BYTES / sizeof(uint64_t)]{};
+        PacketCalendar data{};
+        HbgImageReference ref{};
+    } first, next;
+    auto submit = [&](Packet &packet, int participants, uint64_t argument, uint32_t &done, uint64_t target) {
+        prepare(participants);
+        runtime.publish_scheduler_bootstrap(
+            SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&control),
+            reinterpret_cast<uint64_t>(&lifecycle), reinterpret_cast<uint64_t>(control.rejected_exit)
+        );
+        runtime.dev.scheduler_bootstrap.packet_calendar_offset = offsetof(Packet, data) - offsetof(Packet, header);
+        packet.header.tasks.total_tasks = 2;
+        packet.arguments[0] = argument;
+        packet.tasks[0].payload.scalar_count = 1;
+        packet.tasks[0].payload.bind_regions(nullptr, packet.arguments, nullptr);
+        packet.section = {
+            reinterpret_cast<uint64_t>(&header_storage), offsetof(Packet, ref) - offsetof(Packet, header),
+            sizeof(packet.header), 1
+        };
+        packet.ref = {reinterpret_cast<uint64_t>(&header_storage.tasks.initial_storage), sizeof(packet.header)};
+        packet.data.init(packet.ref.device_field_address, done, target);
+        runtime.dev.host_total_tasks = packet.header.tasks.total_tasks;
+        runtime.dev.sm_image_bytes = packet.section.bytes;
+        runtime.dev.image_section.bytes = sizeof(packet.section) + packet.section.bytes + sizeof(packet.ref);
+        const auto maintain = [](const void *, size_t) {};
+        ASSERT_EQ(
+            restore_calendar_execution_image(&packet.section, runtime.dev.image_section.bytes, maintain, maintain), 0
+        );
+        ASSERT_EQ(header_storage.tasks.initial_storage, packet.tasks);
+        ASSERT_EQ(header_storage.tasks.initial_storage[0].payload.scalar_data(), packet.arguments);
+        ASSERT_NO_FATAL_FAILURE(start_prepared());
+        ASSERT_EQ(done, 0u);
+    };
+    const auto check_reader = [&](const Packet &packet, uint32_t &done, uint64_t target) {
+        const auto *calendar = calendar_header_at(&control);
+        ASSERT_EQ(calendar, &packet.data.calendar);
+        ASSERT_EQ(calendar->notify_slots_count, 1u);
+        EXPECT_EQ(percounter_calendar_slots(*calendar)[0], reinterpret_cast<uint64_t>(&done));
+        ASSERT_EQ(control.sink_count, 1u);
+        ASSERT_EQ(control.packet_sinks, reinterpret_cast<uint64_t>(&packet.data.sink));
+        const auto sink = CalendarSinks(&control)[0];
+        ASSERT_EQ(sink.address, reinterpret_cast<uint64_t>(&done));
+        EXPECT_EQ(sink.target, target);
+        EXPECT_EQ(percounter_task_published(sink), done >= target);
+    };
+
+    uint32_t first_done = 99;
+    ASSERT_NO_FATAL_FAILURE(submit(first, 2, 17, first_done, 1));
+    first_done = 1;
+    control.lane_error = static_cast<uint64_t>(SchedulerGraphResult::ASYNC_COMPLETION_INVALID);
+    ack(0);
+    const int owner_rc = executor.run(&runtime);
+    ASSERT_EQ(owner_rc, -SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    ASSERT_TRUE(exited());
+    const uint32_t exit_word = lifecycle;
+    const uint64_t deadline = executor.aicore_lifecycle_.oneshot_teardown_deadline();
+    ASSERT_NE(deadline, 0u);
+    ASSERT_EQ(aicpu_finish_native_invocation(0, owner_rc), 0);
+
+    const auto release_word = [&](int worker) {
+        return __atomic_load_n(&runtime.get_teardown_gates()[worker].post_close_release, __ATOMIC_ACQUIRE);
+    };
+    ack(1);
+    auto reader = std::async(std::launch::async, [&] {
+        // The first retirement pass releases worker 1 only after the shared deadline expires.
+        while (release_word(1) != exit_word)
+            std::this_thread::yield();
+        EXPECT_EQ(release_word(2), 0u);
+        EXPECT_EQ(
+            __atomic_load_n(header_storage.tasks.initial_storage[0].payload.scalar_data(), __ATOMIC_ACQUIRE), 17u
+        );
+        check_reader(first, first_done, 1);
+        ack(2);
+    });
+    auto peer = std::async(std::launch::async, [&] {
+        g_run_clock = [deadline] {
+            return deadline + 1;
+        };
+        const int rc = executor.run(&runtime);
+        EXPECT_TRUE(executor.aicore_lifecycle_.cores_retired());
+        EXPECT_TRUE(executor.completion_gate_.claim_cleanup());
+        executor.deinit(&runtime);
+        executor.handoff_run_terminal();
+        return aicpu_finish_native_invocation(1, rc);
+    });
+    aicpu_wait_for_native_invocation_callbacks();
+    EXPECT_EQ(release_word(2), exit_word);
+    __atomic_store_n(first.arguments, 0, __ATOMIC_RELEASE);
+    reader.get();
+    EXPECT_EQ(peer.get(), owner_rc);
+    EXPECT_EQ(device_run_result_terminal(region).state, DeviceRunTerminalState::Failed);
+    EXPECT_EQ(device_run_result_terminal(region).code, owner_rc);
+
+    // A new packet borrows the same workspace. One credit now leaves the sink pending.
+    uint32_t next_done = 99;
+    ASSERT_NO_FATAL_FAILURE(submit(next, 1, 23, next_done, 2));
+    EXPECT_EQ(lifecycle, aicore_lifecycle_next_start(exit_word));
+    EXPECT_EQ(header_storage.tasks.initial_storage[0].payload.scalar_data()[0], 23u);
+    EXPECT_EQ(first_done, 1u);
+    next_done = 1;
+    check_reader(next, next_done, 2);
+    next_done = 2;
+    check_reader(next, next_done, 2);
+    ack_all();
+    const int rc = executor.run(&runtime);
+    EXPECT_EQ(rc, 0);
+    EXPECT_EQ(finish(rc).state, DeviceRunTerminalState::Succeeded);
 }
 
 TEST_F(OneshotRun, OneshotPeerReturnsLaneErrorWhileAbortOwnerIsBlocked) {

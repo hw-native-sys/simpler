@@ -36,6 +36,8 @@ struct AicpuExecutor {
     // is -1 during init) so the threads don't all collapse to leader 0.
     std::atomic<bool> hs_setup_done_{false};
     std::atomic<bool> hs_config_done_{false};
+    enum class StartDecision : uint8_t { Pending, Started, Cancelled };
+    std::atomic<StartDecision> start_decision_{StartDecision::Pending};
     std::atomic<int32_t> hs_arrived_{0};
     std::atomic<int32_t> hs_release_arrived_{0};
     std::atomic<int32_t> hs_thread_seq_{0};

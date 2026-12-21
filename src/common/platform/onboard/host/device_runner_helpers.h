@@ -96,6 +96,7 @@ struct SlotPersistentArgs {
     RuntimeLaunchMetadata staged_launch_metadata;
     RuntimeSharedState *shared_state{nullptr};
     uint64_t shared_state_generation{0};
+    int32_t scheduler_timeout_ms{0};
     // Initialization precedes use and never overwrites a live core report.
     bool workers_initialized{false};
     bool private_initialization_pending{false};

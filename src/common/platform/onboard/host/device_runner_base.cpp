@@ -2647,7 +2647,7 @@ int DeviceRunnerBase::prepare_spare_submission_storage() {
         args.shared_state_generation = next_shared_state_generation();
         spare_submission_storage_.push_back(std::move(storage));
         if (alloc_rc != 0) return alloc_rc;
-        constexpr size_t bytes = sizeof(RuntimeSharedState::workers);
+        constexpr size_t bytes = offsetof(RuntimeSharedState, teardown_gates);
         if constexpr (PLATFORM_BATCH_SPARE_WORKER_CLEARS) {
             const int rc = aclrtMemsetAsync(args.shared_state, bytes, 0, bytes, control_stream);
             if (rc != 0) return rc;
@@ -5333,12 +5333,11 @@ int DeviceRunnerBase::prepare_run_storage(uint32_t slot, bool caller_owned) {
     }
     // Initialize once on the registration stream. This allocation's first use
     // can occur long after context initialization, while prior runs still own
-    // every preallocated generation. Runtime constructors zero the workers array
-    // on all backends. Its reports belong to the cores after initialization.
+    // every preallocated generation. AICPU owns the teardown gates beyond this prefix.
     auto stream = kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu);
     const int rc = initialize_private_storage(
-        stream, args.shared_state, nullptr, sizeof(RuntimeSharedState::workers), timeout_config_.stream_sync_timeout_ms,
-        args.private_initialization_pending
+        stream, args.shared_state, nullptr, offsetof(RuntimeSharedState, teardown_gates),
+        timeout_config_.stream_sync_timeout_ms, args.private_initialization_pending
     );
     if (rc == 0) args.workers_initialized = true;
     return rc;
@@ -5348,7 +5347,7 @@ int DeviceRunnerBase::release_submission_storage(PreparedSubmissionStorage &stor
     if (!abandon && storage.args.private_initialization_pending) {
         const int rc = initialize_private_storage(
             kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu), storage.args.shared_state, nullptr,
-            sizeof(RuntimeSharedState::workers), timeout_config_.stream_sync_timeout_ms,
+            offsetof(RuntimeSharedState, teardown_gates), timeout_config_.stream_sync_timeout_ms,
             storage.args.private_initialization_pending
         );
         if (rc != 0) return rc;
@@ -6033,6 +6032,7 @@ void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot) {
 int DeviceRunnerBase::init_runtime_args_with_metadata(
     Runtime &runtime, KernelArgsHelper &kernel_args, SlotPersistentArgs &slot
 ) {
+    slot.scheduler_timeout_ms = timeout_config_.scheduler_timeout_ms;
     int rc = kernel_args.prepare_runtime_args(runtime, mem_alloc_, slot);
     if (rc != 0) {
         LOG_ERROR("prepare_runtime_args failed: %d", rc);

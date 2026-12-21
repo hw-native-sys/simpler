@@ -149,7 +149,7 @@ extern "C" rtError_t rtFreeHost(void *ptr) {
     return 0;
 }
 extern "C" rtError_t rtMemcpy(void *dst, uint64_t capacity, const void *src, uint64_t bytes, rtMemcpyKind_t kind) {
-    EXPECT_EQ(bytes, sizeof(RuntimeSharedState::workers));
+    EXPECT_EQ(bytes, offsetof(RuntimeSharedState, teardown_gates));
     EXPECT_EQ(capacity, bytes);
     EXPECT_EQ(kind, RT_MEMCPY_HOST_TO_DEVICE);
     std::memcpy(dst, src, bytes);

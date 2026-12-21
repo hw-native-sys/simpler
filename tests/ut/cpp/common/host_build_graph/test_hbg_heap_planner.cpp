@@ -253,6 +253,45 @@ TEST_F(HbgHeapPlannerTest, IndirectViewRejectsStaleShapeWithinAllocationPadding)
     EXPECT_EQ(word, 123u);
 }
 
+TEST_F(HbgHeapPlannerTest, IndirectViewsWithMatchingGeometryUseCurrentDependencies) {
+    const auto first = produce();
+    const Tensor first_view = first.get_ref(0).slice(0, 3, 10);
+    uint64_t first_word = 0;
+    const auto first_reader = submit_indirect({}, {{first_view, first_word}});
+    ASSERT_TRUE(first_reader.task_id().is_valid());
+    ASSERT_EQ(entry(first_reader.task_id()).payload.fanin_count, 1);
+    HeapPlanStats first_stats{};
+    ASSERT_TRUE(plan(first_stats));
+
+    ASSERT_NO_FATAL_FAILURE(begin_graph(orch.sm_header));
+    const auto current = produce();
+    const Tensor view = current.get_ref(0).slice(0, 3, 10);
+    // Both binds can produce identical descriptors. Only the current view is valid for submission.
+    ASSERT_EQ(view.owner_task_id, first_view.owner_task_id);
+    ASSERT_EQ(view.buffer.addr, first_view.buffer.addr);
+    ASSERT_EQ(view.buffer.size, first_view.buffer.size);
+    ASSERT_EQ(view.start_offset, first_view.start_offset);
+    ASSERT_EQ(view.dtype, first_view.dtype);
+    ASSERT_EQ(view.shapes[0], first_view.shapes[0]);
+    ASSERT_EQ(view.strides[0], first_view.strides[0]);
+
+    CoreTaskArgs update;
+    update.add_inout(current.get_ref(0));
+    const auto writer = submit(update);
+    uint64_t word = 0;
+    const auto reader = submit_indirect({}, {{view, word}});
+    ASSERT_TRUE(reader.task_id().is_valid());
+    const auto &payload = entry(reader.task_id()).payload;
+    ASSERT_EQ(payload.fanin_count, 2);
+    EXPECT_EQ(payload.fanin_data()[0], current.task_id().local_id());
+    EXPECT_EQ(payload.fanin_data()[1], writer.task_id().local_id());
+    HeapPlanStats stats{};
+    ASSERT_TRUE(plan(stats));
+    ASSERT_EQ(orch.indirect_inputs.size(), 1u);
+    EXPECT_EQ(orch.indirect_inputs[0].slot, &word);
+    EXPECT_EQ(orch.indirect_inputs[0].view_address, addr(current) + 3 * sizeof(int32_t));
+}
+
 TEST_F(HbgHeapPlannerTest, IndirectAliasesFindLatestModifierAndKeepExternalOriginsOnRawFallback) {
     CoreTaskArgs allocate;
     allocate.add_output(output);

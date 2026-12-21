@@ -203,11 +203,8 @@ inline int32_t percounter_post_handshake_init(
     control->scheduler_timeout_cycles = scheduler_timeout_cycles;
     publish_dma_workspaces(*control);
     cache_flush_range(control, sizeof(*control));
-    const uint64_t offset = control->calendar_offset;
-    if (offset < sizeof(*control) || offset % alignof(CalendarRangeHeader) != 0 || offset > control->image_bytes ||
-        sizeof(CalendarRangeHeader) > control->image_bytes - offset)
-        return -1;
-    auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, offset);
+    if (calendar_capacity(control) < sizeof(CalendarRangeHeader)) return -1;
+    const auto *calendar = calendar_header_at(control);
     cache_invalidate_range(calendar, sizeof(*calendar));
     if (calendar->worker_count != static_cast<uint32_t>(aic_count) * PLATFORM_CORES_PER_BLOCKDIM ||
         (!skip_assembly_validation && !validate_calendar_assembly(control, *calendar, bootstrap_bytes_written)) ||
@@ -253,9 +250,35 @@ inline PercounterAicpuTiming *percounter_aicpu_timing(PercounterControl *control
     return reinterpret_cast<PercounterAicpuTiming *>(control->profiling_address + offset) + thread_idx;
 }
 
-inline bool percounter_task_published(const PercounterCounter &counter) {
-    return (percounter_read_slot(counter.completion_notify_address) & CALENDAR_COUNT_MASK) >=
-           counter.completion_notify_target;
+class CalendarSinks {
+public:
+    explicit CalendarSinks(PercounterControl *control) {
+        if (!control->sink_count) return;
+        if (control->packet_sinks) {
+            direct_ = reinterpret_cast<const CalendarSink *>(control->packet_sinks);
+            cache_invalidate_range(direct_, control->sink_count * sizeof(*direct_));
+        } else {
+            ids_ = scheduler_state_at<uint64_t>(control, control->sinks_offset);
+            counters_ = scheduler_state_at<PercounterCounter>(control, control->counters_offset);
+            cache_invalidate_range(ids_, control->sink_count * sizeof(*ids_));
+            cache_invalidate_range(counters_, control->table_task_count * sizeof(*counters_));
+        }
+    }
+    CalendarSink operator[](uint64_t index) const {
+        if (direct_) return direct_[index];
+        const auto &counter = counters_[ids_[index]];
+        return {counter.completion_notify_address, counter.completion_notify_target};
+    }
+    bool valid(uint64_t index, uint64_t limit) const { return direct_ || ids_[index] < limit; }
+
+private:
+    const CalendarSink *direct_{nullptr};
+    const uint64_t *ids_{nullptr};
+    const PercounterCounter *counters_{nullptr};
+};
+
+inline bool percounter_task_published(const CalendarSink &sink) {
+    return (percounter_read_slot(sink.address) & CALENDAR_COUNT_MASK) >= sink.target;
 }
 
 // All notification slots start at zero before START. Their low 24 bits only
@@ -351,20 +374,18 @@ inline void percounter_observe_completion_counts(
     }
     const uint64_t sink_count = control->sink_count;
     const uint64_t table_count = control->table_task_count;
-    if (sink_count == 0 || table_count == 0 || control->sinks_offset < sizeof(*control) ||
-        control->sinks_offset > control->image_bytes ||
-        sink_count > (control->image_bytes - control->sinks_offset) / sizeof(uint64_t) ||
-        control->counters_offset < sizeof(*control) || control->counters_offset > control->image_bytes ||
-        table_count > (control->image_bytes - control->counters_offset) / sizeof(PercounterCounter)) {
+    if (sink_count == 0 || table_count == 0) return;
+    if (!control->packet_sinks &&
+        (control->sinks_offset < sizeof(*control) || control->sinks_offset > control->image_bytes ||
+         sink_count > (control->image_bytes - control->sinks_offset) / sizeof(uint64_t) ||
+         control->counters_offset < sizeof(*control) || control->counters_offset > control->image_bytes ||
+         table_count > (control->image_bytes - control->counters_offset) / sizeof(PercounterCounter))) {
         return;
     }
     completion_target = sink_count;
-    const uint64_t *sinks = scheduler_state_at<uint64_t>(control, control->sinks_offset);
-    const auto *counters = scheduler_state_at<PercounterCounter>(control, control->counters_offset);
-    cache_invalidate_range(sinks, sink_count * sizeof(*sinks));
-    cache_invalidate_range(counters, table_count * sizeof(*counters));
-    while (resolved < completion_target && sinks[resolved] < table_count &&
-           percounter_task_published(counters[sinks[resolved]])) {
+    const CalendarSinks sinks(control);
+    while (resolved < completion_target && sinks.valid(resolved, table_count) &&
+           percounter_task_published(sinks[resolved])) {
         ++resolved;
     }
 }
@@ -454,19 +475,12 @@ inline int32_t percounter_supervise(
     cache_invalidate_range(control, sizeof(*control));
     auto *timing = percounter_aicpu_timing(control, thread_idx);
     if (timing != nullptr) timing->observe_start_cycles = get_sys_cnt_aicpu();
-    const auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, control->calendar_offset);
+    const auto *calendar = calendar_header_at(control);
     cache_invalidate_range(calendar, sizeof(*calendar));
     const uint64_t progress_notify = calendar->progress_notify;
     const uint64_t completion_target =
         progress_notify == 0 ? control->sink_count : uint64_t{calendar->boundary_count} + calendar->worker_count;
-    const uint64_t *sinks = scheduler_state_at<uint64_t>(control, control->sinks_offset);
-    // Host-built and immutable for the run, but this line can still hold what
-    // the previous run left at the same address.
-    const auto *counters = scheduler_state_at<PercounterCounter>(control, control->counters_offset);
-    if (progress_notify == 0) {
-        cache_invalidate_range(sinks, completion_target * sizeof(*sinks));
-        cache_invalidate_range(counters, control->table_task_count * sizeof(*counters));
-    }
+    const CalendarSinks sinks(control);
     cache_invalidate_range(percounter_calendar_slots(*calendar), calendar->notify_slots_count * sizeof(uint64_t));
     auto *graph_prepare = control->graph_invocation_count == 0 ?
                               nullptr :
@@ -505,9 +519,9 @@ inline int32_t percounter_supervise(
             // Independent sinks end distinct chains. Each target includes all
             // credits previously published on its chain, including prior blocks.
             while (resolved < completion_target) {
-                const auto &sink = counters[sinks[resolved]];
+                const auto sink = sinks[resolved];
                 if (!percounter_task_published(sink)) break;
-                resolved_credits += sink.completion_notify_target;
+                resolved_credits += sink.target;
                 ++resolved;
             }
         }

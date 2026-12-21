@@ -17,8 +17,10 @@
 #include <memory>
 #include <vector>
 
+#include "aicpu/hbg_execution_image.h"
 #include "image_pack.h"
 #include "scheduler/argument_metadata.h"
+#include "scheduler/launch_arguments.h"
 #include "task_image_status.h"
 
 namespace {
@@ -233,28 +235,112 @@ TEST_F(CalendarTaskImage, PacketKeepsShortVectorsAlignedAcrossGraphAndEmptyTasks
 }
 
 TEST_F(CalendarTaskImage, FullRelocationTableFallsBackWithoutTruncation) {
-    constexpr uint64_t count = uint64_t{UINT16_MAX} + 1;
-    constexpr uint64_t rows = (count + MAX_TENSOR_ARGS - 1) / MAX_TENSOR_ARGS;
+    using simpler::hbg::Tensor;
+    using namespace simpler::percounter;
+    constexpr uint64_t limit = UINT16_MAX;
+    constexpr uint64_t rows = limit / MAX_TENSOR_ARGS + 1;
+    constexpr uint64_t scalar_stride = CHIP_ALIGN_SIZE / sizeof(uint64_t);
+    const auto bytes = SharedMemoryHandle::calculate_size(rows);
+    mirror = image(bytes);
+    ASSERT_TRUE(handle.init(source(), bytes, rows));
+    handle.header->tasks.total_tasks = rows;
     const auto from = sm_layout::segment_offsets(rows);
-    auto storage = image(SharedMemoryHandle::calculate_size(rows));
-    auto *src = static_cast<char *>(storage.get());
-    auto *tasks = reinterpret_cast<ChipTaskStorage *>(src + from.storage);
-    auto *tensors = reinterpret_cast<simpler::hbg::Tensor *>(src + from.tensor_pool);
-    for (uint64_t i = 0; i < rows; ++i) {
-        auto &task = *new (&tasks[i]) ChipTaskStorage{};
-        task.payload.tensor_count = std::min<uint64_t>(MAX_TENSOR_ARGS, count - i * MAX_TENSOR_ARGS);
-        task.payload.bind_regions(tensors, nullptr, nullptr);
+    auto *tasks = handle.header->tasks.task_storage;
+    auto *tensors = reinterpret_cast<Tensor *>(source() + from.tensor_pool);
+    auto *scalars = reinterpret_cast<uint64_t *>(source() + from.scalar_pool);
+    const uint32_t shape[]{1};
+    for (uint64_t i = 0; i < limit + 1; ++i) {
+        auto &tensor = *new (&tensors[i]) Tensor{};
+        tensor.init_external(
+            reinterpret_cast<void *>(0x40000000 + i * 64), 4, shape, 1, DataType::UINT32, 0, false, AddressSpace::DEVICE
+        );
     }
-    const sm_layout::BindUsage usage{rows, 0, MAX_TENSOR_ARGS, 0};
-    task_image::PacketLayout packet;
-    const auto layout = task_image::layout(src, rows, usage, &packet);
-    EXPECT_EQ(packet.tensor_slots, count);
-    EXPECT_FALSE(packet.relocatable());
-    EXPECT_EQ(layout.end, CHIP_ALIGN_UP(layout.scalar_pool, HBG_SNAPSHOT_HEADER_BYTES));
-    --tasks[rows - 1].payload.tensor_count;
-    EXPECT_GT(task_image::layout(src, rows, usage, &packet).end, layout.end);
-    EXPECT_TRUE(packet.relocatable());
-    EXPECT_EQ(packet.tensor_slots, UINT16_MAX);
+    for (uint64_t i = 0; i < rows; ++i) {
+        auto &payload = (new (&tasks[i]) ChipTaskStorage{})->payload;
+        payload.tensor_count = MAX_TENSOR_ARGS;
+        payload.scalar_count = 1;
+        scalars[i * scalar_stride] = UINT64_MAX - i;
+        payload.bind_regions(tensors + i * MAX_TENSOR_ARGS, scalars + i * scalar_stride, nullptr);
+    }
+
+    for (const uint64_t count : {limit, limit + 1}) {
+        SCOPED_TRACE(count);
+        tasks[rows - 1].payload.tensor_count = count - (rows - 1) * MAX_TENSOR_ARGS;
+        const sm_layout::BindUsage usage{rows, 0, count, rows * scalar_stride};
+        task_image::PacketLayout packet;
+        const auto layout = task_image::layout(source(), rows, usage, &packet);
+        ASSERT_EQ(packet.tensor_slots, count);
+        ASSERT_EQ(packet.relocatable(), count == limit);
+        auto packed = image(layout.end);
+        ASSERT_NE(packed, nullptr);
+        std::vector<HbgImageRelocation> entries;
+        ASSERT_EQ(
+            task_image::pack(
+                source(), rows, usage, layout, {0, 0}, static_cast<char *>(packed.get()), 0, true,
+                packet.relocatable() ? &entries : nullptr
+            ),
+            layout.end
+        );
+        ASSERT_EQ(entries.size(), count == limit ? count : 0);
+        if (!packet.relocatable()) {
+            EXPECT_EQ(
+                layout.end,
+                CHIP_ALIGN_UP(layout.scalar_pool + usage.scalar_elems * sizeof(uint64_t), HBG_SNAPSHOT_HEADER_BYTES)
+            );
+        }
+
+        const auto working_bytes = calendar_working_bytes(packet.relocatable() ? 0 : rows);
+        auto working = image(working_bytes);
+        ASSERT_NE(working, nullptr);
+        auto *header = static_cast<SharedMemoryHeader *>(working.get());
+        auto *bindings = reinterpret_cast<CalendarTaskBinding *>(header + 1);
+        const auto packet_bytes = sizeof(HbgExecutionImage) + layout.end + sizeof(HbgImageReference);
+        const auto delivery_bytes = CHIP_ALIGN_UP(hbg_execution_image_offset(0) + packet_bytes, CHIP_ALIGN_SIZE);
+        // Keep both deliveries alive so a stale descriptor cannot match the next packet by address reuse.
+        for (const auto &delivery : {image(delivery_bytes), image(delivery_bytes)}) {
+            ASSERT_NE(delivery, nullptr);
+            auto *launch = static_cast<char *>(delivery.get()) + hbg_execution_image_offset(0);
+            auto *data = launch + sizeof(HbgExecutionImage);
+            new (launch) HbgExecutionImage{reinterpret_cast<uint64_t>(header), layout.end, sizeof(*header), 1};
+            std::memcpy(data, packed.get(), layout.end);
+            new (data + layout.end)
+                HbgImageReference{reinterpret_cast<uint64_t>(&header->tasks.initial_storage), layout.storage};
+            // RTS applies these offsets at the final packet address.
+            for (const auto &entry : entries) {
+                ASSERT_GE(entry.addr_offset, layout.scalar_pool);
+                ASSERT_LE(entry.addr_offset + sizeof(uint64_t), layout.end);
+                ASSERT_GE(entry.data_offset, layout.tensor_pool);
+                ASSERT_LE(entry.data_offset + sizeof(Tensor), layout.scalar_pool);
+                const auto address = reinterpret_cast<uint64_t>(data + entry.data_offset);
+                std::memcpy(data + entry.addr_offset, &address, sizeof(address));
+            }
+            std::memset(working.get(), 0xcc, working_bytes);
+            const auto maintain = [](const void *, size_t) {};
+            ASSERT_EQ(restore_calendar_execution_image(launch, packet_bytes, maintain, maintain), 0);
+            const auto *initial = header->tasks.initial_storage;
+            ASSERT_EQ(initial, reinterpret_cast<const ChipTaskStorage *>(data + layout.storage));
+            const auto *descriptors = reinterpret_cast<const Tensor *>(data + layout.tensor_pool);
+            for (uint64_t i = 0; i < rows; ++i) {
+                const auto &task = initial[i];
+                const auto n = tasks[i].payload.tensor_count;
+                ASSERT_EQ(task.payload.tensor_count, n);
+                ASSERT_EQ(task.payload.scalar_count, 1);
+                const uint64_t *args;
+                if (packet.relocatable()) {
+                    args = task.payload.scalar_data() - n;
+                } else {
+                    ASSERT_TRUE(bind_calendar_launch_arguments(bindings[i], task));
+                    args = bindings[i].ordinary.arguments.args;
+                }
+                for (int32_t j = 0; j < n; ++j) {
+                    const auto index = i * MAX_TENSOR_ARGS + j;
+                    ASSERT_EQ(args[j], reinterpret_cast<uint64_t>(&descriptors[index])) << index;
+                    ASSERT_EQ(descriptors[index].buffer.addr, tensors[index].buffer.addr) << index;
+                }
+                ASSERT_EQ(args[n], UINT64_MAX - i) << i;
+            }
+        }
+    }
 }
 
 TEST_F(CalendarTaskImage, ScalarsAndKernelArgumentsUseTheSameStorage) {

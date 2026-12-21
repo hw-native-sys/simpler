@@ -37,11 +37,11 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "common/core_type.h"
-#include "common/runtime_shared_state.h"
 #include "common/device_phase.h"
 #include "common/host_phase_kind.h"
 #include "common/platform_config.h"
@@ -130,7 +130,7 @@ struct Handshake {
 // dcci(..., CACHELINE_OUT) on its report and again on exit. A word the AICPU
 // must publish independently cannot live here — a stale line writeback would
 // overwrite it. The post-close return gates live in
-// Runtime::teardown_gates, one AICPU-owned request/release line per worker on both platforms.
+// RuntimeSharedState::teardown_gates, one AICPU-owned request/release line per worker.
 static_assert(sizeof(Handshake) == 64);
 static_assert(std::is_standard_layout_v<Handshake> && std::is_trivially_copyable_v<Handshake>);
 // The payload offsets are the device-side wire contract: AICore writes them and
@@ -194,8 +194,11 @@ struct alignas(64) SchedulerBootstrapInputs {
     uint32_t calendar_worker_limits;  // Exclusive A5 worker bounds: low 16 bits AIC, high 16 bits AIV.
     volatile uint64_t worker_context_base;  // A5 calendar control or WSE worker contexts
     uint64_t lifecycle_notify_address;      // A5 calendar SoC SRAM START/EXIT broadcast
-    uint64_t rejected_exit_address;         // Launch-cleared per-worker slots for rejected discovery
+    uint64_t rejected_exit_address;         // Per-worker EXIT requests for rejected discovery
     uint64_t shared_state_generation;       // Host-assigned ID per RuntimeSharedState allocation
+    uint64_t packet_calendar_offset{0};     // Calendar byte offset from the SM image base, zero for GM control
+    uint32_t packet_requires_mix_init{0};
+    int32_t packet_timeout_ms{0};  // Same device-latched override as AICPU InitArgs, 0 selects the default
 };
 
 static_assert(sizeof(SchedulerBootstrapInputs) == 64);
@@ -203,26 +206,20 @@ static_assert(
     std::is_standard_layout_v<SchedulerBootstrapInputs> && std::is_trivially_copyable_v<SchedulerBootstrapInputs>
 );
 
-// =============================================================================
-// Runtime Class
-// =============================================================================
-
-/**
- * Runtime class for device execution and handshake control
- *
- * This class manages AICPU-AICore communication through handshake buffers.
- * Task graph construction is handled by RuntimeContext; this class only handles
- * execution control and device orchestration state.
- */
-/**
- * Host-published runtime fields. Shared worker state is addressed separately.
- * Kernel invocations carry this descriptor in RTS-owned launch storage.
- */
-using RuntimeSharedState = RuntimeSharedStateStorage<Handshake, AicoreTeardownControl, RUNTIME_MAX_WORKER>;
+// The host initializes the prefix before teardown_gates once per allocation.
+// A missing retirement ACK requires device recovery before reuse.
+struct alignas(64) RuntimeSharedState {
+    Handshake workers[RUNTIME_MAX_WORKER];
+    // Packet Calendar lanes acknowledge rejection by clearing their own slot before returning.
+    alignas(64) uint32_t rejected_exit[RUNTIME_MAX_WORKER];
+    AicoreTeardownControl teardown_gates[RUNTIME_MAX_WORKER];
+};
 static_assert(std::is_trivially_copyable_v<RuntimeSharedState> && std::is_standard_layout_v<RuntimeSharedState>);
 static_assert(offsetof(RuntimeSharedState, workers) % 64 == 0);
+static_assert(offsetof(RuntimeSharedState, rejected_exit) % 64 == 0);
 static_assert(offsetof(RuntimeSharedState, teardown_gates) % 64 == 0);
 
+// Kernel invocations carry this descriptor in RTS-owned launch storage.
 struct alignas(64) DeviceRuntimeLaunchDesc {
     // Scheduler selection and the address its bootstrap starts from. Host-written
     // only; see SchedulerBootstrapInputs.
@@ -523,6 +520,9 @@ public:
         dev.scheduler_bootstrap.worker_context_base = worker_context_base;
         dev.scheduler_bootstrap.lifecycle_notify_address = lifecycle_notify_address;
         dev.scheduler_bootstrap.rejected_exit_address = rejected_exit_address;
+        dev.scheduler_bootstrap.packet_calendar_offset = 0;
+        dev.scheduler_bootstrap.packet_requires_mix_init = 0;
+        dev.scheduler_bootstrap.packet_timeout_ms = 0;
     }
     AicoreTeardownControl *get_teardown_gates() {
         return reinterpret_cast<RuntimeSharedState *>(dev.shared_state_addr)->teardown_gates;

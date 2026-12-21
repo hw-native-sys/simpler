@@ -1,6 +1,6 @@
 # A5 Host Build Graph calendar scheduler
 
-The Host places each kernel block and role on an AICore and uploads a calendar
+The Host places each kernel block and role on an AICore and builds a Calendar
 for each physical lane. A lane executes its rows in order. Ordinary tasks and
 Graph invocations can appear in the same submission. The Host partitions the
 outer DAG into phases and inserts `SyncAll` control rows at Graph boundaries.
@@ -9,13 +9,14 @@ outer DAG into phases and inserts `SyncAll` control rows at Graph boundaries.
 
 | Storage | Contents and operations |
 | ------- | ----------------------- |
-| GM | Host-uploaded compact source ranges with uniform-stride dispatch replicas and startup row prefixes up to the first post-START Graph entry boundary, device-streamed remaining lane row segments, per-cluster Graph-ready sectors, dependency descriptors, and per-core coherent `Handshake::retired_lifecycle` exit acknowledgements. Non-leader AICPU threads overlap counter reset, startup-prefix staging and any Phase-0 Graph materialization with leader startup and topology configuration before START, and all AICPU threads stream remaining lane row segments and Graph materializations in phase order while lanes run. |
+| RTS launch packet | Onboard task image and, for eligible static runs, the bound Calendar and completion targets. |
+| GM workspace | Shared header, scheduler control, mutable tables, Graph execution rows and readiness sectors, and per-core `Handshake::retired_lifecycle` acknowledgements. Runs that need writable Calendar storage also place the source ranges here. |
 | SSBUF | Per-cluster rendezvous tokens for MIX roles and eligible blocks of the same consumer, and the block context read by each kernel. |
 | SoC SRAM | Run-wide START and EXIT, logical DONE counts, defer indicators, and Graph-run progress credits. |
 | SPR | Fallback per-core quiescence acknowledgement through each core's `COND` nonce on non-calendar runs or TMR. |
 
 Several invocations can share a Graph's read-only source rows. All phases in an
-image share one dispatch replica stride so the Host uploads only the compact
+image share one dispatch replica stride so the Host supplies only the compact
 source image (embedding pre-resolved startup row prefixes up to the first
 post-START Graph entry boundary using replica-zero offsets), while each lane
 selects its reader-group replica at entry. Only inter-phase transitions carry
@@ -150,10 +151,18 @@ Graph materialization binds their child arguments in invocation storage.
 Treat descriptors and argument words as read-only. Order writes to tensor
 contents and indirect input tables before execution on the caller stream.
 
-Eager execution and capture use the same layout. The Calendar and other
-prerequisites have a [separate publication path](../../../../docs/design/native-hbg-resource-reset.md).
-A caller-owned run can upload them once during prepare and restore them by
-D2D before each launch. They can also require H2D copies from pinned storage.
+Eager execution and capture use the same layout. For a nonempty static run,
+the Host appends `CalendarLaunch`, completion targets and bound Calendar rows
+to the task image. This requires no Graph invocation, deferred row, predicate,
+URMA domain, PGO sample, task timing, PMU, chip swimlane or argument dump.
+Before START, AICPU initializes the writable GM control block and binds it to
+the delivered rows and targets. This path submits no H2D or D2D copy for the
+task image or Calendar, even above the RTS relocation limit.
+
+Runs that need writable Calendar storage use
+[separate publication](../../../../docs/design/native-hbg-resource-reset.md).
+A caller-owned run can upload prerequisites once during prepare and restore
+them by D2D on each execution, or copy them from pinned Host storage.
 Replay uses the recorded bindings and current tensor contents. Each new run
 executes Host orchestration and builds its own tasks, dependencies, arguments
 and table addresses, even on a Calendar cache hit.
@@ -255,15 +264,21 @@ in a single `dcci(CACHELINE_OUT)` before polling `post_close_release`. Each
 pre-start `Retire` lane echoes the observed EXIT word with cleared startup
 markers in `retired_lifecycle`. AICPU releases only matching lanes and skips
 steady-state GM invalidation writes when startup markers are already zero.
-Rejected lanes acknowledge via `rejected_exit_` and withdraw their own
-`aicore_done` before returning. Non-calendar A5 HBG and A5 TMR keep the COND
-nonce handshake.
-After reporting, an active A5 lane can use the discovery interval to prepare
+Non-calendar A5 HBG and A5 TMR keep the COND nonce handshake.
+
+When `packet_calendar_offset` is nonzero, the lane takes its MIX initialization
+flag and the device-latched scheduler timeout from the bootstrap descriptor.
+The lane and AICPU use the same timeout conversion and default. The lane waits
+for START before reading scheduler control or the RTS image. After acquiring
+START it invalidates the data cache, binds the Calendar and prepares its
+SSBUF context.
+
+With a Calendar published in GM, an active lane can use discovery to prepare
 its local SSBUF context from the launch shape and Host metadata. It invalidates
 the data cache before this preparation. Until START, cached reads must stay
 off every cache line the AICPU can update.
 
-An ordinary calendar with hardware barriers can stage an entire lane that
+An ordinary GM Calendar with hardware barriers can stage an entire lane that
 fits in one local window of at most twelve calls. The calls must have no
 predicates, software input waits or wide MIX joins. For onboard tasks, all
 four ordinary dispatch replicas share the task's argument vector
@@ -324,18 +339,21 @@ its acknowledgements can return that error while the owner waits for the Graph
 publication lock. Silent cores stay unreleased past the shared teardown deadline.
 Runs with `args_dump` or chip swimlane enabled retain the supervisor and
 explicit `EXIT` broadcast. If discovery fails, the AICPU first records
-that EXIT generation for each worker without a validated register window. The Host
-upload clears these per-worker slots before launch. A late worker that first
-samples the current EXIT can acknowledge its matching slot and return. The
-run still reports incomplete retirement for those missing windows.
+that EXIT generation for each worker without a validated register window.
+For a Calendar in the packet, the Host clears `RuntimeSharedState::rejected_exit`
+once per allocation. For a Calendar in GM, each publication clears
+`PercounterControl::rejected_exit`. A rejected lane clears its matching slot
+and withdraws `aicore_done` before returning, even if its first lifecycle
+sample already shows EXIT. Missing windows still leave retirement unproved.
 The lease outlives every worker using it. START and EXIT use CntNotify.
 The supervisor or one-shot monitor observes the first lane error and requests
 shutdown for the whole run. Hardware and simulated lanes check their dependency
 first. After every 256 unsuccessful software polls they also sample EXIT.
 A failed producer never publishes DONE, so its waiting consumers can then
 retire without executing or publishing a completion. After START, AICPU keeps
-the RTS packet alive until every reader acknowledges retirement. A lane stuck
-inside a kernel or a hardware barrier can still require platform recovery.
+the RTS packet alive until every reader acknowledges retirement. A timeout
+records an error and the callback keeps waiting for outstanding readers.
+A lane stuck inside a kernel or hardware barrier can require platform recovery.
 On runtime-owned Program streams, the host matches the AICPU exception to the
 submitted task and confirms the run's device result before aborting the
 AICore stream. A matched notice stays pending while live readback cannot
@@ -599,10 +617,11 @@ populate either cache.
 
 On a full-image hit or cacheable first build, `build_cached_range_calendar_shared`
 returns an immutable image. For samples and other bypasses it fills the
-run's own Calendar image. The Host copies the bytes once into the upload buffer
-and patches argument replica addresses there. `bind_range_calendar_to_buffer`
-binds the current notification leases, waits and dispatch addresses directly
-in that buffer. The cached bytes and patch tables remain unchanged.
+run's own Calendar image. The Host copies the bytes into the launch image or
+scheduler upload buffer and patches argument replica addresses there.
+`bind_range_calendar_to_buffer` binds the current notification leases, waits
+and dispatch addresses in that buffer. The cached bytes and patch tables remain
+unchanged.
 
 A repeated Graph bucket in the same submission samples its last matching
 invocation.

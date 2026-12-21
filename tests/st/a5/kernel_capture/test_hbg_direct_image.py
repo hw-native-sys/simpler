@@ -31,9 +31,8 @@ def test_hbg_direct_image_survives_interleaved_runs(tmp_path, request):
     assert stdout.count("stage=shared-runtime-workspace rc=0") == 2
     assert stdout.count("stage=inline-indirect-table rc=0") == 3
     assert stdout.count("stage=relocate-tensors-only rc=0") == 3
-    assert stdout.count("stage=no-image-body-copy rc=0") == 3
-    assert stdout.count("stage=no-captured-metadata-h2d rc=0") == 2
-    assert stdout.count("stage=captured-calendar-d2d rc=0") == 2
+    assert stdout.count("stage=inline-calendar rc=0") == 3
+    assert stdout.count("stage=no-metadata-copies rc=0") == 3
     assert (
         stdout.index("replay=1 verified=16")
         < stdout.index("eager-b verified=16")

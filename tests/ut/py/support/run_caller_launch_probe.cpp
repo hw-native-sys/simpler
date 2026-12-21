@@ -521,7 +521,7 @@ extern "C" rtError_t rtMemcpy(void *dst, uint64_t, const void *src, uint64_t byt
         ++stale_resource_calls;
         return -983;
     }
-    if (kind == RT_MEMCPY_HOST_TO_DEVICE && bytes == sizeof(RuntimeSharedState::workers)) {
+    if (kind == RT_MEMCPY_HOST_TO_DEVICE && bytes == offsetof(RuntimeSharedState, teardown_gates)) {
         std::memcpy(dst, src, bytes);
         return 0;
     }

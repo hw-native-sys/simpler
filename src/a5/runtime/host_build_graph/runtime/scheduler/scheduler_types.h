@@ -29,6 +29,11 @@ constexpr int32_t SCHEDULER_TIMEOUT_MS = PLATFORM_SCHEDULER_TIMEOUT_MS;
 constexpr uint64_t SCHEDULER_TIMEOUT_CYCLES =
     static_cast<uint64_t>(SCHEDULER_TIMEOUT_MS) * (PLATFORM_PROF_SYS_CNT_FREQ / 1000);
 
+inline __aicore__ uint64_t scheduler_timeout_cycles_from_ms(int32_t timeout_ms) {
+    return timeout_ms > 0 ? static_cast<uint64_t>(timeout_ms) * (PLATFORM_PROF_SYS_CNT_FREQ / 1000) :
+                            SCHEDULER_TIMEOUT_CYCLES;
+}
+
 inline constexpr uint64_t SCHEDULER_STATE_ALIGNMENT = 64;
 // CANN's SIMT GM-atomic model uses 128B sectors within a 512B L2 line.
 // AIC/AIV scalar atomicAdd/ld_dev probes support this separation for layout;

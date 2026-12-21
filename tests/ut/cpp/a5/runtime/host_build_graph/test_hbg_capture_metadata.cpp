@@ -125,7 +125,8 @@ protected:
         c.defer_async_copies = true;
         LaunchProgressSink sink;
         ASSERT_EQ(publish_for_launch(args, this, sink), 0);
-        ASSERT_FALSE(c.deferred_copies.empty());
+        ASSERT_TRUE(c.deferred_copies.empty());
+        EXPECT_FALSE(sink.submitted());
     }
     void expect_packet(size_t bytes) {
         RuntimeLaunchView view;
@@ -202,10 +203,6 @@ TEST_F(CaptureMetadataTest, RelocatesTensorArgumentsInEachDeliveredPacketAfterWo
     ASSERT_NO_FATAL_FAILURE(record_image(b, 33));
     auto *arena = static_cast<uint8_t *>(runner->acquire_pooled_runtime_arena(0));
     ASSERT_NE(arena, nullptr);
-    for (const auto &copy : control().deferred_copies) {
-        EXPECT_EQ(copy.kind, RT_MEMCPY_DEVICE_TO_DEVICE);
-        EXPECT_NE(copy.destination, arena + header);
-    }
     // Keep every delivery alive so a stale pointer cannot pass through allocator reuse.
     std::vector<std::vector<uint8_t>> deliveries;
     auto replay = [&](Attempt &run, uint64_t expected) {
@@ -227,6 +224,9 @@ TEST_F(CaptureMetadataTest, RelocatesTensorArgumentsInEachDeliveredPacketAfterWo
         ASSERT_EQ(image.reference_count, 1U);
         ASSERT_EQ(image.mutable_prefix_bytes, header);
         ASSERT_EQ(image.bytes, state->runtime->dev.sm_image_bytes);
+        const auto calendar_offset = state->runtime->dev.scheduler_bootstrap.packet_calendar_offset;
+        ASSERT_GT(calendar_offset, header);
+        ASSERT_LT(calendar_offset, image.bytes);
         // RTS offsets name bytes in the whole launch. Only the image section lives in this copy.
         const size_t section =
             static_cast<const uint8_t *>(view.execution_image()) - reinterpret_cast<const uint8_t *>(launch);
