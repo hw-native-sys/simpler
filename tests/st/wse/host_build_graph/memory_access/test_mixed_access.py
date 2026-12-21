@@ -18,6 +18,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
+from simpler_setup.tools.wse import traffic_bytes
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
@@ -88,7 +89,7 @@ def verify_capture(output):
             assert "pto_call" in event and event["measured_bytes"] is None
             totals[name, event["locality"], event["op"]] += event["bytes"]
         else:
-            totals[name, event["locality"], event["op"]] += event.get("measured_bytes", event["bytes"])
+            totals[name, event["locality"], event["op"]] += traffic_bytes(event)
     expected = {
         ("TLOAD", "local", "read"): 32,
         ("MGATHER", "remote", "read"): 32,
@@ -118,7 +119,11 @@ def verify_capture(output):
         if event["instruction"] in ("MGATHER", "MSCATTER_ADD"):
             base = 128 if event["instruction"] == "MGATHER" else 160
             assert event["ranges"] == [[base, 8], [base + 12, 4], [base + 24, 8]]
-            assert event["measured_bytes"] == (None if tile_only else 32)
+            if trace["tile_detail"] == "operands":
+                assert event["footprint_source"] == "observed" and event["measured_bytes"] == 32
+            else:
+                assert event["footprint_source"] == "semantic" and event["logical_bytes"] == 32
+                assert event["measured_bytes"] is None and event["operand_count"] is None
             assert event["bytes"] == 20
 
 

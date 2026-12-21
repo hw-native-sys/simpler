@@ -18,6 +18,13 @@ PTO_MEMORY_INSTRUCTIONS = frozenset(
 )
 
 
+def traffic_bytes(access):
+    """Count repeated Tile lanes or measured transfers. Legacy Tile-only ranges have no traffic count."""
+    if access.get("footprint_source") == "semantic":
+        return access["logical_bytes"]
+    return access["measured_bytes"] if "measured_bytes" in access else access["bytes"]
+
+
 def selected_tasks(record, field="selected_tasks"):
     """Return the requested task IDs, or an empty set for a whole-workload capture."""
     if field not in record:

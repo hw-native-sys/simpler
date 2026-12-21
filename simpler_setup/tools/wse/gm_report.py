@@ -14,7 +14,7 @@ from collections import defaultdict
 from html import escape
 from urllib.parse import quote
 
-from . import event_tasks
+from . import event_tasks, traffic_bytes
 from .memory_events import KINDS, _footprint, _integer, _span
 
 
@@ -117,7 +117,7 @@ def _add_grants(devices, domains, mappings):
 
 def summarize(capture, annotations):
     if capture["mode"] != "all" or capture["tile_detail"] == "tile_only":
-        raise ValueError("measuring shared global memory requires an all-access capture with executed operands")
+        raise ValueError("shared global memory totals require an all-access capture with traffic counts")
     tasks = event_tasks(capture)
     domains = _domains(capture["devices"])
     spans = defaultdict(set)
@@ -146,7 +146,11 @@ def summarize(capture, annotations):
             actor = access["actor"]
             tally = traffic[target, device, actor, core, pe]
             spans[target, device, actor, core, pe, access["op"]].update(_footprint(access))
-            tally[access["op"] + "_bytes"] += access.get("measured_bytes", access["bytes"])
+            field = access["op"] + "_bytes"
+            size = traffic_bytes(access)
+            tally[field] += size
+            if access.get("footprint_source") == "semantic":
+                tally["logical_" + field] = tally.get("logical_" + field, 0) + size
     _place_objects(domains, annotations)
     sram_traffic = []
     for (domain, device, actor, core, pe), tally in traffic.items():
@@ -190,7 +194,9 @@ def write(summary, directory, destination):
                 ranges = entry[op + "_ranges"]
                 if ranges:
                     offsets = ", ".join(f"[{lo:#x}, {hi:#x})" for lo, hi in ranges)
-                    rows.append((label, entry["device_id"], actor, op, entry[op + "_bytes"], offsets))
+                    total = entry[op + "_bytes"]
+                    logical = entry.get("logical_" + op + "_bytes", 0)
+                    rows.append((label, entry["device_id"], actor, op, total, logical, offsets))
 
     for domain in summary["domains"]:
         add_traffic(f"GM {domain['gm_domain_id']}", domain["traffic"], traffic)
@@ -206,12 +212,13 @@ def write(summary, directory, destination):
     scope = ""
     if "selected_tasks" in summary:
         ids = ", ".join(str(t) for t in summary["selected_tasks"])
-        scope = f"<p>Measured PE traffic covers task IDs {ids}. Host transfers cover the run.</p>"
+        scope = f"<p>PE traffic covers task IDs {ids}. Host transfers cover the run.</p>"
     if "projected_tasks" in summary:
         ids = ", ".join(str(t) for t in summary["projected_tasks"])
         recorded = ", ".join(str(t) for t in summary["selected_tasks"]) if "selected_tasks" in summary else "all tasks"
         scope = f"<p>Recorded PE scope: {recorded}. Exported PE task IDs: {ids}. Host transfers cover the run.</p>"
     record_url = quote(os.path.relpath(directory / "memory_accesses.json", destination.parent))
+    columns = ("Issuing Device", "Issuer", "Access", "Total (B)", "Logical Tile (B)", "Touched byte ranges")
     html = (
         '<!doctype html><html lang="en"><meta charset="utf-8"><title>Device SRAM and shared global memory</title>'
         "<style>body{font:16px system-ui;color:#192f31;max-width:1000px;margin:3rem auto;padding:0 1rem}"
@@ -227,16 +234,10 @@ def write(summary, directory, destination):
         )
         + table("Declared objects", ("Domain", "Name", "Data class", "Byte range", "Size (B)"), objects)
         + scope
-        + table(
-            "Measured accesses",
-            ("Target GM", "Issuing Device", "Issuer", "Access", "Measured (B)", "Touched byte ranges"),
-            traffic,
-        )
-        + table(
-            "Measured application SRAM accesses",
-            ("Target SRAM", "Issuing Device", "Issuer", "Access", "Measured (B)", "Touched byte ranges"),
-            sram,
-        )
+        + "<p>Traffic includes measured transfers and logical Tile bytes. Each active Tile lane contributes "
+        "its width, including repeated addresses. Ranges show unique bytes.</p>"
+        + table("Global memory accesses", ("Target GM", *columns), traffic)
+        + table("Application SRAM accesses", ("Target SRAM", *columns), sram)
         + f'<p><a href="{record_url}">Captured operations, offsets and timestamps</a></p></html>'
     )
     layout_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

@@ -21,6 +21,7 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup import environment
+from simpler_setup.tools.wse import traffic_bytes
 from tests.st.wse.host_build_graph.scene_helpers import build_callable, requested_chip_level
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph")]
@@ -186,7 +187,7 @@ def verify_report(output, devices):
         if access["memory"] == "global" and access.get("instruction") == "TLOAD"
     ]
     home_domain = devices[1] // width
-    assert [(load["gm_domain_id"], load["locality"], load["offset"], load["measured_bytes"]) for load in loads] == [
+    assert [(load["gm_domain_id"], load["locality"], load["offset"], traffic_bytes(load)) for load in loads] == [
         (domain, "global" if domain == home_domain else "remote", KV_OFFSET, KV_BYTES)
         for domain in dict.fromkeys(device // width for device in devices)
     ]

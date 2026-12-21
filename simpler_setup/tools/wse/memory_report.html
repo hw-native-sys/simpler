@@ -494,9 +494,9 @@
         <p class="muted" id="coverage"></p>
       </section>
       <details id="traffic-breakdown" hidden>
-        <summary>Measured PE bytes by instruction and memory path</summary>
+        <summary>PE traffic by instruction and memory path</summary>
         <div class="scroll">
-          <table><thead><tr><th>Instruction</th><th>Path</th><th>Read / B</th><th>Write / B</th></tr></thead>
+          <table><thead><tr><th>Instruction</th><th>Path</th><th>Source</th><th>Read / B</th><th>Write / B</th></tr></thead>
             <tbody id="traffic-rows"></tbody></table>
         </div>
       </details>
@@ -669,10 +669,10 @@
       ]) {
         const col = node("div");
         col.append(
-          node("small", "", label + " · measured"),
+          node("small", "", label),
           node("strong", "", data.actual ? data.actual[k] + " B" : "Unknown"),
         );
-        if (data.tile_detail === "tile_only") col.append(node("small", "", "PTO footprint collection omits measured traffic totals."));
+        if (data.tile_detail === "tile_only") col.append(node("small", "", "Tile-only capture omits PE traffic totals."));
         else if (!data.complete) col.append(node("small", "", "Captured " + data.observed[k] + " B. Total unknown."));
         if (k in data.expected) col.append(node("small", "", "Source expectation: " + data.expected[k] + " B"));
         $("metrics").append(col);
@@ -687,11 +687,12 @@
         parent.append(tr);
         return tr;
       }
-      if (data.measured_by_instruction) {
+      for (const [source, totals] of [["Logical", data.logical_by_instruction], ["Measured", data.measured_by_instruction]]) {
+        if (!totals) continue;
         $("traffic-breakdown").hidden = false;
-        for (const [name, traffic] of Object.entries(data.measured_by_instruction)) {
+        for (const [name, traffic] of Object.entries(totals)) {
           for (const [path, counts] of Object.entries(traffic)) {
-            textRow($("traffic-rows"), [name, paths[path], counts.read, counts.write]);
+            textRow($("traffic-rows"), [name, paths[path], source, counts.read, counts.write]);
           }
         }
       }
@@ -1177,9 +1178,9 @@
         `${backend}${shown}${coreKeys.length} participating windows out of ${Object.keys(data.windows).length}. ` +
         `Captured ${data.scope_count} / ${slices.length} PE intervals. Matched ${attributed} / ${peAccesses.length} PE accesses to the swimlane. ` +
         ({
-          semantic: "PTO boundaries show the access window and direction. Measured traffic counts repeated accesses as well as C++ accesses outside PTO scopes.",
+          semantic: "Logical Tile bytes count each active lane, including repeated addresses. Other traffic uses measured transfers. Ranges show unique bytes.",
           operands: "Tile placement uses measured operands. Select a Tile to inspect its individual accesses.",
-          tile_only: "PTO steps show declared or observed address ranges. Outside CPU accesses and total traffic were not collected.",
+          tile_only: "Tile steps show address ranges. Ordinary CPU accesses and PE traffic totals were not collected.",
         }[data.tile_detail] || "Written bytes count unique addresses. Traffic counts every observed access.");
       function stop() {
         clearInterval(timer);

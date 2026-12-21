@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Capture executed WSE CPU memory operands and resolve them against the live Worker windows."""
+"""Resolve WSE Tile transfers and executed memory operands against the live Worker windows."""
 
 import argparse
 import json
@@ -15,10 +15,11 @@ import subprocess
 import tempfile
 import uuid
 from bisect import bisect_left, bisect_right, insort
+from heapq import merge
 from operator import itemgetter
 from pathlib import Path
 
-from . import PTO_MEMORY_INSTRUCTIONS, selected_tasks
+from . import PTO_MEMORY_INSTRUCTIONS, selected_tasks, traffic_bytes
 
 RAW = "memory_access_records.jsonl"
 RESOLVED = "memory_accesses.json"
@@ -66,6 +67,35 @@ def _window_id(region):
 
 def _window_extent(region):
     return region["bytes"] + region.get("runtime_bytes", 0)
+
+
+def _layout_ranges(offset, rows, columns, row_stride, column_stride, width):
+    """Return disjoint offset/length pairs. A contiguous footprint needs no range list."""
+    if row_stride < column_stride:
+        rows, columns, row_stride, column_stride = columns, rows, column_stride, row_stride
+    if column_stride <= width:
+        line = (columns - 1) * column_stride + width
+        if rows == 1 or row_stride <= line:
+            return []
+        return [[offset + i * row_stride, line] for i in range(rows)]
+
+    # Both axes have gaps. Lines can interleave or alias, so merge in address order.
+    if rows > columns:
+        rows, columns, row_stride, column_stride = columns, rows, column_stride, row_stride
+    starts = range(offset, offset + rows * row_stride, row_stride)
+    lines = (range(s, s + columns * column_stride, column_stride) for s in starts)
+    return _merged_ranges(merge(*lines), width)
+
+
+def _merged_ranges(starts, width):
+    """Merge sorted, equal-width elements, including repeats and partial overlaps."""
+    ranges = []
+    for start in starts:
+        if ranges and start <= sum(ranges[-1]):
+            ranges[-1][1] = start + width - ranges[-1][0]
+        else:
+            ranges.append([start, width])
+    return ranges
 
 
 class _Windows:
@@ -239,7 +269,7 @@ class _Windows:
         base, total = _uint(row, "addr"), _uint(row, "bytes")
         parts = [self.location(_uint(p, "addr"), _uint(p, "bytes")) for p in row.get("ranges", [row])]
         if not parts or sum(p["bytes"] for p in parts) != total or row.get("ranges", [row])[0]["addr"] != base:
-            raise ValueError("Tile logical size or base disagrees with its ranges")
+            raise ValueError("Tile footprint size or base disagrees with its ranges")
         for prev, cur in zip(parts, parts[1:]):
             if _window_id(prev) != _window_id(cur) or prev["offset"] + prev["bytes"] > cur["offset"]:
                 raise ValueError("Tile ranges overlap, are out of order, or cross a memory window")
@@ -251,6 +281,64 @@ class _Windows:
         if len(parts) > 1:
             event["ranges"] = [[p["offset"], p["bytes"]] for p in parts]
         return event
+
+    def _tile_span(self, op, addr, extent, logical):
+        if max(logical, addr + extent) >= 1 << 64:
+            raise ValueError("Tile byte count or address overflow")
+        event = self.footprint({"op": op, "addr": addr, "bytes": extent})
+        event.update(op=op, footprint_source="semantic", logical_bytes=logical, measured_bytes=None, operand_count=None)
+        return event
+
+    def _tile_layout(self, layout, instruction):
+        addr, rows, cols, bits, pitch, stride = (
+            _uint(layout, key) for key in ("addr", "rows", "columns", "element_bits", "row_stride", "column_stride")
+        )
+        if type(layout["row_major"]) is not bool or not rows or not cols or bits not in (4, 8, 16, 32, 64):
+            raise ValueError("invalid Tile dimensions, element width or order")
+        if max(rows, cols, pitch, stride) >= 1 << 64:
+            raise ValueError("Tile layout field exceeds uint64")
+        # LINX packs the minor axis independently on each line. Column-major rows are contiguous.
+        width = bits // 8
+        if not layout["row_major"]:
+            rows, cols, pitch, stride = cols, rows, stride, width
+        if bits == 4:
+            cols, stride, width = (cols + 1) // 2, 1, 1
+        extent = (rows - 1) * pitch + (cols - 1) * stride + width
+        op = "read" if instruction == "TLOAD" else "write"
+        event = self._tile_span(op, addr, extent, rows * cols * width)
+        return event, _layout_ranges(event["offset"], rows, cols, pitch, stride, width)
+
+    def tile_arguments(self, row):
+        """Resolve regular layouts or active byte indices into one footprint per window and direction."""
+        instruction = row["op"]
+        if "layout" in row:
+            if instruction not in {"TLOAD", "TSTORE"}:
+                raise ValueError("unexpected Tile layout")
+            yield self._tile_layout(row["layout"], instruction)
+            return
+        indexed = row["indexed"]
+        if not instruction.startswith(("MGATHER", "MSCATTER")) or not isinstance(indexed, list) or not indexed:
+            raise ValueError("expected an indexed transfer with active lanes")
+        op = "read" if instruction in ("MGATHER", "MGATHER_MASK") else "write"
+        seen = set()
+        width = _uint(indexed[0], "element_bytes")
+        for group in indexed:
+            base, offsets = _uint(group, "addr"), group["offsets"]
+            if width not in (1, 2, 4, 8) or _uint(group, "element_bytes") != width or base in seen:
+                raise ValueError("invalid indexed element width or duplicate window")
+            seen.add(base)
+            if not isinstance(offsets, list) or not offsets or any(type(i) is not int or i < 0 for i in offsets):
+                raise ValueError("expected active unsigned Tile offsets")
+            offsets.sort()
+            extent = offsets[-1] - offsets[0] + width
+            event = self._tile_span(op, base + offsets[0], extent, len(offsets) * width)
+            if event.get("mapping_offset", event["offset"]) != offsets[0]:
+                raise ValueError("indexed Tile address differs from the registered window base")
+            origin = event["offset"] - offsets[0]
+            ranges = _merged_ranges((origin + i for i in offsets), width)
+            if op == "write" and instruction not in ("MSCATTER", "MSCATTER_MASK"):
+                yield dict(event, op="read"), ranges
+            yield event, ranges
 
 
 class _RuntimeRecords:
@@ -327,6 +415,26 @@ class _OperandGroup:
             self.spans[first:last] = [(start, end)]
 
 
+def _tile_counts(row, detail):
+    """Validate raw and resolved Tile records. Only measured groups have operand counts."""
+    source = row.get("footprint_source", "observed")
+    if source == "semantic":
+        if detail == "operands":
+            raise ValueError("operand capture cannot contain a semantic Tile footprint")
+        if _uint(row, "logical_bytes") < row["bytes"]:
+            raise ValueError("logical Tile bytes below distinct address coverage")
+    elif source != "observed" and not (detail == "tile_only" and source == "declared"):
+        raise ValueError("invalid PTO footprint source")
+    if detail == "tile_only" or source == "semantic":
+        if row["measured_bytes"] is not None or row["operand_count"] is not None or "operands" in row:
+            raise ValueError("unmeasured Tile cannot report machine operands")
+        return None
+    measured, count = _uint(row, "measured_bytes"), _uint(row, "operand_count")
+    if (not count) != (not measured) or count > measured:
+        raise ValueError("inconsistent Tile byte and operand counts")
+    return measured, count
+
+
 class _KernelRecords:
     def __init__(self, windows, header, summary, projected, activity=None):
         self.activity = activity
@@ -344,6 +452,7 @@ class _KernelRecords:
         self.sync_count = 0
         self.access_counts = {"pe": 0, "host": 0}
         self.traffic = {"host": {}, "dma": {}, "pe": None if self.detail == "tile_only" else {}}
+        self.logical_tile_bytes = {}
         self.remote_bytes = None if self.detail == "tile_only" else {"read": 0, "write": 0}
         self.active = {}
         self.tiles = {}
@@ -362,16 +471,17 @@ class _KernelRecords:
         path = _access_locality(access, self.home_domain)
         if self.mode == "remote" and path != "remote":
             raise ValueError(f"unexpected {path} access in remote capture")
-        measured = access.get("measured_bytes", access["bytes"])
+        traffic = self.traffic[actor]
+        size = traffic_bytes(access) if traffic is not None else None
         self.access_counts[actor] = self.access_counts.get(actor, 0) + 1
         if path == "remote" and self.remote_bytes is not None:
-            self.remote_bytes[op] += measured
-        if self.summary or self.projected:
-            traffic = self.traffic[actor]
-            if traffic is not None:
-                traffic.setdefault(path, {"read": 0, "write": 0})[op] += measured
+            self.remote_bytes[op] += size
+        if (self.summary or self.projected) and traffic is not None:
+            if access.get("footprint_source") == "semantic":
+                traffic = self.logical_tile_bytes
+            traffic.setdefault(path, {"read": 0, "write": 0})[op] += size
         if self.activity is not None:
-            self.activity.memory(access, path, measured)
+            self.activity.memory(access, path, size)
         if self.keep(access.get("task_id")) or (actor == "host" and not self.summary):
             access["locality"] = path
             self.accesses.append(access)
@@ -444,7 +554,11 @@ class _KernelRecords:
         event = {k: scope[k] for k in ("issuer_core_id", "pe_id", "task_id", "block_idx")}
         event.update(actor="pe", instruction=instruction, monotonic_ns=stamp)
         if row["kind"] == "pto_begin":
-            if "addr" in row:
+            if "layout" in row or "indexed" in row:
+                if self.detail == "operands" or "addr" in row or ("layout" in row and "indexed" in row):
+                    raise ValueError("conflicting Tile footprint sources")
+                event["arguments"] = row
+            elif "addr" in row:
                 event["declared"] = self.windows.footprint(row)
         else:
             if instruction not in {"TLOAD", "TSTORE"}:
@@ -490,10 +604,20 @@ class _KernelRecords:
             raise ValueError("unmatched PTO exit")
         call.update(pto_call=self.tile_records, end_ns=stamp)
         self.tile_records += 1
+        if "arguments" in call:
+            if row["groups"] != []:
+                raise ValueError("Tile arguments and explicit groups cannot describe the same call")
+            for part, ranges in self.windows.tile_arguments(call.pop("arguments")):
+                if len(ranges) > 1:
+                    part.update(ranges=ranges, bytes=sum(length for _, length in ranges))
+                self.record_access({**call, **part})
+            return
         declared = call.pop("declared", None)
         by_window = call.pop("operand_groups", {})
         if self.keep(call["task_id"]) and self.mode == "all" and not row["groups"]:
             self.empty_calls.append(call)
+        if len({g["footprint_source"] for g in row["groups"]}) > 1:
+            raise ValueError("mixed footprint sources in one PTO call")
         seen = set()
         for group in row["groups"]:
             part = self.windows.footprint(group)
@@ -501,11 +625,10 @@ class _KernelRecords:
             if key in seen or key[2] not in {"read", "write"}:
                 raise ValueError("duplicate or invalid PTO window/direction group")
             seen.add(key)
-            source = group["footprint_source"]
-            if source != "observed" and not (self.detail == "tile_only" and source == "declared"):
-                raise ValueError("invalid PTO footprint source")
-            part.update(call, op=key[2], footprint_source=source)
-            if declared is not None and key == (
+            part.update(call, op=key[2], footprint_source=group["footprint_source"])
+            if part["footprint_source"] == "semantic":
+                part["logical_bytes"] = group["logical_bytes"]
+            elif declared is not None and key == (
                 *_window_id(declared),
                 "read" if call["instruction"] == "TLOAD" else "write",
             ):
@@ -526,13 +649,9 @@ class _KernelRecords:
         self.tile_records += 1
 
     def finish_counts(self, tile, row, operands):
-        if self.detail == "tile_only":
-            if row["measured_bytes"] is not None or row["operand_count"] is not None:
-                raise ValueError("Tile-only capture cannot report measured operands")
-        else:
-            measured, count = _uint(row, "measured_bytes"), _uint(row, "operand_count")
-            if (not count) != (not measured) or count > measured:
-                raise ValueError("inconsistent Tile byte and operand counts")
+        counts = _tile_counts(row, self.detail)
+        if counts is not None:
+            measured, count = counts
             if self.detail == "operands":
                 if operands is None:
                     operands = _OperandGroup(self.keep(tile["task_id"]))
@@ -708,6 +827,7 @@ def _decoded_documents(kernel, runtime, header, raw, counts):
     totals = {
         **common,
         "measured_bytes": kernel.traffic if memory else None,
+        **({"logical_tile_bytes": kernel.logical_tile_bytes} if kernel.logical_tile_bytes else {}),
         "kernel_scope_count": kernel.scope_count,
         "sync_count": kernel.sync_count if header.get("sync_capture") else None,
         **({"observed_selected_tasks": sorted(tasks - kernel.unseen_tasks)} if tasks else {}),
@@ -742,7 +862,7 @@ def _decoded_documents(kernel, runtime, header, raw, counts):
             remote = {"read": 0, "write": 0}
             for access in kernel.accesses:
                 if access["locality"] == "remote":
-                    remote[access["op"]] += access.get("measured_bytes", access["bytes"])
+                    remote[access["op"]] += traffic_bytes(access)
             events["remote_bytes"] = remote
     return events, totals if kernel.projected else None
 
@@ -1062,7 +1182,7 @@ def main():
     parser.add_argument(
         "--tile-detail",
         choices=("semantic", "operands", "tile_only"),
-        help="summarize measured PTO operands (default), retain individual operands, or collect only PTO footprints",
+        help="derive Tile traffic from call arguments (default), retain CPU operands, or collect only Tile footprints",
     )
     parser.add_argument(
         "--task",

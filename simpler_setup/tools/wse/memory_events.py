@@ -6,15 +6,15 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Correlate measured WSE memory operands with physical execution and optional caller annotations."""
+"""Correlate WSE memory transfers with physical execution and optional caller annotations."""
 
 import json
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from itertools import accumulate
 
-from . import PTO_MEMORY_INSTRUCTIONS, event_tasks
-from .memory_capture import RUN, SUMMARY
+from . import PTO_MEMORY_INSTRUCTIONS, event_tasks, traffic_bytes
+from .memory_capture import RUN, SUMMARY, _tile_counts
 from .sync_events import append_kernel_sync, kernel_sync_evidence, sync_write_words
 
 KINDS = {"weight", "kv_cache", "activation", "runtime_sync"}
@@ -203,7 +203,7 @@ def _footprint(row):
             raise ValueError("overlapping or unordered Tile ranges")
         spans.append((offset, offset + length))
     if spans[0][0] != _integer(row, "offset") or sum(hi - lo for lo, hi in spans) != _integer(row, "bytes"):
-        raise ValueError("Tile base or logical byte count differs from its footprint")
+        raise ValueError("Tile base or byte count differs from its footprint")
     return spans
 
 
@@ -253,13 +253,10 @@ def _operation(row, detail, spans):
 
 
 def _set_operand_detail(row, operation, detail, spans, end):
-    if detail == "tile_only":
-        if row["measured_bytes"] is not None or row["operand_count"] is not None:
-            raise ValueError("Tile-only capture contains a measured operand count")
+    counts = _tile_counts(row, detail)
+    if counts is None:
         return
-    measured, count = _integer(row, "measured_bytes"), _integer(row, "operand_count")
-    if (not count) != (not measured) or count > measured:
-        raise ValueError("inconsistent Tile operand count and byte count")
+    measured, count = counts
     operation.update(measured_bytes=measured, operand_count=count)
     if detail == "operands":
         operands = row["operands"]
@@ -394,7 +391,7 @@ def _capture_settings(capture):
     ):
         raise ValueError("expected a version 2 CLOCK_MONOTONIC WSE capture with Tile coverage")
     if capture.get("complete") is not True:
-        raise ValueError("incomplete capture: measured traffic totals are unavailable")
+        raise ValueError("incomplete capture: traffic totals are unavailable")
     mode = capture.get("mode", "all")
     allowed_modes = ("remote", "all") if capture.get("memory_capture", True) else (None,)
     if mode not in allowed_modes:
@@ -438,7 +435,7 @@ def _runtime_activity(capture, windows):
 
 
 def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
-    """Join measured byte ranges, caller descriptions, and timestamped physical PE intervals."""
+    """Join byte ranges, caller descriptions, and timestamped physical PE intervals."""
     detail, mode = _capture_settings(capture)
     run_id = swimlane["metadata"].get("memory_capture_id")
     if not run_id or run_id != capture.get("capture_id"):
@@ -468,7 +465,8 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
     )
     accesses = []
     totals = {"read": 0, "write": 0}
-    traffic = defaultdict(lambda: defaultdict(lambda: {"read": 0, "write": 0}))
+    measured = defaultdict(lambda: defaultdict(lambda: {"read": 0, "write": 0}))
+    logical = defaultdict(measured.default_factory)
     used = set(groups)
     empty_regions = _WindowRegions([], [])
     for sequence, row in enumerate(capture["accesses"]):
@@ -514,18 +512,21 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         access.update(
             {key: row[key] for key in ("gm_domain_id", "mapping_id", "mapping_offset", "read_only") if key in row}
         )
+        if actor == "dma" or (actor == "pe" and detail != "tile_only"):
+            source = operation["instruction"]
+            if source in ("scalar", "operand"):
+                source = "C++"
+            traffic = logical if operation.get("footprint_source") == "semantic" else measured
+            size = traffic_bytes(operation)
+            traffic[source][path][op] += size
+            if path == "remote":
+                totals[op] += size
         if actor == "pe":
             core, pe = _integer(row, "issuer_core_id"), _integer(row, "pe_id")
             if "pc" in row:
                 access["pc"] = hex(_integer(row, "pc"))
             access.update(core=core, pe=pe, task=_integer(row, "task_id"), block=_integer(row, "block_idx"))
             used.add(f"core-{core}")
-            if detail != "tile_only":
-                source = row["instruction"] if row["instruction"] in PTO_MEMORY_INSTRUCTIONS else "C++"
-                measured = operation["measured_bytes"]
-                traffic[source][path][op] += measured
-                if path == "remote":
-                    totals[op] += measured
             if (
                 "logical_bytes" in operation
                 and "measured_bytes" in operation
@@ -553,9 +554,6 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         elif actor == "dma":
             _join_dma_completion(row, access, dma_ends, swimlane)
             used.add(f"core-{access['core']}")
-            traffic["DMA"][path][op] += access["measured_bytes"]
-            if path == "remote":
-                totals[op] += access["measured_bytes"]
         if mode == "remote" and access["path"] != "remote":
             raise ValueError("remote-only capture contains a non-remote access")
         accesses.append(access)
@@ -585,7 +583,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         if mode and complete and detail != "tile_only" and count != totals[op]:
             issues.append(
                 _diagnostic(
-                    "warning", f"Remote {op} traffic measured {totals[op]} B. The source expectation is {count} B."
+                    "warning", f"Remote {op} traffic totals {totals[op]} B. The source expectation is {count} B."
                 )
             )
     sync, protocols = kernel_sync_evidence(
@@ -600,6 +598,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         (swimlane["traceEvents"][index] for _, index in dma_ends.values()),
     )
     issues.extend(_diagnostic(p["status"], p["name"] + ": " + p["message"]) for p in protocols if p["status"] != "ok")
+    known = mode and complete and not outside_selection and detail != "tile_only"
     return {
         "backend": capture.get("backend"),
         "capture_id": run_id,
@@ -609,9 +608,8 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         "sync_protocols": protocols,
         "tile_detail": detail,
         "scope_count": len(scopes),
-        "measured_by_instruction": dict(traffic)
-        if mode and complete and not outside_selection and detail != "tile_only"
-        else None,
+        "measured_by_instruction": dict(measured) if known else None,
+        **({"logical_by_instruction": dict(logical)} if known and logical else {}),
         "empty_pto_calls": empty_calls,
         "complete": complete,
         "title": annotations.get("title", "WSE memory access report"),
@@ -626,7 +624,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         "slices": slices,
         "issues": issues,
         "observed": totals,
-        "actual": totals if mode and complete and not outside_selection and detail != "tile_only" else None,
+        "actual": totals if known else None,
         "expected": expected,
     }
 
@@ -672,22 +670,26 @@ def _trace_call_arguments(parts):
     """Describe a single invocation that accesses multiple directions or windows."""
     first = parts[0]
     groups = [_trace_access_arguments(part) for part in parts]
-    identity = ("instruction", "slice", "stamp", "duration_ns")
+    identity = ("instruction", "slice", "stamp", "duration_ns", "footprint_source")
     if any(any(part[k] != first[k] for k in identity) for part in parts):
         raise ValueError("PTO call ID belongs to different invocations")
     args = {
         "instruction": first["instruction"],
         "pto_call": first["pto_call"],
+        "footprint_source": first["footprint_source"],
         "target": ", ".join(dict.fromkeys(part["window"] for part in parts)),
         "operation": " + ".join(dict.fromkeys(part["op"] for part in parts)),
         "access_path": " + ".join(dict.fromkeys(part["path"] for part in parts)),
         "bytes": sum(part["footprint_bytes"] for part in parts),
         "groups": json.dumps(groups, separators=(",", ":")),
     }
-    if "measured_bytes" in first:
+    semantic = first["footprint_source"] == "semantic"
+    if semantic or "measured_bytes" in first:
+        field = "logical_bytes" if semantic else "measured_bytes"
         for op in ("read", "write"):
-            args[op + "_bytes"] = sum(part["measured_bytes"] for part in parts if part["op"] == op)
-        args["measured_bytes"] = args["read_bytes"] + args["write_bytes"]
+            args[op + "_bytes"] = sum(part[field] for part in parts if part["op"] == op)
+        args[field] = args["read_bytes"] + args["write_bytes"]
+    if "measured_bytes" in first:
         args["operand_count"] = sum(part["operand_count"] for part in parts)
     return args
 
@@ -727,8 +729,10 @@ def _append_access_slices(events, selected, joined, host, shift):
             if label in ("scalar", "operand"):
                 label = f"{'Scalar' if label == 'scalar' else 'CPU'} {row['op']}"
             target = args["target"].replace("core-", "Core ")
-            coverage = args.get("measured_bytes", args["bytes"])
-            name = " · ".join([f"{args['access_path'].title()} {label}", *names, target, f"{coverage} B"])
+            size = f"{traffic_bytes(args)} B"
+            if args.get("footprint_source") == "semantic":
+                size += " logical"
+            name = " · ".join([f"{args['access_path'].title()} {label}", *names, target, size])
         shape = {"ph": "i", "s": "t"}
         if "duration_ns" in row:
             shape = {"ph": "X", "dur": row["duration_ns"] / 1000}
@@ -756,7 +760,7 @@ def _append_empty_calls(events, joined, shift):
             "task": call["task_id"],
             "block_idx": call["block_idx"],
         }
-        if joined["tile_detail"] != "tile_only":
+        if joined["tile_detail"] == "operands":
             args["measured_bytes"] = 0
         events.append(
             {
@@ -934,7 +938,7 @@ def _dispatch_capture(capture, trace, device_id, *, competing_words=None):
                 raise ValueError("disabled memory stream contains access records")
             counts[row["actor"]] -= 1
             if row["locality"] == "remote" and remote is not None:
-                remote[row["op"]] -= row.get("measured_bytes", row["bytes"])
+                remote[row["op"]] -= traffic_bytes(row)
     return {
         **stream,
         "dispatch_only": True,

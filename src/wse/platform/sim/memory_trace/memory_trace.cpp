@@ -11,6 +11,7 @@
 #include "common/hardware_spec.h"
 #include "dr_api.h"
 #include "sync_operand.h"
+#include "include/wse_tile_probe.h"
 #include "drmgr.h"
 #include "drutil.h"
 #include "drwrap.h"
@@ -65,7 +66,7 @@ struct Coverage {
 struct Transfer {
     const char *opcode{};
     uint64_t begin{};
-    bool emitted{};
+    bool emitted{}, semantic{};
     std::vector<Coverage> coverage;
 
     Coverage &group(uintptr_t base, bool write) {
@@ -106,6 +107,7 @@ struct TraceTls {
     WordAccess *pending;
     Lane *dynamic_tile;
     uintptr_t start, last_chunk;
+    uintptr_t payload_offset, payload_chunks;
 };
 constexpr uint TLS_SLOTS = sizeof(TraceTls) / sizeof(void *);
 constexpr uint CHUNK_SHIFT = 6;
@@ -343,6 +345,7 @@ void begin_execution(void *wrap, void **data) {
     local.start = first - std::min(first, CHUNK_BYTES - 1);
     local.last_chunk = end > local.start ? (end - 1 - local.start) >> CHUNK_SHIFT : 0;
     local.lane = state;
+    local.payload_chunks = 0;
     *data = state;
 }
 void enter(void *wrap, void **data) {
@@ -352,7 +355,7 @@ void enter(void *wrap, void **data) {
         fail("inconsistent PE kernel invocation");
     if (session->memory) {
         auto *module = dr_lookup_module(reinterpret_cast<app_pc>(arg(wrap, 5)));
-        if (!module || !dr_get_proc_address(module->handle, "wse_pto_memory_probe"))
+        if (!module || !dr_get_proc_address(module->handle, "wse_pto_transfer_probe"))
             fail("kernel ELF lacks WSE Tile capture support: compile it using the capture launcher");
         dr_free_module_data(module);
     }
@@ -399,14 +402,105 @@ void emit_ranges(Lane &who, const std::map<uintptr_t, uintptr_t> &ranges) {
     }
     emit(who, "]");
 }
-void emit_pto_begin(Lane &who) {
+using IndexOffsets = std::map<uintptr_t, std::vector<uintptr_t>>;
+void emit_pto_begin(
+    Lane &who, const WseTileLayout *layout = nullptr, const IndexOffsets *indexed = nullptr, uint64_t width = 0
+) {
     who.tile.emitted = true;
     emit(
         who,
         "{\"kind\":\"pto_begin\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
-        "\"monotonic_ns\":%llu,\"op\":\"%s\"}\n",
+        "\"monotonic_ns\":%llu,\"op\":\"%s\"",
         who.owner, who.core, who.pe, who.tile.begin, who.tile.opcode
     );
+    if (layout) {
+        emit(
+            who,
+            ",\"layout\":{\"addr\":%llu,\"rows\":%llu,\"columns\":%llu,\"element_bits\":%llu,"
+            "\"row_stride\":%llu,\"column_stride\":%llu,\"row_major\":%s}",
+            layout->address, layout->rows, layout->columns, layout->element_bits, layout->row_stride,
+            layout->column_stride, layout->row_major ? "true" : "false"
+        );
+    } else if (indexed) {
+        emit(who, ",\"indexed\":[");
+        bool first = true;
+        for (const auto &[base, offsets] : *indexed) {
+            emit(who, "%s{\"addr\":%llu,\"element_bytes\":%llu,\"offsets\":[", first ? "" : ",", base, width);
+            for (size_t i = 0; i < offsets.size(); ++i)
+                emit(who, "%s%llu", i ? "," : "", offsets[i]);
+            emit(who, "]}");
+            first = false;
+        }
+        emit(who, "]");
+    }
+    emit(who, "}\n");
+}
+const Window *find_window(const Lane &who, uintptr_t address, uintptr_t bytes) {
+    const auto &windows = who.windows;
+    const auto it = std::partition_point(windows.begin(), windows.end(), [address](const Window &w) {
+        return w.base + w.bytes <= address;
+    });
+    return it != windows.end() && intersects(*it, address, bytes) ? &*it : nullptr;
+}
+// Exclude only full chunks inside a known application window. A transfer
+// starting in the last 63 bytes can extend into Runtime Reserve or leave GM.
+void skip_payload(const Window &w) {
+    auto &local = tls();
+    const auto bytes = w.core >= 0 ? w.app_bytes : w.bytes;
+    local.payload_offset = w.base - local.start;
+    local.payload_chunks = bytes < CHUNK_BYTES ? 0 : (bytes - (CHUNK_BYTES - 1)) >> CHUNK_SHIFT;
+}
+bool in_payload(const Window &w, const Lane &who, uintptr_t address, uintptr_t bytes) {
+    if (who.owner != w.owner) fail("PE accessed another Worker's window");
+    const auto limit = w.core >= 0 ? w.app_bytes : w.bytes;
+    return w.core != -2 && address >= w.base && address + bytes <= w.base + limit;
+}
+// Only the bounding interval is needed for window selection. The decoder
+// computes the actual footprint, including gaps and overlapping rows.
+bool collect_layout(Lane &who, const WseTileLayout &layout) {
+    const auto &[base, rows, cols, bits, rs, cs, row_major] = layout;
+    if (!rows || !cols || !bits) fail("empty Tile layout");
+    const auto lanes = row_major ? cols : rows;
+    const auto lines = row_major ? rows : cols;
+    const auto line_stride = row_major ? rs : cs;
+    uintptr_t extent, tail;
+    if (row_major && bits != 4) {
+        if (__builtin_mul_overflow(lanes - 1, cs, &tail) || __builtin_add_overflow(tail, bits / 8, &tail))
+            fail("invalid Tile column stride");
+    } else {
+        if (__builtin_mul_overflow(lanes, bits, &tail)) fail("invalid Tile line");
+        tail = tail / 8 + (tail % 8 != 0);
+    }
+    if (__builtin_mul_overflow(lines - 1, line_stride, &extent) || __builtin_add_overflow(extent, tail, &extent) ||
+        extent > UINTPTR_MAX - base)
+        fail("invalid Tile layout");
+    const auto *w = find_window(who, base, extent);
+    if (!w) return true;
+    if (!in_payload(*w, who, base, extent)) return false;
+    skip_payload(*w);
+    if (selected(*w, who)) emit_pto_begin(who, &layout);
+    return true;
+}
+// Use one source per call. Transfers touching a control region or crossing
+// a window need the original per-operand checks, including sync validation.
+bool collect_spans(Lane &who, const WseTileSpan *spans, uint64_t count) {
+    if (count == UINT64_MAX) return false;
+    if (!count) return true;
+    if (!spans) fail("missing Tile indices");
+    IndexOffsets indexed;
+    const Window *payload = nullptr;
+    for (uint64_t i = 0; i < count; ++i) {
+        const auto [address, bytes] = spans[i];
+        if (!bytes || bytes != spans->bytes || bytes > UINTPTR_MAX - address) fail("invalid Tile index");
+        const auto *w = find_window(who, address, bytes);
+        if (!w) continue;
+        if (!in_payload(*w, who, address, bytes)) return false;
+        payload = w;
+        if (selected(*w, who)) indexed[w->base].push_back(address - w->base);
+    }
+    if (payload) skip_payload(*payload);
+    if (!indexed.empty()) emit_pto_begin(who, nullptr, &indexed, spans->bytes);
+    return true;
 }
 void tile_begin(void *wrap, void **) {
     auto *who = tls().lane;
@@ -425,8 +519,12 @@ void tile_begin(void *wrap, void **) {
         fail("unknown PTO memory operation");
     tile.opcode = opcode;
     tile.begin = now();
-    if (!session->remote_only || session->sync) emit_pto_begin(*who);
-    if (session->detail == TileDetail::TILE_ONLY) tls().dynamic_tile = who;
+    const auto *layout = reinterpret_cast<const WseTileLayout *>(arg(wrap, 3));
+    const auto *spans = reinterpret_cast<const WseTileSpan *>(arg(wrap, 1));
+    tile.semantic = session->detail != TileDetail::OPERANDS &&
+                    (layout ? collect_layout(*who, *layout) : collect_spans(*who, spans, arg(wrap, 2)));
+    if (!tile.emitted && (!session->remote_only || session->sync)) emit_pto_begin(*who);
+    if (!tile.semantic && session->detail == TileDetail::TILE_ONLY) tls().dynamic_tile = who;
 }
 void tile_end(void *, void **) {
     auto *who = tls().lane;
@@ -434,6 +532,7 @@ void tile_end(void *, void **) {
     auto &tile = who->tile;
     if (!tile.opcode) fail("unmatched PTO end");
     tls().dynamic_tile = nullptr;
+    tls().payload_chunks = 0;
     if (!tile.emitted) {
         tile.opcode = nullptr;
         return;
@@ -482,7 +581,7 @@ void dma_complete(void *wrap, void **) {
 void register_kernel(void *wrap, void **) {
     auto *module = dr_lookup_module(reinterpret_cast<app_pc>(arg(wrap, 0)));
     if (!module) fail("registered PE kernel has no loaded module");
-    if (dr_get_proc_address(module->handle, "wse_pto_memory_probe")) {
+    if (session->memory && dr_get_proc_address(module->handle, "wse_pto_transfer_probe")) {
         auto *begin = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, "wse_pto_begin"));
         auto *end = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, "wse_pto_end"));
         if (!begin || !end || !drwrap_wrap(begin, tile_begin, nullptr) || !drwrap_wrap(end, tile_end, nullptr))
@@ -518,13 +617,6 @@ void module_load(void *, const module_data_t *module, bool) {
         if (pc && !drwrap_wrap(pc, probe.pre, probe.post)) fail("cannot attach WSE trace boundary", pc);
     }
 }
-const Window *find_window(const Lane &who, uintptr_t address, uint bytes) {
-    const auto &windows = who.windows;
-    const auto it = std::partition_point(windows.begin(), windows.end(), [address](const Window &w) {
-        return w.base + w.bytes <= address;
-    });
-    return it != windows.end() && intersects(*it, address, bytes) ? &*it : nullptr;
-}
 void record(
     Lane &who, uintptr_t address, uint bytes, bool write, app_pc pc, bool supported, bool scalar,
     WordAccess *word = nullptr
@@ -555,6 +647,9 @@ void record(
     if (sync && !session->sync) return;
     if (!sync && session->detail == TileDetail::TILE_ONLY && !who.tile.opcode) return;
     if (!sync && !selected(w, who)) return;
+    // Indexed calls can touch several windows, and complex operands still
+    // reach this callback. Never count their semantic payload a second time.
+    if (who.tile.opcode && who.tile.semantic && !runtime && !sync) return;
     if (sync || (word && word->op != WordOp::LOAD && word->op != WordOp::STORE)) {
         if (!word || word->op == WordOp::NONE) fail("unsupported synchronization word instruction", pc);
         if (sync && ((bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8) || address % bytes))
@@ -824,6 +919,22 @@ void guarded_call(void *ctx, instrlist_t *bb, instr_t *inst, uint offset, app_pc
             add(INSTR_CREATE_sub(ctx, ea, ea, tmp));
             dr_insert_read_raw_tls(ctx, bb, inst, tls_register, tls_offset + offsetof(TraceTls, last_chunk), scratch);
             add(INSTR_CREATE_sub_shift(ctx, tmp, tmp, ea, OPND_CREATE_LSR(), OPND_CREATE_INT(CHUNK_SHIFT)));
+            if (session->memory && session->detail != TileDetail::OPERANDS) {
+                auto *restore = INSTR_CREATE_label(ctx);
+                add(INSTR_CREATE_tbnz(ctx, opnd_create_instr(restore), tmp, OPND_CREATE_INT(63)));
+                // Skip a semantic payload when ((address - base) >> 6) < payload_chunks.
+                // Zero chunks leaves scalar, Runtime and sync observation unchanged.
+                dr_insert_read_raw_tls(
+                    ctx, bb, inst, tls_register, tls_offset + offsetof(TraceTls, payload_offset), scratch
+                );
+                add(INSTR_CREATE_sub(ctx, ea, ea, tmp));
+                add(INSTR_CREATE_ubfm(ctx, ea, ea, OPND_CREATE_INT(CHUNK_SHIFT), OPND_CREATE_INT(63)));
+                dr_insert_read_raw_tls(
+                    ctx, bb, inst, tls_register, tls_offset + offsetof(TraceTls, payload_chunks), scratch
+                );
+                add(INSTR_CREATE_sub(ctx, tmp, ea, tmp));
+                add(restore);
+            }
         }
         dr_restore_reg(ctx, bb, inst, addr, SPILL_SLOT_2);
         if (computed) add(INSTR_CREATE_tbnz(ctx, opnd_create_instr(skip), tmp, OPND_CREATE_INT(63)));
@@ -848,7 +959,6 @@ dr_emit_flags_t instrument(void *ctx, void *, instrlist_t *bb, instr_t *inst, bo
     if (!instr_is_app(inst) || instr_is_prefetch(inst) ||
         (!instr_reads_memory(inst) && !instr_writes_memory(inst) && instr_get_opcode(inst) != OP_dc_zva))
         return DR_EMIT_DEFAULT;
-    // Known logical shapes need no machine instrumentation in footprint-only mode.
     const auto observed = session->detail == TileDetail::TILE_ONLY && !session->sync ?
                               offsetof(TraceTls, dynamic_tile) :
                               offsetof(TraceTls, lane);

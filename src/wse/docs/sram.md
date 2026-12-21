@@ -312,7 +312,7 @@ python -m pytest tests/st/wse/host_build_graph/memory_access/test_memory_access.
 | ------ | ------------- |
 | `memory_access_records.jsonl` and `memory_accesses.json` | Raw records and decoded Tile, scalar and DMA accesses give the physical issuer, target window, byte ranges and traffic. The decoded data can be consumed independently. |
 | `merged_swimlane.json` | Open in Perfetto. Inspect PE instructions on the issuing kernel lane and DMA requests on the Core’s DMA lane. Swimlane and access records use the same capture ID and monotonic clock. |
-| `wse_memory_report.html` | Open locally. Filter replay by access path, adjust playback speed, and inspect the full window or zoom in on touched offsets. Earlier writes stay visible in the placement view. Compare measured remote traffic with declared expectations. |
+| `wse_memory_report.html` | Open locally. Filter replay by access path, adjust playback speed, and inspect the full window or zoom in on touched offsets. Earlier writes stay visible in the placement view. Compare captured remote traffic with declared expectations. |
 
 For a large run, pass `--decode summary` to the launcher, or run
 `python -m simpler_setup.tools.wse.memory_capture --decode summary "$run_dir"`
@@ -321,8 +321,10 @@ the default `--decode events`. The summary discards individual events after
 validation and writes `memory_summary.json`. With `--tile-detail operands`, the
 summary tracks the disjoint address ranges of each active Tile. Repeated accesses
 to the same range add to the measured byte count without growing that range set.
-The summary reports application bytes by issuer class and access path, Runtime
-bytes by actor and direction, PE invocation count and kernel sync access count.
+The summary splits application traffic into `measured_bytes` by actor and
+`logical_tile_bytes` by locality and direction when semantic transfers are present.
+`remote_bytes` includes both sources. Runtime bytes, PE invocations and kernel
+sync accesses have separate counters.
 A disabled sync collector gives `null`, an enabled collector with zero accesses
 gives `0`, and Tile-only capture gives `null` for measured PE bytes. L3 summaries
 retain these fields per Device. Correlating individual events with the swimlane
@@ -361,7 +363,7 @@ For a local L3 Worker, the view root reports SRAM and shared GM traffic. Each
 converter on each file to generate `merged_swimlane.json` beside it. The
 converter finds the view's decoded memory file two levels up and overlays the
 events for that Device and dispatch. Host transfers have process-wide scope.
-The detailed root report requires the default all-access capture with measured operands.
+The detailed root report requires an all-access capture with PE traffic totals.
 
 ```bash
 for records in "$view"/rank*/d*/chip_swimlane_records.json; do
@@ -416,7 +418,7 @@ value transition and the word has a unique publisher in the capture.
 The example submits an SS on Core 2 and a synchronized Group on Cores 2 and 6.
 Core 6 / PE 3 reads X on Core 2 with a 32-byte TLOAD and a 4-byte scalar
 read. Core 2 / PE 2 writes the other Core's output with a strided TSTORE and
-a scalar write. Both remote totals are 36 B. Check the measured byte ranges,
+a scalar write. Both remote totals are 36 B. Check the byte ranges,
 the untouched eight-byte gap and the issuing PE tracks with the workload's
 acceptance commands.
 
@@ -446,9 +448,9 @@ python -m "$case_module" "$run_dir" --devices 0 1 --verify-report
 ```
 
 Open `wse_memory_report.html` for each domain's capacity, declared objects
-and measured reads and writes by Host, PE or DMA engine. DMA traffic retains its requesting PE.
+and reads and writes by Host, PE or DMA engine. DMA traffic retains its requesting PE.
 The SRAM table identifies the physical target Device and Core separately from
-the issuer. Measured bytes count repeated accesses, while touched ranges
+the issuer. Traffic counts repeated accesses, while touched ranges
 show their union. `wse_gm_layout.json` records these tables under
 `sram_traffic` and `domains`. Declare each KV page with its `gm_domain_id`,
 offset and length. For `--devices 0 1`, Device 1, Core 2, PE 2 issues a
@@ -462,16 +464,39 @@ Masked and atomic indexed operations retain their instruction names, such as
 `MGATHER_MASK` and `MSCATTER_ADD`. Other executed window accesses appear under **C++**.
 Offline tools can also read `TSTORE_FP` from older WSE captures.
 
-`--tile-detail semantic` (default) reports one Perfetto slice per selected
-call. Each window and direction has an independent measured byte count and
-a union of the byte ranges touched. An indexed read that visits one address
-three times counts all three reads. An atomic scatter can have read and
-write groups in the same slice. The JSON's `pto_call` joins those groups.
-`operands` also keeps individual machine accesses with PC and timestamp.
-`tile_only` reports footprints without measured totals, ordinary PE accesses or Runtime traffic.
-The LINX collector derives these ranges from executed memory operands, including active lanes
-of masked operations. Times and byte totals
-refer to the instrumented CPU ELF execution.
+The default `--tile-detail semantic` records one interval per PTO memory call.
+The capture header snapshots the arguments of the issuing PE. The raw
+`pto_begin` and `pto_end` records bracket the operation in the same execution
+as the chip swimlane. Pure Tile arithmetic contributes no SRAM or GM accesses.
+
+| Instruction | Recorded during execution | Reconstructed offline |
+| ----------- | ------------------------- | --------------------- |
+| `TLOAD`, `TSTORE` | A single `layout` with base, valid rows and columns, element width in bits, byte strides and order. Non-producers contribute no data. | Packed lines, strides, overlapping rows, touched ranges and traffic. |
+| `MGATHER`, `MSCATTER` and variants | The `indexed` entry for each window holds its base, element size and effective byte offsets after masking. Duplicates stay in the list. | Union of active ranges, traffic with repeats and read/write directions for atomics. |
+
+For example, a row-major FP4 `TLOAD` with 32 rows, 128 columns and 68 B row
+stride reads 32 × 64 B. The four padding bytes after each row stay untouched.
+The raw record needs one descriptor even when the CPU implementation reads
+each packed byte twice. The client filters fixed-width application operands
+inside the transfer. Other instruction forms still pass through window checks
+to avoid double counting and preserve Runtime and sync observations.
+The decoded data has a separate group per window and direction, joined by `pto_call`.
+
+| Field | Meaning |
+| ----- | ------- |
+| `ranges` and `bytes` | Union of touched addresses in this window and direction. Gaps stay visible. |
+| `footprint_source: semantic` | `logical_bytes` counts each active transfer. Three reads of the same 4 B word count as 12 B over a 4 B footprint. Indexed atomics count one read and one write per active lane. `measured_bytes` and `operand_count` are null. |
+| `footprint_source: observed` | The client follows CPU memory instructions. `measured_bytes` includes repeated accesses. |
+
+Weight-layout loads, shared write-view assembly, custom GM views and transfers
+that require control-region or boundary checks use CPU observation for the
+entire call.
+Ordinary C++ memory accesses, Runtime accesses and sync words retain their
+existing collection paths. Use `--tile-detail operands` to observe all Tile
+operations and retain individual CPU operands with PC and timestamp.
+`tile_only` omits ordinary PE accesses, Runtime traffic and measured totals.
+Timestamps describe the instrumented CPU run. Logical bytes describe requests
+at the PTO interface and do not predict physical bus traffic.
 
 For a workload that exercises dense, indexed and atomic transfers, replace the example
 module in the capture command with

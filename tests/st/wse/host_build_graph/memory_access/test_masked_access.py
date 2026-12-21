@@ -20,6 +20,7 @@ from simpler import Worker
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
+from simpler_setup.tools.wse import traffic_bytes
 from simpler_setup.tools.wse.runner import run_capture
 from tests.st.wse.host_build_graph.scene_helpers import DEFAULT_CORES, build_callable
 
@@ -99,9 +100,14 @@ def verify_capture(directory, *, require_sync=False):
         assert (event["issuer_core_id"], event["pe_id"]) == (2, 3)
         base = 128 if event["instruction"] == "MGATHER_MASK" else 160
         assert event["ranges"] == [[base + 4, 4], [base + 12, 4]]
-        assert event["bytes"] == 8 and event["measured_bytes"] == 12
+        assert event["bytes"] == 8 and traffic_bytes(event) == 12
+        if root["tile_detail"] == "operands":
+            assert event["footprint_source"] == "observed" and event["operand_count"] > 0
+        else:
+            assert event["footprint_source"] == "semantic"
+            assert event["measured_bytes"] is None and event["operand_count"] is None
     (store,) = (e for e in root["accesses"] if e.get("instruction") == "TSTORE")
-    assert (store["locality"], store["offset"], store["measured_bytes"]) == ("global", 0, 32)
+    assert (store["locality"], store["offset"], traffic_bytes(store)) == ("global", 0, 32)
     end = next(w["bytes"] for w in root["windows"] if w.get("core_id") == DEFAULT_CORES - 1)
     scalars = [e for e in root["accesses"] if e.get("instruction") == "scalar"]
     assert [(e["locality"], e["op"], e["offset"], e["bytes"]) for e in scalars] == [
@@ -114,6 +120,14 @@ def verify_capture(directory, *, require_sync=False):
         ("remote", "write", end - 4, 4),
     ]
     if require_sync:
+        with (directory / "memory_access_records.jsonl").open() as stream:
+            calls = [r for r in map(json.loads, stream) if r["kind"] == "pto_begin"]
+        assert [r["op"] for r in calls] == ["TLOAD", "TLOAD", "MGATHER_MASK", "TSTORE", "MSCATTER_MASK"]
+        for call in (calls[0], calls[1], calls[3]):
+            layout = call["layout"]
+            assert (layout["rows"], layout["columns"]) == (1, 8)
+        assert calls[2]["indexed"][0]["offsets"] == [132, 140, 140]
+        assert calls[4]["indexed"][0]["offsets"] == [164, 172, 172]
         assert root["sync_capture"]
         _verify_runtime(directory, root)
     if root["sync_capture"]:
