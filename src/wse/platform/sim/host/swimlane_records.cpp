@@ -114,7 +114,7 @@ bool DmaTrace::write(std::ostream &out) const {
             << ",\"core_id\":" << e.core << ",\"pe_id\":" << e.pe << ",\"monotonic_ns\":" << e.timestamp_ns;
         if (e.phase == DmaPhase::Submit) {
             const auto &t = e.transfer;
-            out << ",\"slot\":" << e.event.slot;
+            out << ",\"slot\":" << e.event.slot << ",\"completion_sync_offset\":" << e.completion_address - sync_base;
             if (e.src_core == GLOBAL_MEMORY) out << ",\"src_gm_domain_id\":" << gm_domain_id;
             else out << ",\"src_core\":" << e.src_core << ",\"src_device_id\":" << e.src_device;
             out << ",\"dst_core\":" << e.dst_core << ",\"dst_device_id\":" << e.dst_device;
@@ -122,7 +122,8 @@ bool DmaTrace::write(std::ostream &out) const {
                 << ",\"row_bytes\":" << t.row_bytes << ",\"src_stride_bytes\":" << t.src_stride_bytes
                 << ",\"dst_stride_bytes\":" << t.dst_stride_bytes;
             if (t.notify_address)
-                out << ",\"notify_offset\":" << t.notify_address - sync_base << ",\"notify_value\":" << t.notify_value;
+                out << ",\"dst_counter_offset\":" << t.notify_address - (t.dst - e.dst_offset)
+                    << ",\"notify_op\":\"add_bytes\",\"notify_bytes\":" << t.rows * t.row_bytes;
         }
         out << '}';
         first = false;

@@ -11,6 +11,8 @@
 #pragma once
 
 #include "intrinsic.h"
+#include "sram_access.h"
+#include "wse/dma_counter.h"
 #include "wse/dma_types.h"
 #include <stdexcept>
 
@@ -34,6 +36,45 @@ inline bool dma_test(const int64_t *args, DmaEvent event) {
 inline void dma_wait(const int64_t *args, DmaEvent event) {
     const auto &port = dma_port(args);
     port.wait(port.engine, event);
+}
+
+// A subscription is local to the receiving Core. It owns no DMA slot and never resets the counter.
+class DmaSubscription {
+    friend DmaSubscription dma_subscribe(const int64_t *, uint64_t, uint64_t);
+    friend bool dma_test(const int64_t *, DmaSubscription);
+    friend void dma_wait(const int64_t *, DmaSubscription);
+    DmaSubscription(void *engine, uint64_t address, uint32_t threshold) :
+        engine_(engine),
+        counter_(reinterpret_cast<const uint32_t *>(address)),
+        threshold_(threshold) {}
+    void *engine_;
+    const uint32_t *counter_;
+    uint32_t threshold_;
+};
+
+// The threshold is the absolute byte count, including any initial counter value.
+inline DmaSubscription dma_subscribe(const int64_t *args, uint64_t address, uint64_t threshold) {
+    if (threshold > UINT32_MAX) throw std::out_of_range("WSE DMA byte threshold exceeds counter capacity");
+    const auto &port = dma_port(args);
+    const auto *global = reinterpret_cast<const GlobalContext *>(args[SPMD_GLOBAL_CONTEXT_INDEX]);
+    const auto &access = *reinterpret_cast<const SramAccess *>(global->sram_base + global->sram_access_offset);
+    SramView view{};
+    if (address % alignof(uint32_t) ||
+        !resolve_sram(global->sram_base, access, address, sizeof(uint32_t), view, get_core_id()))
+        throw std::out_of_range("WSE DMA subscription requires an aligned local SRAM counter");
+    return DmaSubscription(port.engine, address, static_cast<uint32_t>(threshold));
+}
+
+inline bool dma_test(const int64_t *args, DmaSubscription sub) {
+    if (dma_port(args).engine != sub.engine_) throw std::logic_error("WSE DMA subscription belongs to another Core");
+    return __atomic_load_n(sub.counter_, __ATOMIC_ACQUIRE) >= sub.threshold_;
+}
+
+inline void dma_wait(const int64_t *args, DmaSubscription sub) {
+    if (dma_test(args, sub)) return;
+    const auto *local = reinterpret_cast<const LocalContext *>(args[SPMD_LOCAL_CONTEXT_INDEX]);
+    if (!local || !local->run_failed) throw std::logic_error("WSE DMA wait requires a live run");
+    detail::wait_counter(sub.counter_, sub.threshold_, *local->run_failed);
 }
 
 // Release only after the last user of this event has observed completion.

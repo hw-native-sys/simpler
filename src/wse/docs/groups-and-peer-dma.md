@@ -2,7 +2,7 @@
 
 The default Device has 144 Cores. An explicit Group can span Cores on the
 executing Device. A Block group covers the selected PEs of one Block. DMA can
-use home GM and other Cores' application SRAM. Group synchronization does not
+use home GM and other Cores' application SRAM on the executing Device. Group synchronization does not
 move payload data or bind peer SRAM addresses.
 
 ## Logical IDs and physical synchronization resources
@@ -251,7 +251,8 @@ the last read. Use a direct PTO load when the consumer needs no local staging.
 
 [Peer DMA](sram.md#asynchronous-dma-pulls-and-pushes) supports producer pushes and
 consumer pulls. The issuer waits for completion and releases its event slot.
-For a push, synchronize with the consumer before it reads the destination. See the
+A receiver can use `dma_subscribe` and `dma_wait` on a destination-local counter
+to wait for the total number of expected payload bytes. See the
 [implementation status](groups-and-peer-dma-implementation.md).
 
 ## Native LINX execution and local store ordering

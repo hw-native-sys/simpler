@@ -86,6 +86,9 @@ def _peer_overwrite(capture, data, first, last):
             # The process-wide DMA trace only records completion. Its start can precede the last read.
             if row.get("end_ns", stamp) < first or (stamp > last and row["actor"] != "dma"):
                 continue
+            if row["actor"] == "dma":
+                # Peer streams have completion-only records without the counter address.
+                return True
             if "operands" in row:
                 if any(first <= op["monotonic_ns"] <= last and _overlaps(op, start, size) for op in row["operands"]):
                     return True
@@ -97,7 +100,23 @@ def _peer_overwrite(capture, data, first, last):
     return False
 
 
-def _protocol_check(spec, capture, synced, accesses, origin, window_key, dma_notifications):  # noqa: PLR0912
+def _dma_interference(accesses, key, start, end, first, last):
+    for row in accesses:
+        if row["actor"] != "dma" or row["op"] != "write" or row["window"] != key or row["stamp"] < first:
+            continue
+        if "dma_begin_ns" not in row:
+            return "DMA completion alone cannot exclude a payload or counter write to this window."
+        if row["dma_begin_ns"] > last:
+            continue
+        if any(lo < end and start < hi for lo, hi in row["ranges"]):
+            return "A DMA write to the protected range overlapped the exchange."
+        counter = row.get("dst_counter_offset")
+        if counter is not None and counter < end and start < counter + 4:
+            return "A DMA counter increment may have overwritten the protected range."
+    return None
+
+
+def _protocol_check(spec, capture, synced, accesses, origin, window_key):  # noqa: PLR0912
     name, offset, width, target = (spec[k] for k in ("name", "offset", "bytes", "target"))
     capacity = _app_capacity(capture)
     if (
@@ -180,16 +199,6 @@ def _protocol_check(spec, capture, synced, accesses, origin, window_key, dma_not
     candidates = [
         (i, r) for i, r in writes_before if r.get("written") == target and r["offset"] == offset and r["bytes"] == width
     ]
-    for event in dma_notifications:
-        args = event["args"]
-        word = args["notify_offset"]
-        if (
-            word < offset + width
-            and offset < word + 4
-            and origin + round(event["ts"] * 1000) <= load["end_ns"]
-            and ((word, 4) != (offset, width) or args["notify_value"] == target)
-        ):
-            return "warning", "A DMA notification may also have supplied the observed value.", None
     if target == 0:
         return "warning", "The observed zero may have come from Worker initialization.", None
     if len(candidates) != 1:
@@ -228,16 +237,8 @@ def _protocol_check(spec, capture, synced, accesses, origin, window_key, dma_not
         if ranges and r["op"] == "write"
     ):
         return "warning", "Protected range may be overwritten before the last consumer read.", None
-    if any(
-        r["actor"] == "dma"
-        and r["op"] == "write"
-        and r["window"] == key
-        and r["dma_begin_ns"] <= last_read_end
-        and first_write <= r["stamp"]
-        and any(lo < end and start < hi for lo, hi in r["ranges"])
-        for r in accesses
-    ):
-        return "warning", "A DMA write to the protected range overlapped the exchange.", None
+    if reason := _dma_interference(accesses, key, start, end, first_write, last_read_end):
+        return "warning", reason, None
     if any(
         r["actor"] == "host"
         and r["op"] == "write"
@@ -255,9 +256,7 @@ def _protocol_check(spec, capture, synced, accesses, origin, window_key, dma_not
     )
 
 
-def kernel_sync_evidence(
-    capture, annotations, accesses, origin, indexed, scopes, window_key, complete, dma_completions
-):
+def kernel_sync_evidence(capture, annotations, accesses, origin, indexed, scopes, window_key, complete):
     records = capture.get("sync_accesses", [])
     for r in records:
         capacity = _app_capacity(capture, r.get("source_device_id"))
@@ -268,9 +267,6 @@ def kernel_sync_evidence(
         begin, end = r["monotonic_ns"] - origin, r["end_ns"] - origin
         if len([i for i in indexed[key] if i in scopes and scopes[i][0] <= begin <= end <= scopes[i][1]]) != 1:
             raise ValueError(f"synchronization access outside a unique measured PE invocation: {key}")
-    completions = list(dma_completions)
-    notifications = [event for event in completions if "notify_offset" in event["args"]]
-    has_unobserved_notifications = any(event.get("cat") == "wse.memory.dma" for event in completions)
     results = []
     declarations = annotations.get("sync_protocols", [])
     if not isinstance(declarations, list):
@@ -280,10 +276,8 @@ def kernel_sync_evidence(
             raise ValueError("expected an application synchronization protocol")
         if not complete:
             status, detail, edge = "warning", "The data or PE interval capture is incomplete.", None
-        elif has_unobserved_notifications:
-            status, detail, edge = "warning", "DMA notification targets were not recorded.", None
         elif "sync_accesses" in capture:
-            status, detail, edge = _protocol_check(spec, capture, records, accesses, origin, window_key, notifications)
+            status, detail, edge = _protocol_check(spec, capture, records, accesses, origin, window_key)
         else:
             status, detail, edge = "warning", "Kernel synchronization capture was disabled.", None
         results.append({"name": spec["name"], "status": status, "message": detail, "edge": edge})
@@ -311,43 +305,7 @@ def sync_write_words(streams, device):
     return words
 
 
-def _dma_notifications(events, records, origin, competing_words=(), *, device_id=None):
-    """Link an observed value transition only when exactly one recorded DMA could publish it."""
-    writes = defaultdict(list)
-    for event in events:
-        args = event.get("args", {})
-        if event.get("cat") == "wse.dma" and args.get("phase") == "complete" and "notify_offset" in args:
-            writes[args["notify_offset"]].append(event)
-    candidates = {offset: entries[0] for offset, entries in writes.items() if len(entries) == 1}
-    for offset in competing_words:
-        candidates.pop(offset, None)
-    if not candidates:
-        return {}
-    # The collector admits only application sync words; calendar SRAM is disjoint and
-    # Host copies to sync SRAM are rejected. Any observed overlapping kernel write is ambiguous.
-    for r in records:
-        if device_id is not None and r.get("source_device_id", device_id) != device_id:
-            continue
-        if r["op"] != "read" and r.get("success") is not False:
-            for word in range(r["offset"] & ~3, r["offset"] + r["bytes"], 4):
-                candidates.pop(word, None)
-    prior, edges = set(), {}
-    for i, r in enumerate(records):
-        if "source_device_id" in r:
-            continue
-        done = candidates.get(r["offset"])
-        if done is None or r["op"] != "read" or r["bytes"] != 4 or r["order"] != "acquire" or "observed" not in r:
-            continue
-        key = (r["offset"], r["task_id"], r["block_idx"], *_identity(r))
-        if r["observed"] != done["args"]["notify_value"]:
-            prior.add(key)
-        elif key in prior and r["end_ns"] - origin >= round(done["ts"] * 1000):
-            edges[i] = done
-            prior.remove(key)
-    return edges
-
-
-def append_kernel_sync(trace, joined, *, competing_words=(), device_id=None):
+def append_kernel_sync(trace, joined):
     records, checks = joined["sync_accesses"], joined["sync_protocols"]
     level = trace["metadata"]["chip_swimlane_level"]
     if not records:
@@ -364,7 +322,6 @@ def append_kernel_sync(trace, joined, *, competing_words=(), device_id=None):
             flow = {"id": flow_id, "cat": "flow", "name": check["name"]}
             edges[src].append({**flow, "ph": "s"})
             edges[dst].append({**flow, "ph": "f", "bp": "e"})
-    dma_notifications = _dma_notifications(events, records, origin, competing_words, device_id=device_id)
     last, displayed = {}, {}
     for index, r in enumerate(records):
         core, pe = _identity(r)
@@ -382,7 +339,7 @@ def append_kernel_sync(trace, joined, *, competing_words=(), device_id=None):
         repeat = r["op"] == "read" and last.get((core, pe)) == signature
         last[core, pe] = signature
         for lv, tids in tracks.items():
-            if lv == primary and repeat and index not in edges and index not in dma_notifications:
+            if lv == primary and repeat and index not in edges:
                 previous = displayed[core, pe]
                 previous["observations"] = previous.get("observations", 1) + 1
                 previous["last_observation_end_monotonic_ns"] = str(r["end_ns"])
@@ -406,11 +363,6 @@ def append_kernel_sync(trace, joined, *, competing_words=(), device_id=None):
             )
             if lv == primary:
                 displayed[core, pe] = args
-                if (source := dma_notifications.get(index)) is not None:
-                    flow_id += 1
-                    flow = {"id": flow_id, "cat": "flow", "name": "DMA notification observed"}
-                    events.append({**flow, "ph": "s", "pid": source["pid"], "tid": source["tid"], "ts": source["ts"]})
-                    events.append({**endpoint, **flow, "ph": "f", "bp": "e", "ts": (r["end_ns"] - origin) / 1000})
                 for flow in edges.get(index, ()):
                     # Store and load instruction intervals can overlap on different PEs.
                     stamp = r["monotonic_ns"] if flow["ph"] == "s" else r["end_ns"]

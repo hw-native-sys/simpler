@@ -8,14 +8,17 @@ the first word. A producer can issue an ordinary release store there and a
 consumer an acquire load. The Host calendar assigns words for predecessors,
 Block completion in the other region. Reusable runtime-start, Block and explicit
 Group barriers retain per-member epochs separately from address-based sync words. DMA completion slots
-occupy its tail. DMA can also publish a release notification to an application
-word, which a consumer PE can observe directly. Instrumentation
-rejects a captured kernel access crossing into the calendar region.
+occupy its tail. Instrumentation rejects a captured kernel access crossing
+into the calendar region.
 
-A DMA notification arrow requires an unambiguous observed transition. A
-successful kernel write overlapping the same physical Device and sync word in
-any captured stream suppresses that arrow. The measured events remain visible.
-Equal offsets on distinct Devices refer to independent words.
+After each copy, a notified DMA adds the bytes written to a counter in the
+destination Core's application SRAM. The completion timestamp includes the final addition.
+The DMA record carries the counter offset and total payload bytes for the request. A kernel sync access at the
+same numeric offset refers to a different physical word and cannot establish a
+DMA notification flow. The protocol checker includes counter writes when
+checking protected data. A completion-only capture cannot exclude a write to
+the protected window when it lacks the DMA start time and counter address.
+The checker reports a warning in that case.
 
 ## Capture one execution
 
@@ -73,7 +76,7 @@ The caller can declare which word publishes which data interval. For the example
 }
 ```
 
-An offline task view or a single dispatch extracted from a multi-Device capture provides partial evidence and yields a warning. DMA notifications that could have supplied the observed value also leave the source ambiguous. A DMA write to the protected range can overlap the exchange anywhere between its recorded engine begin and completion.
+An offline task view or a single dispatch extracted from a multi-Device capture provides partial evidence and yields a warning. A DMA write to the protected range can overlap the exchange anywhere between its recorded engine begin and completion.
 
 For a multi-Device recording, the checker considers writes from every Device
 from the producer's first write through the consumer's last read. It matches

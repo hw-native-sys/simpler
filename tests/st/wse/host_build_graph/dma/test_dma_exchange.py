@@ -41,12 +41,12 @@ def run_case(output, platform="wsesim", device_id=0, *, chip_level=2):
         args = TaskArgs()
         for window, size, direction in (
             (source, 176, TensorArgType.INOUT),
-            (destination, 112, TensorArgType.INOUT),
+            (destination, 113, TensorArgType.INOUT),
             (consumed, 65, TensorArgType.OUTPUT_EXISTING),
         ):
             args.add_tensor(window.tensor(shapes=(size,), dtype=DataType.FLOAT32), direction)
         worker.copy_to(source, array("f", [guard]) * 176)
-        worker.copy_to(destination, initial)
+        worker.copy_to(destination, initial + array("f", [0]))
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(output)
@@ -61,6 +61,9 @@ def run_case(output, platform="wsesim", device_id=0, *, chip_level=2):
         actual = array("f", [0]) * 112
         worker.copy_from(actual, destination)
         assert actual.tolist() == expected
+        counter = array("I", [0])
+        worker.copy_from(counter, destination + 448)
+        assert counter[0] == 3 * 64 + 64
         results = array("f", [0]) * 65
         worker.copy_from(results, consumed)
         assert results.tolist() == [value for row in a for value in row] + b + [42.0]
@@ -89,6 +92,13 @@ def run_case(output, platform="wsesim", device_id=0, *, chip_level=2):
         (6, 3, 1, 64),
     ]
     for request in submissions:
+        assert (
+            request["completion_sync_offset"]
+            == sync["dma_offset"] + 6 * sync["dma_bytes_per_core"] + request["slot"] * 8
+        )
+        assert request["dst_counter_offset"] == 448
+        assert request["notify_op"] == "add_bytes"
+        assert request["notify_bytes"] == request["rows"] * request["row_bytes"]
         events = [r for r in raw["dma_records"] if r["request_id"] == request["request_id"]]
         assert [r["phase"] for r in sorted(events, key=lambda r: r["monotonic_ns"])] == ["submit", "begin", "complete"]
 
@@ -111,6 +121,7 @@ def write_annotations(output):
         add(f"B {endpoint}", "activation", core, b_offset, 64)
     add("Destination tail guard", "runtime_sync", 6, 384, 60)
     add("Previous input", "activation", 6, 444, 4)
+    add("DMA counter", "runtime_sync", 6, 448, 4)
     add("Consumed A", "activation", 6, 512, 192)
     add("Consumed B", "activation", 6, 704, 64)
     add("Independent result", "activation", 6, 768, 4)
@@ -136,6 +147,8 @@ def test_dma_push(tmp_path, st_platform, st_device_ids, request):
         for core in (0, 6, 29):
             window = memory.get_base_addr(coreid=core)
             values = array("f", range(128)) if core == 0 else array("f", [-1]) * 160
+            if core == 29:
+                values.append(0)
             worker.copy_to(window, values)
             args.add_tensor(
                 window.tensor(shapes=(len(values),), dtype=DataType.FLOAT32),

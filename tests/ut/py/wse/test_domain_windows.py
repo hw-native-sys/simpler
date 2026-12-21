@@ -131,6 +131,10 @@ def test_remote_only_push_trace_resolves_the_destination():
     _join_dma_completion(row, access, ends, trace)
     assert access["dst_device_id"] == 3
     _verify_dma_coverage([access], ends, "remote")
+    assert "dma_begin_ns" not in access
+    trace["traceEvents"][access["dma_event_index"]]["args"]["dst_counter_offset"] = 0
+    _join_dma_completion(row, access, ends, trace)
+    assert access["dst_counter_offset"] == 0
     with pytest.raises(ValueError, match="DMA endpoint"):
         _join_dma_completion(dict(row, source_device_id=4), access, ends, trace)
 
@@ -268,36 +272,75 @@ def test_replay_uses_full_source_capacity_without_merging_grant_permissions():
     assert _window_sizes(windows) == {"GM 0": 16384, "GM 1": 16384}
 
 
-@pytest.mark.parametrize("target,offset,expected", [(3, 256, False), (3, 258, False), (0, 256, True), (3, 260, True)])
-def test_dispatch_dma_notification_requires_an_unambiguous_physical_word(target, offset, expected):
-    from simpler_setup.tools.wse.memory_events import _dispatch_capture  # noqa: PLC0415
-    from simpler_setup.tools.wse.sync_events import _dma_notifications  # noqa: PLC0415
+def test_dma_protocol_accounts_for_counters_and_incomplete_intervals():
+    from simpler_setup.tools.wse.sync_events import _dma_interference  # noqa: PLC0415
 
-    lane = dict(task=1, block_idx=0, core_id=2, pe_id=0)
+    write = dict(actor="dma", op="write", window="core-2", stamp=30, ranges=[(32, 64)])
+
+    def check(**fields):
+        return _dma_interference([{**write, **fields}], "core-2", 2, 8, 10, 40)
+
+    assert "completion alone" in check()
+    assert check(stamp=9) is None
+    assert check(window="core-3") is None
+    assert "counter increment" in check(dma_begin_ns=15, dst_counter_offset=0)
+    assert check(dma_begin_ns=15, dst_counter_offset=8) is None
+    assert check(dma_begin_ns=41, stamp=45, dst_counter_offset=4) is None
+    assert "DMA write" in check(dma_begin_ns=15, ranges=[(6, 16)])
+
+
+def test_dma_counter_write_after_publication_warns_even_without_begin():
+    from simpler_setup.tools.wse.sync_events import _protocol_check  # noqa: PLC0415
+
+    producer, consumer = (dict(core_id=i, pe_id=0) for i in (0, 1))
+    data = dict(memory="local", offset=0, bytes=4)
+    spec = dict(name="ready", offset=8, bytes=4, target=1, producer=producer, consumer=consumer, data=data)
+    capture = dict(
+        windows=[dict(memory="sync", bytes=16, app_bytes=16), dict(memory="local", bytes=128)],
+        kernel_scopes=[producer, consumer],
+        mode="all",
+        tile_detail="operands",
+    )
+    word = dict(task_id=0, block_idx=0, pe_id=0, offset=8, bytes=4)
+    synced = [
+        dict(**word, issuer_core_id=0, op="write", order="release", written=1, monotonic_ns=20, end_ns=21),
+        dict(**word, issuer_core_id=1, op="read", order="acquire", observed=1, monotonic_ns=31, end_ns=32),
+    ]
+    pe = dict(actor="pe", window="local", pe=0, task=0, block=0, start=0, end=4)
+    accesses = [dict(**pe, core=0, op="write", stamp=10), dict(**pe, core=1, op="read", stamp=40)]
+
+    def status(rows):
+        return _protocol_check(spec, capture, synced, rows, 0, lambda row: row["memory"])[0]
+
+    assert status(accesses) == "ok"
+    # DMA starts before the producer writes 42, then adds 64 bytes to that word, yielding 106.
+    dma = dict(actor="dma", op="write", window="local", stamp=30, ranges=[(64, 128)], dst_counter_offset=0)
+    assert status([*accesses, dict(**dma, dma_begin_ns=5)]) == "warning"
+    assert status([*accesses, dma]) == "warning"
+
+
+def test_dma_counter_and_kernel_sync_at_equal_offsets_are_independent():
+    from simpler_setup.tools.wse.sync_events import append_kernel_sync  # noqa: PLC0415
+
     events = [
-        dict(pid=1, tid=2, name="wait", ph="X", cat="wse.kernel", ts=0, dur=1, args=lane),
+        dict(ph="M", name="thread_name", pid=1, tid=2, args=dict(name="Core 2 / PE 0")),
         dict(
+            ph="i",
             cat="wse.dma",
+            pid=1,
+            tid=3,
             ts=0.1,
-            args=dict(phase="complete", core_id=2, request_id=1, notify_offset=256, notify_value=7),
+            args=dict(phase="complete", dst_core=2, dst_counter_offset=256, notify_op="add_bytes"),
         ),
     ]
-    trace = dict(
-        traceEvents=events,
-        metadata=dict(
-            platform="wsesim",
-            runtime="host_build_graph",
-            device_clock_domain="host_monotonic_ns",
-            timeline_origin_ns=0,
-            chip_swimlane_level=1,
-        ),
-    )
+    trace = dict(traceEvents=events, metadata=dict(timeline_origin_ns=0, chip_swimlane_level=1))
     reads = [
         dict(
             task_id=1,
             block_idx=0,
             issuer_core_id=2,
             pe_id=0,
+            pc=0,
             offset=256,
             bytes=4,
             op="read",
@@ -306,28 +349,10 @@ def test_dispatch_dma_notification_requires_an_unambiguous_physical_word(target,
             monotonic_ns=stamp,
             end_ns=stamp + 1,
         )
-        for stamp, value in [(10, 0), (300, 7)]
+        for stamp, value in [(10, 0), (300, 1)]
     ]
-    write = dict(op="write", bytes=2, offset=offset, written=7, monotonic_ns=200, end_ns=201)
-    if target != 0:
-        write["source_device_id"] = target
-    stream = dict(
-        device_id=3,
-        capture_id="same",
-        accesses=[],
-        windows=[],
-        kernel_scopes=[],
-        record_counts=None,
-        remote_bytes=None,
-        sync_accesses=reads,
-    )
-    other = dict(device_id=0, capture_id="same", sync_accesses=[write])
-    view = _dispatch_capture(dict(capture_id="same", devices=[stream, other]), trace, 3)
-    assert view["sync_accesses"] == reads
-    edges = _dma_notifications(events, reads, 0, view["sync_write_words"])
-    assert (1 in edges) == expected
-    combined = [reads[0], {**write, "source_device_id": target}, reads[1]]
-    assert (2 in _dma_notifications(events, combined, 0, device_id=3)) == expected
+    append_kernel_sync(trace, dict(sync_accesses=reads, sync_protocols=[]))
+    assert [event["cat"] for event in events[2:]] == ["wse.sync.kernel", "wse.sync.kernel"]
 
 
 def test_detailed_report_keeps_peer_sram_and_gm_in_one_capture(tmp_path):

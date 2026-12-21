@@ -10,7 +10,7 @@ The cross-Device SRAM examples below use the
 For this model the physical Device ID divided by `devices_per_gm_domain`
 determines the domain, independently of the L3 child order. Each L2 context maps its home GM and the application SRAM of participating
 Devices in that domain. Missing Devices retain reserved address spacing with
-inaccessible SRAM and Kernel Sync pages. Lookup, DMA and diagnostics expose only
+inaccessible SRAM and Kernel Sync pages. Lookup and diagnostics expose only
 active members. A standalone L2 has only its own Device. Each Device still
 executes its configured number of local Cores. Host passes the configured
 domain width to the PE runtime. The region table contains one complete set of
@@ -52,7 +52,7 @@ one source identity within their owning Worker. A consumer can receive the origi
 Tensor and issue PTO `TLOAD` directly from that SRAM address. No payload is copied
 to GM or a local input mirror. Cross-domain SRAM queries and dispatches are refused.
 For explicit local staging, [DMA](sram.md#asynchronous-dma-pulls-and-pushes)
-can also pull same-domain peer SRAM. Mapped foreign GM supports direct reads only.
+can pull SRAM only from another Core on the executing Device. Mapped foreign GM supports direct reads only.
 The session reserves distinct domain ranges. Source identity and allocation
 records are keyed by session and physical Device/Core, never address equality alone.
 Task dependencies must still order production, all consumers and buffer reuse.
@@ -87,11 +87,10 @@ The program performs any Host encoding and upload explicitly.
 
 Peer addressing needs a stable allocation identity across views. The fixed
 allocator supplies that identity and the byte extent so both direct L2 and
-hierarchical submissions detect aliases with raw windows. DMA uses the same
-active source windows and lifetime checks as direct reads. Pull and home-GM
+hierarchical submissions detect aliases with raw windows. DMA additionally restricts SRAM endpoints to the executing Device. Pull and home-GM
 prefetch target the issuing Core's application SRAM. Push targets another Core's application
-SRAM on the same Device or an admitted Device in the same GM domain. Completion
-and optional notification stay with the issuer.
+SRAM on the same Device. The event stays with
+the issuer. The optional counter belongs to the destination Core.
 The shared visibility rules prevent DMA from accessing stale or absent sources.
 Kernels using direct PTO reads need no DMA staging.
 

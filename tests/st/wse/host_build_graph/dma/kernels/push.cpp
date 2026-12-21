@@ -18,7 +18,7 @@
 
 namespace {
 struct Signals {
-    uint32_t ready, complete, consumed;
+    uint32_t ready, consumed;
 };
 
 void wait_for(uint32_t &word, uint32_t value) {
@@ -36,14 +36,16 @@ extern "C" void kernel_entry(int64_t *args) {
         return tensor.buffer.addr + tensor.start_offset * sizeof(float);
     };
     auto &signals = *reinterpret_cast<Signals *>(get_kernel_sync_region(args).at(0, sizeof(Signals), alignof(Signals)));
+    const auto notice = address(2) + 160 * sizeof(float);
     if (get_core_id() == 29) {
-        const auto *src = reinterpret_cast<const float *>(address(0));
         const auto *dst = reinterpret_cast<const float *>(address(2));
+        const auto ready = wse::dma_subscribe(args, notice, 4 * 128);
+        if (wse::dma_test(args, ready)) throw std::runtime_error("DMA counter ready before submission");
         __atomic_store_n(&signals.ready, 1u, __ATOMIC_RELEASE);
-        wait_for(signals.complete, 7);
+        wse::dma_wait(args, ready);
         for (int row = 0; row < 4; ++row) {
             for (int col = 0; col < 40; ++col) {
-                const float expected = col < 32 ? src[row * 32 + col] : -1.0f;
+                const float expected = col < 32 ? float(row * 32 + col) : -1.0f;
                 if (dst[row * 40 + col] != expected) throw std::runtime_error("Invalid DMA push payload or guard");
             }
         }
@@ -51,9 +53,8 @@ extern "C" void kernel_entry(int64_t *args) {
         return;
     }
     wait_for(signals.ready, 1);
-    const auto notice = reinterpret_cast<uint64_t>(&signals.complete);
     const auto contiguous = wse::dma_submit(args, {address(1), address(0), 1, 512, 512, 512});
-    const auto strided = wse::dma_submit(args, {address(2), address(0), 4, 128, 128, 160, notice, 7});
+    const auto strided = wse::dma_submit(args, {address(2), address(0), 4, 128, 128, 160, notice});
     wait_for(signals.consumed, 1);
     wse::dma_wait(args, strided);
     if (!wse::dma_test(args, strided)) throw std::runtime_error("Missing DMA push completion");

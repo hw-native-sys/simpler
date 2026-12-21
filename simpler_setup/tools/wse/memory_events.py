@@ -333,6 +333,8 @@ def _join_dma_completion(row, access, dma_ends, swimlane):
     ):
         raise ValueError("DMA memory record differs from its measured engine completion")
     access.update(core=core, pe=pe, dma_event_index=event_index)
+    if side == "dst" and "dst_counter_offset" in args:
+        access["dst_counter_offset"] = _integer(args, "dst_counter_offset")
     if begin_ns is not None:
         access["dma_begin_ns"] = begin_ns
 
@@ -595,7 +597,6 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         scopes,
         lambda r: _window(r, home_domain),
         complete and not tasks and not capture.get("dispatch_only"),
-        (swimlane["traceEvents"][index] for _, index in dma_ends.values()),
     )
     issues.extend(_diagnostic(p["status"], p["name"] + ": " + p["message"]) for p in protocols if p["status"] != "ok")
     known = mode and complete and not outside_selection and detail != "tile_only"
@@ -873,9 +874,7 @@ def append_memory_events(trace, capture, selection, annotations=None):
         _append_empty_calls(events, joined, shift)
     if runtime or capture.get("raw_record_counts", {}).get("runtime"):
         append_runtime_tracks(trace, runtime, selection)
-    append_kernel_sync(
-        trace, joined, competing_words=capture.get("sync_write_words", ()), device_id=capture.get("device_id")
-    )
+    append_kernel_sync(trace, joined)
     metadata["wse_memory"] = {
         "memory_capture": capture.get("memory_capture", True),
         "captured": captured,

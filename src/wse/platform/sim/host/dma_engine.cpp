@@ -11,6 +11,7 @@
 
 #include "dma_engine.h"
 #include <algorithm>
+#include "wse/dma_counter.h"
 #include <ctime>
 #include <pthread.h>
 #include <string>
@@ -42,9 +43,9 @@ DmaEngine::DmaEngine(
             }
         )
     ),
-    domain_width_(domain_width),
     home_gm_(home_gm) {
-    if (!domain_width_) throw std::invalid_argument("WSE DMA requires a positive physical domain width");
+    // Domain width validates the host configuration only. DMA routing is Device-local.
+    if (!domain_width) throw std::invalid_argument("WSE DMA requires a positive physical domain width");
     if (core >= cores_) throw std::invalid_argument("WSE DMA Core has no application SRAM");
     worker_ = std::thread(&DmaEngine::run, this);
 }
@@ -84,11 +85,16 @@ void DmaEngine::bind(DmaDescriptor *slots, DmaCompletionWord *words, MemoryWindo
     if (slots_ || !slots || !words || reinterpret_cast<uintptr_t>(slots) % alignof(DmaDescriptor) ||
         reinterpret_cast<uintptr_t>(words) % alignof(DmaCompletionWord))
         throw std::invalid_argument("invalid WSE DMA SRAM binding");
+    // Sender completion slots are private to the engine and must not alias kernel sync words.
+    const auto completion = reinterpret_cast<uintptr_t>(words);
+    if (app_sync.bytes &&
+        (completion >= app_sync.base ? completion - app_sync.base < app_sync.bytes :
+                                       app_sync.base - completion < DmaSlotsPerCore * sizeof(DmaCompletionWord)))
+        throw std::invalid_argument("WSE DMA completion slots overlap application sync SRAM");
     std::fill_n(slots, DmaSlotsPerCore, DmaDescriptor{});
     std::fill_n(words, DmaSlotsPerCore, DmaCompletionWord{});
     slots_ = slots;
     words_ = words;
-    sync_ = app_sync;
     observer_ = std::move(observer);
     accepting_ = true;
 }
@@ -110,7 +116,7 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
     if (t.rows > 1 && t.dst_stride_bytes < t.row_bytes) throw std::invalid_argument("WSE DMA destination rows overlap");
     const auto sram_window = [&](uint64_t address, uint64_t stride, const char *error) -> int32_t {
         const auto matches = [&](const SramAllocation &window) {
-            return window.device_id / domain_width_ == windows_[core_].device_id / domain_width_ &&
+            return window.device_id == windows_[core_].device_id &&
                    fits({window.base, window.bytes}, address, t.rows, t.row_bytes, stride);
         };
         if (matches(windows_[core_])) return static_cast<int32_t>(core_);
@@ -118,18 +124,34 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
         if (it == windows_.end()) throw std::out_of_range(error);
         return static_cast<int32_t>(it - windows_.begin());
     };
-    const auto dst_window = sram_window(t.dst, t.dst_stride_bytes, "WSE DMA destination exceeds application SRAM");
+    const auto dst_window =
+        sram_window(t.dst, t.dst_stride_bytes, "WSE DMA destination must fit in same-Device application SRAM");
     const int32_t src_window =
         fits(home_gm_, t.src, t.rows, t.row_bytes, t.src_stride_bytes) ?
             GLOBAL_MEMORY :
-            sram_window(t.src, t.src_stride_bytes, "WSE DMA source must fit in home GM or application SRAM");
+            sram_window(
+                t.src, t.src_stride_bytes, "WSE DMA source must fit in home GM or same-Device application SRAM"
+            );
     // The issuer owns exactly one endpoint. Home GM can only be pulled.
     const auto local = static_cast<int32_t>(core_);
     if ((src_window == local) == (dst_window == local))
         throw std::invalid_argument("WSE DMA requires exactly one endpoint in the issuing Core's SRAM");
-    if (t.notify_address &&
-        (t.notify_address % alignof(uint32_t) || !fits(sync_, t.notify_address, 1, sizeof(uint32_t), 0)))
-        throw std::out_of_range("WSE DMA notification exceeds its application sync SRAM or alignment");
+    if (t.notify_address) {
+        const auto &dst = windows_[dst_window];
+        if (t.rows > std::numeric_limits<uint32_t>::max() / t.row_bytes)
+            throw std::overflow_error("WSE DMA byte count exceeds counter capacity");
+        if (t.notify_address % alignof(uint32_t) ||
+            !fits({dst.base, dst.bytes}, t.notify_address, 1, sizeof(uint32_t), 0))
+            throw std::out_of_range("WSE DMA counter requires aligned destination application SRAM");
+        // Only the last row starting at or before the counter's final byte can overlap it.
+        const auto last = t.notify_address + sizeof(uint32_t) - 1;
+        if (last >= t.dst) {
+            const auto row = t.rows == 1 ? 0 : std::min(t.rows - 1, (last - t.dst) / t.dst_stride_bytes);
+            const auto start = t.dst + row * t.dst_stride_bytes;
+            if (t.notify_address < start || t.notify_address - start < t.row_bytes)
+                throw std::invalid_argument("WSE DMA counter overlaps destination data");
+        }
+    }
 
     const uint32_t end = (pe + 1) * DmaSlotsPerPe;
     uint32_t slot = pe * DmaSlotsPerPe;
@@ -185,6 +207,7 @@ DmaTraceEntry DmaEngine::record(DmaPhase phase, uint32_t slot) const {
                               MemoryWindow{windows_[d.src_window].base, windows_[d.src_window].bytes})
                              .base,
         d.transfer.dst - windows_[d.dst_window].base,
+        reinterpret_cast<uintptr_t>(words_ + slot),
         static_cast<uint64_t>(now.tv_sec) * 1000000000ull + now.tv_nsec
     };
 }
@@ -213,13 +236,16 @@ void DmaEngine::run() {
         // Rotate between runnable slots after a partial row too. The quantum controls
         // functional progress only and has no hardware bandwidth/timing significance.
         constexpr uint64_t quantum = 4096;
-        const uint64_t bytes = std::min(quantum, t.row_bytes - d.byte_in_row);
+        const auto bytes = std::min(quantum, t.row_bytes - d.byte_in_row);
         const auto src = t.src + d.row * t.src_stride_bytes + d.byte_in_row;
         const auto dst = t.dst + d.row * t.dst_stride_bytes + d.byte_in_row;
         const bool first = !d.row && !d.byte_in_row;
         lock.unlock();
         if (first && observer_) observer_(record(DmaPhase::Begin, slot));
         std::memcpy(reinterpret_cast<void *>(dst), reinterpret_cast<const void *>(src), bytes);
+        // Publish only the payload just written, including a short final copy and excluding stride gaps.
+        if (t.notify_address)
+            detail::add_counter_bytes(reinterpret_cast<uint32_t *>(t.notify_address), static_cast<uint32_t>(bytes));
         lock.lock();
         d.byte_in_row += bytes;
         if (d.byte_in_row == t.row_bytes) {
@@ -230,8 +256,6 @@ void DmaEngine::run() {
             DmaTraceEntry entry{};
             if (observer_) entry = record(DmaPhase::Complete, slot);
             __atomic_store_n(words_ + slot, d.id, __ATOMIC_RELEASE);
-            if (t.notify_address)
-                __atomic_store_n(reinterpret_cast<uint32_t *>(t.notify_address), t.notify_value, __ATOMIC_RELEASE);
             changed_.notify_all();
             if (observer_) {
                 lock.unlock();

@@ -71,9 +71,7 @@ extern "C" void kernel_entry(int64_t *args) {
         1,
         Elements * sizeof(float),
         Elements * sizeof(float),
-        Elements * sizeof(float),
-        0,
-        0
+        Elements * sizeof(float)
     };
     const auto event = wse::dma_submit(args, transfer);
     wse::dma_wait(args, event);

@@ -19,8 +19,8 @@ API accepts only members of the executing Device.
 Whole submissions validate every participating Device before releasing any
 kernel, including ordinary SS peers. Runtime start cohorts, Block barriers and
 explicit Groups share a reusable epoch protocol without per-round sync words.
-Sync SRAM remains available for ordinary address-based dependencies and DMA
-notifications.
+Sync SRAM remains available for ordinary address-based dependencies.
+Each DMA copy adds the number of payload bytes written to a counter in the destination Core’s application SRAM when notification is enabled.
 
 The existing sync-only DFX control records actual startup, Block and Group
 arrivals/releases with exact dispatch and kernel identities. Exclusive
@@ -154,14 +154,12 @@ regression coverage. The output bundle records the exact executed checks.
 
 ## Direct peer DMA checks
 
-The [two-round exchange](../../../tests/st/wse/host_build_graph/dma/test_domain_dma.py)
-covers same-domain SRAM sources on four Devices, including reordered physical IDs.
+The [DMA engine tests](../../../tests/ut/py/wse/dma_engine_check.cpp) reject
+cross-Device pushes and pulls even when the Devices share a GM domain.
 The [lifetime test](../../../tests/st/wse/host_build_graph/dma/test_dma_lifetime.py)
 holds the producer through a delayed copy and a timed-out wait.
 
 In the [single-Device push test](../../../tests/st/wse/host_build_graph/dma/test_dma_exchange.py),
 Core 0 pushes four rows to Core 29. The receiving PE acquires the notification,
 checks every row and padding element, then acknowledges consumption before
-the sender releases its slots. The four-Device test also covers a strided
-write to the next Device. The checking PE and notification stay on the
-issuing Device. Cross-domain SRAM and imported GM are invalid DMA sources. See [the SRAM contract](sram.md#asynchronous-dma-pulls-and-pushes).
+the sender releases its slots. Imported GM and other Devices' SRAM are invalid DMA sources. See [the SRAM contract](sram.md#asynchronous-dma-pulls-and-pushes).

@@ -123,14 +123,6 @@ def test_cross_core_dma_holds_real_source_through_copy_and_wait_timeout(
     _check_lifetime(tmp_path, st_platform, st_device_ids, pytestconfig)
 
 
-@pytest.mark.device_count(4, aligned=True)
-@pytest.mark.usefixtures("shared_domain_profile")
-def test_cross_device_dma_holds_real_source_through_copy_and_wait_timeout(
-    tmp_path, st_platform, st_device_ids, pytestconfig
-):
-    _check_lifetime(tmp_path, st_platform, [st_device_ids[0], st_device_ids[3]], pytestconfig)
-
-
 if __name__ == "__main__":
     RuntimeBuilder._LIB_DIR = Path(sys.argv[2])
     verify_lifetime(sys.argv[1], [int(value) for value in sys.argv[3:]])
