@@ -1048,6 +1048,7 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
             for (const auto &v : stage.views)
                 progress.completion.retained_stage_bytes += v.range.size;
         }
+        progress.completion.l2_draining = pending_task_.l2_draining;
         finish_progress_command(pending_task_.sequence);
     };
     if (progress_stop_requested_) {
@@ -1155,6 +1156,10 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
             reply.payload.data(), reply.payload.size(), sequence, writeback_size,
             transport_->reports_task_capacity() ? &capacity : nullptr
         );
+        // Host staging can delay terminal publication until a later poll.
+        pending_task_.l2_draining =
+            (caps_.kind == WorkerEndpointKind::REMOTE_L2 && decoded.error_code == remote_l3::L2_DRAINING) ||
+            (caps_.kind == WorkerEndpointKind::REMOTE_L3 && decoded.error_code == remote_l3::L3_CHILD_DRAINING);
         // A late success proves retirement but cannot commit a cancelled L2's Host output.
         if (stage.token) {
             command_lane_.finish_reply(sequence);

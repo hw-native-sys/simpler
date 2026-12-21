@@ -24,8 +24,8 @@
 namespace remote_l3 {
 
 // Tasks carry explicit domain identities for target-side context scalar binding.
-// SLR3 v10 carries the outer calendar bucket alongside FD and staged Host views.
-static constexpr uint32_t PROTOCOL_VERSION = 10;
+// SLR3 v11 requires an explicit L2 drain status in task completions.
+static constexpr uint32_t PROTOCOL_VERSION = 11;
 inline constexpr size_t FRAME_HEADER_BYTES = 40;
 static constexpr uint32_t MAX_FRAME_PAYLOAD_BYTES = 16U * 1024U * 1024U;
 static constexpr uint32_t MAX_STRING_BYTES = 1024U;
@@ -201,6 +201,9 @@ struct TaskPayloadWire {
     CallConfig config{};
     RemoteTaskArgsWire args;
 };
+
+inline constexpr int32_t L2_DRAINING = 2;
+inline constexpr int32_t L3_CHILD_DRAINING = 3;
 
 struct CompletionPayload {
     uint64_t sequence{0};

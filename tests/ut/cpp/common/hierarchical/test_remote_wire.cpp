@@ -94,10 +94,10 @@ TEST(RemoteWire, HelloRejectsEarlierFrameAndPayloadVersions) {
     header.worker_id = hello.worker_id;
     const auto frame = remote_l3::encode_frame(header, payload);
     const auto decoded = remote_l3::decode_frame(frame);
-    ASSERT_EQ(remote_l3::decode_hello(decoded.payload.data(), decoded.payload.size()).protocol_version, 10u);
+    ASSERT_EQ(remote_l3::decode_hello(decoded.payload.data(), decoded.payload.size()).protocol_version, 11u);
 
     // Both version fields are little-endian u32, after the magic and the HELLO identity respectively.
-    for (uint8_t version : {7, 8, 9}) {
+    for (uint8_t version : {7, 8, 9, 10}) {
         SCOPED_TRACE(version);
         auto old_frame = frame;
         old_frame.at(4) = version;

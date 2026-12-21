@@ -139,7 +139,7 @@ class TestScopeMidFailure:
         try:
 
             def boom(args):
-                raise SentinelError("first run failure")
+                raise RuntimeError("unexpected text: [L2 draining]")
 
             hw = Worker(level=3, num_sub_workers=1)
             fail_handle = hw.register(boom)
@@ -153,7 +153,7 @@ class TestScopeMidFailure:
                 def ok_orch(o, args, cfg):
                     o.submit_sub(ok_handle)
 
-                with pytest.raises(RuntimeError):
+                with pytest.raises(RuntimeError, match=r"unexpected text: \[L2 draining\]"):
                     hw.run(failing_orch)
 
                 hw.run(ok_orch)

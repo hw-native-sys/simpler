@@ -27,11 +27,12 @@ from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_PAYLOAD_BYTES
 from .task_interface import MAX_WIRE_TENSOR_DIMS, CallConfig, DataType, TensorArgType, TensorTransfer
 
 # Tasks carry explicit domain identities for target-side context scalar binding.
-# SLR3 v10 carries the outer calendar bucket alongside FD and staged Host views.
-PROTOCOL_VERSION = 10
+# SLR3 v11 requires an explicit L2 drain status in task completions.
+PROTOCOL_VERSION = 11
 MAX_STRING_BYTES = 1024
 MAX_ERROR_BYTES = 4096
-L2_DRAINING_MARKER = "[L2 draining]"
+L2_DRAINING = 2  # COMPLETION error code from a draining Region provider.
+L3_CHILD_DRAINING = 3  # A nested L3 observed L2_DRAINING on this Run.
 MAX_TENSORS = 4096
 MAX_SCALARS = 4096
 MAX_INLINE_PAYLOAD_BYTES = 1024 * 1024

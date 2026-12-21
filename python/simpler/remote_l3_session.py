@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from _task_interface import _REMOTE_DEVICE_LEASE_RETRY, _ChipRunCancelledBeforeLaunch, _DeviceLeaseReplyPending
 
-from ._parent_cancel import ParentTaskCancelled, SessionCancellation
+from ._parent_cancel import ParentCancellation, ParentTaskCancelled, SessionCancellation
 from ._shared_memory import SharedMemoryAttachment
 from .buffer import (
     AccessMode,
@@ -105,7 +105,8 @@ from .remote_l3_protocol import (
     HOST_FD_KEY,
     HOST_INLINE_WRITEBACK,
     HOST_STAGED,
-    L2_DRAINING_MARKER,
+    L2_DRAINING,
+    L3_CHILD_DRAINING,
     MAX_ERROR_BYTES,
     MAX_INLINE_PAYLOAD_BYTES,
     MAX_STAGE_BYTES,
@@ -1650,9 +1651,20 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         reply_stage(token, disposition)
 
     def encode_task_failure(
-        frame: Frame, task_token: int | None, prepared: _PreparedTask | Exception | None, exc: BaseException
+        frame: Frame,
+        task_token: int | None,
+        prepared: _PreparedTask | Exception | None,
+        exc: BaseException,
+        parent_task: ParentCancellation | None,
     ) -> bytes:
         header = frame.header
+        code = 1
+        if inner_worker.level == 2 and task_admission_closed and regions.holds_resources:
+            code = L2_DRAINING
+        elif inner_worker.level == 3 and parent_task is not None and parent_task.l2_draining:
+            code = L3_CHILD_DRAINING
+        elif isinstance(exc, ParentTaskCancelled):
+            return encode_completion(header.sequence, 108, str(exc))
         context = f"remote worker_id={worker_id} sequence={header.sequence}"
         if task_token is not None:
             context += f" token={task_token}"
@@ -1660,11 +1672,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             context += f" hashid={prepared.wire.callable_digest.hex()}"
         elif header.frame_type == FrameType.TASK and len(frame.payload) >= 32:
             context += f" hashid={frame.payload[:32].hex()}"
-        if inner_worker.level == 2 and task_admission_closed and regions.holds_resources:
-            # Keep admission state and the native diagnostic ahead of
-            # potentially long tracebacks in a bounded completion.
-            context += f" {L2_DRAINING_MARKER} {exc}"
-        return encode_completion(header.sequence, 1, _format_remote_error(context, exc))
+        if code in (L2_DRAINING, L3_CHILD_DRAINING):
+            # Preserve the native Region diagnostic ahead of a potentially long traceback.
+            context += f" {exc}"
+        return encode_completion(header.sequence, code, _format_remote_error(context, exc))
 
     if poll_staging:
         feature_flags |= HELLO_FEATURE_TASK_STAGING | (staging_grant << HELLO_PIPELINE_DEPTH_SHIFT)
@@ -2374,6 +2385,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             terminate_endpoint = False
             launch_reported = False
             prepared = None
+            parent_task = None
             try:
                 if task_admission_closed:
                     raise RuntimeError("remote L2 task admission is closed after a task failure")
@@ -2393,7 +2405,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         cancellation.task(header.sequence, inner_worker)
                         if cancellation is not None
                         else contextlib.nullcontext()
-                    ):
+                    ) as parent_task:
                         terminate_endpoint = inner_worker.level == 2
                         if run_task is not None and isinstance(orch_fn, CallableHandle):
                             run_task(
@@ -2480,14 +2492,12 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 if sets:
                     trace_task("capacity", header.sequence, grant=staging_grant, sets=sets)
                 payload = encode_completion(header.sequence, 0, "", host_writeback, admissible_sets=sets)
-            except ParentTaskCancelled as exc:
-                payload = encode_completion(header.sequence, 108, str(exc))
             except BaseException as exc:  # noqa: BLE001
                 # A failure after entering the L2 runtime belongs to the MPI
                 # rank failure drain. A rejected descriptor leaves the L2 live.
                 if terminate_endpoint:
                     raise
-                payload = encode_task_failure(frame, task_token, prepared, exc)
+                payload = encode_task_failure(frame, task_token, prepared, exc, parent_task)
             conn.send_frame(FrameHeader(FrameType.COMPLETION, session_id, worker_id, header.sequence), payload)
     finally:
         drain_staged()

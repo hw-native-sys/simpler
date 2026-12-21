@@ -104,6 +104,9 @@ def _check_zero_transaction(st_platform, st_device_ids, transport):
         text = _exception_text(excinfo.value)
         if transport == "mpi":
             assert "invalid queue binding" in text
+            with pytest.raises(RuntimeError, match="no further work is admitted") as blocked:
+                worker.run(lambda *_: pytest.fail("entered a draining worker"))
+            assert "L2 is draining" in str(blocked.value.__cause__)
         assert "transaction=" not in text
         assert worker._region_instance_registry._instances == {}
     except BaseException as exc:

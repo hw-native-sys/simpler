@@ -191,6 +191,7 @@ struct RunState {
     bool submission_closed{false};
     bool submission_failed{false};
     bool cancel_cleanup_failed{false};  // Protected by completion_mu. Resources remain owned until teardown.
+    bool l2_draining{false};            // Protected by completion_mu, independent of which task failed first.
     bool lease_released{false};
     // Protected by completion_mu. Physical ends release execution admission;
     // semantic active_tasks and IO references remain until normal delivery.
@@ -408,6 +409,7 @@ struct WorkerCompletion {
     bool execution_unconfirmed{false};
     // This endpoint's share of the reservation still held until tree teardown.
     size_t retained_stage_bytes{0};
+    bool l2_draining{false};
 };
 
 // One task's terminal result, independent of its ring slot's lifetime.

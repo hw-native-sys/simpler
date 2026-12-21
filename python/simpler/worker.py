@@ -133,7 +133,7 @@ from . import _log as _simpler_log
 from . import buffer_export as _buffer_export
 from ._host_exports import HostMemfd
 from ._parent_cancel import RUN_CANCELLATION_ATTEMPTS as _RUN_CANCELLATION_ATTEMPTS
-from ._parent_cancel import MailboxCancellation, bind_parent_run
+from ._parent_cancel import MailboxCancellation, ParentCancellation, bind_parent_run
 from ._runtime_env import RuntimeEnvFields, a2a3_cleanup_timeout_s
 from ._shared_memory import SharedMemoryAttachment
 from .buffer import (
@@ -332,7 +332,7 @@ from .orchestrator import (
     _check_domain_initializer_context,
     direct_control,
 )
-from .remote_l3_protocol import DIRECT_MPI_TRANSPORT_PROFILE, L2_DRAINING_MARKER, MAX_INLINE_PAYLOAD_BYTES
+from .remote_l3_protocol import DIRECT_MPI_TRANSPORT_PROFILE, MAX_INLINE_PAYLOAD_BYTES
 from .task_interface import (
     _AUTOMATIC_IDENTITY_DIRECTORY_SETS,
     MAILBOX_ARGS_CAPACITY,
@@ -5636,6 +5636,7 @@ class RunHandle:
     """
 
     _release_retained_inputs: Callable[[], BaseException | None] | None = None
+    _parent_task: ParentCancellation | None = None
 
     # Only published hierarchical handles can drive earlier callbacks. Graph
     # rollback drains its own cancelled run while the submit lock is held.
@@ -11052,16 +11053,19 @@ class Worker:
         )
         return True
 
+    def _poison_run_endpoint(self, error: BaseException | None, resources: _RunResources, l2_draining: bool) -> None:
+        if error is not None and not self._poison_spsc_queue_from_endpoint_error(error, resources):
+            self._poison_worker_chip_region_from_endpoint_error(error, resources, l2_draining=l2_draining)
+
     def _poison_worker_chip_region_from_endpoint_error(
-        self, exc: BaseException, resources: _RunResources | None = None
+        self, exc: BaseException, resources: _RunResources | None = None, *, l2_draining: bool = False
     ) -> bool:
-        text = str(exc)
-        match = _WORKER_CHIP_ENDPOINT_ERROR_REGION_RE.search(text)
+        match = _WORKER_CHIP_ENDPOINT_ERROR_REGION_RE.search(str(exc))
         region_id = int(match.group(1)) if match else 0
         if region_id == 0:
             # A driver failure may leave no per-run endpoint record. Fence
             # admission without guessing which region failed.
-            if L2_DRAINING_MARKER not in text:
+            if not l2_draining:
                 return False
             self._record_unreclaimable("L2 is draining; no further work is admitted", exc)
             return True
@@ -18001,7 +18005,7 @@ class Worker:
             scope_open = True
             with _callback_run(run_id, self), contextlib.ExitStack() as domain_uses:
                 domain_uses.callback(self._enroll_domain_uses, resources)
-                bind_parent_run(self, self._orch, run_id)
+                handle._parent_task = bind_parent_run(self, self._orch, run_id)
                 if _host_spans_active():
                     graph_start_ns = time.monotonic_ns()
                     try:
@@ -18278,6 +18282,15 @@ class Worker:
         try:
             resources = handle._resources
             orch = self._orch
+            # Capture the validated child status before releasing or abandoning the native Run.
+            l2_draining = (
+                native_error is not None
+                and orch is not None
+                and self._mpi_direct_session is not None
+                and orch._run_l2_draining(run_id)
+            )
+            if l2_draining and handle._parent_task is not None:
+                handle._parent_task.l2_draining = True
             # Constructing the native diagnostic can itself fail. Its type cannot
             # establish that this run has retired or that its mappings can be freed.
             if native_error is not None and orch is not None and orch._run_cancel_cleanup_failed(run_id):
@@ -18297,12 +18310,6 @@ class Worker:
             # Another run may reclaim a shared window as soon as this flag is visible.
             resources.domains_fenced = True
 
-            def _poison_endpoint() -> None:
-                if native_error is not None:
-                    if self._poison_spsc_queue_from_endpoint_error(native_error, resources):
-                        return
-                    self._poison_worker_chip_region_from_endpoint_error(native_error, resources)
-
             def _release_native_run() -> None:
                 if orch is None:
                     raise RuntimeError("RunHandle cleanup lost its native Orchestrator")
@@ -18316,7 +18323,7 @@ class Worker:
 
             cursor = _RunFinalizationCursor(
                 steps=(
-                    ("endpoint_poison", _poison_endpoint),
+                    ("endpoint_poison", lambda: self._poison_run_endpoint(native_error, resources, l2_draining)),
                     ("remote_slot_refs", lambda: self._release_active_remote_slot_refs(resources)),
                     ("remote_frees", self._flush_pending_remote_frees),
                     ("region_instances", lambda: self._region_instance_registry.cleanup_run(resources)),

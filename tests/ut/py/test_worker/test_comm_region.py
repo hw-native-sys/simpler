@@ -1964,8 +1964,9 @@ def test_draining_provider_without_device_record_fences_admission_only(region_wo
     finally:
         worker._building_run_resources = None
     poison = worker._poison_worker_chip_region_from_endpoint_error
-    assert not poison(RuntimeError("device error 507018"), resources)
-    assert poison(RuntimeError("remote worker_id=0 sequence=5 [L2 draining] device error 507018"), resources)
+    error = RuntimeError("device error 507018")
+    assert not poison(error, resources)
+    assert poison(error, resources, l2_draining=True)
     assert instance.data_plane_error is None
     with pytest.raises(RuntimeError, match="no further work is admitted"):
         worker._require_no_ordered_cleanup_failure("test")
