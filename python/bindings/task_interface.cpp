@@ -2307,8 +2307,9 @@ void add_spmd_tensor(
         fill_view(&layout, shape, strides);
         for (auto &view : slot.sources) {
             view.ndims = layout.ndims;
-            std::copy_n(layout.shapes, MAX_TENSOR_DIMS, view.shapes);
-            std::copy_n(layout.strides, MAX_TENSOR_DIMS, view.strides);
+            // A HOST source can have up to eight axes. All slots past the selected view's ndims must be zero.
+            std::copy_n(layout.shapes, MAX_WIRE_TENSOR_DIMS, view.shapes);
+            std::copy_n(layout.strides, MAX_WIRE_TENSOR_DIMS, view.strides);
         }
     }
     auto &plan = self.edit();
