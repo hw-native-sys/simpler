@@ -9,7 +9,8 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 /**
- * Async-DMA engine workspace kinds.
+ * Worker-level DMA workspace kinds. URMA and RDMA workspaces belong to
+ * communication domains and are accessed through CommContext.
  *
  * Kernels obtain Worker workspace addresses via get_dma_workspace(args, kind).
  * DMA_WORKSPACE_KIND_COUNT sizes the slots in InitArgs, the resident AICPU
@@ -31,6 +32,5 @@
 
 enum DmaWorkspaceKind {
     DMA_WORKSPACE_SDMA = 0,  // PTO-ISA async-SDMA: TPREFETCH_ASYNC / TGET_ASYNC / TPUT_ASYNC
-    DMA_WORKSPACE_URMA = 1,  // Reserved; not provisioned by the Worker-level provider
-    DMA_WORKSPACE_KIND_COUNT = 2,
+    DMA_WORKSPACE_KIND_COUNT = 1,
 };

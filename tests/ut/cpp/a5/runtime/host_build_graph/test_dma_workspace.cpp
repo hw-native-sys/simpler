@@ -44,26 +44,33 @@ protected:
     PercounterControl control{};
 };
 
-TEST_F(HbgDmaWorkspace, ReadsPublishedSlotsWithoutDeferredCompletion) {
+TEST_F(HbgDmaWorkspace, PublishesAndClearsSdmaWithoutDeferredCompletion) {
     uint8_t sdma = 0;
-    uint8_t urma = 0;
     set_dma_workspace_addr(DMA_WORKSPACE_SDMA, reinterpret_cast<uint64_t>(&sdma));
     publish_dma_workspaces(control);
     EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_SDMA), &sdma);
-    EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_URMA), nullptr);
 
     set_dma_workspace_addr(DMA_WORKSPACE_SDMA, 0);
-    set_dma_workspace_addr(DMA_WORKSPACE_URMA, reinterpret_cast<uint64_t>(&urma));
     publish_dma_workspaces(control);
     EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_SDMA), nullptr);
-    EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_URMA), &urma);
     EXPECT_EQ(lane.async_touched, 0U);
 }
 
-TEST_F(HbgDmaWorkspace, EmptySlotsAndInvalidKindsReturnNull) {
+TEST_F(HbgDmaWorkspace, OnlySdmaCanBePublished) {
+    uint8_t sdma = 0;
+    uint8_t other = 0;
+    constexpr int invalid_kind = 1;
+    set_dma_workspace_addr(DMA_WORKSPACE_SDMA, reinterpret_cast<uint64_t>(&sdma));
+    set_dma_workspace_addr(invalid_kind, reinterpret_cast<uint64_t>(&other));
+    publish_dma_workspaces(control);
+    EXPECT_EQ(get_dma_workspace_addr(invalid_kind), 0U);
+    EXPECT_EQ(get_dma_workspace(nullptr, invalid_kind), nullptr);
+    EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_SDMA), &sdma);
+}
+
+TEST_F(HbgDmaWorkspace, UnprovisionedSdmaAndInvalidKindsReturnNull) {
     publish_dma_workspaces(control);
     EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_SDMA), nullptr);
-    EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_URMA), nullptr);
     EXPECT_EQ(get_dma_workspace(nullptr, -1), nullptr);
     EXPECT_EQ(get_dma_workspace(nullptr, DMA_WORKSPACE_KIND_COUNT), nullptr);
 }
