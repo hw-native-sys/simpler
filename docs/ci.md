@@ -31,9 +31,8 @@ One four-card allocation runs the remaining resource-scheduled cases and then th
 cases with four pytest workers. Daily calls the same `ut-a5` job with only `include_cann_examples` enabled.
 It builds the examples on the host and runs their smoke scripts on four cards.
 
-A5 UT allows 60 minutes overall, including setup and device-queue waits. Each
-task client waits up to 60 minutes for queueing and execution together; actual
-device execution remains capped at 30 minutes per task.
+Each hardware UT or CANN smoke task can execute for up to 30 minutes
+after device allocation. See [Single-host NPU timeouts](#single-host-npu-timeouts).
 
 Two Python hardware UTs run only as manual diagnostics on A5:
 
@@ -54,6 +53,40 @@ The matrix covers automatic PR CI, on-demand PR commands and Daily.
 | -------- | ----------------- | ----------- | --------- |
 | **ut** | `ut` (py + cpp) | `ut-a2a3` (py + cpp) | `ut-a5` (py + SDK cpp) |
 | **st** | `st-sim-a2a3`, `st-sim-a5`, `st-sim-wse` | `st-onboard-a2a3`, `st-network1-onboard-a2a3` (Daily or `/run a3-network1`), `st-model-onboard-a2a3`, `st-framework-a2a3` | `st-onboard-a5`, `st-framework-a5`, `st-model-onboard-a5` |
+
+## Single-host NPU timeouts
+
+On a shared host, one runner can prepare tests while another uses the devices.
+UT, scene, framework and model jobs limit each host step independently.
+Checkout, cache restore, checks and uploads each have 10 minutes, environment
+setup has 15, host Python tests, fixtures and probes have 20, and builds
+(including the combined SDK C++ build and test step) have 30.
+
+Each submission gets its own device queue wait (`queue_timeout_seconds`).
+Runners need a version of `task-submit` that stops counting `--timeout` at
+allocation. Each job logs the client revision before submitting work. If the
+revision is unavailable, check `task-submit --help` on the runner to confirm
+that only pending tasks count toward the queue timeout.
+
+All limits below are in minutes. Each `task-submit` call starts a new queue
+timer. After allocation, `--max-time` limits execution and pytest applies its
+own session timeout within that limit. The submitting step has no additional
+step timeout. A dash means no separate pytest session limit.
+
+| Workflow | Device task | Queue | Execution | pytest session |
+| -------- | ----------- | ----: | --------: | -------------: |
+| Per-PR | A2/A3 and A5 hardware UT, A2/A3 CANN smoke | 120 | 30 | — |
+| Per-PR | A2/A3 and A5 main scene sweep or native capture, A2/A3 model | 120 | 30 | 20 |
+| Per-PR | A5 model | 120 | 30 | 25 |
+| Per-PR | A2/A3 and A5 framework | 120 | 20 | — |
+| Per-PR | A2/A3 SDMA and SDMA fault recovery | 120 | 30 | 10 |
+| Daily | A5 CANN smoke | 180 | 30 | — |
+| Daily | A2/A3 and A5 main scene sweep and framework, A5 model | 180 | 150 | 120 |
+| Daily | A2/A3 SDMA and SDMA fault recovery, A2/A3 and A5 DFX smokes | 180 | 30 | 10 |
+
+GitHub Actions still applies its [default 360-minute job limit](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idtimeout-minutes).
+It counts all steps and queue waits, so several long waits can still exhaust it.
+Two-machine Network1 uses a separate shared deadline.
 
 ## GitHub Actions Jobs
 
@@ -475,22 +508,9 @@ job keep their existing selection and compilation. Daily enables dependency capt
 chip swimlane, PMU and args dump in the dedicated onboard DFX smokes. SDMA and SDMA fault-recovery steps
 also retain their existing coverage.
 
-The A2/A3 and A5 Daily scene and framework jobs and the A5 Daily model job
-use the following fixed limits for their main tests.
-
-| Limit | Duration | Setting |
-| ----- | -------- | ------- |
-| Main pytest session | 2 hours | `--pto-session-timeout 7200` |
-| Main device task execution | 2 hours 30 minutes | `task-submit --max-time 9000` |
-| Client wait from submission, including queueing and execution | 2 hours 45 minutes | `task-submit --timeout 9900` |
-| Entire GitHub Actions job | 3 hours | `timeout-minutes: 180` |
-
-These timers overlap. Setup, queueing, sequential steps and report uploads
-share the job's three hours. SDMA, SDMA fault-recovery and DFX smokes use
-the same Daily client wait, with 600 seconds per pytest session and 1800
-seconds per device task. The Per-PR main scene sweeps allow 20 minutes for
-pytest. When a pytest session times out, its `HUNG` group lists the cases
-still running. The separate A2/A3 Network1 job has a 60-minute limit.
+See [Single-host NPU timeouts](#single-host-npu-timeouts) for the Daily and
+Per-PR limits. When a pytest session times out, its `HUNG` group lists the
+cases still running. The separate A2/A3 Network1 job has a 60-minute limit.
 
 For platform-specific pruning, the same `manual` value accepts a platform list,
 for example `"manual": ["a2a3sim", "a5sim"]`; standalone tests use
@@ -777,9 +797,7 @@ actual qualification requires their source-bound passing execution receipts.
 Both architectures prepare the bridge, native probe, destroy shim and consumer
 kernel cache before acquiring four physical devices. Preparation uses the installed
 wheel's `PYTHONPATH`, and the device task reuses those artifacts with one pytest
-process per device. The framework job allows three hours in Daily on both platforms.
-Per-PR allows 60 minutes on A5 and 45 minutes on A2/A3, including preparation
-and queue wait.
+process per device.
 The shared consumers and tests live in `examples/workers/l2/framework_kernel/`
 and `tests/st/worker/framework_kernel/`. The two scenario labels remain separate
 coverage groups so passing ordinary submission cannot qualify graph replay.
@@ -886,8 +904,8 @@ the required per-task capture remains unimplemented under
 [#2666](https://github.com/hw-native-sys/simpler/issues/2666). Refusal tests do not
 deliver that capability. All combinations
 enter the same dynamic plan without a workflow case list. For Per-PR framework jobs,
-the client waits up to 35 minutes including queueing, and device execution is limited
-to 20 minutes. Daily uses the main-test limits listed above.
+each task can execute for 20 minutes after [device allocation](#single-host-npu-timeouts).
+Daily uses the main-test limits listed above.
 
 Pre-admission recovery consumers check stale Buffer registration and wrong
 caller context refusals. Each refusal is followed by healthy work on the same
@@ -1021,35 +1039,26 @@ if another writer holds the lock. Other pins may need to be fetched
 again. Repair failures leave the job checkout usable. No runner cache
 is uploaded.
 
-On a self-hosted runner, every step that touches an NPU — pytest and ctest
-alike — must hold its devices exclusively while it runs. There are two a2a3
-runner pools, branched at run time on the host arch (`uname -m`):
+On both X64 and ARM64 self-hosted runners, all single-host A2/A3 and A5
+tasks that use NPUs queue through `task-submit` for exclusive access to the
+requested devices. Host tests that require only the CANN SDK run without a
+device allocation. See [Single-host NPU timeouts](#single-host-npu-timeouts)
+for queue and execution limits. The same device-lock rule applies to
+[local onboard work](../.claude/rules/running-onboard.md).
 
-- **ARM64 a2a3 runners** share the host with interactive users, so the step
-  runs through `task-submit --device <list> --run "..."`, whose per-device
-  lock keeps a CI job from colliding with someone's local run (and vice
-  versa).
-- **X64 a2a3 runners** do not use `task-submit` — their cards are exclusive to
-  the runner — so the step runs `pytest`/`ctest` directly with
-  `--device ${DEVICE_RANGE}`.
+The A5 main scene sweep includes SDMA tests on both host architectures.
+The A5 Daily CANN job reserves devices only after building its host and
+device binaries.
 
-a5 runners always use `task-submit` and run the full non-network1 scene-test corpus,
-including SDMA tests, on both x86_64 and ARM64. The A5 Daily CANN job
-reserves devices only after its host and device binaries are built. The same device-lock rule
-applies to local onboard work — see
-[.claude/rules/running-onboard.md](../.claude/rules/running-onboard.md).
-
-The two onboard scene-test jobs (`st-onboard-a2a3`, `st-onboard-a5`) compile
-their selected test batch before entering `task-submit`. The lock-free warm-up
-populates the `build/cache/kernels/` cache; the subsequent pytest invocation
-keeps the existing batch-level device allocation and reconstructs each
-`ChipCallable` from that cache. The warm-up does not acquire one lock per case,
-and runners with exclusive devices continue to execute pytest directly.
+For the main scene sweep, `st-onboard-a2a3` and `st-onboard-a5` compile the
+selected kernels before entering the device queue. This warm-up populates
+`build/cache/kernels/` without reserving devices. Once `task-submit` allocates
+devices for the batch, pytest reconstructs each `ChipCallable` from the cache.
 A5 also builds the native capture probes before requesting devices. The
 pytest step reads the probe commands and capacity input hashes from the
 job-specific manifest named by `SIMPLER_CAPTURE_PROBES`.
-Both onboard jobs pass `--compile-workers 8`, which caps the entire warm-up at
-eight compiler processes. Class-level concurrency and the parallel artifacts
+Both onboard jobs pass `--compile-workers 32`, which caps the entire warm-up at
+32 compiler processes. Class-level concurrency and the parallel artifacts
 inside a large callable share that budget instead of multiplying it. Without an
 override the automatic budget reserves two logical CPUs and caps at eight. The
 simulation jobs have no separate warm-up step. PR simulation jobs can reuse

@@ -23,24 +23,18 @@ on:
         description: Execution limit for the main device task.
         required: false
         type: number
-      client_timeout_seconds:
-        description: Client wait limit including device queueing and execution.
-        required: false
+      queue_timeout_seconds:
+        description: Maximum wait for each device allocation, in seconds.
+        default: 7200
         type: number
-      job_timeout_minutes:
-        description: Wall-clock limit for the entire job.
-        required: false
-        type: number
-        default: 120
 
 jobs:
   run:
     name: st-model-onboard-a5
     runs-on: ${{ fromJSON(inputs.runs_on) }}
-    timeout-minutes: ${{ inputs.job_timeout_minutes }}
     env:
+      QUEUE_TIMEOUT_S: ${{ inputs.queue_timeout_seconds }}
       DEVICE_TIMEOUT_S: ${{ inputs.device_timeout_seconds || '' }}
-      CLIENT_TIMEOUT_S: ${{ inputs.client_timeout_seconds || '' }}
       SESSION_TIMEOUT_S: ${{ inputs.session_timeout_seconds || '' }}
       DSV41_CASE_DIR: tests/st/a5/host_build_graph/deepseek_v41_full_model
       DSV41_READY_DIR: ${{ github.workspace }}/.dsv41/ready
@@ -49,12 +43,14 @@ jobs:
       SIMPLER_BUILD_RUNTIMES: host_build_graph
     steps:
       - name: Checkout target
+        timeout-minutes: 10
         uses: actions/checkout@v5
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Set up environment
+        timeout-minutes: 15
         uses: ./.github/actions/setup-venv
         with:
           build-packages: "scikit-build-core nanobind<3 cmake>=3.20"
@@ -63,6 +59,7 @@ jobs:
           source-cann: "true"
 
       - name: Set up model environment
+        timeout-minutes: 15
         id: model
         run: |
           mkdir -p .dsv41
@@ -84,6 +81,7 @@ jobs:
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
 
       - name: Restore compiled callables
+        timeout-minutes: 10
         uses: actions/cache@v4
         with:
           path: ${{ steps.model.outputs.cache_dir }}
@@ -94,6 +92,7 @@ jobs:
             'src/a5/runtime/host_build_graph/**', 'src/common/task_interface/**') }}
 
       - name: Compile and verify DeepSeek kernels (a5)
+        timeout-minutes: 30
         run: |
           source .dsv41/activate.sh
           python "$DSV41_CASE_DIR/main.py" prepare
@@ -119,13 +118,15 @@ jobs:
             --junitxml "$DSV41_REPORT_DIR/pytest.xml" -v "${golden_args[@]}"
           SH
           device_count="$(.venv/bin/python -c 'import json, sys; print(json.load(open(sys.argv[1]))["device_count"])' "$DSV41_CASE_DIR/case.json")"
-          task-submit --device auto --device-num "$device_count" --timeout "${CLIENT_TIMEOUT_S:-3300}" --max-time "${DEVICE_TIMEOUT_S:-1800}" \
+          task-submit --version || echo "::warning::Could not determine task-submit version"
+          task-submit --device auto --device-num "$device_count" --timeout "$QUEUE_TIMEOUT_S" --max-time "${DEVICE_TIMEOUT_S:-1800}" \
             --env SESSION_TIMEOUT_S --env DSV41_CASE_DIR --env DSV41_READY_DIR --env DSV41_REPORT_DIR --env DSV41_FULL_ACCURACY \
             --run 'bash .dsv41/run.sh "$TASK_DEVICE"'
 
           test -s "$DSV41_REPORT_DIR/k5/run.json"
 
       - name: Upload model reports
+        timeout-minutes: 10
         if: ${{ !cancelled() && hashFiles('outputs/a5-model/**') != '' }}
         continue-on-error: true
         uses: ./.github/actions/upload-diagnostics

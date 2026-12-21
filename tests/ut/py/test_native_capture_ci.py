@@ -26,6 +26,8 @@ def test_capture_only_prepares_inputs_before_one_device_and_includes_manual(monk
 
     def submit(argv, *, check, env):
         assert check and argv[:5] == ["task-submit", "--device", "auto", "--device-num", "1"]
+        assert argv[argv.index("--timeout") + 1] == "7200"
+        assert argv[argv.index("--max-time") + 1] == "1800"
         assert argv[argv.index("--env") + 1] == "SIMPLER_CAPTURE_PROBES"
         inputs = json.loads(Path(env["SIMPLER_CAPTURE_PROBES"]).read_text())["a5"]
         assert set(inputs["host_build_graph"]) == {"capture_capacity", "capture_capacity_pressure", "retained"}
@@ -40,6 +42,8 @@ def test_capture_only_prepares_inputs_before_one_device_and_includes_manual(monk
 
     submitted = []
     monkeypatch.setenv("SESSION_TIMEOUT_S", "1200")
+    monkeypatch.setenv("QUEUE_TIMEOUT_S", "7200")
+    monkeypatch.setenv("DEVICE_TIMEOUT_S", "")
     monkeypatch.setattr(prepare_probes, "_build_inputs", build)
     monkeypatch.setattr(run_ci.subprocess, "run", submit)
     run_ci.run("a5", [f"{_COMMON}/native/capture_capacity_pressure.cpp", _WINDOW])

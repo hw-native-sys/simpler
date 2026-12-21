@@ -30,23 +30,18 @@ on:
         description: Execution limit for the main device task.
         required: false
         type: number
-      client_timeout_seconds:
-        description: Client wait limit including device queueing and execution.
-        required: false
-        type: number
-      job_timeout_minutes:
-        description: Override the platform-specific job time limit.
-        required: false
+      queue_timeout_seconds:
+        description: Maximum wait for each device allocation, in seconds.
+        default: 7200
         type: number
 
 jobs:
   run:
     name: st-framework-${{ inputs.platform }}
     runs-on: ${{ fromJSON(inputs.runs_on) }}
-    timeout-minutes: ${{ inputs.job_timeout_minutes || (inputs.platform == 'a5' && 60 || 45) }}
     env:
+      QUEUE_TIMEOUT_S: ${{ inputs.queue_timeout_seconds }}
       DEVICE_TIMEOUT_S: ${{ inputs.device_timeout_seconds || '' }}
-      CLIENT_TIMEOUT_S: ${{ inputs.client_timeout_seconds || '' }}
       SESSION_TIMEOUT_S: ${{ inputs.session_timeout_seconds || '' }}
       TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
       SIMPLER_SCHEDULER_TIMEOUT_MS: "2000"
@@ -54,6 +49,7 @@ jobs:
       SIMPLER_STREAM_SYNC_TIMEOUT_MS: "6000"
     steps:
       - name: Checkout target
+        timeout-minutes: 10
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
@@ -61,6 +57,7 @@ jobs:
           persist-credentials: false
 
       - name: Validate manual mode
+        timeout-minutes: 10
         env:
           MANUAL_MODE: ${{ inputs.manual_mode }}
         run: |
@@ -73,12 +70,14 @@ jobs:
           esac
 
       - name: Set up environment
+        timeout-minutes: 15
         id: framework
         uses: ./.github/actions/setup-framework
         with:
           platform: ${{ inputs.platform }}
 
       - name: Build framework artifacts
+        timeout-minutes: 30
         env:
           CANN_ENV: ${{ steps.framework.outputs.cann_env }}
           PLATFORM: ${{ inputs.platform }}
@@ -125,10 +124,11 @@ jobs:
           source "$CANN_ENV"
           mkdir -p outputs/framework-ci
           git rev-parse HEAD | tee outputs/framework-ci/source.txt
+          task-submit --version || echo "::warning::Could not determine task-submit version"
           task-submit --list
           task-submit --env CANN_ENV --env MANUAL_MODE --env PLATFORM --env PYTEST_ADDOPTS --env FRAMEWORK_WHEEL_SITE \
             --env SIMPLER_FRAMEWORK_BUILD_DIR --env SIMPLER_FRAMEWORK_NATIVE_PROBE --env SIMPLER_FRAMEWORK_DESTROY_SHIM \
-            --timeout "${CLIENT_TIMEOUT_S:-2100}" --max-time "${DEVICE_TIMEOUT_S:-1200}" --device auto --device-num 4 \
+            --timeout "$QUEUE_TIMEOUT_S" --max-time "${DEVICE_TIMEOUT_S:-1200}" --device auto --device-num 4 \
             --run "source \"\$CANN_ENV\" && \
               export PYTHONPATH=\"\$FRAMEWORK_WHEEL_SITE\${PYTHONPATH:+:\$PYTHONPATH}\" && \
               .claude/skills/onboard-arch-precheck/check.sh \"\$PLATFORM\" && \
@@ -140,6 +140,7 @@ jobs:
           .venv-framework/bin/python -m simpler_setup.test_environments verify outputs/framework-ci/results.plan.json outputs/framework-ci/results.xml
 
       - name: Verify torch_npu environment coverage
+        timeout-minutes: 10
         if: always()
         env:
           PLATFORM: ${{ inputs.platform }}
@@ -149,6 +150,7 @@ jobs:
             --root outputs/framework-ci --environment torch_npu --platform "$PLATFORM" --manual "$MANUAL_MODE"
 
       - name: Checkout diagnostic upload action
+        timeout-minutes: 10
         id: diagnostics
         if: always()
         continue-on-error: true
@@ -162,6 +164,7 @@ jobs:
           persist-credentials: false
 
       - name: Upload logs
+        timeout-minutes: 10
         if: (failure() || cancelled()) && steps.diagnostics.outcome == 'success'
         # The test result is already checked above; artifact service failures only lose diagnostics.
         continue-on-error: true

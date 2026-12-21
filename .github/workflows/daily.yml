@@ -30,6 +30,7 @@ jobs:
       run_sdk: false
       run_hardware: false
       include_cann_examples: true
+      queue_timeout_seconds: 10800
 
   st-sim-a2a3:
     strategy:
@@ -83,8 +84,7 @@ jobs:
       manual_mode: include
       session_timeout_seconds: 7200
       device_timeout_seconds: 9000
-      client_timeout_seconds: 9900
-      job_timeout_minutes: 180
+      queue_timeout_seconds: 10800
 
   st-framework-a5:
     uses: ./.github/workflows/_st-framework.yml
@@ -94,8 +94,7 @@ jobs:
       manual_mode: include
       session_timeout_seconds: 7200
       device_timeout_seconds: 9000
-      client_timeout_seconds: 9900
-      job_timeout_minutes: 180
+      queue_timeout_seconds: 10800
 
   st-onboard-a2a3:
     uses: ./.github/workflows/_st-npu-a2a3.yml
@@ -105,8 +104,7 @@ jobs:
       manual_mode: include
       session_timeout_seconds: 7200
       device_timeout_seconds: 9000
-      client_timeout_seconds: 9900
-      job_timeout_minutes: 180
+      queue_timeout_seconds: 10800
 
   st-onboard-a5:
     uses: ./.github/workflows/_st-npu-a5.yml
@@ -116,8 +114,7 @@ jobs:
       manual_mode: include
       session_timeout_seconds: 7200
       device_timeout_seconds: 9000
-      client_timeout_seconds: 9900
-      job_timeout_minutes: 180
+      queue_timeout_seconds: 10800
 
   st-network1-onboard-a2a3:
     uses: ./.github/workflows/_st-network1.yml
@@ -136,5 +133,4 @@ jobs:
       full_accuracy: true
       session_timeout_seconds: 7200
       device_timeout_seconds: 9000
-      client_timeout_seconds: 9900
-      job_timeout_minutes: 180
+      queue_timeout_seconds: 10800
