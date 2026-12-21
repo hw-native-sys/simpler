@@ -59,6 +59,8 @@ from .environment import PROJECT_ROOT
 _CLONE_ATTEMPTS = 3
 _CLONE_RETRY_BACKOFF_S = 2
 _STORE_LOCK_TIMEOUT_S = 120
+# Materializing the full tree on a shared runner can outlast a metadata query.
+_CHECKOUT_TIMEOUT_S = 120
 
 # A parent Git command or hook may export paths belonging to a different checkout.
 _GIT_REPOSITORY_PATHS = (
@@ -350,7 +352,7 @@ def _land_on_commit(clone_path: Path, commit: str, verbose: bool) -> bool:
     """
     try:
         result = _run_git_resilient(
-            ["checkout", "--detach", "--force", commit], cwd=clone_path, timeout=30, verbose=verbose
+            ["checkout", "--detach", "--force", commit], cwd=clone_path, timeout=_CHECKOUT_TIMEOUT_S, verbose=verbose
         )
         if result.returncode != 0:
             if verbose:
@@ -366,7 +368,11 @@ def _land_on_commit(clone_path: Path, commit: str, verbose: bool) -> bool:
                     logger.info("Exact PTO-ISA pin fetch failed; falling back to advertised origin refs...")
                 _run_git_resilient(["fetch", "origin"], cwd=clone_path, timeout=120, check=True, verbose=verbose)
             _run_git_resilient(
-                ["checkout", "--detach", "--force", commit], cwd=clone_path, timeout=30, check=True, verbose=verbose
+                ["checkout", "--detach", "--force", commit],
+                cwd=clone_path,
+                timeout=_CHECKOUT_TIMEOUT_S,
+                check=True,
+                verbose=verbose,
             )
         actual = get_pto_isa_head(str(clone_path))
         if actual != commit:
@@ -374,7 +380,7 @@ def _land_on_commit(clone_path: Path, commit: str, verbose: bool) -> bool:
             return False
         return True
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
-        logger.warning(f"Failed to check out pto-isa commit {commit}: {e.stderr if hasattr(e, 'stderr') else e}")
+        logger.warning(f"Failed to check out pto-isa commit {commit}: {e.stderr or e}")
         return False
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Unexpected error checking out pto-isa commit {commit}: {e}")
@@ -501,7 +507,7 @@ def _clone_from_runner(store: Path, target: Path, commit: str, verbose: bool) ->
         cwd=target,
         check=True,
     )
-    _run_git(["checkout", "--detach", "--force", commit], cwd=target, check=True)
+    _run_git(["checkout", "--detach", "--force", commit], cwd=target, timeout=_CHECKOUT_TIMEOUT_S, check=True)
     return _is_cloned(target) and _is_pristine_at_commit(target, commit, verbose)
 
 

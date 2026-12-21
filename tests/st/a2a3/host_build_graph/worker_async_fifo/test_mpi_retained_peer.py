@@ -10,22 +10,46 @@
 
 import json
 import os
+from itertools import product
 from pathlib import Path
 
 import pytest
+from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CommBufferSpec, DataType, SpmdTaskArgs, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup import SceneTestLevel, scene_level
+from simpler_setup.scene_test import compile_chip_callable_spec, l3_compile_cache_key
 from tests.st.a2a3.host_build_graph.worker_async_fifo.device_gate import device_gate_environment
 from tests.st.a2a3.host_build_graph.worker_async_fifo.mpi_peer_gate import PEER_COUNT, PeerGates, payload
-from tests.st.a2a3.host_build_graph.worker_async_fifo.test_worker_async_fifo import (
-    TestWorkerAsyncIndependentDomainsHbg as _PeerScene,
-)
 from tests.st.worker.comm_domain import fabric
 
 _NBYTES = PEER_COUNT * 4
 _RANKS = (0, 1)
+_SUBMISSIONS = ("single", "group", "spmd")
+
+
+def _peer_read(platform, *, cache_only=False):
+    kernels = Path(__file__).resolve().parent / "kernels"
+    signature = [D.IN, D.OUT, D.INOUT, D.INOUT]
+    spec = {
+        "orchestration": {
+            "source": str(kernels / "orchestration/ordered_peer_read_orch.cpp"),
+            "function_name": "aicpu_orchestration_entry",
+            "signature": signature,
+        },
+        "incores": [
+            {
+                "func_id": 0,
+                "source": str(kernels / "aiv/ordered_peer_read.cpp"),
+                "core_type": "aiv",
+                "signature": signature,
+            }
+        ],
+    }
+    runtime = "host_build_graph"
+    key = l3_compile_cache_key(__name__, "ordered_peer_read", "peer_read", platform, runtime)
+    return compile_chip_callable_spec(spec, platform, runtime, key, cache_only=cache_only)
 
 
 def _observe_ranks(monkeypatch, directory):
@@ -38,14 +62,14 @@ def _observe_ranks(monkeypatch, directory):
 @pytest.mark.runtime("host_build_graph")
 @pytest.mark.device_count(2)
 @pytest.mark.direct_mpi
-@pytest.mark.precompile(prepare=_PeerScene._compile_l3_callables)
+@pytest.mark.precompile(prepare=_peer_read)
 @pytest.mark.manual(["a2a3"])
 @pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
-@pytest.mark.parametrize("submission", ["single", "group", "spmd"])
+@pytest.mark.parametrize("submission", _SUBMISSIONS)
 def test_mpi_same_domain_peer_enqueue_and_result(st_platform, st_device_ids, require_mpi, monkeypatch, submission):
     require_mpi(native=True, default_mpich=True)
     fabric.require_a3_fabric(st_device_ids[0])
-    chip = _PeerScene().build_callable(st_platform)["peer_read"]
+    chip = _peer_read(st_platform)
     _observe_ranks(monkeypatch, Path(__file__).parent)
     with (
         device_gate_environment(),
@@ -64,21 +88,20 @@ def test_mpi_same_domain_peer_enqueue_and_result(st_platform, st_device_ids, req
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
 @pytest.mark.direct_mpi
-@pytest.mark.precompile(prepare=_PeerScene._compile_l3_callables)
+@pytest.mark.precompile(prepare=_peer_read)
 @pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
-@pytest.mark.parametrize("second", ["single", "group", "spmd"])
-@pytest.mark.parametrize("first", ["single", "group", "spmd"])
+@pytest.mark.parametrize("submissions", list(product(_SUBMISSIONS, repeat=2)), ids="-".join)
 def test_mpi_same_domain_peer_network1(
     st_platform,
     st_device_ids,
     st_network1_remote_device_ids,
     st_network1_peer,
     network1_mpi,
+    st_network1_logs,
     require_mpi,
     monkeypatch,
     capfd,
-    first,
-    second,
+    submissions,
 ):
     require_mpi(native=True, default_mpich=True)
     fabric.require_a3_fabric(st_device_ids[0])
@@ -87,7 +110,7 @@ def test_mpi_same_domain_peer_network1(
     assert host != peer
     # Each Network1 launcher enters its own checkout before rank startup.
     _observe_ranks(monkeypatch, Path(__file__).parent.relative_to(Path.cwd()))
-    chip = _PeerScene().build_callable(st_platform)["peer_read"]
+    chip = _peer_read(st_platform, cache_only=True)
     with (
         device_gate_environment(),
         Worker(
@@ -106,7 +129,7 @@ def test_mpi_same_domain_peer_network1(
     ):
         handle = worker.register(chip)
         worker.init()
-        _exercise_peer_reads(worker, handle, (first, second), network_host=host)
+        _exercise_peer_reads(worker, handle, submissions, network_host=host)
 
     reports = [
         json.loads(line)["mpi_direct_cleanup"]
@@ -115,6 +138,14 @@ def test_mpi_same_domain_peer_network1(
     ]
     assert sorted((r["rank"], r["role"]) for r in reports) == [(0, "L3"), (1, "L2"), (2, "L2")], reports
     assert all(r["cleanup"] == "succeeded" for r in reports), reports
+    # Emit only after both rounds of peer reads and all three ranks have been checked.
+    receipt = {
+        "case": "test_mpi_same_domain_peer_network1",
+        "first": submissions[0],
+        "second": submissions[1],
+        "cleanup": {str(r["rank"]): r["cleanup"] for r in reports},
+    }
+    Path(st_network1_logs, "network1-result.json").write_text(json.dumps(receipt) + "\n", encoding="utf-8")
     with capfd.disabled():
         for report in reports:
             print(json.dumps({"mpi_direct_cleanup": report}))
@@ -129,6 +160,8 @@ def _exercise_peer_reads(worker, handle, submissions, network_host=None):
         # callers to overwrite data another rank might still be reading.
         buffers = [CommBufferSpec(f"payload{s}", "float32", PEER_COUNT, _NBYTES) for s in range(2)]
         buffers.extend(CommBufferSpec(f"gate{s}", "int64", 32, 256) for s in range(2))
+        # Separate cache lines hold A's completion and B's observation of that completion.
+        buffers.append(CommBufferSpec("order", "int64", 32, 256))
         if network_host:
             buffers.extend(CommBufferSpec(f"result{s}", "float32", PEER_COUNT, _NBYTES) for s in range(2))
         domains.append(
@@ -142,6 +175,8 @@ def _exercise_peer_reads(worker, handle, submissions, network_host=None):
         )
 
     def initialize(orch, *_):
+        for rank in _RANKS:
+            orch.copy_to_domain(domain, rank, bytes(256), buffer="order")
         for slot, rank in outputs:
             orch.copy_to_domain(domain, rank, payload(slot, rank), buffer=f"payload{slot}")
             orch.copy_to_domain(domain, rank, bytes(256), buffer=f"gate{slot}")
@@ -159,12 +194,14 @@ def _exercise_peer_reads(worker, handle, submissions, network_host=None):
             payloads = [b[f"payload{slot}"].tensor((PEER_COUNT,), DataType.FLOAT32) for b in buffers]
             results = [outputs[slot, rank].tensor((PEER_COUNT,), DataType.FLOAT32) for rank in ranks]
             gates = [b[f"gate{slot}"].tensor((32,), DataType.INT64) for b in buffers]
+            order = [b["order"].tensor((32,), DataType.INT64) for b in buffers]
             markers = [0 if warmup else signals.marker(slot, rank) for rank in ranks]
             if submission == "spmd":
                 template = SpmdTaskArgs()
                 template.add_tensor(payloads)
                 template.add_tensor(results, TensorArgType.OUTPUT_EXISTING)
                 template.add_tensor(gates, TensorArgType.INOUT)
+                template.add_tensor(order, TensorArgType.INOUT)
                 template.add_domain_context(domain)
                 template.add_scalar(markers)
                 orch.submit_next_level_group(handle, template, cfg, workers=ranks)
@@ -176,6 +213,7 @@ def _exercise_peer_reads(worker, handle, submissions, network_host=None):
                 args.add_tensor(payloads[index])
                 args.add_tensor(results[index], TensorArgType.OUTPUT_EXISTING)
                 args.add_tensor(gates[index], TensorArgType.INOUT)
+                args.add_tensor(order[index], TensorArgType.INOUT)
                 args.add_domain_context(domain, rank)
                 args.add_scalar(markers[index])
                 if submission == "single":
@@ -187,9 +225,10 @@ def _exercise_peer_reads(worker, handle, submissions, network_host=None):
 
         return submit
 
-    def check_result(slot):
-        if network_host:
+    def check_result(slot, *, warmup=False):
+        if not warmup:
             signals.await_verification(slot)
+        if network_host:
             return
         for rank in _RANKS:
             with outputs[slot, rank].host_view() as view:
@@ -198,7 +237,7 @@ def _exercise_peer_reads(worker, handle, submissions, network_host=None):
     worker.run(allocate)
     domain = domains[0]
     try:
-        with domain.request(), PeerGates(network_host or "127.0.0.1") as signals:
+        with domain.request(), PeerGates(network_host or "127.0.0.1", submissions) as signals:
             for slot in range(2):
                 for rank in _RANKS:
                     outputs[slot, rank] = (
@@ -209,7 +248,7 @@ def _exercise_peer_reads(worker, handle, submissions, network_host=None):
                 # Import all four Host FDs and clear warm-up output before staging.
                 for slot in range(2):
                     worker.run(graph(slot, warmup=True))
-                    check_result(slot)
+                    check_result(slot, warmup=True)
                     for rank in _RANKS:
                         with outputs[slot, rank].host_view() as view:
                             view[:] = bytes(_NBYTES)
