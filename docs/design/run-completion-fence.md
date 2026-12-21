@@ -340,18 +340,23 @@ On A2/A3 and A5, direct L2 uses the same resource checks for owned and
 borrowed contexts. The native lane reads the current admissible capacity
 before assigning a slot. Both Program and Kernel runs may join a predecessor
 when the runtime supports it, the two runs retain the necessary storage,
-and the streams and diagnostic resources are available. Register external
-allocations through `Worker.register_device_storage`. An address alone
-provides no ownership proof. The predecessor's whole-operator event orders
-the new run on the device.
+and the streams and diagnostic resources are available. The predecessor's
+whole-operator event orders the new run on the device. A borrowed eager
+Kernel with DEVICE/NONE operands and no diagnostics can use external
+application storage guaranteed by the caller. Known storage still takes
+native loans. Communication spans require complete, current domain coverage.
 
 The direct `ChipWorker::submit_chip_run` / internal `_submit_chip_run_direct`
 entry accepts an optional caller stream. Both routes attempt an ordered
 launch as soon as the run is ready. With a caller stream, the lane validates
 the stream before admission and must enqueue the work before returning.
-If a join is unavailable it drains the predecessor first and surfaces launch
-errors immediately. Without a caller stream, a prepared successor can wait
-in the lane until it becomes eligible.
+For consecutive device-only Kernel calls without diagnostics, the lane can
+poll a predecessor for space. If ordered launch is unavailable, it rolls back
+the unlaunched attempt and reports `RunPreparationRefused` only on proven
+release. A caller may then wait explicitly. Repeating Host orchestration
+requires care if it has side effects. Program, HOST controls and diagnostic
+transitions can drain the predecessor. Without a caller stream, a prepared
+successor can wait in the lane until it becomes eligible.
 
 The stream is recorded on that run, including a declined join's ordinary-launch
 fallback. Poll/wait/finalize and argument borrows remain the lane's existing
@@ -425,7 +430,8 @@ marker, an uncertain cleanup or zeroed storage cannot prove input release.
 On a proven refusal, ChipWorker reports `RunPreparationRefused`, the lane
 releases that run's caller borrow and Python releases that invocation's source
 reservation. Unknown release state retains borrows and poisons lane admission.
-A resource wait keeps the live plan and its borrows for retry.
+A parked resource wait keeps the live plan and its borrows for retry.
+Refusing an unlaunched Kernel attempt aborts its waiting plan first.
 
 A launch setup failure uses the same release verdict only after an explicit
 `NotStarted` result and successful finalize. The platform clears this proof

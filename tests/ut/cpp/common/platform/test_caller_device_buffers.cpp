@@ -109,6 +109,68 @@ TEST(CallerDeviceBuffers, UnknownSpansRefuseJoiningButRetainKnownAllocations) {
     }
 }
 
+TEST(CallerDeviceBuffers, KernelBorrowsKnownInputsAndDomainsAlongsideExternalTensors) {
+    using Status = CallerDeviceBuffers::KernelBorrowStatus;
+    CallerDeviceBuffers buffers;
+    buffers.record(at(kBase), kSize);
+    const auto domain = span(kBase + 4 * kSize, kSize);
+    ASSERT_TRUE(buffers.register_domain_owner(7, 11, &domain, 1));
+    const CallerDeviceBuffers::Span spans[] = {
+        span(kBase - kSize, kSize), span(kBase + 8, 8), span(kBase + kSize, kSize), domain
+    };
+
+    ASSERT_EQ(buffers.borrow_kernel(kRunA, spans, 4, 3), Status::Accepted);
+    ASSERT_EQ(buffers.borrow_kernel(kRunB, spans, 4, 3), Status::Accepted);
+    buffers.release(kRunA, false);
+    EXPECT_FALSE(buffers.forget_if_unborrowed(at(kBase)));
+    EXPECT_FALSE(buffers.begin_domain_release(7, 11));
+    EXPECT_EQ(buffers.borrow_kernel(kRunA, &domain, 1, 1), Status::Unavailable);
+    EXPECT_EQ(buffers.borrow_kernel(kRunA, spans, 4, 3), Status::Unavailable);
+    buffers.release(kRunB, false);
+    EXPECT_TRUE(buffers.forget_if_unborrowed(at(kBase)));
+    EXPECT_TRUE(buffers.begin_domain_release(7, 11));
+}
+
+TEST(CallerDeviceBuffers, KernelExternalSpansMustBeValidAndDisjointFromTrackedAllocations) {
+    using Status = CallerDeviceBuffers::KernelBorrowStatus;
+    CallerDeviceBuffers buffers;
+    buffers.record(at(kBase), kSize);
+    const auto external = span(kBase + kSize, kSize);
+    EXPECT_EQ(buffers.borrow_kernel(kRunA, &external, 1, 1), Status::Accepted);
+    EXPECT_EQ(buffers.borrow_count(), 0u);
+    EXPECT_EQ(buffers.borrow_kernel(kRunA, &external, 1, 0), Status::Unavailable);
+    EXPECT_EQ(buffers.borrow_kernel(kRunA, &external, 1, 2), Status::InvalidSpan);
+    EXPECT_EQ(buffers.borrow_kernel(0, &external, 1, 1), Status::InvalidSpan);
+    const CallerDeviceBuffers::Span invalid[] = {
+        span(0, 1),
+        span(kBase, 0),
+        span(kBase, UINT64_MAX),
+        span(kBase - 1, 2),
+        span(kBase + kSize - 1, 2),
+        span(kBase - 1, kSize + 2)
+    };
+    for (const auto &item : invalid)
+        EXPECT_EQ(buffers.borrow_kernel(kRunA, &item, 1, 1), Status::InvalidSpan);
+    EXPECT_TRUE(buffers.forget_if_unborrowed(at(kBase)));
+}
+
+TEST(CallerDeviceBuffers, KernelRefusalPreservesThePreviousBorrowWithoutTakingPartialLoans) {
+    using Status = CallerDeviceBuffers::KernelBorrowStatus;
+    CallerDeviceBuffers buffers;
+    buffers.record(at(kBase), kSize);
+    buffers.record(at(kBase + kSize), kSize);
+    const auto original = span(kBase, kSize);
+    ASSERT_EQ(buffers.borrow_kernel(kRunA, &original, 1, 1), Status::Accepted);
+    const CallerDeviceBuffers::Span replacement[] = {span(kBase + kSize, kSize), span(kBase + 2 * kSize, kSize)};
+    EXPECT_EQ(buffers.borrow_kernel(kRunA, replacement, 2, 1), Status::Unavailable);
+    EXPECT_EQ(buffers.borrow_kernel(kRunA, replacement, 1, 0), Status::Unavailable);
+    EXPECT_FALSE(buffers.forget_if_unborrowed(at(kBase)));
+    EXPECT_TRUE(buffers.forget_if_unborrowed(at(kBase + kSize)));
+    buffers.release(kRunA, true);
+    EXPECT_EQ(buffers.borrow_kernel(kRunB, &original, 1, 1), Status::Unavailable);
+    EXPECT_FALSE(buffers.forget_if_unborrowed(at(kBase)));
+}
+
 TEST(CallerDeviceBuffers, AReleaseIsRefusedWhileARunHoldsTheAllocation) {
     CallerDeviceBuffers buffers;
     buffers.record(at(kBase), kSize);

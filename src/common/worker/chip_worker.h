@@ -434,8 +434,9 @@ public:
 
     /// Take `borrow_id`'s reference on the caller allocations covering `spans`,
     /// retaining every known allocation even if another span is external.
-    /// True proves every span's owner; false refuses joined admission but can
-    /// still hold references until `release_caller_device_borrow`.
+    /// For eager Kernel submissions only, the application prefix may include
+    /// caller-owned external storage. The suffix always requires native owners.
+    /// False refuses joined admission but can still hold lifetime references.
     /// Other native errors reject admission rather than granting a serial fallback.
     ///
     /// The three `device_*_caller_buffer(s)_ctx` entries are mandatory C ABI,
@@ -447,7 +448,10 @@ public:
     /// above says — at least one span named no caller allocation of this context — or that
     /// this worker holds no device context at all, which is only so before
     /// `init` and after `finalize`.
-    bool borrow_caller_device_spans(uint64_t borrow_id, const CallerDeviceSpan *spans, size_t count);
+    bool borrow_caller_device_spans(
+        uint64_t borrow_id, const CallerDeviceSpan *spans, size_t count,
+        std::optional<size_t> kernel_application_count = std::nullopt
+    );
 
     /// Drop `borrow_id`'s reference. `keep` retains it for the process's
     /// remaining life, for a run whose last device consumer is unproven.
@@ -785,6 +789,7 @@ private:
     DeviceFreeCtxFn device_free_ctx_fn_ = nullptr;
     DeviceFreeCallerBufferCtxFn device_free_caller_buffer_ctx_fn_ = nullptr;
     DeviceBorrowCallerBuffersCtxFn device_borrow_caller_buffers_ctx_fn_ = nullptr;
+    decltype(&device_borrow_kernel_buffers_ctx) device_borrow_kernel_buffers_ctx_fn_ = nullptr;
     DeviceReleaseCallerBuffersCtxFn device_release_caller_buffers_ctx_fn_ = nullptr;
     DeviceRegisterDomainOwnerCtxFn device_register_domain_owner_ctx_fn_ = nullptr;
     DeviceDomainOwnerRegisteredCtxFn device_domain_owner_registered_ctx_fn_ = nullptr;
@@ -1148,6 +1153,7 @@ private:
     friend class ChipRunLane;
     friend class ChipRun;
     friend class NativeSubmissionState;
+    bool is_device_kernel(const ChipStorageTaskArgs &args, const CallConfig &config) const;
     void configure_runtime_storage(uint32_t slots, size_t size, size_t alignment);
     // Slots start empty and cache at most one idle host carrier each. A live
     // run owns its carrier until finalize, even if its slot is reused earlier.

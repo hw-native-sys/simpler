@@ -261,14 +261,24 @@ still performs runtime retirement. Graph recording uses the native framework
 queue interface below; ordinary RunHandle retirement does not establish a
 graph's last-use boundary. Borrowed close does not reset the caller device or destroy its stream.
 
+For consecutive Kernel eager submissions with only DEVICE/NONE tensors and
+diagnostics off, the caller can wrap external storage without native owner
+registration. Keep the actual allocation alive until **all** its users retire,
+including a successor already queued when its predecessor fails. The lane can
+poll for space. If it cannot enqueue in order, it reports
+`simpler.task_interface.RunPreparationRefused` after clean rollback. For
+capacity pressure, wait on the earlier handles and retry only if repeating
+Host orchestration is safe. A timeout or an unclassified error gives no
+release guarantee. Keep the storage until confirmed retirement or recovery.
+
 Frameworks with a separate host emission queue must place the submission in
 that queue's callback; passing a stream integer alone does not order a Python
 call against framework work still waiting for host emission. The optional
 [framework Kernel reference](../../../examples/workers/l2/framework_kernel/README.md)
 uses the same public Worker for TMR and HBG, preserves frame/storage owners and
 uses the final framework completion boundary before runtime retirement. It
-demonstrates ordering, not overlapping execution: native admission, predecessor
-retirement and capacity backpressure can still wait. It
+demonstrates ordered device execution. HOST controls and diagnostic changes
+can still require waiting for a predecessor. It
 requires matching torch/torch_npu/CANN. Its graph consumer uses the same
 `Worker.prepare_submission` token and native queue bridge, retaining the original
 run until graph destruction and checked cleanup. See the
@@ -415,7 +425,7 @@ Concurrent host submissions alone cannot establish device-side overlap.
 | Method | Notes |
 | ------ | ----- |
 | `run(callable, args=None, config=None, *, caller_stream=None) -> None` | Blocks until the run completes |
-| `submit(callable, args=None, config=None, *, caller_stream=None, success_predecessor=None, completion_callback=None) -> RunHandle` | Returns a completion handle. Admission may wait for capacity. L3+ graph construction is synchronous. |
+| `submit(callable, args=None, config=None, *, caller_stream=None, success_predecessor=None, completion_callback=None) -> RunHandle` | Returns a completion handle. Ordinary device-only Kernel eager calls refuse pressure. Other paths may wait for capacity. L3+ graph construction is synchronous. |
 | `live_domains() -> dict[str, CommDomainHandle]` | Currently allocated communication domains |
 
 `RunHandle` exposes the `done` property, `wait(timeout=None)`, and

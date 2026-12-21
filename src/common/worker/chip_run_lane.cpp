@@ -25,6 +25,7 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -106,12 +107,9 @@ struct ChipRunState {
     // A timed successor can record a poll failure but cannot join this run's streams.
     bool poll_cleanup_pending{false};
     bool observes_shared_streams{false};
-    // Every device span this run names is covered by a caller allocation of
-    // this device context, and this run holds the borrow over each. Set once at
-    // admission and cleared at release, so it answers "may this run join".
-    // False can still mean partial lifetime references; caller_references_live
-    // tracks the release obligation independently of full coverage.
-    bool device_spans_borrowed{false};
+    // Known allocations and communication views are retained. Direct eager Kernels
+    // may additionally use external storage kept alive by the caller.
+    bool join_storage_ready{false};
     uint64_t comm_generation{0};
     // This run's identity may still name something in the caller-buffer table: the borrow it took
     // at admission, or the declaration of what it produces that its own bind made later. Set for
@@ -393,9 +391,8 @@ struct ChipRunLaneState {
      * host-orchestration phase state is held per pipeline slot, and everything
      * it hands to the resident collector is published under this claim.
      *
-     * When preparation can inspect application DEVICE values, every predecessor
-     * span needs a borrow so its pending writes can be tracked. A backend that
-     * only binds their addresses can prepare behind the same FIFO head.
+     * An address-only backend can prepare even behind an untracked predecessor.
+     * Eager Kernel device operands are consumed on the ordered device stream.
      */
     bool permits_native_successor(const ChipRunState &predecessor) const {
         if (!predecessor.occupies_launch_slot()) return false;
@@ -431,30 +428,26 @@ struct ChipRunLaneState {
      *
      * No direction is recorded — `ChipStorageTaskArgs` carries no tag — so the borrow says only
      * that this run may reach those bytes, which is what a release has to respect either way.
-     * Incomplete coverage preserves the borrows on known allocations and prevents joined launch.
-     * The caller owns the lifetime of external storage. An address-only backend can prepare a
-     * successor while such a predecessor is running.
-     *
-     * The span is the tensor's `nbytes()`, while the runtime's bind names `buffer.size` for the
-     * same tensor. Both resolve to the containing allocation, so they agree on every question
-     * either asks; they differ only for a tensor whose shape is empty while its buffer is not,
-     * which takes no borrow here and is still declared there — over-declaration, and the safe
-     * direction, since such a tensor produces no bytes.
+     * A direct eager Kernel validates the entire backing range, including offsets
+     * and strides. Its external application addresses precede the mandatory domain views.
      */
-    void borrow_device_spans(const std::shared_ptr<ChipRunState> &run) {
+    void borrow_device_spans(const std::shared_ptr<ChipRunState> &run, bool kernel_eager = false) {
         std::vector<ChipWorker::CallerDeviceSpan> spans;
         for (int32_t i = 0; i < run->args->tensor_count(); ++i) {
             const auto tensor = run->args->tensor(i);
             if (!tensor.is_device_memory()) continue;
-            const uint64_t bytes = static_cast<uint64_t>(tensor.nbytes());
+            const uint64_t bytes = kernel_eager ? tensor.buffer.size : tensor.nbytes();
             if (bytes == 0) continue;
             spans.push_back(ChipWorker::CallerDeviceSpan{tensor.buffer.addr, bytes});
         }
+        const std::optional<size_t> application_count =
+            kernel_eager ? std::optional<size_t>(spans.size()) : std::nullopt;
         run->comm_generation = worker->append_joined_comm_spans(spans);
         if (!spans.empty()) {
-            run->device_spans_borrowed =
-                worker->borrow_caller_device_spans(borrow_identity(*run), spans.data(), spans.size());
-            if (!run->device_spans_borrowed) run->comm_generation = 0;
+            run->join_storage_ready = worker->borrow_caller_device_spans(
+                borrow_identity(*run), spans.data(), spans.size(), application_count
+            );
+            if (!run->join_storage_ready) run->comm_generation = 0;
         }
         // Last, and whether or not a borrow was taken: reaching here is what admits the run, and
         // an admitted run's identity may name something in the table from here on — the borrow
@@ -538,7 +531,7 @@ struct ChipRunLaneState {
             }
         } catch (...) {}
         run->caller_references_live = false;
-        run->device_spans_borrowed = false;
+        run->join_storage_ready = false;
     }
 
     void retire_execution(const std::shared_ptr<ChipRunState> &run, bool observing = false) {
@@ -854,26 +847,10 @@ struct ChipRunLaneState {
         }));
     }
 
-    /**
-     * Whether a run's own shape keeps it inside the joined-launch scope.
-     *
-     * A host tensor is copied into the runner-owned staging the run retains for
-     * its whole lifetime, which is what makes a run that fails while another is
-     * queued behind it safe to abandon without freeing anything the device may
-     * still read.
-     *
-     * A device tensor is the caller's address, and its lifetime is the
-     * caller's. What brings it inside the scope is the borrow: a run holds one
-     * over the caller allocation covering every device span it names, so the
-     * caller's release is refused for as long as the device may still reach
-     * those bytes. Joined launch requires full coverage for each run.
-     * The caller guarantees the lifetime of unresolved spans, and known
-     * allocations remain borrowed when coverage is incomplete.
-     */
     static bool joinable_shape(const ChipRunState &run) {
+        if (run.join_storage_ready) return true;
         for (int32_t i = 0; i < run.args->tensor_count(); ++i) {
-            if (!run.args->tensor(i).is_device_memory()) continue;
-            if (!run.device_spans_borrowed) return false;
+            if (run.args->tensor(i).is_device_memory()) return false;
         }
         return true;
     }
@@ -1939,6 +1916,11 @@ ChipRun ChipRunLane::submit(
     if (caller_owned && (!caller_stream || !prepared_out || state_->execution_size() != 0))
         throw RunPreparationRefused("caller-owned submission requires an available lane and a caller stream");
 
+    // HOST preparation can already have written a control tensor. Diagnostic
+    // transitions also need the previous collector settings to retire first.
+    const bool kernel_eager = !caller_owned && caller_stream && state_->worker->is_device_kernel(args, config);
+    const auto predecessor = kernel_eager ? state_->execution_back() : nullptr;
+    const bool refuse_pressure = kernel_eager && !(predecessor && predecessor->config.diagnostics_any());
     const auto drain_for_submit = [&](const std::shared_ptr<ChipRunState> &pending) {
         if (!caller_stream) return state_->drain_front();
 
@@ -1947,6 +1929,19 @@ ChipRun ChipRunLane::submit(
         std::exception_ptr error;
         try {
             if (pending && state_->closing) throw RunPreparationRefused("chip run lane is closing");
+            if (refuse_pressure) {
+                // Reclaim a completed predecessor, but leave waits and failure
+                // cleanup to its observer. Never poll our own unlaunched attempt.
+                const auto front = state_->execution_at(0);
+                // A queued attempt may have a saved Host plan. Don't drive another
+                // prepare through progress() while that plan is waiting for space.
+                if ((!pending || pending->phase == ChipRunState::Phase::PREPARED) && front &&
+                    front->phase == ChipRunState::Phase::LAUNCHED &&
+                    state_->progress(front, false, false, /*allow_predecessor_cleanup=*/false))
+                    return ChipRunLaneState::DrainOutcome::Progressed;
+                if (state_->poison) std::rethrow_exception(state_->poison);
+                throw RunPreparationRefused("Kernel cannot enqueue now. Wait for outstanding work before retrying.");
+            }
             const auto outcome = state_->drain_front();
             if (!state_->poison) return outcome;
             error = state_->poison;
@@ -2032,7 +2027,7 @@ ChipRun ChipRunLane::submit(
     state_->fifo.push_back(run);
     if (prepared_out != nullptr) *prepared_out = ChipRun(state_, run);
     try {
-        state_->borrow_device_spans(run);
+        state_->borrow_device_spans(run, kernel_eager);
     } catch (...) {
         // This overload reports an admission failure by throwing, so the queued entry goes back
         // out and the caller sees its own error. The run ahead keeps its own borrow, and this
@@ -2069,7 +2064,7 @@ ChipRun ChipRunLane::submit(
         state_->worker->submit_native_run_to_caller(run->native_run, caller_stream);
         run->crossed_launch_fence = true;
         run->caller_references_live = false;
-        run->device_spans_borrowed = false;
+        run->join_storage_ready = false;
         run->phase = ChipRunState::Phase::CALLER_SUBMITTED;
         return ChipRun(state_, std::move(run));
     }
@@ -2077,8 +2072,8 @@ ChipRun ChipRunLane::submit(
     state_->launch_ready_prefix();
     if (caller_stream != nullptr) {
         // Returning a prepared-only handle would let the caller enqueue its
-        // consumer ahead of this run's exit wait. A declined join waits for
-        // the predecessor here, before the caller can append any such work.
+        // consumer ahead of this run's exit wait. A declined join drains the
+        // predecessor for Program or refuses this attempt for Kernel.
         while (!run->crossed_launch_fence && run->phase != ChipRunState::Phase::TERMINAL) {
             const auto front = state_->execution_at(0);
             if (drain_for_submit(run) == ChipRunLaneState::DrainOutcome::CreditBlocked && front != nullptr) {

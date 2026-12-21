@@ -376,6 +376,8 @@ void ChipWorker::init(
             module->required<DeviceFreeCallerBufferCtxFn>("device_free_caller_buffer_ctx");
         device_borrow_caller_buffers_ctx_fn_ =
             module->required<DeviceBorrowCallerBuffersCtxFn>("device_borrow_caller_buffers_ctx");
+        device_borrow_kernel_buffers_ctx_fn_ =
+            module->optional<decltype(device_borrow_kernel_buffers_ctx_fn_)>("device_borrow_kernel_buffers_ctx");
         device_release_caller_buffers_ctx_fn_ =
             module->required<DeviceReleaseCallerBuffersCtxFn>("device_release_caller_buffers_ctx");
         device_committed_memory_fn_ = module->required<GetCommittedDeviceMemoryFn>("committed_device_memory_ctx");
@@ -1045,6 +1047,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     device_free_ctx_fn_ = nullptr;
     device_free_caller_buffer_ctx_fn_ = nullptr;
     device_borrow_caller_buffers_ctx_fn_ = nullptr;
+    device_borrow_kernel_buffers_ctx_fn_ = nullptr;
     device_release_caller_buffers_ctx_fn_ = nullptr;
     device_committed_memory_fn_ = nullptr;
     device_memory_info_fn_ = nullptr;
@@ -1627,18 +1630,23 @@ void ChipWorker::submit_native_run_to_caller(const ChipWorkerNativeRun &run, voi
     lease.entry->phase = NativeRunPhase::CALLER_SUBMITTED;
 }
 
+bool ChipWorker::is_device_kernel(const ChipStorageTaskArgs &args, const CallConfig &config) const {
+    if (!execution_environment_ || !execution_environment_->borrowed || config.diagnostics_any()) return false;
+    for (int i = 0; i < args.tensor_count(); ++i) {
+        const auto tensor = args.tensor(i);
+        if (tensor.address_space != AddressSpace::DEVICE || tensor.transfer != TensorTransfer::NONE) return false;
+    }
+    return true;
+}
+
 std::shared_ptr<NativeSubmissionState> ChipWorker::prepare_chip_submission(
     int32_t callable_id, const CallArgumentSnapshot &values, const CallConfig &config, void *caller_stream
 ) {
     validate_execution_context();
     if (caller_stream == nullptr) throw RunPreparationRefused("native submission requires a caller stream");
     config.validate();
-    const auto &args = values.args();
-    bool framework_eligible = execution_environment_ && execution_environment_->borrowed && !config.diagnostics_any() &&
-                              transfer_completed_run_fn_ != nullptr && observe_framework_submissions_fn_ != nullptr;
-    for (int i = 0; framework_eligible && i < args.tensor_count(); ++i)
-        framework_eligible =
-            args.tensor(i).address_space == AddressSpace::DEVICE && args.tensor(i).transfer == TensorTransfer::NONE;
+    const bool framework_eligible = is_device_kernel(values.args(), config) && transfer_completed_run_fn_ != nullptr &&
+                                    observe_framework_submissions_fn_ != nullptr;
     return std::make_shared<NativeSubmissionState>(
         *this, weak_from_this().lock(), callable_id, values, config, caller_stream, framework_eligible
     );
@@ -3080,11 +3088,24 @@ void ChipWorker::free(uint64_t ptr) {
     device_free_ctx_fn_(device_ctx_, reinterpret_cast<void *>(ptr));
 }
 
-bool ChipWorker::borrow_caller_device_spans(uint64_t borrow_id, const CallerDeviceSpan *spans, size_t count) {
+bool ChipWorker::borrow_caller_device_spans(
+    uint64_t borrow_id, const CallerDeviceSpan *spans, size_t count, std::optional<size_t> kernel_application_count
+) {
     if (!initialized_ || device_borrow_caller_buffers_ctx_fn_ == nullptr) return false;
+    if (count > UINT32_MAX || (kernel_application_count && *kernel_application_count > count))
+        throw RunPreparationRefused("invalid caller buffer count");
     std::vector<CallerBufferSpan> wire(count);
     for (size_t i = 0; i < count; ++i) {
         wire[i] = CallerBufferSpan{spans[i].addr, spans[i].bytes};
+    }
+    if (kernel_application_count && device_borrow_kernel_buffers_ctx_fn_) {
+        const int rc = device_borrow_kernel_buffers_ctx_fn_(
+            device_ctx_, wire.data(), static_cast<uint32_t>(count), static_cast<uint32_t>(*kernel_application_count),
+            borrow_id
+        );
+        if (rc != 0)
+            throw RunPreparationRefused("eager Kernel buffer admission failed with code " + std::to_string(rc));
+        return true;
     }
     const int rc =
         device_borrow_caller_buffers_ctx_fn_(device_ctx_, wire.data(), static_cast<uint32_t>(wire.size()), borrow_id);

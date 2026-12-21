@@ -32,7 +32,10 @@ has its own preparation and lifetime contract.
 ## What can overlap
 
 `Worker.run()` waits for completion. `Worker.submit()` returns a handle
-through which the caller observes completion. Admission can wait for capacity.
+through which the caller observes completion. Consecutive direct L2 Kernel
+eager calls with DEVICE/NONE tensors and diagnostics off can refuse capacity
+without waiting for a predecessor. See the [caller contract](user/reference/python-api.md#execution).
+Other paths can wait for capacity.
 For a hierarchical submission, the Host callback finishes before
 `submit()` returns. A successful return alone does not establish device
 completion.

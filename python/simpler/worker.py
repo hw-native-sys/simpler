@@ -18094,11 +18094,13 @@ class Worker:
         ``caller_stream``: Direct L2 RTS stream handle, required for a borrowed
         environment. Successful submit enqueues the caller exit dependency before
         returning. The caller keeps the stream and external allocations alive through
-        explicit wait or close. A direct L2 Worker can enqueue a
-        successor before its predecessor completes when the runtime has spare
-        capacity and all device spans are covered by native borrows. The
-        device executes the two runs in order. Use ``register_device_storage``
-        for externally owned allocations in a borrowed context.
+        confirmed retirement of every user. Consecutive borrowed Kernel calls
+        with DEVICE/NONE tensors and diagnostics off can enqueue external
+        storage without registration. If ordered enqueue lacks capacity,
+        submit polls for space without waiting for the previous execution.
+        On ``simpler.task_interface.RunPreparationRefused`` due to pressure,
+        wait for outstanding handles before retrying a replay-safe Host
+        orchestration. Other errors may require confirmed cleanup.
 
         Graph recording uses ``prepare_submission`` with
         a framework adapter that retains the original run through its last model use.
