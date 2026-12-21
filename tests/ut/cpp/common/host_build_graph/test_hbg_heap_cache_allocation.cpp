@@ -27,6 +27,7 @@
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/shared_memory.h"
 #include "utils/device_arena.h"
+#include "support/shared_memory_fixture.h"
 
 namespace {
 
@@ -97,7 +98,7 @@ TEST(HbgHeapCacheTest, ColdStartScratchReturnNeverAllocates) {
     }
 
     DeviceArena arena;
-    auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+    auto *sm = simpler::ut::make_shared_memory(arena, CHIP_DEFAULT_GRAPH_TASKS);
     ASSERT_NE(sm, nullptr);
     OrchestratorState orch{};
     ASSERT_TRUE(
@@ -138,7 +139,7 @@ TEST(HbgHeapCacheTest, ColdStartScratchReturnNeverAllocates) {
 
 TEST(HbgHeapCacheTest, CacheAllocationFailurePreservesThePlacementAndPreviousEntry) {
     DeviceArena arena;
-    auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+    auto *sm = simpler::ut::make_shared_memory(arena, CHIP_DEFAULT_GRAPH_TASKS);
     ASSERT_NE(sm, nullptr);
     OrchestratorState orch{};
     PlanAllocations allocations;
@@ -215,7 +216,7 @@ TEST(HbgHeapCacheTest, CacheAllocationFailurePreservesThePlacementAndPreviousEnt
 
 TEST(HbgHeapCacheTest, InvalidFaninRollsBackSpeculativeRewrites) {
     DeviceArena arena;
-    auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+    auto *sm = simpler::ut::make_shared_memory(arena, CHIP_DEFAULT_GRAPH_TASKS);
     ASSERT_NE(sm, nullptr);
     OrchestratorState orch{};
     constexpr int tail_independent = 256;
@@ -298,7 +299,7 @@ TEST(HbgHeapCacheTest, InvalidFaninRollsBackSpeculativeRewrites) {
 
 TEST(HbgHeapCacheTest, AlternatingShapesHitMultiSlotLruWithZeroAllocations) {
     DeviceArena arena;
-    auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+    auto *sm = simpler::ut::make_shared_memory(arena, CHIP_DEFAULT_GRAPH_TASKS);
     ASSERT_NE(sm, nullptr);
     OrchestratorState orch{};
     static uint64_t repeat_epoch = 0;
@@ -371,7 +372,7 @@ TEST(HbgHeapCacheTest, SameHeaderDifferentTopologyRollsBackAndPromotesSecondaryH
     }
 
     DeviceArena arena;
-    auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+    auto *sm = simpler::ut::make_shared_memory(arena, CHIP_DEFAULT_GRAPH_TASKS);
     ASSERT_NE(sm, nullptr);
     OrchestratorState orch{};
     constexpr uint64_t shared_budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 2000;
@@ -492,7 +493,7 @@ TEST(HbgHeapCacheTest, BoundedLruEvictsLeastRecentlyUsedEntry) {
     }
 
     DeviceArena arena;
-    auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+    auto *sm = simpler::ut::make_shared_memory(arena, CHIP_DEFAULT_GRAPH_TASKS);
     ASSERT_NE(sm, nullptr);
     OrchestratorState orch{};
     constexpr size_t kCacheSlots = 16;
@@ -544,7 +545,7 @@ TEST(HbgHeapCacheTest, ByteCapEvictsLeastRecentlyUsedBeforeSlotLimit) {
     }
 
     DeviceArena arena;
-    auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+    auto *sm = simpler::ut::make_shared_memory(arena, CHIP_DEFAULT_GRAPH_TASKS);
     ASSERT_NE(sm, nullptr);
     OrchestratorState orch{};
     constexpr uint64_t base_budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 6000;
@@ -609,7 +610,7 @@ TEST(HbgHeapCacheTest, SingleEntryByteLimitUsesUnifiedSnapshotAccounting) {
     }
 
     DeviceArena arena;
-    auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+    auto *sm = simpler::ut::make_shared_memory(arena, CHIP_DEFAULT_GRAPH_TASKS);
     ASSERT_NE(sm, nullptr);
     OrchestratorState orch{};
     constexpr int kTasks = 4400;
@@ -690,7 +691,7 @@ TEST(HbgHeapCacheTest, WarmGraphCacheHitPerformsZeroHeapAllocations) {
     }
 
     DeviceArena arena;
-    auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+    auto *sm = simpler::ut::make_shared_memory(arena, CHIP_DEFAULT_GRAPH_TASKS);
     ASSERT_NE(sm, nullptr);
     OrchestratorState orch{};
     constexpr uint64_t kBufferBytes = PACKED_OUTPUT_ALIGN;

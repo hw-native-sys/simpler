@@ -27,6 +27,7 @@
 #include <functional>
 #include "shared_memory.h"
 #include "tensormap_and_ringbuffer/task_id.h"
+#include "support/shared_memory_fixture.h"
 
 namespace {
 
@@ -92,7 +93,7 @@ protected:
     void SetUp() override {
         clock_calls = 0;
         clock_value = 0;
-        sm_handle = SharedMemoryHandle::create_and_init_default(sm_arena);
+        sm_handle = simpler::ut::make_shared_memory(sm_arena, CHIP_TASK_WINDOW_SIZE, CHIP_HEAP_SIZE);
         ASSERT_NE(sm_handle, nullptr);
         gm_heap.resize(4096 * CHIP_MAX_RING_DEPTH);
 
@@ -113,13 +114,7 @@ protected:
         orch.wire_arena_pointers(orch_layout, runtime_arena, &sched);
     }
 
-    void TearDown() override {
-        clock_hook = nullptr;
-        orch.destroy();
-        sched.destroy();
-        runtime_arena.release();
-        sm_arena.release();
-    }
+    void TearDown() override { clock_hook = nullptr; }
 };
 
 class TensorOwnerWait : public ScalarAccessDeps,

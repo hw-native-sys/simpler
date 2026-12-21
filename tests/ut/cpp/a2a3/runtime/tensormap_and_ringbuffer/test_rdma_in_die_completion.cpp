@@ -180,8 +180,6 @@ TEST_F(InDieFixture, RealTaskCompletionRequiresBothFinAndCq) {
         EXPECT_EQ(released[0], slot);
         EXPECT_EQ(tail, 1U);
     }
-    orch->destroy();
-    sched->destroy();
 }
 
 TEST_F(InDieFixture, ErrorBeforeTheTargetIsNotHiddenByLastSuccessfulCqe) {

@@ -19,6 +19,7 @@
 #include "async_wait.h"
 #include "scheduler/scheduler.h"
 #include "utils/device_arena.h"
+#include "support/shared_memory_fixture.h"
 
 namespace {
 
@@ -359,7 +360,7 @@ protected:
     int32_t release_count = 0;
 
     void SetUp() override {
-        auto *sm = SharedMemoryHandle::create_and_init_default(sm_arena);
+        auto *sm = simpler::ut::make_shared_memory(sm_arena, CHIP_TASK_WINDOW_SIZE, CHIP_HEAP_SIZE);
         ASSERT_NE(sm, nullptr);
         const auto layout = SchedulerState::reserve_layout(sched_arena);
         ASSERT_NE(sched_arena.commit(), nullptr);
@@ -399,12 +400,6 @@ protected:
         }
         ASSERT_EQ(error, SIMPLER_ERROR_NONE);
         ASSERT_EQ(entry.waiting_completion_count, 2);
-    }
-
-    void TearDown() override {
-        sched->destroy();
-        sched_arena.release();
-        sm_arena.release();
     }
 
     AsyncPollResult poll() {

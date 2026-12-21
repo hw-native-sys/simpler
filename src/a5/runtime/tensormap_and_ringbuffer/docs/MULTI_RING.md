@@ -83,17 +83,15 @@ Ring selection: `current_ring_id() = min(scope_stack_top, CHIP_MAX_RING_DEPTH - 
 Per-ring flow control and per-ring layout info are grouped together:
 
 ```cpp
-struct ChipRingFlowControl {
-    std::atomic<int32_t> current_task_index;  // task ring head
-    std::atomic<int32_t> last_task_alive;     // task ring tail
-    std::atomic<uint64_t> heap_top;           // heap alloc pointer
-    std::atomic<uint64_t> heap_tail;          // heap reclaim pointer
+struct alignas(64) ChipRingFlowControl {
+    alignas(64) std::atomic<int32_t> current_task_index;  // task ring head
+    alignas(64) std::atomic<int32_t> last_task_alive;     // task ring tail
 };
 
 struct alignas(64) SharedMemoryRingHeader {
     ChipRingFlowControl fc;
 
-    // Layout metadata (set once at init)
+    // Ring layout restored before each execution
     uint64_t task_window_size;
     int32_t task_window_mask;       // task_window_size - 1
     uint64_t heap_size;
@@ -119,7 +117,10 @@ Per-ring try-locks in the scheduler state prevent concurrent scheduler threads f
 
 ### 4.4 SharedMemoryHandle
 
-`SharedMemoryHandle` borrows the caller's shared memory for initialization and reset.
+The instance binds `SharedMemoryHandle` to the caller's shared memory once.
+Before each execution, it restores the ring pointers and layout from the bound
+base and fixed capacities, and clears flow control and errors. The shared header
+is scratch even when the address is unchanged.
 The orchestrator and scheduler access `SharedMemoryHeader*` directly.
 Each `SharedMemoryRingHeader` holds the data pointers for its ring (§4.3).
 

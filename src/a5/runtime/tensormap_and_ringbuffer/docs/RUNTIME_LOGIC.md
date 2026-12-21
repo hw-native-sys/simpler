@@ -143,13 +143,11 @@ The orchestrator and schedulers communicate through a contiguous shared memory r
 | ----- | ------ | ------ | ------- |
 | `current_task_index` | Orchestrator | Scheduler | Next task ID to allocate (task ring head) |
 | `last_task_alive` | Scheduler | Orchestrator | Oldest still-active task (task ring tail) |
-| `heap_top` | Orchestrator | Scheduler | Heap ring allocation pointer |
-| `heap_tail` | Scheduler | Orchestrator | Heap ring reclamation pointer |
 | `orchestrator_done` | Orchestrator | Scheduler | Signals orchestration completion |
-| `task_window_size` | Init | Both | Number of task slots (per-ring, in `SharedMemoryRingHeader`) |
-| `heap_size` | Init | Both | Heap total size (per-ring, in `SharedMemoryRingHeader`) |
-| `task_descriptors_offset` | Init | Both | Offset to TaskDescriptor array in SM (per-ring) |
-| `total_size` | Init | Both | Total shared memory size |
+| `task_window_size` | Init and reset | Both | Number of task slots (per-ring, in `SharedMemoryRingHeader`) |
+| `heap_size` | Init and reset | Both | Heap total size (per-ring, in `SharedMemoryRingHeader`) |
+| `task_descriptors_offset` | Init and reset | Both | Offset to TaskDescriptor array in SM (per-ring) |
+| `total_size` | Init and reset | Both | Total shared memory size |
 
 ### 3.2 Size Calculation
 
@@ -216,19 +214,15 @@ fanout counts intact until the orchestrator reuses it.
 
 The heap ring manages output buffer allocation from a circular GM heap.
 
-**Structure** (the heap half of the same `TaskAllocator`):
+The orchestrator's `TaskAllocator` keeps both `heap_top_` and `heap_tail_` private.
+It allocates contiguous buffers from `heap_top_` and wraps to the beginning
+only when the buffer fits there. A buffer never straddles the boundary.
 
-- `base`: GM heap base address
-- `size`: total heap size (default 1 GB)
-- `top`: allocation pointer (local to orchestrator)
-- `tail_ptr`: pointer to `header->heap_tail` (updated by scheduler)
-
-**Allocation**: Buffers are allocated contiguously from `top`. When reaching the end, allocation wraps to the beginning if `tail` has advanced far enough. Buffers never straddle the wrap-around boundary.
-
-**Reclamation**: When `last_task_alive` advances past a task, its `packed_buffer_end` is used to advance `heap_tail`, freeing the memory region.
+The scheduler publishes `last_task_alive`. When this advances, the allocator
+reads `packed_buffer_end` from the last consumed task and updates `heap_tail_`.
 
 When an empty ring is parked at a non-zero offset and neither free arc can hold a request that fits the full
-capacity, allocation restarts at offset zero: `heap_tail` resets to zero and `heap_top` advances past the new
+capacity, allocation restarts at offset zero. `heap_tail_` resets to zero and `heap_top_` advances past the new
 allocation. Reclaim markers from tasks in the preceding coordinate space are ignored until the first post-rebase
 allocation retires.
 
@@ -246,7 +240,8 @@ The ring buffer mechanism provides **flow control** between the orchestrator (pr
 
 **Task Ring back-pressure**: When `active_count = current_index - last_task_alive >= window_size - 1`, `TaskAllocator::alloc` spin-waits until the scheduler completes tasks and advances `last_task_alive`.
 
-**Heap Ring back-pressure**: When the heap has insufficient contiguous space, `TaskAllocator::alloc` spin-waits until the scheduler advances `heap_tail` past completed tasks' output buffers.
+When the heap lacks contiguous space, `TaskAllocator::alloc` waits for
+`last_task_alive` to advance, updates its local tail and retries the allocation.
 
 **TensorMap pool back-pressure**: Before STEP 4 registers a task's outputs, the orchestrator's `ensure_tensormap_capacity` reserves pool space for the inserts. When the shared entry pool is exhausted, it reclaims retired entries across all rings and spin-waits until reclaim actually frees entries, with a 500 ms wall-clock deadlock backstop (see Section 5.4).
 

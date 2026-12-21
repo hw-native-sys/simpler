@@ -14,6 +14,7 @@
 #include "backend/urma/urma_completion_kernel.h"
 #include "platform_comm/async/io.h"
 #include "scheduler/scheduler_context.h"
+#include "support/shared_memory_fixture.h"
 
 class SchedulerRetirementTestPeer {
 public:
@@ -948,7 +949,7 @@ TEST_P(A5UrmaChunkedSubmission, BothQueueTargetsSurviveCounterWrap) {
 
     DeviceArena sm_arena, sched_arena;
     auto scheduler = std::make_unique<SchedulerState>();
-    auto *sm = SharedMemoryHandle::create_and_init_default(sm_arena);
+    auto *sm = simpler::ut::make_shared_memory(sm_arena, CHIP_TASK_WINDOW_SIZE, CHIP_HEAP_SIZE);
     ASSERT_NE(sm, nullptr);
     const auto layout = SchedulerState::reserve_layout(sched_arena);
     ASSERT_NE(sched_arena.commit(), nullptr);
@@ -1037,13 +1038,12 @@ TEST_P(A5UrmaChunkedSubmission, BothQueueTargetsSurviveCounterWrap) {
     EXPECT_EQ(sq_tail[7], 0u);
     EXPECT_EQ(cq_tail[7], 0u);
     EXPECT_EQ(waits.count, 0);
-    scheduler->destroy();
 }
 
 TEST_P(A5UrmaChunkedSubmission, FoldKeepsInconsistentBbCqeTarget) {
     DeviceArena sm_arena, sched_arena;
     auto scheduler = std::make_unique<SchedulerState>();
-    auto *sm = SharedMemoryHandle::create_and_init_default(sm_arena);
+    auto *sm = simpler::ut::make_shared_memory(sm_arena, CHIP_TASK_WINDOW_SIZE, CHIP_HEAP_SIZE);
     ASSERT_NE(sm, nullptr);
     const auto layout = SchedulerState::reserve_layout(sched_arena);
     ASSERT_NE(sched_arena.commit(), nullptr);
@@ -1099,7 +1099,6 @@ TEST_P(A5UrmaChunkedSubmission, FoldKeepsInconsistentBbCqeTarget) {
     EXPECT_EQ(producer.task_state.load(), CHIP_TASK_PENDING);
     EXPECT_EQ(consumer.fanin_refcount.load(), 0);
     EXPECT_EQ(ready.pop(), nullptr);
-    scheduler->destroy();
 }
 
 TEST_P(A5UrmaChunkedSubmission, SecondChunkPartialFailureRetainsTargetsAndBlocksConsumer) {

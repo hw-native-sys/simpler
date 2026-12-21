@@ -515,7 +515,6 @@ static_assert(offsetof(ChipReadyQueue, dequeue_pos) == 128);
 //   reserve_layout: declare the slots[] region on the arena (must precede commit)
 //   init_data_from_layout: initialize sequence counters and queue metadata
 //   wire_arena_pointers: bind slots pointer from arena.region_ptr(off)
-//   destroy: forget the slots pointer (arena owns the buffer)
 size_t ready_queue_reserve_layout(DeviceArena &arena, uint64_t capacity);
 // Writes everything *except* the arena-internal `slots` pointer field
 // (sequences/positions on the slot array, capacity, mask). Uses
@@ -527,7 +526,6 @@ bool ready_queue_init_data_from_layout(
 );
 // Stores queue->slots = arena.region_ptr(slots_off). Idempotent.
 void ready_queue_wire_arena_pointers(ChipReadyQueue *queue, DeviceArenaView arena, size_t slots_off);
-void ready_queue_destroy(ChipReadyQueue *queue);
 
 /**
  * Statistics returned by mixed-task completion processing
@@ -591,7 +589,6 @@ struct SchedulerState {
         // initializes the dependency pool separately with dep_pool.init().
         bool init_data_from_layout(void *sm_dev_base, int32_t ring_id);
         void reset_for_reuse();
-        void destroy();
 
         void sync_to_sm(bool force = false) {
             if (last_task_alive == last_published_to_sm) return;
@@ -1419,14 +1416,9 @@ struct SchedulerState {
     // Bind each queue to its slot array in this arena.
     void wire_arena_pointers(const SchedulerLayout &layout, DeviceArenaView arena);
 
-    // Forget per-region pointers; arena owns the backing memory.
-    void destroy();
     void print_stats();
     void print_queues();
 };
-
-// Scheduler cold-path API is declared as SchedulerState member functions.
-// See init()/destroy()/print_stats()/print_queues() below the struct definition.
 
 // Drop deferred releases when release_elided; otherwise drain via on_task_release.
 // Callers set release_elided from orchestrator_done_ only at existing release

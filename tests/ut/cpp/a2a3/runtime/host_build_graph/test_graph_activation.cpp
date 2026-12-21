@@ -33,6 +33,7 @@
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/shared_memory.h"
 #include "common/host_build_graph/hbg_graph_image_test_support.h"
+#include "support/shared_memory_fixture.h"
 
 class GraphActivationTest : public ::testing::Test {
 protected:
@@ -43,7 +44,7 @@ protected:
     SchedulerLayout sched_layout{};
 
     void SetUp() override {
-        sm_handle = SharedMemoryHandle::create_and_init_default(sm_arena);
+        sm_handle = simpler::ut::make_shared_memory(sm_arena, CHIP_DEFAULT_GRAPH_TASKS);
         ASSERT_NE(sm_handle, nullptr);
         sched_layout = SchedulerState::reserve_layout(runtime_arena);
         ASSERT_NE(runtime_arena.commit(), nullptr);

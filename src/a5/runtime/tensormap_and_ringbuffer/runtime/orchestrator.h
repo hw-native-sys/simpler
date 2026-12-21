@@ -174,8 +174,6 @@ struct OrchestratorState {
     // Bind the scheduler and the arena-owned maps and pools.
     void wire_arena_pointers(const OrchestratorLayout &layout, DeviceArenaView arena, SchedulerState *scheduler);
 
-    // Forget pointers; arena owns the backing buffers.
-    void destroy();
     void set_scheduler(SchedulerState *scheduler);
     void mark_dep_pool_position(ChipTaskSlotState &slot_state);
     void wire_fanin_task(ChipTaskSlotState &slot_state, int32_t wfanin);

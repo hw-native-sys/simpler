@@ -22,6 +22,7 @@
 #include "callable.h"
 #include "orchestrator.h"
 #include "scheduler/scheduler_context.h"
+#include "support/shared_memory_fixture.h"
 
 class MixAdmissionTestPeer {
 public:
@@ -178,7 +179,7 @@ protected:
     std::vector<uint64_t> registers = std::vector<uint64_t>(6 * (0x6000 / sizeof(uint64_t)));
 
     void SetUp() override {
-        shared = SharedMemoryHandle::create_and_init_default(shared_arena);
+        shared = simpler::ut::make_shared_memory(shared_arena, CHIP_TASK_WINDOW_SIZE, CHIP_HEAP_SIZE);
         ASSERT_NE(shared, nullptr);
         heap.resize(4096 * CHIP_MAX_RING_DEPTH);
         int32_t windows[CHIP_MAX_RING_DEPTH];
@@ -196,11 +197,6 @@ protected:
         reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(1);
         callables[0] = reinterpret_cast<uint64_t>(callable.data());
         MixAdmissionTestPeer::bind(*context, *scheduler, callables, conditions.data(), registers.data());
-    }
-
-    void TearDown() override {
-        orch->destroy();
-        scheduler->destroy();
     }
 
     TaskId submit(const TaskId *dependency = nullptr, int16_t blocks = 1) {

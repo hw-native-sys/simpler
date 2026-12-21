@@ -40,7 +40,6 @@
 
 #include <stddef.h>
 
-#include "utils/device_arena.h"
 #include "runtime_types.h"
 
 // =============================================================================
@@ -86,7 +85,7 @@ static_assert(sizeof(ChipRingFlowControl) == 128, "ChipRingFlowControl must be e
 struct alignas(64) SharedMemoryRingHeader {
     ChipRingFlowControl fc;
 
-    // Layout metadata (set once at init)
+    // Fixed instance geometry restored before each execution.
     uint64_t task_window_size;
     int32_t task_window_mask;
     uint64_t heap_size;
@@ -122,7 +121,7 @@ static_assert(
  * Contains per-ring flow control and global layout information.
  */
 struct alignas(CHIP_ALIGN_SIZE) SharedMemoryHeader {
-    // === PER-RING FLOW CONTROL + LAYOUT INFO (set once at init) ===
+    // Reset restores ring geometry and clears flow control before each execution.
     SharedMemoryRingHeader rings[CHIP_MAX_RING_DEPTH];
 
     // === GLOBAL FIELDS ===
@@ -204,9 +203,6 @@ struct SharedMemoryHandle {
     static uint64_t calculate_size(uint64_t task_window_size);
     static uint64_t calculate_size_per_ring(const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH]);
 
-    // Tests only. Commits an empty arena with the handle and a default-sized buffer.
-    static SharedMemoryHandle *create_and_init_default(DeviceArena &arena);
-
     // === Instance methods ===
 
     // Returns false if the buffer cannot hold the requested task windows.
@@ -216,16 +212,12 @@ struct SharedMemoryHandle {
         const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH]
     );
 
+    void reset_for_reuse(
+        const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH], const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH]
+    ) const;
+
     void print_layout();
     bool validate();
-
-private:
-    void init_header(uint64_t task_window_size, uint64_t heap_size);
-    void init_header_per_ring(
-        const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH], const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH]
-    );
-    void setup_pointers(uint64_t task_window_size);
-    void setup_pointers_per_ring(const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH]);
 };
 
 // =============================================================================
@@ -263,53 +255,20 @@ inline std::atomic<int32_t> *ring_last_task_alive_addr(void *sm_dev_base, int ri
     );
 }
 
-// Byte offsets (from the SM base) of one ring's three segments. The per-ring
-// layout is: header, then for each ring descriptors -> payloads -> slot_states,
-// every segment CHIP_ALIGN_UP-padded.
+// Visit each ring in order. Sizing, allocator binding and header reset share
+// the same aligned byte offsets without reading the previous header.
 struct ChipRingSegmentOffsets {
     uint64_t descriptors;
     uint64_t payloads;
     uint64_t slot_states;
-    uint64_t end;  // offset just past this ring's slot_states (next ring's start; total SM size for the last ring)
-};
+    uint64_t end = CHIP_ALIGN_UP(sizeof(SharedMemoryHeader), CHIP_ALIGN_SIZE);
 
-// The SM header and all instance pointers use the same per-ring offsets.
-inline ChipRingSegmentOffsets
-ring_segment_offsets(const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH], int ring_id) noexcept {
-    assert(ring_id >= 0 && ring_id < CHIP_MAX_RING_DEPTH && "sm_layout: ring_id out of range");
-    uint64_t off = CHIP_ALIGN_UP(sizeof(SharedMemoryHeader), CHIP_ALIGN_SIZE);
-    for (int r = 0; r < ring_id; r++) {
-        off += CHIP_ALIGN_UP(task_window_sizes[r] * sizeof(TaskDescriptor), CHIP_ALIGN_SIZE);
-        off += CHIP_ALIGN_UP(task_window_sizes[r] * sizeof(TaskPayload), CHIP_ALIGN_SIZE);
-        off += CHIP_ALIGN_UP(task_window_sizes[r] * sizeof(ChipTaskSlotState), CHIP_ALIGN_SIZE);
+    void advance(uint64_t window) noexcept {
+        descriptors = end;
+        payloads = descriptors + CHIP_ALIGN_UP(window * sizeof(TaskDescriptor), CHIP_ALIGN_SIZE);
+        slot_states = payloads + CHIP_ALIGN_UP(window * sizeof(TaskPayload), CHIP_ALIGN_SIZE);
+        end = slot_states + CHIP_ALIGN_UP(window * sizeof(ChipTaskSlotState), CHIP_ALIGN_SIZE);
     }
-    ChipRingSegmentOffsets o{};
-    o.descriptors = off;
-    off += CHIP_ALIGN_UP(task_window_sizes[ring_id] * sizeof(TaskDescriptor), CHIP_ALIGN_SIZE);
-    o.payloads = off;
-    off += CHIP_ALIGN_UP(task_window_sizes[ring_id] * sizeof(TaskPayload), CHIP_ALIGN_SIZE);
-    o.slot_states = off;
-    off += CHIP_ALIGN_UP(task_window_sizes[ring_id] * sizeof(ChipTaskSlotState), CHIP_ALIGN_SIZE);
-    o.end = off;
-    return o;
-}
-
-// Device address of ring `ring_id`'s task_descriptors array.
-inline TaskDescriptor *ring_task_descriptors_addr(
-    void *sm_dev_base, const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH], int ring_id
-) noexcept {
-    return reinterpret_cast<TaskDescriptor *>(
-        static_cast<char *>(sm_dev_base) + ring_segment_offsets(task_window_sizes, ring_id).descriptors
-    );
-}
-
-// Device address of ring `ring_id`'s slot_states array (used by the allocator's
-// deadlock detector to identify the head task's slot).
-inline ChipTaskSlotState *
-ring_slot_states_addr(void *sm_dev_base, const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH], int ring_id) noexcept {
-    return reinterpret_cast<ChipTaskSlotState *>(
-        static_cast<char *>(sm_dev_base) + ring_segment_offsets(task_window_sizes, ring_id).slot_states
-    );
-}
+};
 
 }  // namespace sm_layout

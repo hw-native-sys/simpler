@@ -27,6 +27,7 @@
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/shared_memory.h"
 #include "utils/device_arena.h"
+#include "support/shared_memory_fixture.h"
 
 namespace {
 
@@ -45,7 +46,7 @@ protected:
     TensorCreateInfo output{shape, 1, DataType::INT32};
 
     void SetUp() override {
-        auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+        auto *sm = simpler::ut::make_shared_memory(arena, CHIP_DEFAULT_GRAPH_TASKS);
         ASSERT_NE(sm, nullptr);
         begin_graph(sm->sm_base);
     }
@@ -1382,7 +1383,7 @@ struct ConcurrentGraphImage {
     uint64_t expected_last_addr{0};
 
     bool init_storage() {
-        sm = SharedMemoryHandle::create_and_init_default(arena);
+        sm = simpler::ut::make_shared_memory(arena, CHIP_DEFAULT_GRAPH_TASKS);
         if (sm == nullptr) return false;
         orch = std::make_unique<OrchestratorState>();
         return true;

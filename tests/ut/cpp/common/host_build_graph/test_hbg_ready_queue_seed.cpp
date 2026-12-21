@@ -27,6 +27,7 @@
 #include "scheduler/scheduler.h"
 #include "host_build_graph/graph_execution.h"
 #include "host_build_graph/runtime_core.h"
+#include "support/shared_memory_fixture.h"
 
 namespace {
 
@@ -232,7 +233,7 @@ TEST(HbgReadyQueueSizing, BindRejectionReturnsReadyQueueBudgetError) {
 TEST(HbgReadyQueueSizing, InitializesEveryLogicalQueueCapacityFromLayout) {
     DeviceArena scheduler_arena;
     DeviceArena sm_arena;
-    SharedMemoryHandle *sm_handle = SharedMemoryHandle::create_and_init_default(sm_arena);
+    SharedMemoryHandle *sm_handle = simpler::ut::make_shared_memory(sm_arena, CHIP_DEFAULT_GRAPH_TASKS);
     ASSERT_NE(sm_handle, nullptr);
     SchedulerLayout layout = SchedulerState::reserve_layout(scheduler_arena);
     layout.capacities.ready[0] = 2;

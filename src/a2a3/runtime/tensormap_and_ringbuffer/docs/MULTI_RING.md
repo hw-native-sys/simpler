@@ -83,17 +83,15 @@ Ring selection: `current_ring_id() = min(scope_stack_top, CHIP_MAX_RING_DEPTH - 
 Per-ring flow control and per-ring layout info are grouped together:
 
 ```cpp
-struct ChipRingFlowControl {
-    std::atomic<int32_t> current_task_index;  // task ring head
-    std::atomic<int32_t> last_task_alive;     // task ring tail
-    std::atomic<uint64_t> heap_top;           // heap alloc pointer
-    std::atomic<uint64_t> heap_tail;          // heap reclaim pointer
+struct alignas(64) ChipRingFlowControl {
+    alignas(64) std::atomic<int32_t> current_task_index;  // task ring head
+    alignas(64) std::atomic<int32_t> last_task_alive;     // task ring tail
 };
 
 struct alignas(64) SharedMemoryRingHeader {
     ChipRingFlowControl fc;
 
-    // Layout metadata (set once at init)
+    // Fixed ring layout
     uint64_t task_window_size;
     int32_t task_window_mask;       // task_window_size - 1
     uint64_t heap_size;

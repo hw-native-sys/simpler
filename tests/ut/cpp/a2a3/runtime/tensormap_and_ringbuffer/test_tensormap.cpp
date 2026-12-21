@@ -91,11 +91,6 @@ protected:
         ASSERT_TRUE(tmap.init_data_from_layout(layout, arena));
         tmap.wire_arena_pointers(layout, arena);
     }
-
-    void TearDown() override {
-        tmap.destroy();
-        arena.release();
-    }
 };
 
 // =============================================================================
@@ -121,7 +116,6 @@ TEST_F(TensorMapTest, InitRequiresPowerOfTwoBuckets) {
     ASSERT_NE(bad_arena.commit(), nullptr);
     EXPECT_TRUE(bad.init_data_from_layout(layout, bad_arena));
     bad.wire_arena_pointers(layout, bad_arena);
-    bad.destroy();
 }
 
 // =============================================================================

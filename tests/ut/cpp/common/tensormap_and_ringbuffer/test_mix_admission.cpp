@@ -18,6 +18,7 @@
 
 #include "callable.h"
 #include "scheduler/scheduler_context.h"
+#include "support/shared_memory_fixture.h"
 
 static_assert(std::is_default_constructible_v<CoreTracker::BitStates>);
 static_assert(!std::is_constructible_v<CoreTracker::BitStates, CoreTracker::BitStates::Storage>);
@@ -135,7 +136,7 @@ protected:
     std::vector<uint64_t> registers;
 
     void SetUp() override {
-        auto *shared = SharedMemoryHandle::create_and_init_default(shared_arena);
+        auto *shared = simpler::ut::make_shared_memory(shared_arena, CHIP_TASK_WINDOW_SIZE, CHIP_HEAP_SIZE);
         ASSERT_NE(shared, nullptr);
         auto layout = SchedulerState::reserve_layout(scheduler_arena);
         ASSERT_NE(scheduler_arena.commit(), nullptr);
@@ -158,12 +159,6 @@ protected:
         MixAdmissionTestPeer::bind(
             *context, *scheduler, callables, clusters, pending, blocker, registers.data(), register_words
         );
-    }
-
-    void TearDown() override {
-        scheduler->destroy();
-        scheduler_arena.release();
-        shared_arena.release();
     }
 
     CoreTracker::DispatchPhase phase() const {

@@ -20,30 +20,12 @@
 #include <gtest/gtest.h>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <vector>
 #include "runtime_core.h"
 #include "runtime_status.h"
 #include "shared_memory.h"
-
-namespace {
-
-// Reserve + commit a fresh handle + sm_base on `arena` and run init.
-// Returns the wrapper pointer (arena-owned) or nullptr on init failure.
-SharedMemoryHandle *make_handle(DeviceArena &arena, uint64_t task_window_size, uint64_t heap_size) {
-    const uint64_t sm_size = SharedMemoryHandle::calculate_size(task_window_size);
-    const size_t off_handle = arena.reserve(sizeof(SharedMemoryHandle), alignof(SharedMemoryHandle));
-    const size_t off_buffer = arena.reserve(static_cast<size_t>(sm_size), CHIP_ALIGN_SIZE);
-    if (arena.commit() == nullptr) return nullptr;
-
-    auto *handle = static_cast<SharedMemoryHandle *>(arena.region_ptr(off_handle));
-    std::memset(handle, 0, sizeof(*handle));
-    void *buffer = arena.region_ptr(off_buffer);
-    std::memset(buffer, 0, static_cast<size_t>(sm_size));
-    if (!handle->init(buffer, sm_size, task_window_size, heap_size)) return nullptr;
-    return handle;
-}
-
-}  // namespace
+#include "support/shared_memory_fixture.h"
 
 // =============================================================================
 // Fixture (default-sized, libc-backed arena)
@@ -55,13 +37,8 @@ protected:
     SharedMemoryHandle *handle = nullptr;
 
     void SetUp() override {
-        handle = SharedMemoryHandle::create_and_init_default(arena);
+        handle = simpler::ut::make_shared_memory(arena, CHIP_TASK_WINDOW_SIZE, CHIP_HEAP_SIZE);
         ASSERT_NE(handle, nullptr);
-    }
-
-    void TearDown() override {
-        handle = nullptr;
-        arena.release();
     }
 };
 
@@ -177,7 +154,7 @@ TEST_F(SharedMemoryTest, HeaderAlignment) {
 // Descriptor and payload regions don't overlap within or across rings.
 TEST(SharedMemoryLayout, RegionsNonOverlapping) {
     DeviceArena arena;
-    SharedMemoryHandle *h = make_handle(arena, /*ws=*/64, /*heap=*/4096);
+    SharedMemoryHandle *h = simpler::ut::make_shared_memory(arena, /*ws=*/64, /*heap=*/4096);
     ASSERT_NE(h, nullptr);
 
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
@@ -244,7 +221,8 @@ TEST(SharedMemoryLayout, InitPerRingWritesHeaderValues) {
 }
 
 TEST(RuntimeArenaLayout, PerRingConfigInitializesRuntimeComponents) {
-    uint64_t ws[CHIP_MAX_RING_DEPTH] = {16, 32, 64, 128};
+    // Four descriptors require padding before the first payload array.
+    uint64_t ws[CHIP_MAX_RING_DEPTH] = {4, 32, 64, 128};
     uint64_t heaps[CHIP_MAX_RING_DEPTH] = {10 * 1024, 20 * 1024, 30 * 1024, 40 * 1024};
     int32_t dep_caps[CHIP_MAX_RING_DEPTH] = {4, 8, 16, 32};
     const uint64_t sm_size = SharedMemoryHandle::calculate_size_per_ring(ws);
@@ -279,10 +257,34 @@ TEST(RuntimeArenaLayout, PerRingConfigInitializesRuntimeComponents) {
         EXPECT_TRUE(rt->scheduler.ring_sched_states[r].publication_batching_enabled);
     }
 
+    // Shared scratch can have a fresh header at the same address.
+    ASSERT_EQ(rt->sm_handle->header, sm);
+    auto *header = ::new (sm) SharedMemoryHeader{};
+    header->orchestrator_done.store(1);
+    header->rings[0].fc.current_task_index.store(3);
+    header->rings[0].fc.last_task_alive.store(2);
     ASSERT_TRUE(runtime_reset_for_reuse(rt, sm));
+    EXPECT_EQ(header->orchestrator_done.load(), 0);
+    EXPECT_EQ(header->rings[0].fc.current_task_index.load(), 0);
+    EXPECT_EQ(header->rings[0].fc.last_task_alive.load(), 0);
+    EXPECT_EQ(header->total_size, sm_size);
+    size_t offset = sizeof(SharedMemoryHeader);
+    auto *base = static_cast<char *>(sm);
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
         EXPECT_TRUE(rt->scheduler.ring_sched_states[r].publication_batching_enabled);
+        const auto &ring = header->rings[r];
+        EXPECT_EQ(ring.task_window_size, ws[r]);
+        EXPECT_EQ(ring.task_window_mask, static_cast<int32_t>(ws[r] - 1));
+        EXPECT_EQ(ring.heap_size, heaps[r]);
+        EXPECT_EQ(ring.task_descriptors_offset, offset);
+        EXPECT_EQ(ring.task_descriptors, reinterpret_cast<TaskDescriptor *>(base + offset));
+        offset += CHIP_ALIGN_UP(ws[r] * sizeof(TaskDescriptor), CHIP_ALIGN_SIZE);
+        EXPECT_EQ(ring.task_payloads, reinterpret_cast<TaskPayload *>(base + offset));
+        offset += CHIP_ALIGN_UP(ws[r] * sizeof(TaskPayload), CHIP_ALIGN_SIZE);
+        EXPECT_EQ(ring.slot_states, reinterpret_cast<ChipTaskSlotState *>(base + offset));
+        offset += CHIP_ALIGN_UP(ws[r] * sizeof(ChipTaskSlotState), CHIP_ALIGN_SIZE);
     }
+    EXPECT_EQ(offset, sm_size);
 }
 
 TEST(RuntimeArenaLayout, ReplaysPreserveReclaimPublicationAfterAbort) {
@@ -365,7 +367,7 @@ TEST(SharedMemoryBoundary, ZeroWindowSize) {
     EXPECT_EQ(size, header_size);
 
     DeviceArena arena;
-    SharedMemoryHandle *h = make_handle(arena, /*ws=*/0, /*heap=*/4096);
+    SharedMemoryHandle *h = simpler::ut::make_shared_memory(arena, /*ws=*/0, /*heap=*/4096);
     if (h) {
         for (int r = 0; r < CHIP_MAX_RING_DEPTH - 1; r++) {
             EXPECT_EQ(h->header->rings[r].task_descriptors, h->header->rings[r + 1].task_descriptors)
@@ -376,7 +378,7 @@ TEST(SharedMemoryBoundary, ZeroWindowSize) {
 
 TEST(SharedMemoryBoundary, ValidateDetectsCorruption) {
     DeviceArena arena;
-    SharedMemoryHandle *h = make_handle(arena, /*ws=*/256, /*heap=*/4096);
+    SharedMemoryHandle *h = simpler::ut::make_shared_memory(arena, /*ws=*/256, /*heap=*/4096);
     ASSERT_NE(h, nullptr);
     EXPECT_TRUE(h->validate());
 

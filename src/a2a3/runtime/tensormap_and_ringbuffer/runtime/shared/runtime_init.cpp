@@ -97,11 +97,6 @@ void ready_queue_wire_arena_pointers(ChipReadyQueue *queue, DeviceArenaView aren
     queue->slots = static_cast<ChipReadyQueueSlot *>(arena.region_ptr(slots_off));
 }
 
-void ready_queue_destroy(ChipReadyQueue *queue) {
-    // Arena owns the slots[] buffer; just forget the pointer.
-    queue->slots = nullptr;
-}
-
 // =============================================================================
 // Scheduler
 // =============================================================================
@@ -141,8 +136,6 @@ void SchedulerState::RingSchedState::reset_for_reuse() {
     }
 #endif
 }
-
-void SchedulerState::RingSchedState::destroy() { ring = nullptr; }
 
 SchedulerLayout SchedulerState::reserve_layout(DeviceArena &arena, int32_t dep_pool_capacity) {
     int32_t dep_pool_capacities[CHIP_MAX_RING_DEPTH];
@@ -285,25 +278,6 @@ void SchedulerState::wire_arena_pointers(const SchedulerLayout &layout, DeviceAr
         );
     }
     ready_queue_wire_arena_pointers(&sched->early_sync_start_queue, arena, layout.off_early_sync_start_queue_slots);
-}
-
-void SchedulerState::destroy() {
-    SchedulerState *sched = this;
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        sched->ring_sched_states[r].destroy();
-        sched->ring_sched_states[r].dep_pool.base = nullptr;
-    }
-    for (int i = 0; i < NUM_RESOURCE_SHAPES; i++) {
-        ready_queue_destroy(&sched->ready_queues[i]);
-    }
-    for (int i = 0; i < NUM_RESOURCE_SHAPES; i++) {
-        ready_queue_destroy(&sched->ready_sync_queues[i]);
-    }
-    ready_queue_destroy(&sched->dummy_ready_queue);
-    for (int i = 0; i < NUM_RESOURCE_SHAPES; i++) {
-        ready_queue_destroy(&sched->early_dispatch_queues[i]);
-    }
-    ready_queue_destroy(&sched->early_sync_start_queue);
 }
 
 // =============================================================================
@@ -499,18 +473,6 @@ void OrchestratorState::wire_arena_pointers(
     orch->scope_tasks = static_cast<ChipTaskSlotState **>(arena.region_ptr(layout.off_scope_tasks));
     orch->scope_begins = static_cast<int32_t *>(arena.region_ptr(layout.off_scope_begins));
     orch->scheduler = scheduler_arg;
-}
-
-void OrchestratorState::destroy() {
-    auto *orch = this;
-    orch->tensor_map.destroy();
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        orch->rings[r].fanin_pool.base = nullptr;
-        orch->fanin_seen_epoch[r] = nullptr;
-        orch->wait_reach[r] = nullptr;
-    }
-    orch->scope_tasks = nullptr;
-    orch->scope_begins = nullptr;
 }
 
 void OrchestratorState::set_scheduler(SchedulerState *scheduler) { this->scheduler = scheduler; }

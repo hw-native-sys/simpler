@@ -19,6 +19,7 @@
 #include "runtime_core.h"
 #include "scheduler/scheduler_context.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "support/shared_memory_fixture.h"
 
 // Reuse the normal test logger, intercepting only the failure diagnostic so
 // the orchestrator can run between primary publication and scheduler metadata.
@@ -267,7 +268,7 @@ TEST(KernelError, CancelledMailboxProducerPreservesUnforwardedConditions) {
 
 TEST(KernelError, FailureWakesAlreadyWaitingOrchestrator) {
     DeviceArena sm_arena, runtime_arena;
-    auto *sm = SharedMemoryHandle::create_and_init_default(sm_arena);
+    auto *sm = simpler::ut::make_shared_memory(sm_arena, CHIP_TASK_WINDOW_SIZE, CHIP_HEAP_SIZE);
     ASSERT_NE(sm, nullptr);
     auto rt = std::make_unique<RuntimeContext>();
     int32_t windows[CHIP_MAX_RING_DEPTH];
@@ -316,8 +317,6 @@ TEST(KernelError, FailureWakesAlreadyWaitingOrchestrator) {
     EXPECT_EQ(sm->header->orch_error_code.load(), SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
     EXPECT_EQ(sm->header->sched_error_code.load(), SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
     EXPECT_EQ(slot.task_state.load(), CHIP_TASK_PENDING);
-    rt->orchestrator.destroy();
-    rt->scheduler.destroy();
 }
 
 TEST(KernelError, FailureWakesAllocationBackpressure) {

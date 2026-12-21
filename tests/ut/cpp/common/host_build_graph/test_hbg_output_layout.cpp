@@ -24,6 +24,7 @@
 #include "host_build_graph/host/orchestrator_internal.h"
 #include "host_build_graph/shared_memory.h"
 #include "utils/device_arena.h"
+#include "support/shared_memory_fixture.h"
 
 namespace {
 
@@ -71,7 +72,7 @@ protected:
         // Submission only materializes tensor metadata; output storage is never touched.
         heap = mmap(nullptr, HEAP_BYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         ASSERT_NE(heap, MAP_FAILED);
-        sm_handle = SharedMemoryHandle::create_and_init_default(sm_arena);
+        sm_handle = simpler::ut::make_shared_memory(sm_arena, CHIP_DEFAULT_GRAPH_TASKS);
         ASSERT_NE(sm_handle, nullptr);
         ASSERT_TRUE(orch.init(sm_handle->sm_base, heap, HEAP_BYTES, CHIP_DEFAULT_GRAPH_TASKS));
         orch.begin_scope();

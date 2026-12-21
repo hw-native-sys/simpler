@@ -1055,8 +1055,6 @@ int emit_deps_json_body(
                     "dep_gen replay: invalid explicit dep flags 0x%02x at task_id=0x%" PRIx64 " dep_idx=%d", raw_kind,
                     TaskId::to_uint64(rec.task_id), i
                 );
-                tm_oracle.destroy();
-                tm_annot.destroy();
                 return -7;
             }
             const DepFlags kind = static_cast<DepFlags>(raw_kind);
@@ -1087,8 +1085,6 @@ int emit_deps_json_body(
                 "dep_gen replay: compute_task_fanin returned fatal at task_id=0x%" PRIx64,
                 TaskId::to_uint64(rec.task_id)
             );
-            tm_oracle.destroy();
-            tm_annot.destroy();
             return -4;
         }
 
@@ -1169,8 +1165,6 @@ int emit_deps_json_body(
                     );
                 }
             }
-            tm_oracle.destroy();
-            tm_annot.destroy();
             return -6;
         }
 
@@ -1178,9 +1172,6 @@ int emit_deps_json_body(
         register_task_outputs(inputs, task_id, tm_oracle, in_manual_scope);
         register_task_outputs(inputs, task_id, tm_annot, in_manual_scope);
     }
-
-    tm_oracle.destroy();
-    tm_annot.destroy();
 
     // Its own code: -7 already means an invalid explicit dep-flag byte, and a
     // caller that cannot tell "the graph was rejected" from "the file could
