@@ -18,6 +18,7 @@ namespace pto {
 PTO_CPU_TARGET_NAMESPACE_BEGIN
 namespace wse_traced_memory {
 using namespace linx_cpu;
+using linx_cpu::NoOperand;
 
 // The collector consumes the descriptor or spans synchronously at entry.
 struct Scope {
@@ -61,6 +62,7 @@ bool producer() {
 template <int Mask = 15, class D, class G>
 void load(D &dst, const G &src) {
     auto scope = transfer("TLOAD", src, dst, producer<Mask>());
+    Body body(dst, src);
     linx_cpu::load<Mask>(dst, src);
 }
 
@@ -71,6 +73,7 @@ void loadShared(D &dst, Desc &desc, const G &src) {
         linx_cpu::loadShared<Mask>(dst, desc, src);
     } else {
         auto scope = transfer("TLOAD", src, dst, producer<Mask>());
+        Body body(dst, desc, src);
         linx_cpu::loadShared<Mask>(dst, desc, src);
     }
 }
@@ -84,6 +87,7 @@ void weightLoad(D &dst, const G &src, WeightTLOADParams params) {
 template <int Mask = 15, class G, class S>
 void store(G &dst, const S &src) {
     auto scope = transfer("TSTORE", dst, src, Mask & (8u >> threadIndex()));
+    Body body(dst, src);
     linx_cpu::store<Mask>(dst, src);
 }
 
@@ -125,6 +129,7 @@ template <int Pad, class D, class G, class I, class M>
 void memoryGather(D &dst, const G &src, const I &indices, const M &mask, IndexedByteRange range) {
     const char *op = std::is_same_v<M, NoOperand> ? "MGATHER" : "MGATHER_MASK";
     auto scope = indexed_view(op, src, indices, mask, range);
+    Body body(dst, src, indices, mask);
     linx_cpu::memoryGather<Pad>(dst, src, indices, mask, range);
 }
 
@@ -132,6 +137,7 @@ template <class G, class S, class I, class M>
 void memoryScatter(G &dst, const S &src, const I &indices, const M &mask, IndexedByteRange range) {
     const char *op = std::is_same_v<M, NoOperand> ? "MSCATTER" : "MSCATTER_MASK";
     auto scope = indexed_view(op, dst, indices, mask, range);
+    Body body(dst, src, indices, mask);
     linx_cpu::memoryScatter(dst, src, indices, mask, range);
 }
 
@@ -156,12 +162,14 @@ void memoryAtomic(
         else return dst;
     }();
     auto scope = atomic_scope(op, base, sizeof(dtype_t<V>), indices, shape_tile, cols, rows, range);
+    Body body(dst, indices, operand, expected);
     linx_cpu::memoryAtomic(op, dst, base, indices, operand, cols, rows, range, expected);
 }
 
 template <class I>
 void memoryPopcount(uint64_t base, const I &indices, unsigned cols, unsigned rows, IndexedByteRange range) {
     auto scope = atomic_scope("MSCATTER_POPC", base, sizeof(uint32_t), indices, indices, cols, rows, range);
+    Body body(indices);
     linx_cpu::memoryPopcount(base, indices, cols, rows, range);
 }
 }  // namespace wse_traced_memory
