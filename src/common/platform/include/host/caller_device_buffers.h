@@ -202,12 +202,40 @@ public:
                 all_resolved = false;
             }
         }
-        if (taken.empty()) {
-            borrows_.erase(identity);
-        } else {
-            borrows_[identity] = std::move(taken);
-        }
+        replace_borrow_locked(identity, std::move(taken));
         return all_resolved;
+    }
+
+    enum class KernelBorrowStatus { Accepted, InvalidSpan, Unavailable };
+
+    /**
+     * The caller owns disjoint application spans through Kernel retirement. The remaining
+     * spans name mandatory communication views. A refusal leaves the previous loan intact.
+     */
+    template <typename DeviceSpan>
+    KernelBorrowStatus
+    borrow_kernel(uint64_t identity, const DeviceSpan *spans, std::size_t count, std::size_t application_count) {
+        if (identity == 0 || application_count > count || (count != 0 && !spans))
+            return KernelBorrowStatus::InvalidSpan;
+        std::scoped_lock lk(mu_);
+        std::vector<uint64_t> taken;
+        taken.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            Allocation allocation;
+            bool external = false;
+            if (!resolve_locked(spans[i].addr, spans[i].bytes, &allocation, &external)) {
+                if (!external) return KernelBorrowStatus::InvalidSpan;
+                if (i >= application_count) return KernelBorrowStatus::Unavailable;
+                continue;
+            }
+            const auto &entry = allocations_.at(allocation.base);
+            if (entry.revoked || entry.release_refused || entry.write_unproven ||
+                (i >= application_count && !entry.domain_managed))
+                return KernelBorrowStatus::Unavailable;
+            taken.push_back(allocation.base);
+        }
+        replace_borrow_locked(identity, std::move(taken));
+        return KernelBorrowStatus::Accepted;
     }
 
     /**
@@ -698,18 +726,22 @@ private:
         return false;
     }
 
-    // Linear over caller allocations and granted communication views, under the leaf mutex.
-    bool resolve_locked(uint64_t addr, uint64_t bytes, Allocation *out) const {
-        if (addr == 0 || bytes == 0) return false;
+    void replace_borrow_locked(uint64_t identity, std::vector<uint64_t> taken) {
+        if (taken.empty()) borrows_.erase(identity);
+        else borrows_[identity] = std::move(taken);
+    }
+
+    // Registered allocations are disjoint. A partial intersection rules out any covering owner.
+    bool resolve_locked(uint64_t addr, uint64_t bytes, Allocation *out, bool *external = nullptr) const {
+        if (external) *external = false;
+        if (!valid_span(addr, bytes)) return false;
         for (const auto &[base, entry] : allocations_) {
-            if (addr < base) continue;
-            // Both halves matter: the span has to start inside the allocation and end inside it,
-            // and the end test is written against the remaining extent so a caller-supplied length
-            // cannot overflow the address into a pass.
-            if (addr - base > entry.bytes || bytes > entry.bytes - (addr - base)) continue;
+            if (!overlaps(addr, bytes, base, entry.bytes)) continue;
+            if (addr < base || bytes > entry.bytes - (addr - base)) return false;
             if (out != nullptr) *out = Allocation{base, entry.bytes};
             return true;
         }
+        if (external) *external = true;
         return false;
     }
 

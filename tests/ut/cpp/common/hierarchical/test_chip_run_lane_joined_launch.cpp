@@ -15,8 +15,8 @@
  * The front is the oldest launched run, not the only one: everything behind it
  * that is activated, natively prepared and in scope follows it onto the device
  * while it is still executing. These tests pin the scope the lane enforces —
- * host or borrowed tensors, matching diagnostics and known domain ownership
- * with no exported device region — the silent fallback when a backend declines, and that a
+ * host, borrowed or caller-owned Kernel tensors, matching diagnostics and known domain ownership
+ * with no exported device region — how a declined join affects each caller, and that a
  * second launched run does not let a successor be reported finished ahead of
  * the run it was ordered behind.
  */
@@ -35,6 +35,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <unistd.h>
 
 #include "../../support/scheduler_notification_cache_fixture.h"
 #include "call_config.h"
@@ -224,6 +225,22 @@ void prime_caller_buffers(ChipWorker &worker) {
     worker.device_release_caller_buffers_ctx_fn_ = release_caller_buffers;
 }
 
+void prime_caller_buffers(ChipWorker &worker, CallerDeviceBuffers &buffers) {
+    worker.device_ctx_ = &buffers;
+    worker.device_borrow_caller_buffers_ctx_fn_ = [](void *ctx, const CallerBufferSpan *spans, uint32_t count,
+                                                     uint64_t id) {
+        std::vector<CallerDeviceBuffers::Span> held;
+        for (uint32_t i = 0; i < count; ++i)
+            held.push_back({spans[i].addr, spans[i].bytes});
+        return static_cast<CallerDeviceBuffers *>(ctx)->borrow(id, held.data(), held.size()) ?
+                   0 :
+                   PTO_RUNTIME_ERR_INVALID_STATE;
+    };
+    worker.device_release_caller_buffers_ctx_fn_ = [](void *ctx, uint64_t id, int keep) {
+        static_cast<CallerDeviceBuffers *>(ctx)->release(id, keep != 0);
+    };
+}
+
 int g_caller_validation_rc{0};
 std::vector<void *> g_caller_streams;
 
@@ -335,6 +352,236 @@ TEST(ChipRunLaneJoinedLaunchTest, CallerSubmitQueuesItsExitBeforeReturning) {
     EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "joined1behind0"}));
     EXPECT_EQ(g_caller_streams, (std::vector<void *>{&caller}));
     lane.close();
+}
+
+class BorrowedKernelSubmitTest : public ::testing::Test {
+protected:
+    CallerDeviceBuffers buffers;
+    ChipWorker worker;
+    int caller{};
+
+    void prime(uint32_t slots = 2) {
+        prime_worker(worker, slots);
+        prime_caller_streams(worker);
+        worker.execution_environment_ =
+            ChipWorker::ExecutionEnvironment{static_cast<uint64_t>(getpid()), 1, 1, 0, true};
+        prime_caller_buffers(worker, buffers);
+        worker.supports_concurrent_native_prepare_fn_ = [](void *) -> int {
+            return PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY;
+        };
+        worker.device_borrow_kernel_buffers_ctx_fn_ = [](void *ctx, const CallerBufferSpan *spans, uint32_t count,
+                                                         uint32_t application_count, uint64_t id) -> int {
+            using Status = CallerDeviceBuffers::KernelBorrowStatus;
+            const auto status =
+                static_cast<CallerDeviceBuffers *>(ctx)->borrow_kernel(id, spans, count, application_count);
+            if (status == Status::Accepted) return 0;
+            return status == Status::InvalidSpan ? PTO_RUNTIME_ERR_INVALID_ARGUMENT : PTO_RUNTIME_ERR_INVALID_STATE;
+        };
+        worker.wait_run_completion_fn_ = [](void *ctx, void *runtime) {
+            g_events.push_back("completion_wait" + std::to_string(slot_of(runtime)));
+            return wait_run_completion(ctx, runtime);
+        };
+    }
+
+    ChipRun enqueue(ChipRunLane &lane, const ChipStorageTaskArgs &args) {
+        return lane.submit(1, args, CallConfig{}, nullptr, 0, &caller);
+    }
+
+    void TearDown() override {
+        worker.device_ctx_ = nullptr;
+        worker.finalize();
+    }
+};
+
+TEST_F(BorrowedKernelSubmitTest, JoinsExternalDeviceTensorsWhilePredecessorIsIncomplete) {
+    prime();
+    ChipRunLane lane(worker);
+    auto first = enqueue(lane, device_args());
+    ASSERT_FALSE(first.done());
+    auto second = enqueue(lane, device_args());
+    EXPECT_TRUE(second.launched());
+    EXPECT_FALSE(g_complete[0]);
+    EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "joined1behind0"}));
+    EXPECT_EQ(g_caller_streams, (std::vector<void *>{&caller, &caller}));
+    lane.close();
+}
+
+TEST_F(BorrowedKernelSubmitTest, HostControlWaitsForThePredecessorWithoutRepeatingPreparation) {
+    prime();
+    ChipRunLane lane(worker);
+    auto first = enqueue(lane, device_args());
+    ASSERT_FALSE(first.done());
+    auto args = device_args();
+    auto control = host_args().tensor(0);
+    control.transfer = TensorTransfer::NONE;
+    args.add_tensor(control);
+    auto second = enqueue(lane, args);
+    EXPECT_TRUE(second.launched());
+    EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "completion_wait0", "launch1"}));
+    lane.close();
+}
+
+TEST_F(BorrowedKernelSubmitTest, ResourceWaitAbortsTheSuccessorsPlanOnceWithoutWaitingForThePredecessor) {
+    prime();
+    buffers.record(reinterpret_cast<void *>(0x2000), 1);
+    worker.abort_run_plan_fn_ = [](void *, uint32_t slot, const void *owner) {
+        EXPECT_NE(owner, nullptr);
+        g_events.push_back("abort" + std::to_string(slot));
+        return 0;
+    };
+    ChipRunLane lane(worker);
+    auto first = enqueue(lane, device_args());
+    worker.prepare_run_fn_ = [](void *ctx, void *storage, int32_t id, const void *args, const CallConfig *config,
+                                const NativeRunDescriptor *descriptor) {
+        const int rc = prepare_run(ctx, storage, id, args, config, descriptor);
+        return g_complete[0] ? rc : SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
+    };
+    EXPECT_THROW(enqueue(lane, device_args()), RunPreparationRefused);
+    EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "abort1"}));
+    EXPECT_FALSE(first.done());
+    EXPECT_EQ(buffers.borrow_count(), 1u);
+    lane.close();
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "abort1"), 1);
+    EXPECT_EQ(buffers.borrow_count(), 0u);
+}
+
+TEST_F(BorrowedKernelSubmitTest, CrossingAKnownAllocationIsRefusedEvenOnAnEmptyLane) {
+    prime(1);
+    buffers.record(reinterpret_cast<void *>(0x2000), 1);
+    ChipRunLane lane(worker);
+    // The view touches 0x2000, but counting only nbytes() at the buffer base misses it.
+    auto view = device_args().tensor(0);
+    view.buffer = {0x1fff, 2};
+    view.start_offset = 1;
+    ChipStorageTaskArgs crossing{};
+    crossing.add_tensor(view);
+    EXPECT_THROW(enqueue(lane, crossing), RunPreparationRefused);
+    EXPECT_TRUE(g_events.empty());
+    EXPECT_EQ(buffers.borrow_count(), 0u);
+    auto retry = enqueue(lane, device_args());
+    EXPECT_TRUE(retry.launched());
+    EXPECT_EQ(buffers.borrow_count(), 1u);
+    lane.close();
+    EXPECT_EQ(buffers.borrow_count(), 0u);
+}
+
+TEST_F(BorrowedKernelSubmitTest, MixedArgumentsRetainTheSuccessorsAllocationAfterAPredecessorError) {
+    prime();
+    ChipRunLane lane(worker);
+    auto args = device_args();
+    auto known = args.tensor(0);
+    known.buffer.addr = 0x8000;
+    args.add_tensor(known);
+    void *base = reinterpret_cast<void *>(known.buffer.addr);
+    buffers.record(base, 1);
+    auto first = enqueue(lane, args);
+    auto second = enqueue(lane, args);
+    ASSERT_TRUE(second.launched());
+    ASSERT_FALSE(g_complete[0]);
+    ASSERT_EQ(buffers.borrow_count(), 2u);
+
+    g_complete[0] = true;
+    ASSERT_TRUE(first.done());
+    g_wait_rc = -7;
+    EXPECT_THROW(first.wait_until(ChipRun::Deadline::max()), std::runtime_error);
+    EXPECT_FALSE(g_complete[1]);
+    EXPECT_EQ(buffers.borrow_count(), 1u);
+    EXPECT_FALSE(buffers.forget_if_unborrowed(base));
+    g_wait_rc = 0;
+    g_complete[1] = true;
+    EXPECT_THROW(lane.close(), std::runtime_error);
+    EXPECT_TRUE(buffers.forget_if_unborrowed(base));
+}
+
+TEST_F(BorrowedKernelSubmitTest, FullLaneRefusesBeforePreparingAndAcceptsRetryAfterWait) {
+    prime(1);
+    ChipRunLane lane(worker);
+    auto first = enqueue(lane, device_args());
+    EXPECT_THROW(enqueue(lane, device_args()), RunPreparationRefused);
+    EXPECT_EQ(g_events, (Events{"prepare0", "launch0"}));
+    EXPECT_FALSE(first.done());
+    ASSERT_TRUE(first.wait_until(ChipRun::Deadline::max()));
+    auto retry = enqueue(lane, device_args());
+    EXPECT_TRUE(retry.launched());
+    EXPECT_EQ(g_caller_streams, (std::vector<void *>{&caller, &caller}));
+    lane.close();
+}
+
+TEST_F(BorrowedKernelSubmitTest, CompletedPredecessorAllowsOrdinaryLaunchAfterDeclinedJoin) {
+    prime();
+    ChipRunLane lane(worker);
+    auto first = enqueue(lane, device_args());
+    g_complete[0] = true;
+    g_joined_rc = PTO_RUNTIME_ERR_UNSUPPORTED;
+    auto next = enqueue(lane, device_args());
+    EXPECT_TRUE(next.launched());
+    EXPECT_TRUE(first.execution_ended());
+    EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "joined1behind0", "launch1"}));
+    lane.close();
+}
+
+TEST_F(BorrowedKernelSubmitTest, DeclinedJoinReleasesOnlyTheSuccessorAndLeavesBothSlotsReusable) {
+    prime();
+    worker.device_borrow_kernel_buffers_ctx_fn_ = nullptr;
+    buffers.record(reinterpret_cast<void *>(0x2000), 1);
+    ChipRunLane lane(worker);
+    auto first = enqueue(lane, device_args());
+    g_joined_rc = PTO_RUNTIME_ERR_UNSUPPORTED;
+    EXPECT_THROW(enqueue(lane, device_args()), RunPreparationRefused);
+    EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "joined1behind0", "finalize1"}));
+    EXPECT_FALSE(first.done());
+    EXPECT_FALSE(lane.poisoned());
+    EXPECT_EQ(buffers.borrow_count(), 1u);
+
+    ASSERT_TRUE(first.wait_until(ChipRun::Deadline::max()));
+    EXPECT_EQ(buffers.borrow_count(), 0u);
+    g_joined_rc = 0;
+    g_events.clear();
+    auto retry = enqueue(lane, device_args());
+    auto next = enqueue(lane, device_args());
+    EXPECT_TRUE(retry.launched() && next.launched());
+    EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "joined1behind0"}));
+    lane.close();
+    EXPECT_EQ(buffers.borrow_count(), 0u);
+}
+
+TEST_F(BorrowedKernelSubmitTest, LegacyBorrowCannotAdmitAnExternalSuccessor) {
+    prime();
+    worker.device_borrow_kernel_buffers_ctx_fn_ = nullptr;
+    buffers.record(reinterpret_cast<void *>(0x2000), 1);
+    ChipRunLane lane(worker);
+    auto first = enqueue(lane, device_args());
+    auto mixed = device_args();
+    auto external = mixed.tensor(0);
+    external.buffer.addr = 0x8000;
+    mixed.add_tensor(external);
+    EXPECT_THROW(enqueue(lane, mixed), RunPreparationRefused);
+    EXPECT_EQ(g_caller_streams, (std::vector<void *>{&caller}));
+    EXPECT_FALSE(first.done());
+    EXPECT_EQ(buffers.borrow_count(), 1u);
+    lane.close();
+    EXPECT_EQ(buffers.borrow_count(), 0u);
+}
+
+TEST_F(BorrowedKernelSubmitTest, APartialJoinedLaunchCannotBeRetriedAsPressure) {
+    prime();
+    ChipRunLane lane(worker);
+    auto first = enqueue(lane, device_args());
+    g_joined_throws = true;
+    try {
+        enqueue(lane, device_args());
+        FAIL() << "joined launch failure must reach the submitter";
+    } catch (const RunPreparationRefused &) {
+        FAIL() << "the joined launch may already have submitted device work";
+    } catch (const std::runtime_error &error) {
+        EXPECT_NE(std::string(error.what()).find("joined launch threw"), std::string::npos);
+    }
+    EXPECT_TRUE(lane.poisoned());
+    EXPECT_FALSE(g_complete[0]);
+    EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "joined1behind0", "finalize1"}));
+    g_complete[0] = true;
+    EXPECT_THROW(first.wait_until(ChipRun::Deadline::max()), std::runtime_error);
+    EXPECT_THROW(lane.close(), std::runtime_error);
 }
 
 TEST(ChipRunLaneJoinedLaunchTest, CallerSubmitWaitsForUnjoinablePredecessorBeforeReturning) {
@@ -1633,19 +1880,7 @@ TEST(ChipRunLaneCallerBuffersTest, MixedExternalOutputCannotDropOwnedInputOnUnpr
             if (!external_output) buffers.record(reinterpret_cast<void *>(0x8000), 1);
             ChipWorker worker;
             prime_worker(worker);
-            worker.device_ctx_ = &buffers;
-            worker.device_borrow_caller_buffers_ctx_fn_ = [](void *ctx, const CallerBufferSpan *spans, uint32_t count,
-                                                             uint64_t id) {
-                std::vector<CallerDeviceBuffers::Span> held;
-                for (uint32_t i = 0; i < count; ++i)
-                    held.push_back({spans[i].addr, spans[i].bytes});
-                return static_cast<CallerDeviceBuffers *>(ctx)->borrow(id, held.data(), held.size()) ?
-                           0 :
-                           PTO_RUNTIME_ERR_INVALID_STATE;
-            };
-            worker.device_release_caller_buffers_ctx_fn_ = [](void *ctx, uint64_t id, int keep) {
-                static_cast<CallerDeviceBuffers *>(ctx)->release(id, keep != 0);
-            };
+            prime_caller_buffers(worker, buffers);
             worker.device_free_caller_buffer_ctx_fn_ = [](void *ctx, void *ptr) {
                 return static_cast<CallerDeviceBuffers *>(ctx)->forget_if_unborrowed(ptr) ?
                            0 :

@@ -592,6 +592,16 @@ int device_borrow_caller_buffers_ctx(
     DeviceContextHandle ctx, const CallerBufferSpan *spans, uint32_t count, uint64_t borrow_id
 );
 
+/**
+ * Retain known allocations for a direct eager Kernel. The first application_count spans
+ * may also be wholly external, in which case their lifetime belongs to the caller.
+ * Remaining spans must be registered domain views. A refusal takes no references.
+ */
+int device_borrow_kernel_buffers_ctx(
+    DeviceContextHandle ctx, const CallerBufferSpan *spans, uint32_t count, uint32_t application_count,
+    uint64_t borrow_id
+);
+
 /** Register native allocation views after the communication backend proves their owner. */
 int device_register_domain_owner_ctx(
     DeviceContextHandle ctx, uint64_t session, uint64_t allocation, const CallerBufferSpan *spans, uint32_t count

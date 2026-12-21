@@ -739,16 +739,17 @@ The Worker negotiates its run-resource grant with the backend. Capacity
 feedback determines how many runs it can admit within this grant.
 The backend separately reports its preparation mode. The simulator
 reports `PTO_NATIVE_PREPARE_UNAVAILABLE` (0). Onboard backends reporting
-`PTO_NATIVE_PREPARE_CONCURRENT` (1) require full borrow coverage of the
+`PTO_NATIVE_PREPARE_CONCURRENT` (1) require eligible storage for the
 predecessor's DEVICE spans for concurrent preparation. A5 HBG reports
 `PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY` (2). Its Host bind uses DEVICE
 addresses and metadata, so it can prepare the successor while a
 predecessor with external DEVICE spans is running.
 
-Joined launch requires full DEVICE borrow coverage for both runs and
-a worker clear of live communication resources. The prepared successor
-launches in FIFO order after its predecessor retires when these conditions
-are unmet.
+Joined launch requires eligible storage for both runs and a current
+communication resource snapshot. Ordinary DEVICE/NONE Kernel eager calls
+without diagnostics allow caller-kept external application tensors. They
+can refuse pressure if ordered enqueue is unavailable. Diagnostic runs
+retain their native borrow and FIFO admission rules.
 
 The scene test treats inability to stage a successor on a supported
 platform as a **failure**. Its platform gate excludes simulation before

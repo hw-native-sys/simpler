@@ -701,12 +701,11 @@ accept owned buffers only; use the external allocator's IO for source storage.
 The caller guarantees the actual device, capacity, address stability and
 physical lifetime, including recovery from failed execution. Neither Buffer
 nor Tensor retains a Python allocation owner. A materialization failure
-releases its reservation. An exception after native entry, or a reported run
-error, conservatively retains it: this path has no completion-proof API for
-failed calls. The source context token is also invalidated after these errors.
-Such registrations remain unusable for close/reuse; discarding
-a handle or resetting the device is not reported as proof by this API. Worker
-close drains unawaited successful runs, but may also reset the device it owns.
+releases its reservation. A proven `RunPreparationRefused` also releases
+only that invocation's reservation. On any unresolved failure, keep the
+allocation alive through confirmed cleanup of every user. Discarding a handle
+or resetting the device provides no release evidence to this API. Worker close
+drains unawaited successful runs, but may also reset the device it owns.
 
 ### Native storage owners
 
@@ -723,8 +722,10 @@ returned Buffer; do not register an interior pointer or resize the backing.
 Registration retains an independent native reference. Rejected adoption drops
 that reference. Retain and release are infallible, thread-safe native operations;
 they must not call Python, take the GIL or reenter the allocator. The allocator
-counts the registered capacity in committed bytes. Full native borrow coverage
-of both runs is necessary but does not guarantee joined launch.
+counts the registered capacity in committed bytes. Device-only eager Kernel
+calls without diagnostics can also join with caller-kept external allocations.
+The full backing range must be either covered by one known allocation or
+disjoint from all tracked allocations. Communication views still need native loans.
 
 Close the source in the current borrowed context after its last run retires,
 before closing the Worker. A busy release leaves the same registration available

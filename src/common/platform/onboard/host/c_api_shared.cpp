@@ -841,6 +841,28 @@ int device_borrow_caller_buffers_ctx(
     }
 }
 
+int device_borrow_kernel_buffers_ctx(
+    DeviceContextHandle ctx, const CallerBufferSpan *spans, uint32_t count, uint32_t application_count,
+    uint64_t borrow_id
+) {
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    try {
+        auto *runner = static_cast<DeviceRunnerBase *>(ctx);
+        if (!runner->execution_mode_latch().is_kernel()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        switch (runner->borrow_kernel_buffers(borrow_id, spans, count, application_count)) {
+        case CallerDeviceBuffers::KernelBorrowStatus::Accepted:
+            return 0;
+        case CallerDeviceBuffers::KernelBorrowStatus::InvalidSpan:
+            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        case CallerDeviceBuffers::KernelBorrowStatus::Unavailable:
+            return PTO_RUNTIME_ERR_INVALID_STATE;
+        }
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    return PTO_RUNTIME_ERR_INTERNAL;
+}
+
 int device_register_domain_owner_ctx(
     DeviceContextHandle ctx, uint64_t session, uint64_t allocation, const CallerBufferSpan *spans, uint32_t count
 ) {

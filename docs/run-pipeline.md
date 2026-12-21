@@ -163,10 +163,10 @@ and in-flight use.
 
 On A2/A3, Kernel joined-launch readiness follows its context-owned hidden
 streams, not the Program stream pool. Stream readiness alone grants no storage ownership:
-borrowed buffers must still have registered native owners and retained loans
-through completion and error cleanup. Framework adapters own any framework
-storage references and release callbacks; retaining a Python tensor wrapper is
-not a substitute for registering its storage with the native owner table.
+registered buffers retain native loans through completion and error cleanup.
+For ordinary DEVICE/NONE Kernel eager calls the caller may also guarantee
+the underlying external allocation's lifetime directly. Retain every
+owner through the last use, including any outstanding successor on failure.
 Captured submissions keep their caller-ordered publication and retained-model
 lifetime contract.
 

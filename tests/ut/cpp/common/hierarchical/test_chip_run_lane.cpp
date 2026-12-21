@@ -3439,13 +3439,18 @@ TEST(ChipRunLaneTest, CallerOwnedSurvivingHandleWakesAndRefusesAfterLaneDestruct
     }
 }
 
+void prime_program_stream_worker(ChipWorker &worker, size_t depth) {
+    prime_capture_worker(worker, depth);
+    worker.execution_environment_->borrowed = false;
+}
+
 TEST(ChipRunLaneTest, CallerStreamSubmitRollsBackAfterPredecessorFailure) {
     for (auto owner : {ChipRunOwner::Lane, ChipRunOwner::FrameworkObserver}) {
         for (int depth : {1, 2}) {
             SCOPED_TRACE(static_cast<int>(owner));
             SCOPED_TRACE(depth);
             ChipWorker worker;
-            prime_capture_worker(worker, depth);
+            prime_program_stream_worker(worker, depth);
             ChipRun first =
                 worker.run_lane_->submit(1, device_args(), CallConfig{}, nullptr, 0, nullptr, nullptr, owner);
             ASSERT_TRUE(first.launched());
@@ -3480,7 +3485,7 @@ TEST(ChipRunLaneTest, CallerStreamRollbackRetainsBorrowUntilCheckedRetry) {
     for (auto owner : {ChipRunOwner::Lane, ChipRunOwner::FrameworkObserver}) {
         SCOPED_TRACE(static_cast<int>(owner));
         ChipWorker worker;
-        prime_capture_worker(worker, 2);
+        prime_program_stream_worker(worker, 2);
         ChipRun first = worker.run_lane_->submit(1, device_args(), CallConfig{}, nullptr, 0, nullptr, nullptr, owner);
         ASSERT_TRUE(first.launched());
         g_completion_wait_rc = -42;
@@ -3514,11 +3519,39 @@ TEST(ChipRunLaneTest, CallerStreamRollbackRetainsBorrowUntilCheckedRetry) {
     }
 }
 
+TEST(ChipRunLaneTest, BorrowedKernelRollbackFailureRetainsBothBorrowsUntilCloseRetries) {
+    ChipWorker worker;
+    prime_capture_worker(worker, 2);
+    auto *stream = reinterpret_cast<void *>(1);
+    ChipRun first = worker.run_lane_->submit(1, device_args(), CallConfig{}, nullptr, 0, stream);
+    ASSERT_TRUE(first.launched());
+    worker.finalize_run_fn_ = finalize_with_transient_failure;
+    g_finalize_rc[1] = -99;
+    try {
+        (void)worker.run_lane_->submit(1, device_args(), CallConfig{}, nullptr, 0, stream);
+        FAIL() << "expected failure when the unlaunched successor still holds its inputs";
+    } catch (const RunPreparationRefused &) {
+        FAIL() << "rollback did not prove that the successor released its inputs";
+    } catch (const std::runtime_error &err) {
+        EXPECT_NE(std::string(err.what()).find("-99"), std::string::npos);
+    }
+    EXPECT_TRUE(worker.run_lane_->poisoned());
+    EXPECT_EQ(g_completion_wait_count, 0u);
+    EXPECT_EQ(g_span_borrows, (std::multiset<uint64_t>{1, 2}));
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize1"), 1);
+    worker.run_lane_->close(false);
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize1"), 2);
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "stream_launch1"), 0);
+    EXPECT_TRUE(g_span_borrows.empty());
+    EXPECT_TRUE(worker.native_runs_.empty());
+    worker.finalize();
+}
+
 TEST(ChipRunLaneTest, CallerStreamSubmitKeepsLaunchJoinedDuringFailingDrain) {
     for (auto owner : {ChipRunOwner::Lane, ChipRunOwner::FrameworkObserver}) {
         SCOPED_TRACE(static_cast<int>(owner));
         ChipWorker worker;
-        prime_capture_worker(worker, 2);
+        prime_program_stream_worker(worker, 2);
         ChipRun first = worker.run_lane_->submit(1, device_args(), CallConfig{}, nullptr, 0, nullptr, nullptr, owner);
         ASSERT_TRUE(first.launched());
         bool can_join = false;
@@ -3728,7 +3761,7 @@ TEST(ChipRunLaneTest, ConcurrentCloseRefusesAdmissionWhileClosingCreditGate) {
 
 TEST(ChipRunLaneTest, CallerStreamSubmitKeepsRunThatEndedDuringCreditWait) {
     ChipWorker worker;
-    prime_capture_worker(worker, 1);
+    prime_program_stream_worker(worker, 1);
     ChipRun pending;
     worker.device_ctx_ = &pending;
     worker.credit_generation_fn_ = [](void *) -> uint64_t {
@@ -3769,7 +3802,7 @@ TEST(ChipRunLaneTest, CloseDuringCreditWaitKeepsAnAlreadyLaunchedSubmission) {
         } gate{};
         gate.order = order;
         ChipWorker worker;
-        prime_capture_worker(worker, 1);
+        prime_program_stream_worker(worker, 1);
         worker.device_ctx_ = &gate;
         worker.credit_generation_fn_ = [](void *) -> uint64_t {
             return 1;

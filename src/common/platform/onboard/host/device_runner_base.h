@@ -536,10 +536,15 @@ public:
     /**
      * Take `identity`'s borrow over the caller allocations covering `spans`.
      *
-     * All or nothing — see host/caller_device_buffers.h. A span that names no recorded caller
-     * allocation is what makes this refuse, which is the proof-of-owner the joined path needs.
+     * Known spans remain borrowed even when coverage is incomplete.
      */
     bool borrow_caller_buffers(uint64_t identity, const CallerDeviceBuffers::Span *spans, std::size_t count);
+
+    CallerDeviceBuffers::KernelBorrowStatus borrow_kernel_buffers(
+        uint64_t identity, const CallerBufferSpan *spans, std::size_t count, std::size_t application_count
+    ) {
+        return caller_device_buffers_.borrow_kernel(identity, spans, count, application_count);
+    }
 
     /** Drop `identity`'s borrow, or keep it for good when its last consumer is unproven. */
     void release_caller_buffers(uint64_t identity, bool keep);
