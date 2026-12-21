@@ -437,7 +437,7 @@ def test_swimlane_overhead_allocates_a_diagnostic_output_prefix(monkeypatch) -> 
     ("runtime", "class_name"),
     [("tensormap_and_ringbuffer", "TestPreparedCallable"), ("host_build_graph", "TestPreparedCallableHbgA5")],
 )
-def test_a5_prepared_callable_passes_l0_to_each_run(tmp_path, monkeypatch, runtime, class_name) -> None:
+def test_a5_prepared_callable_passes_core_swimlane_to_each_run(tmp_path, monkeypatch, runtime, class_name) -> None:
     prepared = importlib.import_module(f"tests.st.a5.{runtime}.prepared_callable.test_prepared_callable")
     scene = getattr(prepared, class_name)()
     chip = Mock()

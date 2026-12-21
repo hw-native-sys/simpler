@@ -14,12 +14,12 @@
 #include <chrono>
 #include <future>
 
-#include "host/l0_retained_runs.h"
+#include "host/core_swimlane_retained_runs.h"
 
 class CoreSwimlaneReaderTestPeer {
-    using State = L0CaptureCollector::DrainState;
+    using State = CoreSwimlaneCollector::DrainState;
 
-    static bool wait_for_state(L0CaptureCollector &collector, State state) {
+    static bool wait_for_state(CoreSwimlaneCollector &collector, State state) {
         std::unique_lock<std::mutex> lock(collector.drain_mutex_);
         return collector.drain_changed_.wait_for(lock, std::chrono::seconds(5), [&] {
             return collector.drain_state_.load() == state;
@@ -28,11 +28,11 @@ class CoreSwimlaneReaderTestPeer {
 
 public:
     // The reader is idle while the fixture supplies the staging stream.
-    static auto &staging_file(L0CaptureCollector &collector) { return collector.live_.at(0).file; }
+    static auto &staging_file(CoreSwimlaneCollector &collector) { return collector.live_.at(0).file; }
 
     // Hold the reader in a timed wait long enough to distinguish a pause
     // notification from a normal poll timeout. Announce entry under the lock.
-    static bool wait_for_pause(L0RetainedRuns &owner, size_t index, std::promise<void> &waiting) {
+    static bool wait_for_pause(CoreSwimlaneRetainedRuns &owner, size_t index, std::promise<void> &waiting) {
         auto &reader = *owner.slots_[index].collector;
         std::unique_lock<std::mutex> lock(reader.drain_mutex_);
         waiting.set_value();
@@ -43,18 +43,18 @@ public:
     }
 
     // Slots stay allocated through fault stop, until the test confirms reset.
-    static bool readers_idle(L0RetainedRuns &owner) {
+    static bool readers_idle(CoreSwimlaneRetainedRuns &owner) {
         for (auto &slot : owner.slots_) {
             if (slot.collector && !wait_for_state(*slot.collector, State::Idle)) return false;
         }
         return true;
     }
 
-    static bool stopping_reader(L0RetainedRuns &owner) {
+    static bool stopping_reader(CoreSwimlaneRetainedRuns &owner) {
         return wait_for_state(*owner.slots_.front().collector, State::Stopping);
     }
 
-    static bool stopping_writer(L0RetainedRuns &owner) {
+    static bool stopping_writer(CoreSwimlaneRetainedRuns &owner) {
         std::unique_lock<std::mutex> lock(owner.mutex_);
         return owner.changed_.wait_for(lock, std::chrono::seconds(5), [&] {
             return owner.stopping_;

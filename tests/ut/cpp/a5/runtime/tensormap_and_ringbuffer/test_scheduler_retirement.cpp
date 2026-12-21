@@ -22,7 +22,7 @@
 
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/platform_aicpu_affinity.h"
-#include "common/l0_profiling.h"
+#include "common/core_swimlane_profiling.h"
 #include "common/native_invocation_evidence.h"
 #include "runtime.h"
 #include "runtime_core.h"
@@ -47,7 +47,7 @@ PausedDoorbell *paused_doorbell = nullptr;
 uint64_t data_main = 0;
 uint64_t diagnostic_dmb = 0;
 int diagnostic_reads = 0;
-bool l0_enabled = false;
+bool core_swimlane_enabled = false;
 std::array<const Handshake *, kCores> reports_by_physical_id{};
 std::array<int, kCores> start_cursors{};
 std::vector<uint32_t> core_swimlane_checkpoints;
@@ -56,10 +56,10 @@ std::array<int, kCores> snapshot_types{};
 }  // namespace
 
 extern "C" uint64_t get_platform_phase_base() { return 0; }
-extern "C" bool is_l0_swimlane_enabled() { return l0_enabled; }
-bool is_core_swimlane_incremental_copy_enabled() { return l0_enabled; }
+extern "C" bool is_core_swimlane_enabled() { return core_swimlane_enabled; }
+bool is_core_swimlane_incremental_copy_enabled() { return core_swimlane_enabled; }
 void checkpoint_core_swimlane_capture(uint32_t physical_id) { core_swimlane_checkpoints.push_back(physical_id); }
-void l0_live_capture_task_start(uint32_t physical_id) {
+void core_swimlane_task_start(uint32_t physical_id) {
     ASSERT_LT(physical_id, reports_by_physical_id.size());
     const auto *worker = reports_by_physical_id[physical_id];
     ASSERT_NE(worker, nullptr);
@@ -76,12 +76,12 @@ void platform_init_aicore_regs(uint64_t reg_addr) {
     ASSERT_GE(reg_addr, 1u);
     ASSERT_LE(reg_addr, kCores);
     const auto physical_id = reg_addr - 1;
-    EXPECT_EQ(start_cursors[physical_id], l0_enabled ? 1 : 0);
+    EXPECT_EQ(start_cursors[physical_id], core_swimlane_enabled ? 1 : 0);
     EXPECT_NE(reports_by_physical_id[physical_id]->task, 0u);
 }
 
-extern "C" void simpler_aicpu_l0_snapshot() { ++snapshots; }
-void l0_live_capture_note_core_type(uint32_t physical_id, bool is_aic) {
+extern "C" void simpler_aicpu_core_swimlane_snapshot() { ++snapshots; }
+void core_swimlane_note_core_type(uint32_t physical_id, bool is_aic) {
     ASSERT_LT(physical_id, snapshot_types.size());
     snapshot_types[physical_id] = is_aic;
 }
@@ -196,7 +196,7 @@ protected:
         silent_core = false;
         diagnostic_registers = false;
         diagnostic_reads = 0;
-        l0_enabled = false;
+        core_swimlane_enabled = false;
         reports_by_physical_id.fill(nullptr);
         start_cursors.fill(0);
         core_swimlane_checkpoints.clear();
@@ -239,7 +239,7 @@ protected:
         }
         // An out-of-range report has no usable physical identity. Its window must remain closed.
         if (invalid) workers[0].physical_core_id = kCores;
-        l0_enabled = true;
+        core_swimlane_enabled = true;
         ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, reinterpret_cast<uint64_t>(regs.data())), 0);
         for (int owner = 0; owner < 2; ++owner) {
             if (GetParam()) {
@@ -614,7 +614,7 @@ TEST_F(SchedulerRetirement, FailedEmergencyRetirementBlocksTerminalSnapshot) {
 
     EXPECT_EQ(context->shutdown(0), 0);
     EXPECT_EQ(context->shutdown(1), 0);
-    EXPECT_FALSE(context->snapshot_retired_l0_cores(*runtime));
+    EXPECT_FALSE(context->snapshot_retired_core_swimlane(*runtime));
     EXPECT_EQ(snapshots, 0);
     expect_once();
 }
@@ -627,20 +627,20 @@ TEST_F(SchedulerRetirement, RetirementProofRequiresEveryCoreAcknowledgement) {
         runtime->get_workers()[i].physical_core_id = kCores - 1 - i;
         runtime->get_workers()[i].core_type = i % 3 == 0 ? CoreType::AIC : CoreType::AIV;
     }
-    EXPECT_FALSE(context->snapshot_retired_l0_cores(*runtime));
+    EXPECT_FALSE(context->snapshot_retired_core_swimlane(*runtime));
     ASSERT_EQ(context->shutdown(0), 0);
-    EXPECT_FALSE(context->snapshot_retired_l0_cores(*runtime));
+    EXPECT_FALSE(context->snapshot_retired_core_swimlane(*runtime));
     ASSERT_EQ(context->shutdown(1), 0);
     EXPECT_EQ(snapshots, 0);
-    EXPECT_TRUE(context->snapshot_retired_l0_cores(*runtime));
+    EXPECT_TRUE(context->snapshot_retired_core_swimlane(*runtime));
     EXPECT_EQ(snapshots, 1);
     EXPECT_EQ(snapshot_types, (std::array<int, kCores>{0, 0, 1, 0, 0, 1}));
 
     context->deinit();
     ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, 0), 0);
-    EXPECT_FALSE(context->snapshot_retired_l0_cores(*runtime));
+    EXPECT_FALSE(context->snapshot_retired_core_swimlane(*runtime));
     ASSERT_EQ(context->shutdown(0), 0);
-    EXPECT_FALSE(context->snapshot_retired_l0_cores(*runtime));
+    EXPECT_FALSE(context->snapshot_retired_core_swimlane(*runtime));
 }
 
 TEST_F(SchedulerRetirement, OrdinaryShutdownDoesNotTouchSampler) {

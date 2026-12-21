@@ -521,8 +521,8 @@ _SHUTDOWN_REQUESTED = 1
 _OFF_CCU_PEERS_STOPPED = _OFF_SHUTDOWN - 4
 # The other reserved word in this gap is a sticky child-to-parent signal.
 # An A5 chip that used Core Swimlane must close its HAL channels serially.
-_OFF_A5_L0_USED = _OFF_SHUTDOWN - 8
-_A5_L0_RUNTIMES = {"tensormap_and_ringbuffer", "host_build_graph"}
+_OFF_A5_CORE_SWIMLANE_USED = _OFF_SHUTDOWN - 8
+_A5_CORE_SWIMLANE_RUNTIMES = {"tensormap_and_ringbuffer", "host_build_graph"}
 # The chip child's teardown observation. Like the shutdown word it is reserved
 # on every frame so a task-args blob can never reach it, and it is a record
 # rather than a state word because its fields only mean anything together.
@@ -725,7 +725,7 @@ _ROLLBACK_GRACEFUL_TIMEOUT_S = 10.0
 # gets its own, larger budget. Rollback stays at the tighter value above: its
 # wait guards an unlink-only graceful path that is stuck when it exceeds it.
 _CLOSE_CHILD_REAP_TIMEOUT_S = 60.0
-_CLOSE_A5_L0_REAP_TIMEOUT_S = 120.0
+_CLOSE_A5_CORE_SWIMLANE_REAP_TIMEOUT_S = 120.0
 
 
 def _adopt_canonical_collect_across_runs(config: dict) -> dict:
@@ -2641,9 +2641,9 @@ def _buffer_field_addr(buf, offset: int) -> int:
     return ctypes.addressof(ctypes.c_char.from_buffer(buf)) + offset
 
 
-def _child_used_a5_l0(shm: SharedMemory) -> bool:
+def _child_used_a5_core_swimlane(shm: SharedMemory) -> bool:
     buf = shm.buf
-    return buf is not None and bool(_mailbox_load_i32(_buffer_field_addr(buf, _OFF_A5_L0_USED)))
+    return buf is not None and bool(_mailbox_load_i32(_buffer_field_addr(buf, _OFF_A5_CORE_SWIMLANE_USED)))
 
 
 def _request_child_shutdown(buf) -> None:
@@ -4300,8 +4300,12 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if import_registry.host_mappings is not None:
                     import_registry.host_mappings.release(staged.identity)
                 raise
-            if staged.config.enable_core_swimlane and chip_platform == "a5" and chip_runtime in _A5_L0_RUNTIMES:
-                _mailbox_store_i32(mailbox_addr + _OFF_A5_L0_USED, 1)
+            if (
+                staged.config.enable_core_swimlane
+                and chip_platform == "a5"
+                and chip_runtime in _A5_CORE_SWIMLANE_RUNTIMES
+            ):
+                _mailbox_store_i32(mailbox_addr + _OFF_A5_CORE_SWIMLANE_USED, 1)
             raw_disposition = staged.chip_run.preparation_disposition
             disposition = int(getattr(raw_disposition, "value", raw_disposition))
             if disposition not in (_VALIDATED_ONLY, _NATIVE_PREPARED):
@@ -5255,9 +5259,12 @@ def _child_worker_loop(
     parent_cancel = MailboxCancellation(_mailbox_load_i32)
     # A nested orchestration can change both target and config. Relay evidence
     # from its own children before publishing its result, at every tree level.
-    l0_children = list(inner_worker._next_level_shms)
-    if inner_worker._config.get("platform") == "a5" and inner_worker._config.get("runtime") in _A5_L0_RUNTIMES:
-        l0_children.extend(inner_worker._chip_shms)
+    core_swimlane_children = list(inner_worker._next_level_shms)
+    if (
+        inner_worker._config.get("platform") == "a5"
+        and inner_worker._config.get("runtime") in _A5_CORE_SWIMLANE_RUNTIMES
+    ):
+        core_swimlane_children.extend(inner_worker._chip_shms)
 
     def handle_task(task_buf, _entry_buf) -> tuple[int, str]:
         digest = _read_task_digest(task_buf)
@@ -5277,9 +5284,9 @@ def _child_worker_loop(
         except Exception as e:  # noqa: BLE001
             return 1, _format_exc(f"child_worker level={inner_worker.level}", e)
         finally:
-            if l0_children and any(_child_used_a5_l0(shm) for shm in l0_children):
-                _mailbox_store_i32(state_addr + _OFF_A5_L0_USED, 1)
-                l0_children.clear()
+            if core_swimlane_children and any(_child_used_a5_core_swimlane(shm) for shm in core_swimlane_children):
+                _mailbox_store_i32(state_addr + _OFF_A5_CORE_SWIMLANE_USED, 1)
+                core_swimlane_children.clear()
         return 0, ""
 
     def handle_control(sub_cmd: int) -> tuple[int, str]:  # noqa: PLR0912
@@ -20101,7 +20108,7 @@ class Worker:
         deadline: float,
         report_pids: set[int] | None = None,
         reports: dict[int, TeardownReport] | None = None,
-        l0_deadline: float | None = None,
+        core_swimlane_deadline: float | None = None,
         child_deadlines: dict[int, float] | None = None,
     ) -> None:
         """Reap all groups together, allowing extra time for device-specific teardown.
@@ -20159,7 +20166,11 @@ class Worker:
                     (g, i)
                     for g, i in pending
                     if (child_deadlines and now <= child_deadlines.get(groups[g][1][i], deadline))
-                    or (l0_deadline is not None and now <= l0_deadline and _child_used_a5_l0(groups[g][0][i]))
+                    or (
+                        core_swimlane_deadline is not None
+                        and now <= core_swimlane_deadline
+                        and _child_used_a5_core_swimlane(groups[g][0][i])
+                    )
                 ]
             if pending:
                 _sleep(_STARTUP_POLL_INTERVAL_S)
@@ -20334,12 +20345,12 @@ class Worker:
 
     def _reclaim_child_groups(self, deadline: float | None) -> None:
         """Use the rollback deadline if supplied, or start the normal shutdown grace."""
-        l0_deadline = None
+        core_swimlane_deadline = None
         child_deadlines = None
         if deadline is None:
             shutdown_at = _monotonic()
             deadline = shutdown_at + _CLOSE_CHILD_REAP_TIMEOUT_S
-            l0_deadline = shutdown_at + _CLOSE_A5_L0_REAP_TIMEOUT_S
+            core_swimlane_deadline = shutdown_at + _CLOSE_A5_CORE_SWIMLANE_REAP_TIMEOUT_S
             child_deadlines = {pid: shutdown_at + grace for pid, grace in self._child_reap_timeouts.items()}
         groups = [
             (self._sub_shms, self._sub_pids),
@@ -20351,7 +20362,7 @@ class Worker:
             # Only chip children run a device teardown, so only their mailboxes
             # carry a record to collect.
             self._reap_child_groups(
-                groups, deadline, set(self._chip_pids), self._teardown_reports, l0_deadline, child_deadlines
+                groups, deadline, set(self._chip_pids), self._teardown_reports, core_swimlane_deadline, child_deadlines
             )
         except BaseException as exc:  # noqa: BLE001
             reap_error = exc

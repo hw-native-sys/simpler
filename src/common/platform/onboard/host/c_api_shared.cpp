@@ -1970,7 +1970,7 @@ static int prepare_native_run(
     }
     DeviceRunnerBase *runner = static_cast<DeviceRunnerBase *>(ctx);
     if (config->enable_core_swimlane) {
-        const int rc = runner->validate_l0_ring_size(config->core_swimlane_ring_size_mib);
+        const int rc = runner->validate_core_swimlane_ring_size(config->core_swimlane_ring_size_mib);
         if (rc != 0) return rc;
     }
     const int context_rc = runner->validate_current_context();
@@ -3019,7 +3019,7 @@ static int wait_attached_native_run(OnboardNativeRunContext *state) {
     if (!drain.physical_complete) quarantine_undrained_run(*state->runner, drain.device_rc);
     // Defer Core Swimlane errors until graph validation, output delivery and cleanup finish.
     if (drain.physical_complete && drain.device_rc == 0 && is_core_swimlane_capture_error(drain.diagnostics_rc)) {
-        state->l0_capture_rc = drain.diagnostics_rc;
+        state->core_swimlane_capture_rc = drain.diagnostics_rc;
     } else if (state->completion_rc == 0) {
         state->completion_rc = drain.combined();
     }
@@ -3468,7 +3468,7 @@ static int finalize_native_run(
         state->runner->free_tensor(state->retired_host_staging);
         state->retired_host_staging = nullptr;
     }
-    const int l0_capture_rc = state->l0_capture_rc;
+    const int core_swimlane_capture_rc = state->core_swimlane_capture_rc;
     state->runner->release_native_run_observation(state);
     if (never_submitted) state->host_api.urma.retire_queues();
     destroy_native_run_context(state);
@@ -3486,7 +3486,7 @@ static int finalize_native_run(
     // caller learns of it.
     if (reclaim_rc != 0) return reclaim_rc;
     if (result_release_rc != 0) return result_release_rc;
-    if (l0_capture_rc != 0) return l0_capture_rc;
+    if (core_swimlane_capture_rc != 0) return core_swimlane_capture_rc;
     if (execution_rc == SIMPLER_NATIVE_RUN_CANCELLED) return execution_rc;
     if (no_submission && !launched) publish_released_preparation(state, ctx);
     return caller_diagnostics_rc;

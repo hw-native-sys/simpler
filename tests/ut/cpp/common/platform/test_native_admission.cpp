@@ -2199,16 +2199,17 @@ TEST_F(NativeAdmissionTest, DirectJoinedLaunchChecksDiagnosticsOnEitherRun) {
             ASSERT_EQ(fence.record(identity, RunCompletionFence::StreamRole::Aicpu, this, true), 0);
         }
     };
-    enum class Diagnostic { Off, L0, Pmu };
+    enum class Diagnostic { Off, CoreSwimlane, Pmu };
     const auto configure = [](CallConfig &config, Diagnostic channel) {
-        config.enable_core_swimlane = channel == Diagnostic::L0;
+        config.enable_core_swimlane = channel == Diagnostic::CoreSwimlane;
         config.enable_pmu = channel == Diagnostic::Pmu;
     };
     for (const auto &[before, after] :
-         {std::pair{Diagnostic::Off, Diagnostic::Off}, std::pair{Diagnostic::L0, Diagnostic::Off},
-          std::pair{Diagnostic::Off, Diagnostic::L0}, std::pair{Diagnostic::L0, Diagnostic::L0},
-          std::pair{Diagnostic::Pmu, Diagnostic::Off}, std::pair{Diagnostic::Off, Diagnostic::Pmu},
-          std::pair{Diagnostic::Pmu, Diagnostic::Pmu}, std::pair{Diagnostic::L0, Diagnostic::Pmu}}) {
+         {std::pair{Diagnostic::Off, Diagnostic::Off}, std::pair{Diagnostic::CoreSwimlane, Diagnostic::Off},
+          std::pair{Diagnostic::Off, Diagnostic::CoreSwimlane},
+          std::pair{Diagnostic::CoreSwimlane, Diagnostic::CoreSwimlane}, std::pair{Diagnostic::Pmu, Diagnostic::Off},
+          std::pair{Diagnostic::Off, Diagnostic::Pmu}, std::pair{Diagnostic::Pmu, Diagnostic::Pmu},
+          std::pair{Diagnostic::CoreSwimlane, Diagnostic::Pmu}}) {
         SCOPED_TRACE(
             ::testing::Message() << "predecessor=" << static_cast<int>(before)
                                  << ", successor=" << static_cast<int>(after)
@@ -4472,7 +4473,7 @@ TEST_F(NativeAdmissionTest, EscapingDrainExceptionStopsAdmissionAndPreservesReso
     }
 }
 
-TEST_F(NativeAdmissionTest, L0RetirementFaultReturnsWhilePredecessorFeedbackIsHeld) {
+TEST_F(NativeAdmissionTest, CoreSwimlaneRetirementFaultReturnsWhilePredecessorFeedbackIsHeld) {
     std::promise<void> entered;
     std::promise<void> release;
     class FaultRunner : public FencedCompletionRunner {
@@ -4507,7 +4508,7 @@ TEST_F(NativeAdmissionTest, L0RetirementFaultReturnsWhilePredecessorFeedbackIsHe
     EXPECT_FALSE(runner.accepts_new_run());
 }
 
-TEST_F(NativeAdmissionTest, L0SetupFailureIsDeliveredAfterBusinessOutputAndPreservesGraphErrors) {
+TEST_F(NativeAdmissionTest, CoreSwimlaneSetupFailureIsDeliveredAfterBusinessOutputAndPreservesGraphErrors) {
     FencedCompletionRunner runner;
     runner.use_inout_argument();
     int epoch = 10;

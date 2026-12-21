@@ -508,7 +508,7 @@ def test_host_control_grant_checked_against_callable_before_import(chip, backing
         RunPreparationRefused("prepare_native_run failed with code -1000"),
         CoreSwimlaneCaptureFailed("Core Swimlane capture failed"),
     ],
-    ids=["prepare_refused", "l0_capture_failed"],
+    ids=["prepare_refused", "core_swimlane_capture_failed"],
 )
 def test_safe_native_failure_releases_imports_and_allows_retry(chip, backing, monkeypatch, failure):
     worker, handle = chip

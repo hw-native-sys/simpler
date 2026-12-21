@@ -1016,16 +1016,16 @@ TEST(ChipRunLaneJoinedLaunchTest, AnAgreeingChannelWithoutSwimlaneReachesTheBack
     worker.finalize();
 }
 
-TEST(ChipRunLaneJoinedLaunchTest, L0JoinsOnlyWhenBothRunsCaptureAndTheBackendAgrees) {
+TEST(ChipRunLaneJoinedLaunchTest, CoreSwimlaneJoinsOnlyWhenBothRunsCaptureAndTheBackendAgrees) {
     for (const bool predecessor_captures : {false, true}) {
         ChipWorker worker;
         prime_worker(worker);
         ChipRunLane lane(worker);
-        CallConfig l0;
-        l0.enable_core_swimlane = 1;
-        l0.output_prefix[0] = 'x';
-        ChipRun first = submit(lane, 109, 0, true, host_args(), predecessor_captures ? l0 : CallConfig{});
-        ChipRun second = submit(lane, 110, 1, false, host_args(), l0);
+        CallConfig core_swimlane;
+        core_swimlane.enable_core_swimlane = 1;
+        core_swimlane.output_prefix[0] = 'x';
+        ChipRun first = submit(lane, 109, 0, true, host_args(), predecessor_captures ? core_swimlane : CallConfig{});
+        ChipRun second = submit(lane, 110, 1, false, host_args(), core_swimlane);
         second.activate();
 
         EXPECT_EQ(g_diagnostic_queries, predecessor_captures ? 1 : 0);
@@ -1771,9 +1771,9 @@ TEST(ChipRunLaneCallerBuffersTest, AFailedBorrowLeavesNoQueuedRunBehind) {
     worker.finalize();
 }
 
-class L0CaptureFailureTest : public testing::TestWithParam<int> {};
+class CoreSwimlaneCaptureFailureTest : public testing::TestWithParam<int> {};
 
-TEST_P(L0CaptureFailureTest, ReleasesBuffersAndAllowsNextRun) {
+TEST_P(CoreSwimlaneCaptureFailureTest, ReleasesBuffersAndAllowsNextRun) {
     ChipWorker worker;
     prime_worker(worker);
     prime_caller_buffers(worker);
@@ -1791,7 +1791,7 @@ TEST_P(L0CaptureFailureTest, ReleasesBuffersAndAllowsNextRun) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    OrdinaryWorker, L0CaptureFailureTest,
+    OrdinaryWorker, CoreSwimlaneCaptureFailureTest,
     testing::Values(SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION, SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_PUBLICATION)
 );
 

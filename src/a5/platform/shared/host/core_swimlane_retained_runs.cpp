@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "host/l0_retained_runs.h"
+#include "host/core_swimlane_retained_runs.h"
 
 #include <algorithm>
 #include <chrono>
@@ -18,15 +18,15 @@
 #include "runtime_status/error_codes.h"
 #include "host/profiling_copy.h"
 
-L0RetainedRuns::~L0RetainedRuns() {
+CoreSwimlaneRetainedRuns::~CoreSwimlaneRetainedRuns() {
     // The runner normally finishes while the ACL context and allocator are live.
     stop_for_device_failure();
     discard_backing();
 }
 
-int L0RetainedRuns::initialize(
-    bool retain, int device_id, int core_count, uint64_t register_table, L0CaptureCollector::Alloc alloc,
-    L0CaptureCollector::Free free, std::function<int()> bind_thread, std::function<void()> notify_credit,
+int CoreSwimlaneRetainedRuns::initialize(
+    bool retain, int device_id, int core_count, uint64_t register_table, CoreSwimlaneCollector::Alloc alloc,
+    CoreSwimlaneCollector::Free free, std::function<int()> bind_thread, std::function<void()> notify_credit,
     std::function<int(void *)> stop_live
 ) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -52,7 +52,7 @@ int L0RetainedRuns::initialize(
     notify_credit_ = std::move(notify_credit);
     stop_live_ = std::move(stop_live);
     try {
-        if (retain) writer_ = std::thread(&L0RetainedRuns::writer_loop, this);
+        if (retain) writer_ = std::thread(&CoreSwimlaneRetainedRuns::writer_loop, this);
     } catch (const std::system_error &) {
         channels_.reset();
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -61,22 +61,22 @@ int L0RetainedRuns::initialize(
     return 0;
 }
 
-void L0RetainedRuns::request_stop_for_device_failure() noexcept {
+void CoreSwimlaneRetainedRuns::request_stop_for_device_failure() noexcept {
     if (enabled_.load()) {
         poisoned_.store(true);
         changed_.notify_all();
     }
 }
 
-bool L0RetainedRuns::can_admit() const {
+bool CoreSwimlaneRetainedRuns::can_admit() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return channels_ && channels_->active() && retained_ && !stopping_ && !poisoned();
 }
 
-int L0RetainedRuns::validate_ring_size(uint32_t requested_mib) const {
+int CoreSwimlaneRetainedRuns::validate_ring_size(uint32_t requested_mib) const {
     if (requested_mib == 0) return 0;
     const uint32_t resident_mib = ring_size_mib_.load();
-    if (!L0RingSize{requested_mib}.valid() || (resident_mib != 0 && requested_mib != resident_mib)) {
+    if (!CoreSwimlaneRingSize{requested_mib}.valid() || (resident_mib != 0 && requested_mib != resident_mib)) {
         LOG_ERROR(
             "Core Swimlane ring size request %u MiB is invalid for the current session (resident size %u MiB)",
             requested_mib, resident_mib
@@ -88,7 +88,7 @@ int L0RetainedRuns::validate_ring_size(uint32_t requested_mib) const {
 
 static constexpr uint64_t kBaseWindow = UINT64_C(1) << 32;
 
-L0RingPairLayout::L0RingPairLayout(L0RingSize size, int core_count) :
+CoreSwimlaneRingPairLayout::CoreSwimlaneRingPairLayout(CoreSwimlaneRingSize size, int core_count) :
     capacity_(size.capacity()),
     core_count_(core_count) {
     if (!size.valid() || core_count <= 0 || core_count > PLATFORM_MAX_CORES) return;
@@ -104,7 +104,7 @@ L0RingPairLayout::L0RingPairLayout(L0RingSize size, int core_count) :
     bytes_ = 2 * bank + (stride_ ? stride_ - bank : adjacent_padding);
 }
 
-bool L0RingPairLayout::place(uintptr_t base, Banks &rings) const {
+bool CoreSwimlaneRingPairLayout::place(uintptr_t base, Banks &rings) const {
     if (!bytes_ || bytes_ > UINTPTR_MAX || base > UINTPTR_MAX - bytes_) return false;
     uint64_t offset = 0;
     for (auto &bank : rings) {
@@ -124,10 +124,10 @@ bool L0RingPairLayout::place(uintptr_t base, Banks &rings) const {
     return true;
 }
 
-int L0RetainedRuns::reserve_slots(L0RingSize size) {
-    L0RingPairLayout::Banks rings;
+int CoreSwimlaneRetainedRuns::reserve_slots(CoreSwimlaneRingSize size) {
+    CoreSwimlaneRingPairLayout::Banks rings;
     if (retained_) {
-        const L0RingPairLayout layout(size, core_count_);
+        const CoreSwimlaneRingPairLayout layout(size, core_count_);
         if (!layout.bytes() || layout.bytes() > SIZE_MAX) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
         const int rc = alloc_(static_cast<size_t>(layout.bytes()), ring_pair_arena_);
         if (rc != 0) {
@@ -142,7 +142,7 @@ int L0RetainedRuns::reserve_slots(L0RingSize size) {
             return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
         }
     }
-    L0ExecutionControl control{};
+    CoreSwimlaneExecutionControl control{};
     control.slot_count = retained_ ? static_cast<uint32_t>(slots_.size()) : 1;
     control.continuous = retained_;
     control.incremental_copy = 1;
@@ -168,13 +168,13 @@ int L0RetainedRuns::reserve_slots(L0RingSize size) {
     }
     void *address = nullptr;
     int rc = alloc_(sizeof(control), address);
-    control_ = static_cast<L0ExecutionControl *>(address);
+    control_ = static_cast<CoreSwimlaneExecutionControl *>(address);
     if (rc == 0) rc = profiling_copy_to_device(control_, &control, sizeof(control));
     if (rc != 0 && rc != SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE) poisoned_.store(true);
     return rc;
 }
 
-void L0RetainedRuns::release_backing(bool abandon) {
+void CoreSwimlaneRetainedRuns::release_backing(bool abandon) {
     if (control_ && !abandon) {
         if (poisoned() || free_(control_) != 0) {
             poisoned_.store(true);
@@ -202,19 +202,19 @@ void L0RetainedRuns::release_backing(bool abandon) {
     ring_pair_arena_ = nullptr;
 }
 
-void L0RetainedRuns::discard_backing() {
+void CoreSwimlaneRetainedRuns::discard_backing() {
     if (channels_) channels_->close(true);
     release_backing(true);
 }
 
-void L0RetainedRuns::pause_idle_readers() {
+void CoreSwimlaneRetainedRuns::pause_idle_readers() {
     if (!pending_.empty()) return;
     for (auto &slot : slots_) {
         if (slot.collector && slot.phase == Phase::Free) slot.collector->request_live_drain_pause();
     }
 }
 
-int L0RetainedRuns::run_begin(
+int CoreSwimlaneRetainedRuns::run_begin(
     uint64_t recording_key, const std::string &output_prefix, uint32_t requested_mib, uint64_t *control_addr
 ) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -224,7 +224,7 @@ int L0RetainedRuns::run_begin(
     }
     if (int rc = validate_ring_size(requested_mib); rc != 0) return rc;
     const bool first_run = !channels_->active();
-    const L0RingSize first_size{requested_mib == 0 ? L0RingSize::kDefaultMiB : requested_mib};
+    const CoreSwimlaneRingSize first_size{requested_mib == 0 ? CoreSwimlaneRingSize::kDefaultMiB : requested_mib};
     int rc = 0;
     try {
         if (first_run) {
@@ -255,7 +255,7 @@ int L0RetainedRuns::run_begin(
     return 0;
 }
 
-int L0RetainedRuns::submit_warmup(const std::function<int(uint64_t)> &submit, bool &submitted) {
+int CoreSwimlaneRetainedRuns::submit_warmup(const std::function<int(uint64_t)> &submit, bool &submitted) {
     std::lock_guard<std::mutex> lock(mutex_);
     submitted = false;
     if (!control_ || stopping_ || poisoned()) return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -268,7 +268,7 @@ int L0RetainedRuns::submit_warmup(const std::function<int(uint64_t)> &submit, bo
     return rc;
 }
 
-void L0RetainedRuns::release(Slot &slot) {
+void CoreSwimlaneRetainedRuns::release(Slot &slot) {
     slot.recording_key = 0;
     slot.execution_sequence = 0;
     slot.output_prefix.clear();
@@ -277,21 +277,21 @@ void L0RetainedRuns::release(Slot &slot) {
     changed_.notify_all();
 }
 
-bool L0RetainedRuns::withdraw(uint64_t recording_key) {
+bool CoreSwimlaneRetainedRuns::withdraw(uint64_t recording_key) {
     std::lock_guard<std::mutex> lock(mutex_);
     pending_.erase(recording_key);
     pause_idle_readers();
     return !poisoned();
 }
 
-int L0RetainedRuns::publish(Slot &slot) {
+int CoreSwimlaneRetainedRuns::publish(Slot &slot) {
     if (poisoned()) return PTO_RUNTIME_ERR_INVALID_STATE;
     return slot.collector->collect_device_slot(
         slot.execution_sequence, slot.recording_key, slot.output_prefix, *channels_, retained_, &poisoned_
     );
 }
 
-int L0RetainedRuns::return_credit(Slot &slot) {
+int CoreSwimlaneRetainedRuns::return_credit(Slot &slot) {
     if (!pending_.empty() && !stopping_) slot.collector->resume_live_drain();
     auto &credit = control_->credits[&slot - slots_.data()];
     const uint64_t sequence = slot.execution_sequence;
@@ -300,7 +300,7 @@ int L0RetainedRuns::return_credit(Slot &slot) {
     return rc;
 }
 
-int L0RetainedRuns::run_close(
+int CoreSwimlaneRetainedRuns::run_close(
     uint64_t recording_key, bool device_execution_complete, const DfxExecutionEndRecord *end
 ) {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -358,7 +358,7 @@ int L0RetainedRuns::run_close(
     return rc != 0 && !poisoned() ? SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_PUBLICATION : rc;
 }
 
-L0RetainedRuns::Slot *L0RetainedRuns::next_job() {
+CoreSwimlaneRetainedRuns::Slot *CoreSwimlaneRetainedRuns::next_job() {
     Slot *next = nullptr;
     for (auto &slot : slots_) {
         if (slot.phase == Phase::Queued && (!next || slot.close_sequence < next->close_sequence)) next = &slot;
@@ -366,7 +366,7 @@ L0RetainedRuns::Slot *L0RetainedRuns::next_job() {
     return next;
 }
 
-void L0RetainedRuns::writer_loop() {
+void CoreSwimlaneRetainedRuns::writer_loop() {
     bool bound = false;
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
@@ -405,7 +405,7 @@ void L0RetainedRuns::writer_loop() {
     }
 }
 
-bool L0RetainedRuns::flush(int timeout_ms, std::string *error) {
+bool CoreSwimlaneRetainedRuns::flush(int timeout_ms, std::string *error) {
     std::unique_lock<std::mutex> lock(mutex_);
     const uint64_t through = close_sequence_;
     const auto done = [&] {
@@ -428,7 +428,7 @@ bool L0RetainedRuns::flush(int timeout_ms, std::string *error) {
     return true;
 }
 
-void L0RetainedRuns::stop_workers(std::unique_lock<std::mutex> &lock) {
+void CoreSwimlaneRetainedRuns::stop_workers(std::unique_lock<std::mutex> &lock) {
     stopping_ = true;
     changed_.notify_all();
     lock.unlock();
@@ -440,14 +440,14 @@ void L0RetainedRuns::stop_workers(std::unique_lock<std::mutex> &lock) {
     }
 }
 
-void L0RetainedRuns::stop_for_device_failure() {
+void CoreSwimlaneRetainedRuns::stop_for_device_failure() {
     std::lock_guard<std::mutex> finish_lock(finish_mutex_);
     std::unique_lock<std::mutex> lock(mutex_);
     poisoned_.store(true);
     stop_workers(lock);
 }
 
-void L0RetainedRuns::abandon_after_device_reset() {
+void CoreSwimlaneRetainedRuns::abandon_after_device_reset() {
     std::lock_guard<std::mutex> finish_lock(finish_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
     // The runner joined the publication writer and live readers before reset. The old device addresses are now stale.
@@ -458,7 +458,7 @@ void L0RetainedRuns::abandon_after_device_reset() {
     failed_sequence_ = 0;
 }
 
-int L0RetainedRuns::finish() {
+int CoreSwimlaneRetainedRuns::finish() {
     std::lock_guard<std::mutex> finish_lock(finish_mutex_);
     std::unique_lock<std::mutex> lock(mutex_);
     stop_workers(lock);
@@ -493,7 +493,7 @@ int L0RetainedRuns::finish() {
     return rc;
 }
 
-void L0RetainedRuns::clear_session() {
+void CoreSwimlaneRetainedRuns::clear_session() {
     channels_.reset();
     for (auto &slot : slots_)
         release(slot);

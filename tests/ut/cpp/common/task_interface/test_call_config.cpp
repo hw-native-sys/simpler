@@ -46,7 +46,7 @@ TEST(RuntimeEnv, DefaultsAreUnset) {
     EXPECT_NO_THROW(env.validate());
 }
 
-TEST(CallConfig, L0RingSizeFitsThePerCoreByteLength) {
+TEST(CallConfig, CoreSwimlaneRingSizeFitsThePerCoreByteLength) {
     CallConfig cfg;
     EXPECT_EQ(cfg.core_swimlane_ring_size_mib, 0);
     for (int32_t size : {0, 128, 4095}) {

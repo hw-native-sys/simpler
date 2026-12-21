@@ -42,7 +42,7 @@
 
 #include "common/dma_workspace.h"
 #include "common/launch_entry_args.h"
-#include "l0_profiling.h"
+#include "core_swimlane_profiling.h"
 
 inline constexpr bool PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT = true;
 
@@ -137,7 +137,7 @@ struct KernelArgs {
     uint32_t enable_profiling_flag{0};  // Profiling umbrella bitmask; dump_args|chip_swimlane|pmu|dep_gen|scope_stats
     // Keep the common 256-byte header span; runtime-specific information
     // is carried only by DeviceRuntimeLaunchDesc.
-    uint64_t l0_execution_control{0};  // Core Swimlane ring pool in GM.
+    uint64_t core_swimlane_execution_control{0};  // Core Swimlane ring pool in GM.
     // Collector-owned routing key shared by every execution of one recording.
     uint64_t dfx_recording_key{0};
     uint64_t dfx_execution_control{0};
@@ -257,7 +257,7 @@ inline void fill_arch_launch_args(AicoreLaunchArgs &args, const KernelArgs &k_ar
  * Uploaded at worker init via `simpler_aicpu_init`, before any
  * register_callable/exec launch. The resident AICPU SO keeps the configuration,
  * including the SDMA address, across task launches.
- * An L0 capture request uses l0_capture and leaves these device settings untouched.
+ * A Core Swimlane capture request uses core_swimlane_capture and leaves these device settings untouched.
  *
  * `regs` is intentionally NOT here. The host owns the per-core register table
  * per device context, but on a5 the table is also read by the AICore
@@ -272,8 +272,9 @@ struct InitArgs {
     // indexed by DmaWorkspaceKind; 0 = that engine unavailable.
     uint64_t dma_workspace_addr[DMA_WORKSPACE_KIND_COUNT]{};
     // A nonzero core_count selects sampler configuration and leaves device init state unchanged.
-    L0ConfigArgs l0_capture{};
+    CoreSwimlaneConfigArgs core_swimlane_capture{};
 };
+static_assert(std::is_trivially_copyable_v<InitArgs> && std::is_standard_layout_v<InitArgs>);
 
 struct AicpuTopologyQueryResult {
     int32_t occupy_rc{-1};

@@ -299,7 +299,7 @@ inline double cycles_to_us(uint64_t cycles) {
 #define SIMPLER_DFX_FLAG_PMU (1u << 2)
 #define SIMPLER_DFX_FLAG_DEP_GEN (1u << 3)
 #define SIMPLER_DFX_FLAG_SCOPE_STATS (1u << 4)
-#define SIMPLER_DFX_FLAG_L0_SWIMLANE (1u << 6)
+#define SIMPLER_DFX_FLAG_CORE_SWIMLANE (1u << 6)
 #define SIMPLER_GET_DFX_FLAG(flags, bit) ((((uint32_t)(flags)) & ((uint32_t)(bit))) != 0u)
 #define SIMPLER_SET_DFX_FLAG(flags, bit) ((flags) |= (uint32_t)(bit))
 #define SIMPLER_CLEAR_DFX_FLAG(flags, bit) ((flags) &= ~((uint32_t)(bit)))

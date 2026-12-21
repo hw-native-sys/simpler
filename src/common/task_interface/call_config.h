@@ -130,7 +130,7 @@ struct alignas(uint64_t) CallConfig {
         outer_calendar_hash = 0;
     }
 
-    // The L0 sampler's byte-length register is uint32_t.
+    // The Core Swimlane sampler's byte-length register is uint32_t.
     static constexpr int32_t kMaxCoreSwimlaneRingSizeMiB = UINT32_MAX >> 20;
     static constexpr int32_t kCalendarPgoDefault = 0;
     static constexpr int32_t kCalendarPgoGraphOnly = 1;

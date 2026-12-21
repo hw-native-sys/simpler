@@ -126,7 +126,7 @@ public:
     // Orchestrator threads (core_trackers_[thread_idx].core_num() == 0) are a no-op.
     int32_t shutdown(int32_t thread_idx);
 
-    bool snapshot_retired_l0_cores(const Runtime &runtime) const;
+    bool snapshot_retired_core_swimlane(const Runtime &runtime) const;
     void checkpoint_core_swimlane_partition(int32_t thread_idx) const;
 
     // Claim each core independently; requests for unpublished cores stay pending.
@@ -263,7 +263,7 @@ private:
 
 #if SIMPLER_DFX
     // Dispatch timestamps occupy the last 16 bytes of the 64-byte CoreExecState.
-    // The handshake stores physical IDs separately for PMU and L0.
+    // The handshake stores physical IDs separately for PMU and Core Swimlane.
     uint32_t physical_core_ids_[RUNTIME_MAX_WORKER]{};
 #endif
 

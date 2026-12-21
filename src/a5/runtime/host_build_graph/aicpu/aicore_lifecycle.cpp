@@ -31,7 +31,7 @@
 #include "aicpu/dfx_execution_aicpu.h"
 #include "aicpu/platform_regs.h"
 #include "aicpu/pmu_collector_aicpu.h"
-#include "common/l0_profiling.h"
+#include "common/core_swimlane_profiling.h"
 #include "common/memory_barrier.h"
 #include "common/unified_log.h"
 #include "runtime.h"
@@ -457,11 +457,11 @@ int32_t AicoreLifecycle::initialize_pmu(Runtime *runtime) {
 // The calendar leader publishes this after validating all reports and making
 // the topology and reset dependency counters visible. Only this leader writes START.
 void AicoreLifecycle::publish_lifecycle_start() {
-    if (is_l0_swimlane_enabled()) {
+    if (is_core_swimlane_enabled()) {
         for (int32_t i = 0; i < core_count_; ++i) {
             const auto &core = cores_[i];
-            l0_live_capture_note_core_type(core.physical_core_id, core.core_type == CoreType::AIC);
-            l0_live_capture_task_start(core.physical_core_id);
+            core_swimlane_note_core_type(core.physical_core_id, core.core_type == CoreType::AIC);
+            core_swimlane_task_start(core.physical_core_id);
         }
     }
     started_.store(true, std::memory_order_release);
@@ -646,7 +646,7 @@ bool AicoreLifecycle::settle_run_diagnostics(Runtime *runtime, bool graph_comple
         );
         return false;
     }
-    if (is_l0_swimlane_enabled()) simpler_aicpu_l0_snapshot();
+    if (is_core_swimlane_enabled()) simpler_aicpu_core_swimlane_snapshot();
     if (is_dump_args_enabled()) {
         for (int32_t thread = 0; thread < aicpu_thread_num_; ++thread) {
             dump_args_flush(thread);

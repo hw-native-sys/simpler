@@ -37,7 +37,7 @@ def decoder_library(tmp_path_factory):
             "-fPIC",
             f"-I{root / 'src/a5/platform/include'}",
             f"-I{root / 'src/common/platform/include'}",
-            str(root / "src/a5/platform/shared/host/l0_trace_records.cpp"),
+            str(root / "src/a5/platform/shared/host/core_swimlane_trace_records.cpp"),
             "-o",
             str(library),
         ],

@@ -6131,7 +6131,7 @@ bool DeviceRunnerBase::every_enabled_owner_can_admit(
     // bank *left*, on the other hand, waits: this is a decline for this round
     // only, re-asked next round, and the banks come back as the runs ahead of
     // it report.
-    if (dfx.core_swimlane_enabled() && !l0_can_admit_joined_run()) {
+    if (dfx.core_swimlane_enabled() && !core_swimlane_can_admit_joined_run()) {
         *declined_by = "Core Swimlane capture has no available retained buffer";
         return false;
     }
@@ -6400,7 +6400,7 @@ bool DeviceRunnerBase::withdraw_unlaunched_collectors_for_run(
     // it or is fatal answers no. The caller needs the distinction because only
     // the first is a restoration of what every waiter already saw.
     dfx_execution_.cancel(recording_key);
-    bool restored = !dfx.core_swimlane_enabled() || withdraw_l0_run(recording_key);
+    bool restored = !dfx.core_swimlane_enabled() || withdraw_core_swimlane_run(recording_key);
     if (dfx.pmu_enabled && pmu_collector_.retains_runs() && !pmu_collector_.recorded_window_open(recording_key)) {
         // Nothing may escape a rollback path, for the reason given below. A
         // throw is not a proof of release, so it settles the way a refusal does.
@@ -6477,7 +6477,7 @@ int DeviceRunnerBase::flush_diagnostics(int timeout_ms, std::string *error) {
     std::string scope_stats_error;
     std::string dep_gen_error;
     std::string host_graph_error;
-    std::string l0_error;
+    std::string core_swimlane_error;
     const bool drained = dfx_execution_.flush(remaining_ms());
     const char *transport_error = dfx_execution_.error();
     const std::string execution_error =
@@ -6519,12 +6519,13 @@ int DeviceRunnerBase::flush_diagnostics(int timeout_ms, std::string *error) {
     if (!host_graph_exporter_.flush_retained_runs(remaining_ms(), &host_graph_error)) {
         ok = false;
     }
-    if (!flush_l0_runs(remaining_ms(), &l0_error)) ok = false;
+    if (!flush_core_swimlane_runs(remaining_ms(), &core_swimlane_error)) ok = false;
     if (ok) return 0;
     if (error != nullptr) {
         *error = swimlane_error;
         for (const std::string &part :
-             {execution_error, dump_error, pmu_error, scope_stats_error, dep_gen_error, host_graph_error, l0_error}) {
+             {execution_error, dump_error, pmu_error, scope_stats_error, dep_gen_error, host_graph_error,
+              core_swimlane_error}) {
             if (part.empty()) continue;
             if (!error->empty()) *error += "; ";
             *error += part;

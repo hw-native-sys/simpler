@@ -106,7 +106,7 @@ TEST(JoinedDiagnosticPairTest, SwimlaneOffOnBothSidesConstrainsNothing) {
         << "a scope-stats-only pair was refused for a swimlane neither run asked for";
 }
 
-TEST(JoinedDiagnosticPairTest, L0RequiresMatchingSettingsForBothRuns) {
+TEST(JoinedDiagnosticPairTest, CoreSwimlaneRequiresMatchingSettingsForBothRuns) {
     DfxRunConfig settings;
     const auto off = JoinedDiagnosticRun::from(settings, 0);
     settings.enable_core_swimlane = true;

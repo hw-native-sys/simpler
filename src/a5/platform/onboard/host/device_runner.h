@@ -61,7 +61,7 @@
 #include "runtime.h"
 #include "aicpu_topology_probe.h"
 #include "aicpu_launch_state_cache.h"
-#include "host/l0_retained_runs.h"
+#include "host/core_swimlane_retained_runs.h"
 
 // KernelArgsHelper is defined in
 // src/common/platform/onboard/host/device_runner_helpers.h (included above).
@@ -114,7 +114,7 @@ public:
     int retire_completed_execution(ActiveExecution &active) override;
     DrainOutcome drain_execution(ActiveExecution &active) override;
     bool can_accept_run() const override {
-        return !device_unusable_.load(std::memory_order_acquire) && !l0_runs_.poisoned();
+        return !device_unusable_.load(std::memory_order_acquire) && !core_swimlane_runs_.poisoned();
     }
 
     /**
@@ -221,17 +221,19 @@ private:
     int prepare_kernel_arch_context(rtStream_t control_stream) override;
     int release_arch_context_resources(bool abandon_device_resources) override;
     LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override;
-    int validate_l0_ring_size(uint32_t requested_mib) const override {
-        return l0_runs_.validate_ring_size(requested_mib);
+    int validate_core_swimlane_ring_size(uint32_t requested_mib) const override {
+        return core_swimlane_runs_.validate_ring_size(requested_mib);
     }
-    int start_l0_capture(PreparedExecution &prepared);
-    bool l0_can_admit_joined_run() const override { return l0_runs_.can_admit(); }
-    bool withdraw_l0_run(uint64_t recording_key) noexcept override;
-    bool flush_l0_runs(int timeout_ms, std::string *error) override { return l0_runs_.flush(timeout_ms, error); }
-    int launch_l0_payload(rtStream_t stream, const L0ConfigArgs &config);
-    int warmup_l0_sampler(rtStream_t stream, LaunchProgressSink &sink);
-    int stop_l0_session(void *ack);
-    int close_l0_run(
+    int start_core_swimlane_capture(PreparedExecution &prepared);
+    bool core_swimlane_can_admit_joined_run() const override { return core_swimlane_runs_.can_admit(); }
+    bool withdraw_core_swimlane_run(uint64_t recording_key) noexcept override;
+    bool flush_core_swimlane_runs(int timeout_ms, std::string *error) override {
+        return core_swimlane_runs_.flush(timeout_ms, error);
+    }
+    int launch_core_swimlane_payload(rtStream_t stream, const CoreSwimlaneConfigArgs &config);
+    int warmup_core_swimlane_sampler(rtStream_t stream, LaunchProgressSink &sink);
+    int stop_core_swimlane_session(void *ack);
+    int close_core_swimlane_run(
         PreparedExecution &prepared, bool device_execution_complete, const DfxExecutionEndRecord *end
     ) noexcept;
     int teardown_collectors_after_run(PreparedExecution &prepared, bool device_execution_complete);
@@ -256,7 +258,7 @@ private:
     // dep_gen collector — captures orchestrator submit_task inputs for
     // offline replay. a5-specific (the base keeps dep_gen as a virtual hook).
     DepGenCollector dep_gen_collector_;
-    L0RetainedRuns l0_runs_;
+    CoreSwimlaneRetainedRuns core_swimlane_runs_;
 
     // `query_max_block_dim`, `validate_block_dim`, `ensure_aicpu_runtime_registered`,
     // `configure_aicore_op_timeout`, and `validate_active_callable` are inherited

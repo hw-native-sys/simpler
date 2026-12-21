@@ -10,7 +10,7 @@
  */
 
 #include "host/dfx_execution_publish.h"
-#include "host/l0_capture_collector.h"
+#include "host/core_swimlane_collector.h"
 
 #include "common/dfx_execution.h"
 
@@ -42,26 +42,27 @@
 #include "host/raii_scope_guard.h"
 
 static_assert(
-    (static_cast<uint64_t>(CallConfig::kMaxCoreSwimlaneRingSizeMiB) << 20) + L0_DFX_TAIL_HEADROOM_BYTES <= UINT32_MAX
+    (static_cast<uint64_t>(CallConfig::kMaxCoreSwimlaneRingSizeMiB) << 20) + CORE_SWIMLANE_TAIL_HEADROOM_BYTES <=
+    UINT32_MAX
 );
 
-bool L0RingSize::valid() const { return mib > 0 && mib <= CallConfig::kMaxCoreSwimlaneRingSizeMiB; }
+bool CoreSwimlaneRingSize::valid() const { return mib > 0 && mib <= CallConfig::kMaxCoreSwimlaneRingSizeMiB; }
 
-static constexpr std::array<unsigned int, 6> kL0MonitoredClusters = {0, 9, 17, 18, 27, 35};
-static constexpr unsigned int kL0ChannelFirst = 11;
-static constexpr unsigned int kL0SubCoresPerCluster = 3;
+static constexpr std::array<unsigned int, 6> kCoreSwimlaneMonitoredClusters = {0, 9, 17, 18, 27, 35};
+static constexpr unsigned int kCoreSwimlaneChannelFirst = 11;
+static constexpr unsigned int kCoreSwimlaneSubCoresPerCluster = 3;
 
-struct L0BiuPerfUserData {
+struct CoreSwimlaneBiuPerfUserData {
     uint32_t header_size;
     uint32_t mode;
     uint32_t sub_core;
     uint32_t cluster;
 };
-static_assert(sizeof(L0BiuPerfUserData) == 16);
+static_assert(sizeof(CoreSwimlaneBiuPerfUserData) == 16);
 
-L0CaptureSession::~L0CaptureSession() { reset(); }
+CoreSwimlaneSession::~CoreSwimlaneSession() { reset(); }
 
-int L0CaptureChannels::open(int device_id) {
+int CoreSwimlaneChannels::open(int device_id) {
     if (device_id < 0 || channels_unresolved_) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (active()) return logical_device_id_ == device_id ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
     logical_device_id_ = device_id;
@@ -72,8 +73,8 @@ int L0CaptureChannels::open(int device_id) {
     return stop_rc == 0 ? rc : stop_rc;
 }
 
-int L0CaptureChannels::start_channels() {
-    channels_started_.reserve(kL0MonitoredClusters.size() * kL0SubCoresPerCluster);
+int CoreSwimlaneChannels::start_channels() {
+    channels_started_.reserve(kCoreSwimlaneMonitoredClusters.size() * kCoreSwimlaneSubCoresPerCluster);
     hal_handle_ = dlopen("libascend_hal.so", RTLD_NOW | RTLD_LOCAL);
     if (hal_handle_ == nullptr) {
         LOG_ERROR("Core Swimlane: dlopen(libascend_hal.so) failed: %s", dlerror());
@@ -100,16 +101,18 @@ int L0CaptureChannels::start_channels() {
         aic_frequency_hz_ = frequency_hz(MODULE_TYPE_AICORE);
         aiv_frequency_hz_ = frequency_hz(MODULE_TYPE_VECTOR_CORE);
     }
-    for (size_t group = 0; group < kL0MonitoredClusters.size(); ++group) {
-        for (unsigned int sub = 0; sub < kL0SubCoresPerCluster; ++sub) {
-            L0BiuPerfUserData user{sizeof(L0BiuPerfUserData), 0, sub, kL0MonitoredClusters[group]};
+    for (size_t group = 0; group < kCoreSwimlaneMonitoredClusters.size(); ++group) {
+        for (unsigned int sub = 0; sub < kCoreSwimlaneSubCoresPerCluster; ++sub) {
+            CoreSwimlaneBiuPerfUserData user{
+                sizeof(CoreSwimlaneBiuPerfUserData), 0, sub, kCoreSwimlaneMonitoredClusters[group]
+            };
             prof_start_para para{};
             para.channel_type = static_cast<PROF_CHANNEL_TYPE>(0);
             para.sample_period = 0;
             para.real_time = 1;
             para.user_data = &user;
             para.user_data_size = sizeof(user);
-            const unsigned int channel = kL0ChannelFirst + group * kL0SubCoresPerCluster + sub;
+            const unsigned int channel = kCoreSwimlaneChannelFirst + group * kCoreSwimlaneSubCoresPerCluster + sub;
             const int rc = prof_start_(static_cast<unsigned int>(hal_device_id_), channel, &para);
             if (rc != 0) {
                 LOG_ERROR("Core Swimlane: prof_drv_start channel=%u failed: %d", channel, rc);
@@ -121,7 +124,7 @@ int L0CaptureChannels::start_channels() {
     return 0;
 }
 
-int L0CaptureChannels::close(bool abandon) noexcept {
+int CoreSwimlaneChannels::close(bool abandon) noexcept {
     int result = 0;
     if (abandon && !channels_started_.empty()) channels_unresolved_ = true;
     if (!channels_unresolved_ && prof_stop_ != nullptr) {
@@ -147,7 +150,7 @@ int L0CaptureChannels::close(bool abandon) noexcept {
     return result;
 }
 
-int L0CaptureSession::reset(bool abandon) noexcept {
+int CoreSwimlaneSession::reset(bool abandon) noexcept {
     int rc = 0;
     if (!abandon && !device_io_failed_ && free_) {
         const auto release = [&](void *ptr) {
@@ -174,8 +177,9 @@ int L0CaptureSession::reset(bool abandon) noexcept {
     return rc;
 }
 
-int L0CaptureSession::reserve(
-    int device_id, int core_count, L0RingSize size, Alloc alloc, Free free, const std::vector<void *> *paired_rings
+int CoreSwimlaneSession::reserve(
+    int device_id, int core_count, CoreSwimlaneRingSize size, Alloc alloc, Free free,
+    const std::vector<void *> *paired_rings
 ) {
     if (!size.valid() || (paired_rings && paired_rings->size() != static_cast<size_t>(core_count)))
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
@@ -216,8 +220,8 @@ int L0CaptureSession::reserve(
 
     const size_t table_bytes = buffers_.size() * sizeof(uint64_t);
     int rc = alloc(table_bytes, addr_table_);
-    if (rc == 0) rc = alloc(buffers_.size() * sizeof(L0CoreRegSnapshot), snapshots_);
-    if (rc == 0) rc = alloc(buffers_.size() * sizeof(L0CoreEndSnapshot), end_snapshots_);
+    if (rc == 0) rc = alloc(buffers_.size() * sizeof(CoreSwimlaneStartSnapshot), snapshots_);
+    if (rc == 0) rc = alloc(buffers_.size() * sizeof(CoreSwimlaneEndSnapshot), end_snapshots_);
     if (rc != 0) return allocation_failed(rc);
     std::vector<uint64_t> addresses;
     addresses.reserve(buffers_.size());
@@ -231,8 +235,8 @@ int L0CaptureSession::reserve(
     return 0;
 }
 
-L0ConfigArgs L0CaptureSession::config_args(uint64_t dfx_shm) const {
-    return L0ConfigArgs{
+CoreSwimlaneConfigArgs CoreSwimlaneSession::config_args(uint64_t dfx_shm) const {
+    return CoreSwimlaneConfigArgs{
         reg_addr_table_,
         reinterpret_cast<uint64_t>(addr_table_),
         reinterpret_cast<uint64_t>(snapshots_),
@@ -242,18 +246,18 @@ L0ConfigArgs L0CaptureSession::config_args(uint64_t dfx_shm) const {
         static_cast<uint32_t>(buffers_.size()),
         ring_size_.length(),
         ring_size_.capacity(),
-        0
+        CORE_SWIMLANE_CONFIG_INITIAL
     };
 }
 
-int L0CaptureSession::read_terminal_snapshot(const std::atomic<bool> *abandon) {
+int CoreSwimlaneSession::read_terminal_snapshot(const std::atomic<bool> *abandon) {
     if (!active() || device_io_failed_ || end_snapshots_ == nullptr || snapshots_ == nullptr) return -1;
     // The config snapshot is read back here, at terminal time, so the config
     // launch itself needs no sync: the config payload has long finished by now.
     if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
     configured_snapshots_.resize(buffers_.size());
     const int config_rc = profiling_copy_from_device(
-        configured_snapshots_.data(), snapshots_, configured_snapshots_.size() * sizeof(L0CoreRegSnapshot)
+        configured_snapshots_.data(), snapshots_, configured_snapshots_.size() * sizeof(CoreSwimlaneStartSnapshot)
     );
     if (config_rc != 0) {
         device_io_failed_ = true;
@@ -262,7 +266,7 @@ int L0CaptureSession::read_terminal_snapshot(const std::atomic<bool> *abandon) {
     if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
     terminal_snapshots_.resize(buffers_.size());
     const int terminal_rc = profiling_copy_from_device(
-        terminal_snapshots_.data(), end_snapshots_, terminal_snapshots_.size() * sizeof(L0CoreEndSnapshot)
+        terminal_snapshots_.data(), end_snapshots_, terminal_snapshots_.size() * sizeof(CoreSwimlaneEndSnapshot)
     );
     if (terminal_rc != 0) {
         terminal_snapshots_.clear();
@@ -271,20 +275,24 @@ int L0CaptureSession::read_terminal_snapshot(const std::atomic<bool> *abandon) {
     return terminal_rc;
 }
 
-bool L0CaptureSession::copied_snapshots(size_t core, L0CoreRegSnapshot &start, L0CoreEndSnapshot &end) const {
+bool CoreSwimlaneSession::copied_snapshots(
+    size_t core, CoreSwimlaneStartSnapshot &start, CoreSwimlaneEndSnapshot &end
+) const {
     if (core >= configured_snapshots_.size() || core >= terminal_snapshots_.size()) return false;
     start = configured_snapshots_[core];
     end = terminal_snapshots_[core];
     return true;
 }
 
-bool L0CaptureSession::terminal_range(size_t core, L0RingRange *range, const CoreSwimlaneCursor *consumed) const {
+bool CoreSwimlaneSession::terminal_range(
+    size_t core, CoreSwimlaneRingRange *range, const CoreSwimlaneCursor *consumed
+) const {
     if (range == nullptr || core >= configured_snapshots_.size() || core >= terminal_snapshots_.size()) return false;
     const auto &start = configured_snapshots_[core];
     const auto &end = terminal_snapshots_[core];
     *range = {};
-    const bool unavailable = l0_slot_unavailable(start);
-    const uint32_t expected = unavailable ? L0_DFX_STATUS_UNAVAILABLE : L0_DFX_STATUS_STAGED;
+    const bool unavailable = core_swimlane_slot_unavailable(start);
+    const uint32_t expected = unavailable ? CORE_SWIMLANE_STATUS_UNAVAILABLE : CORE_SWIMLANE_STATUS_STAGED;
     if (end.reserved != expected) {
         LOG_ERROR("Core Swimlane terminal core=%zu status=%u expected=%u", core, end.reserved, expected);
         return false;
@@ -292,10 +300,10 @@ bool L0CaptureSession::terminal_range(size_t core, L0RingRange *range, const Cor
     if (unavailable) return true;
     if (consumed != nullptr) {
         *range = core_swimlane_gm_ring_range(consumed->wptr, end.wptr, ring_size_.length(), ring_size_.capacity());
-    } else if (start.preflight_status == L0_DFX_PREFLIGHT_LIVE_MEASURED) {
+    } else if (start.preflight_status == CORE_SWIMLANE_PREFLIGHT_LIVE_MEASURED) {
         *range = core_swimlane_gm_ring_range(start.initial_wptr, end.wptr, ring_size_.length(), ring_size_.capacity());
     } else {
-        *range = l0_plan_ring_range(
+        *range = core_swimlane_plan_ring_range(
             start.initial_wptr, start.initial_samp_wrt, end.samp_wrt, end.wptr, ring_size_.length(),
             ring_size_.capacity()
         );
@@ -305,12 +313,12 @@ bool L0CaptureSession::terminal_range(size_t core, L0RingRange *range, const Cor
 
 // Device address from a device base pointer plus a byte offset, without
 // dereferencing device memory on the host.
-static inline const volatile void *l0_device_offset(const void *base, size_t off) {
+static inline const volatile void *core_swimlane_device_offset(const void *base, size_t off) {
     return reinterpret_cast<const volatile void *>(reinterpret_cast<uintptr_t>(base) + off);
 }
 
-int L0CaptureCollector::reserve_slot(
-    int device_id, int core_count, L0RingSize size, Alloc alloc_cb, Free free_cb,
+int CoreSwimlaneCollector::reserve_slot(
+    int device_id, int core_count, CoreSwimlaneRingSize size, Alloc alloc_cb, Free free_cb,
     const std::vector<void *> *paired_rings
 ) {
     std::lock_guard<std::mutex> lock(capture_mutex_);
@@ -326,7 +334,7 @@ int L0CaptureCollector::reserve_slot(
         free_ = std::move(free_cb);
         rc = session_.reserve(device_id, core_count, size, alloc_cb, free_, paired_rings);
         if (rc == 0) {
-            shm_size_ = l0_dfx_data_size(static_cast<uint32_t>(core_count));
+            shm_size_ = core_swimlane_data_size(static_cast<uint32_t>(core_count));
             shm_host_.reset(static_cast<uint8_t *>(simpler::platform::aligned_host_alloc(shm_size_)));
             rc = shm_host_ ? alloc_cb(shm_size_, shm_dev_) : SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
             if (rc == 0) return 0;
@@ -342,7 +350,7 @@ int L0CaptureCollector::reserve_slot(
     return release_rc != 0 ? release_rc : rc;
 }
 
-int L0CaptureCollector::initialize_device_slot(uint64_t register_table, L0ConfigArgs &config) {
+int CoreSwimlaneCollector::initialize_device_slot(uint64_t register_table, CoreSwimlaneConfigArgs &config) {
     std::lock_guard<std::mutex> lock(capture_mutex_);
     if (!session_.active() || device_io_failed()) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (register_table == 0) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
@@ -351,9 +359,9 @@ int L0CaptureCollector::initialize_device_slot(uint64_t register_table, L0Config
     return reset_shm();
 }
 
-int L0CaptureCollector::collect_device_slot(
+int CoreSwimlaneCollector::collect_device_slot(
     uint64_t execution_sequence, uint64_t recording_key, const std::string &output_prefix,
-    const L0CaptureChannels &channels, bool continuous, const std::atomic<bool> *abandon
+    const CoreSwimlaneChannels &channels, bool continuous, const std::atomic<bool> *abandon
 ) {
     std::lock_guard<std::mutex> lock(capture_mutex_);
     if (execution_sequence == 0 || recording_key == 0 || !channels.active() || device_io_failed() ||
@@ -385,24 +393,25 @@ int L0CaptureCollector::collect_device_slot(
     return device_io_failed() && rc == 0 ? PTO_RUNTIME_ERR_INVALID_STATE : rc;
 }
 
-bool L0CaptureCollector::terminal_observed(const L0BufferState &state) const {
+bool CoreSwimlaneCollector::terminal_observed(const CoreSwimlaneBufferState &state) const {
     return continuous_ ? state.run_retired == 1 : state.producer_stopped == 1;
 }
 
-int L0CaptureCollector::collect_retired_buffers(const std::atomic<bool> *abandon) {
+int CoreSwimlaneCollector::collect_retired_buffers(const std::atomic<bool> *abandon) {
     int rc = copy_from_device(shm_host_.get(), shm_dev_, shm_size_, abandon);
     if (rc != 0) return rc;
-    if (reinterpret_cast<const L0DataHeader *>(shm_host_.get())->config.execution_sequence != execution_sequence_) {
+    if (reinterpret_cast<const CoreSwimlaneDataHeader *>(shm_host_.get())->config.execution_sequence !=
+        execution_sequence_) {
         LOG_ERROR("Core Swimlane slot terminal belongs to a different execution");
         return PTO_RUNTIME_ERR_INVALID_STATE;
     }
     // Each fresh per-core terminal belongs to the current metadata slot.
     terminal_pending_ = false;
     for (uint32_t core = 0; core < session_.buffers().size(); ++core) {
-        auto *state = l0_dfx_state(shm_host_.get(), core);
+        auto *state = core_swimlane_buffer_state(shm_host_.get(), core);
         if (!terminal_observed(*state)) terminal_pending_ = true;
-        if (state->core_type != L0_DFX_CORE_TYPE_AIC && state->core_type != L0_DFX_CORE_TYPE_AIV)
-            state->core_type = L0_DFX_CORE_TYPE_UNKNOWN;
+        if (state->core_type != CORE_SWIMLANE_CORE_TYPE_AIC && state->core_type != CORE_SWIMLANE_CORE_TYPE_AIV)
+            state->core_type = CORE_SWIMLANE_CORE_TYPE_UNKNOWN;
     }
     if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
     std::error_code ec;
@@ -430,7 +439,7 @@ int L0CaptureCollector::collect_retired_buffers(const std::atomic<bool> *abandon
     return published && complete ? 0 : PTO_RUNTIME_ERR_INTERNAL;
 }
 
-void L0CaptureCollector::clear_output() {
+void CoreSwimlaneCollector::clear_output() {
     for (auto &prefix : live_)
         prefix = {};
     outputs_.clear();
@@ -442,12 +451,12 @@ void L0CaptureCollector::clear_output() {
     execution_sequence_ = 0;
 }
 
-void L0CaptureCollector::finalize_capture(bool abandon_device_resources) {
+void CoreSwimlaneCollector::finalize_capture(bool abandon_device_resources) {
     std::lock_guard<std::mutex> lock(capture_mutex_);
     if (session_.active() || shm_dev_ != nullptr) release_capture(abandon_device_resources);
 }
 
-int L0CaptureCollector::release_capture(bool abandon_device_resources) {
+int CoreSwimlaneCollector::release_capture(bool abandon_device_resources) {
     stop_live_drain();
     live_.clear();
     const bool abandon =
@@ -462,7 +471,7 @@ int L0CaptureCollector::release_capture(bool abandon_device_resources) {
     return rc;
 }
 
-int L0CaptureCollector::copy_to_device(
+int CoreSwimlaneCollector::copy_to_device(
     volatile void *destination, const void *source, size_t bytes, const std::atomic<bool> *abandon
 ) {
     if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -475,7 +484,7 @@ int L0CaptureCollector::copy_to_device(
     return rc;
 }
 
-int L0CaptureCollector::copy_from_device(
+int CoreSwimlaneCollector::copy_from_device(
     volatile void *destination, const volatile void *source, size_t bytes, const std::atomic<bool> *abandon
 ) {
     if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -488,17 +497,17 @@ int L0CaptureCollector::copy_from_device(
     return rc;
 }
 
-int L0CaptureCollector::reset_shm(const std::atomic<bool> *abandon) {
+int CoreSwimlaneCollector::reset_shm(const std::atomic<bool> *abandon) {
     const auto num_cores = static_cast<uint32_t>(session_.buffers().size());
     std::memset(shm_host_.get(), 0, shm_size_);
-    auto *header = reinterpret_cast<L0DataHeader *>(shm_host_.get());
+    auto *header = reinterpret_cast<CoreSwimlaneDataHeader *>(shm_host_.get());
     header->config = session_.config_args(reinterpret_cast<uint64_t>(shm_dev_));
     for (uint32_t core = 0; core < num_cores; ++core)
-        l0_dfx_state(shm_host_.get(), core)->physical_core_id = core;
+        core_swimlane_buffer_state(shm_host_.get(), core)->physical_core_id = core;
     return copy_to_device(shm_dev_, shm_host_.get(), shm_size_, abandon);
 }
 
-int L0CaptureCollector::initialize_live_drain(
+int CoreSwimlaneCollector::initialize_live_drain(
     const std::function<int()> &bind_thread, const std::atomic<bool> *abandon,
     const std::function<void()> &on_device_failure
 ) {
@@ -568,7 +577,7 @@ int L0CaptureCollector::initialize_live_drain(
     return rc;
 }
 
-void L0CaptureCollector::resume_live_drain() {
+void CoreSwimlaneCollector::resume_live_drain() {
     std::lock_guard<std::mutex> lock(drain_mutex_);
     if (!drain_thread_.joinable() || drain_state_.load() == DrainState::Stopping) return;
     if (drain_state_.load() == DrainState::Active) return;
@@ -576,14 +585,14 @@ void L0CaptureCollector::resume_live_drain() {
     drain_changed_.notify_one();
 }
 
-void L0CaptureCollector::request_live_drain_pause() {
+void CoreSwimlaneCollector::request_live_drain_pause() {
     std::lock_guard<std::mutex> lock(drain_mutex_);
     if (drain_state_.load() != DrainState::Active) return;
     drain_state_.store(DrainState::Pausing);
     drain_changed_.notify_all();
 }
 
-void L0CaptureCollector::pause_live_drain() {
+void CoreSwimlaneCollector::pause_live_drain() {
     // Publication owns the slot until credit return. No run can resume it.
     request_live_drain_pause();
     std::unique_lock<std::mutex> lock(drain_mutex_);
@@ -593,7 +602,7 @@ void L0CaptureCollector::pause_live_drain() {
     });
 }
 
-void L0CaptureCollector::stop_live_drain() {
+void CoreSwimlaneCollector::stop_live_drain() {
     if (!drain_thread_.joinable()) return;
     {
         std::lock_guard<std::mutex> lock(drain_mutex_);
@@ -607,7 +616,7 @@ static bool same_cursor(const CoreSwimlaneCursor &a, const CoreSwimlaneCursor &b
     return a.wptr == b.wptr && a.before == b.before && a.after == b.after;
 }
 
-void L0CaptureCollector::drain_live(const std::atomic<bool> *abandon) {
+void CoreSwimlaneCollector::drain_live(const std::atomic<bool> *abandon) {
     const auto stopping = [&] {
         return drain_state_.load() != DrainState::Active || (abandon && abandon->load()) || device_io_failed();
     };
@@ -617,12 +626,13 @@ void L0CaptureCollector::drain_live(const std::atomic<bool> *abandon) {
     };
     std::vector<uint8_t> bytes;
     // Retirement pauses the reader before reusing this host shadow.
-    auto *observed = l0_dfx_state(shm_host_.get(), 0);
+    auto *observed = core_swimlane_buffer_state(shm_host_.get(), 0);
     bool warned = false;
-    const auto *states = l0_device_offset(shm_dev_, sizeof(L0DataHeader));
+    const auto *states = core_swimlane_device_offset(shm_dev_, sizeof(CoreSwimlaneDataHeader));
     while (!stopping()) {
         try {
-            if (copy_from_device(observed, states, live_.size() * sizeof(L0BufferState), abandon) != 0) return;
+            if (copy_from_device(observed, states, live_.size() * sizeof(CoreSwimlaneBufferState), abandon) != 0)
+                return;
         } catch (...) {
             // A free retained slot can be polling without a run. No offer was
             // consumed, so retry without charging a future run for this failure.
@@ -635,10 +645,10 @@ void L0CaptureCollector::drain_live(const std::atomic<bool> *abandon) {
         for (uint32_t core = 0; core < live_.size() && !stopping(); ++core) {
             const uint32_t sequence = observed[core].offered;
             auto &prefix = live_[core];
-            if (sequence == prefix.sequence || prefix.error != L0_DFX_CAPTURE_OK) continue;
+            if (sequence == prefix.sequence || prefix.error != CORE_SWIMLANE_CAPTURE_OK) continue;
             if (copy_offer(core, sequence, bytes, abandon) != 0) {
                 if ((abandon && abandon->load()) || device_io_failed()) return;
-                if (prefix.error == L0_DFX_CAPTURE_OK) prefix.error = L0_DFX_CAPTURE_RANGE_ERROR;
+                if (prefix.error == CORE_SWIMLANE_CAPTURE_OK) prefix.error = CORE_SWIMLANE_CAPTURE_RANGE_ERROR;
             }
             progressed = true;
         }
@@ -648,7 +658,7 @@ void L0CaptureCollector::drain_live(const std::atomic<bool> *abandon) {
 
 // Generated bytes may be lost before reaching GM. Their excess over copied
 // bytes can grow, but a decrease beyond the counter brackets proves overcopy.
-void L0CaptureCollector::CounterBounds::observe(const CoreSwimlaneCursor &cursor, uint64_t copied) {
+void CoreSwimlaneCollector::CounterBounds::observe(const CoreSwimlaneCursor &cursor, uint64_t copied) {
     // Keep all bounds relative to the cycle of the current before read.
     // Observing the same accepted cursor twice must not count a wrap twice.
     constexpr int64_t modulus = int64_t{1} << 32;
@@ -660,16 +670,17 @@ void L0CaptureCollector::CounterBounds::observe(const CoreSwimlaneCursor &cursor
     if (min_excess > upper - delta) overcopied = true;
 }
 
-int L0CaptureCollector::copy_offer(
+int CoreSwimlaneCollector::copy_offer(
     uint32_t core, uint32_t sequence, std::vector<uint8_t> &bytes, const std::atomic<bool> *abandon
 ) {
     auto &prefix = live_[core];
     if (sequence == 0 || sequence != prefix.sequence + 1) return PTO_RUNTIME_ERR_INVALID_STATE;
     // The first DMA observed publication. The second reads the descriptor after
     // publication; the producer keeps it immutable until this reader acknowledges it.
-    const size_t offset = sizeof(L0DataHeader) + core * sizeof(L0BufferState);
-    L0BufferState offer{};
-    if (const int rc = copy_from_device(&offer, l0_device_offset(shm_dev_, offset), sizeof(offer), abandon); rc != 0)
+    const size_t offset = sizeof(CoreSwimlaneDataHeader) + core * sizeof(CoreSwimlaneBufferState);
+    CoreSwimlaneBufferState offer{};
+    if (const int rc = copy_from_device(&offer, core_swimlane_device_offset(shm_dev_, offset), sizeof(offer), abandon);
+        rc != 0)
         return rc;
     if (offer.offered != sequence || offer.accepted != prefix.sequence ||
         (prefix.sequence && !same_cursor(offer.begin, prefix.end)))
@@ -683,7 +694,7 @@ int L0CaptureCollector::copy_offer(
     bool intact = false;
     if (const int rc = verify_guard(core, range, intact, abandon); rc != 0) return rc;
     if (!intact) {
-        prefix.error = L0_DFX_CAPTURE_READBACK_UNVERIFIED;
+        prefix.error = CORE_SWIMLANE_CAPTURE_READBACK_UNVERIFIED;
         return PTO_RUNTIME_ERR_INVALID_STATE;
     }
     if (!prefix.file) {
@@ -705,17 +716,20 @@ int L0CaptureCollector::copy_offer(
     prefix.sequence = sequence;
     prefix.bytes += range.bytes;
     prefix.last_bytes = range.bytes;
-    auto *ack = const_cast<volatile void *>(l0_device_offset(shm_dev_, offset + offsetof(L0BufferState, acknowledged)));
+    auto *ack = const_cast<volatile void *>(
+        core_swimlane_device_offset(shm_dev_, offset + offsetof(CoreSwimlaneBufferState, acknowledged))
+    );
     return copy_to_device(ack, &sequence, sizeof(sequence), abandon);
 }
 
-int L0CaptureCollector::read_range(
-    uint32_t core, const L0RingRange &range, std::vector<uint8_t> &bytes, const std::atomic<bool> *abandon
+int CoreSwimlaneCollector::read_range(
+    uint32_t core, const CoreSwimlaneRingRange &range, std::vector<uint8_t> &bytes, const std::atomic<bool> *abandon
 ) {
     bytes.resize(range.bytes);
     const auto *ring = session_.buffers()[core];
     if (range.first_bytes != 0) {
-        const int rc = copy_from_device(bytes.data(), l0_device_offset(ring, range.start), range.first_bytes, abandon);
+        const int rc =
+            copy_from_device(bytes.data(), core_swimlane_device_offset(ring, range.start), range.first_bytes, abandon);
         if (rc != 0) return rc;
     }
     if (range.second_bytes != 0)
@@ -723,16 +737,17 @@ int L0CaptureCollector::read_range(
     return 0;
 }
 
-int L0CaptureCollector::verify_guard(
-    uint32_t core, const L0RingRange &range, bool &intact, const std::atomic<bool> *abandon
+int CoreSwimlaneCollector::verify_guard(
+    uint32_t core, const CoreSwimlaneRingRange &range, bool &intact, const std::atomic<bool> *abandon
 ) {
     intact = false;
-    const uint32_t guard = l0_readback_guard_offset(range.start, session_.ring_size().length());
+    const uint32_t guard = core_swimlane_readback_guard_offset(range.start, session_.ring_size().length());
     if (guard == UINT32_MAX || range.contains(guard)) return 0;
     uint32_t observed = 0;
-    const int rc =
-        copy_from_device(&observed, l0_device_offset(session_.buffers()[core], guard), sizeof(observed), abandon);
-    intact = rc == 0 && observed == L0_DFX_READBACK_GUARD;
+    const int rc = copy_from_device(
+        &observed, core_swimlane_device_offset(session_.buffers()[core], guard), sizeof(observed), abandon
+    );
+    intact = rc == 0 && observed == CORE_SWIMLANE_READBACK_GUARD;
     return rc;
 }
 
@@ -752,18 +767,18 @@ static bool append_prefix(std::FILE *file, uint64_t bytes, std::ostream &output)
     return true;
 }
 
-int L0CaptureCollector::copy_terminal_ranges(std::ostream &output, const std::atomic<bool> *abandon) {
+int CoreSwimlaneCollector::copy_terminal_ranges(std::ostream &output, const std::atomic<bool> *abandon) {
     std::vector<uint8_t> bytes;
     for (uint32_t core = 0; core < outputs_.size(); ++core) {
-        auto *state = l0_dfx_state(shm_host_.get(), core);
-        L0CoreRegSnapshot start;
-        L0CoreEndSnapshot end;
+        auto *state = core_swimlane_buffer_state(shm_host_.get(), core);
+        CoreSwimlaneStartSnapshot start;
+        CoreSwimlaneEndSnapshot end;
         if (!session_.copied_snapshots(core, start, end)) return PTO_RUNTIME_ERR_INVALID_STATE;
         const CoreSwimlaneCursor anchor = core_swimlane_committed_cursor(*state, start);
-        L0RingRange range{};
+        CoreSwimlaneRingRange range{};
         const bool verified =
             terminal_observed(*state) && session_.terminal_range(core, &range, state->accepted ? &anchor : nullptr);
-        if ((state->accepted != 0 || range.bytes != 0) && state->core_type == L0_DFX_CORE_TYPE_UNKNOWN) {
+        if ((state->accepted != 0 || range.bytes != 0) && state->core_type == CORE_SWIMLANE_CORE_TYPE_UNKNOWN) {
             output_failed_ = true;
             LOG_WARN("Core Swimlane data missing for physical core %u: unknown core type", core);
             continue;
@@ -779,19 +794,19 @@ int L0CaptureCollector::copy_terminal_ranges(std::ostream &output, const std::at
                        same_cursor(anchor, prefix.begin)) {
                 accepted_bytes = prefix.bytes - prefix.last_bytes;
             } else {
-                state->capture_error = L0_DFX_CAPTURE_RANGE_ERROR;
+                state->capture_error = CORE_SWIMLANE_CAPTURE_RANGE_ERROR;
                 output_failed_ = true;
                 continue;
             }
         }
-        if (state->accepted || (verified && start.preflight_status == L0_DFX_PREFLIGHT_LIVE_MEASURED)) {
+        if (state->accepted || (verified && start.preflight_status == CORE_SWIMLANE_PREFLIGHT_LIVE_MEASURED)) {
             // With no accepted batch, check the original window even if the
             // reader never started or the device retired before accepting the offer.
             auto counts = state->accepted ? live_[core].counts : CounterBounds{};
             counts.observe(anchor, accepted_bytes);
             if (verified) counts.observe(core_swimlane_cursor(end), accepted_bytes + range.bytes);
             if (counts.overcopied) {
-                state->capture_error = L0_DFX_CAPTURE_RANGE_ERROR;
+                state->capture_error = CORE_SWIMLANE_CAPTURE_RANGE_ERROR;
                 output_failed_ = true;
                 LOG_WARN("Core Swimlane byte count mismatch on physical core %u", core);
                 continue;
@@ -804,15 +819,15 @@ int L0CaptureCollector::copy_terminal_ranges(std::ostream &output, const std::at
             }
             outputs_[core].bytes = accepted_bytes;
         }
-        if (!live_.empty() && state->capture_error == L0_DFX_CAPTURE_OK) {
+        if (!live_.empty() && state->capture_error == CORE_SWIMLANE_CAPTURE_OK) {
             const auto online_error = live_[core].error;
             // A stopped sampler can prove the entire tail from the last accepted
             // cursor. A failed staging write never acknowledged the next batch.
-            const bool recoverable = online_error == L0_DFX_CAPTURE_READBACK_UNVERIFIED ||
+            const bool recoverable = online_error == CORE_SWIMLANE_CAPTURE_READBACK_UNVERIFIED ||
                                      online_error == CORE_SWIMLANE_CAPTURE_HOST_IO_ERROR;
             if (continuous_ || !verified || !recoverable) state->capture_error = online_error;
         }
-        if (!verified || state->capture_error != L0_DFX_CAPTURE_OK) {
+        if (!verified || state->capture_error != CORE_SWIMLANE_CAPTURE_OK) {
             output_failed_ = true;
             LOG_WARN(
                 "Core Swimlane data missing for physical core %u: stopped=%u capture_error=%u", core,
@@ -823,11 +838,11 @@ int L0CaptureCollector::copy_terminal_ranges(std::ostream &output, const std::at
         if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
         if (const int rc = read_range(core, range, bytes, abandon); rc != 0) return rc;
         bool intact = true;
-        if (continuous_ && state->core_type != L0_DFX_CORE_TYPE_UNKNOWN) {
+        if (continuous_ && state->core_type != CORE_SWIMLANE_CORE_TYPE_UNKNOWN) {
             if (const int rc = verify_guard(core, range, intact, abandon); rc != 0) return rc;
         }
         if (!intact) {
-            state->capture_error = L0_DFX_CAPTURE_READBACK_UNVERIFIED;
+            state->capture_error = CORE_SWIMLANE_CAPTURE_READBACK_UNVERIFIED;
             output_failed_ = true;
             continue;
         }
@@ -840,7 +855,7 @@ int L0CaptureCollector::copy_terminal_ranges(std::ostream &output, const std::at
     return 0;
 }
 
-bool L0CaptureCollector::write_capture_metadata(std::ostream &output, bool copy_ok) const {
+bool CoreSwimlaneCollector::write_capture_metadata(std::ostream &output, bool copy_ok) const {
     if (!output) return false;
     bool complete = !output_failed_ && copy_ok;
     uint64_t raw_bytes = 0;
@@ -857,7 +872,7 @@ bool L0CaptureCollector::write_capture_metadata(std::ostream &output, bool copy_
              << ",\n  \"aic_frequency_hz\": " << aic_frequency_hz_ << ",\n  \"aiv_frequency_hz\": " << aiv_frequency_hz_
              << ",\n  \"cores\": [\n";
     for (size_t core = 0; core < outputs_.size(); ++core) {
-        const auto *state = l0_dfx_state(shm_host_.get(), static_cast<uint32_t>(core));
+        const auto *state = core_swimlane_buffer_state(shm_host_.get(), static_cast<uint32_t>(core));
         if (core != 0) manifest << ",\n";
         manifest << "    {\"physical_core_id\": " << core << ", \"raw_bytes\": " << outputs_[core].bytes
                  << ", \"core_type\": " << state->core_type << ", \"producer_stopped\": " << state->producer_stopped
@@ -865,13 +880,13 @@ bool L0CaptureCollector::write_capture_metadata(std::ostream &output, bool copy_
                  << ", \"capture_error\": " << state->capture_error;
         if (!live_.empty() && live_[core].staging_errno)
             manifest << ", \"host_staging_errno\": " << live_[core].staging_errno;
-        L0CoreRegSnapshot start;
-        L0CoreEndSnapshot end;
+        CoreSwimlaneStartSnapshot start;
+        CoreSwimlaneEndSnapshot end;
         if (continuous_ && session_.copied_snapshots(core, start, end)) {
             manifest << ", \"preflight_status\": " << start.preflight_status
                      << ", \"terminal_status\": " << end.reserved;
-            if (start.preflight_status == L0_DFX_PREFLIGHT_LIVE_MEASURED ||
-                start.preflight_status == L0_DFX_PREFLIGHT_LIVE_CURSOR_FAILED) {
+            if (start.preflight_status == CORE_SWIMLANE_PREFLIGHT_LIVE_MEASURED ||
+                start.preflight_status == CORE_SWIMLANE_PREFLIGHT_LIVE_CURSOR_FAILED) {
                 manifest << ", \"initial_wptr\": " << start.initial_wptr
                          << ", \"initial_samp_wrt\": " << start.initial_samp_wrt
                          << ", \"initial_samp_wrt_after\": " << start.initial_samp_wrt_after

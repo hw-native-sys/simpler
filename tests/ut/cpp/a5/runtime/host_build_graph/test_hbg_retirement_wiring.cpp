@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "common/args_dump.h"
-#include "common/l0_profiling.h"
+#include "common/core_swimlane_profiling.h"
 #include "aicore_lifecycle.h"
 #include "aicpu/platform_regs.h"
 #include "aicpu/pmu_collector_aicpu.h"
@@ -60,12 +60,12 @@ const volatile uint32_t *handshake_released_despite_failure = nullptr;
 Runtime *observed_retirement_runtime = nullptr;
 std::mutex retire_mutex;
 int scheduler_timeout_ms = 0;
-bool l0_enabled = false;
-std::vector<uint32_t> l0_starts;
+bool core_swimlane_enabled = false;
+std::vector<uint32_t> core_swimlane_starts;
 std::vector<uint32_t> core_swimlane_checkpoints;
-std::vector<CoreType> l0_types;
+std::vector<CoreType> core_swimlane_types;
 size_t starts_at_notification = 0;
-int l0_snapshots = 0;
+int core_swimlane_snapshots = 0;
 bool dump_enabled = false;
 uint64_t dump_base = 0;
 std::array<uint64_t, PLATFORM_MAX_CORES> pmu_registers{};
@@ -152,7 +152,7 @@ int32_t platform_retire_calendar_handshake_group(
 
 void platform_signal_aicore_exit(uint64_t reg_addr) { exit_signals.push_back(reg_addr); }
 void publish_aicore_lifecycle_word(volatile uint32_t *word, uint32_t value) {
-    starts_at_notification = l0_starts.size();
+    starts_at_notification = core_swimlane_starts.size();
     __atomic_store_n(word, value, __ATOMIC_RELEASE);
 }
 void platform_init_aicore_regs(uint64_t) {}
@@ -162,14 +162,14 @@ uint64_t read_reg(uint64_t, RegId) {
     return 0;
 }
 uint64_t get_platform_regs() { return reinterpret_cast<uint64_t>(pmu_registers.data()); }
-extern "C" bool is_l0_swimlane_enabled() { return l0_enabled; }
-bool is_core_swimlane_incremental_copy_enabled() { return l0_enabled; }
-void l0_live_capture_note_core_type(uint32_t, bool is_aic) {
-    l0_types.push_back(is_aic ? CoreType::AIC : CoreType::AIV);
+extern "C" bool is_core_swimlane_enabled() { return core_swimlane_enabled; }
+bool is_core_swimlane_incremental_copy_enabled() { return core_swimlane_enabled; }
+void core_swimlane_note_core_type(uint32_t, bool is_aic) {
+    core_swimlane_types.push_back(is_aic ? CoreType::AIC : CoreType::AIV);
 }
 void checkpoint_core_swimlane_capture(uint32_t id) { core_swimlane_checkpoints.push_back(id); }
-void l0_live_capture_task_start(uint32_t id) { l0_starts.push_back(id); }
-extern "C" void simpler_aicpu_l0_snapshot() { ++l0_snapshots; }
+void core_swimlane_task_start(uint32_t id) { core_swimlane_starts.push_back(id); }
+extern "C" void simpler_aicpu_core_swimlane_snapshot() { ++core_swimlane_snapshots; }
 
 extern "C" int get_scheduler_timeout_ms() { return scheduler_timeout_ms; }
 extern "C" unsigned long long get_dma_workspace_addr(int) { return 0; }
@@ -215,12 +215,12 @@ protected:
         retire_calls.clear();
         handshake_retire_calls.clear();
         exit_signals.clear();
-        l0_enabled = false;
-        l0_starts.clear();
+        core_swimlane_enabled = false;
+        core_swimlane_starts.clear();
         core_swimlane_checkpoints.clear();
-        l0_types.clear();
+        core_swimlane_types.clear();
         starts_at_notification = 0;
-        l0_snapshots = 0;
+        core_swimlane_snapshots = 0;
         retirement_result = 0;
         released_despite_failure = 0;
         handshake_retirement_result = 0;
@@ -365,7 +365,7 @@ TEST_F(HbgRetirementWiring, PartialHandshakeTimeoutRetiresEveryAcceptedReport) {
     EXPECT_EQ(retire_calls[0].gates[1], &runtime->get_teardown_gates()[2]);
 }
 
-TEST_F(HbgRetirementWiring, L0UsesReportedPhysicalIdsBeforeStartAndSnapshotsOnlyAfterAllCoresRetire) {
+TEST_F(HbgRetirementWiring, CoreSwimlaneUsesReportedPhysicalIdsBeforeStartAndSnapshotsOnlyAfterAllCoresRetire) {
     auto runtime = std::make_unique<Runtime>();
     runtime->set_worker_count(3);
     alignas(32) uint32_t notify = 0;
@@ -382,13 +382,13 @@ TEST_F(HbgRetirementWiring, L0UsesReportedPhysicalIdsBeforeStartAndSnapshotsOnly
     lifecycle.handshake_partition(runtime.get(), 0, 2);
     lifecycle.handshake_partition(runtime.get(), 1, 2);
     ASSERT_EQ(lifecycle.validate_discovery(), 0);
-    l0_enabled = true;
+    core_swimlane_enabled = true;
     lifecycle.publish_lifecycle_start();
-    EXPECT_EQ(l0_starts, ids);
-    EXPECT_EQ(l0_types, (std::vector<CoreType>{CoreType::AIV, CoreType::AIC, CoreType::AIV}));
+    EXPECT_EQ(core_swimlane_starts, ids);
+    EXPECT_EQ(core_swimlane_types, (std::vector<CoreType>{CoreType::AIV, CoreType::AIC, CoreType::AIV}));
     EXPECT_EQ(starts_at_notification, ids.size());
     EXPECT_FALSE(lifecycle.settle_run_diagnostics(runtime.get(), true));
-    EXPECT_EQ(l0_snapshots, 0);
+    EXPECT_EQ(core_swimlane_snapshots, 0);
     lifecycle.checkpoint_core_swimlane_partition(0);
     EXPECT_EQ(core_swimlane_checkpoints, (std::vector<uint32_t>{2}));
     lifecycle.checkpoint_core_swimlane_partition(1);
@@ -400,7 +400,7 @@ TEST_F(HbgRetirementWiring, L0UsesReportedPhysicalIdsBeforeStartAndSnapshotsOnly
     ASSERT_EQ(lifecycle.finish_shutdown_partition(0, runtime.get()), 0);
     ASSERT_EQ(lifecycle.finish_shutdown_partition(1, runtime.get()), 0);
     EXPECT_TRUE(lifecycle.settle_run_diagnostics(runtime.get(), false));
-    EXPECT_EQ(l0_snapshots, 1);
+    EXPECT_EQ(core_swimlane_snapshots, 1);
 }
 
 TEST_F(HbgRetirementWiring, MissingReportsLeaveRetirementUnknownWithoutOpeningAWindow) {
