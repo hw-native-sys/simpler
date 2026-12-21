@@ -26,6 +26,7 @@
 #include <new>
 
 #include "scheduler/scheduler.h"
+#include "support/shared_memory_fixture.h"
 
 namespace {
 
@@ -60,7 +61,7 @@ private:
 TEST(HbgAsyncWaitInit, DirtyDeviceZoneStartsEmpty) {
     DeviceArena scheduler_arena;
     DeviceArena sm_arena;
-    SharedMemoryHandle *sm_handle = SharedMemoryHandle::create_and_init_default(sm_arena);
+    SharedMemoryHandle *sm_handle = simpler::ut::make_shared_memory(sm_arena, CHIP_DEFAULT_GRAPH_TASKS);
     ASSERT_NE(sm_handle, nullptr);
     const SchedulerLayout layout = SchedulerState::reserve_layout(scheduler_arena);
     DirtySchedulerState dirty(0xAA);
@@ -80,7 +81,7 @@ TEST(HbgAsyncWaitInit, DirtyDeviceZoneStartsEmpty) {
 TEST(HbgAsyncWaitInit, DirtyDeviceZoneYieldsATakeableLock) {
     DeviceArena scheduler_arena;
     DeviceArena sm_arena;
-    SharedMemoryHandle *sm_handle = SharedMemoryHandle::create_and_init_default(sm_arena);
+    SharedMemoryHandle *sm_handle = simpler::ut::make_shared_memory(sm_arena, CHIP_DEFAULT_GRAPH_TASKS);
     ASSERT_NE(sm_handle, nullptr);
     const SchedulerLayout layout = SchedulerState::reserve_layout(scheduler_arena);
     DirtySchedulerState dirty(0xFF);
@@ -98,7 +99,7 @@ TEST(HbgAsyncWaitInit, DirtyDeviceZoneYieldsATakeableLock) {
 TEST(HbgAsyncWaitInit, RebindRecoversAListLeftPopulated) {
     DeviceArena scheduler_arena;
     DeviceArena sm_arena;
-    SharedMemoryHandle *sm_handle = SharedMemoryHandle::create_and_init_default(sm_arena);
+    SharedMemoryHandle *sm_handle = simpler::ut::make_shared_memory(sm_arena, CHIP_DEFAULT_GRAPH_TASKS);
     ASSERT_NE(sm_handle, nullptr);
     const SchedulerLayout layout = SchedulerState::reserve_layout(scheduler_arena);
     DirtySchedulerState dirty(0x00);

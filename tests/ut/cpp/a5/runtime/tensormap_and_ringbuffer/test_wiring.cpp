@@ -33,6 +33,7 @@
 #include "utils/device_arena.h"
 #include "scheduler/scheduler.h"
 #include "tensormap_and_ringbuffer/task_id.h"
+#include "support/shared_memory_fixture.h"
 
 // =============================================================================
 // Fixture: sets up runtime state with shared memory and provides helpers
@@ -56,7 +57,7 @@ protected:
     int slot_payload_pool_idx_ = 0;
 
     void SetUp() override {
-        sm_handle = SharedMemoryHandle::create_and_init_default(sm_arena);
+        sm_handle = simpler::ut::make_shared_memory(sm_arena, CHIP_TASK_WINDOW_SIZE, CHIP_HEAP_SIZE);
         ASSERT_NE(sm_handle, nullptr);
         auto layout = SchedulerState::reserve_layout(sched_arena);
         ASSERT_NE(sched_arena.commit(), nullptr);
@@ -65,12 +66,6 @@ protected:
         sched.core_publications = &publications;
         orch.set_scheduler(&sched);
         sched.set_publication_batching_enabled(true);
-    }
-
-    void TearDown() override {
-        sched.destroy();
-        sched_arena.release();
-        sm_arena.release();
     }
 
     // Initialize a slot for testing wiring/completion

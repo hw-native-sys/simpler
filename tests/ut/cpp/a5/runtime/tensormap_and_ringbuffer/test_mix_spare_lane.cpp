@@ -18,6 +18,7 @@
 
 #include "callable.h"
 #include "scheduler/scheduler_context.h"
+#include "support/shared_memory_fixture.h"
 
 void write_reg(uint64_t, RegId, uint64_t) {}
 
@@ -137,7 +138,7 @@ protected:
     std::array<ChipTaskSlotState, 4> slots{};
 
     void SetUp() override {
-        auto *shared = SharedMemoryHandle::create_and_init_default(shared_arena);
+        auto *shared = simpler::ut::make_shared_memory(shared_arena, CHIP_TASK_WINDOW_SIZE, CHIP_HEAP_SIZE);
         ASSERT_NE(shared, nullptr);
         auto layout = SchedulerState::reserve_layout(scheduler_arena);
         ASSERT_NE(scheduler_arena.commit(), nullptr);
@@ -147,11 +148,6 @@ protected:
         callable->set_resolved_addr(1);
         callables[0] = reinterpret_cast<uint64_t>(callable);
         SchedulerDispatchTestPeer::bind(*context, *scheduler, callables);
-    }
-    void TearDown() override {
-        scheduler->destroy();
-        scheduler_arena.release();
-        shared_arena.release();
     }
     ChipTaskSlotState &task(int index, LaneMask mask) {
         assert(index >= 0 && static_cast<size_t>(index) < slots.size());

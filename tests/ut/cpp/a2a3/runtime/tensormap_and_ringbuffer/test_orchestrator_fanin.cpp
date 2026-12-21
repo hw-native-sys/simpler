@@ -20,6 +20,7 @@
 #include "orchestrator.h"
 #include "shared_memory.h"
 #include "tensormap_and_ringbuffer/task_id.h"
+#include "support/shared_memory_fixture.h"
 
 class OrchestratorFaninTest : public ::testing::Test {
 protected:
@@ -33,7 +34,7 @@ protected:
     std::vector<char> gm_heap;
 
     void SetUp() override {
-        sm_handle = SharedMemoryHandle::create_and_init_default(sm_arena);
+        sm_handle = simpler::ut::make_shared_memory(sm_arena, CHIP_TASK_WINDOW_SIZE, CHIP_HEAP_SIZE);
         ASSERT_NE(sm_handle, nullptr);
         gm_heap.resize(4096 * CHIP_MAX_RING_DEPTH);
 
@@ -52,13 +53,6 @@ protected:
         ASSERT_TRUE(sched.init_data_from_layout(sched_layout, runtime_arena, sm_handle->sm_base));
         sched.wire_arena_pointers(sched_layout, runtime_arena);
         orch.wire_arena_pointers(orch_layout, runtime_arena, &sched);
-    }
-
-    void TearDown() override {
-        orch.destroy();
-        sched.destroy();
-        runtime_arena.release();
-        sm_arena.release();
     }
 };
 

@@ -19,7 +19,6 @@
 
 #include "shared_memory.h"
 #include <inttypes.h>
-#include <string.h>
 #include "common/unified_log.h"
 
 // =============================================================================
@@ -35,38 +34,16 @@ uint64_t SharedMemoryHandle::calculate_size(uint64_t task_window_size) {
 }
 
 uint64_t SharedMemoryHandle::calculate_size_per_ring(const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH]) {
-    // Total SM size = offset just past the last ring, from the single source of
-    // truth for the layout (sm_layout::ring_segment_offsets).
-    return sm_layout::ring_segment_offsets(task_window_sizes, CHIP_MAX_RING_DEPTH - 1).end;
+    sm_layout::ChipRingSegmentOffsets offsets;
+    for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
+        offsets.advance(task_window_sizes[r]);
+    }
+    return offsets.end;
 }
 
 // =============================================================================
 // Shared memory binding
 // =============================================================================
-
-void SharedMemoryHandle::setup_pointers_per_ring(const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH]) {
-    char *base = (char *)sm_base;
-    header = (SharedMemoryHeader *)base;
-
-    // Per-ring descriptors / payloads / slot_states — offsets from the single
-    // source of truth (sm_layout::ring_segment_offsets), so this setup and
-    // the device-address helpers cannot drift.
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        auto off = sm_layout::ring_segment_offsets(task_window_sizes, r);
-        auto &ring = header->rings[r];
-        ring.task_descriptors = (TaskDescriptor *)(base + off.descriptors);
-        ring.task_payloads = (TaskPayload *)(base + off.payloads);
-        ring.slot_states = (ChipTaskSlotState *)(base + off.slot_states);
-    }
-}
-
-void SharedMemoryHandle::setup_pointers(uint64_t task_window_size) {
-    uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH];
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        task_window_sizes[r] = task_window_size;
-    }
-    setup_pointers_per_ring(task_window_sizes);
-}
 
 bool SharedMemoryHandle::init(void *sm_base_arg, uint64_t sm_size_arg, uint64_t task_window_size, uint64_t heap_size) {
     uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH];
@@ -87,62 +64,34 @@ bool SharedMemoryHandle::init_per_ring(
 
     sm_base = sm_base_arg;
     sm_size = sm_size_arg;
-    setup_pointers_per_ring(task_window_sizes);
-    init_header_per_ring(task_window_sizes, heap_sizes);
+    header = static_cast<SharedMemoryHeader *>(sm_base);
+    reset_for_reuse(task_window_sizes, heap_sizes);
     return true;
 }
 
-SharedMemoryHandle *SharedMemoryHandle::create_and_init_default(DeviceArena &arena) {
-    const uint64_t buffer_size = calculate_size(CHIP_TASK_WINDOW_SIZE);
-    const size_t off_handle = arena.reserve(sizeof(SharedMemoryHandle), alignof(SharedMemoryHandle));
-    const size_t off_buffer = arena.reserve(static_cast<size_t>(buffer_size), CHIP_ALIGN_SIZE);
-    if (arena.commit() == nullptr) return nullptr;
-
-    auto *handle = static_cast<SharedMemoryHandle *>(arena.region_ptr(off_handle));
-    memset(handle, 0, sizeof(*handle));
-    void *buffer = arena.region_ptr(off_buffer);
-    memset(buffer, 0, static_cast<size_t>(buffer_size));
-    if (!handle->init(buffer, buffer_size, CHIP_TASK_WINDOW_SIZE, CHIP_HEAP_SIZE)) return nullptr;
-    return handle;
-}
-
 // =============================================================================
-// Initialization
+// Per-execution reset
 // =============================================================================
-//
-// no need init data in pool, init pool data when used
-void SharedMemoryHandle::init_header(uint64_t task_window_size, uint64_t heap_size) {
-    uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH];
-    uint64_t heap_sizes[CHIP_MAX_RING_DEPTH];
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        task_window_sizes[r] = task_window_size;
-        heap_sizes[r] = heap_size;
-    }
-    init_header_per_ring(task_window_sizes, heap_sizes);
-}
 
-void SharedMemoryHandle::init_header_per_ring(
+void SharedMemoryHandle::reset_for_reuse(
     const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH], const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH]
-) {
-    // Per-ring flow control (start at 0)
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        header->rings[r].fc.init();
+) const {
+    // Shared memory is scratch even when its address is unchanged.
+    auto *base = static_cast<char *>(sm_base);
+    sm_layout::ChipRingSegmentOffsets offsets;
+    for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r) {
+        offsets.advance(task_window_sizes[r]);
+        auto &ring = header->rings[r];
+        ring.fc.init();
+        ring.task_window_size = task_window_sizes[r];
+        ring.task_window_mask = static_cast<int32_t>(task_window_sizes[r] - 1);
+        ring.heap_size = heap_sizes[r];
+        ring.task_descriptors_offset = offsets.descriptors;
+        ring.task_descriptors = reinterpret_cast<TaskDescriptor *>(base + offsets.descriptors);
+        ring.task_payloads = reinterpret_cast<TaskPayload *>(base + offsets.payloads);
+        ring.slot_states = reinterpret_cast<ChipTaskSlotState *>(base + offsets.slot_states);
     }
-
     header->orchestrator_done.store(0, std::memory_order_relaxed);
-
-    // Per-ring layout info
-    uint64_t offset = CHIP_ALIGN_UP(sizeof(SharedMemoryHeader), CHIP_ALIGN_SIZE);
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        header->rings[r].task_window_size = task_window_sizes[r];
-        header->rings[r].task_window_mask = static_cast<int32_t>(task_window_sizes[r] - 1);
-        header->rings[r].heap_size = heap_sizes[r];
-        header->rings[r].task_descriptors_offset = offset;
-        offset += CHIP_ALIGN_UP(task_window_sizes[r] * sizeof(TaskDescriptor), CHIP_ALIGN_SIZE);
-        offset += CHIP_ALIGN_UP(task_window_sizes[r] * sizeof(TaskPayload), CHIP_ALIGN_SIZE);
-        offset += CHIP_ALIGN_UP(task_window_sizes[r] * sizeof(ChipTaskSlotState), CHIP_ALIGN_SIZE);
-    }
-
     header->total_size = sm_size;
 
     // Error reporting

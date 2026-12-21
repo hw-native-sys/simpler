@@ -37,6 +37,7 @@
 #include "host_build_graph/host/orchestrator_internal.h"
 #include "host_build_graph/shared_memory.h"
 #include "host_build_graph/task_id.h"
+#include "support/shared_memory_fixture.h"
 
 namespace {
 // Only nothrow array allocations in this executable participate. The counter
@@ -74,7 +75,7 @@ protected:
     std::vector<char> gm_heap;
 
     void SetUp() override {
-        sm_handle = SharedMemoryHandle::create_and_init_default(sm_arena);
+        sm_handle = simpler::ut::make_shared_memory(sm_arena, CHIP_DEFAULT_GRAPH_TASKS);
         ASSERT_NE(sm_handle, nullptr);
         gm_heap.resize(4096);
 

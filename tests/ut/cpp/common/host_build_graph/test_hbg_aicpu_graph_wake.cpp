@@ -24,6 +24,7 @@
 #include "host_build_graph/shared_memory.h"
 #include "utils/device_arena.h"
 #include "host_build_graph/task_id.h"
+#include "support/shared_memory_fixture.h"
 
 // The device side of a body's fanin CSR row. The scheduler reads only the CSR
 // pair and the slots it indexes, so a topology can be stated directly here
@@ -45,7 +46,7 @@ protected:
     std::vector<uint16_t> fanin_indices;
 
     void SetUp() override {
-        sm_handle = SharedMemoryHandle::create_and_init_default(sm_arena);
+        sm_handle = simpler::ut::make_shared_memory(sm_arena, CHIP_DEFAULT_GRAPH_TASKS);
         ASSERT_NE(sm_handle, nullptr);
         sched_layout = SchedulerState::reserve_layout(runtime_arena);
         ASSERT_NE(runtime_arena.commit(), nullptr);

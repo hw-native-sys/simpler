@@ -32,6 +32,7 @@
 #include "orchestrator.h"
 #include "utils/device_arena.h"
 #include "scheduler/scheduler.h"
+#include "support/shared_memory_fixture.h"
 
 void reset_test_reg_stub();
 uint64_t get_test_reg_stub_value();
@@ -68,19 +69,13 @@ protected:
     simpler::tmr::CorePublication publications{};
     void SetUp() override {
         sched.core_publications = &publications;
-        sm_handle = SharedMemoryHandle::create_and_init_default(sm_arena);
+        sm_handle = simpler::ut::make_shared_memory(sm_arena, CHIP_TASK_WINDOW_SIZE, CHIP_HEAP_SIZE);
         ASSERT_NE(sm_handle, nullptr);
         auto layout = SchedulerState::reserve_layout(sched_arena);
         ASSERT_NE(sched_arena.commit(), nullptr);
         ASSERT_TRUE(sched.init_data_from_layout(layout, sched_arena, sm_handle->header));
         sched.wire_arena_pointers(layout, sched_arena);
         orch.set_scheduler(&sched);
-    }
-
-    void TearDown() override {
-        sched.destroy();
-        sched_arena.release();
-        sm_arena.release();
     }
 
     // Initialize a slot for testing wiring/completion

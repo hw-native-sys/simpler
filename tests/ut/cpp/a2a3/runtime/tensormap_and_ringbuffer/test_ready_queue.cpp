@@ -59,11 +59,6 @@ protected:
         ASSERT_TRUE(ready_queue_init_data_from_layout(&queue, arena, off, CAPACITY));
         ready_queue_wire_arena_pointers(&queue, arena, off);
     }
-
-    void TearDown() override {
-        ready_queue_destroy(&queue);
-        arena.release();
-    }
 };
 
 // =============================================================================
@@ -257,10 +252,6 @@ protected:
         ASSERT_TRUE(ready_queue_init_data_from_layout(&queue, arena, off, QUEUE_CAP));
         ready_queue_wire_arena_pointers(&queue, arena, off);
     }
-    void TearDown() override {
-        ready_queue_destroy(&queue);
-        arena.release();
-    }
 };
 
 TEST_F(ReadyQueueBoundaryTest, ExactCapacityFillDrain) {
@@ -356,10 +347,6 @@ protected:
         ASSERT_NE(arena.commit(), nullptr);
         ASSERT_TRUE(ready_queue_init_data_from_layout(&queue, arena, off, CAPACITY));
         ready_queue_wire_arena_pointers(&queue, arena, off);
-    }
-    void TearDown() override {
-        ready_queue_destroy(&queue);
-        arena.release();
     }
 };
 

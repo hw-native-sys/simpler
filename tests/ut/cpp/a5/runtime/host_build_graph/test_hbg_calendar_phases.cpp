@@ -38,6 +38,7 @@
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/shared_memory.h"
 #include "utils/device_arena.h"
+#include "support/shared_memory_fixture.h"
 
 namespace simpler::percounter {
 namespace {
@@ -54,7 +55,7 @@ std::vector<TaskInput> cube_tasks(const std::vector<std::vector<int32_t>> &fanin
 
 TEST(CalendarPhases, OfflineCostsSeedOnlyTheMatchingBoundTasks) {
     DeviceArena arena;
-    auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+    auto *sm = simpler::ut::make_shared_memory(arena, CHIP_DEFAULT_GRAPH_TASKS);
     ASSERT_NE(sm, nullptr);
     std::vector<char> heap(4096);
     OrchestratorState orch{};
@@ -1742,7 +1743,7 @@ void check_peer_publication(const CalendarPhase &phase) {
 
 TEST(CalendarPhases, RecordedGraphKeepsPeerPublicationIndependentOfFullVectorExit) {
     DeviceArena arena;
-    auto *sm = SharedMemoryHandle::create_and_init_default(arena);
+    auto *sm = simpler::ut::make_shared_memory(arena, CHIP_DEFAULT_GRAPH_TASKS);
     ASSERT_NE(sm, nullptr);
     std::vector<char> heap(4096);
     std::vector<std::byte> staging(65536);

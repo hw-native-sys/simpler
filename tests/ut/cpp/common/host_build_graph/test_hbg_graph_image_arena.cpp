@@ -36,6 +36,7 @@
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/shared_memory.h"
 #include "utils/device_arena.h"
+#include "support/shared_memory_fixture.h"
 
 class HbgGraphImageArenaTest : public ::testing::Test {
 protected:
@@ -50,7 +51,7 @@ protected:
     static constexpr size_t HEAP_BYTES = 64 * 1024;
 
     void SetUp() override {
-        sm_handle = SharedMemoryHandle::create_and_init_default(sm_arena);
+        sm_handle = simpler::ut::make_shared_memory(sm_arena, CHIP_DEFAULT_GRAPH_TASKS);
         ASSERT_NE(sm_handle, nullptr);
         gm_heap.resize(HEAP_BYTES);
 

@@ -452,12 +452,6 @@ struct ChipTensorMap {
     void wire_arena_pointers(const ChipTensorMapLayout &layout, DeviceArenaView arena);
 
     /**
-     * Tear down state. Does not free memory — the arena owns the backing
-     * buffer. Pointers are set to nullptr so accidental reuse traps.
-     */
-    void destroy();
-
-    /**
      * Update validity threshold from shared memory
      * Called periodically to refresh the lazy invalidation threshold.
      *

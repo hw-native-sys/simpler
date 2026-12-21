@@ -19,7 +19,6 @@
 
 #include "host_build_graph/shared_memory.h"
 #include <inttypes.h>
-#include <string.h>
 #include "host_build_graph/runtime_status.h"
 
 // =============================================================================
@@ -101,20 +100,6 @@ bool SharedMemoryHandle::attach_populated(
     // Deliberately NO init_header: the SM already holds the host orchestrator's
     // task graph (storage entries and task states).
     return true;
-}
-
-SharedMemoryHandle *SharedMemoryHandle::create_and_init_default(DeviceArena &arena) {
-    const uint64_t buffer_size = calculate_size(CHIP_DEFAULT_GRAPH_TASKS);
-    const size_t off_handle = arena.reserve(sizeof(SharedMemoryHandle), alignof(SharedMemoryHandle));
-    const size_t off_buffer = arena.reserve(static_cast<size_t>(buffer_size), CHIP_ALIGN_SIZE);
-    if (arena.commit() == nullptr) return nullptr;
-
-    auto *handle = static_cast<SharedMemoryHandle *>(arena.region_ptr(off_handle));
-    memset(handle, 0, sizeof(*handle));
-    void *buffer = arena.region_ptr(off_buffer);
-    memset(buffer, 0, static_cast<size_t>(buffer_size));
-    if (!handle->init(buffer, buffer_size, CHIP_DEFAULT_GRAPH_TASKS)) return nullptr;
-    return handle;
 }
 
 // =============================================================================

@@ -39,7 +39,6 @@
 #include <cstring>
 
 #include "assert_compat.h"
-#include "utils/device_arena.h"
 #include "host_build_graph/runtime_types.h"
 #include "host_build_graph/runtime_status.h"
 
@@ -234,9 +233,6 @@ struct SharedMemoryHandle {
     // Bytes an SM image spans when dimensioned for `max_tasks` slots — the count
     // the worker resolved from runtime_env.ring_task_window.
     static uint64_t calculate_size(uint64_t max_tasks);
-
-    // Tests only. Commits an empty arena with the handle and a default-sized buffer.
-    static SharedMemoryHandle *create_and_init_default(DeviceArena &arena);
 
     // === Instance methods ===
 

@@ -170,20 +170,6 @@ void ChipTensorMap::wire_arena_pointers(const ChipTensorMapLayout &layout, Devic
     }
 }
 
-void ChipTensorMap::destroy() {
-    // Arena owns the backing memory; here we only forget our pointers so any
-    // stray post-destroy access trips a nullptr dereference instead of reading
-    // a recycled allocation.
-    buckets = nullptr;
-    bucket_epochs = nullptr;
-    entry_pool = nullptr;
-    free_entry_list = nullptr;
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        task_entry_heads[r] = nullptr;
-        task_entry_head_epochs[r] = nullptr;
-    }
-}
-
 // =============================================================================
 // Debug Utilities
 // =============================================================================

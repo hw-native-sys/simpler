@@ -228,11 +228,6 @@ protected:
         orch->begin_scope();
     }
 
-    void TearDown() override {
-        orch->destroy();
-        scheduler->destroy();
-    }
-
     void configure_clusters(int clusters) {
         core_count = clusters * 3;
         orch->total_cluster_count = clusters;

@@ -40,9 +40,9 @@
 
 #include <type_traits>
 
+#include <cassert>
 #include <stddef.h>
 
-#include "utils/device_arena.h"
 #include "runtime_types.h"
 #include "kernel_error.h"
 
@@ -245,9 +245,6 @@ struct SharedMemoryHandle {
     static uint64_t calculate_size(uint64_t task_window_size);
     static uint64_t calculate_size_per_ring(const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH]);
 
-    // Tests only. Commits an empty arena with the handle and a default-sized buffer.
-    static SharedMemoryHandle *create_and_init_default(DeviceArena &arena);
-
     // === Instance methods ===
 
     // Returns false if the buffer cannot hold the requested task windows.
@@ -276,11 +273,9 @@ struct SharedMemoryHandle {
     bool validate();
 
 private:
-    void init_header(uint64_t task_window_size, uint64_t heap_size);
     void init_header_per_ring(
         const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH], const uint64_t heap_sizes[CHIP_MAX_RING_DEPTH]
     );
-    void setup_pointers(uint64_t task_window_size);
     void setup_pointers_per_ring(const uint64_t task_window_sizes[CHIP_MAX_RING_DEPTH]);
 };
 

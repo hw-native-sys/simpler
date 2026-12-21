@@ -32,10 +32,6 @@ protected:
         for (auto &slot : slots)
             slot.active_mask = kAicAiv0;
     }
-    void TearDown() override {
-        ready_queue_destroy(&queue);
-        arena.release();
-    }
 };
 
 TEST_F(ProfiledReadyQueue, SingleAndEmptyCallsCountTheirActualAtomics) {
