@@ -557,3 +557,30 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
             assert args[args.index("--exclude-level") + 1] == "4"
         else:
             assert "--exclude-level" not in args
+
+
+def test_network1_prepares_selected_scenes_before_reserving_either_host(tmp_path):
+    action = yaml.load((ROOT / ".github/actions/network1-run-pytest/action.yml").read_text(), Loader=yaml.BaseLoader)
+    steps = action["runs"]["steps"]
+    reserve = next(i for i, step in enumerate(steps) if "task-submit --device" in step["run"])
+    prepare = [s for s in steps[:reserve] if "simpler_setup.tools.scene_test_compile" in s["run"]]
+    assert len(prepare) == 1
+    assert prepare[0]["env"]["PYTEST_ARGS"] == steps[reserve]["env"]["PYTEST_ARGS"] == "${{ inputs.pytest-args }}"
+    assert "--require-direct-mpi" in steps[reserve]["run"]
+
+    # A failed standalone preparation must stop the action before the peer is requested.
+    compiler = tmp_path / ".venv/bin/python"
+    compiler.parent.mkdir(parents=True)
+    compiler.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\nexit 7\n')
+    compiler.chmod(0o755)
+    selection = "examples tests/st --level 4 --platform a2a3 --device 2,3 --max-parallel 1"
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", prepare[0]["run"]],
+        cwd=tmp_path,
+        env={**os.environ, "NETWORK1_CANN_ENV": os.devnull, "PYTEST_ARGS": selection},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.stdout.splitlines() == ["-m", "simpler_setup.tools.scene_test_compile", *selection.split()]
+    assert result.returncode == 7

@@ -315,6 +315,12 @@ declaration; `network1` is the runner topology, not a pytest selection marker.
 Network1 logs go to `output/network1-ci-<run>-<attempt>/pytest/` while the job is running.
 Parent-side `ASCEND_PROCESS_LOG_PATH` is split per pytest nodeid by
 `st_network1_logs`; peer-side daemon/device logs are grouped for the pytest session.
+Before either host reserves devices, the Network1 action compiles the selected
+scene callables. The Direct MPI peer-read test requires its cached callable
+during execution and fails if the artifact is missing.
+For each Direct MPI peer-read pair, the job prints a `network1-result.json`
+record after both rounds pass data verification and all three ranks confirm
+cleanup. A skipped resource child cannot produce this record.
 The directory is uploaded only when the job did not pass, and on a best-effort
 basis: artifact-service failures are ignored so they cannot override the
 `network1` test result. Preserve relevant diagnostics in the inline job log as
@@ -965,8 +971,8 @@ checks the native extension and mpi4py in a three-rank job using the venv's
 can still select a launcher explicitly.
 
 Tests that start a Direct MPI job use the `direct_mpi` marker. The Linux UT
-Direct MPI lane, the regular Linux simulation lanes and the main single-host
-hardware lanes for A2/A3 and A5 pass `--require-direct-mpi`. A marked case
+Direct MPI lane, the regular Linux simulation lanes, Network1 and the main
+single-host hardware lanes for A2/A3 and A5 pass `--require-direct-mpi`. A marked case
 must pass or report a skip with the exact declared reason on an allowed
 platform. The Linux UT lane exercises automatic dispatch to two A5Sim Python
 SubWorkers without a chip. A5 simulation and onboard jobs run standalone L3

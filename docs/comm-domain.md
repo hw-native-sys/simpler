@@ -537,7 +537,10 @@ It selects the L4 examples `global_tload_mixed_l3` and
 `compute_then_tload_mixed_l3` and the [standalone L3 peer-read test](../tests/st/a2a3/host_build_graph/worker_async_fifo/test_mpi_retained_peer.py).
 The latter pairs each of the three submission forms with every successor
 form. With one L2 per host, it checks early launch, independent delivery,
-peer data on both devices and deferred domain reclamation.
+peer data on both devices and deferred domain reclamation. On each chip the
+first kernel publishes a completion word after its final store. The next
+kernel records that word before its first peer load. The L2 checks this
+record even if it polls after both kernels finish.
 
 ---
 
