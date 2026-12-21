@@ -202,9 +202,11 @@ that lock. First use initializes the lock without reading its storage.
 Storing `PENDING` before publishing the new head prevents a scheduler scan
 from treating the previous task's `CONSUMED` state as the new task's state.
 The scheduler can scan the state as soon as the ring head is published.
-Dispatch can use the task payload only after dependency wiring and ready
-publication. With orchestration profiling enabled, allocation wait time
-includes capacity stalls and subsequent lock contention exactly once.
+An eligible task can enter an `EARLY` queue before normal readiness (§8.6).
+The scheduler can then read the prepared payload and reserve core slots.
+Execution waits for wiring to finish and all `DEP_WAIT` edges to be satisfied.
+With orchestration profiling enabled, allocation wait time includes capacity
+stalls and subsequent lock contention exactly once.
 
 **Reclamation** advances `last_task_alive` across the contiguous prefix of
 consumed tasks. The scheduler leaves each slot's completion state and balanced
@@ -360,7 +362,8 @@ The descriptor above is bound to a `ChipTaskSlotState` with these scheduling fie
 | `task_state` | Published as `PENDING` to reclaim scans before the payload is ready for dispatch |
 | `active_mask` | Active subtask slots, with bits 0, 1 and 2 for AIC, AIV0 and AIV1 |
 | `completed_subtasks` | Atomic count of finished subtasks |
-| `fanin_count` | Number of producer dependencies set during wiring |
+| `fanin_count` | Readiness threshold for an ordinary task. Count the `DEP_WAIT` edges left after reduction and add one for wiring. |
+| `fanin_refcount` | Number of satisfied `DEP_WAIT` edges plus one when the orchestrator finishes wiring. |
 | `fanout_lock` | Serializes consumer claims, scheduler completion, consumption and slot reuse |
 | `fanout_head` | Head of the consumer list protected by `fanout_lock` |
 | `fanout_count` | Bit 31 represents the owning scope. Bits 0–30 count consumer references. |
@@ -374,9 +377,9 @@ The descriptor above is bound to a `ChipTaskSlotState` with these scheduling fie
 | `scalar_value[16]` | Scalar parameter values |
 | `is_tensor[16]` | Whether each parameter is tensor or scalar |
 | `param_count` | Number of valid parameters |
-| `fanin_slot_states[]` | Producer slot state pointers (used by `on_task_release`) |
+| `fanin_inline_edges[]` | Producer slots and dependency flags. Extra edges use `fanin_spill_pool`. |
 | `fanin_actual_count` | Total fanin edge count (all flag combinations, including RETAIN-only and reduction-dropped entries) |
-| `fanin_wait_count` | DEP_WAIT edge count after reduction — the readiness denominator |
+| `fanin_wait_count` | Number of `DEP_WAIT` edges after reduction, excluding the wiring reference |
 | `early_dispatch_blocked` | set when reduction dropped an edge to a producer that does not allow early resolve; `early_dispatch_target()` = `fanin_wait_count` + this, so that producer keeps this task ineligible for early dispatch exactly as it did before reduction |
 
 ### 6.2 Task State Machine
@@ -426,23 +429,25 @@ Key members:
 | 5.5 | **Bounded transitive reduction** (`reduce_wait_edges`, issue #1376): publish this task's frozen 64-bit WAIT-ancestor bitmap over the last `WAIT_REACH_WINDOW` global submissions, then clear `DEP_WAIT` on any direct edge already covered by a WAIT path through another producer's transitive ancestors (`WAIT\|RETAIN` demotes to RETAIN-only; `WAIT`-only drops to `DEP_NONE`, the entry stays for pin accounting). Candidates beyond the window keep their WAIT. Runs before the payload flush, so `fanin_wait_count` reflects the reduced readiness set. |
 | 6 | **Orch-side wiring / ready publish**: the orchestrator wires live fanout edges into the per-ring dep_pool; zero-fanin and already-completed fanin tasks publish directly to ready queues. Only `DEP_WAIT` edges gate readiness — they count toward `fanin_count` and are linked onto the producer's `fanout_head` for completion notification. A `DEP_WAIT`-only edge releases its submit→wire retention pin **at wiring** (and on the already-completed fast path), so its producer can be CONSUMED without waiting for this consumer; a `DEP_RETAIN` edge keeps the pin until this consumer's `on_task_release`. A `RETAIN`-only edge — produced by step 5.5 when it demotes a redundant `WAIT\|RETAIN` edge — neither gates readiness nor links a fanout node; it only holds the lifetime pin until this consumer's `on_task_release`. |
 
-> **Note**: Fanout wiring is now completed before publish in the orchestrator submit path.
-> Scheduler threads consume ready queues directly.
-
 ### 7.3 Orch-Side Fanout Wiring
 
-The orchestrator completes fanout wiring before publishing a task to the ready queues. For each task with live producers:
+A newly allocated slot has `fanin_refcount / fanin_count` of `0/0`. A task
+with no predecessors reaches `1/1` when the orchestrator finishes wiring.
+Tasks with no predecessors or with all producers already complete skip
+dependency pool allocation and go directly to the routed ready queue.
 
-1. Sets `fanin_count = N + 1` (+1 redundance to prevent premature readiness)
-2. For each producer in `payload->fanin_slot_states[]`:
-   - **Acquires** the producer's `fanout_lock`
-   - Checks `task_state >= COMPLETED` (early-finished optimization)
-   - If not completed: prepends consumer to producer's `fanout_head` via `dep_pool.prepend`
-   - **Releases** `fanout_lock`
-3. Atomically releases the +1 redundance + completed-fanin count via `fanin_refcount.fetch_add`
-4. If all deps satisfied: pushes task to the routed ready queue
+For tasks with live producers, the orchestrator does the following.
 
-Zero-fanin tasks and tasks whose claimed producers are already completed skip dep_pool entry allocation and publish directly to the routed ready queue.
+1. Set `fanin_count = fanin_wait_count + 1`. The extra reference prevents
+   producer completions from releasing the task while wiring is in progress.
+2. For each `DEP_WAIT` edge, hold the producer's `fanout_lock` while checking
+   its state. Count a completed producer immediately or link the consumer
+   into the live producer's `fanout_head`.
+3. Add the completed producer count and the wiring reference to
+   `fanin_refcount` in one atomic operation.
+
+Whichever thread reaches the threshold calls `route_ready_once` to release
+staged work and queue any remaining work.
 
 The scheduler's completion handler mirrors this:
 
@@ -558,7 +563,7 @@ Ready queues use a lock-free bounded MPMC (Vyukov) design:
   (AIC+AIV cluster), `AIC`, `AIV`. Alongside `ready_queues[]` there is a per-shape
   `ready_sync_queues[]` (sync_start Tier-0) and the speculative `early_dispatch_queues[]` /
   `early_sync_start_queue` — see §8.6 for the full source × tier model.
-- **Push**: any thread (orchestrator via `init_task`, or scheduler on completion) pushes newly-ready tasks to the queue matching `task->active_mask.to_shape()` (sync_start cohorts to the sync lane)
+- **Push** — The orchestrator or scheduler routes ready work by `active_mask.to_shape()`, using the sync lane for sync_start cohorts. Fully staged work can bypass the ready queues (§8.6).
 - **Pop**: scheduler threads pop from the queue matching the idle core's resource shape
 - Per-slot sequence counters prevent ABA problems
 - `enqueue_pos` and `dequeue_pos` are on separate cache lines to avoid false sharing
@@ -615,10 +620,9 @@ The scheduler implementation is split by responsibility:
 `resolve_and_dispatch` places ready and speculative work onto AICore cores under one
 occupancy model. Two orthogonal axes decide *what* runs and *where*:
 
-- **Source** — `NORMAL` (all producers done; the task sits in a ready queue and launches on
-  pickup) vs `EARLY` (a *speculative* pre-stage of a not-yet-released task; its dispatch
-  payload carries a non-zero `src_payload` gate and launches later by a doorbell). Normal
-  strictly precedes early.
+- **Source** — `NORMAL` work has reached its readiness threshold and can launch on
+  pickup. `EARLY` work can be staged before readiness. Its non-zero `src_payload`
+  gates execution until a doorbell releases it. Normal queues take priority.
 - **Cohort** — `SYNC_START` (an SPMD cohort that must launch atomically) vs `REGULAR` (each
   block launches independently). "is it ready" (source) and "does it need a rendezvous"
   (cohort) are orthogonal.

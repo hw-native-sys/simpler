@@ -232,24 +232,8 @@ public:
 
     // --- Running core queries ---
 
-    template <CoreType CT>
-    bool has_running_cores() const {
-        if constexpr (CT == CoreType::AIC) {
-            return ((~core_states_) & aic_mask_).has_value();
-        } else {
-            return ((~core_states_) & aiv_mask_).has_value();
-        }
-    }
-
     bool has_any_running_cores() const { return ((~core_states_) & (aic_mask_ | aiv_mask_)).has_value(); }
 
-    // True if any core on this thread still has a free slot to stage onto — an
-    // idle core (running slot) or a running core with a free pending slot. A
-    // core is unavailable only when running AND its pending slot is occupied;
-    // idle cores keep pending_occupied_ clear by invariant, so
-    // ~pending_occupied_ over all cores is exactly "has a free slot". Purely
-    // local (no shared/atomic access) — used to skip early dispatch, and its
-    // shared-queue pop, when this thread has no capacity at all.
     // BitStates of every core on this thread with a free slot to stage onto: a
     // core is unavailable only when running AND its pending slot is occupied.
     // Idle cores keep pending_occupied_ clear by invariant, so ~pending_occupied_
@@ -261,26 +245,6 @@ public:
     BitStates get_free_slot_states() const { return (~pending_occupied_) & (aic_mask_ | aiv_mask_); }
 
     bool has_any_free_slot() const { return get_free_slot_states().has_value(); }
-
-    template <CoreType CT>
-    int32_t get_running_count() const {
-        if constexpr (CT == CoreType::AIC) {
-            return ((~core_states_) & aic_mask_).count();
-        } else {
-            return ((~core_states_) & aiv_mask_).count();
-        }
-    }
-
-    // Return an opaque bitmask for iterating running cores of a given type.
-    // Use pop_first() to extract core bit offsets one at a time.
-    template <CoreType CT>
-    BitStates get_running_cores() const {
-        if constexpr (CT == CoreType::AIC) {
-            return (~core_states_) & aic_mask_;
-        } else {
-            return (~core_states_) & aiv_mask_;
-        }
-    }
 
     BitStates get_all_running_cores() const { return (~core_states_) & (aic_mask_ | aiv_mask_); }
     BitStates get_cluster_offset_states() const { return aic_mask_; }
