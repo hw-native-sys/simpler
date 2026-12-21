@@ -176,7 +176,13 @@ SDMA 还须覆盖同核连续提交、多个公共完成 record、flag/SQ 压力
 
 [多卡 pending close 用例](../../../../tests/st/a5/host_build_graph/signal_payload_defer/test_pending_close.py) 在两/四 rank 提交后立即关闭 Worker。publisher 延后 200 ms，消费者使用 AIV `TLOAD/TSTORE` 读取四个 payload；调用方在 Worker 初始化前持有共享结果缓冲区，关闭后校验全部 peer 数据、完成状态及 domain 已释放并回收。这验证正常关闭对已接受跨卡访问的排空，不代表故障后的未知 DMA 已停止。
 
-[SDMA 错误保留用例](../../../../tests/st/a5/host_build_graph/sdma_defer_wait/test_error_close.py) 在两/四 rank 先校验 4 MiB peer TGET，再于新 run 的成功提交后触发登记容量溢出。关闭诊断采集时，逐卡读取独立目录中的设备错误日志，确认原始 `-102`、逻辑完成数为零、通信域回收被拒绝且关闭后不能创建新资源。该结果证明错误隔离与保留，不将它等同于引擎已停止或强制复用已安全。
+[SDMA 错误保留用例](../../../../tests/st/a5/host_build_graph/sdma_defer_wait/test_error_close.py) 在 Worker 初始化前启用 Host ERROR 日志，以便在 `--log-level null` 下也能检查各 rank 的错误。两卡和四卡用例先校验 4 MiB peer TGET，再记录各 rank 的子进程 PID 和 Host 日志偏移量。
+
+故障注入时，Host 先拦住最后一个 rank，确认其余 rank 的 TGET 已提交、完成条件已登记且仍在等待，再放行最后一个 rank。所有 rank 都完成登记后，Host 才允许各 rank 触发登记容量溢出。握手超时会单独报错。
+
+测试要求 `Worker.close()` 只报告该通信域的窗口回收未确认，且每个子进程 PID 都出现在回收报告中。测试逐 rank 检查本次调用新增的 Host 日志，确认 `ASYNC_WAIT_OVERFLOW`（`-102`）。此时通信域已禁止新使用，Worker 未能确认窗口是否已回收（`released=True, freed=False`），关闭后不能再创建缓冲区。
+
+设备文本日志在子进程退出后可能未及时送达，且调度器已不再输出 `resolved=0 expected=1`。本用例不校验图的逻辑完成数，也不能据此认定 DMA 引擎已停止或内存可安全复用。
 
 ## 4. 性能与选型实验
 

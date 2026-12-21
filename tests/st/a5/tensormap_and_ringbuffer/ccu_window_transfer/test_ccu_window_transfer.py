@@ -82,6 +82,8 @@ def _exercise_window_transfer(
         outputs = [[worker.create_buffer(64), worker.create_buffer(64), worker.create_buffer(32768)] for _ in members]
 
         def run(orch, _args, config):
+            if runtime == "host_build_graph":
+                config.outer_calendar_hash = 0
             domain = orch.get_or_allocate_domain(
                 name=name,
                 members=list(members),
