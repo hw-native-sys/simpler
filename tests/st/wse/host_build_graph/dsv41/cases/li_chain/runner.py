@@ -12,18 +12,18 @@
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
+import pytest
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
-from tests.st.wse.host_build_graph.dsv41.common import indexer_build
-from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program as qa_norm
 
-from . import application, bound_producers, program
+from . import application, program
 from .deploy import deploy
 from .deploy import outputs as chain_outputs
 
@@ -87,6 +87,39 @@ def _check_k_layout(binding, k_inputs):
     assert saw_owner and saw_other
 
 
+def reject_registration_changes(binding, registration):
+    with patch.object(
+        binding.root.batch, "launch", side_effect=AssertionError("invalid lease reached submission")
+    ) as submit:
+        with patch.object(registration, "handle", None), pytest.raises(ValueError, match="original registration"):
+            registration.launch(binding)
+        with patch.object(registration, "binary", None), pytest.raises(ValueError, match="original registration"):
+            registration.launch(binding)
+        kernels = binding.root.kernels
+        for changed in (
+            tuple((role, k) for role, k in kernels if role != "k"),
+            tuple((role, 0 if role == "k" else k) for role, k in kernels),
+            tuple(reversed(kernels)),
+        ):
+            with patch.object(binding.root, "kernels", changed), pytest.raises(ValueError, match="child roles"):
+                registration.launch(binding)
+        projection, post = binding.q_binding.arguments
+        changed = projection, (*post[:-1], projection[-1])
+        with (
+            patch.object(binding.q_binding, "arguments", changed),
+            pytest.raises(ValueError, match="physical arguments"),
+        ):
+            registration.launch(binding)
+        if binding.k_binding.delivery is not None:
+            with (
+                patch.object(binding.k_binding, "delivery", None),
+                pytest.raises(ValueError, match="ordered transport"),
+            ):
+                registration.launch(binding)
+        submit.assert_not_called()
+    registration.check(binding)
+
+
 def run_case(
     case,
     work,
@@ -106,14 +139,11 @@ def run_case(
     profile = json.loads(Path(profile or os.environ["DSV41_PROFILE"]).read_text())
     previous_lib_dir = RuntimeBuilder._LIB_DIR
     RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
-    built = indexer_build.add_qw(
-        with_k=True, k_postprocess=k_postprocess, build_dir=work / "build", pto_isa_root=pto_isa_root
-    )
-    qa_programs = (
-        qa_norm.build(build_dir=work / "producer-qa", pto_isa_root=pto_isa_root) if case == "li_chain_bound" else None
-    )
-    fixture_callable = (
-        program.build_fixture(build_dir=work / "producer-copy", pto_isa_root=pto_isa_root) if qa_programs else None
+    built = program.build(
+        k_postprocess=k_postprocess,
+        build_dir=work / "build",
+        pto_isa_root=pto_isa_root,
+        with_qa=case == "li_chain_bound",
     )
     evidence = []
     try:
@@ -128,86 +158,62 @@ def run_case(
             worker.init()
 
             def run(inputs):
-                producer = None
-                producer_handles = None
-                deployed = dict(inputs)
-                if case == "li_chain_bound":
-                    fixture_rows = tuple(tuple((i + 3) % 20 for i in range(20)) for _ in range(4))
-                    producer = bound_producers.prepare(
-                        worker, inputs, device_ids=device_ids, placement=fixture_rows if remap else None
-                    )
-                    q = dict(inputs["q_inputs"])
-                    q["sources"] = q["sources"].copy()
-                    size = q["plan"].exchanges()[0].source_bytes
-                    q["sources"][:, 64 : 64 + size] = 0xA5
-                    q["qr_source"] = producer.qr_source
-                    deployed.update(
-                        q_inputs=q,
-                        weight_source=producer.weight_source,
-                        k_source=producer.k_source,
-                        weight_inputs=[
-                            dict(part, x=np.full_like(part["x"], 0x3F80)) for part in inputs["weight_inputs"]
-                        ],
-                        k_inputs=dict(inputs["k_inputs"], x=np.full_like(inputs["k_inputs"]["x"], 0x3F80)),
-                    )
-                    producer_handles = producer.register(worker, qa_programs, fixture_callable)
+                fixture_rows = tuple(tuple((i + 3) % 20 for i in range(20)) for _ in range(4))
                 q_rows = tuple(tuple((19 - i + child) % 20 for i in range(20)) for child in range(4))
                 k_rows = ((7, 1, 5, 0, 2, 4, 6, 3), (), (), ())
                 binding = deploy(
                     worker,
-                    deployed,
-                    built=built,
-                    resident_cores=80,
+                    inputs,
+                    fixture_rows=fixture_rows if remap else None,
                     q_placement=q_rows if remap else None,
                     k_placement=k_rows if remap else None,
-                    build_dir=work / "input-transfers",
-                    pto_isa_root=pto_isa_root,
                     device_ids=device_ids,
                 )
+                producer = binding.producer
                 if remap:
                     assert tuple(loc[1] for loc in binding.k_binding.placement.values()) == k_rows[0]
                     for rank, (child, core, _) in enumerate(binding.q_binding.placement):
                         assert core == q_rows[child][rank // 4]
-                _check_k_layout(binding, deployed["k_inputs"])
-                registration = binding.register(built, build_dir=work / "k-transfers", pto_isa_root=pto_isa_root)
+                _check_k_layout(binding, inputs["k_inputs"])
+                registration = built.register(binding)
                 config = CallConfig()
                 config.enable_chip_swimlane = chip_level
                 config.output_prefix = str(work / f"round-{len(evidence)}" / "capture")
                 Path(config.output_prefix).parent.mkdir(parents=True, exist_ok=True)
 
-                def launch(orch, _args, _config):
-                    dependencies = producer.launch(orch, producer_handles, config) if producer else {}
-                    return binding.launch_into(orch, registration, config, **dependencies)
-
-                completion = worker.submit(launch)
-                completion.wait(timeout=1800)
-                check_projection(
-                    Path(config.output_prefix), device_ids, resident=producer is not None, with_k=True, li=True
-                )
+                config.enable_dep_gen = True
+                if evidence:
+                    reject_registration_changes(binding, registration)
+                completion = registration.launch(binding, config)
+                registration.wait(completion, timeout=1800)
+                check_projection(Path(config.output_prefix), device_ids, binding=binding, entry=registration.handle)
                 outputs = _read_outputs(worker, binding, producer)
-                assert len(binding.q_binding.gathers) == 2
+                gathers = [p for p in binding.q_binding.transfers if p is not None]
+                assert len(gathers) == 1 + int(producer is not None)
+                if producer is not None:
+                    assert len(binding.q_binding.qr_source["shards"]) == 10
+                    assert all(
+                        bound == actual
+                        for bound, actual in zip(
+                            producer.outputs["bound_normalized_x"], binding.weight_binding.inputs, strict=True
+                        )
+                    )
+                    assert binding.k_binding.delivery is not None
+                    assert len(binding.k_binding.delivery.transfers) == 64
                 record = dict(
                     round=len(evidence),
-                    owners=list(binding.owners),
+                    owners=list(range(80)),
                     query_count=inputs["q_inputs"]["plan"].query_count,
                     frames=binding.frames,
                     producer_frames=producer.frames if producer else (),
-                    next_global_offset=binding.next_global_offset,
-                    gather_count=len(binding.q_binding.gathers),
-                    registrations=len(registration.owned),
+                    gather_count=len(gathers),
+                    registrations=1,
                     registration_ledger=registration.ledger,
                     all_outputs=list(outputs),
-                    ready_consumed_reuse=(
-                        "actual producer TaskHandle -> Q -> Weights -> K -> "
-                        "RunHandle.wait -> unregister -> next prepare"
-                    ),
+                    ready_consumed_reuse="native task and Group completion, RunHandle.wait, unregister, release",
                 )
                 registration.retire(completion)
-                if producer_handles:
-                    qa_handles, fixture_handle = producer_handles
-                    worker.unregister(fixture_handle)
-                    for handle in qa_handles.values():
-                        worker.unregister(handle)
+                binding.root.batch.close()
                 record["registrations_retired"] = True
                 evidence.append(record)
                 return outputs

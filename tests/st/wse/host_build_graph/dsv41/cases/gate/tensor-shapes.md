@@ -2,25 +2,45 @@
 
 ## Source 120-Core deployment
 
-Each Core has input Xffn [8,64]. 80 Cores partition K, with 96 columns per PE, generating FP32 logits partial sums [8,384]. After SUM, each of the 8 query roots selects 6 experts and delivers IDs and weights; 4 slot roots organize complete activations by actual token.
+The 80 score Cores each consume Xffn [8,64] and BF16 weights [64,384].
+Four PEs split 384 columns, giving FP32 partial logits [8,384]. After SUM,
+eight query roots select six experts each. Score ownership follows HC
+across all 120 physical positions. The requested expert rows map dispatch
+ranks independently of the score ranks. A missing X shard arrives
+via a peer transfer before the score barrier. Host input shards and weights
+are initialized directly in consumer SRAM.
+
+Distribution uses a separate rank map. All four roots gather 80 X shards.
+Three routed roots also gather eight selection rows. Each routed root reads
+its own requests and prequantized external rows, computes the count and
+packs the dispatch buffer. This buffer stores codes, scales, count and
+origins in that order. Unused routed rows are cleared using the actual
+count. The shared slot has a fixed permutation of eight local rows. Its
+members receive the permutation, count and padding through H2D and
+quantize the gathered activations locally. Only routed roots store pairs.
+Inactive distribution ranks participate in the barriers.
 
 ## Inputs, shards and delivery
 
 | Stage | Logical inputs and types | Effective shards and compute members | Output, layout and delivery |
 | ----- | ------------------------ | ------------------------------------ | --------------------------- |
-| Gate partial sums | Xffn BF16[8,5120], W BF16[384,5120] | Cores 0–79 each hold [8,64] and K64×384 weights, with N96 per PE across four PEs | SUM 80 FP32[8,384] partial sums; 8 query roots add bias and select Top-6, publishing I32 IDs and FP32 weights, each [1,6] |
+| Gate partial sums | Xffn BF16[8,5120], W BF16[384,5120] | Score ranks 0–79 each hold [8,64] and K64×384 weights, with N96 per PE across four PEs | SUM 80 FP32[8,384] partial sums; 8 query roots add bias and select Top-6, publishing I32 IDs and FP32 weights, each [1,6] |
 | Expert dispatch | 8 rows of local activations, external EP requests, IDs and weights | Slot roots 0,30,60,90 construct row maps in this invocation's routing order. The routed capacity is the longest preset row count plus at most 8 locally appended rows, at least 8 rows and rounded up to M8 alignment | count U64; each slot has input FP8[cap,5120], E8M0[cap,160]; routed roots also store U32[cap,2] source rank/token, I32 choice and FP32 weight, reading only the first count rows |
 
 `fixed_batch` uses the routing and dispatch Golden from Recipes `2239704f` in place. Routing IDs, source rows and quantized payloads are compared exactly; weights use `atol=1e-3, rtol=1e-2`. NPU replay runs from the pinned Recipes checkout.
 
 ```bash
-PYTHONPATH="$WSE_REPO:$PWD" python -m examples.dsv41.operators.gate.recipes fixed_batch --out "$RECIPES_OUT" --compat-unused-indexer-imports
+PYTHONPATH="$WSE_REPO:$PWD" python -m tests.st.wse.host_build_graph.dsv41.cases.gate.recipes fixed_batch --out "$RECIPES_OUT" --compat-unused-indexer-imports
 ```
 
 The following device final-state views are for `fixed_batch`. Shapes include the capacity and padding actually observed by this case.
+The `placement` rows map the logical owners on each Worker child to 30
+distinct physical Core IDs. The 80 score owners synchronize on their own
+Group. The 120 dispatch owners synchronize before and after the roots gather
+through the X and selection tables, then again around the expert input exchange.
 
-| Final-state tensor | Observed shape per owner | dtype | Physical owner |
-| ------------------ | ------------------------ | ----- | -------------- |
+| Final-state tensor | Observed shape per owner | dtype | Logical owner |
+| ------------------ | ------------------------ | ----- | ------------- |
 | `selected` | `[1, 24]` | u8 | 0–7 |
 | `weights` | `[1, 6]` | fp32 | 0–7 |
 | `slot0_slot_count` | `[1, 8]` | u8 | 0–23 |

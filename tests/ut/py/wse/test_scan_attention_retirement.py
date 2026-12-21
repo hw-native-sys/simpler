@@ -1,0 +1,314 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Drive the application's real ownership paths through SramBinding callbacks."""
+
+from contextlib import ExitStack
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+from simpler import Worker
+from simpler.task_interface import CallConfig, DataType
+from simpler.worker import RunReclamationUnconfirmed
+from simpler.wse import SramBinding
+
+from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import (
+    Image,
+    Region,
+    preflight,
+    quarantined,
+    submit,
+)
+from tests.st.wse.host_build_graph.dsv41.layers.l0_swa import program as swa
+from tests.st.wse.host_build_graph.dsv41.layers.l0_swa.program import Binding
+from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full import program
+from tests.st.wse.host_build_graph.dsv41.layers.retirement import Calls, deployment
+
+
+@pytest.mark.parametrize("removed", [False, True])
+@pytest.mark.parametrize("original", [False, True])
+def test_unregister_error_is_owned_until_teardown(removed, original):
+    handles = tuple(object() for _ in range(3))
+    live = list(handles)
+    attempted = []
+    primary = ValueError("original call failure")
+    secondary = RuntimeError("unregister outcome unknown")
+
+    class Registry:
+        def unregister(self, handle):
+            attempted.append(handle)
+            if handle is not handles[1] or removed:
+                live.remove(handle)
+            if handle is handles[1]:
+                raise secondary
+
+    worker = Registry()
+    calls = Calls(worker)
+    binding = SimpleNamespace(worker=worker, calls=calls, stages={}, batch=None)
+    with pytest.raises((ValueError, RuntimeError)) as caught, deployment(binding):
+        calls.keep(*handles)
+        if original:
+            raise primary
+        calls.retire(*handles)
+    assert caught.value is (primary if original else secondary)
+    assert attempted == (list(reversed(handles)) if original else list(handles))
+    assert live == ([] if removed else [handles[1]])
+    assert quarantined(worker)
+    with pytest.raises(RuntimeError, match="teardown"), deployment(binding):
+        pytest.fail("unconfirmed registration was reused")
+
+
+def test_failed_batch_unregister_prevents_public_return():
+    error = RuntimeError("unconfirmed unregister")
+    attempted = []
+
+    class Registry:
+        def unregister(self, handle):
+            attempted.append(handle)
+            raise error
+
+    worker = Registry()
+    calls = Calls(worker)
+    token = object()
+    binding = SimpleNamespace(worker=worker, calls=calls, stages={}, batch=None)
+    with pytest.raises(RuntimeError) as outcome, deployment(binding), ExitStack() as batch:
+        calls.batch_registration(batch, token)
+    assert outcome.value is error and attempted == [token] and quarantined(worker)
+
+
+class Completion:
+    """Inject at the Worker boundary. The callback and caller can see different errors."""
+
+    def __init__(self, outcome):
+        self.outcome = outcome
+        self.error = ValueError("original execution error")
+        self.waits = []
+        self.finalized = False
+        self.callback = None
+
+    def submit(self, graph, *, completion_callback):
+        self.callback = completion_callback
+        if self.outcome.startswith("submit"):
+            self.finish()
+        return self
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if self.outcome.startswith("timeout") and len(self.waits) == 1:
+            raise TimeoutError("still active")
+        self.finish()
+
+    def finish(self):
+        assert self.callback is not None and not self.finalized
+        self.finalized = True
+        if self.outcome.endswith("success"):
+            self.callback(None)
+            return
+        if self.outcome.endswith("unconfirmed"):
+            self.callback(RunReclamationUnconfirmed(self.error))
+        else:
+            self.callback(self.error)
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["success", "wait-confirmed", "timeout-success", "timeout-unconfirmed", "submit-confirmed", "submit-unconfirmed"],
+)
+def test_delayed_input_retires_only_after_real_callback(outcome):
+    worker = Completion(outcome)
+    field = Region("WK", (64,), 128)
+    image = Image(worker, [field])
+
+    def call():
+        handle = submit(worker, lambda *_: None, readers=(image,))
+        if outcome.startswith("timeout"):
+            with pytest.raises(TimeoutError):
+                handle.wait(1200)
+        with pytest.raises(ValueError, match="reader"):
+            preflight(worker, [field])
+        handle.wait()
+
+    if outcome.endswith("success"):
+        call()
+    else:
+        with pytest.raises(ValueError, match="original execution") as failure:
+            call()
+        assert failure.value is worker.error
+    if outcome.endswith("unconfirmed"):
+        assert quarantined(worker)
+        with pytest.raises(RuntimeError, match="teardown"):
+            preflight(worker, [field])
+    else:
+        preflight(worker, [field])
+        image.require(worker, 0)
+
+
+def _frame(memory, stack):
+    allocations = memory.alloc_local([2], shape=(128,), dtype=DataType.UINT8)
+    stack.callback(memory.free_local, allocations)
+    return allocations[0]
+
+
+def _predecessor(worker, tmp_path):
+    memory = worker.device_memory(worker_id=0)
+    front = dict(cleanup=ExitStack())
+    with SramBinding(worker) as batch:
+        batch.callback(front["cleanup"].close)
+        source = _frame(memory, front["cleanup"])
+    binding = Binding(worker, (0,), CallConfig(), {}, tmp_path, None, None, batch=batch)
+    binding.stages["front"] = front
+    binding.complete(batch.launch(lambda *_: None))
+    return binding, front, source
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "submit-confirmed",
+        "submit-unconfirmed",
+        "wait-confirmed",
+        "wait-unconfirmed",
+        "timeout-success",
+        "timeout-unconfirmed",
+        "success",
+    ],
+)
+def test_edge_retirement(tmp_path, outcome):
+    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0], num_sub_workers=0) as worker:
+        worker.init()
+        binding, front, source = _predecessor(worker, tmp_path)
+        memory = worker.device_memory(worker_id=0)
+        frames = [source.identity]
+        result = Completion(outcome)
+        registration = object()
+        positions = (object(),)
+        scan = SimpleNamespace(output_addresses={"selected_positions": positions})
+
+        sources = SimpleNamespace(release=binding.calls.resources.close)
+        producer = SimpleNamespace(cache=object(), published=Mock())
+        held = front["cleanup"].pop_all()
+        binding.calls.resources.callback(held.close)
+
+        def prepare(owner, inputs, reservations, placement):
+            assert reservations is sources
+            batch = owner.batch
+            for _ in range(2):
+                stack = ExitStack()
+                batch.callback(stack.close)
+                frames.append(_frame(memory, stack).identity)
+            return SimpleNamespace(
+                batch=batch, producer=producer, scan=scan, tasks=(), submitted=None, require_live=Mock(), finish=Mock()
+            )
+
+        def call():
+            with deployment(binding):
+                program._prepare_and_run(binding, {}, None)
+
+        with (
+            patch.object(program, "require_die", return_value=(memory,)),
+            patch.object(program.edge, "reserve_sources", return_value=sources),
+            patch.object(program, "_prepare", prepare),
+            patch.object(program, "_compile", return_value=object()),
+            patch.object(program, "output_bindings"),
+            patch.object(program, "cache_producers") as cache,
+            patch.object(binding, "bindings", Mock()),
+            patch.object(worker, "register", return_value=registration),
+            patch.object(worker, "unregister") as retire,
+            patch.object(worker, "submit", result.submit),
+        ):
+            cache.finish_updates.return_value = {}
+            if outcome.endswith("success"):
+                call()
+                assert binding.outputs["selected_positions"] is positions
+                assert binding.completion is result and set(frames) <= set(worker._fixed_allocations)
+                binding.batch.close()
+                front["cleanup"].close()
+            else:
+                with pytest.raises(ValueError, match="original execution") as caught:
+                    call()
+                assert caught.value is result.error
+            cache.begin_updates.assert_called_once_with(producer.cache)
+            if outcome.endswith("success"):
+                cache.finish_updates.assert_called_once_with(producer.cache, result)
+                producer.published.assert_called_with(result)
+            else:
+                cache.finish_updates.assert_called_once_with(
+                    producer.cache,
+                    None if outcome.startswith("submit") else result,
+                    error=result.error,
+                    confirmed=not outcome.endswith("unconfirmed"),
+                )
+                producer.published.assert_called_once_with()
+            assert result.waits == (
+                [] if outcome.startswith("submit") else [1200, None] if outcome.startswith("timeout") else [1200]
+            )
+            if outcome.endswith("unconfirmed"):
+                assert quarantined(worker)
+                assert set(frames) <= set(worker._fixed_allocations)
+                retire.assert_not_called()
+                with pytest.raises(RuntimeError):
+                    binding.batch.close()
+            else:
+                retire.assert_called_once_with(registration)
+                assert set(frames).isdisjoint(worker._fixed_allocations)
+                assert not quarantined(worker)
+
+
+@pytest.mark.parametrize(
+    "outcome", ["compile", "submit-confirmed", "wait-confirmed", "wait-unconfirmed", "timeout-success"]
+)
+def test_swa_public_retirement(tmp_path, outcome):
+    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0], num_sub_workers=0) as worker:
+        worker.init()
+        memory = worker.device_memory(worker_id=0)
+        registration = object()
+        result = Completion(outcome)
+        observed = []
+
+        def prepare(owner, _inputs):
+            with SramBinding(worker) as batch:
+                owner.batch = batch
+                owner.bindings = Mock()
+                owner.bindings.arguments.return_value = ()
+                stack = ExitStack()
+                batch.callback(stack.close)
+                observed.append(_frame(memory, stack).identity)
+
+        descriptor = swa.build(build_dir=tmp_path)
+        with (
+            patch.object(swa, "_prepare_graph", prepare),
+            patch.object(
+                swa, "compile", return_value=object(), side_effect=result.error if outcome == "compile" else None
+            ),
+            patch.object(swa, "output_bindings"),
+            patch.object(worker, "register", return_value=registration) as register,
+            patch.object(worker, "unregister") as retire,
+            patch.object(worker, "submit", result.submit),
+        ):
+            if outcome.endswith("success"):
+                owner = swa.deploy(worker, {}, built=descriptor, device_ids=(0,))
+                assert owner.completion is result and result.waits == [1200, None]
+                owner.batch.close()
+            else:
+                with pytest.raises(ValueError, match="original execution") as caught:
+                    swa.deploy(worker, {}, built=descriptor, device_ids=(0,))
+                assert caught.value is result.error
+            assert len(observed) == 1
+            if outcome.endswith("unconfirmed"):
+                assert quarantined(worker) and observed[0] in worker._fixed_allocations
+                retire.assert_not_called()
+            else:
+                assert observed[0] not in worker._fixed_allocations and not quarantined(worker)
+                if outcome == "compile":
+                    register.assert_not_called()
+                    retire.assert_not_called()
+                else:
+                    retire.assert_called_once_with(registration)

@@ -7,288 +7,176 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Original L20 compressor, LI publication, retrieval, attention and output sequence."""
+"""The C1 cache, index and paged attention inside one layer initialization transaction."""
 
-from types import SimpleNamespace
+from contextlib import ExitStack
+from dataclasses import dataclass
 
-from .....common import host_binding, tensor_transfer
-from .....common.c1_cache import bind_index_cache, bind_main_cache
-from .....common.deployment import LI_GROUPS
-from .....common.deployment import require_die as require_native_die
-from .....common.exchange import native as exchange
-from .....common.index_scan_inputs import CAND_POOL, query_groups
-from .....common.indexer_qw import KERNEL_IDS, index_cache_basis, require_index_cache_basis, scan_inputs
-from .....common.peer_binding import Region
-from .....common.sparse_attn.fetch import fetch_attention
-from .....operators.c1_compressor import program as compressor
-from .....operators.mla_prolog.kernels.orchestration.deploy import norm_source
-from .....operators.retrieval.kernels.orchestration.deploy import RetrievalMode
-from .....operators.retrieval.kernels.orchestration.deploy import deploy as retrieve
-from ....index_project import project, projection_inputs
+import numpy as np
+from simpler.task_interface import DataType
+
+from .....common import fixed_global_regions as storage
+from .....common.deployment import LI_GROUPS, require_die
+from .....common.index_cache_binding import index_target_spans
+from .....operators.retrieval.kernels.orchestration import deploy as retrieval
+from .....operators.retrieval.kernels.orchestration.layout import partition
+from .... import index_project
 from ....l0_swa.kernels.orchestration.deploy import index_projection
-from ....l0_swa.program import create_binding, input_window, output_ffn
-from ...index_inputs import make_inputs
+from ....l2_c2_full.kernels.orchestration import cache_producers
+from ....l2_c2_full.kernels.orchestration.backbone import prepare_front, prepare_tail
+from ....l2_c2_full.kernels.orchestration.deploy import _cache_sizes, _fixed_operands
+from ....l3_c2_reuse.kernels.orchestration.deploy import prepare_attention
+from ...index_inputs import validate_inputs
 
-CORES = 120
 MIB = 1024 * 1024
 CACHE_OFFSETS = dict(
     split_k=50 * MIB, split_s=60 * MIB, combined_k=61 * MIB, split_pages=70 * MIB, combined_pages=70 * MIB + 4096
 )
 
 
-def require_die(worker, device_ids=(0, 1, 2, 3)):
-    return require_native_die(worker, device_ids)
+@dataclass(frozen=True)
+class Layout:
+    start: int
+    sites: tuple
+    rows: tuple
+    merges: tuple
+    cache_sites: frozenset
+
+    @property
+    def slots(self):
+        return self.sites
 
 
-def gen_cand_pool(binding, candidate_blocks, *, live):
-    """Gather one complete candidate header onto each scan Core."""
-    memories = require_die(binding.worker, binding.device_ids)
-    offset = binding.offset("cand_pool", 48 * MIB)
-    pool, regions, receivers = {}, [], {}
-    nbytes = CAND_POOL * 4
-    for group in query_groups(3):
-        root = group[0]
-        source = candidate_blocks[root]
-        if source.nbytes != nbytes or (source.child, source.core) != divmod(root, 30):
-            raise ValueError("candidate header must reside on its complete scan root")
-        base = memories[source.child].get_base_addr(coreid=source.core)
-        start = source.address.base - base.base
-        regions.append(Region(root, start, source))
-        for owner in group:
-            child, core = divmod(owner, 30)
-            address = memories[child].get_base_addr(coreid=core) + offset
-            destination = tensor_transfer.Endpoint(address, nbytes, child, core, binding.device_ids[child])
-            pool[owner] = destination
-            receivers[owner] = (owner, destination, destination, ((root, start, 0, nbytes),))
-
-    host_binding.validate(memories, binding.device_ids, live=live, writes=pool.items())
-    plan = exchange.prepare_regions(
-        binding.worker,
-        regions,
-        [receivers[owner] for owner in range(CORES)],
-        memories,
-        members=CORES,
-        device_ids=binding.device_ids,
-        global_offset=binding.next_global_offset,
-        kernel_id=120,
-    )
-    handles = binding.built["retrieve"].exchange.register(binding.worker, plan.counts)
-    config = binding.config_for("gen_cand_pool")
-    binding.complete(
-        binding.worker.submit(lambda orch, _args, _config: plan.launch(orch, handles, config)),
-        registrations=tuple(handles.values()),
-    )
-    binding.stages["gen_cand_pool"] = plan
-    binding.next_global_offset = plan.next_global_offset
-    return pool
-
-
-def index_and_retrieve(binding, inputs, sparse, k_source, main_cache, index_cache):
-    config = dict(cores=[None] * 120, blocks=120, owners=list(range(120)))
-    for name in ("li_groups", "li_frontend_plan"):
-        if name in inputs:
-            config[name] = inputs[name]
-    adapted = make_inputs(config, SimpleNamespace(**inputs))
-    front = sparse["cache_bindings"]
-    resident = projection_inputs(front, sparse["front_completion"])
-    adapted["q_inputs"] = dict(adapted["q_inputs"], qr_source=resident["qr_source"])
-    adapted["weight_source"] = resident["weight_source"]
-    adapted["k_inputs"] = dict(adapted["k_inputs"], index_cache=index_cache, start=sparse["start"])
-    upstream = project(binding, dict(adapted, k_source=k_source, kernel_ids=KERNEL_IDS))
-    scan = scan_inputs(binding, upstream, built=binding.built["index_project"], q_receivers=upstream.q_receivers)
-    selected = retrieve(
-        binding.worker,
-        dict(
-            scan,
-            main_cache=main_cache,
-            index_cache=index_cache,
-            start=sparse["start"],
-            ratio=sparse["ratio"],
-            publish_pages=True,
-        ),
-        mode=RetrievalMode.C1,
-        device_ids=binding.device_ids,
-        workspace_offset=binding.offset("retrieve", 42 * MIB),
-        global_offset=binding.next_global_offset,
-    )
-    handles = binding.built["retrieve"].register(binding.worker, selected)
-    config = binding.config_for("retrieve")
-    binding.complete(
-        binding.worker.submit(lambda orch, _args, _config: selected.launch(orch, handles, config)),
-        registrations=(handles["scan"], *handles["exchange"].values()),
-    )
-    binding.stages["retrieve"] = selected
-    binding.next_global_offset = selected.next_global_offset
-    live = []
-    for name in ("x", "coefficients", "rotation", "query", "window"):
-        live.extend((f"{name}[{owner}]", endpoint) for owner, endpoint in front.outputs[name].items())
-    for name in ("candidate_blocks", "selected_positions"):
-        live.extend((f"{name}[{owner}]", endpoint) for owner, endpoint in selected.output_addresses[name].items())
-    live.extend((f"selection_fa{key}", endpoint) for key, endpoint in selected.outputs["selection_fa"].items())
-    for name in ("split_k", "split_s", "combined_k", "split_pages", "combined_pages"):
-        live.extend((f"{name}[{owner}]", endpoint) for owner, endpoint in index_cache[name]["endpoints"].items())
-    live.extend((f"main_pages[{owner}]", endpoint) for owner, endpoint in main_cache["pages"]["endpoints"].items())
-    binding.outputs["cand_pool"] = gen_cand_pool(binding, selected.output_addresses["candidate_blocks"], live=live)
-    live.extend((f"cand_pool[{owner}]", endpoint) for owner, endpoint in binding.outputs["cand_pool"].items())
-    cache = {}
-    for token, group in enumerate(query_groups(2)):
-        for stripe, owner in enumerate(group):
-            half, lane = divmod(stripe, 5)
-            cache[token, half, lane] = dict(
-                query=front.outputs["query"][owner], window=front.outputs["window"][owner], query_compact=True
-            )
-    pool = main_cache["pool"]
-    attended = fetch_attention(
-        binding.worker,
-        dict(
-            sparse,
-            cache_bindings=cache,
-            pool=pool,
-            pool_binding=pool["home_tensors"],
-            pool_slots=pool["shape"][0],
-            table=main_cache["table"],
-        ),
-        selected.outputs["selection_fa"],
-        device_ids=binding.device_ids,
-        workspace_offset=binding.offset("attention", 40 * MIB),
-        extra_live=live,
-        global_offset=binding.next_global_offset,
-    )
-    handles = binding.built["indexed_attention"].register(binding.worker, attended)
-    config = binding.config_for("indexed_attention")
-    binding.complete(
-        binding.worker.submit(lambda orch, _args, _config: attended.launch(orch, handles, config)),
-        registrations=(handles["fetch"], handles["attention"]),
-    )
-    binding.next_global_offset = attended.next_global_offset
-    binding.stages["indexed_attention"] = attended
-    return selected, attended.output_endpoints
-
-
-def deploy(  # noqa: PLR0913
-    worker,
-    inputs,
-    *,
-    built,
-    build_dir,
-    device_ids=(0, 1, 2, 3),
-    global_offset=160 * MIB,
-    config=None,
-    stage_placements=None,
-    pto_isa_root=None,
-    stage_offsets=None,
-    cache_offsets=None,
-    main_page_offset=None,
-):
-    inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
-    binding = create_binding(
-        worker,
-        stage_placements=stage_placements,
-        built=built,
-        build_dir=build_dir,
-        device_ids=device_ids,
-        global_offset=global_offset,
-        config=config,
-        pto_isa_root=pto_isa_root,
-        stage_offsets=stage_offsets,
-    )
+def positions(inputs):
     opts = inputs["options"]
-    history_basis = opts.get("index_history_basis")
-    if len(inputs["index"]["history"][-2]) or history_basis is not None:
-        require_index_cache_basis(history_basis, opts)
-    binding.layer_contract = dict(
-        index_cache_basis=index_cache_basis(opts),
-        dsv41_layer=inputs["options"]["layer"],
-        predecessor_outputs=inputs.get("incoming", {}).get("provenance", []),
-        task_traffic_peer_bytes=True,
-        max_steps=inputs["options"].get("step_budget", 2_000_000_000),
+    start = opts["index_start"]
+    if opts["index_ratio"] != 1 or type(start) is not int or not 0 <= start <= 131072 - 8:
+        raise ValueError("invalid C1 history position")
+    sites = tuple(tuple(divmod(owner, 30) for owner in group) for group in LI_GROUPS)
+    rescan = opts["layer"] == 24
+    rows = tuple(tuple(f.rows for f in partition(start + t + 1, rescan=rescan)) for t in range(8))
+    return Layout(start, sites, rows, tuple(group[0] for group in sites), frozenset((0, i) for i in range(8)))
+
+
+class Caches:
+    """Two complete initial releases followed by the ordered device writes."""
+
+    def __init__(self, binding, inputs, offsets, pool_offset):
+        self.worker = binding.worker
+        self.frame_owner = None
+        memories = require_die(self.worker, binding.device_ids)
+        self.stack = ExitStack()
+        self.reader = ExitStack()
+        self.stack.callback(self.reader.close)
+        binding.calls.resources.callback(self.stack.close)
+        main = [
+            storage.global_region(
+                "main cache", memories, binding.device_ids, pool_offset, np.asarray(inputs["attention"]["pool"]).nbytes
+            )
+        ]
+        index = []
+        for core in range(8):
+            base = memories[0].get_base_addr(coreid=core)
+            for name, size in _cache_sizes(inputs).items():
+                if not 0 < size <= base.nbytes - offsets[name]:
+                    raise ValueError("invalid C1 cache range")
+                target = main if name == "main_pages" else index
+                target.append(storage.region(name, base + offsets[name], size))
+        storage.preflight(self.worker, (*main, *index), disjoint=True)
+        self.main = storage.Reservation(self.worker, main, publications=2)
+        self.reader.callback(self.main.close)
+        self.index = storage.Reservation(self.worker, index, publications=2)
+        self.stack.callback(self.index.close)
+
+    def update_key(self, pages, start):
+        targets = index_target_spans(self.worker, pages, start, 8)
+        return self.index.writer(storage.region("K row", e.address, e.nbytes) for row in targets for e in row)
+
+
+@dataclass(frozen=True)
+class Indexed:
+    index: object
+    scan: object
+    attention: object
+    tasks: tuple
+    cache: object = None
+
+
+def start_front(binding, inputs):
+    layout = positions(inputs)
+    front = prepare_front(binding, dict(inputs, compensated_wq_b=True), scan_plan=layout)
+    return layout, front
+
+
+def _scan(binding, inputs, front, layout, fields, sparse, *, cache=None):
+    batch = binding.batch
+    devices = binding.device_ids
+    index = index_project.prepare(batch, inputs, front, scan_plan=layout, device_ids=devices)
+    binding.stages.update(index_project=index.projection, scan_inputs=index.delivery)
+    abi = binding.bindings
+    for name, args in index.arguments.items():
+        abi.add(name, args)
+    values = dict(index.scan_inputs, start=layout.start, ratio=1, history=inputs["index"]["history"], **fields)
+    plan = retrieval.plan_scan(
+        binding.worker,
+        values,
+        mode=retrieval.RetrievalMode.C1,
+        device_ids=devices,
+        workspace_offset=binding.offset("retrieve", 42 * MIB),
+        projection=retrieval.Projection(batch, layout, index.scan_operands),
     )
-    cache = input_window(binding, dict(inputs, compensated_wq_b=True))
-    sparse = dict(
-        inputs["attention"],
-        cache_bindings=cache,
-        front_completion=binding.completion,
-        ratio=opts["index_ratio"],
-        start=opts["index_start"],
-        history=inputs["index"]["history"],
+    scan = retrieval.prepare(batch, plan, global_offset=binding.next_global_offset)
+    binding.stages["retrieve" if cache is not None else "reindex"] = scan
+    selection = scan.outputs["selection_fa"]
+    sparse.update(selection_scan=scan, selection_fa=selection)
+    fa = prepare_attention(binding, inputs, front, sparse)
+    if cache is None:
+        abi.bind_home(batch, fa["source"].homes, writer_children=())
+    abi.bind_operands(batch, fa["fixed_operands"])
+    abi.add("scan", scan.task_args)
+    abi.add("attention", fa["tasks"])
+    prepare_tail(binding, inputs, front, fa)
+    index.validate()
+    tasks = abi.seal(batch, dependencies=front["dependencies"])
+    return Indexed(index, scan, fa, tasks, cache)
+
+
+def prepare(binding, inputs, *, sources, offsets, pool_offset):
+    validate_inputs(inputs)
+    layout, front = start_front(binding, inputs)
+    cache = cache_producers.prepare(
+        binding.batch,
+        inputs,
+        device_ids=binding.device_ids,
+        front=front,
+        projection=index_projection(inputs),
+        sources=sources,
+        cache_offsets=offsets,
+        pool_offset=pool_offset,
     )
-    owners = tuple(range(8))
-    placement = {r: (0, r) for r in owners}
-    selected_cache_offsets = {name: binding.offset(name, default) for name, default in CACHE_OFFSETS.items()}
-    if cache_offsets is not None:
-        if set(cache_offsets) != set(CACHE_OFFSETS):
-            raise ValueError("cache offsets must retain every original index-cache field")
-        selected_cache_offsets.update(cache_offsets)
-    selected_page_offset = (
-        binding.offset("main_pages", 70 * MIB + 8192) if main_page_offset is None else main_page_offset
-    )
-    if any(
-        type(value) is not int or value < 0 or value % 512
-        for value in (*selected_cache_offsets.values(), selected_page_offset)
-    ):
-        raise ValueError("cache bases must be nonnegative 512-byte SRAM offsets")
-    pool_offset = sparse.get("pool_offset")
-    if pool_offset is None:
-        pool_offset = binding.next_global_offset
-    if type(pool_offset) is not int or pool_offset < 0:
-        raise ValueError("L20 pool_offset must be a nonnegative GM byte offset")
-    main = bind_main_cache(
-        worker,
-        sparse["pool"],
-        sparse["table"],
-        owners=owners,
-        offset=pool_offset,
-        page_offset=selected_page_offset,
-        device_ids=device_ids,
-        owner_placement=placement,
-    )
+    main, index = cache.main_cache, cache.index_cache
     binding.next_global_offset = max(binding.next_global_offset, (pool_offset + main["pool"]["nbytes"] + 63) // 64 * 64)
-    split, combined, _, _, rotation, keys, scales = sparse["history"]
-    index = bind_index_cache(
-        worker,
-        split,
-        combined,
-        owners=owners,
-        offsets=selected_cache_offsets,
-        history=(keys, scales),
-        device_ids=device_ids,
-        owner_placement=placement,
+    binding.stages.update(main_cache=main, index_cache=index, compressor=cache.compressor, key=cache.key)
+    abi = binding.bindings
+    abi.bind_home(binding.batch, main["pool"]["home_tensors"], writer_children=(0,))
+    abi.bind_operands(binding.batch, _fixed_operands(cache))
+    for name, args in cache.arguments.items():
+        abi.add(name, args)
+    fields = dict(
+        main_cache=main, index_cache=index, publish_pages=True, candidate_offset=binding.offset("cand_pool", 48 * MIB)
     )
-    if "index_projection" in sparse:
-        _, _, rotation = sparse["index_projection"]
-    projected = dict(
-        index_projection(inputs),
-        norm=norm_source(cache.outputs["norm"], binding.completion),
-        main_cache=main,
-        start=sparse["start"],
-        rotation=rotation,
-    )
-    compressed = compressor.prepare(
-        worker,
-        projected,
-        device_ids=device_ids,
-        arena_offset=binding.offset("compressor", 32 * MIB),
-        global_offset=binding.next_global_offset,
-        build_dir=binding.build_dir / "compressor_input",
-        pto_isa_root=pto_isa_root,
-    )
-    handle = built["compressor"].register(worker)
-    run = compressed.launch(handle, config=binding.config_for("compressor"))
-    binding.complete(run, registrations=(handle, *compressed.metadata["transfer_registrations"]))
-    binding.stages["compressor"] = compressed
-    binding.next_global_offset = compressed.binding.next_global_offset
-    if compressed.transfers is not None:
-        binding.next_global_offset = max(binding.next_global_offset, compressed.transfers.next_global_offset)
-    selected, attention = index_and_retrieve(
-        binding, inputs, sparse, compressed.resident_outputs(binding.completion)["k_source"], main, index
-    )
-    output_ffn(binding, dict(inputs, front=cache, attention=attention))
-    binding.outputs.update(selected.outputs)
-    binding.outputs["window"] = tuple(cache.outputs["window"][r] for r in sorted(cache.outputs["window"]))
-    binding.outputs["main_cache"] = main
-    binding.outputs["index_cache"] = index
-    binding.outputs["selected_records"] = tuple(
-        selected.output_addresses["selected_positions"][g[0]] for g in LI_GROUPS
-    )
-    binding.outputs["provenance"] = inputs.get("incoming", {}).get("provenance", [])
-    return binding
+    sparse = dict(main_cache=main, table=main["table"])
+    return _scan(binding, inputs, front, layout, fields, sparse, cache=cache)
+
+
+def prepare_rescan(binding, inputs, fields, sparse):
+    layout, front = start_front(binding, inputs)
+    batch = binding.batch
+    if "index_cache" in fields:
+        operands = []
+        for ep in fields["cand_pool"].values():
+            operands.append(ep.protected_input(batch, shapes=(1, 2049), dtype=DataType.INT32))
+        for ep in fields["index_cache"]["split_pages"]["endpoints"].values():
+            operands.append(ep.protected_input(batch, shapes=(ep.nbytes // 4,), dtype=DataType.UINT32))
+        binding.bindings.bind_operands(batch, operands)
+    return _scan(binding, inputs, front, layout, fields, sparse)

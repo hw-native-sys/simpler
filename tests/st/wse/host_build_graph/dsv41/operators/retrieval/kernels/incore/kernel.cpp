@@ -8,31 +8,101 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "scan.h"
 
+#include "../../../../common/index_scan_tile.h"
+#include "../../../../common/linx_core_context.h"
+#include "../../../../common/selection_fa.h"
+#include "../orchestration/layout.h"
+#include "tensor.h"
+#include "intrinsic.h"
+
+namespace {
 template <class T>
-static T *scan_tensor(int64_t value) {
+T *scan_tensor(int64_t value) {
     const auto &tensor = *reinterpret_cast<const Tensor *>(value);
     return reinterpret_cast<T *>(tensor.buffer.addr + tensor.start_offset * get_element_size(tensor.dtype));
 }
+}  // namespace
+
 extern "C" void retrieval_scan_and_select(int64_t *args) {
-    auto *arena = scan_tensor<uint8_t>(args[0]);
-    const auto *meta = reinterpret_cast<const uint64_t *>(arena);
-    const unsigned token = meta[6], stripe = meta[7], device = meta[10];
+    using namespace dsv41::retrieval;
+    auto *frame = scan_tensor<uint8_t>(args[0]);
+    const auto &member = *reinterpret_cast<const Participant *>(frame);
+    const auto roles = member.roles;
+    const unsigned pe = get_pe_id();
     auto block = wse::init_block_group(args);
-    auto barrier = wse::init_group(args, args[9] + get_pe_id());
-    const auto *keys = scan_tensor<peer::Endpoint>(args[5]);
-    const auto *scales = scan_tensor<peer::Endpoint>(args[6]);
-    auto key_group =
-        peer::mixed_group(reinterpret_cast<uint8_t *>(keys[0].sram), keys[0].extent, token, 8, keys, device);
-    auto scale_group =
-        peer::mixed_group(reinterpret_cast<uint8_t *>(scales[0].sram), scales[0].extent, token, 8, scales, device);
-    const auto *cand_pool = meta[12] ? scan_tensor<uint32_t>(args[4]) : nullptr;
-    retrieval::scan(
-        block, barrier, stripe, arena, scan_tensor<uint8_t>(args[1]) + token * meta[8], scan_tensor<__bf16>(args[2]),
-        scan_tensor<uint32_t>(args[3]), key_group, scale_group, cand_pool
-    );
+    const unsigned groups = args[Fields];
+    auto group = wse::init_group(args, groups & 1);
+    const auto layer = groups >> 1;
+    if (layer) {
+        if (layer != LayerGroup) __builtin_trap();
+        // Publish the K update on child 0 and drain every query/weight receiver.
+        pipe_sync();
+        wse::init_group(args, layer).sync();
+    }
+    const Plan *plan = nullptr;
+    if (roles & (Role::Active | Role::Root | Role::Merge | Role::C1 | Role::Observe))
+        plan = reinterpret_cast<const Plan *>(frame);
+    if (plan && plan->capacity) {
+        const auto *candidates = roles & Role::Rescan ? scan_tensor<uint32_t>(args[4]) : nullptr;
+        auto call = [&](auto capacity) {
+            index_scan_tile::run<decltype(capacity)::value>(
+                *plan, frame, scan_tensor<uint8_t>(args[1]), scan_tensor<__bf16>(args[2]),
+                scan_tensor<uint32_t>(args[3]), candidates, pe, block, group
+            );
+        };
+        switch (plan->capacity) {
+        case 128:
+            call(std::integral_constant<int, 128>{});
+            break;
+        case 1024:
+            call(std::integral_constant<int, 1024>{});
+            break;
+        case 8192:
+            call(std::integral_constant<int, 8192>{});
+            break;
+        case 16384:
+            call(std::integral_constant<int, 16384>{});
+            break;
+        default:
+            __builtin_trap();
+        }
+    } else {
+        if (roles & Role::Gather) {
+            pipe_sync();
+            group.sync();
+            pipe_sync();
+            group.sync();
+        }
+        if ((roles & Role::Merge) && !pe) {
+            if (!plan || plan->count) __builtin_trap();
+            index_scan_tile::result(*plan, frame)[0] = 0;
+            if (roles & Role::Candidates) index_scan_tile::result(*plan, frame, true)[0] = 0;
+        }
+    }
+    if (roles & Role::Return) {
+        pipe_sync();
+        group.sync();
+        if (roles & Role::Merge) {
+            const auto *target = reinterpret_cast<const peer::Endpoint *>(frame + plan->returned);
+            exchange::scatter_segment(pe, frame + plan->header, *target, 0, 4 * (1 + plan->count));
+        }
+        pipe_sync();
+        group.sync();
+    }
+    if (roles & Role::C1) {
+        const peer::Endpoint *headers = nullptr;
+        const peer::Endpoint *candidates = nullptr;
+        if (roles & Role::FaReplica) headers = reinterpret_cast<const peer::Endpoint *>(frame + plan->header);
+        if (roles & Role::PoolReplica)
+            candidates = reinterpret_cast<const peer::Endpoint *>(frame + plan->block_output);
+        dsv41::publish_selection_fa(group, pe, headers, candidates);
+    }
+    pipe_sync();
+    // Empty stripes participate too. Do not release the cross-chip cache readers early.
+    if (layer) wse::init_group(args, layer).sync();
 }
+
 extern "C" void kernel_entry(int64_t *args) {
     operator_linx::invoke(args, [&] {
         retrieval_scan_and_select(args);

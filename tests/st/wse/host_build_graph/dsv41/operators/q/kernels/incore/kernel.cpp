@@ -12,68 +12,84 @@
 #include "tensor.h"
 #include "intrinsic.h"
 #include "../../../../common/linx_core_context.h"
-
+#include "../../../../common/exchange/indexed_rows.h"
 #include "../orchestration/frontend_abi.hpp"
 #include "q_path.hpp"
 
-using namespace dsv41_frontend;
-template <class T>
-static T *ptr(uint64_t a) {
-    return reinterpret_cast<T *>(a);
+namespace dsv41_frontend {
+inline uint8_t *address(int64_t argument) {
+    const auto &t = *reinterpret_cast<const Tensor *>(argument);
+    return reinterpret_cast<uint8_t *>(t.buffer.addr) + t.start_offset * get_element_size(t.dtype);
 }
 
+template <int Width>
+inline void project(const Projection &p, uint8_t *base, uint8_t *codes, uint8_t *scales) {
+    dsv41_q_path::project_qb_rope<Width>(
+        base, reinterpret_cast<__fp8_e4m3 *>(codes), reinterpret_cast<__fp8_e4m3 *>(base + p.weight),
+        reinterpret_cast<__fp8_e8m0 *>(scales), reinterpret_cast<__fp8_e8m0 *>(base + p.scales),
+        reinterpret_cast<float *>(base + p.sine), reinterpret_cast<float *>(base + p.cosine), p.output, p.channel
+    );
+}
+
+inline void post(const Post &p, uint8_t *base, uint8_t *sources, uint8_t *control, const wse::BlockGroup &block) {
+    const unsigned pe = get_pe_id();
+    const auto *table = reinterpret_cast<const peer::Endpoint *>(sources);
+    uint8_t *rope = (p.missing[0] || p.missing[1] || p.weight != Absent) ? base : sources;
+    const auto offset = p.rope;
+    unsigned peer = 0;
+    for (unsigned half = 0; half < 2 * p.heads; ++half) {
+        if (!((p.missing[half / 32] >> (half % 32)) & 1u)) continue;
+        if (peer % 4 == pe) exchange::read_indexed_row(table[peer], 0, 128, 1, rope + offset + 128 * half);
+        ++peer;
+    }
+    if (p.weight != Absent && !pe) exchange::read_indexed_row(table[peer], 0, 64, 1, base + p.weight);
+    if (peer || p.weight != Absent) {
+        pipe_sync();
+        block.sync();
+    }
+    auto *input = reinterpret_cast<__bf16 *>(rope + offset);
+    auto *output = base + p.record;
+    if (p.profile == 2) dsv41_q_path::quantize_roped_q(output, input, p.heads);
+    else if (p.profile == 0)
+        dsv41_q_path::hadamard_quant_q<true>(
+            output, input, reinterpret_cast<__bf16 *>(control + p.hadamard), p.heads, p.factor
+        );
+    else if (p.profile == 1)
+        dsv41_q_path::hadamard_quant_q<false>(
+            output, input, reinterpret_cast<__bf16 *>(control + p.hadamard), p.heads, p.factor
+        );
+    else __builtin_trap();
+}
+}  // namespace dsv41_frontend
+
 extern "C" void frontend_entry4threads(int64_t *args) {
+    using namespace dsv41_frontend;
     operator_linx::invoke(args, [&] {
-        const auto &arena = *reinterpret_cast<const Tensor *>(args[0]);
-        uint64_t local = arena.buffer.addr + arena.start_offset;
-        const auto &metadata = *reinterpret_cast<const Tensor *>(args[1]);
-        const auto *offsets = reinterpret_cast<const uint64_t *>(metadata.buffer.addr + metadata.start_offset);
-        const auto &a = *reinterpret_cast<const Offsets *>(offsets);
-        const auto stage = args[2];
-        const Header &h = *ptr<Header>(local + a.header);
-        const Task *tasks = ptr<Task>(local + a.tasks);
-        uint8_t *source = ptr<uint8_t>(local + a.source);
-        uint8_t *destination = ptr<uint8_t>(local + a.destination);
-        if (stage > 2) __builtin_trap();
-        // QR arrives already quantized by the upstream quant_q_b. No QR quant task.
-        if (stage == 1 && h.mode == 1) {
-            for (int i = 0; i < h.qb_tasks; ++i) {
-                const auto &t = tasks[h.qr_tasks + i];
-                // Gather writes the physical M64 input directly, including separate scales.
-                auto *x = reinterpret_cast<__fp8_e4m3 *>(destination + 64);
-                auto *sx = reinterpret_cast<__fp8_e8m0 *>(destination + 64 + 64 * h.qr_width);
-                auto *w = ptr<__fp8_e4m3>(local + a.qb_weights) + i * 64 * h.qr_width;
-                auto *sw = ptr<__fp8_e8m0>(local + a.qb_scales) + i * 64 * (h.qr_width / 32);
-                auto *out = reinterpret_cast<__bf16 *>(source + h.phase_stride + 64);
-                if (h.qr_width == 1280)
-                    dsv41_q_path::project_qb_rope<1280>(
-                        out, x, w, sx, sw, ptr<float>(local + a.sine), ptr<float>(local + a.cosine), t.row_begin,
-                        t.row_end, t.channel_begin, h.heads * 128
-                    );
-                else
-                    dsv41_q_path::project_qb_rope<128>(
-                        out, x, w, sx, sw, ptr<float>(local + a.sine), ptr<float>(local + a.cosine), t.row_begin,
-                        t.row_end, t.channel_begin, h.heads * 128
-                    );
+        uint8_t *base = address(args[0]), *source = address(args[1]), *control = address(args[2]);
+        if (args[3] == 1) {
+            const auto *tasks = reinterpret_cast<const Projection *>(base);
+            for (unsigned i = 0; i < tasks[0].count; ++i) {
+                const auto &p = tasks[i];
+                if (p.width == 1280) project<1280>(p, base, source, control);
+                else if (p.width == 128) project<128>(p, base, source, control);
+                else __builtin_trap();
             }
-        }
-        if (stage == 2 && h.mode == 1) {
-            // H and normalization are explicit input values. The scalar factor occupies
-            // sine's padded row 8 and is control metadata, not a tensor reduction.
-            float norm = h.quant_mode == 2 || !h.post_tasks ? 1.f : ptr<float>(local + a.sine)[8 * 64];
-            for (int i = 0; i < h.post_tasks; ++i) {
-                int q = tasks[h.qr_tasks + h.qb_tasks + i].row_begin;
-                auto *input = reinterpret_cast<__bf16 *>(destination + h.phase_stride + 64 + q * 64 * 128 * 2);
-                auto *output = ptr<uint8_t>(local + a.records) + 64 + q * h.heads * 68;
-                if (h.quant_mode == 2) dsv41_q_path::quantize_roped_q(output, input, h.heads);
-                else if (h.quant_mode == 0)
-                    dsv41_q_path::hadamard_quant_q<true>(output, input, ptr<__bf16>(local + a.hadamard), h.heads, norm);
-                else
-                    dsv41_q_path::hadamard_quant_q<false>(
-                        output, input, ptr<__bf16>(local + a.hadamard), h.heads, norm
-                    );
+        } else if ((args[3] & 0xff) == 2) {
+            const auto *tasks = reinterpret_cast<const Post *>(control);
+            const auto block = wse::init_block_group(args);
+            const unsigned lease = args[3] >> 8;
+            if (lease) {
+                pipe_sync();
+                wse::init_group(args, lease - 1).sync();
             }
-        }
+            for (unsigned i = 0; i < tasks[0].count; ++i)
+                post(tasks[i], base, source, control, block);
+            if (lease) {
+                pipe_sync();
+                wse::init_group(args, lease - 1).sync();
+            }
+        } else __builtin_trap();
+        pipe_sync();
     });
 }
 extern "C" void kernel_entry(int64_t *args) { frontend_entry4threads(args); }

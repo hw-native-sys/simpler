@@ -11,16 +11,17 @@ Read selected IDs and valid counts from the source layer, access the compressed 
 | Locate window and compressed records | Q BF16 [8,64,512], sink FP32 [64]; at most 128 window slots and at most 512 compressed IDs per query | Two groups of 32 heads per query; 5 Cores partition S in each group, with 8 heads per PE. The first Core handles the window and the other 4 handle up to 128 compressed records each | Window U8[256,544] contains FP8[512]+BF16[16]; each compressed-pool row U8[320] contains 256 B of E2M1 FP4[512] codes and BF16[32] scales, grouped by 16 channels |
 | Score and merge within group | Valid records decode to BF16[512]; skip window -1; locate compressed positions through the page table with 128 rows per page | Each head on each Core computes QK, an FP32 maximum and denominator; PV weights are rounded to BF16. The 5 Cores exchange statistics, counting sink once per head | Each group root publishes BF16[32,512], totaling [8,64,512]; WO-input reads heads from 16 roots |
 
-In `fixed_batch`, the segment gather (ID 120) sends eight selection headers to
-80 FA Cores. With default roots, 39 more Cores participate only in barriers.
-C2 Reuse shares [Fetch](../../common/sparse_attn/fetch.cpp) (ID 56) with C1.
-Each of the 64 cache Cores passes `U8[128,320]` records and one `U32` count
-to attention (ID 134). The 16 window Cores use visible positions directly.
-C2 Reuse uses [online softmax](../sparse_attn/tensor-shapes.md#entry-selection-and-precision).
-`full_640` covers all 128 window slots and 512 selected compressed records.
-Each query receives its header from another Device. Each Device uses a distinct
-physical Core permutation. Both cases verify the record counts and valid KV
-bytes on all 64 cache Cores across two launches.
+[Reuse attention](../../operators/sparse_attn/kernels/orchestration/reuse.py)
+executes in a single kernel 134 invocation per Device. Host IDs in
+`fixed_batch` are initialized directly at their active readers. The
+`full_640` case puts eight source headers on other Devices and rotates
+each Device's Core map separately. Only the live ordered ID segment is
+gathered, with its count checked by the first reader. The L3 resident
+path can put that reader on the L2 root while keeping the physical output
+at the original owner. Both halves consume local copies of each real
+320-byte record and use the same [online softmax](../sparse_attn/tensor-shapes.md#entry-selection-and-precision).
+The tests check all active counts and payloads, all inactive roles and
+the sixteen outputs across both launches.
 
 The following device final-state view is for `fixed_batch`. Shapes include the capacity and padding actually observed by this case.
 
@@ -28,4 +29,4 @@ The following device final-state view is for `fixed_batch`. Shapes include the c
 | ------------------ | ------------------------ | ----- | -------------- |
 | `attention` | `[32, 512]` | bf16 | 0–1,3–4,30–31,33–34,60–61,63–64,90–91,93–94 |
 
-[Physical coordinates, data types and address lookup](../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses) · [Deployment](../../common/sparse_attn/fetch.py)
+[Physical coordinates, data types and address lookup](../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses) · [Deployment](../../operators/sparse_attn/kernels/orchestration/reuse.py)

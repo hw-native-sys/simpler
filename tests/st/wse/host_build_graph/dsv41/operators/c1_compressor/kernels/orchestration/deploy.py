@@ -7,403 +7,318 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Native source allocations, bindings and explicit completion dependencies."""
+"""Bind C1 K64 projections and the exact local destinations of their normalized rows."""
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
-from typing import NamedTuple
 
 import numpy as np
-from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from .....common import host_binding, peer_binding, tensor_transfer
-from .....common.c1_cache import cache_slots
-from .....common.deployment import pack_core_list, place_blocks, require_die
-from .....common.exchange import native as exchange
-from .....common.host_binding import encode_bf16, resident_dependencies
+from .....common import compressor_binding, host_binding
+from .....common import fixed_global_regions as storage
+from .....common.c1_cache import cache_slots, main_updates
+from .....common.deployment import pack_core_list, require_die
+from .....common.peer_binding import prepare_sram_peers
+from .....common.tensor_transfer import Endpoint
 from . import layout as L
 
-
-def _upload(worker, address, payload):
-    buffer = worker.create_buffer(len(payload))
-    try:
-        buffer.host_view()[:] = payload
-        worker.copy_to(address, buffer)
-    finally:
-        worker.release_buffer(buffer)
+BLOCKS = 20
+SCALARS = 23
 
 
-def _packed(values, width, per_word, words):
-    result = [0] * words
-    for i, value in enumerate(values):
-        result[i // per_word] |= int(value) << (width * (i % per_word))
-    return result
+def inputs_for_batches(inputs):
+    if "batches" in inputs:
+        if "main_cache" in inputs or "following" in inputs:
+            raise ValueError("C1 collection requires independent activation and query pairs")
+        pairs = tuple(inputs["batches"])
+        if not pairs or len(pairs) > 2:
+            raise ValueError("C1 collects one or two batches")
+        sources, queries = zip(*pairs, strict=True)
+        if any(np.asarray(q).shape != (8, 128, 17) or np.asarray(q).dtype != np.uint8 for q in queries):
+            raise ValueError("expected ordered UINT8[8,128,17] queries")
+        return L.COLLECT, sources, queries
+    sources = [inputs["norm"] if "norm" in inputs else inputs["x"]]
+    if "following" in inputs:
+        sources.append(inputs["following"])
+    return L.CACHE if "main_cache" in inputs else L.PROJECT, tuple(sources), ()
 
 
-def _batch_binding(source, query=None):
-    shards = ()
-    completion = None
-    if isinstance(source, dict):
-        if tuple(source.get("shape", ())) != (8, 5120) or source.get("dtype") != "bf16":
-            raise ValueError("requires native BF16 [8,5120] source")
-        completion = source.get("completion")
-        if completion is None or not callable(getattr(completion, "wait", None)):
-            raise ValueError("resident activation requires its producer completion")
-        shards = tuple(source.get("shards", ()))
-        if len(shards) != 80:
-            raise ValueError("requires eighty K64 shards")
-        for rank, shard in enumerate(shards):
-            endpoint = shard.get("endpoint")
-            stride = shard.get("row_stride_bytes", 128)
-            if (
-                not isinstance(endpoint, tensor_transfer.Endpoint)
-                or shard.get("column") != rank * 64
-                or type(stride) is not int
-                or stride < 128
-                or 7 * stride + 128 > endpoint.nbytes
-            ):
-                raise ValueError("invalid resident K64 shard")
-    elif np.asarray(source).shape != (8, 5120):
-        raise ValueError("activation requires [8,5120]")
-    return dict(source=source, query=query, shards=shards, completion=completion, transfer=None)
-
-
-def _preflight_resident(worker, batches, memories, placement, devices, arena_offsets):
-    live = []
-    for batch, binding in enumerate(batches):
-        if binding["shards"] and binding["source"].get("worker", worker) is not worker:
-            raise ValueError("resident activation belongs to a different Worker")
-        live.extend((f"batch_{batch}.hidden_{rank}", shard["endpoint"]) for rank, shard in enumerate(binding["shards"]))
-    writes = [
-        (
-            f"arena_{batch}.owner_{rank}",
-            tensor_transfer.Endpoint(
-                memories[child].get_base_addr(coreid=core) + offset, L.ARENA, child, core, devices[child]
-            ),
-        )
-        for rank, (child, core) in enumerate(placement)
-        for batch, offset in enumerate(arena_offsets)
-    ]
-    host_binding.validate(memories, devices, live=live, writes=writes)
-
-
-def _layout(members, placement):
-    if len(members) != 80 or len(set(members)) != 80 or any(type(o) is not int or not 0 <= o < 120 for o in members):
-        raise ValueError("requires eighty distinct source logical owners")
-    placement = place_blocks(((owner % 4, owner // 4) for owner in members), placement)
-    ranks = tuple(tuple(r for r, p in enumerate(placement) if p[0] == child) for child in range(4))
-    if any(len(r) != 20 for r in ranks):
-        raise ValueError("source placement requires twenty participants per Device")
-    return placement, ranks
-
-
-def _native(worker, images, memories, placement, devices, global_offset, arena_offset):
-    addresses = [memories[child].get_base_addr(coreid=core) + arena_offset for child, core in placement]
-    sources = [
-        tensor_transfer.Endpoint(address, L.ARENA, child, core, devices[child])
-        for address, (child, core) in zip(addresses, placement, strict=True)
-    ]
-    binding = peer_binding.prepare_peers(
-        worker,
-        sources,
-        memories,
-        consumer_devices=devices,
-        global_offset=global_offset,
-        device_ids=devices,
-    )
-    if images is not None:
-        for address, image in zip(addresses, images, strict=True):
-            for offset, payload in image.items():
-                if offset + len(payload) > L.ARENA:
-                    raise ValueError("compressor input exceeds the private data region")
-                _upload(worker, address + offset, payload)
-    transport = binding.transport
-    return addresses, transport, binding
-
-
-class _BatchStorage(NamedTuple):
-    addresses: list
-    transport: list
-    binding: object
-    auxiliary: tuple
+def _arguments(plan, operands, targets, group):
+    rows = [pack_core_list(plan.placement[r][1] for r in row) for row in plan.ranks]
+    result = []
+    for child, ranks in enumerate(plan.ranks):
+        task = TaskArgs()
+        packed = [0, 0, 0]
+        for i, rank in enumerate(ranks):
+            packed[i // 9] |= rank << (7 * (i % 9))
+            task.add_tensor(plan.frames[rank].slice(0, plan.layouts[rank].workspace).tensor(), TensorArgType.INOUT)
+            task.add_tensor(operands[0, rank], TensorArgType.INPUT)
+        if plan.batches == 2:
+            for rank in ranks:
+                task.add_tensor(operands[1, rank], TensorArgType.INPUT)
+        if targets and child == 0:
+            for i, rank in enumerate(ranks):
+                row = plan.layouts[rank].row
+                if row != L.MISSING:
+                    packed[2] |= 1 << (16 + i)
+                    task.add_tensor(targets[row].tensor, TensorArgType.INOUT)
+            task.add_tensor(plan.cache["pool"]["home_tensors"][child], TensorArgType.INOUT)
+        for value in (
+            child,
+            group,
+            plan.mode,
+            plan.batches,
+            *plan.device_ids,
+            *(v for row in rows for v in row),
+            *packed,
+        ):
+            task.add_scalar(value)
+        result.append(task)
+    return tuple(result)
 
 
 @dataclass
-class Deployment:
-    worker: object
+class Binding:
+    batch: object
     device_ids: tuple
     placement: tuple
     ranks: tuple
-    addresses: list
-    transport: list
-    binding: object
-    outputs: dict
-    options: dict
-    transfers: object = None
-    transfer_program: object = None
-    auxiliary: tuple = ()
+    mode: int
+    batches: int
+    layouts: tuple
+    frames: tuple
+    roots: tuple
+    source_bindings: tuple
+    start: int
+    cache: dict | None
+    pool_updates: tuple
+    publications: tuple
+    fields: dict = field(default_factory=dict)
+    arguments: tuple = ()
+    writes: tuple = ()
+    image: object = None
     metadata: dict = field(default_factory=dict)
+    original: tuple = field(init=False, repr=False)
 
-    def _phase(self, orch, entry, config, phase, options, dependencies):
-        # Collected batches have disjoint output arenas on the same Cores.
-        # Bind the entire span starting at the single copy of W and gamma.
-        storage = self.metadata.get("batch_storage")
-        bases = storage[0].addresses if storage else self.addresses
-        extent = L.ARENA * (len(storage) if storage else 1)
-        bindings = []
-        for child, ranks in enumerate(self.ranks):
-            args = TaskArgs()
-            for rank in ranks:
-                args.add_tensor(bases[rank].tensor(shapes=(extent,), dtype=DataType.UINT8), TensorArgType.INOUT)
-            args.add_tensor(self.binding.endpoints[child], TensorArgType.INPUT)
-            args.add_tensor(self.transport[child], TensorArgType.INOUT)
-            args.add_tensor(self.auxiliary[child], TensorArgType.INOUT)
-            for value in (child, phase, *options):
-                args.add_scalar(int(value))
-            for value in pack_core_list(self.placement[r][1] for r in ranks) + _packed(ranks, 7, 9, 3):
-                args.add_scalar(value)
-            for dep in dependencies:
-                args.add_dep(dep)
-            bindings.append(args)
-        return orch.submit_next_level_group(entry, bindings, config, workers=list(range(4)))
+    @property
+    def worker(self):
+        return self.batch.worker
 
-    def output_bindings(self, batch=None):
-        addresses = (
-            self.addresses
-            if batch is None or not self.options["collect"]
-            else self.metadata["batch_storage"][batch].addresses
+    def _signature(self):
+        homes = () if self.cache is None else tuple(self.cache["pool"]["home_tensors"])
+        return (
+            self.batch,
+            self.device_ids,
+            self.placement,
+            self.ranks,
+            self.mode,
+            self.batches,
+            self.frames,
+            self.roots,
+            self.source_bindings,
+            self.start,
+            self.publications,
+            id(self.cache),
+            homes,
+            self.pool_updates,
+            tuple(self.fields.items()),
+            tuple(storage.arguments(a) for a in self.arguments),
+            self.writes,
+            self.image,
         )
-        return {
-            name: [(addresses[rank] + offset, nbytes) for rank, offset, nbytes in views]
-            for name, views in self.outputs.items()
-        }
 
-    def resident_outputs(self, completion):
-        owners = self.options["owners"]
-        result = {}
-        if self.options["main"]:
-            result["k_source"] = dict(
-                rows=8,
-                cols=512,
-                dtype="bf16",
-                completion=completion,
-                row_records=[
-                    dict(
-                        owner=owners[o],
-                        row=o,
-                        ready_after_task=completion,
-                        endpoint=tensor_transfer.Endpoint(
-                            self.addresses[o] + L.NORMALIZED,
-                            1024,
-                            *self.placement[o],
-                            self.device_ids[self.placement[o][0]],
-                        ),
-                    )
-                    for o in range(8)
-                ],
+    def validate(self):
+        if self._signature() != self.original:
+            raise ValueError("C1 changed its prepared placement, inputs or outputs")
+        self.image.require(self.worker, 0)
+        for publication in self.publications:
+            publication.require(self.worker)
+            if not publication.completion.finalized:
+                raise ValueError("C1 requires a completed HC norm producer")
+        if self.cache is not None:
+            updates = main_updates(
+                self.worker, self.cache, self.device_ids, self.start, 8 * self.batches, batch=self.batch
             )
-        return result
-
-    def _resident(self, memories, *, build_dir, pto_isa_root):
-        cursor = (
-            max(
-                (storage.binding.next_global_offset for storage in self.metadata.get("batch_storage", ())),
-                default=self.binding.next_global_offset,
-            )
-            + 64
-        )
-        for batch, binding in enumerate(self.metadata["batch_bindings"]):
-            if not binding["shards"]:
-                continue
-            addresses = self.metadata["batch_storage"][batch].addresses if self.options["collect"] else self.addresses
-            offset = L.X
-            targets = [
-                tensor_transfer.Endpoint(address + offset, 1024, child, core, self.device_ids[child])
-                for address, (child, core) in zip(addresses, self.placement, strict=True)
-            ]
-            binding["transfer"] = exchange.prepare_strided_rows(
-                self.worker,
-                [(shard["endpoint"], shard.get("row_stride_bytes", 128)) for shard in binding["shards"]],
-                targets,
-                memories,
-                rows=8,
-                width=128,
-                global_offset=cursor,
-                device_ids=self.device_ids,
-            )
-            cursor = binding["transfer"].next_global_offset
-        plans = tuple(binding["transfer"] for binding in self.metadata["batch_bindings"])
-        self.metadata["batch_transfers"] = plans
-        self.metadata["next_global_offset"] = cursor
-        self.transfers = next((plan for plan in plans if plan is not None), None)
-        if self.transfers is not None:
-            self.transfer_program = exchange.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
-
-    def launch_batch(self, entry, batch=0, *, config=None, consumers=()):
-        # The completed consumer invocation acknowledges reuse of the arena.
-        if self.metadata.get("completion") is not None:
-            self.metadata["completion"].wait()
-        for consumer in consumers:
-            consumer.wait()
-        if self.options["collect"]:
-            self.addresses, self.transport, self.binding, self.auxiliary = self.metadata["batch_storage"][batch]
-        binding = self.metadata["batch_bindings"][batch]
-        if binding["completion"] is not None:
-            binding["completion"].wait()
-        self.transfers = binding["transfer"]
-        x, q = binding["source"], binding["query"]
-        for rank, address in enumerate(self.addresses):
-            if q is not None:
-                shards = q[:, rank::80].transpose(1, 0, 2)
-                _upload(self.worker, address + L.Q_SOURCE, np.asarray(shards, "u1").tobytes())
-            if not binding["shards"]:
-                shard = np.asarray(x)[:, rank * 64 : (rank + 1) * 64]
-                _upload(self.worker, address + L.X, encode_bf16(shard))
-        config = config or CallConfig()
-        handles = self.transfer_program.register(self.worker, self.transfers.counts) if self.transfers else None
-        self.metadata["transfer_registrations"] = () if handles is None else tuple(handles.values())
-
-        def orchestration(orch, _args, _config):
-            previous = self.transfers.launch(orch, handles, config) if self.transfers else ()
-            arena_index = batch if self.options["collect"] else 0
-            opts = (self.options["collect"], self.options["main"], self.options["start"], arena_index)
-            for phase in range(4 if self.options["collect"] else 3):
-                previous = (self._phase(orch, entry, config, phase, opts, previous),)
-
-        completion = self.worker.submit(orchestration)
-        self.metadata["completion"] = completion
-        return completion
-
-    def launch(self, entry, *, config=None):
-        completion = None
-        for batch in range(len(self.options["batches"])):
-            completion = self.launch_batch(entry, batch, config=config)
-        return completion
+            if updates != self.pool_updates:
+                raise ValueError("C1 main cache changed after preparation")
 
 
-def _pack_weight(values):
-    return encode_bf16(np.asarray(values).T)
+def _directories(plan, targets, view, table):
+    fields = plan.fields
+    for b in range(plan.batches):
+        partials = [view(fields.get((r, f"partial{b}"), fields[r, "partial0"])) for r in range(80)]
+        for r in plan.roots:
+            if (r, f"table{b}") in fields:
+                table("C1 partial", partials, fields[r, f"table{b}"])
+        if plan.mode == L.COLLECT:
+            for r in range(80):
+                peers = [
+                    view(fields[src, f"latent{b}"].slice(row * 1024, 1024))
+                    for row, src in enumerate(plan.roots)
+                    if src != r
+                ]
+                table("C1 latent", peers, fields[r, f"peers{b}"])
+        if plan.mode == L.CACHE:
+            rows = tuple(view(fields[r, f"row{b}"]) for r in range(8))
+            for j, root in enumerate(plan.roots):
+                peers = (*rows, targets[8 + j]) if b else rows
+                table("C1 K64", peers, fields[root, f"peers{b}"])
+
+
+def _bind(plan, sources, queries, weight, gamma, rotation, slots, targets):
+    fields, batch = plan.fields, plan.batch
+    operands, writes, fixed = {}, [], []
+
+    def view(e, *, activation=False):
+        t = e.tensor(shapes=(8, 64), dtype=DataType.BFLOAT16) if activation else e.tensor()
+        return batch.view(t, child=e.child, core=e.core, address=e.address)
+
+    def static(e, data):
+        batch.input(view(e), data=data)
+        fixed.append(storage.region("C1 static", e.address, e.nbytes))
+
+    def table(name, src, target):
+        prepare_sram_peers(batch, name=name, sources=src, targets=(view(target),))
+        fixed.append(storage.region(name, target.address, target.nbytes))
+
+    def runtime(e):
+        batch.output(view(e))
+        writes.append(storage.region("C1 workspace", e.address, e.nbytes))
+
+    for rank, (layout, frame) in enumerate(zip(plan.layouts, plan.frames, strict=True)):
+        row = layout.row
+        for name, (offset, size) in layout.fields.items():
+            fields[rank, name] = frame.slice(offset, size)
+        selected = [0, 0]
+        if plan.mode == L.CACHE and row != L.MISSING:
+            selected[: plan.batches] = map(int, slots[row::8])
+            static(fields[rank, "rotation"], rotation[row::8].tobytes())
+            runtime(fields[rank, "rotated"])
+            for b in range(plan.batches):
+                e = fields[rank, f"normalized{b}"]
+                fields[row, f"row{b}"] = e
+                runtime(e)
+                target = targets[8 * b + row]
+                prefix = Endpoint(target.address, 1024, target.child, target.core, target.device)
+                fields[row, "latent" if b == 0 else "following"] = prefix
+            fields[row, "normalized"] = fields[row, "row0"]
+        static(fields[rank, "header"], layout.header(plan.mode, selected))
+        static(fields[rank, "wk"], host_binding.encode_bf16(weight[:, rank * 64 : (rank + 1) * 64].T))
+        if "gamma" in layout.fields:
+            static(fields[rank, "gamma"], gamma.tobytes())
+        if layout.gathers:
+            runtime(fields[rank, "scratch"])
+        for b, source in enumerate(sources):
+            if f"partial{b}" in layout.fields:
+                runtime(fields[rank, f"partial{b}"])
+            if plan.mode == L.COLLECT:
+                static(fields[rank, f"query{b}"], np.ascontiguousarray(queries[b]).tobytes())
+                runtime(fields[rank, f"latent{b}"])
+            if not plan.source_bindings[b]:
+                local = fields[rank, f"x{b}"]
+                static(local, host_binding.encode_bf16(np.asarray(source)[:, 64 * rank : 64 * (rank + 1)]))
+                x = view(local, activation=True)
+            else:
+                ep, _ = plan.source_bindings[b][rank]
+                if isinstance(source, dict):
+                    x = view(ep, activation=True)
+                    batch.input(x)
+                else:
+                    x = source[rank]
+                if layout.gathers & (1 << b):
+                    dst = fields[rank, f"source{b}"]
+                    table("C1 hidden", (x,), dst)
+                    x = view(dst)
+            operands[b, rank] = x.tensor
+
+    _directories(plan, targets, view, table)
+    plan.writes = tuple(writes)
+    return operands, fixed
 
 
 def prepare(
-    worker,
+    batch,
     inputs,
     *,
     device_ids=(0, 1, 2, 3),
     placement=None,
-    global_offset=8 * 1024 * 1024,
-    arena_offset=16 * 1024 * 1024,
-    build_dir=None,
-    pto_isa_root=None,
+    targets=(),
+    group_id=3,
+    arena_offset=None,
+    binding_type=Binding,
 ):
-    collect = "batches" in inputs
-    members = list(inputs.get("members", range(80)))
-    main = inputs.get("main_cache")
-    if main is not None and (collect or "following" in inputs):
-        raise ValueError("main-cache requires explicit batch start/rotation")
-    batches = inputs["batches"] if collect else [(inputs["norm"] if "norm" in inputs else inputs["x"], None)]
-    if not collect and "following" in inputs:
-        batches.append((inputs["following"], None))
-    batch_bindings = tuple(_batch_binding(source, query) for source, query in batches)
-    resident_dependencies(
-        {
-            f"batch_{batch}": dict(
-                endpoints=tuple(shard["endpoint"] for shard in binding["shards"]),
-                completion=binding["completion"],
-            )
-            for batch, binding in enumerate(batch_bindings)
-            if binding["shards"]
-        }
-    )
-    if not batch_bindings:
-        raise ValueError("C1 requires at least one batch")
-    arena_offsets = (
-        tuple(arena_offset + batch * L.ARENA for batch in range(len(batches))) if collect else (arena_offset,)
-    )
-    devices = tuple(device_ids)
+    """Plan every operand in the caller's batch before its first upload."""
+    worker, devices = batch.worker, tuple(device_ids)
     memories = require_die(worker, devices)
-    placement, ranks = _layout(members, placement)
-    _preflight_resident(worker, batch_bindings, memories, placement, devices, arena_offsets)
-    images = [{} for _ in range(80)]
-    weight = np.asarray(inputs["wk"]).reshape(512, 5120)
-    for rank, image in enumerate(images):
-        image[L.W] = encode_bf16(weight[:, rank * 64 : (rank + 1) * 64].T)
-    if "gamma" in inputs:
-        for image in images[:8]:
-            image[L.GAMMA] = np.asarray(inputs["gamma"], "<f4").reshape(512).tobytes()
-    if main is not None:
-        pool = main["pool"]
-        if pool.get("memory") != "global" or pool.get("worker") is not worker:
-            raise ValueError("main pool must be this Worker's native external GM")
-
-        cache_slots(main["table"], pool["shape"][0], inputs["start"], 8)
-        pages = np.asarray(main["table"], "<u4").ravel()
-        if pages.nbytes > L.MAIN - L.PAGES:
-            raise ValueError("main page table exceeds arena")
-        for rank, image in enumerate(images[:8]):
-            image[L.PAGES] = pages.tobytes()
-            offset = L.ROTATION + 256 * rank
-            image[offset] = np.asarray(inputs["rotation"], "<f4").reshape(8, 64)[rank].tobytes()
-            image[L.MAIN] = np.asarray(
-                [
-                    pool["addresses"][next(owner for owner in pool["owners"] if owner % 4 == members[rank] % 4)].base,
-                    pool["shape"][0],
-                ],
-                "<u8",
-            ).tobytes()
-    addresses, transport, binding = _native(worker, images, memories, placement, devices, global_offset, arena_offset)
-    outputs = (
-        {
-            "latent": [(r, L.PARTIAL + r * 2048, 2048) for r in range(8)],
-            "latent_out": [(r, L.LATENT, 8192) for r in range(80)],
-            "q_gather": [(r, L.Q_GATHER, 17408) for r in range(80)],
-        }
-        if collect
-        else ({"normalized": [(r, L.NORMALIZED, 1024) for r in range(8)]} if main is not None else {})
-    )
-    result = Deployment(
-        worker,
-        devices,
-        placement,
-        ranks,
-        addresses,
-        transport,
-        binding,
-        outputs,
-        dict(
-            owners=tuple(members[:8]),
-            batches=batches,
-            collect=collect,
-            main=main is not None,
-            start=inputs.get("start", 0),
-        ),
-    )
-    cache = inputs.get("main_cache")
-    if cache is None:
-        result.auxiliary = tuple(
-            (m.get_base_addr(memory="global") + binding.next_global_offset).tensor(shapes=(64,), dtype=DataType.UINT8)
-            for m in memories
+    mode, sources, queries = inputs_for_batches(inputs)
+    count = len(sources)
+    if type(group_id) is not int or not 0 <= group_id < 8 or (mode == L.CACHE) != bool(targets):
+        raise ValueError("C1 cache writes require the actual local K prefixes and a valid Group")
+    members = tuple(inputs.get("members", range(80)))
+    sites, ranks = compressor_binding.positions(members, placement)
+    bindings = tuple(compressor_binding.activation(src, worker, batch) for src in sources)
+    publications = tuple(src["publication"] for src in sources if isinstance(src, dict))
+    if publications:
+        held = ExitStack()
+        batch.callback(held.close)
+        for pub in dict.fromkeys(publications):
+            if not pub.completion.finalized:
+                raise ValueError("C1 requires a completed HC norm producer")
+            pub.generation.retain(worker, held)
+    weight = np.asarray(inputs["wk"])
+    gamma = np.asarray(inputs["gamma"], "<f4") if mode != L.PROJECT else None
+    if weight.shape != (512, 5120) or (gamma is not None and gamma.shape != (512,)):
+        raise ValueError("C1 requires WK[512,5120] and one scale per normalized channel")
+    start, cache = inputs.get("start", 0), inputs.get("main_cache")
+    updates, slots, rotation = (), (), None
+    roots = tuple(range(8))
+    if cache is not None:
+        destinations = compressor_binding.prefixes(batch, targets, devices, 8, count)
+        if not set(destinations) <= set(sites):
+            raise ValueError("C1 K64 destinations must be active projection sites")
+        roots = tuple(sites.index(x) for x in destinations)
+        updates = main_updates(worker, cache, devices, start, 8 * count, batch=batch)
+        slots = cache_slots(cache["table"], cache["pool"]["shape"][0], start, 8 * count)
+        rotation = np.asarray(inputs["rotation"], "<f4").reshape(8 * count, 64)
+    layouts = []
+    for rank, site in enumerate(sites):
+        row = roots.index(rank) if rank in roots else L.MISSING
+        gathers = sum(
+            1 << b for b, parts in enumerate(bindings) if parts and (parts[rank][0].child, parts[rank][0].core) != site
         )
-    else:
-        pool = cache["pool"]
-        if pool.get("worker") is not worker:
-            raise ValueError("main pool belongs to a different Worker")
-        result.auxiliary = tuple(pool["home_tensors"][child] for child in range(4))
-    if collect:
-        plans = [_BatchStorage(addresses, transport, binding, result.auxiliary)]
-        cursor = binding.next_global_offset + 64
-        for batch in range(1, len(batches)):
-            batch_addresses, batch_transport, batch_binding = _native(
-                worker, None, memories, placement, devices, cursor, arena_offsets[batch]
-            )
-            auxiliary = tuple(
-                (m.get_base_addr(memory="global") + batch_binding.next_global_offset).tensor(
-                    shapes=(64,), dtype=DataType.UINT8
-                )
-                for m in memories
-            )
-            plans.append(_BatchStorage(batch_addresses, batch_transport, batch_binding, auxiliary))
-            cursor = batch_binding.next_global_offset + 64
-        result.metadata["batch_storage"] = tuple(plans)
-    result.metadata["batch_bindings"] = batch_bindings
-    result._resident(memories, build_dir=build_dir, pto_isa_root=pto_isa_root)
+        layouts.append(L.Frame(row, mode, count, gathers, [not part for part in bindings]))
+    frames = compressor_binding.frames(
+        worker,
+        memories,
+        devices,
+        sites,
+        ranks,
+        [f.size for f in layouts],
+        batch if arena_offset is None else None,
+        arena_offset,
+        bindings,
+    )
+    result = binding_type(
+        batch,
+        devices,
+        sites,
+        ranks,
+        mode,
+        count,
+        tuple(layouts),
+        frames,
+        roots,
+        bindings,
+        start,
+        cache,
+        updates,
+        publications,
+    )
+    operands, static = _bind(result, sources, queries, weight, gamma, rotation, slots, targets)
+    result.arguments = _arguments(result, operands, targets, group_id)
+    result.image = storage.Image(worker, static, batch=batch)
+    storage.activate_batch(batch, (result.image,))
+    result.original = result._signature()
+    result.validate()
     return result

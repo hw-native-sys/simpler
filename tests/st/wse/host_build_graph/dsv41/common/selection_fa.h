@@ -8,21 +8,26 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+
 #pragma once
-#include "exchange/rows.h"
+#include "exchange/indexed_rows.h"
 
 namespace dsv41 {
-// Query stripes are three columns of five Cores. Only rank zero owns a source header.
+inline void gather_header(unsigned pe, const peer::Endpoint *pair, unsigned capacity) {
+    const auto bytes = pair[0].extent;
+    if (bytes != pair[1].extent || bytes < 4 || bytes > capacity || bytes % 4) __builtin_trap();
+    exchange::gather_segment(pe, exchange::range(pair[0], 0, bytes), pair[1], 0, bytes);
+}
+
+// Both headers belong to the same ordered selection and share a readiness and consumed round.
 inline void publish_selection_fa(
-    const peer::Group &group, const wse::BlockGroup &block, unsigned pe, uint64_t root_address, uint8_t *local
+    const wse::Group &group, unsigned pe, const peer::Endpoint *destinations, const peer::Endpoint *candidates
 ) {
-    constexpr uint32_t bytes = 513 * sizeof(int32_t);
-    constexpr uint32_t prefix[16] = {0,     bytes, bytes, bytes, bytes, bytes, bytes, bytes,
-                                     bytes, bytes, bytes, bytes, bytes, bytes, bytes, bytes};
-    if (!group.rank()) block.sync();
-    const uint64_t sources[15] = {root_address};
-    auto *root = reinterpret_cast<uint8_t *>(root_address);
-    const peer::Group lane{root, bytes, group.rank(), group.size(), sources, group.barrier};
-    exchange::gather_rows(lane, pe, 1, prefix, root, local, -1, 10);
+    pipe_sync();
+    group.sync();
+    if (destinations) gather_header(pe, destinations, 2052);
+    if (candidates) gather_header(pe, candidates, 8196);
+    pipe_sync();
+    group.sync();
 }
 }  // namespace dsv41

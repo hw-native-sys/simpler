@@ -10,6 +10,7 @@
  */
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
+#include "../../../../common/exchange/rows.h"
 #include "intrinsic.h"
 #include <wse/group.h>
 #include "../orchestration/layout.h"
@@ -196,38 +197,52 @@ static void project(
     }
 }
 
-static void project_wo(
-    unsigned phase, unsigned rank, unsigned pe, unsigned device, uint8_t *arena, const peer::Endpoint *endpoints,
-    const wse::Group &barrier
-) {
-    auto lane = peer::mixed_group(arena + layout::PARTIAL, 8 * 5120 * 4, rank % 64, 64, endpoints, device, &barrier);
-    auto *partial = reinterpret_cast<float *>(arena + layout::PARTIAL);
-    if (phase == 101) {
-        if (rank < 64)
-            project(
-                pe, reinterpret_cast<dsv41::F8 *>(arena + layout::CODES),
-                reinterpret_cast<dsv41::E8 *>(arena + layout::SCALES),
-                reinterpret_cast<dsv41::F8 *>(arena + layout::WA), reinterpret_cast<dsv41::E8 *>(arena + layout::SA),
-                reinterpret_cast<dsv41::F8 *>(arena + layout::WB), reinterpret_cast<dsv41::E8 *>(arena + layout::SB),
-                partial
-            );
-        lane.sync();
-        if (rank < 64) peer::publish_rows(lane, partial, 8, 5120 * 4, 5120 * 4, pe, 32 * 4);
-    } else
-        exchange::ReduceScatter8x64<64, 80>::run(
-            lane, partial, reinterpret_cast<__bf16 *>(arena + layout::OUT), rank, pe
-        );
+static uint8_t *bytes(int64_t arg) {
+    const auto &tensor = *reinterpret_cast<const Tensor *>(arg);
+    return reinterpret_cast<uint8_t *>(tensor.buffer.addr) + tensor.start_offset;
 }
 }  // namespace
+
+#include <wse/pipe_sync.h>
+
 extern "C" void kernel_entry(int64_t *args) {
-    auto *a = reinterpret_cast<Tensor *>(args[0]);
-    auto *e = reinterpret_cast<Tensor *>(args[1]);
-    auto *arena = reinterpret_cast<uint8_t *>(a->buffer.addr) + a->start_offset;
-    auto *endpoints =
-        reinterpret_cast<const peer::Endpoint *>(reinterpret_cast<const uint8_t *>(e->buffer.addr) + e->start_offset);
-    const unsigned phase = args[3], rank = args[4], device = args[5], pe = get_pe_id();
-    auto lane = wse::init_group(args, pe);
+    auto *arena = bytes(args[0]);
+    auto *endpoints = reinterpret_cast<const peer::Endpoint *>(bytes(args[1]));
+    const unsigned owner = args[8], projection = args[9], id = args[10], pe = get_pe_id();
+    auto barrier = wse::init_group(args, id);
     operator_linx::invoke(args, [&] {
-        project_wo(phase, rank, pe, device, arena, endpoints, lane);
+        const bool transfer = reinterpret_cast<const Tensor *>(args[0])->shapes[0] > layout::SCRATCH;
+        // A remap can leave some projection Cores without a matching resident replica.
+        if (args[11]) {
+            pipe_sync();
+            barrier.sync();
+            if (transfer) {
+                exchange::gather_input(pe, *reinterpret_cast<const Tensor *>(args[2]), arena + layout::SCRATCH, 32768);
+                exchange::gather_input(
+                    pe, *reinterpret_cast<const Tensor *>(args[3]), arena + layout::SCRATCH + 32768, 1024
+                );
+            }
+            pipe_sync();
+            barrier.sync();
+        }
+        if (projection < 64) {
+            project(
+                pe, reinterpret_cast<dsv41::F8 *>(transfer ? arena + layout::SCRATCH : bytes(args[2])),
+                reinterpret_cast<dsv41::E8 *>(transfer ? arena + layout::SCRATCH + 32768 : bytes(args[3])),
+                reinterpret_cast<dsv41::F8 *>(bytes(args[4])), reinterpret_cast<dsv41::E8 *>(bytes(args[5])),
+                reinterpret_cast<dsv41::F8 *>(bytes(args[6])), reinterpret_cast<dsv41::E8 *>(bytes(args[7])),
+                reinterpret_cast<float *>(arena + layout::PARTIAL)
+            );
+        }
+        pipe_sync();
+        barrier.sync();
+        // Every reduction uses the same bounded origin, including owners without a local partial.
+        auto *origin = reinterpret_cast<uint8_t *>(endpoints[0].sram);
+        auto lane = peer::mixed_group(origin, 8 * 5120 * 4, 0, 64, endpoints, endpoints[0].device_id, &barrier);
+        exchange::ReduceScatter8x64<64, 80>::run(
+            lane, reinterpret_cast<float *>(origin), reinterpret_cast<__bf16 *>(arena), owner, pe
+        );
+        pipe_sync();
+        barrier.sync();
     });
 }

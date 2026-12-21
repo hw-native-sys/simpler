@@ -7,249 +7,196 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Original Q64/KV40 slicing and independent native projection submissions."""
+"""Reserve native Q/KV frames while retaining complete input identities."""
 
-import hashlib
-import json
-from dataclasses import dataclass
-from pathlib import Path
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-import numpy as np
-from simpler.task_interface import TaskArgs, TensorArgType
+from .....common.deployment import FrameInputs, allocate_frames, core_lists, pack_core_list, require_die
+from .....common.host_binding import tensor_endpoint as endpoint
+from .....common.peer_binding import prepare_sram_peers
+from .....common.rotation import RotationReplica
+from .layout import FIELDS, KV_BYTES, QUERY_BYTES
 
-from .....common.deployment import COLUMNS, RETICLES, ROWS, core_lists, pack_core_list, require_die
-from .....common.host_binding import encode_bf16, validate
-from .....common.peer_binding import prepare_peers as bind_peers
-from .....common.rotation import bf16_rotation
-from .....common.tensor_transfer import Endpoint
-from .layout import ARENA_BYTES, FIELDS
-
-QUERY_RANKS = 64
-KV_RANKS = 40
-KV_CORES_PER_DEVICE = KV_RANKS // RETICLES
-KV_OFFSET = FIELDS["hidden"][0]
-KV_FIELDS = ("hidden", "kv_codes", "kv_scales", "wkv", "skv", "kv_sum", "kv_rotation")
-QUERY_FIELDS = tuple(name for name in FIELDS if name not in KV_FIELDS)
+SPECS = {
+    "qr_input": ((8, 1280), DataType.UINT8),
+    "qr_scales": ((8, 40), DataType.UINT8),
+    "wq": ((1280, 32768), DataType.UINT8),
+    "sq": ((32768, 40), DataType.UINT8),
+    "rotation": ((8, 32, 2), DataType.FLOAT32),
+    "hidden": ((80, 8, 64), DataType.BFLOAT16),
+    "wkv": ((5120, 512), DataType.UINT8),
+    "skv": ((512, 160), DataType.UINT8),
+}
 
 
-def checked(root, meta, name):
-    raw = (root / (name + ".bin")).read_bytes()
-    if hashlib.sha256(raw).hexdigest() != meta["sha256"][name]:
-        raise ValueError("capture hash mismatch " + name)
-    return raw
-
-
-def capture(path):
-    root = Path(path)
-    meta = json.loads((root / "source.json").read_text())
-
-    def read(name, dtype, shape):
-        return np.frombuffer(checked(root, meta, name), dtype).reshape(shape)
-
-    return read
-
-
-def capture_projection_inputs(opts):
-    q, kv, rot = [capture(opts[key]) for key in ("projection", "kv_projection", "rotation")]
-    rotation = np.stack([rot(n, "<f4", (8, 64))[:, ::2] for n in ("cos", "sin")], axis=2)
-    return (
-        dict(wq=q("w_nz", "u1", (1024, 1280, 32)), sq=q("w_scale", "u1", (20, 32768, 2))),
-        dict(
-            wkv=kv("w_nz", "u1", (16, 5120, 32)),
-            skv=kv("w_scale", "u1", (80, 512, 2)).transpose(1, 0, 2).reshape(512, 160),
-        ),
-        rotation,
-    )
-
-
-def bind_q_projection(inputs, rank, rotation):
-    return {
-        "wq": np.asarray(inputs["wq"])[16 * rank : 16 * (rank + 1)].transpose(1, 0, 2).tobytes(),
-        "sq": np.asarray(inputs["sq"])[:, 512 * rank : 512 * (rank + 1)].transpose(1, 0, 2).tobytes(),
-        "rotation": rotation,
-        "qr_input": None
-        if inputs.get("qr_input") is None
-        else np.asarray(getattr(inputs["qr_input"], "data", inputs["qr_input"]), "u1").tobytes(),
-        "qr_scales": None
-        if inputs.get("qr_scales") is None
-        else np.asarray(getattr(inputs["qr_scales"], "data", inputs["qr_scales"]), "u1").tobytes(),
-    }
-
-
-def bind_kv_projection(inputs, rank, rotation):
-    hidden = inputs.get("hidden")
-    hidden = (
-        None if hidden is None else np.asarray(getattr(hidden, "data", hidden)).reshape(8, 80, 64).transpose(1, 0, 2)
-    )
-    return {
-        "hidden": None if hidden is None else encode_bf16(hidden[2 * rank : 2 * (rank + 1)]),
-        "wkv": np.asarray(inputs["wkv"])[:, 128 * rank : 128 * (rank + 1)].transpose(1, 0, 2).tobytes(),
-        "skv": np.asarray(inputs["skv"])[:, 4 * rank : 4 * (rank + 1)].tobytes(),
-        "kv_rotation": rotation if rank < 32 else None,
-    }
-
-
-@dataclass
-class Binding:
-    device_ids: tuple
-    query_cores: tuple
-    kv_cores: tuple
-    query_arenas: tuple[Endpoint, ...]
-    kv_arenas: tuple[Endpoint, ...]
-    peers: object
-    inputs: dict
-    outputs: dict
-
-    @property
-    def input_endpoints(self):
-        return self.inputs
-
-    @property
-    def output_endpoints(self):
-        return self.outputs
-
-    @property
-    def next_global_offset(self):
-        return self.peers.next_global_offset
-
-    def add_core_tensors(self, args, child, *, kv):
-        arenas = self.kv_arenas if kv else self.query_arenas
-        for arena in arenas[child::4]:
-            args.add_tensor(arena.tensor(), TensorArgType.INOUT)
-        if kv:
-            args.add_tensor(self.peers.endpoints[child], TensorArgType.INPUT)
-            args.add_tensor(self.peers.transport[child], TensorArgType.INOUT)
-
-    def _launch(self, orch, handles, config, mode, phase, dependencies):
-        kv = mode == 18
-        arguments = []
-        for child in range(4):
-            args = TaskArgs()
-            self.add_core_tensors(args, child, kv=kv)
-            cores = self.kv_cores if kv else self.query_cores
-            for value in (child, phase, mode, *pack_core_list(cores[child])):
-                args.add_scalar(value)
-            for dependency in dependencies:
-                args.add_dep(dependency)
-            arguments.append(args)
-        return orch.submit_next_level_group(handles[mode], arguments, config, workers=list(range(4)))
-
-    def launch_query(self, orch, handles, config, *, dependencies=(), compensated=False):
-        return self._launch(orch, handles, config, 137 if compensated else 17, 0, dependencies)
-
-    def launch_kv(self, orch, handles, config, *, dependencies=()):
-        projected = self._launch(orch, handles, config, 18, 0, dependencies)
-        return self.finish_kv(orch, handles, config, dependencies=(projected,))
-
-    def finish_kv(self, orch, handles, config, *, dependencies):
-        reduced = self._launch(orch, handles, config, 18, 1, dependencies)
-        return self._launch(orch, handles, config, 18, 2, (reduced,))
-
-    def launch(self, orch, handles, config, *, dependencies=(), compensated=True):
-        query = self.launch_query(orch, handles, config, dependencies=dependencies, compensated=compensated)
-        kv = self.launch_kv(orch, handles, config, dependencies=dependencies)
-        return query, kv
-
-
-def deploy_window_qkv(
-    worker,
+def prepare(  # noqa: PLR0912
+    batch,
     inputs,
     *,
     device_ids=(0, 1, 2, 3),
-    workspace_offset=0,
-    global_offset=96 * 1024 * 1024,
     query_cores=None,
     kv_cores=None,
+    group_id=5,
+    compensated=False,
 ):
-    memories = require_die(worker, device_ids)
-    if workspace_offset < 0 or workspace_offset % 64:
-        raise ValueError("QKV workspace must be aligned")
-    query_cores = core_lists(query_cores, QUERY_RANKS // 4)
-    kv_cores = core_lists(kv_cores, KV_CORES_PER_DEVICE, first_core=ROWS * COLUMNS - KV_CORES_PER_DEVICE)
-    if "options" in inputs:
-        q, kv, rotation = capture_projection_inputs(inputs["options"])
-        inputs = dict(inputs, **q, **kv, rotation=rotation)
+    worker = batch.worker
+    devices = tuple(device_ids)
+    memories = require_die(worker, devices)
+    query = core_lists(query_cores, 16)
+    kv = core_lists(kv_cores, 10, first_core=20)
+    if any(set(q) & set(k) for q, k in zip(query, kv, strict=True)):
+        raise ValueError("Q and KV must use disjoint physical Cores")
+    if type(group_id) is not int or not 0 <= group_id < 8:
+        raise ValueError("QKV Group ID must be in [0, 8)")
+    rows = tuple(q + v for q, v in zip(query, kv, strict=True))
+    sizes = ([QUERY_BYTES] * 16 + [KV_BYTES + 1600] * 8 + [KV_BYTES - 2048 + 1600] * 2,) * 4
+    frames, cleanup = allocate_frames(batch, memories, rows, sizes)
+    initial = FrameInputs(batch)
+    allocations = tuple(dict(zip(row, frame, strict=True)) for row, frame in zip(rows, frames, strict=True))
+    windows = [{} for _ in rows]
+    partials, tables = [], []
+    activations = {name: [] for name in ("qr_input", "qr_scales", "hidden")}
+    rotations = []
+    replicas = []
+    coefficients = inputs["rotation"].tobytes()
+    for rank in range(104):
+        is_q = rank < 64
+        index = rank if is_q else rank - 64
+        child = index % 4
+        core = (query if is_q else kv)[child][index // 4]
+        base = allocations[child][core]
 
-    def region(rank, cores, offset, size):
-        child = rank % 4
-        core = cores[child][rank // 4]
-        address = memories[child].get_base_addr(coreid=core) + workspace_offset + offset
-        return Endpoint(address, size, child, core, device_ids[child])
+        def view(offset, size, dtype=DataType.UINT8, a=base, c=child, k=core):
+            start = a + offset
+            return batch.view(
+                start.tensor(size if isinstance(size, tuple) else (size,), dtype), address=start, child=c, core=k
+            )
 
-    query_arenas = tuple(region(rank, query_cores, 0, KV_OFFSET) for rank in range(QUERY_RANKS))
-    kv_arenas = tuple(region(rank, kv_cores, KV_OFFSET, ARENA_BYTES - KV_OFFSET) for rank in range(KV_RANKS))
-    validate(
-        memories,
-        device_ids,
-        live=(),
-        writes=(
-            *((f"Q arena {rank}", arena) for rank, arena in enumerate(query_arenas)),
-            *((f"KV arena {rank}", arena) for rank, arena in enumerate(kv_arenas)),
-        ),
-    )
-
-    rotation = bf16_rotation(inputs["rotation"]).tobytes()
-    encoded = []
-    exposed = {name: {} for name in FIELDS}
-    for arenas, fields, base_offset, bind in (
-        (query_arenas, QUERY_FIELDS, 0, lambda rank: bind_q_projection(inputs, rank, rotation)),
-        (kv_arenas, KV_FIELDS, KV_OFFSET, lambda rank: bind_kv_projection(inputs, rank, rotation)),
+        length = QUERY_BYTES if is_q else KV_BYTES - (2048 if index >= 32 else 0)
+        windows[child][core] = base.tensor((length,), DataType.UINT8)
+        names = ("qr_input", "qr_scales", "wq", "sq", "rotation") if is_q else ("hidden", "wkv", "skv")
+        for name in names:
+            field = view(*FIELDS[name])
+            if name in activations:
+                activations[name].append(field)
+            if name not in inputs:
+                batch.output(field)
+                continue
+            value = inputs[name]
+            if name == "rotation":
+                continue
+            if name == "wq":
+                value = value[:, 512 * index : 512 * (index + 1)]
+            elif name == "sq":
+                value = value[512 * index : 512 * (index + 1)]
+            elif name == "hidden":
+                value = value[2 * index : 2 * index + 2]
+            elif name == "wkv":
+                value = value[128 * index : 128 * (index + 1)]
+            elif name == "skv":
+                value = value[:, 4 * index : 4 * index + 4]
+            initial.write(field, value.tobytes())
+        if is_q:
+            batch.output(view(*FIELDS["query"]))
+        else:
+            for name in ("kv_codes", "kv_scales", "kv_sum"):
+                batch.output(view(*FIELDS[name]))
+            partials.append(view(FIELDS["kv_sum"][0], (8, 512), DataType.FLOAT32))
+            tables.append(view(length, 1600))
+            if index >= 32:
+                continue
+        rotation = view(FIELDS["rotation" if is_q else "kv_rotation"][0], (8, 32, 2), DataType.FLOAT32)
+        rotations.append(rotation)
+        replicas.append(RotationReplica(batch, rotation, coefficients))
+    peers = prepare_sram_peers(batch, name="KV", sources=partials, targets=tables)
+    initial.retain(cleanup, tables)
+    outputs = {}
+    for name, shape, dtype, cores in (
+        ("query", (8, 512), DataType.BFLOAT16, query),
+        ("rotation", (8, 32, 2), DataType.FLOAT32, query),
+        ("kv_rotation", (8, 32, 2), DataType.FLOAT32, kv),
+        ("kv_sum", (8, 512), DataType.FLOAT32, kv),
+        ("kv_codes", (8, 128), DataType.UINT8, kv),
+        ("kv_scales", (8, 4), DataType.UINT8, kv),
     ):
-        for rank, arena in enumerate(arenas):
-            parts = bind(rank)
-            for name in fields:
-                offset, size = FIELDS[name]
-                if name != "kv_rotation" or rank < 32:
-                    exposed[name][rank] = arena.slice(offset - base_offset, size)
-            for name, payload in parts.items():
-                if payload is not None and len(payload) != FIELDS[name][1]:
-                    raise ValueError(f"QKV {name} bytes differ from source shape")
-            encoded.append((arena, base_offset, parts))
-
-    peers = bind_peers(
-        worker,
-        tuple(exposed["kv_sum"].values()),
-        memories,
-        consumer_devices=device_ids,
-        global_offset=global_offset,
-        device_ids=device_ids,
-    )
-    for arena, base_offset, parts in encoded:
-        host = worker.create_buffer(arena.nbytes)
-        try:
-            host.host_view()[:] = bytes(arena.nbytes)
-            for name, payload in parts.items():
-                if payload is not None:
-                    offset, size = FIELDS[name]
-                    first = offset - base_offset
-                    host.shm.buf[first : first + size] = payload
-            worker.copy_to(arena.address, host)
-        finally:
-            worker.release_buffer(host)
-
+        outputs[name] = dict(
+            windows=tuple(
+                {
+                    core: (allocations[child][core] + FIELDS[name][0]).tensor(shape, dtype)
+                    for core in row[: 8 if name == "kv_rotation" else len(row)]
+                }
+                for child, row in enumerate(cores)
+            ),
+            cores=cores,
+            device_ids=devices,
+            layout="qkv_rank_4local_plus_child",
+            pending=True,
+        )
+    for name, values in (("kv_sum", partials), ("kv_rotation", rotations[64:]), ("rotation", rotations[:64])):
+        outputs[name]["operands"] = [{v.core: v for v in values[c::4]} for c in range(4)]
     return Binding(
-        tuple(device_ids),
-        query_cores,
-        kv_cores,
-        query_arenas,
-        kv_arenas,
-        peers,
-        {name: exposed[name] for name in ("hidden", "qr_input", "qr_scales")},
-        {name: exposed[name] for name in ("query", "kv_codes", "kv_scales", "kv_sum", "rotation", "kv_rotation")},
+        worker=worker,
+        batch=batch,
+        cleanup=cleanup,
+        tables=peers.endpoints,
+        activations=activations,
+        rotations=replicas,
+        windows=windows,
+        allocations=tuple(allocations),
+        outputs=outputs,
+        query_cores=query,
+        kv_cores=kv,
+        device_ids=devices,
+        group_id=group_id,
+        compensated=bool(compensated),
     )
 
 
-def deploy(worker, inputs, **kwargs):
-    return deploy_window_qkv(worker, inputs, **kwargs)
+class Binding(dict):
+    """Pending native fields with explicit Endpoint views for existing consumers."""
+
+    @property
+    def query_cores(self):
+        return self["query_cores"]
+
+    @property
+    def kv_cores(self):
+        return self["kv_cores"]
+
+    @property
+    def output_endpoints(self):
+        return {
+            name: {
+                rank: endpoint(
+                    descriptor["windows"][rank % 4][descriptor["cores"][rank % 4][rank // 4]],
+                    memory=self["worker"].device_memory(worker_id=rank % 4),
+                    child=rank % 4,
+                    core=descriptor["cores"][rank % 4][rank // 4],
+                    device_id=self["device_ids"][rank % 4],
+                )
+                for rank in range(64 if name in ("query", "rotation") else 32 if name == "kv_rotation" else 40)
+            }
+            for name, descriptor in self["outputs"].items()
+        }
+
+    @property
+    def outputs(self):
+        return self.output_endpoints
 
 
-def prepare_resident(worker, projection_inputs, **kwargs):
-    return deploy_window_qkv(
-        worker,
-        dict(projection_inputs, hidden=None, qr_input=None, qr_scales=None),
-        **kwargs,
-    )
+def arguments(binding, child):
+    args = TaskArgs()
+    for core in binding["query_cores"][child] + binding["kv_cores"][child]:
+        args.add_tensor(binding["windows"][child][core], TensorArgType.INOUT)
+    for table in binding["tables"][child::4]:
+        args.add_tensor(table, TensorArgType.INPUT)
+    for value in (child, binding["group_id"], int(binding["compensated"]), *binding["device_ids"]):
+        args.add_scalar(value)
+    for row in binding["query_cores"]:
+        for value in pack_core_list(row):
+            args.add_scalar(value)
+    for row in binding["kv_cores"]:
+        for value in pack_core_list(row):
+            args.add_scalar(value)
 
-
-def launch(worker, handles, binding, config, *, compensated=True):
-    return worker.submit(lambda orch, _args, _config: binding.launch(orch, handles, config, compensated=compensated))
+    return args

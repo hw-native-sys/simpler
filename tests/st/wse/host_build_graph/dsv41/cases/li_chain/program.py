@@ -7,38 +7,27 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Native registration for the LI test-only bound producer."""
+"""Build the LI root from the same Core implementations as the standalone operators."""
 
 from pathlib import Path
 
-from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
+from tests.st.wse.host_build_graph.dsv41.common import indexer_exchange, indexer_runtime
+from tests.st.wse.host_build_graph.dsv41.operators.k import program as k
+from tests.st.wse.host_build_graph.dsv41.operators.q import program as q
+from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program as qa_norm
+from tests.st.wse.host_build_graph.dsv41.operators.weights import program as weights
 
-from simpler_setup.kernel_compiler import KernelCompiler
-from tests.st.wse.host_build_graph.dsv41.common.deployment import CORE_LIST_WORDS
 
-
-def build_fixture(build_dir, *, pto_isa_root=None):
-    build_dir = Path(build_dir)
-    build_dir.mkdir(parents=True, exist_ok=True)
-    compiler = KernelCompiler("wsesim")
-    kernels = Path(__file__).parent / "kernels"
-    fixture = CoreCallable.build(
-        signature=[D.INOUT, D.SCALAR],
-        binary=compiler.compile_incore(
-            str(kernels / "incore/input_fixture.cpp"),
-            core_type="",
-            build_dir=build_dir,
-            pto_isa_root=pto_isa_root,
-            extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
-        ),
+def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram", with_qa=False):
+    root = Path(build_dir)
+    options = dict(platform=platform, pto_isa_root=pto_isa_root)
+    cores = dict(
+        q=q.build_core(build_dir=root / "q", **options),
+        exchange=indexer_exchange.build_core(build_dir=root / "exchange", **options),
+        weights=weights.build_core(build_dir=root / "weights", **options),
+        k=k.children(build_dir=root / "k", k_postprocess=k_postprocess, **options)[0][1],
     )
-    return ChipCallable.build(
-        signature=[D.INOUT] * 20 + [D.SCALAR] * (1 + CORE_LIST_WORDS),
-        func_name="aicpu_orchestration_entry",
-        config_name="aicpu_orchestration_config",
-        binary=compiler.compile_orchestration(
-            "host_build_graph", str(kernels / "orchestration/input_fixture.cpp"), build_dir=build_dir
-        ),
-        children=[(15, fixture)],
-    )
+    if with_qa:
+        cores["qa"] = qa_norm.build_core(build_dir=root / "qa", **options)
+    source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
+    return indexer_runtime.Program(platform, root, source, cores)

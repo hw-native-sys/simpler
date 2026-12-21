@@ -10,13 +10,7 @@
  */
 #pragma once
 namespace layout {
-constexpr unsigned CODES = 0;
-constexpr unsigned SCALES = 32768;
-constexpr unsigned WA = 33792;
-constexpr unsigned SA = 558080;
-constexpr unsigned WB = 574464;
-constexpr unsigned SB = 1229824;
-constexpr unsigned PARTIAL = 1250304;
-constexpr unsigned OUT = 1414144;
-constexpr unsigned ARENA = 1415168;
+constexpr unsigned ACTIVATION = 8 * (4096 + 128);
+constexpr unsigned PARTIAL = 1024;
+constexpr unsigned SCRATCH = PARTIAL + 8 * 5120 * sizeof(float);
 }  // namespace layout

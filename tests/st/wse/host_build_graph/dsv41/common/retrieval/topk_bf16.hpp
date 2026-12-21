@@ -41,38 +41,36 @@ struct Scratch {
 };
 inline int min_i(int a, int b) { return a < b ? a : b; }
 
-// The fixed SDK emits explicit LB0/LB1/LB2 and an early-clobber old-value
-// destination for this GM atomic; no operator-owned inline asm is needed.
-inline __attribute__((always_inline)) void atomic_slots(C32 &old, int32_t *base, C32 &zero, C32 &value) {
-    MGATHER_ADD(old, reinterpret_cast<uint64_t>(base), zero, value, 1, 32);
-}
 inline __attribute__((always_inline)) C32 load32(const int32_t *p) {
     C32 t;
     global_tensor<int32_t, RowMajor<32, 1>> g(p);
     TLOAD(t, g);
     return t;
 }
-inline __attribute__((always_inline)) void scatter32(int32_t *p, C32 &data, C32 &byte_offset, P32 &mask) {
+template <class I>
+inline __attribute__((always_inline)) void scatter32(int32_t *p, I &data, I &byte_offset, PredicateTile<I> &mask) {
     global_tensor<int32_t, RowMajor<kMaxK + 32, 1>> g(p);
     MSCATTER_MASK(g, data, byte_offset, mask);
 }
 
 // Full blocks reinterpret the contiguous sequence as a 32x16 GM rectangle.
-// The <=31-element final tail uses one-column M32 with dynamic valid rows;
+// The remainder uses one-column M32, with dynamic valid rows in the final cell;
 // no score/index input padding or scalar element processing is required.
 template <int Columns, int C>
-inline void prepare_tile(const __bf16 *input, const int32_t *indices, int p, int rows, Scratch<C> &s) {
+inline void prepare_tile(const __bf16 *input, const int32_t *indices, int p, int rows, Scratch<C> &s, bool retain_raw) {
     using I = VecTileM32<int32_t, 32, Columns, DYNAMIC, Columns>;
     using U = VecTileM32<uint16_t, 32, (Columns < 2 ? 2 : Columns), DYNAMIC, Columns>;
     U bits(rows), magnitude(rows), negative(rows), key(rows), zero(rows);
     PredicateTile<U> mask(rows, Columns);
-    I value(rows);
     global_tensor<uint16_t, RowMajor<32, Columns>> in(reinterpret_cast<const uint16_t *>(input) + p), out(s.keys + p);
     TLOAD(bits, in);
-    TCVT(value, bits);
-    // Preserve payload bits, including the sign of zero, before key canonicalization.
-    global_tensor<int32_t, RowMajor<32, Columns>> raw(s.raw + p);
-    TSTORE(raw, value);
+    if (retain_raw) {
+        // Preserve payload bits, including the sign of zero, before key canonicalization.
+        I value(rows);
+        TCVT(value, bits);
+        global_tensor<int32_t, RowMajor<32, Columns>> raw(s.raw + p);
+        TSTORE(raw, value);
+    }
     // Key math stays U16, preserving two integer lanes per M32 CELL column pair.
     TANDS(magnitude, bits, uint16_t(0x7fff));
     TCMPS<CmpMode::EQ>(mask, magnitude, uint16_t(0));
@@ -94,13 +92,14 @@ inline void prepare_tile(const __bf16 *input, const int32_t *indices, int p, int
 
 template <int C>
 inline void prepare_partition(
-    const __bf16 *input, const int32_t *indices, int n, int base, Scratch<C> &s, int pe, int participants
+    const __bf16 *input, const int32_t *indices, int n, int base, Scratch<C> &s, int pe, int participants,
+    bool retain_raw
 ) {
     const int bulk = n / kTile * kTile;
     for (int p = pe * kTile; p < bulk; p += participants * kTile)
-        prepare_tile<16>(input, indices, p, 32, s);
+        prepare_tile<16>(input, indices, p, 32, s, retain_raw);
     for (int p = bulk + pe * 32; p < n; p += participants * 32)
-        prepare_tile<1>(input, indices, p, min_i(32, n - p), s);
+        prepare_tile<1>(input, indices, p, min_i(32, n - p), s, retain_raw);
     if (!indices)
         for (int p = pe * 32; p < n; p += participants * 32) {
             using I = VecTileM32<int32_t, 32, 1, DYNAMIC, 1>;
@@ -129,7 +128,7 @@ inline void pad_selected_tail(int take, Scratch<C> &s) {
 // Each 128-byte CELL contains 32 consecutive IDs. Read it as a column
 // for the PE's own rows and as a row for comparisons across all PEs.
 template <int C>
-inline void rank_and_scatter(int32_t *out_indices, int take, Scratch<C> &s, int pe) {
+inline void rank_and_scatter(int32_t *out_indices, int take, Scratch<C> &s, int pe, bool retain_raw) {
     using Buffer = SharedMatrixLeft<int32_t, kMaxK / 32, 32, DYNAMIC, 32>;
     using Matrix = VecTileM32<int32_t, 32, 32>;
     using Cols = VecTileM32<int32_t, 32, 32, 1, 32>;
@@ -163,14 +162,17 @@ inline void rank_and_scatter(int32_t *out_indices, int take, Scratch<C> &s, int 
             TROWEXPAND(reduced, partial);
             TADD(rank, rank, reduced);
         }
-        C32 raw = load32(s.selected_raw + p), byte_offset;
+        C32 byte_offset;
         P32 mask;
         TMULS(byte_offset, rank, 4);
         TCMPS<CmpMode::LT>(mask, lane, min_i(32, take - p));
         // Remove the private ordering bit used for cutoff ties.
         TANDS(global_index, global_index, 0xffffff);
         scatter32(out_indices, global_index, byte_offset, mask);
-        scatter32(s.sorted_raw, raw, byte_offset, mask);
+        if (retain_raw) {
+            C32 raw = load32(s.selected_raw + p);
+            scatter32(s.sorted_raw, raw, byte_offset, mask);
+        }
     }
 }
 

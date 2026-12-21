@@ -7,34 +7,16 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""L3 private MLA/window with the real L2 selection and main cache."""
+"""Bind private MLA fields and the accepted L2 selection and cache in the receiving layer."""
 
 import numpy as np
 
 from .....common.deployment import SOURCE_REVISION
-from .....common.sparse_attn.fetch import fetch_attention
-from ....l0_swa.kernels.orchestration.deploy import (
-    create_binding,
-    input_window,
-    output_ffn,
-)
-
-MIB = 1024 * 1024
+from .....operators.sparse_attn import program as attention
+from ....l2_c2_full.kernels.orchestration.backbone import prepare_front, prepare_tail
 
 
-def deploy(
-    worker,
-    inputs,
-    *,
-    built,
-    build_dir,
-    device_ids=(0, 1, 2, 3),
-    global_offset=160 * MIB,
-    config=None,
-    stage_placements=None,
-    pto_isa_root=None,
-):
-    inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
+def predecessor(worker, inputs, device_ids):
     incoming = inputs["incoming"]
     native = incoming.get("resident")
     if native is not None:
@@ -49,7 +31,6 @@ def deploy(
             raise ValueError("L3 resident predecessor storage belongs to another placement or Worker")
         if not np.array_equal(native["table"], incoming["table"]):
             raise ValueError("L3 resident pool page table differs from the golden-bound predecessor")
-        native["completion"].wait(timeout=1200)
         if native["selection_run_id"] != native["pool_run_id"]:
             raise ValueError("L3 selection and main cache originate from different L2 runs")
     elif incoming.get("cpu_fixture") is True:
@@ -57,54 +38,41 @@ def deploy(
             raise ValueError("L3 CPU fixtures cannot claim native provenance")
     elif not incoming.get("provenance"):
         raise ValueError("L3 file-backed inputs require verified predecessor provenance")
-    binding = create_binding(
-        worker,
-        stage_placements=stage_placements,
-        built=built,
-        build_dir=build_dir,
-        device_ids=device_ids,
-        global_offset=global_offset,
-        config=config,
-        pto_isa_root=pto_isa_root,
+    return native
+
+
+def selection(incoming, source):
+    if source is None:
+        return dict(pool=incoming["pool"], table=incoming["table"], ids=incoming["ids"])
+    resident = incoming["resident"]
+    scan = resident["storage"].stages["scan_attention"].scan
+    return dict(
+        pool=resident["storage"].outputs["main_cache"]["pool"],
+        selection_lease=resident["lease"],
+        pool_binding=source.homes,
+        pool_slots=source.shape[0],
+        selection_sources=source.roots,
+        selection_counts=tuple(scan.frames[t, 0].count for t in range(8)),
+        table=np.frombuffer(source.page_bytes, "<u4"),
     )
-    front = input_window(binding, inputs)
-    linked = {}
-    for token in range(8):
-        for half in range(2):
-            for lane in range(5):
-                owner = 30 * (token // 2) + 6 * lane + 3 * (token % 2) + half
-                linked[token, half, lane] = dict(
-                    query=front.outputs["query"][owner],
-                    window=front.outputs["window"][owner],
-                    query_compact=True,
-                )
-    sparse = dict(inputs["attention"], cache_bindings=linked, table=incoming["table"])
-    if native is None:
-        sparse.update(pool=incoming["pool"], ids=incoming["ids"])
-    else:
-        sparse.update(
-            pool_binding=native["home_tensors"],
-            pool_slots=native["pool_shape"][0],
-            selection_sources=native["selection_sources"],
-        )
-    attention = fetch_attention(
-        worker,
-        sparse,
-        device_ids=device_ids,
-        workspace_offset=11 * MIB,
-        gather=True,
-        global_offset=binding.next_global_offset,
-    )
-    binding.stages["reuse"] = attention
-    binding.next_global_offset = attention.next_global_offset
-    handles = built["reuse"].register(worker, attention)
-    config = binding.config_for("reuse")
-    binding.complete(
-        worker.submit(lambda orch, _args, _config: attention.launch(orch, handles, config)),
-        registrations=(handles["fetch"], handles["attention"], *handles["exchange"].values()),
-    )
-    endpoints = attention.output_endpoints
-    output_ffn(binding, dict(inputs, front=front, attention=endpoints))
-    binding.outputs["window"] = tuple(front.outputs["window"][r] for r in sorted(front.outputs["window"]))
-    binding.predecessor = native if native is not None else tuple(incoming.get("provenance", ()))
-    return binding
+
+
+def prepare_attention(binding, inputs, front, sources):
+    fields = dict(inputs["attention"], front=front, global_offset=binding.next_global_offset)
+    fields.update(sources)
+    fa = attention.prepare(binding.worker, fields, device_ids=binding.device_ids, batch=binding.batch, group_id=2)
+    binding.stages["attention"] = fa
+    binding.next_global_offset = fa["next_global_offset"]
+    return fa
+
+
+def prepare(binding, inputs, sources):
+    """L3 and L25 share a read-only home, their own window and the same output chain."""
+    front = prepare_front(binding, inputs)
+    fa = prepare_attention(binding, inputs, front, sources)
+    abi, batch = binding.bindings, binding.batch
+    abi.bind_home(batch, fa["source"].homes, writer_children=())
+    abi.bind_operands(batch, fa["fixed_operands"])
+    abi.add("attention", fa["tasks"])
+    prepare_tail(binding, inputs, front, fa)
+    return abi.seal(batch, dependencies=front["dependencies"])

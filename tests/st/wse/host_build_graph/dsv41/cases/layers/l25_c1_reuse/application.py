@@ -56,7 +56,7 @@ def output_owners(capacity):
 
 
 def output_placement(owners, devices):
-    """Window replicas use the FA grid. Gate and FFN use their expert placement."""
+    """Selection follows the HC source shards. Dispatch and Down outputs follow expert placement."""
     experts = balanced_expert_placement(devices)
     if len({device // len(devices) for device in devices}) != 1:
         raise ValueError("L25 devices must share one GM domain")
@@ -64,7 +64,13 @@ def output_placement(owners, devices):
     for rank in owners["window"]:
         child, core = divmod(rank, 30)
         windows.append((child, core, devices[child]))
-    return {name: windows if name == "window" else [experts[rank] for rank in ranks] for name, ranks in owners.items()}
+    placement = {"window": windows}
+    for name, ranks in owners.items():
+        if name in ("selected", "weights"):
+            placement[name] = [(rank % 4, rank // 4, devices[rank % 4]) for rank in ranks]
+        elif name != "window":
+            placement[name] = [experts[rank] for rank in ranks]
+    return placement
 
 
 def validate_records(records, expected, devices):

@@ -7,22 +7,36 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Native reusable compilation/registration interface; Worker ownership stays with the caller."""
+"""Reusable compilation/registration interface; Worker ownership stays with the caller."""
 
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
+from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs, TensorArgType
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.deployment import CORE_LIST_WORDS
-from ...common.exchange import native
-from .kernels.orchestration.combine import prepare as prepare_combine
-from .kernels.orchestration.deploy import prepare
+from ...common.host_binding import encode_bf16, preparation
+from .kernels.orchestration.deploy import DOWN_GROUPS, HIDDEN_OWNERS, LOCAL_TOKENS, WIDTH, bind_combine
+from .kernels.orchestration.deploy import prepare as bind
 
-__all__ = ["Program", "build", "build_combine", "prepare", "prepare_combine"]
+
+def encode_weight(weight, slot):
+    transposed = weight.T.copy()
+    if slot < 3:
+        return (transposed[:, ::2] | (transposed[:, 1::2] << 4)).tobytes()
+    return transposed.tobytes()
+
+
+def down_partition(revised):
+    import numpy as np  # noqa: PLC0415
+
+    tiles = np.arange(37)
+    if revised:
+        return (160 * np.minimum(tiles, 32)).astype("<u4")
+    return (16 * (320 * tiles // 36)).astype("<u4")
 
 
 class Compiler(KernelCompiler):
@@ -39,59 +53,176 @@ class Compiler(KernelCompiler):
 
 @dataclass
 class Program:
-    core: object
     orchestration: bytes
-    exchange: object
-    entries: tuple
+    compute: object
 
-    def register(self, worker, counts):
-        return {
-            count: worker.register(
-                ChipCallable.build(
-                    signature=[direction for _ in range(count) for direction in (D.INOUT, D.IN, D.IN)]
-                    + [D.IN]
-                    + [D.SCALAR] * (5 + CORE_LIST_WORDS),
-                    func_name="aicpu_orchestration_entry",
-                    config_name="aicpu_orchestration_config",
-                    binary=self.orchestration,
-                    children=[(entry, self.core) for entry in self.entries],
-                )
+    @property
+    def children(self):
+        return [(244, self.compute)]
+
+    def register(self, worker):
+        return worker.register(
+            ChipCallable.build(
+                signature=[D.INOUT] * 30 + [D.SCALAR] * 128,
+                func_name="aicpu_orchestration_entry",
+                config_name="aicpu_orchestration_config",
+                binary=self.orchestration,
+                children=self.children,
             )
-            for count in sorted(set(counts))
-        }
+        )
 
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_bf16=True, compensated_projection=False):
-    Path(build_dir).mkdir(parents=True, exist_ok=True)
+    """Build the selected arithmetic mode and the shared FFN deployment."""
     compiler = Compiler(platform, recipes_bf16=recipes_bf16)
     root = Path(__file__).parent / "kernels"
-    core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.IN, D.IN] + [D.SCALAR] * 4,
-        binary=compiler.compile_incore(
-            str(root / "incore" / ("compensated.cpp" if compensated_projection else "standard.cpp")),
-            core_type="",
-            build_dir=build_dir,
-            pto_isa_root=pto_isa_root,
-            extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
-        ),
-    )
+    build_dir = Path(build_dir)
+    build_dir.mkdir(parents=True, exist_ok=True)
+
+    def core(name, signature):
+        target = build_dir / name
+        target.mkdir(parents=True, exist_ok=True)
+        return CoreCallable.build(
+            signature=signature,
+            binary=compiler.compile_incore(
+                str(root / "incore" / f"{name}.cpp"),
+                core_type="",
+                build_dir=target,
+                pto_isa_root=pto_isa_root,
+                extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+            ),
+        )
+
     return Program(
-        core,
         compiler.compile_orchestration(
             "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
         ),
-        native.build(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
-        (44, 46, 47, 48, 144),
+        core("compensated" if compensated_projection else "standard", [D.INOUT] + [D.SCALAR] * 4),
     )
 
 
-def build_combine(platform="wsesim", *, build_dir, pto_isa_root=None):
-    """Compile the source's separate combine_expert_residual entry."""
+def encode_weights(inputs):
+    """Encode six complete logical matrices per source expert slot."""
+    import numpy as np  # noqa: PLC0415
+
+    weights = inputs["expert_weights"]
+    seed = inputs.get("options", {}).get("seed", 41112)
+    parts = []
+    for slot in range(4):
+        for part in range(2):
+            if slot == 3 and "shared_weights" in inputs:
+                matrix, scales = inputs["shared_weights"]
+                full = np.asarray(matrix)[:, 2304 * part : 2304 * (part + 1)].T
+                scale = np.asarray(scales)[:, 2304 * part : 2304 * (part + 1)].transpose(1, 0, 2).reshape(2304, 160)
+            else:
+                panels = [weights(seed, slot, panel, part, 64, 5120) for panel in range(36)]
+                full = np.concatenate([panel[0] for panel in panels])
+                scale = np.concatenate([panel[1] for panel in panels])
+            parts.extend((encode_weight(full, slot), np.asarray(scale, "u1").tobytes()))
+        boundaries = down_partition(False)
+        panels = [
+            weights(seed, slot, panel, 2, int(last - first), 2304)
+            for panel, (first, last) in enumerate(zip(boundaries[:-1], boundaries[1:], strict=True))
+        ]
+        parts.extend(
+            (
+                encode_weight(np.concatenate([panel[0] for panel in panels]), slot),
+                np.concatenate([panel[1] for panel in panels]).astype("u1", copy=False).tobytes(),
+            )
+        )
+    return b"".join(parts)
+
+
+def prepare(worker, inputs, *, capacity=None, device_ids=(0, 1, 2, 3), placement=None, batch=None):
+    gate = inputs.get("gate")
+    if gate is not None:
+        capacity = gate["capacity"]
+    elif capacity is None:
+        capacity = inputs.get("capacity") or 8 * ((max(1, *(len(q) for q, _ in inputs["shards"])) + 7) // 8)
+    with preparation(worker, batch, gate) as active:
+        return bind(active, inputs, encode_weights(inputs), capacity, device_ids, placement, batch is not None)
+
+
+def arguments(binding, child, *, group_ids):
+    if len(group_ids) != 1 or group_ids[0] not in range(8):
+        raise ValueError("FFN requires one group")
+    args = TaskArgs()
+    for frame in binding["frames"][30 * child : 30 * child + 30]:
+        args.add_tensor(frame, TensorArgType.INOUT)
+    for value in (
+        child,
+        *binding["device_ids"],
+        group_ids[0],
+        binding["capacity"],
+        int(binding["keep_down_shards"]),
+        *binding["words"],
+    ):
+        args.add_scalar(value)
+    return args
+
+
+def launch(worker, program, binding, *, group_ids, config=None):
+    """Submit four concurrently admitted native FFN calls in one root invocation."""
+    from ...common.host_binding import launch_grouped  # noqa: PLC0415
+
+    calls = [arguments(binding, child, group_ids=group_ids) for child in range(4)]
+    return launch_grouped(worker, binding["batch"], lambda: program.register(worker), calls, config)
+
+
+def _root_outputs(worker, binding):
+    if worker is not binding["worker"]:
+        raise ValueError("FFN outputs belong to another Worker")
+    return {
+        f"slot{slot}_result": (_field(binding, members[0], f"{slot}_output"),)
+        for slot, members in enumerate(DOWN_GROUPS)
+    }
+
+
+def output_bindings(worker, binding):
+    """Expose complete roots and the standalone numerical checks' hidden views."""
+    from ...common.deployment import EXPERT_UP  # noqa: PLC0415
+
+    result = _root_outputs(worker, binding)
+    for slot, members in enumerate(EXPERT_UP):
+        for suffix in ("q", "s"):
+            result[f"slot{slot}_expert_full_{suffix}"] = tuple(
+                _field(binding, rank, f"{slot}_{suffix}") for rank in members[:20]
+            )
+    return result
+
+
+def _field(binding, rank, name):
+    return binding["plans"][rank].endpoint(name)
+
+
+def _down_shards(binding, field):
+    return {
+        f"slot{slot}_result": tuple(_field(binding, rank, f"{slot}_{field}") for rank in sorted(members))
+        for slot, members in enumerate(DOWN_GROUPS)
+    }
+
+
+def combine_inputs(binding):
+    """Return the eight local tokens in ascending logical column order."""
+    if not binding["keep_down_shards"]:
+        raise ValueError("FFN combine requires keep_down_shards and canonical Gate origins")
+    return _down_shards(binding, "packed")
+
+
+def resident_outputs(binding):
+    """Expose all capacity rows as logical Down shards or as four complete roots."""
+    if binding["keep_down_shards"]:
+        return _down_shards(binding, "local")
+    return _root_outputs(binding["worker"], binding)
+
+
+def build_combine_core(platform="wsesim", *, build_dir, pto_isa_root=None):
+    """Build the residual kernel for the layer's ordered FFN tail."""
+    root = Path(__file__).parent / "kernels"
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
-    root = Path(__file__).parent / "kernels"
-    core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.IN, D.IN] + [D.SCALAR] * 4,
+    return CoreCallable.build(
+        signature=[D.INOUT, D.IN, D.SCALAR, D.SCALAR, D.SCALAR],
         binary=compiler.compile_incore(
             str(root / "incore/combine.cpp"),
             core_type="",
@@ -100,11 +231,12 @@ def build_combine(platform="wsesim", *, build_dir, pto_isa_root=None):
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
-    return Program(
-        core,
-        compiler.compile_orchestration(
-            "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
-        ),
-        native.build(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
-        (136,),
-    )
+
+
+def prepare_combine(batch, experts, routes, mixed, remote, *, device_ids, group_id):
+    """Use the layer's pending Down, Gate and HC fields and the caller's EP returns."""
+    if isinstance(remote, np.ndarray):
+        if remote.shape != (LOCAL_TOKENS, 3, HIDDEN_OWNERS * WIDTH):
+            raise ValueError("Combine requires remote expert outputs [8,3,5120]")
+        remote = tuple(encode_bf16(remote[:, :, col : col + WIDTH]) for col in range(0, remote.shape[2], WIDTH))
+    return bind_combine(batch, experts, routes, mixed, remote, device_ids, group_id)

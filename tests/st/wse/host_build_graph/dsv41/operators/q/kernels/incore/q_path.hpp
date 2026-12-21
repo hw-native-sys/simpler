@@ -10,23 +10,30 @@
  */
 #pragma once
 #include <pto/pto-inst.hpp>
+#include "../../../../common/fp4_group32.h"
 #include "matrix_stages.hpp"
 #include "qb_rope.hpp"
 #include <cstdint>
+#include <type_traits>
 namespace dsv41_q_path {
 using namespace pto;
 // Publish the final conversion with the exact valid-row count. Merely
 // narrowing a C++ alias before TSTORE does not change the source descriptor.
-template <int Stride, class O, class T>
-__attribute__((always_inline)) inline void convert_store_rows(typename O::DType *out, T &tile, int rows) {
+template <int Stride, class O, class T, class Destination>
+__attribute__((always_inline)) inline void convert_store_rows(Destination *out, T &tile, int rows) {
     using S = Tile<Location::Vec, typename T::DType, T::Rows, T::Cols, T::BFractal, DYNAMIC, T::ValidCol>;
     using D = Tile<Location::Vec, typename O::DType, O::Rows, O::Cols, O::BFractal, DYNAMIC, O::ValidCol>;
     S bounded(rows);
     bounded.data() = tile.data();
     D converted(rows);
     TCVT(converted, bounded);
-    global_tensor<typename O::DType, RowMajor<O::Rows, Stride>> go(out);
-    TSTORE(go, converted);
+    if constexpr (std::is_same_v<typename O::DType, __fp4_e2m1x2>) {
+        static_assert(Stride % 2 == 0);
+        dsv41::store_fp4_group32<Stride / 2>(out, converted);
+    } else {
+        global_tensor<typename O::DType, RowMajor<O::Rows, Stride>> go(out);
+        TSTORE(go, converted);
+    }
 }
 // Finite BF16 input only. Single complete group32, no scalar tensor arithmetic. Caller assigns
 // disjoint groups. QR scale rule is explicit: ceil_pow2(max(abs(x))/fp8_max), min normal FP32;
@@ -105,7 +112,7 @@ __attribute__((always_inline)) inline void quant_group32_tile(
         convert_store_rows<PayloadStride, O>(reinterpret_cast<__fp8_e4m3 *>(payload), values, output_rows);
     } else {
         using O = Tile<Location::Vec, __fp4_e2m1x2, Rows, 32, Layout, VR, 32>;
-        convert_store_rows<PayloadStride, O>(reinterpret_cast<__fp4_e2m1x2 *>(payload), values, output_rows);
+        convert_store_rows<PayloadStride, O>(payload, values, output_rows);
     }
 }
 inline void quantize_roped_q(uint8_t *records, __bf16 *input, int heads) {

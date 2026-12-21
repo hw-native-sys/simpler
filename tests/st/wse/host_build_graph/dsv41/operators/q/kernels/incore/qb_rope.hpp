@@ -15,17 +15,12 @@
 
 // Four-PE Q_b projection + adjacent-pair RoPE, callable without WSE Runtime.
 //
-// Compile-time shape: input [64,K], B-major weights [64,K], K divisible by 128.
-// MXFP8 E4M3 operands use separate E8M0 scales [64,K/32]. Physical tile:
-// M64/N64/K128; each PE retains its 16 token rows through the epilogue.
+// Eight activation rows and 64 B-major weight rows, each with a scale per 32 codes.
+// M64/N64/K128 describes the physical tile. Only the first eight M rows are live.
 //
-// Runtime view: [begin,end) selects rows in [0,64). `channel` is the output
-// column offset, aligned to 64; `output_stride` is in BF16 elements. In each
-// 128D head, the first 64 columns pass through and the last 64 rotate adjacent
-// pairs. Sine/cosine are physical FP32 [64,64], indexed by token row.
-// Caller owns padding, valid parameters and nonoverlapping output ranges.
-//
-// No Args/Header/Task, core addressing, gather or task dispatch belongs here.
+// Eight valid activation rows occupy the first M16 lane. Output offsets
+// name final 128-byte half-head spans, or UINT32_MAX for unrequested rows.
+// The second half of a head rotates adjacent pairs with FP32 coefficients.
 // The supported production instantiations remain K=128 and K=1280.
 namespace dsv41_q_path {
 using namespace pto;
@@ -34,47 +29,45 @@ using namespace pto;
 // non-prefix row tasks first select their rows with the dedicated M16 shuffle.
 // Both branches round FP32 to BF16 exactly once, immediately before final store.
 template <class F>
-inline __attribute__((always_inline)) void
-store_q_rope(F &values, __bf16 *out, int row, int begin, int end, int channel, int output_stride) {
-    if (row >= end || row + 16 <= begin) return;
+inline __attribute__((always_inline)) void store_q_rope(F &values, uint8_t *out, const uint32_t *offsets) {
     using Source = VecTileM16<float, 16, 64, DYNAMIC, 64>;
     using Output = VecTileM16<__bf16, 16, 64, DYNAMIC, 64>;
-    if (begin <= row) {
-        const int count = end - row < 16 ? end - row : 16;
+    for (int begin = 0; begin < 8;) {
+        if (offsets[begin] == UINT32_MAX) {
+            ++begin;
+            continue;
+        }
+        int end = begin + 1;
+        while (end < 8 && offsets[end] == offsets[begin] + 128u * (end - begin))
+            ++end;
+        const int count = end - begin;
         Source bounded(count);
-        bounded.data() = values.data();
-        Output rounded(count);
-        TCVT(rounded, bounded);
-        global_tensor<__bf16, RowMajor<16, DYNAMIC>> go(out + row * output_stride + channel, 16, 64, output_stride);
-        TSTORE(go, rounded);
-    } else {
-        // Shift the complete requested row interval once, instead of extracting
-        // each row separately. Runtime bounds also avoid compiler 1ff dropping
-        // constant B.DIM row=1 (TCVT would inherit all 16 source rows).
-        CubeTileM16<uint32_t, 16, 64> controls;
-        dsv41::indices::row_indices(controls);
-        TADDS(controls, controls, uint32_t(begin - row));
         VecTileM16<float, 16, 64> selected;
-        TSHUF(selected, values, controls, 3ull | (3ull << 8));
-        const int count = (end < row + 16 ? end : row + 16) - begin;
-        Source bounded(count);
-        bounded.data() = selected.data();
+        if (!begin) bounded.data() = values.data();
+        else {
+            CubeTileM16<uint32_t, 16, 64> controls;
+            dsv41::indices::row_indices(controls);
+            TADDS(controls, controls, uint32_t(begin));
+            TSHUF(selected, values, controls, 3ull | (3ull << 8));
+            bounded.data() = selected.data();
+        }
         Output rounded(count);
         TCVT(rounded, bounded);
-        global_tensor<__bf16, RowMajor<16, DYNAMIC>> go(out + begin * output_stride + channel, 16, 64, output_stride);
+        global_tensor<__bf16, RowMajor<16, 64>> go(reinterpret_cast<__bf16 *>(out + offsets[begin]));
         TSTORE(go, rounded);
+        begin = end;
     }
 }
 // M16 stores two FP32 columns per CELL row. Permuting its eight bytes swaps
 // an even/odd pair without rounding or moving the result through SRAM.
 inline __attribute__((always_inline)) void rope_q_tile(
-    CubeAccumulatorM16<float, 16, 64> &x, __bf16 *out, const float *sine, const float *cosine, int row, int begin,
-    int end, int channel, int output_stride
+    CubeAccumulatorM16<float, 16, 64> &x, uint8_t *out, const float *sine, const float *cosine, const uint32_t *offsets,
+    int channel
 ) {
-    if (row >= end || row + 16 <= begin) return;
+    if (get_thread_idx() != 0) return;
     using F = VecTileM16<float, 16, 64>;
     if (channel % 128 == 0) {
-        store_q_rope(x, out, row, begin, end, channel, output_stride);
+        store_q_rope(x, out, offsets);
     } else {
         using I = CubeTileM16<uint16_t, 16, 256>;
         using Bytes = VecTileM16<uint8_t, 16, 256>;
@@ -86,8 +79,7 @@ inline __attribute__((always_inline)) void rope_q_tile(
         TCVT(indices, pattern);
         F swapped, s, co, base, cross, minus, plus;
         TPERMUTE(swapped, x, x, indices);
-        global_tensor<float, RowMajor<16, 64>> gs(const_cast<float *>(sine) + row * 64),
-            gc(const_cast<float *>(cosine) + row * 64);
+        global_tensor<float, RowMajor<16, 64>> gs(const_cast<float *>(sine)), gc(const_cast<float *>(cosine));
         TLOAD(s, gs);
         TLOAD(co, gc);
         TMUL(base, x, co);
@@ -104,21 +96,21 @@ inline __attribute__((always_inline)) void rope_q_tile(
         TCMPS<CmpMode::NE>(predicate, parity, 0.f);
         // Preserve separate FP32 multiply/add boundaries; only then round to BF16.
         TSEL(minus, predicate, plus, minus);
-        store_q_rope(minus, out, row, begin, end, channel, output_stride);
+        store_q_rope(minus, out, offsets);
     }
 }
-// Production Q_b path: MXFP8 [64,K] @ weights.T [K,64]. Each PE owns
-// 16 consecutive token rows. Accumulation stays FP32 until the RoPE store.
+// Production Q_b path uses MXFP8 [8,K] @ weights.T [K,64].
+// Each PE owns a 16-row lane. Accumulation stays FP32 until the RoPE store.
 // K is statically unrolled because the backend cannot carry accumulator PHIs.
 template <int K>
 __attribute__((noinline)) void project_qb_rope(
-    __bf16 *out, __fp8_e4m3 *input, __fp8_e4m3 *weights, __fp8_e8m0 *input_scales, __fp8_e8m0 *weight_scales,
-    const float *sine, const float *cosine, int begin, int end, int channel, int output_stride
+    uint8_t *out, __fp8_e4m3 *input, __fp8_e4m3 *weights, __fp8_e8m0 *input_scales, __fp8_e8m0 *weight_scales,
+    const float *sine, const float *cosine, const uint32_t *offsets, int channel
 ) {
     static_assert(K % 128 == 0);
-    using Input = SharedMatrixLeft<__fp8_e4m3, 64, 128>;
+    using Input = SharedMatrixLeft<__fp8_e4m3, 64, 128, 8, 128>;
     using Weight = SharedMatrixRight<__fp8_e4m3, 64, 128>;
-    using InputScale = SharedMatrixLeft<__fp8_e8m0, 64, 32, 64, 4>;
+    using InputScale = SharedMatrixLeft<__fp8_e8m0, 64, 32, 8, 4>;
     using WeightScale = SharedMatrixRight<__fp8_e8m0, 64, 32, 64, 4>;
     using Accumulator = CubeAccumulatorM16<float, 16, 64>;
     Accumulator accumulator, result;
@@ -130,9 +122,9 @@ __attribute__((noinline)) void project_qb_rope(
         SharedTile<Weight> weight_tile;
         SharedTile<InputScale> input_scale_tile;
         SharedTile<WeightScale> weight_scale_tile;
-        global_tensor<__fp8_e4m3, RowMajor<64, K>> input_view(input + k);
+        global_tensor<__fp8_e4m3, RowMajor<8, K>> input_view(input + k);
         global_tensor<__fp8_e4m3, RowMajor<64, K>> weight_view(weights + k);
-        global_tensor<__fp8_e8m0, RowMajor<64, K / 32>> input_scale_view(input_scales + k / 32);
+        global_tensor<__fp8_e8m0, RowMajor<8, K / 32>> input_scale_view(input_scales + k / 32);
         global_tensor<__fp8_e8m0, RowMajor<64, K / 32>> weight_scale_view(weight_scales + k / 32);
         TLOAD<1>(input_tile, input_view);
         TLOAD<1>(weight_tile, weight_view);
@@ -158,7 +150,7 @@ __attribute__((noinline)) void project_qb_rope(
     }
 
     // No intermediate projection store/reload or PE redistribution before RoPE.
-    rope_q_tile(result, out, sine, cosine, get_thread_idx() * 16, begin, end, channel, output_stride);
+    rope_q_tile(result, out, sine, cosine, offsets, channel);
 }
 
 }  // namespace dsv41_q_path

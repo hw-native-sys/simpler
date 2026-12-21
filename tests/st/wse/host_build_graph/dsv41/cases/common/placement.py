@@ -11,14 +11,11 @@
 
 import json
 import os
-import struct
 from collections import Counter
 from pathlib import Path
 
 from simpler_setup.tools.wse.barrier_records import associate, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
-
-from ...common.peer_binding import ENDPOINT_BYTES
 
 
 def remapped_rows(count):
@@ -32,32 +29,22 @@ def check_endpoint(worker, endpoint, devices, child, core):
     assert 0 <= endpoint.address.base - window.base <= window.nbytes - endpoint.nbytes
 
 
-def check_arenas(deployment, rows, members, *, offset=16 * 1024 * 1024):
-    """Check the physical SRAM address and serialized peer entry of each logical rank."""
-    slots = [0] * 4
-    assert len(members) == len(deployment.addresses) == len(deployment.placement)
-    for rank, member in enumerate(members):
-        child = member % 4
-        block = slots[child]
-        slots[child] += 1
-        core = rows[child][block]
-        assert deployment.ranks[child][block] == rank
-        assert deployment.placement[rank] == (child, core)
-        memory = deployment.worker.device_memory(worker_id=child)
-        window = memory.get_base_addr(coreid=core)
-        address = deployment.addresses[rank]
-        assert address == window + offset
-        for payload in deployment.binding.payloads:
-            base, _, size, device, physical, _, _ = struct.unpack_from("<QQQIIII", payload, ENDPOINT_BYTES * rank)
-            assert (base, device, physical) == (address.base, deployment.device_ids[child], core)
-            assert 0 < size <= window.nbytes - offset
-    assert slots == list(map(len, rows))
-
-
-def _check_groups(path, folders, rows, devices):
+def _check_groups(path, folders, rows, devices, *, die_group):
     records, _, issues = read_records(path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
     _, rounds = associate(records, issues)
     assert not issues, issues
+    if die_group:
+        expected = {
+            (devices[c], core, pe, b) for c, row in enumerate(rows) for b, core in enumerate(row) for pe in range(4)
+        }
+        barriers = [item for item in rounds if item["arrivals"][0]["kind"] == "group"]
+        assert len(barriers) == 4
+        for item in barriers:
+            assert item["complete"] and len(item["arrivals"]) == len(expected)
+            assert {
+                (a["device_id"], a["core_id"], a["pe_id"], a["block_idx"]) for a in item["arrivals"].values()
+            } == expected
+        return
     children = set()
     for barrier in rounds:
         first = barrier["arrivals"][0]
@@ -77,7 +64,7 @@ def _check_groups(path, folders, rows, devices):
     assert children == set(range(4))
 
 
-def check_launches(config, entry, rows, phases, *, group_devices=None):
+def check_launches(config, entry, rows, phases, *, group_devices=None, die_group=False):
     """Match each block and all four PEs to the requested row, including repeated phases."""
     sync = group_devices is not None and os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1"
     if config.enable_chip_swimlane != 2 and not sync:
@@ -89,7 +76,7 @@ def check_launches(config, entry, rows, phases, *, group_devices=None):
         if identity["callable_digest"] == entry.digest.hex():
             folders[file.parent] = identity["chip_rank"]
     if sync:
-        _check_groups(path, list(folders), rows, group_devices)
+        _check_groups(path, list(folders), rows, group_devices, die_group=die_group)
     if config.enable_chip_swimlane != 2:
         return
     observed = Counter()

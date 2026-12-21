@@ -12,7 +12,17 @@
 from simpler.task_interface import TaskHandle
 from simpler.worker import RunHandle
 
-from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
+from .....common.tensor_transfer import Endpoint
+from ....qa_norm.kernels.orchestration.layout import FIELDS
+
+
+def wait_for_source(source):
+    """Complete an external QR Run before planning its reader on the same Worker."""
+    if not isinstance(source, dict):
+        raise ValueError("Q requires an explicit QR source")
+    ready = source.get("ready_after_task")
+    if isinstance(ready, RunHandle):
+        ready.wait()
 
 
 def validate_source(memories, source, query_count, *, members, device_ids=(0, 1, 2, 3)):  # noqa: PLR0912
@@ -32,8 +42,6 @@ def validate_source(memories, source, query_count, *, members, device_ids=(0, 1,
     ready = source.get("ready_after_task")
     if not (isinstance(ready, (TaskHandle, RunHandle)) or type(ready) is int and ready >= 0):
         raise ValueError("QR producer needs a real completion or a declared stage with launch dependencies")
-    if isinstance(ready, RunHandle):
-        ready.wait()
     devices = tuple(device_ids)
     members = set(members)
     shards = {}
@@ -113,15 +121,23 @@ def validate_source(memories, source, query_count, *, members, device_ids=(0, 1,
     )
 
 
-def transfers(source, receivers, core_count, payload_offset, scale_offset):
-    """Gather only 128B codes + 4B scales per shard straight into matmul input."""
-    result = [[] for _ in range(core_count)]
-    for dst in receivers:
-        for shard in source["shards"]:
-            result[dst].append(
-                (shard["owner"], shard["payload_offset"], payload_offset + shard["row"] * 1280 + shard["column"], 128)
-            )
-            result[dst].append(
-                (shard["owner"], shard["scale_offset"], scale_offset + shard["row"] * 40 + shard["column"] // 32, 4)
-            )
-    return result
+def pending_source(qa):
+    """Preserve the original QA allocation identity and its paired payload and scale slices."""
+    devices, rows = qa["device_ids"], qa["token_count"]
+    allocations, shards = [], []
+    for rank, base in enumerate(qa.arenas):
+        c = rank % 4
+        k = qa["cores"][c][rank // 4]
+        endpoints = []
+        for name in ("qr_codes", "qr_scales"):
+            offset, n = FIELDS[name]
+            ep = Endpoint(base + offset, n, c, k, devices[c])
+            view = qa["outputs"][name]["windows"][c][k]
+            if ep.tensor(shapes=(1, n)) != view:
+                raise ValueError("QA shard was replaced or reordered")
+            endpoints.append(ep)
+            allocations.append((rank, ep))
+        shards.append(
+            dict(owner=rank, row=rank // 10, column=(rank % 10) * 128, payload=endpoints[0], scale=endpoints[1])
+        )
+    return dict(shape=[rows, 1280], scale_shape=[rows, 40], ready_after_task=0, shards=shards, allocations=allocations)

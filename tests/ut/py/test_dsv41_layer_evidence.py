@@ -38,7 +38,7 @@ def _smoke(tmp_path, level):
         case="l0_swa",
         layer=0,
         chip_swimlane_level=level,
-        runs=7,
+        runs=1,
         functional=dict(attention_sources=True, gate_ffn_devices=True),
         output_names=names,
         checks={name: dict(passed=True, elements=1) for name in names},

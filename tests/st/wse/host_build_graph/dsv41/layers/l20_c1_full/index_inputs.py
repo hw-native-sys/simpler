@@ -7,22 +7,12 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Deterministic L20 model inputs for resident Indexer Q, Weights and K.
-
-The default index path quantizes directly after adjacent RoPE. A caller may
-explicitly opt into the normalized-Hadamard experiment with
-options['index_transform'] or supply BF16 matrix bits in
-options['li_hadamard_transpose'].
-All zero X/QR buffers are chained-only placeholders overwritten by producers.
-"""
+"""Validate the original C1 projection and optional logical LI plan before allocation."""
 
 import numpy as np
 
 from ...common.deployment import LI_GROUPS
 from ...common.frontend_plan import FrontendPlan, default_plan
-from ...common.indexer_qw import HADAMARD_SCALE, index_quant_mode, index_transform_operand
-from ...common.indexer_qw import bf16 as _bf16
-from ...operators.q.kernels.orchestration.deploy import GUARD
 
 
 def _array(value, shape, dtype, name):
@@ -31,20 +21,11 @@ def _array(value, shape, dtype, name):
         raise ValueError(f"{name} requires shape {shape}, got {a.shape}")
     if np.dtype(dtype) == np.dtype("u1") and a.dtype != np.dtype("u1"):
         raise ValueError(f"{name} requires raw uint8 bytes")
-    return np.ascontiguousarray(a, dtype=dtype)
 
 
-def make_inputs(config, inputs):
-    """Build the logical operands for a resident QR, X and latent binding."""
-    count = len(config["cores"])
-    if count != 120 or config.get("blocks") != 120 or config.get("owners", list(range(count))) != list(range(count)):
-        raise ValueError("L20 LI replacement requires 120 identity-owned resident cores")
-    opts, index = inputs.options, inputs.index
-    if opts["index_ratio"] != 1:
-        raise ValueError("L20 LI replacement supports index_ratio=1 only")
-    start = opts["index_start"]
-    if type(start) is not int or not 0 <= start <= 131072 - 8:
-        raise ValueError("index_start must fit an eight-token batch in the 128K context")
+def validate_inputs(config):
+    count = 120
+    index = config["index"]
     groups = config.get("li_groups", LI_GROUPS)
     if len(groups) != 8 or any(not 2 <= len(g) <= 16 for g in groups):
         raise ValueError("L20 requires eight LI groups of 2..16 cores")
@@ -52,7 +33,6 @@ def make_inputs(config, inputs):
         raise ValueError("LI group core outside the 120-core deployment")
     if any(g[0] != expected[0] for g, expected in zip(groups, LI_GROUPS)):
         raise ValueError("L20 predecessor readers require the original group-first writer roots")
-    config["li_groups"] = [list(g) for g in groups]
     plan = (
         FrontendPlan.from_dict(config["li_frontend_plan"])
         if "li_frontend_plan" in config
@@ -74,53 +54,15 @@ def make_inputs(config, inputs):
         raise ValueError("L20 Q plan references a nonresident core")
 
     _, _, ww, _, _, _, _, qcs = index["operands"]
-    ww = _array(ww, (32, 5120), "<f4", "ww")
-    qcs = _array(qcs, (8, 32, 2), "<f4", "Q RoPE")
+    _array(ww, (32, 5120), "<f4", "ww")
+    _array(qcs, (8, 32, 2), "<f4", "Q RoPE")
     history = index["history"]
     _, _, wk, gamma, kcs, _, _ = history
-    wk = _array(wk, (128, 512), "<f4", "index wk")
-    gamma = _array(gamma, (128,), "<f4", "index gamma")
-    kcs = _array(kcs, (8, 32, 2), "<f4", "K RoPE")
+    _array(wk, (128, 512), "<f4", "index wk")
+    _array(gamma, (128,), "<f4", "index gamma")
+    _array(kcs, (8, 32, 2), "<f4", "K RoPE")
     if len(index["qweights"]) != 32:
         raise ValueError("L20 requires 32 Q weight heads")
-    wp = np.concatenate([_array(p, (128, 1280), "u1", "Q weight") for p, _ in index["qweights"]])
-    ws = np.concatenate([_array(s, (128, 40), "u1", "Q scale") for _, s in index["qweights"]])
-    explicit = "li_hadamard_transpose" in opts
-    mode = index_quant_mode(opts)
-    ht = index_transform_operand(opts)
-    exchanges = plan.exchanges()
-    max_bytes = max(max(e.source_bytes, e.destination_bytes) for e in exchanges)
-    stride = ((max(max_bytes, 64 * 1280 + 64 * 40, 8 * 64 * 128 * 2) + 128 + 511) // 512) * 512
-    sine = np.zeros((64, 64), "<f4")
-    cosine = np.zeros_like(sine)
-    sine[:8] = np.repeat(qcs[:, :, 1], 2, axis=1)
-    cosine[:8] = np.repeat(qcs[:, :, 0], 2, axis=1)
-    sine[8, 0] = HADAMARD_SCALE if mode == 0 else 1
-    q = dict(
-        plan=plan,
-        mode=1,
-        quant_mode=mode,
-        phase_stride=stride,
-        members=tuple(range(count)),
-        sources=np.full((count, 4 * stride), GUARD, np.uint8),
-        qr=np.zeros((8, 1280), "<u2"),
-        weight_payload=wp,
-        weight_scales=ws,
-        sine=sine,
-        cosine=cosine,
-        hadamard_transpose=ht,
-    )
-    return dict(
-        q_inputs=q,
-        weight_inputs=[dict(x=np.zeros((8, 64), "<u2"), w=_bf16(ww[:, 64 * c : 64 * (c + 1)].T)) for c in range(80)],
-        k_inputs=dict(
-            x=np.zeros((8, 512), "<u2"),
-            wk=_bf16(wk),
-            gamma=_bf16(gamma),
-            sine=np.repeat(kcs[:, :, 1], 2, axis=1),
-            cosine=np.repeat(kcs[:, :, 0], 2, axis=1),
-            ht=ht.copy(),
-            quant_mode=mode,
-        ),
-        hadamard_contract=("explicit_bf16" if explicit else "canonical_sylvester") if mode == 0 else "none",
-    )
+    for codes, scales in index["qweights"]:
+        _array(codes, (128, 1280), "u1", "Q weight")
+        _array(scales, (128, 40), "u1", "Q scale")

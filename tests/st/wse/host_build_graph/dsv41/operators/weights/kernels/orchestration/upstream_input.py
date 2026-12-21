@@ -10,11 +10,13 @@
 """Native normalized-X descriptors corresponding to the original public source."""
 
 from .....common.host_binding import resident_dependencies
-from .....common.peer_binding import Region
 from .....common.tensor_transfer import Endpoint
+from ....hc_qa.kernels.orchestration.norm import NormPublication
 
 
 def validate_source(worker, source):
+    if source.get("worker", worker) is not worker:
+        raise ValueError("normalized-X source belongs to another Worker")
     if source.get("shape") != [8, 5120] or source.get("dtype") != "bf16":
         raise ValueError("weights source requires BF16 [8,5120]")
     stage = source.get("producer_stage")
@@ -33,6 +35,12 @@ def validate_source(worker, source):
             }
         )
     shards = source.get("shards", [])
+    publication = source.get("publication")
+    if publication is not None:
+        if not isinstance(publication, NormPublication):
+            raise ValueError("weights requires the original HC norm publication")
+        publication.inputs(worker, source)
+        shards = [dict(shard, owner=rank, shape=[8, 64]) for rank, shard in enumerate(shards)]
     if len(shards) != 80:
         raise ValueError("weights source requires eighty K64 shards")
     by_column = {}
@@ -64,20 +72,5 @@ def validate_source(worker, source):
         shards=[by_column[c] for c in range(0, 5120, 64)],
         **({"producer_stage": stage} if stage is not None else {"completion": source["completion"]}),
         dependencies=dependencies,
+        publication=publication,
     )
-
-
-def transfers(source, members, memories, count):
-    regions = []
-    spans = [[] for _ in range(count)]
-    for rank, dst in enumerate(members):
-        shard = source["shards"][rank]
-        owner, endpoint, stride = shard["owner"], shard["endpoint"], shard.get("row_stride_bytes", 128)
-        offset = endpoint.address.base - memories[endpoint.child].get_base_addr(coreid=endpoint.core).base
-        if stride == 128:
-            regions.append(Region(owner, offset, endpoint.slice(0, 1024)))
-        for row in range(8):
-            if stride != 128:
-                regions.append(Region(owner, offset + row * stride, endpoint.slice(row * stride, 128)))
-            spans[dst].append((owner, offset + row * stride, 128 * row, 128))
-    return regions, spans

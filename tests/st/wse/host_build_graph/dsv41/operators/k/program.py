@@ -9,15 +9,138 @@
 
 """Native public compilation and registration interface."""
 
-from dataclasses import dataclass
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
+from simpler.task_interface import CoreCallable
+from simpler.worker import RunHandle
+from simpler.wse import SramBinding
 
 from simpler_setup.kernel_compiler import KernelCompiler
-from tests.st.wse.host_build_graph.dsv41.common.deployment import CORE_LIST_WORDS
-from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.deploy import index_key_arguments, prepare
+
+from ...common import fixed_global_regions as storage
+from ...common import indexer_exchange, indexer_runtime
+from ...common.host_binding import resident_dependencies
+from .kernels.orchestration import deploy
+from .kernels.orchestration.deploy import index_key_arguments
+from .kernels.orchestration.latent_binding import validate_latent_k64, validate_latent_source
+
+__all__ = ["prepare", "build", "children", "index_key_arguments"]
+
+
+class Binding(deploy.Binding):
+    """Hold a pending cache update through the matching successful fence."""
+
+    _run = None
+    _revision = None
+
+    def launch(self, entry, config=None):
+        self.validate()
+        if self._run is not None:
+            raise RuntimeError("K requires its last confirmed fence before replay")
+
+        def begin():
+            if self.generation is not None:
+                revision = self.revision
+                storage.begin_writes(self.worker, self.writeback.targets, update=(self.generation, revision))
+                self._revision = revision
+
+        try:
+            self._run = entry.launch(self, config, before_submit=begin)
+            self._entry = entry
+        except BaseException:
+            if self._revision is not None:
+                storage.quarantine(self.worker)
+            raise
+        return self._run
+
+    def finish(self, run, timeout=None):
+        if run is None or run is not self._run:
+            raise ValueError("K requires the original issued RunHandle")
+        try:
+            self._entry.wait(run, timeout=timeout)
+        except BaseException as error:
+            if run.finalized and self._revision is not None:
+                self.generation.complete(self.worker, revision=self._revision, error=error)
+                self._revision = None
+            raise
+        if self._revision is not None:
+            self.generation.complete(self.worker, revision=self._revision)
+            self.revision = self.generation.revision
+            self._revision = None
+        self._run = None
+
+
+def prepare(
+    worker,
+    inputs,
+    *,
+    memories=None,
+    device_ids=(0, 1, 2, 3),
+    workspace_offset=0x10000,
+    live_endpoints=(),
+    placement=None,
+    producer=(),
+):
+    """Prepare a standalone program. External completions precede the exclusive SRAM batch."""
+    devices = tuple(device_ids)
+    if "prefix_rows" in inputs:
+        raise ValueError("pending K prefixes require a producer in the same native graph")
+    if inputs.get("latent_k64") is not None:
+        validate_latent_k64(worker, inputs["latent_k64"], inputs.get("resident_cores", 120), devices)
+    dependencies = resident_dependencies({"latent_k64": inputs.get("latent_k64")})
+    if inputs.get("latent_source") is not None:
+        records = validate_latent_source(inputs["latent_source"], len(inputs["x"]))
+        for handle in dict.fromkeys(
+            r["ready_after_task"] for r in records if isinstance(r["ready_after_task"], RunHandle)
+        ):
+            handle.wait()
+        if producer:
+            if len(producer) != 1 or any(
+                record["endpoint"] != producer[0].target.slice(i * 1024, 1024) for i, record in enumerate(records)
+            ):
+                raise ValueError("K producer does not write the requested latent rows")
+    elif producer:
+        raise ValueError("K producer requires a matching latent source")
+    with SramBinding(worker) as batch:
+        fixture = indexer_exchange.prepare(
+            batch, ((e.source, e.target) for e in producer), device_ids=devices, kernel=120, group=1
+        )
+        binding = deploy.prepare(
+            batch,
+            inputs,
+            memories=memories,
+            device_ids=devices,
+            workspace_offset=workspace_offset,
+            live_endpoints=live_endpoints,
+            placement=placement,
+            producer=fixture,
+            dependencies=dependencies,
+            binding_type=Binding,
+        )
+        kernels = dict(pipeline=inputs.get("kernel_id", 4)) if binding.pipeline else dict(post=0)
+        workers = {0}
+        for role, step in (("producer", fixture), ("exchange", binding.delivery), ("exchange", binding.writeback)):
+            if step is not None:
+                kernels[role] = step.kernel
+                workers.update(c for c, row in enumerate(step.rows) if row)
+        stages = dict(
+            producer=indexer_runtime.arguments(fixture),
+            deliver=indexer_runtime.arguments(binding.delivery),
+            key=indexer_runtime.local(binding.arguments),
+            publish=indexer_runtime.arguments(binding.writeback),
+        )
+        binding.root = indexer_runtime.Root(
+            batch,
+            devices,
+            stages,
+            kernels,
+            images=(binding.image,),
+            operands=(indexer_exchange.operand(batch, e) for e in (*binding.frames, *binding.fields.values())),
+            dependencies=binding.input_dependencies,
+            children=tuple(sorted(workers)),
+        )
+    return binding
 
 
 class Compiler(KernelCompiler):
@@ -35,69 +158,38 @@ class Compiler(KernelCompiler):
         ]
 
 
-@dataclass
-class Program:
-    cores: tuple
-    orchestration: bytes
-
-    def register(self, worker, counts, *, kernel_id=4):
-        return {
-            count: worker.register(
-                ChipCallable.build(
-                    signature=SIGNATURE(count),
-                    func_name="aicpu_orchestration_entry",
-                    config_name="aicpu_orchestration_config",
-                    binary=self.orchestration,
-                    children=[(0, self.cores[0])] if count == 1 else [(kernel_id, self.cores[1])],
-                )
-            )
-            for count in sorted(set(counts))
-        }
-
-
-def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram"):
+def _kernel(compiler, name, signature, build_dir, pto_isa_root):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
-    root = Path(__file__).parent / "kernels"
-    compiler = Compiler(platform, k_postprocess=k_postprocess)
-    binaries = []
-    binaries.append(
-        CoreCallable.build(
-            signature=[D.IN] * 5 + [D.INOUT] * 5 + [D.SCALAR],
-            binary=compiler.compile_incore(
-                str(root / "incore/kernel.cpp"),
-                core_type="",
-                build_dir=str(build_dir),
-                pto_isa_root=pto_isa_root,
-                extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
-            ),
-        )
-    )
-    binaries.append(
-        CoreCallable.build(
-            signature=[D.IN if i in (0, 1, 3, 4, 5, 6, 10) else D.INOUT for i in range(11)] + [D.SCALAR] * 6,
-            binary=compiler.compile_incore(
-                str(root / "incore/pipeline.cpp"),
-                core_type="",
-                build_dir=str(build_dir),
-                pto_isa_root=pto_isa_root,
-                extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
-            ),
-        )
-    )
-    return Program(
-        tuple(binaries),
-        compiler.compile_orchestration(
-            "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=str(build_dir)
+    source = Path(__file__).parent / "kernels" / "incore" / name
+    return CoreCallable.build(
+        signature=signature,
+        binary=compiler.compile_incore(
+            str(source),
+            core_type="",
+            build_dir=str(build_dir),
+            pto_isa_root=pto_isa_root,
+            extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
 
 
-def SIGNATURE(count):
-    return [
-        D.IN if i in ((0, 1, 2, 3, 4, 10) if count == 1 else (0, 1, 3, 4, 5, 6, 10)) else D.INOUT
-        for _ in range(count)
-        for i in range(11)
-    ] + [D.SCALAR] * (7 + CORE_LIST_WORDS)
+def children(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram"):
+    compiler = Compiler(platform, k_postprocess=k_postprocess)
+    pipeline = _kernel(compiler, "pipeline.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 10, build_dir, pto_isa_root)
+    return [(132, pipeline)]
 
 
-__all__ = ["prepare", "build", "index_key_arguments"]
+def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram"):
+    root = Path(build_dir)
+    compiler = Compiler(platform, k_postprocess=k_postprocess)
+    post = _kernel(compiler, "kernel.cpp", [D.IN] * 5 + [D.INOUT] * 5 + [D.SCALAR], root / "post", pto_isa_root)
+    pipeline = children(platform, build_dir=root / "pipeline", pto_isa_root=pto_isa_root, k_postprocess=k_postprocess)[
+        0
+    ][1]
+    exchange = indexer_exchange.build_core(platform, build_dir=root / "exchange", pto_isa_root=pto_isa_root)
+    return indexer_runtime.Program(
+        platform,
+        root,
+        Path(__file__).parent / "kernels/orchestration/orchestration.cpp",
+        dict(post=post, pipeline=pipeline, exchange=exchange, producer=exchange),
+    )

@@ -15,9 +15,9 @@ from pathlib import Path
 
 from simpler.task_interface import CallConfig
 
-from ....common.host_binding import same_span
+from ....common.host_binding import same_span, tensor_endpoint
 from ....common.tensor_transfer import Endpoint
-from ...common.layer_outputs import collect, tail_fields, verify_c1_fetch
+from ...common.layer_outputs import collect, deploy_checked, tail_fields, verify_c1_fetch
 from ...common.native_predecessor import export_layer, target_fingerprint
 from ...common.task_barrier import check_layer
 from .. import context
@@ -25,7 +25,7 @@ from . import application, golden
 
 
 def fields(binding, expected):
-    owners = application.output_owners(binding.stages["gate"].capacity)
+    owners = application.output_owners(binding.stages["gate"]["capacity"])
     if binding.outputs.keys() - {"provenance"} != owners.keys() or expected.keys() != owners.keys():
         raise ValueError("L25 deployment and reference must include all dispatch and result views")
     for name, ranks in owners.items():
@@ -46,13 +46,14 @@ def fields(binding, expected):
         ):
             child, core, _ = location
             window = memories[child].get_base_addr(coreid=core)
+            verified = tensor_endpoint(actual.tensor(), memories[child], child=child, core=core, device_id=location[2])
             value = expected[name]
             nbytes = value[0].size * (2 if spec["storage_dtype"] == "bf16" else value.itemsize)
             offset = actual.address.base - window.base
             if (
                 (actual.child, actual.core, actual.device_id) != location
                 or not same_span(source, actual)
-                or actual.address.identity != window.identity
+                or verified.address.identity != source.address.identity
                 or source.address.identity != window.identity
                 or actual.nbytes != nbytes
                 or offset < 0
@@ -62,7 +63,7 @@ def fields(binding, expected):
             layout.append(
                 dict(address=source.address.base, base=window.base, size=window.nbytes, identity=repr(window.identity))
             )
-        spec.update(endpoints=binding.outputs[name], layout=layout)
+        spec.update(layout=layout)
     for name, reference in binding.layer_contract["final_references"].items():
         specs[name]["final_reference"] = reference
     return specs
@@ -87,7 +88,9 @@ def run_with_worker(
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
-    binding = application.deploy(
+    config.enable_dep_gen = True
+    binding = deploy_checked(
+        application.deploy,
         worker,
         inputs,
         reference_dir=work,
@@ -122,7 +125,7 @@ def run_with_worker(
     failed = {name: result for name, result in checks.items() if not result["passed"]}
     if failed:
         raise AssertionError(json.dumps(failed, indent=2))
-    binding.completion.wait()
+    assert binding.completion.finalized and binding.calls.completed == (binding.completion,)
     topology = []
     for child, device in enumerate(binding.device_ids):
         memory = worker.device_memory(worker_id=child)

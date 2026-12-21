@@ -10,7 +10,9 @@
 """Source reticle geometry and native model validation shared by DSv4.1 operators."""
 
 from collections.abc import Mapping, Set
+from contextlib import ExitStack
 
+from . import fixed_global_regions as storage
 from .host_binding import core_words, pack_cores
 from .topology import COLUMNS, CORES, FA_GROUPS, LI_GROUPS, RETICLES, ROWS, coordinate, core_id
 
@@ -30,6 +32,8 @@ __all__ = [
     "EXPERT_DOWN",
     "require_die",
     "core_lists",
+    "allocate_frames",
+    "FrameInputs",
     "place_blocks",
     "pack_core_list",
     "CORE_LIST_WORDS",
@@ -38,7 +42,7 @@ __all__ = [
 
 CORE_LIST_WORDS = core_words(ROWS * COLUMNS)
 
-SOURCE_REVISION = "7ac79f42060231d9b320d50587ae83337497b235"
+SOURCE_REVISION = "1e53e700343148eaa3e2558e289881e531afcf97"
 ROUTED_UP = tuple(tuple(range(30 * r, 30 * r + 24)) for r in range(3))
 SHARED_UP = tuple(range(90, 120)) + tuple(30 * r + lane for r in range(3) for lane in (24, 25))
 EXPERT_UP = (*ROUTED_UP, SHARED_UP)
@@ -146,3 +150,52 @@ def balanced_expert_placement(device_ids=(0, 1, 2, 3), *, remapped=False, placem
         result.append((actual_child, core, physical[child]))
     slots = place_blocks(((child, core) for child, core, _ in result), placement)
     return tuple((child, core, devices[child]) for child, core in slots)
+
+
+class FrameInputs:
+    """Keep the actual static writes and peer tables with the frame's last owner."""
+
+    def __init__(self, batch):
+        self.batch = batch
+        self.views = []
+
+    def write(self, view, data):
+        self.batch.input(view, data=data)
+        self.views.append(view)
+
+    def retain(self, cleanup, tables=()):
+        self.views.extend(tables)
+        spans = tuple(storage.region("frame input", view.address, view.nbytes) for view in self.views)
+        storage.begin_writes(self.batch.worker, spans)
+        image = storage.Image(self.batch.worker, spans)
+        # The frame stack moves between completed producers and their readers.
+        # Its callback keeps the image alive even when the first batch retires.
+        image.retain(self.batch.worker, cleanup)
+        self.views.clear()
+        return image
+
+
+def allocate_frames(batch, memories, rows, sizes):
+    """Allocate per-role frames in launch order and register rollback immediately."""
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    cleanup = ExitStack()
+    batch.callback(cleanup.close)
+    windows = []
+    for child, (memory, cores) in enumerate(zip(memories, rows, strict=True)):
+        counts = (sizes,) * len(cores) if isinstance(sizes, int) else sizes[child]
+        if len(set(cores)) != len(cores) or len(counts) != len(cores):
+            raise ValueError("expected one frame size per distinct physical Core")
+        grouped = {}
+        for core, count in zip(cores, counts, strict=True):
+            if type(count) is not int or count <= 0:
+                raise ValueError("frame size must be positive")
+            grouped.setdefault(count, []).append(core)
+        by_core = {}
+        for count, owners in grouped.items():
+            addresses = memory.alloc_local(tuple(owners), shape=(count,), dtype=DataType.UINT8)
+            cleanup.callback(memory.free_local, addresses)
+            storage.allocated(batch.worker, addresses)
+            by_core.update(zip(owners, addresses, strict=True))
+        windows.append(tuple(by_core[core] for core in cores))
+    return tuple(windows), cleanup

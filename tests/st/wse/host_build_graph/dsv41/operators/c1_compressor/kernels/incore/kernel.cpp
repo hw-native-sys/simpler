@@ -16,7 +16,7 @@
 #include "../../../../common/c1_latent_norm.h"
 #include "../../../../common/index_cache_tile.h"
 #include "../../../../common/allreduce/inplace.h"
-#include "../../../../common/exchange/segments.cpp"
+#include "../../../../common/exchange/indexed_rows.h"
 #include "../orchestration/layout.h"
 namespace dsv41::compressor_wkv {
 namespace {
@@ -47,20 +47,6 @@ __attribute__((noinline)) void project_shard(BF16 *x, BF16 *weight, float *outpu
     TLOAD<1>(shared, input);
     TMOV(lhs, shared);
     project_next(lhs, weight, output);
-}
-
-constexpr unsigned ChunksPerPe = ColsPerPe / ChunkCols;
-constexpr unsigned rotation(unsigned pe) { return pe * (ComputeCores / Pes); }
-
-void gather_projection(const peer::Group &lane, unsigned pe) {
-    const unsigned row = lane.rank();
-    exchange::gather_segments(lane, pe, row < Rows ? ChunksPerPe * Pes : 0, [=](unsigned index) {
-        const unsigned chunk = index / Pes;
-        const unsigned owner = (row * ChunksPerPe + chunk + rotation(pe)) % ComputeCores;
-        const unsigned col = pe * ColsPerPe + chunk * ChunkCols;
-        const unsigned offset = layout::PARTIAL + (row * Channels + col) * sizeof(float);
-        return exchange::Segment{owner, offset, offset, owner == row ? 0u : 128u};
-    });
 }
 
 template <class T>
@@ -109,99 +95,127 @@ void encode_main_groups(const uint16_t *values, uint8_t *record, unsigned first,
     }
 }
 
+using c1_compressor::Layout;
+using c1_compressor::Missing;
+using c1_compressor::Mode;
+
 __attribute__((noinline)) void write_main_row(
-    uint8_t *base, const wse::BlockGroup &block, unsigned pe, unsigned row, float *projection, uint64_t start
+    uint8_t *base, const Layout &layout, const wse::BlockGroup &block, unsigned pe, unsigned batch, float *projection,
+    uint64_t home
 ) {
-    auto *cache = reinterpret_cast<uint64_t *>(base + layout::MAIN);
-    auto *normalized = reinterpret_cast<BF16 *>(base + layout::NORMALIZED);
+    auto *normalized = reinterpret_cast<BF16 *>(base + layout.result[batch]);
+    // The cache projection uses the original ordered 32x16 reduction, with a single row writer.
     block.sync();
-    if (pe == 0) c1_latent::normalize_row(projection, reinterpret_cast<float *>(base + layout::GAMMA), normalized);
+    if (!pe) {
+        c1_latent::normalize_row(projection, reinterpret_cast<float *>(base + layout.gamma), normalized);
+        pipe_sync();
+    }
     block.sync();
-    const uint64_t pos = start + row;
-    const uint64_t slot = 128ull * reinterpret_cast<uint32_t *>(base + layout::PAGES)[pos / 128] + pos % 128;
-    if (slot >= cache[1]) __builtin_trap();
-    auto *record = reinterpret_cast<uint8_t *>(cache[0] + 320 * slot);
+    auto *record = reinterpret_cast<uint8_t *>(home + 320ull * layout.slots[batch]);
     const auto *values = reinterpret_cast<const uint16_t *>(normalized) + ColsPerPe * pe;
     constexpr unsigned GroupsPerPe = ColsPerPe / 16, RopeGroups = 64 / 16;
     const unsigned first = GroupsPerPe * pe, plain = pe == Pes - 1 ? GroupsPerPe - RopeGroups : GroupsPerPe;
     encode_main_groups(values, record, first, plain);
     if (pe == Pes - 1) {
-        auto *rotated = reinterpret_cast<uint16_t *>(base + layout::ROTATED);
-        const auto *rotation = reinterpret_cast<float *>(base + layout::ROTATION) + 64 * row;
+        auto *rotated = reinterpret_cast<uint16_t *>(base + layout.rotated);
+        const auto *rotation = reinterpret_cast<float *>(base + layout.rotation) + 64 * batch;
         for (unsigned column = 0; column < 64; column += 32)
             index_cache_tile::rotate(values + 16 * plain + column, rotated + column, rotation + column);
         encode_main_groups(rotated, record, first + plain, RopeGroups);
     }
 }
 
-constexpr unsigned QueryShards = 128, QueryRowBytes = 17, LatentRowBytes = Channels * sizeof(BF16);
+__attribute__((noinline)) void
+reduce_row(uint8_t *partial, const peer::Endpoint *table, unsigned row, unsigned rank, unsigned pe) {
+    uint64_t sources[ComputeCores];
+    for (unsigned r = 0; r < ComputeCores; ++r)
+        sources[r] = reinterpret_cast<uint64_t>(exchange::range(table[r], 0, 16384));
+    const peer::Group lane{partial, 16384, rank, ComputeCores, sources};
+    auto *first = reinterpret_cast<float *>(partial) + row * Channels + pe * ColsPerPe;
+    // Each N32 stays on its final row owner. Source rank order is independent of that owner.
+    for (unsigned chunk = 0; chunk < ColsPerPe; chunk += ChunkCols)
+        allreduce::sum_inplace<1, ChunkCols, Channels, ComputeCores>(
+            lane, {first + chunk}, allreduce::Phase::Reduce, rank
+        );
+}
 
-void gather_index_q_c1(peer::Group lane, unsigned pe) {
-    exchange::gather_segments(lane, pe, Rows * QueryShards, [](unsigned index) {
-        const unsigned shard = index / Rows, row = index % Rows;
-        const unsigned from = layout::Q_SOURCE + (shard / ComputeCores * Rows + row) * QueryRowBytes;
-        const unsigned to = layout::Q_GATHER + (row * QueryShards + shard) * QueryRowBytes;
-        return exchange::Segment{shard % ComputeCores, from, to, QueryRowBytes};
-    });
-    exchange::gather_segments(lane, pe, Rows * Pes, [&](unsigned index) {
-        const unsigned row = index / Pes;
-        const unsigned offset = layout::LATENT + index * (LatentRowBytes / Pes);
-        return exchange::Segment{row, offset, offset, row == lane.rank() ? 0u : LatentRowBytes / Pes};
-    });
+uint8_t *data(const Tensor &tensor) {
+    return reinterpret_cast<uint8_t *>(tensor.buffer.addr) +
+           tensor.start_offset * (tensor.dtype == DataType::BFLOAT16 ? 2 : 1);
+}
+
+void compress(int64_t *args) {
+    auto *base = data(*reinterpret_cast<const Tensor *>(args[0]));
+    const auto &layout = *reinterpret_cast<const Layout *>(base);
+    const unsigned rank = args[2], device = args[3], pe = get_pe_id(), batches = args[6];
+    const auto mode = static_cast<Mode>(args[5]);
+    const auto row = layout.row;
+    if (rank >= ComputeCores || (row != Missing && row >= Rows) ||
+        (mode == Mode::Cache && row != Missing) != bool(args[8] && args[9]))
+        __builtin_trap();
+    const auto block = wse::init_block_group(args);
+    const auto group = wse::init_group(args, args[4]);
+    for (unsigned b = 0; b < batches; ++b) {
+        auto *partial = base + layout.partial[b];
+        auto *x = b ? reinterpret_cast<uint8_t *>(args[7]) : data(*reinterpret_cast<const Tensor *>(args[1]));
+        if (layout.gathers & (1u << b)) {
+            exchange::gather_input(pe, *reinterpret_cast<const peer::Endpoint *>(x), base + layout.scratch, 1024);
+            pipe_sync();
+            block.sync();
+            x = base + layout.scratch;
+        }
+        project_shard(
+            reinterpret_cast<BF16 *>(x), reinterpret_cast<BF16 *>(base + sizeof(Layout)) + ColsPerPe * pe,
+            reinterpret_cast<float *>(partial) + ColsPerPe * pe
+        );
+        pipe_sync();
+        group.sync();
+        if (row != Missing) {
+            const auto *table = reinterpret_cast<const peer::Endpoint *>(base + layout.table[b]);
+            if (table[rank].sram != reinterpret_cast<uint64_t>(partial) || table[rank].device_id != device ||
+                table[rank].core_id != unsigned(get_core_id(args)))
+                __builtin_trap();
+            reduce_row(partial, table, row, rank, pe);
+            pipe_sync();
+            auto *value = reinterpret_cast<float *>(partial) + row * Channels;
+            if (mode == Mode::Collect)
+                rmsnorm_shard(
+                    value + pe * ColsPerPe, reinterpret_cast<float *>(base + layout.gamma) + pe * ColsPerPe,
+                    reinterpret_cast<BF16 *>(base + layout.result[b]) + row * Channels + pe * ColsPerPe
+                );
+            else if (mode == Mode::Cache) write_main_row(base, layout, block, pe, b, value, args[9]);
+        }
+        pipe_sync();
+        group.sync();
+        if (mode == Mode::Project) continue;
+        const auto *peers = reinterpret_cast<const peer::Endpoint *>(base + layout.peers[b]);
+        if (mode == Mode::Collect) {
+            auto *output = base + layout.result[b];
+            for (unsigned t = pe; t < Rows; t += Pes) {
+                if (t == row) continue;
+                exchange::read_indexed_row(peers[t - unsigned(t > row)], 0, 1024, 1, output + 1024 * t);
+            }
+        } else if (row != Missing) {
+            auto *out = reinterpret_cast<uint8_t *>(args[8]);
+            if (b) {
+                if (peers[8].device_id != device || peers[8].core_id != unsigned(get_core_id(args))) __builtin_trap();
+                out = exchange::range(peers[8], 0, 1024);
+            }
+            // Each K operand is a packed column of eight N64 subrows, including the local row.
+            for (unsigned t = pe; t < Rows; t += Pes)
+                exchange::read_indexed_row(peers[t], row, 128, 1, out + 128 * t);
+        }
+        pipe_sync();
+        group.sync();
+    }
 }
 }  // namespace
 }  // namespace dsv41::compressor_wkv
-using namespace dsv41::compressor_wkv;
+
 extern "C" void compress_wkv_c1_k64(int64_t *args) {
-    const auto &arena = *reinterpret_cast<const Tensor *>(args[0]);
-    auto *constants = reinterpret_cast<uint8_t *>(arena.buffer.addr) + arena.start_offset;
-    auto *base = constants + args[10] * layout::ARENA;
-    const auto &table = *reinterpret_cast<const Tensor *>(args[1]);
-    auto *endpoints = reinterpret_cast<const peer::Endpoint *>(table.buffer.addr + table.start_offset);
-    const unsigned rank = args[4], device = args[5], phase = args[6], pe = get_pe_id();
-    const bool collect = args[7], main_cache = args[8];
-    const uint64_t start = args[9];
-    auto barrier = wse::init_group(args, pe);
-    auto lane = peer::mixed_group(base, layout::ARENA, rank, 80, endpoints, device, &barrier);
-    auto *partial = reinterpret_cast<float *>(base + layout::PARTIAL);
-    if (phase == 0) {
-        operator_linx::invoke(args, [&] {
-            project_shard(
-                reinterpret_cast<BF16 *>(base + layout::X), reinterpret_cast<BF16 *>(constants + layout::W) + 128 * pe,
-                partial + 128 * pe
-            );
-        });
-        barrier.sync();
-        peer::publish_rows_for_receivers(lane, partial, Rows, 2048, 2048, pe, rotation(pe), ChunksPerPe, 128);
-    } else if (phase == 1) {
-        allreduce::sum_inplace<Rows, ColsPerPe, Channels, ComputeCores>(
-            lane, {partial + pe * ColsPerPe}, allreduce::Phase::Reduce, rotation(pe)
-        );
-    } else if (phase == 2) {
-        gather_projection(lane, pe);
-        if (rank < 8 && (collect || main_cache))
-            operator_linx::invoke(args, [&] {
-                if (main_cache)
-                    write_main_row(base, wse::init_block_group(args), pe, rank, partial + rank * 512, start);
-                else
-                    rmsnorm_shard(
-                        partial + rank * 512 + pe * 128,
-                        reinterpret_cast<float *>(constants + layout::GAMMA) + pe * 128,
-                        reinterpret_cast<BF16 *>(base + layout::LATENT) + rank * 512 + pe * 128
-                    );
-            });
-        if (collect) {
-            const unsigned shards = 1 + (rank + ComputeCores < QueryShards);
-            lane.publish_striped(base + layout::Q_SOURCE, shards * Rows * QueryRowBytes, pe);
-            if (rank < 8) lane.publish(base + layout::LATENT + rank * 1024 + pe * 256, 256);
-        }
-    } else if (phase == 3 && collect) {
-        gather_index_q_c1(lane, pe);
-    }
+    operator_linx::invoke(args, [&] {
+        dsv41::compressor_wkv::compress(args);
+    });
 }
 
-extern "C" void gather_index_q_c1(int64_t *args) { compress_wkv_c1_k64(args); }
-extern "C" void kernel_entry(int64_t *args) {
-    if (args[6] == 3) gather_index_q_c1(args);
-    else compress_wkv_c1_k64(args);
-}
+extern "C" void kernel_entry(int64_t *args) { compress_wkv_c1_k64(args); }

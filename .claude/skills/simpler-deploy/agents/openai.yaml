@@ -1,0 +1,4 @@
+interface:
+  display_name: "Simpler Deploy"
+  short_description: "Refactor deployment of existing Simpler operators"
+  default_prompt: "Use $simpler-deploy to restructure an existing Simpler operator or layer deployment with one submission, preserving its numerical contract and moving static WSE preparation to SRAM initialization."

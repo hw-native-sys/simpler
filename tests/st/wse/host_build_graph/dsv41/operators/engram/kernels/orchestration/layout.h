@@ -10,10 +10,12 @@
  */
 #pragma once
 namespace layout {
-constexpr unsigned Stats = 0, SourcePacket = 512, SourceRows = 13184;
-constexpr unsigned Packet = 13376, Weight = 64064, WeightScales = 2030144, GateWeight = 2091584, ImageMask = 2092608;
-constexpr unsigned Value = 2092672, Y = 2093696, KV = 2097792;
-constexpr unsigned Windows = 2102912, Multipliers = 2102944, Buckets = 2102976, Offsets = 2103072, Count = 2103168;
-constexpr unsigned TableIds = 2103232, TableCodes = 2103424, TableScales = 2115712;
-constexpr unsigned Rows = 2116096, Codes = 2116864, Scales = 2166016, Arena = 2167552;
+constexpr unsigned Stats = 0, Packet = 384, Weight = 51072, WeightScales = 2017152;
+constexpr unsigned GateWeight = 2078592, ImageMask = 2079616, KV = 2079680;
+constexpr unsigned Rows = KV + 5120, Codes = Rows + 768, Scales = Codes + 49152;
+constexpr unsigned Windows = 0, Multipliers = 32, Buckets = 64, Offsets = 160, Count = 256, TableIds = 260;
+constexpr unsigned lookup_base(unsigned rank, bool observe) {
+    return !observe ? KV : (rank == 0 ? Scales + 1536 : Rows + 192);
+}
+constexpr unsigned table_codes(unsigned count) { return (TableIds + 4 * count + 63) / 64 * 64; }
 }  // namespace layout

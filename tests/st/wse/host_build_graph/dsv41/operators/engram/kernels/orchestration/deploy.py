@@ -9,15 +9,13 @@
 
 """Engram table placement, HC shards and native publication dependencies."""
 
-from dataclasses import dataclass
-
 import numpy as np
-from simpler.task_interface import CallConfig, TaskArgs, TensorArgType
+from simpler.task_interface import TaskArgs, TensorArgType
 
+from .....common import fixed_global_regions as storage
 from .....common import host_binding
-from .....common.deployment import CORES, pack_core_list, place_blocks, require_die
-from .....common.exchange.native import upload
-from .....common.peer_binding import prepare_peers
+from .....common.deployment import CORES, allocate_frames, pack_core_list, place_blocks, require_die
+from .....common.peer_binding import SramPeerBinding, prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
 
@@ -91,86 +89,26 @@ def _prepare_weights(inputs):
     return codes, scales, weight
 
 
-def bind_residual(arenas, x):
+def bind_residual(sites, x):
     size = TOKENS * STREAMS * SHARD * 2
     if isinstance(x, dict):
         endpoints = x["endpoints"]
         if not isinstance(endpoints, tuple) or len(endpoints) != OWNERS:
             raise ValueError("Expected 80 rank-ordered HC residual shards")
-        seen = set()
-        for arena, endpoint in zip(arenas, endpoints, strict=True):
-            identity = (endpoint.device_id, endpoint.child, endpoint.core, endpoint.address.base)
+        for site, endpoint in zip(sites, endpoints, strict=True):
             if (
                 not isinstance(endpoint, Endpoint)
                 or endpoint.nbytes != size
-                or endpoint.device_id != arena.device_id
-                or (endpoint.child, endpoint.core) != (arena.child, arena.core)
-                or identity in seen
+                or (endpoint.child, endpoint.core, endpoint.device_id) != site
             ):
                 raise ValueError("Resident residual must be the contiguous BF16 shard on its logical HC owner")
-            seen.add(identity)
         return endpoints, ()
     if not isinstance(x, np.ndarray) and hasattr(x, "data"):
         x = x.data
     x = np.asarray(x)
     if x.shape != (TOKENS, STREAMS, HIDDEN):
         raise ValueError("Expected input residual [8,4,5120] with token, stream and hidden axes")
-    endpoints = tuple(Endpoint(a.address + L.ARENA, size, a.child, a.core, a.device_id) for a in arenas)
-    return endpoints, tuple(host_binding.encode_bf16(shard) for shard in np.split(x, OWNERS, axis=-1))
-
-
-@dataclass
-class Deployment:
-    worker: object
-    arenas: tuple
-    residual: tuple
-    outputs: dict
-    peers: object
-    next_global_offset: int
-    all_masked: bool
-    write_lookup: bool
-    dependencies: tuple
-    upstream: object
-
-    def _phase(self, orch, entry, config, phase, dependencies):
-        arguments = []
-        for child in range(4):
-            args = TaskArgs()
-            ranks = [r for r, a in enumerate(self.arenas) if a.child == child]
-            for r in ranks:
-                args.add_tensor(self.arenas[r].tensor(), TensorArgType.INOUT)
-                args.add_tensor(self.residual[r].tensor(), TensorArgType.INPUT)
-            args.add_tensor(self.peers.endpoints[child], TensorArgType.INPUT)
-            args.add_tensor(self.peers.transport[child], TensorArgType.INOUT)
-            args.add_scalar(phase)
-            args.add_scalar(int(self.write_lookup))
-            for r in ranks:
-                args.add_scalar(r)
-            for word in pack_core_list(self.arenas[r].core for r in ranks):
-                args.add_scalar(word)
-            for dependency in dependencies:
-                args.add_dep(dependency)
-            arguments.append(args)
-        return orch.submit_next_level_group(entry, arguments, config, workers=list(range(4)))
-
-    def launch(self, entry, *, config=None):
-        if self.peers is None:
-            return self.upstream
-        config = config or CallConfig()
-
-        def orchestration(orch, _args, _config):
-            lookup = self._phase(orch, entry, config, 0, self.dependencies)
-            partials = self._phase(orch, entry, config, 1, (lookup,))
-            reduced = self._phase(orch, entry, config, 2, (partials,))
-            self._phase(orch, entry, config, 3, (reduced,))
-
-        return self.worker.submit(orchestration)
-
-    def resident_output(self, completion):
-        descriptor = dict(endpoints=self.outputs["y"], completion=completion)
-        if self.peers is None and completion is None:
-            descriptor["host_initialized"] = True
-        return descriptor
+    return (), tuple(host_binding.encode_bf16(shard) for shard in np.split(x, OWNERS, axis=-1))
 
 
 def _placement(owners):
@@ -186,7 +124,7 @@ def _placement(owners):
     return placement
 
 
-def _producer_inputs(inputs):
+def producer_inputs(inputs):
     """Keep host-initialized residuals out of the global completion checker."""
     x = inputs.get("x")
     if not isinstance(x, dict) or x.get("host_initialized") is not True:
@@ -198,43 +136,19 @@ def _producer_inputs(inputs):
     return {key: value for key, value in inputs.items() if key != "x"}
 
 
-def deploy(
-    worker,
-    inputs,
-    *,
-    owners=None,
-    device_ids=(0, 1, 2, 3),
-    placement=None,
-    arena_offset=0,
-    global_offset=0,
-    live=(),
-    lookup_outputs=False,
-):
-    dependencies = host_binding.resident_dependencies(_producer_inputs(inputs))
-    memories = require_die(worker, device_ids)
-    if arena_offset < 0 or arena_offset % 64:
-        raise ValueError("Engram arena must be 64-byte aligned")
-    placement = place_blocks(_placement(owners), placement)
-    arenas = tuple(
-        Endpoint(memories[child].get_base_addr(coreid=core) + arena_offset, L.ARENA, child, core, device_ids[child])
-        for child, core in placement
-    )
+def image_mask(inputs):
     mask = np.asarray(inputs["image_mask"])
     if mask.shape != (TOKENS,) or mask.dtype != np.bool_:
         raise ValueError("Expected boolean image mask [8]")
-    all_masked = bool(mask.all())
-    x, initial = bind_residual(arenas, inputs["x"])
-    writes = [] if all_masked else [(f"Engram[{r}]", a) for r, a in enumerate(arenas)]
-    sources = list(live)
-    for r, endpoint in enumerate(x):
-        (writes if initial else sources).append((f"x[{r}]", endpoint))
-    host_binding.validate(memories, device_ids, live=sources, writes=writes)
-    if all_masked:
-        for r, payload in enumerate(initial):
-            upload(worker, x[r].address, payload)
-        upstream = None if initial else inputs["x"]["completion"]
-        return Deployment(worker, arenas, x, {"y": x}, None, global_offset, True, False, dependencies, upstream)
+    return mask
 
+
+def positions(owners, placement, device_ids):
+    rows = place_blocks(_placement(owners), placement)
+    return tuple((c, k, device_ids[c]) for c, k in rows)
+
+
+def _lookups(inputs):
     windows, multipliers, buckets, offsets, table_ids, slots = prepare_lookup(inputs)
     table_codes = np.asarray(inputs["table_codes"])
     table_scales = np.asarray(inputs["table_scales"])
@@ -242,51 +156,160 @@ def deploy(
         raise ValueError(f"table_codes: expected uint8 [{table_ids.size},{ROW_WIDTH}]")
     if table_scales.shape != (table_ids.size, ROW_WIDTH // MX_GROUP) or table_scales.dtype != np.uint8:
         raise ValueError(f"table_scales: expected uint8 [{table_ids.size},{ROW_WIDTH // MX_GROUP}]")
-    codes, scales, weight = _prepare_weights(inputs)
-
-    for r, payload in enumerate(initial):
-        upload(worker, x[r].address, payload)
-    for rank, owner in enumerate(arenas[:LOOKUP_OWNERS]):
-        token_slice = slice(rank * LOOKUP_TOKENS, (rank + 1) * LOOKUP_TOKENS)
-        needed = np.unique(slots[token_slice])
-        for offset, value in (
-            (L.WINDOWS, windows[token_slice]),
+    rows = []
+    for rank in range(LOOKUP_OWNERS):
+        tokens = slice(rank * LOOKUP_TOKENS, (rank + 1) * LOOKUP_TOKENS)
+        needed = np.unique(slots[tokens])
+        codes = L.table_codes(needed.size)
+        fields = (
+            (L.WINDOWS, windows[tokens]),
             (L.MULTIPLIERS, multipliers.astype("<i8")),
             (L.BUCKETS, buckets),
             (L.OFFSETS, offsets),
             (L.COUNT, np.array([needed.size], dtype="<u4")),
             (L.TABLE_IDS, table_ids[needed]),
-            (L.TABLE_CODES, table_codes[needed]),
-            (L.TABLE_SCALES, table_scales[needed]),
-        ):
-            upload(worker, owner.address + offset, value.tobytes())
+            (codes, table_codes[needed]),
+            (codes + ROW_WIDTH * needed.size, table_scales[needed]),
+        )
+        rows.append((needed.size, fields))
+    return rows
 
-    outputs = {}
-    if lookup_outputs:
+
+def view(batch, endpoint, *, borrowed=False):
+    return (batch.input if borrowed else batch.view)(
+        endpoint.tensor(),
+        child=endpoint.child,
+        core=endpoint.core,
+        address=None if borrowed else endpoint.address,
+    )
+
+
+def _arguments(arenas, x, peers, y, device_ids, group_id, observe):
+    local = tuple(tuple(i for i, a in enumerate(arenas) if a.child == child) for child in range(4))
+    words = tuple(word for ranks in local for word in pack_core_list(arenas[r].core for r in ranks))
+    arguments = []
+    for ranks in local:
+        args = TaskArgs()
+        for rank in ranks:
+            args.add_tensor(arenas[rank].tensor(), TensorArgType.INOUT)
+            args.add_tensor(x[rank].tensor(), TensorArgType.INPUT)
+            args.add_tensor(peers.endpoints[rank], TensorArgType.INPUT)
+            args.add_tensor(y[rank].tensor(), TensorArgType.INOUT)
+        for scalar in (group_id, int(observe), *ranks, *device_ids, *words):
+            args.add_scalar(scalar)
+        arguments.append(args)
+    return tuple(arguments)
+
+
+def _frames(batch, memories, sites, sizes, offset):
+    if offset is not None:
+        return tuple(memories[c].get_base_addr(coreid=k) + offset for c, k, _ in sites)
+    ranks = tuple(tuple(i for i, s in enumerate(sites) if s[0] == c) for c in range(4))
+    cores = tuple(tuple(sites[r][1] for r in group) for group in ranks)
+    lengths = tuple(tuple(sizes[r] for r in group) for group in ranks)
+    frames, _ = allocate_frames(batch, memories, cores, lengths)
+    addresses = {
+        r: addr for group, frame in zip(ranks, frames, strict=True) for r, addr in zip(group, frame, strict=True)
+    }
+    return tuple(addresses[r] for r in range(OWNERS))
+
+
+def _outputs(batch, y, arenas, observe):
+    outputs = {"y": y}
+    if observe:
         outputs["rows"] = (arenas[0].slice(L.ROWS, TOKENS * HASH_COLS * 4),)
         outputs["codes"] = (arenas[0].slice(L.CODES, TOKENS * INPUT_WIDTH),)
         outputs["scales"] = (arenas[0].slice(L.SCALES, TOKENS * INPUT_WIDTH // MX_GROUP),)
-    columns = np.arange(STREAMS + 1)[:, None] * HIDDEN + np.arange(SHARD)
-    for rank, owner in enumerate(arenas):
-        last_axis = slice(rank * SHARD, (rank + 1) * SHARD)
-        output_rows = (columns + rank * SHARD).reshape(-1)
-        upload(worker, owner.address + L.WEIGHT, codes[output_rows].T.tobytes())
-        upload(worker, owner.address + L.WEIGHT_SCALES, scales[output_rows].tobytes())
-        upload(worker, owner.address + L.GATE_WEIGHT, weight[:, last_axis].tobytes())
-        upload(worker, owner.address + L.IMAGE_MASK, mask.astype("u1").tobytes())
-    if lookup_outputs:
         outputs["kv"] = tuple(a.slice(L.KV, TOKENS * LOCAL_OUTPUT * 2) for a in arenas)
-    outputs["y"] = tuple(a.slice(L.Y, TOKENS * STREAMS * SHARD * 2) for a in arenas)
-    source_end = L.PACKET if lookup_outputs else L.SOURCE_ROWS
-    peers = prepare_peers(
-        worker,
-        [a.slice(0, source_end if r < LOOKUP_OWNERS else L.SOURCE_PACKET) for r, a in enumerate(arenas)],
-        memories,
-        consumer_devices=device_ids,
-        device_ids=device_ids,
-        global_offset=global_offset,
-        consumer_devices_by_source=[device_ids] * OWNERS,
+        for key in ("rows", "codes", "scales", "kv"):
+            for endpoint in outputs[key]:
+                batch.output(view(batch, endpoint))
+
+    return outputs
+
+
+def _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, observe, initialized):
+    columns = np.arange(STREAMS + 1)[:, None] * HIDDEN + np.arange(SHARD)
+    sources, tables = [], []
+    for r, arena in enumerate(arenas):
+        batch.output(view(batch, arena.slice(0, L.WEIGHT)))
+        extent = L.PACKET
+        if r < LOOKUP_OWNERS:
+            extent = L.WEIGHT
+            if observe:
+                extent = L.ROWS + LOOKUP_TOKENS * HASH_COLS * 4
+                if r:
+                    batch.workspace(view(batch, arena.slice(L.ROWS, extent - L.ROWS)))
+            for start, data in lookups[r][1]:
+                dest = arena.slice(L.lookup_base(r, observe) + start, data.nbytes)
+                field = view(batch, dest)
+                batch.input(field, data=data.tobytes())
+                initialized.append(field)
+        rows = (columns + r * SHARD).reshape(-1)
+        for start, payload in (
+            (L.WEIGHT, codes[rows].T.tobytes()),
+            (L.WEIGHT_SCALES, scales[rows].tobytes()),
+            (L.GATE_WEIGHT, weight[:, r * SHARD : (r + 1) * SHARD].tobytes()),
+            (L.IMAGE_MASK, mask.astype("u1").tobytes()),
+        ):
+            field = view(batch, arena.slice(start, len(payload)))
+            batch.input(field, data=payload)
+            initialized.append(field)
+        sources.append(view(batch, arena.slice(0, extent)))
+        n = L.directory(r)
+        tables.append(view(batch, frames[r].slice(frames[r].nbytes - n, n)))
+    roots = prepare_sram_peers(batch, name="Engram reduction", sources=sources, targets=tables[:LOOKUP_OWNERS])
+    readers = prepare_sram_peers(
+        batch, name="Engram readers", sources=sources[:LOOKUP_OWNERS], targets=tables[LOOKUP_OWNERS:]
     )
-    return Deployment(
-        worker, arenas, x, outputs, peers, peers.next_global_offset, False, lookup_outputs, dependencies, None
-    )
+    initialized.extend(tables)
+    return SramPeerBinding(roots.endpoints + readers.endpoints)
+
+
+def prepare(batch, inputs, sites, device_ids, *, offset, observe, live=(), targets=None, group_id=0):
+    """Register the selected shards and their last-use regions in a single SRAM batch."""
+    if type(group_id) is not int or group_id not in range(8):
+        raise ValueError("invalid Engram Group")
+    memories = require_die(batch.worker, device_ids)
+    x, initial = bind_residual(sites, inputs["x"])
+    mask = image_mask(inputs)
+    lookups = _lookups(inputs)
+    codes, scales, weight = _prepare_weights(inputs)
+    lengths = tuple(L.arena_bytes(r, observe, lookups[r][0] if r < LOOKUP_OWNERS else 0) for r in range(OWNERS))
+    extra = (L.SHARD if initial else 0) + (L.SHARD if targets is None else 0)
+    sizes = tuple(n + L.directory(r) + extra for r, n in enumerate(lengths))
+    bases = _frames(batch, memories, sites, sizes, offset)
+    frames = tuple(Endpoint(a, n, *site) for a, n, site in zip(bases, sizes, sites, strict=True))
+    arenas = tuple(frame.slice(0, n) for frame, n in zip(frames, lengths, strict=True))
+    if targets is None:
+        y = tuple(frame.slice(n, L.SHARD) for frame, n in zip(frames, lengths, strict=True))
+    else:
+        y, _ = bind_residual(sites, dict(endpoints=targets))
+    if initial:
+        x = tuple(frame.slice(frame.nbytes - L.directory(r) - L.SHARD, L.SHARD) for r, frame in enumerate(frames))
+    protected = list(live)
+    if not initial:
+        protected.extend((f"x[{r}]", e) for r, e in enumerate(x))
+    writes = [(f"Engram[{r}]", a) for r, a in enumerate(frames)]
+    if targets is not None:
+        writes.extend((f"HC[{r}]", e) for r, e in enumerate(y))
+    host_binding.validate(memories, device_ids, live=protected, writes=writes)
+    storage.preflight(batch.worker, (storage.region(name, e.address, e.nbytes) for name, e in writes))
+    initialized = []
+    if initial:
+        for e, payload in zip(x, initial, strict=True):
+            field = view(batch, e)
+            batch.input(field, data=payload)
+            initialized.append(field)
+    else:
+        for e in x:
+            view(batch, e, borrowed=True)
+    if targets is None:
+        for e in y:
+            batch.output(view(batch, e))
+
+    outputs = _outputs(batch, y, arenas, observe)
+    peers = _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, observe, initialized)
+    storage.hold_static(batch, "Engram", initialized)
+    arguments = _arguments(arenas, x, peers, y, device_ids, group_id, observe)
+    return arenas, x, outputs, peers, arguments

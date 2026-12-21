@@ -15,9 +15,8 @@ from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
 from tests.st.wse.host_build_graph.dsv41.cases.q.runner import compare_exact
-from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
-from tests.st.wse.host_build_graph.dsv41.operators.mla_prolog.program import qr_source
 from tests.st.wse.host_build_graph.dsv41.operators.q import program as q
 from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program as qa_norm
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
@@ -72,52 +71,47 @@ def test_qa_norm_indexer_q(request, case, tmp_path, st_platform, st_device_ids):
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
     ) as worker:
         qa_handles = qa_norm.register(worker, st_platform, counts=(2, 3), build_dir=tmp_path / "qa-build")
-        compiled_q = q.build(st_platform, build_dir=tmp_path / "q-build")
-        compiled_exchange = exchange.build(st_platform, build_dir=tmp_path / "exchange-build")
+        compiled_q = q.build(st_platform, build_dir=tmp_path / "q-build", with_qa=True)
         worker.init()
         actual = {}
 
         def run(inputs):
-            qa = qa_norm.deploy(
+            binding = q.prepare(
                 worker,
-                {"qa": inputs["producer_qa"], "gamma": inputs["producer_gamma"]},
+                inputs,
+                qa_inputs={"qa": inputs["producer_qa"], "gamma": inputs["producer_gamma"]},
                 device_ids=st_device_ids,
                 token_count=1,
             )
             config = CallConfig()
             config.enable_chip_swimlane = requested_chip_level(request)
-            config.output_prefix = str(tmp_path / "qa")
+            config.enable_dep_gen = True
+            config.output_prefix = str(tmp_path / "indexer")
+            qa = binding.qa
             assert len(qa.arenas) == 10
             outputs = qa.output_endpoints
             with pytest.raises(KeyError, match=r"Core counts \[2\]"):
-                qa.launch(None, {3: qa_handles[3]}, config)
-            ready = qa_norm.launch(worker, qa_handles, qa, config)
-            source = qr_source(outputs["qr_codes"], outputs["qr_scales"], ready)
-            binding = q.prepare(worker, dict(inputs, qr_source=source), device_ids=st_device_ids)
-            q_handles = compiled_q.register(worker, binding.counts)
-            exchange_handles = compiled_exchange.register(
-                worker, set.union(*(plan.counts for plan in binding.gathers)), kernel_id=inputs["gather_kernel_id"]
-            )
-            q_config = CallConfig()
-            q_config.enable_chip_swimlane = requested_chip_level(request)
-            q_config.output_prefix = str(tmp_path / "indexer")
-            worker.submit(
-                lambda orch, _args, _config: binding.launch(orch, q_handles, exchange_handles, q_config)
-            ).wait(timeout=1800)
-
-            gather = binding.gathers[0]
-            assert gather.members == 16 and len(gather.region_binding.regions) == 20
-            # Both same-device and published shards must reach each QB input.
-            for _, _, destination, transfers in gather.receivers:
-                if not transfers:
-                    continue
-                sources = {member for member, _, _, _ in transfers}
-                paths = {
-                    region.endpoint.device_id == destination.device_id
-                    for region in gather.region_binding.regions
-                    if region.member in sources
-                }
-                assert paths == {True, False}
+                qa_norm.invoke(None, {3: qa_handles[3]}, qa, config)
+            registration = compiled_q.register(binding)
+            completion = registration.launch(binding, config)
+            registration.wait(completion, timeout=1800)
+            check_projection(config.output_prefix, st_device_ids, binding=binding, entry=registration.handle)
+            registration.retire(completion)
+            gather = binding.transfers[0]
+            assert gather.members == 16
+            assert len(gather.transfers) == 40
+            for owner in (10, 11):
+                receptor = binding.fields[owner, "destination"]
+                sources = [
+                    src for src, dst in gather.transfers if (dst.child, dst.core) == (receptor.child, receptor.core)
+                ]
+                assert len(sources) == 20 and len({e.address.base for e in sources}) == 20
+                assert {e.device_id == receptor.device_id for e in sources} == {True, False}
+                assert [(src.address.base, src.nbytes) for src in sources] == [
+                    (outputs[name][rank].address.base, outputs[name][rank].nbytes)
+                    for rank in range(10)
+                    for name in ("qr_codes", "qr_scales")
+                ]
             actual.update(
                 {
                     name: np.stack(
@@ -144,7 +138,9 @@ def test_qa_norm_indexer_q(request, case, tmp_path, st_platform, st_device_ids):
             }
             for name, shards in qa_fields.items():
                 actual[name] = np.stack([read(worker, shard, "u1", (1, -1)) for shard in shards.values()])
+            binding.batch.close()
             return actual
 
         application.example(case, run, compare_exact)
         check_corruptions(case, actual)
+        worker.unregister(qa_handles[3])

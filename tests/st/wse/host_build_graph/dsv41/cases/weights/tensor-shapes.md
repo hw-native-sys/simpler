@@ -2,20 +2,23 @@
 
 The 80 ordered members each own 64 of the 5,120 hidden channels.
 A resident source supplies eight BF16 rows per shard with explicit
-owner, stride, extent and producer completion. The segment gather
-retains every member of the caller's scope, including empty receivers.
-Each PE copies 32 bytes of a 128-byte row. Same-domain peers read SRAM directly.
+owner, stride, extent and producer completion. Inputs resident at their
+consuming Core are bound in place.
+The remaining contiguous shards are delivered as whole 1024-byte
+fields. Strided inputs use their eight valid 128-byte rows. The same
+grouped invocation includes this exchange and the weight projection.
 
-The local X operand has eight live rows padded to BF16 `[64,64]`.
-W occupies BF16 `[32,64]`. Four PEs participate in the M64 matmul and
-each owns 16 output rows. PE0 stores all eight valid rows to the local
-FP32 `[8,32]` partial buffer. The `sum_fixture` case supplies those partials
-directly. The `projection_pipeline` case starts from X and W.
+The Matrix input uses the original BF16 X `[8,64]` and the transposed
+BF16 weight panel `[32,64]`. Each PE owns 16 rows in the M64 result.
+PE0 stores the eight valid rows to the local FP32 `[8,32]` partial buffer.
+The `sum_fixture` case supplies FP32 partials directly and checks their
+contents after reduction.
 
-Projection, ordered reduction and result gathering run as three dependent
-four-Device groups. Each Device has 20 members. Reducers load partial rows
-from the producer's SRAM throughout the domain. Ranks 0–7 each reduce one
-row in rank order. Only the selected owner gathers the complete FP32 result.
-PE0 on that owner multiplies by 1/64 and rounds to BF16. The only `weights` endpoint
-is 512 bytes. Scan consumes one 64-byte token row per receiver.
-Entry IDs are 0 for standalone, 2 for LI and 131 for Indexer.
+Each of the four Devices runs one projection task with 20 members.
+It performs projection, ordered reduction and result gathering with
+three Group barriers inside the task. The Indexer uses K131. Receiver
+`(owner + row) % 80` reads its row from all 80 partials in logical rank
+order. Only the selected owner gathers the seven remaining FP32 rows.
+PE0 on that owner multiplies by 1/64 and rounds to BF16. The only
+`weights` endpoint is 512 bytes. Scan consumes one 64-byte token row
+per receiver. Entry IDs are 0 for standalone, 2 for LI and 131 for Indexer.

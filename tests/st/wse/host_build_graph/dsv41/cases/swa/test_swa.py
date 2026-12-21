@@ -12,13 +12,14 @@
 import numpy as np
 import pytest
 from simpler import Worker
-from simpler.task_interface import CallConfig
+from simpler.task_interface import CallConfig, DataType
+from simpler.wse import SramBinding
 
-from tests.st.wse.host_build_graph.dsv41.common.topology import COLUMNS, RETICLES, ROWS
-from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.deploy import (
-    bind_window,
-)
-from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.program import build_program
+from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.audit import check
+from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import invoke, measure_initialization
+from tests.st.wse.host_build_graph.dsv41.common.deployment import allocate_frames
+from tests.st.wse.host_build_graph.dsv41.common.topology import COLUMNS, FA_GROUPS, RETICLES, ROWS
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn import program
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
@@ -46,16 +47,41 @@ def read(worker, address, shape, dtype):
         worker.release_buffer(host)
 
 
+def _resident(worker, devices, values):
+    """Place compact Q and updated Window on the FA producers independently of K134."""
+    rows = tuple(tuple(owner % 30 for group in FA_GROUPS[4 * i : 4 * i + 4] for owner in group) for i in range(4))
+    memories = [worker.device_memory(worker_id=i) for i in range(4)]
+    query, window = [{} for _ in devices], [{} for _ in devices]
+    with SramBinding(worker) as batch:
+        buffers, _ = allocate_frames(batch, memories, rows, 32768 + 256 * 544)
+        for child, row in enumerate(rows):
+            for block, core in enumerate(row):
+                address = buffers[child][block]
+                owner = dict(child=child, core=core)
+                q = batch.view(address.tensor((32, 512), DataType.BFLOAT16), address=address, **owner)
+                source = address + 32768
+                w = batch.view(source.tensor((256, 544), DataType.UINT8), address=source, **owner)
+                token, half = 2 * child + block // 10, (block // 5) % 2
+                batch.input(q, data=values["q"][token, 32 * half : 32 * (half + 1)].tobytes())
+                batch.input(w, data=values["window"].tobytes())
+                query[child][core] = q
+                window[child][core] = w
+        sources = {
+            name: dict(layout="fa_source_owner_order", device_ids=devices, operands=operand)
+            for name, operand in (("query", query), ("window", window))
+        }
+        return program.prepare(worker, {**values, **sources}, device_ids=devices, batch=batch)
+
+
 @pytest.mark.parametrize("case", application.cases)
 def test_swa(request, case, tmp_path, st_platform, st_device_ids, native_profile):
     assert st_platform == "wsesim"
     assert native_profile["hardware"]["core_count"] == 30
     assert native_profile["hardware"]["pe_per_core"] == 4
-    devices = tuple(st_device_ids)
+    devices = tuple(reversed(st_device_ids)) if case == "spread_window" else tuple(st_device_ids)
     assert len(devices) == 4
-    program = build_program(tmp_path / "build")
     worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
+        level=3, platform=st_platform, runtime="host_build_graph", device_ids=list(devices), num_sub_workers=0
     )
     try:
         worker.init()
@@ -74,21 +100,35 @@ def test_swa(request, case, tmp_path, st_platform, st_device_ids, native_profile
                 inputs = dict(inputs, scope_owners=owners)
             values = {name: value.data if hasattr(value, "axes") else value for name, value in inputs.items()}
             values["visible"] = values.pop("slots")
-            deployment = bind_window(worker, values, device_ids=devices, chained=True)
+            with measure_initialization(tmp_path / "preparation", pool=False) as events:
+                deployment = program.prepare(worker, values, device_ids=devices)
+            assert events and all(event["op"] == "h2d" and event["memory"] == "sram" for event in events)
             if case == "spread_window":
                 root = worker.device_memory(worker_id=0).get_base_addr(coreid=per_device - 1)
-                assert deployment.workspaces[0, 0, 0] == root
-            handles = worker.register(program)
+                assert deployment["cores"][0][0] == per_device - 1
+                workspace = deployment["allocations"][0][0]
+                assert deployment.output_endpoints[0].core == per_device - 1
+                assert root.base <= workspace.base and workspace.base + workspace.nbytes <= root.base + root.nbytes
+            handles = worker.register(program.build_program(tmp_path / "build"))
             previous = None
-            for generation in range(2):
+            for generation in range(3 if case in ("padded_window", "spread_window") else 2):
+                if generation == 2:
+                    with measure_initialization(tmp_path / "resident", pool=False):
+                        deployment = _resident(worker, devices, values)
+                    check(deployment, deployment["bindings"].arguments())
                 config = CallConfig()
                 config.enable_chip_swimlane = requested_chip_level(request)
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
-                def launch(orch, _args, _config):
-                    deployment.launch(orch, handles, config)
-
-                worker.submit(launch).wait(timeout=1800)
+                submitted = invoke(
+                    worker,
+                    lambda: program.launch(worker, handles, deployment, config),
+                    config,
+                    devices,
+                    (134,),
+                    timeout=1800,
+                )
+                check(deployment, submitted)
                 bits = np.stack(
                     [read(worker, endpoint.address, (32, 512), "<u2") for endpoint in deployment.output_endpoints]
                 )
@@ -96,6 +136,8 @@ def test_swa(request, case, tmp_path, st_platform, st_device_ids, native_profile
                 if previous is not None:
                     np.testing.assert_array_equal(actual, previous)
                 previous = actual.copy()
+            worker.unregister(handles)
+            deployment["batch"].close()
             return dict(attention=actual)
 
         def compare(actual, expected, *, atol=0, rtol=0, max_nrms=None):

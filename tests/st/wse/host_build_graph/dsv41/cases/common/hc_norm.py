@@ -26,29 +26,28 @@ __all__ = ["produce", "launch_source"]
 def launch_source(worker, handle, batch, config, *, device_ids=(0, 1, 2, 3)):
     """Publish an actual HC norm source without waiting in its caller."""
     operands = fixture(41080 + batch)
-    binding = hc_program.deploy(
+    binding = hc_program.prepare(
         worker,
         (operands, "fixed_batch"),
-        workspace_offset=batch * 8 * 1024 * 1024,
-        global_offset=(64 + 32 * batch) * 1024 * 1024,
         device_ids=device_ids,
     )
-    endpoints = binding.output_endpoints["norm"]
-    shards = [dict(column=64 * rank, endpoint=endpoints[rank], row_stride_bytes=128) for rank in range(80)]
     completion = hc_program.launch(worker, handle, binding, config)
-    source = dict(worker=worker, shape=[8, 5120], dtype="bf16", completion=completion, shards=shards)
+    source = hc_program.resident_norm(binding, completion)
     return source, binding, operands
 
 
 def produce(worker, handle, work, count, config, *, read, device_ids=(0, 1, 2, 3)):
     sources, logical, observed, records = [], [], [], []
+    previous = None
     for batch in range(count):
         source, binding, operands = launch_source(worker, handle, batch, config, device_ids=device_ids)
+        if previous is not None:
+            binding["cleanup"].callback(previous.close)
         completion = source["completion"]
         completion.wait(timeout=600)
+        if batch + 1 < count:
+            previous = binding["cleanup"].pop_all()
         endpoints = binding.output_endpoints["norm"]
-        assert ARENA_BYTES < 8 * 1024 * 1024
-        assert batch * 8 * 1024 * 1024 + ARENA_BYTES < 16 * 1024 * 1024
         # Device readback is checked independently; downstream references use the original CPU inputs.
         values = np.concatenate(
             [
@@ -70,7 +69,6 @@ def produce(worker, handle, work, count, config, *, read, device_ids=(0, 1, 2, 3
                 batch=batch,
                 producer="hc_qa.norm",
                 precision=verdict,
-                arena_offset=batch * 8 * 1024 * 1024,
                 arena_bytes=ARENA_BYTES,
                 endpoints=[
                     dict(
@@ -86,4 +84,4 @@ def produce(worker, handle, work, count, config, *, read, device_ids=(0, 1, 2, 3
         )
     if count == 2:
         assert not np.array_equal(logical[0], logical[1])
-    return sources, logical, observed, records
+    return sources, logical, observed, records, binding

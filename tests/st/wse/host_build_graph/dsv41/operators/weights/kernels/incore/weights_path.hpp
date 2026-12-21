@@ -37,13 +37,13 @@ inline void weights_postprocess(const float *sum, __bf16 *out, float alpha, int 
     TSTORE(to, result);
 }
 
-// BF16 X[64,KSlice] (natural rows with zero padding) @ W.T[KSlice,32].
+// BF16 X[Rows,KSlice] (bounded shared Matrix input) @ W.T[KSlice,32].
 // Each PE stores its valid accumulator rows directly into the SUM input.
 template <int KSlice = 64, int Rows = 8>
 __attribute__((noinline)) void weights_project_partial(__bf16 *x, __bf16 *w_transposed, float *partial) {
     static_assert(KSlice > 0 && KSlice % 64 == 0);
     static_assert(Rows > 0 && Rows <= 64);
-    using A = SharedMatrixLeft<__bf16, 64, 64>;
+    using A = SharedMatrixLeft<__bf16, 64, 64, Rows, 64>;
     using B = SharedMatrixRight<__bf16, 32, 64>;
     using C = CubeAccumulatorM16<float, kWeightsRowsPerPe, 32>;
     C accumulator, result;
@@ -51,7 +51,7 @@ __attribute__((noinline)) void weights_project_partial(__bf16 *x, __bf16 *w_tran
     for (int k = 0; k < KSlice; k += 64) {
         SharedTile<A> at;
         SharedTile<B> bt;
-        global_tensor<__bf16, RowMajor<64, KSlice>> ga(x + k);
+        global_tensor<__bf16, RowMajor<Rows, KSlice>> ga(x + k);
         global_tensor<__bf16, RowMajor<32, KSlice>> gb(w_transposed + k);
         TLOAD<1>(at, ga);
         TLOAD<1>(bt, gb);

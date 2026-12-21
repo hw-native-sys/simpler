@@ -36,8 +36,8 @@ def example(case, run, compare):
         compare(output, final_check="operator_precision")
 
 
-def deploy(worker, inputs, **kwargs):
-    return program.deploy(worker, inputs, **kwargs)
+def deploy(worker, inputs, *, compensated=True, **kwargs):
+    return program.prepare(worker, inputs, compensated=compensated, **kwargs)
 
 
 def build_spec(**kwargs):

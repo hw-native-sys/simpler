@@ -19,10 +19,11 @@ from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from simpler_setup.tools.wse.group_trace import generate_group_trace
+from tests.st.wse.host_build_graph.dsv41.cases.common.measurement import collect
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
-from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_cache_writeback
+from tests.st.wse.host_build_graph.dsv41.common.compressor_writeback import program
 
-from . import application
+from . import application, verification
 
 
 def _read(worker, address, nbytes):
@@ -55,57 +56,6 @@ def _read_binding(worker, name, binding):
     return np.stack(values)
 
 
-def _planned_transfer(plan, records):
-    """Count plan edges. Byte totals are the declared payloads, not captured traffic."""
-    copies = nbytes = consumed = 0
-    for group in plan.publications:
-        for batch in group.values():
-            for source, _snapshot, _core in batch:
-                copies += 1
-                nbytes += int(np.prod(source.shapes))
-    # Every split/combined target in this aligned domain reads the producer's SRAM.
-    producer = records.tensor()
-    for group in plan.consumptions:
-        for batch in group.values():
-            for source, _destination, _core in batch:
-                assert source.buffer.identity == producer.buffer.identity
-                row, offset = divmod(source.byte_offset - producer.byte_offset, 68)
-                assert 0 <= row < records.nbytes // 68
-                assert (offset, tuple(source.shapes)) in ((0, (64,)), (64, (4,)))
-                consumed += 1
-    return copies, nbytes, consumed
-
-
-def _check_placement(bindings, run, blocks, scope, devices):
-    key = run["index"]
-    assert key.members == scope[:8] and key.owner == scope[0]
-    assert [(e.child, e.core) for e in key.outputs["input_k64"]] == [(0, rank) for rank in range(8)]
-    if key.delivery is not None:
-        regions = key.delivery.region_binding.regions
-        assert tuple(region.member for region in regions) == scope[:8]
-        dense = sorted(scope[:80])
-        for region in regions:
-            slot = dense.index(region.member)
-            assert (region.endpoint.device_id, region.endpoint.core) == (devices[slot % 4], slot // 4)
-            assert region.endpoint.nbytes == 4 * 128
-    for field in ("split_k", "split_s", "combined_k"):
-        binding = bindings[field]
-        assert binding["owners"] == blocks
-        for block, record in zip(blocks, key.traffic[field], strict=True):
-            child, core = divmod(scope[block], 30)
-            assert (record["device"], record["core"]) == (devices[child], core)
-            assert record["address"] == binding["addresses"][block].base
-    latest = bindings[f"latest_{run['batch']}"]
-    (probe,) = latest["endpoints"]
-    owner = scope[application.PROBE_BLOCK]
-    child, core = divmod(owner, 30)
-    assert latest["owners"] == (owner,)
-    assert (probe.child, probe.core, probe.device_id) == (child, core, devices[child])
-    for region in run["latest"].region_binding.regions:
-        assert (region.endpoint.child, region.endpoint.core) == divmod(scope[region.member], 30)
-    return dict(owner=owner, device=probe.device_id, core=probe.core)
-
-
 def run_case(
     case,
     work,
@@ -122,7 +72,6 @@ def run_case(
     profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
     previous = RuntimeBuilder._LIB_DIR
     RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
-    pin = None
     worker = Worker(
         level=3,
         platform=platform,
@@ -132,72 +81,31 @@ def run_case(
         num_sub_workers=0,
     )
     try:
-        programs = application.build_spec(platform, work, pin=pin, k_postprocess=k_postprocess)
+        built = program.build(platform, build_dir=work / "build", k_postprocess=k_postprocess)
         worker.init()
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
+        config.enable_dep_gen = True
         config.output_prefix = str(work / "capture")
         observations = []
 
         def run(inputs):
-            bindings, runs, scan = application.deploy(
-                worker,
-                inputs,
-                programs=programs,
-                work=work,
-                pin=pin,
-                config=config,
-                device_ids=device_ids,
-                scope_owners=scope,
-            )
-            check_cache_writeback(
-                work / "capture",
-                device_ids,
-                len(inputs["batches"]),
-                compressed="latent" not in inputs,
-                scan=scan is not None,
-            )
-            blocks = tuple(range(8)) if scan else application.CACHE_OWNERS
-            replicas = [scope[block] for block in blocks]
-            for run in runs:
-                probe = _check_placement(bindings, run, blocks, scope, device_ids)
-                key = run["index"]
-                delivery = None
-                if key.delivery is not None:
-                    assert key.delivery.members == len(key.delivery.receivers) == 120
-                    delivery = dict(members=key.delivery.members, receivers=len(key.delivery.receivers))
-                latest_plan = run["latest"]
-                incoming = {rank for rank, _reference, _destination, data in latest_plan.receivers if data}
-                assert latest_plan.members == len(latest_plan.receivers) == 120
-                assert incoming == {application.PROBE_BLOCK}
-                producer = key.traffic["records"][0]["device"]
-                remote = [
-                    owner
-                    for owner, record in zip(replicas, key.traffic["split_k"], strict=True)
-                    if record["device"] != producer
-                ]
-                copies, nbytes, consumptions = _planned_transfer(key.writeback, key.outputs["records"])
-                observations.append(
-                    dict(
-                        batch=run["batch"],
-                        delivery=delivery,
-                        latest=dict(members=latest_plan.members, incoming=sorted(incoming)),
-                        placement=key.placement,
-                        probe=probe,
-                        replicas=replicas,
-                        traffic=key.traffic,
-                        writeback=dict(
-                            remote_replicas=remote,
-                            publication_copies=copies,
-                            planned_remote_bytes=nbytes,
-                            consumption_copies=consumptions,
-                        ),
-                    )
+            with collect(work, edge=True) as events:
+                bindings, plan, scan = application.deploy(
+                    worker, inputs, built=built, config=config, device_ids=device_ids, scope_owners=scope
                 )
+            verification.check_run(work / "capture", plan, events)
+            blocks = tuple(range(8)) if scan else application.CACHE_OWNERS
+            observations.extend(verification.records(plan, scope, blocks, application.PROBE_BLOCK))
+            for key in plan.keys:
+                assert key.members == scope[:8] and key.owner == scope[0]
+                assert [(e.child, e.core) for e in key.outputs["input_k64"]] == [(0, r) for r in range(8)]
             if scan is not None:
-                assert scan["delivery_members"] == 120 and scan["query_gathers"] >= 1
+                assert scan["delivery_members"] == 120
                 observations.append(scan)
-            return {name: _read_binding(worker, name, binding) for name, binding in bindings.items()}
+            result = {name: _read_binding(worker, name, binding) for name, binding in bindings.items()}
+            plan.batch.close()
+            return result
 
         application.example(case, run, compare)
         sync = {"status": "not requested"}

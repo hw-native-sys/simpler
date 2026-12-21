@@ -212,14 +212,15 @@ inline void pack_routed_input(
 ) {
     auto *meta = slot_meta;
     if (!meta[0] || meta[0] == 4 || meta[1]) return;
+    unsigned remote = 0;
     for (unsigned r = 0; r < *count; ++r) {
         auto tag = map[r];
+        const unsigned row = tag.rank ? remote++ : 0;
         for (unsigned g = 40 * pe; g < 40 * (pe + 1); g += QuantGroups) {
             auto *q = packed_q + 5120 * r + 32 * g;
             auto *s = packed_s + 160 * r + g;
             if (tag.rank) {
                 // Remote rows retain their exchanged FP8 codes and E8M0 scales.
-                unsigned row = 8 * tag.rank + tag.token;
                 exchange::copy_bytes(q, external_q + 5120 * row + 32 * g, 32 * QuantGroups);
                 exchange::copy_bytes(s, external_s + 160 * row + g, QuantGroups);
             } else {
@@ -252,50 +253,101 @@ void pack_shared_input(
     }
 }
 
-namespace {
-template <class T>
-T *pointer(int64_t argument) {
-    const auto &tensor = *reinterpret_cast<const Tensor *>(argument);
-    return reinterpret_cast<T *>(tensor.buffer.addr + tensor.start_offset);
-}
-}  // namespace
+#include "../orchestration/layout.h"
+static_assert(sizeof(gate_math::RadixScratch) == 6464);
+
 extern "C" void kernel_entry(int64_t *args) {
-    auto *arena = pointer<uint8_t>(args[0]);
-    const auto *offset = pointer<uint64_t>(args[1]);
-    const auto *endpoints = pointer<peer::Endpoint>(args[2]);
-    const unsigned entry = args[4], rank = offset[20], device = args[5], pe = get_pe_id();
-    auto *x = reinterpret_cast<__bf16 *>(arena + offset[0]);
-    auto *weight = reinterpret_cast<__bf16 *>(arena + offset[1]);
-    auto *bias = reinterpret_cast<float *>(arena + offset[2]);
-    auto *scores = reinterpret_cast<float *>(arena + offset[3]);
-    auto *selection = reinterpret_cast<Selection *>(arena + offset[4]);
-    auto *scratch = reinterpret_cast<gate_math::RadixScratch *>(arena + offset[5]);
-    auto *slot_meta = reinterpret_cast<uint32_t *>(arena + offset[6]);
-    auto *routes = reinterpret_cast<Origin *>(arena + offset[7]);
-    auto *external_q = arena + offset[8], *external_s = arena + offset[9];
-    auto *x_full = reinterpret_cast<__bf16 *>(arena + offset[10]);
-    auto *table = reinterpret_cast<Selection *>(arena + offset[11]);
-    auto *count = reinterpret_cast<uint64_t *>(arena + offset[12]);
-    auto *map = reinterpret_cast<Origin *>(arena + offset[13]);
-    auto *pair = reinterpret_cast<Pair *>(arena + offset[14]);
-    auto *packed_q = arena + offset[15], *packed_s = arena + offset[16];
-    auto *input_q = arena + offset[17], *input_s = arena + offset[18];
+    const auto &frame = *reinterpret_cast<const Tensor *>(args[0]);
+    auto *a = reinterpret_cast<uint8_t *>(frame.buffer.addr + frame.start_offset);
+    const auto &l = *reinterpret_cast<const dsv41::gate::Layout *>(a);
+    const unsigned cap = args[1], external = args[2], device = args[3], ids = args[5], pe = get_pe_id();
+    const uint64_t word = args[4];
+    const unsigned score = (word >> 8) & 127;
+    uint32_t meta[] = {unsigned(word >> 16) & 7, unsigned(word >> 19) & 127, unsigned(word >> 26), external};
+    auto peers = [&](unsigned table) {
+        return reinterpret_cast<const peer::Endpoint *>(a + table);
+    };
+    auto source = [&](unsigned table, unsigned index) {
+        return reinterpret_cast<uint8_t *>(peers(table)[index].sram);
+    };
     operator_linx::invoke(args, [&] {
-        if (entry == 38) gate_partial(rank, pe, x, weight, scores);
-        else if (entry == 39 || entry == 139) {
-            constexpr unsigned members = 80;
-            const bool gather = entry == 139;
-            auto barrier = wse::init_group(args, pe);
-            auto lane = peer::mixed_group(
-                reinterpret_cast<uint8_t *>(scores), 8 * 384 * 4, rank, members, endpoints, device, &barrier
+        auto dispatch = wse::init_group(args, ids >> 3);
+        pipe_sync();
+        dispatch.sync();
+        if (score < 80) {
+            auto barrier = wse::init_group(args, ids & 7);
+            auto lane = peer::mixed_group(a + l.scores, 12288, score, 80, peers(l.score_peers), device, &barrier);
+            auto *x = l.x ? a + l.x : source(l.source, 0);
+            if (l.source && l.x) exchange::gather_input(pe, peers(l.source)[0], x, 1024);
+            pipe_sync();
+            barrier.sync();
+            auto *scores = reinterpret_cast<float *>(a + l.scores);
+            gate_partial(score, pe, reinterpret_cast<__bf16 *>(x), reinterpret_cast<__bf16 *>(a + l.weight), scores);
+            pipe_sync();
+            barrier.sync();
+            gate_sum(score, pe, scores, lane, allreduce::Phase::Reduce);
+            pipe_sync();
+            barrier.sync();
+            gate_sum(score, pe, scores, lane, allreduce::Phase::Gather);
+            pipe_sync();
+            barrier.sync();
+            gate_select(
+                score, pe, scores, reinterpret_cast<float *>(a + l.bias),
+                reinterpret_cast<Selection *>(a + l.selection),
+                reinterpret_cast<gate_math::RadixScratch *>(a + l.scratch)
             );
-            gate_sum(rank, pe, scores, lane, gather ? allreduce::Phase::Gather : allreduce::Phase::Reduce);
-        } else if (entry == 40) gate_select(rank, pe, scores, bias, selection, scratch);
-        else if (entry == 41) {
-            if (pe == 0) gate_route(offset[19], slot_meta, table, map, pair, routes, count);
-        } else if (entry == 42)
-            pack_routed_input(pe, slot_meta, count, map, packed_q, packed_s, external_q, external_s, x_full);
-        else if (entry == 43) pack_shared_input(pe, slot_meta, count, map, x_full, input_q, input_s);
-        else __builtin_trap();
+        }
+        pipe_sync();
+        dispatch.sync();
+        auto *q = a + l.dispatch;
+        auto *s = meta[0] ? q + cap * 5120 : q;
+        auto *count = reinterpret_cast<uint64_t *>(meta[0] ? s + cap * 160 : q);
+        auto *map = reinterpret_cast<Origin *>(count + 1);
+        auto *full = reinterpret_cast<__bf16 *>(a + l.full);
+        if (meta[0] && !meta[1]) {
+            exchange::gather_rows(
+                pe, 8, 80, exchange::UniformColumns{128},
+                [&](unsigned i, uint64_t) {
+                    return source(l.x_peers, i);
+                },
+                a + l.full
+            );
+            if (meta[0] != 4)
+                exchange::gather_rows(
+                    pe, 1, 8, exchange::UniformColumns{48},
+                    [&](unsigned i, uint64_t) {
+                        return source(l.selection_peers, i);
+                    },
+                    a + l.selected
+                );
+        }
+        pipe_sync();
+        dispatch.sync();
+        if (meta[0] && meta[0] != 4 && !meta[1]) {
+            if (!pe)
+                gate_route(
+                    cap, meta, reinterpret_cast<Selection *>(a + l.selected), map, reinterpret_cast<Pair *>(a + l.pair),
+                    reinterpret_cast<Origin *>(a + l.requests), count
+                );
+            pipe_sync();
+            wse::init_block_group(args).sync();
+            peer::zero_bytes(map + *count, (cap - *count) * 8, pe);
+            peer::zero_bytes(a + l.pair + *count * 8, (cap - *count) * 8, pe);
+            pack_routed_input(pe, meta, count, map, q, s, a + l.external_q, a + l.external_s, full);
+            peer::zero_bytes(q + *count * 5120, (cap - *count) * 5120, pe);
+            peer::zero_bytes(s + *count * 160, (cap - *count) * 160, pe);
+        }
+        pipe_sync();
+        dispatch.sync();
+        if (meta[1]) {
+            if (meta[0] == 4) {
+                exchange::gather_input(pe, peers(l.shared)[0], a + l.full, 81920);
+            } else exchange::gather_input(pe, peers(l.root)[0], q, 8 + cap * 5288);
+        }
+        pipe_sync();
+        dispatch.sync();
+        if (meta[0] == 4) {
+            pack_shared_input(pe, meta, count, map, full, q, s);
+        }
     });
 }

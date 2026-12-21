@@ -15,7 +15,7 @@ from . import golden
 INTERFACE_VERSION = 2
 cases = golden.CASES
 final_checks = {"qa_norm_shards": golden.check_shards}
-deploy = program.deploy
+deploy = program.prepare
 build_spec = program.build
 
 

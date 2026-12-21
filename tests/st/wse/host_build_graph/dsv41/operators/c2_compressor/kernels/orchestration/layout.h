@@ -10,23 +10,14 @@
  */
 #pragma once
 #include <cstdint>
-namespace layout {
-inline constexpr uint64_t X = 0;
-inline constexpr uint64_t FOLLOWING = 1024;
-inline constexpr uint64_t WK = 2048;
-inline constexpr uint64_t WG = 67584;
-inline constexpr uint64_t K = 133120;
-inline constexpr uint64_t G = 149504;
-inline constexpr uint64_t PAIRS = 165888;
-inline constexpr uint64_t CARRY = 174080;
-inline constexpr uint64_t NEXT_CARRY = 178176;
-inline constexpr uint64_t STATE = 182272;
-inline constexpr uint64_t GAMMA = 182784;
-inline constexpr uint64_t LATENT = 184832;
-inline constexpr uint64_t NORMALIZED = 185856;
-inline constexpr uint64_t ROTATED = 186880;
-inline constexpr uint64_t ROTATION = 187008;
-inline constexpr uint64_t PAGES = 189056;
-inline constexpr uint64_t MAIN = 193152;
-inline constexpr uint64_t ARENA = 193216;
-}  // namespace layout
+
+namespace dsv41::c2_compressor {
+inline constexpr uint32_t Missing = UINT32_MAX;
+inline constexpr unsigned Wk = 64, Wg = Wk + 65536, Partial = Wg + 65536;
+struct Layout {
+    uint32_t reducer, pool, state, latent;
+    uint32_t table, routes, gamma, carry, next_carry, rotation, rotated, normalized, latent_table;
+    uint32_t slots[2], flags;
+};
+static_assert(sizeof(Layout) == Wk);
+}  // namespace dsv41::c2_compressor

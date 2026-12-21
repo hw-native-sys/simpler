@@ -19,17 +19,15 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
+from tests.st.wse.host_build_graph.dsv41.cases.c2_compressor.placement import check_launches
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
     check_groups,
     check_registration,
 )
-from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_arenas, check_launches
-from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_compressor
-from tests.st.wse.host_build_graph.dsv41.common.deployment import CORE_LIST_WORDS
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program
-from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor.kernels.orchestration import layout as L
 
 from . import application
+from .placement import check_placement
 
 
 def _read(worker, address, nbytes):
@@ -57,19 +55,16 @@ def compare(actual, expected, *, exact=False, atol=0, rtol=0, max_nrms=None):
             assert np.linalg.norm(delta) <= max_nrms * np.linalg.norm(ref.astype("f8"))
 
 
-def _outputs(deployment):
+def _outputs(deployment, batch):
     result = {}
-    for name, views in deployment.output_bindings().items():
+    for name, views in deployment.output_bindings(batch).items():
         values = []
-        for address, nbytes in views:
-            payload = _read(deployment.worker, address, nbytes)
+        for e in views:
+            payload = _read(deployment.worker, e.address, e.nbytes)
             if name == "q_gather":
                 value = np.frombuffer(payload, "u1").reshape(8, 2176)
-            elif name in ("latent_out", "latent_k64", "weights"):
-                shape = {"latent_out": (8, 512), "latent_k64": (4, 64), "weights": (8, 32)}[name]
-                value = (np.frombuffer(payload, "<u2").astype("<u4") << 16).view("<f4").reshape(shape)
-            elif name == "c2_state":
-                value = np.frombuffer(payload, "<f4").reshape(2, 64)
+            elif name == "latent_out":
+                value = (np.frombuffer(payload, "<u2").astype("<u4") << 16).view("<f4").reshape(8, 512)
             else:
                 value = np.frombuffer(payload, "<f4").reshape(1, 512)
             values.append(value)
@@ -96,52 +91,32 @@ def run_case(
     )
     try:
         compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)
-        shared = [D.IN, D.INOUT, D.INOUT]
-        check_registration(
-            compiled.chip,
-            chip_args=[D.INOUT] * 20 + shared + [D.SCALAR] * (9 + CORE_LIST_WORDS),
-            core_args=[D.INOUT] + shared + [D.SCALAR] * 7,
-        )
-        entry = compiled.register(worker)
         worker.init()
 
         result = {}
         checks = []
 
         def run(inputs):
-            deployment = program.prepare(
-                worker,
-                inputs,
-                placement=placement,
-                build_dir=work / "transfer-build",
-                pto_isa_root=None,
-                device_ids=device_ids,
+            count = len(inputs["batches"])
+            chip = compiled.chip(count)
+            check_registration(
+                chip,
+                chip_args=[D.INOUT, D.IN] * 20 + [D.IN] * (20 * (count - 1)) + [D.SCALAR] * 23,
+                core_args=[D.INOUT, D.IN] + [D.SCALAR] * 8,
             )
+            entry = worker.register(chip)
+            deployment = program.prepare(worker, inputs, placement=placement, device_ids=device_ids)
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
-            plans = deployment.metadata["batch_storage"]
-            assert len(plans) == len(inputs["batches"])
-            assert len({id(plan.binding) for plan in plans}) == len(plans)
-            for batch in range(len(inputs["batches"])):
-                deployment.launch_batch(entry, batch, config=config).wait(timeout=600)
-                if expected_rows is not None:
-                    check_arenas(
-                        deployment,
-                        expected_rows,
-                        inputs.get("members", range(80)),
-                        offset=16 * 1024**2 + batch * L.ARENA,
-                    )
-                suffix = f"_{batch}" if len(inputs["batches"]) > 1 else ""
-                result.update({name + suffix: value for name, value in _outputs(deployment).items()})
-            if expected_rows is not None:
-                check_launches(config, entry, expected_rows, [20] * (4 * len(plans)), group_devices=device_ids)
-            expected_placement = (
-                [(child, core) for child, row in enumerate(expected_rows) for core in row]
-                if expected_rows is not None
-                else [(owner % 4, owner // 4) for owner in inputs.get("members", range(80))]
-            )
-            check_compressor(work / "capture", entry, device_ids, expected_placement, batches=len(plans), collect=True)
+            deployment.wait(deployment.launch(entry, config=config), timeout=600)
+            check_placement(deployment, inputs, _read, placement=expected_rows)
+            check_launches(config, entry, deployment, runs=1, expected_rounds=3 * count)
+            for batch in range(count):
+                suffix = f"_{batch}" if count > 1 else ""
+                result.update({name + suffix: value for name, value in _outputs(deployment, batch).items()})
+            deployment.batch.close()
+            worker.unregister(entry)
             # Every source-declared collected copy is exact against its first replica.
             for name, value in result.items():
                 if name.startswith(("latent_out", "q_gather")):

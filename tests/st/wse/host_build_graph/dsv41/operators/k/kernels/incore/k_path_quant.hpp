@@ -10,6 +10,7 @@
  */
 #pragma once
 #include <pto/pto-inst.hpp>
+#include "../../../../common/fp4_group32.h"
 namespace dsv41_li_frontend {
 using namespace pto;
 inline void k_quant_group32(const __bf16 *input, uint8_t *payload, uint8_t *scale) {
@@ -59,7 +60,6 @@ inline void k_quant_group32(const __bf16 *input, uint8_t *payload, uint8_t *scal
     using O = VecTileM32<__fp4_e2m1x2, 32, 32, 1, 32>;
     O packed_payload;
     TCVT(packed_payload, values);
-    global_tensor<__fp4_e2m1x2, RowMajor<32, 32>> payload_tensor(reinterpret_cast<__fp4_e2m1x2 *>(payload));
-    TSTORE(payload_tensor, packed_payload);
+    dsv41::store_fp4_group32<16>(payload, packed_payload);
 }
 }  // namespace dsv41_li_frontend

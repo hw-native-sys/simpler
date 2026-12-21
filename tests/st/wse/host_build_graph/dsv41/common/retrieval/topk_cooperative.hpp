@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include <wse/pipe_sync.h>
 #include "topk_bf16.hpp"
 
 // Four PEs cooperate on ONE exact finite-BF16 selection. Histogram/candidate
@@ -23,15 +24,32 @@ struct Scratch : qli_topk_bf16::Scratch<Capacity> {
     alignas(128) int32_t control[4][32];
 };
 
-// All four PEs target one core-local GM histogram. The SDK wrapper emits
-// explicit dimensions, M32 layout and the observed-old destination binding.
-inline __attribute__((always_inline)) void histogram_add(C32 &old, int32_t *base, C32 &offset, C32 &value) {
-    MGATHER_ADD(old, reinterpret_cast<uint64_t>(base), offset, value, 1, 32);
+template <class Block>
+inline void drain(const Block &block) {
+    pipe_sync();
+    block.sync();
+}
+
+using Rows = VecTileM32<int32_t, 32, 1, DYNAMIC, 1>;
+using Bits = VecTileM32<uint16_t, 32, 2, DYNAMIC, 1>;
+
+inline __attribute__((always_inline)) Rows load_rows(const int32_t *p, int rows) {
+    Rows value(rows);
+    global_tensor<int32_t, RowMajor<32, 1>> source(p);
+    TLOAD(value, source);
+    return value;
+}
+
+// Keep the observed-old tile dynamic too. A static destination overrides
+// the supplied valid row count on indexed atomics.
+inline __attribute__((always_inline)) void add_rows(Rows &old, int32_t *base, Rows &offset, Rows &value, int rows) {
+    MGATHER_ADD(old, reinterpret_cast<uint64_t>(base), offset, value, 1, rows);
 }
 
 template <int C>
-inline void prepare4(const __bf16 *input, const int32_t *indices, int n, int base, Scratch<C> &s, int pe) {
-    prepare_partition(input, indices, n, base, s, pe, 4);
+inline void
+prepare4(const __bf16 *input, const int32_t *indices, int n, int base, Scratch<C> &s, int pe, bool retain_raw) {
+    prepare_partition(input, indices, n, base, s, pe, 4, retain_raw);
 }
 
 inline int find_threshold(const int32_t *hist, int remaining) {
@@ -81,7 +99,7 @@ inline void suffix_cumsum(int32_t *hist) {
 template <int C, class Block>
 inline int broadcast_control(int value, Scratch<C> &s, int pe, const Block &block) {
     if (pe == 0) *reinterpret_cast<volatile int32_t *>(&s.control[0][0]) = value;
-    block.sync();
+    drain(block);
     int result = *reinterpret_cast<volatile int32_t *>(&s.control[0][0]);
     // The next round's histogram-publication barrier also joins all control
     // readers before PE0 can publish again; after the final round, the slots
@@ -108,22 +126,22 @@ inline int radix_round(
     // PE0's clear before other PEs' atomics. Do not infer a cross-PE edge from
     // same-stream hazards. This join also publishes prepare4 in the first
     // round and protects previous control readers before the next overwrite.
-    block.sync();
+    drain(block);
     for (int p = pe * 32; p < n; p += 4 * 32) {
-        using U16 = VecTileM32<uint16_t, 32, 2, 32, 1>;
-        U16 key_bits;
+        const int rows = min_i(32, n - p);
+        Bits key_bits(rows);
         global_tensor<uint16_t, RowMajor<32, 1>> g(s.keys + p);
         TLOAD(key_bits, g);
-        C32 key, lane = load32(lanes), active, filter, digit, offset, old;
-        P32 predicate;
+        Rows key(rows), lane = load_rows(lanes, rows), active(rows), filter(rows), digit(rows), offset(rows), old(rows);
+        PredicateTile<Rows> predicate(rows, 1);
         TCVT(key, key_bits);
-        TCMPS<CmpMode::LT>(predicate, lane, min_i(32, n - p));
+        TCMPS<CmpMode::LT>(predicate, lane, rows);
         TEXPANDS(active, 1);
         TSELS(active, predicate, 0, active);
         if (stage == 0) {
             TSHRS(digit, key, 8);
         } else if (stage == 1) {
-            C32 high;
+            Rows high(rows);
             TSHRS(high, key, 8);
             TCMPS<CmpMode::EQ>(predicate, high, score_prefix);
             TEXPANDS(filter, 1);
@@ -135,7 +153,7 @@ inline int radix_round(
             TEXPANDS(filter, 1);
             TSELS(filter, predicate, 0, filter);
             TAND(active, active, filter);
-            C32 global_index = load32(s.global + p), prefix, upper;
+            Rows global_index = load_rows(s.global + p, rows), prefix(rows), upper(rows);
             TANDS(prefix, global_index, int32_t(index_mask));
             TCMPS<CmpMode::EQ>(predicate, prefix, index_prefix);
             TEXPANDS(filter, 1);
@@ -147,15 +165,16 @@ inline int radix_round(
             TSUB(digit, upper, digit);
         }
         TMULS(offset, digit, 4);
-        histogram_add(old, s.hist, offset, active);
+        add_rows(old, s.hist, offset, active, rows);
     }
     // Required boundary: GM atomics must complete/be visible before PE0 reads.
     // The real block barrier is used; hardware completion ordering remains a
     // documented ISA/model audit item, separately from functional gfrun checks.
-    block.sync();
+    drain(block);
     int packed = 0;
     if (pe == 0) {
         suffix_cumsum(s.hist);
+        pipe_sync();
         int threshold = find_threshold(s.hist, remaining);
         int above = *reinterpret_cast<volatile int32_t *>(s.hist + threshold + 1);
         packed = threshold | ((remaining - above) << 8);
@@ -164,16 +183,16 @@ inline int radix_round(
 }
 
 template <int C>
-inline void compact4(Scratch<C> &s, int n, int threshold, int limit, int pe, bool cutoff_last) {
+inline void compact4(Scratch<C> &s, int n, int threshold, int limit, int pe, bool cutoff_last, bool retain_raw) {
     for (int p = pe * 32; p < n; p += 4 * 32) {
-        using U16 = VecTileM32<uint16_t, 32, 2, 32, 1>;
-        U16 key_bits;
+        const int rows = min_i(32, n - p);
+        Bits key_bits(rows);
         global_tensor<uint16_t, RowMajor<32, 1>> g(s.keys + p);
         TLOAD(key_bits, g);
-        C32 key, global_index = load32(s.global + p), lane = load32(lanes);
+        Rows key(rows), global_index = load_rows(s.global + p, rows), lane = load_rows(lanes, rows);
         TCVT(key, key_bits);
-        C32 active, eq, le, valid, zero;
-        P32 selection_mask;
+        Rows active(rows), eq(rows), le(rows), valid(rows), zero(rows);
+        PredicateTile<Rows> selection_mask(rows, 1);
         TEXPANDS(zero, 0);
         TCMPS<CmpMode::GT>(selection_mask, key, threshold);
         TEXPANDS(active, 1);
@@ -186,24 +205,26 @@ inline void compact4(Scratch<C> &s, int n, int threshold, int limit, int pe, boo
         TSELS(le, selection_mask, 0, le);
         TAND(eq, eq, le);
         TOR(active, active, eq);
-        TCMPS<CmpMode::LT>(selection_mask, lane, min_i(32, n - p));
+        TCMPS<CmpMode::LT>(selection_mask, lane, rows);
         TEXPANDS(valid, 1);
         TSELS(valid, selection_mask, 0, valid);
         TAND(active, active, valid);
         TCMPS<CmpMode::NE>(selection_mask, active, 0);
-        C32 slot, byte_offset;
-        atomic_slots(slot, &s.slots, zero, active);
+        Rows slot(rows), byte_offset(rows);
+        add_rows(slot, &s.slots, zero, active, rows);
         TMULS(byte_offset, slot, 4);
         if (cutoff_last) {
             // Threshold-last consumers publish stronger scores before cutoff ties.
             // IDs are 17-bit positions. Bit 24 is only a temporary sort key.
-            C32 flag;
+            Rows flag(rows);
             TMULS(flag, eq, 1 << 24);
             TOR(global_index, global_index, flag);
         }
         scatter32(s.selected_index, global_index, byte_offset, selection_mask);
-        C32 raw = load32(s.raw + p);
-        scatter32(s.selected_raw, raw, byte_offset, selection_mask);
+        if (retain_raw) {
+            Rows raw = load_rows(s.raw + p, rows);
+            scatter32(s.selected_raw, raw, byte_offset, selection_mask);
+        }
     }
 }
 
@@ -211,22 +232,20 @@ template <bool Complete, int C, class Block>
 inline void
 sort_selected4(__bf16 *out_scores, int32_t *out_indices, int take, Scratch<C> &s, int pe, const Block &block) {
     // Scattered scores cross PE ownership and must rendezvous before restore_scores.
-    rank_and_scatter(out_indices, take, s, pe);
-    block.sync();
-    restore_scores(out_scores, take, s, pe, 4);
-    if constexpr (Complete) block.sync();
+    rank_and_scatter(out_indices, take, s, pe, out_scores != nullptr);
+    drain(block);
+    if (out_scores) restore_scores(out_scores, take, s, pe, 4);
+    if constexpr (Complete) drain(block);
 }
 
 // Publish compacted index/score pairs without assigning an index-sorted rank.
 // compact4's caller join has already made every selected slot visible.
 template <int C>
 inline void store_selected4(__bf16 *out_scores, int32_t *out_indices, int take, Scratch<C> &s, int pe) {
-    using I = VecTileM32<int32_t, 32, 1, DYNAMIC, 1>;
-    using U = VecTileM32<uint16_t, 32, 2, DYNAMIC, 1>;
     for (int p = pe * 32; p < take; p += 4 * 32) {
         const int rows = min_i(32, take - p);
-        I index(rows), raw(rows);
-        U bits(rows);
+        Rows index(rows), raw(rows);
+        Bits bits(rows);
         global_tensor<int32_t, RowMajor<32, 1>> gi(s.selected_index + p), gr(s.selected_raw + p), go(out_indices + p);
         global_tensor<uint16_t, RowMajor<32, 1>> gs(reinterpret_cast<uint16_t *>(out_scores) + p);
         TLOAD(index, gi);
@@ -242,7 +261,8 @@ inline void store_selected4(__bf16 *out_scores, int32_t *out_indices, int take, 
 template <bool Complete = true, bool Sorted = true, int Capacity, class Block>
 inline int select(
     __bf16 *out_scores, int32_t *out_indices, const __bf16 *scores, const int32_t *indices, int n, int k,
-    int contiguous_base, Scratch<Capacity> &s, int pe, const Block &block, bool cutoff_last = false
+    int contiguous_base, Scratch<Capacity> &s, int pe, const Block &block, bool cutoff_last = false,
+    bool prefilled_tail = false
 ) {
     if (n < 0 || n > Capacity || k < 0 || k > kMaxK) return -1;
     int take = min_i(n, k);
@@ -250,7 +270,7 @@ inline int select(
     // Stage 1: preserve score bits and create monotonic score keys/global IDs.
     // The first radix round's histogram-publication barrier also publishes
     // every PE's prepared keys/raw/indices before any histogram reader.
-    prepare4(scores, indices, n, contiguous_base, s, pe);
+    prepare4(scores, indices, n, contiguous_base, s, pe, out_scores != nullptr);
     // Stage 2: locate the score cutoff with high-byte then low-byte histograms.
     int control = radix_round(s, n, pe, 0, 0, 0, 0, 8, take, block);
     int high = control & 255, remaining = control >> 8;
@@ -269,16 +289,18 @@ inline int select(
     // Stage 4: compact the exact winners, rank by index, and restore score bits.
     if (pe == 0) {
         s.slots = 0;
-        if constexpr (Sorted) pad_selected_tail(take, s);
+        if constexpr (Sorted) {
+            if (!prefilled_tail) pad_selected_tail(take, s);
+        }
     }
-    block.sync();
-    compact4(s, n, threshold, limit, pe, cutoff_last);
-    block.sync();
+    drain(block);
+    compact4(s, n, threshold, limit, pe, cutoff_last, out_scores != nullptr);
+    drain(block);
     if (*reinterpret_cast<volatile int32_t *>(&s.slots) != take) return -2;
     if constexpr (Sorted) sort_selected4<Complete>(out_scores, out_indices, take, s, pe, block);
     else {
         store_selected4(out_scores, out_indices, take, s, pe);
-        if constexpr (Complete) block.sync();
+        if constexpr (Complete) drain(block);
     }
     return take;
 }
