@@ -492,26 +492,25 @@ class _KernelRecords:
         lane = _uint(row, "issuer_core_id"), _uint(row, "pe_id")
         stamp = _uint(row, "monotonic_ns")
         if kind == "pe_begin":
-            if lane in self.active or lane[0] not in self.windows.cores:
-                raise ValueError(f"unexpected kernel begin on {lane}")
-            self.active[lane] = {
-                "issuer_core_id": lane[0],
-                "pe_id": lane[1],
-                "task_id": _uint(row, "task_id"),
-                "block_idx": _uint(row, "block_idx"),
-                "begin_ns": stamp,
-                "last_ns": stamp,
-            }
-            if self.activity is not None:
-                self.activity.begin(lane, self.active[lane])
+            self.begin_scope(lane, row, stamp)
             return
         scope = self.active.get(lane)
-        if scope is None or stamp < scope["last_ns"]:
+        if scope is None:
             raise ValueError(f"unmatched {kind} on {lane}")
-        scope["last_ns"] = stamp
         for key in ("task_id", "block_idx"):
             if key in row and _uint(row, key) != scope[key]:
                 raise ValueError(f"{kind} belongs to a different kernel on {lane}")
+        if kind == "pto":
+            self.transfer(lane, row, scope, stamp)
+            return
+        if stamp < scope["last_ns"]:
+            raise ValueError(f"unordered {kind} on {lane}")
+        if "pto_start_ns" in row:
+            start = _uint(row, "pto_start_ns")
+            if kind not in ("pe", "sync") or lane in self.tiles or not scope["last_ns"] <= start <= stamp:
+                raise ValueError(f"invalid nested PTO observation on {lane}")
+            self.tiles[lane] = {"pto_start_ns": start, "operand_groups": {}}
+        scope["last_ns"] = stamp
         if kind == "pe_end":
             self.finish_scope(lane, scope, stamp)
         elif kind in ("tile_begin", "pto_begin"):
@@ -526,6 +525,20 @@ class _KernelRecords:
             self.operand(lane, row, scope)
         else:
             raise ValueError(f"unexpected {kind} on {lane}")
+
+    def begin_scope(self, lane, row, stamp):
+        if lane in self.active or lane[0] not in self.windows.cores:
+            raise ValueError(f"unexpected kernel begin on {lane}")
+        self.active[lane] = {
+            "issuer_core_id": lane[0],
+            "pe_id": lane[1],
+            "task_id": _uint(row, "task_id"),
+            "block_idx": _uint(row, "block_idx"),
+            "begin_ns": stamp,
+            "last_ns": stamp,
+        }
+        if self.activity is not None:
+            self.activity.begin(lane, self.active[lane])
 
     def finish_scope(self, lane, scope, stamp):
         if lane in self.tiles:
@@ -547,13 +560,31 @@ class _KernelRecords:
                 }
             )
 
+    def transfer(self, lane, row, scope, start):
+        """The first diagnostic operand or sync word can precede the complete transfer record."""
+        end = _uint(row, "end_ns")
+        pending = self.tiles.pop(lane, None)
+        if pending is None:
+            if not scope["last_ns"] <= start <= end:
+                raise ValueError(f"invalid PTO interval on {lane}")
+        elif pending.get("pto_start_ns") != start or scope["last_ns"] > end:
+            raise ValueError(f"mismatched PTO interval on {lane}")
+        if "addr" in row or sum(k in row for k in ("layout", "indexed", "groups")) != 1:
+            raise ValueError("expected one PTO footprint source")
+        self.begin_tile(lane, row, scope, start)
+        if pending is not None and self.detail == "operands":
+            self.tiles[lane]["operand_groups"] = pending["operand_groups"]
+        row.setdefault("groups", [])
+        self.finish_pto(lane, row, end)
+        scope["last_ns"] = end
+
     def begin_tile(self, lane, row, scope, stamp):
         instruction = row["op"]
         if lane in self.tiles or instruction not in PTO_MEMORY_INSTRUCTIONS:
             raise ValueError(f"invalid {instruction!r} instruction entry on {lane}")
         event = {k: scope[k] for k in ("issuer_core_id", "pe_id", "task_id", "block_idx")}
         event.update(actor="pe", instruction=instruction, monotonic_ns=stamp)
-        if row["kind"] == "pto_begin":
+        if row["kind"] in ("pto", "pto_begin"):
             if "layout" in row or "indexed" in row:
                 if self.detail == "operands" or "addr" in row or ("layout" in row and "indexed" in row):
                     raise ValueError("conflicting Tile footprint sources")
@@ -600,8 +631,10 @@ class _KernelRecords:
 
     def finish_pto(self, lane, row, stamp):
         call = self.tiles.pop(lane, None)
-        if call is None or "op" in call:
+        if call is None or "op" in call or "instruction" not in call:
             raise ValueError("unmatched PTO exit")
+        if not isinstance(row.get("groups"), list):
+            raise ValueError("PTO groups must be a list")
         call.update(pto_call=self.tile_records, end_ns=stamp)
         self.tile_records += 1
         if "arguments" in call:
@@ -694,7 +727,7 @@ class _KernelRecords:
         key = (*_window_id(event), event["op"])
         groups = tile["operand_groups"]
         if key not in groups:
-            groups[key] = _OperandGroup(self.keep(tile["task_id"]))
+            groups[key] = _OperandGroup(self.keep(scope["task_id"]))
         groups[key].add(event, track_coverage="op" not in tile)
 
 
@@ -753,11 +786,11 @@ def _decode_stream(lines, expected_id, summary, projected, activity=None):  # no
                 if kernel.active:
                     raise ValueError("GM mapping retired while a kernel is active")
                 windows.remove(row)
-            elif not memory and kind in ("pe", "host", "dma", "tile_begin", "tile_end", "pto_begin", "pto_end"):
+            elif not memory and kind in ("pe", "host", "dma", "tile_begin", "tile_end", "pto_begin", "pto_end", "pto"):
                 raise ValueError("application memory record while memory collection is disabled")
             elif kind == "sync" and not header.get("sync_capture"):
                 raise ValueError("synchronization record while sync collection is disabled")
-            elif kind in ("pe_begin", "pe_end", "pe", "tile_begin", "tile_end", "pto_begin", "pto_end", "sync"):
+            elif kind in ("pe_begin", "pe_end", "pe", "tile_begin", "tile_end", "pto_begin", "pto_end", "pto", "sync"):
                 if kind == "pe_begin" and tasks and _uint(row, "task_id") not in tasks:
                     raise ValueError("kernel invocation outside selected tasks")
                 kernel.accept(row)

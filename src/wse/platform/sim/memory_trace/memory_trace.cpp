@@ -63,10 +63,15 @@ struct Coverage {
         ranges.emplace_hint(it, address, end);
     }
 };
+using IndexOffsets = std::map<uintptr_t, std::vector<uintptr_t>>;
 struct Transfer {
     const char *opcode{};
     uint64_t begin{};
-    bool emitted{}, semantic{};
+    bool semantic{}, nested{};
+    // The probe's argument pointers expire when the entry callback returns.
+    WseTileLayout layout{};
+    IndexOffsets indexed;
+    uint64_t width{};
     std::vector<Coverage> coverage;
 
     Coverage &group(uintptr_t base, bool write) {
@@ -402,30 +407,31 @@ void emit_ranges(Lane &who, const std::map<uintptr_t, uintptr_t> &ranges) {
     }
     emit(who, "]");
 }
-using IndexOffsets = std::map<uintptr_t, std::vector<uintptr_t>>;
-void emit_pto_begin(
-    Lane &who, const WseTileLayout *layout = nullptr, const IndexOffsets *indexed = nullptr, uint64_t width = 0
-) {
-    who.tile.emitted = true;
-    emit(
-        who,
-        "{\"kind\":\"pto_begin\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
-        "\"monotonic_ns\":%llu,\"op\":\"%s\"",
-        who.owner, who.core, who.pe, who.tile.begin, who.tile.opcode
-    );
-    if (layout) {
+// Sync words and diagnostic operands stream independently of the enclosing
+// call. Only its first nested observation needs to open the decoder scope.
+void mark_transfer(Lane &who) {
+    auto &tile = who.tile;
+    if (tile.opcode && !tile.nested) {
+        emit(who, ",\"pto_start_ns\":%llu", tile.begin);
+        tile.nested = true;
+    }
+}
+void emit_arguments(Lane &who) {
+    const auto &tile = who.tile;
+    const auto &layout = tile.layout;
+    if (layout.rows) {
         emit(
             who,
             ",\"layout\":{\"addr\":%llu,\"rows\":%llu,\"columns\":%llu,\"element_bits\":%llu,"
             "\"row_stride\":%llu,\"column_stride\":%llu,\"row_major\":%s}",
-            layout->address, layout->rows, layout->columns, layout->element_bits, layout->row_stride,
-            layout->column_stride, layout->row_major ? "true" : "false"
+            layout.address, layout.rows, layout.columns, layout.element_bits, layout.row_stride, layout.column_stride,
+            layout.row_major ? "true" : "false"
         );
-    } else if (indexed) {
+    } else {
         emit(who, ",\"indexed\":[");
         bool first = true;
-        for (const auto &[base, offsets] : *indexed) {
-            emit(who, "%s{\"addr\":%llu,\"element_bytes\":%llu,\"offsets\":[", first ? "" : ",", base, width);
+        for (const auto &[base, offsets] : tile.indexed) {
+            emit(who, "%s{\"addr\":%llu,\"element_bytes\":%llu,\"offsets\":[", first ? "" : ",", base, tile.width);
             for (size_t i = 0; i < offsets.size(); ++i)
                 emit(who, "%s%llu", i ? "," : "", offsets[i]);
             emit(who, "]}");
@@ -433,7 +439,6 @@ void emit_pto_begin(
         }
         emit(who, "]");
     }
-    emit(who, "}\n");
 }
 const Window *find_window(const Lane &who, uintptr_t address, uintptr_t bytes) {
     const auto &windows = who.windows;
@@ -478,7 +483,7 @@ bool collect_layout(Lane &who, const WseTileLayout &layout) {
     if (!w) return true;
     if (!in_payload(*w, who, base, extent)) return false;
     skip_payload(*w);
-    if (selected(*w, who)) emit_pto_begin(who, &layout);
+    if (selected(*w, who)) who.tile.layout = layout;
     return true;
 }
 // Use one source per call. Transfers touching a control region or crossing
@@ -499,7 +504,8 @@ bool collect_spans(Lane &who, const WseTileSpan *spans, uint64_t count) {
         if (selected(*w, who)) indexed[w->base].push_back(address - w->base);
     }
     if (payload) skip_payload(*payload);
-    if (!indexed.empty()) emit_pto_begin(who, nullptr, &indexed, spans->bytes);
+    who.tile.indexed.swap(indexed);
+    who.tile.width = spans->bytes;
     return true;
 }
 void tile_begin(void *wrap, void **) {
@@ -523,8 +529,26 @@ void tile_begin(void *wrap, void **) {
     const auto *spans = reinterpret_cast<const WseTileSpan *>(arg(wrap, 1));
     tile.semantic = session->detail != TileDetail::OPERANDS &&
                     (layout ? collect_layout(*who, *layout) : collect_spans(*who, spans, arg(wrap, 2)));
-    if (!tile.emitted && (!session->remote_only || session->sync)) emit_pto_begin(*who);
     if (!tile.semantic && session->detail == TileDetail::TILE_ONLY) tls().dynamic_tile = who;
+}
+void emit_groups(Lane &who) {
+    emit(who, ",\"groups\":[");
+    bool first = true;
+    for (const auto &g : who.tile.coverage) {
+        uint64_t unique = 0;
+        for (const auto &[lo, hi] : g.ranges)
+            unique += hi - lo;
+        emit(
+            who, "%s{\"op\":\"%s\",\"addr\":%llu,\"bytes\":%llu,\"ranges\":", first ? "" : ",",
+            g.write ? "write" : "read", g.ranges.begin()->first, unique
+        );
+        emit_ranges(who, g.ranges);
+        emit(who, ",\"footprint_source\":\"observed\"");
+        if (session->detail == TileDetail::TILE_ONLY) emit(who, ",\"measured_bytes\":null,\"operand_count\":null}");
+        else emit(who, ",\"measured_bytes\":%llu,\"operand_count\":%llu}", g.measured, g.operands);
+        first = false;
+    }
+    emit(who, "]");
 }
 void tile_end(void *, void **) {
     auto *who = tls().lane;
@@ -533,36 +557,20 @@ void tile_end(void *, void **) {
     if (!tile.opcode) fail("unmatched PTO end");
     tls().dynamic_tile = nullptr;
     tls().payload_chunks = 0;
-    if (!tile.emitted) {
-        tile.opcode = nullptr;
-        return;
-    }
-    ++who->tile_records;
-    emit(
-        *who,
-        "{\"kind\":\"pto_end\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
-        "\"monotonic_ns\":%llu,\"groups\":[",
-        who->owner, who->core, who->pe, now()
-    );
-    bool first = true;
-    for (const auto &g : tile.coverage) {
-        uint64_t unique = 0;
-        for (const auto &[lo, hi] : g.ranges)
-            unique += hi - lo;
+    const bool arguments = tile.layout.rows || !tile.indexed.empty();
+    if (arguments || !tile.coverage.empty() || !session->remote_only || session->sync) {
+        ++who->tile_records;
         emit(
-            *who, "%s{\"op\":\"%s\",\"addr\":%llu,\"bytes\":%llu,\"ranges\":", first ? "" : ",",
-            g.write ? "write" : "read", g.ranges.begin()->first, unique
+            *who,
+            "{\"kind\":\"pto\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
+            "\"monotonic_ns\":%llu,\"end_ns\":%llu,\"op\":\"%s\"",
+            who->owner, who->core, who->pe, tile.begin, now(), tile.opcode
         );
-        emit_ranges(*who, g.ranges);
-        emit(*who, ",\"footprint_source\":\"observed\"");
-        if (session->detail == TileDetail::TILE_ONLY) emit(*who, ",\"measured_bytes\":null,\"operand_count\":null}");
-        else emit(*who, ",\"measured_bytes\":%llu,\"operand_count\":%llu}", g.measured, g.operands);
-        first = false;
+        if (arguments) emit_arguments(*who);
+        else emit_groups(*who);
+        emit(*who, "}\n");
     }
-    emit(*who, "]}\n");
-    tile.coverage.clear();
-    tile.opcode = nullptr;
-    tile.emitted = false;
+    tile = {};
 }
 
 void dma_complete(void *wrap, void **) {
@@ -680,7 +688,6 @@ void record(
     }
     auto &tile = who.tile;
     if (tile.opcode) {
-        if (!tile.emitted) emit_pto_begin(who);
         auto &g = tile.group(w.base, write);
         g.include(address, bytes);
         g.measured += bytes;
@@ -692,10 +699,12 @@ void record(
         who,
         "{\"kind\":\"pe\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
         "\"op\":\"%s\",\"addr\":%llu,\"bytes\":%u,\"pc\":%llu,\"monotonic_ns\":%llu,"
-        "\"instruction\":\"%s\"}\n",
+        "\"instruction\":\"%s\"",
         who.owner, who.core, who.pe, write ? "write" : "read", address, bytes, reinterpret_cast<uintptr_t>(pc), now(),
         scalar ? "scalar" : "operand"
     );
+    mark_transfer(who);
+    emit(who, "}\n");
 }
 // These AArch64 load/store encodings access one contiguous, fixed-width memory operand.
 bool fixed_transfer(int opcode) {
@@ -752,6 +761,7 @@ void word_complete() {
         who.owner, who.core, who.pe, load ? "read" : (store ? "write" : "rmw"), a.address, a.width,
         reinterpret_cast<uintptr_t>(a.pc), a.begin, now(), order
     );
+    mark_transfer(who);
     if (!store && returns_value(a.result)) emit(who, ",\"observed\":%llu", result);
     if (!load && success && (store || returns_value(a.result) || a.op == WordOp::SWAP))
         emit(who, ",\"written\":%llu", store ? a.operand : rmw_result(a, result));
