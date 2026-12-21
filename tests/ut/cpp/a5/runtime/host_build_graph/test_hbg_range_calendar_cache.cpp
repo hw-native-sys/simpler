@@ -57,10 +57,12 @@ void expect_same_image(const RangeCalendarImage &expected, const RangeCalendarIm
         return std::tie(task.slot, task.target, task.defer_bit);
     });
     expect_same_records(expected.waits, actual.waits, [](const auto &patch) {
-        return std::tie(patch.offset, patch.kind, patch.index, patch.target);
+        return std::tie(patch.offset, patch.kind, patch.index, patch.target, patch.inlined);
     });
     expect_same_records(expected.dispatches, actual.dispatches, [](const auto &patch) {
-        return std::tie(patch.offset, patch.global_task, patch.graph_body, patch.role, patch.replica_stride);
+        return std::tie(
+            patch.offset, patch.global_task, patch.graph_body, patch.role, patch.replica_stride, patch.inline_wait_index
+        );
     });
     expect_same_records(expected.extras, actual.extras, [](const auto &patch) {
         return std::tie(patch.offset, patch.global_task, patch.graph_body);
@@ -2421,6 +2423,95 @@ TEST_F(RangeCalendarCacheTest, BindRangeCalendarToBufferParityAcrossReplicasInli
             }
         }
     }
+}
+
+TEST_F(RangeCalendarCacheTest, BindRangeCalendarRejectsMismatchedInlineWaitMetadata) {
+    RangeCalendarImage source;
+    ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &source, pmu));
+
+    size_t inline_dispatch_idx = source.dispatches.size();
+    size_t non_inline_dispatch_idx = source.dispatches.size();
+    size_t external_wait_idx = source.waits.size();
+    for (size_t i = 0; i < source.dispatches.size(); ++i) {
+        const auto &dp = source.dispatches[i];
+        const auto d = source.load<CalendarDispatch>(dp.offset);
+        const bool is_inline = d.waits_offset == dp.offset + offsetof(CalendarDispatch, inline_wait);
+        if (is_inline && inline_dispatch_idx == source.dispatches.size()) {
+            inline_dispatch_idx = i;
+        } else if (!is_inline && non_inline_dispatch_idx == source.dispatches.size()) {
+            non_inline_dispatch_idx = i;
+        }
+    }
+    for (size_t i = 0; i < source.waits.size(); ++i) {
+        if (!source.waits[i].inlined) {
+            external_wait_idx = i;
+            break;
+        }
+    }
+    ASSERT_LT(inline_dispatch_idx, source.dispatches.size());
+    ASSERT_LT(non_inline_dispatch_idx, source.dispatches.size());
+    ASSERT_LT(external_wait_idx, source.waits.size());
+    const uint32_t valid_inline_wait_idx = source.dispatches[inline_dispatch_idx].inline_wait_index;
+    ASSERT_LT(valid_inline_wait_idx, source.waits.size());
+    ASSERT_TRUE(source.waits[valid_inline_wait_idx].inlined);
+
+    const auto make_host_and_notifications = [&](BindTables &host, PercounterLayout &layout,
+                                                 std::vector<uint64_t> &notifications) {
+        host = BindTables{};
+        layout = PercounterLayout{};
+        layout.task_count = source.completion.tasks.size();
+        layout.control_offset = offsetof(BindTables, control);
+        layout.counters_offset = offsetof(BindTables, counters);
+        ASSERT_LE(layout.task_count, host.counters.size());
+        for (size_t id = 0; id < layout.task_count; ++id) {
+            auto &counter = host.counters[id];
+            for (size_t role = 0; role < 3; ++role) {
+                counter.function_addresses[role] = 0x50000ULL + id * 0x100ULL + role * 0x10ULL;
+                counter.kernel_ids[role] = static_cast<uint16_t>(10 + id * 3 + role);
+            }
+            counter.arguments_address = 0x90000ULL + id * 0x200ULL;
+            counter.predicate_address = 0xA0000ULL + id * 0x40ULL;
+        }
+        notifications.resize(source.load<CalendarRangeHeader>(0).notify_slots_count);
+        for (size_t i = 0; i < notifications.size(); ++i)
+            notifications[i] = 0x20000ULL + i * 32ULL;
+    };
+
+    const auto expect_bind_rejected = [&](const char *label, auto mutate) {
+        SCOPED_TRACE(label);
+        RangeCalendarImage corrupted = source;
+        mutate(corrupted);
+        BindTables host{};
+        PercounterLayout layout{};
+        std::vector<uint64_t> notifications;
+        ASSERT_NO_FATAL_FAILURE(make_host_and_notifications(host, layout, notifications));
+        std::vector<std::byte> dest_buf = corrupted.bytes;
+        EXPECT_FALSE(
+            bind_range_calendar_to_buffer(corrupted, layout, &host, dest_buf.data(), dest_buf.size(), notifications)
+        );
+        BindTables inplace_host{};
+        ASSERT_NO_FATAL_FAILURE(make_host_and_notifications(inplace_host, layout, notifications));
+        EXPECT_FALSE(bind_range_calendar(corrupted, layout, &inplace_host, notifications));
+    };
+
+    expect_bind_rejected("missing inline_wait_index (UINT32_MAX)", [&](RangeCalendarImage &img) {
+        img.dispatches[inline_dispatch_idx].inline_wait_index = UINT32_MAX;
+    });
+    expect_bind_rejected("out-of-bounds inline_wait_index", [&](RangeCalendarImage &img) {
+        img.dispatches[inline_dispatch_idx].inline_wait_index = static_cast<uint32_t>(img.waits.size());
+    });
+    expect_bind_rejected("mismatched inline wait offset", [&](RangeCalendarImage &img) {
+        img.waits[valid_inline_wait_idx].offset += sizeof(CalendarWait);
+    });
+    expect_bind_rejected("inline wait patch marked non-inlined", [&](RangeCalendarImage &img) {
+        img.waits[valid_inline_wait_idx].inlined = false;
+    });
+    expect_bind_rejected("non-inline dispatch carries inline_wait_index", [&](RangeCalendarImage &img) {
+        img.dispatches[non_inline_dispatch_idx].inline_wait_index = valid_inline_wait_idx;
+    });
+    expect_bind_rejected("external wait patch marked inlined", [&](RangeCalendarImage &img) {
+        img.waits[external_wait_idx].inlined = true;
+    });
 }
 
 TEST_F(RangeCalendarCacheTest, ConcurrentScratchPoolsAndSkeletonLookupAreThreadSafe) {

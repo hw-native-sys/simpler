@@ -136,14 +136,9 @@ bool matches_range_image_key(
     const CachedRangeCalendar::RangeImageKey &key, const std::vector<RangeCalendarInput> &inputs, uint32_t clusters,
     bool allow_cross_group_handoffs, bool pmu_enabled, uint64_t outer_plan_uid
 ) {
-    if (key.clusters != clusters || key.allow_cross_group_handoffs != allow_cross_group_handoffs ||
-        key.pmu_enabled != pmu_enabled || key.outer_plan_uid != outer_plan_uid ||
-        key.phase_plan_uids.size() != inputs.size())
-        return false;
-    for (size_t i = 0; i < inputs.size(); ++i) {
-        if (key.phase_plan_uids[i] != inputs[i].plan->plan_uid) return false;
-    }
-    return true;
+    return key.matches(clusters, allow_cross_group_handoffs, pmu_enabled, outer_plan_uid, inputs.size(), [&](size_t i) {
+        return inputs[i].plan->plan_uid;
+    });
 }
 
 bool validate_range_input_dimensions(

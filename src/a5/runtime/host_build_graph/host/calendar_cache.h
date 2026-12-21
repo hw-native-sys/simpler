@@ -453,10 +453,28 @@ struct CachedRangeCalendar {
         uint64_t outer_plan_uid{0};
         std::vector<uint64_t> phase_plan_uids;
 
+        template <typename PhaseUidAt>
+        bool matches(
+            uint32_t other_clusters, bool other_allow_cross_group_handoffs, bool other_pmu_enabled,
+            uint64_t other_outer_plan_uid, size_t phase_count, PhaseUidAt &&phase_uid_at
+        ) const {
+            if (clusters != other_clusters || allow_cross_group_handoffs != other_allow_cross_group_handoffs ||
+                pmu_enabled != other_pmu_enabled || outer_plan_uid != other_outer_plan_uid ||
+                phase_plan_uids.size() != phase_count)
+                return false;
+            for (size_t i = 0; i < phase_count; ++i) {
+                if (phase_plan_uids[i] != phase_uid_at(i)) return false;
+            }
+            return true;
+        }
+
         bool operator==(const RangeImageKey &other) const {
-            return clusters == other.clusters && allow_cross_group_handoffs == other.allow_cross_group_handoffs &&
-                   pmu_enabled == other.pmu_enabled && outer_plan_uid == other.outer_plan_uid &&
-                   phase_plan_uids == other.phase_plan_uids;
+            return matches(
+                other.clusters, other.allow_cross_group_handoffs, other.pmu_enabled, other.outer_plan_uid,
+                other.phase_plan_uids.size(), [&](size_t i) {
+                    return other.phase_plan_uids[i];
+                }
+            );
         }
         bool operator!=(const RangeImageKey &other) const { return !(*this == other); }
     };

@@ -602,7 +602,7 @@ inline bool build_tables(
     }
     auto *control = region_at<PercounterControl>(base, layout.control_offset);
     auto *sinks = region_at<uint64_t>(base, layout.sinks_offset);
-    if (graph.invocation_count != 0) {
+    const auto validate_edges = [&](auto &&record_producer) {
         for (size_t id = 0; id < tasks.size(); ++id) {
             const auto &task = tasks[id];
             if (task.inline_completed) continue;
@@ -610,23 +610,22 @@ inline bool build_tables(
             for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
                 const int32_t producer = task.fanin_ids[edge];
                 if (producer < 0 || static_cast<size_t>(producer) >= id) return false;
+                record_producer(producer);
             }
         }
+        return true;
+    };
+    if (graph.invocation_count != 0) {
+        if (!validate_edges([](int32_t) {})) return false;
     } else {
         static BoundedScratchPool<std::vector<uint8_t>> consumed_pool;
         BoundedScratchLease<std::vector<uint8_t>> consumed_lease(consumed_pool);
         auto &consumed = *consumed_lease.item;
         consumed.assign(tasks.size(), 0);
-        for (size_t id = 0; id < tasks.size(); ++id) {
-            const auto &task = tasks[id];
-            if (task.inline_completed) continue;
-            if (task.fanin_count < 0 || (task.fanin_count != 0 && task.fanin_ids == nullptr)) return false;
-            for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
-                const int32_t producer = task.fanin_ids[edge];
-                if (producer < 0 || static_cast<size_t>(producer) >= id) return false;
+        if (!validate_edges([&](int32_t producer) {
                 consumed[producer] = 1;
-            }
-        }
+            }))
+            return false;
         for (size_t id = 0; id < tasks.size(); ++id)
             if (!tasks[id].inline_completed && !consumed[id]) sinks[control->sink_count++] = id;
     }

@@ -140,16 +140,6 @@ bool build_cached_range_calendar(
     uint64_t outer_plan_uid = 0
 );
 
-// Zero-copy variant shared by both ordinary and Graph submissions:
-// - With a cache and a published outer_plan_uid, non-empty inputs with only cacheable, non-sampling phases return
-//   the immutable image in *out_cached (leaving *out_owned untouched) on both cache hits and
-//   cacheable first-build misses.
-// - On bypassed builds (no cache or outer plan, empty inputs, or any non-cacheable or sampling phase),
-//   populates *out_owned and clears *out_cached.
-// - If expected_plan_eviction_generation is provided (or snapshotted before lock-free assembly)
-//   and cache->plan_eviction_generation advances before writeback, the built image is still
-//   returned for the current run without retaining stale entries in either range_images or
-//   phase_templates.
 enum class RangeCalendarLookupStatus : uint8_t { HIT, MISS, ERROR };
 
 // Validate phase dimensions and look up a reusable full RangeCalendarImage without
@@ -160,6 +150,16 @@ RangeCalendarLookupStatus lookup_cached_range_calendar(
     const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache, uint64_t outer_plan_uid
 );
 
+// Zero-copy variant shared by both ordinary and Graph submissions:
+// - With a cache and a published outer_plan_uid, non-empty inputs with only cacheable, non-sampling phases return
+//   the immutable image in *out_cached (leaving *out_owned untouched) on both cache hits and
+//   cacheable first-build misses.
+// - On bypassed builds (no cache or outer plan, empty inputs, or any non-cacheable or sampling phase),
+//   populates *out_owned and clears *out_cached.
+// - If expected_plan_eviction_generation is provided (or snapshotted before lock-free assembly)
+//   and cache->plan_eviction_generation advances before writeback, the built image is still
+//   returned for the current run without retaining stale entries in either range_images or
+//   phase_templates.
 bool build_cached_range_calendar_shared(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
     uint32_t clusters, std::shared_ptr<const RangeCalendarImage> *out_cached, RangeCalendarImage *out_owned,

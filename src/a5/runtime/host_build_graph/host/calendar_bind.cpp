@@ -124,13 +124,18 @@ bool bind_range_calendar_to_buffer(
                 counter.calendar_defer_bit = uint32_t{1} << (24 + member);
         }
     }
+    size_t inlined_waits_expected = 0;
     for (const auto &patch : image.waits) {
-        if (patch.inlined) continue;
+        if (patch.inlined) {
+            ++inlined_waits_expected;
+            continue;
+        }
         CalendarWait wait{};
         if (!resolve_wait_patch(image, patch, layout, counters, notifications, first_fanin_slot, &wait)) return false;
         store_at(patch.offset, wait);
     }
     const std::byte *source_bytes = image.bytes.data();
+    size_t inlined_waits_bound = 0;
     for (const auto &patch : image.dispatches) {
         const auto &counter = counters[patch.global_task];
         const bool barrier_only =
@@ -144,16 +149,16 @@ bool bind_range_calendar_to_buffer(
         const uint32_t base_waits_offset = dispatch.waits_offset;
         const bool has_inline_wait = base_waits_offset == base_offset + offsetof(CalendarDispatch, inline_wait);
         if (has_inline_wait) {
-            if (patch.inline_wait_index < image.waits.size() &&
-                image.waits[patch.inline_wait_index].offset == base_waits_offset) {
-                if (!resolve_wait_patch(
-                        image, image.waits[patch.inline_wait_index], layout, counters, notifications, first_fanin_slot,
-                        &dispatch.inline_wait
-                    ))
-                    return false;
-            } else {
-                std::memcpy(&dispatch.inline_wait, host_calendar + base_waits_offset, sizeof(dispatch.inline_wait));
-            }
+            if (patch.inline_wait_index == UINT32_MAX || patch.inline_wait_index >= image.waits.size()) return false;
+            const auto &wait_patch = image.waits[patch.inline_wait_index];
+            if (!wait_patch.inlined || wait_patch.offset != base_waits_offset) return false;
+            if (!resolve_wait_patch(
+                    image, wait_patch, layout, counters, notifications, first_fanin_slot, &dispatch.inline_wait
+                ))
+                return false;
+            ++inlined_waits_bound;
+        } else if (patch.inline_wait_index != UINT32_MAX) {
+            return false;
         }
         dispatch.done_add_cmd = barrier_only ? 0 : range_add_command(counter);
         if (!patch.graph_body) {
@@ -188,6 +193,7 @@ bool bind_range_calendar_to_buffer(
             store_at(replica_offset, dispatch);
         }
     }
+    if (inlined_waits_bound != inlined_waits_expected) return false;
     for (const auto &patch : image.extras) {
         if (patch.graph_body) continue;
         store_at(

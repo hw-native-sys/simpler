@@ -3861,6 +3861,671 @@ TEST_F(HbgCalendarStorageTest, ConcurrentReuseBindDoesNotRetainRolledBackOrRepla
     }
 }
 
+struct IsolatedBindBank {
+    std::unordered_set<void *> live;
+    void *retained_addr{nullptr};
+    size_t retained_size{0};
+    std::vector<uint8_t> gm_heap;
+    std::vector<uint8_t> runtime_arena;
+    std::vector<uint8_t> sm_mirror;
+    std::vector<uint8_t> image_staging;
+    std::vector<uint8_t> graph_staging;
+    size_t graph_image_offset{0};
+    size_t graph_image_bytes{0};
+    std::array<FakeHostApi::SchedulerStateSlot, 4> scheduler_slots{};
+    std::array<FakeHostApi::SchedulerStateSlot, 4> scheduler_profiles{};
+    simpler::dfx::HostPhaseRecordStore phase_records;
+    std::shared_ptr<void> cache;
+    std::shared_ptr<void> structures;
+    std::shared_ptr<void> prepare_plan;
+    uint64_t notify_base{0x51000000ULL};
+    std::vector<uint64_t> last_notifications;
+    void *last_device_base{nullptr};
+    void *last_host_base{nullptr};
+    std::function<int(size_t, SchedulerDoneNotifications *)> on_notify_acquire;
+
+    ~IsolatedBindBank() {
+        for (void *p : live)
+            std::free(p);
+        live.clear();
+    }
+
+    static void *align_ptr(void *p, size_t alignment) {
+        const auto raw = reinterpret_cast<uintptr_t>(p);
+        return reinterpret_cast<void *>((raw + alignment - 1) & ~(alignment - 1));
+    }
+
+    static void *device_malloc_cb(void *ctx, size_t size) {
+        auto &b = *static_cast<IsolatedBindBank *>(ctx);
+        void *p = std::malloc(std::max<size_t>(size, 1));
+        if (p != nullptr) b.live.insert(p);
+        return p;
+    }
+
+    static void device_free_cb(void *ctx, void *p) {
+        if (p == nullptr) return;
+        auto &b = *static_cast<IsolatedBindBank *>(ctx);
+        b.live.erase(p);
+        std::free(p);
+    }
+
+    static HostApiOps make_ops() {
+        HostApiOps r{};
+        r.device_malloc = device_malloc_cb;
+        r.device_free = device_free_cb;
+        r.copy_to_device = [](void *, void *dev, const void *host, size_t n) {
+            std::memcpy(dev, host, n);
+            return 0;
+        };
+        r.copy_from_device = [](void *, void *host, const void *dev, size_t n) {
+            std::memcpy(host, dev, n);
+            return 0;
+        };
+        r.get_retained_temp_buffer = [](void *ctx, uint32_t, void **addr, size_t *size) {
+            auto &b = *static_cast<IsolatedBindBank *>(ctx);
+            if (addr != nullptr) *addr = b.retained_addr;
+            if (size != nullptr) *size = b.retained_size;
+        };
+        r.set_retained_temp_buffer = [](void *ctx, uint32_t, void *addr, size_t size) {
+            auto &b = *static_cast<IsolatedBindBank *>(ctx);
+            b.retained_addr = addr;
+            b.retained_size = size;
+        };
+        r.acquire_retained_temp = [](void *ctx, uint32_t, size_t bytes, void **addr_out, size_t *size_out) -> int {
+            auto &b = *static_cast<IsolatedBindBank *>(ctx);
+            if (bytes == 0 || bytes <= b.retained_size) {
+                if (addr_out != nullptr) *addr_out = b.retained_addr;
+                if (size_out != nullptr) *size_out = b.retained_size;
+                return 0;
+            }
+            if (b.retained_addr != nullptr) device_free_cb(ctx, b.retained_addr);
+            void *grown = device_malloc_cb(ctx, bytes);
+            b.retained_addr = grown;
+            b.retained_size = grown == nullptr ? 0 : bytes;
+            if (addr_out != nullptr) *addr_out = b.retained_addr;
+            if (size_out != nullptr) *size_out = b.retained_size;
+            return grown == nullptr ? -1 : 0;
+        };
+        r.setup_static_arena = [](void *ctx, uint32_t, RegionBanks, size_t heap, size_t, size_t arena) -> int {
+            auto &b = *static_cast<IsolatedBindBank *>(ctx);
+            b.gm_heap.assign(std::max<size_t>(heap, kAlign) + kAlign, 0);
+            b.runtime_arena.assign(std::max<size_t>(arena, kAlign) + kAlign, 0);
+            return 0;
+        };
+        r.acquire_pooled_gm_heap = [](void *ctx, uint32_t, uint32_t) -> void * {
+            return aligned_in(static_cast<IsolatedBindBank *>(ctx)->gm_heap);
+        };
+        r.acquire_pooled_runtime_arena = [](void *ctx, uint32_t) -> void * {
+            return aligned_in(static_cast<IsolatedBindBank *>(ctx)->runtime_arena);
+        };
+        r.acquire_sm_mirror = [](void *ctx, uint32_t, size_t bytes, size_t alignment, void **out) -> int {
+            auto &b = *static_cast<IsolatedBindBank *>(ctx);
+            b.sm_mirror.assign(bytes + alignment, 0);
+            *out = align_ptr(b.sm_mirror.data(), alignment);
+            return 0;
+        };
+        r.acquire_run_image_staging = [](void *ctx, uint32_t, size_t bytes, size_t alignment, void **out,
+                                         size_t) -> int {
+            auto &b = *static_cast<IsolatedBindBank *>(ctx);
+            if (b.image_staging.size() < bytes + alignment) b.image_staging.assign(bytes + alignment, 0);
+            *out = align_ptr(b.image_staging.data(), alignment);
+            return 0;
+        };
+        r.acquire_graph_staging = [](void *ctx, uint32_t, size_t bytes, size_t alignment, void **stage) -> int {
+            auto &b = *static_cast<IsolatedBindBank *>(ctx);
+            if (bytes > b.graph_image_bytes) {
+                std::vector<uint8_t> staging(bytes + alignment, 0);
+                void *new_base = align_ptr(staging.data(), alignment);
+                if (b.graph_image_bytes != 0) {
+                    std::memcpy(new_base, b.graph_staging.data() + b.graph_image_offset, b.graph_image_bytes);
+                }
+                b.graph_image_offset = static_cast<uint8_t *>(new_base) - staging.data();
+                b.graph_staging = std::move(staging);
+                b.graph_image_bytes = bytes;
+            }
+            *stage = b.graph_staging.data() + b.graph_image_offset;
+            return 0;
+        };
+        r.get_graph_staging = [](void *ctx, uint32_t, void **addr, size_t *size) {
+            auto &b = *static_cast<IsolatedBindBank *>(ctx);
+            if (addr != nullptr) {
+                *addr = b.graph_image_bytes == 0 ? nullptr : b.graph_staging.data() + b.graph_image_offset;
+            }
+            if (size != nullptr) *size = b.graph_image_bytes;
+        };
+        r.publish_graph_section = [](void *, uint32_t, const void *, size_t, uint32_t *source_out,
+                                     uint64_t *base_out) -> int {
+            if (source_out != nullptr) *source_out = static_cast<uint32_t>(GraphSectionSource::LaunchEnvelope);
+            if (base_out != nullptr) *base_out = 0;
+            return 0;
+        };
+        r.acquire_scheduler_state_storage = [](void *ctx, uint32_t slot, size_t bytes, size_t alignment,
+                                               void **device_out, void **host_out, SchedulerStorageKind kind) -> int {
+            auto &b = *static_cast<IsolatedBindBank *>(ctx);
+            *device_out = nullptr;
+            *host_out = nullptr;
+            if (slot >= b.scheduler_slots.size() || bytes == 0 || alignment == 0) return -1;
+            auto &entry =
+                kind == SchedulerStorageKind::Profiling ? b.scheduler_profiles[slot] : b.scheduler_slots[slot];
+            if (entry.device == nullptr || entry.capacity < bytes) {
+                void *grown = device_malloc_cb(ctx, bytes + alignment - 1);
+                if (grown == nullptr) return -1;
+                if (entry.device != nullptr) device_free_cb(ctx, entry.device);
+                entry.device = grown;
+                entry.host.assign(bytes + alignment - 1, 0);
+                entry.capacity = bytes;
+                ++entry.grows;
+            }
+            entry.device_published = align_ptr(entry.device, alignment);
+            *device_out = entry.device_published;
+            *host_out = align_ptr(entry.host.data(), alignment);
+            if (kind == SchedulerStorageKind::Execution) {
+                b.last_device_base = *device_out;
+                b.last_host_base = *host_out;
+            }
+            return 0;
+        };
+        r.acquire_calendar_sample_storage = [](void *, uint32_t, size_t bytes, size_t alignment, void **dev,
+                                               void **host, std::shared_ptr<void> *owner) -> int {
+            const size_t align = std::max(alignment, alignof(std::max_align_t));
+            auto storage = std::make_shared<std::vector<uint8_t>>(bytes + align, uint8_t{0});
+            void *aligned = align_ptr(storage->data(), align);
+            *dev = aligned;
+            *host = aligned;
+            *owner = std::move(storage);
+            return 0;
+        };
+        r.acquire_scheduler_notifications = [](void *ctx, uint32_t, SchedulerNotificationPurpose purpose, size_t count,
+                                               SchedulerDoneNotifications *out) -> int {
+            auto &b = *static_cast<IsolatedBindBank *>(ctx);
+            if (b.on_notify_acquire) {
+                const int rc = b.on_notify_acquire(count, out);
+                if (rc != 0) return rc;
+            } else {
+                const int rc = scheduler_test::acquire_notifications(purpose, count, out);
+                if (rc != 0) return rc;
+            }
+            for (size_t i = 0; i < out->addresses.size(); ++i)
+                out->addresses[i] = b.notify_base + static_cast<uint64_t>(i) * 0x40ULL;
+            b.last_notifications = out->addresses;
+            return 0;
+        };
+        r.acquire_callable_host_state = [](void *ctx, int32_t, CallableHostStateKind kind,
+                                           HostCallableStateFactory factory) {
+            auto &b = *static_cast<IsolatedBindBank *>(ctx);
+            auto &slot = kind == CallableHostStateKind::GraphConfigStructures ? b.structures : b.cache;
+            if (!slot) slot = factory();
+            return slot;
+        };
+        r.host_phase_pool_arm = [](void *ctx, uint32_t, int) -> void * {
+            auto &b = *static_cast<IsolatedBindBank *>(ctx);
+            return b.prepare_plan ? b.phase_records.resume() : b.phase_records.arm(true);
+        };
+        r.host_phase_pool_finish = [](void *ctx, uint32_t, uint64_t tasks, uint64_t invocation) {
+            static_cast<IsolatedBindBank *>(ctx)->phase_records.finish(tasks, invocation);
+        };
+        r.declare_caller_device_writes = [](void *, uint64_t, const CallerBufferSpan *, uint32_t) {
+            return 0;
+        };
+        r.caller_device_span_written_by_other_run = [](void *, uint64_t, uint64_t, uint64_t) {
+            return 0;
+        };
+        r.get_prepare_plan = [](void *ctx, uint32_t) {
+            return static_cast<IsolatedBindBank *>(ctx)->prepare_plan;
+        };
+        r.set_prepare_plan = [](void *, uint32_t, std::shared_ptr<void>) {};
+        return r;
+    }
+};
+
+thread_local OrchContext *tl_overlap_orch_ctx = nullptr;
+thread_local int tl_overlap_variant = 0;
+
+void overlap_orch_bind(OrchContext *ctx) { tl_overlap_orch_ctx = ctx; }
+
+void overlap_orch_entry(const ChipTaskArgs &) {
+    auto &orch = *tl_overlap_orch_ctx->orchestrator;
+    const uint32_t shape[]{16};
+    const TensorCreateInfo out_info(shape, 1, DataType::UINT32);
+    MixedKernels aic{};
+    aic.aic_kernel_id = 0;
+    MixedKernels aiv{};
+    aiv.aiv0_kernel_id = 0;
+
+    if (tl_overlap_variant == 1) {
+        // 4 tasks, 1 sink {3}: task 1 has an inline wait on task 0; task 3 has external waits on tasks 1 and 2.
+        CoreTaskArgs t0_args;
+        t0_args.add_output(out_info);
+        t0_args.add_scalar(0x1110ULL);
+        const auto t0 = orch.submit_task(aic, t0_args);
+        ASSERT_TRUE(t0.task_id().is_valid());
+
+        CoreTaskArgs t1_args;
+        t1_args.add_input(t0.get_ref(0));
+        t1_args.add_output(out_info);
+        t1_args.add_scalar(0x1111ULL);
+        const auto t1 = orch.submit_task(aiv, t1_args);
+        ASSERT_TRUE(t1.task_id().is_valid());
+
+        CoreTaskArgs t2_args;
+        t2_args.add_output(out_info);
+        t2_args.add_scalar(0x1112ULL);
+        const auto t2 = orch.submit_task(aiv, t2_args);
+        ASSERT_TRUE(t2.task_id().is_valid());
+
+        CoreTaskArgs t3_args;
+        t3_args.add_input(t1.get_ref(0));
+        t3_args.add_input(t2.get_ref(0));
+        t3_args.add_output(out_info);
+        t3_args.add_scalar(0x1113ULL);
+        ASSERT_TRUE(orch.submit_task(aic, t3_args).task_id().is_valid());
+    } else if (tl_overlap_variant == 2) {
+        // 5 tasks, 2 sinks {3, 4}: tasks 1, 2, 4 have inline waits; task 3 has external waits on tasks 1 and 2.
+        CoreTaskArgs t0_args;
+        t0_args.add_output(out_info);
+        t0_args.add_scalar(0x2220ULL);
+        const auto t0 = orch.submit_task(aic, t0_args);
+        ASSERT_TRUE(t0.task_id().is_valid());
+
+        CoreTaskArgs t1_args;
+        t1_args.add_input(t0.get_ref(0));
+        t1_args.add_output(out_info);
+        t1_args.add_scalar(0x2221ULL);
+        const auto t1 = orch.submit_task(aiv, t1_args);
+        ASSERT_TRUE(t1.task_id().is_valid());
+
+        CoreTaskArgs t2_args;
+        t2_args.add_input(t0.get_ref(0));
+        t2_args.add_output(out_info);
+        t2_args.add_scalar(0x2222ULL);
+        const auto t2 = orch.submit_task(aiv, t2_args);
+        ASSERT_TRUE(t2.task_id().is_valid());
+
+        CoreTaskArgs t3_args;
+        t3_args.add_input(t1.get_ref(0));
+        t3_args.add_input(t2.get_ref(0));
+        t3_args.add_output(out_info);
+        t3_args.add_scalar(0x2223ULL);
+        ASSERT_TRUE(orch.submit_task(aic, t3_args).task_id().is_valid());
+
+        CoreTaskArgs t4_args;
+        t4_args.add_input(t2.get_ref(0));
+        t4_args.add_output(out_info);
+        t4_args.add_scalar(0x2224ULL);
+        ASSERT_TRUE(orch.submit_task(aic, t4_args).task_id().is_valid());
+    } else if (tl_overlap_variant == 3) {
+        // 3-task chain used for the failed notification-lease rollback bind.
+        CoreTaskArgs t0_args;
+        t0_args.add_output(out_info);
+        t0_args.add_scalar(0x3330ULL);
+        const auto t0 = orch.submit_task(aic, t0_args);
+        ASSERT_TRUE(t0.task_id().is_valid());
+
+        CoreTaskArgs t1_args;
+        t1_args.add_input(t0.get_ref(0));
+        t1_args.add_output(out_info);
+        t1_args.add_scalar(0x3331ULL);
+        const auto t1 = orch.submit_task(aiv, t1_args);
+        ASSERT_TRUE(t1.task_id().is_valid());
+
+        CoreTaskArgs t2_args;
+        t2_args.add_input(t1.get_ref(0));
+        t2_args.add_output(out_info);
+        t2_args.add_scalar(0x3332ULL);
+        ASSERT_TRUE(orch.submit_task(aic, t2_args).task_id().is_valid());
+    } else {
+        // 3 tasks, 2 sinks {1, 2}: both consumers have inline waits on task 0.
+        CoreTaskArgs t0_args;
+        t0_args.add_output(out_info);
+        t0_args.add_scalar(0x4440ULL);
+        const auto t0 = orch.submit_task(aic, t0_args);
+        ASSERT_TRUE(t0.task_id().is_valid());
+
+        CoreTaskArgs t1_args;
+        t1_args.add_input(t0.get_ref(0));
+        t1_args.add_output(out_info);
+        t1_args.add_scalar(0x4441ULL);
+        ASSERT_TRUE(orch.submit_task(aiv, t1_args).task_id().is_valid());
+
+        CoreTaskArgs t2_args;
+        t2_args.add_input(t0.get_ref(0));
+        t2_args.add_output(out_info);
+        t2_args.add_scalar(0x4442ULL);
+        ASSERT_TRUE(orch.submit_task(aiv, t2_args).task_id().is_valid());
+    }
+}
+
+TEST_F(HbgCalendarStorageTest, OverlappingCalendarPublishUsesDistinctPoolScratchAndReleasesEphemeralPlans) {
+    using namespace simpler::percounter;
+    const HostApiOps ops = IsolatedBindBank::make_ops();
+    TestHostOrchEntryPoints overlap_eps{overlap_orch_entry, overlap_orch_bind};
+    RuntimeEnv overlap_env;
+    overlap_env.ring_task_window[0] = 16;
+    WorkerLayoutPtr overlap_layout;
+    ASSERT_EQ(resolve_worker_layout_impl(overlap_env, overlap_layout, nullptr), 0);
+
+    struct CallableTableSet {
+        std::vector<uint8_t> callable;
+        uint64_t object_table[1]{};
+        uint64_t entry_table[1]{};
+        void install(Runtime &rt, uint64_t entry_addr) {
+            callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+            entry_table[0] = entry_addr;
+            reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(entry_table[0]);
+            object_table[0] = reinterpret_cast<uint64_t>(callable.data());
+            rt.set_callable_tables(
+                object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1
+            );
+        }
+    };
+
+    struct OverlapGate {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool bind1_in_notify{false};
+        bool release_bind1{false};
+        bool timed_out{false};
+    } gate;
+
+    IsolatedBindBank bank1;
+    bank1.notify_base = 0x51000000ULL;
+    HostApi api1(
+        &bank1, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
+        CalendarPgoMode::Disabled, uint64_t{0x101}
+    );
+    Runtime rt1;
+    init_runtime(rt1, 2);
+    CallableTableSet tables1;
+    tables1.install(rt1, 0x11000ULL);
+
+    IsolatedBindBank bank2;
+    bank2.notify_base = 0x62000000ULL;
+    HostApi api2(
+        &bank2, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
+        CalendarPgoMode::Disabled, uint64_t{0x202}
+    );
+    Runtime rt2;
+    init_runtime(rt2, 2);
+    CallableTableSet tables2;
+    tables2.install(rt2, 0x22000ULL);
+
+    IsolatedBindBank bank3;
+    bank3.notify_base = 0x63000000ULL;
+    HostApi api3(
+        &bank3, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
+        CalendarPgoMode::Default, uint64_t{0x303}
+    );
+    Runtime rt3;
+    init_runtime(rt3, 2);
+    CallableTableSet tables3;
+    tables3.install(rt3, 0x33000ULL);
+
+    IsolatedBindBank bank4;
+    bank4.notify_base = 0x74000000ULL;
+    HostApi api4(
+        &bank4, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
+        CalendarPgoMode::Disabled, uint64_t{0x404}
+    );
+    Runtime rt4;
+    init_runtime(rt4, 2);
+    CallableTableSet tables4;
+    tables4.install(rt4, 0x44000ULL);
+
+    auto cleanup_runtimes = RAIIScopeGuard([&]() {
+        EXPECT_EQ(release_run_bindings_impl(&rt4, &api4), 0);
+        EXPECT_EQ(release_run_bindings_impl(&rt3, &api3), 0);
+        EXPECT_EQ(release_run_bindings_impl(&rt2, &api2), 0);
+        EXPECT_EQ(release_run_bindings_impl(&rt1, &api1), 0);
+    });
+
+    // Park bind #1 inside acquire_scheduler_notifications (while it holds scratch #1 from publish_scratch_pool).
+    bank1.on_notify_acquire = [&](size_t count, SchedulerDoneNotifications *out) -> int {
+        {
+            std::lock_guard<std::mutex> lock(gate.mutex);
+            gate.bind1_in_notify = true;
+        }
+        gate.cv.notify_all();
+        {
+            std::unique_lock<std::mutex> lock(gate.mutex);
+            if (!gate.cv.wait_for(lock, std::chrono::seconds(10), [&] {
+                    return gate.release_bind1;
+                })) {
+                gate.timed_out = true;
+                return -1;
+            }
+        }
+        return scheduler_test::acquire_notifications(SchedulerNotificationPurpose::CALENDAR_COUNTER, count, out);
+    };
+
+    int rc1 = -1;
+    std::thread bind1_thread;
+    auto unblock_bind1 = RAIIScopeGuard([&]() {
+        {
+            std::lock_guard<std::mutex> lock(gate.mutex);
+            gate.release_bind1 = true;
+        }
+        gate.cv.notify_all();
+        if (bind1_thread.joinable()) bind1_thread.join();
+    });
+
+    bind1_thread = std::thread([&]() {
+        tl_overlap_variant = 1;
+        ChipStorageTaskArgs args;
+        rc1 = bind_callable_to_runtime_impl(&rt1, &api1, &args, &overlap_eps, nullptr, 0, overlap_layout.get());
+    });
+
+    // Wait explicitly until bind #1 is parked holding scratch #1 in publish_calendar_state.
+    {
+        std::unique_lock<std::mutex> lock(gate.mutex);
+        ASSERT_TRUE(gate.cv.wait_for(lock, std::chrono::seconds(10), [&] {
+            return gate.bind1_in_notify;
+        }));
+    }
+
+    // While bind #1 holds scratch #1, bind #2 must acquire a distinct scratch from publish_scratch_pool and complete.
+    {
+        tl_overlap_variant = 2;
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind_callable_to_runtime_impl(&rt2, &api2, &args, &overlap_eps, nullptr, 0, overlap_layout.get()), 0);
+        ASSERT_EQ(publish_run_image_impl(&rt2, &api2), 0);
+    }
+
+    // While bind #1 still holds scratch #1, run bind #3 which fails during notification allocation.
+    // Capture a weak_ptr to its ephemeral training plan before failing so we can assert PublishCalendarScratchGuard
+    // cleared scratch.range_inputs on the error return path.
+    std::weak_ptr<const CalendarPlan> failed_plan_weak;
+    bool observed_failed_plan_alive = false;
+    bank3.on_notify_acquire = [&](size_t, SchedulerDoneNotifications *) -> int {
+        auto cache3 = std::static_pointer_cast<CalendarCache>(bank3.cache);
+        if (cache3 != nullptr) {
+            const std::scoped_lock lock(cache3->mutex);
+            const auto it = cache3->outer_training.find(0x303ULL);
+            if (it != cache3->outer_training.end() && !it->second.ordinary_seeds.empty()) {
+                failed_plan_weak = it->second.ordinary_seeds.front();
+                observed_failed_plan_alive = !failed_plan_weak.expired();
+            }
+        }
+        return -1;
+    };
+    {
+        tl_overlap_variant = 3;
+        ChipStorageTaskArgs args;
+        EXPECT_NE(bind_callable_to_runtime_impl(&rt3, &api3, &args, &overlap_eps, nullptr, 0, overlap_layout.get()), 0);
+        ASSERT_TRUE(observed_failed_plan_alive);
+        auto cache3 = std::static_pointer_cast<CalendarCache>(bank3.cache);
+        ASSERT_NE(cache3, nullptr);
+        EXPECT_TRUE(cache3->outer_training.empty());
+        EXPECT_TRUE(failed_plan_weak.expired());
+    }
+
+    // Still holding scratch #1 in bind #1, run bind #4 to re-borrow scratch #2 after bind #3's failure rollback.
+    {
+        tl_overlap_variant = 4;
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind_callable_to_runtime_impl(&rt4, &api4, &args, &overlap_eps, nullptr, 0, overlap_layout.get()), 0);
+        ASSERT_EQ(publish_run_image_impl(&rt4, &api4), 0);
+    }
+
+    // Release bind #1 and join cleanly.
+    {
+        std::lock_guard<std::mutex> lock(gate.mutex);
+        gate.release_bind1 = true;
+    }
+    gate.cv.notify_all();
+    bind1_thread.join();
+    EXPECT_FALSE(gate.timed_out);
+    ASSERT_EQ(rc1, 0);
+    ASSERT_EQ(publish_run_image_impl(&rt1, &api1), 0);
+
+    const auto verify_published_bind =
+        [&](const Runtime &rt, const IsolatedBindBank &bank, const std::vector<uint64_t> &expected_sinks,
+            const std::vector<uint32_t> &expected_tensor_counts, uint64_t expected_scalar_base,
+            uint64_t expected_entry_addr, bool expect_inline_wait, bool expect_external_wait) {
+            const size_t expected_tasks = expected_tensor_counts.size();
+            ASSERT_NE(rt.dev.scheduler_bootstrap.worker_context_base, 0ULL);
+            const auto *control =
+                reinterpret_cast<const PercounterControl *>(rt.dev.scheduler_bootstrap.worker_context_base);
+            EXPECT_EQ(control->table_task_count, expected_tasks);
+            ASSERT_EQ(control->sink_count, expected_sinks.size());
+            const auto *state_base = static_cast<const uint8_t *>(bank.last_device_base);
+            ASSERT_NE(state_base, nullptr);
+            const auto *sinks = reinterpret_cast<const uint64_t *>(state_base + control->sinks_offset);
+            std::vector<uint64_t> actual_sinks(sinks, sinks + control->sink_count);
+            std::sort(actual_sinks.begin(), actual_sinks.end());
+            EXPECT_EQ(actual_sinks, expected_sinks);
+
+            const auto *counters = reinterpret_cast<const PercounterCounter *>(state_base + control->counters_offset);
+            const auto *dev_calendar = reinterpret_cast<const uint8_t *>(
+                rt.dev.scheduler_bootstrap.worker_context_base + control->calendar_offset
+            );
+            ASSERT_NE(dev_calendar, nullptr);
+            CalendarRangeHeader hdr{};
+            std::memcpy(&hdr, dev_calendar, sizeof(hdr));
+            ASSERT_EQ(bank.last_notifications.size(), static_cast<size_t>(hdr.notify_slots_count) + 1);
+            const auto *slot_table = reinterpret_cast<const uint64_t *>(dev_calendar + hdr.notify_slots_offset);
+            for (uint32_t i = 0; i < hdr.notify_slots_count; ++i) {
+                EXPECT_EQ(slot_table[i], bank.notify_base + static_cast<uint64_t>(i) * 0x40ULL);
+            }
+
+            const auto cache = std::static_pointer_cast<CalendarCache>(bank.cache);
+            ASSERT_NE(cache, nullptr);
+            ASSERT_EQ(cache->range_images.size(), 1U);
+            const auto img = cache->range_images.front()->image;
+            ASSERT_NE(img, nullptr);
+            ASSERT_EQ(img->completion.tasks.size(), expected_tasks);
+
+            const auto is_own_notify = [&](uint64_t addr) {
+                return addr >= bank.notify_base &&
+                       addr < bank.notify_base + static_cast<uint64_t>(hdr.notify_slots_count) * 0x40ULL &&
+                       ((addr - bank.notify_base) % 0x40ULL) == 0;
+            };
+
+            bool saw_inline = false;
+            bool saw_external_dispatch_wait = false;
+            size_t inlined_wait_patches = 0;
+            for (const auto &wp : img->waits) {
+                if (wp.inlined) {
+                    ++inlined_wait_patches;
+                    continue;
+                }
+                CalendarWait bound_wait{};
+                std::memcpy(&bound_wait, dev_calendar + wp.offset, sizeof(bound_wait));
+                EXPECT_TRUE(is_own_notify(bound_wait.read_cmd & ~uint64_t{CALENDAR_WAIT_TAG_MASK}));
+            }
+
+            size_t inline_dispatches = 0;
+            for (const auto &dp : img->dispatches) {
+                ASSERT_LT(dp.global_task, expected_tasks);
+                const auto &counter = counters[dp.global_task];
+                EXPECT_TRUE(is_own_notify(counter.completion_notify_address));
+
+                CalendarDispatch base_d{};
+                std::memcpy(&base_d, dev_calendar + dp.offset, sizeof(base_d));
+                EXPECT_EQ(base_d.kernel_entry, expected_entry_addr);
+                EXPECT_EQ(base_d.done_add_cmd, a5_soc_sram_add_address(counter.completion_notify_address));
+                const bool is_inline = base_d.waits_offset == dp.offset + offsetof(CalendarDispatch, inline_wait);
+                if (is_inline) {
+                    saw_inline = true;
+                    ++inline_dispatches;
+                    ASSERT_LT(dp.inline_wait_index, img->waits.size());
+                    EXPECT_TRUE(img->waits[dp.inline_wait_index].inlined);
+                    EXPECT_EQ(img->waits[dp.inline_wait_index].offset, base_d.waits_offset);
+                    EXPECT_TRUE(is_own_notify(base_d.inline_wait.read_cmd & ~uint64_t{CALENDAR_WAIT_TAG_MASK}));
+                } else {
+                    EXPECT_EQ(dp.inline_wait_index, UINT32_MAX);
+                    if (base_d.waits_offset != 0) saw_external_dispatch_wait = true;
+                }
+
+                for (uint32_t rep = 0; rep < CALENDAR_DISPATCH_REPLICAS; ++rep) {
+                    CalendarDispatch rep_d{};
+                    std::memcpy(&rep_d, dev_calendar + dp.offset + rep * dp.replica_stride, sizeof(rep_d));
+                    EXPECT_EQ(rep_d.kernel_entry, expected_entry_addr);
+                    EXPECT_EQ(rep_d.done_add_cmd, base_d.done_add_cmd);
+                    if (is_inline) {
+                        EXPECT_EQ(rep_d.waits_offset, base_d.waits_offset + rep * dp.replica_stride);
+                        EXPECT_EQ(rep_d.inline_wait.read_cmd, base_d.inline_wait.read_cmd);
+                        EXPECT_EQ(rep_d.inline_wait.target, base_d.inline_wait.target);
+                    } else {
+                        EXPECT_EQ(rep_d.waits_offset, base_d.waits_offset);
+                    }
+                    const auto *arg_words = reinterpret_cast<const uint64_t *>(rep_d.args_address);
+                    ASSERT_NE(arg_words, nullptr);
+                    EXPECT_EQ(arg_words[expected_tensor_counts[dp.global_task]], expected_scalar_base + dp.global_task);
+                }
+            }
+            EXPECT_EQ(inline_dispatches, inlined_wait_patches);
+            EXPECT_EQ(saw_inline, expect_inline_wait);
+            EXPECT_EQ(saw_external_dispatch_wait, expect_external_wait);
+        };
+
+    ASSERT_NO_FATAL_FAILURE(verify_published_bind(rt1, bank1, {3}, {1, 2, 1, 3}, 0x1110ULL, 0x11000ULL, true, true));
+    ASSERT_NO_FATAL_FAILURE(
+        verify_published_bind(rt2, bank2, {3, 4}, {1, 2, 2, 3, 2}, 0x2220ULL, 0x22000ULL, true, true)
+    );
+    ASSERT_NO_FATAL_FAILURE(verify_published_bind(rt4, bank4, {1, 2}, {1, 2, 2}, 0x4440ULL, 0x44000ULL, true, false));
+
+    // Verify PublishCalendarScratchGuard released all CalendarPlan shared_ptrs on normal return paths too:
+    // once external cache/runtime references are dropped, no pooled scratch may keep plans or images alive.
+    std::weak_ptr<const CalendarPlan> plan1_weak;
+    std::weak_ptr<const CalendarPlan> plan2_weak;
+    std::weak_ptr<const CalendarPlan> plan4_weak;
+    std::weak_ptr<const RangeCalendarImage> img1_weak;
+    std::weak_ptr<const RangeCalendarImage> img2_weak;
+    std::weak_ptr<const RangeCalendarImage> img4_weak;
+    {
+        auto c1 = std::static_pointer_cast<CalendarCache>(bank1.cache);
+        auto c2 = std::static_pointer_cast<CalendarCache>(bank2.cache);
+        auto c4 = std::static_pointer_cast<CalendarCache>(bank4.cache);
+        ASSERT_NE(c1, nullptr);
+        ASSERT_NE(c2, nullptr);
+        ASSERT_NE(c4, nullptr);
+        plan1_weak = c1->outer_calendars.at(0x101ULL).plan->ordinary_plans.at(0);
+        plan2_weak = c2->outer_calendars.at(0x202ULL).plan->ordinary_plans.at(0);
+        plan4_weak = c4->outer_calendars.at(0x404ULL).plan->ordinary_plans.at(0);
+        img1_weak = c1->range_images.front()->image;
+        img2_weak = c2->range_images.front()->image;
+        img4_weak = c4->range_images.front()->image;
+        ASSERT_FALSE(plan1_weak.expired());
+        ASSERT_FALSE(plan2_weak.expired());
+        ASSERT_FALSE(plan4_weak.expired());
+        ASSERT_FALSE(img1_weak.expired());
+        ASSERT_FALSE(img2_weak.expired());
+        ASSERT_FALSE(img4_weak.expired());
+    }
+    ASSERT_EQ(release_run_bindings_impl(&rt4, &api4), 0);
+    ASSERT_EQ(release_run_bindings_impl(&rt2, &api2), 0);
+    ASSERT_EQ(release_run_bindings_impl(&rt1, &api1), 0);
+    bank1.cache.reset();
+    bank2.cache.reset();
+    bank4.cache.reset();
+    EXPECT_TRUE(plan1_weak.expired());
+    EXPECT_TRUE(plan2_weak.expired());
+    EXPECT_TRUE(plan4_weak.expired());
+    EXPECT_TRUE(img1_weak.expired());
+    EXPECT_TRUE(img2_weak.expired());
+    EXPECT_TRUE(img4_weak.expired());
+}
+
 void two_mix_graphs_timing_orch_entry(const ChipTaskArgs &args) {
     auto &orch = *g_orch_runtime->orchestrator;
     uint32_t data[16]{};
