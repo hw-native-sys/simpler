@@ -216,13 +216,6 @@ static void get_retained_temp_buffer(void *runner_ctx, uint32_t pipeline_slot, v
     }
 }
 
-static void set_retained_temp_buffer(void *runner_ctx, uint32_t pipeline_slot, void *addr, size_t size) {
-    if (runner_ctx == nullptr) return;
-    try {
-        static_cast<WseHostRunner *>(runner_ctx)->set_retained_temp_buffer(pipeline_slot, addr, size);
-    } catch (...) {}
-}
-
 static int
 acquire_retained_temp(void *runner_ctx, uint32_t pipeline_slot, size_t bytes, void **addr_out, size_t *size_out) {
     if (runner_ctx == nullptr || addr_out == nullptr || size_out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
@@ -418,7 +411,6 @@ static const HostApiOps g_host_api_ops = {
     .acquire_child_memory_host_view = acquire_child_memory_host_view,
     .device_memset = device_memset,
     .get_retained_temp_buffer = get_retained_temp_buffer,
-    .set_retained_temp_buffer = set_retained_temp_buffer,
     .acquire_retained_temp = acquire_retained_temp,
     .acquire_graph_staging = acquire_graph_staging,
     .publish_graph_section = nullptr,

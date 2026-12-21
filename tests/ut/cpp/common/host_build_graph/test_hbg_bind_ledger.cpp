@@ -598,10 +598,6 @@ void fake_get_retained(void *, uint32_t, void **addr, size_t *size) {
     if (addr != nullptr) *addr = g_fake->retained_addr;
     if (size != nullptr) *size = g_fake->retained_size;
 }
-void fake_set_retained(void *, uint32_t, void *addr, size_t size) {
-    g_fake->retained_addr = addr;
-    g_fake->retained_size = size;
-}
 int fake_setup_static_arena(void *, uint32_t /*pipeline_slot*/, RegionBanks, size_t heap, size_t, size_t arena) {
     if (g_fake->arena_status != 0) return g_fake->arena_status;
     g_fake->requested_arena_bytes = arena;
@@ -700,7 +696,6 @@ void fake_get_graph_staging(void *, uint32_t, void **addr, size_t *size) {
     if (size != nullptr) *size = g_fake->graph_image_bytes;
 }
 
-// The grow the platform now owns, as the sequence the bump used to run itself.
 int fake_acquire_retained_temp(
     void *runner_ctx, uint32_t pipeline_slot, size_t bytes, void **addr_out, size_t *size_out
 ) {
@@ -709,15 +704,11 @@ int fake_acquire_retained_temp(
     if (bytes == 0 || bytes <= *size_out) return 0;
     if (*addr_out != nullptr) fake_device_free(runner_ctx, *addr_out);
     void *grown = fake_device_malloc(runner_ctx, bytes);
-    fake_set_retained(runner_ctx, pipeline_slot, grown, grown == nullptr ? 0 : bytes);
-    if (grown == nullptr) {
-        *addr_out = nullptr;
-        *size_out = 0;
-        return -1;
-    }
-    *addr_out = grown;
-    *size_out = bytes;
-    return 0;
+    g_fake->retained_addr = grown;
+    g_fake->retained_size = grown == nullptr ? 0 : bytes;
+    *addr_out = g_fake->retained_addr;
+    *size_out = g_fake->retained_size;
+    return grown == nullptr ? -1 : 0;
 }
 
 // The caller-device-buffer half of the platform: what this run declared it produces, and what
@@ -767,7 +758,6 @@ const HostApiOps &fake_ops() {
         r.copy_to_device = fake_copy_to_device;
         r.copy_from_device = fake_copy_from_device;
         r.get_retained_temp_buffer = fake_get_retained;
-        r.set_retained_temp_buffer = fake_set_retained;
         r.acquire_retained_temp = fake_acquire_retained_temp;
         r.setup_static_arena = fake_setup_static_arena;
         r.acquire_pooled_gm_heap = fake_acquire_gm_heap;
@@ -3925,11 +3915,6 @@ struct IsolatedBindBank {
             auto &b = *static_cast<IsolatedBindBank *>(ctx);
             if (addr != nullptr) *addr = b.retained_addr;
             if (size != nullptr) *size = b.retained_size;
-        };
-        r.set_retained_temp_buffer = [](void *ctx, uint32_t, void *addr, size_t size) {
-            auto &b = *static_cast<IsolatedBindBank *>(ctx);
-            b.retained_addr = addr;
-            b.retained_size = size;
         };
         r.acquire_retained_temp = [](void *ctx, uint32_t, size_t bytes, void **addr_out, size_t *size_out) -> int {
             auto &b = *static_cast<IsolatedBindBank *>(ctx);

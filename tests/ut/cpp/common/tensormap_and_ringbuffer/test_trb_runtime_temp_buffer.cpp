@@ -163,11 +163,6 @@ void fake_get_retained_temp_buffer(void * /*runner_ctx*/, uint32_t /*pipeline_sl
     if (size != nullptr) *size = g_fake->retained_size;
 }
 
-void fake_set_retained_temp_buffer(void * /*runner_ctx*/, uint32_t /*pipeline_slot*/, void *addr, size_t size) {
-    g_fake->retained_addr = addr;
-    g_fake->retained_size = size;
-}
-
 int fake_setup_static_arena(
     void * /*runner_ctx*/, uint32_t /*pipeline_slot*/, RegionBanks /*banks*/, size_t gm_heap_size, size_t gm_sm_size,
     size_t runtime_arena_size
@@ -227,7 +222,6 @@ int fake_initialize_runtime_arena(void *, uint32_t bank, const void *source, siz
 
 uint64_t fake_upload_chip_callable_buffer(void * /*runner_ctx*/, const void * /* callable */) { return 0; }
 
-// The grow the platform now owns, as the sequence the bump used to run itself.
 int fake_acquire_retained_temp(
     void *runner_ctx, uint32_t pipeline_slot, size_t bytes, void **addr_out, size_t *size_out
 ) {
@@ -236,15 +230,11 @@ int fake_acquire_retained_temp(
     if (bytes == 0 || bytes <= *size_out) return 0;
     if (*addr_out != nullptr) fake_device_free(runner_ctx, *addr_out);
     void *grown = fake_device_malloc(runner_ctx, bytes);
-    fake_set_retained_temp_buffer(runner_ctx, pipeline_slot, grown, grown == nullptr ? 0 : bytes);
-    if (grown == nullptr) {
-        *addr_out = nullptr;
-        *size_out = 0;
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    *addr_out = grown;
-    *size_out = bytes;
-    return 0;
+    g_fake->retained_addr = grown;
+    g_fake->retained_size = grown == nullptr ? 0 : bytes;
+    *addr_out = g_fake->retained_addr;
+    *size_out = g_fake->retained_size;
+    return grown == nullptr ? PTO_RUNTIME_ERR_INTERNAL : 0;
 }
 
 HostApi make_host_api(uint32_t arena_bank = 0) {
@@ -257,7 +247,6 @@ HostApi make_host_api(uint32_t arena_bank = 0) {
         .unregister_device_memory_from_host = fake_unregister_device_memory_from_host,
         .device_memset = fake_device_memset,
         .get_retained_temp_buffer = fake_get_retained_temp_buffer,
-        .set_retained_temp_buffer = fake_set_retained_temp_buffer,
         .acquire_retained_temp = fake_acquire_retained_temp,
         .setup_static_arena = fake_setup_static_arena,
         .acquire_pooled_gm_heap = fake_acquire_pooled_gm_heap,
@@ -569,7 +558,7 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionReadsThisRunsPublishedSnapshot) 
     }));
 }
 
-TEST_F(TrbRuntimeTempBufferTest, FailedExecutionWithoutASnapshotKeepsItsExecutionError) {
+TEST_F(TrbRuntimeTempBufferTest, ThreadFailureWithoutAHeaderSnapshotKeepsItsExecutionError) {
     fake_.reset();
     Runtime runtime = make_runtime();
     std::vector<uint8_t> output(64, 0);
@@ -586,17 +575,17 @@ TEST_F(TrbRuntimeTempBufferTest, FailedExecutionWithoutASnapshotKeepsItsExecutio
     ASSERT_NE(header, nullptr);
     header->orch_error_code.store(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL, std::memory_order_relaxed);
 
-    // The header's code is not read at all: the header is one instance across
-    // runs, so a launched successor resets and refills it as soon as this run's
-    // boundary releases it, and that boundary is the same fence that lets this
-    // call proceed. The run keeps the execution error its caller already holds.
-    // Both runtimes declare joined launch, so both answer this way; the planted
-    // code above is what a header read would wrongly report as this run's.
+    // Setup can fail before the header is ready. The run still has a terminal
+    // record with the participant's return code and an empty payload.
+    result_.completion_code = -1;
+    result_.code_source = static_cast<uint32_t>(DeviceRunCodeSource::ThreadRc);
+    result_.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
+    api_.bind_run_result(result_);
     testing::internal::CaptureStderr();
     const int rc = finish_run(runtime, -1);
     const std::string diagnostic = testing::internal::GetCapturedStderr();
     EXPECT_EQ(rc, 0);
-    EXPECT_NE(diagnostic.find("this run published no terminal record"), std::string::npos);
+    EXPECT_NE(diagnostic.find("rc=-1) with no shared-header error code"), std::string::npos) << diagnostic;
     EXPECT_EQ(diagnostic.find("simpler runtime failed:"), std::string::npos);
     EXPECT_EQ(fake_.copy_from_count, 0);
     // The failure skips the tensor copy-back either way, so the caller's buffer

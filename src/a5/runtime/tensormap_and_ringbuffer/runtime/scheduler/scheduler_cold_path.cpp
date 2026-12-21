@@ -115,24 +115,6 @@ int32_t SchedulerContext::find_core_owner_thread(int32_t core_id) const {
     return -1;
 }
 
-bool SchedulerContext::self_owns_running_task(int32_t thread_idx) const {
-    const int32_t *cores = core_trackers_[thread_idx].core_ids();
-    int32_t core_num = core_trackers_[thread_idx].core_num();
-    for (int32_t i = 0; i < core_num; i++) {
-        if (core_exec_states_[cores[i]].running_slot_state != nullptr) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool SchedulerContext::no_thread_owns_running_task() const {
-    for (int32_t t = 0; t < aicpu_thread_num_; t++) {
-        if (self_owns_running_task(t)) return false;
-    }
-    return true;
-}
-
 // A stall dump's level follows its report, not its line: see StallDumpReport.
 #define STALL_DUMP_LOG(report, ...)                  \
     do {                                             \
@@ -260,12 +242,11 @@ void SchedulerContext::log_global_stall_diagnostics(
             );
         }
     }
-    int32_t effective_total = total_tasks_ > 0 ? total_tasks_ : submitted_in_ring;
     int32_t c = completed_tasks_.load(std::memory_order_relaxed);
     LOG_WARN(
         "[STALL thread=%d idle_iterations=%d] SUMMARY completed=%d/%d last_progress_iteration=%d "
         "scan_ready=%d scan_waiting=%d scan_running=%d scan_async_wait=%d",
-        trigger_thread_idx, idle_iterations, c, effective_total, last_progress_count, cnt_ready, cnt_waiting,
+        trigger_thread_idx, idle_iterations, c, submitted_in_ring, last_progress_count, cnt_ready, cnt_waiting,
         cnt_running, cnt_async_wait
     );
 }
@@ -345,6 +326,7 @@ void SchedulerContext::log_shutdown_stall_snapshot(
 
 StallClassification SchedulerContext::classify_stall_reason() const {
     StallClassification cls{};
+    cls.orch_done = orchestrator_done_.load(std::memory_order_acquire);
     cls.stuck_task_id = TaskId::invalid();
     cls.stuck_core = -1;
     int32_t cnt_running = 0, cnt_ready = 0, cnt_waiting = 0, cnt_async_wait = 0;
@@ -352,6 +334,7 @@ StallClassification SchedulerContext::classify_stall_reason() const {
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
         SharedMemoryRingHeader &ring = *sched_->ring_sched_states[r].ring;
         int32_t ring_task_count = ring.fc.current_task_index.load(std::memory_order_acquire);
+        cls.total += ring_task_count;
         // Active task_ids live in [last_task_alive, current_task_index); slots wrap
         // (slot = task_id % window), so scanning from 0 re-reads each live slot once
         // per earlier task_id that mapped to it -- inflating the counts to O(history).
@@ -405,8 +388,6 @@ StallClassification SchedulerContext::classify_stall_reason() const {
     cls.cnt_waiting = cnt_waiting;
     cls.cnt_async_wait = cnt_async_wait;
     cls.completed = completed_tasks_.load(std::memory_order_relaxed);
-    cls.total = total_tasks_;
-    cls.orch_done = orchestrator_done_ ? 1 : 0;
     cls.detail = classify_stall_detail(cnt_running, cnt_ready, cnt_waiting, cnt_async_wait, cls.orch_done);
     if (cls.detail == SIMPLER_STALL_DETAIL_ASYNC_WAIT) cls.stuck_task_id = async_task_id;
     return cls;
@@ -1196,22 +1177,6 @@ int32_t SchedulerContext::pre_handshake_init(
     func_id_to_addr_ = reinterpret_cast<uint64_t *>(runtime->dev.callable_table_addr_);
     func_id_to_addr_count_ = runtime->dev.callable_table_len_;
 
-    // total_tasks_ must be read before hs_setup_done_ is published: on the
-    // decoupled path the orchestrator resets the SM as soon as it observes
-    // hs_setup_done_, which zeroes these ring counters, so the read completes here
-    // (on the leader, before any thread is released) rather than post-handshake.
-    if (runtime->get_gm_sm_ptr()) {
-        auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
-        int64_t task_count = 0;
-        for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-            int32_t ring_tasks = header->rings[r].fc.current_task_index.load(std::memory_order_acquire);
-            if (ring_tasks > 0 && ring_tasks <= CHIP_SCOPE_TASKS_CAP) task_count += ring_tasks;
-        }
-        total_tasks_ = static_cast<int32_t>(task_count);
-    } else {
-        total_tasks_ = 0;
-    }
-
     LOG_INFO("Handshaking with %d cores", cores_total_num_);
     return 0;
 }
@@ -1270,8 +1235,6 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
     }
 #endif
 
-    // total_tasks_ is read in pre_handshake_init (before the orchestrator's early
-    // SM reset on the decoupled path can zero the ring counters).
     completed_tasks_.store(0, std::memory_order_release);
 
     // Device orchestration: the orchestrator thread flips this when the graph is built.
@@ -1365,7 +1328,6 @@ void SchedulerContext::deinit() {
 
     // Reset task counters and orchestrator state
     completed_tasks_.store(0, std::memory_order_release);
-    total_tasks_ = 0;
     orchestrator_done_.store(false, std::memory_order_release);
     completed_.store(false, std::memory_order_release);
     fatal_shutdown_started_.store(false, std::memory_order_release);

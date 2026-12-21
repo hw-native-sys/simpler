@@ -100,19 +100,9 @@ struct HostApiOps {
     // Set a device buffer to a byte value (device-side, no PCIe). Used to
     // zero-init pure OUTPUT buffers in lieu of an H2D copy-in.
     int (*device_memset)(void *runner_ctx, void *dev_ptr, int value, size_t size);
-    // Runner-scoped retained temporary buffer for device arguments, used by
-    // every host runtime that gives caller tensors a device buffer. This is NOT an allocator —
-    // it is a single {addr, size} slot that lives across runs on the
-    // DeviceRunner. A bind reads the slot, and if the retained buffer is too
-    // small for this run's packed temporary size it device_free's the old one,
-    // device_malloc's a bigger one, and writes the new {addr, size} back. The
-    // grow/slice logic lives in utils/retained_temp_bump.h; the platform only
-    // remembers the slot so it can be reused by later runs and freed at
-    // finalize. The slot is per pipeline slot, so two runs in different slots
-    // never share a staging buffer. `get` returns {nullptr, 0} when nothing is
-    // retained yet.
+    // Inspect this pipeline slot's staging buffer without acquiring it.
+    // An empty slot returns {nullptr, 0}. The platform owns the allocation.
     void (*get_retained_temp_buffer)(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size);
-    void (*set_retained_temp_buffer)(void *runner_ctx, uint32_t pipeline_slot, void *addr, size_t size);
     // Grow that slot to at least `bytes` and report the block naming it. The
     // platform owns the sequence because a managed context must not release the
     // previous block while a consumer may still read it. Under allocation
@@ -442,9 +432,6 @@ public:
     }
     void get_retained_temp_buffer(void **addr, size_t *size) const {
         ops_->get_retained_temp_buffer(runner_ctx_, pipeline_slot_, addr, size);
-    }
-    void set_retained_temp_buffer(void *addr, size_t size) const {
-        ops_->set_retained_temp_buffer(runner_ctx_, pipeline_slot_, addr, size);
     }
     int acquire_retained_temp(size_t bytes, void **addr_out, size_t *size_out) const {
         return ops_->acquire_retained_temp(runner_ctx_, pipeline_slot_, bytes, addr_out, size_out);

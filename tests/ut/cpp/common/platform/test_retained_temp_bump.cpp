@@ -90,14 +90,6 @@ void fake_get_retained_temp_buffer(void * /*runner_ctx*/, uint32_t /*pipeline_sl
     if (size != nullptr) *size = g_slot->size;
 }
 
-void fake_set_retained_temp_buffer(void * /*runner_ctx*/, uint32_t /*pipeline_slot*/, void *addr, size_t size) {
-    g_slot->addr = addr;
-    g_slot->size = size;
-}
-
-// The grow the platform now owns, as the sequence the bump used to run
-// itself: release the old block, take a bigger one, and stop naming the old
-// one either way.
 int fake_acquire_retained_temp(
     void *runner_ctx, uint32_t pipeline_slot, size_t bytes, void **addr_out, size_t *size_out
 ) {
@@ -106,15 +98,11 @@ int fake_acquire_retained_temp(
     if (bytes == 0 || bytes <= *size_out) return 0;
     if (*addr_out != nullptr) fake_device_free(runner_ctx, *addr_out);
     void *grown = fake_device_malloc(runner_ctx, bytes);
-    fake_set_retained_temp_buffer(runner_ctx, pipeline_slot, grown, grown == nullptr ? 0 : bytes);
-    if (grown == nullptr) {
-        *addr_out = nullptr;
-        *size_out = 0;
-        return -1;
-    }
-    *addr_out = grown;
-    *size_out = bytes;
-    return 0;
+    g_slot->addr = grown;
+    g_slot->size = grown == nullptr ? 0 : bytes;
+    *addr_out = g_slot->addr;
+    *size_out = g_slot->size;
+    return grown == nullptr ? -1 : 0;
 }
 
 const HostApiOps &fake_ops() {
@@ -123,7 +111,6 @@ const HostApiOps &fake_ops() {
         result.device_malloc = fake_device_malloc;
         result.device_free = fake_device_free;
         result.get_retained_temp_buffer = fake_get_retained_temp_buffer;
-        result.set_retained_temp_buffer = fake_set_retained_temp_buffer;
         result.acquire_retained_temp = fake_acquire_retained_temp;
         return result;
     }();
@@ -363,12 +350,6 @@ struct TransferFixture {
         if (size != nullptr) *size = f->retained_size;
     }
 
-    static void set_retained(void *ctx, uint32_t, void *addr, size_t size) {
-        auto *f = static_cast<TransferFixture *>(ctx);
-        f->retained_addr = addr;
-        f->retained_size = size;
-    }
-
     static int acquire_retained(void *ctx, uint32_t, size_t bytes, void **addr_out, size_t *size_out) {
         auto *f = static_cast<TransferFixture *>(ctx);
         if (bytes == 0 || bytes <= f->retained_size) {
@@ -445,7 +426,6 @@ struct TransferFixture {
         static const HostApiOps kOps = []() {
             HostApiOps o{};
             o.get_retained_temp_buffer = get_retained;
-            o.set_retained_temp_buffer = set_retained;
             o.acquire_retained_temp = acquire_retained;
             o.copy_to_device = copy_h2d;
             o.copy_from_device = copy_d2h;
@@ -460,7 +440,6 @@ struct TransferFixture {
         static const HostApiOps kOps = []() {
             HostApiOps o{};
             o.get_retained_temp_buffer = get_retained;
-            o.set_retained_temp_buffer = set_retained;
             o.acquire_retained_temp = acquire_retained;
             o.copy_to_device = copy_h2d;
             o.copy_from_device = copy_d2h;
