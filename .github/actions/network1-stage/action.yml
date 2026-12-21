@@ -90,6 +90,8 @@ runs:
           declare -p SSH_OPTS REMOTE_TARGET
           cat <<'HELPER'
         RSYNC_SSH="ssh ${SSH_OPTS[*]}"
+        # A stalled control call must return to the queue deadline and cleanup checks.
+        network1_task_ssh() { timeout -k 5s 30s ssh "${SSH_OPTS[@]}" "$REMOTE_TARGET" "$@"; }
         network1_ssh() { ssh "${SSH_OPTS[@]}" "$REMOTE_TARGET" "$@"; }
         HELPER
         } > "$RUNNER_TEMP/network1-ssh.sh"

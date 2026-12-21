@@ -120,6 +120,7 @@ jobs:
     uses: ./.github/workflows/_st-network1.yml
     with:
       platform: a2a3
+      queue_timeout_seconds: 10800
       # a2a3pod is a label on the runner machines, not a value this repo
       # controls, so it keeps the older word until those machines are
       # relabelled. A job matches every label in this list, so it cannot accept

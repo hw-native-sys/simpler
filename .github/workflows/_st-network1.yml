@@ -25,19 +25,24 @@ on:
       runs_on:
         required: true
         type: string
+      queue_timeout_seconds:
+        description: Shared wait for both device allocations after precompilation.
+        type: number
+        default: 7200
 
 jobs:
   run:
     name: st-network1-onboard-${{ inputs.platform }}
     runs-on: ${{ fromJSON(inputs.runs_on) }}
-    timeout-minutes: 60
     env:
+      QUEUE_TIMEOUT_S: ${{ inputs.queue_timeout_seconds }}
       SIMPLER_SCHEDULER_TIMEOUT_MS: "2000"
       SIMPLER_OP_EXECUTE_TIMEOUT_US: "3000000"
       SIMPLER_STREAM_SYNC_TIMEOUT_MS: "6000"
 
     steps:
       - name: Checkout target
+        timeout-minutes: 10
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
@@ -47,9 +52,9 @@ jobs:
       # Each network1 machine carries one .env describing itself and its peer, so
       # this job never has to work out which machine it landed on.
       - name: Load network1 machine config
+        timeout-minutes: 5
         run: |
           set -euo pipefail
-          date +%s > "$RUNNER_TEMP/network1-job-start"
 
           # The runner root holds .env and sits two levels above
           # RUNNER_WORKSPACE (<root>/_work/<repo>). NETWORK1_ENV_FILE overrides the
@@ -173,6 +178,7 @@ jobs:
           echo "network1 peer=${NETWORK1_REMOTE_MACHINE} host=${NETWORK1_REMOTE_HOST}:${NETWORK1_REMOTE_SSH_PORT} devices=${NETWORK1_REMOTE_DEVICES}"
 
       - name: Set up environment
+        timeout-minutes: 15
         uses: ./.github/actions/setup-venv
         with:
           packages: "--config-settings=build.targets=build_package_${{ inputs.platform }} .[test]"
@@ -189,6 +195,7 @@ jobs:
       # against the same tree and the same venv, so re-staging per test would
       # repeat the whole cost of the job.
       - name: Stage the checkout on the peer
+        timeout-minutes: 30
         uses: ./.github/actions/network1-stage
         with:
           platform: ${{ inputs.platform }}
@@ -207,11 +214,13 @@ jobs:
             --pto-session-timeout 1200
 
       - name: Clear the network1 staging tree
+        timeout-minutes: 10
         if: always()
         uses: ./.github/actions/network1-teardown
 
       # Artifact service availability must not override the network1 test result.
       - name: Checkout diagnostic upload action
+        timeout-minutes: 10
         id: diagnostics
         if: always()
         continue-on-error: true
@@ -225,6 +234,7 @@ jobs:
           persist-credentials: false
 
       - name: Upload logs
+        timeout-minutes: 10
         if: (failure() || cancelled()) && steps.diagnostics.outcome == 'success'
         continue-on-error: true
         uses: ./.ci-support/.github/actions/upload-diagnostics

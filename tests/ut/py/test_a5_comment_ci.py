@@ -162,8 +162,10 @@ def test_a3_network1_reuses_daily_with_the_admitted_merge_and_independent_feedba
     assert jobs[suite]["concurrency"]["cancel-in-progress"] == "false"
     assert jobs[suite]["concurrency"]["queue"] == "max"
     assert jobs[suite]["uses"] == daily["uses"]
+    daily_inputs = dict(daily["with"])
+    assert daily_inputs.pop("queue_timeout_seconds") == "10800"
     assert jobs[suite]["with"] == {
-        **daily["with"],
+        **daily_inputs,
         "repository": "${{ github.repository }}",
         "ref": "${{ needs.prepare.outputs.checkout_sha }}",
     }

@@ -18,7 +18,7 @@ runs:
         source "$NETWORK1_CANN_ENV"
         export PYTHONPATH='' CMAKE_PREFIX_PATH=''
         read -r -a selection <<< "$PYTEST_ARGS"
-        .venv/bin/python -m simpler_setup.tools.scene_test_compile "${selection[@]}"
+        timeout -k 10s 30m .venv/bin/python -m simpler_setup.tools.scene_test_compile "${selection[@]}"
 
     - name: Run network1 pytest on task-submit devices
       shell: bash
@@ -29,9 +29,27 @@ runs:
         set -euo pipefail
         source "$NETWORK1_SSH_HELPER"
         mkdir -p "$RUN_DIR/pytest/local-task"
-        deadline=$(( $(cat "$RUNNER_TEMP/network1-job-start") + 3600 - 90 ))
-        remaining=$(( deadline - $(date +%s) ))
-        (( remaining > 0 )) || { echo 'network1 job time expired before task submission' >&2; exit 1; }
+        # Both queues share one budget. Once the peer holds devices, limit
+        # the wait for the controller so one allocation cannot sit idle for hours.
+        queue_timeout=${QUEUE_TIMEOUT_S:-7200}
+        [[ "$queue_timeout" =~ ^[1-9][0-9]*$ ]] || { echo 'invalid Network1 queue timeout' >&2; exit 1; }
+        queue_start=$(date +%s)
+        queue_deadline=$((queue_start + queue_timeout))
+        ready_timeout=120
+        local_wait_limit=1800
+        device_timeout=1800
+        # The peer must survive startup, local queuing, execution and teardown.
+        peer_lifetime=$((ready_timeout + local_wait_limit + device_timeout + 90))
+        last_state=''
+        next_report=0
+        progress() {
+          local state=$1 devices=$2 deadline=$3
+          if [[ "$state" != "$last_state" ]] || (( now >= next_report )); then
+            echo "network1 $state devices=$devices elapsed=$((now - queue_start))s remaining=$((deadline > now ? deadline - now : 0))s"
+            last_state=$state
+            next_report=$((now + 60))
+          fi
+        }
         quote() { printf '%q' "$1"; }
         remote_logs="$REMOTE_WORKDIR/output/network1-ci/pytest/remote-task"
         remote_marker="$REMOTE_WORKDIR/output/network1-ci/remote-task.env"
@@ -40,43 +58,57 @@ runs:
         remote_body=$(cat <<TASK
         set -eo pipefail
         : network1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-remote
+        # A cancelled runner can leave a pending reservation behind.
+        [ "\$(date +%s)" -lt $queue_deadline ] || exit 124
         cd $(quote "$REMOTE_WORKDIR")
         mkdir -p $(quote "$remote_logs") $(quote "$REMOTE_WORKDIR/output/network1-ci/pytest/ranks")
-        npu-smi info > $(quote "$remote_logs/before.log") 2>&1 || true
+        timeout -k 5s 30s npu-smi info > $(quote "$remote_logs/before.log") 2>&1 || true
         [[ -n "\$TASKQUEUE_TASK_ID" && -n "\$TASK_DEVICE" ]]
-        [ "\$(date +%s)" -lt $deadline ] || exit 124
         printf 'export TASKQUEUE_TASK_ID=%q\nexport TASKQUEUE_INSIDE=%q\nexport TASK_DEVICE=%q\nexport NPU_LOCKED_DEVICE=%q\n' "\$TASKQUEUE_TASK_ID" "\${TASKQUEUE_INSIDE:-}" "\$TASK_DEVICE" "\${NPU_LOCKED_DEVICE:-}" > $(quote "$remote_marker.tmp")
         mv $(quote "$remote_marker.tmp") $(quote "$remote_marker")
-        exec sleep $remaining
+        exec sleep $peer_lifetime
         TASK
         )
         printf -v remote_command 'bash -lc %q' "$remote_body"
         [[ "$remote_command" != *$'\n'* ]]
-        remote_id=$(network1_ssh "task-submit --device $(quote "$NETWORK1_REMOTE_DEVICES") --max-time $remaining $(quote "$remote_command")")
+        remote_id=$(network1_task_ssh "task-submit --device $(quote "$NETWORK1_REMOTE_DEVICES") --max-time $peer_lifetime $(quote "$remote_command")")
         [[ "$remote_id" =~ ^task_[0-9_]+$ ]] || { echo "invalid remote task ID: $remote_id" >&2; exit 1; }
         printf '%s\n' "$remote_id" > "$RUN_DIR/remote-task-id"
         echo "network1 remote task: $remote_id"
 
+        ready_deadline=0
         while :; do
-          status=$(network1_ssh "task-submit --status $remote_id")
+          status=$(network1_task_ssh "task-submit --status $remote_id")
+          now=$(date +%s)
           case "$status" in
             running)
-              if network1_ssh "grep -Fxq 'export TASKQUEUE_TASK_ID=$remote_id' $(quote "$remote_marker")"; then
-                break
-              fi
+              if (( ready_deadline == 0 )); then ready_deadline=$((now + ready_timeout)); fi
+              marker_status=0
+              network1_task_ssh "test -f $(quote "$remote_marker") || exit 1
+                grep -Fxq 'export TASKQUEUE_TASK_ID=$remote_id' $(quote "$remote_marker") || exit 2" || marker_status=$?
+              now=$(date +%s)
+              (( now < ready_deadline )) || { echo 'network1 remote task did not become ready' >&2; exit 1; }
+              case "$marker_status" in
+                0) echo "network1 remote ready devices=$NETWORK1_REMOTE_DEVICES"; break ;;
+                1) progress 'remote running, waiting for ready marker' "$NETWORK1_REMOTE_DEVICES" "$ready_deadline" ;;
+                *) echo 'network1 remote task marker check failed' >&2; exit 1 ;;
+              esac
               ;;
-            pending) ;;
+            pending) progress 'remote pending' "$NETWORK1_REMOTE_DEVICES" "$queue_deadline" ;;
             *) echo "remote task exited before device grant: $status" >&2; exit 1 ;;
           esac
-          (( $(date +%s) < deadline )) || { echo 'remote device queue exceeded job time' >&2; exit 1; }
+          (( now < queue_deadline )) || { echo 'network1 remote device queue timeout' >&2; exit 1; }
           sleep 2
         done
 
-        remaining=$(( deadline - $(date +%s) ))
-        (( remaining > 0 )) || { echo 'no time remains for local pytest' >&2; exit 1; }
+        now=$(date +%s)
+        (( now < queue_deadline )) || { echo 'network1 remote device queue timeout' >&2; exit 1; }
+        local_deadline=$((now + local_wait_limit))
+        if (( queue_deadline < local_deadline )); then local_deadline=$queue_deadline; fi
         local_body=$(cat <<TASK
         set -eo pipefail
         : network1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-local
+        [ "\$(date +%s)" -lt $local_deadline ] || exit 124
         cd $(quote "$GITHUB_WORKSPACE")
         source $(quote "$NETWORK1_CANN_ENV")
         source .venv/bin/activate
@@ -95,20 +127,19 @@ runs:
         export HYDRA_LAUNCHER_EXEC=$(quote "$RUNNER_TEMP/network1-hydra-ssh")
         export NETWORK1_L3_SESSION_TIMEOUT_S=$(quote "$NETWORK1_L3_SESSION_TIMEOUT_S")
         export RUN_DIR=$(quote "$RUN_DIR")
-        left=\$(( $deadline - \$(date +%s) ))
-        (( left > 0 )) || exit 124
         printf 'export TASKQUEUE_TASK_ID=%q\nexport TASKQUEUE_INSIDE=%q\nexport TASK_DEVICE=%q\nexport NPU_LOCKED_DEVICE=%q\n' "\$TASKQUEUE_TASK_ID" "\${TASKQUEUE_INSIDE:-}" "\$TASK_DEVICE" "\${NPU_LOCKED_DEVICE:-}" > $(quote "$RUN_DIR/local-task.env")
-        npu-smi info > $(quote "$RUN_DIR/pytest/local-task/before.log") 2>&1 || true
-        timeout --signal=TERM --kill-after=10s "\${left}s" python -m pytest $PYTEST_ARGS --require-direct-mpi > $(quote "$RUN_DIR/pytest/local-task/work.log") 2>&1
+        timeout -k 5s 30s npu-smi info > $(quote "$RUN_DIR/pytest/local-task/before.log") 2>&1 || true
+        exec python -m pytest $PYTEST_ARGS --require-direct-mpi > $(quote "$RUN_DIR/pytest/local-task/work.log") 2>&1
         TASK
         )
         printf -v local_command 'bash -lc %q' "$local_body"
         [[ "$local_command" != *$'\n'* ]]
-        local_id=$(task-submit --device "$NETWORK1_LOCAL_DEVICES" --max-time "$remaining" "$local_command")
+        local_id=$(task-submit --device "$NETWORK1_LOCAL_DEVICES" --max-time "$device_timeout" "$local_command")
         [[ "$local_id" =~ ^task_[0-9_]+$ ]] || { echo "invalid local task ID: $local_id" >&2; exit 1; }
         printf '%s\n' "$local_id" > "$RUN_DIR/local-task-id"
         echo "network1 local task: $local_id"
 
+        execution_deadline=0
         while :; do
           status=$(task-submit --status "$local_id")
           if [[ "$status" =~ ^completed\ \(exit=([0-9]+)\)$ ]]; then
@@ -131,9 +162,17 @@ runs:
             exit "$task_exit"
           fi
           [[ "$status" == pending || "$status" == running ]] || { echo "local task: $status" >&2; exit 1; }
-          peer_status=$(network1_ssh "task-submit --status $remote_id")
+          peer_status=$(network1_task_ssh "task-submit --status $remote_id")
           [[ "$peer_status" == running ]] || { echo "remote device reservation exited during pytest: $peer_status" >&2; exit 1; }
-          (( $(date +%s) < deadline )) || { echo 'network1 job time expired' >&2; exit 1; }
+          now=$(date +%s)
+          if [[ "$status" == pending ]]; then
+            progress 'local pending, peer reserved' "$NETWORK1_LOCAL_DEVICES" "$local_deadline"
+            (( now < local_deadline )) || { echo 'network1 local device queue timeout' >&2; exit 1; }
+          else
+            if (( execution_deadline == 0 )); then execution_deadline=$((now + device_timeout)); fi
+            progress 'local running' "$NETWORK1_LOCAL_DEVICES" "$execution_deadline"
+            (( now < execution_deadline )) || { echo 'network1 local execution timeout' >&2; exit 1; }
+          fi
           sleep 2
         done
 
@@ -149,7 +188,7 @@ runs:
           local side=$1
           shift
           if [ "$side" = remote ]; then
-            network1_ssh "task-submit $(printf '%q ' "$@")"
+            network1_task_ssh "task-submit $(printf '%q ' "$@")"
           else
             task-submit "$@"
           fi
@@ -187,7 +226,7 @@ runs:
           echo "network1 $side task $task_id: $status"
           taskctl "$side" --log "$task_id" || true
         done
-        if $any_task && network1_ssh "test -d '$REMOTE_WORKDIR/output/network1-ci'"; then
+        if $any_task && network1_task_ssh "test -d '$REMOTE_WORKDIR/output/network1-ci'"; then
           mkdir -p "$RUN_DIR/peer"
           rsync -a -e "$RSYNC_SSH" "$REMOTE_TARGET:$REMOTE_WORKDIR/output/network1-ci/" "$RUN_DIR/peer/" || complete=false
         fi

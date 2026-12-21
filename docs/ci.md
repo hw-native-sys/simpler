@@ -86,7 +86,7 @@ step timeout. A dash means no separate pytest session limit.
 
 GitHub Actions still applies its [default 360-minute job limit](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idtimeout-minutes).
 It counts all steps and queue waits, so several long waits can still exhaust it.
-Two-machine Network1 uses a separate shared deadline.
+For the shared queue limit across two hosts, see [Network1](#multi-machine-network1-jobs).
 
 ## GitHub Actions Jobs
 
@@ -370,12 +370,21 @@ the runner confirms the ID, it submits local pytest. The peer holds its
 allocation until pytest finishes and its MPI ranks shut down.
 The job requires the marked Direct MPI cases to run.
 
-The first workflow step records this job's start. Queue waiting can use the
-remaining 60-minute job, except for 90 seconds reserved for task cleanup and
-log collection. Pytest calculates its timeout when its task actually starts,
-so waiting in the queue leaves it whatever time remains. Both task bodies
-refuse to run if they start after that deadline. The runner records task IDs;
-cleanup cancels pending tasks or kills running ones and waits for terminal status.
+The two device requests share one queue limit (`queue_timeout_seconds`).
+It starts after kernel precompilation and defaults to 120 minutes for a PR
+and 180 minutes for Daily. Once the peer reports `running`, it has up to
+120 seconds within this limit to publish its allocation. The controller
+then waits for local devices for at most 30 minutes or the remaining queue
+time, whichever is shorter, to limit idle use of the peer.
+
+The local task has 30 minutes to execute, including a 20-minute pytest
+session limit. Time spent in the queues does not reduce either limit.
+The action logs state changes and reports the devices and time remaining
+every minute while waiting. A remote task ID alone means the peer request
+was submitted. Look for `remote ready` followed by a local task ID to
+confirm that the controller reached the local queue.
+
+Cleanup cancels pending tasks or kills running ones and waits for terminal status.
 If terminal status cannot be confirmed, it retains the peer tree for diagnosis.
 
 MPI ranks started over SSH source a run-specific file with their host task's
