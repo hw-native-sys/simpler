@@ -504,15 +504,14 @@ static constexpr uint32_t FANOUT_SCOPE_BIT = 0x80000000u;
 enum TaskLifecycleFlag : uint8_t {
     LIFECYCLE_FLAGS_NONE = 0,
     READY_CLAIMED = 1U << 0,
-    COMPLETION_DONE = 1U << 1,
     // Deferred-completion discriminator packed into lifecycle_flags so the
     // slot remains 64B. Call sites use mark_any_subtask_deferred() and
     // has_any_subtask_deferred().
-    SUBTASK_DEFERRED = 1U << 2,
-    DISPATCH_PROPAGATED = 1U << 3,
+    SUBTASK_DEFERRED = 1U << 1,
+    DISPATCH_PROPAGATED = 1U << 2,
 };
 
-static_assert((DISPATCH_PROPAGATED & (READY_CLAIMED | COMPLETION_DONE | SUBTASK_DEFERRED)) == 0);
+static_assert((DISPATCH_PROPAGATED & (READY_CLAIMED | SUBTASK_DEFERRED)) == 0);
 
 struct alignas(64) ChipTaskSlotState {
     // Fanout lock + list (accessed together under lock in on_task_complete)
@@ -610,14 +609,7 @@ struct alignas(64) ChipTaskSlotState {
         return (lifecycle_flags.fetch_or(DISPATCH_PROPAGATED, std::memory_order_acq_rel) & DISPATCH_PROPAGATED) == 0;
     }
 
-    void mark_completed() {
-        task_state.store(CHIP_TASK_COMPLETED, std::memory_order_release);
-        lifecycle_flags.fetch_or(COMPLETION_DONE, std::memory_order_release);
-    }
-
-    bool is_completion_flag_set() const {
-        return (lifecycle_flags.load(std::memory_order_acquire) & COMPLETION_DONE) != 0;
-    }
+    void mark_completed() { task_state.store(CHIP_TASK_COMPLETED, std::memory_order_release); }
 
     // Set by any subtask FIN that pushed deferred-completion CONDITIONs to the
     // runtime mailbox; read by the last subtask FIN to decide whether the task
