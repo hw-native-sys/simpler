@@ -142,6 +142,25 @@ def detect_buildable_platforms() -> list:
     return platforms
 
 
+class _MissingRuntimeConfig(ValueError):
+    """An explicitly requested platform has no runtime build configuration."""
+
+
+def _resolve_build_platforms(platforms: Optional[list[str]]) -> list[str]:
+    """Check platform support before filtering by runtime name."""
+    if platforms is None:
+        return detect_buildable_platforms()
+
+    for platform in platforms:
+        arch, _ = parse_platform(platform)
+        if not discover_runtimes(arch):
+            raise _MissingRuntimeConfig(
+                f"No runtime configurations found for {platform!r}. "
+                f'Use KernelCompiler("{platform}") to compile standalone kernels.'
+            )
+    return platforms
+
+
 def requested_runtimes(explicit: Optional[list] = None) -> list[str]:
     """The runtimes a caller named, from the argument or SIMPLER_BUILD_RUNTIMES.
 
@@ -239,8 +258,7 @@ def build_all(
     if tokens:
         logger.info(f"Building with sanitizers: {tokens} (host targets only)")
 
-    if platforms is None:
-        platforms = detect_buildable_platforms()
+    platforms = _resolve_build_platforms(platforms)
 
     if "a5" in platforms and not a5_urma_toolchain_available(os.environ.get("ASCEND_HOME_PATH", "")):
         raise RuntimeError(
@@ -422,4 +440,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except _MissingRuntimeConfig as exc:
+        sys.exit(str(exc))

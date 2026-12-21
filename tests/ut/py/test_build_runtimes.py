@@ -9,6 +9,8 @@
 """Tests for the runtime pre-build entry point."""
 
 import subprocess
+import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -174,6 +176,40 @@ void HcclChannelConfigDestroy();
     assert build_runtimes.a5_urma_toolchain_available(str(tmp_path)) == channel_config
     platforms = build_runtimes.detect_buildable_platforms()
     assert "a2a3" in platforms and "a5sim" in platforms and "a5" in platforms
+    assert "a6" not in platforms
+
+
+def test_explicit_a6_runtime_build_fails_with_standalone_compiler_hint(monkeypatch, tmp_path):
+    from simpler_setup.environment import PROJECT_ROOT  # noqa: PLC0415
+
+    monkeypatch.delenv("SIMPLER_BUILD_RUNTIMES", raising=False)
+    script = PROJECT_ROOT / "simpler_setup" / "build_runtimes.py"
+    result = subprocess.run(
+        [sys.executable, str(script), "--platforms", "a6", "--lib-dir", str(tmp_path / "lib")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "Traceback" not in result.stderr
+    assert "no runtime" in result.stderr.lower()
+    assert 'KernelCompiler("a6")' in result.stderr
+
+
+def test_mixed_build_allows_a_runtime_available_on_only_one_platform(monkeypatch, tmp_path):
+    from simpler_setup import build_runtimes  # noqa: PLC0415
+    from simpler_setup.runtime_compiler import RuntimeCompiler  # noqa: PLC0415
+
+    builder = Mock()
+    monkeypatch.setattr(build_runtimes, "RuntimeBuilder", builder)
+    monkeypatch.setattr(RuntimeCompiler, "_sanitizers", "")
+    runtimes = {"a2a3": ["shared", "exclusive"], "wse": ["shared"]}
+    monkeypatch.setattr(build_runtimes, "discover_runtimes", runtimes.__getitem__)
+    build_runtimes.build_all(tmp_path / "lib", tmp_path / "cache", platforms=["a2a3sim", "wsesim"], only=["exclusive"])
+    builder.assert_called_with(platform="a2a3sim")
+    builder.return_value.get_binaries.assert_called_once_with(
+        "exclusive", build=True, build_shared=False, profiling_config=None
+    )
 
 
 @pytest.mark.parametrize("platforms", [None, ["a5"]])
