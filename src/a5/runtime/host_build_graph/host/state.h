@@ -14,6 +14,7 @@
 
 #include "scheduler/argument_replicas.h"
 
+#include <atomic>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -42,6 +43,7 @@
 #include "scheduler/argument_metadata.h"
 #include "calendar_args_dump.h"
 #include "calendar_cache.h"
+#include "calendar_direct_run.h"
 #include "calendar_image.h"
 #include "calendar_phase_placement.h"
 #include "graph_template.h"
@@ -223,6 +225,9 @@ struct HostPreparePlan : RetainedHostPrepareState {
     sm_layout::SegmentOffsets device_segments{};
     std::map<int32_t, simpler::hbg::GraphCalendarHint> calendar_hints;
     std::vector<int32_t> phase_anchors;
+    std::vector<TaskClusterAffinity> cluster_affinities;
+    std::vector<DirectRunChainRegistration> direct_run_chains;
+    std::vector<DirectRunRoleShapeV1> direct_run_role_shapes;
 };
 
 // The scheduler reads the packed task records while it binds counters.
@@ -288,6 +293,40 @@ inline int publish_calendar_state(
     for (int32_t id : plan.phase_anchors) {
         if (id < 0 || id >= total_tasks) return PTO_RUNTIME_ERR_INTERNAL;
         inputs[id].phase_anchor = true;
+    }
+    for (const auto &aff : plan.cluster_affinities) {
+        if (aff.task_id < 0 || aff.task_id >= total_tasks) {
+            LOG_ERROR("A5 HBG calendar: cluster affinity task_id=%d out of range [0, %d)", aff.task_id, total_tasks);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        auto &in = inputs[aff.task_id];
+        if (in.graph_invocation >= 0) {
+            LOG_ERROR("A5 HBG calendar: cluster pin/lease is not supported on Graph task_id=%d", aff.task_id);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        if (inline_completed[aff.task_id]) {
+            LOG_ERROR(
+                "A5 HBG calendar: cluster pin/lease is not supported on inline-completed task_id=%d", aff.task_id
+            );
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        if (aff.fixed_cluster) {
+            in.fixed_cluster = true;
+            in.cluster_base = aff.cluster_base;
+        }
+        if (aff.lease_producer >= 0) {
+            if (aff.lease_producer >= aff.task_id ||
+                (aff.lease_space_mask & (SIMPLER_CLUSTER_LEASE_L1 | SIMPLER_CLUSTER_LEASE_UB)) == 0 ||
+                (aff.lease_space_mask & ~SIMPLER_CLUSTER_LEASE_MASK_VALID) != 0) {
+                LOG_ERROR(
+                    "A5 HBG calendar: invalid cluster lease task=%d producer=%d mask=0x%x", aff.task_id,
+                    aff.lease_producer, static_cast<unsigned>(aff.lease_space_mask)
+                );
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
+            in.lease_producer = aff.lease_producer;
+            in.lease_space_mask = aff.lease_space_mask;
+        }
     }
     std::vector<int32_t> edges;
     std::vector<size_t> edge_begin(task_count, 0);
@@ -790,6 +829,77 @@ inline int publish_calendar_state(
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
+        if (!plan.direct_run_chains.empty() && graph.invocations.empty() && range_inputs.size() == 1 &&
+            range_inputs[0].plan != nullptr && !range_inputs[0].sample) {
+            if (cached_calendar) {
+                owned_calendar = *cached_calendar;
+                cached_calendar.reset();
+            }
+            const auto &dp_phase = *range_inputs[0].phase;
+            const auto &dp_plan = *range_inputs[0].plan;
+            const auto pre_hdr = owned_calendar.load<CalendarRangeHeader>(0);
+            std::vector<CalendarDirectRegistrationInput> dp_regs;
+            dp_regs.reserve(plan.direct_run_chains.size());
+            std::unordered_map<uint32_t, std::string> role_shapes_by_fid;
+            for (const auto &sh : plan.direct_run_role_shapes) {
+                role_shapes_by_fid[sh.entry_func_id] = sh.json;
+            }
+            for (const auto &reg : plan.direct_run_chains) {
+                CalendarDirectRegistrationInput item{reg.entry_func_id, reg.role, reg.run_flags, reg.task_ids, {}};
+                auto sit = role_shapes_by_fid.find(reg.entry_func_id);
+                if (sit != role_shapes_by_fid.end()) item.role_shape_json = sit->second;
+                dp_regs.push_back(std::move(item));
+            }
+            CalendarDirectDerivedSet derived;
+            CalendarDirectBuildResult dp_built{};
+            const bool can_attach_inline = pre_hdr.source_bytes == pre_hdr.execution_bytes;
+            const bool derived_ok =
+                can_attach_inline && derive_calendar_direct_chains_from_image(
+                                         owned_calendar, dp_phase, dp_plan, cluster_count, dp_regs, derived
+                                     );
+            std::vector<uint64_t> placeholder_sram(derived.sram_notify_slots.size(), 0);
+            if (derived_ok &&
+                build_calendar_direct_side_table(
+                    dp_phase, dp_plan, cluster_count, derived.entries, placeholder_sram, derived.candidates, 0xA5C1ULL,
+                    dp_built
+                ) &&
+                dp_built.accepted_chains > 0 && !dp_built.side_table_bytes.empty()) {
+                const size_t aligned_off = (owned_calendar.bytes.size() + 15U) & ~size_t{15U};
+                owned_calendar.bytes.resize(aligned_off + dp_built.side_table_bytes.size(), std::byte{0});
+                std::memcpy(
+                    owned_calendar.bytes.data() + aligned_off, dp_built.side_table_bytes.data(),
+                    dp_built.side_table_bytes.size()
+                );
+                auto hdr = owned_calendar.load<CalendarRangeHeader>(0);
+                hdr.direct_side_table_offset = static_cast<uint32_t>(aligned_off);
+                hdr.direct_side_table_bytes = static_cast<uint32_t>(dp_built.side_table_bytes.size());
+                hdr.direct_side_table_version = CALENDAR_DIRECT_ABI_VERSION;
+                hdr.direct_side_table_generation = 0;
+                // For graph-free calendars, aicpu/graph_prepare.h requires source_bytes == execution_bytes.
+                hdr.source_bytes = static_cast<uint32_t>(owned_calendar.bytes.size());
+                hdr.execution_bytes = hdr.source_bytes;
+                owned_calendar.store(0, hdr);
+                owned_calendar.direct_entry_func_ids = std::move(derived.entry_func_ids);
+                owned_calendar.direct_sram_notify_slots = std::move(derived.sram_notify_slots);
+                owned_calendar.direct_phase_global_tasks.clear();
+                owned_calendar.direct_phase_global_tasks.reserve(dp_built.arg_slot_local_tasks.size());
+                for (uint32_t ltid : dp_built.arg_slot_local_tasks) {
+                    owned_calendar.direct_phase_global_tasks.push_back(dp_phase.task_ids[ltid]);
+                }
+                owned_calendar.direct_phase_arg_replicas = std::move(dp_built.arg_slot_replicas);
+                owned_calendar.direct_accepted_chains = dp_built.accepted_chains;
+                owned_calendar.direct_fallback_chains = dp_built.fallback_chains + derived.rejected_registrations;
+                owned_calendar.direct_covered_rows = dp_built.covered_rows;
+                owned_calendar.direct_interior_edges = derived.interior_edges;
+            } else {
+                LOG_INFO(
+                    "A5 calendar direct-run: pre-start fallback (registered=%zu rejected_regs=%u cands=%zu "
+                    "accepted=%u fallback=%u)",
+                    plan.direct_run_chains.size(), derived.rejected_registrations, derived.candidates.size(),
+                    dp_built.accepted_chains, dp_built.fallback_chains
+                );
+            }
+        }
     }
 
     const RangeCalendarImage &calendar = cached_calendar ? *cached_calendar : owned_calendar;
@@ -1061,6 +1171,80 @@ inline int publish_calendar_state(
             )) {
             LOG_ERROR("A5 calendar: failed to bind leased SoC SRAM counters");
             return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        if (calendar_header.direct_side_table_offset != 0) {
+            const uint32_t side_off = calendar_header.direct_side_table_offset;
+            const uint32_t side_bytes = calendar_header.direct_side_table_bytes;
+            bool entries_ok = side_bytes >= sizeof(CalendarDirectSideTableHeader) &&
+                              uint64_t{side_off} + uint64_t{side_bytes} <= calendar_upload &&
+                              !calendar.direct_entry_func_ids.empty();
+            std::vector<uint8_t> side_buf;
+            if (entries_ok) {
+                side_buf.resize(side_bytes);
+                std::memcpy(side_buf.data(), host_calendar + side_off, side_bytes);
+            }
+            std::vector<uint64_t> bound_entries(calendar.direct_entry_func_ids.size(), 0);
+            for (size_t ei = 0; entries_ok && ei < calendar.direct_entry_func_ids.size(); ++ei) {
+                const uint64_t raw_addr = runtime->get_function_bin_addr(calendar.direct_entry_func_ids[ei]);
+                bound_entries[ei] = raw_addr != 0 ? scheduler_resolve_callable_entry(raw_addr, address_space) : 0;
+                if (bound_entries[ei] == 0) entries_ok = false;
+            }
+            const auto *bound_counters = region_at<const PercounterCounter>(host_base, layout.counters_offset);
+            std::vector<uint64_t> bound_args(calendar.direct_phase_global_tasks.size(), 0);
+            for (size_t pi = 0; entries_ok && pi < calendar.direct_phase_global_tasks.size(); ++pi) {
+                const uint32_t gtid = calendar.direct_phase_global_tasks[pi];
+                if (gtid < task_count) {
+                    const auto &counter = bound_counters[gtid];
+                    const uint32_t replica =
+                        pi < calendar.direct_phase_arg_replicas.size() ? calendar.direct_phase_arg_replicas[pi] : 0U;
+                    if (replica > 0 && counter.argument_replica_base != 0) {
+                        const auto prefetch = counter.prefetch;
+                        bound_args[pi] =
+                            counter.argument_replica_base + prefetch.tensor_bytes +
+                            (replica - 1U) *
+                                calendar_argument_copy_bytes(prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor));
+                    } else {
+                        bound_args[pi] = counter.arguments_address;
+                    }
+                }
+                if (bound_args[pi] == 0) entries_ok = false;
+            }
+            std::vector<uint64_t> bound_sram(calendar.direct_sram_notify_slots.size(), 0);
+            for (size_t si = 0; entries_ok && si < calendar.direct_sram_notify_slots.size(); ++si) {
+                const uint32_t notif_idx = calendar.direct_sram_notify_slots[si];
+                if (notif_idx >= notifications.addresses.size() || notifications.addresses[notif_idx] == 0) {
+                    entries_ok = false;
+                    break;
+                }
+                bound_sram[si] = notifications.addresses[notif_idx];
+            }
+            static std::atomic<uint32_t> next_direct_generation{1};
+            uint32_t active_gen = next_direct_generation.fetch_add(1, std::memory_order_relaxed);
+            if (active_gen == 0) active_gen = next_direct_generation.fetch_add(1, std::memory_order_relaxed);
+            if (entries_ok && bind_calendar_direct_side_table(
+                                  side_buf, cluster_count, bound_entries, 0, bound_args, bound_sram, active_gen
+                              )) {
+                std::memcpy(host_calendar + side_off, side_buf.data(), side_bytes);
+                CalendarRangeHeader hdr_bound{};
+                std::memcpy(&hdr_bound, host_calendar, sizeof(hdr_bound));
+                hdr_bound.direct_side_table_generation = active_gen;
+                std::memcpy(host_calendar, &hdr_bound, sizeof(hdr_bound));
+                LOG_INFO(
+                    "A5 calendar direct-run: bound accepted=%u fallback=%u covered_rows=%u interior_edges=%u "
+                    "sram_slots=%zu side_bytes=%u gen=%u",
+                    calendar.direct_accepted_chains, calendar.direct_fallback_chains, calendar.direct_covered_rows,
+                    calendar.direct_interior_edges, bound_sram.size(), side_bytes, active_gen
+                );
+            } else {
+                CalendarRangeHeader hdr_fb{};
+                std::memcpy(&hdr_fb, host_calendar, sizeof(hdr_fb));
+                hdr_fb.direct_side_table_offset = 0;
+                hdr_fb.direct_side_table_bytes = 0;
+                hdr_fb.direct_side_table_version = 0;
+                hdr_fb.direct_side_table_generation = 0;
+                std::memcpy(host_calendar, &hdr_fb, sizeof(hdr_fb));
+                LOG_INFO("A5 calendar direct-run: bind failed -> pre-start fallback to original rows");
+            }
         }
         if (notifications.owner != nullptr) runtime->retain_pending_resource(std::move(notifications.owner));
         runtime->add_pending_metadata(

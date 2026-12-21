@@ -86,6 +86,14 @@ struct RangeCalendarImage {
     bool uses_cluster_input_share{false};
     bool has_task_timing{false};
     std::array<uint32_t, 2> range_worker_end{};
+    std::vector<uint32_t> direct_entry_func_ids;
+    std::vector<uint32_t> direct_phase_global_tasks;
+    std::vector<uint8_t> direct_phase_arg_replicas;
+    std::vector<uint32_t> direct_sram_notify_slots;
+    uint32_t direct_accepted_chains{0};
+    uint32_t direct_fallback_chains{0};
+    uint32_t direct_covered_rows{0};
+    uint32_t direct_interior_edges{0};
 
     template <class T>
     uint32_t allocate(size_t count) {
