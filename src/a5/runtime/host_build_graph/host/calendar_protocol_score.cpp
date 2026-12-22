@@ -19,18 +19,19 @@ namespace simpler::percounter {
 bool evaluate_calendar_protocol(
     const CalendarPhase &phase, uint32_t clusters, const CalendarPlan &plan, const std::vector<CalendarRowCost> &costs,
     const CalendarEventCosts &events, uint64_t *prediction, bool allow_fused_fanins,
-    const range_calendar_detail::PreparedOrdinaryCalendar *prepared
+    const range_calendar_detail::CalendarProtocol *prepared
 ) {
+    CalendarPlanningObserver::record(&CalendarPlanningStats::score);
     using namespace range_calendar_detail;
     // Verify the source placement before constructing its executable rows.
     calendar_detail::Shape shape;
     if (prediction == nullptr || !calendar_detail::describe(phase.tasks, clusters, costs, &shape) ||
         !calendar_detail::validate_calendar_layout(phase.tasks, clusters, shape, plan))
         return false;
-    PreparedOrdinaryCalendar fallback;
+    CalendarProtocol fallback;
     if (prepared == nullptr) prepared = plan.prepared.get();
     if (prepared == nullptr) {
-        if (!prepare_ordinary_calendar(phase, plan, clusters, fallback)) return false;
+        if (!prepare_calendar_protocol(phase, plan, clusters, fallback)) return false;
         prepared = &fallback;
     }
     return calendar_detail::replay_calendar_protocol(

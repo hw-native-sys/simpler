@@ -25,6 +25,7 @@
 #include "host/calendar_cache.h"
 #include "host/calendar_phase_placement.h"
 #include "host/calendar_protocol_score.h"
+#include "calendar_test_builder.h"
 #include "host/calendar_image.h"
 #include "scheduler/argument_replicas.h"
 #include "scheduler/calendar_lane_assembly.h"
@@ -40,20 +41,23 @@ void expect_same_records(const std::vector<Record> &expected, const std::vector<
         EXPECT_EQ(fields(expected[i]), fields(actual[i])) << "record " << i;
 }
 
-void expect_same_image(const RangeCalendarImage &expected, const RangeCalendarImage &actual) {
+void expect_same_image(const CalendarImage &expected, const CalendarImage &actual) {
     ASSERT_EQ(expected.bytes.size(), actual.bytes.size());
     const auto mismatch = std::mismatch(expected.bytes.begin(), expected.bytes.end(), actual.bytes.begin());
     EXPECT_EQ(mismatch.first, expected.bytes.end()) << "source byte " << mismatch.first - expected.bytes.begin();
     EXPECT_EQ(expected.sample_offsets, actual.sample_offsets);
+    EXPECT_EQ(expected.dispatch_stride, actual.dispatch_stride);
+    EXPECT_EQ(expected.dispatch_begin, actual.dispatch_begin);
+    EXPECT_EQ(expected.auxiliary_end, actual.auxiliary_end);
     EXPECT_EQ(expected.barrier_only_completion, actual.barrier_only_completion);
-    EXPECT_EQ(expected.barrier_kinds_offset, actual.barrier_kinds_offset);
-    EXPECT_EQ(expected.barrier_count, actual.barrier_count);
+    EXPECT_EQ(expected.header.barrier_kinds_offset, actual.header.barrier_kinds_offset);
+    EXPECT_EQ(expected.header.barrier_count, actual.header.barrier_count);
     EXPECT_EQ(expected.exclusive_urma_task_count, actual.exclusive_urma_task_count);
     EXPECT_EQ(expected.sync_widths, actual.sync_widths);
     EXPECT_EQ(expected.fanin_slot_count, actual.fanin_slot_count);
     EXPECT_EQ(expected.uses_cluster_input_share, actual.uses_cluster_input_share);
     EXPECT_EQ(expected.has_task_timing, actual.has_task_timing);
-    EXPECT_EQ(expected.range_worker_end, actual.range_worker_end);
+    EXPECT_EQ(expected.active_worker_end, actual.active_worker_end);
     EXPECT_EQ(expected.completion.slot_count, actual.completion.slot_count);
     expect_same_records(expected.completion.tasks, actual.completion.tasks, [](const auto &task) {
         return std::tie(task.slot, task.target, task.defer_bit);
@@ -62,12 +66,10 @@ void expect_same_image(const RangeCalendarImage &expected, const RangeCalendarIm
         return std::tie(patch.offset, patch.kind, patch.index, patch.target, patch.inlined);
     });
     expect_same_records(expected.dispatches, actual.dispatches, [](const auto &patch) {
-        return std::tie(
-            patch.offset, patch.global_task, patch.graph_body, patch.role, patch.replica_stride, patch.inline_wait_index
-        );
+        return std::tie(patch.offset, patch.global_task, patch.role, patch.inline_wait_index);
     });
     expect_same_records(expected.extras, actual.extras, [](const auto &patch) {
-        return std::tie(patch.offset, patch.global_task, patch.graph_body);
+        return std::tie(patch.offset, patch.global_task);
     });
     expect_same_records(expected.fused_fanins, actual.fused_fanins, [](const auto &fanin) {
         return std::tie(fanin.producers, fanin.producer_count, fanin.slot, fanin.credits, fanin.defer_mask);
@@ -86,8 +88,6 @@ protected:
     std::vector<RangeCalendarInput> inputs;
     std::array<SchedulerTaskMetadata, 8> metadata{};
     const SchedulerTaskMetadata *pmu = nullptr;
-    uint64_t outer_plan_uid = next_calendar_plan_uid();
-    CalendarCache cache;
 
     GraphPlanInput graphs() const { return {bodies.data(), bodies.size(), invocations.data(), invocations.size()}; }
 
@@ -126,136 +126,44 @@ protected:
         outer[invocations[0].shell_task_id == 4 ? 5 : 4].inline_completed = true;
         for (size_t i = 0; i < invocations.size(); ++i)
             outer[invocations[i].shell_task_id].graph_invocation = static_cast<int32_t>(i);
-        ASSERT_TRUE(plan_calendar_phases(outer, graphs(), &phases));
+        ASSERT_TRUE(plan_test_calendar(outer, graphs(), &phases));
         for (size_t i = 0; i < inputs.size(); ++i)
             inputs[i].phase = &phases.at(i);
     }
 
-    void check_build(RangeCalendarImage &image) {
-        RangeCalendarImage reference;
-        ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &reference, pmu));
+    OuterCalendarPlan outer_plan;
+    std::shared_ptr<const GraphCalendarPlan> first, second;
+
+    void encode() {
         ASSERT_TRUE(
-            build_cached_range_calendar(inputs, graphs(), outer_count, clusters, &image, pmu, &cache, outer_plan_uid)
+            encode_outer_calendar(phases, {inputs[0].plan, inputs[3].plan}, graphs(), outer_count, clusters, outer_plan)
         );
-        expect_same_image(reference, image);
+        first = encode_graph_calendar(phases[1], *inputs[1].plan, clusters);
+        ASSERT_TRUE(first);
+        second = inputs[2].plan == inputs[1].plan ? first : encode_graph_calendar(phases[2], *inputs[2].plan, clusters);
+        ASSERT_TRUE(second);
     }
 
-    void check_planning_calls(RangeCalendarImage &image, uint64_t expected) {
-        using namespace range_calendar_detail;
-        const auto barriers = barrier_planning_call_counter().load();
-        const auto waits = paced_wait_planning_call_counter().load();
-        ASSERT_TRUE(
-            build_cached_range_calendar(inputs, graphs(), outer_count, clusters, &image, pmu, &cache, outer_plan_uid)
+    bool assemble(CalendarImage &image) const {
+        return assemble_calendar(
+            {{&outer_plan.source, &outer_plan.graph_slots[0].before, -1, inputs[0].sample},
+             {&first->source, &first->body, 0, inputs[1].sample},
+             {&second->source, &second->body, 1, inputs[2].sample},
+             {&outer_plan.source, &outer_plan.tail, -1, inputs[3].sample}},
+            graphs(), outer_count, clusters, &image, pmu
         );
-        EXPECT_EQ(barrier_planning_call_counter().load() - barriers, expected);
-        EXPECT_EQ(paced_wait_planning_call_counter().load() - waits, expected);
-    }
-
-    void replan_phase(size_t index) {
-        auto plan = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(
-            build_static_calendar(phases.at(index).tasks, clusters, {}, plan.get(), {.stable_mix_blocks = true})
-        );
-        inputs.at(index).plan = std::move(plan);
-    }
-
-    void check_miss() {
-        ASSERT_FALSE(cache.range_images.empty());
-        const auto previous = cache.range_images.front();
-        RangeCalendarImage image;
-        ASSERT_NO_FATAL_FAILURE(check_build(image));
-        EXPECT_NE(previous, cache.range_images.front());
-    }
-
-    static std::vector<std::shared_ptr<const CachedRangeCalendar::PhaseTemplate>>
-    templates_for_plan(const CachedRangeCalendar &entry, const CalendarPlan *plan) {
-        std::vector<std::shared_ptr<const CachedRangeCalendar::PhaseTemplate>> matches;
-        for (const auto &[key, value] : entry.templates) {
-            if (plan != nullptr && key.plan_uid == plan->plan_uid) matches.push_back(value);
-        }
-        return matches;
-    }
-
-    static std::shared_ptr<const CachedRangeCalendar::PhaseTemplate>
-    unique_template_for_plan(const CachedRangeCalendar &entry, const CalendarPlan *plan) {
-        auto matches = templates_for_plan(entry, plan);
-        EXPECT_EQ(matches.size(), 1U);
-        return matches.empty() ? nullptr : matches.front();
     }
 };
-
-TEST_F(RangeCalendarCacheTest, RepeatedGraphSinksDrainAtEachPhaseExit) {
-    BodyTaskShape sink{2, false, false, 1, 1};
-    sink.may_defer = true;
-    const int32_t offsets[]{0, 0};
-    ASSERT_EQ(
-        build_graph_template(&sink, 1, offsets, nullptr, 0, clusters * PLATFORM_CORES_PER_BLOCKDIM, &bodies[0]).status,
-        TemplateStatus::OK
-    );
-    rebuild_phases();
-    for (size_t i = 0; i < phases.size(); ++i) {
-        auto plan = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(build_static_calendar(phases[i].tasks, clusters, {}, plan.get()));
-        inputs[i] = {&phases[i], plan, false};
-    }
-    std::shared_ptr<const RangeCalendarImage> retained;
-    for (int i = 0; i < 2; ++i) {
-        RangeCalendarImage image;
-        ASSERT_NO_FATAL_FAILURE(check_build(image));
-        ASSERT_EQ(cache.range_images.size(), 1U);
-        if (i == 0) retained = cache.range_images.front()->image;
-        ASSERT_TRUE(retained);
-        ASSERT_EQ(cache.range_images.front()->image, retained);
-        EXPECT_EQ(image.exclusive_urma_task_count, 2U);
-        unsigned sinks = 0;
-        for (const auto &extra : image.extras) {
-            if (!extra.graph_body) continue;
-            ++sinks;
-            EXPECT_EQ(
-                image.load<CalendarExecutionExtra>(extra.offset).may_defer,
-                CALENDAR_MAY_DEFER | CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW
-            );
-            EXPECT_FALSE(image.barrier_only_completion[extra.global_task]);
-            EXPECT_TRUE(std::any_of(image.waits.begin(), image.waits.end(), [&](const auto &wait) {
-                return wait.kind == RangeCalendarImage::WaitKind::COMPLETION && wait.index == extra.global_task;
-            }));
-        }
-        EXPECT_EQ(sinks, 2U);
-
-        const auto header = image.load<CalendarRangeHeader>(0);
-        image.bytes.resize(header.execution_bytes);
-        std::array<unsigned, 2> exits{};
-        for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
-            ASSERT_TRUE(assemble_calendar_lane(reinterpret_cast<uint8_t *>(image.bytes.data()), header, worker));
-            const auto lane = image.load<CalendarLane>(header.lanes_offset + worker * sizeof(CalendarLane));
-            for (uint32_t j = 0; j < lane.row_count; ++j) {
-                const auto row = image.load<CalendarExecutionRow>(lane.rows_offset + j * sizeof(CalendarExecutionRow));
-                if (!calendar_row_is_sync_all(row.flags) || row.wait_count == 0) continue;
-                ASSERT_GT(row.mix_delta, 0U);
-                const auto invocation = phases.at(row.mix_delta - 1).invocation;
-                if (invocation < 0) continue;
-                ++exits.at(invocation);
-                ASSERT_EQ(row.wait_count, 1U);
-                EXPECT_TRUE(std::any_of(image.waits.begin(), image.waits.end(), [&](const auto &wait) {
-                    return wait.offset == row.dispatch_and_barriers &&
-                           wait.kind == RangeCalendarImage::WaitKind::COMPLETION &&
-                           wait.index == outer_count + invocation;
-                }));
-            }
-        }
-        EXPECT_EQ(exits, (std::array<unsigned, 2>{1, 1}));
-    }
-}
 
 struct BindTables {
     PercounterControl control{};
     std::array<PercounterCounter, 20> counters{};
 };
 
-void check_bind(RangeCalendarImage &reference, RangeCalendarImage &cached, uint32_t run) {
+void check_bind(CalendarImage &reference, CalendarImage &cached, uint32_t run) {
     BindTables reference_host{}, cached_host{};
     PercounterLayout layout{};
-    layout.task_count = reference.completion.tasks.size();
+    layout.task_count = reference.task_count;
     const uint32_t first = run % 2;
     ASSERT_LE(first + layout.task_count, reference_host.counters.size());
     layout.control_offset = offsetof(BindTables, control);
@@ -271,11 +179,11 @@ void check_bind(RangeCalendarImage &reference, RangeCalendarImage &cached, uint3
         counter.prefetch = {64 * run, 64, 128};
     }
     cached_host = reference_host;
-    std::vector<uint64_t> notifications(reference.load<CalendarRangeHeader>(0).notify_slots_count);
+    std::vector<uint64_t> notifications(reference.load<CalendarHeader>(0).notify_slots_count);
     for (size_t i = 0; i < notifications.size(); ++i)
         notifications[i] = base + i * 32;
-    ASSERT_TRUE(bind_range_calendar(reference, layout, &reference_host, notifications));
-    ASSERT_TRUE(bind_range_calendar(cached, layout, &cached_host, notifications));
+    ASSERT_TRUE(bind_calendar(reference, layout, &reference_host, notifications));
+    ASSERT_TRUE(bind_calendar(cached, layout, &cached_host, notifications));
     expect_same_image(reference, cached);
     EXPECT_EQ(cached_host.control.args_dump_offset, first * 0x80U);
     for (size_t role = 0; role < 3; ++role)
@@ -289,645 +197,330 @@ void check_bind(RangeCalendarImage &reference, RangeCalendarImage &cached, uint3
     }
 }
 
-TEST_F(RangeCalendarCacheTest, RejectsDifferentTaskCountsBeforeCopyingOrReusingATemplate) {
-    RangeCalendarImage image;
-    ASSERT_NO_FATAL_FAILURE(check_build(image));
-    ASSERT_EQ(cache.range_images.size(), 1U);
-    const auto original = cache.range_images.front();
-    const auto build = [&](uint32_t count, uint64_t uid, RangeCalendarImage &out) {
-        return build_cached_range_calendar(inputs, graphs(), count, clusters, &out, pmu, &cache, uid);
-    };
-    RangeCalendarImage rejected;
-    // Different outer storage size, even though every phase still fits its plan.
-    ASSERT_FALSE(build(outer_count + 1, outer_plan_uid, rejected));
-    EXPECT_TRUE(rejected.bytes.empty());
-    ASSERT_TRUE(build(outer_count, outer_plan_uid + 1, image));
-    ASSERT_EQ(cache.range_images.size(), 2U);
-    ASSERT_NE(cache.range_images.front(), original);
-    ASSERT_FALSE(build(outer_count + 1, outer_plan_uid, rejected));
-    EXPECT_TRUE(rejected.bytes.empty());
-
-    // Inline completion reduces the first phase's task count without shrinking the outer table.
-    outer[0].inline_completed = true;
-    ASSERT_TRUE(plan_calendar_phases(outer, graphs(), &phases));
-    ASSERT_EQ(phases.size(), inputs.size());
-    for (size_t i = 0; i < phases.size(); ++i)
-        inputs[i].phase = &phases[i];
-    ASSERT_FALSE(inputs[0].plan->waits.has_dimensions(inputs[0].plan->rows.size(), phases[0].tasks.size()));
-    ASSERT_FALSE(build(outer_count, outer_plan_uid, rejected));
-    ASSERT_FALSE(build(outer_count, 0, rejected));
-    EXPECT_TRUE(rejected.bytes.empty());
-    ASSERT_EQ(cache.range_images.size(), 2U);
-    ASSERT_NO_FATAL_FAILURE(rebuild_phases());
-    ASSERT_NO_FATAL_FAILURE(check_build(image));
-    EXPECT_EQ(cache.range_images.front(), original);
-}
-
-TEST_F(RangeCalendarCacheTest, RebindsImmutableImagesWithCurrentNotificationsAndAddresses) {
-    pmu = metadata.data();
-    phases.back().tasks.front().timing_slot = 1;
-    replan_phase(3);
-    RangeCalendarImage image;
-    ASSERT_NO_FATAL_FAILURE(check_build(image));
-    ASSERT_FALSE(image.waits.empty());
-    ASSERT_FALSE(image.fused_fanins.empty());
-    ASSERT_GT(image.barrier_count, 0U);
-    EXPECT_NE(image.load<CalendarRangeHeader>(0).bootstrap_lane_cut, 0U);
-    ASSERT_EQ(cache.range_images.size(), 1U);
-    const auto retained = cache.range_images.front()->image;
-    auto reference = image;
-    check_bind(reference, image, 0);
-    const auto first_bytes = image.bytes;
-
+TEST_F(RangeCalendarCacheTest, RepeatedGraphSinksDrainAtEachPhaseExit) {
+    BodyTaskShape sink{2, false, false, 1, 1};
+    sink.may_defer = true;
+    const int32_t offsets[]{0, 0};
+    ASSERT_EQ(
+        build_graph_template(&sink, 1, offsets, nullptr, 0, clusters * PLATFORM_CORES_PER_BLOCKDIM, &bodies[0]).status,
+        TemplateStatus::OK
+    );
     rebuild_phases();
-    phases.back().tasks.front().timing_slot = 1;
-    ASSERT_NO_FATAL_FAILURE(check_planning_calls(image, 0));
-    ASSERT_EQ(cache.range_images.size(), 1U);
-    EXPECT_EQ(cache.range_images.front()->image, retained);
-    ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &reference, pmu));
-    check_bind(reference, image, 1);
-    EXPECT_NE(first_bytes, image.bytes);
-    EXPECT_NE(retained->bytes, image.bytes);
-}
-
-TEST_F(RangeCalendarCacheTest, PlanSwitchRetainsUnchangedEmittedTemplates) {
-    RangeCalendarImage image;
-    ASSERT_NO_FATAL_FAILURE(check_build(image));
-    const auto initial = cache.range_images.front();
-    // The first block of the second MIX kernel holds its cluster longer.
-    auto replacement = std::make_shared<CalendarPlan>();
-    std::vector<CalendarRowCost> costs(inputs[2].plan->rows.size());
-    costs[6].occupancy_cycles = 100;
-    ASSERT_TRUE(
-        build_static_calendar(phases[2].tasks, clusters, costs, replacement.get(), {.stable_mix_blocks = true})
-    );
-    inputs[2].plan = replacement;
-    ASSERT_NO_FATAL_FAILURE(check_miss());
-    const auto current = cache.range_images.front();
-    EXPECT_NE(initial->image->bytes, current->image->bytes);
-    for (size_t i : {0U, 1U, 3U}) {
-        auto plan = inputs[i].plan.get();
-        EXPECT_EQ(unique_template_for_plan(*initial, plan), unique_template_for_plan(*current, plan));
-    }
-    EXPECT_NE(
-        unique_template_for_plan(*current, replacement.get()), unique_template_for_plan(*current, inputs[1].plan.get())
-    );
-    inputs[2].plan = inputs[1].plan;
-    ASSERT_NO_FATAL_FAILURE(check_build(image));
-    EXPECT_EQ(cache.range_images.front(), initial);
-}
-
-TEST_F(RangeCalendarCacheTest, SamplingSkipsFullImageCacheWhileRetainingReusablePhaseTemplates) {
-    // Warm up a stable unsampled image first.
-    RangeCalendarImage warm_image;
-    ASSERT_NO_FATAL_FAILURE(check_build(warm_image));
-    ASSERT_EQ(cache.range_images.size(), 1U);
-    const auto warm_entry = cache.range_images.front();
-
-    // Eight consecutive sampled binds with newly created training plans must
-    // match build_range_calendar (including sample_offsets) without admitting
-    // one-shot sampled images or evicting warm_entry from range_images.
-    std::shared_ptr<CalendarPlan> latest_plan;
-    for (uint32_t attempt = 0; attempt < CalendarCache::max_range_images + 2; ++attempt) {
-        auto training_plan = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(
-            build_static_calendar(phases[1].tasks, clusters, {}, training_plan.get(), {.stable_mix_blocks = true})
-        );
-        inputs[1].plan = training_plan;
-        inputs[1].sample = true;
-        RangeCalendarImage sampled_image;
-        ASSERT_NO_FATAL_FAILURE(check_build(sampled_image));
-        EXPECT_NE(sampled_image.sample_offsets[1], 0U);
-        ASSERT_EQ(cache.range_images.size(), 1U);
-        EXPECT_EQ(cache.range_images.front(), warm_entry);
-        latest_plan = std::move(training_plan);
-    }
-
-    // The template prepared for latest_plan during the sampled bind is retained
-    // in cache.phase_templates and reused directly by the next unsampled bind,
-    // while dropped earlier training plans were purged automatically.
-    const auto pool_it =
-        std::find_if(cache.phase_templates.begin(), cache.phase_templates.end(), [&](const auto &item) {
-            return item != nullptr && item->key.plan_uid == latest_plan->plan_uid;
-        });
-    ASSERT_NE(pool_it, cache.phase_templates.end());
-    const auto pooled_template = *pool_it;
-    // Earlier iterations' dropped training plans were already pruned on subsequent
-    // builds; only the final dropped attempt (released after the last check_build)
-    // can still be awaiting pruning before the next bind.
-    EXPECT_LE(cache.phase_templates.size(), 5U);
-
-    inputs[1].sample = false;
-    ASSERT_NO_FATAL_FAILURE(check_miss());
-    ASSERT_EQ(cache.range_images.size(), 2U);
-    EXPECT_EQ(unique_template_for_plan(*cache.range_images.front(), latest_plan.get()), pooled_template);
-    EXPECT_EQ(cache.range_images.back(), warm_entry);
-    EXPECT_TRUE(std::none_of(cache.phase_templates.begin(), cache.phase_templates.end(), [](const auto &item) {
-        return item == nullptr || item->owner_plan.expired();
-    }));
-}
-
-TEST_F(RangeCalendarCacheTest, SamplingPmuAndTaskTimingSelectMatchingImages) {
-    RangeCalendarImage image;
-    ASSERT_NO_FATAL_FAILURE(check_build(image));
-    const auto uninstrumented = cache.range_images.front();
-    inputs[1].sample = true;
-    ASSERT_NO_FATAL_FAILURE(check_build(image));
-    EXPECT_NE(image.sample_offsets[1], 0U);
-    ASSERT_EQ(cache.range_images.size(), 1U);
-    EXPECT_EQ(cache.range_images.front(), uninstrumented);
-    inputs[1].sample = false;
-    ASSERT_NO_FATAL_FAILURE(check_build(image));
-    EXPECT_EQ(cache.range_images.front(), uninstrumented);
-
-    // Toggling PMU keeps all plan_uids unchanged and reuses cached PhaseTemplates
-    // with zero barrier/wait planning calls while emitting a distinct RangeCalendarImage.
-    pmu = metadata.data();
-    RangeCalendarImage pmu_cached;
-    ASSERT_NO_FATAL_FAILURE(check_planning_calls(pmu_cached, 0));
-    ASSERT_EQ(cache.range_images.size(), 2U);
-    EXPECT_NE(cache.range_images.front(), uninstrumented);
-    RangeCalendarImage pmu_reference;
-    ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &pmu_reference, pmu));
-    expect_same_image(pmu_reference, pmu_cached);
-
-    metadata[0].active_mask = lane_mask_from_active_mask(1);
-    outer_plan_uid = next_calendar_plan_uid();
-    check_miss();
-    metadata[0].kernel_ids[0] = 171;
-    outer_plan_uid = next_calendar_plan_uid();
-    check_miss();
-    bodies[0].tasks[0].kernel_ids[2] = 63;
-    ASSERT_NO_FATAL_FAILURE(replan_phase(1));
-    inputs[2].plan = inputs[1].plan;
-    check_miss();
-    metadata[0].kernel_ids[0] = UINT16_MAX;
-    outer_plan_uid = next_calendar_plan_uid();
-    EXPECT_FALSE(
-        build_cached_range_calendar(inputs, graphs(), outer_count, clusters, &image, pmu, &cache, outer_plan_uid)
-    );
-    metadata[0].kernel_ids[0] = 171;
-    phases[0].tasks[0].timing_slot = 3;
-    ASSERT_NO_FATAL_FAILURE(replan_phase(0));
-    outer_plan_uid = next_calendar_plan_uid();
-    check_miss();
-    EXPECT_TRUE(cache.range_images.front()->image->has_task_timing);
-}
-
-TEST_F(RangeCalendarCacheTest, RedundantOuterDependencyHitsWhileIntraPhaseChangeReusesOtherTemplates) {
-    RangeCalendarImage image;
-    ASSERT_NO_FATAL_FAILURE(check_build(image));
-    const auto initial = cache.range_images.front();
-    // A redundant inter-phase edge on the tail under the same outer_plan_uid hits directly.
-    outer_fanins.back() = {4, 6};
-    rebuild_phases();
-    ASSERT_NO_FATAL_FAILURE(check_build(image));
-    EXPECT_EQ(initial, cache.range_images.front());
-
-    // Changing an intra-phase dependency in phase 0 (new outer_plan_uid and phase-0 plan)
-    // misses the full image while reusing unchanged phase templates with only 1 phase replanned.
-    outer_fanins[3] = {0, 2};
-    rebuild_phases();
-    ASSERT_NO_FATAL_FAILURE(replan_phase(0));
-    outer_plan_uid = next_calendar_plan_uid();
-    ASSERT_NO_FATAL_FAILURE(check_planning_calls(image, 1));
-    RangeCalendarImage reference;
-    ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &reference, pmu));
-    expect_same_image(reference, image);
-    const auto current = cache.range_images.front();
-    EXPECT_NE(initial, current);
-    for (size_t i : {1U, 3U}) {
-        auto plan = inputs[i].plan.get();
-        EXPECT_EQ(unique_template_for_plan(*initial, plan), unique_template_for_plan(*current, plan));
-    }
-    EXPECT_NE(
-        unique_template_for_plan(*initial, initial->plans.front().get()),
-        unique_template_for_plan(*current, inputs[0].plan.get())
-    );
-    ASSERT_NO_FATAL_FAILURE(check_build(image));
-    EXPECT_EQ(current, cache.range_images.front());
-}
-
-TEST_F(RangeCalendarCacheTest, InvocationMappingAndPhysicalTaskNumberingSelectMatchingImages) {
-    RangeCalendarImage image;
-    ASSERT_NO_FATAL_FAILURE(check_build(image));
-    invocations[0].shell_task_id = 5;
-    rebuild_phases();
-    outer_plan_uid = next_calendar_plan_uid();
-    check_miss();
-    invocations[1].template_index = 1;
-    ASSERT_NO_FATAL_FAILURE(replan_phase(2));
-    check_miss();
-    bodies[1].tasks[1].prefetch = {512, 256, 192};
-    ASSERT_NO_FATAL_FAILURE(replan_phase(2));
-    check_miss();
-    ++outer_count;
-    outer_plan_uid = next_calendar_plan_uid();
-    check_miss();
-    // A different cluster count also invalidates the old placement.
-    EXPECT_FALSE(
-        build_cached_range_calendar(inputs, graphs(), outer_count, clusters + 1, &image, pmu, &cache, outer_plan_uid)
-    );
-    ++clusters;
-    for (auto &input : inputs) {
+    for (size_t i = 0; i < phases.size(); ++i) {
         auto plan = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(build_static_calendar(input.phase->tasks, clusters, {}, plan.get()));
-        input.plan = plan;
+        ASSERT_TRUE(build_static_calendar(phases[i].tasks, clusters, {}, plan.get()));
+        inputs[i] = {&phases[i], plan, false};
     }
-    check_miss();
+    inputs[2].plan = inputs[1].plan;
+    ASSERT_NO_FATAL_FAILURE(encode());
+    ASSERT_EQ(first, second);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        CalendarImage image;
+        ASSERT_TRUE(assemble(image));
+        EXPECT_EQ(image.exclusive_urma_task_count, 2U);
+        const auto &h = image.header;
+        BindTables tables{};
+        PercounterLayout layout{};
+        layout.task_count = image.task_count;
+        layout.control_offset = offsetof(BindTables, control);
+        layout.counters_offset = offsetof(BindTables, counters);
+        ASSERT_LE(layout.task_count, tables.counters.size());
+        std::vector<uint64_t> notifications(h.notify_slots_count);
+        for (size_t i = 0; i < notifications.size(); ++i)
+            notifications[i] = 0x1000 + 32 * i;
+        ASSERT_TRUE(bind_calendar(image, layout, &tables, notifications));
+        std::vector<uint8_t> storage(h.execution_bytes + 127, 0xa5);
+        auto *base = reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(storage.data()) + 127) & ~uintptr_t{127});
+        std::memcpy(base, image.bytes.data(), h.source_bytes);
+        const auto &wire = *reinterpret_cast<const CalendarHeader *>(base);
+        uint32_t cursor = 0;
+        for (uint32_t inv = 0; inv < 2; ++inv) {
+            const auto end = inv == 0 ? 2u : h.span_count;
+            ASSERT_TRUE(
+                relocate_calendar_completion(wire, tables.counters.data(), layout.task_count, 0, cursor, inv + 1, end)
+            );
+            const auto writer = test_graph_writer(base, inv, tables.counters.data(), image.body_bases[inv]);
+            ASSERT_TRUE(test_write_graph(writer));
+            ASSERT_EQ(writer.graph.exit_count, 1U);
+            const auto *extra =
+                reinterpret_cast<const CalendarExecutionExtra *>(base + writer.graph.auxiliary + writer.task(0).extra);
+            EXPECT_EQ(extra->task_id, outer_count + inv);
+            EXPECT_EQ(extra->may_defer, CALENDAR_MAY_DEFER | CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW);
+            ASSERT_NE(tables.counters[extra->task_id].completion_notify_address, 0U);
+        }
+        std::array<unsigned, 2> exits{};
+        for (uint32_t worker = 0; worker < h.worker_count; ++worker) {
+            ASSERT_TRUE(assemble_calendar_lane(base, wire, worker));
+            const auto lane = image.load<CalendarLane>(h.lanes_offset + worker * sizeof(CalendarLane));
+            const auto *rows = reinterpret_cast<const CalendarExecutionRow *>(base + lane.rows_offset);
+            for (uint32_t j = 0; j < lane.row_count; ++j) {
+                const auto &row = rows[j];
+                if (!calendar_row_is_sync_all(row.flags) || row.wait_count == 0) continue;
+                ASSERT_GT(row.mix_delta, 0U);
+                const auto invocation = phases.at(row.mix_delta - 1).invocation;
+                if (invocation < 0) continue;
+                ++exits.at(invocation);
+                ASSERT_EQ(row.wait_count, 1U);
+                const auto &binding = calendar_graph_binding(wire, invocation);
+                ASSERT_EQ(row.dispatch_and_barriers, binding.auxiliary);
+                const auto wait = *reinterpret_cast<const CalendarWait *>(base + row.dispatch_and_barriers);
+                const auto id = outer_count + invocation;
+                EXPECT_EQ(wait.read_cmd, tables.counters[id].completion_notify_address | CALENDAR_WAIT_DEFER);
+                EXPECT_EQ(wait.target >> 32, id);
+            }
+        }
+        EXPECT_EQ(exits, (std::array<unsigned, 2>{1, 1}));
+    }
 }
 
-TEST_F(RangeCalendarCacheTest, ChangingBodySizeMovesLaterInvocationWithoutReplacingItsTemplate) {
+TEST_F(RangeCalendarCacheTest, DirectAssemblyAfterReleasingSchedulingStorage) {
+    ASSERT_NO_FATAL_FAILURE(encode());
+    CalendarImage reference;
+    ASSERT_TRUE(build_calendar(inputs, graphs(), outer_count, clusters, &reference));
+    ASSERT_GT(reference.fusion_counts[2] + reference.fusion_counts[3] + reference.fusion_counts[4], 0U);
+    ASSERT_GT(reference.header.barrier_count, 0U);
+    const auto initial = reference.load<CalendarHeader>(0);
+    EXPECT_NE(initial.bootstrap_lane_cut, 0U);
+    phases.clear();
+    for (auto &input : inputs)
+        input = {};
+    const auto barriers = range_calendar_detail::barrier_planning_call_counter().load();
+    const auto waits = range_calendar_detail::paced_wait_planning_call_counter().load();
+    for (uint32_t run = 0; run < 2; ++run) {
+        CalendarImage image;
+        ASSERT_TRUE(assemble(image));
+        expect_same_image(reference, image);
+        auto other = reference;
+        check_bind(other, image, run);
+    }
+    inputs[2].sample = true;
+    pmu = metadata.data();
+    CalendarImage sampled;
+    ASSERT_TRUE(assemble(sampled));
+    ASSERT_EQ(sampled.sample_offsets.size(), 4u);
+    EXPECT_NE(sampled.sample_offsets[2], 0U);
+    EXPECT_EQ(sampled.sample_offsets[1], 0U);
+    EXPECT_NE(sampled.load<CalendarHeader>(0).has_samples, 0U);
+    EXPECT_EQ(barriers, range_calendar_detail::barrier_planning_call_counter().load());
+    EXPECT_EQ(waits, range_calendar_detail::paced_wait_planning_call_counter().load());
+}
+
+TEST_F(RangeCalendarCacheTest, ConcurrentCallsShareOnlyReadOnlyRows) {
+    ASSERT_NO_FATAL_FAILURE(encode());
+    std::promise<void> start;
+    auto gate = start.get_future().share();
+    const auto call = [&] {
+        CalendarImage image;
+        gate.wait();
+        EXPECT_TRUE(assemble(image));
+        return image;
+    };
+    auto a = std::async(std::launch::async, call);
+    auto b = std::async(std::launch::async, call);
+    start.set_value();
+    auto x = a.get();
+    auto y = b.get();
+    ASSERT_NE(x.bytes.data(), y.bytes.data());
+    expect_same_image(x, y);
+    x.bytes[0] = std::byte{0};
+    EXPECT_NE(x.bytes[0], y.bytes[0]);
+}
+
+TEST_F(RangeCalendarCacheTest, ChangingBodySizeMovesLaterInvocationWithoutReplacingItsRows) {
     invocations[1].template_index = 1;
-    RangeCalendarImage image;
-    ASSERT_NO_FATAL_FAILURE(check_build(image));
-    auto second_template = unique_template_for_plan(*cache.range_images.front(), inputs[2].plan.get());
+    ASSERT_NO_FATAL_FAILURE(encode());
+    const auto retained = second;
+    CalendarImage image;
+    ASSERT_TRUE(assemble(image));
     const auto old_body_size = bodies[0].tasks.size();
     // Appending a consumer turns the deferred sink into an internal task.
-    auto &first = bodies[0];
-    first.tasks.back().sink = false;
-    auto last = first.tasks.back();
+    auto &changed = bodies[0];
+    changed.tasks.back().sink = false;
+    auto last = changed.tasks.back();
     last.may_defer = false;
     last.sink = true;
-    first.tasks.push_back(last);
-    first.fanin_indices.push_back(static_cast<int32_t>(old_body_size - 1));
-    first.fanin_offsets.push_back(static_cast<int32_t>(first.fanin_indices.size()));
-    ++first.executable_blocks;
+    changed.tasks.push_back(last);
+    changed.fanin_indices.push_back(static_cast<int32_t>(old_body_size - 1));
+    changed.fanin_offsets.push_back(static_cast<int32_t>(changed.fanin_indices.size()));
+    ++changed.executable_blocks;
     rebuild_phases();
     auto plan = std::make_shared<CalendarPlan>();
     ASSERT_TRUE(build_static_calendar(phases[1].tasks, clusters, {}, plan.get(), {.stable_mix_blocks = true}));
     inputs[1].plan = plan;
-    ASSERT_NO_FATAL_FAILURE(check_miss());
-    const auto current = cache.range_images.front();
-    EXPECT_EQ(unique_template_for_plan(*current, inputs[2].plan.get()), second_template);
-    const size_t second_phase = phases.front().tasks.size() + first.tasks.size();
-    EXPECT_EQ(current->image->extras.at(second_phase).global_task, outer_count + old_body_size + 1);
+
+    first = encode_graph_calendar(phases[1], *plan, clusters);
+    ASSERT_TRUE(first);
+    const auto before = range_calendar_detail::barrier_planning_call_counter().load();
+    ASSERT_TRUE(assemble(image));
+    EXPECT_EQ(second, retained);
+    const uint32_t global = outer_count + old_body_size + 1;
+    const auto g = image.load<CalendarGraphBinding>(image.header.patch_offset + sizeof(CalendarGraphBinding));
+    const auto task = image.load<CalendarGraphTask>(g.tasks + sizeof(CalendarGraphTask));
+    EXPECT_NE(task.bindings[0], UINT32_MAX);
+    EXPECT_GE(g.bindings, image.header.source_bytes);
+    EXPECT_GE(g.auxiliary, image.header.source_bytes);
+    EXPECT_EQ(image.task_count, global + g.task_count);
+    const auto range =
+        image.load<CalendarCompletionRange>(image.header.completion_ranges + 2 * sizeof(CalendarCompletionRange));
+    EXPECT_EQ(range.task_base, global);
+    EXPECT_EQ(before, range_calendar_detail::barrier_planning_call_counter().load());
+}
+
+TEST_F(RangeCalendarCacheTest, RepeatedBodySharesLocalTablesButOwnsDeviceOutputs) {
+    ASSERT_NO_FATAL_FAILURE(encode());
+    const auto &source = outer_plan.source;
+    ASSERT_NE(source.ordinary, nullptr);
+    const auto &outer = *source.ordinary;
+    ASSERT_FALSE(outer.bindings.dispatches.empty());
+    EXPECT_TRUE(source.fusions.empty());
+    EXPECT_TRUE(source.waits.empty());
+    const std::vector<CalendarSelection> selected{
+        {&source, &outer_plan.graph_slots[0].before, -1},
+        {&first->source, &first->body, 0},
+        {&second->source, &second->body, 1, false, 1},
+        {&source, &outer_plan.tail, -1}
+    };
+    CalendarUpload upload;
+    CalendarImage image;
+    ASSERT_TRUE(layout_calendar(selected, graphs(), outer_count, clusters, outer, false, upload, image));
+    const auto &h = image.header;
+    ASSERT_EQ(h.span_count, 4U);
+    image.bytes.resize(h.source_bytes);
+    ASSERT_TRUE(write_calendar(selected, graphs(), upload, image, nullptr));
+    EXPECT_EQ(image.fixed, &outer.bindings);
+    EXPECT_TRUE(image.dispatches.empty());
+    EXPECT_TRUE(image.waits.empty());
+    EXPECT_TRUE(image.extras.empty());
+    EXPECT_EQ(image.bindings().completion.tasks.size(), outer_count);
+    const auto left = image.load<CalendarSpanRecord>(h.span_offset + sizeof(CalendarSpanRecord));
+    const auto right = image.load<CalendarSpanRecord>(h.span_offset + 2 * sizeof(CalendarSpanRecord));
+    EXPECT_EQ(left.slices_offset, right.slices_offset);
+    EXPECT_EQ(left.rows_offset, right.rows_offset);
+    EXPECT_NE(left.binding_offset, right.binding_offset);
+    EXPECT_EQ(image.task_count, outer_count + 2 * bodies[0].tasks.size());
+    ASSERT_FALSE(first->source.graph_tasks.empty());
+    EXPECT_TRUE(first->source.tasks.empty());
+    EXPECT_TRUE(first->source.waits.empty());
+    EXPECT_TRUE(first->source.members.empty());
+    const auto a = image.load<CalendarGraphBinding>(h.patch_offset);
+    const auto b = image.load<CalendarGraphBinding>(h.patch_offset + sizeof(CalendarGraphBinding));
+    ASSERT_EQ(a.tasks, b.tasks);
+    ASSERT_EQ(a.waits, b.waits);
+    ASSERT_EQ(a.exits, b.exits);
+    EXPECT_GE(a.bindings, h.source_bytes);
+    EXPECT_LE(a.bindings + a.binding_count * sizeof(CalendarDispatch), b.bindings);
+    EXPECT_LE(a.auxiliary + a.auxiliary_bytes, b.auxiliary);
+    EXPECT_LE(b.auxiliary + b.auxiliary_bytes, h.execution_bytes);
+    for (const auto &patch : image.bindings().dispatches)
+        EXPECT_LT(patch.global_task, outer_count);
+}
+
+TEST_F(RangeCalendarCacheTest, MixedHitBindsEveryReplicaAndClearsOnlyUnusedSlots) {
+    ASSERT_NO_FATAL_FAILURE(encode());
+    const auto &outer = *outer_plan.source.ordinary;
+    auto selected = outer_plan.sequence;
+    ASSERT_EQ(selected.size(), 4u);
+    selected[1] = {&first->source, &first->body, 0};
+    selected[2] = {&first->source, &first->body, 1, false, 1};
+    CalendarUpload upload;
+    CalendarImage image;
+    ASSERT_TRUE(layout_calendar(selected, graphs(), outer_count, clusters, outer, false, upload, image));
+    ASSERT_TRUE(image.sample_offsets.empty());
+    ASSERT_TRUE(outer_plan.source.tasks.empty());
+    EXPECT_EQ(image.active_slices, outer.resources.active_slices + 2 * first->body.active_lanes);
+    EXPECT_EQ(image.header.barrier_count, outer.resources.barriers + 2 * first->body.barrier_count);
+    EXPECT_EQ(image.fanin_slots, outer.resources.fanins + 2 * first->body.fanin_count);
+    EXPECT_EQ(upload.spans[1].references, 2U);
+    EXPECT_EQ(upload.spans[2].references, 0U);
+    EXPECT_EQ(outer_plan.sequence[1].span, nullptr);
+    EXPECT_EQ(outer_plan.sequence[2].span, nullptr);
+
+    constexpr auto poison = std::byte{0xa5};
+    image.bytes.assign(image.header.source_bytes, poison);
+    ASSERT_TRUE(write_calendar(selected, graphs(), upload, image, nullptr));
+    const auto &bindings = image.bindings();
+    std::vector<bool> occupied(bindings.dispatch_stride / sizeof(CalendarDispatch));
+    for (const auto &d : bindings.dispatches) {
+        const auto slot = (d.offset - bindings.dispatch_begin) / sizeof(CalendarDispatch);
+        ASSERT_LT(slot, occupied.size());
+        EXPECT_FALSE(occupied[slot]);
+        occupied[slot] = true;
+    }
+    ASSERT_NE(std::count(occupied.begin(), occupied.end(), false), 0);
+    for (uint32_t r = 0; r < CALENDAR_DISPATCH_REPLICAS; ++r) {
+        const auto base = bindings.dispatch_begin + r * bindings.dispatch_stride;
+        for (size_t slot = 0; slot < occupied.size(); ++slot) {
+            const auto *record = image.data() + base + slot * sizeof(CalendarDispatch);
+            const auto value = occupied[slot] ? poison : std::byte{};
+            EXPECT_EQ(std::count(record, record + sizeof(CalendarDispatch), value), sizeof(CalendarDispatch));
+        }
+    }
+
+    CalendarImage reference;
+    ASSERT_TRUE(assemble(reference));
+    BindTables tables{}, reference_tables{};
+    PercounterLayout layout{};
+    layout.task_count = image.task_count;
+    layout.control_offset = offsetof(BindTables, control);
+    layout.counters_offset = offsetof(BindTables, counters);
+    ASSERT_LE(layout.task_count, tables.counters.size());
+    std::vector<uint64_t> notifications(image.header.notify_slots_count);
+    for (size_t i = 0; i < notifications.size(); ++i)
+        notifications[i] = 0x1000 + i * 32;
+    ASSERT_TRUE(bind_calendar(image, layout, &tables, notifications));
+    ASSERT_TRUE(bind_calendar(reference, layout, &reference_tables, notifications));
+    const auto first_byte = bindings.dispatch_begin;
+    const auto bytes = bindings.dispatch_stride * CALENDAR_DISPATCH_REPLICAS;
+    EXPECT_EQ(std::memcmp(image.data() + first_byte, reference.data() + first_byte, bytes), 0);
+
+    // Per-call limits are still validated even though the offsets were checked at publication.
+    image.header.outer_stride += sizeof(CalendarDispatchLine);
+    EXPECT_FALSE(bind_calendar(image, layout, &tables, notifications));
+    image.header.outer_stride = bindings.dispatch_stride;
+    image.header.graph_output_end = image.header.dispatch_offset;
+    EXPECT_FALSE(bind_calendar(image, layout, &tables, notifications));
 }
 
 TEST_F(RangeCalendarCacheTest, SingleGraphPublishesInitialInvocationWithoutExtraBoundaries) {
     const GraphInvocationInput invocation{0, 0};
     const GraphPlanInput single{bodies.data(), 1, &invocation, 1};
     const std::vector<RangeCalendarInput> selected{inputs[1]};
-    RangeCalendarImage reference;
-    ASSERT_TRUE(build_range_calendar(selected, single, 1, clusters, &reference));
-    const auto header = reference.load<CalendarRangeHeader>(0);
+    CalendarImage reference;
+    ASSERT_TRUE(build_calendar(selected, single, 1, clusters, &reference));
+    const auto header = reference.load<CalendarHeader>(0);
     ASSERT_EQ(header.boundary_count, 0U);
     ASSERT_EQ(header.initial_graph_invocation, 1U);
     ASSERT_NE(header.graph_order_offset, 0U);
-    const uint64_t single_outer_uid = next_calendar_plan_uid();
+    auto plan = encode_graph_calendar(phases[1], *inputs[1].plan, clusters);
+    ASSERT_TRUE(plan);
     for (uint32_t run = 0; run < 2; ++run) {
-        RangeCalendarImage actual;
-        ASSERT_TRUE(
-            build_cached_range_calendar(selected, single, 1, clusters, &actual, nullptr, &cache, single_outer_uid)
-        );
+        CalendarImage actual;
+        ASSERT_TRUE(assemble_calendar({{&plan->source, &plan->body, 0}}, single, 1, clusters, &actual));
         expect_same_image(reference, actual);
         auto bound = reference;
         check_bind(bound, actual, run);
-        EXPECT_NE(actual.load<CalendarRangeHeader>(0).progress_notify, 0U);
-    }
-    EXPECT_EQ(cache.range_images.size(), 1U);
-}
-
-TEST_F(RangeCalendarCacheTest, FlatPreparedCalendarCachesAndRebindsEachLease) {
-    auto plan = std::make_shared<CalendarPlan>(*inputs[0].plan);
-    auto prefix = std::make_shared<range_calendar_detail::PreparedOrdinaryCalendar>();
-    ASSERT_TRUE(range_calendar_detail::prepare_ordinary_calendar(phases[0], *plan, clusters, *prefix));
-    plan->prepared = prefix;
-    const uint32_t count = phases[0].tasks.size();
-    std::shared_ptr<const RangeCalendarImage> cached_first;
-    for (uint32_t run = 0; run < 3; ++run) {
-        RangeCalendarImage reference, actual;
-        const bool sample = run == 1;
-        const auto *pmu_tasks = sample ? metadata.data() : nullptr;
-        ASSERT_TRUE(
-            build_range_calendar({{&phases[0], inputs[0].plan, sample}}, {}, count, clusters, &reference, pmu_tasks)
-        );
-        ASSERT_TRUE(build_cached_range_calendar(
-            {{&phases[0], plan, sample}}, {}, count, clusters, &actual, pmu_tasks, &cache, outer_plan_uid
-        ));
-        expect_same_image(reference, actual);
-        check_bind(reference, actual, run);
-        ASSERT_EQ(cache.range_images.size(), 1U);
-        if (run == 0) {
-            cached_first = cache.range_images.front()->image;
-        } else if (run == 2) {
-            EXPECT_EQ(cache.range_images.front()->image, cached_first);
-        }
-    }
-    EXPECT_EQ(cache.range_images.size(), 1U);
-}
-
-TEST_F(RangeCalendarCacheTest, FlatImageChecksPhaseAndTotalCountsBeforeReturningACachedImage) {
-    std::vector<TaskInput> tasks(2);
-    tasks[0].active_mask = tasks[1].active_mask = 1;
-    tasks[1].inline_completed = true;
-    std::vector<CalendarPhase> flat;
-    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &flat));
-    ASSERT_EQ(flat.size(), 1u);
-    ASSERT_EQ(flat.front().tasks.size(), 1u);
-    auto plan = std::make_shared<CalendarPlan>();
-    ASSERT_TRUE(build_static_calendar(flat.front().tasks, clusters, {}, plan.get(), {.stable_mix_blocks = true}));
-    auto prefix = std::make_shared<range_calendar_detail::PreparedOrdinaryCalendar>();
-    ASSERT_TRUE(range_calendar_detail::prepare_ordinary_calendar(flat.front(), *plan, clusters, *prefix));
-    plan->prepared = prefix;
-    std::shared_ptr<const RangeCalendarImage> cached;
-    RangeCalendarImage owned;
-    owned.bytes.assign(16, std::byte{0x5A});
-    const auto sentinel = owned.bytes;
-    const auto build = [&](uint32_t count, uint64_t uid) {
-        return build_cached_range_calendar_shared(
-            {{&flat.front(), plan}}, {}, count, clusters, &cached, &owned, nullptr, &cache, uid
-        );
-    };
-    ASSERT_TRUE(build(2, outer_plan_uid));
-    const auto original = cached;
-    ASSERT_NE(original, nullptr);
-    const auto bytes = original->bytes;
-    ASSERT_EQ(original->completion.tasks.size(), 2u);
-    ASSERT_TRUE(build(2, outer_plan_uid));
-    ASSERT_EQ(cached, original);
-    ASSERT_EQ(cache.range_images.size(), 1u);
-    EXPECT_TRUE(cache.phase_templates.empty());
-
-    // The physical task count and phase size still match, but the cached rows no longer cover all blocks.
-    tasks[0].block_num = 2;
-    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &flat));
-    ASSERT_EQ(flat.size(), 1U);
-    ASSERT_EQ(flat.front().tasks.size(), 1U);
-    ASSERT_FALSE(build(2, outer_plan_uid));
-    EXPECT_EQ(cached, nullptr);
-    EXPECT_EQ(owned.bytes, sentinel);
-    tasks[0].block_num = 1;
-
-    // The task table grows while the same published plan and outer count still match the cache key.
-    tasks[1].inline_completed = false;
-    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &flat));
-    ASSERT_EQ(flat.size(), 1u);
-    ASSERT_EQ(flat.front().tasks.size(), 2u);
-    ASSERT_FALSE(build(2, outer_plan_uid));
-    EXPECT_EQ(cached, nullptr);
-    EXPECT_EQ(owned.bytes, sentinel);
-
-    // The inverse case keeps the phase shape but changes the physical task count.
-    tasks[1].inline_completed = true;
-    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &flat));
-    ASSERT_EQ(flat.size(), 1u);
-    ASSERT_EQ(flat.front().tasks.size(), 1u);
-    ASSERT_FALSE(build(3, outer_plan_uid));
-    EXPECT_EQ(cached, nullptr);
-    EXPECT_EQ(owned.bytes, sentinel);
-    ASSERT_TRUE(build(2, outer_plan_uid));
-    EXPECT_EQ(cached, original);
-    EXPECT_EQ(original->bytes, bytes);
-    EXPECT_EQ(owned.bytes, sentinel);
-    EXPECT_EQ(cache.range_images.size(), 1u);
-}
-
-TEST_F(RangeCalendarCacheTest, ZeroCopySharedBindMatchesInPlaceBind) {
-    const auto verify_case = [&](const std::vector<RangeCalendarInput> &case_inputs, const GraphPlanInput &case_graphs,
-                                 uint32_t case_outer, const SchedulerTaskMetadata *case_pmu) {
-        CalendarCache local_cache;
-        std::shared_ptr<const RangeCalendarImage> first_cached;
-        for (uint32_t run = 0; run < 2; ++run) {
-            RangeCalendarImage reference;
-            ASSERT_TRUE(build_range_calendar(case_inputs, case_graphs, case_outer, clusters, &reference, case_pmu));
-            std::shared_ptr<const RangeCalendarImage> cached;
-            RangeCalendarImage owned;
-            ASSERT_TRUE(build_cached_range_calendar_shared(
-                case_inputs, case_graphs, case_outer, clusters, &cached, &owned, case_pmu, &local_cache, outer_plan_uid
-            ));
-            ASSERT_NE(cached, nullptr);
-            EXPECT_TRUE(owned.bytes.empty());
-            if (run == 0) {
-                first_cached = cached;
-            } else {
-                EXPECT_EQ(cached, first_cached);
-            }
-            const auto immutable_before = cached->bytes;
-            std::vector<std::byte> bound_bytes = cached->bytes;
-
-            BindTables reference_host{}, direct_host{};
-            PercounterLayout layout{};
-            layout.task_count = reference.completion.tasks.size();
-            const uint32_t first = run % 2;
-            ASSERT_LE(first + layout.task_count, reference_host.counters.size());
-            layout.control_offset = offsetof(BindTables, control);
-            layout.counters_offset = offsetof(BindTables, counters) + first * sizeof(PercounterCounter);
-            const uint64_t base = 0x1000 + run * 0x1000;
-            reference_host.control.args_dump_offset = first * 0x80;
-            for (size_t id = 0; id < layout.task_count; ++id) {
-                auto &counter = reference_host.counters[first + id];
-                for (size_t role = 0; role < 3; ++role)
-                    counter.function_addresses[role] = base + 4 * id + role;
-                counter.arguments_address = base + 8 * id;
-                counter.argument_replica_base = base + 0x4000 + 0x400 * id;
-                counter.predicate_address = base + 16 * id;
-                counter.prefetch = {128 + 64 * run, 128, 64};
-            }
-            direct_host = reference_host;
-            std::vector<uint64_t> notifications(reference.load<CalendarRangeHeader>(0).notify_slots_count);
-            for (size_t i = 0; i < notifications.size(); ++i)
-                notifications[i] = base + i * 32;
-
-            ASSERT_TRUE(bind_range_calendar(reference, layout, &reference_host, notifications));
-            ASSERT_TRUE(bind_range_calendar_to_buffer(
-                *cached, layout, &direct_host, bound_bytes.data(), bound_bytes.size(), notifications
-            ));
-            EXPECT_EQ(reference.bytes, bound_bytes);
-            EXPECT_EQ(cached->bytes, immutable_before);
-            for (size_t role = 0; role < 3; ++role)
-                EXPECT_EQ(reference_host.control.max_sync_blocks[role], direct_host.control.max_sync_blocks[role]);
-            for (size_t id = 0; id < layout.task_count; ++id) {
-                const auto &a = reference_host.counters[first + id];
-                const auto &b = direct_host.counters[first + id];
-                EXPECT_EQ(a.completion_notify_address, b.completion_notify_address);
-                EXPECT_EQ(a.completion_notify_target, b.completion_notify_target);
-                EXPECT_EQ(a.calendar_defer_bit, b.calendar_defer_bit);
-            }
-        }
-        EXPECT_EQ(local_cache.range_images.size(), 1U);
-    };
-
-    verify_case(inputs, graphs(), outer_count, metadata.data());
-    verify_case({{&phases[0], inputs[0].plan, false}}, {}, phases[0].tasks.size(), nullptr);
-}
-
-TEST_F(RangeCalendarCacheTest, ChangedPhaseExitAndMembershipSelectMatchingImages) {
-    RangeCalendarImage image;
-    ASSERT_NO_FATAL_FAILURE(check_build(image));
-    phases.back().tasks.front().may_defer = true;
-    ASSERT_NO_FATAL_FAILURE(replan_phase(3));
-    outer_plan_uid = next_calendar_plan_uid();
-    check_miss();
-    // Runtime topology flag allow_cross_group_handoffs selects a distinct image and templates
-    // without requiring any change to outer_plan_uid or per-phase plan_uid.
-    for (auto &phase : phases) {
-        phase.allow_cross_group_handoffs = false;
-    }
-    check_miss();
-    // Two independent ordinary producers exchange physical task IDs under another outer
-    // placement while keeping the same local phase plan (0 template planning calls).
-    std::swap(phases[0].task_ids[0], phases[0].task_ids[1]);
-    outer_plan_uid = next_calendar_plan_uid();
-    RangeCalendarImage swapped;
-    ASSERT_NO_FATAL_FAILURE(check_planning_calls(swapped, 0));
-    RangeCalendarImage swapped_ref;
-    ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &swapped_ref, pmu));
-    expect_same_image(swapped_ref, swapped);
-
-    phases[0].fanins[3].clear();
-    calendar_phase_detail::bind_fanins(phases[0]);
-    ASSERT_NO_FATAL_FAILURE(replan_phase(0));
-    outer_plan_uid = next_calendar_plan_uid();
-    check_miss();
-}
-
-TEST_F(RangeCalendarCacheTest, EvictsLeastRecentlyUsedImages) {
-    RangeCalendarImage image;
-    const uint64_t first_outer_uid = outer_plan_uid;
-    ASSERT_NO_FATAL_FAILURE(check_build(image));
-    const std::weak_ptr<const RangeCalendarImage> first = cache.range_images.front()->image;
-    const uint32_t initial_count = outer_count;
-    for (size_t i = 1; i < CalendarCache::max_range_images; ++i) {
-        ++outer_count;
-        outer_plan_uid = next_calendar_plan_uid();
-        ASSERT_NO_FATAL_FAILURE(check_build(image));
-    }
-    ASSERT_EQ(cache.range_images.size(), CalendarCache::max_range_images);
-    EXPECT_EQ(first.lock(), cache.range_images.back()->image);
-    outer_count = initial_count;
-    outer_plan_uid = first_outer_uid;
-    ASSERT_NO_FATAL_FAILURE(check_build(image));
-    ASSERT_EQ(first.lock(), cache.range_images.front()->image);
-    const std::weak_ptr<const RangeCalendarImage> oldest = cache.range_images.back()->image;
-    for (size_t i = CalendarCache::max_range_images; i < CalendarCache::max_range_images * 3; ++i) {
-        outer_count = initial_count + i;
-        outer_plan_uid = next_calendar_plan_uid();
-        ASSERT_NO_FATAL_FAILURE(check_build(image));
-        ASSERT_EQ(cache.range_images.size(), CalendarCache::max_range_images);
-        EXPECT_TRUE(oldest.expired());
-    }
-    EXPECT_TRUE(first.expired());
-}
-
-TEST_F(RangeCalendarCacheTest, ConcurrentBuildersAndBindersShareImmutableSources) {
-    constexpr unsigned workers = 4;
-    std::atomic<unsigned> ready{0};
-    std::array<std::thread, workers> threads;
-    for (unsigned i = 0; i < workers; ++i) {
-        threads[i] = std::thread([&, i] {
-            ++ready;
-            while (ready.load() < workers)
-                std::this_thread::yield();
-            for (uint32_t round = 0; round < 8; ++round) {
-                auto selected = inputs;
-                selected[1].sample = round % 2 == 1;
-                RangeCalendarImage reference, cached;
-                ASSERT_TRUE(build_range_calendar(selected, graphs(), outer_count, clusters, &reference));
-                ASSERT_TRUE(build_cached_range_calendar(
-                    selected, graphs(), outer_count, clusters, &cached, nullptr, &cache, outer_plan_uid
-                ));
-                check_bind(reference, cached, i * 8 + round);
-            }
-        });
-    }
-    for (auto &thread : threads)
-        thread.join();
-    // Sampled rounds reuse phase_templates without entering range_images.
-    EXPECT_EQ(cache.range_images.size(), 1U);
-    EXPECT_FALSE(cache.phase_templates.empty());
-}
-
-TEST_F(RangeCalendarCacheTest, DistinctPhasePlansAndPhaseFlagsEmitDistinctBarrierTemplates) {
-    // Two untimed Graph invocations differing in MIX entry-barrier eligibility allocate
-    // distinct CalendarPlans (plan_uids) and emit distinct templates, while toggling
-    // phase_exit_sync on the same CalendarPlan also emits a distinct PhaseTemplateKey.
-    BodyTaskShape cube{1, false, false, 2, 2};
-    BodyTaskShape vec{2, true, false, 4, 4};
-    BodyTaskShape mix{7, true, false, 2, 6};
-    const BodyTaskShape body_shape[]{cube, vec, mix};
-    const int32_t body_offsets[]{0, 0, 1, 3};
-    const int32_t body_fanins[]{0, 0, 1};
-    ASSERT_EQ(
-        build_graph_template(body_shape, 3, body_offsets, body_fanins, 3, 6, &bodies[0]).status, TemplateStatus::OK
-    );
-    bodies[1] = bodies[0];
-    invocations[1].template_index = 1;
-
-    rebuild_phases();
-    ASSERT_EQ(phases.size(), 4U);
-    phases[1].tasks[1].barrier_resources_available = true;
-    phases[1].tasks[2].barrier_resources_available = true;
-    phases[2].tasks[1].barrier_resources_available = false;
-    phases[2].tasks[2].barrier_resources_available = false;
-
-    auto barrier_plan = std::make_shared<CalendarPlan>();
-    ASSERT_TRUE(build_static_calendar(phases[1].tasks, clusters, {}, barrier_plan.get(), {.stable_mix_blocks = true}));
-    auto software_plan = std::make_shared<CalendarPlan>();
-    ASSERT_TRUE(build_static_calendar(phases[2].tasks, clusters, {}, software_plan.get(), {.stable_mix_blocks = true}));
-    inputs[1].plan = barrier_plan;
-    inputs[2].plan = software_plan;
-
-    RangeCalendarImage uncached, cached;
-    ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &uncached, pmu));
-    ASSERT_TRUE(
-        build_cached_range_calendar(inputs, graphs(), outer_count, clusters, &cached, pmu, &cache, outer_plan_uid)
-    );
-    expect_same_image(uncached, cached);
-
-    ASSERT_EQ(cache.range_images.size(), 1U);
-    EXPECT_NE(
-        unique_template_for_plan(*cache.range_images.front(), barrier_plan.get()),
-        unique_template_for_plan(*cache.range_images.front(), software_plan.get())
-    );
-
-    const uint32_t phase1_mix_global = outer_count + 2;
-    const uint32_t phase2_mix_global = outer_count + static_cast<uint32_t>(bodies[0].tasks.size()) + 2;
-    for (const RangeCalendarImage *img : {&uncached, &cached}) {
-        const auto header = img->load<CalendarRangeHeader>(0);
-        uint32_t phase1_rows_offset = 0;
-        uint32_t phase2_rows_offset = 0;
-        size_t phase1_checked = 0;
-        size_t phase2_checked = 0;
-        size_t phase2_waits = 0;
-        for (uint32_t r = 0; r < header.range_count; ++r) {
-            const auto range = img->load<CalendarRange>(header.range_offset + r * sizeof(CalendarRange));
-            for (uint32_t i = 0; i < range.row_count; ++i) {
-                const auto row = img->load<CalendarExecutionRow>(range.rows_offset + i * sizeof(CalendarExecutionRow));
-                if ((row.flags & CALENDAR_EXEC_CONTROL) != 0) continue;
-                const auto dispatch = img->load<CalendarDispatch>(
-                    range.binding_offset + calendar_dispatch_offset(row.dispatch_and_barriers)
-                );
-                if (dispatch.profile_task_id == phase1_mix_global) {
-                    phase1_rows_offset = range.rows_offset;
-                    EXPECT_NE(row.flags & CALENDAR_EXEC_BARRIER_RECEIVE, 0U);
-                    EXPECT_EQ(row.mix_delta, 0U);
-                    EXPECT_EQ(row.wait_count, 0U);
-                    ++phase1_checked;
-                } else if (dispatch.profile_task_id == phase2_mix_global) {
-                    phase2_rows_offset = range.rows_offset;
-                    EXPECT_EQ(row.flags & CALENDAR_EXEC_BARRIER_RECEIVE, 0U);
-                    EXPECT_NE(row.mix_delta, 0U);
-                    if (row.wait_count != 0) ++phase2_waits;
-                    ++phase2_checked;
-                }
-            }
-        }
-        EXPECT_EQ(phase1_checked, 3 * clusters);
-        EXPECT_EQ(phase2_checked, 3 * clusters);
-        EXPECT_GT(phase2_waits, 0U);
-        EXPECT_NE(phase1_rows_offset, phase2_rows_offset);
-        EXPECT_FALSE(img->has_task_timing);
+        EXPECT_NE(actual.load<CalendarHeader>(0).progress_notify, 0U);
+        ASSERT_GT(header.completion_slots, 0u);
+        std::vector<uint8_t> storage(header.execution_bytes + 127, 0xA5);
+        auto *base = reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(storage.data()) + 127) & ~uintptr_t{127});
+        std::memcpy(base, actual.bytes.data(), header.source_bytes);
+        const auto &wire = *reinterpret_cast<const CalendarHeader *>(base);
+        BindTables tables{};
+        uint32_t cursor = 0;
+        ASSERT_TRUE(relocate_calendar_completion(wire, tables.counters.data(), actual.task_count, 0, cursor, 0, 1));
+        const auto writer = test_graph_writer(base, 0, tables.counters.data(), 1);
+        ASSERT_TRUE(test_write_graph(writer));
+        EXPECT_EQ(cursor, 1u);
+        const auto &last = tables.counters[actual.task_count - 1];
+        EXPECT_NE(last.completion_notify_address, 0U);
+        EXPECT_EQ(last.completion_notify_target, writer.task(writer.graph.task_count - 1).target);
+        ASSERT_GT(writer.graph.exit_count, 0u);
+        const auto *wait = reinterpret_cast<const CalendarWait *>(base + writer.graph.auxiliary);
+        EXPECT_EQ(wait->read_cmd, last.completion_notify_address | CALENDAR_WAIT_DEFER);
     }
 }
 
 TEST_F(RangeCalendarCacheTest, MixedTimingPreservesEntryBarriersOnUntimedPhaseInBothOrders) {
-    // AICore executes CALENDAR_EXEC_BARRIER_RECEIVE per row even when another phase
-    // in the same run enables task timing slots. Verify that Host preserves per-phase
-    // hardware entry barriers on untimed sub-Graphs and software sync on timed sub-Graphs
-    // across [untimed, untimed], [untimed, timed], and [timed, untimed] runs, and that
-    // [timed, untimed] reassembles from already-warm PhaseTemplates with zero barrier
-    // or paced-wait planning calls.
     BodyTaskShape cube{1, false, false, 2, 2};
     BodyTaskShape vec{2, true, false, 4, 4};
     BodyTaskShape mix{7, true, false, 2, 6};
@@ -957,7 +550,6 @@ TEST_F(RangeCalendarCacheTest, MixedTimingPreservesEntryBarriersOnUntimedPhaseIn
     ASSERT_TRUE(
         build_static_calendar(phases[2].tasks, clusters, {}, timed_body_plan.get(), {.stable_mix_blocks = true})
     );
-    phases[2].tasks[2].timing_slot = TASK_TIMING_SLOT_NONE;
 
     const uint32_t phase1_mix_global = outer_count + 2;
     const uint32_t phase2_mix_global = outer_count + static_cast<uint32_t>(bodies[0].tasks.size()) + 2;
@@ -969,21 +561,23 @@ TEST_F(RangeCalendarCacheTest, MixedTimingPreservesEntryBarriersOnUntimedPhaseIn
         size_t software_waits{0};
         int32_t timing_slot{TASK_TIMING_SLOT_NONE};
     };
-    const auto inspect_mix_phase = [&](const RangeCalendarImage &img, uint32_t target_global) {
+    const auto inspect_mix_phase = [&](const CalendarImage &img, uint32_t target_global) {
         MixPhaseSummary summary{};
-        const auto header = img.load<CalendarRangeHeader>(0);
-        for (uint32_t r = 0; r < header.range_count; ++r) {
-            const auto range = img.load<CalendarRange>(header.range_offset + r * sizeof(CalendarRange));
+        const auto header = img.load<CalendarHeader>(0);
+        for (const auto &range : test_lane_slices(img)) {
             for (uint32_t i = 0; i < range.row_count; ++i) {
                 const auto row = img.load<CalendarExecutionRow>(range.rows_offset + i * sizeof(CalendarExecutionRow));
                 if ((row.flags & CALENDAR_EXEC_CONTROL) != 0) continue;
-                const auto dispatch = img.load<CalendarDispatch>(
-                    range.binding_offset + calendar_dispatch_offset(row.dispatch_and_barriers)
-                );
-                if (dispatch.profile_task_id != target_global) continue;
-                const auto extra = img.load<CalendarExecutionExtra>(dispatch.extra_offset);
-                if (summary.rows == 0) summary.timing_slot = extra.timing_slot;
-                else EXPECT_EQ(extra.timing_slot, summary.timing_slot);
+                const uint32_t rank = target_global == phase1_mix_global ? 0 : 1;
+                const auto g =
+                    img.load<CalendarGraphBinding>(header.patch_offset + rank * sizeof(CalendarGraphBinding));
+                if (range.binding_offset != g.bindings) continue;
+                const auto task = img.load<CalendarGraphTask>(g.tasks + 2 * sizeof(CalendarGraphTask));
+                const auto idx = calendar_dispatch_offset(row.dispatch_and_barriers) / sizeof(CalendarDispatch);
+                if (std::find(std::begin(task.bindings), std::end(task.bindings), idx) == std::end(task.bindings))
+                    continue;
+                if (summary.rows == 0) summary.timing_slot = task.timing_slot;
+                else EXPECT_EQ(task.timing_slot, summary.timing_slot);
                 if ((row.flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0) ++summary.entry_barriers;
                 if (row.mix_delta != 0) ++summary.software_mix_sync;
                 if (row.wait_count != 0) ++summary.software_waits;
@@ -1007,7 +601,12 @@ TEST_F(RangeCalendarCacheTest, MixedTimingPreservesEntryBarriersOnUntimedPhaseIn
         }
     };
 
-    const auto check_run = [&](int32_t slot1, int32_t slot2, bool expect_zero_cold_template_plans) {
+    inputs[1].plan = untimed_body_plan;
+    inputs[2].plan = timed_body_plan;
+    ASSERT_NO_FATAL_FAILURE(encode());
+    const auto untimed = first;
+    const auto timed = second;
+    const auto check_run = [&](int32_t slot1, int32_t slot2) {
         bodies[0].tasks[2].timing_slot = slot1;
         bodies[1].tasks[2].timing_slot = slot2;
         phases[1].tasks[2].timing_slot = slot1;
@@ -1017,18 +616,16 @@ TEST_F(RangeCalendarCacheTest, MixedTimingPreservesEntryBarriersOnUntimedPhaseIn
         const bool expect_run_timing = slot1 != TASK_TIMING_SLOT_NONE || slot2 != TASK_TIMING_SLOT_NONE;
 
         for (int pass = 0; pass < 2; ++pass) {
-            RangeCalendarImage uncached, cached;
-            ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &uncached, pmu));
-            if (pass == 1 || expect_zero_cold_template_plans) {
-                ASSERT_NO_FATAL_FAILURE(check_planning_calls(cached, 0));
-            } else {
-                ASSERT_TRUE(build_cached_range_calendar(
-                    inputs, graphs(), outer_count, clusters, &cached, pmu, &cache, outer_plan_uid
-                ));
-            }
+            CalendarImage uncached, cached;
+            ASSERT_TRUE(build_calendar(inputs, graphs(), outer_count, clusters, &uncached, pmu));
+            first = slot1 == TASK_TIMING_SLOT_NONE ? untimed : timed;
+            second = slot2 == TASK_TIMING_SLOT_NONE ? untimed : timed;
+            const auto before = range_calendar_detail::barrier_planning_call_counter().load();
+            ASSERT_TRUE(assemble(cached));
+            EXPECT_EQ(before, range_calendar_detail::barrier_planning_call_counter().load());
             expect_same_image(uncached, cached);
 
-            for (const RangeCalendarImage *img : {&uncached, &cached}) {
+            for (const CalendarImage *img : {&uncached, &cached}) {
                 EXPECT_EQ(img->has_task_timing, expect_run_timing);
                 check_phase(inspect_mix_phase(*img, phase1_mix_global), slot1);
                 check_phase(inspect_mix_phase(*img, phase2_mix_global), slot2);
@@ -1036,106 +633,22 @@ TEST_F(RangeCalendarCacheTest, MixedTimingPreservesEntryBarriersOnUntimedPhaseIn
         }
     };
 
-    // 1. All-untimed run populates the cache with an entry-barrier template for untimed_body_plan.
-    ASSERT_NO_FATAL_FAILURE(check_run(TASK_TIMING_SLOT_NONE, TASK_TIMING_SLOT_NONE, false));
-    ASSERT_EQ(cache.range_images.size(), 1U);
-    const auto untimed_tmpl = unique_template_for_plan(*cache.range_images.front(), untimed_body_plan.get());
-    ASSERT_NE(untimed_tmpl, nullptr);
-
-    // 2. Mixed [untimed, timed] reuses the entry-barrier template for its untimed phase
-    //    and emits a distinct software-sync template for timed_body_plan.
-    ASSERT_NO_FATAL_FAILURE(check_run(TASK_TIMING_SLOT_NONE, timing_slot, false));
-    ASSERT_EQ(cache.range_images.size(), 2U);
-    EXPECT_EQ(unique_template_for_plan(*cache.range_images.front(), untimed_body_plan.get()), untimed_tmpl);
-    const auto timed_tmpl = unique_template_for_plan(*cache.range_images.front(), timed_body_plan.get());
-    ASSERT_NE(timed_tmpl, nullptr);
-    EXPECT_NE(untimed_tmpl, timed_tmpl);
-
-    // 3. Mixed [timed, untimed] (reversed phase order) reassembles from already-warm templates
-    //    with zero barrier or paced-wait planning calls even on its cold full-image build.
-    ASSERT_NO_FATAL_FAILURE(check_run(timing_slot, TASK_TIMING_SLOT_NONE, true));
-    ASSERT_EQ(cache.range_images.size(), 3U);
-    EXPECT_EQ(unique_template_for_plan(*cache.range_images.front(), untimed_body_plan.get()), untimed_tmpl);
-    EXPECT_EQ(unique_template_for_plan(*cache.range_images.front(), timed_body_plan.get()), timed_tmpl);
-
-    // 4. All-untimed run again still hits the cached entry-barrier image with zero planning calls.
-    ASSERT_NO_FATAL_FAILURE(check_run(TASK_TIMING_SLOT_NONE, TASK_TIMING_SLOT_NONE, true));
-    ASSERT_EQ(cache.range_images.size(), 3U);
-}
-
-TEST_F(RangeCalendarCacheTest, EphemeralPlanSkipsFullImageCacheWhileReusingStablePhaseTemplates) {
-    // 1. Cold cache with an ephemeral plan (e.g., CalendarFeedbackMode::Disabled without a published plan)
-    //    must not accumulate un-reusable range images.
-    for (size_t i = 0; i < CalendarCache::max_range_images + 4; ++i) {
-        auto ephemeral_inputs = inputs;
-        auto ephemeral_plan = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(
-            build_static_calendar(phases[2].tasks, clusters, {}, ephemeral_plan.get(), {.stable_mix_blocks = true})
-        );
-        ephemeral_inputs[2].plan = std::move(ephemeral_plan);
-        ephemeral_inputs[2].cacheable = false;
-
-        RangeCalendarImage reference, actual;
-        ASSERT_TRUE(build_range_calendar(ephemeral_inputs, graphs(), outer_count, clusters, &reference, pmu));
-        ASSERT_TRUE(build_cached_range_calendar(
-            ephemeral_inputs, graphs(), outer_count, clusters, &actual, pmu, &cache, outer_plan_uid
-        ));
-        expect_same_image(reference, actual);
-        EXPECT_TRUE(cache.range_images.empty());
-    }
-
-    // 2. Warm the cache with reusable (published/training) plans, then run ephemeral-plan binds.
-    //    The warm image must remain resident and un-evicted, and subsequent reusable binds still hit it.
-    RangeCalendarImage warm_image;
-    ASSERT_NO_FATAL_FAILURE(check_build(warm_image));
-    ASSERT_EQ(cache.range_images.size(), 1U);
-    const auto warm = cache.range_images.front();
-
-    for (size_t i = 0; i < CalendarCache::max_range_images + 4; ++i) {
-        auto ephemeral_inputs = inputs;
-        auto ephemeral_plan = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(
-            build_static_calendar(phases[2].tasks, clusters, {}, ephemeral_plan.get(), {.stable_mix_blocks = true})
-        );
-        ephemeral_inputs[2].plan = std::move(ephemeral_plan);
-        ephemeral_inputs[2].cacheable = false;
-
-        RangeCalendarImage reference, actual;
-        ASSERT_TRUE(build_range_calendar(ephemeral_inputs, graphs(), outer_count, clusters, &reference, pmu));
-        ASSERT_TRUE(build_cached_range_calendar(
-            ephemeral_inputs, graphs(), outer_count, clusters, &actual, pmu, &cache, outer_plan_uid
-        ));
-        expect_same_image(reference, actual);
-        ASSERT_EQ(cache.range_images.size(), 1U);
-        EXPECT_EQ(cache.range_images.front(), warm);
-    }
-
-    RangeCalendarImage after_image;
-    ASSERT_NO_FATAL_FAILURE(check_build(after_image));
-    ASSERT_EQ(cache.range_images.size(), 1U);
-    EXPECT_EQ(cache.range_images.front(), warm);
+    ASSERT_NO_FATAL_FAILURE(check_run(TASK_TIMING_SLOT_NONE, TASK_TIMING_SLOT_NONE));
+    ASSERT_NO_FATAL_FAILURE(check_run(TASK_TIMING_SLOT_NONE, timing_slot));
+    ASSERT_NO_FATAL_FAILURE(check_run(timing_slot, TASK_TIMING_SLOT_NONE));
+    ASSERT_NO_FATAL_FAILURE(check_run(TASK_TIMING_SLOT_NONE, TASK_TIMING_SLOT_NONE));
 }
 
 TEST_F(RangeCalendarCacheTest, NonZeroArgumentReplicaBaseRebindsAllReplicasDeterministically) {
-    RangeCalendarImage uncached0, cached0;
-    ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &uncached0, pmu));
-    ASSERT_TRUE(
-        build_cached_range_calendar(inputs, graphs(), outer_count, clusters, &cached0, pmu, &cache, outer_plan_uid)
-    );
-    ASSERT_EQ(cache.range_images.size(), 1U);
-    const auto retained = cache.range_images.front()->image;
-
+    ASSERT_NO_FATAL_FAILURE(encode());
     for (uint32_t run = 0; run < 2; ++run) {
-        RangeCalendarImage reference, actual;
-        ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &reference, pmu));
-        ASSERT_TRUE(
-            build_cached_range_calendar(inputs, graphs(), outer_count, clusters, &actual, pmu, &cache, outer_plan_uid)
-        );
-        EXPECT_EQ(cache.range_images.front()->image, retained);
+        CalendarImage reference, actual;
+        ASSERT_TRUE(build_calendar(inputs, graphs(), outer_count, clusters, &reference, pmu));
+        ASSERT_TRUE(assemble(actual));
 
         BindTables reference_host{}, actual_host{};
         PercounterLayout layout{};
-        layout.task_count = reference.completion.tasks.size();
+        layout.task_count = reference.task_count;
         ASSERT_LE(layout.task_count, reference_host.counters.size());
         layout.control_offset = offsetof(BindTables, control);
         layout.counters_offset = offsetof(BindTables, counters);
@@ -1152,17 +665,16 @@ TEST_F(RangeCalendarCacheTest, NonZeroArgumentReplicaBaseRebindsAllReplicasDeter
             counter.prefetch = {128 + 64 * run, 128, 64};
         }
         actual_host = reference_host;
-        std::vector<uint64_t> notifications(reference.load<CalendarRangeHeader>(0).notify_slots_count);
+        std::vector<uint64_t> notifications(reference.load<CalendarHeader>(0).notify_slots_count);
         for (size_t i = 0; i < notifications.size(); ++i)
             notifications[i] = base + 0xc000 + i * 32;
 
-        ASSERT_TRUE(bind_range_calendar(reference, layout, &reference_host, notifications));
-        ASSERT_TRUE(bind_range_calendar(actual, layout, &actual_host, notifications));
+        ASSERT_TRUE(bind_calendar(reference, layout, &reference_host, notifications));
+        ASSERT_TRUE(bind_calendar(actual, layout, &actual_host, notifications));
         expect_same_image(reference, actual);
 
         bool checked_ordinary = false;
         for (const auto &patch : actual.dispatches) {
-            if (patch.graph_body) continue;
             checked_ordinary = true;
             const auto &counter = actual_host.counters[patch.global_task];
             const auto base_record = actual.load<CalendarDispatch>(patch.offset);
@@ -1175,7 +687,7 @@ TEST_F(RangeCalendarCacheTest, NonZeroArgumentReplicaBaseRebindsAllReplicasDeter
             const uint32_t copy_bytes =
                 calendar_argument_copy_bytes(counter.prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor));
             for (uint32_t replica = 1; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
-                const uint32_t offset = patch.offset + replica * patch.replica_stride;
+                const uint32_t offset = patch.offset + replica * actual.header.outer_stride;
                 const auto rep = actual.load<CalendarDispatch>(offset);
                 EXPECT_EQ(rep.kernel_entry, base_record.kernel_entry);
                 EXPECT_EQ(rep.done_add_cmd, base_record.done_add_cmd);
@@ -1189,721 +701,6 @@ TEST_F(RangeCalendarCacheTest, NonZeroArgumentReplicaBaseRebindsAllReplicasDeter
         }
         EXPECT_TRUE(checked_ordinary);
     }
-}
-
-TEST_F(RangeCalendarCacheTest, ExpiredAndReplacedPlanTemplatesArePurgedFromPool) {
-    const auto original_plan = inputs[1].plan;
-    const auto unrelated_plan = inputs[0].plan;
-    // 1. A pooled template holds a weak_ptr to its CalendarPlan, so dropping the
-    // plan immediately frees it without waiting for pool eviction.
-    std::weak_ptr<const CalendarPlan> dropped_plan_weak;
-    std::shared_ptr<const CachedPhaseTemplate> dropped_template;
-    {
-        auto transient_plan = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(
-            build_static_calendar(phases[1].tasks, clusters, {}, transient_plan.get(), {.stable_mix_blocks = true})
-        );
-        dropped_plan_weak = transient_plan;
-        inputs[1].plan = transient_plan;
-        inputs[1].sample = true;
-        RangeCalendarImage sampled_image;
-        ASSERT_NO_FATAL_FAILURE(check_build(sampled_image));
-        const auto found =
-            std::find_if(cache.phase_templates.begin(), cache.phase_templates.end(), [&](const auto &item) {
-                return item != nullptr && item->key.plan_uid == transient_plan->plan_uid;
-            });
-        ASSERT_NE(found, cache.phase_templates.end());
-        dropped_template = *found;
-        EXPECT_FALSE(dropped_template->owner_plan.expired());
-        // Release the last strong reference to transient_plan.
-        inputs[1].plan = original_plan;
-        inputs[1].sample = false;
-    }
-    EXPECT_TRUE(dropped_plan_weak.expired());
-    EXPECT_TRUE(dropped_template->owner_plan.expired());
-
-    // A subsequent build prunes the expired entry from cache.phase_templates.
-    RangeCalendarImage warm_image;
-    ASSERT_NO_FATAL_FAILURE(check_build(warm_image));
-    EXPECT_EQ(
-        std::find(cache.phase_templates.begin(), cache.phase_templates.end(), dropped_template),
-        cache.phase_templates.end()
-    );
-    EXPECT_TRUE(std::none_of(cache.phase_templates.begin(), cache.phase_templates.end(), [](const auto &item) {
-        return item == nullptr || item->owner_plan.expired();
-    }));
-
-    // 2. OuterCalendarTraining rollback (destructor without publishing baseline)
-    // immediately purges the baseline plan's template from phase_templates.
-    auto shared_cache = std::make_shared<CalendarCache>();
-    auto rolled_back_plan = std::make_shared<CalendarPlan>();
-    ASSERT_TRUE(
-        build_static_calendar(phases[0].tasks, clusters, {}, rolled_back_plan.get(), {.stable_mix_blocks = true})
-    );
-    {
-        OuterCalendarTraining training;
-        training.cache = shared_cache;
-        training.outer_hash = 9001;
-        training.training_token = 1;
-        training.baselines = {rolled_back_plan};
-        training.owns_training = true;
-        shared_cache->outer_training.insert_or_assign(
-            training.outer_hash, OuterTrainingSeed{1, static_cast<uint32_t>(phases.size()), {rolled_back_plan}}
-        );
-
-        auto original_outer_plan = inputs[0].plan;
-        inputs[0].plan = rolled_back_plan;
-        inputs[0].sample = true;
-        RangeCalendarImage img;
-        ASSERT_TRUE(build_cached_range_calendar(
-            inputs, graphs(), outer_count, clusters, &img, nullptr, shared_cache.get(), outer_plan_uid
-        ));
-        EXPECT_TRUE(
-            std::any_of(
-                shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
-                    return item != nullptr && item->key.plan_uid == rolled_back_plan->plan_uid;
-                }
-            )
-        );
-        inputs[0].plan = original_outer_plan;
-        inputs[0].sample = false;
-    }
-    EXPECT_TRUE(
-        std::none_of(shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
-            return item != nullptr && item->key.plan_uid == rolled_back_plan->plan_uid;
-        })
-    );
-
-    // 3. OuterCalendarTraining::finish() replacing baseline with a faster candidate
-    // immediately purges baseline's template from phase_templates while keeping
-    // unrelated live templates intact.
-    std::vector<TaskInput> race_tasks(3);
-    for (auto &task : race_tasks) {
-        task.active_mask = 2;
-        task.core_type_index = 1;
-    }
-    auto baseline = std::make_shared<CalendarPlan>();
-    ASSERT_TRUE(build_static_calendar(race_tasks, 1, {}, baseline.get(), {.stable_mix_blocks = true}));
-    auto baseline_tmpl = std::make_shared<CachedPhaseTemplate>();
-    baseline_tmpl->key = {baseline->plan_uid, 1, true, false, false};
-    baseline_tmpl->owner_plan = baseline;
-    auto unrelated_tmpl = std::make_shared<CachedPhaseTemplate>();
-    unrelated_tmpl->key = CachedRangeCalendar::PhaseTemplateKey{unrelated_plan->plan_uid, clusters, true, true, false};
-    unrelated_tmpl->owner_plan = unrelated_plan;
-    {
-        const std::scoped_lock lock(shared_cache->mutex);
-        shared_cache->phase_templates = {baseline_tmpl, unrelated_tmpl};
-    }
-    HostApiOps ops{};
-    ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
-        std::memcpy(dest, src, bytes);
-        return 0;
-    };
-    const HostApi api(nullptr, 0, 0, &ops);
-    constexpr uint64_t outer_hash = 9002;
-    {
-        OuterCalendarTraining training;
-        training.cache = shared_cache;
-        training.outer_hash = outer_hash;
-        training.training_token = 2;
-        training.baselines = {baseline};
-        training.cluster_count = 1;
-        training.owns_training = true;
-        std::vector<CalendarPhase> race_phases;
-        ASSERT_TRUE(plan_calendar_phases(race_tasks, {}, &race_phases));
-        ASSERT_TRUE(training.copy_outer_graph(race_tasks, {}, {}, race_phases));
-        shared_cache->outer_training.insert_or_assign(outer_hash, OuterTrainingSeed{2, 1, {baseline}});
-        // Make task 2 much longer than tasks 0 and 1 so longest-output-first beats cold order.
-        const std::array<uint64_t, 3> durations{100, 100, 5000};
-        std::vector<CalendarTiming> records(baseline->logical_row_by_packed.size());
-        for (size_t i = 0; i < records.size(); ++i) {
-            const auto row = baseline->logical_row_by_packed[i];
-            records[i].start = 100;
-            records[i].end = 100 + durations[row];
-        }
-        training.finish(api, {records.data()});
-        ASSERT_EQ(shared_cache->outer_calendars.count(outer_hash), 1U);
-        ASSERT_EQ(shared_cache->outer_calendars.at(outer_hash).plan->ordinary_plans.size(), 1U);
-        ASSERT_NE(shared_cache->outer_calendars.at(outer_hash).plan->ordinary_plans[0], baseline);
-        // Purged immediately inside finish(), even before training's destructor runs.
-        EXPECT_TRUE(
-            std::none_of(
-                shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
-                    return item != nullptr && item->key.plan_uid == baseline->plan_uid;
-                }
-            )
-        );
-        EXPECT_TRUE(
-            std::any_of(
-                shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
-                    return item == unrelated_tmpl;
-                }
-            )
-        );
-    }
-}
-
-TEST_F(RangeCalendarCacheTest, PlanLruEvictionPurgesReferencingRangeImagesAndTemplates) {
-    // 1. Sub-Graph Plan LRU eviction inside GraphCalendarTraining::finish() purges any
-    //    range_images and phase_templates entries referencing the evicted plan so
-    //    stale full images do not keep unreachable plans alive.
-    auto shared_cache = std::make_shared<CalendarCache>();
-    shared_cache->graph_plans.set_max_entries(1);
-
-    const GraphBucketKey key_a{1, 9301};
-    const GraphBucketKey key_b{1, 9302};
-
-    std::weak_ptr<const CalendarPlan> plan_a_weak;
-    {
-        auto plan_a = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(build_static_calendar(phases[1].tasks, clusters, {}, plan_a.get(), {.stable_mix_blocks = true}));
-        plan_a_weak = plan_a;
-        {
-            const std::scoped_lock lock(shared_cache->mutex);
-            shared_cache->graph_plans.try_emplace(key_a, GraphCalendarEntry{plan_a, {}});
-        }
-        auto a_inputs = inputs;
-        a_inputs[1].plan = plan_a;
-        RangeCalendarImage img_a;
-        ASSERT_TRUE(build_cached_range_calendar(
-            a_inputs, graphs(), outer_count, clusters, &img_a, pmu, shared_cache.get(), outer_plan_uid
-        ));
-        ASSERT_EQ(shared_cache->range_images.size(), 1U);
-        EXPECT_TRUE(
-            std::any_of(
-                shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
-                    return item != nullptr && item->key.plan_uid == plan_a->plan_uid;
-                }
-            )
-        );
-    }
-    EXPECT_FALSE(plan_a_weak.expired());
-
-    // Train and publish key_b into the 1-entry graph_plans LRU, evicting key_a.
-    HostApiOps ops{};
-    ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
-        std::memcpy(dest, src, bytes);
-        return 0;
-    };
-    const HostApi api(nullptr, 0, 0, &ops);
-    {
-        auto plan_b = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(build_static_calendar(phases[1].tasks, clusters, {}, plan_b.get(), {.stable_mix_blocks = true}));
-        GraphCalendarTraining training;
-        training.cache = shared_cache;
-        training.key = key_b;
-        training.baseline = plan_b;
-        training.cluster_count = clusters;
-        training.owns_training = true;
-        training.copy_phase(phases[1]);
-        {
-            const std::scoped_lock lock(shared_cache->mutex);
-            shared_cache->graph_training.insert_or_assign(key_b, GraphTrainingSeed{plan_b, {}});
-        }
-        std::vector<CalendarTiming> records(plan_b->logical_row_by_packed.size());
-        for (size_t i = 0; i < records.size(); ++i) {
-            records[i].start = 100;
-            records[i].end = 200;
-        }
-        training.finish(api, records.data());
-    }
-    EXPECT_EQ(shared_cache->graph_plans.count(key_a), 0U);
-    EXPECT_EQ(shared_cache->graph_plans.count(key_b), 1U);
-    EXPECT_TRUE(shared_cache->range_images.empty());
-    EXPECT_TRUE(plan_a_weak.expired());
-    EXPECT_TRUE(
-        std::none_of(shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [](const auto &item) {
-            return item == nullptr || item->owner_plan.expired();
-        })
-    );
-
-    // 2. Outer bucket LRU eviction in outer_calendars also purges range_images and
-    //    phase_templates referencing the evicted outer plan's ordinary plans.
-    shared_cache->outer_calendars.set_max_entries(1);
-    std::weak_ptr<const CalendarPlan> outer_plan_weak;
-    {
-        auto ordinary_plan = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(
-            build_static_calendar(phases[0].tasks, clusters, {}, ordinary_plan.get(), {.stable_mix_blocks = true})
-        );
-        outer_plan_weak = ordinary_plan;
-        auto outer_entry_plan = std::make_shared<OuterCalendarPlan>();
-        outer_entry_plan->initial_phase_count = static_cast<uint32_t>(phases.size());
-        outer_entry_plan->placed_phase_count = static_cast<uint32_t>(phases.size());
-        outer_entry_plan->ordinary_plans = {ordinary_plan, inputs[3].plan};
-        {
-            const std::scoped_lock lock(shared_cache->mutex);
-            shared_cache->outer_calendars.try_emplace(9401ULL, OuterCalendarEntry{outer_entry_plan});
-        }
-        auto outer_inputs = inputs;
-        outer_inputs[0].plan = ordinary_plan;
-        RangeCalendarImage img_outer;
-        ASSERT_TRUE(build_cached_range_calendar(
-            outer_inputs, graphs(), outer_count, clusters, &img_outer, pmu, shared_cache.get(),
-            outer_entry_plan->plan_uid
-        ));
-        ASSERT_EQ(shared_cache->range_images.size(), 1U);
-    }
-    EXPECT_FALSE(outer_plan_weak.expired());
-    {
-        const std::scoped_lock lock(shared_cache->mutex);
-        auto replacement_outer = std::make_shared<OuterCalendarPlan>();
-        shared_cache->outer_calendars.try_emplace_with_evict(
-            9402ULL,
-            [&](uint64_t, const OuterCalendarEntry &evicted) {
-                shared_cache->erase_cached_for_outer_entry(evicted);
-            },
-            OuterCalendarEntry{replacement_outer}
-        );
-    }
-    EXPECT_TRUE(shared_cache->range_images.empty());
-    EXPECT_TRUE(outer_plan_weak.expired());
-
-    // 3. Pure-Graph OuterCalendarPlan eviction (no ordinary_plans) also purges its
-    //    RangeCalendarImage directly by outer_plan_uid.
-    {
-        auto pure_outer = std::make_shared<OuterCalendarPlan>();
-        pure_outer->initial_phase_count = 1;
-        pure_outer->placed_phase_count = 1;
-        {
-            const std::scoped_lock lock(shared_cache->mutex);
-            shared_cache->outer_calendars.erase(9402ULL);
-            shared_cache->outer_calendars.try_emplace(9403ULL, OuterCalendarEntry{pure_outer});
-        }
-        const GraphInvocationInput single_inv{0, 0};
-        const GraphPlanInput single_graph{bodies.data(), 1, &single_inv, 1};
-        const std::vector<RangeCalendarInput> pure_inputs{inputs[1]};
-        RangeCalendarImage img_pure;
-        ASSERT_TRUE(build_cached_range_calendar(
-            pure_inputs, single_graph, 1, clusters, &img_pure, nullptr, shared_cache.get(), pure_outer->plan_uid
-        ));
-        ASSERT_EQ(shared_cache->range_images.size(), 1U);
-        {
-            const std::scoped_lock lock(shared_cache->mutex);
-            shared_cache->outer_calendars.try_emplace_with_evict(
-                9404ULL,
-                [&](uint64_t, const OuterCalendarEntry &evicted) {
-                    shared_cache->erase_cached_for_outer_entry(evicted);
-                },
-                OuterCalendarEntry{std::make_shared<OuterCalendarPlan>()}
-            );
-        }
-        EXPECT_TRUE(shared_cache->range_images.empty());
-    }
-}
-
-TEST_F(RangeCalendarCacheTest, ConcurrentReuseDoesNotResurrectOrPinRolledBackOrReplacedPlan) {
-    // Use 5 independent AIV tasks on 2 clusters (4 AIV workers) so cold submission
-    // order puts the long task (5000 cycles) behind a 100-cycle task while
-    // longest-output-first selects a strictly faster replacement plan P2 != P1.
-    BodyTaskShape aiv{2, false, false, 1, 1};
-    const BodyTaskShape body_shape[]{aiv, aiv, aiv, aiv, aiv};
-    const int32_t body_offsets[]{0, 0, 0, 0, 0, 0};
-    ASSERT_EQ(build_graph_template(body_shape, 5, body_offsets, nullptr, 0, 6, &bodies[0]).status, TemplateStatus::OK);
-    bodies[1] = bodies[0];
-    invocations[1].template_index = 1;
-    rebuild_phases();
-    ASSERT_EQ(phases.size(), 4U);
-    inputs.clear();
-    for (auto &phase : phases) {
-        auto plan = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, plan.get(), {.stable_mix_blocks = true}));
-        inputs.push_back({&phase, std::move(plan), false, true});
-    }
-
-    HostApiOps ops{};
-    ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
-        std::memcpy(dest, src, bytes);
-        return 0;
-    };
-    const HostApi api(nullptr, 0, 0, &ops);
-
-    const auto run_interleaving = [&](bool b_completes_before_cleanup, bool publish_replacement) {
-        auto shared_cache = std::make_shared<CalendarCache>();
-        // Warm cache with pre-existing published plans.
-        RangeCalendarImage warm_img;
-        ASSERT_TRUE(build_cached_range_calendar(
-            inputs, graphs(), outer_count, clusters, &warm_img, pmu, shared_cache.get(), outer_plan_uid
-        ));
-        ASSERT_EQ(shared_cache->range_images.size(), 1U);
-        const auto warm_entry = shared_cache->range_images.front();
-        ASSERT_FALSE(shared_cache->phase_templates.empty());
-        const auto warm_templates = shared_cache->phase_templates;
-
-        const GraphBucketKey key{1, 9200};
-        auto p1 = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(build_static_calendar(phases[1].tasks, clusters, {}, p1.get(), {.stable_mix_blocks = true}));
-        const CalendarPlan *const p1_raw = p1.get();
-        const uint64_t p1_uid = p1->plan_uid;
-        const std::weak_ptr<const CalendarPlan> p1_weak = p1;
-
-        auto training = std::make_unique<GraphCalendarTraining>();
-        training->cache = shared_cache;
-        training->key = key;
-        training->baseline = p1;
-        training->cluster_count = clusters;
-        training->owns_training = true;
-        training->copy_phase(phases[1]);
-        {
-            const std::scoped_lock lock(shared_cache->mutex);
-            shared_cache->graph_training.insert_or_assign(key, GraphTrainingSeed{p1, {}});
-        }
-
-        // Bind A owns sampling for P1 (sample=true, cacheable=true), populating
-        // P1's template in phase_templates without touching range_images.
-        {
-            auto a_inputs = inputs;
-            a_inputs[1].plan = p1;
-            a_inputs[1].sample = true;
-            a_inputs[1].cacheable = true;
-            RangeCalendarImage a_ref, a_actual;
-            ASSERT_TRUE(build_range_calendar(a_inputs, graphs(), outer_count, clusters, &a_ref, pmu));
-            ASSERT_TRUE(build_cached_range_calendar(
-                a_inputs, graphs(), outer_count, clusters, &a_actual, pmu, shared_cache.get(), outer_plan_uid
-            ));
-            expect_same_image(a_ref, a_actual);
-        }
-        std::shared_ptr<const CachedPhaseTemplate> p1_tmpl;
-        {
-            const std::scoped_lock lock(shared_cache->mutex);
-            const auto found = std::find_if(
-                shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
-                    return item != nullptr && item->key.plan_uid == p1_uid;
-                }
-            );
-            ASSERT_NE(found, shared_cache->phase_templates.end());
-            p1_tmpl = *found;
-        }
-        ASSERT_EQ(shared_cache->range_images.size(), 1U);
-        EXPECT_EQ(shared_cache->range_images.front(), warm_entry);
-
-        std::promise<void> b_ready;
-        std::promise<void> allow_b_build;
-        std::promise<void> b_done;
-        auto b_ready_future = b_ready.get_future();
-        auto allow_b_future = allow_b_build.get_future();
-        auto b_done_future = b_done.get_future();
-        bool allow_b_signaled = false;
-        std::thread bind_b([&, ready = std::move(b_ready), done = std::move(b_done),
-                            allow = std::move(allow_b_future)]() mutable {
-            bool ready_sent = false;
-            bool done_sent = false;
-            struct NotifyOnExit {
-                std::promise<void> &ready;
-                bool &ready_sent;
-                std::promise<void> &done;
-                bool &done_sent;
-                ~NotifyOnExit() {
-                    if (!ready_sent) ready.set_value();
-                    if (!done_sent) done.set_value();
-                }
-            } notify{ready, ready_sent, done, done_sent};
-
-            std::shared_ptr<const CalendarPlan> borrowed_p1;
-            {
-                const std::scoped_lock lock(shared_cache->mutex);
-                const auto pending = shared_cache->graph_training.find(key);
-                ASSERT_NE(pending, shared_cache->graph_training.end());
-                borrowed_p1 = pending->second.plan.lock();
-            }
-            ASSERT_EQ(borrowed_p1.get(), p1_raw);
-
-            auto b_inputs = inputs;
-            b_inputs[1].plan = borrowed_p1;
-            b_inputs[1].sample = false;
-            b_inputs[1].cacheable = false;  // REUSE branch in state.h
-
-            if (!b_completes_before_cleanup) {
-                ready_sent = true;
-                ready.set_value();
-                allow.wait();
-            }
-
-            RangeCalendarImage b_ref, b_actual;
-            ASSERT_TRUE(build_range_calendar(b_inputs, graphs(), outer_count, clusters, &b_ref, pmu));
-            ASSERT_TRUE(build_cached_range_calendar(
-                b_inputs, graphs(), outer_count, clusters, &b_actual, pmu, shared_cache.get(), outer_plan_uid
-            ));
-            expect_same_image(b_ref, b_actual);
-
-            if (b_completes_before_cleanup) {
-                const std::scoped_lock lock(shared_cache->mutex);
-                EXPECT_EQ(shared_cache->range_images.size(), 1U);
-                EXPECT_EQ(shared_cache->range_images.front(), warm_entry);
-                const auto p1_count = std::count_if(
-                    shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
-                        return item != nullptr && item->key.plan_uid == p1_uid;
-                    }
-                );
-                EXPECT_EQ(p1_count, 1);
-            }
-            b_inputs.clear();
-            borrowed_p1.reset();
-            done_sent = true;
-            done.set_value();
-        });
-        struct JoinOnExit {
-            std::thread &worker;
-            std::promise<void> &allow;
-            bool &allow_sent;
-            ~JoinOnExit() {
-                if (!allow_sent) allow.set_value();
-                if (worker.joinable()) worker.join();
-            }
-        } join_guard{bind_b, allow_b_build, allow_b_signaled};
-
-        const auto cleanup_a = [&] {
-            if (publish_replacement) {
-                const std::array<uint64_t, 5> durations{100, 100, 100, 100, 5000};
-                std::vector<CalendarTiming> records(p1->logical_row_by_packed.size());
-                for (size_t i = 0; i < records.size(); ++i) {
-                    const auto row = p1->logical_row_by_packed[i];
-                    records[i].start = 100;
-                    records[i].end = 100 + durations[row];
-                }
-                training->finish(api, records.data());
-                ASSERT_EQ(shared_cache->graph_plans.count(key), 1U);
-                ASSERT_NE(shared_cache->graph_plans.at(key).plan.get(), p1_raw);
-            }
-            training.reset();
-            p1.reset();
-        };
-
-        if (!b_completes_before_cleanup) {
-            // Order 1: B acquires REUSE P1 and pauses -> A rolls back or publishes P2 -> B completes.
-            b_ready_future.wait();
-            cleanup_a();
-            EXPECT_FALSE(p1_weak.expired());  // B still holds its local shared_ptr.
-            allow_b_signaled = true;
-            allow_b_build.set_value();
-            b_done_future.wait();
-        } else {
-            // Order 2: B acquires REUSE P1 and completes -> A rolls back or publishes P2.
-            b_done_future.wait();
-            cleanup_a();
-        }
-        if (!allow_b_signaled) {
-            allow_b_signaled = true;
-            allow_b_build.set_value();
-        }
-        bind_b.join();
-
-        // After both A and B drop local references, P1 must be completely released
-        // and absent from both range_images and phase_templates.
-        EXPECT_TRUE(p1_weak.expired());
-        EXPECT_TRUE(p1_tmpl->owner_plan.expired());
-        EXPECT_TRUE(shared_cache->graph_training.empty());
-        ASSERT_EQ(shared_cache->range_images.size(), 1U);
-        EXPECT_EQ(shared_cache->range_images.front(), warm_entry);
-        EXPECT_TRUE(
-            std::none_of(shared_cache->range_images.begin(), shared_cache->range_images.end(), [&](const auto &img) {
-                return std::any_of(img->plans.begin(), img->plans.end(), [&](const auto &plan) {
-                    return plan.get() == p1_raw;
-                });
-            })
-        );
-        EXPECT_TRUE(
-            std::none_of(
-                shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
-                    return item == nullptr || item->key.plan_uid == p1_uid || item->owner_plan.expired();
-                }
-            )
-        );
-        for (const auto &warm_tmpl : warm_templates) {
-            EXPECT_NE(
-                std::find(shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), warm_tmpl),
-                shared_cache->phase_templates.end()
-            );
-            EXPECT_FALSE(warm_tmpl->owner_plan.expired());
-        }
-
-        // Pre-existing warm entry remains intact and hits directly.
-        RangeCalendarImage warm_after;
-        ASSERT_TRUE(build_cached_range_calendar(
-            inputs, graphs(), outer_count, clusters, &warm_after, pmu, shared_cache.get(), outer_plan_uid
-        ));
-        expect_same_image(warm_img, warm_after);
-        ASSERT_EQ(shared_cache->range_images.size(), 1U);
-        EXPECT_EQ(shared_cache->range_images.front(), warm_entry);
-    };
-
-    SCOPED_TRACE("Order 1 (B pauses -> A rolls back -> B finishes)");
-    ASSERT_NO_FATAL_FAILURE(run_interleaving(false, false));
-    SCOPED_TRACE("Order 1 (B pauses -> A publishes P2 -> B finishes)");
-    ASSERT_NO_FATAL_FAILURE(run_interleaving(false, true));
-    SCOPED_TRACE("Order 2 (B finishes -> A rolls back)");
-    ASSERT_NO_FATAL_FAILURE(run_interleaving(true, false));
-    SCOPED_TRACE("Order 2 (B finishes -> A publishes P2)");
-    ASSERT_NO_FATAL_FAILURE(run_interleaving(true, true));
-}
-
-TEST_F(RangeCalendarCacheTest, ConcurrentPlanEvictionSkipsRangeImageWriteback) {
-    // Use an OUTER partition of capacity 1 and simulate a bind A selecting published plan P,
-    // pausing before lock-free assembly while background training publishes Q and evicts P,
-    // and then resuming build_cached_range_calendar_shared(). A must succeed for its current
-    // run without resurrecting the evicted plan P into range_images.
-    auto shared_cache = std::make_shared<CalendarCache>();
-    shared_cache->outer_calendars.set_max_entries(1);
-    constexpr uint64_t key_p = 9501, key_q = 9502;
-    uint64_t selected_uid = 0;
-    std::weak_ptr<const CalendarPlan> plan_p_weak;
-    {
-        auto plan_p = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(build_static_calendar(phases[0].tasks, clusters, {}, plan_p.get(), {.stable_mix_blocks = true}));
-        plan_p_weak = plan_p;
-        uint64_t selected_eviction_gen = 0;
-        {
-            const std::scoped_lock lock(shared_cache->mutex);
-            auto outer_plan = std::make_shared<OuterCalendarPlan>();
-            outer_plan->ordinary_plans.push_back(plan_p);
-            ASSERT_TRUE(shared_cache->publish_outer(key_p, {outer_plan, {}}));
-            const auto *found = shared_cache->outer_calendars.find_and_touch(key_p);
-            ASSERT_NE(found, nullptr);
-            selected_uid = found->plan->plan_uid;
-            selected_eviction_gen = shared_cache->plan_eviction_generation;
-        }
-
-        // Bind A holds its local ref to plan_p and pauses before range-image assembly while
-        // thread B finishes training key_q and evicts key_p from the 1-slot OUTER partition.
-        HostApiOps ops{};
-        ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
-            std::memcpy(dest, src, bytes);
-            return 0;
-        };
-        const HostApi api(nullptr, 0, 0, &ops);
-        {
-            auto plan_q = std::make_shared<CalendarPlan>();
-            ASSERT_TRUE(
-                build_static_calendar(phases[0].tasks, clusters, {}, plan_q.get(), {.stable_mix_blocks = true})
-            );
-            OuterCalendarTraining training;
-            training.cache = shared_cache;
-            training.outer_hash = key_q;
-            training.training_token = 1;
-            training.baselines = {plan_q};
-            training.cluster_count = clusters;
-            training.owns_training = true;
-            std::vector<CalendarPhase> flat;
-            ASSERT_TRUE(plan_calendar_phases(phases[0].tasks, {}, &flat));
-            ASSERT_TRUE(training.copy_outer_graph(phases[0].tasks, phases[0].contract, {}, flat));
-            {
-                const std::scoped_lock lock(shared_cache->mutex);
-                shared_cache->outer_training.insert_or_assign(key_q, OuterTrainingSeed{1, 1, {plan_q}});
-            }
-            std::vector<CalendarTiming> records(plan_q->logical_row_by_packed.size());
-            for (size_t i = 0; i < records.size(); ++i) {
-                records[i].start = 100;
-                records[i].end = 200;
-            }
-            training.finish(api, {records.data()});
-        }
-        EXPECT_EQ(shared_cache->outer_calendars.count(key_p), 0U);
-        EXPECT_EQ(shared_cache->outer_calendars.count(key_q), 1U);
-
-        EXPECT_GT(shared_cache->plan_eviction_generation, selected_eviction_gen);
-        // Bind A resumes lock-free assembly with the eviction generation captured at plan hit.
-        const uint32_t count = phases[0].tasks.size();
-        const std::vector<RangeCalendarInput> a_inputs{{&phases[0], plan_p, false, true}};
-        RangeCalendarImage reference, owned;
-        std::shared_ptr<const RangeCalendarImage> cached;
-        ASSERT_TRUE(build_range_calendar(a_inputs, {}, count, clusters, &reference, nullptr));
-        ASSERT_TRUE(build_cached_range_calendar_shared(
-            a_inputs, {}, count, clusters, &cached, &owned, nullptr, shared_cache.get(), selected_uid,
-            &selected_eviction_gen
-        ));
-        ASSERT_NE(cached, nullptr);
-        EXPECT_TRUE(owned.bytes.empty());
-        expect_same_image(reference, *cached);
-        EXPECT_TRUE(shared_cache->range_images.empty());
-    }
-    EXPECT_TRUE(shared_cache->range_images.empty());
-    EXPECT_TRUE(plan_p_weak.expired());
-}
-
-TEST_F(RangeCalendarCacheTest, ConcurrentPlanEvictionSkipsPhaseTemplateWritebackOnPartialCacheBuild) {
-    // Cover the !cache_full_image && has_graph path: bind A selects published GRAPH_BUCKET plan P
-    // for a cacheable phase while another phase is non-cacheable, then pauses before lock-free
-    // assembly while background training publishes Q and evicts P. A must succeed for its current
-    // run without retaining stale templates for P in phase_templates.
-    auto shared_cache = std::make_shared<CalendarCache>();
-    shared_cache->graph_plans.set_max_entries(1);
-    const GraphBucketKey key_p{9601, 0}, key_q{9601, 1};
-
-    std::weak_ptr<const CalendarPlan> plan_p_weak;
-    {
-        auto plan_p = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(build_static_calendar(phases[1].tasks, clusters, {}, plan_p.get(), {.stable_mix_blocks = true}));
-        const uint64_t plan_p_uid = plan_p->plan_uid;
-        plan_p_weak = plan_p;
-        uint64_t selected_eviction_gen = 0;
-        {
-            const std::scoped_lock lock(shared_cache->mutex);
-            shared_cache->graph_plans.try_emplace(key_p, GraphCalendarEntry{plan_p, {}});
-            const auto *found = shared_cache->graph_plans.find_and_touch(key_p);
-            ASSERT_NE(found, nullptr);
-            selected_eviction_gen = shared_cache->plan_eviction_generation;
-        }
-
-        auto a_inputs = inputs;
-        a_inputs[1].plan = plan_p;
-        a_inputs[1].sample = false;
-        a_inputs[1].cacheable = true;
-        a_inputs[2].cacheable = false;
-
-        HostApiOps ops{};
-        ops.copy_from_device = [](void *, void *dest, const void *src, size_t bytes) {
-            std::memcpy(dest, src, bytes);
-            return 0;
-        };
-        const HostApi api(nullptr, 0, 0, &ops);
-        {
-            auto plan_q = std::make_shared<CalendarPlan>();
-            ASSERT_TRUE(
-                build_static_calendar(phases[1].tasks, clusters, {}, plan_q.get(), {.stable_mix_blocks = true})
-            );
-            GraphCalendarTraining training;
-            training.cache = shared_cache;
-            training.key = key_q;
-            training.baseline = plan_q;
-            training.cluster_count = clusters;
-            training.owns_training = true;
-            training.copy_phase(phases[1]);
-            {
-                const std::scoped_lock lock(shared_cache->mutex);
-                shared_cache->graph_training.insert_or_assign(key_q, GraphTrainingSeed{plan_q, {}});
-            }
-            std::vector<CalendarTiming> records(plan_q->logical_row_by_packed.size());
-            for (size_t i = 0; i < records.size(); ++i) {
-                records[i].start = 100;
-                records[i].end = 200;
-            }
-            training.finish(api, records.data());
-        }
-        EXPECT_EQ(shared_cache->graph_plans.count(key_p), 0U);
-        EXPECT_EQ(shared_cache->graph_plans.count(key_q), 1U);
-        EXPECT_GT(shared_cache->plan_eviction_generation, selected_eviction_gen);
-
-        RangeCalendarImage reference, owned;
-        std::shared_ptr<const RangeCalendarImage> cached;
-        ASSERT_TRUE(build_range_calendar(a_inputs, graphs(), outer_count, clusters, &reference, pmu));
-        ASSERT_TRUE(build_cached_range_calendar_shared(
-            a_inputs, graphs(), outer_count, clusters, &cached, &owned, pmu, shared_cache.get(), outer_plan_uid,
-            &selected_eviction_gen
-        ));
-        EXPECT_EQ(cached, nullptr);
-        expect_same_image(reference, owned);
-        EXPECT_TRUE(shared_cache->range_images.empty());
-        EXPECT_TRUE(
-            std::none_of(
-                shared_cache->phase_templates.begin(), shared_cache->phase_templates.end(), [&](const auto &item) {
-                    return item != nullptr && item->key.plan_uid == plan_p_uid;
-                }
-            )
-        );
-        EXPECT_TRUE(shared_cache->phase_templates.empty());
-    }
-    EXPECT_TRUE(shared_cache->phase_templates.empty());
-    EXPECT_TRUE(plan_p_weak.expired());
 }
 
 void expect_flat_fold_parity(
@@ -2130,321 +927,19 @@ TEST(ControlFoldingFlatTest, ParityAcrossSingleChainMultiConsumerMaxFaninDuplica
     }
 }
 
-void expect_same_phase(const CalendarPhase &expected, const CalendarPhase &actual) {
-    EXPECT_EQ(actual.invocation, expected.invocation);
-    EXPECT_EQ(actual.allow_cross_group_handoffs, expected.allow_cross_group_handoffs);
-    EXPECT_EQ(actual.phase_exit_sync, expected.phase_exit_sync);
-    EXPECT_EQ(actual.execution_rows, expected.execution_rows);
-    EXPECT_EQ(actual.task_ids, expected.task_ids);
-    EXPECT_EQ(actual.fanins, expected.fanins);
-    ASSERT_EQ(actual.tasks.size(), expected.tasks.size());
-    for (size_t i = 0; i < expected.tasks.size(); ++i) {
-        const auto &e = expected.tasks[i];
-        const auto &a = actual.tasks[i];
-        EXPECT_EQ(a.core_type_index, e.core_type_index) << "task=" << i;
-        EXPECT_EQ(a.is_mix, e.is_mix) << "task=" << i;
-        EXPECT_EQ(a.inline_completed, e.inline_completed) << "task=" << i;
-        ASSERT_EQ(a.fanin_count, e.fanin_count) << "task=" << i;
-        EXPECT_EQ(a.block_num, e.block_num) << "task=" << i;
-        EXPECT_EQ(a.subtask_count, e.subtask_count) << "task=" << i;
-        EXPECT_EQ(a.sync_start, e.sync_start) << "task=" << i;
-        EXPECT_EQ(a.has_predicate, e.has_predicate) << "task=" << i;
-        EXPECT_EQ(a.active_mask, e.active_mask) << "task=" << i;
-        EXPECT_EQ(a.may_defer, e.may_defer) << "task=" << i;
-        EXPECT_EQ(a.phase_anchor, e.phase_anchor) << "task=" << i;
-        for (int32_t k = 0; k < e.fanin_count; ++k) {
-            ASSERT_NE(a.fanin_ids, nullptr);
-            ASSERT_NE(e.fanin_ids, nullptr);
-            EXPECT_EQ(a.fanin_ids[k], e.fanin_ids[k]) << "task=" << i << " fanin=" << k;
-        }
-    }
-}
-
-TEST(GraphBindingChecksTest, RepeatedSlotsShareChecksOnlyWithinTheSameTemplatePlanAndBind) {
-    std::vector<uint64_t> scratch;
-    for (int bind = 0; bind < 2; ++bind) {
-        GraphBindingChecks checks(scratch, 2, 6);
-        EXPECT_TRUE(checks.first(0, 11));
-        EXPECT_TRUE(checks.first(1, 11));
-        EXPECT_TRUE(checks.first(0, 12));
-        EXPECT_FALSE(checks.first(0, 11));
-        EXPECT_FALSE(checks.first(0, 12));
-        EXPECT_FALSE(checks.first(1, 11));
-    }
-}
-
-TEST_F(RangeCalendarCacheTest, RepeatedGraphSlotsUseTheCachedBodyForAssemblyAndLookup) {
-    RangeCalendarImage reference;
-    ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &reference, pmu));
-    std::vector<CalendarPhase> slots;
-    ASSERT_TRUE(plan_outer_calendar_phases(outer, graphs(), &slots));
-    ASSERT_EQ(slots.size(), inputs.size());
-    auto body = std::make_shared<CalendarPhase>();
-    copy_calendar_phase_deep(phases[1], *body);
-    auto bound = inputs;
-    for (size_t i = 0; i < slots.size(); ++i) {
-        bound[i].phase = &slots[i];
-        if (slots[i].invocation < 0) continue;
-        ASSERT_TRUE(slots[i].tasks.empty());
-        bound[i].graph_body = body;
-    }
-
-    RangeCalendarImage image;
-    ASSERT_TRUE(
-        build_cached_range_calendar(bound, graphs(), outer_count, clusters, &image, pmu, &cache, outer_plan_uid)
-    );
-    expect_same_image(reference, image);
-    std::shared_ptr<const RangeCalendarImage> hit;
-    const auto lookup = [&] {
-        return lookup_cached_range_calendar(bound, graphs(), outer_count, clusters, &hit, pmu, &cache, outer_plan_uid);
-    };
-    EXPECT_EQ(lookup(), RangeCalendarLookupStatus::HIT);
-    ++body->execution_rows;
-    EXPECT_EQ(lookup(), RangeCalendarLookupStatus::ERROR);
-    EXPECT_FALSE(hit);
-}
-
-TEST_F(RangeCalendarCacheTest, SkeletonPlanningAndLazyMaterializationMatchFullPlanning) {
-    // Include a foldable dependency-only body task inside bodies[0] so body folding row counts
-    // are exercised on both skeleton validation and lazy materialization.
-    BodyTaskShape mix{7, true, false, 2, 6};
-    BodyTaskShape ctrl{0, false, false, 1, 0};
-    BodyTaskShape deferred{1, false, false, 1, 1};
-    deferred.may_defer = true;
-    const BodyTaskShape shape[]{mix, ctrl, deferred};
-    const int32_t offsets[]{0, 0, 1, 2};
-    const int32_t fanins[]{0, 1};
-    ASSERT_EQ(build_graph_template(shape, 3, offsets, fanins, 2, 6, &bodies[0]).status, TemplateStatus::OK);
-    bodies[1] = bodies[0];
-    rebuild_phases();
-    inputs.clear();
-    for (auto &phase : phases) {
-        auto plan = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, plan.get(), {.stable_mix_blocks = true}));
-        inputs.push_back({&phase, plan, false});
-    }
-    inputs[2].plan = inputs[1].plan;
-
-    // Warm the range_images cache via full build.
-    RangeCalendarImage reference;
-    ASSERT_NO_FATAL_FAILURE(check_build(reference));
-    ASSERT_EQ(cache.range_images.size(), 1U);
-
-    // 1. Skeleton planning skips tasks/fanins while preserving exact task_count and execution_rows.
-    std::vector<CalendarPhase> skeleton;
-    ASSERT_TRUE(plan_calendar_phases_skeleton(outer, graphs(), &skeleton));
-    ASSERT_EQ(skeleton.size(), phases.size());
-    for (size_t i = 0; i < skeleton.size(); ++i) {
-        EXPECT_FALSE(skeleton[i].materialized);
-        EXPECT_TRUE(skeleton[i].tasks.empty());
-        EXPECT_TRUE(skeleton[i].fanins.empty());
-        EXPECT_EQ(skeleton[i].task_count(), phases[i].tasks.size());
-        EXPECT_EQ(skeleton[i].execution_rows, phases[i].execution_rows);
-        EXPECT_EQ(skeleton[i].invocation, phases[i].invocation);
-        EXPECT_EQ(skeleton[i].phase_exit_sync, phases[i].phase_exit_sync);
-    }
-
-    // 2. Warm range_images lookup hits directly from skeleton phases with zero planning calls.
-    auto skel_inputs = inputs;
-    for (size_t i = 0; i < skeleton.size(); ++i)
-        skel_inputs[i].phase = &skeleton[i];
-    const auto barriers_before = range_calendar_detail::barrier_planning_call_counter().load();
-    std::shared_ptr<const RangeCalendarImage> hit_img;
-    EXPECT_EQ(
-        lookup_cached_range_calendar(
-            skel_inputs, graphs(), outer_count, clusters, &hit_img, pmu, &cache, outer_plan_uid
-        ),
-        RangeCalendarLookupStatus::HIT
-    );
-    ASSERT_NE(hit_img, nullptr);
-    EXPECT_EQ(range_calendar_detail::barrier_planning_call_counter().load(), barriers_before);
-    expect_same_image(reference, *hit_img);
-
-    // 3. Dimension mismatch and outer task count mismatch return ERROR even on skeleton path.
-    EXPECT_EQ(
-        lookup_cached_range_calendar(
-            skel_inputs, graphs(), outer_count + 1, clusters, &hit_img, pmu, &cache, outer_plan_uid
-        ),
-        RangeCalendarLookupStatus::ERROR
-    );
-    skeleton[0].execution_rows += 1;
-    EXPECT_EQ(
-        lookup_cached_range_calendar(
-            skel_inputs, graphs(), outer_count, clusters, &hit_img, pmu, &cache, outer_plan_uid
-        ),
-        RangeCalendarLookupStatus::ERROR
-    );
-    skeleton[0].execution_rows -= 1;
-
-    // 4. Cache eviction triggers MISS; direct build_cached_range_calendar_shared rejects unmaterialized skeleton,
-    //    then lazy materialization matches full planning and rebuild matches reference.
-    cache.range_images.clear();
-    EXPECT_EQ(
-        lookup_cached_range_calendar(
-            skel_inputs, graphs(), outer_count, clusters, &hit_img, pmu, &cache, outer_plan_uid
-        ),
-        RangeCalendarLookupStatus::MISS
-    );
-    EXPECT_EQ(hit_img, nullptr);
-    RangeCalendarImage rejected_owned;
-    EXPECT_FALSE(build_cached_range_calendar_shared(
-        skel_inputs, graphs(), outer_count, clusters, &hit_img, &rejected_owned, pmu, &cache, outer_plan_uid
-    ));
-    EXPECT_EQ(hit_img, nullptr);
-    EXPECT_TRUE(rejected_owned.bytes.empty());
-    EXPECT_TRUE(cache.range_images.empty());
-    for (size_t i = 0; i < skeleton.size(); ++i) {
-        ASSERT_TRUE(calendar_phase_detail::materialize_calendar_phase(skeleton[i], outer, graphs()));
-        EXPECT_TRUE(skeleton[i].materialized);
-        expect_same_phase(phases[i], skeleton[i]);
-    }
-    RangeCalendarImage owned;
-    ASSERT_TRUE(build_cached_range_calendar_shared(
-        skel_inputs, graphs(), outer_count, clusters, &hit_img, &owned, pmu, &cache, outer_plan_uid
-    ));
-    ASSERT_NE(hit_img, nullptr);
-    expect_same_image(reference, *hit_img);
-
-    // 5. outer_graph_slots_match detects matches and every mismatch shape.
-    const auto expected_slots = extract_outer_graph_slots(phases, graphs());
-    EXPECT_TRUE(outer_graph_slots_match(expected_slots, skeleton, graphs()));
-    auto bad_phase_idx = expected_slots;
-    bad_phase_idx[0].phase_index += 1;
-    EXPECT_FALSE(outer_graph_slots_match(bad_phase_idx, skeleton, graphs()));
-    auto bad_shell = expected_slots;
-    bad_shell[0].shell_task_id += 1;
-    EXPECT_FALSE(outer_graph_slots_match(bad_shell, skeleton, graphs()));
-    auto short_slots = expected_slots;
-    short_slots.pop_back();
-    EXPECT_FALSE(outer_graph_slots_match(short_slots, skeleton, graphs()));
-
-    // 6. apply_ordinary_placement_skeleton matches apply_ordinary_placement (including dropping an emptied phase).
-    std::vector<uint32_t> positions(outer.size(), UINT32_MAX);
-    for (uint32_t id : phases[0].task_ids)
-        positions[id] = 0;
-    for (uint32_t id : phases[3].task_ids)
-        positions[id] = 0;  // move tail ordinary task into phase 0
-    std::vector<CalendarPhase> full_placed, skel_placed;
-    ASSERT_TRUE(plan_calendar_phases(outer, graphs(), &full_placed));
-    ASSERT_TRUE(plan_calendar_phases_skeleton(outer, graphs(), &skel_placed));
-    calendar_phase_detail::apply_ordinary_placement(outer, positions, full_placed);
-    calendar_phase_detail::apply_ordinary_placement_skeleton(outer, positions, skel_placed);
-    ASSERT_EQ(skel_placed.size(), full_placed.size());
-    for (size_t i = 0; i < skel_placed.size(); ++i) {
-        EXPECT_FALSE(skel_placed[i].materialized);
-        EXPECT_EQ(skel_placed[i].task_count(), full_placed[i].tasks.size());
-        EXPECT_EQ(skel_placed[i].execution_rows, full_placed[i].execution_rows);
-        ASSERT_TRUE(calendar_phase_detail::materialize_calendar_phase(skel_placed[i], outer, graphs()));
-        expect_same_phase(full_placed[i], skel_placed[i]);
-    }
-
-    // 7. No-Graph skeleton parity (both all-active and with inline_completed tasks).
-    std::vector<TaskInput> plain_outer(4);
-    std::array<std::vector<int32_t>, 4> plain_fanins{{{}, {0}, {0, 1}, {2}}};
-    for (size_t i = 0; i < plain_outer.size(); ++i) {
-        plain_outer[i] = make_ordinary_task(i % 2 == 0 ? 1 : 2, static_cast<int32_t>(i + 1));
-        plain_outer[i].fanin_count = static_cast<int32_t>(plain_fanins[i].size());
-        plain_outer[i].fanin_ids = plain_fanins[i].empty() ? nullptr : plain_fanins[i].data();
-    }
-    for (bool with_inline : {false, true}) {
-        plain_outer[1].inline_completed = with_inline;
-        std::vector<CalendarPhase> full_plain, skel_plain;
-        ASSERT_TRUE(plan_calendar_phases(plain_outer, {}, &full_plain));
-        ASSERT_TRUE(plan_calendar_phases_skeleton(plain_outer, {}, &skel_plain));
-        ASSERT_EQ(skel_plain.size(), full_plain.size());
-        EXPECT_FALSE(skel_plain[0].materialized);
-        EXPECT_EQ(skel_plain[0].task_count(), full_plain[0].tasks.size());
-        EXPECT_EQ(skel_plain[0].execution_rows, full_plain[0].execution_rows);
-        ASSERT_TRUE(calendar_phase_detail::materialize_calendar_phase(skel_plain[0], plain_outer, {}));
-        expect_same_phase(full_plain[0], skel_plain[0]);
-    }
-
-    // 7b. phase_anchor and pure-Graph (all ordinary tasks inline_completed) skeleton parity.
-    {
-        // phase_anchor on an independent ordinary task before a Graph keeps it ahead of the Graph.
-        std::vector<TaskInput> anchor_outer(4);
-        anchor_outer[0] = make_ordinary_task(1);
-        anchor_outer[1] = make_ordinary_task(2);
-        anchor_outer[1].phase_anchor = true;
-        anchor_outer[2] = TaskInput{};
-        anchor_outer[2].graph_invocation = 0;
-        anchor_outer[3] = make_ordinary_task(1);
-        const std::array<GraphInvocationInput, 1> single_inv{{{2, 0}}};
-        const GraphPlanInput single_graph{bodies.data(), 1, single_inv.data(), single_inv.size()};
-        std::vector<CalendarPhase> full_anchor, skel_anchor;
-        ASSERT_TRUE(plan_calendar_phases(anchor_outer, single_graph, &full_anchor));
-        ASSERT_TRUE(plan_calendar_phases_skeleton(anchor_outer, single_graph, &skel_anchor));
-        ASSERT_EQ(skel_anchor.size(), full_anchor.size());
-        for (size_t i = 0; i < skel_anchor.size(); ++i) {
-            EXPECT_FALSE(skel_anchor[i].materialized);
-            EXPECT_EQ(skel_anchor[i].task_count(), full_anchor[i].tasks.size());
-            EXPECT_EQ(skel_anchor[i].execution_rows, full_anchor[i].execution_rows);
-            ASSERT_TRUE(calendar_phase_detail::materialize_calendar_phase(skel_anchor[i], anchor_outer, single_graph));
-            expect_same_phase(full_anchor[i], skel_anchor[i]);
-        }
-
-        // Pure-Graph outer DAG where all non-Graph ordinary tasks are inline_completed.
-        std::vector<TaskInput> pure_graph_outer = anchor_outer;
-        pure_graph_outer[0].inline_completed = true;
-        pure_graph_outer[1].inline_completed = true;
-        pure_graph_outer[3].inline_completed = true;
-        std::vector<CalendarPhase> full_pure, skel_pure;
-        ASSERT_TRUE(plan_calendar_phases(pure_graph_outer, single_graph, &full_pure));
-        ASSERT_TRUE(plan_calendar_phases_skeleton(pure_graph_outer, single_graph, &skel_pure));
-        ASSERT_EQ(skel_pure.size(), 1U);
-        ASSERT_EQ(full_pure.size(), 1U);
-        EXPECT_FALSE(skel_pure[0].materialized);
-        EXPECT_EQ(skel_pure[0].invocation, 0);
-        EXPECT_EQ(skel_pure[0].task_count(), full_pure[0].tasks.size());
-        EXPECT_EQ(skel_pure[0].execution_rows, full_pure[0].execution_rows);
-        ASSERT_TRUE(calendar_phase_detail::materialize_calendar_phase(skel_pure[0], pure_graph_outer, single_graph));
-        expect_same_phase(full_pure[0], skel_pure[0]);
-    }
-
-    // 8. Invalid Graph body mask/fanin rejected identically on skeleton path and preserves *out.
-    {
-        auto bad_body = bodies[0];
-        bad_body.tasks[0].active_mask = 9;
-        std::array<HostGraphTemplate, 2> bad_bodies{bad_body, bodies[1]};
-        const GraphPlanInput bad_graphs{bad_bodies.data(), bad_bodies.size(), invocations.data(), invocations.size()};
-        std::vector<CalendarPhase> preserved;
-        ASSERT_TRUE(plan_calendar_phases_skeleton(outer, graphs(), &preserved));
-        const size_t preserved_size = preserved.size();
-        EXPECT_FALSE(plan_calendar_phases_skeleton(outer, bad_graphs, &preserved));
-        EXPECT_EQ(preserved.size(), preserved_size);
-
-        auto bad_fanin_body = bodies[0];
-        bad_fanin_body.fanin_indices[0] = 2;  // forward edge inside body
-        bad_bodies[0] = bad_fanin_body;
-        EXPECT_FALSE(plan_calendar_phases_skeleton(outer, bad_graphs, &preserved));
-        EXPECT_EQ(preserved.size(), preserved_size);
-
-        // Direct build_graph_phase must also leave phases unchanged on empty or invalid body.
-        HostGraphTemplate empty_body{};
-        EXPECT_FALSE(calendar_phase_detail::build_graph_phase(empty_body, 0, preserved));
-        EXPECT_EQ(preserved.size(), preserved_size);
-        EXPECT_FALSE(calendar_phase_detail::build_graph_phase(bad_body, 0, preserved));
-        EXPECT_EQ(preserved.size(), preserved_size);
-        EXPECT_FALSE(calendar_phase_detail::build_graph_phase(bad_fanin_body, 0, preserved));
-        EXPECT_EQ(preserved.size(), preserved_size);
-    }
-}
-
-TEST_F(RangeCalendarCacheTest, BindRangeCalendarToBufferParityAcrossReplicasInlineAndExternalWaits) {
-    RangeCalendarImage source;
-    ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &source, pmu));
+TEST_F(RangeCalendarCacheTest, BindCalendarToBufferParityAcrossReplicasInlineAndExternalWaits) {
+    CalendarImage source;
+    ASSERT_TRUE(build_calendar(inputs, graphs(), outer_count, clusters, &source, pmu));
     const std::vector<std::byte> pristine_bytes = source.bytes;
 
     // Confirm the image contains ordinary + graph body dispatches and both inline + external waits.
     bool saw_ordinary_inline = false;
     bool saw_ordinary_external = false;
-    bool saw_graph_body = false;
+    bool saw_graph_body = source.load<CalendarGraphBinding>(source.header.patch_offset).task_count != 0;
     for (const auto &patch : source.dispatches) {
-        const auto d = source.load<CalendarDispatch>(patch.offset);
+        const auto d = patch.record();
         const bool is_inline = d.waits_offset == patch.offset + offsetof(CalendarDispatch, inline_wait);
-        if (patch.graph_body) {
-            saw_graph_body = true;
-        } else if (is_inline) {
+        if (is_inline) {
             saw_ordinary_inline = true;
         } else if (d.waits_offset != 0) {
             saw_ordinary_external = true;
@@ -2456,7 +951,7 @@ TEST_F(RangeCalendarCacheTest, BindRangeCalendarToBufferParityAcrossReplicasInli
 
     BindTables ref_host{}, buf_host{};
     PercounterLayout layout{};
-    layout.task_count = source.completion.tasks.size();
+    layout.task_count = source.task_count;
     layout.control_offset = offsetof(BindTables, control);
     layout.counters_offset = offsetof(BindTables, counters);
     ASSERT_LE(layout.task_count, ref_host.counters.size());
@@ -2474,18 +969,16 @@ TEST_F(RangeCalendarCacheTest, BindRangeCalendarToBufferParityAcrossReplicasInli
     }
     buf_host = ref_host;
 
-    std::vector<uint64_t> notifications(source.load<CalendarRangeHeader>(0).notify_slots_count);
+    std::vector<uint64_t> notifications(source.load<CalendarHeader>(0).notify_slots_count);
     for (size_t i = 0; i < notifications.size(); ++i)
         notifications[i] = 0x20000ULL + i * 32ULL;
 
-    // Bind in-place on a clone vs bind_range_calendar_to_buffer onto a separate destination buffer.
-    RangeCalendarImage inplace = source;
-    ASSERT_TRUE(bind_range_calendar(inplace, layout, &ref_host, notifications));
+    // Bind in-place on a clone vs bind_calendar_to_buffer onto a separate destination buffer.
+    CalendarImage inplace = source;
+    ASSERT_TRUE(bind_calendar(inplace, layout, &ref_host, notifications));
 
     std::vector<std::byte> dest_buf = source.bytes;
-    ASSERT_TRUE(
-        bind_range_calendar_to_buffer(source, layout, &buf_host, dest_buf.data(), dest_buf.size(), notifications)
-    );
+    ASSERT_TRUE(bind_calendar_to_buffer(source, layout, &buf_host, dest_buf.data(), dest_buf.size(), notifications));
 
     // Source image bytes must remain completely untouched.
     EXPECT_EQ(source.bytes, pristine_bytes);
@@ -2497,14 +990,14 @@ TEST_F(RangeCalendarCacheTest, BindRangeCalendarToBufferParityAcrossReplicasInli
         CalendarDispatch base_d{};
         std::memcpy(&base_d, dest_buf.data() + patch.offset, sizeof(base_d));
         const auto &counter = buf_host.counters[patch.global_task];
-        const bool is_inline = base_d.waits_offset == patch.offset + offsetof(CalendarDispatch, inline_wait);
+        const bool is_inline = patch.inline_wait_index != UINT32_MAX;
         if (is_inline) {
             EXPECT_NE(base_d.inline_wait.read_cmd, 0ULL);
         }
         for (uint32_t replica = 1; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
-            const uint32_t displacement = replica * patch.replica_stride;
+            const uint32_t displacement = replica * source.header.replica_stride;
             CalendarDispatch rep_d{};
-            std::memcpy(&rep_d, dest_buf.data() + patch.offset + displacement, sizeof(rep_d));
+            std::memcpy(&rep_d, dest_buf.data() + patch.offset + replica * source.header.outer_stride, sizeof(rep_d));
             EXPECT_EQ(rep_d.done_add_cmd, base_d.done_add_cmd);
             EXPECT_EQ(rep_d.kernel_entry, base_d.kernel_entry);
             EXPECT_EQ(rep_d.kernel_id, base_d.kernel_id);
@@ -2517,7 +1010,7 @@ TEST_F(RangeCalendarCacheTest, BindRangeCalendarToBufferParityAcrossReplicasInli
             } else {
                 EXPECT_EQ(rep_d.waits_offset, base_d.waits_offset);
             }
-            if (!patch.graph_body && counter.argument_replica_base != 0) {
+            if (counter.argument_replica_base != 0) {
                 auto expected_prefetch = counter.prefetch;
                 expected_prefetch.tensor_distance = expected_prefetch.tensor_bytes;
                 EXPECT_EQ(rep_d.prefetch_word, calendar_argument_prefetch_word(expected_prefetch));
@@ -2534,16 +1027,16 @@ TEST_F(RangeCalendarCacheTest, BindRangeCalendarToBufferParityAcrossReplicasInli
     }
 }
 
-TEST_F(RangeCalendarCacheTest, BindRangeCalendarRejectsMismatchedInlineWaitMetadata) {
-    RangeCalendarImage source;
-    ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &source, pmu));
+TEST_F(RangeCalendarCacheTest, EncodingRejectsMismatchedDispatchAndInlineWaitMetadata) {
+    CalendarImage source;
+    ASSERT_TRUE(build_calendar(inputs, graphs(), outer_count, clusters, &source, pmu));
 
     size_t inline_dispatch_idx = source.dispatches.size();
     size_t non_inline_dispatch_idx = source.dispatches.size();
     size_t external_wait_idx = source.waits.size();
     for (size_t i = 0; i < source.dispatches.size(); ++i) {
         const auto &dp = source.dispatches[i];
-        const auto d = source.load<CalendarDispatch>(dp.offset);
+        const auto d = dp.record();
         const bool is_inline = d.waits_offset == dp.offset + offsetof(CalendarDispatch, inline_wait);
         if (is_inline && inline_dispatch_idx == source.dispatches.size()) {
             inline_dispatch_idx = i;
@@ -2564,169 +1057,37 @@ TEST_F(RangeCalendarCacheTest, BindRangeCalendarRejectsMismatchedInlineWaitMetad
     ASSERT_LT(valid_inline_wait_idx, source.waits.size());
     ASSERT_TRUE(source.waits[valid_inline_wait_idx].inlined);
 
-    const auto make_host_and_notifications = [&](BindTables &host, PercounterLayout &layout,
-                                                 std::vector<uint64_t> &notifications) {
-        host = BindTables{};
-        layout = PercounterLayout{};
-        layout.task_count = source.completion.tasks.size();
-        layout.control_offset = offsetof(BindTables, control);
-        layout.counters_offset = offsetof(BindTables, counters);
-        ASSERT_LE(layout.task_count, host.counters.size());
-        for (size_t id = 0; id < layout.task_count; ++id) {
-            auto &counter = host.counters[id];
-            for (size_t role = 0; role < 3; ++role) {
-                counter.function_addresses[role] = 0x50000ULL + id * 0x100ULL + role * 0x10ULL;
-                counter.kernel_ids[role] = static_cast<uint16_t>(10 + id * 3 + role);
-            }
-            counter.arguments_address = 0x90000ULL + id * 0x200ULL;
-            counter.predicate_address = 0xA0000ULL + id * 0x40ULL;
-        }
-        notifications.resize(source.load<CalendarRangeHeader>(0).notify_slots_count);
-        for (size_t i = 0; i < notifications.size(); ++i)
-            notifications[i] = 0x20000ULL + i * 32ULL;
-    };
-
-    const auto expect_bind_rejected = [&](const char *label, auto mutate) {
+    ASSERT_TRUE(source.valid_dispatches());
+    const auto expect_rejected = [&](const char *label, auto mutate) {
         SCOPED_TRACE(label);
-        RangeCalendarImage corrupted = source;
+        CalendarImage corrupted = source;
         mutate(corrupted);
-        BindTables host{};
-        PercounterLayout layout{};
-        std::vector<uint64_t> notifications;
-        ASSERT_NO_FATAL_FAILURE(make_host_and_notifications(host, layout, notifications));
-        std::vector<std::byte> dest_buf = corrupted.bytes;
-        EXPECT_FALSE(
-            bind_range_calendar_to_buffer(corrupted, layout, &host, dest_buf.data(), dest_buf.size(), notifications)
-        );
-        BindTables inplace_host{};
-        ASSERT_NO_FATAL_FAILURE(make_host_and_notifications(inplace_host, layout, notifications));
-        EXPECT_FALSE(bind_range_calendar(corrupted, layout, &inplace_host, notifications));
+        EXPECT_FALSE(corrupted.valid_dispatches());
     };
-
-    expect_bind_rejected("missing inline_wait_index (UINT32_MAX)", [&](RangeCalendarImage &img) {
+    expect_rejected("dispatch outside the compact replica", [](CalendarImage &img) {
+        img.dispatches[0].offset = img.dispatch_begin + img.dispatch_stride;
+    });
+    expect_rejected("extra outside the auxiliary area", [](CalendarImage &img) {
+        img.dispatches[0].extra_offset = img.auxiliary_end;
+    });
+    expect_rejected("missing inline_wait_index (UINT32_MAX)", [&](CalendarImage &img) {
         img.dispatches[inline_dispatch_idx].inline_wait_index = UINT32_MAX;
     });
-    expect_bind_rejected("out-of-bounds inline_wait_index", [&](RangeCalendarImage &img) {
+    expect_rejected("out-of-bounds inline_wait_index", [&](CalendarImage &img) {
         img.dispatches[inline_dispatch_idx].inline_wait_index = static_cast<uint32_t>(img.waits.size());
     });
-    expect_bind_rejected("mismatched inline wait offset", [&](RangeCalendarImage &img) {
+    expect_rejected("mismatched inline wait offset", [&](CalendarImage &img) {
         img.waits[valid_inline_wait_idx].offset += sizeof(CalendarWait);
     });
-    expect_bind_rejected("inline wait patch marked non-inlined", [&](RangeCalendarImage &img) {
+    expect_rejected("inline wait patch marked non-inlined", [&](CalendarImage &img) {
         img.waits[valid_inline_wait_idx].inlined = false;
     });
-    expect_bind_rejected("non-inline dispatch carries inline_wait_index", [&](RangeCalendarImage &img) {
+    expect_rejected("non-inline dispatch carries inline_wait_index", [&](CalendarImage &img) {
         img.dispatches[non_inline_dispatch_idx].inline_wait_index = valid_inline_wait_idx;
     });
-    expect_bind_rejected("external wait patch marked inlined", [&](RangeCalendarImage &img) {
+    expect_rejected("external wait patch marked inlined", [&](CalendarImage &img) {
         img.waits[external_wait_idx].inlined = true;
     });
-}
-
-TEST_F(RangeCalendarCacheTest, ConcurrentScratchPoolsAndSkeletonLookupAreThreadSafe) {
-    RangeCalendarImage reference;
-    ASSERT_NO_FATAL_FAILURE(check_build(reference));
-
-    constexpr int kThreads = 4;
-    constexpr int kIters = 64;
-    std::atomic<int> failures{0};
-    std::vector<std::thread> workers;
-    workers.reserve(kThreads);
-    for (int t = 0; t < kThreads; ++t) {
-        workers.emplace_back([&, t]() {
-            std::vector<int32_t> fold_storage;
-            std::vector<int64_t> folded;
-            std::vector<CalendarPhase> skel;
-            for (int iter = 0; iter < kIters; ++iter) {
-                // 1. Concurrent flat control folding
-                std::vector<TaskInput> fold_tasks = {
-                    make_ordinary_task(1),
-                    make_ordinary_task(2),
-                    make_ordinary_task(0),
-                    make_ordinary_task(1),
-                };
-                std::array<std::vector<int32_t>, 4> fold_rows{{{}, {}, {0, 1}, {2}}};
-                for (size_t i = 0; i < fold_tasks.size(); ++i) {
-                    fold_tasks[i].fanin_count = static_cast<int32_t>(fold_rows[i].size());
-                    fold_tasks[i].fanin_ids = fold_rows[i].empty() ? nullptr : fold_rows[i].data();
-                }
-                if (!percounter_fold_dependency_tasks_flat(fold_tasks, fold_storage, folded) || folded.size() != 1U) {
-                    failures.fetch_add(1);
-                    return;
-                }
-
-                // 2. Concurrent skeleton planning + warm cache lookup + lazy materialization
-                if (!plan_calendar_phases_skeleton(outer, graphs(), &skel) || skel.size() != phases.size()) {
-                    failures.fetch_add(1);
-                    return;
-                }
-                auto local_inputs = inputs;
-                for (size_t i = 0; i < skel.size(); ++i)
-                    local_inputs[i].phase = &skel[i];
-                std::shared_ptr<const RangeCalendarImage> hit;
-                if (lookup_cached_range_calendar(
-                        local_inputs, graphs(), outer_count, clusters, &hit, pmu, &cache, outer_plan_uid
-                    ) != RangeCalendarLookupStatus::HIT ||
-                    hit == nullptr) {
-                    failures.fetch_add(1);
-                    return;
-                }
-                if ((iter + t) % 4 == 0) {
-                    std::vector<uint32_t> local_pos(outer.size(), UINT32_MAX);
-                    for (uint32_t id : phases[0].task_ids)
-                        local_pos[id] = 0;
-                    for (uint32_t id : phases[3].task_ids)
-                        local_pos[id] = 0;
-                    calendar_phase_detail::apply_ordinary_placement_skeleton(outer, local_pos, skel);
-                    if (skel.size() != phases.size() - 1) {
-                        failures.fetch_add(1);
-                        return;
-                    }
-                }
-                if ((iter + t) % 8 == 0) {
-                    for (auto &phase : skel) {
-                        if (!calendar_phase_detail::materialize_calendar_phase(phase, outer, graphs())) {
-                            failures.fetch_add(1);
-                            return;
-                        }
-                    }
-                }
-
-                // 3. Concurrent build_tables (both Graph and No-Graph paths)
-                PercounterLayout layout{};
-                const bool use_graph = ((iter + t) % 2) == 0;
-                const GraphLayoutInput gl =
-                    use_graph ? GraphLayoutInput{6, 2, 2 * sizeof(PercounterGraphTemplate)} : GraphLayoutInput{};
-                const auto &bt_tasks = use_graph ? outer : fold_tasks;
-                const GraphPlanInput bt_graph = use_graph ? graphs() : GraphPlanInput{};
-                if (!plan_layout(bt_tasks.size(), 32, &layout, clusters, 0, gl)) {
-                    failures.fetch_add(1);
-                    return;
-                }
-                constexpr size_t kAlign = alignof(PercounterControl);
-                const size_t total_size = static_cast<size_t>(layout.total_size);
-                std::vector<uint8_t> region(total_size + kAlign, 0);
-                void *aligned_ptr = region.data();
-                size_t space = region.size();
-                std::vector<uint64_t> sinks;
-                if ((!use_graph && !collect_calendar_sinks(bt_tasks, sinks)) ||
-                    std::align(kAlign, total_size, aligned_ptr, space) == nullptr ||
-                    !build_tables(bt_tasks, layout, aligned_ptr, {}, bt_graph, nullptr, sinks)) {
-                    failures.fetch_add(1);
-                    return;
-                }
-                const auto *control = region_at<PercounterControl>(aligned_ptr, layout.control_offset);
-                const auto *ids = region_at<uint64_t>(aligned_ptr, layout.sinks_offset);
-                if (control->sink_count != (use_graph ? 0U : 1U) || (!use_graph && ids[0] != 3U)) {
-                    failures.fetch_add(1);
-                    return;
-                }
-            }
-        });
-    }
-    for (auto &w : workers)
-        w.join();
-    EXPECT_EQ(failures.load(), 0);
 }
 
 }  // namespace

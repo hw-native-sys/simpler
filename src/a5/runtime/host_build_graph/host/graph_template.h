@@ -22,6 +22,7 @@
 #include "graph_image_view.h"
 #include "region_plan.h"
 #include "scheduler/argument_metadata.h"
+#include "scheduler/argument_replicas.h"
 #include "scheduler/scheduler_graph.h"
 #include "scheduler/wire_types.h"
 
@@ -54,41 +55,19 @@ struct TemplateResult {
     int32_t body_index{-1};
 };
 
-inline TemplateResult build_graph_template(
-    const BodyTaskShape *shapes, int32_t task_count, const int32_t *fanin_offsets, const int32_t *fanin_indices,
-    int32_t edge_count, uint64_t worker_count, HostGraphTemplate *out
-) {
+// A hit needs the current task dimensions and argument sizes. Its
+// dependency protocol has already been encoded in the selected Graph plan.
+inline TemplateResult
+build_graph_tasks(const BodyTaskShape *shapes, int32_t task_count, uint64_t worker_count, HostGraphTemplate *out) {
     const auto fail = [](TemplateStatus status, const char *reason, int32_t index) {
         return TemplateResult{status, reason, index};
     };
-    if (out == nullptr || shapes == nullptr || fanin_offsets == nullptr || task_count <= 0 || edge_count < 0 ||
-        (edge_count != 0 && fanin_indices == nullptr))
-        return fail(TemplateStatus::MALFORMED, "empty or null body", -1);
+    if (!out || !shapes || task_count <= 0) return fail(TemplateStatus::MALFORMED, "empty or null body", -1);
     if (worker_count == 0 || worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0)
         return fail(TemplateStatus::MALFORMED, "invalid worker topology", -1);
-    if (fanin_offsets[0] != 0 || fanin_offsets[task_count] != edge_count)
-        return fail(TemplateStatus::MALFORMED, "fanin rows do not cover the edges", -1);
 
     HostGraphTemplate next{};
-    const size_t n = static_cast<size_t>(task_count);
-    next.tasks.resize(n);
-    next.fanin_offsets.assign(fanin_offsets, fanin_offsets + n + 1);
-    if (edge_count != 0) next.fanin_indices.assign(fanin_indices, fanin_indices + edge_count);
-
-    std::vector<bool> has_consumer(n, false);
-    for (int32_t i = 0; i < task_count; ++i) {
-        const int32_t begin = fanin_offsets[i];
-        const int32_t end = fanin_offsets[i + 1];
-        if (begin < 0 || begin > end || end > edge_count)
-            return fail(TemplateStatus::MALFORMED, "fanin row out of order", i);
-        for (int32_t e = begin; e < end; ++e) {
-            const int32_t producer = fanin_indices[e];
-            if (producer < 0 || producer >= i)
-                return fail(TemplateStatus::MALFORMED, "a fanin edge does not point backwards", i);
-            has_consumer[static_cast<size_t>(producer)] = true;
-        }
-    }
-
+    next.tasks.resize(task_count);
     for (int32_t i = 0; i < task_count; ++i) {
         const BodyTaskShape &shape = shapes[i];
         // A dependency-only task publishes one completion credit on an AIV lane.
@@ -126,23 +105,62 @@ inline TemplateResult build_graph_template(
         task.phase_anchor = shape.phase_anchor;
         task.kernel_ids = shape.kernel_ids;
         task.prefetch = shape.prefetch;
+        if (!dummy && task.prefetch.argument_bytes) {
+            const auto tensors = task.prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor);
+            if (tensors > MAX_TENSOR_ARGS) return fail(TemplateStatus::MALFORMED, "too many tensor arguments", i);
+            const auto bytes = (CALENDAR_DISPATCH_REPLICAS - 1) * calendar_argument_copy_bytes(tensors);
+            if (bytes > UINT64_MAX - next.argument_bytes)
+                return fail(TemplateStatus::MALFORMED, "argument copy size overflow", i);
+            next.argument_bytes += bytes;
+        }
         if (!dummy) task.timing_slot = shape.timing_slot;
-        task.sink = !has_consumer[static_cast<size_t>(i)];
         if (!dummy && task.may_defer) next.defer_rows += task.subtask_total;
         next.executable_blocks += task.block_num;
+        next.execution_rows += task.subtask_total;
         next.mix_task_count += placement == TaskPlacement::MIX;
     }
     *out = std::move(next);
     return TemplateResult{};
 }
 
-/**
- * Build a template from the already decoded Graph.
- *
- * Every read goes through upstream's bounded decoders, so a Graph the
- * device would refuse to localize is refused here too, as MALFORMED.
- */
-inline TemplateResult read_graph_template(
+// Only a planner or the structural diagnostic checker needs the CSR rows.
+inline TemplateResult validate_graph_fanins(HostGraphTemplate &body) {
+    const auto &rows = body.fanin_offsets;
+    const auto &edges = body.fanin_indices;
+    if (rows.size() != body.tasks.size() + 1 || rows.front() != 0 || static_cast<size_t>(rows.back()) != edges.size())
+        return {TemplateStatus::MALFORMED, "fanin rows do not cover the edges", -1};
+    for (int32_t i = 0; i < static_cast<int32_t>(body.tasks.size()); ++i) {
+        body.tasks[i].sink = true;
+        const int32_t end = rows[i + 1];
+        if (end < rows[i] || static_cast<size_t>(end) > edges.size())
+            return {TemplateStatus::MALFORMED, "fanin row out of order", i};
+        for (int32_t e = rows[i]; e < end; ++e) {
+            const int32_t producer = edges[e];
+            if (producer < 0 || producer >= i)
+                return {TemplateStatus::MALFORMED, "a fanin edge does not point backwards", i};
+            body.tasks[producer].sink = false;
+        }
+    }
+    return {};
+}
+
+inline TemplateResult build_graph_template(
+    const BodyTaskShape *shapes, int32_t task_count, const int32_t *fanin_offsets, const int32_t *fanin_indices,
+    int32_t edge_count, uint64_t worker_count, HostGraphTemplate *out
+) {
+    if (!out || !fanin_offsets || edge_count < 0 || (edge_count && !fanin_indices))
+        return {TemplateStatus::MALFORMED, "empty or null body", -1};
+    HostGraphTemplate body;
+    const auto tasks = build_graph_tasks(shapes, task_count, worker_count, &body);
+    if (tasks.status != TemplateStatus::OK) return tasks;
+    body.fanin_offsets.assign(fanin_offsets, fanin_offsets + task_count + 1);
+    if (edge_count) body.fanin_indices.assign(fanin_indices, fanin_indices + edge_count);
+    const auto result = validate_graph_fanins(body);
+    if (result.status == TemplateStatus::OK) *out = std::move(body);
+    return result;
+}
+
+inline TemplateResult read_graph_tasks(
     const GraphImageView &view, const GraphImageValue &object, uint64_t worker_count, HostGraphTemplate *out
 ) {
     const Graph &recorded_graph = object.graph;
@@ -201,21 +219,35 @@ inline TemplateResult read_graph_template(
                 return TemplateResult{TemplateStatus::MALFORMED, "a body predicate does not decode", i};
         }
     }
-    std::vector<int32_t> rows(n + 1, 0);
-    std::vector<uint16_t> wire_indices(static_cast<size_t>(recorded_graph.edge_count), 0);
+    return build_graph_tasks(shapes.data(), recorded_graph.task_count, worker_count, out);
+}
+
+inline TemplateResult
+read_graph_dependencies(const GraphImageView &view, const GraphImageValue &object, HostGraphTemplate &body) {
+    CalendarPlanningObserver::record_graph_dependency_read();
+    const auto &graph = object.graph;
+    if (graph.task_count <= 0 || graph.task_count > SUB_TASK_MAX_NUM ||
+        static_cast<size_t>(graph.task_count) != body.tasks.size() || graph.edge_count < 0 ||
+        static_cast<uint64_t>(graph.edge_count) * sizeof(uint16_t) > graph.total_bytes)
+        return {TemplateStatus::MALFORMED, "invalid Graph dimensions", -1};
+    body.fanin_offsets.resize(body.tasks.size() + 1);
+    std::vector<uint16_t> indices(graph.edge_count);
     if (!graph_image_copy_array<int32_t>(
-            view, object, recorded_graph.off_fanin_offsets, recorded_graph.task_count + 1, rows.data()
+            view, object, graph.off_fanin_offsets, graph.task_count + 1, body.fanin_offsets.data()
         ) ||
-        (recorded_graph.edge_count != 0 &&
-         !graph_image_copy_array<uint16_t>(
-             view, object, recorded_graph.off_fanin_indices, recorded_graph.edge_count, wire_indices.data()
-         )))
-        return TemplateResult{TemplateStatus::MALFORMED, "the fanin rows do not decode", -1};
-    const std::vector<int32_t> indices(wire_indices.begin(), wire_indices.end());
-    return build_graph_template(
-        shapes.data(), recorded_graph.task_count, rows.data(), indices.data(), recorded_graph.edge_count, worker_count,
-        out
-    );
+        (graph.edge_count &&
+         !graph_image_copy_array<uint16_t>(view, object, graph.off_fanin_indices, graph.edge_count, indices.data())))
+        return {TemplateStatus::MALFORMED, "the fanin rows do not decode", -1};
+    body.fanin_indices.assign(indices.begin(), indices.end());
+    return validate_graph_fanins(body);
+}
+
+inline TemplateResult read_graph_template(
+    const GraphImageView &view, const GraphImageValue &object, uint64_t worker_count, HostGraphTemplate *out
+) {
+    const auto tasks = read_graph_tasks(view, object, worker_count, out);
+    if (tasks.status != TemplateStatus::OK) return tasks;
+    return read_graph_dependencies(view, object, *out);
 }
 
 }  // namespace simpler::percounter

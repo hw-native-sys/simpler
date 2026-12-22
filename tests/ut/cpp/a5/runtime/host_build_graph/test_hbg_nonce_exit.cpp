@@ -183,7 +183,7 @@ void check_calendar_worker(int worker_id, CoreType type, bool assigned, bool exi
     constexpr int clusters = 2;
     constexpr int workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     struct Calendar {
-        CalendarRangeHeader header;
+        CalendarHeader header;
         CalendarLane lanes[workers];
         CalendarExecutionRow row;
         CalendarDispatch dispatch;
@@ -287,7 +287,7 @@ void check_calendar_handshake_exit(
     constexpr int clusters = 32;
     constexpr int workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     struct Calendar {
-        CalendarRangeHeader header;
+        CalendarHeader header;
         CalendarLane lanes[workers];
         CalendarExecutionRow row;
         CalendarDispatch dispatch;
@@ -409,7 +409,7 @@ void check_replay_and_release_wait(int worker_id, CoreType type, bool pre_start_
     constexpr int clusters = 2;
     constexpr int workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     struct Calendar {
-        CalendarRangeHeader header;
+        CalendarHeader header;
         CalendarLane lanes[workers];
         CalendarExecutionRow row;
         CalendarDispatch dispatch;
@@ -560,7 +560,7 @@ void check_calendar_oneshot_exit(int worker_id, CoreType type, bool assigned) {
     constexpr int clusters = 32;
     constexpr int workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     struct Calendar {
-        CalendarRangeHeader header;
+        CalendarHeader header;
         CalendarLane lanes[workers];
         CalendarExecutionRow row;
         CalendarDispatch dispatch;
@@ -668,7 +668,7 @@ void check_monotonic_replay_without_gate_clear(int worker_id, CoreType type) {
     constexpr int clusters = 2;
     constexpr int workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     struct Calendar {
-        CalendarRangeHeader header;
+        CalendarHeader header;
         CalendarLane lanes[workers];
         CalendarExecutionRow row;
         CalendarDispatch dispatch;

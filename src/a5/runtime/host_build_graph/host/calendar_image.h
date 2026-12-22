@@ -27,23 +27,8 @@ struct SchedulerTaskMetadata;
 namespace simpler::percounter {
 
 struct CalendarPlan;
-struct CalendarCache;
-
-struct RangeCalendarInput {
-    const CalendarPhase *phase;
-    std::shared_ptr<const CalendarPlan> plan;
-    bool sample{false};
-    // False for one-shot ephemeral plans and borrowed in-flight REUSE plans:
-    // may read existing live templates for this bind, but must not write back
-    // into phase_templates or admit full range_images.
-    bool cacheable{true};
-    // Repeated invocations share a scheduled body. The outer slot supplies the current invocation index.
-    std::shared_ptr<const CalendarPhase> graph_body{};
-    const CalendarPhase *execution_phase() const { return graph_body ? graph_body.get() : phase; }
-};
-
-struct RangeCalendarImage {
-    enum class WaitKind { COMPLETION, BARRIER_DEFER, FANIN, FUSED_FANIN, FUSED_PRODUCER };
+struct CalendarBindings {
+    using WaitKind = CalendarWaitKind;
 
     struct WaitPatch {
         uint32_t offset;
@@ -56,16 +41,22 @@ struct RangeCalendarImage {
     struct DispatchPatch {
         uint32_t offset;
         uint32_t global_task;
-        bool graph_body;
         uint32_t role;
-        uint32_t replica_stride;
         uint32_t inline_wait_index{UINT32_MAX};
+        uint32_t waits_offset{}, extra_offset{};
+
+        CalendarDispatch record() const {
+            CalendarDispatch dispatch{};
+            dispatch.waits_offset = waits_offset;
+            dispatch.extra_offset = extra_offset;
+            dispatch.profile_task_id = global_task;
+            return dispatch;
+        }
     };
 
     struct ExtraPatch {
         uint32_t offset;
         uint32_t global_task;
-        bool graph_body;
     };
 
     struct FusedFanin {
@@ -76,22 +67,40 @@ struct RangeCalendarImage {
         uint32_t defer_mask;
     };
 
-    std::vector<std::byte> bytes;
     std::vector<WaitPatch> waits;
     std::vector<DispatchPatch> dispatches;
     std::vector<ExtraPatch> extras;
-    std::vector<uint32_t> sample_offsets;
     std::vector<FusedFanin> fused_fanins;
     std::vector<bool> barrier_only_completion;
-    uint32_t barrier_kinds_offset{0};
-    uint32_t barrier_count{0};
-    uint32_t exclusive_urma_task_count{0};
     CalendarCompletionPlan completion;
-    std::array<uint64_t, 3> sync_widths{};
     uint32_t fanin_slot_count{0};
+    uint32_t dispatch_begin{}, dispatch_stride{}, auxiliary_end{};
+
+    bool valid_dispatches() const;
+};
+
+struct CalendarImage : CalendarBindings {
+    const CalendarBindings *fixed{};
+    std::vector<uint32_t> body_bases;
+    uint32_t active_slices{};
+    uint32_t exclusive_urma_task_count{};
+    uint32_t fanin_slots{};
+    uint32_t task_count{};  // Includes graph bodies. Host counter bindings cover only the outer table.
+    std::array<uint32_t, CALENDAR_FUSED_FANIN_MAX_PRODUCERS + 1> fusion_counts{};
+
+    const CalendarBindings &bindings() const { return fixed ? *fixed : static_cast<const CalendarBindings &>(*this); }
+
+    std::vector<std::byte> bytes;
+    std::byte *upload{};
+    CalendarHeader header{};
+
+    std::byte *data() { return upload ? upload : bytes.data(); }
+    const std::byte *data() const { return upload ? upload : bytes.data(); }
+    std::vector<uint32_t> sample_offsets;
+    std::array<uint64_t, 3> sync_widths{};
     bool uses_cluster_input_share{false};
     bool has_task_timing{false};
-    std::array<uint32_t, 2> range_worker_end{};
+    std::array<uint32_t, 2> active_worker_end{};
 
     template <class T>
     uint32_t allocate(size_t count) {
@@ -105,7 +114,7 @@ struct RangeCalendarImage {
     template <class T>
     void store(uint32_t offset, const T &value) {
         static_assert(is_wire_type<T>);
-        std::memcpy(bytes.data() + offset, &value, sizeof(T));
+        std::memcpy(data() + offset, &value, sizeof(T));
     }
 
     template <class Table>
@@ -121,7 +130,7 @@ struct RangeCalendarImage {
     T load(uint32_t offset) const {
         static_assert(is_wire_type<T>);
         T result;
-        std::memcpy(&result, bytes.data() + offset, sizeof(T));
+        std::memcpy(&result, data() + offset, sizeof(T));
         return result;
     }
 
@@ -130,55 +139,144 @@ private:
     static constexpr bool is_wire_type = std::is_trivially_copyable_v<T> && std::is_standard_layout_v<T>;
 };
 
-bool build_range_calendar(
-    const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks = nullptr
+// Offsets address the owning calendar's flat arrays. A Graph slot can
+// interrupt the outer lanes, but owns no rows or plan from its child.
+struct CalendarSpan {
+    uint32_t first_lane{}, first_row{}, row_count{}, row_bytes{}, first_byte{};
+    uint32_t first_task{}, task_count{}, binding_count{}, longest{};
+    uint32_t first_exit{}, exit_count{}, exit_worker{};
+    uint32_t exclusive_urma_task_count{};
+    uint32_t first_member{}, member_count{};
+    uint32_t first_chain{}, chain_count{}, max_credits{}, max_deferred{};
+    uint32_t first_fusion{}, fusion_count{}, fanin_count{};
+    uint32_t first_barrier{}, barrier_count{};
+    uint32_t auxiliary_bytes{}, use_count{}, active_lanes{};
+    uint32_t standalone_bindings{};
+    uint32_t graph_tasks{}, graph_waits{}, graph_wait_count{};
+    std::array<uint32_t, CALENDAR_FUSED_FANIN_MAX_PRODUCERS + 1> fusion_counts{};
+};
+
+struct CalendarSource;
+
+// Additive demands are scaled by reference count. Widths and flags are
+// combined only once, even when a body is invoked many times.
+struct CalendarResources {
+    uint64_t credits{}, deferred{}, fanins{}, barriers{}, active_slices{}, exclusive_urma_task_count{};
+    uint32_t chain_count{};
+    std::array<uint64_t, 3> sync_widths{};
+    std::array<uint64_t, CALENDAR_FUSED_FANIN_MAX_PRODUCERS + 1> fusion_counts{};
+    bool uses_cluster_input_share{}, has_task_timing{}, has_deferred_tasks{};
+
+    void add(const CalendarSource &source, const CalendarSpan &span, uint32_t references = 1);
+};
+
+struct CalendarSource {
+    struct Task {
+        uint32_t id;
+        uint32_t rows;
+        std::array<uint32_t, 3> bindings;
+        CalendarCompletionPlan::TaskCounter counter;
+        uint32_t first_wait{}, wait_count{}, barrier_wait_count{};
+        uint32_t waits_offset{}, barrier_wait_offset{}, extra_offset{};
+        int32_t timing_slot{TASK_TIMING_SLOT_NONE};
+        uint8_t mask{};
+        uint8_t defer_flags{};
+        bool inline_wait{}, barrier_only{}, has_predicate{}, sync_start{};
+    };
+    struct LaneSummary {
+        uint32_t rows, last_span, flags, sampled;
+    };
+    struct OrdinaryRecords {
+        struct Position {
+            int32_t invocation;
+            uint32_t bindings{}, auxiliary{}, first_use{};
+        };
+        CalendarResources resources;
+        CalendarBindings bindings;
+        std::vector<std::byte> auxiliary;
+        std::vector<CalendarCompletionUse> uses;
+        std::vector<Position> positions;
+        std::vector<LaneSummary> lanes;
+        std::vector<uint32_t> boundaries, order, span_by_rank;
+        uint32_t auxiliary_offset{}, initial_graph{}, boot_boundary{};
+        bool boot_finish{};
+    };
+    std::unique_ptr<OrdinaryRecords> ordinary;
+    std::vector<std::byte> rows;
+    std::vector<uint32_t> row_tasks;
+    std::vector<CalendarLaneSlice> lanes;
+    std::vector<uint8_t> lane_flags;
+    std::vector<Task> tasks;
+    std::vector<CalendarGraphTask> graph_tasks;
+    std::vector<CalendarGraphWait> graph_waits;
+    std::vector<CalendarImage::WaitPatch> waits;
+    std::vector<CalendarImage::FusedFanin> fusions;
+    std::vector<uint32_t> exits;
+    CalendarChainLinks links;
+    std::vector<CalendarChain> chains;
+    std::vector<CalendarChainMember> members;
+    std::vector<CalendarBarrierKind> barriers;
+    std::array<uint64_t, 3> sync_widths{};
+    uint32_t workers{};
+    bool uses_cluster_input_share{}, has_task_timing{}, has_deferred_tasks{};
+};
+
+struct CalendarSelection {
+    const CalendarSource *source;
+    const CalendarSpan *span;
+    int32_t invocation{-1};
+    bool sample{false};
+    uint32_t previous_use{UINT32_MAX};  // Previous span selecting this Graph plan in execution order.
+};
+
+bool encode_calendar_rows(
+    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, bool standalone, CalendarSource &source,
+    CalendarSpan &span
 );
 
-// Selected plans are immutable once published. Phase and Graph storage is borrowed only for this call.
-// Full-image range_images admission requires a non-zero published outer_plan_uid; passing 0 skips
-// full-image admission while still reusing and retaining per-phase templates by plan_uid.
-bool build_cached_range_calendar(
-    const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache,
-    uint64_t outer_plan_uid = 0
+// All offsets and borrowed sources in this layout expire with the bind.
+struct CalendarUpload {
+    struct Span {
+        uint32_t rows{}, chains{}, members{}, bindings{}, auxiliary{}, uses{}, pmu{}, base{}, sequence{};
+        uint32_t tasks{}, waits{}, exits{}, fanin_base{};
+        uint64_t argument_offset{};
+        uint32_t slices{}, references{}, first_span{}, last_span{};
+        bool sampled{};
+    };
+    struct Segments {
+        std::vector<CalendarChain> chains;
+        std::vector<CalendarChainMember> members;
+    };
+    std::vector<Segments> split;
+    std::vector<Span> spans;
+    const CalendarSource::OrdinaryRecords *outer{};
+    std::vector<CalendarLane> lanes;
+    uint32_t replica_stride{};
+    uint64_t graph_argument_bytes{}, graph_argument_base{};
+};
+
+bool encode_outer_records(
+    CalendarSource &source, const std::vector<CalendarSelection> &inputs, uint32_t count, uint32_t graph_count
 );
 
-enum class RangeCalendarLookupStatus : uint8_t { HIT, MISS, ERROR };
-
-// Validate phase dimensions and look up a reusable full RangeCalendarImage without
-// requiring `phase->tasks` or `phase->fanins` to be materialized on a cache hit.
-RangeCalendarLookupStatus lookup_cached_range_calendar(
-    const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, std::shared_ptr<const RangeCalendarImage> *out_cached,
-    const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache, uint64_t outer_plan_uid
+bool reserve_calendar_completion(
+    const std::vector<CalendarSelection> &inputs, const CalendarResources &resources, uint32_t &count,
+    CalendarUpload &upload
 );
 
-// Zero-copy variant shared by both ordinary and Graph submissions:
-// - With a cache and a published outer_plan_uid, non-empty inputs with only cacheable, non-sampling phases return
-//   the immutable image in *out_cached (leaving *out_owned untouched) on both cache hits and
-//   cacheable first-build misses.
-// - On bypassed builds (no cache or outer plan, empty inputs, or any non-cacheable or sampling phase),
-//   populates *out_owned and clears *out_cached.
-// - If expected_plan_eviction_generation is provided (or snapshotted before lock-free assembly)
-//   and cache->plan_eviction_generation advances before writeback, the built image is still
-//   returned for the current run without retaining stale entries in either range_images or
-//   phase_templates.
-bool build_cached_range_calendar_shared(
-    const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, std::shared_ptr<const RangeCalendarImage> *out_cached, RangeCalendarImage *out_owned,
-    const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache, uint64_t outer_plan_uid,
-    const uint64_t *expected_plan_eviction_generation = nullptr
+bool layout_calendar(
+    const std::vector<CalendarSelection> &inputs, const GraphPlanInput &graphs, uint32_t outer_count, uint32_t clusters,
+    const CalendarSource::OrdinaryRecords &outer, bool pmu, CalendarUpload &upload, CalendarImage &image
 );
 
-bool bind_range_calendar(
-    RangeCalendarImage &image, const PercounterLayout &layout, void *host, const std::vector<uint64_t> &notifications
+bool write_calendar(
+    const std::vector<CalendarSelection> &inputs, const GraphPlanInput &graphs, const CalendarUpload &upload,
+    CalendarImage &image, const SchedulerTaskMetadata *pmu_outer_tasks
 );
 
-// Bind immutable range calendar metadata directly onto a pre-populated destination buffer
-// (host_calendar[0..calendar_upload)), avoiding an intermediate clone of image.bytes.
-bool bind_range_calendar_to_buffer(
-    const RangeCalendarImage &image, const PercounterLayout &layout, void *host, std::byte *host_calendar,
+// Resolve invocation-specific addresses in the caller's upload buffer.
+bool bind_calendar_to_buffer(
+    const CalendarImage &image, const PercounterLayout &layout, void *host, std::byte *host_calendar,
     size_t calendar_upload, const std::vector<uint64_t> &notifications
 );
 

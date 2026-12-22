@@ -17,6 +17,7 @@
 #include <cstring>
 
 #include "args_dump_service.h"
+#include "calendar_graph_binding.h"
 #include "aicpu/cache_maintenance.h"
 #include "aicpu/device_time.h"
 #include "common/memory_barrier.h"
@@ -39,14 +40,14 @@ inline T *percounter_region(PercounterControl *control, uint64_t offset) {
     return reinterpret_cast<T *>(reinterpret_cast<uint8_t *>(control) + offset);
 }
 
-inline const uint64_t *percounter_calendar_slots(const CalendarRangeHeader &calendar) {
+inline const uint64_t *percounter_calendar_slots(const CalendarHeader &calendar) {
     return reinterpret_cast<const uint64_t *>(
         reinterpret_cast<const uint8_t *>(&calendar) + calendar.notify_slots_offset
     );
 }
 
 inline bool percounter_reset_calendar_notifications_partition(
-    const CalendarRangeHeader &calendar, int32_t thread, int32_t threads, bool *wrote_any = nullptr
+    const CalendarHeader &calendar, int32_t thread, int32_t threads, bool *wrote_any = nullptr
 ) {
     if (wrote_any != nullptr) *wrote_any = false;
     if (thread < 0 || threads <= 0 || thread >= threads) return false;
@@ -67,7 +68,7 @@ inline bool percounter_reset_calendar_notifications_partition(
 }
 
 inline bool validate_calendar_barrier_table_partition(
-    const PercounterControl *control, const CalendarRangeHeader &calendar, int32_t thread, int32_t threads
+    const PercounterControl *control, const CalendarHeader &calendar, int32_t thread, int32_t threads
 ) {
     if (thread < 0 || threads <= 0 || thread >= threads) return false;
     if (calendar.barrier_count == 0) return true;
@@ -96,11 +97,11 @@ inline bool validate_calendar_barrier_table_partition(
     return true;
 }
 
-inline void percounter_reset_calendar_notifications(const CalendarRangeHeader &calendar) {
+inline void percounter_reset_calendar_notifications(const CalendarHeader &calendar) {
     (void)percounter_reset_calendar_notifications_partition(calendar, 0, 1);
 }
 
-inline bool calendar_lane_output_end(const CalendarRangeHeader &header, const CalendarLane &lane, uint64_t *end) {
+inline bool calendar_lane_output_end(const CalendarHeader &header, const CalendarLane &lane, uint64_t *end) {
     if (lane.rows_offset < header.source_bytes ||
         !calendar_span<CalendarExecutionRow>(lane.rows_offset, lane.row_count, header.execution_bytes))
         return false;
@@ -115,70 +116,18 @@ inline bool calendar_lane_output_end(const CalendarRangeHeader &header, const Ca
     return true;
 }
 
-inline const CalendarLaneBootstrap *calendar_bootstrap_lanes(const CalendarRangeHeader &header) {
-    if (header.bootstrap_lane_cut == 0) return nullptr;
-    const uint64_t offset = uint64_t{header.lanes_offset} + uint64_t{header.worker_count} * sizeof(CalendarLane);
-    return reinterpret_cast<const CalendarLaneBootstrap *>(reinterpret_cast<const uint8_t *>(&header) + offset);
-}
-
-inline PercounterLaneAssemblyCursor calendar_initial_lane_cursor(
-    const CalendarRangeHeader &header, const uint32_t *indices, const CalendarLaneBootstrap *boot_lanes, uint32_t worker
-) {
-    if (boot_lanes == nullptr) return {indices[worker], 0, 0, 0, 0};
-    const auto &boot = boot_lanes[worker];
-    return {indices[worker] + boot.range_advance, boot.row_count, header.bootstrap_lane_cut >> 1U, 0, 0};
-}
-
-inline uint64_t
-copy_calendar_lane_bootstrap(uint8_t *raw, const CalendarLane &lane, const CalendarLaneBootstrap &boot) {
-    if (boot.row_count == 0) return 0;
-    const size_t row_bytes = size_t{boot.row_count} * sizeof(CalendarExecutionRow);
-    std::memcpy(raw + lane.rows_offset, raw + boot.rows_offset, row_bytes);
-    cache_flush_range(raw + lane.rows_offset, row_bytes);
-    uint64_t total_bytes = row_bytes;
-    if (lane.diagnostics_offset != 0 && boot.diagnostics_offset != 0) {
-        const size_t diag_bytes = size_t{boot.row_count} * sizeof(CalendarRowDiagnostics);
-        std::memcpy(raw + lane.diagnostics_offset, raw + boot.diagnostics_offset, diag_bytes);
-        cache_flush_range(raw + lane.diagnostics_offset, diag_bytes);
-        total_bytes += diag_bytes;
-    }
-    return total_bytes;
-}
-
-inline bool validate_calendar_graph_lane_layout(
-    const CalendarRangeHeader &header, const uint32_t *indices, const CalendarLane *lanes,
-    const CalendarLaneBootstrap *boot_lanes, uint32_t worker
-) {
+inline bool
+validate_calendar_graph_lane_layout(const CalendarHeader &header, const CalendarLane *lanes, uint32_t worker) {
     const auto &lane = lanes[worker];
-    uint64_t prev_end = header.source_bytes;
+    uint64_t prev_end = header.graph_output_end;
     uint64_t cur_end = 0;
-    if (indices[worker] > indices[worker + 1] || indices[worker + 1] > header.range_count ||
-        lane.row_count < header.boundary_count || lane.business_end > lane.row_count ||
+    if (lane.row_count < header.boundary_count || lane.business_end > lane.row_count ||
         lane.dispatch_replica_stride == 0 || lane.dispatch_replica_stride % sizeof(CalendarDispatchLine) != 0 ||
         uint64_t{CALENDAR_DISPATCH_REPLICAS - 1} * lane.dispatch_replica_stride >= header.execution_bytes ||
         (worker > 0 && !calendar_lane_output_end(header, lanes[worker - 1], &prev_end)) ||
-        lane.rows_offset < prev_end || !calendar_lane_output_end(header, lane, &cur_end))
+        lane.rows_offset < prev_end || !calendar_lane_output_end(header, lane, &cur_end) ||
+        (header.prefix_offset && cur_end > header.prefix_offset))
         return false;
-    if (boot_lanes != nullptr) {
-        const auto &boot = boot_lanes[worker];
-        const uint32_t range_span = indices[worker + 1] - indices[worker];
-        const uint32_t boot_boundary = header.bootstrap_lane_cut >> 1U;
-        const bool boot_full = (header.bootstrap_lane_cut & 1U) != 0U;
-        if (boot.range_advance > range_span || boot.row_count < boot_boundary || boot.row_count > lane.row_count ||
-            (boot_full && (boot.range_advance != range_span || boot.row_count != lane.row_count)) ||
-            (boot.row_count != 0 &&
-             (boot.rows_offset < sizeof(CalendarRangeHeader) ||
-              !calendar_span<CalendarExecutionRow>(boot.rows_offset, boot.row_count, header.source_bytes))))
-            return false;
-        if (lane.diagnostics_offset == 0 || boot.row_count == 0) {
-            if (boot.diagnostics_offset != 0) return false;
-        } else if (boot.diagnostics_offset < sizeof(CalendarRangeHeader) ||
-                   !calendar_span<CalendarRowDiagnostics>(
-                       boot.diagnostics_offset, boot.row_count, header.source_bytes
-                   )) {
-            return false;
-        }
-    }
     return true;
 }
 
@@ -195,7 +144,7 @@ inline void clear_calendar_graph_prepare_error(PercounterGraphPrepare &prepare) 
     __atomic_store_n(&prepare.aborted, uint64_t{0}, __ATOMIC_RELAXED);
 }
 
-inline bool validate_calendar_graph_spans(PercounterControl *control, const CalendarRangeHeader &header) {
+inline bool validate_calendar_graph_spans(PercounterControl *control, const CalendarHeader &header) {
     const bool valid_boundaries =
         header.boundary_count == 0 ?
             (header.boundary_arrivals_offset == 0 && header.boundary_graphs_offset == 0) :
@@ -204,23 +153,15 @@ inline bool validate_calendar_graph_spans(PercounterControl *control, const Cale
              calendar_span<uint32_t>(header.boundary_graphs_offset, header.boundary_count, header.source_bytes));
     const uint32_t full_cut = (header.boundary_count << 1U) | 1U;
     const uint32_t boot_cut = header.bootstrap_lane_cut;
-    const uint64_t boot_table_offset =
-        uint64_t{header.lanes_offset} + uint64_t{header.worker_count} * sizeof(CalendarLane);
     const bool valid_bootstrap =
         boot_cut == 0 ||
-        (header.boundary_count != 0 &&
-         (boot_cut == full_cut ||
-          ((boot_cut & 1U) == 0U && (boot_cut >> 1U) >= 1U && (boot_cut >> 1U) <= header.boundary_count)) &&
-         calendar_span<CalendarLaneBootstrap>(boot_table_offset, header.worker_count, header.source_bytes));
-    return header.progress_notify != 0 &&
+        (header.boundary_count != 0 && (boot_cut == full_cut || ((boot_cut & 1U) == 0U && (boot_cut >> 1U) >= 1U &&
+                                                                 (boot_cut >> 1U) <= header.boundary_count)));
+    return calendar_completion_storage_valid(header) && header.progress_notify != 0 &&
            uint64_t{header.boundary_count} + header.worker_count <= CALENDAR_COUNT_MASK && valid_boundaries &&
            valid_bootstrap && header.graph_order_offset != 0 &&
            calendar_span<uint32_t>(header.graph_order_offset, control->graph_invocation_count, header.source_bytes) &&
-           calendar_span<uint32_t>(header.worker_index_offset, header.worker_count + 1, header.source_bytes) &&
-           calendar_span<CalendarRange>(header.range_offset, header.range_count, header.source_bytes) &&
-           calendar_span<CalendarDispatchPatch>(header.patch_offset, control->task_count, header.source_bytes) &&
-           (header.sample_index_offset == 0 ||
-            calendar_span<uint32_t>(header.sample_index_offset, header.range_count, header.source_bytes)) &&
+           calendar_spans_valid(header) && calendar_binding_storage_valid(header, *control) &&
            calendar_span<PercounterGraphInvocation>(
                control->graph_invocations_offset, control->graph_invocation_count, control->calendar_offset
            ) &&
@@ -230,7 +171,7 @@ inline bool validate_calendar_graph_spans(PercounterControl *control, const Cale
 }
 
 inline bool validate_calendar_invocations_and_order(
-    PercounterControl *control, const CalendarRangeHeader &header, PercounterGraphPrepare *prepare
+    PercounterControl *control, const CalendarHeader &header, PercounterGraphPrepare *prepare
 ) {
     const auto *base = reinterpret_cast<const uint8_t *>(&header);
     auto *invocations = percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset);
@@ -304,7 +245,20 @@ inline bool validate_calendar_invocations_and_order(
     return true;
 }
 
+inline bool initialize_calendar_graph_order(
+    PercounterControl *control, const CalendarHeader &header, PercounterGraphPrepare *prepare
+) {
+    if (!validate_calendar_invocations_and_order(control, header, prepare)) return false;
+    return prepare_calendar_bindings(
+        *control, header, percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset),
+        reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(&header) + header.graph_order_offset),
+        prepare->scheduled_graph_steps
+    );
+}
+
 inline void reset_calendar_graph_prepare_counters(PercounterGraphPrepare &prepare, uint32_t bootstrap_lane_cut) {
+    for (auto &cursor : prepare.completion_cursors)
+        cursor = 0;
     prepare.next_graph_step = 0;
     prepare.published_step = 0;
     prepare.publish_lock = 0;
@@ -312,7 +266,6 @@ inline void reset_calendar_graph_prepare_counters(PercounterGraphPrepare &prepar
     prepare.assembled_lane_cut = bootstrap_lane_cut;
     prepare.completed_lane_workers = 0;
     prepare.lane_cut_lock = 0;
-    prepare.lazy_cursor_base_cut = bootstrap_lane_cut;
     prepare.error = 0;
     prepare.error_claim = 0;
     prepare.error_invocation = 0;
@@ -321,18 +274,34 @@ inline void reset_calendar_graph_prepare_counters(PercounterGraphPrepare &prepar
 }
 
 inline bool prepare_calendar_graph_lane_slice(
-    uint8_t *raw, const CalendarRangeHeader &header, const uint32_t *indices, const CalendarLane *lanes,
-    const CalendarLaneBootstrap *boot_lanes, PercounterGraphPrepare &prepare, uint32_t worker_lo, uint32_t worker_hi,
-    uint64_t *bytes_written = nullptr
+    uint8_t *raw, const CalendarHeader &header, const CalendarLane *lanes, PercounterGraphPrepare &prepare,
+    uint32_t worker_lo, uint32_t worker_hi, uint64_t *bytes_written = nullptr
 ) {
-    uint64_t copied_bytes = 0;
+    const uint32_t cut = header.bootstrap_lane_cut;
     for (uint32_t worker = worker_lo; worker < worker_hi; ++worker) {
-        if (!validate_calendar_graph_lane_layout(header, indices, lanes, boot_lanes, worker)) return false;
-        if (boot_lanes != nullptr) copied_bytes += copy_calendar_lane_bootstrap(raw, lanes[worker], boot_lanes[worker]);
-        else prepare.lane_cursors[worker] = {indices[worker], 0, 0, 0, 0};
+        if (!validate_calendar_graph_lane_layout(header, lanes, worker)) return false;
+        auto &cursor = prepare.lane_cursors[worker];
+        cursor = {};
+        if (!cut) continue;
+        if (!assemble_calendar_lane_segment(raw, header, worker, cut >> 1U, cut & 1U, cursor)) return false;
+        const auto &lane = lanes[worker];
+        const size_t rows = cursor.row_cursor;
+        cache_flush_range(raw + lane.rows_offset, rows * sizeof(CalendarExecutionRow));
+        if (lane.diagnostics_offset)
+            cache_flush_range(raw + lane.diagnostics_offset, rows * sizeof(CalendarRowDiagnostics));
+        if (bytes_written)
+            *bytes_written +=
+                rows * (sizeof(CalendarExecutionRow) + (lane.diagnostics_offset ? sizeof(CalendarRowDiagnostics) : 0));
     }
-    if (bytes_written != nullptr) *bytes_written += copied_bytes;
     return true;
+}
+
+inline void begin_calendar_graph_bootstrap(PercounterGraphPrepare &prepare, const CalendarHeader &header) {
+    reset_calendar_graph_prepare_counters(prepare, 0);
+    // Bootstrap partitions own all lanes up to the first cut. Graph owners
+    // may prepare tasks concurrently, but cannot claim or publish these rows.
+    if (header.bootstrap_lane_cut)
+        prepare.lane_cut_claim = (uint64_t{header.bootstrap_lane_cut} << 32) | header.worker_count;
 }
 
 inline bool validate_calendar_graph_header(const Runtime *runtime, PercounterControl *control) {
@@ -340,10 +309,10 @@ inline bool validate_calendar_graph_header(const Runtime *runtime, PercounterCon
         control->args_dump_offset != 0)
         return false;
     const uint64_t offset = control->calendar_offset;
-    if (offset < sizeof(*control) || offset % alignof(CalendarRangeHeader) != 0 || offset > control->image_bytes ||
-        sizeof(CalendarRangeHeader) > control->image_bytes - offset)
+    if (offset < sizeof(*control) || offset % alignof(CalendarHeader) != 0 || offset > control->image_bytes ||
+        sizeof(CalendarHeader) > control->image_bytes - offset)
         return false;
-    const auto &header = *percounter_region<CalendarRangeHeader>(control, offset);
+    const auto &header = *percounter_region<CalendarHeader>(control, offset);
     cache_invalidate_range(&header, sizeof(header));
     if (header.worker_count == 0 || header.worker_count != static_cast<uint32_t>(runtime->get_worker_count()) ||
         header.worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0 || header.worker_count > PLATFORM_MAX_CORES ||
@@ -354,11 +323,6 @@ inline bool validate_calendar_graph_header(const Runtime *runtime, PercounterCon
         !calendar_span<uint64_t>(header.notify_slots_offset, header.notify_slots_count, header.source_bytes) ||
         !validate_calendar_graph_spans(control, header) || header.notify_slots_count == 0)
         return false;
-    const auto *base = reinterpret_cast<const uint8_t *>(&header);
-    const auto *indices = reinterpret_cast<const uint32_t *>(base + header.worker_index_offset);
-    cache_invalidate_range(&indices[0], sizeof(indices[0]));
-    cache_invalidate_range(&indices[header.worker_count], sizeof(indices[header.worker_count]));
-    if (indices[0] != 0 || indices[header.worker_count] != header.range_count) return false;
     const auto *last_slot = &percounter_calendar_slots(header)[header.notify_slots_count - 1];
     cache_invalidate_range(last_slot, sizeof(*last_slot));
     if (*last_slot != header.progress_notify) return false;
@@ -366,41 +330,59 @@ inline bool validate_calendar_graph_header(const Runtime *runtime, PercounterCon
     auto *prepare = percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
     cache_invalidate_range(prepare, offsetof(PercounterGraphPrepare, cluster_ready));
     prepare->scheduled_graph_steps = 0;
-    reset_calendar_graph_prepare_counters(*prepare, header.bootstrap_lane_cut);
+    begin_calendar_graph_bootstrap(*prepare, header);
     cache_flush_range(prepare, offsetof(PercounterGraphPrepare, lane_cursors));
     return true;
 }
+
+inline void advance_published_calendar_graphs(
+    PercounterControl *control, PercounterGraphPrepare &progress, const PercounterGraphInvocation *invocations,
+    const uint32_t *order, uint64_t total
+);
 
 inline bool prepare_calendar_graph_bootstrap_partition(
     PercounterControl *control, int32_t tidx, int32_t nthreads, bool *orders_ready = nullptr,
     uint64_t *bytes_written = nullptr
 ) {
     if (tidx < 0 || nthreads <= 0 || tidx >= nthreads) return false;
-    const auto &header = *percounter_region<CalendarRangeHeader>(control, control->calendar_offset);
+    const auto &header = *percounter_region<CalendarHeader>(control, control->calendar_offset);
     const auto *base = reinterpret_cast<const uint8_t *>(&header);
     auto *prepare = percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
     const bool split_order_worker = nthreads >= 3;
-    const bool host_bootstrapped = header.bootstrap_lane_cut != 0;
-    if (split_order_worker && tidx + 1 == nthreads) {
-        if (host_bootstrapped) {
-            for (uint32_t cluster = 0; cluster < SCHEDULER_CLUSTER_CAPACITY; ++cluster)
-                prepare->cluster_ready[cluster].state = 0;
+    const bool has_prefix = header.bootstrap_lane_cut != 0;
+    const auto finish = [&]() {
+        if (tidx + 1 == nthreads) {
+            if (has_prefix) {
+                for (uint32_t cluster = 0; cluster < SCHEDULER_CLUSTER_CAPACITY; ++cluster)
+                    prepare->cluster_ready[cluster].state = 0;
+            }
+            if (!initialize_calendar_graph_order(control, header, prepare)) return false;
+            if (has_prefix && orders_ready) *orders_ready = true;
         }
-        const bool ok = validate_calendar_invocations_and_order(control, header, prepare);
         wmb();
-        if (ok && host_bootstrapped && orders_ready != nullptr) *orders_ready = true;
-        return ok;
-    }
+        // Count successful partitions, including the order worker. The next
+        // cut resets this counter before distributing individual lanes.
+        if (has_prefix && __atomic_add_fetch(&prepare->completed_lane_workers, 1U, __ATOMIC_ACQ_REL) ==
+                              static_cast<uint32_t>(nthreads)) {
+            __atomic_store_n(&prepare->assembled_lane_cut, header.bootstrap_lane_cut, __ATOMIC_RELEASE);
+            if (header.initial_graph_invocation) {
+                advance_published_calendar_graphs(
+                    control, *prepare,
+                    percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset),
+                    reinterpret_cast<const uint32_t *>(base + header.graph_order_offset),
+                    control->graph_invocation_count
+                );
+            }
+        }
+        return true;
+    };
+    if (split_order_worker && tidx + 1 == nthreads) return finish();
     const int32_t lane_workers = split_order_worker ? nthreads - 1 : nthreads;
     auto *raw = const_cast<uint8_t *>(base);
-    const auto *indices = reinterpret_cast<const uint32_t *>(base + header.worker_index_offset);
     const auto *lanes = reinterpret_cast<const CalendarLane *>(base + header.lanes_offset);
-    const auto *boot_lanes = calendar_bootstrap_lanes(header);
-    cache_invalidate_range(indices, (uint64_t{header.worker_count} + 1) * sizeof(*indices));
     cache_invalidate_range(lanes, uint64_t{header.worker_count} * sizeof(*lanes));
-    if (boot_lanes != nullptr) cache_invalidate_range(boot_lanes, uint64_t{header.worker_count} * sizeof(*boot_lanes));
 
-    if (!host_bootstrapped) {
+    if (!has_prefix) {
         const uint32_t cluster_lo = static_cast<uint32_t>(
             (uint64_t{SCHEDULER_CLUSTER_CAPACITY} * static_cast<uint32_t>(tidx)) / static_cast<uint32_t>(lane_workers)
         );
@@ -418,32 +400,20 @@ inline bool prepare_calendar_graph_bootstrap_partition(
     const uint32_t worker_hi = static_cast<uint32_t>(
         (uint64_t{header.worker_count} * static_cast<uint32_t>(tidx + 1)) / static_cast<uint32_t>(lane_workers)
     );
-    bool ok = prepare_calendar_graph_lane_slice(
-        raw, header, indices, lanes, boot_lanes, *prepare, worker_lo, worker_hi, bytes_written
-    );
-    if (ok) ok = validate_calendar_barrier_table_partition(control, header, tidx, lane_workers);
-    if (ok) ok = percounter_reset_calendar_notifications_partition(header, tidx, lane_workers);
-    if (ok && !split_order_worker && tidx + 1 == nthreads) {
-        if (host_bootstrapped) {
-            for (uint32_t cluster = 0; cluster < SCHEDULER_CLUSTER_CAPACITY; ++cluster)
-                prepare->cluster_ready[cluster].state = 0;
-        }
-        ok = validate_calendar_invocations_and_order(control, header, prepare);
-        if (ok && host_bootstrapped && orders_ready != nullptr) *orders_ready = true;
-    }
-    wmb();
-    return ok;
+    return prepare_calendar_graph_lane_slice(raw, header, lanes, *prepare, worker_lo, worker_hi, bytes_written) &&
+           validate_calendar_barrier_table_partition(control, header, tidx, lane_workers) &&
+           percounter_reset_calendar_notifications_partition(header, tidx, lane_workers) && finish();
 }
 
 inline bool validate_calendar_assembly(
-    PercounterControl *control, const CalendarRangeHeader &header, uint64_t *bytes_written = nullptr
+    PercounterControl *control, const CalendarHeader &header, uint64_t *bytes_written = nullptr
 ) {
     if (header.worker_count > PLATFORM_MAX_CORES || header.worker_count > SCHEDULER_WORKER_CAPACITY ||
         header.source_bytes < sizeof(header) || header.execution_bytes < header.source_bytes ||
         header.execution_bytes > calendar_capacity(control) ||
         !calendar_span<CalendarLane>(header.lanes_offset, header.worker_count, header.source_bytes))
         return false;
-    if (control->packet_calendar && (header.has_deferred_tasks || header.sample_index_offset)) return false;
+    if (control->packet_calendar && (header.has_deferred_tasks || header.has_samples)) return false;
     if (control->graph_invocation_count == 0)
         return header.boundary_count == 0 && header.boundary_graphs_offset == 0 && header.graph_order_offset == 0 &&
                header.initial_graph_invocation == 0 && header.bootstrap_lane_cut == 0 && header.progress_notify == 0 &&
@@ -454,16 +424,11 @@ inline bool validate_calendar_assembly(
     const auto *base = reinterpret_cast<const uint8_t *>(&header);
     auto *raw = const_cast<uint8_t *>(base);
     cache_invalidate_range(base, header.source_bytes);
-    const auto *indices = reinterpret_cast<const uint32_t *>(base + header.worker_index_offset);
     const auto *lanes = reinterpret_cast<const CalendarLane *>(base + header.lanes_offset);
-    const auto *boot_lanes = calendar_bootstrap_lanes(header);
-    if (indices[0] != 0 || indices[header.worker_count] != header.range_count) return false;
     auto *prepare = percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
     cache_invalidate_range(prepare, sizeof(*prepare));
-    if (!prepare_calendar_graph_lane_slice(
-            raw, header, indices, lanes, boot_lanes, *prepare, 0, header.worker_count, bytes_written
-        ) ||
-        !validate_calendar_invocations_and_order(control, header, prepare))
+    if (!prepare_calendar_graph_lane_slice(raw, header, lanes, *prepare, 0, header.worker_count, bytes_written) ||
+        !initialize_calendar_graph_order(control, header, prepare))
         return false;
     reset_calendar_graph_prepare_counters(*prepare, header.bootstrap_lane_cut);
     for (uint32_t cluster = 0; cluster < SCHEDULER_CLUSTER_CAPACITY; ++cluster)
@@ -495,7 +460,7 @@ inline bool bind_calendar_launch(Runtime *runtime, PercounterControl *control) {
     const auto workers = static_cast<uint32_t>(runtime->get_worker_count());
     const uint64_t clusters = workers / PLATFORM_CORES_PER_BLOCKDIM;
     using Guard = pto2::resident::AsyncSdmaSubmissionGuard;
-    if (workers > SCHEDULER_WORKER_CAPACITY || workers == 0 || launch->calendar_bytes < sizeof(CalendarRangeHeader) ||
+    if (workers > SCHEDULER_WORKER_CAPACITY || workers == 0 || launch->calendar_bytes < sizeof(CalendarHeader) ||
         !calendar_span<uint8_t>(rows, launch->calendar_bytes, bytes - offset) ||
         launch->sdma_guards_offset < sizeof(*control) ||
         !calendar_span<Guard>(launch->sdma_guards_offset, clusters, launch->async_groups_offset) ||
@@ -531,7 +496,7 @@ inline bool bind_calendar_launch(Runtime *runtime, PercounterControl *control) {
 
 inline bool validate_calendar_static_header(const Runtime *runtime, PercounterControl *control) {
     if (runtime == nullptr || control == nullptr || control->graph_invocation_count != 0 ||
-        calendar_capacity(control) < sizeof(CalendarRangeHeader))
+        calendar_capacity(control) < sizeof(CalendarHeader))
         return false;
     const auto &header = *calendar_header_at(control);
     cache_invalidate_range(&header, sizeof(header));
@@ -595,100 +560,95 @@ inline PercounterGraphProfile *calendar_graph_profile(PercounterControl *control
 }
 
 inline SchedulerGraphResult bind_calendar_graph_task(
-    PercounterControl *control, const CalendarRangeHeader &header, GraphExecution &execution, uint64_t id,
-    int32_t local, uint64_t argument_base
+    PercounterControl *control, CalendarGraphWriter &writer, GraphExecution &execution, uint32_t local,
+    uint64_t argument_base
 ) {
-    auto *base = reinterpret_cast<uint8_t *>(const_cast<CalendarRangeHeader *>(&header));
-    const auto &patch = reinterpret_cast<const CalendarDispatchPatch *>(base + header.patch_offset)[id];
     const auto &child = execution.task_at(local);
     const auto &payload = child.payload;
     auto *args = execution.kernel_arguments(local);
-    if (control->args_dump_offset != 0 && !bind_calendar_args_dump_child(
-                                              percounter_region<void>(control, control->args_dump_offset), id, child,
-                                              &execution, execution.outer_slot->to_descriptor().graph_execution_bytes
-                                          ))
+    if (!args || static_cast<uint32_t>(payload.tensor_count) > MAX_TENSOR_ARGS ||
+        static_cast<uint32_t>(payload.scalar_count) > MAX_SCALAR_ARGS)
         return SchedulerGraphResult::INVALID_ARGUMENTS;
-    if (payload.tensor_count != 0)
-        cache_flush_range(payload.tensor_data(), payload.tensor_count * sizeof(*payload.tensor_data()));
-    if (payload.tensor_count + payload.scalar_count != 0)
-        cache_flush_range(args, (payload.tensor_count + payload.scalar_count) * sizeof(*args));
-    const size_t tensor_bytes = size_t{patch.replica_tensor_count} * sizeof(simpler::hbg::Tensor);
-    const size_t copy_bytes = calendar_argument_copy_bytes(patch.replica_tensor_count);
-    if (patch.argument_replica_base != 0) {
-        const auto origin = reinterpret_cast<uint64_t>(control);
-        if (patch.replica_tensor_count != static_cast<uint32_t>(payload.tensor_count) ||
-            patch.argument_replica_base < origin ||
-            !calendar_span<uint8_t>(
-                patch.argument_replica_base - origin, (CALENDAR_DISPATCH_REPLICAS - 1) * copy_bytes,
-                control->image_bytes
-            ))
+    if (control->args_dump_offset != 0 &&
+        !bind_calendar_args_dump_child(
+            percounter_region<void>(control, control->args_dump_offset), writer.task_base + local, child, &execution,
+            execution.outer_slot->to_descriptor().graph_execution_bytes
+        ))
+        return SchedulerGraphResult::INVALID_ARGUMENTS;
+    const auto original = reinterpret_cast<uint64_t>(args);
+    const auto distance = payload.tensor_count ? original - reinterpret_cast<uint64_t>(payload.tensor_data()) : 0;
+    if (distance > UINT32_MAX) return SchedulerGraphResult::INVALID_ARGUMENTS;
+    auto prefetch =
+        calendar_argument_prefetch(payload.tensor_count, payload.scalar_count, static_cast<uint32_t>(distance));
+    const bool active = !child.slot.active_mask.is_empty();
+    // The Host verified the aggregate dimensions. Check each mapped task
+    // against its concrete payload as the owner writes it, before Ready.
+    const auto &mapped = writer.task(local);
+    const auto &slot = child.slot;
+    if (mapped.mask != slot.active_mask.raw() || mapped.rows != (active ? slot.total_required_subtasks : 1) ||
+        mapped.sync_start != slot.task_attrs.requires_sync_start() ||
+        (mapped.predicate != 0) != slot.task_attrs.has_predicate() ||
+        ((mapped.may_defer & CALENDAR_MAY_DEFER) != 0) != slot.may_defer ||
+        (active && mapped.timing_slot != slot.task_attrs.timing_slot()))
+        return SchedulerGraphResult::INVALID_ARGUMENTS;
+    uint64_t copies = 0;
+    if (active && prefetch.argument_bytes) {
+        const size_t bytes = calendar_argument_copy_bytes(payload.tensor_count);
+        if ((CALENDAR_DISPATCH_REPLICAS - 1) * bytes > writer.graph.argument_bytes - writer.copied)
             return SchedulerGraphResult::INVALID_ARGUMENTS;
+        const uint64_t first = writer.graph.argument_base + writer.copied;
+        copies = first + prefetch.tensor_bytes - argument_base;
         for (uint32_t n = 0; n < CALENDAR_DISPATCH_REPLICAS - 1; ++n) {
-            const uint64_t address = patch.argument_replica_base + n * copy_bytes;
-            auto *copy = reinterpret_cast<uint8_t *>(address);
+            const uint64_t address = first + n * bytes;
             calendar_copy_arguments(
-                copy, address, payload.tensor_data(), args, payload.tensor_count, payload.scalar_count
+                reinterpret_cast<uint8_t *>(address), address, payload.tensor_data(), args, payload.tensor_count,
+                payload.scalar_count
             );
-            cache_flush_range(copy, copy_bytes);
         }
-    }
-    if (patch.predicate_extra_offset != 0) {
-        if (!calendar_span<CalendarExecutionExtra>(patch.predicate_extra_offset, 1, header.source_bytes))
-            return SchedulerGraphResult::INVALID_ARGUMENTS;
-        auto *extra = reinterpret_cast<CalendarExecutionExtra *>(base + patch.predicate_extra_offset);
-        extra->predicate_address = reinterpret_cast<uint64_t>(&payload.predicate) - argument_base;
-        cache_flush_range(&payload.predicate, sizeof(payload.predicate));
-        cache_flush_range(extra, sizeof(*extra));
+        writer.copied += (CALENDAR_DISPATCH_REPLICAS - 1) * bytes;
     }
     const auto *entries = reinterpret_cast<const uint64_t *>(control->callable_addresses_address);
-    for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role) {
-        const uint32_t offset = patch.dispatch_offsets[role];
-        if (offset == 0) continue;
-        const auto kernel = child.task.kernel_id[role];
-        if (kernel < 0 || static_cast<uint64_t>(kernel) >= control->callable_addresses_count || entries[kernel] == 0)
-            return SchedulerGraphResult::INVALID_CALLABLE;
-        for (uint32_t replica = 0; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
-            const uint64_t at = offset + uint64_t{replica} * patch.dispatch_replica_stride;
-            if (!calendar_span<CalendarDispatch>(at, 1, header.source_bytes))
-                return SchedulerGraphResult::INVALID_ARGUMENTS;
-            auto *dispatch = reinterpret_cast<CalendarDispatch *>(base + at);
-            cache_invalidate_range(dispatch, sizeof(*dispatch));
-            dispatch->kernel_entry = entries[kernel];
-            dispatch->kernel_id = static_cast<uint32_t>(kernel);
-            uint64_t address = reinterpret_cast<uint64_t>(args);
-            if (replica && patch.argument_replica_base != 0) {
-                address = patch.argument_replica_base + (replica - 1) * copy_bytes + tensor_bytes;
-                auto prefetch = calendar_decode_argument_prefetch(dispatch->prefetch_word);
-                prefetch.tensor_distance = static_cast<uint32_t>(tensor_bytes);
-                dispatch->prefetch_word = calendar_argument_prefetch_word(prefetch);
-            }
-            dispatch->args_address = address - argument_base;
-            cache_flush_range(dispatch, sizeof(*dispatch));
+    auto result = SchedulerGraphResult::INVALID_ARGUMENTS;
+    const auto resolve = [&](uint32_t role, uint32_t &kernel, uint64_t &entry) {
+        if (!active) return true;
+        const auto k = child.task.kernel_id[role];
+        if (k < 0 || static_cast<uint64_t>(k) >= control->callable_addresses_count || !entries[k]) {
+            result = SchedulerGraphResult::INVALID_CALLABLE;
+            return false;
         }
-    }
-    return SchedulerGraphResult::OK;
+        kernel = static_cast<uint32_t>(k);
+        entry = entries[k];
+        return true;
+    };
+    // Coherent GM writes become visible together at the owner's release publication.
+    return writer.write_task(
+               local, reinterpret_cast<uint64_t>(&payload.predicate) - argument_base,
+               active ? original - argument_base : 0, copies, prefetch, resolve
+           ) ?
+               SchedulerGraphResult::OK :
+               result;
 }
 
 inline constexpr uint64_t CALENDAR_GRAPH_LOOKAHEAD = 8;
 inline constexpr uint32_t CALENDAR_INITIAL_LANE_WORKERS_PER_STEP = 4;
 inline constexpr uint32_t CALENDAR_LANE_WORKERS_PER_STEP = 8;
 
-inline uint64_t calendar_initial_ready_steps(const CalendarRangeHeader &header) {
+inline uint64_t calendar_initial_ready_steps(const CalendarHeader &header) {
     return header.initial_graph_invocation != 0 ? 1 : 0;
 }
 
-inline uint32_t calendar_full_lane_cut(const CalendarRangeHeader &header) { return (header.boundary_count << 1U) | 1U; }
+inline uint32_t calendar_full_lane_cut(const CalendarHeader &header) { return (header.boundary_count << 1U) | 1U; }
 
 inline uint32_t calendar_required_lane_cut(
-    const CalendarRangeHeader &header, const PercounterGraphPrepare &progress,
-    const PercounterGraphInvocation *invocations, const uint32_t *order, uint64_t step_count
+    const CalendarHeader &header, const PercounterGraphPrepare &progress, const PercounterGraphInvocation *invocations,
+    const uint32_t *order, uint64_t step_count
 ) {
     if (step_count >= progress.scheduled_graph_steps) return calendar_full_lane_cut(header);
     return invocations[order[step_count]].entry_boundary << 1U;
 }
 
 inline uint32_t calendar_initial_lane_cut(
-    PercounterControl *control, const CalendarRangeHeader &header, const PercounterGraphPrepare &progress
+    PercounterControl *control, const CalendarHeader &header, const PercounterGraphPrepare &progress
 ) {
     const auto *invocations = percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset);
     const auto *order =
@@ -696,9 +656,8 @@ inline uint32_t calendar_initial_lane_cut(
     return calendar_required_lane_cut(header, progress, invocations, order, calendar_initial_ready_steps(header));
 }
 
-inline bool calendar_start_ready(
-    PercounterControl *control, const CalendarRangeHeader &header, const PercounterGraphPrepare &progress
-) {
+inline bool
+calendar_start_ready(PercounterControl *control, const CalendarHeader &header, const PercounterGraphPrepare &progress) {
     return !calendar_prepare_stopped(progress) &&
            __atomic_load_n(&progress.assembled_lane_cut, __ATOMIC_ACQUIRE) >=
                calendar_initial_lane_cut(control, header, progress) &&
@@ -711,7 +670,7 @@ inline void advance_published_calendar_graphs(
 ) {
     // The fault test withholds readiness without taking the supervisor's publication lock.
     if (control->test_hold_ready_step != 0) total = std::min(total, control->test_hold_ready_step - 1);
-    const auto &header = *percounter_region<CalendarRangeHeader>(control, control->calendar_offset);
+    const auto &header = *percounter_region<CalendarHeader>(control, control->calendar_offset);
     const uint64_t clusters =
         std::min<uint64_t>(header.worker_count / PLATFORM_CORES_PER_BLOCKDIM, SCHEDULER_CLUSTER_CAPACITY);
     for (;;) {
@@ -746,11 +705,9 @@ inline void advance_published_calendar_graphs(
     }
 }
 
-inline constexpr uint32_t PERCOUNTER_LAZY_CURSOR_ACTIVE_BIT = 1U << 31;
-
 inline bool assemble_calendar_lane_cut_step(
-    PercounterControl *control, const CalendarRangeHeader &header, PercounterGraphPrepare &progress,
-    uint32_t target_cut, uint64_t *bytes_written = nullptr, uint32_t batch = CALENDAR_LANE_WORKERS_PER_STEP
+    PercounterControl *control, const CalendarHeader &header, PercounterGraphPrepare &progress, uint32_t target_cut,
+    uint64_t *bytes_written = nullptr, uint32_t batch = CALENDAR_LANE_WORKERS_PER_STEP
 ) {
     if (calendar_prepare_stopped(progress) ||
         __atomic_load_n(&progress.assembled_lane_cut, __ATOMIC_ACQUIRE) >= target_cut)
@@ -764,12 +721,6 @@ inline bool assemble_calendar_lane_cut_step(
                 static_cast<uint32_t>(__atomic_load_n(&progress.lane_cut_claim, __ATOMIC_RELAXED) >> 32);
             if (__atomic_load_n(&progress.assembled_lane_cut, __ATOMIC_ACQUIRE) == cur_active &&
                 cur_active < target_cut) {
-                const uint32_t lazy_base = __atomic_load_n(&progress.lazy_cursor_base_cut, __ATOMIC_RELAXED);
-                if (lazy_base != 0 && cur_active == lazy_base) {
-                    __atomic_store_n(
-                        &progress.lazy_cursor_base_cut, target_cut | PERCOUNTER_LAZY_CURSOR_ACTIVE_BIT, __ATOMIC_RELAXED
-                    );
-                }
                 __atomic_store_n(&progress.completed_lane_workers, uint32_t{0}, __ATOMIC_RELAXED);
                 __atomic_store_n(&progress.lane_cut_claim, uint64_t{target_cut} << 32, __ATOMIC_RELEASE);
             }
@@ -799,19 +750,12 @@ inline bool assemble_calendar_lane_cut_step(
             break;
     }
 
-    auto *raw = reinterpret_cast<uint8_t *>(const_cast<CalendarRangeHeader *>(&header));
+    auto *raw = reinterpret_cast<uint8_t *>(const_cast<CalendarHeader *>(&header));
     const auto *lanes = reinterpret_cast<const CalendarLane *>(raw + header.lanes_offset);
-    const bool seed_bootstrap_cursor =
-        (__atomic_load_n(&progress.lazy_cursor_base_cut, __ATOMIC_RELAXED) ==
-         (active | PERCOUNTER_LAZY_CURSOR_ACTIVE_BIT));
-    const auto *indices =
-        seed_bootstrap_cursor ? reinterpret_cast<const uint32_t *>(raw + header.worker_index_offset) : nullptr;
-    const auto *boot_lanes = seed_bootstrap_cursor ? calendar_bootstrap_lanes(header) : nullptr;
     const uint32_t cut_boundary = active >> 1U;
     const bool finish_lane = (active & 1U) != 0U;
     for (uint32_t worker = first; worker < last; ++worker) {
         auto &cursor = progress.lane_cursors[worker];
-        if (seed_bootstrap_cursor) cursor = calendar_initial_lane_cursor(header, indices, boot_lanes, worker);
         const uint32_t row_before = cursor.row_cursor;
         if (!assemble_calendar_lane_segment(raw, header, worker, cut_boundary, finish_lane, cursor)) {
             calendar_prepare_fail(control, progress, UINT64_MAX, SchedulerGraphResult::INVALID_ARGUMENTS);
@@ -844,10 +788,6 @@ inline bool assemble_calendar_lane_cut_step(
         const uint32_t cur_active =
             static_cast<uint32_t>(__atomic_load_n(&progress.lane_cut_claim, __ATOMIC_RELAXED) >> 32);
         if (cur_active == active && __atomic_load_n(&progress.assembled_lane_cut, __ATOMIC_RELAXED) < active) {
-            if (__atomic_load_n(&progress.lazy_cursor_base_cut, __ATOMIC_RELAXED) ==
-                (active | PERCOUNTER_LAZY_CURSOR_ACTIVE_BIT)) {
-                __atomic_store_n(&progress.lazy_cursor_base_cut, uint32_t{0}, __ATOMIC_RELAXED);
-            }
             __atomic_store_n(&progress.assembled_lane_cut, active, __ATOMIC_RELEASE);
         }
         __atomic_store_n(&progress.lane_cut_lock, uint32_t{0}, __ATOMIC_RELEASE);
@@ -872,7 +812,7 @@ inline bool calendar_graph_prepare_step(
     auto &progress = *percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
     if (calendar_prepare_stopped(progress)) return false;
     auto *invocations = percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset);
-    const auto &header = *percounter_region<CalendarRangeHeader>(control, control->calendar_offset);
+    const auto &header = *percounter_region<CalendarHeader>(control, control->calendar_offset);
     const auto *order =
         reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(&header) + header.graph_order_offset);
 
@@ -919,10 +859,36 @@ inline bool calendar_graph_prepare_step(
         if (profile != nullptr) {
             cache_invalidate_range(profile, sizeof(*profile));
             profile->materializer_thread_id = static_cast<uint64_t>(thread);
+            profile->prefix_ticks = 0;
+            profile->completion_relocate_ticks = 0;
+            profile->task_bind_ticks = 0;
             profile->materialize_start_cycles = get_sys_cnt_aicpu();
             cache_flush_range(profile, sizeof(*profile));
         }
 
+        auto *counters = percounter_region<PercounterCounter>(control, control->counters_offset);
+        const bool scheduled = step < progress.scheduled_graph_steps;
+        if (inv.body_base > control->task_count || inv.task_count > control->task_count - inv.body_base ||
+            !calendar_span<PercounterCounter>(
+                control->counters_offset, control->task_count, control->calendar_offset
+            )) {
+            calendar_prepare_fail(control, progress, rank + 1, SchedulerGraphResult::INVALID_ARGUMENTS);
+            return false;
+        }
+        std::memset(counters + inv.body_base, 0, inv.task_count * sizeof(PercounterCounter));
+        if (header.completion_slots && scheduled) {
+            const uint32_t next = step + 1 < progress.scheduled_graph_steps ?
+                                      invocations[order[step + 1]].entry_boundary :
+                                      header.boundary_count + 1;
+            if (thread < 0 || thread >= PLATFORM_MAX_AICPU_THREADS ||
+                !relocate_calendar_completion(
+                    header, counters, control->task_count, thread, progress.completion_cursors[thread],
+                    inv.entry_boundary, next, profile
+                )) {
+                calendar_prepare_fail(control, progress, rank + 1, SchedulerGraphResult::INVALID_ARGUMENTS);
+                return false;
+            }
+        }
         // The initializer's relocated base is shared even with separate RTS packets.
         const auto *sm = static_cast<const SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
         const auto *initial = sm ? sm->tasks.initial_storage : nullptr;
@@ -941,13 +907,33 @@ inline bool calendar_graph_prepare_step(
             calendar_prepare_fail(control, progress, rank + 1, SchedulerGraphResult::INVALID_ARGUMENTS);
             return false;
         }
-        for (int32_t local = 0; local < execution->task_count; ++local) {
-            const auto result =
-                bind_calendar_graph_task(control, header, *execution, inv.body_base + local, local, argument_base);
-            if (result != SchedulerGraphResult::OK) {
-                calendar_prepare_fail(control, progress, rank + 1, result);
+        if (scheduled) {
+            const auto bind_start = profile ? get_sys_cnt_aicpu() : 0;
+            const auto &graph = calendar_graph_binding(header, rank);
+            auto *base = reinterpret_cast<uint8_t *>(const_cast<CalendarHeader *>(&header));
+            const auto *incoming =
+                header.completion_slots && !header.split_chains ?
+                    reinterpret_cast<const uint32_t *>(
+                        base + header.prefix_offset +
+                        static_cast<uint64_t>(thread) * calendar_prefix_stride(header.completion_slots)
+                    ) + header.completion_slots +
+                        1 :
+                    nullptr;
+            CalendarGraphWriter writer{
+                header, graph, base, counters + inv.body_base, static_cast<uint32_t>(inv.body_base), incoming
+            };
+            for (uint32_t local = 0; local < inv.task_count; ++local) {
+                const auto result = bind_calendar_graph_task(control, writer, *execution, local, argument_base);
+                if (result != SchedulerGraphResult::OK) {
+                    calendar_prepare_fail(control, progress, rank + 1, result);
+                    return false;
+                }
+            }
+            if (!writer.write_exits()) {
+                calendar_prepare_fail(control, progress, rank + 1, SchedulerGraphResult::INVALID_ARGUMENTS);
                 return false;
             }
+            if (profile) profile->task_bind_ticks = get_sys_cnt_aicpu() - bind_start;
         }
         if (tasks_prepared != nullptr) *tasks_prepared += inv.task_count;
         graph_execution_publish_materialized(*execution);
@@ -955,6 +941,9 @@ inline bool calendar_graph_prepare_step(
             profile->materialize_end_cycles = get_sys_cnt_aicpu();
             cache_flush_range(profile, sizeof(*profile));
         }
+        // Another worker can advance Ready on our behalf. Complete this
+        // owner's GM writes before handing the invocation to that publisher.
+        wmb();
         __atomic_store_n(&inv.prep_state, PERCOUNTER_GRAPH_PREP_MATERIALIZED, __ATOMIC_SEQ_CST);
         advance_published_calendar_graphs(control, progress, invocations, order, total);
         return has_more_work();

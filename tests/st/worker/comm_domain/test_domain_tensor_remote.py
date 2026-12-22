@@ -298,7 +298,7 @@ def test_nested_spmd_reads_peer_outputs_through_borrowed_domain(st_platform, st_
     with Worker(spec, transport="mpi", platform=st_platform, runtime=_RUNTIME) as worker:
         vector = worker.register(build_chip_callable(st_platform))
         tload = worker.register(_build_tload_callable(st_platform, _RUNTIME))
-        dispatch = worker.register(RemoteCallable(__name__ + ":forward_spmd"), workers=[0])
+        dispatch = worker.register(forward_spmd, kind="orch", level=3)
         worker.init()
         domains = []
 

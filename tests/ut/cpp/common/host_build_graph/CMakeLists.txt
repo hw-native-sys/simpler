@@ -188,6 +188,7 @@ hbg_case(test_hbg_bind_ledger.cpp
         ${SIMPLER_SRC}/common/log/host_log.cpp)
 
 if(TARGET test_a5_hbg_bind_ledger)
+    target_include_directories(test_a5_hbg_bind_ledger PRIVATE ${A5_HBG_DIR})
     target_link_libraries(test_a5_hbg_bind_ledger PRIVATE ${CMAKE_DL_LIBS})
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_options(test_a5_hbg_bind_ledger PRIVATE -Wl,--wrap=pthread_mutex_unlock)

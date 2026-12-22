@@ -1460,6 +1460,7 @@ bool plan_calendar_barriers(
     const CalendarPhase &phase, const std::vector<std::vector<int32_t>> &ordinary_fanins, RangeCalendarTemplate &table,
     std::vector<CalendarBarrierKind> &schedule, size_t *cut_order_checks
 ) {
+    CalendarPlanningObserver::record(&CalendarPlanningStats::barriers);
     barrier_planning_call_counter().fetch_add(1, std::memory_order_relaxed);
     if (cut_order_checks != nullptr) *cut_order_checks = 0;
     const size_t task_count = phase.tasks.size();

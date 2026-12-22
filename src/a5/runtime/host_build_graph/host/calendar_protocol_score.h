@@ -33,7 +33,7 @@ bool replay_calendar_protocol(
 bool evaluate_calendar_protocol(
     const CalendarPhase &phase, uint32_t clusters, const CalendarPlan &plan, const std::vector<CalendarRowCost> &costs,
     const CalendarEventCosts &events, uint64_t *prediction, bool allow_fused_fanins,
-    const range_calendar_detail::PreparedOrdinaryCalendar *prepared = nullptr
+    const range_calendar_detail::CalendarProtocol *prepared = nullptr
 );
 
 }  // namespace simpler::percounter

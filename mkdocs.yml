@@ -134,6 +134,7 @@ nav:
       - A5 HBG Calendar 的 Graph heap 复用设计: zh-cn/design/a5-hbg-calendar-graph-heap-reuse.md
       - A5 HBG Calendar 的 Graph 全展开设计: zh-cn/design/a5-hbg-calendar-graph-expansion.md
       - A5 HBG AICPU 按实例领取并展开整张 Graph: zh-cn/design/a5-hbg-graph-invocation-ownership.md
+      - A5 HBG 顶层与 Graph 日历直接展开: zh-cn/design/a5-hbg-calendar-direct-assembly.md
       - Local Host DDR access: design/a5-host-ddr.md
       - Run completion fences: design/run-completion-fence.md
       - Hierarchical success dependencies: design/hierarchical-success-dependencies.md

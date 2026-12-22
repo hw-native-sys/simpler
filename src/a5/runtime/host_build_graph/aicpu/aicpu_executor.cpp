@@ -226,9 +226,8 @@ bool AicpuExecutor::early_graph_idle_step(Runtime *runtime, int32_t tidx, int32_
         (early_bootstrap_arrived_.load(std::memory_order_acquire) < early_workers &&
          !early_orders_ready_.load(std::memory_order_acquire)))
         return false;
-    const auto &header = *simpler::percounter::percounter_region<simpler::percounter::CalendarRangeHeader>(
-        control, control->calendar_offset
-    );
+    const auto &header =
+        *simpler::percounter::percounter_region<simpler::percounter::CalendarHeader>(control, control->calendar_offset);
     auto &progress = *simpler::percounter::percounter_region<simpler::percounter::PercounterGraphPrepare>(
         control, control->graph_prepare_offset
     );
@@ -273,7 +272,7 @@ void AicpuExecutor::prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nth
     using namespace simpler::percounter;
     auto *control = percounter_control(runtime);
     auto &progress = *percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
-    const auto &calendar = *percounter_region<CalendarRangeHeader>(control, control->calendar_offset);
+    const auto &calendar = *percounter_region<CalendarHeader>(control, control->calendar_offset);
     auto *timing = percounter_aicpu_timing(control, tidx);
     const auto &early = early_graph_threads_[tidx];
     if (timing != nullptr)
@@ -561,7 +560,7 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
             !init_failed_.load(std::memory_order_acquire) && control != nullptr && control->graph_invocation_count != 0;
         bool defer_prepare_to_run = false;
         if (prepare_graphs_ && early_graph_ok) {
-            const auto &calendar = *simpler::percounter::percounter_region<simpler::percounter::CalendarRangeHeader>(
+            const auto &calendar = *simpler::percounter::percounter_region<simpler::percounter::CalendarHeader>(
                 control, control->calendar_offset
             );
             const auto &progress = *simpler::percounter::percounter_region<simpler::percounter::PercounterGraphPrepare>(

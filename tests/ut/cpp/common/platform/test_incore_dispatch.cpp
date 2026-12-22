@@ -48,7 +48,7 @@ TEST(IncoreDispatch, InitializesEachCallableForItsPhysicalCore) {
         PercounterSsbufRegion cluster{};
         cfg.bind_ssbuf(&cluster);
         struct Program {
-            CalendarRangeHeader header;
+            CalendarHeader header;
             CalendarExecutionRow row;
             CalendarDispatch dispatch;
             CalendarExecutionExtra extra;

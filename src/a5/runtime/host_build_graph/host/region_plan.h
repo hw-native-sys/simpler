@@ -27,6 +27,7 @@
 #include <mutex>
 #include <vector>
 
+#include "calendar_planning_stats.h"
 #include "common/device_phase.h"
 #include "dispatch_payload.h"
 #include "host/scheduler_notification_address.h"
@@ -102,8 +103,10 @@ struct HostGraphTemplate {
     std::vector<int32_t> fanin_offsets;
     std::vector<int32_t> fanin_indices;
     uint64_t executable_blocks{0};
+    uint64_t execution_rows{};
     uint64_t mix_task_count{0};
     uint64_t defer_rows{0};
+    uint64_t argument_bytes{};
 };
 
 struct GraphInvocationInput {
@@ -166,7 +169,6 @@ inline bool plan_layout(
 #define PERCOUNTER_RESERVE(count, type, field) reserve((count), sizeof(type), alignof(type), next.field)
     if (!PERCOUNTER_RESERVE(1, PercounterControl, control_offset) ||
         !PERCOUNTER_RESERVE(graph.invocation_count == 0 ? table_task_count : 0, uint64_t, sinks_offset) ||
-        !PERCOUNTER_RESERVE(task_count, PercounterCounter, counters_offset) ||
         !PERCOUNTER_RESERVE(cluster_count, pto2::resident::AsyncSdmaSubmissionGuard, sdma_guards_offset) ||
         (graph.invocation_count != 0 &&
          (!PERCOUNTER_RESERVE(graph.invocation_count, PercounterGraphInvocation, graph_invocations_offset) ||
@@ -182,7 +184,9 @@ inline bool plan_layout(
                                         timing_alignment, next.task_timing_offset
                                     ))
         return false;
-    next.upload_size = cursor;
+    // Body counters are private device output, initialized by the owning Graph thread.
+    if (!PERCOUNTER_RESERVE(task_count, PercounterCounter, counters_offset)) return false;
+    next.upload_size = cursor - (task_count - table_task_count) * sizeof(PercounterCounter);
 
     if ((graph.invocation_count != 0 && !PERCOUNTER_RESERVE(1, PercounterGraphPrepare, graph_prepare_offset)) ||
         !PERCOUNTER_RESERVE(SCHEDULER_WORKER_CAPACITY, pto2::resident::AsyncGroupData, async_groups_offset) ||
@@ -363,10 +367,13 @@ inline uint32_t advance_seen_epoch_base(std::vector<uint32_t> &seen, uint32_t &s
 // while modified consumers store merged rows in fanin_storage. Caller must keep both
 // original fanin buffers and fanin_storage alive while tasks are read.
 inline bool percounter_fold_dependency_tasks_flat(
-    std::vector<TaskInput> &tasks, std::vector<int32_t> &fanin_storage, std::vector<int64_t> &folded
+    std::vector<TaskInput> &tasks, std::vector<int32_t> &fanin_storage, std::vector<int64_t> &folded,
+    std::vector<uint32_t> *changed = nullptr
 ) {
+    CalendarPlanningObserver::record(&CalendarPlanningStats::fold);
     fanin_storage.clear();
     folded.clear();
+    if (changed) changed->clear();
     const size_t count = tasks.size();
     const auto is_control = [](const TaskInput &task) {
         return !task.inline_completed && task.graph_invocation < 0 && task.active_mask == 0 && task.block_num == 1 &&
@@ -549,6 +556,7 @@ inline bool percounter_fold_dependency_tasks_flat(
     }
 
     if (folded.empty()) return true;
+    if (changed) *changed = s.modified_consumers;
     for (const uint32_t consumer : s.modified_consumers) {
         const uint32_t len = s.row_count[consumer];
         tasks[consumer].fanin_count = static_cast<int32_t>(len);
@@ -613,10 +621,10 @@ inline bool collect_calendar_sinks(const std::vector<TaskInput> &tasks, std::vec
 }
 
 inline bool build_tables(
-    const std::vector<TaskInput> &tasks, const PercounterLayout &layout, void *base, const ExternalAddresses &external,
-    const GraphPlanInput &graph, void *profiling = nullptr, const std::vector<uint64_t> &sink_ids = {}
+    const std::vector<uint64_t> &sinks, const PercounterLayout &layout, void *base, const ExternalAddresses &external,
+    const GraphPlanInput &graph, const std::vector<uint32_t> &body_bases = {}, void *profiling = nullptr
 ) {
-    if (base == nullptr || tasks.size() != layout.table_task_count ||
+    if (base == nullptr || sinks.size() > layout.table_task_count || (graph.invocation_count && !sinks.empty()) ||
         graph.invocation_count != layout.graph_invocation_count ||
         graph.template_count * sizeof(PercounterGraphTemplate) != layout.graph_templates_bytes ||
         (graph.template_count != 0 && graph.templates == nullptr) ||
@@ -630,10 +638,10 @@ inline bool build_tables(
         std::fill_n(timing, layout.task_timing_workers * NUM_TASK_TIMING_SLOTS, TaskTimingRecord{kPhaseUnset, 0});
     }
     auto *control = region_at<PercounterControl>(base, layout.control_offset);
-    auto *sinks = region_at<uint64_t>(base, layout.sinks_offset);
-    if (sink_ids.size() > tasks.size()) return false;
-    control->sink_count = sink_ids.size();
-    std::copy(sink_ids.begin(), sink_ids.end(), sinks);
+    if (!sinks.empty()) {
+        std::memcpy(region_at<uint64_t>(base, layout.sinks_offset), sinks.data(), sinks.size() * sizeof(uint64_t));
+        control->sink_count = sinks.size();
+    }
 
     auto *templates = region_at<PercounterGraphTemplate>(base, layout.graph_templates_offset);
     for (size_t i = 0; i < graph.template_count; ++i)
@@ -641,15 +649,18 @@ inline bool build_tables(
     auto *invocations = region_at<PercounterGraphInvocation>(base, layout.graph_invocations_offset);
     auto *graph_profiles =
         profiling == nullptr ? nullptr : region_at<PercounterGraphProfile>(profiling, layout.graph_profiles_offset);
-    uint64_t body_id = tasks.size();
+    if (body_bases.size() != graph.invocation_count) return false;
     for (size_t rank = 0; rank < graph.invocation_count; ++rank) {
         const auto &invocation = graph.invocations[rank];
         if (invocation.template_index >= graph.template_count || invocation.shell_task_id < 0 ||
-            static_cast<uint64_t>(invocation.shell_task_id) >= tasks.size() ||
-            tasks[invocation.shell_task_id].graph_invocation != static_cast<int32_t>(rank))
+            static_cast<uint64_t>(invocation.shell_task_id) >= layout.table_task_count ||
+            (rank && invocation.shell_task_id <= graph.invocations[rank - 1].shell_task_id))
             return false;
         const auto &body = graph.templates[invocation.template_index];
-        if (body.tasks.size() > layout.task_count - body_id) return false;
+        const uint64_t body_id = body_bases[rank];
+        const uint64_t end = rank + 1 < body_bases.size() ? body_bases[rank + 1] : layout.task_count;
+        if ((!rank && body_id != layout.table_task_count) || end < body_id || end - body_id != body.tasks.size())
+            return false;
         invocations[rank].template_offset =
             layout.graph_templates_offset + invocation.template_index * sizeof(PercounterGraphTemplate);
         invocations[rank].shell_task_id = static_cast<uint64_t>(invocation.shell_task_id);
@@ -659,9 +670,7 @@ inline bool build_tables(
             graph_profiles[rank].body_base = body_id;
             graph_profiles[rank].shell_task_id = static_cast<uint64_t>(invocation.shell_task_id);
         }
-        body_id += body.tasks.size();
     }
-    if (body_id != layout.task_count) return false;
     if (profiling != nullptr) {
         auto *buffers = region_at<PercounterProfileBuffer>(profiling, layout.profile_buffers_offset);
         for (uint32_t worker = 0; worker < SCHEDULER_WORKER_CAPACITY; ++worker) {

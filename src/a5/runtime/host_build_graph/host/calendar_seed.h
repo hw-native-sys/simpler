@@ -118,9 +118,9 @@ inline bool validate_offline_resources(
     const CalendarPhase &phase, uint32_t clusters, const std::vector<CalendarRowCost> &costs, CalendarPlan &plan
 ) {
     if (phase.contract.resources.empty()) return true;
-    auto prepared = std::make_shared<range_calendar_detail::PreparedOrdinaryCalendar>();
+    auto prepared = std::make_shared<range_calendar_detail::CalendarProtocol>();
     uint64_t cycles = 0;
-    if (!range_calendar_detail::prepare_ordinary_calendar(phase, plan, clusters, *prepared) ||
+    if (!range_calendar_detail::prepare_calendar_protocol(phase, plan, clusters, *prepared) ||
         !evaluate_calendar_protocol(phase, clusters, plan, costs, {}, &cycles, true, prepared.get()))
         return false;
     plan.prepared = std::move(prepared);
@@ -151,6 +151,7 @@ inline bool build_initial_outer_calendar(
         if (profile.fill_wait_gaps) options.priority_window_cycles = 20000;
         if (build_static_calendar(phase.tasks, clusters, costs, out, options) &&
             validate_offline_resources(phase, clusters, costs, *out)) {
+            CalendarPlanningObserver::record(&CalendarPlanningStats::offline_seed);
             LOG_INFO(
                 "A5 calendar: OFFLINE signature=%016" PRIx64 " rows=%zu stable_mix_blocks=%d fill_wait_gaps=%d",
                 profile.graph_signature, costs.size(), options.stable_mix_blocks, options.fill_wait_gaps

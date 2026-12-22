@@ -1395,7 +1395,7 @@ TEST_F(HbgRetirementWiring, HighIdMultiWaveDiscoveryAndPostHandshakeTopologyRedu
         constexpr uint32_t kWorkers = 12;
         struct ControlImage {
             simpler::percounter::PercounterControl control{};
-            simpler::percounter::CalendarRangeHeader calendar{};
+            simpler::percounter::CalendarHeader calendar{};
             simpler::percounter::CalendarLane lanes[kWorkers]{};
             uint64_t notify_slot{0};
             uint32_t notify_value{1};
@@ -1491,7 +1491,7 @@ TEST_F(HbgRetirementWiring, HighIdMultiWaveDiscoveryAndPostHandshakeTopologyRedu
         constexpr uint32_t kSmallWorkers = 3;
         struct SmallControlImage {
             simpler::percounter::PercounterControl control{};
-            simpler::percounter::CalendarRangeHeader calendar{};
+            simpler::percounter::CalendarHeader calendar{};
             simpler::percounter::CalendarLane lanes[kSmallWorkers]{};
             uint64_t notify_slot{0};
             uint32_t notify_value{1};
@@ -1574,7 +1574,7 @@ TEST_F(HbgRetirementWiring, SubCapacitySimulationRegisterTableLeavesTrailingZero
 
     struct SubCapControlImage {
         simpler::percounter::PercounterControl control{};
-        simpler::percounter::CalendarRangeHeader calendar{};
+        simpler::percounter::CalendarHeader calendar{};
         simpler::percounter::CalendarLane lanes[kWorkers]{};
         uint64_t notify_slot{0};
         uint32_t notify_value{1};

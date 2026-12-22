@@ -13,7 +13,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -33,7 +32,7 @@
 namespace simpler::percounter {
 
 namespace range_calendar_detail {
-struct PreparedOrdinaryCalendar;
+struct CalendarProtocol;
 }
 
 struct CalendarRowCost {
@@ -43,46 +42,15 @@ struct CalendarRowCost {
     uint64_t output_latency() const { return occupancy_cycles + defer_tail_cycles; }
 };
 
-inline uint64_t next_calendar_plan_uid() {
-    static std::atomic<uint64_t> next{1};
-    return next.fetch_add(1, std::memory_order_relaxed);
-}
-
 struct CalendarPlan {
-    uint64_t plan_uid{next_calendar_plan_uid()};
     std::vector<uint32_t> indices;
     std::vector<CalendarRow> rows;
     std::vector<CalendarLocalJoin> joins;
     // Stable sample indices are grouped by task, block and logical role.
     std::vector<uint32_t> logical_row_by_packed;
     range_calendar_detail::CalendarWaitPlan waits;
-    std::shared_ptr<const range_calendar_detail::PreparedOrdinaryCalendar> prepared;
+    std::shared_ptr<const range_calendar_detail::CalendarProtocol> prepared;
     CalendarPlacementBatches batches;
-
-    CalendarPlan() = default;
-    CalendarPlan(const CalendarPlan &other) :
-        plan_uid(next_calendar_plan_uid()),
-        indices(other.indices),
-        rows(other.rows),
-        joins(other.joins),
-        logical_row_by_packed(other.logical_row_by_packed),
-        waits(other.waits),
-        prepared(other.prepared),
-        batches(other.batches) {}
-    CalendarPlan &operator=(const CalendarPlan &other) {
-        if (this == &other) return *this;
-        plan_uid = next_calendar_plan_uid();
-        indices = other.indices;
-        rows = other.rows;
-        joins = other.joins;
-        logical_row_by_packed = other.logical_row_by_packed;
-        waits = other.waits;
-        prepared = other.prepared;
-        batches = other.batches;
-        return *this;
-    }
-    CalendarPlan(CalendarPlan &&) noexcept = default;
-    CalendarPlan &operator=(CalendarPlan &&) noexcept = default;
 };
 
 inline CalendarBarrierKind calendar_barrier_kind(const TaskInput &task, uint32_t clusters) {
@@ -772,16 +740,11 @@ inline bool calendar_placement_costs(
     return true;
 }
 
-inline std::atomic<uint64_t> &calendar_placement_call_counter() {
-    static std::atomic<uint64_t> count{0};
-    return count;
-}
-
 inline bool build_static_calendar(
     const std::vector<TaskInput> &tasks, uint32_t cluster_count, const std::vector<CalendarRowCost> &costs,
     CalendarPlan *out, const CalendarPlacementOptions &options = {}
 ) {
-    calendar_placement_call_counter().fetch_add(1, std::memory_order_relaxed);
+    CalendarPlanningObserver::record(&CalendarPlanningStats::search);
     using namespace calendar_detail;
     Shape shape;
     if (out == nullptr || !describe(tasks, cluster_count, costs, &shape)) return false;

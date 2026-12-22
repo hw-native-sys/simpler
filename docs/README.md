@@ -47,6 +47,7 @@ changing simpler's own internals.
 | [Orchestrator](orchestrator.md) | DAG submission: TensorMap, Scope, Ring, task state machine |
 | [Scheduler](scheduler.md) | DAG dispatch: wiring / ready / completion queues, dispatch loop |
 | [A5 HBG Graph invocation ownership (Chinese)](zh-cn/design/a5-hbg-graph-invocation-ownership.md) | One AICPU thread per Graph invocation, a prerequisite for direct calendar assembly |
+| [A5 HBG direct Calendar assembly (Chinese)](zh-cn/design/a5-hbg-calendar-direct-assembly.md) | Independent outer and Graph schedules, synchronization, and per-invocation assembly on cache hits |
 | [A5 HBG AICore Scheduler Walkthrough (Chinese)](zh-cn/a5-hbg-aicore-walkthrough/README.md) | Resident initialization, dependency routing, execution, completion and teardown, with structure scopes and field references |
 | [`tensormap_and_ringbuffer`: A2/A3 vs A5](tensormap-and-ringbuffer-a2a3-vs-a5.md) | Per-file comparison split into hardware/PTO-ISA architecture differences and implementation differences |
 | [Worker Manager](worker-manager.md) | Worker pool, THREAD/PROCESS modes, fork + mailbox mechanics |

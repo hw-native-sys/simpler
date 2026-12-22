@@ -3,9 +3,10 @@
 以复现选定的 Simpler 基线为起点。**AICPU 全展开后，AICore 拿到的就是无 Graph 的连续日历。** 每条 lane 用基线的无 Graph 逐行执行器消费这条日历。原 Graph 的进出口是日历中的通用 `sync_all` 控制行。
 
 AICPU 按[整图领取设计](a5-hbg-graph-invocation-ownership.md)并行展开不同实例，按执行顺序发布就绪状态。
+[日历直接展开](a5-hbg-calendar-direct-assembly.md)说明如何复用顶层和 Graph 各自的排程结果并在设备侧累计完成目标。
 
 - **AICore 的改动以删除 Graph 专用逻辑为主。** 删除 Graph shell 的派发和完成记账、等待展开完成、按 Graph 切换 range，以及 Graph 首行特判。普通业务行的推进、依赖处理和后继预取复用基线无 Graph 路径。执行器只接入已展开的连续日历和通用 `sync_all` 控制行。
-- **Host 按统一副本跨距上传紧凑源表与首个 `START` 后 Graph 入口前的短前缀，AICPU 在 `START` 前仅拷贝短前缀并按需准备首相位，在 `START` 后与 AICore 流水拼装后续行段及展开后续实例。** Host 为全图各相位分配统一 `dispatch_replica_stride` 的 4 副本派发绑定表，并在首个 `START` 后 Graph 入口边界（或无后续 Graph 入口时的全表）总行数不超过紧凑阈值时将该短前缀预解析内嵌于 `[0, source_bytes)` 紧凑源镜像，避免整表预拼装扩大每轮 H2D 体积；AICPU 在握手期完成拓扑收集与校验、通知计数器与 cluster 就绪 sector 清零、短前缀向各 lane 连续行区起始位置的顺序拷贝，并仅在 Phase 0 为 Graph 时提前物化首帧 Graph，无需在 `START` 前拼装全表 `CalendarExecutionRow`（业务行固定记录副本 0 偏移，由 AICore 在进入 lane 时按 `dispatch_replica` 选择副本基址）；仅在相邻相位之间插入 `sync_all` 控制行（Phase 0 为 Graph 时免除首帧前置 `sync_all`；末尾相位为 Graph 时复用 `lane.exit_wait` 结算未观测 defer，免除尾随 `sync_all`）。leader 完成拓扑配置与首帧门禁确认后立即发布 `START`，随后全部 AICPU 线程按相位边界游标惰性初始化并分段拼装后续连续日历行区、按相位执行顺序并发物化余下 Graph 实例并更新每 cluster 独立的 128 B 就绪 sector；AICore 始终沿单一不变的 `lane.rows_offset` 连续行区推进，在每个 Graph 入口 `sync_all` 前查询就绪后直接发起硬件会合并准备首行绑定。
+- **Host 上传紧凑源表，AICPU 按核拼装启动前缀和后续行段。** 每个段引用所属计划的只读源行和逐核索引，所有段共用统一的派发副本跨距。AICPU 在握手期准备启动所需的行和开头的 Graph。首段就绪后发布 `START`，再与 AICore 执行并行准备后续行和实例。AICore 始终沿同一条连续日历推进，在 Graph 入口 `sync_all` 前查询就绪状态。
 
 ## 基线与执行合同
 
@@ -17,17 +18,17 @@ Graph body 的全部业务行属于同一个相位。任何 lane 启动 Graph �
 
 Host 依据外层 DAG 定相位顺序，将 Graph 的外部生产者放在进入边界之前，将外部后继放在退出边界之后。边界同步覆盖这些跨相位依赖，日历只需编码相位内的逐行依赖。Graph 的边界 tensor 绑定到调用方提供的实际地址。AICPU 展开参数时写入各实例独占的执行存储。业务 kernel 对共享 packed heap 的访问限定在对应 Graph 的进入和退出之间，因此不同实例可以复用这片内存。 [现行 Graph 边界](../../../src/a5/runtime/host_build_graph/README.md#graph-boundaries) · [Graph heap 生命周期](a5-hbg-calendar-graph-heap-reuse.md)
 
-Host 复用基线的外层 DAG 规划和已有排布缓存，按合法顺序拼接普通任务与 Graph 的业务行。相位是 Host 的规划单位，用于决定硬件控制行的插入位置。AICore 从 lane 起点读到 lane 末尾，逐行处理业务和交接。AICore 的 task ID、dispatch 槽位和完成通知都按业务行分配。Graph 实例描述和展开进度留在 Host 与 AICPU。 [基线的相位规划](https://github.com/hw-native-sys/simpler/blob/2006a7bba8fdc3d6793ad8c6f1419ed9913641e2/src/a5/runtime/host_build_graph/host/calendar_phases.h#L159)
+Host 用顶层日历确定普通任务和 Graph 的执行顺序，用调用槽和边界标记定位控制行。相位仅用于排核器的临时分组。AICore 从 lane 起点读到 lane 末尾，逐行处理业务和交接。AICore 的 task ID、dispatch 槽位和完成通知都按业务行分配。Graph 实例描述和展开进度留在 Host 与 AICPU。 [基线的相位规划](https://github.com/hw-native-sys/simpler/blob/2006a7bba8fdc3d6793ad8c6f1419ed9913641e2/src/a5/runtime/host_build_graph/host/calendar_phases.h#L159)
 
-Graph invocation 描述符由 Host 和 AICPU 使用，保存 Definition、实例实参、相位和诊断身份。Host 用日历行和边界编号关联 Graph 诊断信息。最后一条物理 lane 在发起每个边界后发出一个进度 credit，各 lane 越过最后一个边界并完成本地工作后再发一个 credit。Supervisor 用同一个计数器观察运行进度，等计数达到边界数与 lane 数之和且异步操作全部结算后发起退场。Host 和 AICPU 启动阶段均校验总数能装入 SoC SRAM 的 24 位计数。
+Graph invocation 描述符由 Host 和 AICPU 使用，保存 Definition、实例实参、入口边界和诊断身份。Host 用日历行和边界编号关联 Graph 诊断信息。最后一条物理 lane 在发起每个边界后发出一个进度 credit，各 lane 越过最后一个边界并完成本地工作后再发一个 credit。Supervisor 用同一个计数器观察运行进度，等计数达到边界数与 lane 数之和且异步操作全部结算后发起退场。Host 和 AICPU 启动阶段均校验总数能装入 SoC SRAM 的 24 位计数。
 
 ```mermaid
 flowchart LR
-    host["Host 排相位、统一副本跨距并上传紧凑源表"] --> boot["AICPU 握手期清零计数器、准备启动前缀并按需预物化 Phase-0 Graph"]
+    host["Host 查日历、统一副本跨距并上传紧凑源表"] --> boot["AICPU 握手期清零计数器、准备启动前缀并按需预物化 开头的 Graph"]
     boot --> start["leader 发布 START"]
     start --> args["AICPU 分段拼装后续行段并按相位顺序流水物化后续 Graph 实例"]
     subgraph lane["每条 lane 的连续日历"]
-        before["首段业务行（含已就绪 Phase-0 Graph）"] --> enter["后续 Graph 入口控制行（查就绪 + 会合）"]
+        before["首段业务行（含已就绪 开头的 Graph）"] --> enter["后续 Graph 入口控制行（查就绪 + 会合）"]
         enter --> body["业务行"]
         body --> leave["相邻相位交接控制行"]
         leave --> after["后继业务行"]
@@ -40,10 +41,10 @@ flowchart LR
 
 Host 按每条 lane 的业务行和交接控制行计算最终容量和起始偏移，计入 MIX/SPMD 多 block、多角色行及诊断记录。Host 在 GM 中预留每条 lane 的连续执行区、dispatch binding、参数和依赖存储，在 bind 时校验长度、对齐、偏移溢出及 SoC SRAM 资源配额。 [基线 Host 布局与分配](../../../src/a5/runtime/host_build_graph/host/state.h#L458)
 
-使用同一排布模板的 Graph 实例共享只读源行和本地 MIX 表，各实例保留独立的参数、dispatch 绑定和计时数据。Host 复用已有模板和排布缓存，按统一 `dispatch_replica_stride` 排布全部相位派发槽位，仅上传紧凑源镜像、Definition、实参及绑定描述，在 GM 中预留 `[source_bytes, execution_bytes)` 供设备侧拷贝启动前缀并在 `START` 后分段流式拼装连续执行行区。普通任务的已绑定行装入同一条 lane 日历。纯普通任务的日历沿用基线的生成路径。 [Graph 实例与缓存](a5-graph-calendar-pgo-cache.md)
+命中同一日历的 Graph 实例共享只读源行、逐核索引和本地 MIX 表，各实例保留独立的参数、dispatch 绑定和计时数据。Host 复用两层日历的局部执行编码，按统一 `dispatch_replica_stride` 排布全部相位派发槽位，仅上传紧凑源镜像、Definition、实参及绑定描述，在 GM 中预留 `[source_bytes, execution_bytes)` 供设备拼装启动前缀和后续连续执行行区。普通任务的已绑定行装入同一条 lane 日历。纯普通任务的日历沿用基线的生成路径。 [Graph 实例与缓存](a5-graph-calendar-pgo-cache.md)
 
-1. **握手期轻量启动准备与按需首实例物化。** 各相位共用统一的 `dispatch_replica_stride`（动态物化 Graph 相位前留出独立 `CalendarDispatchLine` 隔离行），业务行固定记录副本 0 偏移，由 AICore 在进入 lane 时叠加本 worker 的副本跨距；仅在相邻相位之间生成 `sync_all` 控制行（Phase 0 为 Graph 时不设前置 `sync_all`，末尾相位为 Graph 时不追加尾随 `sync_all`）。当首个 `START` 后 Graph 入口边界之前的总行数在紧凑上限内时，Host 直接在 `[0, source_bytes)` 内嵌预解析的短前缀行与 `CalendarLaneBootstrap` 描述。设备启动时，AICore 在采样生命周期代次并完成簇内 `V0` `ssbuf->mix` 清零后立即刷出握手报告，再与 AICPU 握手收集并行完成首次全量 Scalar DCache 失效与私有异步上下文绑定（在收到 `START` 前不访问 `[source_bytes, execution_bytes)` 或待物化的首帧 Graph 派发槽位）；leader 先开放握手收集使非 leader 线程快速完成分片握手上报，再在拓扑配置期间与非 leader 线程并行推进连续分块的布局/屏障表校验、短前缀向 `lane.rows_offset` 的拷贝、通知计数器与就绪 sector 清零及按需首帧 Graph 物化，就绪后立即发布 `START`。
-2. **后续行段与实例按序流水展开及并行退场排空。** `START` 后，AICore 直接沿单一 `lane.rows_offset` 连续行区消费已拷贝到位的首段业务行（免除二次全量 DCache 失效、新增旁路读与循环内行基址切换）；全部 AICPU 线程在首次分段拼装时按 `CalendarLaneBootstrap` 惰性播种相位游标，分段补齐后续连续行区并按相位执行顺序领取后续 Graph 实例。每个实例由领取线程独立填充参数槽位、reader-group 参数副本、dispatch 绑定和谓词引用。不同实例可以乱序完成，只有连续完成且所需行段已就绪的实例才能发布。AICore 全部证明退场后，活跃 AICPU 线程按连续队列分片并行完成 URMA 停止队列检查与尾指针修复，再由末位线程确定性归并发布。
+1. **在握手期间拼装启动行并按需展开首图。** 每个 Graph 派发区与前一段之间留出独立的 `CalendarDispatchLine`。业务行记录副本 0 偏移，AICore 进入 lane 时按统一的 `dispatch_replica_stride` 选择本核副本。相邻段之间各有一条 `sync_all`，开头和末尾不追加边界。Host 只标记启动前缀的截止位置。AICore 清零簇内状态、报告握手后并行完成首次 Scalar DCache 失效和私有异步上下文绑定，在收到 `START` 前不读执行行和派发区。AICPU 校验拓扑、布局和屏障表，清零计数器和就绪状态，按核拼装启动行。调用顺序就绪后即可并行展开首图。只有启动行和必要的图体都就绪后才发布 `START`。详见[局部索引与启动条件](a5-hbg-calendar-direct-assembly.md#calendar-lane-assembly)。
+2. **后续行段与实例按序流水展开及并行退场排空。** 非 packet 的 Graph 路径中，AICore 在握手时使整个 Scalar DCache 失效，收到 `START` 后再次执行全量失效，再沿 `lane.rows_offset` 读取首段业务行。首次观察到新的 `Ready` 前缀时，AICore 再执行一次全量失效，覆盖该前缀内的派发副本、等待项和实参副本。AICPU 线程沿用启动阶段的段序号和行游标，分段补齐后续连续行区并按相位执行顺序领取后续 Graph 实例。每个实例由领取线程独立填充参数槽位、reader-group 参数副本、dispatch 绑定和谓词引用。不同实例可以乱序完成，只有连续完成且所需行段已就绪的实例才能发布。AICore 全部证明退场后，活跃 AICPU 线程按连续队列分片并行完成 URMA 停止队列检查与尾指针修复，再由末位线程确定性归并发布。
 3. **按 cluster 独立 sector 发布就绪水位。** 对应 Graph 实例完成物化后，AICPU 经写屏障向各物理 cluster 独占的 128 B L2 sector 发布单调就绪水位（最多 3 条同 cluster lane 共享同一 sector，避免跨 die 同址读取串行化）。数据依赖决定的 predicate 在相应输入就绪后求值。
 
 ## AICore 逐行推进与预取
@@ -71,7 +72,7 @@ Host 根据相位内依赖给任务分配完成通知。硬件交接覆盖跨边
 
 ## 失败与清退
 
-容量或布局检查失败时在 bind 阶段返回；握手期拓扑/屏障表校验、启动短前缀拷贝或 Phase-0 首帧 Graph 预物化失败在 `START` 前拦截并直接清退。`START` 后的分段日历行拼装或流水 Graph 物化线程遇到错误时记录首个错误（及对应的 Graph 实例）并停止领取新工作，各 cluster 就绪 sector 在保留已成功发布实例水位的同时置失败位：尚未越过已就绪实例的慢 lane 仍可正常走完既有硬件边界，而到达未就绪实例入口 `sync_all` 的全部 lane 在发起硬件会合前统一退出；随后 supervisor 经现有 `EXIT` 路径清退 AICore 并锁存错误码。若设备执行期间有前序参与 lane 报错（`lane_error`）或触发调度超时，supervisor 在发起 `EXIT` 清退前同样中止未完成的流水准备并向全部 cluster 就绪 sector 广播 `(published_step << 1) | PERCOUNTER_GRAPH_READY_FAILED`，唤醒已进入后续未就绪 Graph 入口等待的快 lane 与空 lane，再通过设备退场证明决定预分配区何时可回收。 [启动失败处理](../../../src/a5/runtime/host_build_graph/aicpu/aicpu_executor.cpp#L264) · [退场和失败合同](../../../src/a5/runtime/host_build_graph/README.md#soc-sram-capacity)
+容量或布局检查失败时在 bind 阶段返回。握手期拓扑和屏障表校验、启动行拼装或首图展开失败在 `START` 前拦截并直接清退。`START` 后的分段日历行拼装或流水 Graph 物化线程遇到错误时记录首个错误（及对应的 Graph 实例）并停止领取新工作，各 cluster 就绪 sector 在保留已成功发布实例水位的同时置失败位：尚未越过已就绪实例的慢 lane 仍可正常走完既有硬件边界，而到达未就绪实例入口 `sync_all` 的全部 lane 在发起硬件会合前统一退出；随后 supervisor 经现有 `EXIT` 路径清退 AICore 并锁存错误码。若设备执行期间有前序参与 lane 报错（`lane_error`）或触发调度超时，supervisor 在发起 `EXIT` 清退前同样中止未完成的流水准备并向全部 cluster 就绪 sector 广播 `(published_step << 1) | PERCOUNTER_GRAPH_READY_FAILED`，唤醒已进入后续未就绪 Graph 入口等待的快 lane 与空 lane，再通过设备退场证明决定预分配区何时可回收。 [启动失败处理](../../../src/a5/runtime/host_build_graph/aicpu/aicpu_executor.cpp#L264) · [退场和失败合同](../../../src/a5/runtime/host_build_graph/README.md#soc-sram-capacity)
 
 ## 验证与性能验收
 

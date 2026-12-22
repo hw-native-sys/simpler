@@ -35,6 +35,7 @@ struct ProfileOwner {
     std::string task_id_ranges;
     // Worker, followed by the boundary ordinal (zero for final lane exit).
     std::map<std::pair<uint32_t, uint32_t>, std::vector<std::pair<uint32_t, uint32_t>>> exit_targets;
+    const void *relocated_counters{};
 };
 std::mutex owners_mutex;
 std::unordered_map<Runtime *, ProfileOwner> owners;
@@ -536,6 +537,9 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
         begin_lifecycle(graph.materializer_thread_id);
         lifecycle << ",\"graph_shell_id\":" << graph.shell_task_id
                   << ",\"materialize_start_cycles\":" << graph.materialize_start_cycles
+                  << ",\"prefix_ticks\":" << graph.prefix_ticks
+                  << ",\"completion_relocate_ticks\":" << graph.completion_relocate_ticks
+                  << ",\"task_bind_ticks\":" << graph.task_bind_ticks
                   << ",\"materialize_end_cycles\":" << graph.materialize_end_cycles << '}';
     }
     lifecycle << ']';
@@ -552,10 +556,10 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
 }  // namespace
 
 void retain_profile_state(
-    Runtime *runtime, const HostApi *api, void *device, const PercounterLayout &layout,
+    Runtime *runtime, const HostApi *api, void *device, const void *scheduler, const PercounterLayout &layout,
     const std::vector<int64_t> &folded_task_indices, const std::vector<int64_t> &inline_completed_task_indices,
     const std::vector<GraphInvocationInput> &invocations,
-    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, const RangeCalendarImage &calendar,
+    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, const CalendarImage &calendar,
     const GraphPlanInput &graph_plan
 ) {
     if (layout.profiling_level == 0 || (layout.profiling_level == 1 && invocations.empty())) return;
@@ -586,39 +590,43 @@ void retain_profile_state(
     std::ostringstream mapping;
     if (!invocations.empty()) {
         mapping << '[';
-        uint64_t body = layout.table_task_count;
         for (size_t i = 0; i < invocations.size(); ++i) {
             const auto &invocation = invocations[i];
+            const uint64_t body = calendar.body_bases[i];
             const uint64_t end = body + graph_plan.templates[invocation.template_index].tasks.size();
             if (i != 0) mapping << ',';
             mapping << '[' << body << ',' << end << ','
                     << TaskId::to_uint64(TaskId::make_sub_task(invocation.shell_task_id, 0)) << ']';
-            body = end;
         }
         mapping << ']';
     }
     ProfileOwner owner{api,          device,        layout, folded_task_indices, inline_completed_task_indices,
                        graphs.str(), mapping.str(), {}};
     if (layout.profiling_level >= 2) {
+        if (calendar.header.completion_ranges)
+            owner.relocated_counters = static_cast<const uint8_t *>(scheduler) + layout.counters_offset;
         std::unordered_map<uint32_t, uint32_t> completion_tasks;
-        for (const auto &patch : calendar.waits)
-            if (patch.kind == RangeCalendarImage::WaitKind::COMPLETION)
-                completion_tasks.emplace(patch.offset, patch.index);
-        const auto header = calendar.load<CalendarRangeHeader>(0);
-        for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
-            const auto first = calendar.load<uint32_t>(header.worker_index_offset + worker * sizeof(uint32_t));
-            const auto last = calendar.load<uint32_t>(header.worker_index_offset + (worker + 1) * sizeof(uint32_t));
-            for (uint32_t i = first; i < last; ++i) {
-                const auto range = calendar.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
-                // Assembly attaches this wait table to the immediately following SyncAll,
-                // or retains it on the final lane when the range reaches the lane exit.
-                const uint32_t boundary = range.boundary_before < header.boundary_count ? range.boundary_before + 1 : 0;
-                for (uint32_t j = 0; j < range.exit_wait_count; ++j) {
-                    const auto task = completion_tasks.at(range.exit_wait_offset + j * sizeof(CalendarWait));
-                    owner.exit_targets[{worker, boundary}].emplace_back(
-                        task, calendar.completion.tasks.at(task).target
-                    );
-                }
+        for (const auto &patch : calendar.bindings().waits)
+            if (patch.kind == CalendarImage::WaitKind::COMPLETION) completion_tasks.emplace(patch.offset, patch.index);
+        const auto header = calendar.load<CalendarHeader>(0);
+        // The final Graph exit targets are written on device. Keep only the task
+        // identities here; publication reads the counters of this invocation.
+        for (uint32_t rank = 0; rank < invocations.size(); ++rank) {
+            const auto g =
+                calendar.load<CalendarGraphBinding>(header.patch_offset + rank * sizeof(CalendarGraphBinding));
+            for (uint32_t j = 0; j < g.exit_count; ++j) {
+                const auto local = calendar.load<uint32_t>(g.exits + j * sizeof(uint32_t));
+                completion_tasks.emplace(g.auxiliary + j * sizeof(CalendarWait), calendar.body_bases[rank] + local);
+            }
+        }
+        for (uint32_t i = 0; i < header.span_count; ++i) {
+            const auto span = calendar.load<CalendarSpanRecord>(header.span_offset + i * sizeof(CalendarSpanRecord));
+            const uint32_t boundary = i < header.boundary_count ? i + 1 : 0;
+            for (uint32_t j = 0; j < span.exit_wait_count; ++j) {
+                const auto task = completion_tasks.at(span.exit_wait_offset + j * sizeof(CalendarWait));
+                owner.exit_targets[{span.exit_worker, boundary}].emplace_back(
+                    task, task < layout.table_task_count ? calendar.bindings().completion.tasks.at(task).target : 0
+                );
             }
         }
     }
@@ -633,6 +641,16 @@ bool publish_calendar_profiling(Runtime *runtime, uint64_t recording_key) {
         const auto it = owners.find(runtime);
         if (it == owners.end()) return true;
         owner = it->second;
+    }
+    if (owner.relocated_counters && !owner.exit_targets.empty()) {
+        std::vector<PercounterCounter> counters(owner.layout.task_count);
+        if (owner.api->copy_from_device(
+                counters.data(), owner.relocated_counters, counters.size() * sizeof(PercounterCounter)
+            ) != 0)
+            return false;
+        for (auto &[key, targets] : owner.exit_targets)
+            for (auto &[task, target] : targets)
+                target = counters.at(task).completion_notify_target;
     }
     if (owner.layout.profiling_level >= 2 && !export_timing(owner, recording_key)) return false;
     // The retained collector marks missing metadata when its budget is full.

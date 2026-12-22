@@ -86,15 +86,48 @@ inline constexpr bool calendar_barrier_participant(CalendarBarrierKind kind, boo
            kind == (cube ? CalendarBarrierKind::Cube : CalendarBarrierKind::Vector);
 }
 
-// The lane table describes the executable image. The range table describes
-// assembly sources and is only read by Host and AICPU.
-struct CalendarRangeHeader {
+// The low 24 bits hold ADD credits. The high byte counts sticky defer bits.
+struct CalendarChain {
+    uint32_t demand;
+    uint32_t end;  // Exclusive member index in this span.
+};
+
+struct CalendarChainMember {
+    uint32_t task;
+    uint32_t target;
+    uint32_t defer_bit;
+};
+
+struct CalendarCompletionUse {
+    uint32_t task;
+    uint32_t offset;  // Bit 0 selects an inline wait replicated with its dispatch.
+};
+
+struct CalendarCompletionRange {
+    uint32_t chains;
+    uint32_t chain_count;
+    uint32_t members;
+    uint32_t task_base;
+    uint32_t uses;
+    uint32_t use_count;
+    uint32_t replica_stride;
+};
+
+static_assert(std::is_trivially_copyable_v<CalendarChain> && std::is_standard_layout_v<CalendarChain>);
+static_assert(std::is_trivially_copyable_v<CalendarChainMember> && std::is_standard_layout_v<CalendarChainMember>);
+static_assert(std::is_trivially_copyable_v<CalendarCompletionUse> && std::is_standard_layout_v<CalendarCompletionUse>);
+static_assert(
+    std::is_trivially_copyable_v<CalendarCompletionRange> && std::is_standard_layout_v<CalendarCompletionRange>
+);
+
+// AICore consumes the assembled lanes. Each ordinary stretch or Graph
+// invocation references one immutable slice table shared by all its uses.
+struct CalendarHeader {
     uint32_t worker_count;
-    uint32_t worker_index_offset;
-    uint32_t range_offset;
-    uint32_t range_count;
-    uint32_t patch_offset;
-    uint32_t sample_index_offset;
+    uint32_t span_offset;
+    uint32_t span_count;
+    uint32_t patch_offset;  // CalendarGraphBinding per invocation, indexed by rank.
+    uint32_t has_samples;
     uint32_t notify_slots_offset;
     uint32_t notify_slots_count;
     uint32_t barrier_kinds_offset{0};  // Barrier operations in DAG order, including cross-group handoffs.
@@ -104,24 +137,40 @@ struct CalendarRangeHeader {
     uint32_t boundary_count{0};
     uint32_t boundary_arrivals_offset{0};
     uint32_t boundary_graphs_offset{0};  // One entry per boundary: 1-based Graph invocation, or 0.
-    uint32_t graph_order_offset{0};      // Graph invocation ranks in phase execution order.
+    uint32_t graph_order_offset{0};      // Graph invocation ranks in execution order.
     uint32_t source_bytes{0};
     uint32_t execution_bytes{0};
-    uint32_t initial_graph_invocation{0};  // 1-based Graph invocation at Phase 0, or 0 when Phase 0 is ordinary.
-    uint32_t bootstrap_lane_cut{0};        // Initial lane cut embedded within [0, source_bytes), or 0.
+    uint32_t initial_graph_invocation{0};  // Leading Graph rank plus one, or zero for an ordinary prologue.
+    uint32_t bootstrap_lane_cut{0};        // Initial cut assembled by the bootstrap workers, or 0.
     uint64_t progress_notify{0};
+    uint32_t completion_ranges{0};
+    uint32_t completion_slots{0};
+    uint32_t prefix_offset{0};
+    uint32_t split_chains{0};
+    uint32_t outer_patches{0};  // Only needed if an ordinary chain can switch slots.
+    uint32_t outer_bindings{0};
+    uint32_t outer_stride{0};
+    uint32_t dispatch_offset{0};
+    uint32_t replica_stride{0};
+    uint32_t graph_output_end{0};
 };
 
-struct CalendarRange {
+struct CalendarLaneSlice {
+    uint32_t first;
+    uint32_t count;
+};
+
+struct CalendarSpanRecord {
+    uint32_t slices_offset;
     uint32_t rows_offset;
     uint32_t row_count;
     uint32_t binding_offset;
     uint32_t sequence_base;
+    uint32_t exit_worker;
     uint32_t exit_wait_offset;
     uint32_t exit_wait_count;
-    uint32_t boundary_before;
-    uint32_t pmu_offset;  // Optional, per invocation, one cell per packed row.
-    uint32_t dispatch_replica_stride{0};
+    uint32_t sample_offset;
+    uint32_t pmu_offset;
 };
 
 struct CalendarLane {
@@ -133,15 +182,6 @@ struct CalendarLane {
     uint32_t exit_wait_count;
     uint32_t flags;
     uint32_t dispatch_replica_stride{0};  // Byte stride between per-die/half-die dispatch replicas.
-};
-
-// Host-embedded initial lane prefix descriptor, stored immediately after the
-// CalendarLane table when CalendarRangeHeader::bootstrap_lane_cut != 0.
-struct CalendarLaneBootstrap {
-    uint32_t rows_offset{0};
-    uint32_t diagnostics_offset{0};
-    uint32_t row_count{0};
-    uint32_t range_advance{0};
 };
 
 struct CalendarRowDiagnostics {
@@ -447,21 +487,74 @@ inline constexpr uint32_t CALENDAR_FUSED_FANIN_MAX_PRODUCERS = 4;
 inline constexpr uint32_t CALENDAR_FOLLOWER_DONE_INTERVAL = 64;
 inline constexpr uint32_t CALENDAR_FOLLOWER_FANIN_INTERVAL = 2 * CALENDAR_FOLLOWER_DONE_INTERVAL;
 
-struct CalendarDispatchPatch {
-    uint32_t dispatch_offsets[3];
-    uint32_t predicate_extra_offset;
-    uint64_t argument_replica_base;
-    uint32_t replica_tensor_count;
-    uint32_t dispatch_replica_stride;
+// Immutable graph-local records. Indices and offsets are relative to one body.
+enum class CalendarWaitKind : uint32_t { COMPLETION, BARRIER_DEFER, FANIN, FUSED_FANIN, FUSED_PRODUCER };
+
+struct CalendarGraphWait {
+    CalendarWaitKind kind;
+    uint32_t index;
+    uint64_t target;
 };
 
-static_assert(sizeof(CalendarRangeHeader) == 88);
-static_assert(std::is_trivially_copyable_v<CalendarRangeHeader> && std::is_standard_layout_v<CalendarRangeHeader>);
-static_assert(sizeof(CalendarRange) == 36);
+struct CalendarGraphTask {
+    uint32_t bindings[3];  // UINT32_MAX for an unused role.
+    uint32_t extra;
+    uint32_t first_wait;
+    uint32_t wait_count;
+    uint32_t waits;
+    uint32_t barrier_count;
+    uint32_t barrier_waits;
+    uint32_t slot{UINT32_MAX};  // A fused producer indexes the invocation's fan-in slots.
+    uint32_t target{};
+    uint32_t defer_bit{};
+    int32_t timing_slot;
+    uint8_t predicate;  // 0: absent, 1: local, 2: shared
+    uint8_t fused;
+    uint8_t may_defer;  // CALENDAR_MAY_DEFER and the exclusive URMA row flag.
+    uint8_t inline_wait;
+    uint16_t rows;
+    uint8_t mask;
+    uint8_t sync_start;
+};
+
+// Read-only tables may be shared. The binding and auxiliary output intervals
+// and argument copies belong exclusively to the invocation's materializer.
+struct CalendarGraphBinding {
+    uint32_t tasks;
+    uint32_t waits;
+    uint32_t wait_count;
+    uint32_t exits;
+    uint32_t exit_count;
+    uint32_t bindings;
+    uint32_t binding_count;
+    uint32_t auxiliary;
+    uint32_t auxiliary_bytes;
+    uint32_t fanin_base;
+    uint32_t fanin_count;
+    uint32_t task_count;
+    uint64_t argument_base;
+    uint64_t argument_bytes;
+};
+
+struct CalendarOuterPatch {
+    uint32_t dispatch_offsets[3];
+};
+
+static_assert(sizeof(CalendarOuterPatch) == 12);
+static_assert(std::is_trivially_copyable_v<CalendarOuterPatch> && std::is_standard_layout_v<CalendarOuterPatch>);
+static_assert(std::is_trivially_copyable_v<CalendarLaneSlice> && std::is_standard_layout_v<CalendarLaneSlice>);
+static_assert(std::is_trivially_copyable_v<CalendarGraphTask> && std::is_standard_layout_v<CalendarGraphTask>);
+static_assert(std::is_trivially_copyable_v<CalendarGraphWait> && std::is_standard_layout_v<CalendarGraphWait>);
+static_assert(sizeof(CalendarGraphBinding) == 64);
+static_assert(sizeof(CalendarGraphTask) == 60);
+static_assert(sizeof(CalendarGraphWait) == 16);
+static_assert(sizeof(CalendarHeader) == 128);
+static_assert(std::is_trivially_copyable_v<CalendarHeader> && std::is_standard_layout_v<CalendarHeader>);
+static_assert(sizeof(CalendarLaneSlice) == 8);
+static_assert(sizeof(CalendarSpanRecord) == 40);
 static_assert(sizeof(CalendarLane) == 32);
 static_assert(std::is_trivially_copyable_v<CalendarLane> && std::is_standard_layout_v<CalendarLane>);
-static_assert(sizeof(CalendarLaneBootstrap) == 16);
-static_assert(std::is_trivially_copyable_v<CalendarLaneBootstrap> && std::is_standard_layout_v<CalendarLaneBootstrap>);
+static_assert(std::is_trivially_copyable_v<CalendarSpanRecord> && std::is_standard_layout_v<CalendarSpanRecord>);
 static_assert(sizeof(CalendarRowDiagnostics) == 8);
 static_assert(sizeof(CalendarExecutionRow) == 16);
 static_assert(std::is_trivially_copyable_v<CalendarExecutionRow> && std::is_standard_layout_v<CalendarExecutionRow>);

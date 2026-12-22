@@ -502,6 +502,7 @@ inline bool plan_calendar_waits(
     const std::vector<TaskInput> &tasks, const std::vector<CalendarRow> &rows, const std::vector<uint32_t> &indexes,
     size_t join_count, CalendarWaitPlan &result, const std::vector<std::vector<int32_t>> &barrier_inputs = {}
 ) {
+    CalendarPlanningObserver::record(&CalendarPlanningStats::waits);
     const size_t row_count = rows.size();
     if (indexes.size() < 2 || indexes.front() != 0 || indexes.back() != row_count ||
         !std::is_sorted(indexes.begin(), indexes.end()))

@@ -1,6 +1,6 @@
 # A5 Graph Calendar PGO 分桶缓存设计
 
-**状态** 历史阶段方案（对应 [Issue #3244](https://github.com/hw-native-sys/simpler/issues/3244)）；现行两级日历缓存与必填 `calendar_hash` 契约已由 [A5 HBG 日历缓存与 Calendar Hash 设计](a5-hbg-outer-calendar-reuse.md) 演进并替代（包括顶层 `CallConfig.outer_calendar_hash`、A2/A3 与 A5/WSE 分离的必填 `GraphSubmitOptions{calendar_hash}`、移除 `GRAPH_ARGS` 与非 DFX 结构签名遍历、按 `plan_uid` 的 O(1) 模板/镜像组装以及 `SIMPLER_HBG_CALENDAR_DFX_ENABLE` 统一 DFX 结构校验）。
+**状态** 本文记录 [Issue #3244](https://github.com/hw-native-sys/simpler/issues/3244) 的历史方案。现行分桶与结构校验契约见 [A5 HBG 日历缓存与 Calendar Hash 设计](a5-hbg-outer-calendar-reuse.md)，执行数据的生成方式见 [顶层与 Graph 日历直接展开](a5-hbg-calendar-direct-assembly.md)。
 
 ## 问题与范围
 

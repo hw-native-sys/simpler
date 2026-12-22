@@ -25,7 +25,7 @@ namespace simpler::percounter {
 struct CalendarPhase;
 struct CalendarPlan;
 struct HostGraphTemplate;
-struct RangeCalendarImage;
+struct CalendarImage;
 
 namespace range_calendar_detail {
 
@@ -74,9 +74,8 @@ struct RangeCalendarTemplate {
     bool has_entry(size_t task) const { return !entry_kinds.empty() && entry_kinds[task] != CalendarBarrierKind::None; }
 };
 
-// Ordinary single-phase rows and joins have image-relative offsets and no
-// bind-local addresses. Keep the emitted prefix together with its wait plan.
-struct PreparedOrdinaryCalendar {
+// Scoring and publication consume the same encoded rows and wait plan.
+struct CalendarProtocol {
     RangeCalendarTemplate layout;
     std::vector<std::byte> prefix;
     uint32_t barrier_kinds_offset{0};
@@ -86,22 +85,11 @@ struct PreparedOrdinaryCalendar {
     CalendarExecutionRow row(uint32_t index) const;
 };
 
-bool prepare_ordinary_calendar(
-    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedOrdinaryCalendar &prepared
+bool prepare_calendar_protocol(
+    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, CalendarProtocol &prepared
 );
 
-struct PreparedRangeTemplate {
-    RangeCalendarTemplate layout;
-    std::vector<CalendarExecutionRow> execution_rows;
-    bool uses_cluster_input_share{false};
-    bool has_join_table{false};
-};
-
-bool prepare_range_template(
-    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedRangeTemplate &prepared
-);
-
-uint32_t append_range_template(RangeCalendarImage &image, const PreparedRangeTemplate &prepared);
+bool encode_calendar_protocol(const CalendarPhase &phase, CalendarPlan &plan, uint32_t clusters);
 
 inline bool calendar_handoff_receives(CalendarBarrierKind kind, uint32_t lane) {
     return (kind == CalendarBarrierKind::CubeToMix && lane != 0) ||
@@ -126,7 +114,7 @@ bool plan_calendar_barriers(
 );
 
 bool emit_template(
-    RangeCalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters,
+    CalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters,
     RangeCalendarTemplate &result
 );
 
