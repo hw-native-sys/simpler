@@ -47,9 +47,8 @@
 // Prefix on every line:
 //   [STALL thread=N idle_iterations=K] CATEGORY ...
 //
-// Local half-timeout reports contain only the caller's CLUSTER state at INFO.
-// The shutdown winner emits global SUMMARY/TASK, every thread's CLUSTER,
-// and AsyncWait diagnostics at WARN.
+// Local half-timeout reports contain the caller's CLUSTER and SLOT state at INFO.
+// The shutdown winner emits SUMMARY/TASK, its own CLUSTER and AsyncWait diagnostics at WARN.
 //
 // Reader workflow:
 //   1. grep SUMMARY                          -> overall completion status
@@ -64,7 +63,6 @@ namespace {
 
 // COND and DMB are separate observations. FIN can belong to either slot;
 // DMB's low word reports publication, not pickup or the high-word doorbell.
-// Scheduler fields in a cross-thread shutdown dump are best-effort observations.
 void format_core_status(
     char *buf, size_t buf_size, int32_t core_id, bool idle, const CoreExecState *core_state, uint64_t reg_addr_for_cond
 ) {
@@ -104,17 +102,6 @@ void format_core_status(
 
 }  // namespace
 
-int32_t SchedulerContext::find_core_owner_thread(int32_t core_id) const {
-    for (int32_t t = 0; t < aicpu_thread_num_; t++) {
-        const int32_t *ids = core_trackers_[t].core_ids();
-        int32_t n = core_trackers_[t].core_num();
-        for (int32_t i = 0; i < n; i++) {
-            if (ids[i] == core_id) return t;
-        }
-    }
-    return -1;
-}
-
 // A stall dump's level follows its report, not its line: see StallDumpReport.
 #define STALL_DUMP_LOG(report, ...)                  \
     do {                                             \
@@ -151,104 +138,6 @@ void SchedulerContext::log_owned_dispatch_records(int32_t thread_idx, StallDumpR
             );
         }
     }
-}
-
-void SchedulerContext::log_global_stall_diagnostics(
-    int32_t trigger_thread_idx, int32_t idle_iterations, int32_t last_progress_count
-) {
-    int32_t cnt_ready = 0, cnt_waiting = 0, cnt_running = 0, cnt_async_wait = 0, submitted_in_ring = 0;
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        SharedMemoryRingHeader &ring = *sched_->ring_sched_states[r].ring;
-        int32_t ring_task_count = ring.fc.current_task_index.load(std::memory_order_acquire);
-        submitted_in_ring += ring_task_count;
-        // Scan only live task_ids [last_task_alive, current_task_index): slots
-        // wrap (slot = task_id % window), so starting at 0 re-reads each live
-        // slot once per earlier task_id and inflates the scan_* counts.
-        int32_t ring_task_start = ring.fc.last_task_alive.load(std::memory_order_relaxed);
-        for (int32_t si = ring_task_start; si < ring_task_count; si++) {
-            ChipTaskSlotState &slot_state = ring.get_slot_state_by_task_id(si);
-            ChipTaskState st = slot_state.task_state.load(std::memory_order_relaxed);
-            if (st >= CHIP_TASK_COMPLETED) continue;
-            // task_state has no intermediate ready/running value — it
-            // stays PENDING until the worker stores COMPLETED. Classify
-            // by the ground truth instead: a slot is RUNNING iff some
-            // core has it as running_slot_state. A task occupies at most
-            // 3 cores (one cluster), all under the same owner thread by
-            // construction of assign_cores_to_threads.
-            char running_on[192] = {0};
-            int32_t owner = -1;
-            int32_t pos = 0;
-            bool is_running = false;
-            for (int32_t cid = 0; cid < cores_total_num_ && pos + 32 < (int32_t)sizeof(running_on); cid++) {
-                if (core_exec_states_[cid].running_slot_state != &slot_state) continue;
-                is_running = true;
-                if (owner < 0) owner = find_core_owner_thread(cid);
-                const char *sname = subslot_name(core_exec_states_[cid].running_subslot);
-                int32_t written = snprintf(
-                    running_on + pos, sizeof(running_on) - pos, "%score=%d(%s)", pos == 0 ? "" : " ", cid, sname
-                );
-                if (written > 0) pos += written;
-            }
-
-            // The ring head precedes descriptor binding. Even a task with no
-            // dependencies gets one reference during wiring. Early dispatch
-            // can already own a core before that reference arrives.
-            int32_t rc = slot_state.fanin_refcount.load(std::memory_order_acquire);
-            if (!is_running && rc == 0) continue;
-            int32_t fi = slot_state.fanin_count;
-            int32_t kid_aic = slot_state.task->kernel_id[0];
-            int32_t kid_aiv0 = slot_state.task->kernel_id[1];
-            int32_t kid_aiv1 = slot_state.task->kernel_id[2];
-            uint64_t task_id = TaskId::to_uint64(slot_state.task->task_id);
-            if (is_running) {
-                cnt_running++;
-                if (cnt_running > STALL_DUMP_READY_MAX) continue;
-                LOG_WARN(
-                    "[STALL thread=%d idle_iterations=%d] TASK ring=%d task_id=0x%" PRIx64
-                    " state=RUNNING fanin_refcount=%d/%d kernels=[aic:%d aiv0:%d aiv1:%d] "
-                    "running_on=[owner_thread=%d cores=[%s]]",
-                    trigger_thread_idx, idle_iterations, r, task_id, rc, fi, kid_aic, kid_aiv0, kid_aiv1, owner,
-                    running_on
-                );
-                continue;
-            }
-            if (slot_state.has_finished_deferred_subtasks()) {
-                cnt_async_wait++;
-                if (cnt_async_wait > STALL_DUMP_READY_MAX) continue;
-                LOG_WARN(
-                    "[STALL thread=%d idle_iterations=%d] TASK ring=%d task_id=0x%" PRIx64
-                    " state=ASYNC_WAIT fanin_refcount=%d/%d subtasks_done=%d/%d",
-                    trigger_thread_idx, idle_iterations, r, task_id, rc, fi,
-                    slot_state.completed_subtasks.load(std::memory_order_relaxed), slot_state.total_required_subtasks
-                );
-                continue;
-            }
-            if (rc >= fi) {
-                cnt_ready++;
-                if (cnt_ready > STALL_DUMP_READY_MAX) continue;
-                LOG_WARN(
-                    "[STALL thread=%d idle_iterations=%d] TASK ring=%d task_id=0x%" PRIx64
-                    " state=READY   fanin_refcount=%d/%d kernels=[aic:%d aiv0:%d aiv1:%d]",
-                    trigger_thread_idx, idle_iterations, r, task_id, rc, fi, kid_aic, kid_aiv0, kid_aiv1
-                );
-                continue;
-            }
-            cnt_waiting++;
-            if (cnt_waiting > STALL_DUMP_WAIT_MAX) continue;
-            LOG_WARN(
-                "[STALL thread=%d idle_iterations=%d] TASK ring=%d task_id=0x%" PRIx64
-                " state=WAIT    fanin_refcount=%d/%d kernels=[aic:%d aiv0:%d aiv1:%d] missing_deps=%d",
-                trigger_thread_idx, idle_iterations, r, task_id, rc, fi, kid_aic, kid_aiv0, kid_aiv1, fi - rc
-            );
-        }
-    }
-    int32_t c = completed_tasks_.load(std::memory_order_relaxed);
-    LOG_WARN(
-        "[STALL thread=%d idle_iterations=%d] SUMMARY completed=%d/%d last_progress_iteration=%d "
-        "scan_ready=%d scan_waiting=%d scan_running=%d scan_async_wait=%d",
-        trigger_thread_idx, idle_iterations, c, submitted_in_ring, last_progress_count, cnt_ready, cnt_waiting,
-        cnt_running, cnt_async_wait
-    );
 }
 
 void SchedulerContext::log_stall_diagnostics(int32_t thread_idx, int32_t idle_iterations, StallDumpReport report) {
@@ -289,109 +178,6 @@ void SchedulerContext::log_stall_diagnostics(int32_t thread_idx, int32_t idle_it
 }
 
 #undef STALL_DUMP_LOG
-
-void SchedulerContext::log_shutdown_stall_snapshot(
-    int32_t trigger_thread_idx, int32_t trigger_idle_iterations, int32_t trigger_last_progress_count, const char *reason
-) {
-    LOG_WARN(
-        "[SHUTDOWN_SNAPSHOT trigger_thread=%d reason=%s idle_iterations=%d] "
-        "dumping all scheduler threads for stall diagnosis",
-        trigger_thread_idx, reason, trigger_idle_iterations
-    );
-    if (sched_ == nullptr) {
-        LOG_WARN(
-            "[SHUTDOWN_SNAPSHOT trigger_thread=%d reason=%s] scheduler runtime is not bound; "
-            "skipping stall diagnostics",
-            trigger_thread_idx, reason
-        );
-        return;
-    }
-    int32_t thread_count = active_sched_threads_ > 0 ? active_sched_threads_ : aicpu_thread_num_;
-    if (thread_count < 0 || thread_count > MAX_AICPU_THREADS) {
-        LOG_ERROR(
-            "[SHUTDOWN_SNAPSHOT trigger_thread=%d] invalid thread_count=%d, clamping to [0,%d]", trigger_thread_idx,
-            thread_count, MAX_AICPU_THREADS
-        );
-        thread_count = thread_count < 0 ? 0 : MAX_AICPU_THREADS;
-    }
-    log_global_stall_diagnostics(trigger_thread_idx, trigger_idle_iterations, trigger_last_progress_count);
-    for (int32_t t = 0; t < thread_count; t++) {
-        log_stall_diagnostics(t, trigger_idle_iterations, StallDumpReport::Shutdown);
-    }
-    if (sched_ != nullptr) {
-        AICoreCompletionMailbox *mailbox = rt_ != nullptr ? rt_->aicore_mailbox : nullptr;
-        sched_->async_wait_list.log_diagnostics(mailbox, reason);
-    }
-}
-
-StallClassification SchedulerContext::classify_stall_reason() const {
-    StallClassification cls{};
-    cls.orch_done = orchestrator_done_.load(std::memory_order_acquire);
-    cls.stuck_task_id = TaskId::invalid();
-    cls.stuck_core = -1;
-    int32_t cnt_running = 0, cnt_ready = 0, cnt_waiting = 0, cnt_async_wait = 0;
-    TaskId async_task_id = TaskId::invalid();
-    for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        SharedMemoryRingHeader &ring = *sched_->ring_sched_states[r].ring;
-        int32_t ring_task_count = ring.fc.current_task_index.load(std::memory_order_acquire);
-        cls.total += ring_task_count;
-        // Active task_ids live in [last_task_alive, current_task_index); slots wrap
-        // (slot = task_id % window), so scanning from 0 re-reads each live slot once
-        // per earlier task_id that mapped to it -- inflating the counts to O(history).
-        // Start at the tail so each live slot is visited exactly once (O(window)).
-        int32_t ring_task_start = ring.fc.last_task_alive.load(std::memory_order_relaxed);
-        for (int32_t si = ring_task_start; si < ring_task_count; si++) {
-            ChipTaskSlotState &slot_state = ring.get_slot_state_by_task_id(si);
-            ChipTaskState st = slot_state.task_state.load(std::memory_order_relaxed);
-            if (st >= CHIP_TASK_COMPLETED) continue;
-            // Same ground truth as log_global_stall_diagnostics: task_state stays PENDING
-            // until COMPLETED, so RUNNING is read from core ownership, not the slot.
-            int32_t run_core = -1;
-            for (int32_t cid = 0; cid < cores_total_num_; cid++) {
-                if (core_exec_states_[cid].running_slot_state == &slot_state) {
-                    run_core = cid;
-                    break;
-                }
-            }
-            if (run_core >= 0) {
-                if (cnt_running == 0) {
-                    // Snapshot the non-atomic task pointer once: it can be null on a
-                    // torn slot, and a concurrent writer may flip it mid-read.
-                    TaskDescriptor *task_ptr = slot_state.task;
-                    cls.stuck_task_id = (task_ptr != nullptr) ? task_ptr->task_id : TaskId::invalid();
-                    cls.stuck_core = run_core;
-                }
-                cnt_running++;
-                continue;
-            }
-            // As in the stall dump, exclude unwired slots after checking core ownership.
-            int32_t rc = slot_state.fanin_refcount.load(std::memory_order_acquire);
-            if (rc == 0) continue;
-            if (slot_state.has_finished_deferred_subtasks()) {
-                if (cnt_async_wait == 0) {
-                    TaskDescriptor *task_ptr = slot_state.task;
-                    async_task_id = task_ptr != nullptr ? task_ptr->task_id : TaskId::invalid();
-                }
-                cnt_async_wait++;
-                continue;
-            }
-            int32_t fi = slot_state.fanin_count;
-            if (rc >= fi) {
-                cnt_ready++;
-                continue;
-            }
-            cnt_waiting++;
-        }
-    }
-    cls.cnt_running = cnt_running;
-    cls.cnt_ready = cnt_ready;
-    cls.cnt_waiting = cnt_waiting;
-    cls.cnt_async_wait = cnt_async_wait;
-    cls.completed = completed_tasks_.load(std::memory_order_relaxed);
-    cls.detail = classify_stall_detail(cnt_running, cnt_ready, cnt_waiting, cnt_async_wait, cls.orch_done);
-    if (cls.detail == SIMPLER_STALL_DETAIL_ASYNC_WAIT) cls.stuck_task_id = async_task_id;
-    return cls;
-}
 
 #if SIMPLER_DFX
 void SchedulerContext::log_chip_swimlane_summary(int32_t thread_idx, [[maybe_unused]] int32_t cur_thread_completed) {
@@ -926,6 +712,7 @@ void SchedulerContext::assign_own_clusters(int32_t tidx) {
         return;
     }
     tracker.init(own_n);
+    publish_idle_cores(tidx);
 
     int32_t local = 0;
     for (int32_t ci = tidx; ci < aic_n; ci += active) {
@@ -975,12 +762,19 @@ void SchedulerContext::assign_own_clusters(int32_t tidx) {
 // loop, and broadcast exit to whatever cores did come up. Idempotent.
 void SchedulerContext::abort_and_shutdown(Runtime *runtime) { emergency_shutdown(runtime); }
 
-// Profiling-subsystem init (leader-only). pmu_aicpu_init needs every core's
-// physical_core_id, so the barrier-free init path calls this behind an
-// all-thread barrier compiled only into DFX builds. No-op otherwise.
+// The DFX leader has acquired all handshake results and assigned trackers.
+// The orchestrator can finish before that barrier and must not read the mapping.
 void SchedulerContext::post_handshake_profiling_init(Runtime *runtime) {
     (void)runtime;
 #if SIMPLER_DFX
+    if (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) {
+        chip_swimlane_aicpu_init_core_assignments(cores_total_num_);
+        for (int32_t t = 0; t < active_sched_threads_; t++) {
+            chip_swimlane_aicpu_write_core_assignments_for_thread(
+                t, core_trackers_[t].core_ids(), core_trackers_[t].core_num()
+            );
+        }
+    }
     if (is_dump_args_enabled()) {
         dump_args_init(active_sched_threads_, static_cast<DumpArgsLevel>(runtime->dev.dump_args_level));
     }
@@ -1023,6 +817,7 @@ bool SchedulerContext::assign_cores_to_threads() {
     }
     for (int32_t i = 0; i < active_sched_threads_; i++) {
         core_trackers_[i].init(clusters_per_thread[i]);
+        publish_idle_cores(i);
     }
 
     int32_t cluster_idx_per_thread[MAX_AICPU_THREADS] = {};
@@ -1174,6 +969,7 @@ int32_t SchedulerContext::pre_handshake_init(
     // State the barrier-free per-thread init path no longer reaches via
     // post_handshake_init; reset on the leader before any scheduler thread is
     // released to dispatch.
+    idle_deadlines_.reset();
     completed_tasks_.store(0, std::memory_order_release);
     orchestrator_done_.store(false, std::memory_order_release);
     func_id_to_addr_ = reinterpret_cast<uint64_t *>(runtime->dev.callable_table_addr_);
@@ -1222,19 +1018,8 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
         return -1;
     }
 
-    // Profiling-subsystem buffer/state init: single-threaded cold path (leader
-    // only), so the "do it once" guarantee is structural (no CAS needed). Runs
-    // after the handshake / assign_cores_to_threads because pmu_aicpu_init needs
-    // physical_core_ids_ / cores_total_num_. Mirrors the chip_swimlane_aicpu_init
-    // convention above; the per-thread *_set_orch_thread_idx setters stay on the
-    // orchestrator thread (see aicpu_executor.cpp).
 #if SIMPLER_DFX
-    if (is_dump_args_enabled()) {
-        dump_args_init(active_sched_threads_, static_cast<DumpArgsLevel>(runtime->dev.dump_args_level));
-    }
-    if (is_pmu_enabled()) {
-        pmu_aicpu_init(physical_core_ids_, cores_total_num_, static_cast<PmuEventType>(runtime->dev.pmu_event_type));
-    }
+    post_handshake_profiling_init(runtime);
 #endif
 
     completed_tasks_.store(0, std::memory_order_release);
@@ -1345,6 +1130,7 @@ void SchedulerContext::deinit() {
     active_sched_threads_ = 0;
     for (int32_t t = 0; t < MAX_AICPU_THREADS; t++) {
         core_trackers_[t] = CoreTracker{};
+        idle_core_hints_[t].clear();
     }
 
     regs_ = 0;
@@ -1410,19 +1196,6 @@ void SchedulerContext::on_orchestration_done(
             simpler::tmr::SharedFailure{simpler::tmr::SharedFailure::Source::Orchestrator, orch_err}
         );
     }
-
-#if SIMPLER_DFX
-    // Write the core-to-thread mapping so the profiling data reflects the
-    // scheduler threads' final core distribution.
-    if (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) {
-        chip_swimlane_aicpu_init_core_assignments(cores_total_num_);
-        for (int32_t t = 0; t < active_sched_threads_; t++) {
-            chip_swimlane_aicpu_write_core_assignments_for_thread(
-                t, core_trackers_[t].core_ids(), core_trackers_[t].core_num()
-            );
-        }
-    }
-#endif
 }
 
 using simpler::tmr::ExplicitAbort;
@@ -1478,7 +1251,7 @@ LoopAction SchedulerContext::check_idle_fatal_error(
 void SchedulerContext::record_progress_timeout(
     int32_t thread_idx, SharedMemoryHeader *header, int32_t idle_iterations
 ) {
-    StallClassification cls = classify_stall_reason();
+    StallClassification cls = classify_stall_reason(thread_idx);
     LOG_ERROR(
         "[STALL thread=%d idle_iterations=%d] TIMEOUT_EXIT after_idle_iterations=%d sub_class=%s "
         "completed=%d/%d running=%d ready=%d waiting=%d async_wait=%d orch_done=%d stuck_task_id=0x%" PRIx64
@@ -1575,10 +1348,11 @@ void SchedulerContext::retire_after_failure(
         // Capture the in-flight kernels' partial output before signalling the
         // cores to exit, so the dump reflects the live stuck state.
         if (is_dump_args_enabled()) {
+            const auto &tracker = core_trackers_[thread_idx];
             dump_running_task_outputs(
-                cores_total_num_,
-                [this](int32_t cid) {
-                    return core_exec_states_[cid].running_slot_state;
+                tracker.core_num(),
+                [this, &tracker](int32_t index) {
+                    return core_exec_states_[tracker.core_ids()[index]].running_slot_state;
                 },
                 [this, thread_idx](const ChipTaskSlotState &slot_state) {
                     dump_args_for_task<SUBTASK_SLOT_COUNT>(

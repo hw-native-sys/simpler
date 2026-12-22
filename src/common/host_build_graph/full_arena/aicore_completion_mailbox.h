@@ -98,6 +98,13 @@ struct AICoreCompletionMailbox {
     // consumer lock; a stale answer only over/under-triggers a drain attempt.
     bool has_pending() { return tail.load(std::memory_order_acquire) < head.load(std::memory_order_acquire); }
 
+    // Single-consumer deadline check. A reservation without a published
+    // message must not suppress the watchdog indefinitely.
+    bool has_published_message() const {
+        const uint64_t t = tail.load(std::memory_order_relaxed);
+        return entries[t & AICORE_COMPLETION_MAILBOX_MASK].seq.load(std::memory_order_acquire) == t + 1;
+    }
+
     // Bring the ring to its empty state on arena memory whose prior contents are
     // unknown. head and tail are the cursors try_pop's bounds check reads, and
     // each slot's seq is its publication gate: try_pop accepts entries[t] only

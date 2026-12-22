@@ -606,10 +606,11 @@ Public surface (called from `AicpuExecutor::init/run/deinit`):
 | `pre_handshake_init(runtime, aicpu_thread_num, sched_thread_num, regs_base)` | leader, once per run | Zero state, reset counters, latch `regs_base`, bind `func_id_to_addr_` before any thread handshakes |
 | `handshake_partition(runtime, tidx, nthreads)` | every thread | Handshake this thread's disjoint core slice in parallel |
 | `post_handshake_init(runtime)` | leader, after barrier | Build worker-id lists in core order, assign cores to threads |
+| `post_handshake_profiling_init(runtime)` | DFX leader, after assignments | Publish the core mapping and initialize profiling after the scheduler handshake barrier |
 | `bind_runtime(rt)` | device-orch only | Wire `sched_` to `rt->scheduler` once the orchestrator thread creates `rt` |
 | `resolve_and_dispatch(runtime, thread_idx)` | per scheduler thread | Main dispatch loop |
 | `shutdown(thread_idx)` | per thread on exit | Claim the published retirement group, finalize PMU on healthy runs, then retire the group |
-| `on_orchestration_done(runtime, rt, thread_idx, total_tasks)` | orchestrator thread | Publish core assignments, latch task count, fold inline-completed tasks, flip `orchestrator_done_`, and report a latched orchestration error to `handle_failure` |
+| `on_orchestration_done(runtime, rt, thread_idx, total_tasks)` | orchestrator thread | Latch task count, fold inline-completed tasks, flip `orchestrator_done_`, and report a latched orchestration error to `handle_failure` |
 | `deinit()` | once per run | Reset every scheduler-owned field to its post-construction default |
 | Read-only accessors | various | `aic_count()` / `aiv_count()` / `is_completed()` / `completed_tasks_count()` |
 
@@ -617,8 +618,23 @@ The scheduler implementation is split by responsibility:
 
 - `scheduler_completion.cpp` — completion polling, drain protocol
 - `scheduler_dispatch.cpp` — task dispatch loop and helpers
-- `scheduler_failure.cpp` (shared TMR AICPU source) — setup failure release, local error publication and shared failure routing
-- `scheduler_cold_path.cpp` — exit checks, timeout reporting, stall diagnostics, profiling, lifecycle (`pre_handshake_init` / `handshake_partition` / `post_handshake_init` / `deinit`), core management (`assign_cores_to_threads` / `signal_emergency_shutdown`), and `on_orchestration_done`
+- `scheduler_failure.cpp` (shared TMR AICPU source) — setup failure release, local error publication, shared failure routing and stall classification
+- `scheduler_cold_path.cpp` — exit checks, timeout reporting, owner-local core diagnostics, profiling, lifecycle (`pre_handshake_init` / `handshake_partition` / `post_handshake_init` / `deinit`), core management (`assign_cores_to_threads` / `signal_emergency_shutdown`), and `on_orchestration_done`
+
+**No-progress timeout.** Each scheduler times its own running cores, including
+during orchestration and sync-start retries. A drain reports how many blocks
+this scheduler staged in that attempt. Waiting for capacity leaves the clock
+unchanged.
+
+After observing the final task count, an idle scheduler that reaches its
+deadline reports it in `IdleDeadlines` and keeps polling. Once all schedulers
+have reported, each confirms at an idle loop boundary and pauses dispatch
+while the others confirm. New work invalidates the confirmations. A pending
+sync-start drain releases the participants so they can acknowledge the drain.
+Only unanimous confirmation with unfinished tasks indicates a stall. This
+keeps a FIN that has cleared its slot but has yet to reach the shared completion
+count from looking like a dependency deadlock. Regular dispatch does not update
+the deadline mask.
 
 **AICPU failure handling.** If orchestration setup fails before runtime binding, `AicpuExecutor::run` calls `SchedulerContext::handle_failure` to release the waiting scheduler threads. They skip dispatch and reach their own `shutdown()`. The orchestrator's return contributes to the run's terminal result. A shared fatal observed after binding, a progress timeout, or an explicit abort instead elects an emergency retirement owner via `begin_emergency_shutdown()`. Core claims prevent duplicate retirement when other threads subsequently call `shutdown()`.
 
@@ -638,11 +654,15 @@ occupancy model. Two orthogonal axes decide *what* runs and *where*:
   block launches independently). "is it ready" (source) and "does it need a rendezvous"
   (cohort) are orthogonal.
 
-Within each source the occupancy order is **`sync_start` ▸ MIX ▸ AIC/AIV** (shape), and per
-shape **idle ▸ pending** (an idle core takes its running slot; a busy core takes its gated
-pending slot, promoted on completion). This order lives in one shared skeleton,
-`run_staging_order`; the normal and early sources differ only in the per-shape stage callback
-(pickup vs gated).
+Within a source, `sync_start` takes priority. For regular work, `run_staging_order`
+tries local IDLE placements before PENDING placements and considers MIX first in
+each phase. PMU disables PENDING placement.
+
+Each scheduler publishes a three-bit `IdleCoreHint` for idle AICs, idle AIVs and fully idle
+clusters (MIX). It samples its own tracker at core assignment, after a dispatch batch and
+when a completion batch releases cores. A matching peer hint can defer local PENDING
+placement so an idle peer can pick up the work. The sample can be stale. It grants no
+ownership and is never used for deadlines or the synchronized capacity check in a drain.
 
 #### Queues
 

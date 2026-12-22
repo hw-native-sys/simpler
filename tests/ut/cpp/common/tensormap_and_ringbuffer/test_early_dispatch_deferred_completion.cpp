@@ -64,23 +64,23 @@ public:
             entry.seq.store(0, std::memory_order_relaxed);
     }
 
-    static void dispatch(SchedulerContext &context) {
+    static void dispatch(SchedulerContext &context, int owner = 0) {
         if (context.drain_state_.sync_start_pending.load(std::memory_order_acquire) != 0) {
-            context.handle_drain_mode(0);
+            context.handle_drain_mode(owner);
             return;
         }
         bool progress = false, pushed = false;
-        auto &tracker = context.core_trackers_[0];
-        context.dispatch_ready_tasks(0, tracker, false, progress, pushed);
-        (void)context.try_early_dispatch(0, tracker, false, progress, pushed);
+        auto &tracker = context.core_trackers_[owner];
+        context.dispatch_ready_tasks(owner, tracker, false, progress, pushed);
+        (void)context.try_early_dispatch(owner, tracker, false, progress, pushed);
     }
 
-    static int poll(SchedulerContext &context) {
+    static int poll(SchedulerContext &context, int owner = 0) {
         int completed = 0, thread_completed = 0, release_count = 0;
         bool progress = false;
         ChipTaskSlotState *releases[256]{};
         context.check_running_cores_for_completion(
-            0, nullptr, completed, thread_completed, progress, releases, release_count
+            owner, nullptr, completed, thread_completed, progress, releases, release_count
         );
         release(context, releases, release_count);
         return completed;
@@ -102,21 +102,36 @@ public:
 
     static CoreExecState &core(SchedulerContext &context, int core) { return context.core_exec_states_[core]; }
 
-    static int32_t poll_task_count(SchedulerContext &context, SharedMemoryHeader *header) {
+    static void split_clusters(SchedulerContext &context) {
+        context.aicpu_thread_num_ = 3;
+        context.sched_thread_num_ = 2;
+        for (int cluster = 0; cluster < 2; ++cluster) {
+            context.aic_worker_ids_[cluster] = 3 * cluster;
+            context.aiv_worker_ids_[2 * cluster] = 3 * cluster + 1;
+            context.aiv_worker_ids_[2 * cluster + 1] = 3 * cluster + 2;
+        }
+        ASSERT_TRUE(context.assign_cores_to_threads());
+    }
+
+    static void publish_completed(SchedulerContext &context, int count) {
+        context.completed_tasks_.fetch_add(count, std::memory_order_relaxed);
+    }
+
+    static int32_t poll_task_count(SchedulerContext &context, SharedMemoryHeader *header, int owner = 0) {
         int32_t count = 0;
-        EXPECT_EQ(context.handle_orchestrator_exit(0, header, nullptr, count), LoopAction::NONE);
+        EXPECT_EQ(context.handle_orchestrator_exit(owner, header, nullptr, count), LoopAction::NONE);
         return count;
     }
 
-    static bool should_latch_timeout(SchedulerContext &context, int32_t count) {
-        return context.should_latch_timeout(0, count);
+    static bool should_latch_timeout(SchedulerContext &context, int32_t count, int owner = 0) {
+        return context.should_latch_timeout(owner, count);
     }
 
-    static auto classification(SchedulerContext &context) { return context.classify_stall_reason(); }
+    static auto classification(SchedulerContext &context) { return context.classify_stall_reason(0); }
 
     static std::string stall_dump(SchedulerContext &context) {
         testing::internal::CaptureStderr();
-        context.log_global_stall_diagnostics(0, 42, 0);
+        context.classify_stall_reason(0, 42, 0);
         return testing::internal::GetCapturedStderr();
     }
 
@@ -390,6 +405,77 @@ TEST_F(EarlyDispatchDeferredCompletion, ReusedRingDoesNotPublishThePreviousRunsT
     EXPECT_TRUE(MixAdmissionTestPeer::should_latch_timeout(*context, after));
 }
 
+TEST(IdleDeadlines, WorkResumingBeforeConfirmationCancelsTheStall) {
+    IdleDeadlines deadlines;
+    EXPECT_EQ(deadlines.observe(0, 2), IdleDecision::Poll);
+    // Owner 0 finds new work. Owner 1 expires before owner 0 finishes its turn.
+    EXPECT_EQ(deadlines.observe(1, 2), IdleDecision::Confirm);
+    deadlines.withdraw(0);
+    EXPECT_EQ(deadlines.observe(1, 2), IdleDecision::Poll);
+
+    // Only a fresh confirmation from both owners can time out a WAIT-only stall.
+    EXPECT_EQ(deadlines.observe(0, 2), IdleDecision::Confirm);
+    EXPECT_EQ(deadlines.observe(1, 2), IdleDecision::Timeout);
+    deadlines.reset();
+    EXPECT_EQ(deadlines.observe(1, 2), IdleDecision::Poll);
+}
+
+TEST_F(EarlyDispatchDeferredCompletion, ReadyWorkPrefersAnIdlePeerBeforeLocalPending) {
+    using Peer = MixAdmissionTestPeer;
+    configure_clusters(2);
+    Peer::split_clusters(*context);
+    const TaskId first = submit(KernelKind::Aic);
+    dispatch();
+    ASSERT_EQ(core(0).running_slot_state, slot(first));
+    ack(0);
+
+    // A local pending slot is available, but the peer still owns an idle AIC.
+    const TaskId second = submit(KernelKind::Aic);
+    dispatch();
+    ASSERT_EQ(core(0).pending_slot_state, nullptr);
+    Peer::dispatch(*context, 1);
+    ASSERT_EQ(core(3).running_slot_state, slot(second));
+
+    // The peer releases its AIC. Its next idle publication must take effect.
+    conditions[3] = MAKE_FIN_VALUE(core(3).running_reg_task_id);
+    ASSERT_EQ(Peer::poll(*context, 1), 1);
+    const TaskId third = submit(KernelKind::Aic);
+    dispatch();
+    ASSERT_EQ(core(0).pending_slot_state, nullptr);
+    Peer::dispatch(*context, 1);
+    ASSERT_EQ(core(3).running_slot_state, slot(third));
+
+    // Once both AICs are busy, local pending admission must resume.
+    const TaskId fourth = submit(KernelKind::Aic);
+    dispatch();
+    EXPECT_EQ(core(0).pending_slot_state, slot(fourth));
+}
+
+TEST_F(EarlyDispatchDeferredCompletion, IdlePeerCannotTimeOutAnUnpublishedCompletion) {
+    using Peer = MixAdmissionTestPeer;
+    configure_clusters(2);
+    Peer::split_clusters(*context);
+    const TaskId task = submit(KernelKind::Aic);
+    dispatch();
+    ASSERT_EQ(core(0).running_slot_state, slot(task));
+    ack(0);
+    Runtime launch;
+    context->on_orchestration_done(&launch, runtime.get(), 2, 1);
+    const auto total = Peer::poll_task_count(*context, shared.header, 1);
+    ASSERT_EQ(total, 1);
+    EXPECT_FALSE(Peer::should_latch_timeout(*context, total, 1));
+
+    // The owner has observed FIN and released its core. The dispatch loop
+    // has not yet added this poll's completions to the shared count.
+    conditions[0] = MAKE_FIN_VALUE(core(0).running_reg_task_id);
+    const int completed = poll();
+    ASSERT_EQ(completed, 1);
+    ASSERT_EQ(core(0).running_slot_state, nullptr);
+    EXPECT_FALSE(Peer::should_latch_timeout(*context, total, 1));
+    Peer::publish_completed(*context, completed);
+    EXPECT_FALSE(Peer::should_latch_timeout(*context, total, 0));
+}
+
 TEST_F(EarlyDispatchDeferredCompletion, RejectedFlushDoesNotCreditBlocksOrTriggerFollowupDispatch) {
     const TaskId producer = submit(KernelKind::Aic, 1, true);
     const TaskId consumer = submit(KernelKind::Aiv, 1, false, &producer);
@@ -458,6 +544,16 @@ TEST_F(EarlyDispatchDeferredCompletion, AsyncCompletionWaitIsNotReadyBeforeOrAft
     ASSERT_EQ(scheduler->async_wait_list.count.load(), 0);
     ASSERT_TRUE(mailbox->has_pending());
 
+    const TaskId independent = submit(KernelKind::Aic);
+    Runtime launch;
+    context->on_orchestration_done(&launch, runtime.get(), 1, 3);
+    const auto ready = MixAdmissionTestPeer::classification(*context);
+    EXPECT_EQ(ready.detail, SIMPLER_STALL_DETAIL_READY_IDLE);
+    EXPECT_EQ(ready.cnt_ready, 1);
+    EXPECT_EQ(ready.cnt_async_wait, 1);
+    dispatch();
+    finish(independent);
+
     for (int stage = 0; stage < 2; ++stage) {
         const auto cls = MixAdmissionTestPeer::classification(*context);
         EXPECT_STREQ(stall_detail_name(cls.detail), "S6:async-completion-wait");
@@ -475,13 +571,6 @@ TEST_F(EarlyDispatchDeferredCompletion, AsyncCompletionWaitIsNotReadyBeforeOrAft
 
     ASSERT_EQ(scheduler->async_wait_list.count.load(), 1);
     EXPECT_EQ(scheduler->async_wait_list.entries[0].condition_count, 2);
-    const TaskId independent = submit(KernelKind::Aic);
-    const auto ready = MixAdmissionTestPeer::classification(*context);
-    EXPECT_EQ(ready.detail, SIMPLER_STALL_DETAIL_READY_IDLE);
-    EXPECT_EQ(ready.cnt_ready, 1);
-    EXPECT_EQ(ready.cnt_async_wait, 1);
-    dispatch();
-    finish(independent);
 
     notification = 1;
     ASSERT_EQ(poll_async(), 1);
@@ -505,6 +594,15 @@ TEST_F(EarlyDispatchDeferredCompletion, RunningAndAsyncWaitRemainSeparateAndTime
     MixAdmissionTestPeer::register_counter(*context, 0, &notification);
     conditions[0] = MAKE_FIN_VALUE(core(0).running_reg_task_id);
     ASSERT_EQ(poll(), 0);
+    // A live ring can still be rewired. Only the pinned running task is safe to inspect.
+    ASSERT_FALSE(orch->rings[producer.ring()].task_allocator.alloc(0).failed());
+    const auto building = MixAdmissionTestPeer::classification(*context);
+    EXPECT_EQ(building.stuck_task_id, running);
+    EXPECT_EQ(building.cnt_async_wait, 0);
+
+    // An unwired slot left at the head must not mask the outstanding async completion.
+    Runtime launch;
+    context->on_orchestration_done(&launch, runtime.get(), 1, 3);
     const auto mixed = MixAdmissionTestPeer::classification(*context);
     EXPECT_EQ(mixed.cnt_running, 1);
     EXPECT_TRUE(MixAdmissionTestPeer::should_latch_timeout(*context, 0));
@@ -515,9 +613,6 @@ TEST_F(EarlyDispatchDeferredCompletion, RunningAndAsyncWaitRemainSeparateAndTime
     finish(running);
     EXPECT_EQ(poll_async(), 0);
 
-    // Pause the next submit after ring publication but before wiring. Its
-    // 0/0 fanin must not mask the producer's outstanding async completion.
-    ASSERT_FALSE(orch->rings[producer.ring()].task_allocator.alloc(0).failed());
     const auto dump = MixAdmissionTestPeer::stall_dump(*context);
     EXPECT_NE(dump.find("scan_ready=0 scan_waiting=0"), std::string::npos) << dump;
     MixAdmissionTestPeer::timeout(*context, *shared.header);
@@ -560,6 +655,8 @@ TEST_F(EarlyDispatchDeferredCompletion, LateTimeoutReportPreservesAnEarlierSched
 TEST_F(EarlyDispatchDeferredCompletion, DeferredRegistrationDoesNotHideUnfinishedSubtasks) {
     alignas(64) volatile uint32_t notification = 0;
     const TaskId producer = submit(KernelKind::Mix);
+    Runtime launch;
+    context->on_orchestration_done(&launch, runtime.get(), 1, 1);
     dispatch();
     ack(0);
     MixAdmissionTestPeer::register_counter(*context, 0, &notification);

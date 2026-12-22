@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -34,16 +35,11 @@ bool topology_valid = true;
 GraphExecution *shell_execution = nullptr;
 bool hold_shell = false;
 std::vector<int> shell_order;
-std::atomic<bool> controlled_clock{false};
-std::atomic<uint64_t> clock_ticks{0};
-std::atomic<int> clock_reads{0};
+thread_local std::function<uint64_t()> controlled_clock;
 std::atomic<int> published_registers{0};
 }  // namespace
 uint64_t get_sys_cnt_aicpu() {
-    if (controlled_clock.load()) {
-        ++clock_reads;
-        return clock_ticks.load();
-    }
+    if (controlled_clock) return controlled_clock();
     const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
     const uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
     return (ns / 1000000000ULL) * PLATFORM_PROF_SYS_CNT_FREQ +
@@ -137,6 +133,7 @@ public:
     }
     static bool done(SchedulerContext &c) { return c.materializer_.done(); }
     static void stop(SchedulerContext &c) { c.completed_.store(true); }
+    static void idle_since(SchedulerContext &c, uint64_t ts) { c.sp_queues_[0].idle_since.store(ts); }
     static void finish_task(SchedulerContext &c, ChipTaskSlotState *s) { c.sp_queues_[0].push(s, c.completed_); }
     static void free(SchedulerContext &c) { c.sp_queues_[0].destroy(); }
 };
@@ -159,9 +156,6 @@ protected:
     int result = 0;
     std::thread m;
     void SetUp() override {
-        controlled_clock = false;
-        clock_ticks = 0;
-        clock_reads = 0;
         entered = false;
         released = false;
         slices = 0;
@@ -307,21 +301,31 @@ TEST_F(GraphMaterializerTest, CompletedTasksWaitForPublicationTail) {
     EXPECT_TRUE(context->is_completed());
 }
 
-TEST_F(GraphMaterializerTest, StalledMaterializerDoesNotDisableWatchdog) {
+TEST_F(GraphMaterializerTest, ResolutionDrainsLateCompletionBeforeTimingOutStalledMaterializer) {
     start();
-    controlled_clock = true;
-    std::thread p([&] {
-        context->run_resolution_thread(&runtime, 3);
-    });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (clock_reads.load() < 3 && std::chrono::steady_clock::now() < deadline) {}
-    EXPECT_GE(clock_reads.load(), 3);
-    clock_ticks = 2 * SCHEDULER_TIMEOUT_CYCLES + 1;
-    while (header.sched_error_code.load() == SIMPLER_ERROR_NONE && std::chrono::steady_clock::now() < deadline) {}
+    // Advance past a full timeout interval on each read, starting with a busy S.
+    SchedulerContextTestPeer::idle_since(*context, CompletedTaskQueue::kRunning);
+    constexpr uint64_t budget = SCHEDULER_TIMEOUT_CYCLES + 1;
+    uint64_t ticks = 0;
+    controlled_clock = [&] {
+        const auto now = ticks;
+        ticks += budget;
+        if (now == 2 * budget) {
+            // A partial retirement of a wide task publishes only the idle timestamp.
+            SchedulerContextTestPeer::idle_since(*context, now - 1);
+        }
+        if (now == 3 * budget) {
+            // The timestamp has expired. Only a FIN arriving after P's drain can prevent timeout.
+            SchedulerContextTestPeer::finish_task(*context, &ordinary.slot);
+        }
+        if (now > 8 * budget) SchedulerContextTestPeer::stop(*context);
+        return now;
+    };
+    context->run_resolution_thread(&runtime, 3);
+    controlled_clock = {};
+    EXPECT_TRUE(header.tasks.is_completed(0));
     EXPECT_EQ(header.sched_error_code.load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT);
     EXPECT_FALSE(SchedulerContextTestPeer::done(*context));
-    SchedulerContextTestPeer::stop(*context);
-    p.join();
     release();
     m.join();
 }

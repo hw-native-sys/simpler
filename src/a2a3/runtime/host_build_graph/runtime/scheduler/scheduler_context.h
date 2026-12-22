@@ -15,6 +15,7 @@
 #include "aicpu/device_phase_aicpu.h"
 #include "aicpu/platform_regs.h"
 #include "common/chip_swimlane_profiling.h"
+#include "common/idle_core_hint.h"
 #include "common/platform_config.h"
 #include "common/unified_log.h"
 #include "scheduler_types.h"
@@ -51,7 +52,14 @@ struct CompletedTaskQueue {
     alignas(64) std::atomic<uint64_t> head{0};  // consumer (P) cursor
     alignas(64) std::atomic<uint64_t> tail{0};  // producer (S) cursor
 
+    // S owns the running deadline. When its last core returns to idle the
+    // timestamp publishes all completions, including partial wide tasks
+    // that did not send P a message. All threads use the same device clock.
+    static constexpr uint64_t kRunning = UINT64_MAX;
+    std::atomic<uint64_t> idle_since{0};
+
     void init(uint64_t capacity_pow2) {
+        idle_since.store(0, std::memory_order_relaxed);
         debug_assert(capacity_pow2 != 0 && (capacity_pow2 & (capacity_pow2 - 1)) == 0);
         cap = capacity_pow2;
         mask = capacity_pow2 - 1;
@@ -201,6 +209,7 @@ private:
 
     // Cluster-ordered core trackers, one per scheduler thread
     CoreTracker core_trackers_[MAX_AICPU_THREADS];
+    IdleCoreHint idle_core_hints_[MAX_AICPU_THREADS];
 
     // early_dispatch_shape's batch-pop scratch, one set per scheduler thread. The
     // two arrays are indexed in lockstep: task_id_snapshots[i] is the tag batch[i]
@@ -387,7 +396,9 @@ private:
             const int core = handles[i].core_id;
             cores[core / 64] |= 1ULL << (core % 64);
         }
-        return sched_->register_publications.publish(thread_idx, cores, publish);
+        const bool published = sched_->register_publications.publish(thread_idx, cores, publish);
+        publish_idle_cores(thread_idx);
+        return published;
     }
 
     // `thread_idx` is the publishing Scheduler thread's index, used to select the
@@ -500,10 +511,11 @@ private:
     template <typename StageFn, typename ResidualMixFn>
     void run_staging_order(int32_t thread_idx, bool pmu_active, StageFn &&stage, ResidualMixFn &&residual_mix);
 
-    // Returns true if any *other* scheduler thread currently has an idle core
-    // matching `shape`. Used as a scheduling hint on the PENDING dispatch path
-    // — see the implementation in scheduler_dispatch.cpp for the hint-semantics
-    // rationale and the safety argument against the drain worker.
+    // Recompute once per batch, including partial completions of multi-block tasks.
+    void publish_idle_cores(int32_t thread_idx) {
+        if (thread_plan_.scheduler_count() > 1) idle_core_hints_[thread_idx].publish(core_trackers_[thread_idx]);
+    }
+
     bool has_idle_in_other_threads(int32_t self_thread_idx, ResourceShape shape) const;
 
     // =========================================================================
@@ -547,7 +559,9 @@ private:
     // out_stage_wall_cycles (profiling only): cycles this thread spent in stage_sync_start_cores
     // (prepare + publish), set ONLY on threads that actually staged. Lets the caller isolate
     // the pure stage wall from the ack-barrier + finalize spans in the Drain bar.
-    void handle_drain_mode(int32_t thread_idx, uint64_t *out_stage_wall_cycles = nullptr);
+    // Return the blocks staged by this owner in this attempt. The next
+    // drain can already be armed when a follower returns to the loop.
+    int32_t handle_drain_mode(int32_t thread_idx, uint64_t *out_stage_wall_cycles = nullptr);
 
     // =========================================================================
     // Cold path: exit checks, stall diagnostics, profiling (scheduler_cold_path.cpp)
@@ -576,33 +590,9 @@ private:
         int32_t trigger_thread_idx, int32_t trigger_idle_iterations, int32_t trigger_last_progress_count
     );
 
-    // Reverse lookup: given a global core_id, find which scheduler thread's
-    // tracker owns it. Returns -1 if not found. Linear scan — only used on
-    // the cold diagnostic path.
-    int32_t find_core_owner_thread(int32_t core_id) const;
-
-    // Does this thread own any core with a RUNNING task (running_slot_state set)?
-    // Gates the scheduler timeout fatal latch: a thread without an owned
-    // RUNNING task has no first-hand evidence of a stuck dispatch and must
-    // not declare global fatal on its own idle observation. The thread that
-    // does own the stuck task will reach the budget on its own polls and
-    // latch with valid evidence (or recover when the COND register flips).
-    bool self_owns_running_task(int32_t thread_idx) const;
-
-    // Does *any* scheduler thread own a RUNNING task? Used as the second
-    // fatal-latch condition: if the wall-clock budget elapsed AND no thread
-    // owns RUNNING work AND tasks remain incomplete, the system is in a
-    // pre-dispatch / WAIT-only deadlock (e.g. dependency cycle) and the
-    // ownerless idle threads are the only observers — let one of them latch.
-    bool no_thread_owns_running_task() const;
-
     __attribute__((noinline, cold)) int32_t handle_timeout_exit(
         int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, int32_t idle_iterations,
         int32_t last_progress_count
-#if SIMPLER_DFX
-        ,
-        uint64_t sched_start_ts
-#endif
     );
 
 #if SIMPLER_DFX

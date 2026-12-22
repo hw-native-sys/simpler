@@ -102,20 +102,10 @@ LoopAction SchedulerContext::check_idle_fatal_error(int32_t thread_idx, SharedMe
 // Prefix on every line:
 //   [STALL thread=N idle_iterations=K] CATEGORY ...
 //
-// All scheduler threads spinning at the same idle rate hit STALL_LOG_INTERVAL
-// together, so lines with the same idle_iterations belong to one diagnostic
-// round; grep "idle_iterations=N" groups one round's output.
-//
-// Categories (and which thread emits them):
-//   SUMMARY  — completed / total counts and scan totals               (thread 0 only)
-//   TASK     — one per non-completed task in the shared table          (thread 0 only)
-//              - state=RUNNING: includes running_on=[...] cross-ref
-//              - state=READY:   fanin satisfied but no idle core yet
-//              - state=WAIT:    includes missing_deps=N
-//   CLUSTER  — one per cluster owned by this thread                   (every thread)
-//              - busy slot shows kernel + task_id + cond_reg_state;
-//                ANOMALY suffix when COND register is fin while software
-//                still has the slot marked busy.
+// Periodic SUMMARY/TASK come from thread 0. At shutdown the reporting
+// scheduler emits them. RUNNING, CLUSTER and DISPATCH describe only
+// the caller's cores. READY counts other fanin-satisfied tasks, including
+// those that may have been dispatched by a peer.
 //
 // Reader workflow:
 //   1. grep SUMMARY                          -> overall completion status
@@ -171,35 +161,6 @@ void format_core_status(
 
 }  // namespace
 
-int32_t SchedulerContext::find_core_owner_thread(int32_t core_id) const {
-    for (int32_t t = 0; t < thread_plan_.active_count; t++) {
-        const int32_t *ids = core_trackers_[t].core_ids();
-        int32_t n = core_trackers_[t].core_num();
-        for (int32_t i = 0; i < n; i++) {
-            if (ids[i] == core_id) return t;
-        }
-    }
-    return -1;
-}
-
-bool SchedulerContext::self_owns_running_task(int32_t thread_idx) const {
-    const int32_t *cores = core_trackers_[thread_idx].core_ids();
-    int32_t core_num = core_trackers_[thread_idx].core_num();
-    for (int32_t i = 0; i < core_num; i++) {
-        if (core_exec_states_[cores[i]].running_slot_state != nullptr) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool SchedulerContext::no_thread_owns_running_task() const {
-    for (int32_t t = 0; t < thread_plan_.active_count; t++) {
-        if (self_owns_running_task(t)) return false;
-    }
-    return true;
-}
-
 // A stall dump's level follows its report, not its line: see StallDumpReport.
 #define STALL_DUMP_LOG(report, ...)                  \
     do {                                             \
@@ -213,11 +174,11 @@ bool SchedulerContext::no_thread_owns_running_task() const {
 void SchedulerContext::log_stall_diagnostics(
     int32_t thread_idx, int32_t task_count, int32_t idle_iterations, int32_t last_progress_count, StallDumpReport report
 ) {
-    CoreTracker &tracker = core_trackers_[thread_idx];
+    // The resolution thread P can report a global stall but owns no cores.
+    const CoreTracker &tracker = core_trackers_[thread_idx];
+    const int32_t owned_cores = thread_idx < thread_plan_.scheduler_count() ? tracker.core_num() : 0;
 
-    // T0 owns the task-table scan; printing it from other threads would
-    // produce identical TASK lines once per scheduler thread.
-    if (thread_idx == 0) {
+    if (thread_idx == 0 || report == StallDumpReport::Shutdown) {
         int32_t cnt_ready = 0, cnt_waiting = 0, cnt_running = 0, cnt_async_wait = 0;
         SharedMemoryTaskHeader &tasks = *sched_->task_view.tasks;
         // `task_count` is the run's task total, which both callers pass from
@@ -242,21 +203,13 @@ void SchedulerContext::log_stall_diagnostics(
             int32_t kid_aiv1 = slot_state.to_descriptor().kernel_id[2];
             uint64_t task_id = TaskId::to_uint64(slot_state.to_descriptor().task_id);
             if (completed) continue;
-            // The state byte has no intermediate ready/running value — a task
-            // stays PENDING until it publishes PUBLISHED or COMPLETED, neither
-            // of which distinguishes queued from running. Classify
-            // by the ground truth instead: a slot is RUNNING iff some
-            // core has it as running_slot_state. A task occupies at most
-            // 3 cores (one cluster), all under the same owner thread by
-            // construction of assign_cores_to_threads.
             char running_on[192] = {0};
-            int32_t owner = -1;
             int32_t pos = 0;
             bool is_running = false;
-            for (int32_t cid = 0; cid < cores_total_num_ && pos + 32 < (int32_t)sizeof(running_on); cid++) {
+            for (int32_t i = 0; i < owned_cores && pos + 32 < (int32_t)sizeof(running_on); ++i) {
+                const int32_t cid = tracker.core_ids()[i];
                 if (core_exec_states_[cid].running_slot_state != &slot_state) continue;
                 is_running = true;
-                if (owner < 0) owner = find_core_owner_thread(cid);
                 const char *sname = subslot_name(core_exec_states_[cid].running_subslot);
                 int32_t written = snprintf(
                     running_on + pos, sizeof(running_on) - pos, "%score=%d(%s)", pos == 0 ? "" : " ", cid, sname
@@ -272,7 +225,7 @@ void SchedulerContext::log_stall_diagnostics(
                     "[STALL thread=%d idle_iterations=%d] TASK ring=%d task_id=0x%" PRIx64
                     " state=RUNNING fanin_met=%d/%d kernels=[aic:%d aiv0:%d aiv1:%d] "
                     "running_on=[owner_thread=%d cores=[%s]]",
-                    thread_idx, idle_iterations, 0, task_id, rc, fi, kid_aic, kid_aiv0, kid_aiv1, owner, running_on
+                    thread_idx, idle_iterations, 0, task_id, rc, fi, kid_aic, kid_aiv0, kid_aiv1, thread_idx, running_on
                 );
                 continue;
             }
@@ -312,11 +265,13 @@ void SchedulerContext::log_stall_diagnostics(
         STALL_DUMP_LOG(
             report,
             "[STALL thread=%d idle_iterations=%d] SUMMARY completed=%d/%d last_progress_iteration=%d "
-            "scan_ready=%d scan_waiting=%d scan_running=%d scan_async_wait=%d",
+            "scan_ready=%d scan_waiting=%d scan_running=%d scan_async_wait=%d running_scope=owner",
             thread_idx, idle_iterations, c, task_count, last_progress_count, cnt_ready, cnt_waiting, cnt_running,
             cnt_async_wait
         );
     }
+
+    if (owned_cores == 0) return;
 
     // CLUSTER lines: one per cluster this thread owns.
     // cluster_id = local_cluster_idx * thread_plan_.scheduler_count() + thread_idx, matching the
@@ -357,9 +312,8 @@ void SchedulerContext::log_stall_diagnostics(
                 const uint32_t physical_core_id = core.physical_core_id;
 #endif
                 const int32_t tokens[] = {core.running_reg_task_id, core.pending_reg_task_id};
-                // These are AICPU publication records, not AICore readbacks or an
-                // atomic snapshot of other scheduler threads. Gated args belong
-                // to the AICore; their contents and src_payload are not dereferenced.
+                // Inspect the caller's publication fields only. Gated args belong
+                // to the AICore, so leave them and src_payload untouched.
                 for (int slot = 0; slot < 2; ++slot) {
                     if (tokens[slot] == AICPU_TASK_INVALID) continue;
                     const uint32_t bank = static_cast<uint32_t>(tokens[slot]) & 1u;
@@ -385,50 +339,43 @@ void SchedulerContext::log_shutdown_stall_snapshot(
 ) {
     LOG_WARN(
         "[SHUTDOWN_SNAPSHOT trigger_thread=%d reason=scheduler_timeout idle_iterations=%d] "
-        "dumping all scheduler threads before emergency shutdown",
+        "dumping shared state and reporting scheduler cores",
         trigger_thread_idx, trigger_idle_iterations
     );
-    int32_t thread_count =
-        thread_plan_.scheduler_count() > 0 ? thread_plan_.scheduler_count() : thread_plan_.active_count;
-    if (thread_count < 0 || thread_count > MAX_AICPU_THREADS) {
-        LOG_ERROR(
-            "[SHUTDOWN_SNAPSHOT trigger_thread=%d] invalid thread_count=%d, clamping to [0,%d]", trigger_thread_idx,
-            thread_count, MAX_AICPU_THREADS
-        );
-        thread_count = thread_count < 0 ? 0 : MAX_AICPU_THREADS;
-    }
-    for (int32_t t = 0; t < thread_count; t++) {
-        log_stall_diagnostics(
-            t, total_tasks_, trigger_idle_iterations, trigger_last_progress_count, StallDumpReport::Shutdown
-        );
-    }
+    log_stall_diagnostics(
+        trigger_thread_idx, total_tasks_, trigger_idle_iterations, trigger_last_progress_count,
+        StallDumpReport::Shutdown
+    );
 }
 
 int32_t SchedulerContext::handle_timeout_exit(
     int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime, int32_t idle_iterations,
     int32_t last_progress_count
-#if SIMPLER_DFX
-    ,
-    uint64_t sched_start_ts
-#endif
 ) {
-    LOG_ERROR(
-        "[STALL thread=%d idle_iterations=%d] TIMEOUT_EXIT after_idle_iterations=%d", thread_idx, idle_iterations,
-        idle_iterations
-    );
-    if (header != nullptr) {
-        report_scheduler_error(*header, thread_idx, SIMPLER_ERROR_SCHEDULER_TIMEOUT);
-    }
+    // Claim shutdown before publishing the timeout. Otherwise a peer observing
+    // the error can retire our cores before we capture their partial outputs.
     if (!completed_.exchange(true, std::memory_order_acq_rel)) {
+        if (header != nullptr) {
+            report_scheduler_error(*header, thread_idx, SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+        }
+        if (header == nullptr || header->sched_error_thread.load(std::memory_order_acquire) == thread_idx) {
+            LOG_ERROR(
+                "[STALL thread=%d idle_iterations=%d] TIMEOUT_EXIT after_idle_iterations=%d role=%s completed=%d/%d",
+                thread_idx, idle_iterations, idle_iterations,
+                thread_idx == thread_plan_.resolution_thread() ? "P" : "S",
+                completed_tasks_.load(std::memory_order_relaxed), total_tasks_
+            );
+        }
         log_shutdown_stall_snapshot(thread_idx, idle_iterations, last_progress_count);
 #if SIMPLER_DFX
         // Capture the in-flight kernels' partial output before signalling the
         // cores to exit, so the dump reflects the live stuck state.
-        if (is_dump_args_enabled()) {
+        if (thread_idx < thread_plan_.scheduler_count() && is_dump_args_enabled()) {
+            const auto &tracker = core_trackers_[thread_idx];
             dump_running_task_outputs(
-                cores_total_num_,
-                [this](int32_t cid) {
-                    return core_exec_states_[cid].running_slot_state;
+                tracker.core_num(),
+                [this, &tracker](int32_t index) {
+                    return core_exec_states_[tracker.core_ids()[index]].running_slot_state;
                 },
                 [this, thread_idx](const ChipTaskSlotState &slot_state) {
                     dump_args_for_task<SUBTASK_SLOT_COUNT>(
@@ -446,6 +393,7 @@ int32_t SchedulerContext::handle_timeout_exit(
         emergency_shutdown(runtime);
     }
 #if SIMPLER_DFX
+    const uint64_t sched_start_ts = sched_chip_swimlane_[thread_idx].sched_start_ts;
     uint64_t sched_timeout_ts = get_sys_cnt_aicpu();
     LOG_INFO(
         "Thread %d: sched_start=%" PRIu64 " sched_end(timeout)=%" PRIu64 " sched_cost=%.3fus", thread_idx,
@@ -901,6 +849,7 @@ bool SchedulerContext::assign_cores_to_threads() {
     }
     for (int32_t i = 0; i < thread_plan_.scheduler_count(); i++) {
         core_trackers_[i].init(clusters_per_thread[i]);
+        publish_idle_cores(i);
     }
 
     int32_t cluster_idx_per_thread[MAX_AICPU_THREADS] = {};
@@ -1179,6 +1128,7 @@ void SchedulerContext::deinit() {
     materializer_.reset(false);
     for (int32_t t = 0; t < MAX_AICPU_THREADS; t++) {
         core_trackers_[t] = CoreTracker{};
+        idle_core_hints_[t].clear();
     }
 
     regs_ = 0;

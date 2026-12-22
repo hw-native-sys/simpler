@@ -60,12 +60,15 @@ TEST(HbgMailboxInit, ClosesThePrePublicationWindowOnDirtyMemory) {
 
     // Stand in for a producer that has claimed slot 0 but not yet published.
     mb->head.store(1, std::memory_order_relaxed);
+    EXPECT_FALSE(mb->has_published_message());
     AICoreCompletionMsgView out{};
     EXPECT_FALSE(mb->try_pop(out)) << "a residual seq must not pass the publication gate";
 
     // The producer's own release-store is still observed.
     mb->entries[0].seq.store(1, std::memory_order_release);
+    EXPECT_TRUE(mb->has_published_message());
     EXPECT_TRUE(mb->try_pop(out));
+    EXPECT_FALSE(mb->has_published_message());
 
     destroy_mailbox(mb);
 }

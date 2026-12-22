@@ -90,17 +90,9 @@ const char *SchedulerContext::shape_name(ResourceShape shape) {
 }
 
 bool SchedulerContext::has_idle_in_other_threads(int32_t self_thread_idx, ResourceShape shape) const {
-    // Cross-thread read of peer trackers without explicit synchronization. The
-    // backing `core_states_` is a naturally aligned uint64_t; aarch64 guarantees
-    // single-copy atomicity for an 8-byte aligned load, so no torn read. The
-    // value is consumed only as a scheduling *hint* — a stale read at worst
-    // causes one missed/extra pending dispatch, corrected on the next iteration.
-    // Drain-mode cross-thread writes are serialized by handle_drain_mode's ack
-    // barrier (all peers spin out of the dispatch path before any tracker
-    // mutation), so this routine is never racing the drain worker.
     for (int32_t t = 0; t < thread_plan_.scheduler_count(); t++) {
         if (t == self_thread_idx) continue;
-        if (core_trackers_[t].get_idle_core_offset_states(shape).has_value()) {
+        if (idle_core_hints_[t].has_idle(shape)) {
             return true;
         }
     }
@@ -216,6 +208,9 @@ SchedulerContext::PublishHandle SchedulerContext::prepare_subtask_to_core(
         core_exec_state.pending_slot_state = &slot_state;
         core_exec_state.pending_reg_task_id = static_cast<int32_t>(reg_task_id);
     } else {
+        if (!tracker.has_any_running_cores()) {
+            sp_queues_[thread_idx].idle_since.store(CompletedTaskQueue::kRunning, std::memory_order_release);
+        }
         core_exec_state.running_subslot = subslot;
         core_exec_state.running_slot_state = &slot_state;
         core_exec_state.running_reg_task_id = static_cast<int32_t>(reg_task_id);
@@ -1050,6 +1045,9 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
 #endif
 
     uint64_t last_progress_ts = get_sys_cnt_aicpu();
+#if SIMPLER_DFX
+    chip_swimlane.sched_start_ts = last_progress_ts;
+#endif
     uint64_t observed_materialization = materializer_.progress();
     uint64_t scheduler_timeout_cycles = SCHEDULER_TIMEOUT_CYCLES;
     const int32_t scheduler_timeout_ms_override = get_scheduler_timeout_ms();
@@ -1232,26 +1230,29 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
             continue;  // fast re-drain while work keeps arriving
         }
 
-        // Idle: nothing to resolve this pass. A task legitimately in flight — some
-        // thread still owns a RUNNING core — means P is merely waiting for that
-        // task to finish, not stalled: refresh the budget and keep spinning
-        // (mirrors resolve_and_dispatch's sibling-owns-running guard, so a task
-        // that runs longer than the timeout does not false-latch here). Only latch
-        // a hang when work is outstanding AND no thread anywhere owns a running
-        // task — a genuine forward-progress stall / pre-dispatch deadlock.
-        uint64_t now = get_sys_cnt_aicpu();
+        // P diagnoses ownerless stalls. Acquire each S transition before
+        // rechecking both completion channels drained earlier in this pass.
+        const uint64_t now = get_sys_cnt_aicpu();
         if (now - last_progress_ts > scheduler_timeout_cycles) {
-            const int32_t total = total_tasks_;
-            bool outstanding = has_pending_work();
-            if (outstanding && no_thread_owns_running_task()) {
-                LOG_ERROR(
-                    "Thread %d: P resolution stall (%d/%d resolved)", thread_idx,
-                    completed_tasks_.load(std::memory_order_relaxed), total
-                );
-                fail_scheduler(runtime, thread_idx, SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+            for (int32_t s = 0; s < thread_plan_.scheduler_count(); ++s) {
+                const auto &queue = sp_queues_[s];
+                const uint64_t idle_since = queue.idle_since.load(std::memory_order_acquire);
+                if (idle_since == CompletedTaskQueue::kRunning || queue.size() != 0) {
+                    last_progress_ts = now;
+                    break;
+                }
+                // A wide task may have moved between owners while P scanned.
+                // Require a full idle interval after the most recent retirement.
+                last_progress_ts = std::max(last_progress_ts, idle_since);
+            }
+            if (last_progress_ts >= now || now - last_progress_ts <= scheduler_timeout_cycles) continue;
+            if (materializer_.progress() != observed_materialization) continue;
+            if (rt_ && rt_->aicore_mailbox && rt_->aicore_mailbox->has_published_message()) continue;
+            if (has_pending_work()) {
+                // P tracks elapsed time only and has no dispatch iteration counters.
+                handle_timeout_exit(thread_idx, header, runtime, 0, 0);
                 break;
             }
-            last_progress_ts = now;  // a task is still running (or none outstanding): not a stall
         }
         SPIN_WAIT_HINT();
     }
@@ -1359,12 +1360,14 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
     }
 #endif
 
-    // Wall-clock timestamp of the last completed task on this thread.
-    // Updated on made_progress; consulted to decide whether the wall-clock
-    // budget for declaring a scheduler hang has elapsed. Initialized to
-    // "now" so the first budget cycle starts when this thread does, not at
-    // an undefined value.
     uint64_t last_progress_ts = get_sys_cnt_aicpu();
+    auto note_progress = [&]() {
+        idle_iterations = 0;
+        last_progress_ts = get_sys_cnt_aicpu();
+        if (!tracker.has_any_running_cores()) {
+            sp_queues_[thread_idx].idle_since.store(last_progress_ts, std::memory_order_release);
+        }
+    };
     uint64_t observed_materialization = materializer_.progress();
     // Per-device override latched once at worker init by simpler_aicpu_init
     // (InitArgs.scheduler_timeout_ms -> resident-SO global). 0 means no
@@ -1375,6 +1378,28 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
         scheduler_timeout_cycles =
             static_cast<uint64_t>(scheduler_timeout_ms_override) * PLATFORM_PROF_SYS_CNT_FREQ / 1000;
     }
+    auto check_idle = [&]() {
+        // Polling: no deferred producer-release phase to drain on an idle pass.
+        idle_iterations++;
+
+        if (idle_iterations % FATAL_ERROR_CHECK_INTERVAL == 0) {
+            LoopAction action = check_idle_fatal_error(thread_idx, header, runtime);
+            if (action == LoopAction::BREAK_LOOP) return true;
+        }
+
+        if (idle_iterations % STALL_LOG_INTERVAL == 0) {
+            log_stall_diagnostics(
+                thread_idx, total_tasks_, idle_iterations, last_progress_count, StallDumpReport::Periodic
+            );
+        }
+        // Only the owner can time out a running core. P handles stalled
+        // dependencies and completion delivery even when every core is idle.
+        if (tracker.has_any_running_cores() && get_sys_cnt_aicpu() - last_progress_ts > scheduler_timeout_cycles) {
+            timeout_rc = handle_timeout_exit(thread_idx, header, runtime, idle_iterations, last_progress_count);
+            return true;
+        }
+        return false;
+    };
     while (true) {
         materializer_.observe_progress(observed_materialization, last_progress_ts);
         if (completed_.load(std::memory_order_acquire)) {
@@ -1492,7 +1517,7 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
             // iteration that enters the drain; retries appear as multiple bars).
             uint64_t drain_t0 = (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) ? get_sys_cnt_aicpu() : 0;
             uint64_t drain_stage_wall = 0;  // set by handle_drain_mode ONLY if this thread staged
-            handle_drain_mode(thread_idx, &drain_stage_wall);
+            const int32_t drain_staged_blocks = handle_drain_mode(thread_idx, &drain_stage_wall);
             // Record a Drain bar only when this thread actually did drain work (reached
             // stage_sync_start_cores). The many no-op entries — ack + availability-insufficient
             // reset or follower bail before stage_go — never stage, so they
@@ -1504,16 +1529,20 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
                 );
             }
 #else
-            handle_drain_mode(thread_idx);
+            const int32_t drain_staged_blocks = handle_drain_mode(thread_idx);
 #endif
+            if (made_progress || drain_staged_blocks > 0) {
+                note_progress();
+            } else if (check_idle()) {
+                break;
+            }
             continue;
         }
 
         // Phase 3 (dependency-only dummy / predicate-failed retirement) runs on
         // the resolution thread P, not here — see run_resolution_thread.
 
-        // Phase 4: MIX-strict-priority dispatch with phase-split and
-        // cross-thread idle gating. See dispatch_ready_tasks for the policy.
+        // Ready dispatch gives sync_start cohorts priority over regular work.
 #if SIMPLER_DFX
         uint64_t dispatch_t0 = (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) ? get_sys_cnt_aicpu() : 0;
 #endif
@@ -1601,59 +1630,9 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
 #endif
 
         if (made_progress) {
-            idle_iterations = 0;
-            last_progress_ts = get_sys_cnt_aicpu();
+            note_progress();
         } else {
-            // Polling: no deferred producer-release phase to drain on an idle pass.
-            idle_iterations++;
-
-            if (idle_iterations % FATAL_ERROR_CHECK_INTERVAL == 0) {
-                LoopAction action = check_idle_fatal_error(thread_idx, header, runtime);
-                if (action == LoopAction::BREAK_LOOP) break;
-            }
-
-            if (idle_iterations % STALL_LOG_INTERVAL == 0) {
-                log_stall_diagnostics(
-                    thread_idx, total_tasks_, idle_iterations, last_progress_count, StallDumpReport::Periodic
-                );
-            }
-            // Wall-clock budget gate, with two fatal-latch branches:
-            //
-            // 1. Self owns a RUNNING task — first-hand evidence the
-            //    dispatch is stuck. Latch.
-            // 2. No thread anywhere owns a RUNNING task AND tasks remain
-            //    unfinished — the system is in a pre-dispatch / WAIT-only
-            //    deadlock (e.g. dependency cycle). Ownerless idle threads
-            //    are the only observers; let this one latch on the global
-            //    evidence (`completed_tasks_ < total_tasks_` and
-            //    `no_thread_owns_running_task()`).
-            //
-            // Otherwise: a sibling thread owns a RUNNING task but hasn't
-            // hit its own budget yet (typical distributed startup-skew
-            // case) — refresh last_progress_ts and keep spinning. The
-            // STALL diagnostic above still fires periodically so
-            // observability is preserved.
-            if (get_sys_cnt_aicpu() - last_progress_ts > scheduler_timeout_cycles) {
-                bool self_owns = self_owns_running_task(thread_idx);
-                bool global_stuck = !self_owns && has_pending_work() && no_thread_owns_running_task();
-                if (self_owns || global_stuck) {
-                    // Latch the error + emergency_shutdown, then break to the
-                    // shared end-of-loop cleanup so the diagnostic buffers get
-                    // flushed to the host. An early return here would strand the
-                    // stuck task's already-dumped inputs and every completed
-                    // task's in/out records in the unflushed per-thread dump
-                    // buffer — exactly the state we need to triage the hang.
-                    timeout_rc = handle_timeout_exit(
-                        thread_idx, header, runtime, idle_iterations, last_progress_count
-#if SIMPLER_DFX
-                        ,
-                        chip_swimlane.sched_start_ts
-#endif
-                    );
-                    break;
-                }
-                last_progress_ts = get_sys_cnt_aicpu();
-            }
+            if (check_idle()) break;
             SPIN_WAIT_HINT();
 #if SIMPLER_DFX
             CYCLE_COUNT_LAP(chip_swimlane.sched_idle_cycle);

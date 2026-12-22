@@ -279,6 +279,7 @@ LoopAction SchedulerContext::check_running_cores_for_completion(
     auto &chip_swimlane = sched_chip_swimlane_[thread_idx];
 #endif
     CoreTracker &tracker = core_trackers_[thread_idx];
+    bool released_core = false;
     auto running_core_states = tracker.get_all_running_cores();
     while (running_core_states.has_value()) {
         int32_t bit_pos = running_core_states.pop_first();
@@ -420,6 +421,7 @@ LoopAction SchedulerContext::check_running_cores_for_completion(
         // 3. Update tracker bitmap
         bool is_idle = (core.running_reg_task_id == AICPU_TASK_INVALID);
         if (is_idle) {
+            released_core = true;
             tracker.change_core_state(bit_pos);       // Mark idle
             tracker.clear_pending_occupied(bit_pos);  // Idle safeguard: no payload to protect
         } else if (t.pending_freed && core.pending_reg_task_id == AICPU_TASK_INVALID) {
@@ -434,6 +436,7 @@ LoopAction SchedulerContext::check_running_cores_for_completion(
             made_progress = true;
         }
     }
+    if (released_core) publish_idle_cores(thread_idx);
     return LoopAction::NONE;
 }
 
@@ -572,22 +575,17 @@ SchedulerContext::SyncStartStageResult SchedulerContext::stage_sync_start_cores(
     return result;
 }
 
-void SchedulerContext::handle_drain_mode(
-    int32_t thread_idx, [[maybe_unused]] uint64_t *out_stage_wall_cycles, [[maybe_unused]] int32_t *out_staged_blocks
-) {
+int32_t SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]] uint64_t *out_stage_wall_cycles) {
 #if SIMPLER_DFX
     bool drain_prof = (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES && out_stage_wall_cycles != nullptr);
     uint64_t drain_acked_ts = 0;
 #endif
-#if SIMPLER_DFX
-    if (out_staged_blocks != nullptr) *out_staged_blocks = 0;
-#endif
     int32_t block_num;
     do {
-        if (is_completed()) return;
+        if (is_completed()) return 0;
         block_num = drain_state_.sync_start_pending.load(std::memory_order_acquire);
     } while (block_num < 0);
-    if (block_num == 0) return;
+    if (block_num == 0) return 0;
 
     uint32_t all_acked = (1u << active_sched_threads_) - 1;
     uint64_t drain_attempt = drain_state_.drain_attempt.load(std::memory_order_acquire);
@@ -597,16 +595,16 @@ void SchedulerContext::handle_drain_mode(
     for (int32_t child : {thread_idx * 2 + 1, thread_idx * 2 + 2}) {
         if (child >= active_sched_threads_) continue;
         while (drain_ack_tokens_[child].load(std::memory_order_acquire) != subtree_token) {
-            if (is_completed()) return;
-            if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt) return;
+            if (is_completed()) return 0;
+            if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt) return 0;
             SPIN_WAIT_HINT();
         }
     }
     drain_ack_tokens_[thread_idx].store(subtree_token, std::memory_order_release);
     if (thread_idx != 0) {
         while (drain_ack_tokens_[0].load(std::memory_order_acquire) != subtree_token) {
-            if (is_completed()) return;
-            if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt) return;
+            if (is_completed()) return 0;
+            if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt) return 0;
             SPIN_WAIT_HINT();
         }
     }
@@ -620,15 +618,15 @@ void SchedulerContext::handle_drain_mode(
         int32_t available = count_global_available(shape, slot_state->active_mask, /*include_pending=*/gated);
         if (available < block_num) {
             drain_state_.drain_attempt.store(sync_start_drain_next_attempt(drain_attempt), std::memory_order_release);
-            return;
+            return 0;
         }
         drain_state_.drain_running_staged.store(0, std::memory_order_relaxed);
         drain_state_.drain_stage_done_mask.store(0, std::memory_order_relaxed);
         drain_state_.drain_stage_go.store(1, std::memory_order_release);
     } else {
         while (drain_state_.drain_stage_go.load(std::memory_order_acquire) == 0) {
-            if (is_completed()) return;
-            if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt) return;
+            if (is_completed()) return 0;
+            if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt) return 0;
             SPIN_WAIT_HINT();
         }
     }
@@ -638,25 +636,25 @@ void SchedulerContext::handle_drain_mode(
 #endif
     SyncStartStageResult staged =
         stage_sync_start_cores(slot_state, block_num, thread_idx, gated, /*record_drain_phases=*/true);
-    if (staged.retired) return;  // The other drain participants observe completed_.
+    if (staged.retired) return 0;  // The other drain participants observe completed_.
 #if SIMPLER_DFX
     if (drain_prof && drain_acked_ts != 0) *out_stage_wall_cycles = get_sys_cnt_aicpu() - drain_acked_ts;
-    if (out_staged_blocks != nullptr) *out_staged_blocks = staged.staged_blocks;
 #endif
     drain_state_.drain_running_staged.fetch_add(staged.running_cores, std::memory_order_acq_rel);
     drain_state_.drain_stage_done_mask.fetch_or(1u << thread_idx, std::memory_order_release);
 
     if (!coordinator) {
         while (drain_state_.sync_start_pending.load(std::memory_order_acquire) != 0) {
-            if (is_completed()) return;
-            if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt) return;
+            if (is_completed()) return staged.staged_blocks;
+            if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt)
+                return staged.staged_blocks;
             SPIN_WAIT_HINT();
         }
-        return;
+        return staged.staged_blocks;
     }
 
     while ((drain_state_.drain_stage_done_mask.load(std::memory_order_acquire) & all_acked) != all_acked) {
-        if (is_completed()) return;
+        if (is_completed()) return staged.staged_blocks;
         SPIN_WAIT_HINT();
     }
     if (gated) {
@@ -677,4 +675,5 @@ void SchedulerContext::handle_drain_mode(
         sched_->propagate_dispatch_fanin(*slot_state);
     }
     SchedulerState::finish_early_sync_drain(*slot_state->payload);
+    return staged.staged_blocks;
 }

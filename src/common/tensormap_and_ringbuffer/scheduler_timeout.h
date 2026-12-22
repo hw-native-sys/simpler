@@ -14,11 +14,44 @@
 #include "runtime_status/scheduler_error.h"
 #include "shared_memory.h"
 
+// A scheduler that reached its idle deadline keeps polling while peers
+// are active. Once all have reported, each must confirm at a loop boundary
+// before dispatch stops. An owner still publishing a completion or starting
+// new work can withdraw its report and invalidate all confirmations.
+enum class IdleDecision { Poll, Confirm, Timeout };
+
+class IdleDeadlines {
+public:
+    void reset() { state_.store(0, std::memory_order_relaxed); }
+
+    void withdraw(int32_t owner) { state_.fetch_and(kReports & ~(1U << owner), std::memory_order_acq_rel); }
+
+    IdleDecision observe(int32_t owner, int32_t schedulers) {
+        const uint32_t bit = 1U << owner;
+        const uint32_t all = (1U << schedulers) - 1;
+        auto state = state_.load(std::memory_order_acquire);
+        if (!(state & bit)) state = state_.fetch_or(bit, std::memory_order_acq_rel) | bit;
+        while ((state & kReports) == all) {
+            const uint32_t confirmed = state | (bit << kShift);
+            if (confirmed == state || state_.compare_exchange_weak(state, confirmed, std::memory_order_acq_rel)) {
+                return (confirmed >> kShift) == all ? IdleDecision::Timeout : IdleDecision::Confirm;
+            }
+        }
+        return IdleDecision::Poll;
+    }
+
+private:
+    static constexpr unsigned kShift = 16;
+    static constexpr uint32_t kReports = (1U << kShift) - 1;
+    static_assert(PLATFORM_MAX_AICPU_THREADS <= kShift);
+    std::atomic<uint32_t> state_{0};
+};
+
 // Counts and task identity observed by a TMR scheduler at the no-progress deadline.
 struct StallClassification {
     int32_t detail;          // SIMPLER_STALL_DETAIL_*
-    int32_t cnt_running;     // tasks observed RUNNING (on a core)
-    int32_t cnt_ready;       // fanin-satisfied but not dispatched
+    int32_t cnt_running;     // tasks observed RUNNING on the reporter's cores
+    int32_t cnt_ready;       // other fanin-satisfied tasks, possibly running on a peer
     int32_t cnt_waiting;     // still waiting on fanin
     int32_t cnt_async_wait;  // all AICore subtasks finished, deferred completion pending
     int32_t completed;       // completed_tasks_ snapshot

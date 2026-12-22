@@ -82,9 +82,9 @@ public:
         return testing::internal::GetCapturedStderr();
     }
 
-    static std::string shutdown_dump(SchedulerContext &context) {
+    static std::string shutdown_dump(SchedulerContext &context, int owner) {
         testing::internal::CaptureStderr();
-        context.log_shutdown_stall_snapshot(0, 42, 0, "scheduler_timeout");
+        context.log_shutdown_stall_snapshot(owner, 42, 0, "scheduler_timeout");
         return testing::internal::GetCapturedStderr();
     }
 
@@ -347,12 +347,22 @@ TEST_F(SchedulerDispatchDiagnostics, OwnerRecordsDoNotReadOtherOwnersOrTaskPoint
     EXPECT_EQ(MixAdmissionTestPeer::owned_dump(*context, 2, StallDumpReport::Shutdown), "");
 }
 
-TEST_F(SchedulerDispatchDiagnostics, CrossOwnerShutdownScanDoesNotEmitOwnerLocalRecords) {
+TEST_F(SchedulerDispatchDiagnostics, ShutdownSnapshotOnlyInspectsTheReportingScheduler) {
+    orch->begin_scope();
+    const TaskId running = submit();
+    MixAdmissionTestPeer::dispatch(*context);
+    ASSERT_EQ(core().running_slot_state, slot(running));
     MixAdmissionTestPeer::seed_other_owner(*context);
-    const std::string records = MixAdmissionTestPeer::shutdown_dump(*context);
-    EXPECT_NE(records.find("thread=1"), std::string::npos);
+    const std::string records = MixAdmissionTestPeer::shutdown_dump(*context, 0);
+    EXPECT_NE(records.find("scan_running=1"), std::string::npos);
+    EXPECT_EQ(records.find("thread=1"), std::string::npos);
     EXPECT_EQ(records.find("publication_records=owner_local"), std::string::npos);
     EXPECT_EQ(records.find("SLOT core="), std::string::npos);
+    const std::string other = MixAdmissionTestPeer::shutdown_dump(*context, 1);
+    EXPECT_NE(other.find("scan_running=0"), std::string::npos);
+    EXPECT_EQ(other.find("thread=0"), std::string::npos);
+    finish();
+    orch->end_scope();
 }
 
 TEST_F(SchedulerDispatchDiagnostics, TimeoutWinnerPublishesOwnerRecordsAndLatchesErrorOnce) {

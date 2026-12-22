@@ -210,8 +210,10 @@ verdict plus locators, so you rarely need the device log:
 
 The TMR counters determine the dominant observation: priority is
 `running > ready > async_wait > waiting > orch not done`. `running` counts logical
-tasks with observed AICore ownership, not all execution engines. `ready` excludes
-the all-FIN deferred-completion phase; it is not a ready-queue occupancy count.
+tasks running on the reporting scheduler's cores. During concurrent orchestration,
+TMR skips other tasks because their ring slots can be reused. After final graph
+publication, `ready` counts the remaining fanin-satisfied tasks except those
+in the all-FIN deferred-completion phase. It can include tasks running on peers.
 With no running or ready work, `async_wait>0` is S6 even when downstream tasks
 still wait on dependencies. S1 and S3 retain priority in mixed snapshots; the
 separate `async_wait` count remains visible.
@@ -352,7 +354,7 @@ runtime reads only the compiled tables. Unknown reports retain their value.
 
 - Public runtime and Host status values: `src/common/runtime_status/error_codes.h`
 - Host print site: `.../host/runtime_maker.cpp` (`copy_back_run_outputs_impl`)
-- Sub-class logic: `.../runtime/scheduler/scheduler_cold_path.cpp` (`classify_stall_reason`)
+- Sub-class logic: `src/common/tensormap_and_ringbuffer/aicpu/scheduler_failure.cpp` (`classify_stall_reason`)
 - End-to-end negative tests: `tests/st/runtime_fatal_codes/`
 - Onboard `507018` mechanism triage + device logs: [`running-onboard.md`](../../.claude/rules/running-onboard.md)
 - Timeout defaults: [`local-timeout-defaults.md`](local-timeout-defaults.md)
