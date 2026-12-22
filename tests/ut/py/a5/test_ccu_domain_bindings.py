@@ -23,9 +23,11 @@ from simpler.task_interface import CallConfig, ChipCallable, CommDomainHandle, T
 from simpler.worker import CallableHandle, Worker, _RunResources
 
 
-def worker():
+def worker(ids=(0, 1, 2)):
     owner = SimpleNamespace(
         level=3,
+        _next_level_slot=ids.index,
+        _next_level_id=ids.__getitem__,
         _config={"platform": "a5"},
         _building_run_resources=_RunResources(),
         _resolve_handle=lambda *a, **k: SimpleNamespace(
@@ -227,8 +229,9 @@ def attach_native_registration(owner, control):
 
 
 def test_registration_contacts_only_target_and_preserves_full_domain_topology():
-    owner = worker()
+    owner = worker(ids=(7, 13, 25))
     dom = domain()
+    dom.workers = (25, 7)
     observed = []
 
     def control(_kind, rank, _command, payload, _timeout):
@@ -241,8 +244,9 @@ def test_registration_contacts_only_target_and_preserves_full_domain_topology():
         return reply
 
     attach_native_registration(owner, control)
-    result = Worker._register_domain_ccu(cast(Worker, owner), dom, b"a" * 32, 0, 0)
-    assert result == 12
+    target = cast(CallableHandle, SimpleNamespace(digest=b"a" * 32))
+    result = Worker._get_or_register_domain_ccu(cast(Worker, owner), dom, target, ccu_id=0, worker=7)
+    assert (result.worker, result.registration_id) == (7, 12)
     assert observed == [(0, 100, (2, 0), 1, 0)]
 
 

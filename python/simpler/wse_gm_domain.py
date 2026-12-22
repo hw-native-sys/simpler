@@ -57,13 +57,16 @@ def _capture(worker, members, bindings, retain):
     members = tuple(members)
     if any(isinstance(member, bool) for member in members):
         raise ValueError("GM member Worker IDs must be integers, not bools")
-    members = tuple(operator.index(member) for member in members)
+    members = tuple(worker._next_level_slot(member) for member in members)
     if not members or len(set(members)) != len(members) or any(m < 0 or m >= len(ids) for m in members):
         raise ValueError("GM bindings require unique local L3 member Worker IDs")
     if not isinstance(bindings, dict) or not bindings:
         raise ValueError("GM bindings must be a nonempty name-to-source mapping")
     page = os.sysconf("SC_PAGE_SIZE")
-    homes = {child: worker.device_memory(worker_id=child).get_base_addr(memory="global") for child in members}
+    homes = {
+        child: worker.device_memory(worker_id=worker._next_level_id(child)).get_base_addr(memory="global")
+        for child in members
+    }
     normalized = []
     for name, binding in bindings.items():
         if not isinstance(name, str) or not name or not isinstance(binding, dict):
@@ -101,7 +104,7 @@ def _capture(worker, members, bindings, retain):
             root = worker._child_alloc.get(home.identity)
             if root is None:
                 raise ValueError("GM source was revoked")
-            source_ref = (root.identity, root.owner_worker_id, offset, root.nbytes)
+            source_ref = (root.identity, root._owner_slot, offset, root.nbytes)
         normalized.append((name, ids[child], offset, extent, readers, source_ref, int(source.dtype), shape, strides))
     config = DomainConfig(
         members=members,
@@ -189,7 +192,7 @@ def bind_domain(worker, *, name, members, bindings, retain_after_run, reuse):
                         f"L{worker.level}",
                         generation=int(identity.generation),
                         access=AccessMode.READ,
-                        owner_worker_id=child,
+                        owner_worker_id=worker._next_level_id(child),
                     )
                     contexts[child].buffers[buffer_name] = alias
                     contexts[child].actual_window_size += extent
@@ -206,6 +209,7 @@ def bind_domain(worker, *, name, members, bindings, retain_after_run, reuse):
             )
             handle.buffers = tuple(GlobalDomainBuffer(n, size) for n, _d, _o, size, *_rest in sources)
             handle.mapping_size = sum(record[3] for record in sources)
+            worker._publish_domain_ids(handle)
             handle._config = config
             handle._allocation_pending = False
             return handle

@@ -104,51 +104,54 @@ class TestCommittedDeviceMemory:
         ],
     )
     def test_l3_memory_is_bound_to_its_child_rank(self, platform, runtime, transport, require_mpi):
-        from simpler.worker import Worker
+        from simpler import Worker, WorkerSpec
 
         if transport != "mailbox":
             require_mpi(native=True, default_mpich=True)
 
+        _sim_binaries(platform, runtime)
+        spec = WorkerSpec(
+            3,
+            children=[
+                WorkerSpec(2, name="first", worker_id=25, device_id=3),
+                WorkerSpec(2, name="second", worker_id=7, device_id=1),
+            ],
+        )
         with (
-            Worker(
-                level=3,
-                l2_transport=transport,
-                device_ids=[3, 1],
-                num_sub_workers=0,
-                platform=platform,
-                runtime=runtime,
-            ) as worker,
+            Worker(spec, transport=transport or "auto", platform=platform, runtime=runtime) as worker,
             _make_l2_worker(platform, runtime) as other,
         ):
             worker.init()
             other.init()
             with pytest.raises(TypeError, match="worker_id"):
                 worker.device_memory()
-            with pytest.raises(IndexError):
-                worker.device_memory(worker_id=3)
+            with pytest.raises(ValueError, match="unknown NEXT_LEVEL"):
+                worker.device_memory(worker_id=0)
+            with pytest.raises(ValueError, match="direct worker child"):
+                worker.device_memory(worker_id=spec.resolve()["first"])
 
-            first = worker.device_memory(worker_id=0)
-            second = worker.device_memory(worker_id=1)
+            first = worker.device_memory(worker_id=worker.topology["first"])
+            second = worker.device_memory(worker_id=7)
             empty = second.malloc(nbytes=0)
             assert empty.nbytes == 0
             second.free(empty)
-            baseline = [worker.committed_device_memory(i) for i in (0, 1)]
+            baseline = [worker.committed_device_memory(i) for i in (25, 7)]
             handle = first.malloc(nbytes=13)
-            assert handle.nbytes == 13
-            assert worker.committed_device_memory(0) >= baseline[0] + 13
-            assert worker.committed_device_memory(1) == baseline[1]
+            assert handle.nbytes == 13 and handle.owner_worker_id == 25
+            assert worker.committed_device_memory(25) >= baseline[0] + 13
+            assert worker.committed_device_memory(7) == baseline[1]
 
             def check_accounting(orch, _args, _config):
                 from simpler.task_interface import DataType
 
-                scratch = orch.alloc_child_tensor(1, (4,), DataType.FLOAT32)
-                assert scratch.nbytes == 16
+                scratch = orch.alloc_child_tensor(7, (4,), DataType.FLOAT32)
+                assert scratch.nbytes == 16 and scratch.owner_worker_id == 7
                 second.free(scratch)
-                for rank in (0, 1):
-                    assert orch.committed_device_memory(rank) == worker.committed_device_memory(rank)
+                for child in orch.topology.workers:
+                    assert orch.committed_device_memory(child) == worker.committed_device_memory(child.worker_id)
 
             worker.run(check_accounting)
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError, match="belongs to worker_id 25, selected worker_id 7"):
                 second.free(handle)
             with pytest.raises(ValueError):
                 other.device_memory().free(handle)
@@ -162,10 +165,10 @@ class TestCommittedDeviceMemory:
             with pytest.raises(ValueError):
                 worker.copy_to(handle, host, dst_offset=10)
             worker.release_buffer(host)
-            first.free(handle)
+            worker.device_memory(worker_id=handle.owner_worker_id).free(handle)
             with pytest.raises(ValueError):
                 first.free(handle)
-            assert worker.committed_device_memory(0) == baseline[0]
+            assert worker.committed_device_memory(25) == baseline[0]
 
     def test_l3_raises_not_implemented(self):
         from simpler.worker import Worker

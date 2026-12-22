@@ -92,27 +92,29 @@ For an explicit peer import, the two ranks must share a POSIX shared
 memory namespace. The owner exports a named mapping and only the owner
 unlinks it. Ordinary Host task arguments keep using the FD path above.
 
-The following example assumes that `reader` is a registered `RemoteCallable`
-on worker 1 that consumes one float. Worker 0 owns the allocation.
+Both selection and ownership use logical IDs within the parent. Here the
+L4 declares `prefill` with ID 25 and `decode` with ID 7. The former owns
+the allocation. The latter runs `reader`, a registered `RemoteCallable`
+that consumes one float.
 
 ```python
 import ctypes
 
 from simpler.task_interface import DataType, RemoteTensorRef, TaskArgs, TensorArgType
 
-buf = l4.remote_malloc(worker=0, nbytes=4096)
+buf = l4.remote_malloc(worker=l4.topology["prefill"], nbytes=4096)
 try:
     l4.remote_copy_to(buf, ctypes.c_float(42), 4, offset=2052)
     window = l4.remote_export(buf, offset=2048, nbytes=2048, access="read")
-    peer = l4.remote_import(window, worker=1)
+    peer = l4.remote_import(window, worker=l4.topology["decode"])
     try:
-        assert (peer.worker_id, peer.owner_worker_id) == (1, 0)
+        assert (peer.worker_id, peer.owner_worker_id) == (7, 25)
         args = TaskArgs()
         view = RemoteTensorRef(peer, offset=4, shape=(1,), dtype=DataType.FLOAT32)
         args.add_tensor(view, TensorArgType.INPUT)
 
         def submit(orch, _args, cfg):
-            orch.submit_next_level(reader, args, cfg, worker=1)
+            orch.submit_next_level(reader, args, cfg, worker=peer.worker_id)
 
         l4.run(submit)
         l4.run(submit)
@@ -130,7 +132,7 @@ read access, `OUTPUT` and `OUTPUT_EXISTING` need write access, and `INOUT`
 and `NO_DEP` need both. For grouped submissions the parent checks every
 handle against its target before publishing the group.
 
-On worker 1, `args.tensor(0).buffer` spans the 2048-byte window. A new
+On worker 7, `args.tensor(0).buffer` spans the 2048-byte window. A new
 view at byte offset zero starts at owner byte 2048. Re-slicing and
 forwarding preserve the access granted at import, so adding this tensor
 as an `INOUT` argument or extending a view past the window raises

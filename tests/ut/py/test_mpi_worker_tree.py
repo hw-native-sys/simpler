@@ -69,7 +69,8 @@ def test_recursive_runtime_manifest_preserves_names_and_logical_ids():
     assert (cpu.kind, cpu.level, cpu.worker_id) == ("sub", 4, 7)
 
 
-def test_compact_l3_subworker_ids_follow_local_devices():
+@pytest.mark.parametrize("first, second", [(25, 7), (1, 0)])
+def test_compact_l3_subworker_ids_follow_local_devices(first, second):
     topology = MpiDirectTopology.from_dict(
         {
             "executor_ranks": [
@@ -80,10 +81,29 @@ def test_compact_l3_subworker_ids_follow_local_devices():
                     "platform": "a2a3sim",
                     "device_ids": [3, 1],
                     "num_sub_workers": 2,
-                }
+                    "logical_id": first,
+                    "declaration_index": 1,
+                },
+                {
+                    "rank": 2,
+                    "worker_id": 1,
+                    "host": "localhost",
+                    "platform": "a2a3sim",
+                    "device_ids": [2],
+                    "logical_id": second,
+                    "declaration_index": 0,
+                },
             ]
         }
     )
+    tree = topology.worker_topology()
+    assert [child.worker_id for child in tree.workers] == [second, first]
+    plan = WorkerPlan.from_topology(tree, {})
+    assert [child.child_id for child in plan.workers] == [first, second]
+    with Worker(level=4) as worker:
+        worker._set_worker_plan(plan)
+        assert worker._next_level_slot(second) == worker._next_level_slot(tree.workers[0]) == 1
+        assert worker._next_level_slot(first) == worker._next_level_slot(tree.workers[1]) == 0
     assert [child.worker_id for child in topology.worker_topology(1).subworkers] == [2, 3]
 
 

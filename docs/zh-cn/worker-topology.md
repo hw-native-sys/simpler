@@ -86,8 +86,6 @@ assert nested["decode"] is not tree["decode"]
 
 ## 启动和关闭整棵树
 
-拓扑在构造时就能显示稀疏逻辑 ID。计算节点的注册、提交和资源接口仍按连续下标寻址。通过这些接口执行任务时，请给计算节点使用从 0 开始的连续 ID。SubWorker 可以使用显式指定的稀疏 ID。
-
 `Worker(spec)` 只解析一次声明。根节点运行在应用进程中，显式填写的根地址必须属于本机。启动前就能从 `worker.spec` 读取原始声明，从 `worker.topology` 查询实际放置。构造后拓扑固定。需要调整树结构时，用新声明创建另一个 Worker。
 
 ```python
@@ -119,3 +117,31 @@ with Worker(pod, platform="a2a3sim", transport="mailbox") as worker:
 使用 Direct MPI 时，`startup_artifacts` 接收 `simpler.startup_artifacts` 中的 `StartupArtifactSpec` 对象序列，`startup_hook` 接收 `simpler.startup_preparation` 中的 `NodeStartupHook`。每个非根调度节点先安装归档，再执行一次准备函数。根节点、芯片和 SubWorker 跳过准备。准备函数可返回带 `close()` 方法的对象，用于释放资源。
 
 使用 Direct MPI 时，`worker.init()` 启动内部 Supervisor，由它拉起所有非根 rank 并协调启动和清理。应用进程持有根 Worker，在合并后的通信域中担任 rank 0。
+
+## 选择子节点和复用资源
+
+逻辑 ID 的作用范围是同一父节点下的同类子节点。选择设备、分配远端内存或提交任务时，可以传入 `worker.topology` 中的直属子节点或它的逻辑 ID。编排函数内用 `orch.topology` 查询当前调度节点的子树。来自另一次解析、另一棵树或其他父节点的节点对象即使编号相同也不能混用。组发时目标与参数按传入顺序逐项配对。
+
+### 根据 Buffer 的所有者重新选卡
+
+`Buffer.owner_worker_id` 给出分配设备在当前 L3 下的逻辑 ID。示例中第一个声明的节点 ID 为 25，对应 3 号卡。ID 为 7 的节点对应 1 号卡。传入 0 或 1 都会被拒绝。
+
+```python
+local_stage = WorkerSpec(3, children=[
+    WorkerSpec(2, name="first", worker_id=25, device_id=3),
+    WorkerSpec(2, name="second", worker_id=7, device_id=1),
+])
+with Worker(local_stage, platform="a2a3sim", transport="mailbox") as l3:
+    l3.init()
+    buf = l3.device_memory(worker_id=l3.topology["first"]).malloc(64)
+    try:
+        assert buf.owner_worker_id == 25
+    finally:
+        l3.device_memory(worker_id=buf.owner_worker_id).free(buf)
+```
+
+[Direct MPI 导入窗口](direct-mpi.md#l3-buffer)的使用者和所有者可以不同。导入句柄的 `worker_id` 指向使用映射的子节点，`owner_worker_id` 仍指向原始分配者。知道逻辑 ID 不会获得访问另一棵树中分配的权限。
+
+### 指定通信域内的 rank 顺序
+
+[`orch.allocate_domain()`](../comm-domain.md) 沿用编排接口。L3 使用 L2 逻辑 ID，上例传入 `members=[25, 7]` 时，域内 rank 0 对应 3 号卡，rank 1 对应 1 号卡。L4 使用 L3 与 L2 的逻辑 ID 对。前面的双机示例传入 `members=[(25, 1), (7, 1)]` 时，依次对应全局设备序号 3 和 1。跨次运行复用通信域时，域内 rank 保持传入顺序，不受 MPI 启动顺序影响。

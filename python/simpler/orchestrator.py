@@ -73,6 +73,7 @@ from .task_interface import (
     _validate_remote_sidecar_access,
     get_element_size,
 )
+from .worker_spec import WorkerTopology
 from .workspace_config import WorkspaceEngines
 
 
@@ -186,6 +187,7 @@ def _reject_device_args(args: object, *, kind: str) -> None:
 
 
 def _remote_data_eligible_worker_ids(
+    parent: Any,
     remote_sidecar: _RemoteTaskArgsSidecar | None,
     callable_worker_ids: tuple[int, ...],
     target: int,
@@ -201,13 +203,14 @@ def _remote_data_eligible_worker_ids(
         desc = tensor_sidecar.desc
         if RemoteAddressSpace(int(desc.address_space)) == RemoteAddressSpace.HOST_INLINE:
             continue
-        handle = getattr(tensor_sidecar, "handle", None)
-        consumable_worker_id = int(getattr(handle, "worker_id", desc.owner_worker_id))
-        allowed.intersection_update({consumable_worker_id})
+        handle = tensor_sidecar.handle
+        consumer_slot = handle._worker_slot if handle is not None else desc.owner_worker_id
+        allowed.intersection_update({consumer_slot})
 
     final_worker_ids = [worker_id for worker_id in worker_ids if worker_id in allowed]
     if target not in allowed:
-        raise ValueError(f"remote tensor sidecars leave no eligible remote worker for target {target}")
+        public_id = parent._next_level_id(target) if parent is not None else target
+        raise ValueError(f"remote tensor sidecars leave no eligible remote worker for target {public_id}")
     return final_worker_ids
 
 
@@ -378,6 +381,21 @@ class Orchestrator:
         # scope can vouch for a slice, even after the same offset is reused.
         self._heap_scopes: list[dict[int, tuple[Buffer, BufferDescriptor]]] = []
 
+    @property
+    def topology(self) -> WorkerTopology:
+        """The current scheduler's subtree, including its direct child selectors."""
+        if self._worker is None:
+            raise RuntimeError("topology requires an owning Worker")
+        return self._worker.topology
+
+    def _next_level_slot(self, value: int | WorkerTopology, *, argument: str = "worker_id") -> int:
+        if isinstance(value, WorkerTopology):
+            value = self.topology._target_id(value, "worker")
+        key = _require_worker_id(value, argument=argument)
+        if self._worker is None or getattr(self._worker, "_next_level_slots", None) is None:
+            return key
+        return self._worker._next_level_slot(key)
+
     def _expected_next_level_namespace(self) -> str | None:
         if self._worker is None:
             return None
@@ -423,22 +441,21 @@ class Orchestrator:
         args: TaskArgs,
         config: CallConfig | None = None,
         *,
-        worker: int,
+        worker: int | WorkerTopology,
         ccu_bindings=None,
         completion: TaskCompletion | None = None,
     ) -> TaskHandle:
         """Submit a NEXT_LEVEL task by registered callable handle.
 
         ``callable_handle`` must be returned by ``Worker.register``. Tags inside ``args`` drive deps.
-        ``worker`` is the exact stable NEXT_LEVEL worker id that runs the
-        task. For L3 chip dispatch, these are the existing chip worker ids.
+        ``worker`` selects a direct compute child by logical ID or topology node.
         ``ccu_bindings`` is a sequence of domain registration handles used by this rank.
         Bindings are explicit; scalar arguments do not select a communication domain.
         Returns an opaque ``TaskHandle`` accepted by ``TaskArgs.add_dep`` or
         ``TaskArgs.add_dep_wait`` during the same orchestration run.
         Pass a fresh ``TaskCompletion`` to observe this task before the run ends.
         """
-        cpp_worker_id = _require_worker_id(worker, argument="worker")
+        cpp_worker_id = self._next_level_slot(worker, argument="worker")
         api = "Orchestrator.submit_next_level"
         _check_domain_initializer_context(self._worker, api)
         cfg = config if config is not None else CallConfig()
@@ -498,7 +515,7 @@ class Orchestrator:
                 remote_sidecar = worker._prepare_buffer_references(c_args, remote_sidecar, cpp_worker_id)
                 c_args = worker._bind_fixed_storage_references(c_args)
             final_worker_ids = (
-                _remote_data_eligible_worker_ids(remote_sidecar, eligible_worker_ids, cpp_worker_id)
+                _remote_data_eligible_worker_ids(self._worker, remote_sidecar, eligible_worker_ids, cpp_worker_id)
                 if remote_sidecar is not None
                 else list(eligible_worker_ids)
             )
@@ -559,10 +576,11 @@ class Orchestrator:
                 continue
             row = []
             for rank, target in enumerate(workers):
-                ctx = domain.contexts.get(target)
+                worker_id = self._worker._next_level_id(target) if self._worker is not None else target
+                ctx = domain.contexts.get(worker_id)
                 if ctx is None or not ctx.device_ctx:
                     raise ValueError(
-                        f"SpmdTaskArgs rank {rank}, worker {target}: no device context in domain {domain.name!r}"
+                        f"SpmdTaskArgs rank {rank}, worker {worker_id}: no device context in domain {domain.name!r}"
                     )
                 row.append(ctx.device_ctx)
             contexts.append(row)
@@ -577,7 +595,7 @@ class Orchestrator:
         args_list: list[TaskArgs] | SpmdTaskArgs,
         config: CallConfig | None = None,
         *,
-        workers: list,
+        workers: Sequence[int | WorkerTopology],
         ccu_bindings=None,
     ) -> TaskHandle:
         """Submit one group DAG node from a list of TaskArgs or a CHIP template.
@@ -587,9 +605,8 @@ class Orchestrator:
         L3-to-L2 submissions, including nested L3s. The full group must pass
         the same validation as an explicit list before it can be published.
 
-        ``workers`` contains the exact stable NEXT_LEVEL worker id for each
-        member. For L3 chip dispatch, these are the existing chip worker ids.
-        Each worker executes the corresponding entry in ``args_list``.
+        ``workers`` contains the direct compute node or logical ID for each
+        member. Each worker executes the corresponding entry in ``args_list``.
         ``ccu_bindings`` is either a common sequence of domain registration handles or
         a mapping from every submitted worker id to its own sequence (possibly empty).
         Only listed missions launch; algorithm participation is the caller's responsibility.
@@ -603,7 +620,7 @@ class Orchestrator:
         """
         _check_domain_initializer_context(self._worker, "Orchestrator.submit_next_level_group")
         cfg = config if config is not None else CallConfig()
-        worker_ids = [_require_worker_id(value, argument="workers entries") for value in workers]
+        worker_ids = [self._next_level_slot(value, argument="workers entries") for value in workers]
         template = args_list if isinstance(args_list, SpmdTaskArgs) else None
         if not isinstance(args_list, SpmdTaskArgs) and len(worker_ids) != len(args_list):
             raise ValueError("workers length must match args_list length")
@@ -667,6 +684,7 @@ class Orchestrator:
         worker_id_sets = (
             [
                 _remote_data_eligible_worker_ids(
+                    self._worker,
                     remote_sidecar,
                     eligible_worker_ids if target_namespace == "REMOTE_TASK_DISPATCHER" else (worker_id,),
                     worker_id,
@@ -714,6 +732,7 @@ class Orchestrator:
                 if remote_sidecars is not None:
                     remote_sidecars[index] = prepared
                     worker_id_sets[index] = _remote_data_eligible_worker_ids(
+                        self._worker,
                         prepared,
                         eligible_worker_ids if target_namespace == "REMOTE_TASK_DISPATCHER" else (worker_ids[index],),
                         worker_ids[index],
@@ -753,7 +772,7 @@ class Orchestrator:
         callable_handle: Any,
         args: TaskArgs | None = None,
         *,
-        worker: int | None = None,
+        worker: int | WorkerTopology | None = None,
         completion: TaskCompletion | None = None,
     ):
         """Submit a SUB task by registered callable handle.
@@ -774,7 +793,9 @@ class Orchestrator:
             worker=self._worker,
             expected_namespace="LOCAL_PYTHON",
         )
-        if worker is not None:
+        if isinstance(worker, WorkerTopology):
+            worker = self.topology._target_id(worker, "sub")
+        elif worker is not None:
             worker = _require_worker_id(worker, argument="worker", role="SUB")
         if eligible:
             if worker is None and len(eligible) == 1:
@@ -1107,12 +1128,14 @@ class Orchestrator:
             with self._worker._registry_lock:
                 self._worker._buffers.pop(host.identity, None)
 
-    def create_worker_chip_region(self, *, worker_id: int, payload_bytes: int, counter_bytes: int):
+    def create_worker_chip_region(self, *, worker_id: int | WorkerTopology, payload_bytes: int, counter_bytes: int):
         """Create an L3-L2 communication region on one NEXT_LEVEL chip worker."""
         if self._worker is None:
             raise RuntimeError("create_worker_chip_region requires an Orchestrator bound to a Worker")
         with self._control_admission("create_worker_chip_region"):
-            return self._worker._create_worker_chip_region(int(worker_id), int(payload_bytes), int(counter_bytes))
+            return self._worker._create_worker_chip_region(
+                self._next_level_slot(worker_id), int(payload_bytes), int(counter_bytes)
+            )
 
     def create_worker_chip_queue(
         self, *, worker_id: object, depth: object, input_arena_bytes: object, output_arena_bytes: object
@@ -1186,16 +1209,16 @@ class Orchestrator:
         """
         return direct_control(self._worker, self._o, f"Orchestrator.{api}")
 
-    def committed_device_memory(self, worker_id: int) -> int:
+    def committed_device_memory(self, worker_id: int | WorkerTopology) -> int:
         """Total device HBM (bytes) committed by next-level worker *worker_id*'s ``MemoryAllocator``.
 
         The query goes to the chip outside the task queue. Order it with other
         direct controls so it cannot sample allocations halfway through a run.
         """
         with self._control_admission("committed_device_memory"):
-            return int(self._o.committed_device_memory(int(worker_id)))
+            return int(self._o.committed_device_memory(self._next_level_slot(worker_id)))
 
-    def flush_diagnostics(self, worker_id: int, timeout_s: float) -> tuple[int, int, int, int]:
+    def flush_diagnostics(self, worker_id: int | WorkerTopology, timeout_s: float) -> tuple[int, int, int, int]:
         """Publish every diagnostic run next-level worker *worker_id* has closed.
 
         The barrier behind `Worker.flush_diagnostics()` and `Worker.close()`:
@@ -1213,20 +1236,20 @@ class Orchestrator:
         it takes the same admission.
         """
         with self._control_admission("flush_diagnostics"):
-            return self._o.flush_diagnostics(int(worker_id), float(timeout_s))
+            return self._o.flush_diagnostics(self._next_level_slot(worker_id), float(timeout_s))
 
-    def device_memory_info(self, worker_id: int) -> DeviceMemoryInfo:
+    def device_memory_info(self, worker_id: int | WorkerTopology) -> DeviceMemoryInfo:
         """Device-wide ACL_HBM_MEM free/total byte snapshot for *worker_id*."""
         with self._control_admission("device_memory_info"):
-            return self._o.device_memory_info(int(worker_id))
+            return self._o.device_memory_info(self._next_level_slot(worker_id))
 
     def alloc_child_tensor(
-        self, worker_id: int, shapes: tuple[int, ...], dtype: DataType, *, exportable: bool = False
+        self, worker_id: int | WorkerTopology, shapes: tuple[int, ...], dtype: DataType, *, exportable: bool = False
     ) -> Buffer:
         """Allocate a caller-owned device buffer for a tensor on a next-level chip."""
         if self._worker is None:
             raise RuntimeError("orch.alloc_child_tensor requires a Worker context")
-        rank = int(worker_id)
+        rank = self._next_level_slot(worker_id)
         nbytes = get_element_size(dtype)
         for extent in shapes:
             dim = int(extent)

@@ -15,6 +15,12 @@ The examples below use the level-based constructor.
   An L4 declares all its children in `deployment`, including those on
   the controller host. That L4 cannot also call `add_worker()`.
 
+When attaching to an explicit MPI topology, pass each child's `logical_id`
+to `register(workers=...)` and task submissions. For example, if executor
+slots 0 and 1 have logical IDs 1 and 0, `worker=0` selects the second child.
+To keep targeting the first child, pass `worker=1` or its topology node.
+When `logical_id` is omitted, it defaults to the executor's `worker_id`.
+
 ## Compose a local tree
 
 ```python

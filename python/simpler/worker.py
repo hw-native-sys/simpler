@@ -1045,6 +1045,25 @@ class RemoteCallable:
         return self.target.split(":", 1)[1]
 
 
+def _publish_l4_members(domain: CommDomainHandle | GlobalCommDomainView, plan: WorkerPlan) -> None:
+    """Use the same logical member coordinates on the controller and its L3s."""
+    nodes = plan.workers
+    chips = tuple(node.workers for node in nodes)
+    domain.members = tuple(
+        replace(
+            member,
+            node_worker_id=nodes[member.node_worker_id].child_id,
+            local_worker_id=chips[member.node_worker_id][member.local_worker_id].child_id,
+        )
+        for member in domain.members
+    )
+    domain.attachments = tuple(
+        replace(row, node_worker_id=nodes[row.node_worker_id].child_id) for row in domain.attachments
+    )
+    if isinstance(domain, GlobalCommDomainView):
+        domain.contexts = {domain.members[ctx.domain_rank].local_worker_id: ctx for ctx in domain.contexts.values()}
+
+
 def _validate_global_device_ranks(label: str, global_device_ranks: tuple[int, ...], device_count: int) -> None:
     """One rank per local device, unique and non-negative."""
     if global_device_ranks and len(global_device_ranks) != device_count:
@@ -5471,7 +5490,9 @@ class _RemoteBufferBinding(NamedTuple):
     """Immutable transport identity, retained through deferred release."""
 
     session_id: int
+    worker_slot: int
     worker_id: int
+    owner_worker_id: int
     import_id: int
     access_flags: int
     ub_ldst_va: int
@@ -6415,7 +6436,7 @@ class _DeviceAllocations:
         """Make ``snapshot`` nameable by an operand. It must be a Buffer no caller can still reach,
         so that neither form can drift from the descriptor registered here."""
         self._snapshots[snapshot.identity] = snapshot
-        self._table.insert(snapshot.to_descriptor(), int(snapshot.owner_worker_id))
+        self._table.insert(snapshot.to_descriptor(), snapshot._owner_slot)
 
     def revoke(self, identity: CanonicalIdentity) -> None:
         """Drop one allocation; an identity that is not registered is left alone."""
@@ -6644,8 +6665,32 @@ class Worker:
                 raise RuntimeError("an external MPI session requires a new Worker")
             if self._worker_plan is not None or self._mpi_direct_session is not None or self._topology_parent:
                 raise ValueError("cannot replace an existing Worker topology")
-            self._worker_plan = plan
+            self._install_worker_plan(plan)
             self._use_default_l3_mpi = False
+
+    def _install_worker_plan(self, plan: WorkerPlan | None) -> None:
+        self._worker_plan = plan
+        ids = tuple(child.child_id for child in plan.workers) if plan and plan.topology.level >= 3 else None
+        self._next_level_ids = ids or ()
+        self._next_level_slots = {key: slot for slot, key in enumerate(ids)} if ids is not None else None
+
+    def _next_level_id(self, slot: int) -> int:
+        """Return the logical owner ID for a native compute slot."""
+        return self._next_level_ids[slot] if self._next_level_ids else slot
+
+    def _next_level_slot(self, worker_id: int | WorkerTopology) -> int:
+        """Resolve one public compute target before entering the native API."""
+        if isinstance(worker_id, WorkerTopology):
+            worker_id = self.topology._target_id(worker_id, "worker")
+        if isinstance(worker_id, bool):
+            raise TypeError("expected an integer NEXT_LEVEL worker id")
+        key = operator.index(worker_id)
+        if self._next_level_slots is None:
+            return key
+        try:
+            return self._next_level_slots[key]
+        except KeyError:
+            raise ValueError(f"unknown NEXT_LEVEL Worker ID {key}") from None
 
     def _initialize_plan(self, plan: WorkerPlan, mode: LaunchMode) -> None:
         """Build scheduler owners without resolving a subtree as a new root."""
@@ -6677,7 +6722,7 @@ class Worker:
     def _initialize(  # noqa: PLR0915 -- one owner state for every Worker
         self, level: int, config: dict[str, Any], disable_pgo: bool, plan: WorkerPlan | None = None
     ) -> None:
-        self._worker_plan = plan
+        self._install_worker_plan(plan)
         if disable_pgo and (
             (plan is None and level not in (2, 3))
             or config.get("platform") not in ("a5", "a5sim")
@@ -7552,7 +7597,9 @@ class Worker:
         session = self._mpi_direct_session
         return _RemoteBufferBinding(
             session.session_id if session is not None else 0,
+            handle._worker_slot,
             handle.worker_id,
+            handle.owner_worker_id,
             handle.import_id,
             handle.access_flags,
             handle._ub_ldst_va,
@@ -7562,6 +7609,8 @@ class Worker:
     def _bind_remote_buffer(self, handle: RemoteBufferHandle) -> RemoteBufferHandle:
         # Only this exact handle participates in the allocation's release and reference accounting.
         with self._remote_import_release_mu:
+            handle._worker_id = self._next_level_id(handle._worker_slot)
+            handle._owner_worker_id = self._next_level_id(handle._owner_slot)
             self._remote_buffer_identities[handle] = self._remote_buffer_identity(handle)
         return handle
 
@@ -7578,7 +7627,7 @@ class Worker:
         self._require_remote_buffer_owner(handle)
         if handle.released:
             raise RuntimeError("RemoteBufferHandle has already been released")
-        self._require_remote_worker_started(handle.worker_id)
+        self._require_remote_worker_started(handle._worker_slot)
 
     @staticmethod
     def _remote_access_flags(access: str | int) -> int:
@@ -7603,7 +7652,7 @@ class Worker:
         session = self._mpi_direct_session
         if binding.session_id != (session.session_id if session is not None else 0):
             raise ValueError("cannot release a remote buffer from another session")
-        self._require_remote_transport(binding.worker_id)
+        self._require_remote_transport(binding.worker_slot)
         return binding
 
     def _send_remote_free(self, handle: RemoteBufferHandle) -> None:
@@ -7611,34 +7660,36 @@ class Worker:
         if binding.import_id:
             raise ValueError("remote_free is invalid for imported handles; use remote_release_import")
         assert self._worker is not None
-        self._worker.remote_free(binding.worker_id, binding.desc.buffer_id, binding.desc.generation)
+        self._worker.remote_free(binding.worker_slot, binding.desc.buffer_id, binding.desc.generation)
 
     def _send_remote_release_import(self, binding: _RemoteBufferBinding) -> None:
         if not binding.import_id:
             raise ValueError("remote_release_import expects an imported remote handle")
         assert self._worker is not None
         self._worker.remote_release_import(
-            binding.worker_id,
+            binding.worker_slot,
             binding.desc.owner_worker_id,
             binding.desc.buffer_id,
             binding.desc.generation,
             binding.import_id,
         )
 
-    def remote_malloc(self, *, worker: int, nbytes: int) -> RemoteBufferHandle:
+    def remote_malloc(self, *, worker: int | WorkerTopology, nbytes: int) -> RemoteBufferHandle:
         """Allocate ``nbytes`` on a started remote worker and return an owner handle.
 
-        ``nbytes`` must be positive. The target remote worker must already be
-        started, so this is callable only after ``init()``.
+        ``worker`` selects a direct MPI child by logical ID or topology node.
+        Call after ``init()`` with a positive ``nbytes``.
         """
-        worker_id = int(worker)
+        worker_slot = self._next_level_slot(worker)
         size = int(nbytes)
         if size <= 0:
             raise ValueError("Worker.remote_malloc nbytes must be positive")
         with self._operation_lease("remote_malloc"), self._control_admission("remote_malloc"):
-            self._require_remote_worker_started(worker_id)
+            self._require_remote_worker_started(worker_slot)
             assert self._worker is not None
-            fields = self._worker.remote_malloc(worker_id, size)
+            fields = self._worker.remote_malloc(worker_slot, size)
+            if fields[0] != worker_slot:
+                raise RuntimeError("Worker.remote_malloc reply differs from the requested worker")
             handle = RemoteBufferHandle._from_remote_allocation(
                 worker_id=int(fields[0]),
                 buffer_id=int(fields[1]),
@@ -7729,7 +7780,7 @@ class Worker:
                 raise ValueError("Worker.remote_copy_to range exceeds RemoteBufferHandle.nbytes")
             assert self._worker is not None
             self._worker.remote_copy_to(
-                handle.worker_id,
+                handle._worker_slot,
                 handle._buffer_id,
                 handle._generation,
                 start,
@@ -7757,7 +7808,7 @@ class Worker:
             assert self._worker is not None
             self._worker.remote_copy_from(
                 self._host_ptr_value(host_ptr),
-                handle.worker_id,
+                handle._worker_slot,
                 handle._buffer_id,
                 handle._generation,
                 start,
@@ -7808,7 +7859,7 @@ class Worker:
             raise ValueError("Worker.remote_export requested access is not allowed by handle")
         assert self._worker is not None
         fields = self._worker.remote_export(
-            handle.owner_worker_id,
+            handle._owner_slot,
             handle._buffer_id,
             handle._generation,
             handle._offset,
@@ -7819,7 +7870,7 @@ class Worker:
             handle.nbytes,
         )
         exported = RemoteBufferExport._from_remote_export(
-            owner_worker_id=int(fields[0]),
+            owner_worker_id=handle.owner_worker_id,
             buffer_id=int(fields[1]),
             generation=int(fields[2]),
             address_space=RemoteAddressSpace(int(fields[3])),
@@ -7836,7 +7887,7 @@ class Worker:
             worker_owner_id=self._owner_id,
         )
         if (
-            exported.owner_worker_id != handle.owner_worker_id
+            fields[0] != handle._owner_slot
             or exported._buffer_id != handle._buffer_id
             or exported._generation != handle._generation
             or exported.offset != handle._offset + start
@@ -7847,10 +7898,11 @@ class Worker:
         return exported
 
     def remote_import(
-        self, exported: RemoteBufferExport, *, worker: int, access: str | int | None = None
+        self, exported: RemoteBufferExport, *, worker: int | WorkerTopology, access: str | int | None = None
     ) -> RemoteBufferHandle:
         """Import an exported buffer on ``worker`` and return an imported handle.
 
+        ``worker`` selects the importing child by logical ID or topology node.
         ``access`` defaults to the export's own flags. Rejects an export minted
         by a different ``Worker`` and one whose owner buffer has been freed.
         """
@@ -7877,10 +7929,11 @@ class Worker:
             return self._remote_import_locked(exported, worker=worker, access=access)
 
     def _remote_import_locked(
-        self, exported: RemoteBufferExport, *, worker: int, access: str | int | None = None
+        self, exported: RemoteBufferExport, *, worker: int | WorkerTopology, access: str | int | None = None
     ) -> RemoteBufferHandle:
-        importer_worker_id = int(worker)
-        self._require_remote_worker_started(importer_worker_id)
+        importer_slot = self._next_level_slot(worker)
+        owner_slot = self._next_level_slot(exported.owner_worker_id)
+        self._require_remote_worker_started(importer_slot)
         flags = exported._access_flags if access is None else self._remote_access_flags(access)
         if flags & ~exported._access_flags:
             raise ValueError("Worker.remote_import requested access is not a subset of export access")
@@ -7893,8 +7946,8 @@ class Worker:
 
         def import_mapping():
             result = native_worker.remote_import(
-                importer_worker_id,
-                exported._owner_worker_id,
+                importer_slot,
+                owner_slot,
                 exported._buffer_id,
                 exported._generation,
                 int(exported._address_space),
@@ -7911,7 +7964,7 @@ class Worker:
             )
             # Only a confirmed reply can supply the identity for RELEASE_IMPORT.
             if (
-                result[:4] != (importer_worker_id, exported.owner_worker_id, exported._buffer_id, exported._generation)
+                result[:4] != (importer_slot, owner_slot, exported._buffer_id, exported._generation)
                 or result[5:8] != (int(exported.address_space), exported.nbytes, exported.offset)
                 or result[9] != result[4]
                 or result[11] != flags
@@ -8934,7 +8987,13 @@ class Worker:
             raise TypeError("Worker.register(RemoteCallable): remote L3 dispatch requires a level >= 4 parent")
         if self.level == 2 and not isinstance(target, ChipCallable):
             raise TypeError("Worker.register: level 2 only supports ChipCallable targets")
-        reg = _build_callable_registration(self, target, workers=workers, disable_pgo=disable_pgo)
+        targets = None
+        if workers is not None:
+            if isinstance(target, RemoteCallable):
+                targets = [self._next_level_slot(w) for w in workers]
+            else:
+                targets = [self.topology._target_id(w, "sub") if isinstance(w, WorkerTopology) else w for w in workers]
+        reg = _build_callable_registration(self, target, workers=targets, disable_pgo=disable_pgo)
         if isinstance(target, RemoteCallable):
             if not self._mpi_direct_worker_ids:
                 raise RuntimeError("Worker.register(RemoteCallable): a Direct MPI deployment is required")
@@ -11608,12 +11667,49 @@ class Worker:
                     self._comm_domain_error = error
             raise
 
+    def _domain_slots(self, node_id: int | WorkerTopology, chip_id: int | WorkerTopology) -> tuple[int, int]:
+        """Resolve each L2 relative to its own L3, independently of domain rank."""
+        node = self._next_level_slot(node_id)
+        if self._worker_plan is None:
+            if isinstance(chip_id, WorkerTopology):
+                raise ValueError("domain topology members require a WorkerSpec")
+            return node, operator.index(chip_id)
+        parent = self._worker_plan.workers[node]
+        if isinstance(chip_id, WorkerTopology):
+            chip_id = parent.topology._target_id(chip_id, "worker")
+        if isinstance(chip_id, bool):
+            raise TypeError("expected an integer L2 Worker ID")
+        chip_id = operator.index(chip_id)
+        for slot, child in enumerate(parent.workers):
+            if child.child_id == chip_id:
+                return node, slot
+        raise ValueError(f"unknown chip ID {chip_id} on Worker {node_id}")
+
+    def _publish_domain_ids(self, handle: CommDomainHandle) -> None:
+        """Translate the committed domain only. The native transaction keeps its routes."""
+        if self._worker_plan is None:
+            return
+        if self.level == 4:
+            _publish_l4_members(handle, self._worker_plan)
+        elif self.level == 3:
+            if len(handle.members) != len(handle._worker_slots):
+                raise ValueError("domain member count differs from worker count")
+            handle.workers = tuple(self._next_level_id(slot) for slot in handle._worker_slots)
+            handle.contexts = {self._next_level_id(slot): context for slot, context in handle.contexts.items()}
+            handle.members = tuple(
+                replace(member, node_worker_id=-1, local_worker_id=worker_id)
+                for member, worker_id in zip(handle.members, handle.workers)
+            )
+            handle.attachments = tuple(
+                replace(row, node_worker_id=self._next_level_id(row.node_worker_id)) for row in handle.attachments
+            )
+
     def _domain_config(  # noqa: PLR0912 -- validate domain topology and platform-specific engines
         self, members, window_size, buffers, retain_after_run, workspace_engines=(), memory_source=AddressSpace.DEVICE
     ) -> DomainConfig:
         if self.level == 3:
             ids = tuple(self._config.get("device_ids", ()))
-            members = tuple(operator.index(member) for member in members)
+            members = tuple(self._next_level_slot(member) for member in members)
             remote_members = set(self._mpi_direct_worker_ids)
             registered = set(range(len(ids))) | remote_members
             if any(member not in registered for member in members):
@@ -11638,7 +11734,7 @@ class Worker:
                     ),
                 )
         elif self.level >= 4:
-            members = tuple((operator.index(node), operator.index(chip)) for node, chip in members)
+            members = tuple(self._domain_slots(node, chip) for node, chip in members)
             nodes = self._resolved_global_nodes()
             targets = []
             for node_id, chip in members:
@@ -11844,11 +11940,12 @@ class Worker:
                             retain_after_run=config.retain_after_run,
                         )
                     if mixed:
-                        handle.workers = config.members
+                        handle._worker_slots = handle.workers = config.members
                         handle._domain_size = len(config.members)
                         handle._domain_ranks = {member: rank for rank, member in enumerate(config.members)}
                         state = self._global_node_domain_for_ref(handle.ref)
                         handle.contexts = dict(state.contexts) if state is not None else {}
+                self._publish_domain_ids(handle)
                 handle._ccu_register_fn = self._get_or_register_domain_ccu
                 handle._use_fn = self._use_domain
                 handle._request_scope = self._domain_request_scope
@@ -12143,7 +12240,8 @@ class Worker:
                 raise ValueError("domain must declare workspace_engines=('ccu',)")
             if isinstance(worker, bool) or not isinstance(worker, int) or worker not in domain.workers:
                 raise ValueError("CCU registration worker must be a domain member Worker id")
-            if state.eligible_worker_ids and worker not in state.eligible_worker_ids:
+            slot = self._next_level_slot(worker)
+            if state.eligible_worker_ids and slot not in state.eligible_worker_ids:
                 raise ValueError("CCU callable must be available on the target worker")
             key = (worker, callable_handle.digest, ccu_id)
             with domain._request_lock, domain._ccu_registration_lock:
@@ -12158,7 +12256,7 @@ class Worker:
                 if domain._ccu_registration_failed:
                     raise RuntimeError("CCU registration cleanup is unconfirmed; domain cannot be reused")
                 if key not in domain._ccu_registrations:
-                    registration = self._register_domain_ccu(domain, callable_handle.digest, ccu_id, worker)
+                    registration = self._register_domain_ccu(domain, callable_handle.digest, ccu_id, slot)
                     domain._ccu_registrations[key] = CcuRegistrationHandle(
                         domain,
                         self,
@@ -12180,7 +12278,7 @@ class Worker:
         with self._alloc_id_lock:
             registration_context_id = self._next_alloc_id
             self._next_alloc_id += 1
-        workers = domain.workers
+        workers = domain._worker_slots
         payload = _CCU_DOMAIN_REQUEST.pack(domain.allocation_id, domain.generation, 9, digest, 0)
         payload += struct.pack("<QIII", registration_context_id, len(workers), workers.index(worker), ccu_id)
         payload += struct.pack(f"<{len(workers)}I", *workers)
@@ -12196,7 +12294,7 @@ class Worker:
             domain._ccu_registration_failed = True
             raise
         if result == -1:
-            raise RuntimeError(f"CCU registration rejected on worker {worker}; cleanup confirmed")
+            raise RuntimeError(f"CCU registration rejected on worker {self._next_level_id(worker)}; cleanup confirmed")
         return result
 
     def _prepare_ccu_submission(self, worker_ids, args_list, *, ccu_bindings):
@@ -12208,9 +12306,10 @@ class Worker:
         if resources is None:
             raise RuntimeError("CCU submission requires an orchestration callback")
         if isinstance(ccu_bindings, dict):
-            if set(ccu_bindings) != set(worker_ids):
+            by_slot = {self._next_level_slot(key): value for key, value in ccu_bindings.items()}
+            if len(by_slot) != len(ccu_bindings) or set(by_slot) != set(worker_ids):
                 raise ValueError("ccu_bindings must describe exactly the submitted workers")
-            plans = [tuple(ccu_bindings[chip]) for chip in worker_ids]
+            plans = [tuple(by_slot[chip]) for chip in worker_ids]
         else:
             common = tuple(ccu_bindings)
             plans = [common] * len(worker_ids)
@@ -12222,7 +12321,7 @@ class Worker:
                 if not isinstance(binding, CcuRegistrationHandle):
                     raise TypeError("ccu_bindings entries must be CcuRegistrationHandle objects")
                 binding.require_live(self)
-                if chip != binding.worker:
+                if chip != self._next_level_slot(binding.worker):
                     raise ValueError("CCU binding used on a different worker from its registration")
                 key = (binding.allocation_id, binding.ccu_id)
                 value = (binding.allocation_id, binding.registration_id, binding.ccu_id)
@@ -12384,7 +12483,7 @@ class Worker:
             return
         with self._domain_lifetime_mu:
             for key, handle in self._retained_domain_backings.items():
-                if handle._global and worker_id in handle.workers and key not in resources.retained_domain_uses:
+                if handle._global and worker_id in handle._worker_slots and key not in resources.retained_domain_uses:
                     self._retain_backing(resources, key, handle)
 
     @contextlib.contextmanager
@@ -12475,15 +12574,24 @@ class Worker:
                     if state.borrowed_handle is None:
                         command = state.command
                         local = {context.domain_rank: context.buffers for context in state.contexts.values()}
+                        if len(command.members) != len(state.view.members):
+                            raise ValueError("domain member count differs from the granted view")
+                        node_ids = {
+                            wire.node_worker_id: member.node_worker_id
+                            for wire, member in zip(command.members, state.view.members)
+                        }
                         state.borrowed_handle = CommDomainHandle(
                             name=command.name,
                             members=tuple(
-                                replace(member, buffers=local.get(member.domain_rank, {})) for member in command.members
+                                replace(member, buffers=local.get(member.domain_rank, {}))
+                                for member in state.view.members
                             ),
                             buffers=command.buffers,
-                            contexts=state.contexts,
+                            contexts=state.view.contexts,
                             _domain_ranks={worker: ctx.domain_rank for worker, ctx in state.contexts.items()},
-                            attachments=command.attachments,
+                            attachments=tuple(
+                                replace(row, node_worker_id=node_ids[row.node_worker_id]) for row in command.attachments
+                            ),
                             domain_id=command.domain_id,
                             generation=command.generation,
                             mapping_size=state.view.mapping_size,
@@ -12684,7 +12792,7 @@ class Worker:
                             records = self._domain_slice_records(references[chip_idx], buffers, identities, remote=True)
                             named_buffers = {
                                 spec.name: buffer_reference(
-                                    desc, owner_worker_id=chip_idx, remote_ref=(key, generation)
+                                    desc, owner_worker_id=self._next_level_id(chip_idx), remote_ref=(key, generation)
                                 )
                                 for spec, (desc, key, generation) in zip(buffers, records)
                             }
@@ -12717,7 +12825,7 @@ class Worker:
                                 if self._comm_domain_error is None:
                                     self._comm_domain_error = RuntimeError("allocation ownership reply is unconfirmed")
                         committed = tuple(w for w in workers if _domain_reply_committed(reply_shms.get(w)))
-                        handle.workers = committed
+                        handle._worker_slots = handle.workers = committed
                         if not committed:
                             if all(_domain_reply_ownership(reply_shms[w]) == _DOMAIN_REPLY_REJECTED for w in workers):
                                 if len(workers) > 1:
@@ -13174,7 +13282,7 @@ class Worker:
             if self._live_domains.get(handle.name) is handle:
                 self._live_domains.pop(handle.name)
             return
-        workers = handle.workers
+        workers = handle._worker_slots
         # Release payload is just the fixed header — no rank_ids tail; the
         # backend looked them up from its own per-allocation record at
         # alloc time and doesn't need them again.
@@ -13244,7 +13352,7 @@ class Worker:
             int(identity.buffer_id),
             f"L{self.level}",
             generation=int(identity.generation),
-            owner_worker_id=worker_id,
+            owner_worker_id=self._next_level_id(worker_id),
         )
 
     @staticmethod
@@ -13596,7 +13704,9 @@ class Worker:
                 ):
                     raise RuntimeError("nested L2 Global CommDomain commit returned invalid Buffer reference")
                 buffer = buffer_reference(
-                    desc, owner_worker_id=member.local_worker_id, remote_ref=(reference_id, generation)
+                    desc,
+                    owner_worker_id=self._next_level_id(member.local_worker_id),
+                    remote_ref=(reference_id, generation),
                 )
                 self._record_device_alloc(
                     buffer,
@@ -13700,6 +13810,17 @@ class Worker:
             state.phase = GlobalDomainPhase.ABORT
             raise
 
+    def _publish_domain_view(self, view: GlobalCommDomainView) -> None:
+        if self.level != 3:
+            return
+        if self._topology_parent is not None:
+            if self._topology_parent._worker_plan is not None:
+                _publish_l4_members(view, self._topology_parent._worker_plan)
+        elif (session := self._mpi_direct_session) is not None and session.parent_rank:
+            controller = session.topology.executor_for_rank(session.parent_rank).parent_rank
+            tree = session.topology.worker_topology(controller)
+            _publish_l4_members(view, WorkerPlan.from_topology(tree, {}))
+
     def _import_global_domain_node(self, command: GlobalDomainCommand, node_worker_id: int) -> None:
         if self.level not in (2, 3) or (self._worker is None and self._chip_worker is None):
             raise RuntimeError("Global CommDomain node import requires a ready L2 or L3 Worker")
@@ -13793,6 +13914,7 @@ class Worker:
                 mapping_size=command.descriptors[0].mapping_size,
                 attachments=node_attachments,
             )
+            self._publish_domain_view(state.view)
         except BaseException:
             # Other nodes may already read this node's exported owner window.
             # Retain it until the coordinator confirms every importer unmapped.
@@ -13836,7 +13958,8 @@ class Worker:
                     backing = self._child_alloc.get(public.identity)
                     if (
                         backing is None
-                        or backing.owner_worker_id != member.local_worker_id
+                        or backing._owner_slot != member.local_worker_id
+                        or backing.owner_worker_id != self._next_level_id(member.local_worker_id)
                         or backing.to_descriptor() != public.to_descriptor()
                     ):
                         raise ValueError("communication domain slice has no matching registered backing")
@@ -14068,7 +14191,9 @@ class Worker:
                     result[member.domain_rank][spec.name] = replace(backing)
                 else:
                     result[member.domain_rank][spec.name] = buffer_reference(
-                        descriptor, owner_worker_id=node, remote_ref=(reference_id, generation) if remote else None
+                        descriptor,
+                        owner_worker_id=self._next_level_id(node),
+                        remote_ref=(reference_id, generation) if remote else None,
                     )
         return result
 
@@ -14382,7 +14507,7 @@ class Worker:
                 raise RuntimeError("Global CommDomain release did not publish an outcome")
 
     def _release_global_domain_claimed(self, handle: GlobalCommDomainHandle) -> None:
-        involved_nodes = tuple(dict.fromkeys(member.node_worker_id for member in handle.members))
+        involved_nodes = tuple(dict.fromkeys(handle._node_slots))
         with self._domain_control_mu:
             try:
                 self._reclaim_global_domain_nodes(
@@ -14501,7 +14626,7 @@ class Worker:
             data=payload,
         )
         self._global_domain_control(
-            member.node_worker_id,
+            handle._node_slots[member.domain_rank],
             ControlName.COPY_TO_DOMAIN,
             encode_copy_command(command, include_data=True),
         )
@@ -14520,7 +14645,7 @@ class Worker:
             nbytes=int(nbytes),
         )
         reply = self._global_domain_control(
-            member.node_worker_id,
+            handle._node_slots[member.domain_rank],
             ControlName.COPY_FROM_DOMAIN,
             encode_copy_command(command, include_data=False),
         )
@@ -14804,7 +14929,7 @@ class Worker:
         every execution field, so changing a public handle can never change the worker id, address,
         extent, access mode, or descriptor used by a later operation.
         """
-        snapshot = replace(handle)
+        snapshot = replace(handle, _owner_slot=self._next_level_slot(handle.owner_worker_id))
         snapshot.freeze_descriptor()
         self._child_alloc.register(snapshot)
         if domain_allocation_id is not None:
@@ -14829,7 +14954,7 @@ class Worker:
         Each chip's identities are revoked under that chip's ``_child_prov_worker_lock``, the same
         fence an authorized copy holds through its native call, so a release can never land between
         a copy's authorization and its commit. The chips are taken one at a time and never nested:
-        an identity belongs to exactly one ``owner_worker_id``, so per-chip exclusion is the whole
+        an identity belongs to exactly one native slot, so per-chip exclusion is the whole
         requirement, and the backend free still runs after every revocation.
 
         The final pass drops the membership record. Its ``_child_alloc`` sweep is fail-safe rather
@@ -14840,7 +14965,7 @@ class Worker:
         with self._child_prov_lock:
             worker_ids = sorted(
                 {
-                    int(handle.owner_worker_id)
+                    handle._owner_slot
                     for identity in self._domain_members.get(allocation_id, ())
                     if (handle := self._child_alloc.get(identity)) is not None
                 }
@@ -14852,7 +14977,7 @@ class Worker:
                 with self._child_prov_lock:
                     for identity in tuple(self._domain_members.get(allocation_id, ())):
                         handle = self._child_alloc.get(identity)
-                        if handle is not None and int(handle.owner_worker_id) == worker_id:
+                        if handle is not None and handle._owner_slot == worker_id:
                             self._drop_device_alloc(identity)
         with self._child_prov_lock:
             for identity in self._domain_members.pop(allocation_id, set()):
@@ -14910,7 +15035,7 @@ class Worker:
                     f"Worker.{api}: {identity} is not a live device allocation on this worker "
                     f"(never allocated here, already freed, or its domain was released)"
                 )
-            return int(bound.owner_worker_id)
+            return bound._owner_slot
 
     def _require_device_capability_locked(
         self,
@@ -15107,7 +15232,7 @@ class Worker:
             else:
                 if self.live_domains.get(domain.name) is not domain:
                     raise ValueError("domain context refers to a stale or foreign domain")
-                if domain.workers[binding.domain_rank] != target_worker_id:
+                if domain._worker_slots[binding.domain_rank] != target_worker_id:
                     raise ValueError("domain context rank does not match the task's target chip")
                 self._use_domain(domain)
                 context = None if remote else domain.local_context(binding.domain_rank)
@@ -15135,7 +15260,7 @@ class Worker:
                 explicit
                 or bound is None
                 or bound.backend_kind != BackendKind.REMOTE_SIDECAR
-                or bound.owner_worker_id != target_worker_id
+                or bound._owner_slot != target_worker_id
                 or bound.to_descriptor() != descriptor
             ):
                 raise ValueError("Buffer reference is stale, targets another worker, or differs from its registration")
@@ -15189,7 +15314,7 @@ class Worker:
             offset = operand.base - storage.base
             if offset < 0 or offset + operand.nbytes > storage.nbytes:
                 raise ValueError("fixed allocation exceeds its registered source storage")
-            references[index] = (origin, storage.owner_worker_id, offset, storage.nbytes)
+            references[index] = (origin, storage._owner_slot, offset, storage.nbytes)
         return args._with_storage_references(references) if references else args
 
     @staticmethod
@@ -15269,8 +15394,8 @@ class Worker:
                     continue
                 name = (template._tensor_name(index) if template is not None else None) or f"arg {index}"
                 raise ValueError(
-                    f"orch.submit_next_level_group: {name}, logical rank {rank}, worker {workers[rank]}: "
-                    "released or changed Host buffer"
+                    f"orch.submit_next_level_group: {name}, logical rank {rank}, "
+                    f"worker {self._next_level_id(workers[rank])}: released or changed Host buffer"
                 )
 
     def _child_prov_check_dispatch_locked(
@@ -15296,6 +15421,7 @@ class Worker:
         if failure is None:
             return
         arg_index, reason = failure
+        target_worker_id = self._next_level_id(target_worker_id)
         identity = args.tensor(arg_index).buffer.identity
         if spmd is not None:
             rank, template = spmd
@@ -15324,8 +15450,8 @@ class Worker:
         """
         if worker_id in self._mpi_direct_worker_ids and not self._is_remote_chip(worker_id):
             raise ValueError(
-                f"orch.{api}: worker {worker_id} is a remote NEXT_LEVEL worker; a local callable "
-                f"must target a local child (remote workers only run RemoteCallable dispatches)"
+                f"orch.{api}: worker {self._next_level_id(worker_id)} is a remote NEXT_LEVEL worker; "
+                "a local callable must target a local child (remote workers only run RemoteCallable dispatches)"
             )
 
     def _clear_child_prov(self) -> None:
@@ -15368,11 +15494,13 @@ class Worker:
             )
             raise IndexError(f"worker_id {worker_id} out of range (have {count} chips)")
 
-    def device_memory(self, *, worker_id: int | None = None) -> DynamicDeviceMemory | FixedDeviceMemory:
+    def device_memory(
+        self, *, worker_id: int | WorkerTopology | None = None
+    ) -> DynamicDeviceMemory | FixedDeviceMemory:
         """Select the memory operations supported by an initialized chip.
 
-        An L2 Worker owns chip 0. An L3 Worker requires the logical child rank
-        in its device list, independently of the child's physical device ID.
+        An L2 Worker owns chip 0. An L3 Worker selects a direct child by its
+        topology node or logical ID, independently of its physical device ID.
         """
         with self._operation_lease("device_memory"):
             if self.level not in (2, 3):
@@ -15383,7 +15511,7 @@ class Worker:
                 worker_id = 0
             if isinstance(worker_id, bool):
                 raise TypeError("worker_id must be an integer chip rank")
-            rank = operator.index(worker_id)
+            rank = self._next_level_slot(worker_id)
             self._check_device_memory_rank(rank)
             if self._has_fixed_memory_windows(rank):
                 return FixedDeviceMemory(self, rank)
@@ -15477,7 +15605,7 @@ class Worker:
                         int(identity.buffer_id),
                         f"L{self.level}",
                         generation=int(identity.generation),
-                        owner_worker_id=worker_id,
+                        owner_worker_id=self._next_level_id(worker_id),
                     )
                     try:
                         with self._child_prov_lock:
@@ -15693,7 +15821,7 @@ class Worker:
                     int(identity.buffer_id),
                     f"L{self.level}",
                     generation=int(identity.generation),
-                    owner_worker_id=worker_id,
+                    owner_worker_id=self._next_level_id(worker_id),
                 )
                 with self._child_prov_lock:
                     self._record_device_alloc(handle)
@@ -15730,7 +15858,9 @@ class Worker:
         # The caller holds the owner's device lock.
         last_id = self._last_mpi_allocation_id.get(worker_id, 0)
         if last_id is None:
-            raise RuntimeError(f"Direct MPI allocation is unconfirmed on worker {worker_id}; close the Worker")
+            raise RuntimeError(
+                f"Direct MPI allocation is unconfirmed on worker {self._next_level_id(worker_id)}; close the Worker"
+            )
 
         # Retry an unconfirmed free
         # before allocating again while the command route is healthy. A FREE
@@ -15769,7 +15899,7 @@ class Worker:
                 access=AccessMode.READWRITE,
                 backend_kind=BackendKind.REMOTE_SIDECAR,
                 nbytes=nbytes,
-                owner_worker_id=worker_id,
+                owner_worker_id=self._next_level_id(worker_id),
                 _remote_ref=reference,
             )
         except BaseException as error:
@@ -15944,7 +16074,7 @@ class Worker:
                     self._retired_forwarded_exports[exported.token] = exported.descriptor
                 del self._buffer_exports[exported.token]
 
-    def retire_remote_device_export(self, worker_id: int, exported: BufferExport) -> None:
+    def retire_remote_device_export(self, worker_id: int | WorkerTopology, exported: BufferExport) -> None:
         """Retire a matching export on a Direct MPI L3 without submitting a run.
 
         Call outside a run after completing external accesses, deregistering and
@@ -15958,7 +16088,7 @@ class Worker:
         """
         from .remote_l3_protocol import ControlName  # noqa: PLC0415
 
-        worker_id = operator.index(worker_id)
+        worker_id = self._next_level_slot(worker_id)
         if self.level != 4 or not any(spec.worker_id == worker_id for spec in self._mpi_direct_worker_specs):
             raise ValueError("retire_remote_device_export requires a Direct MPI L3 child")
         if _callback_frame_for(self) is not None:
@@ -16142,9 +16272,12 @@ class Worker:
             # public handle, but cannot redirect a free to another chip.
             with self._child_prov_lock:
                 cleanup = self._device_free_cleanup(handle.identity)
-            wid = cleanup.owner_worker_id if cleanup is not None else self._device_worker_for(handle.identity, api=api)
+            wid = cleanup._owner_slot if cleanup is not None else self._device_worker_for(handle.identity, api=api)
             if worker_id is not None and wid != worker_id:
-                raise ValueError(f"free: buffer belongs to worker_id {wid}, selected worker_id {worker_id}")
+                raise ValueError(
+                    f"free: buffer belongs to worker_id {self._next_level_id(wid)}, "
+                    f"selected worker_id {self._next_level_id(worker_id)}"
+                )
             if self.level != 2:
                 self._check_chip_worker_id(wid)
             with self._device_control_admission(api), self._child_prov_worker_lock(wid):
@@ -16187,7 +16320,7 @@ class Worker:
                     self._mpi_device_allocations.discard(handle.identity)
                     self._vmm_buffers.pop(handle.identity, None)
 
-    def committed_device_memory(self, worker_id: int = 0) -> int:
+    def committed_device_memory(self, worker_id: int | WorkerTopology = 0) -> int:
         """Total device HBM (bytes) committed by chip worker *worker_id*'s
         ``MemoryAllocator`` (tensors + pooled arenas + runtime buffers; excludes
         HCCL/VMM comm windows). Useful for downstream
@@ -16204,18 +16337,19 @@ class Worker:
                 return int(self._chip_worker.committed_device_memory)
             if not self._chip_shms and not (self.level == 3 and self._mpi_direct_worker_ids):
                 raise NotImplementedError("committed_device_memory requires at least one chip worker")
-            self._check_chip_worker_id(worker_id)
+            self._check_chip_worker_id(self._next_level_slot(worker_id))
             assert self._orch is not None
             return int(self._orch.committed_device_memory(worker_id))
 
-    def device_memory_info(self, worker_id: int = 0) -> DeviceMemoryInfo:
+    def device_memory_info(self, worker_id: int | WorkerTopology = 0) -> DeviceMemoryInfo:
         """Return the target device's ACL_HBM_MEM free/total byte snapshot.
 
         Level 2 queries the in-process chip worker. Level 3 routes by logical
         *worker_id* to the matching chip child. Simulator backends do
         not synthesize device-wide memory and raise ``NotImplementedError``.
         """
-        worker_id = int(worker_id)
+        requested = worker_id
+        worker_id = self._next_level_slot(requested)
         with self._operation_lease("device_memory_info"):
             if self.level == 2:
                 if str(self._config.get("platform", "")).endswith("sim"):
@@ -16233,7 +16367,7 @@ class Worker:
             if str(self._config.get("platform", "")).endswith("sim"):
                 raise NotImplementedError("device_memory_info is not supported on simulator backends")
             assert self._orch is not None
-            return self._orch.device_memory_info(worker_id)
+            return self._orch.device_memory_info(requested)
 
     def flush_diagnostics(self, timeout: float | None = None) -> None:
         """Publish every diagnostic run this worker's chip children have closed.
@@ -16322,9 +16456,9 @@ class Worker:
             for worker_id in chip_ids:
                 remaining = -1.0 if deadline is None else max(0.0, deadline - _monotonic())
                 try:
-                    self._orch.flush_diagnostics(worker_id, remaining)
+                    self._orch.flush_diagnostics(self._next_level_id(worker_id), remaining)
                 except Exception as e:  # noqa: BLE001
-                    errors.append(_format_exc(f"flush_diagnostics chip {worker_id}", e))
+                    errors.append(_format_exc(f"flush_diagnostics chip {self._next_level_id(worker_id)}", e))
             if errors:
                 raise RuntimeError("; ".join(errors))
 
@@ -16407,7 +16541,7 @@ class Worker:
         from .remote_l3_protocol import ControlName  # noqa: PLC0415
 
         assert handle._remote_ref is not None
-        worker_id = int(handle.owner_worker_id)
+        worker_id = handle._owner_slot
         with self._registry_lock:
             if self._mpi_host_storage_locked(host.identity) is not host:
                 raise ValueError("Direct MPI copy requires a live Host Buffer created by this Worker")
@@ -16724,10 +16858,10 @@ class Worker:
 
     def _require_child_available(self, worker_id: int) -> None:
         if worker_id in self._unavailable_scheduler_children:
-            raise RuntimeError(f"Scheduler worker {worker_id} is unavailable for this session")
+            raise RuntimeError(f"Scheduler worker {self._next_level_id(worker_id)} is unavailable for this session")
         session = self._mpi_direct_session
         if session is not None and worker_id in session.unavailable_workers:
-            raise RuntimeError(f"Direct MPI worker {worker_id} is unavailable for this session")
+            raise RuntimeError(f"Direct MPI worker {self._next_level_id(worker_id)} is unavailable for this session")
 
     def _acquire_child_resources(self, args, worker_id, *, device_target=True, mpi_chip=False):
         self._require_child_available(worker_id)
@@ -19501,9 +19635,9 @@ class Worker:
         for worker_id in chip_ids:
             remaining = max(0.0, deadline - _monotonic())
             try:
-                self._orch.flush_diagnostics(worker_id, remaining)
+                self._orch.flush_diagnostics(self._next_level_id(worker_id), remaining)
             except Exception as e:  # noqa: BLE001
-                errors.append(_format_exc(f"close flush_diagnostics chip {worker_id}", e))
+                errors.append(_format_exc(f"close flush_diagnostics chip {self._next_level_id(worker_id)}", e))
         if not errors:
             return None
         return RuntimeError("Worker.close(): " + "; ".join(errors))

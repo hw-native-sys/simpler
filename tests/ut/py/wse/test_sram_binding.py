@@ -14,7 +14,7 @@ from threading import Event
 from unittest.mock import patch
 
 import pytest
-from simpler import Worker
+from simpler import Worker, WorkerSpec
 from simpler.buffer import AccessMode, BufferDescriptor
 from simpler.task_interface import DataType
 from simpler.worker import RunReclamationUnconfirmed
@@ -36,22 +36,28 @@ def writable(binding, address, size):
     return binding.view(address.tensor((size,), DataType.UINT8), child=0, core=2, address=address)
 
 
-def test_sram_view_keeps_original_allocation_and_strides(worker):
-    memory = worker.device_memory(worker_id=0)
-    window = memory.get_base_addr(coreid=2)
-    allocate(memory, 512)
-    allocation = allocate(memory, 64)
-    tensor = (allocation + 12).tensor((2, 3), DataType.BFLOAT16, strides=(8, 1), byte_offset=4)
-    with SramBinding(worker) as binding:
-        view = binding.input(tensor, child=0, core=2)
-        assert view.window.identity == window.identity != allocation.identity
-        assert view.tensor.buffer.identity == allocation.identity
-        assert view.tensor.byte_offset == 16
-        assert tuple(view.tensor.strides) == (8, 1)
-        assert (view.base, view.offset) == (window.base + 528, 528)
-        assert (view.nbytes, view.span) == (12, 22)
-    binding.close()
-    memory.free_local([allocation])
+def test_sram_view_keeps_original_allocation_and_strides():
+    spec = WorkerSpec(3, children=[WorkerSpec(2, worker_id=25, device_id=0), WorkerSpec(2, worker_id=7, device_id=1)])
+    with Worker(spec, platform="wsesim", runtime="host_build_graph") as worker:
+        worker.init()
+        memory = worker.device_memory(worker_id=25)
+        window = memory.get_base_addr(coreid=2)
+        allocate(memory, 512)
+        allocation = allocate(memory, 64)
+        tensor = (allocation + 12).tensor((2, 3), DataType.BFLOAT16, strides=(8, 1), byte_offset=4)
+        with SramBinding(worker) as binding:
+            view = binding.input(tensor, child=25, core=2)
+            assert (view.child, view.device) == (25, 0)
+            binding.indirect_input(view)
+            assert view.window.identity == window.identity != allocation.identity
+            assert view.tensor.buffer.identity == allocation.identity
+            assert view.tensor.byte_offset == 16
+            assert tuple(view.tensor.strides) == (8, 1)
+            assert (view.base, view.offset) == (window.base + 528, 528)
+            assert (view.nbytes, view.span) == (12, 22)
+        binding.launch(lambda *_: None).wait(timeout=30)
+        binding.close()
+        memory.free_local([allocation])
 
 
 def test_stale_tensor_rejected_after_address_reuse(worker):

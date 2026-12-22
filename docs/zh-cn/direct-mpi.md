@@ -7,6 +7,8 @@
 - **本地 Mailbox** 用共享内存连接同一台机器上由父进程 fork 出来的子进程。L4 及以上的父节点在初始化前调用 `add_worker()` 组装本地树。
 - **Direct MPI** 把子节点部署成 MPI 进程，支持单机和多机。只有一个 L3 调度器时，用 `device_ids` 和 `device_ips` 为每个 L2 指定设备和主机。需要多个 L3 调度器时，用 L4 的 `deployment` 一次声明所有子节点。和控制器同机的 L3 也写在部署中，同一个 L4 不能再调用 `add_worker()`。
 
+接入显式 MPI 拓扑时，注册程序的 `workers=` 和任务提交的目标都使用子节点的 `logical_id`。例如，槽位 0、1 的逻辑 ID 分别为 1、0 时，`worker=0` 选中第二个节点。要继续选中第一个节点，传入 `worker=1` 或对应的拓扑节点。省略 `logical_id` 时，默认使用执行进程的 `worker_id`。
+
 ## 组装本地树
 
 `add_worker()` 接收尚未初始化的子 Worker，返回用于定向提交的编号。父节点调用 `init()` 后，子进程负责初始化自己的 L3 和下一级设备。
@@ -74,26 +76,26 @@ with Worker(level=4, deployment=deployment, platform="a2a3sim") as worker:
 
 L4 可以用 `remote_malloc(worker=...)` 让指定的 L3 在本机分配 Host 内存，跨多次 `run()` 复用。即使 L3 没有 L2 设备，也可以分配。L4 可以位于另一台机器上，通过 `remote_copy_to()` 写入、`remote_copy_from()` 读回。复制操作只接受原始分配句柄。
 
-如果两个 L3 位于同一台机器并共享 POSIX 共享内存命名空间，L4 还可以把一个 L3 持有的窗口导入另一个 L3。下面的例子假设 `l4` 已初始化，L3 的编号为 0 和 1，且已经在节点 1 上注册了读取单个浮点数的 `RemoteCallable`，句柄为 `reader`。
+如果两个 L3 位于同一台机器并共享 POSIX 共享内存命名空间，L4 还可以把一个 L3 持有的窗口导入另一个 L3。下面的例子假设 `l4` 已初始化，两个 L3 分别为 `prefill`（逻辑 ID 25）和 `decode`（逻辑 ID 7），且已在 `decode` 上注册了读取单个浮点数的 `RemoteCallable`，句柄为 `reader`。
 
 ```python
 import ctypes
 
 from simpler.task_interface import DataType, RemoteTensorRef, TaskArgs, TensorArgType
 
-buf = l4.remote_malloc(worker=0, nbytes=4096)
+buf = l4.remote_malloc(worker=l4.topology["prefill"], nbytes=4096)
 try:
     l4.remote_copy_to(buf, ctypes.c_float(42), 4, offset=2052)
     window = l4.remote_export(buf, offset=2048, nbytes=2048, access="read")
-    peer = l4.remote_import(window, worker=1)
+    peer = l4.remote_import(window, worker=l4.topology["decode"])
     try:
-        assert (peer.worker_id, peer.owner_worker_id) == (1, 0)
+        assert (peer.worker_id, peer.owner_worker_id) == (7, 25)
         args = TaskArgs()
         view = RemoteTensorRef(peer, offset=4, shape=(1,), dtype=DataType.FLOAT32)
         args.add_tensor(view, TensorArgType.INPUT)
 
         def submit(orch, _args, cfg):
-            orch.submit_next_level(reader, args, cfg, worker=1)
+            orch.submit_next_level(reader, args, cfg, worker=peer.worker_id)
 
         l4.run(submit)
         l4.run(submit)
@@ -103,7 +105,7 @@ finally:
     l4.remote_free(buf)
 ```
 
-`view` 从窗口起点偏移 4 字节，对应原始分配的第 2052 字节（从 0 计数）。两个偏移都要按元素大小对齐。调度器按原始分配和绝对偏移判断不同窗口是否重叠。导入者按名称映射窗口，只有分配者 0 负责删除共享内存对象。普通 Host 任务参数仍通过文件描述符共享。更多示例见[远端 Buffer 使用指南](../direct-mpi/buffers.md#resident-remote-buffers)。
+`view` 从窗口起点偏移 4 字节，对应原始分配的第 2052 字节（从 0 计数）。两个偏移都要按元素大小对齐。调度器按原始分配和绝对偏移判断不同窗口是否重叠。导入者按名称映射窗口，只有分配者 25 负责删除共享内存对象。普通 Host 任务参数仍通过文件描述符共享。更多示例见[远端 Buffer 使用指南](../direct-mpi/buffers.md#resident-remote-buffers)。
 
 L3 将同一分配的多个窗口转给同一个 MPI SubWorker 任务时，重叠部分共享暂存空间。回调通过一个窗口写入后，能立即从另一个可读窗口看到对应字节的变化。各窗口仍保留自己的边界和访问权限。
 

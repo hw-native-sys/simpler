@@ -33,19 +33,18 @@ _ACCEPTED = {}
 
 
 def forward_domain_task(orch, args, cfg, chips=None):
-    from simpler.remote_l3_session import get_inner_handle  # noqa: PLC0415
-
     if args.tensor_count() == 0:
-        ref, chip, old_args, target = _ACCEPTED.pop(int(args.scalar(0)))
+        ref, old_args, target = _ACCEPTED.pop(int(args.scalar(0)))
         with pytest.raises(KeyError):
             orch.get_domain(ref)
         with pytest.raises(ValueError, match="stale|not live"):
-            orch.submit_next_level(chip, old_args, cfg, worker=target)
+            orch.submit_next_level(chips[0] if chips else args.handle(0), old_args, cfg, worker=target)
         return
-    ref = CommDomainRef(int(args.scalar(4)).to_bytes(8, "little"), int(args.scalar(5)), int(args.scalar(6)))
-    rank, context_mode = int(args.scalar(7)), bool(args.scalar(8))
+    ref = CommDomainRef(int(args.scalar(0)).to_bytes(8, "little"), int(args.scalar(1)), int(args.scalar(2)))
+    rank, context_mode = int(args.scalar(3)), bool(args.scalar(4))
     domain = orch.get_domain(ref)
     member = domain.member(rank)
+    assert member.buffers["payload"].owner_worker_id == member.local_worker_id
     assert domain.borrowed and domain.ref == ref and orch.get_domain(ref) is domain
     for other in domain.members:
         assert bool(other.buffers) == (other.node_worker_id == member.node_worker_id)
@@ -55,11 +54,7 @@ def forward_domain_task(orch, args, cfg, chips=None):
     for operation in (domain.release, domain.__enter__):
         with pytest.raises(RuntimeError, match="borrowed"):
             operation()
-    chip = (
-        chips[context_mode]
-        if chips
-        else get_inner_handle(b"".join(int(args.scalar(index)).to_bytes(8, "little") for index in range(4)).hex())
-    )
+    chip = chips[context_mode] if chips else args.handle(0)
     chip_args = TaskArgs()
     tags = (
         (TensorArgType.INPUT, TensorArgType.OUTPUT_EXISTING)
@@ -83,9 +78,9 @@ def forward_domain_task(orch, args, cfg, chips=None):
         chip_args.add_domain_context(domain, rank)
     else:
         assert orch.copy_from_domain(domain, rank, 4, buffer="payload", offset=64) == struct.pack("<f", rank * 100 + 16)
-        with pytest.raises(ValueError, match="wrong worker|stale"):
+        with pytest.raises(ValueError, match="wrong worker|stale|unknown"):
             orch.submit_next_level(chip, chip_args, cfg, worker=member.local_worker_id ^ 1)
-        _ACCEPTED[rank] = ref, chip, chip_args, member.local_worker_id
+        _ACCEPTED[rank] = ref, chip_args, member.local_worker_id
     orch.submit_next_level(chip, chip_args, cfg, worker=member.local_worker_id)
 
 
@@ -103,7 +98,10 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
 
         routes[local[0]] = worker.register(forward)
     if remote_nodes:
-        remote = worker.register(RemoteCallable(__name__ + ":forward_domain_task"), workers=remote_nodes)
+        if worker.spec is not None:
+            remote = worker.register(forward_domain_task, kind="orch", level=3)
+        else:
+            remote = worker.register(RemoteCallable(__name__ + ":forward_domain_task"), workers=remote_nodes)
         routes.update(dict.fromkeys(remote_nodes, remote))
     request = dict(
         name="tp",
@@ -120,8 +118,8 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
         args = TaskArgs()
         for tensor, tag in tensors:
             args.add_tensor(tensor, tag)
-        for offset in range(0, 32, 8):
-            args.add_scalar(int.from_bytes(chips[context_mode].digest[offset : offset + 8], "little"))
+        if local is None:
+            args.add_handle(chips[context_mode])
         for value in (
             int.from_bytes(domain.ref.owner_instance_id, "little"),
             domain.ref.domain_id,
@@ -196,6 +194,8 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
             for rank, (node, _chip) in enumerate(members):
                 stale = TaskArgs()
                 stale.add_scalar(rank)
+                if local is None:
+                    stale.add_handle(chips[0])
                 orch.submit_next_level(routes[node], stale, cfg, worker=node)
                 tensors = [
                     (replacement.member(rank).buffers[name].tensor([COUNT], DataType.FLOAT32, byte_offset=64), tag)
@@ -252,9 +252,10 @@ def test_domain_tensor_reaches_local_l3(st_platform, st_device_ids, cached):
 @pytest.mark.parametrize("cached", [False, True])
 def test_domain_tensor_reaches_same_host_mpi_l3(st_platform, st_device_ids, cached, require_mpi):
     require_mpi(native=True, default_mpich=True)
-    deployment = {"children": [{"platform": st_platform, "runtime": _RUNTIME, "device_ids": st_device_ids}]}
-    with Worker(level=4, deployment=deployment) as worker:
-        exercise_domain_tensors(worker, [(0, 0)], st_platform, cached=cached)
+    chip = WorkerSpec(2, worker_id=7, device_id=st_device_ids[0])
+    spec = WorkerSpec(4, children=[WorkerSpec(3, worker_id=25, children=[chip])])
+    with Worker(spec, platform=st_platform, runtime=_RUNTIME, transport="mpi") as worker:
+        exercise_domain_tensors(worker, [(25, 7)], st_platform, cached=cached)
 
 
 def forward_spmd(orch, args, cfg):
@@ -263,7 +264,7 @@ def forward_spmd(orch, args, cfg):
     ref = CommDomainRef(args.scalar(0).to_bytes(8, "little"), args.scalar(1), args.scalar(2))
     domain = orch.get_domain(ref)
     vector, tload = args.handle(0), args.handle(1)
-    workers = [1, 0]
+    workers = [7, 25]
     assert domain.borrowed and [domain[w].domain_rank for w in workers] == [1, 0]
 
     def views(name, count):
@@ -293,19 +294,19 @@ def forward_spmd(orch, args, cfg):
 @pytest.mark.direct_mpi
 def test_nested_spmd_reads_peer_outputs_through_borrowed_domain(st_platform, st_device_ids, require_mpi):
     require_mpi(native=True, default_mpich=True)
-    chips = [WorkerSpec(2, device_id=device) for device in st_device_ids]
-    spec = WorkerSpec(4, children=[WorkerSpec(3, children=chips)])
+    chips = [WorkerSpec(2, worker_id=key, device_id=device) for key, device in zip((25, 7), st_device_ids)]
+    spec = WorkerSpec(4, children=[WorkerSpec(3, worker_id=25, children=chips)])
     with Worker(spec, transport="mpi", platform=st_platform, runtime=_RUNTIME) as worker:
         vector = worker.register(build_chip_callable(st_platform))
         tload = worker.register(_build_tload_callable(st_platform, _RUNTIME))
-        dispatch = worker.register(RemoteCallable(__name__ + ":forward_spmd"), workers=[0])
+        dispatch = worker.register(forward_spmd, kind="orch", level=3)
         worker.init()
         domains = []
 
         def submit(orch, _args, cfg):
             domain = orch.allocate_domain(
                 name="tp",
-                members=[(0, 0), (0, 1)],
+                members=[(25, 25), (25, 7)],
                 window_size=3 * _NBYTES,
                 buffers=[CommBufferSpec(name, "float32", _NUMEL, _NBYTES) for name in ("input", "partial", "result")],
                 retain_after_run=True,
@@ -320,7 +321,7 @@ def test_nested_spmd_reads_peer_outputs_through_borrowed_domain(st_platform, st_
             args.add_scalar(domain.ref.generation)
             args.add_handle(vector)
             args.add_handle(tload)
-            orch.submit_next_level(dispatch, args, cfg, worker=0)
+            orch.submit_next_level(dispatch, args, cfg, worker=25)
 
         def verify(orch, _args, _cfg):
             domain = orch.get_domain("tp")

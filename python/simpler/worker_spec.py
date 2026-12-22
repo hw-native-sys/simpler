@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from ipaddress import IPv4Address
 from typing import Literal
 
@@ -198,6 +198,7 @@ class WorkerTopology:
     device_id: int | None
     global_device_rank: int | None
     children: tuple[WorkerTopology, ...]
+    _slot: int | None = field(default=None, repr=False)
 
     @property
     def workers(self) -> tuple[WorkerTopology, ...]:
@@ -216,6 +217,12 @@ class WorkerTopology:
             if child.name == name:
                 return child
         raise KeyError(name)
+
+    def _target_id(self, node: WorkerTopology, kind: _Kind) -> int:
+        """A node is a valid selector only on its own direct parent."""
+        if node.kind != kind or node.worker_id is None or node not in self.children:
+            raise ValueError(f"expected a direct {kind} child of this Worker")
+        return node.worker_id
 
     def __str__(self) -> str:
         lines = []

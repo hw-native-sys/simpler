@@ -62,7 +62,7 @@ Fabric use the domain-rank API in [Unified creation and reuse](#unified-creation
 ```python
 with orch.allocate_domain(
     name="default",                       # local label (peers need not agree)
-    workers=[0, 1],                        # subset of the Worker's device_ids indices
+    workers=[0, 1],                        # L2 logical IDs in domain rank order
     window_size=4096,                      # per-rank symmetric window, bytes
     buffers=[                              # named slices carved from the window
         CommBufferSpec(name="scratch", dtype="float32", count=1024, nbytes=4096),
@@ -396,10 +396,12 @@ with orch.allocate_domain(
 ```
 
 Each member is `(l3_worker_id, local_l2_worker_id)`. The order defines dense
-domain ranks. In a Direct MPI deployment the L3 worker ID is the child's
-position in `deployment["children"]`. Each L3 can supply `global_device_ranks`
-for its chips. The topology assigns unused global ranks where those values
-are omitted. Local L3 Workers take these values from their own configuration.
+domain ranks. With `Worker(spec)`, each component is a logical ID under its
+own parent. The topology assigns global device ranks in logical ID order.
+For example, `members=[(25, 1), (7, 1)]` places chip 1 of node 25 first,
+even if MPI launches node 7 earlier. The same member order is visible in
+the L3 views and on reuse. See [Worker topology](worker-topology.md#choose-the-rank-order-of-a-communication-domain).
+With the level-based deployment dictionary, the L3 ID is its child index.
 All participating nodes must use the same communication profile.
 
 Global CommDomain capability follows the backend that the node actually
