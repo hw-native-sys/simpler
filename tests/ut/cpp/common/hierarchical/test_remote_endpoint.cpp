@@ -1992,6 +1992,34 @@ TEST(RemoteEndpoint, RemoteBufferControlsRejectOutOfRangeSlices) {
     EXPECT_THROW(endpoint.control_remote_copy_to(handle, 0, bytes.data(), 1), std::invalid_argument);
 }
 
+TEST(RemoteEndpoint, CallableReferencesReachOnlyNestedSchedulers) {
+    Ring ring;
+    ring.init(1ULL << 20);
+    auto args = scalar_args();
+    args.set_callable_refs({{7}, {25}});
+    WorkerDispatch dispatch;
+    dispatch.task_slot = make_slot(ring, args);
+    for (const auto kind :
+         {WorkerEndpointKind::REMOTE_L2, WorkerEndpointKind::MPI_SUB, WorkerEndpointKind::REMOTE_L3}) {
+        SCOPED_TRACE(static_cast<int>(kind));
+        auto *transport = new FakeRemoteTransport();
+        RemoteL3Endpoint endpoint(3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), kind);
+        if (kind != WorkerEndpointKind::REMOTE_L3) {
+            EXPECT_THROW(endpoint.submit_progress(&ring, dispatch), std::invalid_argument);
+            EXPECT_TRUE(transport->last_frame.empty());
+            continue;
+        }
+        endpoint.submit_progress(&ring, dispatch);
+        const auto frame = remote_l3::decode_frame(transport->last_frame);
+        const auto payload = remote_l3::decode_task_payload(frame.payload.data(), frame.payload.size());
+        EXPECT_EQ(payload.args.callable_refs, args.callable_refs());
+        EXPECT_EQ(payload.args.scalars, std::vector<uint64_t>{7});
+        WorkerEndpointProgress progress;
+        EXPECT_TRUE(endpoint.poll_progress(progress));
+    }
+    ring.shutdown();
+}
+
 TEST(RemoteEndpoint, BareHostPointerWithoutSidecarIsRejectedAtSubmission) {
     Ring ring;
     ring.init(1ULL << 20);

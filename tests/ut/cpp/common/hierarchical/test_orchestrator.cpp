@@ -254,6 +254,28 @@ TEST_F(OrchestratorFixture, NextLevelTargetsMustBeValidAndDistinct) {
     EXPECT_THROW((void)orch.submit_next_level_group(C(42), {args, args}, cfg, {0, 0}), std::invalid_argument);
 }
 
+TEST_F(OrchestratorFixture, OnlySchedulerTasksCanBorrowCallables) {
+    auto scheduler = C(7);
+    scheduler.kind = CallableKind::PYTHON_SERIALIZED;
+    scheduler.target_namespace = TargetNamespace::LOCAL_PYTHON;
+    TaskArgs args;
+    args.set_callable_refs({{7}, {25}});
+    const auto before = allocator.next_task_id();
+    EXPECT_THROW((void)orch.submit_sub(scheduler, args), std::invalid_argument);
+    EXPECT_THROW((void)orch.submit_sub_group(scheduler, {{}, args}), std::invalid_argument);
+    EXPECT_THROW((void)orch.submit_next_level(C(42), args, cfg, 0), std::invalid_argument);
+    EXPECT_THROW((void)orch.submit_next_level_group(C(42), {{}, args}, cfg, {0, 1}), std::invalid_argument);
+    EXPECT_EQ(allocator.next_task_id(), before);
+
+    TaskArgs other;
+    other.set_callable_refs({{11}});
+    const auto group = orch.submit_next_level_group(scheduler, {args, other}, cfg, {1, 0});
+    const auto &slot = S(group.task_slot);
+    args.clear();
+    EXPECT_EQ(slot.args(0).callable_refs(), (std::vector<CallableReference>{{7}, {25}}));
+    EXPECT_EQ(slot.args(1).callable_refs(), other.callable_refs());
+}
+
 TEST_F(OrchestratorFixture, DependentTaskIsPending) {
     // Task A produces an OUTPUT at key 0xBEEF
     auto args_a = single_tensor_args(0xBEEF, TensorArgType::OUTPUT);

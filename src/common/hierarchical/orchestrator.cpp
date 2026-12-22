@@ -1557,7 +1557,7 @@ SubmitResult Orchestrator::submit_impl(
     auto run = current_building_run();
     if (args_list.empty()) throw std::invalid_argument("Orchestrator: args_list must not be empty");
     config.validate();
-    validate_worker_eligibility(worker_type, args_list.size(), target_worker_ids, eligible_worker_ids);
+    validate_worker_eligibility(worker_type, callable, args_list, target_worker_ids, eligible_worker_ids);
     validate_remote_sidecars(args_list, remote_sidecars, target_worker_ids, eligible_worker_ids);
     validate_explicit_deps(run->id, args_list);
     validate_submit_access(args_list);
@@ -1870,10 +1870,15 @@ void Orchestrator::enqueue_ready(TaskSlot slot) {
 }
 
 void Orchestrator::validate_worker_eligibility(
-    WorkerType worker_type, size_t args_count, const std::vector<int32_t> &target_worker_ids,
-    const std::vector<std::vector<int32_t>> &eligible_worker_ids
+    WorkerType worker_type, const CallableIdentity &callable, const std::vector<TaskArgs> &args_list,
+    const std::vector<int32_t> &target_worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids
 ) const {
+    const auto args_count = args_list.size();
     if (worker_type == WorkerType::SUB) {
+        for (const auto &args : args_list) {
+            if (!args.callable_refs().empty())
+                throw std::invalid_argument("SubWorker arguments cannot carry callable references");
+        }
         if (!eligible_worker_ids.empty() || (!target_worker_ids.empty() && args_count != 1)) {
             throw std::invalid_argument("Orchestrator: SUB worker selection requires a single target and task");
         }
@@ -1913,6 +1918,10 @@ void Orchestrator::validate_worker_eligibility(
     const std::vector<int32_t> empty_eligible;
     for (size_t i = 0; i < args_count; ++i) {
         const auto &eligible = eligible_worker_ids.empty() ? empty_eligible : eligible_worker_ids[i];
+        const TaskArgs &args = args_list[i];
+        if (!args.callable_refs().empty() &&
+            (callable.kind == CallableKind::CHIP_CALLABLE || callable.target_namespace == TargetNamespace::LOCAL_CHIP))
+            throw std::invalid_argument("chip arguments cannot carry callable references");
         if (!eligible_worker_ids.empty() && eligible.empty()) {
             throw std::invalid_argument(
                 "Orchestrator: final eligible worker-id set is empty for member " + std::to_string(i)
@@ -1933,6 +1942,11 @@ void Orchestrator::validate_worker_eligibility(
                     " is not a registered worker"
                 );
             }
+            const auto endpoint = target->caps().kind;
+            if (endpoint == WorkerEndpointKind::LOCAL_MAILBOX && task_args_blob_size(args) > MAILBOX_ARGS_CAPACITY)
+                throw std::invalid_argument("args blob exceeds mailbox capacity");
+            if (!args.callable_refs().empty() && endpoint == WorkerEndpointKind::REMOTE_L2)
+                throw std::invalid_argument("chip arguments cannot carry callable references");
             // A collective needs every member. Device lease controls run before
             // the run submits tasks, so reject a blocked group before queuing it.
             if (args_count > 1) {

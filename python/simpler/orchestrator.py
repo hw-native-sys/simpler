@@ -44,6 +44,7 @@ from typing import Any, cast
 from _task_interface import _group_host_sources, _SpmdExpander
 from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[reportMissingImports]
 
+from ._callable_args import bind_arguments
 from .buffer import AddressSpace, Buffer, BufferDescriptor
 from .buffer_export import BufferExport
 from .callable_identity import CallableHandle
@@ -68,6 +69,7 @@ from .task_interface import (
     _empty_remote_sidecar_for,
     _remote_sidecar_for,
     _RemoteTaskArgsSidecar,
+    _require_data_args,
     _validate_remote_sidecar_access,
     get_element_size,
 )
@@ -151,6 +153,7 @@ def _with_mpi_host_directions(
 
 
 def _reject_remote_sidecar_args(args: object, *, kind: str) -> None:
+    _require_data_args(args)
     if isinstance(args, TaskArgs) and _remote_sidecar_for(args) is not None:
         raise TypeError(f"RemoteTensorRef is only supported for RemoteCallable NEXT_LEVEL submits, not {kind}")
 
@@ -493,6 +496,9 @@ class Orchestrator:
                 if remote_sidecar is not None
                 else list(eligible_worker_ids)
             )
+            bound = [c_args]
+            bind_arguments(self._worker, (cpp_worker_id,), bound, (args,))
+            c_args = bound[0]
             if worker is not None and remote_sidecar is not None:
                 with worker._prepare_mpi_submission((remote_sidecar,)) as pending:
                     if remote_chip or (
@@ -704,6 +710,7 @@ class Orchestrator:
                         eligible_worker_ids if target_namespace == "REMOTE_TASK_DISPATCHER" else (worker_ids[index],),
                         worker_ids[index],
                     )
+            bind_arguments(self._worker, worker_ids, c_args_list, args_list)
             if worker is not None and remote_sidecars is not None:
                 with worker._prepare_mpi_submission(remote_sidecars) as pending:
                     for index, worker_id in enumerate(worker_ids):

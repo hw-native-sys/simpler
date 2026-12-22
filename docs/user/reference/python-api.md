@@ -670,6 +670,18 @@ Add tensors **in signature order**, before any scalars. Use `INPUT` for an
 input, `OUTPUT_EXISTING` for a caller-allocated output, and `INOUT` for an
 input/output view. `DataType` carries the element types.
 
+### Program arguments
+
+`TaskArgs.add_handle(h)` appends a registered `CallableHandle` for a scheduler.
+`args.handle(i)` reads it in insertion order, with a separate zero-based index
+from scalars and tensors. `clear()` removes all three kinds of arguments.
+`snapshot_for_replay()` returns `None` for arguments containing programs.
+
+Each receiving scheduler borrows only the part of the registration in its
+subtree, for the duration of the invocation. Submit to L2 or a SubWorker
+with data alone and pass the execution handle as the first submit argument.
+See [passing programs to nested schedulers](../../callable-identity-registration.md#passing-programs-to-nested-schedulers).
+
 ### SpmdTaskArgs
 
 For a local or standalone Direct MPI L3 submitting one CHIP callable to several workers,

@@ -12,7 +12,7 @@ Each MPI message contains a versioned frame.
 ```text
 FrameHeader:
   magic = "SLR3"
-  version = 12
+  version = 13
   frame_type =
     HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | CANCEL_TASK | PEER_CANCEL
     TASK_IMPORT_FD | TASK_STAGE | TASK_STAGE_ACK | TASK_PROGRESS | TASK_PREPARE | TASK_LAUNCH | TASK_ACTIVATE | TASK_CANCEL
@@ -71,7 +71,7 @@ Encoding rules:
 - Reserved fields must be written as zero and rejected when non-zero unless a
   later protocol version assigns them.
 
-SLR3 v12 encodes the following `CallConfigWire` fields in order.
+SLR3 v13 encodes the following `CallConfigWire` fields in order.
 Every TASK carries the L0 switch, the per-physical-subcore ring size, the
 per-dispatch A5 HBG Calendar PGO mode (`0 = default`, `1 = graph_only`,
 `2 = disabled`), and the top-level outer calendar bucket (`has_outer_calendar_hash`
@@ -100,7 +100,7 @@ The local fork/shm mailbox (task protocol v12) copies all 1,072 bytes of
 `CallConfig` directly (`=10iQ1024s` in Python). The nine `int32` fields occupy bytes 0–35 followed by
 a reserved alignment word at offset 36 and `outer_calendar_hash` at offset
 40. Writers must zero all four reserved bytes. C++ admission and the Python
-mailbox reader reject nonzero values. SLR3 v12 omits this word. `enable_core_swimlane` starts at offset 4, `core_swimlane_ring_size_mib` at
+mailbox reader reject nonzero values. SLR3 v13 omits this word. `enable_core_swimlane` starts at offset 4, `core_swimlane_ring_size_mib` at
 24, `calendar_pgo_mode` at 28, and `has_outer_calendar_hash` at 32. The
 1,024-byte `output_prefix` starts at offset 48. The [local run-state entry](../worker-manager.md#34-frame-layout)
 holds dispatch identity separately from the request frame.
@@ -134,13 +134,14 @@ ready_state
 
 The parent treats the endpoint as schedulable only after the `HELLO` exchange
 confirms `ready_state=READY`, matching `session_id`, matching `worker_id`,
-protocol version 12 in both the frame header and the HELLO payload, and
+protocol version 13 in both the frame header and the HELLO payload, and
 compatible feature sets.
 
-Deploy v12 on both ends of every SLR3 route. The handshake rejects mixed
+Deploy v13 on both ends of every SLR3 route. The handshake rejects mixed
 versions before the parent admits work. Both peers must agree on the
 owner-relative offsets of imported windows and the explicit L2 drain
-status in task completions.
+status in task completions. Every TASK includes the callable
+reference count, even when zero.
 
 `READY` is a scheduling barrier. A session that can answer liveness probes but
 has not completed prestart reports a non-ready state and must not receive TASK
@@ -162,10 +163,8 @@ config: CallConfigWire
 args: RemoteTaskArgsWire
 ```
 
-The TASK payload has exactly these top-level fields: callable digest,
-`CallConfigWire`, and `RemoteTaskArgsWire`. `RemoteTaskArgsWire` then carries
-the argument tensors, remote tensor descriptors, scalars, domain context
-bindings, and optional inline bytes.
+`RemoteTaskArgsWire` carries the argument tensors, remote tensor descriptors,
+scalars, domain context bindings, callable references and optional inline bytes.
 
 TASK frames carry the raw digest from the submitted parent-facing
 `CallableHandle.hashid`. Parent-side dependency inference has already consumed
@@ -204,6 +203,8 @@ remote_desc: OptionalRemoteTensorDescWire[tensor_count]
 scalars: uint64[scalar_count]
 domain_count: uint32
 domain_contexts: DomainContextBindingWire[domain_count]
+callable_ref_count: uint32
+callable_refs: uint8[callable_ref_count][32]
 inline_payload_bytes_len: uint32
 inline_payload_bytes: uint8[inline_payload_bytes_len]
 ```
@@ -225,9 +226,15 @@ generation. `domain_rank` is in `[0, 64)`. Every `scalar_index` must fall within
 the scalar array, must occur once at most, and must reference a zero scalar. The
 target L2 resolves that placeholder to its device-local communication context.
 
-For an unbound scalar `7` with no inline bytes, the bytes following the scalar
-array are `00 00 00 00` for `domain_count` and `00 00 00 00` for the inline
-length. To bind a single zero scalar, the same tail decodes as follows.
+Each `TaskArgs.add_handle()` contributes one opaque 32-byte reference in
+insertion order. A nested scheduler resolves each reference against its
+live registrations and exposes the borrowed handle through `args.handle(i)`.
+The target set stays within the receiving subtree and the sender's grant.
+Repeated references retain their positions. The maximum is 4,096 references
+per task. L2 and CPU SubWorker tasks require `callable_ref_count = 0`.
+
+With no domain bindings, callable references or inline bytes, three zero
+`uint32` words follow the scalars. Binding one zero scalar gives this tail.
 
 ```text
 01 00 00 00              domain_count = 1
@@ -236,6 +243,7 @@ length. To bind a single zero scalar, the same tail decodes as follows.
 02 00 00 00 00 00 00 00  generation = 2
 01 00 00 00              domain_rank = 1
 00 00 00 00              scalar_index = 0
+00 00 00 00              callable_ref_count = 0
 00 00 00 00              inline_payload_bytes_len = 0
 ```
 
@@ -974,7 +982,7 @@ The frame codec must reject:
 - bad magic or unsupported version;
 - payload length larger than configured maximum;
 - truncated frame headers or payloads;
-- tensor/scalar counts that overflow decoded payload size;
+- tensor, scalar or callable reference counts that exceed limits or available bytes
 - descriptor offsets outside the referenced handle;
 - `HOST_INLINE` payload offsets or lengths outside the inline byte arena;
 - non-`HOST_INLINE` descriptors with non-zero inline payload lengths;

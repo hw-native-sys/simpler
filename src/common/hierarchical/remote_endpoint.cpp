@@ -292,6 +292,8 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
     const TaskArgs &a = slot.args(group_index);
     if (!a.ccu_bindings().empty())
         throw std::invalid_argument("CCU bindings are local L3-to-CHIP metadata, not remote L3 arguments");
+    if (!a.callable_refs().empty() && caps_.kind != WorkerEndpointKind::REMOTE_L3)
+        throw std::invalid_argument("chip arguments cannot carry callable references");
     const RemoteTaskArgsSidecar &sidecar = slot.remote_sidecar_for(group_index);
     if (!sidecar.tensors.empty() && sidecar.tensors.size() != static_cast<size_t>(a.tensor_count())) {
         throw std::runtime_error(
@@ -300,6 +302,7 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
     }
     payload.args.inline_payload = sidecar.inline_payload;
     payload.args.domain_contexts = sidecar.domain_contexts;
+    payload.args.callable_refs = a.callable_refs();
     payload.args.tensors.reserve(static_cast<size_t>(a.tensor_count()));
     payload.args.remote_desc.reserve(static_cast<size_t>(a.tensor_count()));
 
@@ -435,6 +438,8 @@ SubHostLayout plan_sub_host_layout(const TaskArgs &args) {
     constexpr auto limit_error =
         "Direct MPI SubWorker Host arguments exceed the 1 MiB per-task staging or writeback limit. "
         "For a standalone local L3 pool, use l2_transport=\"mailbox\" for larger Host arguments.";
+    if (!args.callable_refs().empty())
+        throw std::invalid_argument("SubWorker arguments cannot carry callable references");
     if (!args.ccu_bindings().empty()) throw std::invalid_argument("MPI SubWorker requires Host arguments");
     SubHostLayout layout;
     layout.views.reserve(args.tensor_count());

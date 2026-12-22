@@ -1524,6 +1524,8 @@ class ImportRegistry:
         which never maps).
         """
         args = read_args_from_blob(blob_ptr, capacity)
+        if args._callable_refs():
+            raise ValueError("SubWorker tasks cannot receive handle arguments")
         tensors = []
         for i in range(args.tensor_count()):
             t = args.tensor(i)

@@ -245,7 +245,7 @@ device argument. To read a prior device result on the host, wait and explicitly
 copy it before submitting the next call. The caller retains host backing through
 completion; argument registration does not transfer its ownership.
 
-Remote protocol v12 represents location defaults and carries transfer metadata
+[Remote protocol v13](direct-mpi/protocol.md#task-payload) represents location defaults and carries transfer metadata
 for staged Host tensors on declarative L4-to-L3 endpoints and A2/A3 `host_build_graph`
 L2 Direct MPI endpoints. The encoder rejects requests the selected endpoint cannot represent.
 The 72-byte `ChipTensor` uses byte 70 for the request. Local endpoints must use the same build, as for every
@@ -597,16 +597,14 @@ determines which checks L3 repeats. A device backing resolved by
 `materialize` yields a pointer meaningful only on its owner chip.
 The submit path enforces this endpoint and `address_space` check.
 
-**There is no second blob format.** A `Tensor` travels in the TaskArgs mailbox
-blob that `write_blob` / `read_blob` implement in
-[`task_args_wire.h`](../src/common/task_interface/task_args_wire.h); that blob's
-element is the `Tensor`, and `TaskArgsView::tensors` validates each one as it decodes
-it. `ChipTensor` survives only in `ChipStorageTaskArgs`, the POD `ChipWorker`
-consumes — an L2 worker materializes into it inside `run` before calling down.
-
-Single-machine (host + device) L3→L2 and L4→L3→L2 dispatch is implemented and
-verified in `a2a3sim` and onboard `a2a3`. The remote **receive** side is a later
-phase (P2).
+The [mailbox argument blob](task-flow.md#mailbox-argument-layout) carries
+the same `Tensor` records with either header. `TaskArgsView::tensors` in
+[`task_args_wire.h`](../src/common/task_interface/task_args_wire.h) validates
+each view as the receiver decodes it. Callable references and CCU bindings
+have separate arrays after the scalars. Direct MPI decodes each
+`TensorWire` and resolves its descriptor on the receiving rank.
+At L2, the worker materializes the views into the `ChipTensor` records in
+`ChipStorageTaskArgs` before calling the chip runtime.
 
 Buffer lifecycle robustness is partly in place, and which guarantee applies
 depends on the API that releases the storage. `DynamicDeviceMemory.free` is atomic with a

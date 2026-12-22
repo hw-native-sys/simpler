@@ -167,6 +167,7 @@ def _materialize_chip_task_args(args: TaskArgs, registry: ImportRegistry) -> Chi
     """
     if not isinstance(args, TaskArgs):
         raise TypeError("chip argument materialization requires address-free TaskArgs")
+    _require_data_args(args)
     resolved = registry.materialize_args(args)
     return _ti_module.materialize_task_args(args, resolved)
 
@@ -907,6 +908,40 @@ _TASK_ARGS_CLEAR = TaskArgs.clear
 _TASK_ARGS_SNAPSHOT_FOR_REPLAY = TaskArgs.snapshot_for_replay
 _REMOTE_TASK_ARGS_STORAGE: weakref.WeakKeyDictionary[TaskArgs, _RemoteTaskArgsStorage] = weakref.WeakKeyDictionary()
 _REMOTE_TASK_ARGS_STORAGE_LOCK = threading.Lock()
+_CALLABLE_ARGUMENTS: weakref.WeakKeyDictionary[TaskArgs, list[CallableHandle]] = weakref.WeakKeyDictionary()
+
+
+def _task_args_add_handle(self: TaskArgs, handle: CallableHandle) -> None:
+    """Append a program for a scheduler to borrow, independently of tensors and scalars."""
+    from .callable_identity import CallableHandle  # noqa: PLC0415
+
+    if not isinstance(handle, CallableHandle):
+        raise TypeError("add_handle requires a CallableHandle returned by Worker.register")
+    with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+        _CALLABLE_ARGUMENTS.setdefault(self, []).append(handle)
+
+
+def _task_args_handle(self: TaskArgs, index: int) -> CallableHandle:
+    """Return the zero-based program argument in insertion order."""
+    if isinstance(index, bool) or not isinstance(index, int):
+        raise TypeError("handle index must be an integer")
+    with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+        handles = _CALLABLE_ARGUMENTS.get(self)
+        if not handles or not 0 <= index < len(handles):
+            raise IndexError("handle index out of range")
+        return handles[index]
+
+
+def _callable_arguments(args: TaskArgs) -> tuple[CallableHandle, ...]:
+    if args._callable_refs():
+        raise ValueError("raw callable references cannot be submitted as TaskArgs")
+    with _REMOTE_TASK_ARGS_STORAGE_LOCK:
+        return tuple(_CALLABLE_ARGUMENTS.get(args, ()))
+
+
+def _require_data_args(args: object) -> None:
+    if isinstance(args, TaskArgs) and _callable_arguments(args):
+        raise ValueError("L2 and SubWorker tasks cannot receive handle arguments")
 
 
 def _sidecar_from_ref(storage: _RemoteTaskArgsStorage, ref: RemoteTensorRef) -> _RemoteTensorSidecar:
@@ -981,6 +1016,7 @@ def _task_args_clear(self: TaskArgs) -> None:
     _TASK_ARGS_CLEAR(self)
     with _REMOTE_TASK_ARGS_STORAGE_LOCK:
         _REMOTE_TASK_ARGS_STORAGE.pop(self, None)
+        _CALLABLE_ARGUMENTS.pop(self, None)
 
 
 def _task_args_snapshot_for_replay(self: TaskArgs) -> TaskArgs | None:
@@ -991,7 +1027,7 @@ def _task_args_snapshot_for_replay(self: TaskArgs) -> TaskArgs | None:
     worker.alloc_shared_tensor() intermediates across runs, even with FORK_SHM.
     """
     with _REMOTE_TASK_ARGS_STORAGE_LOCK:
-        if self in _REMOTE_TASK_ARGS_STORAGE:
+        if self in _REMOTE_TASK_ARGS_STORAGE or self in _CALLABLE_ARGUMENTS:
             return None
         return _TASK_ARGS_SNAPSHOT_FOR_REPLAY(self)
 
@@ -1012,6 +1048,8 @@ def _task_args_add_domain_context(self: TaskArgs, domain: CommDomainHandle, rank
     storage.domain_contexts.append(binding)
 
 
+TaskArgs.add_handle = _task_args_add_handle
+TaskArgs.handle = _task_args_handle
 TaskArgs.add_domain_context = _task_args_add_domain_context
 TaskArgs.add_tensor = _task_args_add_tensor
 TaskArgs.clear = _task_args_clear

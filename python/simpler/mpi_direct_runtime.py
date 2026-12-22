@@ -1036,6 +1036,8 @@ def _execute_subworker_task(function, args) -> bytes:
     )
     from .remote_l3_session import _tensor_extent_bytes  # noqa: PLC0415
 
+    if args.callable_refs:
+        raise ValueError("MPI SubWorker arguments cannot carry callable references")
     if args.domain_contexts:
         raise ValueError("MPI SubWorker requires Host arguments")
     if len(args.tensors) != len(args.remote_desc):

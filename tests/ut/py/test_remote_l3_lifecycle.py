@@ -354,7 +354,7 @@ def test_inline_backings_close_independently_after_the_run_releases_its_args(mon
     monkeypatch.setattr(
         remote_l3_session,
         "decode_task_payload",
-        lambda _: SimpleNamespace(callable_digest=digest, args=(), config=CallConfig()),
+        lambda _: SimpleNamespace(callable_digest=digest, args=SimpleNamespace(callable_refs=()), config=CallConfig()),
     )
     monkeypatch.setattr(remote_l3_session, "_materialize_task_args", lambda *a, **kw: (TaskArgs(), [first, second]))
 

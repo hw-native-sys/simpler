@@ -45,7 +45,6 @@ from .main import (
     _array,
     _build_chip_callable,
     _check_cleanup_reports,
-    _digest_from_args,
     remote_l3_vector_orch,
     run,
 )
@@ -62,7 +61,7 @@ class _CoexistingDomains:
     @contextmanager
     def task_scope(self, args):
         # Only the first L3 owns a second domain during this test.
-        action = args.scalar(8)
+        action = args.scalar(4)
         if action == 1:
 
             def allocate(orch, _args, _cfg):
@@ -104,12 +103,12 @@ def _tload_buffers():
 
 def _cross_l3_bound_tload(orch, args, cfg):
     ref = CommDomainRef(args.scalar(2).to_bytes(8, "little"), args.scalar(0), args.scalar(3))
-    action = args.scalar(8)
+    action = args.scalar(4)
     if action in (1, 2):
         return
     domain = orch.get_domain("owned-l3" if action in (3, 4) else ref)
-    if args.scalar_count() > 9:
-        with socket.create_connection(("127.0.0.1", args.scalar(9)), timeout=15) as gate:
+    if args.scalar_count() > 5:
+        with socket.create_connection(("127.0.0.1", args.scalar(5)), timeout=15) as gate:
             gate.sendall(b"A")
             assert gate.recv(1) == b"G"
     target = args.scalar(1)
@@ -136,13 +135,12 @@ def _cross_l3_bound_tload(orch, args, cfg):
         orch.copy_from_domain(domain, rank, 2, offset=2 * boundary - 1)
     with pytest.raises(ValueError, match="declared buffer slices"):
         orch.copy_to_domain(domain, rank, b"xx", offset=2 * boundary - 1)
-    digest = b"".join(args.scalar(i).to_bytes(8, "little") for i in range(4, 8))
     chip_args = TaskArgs()
     for name, tag in (("input", TensorArgType.INPUT), ("result", TensorArgType.OUTPUT_EXISTING)):
         chip_args.add_tensor(buffers[name].tensor((COUNT,), DataType.FLOAT32), tag)
     chip_args.add_scalar(size)
     chip_args.add_domain_context(domain, rank)
-    orch.submit_next_level(get_inner_handle(digest.hex()), chip_args, cfg, worker=target)
+    orch.submit_next_level(args.handle(0), chip_args, cfg, worker=target)
     with pytest.raises(RuntimeError, match="direct device control cannot follow a task submission"):
         orch.copy_from_domain(domain, rank, 4, buffer="input")
     with pytest.raises(RuntimeError, match="direct device control cannot follow a task submission"):
@@ -276,7 +274,7 @@ def _cross_l3_domain_controller(context):
         args.add_scalar(0)
         args.add_scalar(int.from_bytes(ref.owner_instance_id, "little"))
         args.add_scalar(ref.generation)
-        _add_digest_scalars(args, bytes(chip.digest))
+        args.add_handle(chip)
         args.add_scalar(action)
         if gate_port is not None:
             args.add_scalar(gate_port)
@@ -397,6 +395,11 @@ def test_direct_mpi_cross_l3_global_domain(st_platform, st_device_ids, tmp_path,
     _run_cross_l3_topology(topology_path, sys.executable, mpirun_path=launcher)
 
 
+# Only the retirement probe names a digest. The sender no longer owns a live handle.
+def _digest_from_args(args: TaskArgs) -> bytes:
+    return b"".join(int(args.scalar(index)).to_bytes(8, "little", signed=False) for index in range(4))
+
+
 def _check_retired_chip(_orch, args, _cfg):
     with pytest.raises(KeyError, match="is not installed"):
         get_inner_handle(_digest_from_args(args).hex())
@@ -411,7 +414,9 @@ class _LocalChipRegistration:
     @contextmanager
     def task_scope(self, args):
         if self.handle is not None:
-            assert self.handle.digest == _digest_from_args(args)
+            assert self.handle.digest == (
+                _digest_from_args(args) if args.scalar_count() == 4 else args.handle(0).digest
+            )
             if self.child_first:
                 self.worker.unregister(self.handle)
                 self.handle = None
@@ -440,14 +445,17 @@ def _exercise_chip_registration(worker, platform, *, local_chips=False):
     worker.unregister(first)
     buffers = [worker.create_buffer(NBYTES) for _ in range(3)]
 
-    def vector_args(handle, lhs):
+    def vector_args(handle, lhs, *, retired=False):
         args = TaskArgs()
         for index, value in enumerate((lhs, 3, -1)):
             with buffers[index].host_view() as view:
                 view[:] = bytes(_array(value))
             direction = TensorArgType.OUTPUT if index == 2 else TensorArgType.INPUT
             args.add_tensor(buffers[index].tensor((ELEMENTS,), DataType.FLOAT32), direction)
-        _add_digest_scalars(args, bytes(handle.digest))
+        if retired:
+            _add_digest_scalars(args, bytes(handle.digest))
+        else:
+            args.add_handle(handle)
         return args
 
     def check_registration(handle, lhs):
@@ -467,7 +475,7 @@ def _exercise_chip_registration(worker, platform, *, local_chips=False):
 
         worker.unregister(handle)
 
-        local = vector_args(handle, 17) if local_chips and handle is chip else None
+        local = vector_args(handle, 17, retired=True) if local_chips and handle is chip else None
 
         def check_children(orch, args, cfg):
             orch.submit_next_level(probe, args, cfg, worker=0)
@@ -540,7 +548,7 @@ _intermediates = {}
 
 def _routed_vector_add(orch, args, cfg):
     session = orch._worker._mpi_direct_session
-    expected_chip = session.topology.executor_for_rank(args.scalar(6))
+    expected_chip = session.topology.executor_for_rank(args.scalar(2))
     assert session.parent_rank == expected_chip.parent_rank
     owner = expected_chip.worker_id
     if not args.tensor_count():
@@ -555,13 +563,13 @@ def _routed_vector_add(orch, args, cfg):
     first.add_tensor(args.tensor(0), TensorArgType.INPUT)
     first.add_tensor(args.tensor(1), TensorArgType.INPUT)
     first.add_tensor(intermediate, TensorArgType.OUTPUT_EXISTING)
-    orch.submit_next_level(get_inner_handle(_digest_from_args(args).hex()), first, cfg, worker=args.scalar(4))
+    orch.submit_next_level(args.handle(0), first, cfg, worker=args.scalar(0))
     second = TaskArgs()
     second.add_tensor(intermediate, TensorArgType.INPUT)
     second.add_tensor(args.tensor(1), TensorArgType.INPUT)
     second.add_tensor(args.tensor(2), TensorArgType.OUTPUT_EXISTING)
-    _add_digest_scalars(second, _digest_from_args(args))
-    second.add_scalar(args.scalar(4))
+    second.add_handle(args.handle(0))
+    second.add_scalar(args.scalar(0))
     remote_l3_vector_orch(orch, second, cfg)
 
 
@@ -575,7 +583,7 @@ def _run_l4_host_tasks(worker, program, routes, cases):
     buffers = [worker.create_buffer(NBYTES) for _ in range(3)]
 
     def graph(orch, args, cfg):
-        orch.submit_next_level(target, args, cfg, worker=args.scalar(5))
+        orch.submit_next_level(target, args, cfg, worker=args.scalar(1))
 
     for iteration in range(2):
         for index, (node, device) in enumerate(routes):
@@ -589,7 +597,7 @@ def _run_l4_host_tasks(worker, program, routes, cases):
             expected = topology.children_of(nodes[node].rank)[device]
             release = TaskArgs()
             for request in (task, release):
-                _add_digest_scalars(request, bytes(chip.digest))
+                request.add_handle(chip)
                 request.add_scalar(device)
                 request.add_scalar(node)
                 request.add_scalar(expected.rank)

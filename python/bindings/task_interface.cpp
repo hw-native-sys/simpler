@@ -3607,6 +3607,34 @@ NB_MODULE(_task_interface, m) {
     // --- TaskArgs (unified vector-backed builder with per-tensor TensorArgType tags) ---
     nb::class_<TaskArgs>(m, "TaskArgs", nb::is_weak_referenceable())
         .def(nb::init<>())
+        .def(
+            "_with_callable_refs",
+            [](const TaskArgs &self, nb::list entries) {
+                if (entries.size() > MAX_CALLABLE_REFERENCES)
+                    throw std::invalid_argument("too many callable references");
+                std::vector<CallableReference> refs;
+                refs.reserve(entries.size());
+                for (nb::handle entry : entries) {
+                    const auto bytes = nb::cast<nb::bytes>(entry);
+                    CallableReference ref;
+                    if (bytes.size() != ref.size()) throw std::invalid_argument("invalid callable reference length");
+                    std::memcpy(ref.data(), bytes.c_str(), ref.size());
+                    refs.push_back(ref);
+                }
+                TaskArgs result = self;
+                result.set_callable_refs(std::move(refs));
+                return result;
+            }
+        )
+        .def(
+            "_callable_refs",
+            [](const TaskArgs &self) {
+                nb::list result;
+                for (const auto &ref : self.callable_refs())
+                    result.append(nb::bytes(ref.data(), ref.size()));
+                return result;
+            }
+        )
         .def("_with_scalar_values", &TaskArgs::with_scalar_values, nb::arg("values"))
         .def("_validate_mpi_subworker", &RemoteL3Endpoint::validate_sub_task_args)
         .def(
@@ -3820,7 +3848,8 @@ NB_MODULE(_task_interface, m) {
         .def(
             "snapshot_for_replay",
             [](const TaskArgs &args) -> std::optional<TaskArgs> {
-                if (args.explicit_dep_count() != 0 || !args.ccu_bindings().empty() || args.has_storage_references())
+                if (args.explicit_dep_count() != 0 || !args.ccu_bindings().empty() || !args.callable_refs().empty() ||
+                    args.has_storage_references())
                     return std::nullopt;
                 for (int32_t i = 0; i < args.tensor_count(); ++i) {
                     const auto backend = static_cast<BackendKind>(args.tensor(i).buffer.backend_kind);
@@ -5457,6 +5486,8 @@ NB_MODULE(_task_interface, m) {
     m.def(
         "materialize_task_args",
         [](const TaskArgs &args, nb::list resolved) -> ChipStorageTaskArgs {
+            if (!args.callable_refs().empty())
+                throw std::invalid_argument("chip arguments cannot carry callable references");
             if (resolved.size() != static_cast<size_t>(args.tensor_count()))
                 throw std::invalid_argument("materialize: argument binding count mismatch");
             ChipStorageTaskArgs out;
@@ -5495,6 +5526,11 @@ NB_MODULE(_task_interface, m) {
             for (uint32_t i = 0; i < view.ccu_binding_count; ++i)
                 bindings.push_back(view.ccu_binding(i));
             args.set_ccu_bindings(std::move(bindings));
+            std::vector<CallableReference> refs;
+            refs.reserve(view.callable_ref_count);
+            for (uint32_t i = 0; i < view.callable_ref_count; ++i)
+                refs.push_back(view.callable_ref(i));
+            args.set_callable_refs(std::move(refs));
             return args;
         },
         nb::arg("blob_ptr"), nb::arg("capacity"),

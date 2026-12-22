@@ -1503,7 +1503,7 @@ class TestLevel2Lifecycle:
         digest = bytes(worker_mod.CALLABLE_HASH_DIGEST_BYTES)
         outer_config = CallConfig()
         outer_config.enable_core_swimlane = True
-        monkeypatch.setattr(worker_mod, "_reexport_args_from_mailbox", lambda *args: TaskArgs())
+        monkeypatch.setattr(worker_mod, "_reexport_args_from_mailbox", lambda *args: (TaskArgs(), []))
         monkeypatch.setattr(worker_mod, "_read_config_from_mailbox", lambda *args, **kwargs: outer_config)
 
         def handle_two_tasks(_buf, _addr, *, handle_task, **_kwargs):

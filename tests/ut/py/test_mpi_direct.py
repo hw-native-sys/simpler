@@ -2173,6 +2173,12 @@ def test_progress_drain_timeout_exits_without_concurrent_mpi_abort(monkeypatch):
     world.Abort.assert_not_called()
 
 
+def test_subworker_rejects_callable_references_before_calling_python():
+    args = wire.RemoteTaskArgsWire((), (), (), b"", callable_refs=(bytes(32),))
+    with pytest.raises(ValueError, match="SubWorker.*callable references"):
+        runtime_mod._execute_subworker_task(lambda _: pytest.fail("callable reference reached callback"), args)
+
+
 def test_subworker_rejects_oversized_inline_input_before_calling_python():
     size = wire.MAX_INLINE_PAYLOAD_BYTES + 1
     args = wire.RemoteTaskArgsWire((), (), (), bytes(size))
@@ -2196,12 +2202,9 @@ def _update_subworker_host_views(args):
 
 
 def _forward_subworker_args(orch, args, _config):
-    from simpler.remote_l3_session import get_inner_handle  # noqa: PLC0415
-
-    digest = b"".join(args.scalar(i).to_bytes(8, "little") for i in range(4)).hex()
     child = TaskArgs()
     child.add_tensor(args.tensor(0), TensorArgType.INOUT)
-    orch.submit_sub(get_inner_handle(digest), child, worker=15)
+    orch.submit_sub(args.handle(0), child, worker=15)
 
 
 def _increment_subworker_host_value(args):
@@ -2314,8 +2317,7 @@ def _subworker_host_copy_case(*, nested, platform, automatic=False):
                 if nested and not fail:
                     child = TaskArgs()
                     child.add_tensor(host.tensor((1,), DataType.INT64, byte_offset=8), TensorArgType.INOUT)
-                    for offset in range(0, len(increment.digest), 8):
-                        child.add_scalar(int.from_bytes(increment.digest[offset : offset + 8], "little"))
+                    child.add_handle(increment)
                     orch.submit_next_level(forward, child, cfg, worker=0)
 
             with pytest.raises(RuntimeError, match="injected SUB error"):

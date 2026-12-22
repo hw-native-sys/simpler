@@ -19,10 +19,10 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
+from simpler.callable_identity import CallableHandle
 from simpler.mpi_direct_cleanup import MpiDirectCleanupReport
 from simpler.mpi_direct_supervisor import run_supervisor
 from simpler.mpi_direct_topology import MpiDirectTopology, expand_l4_mpi_topology
-from simpler.remote_l3_session import get_inner_handle
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -54,18 +54,14 @@ def _parse_devices(value: str, *, label: str) -> tuple[int, ...]:
     return device_ids
 
 
-def _digest_from_args(args: TaskArgs) -> bytes:
-    return b"".join(int(args.scalar(index)).to_bytes(8, "little", signed=False) for index in range(4))
-
-
 def remote_l3_vector_orch(orch, args: TaskArgs, cfg: CallConfig) -> None:
-    chip_handle = get_inner_handle(_digest_from_args(args).hex())
+    chip_handle = args.handle(0)
     chip_args = TaskArgs()
     chip_args.add_tensor(args.tensor(0), TensorArgType.INPUT)
     chip_args.add_tensor(args.tensor(1), TensorArgType.INPUT)
     chip_args.add_tensor(args.tensor(2), TensorArgType.OUTPUT_EXISTING)
     _REMOTE_KEEPALIVE[:] = [chip_args]
-    orch.submit_next_level(chip_handle, chip_args, cfg, worker=args.scalar(4))
+    orch.submit_next_level(chip_handle, chip_args, cfg, worker=args.scalar(0))
 
 
 def _build_chip_callable(platform: str, runtime: str, *, cache_only: bool = False) -> ChipCallable:
@@ -95,13 +91,12 @@ def _array(value: float) -> Any:
     return FloatArray(*([value] * ELEMENTS))
 
 
-def _task_args(handles: list[RemoteBufferHandle], digest: bytes) -> TaskArgs:
+def _task_args(handles: list[RemoteBufferHandle], chip_handle: CallableHandle) -> TaskArgs:
     args = TaskArgs()
     for index, handle in enumerate(handles):
         direction = TensorArgType.OUTPUT_EXISTING if index == 2 else TensorArgType.INPUT
         args.add_tensor(RemoteTensorRef(handle, shape=(ELEMENTS,), dtype=DataType.FLOAT32), direction)
-    for offset in range(0, len(digest), 8):
-        args.add_scalar(int.from_bytes(digest[offset : offset + 8], "little", signed=False))
+    args.add_handle(chip_handle)
     args.add_scalar(0)  # L2 worker on the selected L3
     return args
 
@@ -139,7 +134,7 @@ def controller(context) -> None:
                 allocations.callback(worker.remote_free, handle)
                 worker.remote_copy_to(handle, _array(value), NBYTES)
                 handles.append(handle)
-            tasks.append((worker_id, _task_args(handles, chip_handle.digest)))
+            tasks.append((worker_id, _task_args(handles, chip_handle)))
             results.append((handles[2], lhs + rhs))
 
         def parent_orch(orch, _args, cfg):

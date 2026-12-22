@@ -423,7 +423,9 @@ def test_mpi_l2_keeps_channel_open_after_preparation_refusal(monkeypatch):
         monkeypatch.setattr(
             remote_l3_session,
             "decode_task_payload",
-            lambda _payload: SimpleNamespace(callable_digest=digest, args=None, config=CallConfig()),
+            lambda _payload: SimpleNamespace(
+                callable_digest=digest, args=SimpleNamespace(callable_refs=()), config=CallConfig()
+            ),
         )
         monkeypatch.setattr(remote_l3_session, "_materialize_task_args", lambda *_args, **_kwargs: (TaskArgs(), []))
         remote_l3_session._run_command_loop(
@@ -493,7 +495,9 @@ def test_mpi_l2_can_release_export_after_task_failure_or_interruption(monkeypatc
         monkeypatch.setattr(
             remote_l3_session,
             "decode_task_payload",
-            lambda _payload: SimpleNamespace(callable_digest=digest, args=None, config=CallConfig()),
+            lambda _payload: SimpleNamespace(
+                callable_digest=digest, args=SimpleNamespace(callable_refs=()), config=CallConfig()
+            ),
         )
         monkeypatch.setattr(remote_l3_session, "_materialize_task_args", lambda *_args, **_kwargs: (TaskArgs(), []))
         connection = Mock(
