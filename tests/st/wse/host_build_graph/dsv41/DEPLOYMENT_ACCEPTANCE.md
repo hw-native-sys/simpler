@@ -13,9 +13,9 @@ placement and tolerance policy. Compare the same mode before and after.
 
 | Entry | Tasks | Blocks | Original checks |
 | ----- | ----: | -----: | --------------- |
-| Basic L0 SWA | 64 | 1360 | 110 |
-| MLA Prolog component chain | 40 | 816 | 17 outputs |
-| L2 C2 Full default | 85 | 1720 | 118, covering 350 physical owners |
+| Basic L0 SWA | 64 | 1280 | 110 |
+| MLA Prolog component chain | 40 | 736 | 17 outputs |
+| L2 C2 Full default | 85 | 1640 | 118, covering 350 physical owners |
 | Scan through attention within that layer | 8 | 200 | Included in the same 118 checks |
 
 For each invocation require one root submission, one Run, one grouped
@@ -27,8 +27,10 @@ addresses. Explain and verify every count difference. Preserve necessary
 communication. Audit the real graph with the case runner and
 [capture counters](cases/common/dispatch_counts.py).
 
-Keep QA and Query independent of KV, including K1 and K20. Check both
-directions for accidental paths. In L0 both branches must reach K134.
+Keep QA and Query independent of KV, including K1, K229, K18 and K20.
+K201 feeds both K1 and K229, and K229 feeds K18. Check both directions
+for accidental paths, including any path between K1 and K229. In L0 both
+branches must reach K134.
 Preserve valid completion edges for shared cores. SWA consumes the projected
 Query and the updated Window, preserving last-write order for duplicate
 slots. Preload static sink, visible positions and controls. Keep dynamic

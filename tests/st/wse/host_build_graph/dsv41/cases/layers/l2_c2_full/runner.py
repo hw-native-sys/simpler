@@ -330,7 +330,7 @@ def _measure(program, worker, work, *, trial, inputs, built, devices, expected):
                 replay["dispatches"],
                 replay["tasks"],
                 replay["blocks"],
-            ) == (1, 1, 4, 85, 1720)
+            ) == (1, 1, 4, 85, 1640)
             observed["replay_counts"] = dict(replay, completion_waits=1, previous_handle_waits=0, h2d_bytes=0)
 
         with (

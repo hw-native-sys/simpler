@@ -10,10 +10,10 @@ separately from new submissions and from the waits in rejection tests.
 
 | Layer | Tasks | Blocks | Producer and consumer |
 | ----- | ----: | -----: | --------------------- |
-| L20 | 89 | 1808 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
-| L24 | 84 | 1720 | K138 rescores the L20 candidates, K134 reads the new selection |
-| L25 | 68 | 1440 | K134 uses the accepted L24 selection and L20 pool |
-| Full chain | 241 | 4968 | Three distinct root submissions and 12 Device dispatches |
+| L20 | 89 | 1728 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
+| L24 | 84 | 1640 | K138 rescores the L20 candidates, K134 reads the new selection |
+| L25 | 68 | 1360 | K134 uses the accepted L24 selection and L20 pool |
+| Full chain | 241 | 4728 | Three distinct root submissions and 12 Device dispatches |
 
 ```bash
 python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l20_l24_l25 --platform wsesim --manual include --device 0-3

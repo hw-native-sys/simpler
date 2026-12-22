@@ -88,7 +88,7 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None, flash_norm
         flags = {"flash_norm": flash_norm} if program is qa_norm else {}
         children += program.children(platform, build_dir=directory, pto_isa_root=pto_isa_root, **flags)
     for kernel_id, source, signature in (
-        (229, "hidden.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 2),
+        (229, "hidden.cpp", [D.INOUT, D.IN, D.SCALAR]),
         (226, "qr.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 2),
         (216, "query.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 2),
     ):

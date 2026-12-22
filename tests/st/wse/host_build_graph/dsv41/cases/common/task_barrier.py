@@ -53,7 +53,7 @@ def _layer_orders(binding, child):
     orders = {
         **({104: dense} if "engram" in binding.bindings.records else {}),
         201: dense,
-        229: dense + kv,
+        229: kv,
         18: kv,
         20: kv[:8],
         61: dense,
@@ -100,8 +100,8 @@ def _layer_groups(binding, orders):
     keep = int(binding.stages["ffn"]["keep_down_shards"])
     for kernel, group, count in (
         *(((104, 3, 4),) if "engram" in binding.bindings.records else ()),
-        (201, 3, 3 + extra),
-        (229, 4, 2),
+        (201, 3, 4 + extra),
+        (229, 7, 2),
         (18, 7, 3),
         (61, 3, 4),
         (131, 3, 3),
@@ -215,7 +215,7 @@ def _paged_graph(binding, layer, folder, child, combine):
     query = q["query_cores"][child]
     orders = {
         201: core,
-        229: tuple(core) + tuple(kv),
+        229: kv,
         1: core,
         14: core,
         18: kv,
@@ -259,7 +259,7 @@ def _paged_graph(binding, layer, folder, child, combine):
             ids[k] = tid
     required = [
         (201, 229),
-        (229, 1),
+        (201, 1),
         (1, 14),
         (14, 226),
         (226, 17),

@@ -34,7 +34,7 @@ inline void deploy(orchestration::Composition &graph, const ChipTaskArgs &root, 
     const auto stored = publish(graph, root, norm);
     auto idx_weights = paged_bindings::idx_weights(root);
     const auto weights = index_qw::deploy_weights(graph, idx_weights->value, norm);
-    const auto projected = graph.call(hc->value, hc_qa::deploy_projection, delivered);
+    const auto projected = graph.call(hc->value, hc_qa::deploy_projection, norm);
     const auto normalized = graph.call(qa->value, qa_norm::deploy, projected);
     const auto replicas = graph.call(qr->value, mla_prolog::deploy_qr, normalized);
     const auto q = graph.call(qkv->value, window_qkv::deploy_query, replicas);

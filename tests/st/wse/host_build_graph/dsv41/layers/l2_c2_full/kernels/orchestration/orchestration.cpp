@@ -59,7 +59,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     const auto compressed = l2_c2_full::deploy_compress(graph, c2->value, norm);
     auto idx_weights = l2_bindings::idx_weights(root);
     const auto weights = index_qw::deploy_weights(graph, idx_weights->value, norm);
-    const auto projected = graph.call(hc->value, hc_qa::deploy_projection, delivered);
+    const auto projected = graph.call(hc->value, hc_qa::deploy_projection, norm);
     const auto normalized = graph.call(qa->value, qa_norm::deploy, projected);
     const auto replicas = graph.call(qr->value, mla_prolog::deploy_qr, normalized);
     const auto q = graph.call(qkv->value, window_qkv::deploy_query, replicas);

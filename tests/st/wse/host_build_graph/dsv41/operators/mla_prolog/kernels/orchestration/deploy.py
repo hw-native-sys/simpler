@@ -85,12 +85,13 @@ def _delivery_arguments(binding, child, kind):
     for values, tag in zip(binding["delivery"][kind], (TensorArgType.INOUT, TensorArgType.INPUT), strict=True):
         for tensor in values[child::4]:
             args.add_tensor(tensor, tag)
-    group = binding["group_ids"][0 if kind == "qr" else 1]
+    # Hidden receivers share the KV Group: both launches use the same 40 Core endpoints.
+    group = binding["group_ids"][0 if kind == "qr" else 2 if kind == "hidden" else 1]
     for value in (child, group, *binding["device_ids"]):
         args.add_scalar(value)
     rows = binding["qr_cores"] if kind == "qr" else ()
     if kind == "hidden":
-        rows = (binding["qa"]["cores"][child], binding["qkv"]["kv_cores"][child])
+        rows = binding["qkv"]["kv_cores"]
     for row in rows:
         for word in pack_core_list(row):
             args.add_scalar(word)
