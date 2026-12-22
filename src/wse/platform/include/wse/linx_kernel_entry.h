@@ -40,6 +40,6 @@ void invoke_linx_kernel(int64_t *args) {
 }
 }  // namespace
 
-extern "C" __attribute__((used, visibility("default"))) inline LinxKernel wse_linx_bind_kernel_v3(LinxKernel body) {
+extern "C" __attribute__((used, visibility("default"))) inline LinxKernel wse_linx_bind_kernel(LinxKernel body) {
     return body && bound_linx_kernel(body) == body ? invoke_linx_kernel : nullptr;
 }

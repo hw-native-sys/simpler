@@ -1011,7 +1011,7 @@ GroupPort GroupRun::port() {
         },
         [](void *p, uint64_t task, uint32_t id, uint32_t r) {
             const auto &endpoint = static_cast<GroupRun *>(p)->binding(task, id).members.at(r);
-            return endpoint;
+            return GroupMember{endpoint.core_id, endpoint.pe_id};
         },
         [](void *p, uint64_t task, uint32_t id, uint32_t c, uint32_t pe) {
             static_cast<GroupRun *>(p)->sync(task, id, c, pe);

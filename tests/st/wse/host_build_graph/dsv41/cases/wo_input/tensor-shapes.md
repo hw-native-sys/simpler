@@ -19,9 +19,9 @@ The packed control at scalar 7 contains a 16-bit rotation transfer mask.
 Bit 16 selects a Device-local packet Group when all sixteen attention
 roots have completed a shared publication barrier and every rotation is
 local. The eight packet sources for each head group belong to its Device.
-Bit 17 reports whether any Device needs remote rotation. All Devices make the same decision about the input rendezvous.
+Other launches keep their original 64-owner readiness Group.
 
-Each active Core reserves 80,128 bytes for heads, packet, codes, scales, the 33,792-byte AllGather result, a 64-byte rank table and 64 bytes for counters and padding, plus 2,048 bytes only for a missing table supplied by the Host. The 14 inactive Cores per Device reserve no WO-input frame.
+Each active Core reserves 46,208 bytes for heads, packet, codes and scales, plus 2,048 bytes only for a missing table supplied by the Host. The 14 inactive Cores per Device reserve no WO-input frame.
 
 `fixed_batch` aligns with Recipes BF16 angle inputs. The Host reads D96 cos and inverse-rotation sin, restores sin to the forward coefficient, rounds both to BF16 using round-to-nearest-even, then expands them to FP32 and distributes them interleaved as `[token, pair, (cos, sin)]`. L0, L2, L3, L20, L24 and L25 round forward coefficients to BF16 during Q/KV projection deployment; WO directly reuses this FP32-stored table for inverse rotation. The six layers' CPU Golden also computes Q, KV and WO from the same forward logical inputs.
 

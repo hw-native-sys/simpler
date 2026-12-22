@@ -42,7 +42,7 @@ extern "C" void kernel_entry(int64_t *args) {
         const auto ready = wse::dma_subscribe(args, notice, 4 * 128);
         if (wse::dma_test(args, ready)) throw std::runtime_error("DMA counter ready before submission");
         __atomic_store_n(&signals.ready, 1u, __ATOMIC_RELEASE);
-        wse::dma_wait_notify(args, ready);
+        wse::dma_wait(args, ready);
         for (int row = 0; row < 4; ++row) {
             for (int col = 0; col < 40; ++col) {
                 const float expected = col < 32 ? float(row * 32 + col) : -1.0f;
@@ -56,6 +56,9 @@ extern "C" void kernel_entry(int64_t *args) {
     const auto contiguous = wse::dma_submit(args, {address(1), address(0), 1, 512, 512, 512});
     const auto strided = wse::dma_submit(args, {address(2), address(0), 4, 128, 128, 160, notice});
     wait_for(signals.consumed, 1);
-    wse::dma_wait_source(args, strided);
-    wse::dma_wait_source(args, contiguous);
+    wse::dma_wait(args, strided);
+    if (!wse::dma_test(args, strided)) throw std::runtime_error("Missing DMA push completion");
+    wse::dma_release(args, strided);
+    wse::dma_wait(args, contiguous);
+    wse::dma_release(args, contiguous);
 }

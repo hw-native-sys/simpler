@@ -91,25 +91,6 @@ def admission_artifacts(tmp_path_factory):
         ["c++", "-shared", "-fPIC", str(source), str(path / "missing-wse.cpp"), "-o", str(path / "legacy-wse.so")],
         check=True,
     )
-    # An older image can have both the target metadata and the old LINX binder.
-    legacy = path / "legacy-binder.cpp"
-    legacy.write_text(
-        'extern "C" void *wse_linx_bind_kernel(void *entry) { return entry; }\n'
-        'extern "C" void *wse_linx_bind_kernel_v2(void *entry) { return entry; }\n'
-    )
-    subprocess.run(
-        [
-            "c++",
-            "-shared",
-            "-fPIC",
-            str(source),
-            str(path / "missing-wse.cpp"),
-            str(legacy),
-            "-o",
-            str(path / "old-port.so"),
-        ],
-        check=True,
-    )
     return path, marker
 
 
@@ -126,7 +107,7 @@ def test_prebuilt_target_admission(arch, admission_artifacts):
     runtime = _ROOT / "build/lib" / arch / "sim/host_build_graph/libhost_runtime.so"
     assert runtime.exists(), f"required runtime not built: {runtime}"
     opposite = "a5" if arch == "wse" else "wse"
-    invalid = [opposite, "untagged", "unknown", f"missing-{arch}", "legacy-wse", "old-port"]
+    invalid = [opposite, "untagged", "unknown", f"missing-{arch}", "legacy-wse"]
     marker.unlink(missing_ok=True)
     result = subprocess.run(
         [

@@ -450,7 +450,6 @@ struct WseRun {
             c->blocks = image.objects<wse::Work>(core, end - begin, WseSectionKind::BLOCK_QUEUE);
             if (c->blocks) {
                 c->access.region_count = region_count;
-                c->access.cores_per_device = cores;
                 auto *regions = image.objects<wse::SramRegion>(core, region_count, WseSectionKind::REGION_MAP);
                 c->access.regions_offset = reinterpret_cast<uint64_t>(regions) - application_base;
                 std::copy_n(storage, region_count, regions);
@@ -495,14 +494,6 @@ struct WseRun {
             }
         }
         std::vector<wse::SramAllocation> used_allocations;
-        auto publish_window = [&](const wse::SramAllocation &a) {
-            if (std::none_of(used_allocations.begin(), used_allocations.end(), [&](const auto &old) {
-                    return old.base == a.base;
-                }))
-                used_allocations.push_back(a);
-        };
-        const auto *definitions = descriptor_table<WseGroupPlan>(*d, d->groups_offset, d->group_count);
-        std::vector<bool> published(d->group_count);
         auto validate_storage = [&](uint64_t address, uint64_t bytes) {
             if (bytes > UINT64_MAX - address) throw std::invalid_argument("WSE tensor address overflow");
             for (size_t i = 0; i < global_window_count; ++i) {
@@ -521,7 +512,10 @@ struct WseRun {
             for (uint32_t i = 0; i < allocation_count; ++i) {
                 const auto &a = allocations[i];
                 if (address < a.base || address - a.base > a.bytes || bytes > a.bytes - (address - a.base)) continue;
-                publish_window(a);
+                if (std::none_of(used_allocations.begin(), used_allocations.end(), [&](const auto &old) {
+                        return old.base == a.base;
+                    }))
+                    used_allocations.push_back(a);
                 return;
             }
             throw std::invalid_argument("WSE tensor names unallocated or private SRAM");
@@ -540,24 +534,6 @@ struct WseRun {
                     {sequence++, ref, ++completed, UINT32_MAX, UINT32_MAX, 0, WseEventKind::TASK_DONE, event_time_ns(2)}
                 );
                 continue;
-            }
-            // Resolve bound peer endpoints in this process. Local windows still come from tensor operands.
-            const auto *group_indices = descriptor_table<uint32_t>(*d, source.groups_offset, source.group_count);
-            for (uint32_t g = 0; g < source.group_count; ++g) {
-                const auto index = group_indices[g];
-                if (index >= d->group_count) throw std::invalid_argument("Invalid WSE group index");
-                if (published[index]) continue;
-                published[index] = true;
-                const auto &def = definitions[index];
-                const auto *members = descriptor_table<wse::GroupEndpoint>(*d, def.members_offset, def.member_count);
-                for (uint32_t m = 0; m < def.member_count; ++m) {
-                    const auto &member = members[m];
-                    if (!allocation_count || member.device_id == allocations[0].device_id) continue;
-                    for (uint32_t i = 0; i < allocation_count; ++i) {
-                        const auto &a = allocations[i];
-                        if (a.device_id == member.device_id && a.owner % cores == member.core_id) publish_window(a);
-                    }
-                }
             }
             const auto *placements =
                 descriptor_table<WseBlockPlan>(*d, source.block_plans_offset, source.block_plan_count);
@@ -770,7 +746,7 @@ struct WseRun {
     }
 };
 
-extern "C" WseRun *wse_create_run_with_gm_windows_v3(
+extern "C" WseRun *wse_create_run_with_gm_windows(
     const WseGraphDescriptor *d, uint32_t cores, const wse::SramRegion *regions, size_t region_count,
     uint32_t devices_per_gm_domain, const wse::SramAllocation *allocations, uint32_t allocation_count,
     const WseCalendarBinding *binding, uint32_t swimlane_level, char *error, size_t error_size,
