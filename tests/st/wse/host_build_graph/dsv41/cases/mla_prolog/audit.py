@@ -63,13 +63,9 @@ def _fields(stage, scalars, child):
             yield 72 + i, core, "cache_table", 1280
     else:
         count, size, table = {"hidden": (10, 2048, 80), "qr": (16, 10560, 3200), "query": (20, 32768, 1280)}[stage]
-        assert len(scalars) == {"hidden": 12, "qr": 18, "query": 6}[stage]
+        assert len(scalars) == {"hidden": 18, "qr": 18, "query": 6}[stage]
         for i in range(count):
-            core = (
-                3 * (i // 2) + i % 2
-                if stage == "query"
-                else _core(scalars, 9 if stage == "hidden" else 6 + 3 * child, i)
-            )
+            core = 3 * (i // 2) + i % 2 if stage == "query" else _core(scalars, 6 + 3 * child, i)
             yield i, core, stage, size
             yield count + i, core, stage + "_table", table
 

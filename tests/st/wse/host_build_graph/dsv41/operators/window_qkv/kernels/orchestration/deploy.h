@@ -18,6 +18,19 @@ namespace dsv41::window_qkv {
 inline constexpr unsigned Tensors = 36, KvBase = 7 + 4 * CoreListWords;
 inline constexpr unsigned Scalars = KvBase + 4 * CoreListWords;
 inline constexpr unsigned QueryKernel = 17, CompensatedKernel = 137, KvKernel = 18;
+// Rank r maps to Device r%4 and that Device's KV CoreList entry r/4, four PEs each.
+inline std::vector<wse::GroupEndpoint>
+kv_group_members(const ChipTaskArgs &args, unsigned device_base, unsigned cores_base) {
+    std::vector<wse::GroupEndpoint> members;
+    members.reserve(160);
+    for (unsigned rank = 0; rank < 40; ++rank) {
+        const unsigned device = rank % 4;
+        const CoreList cores(args, cores_base + CoreListWords * device);
+        for (unsigned pe = 0; pe < 4; ++pe)
+            members.push_back({args.scalar<unsigned>(device_base + device), cores.core_at(rank / 4), pe});
+    }
+    return members;
+}
 inline void deploy_query(const ChipTaskArgs &args) {
     const unsigned child = args.scalar<unsigned>(0), group = args.scalar<unsigned>(1);
     if (child >= 4 || group >= 8 || args.tensor_count() != Tensors || args.scalar_count() != Scalars ||
@@ -45,15 +58,7 @@ inline void deploy_kv(const ChipTaskArgs &args) {
         args.scalar<unsigned>(3 + child) != rt_wse_device_id())
         __builtin_trap();
     const CoreList kv(args, KvBase + CoreListWords * child);
-    std::vector<wse::GroupEndpoint> members;
-    for (unsigned rank = 0; rank < 40; ++rank) {
-        const unsigned owner = rank % 4, local = rank / 4;
-        // KV placement is common to all four Devices in this entry contract.
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back(
-                {args.scalar<unsigned>(3 + owner), CoreList(args, KvBase + CoreListWords * owner).core_at(local), pe}
-            );
-    }
+    const auto members = kv_group_members(args, 3, KvBase);
     orchestration::define_group(group, members, true);
     std::array<Tensor, 10> k, tables;
     WseLaunchSpec k_launch;

@@ -22,7 +22,8 @@ def captured_graph(tmp_path):
     def write(q_kernel=17, extra_edges=()):
         ids = {
             "projection": "101",
-            "hc": "9007199254740995",
+            "norm": "9007199254740995",
+            "hidden": "22901",
             "qa": "18446744073709541001",
             "q": "4421",
             "kv": "903",
@@ -33,7 +34,8 @@ def captured_graph(tmp_path):
             "window": "221",
         }
         kernels = {
-            "hc": 229,
+            "norm": 201,
+            "hidden": 229,
             "projection": 1,
             "qa": 14,
             "q": q_kernel,
@@ -46,14 +48,27 @@ def captured_graph(tmp_path):
         }
         tasks = [
             {"task_id": ids[name], "kernel_ids": [-1, kernels[name], -1]}
-            for name in ("q", "join", "kv", "qa", "projection", "hc", "bind", "query", "cache", "window")
+            for name in (
+                "q",
+                "join",
+                "kv",
+                "qa",
+                "projection",
+                "norm",
+                "hidden",
+                "bind",
+                "query",
+                "cache",
+                "window",
+            )
         ]
         edges = [
             {"pred": ids[pred], "succ": ids[succ], "source": source, "arg": -1}
             for pred, succ, source in (
-                ("hc", "projection", "explicit"),
+                ("norm", "projection", "explicit"),
+                ("norm", "hidden", "explicit"),
+                ("hidden", "kv", "explicit"),
                 ("projection", "qa", "explicit"),
-                ("hc", "kv", "explicit"),
                 ("qa", "bind", "explicit"),
                 ("bind", "q", "explicit"),
                 ("q", "query", "explicit"),
@@ -76,6 +91,8 @@ def test_independent_front_branches(captured_graph, q_kernel):
     path, ids = captured_graph(q_kernel)
     evidence = assert_front_branch_independence(path)
     assert evidence["roles"] == {
+        "norm": [ids["norm"]],
+        "hidden": [ids["hidden"]],
         "projection": [ids["projection"]],
         "qa": [ids["qa"]],
         "q": [ids["q"]],

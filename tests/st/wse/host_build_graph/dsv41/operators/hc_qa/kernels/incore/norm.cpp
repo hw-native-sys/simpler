@@ -102,4 +102,7 @@ extern "C" void kernel_entry(int64_t *args) {
             normalize_quantize(local, pe, t, rms_epsilon);
         pipe_sync();
     });
+    // The 80-Core Group includes every QA NORM writer. A completed K201 task therefore
+    // implies that every remote BF16 NORM shard is visible to the KV Hidden readers.
+    barrier.sync();
 }
