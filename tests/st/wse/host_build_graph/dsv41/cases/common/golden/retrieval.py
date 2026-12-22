@@ -134,6 +134,25 @@ def ordered_ids(scores, positions, cap, threshold_last=False):
     return np.sort(chosen)
 
 
+def reindex_scores(query, weights, combined, combined_pages, blocks, visible, *, score_positions=position_scores):
+    """Score the visible candidate positions of one token against the paged MXFP4 K records.
+
+    Returns the scored positions and the score table over ``range(visible)``
+    with ``-inf`` outside the candidates. The WSE selection check and the
+    Recipes replay of the selection operator share this reference.
+    """
+    positions = np.arange(visible, dtype="<i4")
+    positions = positions[np.isin(positions // 8, blocks)]
+    physical = 128 * combined_pages[positions // 128] + positions % 128
+    records = combined[physical // 8]
+    row = np.arange(len(records))
+    key = records[:, :512].reshape(-1, 8, 64)[row, physical % 8]
+    scale = records[:, 512:].reshape(-1, 8, 4)[row, physical % 8]
+    scores = np.full(visible, -np.inf, "f4")
+    scores[positions] = score_positions(dequant(key, scale) @ query.T, weights)
+    return positions, scores
+
+
 def check_selection(  # noqa: PLR0912
     data,
     views,
@@ -160,19 +179,22 @@ def check_selection(  # noqa: PLR0912
     count = sum(a.size for tensor in views.values() for a in tensor.values())
     for t in range(8):
         visible = (data["start"] + t + 1) // ratio
-        pos = np.arange(visible)
         if recheck:
-            pos = pos[np.isin(pos // 8, data["blocks"][t])]
-            phys = 128 * data["combined_pages"][pos // 128] + pos % 128
-            rec = data["combined"][phys // 8]
-            rr = np.arange(len(rec))
-            key = rec[:, :512].reshape(-1, 8, 64)[rr, phys % 8]
-            scale = rec[:, 512:].reshape(-1, 8, 4)[rr, phys % 8]
+            pos, scores = reindex_scores(
+                decoded[t],
+                w[t],
+                data["combined"],
+                data["combined_pages"],
+                data["blocks"][t],
+                visible,
+                score_positions=score_positions,
+            )
         else:
+            pos = np.arange(visible)
             phys = 128 * split[pos // 128] + pos % 128
             key, scale = caches["split_k"][phys], caches["split_s"][phys]
-        scores = np.full(visible, -np.inf, "f4")
-        scores[pos] = score_positions(dequant(key, scale) @ decoded[t].T, w[t])
+            scores = np.full(visible, -np.inf, "f4")
+            scores[pos] = score_positions(dequant(key, scale) @ decoded[t].T, w[t])
         if data.get("observe_scores"):
             blocks = (visible + 7) // 8
             for stripe, owner in enumerate(LI_GROUPS[t]):

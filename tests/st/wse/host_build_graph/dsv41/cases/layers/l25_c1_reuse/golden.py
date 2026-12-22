@@ -28,7 +28,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import hc_p
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.gate import select_from_logits
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import evaluate_experts
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, mx_decode, rms_norm
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.projection import grouped_wo_logical, qa_projection
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.projection import qa_projection, recipes_wo
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.quant import quantize
 from tests.st.wse.host_build_graph.dsv41.cases.ffn import golden as ffn_golden
 from tests.st.wse.host_build_graph.dsv41.cases.gate import golden as gate_golden
@@ -134,7 +134,7 @@ def reference_pre_dispatch(inputs):
     )
 
     wo_input = mx_decode(*quantize(rotate(fa, cos, -sin).reshape(len(qa), 8, 4096), "ocp_e4m3"))
-    attention, _ = grouped_wo_logical(wo_input, x["wo_a"], x["wo_a_scale"], x["wo_b"], x["wo_b_scale"])
+    attention = recipes_wo(wo_input, x["wo_a"], x["wo_a_scale"], x["wo_b"], x["wo_b_scale"])
     attn_residual = hc_post(attention, residual, attn["coefficients"])
 
     ffn = hc_pre_rms(

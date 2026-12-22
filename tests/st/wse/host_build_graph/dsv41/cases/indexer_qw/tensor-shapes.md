@@ -49,3 +49,12 @@ the same views with a real retrieval scan.
 The replay case compares each original array after the first execution and
 a second invocation without initialization. It then binds the midpoint
 inputs at the same Worker offsets and compares them with a fresh Worker.
+
+## Recipes replay
+
+[The fixed-batch replay](recipes.py) calls the A5 implementation of
+`OpKernel.indexer_prolog_qw` at cann-recipes-infer revision `2239704f`.
+Only `index_weights` determines its exit status. The fused operator pairs
+the two halves of the final 64 channels for RoPE, while WSE pairs adjacent
+channels. The replay records `index_q` and `index_scale` as pending.
+WSE continues to check the complete query record exactly.

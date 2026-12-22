@@ -27,17 +27,16 @@ def hf32(fn):
     return np.copysign(rounded * step, fn).astype("<f4")
 
 
-def _hc_pre(x, pre, fn, scale, bias, *, norm_eps, hc_eps, reciprocal_rms):
+def hc_pre(x, pre, fn, scale, bias, *, norm_eps=1e-6, hc_eps=1e-6):
+    """Return the BF16 pre-mix and FP32 coefficients from HcPreV2."""
     flat = bf16(x).reshape(len(x), -1)
     weight = hf32(fn).reshape(len(fn), -1)
     # Accumulate the long dot without host FP32 BLAS reduction-order error.
     # The mHC coefficient epilogue still consumes one FP32 projection result.
     mix = (flat.astype(np.float64) @ weight.astype(np.float64).T).astype(np.float32)
-    rms = np.sqrt(np.mean(flat * flat, axis=1, keepdims=True) + np.float32(norm_eps))
-    if reciprocal_rms:
-        mix *= np.float32(1) / rms
-    else:
-        mix /= rms
+    mean_square = np.mean(flat * flat, axis=1, keepdims=True)
+    rstd = np.float32(1) / np.sqrt(mean_square + np.float32(norm_eps))
+    mix *= rstd
     streams = x.shape[1]
     keys = (streams, 2 * streams)
     pre_logits, post_logits, comb_logits = np.split(mix, keys, axis=1)
@@ -61,14 +60,9 @@ def _hc_pre(x, pre, fn, scale, bias, *, norm_eps, hc_eps, reciprocal_rms):
     return dict(y=y, coefficients=coeff)
 
 
-def hc_pre(x, pre, fn, scale, bias, *, norm_eps=1e-6, hc_eps=1e-6):
-    """Return the BF16 pre-mix and FP32 coefficients from Recipes HcPreV2."""
-    return _hc_pre(x, pre, fn, scale, bias, norm_eps=norm_eps, hc_eps=hc_eps, reciprocal_rms=True)
-
-
 def hc_pre_rms(x, pre, fn, gamma, scale, bias, *, norm_eps=1e-6, hc_eps=1e-6):
-    """Pinned HcPreV2 followed by the layer's RMSNorm."""
-    result = _hc_pre(x, pre, fn, scale, bias, norm_eps=norm_eps, hc_eps=hc_eps, reciprocal_rms=False)
+    """Pinned HcPreV2 followed by the layer's existing RMSNorm reference."""
+    result = hc_pre(x, pre, fn, scale, bias, norm_eps=norm_eps, hc_eps=hc_eps)
     return dict(result, norm=rms_norm(result["y"], gamma, norm_eps))
 
 
@@ -81,16 +75,14 @@ def recipes_rms_norm(x, gamma, eps=1e-6):
     return bf16((x * rstd) * gamma)
 
 
-def hc_post(x, residual, coeff, *, fused_updates=False):
+def hc_post(x, residual, coeff):
     """Map source stream i to destination j using comb[i, j]."""
     tokens, streams, _ = residual.shape
     post = coeff[:, streams : 2 * streams]
     comb = coeff[:, 2 * streams :].reshape(tokens, streams, streams)
-    if fused_updates:
-        # Recipes starts with the sublayer output and rounds once per residual update.
-        mixed = x[:, None, :] * post[..., None]
-        for i in range(streams):
-            mixed = (residual[:, i : i + 1].astype(np.float64) * comb[:, i, :, None] + mixed).astype(np.float32)
-        return bf16(mixed)
-    mixed = np.sum(residual[:, :, None, :] * comb[..., None], axis=1)
-    return bf16(mixed + x[:, None, :] * post[..., None])
+    # Recipes' MhcPost starts with the sublayer output and uses one FP32
+    # rounding per fused update of a residual stream.
+    mixed = x[:, None, :] * post[..., None]
+    for i in range(streams):
+        mixed = (residual[:, i : i + 1].astype(np.float64) * comb[:, i, :, None] + mixed).astype(np.float32)
+    return bf16(mixed)

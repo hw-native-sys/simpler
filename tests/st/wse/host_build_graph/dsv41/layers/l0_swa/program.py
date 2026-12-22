@@ -152,6 +152,7 @@ def build_backbone(
     publish_layer_output=False,
     recipes_dispatch=False,
     recipes_bf16=False,
+    compensated_wo_a=False,
     compensated_projection=False,
 ):
     """Describe the shared subgraphs and prepare the optional Combine program."""
@@ -162,6 +163,7 @@ def build_backbone(
         publish_layer_output=publish_layer_output,
         recipes_dispatch=recipes_dispatch,
         recipes_bf16=recipes_bf16,
+        compensated_wo_a=compensated_wo_a,
         compensated_projection=compensated_projection,
     )
     return {"_layer": descriptor}
@@ -342,7 +344,16 @@ def compile_children(built, *, include_front):
         for name, module in (("front", mla_program), ("swa", attention)):
             children.extend(module.children(build_dir=root / name, **options))
     children.append((26, input_program.build_core(build_dir=root / "wo_input", **options)))
-    children.append((101, projection_program.build_core(build_dir=root / "wo_projection", **options)))
+    children.append(
+        (
+            101,
+            projection_program.build_core(
+                build_dir=root / "wo_projection",
+                compensated_wo_a=built.options.get("compensated_wo_a", False),
+                **options,
+            ),
+        )
+    )
     for name, module, flags in (
         ("hc_ffn", hc_program, {}),
         ("gate", gate_program, {"recipes_dispatch": built.options.get("recipes_dispatch", False)}),

@@ -24,14 +24,14 @@ from ..wo_input import program as input_program
 from .kernels.orchestration import deploy as N
 
 
-def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None, compensated_wo_a=False):
     compiler = KernelCompiler(platform)
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     return CoreCallable.build(
         signature=[D.INOUT] + [D.IN] * 7 + [D.SCALAR] * 4,
         binary=compiler.compile_incore(
-            str(Path(__file__).parent / "kernels/incore/kernel.cpp"),
+            str(Path(__file__).parent / "kernels/incore" / ("compensated.cpp" if compensated_wo_a else "standard.cpp")),
             core_type="",
             build_dir=build_dir,
             pto_isa_root=pto_isa_root,

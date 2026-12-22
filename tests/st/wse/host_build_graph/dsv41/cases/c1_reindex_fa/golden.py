@@ -150,17 +150,9 @@ def compute_scores(logical):
     per_query = []
     for t in range(8):
         visible = (logical["start"] + t + 1) // logical["ratio"]
-        pos = np.arange(visible)
-        pos = pos[np.isin(pos // 8, logical["blocks"][t])]
-        scores = np.full(visible, -np.inf, "f4")
-        if len(pos):
-            phys = 128 * logical["combined_pages"][pos // 128] + pos % 128
-            rec = logical["combined"][phys // 8]
-            rr = np.arange(len(rec))
-            key = rec[:, :512].reshape(-1, 8, 64)[rr, phys % 8]
-            scale = rec[:, 512:].reshape(-1, 8, 4)[rr, phys % 8]
-            qk = dequant(key, scale) @ decoded_q[t].T
-            scores[pos] = position_scores(qk, w[t])
+        pos, scores = retrieval.reindex_scores(
+            decoded_q[t], w[t], logical["combined"], logical["combined_pages"], logical["blocks"][t], visible
+        )
         per_query.append((scores, pos))
     return per_query
 

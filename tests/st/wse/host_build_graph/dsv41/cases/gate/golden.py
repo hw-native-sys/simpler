@@ -13,6 +13,7 @@ from typing import NamedTuple
 
 import numpy as np
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden import tolerances
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.experts import activations
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.gate import select_from_logits
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.mhc import ffn_inputs
@@ -20,15 +21,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf1
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import mx_quantize as quantize_round_up
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.quant import quantize
 
-
-class Tolerance(NamedTuple):
-    atol: float
-    rtol: float
-    max_error_ratio: float
-    source: str
-
-
-GATE_WEIGHT = Tolerance(1e-3, 1e-2, 0.0, "test_npu_moe_gating_top_k.py:routing weights")
+GATE_WEIGHT = tolerances.GATE_WEIGHT
 
 
 def measure(actual, expected, tolerance=None):

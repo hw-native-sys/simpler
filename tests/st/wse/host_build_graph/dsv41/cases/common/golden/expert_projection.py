@@ -15,6 +15,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden import experts as e
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import (
     F4,
     bf16,
+    encode_fp8,
     mx_decode,
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.projection import panel_dot
@@ -35,8 +36,6 @@ def decoded_weight(weights, seed, slot, rank, part, width, k):
 
 
 def hidden_rows(seed, slot, inp, weights, shared_weights=None, *, projection_bf16=True):
-    from .numerics import encode_fp8  # noqa: PLC0415 -- preserve source-deferred reference imports
-
     # Direct-FP32 callers retain the K128 panel accumulation order.
     project = panel_dot if slot == 3 or not projection_bf16 else dense_dot
     codes, scales = [], []
@@ -58,7 +57,8 @@ def hidden_rows(seed, slot, inp, weights, shared_weights=None, *, projection_bf1
         up = np.clip(up, -10, 10)
         with np.errstate(over="ignore"):
             hidden = (gate / (1 + np.exp(-gate))) * up
-        grouped = hidden.reshape(len(inp), 2, 32)
+        # Recipes adds positive zero before storing the FP32 activation for MX quantization.
+        grouped = (hidden + np.float32(0)).reshape(len(inp), 2, 32)
         peak = np.maximum(abs(grouped).max(axis=-1), np.float32(1e-4))
         exponent = np.ceil(np.log2(peak.astype("f8") / 448)).astype("i4")
         codes.append(encode_fp8(grouped / np.exp2(exponent).astype("f4")[:, :, None]).reshape(len(inp), 64))
@@ -72,7 +72,7 @@ def down_rows(seed, slot, codes, scales, weights):
     fixture_columns = np.diff(16 * (320 * np.arange(37) // 36))
     return np.concatenate(
         [
-            bf16(hidden @ decoded_weight(weights, seed, slot, j, 2, int(w), 2304).T)
+            bf16(dense_dot(hidden, decoded_weight(weights, seed, slot, j, 2, int(w), 2304)))
             for j, w in enumerate(fixture_columns)
         ],
         axis=1,

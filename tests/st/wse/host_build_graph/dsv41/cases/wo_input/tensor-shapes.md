@@ -37,3 +37,11 @@ The following device final-state views are for `fixed_batch`. Shapes include the
 | `scales` | `[8, 128]` | u8 | 0–63 |
 
 [Physical coordinates, data types and address lookup](../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses) · [Deployment](../../operators/wo_input/kernels/orchestration/deploy.py)
+
+## Recipes replay
+
+[The replay](recipes.py) runs inverse RoPE and dynamic MX quantization
+from `Attention.attn_post` at cann-recipes-infer revision `2239704f`.
+It checks the rotated values and decoded MX values using `PARTIAL_ROPE`
+and `MXFP8_DEQUANT`. Only the replay excludes the two MX32 groups with
+non-finite inputs. WSE still checks their sentinel bytes exactly.

@@ -200,7 +200,7 @@ def evaluate(inputs, *, cache=None, selected=None):
                 ids = inputs.incoming["ids"]
         outputs["ids"] = ids
     fa = attend(q, window, visible, sink, pool, table, ids)
-    attention, _ = wo(cfg, fa, cs, sn)
+    attention = wo(cfg, fa, cs, sn)
     coeff = mix["coefficients"]
     comb = coeff[:, 8:].reshape(8, 4, 4)
     combined = x[:, 0, None, :] * comb[:, 0, :, None]
@@ -565,7 +565,7 @@ def evaluate_recipes(inputs, *, wse_mhc=False):
             ids = inputs.incoming["ids"]
     outputs["ids"] = ids
     fa = c1_reuse_attention(q, window, visible, sink, pool, table, ids)
-    attention, _ = wo(cfg, fa, cs, sn)
+    attention = wo(cfg, fa, cs, sn)
     # WSE reduces the mHC projection and RMS statistics over 80 K64 owners.
     # FP32 rounding in the coefficients can change a downstream MXFP8 code.
     coeff = mix["coefficients"]

@@ -11,83 +11,17 @@
 
 import json
 from pathlib import Path
-from typing import NamedTuple
 
 import numpy as np
 
 from ..common.golden.attention import read_bf16
 from ..common.golden.cann_hc import hc_post, hc_pre, recipes_rms_norm
 from ..common.golden.generated_inputs import generated
-
-
-class Tolerance(NamedTuple):
-    atol: float
-    rtol: float
-    max_error_ratio: float
-    source: str
-
-
-class RecipesMhcTolerance(NamedTuple):
-    diff_thd: float
-    pct_thd: float
-    source: str
-
+from ..common.golden.tolerances import HC_COEFFICIENT, RMS_BF16, Rule
+from ..common.golden.tolerances import measure_tensor as measure
 
 RMS_EPS = 1e-20
 HC_EPS = 1e-6
-
-RMS_BF16 = Tolerance(1e-4, 1 / 128, 0.005, "deepseek_v4_flash_lowlat/rmsnorm.py:x_normed")
-
-
-HC_COEFFICIENT = RecipesMhcTolerance(1e-4, 0.005, "test_npu_hc_pre.py:pre/post/comb")
-
-
-def measure(actual, expected, tolerance=None):
-    """Compare one logical tensor and return JSON-serializable evidence."""
-    if actual.shape != expected.shape or actual.dtype != expected.dtype:
-        return dict(
-            passed=False,
-            elements=0,
-            reason="shape/dtype mismatch",
-            actual=(actual.shape, actual.dtype.str),
-            expected=(expected.shape, expected.dtype.str),
-        )
-    size = int(expected.size)
-    if tolerance is None:
-        mask = actual != expected
-        errors = int(np.count_nonzero(mask))
-        first = list(map(int, np.argwhere(mask)[0])) if errors else None
-        return dict(passed=errors == 0, elements=size, bad=errors, allowed=0, first=first)
-    if not (np.isfinite(actual).all() and np.isfinite(expected).all()):
-        return dict(passed=False, elements=size, reason="non-finite values", source=tolerance.source)
-    value = actual.astype("f4", copy=False)
-    reference = expected.astype("f4", copy=False)
-    error = np.abs(value - reference)
-    metrics = tolerance._asdict()
-    if isinstance(tolerance, RecipesMhcTolerance):
-        denominator = np.maximum(np.maximum(np.abs(value), np.abs(reference)), (2.0**-14) / tolerance.diff_thd)
-        relative = np.where(error < tolerance.diff_thd, error, error / (denominator + 1e-9))
-        mask = relative > tolerance.diff_thd
-        allowed = int(tolerance.pct_thd * size)
-        metrics.update(method="cann_recipes_data_compare", max_relative_diff=float(relative.max(initial=0)))
-    else:
-        mask = error > tolerance.atol + tolerance.rtol * np.abs(reference)
-        allowed = round(tolerance.max_error_ratio * size)
-    bad = int(np.count_nonzero(mask))
-    reference_norm = float(np.linalg.norm(reference.astype("f8").ravel()))
-    error_norm = float(np.linalg.norm(error.astype("f8").ravel()))
-    nrms = error_norm / reference_norm if reference_norm else (None if error_norm else 0.0)
-    first = list(map(int, np.argwhere(mask)[0])) if bad else None
-    return dict(
-        passed=bad <= allowed,
-        elements=size,
-        bad=bad,
-        allowed=allowed,
-        max_abs=float(error.max(initial=0)),
-        nrms=nrms,
-        first=first,
-        **metrics,
-    )
 
 
 def report(case, observations):
@@ -106,7 +40,7 @@ def coefficients(actual, expected):
 
 
 def hc_ffn(residual, attention, coefficients, fn, gamma, scale, bias):
-    post = hc_post(attention, residual, coefficients, fused_updates=True)
+    post = hc_post(attention, residual, coefficients)
     output = hc_pre(post, coefficients[:, :4], fn, scale, bias, norm_eps=RMS_EPS, hc_eps=HC_EPS)
     output["norm"] = recipes_rms_norm(output["y"], gamma, eps=RMS_EPS)
     return dict(output, post_z=post)
@@ -129,7 +63,7 @@ def make_inputs(case):
 
 # PyPTO V4.1 hc.py uses this rule at the standalone HC Post boundary.
 # Its output is FP32. Here both references observe the BF16 storage boundary.
-POST = Tolerance(1e-6, 1e-5, 0.005, "deepseek_v4_1_flash/hc.py:HC Post output")
+POST = Rule("allclose", 1e-6, 1e-5, 0.005, source="deepseek_v4_1_flash/hc.py:HC Post output")
 RULES = dict(post_z=POST, xffn=RMS_BF16, pre_mix=HC_COEFFICIENT, post_mix=HC_COEFFICIENT, residual_mix=HC_COEFFICIENT)
 
 

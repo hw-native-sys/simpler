@@ -14,7 +14,6 @@ import json
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import NamedTuple
 
 import numpy as np
 
@@ -22,58 +21,9 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import wi
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.generated_inputs import generated
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.quant import quantize
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.tolerances import QKV_BF16, Rule
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.tolerances import measure_tensor as measure
 from tests.st.wse.host_build_graph.dsv41.cases.common.inputs import Tensor
-
-
-class Tolerance(NamedTuple):
-    atol: float
-    rtol: float
-    max_error_ratio: float
-    source: str
-
-
-QKV_BF16 = Tolerance(1e-2, 1 / 128, 0.005, "deepseek_v4_1_flash/qkv_proj_rope.py:compare_qkv_output")
-
-
-def measure(actual, expected, tolerance=None):
-    """Compare one logical tensor and return JSON-serializable evidence."""
-    if actual.shape != expected.shape or actual.dtype != expected.dtype:
-        return dict(
-            passed=False,
-            elements=0,
-            reason="shape/dtype mismatch",
-            actual=(actual.shape, actual.dtype.str),
-            expected=(expected.shape, expected.dtype.str),
-        )
-    size = int(expected.size)
-    if tolerance is None:
-        mask = actual != expected
-        errors = int(np.count_nonzero(mask))
-        first = list(map(int, np.argwhere(mask)[0])) if errors else None
-        return dict(passed=errors == 0, elements=size, bad=errors, allowed=0, first=first)
-    if not (np.isfinite(actual).all() and np.isfinite(expected).all()):
-        return dict(passed=False, elements=size, reason="non-finite values", source=tolerance.source)
-    value = actual.astype("f4", copy=False)
-    reference = expected.astype("f4", copy=False)
-    error = np.abs(value - reference)
-    metrics = tolerance._asdict()
-    mask = error > tolerance.atol + tolerance.rtol * np.abs(reference)
-    allowed = round(tolerance.max_error_ratio * size)
-    bad = int(np.count_nonzero(mask))
-    reference_norm = float(np.linalg.norm(reference.astype("f8").ravel()))
-    error_norm = float(np.linalg.norm(error.astype("f8").ravel()))
-    nrms = error_norm / reference_norm if reference_norm else (None if error_norm else 0.0)
-    first = list(map(int, np.argwhere(mask)[0])) if bad else None
-    return dict(
-        passed=bad <= allowed,
-        elements=size,
-        bad=bad,
-        allowed=allowed,
-        max_abs=float(error.max(initial=0)),
-        nrms=nrms,
-        first=first,
-        **metrics,
-    )
 
 
 def report(case, observations):
@@ -140,7 +90,7 @@ def make_inputs(case, *, fixture_dir=None):
 
 
 # The WSE accumulator is FP32, so use PyPTO's FP32 matmul test rule.
-KV_ACCUMULATOR = Tolerance(1e-3, 1e-3, 0.0, "examples/beginner/matmul.py:FP32 output")
+KV_ACCUMULATOR = Rule("allclose", 1e-3, 1e-3, 0.0, source="examples/beginner/matmul.py:FP32 output")
 
 
 def logical_inputs(inputs):

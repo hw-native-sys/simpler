@@ -17,6 +17,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden.expert_projection i
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.experts import activations, rows, skew_sample, weights
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import decode_fp8, mx_decode
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.quant import quantize
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.tolerances import FFN_CODES, FFN_RESULT, FFN_SCALES
 
 CASES = ("fixed_batch", "skew_empty", "tails", "all_empty", "remapped", "shared_layout")
 
@@ -57,7 +58,7 @@ def expert_rows(inputs, slot, codes, scales):
     seed = inputs["options"].get("seed", 41112)
     weight = inputs["expert_weights"]
     hidden_codes, hidden_scales = hidden_rows(
-        seed, slot, mx_decode(codes, scales), weight, inputs.get("shared_weights"), projection_bf16=True
+        seed, slot, mx_decode(codes, scales), weight, inputs.get("shared_weights")
     )
     result = down_rows(seed, slot, hidden_codes, hidden_scales, weight)
     return hidden_codes, hidden_scales, result
@@ -89,21 +90,26 @@ def measure(actual, expected, kind):
     size = int(expected.size)
     if kind == "codes":
         # The Recipes requantize check measures distance in signed byte order.
+        rule = FFN_CODES
         distance = np.abs(actual.view("i1").astype("i2") - expected.view("i1").astype("i2"))
         distance[((actual & 0x7F) == 0) & ((expected & 0x7F) == 0)] = 0
         invalid = ~np.isfinite(decode_fp8(actual)) | ~np.isfinite(decode_fp8(expected))
-        bad_mask, allowed = (distance > 1) | invalid, int(0.001 * size)
+        bad_mask, allowed = (distance > rule.atol) | invalid, int(rule.max_error_ratio * size)
     elif kind == "scales":
+        rule = FFN_SCALES
         distance = np.abs(actual.astype("i2") - expected.astype("i2"))
-        bad_mask, allowed = distance > 1 + 1e-4 * expected, 0
+        bad_mask, allowed = distance > rule.atol + rule.rtol * expected, round(rule.max_error_ratio * size)
     elif kind == "result":
+        rule = FFN_RESULT
         if not (np.isfinite(actual).all() and np.isfinite(expected).all()):
             return dict(passed=False, elements=size, reason="non-finite values")
         delta = np.abs(actual - expected)
         distance = np.where(
-            delta < 2e-3, delta, delta / (np.maximum(np.maximum(abs(actual), abs(expected)), (2**-14) / 2e-3) + 1e-9)
+            delta < rule.diff_thd,
+            delta,
+            delta / (np.maximum(np.maximum(abs(actual), abs(expected)), (2**-14) / rule.diff_thd) + 1e-9),
         )
-        bad_mask, allowed = distance > 2e-3, round(0.01 * size)
+        bad_mask, allowed = distance > rule.diff_thd, round(rule.pct_thd * size)
     elif kind == "exact":
         distance = (actual != expected).astype("u1")
         bad_mask, allowed = distance != 0, 0
