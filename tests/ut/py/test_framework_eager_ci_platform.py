@@ -247,7 +247,7 @@ def test_real_workflow_body_preserves_platform_through_the_exclusive_task(
         binary / "task-submit",
         f"#!{sys.executable}\nimport os,subprocess,sys\n"
         "args=sys.argv[1:]\n"
-        "if args in (['--list'], ['--version']): sys.exit(0)\n"
+        "if args == ['--version']: sys.exit(0)\n"
         "assert args[args.index('--device-num')+1]=='4'\n"
         f"assert args[args.index('--timeout')+1] == {queue!r}\n"
         f"assert args[args.index('--max-time')+1] == {device!r}\n"
