@@ -53,14 +53,24 @@ def logical_inputs(inputs):
     return dict(fa=inputs["attention"].data.reshape(8, 64, 512), cos=rotation[..., 0], sin=-rotation[..., 1])
 
 
+def rotated(fa, cos, sin):
+    """BF16 values after the inverse rotation of the last 64 channels of each head."""
+    return rotate(fa, bf16(cos), bf16(sin))
+
+
+def finite_groups(values):
+    """Mask of the MX32 groups whose 32 values are all finite, shape (..., groups)."""
+    return np.isfinite(values.reshape(*values.shape[:-1], -1, 32)).all(axis=-1)
+
+
 def compute(fa, cos, sin):
     """Return logical FP8 bytes and E8M0 scales after inverse RoPE and MX32."""
-    rotated = rotate(fa, bf16(cos), bf16(sin))
-    groups = rotated.reshape(*rotated.shape[:-1], -1, 32)
+    values = rotated(fa, cos, sin)
+    groups = values.reshape(*values.shape[:-1], -1, 32)
     finite = np.isfinite(groups).all(axis=-1, keepdims=True)
     codes, scales = quantize(np.where(finite, groups, 0), "ocp_e4m3")
-    codes = np.where(finite, codes, np.uint8(0x7F)).reshape(rotated.shape)
-    scales = np.where(finite, scales, np.uint8(0xFF)).reshape(*rotated.shape[:-1], -1)
+    codes = np.where(finite, codes, np.uint8(0x7F)).reshape(values.shape)
+    scales = np.where(finite, scales, np.uint8(0xFF)).reshape(*values.shape[:-1], -1)
     return codes, scales
 
 

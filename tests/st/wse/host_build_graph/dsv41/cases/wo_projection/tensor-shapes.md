@@ -4,6 +4,21 @@
 
 8 groups × 8 Cores. Each Core projects 128 columns for WO-A, with 32 columns per PE, producing [8,128]; each PE quantizes its MX32 group in registers. For WO-B, each Core generates an FP32 [8,5120] partial sum along the same K128 shard, partitioned into blocks of 32 columns. PE p handles the 40 blocks whose block number modulo 4 is p. The left operand is K128 [8,128], assembled from the four PEs' quantized results: each PE publishes its group with TMOV into a shared tile register and reads the four groups back, assembling the codes in registers. For scales, PE p places the bit patterns of 8 scales in column p of [8,4] and zeros the other columns; the four PEs relay those shards through shared tile registers and merge them with bitwise OR. Codes and scales are reused across WO-B output blocks. The first phase computes FP32 partial sums on logical owners 0–63 and retains them in producer SRAM. After the ready barrier, all 80 owners reduce their own [8,64] shards in producer order using the shared ReduceScatter8x64 collective, then store the BF16 input for FFN.
 
+## WO-A accumulation
+
+The standard kernel uses `TMATMUL_MX_ACC` after the first K128 product.
+C2 full and reuse layers select the compensated kernel at build time.
+In that kernel, each PE computes 32 independent K128 products with `TMATMUL_MX`.
+For each panel after the first, TwoSum recovers the rounding error of the
+FP32 addition into a separate correction tile. The PE adds the correction
+once before rounding to BF16 with ties to even. MX32 quantization uses
+that rounded value. The correction lives in private tiles and requires
+no additional SRAM or synchronization.
+
+The L14 `with_engram` case in [the C2 layer tests](../layers/l2_c2_full/test_l2_c2_full.py)
+covers a BF16 midpoint where the rounding decision changes a WO-A code
+and propagates to the expert outputs.
+
 ## Inputs, shards and delivery
 
 | Stage | Logical inputs and types | Effective shards and compute members | Output, layout and delivery |
@@ -43,3 +58,18 @@ The following device final-state view is for `fixed_batch`. Shapes include the c
 | `attention_out` | `[8, 64]` | bf16 | 0–79 |
 
 [Physical coordinates, data types and address lookup](../common/tensor-shapes.md#coordinates-encoding-and-runtime-addresses) · [Deployment](../../operators/wo_projection/kernels/orchestration/deploy.py)
+
+## Recipes reference and replay
+
+The standalone and layer references use `recipes_wo`. WO-A applies FP32
+matmul to each group's decoded MX operands and rounds the result to BF16.
+After MX32 quantization and decoding, the eight groups concatenate in K
+order for one FP32 WO-B matmul and final BF16 conversion. The device keeps
+the original K128 panels and directed reduction described above.
+
+[Recipes replay](recipes.py) uses the input codes and scales directly in
+`npu_transpose_quant_batchmatmul`, followed by `MxFp8LinearMethod.apply`.
+Only `attention_out` determines acceptance. Both cases use
+`O_PROJECTION` from [the shared rules](../common/golden/tolerances.py).
+Across 80 ordered shards (40,960 elements), at most 205 errors may exceed
+`0.01 + 0.0078125 * abs(reference)`.

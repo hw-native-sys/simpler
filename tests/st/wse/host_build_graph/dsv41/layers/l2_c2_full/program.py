@@ -53,7 +53,11 @@ def build(
     """Build each Core implementation once. The placement-specific root is generated at binding."""
     root = Path(build_dir)
     programs = build_backbone(
-        platform, build_dir=root, pto_isa_root=pto_isa_root, publish_layer_output=publish_layer_output
+        platform,
+        build_dir=root,
+        pto_isa_root=pto_isa_root,
+        publish_layer_output=publish_layer_output,
+        compensated_wo_a=True,
     )
     options = dict(platform=platform, pto_isa_root=pto_isa_root)
     programs["children"] = checked_children(

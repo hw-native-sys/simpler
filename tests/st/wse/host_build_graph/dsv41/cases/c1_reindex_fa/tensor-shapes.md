@@ -85,3 +85,11 @@ Plan attention and Scan together. Protect fixed headers and cache inputs
 before allocating dynamic storage. Validate the cache images and page order
 and complete the SRAM batch before the single Host pool upload, if needed. A partial upload
 invalidates the preparation. The next attempt initializes a complete plan.
+
+## Production QSLI replay
+
+[The QSLI replay](recipes_qsli.py) runs the production quantized sparse
+lightning indexer and its metadata operator at cann-recipes-infer revision
+`2239704f`. It shares `retrieval.reindex_scores` with the WSE selection
+check. Only visible candidate positions qualify. The Top-K comparison
+permits ties at the cutoff and checks counts, duplicates and padding.

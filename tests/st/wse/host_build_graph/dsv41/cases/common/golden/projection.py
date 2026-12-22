@@ -129,24 +129,15 @@ def tiled_online_attention(q, pools, sinks):
     return accumulator * (np.float32(1) / denominator)[:, None]
 
 
-def grouped_wo_logical(x, wa, sa, wb, sb, *, widths=None):
-    """WO-A K128 panels, contiguous MX32 groups and ordered WO-B partial sums."""
-    widths = (128,) * 8 if widths is None else widths
-    if sum(widths) != 1024 or min(widths) <= 0:
-        raise ValueError("WO shards must cover one full 1024-column group")
-    total = np.zeros((len(x), 5120), dtype=np.float32)
-    mids = []
+def recipes_wo(x, wa, sa, wb, sb):
+    """Concatenate Wo-A's quantized group outputs before the Recipes Wo-B projection.
+
+    Both projections use plain FP32 matmul on decoded MX operands. Wo-A's result is rounded to BF16
+    and quantized to MX32 before the eight groups are concatenated.
+    """
+    groups = []
     for group in range(8):
-        weight = mx_decode(wa[group], sa[group])
-        mid = bf16(panel_dot(x[:, group], weight))
-        mids.append(mid)
-        hidden = mx_decode(*quantize(mid, "ocp_e4m3"))
-        k = slice(1024 * group, 1024 * (group + 1))
-        scale_rows = slice(32 * group, 32 * (group + 1))
-        weight = mx_decode(wb[:, k], sb[:, scale_rows])
-        first = 0
-        for width in widths:
-            end = first + width
-            total += panel_dot(hidden[:, first:end], weight[:, first:end])
-            first = end
-    return bf16(total), np.stack(mids)
+        mid = bf16(recipes_mx_dot(x[:, group], mx_decode(wa[group], sa[group])))
+        groups.append(mx_decode(*quantize(mid, "ocp_e4m3")))
+    activation = np.concatenate(groups, axis=1)
+    return bf16(recipes_mx_dot(activation, mx_decode(wb, sb)))

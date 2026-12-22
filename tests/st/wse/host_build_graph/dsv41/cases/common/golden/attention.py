@@ -16,7 +16,7 @@ import numpy as np
 from tests.st.wse.host_build_graph.dsv41.common.topology import FA_GROUPS
 
 from .numerics import F4, bf16, decode_fp8, mx_decode, mx_quantize
-from .projection import grouped_wo_logical, panel_dot, project_kv
+from .projection import panel_dot, project_kv, recipes_wo
 from .quant import quantize
 
 
@@ -146,13 +146,8 @@ def wo(config, fa, cos, sin):
     sa = np.fromfile(root / "D99/w_scale.bin", "u1").reshape(8, 64, 1024, 2)
     wb = np.fromfile(root / "D102/w_nz.bin", "u1").reshape(160, 8192, 32)
     sb = np.fromfile(root / "D102/w_scale.bin", "u1").reshape(128, 5120, 2)
-    return grouped_wo(mx_decode(*quantize(x, "ocp_e4m3")), wa, sa, wb, sb, widths=(128,) * 8)
-
-
-def grouped_wo(x, wa, sa, wb, sb, *, widths=None):
-    """Adapt NZ captures to the logical grouped WO reference."""
     wa = wa.transpose(0, 1, 3, 2).reshape(8, 1024, 4096)
     sa = sa.transpose(0, 2, 1, 3).reshape(8, 1024, 128)
     wb = wb.transpose(0, 2, 1).reshape(5120, 8192)
     sb = sb.transpose(1, 0, 2).reshape(5120, 256)
-    return grouped_wo_logical(x, wa, sa, wb, sb, widths=widths)
+    return recipes_wo(mx_decode(*quantize(x, "ocp_e4m3")), wa, sa, wb, sb)

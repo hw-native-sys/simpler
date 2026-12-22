@@ -141,9 +141,10 @@ wo_b_block(dsv41::F8 *wb, dsv41::E8 *sb, float *partial, unsigned col, WoBLeft &
 // descriptor on a full cell, so the BF16 round can stay in the accumulator.
 using WideAcc = Tile<Location::Acc, float, 32, 32, BLayout::CubeM32, 8, 32>;
 
-template <unsigned K, unsigned Panel = 0>
+template <bool Compensated, unsigned K, unsigned Panel = 0>
 __attribute__((always_inline)) static void wo_a_panel(
-    dsv41::F8 *codes, dsv41::E8 *scales, dsv41::F8 *wa, dsv41::E8 *sa, unsigned col, WideAcc &previous, Rounded &rounded
+    dsv41::F8 *codes, dsv41::E8 *scales, dsv41::F8 *wa, dsv41::E8 *sa, unsigned col, WideAcc &previous,
+    WideAcc &correction, Rounded &rounded
 ) {
     using F8 = dsv41::F8;
     using E8 = dsv41::E8;
@@ -160,19 +161,42 @@ __attribute__((always_inline)) static void wo_a_panel(
     TLOAD(xs, ms);
     TLOAD(w, mw);
     TLOAD(ws, mws);
-    if constexpr (Panel == 0) TMATMUL_MX(result, x, xs, w, ws);
-    else TMATMUL_MX_ACC(result, previous, x, xs, w, ws, fixp::Options<FixpAttr::keep_acc()>{});
-    if constexpr ((Panel + 1) * 128 < K) wo_a_panel<K, Panel + 1>(codes, scales, wa, sa, col, result, rounded);
-    else TCVT<LINX_RNE>(rounded, result);
+    if constexpr (Panel == 0) {
+        TMATMUL_MX(result, x, xs, w, ws);
+        if constexpr (Compensated) TEXPANDS(correction, 0.0f);
+    } else if constexpr (!Compensated) {
+        TMATMUL_MX_ACC(result, previous, x, xs, w, ws, fixp::Options<FixpAttr::keep_acc()>{});
+    } else {
+        // TwoSum retains the low bits of each K128 addition until the final BF16 round.
+        WideAcc panel, panel_hi, sum_hi, sum_lo, panel_lo, error;
+        TMATMUL_MX(panel, x, xs, w, ws);
+        TADD(result, previous, panel);
+        TSUB(panel_hi, result, previous);
+        TSUB(sum_hi, result, panel_hi);
+        TSUB(sum_lo, previous, sum_hi);
+        TSUB(panel_lo, panel, panel_hi);
+        TADD(error, sum_lo, panel_lo);
+        TADD(correction, correction, error);
+    }
+    if constexpr ((Panel + 1) * 128 < K) {
+        wo_a_panel<Compensated, K, Panel + 1>(codes, scales, wa, sa, col, result, correction, rounded);
+    } else if constexpr (Compensated) {
+        WideAcc total;
+        TADD(total, result, correction);
+        TCVT<LINX_RNE>(rounded, total);
+    } else {
+        TCVT<LINX_RNE>(rounded, result);
+    }
 }
 
+template <bool Compensated>
 static void project(
     unsigned pe, dsv41::F8 *codes, dsv41::E8 *scales, dsv41::F8 *wa, dsv41::E8 *sa, dsv41::F8 *wb, dsv41::E8 *sb,
     float *partial
 ) {
-    WideAcc unused;
+    WideAcc unused, correction;
     Rounded rounded;
-    wo_a_panel<4096>(codes, scales, wa, sa, 32 * pe, unused, rounded);
+    wo_a_panel<Compensated, 4096>(codes, scales, wa, sa, 32 * pe, unused, correction, rounded);
     Clipped clipped;
     Col32<float> code;
     quantize_tile(rounded, clipped, code);
@@ -205,7 +229,8 @@ static uint8_t *bytes(int64_t arg) {
 
 #include <wse/pipe_sync.h>
 
-extern "C" void kernel_entry(int64_t *args) {
+template <bool Compensated>
+static void wo_entry(int64_t *args) {
     auto *arena = bytes(args[0]);
     auto *endpoints = reinterpret_cast<const peer::Endpoint *>(bytes(args[1]));
     const unsigned owner = args[8], projection = args[9], id = args[10], pe = get_pe_id();
@@ -226,7 +251,7 @@ extern "C" void kernel_entry(int64_t *args) {
             barrier.sync();
         }
         if (projection < 64) {
-            project(
+            project<Compensated>(
                 pe, reinterpret_cast<dsv41::F8 *>(transfer ? arena + layout::SCRATCH : bytes(args[2])),
                 reinterpret_cast<dsv41::E8 *>(transfer ? arena + layout::SCRATCH + 32768 : bytes(args[3])),
                 reinterpret_cast<dsv41::F8 *>(bytes(args[4])), reinterpret_cast<dsv41::E8 *>(bytes(args[5])),
