@@ -84,7 +84,7 @@ and applies them to both frame validation and execution.
 | Sparse Attention, SWA and FA reuse | Local token, then half, then lane. Each row has 20 entries. |
 | C1 Reindex and Retrieval | Local token, then stripe. Each row has 30 entries. C1 Reindex shares the first ten stripes of each token with paged Attention. |
 | Weights, Compressor, HC FFN, Engram, WO Projection and LM Head | Logical ranks filtered by child, preserving rank order. |
-| WO Input | A 30-Core placement row. The first 16 Blocks pack heads. Any Core can supply attention rows. |
+| WO Input | A 30-Core placement row. The first 16 Blocks read the attention roots and pack the local heads. |
 | Gate and FFN | Expert ranks filtered by Worker child. Each phase selects its active ranks. |
 
 Retrieval and sparse attention accept `inputs["scope_owners"]` in logical
@@ -106,15 +106,7 @@ each Core receives a table mapping logical ranks to canonical Core ranks and
 offsets in the corresponding SRAM windows. A local PE selects its own lane
 within each Core. No additional Group slot is needed.
 
-Each Device launches 30 Blocks for each operator. The 56 additional WO Input
-Blocks and 40 additional HC FFN Blocks can supply resident inputs without
-owning an output. PE 0 uses AllToAllV to push attention rows and remote
-rotation tables in WO Input, and remote residuals, attention and coefficients
-in HC FFN. Local HC inputs and directly placed Host heads need no exchange.
-The Host packs nonempty blocks by ordered Core pair. Additional blocks for
-the same pair use successive passes with separate counters.
-
-- WO Input packs eight rows per head after local PE synchronization.
+- WO Input keeps the resident row gather or directly placed Host heads.
   PE 0 exchanges the 4224-byte packets with eight head owners using
   [AllGather](../../../../../src/wse/docs/collectives.md). The three
   butterfly steps receive 4224, 8448 and 16896 bytes. Four PEs unpack the
@@ -124,9 +116,9 @@ the same pair use successive passes with separate counters.
   bytes for FP64 input and output, 4096 for scratch and 256 for counters
   including padding. The rank table uses 640 bytes.
 
-Graph dependencies order each source after its local producer. Neither operator
-requests a synchronized start or a Group barrier. Each AllToAllV pass waits
-for the sum of local incoming remote bytes and outstanding source tickets. Deployment initializes counters to zero.
+A Group barrier protects reads of remote producer inputs when required by
+the composed graph. The collective steps themselves only wait for partner
+notifications and source tickets. Deployment initializes counters to zero.
 Each PE clears its own receive counters after the last incoming transfer.
 Wait for the outer Run to finish before replaying the same binding.
 
@@ -247,9 +239,8 @@ Gate scoring follows the HC hidden shards independently of dispatch roles.
 The receiving Core owns the ordered peer table for each collective.
 
 In the basic L0 graph each cross-Device Group ID has one membership throughout
-the submission. Attention, HC QA, Gate reduction, full-die transfers,
-WO Projection and KV use IDs 1, 2, 3, 4, 5 and 7. WO Input and HC FFN reuse
-the full-die Group for input exchange and select lanes for compute. Gate dispatch
+the submission. WO Input, attention, HC QA, Gate reduction, full-die transfers,
+WO Projection, HC FFN and KV use IDs 0 through 7, respectively. Gate dispatch
 and FFN share the full-die Group for ready and consumed barriers. Their peer
 tables still select the logical subset for each transfer.
 

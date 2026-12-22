@@ -66,18 +66,25 @@ extern "C" void kernel_entry(int64_t *args) {
     };
     auto *arena = bytes(0);
     const unsigned pe = get_pe_id();
-    auto group = wse::init_group(args, args[3]);
-    const auto flags = args[4];
-    dsv41::exchange_inputs(
-        args, group, reinterpret_cast<const uint32_t *>(bytes(2)),
-        flags == 2 ? nullptr : reinterpret_cast<uint32_t *>(arena + layout::NOTIFY + 16)
-    );
-    if (flags == 2) return;
+    auto group = wse::init_group(args, args[10]);
     auto block = wse::init_block_group(args);
+    pipe_sync();
+    if (args[12]) group.sync();
+    auto head = [&](unsigned token, uint64_t) {
+        return bytes(2 + token);
+    };
+    const unsigned transfers = args[11];
+    if (transfers & 2) exchange::gather_rows(pe, 1, 8, exchange::UniformColumns{1024}, head, arena + layout::HEADS);
+    auto *rotation = bytes(1);
+    if (transfers & 1) {
+        // Gathered codes become live only after rotation has drained on every PE.
+        exchange::gather_input(pe, *reinterpret_cast<const Tensor *>(args[1]), arena + layout::CODES, 2048);
+        rotation = arena + layout::CODES;
+    }
+    pipe_sync();
     block.sync();
-    auto *rotation = flags ? arena + layout::CODES : bytes(1);
     auto local_head = [&](unsigned token) {
-        return reinterpret_cast<Bf16 *>(arena + layout::HEADS + token * 1024);
+        return reinterpret_cast<Bf16 *>((transfers & 2) ? arena + layout::HEADS + token * 1024 : bytes(2 + token));
     };
     pack_wo_head(pe, local_head, reinterpret_cast<float *>(rotation), arena + layout::PACKET);
     pipe_sync();
@@ -85,12 +92,14 @@ extern "C" void kernel_entry(int64_t *args) {
     if (pe == 0) {
         constexpr unsigned width = 4224;
         constexpr auto count = wse::allgather_requirements(8, 0, width).counter_count;
-        static_assert(count * sizeof(uint32_t) <= 16, "Reserve the last 48 bytes for input counters");
+        static_assert(count * sizeof(uint32_t) <= layout::ARENA - layout::NOTIFY);
         std::array<dsv41::LaneEntry, 8> entries{};
         std::array<wse::CollectiveBuffer, 8> buffers{};
         const auto *table = reinterpret_cast<const dsv41::LaneEntry *>(arena + layout::TABLE);
         for (unsigned i = 0; i < 8; ++i) {
             entries[i] = table[i];
+            // A local packet Group contains only this Device's 16 Cores.
+            if (group.size() == 16 * 4) entries[i].core_rank %= 16;
             const auto offset = entries[i].offset;
             buffers[i] = {offset + layout::PACKET, width, offset + layout::GATHERED, 8 * width, 0, 0,
                           offset + layout::NOTIFY, count};

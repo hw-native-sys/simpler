@@ -61,14 +61,14 @@ def output_bindings(binding, *, observe_dispatch=False):
     return binding.outputs
 
 
-def bind_output_ffn(binding, *, projection_group=5, score_group=3):
+def bind_output_ffn(binding, *, projection_group=5, hc_group=6, score_group=3, local_packets=False):
     """Bind the shared tail stages without encoding or uploading Host payloads."""
     stages = binding.stages
-    binding.bindings.add("wo_input", wo_input.arguments(stages["wo_input"], group_id=FRONT_GROUPS[1]))
+    binding.bindings.add("wo_input", wo_input.arguments(stages["wo_input"], group_id=0, local_packets=local_packets))
     binding.bindings.add("wo", wo.arguments(stages["wo_projection"], group_id=projection_group))
     # Gate and FFN share the full-die Group with the MLA broadcasts.
     for name, module, groups in (
-        ("hc_ffn", hc_ffn, dict(group_id=FRONT_GROUPS[1])),
+        ("hc_ffn", hc_ffn, dict(group_id=hc_group)),
         ("gate", gate, dict(group_ids=(score_group, FRONT_GROUPS[1]))),
         ("ffn", ffn, dict(group_ids=(FRONT_GROUPS[1],))),
     ):

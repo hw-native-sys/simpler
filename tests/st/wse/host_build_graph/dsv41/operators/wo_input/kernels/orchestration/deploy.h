@@ -25,42 +25,67 @@ inline void deploy(const ChipTaskArgs &args) {
     const unsigned attention_count = args.scalar<unsigned>(6);
     const uint64_t transfers = args.scalar<uint64_t>(7);
     const unsigned remote_rotation = transfers & 0xffffu;
-    if (child >= 4 || collect >= 8 || args.scalar<unsigned>(1 + child) != rt_wse_device_id() || transfers >> 16)
+    const bool local_packets = transfers & (1u << 16);
+    if (child >= 4 || collect >= 8 || args.scalar<unsigned>(1 + child) != rt_wse_device_id() || transfers >> 18 ||
+        (local_packets && (attention_count != 16 || remote_rotation)))
         throw std::invalid_argument("invalid WO input Device, Group or transfer plan");
     if (attention_count != 0 && attention_count != 1 && attention_count != 16)
         throw std::invalid_argument("WO input attention requires local heads, a complete source or 16 roots");
-    if (args.tensor_count() != static_cast<int>(62 + attention_count)) throw std::invalid_argument("WO input ABI");
+    if (args.tensor_count() != static_cast<int>(32 + attention_count)) throw std::invalid_argument("WO input ABI");
     const CoreList local(args, 8 + child * CoreListWords);
     std::vector<wse::GroupEndpoint> members;
     for (unsigned device = 0; device < 4; ++device) {
-        for (unsigned core = 0; core < 30; ++core)
+        if (local_packets && device != child) continue;
+        const CoreList row(args, 8 + device * CoreListWords);
+        for (unsigned block = 0; block < 16; ++block)
             for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({args.scalar<unsigned>(1 + device), core, pe});
+                members.push_back({args.scalar<unsigned>(1 + device), row.core_at(block), pe});
     }
     orchestration::define_group(collect, members, true);
-    std::array<CoreTaskArgs, 30> blocks;
-    std::array<std::array<Tensor, 3>, 30> views;
+    const bool peer_inputs = !local_packets && (attention_count || (transfers & (1u << 17)));
+    constexpr unsigned count = 16;
+    std::array<CoreTaskArgs, count> blocks;
+    std::array<std::array<Tensor, 10>, count> views;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {collect};
-    for (unsigned block = 0; block < 30; ++block) {
-        const unsigned core = local.core_at(block);
+    for (unsigned block = 0; block < count; ++block) {
+        const unsigned rank = (block / 8) * 32 + child * 8 + block % 8;
         auto &v = views[block];
-        v[2] = args.tensor(32 + attention_count + core).ref();
-        // Source-only Cores have no compute frame or rotation operand.
-        v[0] = block < 16 ? args.tensor(block).ref() : v[2];
-        v[1] = block < 16 ? args.tensor(16 + block).ref() : views[0][1];
+        v[0] = args.tensor(block).ref();
+        v[1] = args.tensor(16 + block).ref();
+        for (unsigned source = 0; source < 8; ++source) {
+            const unsigned root = 2 * source + rank / 32;
+            if (attention_count) {
+                auto root_view = args.tensor(32 + (attention_count == 1 ? 0 : root)).ref();
+                if (attention_count == 1) {
+                    const uint32_t shape[] = {32, 512};
+                    root_view = root_view.slice(0, root, root + 1).reshape(shape, 2, true);
+                }
+                v[2 + source] = root_view.slice(0, rank % 32, rank % 32 + 1, 1, true);
+            } else {
+                const uint32_t shape[] = {1, 512};
+                const auto row = v[0].buffer.addr + v[0].start_offset + layout::HEADS + 1024 * source;
+                v[2 + source] = simpler::hbg::make_tensor_external(
+                    reinterpret_cast<void *>(row), shape, 2, DataType::BFLOAT16, true, v[0].version, v[0].address_space
+                );
+                v[2 + source].owner_task_id = v[0].owner_task_id;
+            }
+        }
         for (auto &view : v)
             view.manual_dep = true;
         blocks[block].add_inout(v[0]);
-        blocks[block].add_input(v[1]);
-        blocks[block].add_input(v[2]);
-        blocks[block].add_scalar(collect, block < 16 ? ((remote_rotation >> block) & 1) : 2u);
-        launch.placement.emplace_back(core);
+        for (unsigned field = 1; field < v.size(); ++field)
+            blocks[block].add_input(v[field]);
+        blocks[block].add_scalar(collect);
+        blocks[block].add_scalar(((remote_rotation >> block) & 1) | (attention_count ? 2 : 0));
+        blocks[block].add_scalar(static_cast<unsigned>(peer_inputs));
+        launch.placement.emplace_back(local.core_at(block));
         launch.block_args.push_back(&blocks[block]);
     }
     CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(30);
+    invocation.launch_spec.set_block_num(count);
+    invocation.launch_spec.set_require_sync_start(peer_inputs);
     orchestration::submit(26, invocation, launch);
 }
 }  // namespace dsv41::wo_input

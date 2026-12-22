@@ -11,14 +11,7 @@
 
 from simpler.task_interface import DataType as DT
 
-from .....common.deployment import (
-    FrameInputs,
-    allocate_frames,
-    collective_lanes,
-    input_exchange,
-    place_blocks,
-    require_die,
-)
+from .....common.deployment import FrameInputs, allocate_frames, collective_lanes, place_blocks, require_die
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
 
@@ -130,13 +123,6 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
     lanes = collective_lanes(memories, device_ids, slots, addresses)
     for table in tables:
         initial.write(table, lanes)
-    transfers = []
-    for rank, (child, core) in enumerate(slots):
-        offset = L.INPUTS
-        for field, (name, size, _, _) in enumerate(FIELDS):
-            if masks[rank] & (1 << field):
-                transfers.append((resident[name][rank], 0, child, core, addresses[rank], offset, size, L.INPUTS - 48))
-                offset += size
     initial.retain(cleanup)
     outputs = {
         name: tuple(
@@ -146,7 +132,6 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
         for name, offset, size in OUTPUTS
     }
     return dict(
-        plans=input_exchange(batch, memories, device_ids, transfers),
         worker=batch.worker,
         batch=batch,
         cleanup=cleanup,

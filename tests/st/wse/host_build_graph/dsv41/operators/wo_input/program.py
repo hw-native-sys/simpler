@@ -32,7 +32,7 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     return CoreCallable.build(
-        signature=[D.INOUT] + [D.IN] * 2 + [D.SCALAR] * 2,
+        signature=[D.INOUT] + [D.IN] * 9 + [D.SCALAR] * 3,
         binary=compiler.compile_incore(
             str(Path(__file__).parent / "kernels/incore/kernel.cpp"),
             core_type="",
@@ -46,7 +46,7 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
 def signature(*, attention_count=0):
     if attention_count not in (0, 1, 16):
         raise ValueError("expected local heads, a complete tensor or sixteen attention roots")
-    return [D.INOUT] * 16 + [D.IN] * (46 + attention_count) + [D.SCALAR] * (8 + 4 * CORE_LIST_WORDS)
+    return [D.INOUT] * 16 + [D.IN] * (16 + attention_count) + [D.SCALAR] * (8 + 4 * CORE_LIST_WORDS)
 
 
 def build(platform="wsesim", *, build_dir=None, pto_isa_root=None, attention_count=0):
@@ -108,9 +108,13 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, batch=No
         )
 
 
-def arguments(binding, *, group_id):
+def arguments(binding, *, group_id, local_packets=False):
     if type(group_id) is not int or group_id not in range(8):
-        raise ValueError("WO input requires its full-die Group ID")
+        raise ValueError("WO input requires its actual 64-owner Group ID")
+    if type(local_packets) is not bool or (
+        local_packets and (len(binding["attention"]) != 16 or any(binding["remote"]))
+    ):
+        raise ValueError("local WO packet groups require synchronized attention roots and local rotation")
     result = []
     for child, row in enumerate(binding["windows"]):
         args = TaskArgs()
@@ -118,9 +122,7 @@ def arguments(binding, *, group_id):
             args.add_tensor(address.tensor((L.ARENA,), DataType.UINT8), TensorArgType.INOUT)
         for source in (*binding["rotation"][child], *binding["attention"]):
             args.add_tensor(source.tensor, TensorArgType.INPUT)
-        for plan in binding["plans"][child]:
-            args.add_tensor(plan, TensorArgType.INPUT)
-        transfers = binding["remote"][child]
+        transfers = binding["remote"][child] | (int(local_packets) << 16) | (int(any(binding["remote"])) << 17)
         for value in (child, *binding["device_ids"], group_id, len(binding["attention"]), transfers):
             args.add_scalar(value)
         for cores in binding["cores"]:

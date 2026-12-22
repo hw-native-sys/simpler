@@ -44,7 +44,7 @@ The receiving batch owns the loan through the final L3 wait.
 K134 reads the actual selected rows and shares only valid records with
 the second half. Each active role has its own dynamically allocated
 storage. A single grouped Run covers the private front, attention and
-output chain with 64 Tasks and 1456 Blocks across four Devices. A confirmed failure before that point returns the lease to its
+output chain with 64 Tasks and 1360 Blocks across four Devices. A confirmed failure before that point returns the lease to its
 holder. Unconfirmed retirement keeps it isolated until Worker teardown.
 A busy or released lease cannot be borrowed again.
 
