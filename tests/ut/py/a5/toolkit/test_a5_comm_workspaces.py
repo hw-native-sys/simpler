@@ -157,6 +157,24 @@ def test_workspace_domains_keep_resources_isolated_and_rollback_failures(host_re
 
 @pytest.mark.requires_toolkit
 @pytest.mark.platforms(["a5"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "fabric_malloc",
+        "fabric_reserve",
+        "fabric_import",
+        "fabric_context",
+        "fabric_duplicate",
+        "fabric_superpod",
+        "fabric_cleanup",
+    ],
+)
+def test_fabric_rollback_releases_only_acquired_resources(host_resource_binary, scenario):
+    subprocess.run([str(host_resource_binary), scenario], check=True, timeout=20)
+
+
+@pytest.mark.requires_toolkit
+@pytest.mark.platforms(["a5"])
 def test_basic_window_issues_no_explicit_access(host_resource_binary):
     subprocess.run([str(host_resource_binary), "basic_window"], check=True, timeout=20)
 

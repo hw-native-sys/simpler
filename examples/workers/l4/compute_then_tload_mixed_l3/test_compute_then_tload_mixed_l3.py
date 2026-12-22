@@ -20,7 +20,7 @@ def _device_spec(device_ids) -> str:
 
 
 @scene_level(SceneTestLevel.NETWORK1)
-@pytest.mark.platforms(["a2a3"])
+@pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)

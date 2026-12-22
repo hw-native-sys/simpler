@@ -316,6 +316,7 @@ from .global_comm_domain import (
     encode_release_command,
     resolve_global_comm_capability,
     validate_descriptor_table,
+    validate_global_comm_profile,
 )
 from .host_ddr import HostMappingRegistry
 from .host_ddr_l3 import ChildHostMappings, ParentHostMappings
@@ -1040,23 +1041,6 @@ class RemoteCallable:
     def qualname(self) -> str:
         """Qualified-name half of the ``module:qualname`` target."""
         return self.target.split(":", 1)[1]
-
-
-def _validate_global_comm_capability(label: str, platform: str, comm_profile: str) -> None:
-    """Reject a profile the platform's backend cannot implement.
-
-    ``a3-fabric-v1`` maps peer windows through ``aclrtMemFabricHandle``, which
-    exists only on real A3 silicon. Every spec that names a comm profile states
-    the rule from here, so a new L3 launch path cannot admit a combination the
-    others reject.
-    """
-    if comm_profile not in GLOBAL_DOMAIN_PROFILE_IDS:
-        raise ValueError(f"{label}.comm_profile {comm_profile!r} is not supported")
-    if comm_profile == GLOBAL_DOMAIN_PROFILE_A3_FABRIC:
-        if not platform.startswith("a2a3"):
-            raise ValueError(f"{label}.comm_profile {GLOBAL_DOMAIN_PROFILE_A3_FABRIC!r} requires an a2a3 platform")
-        if platform.endswith("sim"):
-            raise ValueError(f"{label}.comm_profile {GLOBAL_DOMAIN_PROFILE_A3_FABRIC!r} requires real A3 devices")
 
 
 def _validate_global_device_ranks(label: str, global_device_ranks: tuple[int, ...], device_count: int) -> None:
@@ -7019,9 +7003,7 @@ class Worker:
             if platform in ("a5", "a5sim"):
                 if not supports_direct_mpi(platform, config.get("runtime", "tensormap_and_ringbuffer")):
                     raise ValueError("A5 Direct MPI requires tensormap_and_ringbuffer")
-                _validate_global_comm_capability(
-                    "Worker", platform, config.get("comm_profile", direct_mpi_comm_profile(platform))
-                )
+                direct_mpi_comm_profile(platform, config)
         launch = _WorkerMpiLaunch(
             config,
             controller_host,
@@ -7244,7 +7226,7 @@ class Worker:
         comm_profile: str,
         global_device_ranks: tuple[int, ...],
     ) -> None:
-        _validate_global_comm_capability(label, platform, comm_profile)
+        validate_global_comm_profile(label, platform, comm_profile)
         _validate_global_device_ranks(f"{label}.global_device_ranks", global_device_ranks, len(device_ids))
 
     def _local_domain_node_id(self) -> int:

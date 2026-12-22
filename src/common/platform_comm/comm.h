@@ -118,6 +118,7 @@ int comm_query_domain_allocation(
 typedef enum CommGlobalDomainProfile {
     COMM_GLOBAL_DOMAIN_PROFILE_SIM_SHM = 1,
     COMM_GLOBAL_DOMAIN_PROFILE_A3_FABRIC = 2,
+    COMM_GLOBAL_DOMAIN_PROFILE_A5_FABRIC = 3,
 } CommGlobalDomainProfile;
 
 typedef struct CommGlobalDomainDescriptor {

@@ -35,6 +35,7 @@ from examples.workers.l4.global_tload_mixed_l3.main import (
     _build_tload_callable,
     _decode_task,
     _domain_args,
+    _max_diff,
 )
 from examples.workers.l4.two_host import make_worker, parse_args
 from simpler_setup.scene_test import compile_chip_callable_spec, l3_compile_cache_key
@@ -81,29 +82,20 @@ def _build_compute_callable(
     return compile_chip_callable_spec(spec, platform, runtime, key, cache_only=cache_only)
 
 
-def _lhs_values(rank: int) -> tuple[float, ...]:
-    return tuple(float(rank * 100 + index) for index in range(COUNT))
+def _lhs_values(rank: int, round_index: int) -> tuple[float, ...]:
+    return tuple(float(round_index * 1000 + rank * 100 + index) for index in range(COUNT))
 
 
 def _rhs_values(rank: int) -> tuple[float, ...]:
     return tuple(float(rank * 10 + 2 * index) for index in range(COUNT))
 
 
-def _expected_compute(rank: int) -> tuple[float, ...]:
-    return tuple(lhs + rhs for lhs, rhs in zip(_lhs_values(rank), _rhs_values(rank)))
-
-
-def _expected_communication(rank_count: int) -> tuple[float, ...]:
-    rank_results = tuple(_expected_compute(rank) for rank in range(rank_count))
-    return tuple(sum(rank_result[index] for rank_result in rank_results) for index in range(COUNT))
+def _expected_compute(rank: int, round_index: int) -> tuple[float, ...]:
+    return tuple(float(round_index * 1000 + rank * 110 + 3 * index) for index in range(COUNT))
 
 
 def _unpack_floats(raw: bytes) -> tuple[float, ...]:
     return tuple(float(value) for value in struct.unpack(f"<{COUNT}f", raw))
-
-
-def _max_diff(actual: tuple[float, ...], expected: tuple[float, ...]) -> float:
-    return max(abs(observed - wanted) for observed, wanted in zip(actual, expected))
 
 
 def run(*, platform="a2a3", runtime="tensormap_and_ringbuffer", cache_only=False, **placement) -> int:
@@ -126,70 +118,63 @@ def run(*, platform="a2a3", runtime="tensormap_and_ringbuffer", cache_only=False
 
         def compute_phase(orch, _args, cfg):
             nonlocal domain_handle
-            domain = orch.allocate_domain(
-                name="compute-then-tload-mixed-l3",
-                members=members,
-                window_size=WINDOW_SIZE,
-                buffers=(
-                    CommBufferSpec("lhs", "float32", COUNT, COUNT * FLOAT_NBYTES),
-                    CommBufferSpec("rhs", "float32", COUNT, COUNT * FLOAT_NBYTES),
-                    CommBufferSpec("input", "float32", COUNT, COUNT * FLOAT_NBYTES),
-                    CommBufferSpec("result", "float32", COUNT, COUNT * FLOAT_NBYTES),
-                ),
-                retain_after_run=True,
-            )
-            for rank in range(len(RANK_LABELS)):
-                orch.copy_to_domain(domain, rank, struct.pack(f"<{COUNT}f", *_lhs_values(rank)), buffer="lhs")
+            if domain_handle is None:
+                domain = orch.allocate_domain(
+                    name="compute-then-tload-mixed-l3",
+                    members=members,
+                    window_size=WINDOW_SIZE,
+                    buffers=tuple(
+                        CommBufferSpec(name, "float32", COUNT, COUNT * FLOAT_NBYTES)
+                        for name in ("lhs", "rhs", "input", "result")
+                    ),
+                    retain_after_run=True,
+                )
+                domain_handle = domain
+            else:
+                domain = orch.get_domain("compute-then-tload-mixed-l3")
+                if domain.ref != domain_handle.ref:
+                    raise AssertionError("the retained domain changed between rounds")
+            offset, _ = domain.buffer_range("input")
+            if offset != 2 * COUNT * FLOAT_NBYTES:
+                raise AssertionError(f"unexpected peer input offset {offset}")
+            print(f"[compute-then-tload-mixed-l3] round={round_index} domain={domain.ref.domain_id} offset={offset}")
+            for rank in range(len(members)):
+                lhs = struct.pack(f"<{COUNT}f", *_lhs_values(rank, round_index))
+                orch.copy_to_domain(domain, rank, lhs, buffer="lhs")
                 orch.copy_to_domain(domain, rank, struct.pack(f"<{COUNT}f", *_rhs_values(rank)), buffer="rhs")
             dispatch(orch, cfg, domain, compute_task, compute_handle)
-            domain_handle = domain
-
-        # run() drains the DAG before returning, so the compute tasks are
-        # complete on both L2s before the communication phase reads their
-        # outputs or issues any peer TLOAD.
-        worker.run(compute_phase, args=None, config=CallConfig())
-        if domain_handle is None:
-            raise RuntimeError("the Global CommDomain was not allocated")
-        observed_compute: list[tuple[float, ...]] = []
-        observed_communication: list[tuple[float, ...]] = []
 
         def communication_phase(orch, _args, cfg):
             domain = orch.get_domain("compute-then-tload-mixed-l3")
-            for rank in range(len(RANK_LABELS)):
-                raw = orch.copy_from_domain(domain, rank, COUNT * FLOAT_NBYTES, buffer="input")
-                observed_compute.append(_unpack_floats(raw))
             dispatch(orch, cfg, domain, tload_task, tload_handle)
-
-        worker.run(communication_phase, args=None, config=CallConfig())
 
         def verify_phase(orch, _args, _cfg):
             domain = orch.get_domain("compute-then-tload-mixed-l3")
-            try:
-                for rank in range(len(RANK_LABELS)):
-                    raw = orch.copy_from_domain(domain, rank, COUNT * FLOAT_NBYTES, buffer="result")
-                    observed_communication.append(_unpack_floats(raw))
-            finally:
-                domain.release()
+            for rank, label in enumerate(RANK_LABELS):
+                local = _unpack_floats(orch.copy_from_domain(domain, rank, COUNT * FLOAT_NBYTES, buffer="input"))
+                total = _unpack_floats(orch.copy_from_domain(domain, rank, COUNT * FLOAT_NBYTES, buffer="result"))
+                # With one chip per host, removing the local addend isolates the peer's contribution.
+                peer = tuple(value - own for value, own in zip(total, local))
+                local_diff = _max_diff(local, _expected_compute(rank, round_index))
+                peer_diff = _max_diff(peer, _expected_compute(1 - rank, round_index))
+                print(
+                    f"[compute-then-tload-mixed-l3] round={round_index} {label} rank={rank} "
+                    f"local_diff={local_diff:.3e} peer_diff={peer_diff:.3e}"
+                )
+                if local_diff > 1e-5 or peer_diff > 1e-3:
+                    raise AssertionError(f"round {round_index} rank {rank} local or peer TLOAD mismatch")
 
-        worker.run(verify_phase, args=None, config=CallConfig())
+        # Each synchronous run drains both chips before the next phase touches their windows.
+        for round_index in range(2):
+            worker.run(compute_phase, args=None, config=CallConfig())
+            worker.run(communication_phase, args=None, config=CallConfig())
+            worker.run(verify_phase, args=None, config=CallConfig())
 
-        failed: list[str] = []
-        for rank, result in enumerate(observed_compute):
-            max_diff = _max_diff(result, _expected_compute(rank))
-            print(f"[compute-then-tload-mixed-l3] compute {RANK_LABELS[rank]} rank={rank} max_diff={max_diff:.3e}")
-            if max_diff > 1e-5:
-                failed.append(f"compute rank {rank}")
-
-        expected_communication = _expected_communication(len(RANK_LABELS))
-        for rank, result in enumerate(observed_communication):
-            max_diff = _max_diff(result, expected_communication)
-            print(
-                f"[compute-then-tload-mixed-l3] communication {RANK_LABELS[rank]} rank={rank} max_diff={max_diff:.3e}"
-            )
-            if max_diff > 1e-3:
-                failed.append(f"communication rank {rank}")
-        if failed:
-            raise AssertionError(f"golden mismatch: {', '.join(failed)}")
+        if domain_handle is None:
+            raise RuntimeError("the Global CommDomain was not allocated")
+        domain_handle.release()
+        if not domain_handle.freed:
+            raise AssertionError("the retained domain was not reclaimed")
 
         print("compute_then_tload_mixed_l3 passed")
         return 0

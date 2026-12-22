@@ -64,7 +64,11 @@ with Worker(level=4, deployment=deployment, platform="a2a3sim") as worker:
 - 单发和组发都会检查实际目标是否能执行该程序并使用对应的张量。组发中任一成员检查失败，整组都不会提交。
 - 提交 NEXT_LEVEL 或 SUB 任务时，Worker 先检查远端句柄，再绑定整组 Host 参数。绑定失败时，只释放本次提交新增的映射，包括前面成员新增的映射。调用原生调度器前，Worker 将映射和远端引用交给 Run。此后即使原生提交报错，也由 Run 统一清理。若无法确认任务已经结束，资源会保留到 Worker 树关闭。
 - 设备间访问对端窗口需要[通信域](../comm-domain.md)。用 `args.add_domain_context(domain, rank)` 传递域和域内编号，由目标 L2 解析本地设备上下文。
-- A2/A3 的 Direct MPI 支持 `tensormap_and_ringbuffer` 和 `host_build_graph`。A5 和 A5Sim 的 Direct MPI 仅支持 `tensormap_and_ringbuffer`，不提供 Fabric 窗口。默认后端及 CPU SubWorker 放置方式见 [Python API](../user/reference/python-api.md#l4-direct-mpi-deployment)。
+- A2/A3 的 Direct MPI 支持 `tensormap_and_ringbuffer` 和 `host_build_graph`。A5 和 A5Sim 的 Direct MPI 仅支持 `tensormap_and_ringbuffer`。默认后端及 CPU SubWorker 放置方式见 [Python API](../user/reference/python-api.md#l4-direct-mpi-deployment)。
+
+独立 L3 和 L4 使用 Direct MPI 时，可以省略 `comm_profile`。显式指定时，A5 真机须使用 `"a5-fabric-v1"`，A5Sim 须使用 `"sim"`。配置不匹配会在构造 Worker 时直接报错。L4 从子节点推导平台时也会检查。
+
+同一超节点内的 A5 真机通过 Fabric V2 映射[全局通信域](../comm-domain.md)的显存窗口。本机 mailbox 通信域仍使用 IPC 映射对端窗口。全局域正常释放和建域失败回滚都要先解除对端映射，所有参与方确认后才能释放本地窗口。未确认的窗口会保留，禁止直接复用或重复释放。
 
 ## 让指定的 L3 持有远端 Buffer
 

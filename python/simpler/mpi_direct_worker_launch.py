@@ -204,9 +204,7 @@ class _WorkerMpiLaunch:
                 "automatic MPI launch requires A2/A3 with a tensor-map or host-built graph runtime "
                 "or A5 with tensormap_and_ringbuffer"
             )
-        profile = direct_mpi_comm_profile(platform)
-        if config.get("comm_profile", profile) != profile:
-            raise ValueError("Worker.comm_profile does not match the MPI deployment platform")
+        profile = direct_mpi_comm_profile(platform, config)
         deployment = build_l3_mpi_topology(
             host,
             placement,

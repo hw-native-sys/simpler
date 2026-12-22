@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import struct
 from pathlib import Path
 
@@ -110,6 +111,12 @@ def _expected_values(rank_count: int) -> tuple[float, ...]:
     return tuple(float(rank_count * index + rank_bias) for index in range(COUNT))
 
 
+def _max_diff(actual: tuple[float, ...], expected: tuple[float, ...]) -> float:
+    if len(actual) != len(expected):
+        return math.inf
+    return max(abs(value - wanted) if math.isfinite(value) else math.inf for value, wanted in zip(actual, expected))
+
+
 def run(*, platform="a2a3", runtime="tensormap_and_ringbuffer", cache_only=False, **placement) -> int:
     program = _build_tload_callable(platform, runtime, cache_only=cache_only)
     worker, members = make_worker(platform=platform, runtime=runtime, **placement)
@@ -170,7 +177,7 @@ def run(*, platform="a2a3", runtime="tensormap_and_ringbuffer", cache_only=False
         expected = _expected_values(len(members))
         failed_ranks: list[int] = []
         for rank, result in enumerate(observed):
-            max_diff = max(abs(actual - wanted) for actual, wanted in zip(result, expected))
+            max_diff = _max_diff(result, expected)
             print(f"[global-tload-mixed-l3] member={members[rank]} rank={rank} max_diff={max_diff:.3e}")
             if max_diff > 1e-3:
                 failed_ranks.append(rank)
