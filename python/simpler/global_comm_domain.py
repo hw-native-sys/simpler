@@ -23,6 +23,12 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _encode_buffer_descriptor_wire,
 )
 
+from ._comm_profiles import (
+    FABRIC_PROFILE_BY_PLATFORM,
+    GLOBAL_DOMAIN_PROFILE_A3_FABRIC,
+    GLOBAL_DOMAIN_PROFILE_A5_FABRIC,
+    GLOBAL_DOMAIN_PROFILE_SIM,
+)
 from .comm_endpoints import (
     _ADAPTER_KIND_IDS,  # noqa: F401 — re-export of the comm_endpoints numeric table
     _ADAPTER_PROFILE_IDS,  # noqa: F401 — re-export of the comm_endpoints numeric table
@@ -66,11 +72,10 @@ GLOBAL_DOMAIN_MAX_ATTACHMENTS = GLOBAL_DOMAIN_MAX_RANKS * GLOBAL_DOMAIN_MAX_ATTA
 GLOBAL_DOMAIN_HANDLE_BYTES = 256
 GLOBAL_DOMAIN_DESCRIPTOR = struct.Struct("<IIIIQII256s")
 GLOBAL_DOMAIN_DESCRIPTOR_BYTES = GLOBAL_DOMAIN_DESCRIPTOR.size
-GLOBAL_DOMAIN_PROFILE_SIM = "sim"
-GLOBAL_DOMAIN_PROFILE_A3_FABRIC = "a3-fabric-v1"
 GLOBAL_DOMAIN_PROFILE_IDS = {
     GLOBAL_DOMAIN_PROFILE_SIM: 1,
     GLOBAL_DOMAIN_PROFILE_A3_FABRIC: 2,
+    GLOBAL_DOMAIN_PROFILE_A5_FABRIC: 3,
 }
 GLOBAL_DOMAIN_MAX_STRING_BYTES = 1024
 GLOBAL_DOMAIN_MAX_COPY_BYTES = 8 * 1024 * 1024
@@ -202,12 +207,22 @@ class GlobalCommInitResult:
     local_device_count: int
 
 
+def _supports_fabric_profile(platform: str, profile: str) -> bool:
+    return platform in FABRIC_PROFILE_BY_PLATFORM and FABRIC_PROFILE_BY_PLATFORM[platform] == profile
+
+
+def validate_global_comm_profile(label: str, platform: str, profile: str) -> None:
+    # Workers without a Global CommDomain use the default sim profile on every platform.
+    if profile != GLOBAL_DOMAIN_PROFILE_SIM and not _supports_fabric_profile(platform, profile):
+        raise ValueError(f"{label}.comm_profile {profile!r} is not supported by platform {platform!r}")
+
+
 def resolve_global_comm_capability(*, platform: str, profile: str, local_device_count: int) -> GlobalCommInitResult:
     """Return the capability implemented by the selected platform backend."""
     platform = str(platform)
     profile = str(profile)
-    supported = (platform.endswith("sim") and profile == GLOBAL_DOMAIN_PROFILE_SIM) or (
-        platform.startswith("a2a3") and not platform.endswith("sim") and profile == GLOBAL_DOMAIN_PROFILE_A3_FABRIC
+    supported = (platform.endswith("sim") and profile == GLOBAL_DOMAIN_PROFILE_SIM) or _supports_fabric_profile(
+        platform, profile
     )
     if not supported:
         raise ValueError(f"Global CommDomain is not supported by platform {platform!r} with comm_profile {profile!r}")

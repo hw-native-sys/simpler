@@ -93,6 +93,9 @@ int barrier_sync_rc = 0;
 int barrier_sync_calls = 0;
 int barrier_submit_calls = 0;
 bool fail_context_upload = false;
+bool fail_fabric_context = false;
+int fabric_import_calls = 0;
+std::vector<std::string> injected_fabric_failures;
 bool fail_dbcos_read = false;
 bool fail_host_register = false;
 bool unsupported_host_udma = false;
@@ -242,7 +245,14 @@ extern "C" aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream, int32_
     return barrier_sync_rc;
 }
 #endif
-extern "C" aclError aclrtMalloc(void **out, size_t bytes, aclrtMemMallocPolicy) { return map_buffer(out, bytes); }
+extern "C" aclError aclrtMalloc(void **out, size_t bytes, aclrtMemMallocPolicy) {
+    if (fail_fabric_context && bytes == sizeof(CommContext)) {
+        injected_fabric_failures.emplace_back("fabric_context");
+        *out = reinterpret_cast<void *>(0xdeadbeefULL);
+        return ACL_ERROR_FAILURE;
+    }
+    return map_buffer(out, bytes);
+}
 extern "C" aclError aclrtFree(void *p) {
     const int failed_engine = rollback_free_engine >= 0           ? rollback_free_engine :
                               workspace_fixture::fail_engine >= 0 ? workspace_fixture::fail_engine :
@@ -276,6 +286,7 @@ aclrtMallocPhysical(aclrtDrvMemHandle *out, size_t bytes, const aclrtPhysicalMem
     physical_mem_attrs.push_back(prop->memAttr);
     physical_sizes.push_back(bytes);
     if (fail_local_malloc_physical) {
+        injected_fabric_failures.emplace_back("fabric_malloc");
         *out = reinterpret_cast<aclrtDrvMemHandle>(0xdeadbeefULL);
         return ACL_ERROR_FAILURE;
     }
@@ -303,6 +314,7 @@ extern "C" aclError aclrtReserveMemAddress(void **out, size_t bytes, size_t, voi
         return 1;
     }
     if (!peer && fail_local_reserve) {
+        injected_fabric_failures.emplace_back("fabric_reserve");
         *out = reinterpret_cast<void *>(0xdeadbeefULL);
         return ACL_ERROR_FAILURE;
     }
@@ -1797,6 +1809,98 @@ static void test_urma_hugepage(const std::string &scenario) {
     std::filesystem::remove_all(folder);
 }
 
+extern "C" aclError aclrtGetDeviceInfo(uint32_t, aclrtDevAttr attr, int64_t *out) {
+    assert(attr == ACL_DEV_ATTR_SUPER_POD_ID);
+    *out = 2;
+    return ACL_SUCCESS;
+}
+
+extern "C" aclError
+aclrtMemExportToShareableHandleV2(aclrtDrvMemHandle, uint64_t, aclrtMemSharedHandleType, void *out) {
+    std::memset(out, 4, sizeof(aclrtMemFabricHandle));
+    return ACL_SUCCESS;
+}
+
+extern "C" aclError
+aclrtMemImportFromShareableHandleV2(void *, aclrtMemSharedHandleType, uint64_t, aclrtDrvMemHandle *out) {
+    ++fabric_import_calls;
+    if (peer_failure == PeerFailure::IMPORT) {
+        injected_fabric_failures.emplace_back("fabric_import");
+        *out = reinterpret_cast<aclrtDrvMemHandle>(0xdeadbeefULL);
+        return ACL_ERROR_FAILURE;
+    }
+    return aclrtMemImportFromShareableHandle(1, 0, out);
+}
+
+static void test_fabric_rollback(const std::string &scenario) {
+    constexpr uint64_t id = 7;
+    fail_local_malloc_physical = scenario == "fabric_malloc";
+    fail_local_reserve = scenario == "fabric_reserve";
+    fail_fabric_context = scenario == "fabric_context";
+    if (scenario == "fabric_import") peer_failure = PeerFailure::IMPORT;
+    CommGlobalDomainDescriptor descriptors[2]{};
+    uint64_t base = 0;
+    const int rc = comm_global_domain_prepare(id, 0, 2, 4096, COMM_GLOBAL_DOMAIN_PROFILE_A5_FABRIC, descriptors, &base);
+    auto &domain = a5_fabric_domains.at(id);
+    if (fail_local_malloc_physical || fail_local_reserve) {
+        assert(rc != 0);
+        assert(domain.local_window.address == nullptr);
+        assert((domain.local_window.handle == nullptr) == fail_local_malloc_physical);
+    } else {
+        assert(rc == 0);
+        descriptors[1] = descriptors[0];
+        descriptors[1].domain_rank = scenario == "fabric_duplicate" ? 0 : 1;
+        if (scenario == "fabric_superpod") {
+            A5FabricDescriptor peer{};
+            std::memcpy(&peer, descriptors[1].handle, sizeof(peer));
+            ++peer.superpod_id;
+            std::memcpy(descriptors[1].handle, &peer, sizeof(peer));
+        }
+        uint64_t ctx = 0;
+        const int imported = comm_global_domain_import(id, descriptors, 2, &ctx);
+        if (scenario == "fabric_cleanup") {
+            assert(imported == 0 && fabric_import_calls == 1 && domain.peer_windows.size() == 1);
+            CommAllocationSpan spans[3]{};
+            size_t count = 0;
+            assert(comm_query_global_domain_allocation(id, spans, 3, &count) == 0 && count == 3);
+            assert(spans[0].addr == ctx && spans[0].bytes == sizeof(CommContext));
+            assert(spans[1].addr == base && spans[1].bytes == descriptors[0].mapping_size);
+            assert(spans[2].addr == reinterpret_cast<uint64_t>(domain.peer_windows.front().address));
+            assert(spans[2].addr != base && spans[2].bytes == spans[1].bytes);
+
+            const auto live = mappings;
+            fail_free_once = reinterpret_cast<void *>(ctx);
+            assert(comm_global_domain_unmap(id) == COMM_RECLAMATION_UNCONFIRMED);
+            assert(fail_free_once == nullptr && domain.phase == A5FabricDomain::Phase::CleanupFailed);
+            assert(comm_query_global_domain_allocation(id, spans, 3, &count) != 0 && count == 0);
+            assert(comm_global_domain_unmap(id) == COMM_RECLAMATION_UNCONFIRMED);
+            assert(comm_global_domain_release(id) == COMM_RECLAMATION_UNCONFIRMED);
+            assert(mappings == live && physical_handles == 2 && a5_fabric_domains.count(id) == 1);
+            assert(unmap_calls == 0 && release_va_calls == 0 && free_physical_calls == 0);
+            return;
+        }
+        assert(imported != 0);
+        assert(domain.device_ctx == nullptr);
+        if (peer_failure == PeerFailure::IMPORT) {
+            assert(domain.peer_windows.empty() || domain.peer_windows.front().handle == nullptr);
+        } else if (fail_fabric_context) {
+            assert(physical_handles == 2);
+        } else {
+            assert(fabric_import_calls == 0 && domain.peer_windows.empty());
+        }
+    }
+    if (scenario == "fabric_duplicate" || scenario == "fabric_superpod") {
+        assert(injected_fabric_failures.empty());
+    } else {
+        assert(injected_fabric_failures == std::vector<std::string>{scenario});
+    }
+    assert(comm_global_domain_unmap(id) == 0);
+    assert(physical_handles == (fail_local_malloc_physical ? 0 : 1));
+    assert(comm_global_domain_release(id) == 0);
+    assert(physical_handles == 0 && mappings.empty());
+    assert(a5_fabric_domains.count(id) == 0);
+}
+
 int main(int argc, char **argv) {
     setenv("PTO_ROCE_ROOTINFO", "/dev/null", 1);
     assert(dlsym(RTLD_DEFAULT, "GetRoceIpFromXml") == reinterpret_cast<void *>(&GetRoceIpFromXml));
@@ -1815,6 +1919,10 @@ int main(int argc, char **argv) {
 #endif
     if (argc == 2) {
         const std::string scenario(argv[1]);
+        if (scenario.find("fabric_") == 0) {
+            test_fabric_rollback(scenario);
+            return 0;
+        }
         if (scenario.find("urma_hugepage_") == 0 || scenario == "urma_non_urma_unchanged" ||
             scenario.find("urma_hp_") == 0 || scenario == "non_urma_gran_zero" ||
             scenario.find("device_fast_fail_") == 0) {

@@ -19,6 +19,7 @@ from itertools import count, groupby, islice
 from pathlib import Path
 from typing import Any
 
+from ._comm_profiles import FABRIC_PROFILE_BY_PLATFORM, GLOBAL_DOMAIN_PROFILE_SIM
 from ._runtime_env import RuntimeEnvFields, a2a3_cleanup_timeout_s, unpack_runtime_env
 from .remote_l3_limits import MAX_FRAME_BYTES
 
@@ -29,9 +30,11 @@ def supports_direct_mpi(platform: str, runtime: str) -> bool:
     return platform in ("a2a3", "a2a3sim") and runtime in ("tensormap_and_ringbuffer", "host_build_graph")
 
 
-def direct_mpi_comm_profile(platform: str) -> str:
-    """Only physical A2/A3 placements advertise the A3 Fabric backend."""
-    return "a3-fabric-v1" if platform == "a2a3" else "sim"
+def direct_mpi_comm_profile(platform: str, config: Mapping[str, Any] | None = None) -> str:
+    profile = FABRIC_PROFILE_BY_PLATFORM.get(platform, GLOBAL_DOMAIN_PROFILE_SIM)
+    if config is not None and config.get("comm_profile", profile) != profile:
+        raise ValueError(f"Direct MPI on {platform!r} requires Worker.comm_profile={profile!r} or omitting it")
+    return profile
 
 
 def supports_mpi_l2_host_none(platform: str, runtime: str) -> bool:

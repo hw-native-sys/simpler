@@ -44,6 +44,7 @@ The recognized placement and configuration keys are:
 | `device_id` | L2 | the single chip this worker drives |
 | `device_ids` | L3+ | one chip child process per entry |
 | `device_ips` | L3 | optional host address for each entry in `device_ids` |
+| `comm_profile` | A5 Direct MPI, standalone L3 and L4 | Omit for automatic selection. An explicit value must match the platform, `"a5-fabric-v1"` on A5 hardware or `"sim"` on A5Sim. |
 | `l2_transport` | standalone L3 | `"mailbox"` or `"mpi"`. On Linux, A2/A3 device workers default to MPI for both runtimes, and CPU-only workers default to MPI when an A2/A3 platform is explicit. A5 and A5Sim default to mailbox. To use Direct MPI on A5 or A5Sim, select `tensormap_and_ringbuffer` and set `l2_transport="mpi"` or supply `device_ips` or `subworker_ips`. |
 | `subworker_ids` | L3, L4 | nonempty list of distinct non-negative integer IDs for this parent's Python SubWorkers |
 | `subworker_ips` | L3 and L4 | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
@@ -193,7 +194,14 @@ L3's own host. Device numbers are local to a host, so two hosts can both
 use device 0. A5 hardware can run these tasks without a global communication
 domain. Both the L4 controller and each L3 can run local and remote Python
 SubWorkers. Set `subworker_ids` and `subworker_ips` on the parent that
-calls `submit_sub`. A5 Direct MPI has no Fabric windows.
+calls `submit_sub`. An incompatible `comm_profile` raises `ValueError` during
+Worker construction, including when L4 infers its platform from its children.
+
+On real A5 devices in one superpod, Direct MPI maps [global Device
+windows](../../comm-domain.md) with Fabric V2. Local A5 mailbox domains
+use IPC for peer mappings. Global domain rollback and normal release first
+unmap peer views, then release owner windows after all unmaps are confirmed.
+An unconfirmed cleanup retains the affected resources and prevents reuse.
 
 ```python
 deployment = {

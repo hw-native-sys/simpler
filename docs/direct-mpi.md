@@ -64,8 +64,15 @@ Its chip has local worker ID 0. MPI groups ranks by host, so always use
 the logical worker ID for submission.
 
 On Linux, A2/A3 supports Direct MPI with `tensormap_and_ringbuffer`
-and `host_build_graph`. A5 and A5Sim support `tensormap_and_ringbuffer`
-with Direct MPI and do not provide Fabric windows.
+and `host_build_graph`. A5 and A5Sim support only `tensormap_and_ringbuffer`.
+For standalone L3 and L4 Direct MPI, omit `comm_profile` or set it to
+`"a5-fabric-v1"` on A5 hardware and `"sim"` on A5Sim. Worker construction
+rejects a mismatch even when L4 infers the platform from its children.
+
+On real A5 devices in one superpod, global Device domains map HBM windows
+through Fabric V2. Local mailbox domains use IPC for peer mappings.
+[Domain teardown](comm-domain.md#unified-creation-and-reuse) keeps owner
+windows until all peers confirm unmapping. An unconfirmed release prevents reuse.
 For defaults and SubWorker placement, see the
 [Python API reference](user/reference/python-api.md#l4-direct-mpi-deployment).
 

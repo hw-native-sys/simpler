@@ -163,6 +163,7 @@ def test_global_domain_version_matches_the_native_header():
         ("a2a3sim", "sim"),
         ("a5sim", "sim"),
         ("a2a3", "a3-fabric-v1"),
+        ("a5", "a5-fabric-v1"),
     ),
 )
 def test_global_comm_capability_reports_only_implemented_backends(platform, profile):
@@ -181,6 +182,8 @@ def test_global_comm_capability_reports_only_implemented_backends(platform, prof
         ("a2a3sim", "a3-fabric-v1"),
         ("a5", "sim"),
         ("a5", "a3-fabric-v1"),
+        ("a2a3", "a5-fabric-v1"),
+        ("a5sim", "a5-fabric-v1"),
     ),
 )
 def test_global_comm_capability_rejects_unimplemented_backends(platform, profile):
@@ -482,7 +485,7 @@ def _install_global_domain_failure_injector(monkeypatch, worker, *, fail_phase, 
             calls.append(("COMM_INIT", worker_id))
             return encode_comm_init_result(
                 resolve_global_comm_capability(
-                    platform="a2a3sim",
+                    platform=worker._resolved_global_nodes()[worker_id].platform,
                     profile=init.profile,
                     local_device_count=1,
                 )
@@ -528,17 +531,18 @@ def _close_failure_injection_worker(worker, resources):
 
 
 @pytest.mark.parametrize(
-    "fail_phase",
-    (
-        GlobalDomainPhase.PREPARE_EXPORT,
-        GlobalDomainPhase.IMPORT,
-        GlobalDomainPhase.COMMIT,
-    ),
+    "platform, fail_phase",
+    [
+        ("a2a3sim", GlobalDomainPhase.PREPARE_EXPORT),
+        ("a2a3sim", GlobalDomainPhase.IMPORT),
+        ("a2a3sim", GlobalDomainPhase.COMMIT),
+        ("a5", GlobalDomainPhase.IMPORT),
+    ],
 )
-def test_global_domain_transaction_aborts_all_prepared_nodes_after_phase_failure(monkeypatch, fail_phase):
+def test_global_domain_transaction_aborts_all_prepared_nodes_after_phase_failure(monkeypatch, fail_phase, platform):
     from simpler.task_interface import CommBufferSpec  # noqa: PLC0415
 
-    worker, resources, node_ids = _failure_injection_worker()
+    worker, resources, node_ids = _failure_injection_worker(platform=platform)
     calls = _install_global_domain_failure_injector(
         monkeypatch,
         worker,
@@ -1042,6 +1046,8 @@ def test_allocate_global_domain_rejects_unsupported_capability_before_control(mo
     from simpler.task_interface import CommBufferSpec  # noqa: PLC0415
 
     worker, resources, node_ids = _failure_injection_worker(platform="a5")
+    nodes = {key: replace(node, comm_profile="sim") for key, node in worker._resolved_global_nodes().items()}
+    monkeypatch.setattr(worker, "_resolved_global_nodes", lambda: nodes)
     calls = []
     monkeypatch.setattr(worker, "_global_domain_control", lambda *args: calls.append(args))
     try:

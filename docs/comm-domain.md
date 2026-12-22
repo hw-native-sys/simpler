@@ -95,9 +95,10 @@ rank. `member(rank).buffers[name]` provides the same logical Buffer and `.tensor
 interface at both levels. `local_context(rank)` requires a mapping on the current node.
 Legacy `handle[chip_id]` keeps chip-id semantics.
 
-On A3 hardware with Direct MPI, an L3 Device domain without workspaces uses Fabric across
-local and remote L2 ranks. Pass `args.add_domain_context(handle, rank)` so
-the target L2 resolves its own context. A temporary domain retires when its
+On A3 or A5 hardware with Direct MPI, an L3 Device domain without workspaces
+uses Fabric across local and remote L2 ranks. A5 requires one superpod.
+Pass `args.add_domain_context(handle, rank)` so the target L2 resolves
+its own context. A temporary domain retires when its
 Run drains. For a retained Fabric domain, enter `with handle.request():`
 outside the Runs that use it. Each member must acknowledge unmap before
 any member releases its window.
@@ -402,11 +403,14 @@ are omitted. Local L3 Workers take these values from their own configuration.
 All participating nodes must use the same communication profile.
 
 Global CommDomain capability follows the backend that the node actually
-loads: a platform ending in `sim` supports the `sim` profile, and a real
-`a2a3` platform supports `a3-fabric-v1`. Real A5 and any other
-platform/profile combination currently reject allocation before `PREPARE`.
-Each local or remote L3 repeats the same check during `COMM_INIT`, so an
-unsupported backend never advertises a usable descriptor capability.
+loads. Simulation supports the `sim` profile, real A3 supports `a3-fabric-v1`,
+and real A5 supports `a5-fabric-v1` for Device HBM windows within one superpod.
+Standalone L3 and L4 Direct MPI select the profile from the platform.
+On A5 and A5Sim an explicit `comm_profile` must match that selection, even
+when L4 infers its platform from the children. Worker construction rejects
+mismatches before MPI startup. Each L3 validates the platform and profile
+during `COMM_INIT`. Before mapping any peers, each A5 L2 checks that every
+descriptor names its own superpod.
 
 The control flow is:
 
@@ -416,13 +420,17 @@ The control flow is:
    export a transport descriptor.
 3. L4 validates and assembles one complete rank-ordered descriptor table.
 4. L4 returns that table to every L3, which forwards it to each L2 for import.
-5. L4 commits only after all imports succeed. Any earlier failure sends
-   `ABORT` and releases every prepared local window.
+5. L4 commits only after all imports succeed. If creation fails, rollback
+   includes every node that attempted preparation, including partial allocations.
 
-`GlobalDomainCommand` is the transaction wire for all four phases:
-`PREPARE_EXPORT`, `IMPORT`, `COMMIT`, and `ABORT`. Runtime data movement does
-not resend it: `COPY_TO_DOMAIN`/`COPY_FROM_DOMAIN` use
-`GlobalDomainCopyCommand`, and teardown uses `GlobalDomainReleaseCommand`.
+Rollback and normal teardown use `GlobalDomainReleaseCommand` in two stages.
+The coordinator sends `UNMAP_DOMAIN` to remove peer mappings. Only after
+every node confirms unmapping does it send `RELEASE_DOMAIN` to release owner
+windows. In-flight users delay teardown. A terminal, unconfirmed cleanup
+retains the affected resources and prevents reuse or repeated release.
+
+`GlobalDomainCommand` carries `PREPARE_EXPORT`, `IMPORT` and `COMMIT`.
+`COPY_TO_DOMAIN` and `COPY_FROM_DOMAIN` use `GlobalDomainCopyCommand`.
 
 ### MPI session identity and availability
 
@@ -496,16 +504,15 @@ named buffer slices); it does not create a host mapping or lease during
 `PREPARE`. Attachments are immutable for the domain lifetime and are serialized
 only on `PREPARE_EXPORT`; `IMPORT` and `COMMIT` carry the descriptor table but
 an empty attachment field, and the receiving L3 reuses the row saved by
-`PREPARE_EXPORT`. `ABORT` carries only the transaction identity needed for
-rollback. `address_space`, `role`, and the adapter fields reuse the endpoint
+`PREPARE_EXPORT`. `address_space`, `role`, and the adapter fields reuse the endpoint
 planner's existing vocabulary. The planner supplies an adapter when the
 relation is currently supported; an unsupported relation remains an explicit
 host-consumer record with no adapter instead of being mistaken for a usable
 mapping. Host access still needs the separate host-window access primitive
 before a consumer can dereference a device window.
 
-The descriptor reports the backend's actual mapped size. A3 Fabric may align
-the requested size to its VMM granularity; buffer carving and bounds checks
+The descriptor reports the backend's actual mapped size. A3 and A5 Fabric may align
+the requested size to the VMM granularity. Buffer carving and bounds checks
 therefore use the returned mapping size. Handles and device pointers never
 cross the public Python API. Each L3 calls `orch.get_domain(ref)` to borrow its committed
 contexts and passes `args.add_domain_context(domain, rank)` to its chip.
@@ -531,6 +538,10 @@ peer data on both devices and deferred domain reclamation. On each chip the
 first kernel publishes a completion word after its final store. The next
 kernel records that word before its first peer load. The L2 checks this
 record even if it polls after both kernels finish.
+Both L4 examples also accept A5 machines in the same superpod. The
+[compute and exchange test](../examples/workers/l4/compute_then_tload_mixed_l3/README.md)
+uses one device per host and verifies peer reads at byte offset 2048 in two
+rounds on one retained domain. Only real A5 devices exercise A5 Fabric.
 
 ---
 
@@ -611,7 +622,7 @@ symmetric window is realized:
 
 | Aspect | Sim | HCCL (onboard) |
 | ------ | --- | -------------- |
-| Window memory | POSIX shm + `ftruncate`, mmap'd per rank | a2a3: Fabric V2 handle exchange (`ACL_MEM_SHARE_HANDLE_TYPE_FABRIC`), falling back to VMM + shareable-handle IPC where Fabric is unsupported. a5: VMM shareable handles for peer-mapped windows. Explicit P2P enablement applies to the a2a3 IPC fallback and the a5 peer-mapped Device path. Successful a2a3 Fabric V2 imports skip this step. A5 URMA Device windows use 2 MiB VMM huge pages; A5 URMA and RDMA use peer MRs |
+| Window memory | POSIX shm + `ftruncate`, mmap'd per rank | a2a3: Fabric V2 handle exchange (`ACL_MEM_SHARE_HANDLE_TYPE_FABRIC`), falling back to VMM + shareable-handle IPC where Fabric is unsupported. a5: local mailbox Device domains use VMM shareable-handle IPC for peer mappings. Direct MPI global Device domains use Fabric V2 within one superpod. Explicit P2P enablement applies to the a2a3 IPC fallback and the a5 local IPC path. Successful a2a3 Fabric V2 imports skip this step. A5 URMA Device windows use 2 MiB VMM huge pages; A5 URMA and RDMA use peer MRs |
 | Subset barrier | shm-header atomic, `allocation_id`-scoped | file barriers, `allocation_id`-scoped |
 | Window init | window zeroed before the subset barrier (`memset`) | window zeroed before the handle is announced (`aclrtMemset`) |
 | Async-DMA workspace | Inert scratch for address injection, no STARS streams | A2/A3 and A5 Workers own SDMA. Domains own their requested URMA (A5) or RDMA (A3 TMR and A5) resources. |

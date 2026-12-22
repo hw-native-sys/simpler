@@ -18,7 +18,8 @@ device on each host, pass `--local-devices 0 --remote-devices 0`.
 
 Follow the [two-host setup](../../README.md#examples-that-span-two-machines).
 Replace the addresses and interpreter path with values for your hosts.
-This example uses Direct MPI on two A3 machines.
+Direct MPI defaults to A3. For two A5 machines in the same superpod,
+add `--platform a5` to select `a5-fabric-v1` for Device HBM windows.
 
 ```bash
 python -m examples.workers.l4.global_tload_mixed_l3.main \

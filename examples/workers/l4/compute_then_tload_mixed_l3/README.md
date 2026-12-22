@@ -1,17 +1,26 @@
 # Compute and exchange in one L4 Worker
 
-Each L3 owns one chip. The first run computes a local vector sum and stores
-it in a retained communication domain. When that run completes, the second
-run checks the per-chip result and invokes the
-[peer TLOAD kernel](../global_tload_mixed_l3/README.md). A final run reads
-the combined result on both chips and releases the domain. The application
-checks both the intermediate and the combined values.
+Each L3 owns one chip. Both chips use the same retained communication
+domain for two rounds. Each round has three synchronous Worker runs.
+
+1. Each chip adds its local operands and stores 256 floats in the input
+   buffer, 2048 bytes into its window. Element `i` on rank `r` is
+   `110 * r + 3 * i` in the first round. The second round adds 1000 to each
+   value so that stale reads are visible.
+2. After both stores finish, the [peer TLOAD kernel](../global_tload_mixed_l3/README.md)
+   reads the same offset on the other rank and adds the two vectors.
+3. The application checks the local output and subtracts it from the sum
+   to check the other chip's contribution independently on each rank.
+
+The application verifies that the domain reference stays unchanged and
+that release reclaims the windows after the second round.
 
 ## Run from the application host
 
 Follow the [two-host setup](../../README.md#examples-that-span-two-machines).
 Replace the addresses and interpreter path with values for your hosts.
-This example uses Direct MPI on two A3 machines.
+Direct MPI defaults to two A3 machines. For two A5 machines in the same
+superpod, add `--platform a5` to the command below.
 
 ```bash
 python -m examples.workers.l4.compute_then_tload_mixed_l3.main \

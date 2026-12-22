@@ -26,6 +26,7 @@ from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, call
 
 import pytest
@@ -186,7 +187,7 @@ def test_nested_deferred_notify_classifies_host_soc(tmp_path, monkeypatch, model
         ("a2a3", "tensormap_and_ringbuffer", "a3-fabric-v1"),
         ("a2a3sim", "tensormap_and_ringbuffer", "sim"),
         ("a2a3sim", "host_build_graph", "sim"),
-        ("a5", "tensormap_and_ringbuffer", "sim"),
+        ("a5", "tensormap_and_ringbuffer", "a5-fabric-v1"),
         ("a5sim", "tensormap_and_ringbuffer", "sim"),
     ],
 )
@@ -252,7 +253,8 @@ def test_l4_mpi_places_l2_children_across_hosts(platform):
         assert node.host == local and node.platform == platform
         chips = topology.children_of(node.rank)
         assert [(chip.worker_id, chip.host, chip.device_ids) for chip in chips] == [(0, remote, (4,)), (1, local, (4,))]
-        assert all(chip.platform == platform and chip.comm_profile == "sim" for chip in chips)
+        profile = "a5-fabric-v1" if platform == "a5" else "sim"
+        assert all(chip.platform == platform and chip.comm_profile == profile for chip in chips)
 
 
 @pytest.mark.parametrize(
@@ -273,14 +275,46 @@ def test_l4_mpi_rejects_unsupported_a5_placements(parent, children, message):
 
 
 @pytest.mark.parametrize("parent", ["a5", None])
-@pytest.mark.parametrize(
-    ("options", "message"),
-    [({"runtime": "host_build_graph"}, "tensormap_and_ringbuffer"), ({"comm_profile": "a3-fabric-v1"}, "comm_profile")],
-)
-def test_l4_mpi_rejects_unsupported_a5_controller_options(parent, options, message):
+def test_l4_mpi_rejects_unsupported_a5_controller_runtime(parent):
     deployment = {"children": [{"device_ids": [0], "platform": "a5"}]}
-    with pytest.raises(ValueError, match=message):
-        Worker(level=4, platform=parent, deployment=deployment, **options)
+    with pytest.raises(ValueError, match="tensormap_and_ringbuffer"):
+        Worker(level=4, platform=parent, deployment=deployment, runtime="host_build_graph")
+
+
+def test_direct_mpi_profiles_without_native_extension():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.modules['_task_interface'] = None; "
+            "from simpler.mpi_direct_topology import direct_mpi_comm_profile; "
+            "assert direct_mpi_comm_profile('a5') == 'a5-fabric-v1'",
+        ],
+        check=True,
+    )
+
+
+@pytest.mark.parametrize("platform, profile", [("a5", "a5-fabric-v1"), ("a5sim", "sim")])
+@pytest.mark.parametrize("placement", ["l3", "l4", "inferred"])
+def test_a5_direct_mpi_comm_profile_before_init(platform, profile, placement):
+    options: dict[str, Any]
+    if placement == "l3":
+        options = dict(level=3, platform=platform, device_ids=[0], l2_transport="mpi")
+    else:
+        child: dict[str, Any] = {"device_ids": [0]}
+        options = dict(level=4, deployment={"children": [child]})
+        if placement == "inferred":
+            child["platform"] = platform
+        else:
+            options["platform"] = platform
+
+    for explicit in ({}, {"comm_profile": profile}):
+        with Worker(**options, **explicit) as worker:
+            (child_spec,) = worker._mpi_direct_worker_specs
+            assert child_spec.comm_profile == profile
+    for invalid in ("sim" if platform == "a5" else "a5-fabric-v1", "a3-fabric-v1", "unknown"):
+        with pytest.raises(ValueError, match="comm_profile"):
+            Worker(**options, comm_profile=invalid)
 
 
 _RANK_ENV_NAMES = ("OMPI_COMM_WORLD_RANK", "PMI_RANK", "PMIX_RANK", "MV2_COMM_WORLD_RANK", "SLURM_PROCID")
@@ -1200,6 +1234,14 @@ def test_native_domain_context_checks_target_and_revokes_on_release(monkeypatch)
             chip._resolve_domain_context_scalar(binding, 0)
 
 
+def test_peer_tload_golden_detects_finite_and_nonfinite_errors():
+    from examples.workers.l4.global_tload_mixed_l3.main import _max_diff  # noqa: PLC0415
+
+    assert _max_diff((1.0, 2.0), (1.0, 2.0)) == 0
+    for invalid in (3.0, float("nan"), float("inf"), -float("inf")):
+        assert _max_diff((1.0, invalid), (1.0, 2.0)) > 1e-3
+
+
 def test_allreduce_golden_rejects_one_nan():
     import torch  # noqa: PLC0415
 
@@ -1646,7 +1688,8 @@ def test_a5_mpi_placement_keeps_device_identity_local_to_each_host(platform):
             (1, "192.0.2.20", (4,)),
             (2, "192.0.2.10", (5,)),
         ]
-        assert all(s.platform == platform and s.comm_profile == "sim" for s in specs)
+        profile = "a5-fabric-v1" if platform == "a5" else "sim"
+        assert all(s.platform == platform and s.comm_profile == profile for s in specs)
         assert [(s.worker_id, s.host, s.platform) for s in worker._mpi_subworker_specs] == [
             (3, "192.0.2.10", platform),
             (4, "192.0.2.10", platform),
@@ -1659,7 +1702,6 @@ def test_a5_mpi_placement_keeps_device_identity_local_to_each_host(platform):
     [
         ({"runtime": "host_build_graph"}, "tensormap_and_ringbuffer"),
         ({"runtime": "host_build_graph", "num_sub_workers": 1}, "tensormap_and_ringbuffer"),
-        ({"comm_profile": "a3-fabric-v1"}, "comm_profile"),
     ],
 )
 def test_a5_mpi_rejects_unsupported_options_before_launch(platform, options, message):
