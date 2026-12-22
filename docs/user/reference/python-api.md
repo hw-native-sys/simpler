@@ -54,7 +54,7 @@ The recognized placement and configuration keys are:
 
 | Key | Applies to | Meaning |
 | --- | ---------- | ------- |
-| `platform` | all | `a2a3`, `a2a3sim`, `a5`, `a5sim` |
+| `platform` | all | `a2a3`, `a2a3sim`, `a5`, `a5sim`, `a6`. A6 supports single-device L2 with `host_build_graph` only |
 | `runtime` | all | `tensormap_and_ringbuffer` or `host_build_graph` |
 | `device_id` | L2 | the single chip this worker drives |
 | `device_ids` | L3+ | one chip child process per entry |
@@ -65,7 +65,7 @@ The recognized placement and configuration keys are:
 | `subworker_ips` | L3 and L4 | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
 | `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
 | `num_sub_workers` | L3+ | size of the automatically numbered Python SubWorker pool, mutually exclusive with `subworker_ids` |
-| `disable_pgo` | A5 HBG L2/L3, including simulation | uses static calendars for temporary diagnostics; defaults to `False` |
+| `disable_pgo` | A5 HBG L2/L3 (including simulation) and A6 HBG L2 | uses static calendars for temporary diagnostics and defaults to `False` |
 | `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal HOST argument staging (retained temporary storage, and read-only input staging on A2/A3 HBG) and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |
 | `mpi_python_executable` | Direct MPI | Absolute path to the rank interpreter or wrapper on every host |
@@ -250,7 +250,7 @@ uses Direct MPI. Set `l2_transport="mailbox"` to use local mailboxes instead.
 | ------ | ----- |
 | `child(name_or_node) -> WorkerRef` | Select a direct child of a declared tree. The reference can select children and manage its own registrations. |
 | `register(target, *, kind=None, level=None, children=None, disable_pgo=False) -> CallableHandle` | On [a declared Worker tree](../../callable-identity-registration.md#registration-on-a-worker-tree), select a whole level or a list of exact targets. The default is all L2s for chip programs, the current scheduler for orchestration and the direct CPU pool for SubWorkers. |
-| `register(target, *, workers=None, disable_pgo=False) -> CallableHandle` | On a level-based Worker, accepts a `ChipCallable` or, at L3+, a Python callable. A5 HBG L2/L3 workers can opt a chip callable out of Calendar PGO. Pre-init registrations enter the startup snapshot; post-init registration installs the callable on eligible live targets before returning |
+| `register(target, *, workers=None, disable_pgo=False) -> CallableHandle` | On a level-based Worker, accepts a `ChipCallable` or, at L3+, a Python callable. A5 HBG L2/L3 and A6 HBG L2 workers can opt a chip callable out of Calendar PGO. Pre-init registrations enter the startup snapshot; post-init registration installs the callable on eligible live targets before returning |
 | `unregister(handle_or_slot)` | Releases one [registration](../../callable-identity-registration.md#registry-contract). Wait for runs that may use it and [retire L2 prepared submissions](#native-framework-queue-submission) first. |
 | `add_worker(worker) -> int` | Attaches a child before `init()` in an individually assembled tree and returns its ID |
 | `init(runtime_env=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or starts children |
@@ -868,8 +868,8 @@ AICPU thread count from the device topology and workload.
 | `enable_pmu` | `0` | `0` off; `>0` selects the event type |
 | `enable_dep_gen` | `0` | Emit the dependency graph |
 | `enable_scope_stats` | `0` | Writes `<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl` |
-| `calendar_pgo_mode` | `0` | A5 HBG training on a cache miss. `0` (`"default"`) trains both scopes, `1` (`"graph_only"`) trains only sub-Graphs, `2` (`"disabled"`) trains neither |
-| `outer_calendar_hash` | `None` | Top-level Calendar bucket (`0..2**64 - 1`, or `None` to clear). Required in all three modes on A5 and a5sim `host_build_graph` chip submissions unless the Worker or Callable sets `disable_pgo=True` |
+| `calendar_pgo_mode` | `0` | A5 and A6 HBG training on a cache miss. `0` (`"default"`) trains both scopes, `1` (`"graph_only"`) trains only sub-Graphs, `2` (`"disabled"`) trains neither |
+| `outer_calendar_hash` | `None` | Top-level Calendar bucket (`0..2**64 - 1`, or `None` to clear). Required in all three modes on A5, a5sim and A6 `host_build_graph` chip submissions unless the Worker or Callable sets `disable_pgo=True` |
 | `output_prefix` | `""` | **Required whenever any diagnostic is enabled** |
 
 `validate()` runs at every submit/run entry point and throws if a diagnostic is

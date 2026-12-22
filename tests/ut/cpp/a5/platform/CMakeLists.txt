@@ -115,7 +115,7 @@ foreach(runtime ${SIMPLER_RUNTIMES})
 endforeach()
 
 a5_platform_case(test_calendar_fault_recovery.cpp
-    INCLUDES ${A5_ONBOARD_HOST_DIR} ${SIMPLER_SRC}/common/worker)
+    INCLUDES ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host ${SIMPLER_SRC}/common/worker)
 set_tests_properties(test_a5_calendar_fault_recovery PROPERTIES TIMEOUT 20)
 
 a5_platform_case(test_host_domain_registration.cpp

@@ -303,13 +303,14 @@ class TestRuntimeBuilderGetBinaries:
         builder._LIB_DIR = tmp_path / "lib"
         return builder, mock_instance
 
-    @pytest.mark.parametrize("platform", ["a5", "a5sim"])
+    @pytest.mark.parametrize("platform", ["a5", "a5sim", "a6"])
     @patch("simpler_setup.runtime_builder.RuntimeCompiler")
     def test_calendar_rejects_partial_runtime_replacement(self, MockCompiler, tmp_path, monkeypatch, platform):
         from simpler_setup import pto_isa  # noqa: PLC0415
 
         name = "host_build_graph"
-        self._make_runtime(tmp_path, "a5").rename(tmp_path / "src" / "a5" / "runtime" / name)
+        arch = platform.removesuffix("sim")
+        self._make_runtime(tmp_path, arch).rename(tmp_path / "src" / arch / "runtime" / name)
         builder, compiler = self._isolated_builder(MockCompiler, tmp_path, monkeypatch, platform)
         builder._CACHE_DIR = tmp_path / "cache"
         monkeypatch.setattr(pto_isa, "validate_runtime_pto_isa_current_pin", lambda *args, **kwargs: None)
@@ -330,15 +331,26 @@ class TestRuntimeBuilderGetBinaries:
 
         compiler.compile.side_effect = compile_target
         built = builder.get_binaries(name, build=True)
-        assert built.a5_calendar_host_contract_version == 1
+        assert built.a5_calendar_host_contract_version == (1 if arch == "a5" else None)
         for binary in (built.host_path, built.aicpu_path, built.aicore_path):
             assert binary is not None
             original = binary.read_bytes()
             binary.write_bytes(b"x" * len(original))
-            with pytest.raises(RuntimeError, match="A5 Calendar"):
+            with pytest.raises(RuntimeError, match=f"{arch.upper()} Calendar"):
                 builder.get_binaries(name)
             binary.write_bytes(original)
         assert builder.get_binaries(name) == built
+
+        if arch == "a6":
+            assert built.dispatcher_path is not None
+            for artifact in (built.host_path, built.dispatcher_path):
+                original = artifact.read_bytes()
+                artifact.unlink()
+                with pytest.raises(
+                    FileNotFoundError, match="simpler_setup.build_runtimes --platforms a6 --runtime host_build_graph"
+                ):
+                    builder.get_binaries(name)
+                artifact.write_bytes(original)
 
         def interrupted_build(target, *args, output_dir, **kwargs):
             if target == "aicore":
@@ -350,16 +362,16 @@ class TestRuntimeBuilderGetBinaries:
         compiler.compile.side_effect = interrupted_build
         with pytest.raises(RuntimeError, match="AICore build failed"):
             builder.get_binaries(name, build=True)
-        with pytest.raises(RuntimeError, match="A5 Calendar"):
+        with pytest.raises(RuntimeError, match=f"{arch.upper()} Calendar"):
             builder.get_binaries(name)
         compiler.compile.side_effect = compile_target
         builder.get_binaries(name, build=True)
         assert builder.get_binaries(name) == built
         (built.host_path.parent / "calendar.sha256").unlink()
-        with pytest.raises(RuntimeError, match="A5 Calendar"):
+        with pytest.raises(RuntimeError, match=f"{arch.upper()} Calendar"):
             builder.get_binaries(name)
 
-    @pytest.mark.parametrize("platform", ["a5", "a5sim"])
+    @pytest.mark.parametrize("platform", ["a5", "a5sim", "a6"])
     @patch("simpler_setup.runtime_builder.RuntimeCompiler")
     def test_calendar_concurrent_builds_serialize_manifest_publication(
         self, MockCompiler, tmp_path, monkeypatch, platform
@@ -368,7 +380,8 @@ class TestRuntimeBuilderGetBinaries:
         from simpler_setup import pto_isa  # noqa: PLC0415
 
         name = "host_build_graph"
-        self._make_runtime(tmp_path, "a5").rename(tmp_path / "src" / "a5" / "runtime" / name)
+        arch = platform.removesuffix("sim")
+        self._make_runtime(tmp_path, arch).rename(tmp_path / "src" / arch / "runtime" / name)
         builder_a, compiler = self._isolated_builder(MockCompiler, tmp_path, monkeypatch, platform)
         builder_b, _ = self._isolated_builder(MockCompiler, tmp_path, monkeypatch, platform)
         cache_a = tmp_path / "cache_a"
@@ -474,7 +487,7 @@ class TestRuntimeBuilderGetBinaries:
         assert expected_lock.exists()
         assert not (builder_a._LIB_DIR / builder_a._arch / builder_a._variant / name / ".runtime.lock").exists()
         resolved = builder_a.get_binaries(name, build=False)
-        assert resolved.a5_calendar_host_contract_version == 1
+        assert resolved.a5_calendar_host_contract_version == (1 if arch == "a5" else None)
         assert resolved.aicpu_path is not None
         assert resolved.host_path.read_bytes() == b"build-B-host"
         assert resolved.aicpu_path.read_bytes() == b"build-B-aicpu"

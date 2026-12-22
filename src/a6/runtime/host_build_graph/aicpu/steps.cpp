@@ -1,0 +1,168 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+#include <atomic>
+#include <cstdint>
+
+#include "aicpu/chip_swimlane_collector_aicpu.h"
+#include "aicpu_executor.h"
+#include "supervisor.h"
+#include "runtime.h"
+#include "scheduler_timeout.h"
+#include "spin_hint.h"
+
+namespace {
+
+struct OneshotMonitor {
+    AicoreLifecycle *lifecycle{nullptr};
+    simpler::percounter::PercounterControl *control{nullptr};
+    SharedMemoryHeader *header{nullptr};
+    const simpler::percounter::CalendarRangeHeader *calendar{nullptr};
+    simpler::percounter::CalendarProgressWatchdog watchdog;
+    size_t last_remaining{SIZE_MAX};
+    int32_t last_retired{0};
+    uint32_t polls{0};
+
+    // The shared header holds the first error before any participant claims cleanup.
+    void abort_latched_run() {
+        if (!lifecycle->claim_oneshot_abort()) return;
+        lifecycle->complete_oneshot_abort();
+    }
+
+    void trigger_timeout_abort() {
+        if (latch_aicore_scheduler_runtime_error(
+                &header->sched_error_code, static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT)
+            )) {
+            uint64_t resolved = 0;
+            uint64_t completion_target = 0;
+            simpler::percounter::percounter_observe_completion_counts(control, calendar, resolved, completion_target);
+            LOG_ERROR(
+                "A6 HBG calendar: no progress; %" PRIu64 " of %" PRIu64 " completion credits observed", resolved,
+                completion_target
+            );
+        }
+        abort_latched_run();
+    }
+
+    bool abort_if_failed() {
+        if (lifecycle->oneshot_teardown_deadline() != 0) return true;
+        if (header->sched_error_code.load(std::memory_order_acquire) == SIMPLER_ERROR_NONE &&
+            simpler::percounter::percounter_check_lane_error(control, *header, 0, 0, calendar) == 0)
+            return false;
+        abort_latched_run();
+        return true;
+    }
+
+    bool check_abort_or_progress(bool cheap_progress) {
+        if (abort_if_failed()) return false;
+        if (cheap_progress) {
+            watchdog.reset();
+            return true;
+        }
+        if (!watchdog.stalled(*calendar, get_sys_cnt_aicpu())) return true;
+        trigger_timeout_abort();
+        return false;
+    }
+
+    static uint64_t poll_callback(void *context, size_t remaining, uint64_t current_deadline) {
+        auto *self = static_cast<OneshotMonitor *>(context);
+        const uint64_t shared = self->lifecycle->oneshot_teardown_deadline();
+        if (shared != 0) return shared;
+        if ((++self->polls & 63U) != 0) return current_deadline;
+        const int32_t retired = self->lifecycle->retired_core_count();
+        bool cheap_progress = false;
+        if (remaining != self->last_remaining || retired != self->last_retired) {
+            self->last_remaining = remaining;
+            self->last_retired = retired;
+            cheap_progress = true;
+        }
+        if (self->check_abort_or_progress(cheap_progress)) return current_deadline;
+        const uint64_t updated = self->lifecycle->oneshot_teardown_deadline();
+        return updated != 0 ? updated : current_deadline;
+    }
+};
+
+}  // namespace
+
+bool AicpuExecutor::schedules_on_aicore(const Runtime *runtime) const {
+    return simpler::percounter::percounter_mode_enabled(runtime);
+}
+
+int32_t AicpuExecutor::post_handshake_init(Runtime *runtime) {
+    if (is_chip_swimlane_enabled() && runtime->dev.chip_swimlane_level == 1)
+        chip_swimlane_aicpu_use_self_scheduled_cores();
+    return simpler::percounter::percounter_post_handshake_init(runtime, aicore_lifecycle_, scheduler_timeout_cycles());
+}
+
+void AicpuExecutor::publish_partition(Runtime *runtime, int32_t tidx, int32_t) {
+    if (tidx != 0) return;
+    auto *timing = simpler::percounter::percounter_aicpu_timing(simpler::percounter::percounter_control(runtime), tidx);
+    if (timing != nullptr) timing->ready_publish_start_cycles = get_sys_cnt_aicpu();
+    aicore_lifecycle_.publish_lifecycle_start();
+    if (timing != nullptr) {
+        timing->ready_publish_end_cycles = get_sys_cnt_aicpu();
+        cache_flush_range(timing, sizeof(*timing));
+    }
+}
+
+int32_t AicpuExecutor::supervise(Runtime *runtime, int32_t thread_idx) {
+    return simpler::percounter::percounter_supervise(
+        runtime, scheduler_timeout_cycles(), aicpu_thread_num_, thread_idx, [this, thread_idx] {
+            return service_args_dump(thread_idx);
+        }
+    );
+}
+
+bool AicpuExecutor::can_retire_without_supervisor(Runtime *runtime) const {
+    if (!aicore_lifecycle_.uses_lifecycle_broadcast()) return false;
+    if (args_dump_services_ != nullptr || is_chip_swimlane_enabled()) return false;
+    if (runtime == nullptr || runtime->dev.host_total_tasks < 0 || runtime->get_gm_sm_ptr() == nullptr) return false;
+    return simpler::percounter::percounter_control(runtime) != nullptr;
+}
+
+void AicpuExecutor::run_oneshot_partition(Runtime *runtime, int32_t thread_idx, int32_t *run_rc, int32_t *shutdown_rc) {
+    auto *control = simpler::percounter::percounter_control(runtime);
+    auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
+    const auto *calendar = simpler::percounter::calendar_header_at(control);
+    OneshotMonitor monitor{
+        &aicore_lifecycle_, control, header, calendar,
+        simpler::percounter::CalendarProgressWatchdog(*control, scheduler_timeout_cycles())
+    };
+
+    *shutdown_rc =
+        aicore_lifecycle_.finish_shutdown_partition(thread_idx, runtime, &OneshotMonitor::poll_callback, &monitor);
+    (void)monitor.abort_if_failed();
+    *run_rc = runtime_status_from_error_code(header->sched_error_code.load(std::memory_order_acquire));
+}
+
+// Service diagnostics until shutdown.
+void AicpuExecutor::await_shutdown(Runtime *runtime, int32_t thread_idx) {
+    auto *control = simpler::percounter::percounter_control(runtime);
+    auto *timing = simpler::percounter::percounter_aicpu_timing(control, thread_idx);
+    const bool poll_swimlane = is_chip_swimlane_enabled() && runtime->dev.chip_swimlane_level == 1;
+    uint32_t checks = 0;
+    if (timing != nullptr) timing->shutdown_start_cycles = get_sys_cnt_aicpu();
+    while (!shutdown_ready_.load(std::memory_order_acquire)) {
+        service_args_dump(thread_idx);
+        if (poll_swimlane && ++checks == 64) {
+            checks = 0;
+            chip_swimlane_aicpu_poll_self_scheduled_cores(thread_idx, aicpu_thread_num_, runtime->get_worker_count());
+        }
+        SPIN_WAIT_HINT();
+    }
+    if (timing != nullptr) {
+        timing->shutdown_end_cycles = get_sys_cnt_aicpu();
+        cache_flush_range(timing, sizeof(*timing));
+    }
+}
+
+int32_t AicpuExecutor::settle_run_error(Runtime *runtime) {
+    return simpler::percounter::percounter_settle_run_error(runtime);
+}

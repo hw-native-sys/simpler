@@ -4518,7 +4518,7 @@ NB_MODULE(_task_interface, m) {
                 CallConfig::validate_calendar_pgo_mode(mode);
                 c.calendar_pgo_mode = mode;
             },
-            "A5 HBG training on calendar cache misses: 0/'default' trains both scopes, "
+            "A5 and A6 HBG training on calendar cache misses: 0/'default' trains both scopes, "
             "1/'graph_only' trains Graphs, 2/'disabled' caches static plans. All modes reuse cached plans."
         )
         .def_prop_rw(
@@ -4549,7 +4549,7 @@ NB_MODULE(_task_interface, m) {
                 }
                 c.set_outer_calendar_hash(static_cast<uint64_t>(raw));
             },
-            nb::for_setter(nb::arg("value").none()), "Top-level A5 HBG calendar bucket key (uint64 or None when unset)."
+            nb::for_setter(nb::arg("value").none()), "Top-level HBG calendar bucket key (uint64 or None when unset)."
         )
         // Accepts the mode's name ("off" / "partial" / "hybrid" / "full"), a
         // Python bool (`True` == "partial", the mode a bare `--dump-args`
@@ -4794,7 +4794,7 @@ NB_MODULE(_task_interface, m) {
             "retains the binding for explicit finalize and prevents reinitialization. "
             "required_a5_calendar_host_contract enforces the A5 Calendar host contract version on the loaded "
             "host runtime library when nonzero. "
-            "disable_pgo=True disables A5 HBG online Calendar PGO for temporary DFX use. "
+            "disable_pgo=True disables A5 and A6 HBG online Calendar PGO for temporary DFX use. "
             "Its use is discouraged in production releases."
         )
         .def("finalize", &ChipWorker::finalize)

@@ -111,7 +111,7 @@ struct alignas(uint64_t) CallConfig {
     int32_t calendar_pgo_mode = 0;              // Train on cache miss: 0 = both, 1 = Graphs only, 2 = neither
     int32_t has_outer_calendar_hash = 0;        // 0 = unset, 1 = explicit outer_calendar_hash provided
     int32_t outer_calendar_hash_reserved_ = 0;  // Local mailbox alignment word, required to be zero.
-    uint64_t outer_calendar_hash = 0;  // Top-level A5 HBG calendar bucket key when has_outer_calendar_hash == 1
+    uint64_t outer_calendar_hash = 0;           // Top-level HBG calendar bucket key when has_outer_calendar_hash == 1
     char output_prefix[1024] = {};
 
     bool diagnostics_any() const noexcept {

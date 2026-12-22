@@ -26,6 +26,7 @@
 
 #include "host/host_dependency_capture_scope.h"
 #include <optional>
+#include <string_view>
 #include "callable.h"
 #include "callable_protocol.h"
 #include "call_config.h"
@@ -1987,7 +1988,7 @@ static int prepare_native_run(
     if (!config->outer_calendar_hash_set() && simpler_callable_calendar_pgo_opt_out_supported() &&
         !runner->is_calendar_pgo_disabled(callable_id)) {
         LOG_ERROR(
-            "simpler_prepare_run: CallConfig.outer_calendar_hash must be set when A5 host_build_graph outer Calendar "
+            "simpler_prepare_run: CallConfig.outer_calendar_hash must be set when host_build_graph outer Calendar "
             "caching is enabled (callable_id=%d)",
             callable_id
         );
@@ -2090,6 +2091,12 @@ static int prepare_native_run(
         // Refuse before bind or diagnostic allocation, but only after this
         // attempt owns a validated carrier. Successful cleanup supplies the
         // release marker the worker needs to keep its lane usable.
+        if constexpr (std::string_view{SIMPLER_PLATFORM_NAME} == "a6") {
+            if (config->enable_pmu > 0 || config->enable_core_swimlane != 0 || config->enable_chip_swimlane != 0) {
+                LOG_ERROR("A6 does not support Core Swimlane, Chip Swimlane or PMU collection");
+                return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_UNSUPPORTED, thread_attached);
+            }
+        }
         if (config->enable_dump_args != 0 && args_dump_capture_supported_impl() == 0) {
             LOG_ERROR(
                 "simpler_prepare_run: this runtime has no per-task argument capture, so the requested argument dump "

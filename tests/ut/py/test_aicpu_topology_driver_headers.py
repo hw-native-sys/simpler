@@ -60,7 +60,7 @@ def _write_headers(root: Path, kind: str | None) -> None:
 
 
 def _build_consumer(
-    root: Path, *, public: bool, native: bool | None = None, capacity_override: int | None = None
+    root: Path, *, public: bool, native: bool | None = None, capacity_override: int | None = None, arch: str = "a5"
 ) -> None:
     if not shutil.which("cmake"):
         pytest.skip("cmake is required for the driver header compile test")
@@ -70,7 +70,7 @@ def _build_consumer(
         "set(CMAKE_CXX_STANDARD 17)\n"
         f'include("{REPO_ROOT.as_posix()}/cmake/aicpu_topology_driver.cmake")\n'
         "add_executable(consumer consumer.cpp unrelated.cpp)\n"
-        f'add_library(probe OBJECT "{REPO_ROOT}/src/a5/platform/onboard/host/aicpu_topology_probe.cpp")\n'
+        f'add_library(probe OBJECT "{REPO_ROOT}/src/{arch}/platform/onboard/host/aicpu_topology_probe.cpp")\n'
         'target_include_directories(probe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated" '
         '"${ASCEND_HOME_PATH}/include")\n'
         f'target_include_directories(probe PRIVATE "{REPO_ROOT}/src/common/platform/include" '
@@ -170,13 +170,13 @@ def test_shared_driver_root_resolution(tmp_path: Path, mode: str) -> None:
     subprocess.run(["cmake", "-P", str(script)], check=True, capture_output=True, text=True)
 
 
-@pytest.mark.ut_arches("a5")
-def test_oversized_driver_topology_falls_back(tmp_path: Path) -> None:
+@pytest.mark.parametrize("arch", ["a5", "a6"])
+def test_oversized_driver_topology_falls_back(tmp_path: Path, arch: str) -> None:
     _write_headers(tmp_path, "enum")
     header = tmp_path / "driver/include/dsmi_common_interface.h"
     header.write_text(header.read_text().replace("DSMI_MAX_CPU_TOPO_NUM 12", "DSMI_MAX_CPU_TOPO_NUM 128"))
-    _build_consumer(tmp_path, public=True, capacity_override=128)
-    host = REPO_ROOT / "src/a5/platform/onboard/host"
+    _build_consumer(tmp_path, public=True, capacity_override=128, arch=arch)
+    host = REPO_ROOT / f"src/{arch}/platform/onboard/host"
     log = REPO_ROOT / "src/common/log"
     with (tmp_path / "CMakeLists.txt").open("a") as cmake:
         cmake.write(
@@ -184,7 +184,7 @@ def test_oversized_driver_topology_falls_back(tmp_path: Path) -> None:
             f'target_sources(consumer PRIVATE $<TARGET_OBJECTS:probe> "{host}/aicpu_affinity_select.cpp" '
             f'"{log}/host_log.cpp" "{log}/unified_log_host.cpp")\n'
             f'target_include_directories(consumer PRIVATE "{host}" "{log}" "{log}/include" '
-            f'"{REPO_ROOT}/src/a5/platform/include" "{REPO_ROOT}/src/common/platform/include")\n'
+            f'"{REPO_ROOT}/src/{arch}/platform/include" "{REPO_ROOT}/src/common/platform/include")\n'
             "target_link_libraries(consumer PRIVATE ${CMAKE_DL_LIBS} pthread)\n"
         )
     (tmp_path / "consumer.cpp").write_text(
@@ -194,11 +194,11 @@ def test_oversized_driver_topology_falls_back(tmp_path: Path) -> None:
         "  static_cast<pto::driver::CpuTopology *>(buffer)->total_nums = 65;\n"
         "  return 0;\n}\n"
         "int main() {\n"
-        "  simpler::a5::AicpuDeviceOccupancy occupancy{};\n"
+        f"  simpler::{arch}::AicpuDeviceOccupancy occupancy{{}};\n"
         "  occupancy.occupy = 2; occupancy.occupy_valid = true;\n"
-        "  simpler::a5::AicpuTopology topology;\n"
-        "  if (!simpler::a5::probe_aicpu_topology(0, occupancy, topology)) return 1;\n"
-        "  return topology.source != simpler::a5::AicpuTopologySource::kOccupyFallback ||\n"
+        f"  simpler::{arch}::AicpuTopology topology;\n"
+        f"  if (!simpler::{arch}::probe_aicpu_topology(0, occupancy, topology)) return 1;\n"
+        f"  return topology.source != simpler::{arch}::AicpuTopologySource::kOccupyFallback ||\n"
         "         topology.os_schedulable_cpus.size() != 1 ||\n"
         "         topology.os_schedulable_cpus[0].cpu_id != 1;\n}\n"
     )

@@ -21,6 +21,7 @@
 #include <sstream>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <future>
 #include <map>
 #include <tuple>
@@ -32,8 +33,11 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include "native_run_context.h"
+#include "native_run_storage_tag.h"
 #include "host/kernel_pipeline_contract.h"
 #include "task_args.h"
+#include "callable.h"
+#include "host/pmu_collector.h"
 #include "common/support/native_run_execution_peer.h"
 #include "support/calendar_notification_lease.h"
 #include "device_runner.h"
@@ -482,12 +486,11 @@ extern "C" rtError_t rtMalloc(void **out, uint64_t bytes, uint32_t, uint16_t) {
         *out = nullptr;
         return -777;
     }
-    *out = std::malloc(bytes);
-    if (*out != nullptr) {
-        live_allocations.emplace(*out, bytes);
-        std::memset(*out, 0xa5, bytes);
-    }
-    return *out ? 0 : -1;
+    *out = nullptr;
+    if (posix_memalign(out, CALLABLE_ALIGN, bytes) != 0) return -1;
+    live_allocations.emplace(*out, bytes);
+    std::memset(*out, 0xa5, bytes);
+    return 0;
 }
 extern "C" rtError_t rtFree(void *ptr) {
     ++resource_release_calls;
@@ -855,6 +858,9 @@ public:
     int acquire_scheduler_notifications(
         uint32_t, SchedulerNotificationPurpose purpose, size_t count, SchedulerDoneNotifications *out
     ) override {
+        // A6 CntNotify slots are 128 bytes with the ADD alias at byte 32.
+        if (std::strcmp(get_platform(), "a6") == 0)
+            return scheduler_test::acquire_notifications<128, 32>(purpose, count, out);
         return scheduler_test::acquire_notifications(purpose, count, out);
     }
 };
@@ -2242,6 +2248,14 @@ static uint8_t *host_effect_target;
 static int host_effect_calls;
 class FatalCollectorProbeRunner : public CpuTransportRunner {
 public:
+    bool capture_collectors_idle() const {
+        return !pmu_collector_.is_initialized() && !chip_swimlane_collector_.is_initialized();
+    }
+    void initialize_for_registration() {
+        initialize(true);
+        aicpu_runtime_registered_ = true;
+        aicpu_initialized_ = true;
+    }
     void install_submission_binary_stub() {
         aicore_bin_handle_ = &tokens[59];
         chip_callable_buffers_[1].refcount = 2;
@@ -2720,6 +2734,27 @@ static int check_capture_submission(bool borrowed, int fault) {
     CallConfig config;
     config.set_outer_calendar_hash(0);
     NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
+    const auto prepare = borrowed ? simpler_prepare_caller_run : simpler_prepare_run;
+    const bool a6 = std::strcmp(get_platform(), "a6") == 0;
+    uint8_t effects = 0;
+    if (a6) {
+        runner.install_host_effect(ArgDirection::INOUT);
+        host_effect_target = &effects;
+        host_effect_calls = 0;
+        for (auto flag :
+             {&CallConfig::enable_pmu, &CallConfig::enable_chip_swimlane, &CallConfig::enable_core_swimlane}) {
+            CallConfig unsupported = config;
+            unsupported.*flag = 1;
+            std::snprintf(unsupported.output_prefix, sizeof(unsupported.output_prefix), "unsupported_capture");
+            assert(prepare(&runner, storage, 1, &args, &unsupported, &descriptor) == PTO_RUNTIME_ERR_UNSUPPORTED);
+            assert(host_effect_calls == 0 && effects == 0);
+            assert(runner.capture_collectors_idle());
+            assert(consume_released_preparation(storage, get_runtime_size(), &runner));
+            ++descriptor.run_id;
+            ++descriptor.dispatch_id;
+            assert(!std::filesystem::exists(unsupported.output_prefix));
+        }
+    }
     if (!borrowed) {
         const auto before = std::make_tuple(submits, syncs, copies, allocation_attempts);
         assert(
@@ -2728,11 +2763,11 @@ static int check_capture_submission(bool borrowed, int fault) {
         assert(before == std::make_tuple(submits, syncs, copies, allocation_attempts));
     }
     const auto prior_exchanges = capture_mode_exchanges;
-    const auto prepare = borrowed ? simpler_prepare_caller_run : simpler_prepare_run;
     assert(prepare(&runner, storage, 1, &args, &config, &descriptor) == 0);
+    if (a6) assert(host_effect_calls == 1 && effects == 1);
     std::vector<void *> expected_uploads;
     const bool snapshot =
-        std::strcmp(get_platform(), "a5") == 0 && std::strcmp(SIMPLER_RUNTIME_NAME, "host_build_graph") == 0;
+        PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT && std::strcmp(SIMPLER_RUNTIME_NAME, "host_build_graph") == 0;
     if (borrowed && snapshot)
         expected_uploads.push_back(runner.kernel_execution_state().hidden_stream(KernelStreamKind::Aicpu));
     assert(private_upload_streams == expected_uploads);
@@ -2752,6 +2787,7 @@ static int check_capture_submission(bool borrowed, int fault) {
         assert(simpler_launch_run(&runner, storage) == 0);
         assert(simpler_finalize_run(&runner, storage) == 0);
         assert(finalize_device(&runner) == 0);
+        if (a6) host_effect_target = nullptr;
         std::free(storage);
         assert(live_allocations == allocations_before);
         owned_close_active = false;
@@ -2803,7 +2839,7 @@ static int check_capture_submission(bool borrowed, int fault) {
         void *next = std::aligned_alloc(get_runtime_alignment(), get_runtime_size());
         assert(next != nullptr);
         std::memset(next, 0, get_runtime_size());
-        descriptor.dispatch_id = 2;
+        ++descriptor.dispatch_id;
         assert(simpler_prepare_run(&runner, next, 1, &args, &config, &descriptor) == 0);
         assert(copyback_calls == copyback_count);
         assert(simpler_finalize_run(&runner, next) == 0);
@@ -2829,6 +2865,7 @@ static int check_capture_submission(bool borrowed, int fault) {
     assert(live_allocations == allocations_before);
     owned_close_active = false;
     capture_kernel_packet = false;
+    if (a6) host_effect_target = nullptr;
     return recorded_submits;
 }
 
@@ -2849,7 +2886,44 @@ static void check_submission_resource_binding() {
     assert(before == std::make_tuple(allocation_attempts, next_event, next_stream, submits));
 }
 
+static void check_a6_registration(const char *path, bool compatible) {
+    std::ifstream file(path, std::ios::binary);
+    const std::vector<uint8_t> binary{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    assert(!binary.empty());
+    const auto image = make_chip_callable(nullptr, 0, "probe", binary.data(), binary.size(), nullptr, nullptr, 0, "");
+    FatalCollectorProbeRunner runner;
+    runner.initialize_for_registration();
+    const auto rc = simpler_register_callable(&runner, 2, image.data());
+    assert(rc == (compatible ? 0 : PTO_RUNTIME_ERR_INTERNAL));
+    assert(runner.has_callable(2) == compatible);
+    if (compatible) {
+        assert(!std::filesystem::exists("unloaded"));
+        assert(simpler_unregister_callable(&runner, 2) == 0);
+    }
+    assert(std::filesystem::exists("unloaded"));
+    assert(finalize_device(&runner) == 0);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--a6-pmu-event") == 0) {
+        assert(std::strcmp(get_platform(), "a6") == 0);
+        auto &logger = HostLogger::get_instance();
+        logger.set_level(simpler::log::LogLevel::WARN);
+        assert(static_cast<int>(resolve_pmu_event_type(4)) == std::atoi(argv[2]));
+        assert(logger.flush());
+        return 0;
+    }
+    if (argc == 4 && std::strcmp(argv[1], "--a6-orch-abi") == 0) {
+        assert(std::strcmp(get_platform(), "a6") == 0);
+        check_a6_registration(argv[2], std::strcmp(argv[3], "match") == 0);
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--a6-caller-diagnostics") == 0) {
+        assert(std::strcmp(get_platform(), "a6") == 0);
+        check_capture_submission(true, 0);
+        check_capture_submission(false, 0);
+        return 0;
+    }
     if (argc == 4 && std::strcmp(argv[1], "--observer") == 0) {
         if (std::strcmp(argv[2], "clock-export") == 0) {
             check_clock_export(
