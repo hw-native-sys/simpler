@@ -26,7 +26,7 @@ inline void deploy(const ChipTaskArgs &args) {
     const uint64_t transfers = args.scalar<uint64_t>(7);
     const unsigned remote_rotation = transfers & 0xffffu;
     const bool local_packets = transfers & (1u << 16);
-    if (child >= 4 || collect >= 8 || args.scalar<unsigned>(1 + child) != rt_wse_device_id() || transfers >> 18 ||
+    if (child >= 4 || collect >= 8 || args.scalar<unsigned>(1 + child) != rt_wse_device_id() || transfers >> 17 ||
         (local_packets && (attention_count != 16 || remote_rotation)))
         throw std::invalid_argument("invalid WO input Device, Group or transfer plan");
     if (attention_count != 0 && attention_count != 1 && attention_count != 16)
@@ -42,10 +42,9 @@ inline void deploy(const ChipTaskArgs &args) {
                 members.push_back({args.scalar<unsigned>(1 + device), row.core_at(block), pe});
     }
     orchestration::define_group(collect, members, true);
-    const bool peer_inputs = !local_packets && (attention_count || (transfers & (1u << 17)));
     constexpr unsigned count = 16;
     std::array<CoreTaskArgs, count> blocks;
-    std::array<std::array<Tensor, 10>, count> views;
+    std::array<std::array<Tensor, 18>, count> views;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {collect};
@@ -71,6 +70,8 @@ inline void deploy(const ChipTaskArgs &args) {
                 );
                 v[2 + source].owner_task_id = v[0].owner_task_id;
             }
+            const unsigned peer = (block / 8) * 8 + source;
+            v[10 + source] = args.tensor(peer).ref().slice(0, layout::PACKET, layout::CODES, 1, true);
         }
         for (auto &view : v)
             view.manual_dep = true;
@@ -79,13 +80,12 @@ inline void deploy(const ChipTaskArgs &args) {
             blocks[block].add_input(v[field]);
         blocks[block].add_scalar(collect);
         blocks[block].add_scalar(((remote_rotation >> block) & 1) | (attention_count ? 2 : 0));
-        blocks[block].add_scalar(static_cast<unsigned>(peer_inputs));
         launch.placement.emplace_back(local.core_at(block));
         launch.block_args.push_back(&blocks[block]);
     }
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(count);
-    invocation.launch_spec.set_require_sync_start(peer_inputs);
+    invocation.launch_spec.set_require_sync_start(true);
     orchestration::submit(26, invocation, launch);
 }
 }  // namespace dsv41::wo_input

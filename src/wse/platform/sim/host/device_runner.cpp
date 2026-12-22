@@ -352,8 +352,7 @@ int DeviceRunner::ensure_binaries_loaded() {
         unload_executor();
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    create_run_ =
-        reinterpret_cast<decltype(create_run_)>(dlsym(aicore_so_handle_, "wse_create_run_with_gm_windows_v3"));
+    create_run_ = reinterpret_cast<decltype(create_run_)>(dlsym(aicore_so_handle_, "wse_create_run_with_gm_windows"));
     destroy_run_ = reinterpret_cast<decltype(destroy_run_)>(dlsym(aicore_so_handle_, "wse_destroy_run"));
     cancel_run_ = reinterpret_cast<decltype(cancel_run_)>(dlsym(aicore_so_handle_, "wse_cancel_run"));
     execute_pe_ = reinterpret_cast<decltype(execute_pe_)>(dlsym(aicore_so_handle_, "wse_execute_pe"));
@@ -365,7 +364,7 @@ int DeviceRunner::ensure_binaries_loaded() {
     control_address_ = reinterpret_cast<decltype(control_address_)>(dlsym(aicore_so_handle_, "wse_control_address"));
     if (!create_run_ || !destroy_run_ || !cancel_run_ || !execute_pe_ || !run_events_ || !completed_tasks_ ||
         !runtime_used_ || !memory_sections_ || !control_address_ || !sync_records_) {
-        LOG_ERROR("Incompatible WSE PE runtime. Rebuild executor and kernels for port ABI v3");
+        LOG_ERROR("WSE PE runtime is missing a required entry point");
         unload_executor();
         return PTO_RUNTIME_ERR_INTERNAL;
     }

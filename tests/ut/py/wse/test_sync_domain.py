@@ -94,20 +94,11 @@ int main(int argc, char **argv) {
         engine.bind(slots, done, sync);
         auto port = engine.port();
         rejected([&] { port.submit(port.engine, 0, {source.base, gm.base, 1, 4, 4, 4, sync.base}); });
-        // Mapped application windows in this domain support DMA both ways.
+        // Even mapped SRAM on another Device in this GM domain is inaccessible to DMA.
         for (const auto &peer : allocations) {
             if (peer.device_id != 3) continue;
-            auto *local = reinterpret_cast<uint32_t *>(source.base);
-            auto *remote = reinterpret_cast<uint32_t *>(peer.base);
-            *local = 711;
-            *remote = 0;
-            auto push = port.submit(port.engine, 0, {peer.base, source.base, 1, 4, 4, 4});
-            port.wait_source(port.engine, push);
-            assert(*remote == 711);
-            *remote = 117;
-            auto pull = port.submit(port.engine, 0, {source.base, peer.base, 1, 4, 4, 4});
-            port.wait_source(port.engine, pull);
-            assert(*local == 117);
+            rejected([&] { port.submit(port.engine, 0, {source.base, peer.base, 1, 4, 4, 4}); });
+            rejected([&] { port.submit(port.engine, 0, {peer.base, source.base, 1, 4, 4, 4}); });
         }
         for (uint32_t missing : {1u, 2u}) {
             const auto hole = source.base + missing * (8192 + 12288);

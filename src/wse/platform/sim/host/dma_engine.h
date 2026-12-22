@@ -43,12 +43,13 @@ public:
 private:
     DmaEvent submit(uint32_t pe, const DmaTransfer &transfer);
     bool completed(DmaEvent event) const;
-    void wait_source(DmaEvent event);
+    void wait(DmaEvent event);
+    void release(DmaEvent event);
     void run();
     DmaTraceEntry record(DmaPhase phase, uint32_t slot) const;
     const uint32_t core_;
     const std::vector<SramAllocation> windows_;
-    const uint32_t cores_, domain_width_;
+    const uint32_t cores_;
     const MemoryWindow home_gm_;
     std::mutex mutex_;
     std::condition_variable changed_;

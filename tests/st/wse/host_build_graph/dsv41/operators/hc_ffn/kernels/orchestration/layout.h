@@ -20,19 +20,5 @@ constexpr unsigned STATISTICS = 39232;
 constexpr unsigned FFN_COEFF = 40256;
 constexpr unsigned NORM = 41024;
 constexpr unsigned TABLE = 42048;
-constexpr unsigned PARTIAL = TABLE + 640;
-constexpr unsigned TOTAL = PARTIAL + 2048;
-constexpr unsigned SCRATCH = TOTAL + 2048;
-// Rank 0 also absorbs a surplus rank, so its requirements cover all 80 ranks.
-constexpr unsigned RANKS = 80;
-constexpr unsigned PAYLOAD = 64 * sizeof(double);
-constexpr auto REQ = wse::allreduce_requirements<double>(RANKS, 0, PAYLOAD);
-// Keep the deployed 64-byte PE stride alignment and the Python arena boundaries.
-constexpr unsigned SCRATCH_STRIDE = (REQ.scratch_bytes + 63) / 64 * 64;
-constexpr unsigned NOTIFY = SCRATCH + 4 * SCRATCH_STRIDE;
-constexpr unsigned COUNTERS = REQ.counter_count;
-static_assert(SCRATCH % REQ.alignment == 0 && SCRATCH_STRIDE % REQ.alignment == 0);
-static_assert(NOTIFY == SCRATCH + 4096 && COUNTERS == 13, "Update the matching deployment layout");
-constexpr unsigned INPUTS = NOTIFY + 256;
-static_assert(4 * COUNTERS * sizeof(uint32_t) <= INPUTS - NOTIFY);
+constexpr unsigned INPUTS = 45248;
 }  // namespace layout

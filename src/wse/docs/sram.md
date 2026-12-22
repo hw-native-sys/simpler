@@ -261,10 +261,9 @@ directions. The runtime resolves both addresses against the admitted windows.
 | Consumer | Peer SRAM | Local SRAM | Pull |
 | Consumer | Home GM | Local SRAM | Prefetch |
 
-Push and pull can access active peer Cores on any Device in the issuing
-Device's GM domain. One SRAM endpoint must belong to the issuing Core.
-The optional counter must reside in the destination Core's application SRAM.
-Kernel sync SRAM, runtime reserves and SRAM in other domains are excluded. Mapped foreign GM remains
+DMA accepts only SRAM on the issuing Device, even when a shared GM domain
+makes another Device's SRAM visible to direct PTO operations. Kernel sync SRAM,
+runtime reserves and other Devices' SRAM are excluded. Mapped foreign GM remains
 accessible to direct `TLOAD` only. Trace records identify the issuer and both
 endpoints, with offsets relative to their respective windows. Export Push
 recordings with the matching simulator tools. A reader that assumes every
@@ -272,11 +271,8 @@ destination is local can reject the capture or mislabel the write. Keep the
 raw recording to re-export it with a reader that uses the recorded destination.
 
 Bind the actual source and destination Tensors and preserve their lifetimes.
-The issuer keeps the source stable until `dma_wait_source(args, ticket)`
-returns. This call consumes the ticket and frees its descriptor under the
-engine lock. WSESim conservatively waits for the entire transfer, including
-any counter update. A pull or prefetch destination is readable on return.
-A push can
+The issuer owns the completion event and must keep the source stable until
+completion. Releasing the event frees only the submission slot. A push can
 signal the consumer directly through a counter in the destination Core's
 application SRAM. The receiver can consume the data before the issuer waits
 for its event.
@@ -288,15 +284,14 @@ adjacent local rows.
 wse::DmaTransfer copy{dst, src, 3, 64, 256, 64};
 auto event = wse::dma_submit(args, copy);
 // The issuing PE can compute on other data here.
-wse::dma_wait_source(args, event);
+wse::dma_wait(args, event);
+wse::dma_release(args, event);
 ```
 
 Use one row for a contiguous transfer. All strides are in bytes between row
 starts. Destination rows must be disjoint. The runtime checks both windows
 before accepting a request. Each event identifies one transfer, and later
-requests can finish first. Call
-`dma_wait_source` exactly once per ticket, even after a successful `dma_test`.
-Testing or waiting on a consumed ticket raises an error.
+requests can finish first. Retain the event until every user is done with it.
 Trying to submit with both of the issuing PE's slots occupied reports an error.
 
 ### Write with notify and receiver subscriptions
@@ -328,20 +323,21 @@ receiver initializes their shared counter to zero before either submission.
 // Each producer uses its own dst, src and destination counter mapping.
 wse::DmaTransfer transfer{dst, src, 1, bytes, 0, 0, remote_counter_addr};
 auto event = wse::dma_submit(args, transfer);
-wse::dma_wait_source(args, event);
+wse::dma_wait(args, event);
+wse::dma_release(args, event);
 ```
 
 ```cpp
 // Destination Core
 auto ready = wse::dma_subscribe(args, local_counter_addr, 2ULL * bytes);
 // Independent work may run here.
-wse::dma_wait_notify(args, ready);
+wse::dma_wait(args, ready);
 // Both payloads are now visible.
 ```
 
 The nonblocking subscription holds a local counter address and an absolute
 threshold. `dma_test(args, ready)` uses an acquire load and returns true at
-`counter >= threshold`. `dma_wait_notify` checks the same condition before sleeping,
+`counter >= threshold`. `dma_wait` checks the same condition before sleeping,
 so late subscribers also observe completion. Linux uses a process-private
 futex with periodic cancellation checks. Other hosts yield between checks.
 Several PEs can wait on the same word. A subscription consumes no event slot
@@ -359,7 +355,7 @@ describe the observed run; chip bandwidth and latency require a timing model.
 To capture a home-GM prefetch, run the [KV page scene](../../../tests/st/wse/host_build_graph/shared_gm/test_shared_gm.py)
 with `--dma-prefetch` under the [access capture launcher](#trace-application-and-runtime-memory-in-wsesim) in `--mode all`.
 Device 1, Core 2, PE 2 submits a 4 KiB DMA from GM 1 and issues a direct `TLOAD`
-of the same page. After `dma_wait_source`, it loads the staged page from local SRAM.
+of the same page. After `dma_wait`, it loads the staged page from local SRAM.
 The scene checks both outputs against the original KV values. In the report,
 the DMA and direct `TLOAD` each account for one 4 KiB GM read.
 
@@ -465,7 +461,7 @@ python -m pytest tests/st/wse/host_build_graph/memory_access/test_memory_access.
 | Output | How to use it |
 | ------ | ------------- |
 | `memory_access_records.jsonl` and `memory_accesses.json` | Raw records and decoded Tile, scalar and DMA accesses give the physical issuer, target window, byte ranges and traffic. The decoded data can be consumed independently. |
-| `merged_swimlane.json` | Open in Perfetto. Inspect PE instructions on the issuing kernel lane and DMA requests on the Core's DMA lane. Swimlane and access records use the same capture ID and monotonic clock. |
+| `merged_swimlane.json` | Open in Perfetto. Inspect PE instructions on the issuing kernel lane and DMA requests on the Core’s DMA lane. Swimlane and access records use the same capture ID and monotonic clock. |
 | `wse_memory_report.html` | Open locally. Filter replay by access path, adjust playback speed, and inspect the full window or zoom in on touched offsets. Earlier writes stay visible in the placement view. Compare captured remote traffic with declared expectations. |
 
 For a large run, pass `--decode summary` to the launcher, or run
