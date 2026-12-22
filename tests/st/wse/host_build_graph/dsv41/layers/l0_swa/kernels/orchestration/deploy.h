@@ -21,12 +21,16 @@
 #include "sparse_bindings.h"
 
 namespace dsv41::l0_swa {
-inline orchestration::Tasks
-deploy(orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &dependencies = {}) {
+inline orchestration::Tasks deploy(
+    orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &dependencies = {},
+    [[maybe_unused]] bool use_engram = true
+) {
     auto ready = dependencies;
 #if DSV41_ENGRAM
-    auto input = l0_bindings::engram(args);
-    ready = graph.call(input->value, engram::deploy, dependencies);
+    if (use_engram) {
+        auto input = l0_bindings::engram(args);
+        ready = graph.call(input->value, engram::deploy, dependencies);
+    }
 #endif
     auto front_args = l0_bindings::front(args);
     auto hc = mla_prolog::bindings::hc(front_args->value);

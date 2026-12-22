@@ -58,7 +58,6 @@ def prepare_front(binding, inputs, *, scan_plan=None):
         group_ids=(3, 4, 7),
         query_cores=query,
         kv_cores=kv,
-        window_rms_epsilon=1e-6 if inputs["options"]["layer"] == 25 else 1e-20,
     )
     binding.bindings.add("front", front["bindings"])
     return front

@@ -15,7 +15,10 @@
 
 namespace dsv41::c1_layer {
 template <class Publish>
-inline void deploy(orchestration::Composition &graph, const ChipTaskArgs &root, Publish publish) {
+inline orchestration::Tasks deploy(
+    orchestration::Composition &graph, const ChipTaskArgs &root, Publish publish,
+    const orchestration::Tasks &dependencies = {}
+) {
     using orchestration::joined;
     auto front = paged_bindings::front(root);
     auto hc = mla_prolog::bindings::hc(front->value);
@@ -26,7 +29,7 @@ inline void deploy(orchestration::Composition &graph, const ChipTaskArgs &root, 
     auto qr = mla_prolog::bindings::qr(front->value);
     auto query = mla_prolog::bindings::query(front->value);
 
-    const auto norm = graph.call(hc->value, hc_qa::deploy_norm);
+    const auto norm = graph.call(hc->value, hc_qa::deploy_norm, dependencies);
     const auto delivered = graph.call(hidden->value, mla_prolog::deploy_hidden, norm);
     const auto kv = graph.call(qkv->value, window_qkv::deploy_kv, delivered);
     const auto updated = graph.call(cache->value, window_cache::deploy_prepare, kv);
@@ -48,6 +51,6 @@ inline void deploy(orchestration::Composition &graph, const ChipTaskArgs &root, 
     const auto post = index_qw::deploy_post(graph, idx_post->value, qb, weights, visible);
     auto scan = paged_bindings::scan(root);
     const auto selected = retrieval::deploy_layer(graph, scan->value, joined(stored, post));
-    paged_layer::tail(graph, root, joined(selected, joined(visible, window)));
+    return paged_layer::tail(graph, root, joined(selected, joined(visible, window)));
 }
 }  // namespace dsv41::c1_layer

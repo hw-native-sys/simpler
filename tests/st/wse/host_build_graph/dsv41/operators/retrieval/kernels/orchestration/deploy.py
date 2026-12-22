@@ -66,6 +66,7 @@ class Deployment:
     fixed_writes: tuple
     candidate_inputs: object
     images: tuple
+    candidate_cache: object = None
     signature: tuple = field(init=False, repr=False)
 
     def _signature(self):
@@ -77,6 +78,7 @@ class Deployment:
             self.fixed_writes,
             self.images,
             self.candidate_publication,
+            id(self.candidate_cache),
             tuple(self.outputs.get("selection_fa", {}).items()),
             tuple(self.outputs.get("cand_pool", {}).items()),
             tuple(self.output_addresses["candidate_blocks"].items()),
@@ -276,6 +278,28 @@ def _fixed_destinations(memories, devices, workspace_offset, placement, pool_off
     return selection_fa, candidates, pool
 
 
+def _candidates(worker, devices, inputs, projection):
+    previous = inputs.get("candidate_scan")
+    if "candidate_scan" not in inputs:
+        return require_candidates(worker, devices, inputs)
+    if (
+        projection is None
+        or not isinstance(previous, Deployment)
+        or previous.batch is not projection.batch
+        or previous.batch.worker is not worker
+        or previous.device_ids != devices
+        or "cand_pool" not in previous.outputs
+        or previous.outputs["cand_pool"] is not inputs.get("cand_pool")
+        or previous.candidate_cache is None
+        or previous.candidate_cache is not inputs.get("index_cache")
+        or previous.signature != previous._signature()
+    ):
+        raise ValueError("pending candidates must be the full Scan outputs of this batch")
+    if any(previous.frames[t, 0].visible != inputs["start"] + t + 1 for t in range(8)):
+        raise ValueError("C1 rescan history must match the candidate producer")
+    return None
+
+
 def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, workspace_offset=0, projection=None):
     if not isinstance(mode, RetrievalMode):
         raise ValueError("retrieval requires an explicit C1 or C2 mode")
@@ -291,7 +315,7 @@ def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, wor
     c1 = mode is RetrievalMode.C1
     if rescan and not c1:
         raise ValueError("only C1 supports candidate rescoring")
-    require_candidates(worker, devices, inputs)
+    _candidates(worker, devices, inputs, projection)
     headers = _candidate_headers(cand_pool, start, ratio)
     placement = _projected_placement(worker, inputs, physical, projection, c1)
     pool_offset = inputs.get("candidate_offset")
@@ -590,6 +614,8 @@ def _candidate(batch, plan, cleanup, frame, immutable):
         immutable.append(view)
         return view.tensor
     ep = plan.inputs["cand_pool"][owner]
+    if "candidate_scan" in plan.inputs:
+        return _operand(batch, ep, write=True, dtype=DataType.INT32, shape=(1, CAND_POOL)).tensor
     return ep.protected_input(batch, shapes=(1, CAND_POOL), dtype=DataType.INT32).tensor
 
 
@@ -865,7 +891,7 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
     terminals = ExitStack()
     cleanup.callback(terminals.close)
     batch.callback(cleanup.close)
-    publication = require_candidates(batch.worker, plan.device_ids, plan.inputs)
+    publication = _candidates(batch.worker, plan.device_ids, plan.inputs, plan.projection)
     plan.preflight(global_offset)
     if plan.projection is None:
         for name, e in plan.live:
@@ -876,10 +902,14 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
     elif plan.projection.batch is not batch:
         raise ValueError("Scan cannot take an in-graph projection from a different batch")
     outputs, views, local_pages, global_offset, upload, images = bind_cache(batch, plan, global_offset)
-    if plan.projection is not None and not plan.rescan:
-        if len(images) != 2 or any(image.staged is not batch for image in images) or upload is not None:
-            raise ValueError("Scan needs both in-graph caches from the current batch")
-        # The cache writer publishes both images after successful initialization
+    if plan.projection is not None and (not plan.rescan or "candidate_scan" in plan.inputs):
+        if (
+            len(images) != (1 if plan.rescan else 2)
+            or any(image.staged is not batch for image in images)
+            or upload is not None
+        ):
+            raise ValueError("Scan needs the matching in-graph caches from the current batch")
+        # The cache writer publishes the images after successful initialization
         # and owns them through the terminal wait, including any replay.
         images = ()
     if plan.c1:
@@ -927,6 +957,7 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
         fixed_writes,
         plan.inputs if publication is not None else None,
         tuple((image, image.revision) for image in images),
+        candidate_cache=plan.inputs.get("index_cache") if plan.pool else None,
     )
     storage.activate_batch(batch, images)
     return bound

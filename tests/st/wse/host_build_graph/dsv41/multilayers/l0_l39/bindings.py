@@ -1,0 +1,145 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Share stage code across layers. Store only the verified native argument records per invocation."""
+
+from pathlib import Path
+
+from simpler_setup.kernel_compiler import KernelCompiler
+
+from ...layers.l0_swa import program as swa
+
+# Child IDs are shared by the entire submission. Give distinct binaries their own ID.
+_C1 = {14: 246, 238: 252, 244: 245}
+_C2 = {14: 246, 101: 247, 244: 248}
+KERNEL_VARIANTS = {
+    "c1_full": {**_C1, 101: 247},
+    "c1_reindex": _C1,
+    "c1_reuse": _C1,
+    "c2_full": {**_C2, 130: 249, 132: 250},
+    "c2_reuse": {**_C2, 134: 251},
+}
+
+
+def _values(items):
+    return "{" + ",".join(map(str, items)) + "}"
+
+
+class Table:
+    def __init__(self):
+        self.layouts = {}
+        self.fields = []
+        self.scalars = []
+
+    def record(self, args, home):
+        tensors, scalars = args["tensors"], args["scalars"]
+        first, scalar = len(self.fields), len(self.scalars)
+        words = [len(tensors), len(scalars)]
+        for t in tensors:
+            offset, dtype, tag = t["offset"], t["dtype"], t["tag"]
+            shape, stride = t["shapes"], t["strides"]
+            passthrough = t.get("passthrough", False)
+            window = home if passthrough else t["window"]
+            if passthrough and (window is None or t["window"] != 120):
+                raise ValueError("unexpected external backbone tensor")
+            layout = (dtype, tag, tuple(shape), tuple(stride), passthrough)
+            slot = self.layouts.setdefault(layout, len(self.layouts))
+            self.fields.append(f"{{{window},{slot},{offset}}}")
+            words.extend((window, offset, dtype, tag, len(shape), *shape, *stride))
+        self.scalars.extend(scalars)
+        signature = 0xCBF29CE484222325
+        for word in words + scalars:
+            signature = ((signature ^ word) * 0x100000001B3) & ((1 << 64) - 1)
+        return _values((first, len(tensors), scalar, len(scalars), f"0x{signature:x}ull"))
+
+    def write(self, path, steps, devices, layers):
+        headers = ["#pragma once"]
+        rows = []
+        homes = {s.layer: 120 + i for i, s in enumerate(s for s in steps if s.family.endswith("_full"))}
+        for group, namespace in enumerate(
+            ("backbone_bindings", "dsv41::mla_prolog::bindings", "dsv41::sparse_attn::bindings")
+        ):
+            headers.append(f"namespace {namespace} {{")
+            names = sorted({key for data in layers for key in data[group] or {}})
+            for name in names:
+                index = len(rows) // (4 * len(steps))
+                headers.append(
+                    f"inline auto {name}(const ChipTaskArgs &root) {{ return dsv41::backbone::bind(root,{index}); }}"
+                )
+                for step, data in zip(steps, layers, strict=True):
+                    records = (data[group] or {}).get(name)
+                    if records is None:
+                        rows.extend(["{}"] * 4)
+                    else:
+                        if len(records) != 4:
+                            raise ValueError("each layer must bind four devices")
+                        rows.extend(self.record(r, homes.get(step.cache)) for r in records)
+            if group == 1:
+                headers.append("inline constexpr unsigned SignatureSize = 120;")
+            headers.append("}")
+        for alias in ("l0_bindings", "l2_bindings", "paged_bindings"):
+            headers.append(f"namespace {alias} = backbone_bindings;")
+        (path / "bindings.h").write_text("\n".join(headers) + "\n")
+        for name in ("mla_bindings.h", "sparse_bindings.h"):
+            (path / name).write_text('#pragma once\n#include "bindings.h"\n')
+        with (path / "table.h").open("w") as out:
+            print("#pragma once\nnamespace dsv41::backbone {", file=out)
+            print(
+                f"constexpr unsigned Layers = {len(steps)}, Stages = {len(rows) // (len(steps) * 4)}, "
+                f"RootTensors = {120 + len(homes)};",
+                file=out,
+            )
+            print("enum class Family {swa,c2_full,c2_reuse,c1_full,c1_reindex,c1_reuse};", file=out)
+            print("constexpr Family Families[] =", _values("Family::" + step.family for step in steps), ";", file=out)
+            print("constexpr KernelVariant Variants[] = {", file=out)
+            for family, variants in KERNEL_VARIANTS.items():
+                for kernel, child in variants.items():
+                    print(f"{{Family::{family}, {kernel}, {child}}},", file=out)
+            print("};", file=out)
+            print("constexpr bool Engram[] =", _values(int("engram" in data[0]) for data in layers), ";", file=out)
+            print("constexpr unsigned Devices[] =", _values(devices), ";", file=out)
+            print("inline const Layout Layouts[] = {", file=out)
+            for dtype, tag, shape, stride, ref in self.layouts:
+                print(
+                    f"{{DataType({dtype}), TensorArgType({tag}), {_values(shape)}, {_values(stride)}, {int(ref)}}},",
+                    file=out,
+                )
+            print("};", file=out)
+            for typ, name, values in (
+                ("Field", "Fields", self.fields),
+                ("Record", "Records", rows),
+                ("uint64_t", "Scalars", [f"{i}ull" for i in self.scalars]),
+            ):
+                print(f"constexpr {typ} {name}[] = {{", file=out)
+                for i in range(0, len(values), 32):
+                    print(",".join(values[i : i + 32]) + ",", file=out)
+                print("};", file=out)
+            print("}", file=out)
+
+
+def compile_root(path):
+    source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
+    return KernelCompiler("wsesim").compile_orchestration(
+        "host_build_graph", str(source), build_dir=str(path), extra_include_dirs=[str(path)]
+    )
+
+
+def children(model):
+    result = []
+    for family, built in model.built.items():
+        if isinstance(built, dict) and "children" in built:
+            kernels = built["children"]
+        else:
+            kernels = swa.compile_children(swa._descriptor(built), include_front=True)
+        variants = KERNEL_VARIANTS.get(family, {})
+        result.extend((variants.get(kid, kid), child) for kid, child in kernels)
+    feature_layer = next((x for x in model.layers if "engram" in x.bindings.records), model.layers[0])
+    return swa.layer_children(
+        swa._descriptor(feature_layer.built), feature_layer.bindings, model.root / "bindings.h", result
+    )

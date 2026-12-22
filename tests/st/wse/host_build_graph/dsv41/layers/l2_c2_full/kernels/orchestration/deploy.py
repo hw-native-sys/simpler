@@ -49,7 +49,7 @@ def cache_frames(binding, inputs, child, core):
     if child == 0 and core < 8:
         for name, size in _cache_sizes(inputs).items():
             if name != "main_pages" or core < 4:
-                yield name, CACHE_OFFSETS[name], size
+                yield name, binding.offset(name, CACHE_OFFSETS[name]), size
 
 
 def pool_offset(inputs):

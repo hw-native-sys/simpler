@@ -67,6 +67,7 @@ class Binding:
     runs: list = field(default_factory=list)
     capture_prefix: str = ""
     stage_placements: dict = field(default_factory=dict)
+    workspace_bytes_per_stage: int | None = None
 
     calls: Calls = field(init=False, repr=False)
 
