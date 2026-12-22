@@ -78,6 +78,50 @@ a2a3_tmr_case(test_scheduler_swimlane.cpp NO_OBJS
     LINK a2a3_ut_support
     TIMEOUT 30)
 
+# Exercise DFX runtime switches and decoupled orchestrator overlap.
+set(_head_init_sources
+    ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/platform_entry_args.cpp
+    ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/aicpu_device_config.cpp
+    ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/dep_gen_collector_aicpu.cpp
+    ${A2A3_RUNTIME_DIR}/shared/runtime.cpp
+    ${A2A3_RUNTIME_DIR}/shared/runtime_init.cpp
+    ${A2A3_RUNTIME_DIR}/shared/shared_memory.cpp
+    ${A2A3_RUNTIME_DIR}/shared/tensormap.cpp
+    ${A2A3_RUNTIME_DIR}/ring_buffer.cpp
+    ${A2A3_RUNTIME_DIR}/runtime_core.cpp
+    ${A2A3_RUNTIME_DIR}/orchestrator.cpp
+    ${A2A3_RUNTIME_DIR}/scheduler/scheduler.cpp
+    ${A2A3_RUNTIME_DIR}/scheduler/scheduler_cold_path.cpp
+    ${A2A3_RUNTIME_DIR}/scheduler/scheduler_completion.cpp
+    ${A2A3_RUNTIME_DIR}/scheduler/scheduler_dispatch.cpp
+    ${SIMPLER_SRC}/common/tensormap_and_ringbuffer/aicpu/scheduler_failure.cpp
+    ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/orchestration/common.cpp
+    ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/args_dump_aicpu.cpp
+    ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/chip_swimlane_collector_aicpu.cpp
+    ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_phase_aicpu.cpp
+    ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_run_result_base_aicpu.cpp
+    ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/scope_stats_collector_aicpu.cpp
+    ${SIMPLER_SRC}/a2a3/platform/shared/aicpu/pmu_collector_aicpu.cpp
+    ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/aicpu/orch_so_file.cpp)
+a2a3_tmr_case(test_head_init_handshake.cpp NO_OBJS
+    SOURCES ${_head_init_sources}
+    INCLUDES ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer
+        ${SIMPLER_SRC}/a2a3/runtime
+    DEFINES SIMPLER_DFX=1
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_retirement_gc_link_option}
+    LINK a2a3_ut_support ${CMAKE_DL_LIBS}
+    TIMEOUT 20)
+a2a3_tmr_case(test_head_init_handshake_dfx0.cpp NO_OBJS
+    SOURCES ${_head_init_sources}
+    INCLUDES ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer
+        ${SIMPLER_SRC}/a2a3/runtime
+    DEFINES SIMPLER_DFX=0
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_retirement_gc_link_option}
+    LINK a2a3_ut_support ${CMAKE_DL_LIBS}
+    TIMEOUT 20)
+
 # The onboard kernel entry uses Linux scheduling APIs.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     a2a3_tmr_case(test_entry_cache_projection.cpp NO_OBJS

@@ -93,6 +93,7 @@ TEST(RuntimeErrorNames, LookupUsesThePlatformsContract) {
     if (std::strcmp(SIMPLER_PLATFORM_NAME, "a5sim") == 0) {
         EXPECT_STREQ(error_name(300204), "unknown");
         EXPECT_STREQ(error_name(300205), "unknown");
+        EXPECT_STREQ(error_name(300206), "unknown");
         EXPECT_STREQ(error_name(200302), "unknown");
         EXPECT_TRUE(is_blank(error_desc(200302)));
         EXPECT_TRUE(is_blank(error_hint(200302)));
@@ -102,6 +103,7 @@ TEST(RuntimeErrorNames, LookupUsesThePlatformsContract) {
     }
     EXPECT_STREQ(error_name(300204), "TMR_INSTANCE_CREATE_FAILED");
     EXPECT_STREQ(error_name(300205), "TMR_INSTANCE_RESET_FAILED");
+    EXPECT_STREQ(error_name(300206), "TMR_AICORE_HANDSHAKE_FAILED");
     EXPECT_STREQ(error_name(104), "READY_QUEUE_OVERFLOW");
     EXPECT_STREQ(error_name(101001), "EXPLICIT_ORCH_FATAL");
     EXPECT_STREQ(error_name(200302), "KERNEL_INDEX_OUT_OF_RANGE");

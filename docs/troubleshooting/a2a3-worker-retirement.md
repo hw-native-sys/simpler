@@ -77,9 +77,10 @@ without wave close (without failing healthy long-running dispatches on watchdog
 expiry alone), and late schedulers fall back to retiring all 24 cores; on
 pre-runtime creation failure, fatal shutdown, or abort observed before donation
 during `shutdown()`, each scheduler thread falls back to retiring all 24 cores,
-whereas earlier init failures exit `init()` before `shutdown()`: a
-`pre_handshake_init()` failure latches `init_failed_` and returns before any
-core handshake occurs; a decoupled handshake failure calls
+whereas earlier init failures route through `finish_failed_init_participant()`
+for participants that entered `init()`'s gate (entering `shutdown()` and
+`completion_gate_`): a `pre_handshake_init()` failure latches `init_failed_`
+and `hs_setup_done_` before returning; a decoupled handshake failure calls
 `abort_and_shutdown()` inside `init()` (leaving initialized or late-publishing
 cores to the emergency sweep and READY publishers); and a serial
 `post_handshake_init()` failure calls `publish_all_retirement_cores()` and

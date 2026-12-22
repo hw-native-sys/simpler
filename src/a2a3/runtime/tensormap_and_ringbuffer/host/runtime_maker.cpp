@@ -493,9 +493,11 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
                     host_header.sched_stall_core.load(std::memory_order_relaxed)
                 );
             }
-        } else if (api->observed_run_status() == -SIMPLER_ERROR_TMR_INSTANCE_RESET_FAILED) {
-            // A failed instance reset publishes a thread return without a header payload.
-            constexpr auto code = SIMPLER_ERROR_TMR_INSTANCE_RESET_FAILED;
+        } else if (const auto observed = api->observed_run_status();
+                   observed.has_value() && (*observed == -SIMPLER_ERROR_TMR_INSTANCE_RESET_FAILED ||
+                                            *observed == -SIMPLER_ERROR_TMR_AICORE_HANDSHAKE_FAILED)) {
+            // A failed instance reset or pre-bind handshake publishes a thread return without a header payload.
+            const int32_t code = -(*observed);
             LOG_ERROR("TMR runtime_status=%d %s - %s", -code, error_name(code), error_desc(code));
             LOG_ERROR("error hint: %s", error_hint(code));
         } else {

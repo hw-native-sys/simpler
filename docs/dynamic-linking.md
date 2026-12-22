@@ -499,7 +499,8 @@ its own teardown:
   `core_publications_`, `idle_deadlines_`, tracker counts and masks.
   In serial mode, `post_handshake_init()` fills the active prefixes of
   `aic_worker_ids_` and `aiv_worker_ids_`. In decoupled mode,
-  `assign_own_clusters()` derives worker IDs directly from cluster indices.
+  `pre_handshake_init()` pre-populates `core_trackers_` from cluster indices
+  before `hs_setup_done_` so barrier-free peers never race tracker setup.
   Both paths call `set_cluster()` for the assigned triples before
   `CoreTracker::init()` publishes `cluster_count_` with release ordering.
   Readers acquire the count via `get_cluster_count()` or `core_num()` and
