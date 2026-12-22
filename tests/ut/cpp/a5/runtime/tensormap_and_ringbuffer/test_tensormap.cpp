@@ -32,6 +32,8 @@
 #include "orchestration_api.h"
 #include "tensormap.h"
 #include "tensormap_and_ringbuffer/task_id.h"
+#include "dep_compute.h"
+#include "support/parallel_group_checks.h"
 
 // =============================================================================
 // Helpers
@@ -92,6 +94,19 @@ protected:
         tmap.wire_arena_pointers(layout, arena);
     }
 };
+
+TEST_F(TensorMapTest, ParallelGroupPreservesInitializationAndAllWriters) {
+    check_parallel_group_dependencies(make_test_tensor(0x1000, 256), [&](int id, const DepInputs &inputs, auto emit) {
+        ASSERT_TRUE(compute_task_fanin(inputs, tmap, false, emit));
+        register_task_outputs(inputs, TaskId::make(0, id), tmap, false);
+    });
+}
+
+TEST_F(TensorMapTest, ParallelGroupSurvivesTailReuseAndHeadRemoval) {
+    check_parallel_group_recycling(
+        tmap, make_test_tensor(0x1000, 256), make_test_tensor(0x10000, 256), make_test_tensor(0x2000, 256)
+    );
+}
 
 // =============================================================================
 // Initialization

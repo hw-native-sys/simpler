@@ -101,9 +101,10 @@ template <typename RuntimeTensor>
 inline void fill_runtime_tensor_from_validated(const ChipTensor &input, uint64_t extent, RuntimeTensor &out) noexcept {
     static_assert(
         offsetof(RuntimeTensor, extent_elem_cache) == 64 &&
-            offsetof(RuntimeTensor, strides) + sizeof(out.strides) == offsetof(RuntimeTensor, _pad_cl2) &&
+            offsetof(RuntimeTensor, strides) + sizeof(out.strides) == offsetof(RuntimeTensor, parallel_group) &&
+            offsetof(RuntimeTensor, parallel_group) + sizeof(out.parallel_group) == offsetof(RuntimeTensor, _pad_cl2) &&
             offsetof(RuntimeTensor, _pad_cl2) + sizeof(out._pad_cl2) == sizeof(RuntimeTensor) &&
-            sizeof(out._pad_cl2) == 36,
+            sizeof(out._pad_cl2) == 32,
         "fill_runtime_tensor_from_validated must stay aligned with RuntimeTensor fields"
     );
     using OwnerTaskId = decltype(out.owner_task_id);
@@ -111,6 +112,7 @@ inline void fill_runtime_tensor_from_validated(const ChipTensor &input, uint64_t
     out.owner_task_id = OwnerTaskId::invalid();
     out.start_offset = input.start_offset;
     out.version = 0;
+    out.parallel_group = 0;
     out.ndims = input.ndims;
     out.dtype = input.dtype;
     out.manual_dep = false;

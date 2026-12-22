@@ -12,7 +12,7 @@ a manual `add_dep`, not promoting the reader to `INOUT`.
 
 ```text
 R : reads  X   (add_input(X))        ── task R
-W : writes X   (add_inout(X) / add_output_existing(X))  ── task W, submitted later
+W : writes X   (add_inout(X) / add_output(X))  ── task W, submitted later
 ```
 
 `W` overwrites `X` while `R` may still be reading it. Correctness requires
@@ -21,14 +21,18 @@ generator does not create this edge for a pure `INPUT` reader.
 
 ## Why the runtime does not track this automatically
 
-The automatic dep-gen in
+Automatic dependency inference in
 [`dep_compute.h`](../src/a5/runtime/tensormap_and_ringbuffer/runtime/dep_compute.h)
-tracks the two hazards that a producer-keyed map answers in O(1):
+uses TensorMap to find overlapping producers. Several writers can remain
+visible for the same region, so lookup cost depends on the bucket chain.
 
-- **RAW** (read-after-write): an `INPUT`/`INOUT` looks up the current writer
-  of `X` and takes an edge on it.
-- **WAW** (write-after-write): an `INOUT`/`OUTPUT_EXISTING` replaces the
-  writer entry for `X` and takes an edge on the prior writer.
+- **RAW** (read-after-write) — an `INPUT` waits for all overlapping writers,
+  even when its descriptor carries a parallel group.
+- **WAW** (write-after-write) — an ordinary `INOUT` waits for overlapping
+  writers and replaces fully covered entries. A
+  [grouped INOUT](orchestrator.md#parallel-inout-writes-in-auto-scope)
+  skips the modifier dependency on writers in the same nonzero group and
+  retains prior entries for later readers.
 
 Tracking **WAR** for pure readers is fundamentally different: a writer would
 have to find *every reader that is still in flight*, which means keeping a
@@ -48,18 +52,28 @@ that WAR ordering.
 
 ### Option A — promote the reader to `INOUT`
 
-Change the reader's argument from `add_input(X)` to `add_inout(X)`. An `INOUT`
-access is treated as a writer: it registers `X` in the tensormap, so the later
-write takes a WAW edge on it, and the host-side `set_tensor_data` path becomes
-aware of the reader through the producer's `fanout_refcount`.
+In AUTO scope with TensorMap tracking enabled, register the reader as an
+ordinary `INOUT` (group 0). It waits for all overlapping writers and becomes
+a producer that a later overlapping `INOUT` must wait for.
 
-**Cost — unnecessary read serialization.** Because `INOUT` is a write, two or
-more readers of the same buffer no longer run concurrently: each becomes the
-tensormap writer in turn, so the second reader takes a WAW edge on the first
-and they serialize. A workload that reads `X` from several tasks in parallel
-loses that parallelism purely to satisfy the anti-dependency. Reach for this
-only when the reader genuinely also writes `X`, or when you specifically need
-`set_tensor_data` on the host side to observe the reader.
+If `X` carries a nonzero group, changing only the argument tag can drop
+the dependency on earlier writers in that group and leave a later writer
+in the same group free to overwrite `X` during the read. Clear the group
+on the reader's descriptor and keep it alive through submission.
+
+```cpp
+auto ordered = X.with_parallel_group(0);
+CoreTaskArgs reader;
+reader.add_inout(ordered);
+rt_submit_aic_task(FUNC_READ_X, reader);
+```
+
+If the later writer uses `add_output(X)` on an existing tensor
+(`OUTPUT_EXISTING`), use Option B because it skips the modifier lookup.
+
+**Cost — unnecessary read serialization.** Promoting several readers of the
+same region to group 0 `INOUT` serializes them. Each reader becomes a
+TensorMap writer, so the next reader takes a WAW edge on it.
 
 ### Option B — manual `add_dep` (recommended)
 
@@ -105,16 +119,15 @@ capacity.
 **`add_dep` is a task-to-task edge only — it is invisible to the host-side
 `set_tensor_data`.** `set_tensor_data(X)` is a host write, not a task in the
 graph, so a "writer depends on reader" edge places no constraint on it. Left to
-itself, its only channel for discovering in-flight readers is buffer-keyed: it
-looks up `X`'s producer in the TensorMap and waits for that producer *and its
-consumers* (`wait_for_tensor_ready` with `wait_for_consumers=true`, see
+itself, it looks up all overlapping producers of `X` in TensorMap and waits
+for each producer and its retained consumers
+(`wait_for_tensor_ready` with `wait_for_consumers=true`, see
 [`runtime_core.cpp`](../src/a5/runtime/tensormap_and_ringbuffer/runtime/runtime_core.cpp)).
-`add_dep` writes no TensorMap entry for `X` and does not touch that producer's
-fanout, so a reader wired only through `add_dep` is not discovered by
-`set_tensor_data` on its own. A host-side write that must wait for such a
-reader names it in `set_tensor_data`'s `deps` argument: the accessor waits for
-every declared task and its retained consumers. That is the same task id `add_dep`
-already captured, so no extra bookkeeping is needed — see
+`add_dep` writes no TensorMap entry for `X`, so `set_tensor_data` cannot
+discover a reader wired only through `add_dep`. A host-side write that must
+wait for such a reader names it in `set_tensor_data`'s `deps` argument.
+The accessor waits for every declared task and its retained consumers.
+Reuse the task id already captured for `add_dep` — see
 [`SCALAR_DATA_ACCESS.md`](../src/a5/runtime/tensormap_and_ringbuffer/docs/SCALAR_DATA_ACCESS.md)
 §3.3. Ordering-only (`DEP_WAIT`) consumers must be named directly: their
 producer releases the fanout reference at wiring, before the reader completes.
@@ -128,19 +141,19 @@ outright (see
 ## Recommendation
 
 Prefer **Option B (`add_dep`)**. It is precise (one edge, no side effects on
-the tensormap), and it preserves read parallelism. Use **Option A (`INOUT`)**
+the tensormap), and it preserves read parallelism. Use **Option A (group 0 `INOUT`)**
 only when the tensor is semantically read-modify-write anyway, or when the
 reader must also be visible to every accessor in the graph without threading
 its id through each `set_tensor_data` call (see the `set_tensor_data` note in
 [`orchestration_api.h`](../src/a5/runtime/tensormap_and_ringbuffer/orchestration/orchestration_api.h)).
 
-| Concern | Option A: `INOUT` | Option B: `add_dep` |
-| ------- | ----------------- | ------------------- |
-| Creates the WAR edge | ✓ | ✓ |
+| Concern | Option A: group 0 `INOUT` | Option B: `add_dep` |
+| ------- | ------------------------- | ------------------- |
+| Creates the WAR edge | For a later tracked `INOUT` | ✓ |
 | Keeps readers concurrent | ✗ (readers serialize as WAW) | ✓ |
 | Visible to host `set_tensor_data` | ✓ | ✓ when the id is passed in `deps` |
 | Extra tensormap entry per read | ✓ | ✗ |
-| Effort | change one arg tag | capture id + one `add_dep` |
+| Effort | change the tag and clear any group | capture id + one `add_dep` |
 
 ## See also
 

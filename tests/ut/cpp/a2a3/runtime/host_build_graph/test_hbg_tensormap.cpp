@@ -24,12 +24,14 @@
 #include <algorithm>
 #include <array>
 #include <new>
+#include <set>
 #include <vector>
 
 #include "host_build_graph/host/tensormap.h"
 #include "host_build_graph/host/dep_compute.h"
 #include "host_build_graph/task_id.h"
 #include "task_interface/assert_compat.h"
+#include "support/parallel_group_checks.h"
 
 namespace {
 // Only nothrow array allocations in this executable participate. The counter
@@ -71,7 +73,7 @@ struct TestLookupResult {
 };
 
 void run_lookup(ChipTensorMap &tmap, const simpler::hbg::Tensor &tensor, TestLookupResult &out) {
-    tmap.lookup(tensor, [&](ChipTensorMapEntry &e, OverlapStatus s) -> bool {
+    tmap.lookup(tensor, 0, [&](ChipTensorMapEntry &e, OverlapStatus s) -> bool {
         out.entries.push_back({&e, s});
         out.count++;
         return true;
@@ -97,6 +99,78 @@ protected:
 
     void SetUp() override { ASSERT_TRUE(tmap.init(NUM_BUCKETS, POOL_SIZE, MAX_TASKS)); }
 };
+
+TEST_F(HbgTensorMapTest, ParallelGroupPreservesInitializationAndAllWriters) {
+    check_parallel_group_dependencies(make_test_tensor(0x1000, 256), [&](int id, const DepInputs &inputs, auto emit) {
+        ASSERT_TRUE(compute_task_fanin(inputs, tmap, false, emit));
+        register_task_outputs(inputs, TaskId::make_global(id), tmap, false);
+    });
+}
+
+TEST_F(HbgTensorMapTest, ParallelGroupSurvivesTailReuseAndHeadRemoval) {
+    const auto base = make_test_tensor(0x1000, 256);
+    const auto collision = make_test_tensor(0x10000, 256);
+    const auto other = make_test_tensor(0x2000, 256);
+    ASSERT_EQ(tmap.hash(base.buffer.addr), tmap.hash(collision.buffer.addr));
+    ASSERT_NE(tmap.hash(base.buffer.addr), tmap.hash(other.buffer.addr));
+
+    auto check = [&](uint32_t excluded_group, std::multiset<int> expected) {
+        std::multiset<int> actual;
+        tmap.lookup(base, excluded_group, [&](const ChipTensorMapEntry &entry, OverlapStatus) {
+            actual.insert(entry.producer_task_id.local_id());
+            return true;
+        });
+        EXPECT_EQ(actual, expected);
+    };
+    tmap.insert(base, TaskId::make_global(0));
+    tmap.insert(base, TaskId::make_global(1), 7);
+    tmap.insert(base, TaskId::make_global(2), 8);
+    tmap.insert(collision, TaskId::make_global(3), 7);
+    tmap.insert(base, TaskId::make_global(4), 7);
+    tmap.insert(base, TaskId::make_global(5), 7);
+    check(7, {0, 2});
+    check(8, {0, 1, 4, 5});
+
+    // The colliding entry ends the run shared by writers 4 and 5.
+    auto *tail = tmap.task_entry_heads[3];
+    tmap.remove_entry(*tail);
+    tmap.insert(other, TaskId::make_global(6));
+    ASSERT_EQ(tmap.task_entry_heads[6], tail);
+    check(7, {0, 2});
+    tmap.remove_entry(*tmap.task_entry_heads[5]);
+    check(7, {0, 2});
+    tmap.insert(base, TaskId::make_global(7), 7);
+    check(7, {0, 2});
+    check(0, {0, 1, 2, 4, 7});
+}
+
+#if SIMPLER_TENSORMAP_PROFILING
+TEST(HbgTensorMapProfiling, ConsecutiveParallelWritersOnlyVisitInitializer) {
+    constexpr int writers = 85;
+    ChipTensorMap map;
+    ASSERT_TRUE(map.init(16, writers + 1, writers + 1));
+    const auto base = make_test_tensor(0x1000, 256);
+    map.insert(base, TaskId::make_global(0));
+    const auto grouped = base.with_parallel_group(7);
+    TensorRef ref;
+    ref = &grouped;
+    TensorArgType type = TensorArgType::INOUT;
+    DepInputs inputs{1, &ref, &type, 0, nullptr};
+    (void)chip_tensormap_get_profiling();
+    for (int id = 1; id <= writers; ++id) {
+        std::vector<int> predecessors;
+        ASSERT_TRUE(compute_task_fanin(inputs, map, false, [&](TaskId producer) {
+            predecessors.push_back(producer.local_id());
+            return true;
+        }));
+        EXPECT_EQ(predecessors, std::vector<int>{0});
+        register_task_outputs(inputs, TaskId::make_global(id), map, false);
+    }
+    const auto profile = chip_tensormap_get_profiling();
+    EXPECT_EQ(profile.lookup_chain_total, writers);
+    EXPECT_EQ(profile.overlap_checks, writers);
+}
+#endif
 
 // Completion progress alone cannot make an older producer disappear. Direct
 // inserts remain visible until dependency computation explicitly removes one.

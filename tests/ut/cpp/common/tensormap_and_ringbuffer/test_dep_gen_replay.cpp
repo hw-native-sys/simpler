@@ -14,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -23,6 +24,7 @@
 
 #include "common/dep_gen.h"
 #include "tensormap_and_ringbuffer/task_id.h"
+#include "tensormap_and_ringbuffer/tensor.h"
 
 namespace {
 
@@ -73,6 +75,37 @@ std::string read_file(const std::filesystem::path &path) {
 }
 
 }  // namespace
+
+TEST(DepGenReplayTest, GroupedWritersWaitForInitializerAndBothReachReader) {
+    float storage[4]{};
+    const uint32_t shape[] = {4};
+    const auto base = simpler::tmr::make_tensor_external(storage, shape, 1);
+    const auto grouped = base.with_parallel_group(7);
+    DepGenRecord records[4]{};
+    for (int i = 0; i < 4; ++i) {
+        auto &record = records[i];
+        record.task_id = TaskId::make(0, i);
+        record.tensor_count = 1;
+        record.arg_types[0] = static_cast<uint8_t>(i == 3 ? TensorArgType::INPUT : TensorArgType::INOUT);
+        const auto &tensor = i == 0 ? base : grouped;
+        std::memcpy(record.tensors[0], &tensor, sizeof(tensor));
+    }
+    const auto path = chain_output_path("parallel_group");
+    ASSERT_EQ(dep_gen_replay_emit_deps_json(records, 4, path.c_str()), 0);
+    const auto json = read_file(path);
+    std::filesystem::remove(path);
+
+    auto has_edge = [&](int pred, int succ) {
+        const auto pair = R"("pred":")" + std::to_string(pred) + R"(","succ":")" + std::to_string(succ) + '"';
+        return json.find(pair) != std::string::npos;
+    };
+    EXPECT_TRUE(has_edge(0, 1));
+    EXPECT_TRUE(has_edge(0, 2));
+    EXPECT_FALSE(has_edge(1, 2));
+    EXPECT_TRUE(has_edge(0, 3));
+    EXPECT_TRUE(has_edge(1, 3));
+    EXPECT_TRUE(has_edge(2, 3));
+}
 
 TEST(DepGenReplayTest, RejectsUnknownExplicitDepFlagBits) {
     const std::filesystem::path path = output_path();

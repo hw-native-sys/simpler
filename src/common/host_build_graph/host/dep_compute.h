@@ -58,6 +58,7 @@
 #include "host_build_graph/host/tensormap.h"
 #include "host_build_graph/types.h"  // TensorRef
 #include "host_build_graph/tensor.h"
+#include "utils/tensor_map_access.h"
 
 /**
  * View struct for inputs to compute_task_fanin / register_task_outputs.
@@ -94,7 +95,7 @@ struct NoAlreadySeen {
  * For each non-OUTPUT tensor:
  *   - If owner_task_id is valid, emit(owner)
  *   - For INPUT/INOUT (and not manual_dep), tensor_map.lookup(*tensor) and emit
- *     each matching producer. INOUT+COVERED triggers tensor_map.remove_entry(entry).
+ *     each match except same-group INOUT peers. Only ordinary INOUT retires covered entries.
  *
  * @return true on success (or producer-skipped-silently); false if emit signaled
  *         fatal — caller should propagate (after any fatal bookkeeping done by emit).
@@ -146,32 +147,26 @@ template <typename Emit, typename Annotate = NoDepAnnotate, typename AlreadySeen
                     }
                     return true;
                 });
-            } else {
-                tensor_map.lookup(*tensor, [&](ChipTensorMapEntry &entry, OverlapStatus overlap_status) -> bool {
+                if (fatal) return false;
+                continue;
+            }
+        }
+#endif
+        {
+            const auto access = simpler::tensor_map_access(ptype, *tensor);
+            tensor_map.lookup(
+                *tensor, access.parallel_group, [&](ChipTensorMapEntry &entry, OverlapStatus overlap_status) {
                     if (!emit(entry.producer_task_id)) {
                         fatal = true;
                         return false;  // stop iteration
                     }
-                    if (overlap_status == OverlapStatus::COVERED) {
+                    annotate.tensormap(i, *tensor, entry, overlap_status);
+                    if (access.replaces_covered && overlap_status == OverlapStatus::COVERED) {
                         tensor_map.remove_entry(entry);
                     }
                     return true;
-                });
-            }
-        } else
-#endif
-        {
-            tensor_map.lookup(*tensor, [&](ChipTensorMapEntry &entry, OverlapStatus overlap_status) -> bool {
-                if (!emit(entry.producer_task_id)) {
-                    fatal = true;
-                    return false;  // stop iteration
                 }
-                annotate.tensormap(i, *tensor, entry, overlap_status);
-                if (ptype == TensorArgType::INOUT && overlap_status == OverlapStatus::COVERED) {
-                    tensor_map.remove_entry(entry);
-                }
-                return true;
-            });
+            );
         }
         if (fatal) {
             return false;
@@ -202,7 +197,7 @@ register_task_outputs(const DepInputs &inputs, TaskId task_id, ChipTensorMap &te
         if (ptype != TensorArgType::OUTPUT) {
             const simpler::hbg::Tensor &tensor = inputs.tensors[i].ref();
             if (is_registrable_output_arg(ptype, tensor)) {
-                tensor_map.insert(tensor, task_id);
+                tensor_map.insert(tensor, task_id, simpler::tensor_map_access(ptype, tensor).parallel_group);
             }
         }
     }

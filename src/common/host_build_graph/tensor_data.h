@@ -61,6 +61,7 @@ struct TensorData {
     // to avoid 4B padding between them.
     uint64_t extent_elem_cache;         // Cached extent_elem (see extent_elem()); maintained by ops
     uint32_t strides[MAX_TENSOR_DIMS];  // Element stride per dimension; ALWAYS > 0 (type-enforced)
+    uint32_t parallel_group;            // Nonzero for mutually unordered INOUT writers
 
     /// Copy the exact view geometry between the working tensor and its graph image.
     void init_from(const TensorData &other) {
@@ -80,6 +81,7 @@ struct TensorData {
         owner_task_id = other.owner_task_id;
         start_offset = other.start_offset;
         version = other.version;
+        parallel_group = other.parallel_group;
         ndims = other.ndims;
         dtype = other.dtype;
         manual_dep = other.manual_dep;

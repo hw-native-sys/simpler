@@ -145,10 +145,10 @@ struct alignas(64) ChipTensorMapEntry {
     ChipTensorMapEntry *next_in_task;    // 8B [72, 80)
     ChipTensorMapEntry *prev_in_task;    // 8B [80, 88)
     int32_t bucket_index;                // 4B [88, 92): -1 when unlinked
-    uint32_t __padding2__;               // 4B [92, 96)
+    uint32_t parallel_group;             // 4B [92, 96): INOUT producer group
     uint64_t extent_elem_cache;          // 8B [96,104): non-contiguous extent (mirrors simpler::tmr::Tensor)
     uint32_t strides[MAX_TENSOR_DIMS];   // 20B [104,124): element strides, mirrors simpler::tmr::Tensor::strides
-    uint8_t __padding3__[4];             // 4B [124,128)
+    int32_t group_tail;                  // 4B [124,128): bucket head only, -1 disables the shortcut
 
     /**
      * Copy overlap-relevant fields from a simpler::tmr::Tensor into this entry.
@@ -413,6 +413,13 @@ struct ChipTensorMap {
             entry.next_in_bucket->prev_in_bucket = entry.prev_in_bucket;
         }
 
+        // A removed slot may be reused immediately. Invalidate the shortcut
+        // even when unlinking an interior entry or promoting an old head.
+        auto *head = buckets[entry.bucket_index];
+        if (head != nullptr) {
+            head->group_tail = -1;
+        }
+
         free_entry_list[free_num++] = &entry;
         entry.bucket_index = -1;
         entry.next_in_bucket = nullptr;
@@ -459,6 +466,11 @@ struct ChipTensorMap {
      */
     void sync_validity(int32_t ring_id, int32_t last_task_alive) { this->last_task_alives[ring_id] = last_task_alive; }
 
+    template <typename Fn>
+    void lookup(const simpler::tmr::Tensor &tensor, Fn &&on_match) {
+        lookup(tensor, 0, on_match);
+    }
+
     /**
      * Lookup producer for a tensor region
      *
@@ -472,15 +484,22 @@ struct ChipTensorMap {
      * is latched before invocation.
      *
      * @param tensor    simpler::tmr::Tensor to look up
+     * @param excluded_group  Nonzero only for an INOUT skipping its peer writers
      * @param on_match  Callback invoked for each overlapping entry
      */
     template <typename Fn>
-    void lookup(const simpler::tmr::Tensor &tensor, Fn &&on_match) {
+    void lookup(const simpler::tmr::Tensor &tensor, uint32_t excluded_group, Fn &&on_match) {
         uint32_t bucket_index = hash(tensor.buffer.addr);
         if (bucket_epochs[bucket_index] != current_epoch) {
             return;
         }
         ChipTensorMapEntry *cur_entry = buckets[bucket_index];
+        // Consecutive peer writes would otherwise walk 1 + 2 + ... + N entries.
+        // Only the current head owns a valid shortcut. Readers visit the full chain.
+        if (excluded_group != 0 && cur_entry != nullptr && cur_entry->parallel_group == excluded_group &&
+            cur_entry->group_tail >= 0) {
+            cur_entry = entry_pool[cur_entry->group_tail].next_in_bucket;
+        }
 
 #if SIMPLER_TENSORMAP_PROFILING
         g_lookup_count++;
@@ -496,7 +515,7 @@ struct ChipTensorMap {
             // Skip stale entries (no chain truncation — entries from different
             // rings can be interleaved, so a stale entry from one ring does NOT
             // imply subsequent entries from other rings are also stale)
-            if (!entry_valid(*cur_entry)) {
+            if ((excluded_group != 0 && cur_entry->parallel_group == excluded_group) || !entry_valid(*cur_entry)) {
                 cur_entry = next_entry;
                 continue;
             }
@@ -541,9 +560,10 @@ struct ChipTensorMap {
      * @param tensor            simpler::tmr::Tensor produced
      * @param producer_task_id  Task ID of producer
      */
-    void insert(const simpler::tmr::Tensor &tensor, TaskId producer_task_id) {
+    void insert(const simpler::tmr::Tensor &tensor, TaskId producer_task_id, uint32_t group = 0) {
         ChipTensorMapEntry *entry = new_entry();
         entry->copy_from_tensor(tensor);
+        entry->parallel_group = group;
         link_entry(entry, tensor.buffer.addr, producer_task_id);
     }
 
@@ -625,6 +645,14 @@ struct ChipTensorMap {
         }
         entry->bucket_index = bucket_index;
         entry->next_in_bucket = buckets[bucket_index];
+        if (entry->parallel_group != 0) {
+            // Extend the previous head's run only if it consists entirely of peers.
+            auto *prev = entry->next_in_bucket;
+            entry->group_tail =
+                prev != nullptr && prev->parallel_group == entry->parallel_group && prev->group_tail >= 0 ?
+                    prev->group_tail :
+                    static_cast<int32_t>(entry - entry_pool);
+        }
         if (entry->next_in_bucket != nullptr) {
             entry->next_in_bucket->prev_in_bucket = entry;
         }

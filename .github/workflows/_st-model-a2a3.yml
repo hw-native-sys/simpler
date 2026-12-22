@@ -26,6 +26,7 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     env:
       QUEUE_TIMEOUT_S: ${{ inputs.queue_timeout_seconds }}
+      QWEN_AUTO_DIR: examples/a2a3/tensormap_and_ringbuffer/qwen3_14b_decode_auto
       SIMPLER_SCHEDULER_TIMEOUT_MS: "10000"
       SIMPLER_OP_EXECUTE_TIMEOUT_US: "45000000"
       SIMPLER_STREAM_SYNC_TIMEOUT_MS: "50000"
@@ -79,10 +80,12 @@ jobs:
             .venv/bin/python "examples/a2a3/$runtime/qwen3_14b_decode/main.py" \
               --platform a2a3 --compile-only --compile-workers 32
           done
+          .venv/bin/python -m simpler_setup.tools.scene_test_compile "$QWEN_AUTO_DIR" -m precompile \
+            --platform a2a3 --manual only --require-pto-isa --compile-workers 32 -q
 
       # Qwen uses the default golden path; only the DeepSeek wrappers set
       # skip_golden=True. Each Qwen case needs one device and each DS case two;
-      # the pytest scheduler fits the four manual cases into four devices.
+      # the pytest scheduler shares four devices across all five cases.
       # Qwen fixture generation, CPU golden computation and comparison are
       # inside the allocation; the drivers also check the precompiled cache.
       - name: Run Qwen and DeepSeek pytest tests (a2a3)
@@ -93,6 +96,7 @@ jobs:
           MODEL_TESTS=(
             examples/a2a3/host_build_graph/qwen3_14b_decode
             examples/a2a3/tensormap_and_ringbuffer/qwen3_14b_decode
+            "$QWEN_AUTO_DIR"
             examples/a2a3/host_build_graph/deepseek_v4_flash_decode
             examples/a2a3/tensormap_and_ringbuffer/deepseek_v4_flash_decode
           )

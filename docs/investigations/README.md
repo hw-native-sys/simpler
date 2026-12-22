@@ -88,6 +88,8 @@ that ...".
 
 Newest first.
 
+- [2026-12 — Qwen AUTO accumulator ownership and dense overlap checks](2026-12-qwen-auto-accumulators.md) — Direct allocation in the seed kernel and a full-buffer overlap shortcut saved little orchestration time after grouping and shared joins. Neither improved the full step over the original ownership model.
+
 - [2026-11 — CntNotify ADD completion chains and SET-slot access](2026-11-a5-hbg-cnt-notify-add-deferred.md) — withdrawal history retained; SET-slot +0x08 access was subsequently verified and authorized for re-enablement without a driver update.
 - [2026-11 — CntNotify completion bitmaps with DAG bank reuse](2026-11-a5-hbg-cnt-notify-completion-reuse.md) — rejected: strict-ancestor bank reuse resolves the observed notification-capacity failure, but the twelve-case AICore L0 sum regresses 5.959%; MIX handshakes and the Host mapping pool remain.
 - [2026-11 — CntNotify task flags and admission tail](2026-11-a5-hbg-cnt-notify-task-flags.md) — rejected: twelve-case AICore L0 sum regresses 1.756%; paired L3 shows increased scheduling visits and primitive traffic despite moving control fields to SRAM.
