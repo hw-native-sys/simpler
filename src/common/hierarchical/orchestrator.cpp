@@ -796,6 +796,19 @@ bool Orchestrator::run_cancel_cleanup_failed(RunId run_id) const {
     return run->cancel_cleanup_failed;
 }
 
+void Orchestrator::note_l2_draining(RunId run_id) {
+    const auto run = find_run(run_id);
+    if (run == nullptr) return;
+    std::lock_guard<std::mutex> lk(run->completion_mu);
+    run->l2_draining = true;
+}
+
+bool Orchestrator::run_l2_draining(RunId run_id) const {
+    const auto run = get_run(run_id);
+    std::lock_guard<std::mutex> lk(run->completion_mu);
+    return run->l2_draining;
+}
+
 bool Orchestrator::run_observation_requested(RunId run_id) const noexcept {
     const auto run = find_run(run_id);
     return run != nullptr && run->observation_requested.load(std::memory_order_acquire);

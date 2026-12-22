@@ -12,7 +12,7 @@ Each MPI message contains a versioned frame.
 ```text
 FrameHeader:
   magic = "SLR3"
-  version = 10
+  version = 11
   frame_type =
     HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | CANCEL_TASK | PEER_CANCEL
     TASK_IMPORT_FD | TASK_STAGE | TASK_STAGE_ACK | TASK_PROGRESS | TASK_PREPARE | TASK_LAUNCH | TASK_ACTIVATE | TASK_CANCEL
@@ -71,7 +71,7 @@ Encoding rules:
 - Reserved fields must be written as zero and rejected when non-zero unless a
   later protocol version assigns them.
 
-SLR3 v10 encodes the following `CallConfigWire` fields in order.
+SLR3 v11 encodes the following `CallConfigWire` fields in order.
 Every TASK carries the L0 switch, the per-physical-subcore ring size, the
 per-dispatch A5 HBG Calendar PGO mode (`0 = default`, `1 = graph_only`,
 `2 = disabled`), and the top-level outer calendar bucket (`has_outer_calendar_hash`
@@ -100,7 +100,7 @@ The local fork/shm mailbox (task protocol v12) copies all 1,072 bytes of
 `CallConfig` directly (`=10iQ1024s` in Python). The nine `int32` fields occupy bytes 0–35 followed by
 a reserved alignment word at offset 36 and `outer_calendar_hash` at offset
 40. Writers must zero all four reserved bytes. C++ admission and the Python
-mailbox reader reject nonzero values. SLR3 v10 omits this word. `enable_core_swimlane` starts at offset 4, `core_swimlane_ring_size_mib` at
+mailbox reader reject nonzero values. SLR3 v11 omits this word. `enable_core_swimlane` starts at offset 4, `core_swimlane_ring_size_mib` at
 24, `calendar_pgo_mode` at 28, and `has_outer_calendar_hash` at 32. The
 1,024-byte `output_prefix` starts at offset 48. The [local run-state entry](../worker-manager.md#34-frame-layout)
 holds dispatch identity separately from the request frame.
@@ -133,8 +133,12 @@ ready_state
 
 The parent treats the endpoint as schedulable only after the `HELLO` exchange
 confirms `ready_state=READY`, matching `session_id`, matching `worker_id`,
-protocol version 10 in both the frame header and the HELLO payload, and
+protocol version 11 in both the frame header and the HELLO payload, and
 compatible feature sets.
+
+Deploy v11 on both ends of every SLR3 route. Version 10 peers interpret
+L2 drain status differently, so the handshake rejects mixed versions before
+the parent admits work.
 
 `READY` is a scheduling barrier. A session that can answer liveness probes but
 has not completed prestart reports a non-ready state and must not receive TASK
@@ -528,6 +532,12 @@ Rules:
   increases those sizes to 24 and 20 bytes respectively.
 - Non-zero error means task failure. The parent marks the slot failed/poisoned
   and does not dispatch downstream consumers. Error replies carry no writeback.
+- A Direct MPI L2 reports `error_code=2` when it stops accepting tasks
+  while holding Region resources. A nested L3 relays a validated child
+  drain on the current Run to L4 with `error_code=3`. The receiver accepts
+  code 2 only from L2 and code 3 only from L3. The owning Host blocks
+  further work but still allows Region release. Diagnostic text does not
+  determine admission.
 - `error_message` is bounded UTF-8. It should include remote host,
   `worker_id`, callable hashid, and `sequence`.
 - If health expires or the process exits, the parent fabricates an endpoint

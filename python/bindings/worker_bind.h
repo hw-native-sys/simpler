@@ -634,6 +634,7 @@ inline void bind_worker(nb::module_ &m) {
         )
         .def("_run_done", &Orchestrator::run_done, nb::arg("run_id"))
         .def("_run_cancel_cleanup_failed", &Orchestrator::run_cancel_cleanup_failed, nb::arg("run_id"))
+        .def("_run_l2_draining", &Orchestrator::run_l2_draining, nb::arg("run_id"))
         .def(
             "_current_run_failed_for_test", &Orchestrator::current_building_run_failed_for_test,
             "Report whether an asynchronous failure has reached the run whose graph is still being built."

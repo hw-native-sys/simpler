@@ -230,6 +230,7 @@ public:
      * Zero is "no report" and changes nothing.
      */
     void note_endpoint_capacity(int32_t worker_id, uint32_t sets);
+    void note_l2_draining(RunId run_id);
     void close_run_submission(RunId run_id);
     void fail_run_submission(RunId run_id, std::exception_ptr error = nullptr);
     void request_parent_cancel(RunId run_id);
@@ -242,6 +243,7 @@ public:
     bool wait_run_for(RunId run_id, double timeout_seconds);
     bool run_done(RunId run_id) const;
     bool run_cancel_cleanup_failed(RunId run_id) const;
+    bool run_l2_draining(RunId run_id) const;
     // Non-allocating query after endpoint publication, outside admission locks.
     bool run_observation_requested(RunId run_id) const noexcept;
     bool run_failed(RunId run_id) const;

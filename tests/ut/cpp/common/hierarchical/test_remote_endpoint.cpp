@@ -1091,6 +1091,48 @@ TEST(RemoteEndpoint, ConcurrentEndpointsKeepIndependentCalendarBuckets) {
 
 class MpiHostStaging : public testing::TestWithParam<WorkerEndpointKind> {};
 
+TEST_P(MpiHostStaging, DrainStatusMustMatchSenderAcrossHostStageClose) {
+    for (const auto &[code, lost_close] : {
+             std::pair{remote_l3::L2_DRAINING, false},
+             std::pair{remote_l3::L2_DRAINING, true},
+             std::pair{remote_l3::L3_CHILD_DRAINING, false},
+             std::pair{remote_l3::L3_CHILD_DRAINING, true},
+         }) {
+        Ring ring;
+        ring.init(1ULL << 20);
+        const bool is_l2 = GetParam() == WorkerEndpointKind::REMOTE_L2;
+        std::vector<uint8_t> storage(remote_l3::MAX_INLINE_PAYLOAD_BYTES + 3);
+        TaskArgs args;
+        args.add_tensor(
+            staged_tensor(storage), TensorArgType::OUTPUT_EXISTING, is_l2 ? TensorTransfer::H2D : TensorTransfer::NONE
+        );
+        const auto slot = make_slot(ring, args);
+        if (is_l2) ring.slot_state(slot)->remote_sidecar.host_directions = {ArgDirection::OUT};
+        auto *transport = new FakeRemoteTransport();
+        transport->deferred = true;
+        RemoteL3Endpoint endpoint(3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), GetParam(), !is_l2);
+        endpoint.submit_progress(&ring, WorkerDispatch{slot, 0});
+        WorkerEndpointProgress progress;
+        ASSERT_FALSE(endpoint.poll_progress(progress));  // OPEN
+        ASSERT_FALSE(endpoint.poll_progress(progress));  // output only
+        transport->next_error_code = code;
+        ASSERT_FALSE(endpoint.poll_progress(progress));  // TASK
+        transport->next_error_code = 0;
+        if (lost_close) endpoint.request_progress_stop();
+        ASSERT_TRUE(endpoint.poll_progress(progress));
+        if (!lost_close) EXPECT_EQ(transport->last_control_name, remote_l3::ControlName::CLOSE_HOST_STAGE);
+        EXPECT_EQ(
+            progress.completion.outcome, lost_close ? EndpointOutcome::ENDPOINT_FAILURE : EndpointOutcome::TASK_FAILURE
+        );
+        EXPECT_EQ(progress.completion.execution_unconfirmed, lost_close && is_l2);
+        EXPECT_EQ(
+            progress.completion.l2_draining,
+            is_l2 ? code == remote_l3::L2_DRAINING : code == remote_l3::L3_CHILD_DRAINING
+        );
+        ring.shutdown();
+    }
+}
+
 TEST_P(MpiHostStaging, StagesHostInputAndValidatesWritebackBeforeCompletion) {
     const auto kind = GetParam();
     for (const bool staged : {false, true}) {

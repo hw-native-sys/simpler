@@ -24,10 +24,12 @@ _current_parent: contextvars.ContextVar[tuple[object, ParentCancellation] | None
 )
 
 
-def bind_parent_run(worker, orch, run_id):
+def bind_parent_run(worker, orch, run_id) -> ParentCancellation | None:
     parent = _current_parent.get()
     if parent is not None and parent[0] is worker:
         parent[1].bind(orch, run_id)
+        return parent[1]
+    return None
 
 
 class ParentTaskCancelled(RuntimeError):
@@ -40,6 +42,8 @@ class ParentCancellation:
         self._lock = threading.Lock()
         self._requested = False
         self._binding = None
+        # The nested Run publishes this before the command returns to its parent.
+        self.l2_draining = False
 
     def request(self):
         with self._lock:
@@ -129,7 +133,7 @@ class SessionCancellation:
             if pending:
                 raise ParentTaskCancelled
             with cancel.scope(worker):
-                yield
+                yield cancel
         finally:
             with self._lock:
                 self._retired = sequence

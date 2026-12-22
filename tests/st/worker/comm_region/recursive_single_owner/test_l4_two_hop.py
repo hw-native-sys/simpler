@@ -16,15 +16,22 @@ from pathlib import Path
 
 import pytest
 from simpler.remote_l3_session import get_inner_handle
-from simpler.task_interface import TaskArgs
+from simpler.task_interface import DataType, TaskArgs
 from simpler.worker import RemoteCallable, Worker
+from simpler.worker_chip_orch_comm import NotifyOp
 
 from ._helpers import (
+    _DATA_READY_COUNTER,
+    _HEADER,
+    _HEADER_BYTES,
     _RUNTIME,
     SUCCESS_PLATFORMS,
     _chip_task_args,
+    _LifecycleEventKind,
+    _write_header,
     build_chip_callable,
     close_owned_workers,
+    create_live_region,
     install_lifecycle_recorder,
     make_l3_forward,
     make_l4_submit,
@@ -46,11 +53,38 @@ def _mpi_forward(orch, args, cfg):
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.manual(["a2a3"])
 @pytest.mark.direct_mpi
-def test_mpi_l4_two_hop_two_lifecycles(st_platform, st_device_ids, monkeypatch, require_mpi):
-    require_mpi(native=True, default_mpich=True)
-    package_root = str(Path(__file__).resolve().parents[1])
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([package_root, os.environ.get("PYTHONPATH", "")]))
-    _run_l4_mpi_two_hop(st_platform, int(st_device_ids[0]))
+def test_mpi_l4_two_hop_two_lifecycles(mpi_two_hop):
+    worker, submit, recorder = mpi_two_hop
+    run_two_lifecycles(
+        worker,
+        provider_path="L4/L3[0]/L2[0]",
+        submit_chip=submit,
+        recorder=recorder,
+        provider_forked=False,
+    )
+
+
+@pytest.mark.platforms(["a2a3sim"])
+@pytest.mark.device_count(1)
+@pytest.mark.runtime(_RUNTIME)
+@pytest.mark.direct_mpi
+def test_mpi_l4_two_hop_provider_drain(mpi_two_hop):
+    worker, submit, recorder = mpi_two_hop
+
+    def fail_provider(orch, _args, cfg):
+        region = create_live_region(orch, "L4/L3[0]/L2[0]")
+        header = orch.alloc([_HEADER_BYTES], DataType.UINT8)
+        _write_header(header, seq=1, opcode=3)
+        region.payload_write(0, header, nbytes=_HEADER.size)
+        region.counter(_DATA_READY_COUNTER).notify(1, NotifyOp.Set)
+        submit(orch, region, cfg)
+
+    with pytest.raises(RuntimeError, match="channel unknown opcode"):
+        worker.run(fail_provider)
+    assert recorder.events()[-1][0] == _LifecycleEventKind.RELEASE_RESULT
+    assert not worker._region_instance_registry._instances
+    with pytest.raises(RuntimeError, match="no further work is admitted"):
+        worker.run(lambda *_: pytest.fail("L4 admitted work after its L2 provider drained"))
 
 
 @pytest.mark.manual(["a5"])
@@ -96,7 +130,12 @@ def test_l4_two_hop_two_lifecycles(st_platform, st_device_ids):
                 recorder.restore()
 
 
-def _run_l4_mpi_two_hop(platform, device):
+@pytest.fixture
+def mpi_two_hop(st_platform, st_device_ids, monkeypatch, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    package_root = str(Path(__file__).resolve().parents[1])
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([package_root, os.environ.get("PYTHONPATH", "")]))
+    platform, device = st_platform, int(st_device_ids[0])
     with Worker(
         level=4,
         deployment={"children": [{"device_ids": [device], "platform": platform, "runtime": _RUNTIME}]},
@@ -113,13 +152,7 @@ def _run_l4_mpi_two_hop(platform, device):
                     args.add_scalar(int.from_bytes(chip.digest[offset : offset + 8], "little"))
                 orch.submit_next_level(forward, args, cfg, worker=0)
 
-            run_two_lifecycles(
-                worker,
-                provider_path="L4/L3[0]/L2[0]",
-                submit_chip=submit,
-                recorder=recorder,
-                provider_forked=False,
-            )
+            yield worker, submit, recorder
         finally:
             if recorder.restore is not None:
                 recorder.restore()
