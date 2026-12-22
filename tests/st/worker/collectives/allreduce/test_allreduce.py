@@ -100,7 +100,7 @@ _ALLREDUCE_MODES = [
 ]
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestAllreduceOnephaseP2(SceneTestCase):
     """Allreduce onephase — 2-rank."""
 
@@ -142,7 +142,7 @@ def _spmd_allreduce(orch, callables, task_args, config):
             TensorArgType.OUTPUT_EXISTING,
         )
         args.add_tensor(
-            [domain[w].buffers["scratch"].tensor((count,), DataType.FLOAT32) for w in workers],
+            [domain.member(w).buffers["scratch"].tensor((count,), DataType.FLOAT32) for w in workers],
             TensorArgType.INOUT,
         )
         args.add_scalar([2, 2])
@@ -156,12 +156,14 @@ def _spmd_allreduce(orch, callables, task_args, config):
         orch.submit_next_level_group(callables.allreduce_onephase, args, config, workers=workers)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestSpmdAllreduceOnephaseP2(SceneTestCase):
     """Logical rank zero uses Worker 1 and its domain context."""
 
     CALLABLE = {"orchestration": _spmd_allreduce, "callables": _ALLREDUCE_MODES[:1]}
-    CASES = [{"name": "spmd", "platforms": ["a2a3sim", "a5sim"], "config": {"device_count": 2}}]
+    CASES = [
+        {"name": "spmd", "platforms": ["a2a3sim", "a2a3", "a5sim"], "manual": ["a2a3"], "config": {"device_count": 2}}
+    ]
 
     def generate_args(self, params):
         return make_allreduce_args(2, 0, 0)
@@ -172,7 +174,14 @@ class TestSpmdAllreduceOnephaseP2(SceneTestCase):
         args.out_1.copy_(expected)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
+@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+class TestSpmdAllreduceOnephaseP2Mailbox(TestSpmdAllreduceOnephaseP2):
+    """Run the same bindings and golden on the local mailbox backend."""
+
+    CASES = [dict(case, platforms=["a2a3sim", "a2a3"]) for case in TestSpmdAllreduceOnephaseP2.CASES]
+
+
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestAllreduceTwophaseP2(SceneTestCase):
     """Allreduce twophase — 2-rank."""
 
@@ -199,7 +208,7 @@ class TestAllreduceTwophaseP2(SceneTestCase):
             getattr(args, f"out_{rank}").copy_(expected)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestAllreduceRingP2(SceneTestCase):
     """Allreduce ring — 2-rank."""
 
@@ -226,7 +235,7 @@ class TestAllreduceRingP2(SceneTestCase):
             getattr(args, f"out_{rank}").copy_(expected)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestAllreduceBidirectionalRingP2(SceneTestCase):
     """Allreduce bidirectional_ring — 2-rank."""
 
@@ -253,7 +262,7 @@ class TestAllreduceBidirectionalRingP2(SceneTestCase):
             getattr(args, f"out_{rank}").copy_(expected)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestAllreduceIbingP2(SceneTestCase):
     """Allreduce ibing — 2-rank."""
 
@@ -280,7 +289,7 @@ class TestAllreduceIbingP2(SceneTestCase):
             getattr(args, f"out_{rank}").copy_(expected)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestAllreduceOnephaseP4(SceneTestCase):
     """Allreduce onephase — 4-rank."""
 
@@ -307,7 +316,7 @@ class TestAllreduceOnephaseP4(SceneTestCase):
             getattr(args, f"out_{rank}").copy_(expected)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestAllreduceTwophaseP4(SceneTestCase):
     """Allreduce twophase — 4-rank."""
 
@@ -334,7 +343,7 @@ class TestAllreduceTwophaseP4(SceneTestCase):
             getattr(args, f"out_{rank}").copy_(expected)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestAllreduceRingP4(SceneTestCase):
     """Allreduce ring — 4-rank."""
 
@@ -361,7 +370,7 @@ class TestAllreduceRingP4(SceneTestCase):
             getattr(args, f"out_{rank}").copy_(expected)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestAllreduceBidirectionalRingP4(SceneTestCase):
     """Allreduce bidirectional_ring — 4-rank."""
 
@@ -388,7 +397,7 @@ class TestAllreduceBidirectionalRingP4(SceneTestCase):
             getattr(args, f"out_{rank}").copy_(expected)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestAllreduceIbingNranksError(SceneTestCase):
     """Negative test: ibing with nranks=4 raises ValueError."""
 
@@ -415,7 +424,7 @@ class TestAllreduceIbingNranksError(SceneTestCase):
             super().test_run(st_platform, st_worker, request)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestAllreduceOnephaseP2MaxMinProd(SceneTestCase):
     """Allreduce onephase — 2-rank, non-Sum reduce ops."""
 
@@ -456,7 +465,7 @@ class TestAllreduceOnephaseP2MaxMinProd(SceneTestCase):
             getattr(args, f"out_{rank}").copy_(expected)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestAllreduceTwophaseP2MaxMinProd(SceneTestCase):
     """Allreduce twophase — 2-rank, non-Sum reduce ops."""
 
@@ -497,7 +506,7 @@ class TestAllreduceTwophaseP2MaxMinProd(SceneTestCase):
             getattr(args, f"out_{rank}").copy_(expected)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestAllreduceRingP2MaxMinProd(SceneTestCase):
     """Allreduce ring — 2-rank, non-Sum reduce ops."""
 

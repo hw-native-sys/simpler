@@ -33,7 +33,7 @@ def deferred_notify_orch_fn(orch, callables, task_args, config):
         ],
     ) as handle:
         for rank in range(NRANKS):
-            domain = handle[rank]
+            domain = handle.member(rank)
             args = TaskArgs()
             args.add_tensor(_rehosted_ref_for(task_args, getattr(task_args, f"partial_{rank}")), TensorArgType.INPUT)
             args.add_tensor(domain.buffers["mailbox"].tensor((N,), DataType.FLOAT32), TensorArgType.INOUT)
@@ -41,11 +41,11 @@ def deferred_notify_orch_fn(orch, callables, task_args, config):
                 _rehosted_ref_for(task_args, getattr(task_args, f"result_{rank}")), TensorArgType.OUTPUT_EXISTING
             )
             args.add_tensor(domain.buffers["notify_counter"].tensor((1,), DataType.INT32), TensorArgType.INPUT)
-            args.add_scalar(domain.device_ctx)
+            args.add_domain_context(handle, rank)
             orch.submit_next_level(callables.deferred_notify, args, config, worker=rank)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestDeferredNotifyDemo(SceneTestCase):
     CALLABLE = {
         "orchestration": deferred_notify_orch_fn,
@@ -106,6 +106,15 @@ class TestDeferredNotifyDemo(SceneTestCase):
     def compute_golden(self, args, params):
         for rank in range(NRANKS):
             getattr(args, f"result_{rank}").copy_(getattr(args, f"partial_{(rank + 1) % NRANKS}"))
+
+
+@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+class TestDeferredNotifyDemoMailbox(TestDeferredNotifyDemo):
+    """Run the same bindings and golden on the local mailbox backend."""
+
+    CASES = [
+        dict(case, platforms=["a2a3sim", "a2a3"], manual=["a2a3sim", "a2a3"]) for case in TestDeferredNotifyDemo.CASES
+    ]
 
 
 if __name__ == "__main__":

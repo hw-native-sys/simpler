@@ -692,7 +692,7 @@ def pytest_configure(config):
     """Register custom markers and apply global config."""
     config.addinivalue_line("markers", "platforms(list): supported execution platforms")
     config.addinivalue_line("markers", "ut_arches(*arches): architectures a Python unit test covers")
-    config.addinivalue_line("markers", "direct_mpi: test launches a real Direct MPI job")
+    config.addinivalue_line("markers", "direct_mpi: select MPI candidates; L3 scenes report the actual l2_transport")
     config.addinivalue_line("markers", "requires_hardware: test needs a real Ascend device")
     config.addinivalue_line("markers", "requires_toolkit: host unit test needs the Ascend SDK without a device")
     config.addinivalue_line(
@@ -826,7 +826,8 @@ def pytest_collection_modifyitems(session, config, items):  # noqa: PLR0912
 
     for item in items:
         cls = getattr(item, "cls", None)
-        if _scene_l2_transport(cls, platform) is None:
+        # Select MPI candidates before -m filtering. A2/A3 is resolved after device allocation.
+        if _scene_l2_transport(cls, platform) != "mailbox":
             item.add_marker(pytest.mark.direct_mpi)
 
     try:
@@ -2314,6 +2315,15 @@ def _isolated_l2_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_
         yield worker
 
 
+def _record_scene_l2_transport(item, worker, transport, device_count):
+    """Report the initialized route, since A2 and A3 share a collection platform."""
+    mpi_ids = worker._mpi_direct_worker_ids
+    expected = list(range(device_count)) if transport is None else []
+    if mpi_ids != expected:
+        pytest.fail(f"Expected Direct MPI L2 worker IDs {expected}, got {mpi_ids}")
+    item.user_properties.append(("l2_transport", "direct_mpi" if mpi_ids else "mailbox"))
+
+
 @pytest.fixture()
 def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):  # noqa: PLR0912
     """Per-test Worker.
@@ -2327,7 +2337,11 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
 
     level = cls._st_level
     runtime = cls._st_runtime
-    from simpler_setup.scene_test import _scene_l2_transport, _worker_init_options  # noqa: PLC0415
+    from simpler_setup.scene_test import (  # noqa: PLC0415
+        _resolve_scene_transport,
+        _scene_l2_transport,
+        _worker_init_options,
+    )
 
     capacity = _scene_capacity(request, cls, st_platform)
 
@@ -2401,9 +2415,6 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
         # this Worker and drops it from the pool so the next test rebuilds.
 
     elif level == 3:
-        transport = _scene_l2_transport(cls, st_platform)
-        if transport is None:
-            request.getfixturevalue("require_mpi")(native=True, default_mpich=True)
         max_devices = max((c.get("config", {}).get("device_count", 1) for c in cls.CASES), default=1)
         max_subs = max((c.get("config", {}).get("num_sub_workers", 0) for c in cls.CASES), default=0)
         ids = device_pool.allocate(max_devices)
@@ -2419,6 +2430,10 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
         # barrier. Default False leaves every existing case unchanged.
         with ExitStack() as cleanup:
             cleanup.callback(device_pool.release, ids)
+            policy = _scene_l2_transport(cls, st_platform)
+            transport = _resolve_scene_transport(policy, ids)
+            if transport is None:
+                request.getfixturevalue("require_mpi")(native=True, default_mpich=True)
             w = Worker(
                 level=3,
                 l2_transport=transport,
@@ -2448,6 +2463,8 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
             cls._st_chip_handles = chip_handles
 
             w.init(**_worker_init_options(capacity))
+            if policy != "mailbox":
+                _record_scene_l2_transport(request.node, w, transport, len(ids))
             yield w
 
 

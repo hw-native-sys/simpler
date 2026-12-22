@@ -29,8 +29,8 @@ __attribute__((visibility("default"))) void group_reservation_orchestration(cons
     CoreTaskArgs params;
     params.add_output(output);
     params.add_scalar(orch_args.scalar(0));
+    params.add_scalar(orch_args.tensor(1).ref().buffer.addr);
     params.add_scalar(orch_args.scalar(1));
-    params.add_scalar(orch_args.scalar(2));
     rt_submit_aiv_task(0, params);
 }
 

@@ -55,6 +55,26 @@ def test_mpi_scenes_share_only_with_the_same_transport_on_selected_platform(monk
     assert list(_standalone_worker_groups(selected, "a2a3sim").values()) == [[mpi, legacy]]
 
 
+def test_a3_fabric_route_is_resolved_only_after_device_allocation(monkeypatch):
+    from simpler_setup.scene_test import _resolve_scene_transport, _scene_l2_transport  # noqa: PLC0415
+
+    monkeypatch.setattr("sys.platform", "linux")
+    scene = scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))(_cls("Domain"))
+    ordinary = _cls("Ordinary")
+    ordinary._st_mpi_platforms = ("a2a3",)
+    selected = {scene: [_case("domain")], ordinary: [_case("ordinary")]}
+    assert list(_standalone_worker_groups(selected, "a2a3").values()) == [[scene], [ordinary]]
+    policy = _scene_l2_transport(scene, "a2a3")
+    monkeypatch.setattr("simpler_setup.a3_fabric.supports_a3_fabric", lambda device: device == 4)
+    assert _resolve_scene_transport(policy, [4, 6]) is None
+    assert _resolve_scene_transport(policy, [5, 7]) == "mailbox"
+    assert _resolve_scene_transport("mailbox", []) == "mailbox"
+    assert _scene_l2_transport(scene, "a2a3sim") is None
+    assert _scene_l2_transport(scene, "a5") == "mailbox"
+    monkeypatch.setattr("sys.platform", "darwin")
+    assert _scene_l2_transport(scene, "a2a3") == "mailbox"
+
+
 def test_runtime_and_level_still_separate_groups():
     hbg = _cls("Hbg", runtime="host_build_graph")
     tmr = _cls("Tmr", runtime="tensormap_and_ringbuffer")

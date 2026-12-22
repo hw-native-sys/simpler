@@ -55,7 +55,7 @@ def rdma_host_orchestration(orch, callables, task_args, config):
         orch.submit_next_level(callables.rdma, args, config, worker=rank)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3",))
 class TestRdmaAsyncCompletionDemo(SceneTestCase):
     CALLABLE = {
         "orchestration": rdma_host_orchestration,

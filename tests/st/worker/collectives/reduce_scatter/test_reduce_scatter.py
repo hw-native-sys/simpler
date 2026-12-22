@@ -93,7 +93,7 @@ def _make_args(nranks, reduce_op=0):
     return TaskArgsBuilder(*specs)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestReduceScatterP2(SceneTestCase):
     CALLABLE = _CALLABLE
     CASES = [
@@ -118,7 +118,7 @@ class TestReduceScatterP2(SceneTestCase):
             getattr(args, f"out_{r}").copy_(expected)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestReduceScatterP4(SceneTestCase):
     CALLABLE = _CALLABLE
     CASES = [
@@ -143,7 +143,7 @@ class TestReduceScatterP4(SceneTestCase):
             getattr(args, f"out_{r}").copy_(expected)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3sim",))
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestReduceScatterP2MaxMinProd(SceneTestCase):
     """ReduceScatter — 2-rank, non-Sum reduce ops."""
 
