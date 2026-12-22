@@ -6542,7 +6542,7 @@ class Worker:
                 raise TypeError("WorkerSpec already declares level, device placement, SubWorkers and deployment")
             config["disable_pgo"] = disable_pgo
             plan, mode = resolve_launch_plan(spec, _adopt_canonical_collect_across_runs(config))
-            _validate_global_comm_capability("Worker", plan.settings["platform"], plan.settings["comm_profile"])
+            validate_global_comm_profile("Worker", plan.settings["platform"], plan.settings["comm_profile"])
             self._initialize_plan(plan, mode)
             return
         if spec is not None and level is not None:

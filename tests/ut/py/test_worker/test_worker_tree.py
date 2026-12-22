@@ -184,6 +184,7 @@ def test_sim_device_starts_alone_and_nested(level):
         ({"transport": "unsupported"}, "transport"),
         ({"transport": "mpi", "platform": "a5sim", "runtime": "host_build_graph"}, "Direct MPI"),
         ({"transport": "mpi", "platform": "a2a3sim", "comm_profile": "a3-fabric-v1"}, "comm_profile"),
+        ({"transport": "mailbox", "platform": "a5sim", "comm_profile": "a5-fabric-v1"}, "comm_profile"),
         ({"transport": "mailbox", "mpi_python_executable": sys.executable}, "require MPI"),
         ({"transport": "mailbox", "startup_hook": NodeStartupHook("test:setup")}, "require MPI"),
         ({"startup_timeout_s": float("nan")}, "startup_timeout_s"),
