@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from ._runtime_env import RuntimeEnvFields, a2a3_cleanup_timeout_s, unpack_runtime_env
+from ._worker_tree import WorkerPlan, validate_heap_ring_size
 from .remote_l3_limits import MAX_FRAME_BYTES
+from .worker_spec import WorkerTopology
 
 
 def supports_direct_mpi(platform: str, runtime: str) -> bool:
@@ -163,6 +165,9 @@ def expand_l4_mpi_topology(
             child = replace(
                 spec,
                 worker_id=worker_id,
+                name=None,
+                logical_id=None,
+                declaration_index=None,
                 level=2,
                 num_sub_workers=0,
                 host=host,
@@ -343,6 +348,73 @@ def build_l3_mpi_topology(
     }
 
 
+def mpi_deployment(plan: WorkerPlan) -> dict[str, Any]:
+    """Assign host-grouped ranks while keeping each parent's native and public child IDs."""
+    root, settings = plan.topology, plan.settings
+    platform = settings["platform"]
+    groups: dict[str, list[tuple[WorkerTopology, WorkerTopology, dict[str, Any]]]] = {root.host: []}
+
+    def visit(parent: WorkerPlan) -> None:
+        if not parent.topology.children:
+            raise ValueError("MPI schedulers must declare children or subworkers")
+        positions = {node: i for i, node in enumerate(parent.topology.children)}
+        for slot, child in enumerate((*parent.workers, *parent.subworkers)):
+            node = child.topology
+            if node.kind == "sub":
+                record = _cpu_rank(node.host, 0, slot, platform, child.child_id)
+            else:
+                record = {
+                    "worker_id": slot,
+                    "logical_id": child.child_id,
+                    "level": node.level,
+                    "host": node.host,
+                    "platform": platform,
+                    "runtime": settings["runtime"],
+                    "comm_profile": settings["comm_profile"],
+                    "collect_across_runs": settings["collect_across_runs"],
+                }
+                if node.level == 2:
+                    record.update(device_ids=[node.device_id], global_device_ranks=[node.global_device_rank])
+            record.update(name=node.name, declaration_index=positions[node])
+            groups.setdefault(node.host, []).append((parent.topology, node, record))
+            if node.kind == "worker" and node.level >= 3:
+                visit(child)
+
+    visit(plan)
+    ordered = [item for group in groups.values() for item in group]
+    ranks = {node: rank for rank, (_, node, _) in enumerate(ordered, 1)}
+    ranks[root] = 0
+    deployment = {
+        "controller_level": root.level,
+        "controller_host": root.host,
+        "controller_name": root.name,
+        "controller_platform": platform,
+        "controller_runtime": settings["runtime"],
+        "controller_comm_profile": settings["comm_profile"],
+        "heap_ring_size": settings.get("heap_ring_size"),
+        "collect_across_runs": settings["collect_across_runs"],
+        "startup_timeout_s": settings["startup_timeout_s"],
+        "session_timeout_s": settings["session_timeout_s"],
+        "heartbeat_interval_s": min(1.0, settings["session_timeout_s"] / 2),
+        "executor_ranks": [
+            {**record, "rank": ranks[node], "parent_rank": ranks[parent]} for parent, node, record in ordered
+        ],
+    }
+    hook = settings.get("startup_hook")
+    artifacts = settings.get("startup_artifacts", ())
+    if hook or artifacts:
+        deployment["scheduler_startup"] = {
+            "startup_hook": hook.to_manifest() if hook else None,
+            "startup_artifacts": [artifact.to_manifest() for artifact in artifacts],
+        }
+    return deployment
+
+
+def _check_name(value: str | None) -> None:
+    if value is not None and (not isinstance(value, str) or not value.strip()):
+        raise ValueError("MPI worker name must be a non-empty string")
+
+
 def _positive_finite(value: Any, field: str) -> float:
     result = float(value)
     if not (result > 0.0 and math.isfinite(result)):
@@ -376,6 +448,9 @@ class MpiDirectExecutorSpec:
     collect_across_runs: bool = False
     subworker_id: int | None = None
     runtime_env: RuntimeEnvFields | None = None
+    logical_id: int | None = None
+    name: str | None = None
+    declaration_index: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MpiDirectExecutorSpec:
@@ -396,6 +471,9 @@ class MpiDirectExecutorSpec:
             rank=int(data["rank"]),
             worker_id=int(data["worker_id"]),
             subworker_id=data.get("subworker_id"),
+            logical_id=data.get("logical_id"),
+            name=data.get("name"),
+            declaration_index=data.get("declaration_index"),
             host=str(data["host"]),
             platform=str(data["platform"]),
             runtime=str(data.get("runtime", "tensormap_and_ringbuffer")),
@@ -408,14 +486,9 @@ class MpiDirectExecutorSpec:
             raise ValueError("executor collect_across_runs must be a boolean")
         if spec.rank <= 0:
             raise ValueError("executor rank must be positive; rank 0 is the controller")
-        if spec.worker_id < 0:
-            raise ValueError("executor worker_id must be non-negative")
-        if spec.subworker_id is not None and (
-            spec.level != 0 or type(spec.subworker_id) is not int or spec.subworker_id < 0
-        ):
-            raise ValueError("subworker_id must be a non-negative integer on a CPU SubWorker")
-        if spec.level not in (0, 2, 3) or spec.parent_rank < 0:
-            raise ValueError("executor must be a CPU SubWorker, L2 or L3 with a non-negative parent rank")
+        spec._validate_identity()
+        if spec.level not in (0, 2, 3, 4, 5) or spec.parent_rank < 0:
+            raise ValueError("executor must be a CPU SubWorker or L2 through L5 with a non-negative parent rank")
         if spec.level == 0 and (
             spec.platform not in ("cpu", "a2a3", "a2a3sim", "a5", "a5sim")
             or spec.runtime != "python"
@@ -440,6 +513,19 @@ class MpiDirectExecutorSpec:
             raise ValueError("executor global_device_ranks must be unique and non-negative")
         return spec
 
+    def _validate_identity(self) -> None:
+        if self.worker_id < 0:
+            raise ValueError("executor worker_id must be non-negative")
+        if self.subworker_id is not None and (
+            self.level != 0 or type(self.subworker_id) is not int or self.subworker_id < 0
+        ):
+            raise ValueError("subworker_id must be a non-negative integer on a CPU SubWorker")
+        _check_name(self.name)
+        if self.logical_id is not None and (
+            self.level == 0 or type(self.logical_id) is not int or not 0 <= self.logical_id < 2**31
+        ):
+            raise ValueError("logical_id must be a non-negative int32 on a Worker")
+
     @property
     def role(self) -> str:
         return "SUB" if self.level == 0 else f"L{self.level}"
@@ -447,7 +533,12 @@ class MpiDirectExecutorSpec:
     @property
     def public_worker_id(self) -> int:
         """Use the declared ID in diagnostics and the dense worker_id for transport."""
-        return self.worker_id if self.subworker_id is None else self.subworker_id
+        key = self.subworker_id if self.level == 0 else self.logical_id
+        return self.worker_id if key is None else key
+
+    @property
+    def declaration_order(self) -> int:
+        return self.worker_id if self.declaration_index is None else self.declaration_index
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -472,6 +563,9 @@ class MpiDirectTopology:
     controller_platform: str = ""
     controller_runtime: str = "tensormap_and_ringbuffer"
     controller_comm_profile: str = "sim"
+    controller_name: str | None = None
+    heap_ring_size: int | None = None
+    collect_across_runs: bool = False
 
     @property
     def effective_health_timeout_s(self) -> float:
@@ -528,11 +622,15 @@ class MpiDirectTopology:
 
     def device_members(self, executor: MpiDirectExecutorSpec) -> tuple[tuple[int, str, int], ...]:
         """Return (device id, host, global device rank) in logical worker order."""
-        children = tuple(child for child in self.children_of(executor.rank) if child.level == 2)
-        if children:
-            return tuple((child.device_ids[0], child.host, child.global_device_ranks[0]) for child in children)
+        if executor.device_ids:
+            return tuple(
+                (device, executor.host, rank) for device, rank in zip(executor.device_ids, executor.global_device_ranks)
+            )
         return tuple(
-            (device, executor.host, rank) for device, rank in zip(executor.device_ids, executor.global_device_ranks)
+            member
+            for child in self.children_of(executor.rank)
+            if child.level != 0
+            for member in self.device_members(child)
         )
 
     @property
@@ -559,6 +657,9 @@ class MpiDirectTopology:
         )
         topology = cls(
             controller_rank=int(data.get("controller_rank", 0)),
+            controller_name=data.get("controller_name"),
+            heap_ring_size=data.get("heap_ring_size"),
+            collect_across_runs=data.get("collect_across_runs", False),
             controller_host=str(data.get("controller_host", "localhost")),
             controller_level=int(data.get("controller_level", 4)),
             controller_platform=str(data.get("controller_platform", "")),
@@ -615,38 +716,89 @@ class MpiDirectTopology:
             raise ValueError("heartbeat_interval_s must be shorter than the effective health_timeout_s")
 
     def _validate_worker_tree(self) -> None:
-        if self.controller_level not in (3, 4):
-            raise ValueError("direct MPI controller must be L3 or L4")
+        _check_name(self.controller_name)
+        if type(self.collect_across_runs) is not bool:
+            raise ValueError("controller collect_across_runs must be a boolean")
+        validate_heap_ring_size(self.heap_ring_size)
+        if not 3 <= self.controller_level <= 6:
+            raise ValueError("direct MPI controller must be L3 through L6")
         if self.controller_level == 3 and not self.controller_platform:
             raise ValueError("an L3 controller requires controller_platform")
         for spec in self.executors:
             parent = self.executor_for_rank(spec.parent_rank) if spec.parent_rank else None
             parent_level = parent.level if parent else self.controller_level
             if spec.level == 0:
-                if parent_level not in (3, 4):
-                    raise ValueError(f"CPU SubWorker rank {spec.rank} requires an L3 or L4 parent")
+                if parent_level < 3:
+                    raise ValueError(f"CPU SubWorker rank {spec.rank} requires a scheduler parent")
             elif spec.level >= self.controller_level or parent_level != spec.level + 1:
                 raise ValueError(f"rank {spec.rank} requires a direct L{spec.level + 1} parent")
-        for rank in (0, *(spec.rank for spec in self.executors if spec.level == 3)):
-            children = self.children_of(rank)
-            if [spec.worker_id for spec in children] != list(range(len(children))):
-                raise ValueError("executor worker_ids must be dense and ordered within each parent")
-            next_level_count = sum(spec.level != 0 for spec in children)
-            if any(spec.level == 0 for spec in children[:next_level_count]):
-                raise ValueError("NEXT_LEVEL worker_ids must precede CPU SubWorkers within each parent")
-            ids = [child.subworker_id for child in children[next_level_count:]]
-            if any(i is not None for i in ids) and (None in ids or len(set(ids)) != len(ids)):
-                raise ValueError("explicit subworker_ids must be unique and cover every SubWorker of the parent")
-            if rank and (children or self.uses_direct_l2):
-                parent = self.executor_for_rank(rank)
-                if parent.num_sub_workers:
-                    raise ValueError(f"L3 rank {rank} cannot use num_sub_workers with expanded executor ranks")
-                if parent.device_ids:
-                    raise ValueError("nested Direct MPI L3 must declare all devices as L2 ranks")
+        for rank in (0, *(spec.rank for spec in self.executors if spec.level >= 3)):
+            self._validate_children(rank)
         if self.uses_direct_l2:
             placements = [(spec.host, device) for spec in self.executors for device in spec.device_ids]
             if len(set(placements)) != len(placements):
                 raise ValueError("a device has multiple L2 owners")
+
+    def _validate_children(self, rank: int) -> None:
+        children = self.children_of(rank)
+        if [spec.worker_id for spec in children] != list(range(len(children))):
+            raise ValueError("executor worker_ids must be dense and ordered within each parent")
+        names = [child.name for child in children if child.name is not None]
+        if len(names) != len(set(names)):
+            raise ValueError(f"child names must be unique under rank {rank}")
+        positions = [child.declaration_order for child in children]
+        if any(type(i) is not int for i in positions) or sorted(positions) != list(range(len(children))):
+            raise ValueError(f"declaration_index values must be unique and dense under rank {rank}")
+        next_level_count = sum(spec.level != 0 for spec in children)
+        if any(spec.level == 0 for spec in children[:next_level_count]):
+            raise ValueError("NEXT_LEVEL worker_ids must precede CPU SubWorkers within each parent")
+        if len({child.public_worker_id for child in children[:next_level_count]}) != next_level_count:
+            raise ValueError(f"logical_ids must be unique among Worker children of rank {rank}")
+        ids = [child.subworker_id for child in children[next_level_count:]]
+        if any(i is not None for i in ids) and (None in ids or len(set(ids)) != len(ids)):
+            raise ValueError("explicit subworker_ids must be unique and cover every SubWorker of the parent")
+        if rank:
+            parent = self.executor_for_rank(rank)
+            if parent.level >= 4 and not children:
+                raise ValueError(f"{parent.role} rank {rank} requires child ranks")
+            if children or self.uses_direct_l2:
+                if parent.num_sub_workers:
+                    raise ValueError(
+                        f"{parent.role} rank {rank} cannot use num_sub_workers with expanded executor ranks"
+                    )
+                if parent.device_ids:
+                    raise ValueError(f"nested Direct MPI {parent.role} must declare all devices as L2 ranks")
+
+    def worker_topology(self, rank: int = 0) -> WorkerTopology:
+        """Recover the declared subtree independently of MPI rank and native slot order."""
+        spec = self.executor_for_rank(rank) if rank else None
+        level = spec.level if spec else self.controller_level
+        host = self.deployment_host(rank)
+        children = tuple(
+            self.worker_topology(child.rank)
+            for child in sorted(self.children_of(rank), key=lambda child: child.declaration_order)
+        )
+        if spec and level == 3 and not children:
+            # A compact L3 with local mailboxes has no separate MPI ranks for its children.
+            children = tuple(
+                WorkerTopology(2, "worker", None, index, host, device, spec.global_device_ranks[index], ())
+                for index, device in enumerate(spec.device_ids)
+            ) + tuple(
+                WorkerTopology(2, "sub", None, len(spec.device_ids) + index, host, None, None, ())
+                for index in range(spec.num_sub_workers)
+            )
+        if spec and level == 0:
+            level = (self.executor_for_rank(spec.parent_rank).level if spec.parent_rank else self.controller_level) - 1
+        return WorkerTopology(
+            level=level,
+            kind="sub" if spec and spec.level == 0 else "worker",
+            name=spec.name if spec else self.controller_name,
+            worker_id=spec.public_worker_id if spec else None,
+            host=host,
+            device_id=spec.device_ids[0] if spec and spec.level == 2 else None,
+            global_device_rank=spec.global_device_ranks[0] if spec and spec.level == 2 else None,
+            children=children,
+        )
 
     def runtime_manifest(self, session_id: int) -> dict[str, Any]:
         if int(session_id) == 0:

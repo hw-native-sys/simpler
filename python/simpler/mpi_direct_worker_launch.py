@@ -39,9 +39,9 @@ from .mpi_direct_runtime import (
     _cluster_id,
     _import_mpi,
     _init_mpi,
-    _L3SchedulerProgress,
     _make_hub,
     _native_progress_type,
+    _SchedulerProgress,
 )
 from .mpi_direct_topology import (
     MpiDirectTopology,
@@ -58,7 +58,7 @@ _mpi_lock = threading.Lock()
 _mpi_rendezvous_lock = threading.Lock()
 _active_sessions: set[int] = set()
 _restart_required = False
-_retained_progress: list[_L3SchedulerProgress] = []
+_retained_progress: list[_SchedulerProgress] = []
 
 
 def _resolve_placement(
@@ -154,7 +154,7 @@ class _WorkerMpiLaunch:
         *,
         subworkers: Sequence[tuple[int, str | None]] = (),
         python_executable: str | None = None,
-        l4_deployment: dict[str, Any] | None = None,
+        deployment: dict[str, Any] | None = None,
     ) -> None:
         if python_executable is not None and (
             not isinstance(python_executable, str) or not os.path.isabs(python_executable)
@@ -163,8 +163,8 @@ class _WorkerMpiLaunch:
         self._python_executable = python_executable
         deployment = (
             self._build_l3_deployment(config, controller_host, device_ips, subworkers)
-            if l4_deployment is None
-            else dict(l4_deployment)
+            if deployment is None
+            else dict(deployment)
         )
         if "startup_timeout_s" in config:
             deployment["startup_timeout_s"] = config["startup_timeout_s"]
@@ -179,7 +179,7 @@ class _WorkerMpiLaunch:
         self._control: socket.socket | None = None
         self._reporter: _RankCleanupReporter | None = None
         self._failure: _RankFailureDrain | None = None
-        self._progress: _L3SchedulerProgress | None = None
+        self._progress: _SchedulerProgress | None = None
         self._intercomm: Any = None
         self._world: Any = None
         self._owns_mpi = False
@@ -264,7 +264,7 @@ class _WorkerMpiLaunch:
             )
         return control
 
-    def start(self, deadline: float) -> _L3SchedulerProgress:
+    def start(self, deadline: float) -> _SchedulerProgress:
         global _restart_required  # noqa: PLW0603 -- a timed-out native rendezvous can outlive this Worker
         with _mpi_lock:
             mpi = _check_mpi_launch()
@@ -311,7 +311,7 @@ class _WorkerMpiLaunch:
             if remaining <= 0:
                 raise TimeoutError("MPI join finished after the Worker startup deadline")
             self._failure = _RankFailureDrain(self._reporter)
-            if self.topology.controller_level == 4:
+            if self.topology.controller_level >= 4:
                 hub = self.hub
                 self._failure.start(transport_error=lambda: hub.terminal_error, watch_deadline=deadline)
             else:
@@ -319,7 +319,7 @@ class _WorkerMpiLaunch:
             control.settimeout(remaining)
             self._admission_started = True
             _gate_send(control, {"state": "joined"})
-            self._progress = _L3SchedulerProgress(
+            self._progress = _SchedulerProgress(
                 mpi, self._world, self.hub, self.topology, failure=self._failure, external_controller=True
             )
             return self._progress
@@ -379,9 +379,9 @@ class _WorkerMpiLaunch:
             control.close()
             if self._failure is not None:
                 self._failure.close()
-            if self._admission_started and proc.poll() is None:
-                # Keep the job allocation until the supervisor can collect device cleanup reports.
-                if self.topology.has_a2a3_devices:
+            # Scheduler hooks can own resources even before MPI admits the devices.
+            if (self._admission_started or self._deployment.get("scheduler_startup")) and proc.poll() is None:
+                if not self._admission_started or self.topology.has_a2a3_devices:
                     # Disconnect can itself trigger the drain.
                     deadline = time.monotonic() + self._failure_timeout_s + SUPERVISOR_EXIT_GRACE_S
                 try:

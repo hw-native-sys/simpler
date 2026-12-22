@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""External process owner for a direct-MPI L4 job."""
+"""External process owner for a Direct MPI Worker tree."""
 
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ from .mpi_direct_cleanup import (
 )
 from .mpi_direct_protocol import MPI_DIRECT_STARTUP_TOKEN_ENV, _gate_recv, _gate_send
 from .mpi_direct_topology import MpiDirectTopology, expand_l4_mpi_topology
+from .startup_artifacts import read_startup_artifacts
 
 _EXPORTED_ENV_VARS = (
     "SIMPLER_MPI_L2_TRACE",
@@ -291,7 +292,8 @@ def _startup_gate(  # noqa: PLR0912 -- one owner validates bootstrap, readiness 
     try:
         while len(peers) < topology.world_size - first_rank:
             if external is not None and select.select([external[0]], [], [], 0)[0]:
-                raise RuntimeError("Worker exited before MPI startup completed")
+                failure = RuntimeError("Worker exited before MPI startup completed")
+                break
             if proc.poll() is not None:
                 raise RuntimeError(f"MPI job exited before startup gate completed (status {proc.returncode})")
             remaining = deadline - time.monotonic()
@@ -344,23 +346,27 @@ def _startup_gate(  # noqa: PLR0912 -- one owner validates bootstrap, readiness 
                 with contextlib.suppress(OSError):
                     peer.close()
                 continue
+        if failure is None:
+            try:
+                response: dict[str, object] = {"token": token, "state": "go_mpi"}
+                if external is not None:
+                    control, identity = external
+                    control.settimeout(max(0.001, deadline - time.monotonic()))
+                    _gate_send(control, {"state": "prepared", **identity})
+                    mpi_port = _gate_recv(control, deadline).get("mpi_port")
+                    if not isinstance(mpi_port, str) or not mpi_port:
+                        raise ValueError("invalid MPI join port")
+                    response["mpi_port"] = mpi_port
+                for peer_rank in sorted(peers):
+                    _gate_send(peers[peer_rank], response)
+                if external is not None and _gate_recv(external[0], deadline).get("state") != "joined":
+                    failure = RuntimeError("the application did not confirm its MPI communicator")
+            except (OSError, ValueError) as exc:
+                failure = exc
         if failure is not None:
             _drain_failed_startup(topology, token, listener, proc, peers, failure, first_rank)
             raise failure
-        response: dict[str, object] = {"token": token, "state": "go_mpi"}
         if external is not None:
-            control, identity = external
-            control.settimeout(max(0.001, deadline - time.monotonic()))
-            _gate_send(control, {"state": "prepared", **identity})
-            mpi_port = _gate_recv(control, deadline).get("mpi_port")
-            if not isinstance(mpi_port, str) or not mpi_port:
-                raise ValueError("invalid MPI join port")
-            response["mpi_port"] = mpi_port
-        for rank in sorted(peers):
-            _gate_send(peers[rank], response)
-        if external is not None:
-            if _gate_recv(external[0], deadline).get("state") != "joined":
-                raise RuntimeError("the application did not confirm its MPI communicator")
             for rank in sorted(peers):
                 try:
                     _gate_send(peers[rank], {"token": token, "state": "initialize_l2"})
@@ -406,7 +412,7 @@ def _wait_for_runtime_failure(
 ) -> int:
     while proc.poll() is None:
         if control is not None and select.select([control], [], [], 0)[0]:
-            receiver.request_failure("L3 application disconnected")
+            receiver.request_failure(f"{ledger.snapshot()[0].role} application disconnected")
         if not receiver.wait_for_failure(0.1):
             continue
         deadline = time.monotonic() + (failure_timeout_s if failure_timeout_s is not None else timeout_s)
@@ -426,7 +432,7 @@ def _wait_for_runtime_failure(
         while not receiver.wait_for_failure(0) and ledger.snapshot()[0].sequence < 2:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or select.select([control], [], [], min(0.1, remaining))[0]:
-                receiver.request_failure("L3 application cleanup was not confirmed")
+                receiver.request_failure(f"{ledger.snapshot()[0].role} application cleanup was not confirmed")
                 break
     return status or int(receiver.wait_for_failure(0))
 
@@ -447,15 +453,47 @@ def _job_termination_handlers():
             signal.signal(signum, handler)
 
 
-def _load_launch_topology(path: str, expand_l2: bool) -> tuple[MpiDirectTopology, dict[int, int] | None]:
+def _load_launch_topology(
+    path: str,
+    expand_l2: bool,
+    startup_by_rank: Mapping[int, dict] | None = None,
+    *,
+    first_rank: int = 0,
+) -> tuple[MpiDirectTopology, dict[int, bytes] | None]:
     with Path(path).open("r", encoding="utf-8") as stream:
         data = json.load(stream)
     if not isinstance(data, dict):
         raise ValueError("MPI direct topology root must be an object")
+    preparation = data.pop("scheduler_startup", None)
+    rank_map = None
     if expand_l2:
-        expanded, rank_map = expand_l4_mpi_topology(data)
-        return MpiDirectTopology.from_dict(expanded), rank_map
-    return MpiDirectTopology.from_dict(data), None
+        data, rank_map = expand_l4_mpi_topology(data)
+    topology = MpiDirectTopology.from_dict(data)
+    if preparation:
+        if not isinstance(preparation, dict):
+            raise ValueError("scheduler_startup must be an object")
+        if startup_by_rank is not None:
+            raise ValueError("rank startup records must have a single source")
+        schedulers = [spec.rank for spec in topology.executors if spec.level >= 3]
+        if not schedulers:
+            raise ValueError("scheduler_startup requires a non-root scheduler")
+        # Only the local supervisor can open the application's paths. The
+        # encoded, path-free record is shared by every non-root scheduler.
+        preparation["startup_artifacts"] = read_startup_artifacts(preparation.get("startup_artifacts", []))
+        payload = encode_startup(preparation)
+        return topology, dict.fromkeys(schedulers, payload)
+    if startup_by_rank is None:
+        return topology, None
+    input_ranks = range(topology.world_size) if rank_map is None else rank_map
+    if any(type(rank) is not int or rank < first_rank or rank not in input_ranks for rank in startup_by_rank):
+        raise ValueError("startup_by_rank contains a rank outside the static topology")
+    payloads = {}
+    for original, record in startup_by_rank.items():
+        rank = original if rank_map is None else rank_map[original]
+        payloads[rank] = encode_startup(record)
+        if record.get("startup_hook") is not None and (rank == 0 or topology.executor_for_rank(rank).level < 3):
+            raise ValueError("startup_hook requires a non-root scheduler")
+    return topology, payloads
 
 
 def run_supervisor(
@@ -480,20 +518,13 @@ def run_supervisor(
     Compact L4 topologies expand card placements by default. Startup records
     for compact entries follow their original L3 ranks through the expansion.
     """
-    topology, rank_map = _load_launch_topology(topology_path, expand_l2)
-    if external_controller is not None and (not topology.uses_native_progress or startup_by_rank is not None):
-        raise ValueError("external MPI controllers require a native Direct MPI topology without rank bootstrap records")
     control, external_session_id = external_controller or (None, 0)
     first_rank = int(control is not None)
-    startup_payloads = None
-    if startup_by_rank is not None:
-        input_ranks = range(topology.world_size) if rank_map is None else rank_map
-        if any(type(rank) is not int or rank not in input_ranks for rank in startup_by_rank):
-            raise ValueError("startup_by_rank contains a rank outside the static topology")
-        startup_payloads = {
-            rank if rank_map is None else rank_map[rank]: encode_startup(record)
-            for rank, record in startup_by_rank.items()
-        }
+    topology, startup_payloads = _load_launch_topology(topology_path, expand_l2, startup_by_rank, first_rank=first_rank)
+    if external_controller is None and topology.controller_level > 4:
+        raise ValueError("L5 and L6 controllers require Worker(spec) automatic MPI launch")
+    if external_controller is not None and not topology.uses_native_progress:
+        raise ValueError("external MPI controllers require a native Direct MPI topology")
     if launcher_family == "auto":
         launcher_family = _detect_launcher_family(mpirun_path)
     mpi4py_family, mpi4py_vendor = _detect_mpi4py_family(python_executable)

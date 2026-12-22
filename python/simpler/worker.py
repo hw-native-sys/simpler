@@ -138,6 +138,7 @@ from ._parent_cancel import RUN_CANCELLATION_ATTEMPTS as _RUN_CANCELLATION_ATTEM
 from ._parent_cancel import MailboxCancellation, ParentCancellation, bind_parent_run
 from ._runtime_env import RuntimeEnvFields, a2a3_cleanup_timeout_s
 from ._shared_memory import SharedMemoryAttachment
+from ._worker_tree import LaunchMode, WorkerPlan, default_l3_mpi, resolve_launch_plan
 from .buffer import (
     OWNER_INSTANCE_ID_BYTES,
     AccessMode,
@@ -323,6 +324,7 @@ from .mpi_direct_topology import (
     _subworker_placement,
     build_l4_mpi_topology,
     direct_mpi_comm_profile,
+    mpi_deployment,
     supports_direct_mpi,
     supports_mpi_l2_host_none,
 )
@@ -404,6 +406,7 @@ from .worker_chip_orch_comm import (
 )
 from .worker_level import WorkerLevel
 from .worker_level import span_prefix as _span_prefix
+from .worker_spec import WorkerSpec, WorkerTopology
 
 _native_mailbox_load_i32 = _mailbox_load_i32
 _native_mailbox_store_i32 = _mailbox_store_i32
@@ -6481,6 +6484,13 @@ _a5_l2_initialized = False
 class Worker:
     """Unified worker for all hierarchy levels.
 
+    Pass a WorkerSpec to fix the entire tree at construction. The root owns
+    startup and shutdown. All children inherit its settings and transport.
+    Inspect spec and topology before init(). Entering a with block leaves
+    startup explicit and closes the tree on exit.
+
+    When specifying the level directly:
+
     level=2: wraps the C++ ChipWorker (one NPU device).
     level=3: starts L2 workers in init() from device_ids and optional device_ips.
              On Linux, standalone A2/A3 device workers default to Direct MPI for both
@@ -6513,10 +6523,11 @@ class Worker:
 
     supports_direct_mpi_subworkers = True
 
-    def __init__(  # noqa: PLR0915 -- one constructor installs this Worker's level, registries, and owner state
+    def __init__(
         self,
-        level: int,
+        spec: WorkerSpec | int | None = None,
         *,
+        level: int | None = None,
         device_ips: Sequence[str | None] | None = None,
         subworker_ids: Sequence[int] | None = None,
         subworker_ips: Sequence[str | None] | None = None,
@@ -6526,14 +6537,20 @@ class Worker:
     ) -> None:
         if not isinstance(disable_pgo, bool):
             raise TypeError("disable_pgo must be a bool")
-        if disable_pgo and (
-            level not in (2, 3)
-            or config.get("platform") not in ("a5", "a5sim")
-            or config.get("runtime") != "host_build_graph"
-        ):
-            raise ValueError("disable_pgo=True requires an A5 host_build_graph Worker at level 2 or 3")
         _reject_unsupported_worker_options(config)
-        self._disable_pgo = disable_pgo
+        if isinstance(spec, WorkerSpec):
+            if any(value is not None for value in (level, device_ips, subworker_ids, subworker_ips, deployment)):
+                raise TypeError("WorkerSpec already declares level, device placement, SubWorkers and deployment")
+            config["disable_pgo"] = disable_pgo
+            plan, mode = resolve_launch_plan(spec, _adopt_canonical_collect_across_runs(config))
+            _validate_global_comm_capability("Worker", plan.settings["platform"], plan.settings["comm_profile"])
+            self._initialize_plan(plan, mode)
+            return
+        if spec is not None and level is not None:
+            raise TypeError("Worker received both a positional argument and level")
+        level = spec if spec is not None else level
+        if not isinstance(level, int):
+            raise TypeError("Worker requires a WorkerSpec or integer level")
         if (subworker_ids is not None or subworker_ips is not None) and level not in (3, 4):
             raise ValueError("subworker_ids require an L3 or L4 Worker")
         if level == 4 and subworker_ips is not None and deployment is None:
@@ -6557,7 +6574,7 @@ class Worker:
             or config.get("device_ids")
         ):
             raise ValueError("deployment declares the complete placement for a level 4 Worker")
-        self._l4_mpi_deployment = (
+        self._mpi_deployment = (
             build_l4_mpi_topology(
                 deployment,
                 num_sub_workers=config.get("num_sub_workers", 0),
@@ -6567,12 +6584,92 @@ class Worker:
             if deployment is not None
             else None
         )
-        if level != 3 and self._l4_mpi_deployment is None and (explicit_mpi or l2_transport is not None):
+        if level != 3 and self._mpi_deployment is None and (explicit_mpi or l2_transport is not None):
             raise ValueError("L2 and SubWorker placement and transport options require an L3 Worker")
         if explicit_mpi and l2_transport == "mailbox":
             raise ValueError("L3 MPI placement options cannot be used with l2_transport='mailbox'")
         if self._subworker_placement:
             config["num_sub_workers"] = len(self._subworker_placement)
+        self._initialize(level, config, disable_pgo)
+        self._use_default_l3_mpi = (
+            level == 3
+            and l2_transport is None
+            and bool(
+                self._config.get("device_ids")
+                or (self._config.get("platform") and (self._subworker_placement or self._config.get("num_sub_workers")))
+            )
+            and default_l3_mpi(
+                self._config.get("platform", "a2a3"), self._config.get("runtime", "tensormap_and_ringbuffer")
+            )
+        )
+        if self._use_default_l3_mpi:
+            self._config.setdefault("platform", "a2a3")
+            self._config.setdefault("runtime", "tensormap_and_ringbuffer")
+        if explicit_mpi or self._mpi_deployment is not None:
+            with self._hierarchical_start_cv:
+                self._configure_owned_mpi_locked(controller_host, device_ips, mpi_python_executable)
+
+    @property
+    def spec(self) -> WorkerSpec | None:
+        """Original declaration, if the application supplied one."""
+        return self._worker_plan.spec if self._worker_plan else None
+
+    @property
+    def topology(self) -> WorkerTopology:
+        """Resolved subtree in declaration order, available before init()."""
+        if self._worker_plan is None:
+            raise AttributeError("topology requires a WorkerSpec or an attached MPI session")
+        return self._worker_plan.topology
+
+    def _set_worker_plan(self, plan: WorkerPlan) -> None:
+        """Attach a fresh controller or executor to its supervisor's static tree."""
+        with self._hierarchical_start_cv:
+            if self._lifecycle is not _Lifecycle.NEW:
+                raise RuntimeError("an external MPI session requires a new Worker")
+            if self._worker_plan is not None or self._mpi_direct_session is not None or self._topology_parent:
+                raise ValueError("cannot replace an existing Worker topology")
+            self._worker_plan = plan
+            self._use_default_l3_mpi = False
+
+    def _initialize_plan(self, plan: WorkerPlan, mode: LaunchMode) -> None:
+        """Build scheduler owners without resolving a subtree as a new root."""
+        node = plan.topology
+        config = dict(plan.settings)
+        config["remote_session_timeout_s"] = config.pop("session_timeout_s")
+        self._set_subworker_placement(tuple((sub.child_id, sub.topology.host) for sub in plan.subworkers))
+        if self._subworker_placement:
+            config["num_sub_workers"] = len(self._subworker_placement)
+        if node.level == 2:
+            config["device_id"] = node.device_id
+        elif node.level == 3 and mode != "mpi":
+            devices = plan.workers
+            config["device_ids"] = tuple(child.topology.device_id for child in devices)
+            config["global_device_ranks"] = tuple(child.topology.global_device_rank for child in devices)
+        disable_pgo = config.pop("disable_pgo")
+        self._initialize(node.level, config, disable_pgo, plan)
+        self._use_default_l3_mpi = mode == "default_mpi"
+        self._mpi_deployment = None if mode == "local" else mpi_deployment(plan)
+        if mode == "mpi":
+            with self._hierarchical_start_cv:
+                self._configure_owned_mpi_locked(python_executable=config.get("mpi_python_executable"))
+        elif mode == "local" and node.level >= 4:
+            for child in plan.workers:
+                inner = Worker.__new__(Worker)
+                inner._initialize_plan(child, mode)
+                self._attach_local_worker(inner)
+
+    def _initialize(  # noqa: PLR0915 -- one owner state for every Worker
+        self, level: int, config: dict[str, Any], disable_pgo: bool, plan: WorkerPlan | None = None
+    ) -> None:
+        self._worker_plan = plan
+        if disable_pgo and (
+            (plan is None and level not in (2, 3))
+            or config.get("platform") not in ("a5", "a5sim")
+            or config.get("runtime") != "host_build_graph"
+        ):
+            scope = "declared tree" if plan else "Worker at level 2 or 3"
+            raise ValueError(f"disable_pgo=True requires an A5 host_build_graph {scope}")
+        self._disable_pgo = disable_pgo
         self.level = level
         self._delegated_control_path = _format_worker_path(int(level))
         self._delegated_session_fatal: BaseException | None = None
@@ -6886,24 +6983,6 @@ class Worker:
         self._host_group_mutex = threading.RLock()
         self._host_group_teardown_thread: int | None = None
         self._owned_mpi_launch: _WorkerMpiLaunch | None = None
-        self._use_default_l3_mpi = (
-            level == 3
-            and sys.platform == "linux"
-            and l2_transport is None
-            and bool(
-                self._config.get("device_ids")
-                or (self._config.get("platform") and (self._subworker_placement or self._config.get("num_sub_workers")))
-            )
-            and self._config.get("platform", "a2a3") in ("a2a3", "a2a3sim")
-            and self._config.get("runtime", "tensormap_and_ringbuffer")
-            in ("tensormap_and_ringbuffer", "host_build_graph")
-        )
-        if self._use_default_l3_mpi:
-            self._config.setdefault("platform", "a2a3")
-            self._config.setdefault("runtime", "tensormap_and_ringbuffer")
-        if explicit_mpi or self._l4_mpi_deployment is not None:
-            with self._hierarchical_start_cv:
-                self._configure_owned_mpi_locked(controller_host, device_ips, mpi_python_executable)
 
     def _configure_owned_mpi_locked(
         self,
@@ -6913,8 +6992,10 @@ class Worker:
     ) -> None:
         config = self._config.copy()
         config.setdefault("startup_timeout_s", self._startup_timeout_s)
-        if self._l4_mpi_deployment is not None:
-            platform = self._l4_mpi_deployment["controller_platform"]
+        if self._mpi_deployment is not None:
+            if self._worker_plan is not None:
+                config.update(device_ids=(), global_device_ranks=())
+            platform = self._mpi_deployment["controller_platform"]
             if platform in ("a5", "a5sim"):
                 if not supports_direct_mpi(platform, config.get("runtime", "tensormap_and_ringbuffer")):
                     raise ValueError("A5 Direct MPI requires tensormap_and_ringbuffer")
@@ -6927,7 +7008,7 @@ class Worker:
             device_ips,
             subworkers=self._subworker_placement,
             python_executable=python_executable,
-            l4_deployment=self._l4_mpi_deployment,
+            deployment=self._mpi_deployment,
         )
         previous_config, self._config = self._config, config
         try:
@@ -7083,7 +7164,7 @@ class Worker:
 
     def _check_mpi_controller_children(self) -> None:
         local_subworkers = (
-            self._config.get("num_sub_workers", 0) and self._l4_mpi_deployment is None and not self._mpi_subworker_specs
+            self._config.get("num_sub_workers", 0) and self._mpi_deployment is None and not self._mpi_subworker_specs
         )
         if local_subworkers or self._config.get("device_ids") or self._next_level_workers:
             raise ValueError("direct MPI controller cannot have local child workers; configure them on executor ranks")
@@ -9758,7 +9839,9 @@ class Worker:
         child process (so the child's own children are forked in the right
         process tree). Returns this child's stable NEXT_LEVEL worker id.
         """
-        if self._l4_mpi_deployment is not None:
+        if self._worker_plan is not None or worker._worker_plan is not None:
+            raise ValueError("a declared Worker tree is fixed and cannot be attached or extended with add_worker()")
+        if self._mpi_deployment is not None:
             raise ValueError("deployment already declares all L4 children")
         if self.level < 4:
             raise RuntimeError("Worker.add_worker() requires level >= 4")
@@ -9783,12 +9866,15 @@ class Worker:
                 raise RuntimeError("Child worker must be NEW (not started/failed/closed) before add_worker()")
             if worker._topology_parent is not None:
                 raise RuntimeError("Child worker is already attached to another parent")
-            worker_id = self._allocate_next_level_worker_id()
-            worker._topology_parent = self
-            worker._topology_worker_id = worker_id
-            self._next_level_workers.append(worker)
-            self._next_level_worker_ids.append(worker_id)
-            return worker_id
+            return self._attach_local_worker(worker)
+
+    def _attach_local_worker(self, worker: Worker) -> int:
+        worker_id = self._allocate_next_level_worker_id()
+        worker._topology_parent = self
+        worker._topology_worker_id = worker_id
+        self._next_level_workers.append(worker)
+        self._next_level_worker_ids.append(worker_id)
+        return worker_id
 
     def _assign_shm_namespace(self, used_prefixes: set[str] | None = None) -> set[str]:
         """Assign one root-visible mailbox token to every Worker in this tree."""
@@ -9891,10 +9977,15 @@ class Worker:
         topology = self._mpi_direct_session.topology
         expected = RuntimeEnvFields.from_env(runtime_env)
         defaults = RuntimeEnvFields.from_env(RuntimeEnv())
-        for spec in self._mpi_direct_worker_specs:
-            for owner in (spec, *topology.children_of(spec.rank)):
+
+        def check_subtree(parent_rank: int) -> None:
+            for owner in topology.children_of(parent_rank):
                 if owner.device_ids and (owner.runtime_env or defaults) != expected:
                     raise ValueError(f"set runtime_env in executor_ranks for MPI rank {owner.rank} before launch")
+                if owner.level >= 3:
+                    check_subtree(owner.rank)
+
+        check_subtree(self._mpi_direct_session.parent_rank)
 
     def init(  # noqa: PLR0912, PLR0915
         self,
@@ -9964,6 +10055,7 @@ class Worker:
                 raise RuntimeError("Worker is closed; create a new Worker")
             if self._topology_parent is not None and _startup_deadline is None:
                 raise RuntimeError("Worker.init(): a Worker attached as a child is initialized by its parent")
+            own_deadline = _monotonic() + self._startup_timeout_s
             if self._use_default_l3_mpi and self._mpi_direct_session is None and _startup_deadline is None:
                 self._configure_owned_mpi_locked()
             # Reject an initial callable that can never run before any startup
@@ -9988,18 +10080,14 @@ class Worker:
             if bytes(self._buffer_identity_allocator.owner_instance_id) != self._owner_instance_id:
                 raise RuntimeError("Worker buffer identity allocator is not bound to the HOST owner nonce")
             self._lifecycle = _Lifecycle.INITIALIZING
-            if self.level >= 3:
-                self._is_startup_root = _startup_deadline is None
-                own_deadline = _monotonic() + self._startup_timeout_s
-                # A recursive descendant caps its own timeout at the parent's
-                # remaining budget so the whole tree fits one startup_timeout_s.
-                self._startup_deadline = (
-                    own_deadline if _startup_deadline is None else min(_startup_deadline, own_deadline)
-                )
+            self._is_startup_root = _startup_deadline is None
+            self._startup_deadline = own_deadline if _startup_deadline is None else min(_startup_deadline, own_deadline)
             self._hierarchical_start_cv.notify_all()
 
         group_directory = None
         try:
+            if _monotonic() >= self._startup_deadline:
+                raise RuntimeError("Worker startup deadline exceeded before initialization")
             if self.level == 2:
                 self._init_level2(**init_options)
             elif self.level >= 3:
@@ -10027,8 +10115,8 @@ class Worker:
                     raise InitCancelled("Direct MPI session is unavailable before READY")
                 # The root deadline covers every descendant. Check it while
                 # holding the same lifecycle lock that publishes READY.
-                if self.level >= 3 and _monotonic() >= self._startup_deadline:
-                    raise RuntimeError("hierarchical startup: startup deadline exceeded before READY")
+                if _monotonic() >= self._startup_deadline:
+                    raise RuntimeError("Worker startup deadline exceeded before READY")
                 if self._cancel_token:
                     raise InitCancelled("init cancelled by close() before READY commit")
                 self._device_group_directory = group_directory
@@ -10689,6 +10777,15 @@ class Worker:
         child that hangs past it aborts the epoch. A failure raises
         ``RuntimeError`` — the caller rolls back the whole startup epoch.
         """
+
+        def label(slot: int) -> str:
+            plan = self._worker_plan
+            if plan is None:
+                return f"{kind} worker {slot} (pid {pids[slot]})"
+            child = (plan.subworkers if kind == "sub" else plan.workers)[slot]
+            name = f"{child.topology.name!r} " if child.topology.name else ""
+            return f"{kind} worker {name}id={child.child_id} (pid {pids[slot]})"
+
         pending = list(range(len(shms)))
         while pending:
             still_pending = []
@@ -10702,37 +10799,28 @@ class Worker:
                     self._startup_ready_pids.add(pids[i])
                     continue
                 if state == _INIT_FAILED:
-                    raise RuntimeError(f"{kind} worker {i} (pid {pids[i]}) failed during init: {_read_error_msg(buf)}")
+                    raise RuntimeError(f"{label(i)} failed during init: {_read_error_msg(buf)}")
                 try:
                     wpid, status = os.waitpid(pids[i], os.WNOHANG)
                 except ChildProcessError:
                     self._startup_reaped_pids.add(pids[i])
                     if _mailbox_load_i32(addr) == _INIT_FAILED:
-                        raise RuntimeError(
-                            f"{kind} worker {i} (pid {pids[i]}) failed during init: {_read_error_msg(buf)}"
-                        ) from None
-                    raise RuntimeError(
-                        f"{kind} worker {i} (pid {pids[i]}) exited during init before signalling ready"
-                    ) from None
+                        raise RuntimeError(f"{label(i)} failed during init: {_read_error_msg(buf)}") from None
+                    raise RuntimeError(f"{label(i)} exited during init before signalling ready") from None
                 if wpid != 0:
                     self._startup_reaped_pids.add(pids[i])
                     if _mailbox_load_i32(addr) == _INIT_FAILED:
-                        raise RuntimeError(
-                            f"{kind} worker {i} (pid {pids[i]}) failed during init: {_read_error_msg(buf)}"
-                        )
-                    raise RuntimeError(
-                        f"{kind} worker {i} (pid {pids[i]}) exited during init "
-                        f"before signalling ready (wait status {status})"
-                    )
+                        raise RuntimeError(f"{label(i)} failed during init: {_read_error_msg(buf)}")
+                    raise RuntimeError(f"{label(i)} exited during init before signalling ready (wait status {status})")
                 still_pending.append(i)
             pending = still_pending
             if pending:
                 if self._cancel_token:
                     raise InitCancelled(f"{kind} worker readiness wait cancelled by close()")
                 if _monotonic() > deadline:
+                    waiting = ", ".join(label(i) for i in pending)
                     raise RuntimeError(
-                        f"{kind} worker(s) {pending} did not become ready within "
-                        f"{self._startup_timeout_s}s (startup deadline exceeded)"
+                        f"{waiting} did not become ready within {self._startup_timeout_s}s (startup deadline exceeded)"
                     )
                 _sleep(_STARTUP_POLL_INTERVAL_S)
 

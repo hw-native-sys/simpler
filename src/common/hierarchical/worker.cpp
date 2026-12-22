@@ -185,8 +185,8 @@ void Worker::add_remote_l3_mpi(
 ) {
     if (initialized_) throw std::runtime_error("Worker: add_remote_l3_mpi after init");
     const bool subworker = remote_worker_level == 0;
-    if (!subworker && remote_worker_level != 2 && remote_worker_level != 3) {
-        throw std::invalid_argument("MPI executor must be an L2, L3 or CPU SubWorker");
+    if (!subworker && (remote_worker_level < 2 || remote_worker_level > 5 || remote_worker_level + 1 != level_)) {
+        throw std::invalid_argument("MPI executor must be a direct child at L2 through L5 or a CPU SubWorker");
     }
     const auto kind = subworker                ? WorkerEndpointKind::MPI_SUB :
                       remote_worker_level == 2 ? WorkerEndpointKind::REMOTE_L2 :

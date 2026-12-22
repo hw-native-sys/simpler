@@ -235,7 +235,7 @@ def test_controller_worker_installs_initial_registry(monkeypatch):
     from simpler import worker as worker_mod
 
     context = object.__new__(runtime.MpiDirectControllerContext)
-    context.topology = SimpleNamespace(controller_level=4)
+    context.topology = topology()
     context._startup_record = {"parameters": {"x": 1}, "inner_l3_worker": []}
     context.startup_registry = {}
     context.attach = Mock()
@@ -506,7 +506,7 @@ def test_controller_registry_uses_requested_worker_descriptor_context(monkeypatc
     from simpler import worker as worker_mod
 
     context = object.__new__(runtime.MpiDirectControllerContext)
-    context.topology = SimpleNamespace(controller_level=4)
+    context.topology = topology()
     context._startup_record = {"inner_l3_worker": [], **stale_context}
     context.attach = Mock()
     worker = object()
@@ -519,3 +519,47 @@ def test_controller_registry_uses_requested_worker_descriptor_context(monkeypatc
     assert captured[0]["platform"] == "a2a3sim"
     assert captured[0]["runtime"] == "host_build_graph"
     assert context._startup_record == {"inner_l3_worker": [], **stale_context}
+
+
+@pytest.mark.parametrize("after_port", [False, True])
+def test_application_disconnect_before_join_drains_prepared_scheduler(after_port):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from simpler.mpi_direct_protocol import _gate_recv, _gate_send
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    controller, supervisor_socket = socket.socketpair()
+    joined = threading.Event()
+    cleaned = threading.Event()
+
+    def join(port):
+        assert port == "test-port"
+        joined.set()
+
+    def cleanup():
+        cleaned.set()
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as pool, supervisor_socket, controller:
+        gate = pool.submit(
+            supervisor._startup_gate,
+            replace(topology(), session_timeout_s=5),
+            "secret",
+            listener,
+            Mock(poll=lambda: None),
+            {},
+            external=(supervisor_socket, {}),
+        )
+        rank = pool.submit(runtime._pre_mpi_gate, *listener.getsockname(), "secret", 1, 10, join=join, cleanup=cleanup)
+        assert _gate_recv(controller, time.monotonic() + 5)["state"] == "prepared"
+        if after_port:
+            _gate_send(controller, {"mpi_port": "test-port"})
+            assert joined.wait(5)
+        controller.close()
+        with pytest.raises(ConnectionError):
+            gate.result(timeout=6)
+        assert cleaned.is_set()
+        with pytest.raises(RuntimeError, match="peer closed"):
+            rank.result(timeout=5)

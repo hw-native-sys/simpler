@@ -27,9 +27,24 @@ from simpler_setup import KernelCompiler, SceneTestCase, scene_test
 Use `from simpler import WorkerSpec, WorkerTopology` to declare a tree and
 inspect the `WorkerTopology` returned by `spec.resolve()`. See
 [Worker topology](../../worker-topology.md) for placement, IDs and examples.
-Resolution is independent of the `Worker` execution API below.
+Passing the declaration to `Worker` makes the resolved tree available as
+`worker.topology` before `init()`. The original declaration is `worker.spec`.
 
 ## `Worker`
+
+```python
+Worker(spec, *, platform="a2a3", runtime="tensormap_and_ringbuffer",
+       transport="auto", startup_timeout_s=120, session_timeout_s=30,
+       disable_pgo=False, collect_across_runs=None, comm_profile=None,
+       startup_hook=None, startup_artifacts=(), **config)
+```
+
+A `WorkerSpec` declares every child, device, logical ID and host. Pass only
+execution settings at the root. See [starting a tree](../../worker-topology.md#start-and-close-a-tree)
+for transport selection, configuration inheritance and MPI preparation.
+Use `init()` to start the entire tree. Use `close()` or a `with` block for teardown.
+
+The level-based constructor takes placement arguments directly.
 
 ```python
 Worker(level: int, *, device_ips=None, subworker_ids=None, subworker_ips=None, deployment=None, disable_pgo=False, **config)
