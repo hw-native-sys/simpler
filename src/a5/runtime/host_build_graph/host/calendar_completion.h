@@ -41,7 +41,6 @@ public:
 
     bool append_phase(const CalendarPhase &phase, uint32_t body_base, const std::vector<bool> &skip_counter) {
         if (phase.tasks.empty() || phase.task_ids.size() != phase.tasks.size() ||
-            phase.fanins.size() != phase.tasks.size() ||
             (!skip_counter.empty() && skip_counter.size() != phase.tasks.size()))
             return false;
         available_.resize(chains_.size());
@@ -52,7 +51,7 @@ public:
             const auto &shape = phase.tasks[task];
             if (shape.block_num <= 0 || shape.subtask_count <= 0 || phase.task_ids[task] > UINT32_MAX - body_base)
                 return false;
-            for (int32_t pred : phase.fanins[task])
+            for (int32_t pred : phase.fanins(task))
                 if (pred < 0 || static_cast<uint32_t>(pred) >= task) return false;
             if (!skip_counter.empty() && skip_counter[task]) continue;
             const uint64_t credits = uint64_t{static_cast<uint32_t>(shape.block_num)} * shape.subtask_count;
@@ -90,7 +89,7 @@ private:
             visited[predecessor] = task;
             pending.push(predecessor);
         };
-        for (int32_t predecessor : phase.fanins[task])
+        for (int32_t predecessor : phase.fanins(task))
             enqueue(static_cast<uint32_t>(predecessor));
         size_t edge_budget = 256;
         while (!pending.empty()) {
@@ -98,7 +97,7 @@ private:
             pending.pop();
             const uint32_t slot = slots[ancestor];
             if (slot != UINT32_MAX && chains_[slot].tip == ancestor && fits(slot, credits, deferred)) return slot;
-            const auto &row = phase.fanins[ancestor];
+            const auto row = phase.fanins(ancestor);
             if (row.size() > edge_budget) continue;
             edge_budget -= row.size();
             for (int32_t predecessor : row)

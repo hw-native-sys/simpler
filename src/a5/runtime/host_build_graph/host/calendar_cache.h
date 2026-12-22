@@ -699,7 +699,7 @@ inline void copy_calendar_phase_deep(const CalendarPhase &source, CalendarPhase 
     dest.allow_cross_group_handoffs = source.allow_cross_group_handoffs;
     dest.task_ids = source.task_ids;
     dest.tasks = source.tasks;
-    dest.fanins = source.fanins;
+    dest.fanin_storage = source.fanin_storage;
     calendar_phase_detail::bind_fanins(dest);
     dest.skeleton_task_count = dest.tasks.size();
     dest.materialized = true;

@@ -230,8 +230,7 @@ bool prepare_range_templates(
         if (recorded_reusable.insert(tmpl.get()).second) reusable_templates->push_back(tmpl);
     };
     for (const auto &input : inputs) {
-        if (!input.phase || !input.plan || input.plan->plan_uid == 0 ||
-            input.phase->fanins.size() != input.phase->tasks.size() ||
+        if (!input.phase || !input.plan || input.plan->plan_uid == 0 || !input.phase->materialized ||
             input.phase->task_ids.size() != input.phase->tasks.size()) {
             return false;
         }
@@ -337,8 +336,7 @@ bool assemble_range_calendar(
                 if (rows_offset == 0) return false;
                 layout = &source.layout;
             } else {
-                if (input.phase->fanins.size() != input.phase->tasks.size() ||
-                    input.phase->task_ids.size() != input.phase->tasks.size()) {
+                if (!input.phase->materialized || input.phase->task_ids.size() != input.phase->tasks.size()) {
                     return false;
                 }
                 CachedRangeCalendar::PhaseTemplateKey key =
