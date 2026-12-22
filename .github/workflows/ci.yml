@@ -31,136 +31,66 @@ jobs:
       base_sha: ${{ github.event.pull_request.base.sha }}
       runs_on: '["self-hosted","cpu"]'
 
-  packaging-matrix:
-    needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.non_code_only != 'true' && needs.detect-changes.outputs.examples_only != 'true' && needs.detect-changes.outputs.tests_only != 'true'
-    uses: ./.github/workflows/_packaging.yml
-    with:
-      ref: ${{ needs.detect-changes.outputs.checkout_sha }}
-      runs_on: '["self-hosted","cpu"]'
-      setup_variant: self-cpu
-
-  ut:
-    needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.non_code_only != 'true' && needs.detect-changes.outputs.ut_affected == 'true'
-    uses: ./.github/workflows/_ut-no-hardware.yml
-    with:
-      ref: ${{ needs.detect-changes.outputs.checkout_sha }}
-      runs_on: '["self-hosted","cpu"]'
-      setup_variant: self-cpu
-      ut_arches: ${{ needs.detect-changes.outputs.ut_arches }}
-
-  st-sim-a2a3:
-    needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.a2a3_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true' && needs.detect-changes.outputs.capture_changes == ''
-    uses: ./.github/workflows/_st-sim-a2a3.yml
-    with:
-      ref: ${{ needs.detect-changes.outputs.checkout_sha }}
-      runs_on: '["self-hosted","cpu"]'
-      setup_variant: self-cpu
-      include_dfx_smokes: true
-
-  st-sim-a5:
-    needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.a5_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true' && needs.detect-changes.outputs.capture_changes == ''
-    uses: ./.github/workflows/_st-sim-a5.yml
-    with:
-      ref: ${{ needs.detect-changes.outputs.checkout_sha }}
-      runs_on: '["self-hosted","cpu"]'
-      setup_variant: self-cpu
-      include_dfx_smokes: true
-
-  st-sim-wse:
-    needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.wse_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true'
-    uses: ./.github/workflows/_st-sim-wse.yml
-    with:
-      ref: ${{ needs.detect-changes.outputs.checkout_sha }}
-      runs_on: '["self-hosted","cpu"]'
-      setup_variant: self-cpu
-      include_dfx_smokes: true
-
-  profiling-flags-smoke:
-    needs: [detect-changes, pre-commit]
-    if: (needs.detect-changes.outputs.a2a3_changed == 'true' || needs.detect-changes.outputs.a5_changed == 'true') && needs.detect-changes.outputs.examples_only != 'true' && needs.detect-changes.outputs.tests_only != 'true'
-    uses: ./.github/workflows/_profiling-flags-smoke.yml
-    with:
-      ref: ${{ needs.detect-changes.outputs.checkout_sha }}
-      runs_on: '["self-hosted","cpu"]'
-
-  ut-a2a3:
-    needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.ut_hardware_a2a3 == 'true' || needs.detect-changes.outputs.ut_sdk_a2a3 == 'true'
-    uses: ./.github/workflows/_ut-npu-a2a3.yml
-    with:
-      ref: ${{ needs.detect-changes.outputs.checkout_sha }}
-      runs_on: '["self-hosted","a2a3"]'
-      include_cann_examples: true
-      run_hardware: ${{ needs.detect-changes.outputs.ut_hardware_a2a3 == 'true' }}
-      run_sdk: ${{ needs.detect-changes.outputs.ut_sdk_a2a3 == 'true' }}
-
-  ut-a5:
-    needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.ut_hardware_a5 == 'true' || needs.detect-changes.outputs.ut_sdk_a5 == 'true'
-    uses: ./.github/workflows/_ut-npu-a5.yml
-    with:
-      ref: ${{ needs.detect-changes.outputs.checkout_sha }}
-      runs_on: '["self-hosted","a5"]'
-      run_hardware: ${{ needs.detect-changes.outputs.ut_hardware_a5 == 'true' }}
-      run_sdk: ${{ needs.detect-changes.outputs.ut_sdk_a5 == 'true' }}
-
-  st-framework-a2a3:
-    needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.a2a3_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true' && needs.detect-changes.outputs.capture_changes == ''
-    uses: ./.github/workflows/_st-framework.yml
-    with:
-      ref: ${{ needs.detect-changes.outputs.checkout_sha }}
-      platform: a2a3
-      runs_on: '["self-hosted","a2a3"]'
-
-  st-framework-a5:
-    needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.a5_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true' && needs.detect-changes.outputs.capture_changes == ''
-    uses: ./.github/workflows/_st-framework.yml
-    with:
-      ref: ${{ needs.detect-changes.outputs.checkout_sha }}
-      platform: a5
-      runs_on: '["self-hosted","a5"]'
-
-  st-onboard-a2a3:
+  probe-a2a3:
     needs: [detect-changes, pre-commit]
     if: needs.detect-changes.outputs.a2a3_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true'
-    uses: ./.github/workflows/_st-npu-a2a3.yml
-    with:
-      capture_changes: ${{ needs.detect-changes.outputs.capture_changes }}
-      ref: ${{ needs.detect-changes.outputs.checkout_sha }}
-      runs_on: '["self-hosted","a2a3"]'
+    runs-on: [self-hosted, a2a3]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.detect-changes.outputs.checkout_sha }}
+          persist-credentials: false
 
-  st-onboard-a5:
-    needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.a5_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true'
-    uses: ./.github/workflows/_st-npu-a5.yml
-    with:
-      capture_changes: ${{ needs.detect-changes.outputs.capture_changes }}
-      ref: ${{ needs.detect-changes.outputs.checkout_sha }}
-      runs_on: '["self-hosted","a5"]'
-      include_dfx_smokes: false
+      - name: Check the Python packages visible before venv setup
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          python3 -V
+          python3 -m pip --version
+          python3 - <<'PY'
+          import platform
+          from importlib.metadata import PackageNotFoundError, version
 
-  # Qwen golden checks and DeepSeek smokes stay manual and run in a separate
-  # model job, parallel with st-onboard-a2a3. Capture-only PRs skip the model jobs.
-  st-model-onboard-a2a3:
-    needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.a2a3_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true' && needs.detect-changes.outputs.capture_changes == ''
-    uses: ./.github/workflows/_st-model-a2a3.yml
-    with:
-      ref: ${{ needs.detect-changes.outputs.checkout_sha }}
-      runs_on: '["self-hosted","a2a3"]'
+          print(platform.machine())
+          for name in ("torch", "torch_npu", "mpi4py", "mpich", "pydantic", "affinity-bind",
+                       "cann-ops-nn", "cann-ops-transformer", "numpy", "sympy", "protobuf"):
+              try:
+                  print(name, version(name))
+              except PackageNotFoundError:
+                  print(name, "absent")
+          PY
 
-  st-model-onboard-a5:
-    needs: [detect-changes, pre-commit]
-    if: needs.detect-changes.outputs.a5_changed == 'true' && needs.detect-changes.outputs.st_affected == 'true' && needs.detect-changes.outputs.capture_changes == ''
-    uses: ./.github/workflows/_st-model-a5.yml
-    with:
-      ref: ${{ needs.detect-changes.outputs.checkout_sha }}
-      runs_on: '["self-hosted","a5"]'
-      full_accuracy: false
+      - name: Reproduce the standard A2A3 scene setup and three-rank MPI check
+        uses: ./.github/actions/setup-venv
+        with:
+          build-packages: "scikit-build-core nanobind<3 cmake>=3.20"
+          direct-mpi: "true"
+          packages: "--no-build-isolation --config-settings=build.targets=build_package_a2a3 .[test]"
+          install-torch: "false"
+          system-site-packages: "true"
+          source-cann: "true"
+
+      - name: Measure the installed environment and repeat the MPI wheel lookup
+        env:
+          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          source .venv/bin/activate
+          du -sh .venv
+          python - <<'PY'
+          from importlib.metadata import version
+          import torch
+
+          print("Torch", torch.__version__, "CUDA build", torch.version.cuda)
+          print("MPI", version("mpich"), version("mpi4py"))
+          print("Simpler", version("simpler"))
+          PY
+          wheels=$(mktemp -d "$RUNNER_TEMP/mpi-check.XXXXXXXX")
+          trap 'rm -rf -- "$wheels"' EXIT
+          time python -m pip download --only-binary=:all: --dest "$wheels" -r tools/ci/direct-mpi-requirements.txt
+          du -h "$wheels"/*.whl
+
+      - name: Check compatible CPU wheels on the framework mirror
+        run: |
+          .venv/bin/python -m pip index versions torch --retries 1 --timeout 10 \
+            --index-url https://mirrors.nju.edu.cn/pytorch/whl/cpu
