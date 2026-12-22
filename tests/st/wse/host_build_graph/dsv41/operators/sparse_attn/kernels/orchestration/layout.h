@@ -15,8 +15,7 @@ constexpr uint64_t META = 0;
 constexpr uint64_t QUERY = 64;
 constexpr uint64_t ALL_STATS = QUERY + 64 * 512 * 2;
 constexpr uint64_t PARTIAL_O = ALL_STATS + 5 * 32 * 4;
-constexpr uint64_t KV_BLOCK = PARTIAL_O + 64 * 512 * 4;
-constexpr uint64_t GATHERED_O = KV_BLOCK + 128 * 512 * 2;
+constexpr uint64_t GATHERED_O = PARTIAL_O + 64 * 512 * 4;
 constexpr uint64_t OUTPUT = GATHERED_O + 16 * 512 * 4;
 constexpr uint64_t WORKSPACE_BYTES = OUTPUT + 32 * 512 * 2;
 constexpr unsigned FIELDS = 11;
@@ -28,6 +27,6 @@ constexpr uint64_t REUSE = 1ull << 40;
 constexpr uint64_t DYNAMIC_COUNTS = 1ull << 41;
 // Reuse the two device-local Scan IDs after their last consumer has drained.
 constexpr unsigned PAIR_GROUP = 0;
-static_assert(ALL_STATS == 65600 && PARTIAL_O == 66240 && KV_BLOCK == 197312);
-static_assert(GATHERED_O == 328384 && OUTPUT == 361152 && WORKSPACE_BYTES == 393920);
+static_assert(ALL_STATS == 65600 && PARTIAL_O == 66240);
+static_assert(GATHERED_O == 197312 && OUTPUT == 230080 && WORKSPACE_BYTES == 262848);
 }  // namespace sparse_attn_layout

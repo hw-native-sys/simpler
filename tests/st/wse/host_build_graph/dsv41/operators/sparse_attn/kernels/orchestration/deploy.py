@@ -27,7 +27,6 @@ from .layout import (
     ALL_STATS,
     FIELDS,
     GATHERED_O,
-    KV_BLOCK,
     MASK_BYTES,
     OUTPUT,
     PAGED_FIELDS,
@@ -231,7 +230,7 @@ def _plan(batch, inputs, device_ids, cores):
     return plans, sizes, query, cache, sink
 
 
-def _workspace(batch, field, valid, initialized, *, compact, root):
+def _workspace(batch, field, initialized, *, compact, root):
     if compact:
         for pe in range(4):
             start = QUERY + pe * 16384
@@ -239,16 +238,7 @@ def _workspace(batch, field, valid, initialized, *, compact, root):
             padding = field(start + 8192, (8192,))
             batch.input(padding, data=0)
             initialized.append(padding)
-    batch.workspace(field(ALL_STATS, (KV_BLOCK - ALL_STATS,)))
-    # Only decoded rows are overwritten. Static holes stay zero across replays.
-    edges = [0, *(np.flatnonzero(valid[1:] != valid[:-1]) + 1).tolist(), 128]
-    for first, last in zip(edges[:-1], edges[1:], strict=True):
-        segment = field(KV_BLOCK + first * 1024, ((last - first) * 1024,))
-        if valid[first]:
-            batch.workspace(segment)
-        else:
-            batch.input(segment, data=0)
-            initialized.append(segment)
+    batch.workspace(field(ALL_STATS, (GATHERED_O - ALL_STATS,)))
     if root:
         batch.output(field(GATHERED_O, (WORKSPACE_BYTES - GATHERED_O,)))
 
@@ -332,7 +322,7 @@ def prepare(batch, inputs, *, device_ids, group_id, placement):
             q_tensor = q.tensor
         valid = np.zeros(128, bool)
         valid[: len(positions)] = positions >= 0
-        _workspace(batch, field, valid, initialized, compact=q is not None, root=not lane)
+        _workspace(batch, field, initialized, compact=q is not None, root=not lane)
         static(end + SINK_BYTES, np.where(valid, 0.0, -np.inf).astype("<f4"), DataType.FLOAT32)
         if w is None:
             pool_tensor = (

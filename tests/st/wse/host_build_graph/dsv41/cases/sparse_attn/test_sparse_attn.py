@@ -6,14 +6,15 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""The three original sparse-attention cases on the native four-Device topology."""
+"""Sparse attention on four Devices, including a remapped run with bounded SRAM."""
 
 import json
+from contextlib import ExitStack
 
 import numpy as np
 import pytest
 from simpler import Worker
-from simpler.task_interface import CallConfig
+from simpler.task_interface import CallConfig, DataType
 
 from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import invoke, measure_initialization
 from tests.st.wse.host_build_graph.dsv41.common.deployment import FA_GROUPS
@@ -50,13 +51,19 @@ def test_sparse_attn(request, case, remap, tmp_path, st_platform, st_device_ids,
     worker = Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
     )
-    try:
+    with ExitStack() as cleanup:
+        cleanup.callback(worker.close)
         worker.init()
         for child in range(4):
             memory = worker.device_memory(worker_id=child)
             assert memory.get_base_addr(coreid=29).nbytes > 0
             with pytest.raises((ValueError, RuntimeError, IndexError)):
                 memory.get_base_addr(coreid=30)
+            if remap:
+                # Leave only the final 326 KiB for the attention frame and its static inputs.
+                prefix = memory.get_base_addr(coreid=0).nbytes - 326 * 1024
+                reserved = memory.alloc_local(range(30), shape=(prefix,), dtype=DataType.UINT8)
+                cleanup.callback(memory.free_local, reserved)
 
         handle = worker.register(program.build_program(tmp_path / "build"))
 
@@ -126,11 +133,13 @@ def test_sparse_attn(request, case, remap, tmp_path, st_platform, st_device_ids,
         changed = golden.make_inputs(case)
         changed["q"].data *= -1
         changed["window_slots"].data[:, ::3] = -1
+        if case == "hybrid640":
+            # Empty interior shards still contribute to every panel alongside live neighbors.
+            changed["window_slots"].data[0, 32:64] = -1
+            changed["cache_ids"].data[1, 64:96] = -1
         reference = golden.reference(changed)["attention"]
         actual = run(changed)["attention"]
         tolerance = None if case == "rounding_sink" else golden.SPARSE_ATTN
         verdict = golden.measure(actual, reference, tolerance)
         assert verdict["passed"], verdict
         worker.unregister(handle)
-    finally:
-        worker.close()

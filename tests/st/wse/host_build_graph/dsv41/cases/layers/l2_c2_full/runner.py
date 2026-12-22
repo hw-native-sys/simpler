@@ -450,12 +450,12 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3), resident=Fals
         if case == "l2_c2_full":
             edge = evidence["scan_attention"]
             assert edge["allocations"] == 212
-            assert sum(edge["reserved"].values()) == 27_742_720
-            assert max(edge["reserved"].values()) == 437_760
-            assert len(edge["stable"]) == 836
-            assert sum(edge["h2d"]["nbytes"].values()) == 13_130_304
-            assert len(edge["expected_writes"]) == 560
-            assert sum(row["nbytes"] for row in edge["expected_writes"]) == 14_356_488
+            assert sum(edge["reserved"].values()) == 17_256_960
+            assert max(edge["reserved"].values()) == 306_688
+            assert len(edge["stable"]) == 756
+            assert sum(edge["h2d"]["nbytes"].values()) == 2_775_616
+            assert len(edge["expected_writes"]) == 528
+            assert sum(row["nbytes"] for row in edge["expected_writes"]) == 14_225_416
             assert len(evidence["checks"]) == 118 and len(evidence["owner_storage"]) == 350
             assert sum(row["bytes"] for row in evidence["owner_storage"]) == 12_040_204
             roles = evidence["functional"]["retrieval"]

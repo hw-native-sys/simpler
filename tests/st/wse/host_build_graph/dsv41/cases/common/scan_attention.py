@@ -503,18 +503,11 @@ def _placement_cost(scan, sites, attention, requested, primary, *, pinned):
     return cost
 
 
-def _padding(ledger, ep, valid):
+def _attention_workspace(ledger, ep):
     ledger.runtime(ep, 65600, 197312 - 65600)
     for pe in range(4):
         ledger.runtime(ep, 64 + pe * 16384, 8192)
         assert ledger.static(ep, 64 + pe * 16384 + 8192, 8192, "padding") == bytes(8192)
-    edges = [0, *(np.flatnonzero(valid[1:] != valid[:-1]) + 1).tolist(), 128]
-    for first, last in zip(edges[:-1], edges[1:], strict=True):
-        if valid[first]:
-            ledger.runtime(ep, 197312 + 1024 * first, 1024 * (last - first))
-        else:
-            size = 1024 * (last - first)
-            assert ledger.static(ep, 197312 + 1024 * first, size, "padding") == bytes(size)
 
 
 def _window_binding(ledger, task, start, arena, lane, reader, extra, window_inputs, unique, original):
@@ -576,7 +569,7 @@ def _attention(binding, ledger, task, token, scan, sites, roles, inputs, request
         _tensor(task.tensor(start + 1), DataType.BFLOAT16, (32, 512), same=q)
         root = roles >> (20 + 3 * (2 * t + h)) & 7
         assert root < 5 and sites[5 * h + root] == external[0]
-        end = 393920 if lane == root else 328384
+        end = 262848 if lane == root else 197312
         extra = end + 640
         count = min(128, max(0, scan["count"] - 128 * (lane - 1))) if lane else 128
         active = bool(lane and count)
@@ -608,7 +601,7 @@ def _attention(binding, ledger, task, token, scan, sites, roles, inputs, request
         assert _bytes(worker, arena, end, 128) == np.asarray(inputs["sink"][32 * h : 32 * h + 32], "<f4").tobytes()
         valid = np.arange(128) < count if lane else original >= 0
         assert _bytes(worker, arena, end + 128, 512) == np.where(valid, 0.0, -np.inf).astype("<f4").tobytes()
-        _padding(ledger, arena, valid)
+        _attention_workspace(ledger, arena)
         workspace = _window_binding(
             ledger, task, start, arena, lane, reader, extra, (compact, default, remote), unique, original
         )
@@ -651,9 +644,9 @@ def _attention(binding, ledger, task, token, scan, sites, roles, inputs, request
             )
         )
         if root == lane:
-            ledger.runtime(arena, 328384, 393920 - 328384)
+            ledger.runtime(arena, 197312, 262848 - 197312)
             output = binding.stages["attention"].output_endpoints[2 * token + h]
-            assert _desc(output) == _desc(arena, 361152, 32768)
+            assert _desc(output) == _desc(arena, 230080, 32768)
             assert output.address.identity == arena.address.identity
             packed = binding.stages["wo_input"]["attention"][2 * token + h]
             _tensor(packed.tensor, DataType.BFLOAT16, (32, 512), same=output.tensor())

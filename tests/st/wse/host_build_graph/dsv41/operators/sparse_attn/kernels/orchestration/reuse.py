@@ -600,17 +600,10 @@ def fields(batch, inputs, devices, cores, memories, workspace, initialized, *, f
         plan["metadata"] = compact, compact, 1, words, slots, count, role, form
         static(0, np.asarray(plan["metadata"], "<u8"), DataType.UINT64)
         static(end, sink[32 * h : 32 * h + 32], DataType.FLOAT32)
-        valid = np.arange(128) < count if lane else plan["visible"] >= 0
         if not dynamic:
+            valid = np.arange(128) < count if lane else plan["visible"] >= 0
             static(end + SINK_BYTES, np.where(valid, 0.0, -np.inf).astype("<f4"), DataType.FLOAT32)
-        workspace(
-            batch,
-            field,
-            np.ones(128, bool) if dynamic else valid,
-            initialized,
-            compact=compact,
-            root=lane == plan["root"],
-        )
+        workspace(batch, field, initialized, compact=compact, root=lane == plan["root"])
         if compact:
             plan["query"] = plan["query"].tensor
         else:

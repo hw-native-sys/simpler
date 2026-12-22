@@ -223,7 +223,7 @@ def fields(batch, inputs, devices, cores, memories, workspace, initialized):
         end = WORKSPACE_BYTES if root else GATHERED_O
         count = plan["metadata"][5]
         valid = np.arange(128) < count if lane else plan["visible"] >= 0
-        workspace(batch, field, valid, initialized, compact=True, root=root)
+        workspace(batch, field, initialized, compact=True, root=root)
         static(0, np.array(plan["metadata"], "<u8"), DataType.UINT64)
         static(end, sink[32 * h : 32 * h + 32], DataType.FLOAT32)
         static(end + SINK_BYTES, np.where(valid, 0.0, -np.inf).astype("<f4"), DataType.FLOAT32)
