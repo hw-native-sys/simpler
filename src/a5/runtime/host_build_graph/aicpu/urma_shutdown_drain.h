@@ -53,7 +53,8 @@ UrmaDrainReport inspect_shutdown_urma_partition(
     int32_t part_count
 ) {
     UrmaDrainReport report{};
-    if (part_idx < 0 || part_count <= 0 || part_idx >= part_count) {
+    if (part_idx < 0 || part_count <= 0 || part_idx >= part_count ||
+        (control.urma.flags & ~URMA_RUN_BINDING_EXCLUSIVE_ROWS) != 0) {
         report.state = UrmaDrainState::FAILED;
         report.reason = UrmaDrainReason::BINDING;
         return report;
@@ -132,8 +133,9 @@ UrmaDrainReport inspect_shutdown_urma_partition(
                 }
                 return expired();
             };
-            const auto state =
-                comm::async::urma::scan_stopped_queues<true>(memory, binding, row, slice_expired, report);
+            const auto state = comm::async::urma::scan_stopped_queues<true>(
+                memory, binding, row, slice_expired, report, (control.urma.flags & URMA_RUN_BINDING_EXCLUSIVE_ROWS) != 0
+            );
             if (state == UrmaQueueState::READY || slice_done) break;
             if (state == UrmaQueueState::FAILED) {
                 report.state = UrmaDrainState::FAILED;

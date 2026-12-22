@@ -89,6 +89,8 @@ static_assert(std::is_trivially_copyable_v<PercounterCounter> && std::is_standar
 inline constexpr uint32_t PERCOUNTER_ASYNC_CAPACITY = MAX_COMPLETIONS_PER_TASK;
 static_assert(PERCOUNTER_ASYNC_CAPACITY <= 64);
 
+inline constexpr uint32_t PERCOUNTER_ASYNC_EXCLUSIVE_URMA_ROW = 1U;
+
 // One physical invocation can append at most one completion record.
 struct alignas(128) PercounterAsyncCompletion {
     uint64_t calendar_defer_owner;
@@ -97,10 +99,12 @@ struct alignas(128) PercounterAsyncCompletion {
     uint64_t completion_add_cmd;
     uint64_t calendar_sample;
     uint32_t urma_sender_plus_one;  // Source AIV; any lane may observe this record.
+    uint32_t flags;
     alignas(64) DeferredCompletionEntry entries[PERCOUNTER_ASYNC_CAPACITY];
 };
 static_assert(sizeof(PercounterAsyncCompletion) == 2176);
 static_assert(offsetof(PercounterAsyncCompletion, calendar_defer_owner) == 0);
+static_assert(offsetof(PercounterAsyncCompletion, flags) == 44);
 static_assert(offsetof(PercounterAsyncCompletion, urma_sender_plus_one) < 64);
 static_assert(
     std::is_trivially_copyable_v<PercounterAsyncCompletion> && std::is_standard_layout_v<PercounterAsyncCompletion>

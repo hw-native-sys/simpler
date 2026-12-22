@@ -420,6 +420,9 @@ __aicore__
     return !(barriers & CALENDAR_BARRIER_TAG_MASK) && !calendar_has_prefix(barriers, cube) && !peer_release;
 }
 
+inline constexpr uint32_t CALENDAR_MAY_DEFER = 1U;
+inline constexpr uint32_t CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW = 2U;
+
 struct CalendarExecutionExtra {
     uint32_t task_id;
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};

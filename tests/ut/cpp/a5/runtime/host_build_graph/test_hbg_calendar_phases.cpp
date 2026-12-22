@@ -121,6 +121,69 @@ TEST(CalendarPhases, OfflineCostsSeedOnlyTheMatchingBoundTasks) {
     }
 }
 
+TEST(CalendarPhases, ExclusiveQueuesRequireOneDeferredUsePerVectorWorker) {
+    const auto check = [](const std::vector<std::vector<int32_t>> &fanins, std::vector<uint32_t> blocks,
+                          std::vector<uint32_t> expected, bool barrier = false, bool predicated = false) {
+        auto tasks = cube_tasks(fanins);
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            if (blocks[i] == 0) continue;
+            if (blocks[i] == UINT32_MAX) {
+                tasks[i].active_mask = 0;
+                tasks[i].core_type_index = 1;
+                continue;
+            }
+            auto &task = tasks[i];
+            task.active_mask = 2;
+            task.core_type_index = 1;
+            task.block_num = blocks[i];
+            task.may_defer = true;
+            task.has_predicate = predicated;
+            task.sync_start = barrier;
+            task.barrier_resources_available = barrier;
+        }
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        auto plan = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phases[0].tasks, 1, {}, plan.get()));
+        CalendarCache cache;
+        const uint64_t outer_plan_uid = next_calendar_plan_uid();
+        std::shared_ptr<const RangeCalendarImage> first;
+        for (int pass = 0; pass < 2; ++pass) {
+            RangeCalendarImage owned;
+            std::shared_ptr<const RangeCalendarImage> cached;
+            ASSERT_TRUE(build_cached_range_calendar_shared(
+                {{&phases[0], plan, false}}, {}, tasks.size(), 1, &cached, &owned, nullptr, &cache, outer_plan_uid
+            ));
+            ASSERT_NE(cached, nullptr);
+            if (pass == 0) first = cached;
+            else EXPECT_EQ(cached, first);
+            const auto &image = *cached;
+            if (barrier) EXPECT_GT(image.barrier_count, 0U);
+            EXPECT_EQ(
+                image.exclusive_urma_task_count, std::count_if(expected.begin(), expected.end(), [](uint32_t flags) {
+                    return flags & CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
+                })
+            );
+            ASSERT_EQ(image.extras.size(), tasks.size());
+            for (const auto &patch : image.extras) {
+                const auto extra = image.load<CalendarExecutionExtra>(patch.offset);
+                EXPECT_EQ(extra.may_defer, expected[patch.global_task]) << patch.global_task;
+                EXPECT_EQ(extra.shared_predicate, predicated && blocks[patch.global_task] > 1);
+            }
+        }
+    };
+    check({{}}, {2}, {3});
+    check({{}}, {2}, {3}, false, true);
+    check({{}}, {3}, {1});
+    check({{}, {}}, {2, 2}, {1, 1});
+    check({{}, {0}, {1}}, {2, 0, 2}, {1, 0, 1});
+    check({{}, {0}, {1}}, {2, UINT32_MAX, 2}, {1, 0, 1});
+    check({{}, {}, {0, 1}}, {2, 2, 2}, {1, 1, 1});
+    check({{}, {0}}, {2, 2}, {1, 1}, true);
+    check({{}, {0}}, {2, 2}, {1, 1});
+    check({{}, {}, {}}, {1, 1, 1}, {1, 3, 1});
+}
+
 TEST(CalendarPhases, TimingTagsDoNotSelectCounterWaits) {
     const std::vector<std::vector<int32_t>> fanins(4);
     auto tasks = cube_tasks(fanins);

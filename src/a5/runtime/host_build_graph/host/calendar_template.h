@@ -31,12 +31,17 @@ namespace range_calendar_detail {
 
 enum class CompletionObserver : uint8_t { PhaseExit, DoneWait, BarrierOnly };
 
+inline bool deferred_vector_task(const TaskInput &task) {
+    return task.may_defer && !task.inline_completed && (task.active_mask & 6U) != 0;
+}
+
 struct RangeCalendarTemplate {
     uint32_t worker_count{0};
     std::vector<uint32_t> indexes;
     std::vector<CalendarRow> rows;
     std::vector<CalendarLocalJoin> joins;
     std::vector<std::array<uint32_t, 3>> binding_indexes;
+    std::vector<bool> shared_urma_rows;
     std::vector<bool> plain_workers;
     std::vector<bool> polls_task_fanins;
     std::vector<CompletionObserver> completion_observers;

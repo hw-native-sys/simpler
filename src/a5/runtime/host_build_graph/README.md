@@ -435,14 +435,15 @@ During Host publication, the calendar fills `PercounterControl::urma` with the
 run's URMA domain bindings. The table is empty when the run has no URMA domains.
 After all AICores prove retirement, the active AICPU threads partition and
 validate/repair the stopped URMA queue rows in parallel before the finalizer
-merges and publishes `PercounterControl::urma_drain`.
+merges their results and writes the report at `PercounterControl::urma_report_address`.
+The finalizer flushes the verdict before setting the report's `published` flag.
 
 The sending AIV reserves every target of a URMA request before posting its
 first WQE. Each target identifies the domain, the physical queue row, and the
 cumulative SQ basic-block and CQ entry counts. For `PER_PEER`, the row is
 `peer * rows_per_peer + session.qpIdxBase + jetty`. The calendar
 saves the submitting AIV with the group, so a successor on another core can
-check exactly those rows. Observers take a per-row claim while checking CQEs
+check exactly those rows. On shared rows observers take a claim while checking CQEs
 and advancing the SQ tail, CQ tail and CQ doorbell. A later target may retire
 first. When the earlier observer finds its target already reached, it leaves
 the queue counters in place and publishes its own completion credit.
@@ -452,12 +453,45 @@ defer. During a direct dependency wait or a non-summarized follower wait,
 a lane can probe the first missing CQE when its owned record has only one
 pending URMA condition left. A direct wait processes one input at a time.
 Fused helpers keep checking the shared threshold without a probe.
-The probe is read-only. After a failed lock attempt the lane checks the
+On shared rows the probe is read-only. After a failed lock attempt the lane checks the
 row owner before retrying. The lane periodically checks the CQ tail in case
 another observer has already retired and reused the slot, and revisits the
-registration list so other records can progress. Only the locked prefix
-check authorizes a completion credit. A paired follower still checks the
+registration list so other records can progress. A paired follower checks the
 local release before each probe.
+
+An AIV task qualifies for exclusive observation only when each vector
+worker it uses has a single deferred execution row in the phase. A second
+row disqualifies both tasks, even when ordered by a wait or barrier.
+A phase exit drains deferred sinks before SyncAll.
+Only a single URMA condition covering one outstanding CQE can use the
+exclusive probe. The sealed registration supplies the CQE sequence. The
+observer compares it with the CQ tail and checks the published SQ head
+against the registered block target. The issuing AIV can still hold the
+submission counter in its cache. The observer records the target and outstanding SQ span
+on the physical row before polling. It checks the CQE owner bit, status
+and final SQ block, then fences the doorbell and SQ tail before publishing
+the CQ tail to the external tail reader. A second fence covers the CQ tail
+and any timing sample before DONE. The observer clears the intent after
+DONE, before publishing settlement and arriving at SyncAll.
+
+When a different pending group takes over the probe, the observer clears
+and fences the displaced row's intent. The original group stays claimed.
+Its next visit checks the current queue targets again and may use the
+locked path if a later post has advanced them. A busy row or an immediately
+ready group leaves the current probe and its intent intact. If a direct
+or follower wait aborts while that probe is still pending, it clears the
+intent without publishing a completion credit. Shutdown can then inspect
+the full posted prefix, including any later submissions.
+
+After core retirement a nonzero exclusive span identifies an interrupted
+probe. The drain bounds each tail to its old or armed position and verifies
+the armed CQE against the saved target. It also verifies any later posted
+prefix before replaying the absolute writes in doorbell, SQ tail, CQ tail
+order. It replays the doorbell without reading its value, even when both
+tails wrap to zero. It refuses repair if the armed CQE may have been
+overwritten. Inconsistent counters for a later post on a verified row
+report `invalid-queue` and leave the intent intact.
+The run flag alone never authorizes repair of a row.
 
 For an independent multi-block consumer with multiple predecessors, the Host
 can assign the dependency checks to distinct consumer lanes. Each assigned lane

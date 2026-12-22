@@ -27,6 +27,7 @@
 #include "host/calendar_protocol_score.h"
 #include "host/calendar_image.h"
 #include "scheduler/argument_replicas.h"
+#include "scheduler/calendar_lane_assembly.h"
 #include "host/graph_template.h"
 
 namespace simpler::percounter {
@@ -47,6 +48,7 @@ void expect_same_image(const RangeCalendarImage &expected, const RangeCalendarIm
     EXPECT_EQ(expected.barrier_only_completion, actual.barrier_only_completion);
     EXPECT_EQ(expected.barrier_kinds_offset, actual.barrier_kinds_offset);
     EXPECT_EQ(expected.barrier_count, actual.barrier_count);
+    EXPECT_EQ(expected.exclusive_urma_task_count, actual.exclusive_urma_task_count);
     EXPECT_EQ(expected.sync_widths, actual.sync_widths);
     EXPECT_EQ(expected.fanin_slot_count, actual.fanin_slot_count);
     EXPECT_EQ(expected.uses_cluster_input_share, actual.uses_cluster_input_share);
@@ -181,6 +183,69 @@ protected:
         return matches.empty() ? nullptr : matches.front();
     }
 };
+
+TEST_F(RangeCalendarCacheTest, RepeatedGraphSinksDrainAtEachPhaseExit) {
+    BodyTaskShape sink{2, false, false, 1, 1};
+    sink.may_defer = true;
+    const int32_t offsets[]{0, 0};
+    ASSERT_EQ(
+        build_graph_template(&sink, 1, offsets, nullptr, 0, clusters * PLATFORM_CORES_PER_BLOCKDIM, &bodies[0]).status,
+        TemplateStatus::OK
+    );
+    rebuild_phases();
+    for (size_t i = 0; i < phases.size(); ++i) {
+        auto plan = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phases[i].tasks, clusters, {}, plan.get()));
+        inputs[i] = {&phases[i], plan, false};
+    }
+    std::shared_ptr<const RangeCalendarImage> retained;
+    for (int i = 0; i < 2; ++i) {
+        RangeCalendarImage image;
+        ASSERT_NO_FATAL_FAILURE(check_build(image));
+        ASSERT_EQ(cache.range_images.size(), 1U);
+        if (i == 0) retained = cache.range_images.front()->image;
+        ASSERT_TRUE(retained);
+        ASSERT_EQ(cache.range_images.front()->image, retained);
+        EXPECT_EQ(image.exclusive_urma_task_count, 2U);
+        unsigned sinks = 0;
+        for (const auto &extra : image.extras) {
+            if (!extra.graph_body) continue;
+            ++sinks;
+            EXPECT_EQ(
+                image.load<CalendarExecutionExtra>(extra.offset).may_defer,
+                CALENDAR_MAY_DEFER | CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW
+            );
+            EXPECT_FALSE(image.barrier_only_completion[extra.global_task]);
+            EXPECT_TRUE(std::any_of(image.waits.begin(), image.waits.end(), [&](const auto &wait) {
+                return wait.kind == RangeCalendarImage::WaitKind::COMPLETION && wait.index == extra.global_task;
+            }));
+        }
+        EXPECT_EQ(sinks, 2U);
+
+        const auto header = image.load<CalendarRangeHeader>(0);
+        image.bytes.resize(header.execution_bytes);
+        std::array<unsigned, 2> exits{};
+        for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
+            ASSERT_TRUE(assemble_calendar_lane(reinterpret_cast<uint8_t *>(image.bytes.data()), header, worker));
+            const auto lane = image.load<CalendarLane>(header.lanes_offset + worker * sizeof(CalendarLane));
+            for (uint32_t j = 0; j < lane.row_count; ++j) {
+                const auto row = image.load<CalendarExecutionRow>(lane.rows_offset + j * sizeof(CalendarExecutionRow));
+                if (!calendar_row_is_sync_all(row.flags) || row.wait_count == 0) continue;
+                ASSERT_GT(row.mix_delta, 0U);
+                const auto invocation = phases.at(row.mix_delta - 1).invocation;
+                if (invocation < 0) continue;
+                ++exits.at(invocation);
+                ASSERT_EQ(row.wait_count, 1U);
+                EXPECT_TRUE(std::any_of(image.waits.begin(), image.waits.end(), [&](const auto &wait) {
+                    return wait.offset == row.dispatch_and_barriers &&
+                           wait.kind == RangeCalendarImage::WaitKind::COMPLETION &&
+                           wait.index == outer_count + invocation;
+                }));
+            }
+        }
+        EXPECT_EQ(exits, (std::array<unsigned, 2>{1, 1}));
+    }
+}
 
 struct BindTables {
     PercounterControl control{};

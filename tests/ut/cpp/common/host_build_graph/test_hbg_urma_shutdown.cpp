@@ -93,6 +93,188 @@ TEST_F(HbgUrmaShutdown, RejectsMissingOrMisalignedLeaseReport) {
     EXPECT_EQ(report.state, UrmaDrainState::UNPROVEN);
 }
 
+TEST_F(HbgUrmaShutdown, RepairsEveryExclusiveWriteSubsetIncludingDoubleWrap) {
+    image.control.urma.flags = URMA_RUN_BINDING_EXCLUSIVE_ROWS;
+    for (uint32_t target : {1U, 0U}) {
+        for (unsigned subset = 0; subset < 8; ++subset) {
+            SCOPED_TRACE(subset);
+            sq_head = workspace.sq[1].submitted_cqes = target;
+            owners[1].exclusive_targets = (uint64_t{target} << 32) | target;
+            owners[1].exclusive_span = 1;
+            cqe[0][0] = 4;
+            cqe[3][0] = uint64_t{3} << 32;
+            cq_tail = (subset & 1) ? target : target - 1;
+            cq_db = (subset & 2) ? target : 99;
+            sq_tail = (subset & 4) ? target : target - 1;
+            ASSERT_EQ(finish().state, UrmaDrainState::READY);
+            EXPECT_EQ(
+                memory.writes,
+                (std::vector<uint64_t>{
+                    address(&cq_db), address(&sq_tail), address(&cq_tail), address(&owners[1].exclusive_span)
+                })
+            );
+            EXPECT_EQ(cq_tail, target);
+            EXPECT_EQ(cq_db, target);
+            EXPECT_EQ(sq_tail, target);
+            EXPECT_EQ(owners[1].exclusive_span, 0U);
+            memory.writes.clear();
+            EXPECT_EQ(finish().state, UrmaDrainState::READY);
+            EXPECT_TRUE(memory.writes.empty());
+        }
+    }
+}
+
+TEST_F(HbgUrmaShutdown, RechecksTheArmedBoundaryBeforeDrainingLaterPosts) {
+    image.control.urma.flags = URMA_RUN_BINDING_EXCLUSIVE_ROWS;
+    post();
+    owners[1].exclusive_targets = (uint64_t{1} << 32) | 1;
+    owners[1].exclusive_span = 1;
+    sq_head = workspace.sq[1].submitted_cqes = 2;
+    cqe[1][0] = (uint64_t{1} << 32) | 4;
+
+    // The second CQE cannot vouch for the first one.
+    cqe[0][0] = 4 | (7U << 16);
+    EXPECT_EQ(finish().reason, UrmaDrainReason::CQE_ERROR);
+    cqe[0][0] = 4;
+    cqe[1][0] = 0;
+    memory.cqe_reads = 0;
+    const auto late = inspect_shutdown_urma(image.control, true, memory, [&] {
+        return memory.cqe_reads >= 2;
+    });
+    EXPECT_EQ(late.state, UrmaDrainState::TIMED_OUT);
+    EXPECT_TRUE(memory.writes.empty());
+    EXPECT_EQ(owners[1].exclusive_span, 1U);
+
+    cqe[1][0] = (uint64_t{1} << 32) | 4;
+    ASSERT_EQ(finish().state, UrmaDrainState::READY);
+    EXPECT_EQ(sq_tail, 2U);
+    EXPECT_EQ(cq_tail, 2U);
+    EXPECT_EQ(cq_db, 2U);
+    EXPECT_EQ(owners[1].exclusive_span, 0U);
+}
+
+TEST_F(HbgUrmaShutdown, ExclusiveRecoveryRejectsAnOverwrittenSlotAndInvalidSuffix) {
+    image.control.urma.flags = URMA_RUN_BINDING_EXCLUSIVE_ROWS;
+    post();
+    owners[1].exclusive_targets = (uint64_t{1} << 32) | 1;
+    owners[1].exclusive_span = 1;
+    sq_tail = cq_tail = 1;
+    sq_head = workspace.sq[1].submitted_cqes = 5;
+    EXPECT_EQ(finish().reason, UrmaDrainReason::OWNER);
+    sq_head = workspace.sq[1].submitted_cqes = 2;
+    cqe[1][0] = (uint64_t{2} << 32) | 4;
+    EXPECT_EQ(finish().reason, UrmaDrainReason::CQE_PREFIX);
+    EXPECT_TRUE(memory.writes.empty());
+}
+
+TEST_F(HbgUrmaShutdown, RepairAuthorizationIsLocalToOnePhysicalRow) {
+    HbgUrmaShutdownQueueFixture other;
+    other.init();
+    struct Run {
+        PercounterControl control{};
+        UrmaRunBinding bindings[2]{};
+    } run{};
+    run.control.urma = {offsetof(Run, bindings), 2, URMA_RUN_BINDING_EXCLUSIVE_ROWS};
+    run.control.image_bytes = sizeof(run);
+    run.bindings[0] = image.binding;
+    run.bindings[1] = other.image.binding;
+    post();
+    other.post();
+    cq_tail = other.cq_tail = 1;
+    owners[1].exclusive_targets = (uint64_t{1} << 32) | 1;
+    owners[1].exclusive_span = 1;
+    const auto result = inspect_shutdown_urma(run.control, true, memory, [] {
+        return false;
+    });
+    EXPECT_EQ(result.state, UrmaDrainState::FAILED);
+    EXPECT_EQ(result.reason, UrmaDrainReason::QUEUE_COUNTERS);
+    EXPECT_EQ(result.domain_index, 1U);
+    EXPECT_EQ(sq_tail, 1U);
+    EXPECT_EQ(cq_db, 1U);
+    EXPECT_EQ(other.sq_tail, 0U);
+    EXPECT_EQ(other.cq_db, 0U);
+}
+
+TEST_F(HbgUrmaShutdown, ExclusiveCqeWrapCanCoverTwoBasicBlocks) {
+    image.control.urma.flags = URMA_RUN_BINDING_EXCLUSIVE_ROWS;
+    owners[1].exclusive_targets = 1;
+    owners[1].exclusive_span = 2;
+    sq_head = 1;
+    sq_tail = UINT32_MAX;
+    cq_db = 123;
+    cqe[3][0] = uint64_t{4} << 32;
+    EXPECT_EQ(finish().state, UrmaDrainState::READY);
+    EXPECT_EQ(sq_tail, 1U);
+    EXPECT_EQ(cq_db, 0U);
+}
+
+TEST_F(HbgUrmaShutdown, RunFlagCannotAuthorizeAnIdleOrSharedRow) {
+    image.control.urma.flags = URMA_RUN_BINDING_EXCLUSIVE_ROWS;
+    EXPECT_EQ(finish().state, UrmaDrainState::READY);
+    sq_head = 1;
+    EXPECT_EQ(finish().state, UrmaDrainState::FAILED);
+    post();
+    cq_tail = 1;
+    EXPECT_EQ(finish().state, UrmaDrainState::FAILED);
+    sq_tail = 1;
+    EXPECT_EQ(finish().state, UrmaDrainState::READY);
+    ASSERT_TRUE(memory.writes.empty());
+    image.control.urma.flags = 2;
+    EXPECT_EQ(finish().reason, UrmaDrainReason::BINDING);
+}
+
+TEST_F(HbgUrmaShutdown, StoppedQueuesEmptyRejectsNonZeroExclusiveSpan) {
+    post();
+    sq_tail = 1;
+    cq_tail = 1;
+    owners[1].exclusive_targets = (uint64_t{1} << 32) | 1;
+    owners[1].exclusive_span = 1;
+    EXPECT_FALSE(simpler::comm::async::urma::stopped_queues_empty(memory, image.binding));
+    owners[1].exclusive_span = 0;
+    EXPECT_TRUE(simpler::comm::async::urma::stopped_queues_empty(memory, image.binding));
+}
+
+TEST_F(HbgUrmaShutdown, ExclusiveRepairRequiresMatchingCountersAndAValidCompletedEntry) {
+    image.control.urma.flags = URMA_RUN_BINDING_EXCLUSIVE_ROWS;
+    post();
+    owners[1].exclusive_targets = (uint64_t{1} << 32) | 1;
+    owners[1].exclusive_span = 1;
+    for (uint32_t first : {0U, 1U}) {
+        cq_tail = first;
+        sq_tail = 1 - first;
+        cqe[0][0] = 0;
+        EXPECT_EQ(finish().reason, UrmaDrainReason::QUEUE_COUNTERS);
+        cqe[0][0] = 4 | (1U << 16);
+        EXPECT_EQ(finish().reason, UrmaDrainReason::CQE_ERROR);
+        cqe[0][0] = 4 | (uint64_t{1} << 32);
+        EXPECT_EQ(finish().reason, UrmaDrainReason::CQE_PREFIX);
+        cqe[0][0] = 4;
+    }
+    EXPECT_TRUE(memory.writes.empty());
+}
+
+TEST_F(HbgUrmaShutdown, IncompleteLaterPostPreservesTheExclusiveIntent) {
+    image.control.urma.flags = URMA_RUN_BINDING_EXCLUSIVE_ROWS;
+    post();
+    owners[1].exclusive_targets = (uint64_t{1} << 32) | 1;
+    owners[1].exclusive_span = 1;
+    for (unsigned subset = 0; subset < 4; ++subset) {
+        SCOPED_TRACE(subset);
+        sq_tail = subset & 1;
+        cq_tail = subset >> 1;
+        for (uint32_t head : {1U, 2U}) {
+            SCOPED_TRACE(head);
+            sq_head = head;
+            workspace.sq[1].submitted_cqes = 3 - head;
+            const auto report = finish();
+            EXPECT_EQ(report.state, UrmaDrainState::FAILED);
+            EXPECT_EQ(report.reason, UrmaDrainReason::QUEUE_COUNTERS);
+            EXPECT_TRUE(memory.writes.empty());
+            EXPECT_EQ(owners[1].exclusive_span, 1U);
+        }
+    }
+}
+
 TEST_F(HbgUrmaShutdown, RejectsQueueAccessBeforeCoreRetirement) {
     post();
     const auto result = finish(false);
