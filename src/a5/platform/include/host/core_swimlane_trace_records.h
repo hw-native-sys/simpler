@@ -18,10 +18,10 @@
 #include <optional>
 #include <vector>
 
-enum class L0TraceKind : uint8_t { StartStamp, State, MarkStamp, Unknown, EndFlag };
+enum class CoreSwimlaneTraceKind : uint8_t { StartStamp, State, MarkStamp, Unknown, EndFlag };
 
-struct L0TraceEvent {
-    L0TraceKind kind;
+struct CoreSwimlaneTraceEvent {
+    CoreSwimlaneTraceKind kind;
     std::optional<uint64_t> anchor_syscnt;
     uint64_t elapsed_cycles;
     uint32_t raw_word;
@@ -30,7 +30,7 @@ struct L0TraceEvent {
     uint8_t ctrl_type;
 };
 
-struct L0TraceStats {
+struct CoreSwimlaneTraceStats {
     uint64_t start_stamps{0};
     uint64_t states{0};
     uint64_t relative_states{0};
@@ -55,7 +55,7 @@ struct L0TraceStats {
 // Decodes a single physical sub-core's GM byte stream. The caller supplies
 // ranges in write order, including a wrapped range split at the ring boundary.
 // An initial STATE/MARK prefix uses cycles relative to the first observed record.
-class L0TraceDecoder {
+class CoreSwimlaneTraceDecoder {
 public:
     template <typename Emit>
     void feed(const uint8_t *bytes, size_t size, Emit &&emit) {
@@ -72,13 +72,13 @@ public:
         }
     }
 
-    const L0TraceStats &finish() {
+    const CoreSwimlaneTraceStats &finish() {
         stats_.trailing_bytes = word_bytes_used_;
         stats_.incomplete_start_groups = start_words_used_ != 0 ? 1 : 0;
         return stats_;
     }
 
-    const L0TraceStats &stats() const { return stats_; }
+    const CoreSwimlaneTraceStats &stats() const { return stats_; }
 
 private:
     template <typename Emit>
@@ -95,7 +95,11 @@ private:
             if (word == 0xEFFFFFFFu) {
                 ++stats_.end_flags;
                 after_end_ = true;
-                emit(L0TraceEvent{L0TraceKind::EndFlag, anchor_syscnt_, elapsed_cycles_, word, block_id_, 0, 14});
+                emit(
+                    CoreSwimlaneTraceEvent{
+                        CoreSwimlaneTraceKind::EndFlag, anchor_syscnt_, elapsed_cycles_, word, block_id_, 0, 14
+                    }
+                );
                 anchor_syscnt_.reset();
                 block_id_.reset();
             } else {
@@ -118,7 +122,11 @@ private:
                     elapsed_cycles_ = 0;
                     start_words_used_ = 0;
                     ++stats_.start_stamps;
-                    emit(L0TraceEvent{L0TraceKind::StartStamp, anchor_syscnt_, 0, word, block_id_, 0, 14});
+                    emit(
+                        CoreSwimlaneTraceEvent{
+                            CoreSwimlaneTraceKind::StartStamp, anchor_syscnt_, 0, word, block_id_, 0, 14
+                        }
+                    );
                 }
                 return;
             }
@@ -142,12 +150,14 @@ private:
             if (ctrl == 15) ++stats_.relative_states;
             else ++stats_.relative_marks;
         }
-        const auto kind = ctrl <= 6 ? L0TraceKind::MarkStamp : ctrl == 15 ? L0TraceKind::State : L0TraceKind::Unknown;
-        if (kind == L0TraceKind::MarkStamp) ++stats_.mark_stamps;
-        else if (kind == L0TraceKind::State) ++stats_.states;
+        const auto kind = ctrl <= 6  ? CoreSwimlaneTraceKind::MarkStamp :
+                          ctrl == 15 ? CoreSwimlaneTraceKind::State :
+                                       CoreSwimlaneTraceKind::Unknown;
+        if (kind == CoreSwimlaneTraceKind::MarkStamp) ++stats_.mark_stamps;
+        else if (kind == CoreSwimlaneTraceKind::State) ++stats_.states;
         else ++stats_.unknown;
         emit(
-            L0TraceEvent{
+            CoreSwimlaneTraceEvent{
                 kind, anchor_syscnt_, elapsed_cycles_, word, block_id_, static_cast<uint16_t>((word >> 16) & 0xfffu),
                 ctrl
             }
@@ -163,10 +173,10 @@ private:
     std::optional<uint16_t> block_id_;
     bool relative_prefix_{true};
     bool after_end_{false};
-    L0TraceStats stats_{};
+    CoreSwimlaneTraceStats stats_{};
 };
 
-struct L0BusyInterval {
+struct CoreSwimlaneBusyInterval {
     std::optional<uint64_t> anchor_syscnt;
     uint64_t start_cycles;
     uint64_t end_cycles;
@@ -175,7 +185,7 @@ struct L0BusyInterval {
     uint8_t clip_flags;  // bit 0: start clipped; bit 1: end clipped
 };
 
-struct L0BusyIntervalStats {
+struct CoreSwimlaneBusyIntervalStats {
     uint64_t emitted{0};
     uint64_t clipped_start{0};
     uint64_t clipped_end{0};
@@ -183,11 +193,11 @@ struct L0BusyIntervalStats {
 
 // A STATE word is a seven-lane snapshot. Open intervals are clipped to the
 // first observed busy sample or the last timestamp in this captured segment.
-class L0BusyIntervalBuilder {
+class CoreSwimlaneBusyIntervalBuilder {
 public:
     template <typename Emit>
-    void accept(const L0TraceEvent &event, Emit &&emit) {
-        if (event.kind == L0TraceKind::StartStamp) {
+    void accept(const CoreSwimlaneTraceEvent &event, Emit &&emit) {
+        if (event.kind == CoreSwimlaneTraceKind::StartStamp) {
             close_segment(emit);
             anchor_syscnt_ = event.anchor_syscnt;
             block_id_ = event.block_id;
@@ -195,19 +205,19 @@ public:
             active_ = true;
             return;
         }
-        if (event.kind == L0TraceKind::EndFlag) {
+        if (event.kind == CoreSwimlaneTraceKind::EndFlag) {
             if (active_) last_cycles_ = event.elapsed_cycles;
             close_segment(emit);
             return;
         }
-        if (!active_ && event.kind == L0TraceKind::State && !event.anchor_syscnt) {
+        if (!active_ && event.kind == CoreSwimlaneTraceKind::State && !event.anchor_syscnt) {
             anchor_syscnt_.reset();
             block_id_.reset();
             active_ = true;
         }
         if (!active_) return;
         last_cycles_ = event.elapsed_cycles;
-        if (event.kind != L0TraceKind::State) return;
+        if (event.kind != CoreSwimlaneTraceKind::State) return;
         const uint16_t mask = event.payload & 0x7fu;
         for (uint8_t lane = 0; lane < lanes_.size(); ++lane) {
             const bool busy = (mask & (1u << lane)) != 0;
@@ -225,7 +235,7 @@ public:
                 start_clipped_[lane] = false;
             } else if (state == LaneState::Busy && !busy) {
                 emit(
-                    L0BusyInterval{
+                    CoreSwimlaneBusyInterval{
                         anchor_syscnt_, starts_[lane], event.elapsed_cycles, block_id_, lane,
                         static_cast<uint8_t>(start_clipped_[lane] ? 1u : 0u)
                     }
@@ -237,7 +247,7 @@ public:
     }
 
     template <typename Emit>
-    const L0BusyIntervalStats &finish(Emit &&emit) {
+    const CoreSwimlaneBusyIntervalStats &finish(Emit &&emit) {
         close_segment(emit);
         return stats_;
     }
@@ -251,7 +261,7 @@ private:
         for (uint8_t lane = 0; lane < lanes_.size(); ++lane) {
             if (lanes_[lane] != LaneState::Busy) continue;
             emit(
-                L0BusyInterval{
+                CoreSwimlaneBusyInterval{
                     anchor_syscnt_, starts_[lane], last_cycles_, block_id_, lane,
                     static_cast<uint8_t>((start_clipped_[lane] ? 1u : 0u) | 2u)
                 }
@@ -270,17 +280,17 @@ private:
     uint64_t last_cycles_{0};
     std::optional<uint16_t> block_id_;
     bool active_{false};
-    L0BusyIntervalStats stats_{};
+    CoreSwimlaneBusyIntervalStats stats_{};
 };
 
-// Convert closed raw L0 files into structured per-core records. Capture and
+// Convert closed raw Core Swimlane files into structured per-core records. Capture and
 // transport have already completed; a conversion failure does not change them.
-bool export_l0_event_records(
+bool export_core_swimlane_event_records(
     const std::filesystem::path &run_dir, uint64_t execution_sequence, uint64_t aic_frequency_hz,
     uint64_t aiv_frequency_hz, const std::vector<uint32_t> &physical_core_types
 );
 
-// Offline tools can load this entry without creating a device context.
+// Offline decoders resolve this C ABI symbol by name without creating a device context.
 extern "C" bool simpler_export_l0_event_records(
     const char *run_dir, uint64_t execution_sequence, uint64_t aic_frequency_hz, uint64_t aiv_frequency_hz,
     const uint32_t *physical_core_types, size_t core_count

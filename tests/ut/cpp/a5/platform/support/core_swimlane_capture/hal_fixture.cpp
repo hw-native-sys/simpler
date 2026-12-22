@@ -14,14 +14,14 @@
 static int open_channels = 0;
 static int stop_error = 0;
 
-extern "C" void l0_test_hal_fail_stop(int rc) { stop_error = rc; }
+extern "C" void core_swimlane_test_hal_fail_stop(int rc) { stop_error = rc; }
 
-extern "C" void l0_test_hal_reset() {
+extern "C" void core_swimlane_test_hal_reset() {
     open_channels = 0;
     stop_error = 0;
 }
 
-extern "C" int l0_test_hal_open_channels() { return open_channels; }
+extern "C" int core_swimlane_test_hal_open_channels() { return open_channels; }
 
 extern "C" int halGetDeviceInfo(uint32_t device, int32_t module, int32_t, int64_t *value) {
     if (device != 5) return -1;

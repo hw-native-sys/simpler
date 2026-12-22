@@ -109,8 +109,8 @@ case must satisfy what the dump needs (see
    model, each incore declares its full tensor `signature` (covering the
    task payload in slot order); the dump maps signature entry `i` to
    payload slot `i` and stamps every record with the task's active
-   sub-task `func_id` **array** (its mix membership). This is the repo
-   norm — no l0-specific marker.
+   sub-task `func_id` **array** (its mix membership). Core Swimlane uses
+   this array directly and needs no extra marker.
 3. **The case declares the `--platform` you pass.** `CASES[*].platforms`
    must include it. Pick a case with shapes small enough for the camodel
    replay buffers.
@@ -538,8 +538,8 @@ member of the mix on its sub-core, in a single translation unit:
 - **2 AIV members** — both kernels live in the **same** vec section. To
   avoid same-TU clashes (both define `extern "C" kernel_entry` and a
   `static get_num_tiles`), each `#include` is wrapped in
-  `#define kernel_entry l0_f<id>_entry` + `#define get_num_tiles
-  l0_f<id>_get_num_tiles` … `#undef`. Keeping it one TU avoids the
+  `#define kernel_entry core_swimlane_f<id>_entry` + `#define get_num_tiles
+  core_swimlane_f<id>_get_num_tiles` … `#undef`. Keeping it one TU avoids the
   cross-object device-link problem (bisheng device-links per `.o`, so a
   call into a separately-compiled member object does not resolve).
 - **`replay_entry`** (`__global__`) routes: the cube section calls the

@@ -49,4 +49,4 @@ foreach(arch a2a3 a5)
 endforeach()
 
 target_sources(a5_ut_support PRIVATE
-    ${SIMPLER_SRC}/a5/platform/shared/aicpu/l0_collector_aicpu.cpp)
+    ${SIMPLER_SRC}/a5/platform/shared/aicpu/core_swimlane_collector_aicpu.cpp)

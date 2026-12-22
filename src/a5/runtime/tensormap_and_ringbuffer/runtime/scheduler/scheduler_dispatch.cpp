@@ -22,7 +22,7 @@
 #include "aicpu/platform_regs.h"
 #include "callable.h"
 #include "common/chip_swimlane_profiling.h"
-#include "common/l0_profiling.h"
+#include "common/core_swimlane_profiling.h"
 #include "common/memory_barrier.h"
 #include "common/platform_config.h"
 #include "runtime_core.h"

@@ -18,7 +18,7 @@
 
 #include "common/unified_log.h"
 #include "common/kernel_args.h"
-#include "common/l0_profiling.h"
+#include "common/core_swimlane_profiling.h"
 #include "common/platform_config.h"
 #include "aicpu/platform_entry_args.h"
 #include "aicpu/runtime_launch_view.h"
@@ -168,7 +168,7 @@ struct CoreSwimlaneEntry {
         const auto &entry = *static_cast<const CoreSwimlaneEntry *>(context);
         const int rc = NativeInvocationEntry::initialize(&entry.invocation);
         if (rc != 0) return rc;
-        return bind_core_swimlane_execution(entry.args.l0_execution_control);
+        return bind_core_swimlane_execution(entry.args.core_swimlane_execution_control);
     }
 };
 
@@ -237,7 +237,7 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
  *
  * Device initialization latches configuration into the resident AICPU SO at
  * worker init and when async-DMA workspaces are provisioned. A request with
- * a nonzero l0_capture.core_count configures only the sampler before a run.
+ * a nonzero core_swimlane_capture.core_count configures only the sampler before a run.
  *
  * @param arg Pointer to an InitArgs payload
  * @return 0 on success, non-zero on error
@@ -245,7 +245,8 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
 extern "C" __attribute__((visibility("default"))) int simpler_aicpu_init(void *arg) {
     if (arg != nullptr) {
         auto *args = static_cast<InitArgs *>(arg);
-        if (args->l0_capture.core_count != 0) return configure_l0_capture(args->l0_capture);
+        if (args->core_swimlane_capture.core_count != 0)
+            return configure_core_swimlane_capture(args->core_swimlane_capture);
     }
     init_log_switch();
     if (arg == nullptr) {

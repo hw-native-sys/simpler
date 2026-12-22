@@ -18,13 +18,13 @@
 
 #include "common/dfx_execution.h"
 
-#include "host/l0_capture_collector.h"
+#include "host/core_swimlane_collector.h"
 
 // A retained sampler changes one half of each physical core's live GM base.
-class L0RingPairLayout {
+class CoreSwimlaneRingPairLayout {
 public:
     using Banks = std::array<std::vector<void *>, 2>;
-    L0RingPairLayout(L0RingSize size, int core_count);
+    CoreSwimlaneRingPairLayout(CoreSwimlaneRingSize size, int core_count);
     uint64_t bytes() const { return bytes_; }
     bool place(uintptr_t base, Banks &rings) const;
 
@@ -37,12 +37,12 @@ private:
 
 // A slot owns its GM rings until the last D2H and
 // file publication. The device execution claim orders the sampler reconfiguration.
-class L0RetainedRuns {
+class CoreSwimlaneRetainedRuns {
 public:
-    ~L0RetainedRuns();
+    ~CoreSwimlaneRetainedRuns();
     int initialize(
-        bool retain, int device_id, int core_count, uint64_t register_table, L0CaptureCollector::Alloc alloc,
-        L0CaptureCollector::Free free, std::function<int()> bind_thread, std::function<void()> notify_credit,
+        bool retain, int device_id, int core_count, uint64_t register_table, CoreSwimlaneCollector::Alloc alloc,
+        CoreSwimlaneCollector::Free free, std::function<int()> bind_thread, std::function<void()> notify_credit,
         std::function<int(void *)> stop_live = {}
     );
     bool can_admit() const;
@@ -64,7 +64,7 @@ private:
     friend class CoreSwimlaneReaderTestPeer;
     enum class Phase { Free, Queued, Writing };
     struct Slot {
-        std::optional<L0CaptureCollector> collector;
+        std::optional<CoreSwimlaneCollector> collector;
         uint64_t recording_key{0};
         uint64_t execution_sequence{0};
         std::string output_prefix;
@@ -72,7 +72,7 @@ private:
         uint64_t close_sequence{0};
     };
 
-    int reserve_slots(L0RingSize size);
+    int reserve_slots(CoreSwimlaneRingSize size);
 
     void pause_idle_readers();
     void stop_workers(std::unique_lock<std::mutex> &lock);
@@ -89,17 +89,17 @@ private:
     std::mutex finish_mutex_;
     std::condition_variable changed_;
     std::array<Slot, 2> slots_;
-    std::optional<L0CaptureChannels> channels_;
+    std::optional<CoreSwimlaneChannels> channels_;
     int device_id_{-1};
     int core_count_{0};
     std::atomic<uint32_t> ring_size_mib_{0};
     uint64_t register_table_{0};
     void *ring_pair_arena_{nullptr};
-    L0ExecutionControl *control_{nullptr};
+    CoreSwimlaneExecutionControl *control_{nullptr};
     std::unordered_map<uint64_t, std::string> pending_;
     std::function<int(void *)> stop_live_;
-    L0CaptureCollector::Alloc alloc_;
-    L0CaptureCollector::Free free_;
+    CoreSwimlaneCollector::Alloc alloc_;
+    CoreSwimlaneCollector::Free free_;
     std::function<int()> bind_thread_;
     std::function<void()> notify_credit_;
     bool retained_{false};

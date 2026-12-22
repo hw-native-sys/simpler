@@ -1956,11 +1956,11 @@ public:
      */
     virtual void fill_init_arch_fields(InitArgs & /*init_args*/) {}
 
-    // L0 has a device-wide sampler and per-run GM backing on A5 TMR.
-    virtual int validate_l0_ring_size(uint32_t /*requested_mib*/) const { return 0; }
-    virtual bool l0_can_admit_joined_run() const { return false; }
-    virtual bool withdraw_l0_run(uint64_t /*recording_key*/) noexcept { return true; }
-    virtual bool flush_l0_runs(int /*timeout_ms*/, std::string * /*error*/) { return true; }
+    // A5 Core Swimlane uses a device-wide sampler and per-run GM storage.
+    virtual int validate_core_swimlane_ring_size(uint32_t /*requested_mib*/) const { return 0; }
+    virtual bool core_swimlane_can_admit_joined_run() const { return false; }
+    virtual bool withdraw_core_swimlane_run(uint64_t /*recording_key*/) noexcept { return true; }
+    virtual bool flush_core_swimlane_runs(int /*timeout_ms*/, std::string * /*error*/) { return true; }
 
     /**
      * Cross-run retention for the DepGen collector, which lives on the arch

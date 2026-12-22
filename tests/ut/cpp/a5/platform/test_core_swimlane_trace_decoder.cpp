@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-#include "host/l0_trace_records.h"
+#include "host/core_swimlane_trace_records.h"
 #include "common/core_type.h"
 #include "common/platform_config.h"
 
@@ -29,7 +29,7 @@ static void append_word(std::vector<uint8_t> &bytes, uint32_t word) {
         bytes.push_back(static_cast<uint8_t>(word >> shift));
 }
 
-TEST(L0TraceDecoder, SplitStartAndStateAcrossEveryByte) {
+TEST(CoreSwimlaneTraceDecoder, SplitStartAndStateAcrossEveryByte) {
     std::vector<uint8_t> bytes;
     append_word(bytes, 0xE0120004u);
     append_word(bytes, 0xE0340003u);
@@ -40,43 +40,43 @@ TEST(L0TraceDecoder, SplitStartAndStateAcrossEveryByte) {
     append_word(bytes, 0xEFFFFFFFu);
     append_word(bytes, 0xDDDDDDDDu);
 
-    L0TraceDecoder decoder;
-    std::vector<L0TraceEvent> events;
+    CoreSwimlaneTraceDecoder decoder;
+    std::vector<CoreSwimlaneTraceEvent> events;
     for (const uint8_t byte : bytes)
-        decoder.feed(&byte, 1, [&](const L0TraceEvent &event) {
+        decoder.feed(&byte, 1, [&](const CoreSwimlaneTraceEvent &event) {
             events.push_back(event);
         });
     const auto &stats = decoder.finish();
     ASSERT_EQ(events.size(), 4u);
-    EXPECT_EQ(events[0].kind, L0TraceKind::StartStamp);
+    EXPECT_EQ(events[0].kind, CoreSwimlaneTraceKind::StartStamp);
     EXPECT_EQ(events[0].anchor_syscnt, 0x0001000200030004ull);
     EXPECT_EQ(events[0].elapsed_cycles, 0u);
     EXPECT_EQ(events[0].block_id, 0x3412u);
-    EXPECT_EQ(events[1].kind, L0TraceKind::State);
+    EXPECT_EQ(events[1].kind, CoreSwimlaneTraceKind::State);
     EXPECT_EQ(events[1].anchor_syscnt, events[0].anchor_syscnt);
     EXPECT_EQ(events[1].elapsed_cycles, 5u);
-    EXPECT_EQ(events[2].kind, L0TraceKind::MarkStamp);
+    EXPECT_EQ(events[2].kind, CoreSwimlaneTraceKind::MarkStamp);
     EXPECT_EQ(events[2].payload, 7u);
     EXPECT_EQ(events[2].elapsed_cycles, 11u);
-    EXPECT_EQ(events[3].kind, L0TraceKind::EndFlag);
+    EXPECT_EQ(events[3].kind, CoreSwimlaneTraceKind::EndFlag);
     EXPECT_EQ(stats.end_flags, 1u);
     EXPECT_EQ(stats.fillers, 1u);
     EXPECT_TRUE(stats.structurally_complete());
 }
 
-TEST(L0TraceDecoder, ClipsStateIntervalsAtObservedSegmentBoundaries) {
-    L0BusyIntervalBuilder builder;
-    std::vector<L0BusyInterval> intervals;
-    const auto emit = [&](const L0BusyInterval &interval) {
+TEST(CoreSwimlaneTraceDecoder, ClipsStateIntervalsAtObservedSegmentBoundaries) {
+    CoreSwimlaneBusyIntervalBuilder builder;
+    std::vector<CoreSwimlaneBusyInterval> intervals;
+    const auto emit = [&](const CoreSwimlaneBusyInterval &interval) {
         intervals.push_back(interval);
     };
     const uint64_t anchor = 1234;
-    builder.accept({L0TraceKind::StartStamp, anchor, 0, 0, 7, 0, 14}, emit);
-    builder.accept({L0TraceKind::State, anchor, 5, 0, 7, 0x2, 15}, emit);  // VEC is already busy.
-    builder.accept({L0TraceKind::State, anchor, 8, 0, 7, 0x3, 15}, emit);  // SCALAR becomes busy.
-    builder.accept({L0TraceKind::MarkStamp, anchor, 10, 0, 7, 9, 0}, emit);
-    builder.accept({L0TraceKind::State, anchor, 15, 0, 7, 0x2, 15}, emit);  // SCALAR closes.
-    builder.accept({L0TraceKind::EndFlag, anchor, 15, 0, 7, 0, 14}, emit);
+    builder.accept({CoreSwimlaneTraceKind::StartStamp, anchor, 0, 0, 7, 0, 14}, emit);
+    builder.accept({CoreSwimlaneTraceKind::State, anchor, 5, 0, 7, 0x2, 15}, emit);  // VEC is already busy.
+    builder.accept({CoreSwimlaneTraceKind::State, anchor, 8, 0, 7, 0x3, 15}, emit);  // SCALAR becomes busy.
+    builder.accept({CoreSwimlaneTraceKind::MarkStamp, anchor, 10, 0, 7, 9, 0}, emit);
+    builder.accept({CoreSwimlaneTraceKind::State, anchor, 15, 0, 7, 0x2, 15}, emit);  // SCALAR closes.
+    builder.accept({CoreSwimlaneTraceKind::EndFlag, anchor, 15, 0, 7, 0, 14}, emit);
     const auto &stats = builder.finish(emit);
     ASSERT_EQ(intervals.size(), 2u);
     EXPECT_EQ(intervals[0].anchor_syscnt, anchor);
@@ -94,16 +94,16 @@ TEST(L0TraceDecoder, ClipsStateIntervalsAtObservedSegmentBoundaries) {
     EXPECT_EQ(stats.clipped_end, 1u);
 }
 
-TEST(L0TraceDecoder, ClipsOpenEndToLastObservedTimestampWithoutEndFlag) {
-    L0BusyIntervalBuilder builder;
-    std::vector<L0BusyInterval> intervals;
-    const auto emit = [&](const L0BusyInterval &interval) {
+TEST(CoreSwimlaneTraceDecoder, ClipsOpenEndToLastObservedTimestampWithoutEndFlag) {
+    CoreSwimlaneBusyIntervalBuilder builder;
+    std::vector<CoreSwimlaneBusyInterval> intervals;
+    const auto emit = [&](const CoreSwimlaneBusyInterval &interval) {
         intervals.push_back(interval);
     };
-    builder.accept({L0TraceKind::StartStamp, 99, 0, 0, 2, 0, 14}, emit);
-    builder.accept({L0TraceKind::State, 99, 2, 0, 2, 0, 15}, emit);
-    builder.accept({L0TraceKind::State, 99, 4, 0, 2, 1, 15}, emit);
-    builder.accept({L0TraceKind::MarkStamp, 99, 9, 0, 2, 7, 0}, emit);
+    builder.accept({CoreSwimlaneTraceKind::StartStamp, 99, 0, 0, 2, 0, 14}, emit);
+    builder.accept({CoreSwimlaneTraceKind::State, 99, 2, 0, 2, 0, 15}, emit);
+    builder.accept({CoreSwimlaneTraceKind::State, 99, 4, 0, 2, 1, 15}, emit);
+    builder.accept({CoreSwimlaneTraceKind::MarkStamp, 99, 9, 0, 2, 7, 0}, emit);
     const auto &stats = builder.finish(emit);
     ASSERT_EQ(intervals.size(), 1u);
     EXPECT_EQ(intervals[0].start_cycles, 4u);
@@ -112,18 +112,18 @@ TEST(L0TraceDecoder, ClipsOpenEndToLastObservedTimestampWithoutEndFlag) {
     EXPECT_EQ(stats.clipped_end, 1u);
 }
 
-TEST(L0TraceDecoder, StateOnlyRangeStartsAtFirstObservedSample) {
+TEST(CoreSwimlaneTraceDecoder, StateOnlyRangeStartsAtFirstObservedSample) {
     std::vector<uint8_t> bytes;
     for (uint32_t word : {0xF0020040u, 0xF0030005u, 0xF0020007u, 0xF002000Bu})
         append_word(bytes, word);
 
-    L0TraceDecoder decoder;
-    L0BusyIntervalBuilder builder;
-    std::vector<L0BusyInterval> intervals;
-    const auto emit = [&](const L0BusyInterval &interval) {
+    CoreSwimlaneTraceDecoder decoder;
+    CoreSwimlaneBusyIntervalBuilder builder;
+    std::vector<CoreSwimlaneBusyInterval> intervals;
+    const auto emit = [&](const CoreSwimlaneBusyInterval &interval) {
         intervals.push_back(interval);
     };
-    decoder.feed(bytes.data(), bytes.size(), [&](const L0TraceEvent &event) {
+    decoder.feed(bytes.data(), bytes.size(), [&](const CoreSwimlaneTraceEvent &event) {
         builder.accept(event, emit);
     });
     const auto &stats = decoder.finish();
@@ -144,14 +144,14 @@ TEST(L0TraceDecoder, StateOnlyRangeStartsAtFirstObservedSample) {
     EXPECT_EQ(intervals[1].clip_flags, 3u);
 }
 
-TEST(L0TraceDecoder, EndMarkerRequiresANewStartAndFlagsUnexpectedFiller) {
+TEST(CoreSwimlaneTraceDecoder, EndMarkerRequiresANewStartAndFlagsUnexpectedFiller) {
     std::vector<uint8_t> bytes;
     for (uint32_t word :
          {0xE0000001u, 0xE0000002u, 0xE0000003u, 0xE0000004u, 0xF0010005u, 0xEFFFFFFFu, 0xDDDDDDDDu, 0xF0010006u})
         append_word(bytes, word);
-    L0TraceDecoder decoder;
-    std::vector<L0TraceEvent> events;
-    decoder.feed(bytes.data(), bytes.size(), [&](const L0TraceEvent &event) {
+    CoreSwimlaneTraceDecoder decoder;
+    std::vector<CoreSwimlaneTraceEvent> events;
+    decoder.feed(bytes.data(), bytes.size(), [&](const CoreSwimlaneTraceEvent &event) {
         events.push_back(event);
     });
     const auto &stats = decoder.finish();
@@ -163,15 +163,15 @@ TEST(L0TraceDecoder, EndMarkerRequiresANewStartAndFlagsUnexpectedFiller) {
     EXPECT_FALSE(stats.structurally_complete());
 }
 
-TEST(L0TraceDecoder, MalformedAndTruncatedGroupsFailCompleteness) {
+TEST(CoreSwimlaneTraceDecoder, MalformedAndTruncatedGroupsFailCompleteness) {
     std::vector<uint8_t> bytes;
     append_word(bytes, 0x70010002u);
     append_word(bytes, 0xE0000003u);
     append_word(bytes, 0xF0000004u);
     append_word(bytes, 0xE0000005u);
-    L0TraceDecoder decoder;
-    std::vector<L0TraceEvent> events;
-    decoder.feed(bytes.data(), bytes.size(), [&](const L0TraceEvent &event) {
+    CoreSwimlaneTraceDecoder decoder;
+    std::vector<CoreSwimlaneTraceEvent> events;
+    decoder.feed(bytes.data(), bytes.size(), [&](const CoreSwimlaneTraceEvent &event) {
         events.push_back(event);
     });
     const auto &stats = decoder.finish();
@@ -182,10 +182,11 @@ TEST(L0TraceDecoder, MalformedAndTruncatedGroupsFailCompleteness) {
     EXPECT_FALSE(stats.structurally_complete());
 }
 
-class L0TraceExportTest : public ::testing::Test {
+class CoreSwimlaneTraceExportTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        const auto pattern = (std::filesystem::temp_directory_path() / "simpler_l0_export_ut_XXXXXX").string();
+        const auto pattern =
+            (std::filesystem::temp_directory_path() / "simpler_core_swimlane_export_ut_XXXXXX").string();
         std::vector<char> name(pattern.begin(), pattern.end());
         name.push_back('\0');
         const char *created = ::mkdtemp(name.data());
@@ -210,10 +211,10 @@ protected:
     std::filesystem::path root;
 };
 
-TEST_F(L0TraceExportTest, StructuredIntervalExportFromRawFile) {
+TEST_F(CoreSwimlaneTraceExportTest, StructuredIntervalExportFromRawFile) {
     std::vector<uint32_t> core_types(PLATFORM_MAX_CORES, 0);
     core_types[84] = static_cast<uint32_t>(CoreType::AIV) + 1u;
-    ASSERT_TRUE(export_l0_event_records(root, 42, 1500000000ull, 1200000000ull, core_types));
+    ASSERT_TRUE(export_core_swimlane_event_records(root, 42, 1500000000ull, 1200000000ull, core_types));
     const auto json_path = root / "core_84.events.json";
     std::ifstream json_file(json_path);
     ASSERT_TRUE(json_file);
@@ -223,7 +224,7 @@ TEST_F(L0TraceExportTest, StructuredIntervalExportFromRawFile) {
     EXPECT_NE(json.find("\"core_frequency_hz\":1200000000"), std::string::npos);
 }
 
-TEST_F(L0TraceExportTest, RelativePrefixAndZeroAnchorStaySeparateAcrossMalformedGroup) {
+TEST_F(CoreSwimlaneTraceExportTest, RelativePrefixAndZeroAnchorStaySeparateAcrossMalformedGroup) {
     std::vector<uint8_t> bytes;
     for (uint32_t word :
          {0xF0020040u, 0xF0020005u, 0xE000004Du, 0xF002007Fu, 0xE0000000u, 0xE0000000u, 0xE0000000u, 0xE0000000u,
@@ -236,7 +237,7 @@ TEST_F(L0TraceExportTest, RelativePrefixAndZeroAnchorStaySeparateAcrossMalformed
 
     std::vector<uint32_t> core_types(PLATFORM_MAX_CORES, 0);
     core_types[84] = static_cast<uint32_t>(CoreType::AIV) + 1u;
-    ASSERT_TRUE(export_l0_event_records(root, 42, 1500000000ull, 1200000000ull, core_types));
+    ASSERT_TRUE(export_core_swimlane_event_records(root, 42, 1500000000ull, 1200000000ull, core_types));
     std::ifstream json_file(root / "core_84.events.json");
     ASSERT_TRUE(json_file);
     const std::string json(std::istreambuf_iterator<char>{json_file}, {});
@@ -246,11 +247,11 @@ TEST_F(L0TraceExportTest, RelativePrefixAndZeroAnchorStaySeparateAcrossMalformed
     EXPECT_NE(json.find("\"structurally_complete\":false"), std::string::npos);
 }
 
-TEST_F(L0TraceExportTest, ExportsTheDiscoveredRawPath) {
+TEST_F(CoreSwimlaneTraceExportTest, ExportsTheDiscoveredRawPath) {
     std::filesystem::rename(root / "core_84.bin", root / "core_084.bin");
     std::vector<uint32_t> core_types(PLATFORM_MAX_CORES, 0);
     core_types[84] = static_cast<uint32_t>(CoreType::AIV) + 1u;
-    ASSERT_TRUE(export_l0_event_records(root, 42, 1500000000ull, 1200000000ull, core_types));
+    ASSERT_TRUE(export_core_swimlane_event_records(root, 42, 1500000000ull, 1200000000ull, core_types));
     std::ifstream json_file(root / "core_84.events.json");
     ASSERT_TRUE(json_file);
     const std::string json(std::istreambuf_iterator<char>{json_file}, {});
@@ -258,12 +259,12 @@ TEST_F(L0TraceExportTest, ExportsTheDiscoveredRawPath) {
     EXPECT_NE(json.find("\"interval_count\":1"), std::string::npos);
 }
 
-TEST_F(L0TraceExportTest, LeavesAnotherInvocationsTemporaryFileUntouched) {
+TEST_F(CoreSwimlaneTraceExportTest, LeavesAnotherInvocationsTemporaryFileUntouched) {
     const auto foreign_path = root / "core_84.events.json.tmp";
     std::ofstream(foreign_path) << "owned by another invocation";
     std::vector<uint32_t> core_types(PLATFORM_MAX_CORES, 0);
     core_types[84] = static_cast<uint32_t>(CoreType::AIV) + 1u;
-    ASSERT_TRUE(export_l0_event_records(root, 42, 1500000000ull, 1200000000ull, core_types));
+    ASSERT_TRUE(export_core_swimlane_event_records(root, 42, 1500000000ull, 1200000000ull, core_types));
     std::ifstream foreign(foreign_path);
     ASSERT_TRUE(foreign);
     const std::string content(std::istreambuf_iterator<char>{foreign}, {});

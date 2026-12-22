@@ -104,7 +104,7 @@ a5_hbg_case(test_hbg_calendar_late_aicore_error.cpp TIMEOUT 20
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/aicpu_device_config.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/platform_entry_args.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/chip_swimlane_collector_aicpu.cpp
-        ${SIMPLER_SRC}/a5/platform/shared/aicpu/l0_collector_aicpu.cpp
+        ${SIMPLER_SRC}/a5/platform/shared/aicpu/core_swimlane_collector_aicpu.cpp
         ${SIMPLER_SRC}/a5/platform/shared/aicpu/pmu_collector_aicpu.cpp
         ${SIMPLER_SRC}/a5/platform/shared/aicpu/platform_regs.cpp
         ${SIMPLER_SRC}/a5/platform/sim/aicpu/inner_platform_regs.cpp

@@ -1422,16 +1422,18 @@ class TestLevel2Lifecycle:
         monkeypatch.setattr(Worker, "_release_all_buffers", consume_pre_child_budget)
         captured: dict = {}
 
-        def capture_reap(groups, deadline, report_pids=None, reports=None, l0_deadline=None, child_deadlines=None):
+        def capture_reap(
+            groups, deadline, report_pids=None, reports=None, core_swimlane_deadline=None, child_deadlines=None
+        ):
             captured["remaining"] = deadline - clock.monotonic()
-            assert l0_deadline is not None
-            captured["l0_remaining"] = l0_deadline - clock.monotonic()
+            assert core_swimlane_deadline is not None
+            captured["core_swimlane_remaining"] = core_swimlane_deadline - clock.monotonic()
 
         monkeypatch.setattr(Worker, "_reap_child_groups", staticmethod(capture_reap))
         with _hard_timeout(_TEST_WALL_BUDGET_S):
             w._teardown_ready_tree()
         assert captured["remaining"] == pytest.approx(1.0)
-        assert captured["l0_remaining"] == pytest.approx(worker_mod._CLOSE_A5_L0_REAP_TIMEOUT_S)
+        assert captured["core_swimlane_remaining"] == pytest.approx(worker_mod._CLOSE_A5_CORE_SWIMLANE_REAP_TIMEOUT_S)
 
     def test_a2a3_chip_can_report_after_handoff_and_drain(self, monkeypatch):
         clock = _install_manual_worker_clock(monkeypatch)
@@ -1456,7 +1458,7 @@ class TestLevel2Lifecycle:
             with contextlib.suppress(FileNotFoundError):
                 shm.unlink()
 
-    def test_only_a5_l0_child_can_finish_after_ordinary_reap_deadline(self, monkeypatch):
+    def test_only_a5_core_swimlane_child_can_finish_after_ordinary_reap_deadline(self, monkeypatch):
         clock = _install_manual_worker_clock(monkeypatch)
         monkeypatch.setattr(worker_mod, "_STARTUP_POLL_INTERVAL_S", 1.0)
         calls = {}
@@ -1467,18 +1469,20 @@ class TestLevel2Lifecycle:
 
         monkeypatch.setattr(worker_mod.os, "waitpid", exit_after_65_seconds)
         shms = [SharedMemory(create=True, size=worker_mod.MAILBOX_FRAME_SIZE) for _ in range(2)]
-        ordinary, l0 = 8001, 8002
+        ordinary, core_swimlane = 8001, 8002
         try:
-            worker_mod._mailbox_store_i32(worker_mod._buffer_field_addr(shms[1].buf, worker_mod._OFF_A5_L0_USED), 1)
-            groups = [(list(shms), [ordinary, l0])]
+            worker_mod._mailbox_store_i32(
+                worker_mod._buffer_field_addr(shms[1].buf, worker_mod._OFF_A5_CORE_SWIMLANE_USED), 1
+            )
+            groups = [(list(shms), [ordinary, core_swimlane])]
             with pytest.raises(TimeoutError, match=str(ordinary)):
                 Worker._reap_child_groups(
                     groups,
                     worker_mod._CLOSE_CHILD_REAP_TIMEOUT_S,
-                    l0_deadline=worker_mod._CLOSE_A5_L0_REAP_TIMEOUT_S,
+                    core_swimlane_deadline=worker_mod._CLOSE_A5_CORE_SWIMLANE_REAP_TIMEOUT_S,
                 )
             assert groups == [([shms[0]], [ordinary])]
-            assert calls[l0] == 65
+            assert calls[core_swimlane] == 65
             assert calls[ordinary] <= worker_mod._CLOSE_CHILD_REAP_TIMEOUT_S + 1
         finally:
             for shm in shms:
@@ -1489,7 +1493,9 @@ class TestLevel2Lifecycle:
                     pass
 
     @pytest.mark.parametrize("nested_level", [3, 4])
-    def test_nested_child_relays_actual_leaf_l0_use_even_on_orchestration_error(self, monkeypatch, nested_level):
+    def test_nested_child_relays_actual_leaf_core_swimlane_use_even_on_orchestration_error(
+        self, monkeypatch, nested_level
+    ):
         inner = Worker(level=nested_level, platform="a5", runtime="tensormap_and_ringbuffer")
         leaf = SimpleNamespace(buf=bytearray(worker_mod.MAILBOX_FRAME_SIZE))
         monkeypatch.setattr(inner, "_chip_shms" if nested_level == 3 else "_next_level_shms", [leaf])
@@ -1501,20 +1507,22 @@ class TestLevel2Lifecycle:
         monkeypatch.setattr(worker_mod, "_read_config_from_mailbox", lambda *args, **kwargs: outer_config)
 
         def handle_two_tasks(_buf, _addr, *, handle_task, **_kwargs):
-            # Outer L0=true, leaf L0=false. Then reverse them and fail after the leaf dispatch.
+            # Core Swimlane is enabled only on the outer worker. Then reverse them and fail after the leaf dispatch.
             monkeypatch.setattr(inner, "run", lambda *args: None)
             assert handle_task(parent_buf, parent_buf) == (0, "")
-            parent_addr = worker_mod._buffer_field_addr(parent_buf, worker_mod._OFF_A5_L0_USED)
+            parent_addr = worker_mod._buffer_field_addr(parent_buf, worker_mod._OFF_A5_CORE_SWIMLANE_USED)
             assert worker_mod._mailbox_load_i32(parent_addr) == 0
             outer_config.enable_core_swimlane = False
 
             def run_then_fail(*args):
-                worker_mod._mailbox_store_i32(worker_mod._buffer_field_addr(leaf.buf, worker_mod._OFF_A5_L0_USED), 1)
-                raise ValueError("after L0")
+                worker_mod._mailbox_store_i32(
+                    worker_mod._buffer_field_addr(leaf.buf, worker_mod._OFF_A5_CORE_SWIMLANE_USED), 1
+                )
+                raise ValueError("after Core Swimlane")
 
             monkeypatch.setattr(inner, "run", run_then_fail)
             code, message = handle_task(parent_buf, parent_buf)
-            assert code and "after L0" in message
+            assert code and "after Core Swimlane" in message
             assert worker_mod._mailbox_load_i32(parent_addr) == 1
 
         monkeypatch.setattr(worker_mod, "_run_mailbox_loop", handle_two_tasks)

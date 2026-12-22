@@ -142,7 +142,8 @@ The `SIMPLER_DFX_FLAG_*` constants select which DFX collectors a given run
 collects; accessed via `SIMPLER_GET/SET/CLEAR_DFX_FLAG`:
 
 `SIMPLER_DFX_FLAG_NONE`, `_DUMP_ARGS`, `_CHIP_SWIMLANE`, `_PMU`, `_DEP_GEN`,
-`_SCOPE_STATS`.
+`_SCOPE_STATS`. A5 also defines `SIMPLER_DFX_FLAG_CORE_SWIMLANE` for
+hardware capture through `CallConfig.enable_core_swimlane`.
 
 Platform collectors carry no subsystem qualifier. Future runtime-specific
 collectors take `SIMPLER_HBG_DFX_FLAG_*` / `SIMPLER_TMR_DFX_FLAG_*`.

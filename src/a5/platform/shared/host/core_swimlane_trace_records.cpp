@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "host/l0_trace_records.h"
+#include "host/core_swimlane_trace_records.h"
 
 #include <algorithm>
 #include <array>
@@ -27,7 +27,7 @@
 #include "common/platform_config.h"
 #include "common/core_type.h"
 
-static bool write_l0_events_json(
+static bool write_core_swimlane_events_json(
     const std::filesystem::path &run_dir, const std::filesystem::path &raw_path, uint32_t physical_core_id,
     uint64_t execution_sequence, uint64_t raw_bytes, uint64_t core_frequency_hz
 ) {
@@ -61,14 +61,14 @@ static bool write_l0_events_json(
            "flags\"]"
            ",\"busy_intervals\":[";
     std::array<uint8_t, 64u << 10> bytes{};
-    L0BusyIntervalBuilder intervals;
-    L0TraceDecoder decoder;
+    CoreSwimlaneBusyIntervalBuilder intervals;
+    CoreSwimlaneTraceDecoder decoder;
     uint64_t interval_count = 0;
     const auto write_nullable_integer = [&](const auto &value) {
         if (value) out << *value;
         else out << "null";
     };
-    const auto emit_interval = [&](const L0BusyInterval &interval) {
+    const auto emit_interval = [&](const CoreSwimlaneBusyInterval &interval) {
         if (interval_count++ != 0) out << ',';
         out << '[';
         write_nullable_integer(interval.anchor_syscnt);
@@ -77,13 +77,13 @@ static bool write_l0_events_json(
         write_nullable_integer(interval.block_id);
         out << ',' << static_cast<unsigned int>(interval.clip_flags) << ']';
     };
-    std::vector<L0TraceEvent> marks;
+    std::vector<CoreSwimlaneTraceEvent> marks;
     while (raw && out) {
         raw.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         const auto count = raw.gcount();
         if (count <= 0) break;
-        decoder.feed(bytes.data(), static_cast<size_t>(count), [&](const L0TraceEvent &event) {
-            if (event.kind == L0TraceKind::MarkStamp) marks.push_back(event);
+        decoder.feed(bytes.data(), static_cast<size_t>(count), [&](const CoreSwimlaneTraceEvent &event) {
+            if (event.kind == CoreSwimlaneTraceKind::MarkStamp) marks.push_back(event);
             intervals.accept(event, emit_interval);
         });
     }
@@ -119,7 +119,7 @@ static bool write_l0_events_json(
     return !ec;
 }
 
-static std::optional<uint32_t> l0_raw_core_id(const std::filesystem::path &path) {
+static std::optional<uint32_t> core_swimlane_raw_core_id(const std::filesystem::path &path) {
     const std::string name = path.filename().string();
     if (name.size() <= 9 || name.compare(0, 5, "core_") != 0 || name.compare(name.size() - 4, 4, ".bin") != 0)
         return std::nullopt;
@@ -135,7 +135,7 @@ static std::optional<uint32_t> l0_raw_core_id(const std::filesystem::path &path)
     return std::nullopt;
 }
 
-bool export_l0_event_records(
+bool export_core_swimlane_event_records(
     const std::filesystem::path &run_dir, uint64_t execution_sequence, uint64_t aic_frequency_hz,
     uint64_t aiv_frequency_hz, const std::vector<uint32_t> &physical_core_types
 ) {
@@ -146,7 +146,7 @@ bool export_l0_event_records(
         const bool regular = entry.is_regular_file(ec);
         if (ec) break;
         if (!regular) continue;
-        const auto id = l0_raw_core_id(entry.path());
+        const auto id = core_swimlane_raw_core_id(entry.path());
         if (id && !cores.emplace(*id, entry.path()).second) return false;
     }
     if (ec) return false;
@@ -162,7 +162,7 @@ bool export_l0_event_records(
         const uint32_t type = physical_core_types[core];
         if (type != aic_type && type != aiv_type) return false;
         const uint64_t hz = type == aic_type ? aic_frequency_hz : aiv_frequency_hz;
-        if (!write_l0_events_json(run_dir, raw_path, core, execution_sequence, bytes, hz)) ok = false;
+        if (!write_core_swimlane_events_json(run_dir, raw_path, core, execution_sequence, bytes, hz)) ok = false;
     }
     return ok;
 }
@@ -174,7 +174,7 @@ extern "C" bool simpler_export_l0_event_records(
     if (run_dir == nullptr || physical_core_types == nullptr || core_count == 0 || core_count > PLATFORM_MAX_CORES)
         return false;
     try {
-        return export_l0_event_records(
+        return export_core_swimlane_event_records(
             run_dir, execution_sequence, aic_frequency_hz, aiv_frequency_hz,
             std::vector<uint32_t>(physical_core_types, physical_core_types + core_count)
         );

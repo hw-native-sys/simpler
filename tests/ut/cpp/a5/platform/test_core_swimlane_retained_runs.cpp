@@ -30,8 +30,8 @@
 #include "runtime_status/error_codes.h"
 
 extern "C" void fail_chip_run_allocation_after(int count);
-extern "C" int l0_test_hal_open_channels();
-extern "C" void l0_test_hal_reset();
+extern "C" int core_swimlane_test_hal_open_channels();
+extern "C" void core_swimlane_test_hal_reset();
 
 namespace {
 // Workers announce arrival before waiting. Teardown releases the gate even
@@ -71,10 +71,10 @@ private:
     bool released_{false};
 };
 
-class L0RetainedOwner : public testing::Test {
+class CoreSwimlaneRetainedOwner : public testing::Test {
 protected:
     void SetUp() override {
-        std::string pattern = (std::filesystem::temp_directory_path() / "simpler-l0-runs-XXXXXX").string();
+        std::string pattern = (std::filesystem::temp_directory_path() / "simpler-core-swimlane-runs-XXXXXX").string();
         ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
         path = pattern;
         if (const char *visible = std::getenv("ASCEND_RT_VISIBLE_DEVICES")) original_visible = visible;
@@ -86,7 +86,7 @@ protected:
         owner.stop_for_device_failure();
         owner.abandon_after_device_reset();
         copy_fault::reset();
-        l0_test_hal_reset();
+        core_swimlane_test_hal_reset();
         if (original_visible) setenv("ASCEND_RT_VISIBLE_DEVICES", original_visible->c_str(), 1);
         else unsetenv("ASCEND_RT_VISIBLE_DEVICES");
         for (void *ptr : allocations)
@@ -104,7 +104,7 @@ protected:
         return owner.initialize(
             retained, 0, 1, 1,
             [this](size_t bytes, void *&ptr) -> int {
-                EXPECT_EQ(l0_test_hal_open_channels(), 0);
+                EXPECT_EQ(core_swimlane_test_hal_open_channels(), 0);
                 ptr = nullptr;
                 if (bytes >= expected_ring.capacity()) {
                     const size_t rings = continuous ? 2 : 1;
@@ -133,7 +133,7 @@ protected:
             [this](void *ack) {
                 EXPECT_EQ(ack, expected_ack);
                 ++stops;
-                EXPECT_GT(l0_test_hal_open_channels(), 0);
+                EXPECT_GT(core_swimlane_test_hal_open_channels(), 0);
                 EXPECT_FALSE(allocations.empty());
                 return stop_error;
             }
@@ -157,7 +157,7 @@ protected:
     void hold_readers() {
         copy_fault::Plan plan;
         plan.after_from_device = [this](const void *, size_t size) {
-            if (size == sizeof(L0BufferState)) gate.arrive();
+            if (size == sizeof(CoreSwimlaneBufferState)) gate.arrive();
         };
         copy_fault::arm(plan);
     }
@@ -168,7 +168,7 @@ protected:
         uint64_t address = 0;
         const int rc = owner.run_begin(key(identity), directory, requested, &address);
         if (rc == 0) {
-            control = reinterpret_cast<L0ExecutionControl *>(address);
+            control = reinterpret_cast<CoreSwimlaneExecutionControl *>(address);
             expected_ack = &control->stop_ack;
         }
         return rc;
@@ -179,7 +179,7 @@ protected:
         // next Host allocation, before the reader can bind.
         copy_fault::Plan plan;
         plan.after_to_device = [&slot](const void *, size_t size) {
-            if (size == l0_dfx_data_size(1) && slot && --slot == 0) fail_chip_run_allocation_after(0);
+            if (size == core_swimlane_data_size(1) && slot && --slot == 0) fail_chip_run_allocation_after(0);
         };
         copy_fault::arm(plan);
         const int rc = run_begin(a, path.string(), requested);
@@ -215,7 +215,7 @@ protected:
         ++configurations;
         auto args = control->configs[index];
         args.execution_sequence = identity;
-        reinterpret_cast<L0DataHeader *>(args.dfx_shm)->config = args;
+        reinterpret_cast<CoreSwimlaneDataHeader *>(args.dfx_shm)->config = args;
         credit.device_lease_sequence = args.execution_sequence;
         auto &terminal = ends[key(identity)];
         terminal.execution_sequence = args.execution_sequence;
@@ -227,29 +227,29 @@ protected:
         EXPECT_EQ(args.buffer_len, expected_ring.length());
         EXPECT_EQ(args.buffer_capacity, expected_ring.capacity());
         ring = *reinterpret_cast<const uint64_t *>(args.gm_addr_table);
-        auto &start = *reinterpret_cast<L0CoreRegSnapshot *>(args.snapshots);
+        auto &start = *reinterpret_cast<CoreSwimlaneStartSnapshot *>(args.snapshots);
         start = {};
         start.requested_base = start.observed_base = ring;
         start.observed_len = args.buffer_len;
         if (continuous) {
-            start.preflight_status = L0_DFX_PREFLIGHT_LIVE_MEASURED;
+            start.preflight_status = CORE_SWIMLANE_PREFLIGHT_LIVE_MEASURED;
             start.initial_samp_wrt = 100;
             start.initial_samp_wrt_after = 104;
-            const auto guard = l0_readback_guard_offset(start.initial_wptr, args.buffer_len);
-            *reinterpret_cast<uint32_t *>(ring + guard) = L0_DFX_READBACK_GUARD;
+            const auto guard = core_swimlane_readback_guard_offset(start.initial_wptr, args.buffer_len);
+            *reinterpret_cast<uint32_t *>(ring + guard) = CORE_SWIMLANE_READBACK_GUARD;
         }
         start.observed_global_en = 1;
-        auto &end = *reinterpret_cast<L0CoreEndSnapshot *>(args.end_snapshots);
+        auto &end = *reinterpret_cast<CoreSwimlaneEndSnapshot *>(args.end_snapshots);
         end = {};
         end.wptr = 16;
         end.samp_wrt_before = start.initial_samp_wrt + 16;
         end.samp_wrt = end.samp_wrt_before + (continuous ? 4 : 0);
-        end.reserved = untrustworthy ? L0_DFX_STATUS_UNTRUSTWORTHY : L0_DFX_STATUS_STAGED;
-        auto *state = l0_dfx_state(reinterpret_cast<void *>(args.dfx_shm), 0);
-        L0BufferState retired{};
+        end.reserved = untrustworthy ? CORE_SWIMLANE_STATUS_UNTRUSTWORTHY : CORE_SWIMLANE_STATUS_STAGED;
+        auto *state = core_swimlane_buffer_state(reinterpret_cast<void *>(args.dfx_shm), 0);
+        CoreSwimlaneBufferState retired{};
         retired.producer_stopped = continuous ? 0 : 1;
         retired.run_retired = continuous ? 1 : 0;
-        retired.core_type = L0_DFX_CORE_TYPE_AIC;
+        retired.core_type = CORE_SWIMLANE_CORE_TYPE_AIC;
         std::memset(reinterpret_cast<void *>(ring), static_cast<int>(identity), 16);
         return profiling_copy_to_device(state, &retired, sizeof(retired));
     }
@@ -266,14 +266,14 @@ protected:
     int allocation_error{SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE};
     WorkerGate gate;
     std::atomic<unsigned> binds{0};
-    L0RetainedRuns owner;
-    L0ExecutionControl *control{nullptr};
+    CoreSwimlaneRetainedRuns owner;
+    CoreSwimlaneExecutionControl *control{nullptr};
     std::unordered_map<uint64_t, DfxExecutionEndRecord> ends;
     uint64_t a{41}, b{42}, c{43};
     std::vector<void *> allocations;
     std::atomic<int> notifications{0};
     size_t configurations{0};
-    L0RingSize expected_ring;
+    CoreSwimlaneRingSize expected_ring;
     bool continuous = false;
     int stop_error = 0;
     int stops = 0;
@@ -283,7 +283,7 @@ protected:
     std::optional<std::string> original_visible;
 };
 
-TEST_F(L0RetainedOwner, RetainedCloseAdmitsSuccessorWhileReadersAreInFlight) {
+TEST_F(CoreSwimlaneRetainedOwner, RetainedCloseAdmitsSuccessorWhileReadersAreInFlight) {
     ASSERT_EQ(initialize(true), 0);
     hold_readers();
     ASSERT_EQ(run_begin(a, path.string()), 0);
@@ -295,7 +295,7 @@ TEST_F(L0RetainedOwner, RetainedCloseAdmitsSuccessorWhileReadersAreInFlight) {
     ASSERT_EQ(configure(b, second), 0);
     EXPECT_NE(first, second);
     EXPECT_EQ(control->credits[0].host_release_sequence, 0u);
-    const auto *successor = l0_dfx_state(reinterpret_cast<void *>(control->configs[1].dfx_shm), 0);
+    const auto *successor = core_swimlane_buffer_state(reinterpret_cast<void *>(control->configs[1].dfx_shm), 0);
     auto resumed = std::make_shared<std::promise<void>>();
     auto ready = resumed->get_future();
     copy_fault::Plan plan;
@@ -314,13 +314,13 @@ TEST_F(L0RetainedOwner, RetainedCloseAdmitsSuccessorWhileReadersAreInFlight) {
     EXPECT_EQ(owner.finish(), 0);
 }
 
-TEST_F(L0RetainedOwner, SuccessorConfiguresItsOwnRingWhilePredecessorPublicationIsHeld) {
+TEST_F(CoreSwimlaneRetainedOwner, SuccessorConfiguresItsOwnRingWhilePredecessorPublicationIsHeld) {
     ASSERT_EQ(hold_writer(), 0);
     EXPECT_TRUE(allocations.empty());
     ASSERT_EQ(run_begin(a, path.string()), 0);
     const size_t both_slots = allocations.size();
     EXPECT_EQ(rings_allocated, 2u);
-    const int channels = l0_test_hal_open_channels();
+    const int channels = core_swimlane_test_hal_open_channels();
     ASSERT_GT(channels, 0);
     uint64_t first, second, reused;
     ASSERT_EQ(configure(a, first), 0);
@@ -332,7 +332,7 @@ TEST_F(L0RetainedOwner, SuccessorConfiguresItsOwnRingWhilePredecessorPublication
     EXPECT_NE(first, second);
     EXPECT_TRUE((first >> 32) == (second >> 32) || static_cast<uint32_t>(first) == static_cast<uint32_t>(second));
     EXPECT_EQ(allocations.size(), both_slots);
-    EXPECT_EQ(l0_test_hal_open_channels(), channels);
+    EXPECT_EQ(core_swimlane_test_hal_open_channels(), channels);
     ASSERT_EQ(run_begin(c, path.string()), 0);
     EXPECT_EQ(configure(c, reused), SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL);
     EXPECT_FALSE(owner.flush(0, nullptr));
@@ -352,10 +352,10 @@ TEST_F(L0RetainedOwner, SuccessorConfiguresItsOwnRingWhilePredecessorPublication
     EXPECT_EQ(notifications.load(), 3);
     EXPECT_EQ(stops, 1);
     EXPECT_TRUE(allocations.empty());
-    EXPECT_EQ(l0_test_hal_open_channels(), 0);
+    EXPECT_EQ(core_swimlane_test_hal_open_channels(), 0);
 }
 
-TEST_F(L0RetainedOwner, WarmupBeforeAnyExecutionStopsBeforeReleasingRings) {
+TEST_F(CoreSwimlaneRetainedOwner, WarmupBeforeAnyExecutionStopsBeforeReleasingRings) {
     ASSERT_EQ(initialize(false), 0);
     ASSERT_EQ(run_begin(a, path.string()), 0);
     bool submitted;
@@ -389,7 +389,7 @@ TEST_F(L0RetainedOwner, WarmupBeforeAnyExecutionStopsBeforeReleasingRings) {
     EXPECT_TRUE(allocations.empty());
 }
 
-TEST_F(L0RetainedOwner, OrdinaryModeUsesOneSlotAndClosePublishesBeforeReturning) {
+TEST_F(CoreSwimlaneRetainedOwner, OrdinaryModeUsesOneSlotAndClosePublishesBeforeReturning) {
     ASSERT_EQ(initialize(false), 0);
     ASSERT_EQ(run_begin(a, path.string()), 0);
     const auto one_slot = allocations.size();
@@ -406,13 +406,13 @@ TEST_F(L0RetainedOwner, OrdinaryModeUsesOneSlotAndClosePublishesBeforeReturning)
     EXPECT_EQ(owner.finish(), 0);
 }
 
-TEST_F(L0RetainedOwner, DefaultRingAllocationFailureLeavesOrdinaryWorkerReadyToRetry) {
+TEST_F(CoreSwimlaneRetainedOwner, DefaultRingAllocationFailureLeavesOrdinaryWorkerReadyToRetry) {
     ASSERT_EQ(initialize(false), 0);
     fail_at_ring = 1;
     EXPECT_EQ(run_begin(a, path.string()), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
     EXPECT_FALSE(owner.poisoned());
     EXPECT_TRUE(allocations.empty());
-    EXPECT_EQ(l0_test_hal_open_channels(), 0);
+    EXPECT_EQ(core_swimlane_test_hal_open_channels(), 0);
     EXPECT_FALSE(std::filesystem::exists(path / ("execution_" + std::to_string(a)) / "core_swimlane"));
 
     ASSERT_EQ(run_begin(b, path.string()), 0);
@@ -422,19 +422,19 @@ TEST_F(L0RetainedOwner, DefaultRingAllocationFailureLeavesOrdinaryWorkerReadyToR
     EXPECT_EQ(raw(b), std::string(16, static_cast<char>(b)));
 }
 
-TEST_F(L0RetainedOwner, FailureReservingTheRingPairRollsBackBeforeOpeningAnyChannel) {
+TEST_F(CoreSwimlaneRetainedOwner, FailureReservingTheRingPairRollsBackBeforeOpeningAnyChannel) {
     fail_at_ring = 2;
     ASSERT_EQ(initialize(true), 0);
     EXPECT_NE(run_begin(a, path.string()), 0);
     EXPECT_FALSE(owner.poisoned());
     EXPECT_TRUE(allocations.empty());
-    EXPECT_EQ(l0_test_hal_open_channels(), 0);
+    EXPECT_EQ(core_swimlane_test_hal_open_channels(), 0);
     EXPECT_EQ(run_begin(b, path.string()), 0);
     EXPECT_TRUE(withdraw(b));
     EXPECT_EQ(owner.finish(), 0);
 }
 
-TEST_F(L0RetainedOwner, SerialRetainedRunsAlternateAndWithdrawLeavesThePreviousBaseLive) {
+TEST_F(CoreSwimlaneRetainedOwner, SerialRetainedRunsAlternateAndWithdrawLeavesThePreviousBaseLive) {
     ASSERT_EQ(initialize(true), 0);
     uint64_t first, second;
     ASSERT_EQ(run_begin(a, path.string()), 0);
@@ -464,7 +464,7 @@ TEST_F(L0RetainedOwner, SerialRetainedRunsAlternateAndWithdrawLeavesThePreviousB
     EXPECT_NE(metadata.find("\"raw_transport_complete\": true"), std::string::npos);
 }
 
-TEST_F(L0RetainedOwner, LastRunOverwrittenDuringCopyCannotPublishCompleteData) {
+TEST_F(CoreSwimlaneRetainedOwner, LastRunOverwrittenDuringCopyCannotPublishCompleteData) {
     ASSERT_EQ(initialize(true), 0);
     expected_ring.mib = 1;
     ASSERT_EQ(run_begin(a, path.string(), expected_ring.mib), 0);
@@ -487,7 +487,7 @@ TEST_F(L0RetainedOwner, LastRunOverwrittenDuringCopyCannotPublishCompleteData) {
     EXPECT_NE(owner.finish(), 0);
 }
 
-TEST_F(L0RetainedOwner, RejectedLiveWindowKeepsObservedCursorsInCaptureMetadata) {
+TEST_F(CoreSwimlaneRetainedOwner, RejectedLiveWindowKeepsObservedCursorsInCaptureMetadata) {
     ASSERT_EQ(initialize(true), 0);
     ASSERT_EQ(run_begin(a, path.string()), 0);
     uint64_t ring;
@@ -497,7 +497,8 @@ TEST_F(L0RetainedOwner, RejectedLiveWindowKeepsObservedCursorsInCaptureMetadata)
     EXPECT_FALSE(owner.poisoned());
     const auto saved = capture(a);
     EXPECT_NE(
-        saved.metadata.find("\"terminal_status\": " + std::to_string(L0_DFX_STATUS_UNTRUSTWORTHY)), std::string::npos
+        saved.metadata.find("\"terminal_status\": " + std::to_string(CORE_SWIMLANE_STATUS_UNTRUSTWORTHY)),
+        std::string::npos
     );
     EXPECT_NE(saved.metadata.find("\"initial_samp_wrt_after\": 104"), std::string::npos);
     EXPECT_NE(saved.metadata.find("\"end_samp_wrt_before\": 116"), std::string::npos);
@@ -505,14 +506,14 @@ TEST_F(L0RetainedOwner, RejectedLiveWindowKeepsObservedCursorsInCaptureMetadata)
     EXPECT_EQ(saved.payload_size, 0u);
 }
 
-TEST(L0RingPairs, EveryPairCanSwitchOneRegisterWordAtAWindowBoundary) {
+TEST(CoreSwimlaneRingPairs, EveryPairCanSwitchOneRegisterWordAtAWindowBoundary) {
     constexpr uintptr_t window = UINT64_C(1) << 32;
     for (const int cores : {1, 2, 108}) {
         for (const uint32_t mib : {1u, 32u, 128u, 1024u, 2048u, 4095u}) {
-            const L0RingSize size{mib};
-            const L0RingPairLayout layout(size, cores);
+            const CoreSwimlaneRingSize size{mib};
+            const CoreSwimlaneRingPairLayout layout(size, cores);
             for (const uintptr_t base : {window - size.capacity(), window - 512, window + 512}) {
-                L0RingPairLayout::Banks rings;
+                CoreSwimlaneRingPairLayout::Banks rings;
                 ASSERT_TRUE(layout.place(base, rings)) << cores << " cores, " << mib << " MiB";
                 std::vector<uintptr_t> addresses;
                 for (int i = 0; i < cores; ++i) {
@@ -532,7 +533,7 @@ TEST(L0RingPairs, EveryPairCanSwitchOneRegisterWordAtAWindowBoundary) {
     }
 }
 
-TEST_F(L0RetainedOwner, MissingEndQuarantinesRingsUntilReset) {
+TEST_F(CoreSwimlaneRetainedOwner, MissingEndQuarantinesRingsUntilReset) {
     ASSERT_EQ(initialize(true), 0);
     ASSERT_EQ(run_begin(a, path.string()), 0);
     uint64_t ring;
@@ -545,7 +546,7 @@ TEST_F(L0RetainedOwner, MissingEndQuarantinesRingsUntilReset) {
     EXPECT_EQ(control->credits[0].host_release_sequence, 0u);
 }
 
-TEST_F(L0RetainedOwner, FailedSessionStopQuarantinesBothRingsAndChannelHandles) {
+TEST_F(CoreSwimlaneRetainedOwner, FailedSessionStopQuarantinesBothRingsAndChannelHandles) {
     ASSERT_EQ(initialize(true), 0);
     ASSERT_EQ(run_begin(a, path.string()), 0);
     const auto live = allocations;
@@ -557,11 +558,11 @@ TEST_F(L0RetainedOwner, FailedSessionStopQuarantinesBothRingsAndChannelHandles) 
     EXPECT_EQ(stops, 1);
     EXPECT_TRUE(owner.poisoned());
     EXPECT_EQ(allocations, live);
-    EXPECT_GT(l0_test_hal_open_channels(), 0);
+    EXPECT_GT(core_swimlane_test_hal_open_channels(), 0);
 }
 
-class L0SessionMode : public L0RetainedOwner,
-                      public testing::WithParamInterface<bool> {
+class CoreSwimlaneSessionMode : public CoreSwimlaneRetainedOwner,
+                                public testing::WithParamInterface<bool> {
 protected:
     // Optionally stage a linear batch before the wrapping batch.
     void stage_wrap(
@@ -570,8 +571,8 @@ protected:
     ) {
         ASSERT_EQ(run_begin(id, path.string(), expected_ring.mib), 0);
         const auto &config = control->configs[configurations % control->slot_count];
-        auto *state = l0_dfx_state(reinterpret_cast<void *>(config.dfx_shm), 0);
-        L0BufferState observed{};
+        auto *state = core_swimlane_buffer_state(reinterpret_cast<void *>(config.dfx_shm), 0);
+        CoreSwimlaneBufferState observed{};
         ASSERT_EQ(profiling_copy_from_device(&observed, state, sizeof(observed)), 0);
         ASSERT_EQ(observed.offered, 0u);
         ASSERT_EQ(observed.acknowledged, 0u);
@@ -580,16 +581,16 @@ protected:
         uint64_t address = 0;
         ASSERT_EQ(configure(id, address), 0);
         auto *ring = reinterpret_cast<char *>(address);
-        auto &start = *reinterpret_cast<L0CoreRegSnapshot *>(config.snapshots);
-        start.preflight_status = L0_DFX_PREFLIGHT_LIVE_MEASURED;
+        auto &start = *reinterpret_cast<CoreSwimlaneStartSnapshot *>(config.snapshots);
+        start.preflight_status = CORE_SWIMLANE_PREFLIGHT_LIVE_MEASURED;
         const auto first = initial.value_or(begin);
         start.initial_wptr = first.wptr;
         start.initial_samp_wrt = first.before;
         start.initial_samp_wrt_after = first.after;
-        observed.core_type = L0_DFX_CORE_TYPE_AIC;
+        observed.core_type = CORE_SWIMLANE_CORE_TYPE_AIC;
         const auto stage = [&](const CoreSwimlaneCursor &from, const CoreSwimlaneCursor &to) {
-            const auto guard = l0_readback_guard_offset(from.wptr, config.buffer_len);
-            *reinterpret_cast<uint32_t *>(ring + guard) = L0_DFX_READBACK_GUARD;
+            const auto guard = core_swimlane_readback_guard_offset(from.wptr, config.buffer_len);
+            *reinterpret_cast<uint32_t *>(ring + guard) = CORE_SWIMLANE_READBACK_GUARD;
             observed.begin = from;
             observed.end = to;
             const uint32_t sequence = observed.accepted + 1;
@@ -611,11 +612,11 @@ protected:
         if (accept_wrap) {
             // Overwrite the old tail so publication needs the staged bytes.
             std::memset(ring + begin.wptr, 0, config.buffer_len + 32 - begin.wptr);
-            *reinterpret_cast<uint32_t *>(ring + checkpoint.wptr - 4) = L0_DFX_READBACK_GUARD;
+            *reinterpret_cast<uint32_t *>(ring + checkpoint.wptr - 4) = CORE_SWIMLANE_READBACK_GUARD;
             observed.accepted = observed.offered;
         }
         std::memset(ring + checkpoint.wptr, 'R', end.wptr - checkpoint.wptr);
-        auto &terminal = *reinterpret_cast<L0CoreEndSnapshot *>(config.end_snapshots);
+        auto &terminal = *reinterpret_cast<CoreSwimlaneEndSnapshot *>(config.end_snapshots);
         terminal.wptr = end.wptr;
         terminal.samp_wrt_before = end.before;
         terminal.samp_wrt = end.after;
@@ -625,10 +626,10 @@ protected:
     }
 };
 
-TEST_F(L0RetainedOwner, IdleReaderExceptionDoesNotFailTheNextRun) {
+TEST_F(CoreSwimlaneRetainedOwner, IdleReaderExceptionDoesNotFailTheNextRun) {
     ASSERT_EQ(initialize(true), 0);
     ASSERT_EQ(run_begin(a, path.string()), 0);
-    const auto *unused = l0_dfx_state(reinterpret_cast<void *>(control->configs[1].dfx_shm), 0);
+    const auto *unused = core_swimlane_buffer_state(reinterpret_cast<void *>(control->configs[1].dfx_shm), 0);
     auto injected = std::make_shared<std::atomic<bool>>(false);
     copy_fault::Plan plan;
     plan.after_from_device = [unused, injected](const void *source, size_t) {
@@ -652,14 +653,14 @@ TEST_F(L0RetainedOwner, IdleReaderExceptionDoesNotFailTheNextRun) {
     EXPECT_EQ(owner.finish(), 0);
 }
 
-TEST_P(L0SessionMode, UnknownCoreCannotPublishAnAcceptedPrefixWithAnEmptyTail) {
+TEST_P(CoreSwimlaneSessionMode, UnknownCoreCannotPublishAnAcceptedPrefixWithAnEmptyTail) {
     ASSERT_EQ(initialize(GetParam()), 0);
     expected_ring = {1};
     const auto len = expected_ring.length();
     const CoreSwimlaneCursor checkpoint{16, len + 48, len + 48};
     ASSERT_NO_FATAL_FAILURE(stage_wrap(a, {len - 64, len - 64, len - 64}, checkpoint, checkpoint));
-    auto *state = l0_dfx_state(reinterpret_cast<void *>(control->configs[0].dfx_shm), 0);
-    const uint32_t unknown = L0_DFX_CORE_TYPE_UNKNOWN;
+    auto *state = core_swimlane_buffer_state(reinterpret_cast<void *>(control->configs[0].dfx_shm), 0);
+    const uint32_t unknown = CORE_SWIMLANE_CORE_TYPE_UNKNOWN;
     ASSERT_EQ(profiling_copy_to_device(&state->core_type, &unknown, sizeof(unknown)), 0);
     EXPECT_EQ(run_close(a, true) == 0, continuous);
     EXPECT_EQ(owner.flush(5000, nullptr), !continuous);
@@ -671,7 +672,7 @@ TEST_P(L0SessionMode, UnknownCoreCannotPublishAnAcceptedPrefixWithAnEmptyTail) {
     EXPECT_EQ(owner.finish() != 0, continuous);
 }
 
-TEST_P(L0SessionMode, ShortRunsPublishWithoutLiveBatches) {
+TEST_P(CoreSwimlaneSessionMode, ShortRunsPublishWithoutLiveBatches) {
     ASSERT_EQ(initialize(GetParam()), 0);
     for (const auto id : {a, b, c}) {
         ASSERT_EQ(run_begin(id, path.string()), 0);
@@ -689,19 +690,19 @@ TEST_P(L0SessionMode, ShortRunsPublishWithoutLiveBatches) {
     EXPECT_EQ(owner.finish(), 0);
 }
 
-TEST_P(L0SessionMode, RetirementWakesWaitingReaderBeforeReusingSlot) {
+TEST_P(CoreSwimlaneSessionMode, RetirementWakesWaitingReaderBeforeReusingSlot) {
     ASSERT_EQ(initialize(GetParam()), 0);
     for (const auto id : {a, b, c}) {
         ASSERT_EQ(run_begin(id, path.string()), 0);
         const size_t index = configurations % control->slot_count;
         uint64_t ring = 0;
         ASSERT_EQ(configure(id, ring), 0);
-        const auto *states = l0_dfx_state(reinterpret_cast<void *>(control->configs[index].dfx_shm), 0);
+        const auto *states = core_swimlane_buffer_state(reinterpret_cast<void *>(control->configs[index].dfx_shm), 0);
         auto waiting = std::make_shared<std::promise<void>>();
         auto ready = waiting->get_future();
         copy_fault::Plan plan;
         plan.after_from_device = [this, states, index, waiting](const void *source, size_t size) {
-            if (source != states || size != sizeof(L0BufferState)) return;
+            if (source != states || size != sizeof(CoreSwimlaneBufferState)) return;
             copy_fault::reset();
             EXPECT_TRUE(CoreSwimlaneReaderTestPeer::wait_for_pause(owner, index, *waiting));
         };
@@ -715,7 +716,7 @@ TEST_P(L0SessionMode, RetirementWakesWaitingReaderBeforeReusingSlot) {
     EXPECT_EQ(owner.finish(), 0);
 }
 
-TEST_P(L0SessionMode, LiveReadersSleepAfterWithdrawalAndResumeWithoutRebinding) {
+TEST_P(CoreSwimlaneSessionMode, LiveReadersSleepAfterWithdrawalAndResumeWithoutRebinding) {
     ASSERT_EQ(initialize(GetParam()), 0);
     const unsigned readers = GetParam() ? 2u : 1u;
     for (const auto id : {a, b, c}) {
@@ -733,7 +734,7 @@ TEST_P(L0SessionMode, LiveReadersSleepAfterWithdrawalAndResumeWithoutRebinding) 
     EXPECT_TRUE(allocations.empty());
 }
 
-TEST_P(L0SessionMode, ShortMovingWrapStagesTailThenHeadAndClearsOffersBeforeReuse) {
+TEST_P(CoreSwimlaneSessionMode, ShortMovingWrapStagesTailThenHeadAndClearsOffersBeforeReuse) {
     ASSERT_EQ(initialize(GetParam()), 0);
     expected_ring = {2};
     for (const auto id : {a, b, c}) {
@@ -755,7 +756,7 @@ TEST_P(L0SessionMode, ShortMovingWrapStagesTailThenHeadAndClearsOffersBeforeReus
     EXPECT_EQ(owner.finish(), 0);
 }
 
-TEST_P(L0SessionMode, UnacceptedFirstBatchChecksOnlyTheTerminalWindow) {
+TEST_P(CoreSwimlaneSessionMode, UnacceptedFirstBatchChecksOnlyTheTerminalWindow) {
     ASSERT_EQ(initialize(GetParam()), 0);
     expected_ring = {1};
     const auto len = expected_ring.length();
@@ -783,7 +784,7 @@ TEST_P(L0SessionMode, UnacceptedFirstBatchChecksOnlyTheTerminalWindow) {
     EXPECT_EQ(owner.finish() != 0, continuous);
 }
 
-TEST_P(L0SessionMode, RolloverKeepsTheLowerBoundOfAMovingCounter) {
+TEST_P(CoreSwimlaneSessionMode, RolloverKeepsTheLowerBoundOfAMovingCounter) {
     ASSERT_EQ(initialize(GetParam()), 0);
     expected_ring = {1};
     const auto len = expected_ring.length();
@@ -803,7 +804,7 @@ TEST_P(L0SessionMode, RolloverKeepsTheLowerBoundOfAMovingCounter) {
     EXPECT_EQ(owner.finish(), 0);
 }
 
-TEST_P(L0SessionMode, CounterRolloverPreservesTheTotalByteBound) {
+TEST_P(CoreSwimlaneSessionMode, CounterRolloverPreservesTheTotalByteBound) {
     ASSERT_EQ(initialize(GetParam()), 0);
     const auto len = expected_ring.length();
     // Both parts fit independently, but the counter only advances 120 bytes
@@ -819,7 +820,7 @@ TEST_P(L0SessionMode, CounterRolloverPreservesTheTotalByteBound) {
     EXPECT_EQ(owner.finish() != 0, continuous);
 }
 
-TEST_P(L0SessionMode, MovingWrapAndTailMustAgreeOnTheTotalByteCount) {
+TEST_P(CoreSwimlaneSessionMode, MovingWrapAndTailMustAgreeOnTheTotalByteCount) {
     ASSERT_EQ(initialize(GetParam()), 0);
     const auto len = expected_ring.length();
     ASSERT_NO_FATAL_FAILURE(
@@ -836,7 +837,7 @@ TEST_P(L0SessionMode, MovingWrapAndTailMustAgreeOnTheTotalByteCount) {
     EXPECT_EQ(owner.finish() != 0, continuous);
 }
 
-TEST_P(L0SessionMode, ExtraGeneratedBytesDoNotExtendOrDiscardGmSamples) {
+TEST_P(CoreSwimlaneSessionMode, ExtraGeneratedBytesDoNotExtendOrDiscardGmSamples) {
     ASSERT_EQ(initialize(GetParam()), 0);
     expected_ring = {1};
     const auto len = expected_ring.length();
@@ -863,7 +864,7 @@ TEST_P(L0SessionMode, ExtraGeneratedBytesDoNotExtendOrDiscardGmSamples) {
     EXPECT_EQ(owner.finish(), 0);
 }
 
-TEST_P(L0SessionMode, TwoAcceptedBatchesMustMatchTheIntermediateCounter) {
+TEST_P(CoreSwimlaneSessionMode, TwoAcceptedBatchesMustMatchTheIntermediateCounter) {
     ASSERT_EQ(initialize(GetParam()), 0);
     expected_ring = {1};
     const auto len = expected_ring.length();
@@ -886,7 +887,7 @@ TEST_P(L0SessionMode, TwoAcceptedBatchesMustMatchTheIntermediateCounter) {
     EXPECT_EQ(owner.finish() != 0, continuous);
 }
 
-TEST_P(L0SessionMode, RetiredTailUsesOnlyAcceptedBatchCounters) {
+TEST_P(CoreSwimlaneSessionMode, RetiredTailUsesOnlyAcceptedBatchCounters) {
     ASSERT_EQ(initialize(GetParam()), 0);
     expected_ring = {1};
     const auto len = expected_ring.length();
@@ -914,17 +915,17 @@ TEST_P(L0SessionMode, RetiredTailUsesOnlyAcceptedBatchCounters) {
     EXPECT_EQ(owner.finish(), 0);
 }
 
-TEST_P(L0SessionMode, DeviceAllocationErrorReturnsOriginalStatusAndBlocksNewRuns) {
+TEST_P(CoreSwimlaneSessionMode, DeviceAllocationErrorReturnsOriginalStatusAndBlocksNewRuns) {
     ASSERT_EQ(initialize(GetParam()), 0);
     fail_at_ring = GetParam() ? 2 : 1;
     allocation_error = 507899;
     EXPECT_EQ(run_begin(a, path.string()), allocation_error);
     EXPECT_TRUE(owner.poisoned());
     EXPECT_EQ(run_begin(b, path.string()), PTO_RUNTIME_ERR_INVALID_STATE);
-    EXPECT_EQ(l0_test_hal_open_channels(), 0);
+    EXPECT_EQ(core_swimlane_test_hal_open_channels(), 0);
 }
 
-TEST_P(L0SessionMode, StoppedProducerWithUnwritableOutputAllowsNextCapture) {
+TEST_P(CoreSwimlaneSessionMode, StoppedProducerWithUnwritableOutputAllowsNextCapture) {
     const bool retained = GetParam();
     ASSERT_EQ(initialize(retained), 0);
     auto regular_file = path / "file";
@@ -946,7 +947,7 @@ TEST_P(L0SessionMode, StoppedProducerWithUnwritableOutputAllowsNextCapture) {
     EXPECT_TRUE(allocations.empty());
 }
 
-TEST_P(L0SessionMode, FirstCaptureLatchesLengthAndLaterZeroInheritsIt) {
+TEST_P(CoreSwimlaneSessionMode, FirstCaptureLatchesLengthAndLaterZeroInheritsIt) {
     const bool retained = GetParam();
     ASSERT_EQ(initialize(retained), 0);
     expected_ring = {1};
@@ -973,14 +974,14 @@ TEST_P(L0SessionMode, FirstCaptureLatchesLengthAndLaterZeroInheritsIt) {
     EXPECT_EQ(owner.validate_ring_size(2), 0);
 }
 
-INSTANTIATE_TEST_SUITE_P(OrdinaryAndRetained, L0SessionMode, testing::Bool());
+INSTANTIATE_TEST_SUITE_P(OrdinaryAndRetained, CoreSwimlaneSessionMode, testing::Bool());
 
-TEST_F(L0RetainedOwner, FaultStopJoinsWriterAndPreservesSessionUntilReset) {
+TEST_F(CoreSwimlaneRetainedOwner, FaultStopJoinsWriterAndPreservesSessionUntilReset) {
     ASSERT_EQ(hold_writer(), 0);
     expected_ring = {1};
     ASSERT_EQ(run_begin(a, path.string(), 1), 0);
     const auto live = allocations;
-    const int channels = l0_test_hal_open_channels();
+    const int channels = core_swimlane_test_hal_open_channels();
     uint64_t ring;
     ASSERT_EQ(configure(a, ring), 0);
     ASSERT_EQ(run_close(a, true), 0);
@@ -1001,10 +1002,10 @@ TEST_F(L0RetainedOwner, FaultStopJoinsWriterAndPreservesSessionUntilReset) {
     EXPECT_FALSE(owner.can_admit());
     EXPECT_NE(owner.validate_ring_size(2), 0);
     EXPECT_EQ(allocations, live);
-    EXPECT_EQ(l0_test_hal_open_channels(), channels);
+    EXPECT_EQ(core_swimlane_test_hal_open_channels(), channels);
     EXPECT_EQ(stops, 0);
 
-    l0_test_hal_reset();
+    core_swimlane_test_hal_reset();
     owner.abandon_after_device_reset();
     EXPECT_EQ(allocations, live);  // No device frees on the stale generation.
     EXPECT_EQ(stops, 0);
@@ -1017,7 +1018,7 @@ TEST_F(L0RetainedOwner, FaultStopJoinsWriterAndPreservesSessionUntilReset) {
     EXPECT_EQ(allocations, live);
 }
 
-TEST_F(L0RetainedOwner, FaultStopJoinsBothAdmittedLiveReadersBeforeReset) {
+TEST_F(CoreSwimlaneRetainedOwner, FaultStopJoinsBothAdmittedLiveReadersBeforeReset) {
     ASSERT_EQ(initialize(true), 0);
 
     hold_readers();
@@ -1039,7 +1040,7 @@ TEST_F(L0RetainedOwner, FaultStopJoinsBothAdmittedLiveReadersBeforeReset) {
     EXPECT_EQ(allocations, live);
 }
 
-class OrdinaryReaderAllocationFailure : public L0RetainedOwner,
+class OrdinaryReaderAllocationFailure : public CoreSwimlaneRetainedOwner,
                                         public testing::WithParamInterface<uint32_t> {};
 
 TEST_P(OrdinaryReaderAllocationFailure, FallsBackToTerminalReadback) {
@@ -1059,7 +1060,7 @@ TEST_P(OrdinaryReaderAllocationFailure, FallsBackToTerminalReadback) {
 
 INSTANTIATE_TEST_SUITE_P(DefaultAndExplicitRing, OrdinaryReaderAllocationFailure, testing::Values(0u, 1u));
 
-TEST_F(L0RetainedOwner, RetainedReaderAllocationFailureReleasesBothSlotsAndAllowsRetry) {
+TEST_F(CoreSwimlaneRetainedOwner, RetainedReaderAllocationFailureReleasesBothSlotsAndAllowsRetry) {
     ASSERT_EQ(initialize(true), 0);
     EXPECT_EQ(begin_with_reader_allocation_failure(2), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
     EXPECT_EQ(binds.load(), 1u);
@@ -1075,7 +1076,7 @@ TEST_F(L0RetainedOwner, RetainedReaderAllocationFailureReleasesBothSlotsAndAllow
     EXPECT_EQ(owner.finish(), 0);
 }
 
-TEST_F(L0RetainedOwner, OrdinaryReaderBindFailureFallsBackToTerminalReadback) {
+TEST_F(CoreSwimlaneRetainedOwner, OrdinaryReaderBindFailureFallsBackToTerminalReadback) {
     ASSERT_EQ(fail_reader_bind(), 0);
     for (const auto id : {a, b}) {
         ASSERT_EQ(run_begin(id, path.string()), 0);
@@ -1090,17 +1091,17 @@ TEST_F(L0RetainedOwner, OrdinaryReaderBindFailureFallsBackToTerminalReadback) {
     EXPECT_TRUE(allocations.empty());
 }
 
-TEST_F(L0RetainedOwner, TerminalReadbackRejectsOvercopyWithoutAReader) {
+TEST_F(CoreSwimlaneRetainedOwner, TerminalReadbackRejectsOvercopyWithoutAReader) {
     ASSERT_EQ(fail_reader_bind(), 0);
     ASSERT_EQ(run_begin(a, path.string()), 0);
     ASSERT_EQ(control->incremental_copy, 0u);
     const auto &config = control->configs[0];
     uint64_t ring = 0;
     ASSERT_EQ(configure(a, ring), 0);
-    auto &start = *reinterpret_cast<L0CoreRegSnapshot *>(config.snapshots);
-    start.preflight_status = L0_DFX_PREFLIGHT_LIVE_MEASURED;
+    auto &start = *reinterpret_cast<CoreSwimlaneStartSnapshot *>(config.snapshots);
+    start.preflight_status = CORE_SWIMLANE_PREFLIGHT_LIVE_MEASURED;
     start.initial_samp_wrt = start.initial_samp_wrt_after = 1000;
-    auto &end = *reinterpret_cast<L0CoreEndSnapshot *>(config.end_snapshots);
+    auto &end = *reinterpret_cast<CoreSwimlaneEndSnapshot *>(config.end_snapshots);
     end.wptr = 64;
     end.samp_wrt_before = end.samp_wrt = 1032;
     EXPECT_NE(run_close(a, true), 0);
@@ -1110,10 +1111,10 @@ TEST_F(L0RetainedOwner, TerminalReadbackRejectsOvercopyWithoutAReader) {
     EXPECT_EQ(owner.finish(), 0);
 }
 
-TEST_F(L0RetainedOwner, FailedControlCopyAfterReaderBindFailureQuarantinesDevice) {
+TEST_F(CoreSwimlaneRetainedOwner, FailedControlCopyAfterReaderBindFailureQuarantinesDevice) {
     ASSERT_EQ(fail_reader_bind(), 0);
     copy_fault::Plan plan{};
-    plan.fail_to_device_size = sizeof(L0ExecutionControl);
+    plan.fail_to_device_size = sizeof(CoreSwimlaneExecutionControl);
     plan.fail_rc = -72;
     copy_fault::arm(plan);
     EXPECT_EQ(run_begin(a, path.string()), -72);
@@ -1122,7 +1123,7 @@ TEST_F(L0RetainedOwner, FailedControlCopyAfterReaderBindFailureQuarantinesDevice
     EXPECT_NE(run_begin(b, path.string()), 0);
 }
 
-TEST_F(L0RetainedOwner, RetainedReaderBindFailureReleasesBothSlotsAndAllowsRetry) {
+TEST_F(CoreSwimlaneRetainedOwner, RetainedReaderBindFailureReleasesBothSlotsAndAllowsRetry) {
     ASSERT_EQ(
         initialize(
             true,
@@ -1146,7 +1147,7 @@ TEST_F(L0RetainedOwner, RetainedReaderBindFailureReleasesBothSlotsAndAllowsRetry
     EXPECT_EQ(owner.finish(), 0);
 }
 
-TEST_F(L0RetainedOwner, FailedWriterBindQuarantinesAllGMAndWakesFlush) {
+TEST_F(CoreSwimlaneRetainedOwner, FailedWriterBindQuarantinesAllGMAndWakesFlush) {
     ASSERT_EQ(
         initialize(
             true,
@@ -1166,7 +1167,7 @@ TEST_F(L0RetainedOwner, FailedWriterBindQuarantinesAllGMAndWakesFlush) {
     EXPECT_FALSE(owner.can_admit());
     ASSERT_NE(owner.finish(), 0);
     EXPECT_GT(allocations.size(), 0u);
-    EXPECT_GT(l0_test_hal_open_channels(), 0);
+    EXPECT_GT(core_swimlane_test_hal_open_channels(), 0);
     EXPECT_EQ(notifications.load(), 1);
     owner.stop_for_device_failure();
     owner.abandon_after_device_reset();

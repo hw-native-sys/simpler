@@ -676,7 +676,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
     }
 
     if (prepared.dfx.core_swimlane_enabled()) {
-        const int rc = validate_l0_ring_size(prepared.config.core_swimlane_ring_size_mib);
+        const int rc = validate_core_swimlane_ring_size(prepared.config.core_swimlane_ring_size_mib);
         if (rc != 0) return LaunchTransactionResult{rc, LaunchProgress::NotStarted, LaunchReceipt{}};
     }
 
@@ -775,9 +775,9 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                                    dep_rc;
                     }
                     if (prepared.dfx.core_swimlane_enabled()) {
-                        if (int l0_rc = start_l0_capture(prepared); l0_rc != 0) {
+                        if (int core_swimlane_rc = start_core_swimlane_capture(prepared); core_swimlane_rc != 0) {
                             undo_admission_attempt(prepared.dfx, prepared.kernel_args.args.dfx_recording_key);
-                            return l0_rc;
+                            return core_swimlane_rc;
                         }
                     }
                     // All enabled owners now hold their own run's backing.
@@ -825,7 +825,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                 if (join_rc != 0) return join_rc;
             }
             if (prepared.dfx.core_swimlane_enabled()) {
-                const int warm_rc = warmup_l0_sampler(streams.aicpu, sink);
+                const int warm_rc = warmup_core_swimlane_sampler(streams.aicpu, sink);
                 if (warm_rc != 0) return warm_rc;
             }
             const int entry_rc = queue_run_entry(prepared, sink);
@@ -1110,7 +1110,7 @@ std::optional<int> DeviceRunner::progress_execution_proofs(ActiveExecution &acti
     return DeviceRunnerBase::progress_execution_proofs(active);
 }
 
-int DeviceRunner::start_l0_capture(PreparedExecution &prepared) {
+int DeviceRunner::start_core_swimlane_capture(PreparedExecution &prepared) {
     const bool retained = retains_runs();
     int rc = PTO_RUNTIME_ERR_INTERNAL;
     try {
@@ -1119,7 +1119,7 @@ int DeviceRunner::start_l0_capture(PreparedExecution &prepared) {
         rtContext_t context = owned_context_;
         rc = context == nullptr ? rtCtxGetCurrent(&context) : 0;
         if (rc == 0) {
-            rc = l0_runs_.initialize(
+            rc = core_swimlane_runs_.initialize(
                 retained, device_id_, PLATFORM_MAX_CORES, prepared.kernel_args.args.regs,
                 [this](size_t bytes, void *&ptr) -> int {
                     int status = 0;
@@ -1139,14 +1139,14 @@ int DeviceRunner::start_l0_capture(PreparedExecution &prepared) {
                     note_diagnostic_credit_released();
                 },
                 [this](void *ack) {
-                    return stop_l0_session(ack);
+                    return stop_core_swimlane_session(ack);
                 }
             );
         }
         if (rc == 0)
-            rc = l0_runs_.run_begin(
+            rc = core_swimlane_runs_.run_begin(
                 prepared.kernel_args.args.dfx_recording_key, prepared.dfx.output.directory().string(),
-                prepared.config.core_swimlane_ring_size_mib, &prepared.kernel_args.args.l0_execution_control
+                prepared.config.core_swimlane_ring_size_mib, &prepared.kernel_args.args.core_swimlane_execution_control
             );
     } catch (const std::bad_alloc &) {
         rc = SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
@@ -1154,7 +1154,7 @@ int DeviceRunner::start_l0_capture(PreparedExecution &prepared) {
         LOG_WARN("Core Swimlane setup failed: %s", error.what());
         rc = PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (l0_runs_.poisoned()) {
+    if (core_swimlane_runs_.poisoned()) {
         if (rc == 0) rc = PTO_RUNTIME_ERR_INVALID_STATE;
         mark_device_unusable(rc);
         stop_shared_collectors_for_device_failure();
@@ -1173,34 +1173,34 @@ int DeviceRunner::start_l0_capture(PreparedExecution &prepared) {
         static_cast<unsigned long long>(prepared.kernel_args.args.dfx_recording_key), rc
     );
     prepared.dfx.enable_core_swimlane = false;
-    prepared.kernel_args.args.enable_profiling_flag &= ~SIMPLER_DFX_FLAG_L0_SWIMLANE;
+    prepared.kernel_args.args.enable_profiling_flag &= ~SIMPLER_DFX_FLAG_CORE_SWIMLANE;
     return 0;
 }
 
-bool DeviceRunner::withdraw_l0_run(uint64_t recording_key) noexcept {
+bool DeviceRunner::withdraw_core_swimlane_run(uint64_t recording_key) noexcept {
     try {
-        return l0_runs_.withdraw(recording_key);
+        return core_swimlane_runs_.withdraw(recording_key);
     } catch (...) {
         mark_device_unusable(PTO_RUNTIME_ERR_INTERNAL);
         return false;
     }
 }
 
-int DeviceRunner::launch_l0_payload(rtStream_t stream, const L0ConfigArgs &config) {
+int DeviceRunner::launch_core_swimlane_payload(rtStream_t stream, const CoreSwimlaneConfigArgs &config) {
     InitArgs args{};
-    args.l0_capture = config;
+    args.core_swimlane_capture = config;
     return launch_aicpu_payload(stream, &args, sizeof(args), host::KernelNames::InitName, 1);
 }
 
-int DeviceRunner::warmup_l0_sampler(rtStream_t stream, LaunchProgressSink &sink) {
+int DeviceRunner::warmup_core_swimlane_sampler(rtStream_t stream, LaunchProgressSink &sink) {
     bool submitted = false;
-    const int rc = l0_runs_.submit_warmup(
+    const int rc = core_swimlane_runs_.submit_warmup(
         [&](uint64_t pool) {
-            L0ConfigArgs config{};
+            CoreSwimlaneConfigArgs config{};
             config.dfx_shm = pool;
             config.core_count = 1;
-            config.reuse_l0_layout = L0_CONFIG_WARMUP;
-            return launch_l0_payload(stream, config);
+            config.mode = CORE_SWIMLANE_CONFIG_WARMUP;
+            return launch_core_swimlane_payload(stream, config);
         },
         submitted
     );
@@ -1212,7 +1212,7 @@ int DeviceRunner::warmup_l0_sampler(rtStream_t stream, LaunchProgressSink &sink)
     return aclrtSynchronizeStreamWithTimeout(stream, timeout_config_.stream_sync_timeout_ms);
 }
 
-int DeviceRunner::stop_l0_session(void *ack) {
+int DeviceRunner::stop_core_swimlane_session(void *ack) {
     // At healthy close all runs and their writers have retired. The runner's
     // control stream and InitName are still live until finalize_common().
     rtStream_t stream = static_cast<rtStream_t>(kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu));
@@ -1222,12 +1222,12 @@ int DeviceRunner::stop_l0_session(void *ack) {
     uint32_t stopped = 0;
     if (ack == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
 
-    L0ConfigArgs config{};
+    CoreSwimlaneConfigArgs config{};
     config.core_count = 1;
-    config.reuse_l0_layout = L0_CONFIG_STOP_SESSION;
+    config.mode = CORE_SWIMLANE_CONFIG_STOP_SESSION;
     config.dfx_shm = reinterpret_cast<uint64_t>(ack);
     int rc = copy_to_device(ack, &stopped, sizeof(stopped));
-    if (rc == 0) rc = launch_l0_payload(stream, config);
+    if (rc == 0) rc = launch_core_swimlane_payload(stream, config);
     if (rc == 0) rc = aclrtSynchronizeStreamWithTimeout(stream, timeout_config_.stream_sync_timeout_ms);
     if (rc == 0) rc = copy_from_device(&stopped, ack, sizeof(stopped));
     if (rc != 0 || stopped != 1) {
@@ -1240,7 +1240,7 @@ int DeviceRunner::stop_l0_session(void *ack) {
     return 0;
 }
 
-int DeviceRunner::close_l0_run(
+int DeviceRunner::close_core_swimlane_run(
     PreparedExecution &prepared, bool device_execution_complete, const DfxExecutionEndRecord *end
 ) noexcept {
     if (!prepared.dfx.core_swimlane_enabled()) {
@@ -1251,7 +1251,7 @@ int DeviceRunner::close_l0_run(
     try {
         // Only this run's own fence can hand its slot to the writer. A whole
         // stream synchronize here would couple its host retirement to later runs.
-        rc = l0_runs_.run_close(
+        rc = core_swimlane_runs_.run_close(
             prepared.kernel_args.args.dfx_recording_key, device_execution_complete && can_accept_run(), end
         );
     } catch (...) {
@@ -1272,12 +1272,13 @@ int DeviceRunner::close_l0_run(
 int DeviceRunner::teardown_collectors_after_run(PreparedExecution &prepared, bool device_execution_complete) {
     if (prepared.caller_owns_submission) return 0;
     const int end_rc = settle_dfx_execution(prepared, device_execution_complete);
-    const int l0_rc = close_l0_run(prepared, device_execution_complete, program_dfx_end(prepared));
+    const int core_swimlane_rc =
+        close_core_swimlane_run(prepared, device_execution_complete, program_dfx_end(prepared));
     if (prepared.retirement_device_rc != 0) return prepared.retirement_device_rc;
     const int rc = teardown_shared_collectors_after_run(
         prepared.dfx, prepared.pipeline_slot, prepared.kernel_args.args.dfx_recording_key, device_execution_complete
     );
-    return end_rc != 0 ? end_rc : (rc != 0 ? rc : l0_rc);
+    return end_rc != 0 ? end_rc : (rc != 0 ? rc : core_swimlane_rc);
 }
 
 int DeviceRunner::retire_completed_execution(ActiveExecution &active) {
@@ -1488,7 +1489,7 @@ void DeviceRunner::emit_device_dep_gen_graph(
 void DeviceRunner::cleanup_execution(PreparedExecution &prepared, bool launched) noexcept {
     if (!prepared.resources_owned) return;
     (void)retire_calendar_fault(prepared, true);
-    if (launched && prepared.retirement_device_rc == 0) (void)close_l0_run(prepared, false, nullptr);
+    if (launched && prepared.retirement_device_rc == 0) (void)close_core_swimlane_run(prepared, false, nullptr);
 
     // Before anything is released, and before the poison is read: a queued
     // stream wait naming one of this run's boundaries must not outlive the
@@ -1588,7 +1589,7 @@ int DeviceRunner::queue_cross_run_wait(
 
 void DeviceRunner::mark_device_unusable(int runtime_rc) {
     device_unusable_.store(true, std::memory_order_release);
-    l0_runs_.request_stop_for_device_failure();
+    core_swimlane_runs_.request_stop_for_device_failure();
     if (execution_mode_latch_.is_kernel()) kernel_exec_state_.poison(runtime_rc);
 }
 
@@ -1602,7 +1603,7 @@ int DeviceRunner::quiesce_host_uses() {
     begin_fatal_close();
     stop_shared_collectors_for_device_failure();
     dep_gen_collector_.stop_for_device_failure();
-    l0_runs_.stop_for_device_failure();
+    core_swimlane_runs_.stop_for_device_failure();
     // Admission and native host operations are fenced by ChipWorker. A zero
     // result proves last use, not device health or registration retirement.
     // Keep ACL and all backing alive until explicit Host unregistration.
@@ -1820,7 +1821,7 @@ int DeviceRunner::finalize_impl() {
         begin_fatal_close();
         stop_shared_collectors_for_device_failure();
         dep_gen_collector_.stop_for_device_failure();
-        l0_runs_.stop_for_device_failure();
+        core_swimlane_runs_.stop_for_device_failure();
 
         // force_reset_device() returns 0 only when its post-reset probe confirms
         // the card, so a second pass can recover a poison the first pass could not. A
@@ -1865,7 +1866,7 @@ int DeviceRunner::finalize_impl() {
         }
         abandon_shared_collectors_after_device_reset();
         dep_gen_collector_.abandon_after_device_reset();
-        l0_runs_.abandon_after_device_reset();
+        core_swimlane_runs_.abandon_after_device_reset();
         int abandon_rc = abandon_common_after_device_failure();
         owned_context_ = nullptr;
         acl_device_ref_ = false;
@@ -1892,12 +1893,12 @@ int DeviceRunner::finalize_impl() {
                 return rc;
             }
         }
-        // L0 rings are sized for the physical core table and survive logical
+        // Core Swimlane rings are sized for the physical core table and survive logical
         // collector shape changes. Drain the writer and release them only here,
         // while their allocator and context are still live.
-        const int l0_rc = l0_runs_.finish();
-        if (l0_runs_.poisoned()) {
-            const int failure = l0_rc != 0 ? l0_rc : PTO_RUNTIME_ERR_INVALID_STATE;
+        const int core_swimlane_rc = core_swimlane_runs_.finish();
+        if (core_swimlane_runs_.poisoned()) {
+            const int failure = core_swimlane_rc != 0 ? core_swimlane_rc : PTO_RUNTIME_ERR_INVALID_STATE;
             mark_device_unusable(failure);
             const int reset_rc = finalize_impl();
             return reset_rc != 0 ? reset_rc : failure;
@@ -1906,7 +1907,7 @@ int DeviceRunner::finalize_impl() {
         // Preserve both for a later close, before any allocator sweep or reset.
         collector_rc = finalize_collectors();
         if (terminal_backing_retained()) return collector_rc;
-        if (collector_rc == 0) collector_rc = l0_rc;
+        if (collector_rc == 0) collector_rc = core_swimlane_rc;
 
         // Ordinary release failures retain backing for retry. Sticky device errors
         // use the shared owned-reset policy; borrowed contexts never take that path.
@@ -2108,7 +2109,7 @@ int DeviceRunner::prepare_collector_storage(const Runtime &runtime, PreparedExec
     uint32_t enable_profiling_flag = SIMPLER_DFX_FLAG_NONE;
     if (dfx.dump_args_enabled()) SIMPLER_SET_DFX_FLAG(enable_profiling_flag, SIMPLER_DFX_FLAG_DUMP_ARGS);
     if (dfx.chip_swimlane_enabled()) SIMPLER_SET_DFX_FLAG(enable_profiling_flag, SIMPLER_DFX_FLAG_CHIP_SWIMLANE);
-    if (dfx.core_swimlane_enabled()) SIMPLER_SET_DFX_FLAG(enable_profiling_flag, SIMPLER_DFX_FLAG_L0_SWIMLANE);
+    if (dfx.core_swimlane_enabled()) SIMPLER_SET_DFX_FLAG(enable_profiling_flag, SIMPLER_DFX_FLAG_CORE_SWIMLANE);
     if (dfx.pmu_enabled) SIMPLER_SET_DFX_FLAG(enable_profiling_flag, SIMPLER_DFX_FLAG_PMU);
     // The device flag drives the AICPU writer only; a host-orch runtime has no
     // device-side dep_gen to switch on.

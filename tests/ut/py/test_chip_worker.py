@@ -4140,8 +4140,8 @@ class TestMailboxConfigRoundtrip:
         with pytest.raises(ValueError, match="outer_calendar_hash_reserved_ must be 0"):
             _read_config_from_mailbox(memoryview(buf))
 
-    @pytest.mark.parametrize("enable_l0", [False, True])
-    def test_config_roundtrip(self, enable_l0):
+    @pytest.mark.parametrize("enable_core_swimlane", [False, True])
+    def test_config_roundtrip(self, enable_core_swimlane):
         # Guards the worker mailbox ABI: pack a CallConfig with _CFG_FMT, then
         # decode it with _read_config_from_mailbox and assert every field
         # survives. Catches field-order / offset drift in the packed layout
@@ -4155,8 +4155,8 @@ class TestMailboxConfigRoundtrip:
 
         cfg = CallConfig()
         cfg.enable_chip_swimlane = 3
-        cfg.enable_core_swimlane = enable_l0
-        cfg.core_swimlane_ring_size_mib = 128 if enable_l0 else 0
+        cfg.enable_core_swimlane = enable_core_swimlane
+        cfg.core_swimlane_ring_size_mib = 128 if enable_core_swimlane else 0
         cfg.calendar_pgo_mode = "graph_only"
         cfg.outer_calendar_hash = 0xFFFFFFFFFFFFFFFF
         cfg.enable_dump_args = 2
@@ -4190,7 +4190,7 @@ class TestMailboxConfigRoundtrip:
         assert buf[_OFF_CONFIG + 48 : _OFF_CONFIG + 57] == b"/tmp/out\0"
         decoded = _read_config_from_mailbox(memoryview(buf))
         assert decoded.enable_chip_swimlane == 3
-        assert decoded.enable_core_swimlane is enable_l0
+        assert decoded.enable_core_swimlane is enable_core_swimlane
         assert decoded.core_swimlane_ring_size_mib == cfg.core_swimlane_ring_size_mib
         assert decoded.calendar_pgo_mode == 1
         assert decoded.outer_calendar_hash == 0xFFFFFFFFFFFFFFFF

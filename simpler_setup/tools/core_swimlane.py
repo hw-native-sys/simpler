@@ -169,12 +169,12 @@ ARCH_CONFIG = {
 # Step 1: read kernel metadata (source path + core_type) from the test file
 # ---------------------------------------------------------------------------
 def _first_platform_case(cls, platform):
-    """The case l0 auto-pins when `--case` is omitted: the name of the FIRST
-    `CASES[*]` that lists `platform` in its `platforms` (manual or not — l0
-    always dumps with `--manual include`). None if no case lists the platform.
-    Auto-pinning one case makes the dump deterministic (no "run all cases,
-    reconstruct from the newest dump dir" ambiguity), and ties the synthesized
-    slot-48 replay to the SAME case the dump ran."""
+    """Return the first case name for this platform, or None if none match.
+
+    When `--case` is omitted, Core Swimlane selects one case so the dump and
+    the synthesized slot-48 replay use the same inputs. Manual cases qualify
+    because the dump runs with `--manual include`.
+    """
     for c in getattr(cls, "CASES", []):
         if platform in c.get("platforms", []):
             return c.get("name")
@@ -585,8 +585,8 @@ def _split_cores(members):
 
 
 def _member_entry_symbol(m):
-    """Per-member renamed kernel entry symbol (B-tier separate compilation)."""
-    return f"l0_f{m['func_id']}_entry"
+    """Return the member-specific entry name for the combined replay translation unit."""
+    return f"core_swimlane_f{m['func_id']}_entry"
 
 
 def emit_replay_kernel_combined(members, cfg) -> str:
@@ -595,7 +595,7 @@ def emit_replay_kernel_combined(members, cfg) -> str:
     `members` is the mix's incore metadata in func_id (slot) order — each
     {"func_id","core_type","source"(abs Path),"name"}.
 
-    Two regimes by AIV count:
+    Two regimes by number of distinct AIV sources:
 
     * **A-tier (<=1 AIV)** — single translation unit: the AIC member is
       `#include`d under `#if defined(__DAV_CUBE__)`, the AIV member under
@@ -608,17 +608,14 @@ def emit_replay_kernel_combined(members, cfg) -> str:
       lanes legitimately run the same kernel (a duplicate func_id collapsed
       above), each lane differing only by `get_subblockid()`.
 
-    * **B-tier (2 AIV)** — still ONE translation unit, but the two AIV `.cpp`
-      share file-scope names (`static get_num_tiles`, `extern "C" kernel_entry`),
-      so each `#include` is wrapped in `#define`-renames + `#undef`
-      (`kernel_entry`->`l0_f<id>_entry`, `get_num_tiles`->`l0_f<id>_get_num_tiles`).
-      Both AIV includes sit under `#if defined(__DAV_VEC__)` so the vector ISA
-      target feature is in scope (an un-guarded include compiles for the wrong
-      arch — that is why separate compilation failed). `replay_entry` routes per
-      sub-core, and per AIV lane via `get_subblockid()`.
+    * **B-tier (two distinct AIV sources)** — Both sources share one translation
+      unit under `#if defined(__DAV_VEC__)` so vector instructions are available.
+      Each `#include` temporarily renames `kernel_entry` and `get_num_tiles` by
+      `func_id` to avoid name collisions. `replay_entry` uses `get_subblockid()`
+      to select the entry for each AIV lane.
 
-    NOTE (tier C, PLAN §3.4): cross-core sync the orchestration drove is absent
-    in this isolated replay, so inter-core waits are optimistic.
+    Isolated replay omits cross-core synchronization performed by the
+    orchestrator, so it can underestimate inter-core wait times.
     """
     aic, aiv = _split_cores(members)
     # Two AIV members that share ONE source are the same program on both lanes —
@@ -670,12 +667,8 @@ extern "C" __global__ AICORE void replay_entry(__gm__ int64_t *args) {{
 }}
 """
 
-    # B-tier (2 AIV): ONE TU like A-tier. The two AIV .cpp share file-scope names
-    # (static get_num_tiles + extern "C" kernel_entry), so each #include is
-    # wrapped in #define-renames + #undef. Both AIV includes go under
-    # #if defined(__DAV_VEC__) so the vector ISA target feature is in scope (an
-    # un-guarded include compiles for the wrong arch — that broke separate
-    # compilation). The renamed entries are routed per sub-core / AIV lane.
+    # Keep both sources in the vector ISA scope and limit each set of
+    # renaming macros to its own include so the two kernels can coexist.
     aiv0, aiv1 = aiv[0], aiv[1]
 
     def rename_block(m):
@@ -686,7 +679,7 @@ extern "C" __global__ AICORE void replay_entry(__gm__ int64_t *args) {{
         # shares OTHER file-scope statics must add them to this list.
         return (
             f"#define kernel_entry {_member_entry_symbol(m)}\n"
-            f"#define get_num_tiles l0_f{m['func_id']}_get_num_tiles\n"
+            f"#define get_num_tiles core_swimlane_f{m['func_id']}_get_num_tiles\n"
             f'#include "{m["source"]}"\n'
             f"#undef get_num_tiles\n"
             f"#undef kernel_entry\n"
@@ -711,8 +704,8 @@ extern "C" __global__ AICORE void replay_entry(__gm__ int64_t *args) {{
 #endif
 
 // Combined mix replay_entry (B-tier: 2 AIV) — single TU. Each member #include is
-// wrapped in #define-renames (kernel_entry -> l0_f<id>_entry, get_num_tiles ->
-// l0_f<id>_get_num_tiles) + #undef so the two AIV kernels' shared file-scope
+// wrapped in #define-renames (kernel_entry -> core_swimlane_f<id>_entry, get_num_tiles ->
+// core_swimlane_f<id>_get_num_tiles) + #undef so the two AIV kernels' shared file-scope
 // names don't clash; each include sits under its sub-core arch guard so the ISA
 // target feature is in scope. Mix members (slot order): {desc}
 {cube_inc}{vec_inc}

@@ -12,7 +12,7 @@
 #include <cstdint>
 
 #include "aicpu/chip_swimlane_collector_aicpu.h"
-#include "common/l0_profiling.h"
+#include "common/core_swimlane_profiling.h"
 #include "aicpu_executor.h"
 #include "supervisor.h"
 #include "runtime.h"

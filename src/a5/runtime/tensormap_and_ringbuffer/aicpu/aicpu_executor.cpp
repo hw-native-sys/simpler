@@ -31,7 +31,7 @@
 #include "aicpu/platform_entry_args.h"
 #include "callable_protocol.h"
 #include "common/kernel_args.h"
-#include "common/l0_profiling.h"
+#include "common/core_swimlane_profiling.h"
 #include "dispatch_payload.h"
 #include "runtime.h"
 #include "tensormap_and_ringbuffer/launch_entry_admission.h"
@@ -983,7 +983,7 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         // landing behind an already-published success.
         // A failed core retirement prohibits sampler register reads even if
         // execution failed first.
-        if (is_l0_swimlane_enabled() && !sched_ctx_.snapshot_retired_l0_cores(*runtime)) {
+        if (is_core_swimlane_enabled() && !sched_ctx_.snapshot_retired_core_swimlane(*runtime)) {
             terminal_.record(-1, DeviceRunCodeSource::ShutdownRc);
             if (run_rc == 0) run_rc = -1;
         }

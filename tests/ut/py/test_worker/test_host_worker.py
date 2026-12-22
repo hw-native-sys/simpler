@@ -1527,7 +1527,7 @@ def test_two_frame_swimlane_log_flush_before_completion(monkeypatch, chip_swimla
 
 
 @pytest.mark.parametrize(
-    ("platform", "runtime", "l0", "expected"),
+    ("platform", "runtime", "core_swimlane", "expected"),
     [
         ("a5", "tensormap_and_ringbuffer", 1, True),
         ("a5sim", "tensormap_and_ringbuffer", 1, False),
@@ -1537,15 +1537,15 @@ def test_two_frame_swimlane_log_flush_before_completion(monkeypatch, chip_swimla
         ("a5", "tensormap_and_ringbuffer", 0, False),
     ],
 )
-def test_chip_dispatch_marks_only_a5_l0_for_close(platform, runtime, l0, expected):
+def test_chip_dispatch_marks_only_a5_core_swimlane_for_close(platform, runtime, core_swimlane, expected):
     harness = _TwoFrameLoopHarness(chip_platform=platform, chip_runtime=runtime)
     harness.cw._validate_execution_context = lambda: None
     try:
-        assert not worker_mod._child_used_a5_l0(harness.shm)
-        harness.publish(0, 1, state=worker_mod._PREPARE_READY, core_swimlane=l0)
+        assert not worker_mod._child_used_a5_core_swimlane(harness.shm)
+        harness.publish(0, 1, state=worker_mod._PREPARE_READY, core_swimlane=core_swimlane)
         harness.start()
         harness.wait_state(0, worker_mod._FRAME_STAGED)
-        assert worker_mod._child_used_a5_l0(harness.shm) is expected
+        assert worker_mod._child_used_a5_core_swimlane(harness.shm) is expected
         _mailbox_store_i32(harness.state_addr(0), worker_mod._ACTIVATE)
         assert harness.cw.launched[0].wait(5.0)
         harness.cw.completed[0].set()
@@ -1554,7 +1554,7 @@ def test_chip_dispatch_marks_only_a5_l0_for_close(platform, runtime, l0, expecte
         assert harness.cw.launched[1].wait(5.0)
         harness.cw.completed[1].set()
         harness.wait_state(1, worker_mod._TASK_DONE)
-        assert worker_mod._child_used_a5_l0(harness.shm) is expected
+        assert worker_mod._child_used_a5_core_swimlane(harness.shm) is expected
     finally:
         harness.close()
 
