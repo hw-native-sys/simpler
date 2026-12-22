@@ -31,7 +31,7 @@ def _timeout_override(name: str, default: int, maximum: int) -> int:
 
 
 def a2a3_cleanup_timeout_s() -> float:
-    """Allow for the SDMA handoff, device drain, then reset, probe and reporting."""
+    """Allow for one device drain, reset, probe and cleanup report."""
     # Match resolve_onboard_timeout_config before launching a device process.
     # Invalid fields default individually. Invalid ordering resets the whole profile.
     default_op_us, default_sync_ms = 45_000_000, 50_000
@@ -39,11 +39,10 @@ def a2a3_cleanup_timeout_s() -> float:
     op_us = _timeout_override("SIMPLER_OP_EXECUTE_TIMEOUT_US", default_op_us, 2**64 - 1)
     sync_ms = _timeout_override("SIMPLER_STREAM_SYNC_TIMEOUT_MS", default_sync_ms, 2**31 - 1)
     if not scheduler_ms * 1000 < op_us < sync_ms * 1000 or sync_ms <= scheduler_ms + 1500:
-        op_us, sync_ms = default_op_us, default_sync_ms
+        sync_ms = default_sync_ms
 
-    # DeviceRunner::finalize_impl waits before draining. Reset has no caller-supplied timeout.
-    handoff_ms = max(10_000, (op_us + 999) // 1000 + 5_000)
-    return (handoff_ms + sync_ms) / 1000 + 30.0
+    # An SDMA Worker gets one reset attempt. The reset API has no caller-supplied timeout.
+    return sync_ms / 1000 + 30.0
 
 
 @dataclass(frozen=True)

@@ -2053,8 +2053,6 @@ def st_fault_timeouts(st_platform, monkeypatch):
     """Match CI watchdogs for fault tests that bound run and close time."""
     if st_platform.endswith("sim"):
         return
-    # A2/A3 waits at least the operation timeout plus 5 s before a fatal
-    # reset. The production default alone would exceed the close budget.
     monkeypatch.setenv("SIMPLER_SCHEDULER_TIMEOUT_MS", "2000")
     monkeypatch.setenv("SIMPLER_OP_EXECUTE_TIMEOUT_US", "3000000")
     monkeypatch.setenv("SIMPLER_STREAM_SYNC_TIMEOUT_MS", "6000")

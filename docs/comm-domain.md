@@ -687,10 +687,10 @@ alive even if no address was published. Such a retained owner cannot serve
 new requests. Fatal teardown avoids cleanup calls on stale device resources.
 
 While the Worker holds SDMA streams, fatal teardown allows one force reset.
-A2/A3 first waits for the greater of 10 seconds and the configured operation
-timeout plus 5 seconds to reduce the risk of a remote stream release timeout.
-The wait is a mitigation, not a retirement fence. A confirmed reset invalidates
-device handles. The abandoned PTO-ISA manager remains allocated until process exit.
+A2/A3 starts the bounded device drain without a fixed delay. Recovery
+requires a successful post-reset probe. If recovery fails, the Worker
+quarantines the old resources. A confirmed reset invalidates device handles.
+The abandoned PTO-ISA manager remains allocated until process exit.
 See [#1425](https://github.com/hw-native-sys/simpler/issues/1425) for recovery
 validation and deployment status.
 

@@ -71,14 +71,11 @@ The recognized placement and configuration keys are:
 | `mpi_python_executable` | Direct MPI | Absolute path to the rank interpreter or wrapper on every host |
 | `remote_session_timeout_s` | standalone Direct MPI L3, L4 | Session timeout in seconds (default 30). After a fatal L2 failure, the supervisor allows at least this long for cleanup reports. |
 
-On physical A2/A3, a fatal close can spend 50 seconds waiting for SDMA
-and another 50 seconds draining the device before reset. Local parents and
-the Direct MPI supervisor allow 30 more seconds for reset, probe and reporting
-(130 seconds total with default settings). The first two intervals use the
-effective op timeout (rounded up to milliseconds, plus 5 seconds, with a
-10-second minimum) and the stream sync timeout. If the
-[timeout ordering](../../troubleshooting/local-timeout-defaults.md) is invalid,
-both intervals revert to their defaults.
+On physical A2/A3, local parents and the Direct MPI supervisor allow one
+stream sync timeout for the device drain and 30 seconds for reset, probe
+and reporting. The default stream sync timeout is 50 seconds, giving an
+80-second cleanup budget. If the [timeout ordering](../../troubleshooting/local-timeout-defaults.md)
+is invalid, the device and parent both use the default timeout.
 
 Local mailbox parents allow at least 60 seconds. Direct MPI uses the longer
 of the cleanup budget and `remote_session_timeout_s`. An A2/A3 rank that

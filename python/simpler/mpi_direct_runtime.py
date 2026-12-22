@@ -1256,7 +1256,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
             kwargs["task_completed"] = getattr(hook_state, "task_completed", None)
         if spec.level == 2 and supports_direct_mpi(spec.platform, spec.runtime):
             if spec.platform == "a2a3" and failure is not None:
-                # The SDMA handoff alone can outlast the controller's command deadline.
+                # Device recovery can outlast the controller's command deadline.
                 kwargs["before_fatal_close"] = request_failure
             if _supports_l2_staging(topology, spec):
                 manifest["staging_grant"] = worker._mpi_staging_grant  # noqa: SLF001

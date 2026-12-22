@@ -25,11 +25,8 @@
 
 #include <dlfcn.h>
 
-#include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <string>
-#include <thread>
 #include <vector>
 #include "acl/acl.h"
 #include "acl/error_codes/rt_error_codes.h"
@@ -1479,24 +1476,6 @@ int DeviceRunner::finalize_impl() {
         dep_gen_collector_.stop_for_device_failure();
 
         const bool sdma_provisioned = dma_workspace_handle_ != nullptr;
-
-        // CANN exposes no retirement fence for its CP-process SDMA streams.
-        // On CANN 9.0.0 with driver 26.0.rc1, hardware runs established
-        // this handoff delay as a containment workaround, not a portable
-        // runtime guarantee. Do not delay ordinary (non-SDMA) failures.
-        if (sdma_provisioned) {
-            constexpr uint64_t kCANN900FatalHandoffMs = 10000;
-            constexpr uint64_t kDeviceDownSettleMarginMs = 5000;
-            const uint64_t op_timeout_ms = (timeout_config_.op_execute_timeout_us + 999) / 1000;
-            const uint64_t configured_handoff_ms = op_timeout_ms + kDeviceDownSettleMarginMs;
-            const uint64_t reset_delay_ms = std::max(kCANN900FatalHandoffMs, configured_handoff_ms);
-            LOG_WARN(
-                "SDMA fatal teardown workaround (CANN 9.0.0/driver 26.0.rc1): "
-                "waiting %llu ms before force reset; no runtime retirement fence is available",
-                static_cast<unsigned long long>(reset_delay_ms)
-            );
-            std::this_thread::sleep_for(std::chrono::milliseconds(reset_delay_ms));
-        }
 
         // force_reset_device() drains before it resets and returns 0 only when
         // its post-reset probe confirms the card, so a second pass runs against

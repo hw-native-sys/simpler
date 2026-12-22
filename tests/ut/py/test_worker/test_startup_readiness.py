@@ -1435,7 +1435,7 @@ class TestLevel2Lifecycle:
         assert captured["remaining"] == pytest.approx(1.0)
         assert captured["core_swimlane_remaining"] == pytest.approx(worker_mod._CLOSE_A5_CORE_SWIMLANE_REAP_TIMEOUT_S)
 
-    def test_a2a3_chip_can_report_after_handoff_and_drain(self, monkeypatch):
+    def test_a2a3_chip_can_report_after_configured_drain(self, monkeypatch):
         clock = _install_manual_worker_clock(monkeypatch)
         monkeypatch.setattr(worker_mod, "_STARTUP_POLL_INTERVAL_S", 1.0)
         monkeypatch.delenv("SIMPLER_SCHEDULER_TIMEOUT_MS", raising=False)
@@ -1448,10 +1448,10 @@ class TestLevel2Lifecycle:
         # The child inherited the original timeouts at launch.
         monkeypatch.delenv("SIMPLER_OP_EXECUTE_TIMEOUT_US")
         monkeypatch.delenv("SIMPLER_STREAM_SYNC_TIMEOUT_MS")
-        monkeypatch.setattr(worker_mod.os, "waitpid", lambda pid, flags: (pid if clock.now >= 170 else 0, 0))
+        monkeypatch.setattr(worker_mod.os, "waitpid", lambda pid, flags: (pid if clock.now >= 90 else 0, 0))
         try:
             worker._reclaim_child_groups(None)
-            assert clock.now == 170
+            assert clock.now == 90
             assert 8001 in worker._teardown_reports
         finally:
             shm.close()
