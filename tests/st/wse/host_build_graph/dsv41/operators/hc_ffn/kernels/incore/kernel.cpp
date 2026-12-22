@@ -397,19 +397,22 @@ uint8_t *operand_pointer(int64_t value) {
 extern "C" void kernel_entry(int64_t *args) {
     using namespace mhc_ref;
     auto *arena = operand_pointer(args[0]);
-    const unsigned rank = args[4], id = args[5], mask = args[6], pe = get_pe_id();
+    const unsigned rank = args[5], id = args[6], mask = args[7], pe = get_pe_id();
+    static_assert(4 * layout::COUNTERS * sizeof(uint32_t) + 48 <= layout::INPUTS - layout::NOTIFY);
+    auto group = wse::init_group(args, id);
+    dsv41::exchange_inputs(
+        args, group, reinterpret_cast<const uint32_t *>(operand_pointer(args[4])),
+        rank == 80 ? nullptr : reinterpret_cast<uint32_t *>(arena + layout::INPUTS - 48)
+    );
+    if (rank == 80) return;
     operator_linx::invoke(args, [&] {
-        auto barrier = wse::init_group(args, id);
-        // Every producer Device reaches this Group after its incoming tasks.
         auto block = wse::init_block_group(args);
-        if (args[7]) barrier.sync();
         auto *landing = arena + layout::INPUTS;
         auto activation = [&](unsigned field, unsigned bytes) {
             auto *source = operand_pointer(args[1 + field]);
             if (!(mask & (1u << field))) return source;
             auto *local = landing;
             landing += bytes;
-            exchange::gather_input(pe, *reinterpret_cast<const Tensor *>(args[1 + field]), local, bytes);
             return local;
         };
         auto *residual = reinterpret_cast<BF *>(activation(0, 4096));
@@ -425,7 +428,7 @@ extern "C" void kernel_entry(int64_t *args) {
         );
         pipe_sync();
         const auto *entries = reinterpret_cast<const dsv41::LaneEntry *>(arena + layout::TABLE);
-        dsv41::CollectiveLanes<layout::RANKS> lanes(barrier, entries);
+        dsv41::CollectiveLanes<layout::RANKS> lanes(group, entries);
         std::array<wse::CollectiveBuffer, layout::RANKS> buffers{};
         for (unsigned i = 0; i < buffers.size(); ++i) {
             const auto offset = entries[i].offset;

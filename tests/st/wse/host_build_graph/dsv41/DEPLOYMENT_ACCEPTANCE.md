@@ -13,9 +13,9 @@ placement and tolerance policy. Compare the same mode before and after.
 
 | Entry | Tasks | Blocks | Original checks |
 | ----- | ----: | -----: | --------------- |
-| Basic L0 SWA | 64 | 1360 | 110 |
+| Basic L0 SWA | 64 | 1456 | 110 |
 | MLA Prolog component chain | 40 | 816 | 17 outputs |
-| L2 C2 Full default | 85 | 1720 | 118, covering 350 physical owners |
+| L2 C2 Full default | 85 | 1816 | 118, covering 350 physical owners |
 | Scan through attention within that layer | 8 | 200 | Included in the same 118 checks |
 
 For each invocation require one root submission, one Run, one grouped

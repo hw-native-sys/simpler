@@ -565,9 +565,9 @@ allgatherv(const int64_t *args, const Group &group, const B &buffers, const DmaL
     if (expected) dma_wait_notify(args, dma_subscribe(args, base[rank] + local.notify_offset, expected));
 }
 
-template <class B>
+template <class B, class G>
 inline void alltoallv(
-    const int64_t *args, const Group &group, const B &buffers,
+    const int64_t *args, const G &group, const B &buffers,
     const std::array<DmaLayout<detail::ranks<B>>, detail::ranks<B>> &blocks
 ) {
     constexpr auto n = detail::ranks<B>;
