@@ -1,17 +1,14 @@
 # In-kernel groups and peer SRAM DMA
 
-The default Device has 144 Cores. An explicit Group can span active Devices in
-one GM domain. A Block group covers the selected PEs of one Block. DMA can
-use home GM and peer application SRAM in that domain. Group synchronization does not
+The default Device has 144 Cores. An explicit Group can span Cores on the
+executing Device. A Block group covers the selected PEs of one Block. DMA can
+use home GM and other Cores' application SRAM on the executing Device. Group synchronization does not
 move payload data or bind peer SRAM addresses.
 
 ## Logical IDs and physical synchronization resources
 
 Orchestration binds a logical Group ID (0–71) to an ordered list of
-`(core_id, pe_id)` pairs on the executing Device. For a domain group use
-`rt_define_wse_domain_group(id, members)` with an ordered vector of
-`GroupEndpoint{device_id, core_id, pe_id}` on each participating child.
-Both forms return physical endpoints from `member(rank)`. Declaration order determines
+`(core_id, pe_id)` pairs on the executing Device. Declaration order determines
 `rank()`, `member(rank)` and `size()`. Each member executes the same sequence
 of barriers. A `BlockGroup` uses only the selected PEs on its Core and consumes
 no explicit Group slot.
@@ -132,8 +129,7 @@ SRAM remains available for address-based dependencies and notifications.
 
 A barrier establishes release/acquire visibility for participating writes. Finish
 relevant PTO pipelines before arrival. If readiness depends on an existing DMA,
-wait for the local ticket with `dma_wait_source` or the incoming bytes with
-`dma_wait_notify`. A call to `sync()` leaves outstanding DMA untouched.
+call `dma_wait` first: `sync()` does not implicitly complete outstanding DMA.
 The final barrier protecting a producer buffer must follow all relevant reads.
 
 ## Admission, errors and current scope
@@ -254,8 +250,8 @@ dependencies. In either case, bind the actual source Tensor and retain it throug
 the last read. Use a direct PTO load when the consumer needs no local staging.
 
 [Peer DMA](sram.md#asynchronous-dma-pulls-and-pushes) supports producer pushes and
-consumer pulls. The issuer calls `dma_wait_source` to consume its ticket.
-A receiver can use `dma_subscribe` and `dma_wait_notify` on a destination-local counter
+consumer pulls. The issuer waits for completion and releases its event slot.
+A receiver can use `dma_subscribe` and `dma_wait` on a destination-local counter
 to wait for the total number of expected payload bytes. See the
 [implementation status](groups-and-peer-dma-implementation.md).
 
@@ -269,7 +265,7 @@ rank follow their declared member order independently of that physical index.
 LINX CPU loads, stores and arithmetic execute inline. `wse/pipe_sync.h` orders
 completed stores before scalar consumption or publication with a sequentially
 consistent CPU fence. Peer rendezvous and payload lifetime still use the
-explicit WSE Group/BlockGroup and DMA source and notification waits.
+explicit WSE Group/BlockGroup and DMA wait/release/acknowledgement protocol.
 
 `groups/test_linx_collective.py` checks actual private LINX matrix/vector
 operations on four Devices, Cores 2/6 and PEs 1/3, with remapped child indices,

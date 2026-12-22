@@ -64,7 +64,7 @@ int main() {
         WseGraphDescriptor invalid{};
         wse::SramRegion windows[36 * 9]{};
         char error[256]{};
-        auto *run = wse_create_run_with_gm_windows_v3(
+        auto *run = wse_create_run_with_gm_windows(
             &invalid, 36, windows, count, width, nullptr, 0, nullptr, 0, error, sizeof(error)
         );
         const std::string_view expected =
@@ -80,7 +80,7 @@ int main() {
         wse::HostCalendarSyncLayout layout{sync_region, words};
         auto binding = layout.binding();
         char error[256]{};
-        auto *run = wse_create_run_with_gm_windows_v3(
+        auto *run = wse_create_run_with_gm_windows(
             &descriptor, 2, regions, 2, 1, nullptr, 0, &binding, 0, error, sizeof(error)
         );
         std::printf("%s %s\n", name, run ? "accepted" : "rejected");
@@ -143,7 +143,7 @@ int main() {
     wse::HostCalendarSyncLayout layout{sync_region, words};
     auto binding = layout.binding();
     char sync_error[256]{};
-    auto *pair = wse_create_run_with_gm_windows_v3(
+    auto *pair = wse_create_run_with_gm_windows(
         &descriptor, 2, regions, 2, 1, nullptr, 0, &binding, 0, sync_error, sizeof(sync_error)
     );
     if (!pair || words.size() != 1) return 1;
@@ -153,7 +153,7 @@ int main() {
     layout.memory = sync_region;
     words.clear();
     binding = layout.binding();
-    auto *overflow = wse_create_run_with_gm_windows_v3(
+    auto *overflow = wse_create_run_with_gm_windows(
         &descriptor, 2, regions, 2, 1, nullptr, 0, &binding, 0, sync_error, sizeof(sync_error)
     );
     if (overflow || std::string_view(sync_error).find("sync SRAM capacity exhausted") == std::string_view::npos)

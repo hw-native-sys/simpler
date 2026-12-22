@@ -10,7 +10,6 @@
  */
 #pragma once
 #include <array>
-#include <wse/collective_requirements.h>
 #include <stdexcept>
 #include <vector>
 #include "../../../../common/orchestration/composition.h"
@@ -35,9 +34,6 @@ inline void deploy(const ChipTaskArgs &args) {
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {id};
-    bool peer_inputs = false;
-    for (unsigned rank = 0; rank < 80; ++rank)
-        peer_inputs |= (args.scalar<unsigned>(6 + rank) >> 8) != 0;
     unsigned slot = 0;
     for (unsigned rank = 0; rank < 80; ++rank) {
         const unsigned word = args.scalar<unsigned>(6 + rank), owner = word & 255, mask = word >> 8;
@@ -67,7 +63,7 @@ inline void deploy(const ChipTaskArgs &args) {
         }
         if (frame.nbytes() != extent || frame.dtype != DataType::UINT8 || !frame.is_contiguous)
             throw std::invalid_argument("HC frame");
-        block.add_scalar(rank, id, mask, static_cast<unsigned>(peer_inputs));
+        block.add_scalar(rank, devices[child], id, mask);
         launch.placement.emplace_back(owner % 30);
         launch.block_args.push_back(&block);
         ++slot;
@@ -76,7 +72,7 @@ inline void deploy(const ChipTaskArgs &args) {
     orchestration::define_group(id, members, true);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(20);
-    invocation.launch_spec.set_require_sync_start(peer_inputs);
+    invocation.launch_spec.set_require_sync_start(true);
     orchestration::submit(234, invocation, launch);
 }
 }  // namespace dsv41::hc_ffn

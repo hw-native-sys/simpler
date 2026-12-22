@@ -10,8 +10,4 @@
  */
 #pragma once
 
-#include "common/pmu_profiling.h"
-
-// DfxRunConfig needs an event value even when PMU is disabled. DeviceRunner
-// rejects PMU requests before launch, so WSE has no collector or event selection.
-inline PmuEventType resolve_pmu_event_type(int) { return PmuEventType::PIPE_UTILIZATION; }
+#include "../../../../a5/platform/include/host/pmu_collector.h"

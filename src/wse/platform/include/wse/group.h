@@ -18,7 +18,7 @@ public:
     uint32_t id() const { return id_; }
     uint32_t rank() const { return port().rank(port().context, task(), id_, get_core_id(), get_pe_id()); }
     uint32_t size() const { return port().size(port().context, task(), id_); }
-    GroupEndpoint member(uint32_t rank) const { return port().member(port().context, task(), id_, rank); }
+    GroupMember member(uint32_t rank) const { return port().member(port().context, task(), id_, rank); }
     void sync() const { port().sync(port().context, task(), id_, get_core_id(), get_pe_id()); }
 
 private:

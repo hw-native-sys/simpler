@@ -159,9 +159,6 @@ def _check(events, expected):
     assert ops["submit"] == ops["submit_next_level_group"] == ops["wait"] == 1 and not ops["submit_next_level"]
     uploads = [event for event in events if event["op"] == "h2d"]
     assert all(event["memory"] == "sram" for event in uploads)
-    # Each fresh deployment uploads one lane table and one zeroed counter area per head.
-    if expected:
-        expected = {**expected, 64: 128}
     assert Counter(event["nbytes"] for event in uploads) == expected
 
 

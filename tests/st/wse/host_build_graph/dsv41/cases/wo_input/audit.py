@@ -42,8 +42,8 @@ def audit(binding, calls, records=None):
             tags = [t["tag"] for t in record["tensors"]]
         assert scalars[:5] == [child, *devices] and len(scalars) == 20
         roots = scalars[6]
-        assert scalars[7] >> 17 == int(any(binding["remote"])) and scalars[7] & 0xFFFF == binding["remote"][child]
-        if scalars[7] & (1 << 16):
+        assert scalars[7] >> 17 == 0 and scalars[7] & 0xFFFF == binding["remote"][child]
+        if scalars[7] >> 16:
             assert roots == 16 and not any(binding["remote"])
         assert roots == len(binding["attention"]) and len(fields) == 32 + roots
         assert tags == [TensorArgType.INOUT.value] * 16 + [TensorArgType.INPUT.value] * (16 + roots)
@@ -55,7 +55,7 @@ def audit(binding, calls, records=None):
             executing = (devices[child], core)
             assert (child, core) == binding["placement"][rank]
             arena = fields[block]
-            assert (arena.nbytes, arena.offset, arena.dtype) == (80128, 0, DataType.UINT8.value)
+            assert (arena.nbytes, arena.offset, arena.dtype) == (46208, 0, DataType.UINT8.value)
             assert arena.allocation == binding["windows"][child][block].identity
             heads = _field(arena, 0, 8192, DataType.BFLOAT16, (8, 512), (512, 1))
             accesses.append(Access("heads", rank, executing, heads, "TLOAD", "read"))
@@ -85,13 +85,7 @@ def audit(binding, calls, records=None):
                     )
             order = tuple(range(block // 8 * 8, block // 8 * 8 + 8))
             for index in order:
-                transfer(
-                    "packet",
-                    _field(fields[index], 8192, 4224, DataType.UINT8, (4224,), (1,)),
-                    4224,
-                    order,
-                    "wse::allgather",
-                )
+                transfer("packet", _field(fields[index], 8192, 4224, DataType.UINT8, (4224,), (1,)), 4224, order)
             for name, offset, width in (("codes", 12416, 4096), ("scales", 45184, 128)):
                 destination = _field(arena, offset, 8 * width, DataType.UINT8, (8, width), (width, 1))
                 assert destination == ledger.resolve(binding["operands"][name][rank].tensor)

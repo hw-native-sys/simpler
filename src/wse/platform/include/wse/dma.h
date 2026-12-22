@@ -33,18 +33,16 @@ inline bool dma_test(const int64_t *args, DmaEvent event) {
     return port.test(port.engine, event);
 }
 
-// Consumes the ticket. WSESim conservatively completes the transfer before
-// releasing the source. A pull's local destination is also readable on return.
-inline void dma_wait_source(const int64_t *args, DmaEvent event) {
+inline void dma_wait(const int64_t *args, DmaEvent event) {
     const auto &port = dma_port(args);
-    port.wait_source(port.engine, event);
+    port.wait(port.engine, event);
 }
 
 // A subscription is local to the receiving Core. It owns no DMA slot and never resets the counter.
 class DmaSubscription {
     friend DmaSubscription dma_subscribe(const int64_t *, uint64_t, uint64_t);
     friend bool dma_test(const int64_t *, DmaSubscription);
-    friend void dma_wait_notify(const int64_t *, DmaSubscription);
+    friend void dma_wait(const int64_t *, DmaSubscription);
     DmaSubscription(void *engine, uint64_t address, uint32_t threshold) :
         engine_(engine),
         counter_(reinterpret_cast<const uint32_t *>(address)),
@@ -72,10 +70,16 @@ inline bool dma_test(const int64_t *args, DmaSubscription sub) {
     return __atomic_load_n(sub.counter_, __ATOMIC_ACQUIRE) >= sub.threshold_;
 }
 
-inline void dma_wait_notify(const int64_t *args, DmaSubscription sub) {
+inline void dma_wait(const int64_t *args, DmaSubscription sub) {
     if (dma_test(args, sub)) return;
     const auto *local = reinterpret_cast<const LocalContext *>(args[SPMD_LOCAL_CONTEXT_INDEX]);
     if (!local || !local->run_failed) throw std::logic_error("WSE DMA wait requires a live run");
     detail::wait_counter(sub.counter_, sub.threshold_, *local->run_failed);
+}
+
+// Release only after the last user of this event has observed completion.
+inline void dma_release(const int64_t *args, DmaEvent event) {
+    const auto &port = dma_port(args);
+    port.release(port.engine, event);
 }
 }  // namespace wse
