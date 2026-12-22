@@ -23,7 +23,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def reduce_edges(tasks, edges):
+def topology(tasks, edges):
     """Drop a direct edge only if another path still connects its endpoints."""
     parents = {task: set() for task in tasks}
     for start, end in edges:
@@ -35,7 +35,11 @@ def reduce_edges(tasks, edges):
         indirect = set().union(*(ancestors[p] for p in parents[task]))
         reduced.extend((p, task) for p in sorted(parents[task] - indirect))
         ancestors[task] = indirect | parents[task]
-    return reduced
+    return reduced, {(a, b) for b, row in ancestors.items() for a in row}
+
+
+def reduce_edges(tasks, edges):
+    return topology(tasks, edges)[0]
 
 
 def read_rank(folder):
@@ -75,7 +79,7 @@ def read_rank(folder):
     }
 
 
-def read_run(folder):
+def checked_dispatch(folder):
     """Require the original checks and cross-check the capture against the run summary."""
     evidence = read(folder / "evidence.json")
     checks = evidence["checks"]
@@ -94,7 +98,7 @@ def read_run(folder):
     capture = folder / "capture"
     expected = {capture / f"rank{d}" / "d0" for d in range(len(devices))}
     require({p.parent for p in capture.glob("rank*/d*/deps.json")} == expected, "Expected one d0 per rank")
-    ranks = []
+    directories = []
     dispatch = None
     remaining = set(range(len(devices)))
     for rank, device in enumerate(devices):
@@ -112,6 +116,15 @@ def read_run(folder):
         actual = read(directory / "wse_sram.json")["device_id"]
         require(type(actual) is int and actual == device, f"Rank {rank}: expected device_id {device}, got {actual}")
 
+        directories.append((device, directory))
+    return evidence, directories
+
+
+def read_run(folder):
+    """Read the launch graph for each Device of a verified dispatch."""
+    evidence, directories = checked_dispatch(folder)
+    ranks = []
+    for rank, (device, directory) in enumerate(directories):
         data = read_rank(directory)
         require(len(data["tasks"]) == evidence["tasks_per_device"][str(device)], f"Rank {rank}: Task count")
         ranks.append(dict(data, device=device))

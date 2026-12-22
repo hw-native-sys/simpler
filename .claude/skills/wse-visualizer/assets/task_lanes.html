@@ -1,0 +1,2234 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>WSE · 任务依赖与泳道</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      background: #f1f5f8;
+      color: #183149;
+      margin: 0;
+      font: 14px/1.55 system-ui;
+      font-variant-numeric: tabular-nums;
+    }
+    main {
+      max-width: 1680px;
+      margin: auto;
+      padding: 20px 3% 40px;
+    }
+    header,
+    nav,
+    .row,
+    .legend {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    header,
+    .row {
+      justify-content: space-between;
+    }
+    h1,
+    h2,
+    h3,
+    p {
+      margin: 4px 0 9px;
+    }
+    h1 {
+      font-size: 25px;
+    }
+    h2 {
+      font-size: 18px;
+    }
+    h3 {
+      font-size: 15px;
+    }
+    small,
+    .sub,
+    summary {
+      color: #486277;
+      font-size: 13px;
+    }
+    a {
+      color: #125faa;
+    }
+    summary {
+      cursor: pointer;
+    }
+    button,
+    select {
+      font: inherit;
+      max-width: 100%;
+      border: 1px solid #c4d4df;
+      background: white;
+      color: #19354e;
+      border-radius: 7px;
+      padding: 5px 9px;
+      cursor: pointer;
+    }
+    button:hover {
+      border-color: #244d89;
+    }
+    .on {
+      background: #153956;
+      color: white;
+    }
+    nav {
+      margin: 12px 0;
+    }
+    section,
+    aside {
+      background: white;
+      border: 1px solid #d9e3eb;
+      border-radius: 12px;
+      padding: 14px;
+      min-width: 0;
+    }
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 370px;
+      gap: 12px;
+    }
+    aside {
+      overflow-wrap: anywhere;
+    }
+    .scroll {
+      overflow: auto;
+    }
+    table {
+      border-collapse: collapse;
+      white-space: nowrap;
+      width: 100%;
+      font-size: 13px;
+      text-align: left;
+    }
+    th,
+    td {
+      padding: 6px;
+      border-bottom: 1px solid #e0e8ef;
+    }
+    th {
+      background: #eff4f8;
+    }
+    td button {
+      padding: 2px 5px;
+    }
+    hr {
+      border: none;
+      border-top: 1px solid #d9e3eb;
+      margin: 12px 0;
+    }
+    .note {
+      padding: 10px 13px;
+      border-radius: 8px;
+      background: #e2f3ee;
+      margin: 8px 0;
+      color: #13554b;
+    }
+    .data {
+      color: #00695f;
+      background: #dff4ee;
+    }
+    .call {
+      color: #1a5099;
+      background: #e6effe;
+    }
+    .core {
+      color: #9d4407;
+      background: #ffeedb;
+    }
+    .weak {
+      color: #526678;
+      background: #edf2f5;
+    }
+    .tag {
+      display: inline-block;
+      border-radius: 5px;
+      padding: 2px 6px;
+      font-size: 12px;
+      font-weight: 650;
+      margin: 1px;
+    }
+    .legend {
+      font-size: 12px;
+      margin: 8px 0;
+    }
+    .edge {
+      display: block;
+      text-align: left;
+      width: 100%;
+      padding: 6px;
+      margin: 5px 0;
+    }
+    .edge.active {
+      border: 2px solid #254b73;
+      padding: 5px;
+      background: #f4f8fc;
+    }
+    .active {
+      background: #f0f6fa;
+    }
+    svg {
+      display: block;
+    }
+    svg text {
+      pointer-events: none;
+    }
+    svg rect[data-t] {
+      cursor: pointer;
+    }
+    svg rect[data-t]:hover {
+      stroke: #071d38;
+      stroke-width: 2;
+    }
+    #tip {
+      position: fixed;
+      pointer-events: none;
+      background: #102942;
+      color: white;
+      padding: 7px;
+      border-radius: 5px;
+      max-width: 310px;
+      z-index: 4;
+    }
+    #audit {
+      margin-top: 12px;
+    }
+    @media (max-width: 1100px) {
+      .layout {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      main {
+        padding: 10px;
+      }
+      h1 {
+        font-size: 20px;
+      }
+    }
+    #overview {
+      background: #f7fafc;
+      border: 1px solid #dae6ee;
+      color: #143045;
+      padding: 8px 12px;
+    }
+    #overview .edge {
+      display: inline-block;
+      width: auto;
+      margin: 4px 4px 0 0;
+    }
+    #overview .row {
+      justify-content: flex-start;
+      margin: 3px 0;
+    }
+    #overview .row > strong {
+      font-size: 13px;
+      min-width: 103px;
+    }
+    #overview .row .tag {
+      font-size: 13px;
+      cursor: pointer;
+    }
+    #overview .sub {
+      margin: 4px 0;
+    }
+    #overview .row:last-child {
+      border-top: 1px solid #dde6ed;
+      padding-top: 5px;
+    }
+    #scope {
+      background: white;
+      border: 1px solid #d9e3eb;
+      color: #183149;
+    }
+    #graphMode {
+      margin: 4px 0 10px;
+    }
+    #graphMode button,
+    #sourceFilters button {
+      margin: 2px 3px 2px 0;
+      font-size: 13px;
+    }
+    .auto {
+      color: #644095;
+      background: #f1ebff;
+    }
+    #sourceFilters {
+      margin: 10px 0;
+    }
+    #sourceFilters button[aria-pressed='true'] {
+      background: #153956;
+      color: white;
+      border-color: #153956;
+    }
+    #sourceFilters .sub {
+      margin: 3px 0 6px;
+    }
+    #canvas .edgeTable td {
+      white-space: normal;
+      vertical-align: top;
+    }
+    #canvas .edgeTable td:first-child {
+      white-space: nowrap;
+    }
+    #canvas .edgeTable .tag {
+      white-space: normal;
+    }
+    #canvas .edgeTable tr.active {
+      background: #e9f5fa;
+    }
+    #overview .row.runtime {
+      border-top: 1px solid #dae4eb;
+      padding-top: 6px;
+    }
+    #graphMode .sub {
+      margin-top: 5px;
+    }
+    #canvas g[data-jump]:hover rect {
+      fill: #eef5fc;
+    }
+    #canvas [data-jump]:hover rect {
+      stroke-width: 2.5;
+    }
+    #canvas [data-jump] {
+      cursor: pointer;
+    }
+    #canvas [data-jump]:focus {
+      outline: 2px solid #13554b;
+    }
+    #task {
+      max-width: min(100%, 395px);
+    }
+    #guide {
+      padding: 8px 0;
+    }
+    #guide summary {
+      color: #145896;
+      font-weight: 650;
+    }
+    #side button {
+      max-width: 100%;
+      white-space: normal;
+    }
+    #side table {
+      font-size: 12px;
+    }
+    #side th,
+    #side td {
+      padding: 4px;
+    }
+    #side .edge {
+      line-height: 1.55;
+    }
+    @media (min-width: 1101px) {
+      .layout {
+        grid-template-columns: minmax(0, 1fr) 344px;
+      }
+    }
+    #audit {
+      scroll-margin-top: 10px;
+    }
+    #findings {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(265px, 100%), 1fr));
+      gap: 10px;
+      margin: 12px 0;
+    }
+    #findings article {
+      background: #f0f6fa;
+      padding: 13px;
+      border-radius: 8px;
+      border-left: 3px solid #24669b;
+    }
+    #findings article:nth-child(1) {
+      border-color: #9247b3;
+    }
+    #findings article:nth-child(2) {
+      border-color: #c58a0b;
+    }
+    #findings strong {
+      font-size: 20px;
+      display: block;
+      margin: 5px 0;
+    }
+    #audit details {
+      padding: 9px 0;
+      border-top: 1px solid #dae3eb;
+    }
+    #audit summary {
+      font-size: 14px;
+      font-weight: 600;
+    }
+    #audit h3 {
+      margin-top: 13px;
+    }
+    #side p a {
+      white-space: nowrap;
+    }
+    #handoffs {
+      margin-top: 12px;
+      scroll-margin-top: 12px;
+    }
+    #handoffs td {
+      vertical-align: top;
+      padding: 9px 7px;
+    }
+    #handoffs td:nth-child(2),
+    #handoffs td:nth-child(4) {
+      white-space: normal;
+      min-width: 165px;
+    }
+    #handoffs td:nth-child(4) {
+      width: 35%;
+      min-width: 250px;
+    }
+    #handoffs tr.active {
+      background: #ecf7f5;
+    }
+    #handoffs td:first-child button {
+      border-color: #bbd9d8;
+      color: #065b5b;
+      font-weight: 600;
+    }
+    #handoffs a,
+    #side a {
+      white-space: nowrap;
+    }
+    #handoffs td:last-child {
+      white-space: normal;
+      min-width: 145px;
+    }
+    #handoffs .legend {
+      gap: 12px;
+    }
+    #side .handoff {
+      margin: 8px 0;
+      border-left: 2px solid #bbd9d8;
+      padding: 0 0 0 9px;
+    }
+    #side .handoff p {
+      margin: 3px 0;
+    }
+    #scale {
+      position: sticky;
+      top: 0;
+      z-index: 3;
+      background: #f1f6fa;
+      padding: 7px 0 0;
+      border-radius: 7px;
+      box-shadow: 0 1px 0 #d7e2ea;
+    }
+    #scale .row,
+    #timeHint {
+      padding: 0 7px;
+    }
+    #scale output {
+      margin-left: auto;
+    }
+    #scale #pointerTime {
+      position: absolute;
+      bottom: 0;
+      padding: 1px 6px;
+      border-radius: 4px;
+      white-space: nowrap;
+      color: white;
+      background: #153956;
+      transform: translateX(-50%);
+      font-weight: 500;
+    }
+    #ruler {
+      position: relative;
+      height: 22px;
+      font: 11px/22px system-ui;
+      font-variant-numeric: tabular-nums;
+      background: #fff;
+    }
+    #ruler span {
+      position: absolute;
+      transform: translateX(-50%);
+    }
+    #ruler span:first-child {
+      transform: none;
+    }
+    #ruler span:last-of-type {
+      transform: translateX(-100%);
+    }
+    #canvas.real {
+      overscroll-behavior-x: contain;
+    }
+    #canvas.real:before {
+      content: '';
+      position: absolute;
+      pointer-events: none;
+      top: 0;
+      bottom: 0;
+      left: var(--cursor, -3px);
+      border-left: 1px dashed #294a6e99;
+      z-index: 1;
+    }
+    #brush {
+      z-index: 2;
+    }
+    #timeHint {
+      font-size: 12px;
+    }
+    #purple {
+      background: #f7edff;
+      color: #6c258c;
+      border-color: #c590d9;
+    }
+    #scale #scrollMode {
+      font-size: 12px;
+    }
+    @media (max-width: 640px) {
+      #timeHint {
+        display: none;
+      }
+      #scale .row small {
+        font-size: 11px;
+      }
+      #scale #pan {
+        min-width: 40px;
+      }
+      #scale .row button {
+        padding: 3px 5px;
+      }
+    }
+    #scale button {
+      padding: 4px 10px;
+      font-size: 13px;
+    }
+    #scale .row {
+      justify-content: flex-start;
+      gap: 5px;
+    }
+    #scale output {
+      font-weight: 600;
+      font-size: 12px;
+    }
+    #scale input {
+      flex: 1;
+      min-width: 80px;
+      max-width: 100%;
+      accent-color: #24736a;
+    }
+    #scale button:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+    #gold,
+    #taskGold {
+      border-color: #dcac36;
+      background: #fff4cb;
+      color: #714500;
+    }
+    #scale .row + .row {
+      margin-top: 5px;
+    }
+    #canvas.real {
+      position: relative;
+      cursor: crosshair;
+      user-select: none;
+      touch-action: pan-y;
+    }
+    #canvas.real rect[data-phase]:hover {
+      stroke: #744c02;
+      stroke-width: 1;
+    }
+    #brush {
+      pointer-events: none;
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      background: #2975bd29;
+      border: 1px solid #24669b;
+    }
+    #brush span {
+      position: sticky;
+      top: 0;
+      display: inline-block;
+      white-space: nowrap;
+      background: #153956;
+      color: white;
+      font-size: 12px;
+      padding: 2px 5px;
+    }
+  </style>
+  <main>
+    <header>
+      <div>
+        <b class="sub" id="version"></b>
+        <h1 id="title"></h1>
+      </div>
+      <select aria-label="设备" id="device"></select>
+    </header>
+    <div id="stats"></div>
+    <nav>
+      <button id="real">实测泳道 · ms</button>
+      <button id="plan">计划泳道 · tick</button>
+      <button id="graph">任务关系图</button>
+      <button id="all">全层依赖表</button>
+      <a href="#handoffs">数据交接 ↓</a>
+      <a href="#audit">本次诊断 ↓</a>
+      <span style="flex: 1"></span>
+      <select id="task" aria-label="任务"></select>
+    </nav>
+    <details id="guide">
+      <summary>读图与优化顺序</summary>
+      <p>
+        先选设备和 Task。K 是 Kernel 编号，T 是本次调用的 TaskId，B 是 Block 编号，C 是本地核号。同一个 K 可能有多次
+        T。每个 Block 映射到一个 Core，任务间等待以整个 Task 为单位。
+      </p>
+      <p>
+        ① 先读实测泳道。在实测泳道上双指捏合或滚轮上下滚动，以指针为中心缩放。双指左右滑动或 Shift
+        拖动平移，横拖框选，双击复位。在核号列滚动可以翻页，也可将滚轮模式切换为翻页。金色定位按钮会放大单个 PE
+        累计等启动最长的 Block，悬停色带可看该块各 PE 的区间并集。紫色为 PE
+        检查前驱未就绪后等待唤醒的时间，金色为通过前驱检查后等同步启动的时间。色块内的计算、通信与 Kernel
+        内部同步需要另查。
+      </p>
+      <p>
+        ② 查看当前任务的原始
+        waits。每个前驱都要满足，未读到未完成只说明本次检查时已就绪。点击边查看完成字，再点下方诊断中的执行位置。
+      </p>
+      <p>
+        ③ 任务关系图把等待来源和数据交接并列显示。编排来自 graph.call 传入的前驱，核复用根据提交顺序与落核回放
+        core_tail_。两者都由 set_dependencies 声明。缺少源码或回放依据时保留待归因的显式边。
+      </p>
+      <p>
+        ④ Runtime 根据 Block 的张量参数补充 Creator（创建者）和
+        TensorMap（登记写入与当前访问范围重叠）依赖。相同任务对只占一项前驱，可能反复检查。depgen 可能合并重复的
+        Creator，保留多次 TensorMap 命中。自动推导为 0 也可能有数据交接，需核对写入、绑定与读取证据。
+      </p>
+      <p>
+        ⑤
+        到全层依赖表筛选核复用新增边，比较触发核与曾读到未完成的核。即使没有直接交接标注，也需核查内存复用与同步约束。约简仅供分析。
+      </p>
+    </details>
+    <div id="scope" class="note"></div>
+    <div class="layout">
+      <section>
+        <div class="row">
+          <h2 id="heading"></h2>
+          <select id="block" aria-label="Block"></select>
+        </div>
+        <div class="note" id="overview"></div>
+        <div id="graphMode" hidden></div>
+        <div id="sourceFilters" hidden></div>
+        <div id="legend" class="legend"></div>
+        <div id="plot">
+          <div id="scale" hidden>
+            <div class="row">
+              <button id="zoomIn" aria-label="放大时间轴">＋</button>
+              <button id="zoomOut" aria-label="缩小时间轴">−</button>
+              <button id="resetTime">全层</button>
+              <button id="purple">定位紫色等待</button>
+              <button id="gold">定位金色等待</button>
+              <button id="taskGold">本任务金色等待</button>
+              <output id="interval"></output>
+            </div>
+            <div class="row">
+              <button id="scrollMode" title="点击切换滚轮缩放或翻页，捏合始终缩放" aria-pressed="true">滚轮缩放</button>
+              <small>双指捏合缩放 · 左右滑动平移 · 横拖框选 · 双击复位 · 核号列滚动翻页</small>
+              <input id="pan" type="range" aria-label="移动时间窗口" min="0" max="10000" value="0" />
+            </div>
+            <div class="sub" id="timeHint"></div>
+            <div id="ruler"></div>
+          </div>
+          <div class="scroll" id="canvas"></div>
+        </div>
+        <div id="foot"></div>
+      </section>
+      <aside id="side"></aside>
+    </div>
+    <section id="handoffs"></section>
+    <section id="audit"></section>
+  </main>
+  <div id="tip" hidden></div>
+  <script id="payload" type="application/json">
+    __PAYLOAD__
+  </script>
+  <script>
+    const $ = (s) => document.getElementById(s),
+      report = JSON.parse($('payload').textContent)
+    const esc = (x) =>
+      String(x).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
+    const ms = (x) => (x / 1e6).toFixed(3),
+      tag = (c, s) => '<span class="tag ' + c + '">' + esc(s) + '</span>'
+    let r,
+      tasks,
+      m,
+      current,
+      block,
+      edge,
+      mode = 'real',
+      layer = 'combined',
+      filter = 'waits'
+    const T = (i) => m.get(String(i)),
+      K = (i) =>
+        T(i)
+          .k.map((n) => 'K' + n)
+          .join('+') || 'T' + i,
+      label = (i) => K(i) + ' · T' + i
+    const inputs = (i) => T(i).info.inputs || [],
+      tensor = (e) =>
+        inputs(e.b)
+          .filter((v) => String(v.task) === e.a)
+          .map((v) => v.tensor)
+          .join('、')
+    const incoming = (i) => T(i).order.map((a) => r.edges.find((e) => e.a === a && e.b === i))
+    const outgoing = (i) => r.edges.filter((e) => e.a === i)
+    function ranges(vals) {
+      let a = Array.from(new Set(vals)).sort((a, b) => a - b),
+        out = []
+      for (let i = 0; i < a.length; ) {
+        let j = i
+        while (j + 1 < a.length && a[j + 1] === a[j] + 1) j++
+        out.push('C' + a[i] + (j > i ? '–' + a[j] : ''))
+        i = j + 1
+      }
+      return out.join('、') || '无'
+    }
+    function path(a, b) {
+      let q = [[a]],
+        seen = new Set([a])
+      for (let row of q) {
+        let u = row.at(-1)
+        if (u === b) return row.map(label).join(' → ')
+        for (let e of outgoing(u))
+          if (e.kept && !seen.has(e.b)) {
+            seen.add(e.b)
+            q.push([...row, e.b])
+          }
+      }
+      return '无本地路径'
+    }
+    const origins = {
+      call: ['call', '编排'],
+      core: ['core', '核复用'],
+      creator: ['auto', 'Creator'],
+      tensormap: ['auto', 'TensorMap'],
+      explicit_unresolved: ['weak', '显式待归因'],
+      unknown: ['weak', '其他来源'],
+    }
+    const explicit = (e) => e.sources.includes('explicit')
+    const auto = (e) => e.origins.some((k) => k === 'creator' || k === 'tensormap')
+    function originName(e, key) {
+      if (key === 'core' && Array.isArray(T(e.b).info.call) && !e.call) return '核复用新增'
+      return origins[key][1]
+    }
+    const originText = (e) => e.origins.map((k) => originName(e, k)).join(' + ')
+    const originTags = (e) => e.origins.map((k) => tag(origins[k][0], originName(e, k))).join('')
+    const rawText = (e) =>
+      [...new Set(e.sources)]
+        .map((k) => {
+          const n = e.sources.filter((s) => s === k).length
+          return k + (n > 1 ? ' × ' + n : '')
+        })
+        .join(' + ')
+    function relation(e) {
+      const status = measured(e) ? tag('weak', '未就绪 ' + misses(e).length + ' 核') : ''
+      return originTags(e) + status + (tensor(e) ? '<br>' + tag('data', '交接 · ' + tensor(e)) : '')
+    }
+    const predicates = {
+      waits: () => true,
+      explicit,
+      call: (e) => e.call,
+      core: (e) => e.cores.length > 0,
+      overlap: (e) => e.call && e.cores.length > 0,
+      extra: (e) => !e.call && e.cores.length > 0 && Array.isArray(T(e.b).info.call),
+      auto,
+      creator: (e) => e.origins.includes('creator'),
+      tensormap: (e) => e.origins.includes('tensormap'),
+      autoExtra: (e) => auto(e) && !explicit(e),
+      unresolved: (e) => e.origins.includes('explicit_unresolved') || e.origins.includes('unknown'),
+      reduced: (e) => e.kept,
+    }
+    const filterEdges = (key) => r.edges.filter(predicates[key])
+    function sourceSummary() {
+      const count = (k) => filterEdges(k).length
+      const parts = [tag('weak', '显式 ' + count('explicit'))]
+      if (r.known) parts.push(tag('call', '编排 ' + count('call')))
+      else parts.push(tag('weak', '编排标注不全'))
+      if (r.tail) {
+        const overlap = r.known ? ' · 与编排重合 ' + count('overlap') + ' · 新增 ' + count('extra') : ''
+        parts.push(tag('core', '核复用 ' + count('core') + overlap))
+      } else parts.push(tag('weak', '核复用未核实'))
+      parts.push(tag('auto', 'Tensor 自动推导 ' + count('auto') + ' · 新增 ' + count('autoExtra')))
+      if (count('unresolved')) parts.push(tag('weak', '待归因 ' + count('unresolved')))
+      return parts.join(' ')
+    }
+    function filters() {
+      const box = $('sourceFilters')
+      box.hidden = mode !== 'all'
+      if (box.hidden) return
+      const choices = {
+        waits: '全部等待',
+        explicit: '显式',
+        call: '编排',
+        core: '核复用',
+        overlap: '编排与复用重合',
+        extra: '核复用新增',
+        auto: 'Tensor 自动推导',
+        creator: 'Creator',
+        tensormap: 'TensorMap',
+        autoExtra: '推导新增',
+        unresolved: '待归因',
+      }
+      if (!r.known && !filterEdges('call').length) delete choices.call
+      if (!r.tail) delete choices.core
+      if (!r.known || !r.tail) {
+        delete choices.overlap
+        delete choices.extra
+      }
+      if (!filterEdges('unresolved').length) delete choices.unresolved
+      if (!choices[filter]) filter = 'waits'
+      box.innerHTML =
+        Object.entries(choices)
+          .map(
+            ([k, name]) =>
+              '<button data-filter="' +
+              k +
+              '" aria-pressed="' +
+              (k === filter) +
+              '">' +
+              name +
+              ' ' +
+              filterEdges(k).length +
+              '</button>',
+          )
+          .join('') +
+        '<div class="sub">按本设备的 Task 对去重，各来源可重合。核复用新增相对编排，推导新增相对全部显式边。交接只看源码证据。未标注不能排除读写关系。</div>'
+      for (const el of box.querySelectorAll('button'))
+        el.onclick = () => {
+          filter = el.dataset.filter
+          filters()
+          draw()
+        }
+    }
+    const misses = (e) => e.miss_cores || []
+    const measured = (e) => e.miss_cores !== null
+    const table = (h, rows) =>
+      '<div class="scroll"><table><thead><tr>' +
+      h.map((x) => '<th>' + x + '</th>').join('') +
+      '</tr></thead><tbody>' +
+      rows.join('') +
+      '</tbody></table></div>'
+    const row = (v, active = false) =>
+      '<tr class="' + (active ? 'active' : '') + '">' + v.map((x) => '<td>' + x + '</td>').join('') + '</tr>'
+    const readModes = new Map([
+      ['local', ['data', '本核直读']],
+      ['pull', ['call', '下游跨核收集']],
+      ['mixed', ['core', '按角色混合']],
+      ['unknown', ['weak', '读法待核实']],
+    ])
+    const readType = (v) => (readModes.has(v.read_mode) ? v.read_mode : 'unknown')
+    const readName = (v) => readModes.get(readType(v))[1]
+    const readTag = (v) => tag(...readModes.get(readType(v)))
+    const evidenceLink = (url, title) =>
+      /^https?:\/\//.test(url || '')
+        ? ' <a target="_blank" rel="noopener" href="' + esc(url) + '">' + title + ' ↗</a>'
+        : ''
+    const evidenceLinks = (v) =>
+      evidenceLink(v.writer, '写入') +
+      evidenceLink(v.binding, '绑定') +
+      evidenceLink(v.reader, '读取') +
+      (v.evidence || []).map((e) => evidenceLink(e.url, esc(e.label))).join('')
+    function handoffs() {
+      const panel = $('handoffs'),
+        items = tasks.flatMap((t) => inputs(t.id).map((v) => ({ t, v })))
+      let h =
+        '<div class="row"><h2>数据交接 · D' +
+        esc(r.device) +
+        ' 的 ' +
+        items.length +
+        ' 条已标注输入</h2><a href="#real" id="toReal">返回泳道 ↑</a></div>'
+      if (!items.length) {
+        panel.innerHTML = h + '<p>未标注数据输入。仅凭 waits 和核复用无法推断来源和读法。</p>'
+        return
+      }
+      h +=
+        '<div class="legend">' +
+        [...readModes]
+          .map(([k, [tone, name]]) => {
+            const count = items.filter(({ v }) => readType(v) === k).length
+            return count ? tag(tone, name + '　' + count) : ''
+          })
+          .join('') +
+        '</div>'
+      h +=
+        '<p>先看上游写到哪里，再看下游从哪里读。Gather 拼接分片，Reduce 合并数值。本核直读也可能用到上游已经收集或归约的结果。</p>'
+      h +=
+        '<p class="sub">点任务对查看接收块，浅绿色标出当前任务的输入。读法由源码和本次落核推导，跨设备来源按接收核说明。计数按输入项，未计外部输入。直接等待只查本设备 waits，不能据此推算搬运耗时或链路字节。</p>'
+      h += table(
+        ['生产 → 消费 / 张量', '上游结果', '下游读法', '接收核怎么读', '直接等待来源', '证据'],
+        items.map(({ t, v }, j) => {
+          const a = String(v.task),
+            e = incoming(t.id).find((e) => e.a === a)
+          return row(
+            [
+              '<button data-input="' +
+                j +
+                '">' +
+                esc(K(a) + ' → ' + K(t.id)) +
+                '</button><br><small>' +
+                esc('T' + a + ' → T' + t.id + ' · ' + v.tensor) +
+                '</small>',
+              esc(v.producer_action || '待核实'),
+              readTag(v),
+              esc(v.read_detail || '待核实'),
+              e ? originTags(e) : tag('weak', '无直接等待'),
+              evidenceLinks(v) || '—',
+            ],
+            t === current,
+          )
+        }),
+      )
+      panel.innerHTML = h
+      for (const el of panel.querySelectorAll('[data-input]'))
+        el.onclick = () => {
+          const { t, v } = items[+el.dataset.input]
+          mode = 'real'
+          timeView = null
+          const receiver = t.blocks.find((q) => v.receivers?.[r.device]?.includes(q.c))
+          focus(t.id, receiver?.b ?? 0, incoming(t.id).find((e) => e.a === String(v.task)) || null)
+          $('scope').scrollIntoView()
+        }
+    }
+    function focus(i, b = 0, e) {
+      current = T(i)
+      block = current.blocks[b]
+      if (
+        timeView &&
+        (block.z < timeView[0] || block.a > timeView[1]) &&
+        ![...(block.groupRanges || []), ...(block.waitRanges || [])].some(
+          ([lo, hi]) => hi > timeView[0] && lo < timeView[1],
+        )
+      )
+        timeView = null
+      edge =
+        e === null ? null : e || incoming(i).find((v) => v.cores.includes(block.c)) || incoming(i)[0] || outgoing(i)[0]
+      render()
+    }
+    function init() {
+      timeView = null
+      filter = 'waits'
+      r = report.ranks[$('device').selectedIndex]
+      tasks = r.tasks
+      m = new Map(tasks.map((t) => [t.id, t]))
+      const blocks = tasks.flatMap((t) => t.blocks)
+      extent = [
+        blocks.reduce((lo, q) => Math.min(lo, q.waitRanges?.[0]?.[0] ?? 0, q.groupRanges?.[0]?.[0] ?? 0), 0),
+        Math.max(1, ...tasks.map((t) => t.z)),
+      ]
+      $('task').innerHTML = tasks
+        .map((t) => '<option value="' + esc(t.id) + '">' + esc(label(t.id) + ' ' + (t.info.name || '')) + '</option>')
+        .join('')
+      let first =
+        tasks.find(
+          (t) =>
+            incoming(t.id).some((e) => tensor(e) && measured(e) && !misses(e).length) &&
+            incoming(t.id).some((e) => measured(e) && misses(e).length && e.cores.length && !e.call),
+        ) ||
+        tasks.find(
+          (t) =>
+            incoming(t.id).some((e) => tensor(e) && !e.cores.length) &&
+            incoming(t.id).some((e) => e.cores.length && !e.call),
+        ) ||
+        tasks.find((t) => incoming(t.id).length > 1) ||
+        tasks[0]
+      focus(first.id)
+    }
+    function bind(root) {
+      for (let el of root.querySelectorAll('[data-e]'))
+        el.onclick = () => {
+          let e = r.edges[+el.dataset.e]
+          if (mode === 'all' || el.dataset.goto !== undefined || ![e.a, e.b].includes(current.id)) {
+            if (el.dataset.goto !== undefined) mode = 'real'
+            focus(e.b, 0, e)
+            if (el.dataset.goto !== undefined) $('scope').scrollIntoView()
+          } else {
+            edge = e
+            render()
+          }
+        }
+      for (let el of root.querySelectorAll('[data-jump]')) {
+        el.onclick = () => focus(el.dataset.jump)
+        if (el.matches('g'))
+          el.onkeydown = (event) => {
+            if (['Enter', ' '].includes(event.key)) {
+              event.preventDefault()
+              el.onclick()
+            }
+          }
+      }
+    }
+    function side() {
+      const t = current,
+        i = t.id,
+        info = t.info
+      let source = /^https?:\/\//.test(info.source || '')
+        ? '<a href="' + esc(info.source) + '" target="_blank" rel="noopener">Kernel 源码 ↗</a>'
+        : ''
+      let h =
+        '<h2>' +
+        esc(label(i) + ' ' + (info.name || '')) +
+        '</h2><p>' +
+        esc(info.summary || '未提供算子说明') +
+        ' ' +
+        source +
+        '</p>'
+      h +=
+        '<small>' +
+        t.blocks.length +
+        ' Blocks · ' +
+        (t.sync ? '同步启动' : '不要求同步启动') +
+        ' · ' +
+        ranges(t.blocks.map((q) => q.c)) +
+        '</small>'
+      h += '<hr><h3>输入与消费方 · 源码标注</h3>'
+      h +=
+        inputs(i)
+          .map(
+            (v) =>
+              '<div class="handoff"><button data-jump="' +
+              esc(v.task) +
+              '">' +
+              esc(label(v.task)) +
+              '</button> ' +
+              tag('data', v.tensor) +
+              readTag(v) +
+              '<p>' +
+              esc(v.producer_action || '') +
+              '</p><div class="sub">' +
+              esc(v.read_detail || '') +
+              ' ' +
+              evidenceLinks(v) +
+              '</div></div>',
+          )
+          .join('') || (!info.external ? '未标注，不能据此排除数据交接' : '')
+      const detail = info.roles?.[r.device]?.[block.c]
+      if (detail)
+        h +=
+          '<div class="note"><b>所选块 · D' +
+          esc(r.device) +
+          ' / C' +
+          block.c +
+          ' / B' +
+          block.b +
+          '</b><br>' +
+          esc(detail) +
+          '</div>'
+      for (const v of tasks)
+        for (const input of inputs(v.id))
+          if (String(input.task) === i)
+            h +=
+              '<div class="sub">输出 ' +
+              esc(input.tensor) +
+              ' → <button data-jump="' +
+              esc(v.id) +
+              '">' +
+              esc(label(v.id)) +
+              '</button> ' +
+              readTag(input) +
+              '</div>'
+      if (info.external) h += '<div class="sub">外部输入 · ' + esc(info.external) + '</div>'
+      for (let [s, arr] of [
+        ['直接前驱 · 原始 waits', incoming(i)],
+        ['直接后继 · 原始 waits', outgoing(i)],
+      ]) {
+        h += '<hr><h3>' + s + '</h3>'
+        h +=
+          arr
+            .map(
+              (v) =>
+                '<button class="edge ' +
+                (v === edge ? 'active' : '') +
+                '" data-e="' +
+                r.edges.indexOf(v) +
+                '"><b>' +
+                esc(label(v.a) + ' → ' + label(v.b)) +
+                '</b><br>' +
+                relation(v) +
+                '</button>',
+            )
+            .join('') || '无'
+      }
+      if (info.communication?.length)
+        h +=
+          '<hr><h3>Kernel 内通信 · 源码证据</h3>' +
+          info.communication.map((item) => '<p>' + sourceNote(item) + '</p>').join('')
+      h += '<hr><h3>选中块 · B' + block.b + ' / C' + block.c + '</h3>'
+      h +=
+        mode === 'real'
+          ? table(
+              ['PE', '开始', '结束', ...(r.level >= 3 ? ['等前驱', '等启动'] : [])],
+              Object.entries(block.pe).map(([p, ts]) =>
+                row([p, ...ts.map(ms), ...(r.level >= 3 ? [ms(block.wait[p] || 0), ms(block.group[p] || 0)] : [])]),
+              ),
+            )
+          : '计划 t' + block.tick + ' · PE ' + Object.keys(block.pe).join('、')
+
+      $('side').innerHTML = h
+      bind($('side'))
+    }
+    const views = {
+      combined: '等待与数据',
+      waits: '实际 waits',
+      call: '编排',
+      core: '核复用',
+      auto: 'Tensor 自动推导',
+      data: '数据交接',
+      reduced: '约简先后',
+    }
+    const viewNotes = {
+      combined:
+        '实线为 Runtime 直接等待，虚线为有数据交接但无直接等待。一个任务对可同时命中多个来源。绿色文字列出有源码证据的输入。',
+      data: '由 Tensor 绑定和 Kernel 读写确认。虚线表示本设备没有对应的直接等待。悬停节点可查等待路径。',
+      call: 'graph.call 传入的 TaskId 表示执行先后，可能也有核复用或交接证据。',
+      core: '按提交顺序回放 core_tail_。新增指不在编排前驱中的任务对，触发核只占一部分时也会形成整个 Task 的等待。',
+      auto: '依 depgen 区分 Creator 和 TensorMap。前者追踪创建者，后者追踪已登记的重叠范围。新增只计显式依赖以外的任务对。',
+      waits:
+        '每个前驱都必须满足完成条件。多种来源命中同一 Task 对仍只有一项直接等待。未标注交接的边仍需核查读写与同步要求。',
+      reduced: '在 waits 上隐藏可经其他路径到达的边。只用于读图，不改变 Runtime 等待或 Tensor 来源。',
+    }
+    function adjacency(kind, i, from) {
+      const waits = from ? incoming(i) : outgoing(i)
+      const peer = (e) => (from ? e.a : e.b)
+      const rows = new Map()
+      if (kind !== 'data') {
+        for (const e of waits) {
+          if (kind !== 'combined' && !predicates[kind](e)) continue
+          const text = kind === 'core' ? ranges(e.cores) : kind === 'auto' ? rawText(e) : originText(e)
+          rows.set(peer(e), { id: peer(e), e, text })
+        }
+      }
+      if (kind === 'data' || kind === 'combined') {
+        const peers = from
+          ? inputs(i).map((v) => String(v.task))
+          : tasks.filter((t) => inputs(t.id).some((v) => String(v.task) === i)).map((t) => t.id)
+        for (const id of new Set(peers)) {
+          if (rows.has(id)) continue
+          const e = waits.find((e) => peer(e) === id)
+          const pair = from ? { a: id, b: i } : { a: i, b: id }
+          const text = inputs(pair.b)
+            .filter((v) => String(v.task) === pair.a)
+            .map((v) => v.tensor + ' · ' + readName(v))
+            .join('、')
+          rows.set(id, { id, e, text })
+        }
+      }
+      return [...rows.values()]
+    }
+    function missing(kind) {
+      if (kind === 'data') return '无已标注的本地交接'
+      if (kind === 'auto') return '无自动推导记录'
+      if ((kind === 'call' && !r.known) || (kind === 'core' && !r.tail)) return '未核实'
+      return '无'
+    }
+    function overview() {
+      const i = current.id,
+        lines = []
+      for (let kind of ['data', 'call', 'core', 'auto', 'waits']) {
+        const nodes = adjacency(kind, i, true)
+        const chips = nodes.map(({ id, e, text }) => {
+          const tone = kind === 'waits' ? 'weak' : kind
+          const attr = e ? 'data-e="' + r.edges.indexOf(e) + '"' : 'data-jump="' + esc(id) + '"'
+          const extra =
+            kind === 'core'
+              ? text + (predicates.extra(e) ? ' · 新增' : '')
+              : kind === 'data'
+                ? text + (e ? '' : ' · 无直接等待')
+                : kind === 'auto'
+                  ? text
+                  : ''
+          return (
+            '<button class="tag ' +
+            tone +
+            '" ' +
+            attr +
+            '>' +
+            esc(label(id)) +
+            (extra ? ' · ' + esc(extra) : '') +
+            '</button>'
+          )
+        })
+        lines.push(
+          '<div class="row ' +
+            (kind === 'waits' ? 'runtime' : '') +
+            '"><strong>' +
+            views[kind] +
+            '</strong>' +
+            (chips.join('') || '<span class="sub">' + missing(kind) + '</span>') +
+            '</div>',
+        )
+      }
+      const last = current.latest.map((v) => esc(label(v))).join('、')
+      const evidence = incoming(i).filter(measured)
+      const observed = evidence.length
+        ? '<div class="sub">读到未完成的后继核数　' +
+          evidence
+            .map((e) => esc(label(e.a)) + ' ' + misses(e).length + ' / ' + new Set(current.blocks.map((q) => q.c)).size)
+            .join('　·　') +
+          '</div>'
+        : ''
+      $('overview').innerHTML =
+        '<b>' +
+        esc(label(i) + ' ' + (current.info.name || '')) +
+        '　·　前驱对照</b>' +
+        lines.join('') +
+        (mode === 'real' ? observed + (last ? '<div class="sub">最晚发布完成的前驱　' + last + '</div>' : '') : '')
+      bind($('overview'))
+    }
+    function graph() {
+      const box = $('canvas'),
+        i = current.id
+      const left = adjacency(layer, i, true),
+        right = adjacency(layer, i, false)
+      const W = Math.max(740, box.clientWidth - 5),
+        w = Math.min(262, W * 0.28),
+        h = 78
+      const count = Math.max(2, left.length, right.length),
+        H = 46 + count * 96,
+        cy = H / 2
+      const colors = {
+        call: '#265fa6',
+        core: '#ae510f',
+        data: '#007562',
+        auto: '#7341aa',
+        waits: '#294d6d',
+        weak: '#65798a',
+      }
+      let curves = '',
+        nodes = ''
+      function cut(s, limit) {
+        let total = 0,
+          out = ''
+        for (const c of s) {
+          total += c.charCodeAt(0) > 255 ? 2 : 1
+          if (total > limit) return out + '…'
+          out += c
+        }
+        return out
+      }
+      function node(id, x, y, tone, sub, detail, tip, hasData = false) {
+        const active = i === id,
+          title = label(id) + ' ' + (T(id).info.name || '')
+        const color = colors[tone]
+        const line = (dy, txt, ink, weight = 400, size = 12) =>
+          '<text x="' +
+          (x + w / 2) +
+          '" y="' +
+          (y + dy) +
+          '" fill="' +
+          (active ? 'white' : ink) +
+          '" font-size="' +
+          size +
+          '" font-weight="' +
+          weight +
+          '">' +
+          esc(cut(txt, Math.floor(((w - 24) * 2) / (size + 1)))) +
+          '</text>'
+        nodes +=
+          '<g ' +
+          (active ? '' : 'role="button" tabindex="0" data-jump="' + esc(id) + '"') +
+          '><title>' +
+          esc([title, sub, detail, tip].filter(Boolean).join(' · ')) +
+          '</title>' +
+          '<rect x="' +
+          x +
+          '" y="' +
+          (y - h / 2) +
+          '" width="' +
+          w +
+          '" height="' +
+          h +
+          '" rx="9" stroke="' +
+          color +
+          '" fill="' +
+          (active ? color : '#f8fbfd') +
+          '"/>' +
+          line(-17, title, '#19354e', 650, 13) +
+          line(4, sub, color, 600) +
+          line(24, detail, hasData ? colors.data : '#546c7f') +
+          '</g>'
+      }
+      node(
+        i,
+        (W - w) / 2,
+        cy,
+        'waits',
+        current.blocks.length + ' Blocks · ' + ranges(current.blocks.map((q) => q.c)),
+        incoming(i).length + ' 个直接前驱 · ' + outgoing(i).length + ' 个直接后继',
+      )
+      for (let [arr, prior] of [
+        [left, true],
+        [right, false],
+      ]) {
+        const x = prior ? 8 : W - 8 - w
+        if (!arr.length)
+          nodes += '<text x="' + (x + w / 2) + '" y="' + cy + '" fill="#607789">' + missing(layer) + '</text>'
+        arr.forEach(({ id, e, text }, n) => {
+          const pair = prior ? { a: id, b: i } : { a: i, b: id }
+          const y = cy + (n - (arr.length - 1) / 2) * 96
+          const a = prior ? x + w : (W + w) / 2,
+            b = prior ? (W - w) / 2 : x,
+            mid = (a + b) / 2,
+            Y = prior ? y : cy,
+            Z = prior ? cy : y
+          const tone = !e
+            ? 'data'
+            : layer === 'auto'
+              ? 'auto'
+              : layer === 'core'
+                ? 'core'
+                : e.call
+                  ? 'call'
+                  : e.cores.length
+                    ? 'core'
+                    : auto(e)
+                      ? 'auto'
+                      : 'weak'
+          const sub = !e ? '无直接等待' : originText(e) + (layer === 'core' ? ' · ' + ranges(e.cores) : '')
+          const data = tensor(pair)
+          let detail = data ? '交接 · ' + data : '交接未标注'
+          if (layer === 'data') detail = text
+          if (layer === 'auto') detail = (explicit(e) ? '与显式重合' : '推导新增') + ' · ' + rawText(e)
+          if (layer === 'waits' && measured(e)) detail = '曾读到未完成 ' + misses(e).length + ' 核'
+          const tip = e
+            ? 'depgen ' + rawText(e) + (e.cores.length ? ' · 复用 ' + ranges(e.cores) : '')
+            : '等待路径 · ' + path(pair.a, pair.b)
+          curves +=
+            '<path d="M' +
+            a +
+            ' ' +
+            Y +
+            ' C' +
+            mid +
+            ' ' +
+            Y +
+            ' ' +
+            mid +
+            ' ' +
+            Z +
+            ' ' +
+            (b - 6) +
+            ' ' +
+            Z +
+            '" fill="none" stroke="' +
+            colors[tone] +
+            '" stroke-width="2" ' +
+            (e ? '' : 'stroke-dasharray="6 4"') +
+            ' marker-end="url(#head-' +
+            tone +
+            ')"><title>' +
+            esc(sub + ' · ' + tip) +
+            '</title></path>'
+          node(id, x, y, tone, sub, detail, tip, !!data && !['auto', 'waits'].includes(layer))
+        })
+      }
+      const heads = Object.entries(colors)
+        .map(
+          ([key, color]) =>
+            '<marker id="head-' +
+            key +
+            '" markerWidth="5" markerHeight="5" refX="3" refY="2" orient="auto"><path d="M0 0L4 2L0 4Z" fill="' +
+            color +
+            '"/></marker>',
+        )
+        .join('')
+      box.innerHTML =
+        '<svg width="' +
+        W +
+        '" height="' +
+        H +
+        '" font-size="13" text-anchor="middle"><defs>' +
+        heads +
+        '</defs>' +
+        curves +
+        nodes +
+        '</svg>'
+      bind(box)
+    }
+    function describe() {
+      if (!edge)
+        return incoming(current.id).length
+          ? '此项数据交接没有对应的本设备直接等待。请在右侧查看实际 waits。'
+          : '当前任务没有直接前驱。'
+      let e = edge,
+        a = T(e.a),
+        b = T(e.b)
+      let h = '<b>' + esc(label(e.a) + ' → ' + label(e.b)) + '</b>　' + relation(e) + '<br>'
+      h += 'depgen ' + esc(rawText(e)) + '　·　触发复用的核 ' + (r.tail ? ranges(e.cores) : '未核实')
+      if (auto(e)) h += '　·　Tensor 推导' + (explicit(e) ? '与显式重合' : '新增此等待')
+      if (!tensor(e)) h += '　·　交接未标注'
+      h += '<br>等待条件覆盖前驱全部 ' + a.blocks.length + ' 块 → 后继全部 ' + b.blocks.length + ' 块。'
+
+      if (mode === 'real') {
+        h += '<br>最晚 Kernel 结束至后继最早开始相隔 ' + ms(b.a - a.z) + ' ms，不能直接算作等待。'
+        if (measured(e))
+          h +=
+            '<br>复用触发 ' +
+            (r.tail ? e.cores.length : '未知') +
+            ' 核，实际检查 ' +
+            new Set(b.blocks.map((q) => q.c)).size +
+            ' 核，曾读到未完成 ' +
+            misses(e).length +
+            ' 核（' +
+            ranges(misses(e)) +
+            '）。'
+        if (e.pub)
+          h +=
+            ' 完成计数达标于 C' +
+            e.pub[0] +
+            ' / B' +
+            (e.pub[1] ?? '未知') +
+            ' / PE' +
+            e.pub[2] +
+            '，' +
+            ms(e.pub[3]) +
+            ' ms。'
+      }
+      return h
+    }
+    let extent,
+      timeView = null,
+      drag = null,
+      suppressClick = false
+    let frame = 0,
+      gesture = null,
+      wheelZoom = true,
+      cursorX = null
+    const clamp = (n, a, b) => Math.min(b, Math.max(a, n))
+    const timeText = (n) => (n / 1e6).toFixed(6).replace(/0{1,3}$/, '')
+    function setTime(lo, hi, smooth = false) {
+      const [a, b] = extent,
+        width = clamp(hi - lo, Math.min(1, b - a), b - a)
+      const x = clamp(lo, a, b - width)
+      timeView = width >= b - a - 1e-5 ? null : [x, x + width]
+      $('tip').hidden = true
+      if (!smooth) draw()
+      else if (!frame) frame = requestAnimationFrame(draw)
+    }
+    function zoom(f, ratio = 0.5, smooth = false, base = timeView || extent) {
+      const [lo, hi] = base,
+        at = lo + ratio * (hi - lo)
+      const width = clamp((hi - lo) * f, 1, extent[1] - extent[0])
+      setTime(at - width * ratio, at + width * (1 - ratio), smooth)
+    }
+    function showWait(t, phase = 'group') {
+      const p = t[phase + '_peak'],
+        q = t.blocks[p.block],
+        ranges = q[phase + 'Ranges']
+      if (!ranges?.length) return
+      const lo = ranges[0][0],
+        hi = ranges.at(-1)[1],
+        pad = Math.max(1, Math.min((extent[1] - extent[0]) * 0.04, (hi - lo) * 0.75))
+      mode = 'real'
+      focus(t.id, q.b)
+      setTime(lo - pad, hi + pad)
+      $('plot').scrollIntoView({ block: 'start' })
+      const hit = $('canvas').querySelector(
+        '[data-phase="' + phase + '"][data-t="' + CSS.escape(t.id) + '"][data-b="' + q.b + '"]',
+      )
+      if (hit && hit.getBoundingClientRect().bottom > innerHeight - 20) hit.scrollIntoView({ block: 'center' })
+    }
+    function scaleBar(lo, hi) {
+      const [a, b] = extent,
+        span = hi - lo,
+        rest = b - a - span
+      $('interval').textContent = timeText(lo) + ' – ' + timeText(hi) + ' ms · ' + ((b - a) / span).toFixed(1) + '×'
+      $('zoomIn').disabled = span <= 1
+      $('zoomOut').disabled = $('resetTime').disabled = $('pan').disabled = !timeView
+      $('pan').value = rest > 0 ? Math.round(((lo - a) * 10000) / rest) : 0
+      $('purple').hidden = !r.findings.wait.length
+      $('gold').hidden = !r.findings.group.length
+      $('taskGold').hidden = !current.group_peak?.ns
+      const p = current.group_peak
+      $('timeHint').textContent =
+        r.level < 3
+          ? '当前等级未采集等启动与等前驱。'
+          : !r.findings.group.length
+            ? '当前设备没有等启动事件。'
+            : '金色表示等同步启动。' +
+              (p?.ns
+                ? K(current.id) +
+                  ' 峰值在 C' +
+                  p.core +
+                  ' / B' +
+                  p.block +
+                  ' / PE' +
+                  p.pe +
+                  '，累计 ' +
+                  ms(p.ns) +
+                  ' ms。'
+                : '当前任务无金色事件。') +
+              ' 同核重叠块分行。每行上方为 Kernel，下方紫、金两行取各 PE 区间并集。'
+    }
+    $('purple').onclick = () => showWait(T(r.findings.wait[0]), 'wait')
+    $('gold').onclick = () => showWait(T(r.findings.group[0]))
+    $('taskGold').onclick = () => showWait(current)
+    $('zoomIn').onclick = () => zoom(0.5)
+    $('zoomOut').onclick = () => zoom(2)
+    $('resetTime').onclick = () => setTime(...extent)
+    $('pan').oninput = () => {
+      const w = timeView[1] - timeView[0],
+        lo = extent[0] + ((extent[1] - extent[0] - w) * $('pan').value) / 10000
+      setTime(lo, lo + w)
+    }
+    const canvas = $('canvas'),
+      plot = $('plot')
+    $('scrollMode').onclick = () => {
+      wheelZoom = !wheelZoom
+      $('scrollMode').textContent = wheelZoom ? '滚轮缩放' : '滚轮翻页'
+      $('scrollMode').setAttribute('aria-pressed', String(wheelZoom))
+    }
+    function showCursor(x) {
+      cursorX = x
+      const tip = $('pointerTime')
+      if (!tip) return
+      const width = canvas.clientWidth
+      tip.hidden = x === null || x < 57 || x > width - 15
+      canvas.style.setProperty('--cursor', tip.hidden ? '-3px' : x + 'px')
+      if (tip.hidden) return
+      const [a, b] = timeView || extent
+      tip.textContent = timeText(a + ((b - a) * (x - 57)) / (width - 72)) + ' ms'
+      tip.style.left = clamp(x, 62, width - 62) + 'px'
+    }
+    canvas.addEventListener('pointermove', (ev) => {
+      if (mode === 'real' && !drag) showCursor(ev.clientX - canvas.getBoundingClientRect().left)
+    })
+    canvas.addEventListener('pointerleave', () => showCursor(null))
+    function graphPoint(ev) {
+      const rect = canvas.getBoundingClientRect()
+      const x = ev.clientX - rect.left,
+        width = rect.width - 72
+      if (
+        mode !== 'real' ||
+        drag ||
+        width <= 0 ||
+        x < 57 ||
+        x > rect.width - 15 ||
+        ev.clientY < $('ruler').getBoundingClientRect().top ||
+        ev.clientY > rect.bottom
+      )
+        return null
+      return { x, width, ratio: (x - 57) / width }
+    }
+    plot.addEventListener(
+      'wheel',
+      (ev) => {
+        const point = graphPoint(ev)
+        if (!point) return
+        const pinch = ev.ctrlKey || ev.metaKey
+        const sideways = !pinch && (ev.shiftKey || Math.abs(ev.deltaX) > Math.abs(ev.deltaY))
+        if (!pinch && !sideways && (!wheelZoom || ev.altKey)) return
+        if (!ev.deltaX && !ev.deltaY) return
+        ev.preventDefault()
+        if (gesture) return
+        cursorX = point.x
+        const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? point.width : 1
+        if (sideways) {
+          const [lo, hi] = timeView || extent
+          const delta = ((ev.deltaX || ev.deltaY) * unit * (hi - lo)) / point.width
+          setTime(lo + delta, hi + delta, true)
+        } else {
+          const power = ev.deltaY * unit * (pinch ? 0.01 : 0.005)
+          zoom(Math.exp(clamp(power, -2, 2)), point.ratio, true)
+        }
+      },
+      { passive: false },
+    )
+    // WebKit gives the cumulative scale since gesturestart. Chromium sends Ctrl+wheel.
+    plot.addEventListener(
+      'gesturestart',
+      (ev) => {
+        const point = graphPoint(ev)
+        if (!point) return
+        ev.preventDefault()
+        gesture = { ...point, base: timeView || extent }
+        cursorX = point.x
+      },
+      { passive: false },
+    )
+    document.addEventListener(
+      'gesturechange',
+      (ev) => {
+        if (!gesture) return
+        ev.preventDefault()
+        if (ev.scale > 0 && Number.isFinite(ev.scale)) zoom(1 / ev.scale, gesture.ratio, true, gesture.base)
+      },
+      { passive: false },
+    )
+    document.addEventListener(
+      'gestureend',
+      (ev) => {
+        if (gesture) {
+          ev.preventDefault()
+          gesture = null
+        }
+      },
+      { passive: false },
+    )
+    window.addEventListener('blur', () => {
+      gesture = null
+      drag = null
+      $('brush')?.remove()
+      showCursor(null)
+    })
+    canvas.ondblclick = () => {
+      if (mode === 'real') setTime(...extent)
+    }
+    canvas.onpointerdown = (ev) => {
+      suppressClick = false
+      if (mode !== 'real' || gesture || ev.button !== 0 || !ev.isPrimary) return
+      showCursor(null)
+      const rect = canvas.querySelector('svg').getBoundingClientRect()
+      const x = ev.clientX - rect.left
+      if (x < 57 || x > rect.width - 15) return
+      const [lo, hi] = timeView || extent
+      drag = {
+        id: ev.pointerId,
+        origin: rect.left,
+        start: x,
+        lo,
+        hi,
+        width: rect.width - 72,
+        pan: ev.shiftKey,
+        active: false,
+      }
+    }
+    function pointerX(ev, d) {
+      return clamp(ev.clientX - d.origin, 57, d.width + 57)
+    }
+    canvas.onpointermove = (ev) => {
+      const d = drag
+      if (!d || d.id !== ev.pointerId) return
+      const x = pointerX(ev, d)
+      if (!d.active) {
+        if (Math.abs(x - d.start) < 4) return
+        canvas.setPointerCapture(ev.pointerId)
+        d.active = true
+        suppressClick = true
+        $('tip').hidden = true
+        if (!d.pan) canvas.insertAdjacentHTML('beforeend', '<div id="brush"><span></span></div>')
+      }
+      const dx = ((x - d.start) * (d.hi - d.lo)) / d.width
+      if (d.pan) {
+        setTime(d.lo - dx, d.hi - dx)
+        return
+      }
+      const band = $('brush')
+      band.style.left = Math.min(d.start, x) + 'px'
+      band.style.width = Math.abs(d.start - x) + 'px'
+      band.firstChild.textContent = timeText(Math.abs(dx)) + ' ms'
+    }
+    function endDrag(ev) {
+      const d = drag
+      if (!d || d.id !== ev.pointerId) return
+      drag = null
+      $('brush')?.remove()
+      if (ev.type !== 'pointerup' || !d.active || d.pan) return
+      const x = pointerX(ev, d),
+        at = (u) => d.lo + ((u - 57) * (d.hi - d.lo)) / d.width
+      if (Math.abs(x - d.start) >= 4) setTime(at(Math.min(x, d.start)), at(Math.max(x, d.start)))
+    }
+    canvas.onpointerup = canvas.onpointercancel = canvas.onlostpointercapture = endDrag
+    canvas.onpointerleave = () => {
+      if (drag && !drag.active) drag = null
+    }
+    function laneLayout(real) {
+      const cores = Array.from({ length: r.cores }, () => [])
+      for (const task of tasks) for (const q of task.blocks) cores[q.c].push(q)
+      const start = (q) => Math.min(q.a, q.waitRanges?.[0]?.[0] ?? q.a, q.groupRanges?.[0]?.[0] ?? q.a)
+      const rows = new Map(),
+        offsets = [0]
+      for (const blocks of cores) {
+        const ends = []
+        if (real) blocks.sort((a, b) => start(a) - start(b))
+        for (const q of blocks) {
+          let index = real ? ends.findIndex((end) => end <= start(q)) : 0
+          if (index < 0) index = ends.length
+          ends[index] = q.z
+          rows.set(q, offsets.at(-1) + index)
+        }
+        offsets.push(offsets.at(-1) + Math.max(1, ends.length))
+      }
+      return { rows, offsets }
+    }
+    function draw() {
+      if (frame) {
+        cancelAnimationFrame(frame)
+        frame = 0
+      }
+      const real = mode === 'real',
+        box = $('canvas')
+      $('scale').hidden = !real
+      box.classList.toggle('real', real)
+      if (mode === 'graph') {
+        graph()
+        return
+      }
+      if (mode === 'all') {
+        const rows = filterEdges(filter).map((e) =>
+          row(
+            [
+              '<button data-e="' + r.edges.indexOf(e) + '">' + esc(label(e.a) + ' → ' + label(e.b)) + '</button>',
+              originTags(e) + '<br><small>' + esc(rawText(e)) + '</small>',
+              tensor(e) ? tag('data', tensor(e)) : '<small>未标注</small>',
+              r.tail ? ranges(e.cores) : '未知',
+              measured(e) ? ranges(misses(e)) : '未采集',
+            ],
+            e === edge,
+          ),
+        )
+        box.innerHTML = rows.length
+          ? '<div class="edgeTable">' +
+            table(['直接等待', '等待来源 / depgen', '源码交接', '触发复用', '读到未完成'], rows) +
+            '</div>'
+          : '<div class="note">本设备没有该来源的直接等待记录。' +
+            (['auto', 'creator', 'tensormap', 'autoExtra'].includes(filter)
+              ? '判断张量从哪里来，请看数据交接表。'
+              : '') +
+            '</div>'
+        bind(box)
+        return
+      }
+      const [min, max] = real ? timeView || extent : [0, Math.max(...tasks.map((t) => t.hi + 1), 1)]
+      if (real) scaleBar(min, max)
+      const { rows, offsets } = laneLayout(real)
+      const pitch = real && r.level >= 3 ? 40 : 23
+      const W = real ? Math.max(295, box.clientWidth) : Math.max(box.clientWidth, Math.min(18000, max * 61 + 80), 790),
+        H = 36 + offsets.at(-1) * pitch
+      const X = (v) => 57 + ((clamp(v, min, max) - min) / (max - min)) * (W - 72),
+        Y = (q) => 38 + pitch * rows.get(q)
+      let h = '',
+        bars = '',
+        links = '',
+        bands = '',
+        ruler = '',
+        ticks = real ? Math.max(2, Math.floor((W - 72) / 110)) : max
+      const digits = clamp(Math.ceil(Math.log10((1e6 * ticks) / (max - min))) + 1, 1, 6)
+      for (let n = 0; n <= ticks; n += Math.max(1, Math.ceil(ticks / 260))) {
+        let time = min + ((max - min) * n) / ticks,
+          x = X(time)
+        h += '<path d="M' + x + ' ' + (real ? 0 : 23) + 'V' + (H - 7) + '" stroke="#d8e3ed"/>'
+        if (real) ruler += '<span style="left:' + x + 'px">' + (time / 1e6).toFixed(digits) + '</span>'
+        else if (n < ticks) h += '<text y="15" x="' + x + '"> t' + n + '</text>'
+      }
+      if (real) {
+        $('ruler').innerHTML = ruler + '<output id="pointerTime" hidden></output>'
+        showCursor(cursorX)
+      }
+      for (let c = 0; c < r.cores; c++) {
+        let y = 38 + pitch * offsets[c],
+          hit = edge?.cores.includes(c)
+        h +=
+          '<rect x="0" width="' +
+          W +
+          '" y="' +
+          (y - 11) +
+          '" height="' +
+          (pitch * (offsets[c + 1] - offsets[c]) - 1) +
+          '" fill="' +
+          (hit ? '#fff1dd' : c % 2 ? '#f0f4f9' : 'white') +
+          '" opacity=".65"/><text x="5" y="' +
+          (y + 4) +
+          '" fill="' +
+          (hit ? '#a54300' : '#41586b') +
+          '">C' +
+          c +
+          '</text>'
+        if (real && edge && measured(edge) && misses(edge).includes(c))
+          h += '<circle cx="45" cy="' + y + '" r="3.5" fill="#be2651"/>'
+      }
+      for (let t of tasks)
+        for (let q of t.blocks) {
+          let y = Y(q),
+            x = X(real ? q.a : q.tick),
+            w = Math.max(1, X(real ? q.z : q.tick + 1) - x - (real ? 0 : 4)),
+            hot = t === current,
+            peer = edge && (t.id === edge.a || t.id === edge.b)
+          if (real)
+            for (let key of ['wait', 'group'])
+              for (let [a, b] of q[key + 'Ranges'] || []) {
+                const lo = X(a),
+                  hi = X(b)
+                if (hi > lo)
+                  bands +=
+                    '<rect data-phase="' +
+                    key +
+                    '" data-t="' +
+                    esc(t.id) +
+                    '" data-b="' +
+                    q.b +
+                    '" data-lo="' +
+                    a +
+                    '" data-hi="' +
+                    b +
+                    '" x="' +
+                    lo +
+                    '" y="' +
+                    (y + (key === 'wait' ? 12 : 20)) +
+                    '" width="' +
+                    Math.max(1, hi - lo) +
+                    '" height="7" rx="1" fill="' +
+                    (key === 'wait' ? '#9247b3' : '#ffbe16') +
+                    '" ' +
+                    (q === block ? 'stroke="' + (key === 'group' ? '#805300' : '#482059') + '"' : '') +
+                    '/>'
+              }
+          if (real && (q.z < min || q.a > max)) continue
+          bars +=
+            '<rect data-t="' +
+            esc(t.id) +
+            '" data-b="' +
+            q.b +
+            '" x="' +
+            x +
+            '" y="' +
+            (y - 9) +
+            '" width="' +
+            w +
+            '" height="18" rx="3" fill="' +
+            (hot ? '#13786d' : peer ? '#315aaf' : '#d3e0ec') +
+            '" ' +
+            (q === block ? 'stroke="#0c1f34" stroke-width="2.5"' : '') +
+            '/>'
+          if (inputs(current.id).some((v) => String(v.task) === t.id))
+            bars +=
+              '<path d="M' +
+              x +
+              ' ' +
+              (y + 9) +
+              ' h' +
+              w +
+              '" stroke="#009477" stroke-width="3" pointer-events="none"/>'
+          if (w > 8 + K(t.id).length * 7)
+            bars +=
+              '<text text-anchor="middle" x="' +
+              (x + w / 2) +
+              '" y="' +
+              (y + 4) +
+              '" fill="' +
+              (hot || peer ? 'white' : '#294564') +
+              '">' +
+              esc(K(t.id)) +
+              (w > 83 ? ' B' + q.b : '') +
+              '</text>'
+        }
+      if (edge)
+        for (let c of edge.cores) {
+          const aa = T(edge.a).blocks.filter((q) => q.c === c),
+            bb = T(edge.b).blocks.filter((q) => q.c === c)
+          const last = aa.reduce((a, b) => ((real ? a.z > b.z : a.tick > b.tick) ? a : b))
+          const first = bb.reduce((a, b) => ((real ? a.a < b.a : a.tick < b.tick) ? a : b))
+          const x = X(real ? last.z : last.tick + 1) - (real ? 0 : 4),
+            z = X(real ? first.a : first.tick),
+            y = Y(first)
+          if (real && z <= x) continue
+          links +=
+            '<path d="M' +
+            x +
+            ' ' +
+            Y(last) +
+            ' L' +
+            z +
+            ' ' +
+            y +
+            '" stroke="#d56b10" stroke-width="2"/>' +
+            (real && z >= W - 15 ? '' : '<circle cx="' + z + '" cy="' + y + '" r="3" fill="#d56b10"/>')
+        }
+      box.innerHTML =
+        '<svg width="' +
+        W +
+        '" height="' +
+        H +
+        '" font-size="11">' +
+        h +
+        bars +
+        '<g pointer-events="none">' +
+        links +
+        '</g>' +
+        bands +
+        '</svg>'
+    }
+    function sourceNote(item) {
+      return (
+        '<b>' +
+        esc(item.operation) +
+        '</b> · ' +
+        esc(item.scope) +
+        '<br>' +
+        esc(item.detail) +
+        evidenceLink(item.source, 'Kernel') +
+        evidenceLink(item.deployment, '部署')
+      )
+    }
+    function audit() {
+      const f = r.findings,
+        ins = incoming(current.id)
+      const jump = (t, b = 0, txt = label(t.id)) =>
+        '<button data-locate="' + esc(t.id) + '" data-block="' + b + '">' + esc(txt) + '</button>'
+      const pos = (q) => 'C' + q.core + ' / B' + q.block + ' / PE' + q.pe
+      const peak = (key, title) => {
+        if (!f[key].length)
+          return (
+            '<article>' +
+            title +
+            '<p>' +
+            (r.level >= 3 ? '没有此类等待事件' : '该采集等级未记录此项') +
+            '</p></article>'
+          )
+        const t = T(f[key][0]),
+          p = t[key + '_peak']
+        return (
+          '<article>' + title + '<strong>' + ms(p.ns) + ' ms</strong>' + jump(t, p.block) + '　' + pos(p) + '</article>'
+        )
+      }
+      const broad = T(f.longest)
+      let h =
+        '<div class="row"><h2>本次诊断 · Device ' +
+        esc(r.device) +
+        '</h2><small>Level ' +
+        r.level +
+        '　·　WSEsim 主机时间</small></div>'
+      h +=
+        '<div id="findings">' +
+        peak('wait', '单个 PE 累计等前驱最长') +
+        peak('group', '单个 PE 累计等同步启动最长') +
+        '<article>Kernel 首次开始到末次结束最长<strong>' +
+        ms(broad.z - broad.a) +
+        ' ms</strong>' +
+        jump(broad) +
+        '　' +
+        esc(broad.info.name || '') +
+        '</article></div>'
+      h += '<p>' + sourceSummary() + '</p>'
+      h +=
+        '<p>原始 waits 共 ' +
+        r.edges.length +
+        ' 条。' +
+        (f.checked
+          ? '其中 ' +
+            f.checked +
+            ' 条有完整 Level 3 读取记录，' +
+            f.unfinished +
+            ' 条曾读到未完成，' +
+            (f.checked - f.unfinished) +
+            ' 条每次检查都已就绪。'
+          : '没有完整的 Level 3 前驱读取证据，无法区分等待来源。') +
+        '</p>'
+      if (f.wait.length) {
+        const t = T(f.wait[0]),
+          q = t.wait_peak,
+          key = q.block + '/' + q.pe
+        h += '<h3>先看 ' + esc(label(t.id)) + ' 的 ' + pos(q) + '</h3>'
+        h +=
+          '<p>按实际检查顺序列出这个 PE 的前驱。' +
+          (t.latest.length ? '最后发布完成的是 ' + t.latest.map((i) => esc(label(i))).join('、') + '。' : '') +
+          '累计等待覆盖整张前驱表，不能全部归给最后一项。</p>'
+        h += table(
+          [
+            '前驱 → 后继',
+            '此 PE 首读 ms',
+            '完成数 / 目标',
+            '此 PE 未就绪次数',
+            '前驱发布 ms',
+            '全体后继中读到未完成的核',
+          ],
+          incoming(t.id).map((e) => {
+            const v = measured(e) && e.first[key]
+            return row([
+              '<button data-case="' +
+                r.edges.indexOf(e) +
+                '" data-block="' +
+                q.block +
+                '">' +
+                esc(label(e.a) + ' → ' + label(e.b)) +
+                '</button>',
+              v ? ms(v[0]) : '未知',
+              v ? v[1] + '/' + v[2] : '未知',
+              v ? e.miss[key] || 0 : '未知',
+              e.pub ? ms(e.pub[3]) : '未知',
+              measured(e) ? ranges(misses(e)) : '未知',
+            ])
+          }),
+        )
+        h +=
+          '<details><summary>各任务等待排名 · 点击定位</summary>' +
+          table(
+            ['Task', '累计等前驱最大值 ms', '位置', '累计等启动最大值 ms', '位置', '末次发布者'],
+            tasks
+              .slice()
+              .sort((a, b) => (b.wait_peak?.ns || 0) - (a.wait_peak?.ns || 0))
+              .map((t) =>
+                row([
+                  jump(t, t.wait_peak?.block ?? 0),
+                  ...['wait_peak', 'group_peak'].flatMap((key) =>
+                    t[key] ? [ms(t[key].ns), jump(t, t[key].block, pos(t[key]))] : ['无事件', '—'],
+                  ),
+                  t.latest.map((i) => esc(label(i))).join('、') || '—',
+                ]),
+              ),
+          ) +
+          '</details>'
+      }
+      h += '<h3>任务 ' + esc(label(current.id)) + ' · Runtime 检查结果</h3>'
+      if (ins.length)
+        h += table(
+          ['前驱', '等待来源与交接标注', '完成计数达标 ms', '读到未完成的后继核', '首次未就绪的执行位置'],
+          ins.map((e) => {
+            const first =
+              measured(e) &&
+              Object.entries(e.first)
+                .filter(([, a]) => a[1] !== a[2])
+                .sort((a, b) => a[1][0] - b[1][0])[0]
+            let slot = '—'
+            if (first) {
+              const [b, p] = first[0].split('/')
+              slot = 'C' + current.blocks[b].c + ' / B' + b + ' / PE' + p
+            }
+            return row([
+              '<button data-case="' +
+                r.edges.indexOf(e) +
+                '" data-block="' +
+                (first ? first[0].split('/')[0] : 0) +
+                '">' +
+                esc(label(e.a)) +
+                '</button>',
+              relation(e),
+              e.pub ? ms(e.pub[3]) : '未采集',
+              measured(e) ? ranges(misses(e)) : '未知',
+              slot,
+            ])
+          }),
+        )
+      else h += '<p>该任务没有本地 Task 前驱。</p>'
+      h += '<h3>Kernel 内部通信与同步 · 来自算子源码</h3>'
+      if (f.annotated.length)
+        h += table(
+          ['任务', '通信操作与参与范围'],
+          f.annotated.flatMap((i) => T(i).info.communication.map((x) => row([jump(T(i)), sourceNote(x)]))),
+        )
+      else h += '<p>未提供通信标注。需要核对 Kernel、Group 定义和数据绑定。</p>'
+      h +=
+        '<p class="sub">仅列有源码证据的操作。跨 Device 的同阶段任务可在 Kernel 中协作。Kernel 区间包含计算、访存和内部同步，此处没有分项通信耗时或链路字节计数。</p>'
+      h +=
+        '<h3>排查顺序</h3><ol><li>从单个 PE 的等前驱与等启动峰值定位任务，比较同核前一块结束时间。长时间等待也可能来自较早空闲，不能直接当作层耗时损失。</li><li>核对 tasks.waits 和完成计数。读取失败只说明检查当时未就绪，不能按重试次数折算耗时。再用计划泳道和分片来源区分核复用与数据交接。</li><li>若 Kernel 本身耗时长，先看各核角色及 Group 成员。要区分搬运与内部屏障，需要匹配的访存或同步跟踪。比较改动时保持输入、映射、采集等级一致并重测数值。</li></ol>'
+      h +=
+        '<details><summary>采集来源与时间口径</summary><p>deps.json 的边集与 chip_swimlane_records.json 中 tasks.waits 逐条核对。calendar.json 记录每核计划。实测来自 pe_records 的 KERNEL_BEGIN / END，按 Task、Block、Core、PE 配对，每设备独立归零。</p><p>Level 3 的 WAIT_PREDECESSORS 和 WAIT_GROUP_START 是 Kernel 启动前的两类等待。前者含休眠唤醒，后者是同步启动，均按同一任务、块和 PE 累计。calendar_sync 中的前驱读取与完成发布按本设备完成字偏移关联。不能汇总多个 PE 当作墙钟耗时。</p></details>'
+      const hidden = r.edges.filter((e) => !e.kept)
+      h +=
+        '<details><summary>可选分析 · 传递约简与替代路径</summary><p>' +
+        r.edges.length +
+        ' 条直接等待中，' +
+        hidden.length +
+        ' 条可由其他路径保证先后。约简前后均有 ' +
+        r.reachable +
+        ' 对可达任务。这里只检查顺序，原始等待和数据交接仍保留。</p>'
+      if (r.known)
+        h += '<p>编排可达 ' + r.callReach + ' 对，实际多 ' + r.added.length + ' 对。核复用与编排可同时解释一条边。</p>'
+      if (hidden.length)
+        h += table(
+          ['原始 waits', '约简图中的替代路径'],
+          hidden.map((e) => row([esc(label(e.a) + ' → ' + label(e.b)), esc(path(e.a, e.b))])),
+        )
+      h += '</details>'
+      const panel = $('audit')
+      panel.innerHTML = h
+      for (const btn of panel.querySelectorAll('button'))
+        btn.onclick = () => {
+          const e = btn.dataset.case !== undefined ? r.edges[+btn.dataset.case] : null
+          mode = 'real'
+          focus(e ? e.b : btn.dataset.locate, +btn.dataset.block, e || undefined)
+          $('scope').scrollIntoView()
+        }
+    }
+    function render() {
+      $('tip').hidden = true
+      drag = null
+      gesture = null
+      cursorX = null
+      for (let tab of ['real', 'plan', 'graph', 'all']) $(tab).className = mode === tab ? 'on' : ''
+      $('task').value = current.id
+      $('block').innerHTML = current.blocks
+        .map((q) => '<option value="' + q.b + '">B' + q.b + ' · C' + q.c + '</option>')
+        .join('')
+      $('block').value = block.b
+      const ticks = Math.max(...tasks.map((t) => t.hi)) + 1
+      $('stats').textContent =
+        'D' +
+        r.device +
+        '　·　' +
+        r.cores +
+        ' Core　·　' +
+        tasks.length +
+        ' Task　·　' +
+        tasks.reduce((s, t) => s + t.blocks.length, 0) +
+        ' Block　·　' +
+        r.edges.length +
+        ' 条 Runtime 依赖　·　Level ' +
+        r.level +
+        (report.checks ? '　·　全次运行 ' + report.checks + ' 项校验通过' : '　·　单设备片段，未核对整次运行')
+      $('heading').textContent =
+        mode === 'graph'
+          ? '当前任务 · ' + views[layer]
+          : mode === 'all'
+            ? '原始等待及来源'
+            : mode === 'plan'
+              ? 'Core 计划 · ' + ticks + ' tick'
+              : 'Core 实测 · ms'
+      $('overview').hidden = mode === 'all'
+      $('graphMode').hidden = mode !== 'graph'
+      filters()
+      $('graphMode').innerHTML = Object.entries(views)
+        .map(
+          ([key, name]) =>
+            '<button class="' + (key === layer ? 'on' : '') + '" data-view="' + key + '">' + name + '</button>',
+        )
+        .join(' ')
+      for (const b of $('graphMode').querySelectorAll('button'))
+        b.onclick = () => {
+          layer = b.dataset.view
+          render()
+        }
+      overview()
+      $('legend').innerHTML =
+        mode === 'graph'
+          ? '左侧前驱 → 当前任务 → 右侧后继。点节点继续追踪，悬停查看来源或间接路径。'
+          : mode === 'all'
+            ? '点任务对查看选中边，切至实测泳道可查后继块。'
+            : '<b style="color:#13786d">■ 选中任务</b> <b style="color:#315aaf">■ 关联任务</b> <b style="color:#a34300">橙线 · 触发核复用</b> <b style="color:#00695f">青色下划线 · 数据来源</b>　黑框 · 选中块' +
+              (mode === 'real' && r.level >= 3
+                ? '　<span style="color:#9247b3">紫 · 等前驱</span>　<span style="color:#9c6704">金 · 等启动</span>　<span style="color:#be2651">● 读到未完成</span>'
+                : '')
+      $('scope').innerHTML =
+        mode === 'graph'
+          ? '<b>' + views[layer] + '</b>　' + viewNotes[layer] + '<br><small>本设备全层</small> ' + sourceSummary()
+          : describe()
+      $('foot').innerHTML =
+        mode === 'plan'
+          ? '<p>单核最多排 ' +
+            r.load +
+            ' 个块，本计划 ' +
+            ticks +
+            ' tick。每块占 1 tick，固定落核下' +
+            (r.load === ticks ? '已达到这个资源下界。' : '还需检查路径与同步约束。') +
+            ' 逻辑 tick 不代表耗时。</p>'
+          : mode === 'real'
+            ? '<p>每块取参与 PE 的 Kernel 起止包络，以本设备最早 Kernel 开始为零。负时间为首个 Kernel 启动前的事件。' +
+              (r.level >= 3
+                ? '每核从上到下显示 Kernel、等前驱、等同步启动。色带为同一 Block 内各 PE 同类等待区间的并集。不同 PE 可重叠。等待时长覆盖全部前驱，无法逐条分摊。'
+                : '本等级未采集分项等待时长。') +
+              ' 短事件至少显示 1 像素，空白不能直接当作等待。</p>'
+            : ''
+      if (mode === 'real') {
+        const b = edge && T(edge.b)
+        const all = incoming(current.id)
+        if (all.length && all.every(measured)) {
+          const q = block
+          $('foot').innerHTML +=
+            '<h3>所选块 · 按实际检查顺序看首次读取</h3>' +
+            table(
+              ['C' + q.c + ' / B' + q.b, ...all.map((e) => esc(label(e.a)))],
+              Object.keys(q.pe).map((p) =>
+                row([
+                  'PE' + p,
+                  ...all.map((e) => {
+                    const [a, v, z] = e.first[q.b + '/' + p]
+                    return tag(v === z ? 'data' : 'core', ms(a) + ' ms · ' + v + '/' + z)
+                  }),
+                ]),
+              ),
+            ) +
+            '<small>完成数 / 目标值。橙色表示首次未达标。遇到未完成的前驱后会重试，等待无法仅按首次读取分摊。</small>'
+        }
+        if (edge && measured(edge)) {
+          let rows = []
+          for (let q of b.blocks)
+            for (let p of Object.keys(q.pe)) {
+              let key = q.b + '/' + p,
+                f = edge.first[key]
+              rows.push(
+                row(
+                  ['C' + q.c + ' / B' + q.b + ' / PE' + p, ms(f[0]), f[1] + '/' + f[2], edge.miss[key] || 0],
+                  q === block,
+                ),
+              )
+            }
+          $('foot').innerHTML +=
+            '<details><summary>此边全部后继块的首次读取和重试</summary>' +
+            table(['执行位置', '首次读取 ms', '完成数 / 目标', '未完成次数'], rows) +
+            '</details>'
+        }
+      }
+      side()
+      draw()
+      handoffs()
+      audit()
+    }
+    $('handoffs').addEventListener('click', (ev) => {
+      if (ev.target.id === 'toReal') {
+        ev.preventDefault()
+        $('real').click()
+        $('real').scrollIntoView()
+      }
+    })
+    $('title').textContent = report.title + ' · 任务依赖与 Core 泳道'
+    $('version').textContent = 'WSE　/　HOST_BUILD_GRAPH　/　' + report.version
+    $('device').innerHTML = report.ranks.map((r) => '<option>Device ' + esc(r.device) + '</option>').join('')
+    $('device').onchange = init
+    $('task').onchange = () => focus($('task').value)
+    $('block').onchange = () => focus(current.id, +$('block').value, edge)
+    for (let tab of ['real', 'plan', 'graph', 'all'])
+      $(tab).onclick = () => {
+        mode = tab
+        render()
+      }
+    $('canvas').addEventListener('click', (ev) => {
+      if (suppressClick) {
+        suppressClick = false
+        return
+      }
+      const q = ev.target.dataset
+      if (q.t !== undefined) focus(q.t, +q.b)
+    })
+    $('canvas').onmousemove = (ev) => {
+      let v = ev.target.dataset,
+        tip = $('tip')
+      tip.hidden = v.t === undefined || !!drag?.active
+      if (tip.hidden) return
+      let t = T(v.t),
+        q = t.blocks[+v.b]
+      tip.textContent =
+        label(t.id) +
+        ' ' +
+        (t.info.name || '') +
+        ' · B' +
+        q.b +
+        ' / C' +
+        q.c +
+        ' · ' +
+        (v.phase
+          ? (v.phase === 'group' ? '等同步启动' : '等前驱') +
+            ' · ' +
+            timeText(+v.lo) +
+            '–' +
+            timeText(+v.hi) +
+            ' ms · 区间 ' +
+            timeText(v.hi - v.lo) +
+            ' ms'
+          : mode === 'plan'
+            ? 't' + q.tick
+            : timeText(q.a) + '–' + timeText(q.z) + ' ms')
+      tip.style.left = Math.max(0, Math.min(innerWidth - 315, ev.clientX + 12)) + 'px'
+      tip.style.top = Math.min(innerHeight - 80, ev.clientY + 15) + 'px'
+    }
+    $('canvas').onmouseleave = () => ($('tip').hidden = true)
+    window.onresize = draw
+    init()
+  </script>
+</html>
