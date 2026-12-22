@@ -41,22 +41,6 @@ MpiDirectTag outbound_tag(remote_l3::FrameType type) {
     }
 }
 
-MpiDirectTag inbound_tag(remote_l3::FrameType type) {
-    switch (type) {
-    case remote_l3::FrameType::COMPLETION:
-    case remote_l3::FrameType::TASK_STAGE_ACK:
-    case remote_l3::FrameType::TASK_PROGRESS:
-    case remote_l3::FrameType::CONTROL_REPLY:
-        return MpiDirectTag::COMMAND_REPLY;
-    case remote_l3::FrameType::HEALTH:
-        return MpiDirectTag::HEALTH;
-    case remote_l3::FrameType::HELLO:
-        return MpiDirectTag::LIFECYCLE;
-    default:
-        throw std::runtime_error("MpiDirectTransportHub: invalid inbound SLR3 frame type");
-    }
-}
-
 }  // namespace
 
 MpiDirectTransportHub::MpiDirectTransportHub(size_t max_pending_frame_bytes) :
@@ -233,74 +217,6 @@ void MpiDirectTransportHub::complete_outbound(uint64_t ticket) {
     }
     pending_frame_bytes_ -= it->second;
     in_flight_bytes_.erase(it);
-    cv_.notify_all();
-}
-
-void MpiDirectTransportHub::deliver(int32_t source_rank, MpiDirectTag tag, const std::vector<uint8_t> &frame) {
-    remote_l3::DecodedFrame decoded;
-    try {
-        decoded = remote_l3::decode_frame(frame);
-    } catch (const std::exception &e) {
-        fail(std::string("invalid inbound SLR3 frame: ") + e.what());
-        throw;
-    }
-
-    std::lock_guard<std::mutex> lk(mu_);
-    throw_if_terminal_locked();
-    auto worker_it = worker_by_rank_.find(source_rank);
-    if (worker_it == worker_by_rank_.end()) {
-        raise_locked("frame arrived from an unknown MPI rank");
-    }
-    Route &route = routes_by_worker_.at(worker_it->second);
-    if (!route.terminal_error.empty()) return;
-    if (decoded.header.worker_id != route.worker_id || decoded.header.session_id != route.session_id) {
-        raise_locked("inbound frame identity does not match manifest route");
-    }
-    MpiDirectTag expected = MpiDirectTag::COMMAND_REPLY;
-    try {
-        expected = inbound_tag(decoded.header.frame_type);
-    } catch (const std::exception &e) {
-        raise_locked(e.what());
-    }
-    if (tag != expected) {
-        raise_locked("inbound MPI tag does not match SLR3 frame type");
-    }
-    if (tag == MpiDirectTag::HEALTH) {
-        if (!decoded.payload.empty()) {
-            raise_locked("HEALTH frame payload must be empty");
-        }
-        route.last_health = std::chrono::steady_clock::now();
-    } else if (tag == MpiDirectTag::LIFECYCLE) {
-        route.last_health = std::chrono::steady_clock::now();
-        route.lifecycle.push_back(frame);
-    } else {
-        if (decoded.header.frame_type == remote_l3::FrameType::CONTROL_REPLY &&
-            route.expired_control_replies.erase(decoded.header.sequence) != 0)
-            return;
-        if (decoded.header.frame_type == remote_l3::FrameType::TASK_STAGE_ACK) {
-            using Ack = remote_l3::StageAck;
-            if (decoded.header.flags || decoded.payload.size() != 1 ||
-                decoded.payload[0] < static_cast<uint8_t>(Ack::VALIDATED) ||
-                decoded.payload[0] > static_cast<uint8_t>(Ack::IMPORT_REJECTED))
-                raise_locked("invalid MPI staging receipt");
-            auto it = route.staging_replies.find(decoded.header.sequence);
-            if (it == route.staging_replies.end() || it->second.disposition != 0)
-                raise_locked("unexpected MPI staging receipt");
-            const auto request = it->second.request;
-            const auto disposition = static_cast<Ack>(decoded.payload[0]);
-            const bool import_reply = disposition == Ack::IMPORTED || disposition == Ack::IMPORT_REJECTED;
-            if ((request == remote_l3::FrameType::TASK_IMPORT_FD) != import_reply ||
-                (request == remote_l3::FrameType::TASK_CANCEL) != (disposition == Ack::CANCELLED) ||
-                (request == remote_l3::FrameType::TASK_PREPARE && disposition == Ack::QUEUED))
-                raise_locked("MPI staging receipt does not match the request");
-            it->second.disposition = decoded.payload[0];
-            it->second.preceding_promotions = route.promotions_received;
-        } else {
-            route.replies.push_back(frame);
-            if (decoded.header.frame_type == remote_l3::FrameType::TASK_PROGRESS && !decoded.payload.empty())
-                ++route.promotions_received;
-        }
-    }
     cv_.notify_all();
 }
 

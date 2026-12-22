@@ -766,6 +766,7 @@ def test_failed_front_retires_native_successor_before_closing_worker(
             stage_command(Frame(FrameHeader(FrameType.TASK_STAGE, 1, 3, token), b"next"))
         if launched:
             stage_command(Frame(FrameHeader(FrameType.TASK_LAUNCH, 1, 3, 2), b""))
+        assert set(direct.staged_tokens) == {2, 3}
         raise RuntimeError("front task failed")
 
     frames = iter(
@@ -800,6 +801,7 @@ def test_failed_front_retires_native_successor_before_closing_worker(
     replies = []
 
     cleanup_errors = [] if production else None
+    direct = SimpleNamespace(owners={}, draining=False, release_blocked=False)
 
     def execute():
         remote_l3_session._run_command_loop(
@@ -810,11 +812,13 @@ def test_failed_front_retires_native_successor_before_closing_worker(
             run_task=run_task,
             poll_staging=True,
             cleanup_errors=cleanup_errors,
+            direct_regions=direct,
         )
 
     if production:
         with pytest.raises(RuntimeError, match="failed staging drain"):
             execute()
+        assert direct.draining and direct.release_blocked
         assert cleanup_errors == [successor._finalization_error]
         assert events == ["drain", "release"]
         assert [r.header.sequence for r in replies if r.header.frame_type == FrameType.COMPLETION] == [1]
@@ -828,6 +832,7 @@ def test_failed_front_retires_native_successor_before_closing_worker(
         return
     if protected:
         execute()
+        assert direct.draining and not direct.release_blocked
         assert [r.payload[0] for r in replies if r.header.frame_type == FrameType.TASK_STAGE_ACK] == [2, 4, 1, 3, 1]
         assert [r.header.sequence for r in replies if r.header.frame_type == FrameType.COMPLETION] == [1, 2]
         assert native.activate.call_count == int(launched)

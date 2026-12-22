@@ -18,7 +18,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
-from typing import Any
+from typing import Any, Protocol
 
 from _task_interface import (  # pyright: ignore[reportMissingImports]
     AccessMode,
@@ -244,6 +244,13 @@ class PayloadPart:
         self._span.validate_range(offset, nbytes, "region payload")
 
 
+class CounterAccess(Protocol):
+    def counter(self, offset: int) -> RegionCounter: ...
+    def notify(self, offset: int, value: int, op: NotifyOp, /) -> None: ...
+    def test(self, offset: int, value: int, cmp: WaitCmp, /) -> SignalTestResult: ...
+    def wait(self, offset: int, value: int, cmp: WaitCmp, timeout: float, /) -> int: ...
+
+
 class CounterPart:
     def __init__(self, span: RegionPartSpan, access: Any, handle: Any | None = None) -> None:
         self._span = span
@@ -298,7 +305,7 @@ class CounterPart:
 
 
 class RegionCounter:
-    def __init__(self, part: CounterPart, offset: int) -> None:
+    def __init__(self, part: CounterAccess, offset: int) -> None:
         self._part = part
         self._offset = int(offset)
 
@@ -346,10 +353,17 @@ class MaterializationRefusal(MaterializationError):
 
 
 @dataclass(frozen=True)
+class DirectRegionPlan:
+    provider: EndpointRecord
+    consumer: EndpointRecord
+    worker_id: int
+
+
+@dataclass(frozen=True)
 class MaterializationContext:
     worker: Any
     registry: EndpointRegistry
-    plan: BackendPlan | UnsupportedRegionPlan
+    plan: BackendPlan | UnsupportedRegionPlan | DirectRegionPlan
     layout: RegionLayoutSpec
 
 
@@ -586,7 +600,7 @@ class RegionInstance:
         self._payload_attachment: _RegionPartAttachment | None = None
         self._counter_attachment: _RegionPartAttachment | None = None
         self._payload_part: PayloadPart | None = None
-        self._counter_part: CounterPart | None = None
+        self._counter_part: CounterAccess | None = None
         self._payload_local_view: RegionPartLocalView | None = None
         self._counter_local_view: RegionPartLocalView | None = None
         self._provider_resource_id = 0
@@ -652,6 +666,9 @@ class RegionInstance:
             instance._delegated_provider_device_id = int(shape.provider_device_id)
             return instance
         return cls(ctx, shape)
+
+    def host_buffer(self, name: str):
+        raise ValueError("named Host buffers require a cross-host Direct L2 Region")
 
     def payload_write(self, offset: int, host_buffer: Any, nbytes: int | None = None) -> None:
         self._ensure_live()

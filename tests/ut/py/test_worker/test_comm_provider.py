@@ -1387,11 +1387,14 @@ def fake_vmm():
         _region_vmm_test_use_fake_driver,
     )
 
-    _region_vmm_test_use_fake_driver()
-    _region_vmm_test_reset_hooks()
     before = set(_region_vmm_test_live_handles())
-    yield
-    _region_vmm_test_reset_hooks()
+    previous = _region_vmm_test_use_fake_driver()
+    try:
+        _region_vmm_test_reset_hooks()
+        yield
+    finally:
+        _region_vmm_test_use_fake_driver(previous)
+        _region_vmm_test_reset_hooks()
     leftover = [handle for handle in _region_vmm_test_live_handles() if handle not in before]
     unclean = [handle for handle in leftover if not _region_vmm_inspect(handle).release_once_done]
     assert unclean == [], f"fake VMM leaked live handles: {unclean}"
