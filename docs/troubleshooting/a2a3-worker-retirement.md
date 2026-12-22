@@ -77,9 +77,11 @@ without wave close (without failing healthy long-running dispatches on watchdog
 expiry alone), and late schedulers fall back to retiring all 24 cores; on
 pre-runtime creation failure, fatal shutdown, or abort observed before donation
 during `shutdown()`, each scheduler thread falls back to retiring all 24 cores,
-whereas earlier init failures exit `init()` before `shutdown()`: a
-`pre_handshake_init()` failure latches `init_failed_` and returns before any
-core handshake occurs; a decoupled handshake failure calls
+whereas earlier init failures route through `finish_failed_init_participant()`
+for participants that entered `init()`'s gate (entering `completion_gate_`
+after calling `shutdown()` when thread affinity is bound, or reading
+`retirement_error()` when affinity is unbound): a `pre_handshake_init()` failure latches `init_failed_`
+and `hs_setup_done_` before returning; a decoupled handshake failure calls
 `abort_and_shutdown()` inside `init()` (leaving initialized or late-publishing
 cores to the emergency sweep and READY publishers); and a serial
 `post_handshake_init()` failure calls `publish_all_retirement_cores()` and
@@ -175,12 +177,16 @@ successful core, and increments `released_clean_count_` with release ordering.
 The cancellation drain reads `RELEASED` with acquire ordering (synchronizing
 with the release fence) before counting that core as retired.
 
-Initialization failure must also publish the successfully opened windows.
-The serial initializer does so after joining every handshake, before emergency
-retirement. An owned-cluster assignment failure publishes its fixed blocked
-partition, even if its tracker could not be populated. This fallback publishes
-only nonzero initialized addresses; a core with an invalid physical identity,
-zero register address, or incomplete handshake remains for host recovery.
+Initialization failure must also publish any opened windows before host recovery
+returns. A `pre_handshake_init()` tracker-capacity failure occurs before any
+handshake runs, so no core windows have been opened. On handshake-time
+validation failures, the serial initializer publishes its initialized set via
+`publish_all_retirement_cores()` after joining every handshake and before
+emergency retirement, whereas barrier-free decoupled threads still publish their
+pre-populated blocked cluster partition via `publish_retirement_group()` even
+when another core in that partition failed validation. Both paths publish only
+nonzero initialized addresses; a core with an invalid physical identity, zero
+register address, or incomplete handshake remains for host recovery.
 
 An early REQUESTED therefore remains pending through initialization and is
 serviced by its publisher on success or failure. The retirement boundary retains

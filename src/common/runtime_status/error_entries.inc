@@ -84,6 +84,11 @@
     "the A2/A3 TMR instance could not be reset for this run",
     "check the reused arena and shared memory bindings before dispatching more work"},
 #endif
+#ifdef SIMPLER_ERROR_TMR_AICORE_HANDSHAKE_FAILED
+{SIMPLER_ERROR_TMR_AICORE_HANDSHAKE_FAILED, 0, "TMR_AICORE_HANDSHAKE_FAILED",
+    "an AICore reported an invalid startup identity during handshake on A2/A3 TMR",
+    "inspect the device log for the failing core and physical_core_id; on decoupled runs without a handshake barrier, earlier tasks may already have executed before teardown"},
+#endif
 {SIMPLER_ERROR_PEER_RUN_FAILED, SIMPLER_SHORT_PEER_RUN_FAILED, "PEER_RUN_FAILED",
     "this run was cancelled because a peer failed",
     "inspect the originating rank's first failure before retrying the group"},

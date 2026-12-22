@@ -628,7 +628,7 @@ the deadline mask.
 
 **AICPU failure handling.** Once AICores have launched, the action depends on how far orchestration has progressed:
 
-- If `run_orchestration` rejects the callable, arguments, or runtime setup, `AicpuExecutor::run` passes the failure to `SchedulerContext::handle_failure`. It releases `runtime_init_ready_` while `rt` is null. Each scheduler skips dispatch, retires its own cores, and reaches the completion gate. The orchestrator contributes its execution return to the terminal record.
+- If `run_orchestration` rejects the callable, arguments, or runtime setup, `AicpuExecutor::run` waits for `hs_setup_done_` if needed and passes the failure to `SchedulerContext::handle_failure`. It releases `runtime_init_ready_` while `rt` is null (or retains `rt` until final cleanup on a post-bind abort). Each scheduler skips dispatch, retires its own cores, and reaches the completion gate. The orchestrator contributes its execution return to the terminal record.
 - With a bound runtime, `on_orchestration_done` or a scheduler's idle check can observe a shared fatal code. The handler preserves that code. A scheduler that detects a progress timeout enters through `handle_timeout_exit`. The handler attempts to latch `SIMPLER_ERROR_SCHEDULER_TIMEOUT` (`200201`). The winning reporter publishes the stall classification and task/core information.
 - For a shared fatal, progress timeout, or explicit abort, `begin_emergency_shutdown` elects one thread to request retirement of all cores via `emergency_shutdown`. The timeout reporter and the retirement owner can be different threads. All participants still run their own teardown and contribute to the terminal result. An exit request alone does not establish that a core acknowledged it.
 - When FIN reports a completion error or the asynchronous wait list fails during polling, the detecting scheduler calls `handle_failure` with `LocalSchedulerFailure`. It preserves the first scheduler code and reporter, adds its reporter bit and stops dispatch before the next ready task in that iteration. A ready queue that cannot accept a requeued task reports `SIMPLER_ERROR_READY_QUEUE_OVERFLOW` (`200101`) through the same handler. Participants retire their own assigned cores on exit. A concurrent emergency request can claim those cores first.
@@ -833,9 +833,12 @@ arena instance. Each execution starts with the following steps.
 1. The Orchestrator resets the resident instance, binds the execution's
    operations and core counts, and publishes `runtime_init_ready_`.
 2. Scheduler threads wait for this signal before using the instance. On a
-   startup error the Orchestrator also signals them, leaving a null runtime
-   so they skip dispatch and retire their cores.
-3. The Orchestrator runs the orchestration function and signals
+   pre-bind startup error the Orchestrator signals `runtime_init_ready_` while
+   leaving `rt` null so schedulers skip dispatch and retire their cores; on a
+   post-bind handshake abort it skips the orchestration callback without
+   publishing `orchestrator_done_`, relies on `completed_` to stop dispatch,
+   and retains `rt` until final participant cleanup unbinds it.
+3. Otherwise, the Orchestrator runs the orchestration function and signals
    `orchestrator_done_` when submission ends, including on a fatal error.
 
 With `SIMPLER_TMR_SERIAL_ORCH_SCHED_ENABLE=1`, scheduler threads still wait for
