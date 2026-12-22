@@ -128,7 +128,11 @@ def test_swa(request, case, tmp_path, st_platform, st_device_ids, native_profile
                     (134,),
                     timeout=1800,
                 )
-                check(deployment, submitted)
+                counts = check(deployment, submitted)
+                # Both head groups decode each nonempty window shard locally, even for remote sources.
+                shards = np.array_split(values["visible"], 5, axis=1)
+                active = sum(np.any(shard >= 0, axis=1).sum() for shard in shards)
+                assert counts.get("window", (0, 0, 0)) == (2 * active, 0, 0)
                 bits = np.stack(
                     [read(worker, endpoint.address, (32, 512), "<u2") for endpoint in deployment.output_endpoints]
                 )

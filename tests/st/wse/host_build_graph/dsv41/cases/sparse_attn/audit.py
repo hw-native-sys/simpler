@@ -8,7 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Decode actual K134 launch roles and compare against live SRAM allocations."""
 
-from simpler.task_interface import TensorArgType
+from simpler.task_interface import DataType, TensorArgType
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.locality import (
     Access,
@@ -18,6 +18,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.locality import (
     physical_counts,
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.resource_audit import Frame
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.layout import PARTIAL_O
 
 
 def check(binding, arguments):
@@ -56,30 +57,28 @@ def check(binding, arguments):
                 assert query == ledger.resolve(q.tensor)
             if w is not None:
                 assert records == ledger.resolve(w.tensor)
-            elif pool.nbytes:
-                assert records.allocation == arena.allocation and records.offset == pool_offset
             else:
-                assert records.allocation == arena.allocation and records.offset == 0 and records.nbytes == 1
-            for name, operand in (
-                ("query", query),
-                ("cache" if cached else "window", records),
-                ("sink", sink),
-                ("positions", slots),
-                ("workspace", arena),
-            ):
-                if name in ("window", "cache") and pool is not None and not pool.nbytes:
-                    continue
-                transfer = None
-                if operand.owner != executing and (
-                    (name == "query" and q is not None) or (name == "window" and w is not None)
-                ):
-                    nbytes = len(pool) * 544 if name == "window" else operand.nbytes
-                    transfer = Transfer("exchange::gather_rows", (operand.owner, executing), (rank,), nbytes)
-                accesses.append(
-                    Access(
-                        name, rank, executing, operand, "TLOAD" if name != "positions" else "scalar", "read", transfer
-                    )
-                )
+                assert records.allocation == arena.allocation
+                assert records.offset == (pool_offset if pool.nbytes else 0)
+                assert records.nbytes == (pool.nbytes or 1)
+            transfer = None
+            if q is not None and query.owner != executing:
+                transfer = Transfer("exchange::gather_rows", (query.owner, executing), (rank,), query.nbytes)
+            accesses.append(Access("query", rank, executing, query, "TLOAD", "read", transfer))
+            if (positions >= 0).any():
+                accesses.append(Access("positions", rank, executing, slots, "TLOAD", "read"))
+                local_records = records
+                if w is not None and records.owner != executing:
+                    # gather_window packs the selected records into the local partial output buffer.
+                    transfer = Transfer("exchange::copy_bytes", (records.owner, executing), (rank,), len(pool) * 544)
+                    accesses.append(Access("window", rank, executing, records, transfer.primitive, "read", transfer))
+                    staging = binding["allocations"][child][local] + PARTIAL_O
+                    local_records = ledger.resolve(staging.tensor((len(pool), 544), DataType.UINT8))
+                    assert local_records.allocation == arena.allocation
+                field = "cache" if cached else "window"
+                accesses.append(Access(field, rank, executing, local_records, "MGATHER_MASK", "read"))
+            for name, operand in (("sink", sink), ("workspace", arena)):
+                accesses.append(Access(name, rank, executing, operand, "TLOAD", "read"))
             accesses.append(Access("workspace", rank, executing, arena, "TSTORE", "write"))
             layout = dict(
                 workspace=(0, sink.offset),
@@ -87,7 +86,7 @@ def check(binding, arguments):
                 mask=(sink.offset + 128, 512),
                 slots=(slots.offset, slots.nbytes),
             )
-            required = dict(workspace=328384 if lane else 393920, sink=128, mask=512, slots=positions.nbytes)
+            required = dict(workspace=197312 if lane else 262848, sink=128, mask=512, slots=positions.nbytes)
             if pool is not None and pool.nbytes:
                 payload = records if w is None else fields[start + 7]
                 assert payload.owner == executing and payload.allocation == arena.allocation
@@ -105,7 +104,7 @@ def check(binding, arguments):
             )
             if not lane:
                 endpoint = binding.output_endpoints[rank // 5]
-                assert endpoint.address.base == binding["allocations"][child][local].base + 361152
+                assert endpoint.address.base == binding["allocations"][child][local].base + 230080
     for access in accesses:
         check_physical(access)
     return physical_counts(accesses)

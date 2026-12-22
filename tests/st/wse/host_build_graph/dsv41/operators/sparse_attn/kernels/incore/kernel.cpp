@@ -183,8 +183,7 @@ static void execute_sparse_attn_native(int64_t *args) {
         query, query_src, sparse_tensor<float>(args[2]), positions, count, mode,
         reinterpret_cast<float *>(workspace + ALL_STATS), reinterpret_cast<float *>(temporary),
         rank == root ? reinterpret_cast<float *>(workspace + GATHERED_O) : nullptr,
-        rank == root ? reinterpret_cast<BF *>(workspace + OUTPUT) : nullptr,
-        reinterpret_cast<BF *>(workspace + KV_BLOCK), window, cache, root, mask, dynamic, groups
+        rank == root ? reinterpret_cast<BF *>(workspace + OUTPUT) : nullptr, window, cache, root, mask, groups
     );
 }
 

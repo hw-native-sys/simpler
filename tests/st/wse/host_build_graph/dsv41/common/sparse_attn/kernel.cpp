@@ -66,9 +66,8 @@ static void merge_sparse_attn(
 
 static void execute(
     BF *query, const BF *query_src, float *sink, const int32_t *positions, uint32_t count, uint32_t mode,
-    float *all_stats, float *partial_o, float *gathered_o, BF *output, BF *kv_block, const uint8_t *window_pool,
-    const uint8_t *cache_pool, unsigned root, const float *mask_row, bool dynamic_selection,
-    sparse_attn_op::ThreadGroups *groups
+    float *all_stats, float *partial_o, float *gathered_o, BF *output, const uint8_t *window_pool,
+    const uint8_t *cache_pool, unsigned root, const float *mask_row, sparse_attn_op::ThreadGroups *groups
 ) {
     const unsigned pe = get_pe_id();
     if (query_src) {
@@ -88,7 +87,7 @@ static void execute(
     auto *local_stat = all_stats + groups[pe].lane.rank() * 32;
     sparse_attn_op::sparse_attn_partial_matmul<BF, 512>(
         local_stat, all_stats, partial_o + 16 * pe * 512, query, window_pool, cache_pool, positions, count, mode,
-        kv_block, sink + 8 * pe, groups, root, mask_row, dynamic_selection
+        sink + 8 * pe, groups, root, mask_row
     );
     pipe_sync();
     groups[pe].block.sync();

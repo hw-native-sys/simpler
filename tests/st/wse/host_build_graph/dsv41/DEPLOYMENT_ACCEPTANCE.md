@@ -93,14 +93,14 @@ Groups 0 and 1. The two independent branches must meet at their real
 consumers. Keep the original explicit K138 to K134 dependency.
 
 For the default layer each Device launches 30 Scan Blocks, of which two
-score nonempty stripes. Check the 212 edge reservations, 437760 B largest
-Core total and 27742720 B sum over Cores. The initial 836 static transfers
-cover 13130304 B. Require each physical byte exactly once, within its actual
+score nonempty stripes. Check the 212 edge reservations, 306688 B largest
+Core total and 17256960 B sum over Cores. The initial 756 static transfers
+cover 2775616 B. Require each physical byte exactly once, within its actual
 allocation generation. Read stable bytes after completion and compare
 every digest. Equivalent split or packed transfers must cover the same
 bytes and use the same physical allocation. Report call counts separately.
-For this placement, independently reconstruct the 560 runtime write
-declarations covering 14356488 B and compare their multiplicities, offsets,
+For this placement, independently reconstruct the 528 runtime write
+declarations covering 14225416 B and compare their multiplicities, offsets,
 lengths, Worker, batch and allocation. Trace the entire physical Scratch
 allocation at each phase, including its unused suffixes. Verify a current
 producer for each read and completion before storage reuse. Declaration

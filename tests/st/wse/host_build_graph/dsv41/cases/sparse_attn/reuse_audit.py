@@ -178,7 +178,7 @@ def check_reuse(worker, binding, args, inputs, ids, *, scan=None):
             active = bool(roles & (1 << local))
             receiver = bool(flags & 4)
             mask = 0 if active and scan is not None else 512
-            end = 328384 if lane else 393920
+            end = 197312 if lane else 262848
             extra = end + 128 + mask
             expected = extra
             n = len(ids[t])
@@ -212,7 +212,7 @@ def check_reuse(worker, binding, args, inputs, ids, *, scan=None):
                 assert int(meta[5]) or not len(selected)
             else:
                 assert not active and not receiver and int(meta[5]) == 128
-                assert binding.output_endpoints[2 * t + h].address.base == address + 361152
+                assert binding.output_endpoints[2 * t + h].address.base == address + 230080
                 expected += 512
             with worker._fixed_memory_lock:
                 buffer, origin, offset, reserved = worker._fixed_allocations[base.identity]

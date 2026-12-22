@@ -10,6 +10,7 @@
  */
 #pragma once
 #include <pto/pto-inst.hpp>
+#include <type_traits>
 #include "../exchange/rows.h"
 
 namespace sparse_attn_op {
@@ -23,22 +24,93 @@ struct ThreadGroups {
 using F8 = __fp8_e4m3;
 using F4 = __fp4_e2m1x2;
 using BF = __bf16;
-using F8Group = VecTileM32<F8, 1, 32>;
-using F4Group = VecTileM32<F4, 1, 16>;
-using F32Window = VecTileM32<float, 1, 32>;
-using F32Cache = VecTileM32<float, 1, 16>;
-using BFWindow = VecTileM32<BF, 1, 32>;
-using BFCache = VecTileM32<BF, 1, 16>;
-using gmF8Group = global_tensor<F8, RowMajor<1, 32>>;
-using gmF4Group = global_tensor<F4, RowMajor<1, 16>>;
-using gmBFWindow = global_tensor<BF, RowMajor<1, 32>>;
-using gmBFCache = global_tensor<BF, RowMajor<1, 16>>;
 
-static inline float expand(uint16_t b) { return __builtin_bit_cast(float, uint32_t(b) << 16); }
+// Each QK panel has four consecutive M32 shards. Offsets count 128-byte CELLs.
+using KVShard = SharedMatrixRight<BF, 32, 16>;
+using LocalKV = VecTileM32<BF, KVShard::Rows, KVShard::Cols>;
+using KVPanel = SharedTile<SharedMatrixRight<BF, 4 * KVShard::Rows, KVShard::Cols>>;
+using RowOffsets = VecTileM32<int64_t, KVShard::Rows, 1>;
+constexpr int kShardCells = KVShard::LogicalTileBytes / 128;
+
+inline KVPanel assemble_panel(const auto &fragment, unsigned pe) {
+    // Reads wait for all four contributions, including zero-filled shards.
+    TileWriter<KVPanel> writer;
+    TMOV<15>(writer.single<KVShard>(pe * kShardCells), fragment);
+    return writer.finish();
+}
+
+inline RowOffsets row_offsets(const int32_t *positions, int first, int count, bool sequential, int64_t stride) {
+    constexpr int rows = KVShard::Rows;
+    const int n = count - first < rows ? count - first : rows;
+    VecTileM32<int32_t, rows, 1, DYNAMIC, 1> ids(n);
+    if (sequential) {
+        VecTileM32<uint8_t, rows, 1, DYNAMIC, 1> lanes(n);
+        static_assert(rows == 32 && decltype(lanes)::BFractal == BLayout::CubeM32);
+        static_assert(decltype(ids)::BFractal == BLayout::CubeM32 && RowOffsets::BFractal == BLayout::CubeM32);
+        // Each GPR holds two 32-bit planes of the lane numbers 0..31, low bit first.
+        TGPR2T(lanes, 0xCCCCCCCC'AAAAAAAAULL, 0xFF00FF00'F0F0F0F0ULL, 0xFFFF0000ULL, 0);
+        TCVT(ids, lanes);
+        TADDS(ids, ids, first);
+    } else {
+        global_tensor<const int32_t, RowMajor<rows, 1>> src(positions + first);
+        TLOAD(ids, src);
+    }
+    RowOffsets wide, offsets;
+    if (n == rows) {
+        TCVT(wide, ids);
+    } else {
+        VecTileM32<int32_t, rows, 1> negative, padded;
+        TEXPANDS(negative, -1);
+        TSEL(padded, UINT64_MAX << n, negative, ids);
+        TCVT(wide, padded);
+    }
+    // Scaling -1 by the stride keeps every code byte and scale in a masked row negative.
+    TMULS(offsets, wide, stride);
+    return offsets;
+}
+
+template <class Packed, int HeadDim>
+inline void decode_panels(KVPanel *panels, const uint8_t *pool, const RowOffsets &rows, unsigned pe) {
+    constexpr bool window = std::is_same_v<Packed, F8>;
+    constexpr int width = window ? 32 : 16;
+    constexpr int bytes = window ? width : width / 2;
+    constexpr int groups = HeadDim / width;
+    constexpr int panels_per_group = width / KVPanel::Cols;
+    using ByteOffsets = VecTileM32<int64_t, 32, bytes>;
+    ByteOffsets columns, indices;
+    TCI(columns, int64_t{0});
+    TROWEXPANDADD(indices, columns, rows);
+    PredicateTile<RowOffsets> scale_mask;
+    PredicateTile<ByteOffsets> code_mask;
+    TCMPS<CmpMode::GE>(scale_mask, rows, 0);
+    TCMPS<CmpMode::GE>(code_mask, indices, 0);
+
+    for (int group = 0; group < groups; ++group) {
+        global_tensor<const Packed, RowMajor<1, width>> codes(reinterpret_cast<const Packed *>(pool + group * bytes));
+        global_tensor<const BF, RowMajor<1, 1>> scales(reinterpret_cast<const BF *>(pool + groups * bytes) + group);
+        VecTileM32<Packed, 32, width> packed;
+        VecTileM32<BF, 32, 1> scale;
+        MGATHER_MASK(packed, codes, indices, code_mask);
+        MGATHER_MASK(scale, scales, rows, scale_mask);
+        VecTileM32<float, 32, width> values, scaled;
+        VecTileM32<float, 32, 1> factors;
+        VecTileM32<BF, 32, width> decoded;
+        TCVT(values, packed);
+        TCVT(factors, scale);
+        TROWEXPANDMUL(scaled, values, factors);
+        TCVT(decoded, scaled);
+
+        TileReader reader(decoded);
+        for (int part = 0; part < panels_per_group; ++part) {
+            auto fragment = reader.template read<LocalKV>(part * kShardCells);
+            panels[group * panels_per_group + part] = assemble_panel(fragment, pe);
+        }
+    }
+}
 
 // Each query row holds 32 K16 panels. Each key tile holds one panel of
 // up to 32 keys. Only the panel sum rounds to FP32 before the ordered add.
-inline void cache_scores(float *scores, BF *query, BF *keys, int count) {
+inline void cache_scores(float *scores, BF *query, const KVPanel *keys, int count) {
     using Query = VecTileM32<float, 32, 16>;
     using Keys = VecTileM32<float, 32, 16, DYNAMIC, 16>;
     using Column = VecTileM32<float, 32, 1>;
@@ -49,7 +121,6 @@ inline void cache_scores(float *scores, BF *query, BF *keys, int count) {
         TLOAD(q, src);
         TCVT(heads[head], q);
     }
-    global_tensor<BF, RowMajor<128, 512>> cache(keys);
     for (int first = 0; first < count; first += 32) {
         const int rows = count - first < 32 ? count - first : 32;
         Column sums[8];
@@ -58,7 +129,7 @@ inline void cache_scores(float *scores, BF *query, BF *keys, int count) {
         for (int panel = 0; panel < 32; ++panel) {
             VecTileM32<BF, 32, 16, DYNAMIC, 16> k(rows);
             Keys k32(rows);
-            TLOAD(k, cache.subview(first, panel * 16, rows, 16));
+            TMOV(k, TileReader(keys[panel]).read<KVShard>(first / KVShard::Rows * kShardCells, rows, KVShard::Cols));
             TCVT(k32, k);
             VecTileM32<int32_t, 1, 16> index;
             TEXPANDS(index, panel);
@@ -136,36 +207,23 @@ inline void sparse_masses(float *dest, const Scores &scores, float *scratch, con
 //   Q is BF16.
 //   Window KV pool: FP8 E4M3 + BF16 scale per 32 elements (544 B @ D=512).
 //   Compressed KV pool: FP4 E2M1 packed + BF16 scale per 16 elements (320 B).
-// Quantized rows are dequantized to BF16 K=V rows. Window QK uses
-// cooperative Shared A/B TMATMUL. PV uses Local M16 TMATMUL.  Every core
-// carries 32 heads as 4 PE x 8 real heads padded to 16 rows.
-//
-// All local vector/matrix tiles use CUBE M16/M32 layouts.  KV decoding writes
-// BF16 rows into the per-core kv_block because decoded Vec tiles cannot be
-// used directly as a Shared QK-B or Local PV-V operand; each PE decodes its
-// disjoint 32-key slice and block.sync() publishes the block before QK/PV.
+// Window QK reads Shared B as [dims,keys]. PV reads the same panels
+// as [keys,dims] with local probabilities for each PE's eight heads.
 template <class dtype, int HeadDim>
 void sparse_attn_partial_matmul(
     float *local_stat, float *all_stats, float *out_num, dtype *q, const uint8_t *window_pool,
-    const uint8_t *cache_pool, const int *positions, int count, int mode, dtype *kv_block, float *sink,
-    ThreadGroups *groups, unsigned root, const float *mask_row, bool dynamic_selection
+    const uint8_t *cache_pool, const int *positions, int count, int mode, float *sink, ThreadGroups *groups,
+    unsigned root, const float *mask_row
 ) {
-    static_assert(sizeof(dtype) == 2, "Cube baseline requires FP16/BF16 storage");
+    static_assert(std::is_same_v<dtype, BF>);
     static_assert(HeadDim > 0 && HeadDim % 64 == 0, "HeadDim must be a multiple of 64");
-    constexpr int kHeads = 16, kKeysPerBlock = 128, kDimsPerBlock = 64;
+    constexpr int kHeads = 16, kKeysPerBlock = KVPanel::Rows, kDimsPerBlock = KVPanel::Cols;
     constexpr int kDimBlocks = HeadDim / kDimsPerBlock;
-    constexpr int kQkColumns = 16;
     constexpr int kWindowRecord = HeadDim + (HeadDim / 32) * 2;
     constexpr int kCacheRecord = HeadDim / 2 + (HeadDim / 16) * 2;
 
-    // A is cooperative Shared [64,kQkColumns]: each PE owns 16 rows with eight
-    // real heads in its first eight rows. B is Shared [keys,dims], which the
-    // cooperative TMATMUL reads as K=dims, N=keys.
-    using tileQ = SharedMatrixLeft<dtype, 4 * kHeads, kQkColumns>;
+    using tileQ = SharedMatrixLeft<dtype, 4 * kHeads, kDimsPerBlock>;
     using tileQShared = SharedTile<tileQ>;
-    using tileK = SharedMatrixRight<dtype, kKeysPerBlock, kQkColumns>;
-    using tileKShared = SharedTile<tileK>;
-    using tileV = CubeTileN8<dtype, kKeysPerBlock, kDimsPerBlock>;
     using tileP = CubeTileM16<dtype, kHeads, kKeysPerBlock>;
     using tileO = CubeAccumulatorM16<float, kHeads, kDimsPerBlock>;
 
@@ -174,55 +232,13 @@ void sparse_attn_partial_matmul(
     using HeadStats = VecTileM32<float, 32, 1, 8, 1>;
 
     using gmQ = global_tensor<dtype, RowMajor<4 * kHeads, HeadDim>>;
-    using gmGatherKV = global_tensor<dtype, RowMajor<kKeysPerBlock, HeadDim>>;
     using gmScore = global_tensor<float, RowMajor<kHeads, kKeysPerBlock>>;
     using gmRow = global_tensor<float, RowMajor<kHeads, 1>>;
     using gmHeadStats = global_tensor<float, RowMajor<8, 1>>;
     using itQ = global_iterator<gmQ, tileQ>;
-    using itK = global_iterator<gmGatherKV, tileK>;
-    using itV = global_iterator<gmGatherKV, tileV>;
     using gmNum = global_tensor<float, RowMajor<kHeads, HeadDim>>;
     using itNum = global_iterator<gmNum, tileO>;
     itNum num_iter(out_num);
-
-    // 512 FP8 codes followed by 16 BF16 scales for the standard D=512 window
-    // record; the group count follows HeadDim for smaller smoke shapes.
-    // Decode one quantization group at a time: window uses 32 values/scale,
-    // cache uses 16.  TMULS applies the group scale directly to the decoded
-    // tile, so no 512 B scale vector is materialized or read back from SRAM.
-    auto decode_window = [](const uint8_t *record, BF *dst) {
-        const auto *scales = reinterpret_cast<const uint16_t *>(record + HeadDim);
-#pragma clang loop unroll(full)
-        for (int g = 0; g < HeadDim / 32; ++g) {
-            F8Group packed;
-            F32Window values, scaled;
-            BFWindow out;
-            gmF8Group src(reinterpret_cast<F8 *>(const_cast<uint8_t *>(record) + g * 32));
-            gmBFWindow dest(dst + g * 32);
-            TLOAD(packed, src);
-            TCVT(values, packed);
-            TMULS(scaled, values, expand(scales[g]));
-            TCVT(out, scaled);
-            TSTORE(dest, out);
-        }
-    };
-
-    auto decode_cache = [](const uint8_t *record, BF *dst) {
-        const auto *scales = reinterpret_cast<const uint16_t *>(record + HeadDim / 2);
-#pragma clang loop unroll(full)
-        for (int g = 0; g < HeadDim / 16; ++g) {
-            F4Group packed;
-            F32Cache values, scaled;
-            BFCache out;
-            gmF4Group src(reinterpret_cast<F4 *>(const_cast<uint8_t *>(record) + g * 8));
-            gmBFCache dest(dst + g * 16);
-            TLOAD(packed, src);
-            TCVT(values, packed);
-            TMULS(scaled, values, expand(scales[g]));
-            TCVT(out, scaled);
-            TSTORE(dest, out);
-        }
-    };
 
     alignas(128) float mask[kKeysPerBlock];
     alignas(128) float reduce_stage[kHeads * kKeysPerBlock] = {};
@@ -231,62 +247,45 @@ void sparse_attn_partial_matmul(
 
     const unsigned pe = get_pe_id();
     if (count < 0 || count > kKeysPerBlock) __builtin_trap();
-    for (int key_slot = pe; key_slot < kKeysPerBlock; key_slot += 4) {
-        dtype *dst = kv_block + key_slot * HeadDim;
-        const int slot = key_slot;
-        const int position = slot < count ? (mode == 2 ? 0 : positions[slot]) : -1;
-        const bool valid = slot < count && (mode == 2 || position >= 0);
-        if (!valid) {
-            if (dynamic_selection) {
-                BFWindow zeros;
-                TEXPANDS(zeros, 0.0f);
-                for (int dim = 0; dim < HeadDim; dim += 32) {
-                    gmBFWindow dest(dst + dim);
-                    TSTORE(dest, zeros);
-                }
-            }
-        } else {
-            const uint64_t row = mode == 2 ? slot : position;
-            const uint8_t *record = mode == 0 ? window_pool + row * kWindowRecord : cache_pool + row * kCacheRecord;
-            if (mode == 0) decode_window(record, dst);
-            else decode_cache(record, dst);
-        }
-    }
-    // All 128 KV rows are now visible to every PE before QK/PV.  The QK-B
-    // Shared tile and PV-V Local tile are then TLOADed from this staging
-    // block; a decoded Vec tile cannot be a TMATMUL B operand directly.
-    pipe_sync();
-    groups[pe].block.sync();
+    unsigned active_shards = 0;
     int valid_count = 0, extent = 0;
     for (int slot = 0; slot < kKeysPerBlock; ++slot) {
         mask[slot] = mask_row ? mask_row[slot] : (slot < count ? 0.0f : -__builtin_inff());
         if (mask[slot] == 0.0f) {
             ++valid_count;
             extent = slot + 1;
+            active_shards |= 1u << (slot / KVShard::Rows);
         }
     }
-    itK gIterK(kv_block);
-    itV gIterV(kv_block);
+    KVPanel kv[kDimBlocks];
+    if (!(active_shards & (1u << pe))) {
+        LocalKV zero;
+        TEXPANDS(zero, BF(0));
+        for (auto &panel : kv)
+            panel = assemble_panel(zero, pe);
+    } else {
+        const int stride = mode == 0 ? kWindowRecord : kCacheRecord;
+        const auto offsets = row_offsets(positions, pe * KVShard::Rows, count, mode == 2, stride);
+        if (mode == 0) decode_panels<F8, HeadDim>(kv, window_pool, offsets, pe);
+        else decode_panels<F4, HeadDim>(kv, cache_pool, offsets, pe);
+    }
 
     Scores scores;
     if (mode == 0 || HeadDim != 512) {
         // Shared B stores [keys,dims]. The cooperative dot consumes it as [dims,keys].
         TEXPANDS(scores, 0.0f);
         tileQShared tq;
-        tileKShared tk;
 #pragma clang loop unroll(full)
-        for (int dim_block = 0; dim_block < HeadDim / kQkColumns; ++dim_block) {
+        for (int dim_block = 0; dim_block < kDimBlocks; ++dim_block) {
             auto gq = gIterQ(0, dim_block);
-            auto gk = gIterK(0, dim_block);
             TLOAD<1>(tq, gq);
-            TLOAD<1>(tk, gk);
             // Accumulate panels separately to keep each K16 rounding boundary.
             Scores panel;
-            TMATMUL(panel, tq, tk);
+            TMATMUL(panel, tq, kv[dim_block]);
             TADD(scores, scores, panel);
         }
     } else {
-        cache_scores(reduce_stage, q + pe * kHeads * HeadDim, kv_block, count);
+        cache_scores(reduce_stage, q + pe * kHeads * HeadDim, kv, count);
         TLOAD(scores, gReduce);
     }
     TMULS(scores, scores, 1.0f / 22.627416997969522f);  // 1/sqrt(512)
@@ -367,11 +366,8 @@ void sparse_attn_partial_matmul(
 #pragma clang loop unroll(full)
     for (int dim_block = 0; dim_block < kDimBlocks; ++dim_block) {
         auto view = num_iter(0, dim_block);
-        tileV tv;
-        auto gv = gIterV(0, dim_block);
-        TLOAD(tv, gv);
         tileO pv;
-        TMATMUL(pv, probability, tv);
+        TMATMUL<FixpAttr{}.transpose_b()>(pv, probability, kv[dim_block]);
         TSTORE(view, pv);
     }
 }

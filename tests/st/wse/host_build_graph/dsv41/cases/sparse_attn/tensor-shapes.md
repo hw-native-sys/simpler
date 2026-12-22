@@ -35,10 +35,28 @@ The Host packer reads exactly 32 heads per half and packs BF16 `[64,512]` for Sh
 PE p owns eight real heads at rows `16*p..16*p+7`; the remaining eight rows are zero.
 A compact chained Q `[32,512]` is packed with device PTO loads/stores into private Q storage.
 
-Each Core decodes up to 128 KV records to BF16 `[128,512]`, with PE p decoding rows
-p, p+4, ... and a native Block barrier publishing them before QK and PV.
-Window QK uses Shared `TMATMUL` and accumulates 32 K16 panels with `TADD`
-in order. PV uses Local `TMATMUL` for both layouts.
+Each Core holds 32 Shared BF16 panels of shape `[128,16]` through QK and PV.
+PE p decodes slots `32*p..32*p+31` in selection order. Nonempty indexed
+shards load only the available positions into an M32 Tile. For delivered
+cache records, `TGPR2T` generates an M32 column of lane numbers, `TCVT`
+widens them to INT32 and `TADDS` adds the shard's first row. This path
+never reads the positions list. Padding uses the same `-1`
+sentinel as masked positions. `TCVT` widens the indices to INT64 before
+`TMULS` applies the 544-byte window or 320-byte cache stride.
+
+For remote windows, `exchange::copy_bytes` stages the selected records in
+local SRAM. `MGATHER_MASK` reads only valid local codes and scales.
+One FP8 group produces two K16 fragments and
+one FP4 group produces one. Each PE contributes a Local M32 `[32,16]`
+fragment to each panel, including zeros for padding and empty shards.
+`TMOV<15>` with a Shared `TileWriter` places the four fragments at offsets
+0, 8, 16 and 24 in 128-byte units. Shared reads wait for all four fragments.
+
+Window QK uses Shared `TMATMUL` and accumulates the K16 panels in order
+with `TADD`. Compressed QK uses `TMOV` to read 32-row views into Local M32
+tiles. Both paths reuse the same Shared panels for PV, where
+`transpose_b()` selects the logical `[keys, dims]` orientation and each
+PE supplies its own Local probabilities.
 
 For compressed QK, the CPU reference rounds each K16 dot product once to
 FP32. The simulator's BF16 `TMATMUL` rounds after each addition within a
@@ -54,16 +72,18 @@ four 128-byte batches per head, or 32 stores per PE and 8,192 per layer
 at Top-512. The last batch stores only its live rows. Batching reduces
 the store count while the score payload remains 4 KiB per PE.
 
-The common arithmetic workspace occupies 328384 bytes through the end
-of decoded KV. The output owner needs another 32768 bytes for gathered
-numerators and 32768 bytes for BF16 output at byte 361152. Its workspace
-therefore ends at byte 393920. Each role appends a 128-byte sink and,
+The common arithmetic workspace occupies 197312 bytes through the end
+of the partial output. The output owner needs another 32768 bytes for gathered
+numerators and 32768 bytes for BF16 output at byte 230080. Its workspace
+therefore ends at byte 262848. Each role appends a 128-byte sink and,
 where the valid positions are static, a 512-byte FP32 mask. Window lanes
 also retain visibility and any remote row list. Active primaries have
 two 40-byte Endpoints. Reuse inputs append the actual record capacity
 and a four-byte count where the selection length is dynamic. L2 temporary
 records and remote IDs occupy disjoint slices of the partial-output area
-before PV. A Block join after decoding protects the subsequent reuse.
+before PV. Shared reads complete the KV assembly before PV overwrites
+these slices. The remapped `hybrid640` test leaves 326 KiB per Core for
+the entire frame, including standalone inputs.
 Keep input and workspace ownership until every consumer completes.
 
 One Group spans all four PEs on the 20 participating Cores per Device.
