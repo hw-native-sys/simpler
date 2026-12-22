@@ -51,12 +51,66 @@ inline bool u64_add_overflow(uint64_t a, uint64_t b, uint64_t *out) noexcept {
 #endif
 }
 
+// Switch avoids both get_element_size()'s 128B stack memcpy in the decode loop
+// and STB_GNU_UNIQUE symbols from a block-scope static array in inline code.
+inline uint64_t entry_element_bytes(DataType dtype) noexcept {
+    static_assert(
+        static_cast<size_t>(DataType::DATA_TYPE_NUM) == 16,
+        "Update entry_element_bytes when DataType enum entries change"
+    );
+    switch (dtype) {
+    case DataType::INT64:
+    case DataType::UINT64:
+        return 8;
+    case DataType::FLOAT32:
+    case DataType::INT32:
+    case DataType::UINT32:
+        return 4;
+    case DataType::FLOAT16:
+    case DataType::BFLOAT16:
+    case DataType::INT16:
+    case DataType::UINT16:
+        return 2;
+    case DataType::INT8:
+    case DataType::UINT8:
+    case DataType::BOOL:
+    case DataType::FP8E4M3FN:
+    case DataType::FP8E8M0:
+    case DataType::FP4E2M1:
+    case DataType::FP8E5M2:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+inline bool validate_entry_buffer_bounds(
+    const PTOBufferHandle &buffer, uint64_t start_offset, uint64_t elements, uint64_t extent, uint64_t element_bytes
+) noexcept {
+    uint64_t total_bytes = 0;
+    uint64_t end_addr = 0;
+    uint64_t end_elem = 0;
+    uint64_t req_bytes = 0;
+    return !SIMPLER_TMR_UNLIKELY(
+        u64_mul_overflow(elements, element_bytes, &total_bytes) || buffer.addr == 0 ||
+        u64_add_overflow(buffer.addr, buffer.size, &end_addr) || u64_add_overflow(start_offset, extent, &end_elem) ||
+        u64_mul_overflow(end_elem, element_bytes, &req_bytes) || req_bytes > buffer.size
+    );
+}
+
+template <typename T>
+inline T read_entry_field(const unsigned char *raw, size_t offset) noexcept {
+    T value;
+    std::memcpy(&value, raw + offset, sizeof(T));
+    return value;
+}
+
 SIMPLER_TMR_COLD_NOINLINE inline uint64_t empty_tensor_extent(const ChipTensor &input) noexcept {
     return input.extent_elem();
 }
 
 inline bool validate_entry_tensor(const ChipTensor &input, uint64_t &extent_out) noexcept {
-    const uint64_t element_bytes = get_element_size(input.dtype);
+    const uint64_t element_bytes = entry_element_bytes(input.dtype);
     if (SIMPLER_TMR_UNLIKELY(
             input.address_space != AddressSpace::DEVICE || element_bytes == 0 || input.ndims == 0 ||
             input.ndims > MAX_TENSOR_DIMS
@@ -82,23 +136,14 @@ inline bool validate_entry_tensor(const ChipTensor &input, uint64_t &extent_out)
         const uint64_t term = static_cast<uint64_t>(input.shapes[i] - 1) * static_cast<uint64_t>(input.strides[i]);
         if (SIMPLER_TMR_UNLIKELY(u64_add_overflow(extent, term, &extent))) return false;
     }
-    uint64_t total_bytes = 0;
-    uint64_t end_addr = 0;
-    uint64_t end_elem = 0;
-    uint64_t req_bytes = 0;
-    if (SIMPLER_TMR_UNLIKELY(
-            u64_mul_overflow(elements, element_bytes, &total_bytes) || input.buffer.addr == 0 ||
-            u64_add_overflow(input.buffer.addr, input.buffer.size, &end_addr) ||
-            u64_add_overflow(input.start_offset, extent, &end_elem) ||
-            u64_mul_overflow(end_elem, element_bytes, &req_bytes) || req_bytes > input.buffer.size
-        ))
-        return false;
+    if (!validate_entry_buffer_bounds(input.buffer, input.start_offset, elements, extent, element_bytes)) return false;
     extent_out = extent;
     return true;
 }
 
 template <typename RuntimeTensor>
-inline void fill_runtime_tensor_from_validated(const ChipTensor &input, uint64_t extent, RuntimeTensor &out) noexcept {
+SIMPLER_TMR_COLD_NOINLINE inline void
+fill_runtime_tensor_from_validated(const ChipTensor &input, uint64_t extent, RuntimeTensor &out) noexcept {
     static_assert(
         offsetof(RuntimeTensor, extent_elem_cache) == 64 &&
             offsetof(RuntimeTensor, strides) + sizeof(out.strides) == offsetof(RuntimeTensor, _pad_cl2) &&
@@ -130,6 +175,95 @@ inline void fill_runtime_tensor_from_validated(const ChipTensor &input, uint64_t
     out.is_contiguous = contig;
     out.extent_elem_cache = extent;
     // _pad_cl2 is reserved padding and is never semantically read, matching Tensor::init_from().
+}
+
+template <typename RuntimeTensor>
+SIMPLER_TMR_COLD_NOINLINE inline void decode_empty_entry_tensor(const unsigned char *raw, RuntimeTensor &out) noexcept {
+    ChipTensor input{};
+    std::memcpy(&input, raw, sizeof(input));
+    fill_runtime_tensor_from_validated(input, empty_tensor_extent(input), out);
+}
+
+template <typename RuntimeTensor>
+SIMPLER_TMR_COLD_NOINLINE inline bool
+fallback_if_empty_entry_tensor(const unsigned char *raw, uint32_t ndims, RuntimeTensor &out) noexcept {
+    for (uint32_t i = 0; i < ndims; ++i) {
+        if (read_entry_field<uint32_t>(raw, offsetof(ChipTensor, shapes) + i * sizeof(uint32_t)) == 0) {
+            decode_empty_entry_tensor(raw, out);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Single-pass decode directly from the packed ChipTensor payload into RuntimeTensor.
+// On failure, `out` may be partially written; empty-storage callers must roll back slot i as well.
+template <typename RuntimeTensor>
+inline bool decode_entry_tensor_inplace(const unsigned char *raw, RuntimeTensor &out) noexcept {
+    static_assert(
+        offsetof(RuntimeTensor, extent_elem_cache) == 64 &&
+            offsetof(RuntimeTensor, strides) + sizeof(out.strides) == offsetof(RuntimeTensor, _pad_cl2) &&
+            offsetof(RuntimeTensor, _pad_cl2) + sizeof(out._pad_cl2) == sizeof(RuntimeTensor) &&
+            sizeof(out._pad_cl2) == 36,
+        "decode_entry_tensor_inplace must stay aligned with RuntimeTensor fields"
+    );
+    static_assert(
+        sizeof(ChipTensor::shapes[0]) <= sizeof(uint32_t) && sizeof(ChipTensor::strides[0]) <= sizeof(uint32_t),
+        "uint64_t product of 32-bit shape and stride cannot overflow"
+    );
+    const auto dtype = read_entry_field<DataType>(raw, offsetof(ChipTensor, dtype));
+    const auto address_space = read_entry_field<AddressSpace>(raw, offsetof(ChipTensor, address_space));
+    const uint32_t ndims = read_entry_field<uint32_t>(raw, offsetof(ChipTensor, ndims));
+    const uint64_t element_bytes = entry_element_bytes(dtype);
+    if (SIMPLER_TMR_UNLIKELY(
+            address_space != AddressSpace::DEVICE || element_bytes == 0 || ndims == 0 || ndims > MAX_TENSOR_DIMS
+        ))
+        return false;
+
+    uint64_t elements = 1;
+    uint64_t extent = 1;
+    bool contig = true;
+    for (int32_t d = static_cast<int32_t>(ndims) - 1; d >= 0; --d) {
+        const size_t dim_off = static_cast<size_t>(d) * sizeof(uint32_t);
+        const uint32_t shape = read_entry_field<uint32_t>(raw, offsetof(ChipTensor, shapes) + dim_off);
+        const uint32_t stride = read_entry_field<uint32_t>(raw, offsetof(ChipTensor, strides) + dim_off);
+        if (SIMPLER_TMR_UNLIKELY(shape == 0)) {
+            decode_empty_entry_tensor(raw, out);
+            return true;
+        }
+        if (SIMPLER_TMR_UNLIKELY(stride == 0))
+            return fallback_if_empty_entry_tensor(raw, static_cast<uint32_t>(d), out);
+        if (!tensor_stride_is_contiguous(shape, stride, elements)) contig = false;
+        if (SIMPLER_TMR_UNLIKELY(u64_mul_overflow(elements, static_cast<uint64_t>(shape), &elements)))
+            return fallback_if_empty_entry_tensor(raw, static_cast<uint32_t>(d), out);
+        const uint64_t term = static_cast<uint64_t>(shape - 1) * static_cast<uint64_t>(stride);
+        if (SIMPLER_TMR_UNLIKELY(u64_add_overflow(extent, term, &extent)))
+            return fallback_if_empty_entry_tensor(raw, static_cast<uint32_t>(d), out);
+        out.shapes[d] = shape;
+        out.strides[d] = stride;
+    }
+
+    const auto buffer = read_entry_field<PTOBufferHandle>(raw, offsetof(ChipTensor, buffer));
+    const uint64_t start_offset = read_entry_field<uint64_t>(raw, offsetof(ChipTensor, start_offset));
+    if (!validate_entry_buffer_bounds(buffer, start_offset, elements, extent, element_bytes)) return false;
+
+    using OwnerTaskId = decltype(out.owner_task_id);
+    out.buffer = buffer;
+    out.owner_task_id = OwnerTaskId::invalid();
+    out.start_offset = start_offset;
+    out.version = 0;
+    out.ndims = ndims;
+    out.dtype = dtype;
+    out.manual_dep = false;
+    out.address_space = address_space;
+    for (uint32_t i = ndims; i < MAX_TENSOR_DIMS; ++i) {
+        out.shapes[i] = 0;
+        out.strides[i] = 0;
+    }
+    out.is_contiguous = contig;
+    out.extent_elem_cache = extent;
+    // _pad_cl2 is reserved padding and is never semantically read, matching Tensor::init_from().
+    return true;
 }
 
 template <typename EntryArgs>
@@ -233,12 +367,10 @@ consume_entry_payload(const void *payload, size_t bytes, const EntryCallableIden
     if (SIMPLER_TMR_UNLIKELY(output->tensor_count_ != 0 || output->scalar_count_ != 0))
         return detail::consume_entry_payload_populated(source, identity.tensor_count, identity.scalar_count, output);
     for (uint32_t i = 0; i < identity.tensor_count; ++i) {
-        ChipTensor tensor{};
-        std::memcpy(&tensor, source + i * sizeof(tensor), sizeof(tensor));
-        uint64_t extent = 0;
-        if (SIMPLER_TMR_UNLIKELY(!detail::validate_entry_tensor(tensor, extent)))
-            return detail::rollback_entry_tensors(output, i);
-        detail::fill_runtime_tensor_from_validated(tensor, extent, output->tensors_[i]);
+        if (SIMPLER_TMR_UNLIKELY(
+                !detail::decode_entry_tensor_inplace(source + i * sizeof(ChipTensor), output->tensors_[i])
+            ))
+            return detail::rollback_entry_tensors(output, i + 1);
     }
     if (identity.scalar_count != 0)
         std::memcpy(

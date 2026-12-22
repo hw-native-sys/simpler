@@ -256,7 +256,32 @@ TEST_F(EntryArgsCodec, RejectionOnSecondTensorPreservesPreviouslyAdmittedStorage
 }
 
 TEST_F(EntryArgsCodec, OverflowAndUnalignedBufferSizeBoundaries) {
-    ChipTensor normalized{};
+    const EntryCallableIdentity one_id{3, 7, 1, 0};
+    const Tensor zero_tensor{};
+    auto expect_boundary = [&](const ChipTensor &raw, bool expected) {
+        ChipTensor normalized{};
+        EXPECT_EQ(normalize_entry_tensor(raw, &normalized), expected);
+
+        EntryArgsStorage empty_out{};
+        EXPECT_EQ(consume_entry_payload(&raw, sizeof(raw), one_id, &empty_out), expected);
+        if (!expected) {
+            EXPECT_EQ(empty_out.tensor_count(), 0);
+            EXPECT_EQ(empty_out.scalar_count(), 0);
+            EXPECT_EQ(std::memcmp(&empty_out.tensors_[0], &zero_tensor, sizeof(Tensor)), 0);
+        }
+
+        EntryArgsStorage populated_out{};
+        populated_out.tensor_count_ = 1;
+        populated_out.scalar_count_ = 1;
+        populated_out.scalars_[0] = 0x1234ULL;
+        std::memset(&populated_out.tensors_[0], 0x5A, sizeof(Tensor));
+        std::vector<unsigned char> before(sizeof(populated_out));
+        std::memcpy(before.data(), &populated_out, sizeof(populated_out));
+        EXPECT_EQ(consume_entry_payload(&raw, sizeof(raw), one_id, &populated_out), expected);
+        if (!expected) {
+            EXPECT_EQ(std::memcmp(&populated_out, before.data(), sizeof(populated_out)), 0);
+        }
+    };
 
     // elements uint64 overflow: 2^22 * 2^22 * 2^20 = 2^64.
     ChipTensor elems_overflow{};
@@ -270,7 +295,7 @@ TEST_F(EntryArgsCodec, OverflowAndUnalignedBufferSizeBoundaries) {
     elems_overflow.strides[0] = 1;
     elems_overflow.strides[1] = 1;
     elems_overflow.strides[2] = 1;
-    EXPECT_FALSE(normalize_entry_tensor(elems_overflow, &normalized));
+    expect_boundary(elems_overflow, false);
 
     // extent uint64 overflow while elements and each per-dim term fit in uint64.
     // buffer.size fits any wrapped 64-bit value so rejection depends on the overflow guard.
@@ -283,7 +308,7 @@ TEST_F(EntryArgsCodec, OverflowAndUnalignedBufferSizeBoundaries) {
     extent_overflow.shapes[1] = std::numeric_limits<uint32_t>::max();
     extent_overflow.strides[0] = std::numeric_limits<uint32_t>::max();
     extent_overflow.strides[1] = std::numeric_limits<uint32_t>::max();
-    EXPECT_FALSE(normalize_entry_tensor(extent_overflow, &normalized));
+    expect_boundary(extent_overflow, false);
 
     // elements fits in uint64, but elements * element_bytes overflows uint64.
     ChipTensor total_bytes_overflow{};
@@ -295,7 +320,7 @@ TEST_F(EntryArgsCodec, OverflowAndUnalignedBufferSizeBoundaries) {
     total_bytes_overflow.shapes[1] = std::numeric_limits<uint32_t>::max();
     total_bytes_overflow.strides[0] = 1;
     total_bytes_overflow.strides[1] = 1;
-    EXPECT_FALSE(normalize_entry_tensor(total_bytes_overflow, &normalized));
+    expect_boundary(total_bytes_overflow, false);
 
     // start_offset + extent overflows uint64.
     ChipTensor start_extent_overflow{};
@@ -306,7 +331,7 @@ TEST_F(EntryArgsCodec, OverflowAndUnalignedBufferSizeBoundaries) {
     start_extent_overflow.shapes[0] = 4;
     start_extent_overflow.strides[0] = 1;
     start_extent_overflow.start_offset = std::numeric_limits<uint64_t>::max() - 3;
-    EXPECT_FALSE(normalize_entry_tensor(start_extent_overflow, &normalized));
+    expect_boundary(start_extent_overflow, false);
 
     // (start_offset + extent) * element_bytes overflows uint64, and exact-fit boundary passes.
     ChipTensor req_bytes_overflow{};
@@ -317,11 +342,11 @@ TEST_F(EntryArgsCodec, OverflowAndUnalignedBufferSizeBoundaries) {
     req_bytes_overflow.shapes[0] = 1;
     req_bytes_overflow.strides[0] = 1;
     req_bytes_overflow.start_offset = std::numeric_limits<uint64_t>::max() / 4;
-    EXPECT_FALSE(normalize_entry_tensor(req_bytes_overflow, &normalized));
+    expect_boundary(req_bytes_overflow, false);
     req_bytes_overflow.start_offset = std::numeric_limits<uint64_t>::max() / 4 - 1;
-    EXPECT_TRUE(normalize_entry_tensor(req_bytes_overflow, &normalized));
+    expect_boundary(req_bytes_overflow, true);
     req_bytes_overflow.buffer.size = std::numeric_limits<uint64_t>::max() - 4;
-    EXPECT_FALSE(normalize_entry_tensor(req_bytes_overflow, &normalized));
+    expect_boundary(req_bytes_overflow, false);
 
     // Non-multiple buffer.size (7 bytes for FLOAT32): 1 elem (4B) passes, 2 elems (8B) fails.
     ChipTensor unaligned_size{};
@@ -331,9 +356,9 @@ TEST_F(EntryArgsCodec, OverflowAndUnalignedBufferSizeBoundaries) {
     unaligned_size.ndims = 1;
     unaligned_size.shapes[0] = 1;
     unaligned_size.strides[0] = 1;
-    EXPECT_TRUE(normalize_entry_tensor(unaligned_size, &normalized));
+    expect_boundary(unaligned_size, true);
     unaligned_size.shapes[0] = 2;
-    EXPECT_FALSE(normalize_entry_tensor(unaligned_size, &normalized));
+    expect_boundary(unaligned_size, false);
 
     // buffer.addr + buffer.size exact UINT64_MAX passes; +1 overflows and fails.
     ChipTensor addr_limit{};
@@ -343,9 +368,9 @@ TEST_F(EntryArgsCodec, OverflowAndUnalignedBufferSizeBoundaries) {
     addr_limit.ndims = 1;
     addr_limit.shapes[0] = 4;
     addr_limit.strides[0] = 1;
-    EXPECT_TRUE(normalize_entry_tensor(addr_limit, &normalized));
+    expect_boundary(addr_limit, true);
     addr_limit.buffer.size = 16;
-    EXPECT_FALSE(normalize_entry_tensor(addr_limit, &normalized));
+    expect_boundary(addr_limit, false);
 
     // buffer.size == UINT64_MAX with addr == 1 rejects non-empty tensor, but empty bypasses.
     ChipTensor max_size_buf{};
@@ -355,9 +380,9 @@ TEST_F(EntryArgsCodec, OverflowAndUnalignedBufferSizeBoundaries) {
     max_size_buf.ndims = 1;
     max_size_buf.shapes[0] = 1;
     max_size_buf.strides[0] = 1;
-    EXPECT_FALSE(normalize_entry_tensor(max_size_buf, &normalized));
+    expect_boundary(max_size_buf, false);
     max_size_buf.shapes[0] = 0;
-    EXPECT_TRUE(normalize_entry_tensor(max_size_buf, &normalized));
+    expect_boundary(max_size_buf, true);
 
     // Invalid metadata & non-empty zero-backing / zero-stride rejections.
     ChipTensor invalid{};
@@ -370,23 +395,23 @@ TEST_F(EntryArgsCodec, OverflowAndUnalignedBufferSizeBoundaries) {
 
     ChipTensor zero_ndims = invalid;
     zero_ndims.ndims = 0;
-    EXPECT_FALSE(normalize_entry_tensor(zero_ndims, &normalized));
+    expect_boundary(zero_ndims, false);
 
     ChipTensor bad_dtype = invalid;
     bad_dtype.dtype = DataType::DATA_TYPE_NUM;
-    EXPECT_FALSE(normalize_entry_tensor(bad_dtype, &normalized));
+    expect_boundary(bad_dtype, false);
 
     ChipTensor zero_addr = invalid;
     zero_addr.buffer.addr = 0;
-    EXPECT_FALSE(normalize_entry_tensor(zero_addr, &normalized));
+    expect_boundary(zero_addr, false);
 
     ChipTensor zero_size = invalid;
     zero_size.buffer.size = 0;
-    EXPECT_FALSE(normalize_entry_tensor(zero_size, &normalized));
+    expect_boundary(zero_size, false);
 
     ChipTensor zero_stride = invalid;
     zero_stride.strides[0] = 0;
-    EXPECT_FALSE(normalize_entry_tensor(zero_stride, &normalized));
+    expect_boundary(zero_stride, false);
 }
 
 TEST_F(EntryArgsCodec, TrailingDirtyShapesAndStridesAreZeroed) {
@@ -628,6 +653,89 @@ TEST_F(EntryArgsCodec, DirectDecodeMatchesFromBoundarySemantics) {
         EXPECT_EQ(std::memcmp(&two_out.tensor(0), &expected0, offsetof(Tensor, _pad_cl2)), 0);
         EXPECT_EQ(std::memcmp(&two_out.tensor(1), &expected1, offsetof(Tensor, _pad_cl2)), 0);
         EXPECT_EQ(two_out.scalar(0), 17U);
+    }
+}
+
+TEST_F(EntryArgsCodec, ElementBytesTableMatchesGetElementSizeForAllBytes) {
+    for (uint32_t raw = 0; raw <= 255; ++raw) {
+        const auto dtype = static_cast<DataType>(raw);
+        EXPECT_EQ(detail::entry_element_bytes(dtype), get_element_size(dtype)) << "dtype=" << raw;
+    }
+}
+
+TEST_F(EntryArgsCodec, EmptyOuterDimWinsOverInnerZeroStrideOrOverflow) {
+    const EntryCallableIdentity one_id{3, 7, 1, 0};
+
+    // Outer dim is 0 while inner dim has stride 0: must accept as empty (matching normalize_entry_tensor).
+    ChipTensor empty_with_inner_zero_stride{};
+    empty_with_inner_zero_stride.dtype = DataType::FLOAT32;
+    empty_with_inner_zero_stride.address_space = AddressSpace::DEVICE;
+    empty_with_inner_zero_stride.ndims = 2;
+    empty_with_inner_zero_stride.shapes[0] = 0;
+    empty_with_inner_zero_stride.shapes[1] = 4;
+    empty_with_inner_zero_stride.strides[0] = 4;
+    empty_with_inner_zero_stride.strides[1] = 0;
+
+    // Outer dim is 0 while inner product overflows uint64_t: must accept as empty.
+    ChipTensor empty_with_inner_overflow{};
+    empty_with_inner_overflow.dtype = DataType::INT8;
+    empty_with_inner_overflow.address_space = AddressSpace::DEVICE;
+    empty_with_inner_overflow.ndims = 4;
+    empty_with_inner_overflow.shapes[0] = 0;
+    empty_with_inner_overflow.shapes[1] = 1U << 22;
+    empty_with_inner_overflow.shapes[2] = 1U << 22;
+    empty_with_inner_overflow.shapes[3] = 1U << 20;
+    empty_with_inner_overflow.strides[0] = 1;
+    empty_with_inner_overflow.strides[1] = 1;
+    empty_with_inner_overflow.strides[2] = 1;
+    empty_with_inner_overflow.strides[3] = 1;
+
+    // Inner dim is 0 while outer dim has stride 0: must accept as empty.
+    ChipTensor outer_zero_stride_inner_empty{};
+    outer_zero_stride_inner_empty.dtype = DataType::FLOAT16;
+    outer_zero_stride_inner_empty.address_space = AddressSpace::DEVICE;
+    outer_zero_stride_inner_empty.ndims = 2;
+    outer_zero_stride_inner_empty.shapes[0] = 4;
+    outer_zero_stride_inner_empty.shapes[1] = 0;
+    outer_zero_stride_inner_empty.strides[0] = 0;
+    outer_zero_stride_inner_empty.strides[1] = 1;
+
+    for (const ChipTensor &raw :
+         {empty_with_inner_zero_stride, empty_with_inner_overflow, outer_zero_stride_inner_empty}) {
+        ChipTensor normalized{};
+        ASSERT_TRUE(normalize_entry_tensor(raw, &normalized));
+        const Tensor expected = Tensor::from_boundary(normalized);
+        EntryArgsStorage out{};
+        ASSERT_TRUE(consume_entry_payload(&raw, sizeof(raw), one_id, &out));
+        EXPECT_EQ(std::memcmp(&out.tensor(0), &expected, offsetof(Tensor, _pad_cl2)), 0);
+    }
+}
+
+TEST_F(EntryArgsCodec, SinglePassFailureOnSlotRollsBackPartiallyWrittenSlot) {
+    // Valid trailing dim (d=1) is written before failing on d=0 (stride=0) or post-loop bounds check.
+    // Empty-storage rollback must clear slot 0 back to Tensor{}.
+    ChipTensor bad_outer_stride{};
+    bad_outer_stride.buffer = {0x10000, 1024};
+    bad_outer_stride.dtype = DataType::FLOAT32;
+    bad_outer_stride.address_space = AddressSpace::DEVICE;
+    bad_outer_stride.ndims = 2;
+    bad_outer_stride.shapes[0] = 2;
+    bad_outer_stride.shapes[1] = 4;
+    bad_outer_stride.strides[0] = 0;
+    bad_outer_stride.strides[1] = 1;
+
+    ChipTensor bad_bounds = bad_outer_stride;
+    bad_bounds.strides[0] = 4;
+    bad_bounds.buffer.size = 8;
+
+    const Tensor zero_tensor{};
+    const EntryCallableIdentity one_id{3, 7, 1, 0};
+    for (const ChipTensor &bad : {bad_outer_stride, bad_bounds}) {
+        EntryArgsStorage fresh{};
+        EXPECT_FALSE(consume_entry_payload(&bad, sizeof(bad), one_id, &fresh));
+        EXPECT_EQ(fresh.tensor_count(), 0);
+        EXPECT_EQ(fresh.scalar_count(), 0);
+        EXPECT_EQ(std::memcmp(&fresh.tensors_[0], &zero_tensor, sizeof(Tensor)), 0);
     }
 }
 
