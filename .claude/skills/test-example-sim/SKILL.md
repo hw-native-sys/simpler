@@ -12,11 +12,11 @@ Detection procedures referenced below live in
    lives directly in that directory (not in a subdirectory). If none exists,
    tell the user the directory is not a scene test and stop.
 2. **Detect platform** (sim, §B — prefer the "from a path" rule using
-   `$ARGUMENTS`).
-3. Run standalone:
+   `$ARGUMENTS`) and set `PLATFORM` to the simulation platform.
+3. Use pytest for both scene classes and standalone functions.
 
    ```bash
-   python $ARGUMENTS/test_<name>.py -p <platform>
+   pytest "$ARGUMENTS/test_<name>.py" --platform "$PLATFORM"
    ```
 
 4. Report pass/fail status with any error output.

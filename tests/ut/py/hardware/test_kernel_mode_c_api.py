@@ -357,12 +357,13 @@ _OUTPUT_PREFIX_BYTES = 1024
 
 
 class RuntimeEnv(ctypes.Structure):
-    """Ring capacities copied when the worker context is initialized."""
+    """Ring capacities and the CMO request copied at Worker initialization."""
 
     _fields_ = [
         ("ring_task_window", ctypes.c_uint64 * 4),
         ("ring_heap", ctypes.c_uint64 * 4),
         ("ring_dep_pool", ctypes.c_uint64 * 4),
+        ("sdma_cmo", ctypes.c_uint64),
     ]
 
 
@@ -469,6 +470,29 @@ def _onboard_binary_paths(arch: str, runtime: str) -> tuple[Path, Path, Path]:
 
 def _binaries(arch: str, runtime: str) -> tuple[bytes, bytes, bytes]:
     return tuple(path.read_bytes() for path in _onboard_binary_paths(arch, runtime))  # type: ignore[return-value]
+
+
+@pytest.mark.parametrize(
+    ("request_cmo", "window", "expected"),
+    [
+        (2, 0, PTO_RUNTIME_ERR_INVALID_ARGUMENT),
+        (1, 3, PTO_RUNTIME_ERR_INVALID_ARGUMENT),
+        (1, 1 << 30, PTO_RUNTIME_ERR_INVALID_ARGUMENT),
+        (1, 0, PTO_RUNTIME_ERR_UNSUPPORTED),
+    ],
+)
+def test_wse_validates_capacities_before_rejecting_cmo(request_cmo, window, expected):
+    lib = _load("wse", "sim", "host_build_graph")
+    env = RuntimeEnv(sdma_cmo=request_cmo)
+    env.ring_task_window[0] = window
+    ctx = lib.create_device_context()
+    assert ctx
+    try:
+        args = (ctx, 0, None, 0, None, 0, None, 0, ctypes.byref(env))
+        assert lib.simpler_init(*args, None, 0) == expected
+        assert lib.simpler_kernel_mode_init(*args, 1) == expected
+    finally:
+        lib.destroy_device_context(ctx)
 
 
 @pytest.mark.parametrize(("arch", "runtime"), _SIM_CASES)
@@ -797,9 +821,8 @@ def test_simulated_caller_owned_runs_are_unsupported(arch: str, runtime: str):
     assert lib.simpler_submit_run_on_stream(None, None, None) == PTO_RUNTIME_ERR_UNSUPPORTED
 
 
-@pytest.mark.parametrize(("arch", "runtime"), _SIM_CASES)
-def test_unclaimed_sim_close_preserves_the_callers_device(arch, runtime):
-    lib = _load(arch, "sim", runtime)
+@contextmanager
+def _preserve_callers_sim_device(*, unclaimed_device=None):
     sim = ctypes.CDLL(str(_PROJECT_ROOT / "build/lib/libcpu_sim_context.so"))
     for name in ("pto_cpu_sim_bind_device", "pto_cpu_sim_acquire_device", "pto_cpu_sim_release_device"):
         getattr(sim, name).argtypes = [ctypes.c_int]
@@ -809,20 +832,49 @@ def test_unclaimed_sim_close_preserves_the_callers_device(arch, runtime):
     device = 17
     sim.pto_cpu_sim_acquire_device(device)
     sim.pto_cpu_sim_bind_device(device)
-    ctx = lib.create_device_context()
-    assert ctx
     try:
         storage = sim.pto_sim_get_pipe_shared_state(42, 64)
         assert storage
         ctypes.c_uint64.from_address(storage).value = 1234
-        assert lib.finalize_device(ctx) == 0
+        yield
+        assert sim.pto_cpu_sim_get_bound_device() == device
         # Check existence/address before reading: the rejected path must not free it.
         assert sim.pto_sim_get_pipe_shared_state(42, 64) == storage
         assert ctypes.c_uint64.from_address(storage).value == 1234
+        if unclaimed_device is not None:
+            # Binding alone does not create a device's shared pipe storage.
+            sim.pto_cpu_sim_bind_device(unclaimed_device)
+            assert sim.pto_sim_get_pipe_shared_state(42, 64) is None
     finally:
-        lib.destroy_device_context(ctx)
         sim.pto_cpu_sim_release_device(device)
         sim.pto_cpu_sim_bind_device(previous)
+
+
+@pytest.mark.parametrize(("arch", "runtime"), _SIM_CASES)
+def test_unclaimed_sim_close_preserves_the_callers_device(arch, runtime):
+    lib = _load(arch, "sim", runtime)
+    with _preserve_callers_sim_device():
+        ctx = lib.create_device_context()
+        assert ctx
+        try:
+            assert lib.finalize_device(ctx) == 0
+        finally:
+            lib.destroy_device_context(ctx)
+
+
+@pytest.mark.parametrize("runtime", _RUNTIMES)
+def test_rejected_cmo_init_preserves_the_callers_sim_device(runtime):
+    lib = _load("a2a3", "sim", runtime)
+    env = RuntimeEnv(sdma_cmo=1)
+    requested = 18
+    with _preserve_callers_sim_device(unclaimed_device=requested):
+        ctx = lib.create_device_context()
+        assert ctx
+        try:
+            rc = lib.simpler_init(ctx, requested, None, 0, None, 0, None, 0, ctypes.byref(env), None, 0)
+            assert rc == PTO_RUNTIME_ERR_UNSUPPORTED
+        finally:
+            lib.destroy_device_context(ctx)
 
 
 def _run_borrowed_bringup(arch: str, runtime: str, device_id: int):

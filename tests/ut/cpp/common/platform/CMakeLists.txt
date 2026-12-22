@@ -1031,6 +1031,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endforeach()
 endif()
 if(TARGET test_a5_hbg_native_admission)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(test_a5_hbg_native_admission PRIVATE
+            -Wl,--wrap=dma_workspace_provision -Wl,--wrap=dma_workspace_abandon_after_reset)
+    endif()
     target_sources(test_a5_hbg_native_admission PRIVATE
         ${A5_HBG_CALENDAR_SOURCES}
         ${A5_HBG_DIR}/host/profiling.cpp)

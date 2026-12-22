@@ -24,8 +24,7 @@ Detection / isolation procedures referenced below live in
    `--exclude-level 4` and does not exclude `sdma`. Take the expression from
    `ci.yml` rather than assuming, so this skill cannot drift from the job it
    reproduces.
-   On a2a3, [prepare both runtimes' SDMA scenes and the TMR fault cases](../testing/SKILL.md#sdma-and-aicore-fault-preparation)
-   before requesting devices.
+   Before requesting devices, [prepare the A5 sweep or the A2/A3 SDMA and fault cases](../testing/SKILL.md#sdma-and-aicore-fault-preparation).
 6. **Run through `task-submit`** (§E). On a5, the underlying command excludes
    only level-4 tests, so SDMA remains in the sweep:
 
@@ -61,7 +60,7 @@ Detection / isolation procedures referenced below live in
    subprocess per device (`--max-parallel auto` = `len(--device)`).
    Within one pytest process, the [L2 fixture](../../../conftest.py) can
    reuse a Worker across SDMA and ordinary scenes with matching runtime,
-   device and capacity.
+   device and [startup settings](../../../docs/testing/parallel-execution.md#parallel-test-execution-and-resource-reuse).
 7. Report the results summary (pass/fail counts per task) across all applicable
    passes.
 8. If any tests fail, show the relevant error output and which device failed.

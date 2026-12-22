@@ -6,7 +6,7 @@
 
 Tests are dispatched through a **test dispatcher** (`conftest.py::_dispatch_test_phases` and `scene_test.py::_dispatch_test_phases_standalone`) that pipelines work along two complementary axes:
 
-1. **Resource reuse** — the L2 pool reuses a worker while the runtime, device and capacity match. A change of capacity requires a fresh worker.
+1. **Resource reuse** — the L2 pool reuses a worker when the runtime, device and [startup settings](writing-tests.md#new-scene-test) match. These settings include the ring capacities the runtime consumes and the `sdma_cmo` request. Omitted and false requests share a group.
 2. **Parallelism** — when `--device` names more than one id, independent work is spread across subprocesses so N devices do N-way work.
 
 Pytest follows the hierarchy below. Standalone (`python test_*.py`) uses the
@@ -19,7 +19,7 @@ Layer 1  Level axis
 ├─ Resource phase (runs first)
 │   One isolated subprocess per job; scheduled by device_count, bin-packed
 │   against the --device pool. Two job kinds share this phase:
-│     - L3 SceneTestCase classes (one job per selected capacity group)
+│     - L3 SceneTestCase classes (one job per set of startup settings)
 │     - Standalone pytest functions marked with @pytest.mark.device_count
 │       (one job per function). @pytest.mark.runtime is optional: a
 │       runtime-agnostic function gets the same devices and the same
@@ -114,7 +114,7 @@ This matters on CPU-constrained CI runners. Example: an L3 case needs `device_co
 - `--device 0-15 --max-parallel 2` — L3 case fits in the pool; at most 2 subprocesses run at a time. This is what the `auto` default computes on a 2-core runner.
 
 `--max-parallel` counts top-level subprocesses, like `make -j`. Pytest
-groups a class's selected L3 cases by worker capacity. Each group runs as
+groups a class's selected L3 cases by startup settings. Each group runs as
 one job and executes its cases serially in the same process.
 Its Worker internally forks N chip processes for
 `device_count`, and those forks do **not** count toward `--max-parallel`.
@@ -122,7 +122,7 @@ Its Worker internally forks N chip processes for
 ### Mixed L2 and L3 in one file
 
 A single file can declare both L2 and L3 classes; they're grouped by
-`(runtime, level)` internally. L3 capacity groups run in the Resource
+`(runtime, level)` internally. L3 groups with matching startup settings run in the Resource
 phase alongside resource-marked pytest functions. L2 classes run in the L2
 phase and share a worker when their initialization settings match.
 
@@ -217,7 +217,7 @@ pytest --resource-child --runtime <rt> --level 2 --device 8-11 -n 4 --dist loadf
 one device from `--device 8-11` (`gw0` gets 8, `gw1` gets 9, and so on).
 The function-scoped `st_worker` fixture draws from the session-scoped
 `_l2_worker_pool`. It can reuse the device's `ChipWorker` across classes
-when the runtime and capacity match. `--dist loadfile` keeps
+when the runtime and startup settings match. `--dist loadfile` keeps
 all cases from one test file on the same worker.
 
 An explicit `-p no:xdist` or `-n 0` is authoritative for the L2 children

@@ -33,6 +33,11 @@
 
 #ifdef __cplusplus
 #include <type_traits>
+
+inline constexpr uint32_t kSdmaWorkspaceBit = 1U << DMA_WORKSPACE_SDMA;
+inline constexpr uint32_t kSdmaCmoBit = 1U << 31;  // Private A5 queues, no separate engine slot.
+inline constexpr uint32_t sdma_workspace_mask(bool cmo) { return kSdmaWorkspaceBit | (cmo ? kSdmaCmoBit : 0U); }
+
 extern "C" {
 #endif
 
@@ -149,26 +154,25 @@ static_assert(offsetof(CommGlobalDomainDescriptor, reserved) == 28, "CommGlobalD
 static_assert(offsetof(CommGlobalDomainDescriptor, handle) == 32, "CommGlobalDomainDescriptor.handle offset drift");
 #endif
 
-/** Bit mask of DmaWorkspaceKind values this platform can provision. */
+/** Supported engine slots and optional SDMA features. */
 uint32_t dma_workspace_supported_mask(void);
 
 /**
- * Number of SDMA channels the provisioned workspace describes, i.e. how many
- * channels the control-path warmup must walk. Exposed through the comm seam
- * because it comes from a PTO constant (kSdmaMaxChannelGroups, the count
- * SdmaWorkspaceManager::Init actually creates streams for) and src/common must
- * not include PTO headers.
+ * Number of channels to warm for a successfully provisioned SDMA owner.
+ * Its ISA channels come first, followed by any private A5 CMO queues.
  */
-uint32_t dma_workspace_channel_count(void);
+uint32_t dma_workspace_channel_count(const void *handle);
 
 /**
  * Provision the async-DMA workspaces named in required_mask for the current
  * device (aclrtGetDevice) and write their device addresses into addr_out[kind]
- * (0 where unused), for kind in [0, count). Bit `1u << kind` requests that
- * engine. A requested workspace is mandatory: success guarantees a non-zero
- * address for every requested bit.
+ * (0 where unused), for kind in [0, count). Bit `1u << kind` selects an
+ * engine slot. Success guarantees a nonzero address for each selected slot.
+ * kSdmaCmoBit requests a private queue set without adding a public slot.
  *
- * Called once at owned Worker init for the engines returned by dma_workspace_supported_mask().
+ * Called once at owned Worker init. A request for A5 CMO includes the ISA slot.
+ * The private A5 CMO query uses the Worker's resolved stream_sync_timeout_ms.
+ * Other backends do not synchronize a CMO query and ignore that argument.
  * Onboard, the host passes the addresses in InitArgs. Simulators call the resident
  * AICPU setter directly. SDMA domains borrow the address and size in CommContext.
  * The Worker releases the provider after its communications close.
@@ -176,15 +180,19 @@ uint32_t dma_workspace_channel_count(void);
  * dma_workspace_release(). Bits outside dma_workspace_supported_mask() are
  * rejected, so provisioning fails fast on a platform/runtime without SDMA.
  *
- * At most one bit may be set: each backend's opaque owner supports one provider.
+ * The SDMA slot always points to the ISA view. A5 keeps the optional CMO
+ * binding in its own prefix outside the bytes owned by PTO-ISA.
  * A failed provision may return a non-null handle when reclamation cannot be
  * confirmed. Retain that handle, keep the device addresses unpublished, and
  * stop using this owner; a non-null handle alone does not imply successful Init.
  *
- * @return 0 on success, non-zero on invalid/unsupported input or provisioning
- *         failure.
+ * @return 0 on success, nonzero on failure. The private A5 CMO query preserves
+ *         the STARS submission or synchronization error. A retained handle
+ *         indicates unconfirmed reclamation independently of that status.
  */
-int dma_workspace_provision(uint32_t required_mask, uint64_t *addr_out, int count, void **handle_out);
+int dma_workspace_provision(
+    uint32_t required_mask, uint64_t *addr_out, int count, void **handle_out, int32_t stream_sync_timeout_ms
+);
 
 /**
  * Release an owner returned by dma_workspace_provision(). Ordinary teardown

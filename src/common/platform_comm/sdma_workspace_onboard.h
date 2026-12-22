@@ -29,7 +29,8 @@ struct SdmaWorkspaceOwner {
     bool reclamation_unconfirmed = false;
 };
 
-inline int provision(uint32_t required_mask, uint64_t *addr_out, int count, void **handle_out) {
+inline int
+provision(uint32_t required_mask, uint64_t *addr_out, int count, void **handle_out, size_t prefix_bytes = 0) {
     if (!addr_out || !handle_out || count < 0) return -1;
     *handle_out = nullptr;
     for (int i = 0; i < count; ++i)
@@ -48,11 +49,12 @@ inline int provision(uint32_t required_mask, uint64_t *addr_out, int count, void
             LOG_ERROR("dma_workspace_provision: SDMA GetWorkspaceSize failed");
             return -1;
         }
-        void *&workspace_addr = owner->allocation;
-        if (aclrtMalloc(&workspace_addr, workspace_size, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
+        if (workspace_size > SIZE_MAX - prefix_bytes ||
+            aclrtMalloc(&owner->allocation, workspace_size + prefix_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
             LOG_ERROR("dma_workspace_provision: workspace aclrtMalloc failed");
             return -1;
         }
+        auto *workspace_addr = static_cast<uint8_t *>(owner->allocation) + prefix_bytes;
         const aclError status = pto::comm::CreateWorkspace(
             pto::comm::DmaEngine::SDMA, req, workspace_addr, workspace_size, &owner->workspace,
             pto::comm::WorkspaceFailurePolicy::Retain
@@ -64,14 +66,14 @@ inline int provision(uint32_t required_mask, uint64_t *addr_out, int count, void
                 // Retain the manager and the workspace: destroying either on an
                 // error-state card can stall. AbandonWorkspace only clears the
                 // descriptor, and the caller never sees this handle.
-                if (owner->workspace.addr == nullptr && aclrtFree(workspace_addr) == ACL_SUCCESS) {
+                if (owner->workspace.addr == nullptr && aclrtFree(owner->allocation) == ACL_SUCCESS) {
                     owner->allocation = nullptr;
                 }
                 owner->reclamation_unconfirmed = true;
                 *handle_out = owner.release();
                 return COMM_RECLAMATION_UNCONFIRMED;
             }
-            if (aclrtFree(workspace_addr) != ACL_SUCCESS) {
+            if (aclrtFree(owner->allocation) != ACL_SUCCESS) {
                 // The manager was never created, but the allocation is still
                 // live. Hand it back so the runner can retain it.
                 owner->reclamation_unconfirmed = true;

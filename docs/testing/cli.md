@@ -20,9 +20,14 @@ multiply the number of active compilers within one process.
 simpler's two onboard CI jobs (a2a3, a5) explicitly use eight; the sim jobs have
 no warm-up step and use the same automatic token pool during cold pytest runs.
 
-The tool walks `SceneTestCase` classes, so it does not reach a standalone case
-that owns its own `Worker`. Such a case warms the same cache itself: the
-DeepSeek smokes and Qwen decode cases are compiled by their respective
+For standalone pytest functions, the tool runs each selected
+`@pytest.mark.precompile(prepare=...)` callback once per invocation.
+The [A5 CMO example](../comm-domain.md#a5-local-l2-prefetch) loads the
+prepared callables and inputs from disk on hardware. A failed callback
+stops preparation. Use pytest to run these functions.
+
+Unmarked standalone cases handle their own preparation.
+The DeepSeek smokes and Qwen decode cases are compiled by their respective
 `examples/<arch>/<runtime>/<model>/main.py --compile-only` entry points. Those
 drivers call the same `scene_test.compile_chip_callable_spec` and take the same
 `--compile-workers` option.
@@ -43,15 +48,15 @@ A class that fails to compile is reported and skipped rather than aborting the
 pass, so the run that follows still recompiles it and reports the error against
 the case that owns it.
 
-Pass the same paths, `-m`, `--platform`, `--runtime`, `--level`, and
+Pass the same paths, `-m`, `--platform`, `--runtime`, `--manual`, `--level`, and
 `--exclude-level` selections to warm-up and execution. A normal pytest or
 standalone run loads matching
 artifacts from the persistent cache; changed orchestration, incore, or included
 source content, compiler identity, fixed compilation flags, compilation logic,
 or compilation schema produces the corresponding new cache entry automatically.
 Entries unused for 14 days are pruned. When `build/` is not writable — a wheel
-installed into a read-only `site-packages` — the cache is skipped with a warning
-and every callable is compiled in-process, exactly as before the cache existed.
+installed into a read-only `site-packages` — ordinary callers compile in-process.
+Cache-only cases require a writable build directory during preparation.
 
 Scene tests support CLI options for benchmarking, profiling, and runtime control.
 The long options have the same meanings in pytest and standalone mode; short

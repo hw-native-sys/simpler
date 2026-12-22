@@ -14,7 +14,7 @@ run.
 
 1. **Python unit tests (ut-py)** (`tests/ut/py/`) select common and platform-specific CPU cases with `--ut-arches`. SDK-only and device cases use `requires_toolkit` or `requires_hardware` with an explicit onboard `platforms` marker.
 2. **C++ unit tests (ut-cpp)** (`tests/ut/cpp/`) use CTest architecture labels and separate execution labels for CPU, toolkit and device cases.
-3. **Scene tests** (`examples/{arch}/*/`, `tests/st/{arch}/*/`): End-to-end `@scene_test` classes declared inside `test_*.py`. Sim variants run cross-platform (Linux/macOS); hardware variants require the CANN toolkit and an Ascend device. Discovery is by pytest (batch) or `python test_*.py` (standalone); `#591`'s parallel orchestrator handles device bin-packing and ChipWorker reuse automatically.
+3. **Scene tests** (`examples/{arch}/*/`, `tests/st/{arch}/*/`) use pytest for both `@scene_test` classes and standalone functions. Direct `python test_*.py` execution only runs classes with a script entry point. Simulation runs on Linux and macOS. Hardware requires CANN and an Ascend device.
 
 ## Running Tests
 
@@ -52,7 +52,14 @@ state and device errors. Reordering tests can hide these failures.
 ### SDMA and AICore fault preparation
 
 Before requesting devices, use the same checkout and environment as pytest.
-For a single runtime, add `--runtime $ARGUMENTS` to the A2/A3 commands.
+Match the pytest paths and selectors, including `--runtime` and `--manual`.
+The A5 sweep includes [CMO prefetch](../../../docs/comm-domain.md#a5-local-l2-prefetch).
+Its pytest preparation callback builds kernels and writes the device inputs.
+
+```bash
+python -m simpler_setup.tools.scene_test_compile examples tests/st \
+    --platform a5 --exclude-level 4 --require-pto-isa
+```
 
 For the A2/A3 SDMA group, prepare the selected L2/L3 scene classes,
 including each runtime's own prefetch callable.
@@ -214,7 +221,7 @@ git diff --name-only
    - Examples: `examples/{arch}/<runtime>/<name>/`
    - Device-only scene tests: `tests/st/{arch}/<runtime>/<name>/`
 2. Add `test_<name>.py` with a `@scene_test`-decorated class (see [writing scene tests](../../../docs/testing/writing-tests.md#new-scene-test) for the full template: `CALLABLE`, `CASES`, `generate_args`, `compute_golden`). End with `if __name__ == "__main__": SceneTestCase.run_module(__name__)` so the file runs standalone.
-3. The runtime determines the AICPU thread count. The framework rejects unknown `CASES[*]["config"]` keys at import time. The accepted keys are `runtime_env`, `device_count`, `num_sub_workers`, `calendar_pgo_mode`, and `outer_calendar_hash`, with `ring_task_window`, `ring_heap`, and `ring_dep_pool` under `runtime_env`. The harness groups cases by capacity and passes it to `Worker.init`. For A2/A3 and A5 `host_build_graph` cases that exceed the default heap, follow the [per-Worker heap sizing guidance](../../../docs/testing/writing-tests.md).
+3. The runtime determines the AICPU thread count. The framework rejects unknown `CASES[*]["config"]` keys at import time. The accepted keys are `runtime_env`, `device_count`, `num_sub_workers`, `calendar_pgo_mode`, and `outer_calendar_hash`. The harness groups cases by the [ring capacities and CMO request](../../../docs/testing/writing-tests.md#new-scene-test) in `runtime_env` and passes the settings to `Worker.init`. For A2/A3 and A5 `host_build_graph` cases that exceed the default heap, follow the [per-Worker heap sizing guidance](../../../docs/testing/writing-tests.md).
 4. Add kernel source files under `kernels/aic/`, `kernels/aiv/`, and/or `kernels/orchestration/` — referenced by `CALLABLE["orchestration"]["source"]` / `CALLABLE["incores"][*]["source"]` as paths relative to the test file.
 5. Pytest auto-discovers any `test_*.py` under `examples/` and `tests/st/`; no registration needed.
 6. If a kernel waits for its siblings — a Mix task's 1C2V, or a sync_start cohort's blocks — **bound the wait by elapsed time, not by a poll count**, and write a poison value when it expires. A poll costs a different amount in the CPU-stub build than on silicon and more again when the machine is busy, so a count calibrated on a quiet box runs out beside other work and the case dies as a killed op instead of reporting its own give-up. Use the clock's matching tick rate: `1'000'000'000` ticks/s for the stub's nanosecond clock and `PLATFORM_PROF_SYS_CNT_FREQ` on device. Select the stub clock on `#ifdef PTO_CPUSTUB_HPP` — never on `#ifndef dcci`, which is unconditionally true and compiles the onboard cache maintenance away. Conversely, **do not decide co-residency from whether the wait expired**: use the `assert_cohorts_were_coresident` fixture, which judges interval intersection from the swimlane record. See [kernels that wait for siblings](../../../docs/testing/writing-tests.md#kernels-that-wait-for-siblings-mix-sync_start).

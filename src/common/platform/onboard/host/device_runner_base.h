@@ -1060,7 +1060,7 @@ public:
      *
      * @return 0 on success, error code on failure.
      */
-    int ensure_device_initialized();
+    int ensure_device_initialized(bool sdma_cmo = false);
 
     /**
      * Print handshake results from device. Reads the per-core
@@ -2233,11 +2233,11 @@ protected:
     /**
      * Program-mode initialization: attach the calling thread, create persistent
      * streams, query core limits, register the AICPU runtime, provision DMA,
-     * complete AICPU initialization, then warm DMA. Resources are reused on
-     * subsequent calls. Executor/dispatcher bytes and the DMA request must
-     * already be installed on the runner.
+     * complete AICPU initialization, then warm DMA. Executor and dispatcher
+     * binaries must be installed first. The initial sdma_cmo request selects
+     * the private queues. Subsequent calls reuse the provisioned workspaces.
      */
-    int initialize_program_device();
+    int initialize_program_device(bool sdma_cmo);
 
     /**
      * Kernel-mode validation: require dispatch admission, AICPU registration
@@ -2383,9 +2383,9 @@ protected:
      * Provision supported Worker workspaces once before AICPU init.
      * finalize_common() releases the owner on normal close.
      *
-     * @return 0 on success, negative on unsupported/failed provisioning.
+     * @return 0 on success, nonzero on failure.
      */
-    int ensure_dma_workspace_provisioned();
+    int ensure_dma_workspace_provisioned(bool sdma_cmo);
 
     /**
      * Walk the SDMA control path once after AICPU initialization publishes

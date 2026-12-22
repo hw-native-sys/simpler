@@ -206,6 +206,15 @@ def test_standalone_groups_different_capacities_inside_one_class():
         _create_standalone_worker([tmr], 3, SimpleNamespace(platform="a2a3"), selected)
 
 
+def test_cmo_request_separates_workers_from_default_sdma():
+    hbg = _cls("Hbg")
+    default = _case("default")
+    off = _case("off", runtime_env={"sdma_cmo": False})
+    cmo = _case("cmo", runtime_env={"sdma_cmo": True})
+    groups = list(_selected_by_capacity({hbg: [default, cmo, off]}, "a5"))
+    assert groups == [{hbg: [default, off]}, {hbg: [cmo]}]
+
+
 def test_hbg_grouping_only_considers_consumed_capacities():
     hbg = _cls("Hbg")
     first = _case("scalar", runtime_env={"ring_task_window": 128, "ring_heap": 1024})
