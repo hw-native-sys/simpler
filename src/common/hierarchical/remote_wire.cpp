@@ -681,6 +681,7 @@ static void validate_domain_contexts(const RemoteTaskArgsWire &args) {
 std::vector<uint8_t> encode_remote_task_args(const RemoteTaskArgsWire &args) {
     ensure(args.tensors.size() <= MAX_TENSORS, "remote_wire: tensor count exceeds maximum");
     ensure(args.scalars.size() <= MAX_SCALARS, "remote_wire: scalar count exceeds maximum");
+    ensure(args.callable_refs.size() <= MAX_CALLABLE_REFERENCES, "remote_wire: too many callable references");
     validate_domain_contexts(args);
     ensure(args.inline_payload.size() <= MAX_INLINE_PAYLOAD_BYTES, "remote_wire: inline payload exceeds maximum");
     ensure(
@@ -734,6 +735,9 @@ std::vector<uint8_t> encode_remote_task_args(const RemoteTaskArgsWire &args) {
         put_u32(out, binding.domain_rank);
         put_u32(out, binding.scalar_index);
     }
+    put_u32(out, static_cast<uint32_t>(args.callable_refs.size()));
+    for (const auto &ref : args.callable_refs)
+        put_bytes(out, ref.data(), ref.size());
     put_u32(out, static_cast<uint32_t>(args.inline_payload.size()));
     put_bytes(out, args.inline_payload.data(), args.inline_payload.size());
     return out;
@@ -781,6 +785,13 @@ RemoteTaskArgsWire decode_remote_task_args(const uint8_t *data, size_t size) {
     }
     validate_domain_contexts(args);
 
+    const auto ref_count = get_u32(data, size, offset);
+    ensure(ref_count <= MAX_CALLABLE_REFERENCES, "remote_wire: too many callable references");
+    const size_t ref_bytes = ref_count * sizeof(CallableReference);
+    ensure_available(size, offset, ref_bytes, "callable references");
+    args.callable_refs.resize(ref_count);
+    if (ref_bytes) std::memcpy(args.callable_refs.data(), data + offset, ref_bytes);
+    offset += ref_bytes;
     uint32_t inline_len = get_u32(data, size, offset);
     ensure(inline_len <= MAX_INLINE_PAYLOAD_BYTES, "remote_wire: inline payload exceeds maximum");
     ensure_available(size, offset, inline_len, "inline payload");

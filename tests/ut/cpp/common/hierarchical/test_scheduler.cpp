@@ -5394,6 +5394,17 @@ TEST_F(SchedulerFixture, ExplicitTaskDependencyRejectsAHandleFromAnotherRunBefor
     wait_consumed(producer.task_slot);
 }
 
+TEST_F(SchedulerFixture, RejectsOversizedCallableReferencesBeforeAllocatingAMailboxTask) {
+    auto scheduler = C(42);
+    scheduler.kind = CallableKind::PYTHON_SERIALIZED;
+    scheduler.target_namespace = TargetNamespace::LOCAL_PYTHON;
+    TaskArgs args;
+    args.set_callable_refs(std::vector<CallableReference>(MAILBOX_ARGS_CAPACITY / sizeof(CallableReference) + 1));
+    const auto before = allocator.next_task_id();
+    EXPECT_THROW((void)orch.submit_next_level(scheduler, args, cfg, 0), std::invalid_argument);
+    EXPECT_EQ(allocator.next_task_id(), before);
+}
+
 // Issue #1024: composed child kernels can carry far more tensor args than a
 // top-level entry (repro: 76 tensors + 2 scalars = 3064-byte blob). The
 // mailbox must hold any blob the runtime itself accepts, i.e. up to

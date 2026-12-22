@@ -342,7 +342,53 @@ TEST(ChildMemory, CcuBindingsRoundTripWithoutScalarInjection) {
     EXPECT_EQ(view.ccu_binding(2).ccu_id, 7u);
     EXPECT_THROW(view.ccu_binding(3), std::out_of_range);
     EXPECT_THROW(read_blob(blob.data(), blob.size() - 1), std::runtime_error);
-    blob[4] = 2;
+    blob[4] = 1;
+    EXPECT_THROW(read_blob(blob.data(), blob.size()), std::runtime_error);
+}
+
+TEST(ChildMemory, CallableReferencesAreSeparateFromScalars) {
+    TaskArgs args;
+    args.add_scalar(17);
+    args.set_callable_refs({{7}, {25}});
+    std::vector<uint8_t> blob(task_args_blob_size(args));
+    write_blob(blob.data(), args);
+    ASSERT_EQ(blob.size(), 24u + 8u + 2u * 32u);
+    const int32_t header[] = {INT32_MIN, 2, 0, 1, 0, 2};
+    EXPECT_EQ(std::memcmp(blob.data(), header, sizeof(header)), 0);
+    const auto view = read_blob(blob.data(), blob.size());
+    ASSERT_EQ(view.scalar_count, 1);
+    EXPECT_EQ(view.scalars[0], 17u);
+    EXPECT_EQ(view.callable_ref(0)[0], 7);
+    EXPECT_EQ(view.callable_ref(1)[0], 25);
+    EXPECT_THROW(view.callable_ref(2), std::out_of_range);
+    EXPECT_THROW(read_blob(blob.data(), blob.size() - 1), std::runtime_error);
+    blob[20] = 0;  // Both extension counts are zero.
+    EXPECT_THROW(read_blob(blob.data(), blob.size()), std::runtime_error);
+    args.clear();
+    EXPECT_TRUE(args.callable_refs().empty());
+    EXPECT_EQ(task_args_blob_size(args), TASK_ARGS_BLOB_HEADER_SIZE);
+    EXPECT_THROW(
+        args.set_callable_refs(std::vector<CallableReference>(MAX_CALLABLE_REFERENCES + 1)), std::invalid_argument
+    );
+}
+
+TEST(ChildMemory, ExtendedArgumentsKeepTransferAndBindingOffsets) {
+    TaskArgs args;
+    args.add_tensor(make_wire_tensor(1, AddressSpace::HOST), TensorArgType::INPUT, TensorTransfer::NONE);
+    args.add_scalar(23);
+    args.set_ccu_bindings({{3, 21, 5}});
+    args.set_callable_refs({{7}});
+    std::vector<uint8_t> blob(task_args_blob_size(args));
+    write_blob(blob.data(), args);
+    const auto view = read_blob(blob.data(), blob.size());
+    EXPECT_EQ(view.transfer(0), TensorTransfer::NONE);
+    EXPECT_EQ(view.scalars[0], 23u);
+    EXPECT_EQ(view.ccu_binding(0).registration_id, 21u);
+    EXPECT_EQ(view.callable_ref(0), args.callable_refs()[0]);
+
+    const uint32_t excessive_count = MAX_CALLABLE_REFERENCES + 1;
+    std::memcpy(blob.data() + 20, &excessive_count, sizeof(excessive_count));
+    blob.resize(blob.size() + MAX_CALLABLE_REFERENCES * sizeof(CallableReference));
     EXPECT_THROW(read_blob(blob.data(), blob.size()), std::runtime_error);
 }
 

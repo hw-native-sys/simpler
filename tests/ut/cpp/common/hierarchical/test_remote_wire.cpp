@@ -48,6 +48,7 @@ TEST(RemoteWire, BoundScalarsPreserveExplicitTaskDependencies) {
     args.add_dep(TaskHandle{7, 0});
     args.add_dep_wait(TaskHandle{7, 1});
     args.add_scalar(0);
+    args.set_callable_refs({{7}, {25}});
 
     const auto bound = args.with_scalar_values({42});
 
@@ -57,6 +58,7 @@ TEST(RemoteWire, BoundScalarsPreserveExplicitTaskDependencies) {
     EXPECT_TRUE(bound.explicit_dep_retain(0));
     EXPECT_FALSE(bound.explicit_dep_retain(1));
     EXPECT_EQ(bound.scalar(0), 42);
+    EXPECT_EQ(bound.callable_refs(), args.callable_refs());
     EXPECT_EQ(args.scalar(0), 0);
 }
 
@@ -94,10 +96,10 @@ TEST(RemoteWire, HelloRejectsEarlierFrameAndPayloadVersions) {
     header.worker_id = hello.worker_id;
     const auto frame = remote_l3::encode_frame(header, payload);
     const auto decoded = remote_l3::decode_frame(frame);
-    ASSERT_EQ(remote_l3::decode_hello(decoded.payload.data(), decoded.payload.size()).protocol_version, 12u);
+    ASSERT_EQ(remote_l3::decode_hello(decoded.payload.data(), decoded.payload.size()).protocol_version, 13u);
 
     // Both version fields are little-endian u32, after the magic and the HELLO identity respectively.
-    for (uint8_t version : {7, 8, 9, 10, 11}) {
+    for (uint8_t version : {7, 8, 9, 10, 11, 12}) {
         SCOPED_TRACE(version);
         auto old_frame = frame;
         old_frame.at(4) = version;
@@ -147,12 +149,14 @@ TEST(RemoteWire, TaskPayloadRoundTripsTheArgTensorVerbatim) {
     validate_tensor(arg);
     payload.args.tensors.push_back(arg);
     payload.args.scalars.push_back(0xCAFE);
+    payload.args.callable_refs = {{7}, {25}, {7}};
 
     auto encoded = remote_l3::encode_task_payload(payload);
     auto decoded = remote_l3::decode_task_payload(encoded.data(), encoded.size());
     ASSERT_EQ(decoded.args.tensors.size(), 1u);
     EXPECT_EQ(decoded.callable_digest[0], 0xAB);
     EXPECT_EQ(decoded.args.scalars[0], 0xCAFEu);
+    EXPECT_EQ(decoded.args.callable_refs, payload.args.callable_refs);
 
     const Tensor &back = decoded.args.tensors[0];
     EXPECT_TRUE(back.buffer == arg.buffer);
@@ -166,6 +170,24 @@ TEST(RemoteWire, TaskPayloadRoundTripsTheArgTensorVerbatim) {
     // Slots past ndims never cross, so a decoded record compares clean against a fresh one.
     EXPECT_EQ(back.shapes[2], 0u);
     EXPECT_EQ(back.strides[2], 0u);
+}
+
+TEST(RemoteWire, CallableReferenceCountAndBytesAreBounded) {
+    remote_l3::RemoteTaskArgsWire args;
+    args.callable_refs.resize(MAX_CALLABLE_REFERENCES);
+    args.callable_refs.back().back() = 0xA7;
+    auto wire = remote_l3::encode_remote_task_args(args);
+    const auto decoded = remote_l3::decode_remote_task_args(wire.data(), wire.size());
+    EXPECT_EQ(decoded.callable_refs, args.callable_refs);
+    // Truncate the last reference and the following inline length.
+    EXPECT_THROW((void)remote_l3::decode_remote_task_args(wire.data(), wire.size() - 5), std::runtime_error);
+
+    args.callable_refs.emplace_back();
+    EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
+    // With no tensors, scalars or domains, the fourth word is the reference count.
+    wire[12] = 1;
+    wire.insert(wire.end(), sizeof(CallableReference), 0);
+    EXPECT_THROW((void)remote_l3::decode_remote_task_args(wire.data(), wire.size()), std::runtime_error);
 }
 
 TEST(RemoteWire, TensorRecordPreservesAllHostAxes) {
@@ -559,7 +581,7 @@ TEST(RemoteWire, DomainContextsCarryIdentityInsteadOfAnAddress) {
     binding.domain_rank = 1;
     args.domain_contexts = {binding};
     const auto wire = remote_l3::encode_remote_task_args(args);
-    ASSERT_EQ(wire.size(), 56u);
+    ASSERT_EQ(wire.size(), 60u);
     const auto decoded = remote_l3::decode_remote_task_args(wire.data(), wire.size());
     ASSERT_EQ(decoded.domain_contexts.size(), 1u);
     EXPECT_EQ(decoded.domain_contexts[0].owner_instance_id, binding.owner_instance_id);

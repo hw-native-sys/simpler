@@ -8,8 +8,8 @@ L4 buffers. The application checks all four results against
 `(a + b + 1) * (a + b + 2) + a + b`.
 
 The L4 registers the chip program and a `RemoteCallable` for both L3
-workers. Each group carries the program digest as four scalar arguments.
-Each L3 resolves that digest with `get_inner_handle()` before submitting
+workers. The L4 appends its chip handle with `args.add_handle(chip_handle)`.
+Each L3 borrows it with `args.handle(0)` before submitting
 the two chip tasks together.
 
 ## Run from the application host

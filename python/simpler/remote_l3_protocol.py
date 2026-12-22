@@ -27,15 +27,18 @@ from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_PAYLOAD_BYTES
 from .task_interface import MAX_WIRE_TENSOR_DIMS, CallConfig, DataType, TensorArgType, TensorTransfer
 
 # Tasks carry explicit domain identities for target-side context scalar binding.
-# Completions carry explicit L2 drain status. SLR3 v12 uses owner-relative
+# Completions carry explicit L2 drain status. SLR3 uses owner-relative
 # byte offsets for imported windows in both the TASK tensor and its sidecar.
-PROTOCOL_VERSION = 12
+# SLR3 v13 carries ordered callable references after domain context bindings.
+PROTOCOL_VERSION = 13
 MAX_STRING_BYTES = 1024
 MAX_ERROR_BYTES = 4096
 L2_DRAINING = 2  # COMPLETION error code from a draining Region provider.
 L3_CHILD_DRAINING = 3  # A nested L3 observed L2_DRAINING on this Run.
 MAX_TENSORS = 4096
 MAX_SCALARS = 4096
+MAX_CALLABLE_REFERENCES = 4096
+CALLABLE_REFERENCE_BYTES = 32
 MAX_INLINE_PAYLOAD_BYTES = 1024 * 1024
 OPEN_NOT_ADOPTED = 2
 OPEN_ADOPTED = 3
@@ -240,6 +243,7 @@ class RemoteTaskArgsWire:
     scalars: tuple[int, ...]
     inline_payload: bytes
     domain_contexts: tuple[DomainContextBinding, ...] = ()
+    callable_refs: tuple[bytes, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -686,6 +690,10 @@ def decode_remote_task_args(data: bytes) -> RemoteTaskArgsWire:
         if scalars[binding.scalar_index] != 0:
             raise ValueError("remote_wire: domain scalar must be an unbound placeholder")
         indices.add(binding.scalar_index)
+    ref_count = reader.u32()
+    if ref_count > MAX_CALLABLE_REFERENCES:
+        raise ValueError("remote_wire: too many callable references")
+    refs = tuple(reader.raw(CALLABLE_REFERENCE_BYTES, "callable reference") for _ in range(ref_count))
     inline_len = reader.u32()
     if inline_len > MAX_INLINE_PAYLOAD_BYTES:
         raise ValueError("remote_wire: inline payload exceeds maximum")
@@ -696,7 +704,7 @@ def decode_remote_task_args(data: bytes) -> RemoteTaskArgsWire:
         if sidecar.present:
             assert sidecar.desc is not None
             _validate_desc(sidecar.desc, len(inline_payload), tensor.buffer.address_space)
-    return RemoteTaskArgsWire(tensors, tuple(sidecars), scalars, inline_payload, domains)
+    return RemoteTaskArgsWire(tensors, tuple(sidecars), scalars, inline_payload, domains, refs)
 
 
 def decode_task_payload(data: bytes) -> TaskPayloadWire:

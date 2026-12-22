@@ -24,9 +24,10 @@
 namespace remote_l3 {
 
 // Tasks carry explicit domain identities for target-side context scalar binding.
-// Completions carry explicit L2 drain status. SLR3 v12 uses owner-relative
+// Completions carry explicit L2 drain status. SLR3 uses owner-relative
 // byte offsets for imported windows in both the TASK tensor and its sidecar.
-static constexpr uint32_t PROTOCOL_VERSION = 12;
+// SLR3 v13 carries ordered callable references after domain context bindings.
+static constexpr uint32_t PROTOCOL_VERSION = 13;
 inline constexpr size_t FRAME_HEADER_BYTES = 40;
 static constexpr uint32_t MAX_FRAME_PAYLOAD_BYTES = 16U * 1024U * 1024U;
 static constexpr uint32_t MAX_STRING_BYTES = 1024U;
@@ -195,6 +196,7 @@ struct RemoteTaskArgsWire {
     std::vector<uint64_t> scalars;
     std::vector<uint8_t> inline_payload;
     std::vector<DomainContextBinding> domain_contexts;
+    std::vector<CallableReference> callable_refs;
 };
 
 struct TaskPayloadWire {

@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from _task_interface import _REMOTE_DEVICE_LEASE_RETRY, _ChipRunCancelledBeforeLaunch, _DeviceLeaseReplyPending
 
+from ._callable_args import borrow_arguments
 from ._parent_cancel import ParentCancellation, ParentTaskCancelled, SessionCancellation
 from ._shared_memory import SharedMemoryAttachment
 from .buffer import (
@@ -978,6 +979,8 @@ def _materialize_task_args(  # noqa: PLR0912, PLR0913 -- inline and resident Hos
     does. The returned ``Buffer`` list is the session-scoped backings minted for this task's
     HOST_INLINE payloads. An abandoned Run retains its arguments until the Worker tree stops.
     """
+    if chip_handle is not None and args.callable_refs:
+        raise ValueError("L2 tasks cannot receive handle arguments")
     if len(args.remote_desc) != len(args.tensors):
         raise ValueError("remote TASK descriptor count does not match tensor count")
     chip = None
@@ -2415,7 +2418,16 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                                 ),
                             )
                         else:
-                            with task_scope(task_args) if task_scope is not None else contextlib.nullcontext():
+                            refs = () if terminate_endpoint else task.args.callable_refs
+                            installed = (
+                                {digest: values[-1] for (_, digest), values in inner_handles.items() if values}
+                                if refs
+                                else {}
+                            )
+                            with (
+                                borrow_arguments(inner_worker, task_args, refs, installed),
+                                task_scope(task_args) if task_scope is not None else contextlib.nullcontext(),
+                            ):
                                 inner_worker.run(orch_fn, task_args, task.config)
                     task_returned = True
                     trace_task("execute_returned", header.sequence)

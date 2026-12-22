@@ -523,8 +523,8 @@ private:
     );
     void validate_explicit_deps(RunId run_id, const std::vector<TaskArgs> &args_list) const;
     void validate_worker_eligibility(
-        WorkerType worker_type, size_t args_count, const std::vector<int32_t> &target_worker_ids,
-        const std::vector<std::vector<int32_t>> &eligible_worker_ids
+        WorkerType worker_type, const CallableIdentity &callable, const std::vector<TaskArgs> &args_list,
+        const std::vector<int32_t> &target_worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids
     ) const;
     void validate_remote_sidecars(
         const std::vector<TaskArgs> &args_list, std::vector<RemoteTaskArgsSidecar> &remote_sidecars,

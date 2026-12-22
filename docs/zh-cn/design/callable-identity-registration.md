@@ -24,6 +24,42 @@ with Worker(level=4) as parent:
 
 `init()` 前注册的程序随子树启动一起安装。Local Mailbox 在派生的子进程内取得父节点的引用，再启动下一级。此后在父进程原有的 `child` 对象上新注册的句柄只属于原对象。运行中注册须等所选目标全部确认，才会返回可用句柄。
 
+## 向下级编排传递程序
+
+`TaskArgs.add_handle(h)` 按添加顺序放入一个程序句柄。编排函数用 `args.handle(i)` 按下标取回，句柄、标量和张量各自从 0 编号。提交接口的第一个参数决定本次执行的程序。L2 和 SubWorker 的任务参数只能包含数据。
+
+根节点先检查句柄是否属于自己的树。每向下传递一层，接收方只能使用原授权范围与本次目标子树的交集。交集为空时，发送方拒绝提交。组发时先检查所有成员，再整组提交。接收方可在该范围内继续转交，不能注销借用的句柄。借用随本次编排结束而失效，原注册需保留到运行退役。
+
+示例中，`kernel` 是接收一个标量的仿真芯片程序。L4 只把芯片句柄传给 L3，因此它在 L4 的下标是 1，到 L3 后变为 0。L3 仍用 `scalar(0)` 读取 42。
+
+```python
+def dispatch_l3(orch, args, config):
+    program = args.handle(0)
+    data = TaskArgs()
+    data.add_scalar(args.scalar(0))
+    orch.submit_next_level(program, data, config, worker=0)
+
+
+def dispatch_l4(orch, args, config):
+    request = TaskArgs()
+    request.add_handle(args.handle(1))
+    request.add_scalar(42)
+    orch.submit_next_level(args.handle(0), request, config, worker=0)
+
+
+with Worker(level=4) as root:
+    root.add_worker(Worker(level=3, device_ids=[0], l2_transport="mailbox", platform="a2a3sim"))
+    entry = root.register(dispatch_l3)
+    program = root.register(kernel)
+    root.init()
+    args = TaskArgs()
+    args.add_handle(entry)
+    args.add_handle(program)
+    root.run(dispatch_l4, args)
+```
+
+父节点下发的程序只从接收方为父节点持有的注册中解析。对于本地子节点在派生进程前自行注册的程序，引用同时指定子节点实例和当时取得的那份注册。兄弟节点注册相同程序，或在启动后向原声明追加注册，都不会扩大授权。每个程序在线上传递一个 32 字节的引用。[Direct MPI 示例](../../../examples/workers/l4/vector_add_mpi_direct_l3/main.py) 通过同一套参数接口向远端编排传递程序。
+
 ## 等待任务退役后再注销
 
 整次提交通过 Python 校验后，运行才开始持有所用程序。组发中有一个成员未通过校验，整组都不会占用程序。进入原生提交后，即使调用抛出异常，也可能已有任务发出，需要等运行退役。提前注销最后一份引用会抛出 `RuntimeError`，原句柄仍然有效。

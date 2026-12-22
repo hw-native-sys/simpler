@@ -37,13 +37,9 @@ TENSOR_COUNT = 6
 _REMOTE_GROUP_KEEPALIVE: list[TaskArgs] = []
 
 
-def _digest_from_scalars(args: TaskArgs) -> bytes:
-    return b"".join(int(args.scalar(index)).to_bytes(8, "little") for index in range(4))
-
-
 def _submit_two_chip_group(orch, chip_handle: CallableHandle, args: TaskArgs, cfg: CallConfig) -> list[TaskArgs]:
-    if args.tensor_count() != TENSOR_COUNT or args.scalar_count() != 4:
-        raise ValueError("vector_add_mixed_l3 group task expects six tensors and four digest scalars")
+    if args.tensor_count() != TENSOR_COUNT:
+        raise ValueError("vector_add_mixed_l3 group task expects six tensors")
 
     chip_args0 = TaskArgs()
     chip_args0.add_tensor(args.tensor(0), TensorArgType.INPUT)
@@ -62,9 +58,7 @@ def _submit_two_chip_group(orch, chip_handle: CallableHandle, args: TaskArgs, cf
 
 def remote_l3_group_orch(orch, args: TaskArgs, cfg: CallConfig) -> None:
     """Submit two local chip tasks from the L3 rank."""
-    from simpler.remote_l3_session import get_inner_handle  # noqa: PLC0415
-
-    chip_handle = get_inner_handle(_digest_from_scalars(args).hex())
+    chip_handle = args.handle(0)
     _REMOTE_GROUP_KEEPALIVE[:] = _submit_two_chip_group(orch, chip_handle, args, cfg)
 
 
@@ -105,13 +99,6 @@ def _build_vector_chip_callable(
     return compile_chip_callable_spec(spec, platform, runtime, key, cache_only=cache_only)
 
 
-def _add_digest_scalars(task_args: TaskArgs, digest: bytes) -> None:
-    if len(digest) != 32:
-        raise ValueError("inner chip callable digest must be 32 bytes")
-    for offset in range(0, 32, 8):
-        task_args.add_scalar(int.from_bytes(digest[offset : offset + 8], "little"))
-
-
 def _expected(lhs: float, rhs: float) -> float:
     summed = lhs + rhs
     return (summed + 1.0) * (summed + 2.0) + summed
@@ -120,7 +107,7 @@ def _expected(lhs: float, rhs: float) -> float:
 def _make_group(
     worker: Worker,
     inputs: tuple[tuple[float, float], tuple[float, float]],
-    digest: bytes,
+    chip_handle: CallableHandle,
 ) -> tuple[TaskArgs, list[tuple[Buffer, float]]]:
     args = TaskArgs()
     outputs = []
@@ -133,7 +120,7 @@ def _make_group(
         output = worker.create_buffer(TENSOR_NBYTES)
         args.add_tensor(Tensor(output, shapes=(ELEMENTS,), dtype=DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
         outputs.append((output, _expected(lhs, rhs)))
-    _add_digest_scalars(args, digest)
+    args.add_handle(chip_handle)
     return args, outputs
 
 
@@ -156,8 +143,8 @@ def run(*, platform="a2a3", runtime="tensormap_and_ringbuffer", cache_only=False
         dispatcher = worker.register(RemoteCallable(REMOTE_ORCH_TARGET), workers=[local_worker, remote_worker])
         worker.init()
 
-        local_args, local_outputs = _make_group(worker, ((2.0, 3.0), (4.0, 5.0)), chip_handle.digest)
-        remote_args, remote_outputs = _make_group(worker, ((6.0, 7.0), (8.0, 9.0)), chip_handle.digest)
+        local_args, local_outputs = _make_group(worker, ((2.0, 3.0), (4.0, 5.0)), chip_handle)
+        remote_args, remote_outputs = _make_group(worker, ((6.0, 7.0), (8.0, 9.0)), chip_handle)
 
         def parent_orch(orch, _args, cfg):
             orch.submit_next_level(dispatcher, local_args, cfg, worker=local_worker)

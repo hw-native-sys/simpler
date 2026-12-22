@@ -11,6 +11,7 @@ import struct
 
 import pytest
 from simpler.remote_l3_protocol import (
+    MAX_CALLABLE_REFERENCES,
     MAX_ERROR_BYTES,
     PROTOCOL_VERSION,
     REMOTE_BUFFER_ACCESS_READ,
@@ -48,10 +49,10 @@ def test_hello_rejects_earlier_protocol_versions():
     header = FrameHeader(FrameType.HELLO, 7, 2, 0)
     hello = HelloPayload(7, 2, PROTOCOL_VERSION, "", 0, ReadyState.READY)
     frame = encode_frame(header, encode_hello(hello))
-    assert struct.unpack_from("<I", frame, 4) == (12,)
-    assert struct.unpack_from("<I", decode_frame(frame).payload, 12) == (12,)
+    assert struct.unpack_from("<I", frame, 4) == (13,)
+    assert struct.unpack_from("<I", decode_frame(frame).payload, 12) == (13,)
 
-    for version in (7, 8, 9, 10, 11):
+    for version in (7, 8, 9, 10, 11, 12):
         old_frame = bytearray(frame)
         struct.pack_into("<I", old_frame, 4, version)
         with pytest.raises(ValueError, match="unsupported frame version"):
@@ -73,7 +74,7 @@ def test_control_rejects_reserved_frame_flags():
 def test_task_payload_decode_preserves_scope_stats_config():
     prefix = b"/tmp/remote-scope"
     config = struct.pack("<9iQ", 3, 1, 0, 0, 0, 1, 128, 1, 1, (1 << 64) - 1) + struct.pack("<I", len(prefix)) + prefix
-    args = struct.pack("<IIII", 0, 0, 0, 0)
+    args = struct.pack("<IIIII", 0, 0, 0, 0, 0)
     wire = (b"\xab" * 32) + config + args
 
     payload = decode_task_payload(wire)
@@ -98,6 +99,22 @@ def test_task_payload_decode_preserves_scope_stats_config():
         decode_task_payload((b"\xcd" * 32) + bad_unset_value + args)
 
 
+def test_callable_references_follow_domain_bindings_and_precede_inline_bytes():
+    refs = (bytes(range(32)), b"\x19" * 32, bytes(range(32)))
+    prefix = struct.pack("<IIQQI", 0, 2, 17, 0, 1) + struct.pack("<8sQQII", b"owner123", 7, 2, 0, 1)
+    raw = prefix + struct.pack("<I", len(refs)) + b"".join(refs) + struct.pack("<I", 3) + b"abc"
+    decoded = decode_remote_task_args(raw)
+    assert decoded.scalars == (17, 0)
+    assert decoded.domain_contexts[0].scalar_index == 1
+    assert decoded.callable_refs == refs
+    assert decoded.inline_payload == b"abc"
+
+    with pytest.raises(ValueError, match="truncated callable reference"):
+        decode_remote_task_args(prefix + struct.pack("<I", 1) + refs[0][:-1])
+    with pytest.raises(ValueError, match="too many callable references"):
+        decode_remote_task_args(prefix + struct.pack("<I", MAX_CALLABLE_REFERENCES + 1))
+
+
 @pytest.mark.parametrize("fault", [None, "owner", "rank", "index", "placeholder"])
 def test_domain_context_wire_binds_a_scalar_on_the_target(fault):
     from simpler.remote_l3_session import _materialize_task_args  # noqa: PLC0415
@@ -106,7 +123,7 @@ def test_domain_context_wire_binds_a_scalar_on_the_target(fault):
     raw = (
         struct.pack("<IIQI", 0, 1, int(fault == "placeholder"), 1)
         + struct.pack("<8sQQII", owner, 7, 2, 64 if fault == "rank" else 1, int(fault == "index"))
-        + struct.pack("<I", 0)
+        + struct.pack("<II", 0, 0)
     )
     if fault is not None:
         with pytest.raises(ValueError, match="domain"):

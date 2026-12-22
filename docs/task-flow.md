@@ -34,7 +34,7 @@ Every task flowing through any level carries exactly three pieces of data:
 | Handle | Type | What it is |
 | ------ | ---- | ---------- |
 | `CallableHandle` / `CallableIdentity` | hash digest + kind + namespace | What the target worker should execute; targets resolve the digest to a local slot |
-| `TaskArgs` | user builder class | Self-describing Tensor views + scalars + per-tensor tags (IN/OUT/INOUT/etc.) |
+| `TaskArgs` | user builder class | Tensor views, tags, scalars and callable handles borrowed by nested schedulers |
 | `CallConfig` | small POD | Per-run diagnostics and Calendar PGO mode |
 
 Everything else in the engine is either plumbing (slots, ring, tensormap,
@@ -94,15 +94,11 @@ One user-facing class. Its contents appear in four different physical
 representations across a task's lifetime — these are **phases**, not
 hierarchy levels.
 
-The canonical C++ builder is declared in
-[`task_args_wire.h`](../src/common/task_interface/task_args_wire.h):
-
-```cpp
-using TaskArgs = TaskArgsTpl<Tensor, uint64_t, 0, 0, TensorArgType>;
-```
-
-It stores vectors of `Tensor` records, scalar values, tensor tags, and
-`ExplicitTaskDependency` records. `add_dep` adds a retaining dependency;
+The C++ builder in
+[`task_args_wire.h`](../src/common/task_interface/task_args_wire.h)
+stores vectors of `Tensor` records, scalar values, tensor tags, transfer
+requests, explicit dependencies, CCU bindings and callable references.
+`add_dep` adds a retaining dependency and
 `add_dep_wait` adds an ordering-only dependency. Tensors must be added before
 scalars. `TensorArgType` has five values: `INPUT`, `OUTPUT`, `INOUT`,
 `OUTPUT_EXISTING`, and `NO_DEP`.
@@ -125,69 +121,67 @@ The local mailbox path rejects these remote sidecars.
 | ----- | ---- | -------------- | ---------- | --------- |
 | **① User submit** | `TaskArgs` builder with `Tensor` records | parent heap | user orchestration | Orchestrator |
 | **② Slot storage** | `TaskArgs` inside the task slot | parent heap | Orchestrator | endpoint at dispatch |
-| **③ Dispatch wire (PROCESS only)** | counts, `Tensor` records, scalars | shm mailbox | endpoint blob encoder | child decoder and ImportRegistry |
+| **③ Dispatch wire (PROCESS only)** | counts, `Tensor` records, scalars, optional CCU bindings or callable references | shm mailbox | endpoint blob encoder | child decoder and ImportRegistry |
 | **④ L2 ABI edge** | `ChipStorageTaskArgs` containing `ChipTensor` records | child-owned materialization | child materializer | native chip runtime |
 
 ### Tags and explicit dependencies stay parent-side
 
-Tags drive TensorMap dependency inference, and explicit handles add
-host-graph task edges. Neither is serialized into the dispatch blob or copied
-into the L2 argument POD.
+Tags drive TensorMap dependency inference, and explicit `TaskHandle` dependencies
+add host-graph edges. Both stay at the submitting scheduler. A
+`CallableHandle` added with `TaskArgs.add_handle()` travels to a nested
+scheduler as an opaque 32-byte reference. The receiver resolves it within
+the granted subtree. `args.handle(i)` uses insertion order independently
+of tensor and scalar indices. Chip and CPU SubWorker tasks reject these
+references.
 
-### Blob byte layout (phase ③)
+### Mailbox argument layout
+
+The ordinary header contains two signed 32-bit counts. The extended header
+holds six 32-bit words when CCU bindings or callable references are present.
 
 ```text
-offset 0:            int32 tensor_count = T
-offset 4:            int32 scalar_count = S
-offset 8:            Tensor tensors[T]       // 168 bytes each
-offset 8 + 168T:     uint64_t scalars[S]      // 8 bytes each
-total used:          8 + 168T + 8S
+ordinary header (H = 8)    T, S
+extended header (H = 24)   INT32_MIN, 2, T, S, B, R
+
+offset H                   Tensor tensors[T]           (168 bytes each)
+offset H + 168T            uint64_t scalars[S]          (8 bytes each)
+offset H + 168T + 8S       CcuTaskBinding bindings[B]   (24 bytes each)
+offset H + 168T + 8S + 24B CallableReference refs[R]    (32 bytes each)
 ```
 
-`task_args_blob_size` and `write_blob` use `sizeof(Tensor)`, whose 168-byte
-size is guarded in [`buffer.h`](../src/common/task_interface/buffer.h).
-`read_blob` validates the counts against the available bytes. The blob has no
-outer schema version; each tensor contains a descriptor validated on access.
+The ordinary header implies `B = R = 0`. The extended header requires
+version 2 and at least one nonzero extension count. Each task can carry up
+to 4,096 references, subject to the space left in the 64 KiB request frame.
+`read_blob` checks all counts against the available bytes. Direct MPI uses
+the separate [TASK encoding](direct-mpi/protocol.md#task-payload).
 
 ### TaskArgsView — the interface type
 
-`read_blob` returns a non-owning view over the encoded bytes:
-
-```cpp
-struct TaskArgsView {
-    int32_t tensor_count;
-    int32_t scalar_count;
-    const uint8_t *tensor_bytes;
-    const uint64_t *scalars;
-
-    Tensor tensors(int32_t i) const;
-};
-```
-
-On a 64-bit host the view is 24 bytes. `tensors(i)` bounds-checks the index,
-copies the record to aligned local storage, and validates its descriptor and
-view. The tensor region starts after the 8-byte blob header, so readers must
-not reinterpret it as an aligned `Tensor*`. The referenced storage must remain
-alive while the view is consumed; a staged endpoint owns an immutable frame
-snapshot for that purpose.
+`read_blob` returns a non-owning view of each array. The accessors
+`tensors(i)`, `ccu_binding(i)` and `callable_ref(i)` check the index and
+copy one record. The tensor region can start at either header boundary,
+so readers must use `tensors(i)` to obtain an aligned, validated record.
+The caller keeps the storage alive until the receiver has copied the
+arguments. A staged endpoint owns an immutable frame snapshot.
 
 ### Conversion diagram
 
 ```text
-① TaskArgs (Tensor views, scalars, tags, explicit dependencies)
-     │ Orchestrator consumes tags and explicit dependencies
-     ▼
-② slot.task_args (parent heap)
-     │ write_blob: [int32 T][int32 S][Tensor × T][uint64 × S]
-     ▼
-③ mailbox bytes → child-owned args
-     │ ImportRegistry resolves each descriptor to a consumer-local base
-     │ materialize_task_args builds the chip representation
-     ▼
-④ ChipStorageTaskArgs (ChipTensor records + scalars)
-     │ native run or prepare/launch/poll/finalize lifecycle
-     ▼
-    chip runtime copies host-backed data in or uses owned device memory
+1. TaskArgs (views, scalars, tags, explicit dependencies, handles)
+   | Orchestrator consumes tags and explicit dependencies
+   v
+2. slot.task_args (parent heap)
+   | write_blob copies the header and arrays
+   v
+3. Mailbox bytes -> child-owned arguments
+   |-- Nested scheduler resolves references and can submit child tasks
+   |-- CPU SubWorker maps Host data and calls its function
+   |-- Chip worker resolves each descriptor through ImportRegistry
+   v
+4. ChipStorageTaskArgs (ChipTensor records + scalars)
+   | native run or prepare/launch/poll/finalize lifecycle
+   v
+   Chip runtime copies host-backed data in or uses owned device memory
 ```
 
 A public L2 `Worker.run()` performs the same materialization in its own
@@ -963,8 +957,8 @@ time.
 
 ### Why `TaskArgsView` is just pointers + counts
 
-`read_blob` constructs a non-owning view over the encoded `Tensor` and scalar
-records. Counts allow bounds checks; byte storage plus the copying `tensors(i)`
+`read_blob` constructs a non-owning view over the encoded records.
+Counts allow bounds checks. Byte storage plus the copying `tensors(i)`
 accessor avoids assuming tensor alignment in the mailbox. Native chip execution
 consumes materialized `ChipStorageTaskArgs`, not this view.
 

@@ -550,6 +550,59 @@ If any target fails or times out:
   Close and rebuild the session to recover. A retry cannot release an
   already acknowledged reference a second time.
 
+### Passing programs to nested schedulers
+
+`TaskArgs.add_handle(h)` appends a program that an orchestration can use or
+forward. `args.handle(i)` reads the zero-based index in insertion order.
+Programs, tensors and scalars each start at index zero. The first argument
+to a submit call still selects the program that runs on that hop. L2 and
+SubWorker tasks receive data only.
+
+The root validates arguments against its tree. At each scheduler boundary
+the sender intersects the registration's targets with the destination
+subtree. An empty intersection rejects the submission. A group checks every
+member before dispatch. A receiver can forward a borrowed handle further
+within that subtree. It cannot unregister the borrowed handle or reuse it
+after the invocation. Keep the owning registration live until the run retires.
+
+The example uses a local L3 and a simulator kernel that takes one scalar.
+The L4 forwards only the chip program. The L3 receives it at index zero,
+independently of the scalar at the same index.
+
+```python
+def dispatch_l3(orch, args, config):
+    program = args.handle(0)
+    data = TaskArgs()
+    data.add_scalar(args.scalar(0))
+    orch.submit_next_level(program, data, config, worker=0)
+
+
+def dispatch_l4(orch, args, config):
+    request = TaskArgs()
+    request.add_handle(args.handle(1))
+    request.add_scalar(42)
+    orch.submit_next_level(args.handle(0), request, config, worker=0)
+
+
+with Worker(level=4) as root:
+    root.add_worker(Worker(level=3, device_ids=[0], l2_transport="mailbox", platform="a2a3sim"))
+    entry = root.register(dispatch_l3)
+    program = root.register(kernel)
+    root.init()
+    args = TaskArgs()
+    args.add_handle(entry)
+    args.add_handle(program)
+    root.run(dispatch_l4, args)
+```
+
+The control channel resolves a propagated program through the receiving
+scheduler's parent-owned registrations. A pre-fork local registration
+instead identifies one descendant instance and one acquisition inherited
+at fork. An identical program in a sibling or a later registration on the
+application's copy of a child cannot extend that scope. The wire format
+carries one 32-byte reference per program. The [Direct MPI example](../examples/workers/l4/vector_add_mpi_direct_l3/main.py)
+uses the same argument API for a remote orchestration.
+
 ### Dispatch Contract
 
 Parent-side scheduling requires the handle's `hashid` on the submitted exact

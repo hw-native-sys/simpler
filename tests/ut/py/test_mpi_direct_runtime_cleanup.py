@@ -39,7 +39,7 @@ def test_a2a3_fatal_run_notifies_controller_before_device_close(monkeypatch):
     digest = bytes(32)
     handle = CallableHandle("sha256:" + digest.hex(), "CHIP_CALLABLE", "LOCAL_CHIP")
     # One TASK with the default CallConfig and empty arguments.
-    payload = digest + bytes(struct.calcsize("<9iQI")) + bytes(struct.calcsize("<4I"))
+    payload = digest + bytes(struct.calcsize("<9iQI")) + bytes(struct.calcsize("<5I"))
     task = wire.encode_frame(wire.FrameHeader(wire.FrameType.TASK, 42, 0, 1), payload)
     status = SimpleNamespace(Get_tag=lambda: runtime_mod.COMMAND_REQUEST_TAG)
     incoming = iter([(status, task)])

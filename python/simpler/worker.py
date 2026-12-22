@@ -133,6 +133,7 @@ from _task_interface import (
 
 from . import _log as _simpler_log
 from . import buffer_export as _buffer_export
+from ._callable_args import borrow_arguments, freeze_descendant_handles, retain_root_arguments
 from ._host_exports import HostMemfd
 from ._parent_cancel import RUN_CANCELLATION_ATTEMPTS as _RUN_CANCELLATION_ATTEMPTS
 from ._parent_cancel import MailboxCancellation, ParentCancellation, bind_parent_run
@@ -388,6 +389,7 @@ from .task_interface import (
     _RemoteTaskArgsSidecar,
     _RemoteTensorDesc,
     _RemoteTensorSidecar,
+    _require_data_args,
     _required_remote_access_for_tag,
     _start_host_log_writer,
     _validate_host_control_access,
@@ -2447,7 +2449,7 @@ def _format_exc(prefix: str, exc: BaseException) -> str:
     return f"{prefix}: {type(exc).__name__}: {exc}"
 
 
-def _reexport_args_from_mailbox(buf, worker: Worker) -> TaskArgs:
+def _reexport_args_from_mailbox(buf, worker: Worker) -> tuple[TaskArgs, list[bytes]]:
     """Re-export the mailbox tensor args for an orchestrator (nested L4→L3) child.
 
     Each received ref's backing is re-exported (per-backing, no map, canonical identity preserved), and
@@ -2476,7 +2478,7 @@ def _reexport_args_from_mailbox(buf, worker: Worker) -> TaskArgs:
         )
     for i in range(args.scalar_count()):
         out.add_scalar(args.scalar(i))
-    return out
+    return out, args._callable_refs()
 
 
 # Idle mailbox polls between `getppid()` samples in a forked child. One poll
@@ -5040,10 +5042,13 @@ def _child_worker_loop(
             # Orchestrator (not a compute leaf): re-export each received backing to a local
             # handle H' (per-backing, no map) so the inner orch sees only its own handles;
             # pure forwarding to L2 carries no map cost.
-            args = _reexport_args_from_mailbox(task_buf, inner_worker)
+            args, refs = _reexport_args_from_mailbox(task_buf, inner_worker)
             cfg = _read_config_from_mailbox(task_buf, level_worker=inner_worker)
             cancel_addr = _buffer_field_addr(_entry_buf, _OFF_ENTRY_PEER_CANCEL_REQUESTED)
-            with parent_cancel.task(cancel_addr, inner_worker):
+            with (
+                parent_cancel.task(cancel_addr, inner_worker),
+                borrow_arguments(inner_worker, args, refs, parent_chips),
+            ):
                 inner_worker.run(orch_fn, args, cfg)
         except Exception as e:  # noqa: BLE001
             return 1, _format_exc(f"child_worker level={inner_worker.level}", e)
@@ -5500,6 +5505,7 @@ class _RunResources:
     # releasing, so a Buffer never goes away while a dispatched task still names it.
     touched_identities: set[CanonicalIdentity] = field(default_factory=set)
     callable_digests: set[bytes] = field(default_factory=set)
+    inherited_handle_ids: set[int] = field(default_factory=set)
     uses_nested_chips: bool = False
     uses_nested_subworkers: bool = False
     # Native MPI staging and writeback use these local mappings until fence or tree teardown.
@@ -6595,6 +6601,9 @@ class Worker:
         self._callable_registry: dict[int, Any] = {}
         self._identity_registry: dict[bytes, _CallableIdentityState] = {}
         self._live_handles: dict[int, bytes] = {}
+        self._borrowed_handles: dict[int, int] = {}
+        self._forked_by: Worker | None = None
+        self._inherited_handle_ids: frozenset[int] = frozenset()
         self._owner_id = uuid.uuid4().hex
         self._shm_token: str = ""
         self._shm_tree_tokens: set[str] = set()
@@ -8222,7 +8231,8 @@ class Worker:
             raise TypeError("expected a CallableHandle returned by Worker.register")
         if handle._owner_id != self._owner_id:
             raise KeyError(f"CallableHandle {handle.hashid} does not belong to this Worker")
-        digest = self._live_handles.get(handle._handle_id)
+        token = self._borrowed_handles.get(handle._handle_id, handle._handle_id)
+        digest = self._live_handles.get(token)
         if digest is None or digest != handle.digest:
             raise KeyError(f"CallableHandle {handle.hashid} is not live on this Worker")
         self._require_known_registration_locked(digest)
@@ -9333,6 +9343,8 @@ class Worker:
 
     def _coerce_handle_state(self, handle_or_slot) -> tuple[int, bytes, _CallableIdentityState]:
         if isinstance(handle_or_slot, CallableHandle):
+            if handle_or_slot._handle_id in self._borrowed_handles:
+                raise ValueError("cannot unregister a borrowed CallableHandle")
             state = self._resolve_handle_locked(handle_or_slot)
             if self.level >= 3 and state.ref_count == 1:
                 for run in itertools.chain(self._accepted_run_handles, self._abandoned_run_handles):
@@ -9357,6 +9369,12 @@ class Worker:
                 return False
             with self._registry_lock:
                 handle_id, digest, state = self._coerce_handle_state(handle_or_slot)
+                root = self._forked_by
+                if root is not None and any(
+                    handle_id in run._resources.inherited_handle_ids
+                    for run in (*root._accepted_run_handles, *root._abandoned_run_handles)
+                ):
+                    raise RuntimeError("CallableHandle is retained by an unretired run")
                 if state.target_namespace == "REMOTE_TASK_DISPATCHER":
                     if digest in self._pending_remote_unregister_hashids:
                         raise KeyError("UNREGISTER_TOMBSTONE_ACTIVE: remote callable handle already pending unregister")
@@ -10440,6 +10458,7 @@ class Worker:
             )
             self._nested_subworker_targets = frozenset(self._nested_mpi_subworker_parents())
         for inner_worker in self._next_level_workers:
+            freeze_descendant_handles(self, inner_worker)
             inner_worker._freeze_subtree_device_endpoint_identities()
         for idx, inner_worker in enumerate(self._next_level_workers):
             worker_id = self._next_level_worker_ids[idx]
@@ -17550,6 +17569,7 @@ class Worker:
         snapshot_only: bool = False,
     ):
         """Snapshot and reserve call values before native execution or queue handoff."""
+        _require_data_args(args)
         sidecar = _remote_sidecar_for(args) if isinstance(args, TaskArgs) else None
         if sidecar is not None and sidecar.domain_contexts:
             raise ValueError("domain context arguments must be bound by the submitting L3")
@@ -17912,6 +17932,7 @@ class Worker:
         self._building_run_resources = resources
         try:
             self._retain_native_domains(resources)
+            retain_root_arguments(self, args)
             self._acquire_l3_host_args(run_id, resources, host_args, mappings, mpi_maps)
             self._orch._scope_begin()
             scope_open = True

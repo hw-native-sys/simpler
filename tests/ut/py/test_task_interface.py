@@ -1931,7 +1931,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
 
         prefix = b"/tmp/remote-scope"
         config = struct.pack("<9iQ", 3, 1, 0, 0, 0, 1, 128, 1, 1, 0) + struct.pack("<I", len(prefix)) + prefix
-        args = struct.pack("<IIII", 0, 0, 0, 0)
+        args = struct.pack("<IIIII", 0, 0, 0, 0, 0)
         wire = (b"\xab" * 32) + config + args
 
         payload = decode_task_payload(wire)

@@ -74,7 +74,7 @@ def test_task_completed_runs_after_drain_before_completion(monkeypatch, failure)
         "decode_task_payload",
         lambda data: SimpleNamespace(
             callable_digest=digest,
-            args=None,
+            args=SimpleNamespace(callable_refs=()),
             config=CallConfig(),
         ),
     )
