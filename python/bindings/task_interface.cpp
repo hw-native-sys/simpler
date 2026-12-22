@@ -3608,6 +3608,7 @@ NB_MODULE(_task_interface, m) {
     nb::class_<TaskArgs>(m, "TaskArgs", nb::is_weak_referenceable())
         .def(nb::init<>())
         .def("_with_scalar_values", &TaskArgs::with_scalar_values, nb::arg("values"))
+        .def("_validate_mpi_subworker", &RemoteL3Endpoint::validate_sub_task_args)
         .def(
             "_with_storage_references",
             [](const TaskArgs &self, const nb::dict &references) {

@@ -27,8 +27,9 @@ from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_PAYLOAD_BYTES
 from .task_interface import MAX_WIRE_TENSOR_DIMS, CallConfig, DataType, TensorArgType, TensorTransfer
 
 # Tasks carry explicit domain identities for target-side context scalar binding.
-# SLR3 v11 requires an explicit L2 drain status in task completions.
-PROTOCOL_VERSION = 11
+# Completions carry explicit L2 drain status. SLR3 v12 uses owner-relative
+# byte offsets for imported windows in both the TASK tensor and its sidecar.
+PROTOCOL_VERSION = 12
 MAX_STRING_BYTES = 1024
 MAX_ERROR_BYTES = 4096
 L2_DRAINING = 2  # COMPLETION error code from a draining Region provider.

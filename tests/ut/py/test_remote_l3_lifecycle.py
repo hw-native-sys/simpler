@@ -20,6 +20,7 @@ from simpler import global_comm_domain as domain_wire
 from simpler import remote_l3_protocol as wire
 from simpler import remote_l3_session
 from simpler._parent_cancel import SessionCancellation, bind_parent_run
+from simpler._shared_memory import SharedMemoryAttachment
 from simpler.buffer import (
     BackendKind,
     Buffer,
@@ -388,6 +389,51 @@ def test_inline_backings_close_independently_after_the_run_releases_its_args(mon
             second.close.assert_called_once_with()
     first.close.assert_called_once_with()
     second.close.assert_called_once_with()
+
+
+def test_abandoned_child_keeps_import_mapping_until_native_teardown():
+    with contextlib.closing(create_host_shared_buffer(8, mint_owner_instance_id(), 1)) as owner:
+        assert owner.shm is not None
+        name = owner.shm.name
+        export = wire.ExportBufferResult(
+            0,
+            1,
+            1,
+            wire.RemoteAddressSpace.REMOTE_WINDOW,
+            2,
+            4,
+            1,
+            0,
+            1,
+            0,
+            3,
+            wire.DIRECT_MPI_TRANSPORT_PROFILE,
+            name.encode(),
+        )
+        with contextlib.closing(SharedMemoryAttachment.from_name(name)) as mapping:
+            with Worker(level=3, num_sub_workers=0) as worker:
+                native = Mock()
+                worker._worker = native
+                worker._lifecycle = _Lifecycle.READY
+                wire_window = remote_l3_session._import_wire_buffer(wire.ImportBufferRequest(1, 1, export), mapping)
+                window = remote_l3_session._register_mpi_host_window(worker, wire_window, mapping, 7, 0)
+                entry = remote_l3_session._RemoteBufferEntry(
+                    mapping, 4, 1, export.address_space, owner=worker, offset=2, wire=window
+                )
+                run = RunHandle(worker, 1, ())
+                run._resources.touched_identities.add(window.identity)
+                worker._abandoned_run_handles.append(run)
+                with pytest.raises(RuntimeError, match="abandoned run"):
+                    entry.close()
+                assert mapping.buf is not None
+
+                def drain():
+                    assert mapping.buf is not None
+
+                native.close.side_effect = drain
+            native.close.assert_called_once()
+            assert mapping.buf is None
+            assert not worker._mpi_host_windows
 
 
 def _bare_l3_worker():

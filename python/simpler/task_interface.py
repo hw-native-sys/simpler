@@ -504,7 +504,7 @@ class RemoteBufferHandle:
 
     def _tensor_descriptor(self, offset: int, nbytes: int) -> _RemoteTensorDesc:
         """Describe a slice with an offset relative to this allocation or mapping."""
-        if offset < 0 or nbytes < 0 or (self.nbytes and offset + nbytes > self.nbytes):
+        if offset < 0 or nbytes < 0 or offset + nbytes > self.nbytes:
             raise ValueError("remote tensor descriptor exceeds its buffer")
         return _RemoteTensorDesc(
             address_space=self.address_space,
@@ -856,12 +856,15 @@ class RemoteTensorRef:
             raise ValueError("RemoteTensorRef.nbytes must be non-negative")
         if nbytes < view_nbytes:
             raise ValueError("RemoteTensorRef.nbytes is smaller than the tensor view extent")
+        element_size = int(get_element_size(self.dtype))
+        if self.offset % element_size or (self.handle._offset + self.offset) % element_size:
+            raise ValueError("RemoteTensorRef offset must be aligned within both the window and the allocation")
         if self.handle.address_space == RemoteAddressSpace.HOST_INLINE:
             if len(payload) != nbytes:
                 raise ValueError("HOST_INLINE payload length must match RemoteTensorRef.nbytes")
         elif payload:
             raise ValueError("inline_payload is only valid for HOST_INLINE RemoteTensorRef")
-        if self.handle.nbytes and self.offset + nbytes > self.handle.nbytes:
+        if self.offset + nbytes > self.handle.nbytes:
             raise ValueError("RemoteTensorRef range exceeds RemoteBufferHandle.nbytes")
         if self.handle.released:
             raise ValueError("RemoteTensorRef cannot reference a released RemoteBufferHandle")
@@ -958,16 +961,15 @@ def _task_args_add_tensor(
         placeholder = remote_sidecar_tensor(
             shapes=tuple(int(s) for s in tensor.shape),
             dtype=int(tensor.dtype.value),
-            # A remote placeholder is still a normal Tensor record on the wire: its descriptor
-            # spans the complete handle backing, while the sidecar records this view's nbytes.
-            nbytes=int(handle.nbytes),
+            # Overlap checks compare all imports of the same allocation in owner coordinates.
+            nbytes=handle._offset + handle.nbytes,
             owner_worker_id=0 if inline else int(handle.owner_worker_id),
             buffer_id=0 if inline else int(handle._buffer_id),
             generation=0 if inline else int(handle._generation),
             address_space=(
                 AddressSpace.DEVICE if handle.address_space == RemoteAddressSpace.REMOTE_DEVICE else AddressSpace.HOST
             ),
-            byte_offset=int(tensor.offset),
+            byte_offset=handle._offset + tensor.offset,
         )
         _TASK_ARGS_ADD_TENSOR(self, placeholder, tag, transfer=transfer)
         storage.sidecars.append(_sidecar_from_ref(storage, tensor))
@@ -1130,7 +1132,8 @@ def _validate_remote_sidecar_access(args: TaskArgs, remote_sidecar: _RemoteTaskA
                 raise TypeError(f"remote tensor {idx} sidecar handle must be a RemoteBufferHandle")
             if handle.released:
                 raise ValueError(f"remote tensor {idx} references a released RemoteBufferHandle")
-            if desc != handle._tensor_descriptor(desc.offset - handle._offset, desc.nbytes):
+            tensor = args.tensor(idx)
+            if desc != handle._tensor_descriptor(tensor.byte_offset - handle._offset, desc.nbytes):
                 raise ValueError(f"remote tensor {idx} descriptor differs from its buffer")
             granted = int(handle.access_flags)
         if required & ~granted:

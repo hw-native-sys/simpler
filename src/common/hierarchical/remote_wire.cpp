@@ -324,6 +324,7 @@ std::vector<HostStagingRange> plan_host_staging(
     bool local_host
 ) {
     std::vector<HostStagingRange> ranges;
+    const bool has_storage_references = args.has_storage_references();
     size_t inline_size = sidecar.inline_payload.size();
     size_t ordinary_size = 0;
     for (int32_t i = 0; i < args.tensor_count(); ++i) {
@@ -390,9 +391,12 @@ std::vector<HostStagingRange> plan_host_staging(
         const auto address = static_cast<uintptr_t>(base + ref.byte_offset);
         for (size_t j = 0; j < index && !ranges.empty(); ++j) {
             const auto &other = ranges[j];
-            if (!other.size || other.fd >= 0 || !(writes || other.writes) || address >= other.address + other.size ||
-                other.address >= address + size)
-                continue;
+            if (!other.size || other.fd >= 0 || !(writes || other.writes)) continue;
+            // Separate mappings of one Host window can have disjoint virtual addresses.
+            const bool overlap = (address < other.address + other.size && other.address < address + size) ||
+                                 (has_storage_references &&
+                                  tensors_overlap(args.storage_view(i), args.storage_view(static_cast<int32_t>(j))));
+            if (!overlap) continue;
             // HBG snapshots H2D inputs before Host orchestration. A NONE writer may
             // update the same storage without affecting that device snapshot.
             const auto prev = args.transfer(static_cast<int32_t>(j));
@@ -536,9 +540,9 @@ CallConfig decode_call_config(const uint8_t *data, size_t size, size_t &offset) 
 //
 // A remote TASK argument carries no local backing — the authoritative descriptor of its backing is
 // the per-argument RemoteTensorDesc sidecar — so the only backend this wire accepts is
-// REMOTE_SIDECAR, in both directions. The Tensor record still follows the ordinary local ABI:
-// descriptor.nbytes is the whole backing and byte_offset is the view origin. The sidecar carries
-// the transport locator for the same view and is checked against the decoded Tensor by the session.
+// REMOTE_SIDECAR, in both directions. For an imported window, descriptor.nbytes is the exclusive
+// end of the window and byte_offset is the view origin, both measured from the owner's allocation.
+// The session checks the decoded Tensor against the sidecar and the live mapping.
 std::vector<uint8_t> encode_tensor(const Tensor &tensor) {
     const BufferDescriptor &desc = tensor.buffer;
     ensure(

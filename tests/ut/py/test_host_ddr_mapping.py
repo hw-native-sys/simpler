@@ -348,7 +348,7 @@ def test_unregister_failure_retains_owner_for_retry(mapped_worker):
         mapped_worker.release_buffer(buffer)
     assert not buffer.closed
     assert buffer.shm is not None
-    assert buffer.identity.buffer_id in mapped_worker._buffers
+    assert buffer.identity in mapped_worker._buffers
     assert mapped_worker._chip_import_registry.host_mappings in _live_registries
     mapped_worker._chip_worker._unmap_host_ddr.side_effect = None
     mapped_worker.release_buffer(buffer)
@@ -731,7 +731,7 @@ def test_partial_registration_rolls_back_all_new_tables(mapped_worker, cleanup_f
     assert chip._unmap_host_ddr.call_count == 2
     for table in tables:
         assert not table.closed
-        assert table.identity.buffer_id in mapped_worker._buffers
+        assert table.identity in mapped_worker._buffers
     if cleanup_fails:
         assert len(registry._records) == 2
         with pytest.raises(ValueError, match="closing"):
