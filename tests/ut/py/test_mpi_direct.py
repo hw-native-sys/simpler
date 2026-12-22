@@ -32,10 +32,10 @@ from unittest.mock import Mock, call
 import pytest
 import simpler.mpi_direct_runtime as runtime_mod
 import simpler.mpi_direct_supervisor as supervisor_mod
+from simpler import WorkerSpec, remote_l3_session
 from simpler import mpi_direct_protocol as protocol_mod
 from simpler import mpi_direct_worker_launch as worker_launch_mod
 from simpler import remote_l3_protocol as wire
-from simpler import remote_l3_session
 from simpler.mpi_direct_cleanup import MpiDirectCleanupLedger, MpiDirectCleanupReport
 from simpler.mpi_direct_protocol import MPI_DIRECT_STARTUP_TOKEN_ENV, MpiDirectTag
 from simpler.mpi_direct_runtime import _pre_mpi_gate
@@ -294,11 +294,14 @@ def test_direct_mpi_profiles_without_native_extension():
 
 
 @pytest.mark.parametrize("platform, profile", [("a5", "a5-fabric-v1"), ("a5sim", "sim")])
-@pytest.mark.parametrize("placement", ["l3", "l4", "inferred"])
+@pytest.mark.parametrize("placement", ["l3", "l4", "inferred", "spec"])
 def test_a5_direct_mpi_comm_profile_before_init(platform, profile, placement):
     options: dict[str, Any]
     if placement == "l3":
         options = dict(level=3, platform=platform, device_ids=[0], l2_transport="mpi")
+    elif placement == "spec":
+        spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])
+        options = dict(spec=spec, platform=platform, transport="mpi")
     else:
         child: dict[str, Any] = {"device_ids": [0]}
         options = dict(level=4, deployment={"children": [child]})
