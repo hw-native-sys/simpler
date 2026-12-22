@@ -161,3 +161,61 @@ domain on each run and retain uploaded metadata through completion. Without
 authorization the binding fails before launch. See the peer-table, discontiguous
 region and whole-record checks in
 [test_dynamic_sources.py](../../../tests/st/wse/host_build_graph/shared_sync/test_dynamic_sources.py).
+
+## Prepare a peer table in each consumer's SRAM
+
+Use [prepare_sram_peers](../../../tests/st/wse/host_build_graph/dsv41/common/peer_binding.py)
+inside the program's [SRAM initialization batch](sram.md#initialize-local-sram-before-submission).
+Pass nonempty, ordered collections of contiguous views from that binding.
+Source order defines logical rank, including repeated sources. Each consumer
+gets a complete table. The helper checks physical Device, Core, window identity
+and byte extent through each consumer Device's native mapping. An unreachable
+source fails preparation before any transfer. This path reserves no GM table,
+transport or publication slots and submits no device tasks.
+
+This example places a borrowed input, a future output and a consumer arena
+on three Cores of one Device. The consumer reads two entries at byte offset
+128. For cross-Device reads, all participating Devices must share a memory
+domain. The [peer table tests](../../../tests/st/wse/host_build_graph/shared_sync/test_sram_peers.py)
+select `shared_domain_profile` for those cases.
+
+```python
+from simpler.task_interface import DataType
+from simpler.wse import SramBinding
+from tests.st.wse.host_build_graph.dsv41.common.peer_binding import prepare_sram_peers
+
+with SramBinding(worker) as binding:
+    live = binding.input(input_tensor, child=0, core=2)
+    partial = binding.output(
+        result.tensor((32,), DataType.FLOAT32), child=0, core=6, address=result
+    )
+    slot = arena + 128
+    target = binding.view(slot.tensor((96,), DataType.UINT8), child=0, core=3, address=slot)
+    peers = prepare_sram_peers(binding, name="partials", sources=(live, partial), targets=(target,))
+    (table,) = peers.endpoints
+```
+
+Pass each target as a neutral, writable, 8-byte-aligned UINT8 view from
+`binding.view`. The helper registers the table prefix as an initialized
+input. Only the first `40 * len(sources)` bytes are initialized and
+returned as a flat Tensor in target order. This prefix must be disjoint
+from every source in the table. The example leaves the last 16 bytes available.
+The little-endian [Endpoint](../../../tests/st/wse/host_build_graph/dsv41/common/peer_binding.h)
+holds the actual SRAM address, zero publication address, logical byte count,
+physical Device, Core, visibility flag 1 and reserved word 0. It has no stride
+field. Split a gapped input into contiguous spans before encoding it.
+
+Preparation reads only source metadata. Declare a static source with
+`binding.input(source, data=payload)` in the same batch. The helper uses
+`binding.indirect_input` to keep allocations alive. Callers declare the
+roles of the source ranges and pass the returned table to the native
+consumer. On every `binding.launch(root)`, the binding revalidates
+the original allocations and retains the indirect sources and tables through
+Run cleanup. The application must order producer completion, every reader
+and the next overwrite. Express dependencies on Kernel invocations and use
+same-domain Group synchronization for cross-Device readiness and acknowledgement.
+
+Keep the table intact across replays. Before changing membership, layout or
+allocations, wait for every reader, close the old binding and prepare fresh
+tables. Reallocating at the same address changes the allocation identity.
+If initialization fails, discard the binding and repeat the entire batch.
