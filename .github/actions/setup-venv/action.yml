@@ -53,9 +53,29 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Stage CPU Torch and pinned MPI wheels in job-local storage
+      id: stage
+      if: inputs.source-cann == 'true' && contains(inputs.packages, 'build.targets=build_package_a2a3 ')
+      shell: bash
+      env:
+        DIRECT_MPI: ${{ inputs.direct-mpi }}
+      run: |
+        root=$(mktemp -d "$RUNNER_TEMP/a2a3-deps.XXXXXXXX")
+        echo "root=$root" >> "$GITHUB_OUTPUT"
+        python3 -m venv "$root/bootstrap"
+        python="$root/bootstrap/bin/python"
+        time "$python" -m pip install --no-deps --only-binary=:all: --target "$root/site" \
+          --index-url https://mirrors.nju.edu.cn/pytorch/whl/cpu 'torch==2.7.1+cpu'
+        du -sh "$root/site"
+        if [ "$DIRECT_MPI" = "true" ]; then
+          time "$python" -m pip download --only-binary=:all: --dest "$root/mpi" -r tools/ci/direct-mpi-requirements.txt
+          du -h "$root/mpi"/*.whl
+        fi
+
     - name: Create venv and install dependencies
       shell: bash
       env:
+        STAGED_DEPS: ${{ steps.stage.outputs.root }}
         BUILD_PACKAGES: ${{ inputs.build-packages }}
         PACKAGES: ${{ inputs.packages }}
         CANN_ENV: ${{ inputs.cann-env }}
@@ -85,6 +105,10 @@ runs:
 
         python3 -m venv "${VENV_ARGS[@]}" .venv
         source .venv/bin/activate
+        if [ -n "$STAGED_DEPS" ]; then
+          site=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          printf '%s/site\n' "$STAGED_DEPS" > "$site/runner-torch.pth"
+        fi
         pip install --upgrade pip
         if [ "${{ inputs.install-torch }}" = "true" ]; then
           pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -95,7 +119,11 @@ runs:
         MPI_BUILD_ARGS=()
         if [ "${{ inputs.direct-mpi }}" = "true" ]; then
           # Install into this venv even if the runner exposes a system MPI package.
-          pip install --ignore-installed --only-binary=:all: -r tools/ci/direct-mpi-requirements.txt
+          mpi_source=()
+          if [ -n "$STAGED_DEPS" ]; then
+            mpi_source=(--no-index --find-links "$STAGED_DEPS/mpi")
+          fi
+          time pip install "${mpi_source[@]}" --ignore-installed --only-binary=:all: -r tools/ci/direct-mpi-requirements.txt
           export LD_LIBRARY_PATH="$VIRTUAL_ENV/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           MPI_BUILD_ARGS=(--config-settings="cmake.define.MPI_CXX_COMPILER=$VIRTUAL_ENV/bin/mpicxx")
         fi
@@ -107,3 +135,22 @@ runs:
           echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
           printf 'LD_LIBRARY_PATH=%s\n' "$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
         fi
+
+    - name: Verify that the venv uses the staged CPU Torch
+      if: steps.stage.outputs.root != ''
+      shell: bash
+      env:
+        STAGED_DEPS: ${{ steps.stage.outputs.root }}
+        TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+      run: |
+        du -sh .venv
+        .venv/bin/python - <<'PY'
+        import os
+        from pathlib import Path
+        import torch
+
+        print("Torch", torch.__version__, "CUDA build", torch.version.cuda)
+        assert torch.__version__ == "2.7.1+cpu" and torch.version.cuda is None
+        assert Path(torch.__file__).resolve().is_relative_to(Path(os.environ["STAGED_DEPS"]).resolve() / "site")
+        assert torch.arange(4, device="cpu").sum().item() == 6
+        PY
