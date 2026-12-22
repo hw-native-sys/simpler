@@ -16,6 +16,7 @@ from ..common.deployment import LI_GROUPS, core_lists, require_die
 from ..operators.hc_qa.kernels.orchestration.layout import FIELDS
 from ..operators.retrieval.kernels.orchestration.layout import partition
 from .l0_swa.kernels.orchestration.deploy import index_projection
+from .sources import layer_sources
 
 
 def _active(scan_plan, options, q_placement):
@@ -34,7 +35,7 @@ def _active(scan_plan, options, q_placement):
         raise ValueError("Indexer requires the matching Scan plan for this eight-token batch")
     for t, group in enumerate(LI_GROUPS):
         visible = (start + t + 1) // options["index_ratio"]
-        spans = partition(visible, rescan=options.get("layer") == 24)
+        spans = partition(visible, rescan=layer_sources(options.get("layer", 0))[0] == "c1_reindex")
         for s, (owner, site, n) in enumerate(zip(group, scan_plan.sites[t], scan_plan.rows[t], strict=True)):
             child, core = site
             if (

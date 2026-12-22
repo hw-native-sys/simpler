@@ -36,7 +36,8 @@ tail(orchestration::Composition &graph, const ChipTaskArgs &root, const orchestr
 #endif
 }
 
-inline void deploy(orchestration::Composition &graph, const ChipTaskArgs &root) {
+inline orchestration::Tasks
+deploy(orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &dependencies = {}) {
     auto front = paged_bindings::front(root);
     auto hc = mla_prolog::bindings::hc(front->value);
     auto qa = mla_prolog::bindings::qa(front->value);
@@ -46,8 +47,8 @@ inline void deploy(orchestration::Composition &graph, const ChipTaskArgs &root) 
     auto qr = mla_prolog::bindings::qr(front->value);
     auto query = mla_prolog::bindings::query(front->value);
     const auto ready = mla_prolog::deploy(
-        graph, {hc->value, qa->value, qkv->value, cache->value, hidden->value, qr->value, query->value}
+        graph, {hc->value, qa->value, qkv->value, cache->value, hidden->value, qr->value, query->value}, dependencies
     );
-    tail(graph, root, ready);
+    return tail(graph, root, ready);
 }
 }  // namespace dsv41::paged_layer

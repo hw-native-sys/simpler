@@ -40,10 +40,14 @@ def _available_bytes(worker, window):
     return largest // 128 * 128
 
 
-def allocate_workspaces(batch, *stages):
-    """Finalize per-Core workspace after all stages have allocated their I/O."""
+def allocate_workspaces(batch, *stages, bytes_per_stage=None):
+    """Split free SRAM by default, or reserve a fixed share for each stage in a multi-layer batch."""
     from simpler.task_interface import DataType  # noqa: PLC0415
 
+    if bytes_per_stage is not None and (
+        type(bytes_per_stage) is not int or bytes_per_stage <= 0 or bytes_per_stage % 128
+    ):
+        raise ValueError("workspace share must be a positive multiple of 128 bytes")
     requests = {}
     for stage in stages:
         if stage["batch"] is not batch or "workspace" in stage:
@@ -61,6 +65,9 @@ def allocate_workspaces(batch, *stages):
     for child, memory, cores in zip(children, memories, rows, strict=True):
         counts = []
         for core in cores:
+            if bytes_per_stage is not None:
+                counts.append(bytes_per_stage * len(requests[child][core]))
+                continue
             size = _available_bytes(batch.worker, memory.get_base_addr(coreid=core))
             if size < 128 * len(requests[child][core]):
                 raise MemoryError(f"No aligned workspace on child {child}, Core {core}")

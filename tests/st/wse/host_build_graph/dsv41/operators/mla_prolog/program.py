@@ -32,7 +32,18 @@ def prepare(worker, inputs, *, batch=None, pending_x=False, **kwargs):
     front.update(inputs.get("resident") or {})
     if pending_x and batch is None:
         raise ValueError("pending HC residual requires a layer batch")
-    _, deps = hc_qa.bind_resident_inputs(front)
+    previous = inputs.get("previous_layer")
+    if previous is None:
+        _, deps = hc_qa.bind_resident_inputs(front)
+    else:
+        if batch is None or previous.batch is not batch or previous.worker is not worker:
+            raise ValueError("pending residual must come from the same layer batch")
+        for name in ("x", "pre_mix"):
+            if front[name]["completion"] is not previous or any(
+                a is not b for a, b in zip(front[name]["endpoints"], previous.outputs[name], strict=True)
+            ):
+                raise ValueError("pending HC inputs differ from the preceding layer")
+        deps = ()
     front = hc_qa.encode_inputs(front, pending_x=pending_x)
     options = inputs["options"]
     q, kv, rotation = window_qkv.capture_projection_inputs(options)

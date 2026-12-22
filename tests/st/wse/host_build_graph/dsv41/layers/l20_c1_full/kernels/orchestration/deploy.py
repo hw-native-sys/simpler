@@ -26,6 +26,7 @@ from ....l2_c2_full.kernels.orchestration import cache_producers
 from ....l2_c2_full.kernels.orchestration.backbone import prepare_front, prepare_tail
 from ....l2_c2_full.kernels.orchestration.deploy import _cache_sizes, _fixed_operands
 from ....l3_c2_reuse.kernels.orchestration.deploy import prepare_attention
+from ....sources import layer_sources
 from ...index_inputs import validate_inputs
 
 MIB = 1024 * 1024
@@ -53,7 +54,7 @@ def positions(inputs):
     if opts["index_ratio"] != 1 or type(start) is not int or not 0 <= start <= 131072 - 8:
         raise ValueError("invalid C1 history position")
     sites = tuple(tuple(divmod(owner, 30) for owner in group) for group in LI_GROUPS)
-    rescan = opts["layer"] == 24
+    rescan = layer_sources(opts["layer"])[0] == "c1_reindex"
     rows = tuple(tuple(f.rows for f in partition(start + t + 1, rescan=rescan)) for t in range(8))
     return Layout(start, sites, rows, tuple(group[0] for group in sites), frozenset((0, i) for i in range(8)))
 
@@ -172,7 +173,13 @@ def prepare(binding, inputs, *, sources, offsets, pool_offset):
 def prepare_rescan(binding, inputs, fields, sparse):
     layout, front = start_front(binding, inputs)
     batch = binding.batch
-    if "index_cache" in fields:
+    if "candidate_scan" in fields:
+        operands = list(fields["index_cache"]["split_pages"]["pending"].values())
+        for ep in fields["cand_pool"].values():
+            tensor = ep.tensor(shapes=(1, 2049), dtype=DataType.INT32)
+            operands.append(batch.view(tensor, child=ep.child, core=ep.core, address=ep.address))
+        binding.bindings.bind_operands(batch, operands)
+    elif "index_cache" in fields:
         operands = []
         for ep in fields["cand_pool"].values():
             operands.append(ep.protected_input(batch, shapes=(1, 2049), dtype=DataType.INT32))

@@ -111,7 +111,7 @@ def _prepare(binding, inputs, sources, placement):
         front=front,
         projection=index_projection(inputs),
         sources=sources,
-        cache_offsets=edge.CACHE_OFFSETS,
+        cache_offsets={k: binding.offset(k, v) for k, v in edge.CACHE_OFFSETS.items()},
         pool_offset=edge.pool_offset(inputs),
         groups=(3, 0),
     )

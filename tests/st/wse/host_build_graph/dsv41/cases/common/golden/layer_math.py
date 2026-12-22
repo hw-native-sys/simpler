@@ -189,7 +189,7 @@ def evaluate(inputs):
             ids = [np.arange((cfg["index_start"] + t + 1) // cfg["index_ratio"], dtype="<i4") for t in range(8)]
         else:
             pool = inputs.incoming["pool"]
-            if layer == 24:
+            if family == "c1_reindex":
                 candidates = inputs.incoming["candidates"]
                 lengths = inputs.incoming["lengths"]
                 ids = [
@@ -537,7 +537,8 @@ def evaluate_recipes(inputs, *, a5_mla=False, a5_mhc=False, wse_mhc=False, obser
     layer = cfg["layer"]
     cache_dir = Path(cfg.get("rotated_cache_by_layer", {}).get(str(layer), cfg["cache_capture"]))
     x, pre, fn, gamma, scale, bias, w, ws = inputs.front[0]
-    reuse = layer_sources(layer)[0] == "c2_reuse"
+    family, _, _ = layer_sources(layer)
+    reuse = family == "c2_reuse"
     mix = _recipes_hc_pre_rms(x, pre, fn, gamma, scale, bias, a5_mhc=a5_mhc)
     encoded = mx_decode(*quantize(mix["norm"], "ocp_e4m3")).astype(np.float64)
     qa = bf16((encoded @ mx_decode(w, ws).astype(np.float64).T).astype(np.float32))
@@ -555,7 +556,7 @@ def evaluate_recipes(inputs, *, a5_mla=False, a5_mhc=False, wse_mhc=False, obser
     visible = inputs.attention["visible"]
     table = inputs.attention["table"]
     sink = inputs.attention["sink"]
-    if layer_sources(layer)[0] in ("c2_full", "c1_full"):
+    if family in ("c2_full", "c1_full"):
         updated = _recipes_source_cache(cfg, mix["norm"], inputs.attention, inputs.index, observations)
         outputs.update(updated)
         pool = updated["pool"]
@@ -572,7 +573,7 @@ def evaluate_recipes(inputs, *, a5_mla=False, a5_mhc=False, wse_mhc=False, obser
         )
     else:
         pool = inputs.incoming["pool"]
-        if layer == 24:
+        if family == "c1_reindex":
             ids = _recipes_select_ids(
                 cfg,
                 qr,
@@ -615,7 +616,7 @@ def evaluate_recipes(inputs, *, a5_mla=False, a5_mhc=False, wse_mhc=False, obser
     gw, bias = inputs.gate
     choices, weights = select_from_logits(bf16(hidden) @ bf16(gw).T, bias, upstream=True)
     outputs.update(choices=choices, weights=weights, dispatch_input=hidden, post_z=z, ffn_coeff=post["coefficients"])
-    if layer in (20, 24):
+    if family in ("c1_full", "c1_reindex"):
         if observations is not None:
             observations.update(
                 attn_coefficients=coeff,
@@ -897,7 +898,8 @@ def layer_reference(inp, *, a5_mla=False, a5_mhc=False, wse_mhc=False, observati
             shards = engram_y.reshape(engram_golden.OWNERS, *x.shape[:2], engram_golden.SHARD)
             residual = shards.transpose(1, 2, 0, 3).reshape(x.shape)
         inp = replace(inp, front=((residual, *operands[1:]), qr_gamma))
-    if layer in (20, 24) or layer_sources(layer)[0] in ("c2_full", "c2_reuse"):
+    family, _, _ = layer_sources(layer)
+    if family in ("c2_full", "c2_reuse", "c1_full", "c1_reindex"):
         result = evaluate_recipes(
             inp,
             a5_mla=a5_mla,
@@ -907,7 +909,7 @@ def layer_reference(inp, *, a5_mla=False, a5_mhc=False, wse_mhc=False, observati
         )
     else:
         result = evaluate(inp)
-    if layer_sources(layer)[0] == "c2_reuse":
+    if family == "c2_reuse":
         result.update(
             evaluate_experts(inp, result["dispatch_input"], result["choices"], result["weights"], projection_bf16=True)
         )
