@@ -6873,6 +6873,7 @@ class Worker:
         self._next_level_pids: list[int] = []
         self._mpi_direct_session: _MpiDirectSessionRuntime | None = None
         self._mpi_direct_worker_ids: list[int] = []
+        self._mpi_direct_chip_ids: frozenset[int] = frozenset()
         self._mpi_host_links: dict[int, socket.socket] = {}
         self._mpi_host_leaf = False
         self._next_level_worker_id_count: int = 0
@@ -7160,6 +7161,7 @@ class Worker:
             )
         self._next_level_worker_id_count = first_id
         self._mpi_direct_worker_ids = [self._allocate_next_level_worker_id() for _ in specs]
+        self._mpi_direct_chip_ids = frozenset(spec.worker_id for spec in specs if spec.level == 2)
         self._mpi_direct_session = _MpiDirectSessionRuntime(
             topology, session_id, hub, parent_rank, start_progress, job_failed
         )
@@ -12323,6 +12325,7 @@ class Worker:
                             ),
                             buffers=command.buffers,
                             contexts=state.contexts,
+                            _domain_ranks={worker: ctx.domain_rank for worker, ctx in state.contexts.items()},
                             attachments=command.attachments,
                             domain_id=command.domain_id,
                             generation=command.generation,

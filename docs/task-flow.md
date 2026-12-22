@@ -643,7 +643,7 @@ class Orchestrator:
     def submit_sub_group(self, handle, args_list) -> None: ...
 ```
 
-The group accepts an explicit list of `TaskArgs` or, for local or standalone Direct MPI L3 CHIP tasks,
+The group accepts an explicit list of `TaskArgs` or, for local or Direct MPI L3 CHIP tasks,
 one [`SpmdTaskArgs` template](user/reference/python-api.md#spmdtaskargs).
 Both builders accept an opaque task handle via `add_dep` or `add_dep_wait`.
 The former retains the producer until the consumer completes. The latter

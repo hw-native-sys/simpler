@@ -12,17 +12,19 @@ import struct
 import sys
 
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import (
     CommBufferSpec,
     CommDomainRef,
     DataType,
+    SpmdTaskArgs,
     TaskArgs,
     TensorArgType,
 )
-from simpler.worker import RemoteCallable, Worker
+from simpler.worker import RemoteCallable
 
 from examples.workers.l3.multi_chip_dispatch.main import N_COLS, N_ROWS, build_chip_callable
-from examples.workers.l4.global_tload_mixed_l3.main import COUNT, _build_tload_callable
+from examples.workers.l4.global_tload_mixed_l3.main import COUNT, _build_tload_callable, _expected_values
 
 _NUMEL = N_ROWS * N_COLS
 _NBYTES = _NUMEL * 4
@@ -253,3 +255,83 @@ def test_domain_tensor_reaches_same_host_mpi_l3(st_platform, st_device_ids, cach
     deployment = {"children": [{"platform": st_platform, "runtime": _RUNTIME, "device_ids": st_device_ids}]}
     with Worker(level=4, deployment=deployment) as worker:
         exercise_domain_tensors(worker, [(0, 0)], st_platform, cached=cached)
+
+
+def forward_spmd(orch, args, cfg):
+    from simpler.spmd import window_members  # noqa: PLC0415
+
+    ref = CommDomainRef(args.scalar(0).to_bytes(8, "little"), args.scalar(1), args.scalar(2))
+    domain = orch.get_domain(ref)
+    vector, tload = args.handle(0), args.handle(1)
+    workers = [1, 0]
+    assert domain.borrowed and [domain[w].domain_rank for w in workers] == [1, 0]
+
+    def views(name, count):
+        return window_members(domain, workers, name, (count,), DataType.FLOAT32)
+
+    producer = SpmdTaskArgs()
+    producer.add_tensor(views("input", _NUMEL))
+    producer.add_tensor(views("input", _NUMEL))
+    producer.add_tensor(views("partial", _NUMEL), TensorArgType.OUTPUT_EXISTING)
+    ready = orch.submit_next_level_group(vector, producer, cfg, workers=workers)
+
+    consumer = SpmdTaskArgs()
+    # Only the explicit group dependency orders the peer reads after both writes.
+    consumer.add_tensor(views("partial", COUNT), TensorArgType.NO_DEP)
+    consumer.add_tensor(views("result", COUNT), TensorArgType.OUTPUT_EXISTING)
+    consumer.add_scalar(len(workers))
+    consumer.add_domain_context(domain)
+    consumer.add_dep(ready)
+    with pytest.raises(ValueError, match="targets another worker"):
+        orch.submit_next_level_group(tload, consumer, cfg, workers=workers[::-1])
+    orch.submit_next_level_group(tload, consumer, cfg, workers=workers)
+
+
+@pytest.mark.platforms(["a2a3sim"])
+@pytest.mark.runtime(_RUNTIME)
+@pytest.mark.device_count(2)
+@pytest.mark.direct_mpi
+def test_nested_spmd_reads_peer_outputs_through_borrowed_domain(st_platform, st_device_ids, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    chips = [WorkerSpec(2, device_id=device) for device in st_device_ids]
+    spec = WorkerSpec(4, children=[WorkerSpec(3, children=chips)])
+    with Worker(spec, transport="mpi", platform=st_platform, runtime=_RUNTIME) as worker:
+        vector = worker.register(build_chip_callable(st_platform))
+        tload = worker.register(_build_tload_callable(st_platform, _RUNTIME))
+        dispatch = worker.register(RemoteCallable(__name__ + ":forward_spmd"), workers=[0])
+        worker.init()
+        domains = []
+
+        def submit(orch, _args, cfg):
+            domain = orch.allocate_domain(
+                name="tp",
+                members=[(0, 0), (0, 1)],
+                window_size=3 * _NBYTES,
+                buffers=[CommBufferSpec(name, "float32", _NUMEL, _NBYTES) for name in ("input", "partial", "result")],
+                retain_after_run=True,
+            )
+            domains.append(domain)
+            for rank in range(2):
+                data = struct.pack(f"<{_NUMEL}f", *(rank * 100 + i + offset for i in range(_NUMEL)))
+                orch.copy_to_domain(domain, rank, data, buffer="input")
+            args = TaskArgs()
+            args.add_scalar(int.from_bytes(domain.ref.owner_instance_id, "little"))
+            args.add_scalar(domain.ref.domain_id)
+            args.add_scalar(domain.ref.generation)
+            args.add_handle(vector)
+            args.add_handle(tload)
+            orch.submit_next_level(dispatch, args, cfg, worker=0)
+
+        def verify(orch, _args, _cfg):
+            domain = orch.get_domain("tp")
+            for rank in range(2):
+                data = orch.copy_from_domain(domain, rank, COUNT * 4, buffer="result")
+                expected = tuple(2 * (value + 2 * offset) for value in _expected_values(2))
+                assert struct.unpack(f"<{COUNT}f", data) == expected
+            domain.release()
+
+        for offset in (0, 17):
+            worker.run(submit)
+            worker.run(verify)
+            assert domains[-1].freed and not worker.live_domains
+        assert domains[0].domain_id != domains[1].domain_id

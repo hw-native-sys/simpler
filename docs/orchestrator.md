@@ -356,7 +356,8 @@ Each worker gets its own `TaskArgs`; the node only reaches COMPLETED when all
 N finish.
 
 The Python facade also accepts a single [`SpmdTaskArgs` template](user/reference/python-api.md#spmdtaskargs)
-for a local or standalone Direct MPI L3-to-L2 CHIP group. Tensors can be shared, selected by position
+for a local or Direct MPI L3-to-L2 CHIP group, including an L3 under L4.
+Tensors can be shared, selected by position
 or sliced with an affine offset. Scalars can be broadcast or supplied as a
 list or tuple in worker order. The caller chooses the position and values of
 any logical shard indices and counts in the CHIP signature. The parent
