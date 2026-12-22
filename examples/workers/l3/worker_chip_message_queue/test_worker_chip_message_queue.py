@@ -150,11 +150,13 @@ def _read_message_payload(queue, message) -> bytes:
     return bytes(output)
 
 
-def run_worker_chip_message_queue_example(platform: str, device_id: int) -> None:
+def run_worker_chip_message_queue_example(
+    platform: str, device_id: int, *, l2_transport: str | None = "mailbox"
+) -> None:
     chip_callable = _build_chip_callable(platform)
     worker = Worker(
         level=3,
-        l2_transport="mailbox",
+        l2_transport=l2_transport,
         device_ids=[int(device_id)],
         num_sub_workers=0,
         platform=platform,
@@ -163,6 +165,8 @@ def run_worker_chip_message_queue_example(platform: str, device_id: int) -> None
     handle = worker.register(chip_callable)
     worker.init()
     try:
+        if l2_transport is None and platform in ("a2a3", "a2a3sim"):
+            assert worker._mpi_direct_worker_ids == [0]
 
         def orch(orch_handle, _args, cfg):
             queue = orch_handle.create_worker_chip_queue(
@@ -197,10 +201,19 @@ def run_worker_chip_message_queue_example(platform: str, device_id: int) -> None
         worker.close()
 
 
-@pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a2a3sim", "a2a3", "a5sim", "a5"])
 @pytest.mark.device_count(1)
-@pytest.mark.runtime("tensormap_and_ringbuffer")
-@pytest.mark.manual(["a2a3"])
+@pytest.mark.runtime(_RUNTIME)
+@pytest.mark.manual(["a2a3", "a5"])
 def test_worker_chip_message_queue(st_platform, st_device_ids):
     run_worker_chip_message_queue_example(st_platform, int(st_device_ids[0]))
+
+
+@pytest.mark.platforms(["a2a3sim", "a2a3"])
+@pytest.mark.direct_mpi
+@pytest.mark.device_count(1)
+@pytest.mark.runtime(_RUNTIME)
+@pytest.mark.manual(["a2a3"])
+def test_worker_chip_message_queue_mpi(st_platform, st_device_ids, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    run_worker_chip_message_queue_example(st_platform, int(st_device_ids[0]), l2_transport=None)

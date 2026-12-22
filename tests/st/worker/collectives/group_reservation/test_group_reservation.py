@@ -11,7 +11,7 @@
 
 import torch
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CommBufferSpec, TaskArgs, TensorArgType
+from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, scene_test
 from simpler_setup import TensorArg as STensor
@@ -34,14 +34,15 @@ def group_reservation_orch_fn(orch, callables, task_args, config):
     ) as handle:
 
         def make_args(worker_id, output_name, operation):
-            domain = handle[worker_id]
+            domain = handle.member(worker_id)
             args = TaskArgs()
             args.add_tensor(
                 _rehosted_ref_for(task_args, getattr(task_args, output_name)), TensorArgType.OUTPUT_EXISTING
             )
+            # State is a peer signal. Tracking its writes would serialize the two groups.
+            args.add_tensor(domain.buffers["state"].tensor((2,), DataType.INT32), TensorArgType.INPUT)
             args.add_scalar(operation)
-            args.add_scalar(domain.buffers["state"].base)
-            args.add_scalar(domain.device_ctx)
+            args.add_domain_context(handle, worker_id)
             return args
 
         orch.submit_next_level_group(
@@ -85,7 +86,7 @@ _CALLABLE = {
                 "source": "kernels/orchestration/group_reservation_orch.cpp",
                 "function_name": "group_reservation_orchestration",
                 "config_name": "group_reservation_orchestration_config",
-                "signature": [D.OUT],
+                "signature": [D.OUT, D.IN],
             },
             "incores": [
                 {
@@ -112,7 +113,7 @@ def _make_args():
     return TaskArgsBuilder(*(STensor(name, torch.zeros(1, dtype=torch.int32).share_memory_()) for name in names))
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3", "a2a3sim"))
 class TestConsecutiveGroupReservation(SceneTestCase):
     CALLABLE = _CALLABLE
     CASES = [
@@ -135,6 +136,16 @@ class TestConsecutiveGroupReservation(SceneTestCase):
         args.second_group_2.fill_(32)
         args.unrelated_single_0.fill_(20)
         args.reserved_single_2.fill_(1)
+
+
+@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+class TestConsecutiveGroupReservationMailbox(TestConsecutiveGroupReservation):
+    """Run the same bindings and golden on the local mailbox backend."""
+
+    CASES = [
+        dict(case, platforms=["a2a3sim", "a2a3"], manual=["a2a3sim", "a2a3"])
+        for case in TestConsecutiveGroupReservation.CASES
+    ]
 
 
 if __name__ == "__main__":

@@ -16,6 +16,8 @@ and runs the kernel. The mailbox compatibility path resolves the named backing i
 The result lands in the shared output buffer with no per-run copy.
 """
 
+import sys
+
 import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
@@ -117,12 +119,19 @@ class TestL3TensorDispatch(SceneTestCase):
         assert result, "Tensor-dispatched chip task did not produce the golden result"
 
 
-def _vector_snapshot(a, b, out):
+_MPI_TARGET_ERROR = "Buffer reference is stale, targets another worker, or differs from its registration"
+
+
+def _vector_snapshot(a, b, out, *, remote_device=False):
     args = TaskArgs()
     args.add_tensor(a.tensor((SIZE,), _F32), TensorArgType.INPUT)
     args.add_tensor(b.tensor((SIZE,), _F32), TensorArgType.INPUT)
     args.add_tensor(out.tensor((SIZE,), _F32), TensorArgType.OUTPUT_EXISTING)
     snapshot = args.snapshot_for_replay()
+    if remote_device:
+        # A remote device handle must be revalidated on each submission.
+        assert snapshot is None
+        return args
     assert isinstance(snapshot, TaskArgs)
     args.clear()
     return snapshot
@@ -131,6 +140,8 @@ def _vector_snapshot(a, b, out):
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestL3ReplaySnapshot(SceneTestCase):
     """Replay a two-chip producer group and a consumer over the same bindings."""
+
+    EXPECT_MPI = False
 
     CALLABLE = TestL3TensorDispatch.CALLABLE
     CASES = [
@@ -146,9 +157,13 @@ class TestL3ReplaySnapshot(SceneTestCase):
         worker = st_worker
         vector = type(self)._st_chip_handles["vector"]
         nbytes = SIZE * DTYPE.itemsize
-        inputs = [worker.create_buffer(nbytes) for _ in range(2)]
-        partials = [worker.create_buffer(nbytes) for _ in range(2)]
-        output = worker.create_buffer(nbytes)
+        mpi = self.EXPECT_MPI
+        assert worker._mpi_direct_worker_ids == ([0, 1] if mpi else [])
+        # Replay requires named Host storage. MPI's default shared FD is session-bound.
+        allocate = worker._create_exportable_host_buffer if mpi else worker.create_buffer
+        inputs = [allocate(nbytes) for _ in range(2)]
+        partials = [allocate(nbytes) for _ in range(2)]
+        output = allocate(nbytes)
         memories = [worker.device_memory(worker_id=rank) for rank in range(2)]
         addends = [memory.malloc(nbytes) for memory in memories]
 
@@ -158,7 +173,7 @@ class TestL3ReplaySnapshot(SceneTestCase):
         for rank in range(2):
             view(inputs[rank]).fill_(rank + 1)
             worker.copy_to(addends[rank], inputs[rank])
-        group = [_vector_snapshot(inputs[i], addends[i], partials[i]) for i in range(2)]
+        group = [_vector_snapshot(inputs[i], addends[i], partials[i], remote_device=mpi) for i in range(2)]
         consumer = _vector_snapshot(partials[0], partials[1], output)
 
         def replay(orch, _args, cfg):
@@ -178,7 +193,7 @@ class TestL3ReplaySnapshot(SceneTestCase):
 
         def check_rejected(member, targets):
             def reject(orch, _args, cfg):
-                reason = f"not a live allocation on target worker {targets[member]}"
+                reason = _MPI_TARGET_ERROR if mpi else f"not a live allocation on target worker {targets[member]}"
                 with pytest.raises(ValueError, match=reason):
                     orch.submit_next_level(vector, group[member], cfg, worker=targets[member])
                 with pytest.raises(ValueError, match=reason):
@@ -192,12 +207,21 @@ class TestL3ReplaySnapshot(SceneTestCase):
         memories[0].free(addends[0])
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+if sys.platform == "linux":
+
+    @scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3", "a2a3sim"))
+    class TestL3MpiReplaySnapshot(TestL3ReplaySnapshot):
+        """Direct MPI reuses device bindings and replays the Host consumer."""
+
+        EXPECT_MPI = True
+
+
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a2a3", "a2a3sim"))
 class TestL3SpmdTemplate(SceneTestCase):
     """Exercise a permuted group with a reversed Host view and device shards."""
 
     CALLABLE = TestL3TensorDispatch.CALLABLE
-    CASES = [{"name": "spmd", "platforms": ["a2a3sim"], "config": {"device_count": 2}}]
+    CASES = [{"name": "spmd", "platforms": ["a2a3sim", "a2a3"], "manual": ["a2a3"], "config": {"device_count": 2}}]
 
     def test_run(self, st_worker):
         worker = st_worker
@@ -224,8 +248,11 @@ class TestL3SpmdTemplate(SceneTestCase):
             template.add_tensor(tuple(buf.tensor((SIZE,), _F32) for buf in addends), name="weights")
             template.add_tensor([buf.tensor((SIZE,), _F32) for buf in outputs], TensorArgType.OUTPUT_EXISTING)
 
+            mpi = bool(worker._mpi_direct_worker_ids)
+
             def submit(orch, _args, cfg):
-                with pytest.raises(ValueError, match="weights, logical rank 0: expected worker 0, actual worker 1"):
+                reason = _MPI_TARGET_ERROR if mpi else "weights, logical rank 0: expected worker 0, actual worker 1"
+                with pytest.raises(ValueError, match=reason):
                     orch.submit_next_level_group(vector, template, cfg, workers=[0, 1])
                 orch.submit_next_level_group(vector, template, cfg, workers=[1, 0])
 
@@ -235,15 +262,21 @@ class TestL3SpmdTemplate(SceneTestCase):
                 worker.run(submit)
                 torch.testing.assert_close(result[0], _golden(values[1], 1))
                 torch.testing.assert_close(result[1], _golden(values[0], 2))
-            del values, result
             memories[1].free(addends[1])
             addends.pop()
 
             def stale(orch, _args, cfg):
-                with pytest.raises(ValueError, match="weights, logical rank 1: expected worker 0, stale"):
+                reason = _MPI_TARGET_ERROR if mpi else "weights, logical rank 1: expected worker 0, stale"
+                with pytest.raises(ValueError, match=reason):
                     orch.submit_next_level_group(vector, template, cfg, workers=[1, 0])
 
             worker.run(stale)
         finally:
+            values = result = None
             for memory, addend in zip(memories, addends):
                 memory.free(addend)
+
+
+@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+class TestL3SpmdTemplateMailbox(TestL3SpmdTemplate):
+    """Run the same bindings and golden on the local mailbox backend."""

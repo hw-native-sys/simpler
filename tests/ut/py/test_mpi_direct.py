@@ -137,13 +137,14 @@ def test_mpi_prerequisites_require_mpirun_on_path(launcher, monkeypatch, require
     ],
 )
 def test_nested_deferred_notify_classifies_host_soc(tmp_path, monkeypatch, model, family, probe_rc, outcome):
+    from simpler_setup import a3_fabric  # noqa: PLC0415
     from tests.st.worker.comm_domain import fabric  # noqa: PLC0415
     from tests.st.worker.comm_domain.deferred_notify import test_deferred_notify_remote_l2 as scene  # noqa: PLC0415
 
     monkeypatch.setenv("ASCEND_HOME_PATH", str(tmp_path))
     # Exercise both CANN layouts and prefer the process architecture.
     arch_dir = "aarch64-linux" if model == "Ascend910B4-1" else "x86_64-linux"
-    monkeypatch.setattr(fabric.host_platform, "machine", lambda: arch_dir.removesuffix("-linux"))
+    monkeypatch.setattr(a3_fabric.host_platform, "machine", lambda: arch_dir.removesuffix("-linux"))
     configs = tmp_path / arch_dir / "data" / "platform_config"
     configs.mkdir(parents=True)
     if family is not None:
@@ -154,7 +155,7 @@ def test_nested_deferred_notify_classifies_host_soc(tmp_path, monkeypatch, model
     calls = Mock()
     calls.attach_mock(require_mpi, "require_mpi")
     calls.attach_mock(probe, "probe")
-    monkeypatch.setattr(fabric, "subprocess", SimpleNamespace(run=probe))
+    monkeypatch.setattr(a3_fabric, "subprocess", SimpleNamespace(run=probe))
     monkeypatch.setattr(scene, "_run_nested_deferred_notify", run_nested)
     if outcome == "pass":
         scene.test_nested_deferred_notify("a2a3", [4, 5], tmp_path, require_mpi)
@@ -163,14 +164,14 @@ def test_nested_deferred_notify_classifies_host_soc(tmp_path, monkeypatch, model
         with pytest.raises(pytest.skip.Exception, match=fabric.A2_FABRIC_SKIP):
             scene.test_nested_deferred_notify("a2a3", [4, 5], tmp_path, require_mpi)
     else:
-        with pytest.raises(pytest.fail.Exception, match=outcome):
+        with pytest.raises(RuntimeError, match=outcome):
             scene.test_nested_deferred_notify("a2a3", [4, 5], tmp_path, require_mpi)
     if outcome != "pass":
         run_nested.assert_not_called()
     assert calls.mock_calls == [
         call.require_mpi(native=True, default_mpich=True),
         call.probe(
-            [sys.executable, "-c", fabric._DEVICE_SOC_PROBE, "4"],
+            [sys.executable, "-c", a3_fabric._DEVICE_SOC_PROBE, "4"],
             capture_output=True,
             text=True,
             timeout=30,

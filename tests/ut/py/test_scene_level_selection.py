@@ -104,6 +104,36 @@ def test_standalone_discovery_excludes_imported_scene_test_classes():
     assert _discover_module_test_classes(current_module) == [local_cls]
 
 
+def test_a3_fabric_scenes_are_selected_before_device_probe(monkeypatch):
+    monkeypatch.setattr("sys.platform", "linux")
+
+    @scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3",))
+    class Fabric:
+        CASES = [{"name": "fabric", "platforms": ["a2a3"]}]
+
+    item = _FakeItem("tests::fabric", cls=Fabric)
+    root_conftest.pytest_collection_modifyitems(None, _FakeConfig(platform="a2a3"), [item])
+    assert item.get_closest_marker("direct_mpi") is not None
+
+
+@pytest.mark.parametrize(
+    ("transport", "mpi_ids", "reported"), [("mailbox", [], "mailbox"), (None, [0, 1], "direct_mpi")]
+)
+def test_scene_reports_initialized_l2_transport(transport, mpi_ids, reported):
+    item = SimpleNamespace(user_properties=[])
+    worker = SimpleNamespace(_mpi_direct_worker_ids=mpi_ids)
+    root_conftest._record_scene_l2_transport(item, worker, transport, 2)
+    assert item.user_properties == [("l2_transport", reported)]
+
+
+@pytest.mark.parametrize("mpi_ids", [[], [0]])
+def test_mpi_scene_requires_all_l2_endpoints(mpi_ids):
+    item = SimpleNamespace(user_properties=[])
+    with pytest.raises(Failed, match="Direct MPI"):
+        root_conftest._record_scene_l2_transport(item, SimpleNamespace(_mpi_direct_worker_ids=mpi_ids), None, 2)
+    assert not item.user_properties
+
+
 def test_invalid_scene_level_rejected():
     with pytest.raises(ValueError):
         scene_level(5)

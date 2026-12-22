@@ -56,7 +56,7 @@ def sdma_async_completion_orch_fn(orch, callables, task_args, config):
 
 
 @pytest.mark.sdma
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3",))
 class TestSdmaAsyncCompletionDemo(SceneTestCase):
     CALLABLE = {
         "orchestration": sdma_async_completion_orch_fn,

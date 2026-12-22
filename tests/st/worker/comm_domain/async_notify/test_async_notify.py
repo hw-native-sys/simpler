@@ -28,7 +28,7 @@ def async_notify_orch_fn(orch, callables, task_args, config):
         buffers=[CommBufferSpec(name="notify_counter", dtype="int32", count=1, nbytes=64)],
     ) as handle:
         for rank in range(NRANKS):
-            domain = handle[rank]
+            domain = handle.member(rank)
             args = TaskArgs()
             args.add_tensor(_rehosted_ref_for(task_args, getattr(task_args, f"in_{rank}")), TensorArgType.INPUT)
             args.add_tensor(
@@ -38,11 +38,11 @@ def async_notify_orch_fn(orch, callables, task_args, config):
                 _rehosted_ref_for(task_args, getattr(task_args, f"result_{rank}")), TensorArgType.OUTPUT_EXISTING
             )
             args.add_tensor(domain.buffers["notify_counter"].tensor((1,), DataType.INT32), TensorArgType.INPUT)
-            args.add_scalar(domain.device_ctx)
+            args.add_domain_context(handle, rank)
             orch.submit_next_level(callables.async_notify, args, config, worker=rank)
 
 
-@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", mpi_platforms=("a3",))
 class TestAsyncNotifyDemo(SceneTestCase):
     CALLABLE = {
         "orchestration": async_notify_orch_fn,
@@ -107,6 +107,13 @@ class TestAsyncNotifyDemo(SceneTestCase):
             expected_out = getattr(args, f"in_{rank}") * 2.0
             getattr(args, f"out_{rank}").copy_(expected_out)
             getattr(args, f"result_{rank}").copy_(expected_out + 1.0)
+
+
+@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+class TestAsyncNotifyDemoMailbox(TestAsyncNotifyDemo):
+    """Run the same bindings and golden on the local mailbox backend."""
+
+    CASES = [dict(case, platforms=["a2a3"], manual=["a2a3"]) for case in TestAsyncNotifyDemo.CASES]
 
 
 if __name__ == "__main__":

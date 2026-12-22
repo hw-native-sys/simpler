@@ -275,8 +275,23 @@ def _selected_by_capacity(selected_by_cls, platform):
 
 
 def _scene_l2_transport(cls, platform):
-    """Use the Worker default for scenes migrated on this platform."""
-    return None if sys.platform == "linux" and platform in getattr(cls, "_st_mpi_platforms", ()) else "mailbox"
+    """Group Fabric scenes separately until the A2/A3 device pool is allocated."""
+    platforms = getattr(cls, "_st_mpi_platforms", ())
+    if sys.platform != "linux":
+        return "mailbox"
+    if platform == "a2a3" and "a3" in platforms:
+        return "a3"
+    return None if platform in platforms else "mailbox"
+
+
+def _resolve_scene_transport(policy, devices):
+    if policy != "a3":
+        return policy
+    if not devices:
+        raise ValueError("an A3 Fabric scene requires an allocated device")
+    from .a3_fabric import supports_a3_fabric  # noqa: PLC0415
+
+    return None if supports_a3_fabric(devices[0]) else "mailbox"
 
 
 def _standalone_worker_groups(selected_by_cls, platform=None):
@@ -2027,7 +2042,8 @@ def scene_test(
 
     Platforms are declared per-case in CASES.
     ``mpi_platforms`` selects the default Direct MPI transport for migrated L3
-    scenes on the listed A2/A3 platforms.
+    scenes on the listed A2/A3 platforms. Use "a3" instead of "a2a3" for
+    scenes requiring A3 Fabric. On A2 these scenes keep the local mailbox.
 
     ``automatic_admission`` isolates an L3 admission probe on a fresh Worker
     so it can measure capacity growth from cold startup. All scenes use the
@@ -2044,7 +2060,9 @@ def scene_test(
     def decorator(cls):
         level_decorator(cls)
         cls._st_automatic_admission = automatic_admission
-        if mpi_platforms and (cls._st_level != 3 or not set(mpi_platforms) <= {"a2a3", "a2a3sim"}):
+        if {"a2a3", "a3"} <= set(mpi_platforms):
+            raise ValueError("choose either a2a3 or a3 for hardware MPI scenes")
+        if mpi_platforms and (cls._st_level != 3 or not set(mpi_platforms) <= {"a2a3", "a3", "a2a3sim"}):
             raise ValueError("mpi_platforms requires level 3 and A2/A3 platforms")
         cls._st_mpi_platforms = tuple(mpi_platforms)
         if automatic_admission and cls._st_level != 3:
@@ -3257,7 +3275,7 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
         raise ValueError("each Worker must have one L2 transport")
     worker = Worker(
         level=3,
-        l2_transport=transports.pop(),
+        l2_transport=_resolve_scene_transport(transports.pop(), device_ids),
         device_ids=device_ids,
         num_sub_workers=max_subs,
         platform=args.platform,
