@@ -233,10 +233,10 @@ bool AicpuExecutor::early_graph_idle_step(Runtime *runtime, int32_t tidx, int32_
         control, control->graph_prepare_offset
     );
     if (simpler::percounter::calendar_start_ready(control, header, progress)) return false;
-    const uint64_t initial_steps = simpler::percounter::calendar_initial_ready_steps(header);
     if (timing != nullptr && thread_state.start_cycles == 0) thread_state.start_cycles = get_sys_cnt_aicpu();
     const bool active = simpler::percounter::calendar_graph_prepare_step(
-        runtime, control, tidx, &thread_state.tasks_prepared, &thread_state.bytes_written, initial_steps
+        runtime, control, tidx, &thread_state.tasks_prepared, &thread_state.bytes_written,
+        simpler::percounter::CalendarPreparePhase::STARTUP
     );
     if (timing != nullptr) thread_state.end_cycles = get_sys_cnt_aicpu();
     return active;
@@ -281,14 +281,13 @@ void AicpuExecutor::prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nth
     if (early_graph_state_.load(std::memory_order_acquire) == kEarlyNone &&
         !percounter_reset_calendar_notifications_partition(calendar, tidx, nthreads))
         init_failed_.store(true, std::memory_order_release);
-    const uint64_t required_steps = calendar_initial_ready_steps(calendar);
     uint64_t tasks = 0;
     uint64_t written = 0;
     if (!wait_with_scheduler_timeout([&] {
             if (init_failed_.load(std::memory_order_acquire) || calendar_prepare_failed(progress) ||
                 calendar_start_ready(control, calendar, progress))
                 return true;
-            (void)calendar_graph_prepare_step(runtime, control, tidx, &tasks, &written, required_steps);
+            (void)calendar_graph_prepare_step(runtime, control, tidx, &tasks, &written, CalendarPreparePhase::STARTUP);
             return init_failed_.load(std::memory_order_acquire) || calendar_prepare_failed(progress) ||
                    calendar_start_ready(control, calendar, progress);
         })) {

@@ -736,13 +736,25 @@ Scheduler. Slot task and payload references remain self-relative.
 
 ### A5 HBG calendar execution
 
-The Host reads each recorded Graph, builds its Calendar template and creates a
-range for each invocation.
-Each invocation has its own relocated arguments and completion counters.
-AICPU materializes child bindings in slices and publishes the available prefix.
-AICore waits for the range's predecessor gates and the required prefix before
-executing its rows. A Graph shell completes when every sink has published all of
-its credits, including any deferred completion. See the
+The Host builds a calendar template for each recorded Graph. Each invocation
+has its own dispatch range and relocated arguments.
+One AICPU thread relocates the arguments of every child task and binds all
+dispatch replicas for an invocation. Different threads may finish preparing
+invocations out of order. AICPU advances each cluster's ready watermark only
+through consecutive invocations whose bindings and required calendar rows
+are ready. A startup prefix embedded by the Host counts as assembled for
+this check. For a Phase-0 Graph, the watermark may advance while the prefix
+is still being copied. The leader waits for all partitions to finish copying
+before issuing `START`.
+
+AICore executes phases in calendar order. Before entering an invocation, it
+waits for the range's predecessor gates and for the ready watermark to cover
+that invocation. At each phase boundary, all lanes finish their assigned
+deferred-completion waits and rendezvous at `SyncAll`.
+
+When supervision is enabled for a calendar containing Graphs, the supervisor
+counts one progress credit per phase boundary and one per retired lane.
+It also waits for all registered deferred completions to settle. See the
 [A5 range and defer contracts](../../../a5/runtime/host_build_graph/README.md)
 and [WSE Graph replay](../../../wse/docs/deployment.md#graph-recording-and-replay).
 

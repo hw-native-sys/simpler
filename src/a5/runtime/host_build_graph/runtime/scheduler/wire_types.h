@@ -115,9 +115,8 @@ struct alignas(64) PercounterGraphTemplate {
 };
 
 enum : uint32_t {
-    PERCOUNTER_GRAPH_PREP_UNLOCALIZED = 0,
-    PERCOUNTER_GRAPH_PREP_LOCALIZED = 1,
-    PERCOUNTER_GRAPH_PREP_MATERIALIZED = 2,
+    PERCOUNTER_GRAPH_PREP_PENDING = 0,
+    PERCOUNTER_GRAPH_PREP_MATERIALIZED = 1,
 };
 
 // Each invocation owns its preparation record.
@@ -128,8 +127,6 @@ struct alignas(64) PercounterGraphInvocation {
     // Percounter id of body task 0; body task i is `body_base + i`.
     uint64_t body_base;
     uint32_t task_count;
-    uint32_t next_local_task;
-    uint32_t completed_tasks;
     uint32_t prep_state;
     uint32_t entry_boundary;
 };
@@ -169,10 +166,9 @@ struct PercounterLaneAssemblyCursor {
     uint32_t wait_count;
 };
 
-// The cursors distribute segmented lane assembly, invocation localization, body-task chunks and ordered publication.
+// Graph claims follow calendar order. Publication also waits for the corresponding lane segments.
 struct alignas(128) PercounterGraphPrepare {
-    uint64_t next_localize_step;
-    uint64_t next_bind_step;
+    uint64_t next_graph_step;
     uint64_t published_step;
     uint64_t publish_lock;
     uint64_t scheduled_graph_steps;

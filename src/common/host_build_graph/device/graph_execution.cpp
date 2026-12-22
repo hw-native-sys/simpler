@@ -547,15 +547,15 @@ GraphMaterializeResult graph_execution_materialize_slice(
     return GraphMaterializeResult::MATERIALIZED;
 }
 
-bool graph_execution_check_partition(
-    const GraphExecution &execution, const GraphImageView &image, const GraphImageValue &object
-) {
-    const auto &graph = object.graph;
+bool graph_execution_materialize_body(GraphExecution &execution, const GraphImageView &image) {
+    GraphImageValue object{};
     if (!execution.topology_prepared || execution.argument_storage != GraphArgumentStorage::KERNEL_ARGUMENTS ||
-        graph.task_count != execution.task_count || object.image_offset != execution.graph_image_offset)
+        !graph_image_decode_framed(image, execution.graph_image_offset, &object) ||
+        object.graph.task_count != execution.task_count)
         return false;
+    const auto &graph = object.graph;
 
-    // The recorded spans must form a partition before independent writers use them.
+    // Tensor and Scalar spans must partition their respective recorded arrays.
     int32_t tensor_end = 0;
     int32_t scalar_end = 0;
     for (int32_t i = 0; i < graph.task_count; ++i) {
@@ -568,16 +568,10 @@ bool graph_execution_check_partition(
         tensor_end += task.tensor_count;
         scalar_end += task.scalar_count;
     }
-    return tensor_end == graph.tensor_arg_count && scalar_end == graph.scalar_arg_count;
-}
+    if (tensor_end != graph.tensor_arg_count || scalar_end != graph.scalar_arg_count) return false;
 
-bool graph_execution_materialize_interval(
-    GraphExecution &execution, const GraphImageView &image, const GraphImageValue &object, int32_t begin, int32_t end
-) {
-    if (begin < 0 || end < begin || end > execution.task_count || object.image_offset != execution.graph_image_offset)
-        return false;
     int32_t tensors_written = 0;
-    for (int32_t i = begin; i < end; ++i) {
+    for (int32_t i = 0; i < execution.task_count; ++i) {
         auto *storage = new (&execution.task_at(i)) ChipTaskStorage;
         if (!materialize_task(*execution.outer_slot, execution, image, object, i, storage, tensors_written))
             return false;
