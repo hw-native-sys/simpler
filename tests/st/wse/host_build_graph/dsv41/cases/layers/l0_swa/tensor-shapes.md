@@ -21,7 +21,7 @@ Source logical rank and physical Core are separate. MLA hidden and WO projection
 use balanced rank mappings. SWA retains token/half/lane geometry. Gate and FFN use
 the common balanced expert placement with four logical roots on four Devices.
 Each of the five output stages accepts its own [Block placement](../../../README.md).
-The 16 attention roots push rows to WO Input in token/half order. The other stages
+WO Input reads the 16 attention roots in token/half order. The other stages
 look up the producer's actual SRAM views before mapping their own Blocks.
 Gate and FFN share the full-die Group across their dispatch and expert phases.
 Per-expert communication retains its logical rank order.

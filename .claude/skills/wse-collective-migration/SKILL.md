@@ -70,7 +70,6 @@ Read [the collective contract](../../../src/wse/docs/collectives.md) and trace t
 - Consume all outstanding DMA tickets on the calling PE with `dma_wait_source` before entering a collective. Completed tickets still occupy slots.
 - The primitive issues unicast DMA writes directly into peer SRAM. Internally `dma_wait_notify` checks local incoming bytes and `dma_wait_source` consumes an outgoing ticket. Return guarantees local completion only. A peer can still be executing. No separate release or per-peer ready handshake is needed.
 - Remove `sync_start`, `group.sync()` and phase boundaries only where these dependencies cover their purpose. Fuse communication phases when safe. Keep unrelated task dependencies and any necessary PE rendezvous. Report a remaining dependency that cannot be expressed safely.
-- Include source-only Cores when upstream placement differs from compute placement. In WO Input and HC FFN, PE 0 uses the full-die Group for sparse AllToAllV input pushes. Skip direct local HC operands. Give multiple blocks for one ordered pair distinct passes and counters. Preserve source task dependencies and check remapped placements.
 - In WO Input, keep the upstream resident input bindings. PE 0 runs AllGather on each eight-head group. Preserve three local Block barriers around shared buffers. In HC FFN each PE owns two rows and joins its own 80-Core group. Widen FP32 partials to FP64, reduce, then round once before normalization. Check the 16 surplus ranks as well as the 64 butterfly ranks.
 
 ## Verify the boundary

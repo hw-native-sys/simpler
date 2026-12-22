@@ -14,14 +14,7 @@ from math import prod
 from simpler.task_interface import DataType, get_element_size
 from simpler.wse import SramOperand
 
-from .....common.deployment import (
-    FrameInputs,
-    allocate_frames,
-    collective_lanes,
-    core_lists,
-    input_exchange,
-    require_die,
-)
+from .....common.deployment import FrameInputs, allocate_frames, collective_lanes, core_lists, require_die
 from .....common.fixed_global_regions import native_span
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
@@ -82,7 +75,6 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
     )
     tables = [[] for _ in rows]
     remote = [0] * 4
-    transfers = []
     outputs = dict(codes=[], scales=[])
     operands = dict(codes=[], scales=[])
     for rank, (child, core) in enumerate(placement[:64]):
@@ -110,21 +102,13 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
         if table is None:
             table = rotation[rank % len(rotation)]
             remote[child] |= 1 << block
-            transfers.append((table, 0, child, core, address, L.CODES, 2048, L.NOTIFY + 16))
         tables[child].append(table)
-        if attention:
-            for token in range(8):
-                root = 2 * token + rank // 32
-                source = attention[root] if len(attention) == 16 else attention[0]
-                delta = (root * 32768 if len(attention) == 1 else 0) + rank % 32 * 1024
-                transfers.append((source, delta, child, core, address, L.HEADS + token * 1024, 1024, L.NOTIFY + 16))
         for name, offset, size in (("codes", L.CODES, 32768), ("scales", L.SCALES, 1024)):
             target = address + offset
             operands[name].append(batch.view(target.tensor((8, size // 8), DataType.UINT8), address=target, **owner))
             outputs[name].append(Endpoint(address + offset, size, child, core, device_ids[child]))
     initial.retain(cleanup)
     return dict(
-        plans=input_exchange(batch, memories, device_ids, transfers),
         worker=batch.worker,
         batch=batch,
         cleanup=cleanup,
