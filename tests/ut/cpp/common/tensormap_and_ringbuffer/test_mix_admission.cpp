@@ -35,9 +35,9 @@ public:
         context.func_id_to_addr_ = callables;
         context.func_id_to_addr_count_ = 1;
         auto &tracker = context.core_trackers_[0];
-        tracker.init(clusters);
         for (int i = 0; i < clusters; ++i)
             tracker.set_cluster(i, 3 * i, 3 * i + 1, 3 * i + 2);
+        tracker.init(clusters);
         for (int i = 0; i < 3 * clusters; ++i) {
             auto &core = context.core_exec_states_[i];
             core = {};

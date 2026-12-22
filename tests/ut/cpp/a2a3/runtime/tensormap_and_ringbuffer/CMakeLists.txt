@@ -58,6 +58,26 @@ a2a3_tmr_case(test_timeout_shutdown_dump.cpp NO_OBJS
     LINK a2a3_ut_support
     TIMEOUT 30)
 
+a2a3_tmr_case(test_scheduler_swimlane.cpp NO_OBJS
+    SOURCES ${SIMPLER_SRC}/common/tensormap_and_ringbuffer/aicpu/scheduler_failure.cpp
+        ${A2A3_RUNTIME_DIR}/scheduler/scheduler_cold_path.cpp
+        ${A2A3_RUNTIME_DIR}/scheduler/scheduler.cpp
+        ${A2A3_RUNTIME_DIR}/shared/runtime.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/aicpu_device_config.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/args_dump_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_run_result_base_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/chip_swimlane_collector_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_phase_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/platform_aicpu_affinity.cpp
+        ${SIMPLER_SRC}/a2a3/platform/shared/aicpu/pmu_collector_aicpu.cpp
+        ${SIMPLER_SRC}/a2a3/platform/shared/aicpu/platform_regs.cpp
+        ${SIMPLER_SRC}/a2a3/platform/sim/aicpu/inner_platform_regs.cpp
+    DEFINES SIMPLER_DFX=1
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_retirement_gc_link_option}
+    LINK a2a3_ut_support
+    TIMEOUT 30)
+
 # The onboard kernel entry uses Linux scheduling APIs.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     a2a3_tmr_case(test_entry_cache_projection.cpp NO_OBJS

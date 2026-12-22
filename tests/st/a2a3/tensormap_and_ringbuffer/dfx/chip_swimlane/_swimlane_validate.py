@@ -93,6 +93,13 @@ def validate_perf_artifact(case_label: str, *, since: float, expected_task_count
         scheduler_rows = raw["scheduler_tasks"]["records"]
         assert scheduler_rows and all(len(row) == 4 for row in scheduler_rows)
         assert all(end["start_cycle"] <= row[2] <= row[3] <= end["end_cycle"] for row in scheduler_rows), end
+    if level >= 3:
+        # The exported table can include unused platform slots past the active cores.
+        num_cores = raw["metadata"]["num_cores"]
+        owners = data["core_to_thread"]
+        assert 0 < num_cores <= len(owners)
+        for core in range(num_cores):
+            assert owners[core] >= 0, f"active core {core} has no scheduler in {perf}"
     tasks = data.get("tasks")
     assert isinstance(tasks, list), "tasks field missing or not a list"
     assert len(tasks) > 0, f"perf records empty under {perf}"

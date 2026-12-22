@@ -420,10 +420,34 @@ TEST_F(SchedulerStateTest, GetReadyTasksBatchDrainsSharedQueue) {
     EXPECT_EQ(out[1], &slot_b);
 }
 
+TEST(CoreTrackerTest, ReusePublishesOnlyTheNewClusterMap) {
+    CoreTracker tracker;
+    tracker.set_cluster(0, 2, 7, 8);
+    tracker.set_cluster(1, 3, 9, 10);
+    tracker.set_cluster(2, 4, 11, 12);
+    tracker.init(3);
+    ASSERT_EQ(tracker.core_num(), 9);
+
+    tracker.reset_relaxed();
+    std::atomic_thread_fence(std::memory_order_release);
+    EXPECT_EQ(tracker.get_cluster_count(), 0);
+    tracker.set_cluster(0, 0, 2, 3);
+    EXPECT_EQ(tracker.core_num(), 0);
+    tracker.set_cluster(1, 1, 4, 5);
+    EXPECT_EQ(tracker.core_num(), 0);
+    tracker.init(2);
+
+    ASSERT_EQ(tracker.core_num(), 6);
+    constexpr int32_t mapped[] = {0, 2, 3, 1, 4, 5};
+    for (int i = 0; i < tracker.core_num(); ++i) {
+        EXPECT_EQ(tracker.core_ids()[i], mapped[i]);
+    }
+}
+
 TEST(CoreTrackerTest, MixPartiallyRunningClusterAdmittedAsPerCorePlacement) {
     CoreTracker tracker;
-    tracker.init(1);
     tracker.set_cluster(0, 0, 1, 2);
+    tracker.init(1);
 
     constexpr int32_t cluster_offset = 0;
     tracker.change_core_state(cluster_offset + 1);  // AIV0 running (unrelated task), AIC/AIV1 idle
@@ -448,8 +472,8 @@ TEST(CoreTrackerTest, MixPartiallyRunningClusterAdmittedAsPerCorePlacement) {
 
 TEST(CoreTrackerTest, MixPendingAcceptsFullyRunningClusterWithFreePendingSlots) {
     CoreTracker tracker;
-    tracker.init(1);
     tracker.set_cluster(0, 0, 1, 2);
+    tracker.init(1);
 
     constexpr int32_t cluster_offset = 0;
     tracker.change_core_state(cluster_offset);
@@ -466,8 +490,8 @@ TEST(CoreTrackerTest, MixPendingAcceptsFullyRunningClusterWithFreePendingSlots) 
 
 TEST(CoreTrackerTest, MixPendingRejectsFullyRunningClusterWithOccupiedPendingSlot) {
     CoreTracker tracker;
-    tracker.init(1);
     tracker.set_cluster(0, 0, 1, 2);
+    tracker.init(1);
 
     constexpr int32_t cluster_offset = 0;
     tracker.change_core_state(cluster_offset);
@@ -481,8 +505,8 @@ TEST(CoreTrackerTest, MixPendingRejectsFullyRunningClusterWithOccupiedPendingSlo
 
 TEST(CoreTrackerTest, MixIdleAndPendingDoNotDoubleAdmitFullyIdleCluster) {
     CoreTracker tracker;
-    tracker.init(1);
     tracker.set_cluster(0, 0, 1, 2);
+    tracker.init(1);
 
     auto idle = tracker.get_idle_core_offset_states(ResourceShape::MIX);
     EXPECT_TRUE(idle.has_value());
@@ -494,8 +518,8 @@ TEST(CoreTrackerTest, MixIdleAndPendingDoNotDoubleAdmitFullyIdleCluster) {
 
 TEST(CoreTrackerTest, MixClassifyIgnoresUnusedBusyCoreForRunningPlacement) {
     CoreTracker tracker;
-    tracker.init(1);
     tracker.set_cluster(0, 0, 1, 2);
+    tracker.init(1);
 
     constexpr int32_t cluster_offset = 0;
     tracker.change_core_state(cluster_offset + 2);  // AIV1 running, unused by this 1c1v task
@@ -507,8 +531,8 @@ TEST(CoreTrackerTest, MixClassifyIgnoresUnusedBusyCoreForRunningPlacement) {
 
 TEST(CoreTrackerTest, MixClassifyAllowsPendingForUsedRunningCoresOnly) {
     CoreTracker tracker;
-    tracker.init(1);
     tracker.set_cluster(0, 0, 1, 2);
+    tracker.init(1);
 
     constexpr int32_t cluster_offset = 0;
     tracker.change_core_state(cluster_offset);
@@ -522,8 +546,8 @@ TEST(CoreTrackerTest, MixClassifyAllowsPendingForUsedRunningCoresOnly) {
 
 TEST(CoreTrackerTest, MixClassifyAdmitsMixedUsedCoresAsPending) {
     CoreTracker tracker;
-    tracker.init(1);
     tracker.set_cluster(0, 0, 1, 2);
+    tracker.init(1);
 
     constexpr int32_t cluster_offset = 0;
     tracker.change_core_state(cluster_offset + 1);  // AIV0 running while AIC is idle
@@ -537,8 +561,8 @@ TEST(CoreTrackerTest, MixClassifyAdmitsMixedUsedCoresAsPending) {
 
 TEST(CoreTrackerTest, MixClassifyRejectsOccupiedPendingSlotInUsedMask) {
     CoreTracker tracker;
-    tracker.init(1);
     tracker.set_cluster(0, 0, 1, 2);
+    tracker.init(1);
 
     constexpr int32_t cluster_offset = 0;
     tracker.change_core_state(cluster_offset);
@@ -552,9 +576,9 @@ TEST(CoreTrackerTest, MixClassifyRejectsOccupiedPendingSlotInUsedMask) {
 
 TEST(CoreTrackerTest, MixRunningClusterHelpersUseLaneMask) {
     CoreTracker tracker;
-    tracker.init(2);
     tracker.set_cluster(0, 0, 1, 2);
     tracker.set_cluster(1, 3, 4, 5);
+    tracker.init(2);
 
     tracker.change_core_state(2);
     tracker.change_core_state(5);
@@ -568,8 +592,8 @@ TEST(CoreTrackerTest, MixRunningClusterHelpersUseLaneMask) {
 
 TEST(CoreTrackerTest, MixRunningClusterHelpersRejectOccupiedUsedPendingSlot) {
     CoreTracker tracker;
-    tracker.init(1);
     tracker.set_cluster(0, 0, 1, 2);
+    tracker.init(1);
 
     constexpr LaneMask used_mask = LaneMask(/*aic=*/true, /*aiv0=*/true, /*aiv1=*/false);
     tracker.set_pending_occupied(1);
@@ -579,9 +603,9 @@ TEST(CoreTrackerTest, MixRunningClusterHelpersRejectOccupiedUsedPendingSlot) {
 
 TEST(CoreTrackerTest, CountAvailableBlocksAivIncludesFreePendingSlots) {
     CoreTracker tracker;
-    tracker.init(2);
     tracker.set_cluster(0, 0, 1, 2);
     tracker.set_cluster(1, 3, 4, 5);
+    tracker.init(2);
 
     tracker.change_core_state(1);
     tracker.change_core_state(4);
@@ -597,9 +621,9 @@ TEST(CoreTrackerTest, CountAvailableBlocksAivIncludesFreePendingSlots) {
 
 TEST(CoreTrackerTest, CountAvailableBlocksMixCountsLogicalClusters) {
     CoreTracker tracker;
-    tracker.init(2);
     tracker.set_cluster(0, 0, 1, 2);
     tracker.set_cluster(1, 3, 4, 5);
+    tracker.init(2);
 
     tracker.change_core_state(4);
 
@@ -610,8 +634,8 @@ TEST(CoreTrackerTest, CountAvailableBlocksMixCountsLogicalClusters) {
 
 TEST(CoreTrackerTest, CountAvailableBlocksMixRejectsOccupiedUsedPendingSlot) {
     CoreTracker tracker;
-    tracker.init(1);
     tracker.set_cluster(0, 0, 1, 2);
+    tracker.init(1);
 
     constexpr LaneMask used_mask = LaneMask(/*aic=*/true, /*aiv0=*/true, /*aiv1=*/false);
     tracker.change_core_state(1);
@@ -623,8 +647,8 @@ TEST(CoreTrackerTest, CountAvailableBlocksMixRejectsOccupiedUsedPendingSlot) {
 
 TEST(CoreTrackerTest, CountAvailableBlocksMixIgnoresUnavailableUnusedCore) {
     CoreTracker tracker;
-    tracker.init(1);
     tracker.set_cluster(0, 0, 1, 2);
+    tracker.init(1);
 
     constexpr LaneMask used_mask = LaneMask(/*aic=*/true, /*aiv0=*/true, /*aiv1=*/false);
     tracker.change_core_state(2);

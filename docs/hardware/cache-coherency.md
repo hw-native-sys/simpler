@@ -244,7 +244,8 @@ that code already assumes — it does not establish those preconditions:
   plain `Device-nGnRE` store carrying no release semantics of its own. No core can read
   its gate before its window opens.
 - **RELEASE after window-close.** The quiesce pass, then the CLOSE pass and its
-  readbacks, then `rmb()`, then the relaxed release stores
+  readbacks (or wave-by-wave close/readbacks on the GM `exit_ack` post-dispatch
+  fast path), then `rmb()`, then the relaxed release stores
   in `platform_retire_aicore_group`. The drain is what orders every store after
   the CLOSE it belongs to, so an open return gate is never paired with an open window.
 
