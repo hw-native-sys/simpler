@@ -12,14 +12,24 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
+#include "common/unified_log.h"
 #include "region_plan.h"
 
 namespace simpler::percounter {
+
+inline std::atomic<uint64_t> &phase_planning_call_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
+struct CachedPhaseTemplate;
 
 struct CalendarPhase {
     CalendarPhase() = default;
@@ -36,7 +46,7 @@ struct CalendarPhase {
     bool phase_exit_sync{false};
     // False for skeleton phases whose `tasks` and `fanins` are populated lazily on cache miss.
     bool materialized{true};
-    // Count dispatch rows while binding the current tasks, before selecting a cached plan.
+    std::shared_ptr<const CachedPhaseTemplate> prepared;
     size_t execution_rows{0};
     size_t skeleton_task_count{0};
     std::vector<uint32_t> task_ids;
@@ -44,9 +54,29 @@ struct CalendarPhase {
     // Each TaskInput points into its row. Moving the phase transfers ownership
     // without relocating these buffers.
     std::vector<std::vector<int32_t>> fanins;
+    simpler::hbg::CalendarContract contract;
 
     size_t task_count() const { return materialized ? tasks.size() : skeleton_task_count; }
 };
+
+// Resource declarations refer to roots of the ordinary task table. Folding may
+// change fanins, but must never turn an endpoint into an unobserved completion.
+inline bool bind_calendar_contract(std::vector<TaskInput> &tasks, const simpler::hbg::CalendarContract &contract) {
+    const auto ordinary = [&](int32_t id) {
+        return id >= 0 && static_cast<size_t>(id) < tasks.size() && !tasks[id].inline_completed &&
+               tasks[id].graph_invocation < 0;
+    };
+    for (const auto &row : contract.resources) {
+        if (!ordinary(row.task) || row.predecessors.empty() || row.predecessors.size() > INT32_MAX) return false;
+        for (const int32_t producer : row.predecessors) {
+            if (!ordinary(producer) || producer >= row.task) return false;
+            tasks[producer].protects_resources = true;
+        }
+        tasks[row.task].resource_count = static_cast<int32_t>(row.predecessors.size());
+        tasks[row.task].resource_ids = row.predecessors.data();
+    }
+    return true;
+}
 
 namespace calendar_phase_detail {
 
@@ -76,6 +106,15 @@ inline bool valid_outer(const std::vector<TaskInput> &outer, const GraphPlanInpu
         const auto &task = outer[id];
         if (task.fanin_count < 0 || (task.fanin_count != 0 && task.fanin_ids == nullptr) || task.graph_invocation < -1)
             return false;
+        if (task.resource_count < 0 || (task.resource_count && !task.resource_ids) ||
+            (task.resource_count && (task.inline_completed || task.graph_invocation >= 0)))
+            return false;
+        for (int32_t i = 0; i < task.resource_count; ++i) {
+            const int32_t dep = task.resource_ids[i];
+            if (dep < 0 || static_cast<size_t>(dep) >= id || outer[dep].inline_completed ||
+                outer[dep].graph_invocation >= 0)
+                return false;
+        }
         if (task.graph_invocation >= 0) {
             if (task.inline_completed || task.sync_start || task.has_predicate ||
                 static_cast<size_t>(task.graph_invocation) >= graph.invocation_count ||
@@ -216,6 +255,7 @@ inline bool build_graph_phase_impl(const HostGraphTemplate &body, CalendarPhase 
 }
 
 inline bool populate_graph_phase(const HostGraphTemplate &body, CalendarPhase &phase) {
+    phase_planning_call_counter().fetch_add(1, std::memory_order_relaxed);
     return build_graph_phase_impl<true>(body, &phase, nullptr);
 }
 
@@ -253,11 +293,33 @@ filter_local_fanins(const TaskInput &task, const std::vector<int32_t> &local_ids
     }
 }
 
-inline void append_ordinary_phase(
+// A single all-active phase keeps the outer IDs. Folded and split phases
+// translate both resource endpoints to the phase's local task table.
+inline bool
+append_ordinary_contract(CalendarPhase &phase, const TaskInput &task, int32_t recipient, const int32_t *local_ids) {
+    if (task.resource_count) {
+        if (task.resource_count < 0 || !task.resource_ids) return false;
+        auto &deps = phase.contract.resources.emplace_back();
+        deps.task = recipient;
+        deps.predecessors.reserve(task.resource_count);
+        for (int32_t e = 0; e < task.resource_count; ++e) {
+            const int32_t source = task.resource_ids[e];
+            const int32_t local = local_ids ? local_ids[source] : source;
+            if (local < 0) {
+                LOG_ERROR("A5 calendar: resource predecessor %d outside phase of local task %d", source, recipient);
+                return false;
+            }
+            deps.predecessors.push_back(local);
+        }
+    }
+    return true;
+}
+
+inline bool append_ordinary_phase(
     const std::vector<TaskInput> &outer, std::vector<uint32_t> ids, std::vector<int32_t> &local_ids,
     std::vector<CalendarPhase> &phases, bool phase_exit_sync
 ) {
-    if (ids.empty()) return;
+    if (ids.empty()) return true;
     auto &phase = phases.emplace_back();
     phase.phase_exit_sync = phase_exit_sync;
     phase.task_ids = std::move(ids);
@@ -267,7 +329,9 @@ inline void append_ordinary_phase(
         const auto &task = outer[id];
         auto &row = phase.fanins.emplace_back();
         filter_local_fanins(task, local_ids, row);
-        local_ids[id] = static_cast<int32_t>(phase.tasks.size());
+        const auto recipient = static_cast<int32_t>(phase.tasks.size());
+        if (!append_ordinary_contract(phase, task, recipient, local_ids.data())) return false;
+        local_ids[id] = recipient;
         phase.tasks.push_back(task);
     }
     for (uint32_t id : phase.task_ids)
@@ -275,11 +339,13 @@ inline void append_ordinary_phase(
     bind_fanins(phase);
     phase.skeleton_task_count = phase.tasks.size();
     phase.materialized = true;
+    return bind_calendar_contract(phase.tasks, phase.contract);
 }
 
 inline bool
 materialize_calendar_phase(CalendarPhase &phase, const std::vector<TaskInput> &outer, const GraphPlanInput &graph) {
     if (phase.materialized) return true;
+    phase.contract.resources.clear();
     if (phase.invocation >= 0) {
         if (graph.invocations == nullptr || graph.templates == nullptr ||
             static_cast<size_t>(phase.invocation) >= graph.invocation_count)
@@ -303,11 +369,13 @@ materialize_calendar_phase(CalendarPhase &phase, const std::vector<TaskInput> &o
             phase.fanins.resize(outer.size());
             for (size_t id = 0; id < outer.size(); ++id) {
                 const auto &task = outer[id];
+                if (!append_ordinary_contract(phase, task, static_cast<int32_t>(id), nullptr)) return false;
                 if (task.fanin_count > 0) {
                     phase.fanins[id].assign(task.fanin_ids, task.fanin_ids + task.fanin_count);
                 }
             }
             bind_fanins(phase);
+            if (!bind_calendar_contract(phase.tasks, phase.contract)) return false;
             phase.skeleton_task_count = phase.tasks.size();
             phase.materialized = true;
             return true;
@@ -341,20 +409,29 @@ materialize_calendar_phase(CalendarPhase &phase, const std::vector<TaskInput> &o
         const auto &task = outer[id];
         auto &row = phase.fanins.emplace_back();
         filter_local_fanins(task, local_ids, row);
-        local_ids[id] = static_cast<int32_t>(phase.tasks.size());
+        const auto recipient = static_cast<int32_t>(phase.tasks.size());
+        if (!append_ordinary_contract(phase, task, recipient, local_ids.data())) return false;
+        local_ids[id] = recipient;
         written_count = i + 1;
         phase.tasks.push_back(task);
     }
     bind_fanins(phase);
+    if (!bind_calendar_contract(phase.tasks, phase.contract)) return false;
     phase.skeleton_task_count = phase.tasks.size();
     phase.materialized = true;
     return true;
 }
 
-template <bool Materialize>
+// An outer plan owns ordinary phases and Graph slots. Each Graph body
+// belongs to its own cache bucket and is populated only on a bucket miss.
+enum class PhaseScope { Skeleton, Outer, Full };
+
+template <PhaseScope Scope>
 inline bool plan_calendar_phases_impl(
     const std::vector<TaskInput> &outer, const GraphPlanInput &graph, std::vector<CalendarPhase> *out
 ) {
+    constexpr bool Materialize = Scope != PhaseScope::Skeleton;
+    phase_planning_call_counter().fetch_add(1, std::memory_order_relaxed);
     if (out == nullptr || !valid_outer(outer, graph)) return false;
 
     if (graph.invocation_count == 0) {
@@ -375,6 +452,8 @@ inline bool plan_calendar_phases_impl(
         phase.allow_cross_group_handoffs = true;
         phase.phase_exit_sync = false;
         phase.materialized = false;
+        phase.prepared.reset();
+        phase.contract.resources.clear();
         phase.execution_rows = execution_rows;
         phase.skeleton_task_count = active_count;
         phase.tasks.clear();
@@ -404,18 +483,19 @@ inline bool plan_calendar_phases_impl(
     BoundedScratchLease<PhasePlanScratch> lease(phase_plan_pool);
     auto &s = *lease.item;
 
-    // Validate every referenced Graph template before mutating *out.
-    s.template_checked.assign(graph.template_count, 0);
-    s.template_rows.assign(graph.template_count, 0);
-    for (const auto &shell : outer) {
-        if (shell.graph_invocation < 0) continue;
-        const uint32_t tmpl_idx = graph.invocations[shell.graph_invocation].template_index;
-        if (!s.template_checked[tmpl_idx]) {
-            if (!validate_graph_body_skeleton(graph.templates[tmpl_idx], &s.template_rows[tmpl_idx])) return false;
-            s.template_checked[tmpl_idx] = 1;
+    if constexpr (Scope != PhaseScope::Outer) {
+        // Validate every referenced Graph template before mutating *out.
+        s.template_checked.assign(graph.template_count, 0);
+        s.template_rows.assign(graph.template_count, 0);
+        for (const auto &shell : outer) {
+            if (shell.graph_invocation < 0) continue;
+            const uint32_t tmpl_idx = graph.invocations[shell.graph_invocation].template_index;
+            if (!s.template_checked[tmpl_idx]) {
+                if (!validate_graph_body_skeleton(graph.templates[tmpl_idx], &s.template_rows[tmpl_idx])) return false;
+                s.template_checked[tmpl_idx] = 1;
+            }
         }
     }
-
     s.scheduled.resize(outer.size());
     for (size_t id = 0; id < outer.size(); ++id)
         s.scheduled[id] = static_cast<uint8_t>(outer[id].inline_completed);
@@ -433,6 +513,8 @@ inline bool plan_calendar_phases_impl(
         phase.allow_cross_group_handoffs = true;
         phase.phase_exit_sync = phase_exit_sync;
         phase.materialized = false;
+        phase.prepared.reset();
+        phase.contract.resources.clear();
         phase.tasks.clear();
         phase.fanins.clear();
         phase.task_ids.assign(ids.begin(), ids.end());
@@ -486,12 +568,16 @@ inline bool plan_calendar_phases_impl(
         gphase.allow_cross_group_handoffs = true;
         gphase.phase_exit_sync = true;
         gphase.materialized = false;
+        gphase.prepared.reset();
+        gphase.contract.resources.clear();
+        gphase.execution_rows = 0;
+        gphase.skeleton_task_count = 0;
         gphase.task_ids.clear();
         gphase.tasks.clear();
         gphase.fanins.clear();
-        if constexpr (Materialize) {
+        if constexpr (Scope == PhaseScope::Full) {
             if (!populate_graph_phase(graph.templates[invocation.template_index], gphase)) return false;
-        } else {
+        } else if constexpr (Scope == PhaseScope::Skeleton) {
             gphase.skeleton_task_count = graph.templates[invocation.template_index].tasks.size();
             gphase.execution_rows = s.template_rows[invocation.template_index];
         }
@@ -514,7 +600,15 @@ inline bool plan_calendar_phases_impl(
 inline bool plan_calendar_phases(
     const std::vector<TaskInput> &outer, const GraphPlanInput &graph, std::vector<CalendarPhase> *out
 ) {
-    return calendar_phase_detail::plan_calendar_phases_impl<true>(outer, graph, out);
+    using namespace calendar_phase_detail;
+    return plan_calendar_phases_impl<PhaseScope::Full>(outer, graph, out);
+}
+
+inline bool plan_outer_calendar_phases(
+    const std::vector<TaskInput> &outer, const GraphPlanInput &graph, std::vector<CalendarPhase> *out
+) {
+    using namespace calendar_phase_detail;
+    return plan_calendar_phases_impl<PhaseScope::Outer>(outer, graph, out);
 }
 
 // Validate the outer DAG and every referenced Graph body, populating only the
@@ -523,7 +617,8 @@ inline bool plan_calendar_phases(
 inline bool plan_calendar_phases_skeleton(
     const std::vector<TaskInput> &outer, const GraphPlanInput &graph, std::vector<CalendarPhase> *out
 ) {
-    return calendar_phase_detail::plan_calendar_phases_impl<false>(outer, graph, out);
+    using namespace calendar_phase_detail;
+    return plan_calendar_phases_impl<PhaseScope::Skeleton>(outer, graph, out);
 }
 
 }  // namespace simpler::percounter

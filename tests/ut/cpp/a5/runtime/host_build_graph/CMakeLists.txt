@@ -51,6 +51,10 @@ a5_hbg_case(test_hbg_calendar_phases.cpp ORCH TIMEOUT 20
         ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp ${HOST_LOG_TEST_SOURCES}
     INCLUDES ${A5_HBG_DIR})
 
+a5_hbg_case(test_hbg_calendar_tp8.cpp NO_OBJS TIMEOUT 120
+    SOURCES ${A5_HBG_CALENDAR_SOURCES} ${HOST_LOG_TEST_SOURCES}
+    INCLUDES ${A5_HBG_DIR})
+
 a5_hbg_case(test_hbg_scheduler_contracts.cpp
     INCLUDES ${A5_HBG_DIR}/aicpu)
 

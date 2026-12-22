@@ -14,11 +14,14 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdint>
+#include <memory>
+#include <utility>
 #include <vector>
 
 #include "calendar_costs.h"
 #include "calendar_phases.h"
 #include "calendar_plan.h"
+#include "calendar_protocol_score.h"
 #include "common/unified_log.h"
 #include "host_build_graph/host/graph_submit.h"
 #include "host_build_graph/host/orch_ops.h"
@@ -68,6 +71,17 @@ inline uint64_t outer_calendar_signature(const OrchContext &ctx, int32_t count) 
     add(orch.phase_anchors.size());
     for (auto id : orch.phase_anchors)
         add(id);
+    // Submission already orders recipients and sorts each distinct predecessor list.
+    const auto &resources = orch.calendar.resources;
+    if (!resources.empty()) {
+        add(resources.size());
+        for (const auto &resource : resources) {
+            add(resource.task);
+            add(resource.predecessors.size());
+            for (auto id : resource.predecessors)
+                add(id);
+        }
+    }
     return hash;
 }
 
@@ -98,6 +112,21 @@ inline void bind_calendar_cost_ops(OrchOps &ops) {
     };
 }
 
+// Offline seeds can execute before any online scoring. Check the encoded
+// resource protocol now and keep the exact prefix that passed replay.
+inline bool validate_offline_resources(
+    const CalendarPhase &phase, uint32_t clusters, const std::vector<CalendarRowCost> &costs, CalendarPlan &plan
+) {
+    if (phase.contract.resources.empty()) return true;
+    auto prepared = std::make_shared<range_calendar_detail::PreparedOrdinaryCalendar>();
+    uint64_t cycles = 0;
+    if (!range_calendar_detail::prepare_ordinary_calendar(phase, plan, clusters, *prepared) ||
+        !evaluate_calendar_protocol(phase, clusters, plan, costs, {}, &cycles, true, prepared.get()))
+        return false;
+    plan.prepared = std::move(prepared);
+    return true;
+}
+
 inline bool build_initial_outer_calendar(
     const CalendarPhase &phase, uint32_t clusters, const simpler::hbg::CalendarCostProfile &profile, size_t total_tasks,
     CalendarPlan *out
@@ -120,7 +149,8 @@ inline bool build_initial_outer_calendar(
         // The online backfill window admits near-ready priority tasks, creating
         // the wait intervals that smaller, ready tasks can occupy.
         if (profile.fill_wait_gaps) options.priority_window_cycles = 20000;
-        if (build_static_calendar(phase.tasks, clusters, costs, out, options)) {
+        if (build_static_calendar(phase.tasks, clusters, costs, out, options) &&
+            validate_offline_resources(phase, clusters, costs, *out)) {
             LOG_INFO(
                 "A5 calendar: OFFLINE signature=%016" PRIx64 " rows=%zu stable_mix_blocks=%d fill_wait_gaps=%d",
                 profile.graph_signature, costs.size(), options.stable_mix_blocks, options.fill_wait_gaps

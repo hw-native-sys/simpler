@@ -33,13 +33,13 @@ struct RangeRecord {
     uint32_t timing;
 };
 
-uint32_t physical_task(uint32_t local, const CalendarPhase &phase, const std::vector<uint32_t> &body_base) {
-    return phase.invocation < 0 ? phase.task_ids[local] : body_base[phase.invocation] + phase.task_ids[local];
+uint32_t physical_task(uint32_t local, const CalendarPhase &phase, uint32_t base) {
+    return base + phase.task_ids[local];
 }
 
 void materialize_fused_fanins(
-    const CalendarPhase &phase, const CalendarWaitPlan &waits, const std::vector<uint32_t> &body_base,
-    RangeCalendarImage &image, std::vector<uint32_t> &fused_consumers, std::vector<bool> &no_counter
+    const CalendarPhase &phase, const CalendarWaitPlan &waits, uint32_t base, RangeCalendarImage &image,
+    std::vector<uint32_t> &fused_consumers, std::vector<bool> &no_counter
 ) {
     if (waits.fused_fanin_credits.empty()) return;
     fused_consumers.assign(phase.tasks.size(), UINT32_MAX);
@@ -54,7 +54,7 @@ void materialize_fused_fanins(
         group.slot = image.fanin_slot_count++;
         for (size_t i = 0; i < inputs.size(); ++i) {
             const auto producer = inputs[i];
-            group.producers[i] = physical_task(producer, phase, body_base);
+            group.producers[i] = physical_task(producer, phase, base);
             group.defer_mask |= uint32_t{phase.tasks[producer].may_defer} << i;
             no_counter[producer] = true;
         }
@@ -151,8 +151,8 @@ bool validate_range_input_dimensions(
         const auto &input = inputs[p];
         if (!input.phase || !input.plan) return false;
         const auto &plan = *input.plan;
-        const size_t tasks = input.phase->task_count();
-        const size_t rows = input.phase->execution_rows;
+        const size_t tasks = input.execution_phase()->task_count();
+        const size_t rows = input.execution_phase()->execution_rows;
         if (plan.rows.size() != rows || !plan.waits.has_dimensions(rows, tasks)) {
             LOG_ERROR(
                 "A5 calendar: plan dimensions mismatch: phase=%zu planned_tasks=%zu current_tasks=%zu "
@@ -231,15 +231,23 @@ bool prepare_range_templates(
     };
     for (const auto &input : inputs) {
         if (!input.phase || !input.plan || input.plan->plan_uid == 0 ||
-            input.phase->fanins.size() != input.phase->tasks.size() ||
-            input.phase->task_ids.size() != input.phase->tasks.size()) {
+            input.execution_phase()->fanins.size() != input.execution_phase()->tasks.size() ||
+            input.execution_phase()->task_ids.size() != input.execution_phase()->tasks.size()) {
             return false;
         }
-        CachedRangeCalendar::PhaseTemplateKey key = make_phase_template_key(*input.phase, *input.plan, clusters);
+        CachedRangeCalendar::PhaseTemplateKey key =
+            make_phase_template_key(*input.execution_phase(), *input.plan, clusters);
         auto [entry, first] = templates.try_emplace(key);
         if (!first) {
             if (input.cacheable) record_reusable(entry->second);
             by_input.push_back(entry->second.get());
+            continue;
+        }
+        if (const auto &prepared = input.execution_phase()->prepared) {
+            if (prepared->key != key) return false;
+            entry->second = prepared;
+            if (input.cacheable) record_reusable(prepared);
+            by_input.push_back(prepared.get());
             continue;
         }
         // Allow borrowed in-flight REUSE plans (input.cacheable == false) to
@@ -270,7 +278,8 @@ bool prepare_range_templates(
             auto candidate = std::make_shared<CachedPhaseTemplate>();
             candidate->key = entry->first;
             candidate->owner_plan = input.plan;
-            if (!prepare_range_template(*input.phase, *input.plan, clusters, candidate->prepared)) return false;
+            if (!prepare_range_template(*input.execution_phase(), *input.plan, clusters, candidate->prepared))
+                return false;
             entry->second = std::move(candidate);
         }
         if (input.cacheable) record_reusable(entry->second);
@@ -337,14 +346,15 @@ bool assemble_range_calendar(
                 if (rows_offset == 0) return false;
                 layout = &source.layout;
             } else {
-                if (input.phase->fanins.size() != input.phase->tasks.size() ||
-                    input.phase->task_ids.size() != input.phase->tasks.size()) {
+                if (input.execution_phase()->fanins.size() != input.execution_phase()->tasks.size() ||
+                    input.execution_phase()->task_ids.size() != input.execution_phase()->tasks.size()) {
                     return false;
                 }
                 CachedRangeCalendar::PhaseTemplateKey key =
-                    make_phase_template_key(*input.phase, *input.plan, clusters);
+                    make_phase_template_key(*input.execution_phase(), *input.plan, clusters);
                 auto [entry, inserted] = templates.try_emplace(key);
-                if (inserted && !emit_template(image, *input.phase, *input.plan, clusters, entry->second)) return false;
+                if (inserted && !emit_template(image, *input.execution_phase(), *input.plan, clusters, entry->second))
+                    return false;
                 layout = &entry->second;
                 rows_offset = layout->rows_offset;
             }
@@ -371,10 +381,11 @@ bool assemble_range_calendar(
     for (uint32_t p = 0; p < inputs.size(); ++p) {
         const auto &input = inputs[p];
         if (input.phase == nullptr || input.plan == nullptr) return false;
-        const auto &phase = *input.phase;
+        const auto &phase = *input.execution_phase();
+        const auto slot = input.phase->invocation;
         const auto &plan = *input.plan;
-        if (phase.invocation >= 0) {
-            const auto inv = static_cast<size_t>(phase.invocation);
+        if (slot >= 0) {
+            const auto inv = static_cast<size_t>(slot);
             if (inv >= graphs.invocation_count || graph_seen[inv]) return false;
             graph_seen[inv] = true;
             if (p == 0) {
@@ -385,9 +396,9 @@ bool assemble_range_calendar(
             }
             graph_order.push_back(static_cast<uint32_t>(inv));
         }
-        const auto *invocation = phase.invocation < 0 ? nullptr : &graphs.invocations[phase.invocation];
+        const auto *invocation = slot < 0 ? nullptr : &graphs.invocations[slot];
         const auto *graph = invocation == nullptr ? nullptr : &graphs.templates[invocation->template_index];
-        const uint32_t base = graph == nullptr ? 0 : body_base[phase.invocation];
+        const uint32_t base = graph == nullptr ? 0 : body_base[slot];
         const auto *prepared = !has_graph ? plan.prepared.get() : nullptr;
         RangeCalendarTemplate ordinary_template;
         const RangeCalendarTemplate *layout;
@@ -419,13 +430,13 @@ bool assemble_range_calendar(
 
         std::vector<uint32_t> fused_consumers;
         std::vector<bool> no_counter;
-        materialize_fused_fanins(phase, waits, body_base, image, fused_consumers, no_counter);
+        materialize_fused_fanins(phase, waits, base, image, fused_consumers, no_counter);
         if (!tmpl.barrier_schedule.empty() || has_graph) {
             image.barrier_only_completion.resize(total_tasks);
             no_counter.resize(phase.tasks.size());
             for (uint32_t task = 0; task < phase.tasks.size(); ++task) {
                 if (tmpl.completion_observers[task] != CompletionObserver::BarrierOnly) continue;
-                image.barrier_only_completion[physical_task(task, phase, body_base)] = true;
+                image.barrier_only_completion[physical_task(task, phase, base)] = true;
                 no_counter[task] = true;
             }
         }
@@ -434,7 +445,7 @@ bool assemble_range_calendar(
         std::vector<uint32_t> exit_tasks;
         for (uint32_t task = 0; task < phase.tasks.size(); ++task)
             if (tmpl.completion_observers[task] == CompletionObserver::PhaseExit && phase.tasks[task].active_mask != 0)
-                exit_tasks.push_back(physical_task(task, phase, body_base));
+                exit_tasks.push_back(physical_task(task, phase, base));
         if (has_graph && exit_tasks.size() > UINT16_MAX) return false;
         const uint32_t exit_offset = image.allocate<CalendarWait>(exit_tasks.size());
         if (!exit_tasks.empty() && exit_offset == 0) return false;
@@ -460,7 +471,7 @@ bool assemble_range_calendar(
         }
 
         for (uint32_t task = 0; task < phase.tasks.size(); ++task) {
-            const uint32_t global = physical_task(task, phase, body_base);
+            const uint32_t global = physical_task(task, phase, base);
             const auto &task_input = phase.tasks[task];
             if (task_input.sync_start) {
                 const uint32_t domain = task_input.is_mix ? 2 : task_input.core_type_index;
@@ -486,7 +497,7 @@ bool assemble_range_calendar(
                     if (producer < 0 || static_cast<uint32_t>(producer) >= task) return false;
                     image.waits.push_back(
                         {static_cast<uint32_t>(wait_offset + (i + fanin) * sizeof(CalendarWait)), kind,
-                         physical_task(producer, phase, body_base), 0, inlined}
+                         physical_task(producer, phase, base), 0, inlined}
                     );
                 }
                 return true;
@@ -520,7 +531,7 @@ bool assemble_range_calendar(
                 uint32_t i = 0;
                 for (int32_t producer : barrier_producers) {
                     if (!may_defer(producer)) continue;
-                    const uint32_t physical = physical_task(producer, phase, body_base);
+                    const uint32_t physical = physical_task(producer, phase, base);
                     const auto &shape = phase.tasks[producer];
                     const auto credits = static_cast<uint32_t>(shape.block_num) * shape.subtask_count;
                     const auto kind = image.barrier_only_completion[physical] ?
@@ -936,7 +947,7 @@ bool build_cached_range_calendar_shared(
         return false;
     const auto all_materialized = [&]() {
         return std::all_of(inputs.begin(), inputs.end(), [](const RangeCalendarInput &input) {
-            return input.phase != nullptr && input.phase->materialized;
+            return input.phase != nullptr && input.execution_phase()->materialized;
         });
     };
     if (!cache || inputs.empty() || (!has_graph && !cache_full_image)) {

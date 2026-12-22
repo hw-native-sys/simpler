@@ -12,10 +12,23 @@
 #pragma once
 
 #include "calendar_event_score.h"
+#include "calendar_template.h"
 
 namespace simpler::percounter {
 
 struct CalendarPhase;
+
+namespace calendar_detail {
+
+// Replays already encoded rows. The caller has validated the placement against shape.
+bool replay_calendar_protocol(
+    const CalendarPhase &phase, uint32_t clusters, const CalendarPlan &plan, const Shape &shape,
+    const range_calendar_detail::RangeCalendarTemplate &layout, const std::vector<std::byte> &bytes,
+    const std::vector<CalendarRowCost> &costs, const CalendarEventCosts &events, uint64_t &prediction,
+    bool allow_fused_fanins
+);
+
+}  // namespace calendar_detail
 
 bool evaluate_calendar_protocol(
     const CalendarPhase &phase, uint32_t clusters, const CalendarPlan &plan, const std::vector<CalendarRowCost> &costs,

@@ -37,6 +37,9 @@ struct RangeCalendarInput {
     // may read existing live templates for this bind, but must not write back
     // into phase_templates or admit full range_images.
     bool cacheable{true};
+    // Repeated invocations share a scheduled body. The outer slot supplies the current invocation index.
+    std::shared_ptr<const CalendarPhase> graph_body{};
+    const CalendarPhase *execution_phase() const { return graph_body ? graph_body.get() : phase; }
 };
 
 struct RangeCalendarImage {

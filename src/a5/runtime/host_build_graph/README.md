@@ -5,6 +5,41 @@ for each physical lane. A lane executes its rows in order. Ordinary tasks and
 Graph invocations can appear in the same submission. The Host partitions the
 outer DAG into phases and inserts `SyncAll` control rows at Graph boundaries.
 
+## Resource dependencies
+
+Use `rt_submit_task_with_resource_deps(kernels, args, predecessors, count)`
+when a kernel may hold a lane while it waits for work outside the local DAG.
+The Host copies the predecessor IDs during submission. Both ends must be
+ordinary kernels in the same A5 phase. A predecessor must already exist.
+The task window bounds distinct predecessors. The Host validates every
+supplied ID, folds duplicates and removes existing completion dependencies.
+See the [shared ABI contract](../../../../docs/developer-guide.md#host-build-graph-orchestration-abi)
+before reusing a compiled orchestration library.
+Keep the set of resource edges fixed for a given `outer_calendar_hash`.
+
+For an edge A → B, the placement must let A and its prerequisites make
+progress even if B never returns. B may start before A completes. The edge
+does not add a device wait, make data visible or extend buffer lifetime.
+Use ordinary dependencies for values that B reads from A.
+
+Cold placement checks lane order and synchronization against the order in
+which blocks were placed. For predicates and deferrable tasks, a directed
+event check distinguishes a blocking prerequisite from an independent
+branch that only shares a successor. A predicate or deferred completion on B
+is allowed when it cannot block A or another protected predecessor. If B
+also protects a resource, its own progress must be proved. PGO checks the
+proposed execution order, including barriers and start cohorts. The check
+adds ordering constraints to the local event graph without charging extra
+cycles or changing the device image format.
+Both endpoints stay in their original phase during optimization.
+
+The caller owns communication order, matching peer operations, launch of
+all participants, and signal reset before reuse. For example, a fused Mesh
+kernel whose sending blocks publish before waiting can use `sync_start`
+to reserve capacity for all blocks. A subsequent gather can depend on its
+local publication for data and on an earlier branch for resources. The
+scheduler has no knowledge of peer ranks or message order.
+
 ## Image and execution
 
 | Storage | Contents and operations |
@@ -561,6 +596,8 @@ registration.
 With caching enabled, all three `CallConfig.calendar_pgo_mode` settings look up
 the same outer and sub-Graph plans. A hit reuses the published plan. An
 in-flight training run lends its initial plan without starting another sample.
+Concurrent misses for the same outer hash recheck the cache after waiting
+for the first builder. Other outer hashes can build independently.
 The mode determines what happens on a miss in each scope.
 
 | Mode | Outer miss | Sub-Graph miss |
@@ -615,7 +652,8 @@ plans:
    `OuterCalendarPlan`, capturing the outer phase skeleton (initial and placed
    phase counts, fixed Graph invocation `(phase_index, shell_task_id)` slots,
    and cross-phase ordinary task membership `positions`) together with
-   `CalendarPlan`s for every surviving ordinary phase. Pure-Graph outer
+   the final ordinary phases, folded dependencies, sink IDs and executable
+   plans. Pure-Graph outer
    orchestrations publish their phase skeleton directly on first miss without
    device sampling. In `"default"` mode, a miss with ordinary tasks samples all
    ordinary phases and runs cross-phase ordinary placement plus intra-phase
@@ -631,6 +669,14 @@ Each chip plans, trains and caches its own calendar, including when an L3
 worker submits a group. Each chip may move ordinary tasks across phases
 within its own dependency windows. A device start gate synchronizes execution
 without exchanging calendar plans or training data between chips.
+
+The Host looks up each scope before planning it. A hit reuses the final
+phase mapping, lane order, barriers and waits. Each plan retains its prepared
+templates for its lifetime, including after eviction from both assembly
+caches. The template pool limit therefore bounds the index, while memory for
+live plans also depends on their phase and row counts. Graph invocations bind
+their current task base and arguments on every run. A mixed hit only plans
+the missing scope.
 
 On top of the selected plans, `CalendarCache` maintains two `plan_uid`-driven
 assembly caches without re-traversing task or Graph templates on warm binds:
@@ -687,7 +733,7 @@ or rollback. A rejected bind leaves the pending entry intact.
 Cold binds with DFX record exact reference structures (covering
 cluster count, task counts, Graph phase slot positions, active kernel IDs,
 block/subtask counts, sync/predicate/defer/anchor flags, task timing slots,
-sub-Graph argument prefetch layout words, and pre/post-fold dependency edges),
+sub-Graph argument prefetch layout words, and dependencies before folding),
 and warm hits report the first mismatching task and field and fail bind without
 corrupting the cached plan. Buckets for the same Config share an immutable
 reference. Each bucket records independently whether DFX was enabled when it
@@ -734,13 +780,19 @@ bool accepted = rt_set_calendar_costs(costs);
 
 The setter copies matching costs. A zero cost, wrong length or mismatched
 signature returns false and restores normal placement. The signature covers
-the callable image, task order, dependencies, kernel IDs, block counts, active
-masks, execution attributes, tensor geometry and cluster count. Addresses and scalar values
+the callable image, task order, completion dependencies, resource recipients
+and their distinct predecessors, kernel IDs, block counts, active masks,
+execution attributes, tensor geometry and cluster count. Addresses and scalar values
 stay local to the current bind. Explicit Graph submissions and recording
 callbacks return an empty profile and decline offline costs.
 Gap filling uses the same 20,000-cycle priority window as online backfill.
 An `A5 calendar: OFFLINE` INFO log reports the signature, row count and
 placement options when the Host builds a plan from these costs.
+
+For a phase with resource dependencies, the Host replays the encoded offline
+plan before it can run or enter the cache. If the replay cannot prove local
+progress, the Host tries ordinary cold placement with its own checks.
+A cache hit reuses the verified plan without repeating the replay.
 
 An accepted profile only affects initial placement on a cache miss or when
 `disable_pgo=True`. A cached plan or an in-progress training seed takes

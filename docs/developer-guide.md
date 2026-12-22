@@ -147,6 +147,26 @@ Platform documentation: [A2/A3](../src/a2a3/docs/platform.md),
 1. `simpler_setup/kernel_compiler.py` — compiles user-written kernel `.cpp` files (one per `func_id`)
 2. `python/bindings/` — nanobind extension providing ChipWorker, task types, and distributed types to Python
 
+### Host Build Graph orchestration ABI
+
+Rebuild the runtime and all orchestration shared libraries together on A2/A3,
+A5 and WSE, including libraries that submit no resource edges. Use
+`KernelCompiler.compile_orchestration("host_build_graph", ...)` from the
+matching installation and replace cached orchestration binaries. Roll back
+both sides together.
+
+At registration the Host calls the library's `framework_check_orch_abi` with
+ABI version 2, `sizeof(OrchOps)` and the runtime's capability mask. A missing
+symbol, a version or size mismatch, or an unknown bit fails registration.
+Reordering fields without changing the table size requires a version bump
+because the check cannot detect the change.
+
+All three backends recognize bit 0 (`ORCH_CALENDAR_RESOURCES`). Only A5
+advertises it and accepts nonempty resource lists for ordinary tasks in
+the same phase. A2/A3 and WSE pass a zero mask and reject nonempty lists
+at submission. A zero count follows the backend's ordinary submission rules.
+Use `rt_submit_wse_task` for WSE placement.
+
 ### Path resolution
 
 `simpler_setup/environment.py::PROJECT_ROOT` returns one of two layouts depending on how the package was installed:

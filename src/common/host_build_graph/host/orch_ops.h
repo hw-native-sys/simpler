@@ -19,10 +19,10 @@
  * dlopened RTLD_NOW|RTLD_LOCAL — has no way to bind them by name. This table is how
  * it reaches the runtime instead: the runtime fills it, the .so calls through it.
  *
- * The runtime and the orchestration .so include this same definition, which is what
- * makes the field order they agree on a single fact rather than two. Nothing would
- * catch a disagreement: a call dispatches through whatever pointer sits at the
- * offset the caller believes in.
+ * All HBG backends require framework_check_orch_abi at registration. It
+ * checks the version, table size and recognized capability bits. A same-size
+ * field reorder is invisible to the size check and requires a version bump.
+ * Rebuild the runtime and orchestration .so together for every ABI change.
  *
  * The header names only the argument types the signatures need, and no runtime
  * implementation types, for the same reason the orchestration .so links no runtime
@@ -52,6 +52,11 @@ struct OrchContext;
 namespace simpler::hbg {
 struct CalendarCostProfile;
 }
+
+constexpr uint32_t ORCH_ABI_VERSION = 2;
+// Only A5 advertises support for nonempty resource predecessor lists.
+constexpr uint32_t ORCH_CALENDAR_RESOURCES = 1;
+using OrchCheckAbi = bool (*)(uint32_t version, uint32_t bytes, uint32_t capabilities);
 
 struct OrchOps {
     TaskOutputTensors (*submit_task)(OrchContext *ctx, const MixedKernels &mixed_kernels, const CoreTaskArgs &args);
@@ -115,4 +120,7 @@ struct OrchOps {
     ){nullptr};
     simpler::hbg::CalendarCostProfile (*calendar_cost_profile)(OrchContext *ctx){nullptr};
     bool (*set_calendar_costs)(OrchContext *ctx, const simpler::hbg::CalendarCostProfile &profile){nullptr};
+    TaskOutputTensors (*submit_task_with_resource_deps)(
+        OrchContext *, const MixedKernels &, const CoreTaskArgs &, const TaskId *, uint32_t
+    ){nullptr};
 };

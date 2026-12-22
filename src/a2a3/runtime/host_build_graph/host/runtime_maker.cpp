@@ -1151,6 +1151,12 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
         // The orch .so has its own framework_bind_orch_context and the context
         // pointer it sets (orchestration/common.cpp is compiled into it); resolve it
         // now so the per-run bind can set it before the .so's inline rt_submit_* run.
+        auto check_abi = reinterpret_cast<OrchCheckAbi>(dlsym(handle, "framework_check_orch_abi"));
+        if (!check_abi || !check_abi(ORCH_ABI_VERSION, sizeof(OrchOps), 0)) {
+            LOG_ERROR("host-orch: incompatible orchestration ABI or Calendar capabilities");
+            dlclose(handle);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
         void *bind_sym = dlsym(handle, "framework_bind_orch_context");
         if (bind_sym == nullptr) {
             LOG_ERROR("host-orch: orch .so does not export framework_bind_orch_context: %s", dlerror());
