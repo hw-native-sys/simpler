@@ -16,11 +16,18 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 from simpler.buffer import ImportContext, ImportRegistry
-from simpler.callable_identity import CallableHandle
 from simpler.comm_endpoints import DEVICE_AICPU
 from simpler.host_ddr_l3 import ChildHostMappings, _decode
 from simpler.orchestrator import Orchestrator
-from simpler.task_interface import DataType, TaskArgs, TensorTransfer, _materialize_chip_task_args
+from simpler.task_interface import (
+    ArgDirection,
+    CallConfig,
+    ChipCallable,
+    DataType,
+    TaskArgs,
+    TensorTransfer,
+    _materialize_chip_task_args,
+)
 from simpler.worker import _COMM_INIT_HEADER, _CTRL_HOST_DDR, Worker, WorkerType, _callback_frame_for, _Lifecycle
 
 
@@ -33,6 +40,9 @@ def _args(tensor):
 @pytest.fixture
 def l3(monkeypatch):
     worker = Worker(level=3, device_ids=[0, 1], platform="a5", runtime="tensormap_and_ringbuffer", num_sub_workers=0)
+    handle = worker.register(
+        ChipCallable.build(signature=[ArgDirection.IN], func_name="read", binary=b"x", children=[])
+    )
     worker._lifecycle = _Lifecycle.READY
     worker._chip_shms = [None, None]
     events = []
@@ -104,16 +114,6 @@ def l3(monkeypatch):
     monkeypatch.setattr(worker, "_broadcast_child_shutdown", lambda _shms: None)
     monkeypatch.setattr(worker, "_reclaim_child_groups", lambda _deadline: worker._chip_shms.clear())
 
-    def resolve_handle(handle, **_kwargs):
-        return SimpleNamespace(
-            digest=handle.digest,
-            kind=handle.kind,
-            target_namespace=handle.target_namespace,
-            eligible_worker_ids=(0, 1),
-            target=SimpleNamespace(ccu_module_count=0),
-        )
-
-    monkeypatch.setattr(worker, "_resolve_handle", resolve_handle)
     dispatches = {}
     local_args = []
 
@@ -149,7 +149,7 @@ def l3(monkeypatch):
         native_orch=native_orch,
         events=events,
         local_args=local_args,
-        handle=CallableHandle("sha256:" + "00" * 32, "CHIP_CALLABLE", "LOCAL_CHIP"),
+        handle=handle,
     )
     yield state
     for chip, child in zip(chips, children, strict=True):
@@ -499,7 +499,9 @@ def test_raw_close_in_callback_refuses_without_poisoning_mapping(l3):
 def test_unsupported_l3_child_map_is_refused_before_dispatch(l3, platform, runtime):
     l3.worker._config["platform"] = platform
     l3.worker._config["runtime"] = runtime
+    config = CallConfig()
+    config.outer_calendar_hash = 0
     with pytest.raises(RuntimeError, match="L3 MAP requires"):
-        l3.worker.submit(dispatch_both(l3), TaskArgs())
+        l3.worker.submit(dispatch_both(l3), TaskArgs(), config)
     l3.native_orch.submit_next_level_group.assert_not_called()
     l3.transport.control_payload.assert_not_called()

@@ -1823,18 +1823,16 @@ def test_remote_registry_serializes_same_digest(operation, kind, monkeypatch):
     if kind == "chip":
         worker, _ = _l3_with_mpi_chip()
         target = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
-        guard_name = "_chip_registry_guard"
     else:
         worker = Worker(level=4, deployment={"children": [{"num_sub_workers": 1}]})
         assert worker._nested_mpi_subworker_parents() == (0,)
         target = len
-        guard_name = "_python_registry_guard"
     fake = FakeRemoteRegistry()
     worker._worker = fake  # type: ignore[assignment]
     worker._lifecycle = worker_mod._Lifecycle.READY
     previous = worker.register(target) if operation == "unregister" else None
     controls.clear()
-    guard_for_digest = getattr(worker, guard_name, contextlib.nullcontext)
+    guard_for_digest = worker._callable_transaction_lock
 
     @contextlib.contextmanager
     def observe_guard(digest):
@@ -1851,7 +1849,7 @@ def test_remote_registry_serializes_same_digest(operation, kind, monkeypatch):
         with lock:
             yield
 
-    monkeypatch.setattr(worker, guard_name, observe_guard, raising=False)
+    monkeypatch.setattr(worker, "_callable_transaction_lock", observe_guard)
 
     def compete():
         nonlocal contender_id
@@ -1928,21 +1926,194 @@ def test_remote_chip_registration_failure_rolls_back_provisional_handle(failure,
         assert worker._resolve_handle(existing).digest == digest
 
 
-def test_local_chip_unregister_error_allows_reregistration(capsys):
+def _race_registry_calls(worker, monkeypatch, first, second):
+    """Pause the first control until the contender reaches the lock or returns."""
+    entered = threading.Event()
+    resume = threading.Event()
+    contending = threading.Event()
+    transaction_lock = worker._callable_transaction_lock
+
+    def pause():
+        entered.set()
+        assert resume.wait(5)
+
+    def observe_lock(digest):
+        lock = transaction_lock(digest)
+        contending.set()
+        return lock
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        pending = executor.submit(first, pause)
+        try:
+            assert entered.wait(5)
+            monkeypatch.setattr(worker, "_callable_transaction_lock", observe_lock)
+            contender = executor.submit(second)
+            contender.add_done_callback(lambda _: contending.set())
+            assert contending.wait(5)
+        finally:
+            resume.set()
+        pending.result(timeout=5)
+        return contender.result(timeout=5)
+
+
+def test_remote_orch_registration_during_final_release_reinstalls_dispatcher(monkeypatch):
+    worker = _attached_mpi_l4()
+    target = RemoteCallable(_REMOTE_NOOP_ORCH_TARGET)
+    old = worker.register(target, workers=[0])
+    native = MagicMock()
+    native.remote_prepare_register.return_value = _FakeRemoteControlResult(0)
+    native.remote_commit_register.return_value = _FakeRemoteControlResult(0)
+    worker._worker = native
+    worker._lifecycle = worker_mod._Lifecycle.READY
+
+    def release(pause):
+        def unregister(*_args):
+            pause()
+            return _FakeRemoteControlResult(0)
+
+        native.remote_unregister.side_effect = unregister
+        worker.unregister(old)
+
+    new = _race_registry_calls(worker, monkeypatch, release, lambda: worker.register(target, workers=[0]))
+    native.remote_prepare_register.assert_called_once()
+    native.remote_commit_register.assert_called_once()
+    assert worker._resolve_handle(new).digest == old.digest
+    with pytest.raises(KeyError, match="not live"):
+        worker._resolve_handle(old)
+
+
+@pytest.mark.parametrize("transport", ["mailbox", pytest.param("mpi", marks=pytest.mark.direct_mpi)])
+def test_pending_sub_registration_cannot_release_last_reference_of_a_queued_run(monkeypatch, transport, require_mpi):
+    if transport == "mpi":
+        require_mpi(native=True, default_mpich=True)
+    with Worker(level=3, num_sub_workers=1, platform="a2a3sim", l2_transport=transport) as worker:
+        handle = worker.register(_py_target)
+        worker.init()
+        predecessor = worker.submit(lambda *_: None)
+        queued = worker.submit(lambda orch, *_: orch.submit_sub(handle), success_predecessor=predecessor)
+        broadcast = worker._broadcast_py_control_results
+
+        def duplicate(pause):
+            def fail_register(worker_types, sub_cmd, **kwargs):
+                if sub_cmd == worker_mod._CTRL_PY_REGISTER:
+                    pause()
+                    raise RuntimeError("child registration failed")
+                return broadcast(worker_types, sub_cmd, **kwargs)
+
+            monkeypatch.setattr(worker, "_broadcast_py_control_results", fail_register)
+            with pytest.raises(RuntimeError, match="child registration failed"):
+                worker.register(_py_target)
+
+        try:
+            with pytest.raises(RuntimeError, match="unretired run"):
+                _race_registry_calls(worker, monkeypatch, duplicate, lambda: worker.unregister(handle))
+        finally:
+            queued.wait()
+        worker.unregister(handle)
+
+
+def test_rejected_submission_does_not_hold_unused_callable_until_wait():
+    with Worker(level=3, num_sub_workers=2, l2_transport="mailbox") as worker:
+        rejected = worker.register(lambda args: None, workers=[0])
+        submitted = worker.register(lambda args: None, workers=[1])
+        worker.init()
+
+        def dispatch(orch, args, cfg):
+            with pytest.raises(ValueError, match="requires a worker"):
+                orch.submit_sub(rejected, worker=1)
+            orch.submit_sub(submitted, worker=1)
+
+        run = worker.submit(dispatch)
+        try:
+            worker.unregister(rejected)
+            with pytest.raises(RuntimeError, match="unretired run"):
+                worker.unregister(submitted)
+        finally:
+            run.wait()
+        worker.unregister(submitted)
+
+
+@pytest.mark.parametrize("transport", ["mpi", "mailbox"])
+def test_interrupted_chip_unregister_blocks_reuse_and_finishes_other_targets(transport):
+    worker = Worker(level=3, device_ids=[0, 1], platform="a2a3sim", l2_transport=transport)
+    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+    handle = worker.register(chip)
+    native = MagicMock()
+    native.broadcast_unregister_all.side_effect = KeyboardInterrupt
+    native.remote_unregister.side_effect = [KeyboardInterrupt, _FakeRemoteControlResult(1)]
+    worker._worker = native
+    worker._lifecycle = worker_mod._Lifecycle.READY
+
+    with pytest.raises(KeyboardInterrupt):
+        worker.unregister(handle)
+    if transport == "mpi":
+        assert [call.args[0] for call in native.remote_unregister.call_args_list] == [0, 1]
+    with pytest.raises(KeyError, match="not live"):
+        worker.unregister(handle)
+    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
+        worker.register(chip)
+
+
+@pytest.mark.parametrize("phase", ["duplicate", "rollback"])
+def test_interrupted_mailbox_chip_install_blocks_unconfirmed_reuse(phase):
+    worker = Worker(level=3, device_ids=[0, 1], platform="a2a3sim", l2_transport="mailbox")
+    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+    native = MagicMock()
+    if phase == "duplicate":
+        worker.register(chip)
+        native.broadcast_register_all.side_effect = KeyboardInterrupt
+    else:
+        native.broadcast_register_all.return_value = [
+            _FakeRemoteControlResult(0),
+            _FakeRemoteControlResult(1, ok=False, error_message="registration failed"),
+        ]
+        native.control_digest_only.side_effect = KeyboardInterrupt
+    worker._worker = native
+    worker._lifecycle = worker_mod._Lifecycle.READY
+
+    with pytest.raises(KeyboardInterrupt):
+        worker.register(chip)
+    native.broadcast_unregister_all.assert_not_called()
+    native.broadcast_register_all.side_effect = None
+    native.broadcast_register_all.return_value = []
+    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
+        worker.register(chip)
+
+
+def test_mpi_chip_unregister_reports_each_unconfirmed_target(capsys):
+    worker = Worker(level=3, device_ids=[0, 1], platform="a2a3sim", l2_transport="mpi")
+    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+    handle = worker.register(chip)
+    native = MagicMock()
+    native.remote_unregister.side_effect = [
+        _FakeRemoteControlResult(0, ok=False, error_message="release rejected"),
+        RuntimeError("reply lost"),
+    ]
+    worker._worker = native
+    worker._lifecycle = worker_mod._Lifecycle.READY
+    worker.unregister(handle)
+    warning = capsys.readouterr().err
+    assert "NEXT_LEVEL[0]: release rejected" in warning
+    assert "NEXT_LEVEL[1]: RuntimeError: reply lost" in warning
+
+
+def test_local_chip_unregister_error_blocks_reregistration(capsys):
     worker = Worker(level=3, device_ids=[0], num_sub_workers=0, platform="a2a3sim")
     native = MagicMock()
     native.broadcast_register_all.return_value = []
-    native.broadcast_unregister_all.return_value = ["local chip unregister failed"]
+    native.broadcast_unregister_all.side_effect = RuntimeError("local chip unregister failed")
     worker._worker = native
     worker._lifecycle = worker_mod._Lifecycle.READY
     chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
 
     first = worker.register(chip)
     worker.unregister(first)
-    second = worker.register(chip)
+    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
+        worker.register(chip)
 
-    assert second.digest == first.digest
-    assert native.broadcast_register_all.call_count == 2
+    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
+        worker._unregister_inner_chip(first.digest, None)
+    assert native.broadcast_register_all.call_count == 1
     assert "local chip unregister failed" in capsys.readouterr().err
 
 
@@ -2001,6 +2172,190 @@ def _attached_mpi_l4():
         worker_mod.MpiDirectTopology.from_dict(topology), 1, worker_mod._MpiDirectTransportHub(MAX_FRAME_BYTES)
     )
     return worker
+
+
+def _l4_with_failed_chip_cleanup(transport, *, rollback, failed_workers=(0,)):
+    native = MagicMock()
+    results = [
+        _FakeRemoteControlResult(worker_id, ok=worker_id not in failed_workers, error_message="cleanup failed")
+        for worker_id in (0, 2)
+    ]
+    if transport == "mpi":
+        worker = _attached_mpi_l4()
+        task = worker.register(RemoteCallable(_REMOTE_NOOP_ORCH_TARGET), workers=[0, 2])
+        native.remote_prepare_register.return_value = _FakeRemoteControlResult(0)
+        native.remote_commit_register.side_effect = [_FakeRemoteControlResult(0), RuntimeError("lost reply")]
+        native.remote_unregister.side_effect = results
+    else:
+        worker = Worker(level=4, num_sub_workers=0)
+        for devices in ([0], [], [1]):
+            worker.add_worker(Worker(level=3, device_ids=devices, platform="a2a3sim"))
+        task = worker.register(lambda orch, args, cfg: None)
+        worker._mailbox_chip_targets = (0, 2)
+        native.broadcast_control_all.side_effect = [RuntimeError("lost reply"), results] if rollback else [results]
+
+    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+    registered = None if rollback else worker.register(chip)
+    worker._nested_chip_targets = frozenset((0, 2))
+    worker._worker = native
+    worker._lifecycle = worker_mod._Lifecycle.READY
+    scheduler = MagicMock()
+    scheduler._begin_run.return_value = 1
+    worker._orch = Orchestrator(scheduler, worker)
+
+    def isolate():
+        if registered is not None:
+            worker.unregister(registered)
+        else:
+            with pytest.raises(RuntimeError, match="lost reply"):
+                worker.register(chip)
+
+    return worker, scheduler, task, chip, isolate
+
+
+@pytest.mark.parametrize("transport", ["mpi", "mailbox"])
+@pytest.mark.parametrize("rollback", [False, True], ids=["unregister", "rollback"])
+def test_l4_interrupted_isolation_finishes_chip_cleanup(monkeypatch, transport, rollback, caplog):
+    worker, scheduler, task, chip, isolate = _l4_with_failed_chip_cleanup(transport, rollback=rollback)
+    lock = worker._scheduler_admission_lock
+    assert isinstance(worker._worker, MagicMock)
+    cleanup = worker._worker.remote_unregister if transport == "mpi" else worker._worker.broadcast_control_all
+
+    class InterruptOnce:
+        interrupted = False
+
+        def __enter__(self):
+            if not self.interrupted:
+                cleanup.assert_called()
+                self.interrupted = True
+                raise KeyboardInterrupt
+            lock.acquire()
+
+        def __exit__(self, *_exc):
+            lock.release()
+
+    monkeypatch.setattr(worker, "_scheduler_admission_lock", InterruptOnce())
+    with caplog.at_level("ERROR", logger="simpler"), pytest.raises(KeyboardInterrupt):
+        isolate()
+    assert "NEXT_LEVEL[0]: cleanup failed" in caplog.text
+    if transport == "mpi":
+        assert [call.args[0] for call in cleanup.call_args_list] == [0, 2]
+    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
+        worker.register(chip)
+
+    def graph(orch, args, cfg):
+        with pytest.raises(RuntimeError, match="worker 0 is unavailable"):
+            orch.submit_next_level(task, TaskArgs(), worker=0)
+        orch.submit_next_level(task, TaskArgs(), worker=2)
+
+    worker.run(graph)
+    scheduler.submit_next_level.assert_called_once()
+
+
+@pytest.mark.parametrize("transport", ["mpi", "mailbox"])
+def test_l4_rollback_reports_all_failed_chip_targets(transport, caplog):
+    _, _, _, _, isolate = _l4_with_failed_chip_cleanup(transport, rollback=True, failed_workers=(0, 2))
+    with caplog.at_level("ERROR", logger="simpler"):
+        isolate()
+    assert "NEXT_LEVEL[0]" in caplog.text
+    assert "NEXT_LEVEL[2]" in caplog.text
+
+
+def test_l3_mailbox_rollback_reports_cleanup_error(caplog):
+    worker = Worker(level=3, device_ids=[0], platform="a2a3sim", l2_transport="mailbox")
+    native = MagicMock()
+    native.broadcast_register_all.side_effect = RuntimeError("lost reply")
+    native.broadcast_unregister_all.return_value = ["NEXT_LEVEL[0]: cleanup timeout"]
+    worker._worker = native
+    worker._lifecycle = worker_mod._Lifecycle.READY
+    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+    with caplog.at_level("ERROR", logger="simpler"), pytest.raises(RuntimeError, match="lost reply"):
+        worker.register(chip)
+    assert "NEXT_LEVEL[0]: cleanup timeout" in caplog.text
+    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
+        worker.register(chip)
+
+
+def test_l4_mailbox_rollback_exception_keeps_registration_error(caplog):
+    worker, _, _, chip, isolate = _l4_with_failed_chip_cleanup("mailbox", rollback=True)
+    assert isinstance(worker._worker, MagicMock)
+    worker._worker.broadcast_control_all.side_effect = [RuntimeError("lost reply"), RuntimeError("cleanup timeout")]
+    with caplog.at_level("ERROR", logger="simpler"):
+        isolate()
+    for worker_id in (0, 2):
+        assert f"NEXT_LEVEL[{worker_id}]: RuntimeError: cleanup timeout" in caplog.text
+    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
+        worker.register(chip)
+
+
+@pytest.mark.parametrize("transport", ["mpi", "mailbox"])
+@pytest.mark.parametrize("group", [False, True], ids=["single", "group"])
+@pytest.mark.parametrize("rollback", [False, True], ids=["unregister", "rollback"])
+def test_l4_rejects_child_isolated_during_submission(monkeypatch, transport, group, rollback):
+    worker, scheduler, task, _, isolate = _l4_with_failed_chip_cleanup(transport, rollback=rollback)
+    acquire = worker._acquire_child_resources
+
+    def acquire_then_isolate(args, worker_id, **kwargs):
+        acquire(args, worker_id, **kwargs)
+        if worker_id == 0:
+            executor.submit(isolate).result(timeout=5)
+
+    def graph(orch, args, cfg):
+        with pytest.raises(RuntimeError, match="worker 0 is unavailable"):
+            if group:
+                orch.submit_next_level_group(task, [TaskArgs(), TaskArgs()], workers=[0, 2])
+            else:
+                orch.submit_next_level(task, TaskArgs(), worker=0)
+        scheduler.submit_next_level_group.assert_not_called()
+        scheduler.submit_next_level.assert_not_called()
+        orch.submit_next_level(task, TaskArgs(), worker=2)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(worker, "_acquire_child_resources", acquire_then_isolate)
+        worker.run(graph)
+    scheduler.submit_next_level.assert_called_once()
+
+
+@pytest.mark.parametrize("transport", ["mpi", "mailbox"])
+@pytest.mark.parametrize("group", [False, True], ids=["single", "group"])
+def test_l4_rollback_waits_for_native_submission(monkeypatch, transport, group):
+    worker, scheduler, task, _, isolate = _l4_with_failed_chip_cleanup(transport, rollback=True)
+    lock = worker._scheduler_admission_lock
+    contended = threading.Event()
+
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                contended.set()
+                lock.acquire()
+
+        def __exit__(self, *_exc):
+            lock.release()
+
+    def submit(*_args):
+        start_rollback.set()
+        assert contended.wait(5), "rollback did not wait for native submission"
+        worker._require_child_available(0)
+
+    def graph(orch, args, cfg):
+        if group:
+            orch.submit_next_level_group(task, [TaskArgs(), TaskArgs()], workers=[0, 2])
+        else:
+            orch.submit_next_level(task, TaskArgs(), worker=0)
+
+    def rollback():
+        assert start_rollback.wait(5)
+        isolate()
+
+    start_rollback = threading.Event()
+    monkeypatch.setattr(worker, "_scheduler_admission_lock", ObservedLock())
+    scheduler.submit_next_level.side_effect = scheduler.submit_next_level_group.side_effect = submit
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(rollback)
+        worker.run(graph)
+        pending.result(timeout=5)
+    with pytest.raises(RuntimeError, match="worker 0 is unavailable"):
+        worker.run(graph)
 
 
 @pytest.mark.parametrize("failure", ["unregister", "rollback", "interrupt"])
@@ -2202,6 +2557,8 @@ def test_remote_unregister_exception_is_best_effort_and_marks_uncertain():
 
     assert handle.digest in worker._uncertain_hashids
     assert handle.digest not in worker._identity_registry
+    with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
+        worker.register(RemoteCallable(_REMOTE_NOOP_ORCH_TARGET), workers=[worker_id])
 
 
 def test_callable_handle_public_constructor_returns_unbound_handle():

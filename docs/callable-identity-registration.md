@@ -1,6 +1,7 @@
 # Callable Identity Registration
 
-This document defines callable identity for local hierarchical workers.
+This document defines callable identity for local hierarchical workers and
+chip registration across nested Local Mailbox and Direct MPI workers.
 `hashid` is the stable identity across the parent process and its local child
 worker processes. Integer execution slots are target-worker internals and are
 not exposed through public APIs, task slots, or mailbox task frames.
@@ -13,6 +14,8 @@ Related background:
 `callable-ipc-dynamic-register.md` is a historical note for the earlier
 cid-based IPC design; the hashid identity contract in this document is the
 source of truth. For remote dispatch, see the [Direct MPI protocol](direct-mpi/protocol.md).
+
+See the [Chinese lifecycle guide](zh-cn/design/callable-identity-registration.md) for a nested registration example.
 
 ## Overview
 
@@ -338,10 +341,10 @@ Registration returns a callable handle, not an integer child slot:
 handle = Worker.register(callable)
 ```
 
-Registration uses whole-scope install. A successful `Worker.register` means
-every active child endpoint in the handle's `target_namespace` for this
-`Worker` has installed the callable identity. Registering to a user-selected
-worker subset is not part of this contract.
+Every eligible endpoint in a registration's scope must install the callable
+before dispatch. A chip registration covers the Worker's chip-bearing
+subtrees. For a Python SubWorker function or a remote dispatcher, `workers`
+can restrict the registration to selected children.
 `orch.submit_next_level(..., worker=...)` and
 `orch.submit_next_level_group(..., workers=...)` require exact submit-time
 placement; they do not define registration scope. NEXT_LEVEL placement uses
@@ -360,8 +363,10 @@ CallableHandle(
 ```
 
 The handle is an opaque parent-side registration object. Its `hashid` is the
-stable callable identity used in task frames, but repeated registrations of
-the same callable may return distinct handle objects with the same `hashid`.
+stable callable identity used in task frames. Repeated registrations with
+the same descriptor return distinct handles with the same `hashid`. For
+serialized Python functions, the selected SubWorker IDs are part of the
+descriptor, so changing the selection changes the `hashid`.
 Unregistering one handle must not invalidate another live handle that shares
 the same `hashid`.
 
@@ -437,19 +442,40 @@ Worker's `ref_count` for that `hashid`. Unregistering one handle drops one
 reference. The target removes local resolution and frees executable state only
 when its last reference is gone.
 
-In a Direct MPI tree, `context.create_worker()` and
-`Worker(level=4, deployment=...)` use the same chip registration rules.
+A parent owns one chip registration per digest on each scheduler child
+with devices in its subtree. This applies recursively to Local Mailbox and
+to both declared and attached Direct MPI L4 trees. CPU-only branches take
+no chip references. Each L3 passes its individual acquisitions and releases
+to its L2s, including independent registrations of the same kernel.
 
-- L4 owns one `INNER_L3_WORKER` registration per digest on each L3 that
-  manages devices. It shares that registration across its application handles
-  and releases it when the last handle is unregistered. CPU-only L3s receive
-  no chip registration.
-- L3 passes each chip registration and release to its direct MPI L2 children
-  through `REMOTE_CHIP_WORKER`. An independent registration installed at
-  startup keeps its own reference.
-- After all uses have drained and the final release is confirmed, a new
-  registration of the same kernel returns a fresh handle. The old handle
-  remains invalid even though the digest matches.
+In a Local Mailbox tree, the forked child acquires the parent's handle
+before its own `init()`. The child keeps this handle separate from those
+acquired locally. A registration made on the original child object after
+fork belongs to that object alone. In Direct MPI, the corresponding L3
+registration lives in `INNER_L3_WORKER` and the L2 registrations live in
+`REMOTE_CHIP_WORKER`.
+
+For example, given a kernel and a chip-backed L3 child, the parent's last
+release leaves the child's registration usable.
+
+```python
+local = child.register(kernel)
+with Worker(level=4) as parent:
+    parent.add_worker(child)
+    first = parent.register(kernel)
+    parent.init()
+    second = parent.register(kernel)
+    parent.unregister(first)
+    parent.unregister(second)
+    # The L3 orchestration can still submit local.
+    replacement = parent.register(kernel)
+    parent.unregister(replacement)
+```
+
+Reversing the release order also preserves the outstanding reference.
+After all uses retire and the final release is confirmed, a new registration
+of the same kernel returns a fresh handle. The old handle remains invalid
+even though the digest matches.
 
 Current local slot reuse rule:
 
@@ -461,9 +487,16 @@ Current local slot reuse rule:
   the current native run is finalized, and final unregister also waits until no
   published task frame still references that digest. Other controls may be
   serviced while a task frame is active or staged.
-- Callers must not unregister a handle while any run may submit or use it. This
-  run-lifetime rule ensures final unregister cannot release a private slot still
-  retained by an active or staged frame.
+- Wait for runs that may use a handle before unregistering it. An attempted
+  final release during an unretired use raises `RuntimeError` and leaves the
+  handle live. Python validation must succeed for the entire submission
+  before the run retains its callable. Once native submission begins, the
+  run retains it even if the call raises after dispatch.
+- A scheduler child can look up any chip program it inherited. Dispatch to
+  a chip-backed child therefore retains all such programs. Dispatch to a
+  Direct MPI L3 with SubWorkers also retains the unscoped Python functions
+  published to that L3. Functions restricted to the parent's own SubWorkers
+  remain independent. Direct L2 prepared submissions retain their registration.
 
 This rule prevents stale slot reuse without exposing any extra public field.
 A future multi-flight control channel must add explicit
@@ -472,14 +505,21 @@ in-flight user draining before it can reuse private slots safely.
 
 ### Registration Failure Contract
 
-Registration remains synchronous and whole-scope. For a given
-`target_namespace`, the scope is every active child endpoint in the current
-`Worker`'s corresponding resolver domain at register start.
+Post-start registration is synchronous across all eligible endpoints in the
+selected scope. Registrations made before startup are installed during
+`init()`. Once the Worker is ready, it serializes registration and release
+of the same digest through publication or rollback. An in-progress duplicate
+cannot stand in for the last live reference of a queued run. While a local
+Python unregister is pending, a competing registration raises
+`REGISTER_TOMBSTONE_ACTIVE` and a competing release raises
+`UNREGISTER_TOMBSTONE_ACTIVE`. Retry after the release completes.
 
 1. Parent builds the canonical descriptor and computes the `hashid`.
 2. Parent allocates an unpublished parent-side registration entry and handle
    id, but does not expose it to user code yet.
-3. Parent sends `REGISTER_CALLABLE` to every target in the scope.
+3. Parent sends `REGISTER_CALLABLE` to every target that needs a reference.
+   Repeated chip registrations share the parent's existing reference on
+   each scheduler child. Only the final release sends its matching unregister.
 4. Target validates descriptor bytes, payload digest, feature gates, and
    namespace.
 5. Target installs `hashid -> local_slot`, or increments `ref_count` when the
@@ -491,26 +531,24 @@ If any target fails or times out:
 
 - The parent does not return the handle.
 - The parent removes the unpublished handle entry.
-- The parent sends cleanup to targets that may have installed the hashid.
-- If cleanup cannot be confirmed, that target/hashid pair is marked uncertain
-  and must not be used again by the current Worker. The current implementation
-  has no recovery path other than Worker restart.
-  The local broadcast path returns per-target status; parent-side cleanup sends
-  the reverse unregister only to targets that confirmed install or refcount
-  increment. A cleanup failure on one of those targets marks the hashid
-  uncertain conservatively.
-
-This is failure cleanup with conservative uncertainty handling. The current
-implementation treats `_uncertain_hashids` as an intentional unrecoverable
-terminal state for the Worker lifetime: a marked digest is blocked until the
-Worker restarts. Recovery by successful retry, timeout expiry, or fail-loud
-Worker teardown is deferred to a later design.
-
-An L3 must report an unconfirmed L2 release to its parent. If rollback or
-final release on an L3 cannot be confirmed, L4 blocks re-registration of
-that chip digest for the session. It also stops single and group submissions
-to the affected L3 because any remote orchestration function could look up
-the old digest. Existing handles can still dispatch to healthy L3s.
+- L3 reverses only confirmed local L2 acquisitions when a broadcast returns
+  per-target results. Each scheduler child reports its own cleanup outcome
+  even when its registration failed. Only a child holding a handle for this
+  parent releases a reference. A child without that handle reports whether
+  its own rollback completed.
+- If cleanup is unconfirmed during rollback or final release, each parent
+  blocks that digest and stops single and group submissions to the affected
+  scheduler child. Other live handles can still dispatch to healthy children.
+  If a child becomes unavailable during argument preparation, the parent
+  rejects the entire submission. Once the parent admits a task, it finishes
+  the native submission attempt before marking the child unavailable.
+  Public `unregister` consumes the handle and warns on a child release error.
+  An interrupted release also blocks reuse of the digest if any child
+  failed to confirm cleanup. The parent finishes isolating failed children
+  and attempting the remaining releases before propagating the interrupt.
+  Rollback diagnostics identify every target with unconfirmed cleanup.
+  Close and rebuild the session to recover. A retry cannot release an
+  already acknowledged reference a second time.
 
 ### Dispatch Contract
 
@@ -683,7 +721,8 @@ Each target owns identity state:
 
 - The target-local `identity_table` maps `hashid -> local_slot`.
 - Target child processes install `hashid -> local_slot` mappings.
-- Duplicate public registrations increment target-local refcounts.
+- Duplicate public registrations increment the owning Worker's refcount.
+  Scheduler children hold one chip reference per parent and digest.
 - Control replies do not expose slots.
 
 Submit and task records carry identities, not slots:

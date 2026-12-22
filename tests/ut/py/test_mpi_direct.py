@@ -2214,6 +2214,7 @@ def _subworker_host_copy_case(*, nested, platform, automatic=False):
         update = worker.register(_update_subworker_host_views, workers=[0])
         if nested:
             increment = worker.register(_increment_subworker_host_value)
+            direct_only = worker.register(transfer, workers=[0])
             forward = worker.register(RemoteCallable("test_mpi_direct:_forward_subworker_args"), workers=[0])
         worker.init()
         assert worker._mpi_direct_session is not None
@@ -2253,7 +2254,16 @@ def _subworker_host_copy_case(*, nested, platform, automatic=False):
                 worker.run(lambda orch, _args, cfg: graph(orch, 1, cfg))
             with host.host_view() as data:
                 assert struct.unpack_from("<5q", data) == (3, 5, -7, 19, -11)
-            worker.run(lambda orch, _args, cfg: graph(orch, 0, cfg))
+            run = worker.submit(lambda orch, _args, cfg: graph(orch, 0, cfg))
+            try:
+                if nested:
+                    worker.unregister(direct_only)
+                    with pytest.raises(RuntimeError, match="unretired run"):
+                        worker.unregister(increment)
+            finally:
+                run.wait()
+            if nested:
+                worker.unregister(increment)
             with host.host_view() as data:
                 assert struct.unpack_from("<5q", data) == (3, 13 if nested else 11, 17, 19, 23)
         finally:

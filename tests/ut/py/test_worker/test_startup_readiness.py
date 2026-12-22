@@ -1526,7 +1526,7 @@ class TestLevel2Lifecycle:
             assert worker_mod._mailbox_load_i32(parent_addr) == 1
 
         monkeypatch.setattr(worker_mod, "_run_mailbox_loop", handle_two_tasks)
-        worker_mod._child_worker_loop(parent_buf, {1: object()}, {digest: 1}, {}, inner)
+        worker_mod._child_worker_loop(parent_buf, {1: object()}, {digest: 1}, {}, {}, inner)
 
     def test_reap_child_groups_stuck_child_no_starvation(self, monkeypatch):
         # A stuck child in one group must not starve the reap of healthy children

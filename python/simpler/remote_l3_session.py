@@ -504,13 +504,7 @@ def _install_manifest_inner_registry(
             if kind == CallableKind.PYTHON_IMPORT:
                 handle = inner_worker._register_child_python_import(target, digest=digest)  # noqa: SLF001
             elif kind == CallableKind.CHIP_CALLABLE:
-                handle = inner_worker._register_child_chip(  # noqa: SLF001
-                    target,
-                    digest=digest,
-                    publish_handle=True,
-                )
-                if handle is None:
-                    raise RuntimeError("inner_l3_worker CHIP_CALLABLE manifest install did not publish a handle")
+                handle = inner_worker._register_child_chip(target, digest=digest)  # noqa: SLF001
             else:
                 raise ValueError("inner_l3_worker manifest callable kind is not supported in protocol v1")
 
@@ -1778,12 +1772,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                                 handle = (
                                     inner_worker.register(target)
                                     if inner_worker.level == 2
-                                    else inner_worker._register_child_chip(  # noqa: SLF001
-                                        target, digest=digest, publish_handle=True
-                                    )
+                                    else inner_worker._register_child_chip(target, digest=digest)  # noqa: SLF001
                                 )
-                                if handle is None:
-                                    raise RuntimeError("INNER_L3_WORKER CHIP_CALLABLE install did not publish a handle")
                             else:
                                 raise ValueError("COMMIT_REGISTER_CALLABLE unsupported inner callable kind")
                             inner_handles.setdefault(key, []).append(handle)

@@ -12,8 +12,8 @@ L4 Worker dispatches to L3 Worker children (PROCESS mode). Each L3 Worker
 has its own SubWorkers. Verifies the full DAG completes and sub callables
 at L3 level see correct data.
 
-No NPU device required: the dataflow tests give their L3 children SubWorkers
-only, and the chip-callable cascade gives them a fake chip (``_harness``).
+The dataflow tests use SubWorkers. Chip registration uses a simulation
+kernel and the native test harness for fault injection.
 """
 
 from __future__ import annotations
@@ -37,10 +37,12 @@ from ._harness import (
     SIM_PLATFORM,
     SIM_RUNTIME,
     TEST_WALL_BUDGET_S,
+    _FakeChipImpl,
     chip_callable,
     hard_timeout,
     install_fake_chip,
     requires_sim_binaries,
+    sim_binaries_available,
 )
 
 _OID = mint_owner_instance_id()
@@ -175,16 +177,20 @@ class TestL4Validation:
             w4.close()
 
 
-@requires_sim_binaries
-class TestL4DynamicRegister:
-    """Cascade of CTRL_REGISTER / CTRL_UNREGISTER through an L4 → L3 worker tree.
+@pytest.fixture(scope="class")
+def empty_kernel():
+    if not sim_binaries_available("a5sim", "host_build_graph"):
+        pytest.skip("a5sim host_build_graph runtime binaries not built")
 
-    The L3 child carries a fake chip, so the cascade runs the whole path from
-    L4 parent → next_level mailbox → ``_child_worker_loop`` CONTROL handler →
-    ``inner_worker._register_child_chip`` → the L3's own chip mailbox → the
-    chip child's native register. The fake crosses both forks, so no NPU is
-    required.
-    """
+    from tests.st.a5.host_build_graph.empty_lifecycle.test_empty_lifecycle import (  # noqa: PLC0415
+        TestHbgEmptyLifecycle,
+    )
+
+    return TestHbgEmptyLifecycle().build_callable("a5sim")
+
+
+class TestL4DynamicRegister:
+    """Parent and child registration lifetimes across nested mailboxes."""
 
     @staticmethod
     def _l4_over_chip_backed_l3(monkeypatch, *, register_error: str | None = None) -> Worker:
@@ -204,17 +210,7 @@ class TestL4DynamicRegister:
         w4.add_worker(l3)
         return w4
 
-    def test_l4_register_chip_callable_after_init_succeeds(self, monkeypatch):
-        w4 = self._l4_over_chip_backed_l3(monkeypatch)
-        try:
-            with hard_timeout(TEST_WALL_BUDGET_S):
-                w4.init()
-                handle = w4.register(chip_callable())
-                assert isinstance(handle, CallableHandle)
-                assert _slot_for(w4, handle) >= 0
-        finally:
-            w4.close()
-
+    @requires_sim_binaries
     def test_l4_register_then_unregister_recycles_cid(self, monkeypatch):
         w4 = self._l4_over_chip_backed_l3(monkeypatch)
         try:
@@ -222,7 +218,9 @@ class TestL4DynamicRegister:
                 w4.init()
                 callable_obj = chip_callable()
                 handle_a = w4.register(callable_obj)
+                assert isinstance(handle_a, CallableHandle)
                 slot_a = _slot_for(w4, handle_a)
+                assert slot_a >= 0
                 w4.unregister(handle_a)
                 assert slot_a not in w4._callable_registry
                 # Slot is freed; the next register reuses it.
@@ -231,18 +229,144 @@ class TestL4DynamicRegister:
         finally:
             w4.close()
 
-    def test_l4_register_surfaces_grandchild_chip_register_failure(self, monkeypatch):
-        # The cascade terminates at the chip child two forks down, not at the
-        # L3 child: a native register that raises there travels back up as the
-        # L4's REGISTER_PARTIAL_FAILURE.
-        w4 = self._l4_over_chip_backed_l3(monkeypatch, register_error="injected chip register failure")
-        try:
-            with hard_timeout(TEST_WALL_BUDGET_S):
-                w4.init()
+    @requires_sim_binaries
+    def test_rejected_group_does_not_retain_nested_chips(self, monkeypatch):
+        install_fake_chip(monkeypatch)
+        with Worker(level=4) as parent, hard_timeout(TEST_WALL_BUDGET_S):
+            parent.add_worker(Worker(level=3, device_ids=[0], platform=SIM_PLATFORM, runtime=SIM_RUNTIME))
+            parent.add_worker(Worker(level=3, num_sub_workers=1))
+            parent.add_worker(Worker(level=3, num_sub_workers=1))
+            entry = parent.register(lambda orch, args, cfg: None)
+            chip = parent.register(chip_callable())
+            parent.init()
+            parent._unavailable_scheduler_children.add(1)
+
+            def dispatch(orch, args, cfg):
+                with pytest.raises(RuntimeError, match="worker 1"):
+                    orch.submit_next_level_group(entry, [TaskArgs(), TaskArgs()], cfg, workers=[0, 1])
+                orch.submit_next_level(entry, TaskArgs(), cfg, worker=2)
+
+            run = parent.submit(dispatch)
+            try:
+                parent.unregister(chip)
+            finally:
+                run.wait()
+
+    @staticmethod
+    def _l3_sim():
+        return Worker(
+            level=3,
+            device_ids=[0],
+            platform="a5sim",
+            runtime="host_build_graph",
+            disable_pgo=True,
+            l2_transport="mailbox",
+        )
+
+    def test_parent_unregister_preserves_local_chip_registration(self, empty_kernel):
+        child = self._l3_sim()
+        local = child.register(empty_kernel)
+
+        with Worker(level=4) as parent, hard_timeout(TEST_WALL_BUDGET_S):
+            worker_id = parent.add_worker(child)
+            parent.add_worker(Worker(level=3, num_sub_workers=1))
+            first = parent.register(empty_kernel)
+            parent.init()
+            late = child.register(empty_kernel)
+
+            def dispatch(orch, args, cfg):
+                with pytest.raises(KeyError, match="not live"):
+                    orch.submit_next_level(late, args, cfg, worker=0)
+                orch.submit_next_level(local, args, cfg, worker=0)
+
+            entry = parent.register(dispatch)
+            second = parent.register(empty_kernel)
+            parent.unregister(first)
+
+            def run_child(orch, args, cfg):
+                orch.submit_next_level(entry, TaskArgs(), cfg, worker=worker_id)
+
+            run = parent.submit(run_child)
+            try:
+                with pytest.raises(RuntimeError, match="unretired"):
+                    parent.unregister(second)
+            finally:
+                run.wait()
+            parent.unregister(second)
+            parent.run(run_child)
+            parent.unregister(parent.register(empty_kernel))
+
+    def test_child_unregister_preserves_parent_until_retirement(self, empty_kernel):
+        with self._l3_sim() as child, hard_timeout(TEST_WALL_BUDGET_S):
+            local = child.register(empty_kernel)
+            child.init()
+            parent = child._register_child_chip(empty_kernel, digest=local.digest)
+            child.unregister(local)
+            run = child.submit(lambda orch, args, cfg: orch.submit_next_level(parent, TaskArgs(), cfg, worker=0))
+            try:
+                with pytest.raises(RuntimeError, match="unretired"):
+                    child.unregister(parent)
+            finally:
+                run.wait()
+            child._unregister_inner_chip(parent.digest, parent)
+            replacement = child.register(empty_kernel)
+            for stale in (local, parent):
+                with pytest.raises(KeyError, match="not live"):
+                    child.unregister(stale)
+            child.run(lambda orch, args, cfg: orch.submit_next_level(replacement, TaskArgs(), cfg, worker=0))
+
+    @requires_sim_binaries
+    @pytest.mark.parametrize("rollback", [False, True])
+    def test_unconfirmed_release_isolates_only_the_affected_subtree(self, monkeypatch, rollback):
+        install_fake_chip(monkeypatch)
+
+        def register(chip, cid, addr):
+            if rollback and chip._execution_environment[3] == 1:
+                raise RuntimeError("chip rejected registration")
+
+        def unregister(chip, cid):
+            if chip._execution_environment[3] == 0:
+                raise RuntimeError("chip release failed")
+
+        monkeypatch.setattr(_FakeChipImpl, "register_callable_from_blob", register)
+        monkeypatch.setattr(_FakeChipImpl, "unregister_callable", unregister)
+        with Worker(level=4) as parent, hard_timeout(TEST_WALL_BUDGET_S):
+            for devices in ([0, 1], [2]):
+                parent.add_worker(Worker(level=3, device_ids=devices, platform=SIM_PLATFORM, runtime=SIM_RUNTIME))
+            entry = parent.register(lambda orch, args, cfg: None)
+            parent.init()
+            kernel = chip_callable()
+            if rollback:
                 with pytest.raises(RuntimeError, match="REGISTER_PARTIAL_FAILURE"):
-                    w4.register(chip_callable())
-        finally:
-            w4.close()
+                    parent.register(kernel)
+            else:
+                handle = parent.register(kernel)
+                parent.unregister(handle)
+                with pytest.raises(KeyError, match="not live"):
+                    parent.unregister(handle)
+            with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
+                parent.register(kernel)
+
+            def dispatch(orch, args, cfg):
+                with pytest.raises(RuntimeError, match="worker 0"):
+                    orch.submit_next_level(entry, TaskArgs(), cfg, worker=0)
+                with pytest.raises(RuntimeError, match="worker 0"):
+                    orch.submit_next_level_group(entry, [TaskArgs(), TaskArgs()], cfg, workers=[1, 0])
+                orch.submit_next_level(entry, TaskArgs(), cfg, worker=1)
+
+            parent.run(dispatch)
+
+    @requires_sim_binaries
+    def test_nested_register_surfaces_chip_failure_at_l6(self, monkeypatch):
+        # Every scheduler between the L2 and the root must propagate the failure.
+        w4 = self._l4_over_chip_backed_l3(monkeypatch, register_error="injected chip register failure")
+        w5 = Worker(level=5)
+        w5.add_worker(w4)
+        with hard_timeout(TEST_WALL_BUDGET_S), Worker(level=6) as root:
+            root.add_worker(w5)
+            root.init()
+            with pytest.raises(RuntimeError, match="REGISTER_PARTIAL_FAILURE"):
+                root.register(chip_callable())
 
     def test_l4_register_python_orch_after_start_succeeds(self):
         counter_shm, counter_buf = _make_shared_counter()

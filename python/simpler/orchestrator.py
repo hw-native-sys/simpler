@@ -267,7 +267,9 @@ def _check_domain_initializer_context(worker: Any, api: str) -> None:
             ) from frame.domain_initialization_error
 
 
-def _admit_task_submission(worker: Any = None) -> None:
+def _admit_task_submission(
+    worker: Any = None, handle: CallableHandle | None = None, next_level_ids: Sequence[int] = ()
+) -> None:
     """Gate one native task-submission attempt and record possible work in flight.
 
     Direct device control after this point cannot be ordered against it: the
@@ -285,7 +287,26 @@ def _admit_task_submission(worker: Any = None) -> None:
         worker._require_no_ordered_cleanup_failure("submit")
     frame = _callback_frame_for(worker)
     if frame is not None:
+        # A native call may commit before raising. Retain only after all
+        # Python checks have passed, including those for the last group member.
+        if worker is not None and handle is not None:
+            worker._retain_task_callable(handle, next_level_ids)
         frame.has_submitted_task = True
+
+
+@contextlib.contextmanager
+def _admit_next_level_submission(worker: Any, handle: CallableHandle, worker_ids: Sequence[int]):
+    """Keep scheduler targets available from final admission through native submit."""
+    if worker is None or worker.level < 4:
+        _admit_task_submission(worker, handle, worker_ids)
+        yield
+        return
+    with worker._scheduler_admission_lock:
+        # Another registration can fail while this task prepares its arguments.
+        for worker_id in worker_ids:
+            worker._require_child_available(worker_id)
+        _admit_task_submission(worker, handle, worker_ids)
+        yield
 
 
 @contextlib.contextmanager
@@ -487,10 +508,18 @@ class Orchestrator:
                 if remote_sidecar is not None:
                     worker._adopt_remote_sidecar_refs((remote_sidecar,))
                 worker._record_touched_identities(c_args, provenance_locked=needs_prov)
-            _admit_task_submission(self._worker)
-            return self._o.submit_next_level(
-                digest, kind, target_namespace, c_args, cfg, cpp_worker_id, final_worker_ids, remote_sidecar, completion
-            )
+            with _admit_next_level_submission(worker, callable_handle, (cpp_worker_id,)):
+                return self._o.submit_next_level(
+                    digest,
+                    kind,
+                    target_namespace,
+                    c_args,
+                    cfg,
+                    cpp_worker_id,
+                    final_worker_ids,
+                    remote_sidecar,
+                    completion,
+                )
 
     def _expand_spmd(self, args: SpmdTaskArgs, workers: list[int], remote_chips: list[bool]) -> list[TaskArgs]:
         direct_mpi = any(remote_chips)
@@ -701,10 +730,10 @@ class Orchestrator:
                 else:
                     for c_args in c_args_list:
                         worker._record_touched_identities(c_args, provenance_locked=bool(member_checks))
-            _admit_task_submission(self._worker)
-            return self._o.submit_next_level_group(
-                digest, kind, target_namespace, c_args_list, cfg, worker_ids, worker_id_sets, remote_sidecars
-            )
+            with _admit_next_level_submission(worker, callable_handle, worker_ids):
+                return self._o.submit_next_level_group(
+                    digest, kind, target_namespace, c_args_list, cfg, worker_ids, worker_id_sets, remote_sidecars
+                )
 
     def submit_sub(
         self,
@@ -746,7 +775,7 @@ class Orchestrator:
         if self._worker is not None:
             args = self._worker._bind_mpi_subworker_buffers(args)
             self._worker._record_touched_identities(args)
-        _admit_task_submission(self._worker)
+        _admit_task_submission(self._worker, callable_handle)
         self._o.submit_sub(digest, kind, target_namespace, args, worker, completion)
 
     def submit_sub_group(self, callable_handle: Any, args_list: list):
@@ -769,7 +798,7 @@ class Orchestrator:
         if self._worker is not None:
             for args in args_list:
                 self._worker._record_touched_identities(args)
-        _admit_task_submission(self._worker)
+        _admit_task_submission(self._worker, callable_handle)
         self._o.submit_sub_group(digest, kind, target_namespace, args_list)
 
     # ------------------------------------------------------------------

@@ -200,6 +200,7 @@ nav:
       - AICPU Kernel Launch: aicpu-kernel-launch-mechanisms.md
       - Dynamic Linking: dynamic-linking.md
       - Callable Identity: callable-identity-registration.md
+      - 嵌套 Worker 的程序注册与注销: zh-cn/design/callable-identity-registration.md
       - Callable IPC Registration: callable-ipc-dynamic-register.md
       - Python Callable Serialization: python-callable-serialization.md
   - Multi-chip and comm:

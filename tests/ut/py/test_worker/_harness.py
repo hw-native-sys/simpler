@@ -123,13 +123,12 @@ def hard_timeout(seconds: float, msg: str = "startup did not return within the h
         signal.signal(signal.SIGALRM, old)
 
 
-def sim_binaries_available() -> bool:
-    """True when the prebuilt ``a2a3sim`` runtime binaries a chip-carrying L3
-    reads at construction are present."""
+def sim_binaries_available(platform: str = SIM_PLATFORM, runtime: str = SIM_RUNTIME) -> bool:
+    """Check the prebuilt runtime binaries used by a chip-backed L3."""
     try:
         from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
 
-        RuntimeBuilder(SIM_PLATFORM).get_binaries(SIM_RUNTIME)
+        RuntimeBuilder(platform).get_binaries(runtime)
         return True
     except Exception:  # noqa: BLE001
         return False
