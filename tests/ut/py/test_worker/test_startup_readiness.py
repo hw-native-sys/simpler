@@ -43,6 +43,7 @@ from typing import Protocol
 
 import pytest
 import simpler.worker as worker_mod
+from simpler import WorkerSpec
 from simpler.task_interface import CallConfig, TaskArgs
 from simpler.worker import RemoteCallable, RunHandle, Worker
 
@@ -950,11 +951,11 @@ class _ReentryProbe:
         return None
 
     def __del__(self):
-        _REENTRY_STATE["count"] += 1
         worker = _REENTRY_STATE["worker"]
         if worker is not None:
             try:
                 worker.close()
+                _REENTRY_STATE["count"] += 1
             except BaseException:  # noqa: BLE001
                 pass
 
@@ -1167,22 +1168,32 @@ class TestLevel2Lifecycle:
         assert w._identity_registry == {}
         assert w._live_handles == {}
 
-    def test_close_tolerates_callable_del_reentry(self):
+    @pytest.mark.parametrize("declared", [False, True])
+    def test_close_tolerates_callable_del_reentry(self, declared):
         # A registered callable whose __del__ reenters close() must not deadlock:
         # the registry refs are released AFTER the attempt is completed and
         # OUTSIDE _registry_lock, so the reentrant close() resolves against the
         # done attempt instead of waiting on itself.
         import simpler.worker as worker_mod  # noqa: PLC0415
 
-        w = Worker(level=3, num_sub_workers=1)
+        if declared:
+            w = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]), transport="mailbox")
+        else:
+            w = Worker(level=3, num_sub_workers=1)
         _REENTRY_STATE["worker"] = w
         _REENTRY_STATE["count"] = 0
         try:
-            w.register(_ReentryProbe())  # only the registry holds the callable
+            if declared:
+                # Only the scoped registration retains the second, equivalent object.
+                first = w.register(_ReentryProbe(), kind="sub")
+                second = w.register(_ReentryProbe(), kind="sub")
+                assert first.digest == second.digest
+            else:
+                w.register(_ReentryProbe())
             with _hard_timeout(_TEST_WALL_BUDGET_S):
                 w.close()  # dropping the registry ref runs __del__ -> reentrant close()
             assert w._lifecycle is worker_mod._Lifecycle.CLOSED
-            assert _REENTRY_STATE["count"] >= 1  # __del__ actually fired during close()
+            assert _REENTRY_STATE["count"] == (2 if declared else 1)
         finally:
             _REENTRY_STATE["worker"] = None
 

@@ -121,6 +121,7 @@ inline remote_l3::RemoteRegistryTarget parse_remote_registry_target(const std::s
     if (target_registry == "REMOTE_TASK_DISPATCHER") return remote_l3::RemoteRegistryTarget::REMOTE_TASK_DISPATCHER;
     if (target_registry == "INNER_L3_WORKER") return remote_l3::RemoteRegistryTarget::INNER_L3_WORKER;
     if (target_registry == "REMOTE_CHIP_WORKER") return remote_l3::RemoteRegistryTarget::REMOTE_CHIP_WORKER;
+    if (target_registry == "WORKER_SUBTREE") return remote_l3::RemoteRegistryTarget::WORKER_SUBTREE;
     throw std::invalid_argument("unsupported remote registry target: " + target_registry);
 }
 

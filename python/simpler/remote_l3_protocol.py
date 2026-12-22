@@ -155,6 +155,7 @@ class RemoteRegistryTarget(enum.IntEnum):
     REMOTE_TASK_DISPATCHER = 1
     INNER_L3_WORKER = 2
     REMOTE_CHIP_WORKER = 3
+    WORKER_SUBTREE = 4
 
 
 class CallableKind(enum.IntEnum):

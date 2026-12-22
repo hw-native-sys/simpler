@@ -82,6 +82,7 @@ def _require_handle(
     kind: str,
     worker: Any = None,
     expected_namespace: str | None = None,
+    targets: tuple[int, ...] = (),
     config: CallConfig | None = None,
     ccu_bindings: Any = None,
 ) -> tuple[bytes, str, str, tuple[int, ...]]:
@@ -110,6 +111,10 @@ def _require_handle(
             and getattr(state.target, "ccu_module_count", 0)
         ):
             raise ValueError("CCU task requires explicit ccu_bindings")
+        if getattr(worker, "_scoped_handles", None):
+            grant = worker._registration_for(callable_or_handle)
+            if grant is not None:
+                return state.digest, state.kind, state.target_namespace, grant.check_submission(kind, targets)
         if state.target_namespace == "LOCAL_PYTHON" and state.eligible_worker_ids and kind != "orch.submit_sub":
             raise ValueError("a targeted Subworker registration requires submit_sub")
         return state.digest, state.kind, state.target_namespace, state.eligible_worker_ids
@@ -447,6 +452,7 @@ class Orchestrator:
         digest, kind, target_namespace, eligible_worker_ids = _require_handle(
             callable_handle,
             kind=api,
+            targets=(cpp_worker_id,),
             worker=self._worker,
             expected_namespace=expected_namespace,
             config=cfg,
@@ -611,6 +617,7 @@ class Orchestrator:
         digest, kind, target_namespace, eligible_worker_ids = _require_handle(
             callable_handle,
             kind="orch.submit_next_level_group",
+            targets=tuple(worker_ids),
             worker=self._worker,
             expected_namespace=expected_namespace,
             config=cfg,
