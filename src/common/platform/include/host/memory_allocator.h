@@ -45,6 +45,12 @@
  * prevent memory leaks. Uses RAII pattern for automatic cleanup.
  */
 class MemoryAllocator {
+    struct AllocationRecord {
+        size_t bytes;
+        bool caller_owned{false};
+    };
+    using Allocations = std::unordered_map<void *, AllocationRecord>;
+
 public:
     MemoryAllocator() = default;
     ~MemoryAllocator();
@@ -63,11 +69,27 @@ public:
      * @param size  Size in bytes to allocate
      * @param status Optional raw platform status. When supplied, return any
      *               nonnull output even on error so the caller can retain it.
+     * @param caller_owned Keep this storage tracked until a checked caller release or confirmed reset.
      * @return The allocation on success. Without status, failure returns null.
      *         Every nonnull platform output is tracked for checked cleanup;
      *         an error does not establish that its contents are usable.
      */
-    void *alloc(size_t size, int *status = nullptr);
+    void *alloc(size_t size, int *status = nullptr, bool caller_owned = false) {
+        return begin_reservation(caller_owned).commit_alloc(size, status);
+    }
+
+    bool tracks_allocation(void *base) const {
+        std::scoped_lock lock(mu_);
+        return ptr_size_map_.count(base) != 0;
+    }
+
+    bool has_caller_allocations() const {
+        std::scoped_lock lock(mu_);
+        for (const auto &entry : ptr_size_map_) {
+            if (entry.second.caller_owned) return true;
+        }
+        return false;
+    }
 
     /**
      * Free memory if tracked
@@ -99,7 +121,7 @@ public:
             ptr_size_map_.count(base)) {
             return false;
         }
-        ptr_size_map_.emplace(base, logical_bytes);
+        ptr_size_map_.emplace(base, AllocationRecord{logical_bytes, true});
         try {
             adopted_.emplace(base, AdoptedStorage{physical_bytes, release_storage, storage});
         } catch (...) {
@@ -114,18 +136,15 @@ public:
     enum class SweepAction : uint32_t { FreeIt = 0, KeepIt = 1 };
 
     /**
-     * Whether the sweep may release this allocation. Called under the
-     * allocator's lock, once per tracked allocation, before anything is freed.
-     * An allocation the callback does not recognise is freed, which is what
-     * every allocation outside the workspace ledger needs.
+     * Called under the allocator lock for each visited allocation before
+     * deciding its release. Early termination leaves later entries unvisited.
      */
     using SweepClassifyFn = SweepAction (*)(void *base, size_t bytes, void *ctx);
 
     /**
-     * Where one allocation's sweep outcome is recorded. Called under the same
-     * lock, immediately after the action and therefore before the tracking map
-     * is cleared: the map carries no result field, so a caller that needs the
-     * outcome has to receive it here, into storage it already owns.
+     * Called under the allocator lock for each attempted release and each
+     * terminal relinquishment. The callback uses the address as an identity;
+     * successfully released adopted and onboard caller entries have already been erased.
      */
     using SweepRecordFn = void (*)(void *base, int rc, SweepAction acted, void *ctx);
 
@@ -168,16 +187,17 @@ public:
         friend class MemoryAllocator;
         MemoryAllocator *owner_{nullptr};
         std::unique_lock<std::mutex> lock_;
-        std::unordered_map<void *, size_t>::node_type node_;
+        Allocations::node_type node_;
     };
 
     /**
-     * Take a tracking slot for one upcoming allocation.
+     * Take a tracking slot for one upcoming allocation. Ownership applies to
+     * every nonnull platform output, including storage returned on error.
      *
      * May throw (it reserves bucket capacity and creates a map node); performs
      * no platform allocation, so a throw here leaves no allocation behind.
      */
-    Reservation begin_reservation() {
+    Reservation begin_reservation(bool caller_owned = false) {
         Reservation res;
         res.lock_ = std::unique_lock<std::mutex>(mu_);
         ptr_size_map_.reserve(ptr_size_map_.size() + 1);
@@ -185,8 +205,9 @@ public:
         // keeps, so it is never observable in the map. Its value is not a
         // possible allocation: no platform allocator returns address 1.
         void *sentinel = reinterpret_cast<void *>(static_cast<uintptr_t>(1));
-        auto [it, inserted] = ptr_size_map_.try_emplace(sentinel, 0);
+        auto [it, inserted] = ptr_size_map_.try_emplace(sentinel, AllocationRecord{});
         if (!inserted) return res;  // invalid: commit_alloc refuses rather than allocating
+        it->second.caller_owned = caller_owned;
         res.node_ = ptr_size_map_.extract(it);
         res.owner_ = this;
         return res;
@@ -196,18 +217,19 @@ public:
      * Release adopted storage first, then sweep ordinary allocations through the classifier.
      * Failed or kept adopted storage retains its handles/accounting and stops this sweep.
      *
-     * The ordinary-allocation sweep is terminal: its map is cleared even if a platform free
-     * failed, so no later free path — a second close, the
-     * destructor — can reach an address this call has already accounted for.
-     * A kept allocation is not freed and its bytes move to the relinquished
-     * total, which is what keeps a caller that could not prove its last
-     * consumer finished from handing those bytes back to the platform.
+     * After adopted storage, ordinary caller allocations retire first. A failed caller release
+     * stops the sweep, retaining its address and all remaining storage for retry or owner reset.
+     * Runtime-owned allocations retain their terminal sweep contract.
+     * A kept onboard caller allocation stays tracked and stops the sweep with an error.
+     * A kept runtime-owned allocation is relinquished without a platform free and its
+     * bytes move to the relinquished total.
      *
-     * Records reach the caller through `record` before the clear. Diagnostics
-     * are emitted after it, so a logging failure cannot leave the map holding
-     * addresses this call has already decided about.
+     * KeepIt on adopted or onboard caller storage stops before a release
+     * attempt, so that entry and unvisited entries receive no record callback.
+     * The simulator applies terminal relinquishment to ordinary storage.
      *
-     * @return the last platform free error, or 0
+     * @return the caller/adopted release error on early stop, -1 for a retained caller/adopted
+     *         allocation, otherwise the last runtime-owned platform free error or 0.
      */
     int finalize_except(SweepClassifyFn classify, SweepRecordFn record, void *ctx);
 
@@ -220,13 +242,20 @@ public:
     /**
      * Free all remaining tracked allocations
      *
-     * Iterates through all tracked pointers, frees them, and clears the
-     * tracking set. Can be called explicitly for error checking, or
-     * automatically via destructor. Idempotent - safe to call multiple times.
+     * Release adopted storage and ordinary caller allocations before the
+     * terminal sweep of runtime-owned allocations. A caller release failure
+     * retains the remaining storage. The owner must complete close before
+     * destruction.
      *
      * @return 0 on success, error code if any frees failed
      */
-    int finalize();
+    int finalize() { return finalize_except(nullptr, nullptr, nullptr); }
+
+    /** An unbound context can own caller storage without owning a device to tear down. */
+    int finalize_callers() {
+        std::scoped_lock lock(mu_);
+        return sweep_caller_locked(nullptr, nullptr, nullptr);
+    }
 
     /**
      * Forget tracked device pointers without calling the platform free API.
@@ -262,9 +291,9 @@ public:
         std::scoped_lock lk(mu_);
         for (const auto &[alloc_ptr, alloc_size] : ptr_size_map_) {
             const auto *alloc_addr = static_cast<const unsigned char *>(alloc_ptr);
-            if (addr < alloc_addr || addr >= alloc_addr + alloc_size) continue;
+            if (addr < alloc_addr || addr >= alloc_addr + alloc_size.bytes) continue;
             if (base != nullptr) *base = alloc_ptr;
-            if (size != nullptr) *size = alloc_size;
+            if (size != nullptr) *size = alloc_size.bytes;
             return true;
         }
         return false;
@@ -301,6 +330,25 @@ private:
         void *storage;
     };
 
+    int release_locked(Allocations::iterator it);
+
+    int sweep_caller_locked(SweepClassifyFn classify, SweepRecordFn record, void *context) {
+        if (int rc = sweep_adopted_locked(classify, record, context)) return rc;
+        for (auto it = ptr_size_map_.begin(); it != ptr_size_map_.end();) {
+            const auto &kv = *it;
+            if (!kv.second.caller_owned) {
+                ++it;
+                continue;
+            }
+            if (classify != nullptr && classify(kv.first, kv.second.bytes, context) == SweepAction::KeepIt) return -1;
+            void *base = kv.first;
+            const int rc = release_locked(it++);
+            if (record != nullptr) record(base, rc, SweepAction::FreeIt, context);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+
     int release_adopted_locked(void *base) {
         const auto allocation = adopted_.find(base);
         if (allocation == adopted_.end()) return -1;
@@ -313,11 +361,10 @@ private:
         return 0;
     }
 
-    int
-    sweep_adopted_locked(SweepClassifyFn classify = nullptr, SweepRecordFn record = nullptr, void *context = nullptr) {
+    int sweep_adopted_locked(SweepClassifyFn classify, SweepRecordFn record, void *context) {
         while (!adopted_.empty()) {
             void *base = adopted_.begin()->first;
-            if (classify != nullptr && classify(base, ptr_size_map_.at(base), context) == SweepAction::KeepIt) {
+            if (classify != nullptr && classify(base, ptr_size_map_.at(base).bytes, context) == SweepAction::KeepIt) {
                 return -1;
             }
             const int status = release_adopted_locked(base);
@@ -329,7 +376,7 @@ private:
 
     std::unordered_map<void *, AdoptedStorage> adopted_;
     mutable std::mutex mu_;
-    std::unordered_map<void *, size_t> ptr_size_map_;
+    Allocations ptr_size_map_;
     size_t committed_bytes_ = 0;
     uint64_t relinquished_bytes_ = 0;
 };

@@ -22,11 +22,6 @@
 
 MemoryAllocator::~MemoryAllocator() { finalize(); }
 
-void *MemoryAllocator::alloc(size_t size, int *status) {
-    auto reservation = begin_reservation();
-    return reservation.commit_alloc(size, status);
-}
-
 int MemoryAllocator::free(void *ptr) {
     if (ptr == nullptr) {
         return 0;
@@ -39,20 +34,13 @@ int MemoryAllocator::free(void *ptr) {
     }
 
     if (adopted_.count(ptr)) return release_adopted_locked(ptr);
-    committed_bytes_ -= it->second;
-    std::free(ptr);
-    ptr_size_map_.erase(it);
-    return 0;
+    return release_locked(it);
 }
 
-int MemoryAllocator::finalize() {
-    std::scoped_lock<std::mutex> lk(mu_);
-    if (int rc = sweep_adopted_locked()) return rc;
-    for (const auto &kv : ptr_size_map_) {
-        std::free(kv.first);
-    }
-    ptr_size_map_.clear();
-    committed_bytes_ = 0;
+int MemoryAllocator::release_locked(Allocations::iterator it) {
+    std::free(it->first);
+    committed_bytes_ -= it->second.bytes;
+    ptr_size_map_.erase(it);
     return 0;
 }
 
@@ -70,7 +58,7 @@ void *MemoryAllocator::Reservation::commit_alloc(size_t size, int *status) {
     // Under the lock this reservation has held since it was taken, into the
     // node it created then: no allocation, no rehash, nothing left to fail.
     node_.key() = ptr;
-    node_.mapped() = size;
+    node_.mapped().bytes = size;
     owner_->ptr_size_map_.insert(std::move(node_));
     owner_->committed_bytes_ += size;
     if (status != nullptr) *status = 0;
@@ -81,9 +69,9 @@ int MemoryAllocator::finalize_except(SweepClassifyFn classify, SweepRecordFn rec
     std::scoped_lock<std::mutex> lk(mu_);
     if (int rc = sweep_adopted_locked(classify, record, ctx)) return rc;
     for (const auto &kv : ptr_size_map_) {
-        const SweepAction acted = classify == nullptr ? SweepAction::FreeIt : classify(kv.first, kv.second, ctx);
+        const SweepAction acted = classify == nullptr ? SweepAction::FreeIt : classify(kv.first, kv.second.bytes, ctx);
         if (acted == SweepAction::KeepIt) {
-            relinquished_bytes_ += kv.second;
+            relinquished_bytes_ += kv.second.bytes;
         } else {
             std::free(kv.first);
         }

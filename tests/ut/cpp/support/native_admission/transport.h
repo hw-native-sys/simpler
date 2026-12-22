@@ -77,6 +77,7 @@ struct Control {
     std::vector<void *> private_upload_streams;
     int private_upload_rc{0};
     int free_rc{0};
+    std::function<int(void *)> free_hook;
     void *selected_free{nullptr};
     std::pair<void *, size_t> reuse_once{};
     int selected_free_rc{0};

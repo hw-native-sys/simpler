@@ -1067,6 +1067,7 @@ foreach(_arch IN ITEMS a2a3 a5)
             target_link_options(test_${_arch}_${_rt}_native_admission PRIVATE -Wl,--wrap=_ZnwmSt11align_val_t)
         endif()
         if(_arch STREQUAL "a5")
+            set_tests_properties(test_${_arch}_${_rt}_native_admission PROPERTIES TIMEOUT 180)
             target_compile_definitions(test_${_arch}_${_rt}_native_admission PRIVATE CONTEXT_ARCH_A5=1)
         else()
             target_sources(test_${_arch}_${_rt}_native_admission PRIVATE

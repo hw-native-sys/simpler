@@ -117,6 +117,11 @@ public:
         return !device_unusable_.load(std::memory_order_acquire) && !core_swimlane_runs_.poisoned();
     }
 
+    bool can_accept_caller_memory() const override {
+        // A close retry after the storage sweep may only finish releasing ACL references.
+        return !device_sweep_clean_.has_value() && can_accept_run();
+    }
+
     /**
      * Whether a run may be ordered behind another on this runner right now.
      *

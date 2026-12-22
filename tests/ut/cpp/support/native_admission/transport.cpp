@@ -81,6 +81,10 @@ int rtFree(void *ptr) {
         if (c.selected_free_rc != 0) return c.selected_free_rc;
     }
     if (const int rc = c.free_rc) return rc;
+    if (c.free_hook) {
+        const int rc = c.free_hook(ptr);
+        if (rc != 0) return rc;
+    }
     if (native_admission_transport::control().retired) {
         ++native_admission_transport::control().calls_after_retire;
         return -4244;
