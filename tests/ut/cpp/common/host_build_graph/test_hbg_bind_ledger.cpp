@@ -4516,12 +4516,14 @@ void two_mix_graphs_timing_orch_entry(const ChipTaskArgs &args) {
     uint32_t data[16]{};
     uint32_t shape[] = {16};
     const uint64_t timed_mask = args.scalar_count() > 0 ? args.scalar(0) : 0;
+    const uint64_t bucket_mask = args.scalar_count() > 1 ? args.scalar(1) : timed_mask;
     for (uint32_t g = 0; g < 2; ++g) {
         const bool timed = ((timed_mask >> g) & 1U) != 0;
         GraphTaskArgs boundary;
         auto input = simpler::hbg::make_tensor_external(data, shape, 1);
         boundary.add_input(input);
-        const simpler::hbg::GraphCalendarHint hint{timed ? 12U : 11U, timed ? 202U : 201U, timed ? 12U : 11U};
+        const uint64_t bucket = 201U + ((bucket_mask >> g) & 1U);
+        const simpler::hbg::GraphCalendarHint hint{timed ? 12U : 11U, bucket, timed ? 12U : 11U};
         auto graph = orch.graph_begin(timed ? 0x722U : 0x721U, boundary, hint);
         if (graph.recording) {
             ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
@@ -4561,6 +4563,47 @@ void two_mix_graphs_timing_orch_entry(const ChipTaskArgs &args) {
             ASSERT_TRUE(orch.graph_end());
         }
         orch.graph_commit();
+    }
+}
+
+TEST_F(HbgCalendarStorageTest, StaticGraphRowsAreSharedOnlyWithinTheSameTemplate) {
+    using namespace simpler::percounter;
+    // Vary the second Graph's timing slot and Calendar bucket independently.
+    constexpr uint64_t masks[][2] = {{0, 0}, {0, 2}, {2, 0}, {2, 2}};
+    for (const auto &[timed_mask, bucket_mask] : masks) {
+        SCOPED_TRACE(timed_mask);
+        SCOPED_TRACE(bucket_mask);
+        Runtime runtime;
+        init_runtime(runtime, 2);
+        auto cleanup = cleanup_runtime(runtime);
+        install_callable_tables(runtime);
+        eps_ = {two_mix_graphs_timing_orch_entry, capture_orch_bind};
+        ChipStorageTaskArgs args;
+        args.add_scalar(timed_mask);
+        args.add_scalar(bucket_mask);
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        EXPECT_EQ(control->calendar_sample_armed, 0U);
+        EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
+        const auto *image = calendar_image_bytes(runtime, control);
+        ASSERT_NE(image, nullptr);
+        CalendarRangeHeader header{};
+        std::memcpy(&header, image, sizeof(header));
+        ASSERT_EQ(header.boundary_count, 1U);
+        ASSERT_EQ(header.worker_count, 6U);
+        ASSERT_EQ(header.range_count, 2U * header.worker_count);
+        for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
+            uint32_t offsets[2]{};
+            std::memcpy(offsets, image + header.worker_index_offset + worker * sizeof(uint32_t), sizeof(offsets));
+            ASSERT_EQ(offsets[1] - offsets[0], 2U);
+            CalendarRange ranges[2]{};
+            std::memcpy(ranges, image + header.range_offset + offsets[0] * sizeof(CalendarRange), sizeof(ranges));
+            // Timing on the second MIX selects a different template with the same task count.
+            EXPECT_EQ(ranges[0].rows_offset == ranges[1].rows_offset, timed_mask == 0);
+            EXPECT_NE(ranges[0].binding_offset, ranges[1].binding_offset);
+        }
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
     }
 }
 

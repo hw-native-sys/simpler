@@ -804,8 +804,11 @@ inline int publish_calendar_state(
             }
         }
 
-        // The last equivalent Graph invocation supplies the timing sample.
-        // Earlier invocations in the bind share its immutable seed plan.
+        // A disabled cross-bind cache still permits sharing an immutable plan for
+        // invocations of the same recorded template within this bind.
+        std::vector<std::shared_ptr<const CalendarPlan>> bind_plans(cache ? 0 : graph.templates.size());
+        // Walk backwards so that, when sampling, the last matching invocation
+        // supplies the timing sample and earlier ones share its seed plan.
         for (size_t p = phases.size(); phase_build_ok && p != 0; --p) {
             const auto n = p - 1;
             auto &phase = phases[n];
@@ -816,6 +819,13 @@ inline int publish_calendar_state(
                     phase_build_ok = false;
                     break;
                 }
+                const auto &invocation = graph.invocations[phase.invocation];
+                auto &plan_for_template = bind_plans[invocation.template_index];
+                entry.cacheable = false;
+                if (plan_for_template) {
+                    entry.plan = plan_for_template;
+                    continue;
+                }
                 auto initial = std::make_shared<CalendarPlan>();
                 if (!build_static_calendar(
                         phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}
@@ -823,8 +833,8 @@ inline int publish_calendar_state(
                     phase_build_ok = false;
                     break;
                 }
+                plan_for_template = initial;
                 entry.plan = std::move(initial);
-                entry.cacheable = false;
                 continue;
             }
             const auto &invocation = graph.invocations[phase.invocation];

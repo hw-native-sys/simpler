@@ -491,9 +491,12 @@ worker = Worker(level=2, platform="a5", runtime="host_build_graph", device_id=0,
 worker.init()
 ```
 
-The setting also applies to the chip children of an L3 Worker. The Worker
-builds static calendars for each invocation and bypasses Calendar PGO cache
-lookups, training samples, and plan publication.
+The setting also applies to the chip children of an L3 Worker. With
+`disable_pgo=True`, the runtime skips both Calendar caches, sampling, and
+plan publication. Within a single bind, calls to the same recorded Graph
+template share one static plan even if their `calendar_hash` values differ.
+Each call keeps its own arguments, outer dependencies, and completion state.
+The next bind builds fresh plans.
 
 L2 and L3 workers can also disable PGO for individual chip callables at
 registration. Leave Worker-level PGO enabled to use PGO for Decode and static
