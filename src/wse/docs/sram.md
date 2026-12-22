@@ -137,6 +137,111 @@ Application copies cannot write the runtime reservation. Layouts that need
 object-level overlap checks must also track the offset and length of each
 object placed within a window.
 
+### Initialize local SRAM before submission
+
+A local L3 `wsesim` Worker running `host_build_graph` can prepare static inputs
+in `simpler.wse.SramBinding`. Enter the context inside program preparation.
+Exiting it validates the entire batch and performs synchronous Host copies.
+The resulting binding is ready for one native `submit` per launch.
+
+This example uses an existing allocation on child 0, Core 3 and a registered
+reader. Its native argument and the upload name the same four bytes.
+
+```python
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.wse import SramBinding
+
+with SramBinding(worker) as binding:
+    address = allocation + 12
+    field = binding.input(address.tensor((4,), DataType.UINT8), child=0, core=3, address=address, data=b"data")
+
+
+def root(orch, _args, _config):
+    args = TaskArgs()
+    args.add_tensor(field.tensor, TensorArgType.INPUT)
+    orch.submit_next_level(read_handle, args, worker=field.child)
+
+
+run = binding.launch(root)
+run.wait()
+binding.close()
+```
+
+Assign at most one role per operand during preparation. The role methods return
+an `SramOperand` that preserves the original Tensor.
+
+- `input` protects existing data from initialization unless you provide
+  `data` to initialize it. Pass the original writable `address` for
+  batch-local protection. Omitting it borrows the Tensor through native
+  `bind_input`, which reserves root ranges for the Worker's lifetime.
+- `output` declares a writable result. `workspace` declares writable scratch
+  storage. Both require the original `FixedMemoryAddress` at the Tensor's
+  exact first byte.
+- Each method accepts a Tensor with `child`, `core` and the applicable
+  `address`. To inspect placement before choosing a role, call
+  `operand = binding.view(tensor, child=child, core=core, address=address)`
+  with the original writable address. This checks the allocation, access,
+  session and Core without assigning a role. Pass the operand to a role
+  method on the same binding, for example `binding.input(operand, data=payload)`.
+  The operand already carries its placement. Omit `child`, `core` and `address`
+  when passing it to a role method.
+  Its `device` is the physical Device. `base` includes the offset once.
+  `offset` is relative to the Core application window. `nbytes` counts
+  logical bytes and `span` includes stride gaps. Protection covers that
+  entire span, so initialization in a gap between rows is rejected.
+  Declare separate row views if those gaps must remain available.
+- `indirect_input(operand)` pins an indirectly referenced operand before
+  the root callback on each launch without adding a graph argument.
+  It can precede a role declaration. Call `indirect_input` on a neutral view
+  to pin a whole allocation while separate slices declare their own roles.
+  This alone does not protect the data from initialization. The application
+  still orders producers and consumers.
+
+All three role methods accept `data`. The default `None` leaves the bytes
+untouched. Integer `0` clears the slice. A `bytes` value supplies exactly
+`nbytes` packed bytes. Initialization requires a writable contiguous slice.
+Split strided targets into contiguous rows. Initialization runs once when
+preparation ends. Replay does not reset outputs or scratch space. A task that
+reads an initialized result before updating it must declare that use as
+`TensorArgType.INOUT` in its task arguments.
+
+Initialization cannot overlap another initialization, a protected input
+or another operand's runtime write. Root writes must also avoid live
+suballocations and their alignment padding. A batch with initialization
+requests reuses one Host buffer sized for its largest write. A failed
+transfer stops the batch and may leave earlier writes visible. Prepare the
+entire batch again.
+
+Register cleanup only for resources owned by this binding, for example
+`binding.callback(memory.free_local, [scratch])`. The binding runs callbacks
+in reverse order on preparation failure, confirmed submission failure,
+close or replacement. Borrowed allocations remain the caller's responsibility.
+
+All programs using this Worker must participate in the same exclusion scheme.
+Use `with simpler.wse.exclusive(worker):` for other operations such as freeing
+memory or closing the Worker. Complete any native work inside that context.
+Direct concurrent access bypasses this protection. Build a batch on one
+thread. Launch, wait and close can run on different threads.
+
+Keep the binding alive until cleanup. Call `binding.close()` to discard
+a prepared binding or release it after a Run. Starting another binding or
+exclusive operation after confirmed cleanup retires the old binding.
+
+- After a successful wait, call `binding.launch(root)` again only if the
+  allocations, contents and layout are unchanged. A failed Run requires
+  fresh preparation even if cleanup succeeded. A replay attempt reports
+  the previous failure and closes the binding.
+- On timeout, wait again on the same handle. `done` alone does not authorize reuse.
+- If `launch` is interrupted after submission but before returning the
+  handle, including during cancellation, the binding retains the outstanding
+  Run and blocks handoff. Call
+  `binding.close()` to finish waiting and release resources. This can block
+  until the Run drains. Retry `close()` if the wait is interrupted again.
+- If the completion callback receives `RunReclamationUnconfirmed`, the
+  caller may see only the original error. If cleanup or the next WSE
+  operation reports unconfirmed reclamation, keep resources alive and
+  call `worker.close()` directly for teardown.
+
 ## Asynchronous DMA pulls and pushes
 
 At Worker initialization wsesim starts one DMA thread per configured Core.
