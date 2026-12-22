@@ -99,6 +99,29 @@ Omit placement overrides to use the operator's default layout. The MLA path uses
 group needs distinct Cores. The DSv4.1 mapping helpers require distinct
 in-range integer IDs in each row, including rows for ordinary launches.
 
+## WO Input and HC FFN collectives
+
+Both operators reuse the Group registered by the enclosing graph. At deployment,
+each Core receives a table mapping logical ranks to canonical Core ranks and
+offsets in the corresponding SRAM windows. A local PE selects its own lane
+within each Core. No additional Group slot is needed.
+
+- WO Input keeps the resident row gather or directly placed Host heads.
+  PE 0 exchanges the 4224-byte packets with eight head owners using
+  [AllGather](../../../../../src/wse/docs/collectives.md). The three
+  butterfly steps receive 4224, 8448 and 16896 bytes. Four PEs unpack the
+  gathered data into the existing codes and scales after a Block barrier.
+- HC FFN widens each PE's two rows to FP64, runs an 80-Core AllReduce
+  across four Devices and rounds once to FP32. Each Core reserves 4096
+  bytes for FP64 input and output, 4096 for scratch and 256 for counters
+  including padding. The rank table uses 640 bytes.
+
+A Group barrier protects reads of remote producer inputs when required by
+the composed graph. The collective steps themselves only wait for partner
+notifications and source tickets. Deployment initializes counters to zero.
+Each PE clears its own receive counters after the last incoming transfer.
+Wait for the outer Run to finish before replaying the same binding.
+
 ## Layer output stages
 
 Pass `stage_placements` to a layer's `deploy` to override any of the following

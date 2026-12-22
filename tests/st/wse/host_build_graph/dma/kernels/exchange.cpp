@@ -90,21 +90,19 @@ extern "C" void kernel_entry(int64_t *args) {
         auto event = wse::dma_submit(args, a);
         out[64] = 2 * dst[111];  // Independent work on a previously placed value.
         publish(signals.a_submitted);
-        wse::dma_wait(args, ready);
+        wse::dma_wait_notify(args, ready);
         consume<1, 16>(dst + 80, out + 48);
-        wse::dma_wait(args, event);
-        wse::dma_release(args, event);
+        wse::dma_wait_source(args, event);
     } else {
         wait_one(signals.a_submitted);
         const wse::DmaTransfer b{
             reinterpret_cast<uint64_t>(dst + 80), reinterpret_cast<uint64_t>(src + 160), 1, 64, 64, 64, counter
         };
         auto event = wse::dma_submit(args, b);
-        wse::dma_wait(args, ready);
+        wse::dma_wait_notify(args, ready);
         if (!wse::dma_test(args, wse::dma_subscribe(args, counter, total_bytes)))
             throw std::runtime_error("Late DMA subscription missed a completed threshold");
         consume<3, 24>(dst, out);
-        wse::dma_wait(args, event);
-        wse::dma_release(args, event);
+        wse::dma_wait_source(args, event);
     }
 }

@@ -159,7 +159,7 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
             (101, wo_program.build_core(platform, build_dir=work / "wo")),
             *hc_program.build(platform, build_dir=work / "hc").children,
         ]
-        assert {i: core.sig_count for i, core in children} == {26: 20, 101: 12, 234: 8}
+        assert {i: core.sig_count for i, core in children} == {26: 13, 101: 12, 234: 8}
         worker.init()
         weights = wo_golden.make_inputs("native_grouped_projection")
         hc_fixture = hc_golden.make_inputs("fixed_batch")

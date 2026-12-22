@@ -843,10 +843,10 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
 
         using Kernel = void (*)(int64_t *);
         auto body = reinterpret_cast<Kernel>(image_symbol("kernel_entry"));
-        auto bind = reinterpret_cast<Kernel (*)(Kernel)>(image_symbol("wse_linx_bind_kernel"));
+        auto bind = reinterpret_cast<Kernel (*)(Kernel)>(image_symbol("wse_linx_bind_kernel_v3"));
         auto func = body && bind ? bind(body) : nullptr;
         if (!func) {
-            LOG_ERROR("Child kernel #%d lacks its LINX PE entry or kernel body; rebuild it for wsesim", i);
+            LOG_ERROR("Child kernel #%d needs a LINX PE ABI v3 entry and kernel body; rebuild it for wsesim", i);
             return 0;
         }
 

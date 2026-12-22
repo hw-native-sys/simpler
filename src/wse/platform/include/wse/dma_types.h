@@ -43,8 +43,8 @@ struct DmaPort {
     void *engine;
     DmaEvent (*submit)(void *, uint32_t, const DmaTransfer &);
     bool (*test)(void *, DmaEvent);
-    void (*wait)(void *, DmaEvent);
-    void (*release)(void *, DmaEvent);
+    void (*wait_source)(void *, DmaEvent);
+    bool (*has_tickets)(void *, uint32_t);
 };
 static_assert(std::is_trivially_copyable_v<DmaDescriptor> && std::is_trivially_copyable_v<DmaPort>);
 }  // namespace wse

@@ -19,6 +19,7 @@ struct SramAccess {
     uint64_t allocations_offset;
     uint32_t region_count;
     uint32_t allocation_count;
+    uint32_t cores_per_device;
 };
 struct SramView {
     uint64_t address = 0;
