@@ -28,12 +28,10 @@ Before launch each rank receives its packed Fn, scales, bias, 64 gamma values,
 Host activation shards and 80 ordered Core ranks and SRAM offsets in local SRAM.
 The frame reserves 51,136 bytes plus 4,096 bytes for residual, 1,024 for attention
 and 768 for coefficients when each is supplied by the Host or a remote producer.
-A local resident input uses its original allocation directly. PE 0 on each
-source Core pushes remote shards through AllToAllV. All 120 Cores hold the
-plan, including Cores outside the 80 compute ranks. Up to three passes use
-independent counters in the last 48 bytes of the counter area. A local Block
-barrier orders computation after the incoming byte thresholds are reached.
-Each PE reduces 512 bytes of FP64 statistics across 80 Cores.
+A local resident input uses its original allocation directly. After all producer
+Devices reach the Group barrier, four PEs transfer disjoint quarters of each
+remote shard with `peer::copy_bytes`. A local Block barrier orders local computation
+after those transfers. Each PE reduces 512 bytes of FP64 statistics across 80 Cores.
 
 The Simpler CPU reference runs Recipes HC Post and HC Pre, then applies standalone RMSNorm to the BF16 pre-mix output. HC Pre and RMSNorm use `1e-20` for RMS and Sinkhorn uses `1e-6`.
 

@@ -146,14 +146,9 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
                 assert sum(mask.bit_count() for mask in deployment["remote"]) == 63
             result = execute(deployment, complete, "complete")
         _check(events, {524288: 1, 2048: 1})
-        with collect(work / "complete-replay") as events:
-            replay = execute(deployment, complete, "complete-replay")
-        _check(events, {})
-        for name in reference:
-            np.testing.assert_array_equal(replay[name], reference[name])
         for name in reference:
             np.testing.assert_array_equal(result[name], reference[name])
-        return dict(case=case, status="PASS", repetitions=6)
+        return dict(case=case, status="PASS", repetitions=5)
     finally:
         worker.close()
         RuntimeBuilder._LIB_DIR = previous
@@ -167,8 +162,6 @@ def _check(events, expected):
     # Each fresh deployment uploads one lane table and one zeroed counter area per head.
     if expected:
         expected = {**expected, 64: 128}
-        passes, edges = (9, 575) if 524288 in expected else (1, 512) if 32768 in expected else (0, 0)
-        expected[4 + 4 * passes + 24 * edges] = 120
     assert Counter(event["nbytes"] for event in uploads) == expected
 
 

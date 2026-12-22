@@ -130,7 +130,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
         path = work / "capture-layer"
         counts = capture_counts(path)
         assert (counts["runs"], counts["next_level"], counts["dispatches"]) == (1, 1, 4)
-        assert (counts["tasks"], counts["blocks"], counts["unclassified"]) == (64, 1456, 0)
+        assert (counts["tasks"], counts["blocks"], counts["unclassified"]) == (64, 1360, 0)
         graphs = [assert_front_branch_independence(doc) for doc in path.rglob("deps.json")]
         assert len(graphs) == 4
         specs = fields(binding, expected)
