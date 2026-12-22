@@ -7,28 +7,46 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Byte offsets in the private SRAM allocation of a logical Engram owner."""
+"""Engram SRAM offsets. The optional tail belongs only to actual lookup owners."""
 
 STATS = 0
-SOURCE_PACKET = 512
-SOURCE_ROWS = 13184
-PACKET = 13376
-WEIGHT = 64064
-WEIGHT_SCALES = 2030144
-GATE_WEIGHT = 2091584
-IMAGE_MASK = 2092608
-VALUE = 2092672
-Y = 2093696
-KV = 2097792
-WINDOWS = 2102912
-MULTIPLIERS = 2102944
-BUCKETS = 2102976
-OFFSETS = 2103072
-COUNT = 2103168
-TABLE_IDS = 2103232
-TABLE_CODES = 2103424
-TABLE_SCALES = 2115712
-ROWS = 2116096
-CODES = 2116864
-SCALES = 2166016
-ARENA = 2167552
+PACKET = 384
+WEIGHT = 51072
+WEIGHT_SCALES = 2017152
+GATE_WEIGHT = 2078592
+IMAGE_MASK = 2079616
+KV = 2079680
+ROWS = KV + 5120
+CODES = ROWS + 768
+SCALES = CODES + 49152
+SHARD = 4096
+
+WINDOWS = 0
+MULTIPLIERS = 32
+BUCKETS = 64
+OFFSETS = 160
+COUNT = 256
+TABLE_IDS = 260
+
+
+def directory(rank):
+    return (80 if rank < 4 else 4) * 40
+
+
+def lookup_base(rank, observe):
+    if not observe:
+        return KV
+    if rank == 0:
+        return SCALES + 1536
+    return ROWS + (192 if rank < 4 else 0)
+
+
+def table_codes(count):
+    return (TABLE_IDS + 4 * count + 63) // 64 * 64
+
+
+def arena_bytes(rank, observe, count):
+    end = lookup_base(rank, observe)
+    if count:
+        end += table_codes(count) + count * 264
+    return (end + 63) // 64 * 64

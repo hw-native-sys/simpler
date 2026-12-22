@@ -9,23 +9,25 @@
 
 """Bounded native Tensor edges between resident producers and consumers.
 
-This backend helper has no source kernel-lib counterpart. It binds metadata;
+The binding carries metadata.
 PTO movement remains in tensor_transfer.cpp and peer.copy_bytes. Consumers
 read visible SRAM directly. Only remote domains need an explicit read grant
 on a source-owned GM page. Reuse waits for every consumer completion.
 """
 
 from bisect import bisect_left
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import accumulate
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArgs, TensorArgType, get_element_size
+from simpler.worker import RunReclamationUnconfirmed
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from .host_binding import core_words, pack_cores
+from . import fixed_global_regions as storage
+from .host_binding import core_words, pack_cores, registering
 from .peer_binding import _shared_home, prepare_publications, sram_visible
 
 MAX_BATCH = 80
@@ -40,7 +42,6 @@ class Endpoint:
     device_id: int
 
     def __post_init__(self):
-        # The fixed window supplies the Core bound. Packed transfer commands validate their own encoding.
         if (
             not 0 <= self.child < 4
             or type(self.core) is not int
@@ -49,6 +50,15 @@ class Endpoint:
             or self.nbytes > self.address.nbytes
         ):
             raise ValueError("resident endpoint must fit its selected Device/Core byte view")
+
+    def protected_input(self, batch, *, shapes=None, dtype=DataType.UINT8):
+        """Pin a published producer view for the active reader, preserving its allocation identity."""
+        tensor = self.tensor(shapes=shapes, dtype=dtype)
+        view = batch.view(tensor, address=self.address, child=self.child, core=self.core)
+        if view.device != self.device_id:
+            raise ValueError("published input belongs to another physical Device")
+        batch.input(view)
+        return view
 
     def slice(self, offset, length):
         if offset < 0 or length <= 0 or offset > self.nbytes or length > self.nbytes - offset:
@@ -83,19 +93,22 @@ class Program:
     orchestration: bytes
 
     def register(self, worker, counts):
-        return {
-            count: worker.register(
-                ChipCallable.build(
-                    signature=[direction for _ in range(count) for direction in (D.IN, D.INOUT)]
-                    + [D.SCALAR] * (2 + core_words(MAX_BATCH)),
-                    func_name="aicpu_orchestration_entry",
-                    config_name="aicpu_orchestration_config",
-                    binary=self.orchestration,
-                    children=[(120, self.core)],
+        with registering(worker) as keep:
+            return {
+                count: keep(
+                    worker.register(
+                        ChipCallable.build(
+                            signature=[direction for _ in range(count) for direction in (D.IN, D.INOUT)]
+                            + [D.SCALAR] * (2 + core_words(MAX_BATCH)),
+                            func_name="aicpu_orchestration_entry",
+                            config_name="aicpu_orchestration_config",
+                            binary=self.orchestration,
+                            children=[(120, self.core)],
+                        )
+                    )
                 )
-            )
-            for count in sorted(set(counts))
-        }
+                for count in sorted(set(counts))
+            }
 
 
 def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
@@ -124,7 +137,61 @@ class Plan:
     publications: tuple
     consumptions: tuple
     next_global_offset: int
+    worker: object
+    permit: object
+    targets: tuple
+    generation: object
     domain: object = None
+    published_spans: tuple = ()
+    original: tuple = field(init=False, repr=False)
+    revision: int = field(init=False, default=0)
+    started: bool = field(init=False, default=False)
+
+    def _arguments(self):
+        return (
+            tuple(
+                tuple(tuple((child, tuple(batch)) for child, batch in sorted(group.items())) for group in stage)
+                for stage in (self.publications, self.consumptions)
+            ),
+            self.worker,
+            self.targets,
+            self.permit,
+            self.generation,
+            self.domain,
+            self.published_spans,
+        )
+
+    def __post_init__(self):
+        self.original = self._arguments()
+        if self.generation is not None:
+            self.revision = self.generation.revision
+
+    def validate(self):
+        if self.original != self._arguments():
+            raise ValueError("transfer changed its ordered publication or consumption spans")
+        update = (self.generation, self.revision) if self.generation is not None else None
+        storage.preflight(self.worker, self.published_spans, disjoint=True)
+        storage.preflight(self.worker, self.targets, permit=self.permit, update=update)
+        if self.permit is not None:
+            self.permit.expect(self.targets)
+
+    def completion(self):
+        image, revision = self.generation, self.revision
+        retired = False
+
+        def completed(error):
+            nonlocal retired
+            if retired:
+                raise ValueError("transfer completion already retired")
+            retired = True
+            if isinstance(error, RunReclamationUnconfirmed):
+                storage.quarantine(self.worker)
+            elif self.started and self.revision == revision and self.generation is image:
+                self.started = False
+                image.complete(self.worker, revision=revision, error=error)
+                self.revision = image.revision
+
+        return completed
 
     def bind(self, orch):
         if self.domain is not None:
@@ -166,9 +233,18 @@ class Plan:
         return tuple(completions)
 
     def launch(self, orch, handles, config, *, dependencies=()):
+        self.validate()
+        if not self.counts.issubset(handles or ()):
+            raise ValueError("missing handle for a transfer group")
+        storage.begin_writes(self.worker, self.published_spans)
+        update = (self.generation, self.revision) if self.generation is not None else None
+        writes = storage.begin_writes(self.worker, self.targets, permit=self.permit, update=update)
+        self.started = update is not None
         self.bind(orch)
         published = self._launch_groups(orch, handles, self.publications, config, 0, dependencies)
-        return self._launch_groups(orch, handles, self.consumptions, config, 1, tuple(dependencies) + published)
+        result = self._launch_groups(orch, handles, self.consumptions, config, 1, tuple(dependencies) + published)
+        storage.written(self.permit, writes)
+        return result
 
 
 def _groups(operations):
@@ -229,13 +305,15 @@ def reject_source_destination_overlaps(reads, writes):
 
 
 def prepare(
-    _worker,
+    worker,
     edges,
     memories,
     *,
     global_offset,
     device_ids=(0, 1, 2, 3),
     grant_allocator=None,
+    permit=None,
+    generation=None,
 ):
     """Bind source spans and reserve disjoint home-GM pages for invisible readers."""
     if global_offset < 0 or global_offset % 64 or len(memories) != 4:
@@ -248,11 +326,16 @@ def prepare(
     snapshots = {}
     cursor = global_offset
     _validate_edges(edges, memories, devices)
+    targets = tuple(storage.region("transfer", e.target.address, e.target.nbytes) for e in edges)
+    storage.preflight(worker, targets, permit=permit)
+    if permit is not None:
+        permit.expect(targets)
     reject_source_destination_overlaps(
         ((edge.source, 0, edge.source.nbytes) for edge in edges),
         ((edge.target, 0, edge.target.nbytes) for edge in edges),
     )
     publication = None
+    published_spans = []
     source_indices = {}
     if not _shared_home(memories) and edges:
         sources, readers = [], []
@@ -284,9 +367,30 @@ def prepare(
                 for address in publication.addresses[source_indices[key]]
             )
             snapshots[key] = slots
+            # Only the source's home mappings are write targets. Foreign
+            # read-only grants live in independent reader address spaces.
+            owner_slots = publication.addresses[source_indices[key]]
+            homes = tuple(
+                dict.fromkeys(
+                    address.base
+                    for child, address in enumerate(owner_slots)
+                    if address is not None and visible[child][source_indices[key]]
+                )
+            )
+            published_spans.append(storage.Region("transfer publication", homes, source.nbytes))
             publications.setdefault(source.child, []).append((source.tensor(), slots[source.child], source.core))
         slots = snapshots[key]
         consumptions.setdefault(target.child, []).append((slots[target.child], target.tensor(), target.core))
-    return Plan(
-        _groups(publications), _groups(consumptions), cursor, None if publication is None else publication.domain
+    plan = Plan(
+        _groups(publications),
+        _groups(consumptions),
+        cursor,
+        worker,
+        permit,
+        targets,
+        generation,
+        None if publication is None else publication.domain,
+        tuple(published_spans),
     )
+    plan.validate()
+    return plan

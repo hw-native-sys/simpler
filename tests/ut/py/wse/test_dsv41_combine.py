@@ -1,0 +1,79 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Control the same physical record and frame checks used after a layer publication."""
+
+import struct
+from dataclasses import replace
+
+import pytest
+
+from tests.st.wse.host_build_graph.dsv41.cases.common.combine import check_directory, check_reservation
+from tests.st.wse.host_build_graph.dsv41.cases.common.resource_audit import Frame
+
+
+def _directory():
+    lengths = [1024, 1024, 1024, 2048, *([48] * 8), 4096, 768, 3072]
+    names = [f"packed{i}" for i in range(4)] + [f"selection{i}" for i in range(8)] + ["post_z", "ffn_coeff", "remote"]
+    fields = [
+        (name, 0x40000 + 4096 * i, length, (3, 11) if i != 3 else (0, 26))
+        for i, (name, length) in enumerate(zip(names, lengths, strict=True))
+    ]
+    rows = [[base, 0, length, *owner, 1, 0] for _, base, length, owner in fields]
+    return fields, rows
+
+
+def _encode(rows):
+    return b"".join(struct.pack("<QQQIIII", *row) for row in rows)
+
+
+@pytest.mark.parametrize(
+    ("index", "column", "change", "diagnostic"),
+    [
+        (0, 4, 1, "packed0 wrong physical source"),
+        (1, 0, 4096, "packed1 wrong shard or offset"),
+        (3, 2, -1024, "packed3 wrong extent"),
+        (13, 3, -1, "ffn_coeff wrong physical source"),
+        (14, 1, 256, "remote invalid SRAM endpoint"),
+        (14, 5, -1, "remote invalid SRAM endpoint"),
+    ],
+)
+def test_combine_requires_exact_physical_sources(index, column, change, diagnostic):
+    fields, rows = _directory()
+    check_directory(44, _encode(rows), fields)
+    rows[index][column] += change
+    with pytest.raises(AssertionError, match=diagnostic):
+        check_directory(44, _encode(rows), fields)
+
+
+def test_combine_rejects_reordered_selections():
+    fields, rows = _directory()
+    check_directory(44, _encode(rows), fields)
+    rows[4], rows[5] = rows[5], rows[4]
+    with pytest.raises(AssertionError, match="selection0 wrong shard or offset"):
+        check_directory(44, _encode(rows), fields)
+
+
+@pytest.mark.parametrize(
+    ("host", "scratch", "output", "table", "reserved"),
+    [
+        (True, False, 4224, 7296, 7936),
+        (True, True, 4608, 7680, 8320),
+        (False, False, 4224, 4224, 4864),
+        (False, True, 4608, 4608, 5248),
+    ],
+)
+def test_combine_only_reserves_required_fields(host, scratch, output, table, reserved):
+    frame = Frame(3, 11, "Combine 44", 256, table + 600, reserved, 16384, 32768)
+    check_reservation(frame, output, (table, 600), host=host, scratch=scratch)
+    excess = replace(frame, nbytes=frame.nbytes + 128, reserved=reserved + 128)
+    with pytest.raises(ValueError, match="fields end"):
+        check_reservation(excess, output, (table, 600), host=host, scratch=scratch)
+    with pytest.raises(AssertionError, match="coefficient scratch"):
+        check_reservation(frame, output, (table, 600), host=host, scratch=not scratch)

@@ -12,12 +12,18 @@
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
+import pytest
 from simpler import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
+from tests.st.wse.host_build_graph.dsv41.cases.c2_cache_writeback.verification import check_run, records
+from tests.st.wse.host_build_graph.dsv41.cases.common.measurement import collect
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.common.compressor_writeback.kernels.orchestration import deploy
+from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 
 from . import application
 
@@ -27,6 +33,21 @@ def compare(actual, expected, *, exact=False):
     assert actual.shape == expected.shape, (actual.shape, expected.shape)
     assert actual.dtype == expected.dtype, (actual.dtype, expected.dtype)
     np.testing.assert_array_equal(actual, expected)
+
+
+def _check_static(worker, plan):
+    """The completed plan must protect the actual fields it will reuse on replay."""
+    compressor = plan.compressor
+    stable = ("header", "wk", "gamma", "rotation", "table0", "peers0", "x0")
+    if compressor.batches == 2:
+        stable += ("peers1", "x1")
+    with patch.object(worker, "copy_to", side_effect=AssertionError("stale C1 upload reached the device")):
+        for name in stable:
+            endpoint = compressor.fields[compressor.roots[0], name]
+            for offset in (0, endpoint.nbytes - 1):
+                with pytest.raises(ValueError, match="overlaps retained"):
+                    upload(worker, endpoint.address + offset, b"\x00")
+    plan.validate()
 
 
 def _collect(worker, binding):
@@ -56,7 +77,6 @@ def run_case(case, work, *, profile=None, pto_isa_root=None, chip_level=0, devic
     profile = json.loads(Path(profile or os.environ["DSV41_PROFILE"]).read_text())
     previous = RuntimeBuilder._LIB_DIR
     RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
-    programs = application.build_spec(build_dir=work / "build", pto_isa_root=pto_isa_root)
     try:
         with Worker(
             level=3, platform="wsesim", runtime="host_build_graph", device_ids=device_ids, num_sub_workers=0
@@ -74,20 +94,37 @@ def run_case(case, work, *, profile=None, pto_isa_root=None, chip_level=0, devic
             evidence = []
 
             def run(inputs):
-                actual = {}
-                for bindings, record in application.deploy_cache_chain(
-                    worker,
-                    inputs,
-                    programs,
-                    work=work,
-                    pto_isa_root=pto_isa_root,
-                    chip_level=chip_level,
-                    device_ids=device_ids,
-                ):
-                    for name, binding in bindings.items():
-                        if name in ("compressed_pool", "split_k", "split_s", "combined_k") or name not in actual:
-                            actual[name] = _collect(worker, binding)
-                    evidence.append(record)
+                invoked = []
+                check = deploy.check_disjoint
+
+                def overlap(memories, devices, normalized, destinations):
+                    check(memories, devices, normalized, destinations)
+                    if not invoked:
+                        assert not any(e["op"] == "h2d" for e in events)
+                        with pytest.raises(ValueError, match="live SRAM"):
+                            check(memories, devices, normalized, (normalized[0], *destinations[1:]))
+                        invoked.append(True)
+
+                with collect(work, edge=True) as events, pytest.MonkeyPatch.context() as guard:
+                    guard.setattr(deploy, "check_disjoint", overlap)
+                    outputs, plan = application.deploy_cache_chain(
+                        worker,
+                        inputs,
+                        work=work,
+                        pto_isa_root=pto_isa_root,
+                        chip_level=chip_level,
+                        device_ids=device_ids,
+                    )
+                assert invoked
+                check_run(work / "capture", plan, events)
+                scope = tuple(30 * (r % 4) + r // 4 for r in range(120))
+                evidence.extend(records(plan, scope, application.CACHE_OWNERS, application.PROBE_OWNER))
+                for key in plan.keys:
+                    assert key.owner == 3 and key.members == application.golden.K_MEMBERS
+                if plan.compressor is not None:
+                    _check_static(worker, plan)
+                actual = {name: _collect(worker, binding) for name, binding in outputs.items()}
+                plan.batch.close()
                 return actual
 
             application.example(case, run, compare)

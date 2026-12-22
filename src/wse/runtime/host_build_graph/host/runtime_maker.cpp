@@ -466,6 +466,20 @@ bool allocate_group_slots(
         }
     }
 
+    // A Device may skip an exchange in which it has no endpoints. Allocate
+    // the shared-domain protocol's IDs 0..7 consistently even when the
+    // participants see different first-use orders. Each lease spans the Run.
+    std::array<bool, WSE_GROUP_COUNT> reserved{};
+    std::vector<bool> shared(plans.size());
+    for (auto index : order) {
+        const auto &members = definitions[index].members;
+        shared[index] = std::any_of(members.begin(), members.end(), [&](const auto &member) {
+            return member.device_id != members.front().device_id;
+        });
+        if (shared[index] && plans[index].id < wse::CROSS_GROUP_COUNT)
+            reserved[wse::LOCAL_GROUP_COUNT + plans[index].id] = true;
+    }
+
     // Each physical slot is a chain of non-overlapping declarations. Matching
     // successors to predecessors lets a later task reclaim its only legal
     // predecessor even if a less constrained task picked it first.
@@ -487,6 +501,10 @@ bool allocate_group_slots(
         const auto &members = definitions[index].members;
         const auto range = wse::group_pool(members.data(), members.size());
         auto &pool = pools[range.begin];
+        if (shared[index] && plans[index].id < wse::CROSS_GROUP_COUNT) {
+            plans[index].resource = wse::LOCAL_GROUP_COUNT + plans[index].id;
+            continue;
+        }
         auto match = [&](auto &&self, uint32_t current) -> bool {
             for (auto it = pool.declarations.rbegin(); it != pool.declarations.rend(); ++it) {
                 const auto previous = *it;
@@ -499,7 +517,9 @@ bool allocate_group_slots(
             }
             return false;
         };
-        if (!match(match, index)) {
+        if (shared[index] || !match(match, index)) {
+            while (pool.used < range.count && reserved[range.begin + pool.used])
+                ++pool.used;
             if (pool.used == range.count) {
                 std::fprintf(
                     stderr, "WSE %s Group capacity exceeded: task=%u group=%u core=%u capacity=%u\n",
@@ -510,7 +530,7 @@ bool allocate_group_slots(
             }
             plans[index].resource = range.begin + pool.used++;
         }
-        pool.declarations.push_back(index);
+        if (!shared[index]) pool.declarations.push_back(index);
     }
     for (auto index : order)
         if (next[index] != UINT32_MAX) plans[next[index]].resource = plans[index].resource;

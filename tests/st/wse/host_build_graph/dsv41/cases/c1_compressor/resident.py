@@ -20,14 +20,14 @@ from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from simpler_setup.tools.wse.group_trace import generate_group_trace
+from tests.st.wse.host_build_graph.dsv41.cases.c2_compressor.placement import check_launches
 from tests.st.wse.host_build_graph.dsv41.cases.common import hc_norm
-from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_compressor
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program
-from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor.kernels.orchestration import layout as L
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc_program
 
 from . import golden
-from .runner import _read, compare
+from .placement import check_placement
+from .runner import _outputs, _read, compare
 
 
 def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2, 3)):
@@ -49,14 +49,14 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
     )
     try:
         compiled = program.build(platform, build_dir=work / "build-compressor", pto_isa_root=pin)
-        entry = compiled.register(worker)
+        count = 1 if case == "norm" else 2
+        entry = compiled.register(worker, batches=count)
         producer_entry = hc_program.register(worker, platform, build_dir=work / "build-producer", pto_isa_root=pin)
         worker.init()
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
-        count = 1 if case == "norm" else 2
-        sources, values, readbacks, records = hc_norm.produce(
+        sources, values, readbacks, records, producer = hc_norm.produce(
             worker, producer_entry, work, count, config, read=_read, device_ids=device_ids
         )
         original = golden.make_inputs("two_batches" if count == 2 else "fixed_batch")
@@ -68,16 +68,17 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
         members = [4 * (rank // 4) + (1, 0, 2, 3)[rank % 4] for rank in range(80)] if count == 2 else list(range(80))
         assert [sum(owner % 4 == child for owner in members) for child in range(4)] == [20] * 4
         inputs["members"] = members
-        # Every source stays live until the compressor acknowledges consumption.
         source = sources[-1]["shards"][-1]["endpoint"]
         window = worker.device_memory(worker_id=source.child).get_base_addr(coreid=source.core)
+        completion = hc_program.launch(worker, producer_entry, producer, config)
+        sources[-1].update(hc_program.resident_norm(producer, completion))
+        # The caller keeps both HC generations across the rejected binding and the successful retry.
+        retained = producer["cleanup"].pop_all()
         with pytest.raises(ValueError, match="live SRAM"):
             program.prepare(
                 worker,
                 inputs,
                 arena_offset=source.address.base - window.base,
-                build_dir=work / "build-transfer",
-                pto_isa_root=pin,
                 device_ids=device_ids,
             )
         for batch, source_binding in enumerate(sources):
@@ -91,32 +92,17 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
                 axis=1,
             )
             np.testing.assert_array_equal(observed, readbacks[batch])
-        # The same deterministic producer is live; prepare must fence it before control access.
-        live_source, _binding, _operands = hc_norm.launch_source(
-            worker, producer_entry, count - 1, config, device_ids=device_ids
-        )
-        sources[-1].update(live_source)
-        deployment = program.prepare(
-            worker, inputs, build_dir=work / "build-transfer", pto_isa_root=pin, device_ids=device_ids
-        )
+        deployment = program.prepare(worker, inputs, device_ids=device_ids)
         for _ in range(2):
+            completion = deployment.launch(entry, config=config)
+            deployment.wait(completion, timeout=600)
             for batch in range(count):
-                completion = deployment.launch_batch(entry, batch, config=config)
-                completion.wait(timeout=600)
-                # The non-collect projection is private and reused after the batch fence.
-                actual = np.stack(
-                    [
-                        np.frombuffer(
-                            _read(worker, deployment.addresses[row] + L.PARTIAL + row * 2048, 2048), "<f4"
-                        ).reshape(1, 512)
-                        for row in range(8)
-                    ]
-                )
+                actual = _outputs(deployment, batch)["latent"]
                 suffix = f"_{batch}" if count == 2 else ""
                 compare(actual, expected["latent" + suffix], atol=1e-5, rtol=1e-4, max_nrms=0.008)
-        check_compressor(work / "capture", entry, device_ids, deployment.placement, batches=2 * count, collect=False)
-        # Original non-collect batches reuse one projection arena after consumption.
-        assert len(deployment.metadata["batch_bindings"]) == count
+        check_placement(deployment, inputs, _read, sources=sources)
+        check_launches(config, entry, deployment, runs=2, expected_rounds=2 * count)
+        assert deployment.batches == count
         for batch, source_binding in enumerate(sources):
             observed = np.concatenate(
                 [
@@ -144,9 +130,12 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
             rounds=2,
             producer_preserved=True,
             producer_waited_by_consumer_prepare=True,
-            acknowledgement="completed invocation and output reads before arena reuse",
+            acknowledgement="both batch rows retained through the final observation",
         )
         (work / "resident-verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
+        deployment.batch.close()
+        retained.close()
+        producer["batch"].close()
         return verdict
     finally:
         worker.close()

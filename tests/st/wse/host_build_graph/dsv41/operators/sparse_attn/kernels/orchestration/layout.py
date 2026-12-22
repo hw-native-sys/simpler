@@ -9,14 +9,19 @@
 """Private native binding layout for the source sparse-attention deployment."""
 
 META = 0
-QUERY = 128
-LOCAL_STAT = QUERY + 128 * 512 * 2
-ALL_STATS = LOCAL_STAT + 128
+QUERY = 64
+ALL_STATS = QUERY + 64 * 512 * 2
 PARTIAL_O = ALL_STATS + 5 * 32 * 4
-GATHERED_O = PARTIAL_O + 64 * 512 * 4
-OUTPUT = GATHERED_O + 20 * 512 * 4
-KV_BLOCK = OUTPUT + 32 * 512 * 2
-WORKSPACE_BYTES = KV_BLOCK + 128 * 512 * 2
+KV_BLOCK = PARTIAL_O + 64 * 512 * 4
+GATHERED_O = KV_BLOCK + 128 * 512 * 2
+OUTPUT = GATHERED_O + 16 * 512 * 4
+WORKSPACE_BYTES = OUTPUT + 32 * 512 * 2
+SINK_BYTES = 128
+MASK_BYTES = 512
+PAIR_BYTES = 80
+REUSE = 1 << 40
+DYNAMIC_COUNTS = 1 << 41
+PAGED_FIELDS = ("workspace", "query", "window", "pages")
 FIELDS = (
     "workspace",
     "query",

@@ -8,37 +8,34 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "../../../../common/core_map.h"
-#include <vector>
+
+#include "deploy.h"
+#include "../../../sparse_attn/kernels/orchestration/deploy.h"
+
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = 30 * 5 + 4 + 3};
+    return {.expected_arg_count = dsv41::retrieval::BoundArgs};
 }
+
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    for (unsigned token = 0; token < 2; ++token)
-        for (unsigned pe = 0; pe < 4; ++pe) {
-            std::vector<wse::GroupMember> members;
-            for (unsigned stripe = 0; stripe < 15; ++stripe)
-                members.push_back({dsv41::core_at(args, 0, 15 * token + stripe), pe});
-            rt_define_wse_group(4 * token + pe, members);
-        }
-    std::vector<CoreTaskArgs> blocks(30);
-    WseLaunchSpec launch;
-    launch.thread_num = 4;
-    launch.group_ids = {0, 1, 2, 3, 4, 5, 6, 7};
-    for (unsigned token = 0; token < 2; ++token)
-        for (unsigned stripe = 0; stripe < 15; ++stripe) {
-            const auto i = 15 * token + stripe;
-            blocks[i].add_inout(args.tensor(5 * i).ref());
-            for (unsigned f = 1; f < 5; ++f)
-                blocks[i].add_input(args.tensor(5 * i + f).ref());
-            for (unsigned f = 0; f < 4; ++f)
-                blocks[i].add_input(args.tensor(30 * 5 + f).ref());
-            blocks[i].add_scalar(4 * token);
-            launch.placement.emplace_back(dsv41::core_at(args, 0, i));
-            launch.block_args.push_back(&blocks[i]);
-        }
-    CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(30);
-    invocation.launch_spec.set_require_sync_start(true);
-    rt_submit_wse_task(138, invocation, launch);
+    dsv41::orchestration::Composition graph;
+    dsv41::retrieval::deploy(graph, args);
+}
+
+extern "C" OrchestrationConfig reindex_attention_config(const ChipTaskArgs &) {
+    return {
+        .expected_arg_count =
+            dsv41::retrieval::BoundArgs + dsv41::sparse_attn::PagedTensors + dsv41::sparse_attn::PagedScalars
+    };
+}
+
+extern "C" void reindex_attention(const ChipTaskArgs &args) {
+    using namespace dsv41;
+    orchestration::Composition graph;
+    orchestration::NativeArguments scan(retrieval::TensorCount);
+    for (unsigned i = 0; i < retrieval::TensorCount; ++i)
+        scan.tensor_ref(i, args, i, i % retrieval::Fields ? TensorArgType::INPUT : TensorArgType::INOUT);
+    for (unsigned i = 0; i < CoreListWords; ++i)
+        scan.value.add_scalar(args.scalar<uint64_t>(i));
+    const auto selected = retrieval::deploy(graph, scan.value);
+    sparse_attn::deploy_paged(graph, args, retrieval::TensorCount, CoreListWords, selected);
 }

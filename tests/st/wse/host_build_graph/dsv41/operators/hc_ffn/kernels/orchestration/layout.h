@@ -10,16 +10,15 @@
  */
 #pragma once
 namespace layout {
-constexpr unsigned ATTENTION = 4096;
-constexpr unsigned COEFF = 5120;
-constexpr unsigned FN = 5888;
-constexpr unsigned SCALE = 38656;
-constexpr unsigned BIAS = 38720;
-constexpr unsigned GAMMA = 38848;
-constexpr unsigned Z = 49088;
-constexpr unsigned WORK = 53184;
-constexpr unsigned STATISTICS = 55232;
-constexpr unsigned FFN_COEFF = 56256;
-constexpr unsigned NORM = 57024;
-constexpr unsigned ARENA = 58048;
+constexpr unsigned FN = 0;
+constexpr unsigned SCALE = 32768;
+constexpr unsigned BIAS = 32832;
+constexpr unsigned GAMMA = 32960;
+constexpr unsigned Z = 33088;
+constexpr unsigned WORK = 37184;
+constexpr unsigned STATISTICS = 39232;
+constexpr unsigned FFN_COEFF = 40256;
+constexpr unsigned NORM = 41024;
+constexpr unsigned TABLE = 42048;
+constexpr unsigned INPUTS = 45248;
 }  // namespace layout

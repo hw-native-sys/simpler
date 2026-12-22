@@ -8,26 +8,52 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+
 #pragma once
+
 #include <cstdint>
-namespace retrieval_layout {
-constexpr uint64_t align(uint64_t n) { return (n + 511) / 512 * 512; }
-constexpr uint64_t META = 0, PREFIX = 256, LOCAL_CANDIDATES = 320, SCORES = 512;
-constexpr uint64_t work_offset(unsigned p) { return align(SCORES + (p > 16 ? p : 16) * 8 * 2); }
-constexpr uint64_t select_work_offset(unsigned p) { return work_offset(p) + 16 * 544; }
-constexpr uint64_t ids_offset(unsigned p) { return align(select_work_offset(p) + 208 * 1024); }
-constexpr uint64_t compact_scores_offset(unsigned p, unsigned c) { return align(ids_offset(p) + 4 * c); }
-constexpr uint64_t summary_offset(unsigned p, unsigned c) { return align(compact_scores_offset(p, c) + 2 * c); }
-constexpr uint64_t received_offset(unsigned p, unsigned c, unsigned k, unsigned b) {
-    return align(summary_offset(p, c) + 4 * (2 + 2 * (k + b)));
-}
-constexpr uint64_t selected_offset(unsigned p, unsigned c, unsigned k, unsigned b) {
-    return align(received_offset(p, c, k, b) + 15 * 4 * (2 + 2 * (k + b)));
-}
-constexpr uint64_t block_output_offset(unsigned p, unsigned c, unsigned k, unsigned b) {
-    return align(selected_offset(p, c, k, b) + 1025 * 4);
-}
-constexpr uint64_t workspace_bytes(unsigned p, unsigned c, unsigned k, unsigned b) {
-    return align(block_output_offset(p, c, k, b) + (b ? 4097 * 4 : 4));
-}
-}  // namespace retrieval_layout
+#include <type_traits>
+
+namespace dsv41::retrieval {
+inline constexpr unsigned Stripes = 15;
+inline constexpr unsigned Blocks = 2 * Stripes;
+inline constexpr unsigned Fields = 5;
+// Low bit selects the local token group. Higher bits name the optional full-die group.
+inline constexpr unsigned LayerGroup = 4;
+inline constexpr uint32_t Absent = UINT32_MAX;
+
+enum Role : uint32_t {
+    Active = 1,
+    Merge = 2,
+    Root = 4,
+    C1 = 8,
+    Rescan = 16,
+    Gather = 32,
+    Return = 64,
+    LocalCache = 128,
+    Prepadded = 256,
+    Observe = 512,
+    Candidates = 1024,
+    FaReplica = 2048,
+    PoolReplica = 4096,
+};
+
+struct Participant {
+    uint32_t token, stripe, roles, visible;
+};
+
+struct Plan {
+    Participant member;
+    uint32_t first, end, rows, take, count;
+    uint32_t first_page, page_count, cache_rows, query_stride;
+    uint32_t cache, scores, ids, values, codes, scales;
+    uint32_t summaries, summary_count, returned;
+    uint32_t compact_ids, compact_scores, scratch, capacity;
+    uint32_t header, total, merge_stripe, root_stripe, block_output, local_blocks;
+};
+
+static_assert(std::is_trivially_copyable_v<Plan> && std::is_standard_layout_v<Plan> && sizeof(Plan) == 128);
+static_assert(
+    std::is_trivially_copyable_v<Participant> && std::is_standard_layout_v<Participant> && sizeof(Participant) == 16
+);
+}  // namespace dsv41::retrieval

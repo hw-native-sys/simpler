@@ -20,16 +20,17 @@ from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.mhc import fixture
-from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_arenas, check_endpoint, check_launches
+from tests.st.wse.host_build_graph.dsv41.cases.common.indexer_checks import check_replaced_input
+from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint
+from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
 from tests.st.wse.host_build_graph.dsv41.cases.hc_qa import golden as hc_golden
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import encode_bf16
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc_program
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa.kernels.orchestration.layout import ARENA_BYTES, FIELDS
 from tests.st.wse.host_build_graph.dsv41.operators.weights import program
-from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration import layout as L
 
 from . import golden
-from .runner import _check_reduction, _outputs, _read, compare
+from .runner import _check_arenas, _check_launches, _check_reduction, _outputs, _read, compare
 
 
 def _config(work, name, chip_level):
@@ -49,24 +50,13 @@ def _read_source(worker, endpoints):
     return payloads, bits
 
 
-def _source(worker, endpoints):
-    return dict(
-        worker=worker,
-        shape=[8, 5120],
-        dtype="bf16",
-        shards=[
-            dict(owner=rank, shape=[8, 64], column=64 * rank, endpoint=endpoints[rank], row_stride_bytes=128)
-            for rank in range(80)
-        ],
-    )
-
-
 def _placement(binding, deployment):
     records = []
-    regions = deployment.transfers.region_binding.regions
-    assert len(regions) == 80
+    endpoints = binding.output_endpoints["norm"]
+    regions = {(dst.child, dst.core): (src, dst) for src, dst in deployment.transfers.transfers}
+    missing = set()
     for rank in range(80):
-        endpoint = binding.output_endpoints["norm"][rank]
+        endpoint = endpoints[rank]
         child, core = deployment.placement[rank]
         assert (endpoint.child, endpoint.core, endpoint.device_id) == (
             rank % 4,
@@ -75,8 +65,14 @@ def _placement(binding, deployment):
         )
         assert endpoint.address.base == binding.arenas[rank].base + FIELDS["norm"][0]
         assert endpoint.nbytes == FIELDS["norm"][1] == 1024
-        assert deployment.device_ids[child] == binding.device_ids[child]
-        assert regions[rank].endpoint == endpoint
+        assert deployment.device_ids[child] == binding["device_ids"][child]
+        target = deployment.inputs[rank]
+        check_endpoint(deployment.worker, target, deployment.device_ids, child, core)
+        if (child, core) == (endpoint.child, endpoint.core):
+            assert target == endpoint
+        else:
+            missing.add(rank)
+            assert regions[child, core] == (endpoint, target)
         view = deployment.worker.device_memory(worker_id=child)
         source = view.get_base_addr(deviceid=endpoint.device_id, coreid=endpoint.core)
         assert source.identity == endpoint.address.identity
@@ -98,14 +94,16 @@ def _placement(binding, deployment):
                     device=deployment.device_ids[child],
                     child=child,
                     core=core,
-                    field="xp",
-                    field_offset=L.XP,
-                    address=deployment.addresses[rank].base + L.XP,
+                    field="norm",
+                    field_offset=target.address.base
+                    - deployment.worker.device_memory(worker_id=child).get_base_addr(coreid=core).base,
+                    address=target.address.base,
                     bytes=1024,
                 ),
                 route="local_sram" if child == endpoint.child else "peer_device_sram",
             )
         )
+    assert set(regions) == {deployment.placement[r] for r in missing}
     assert sum(record["route"] == "local_sram" for record in records) == 40
     assert sum(record["route"] == "peer_device_sram" for record in records) == 40
     assert [sum(record["consumer"]["device"] == device for record in records) for device in deployment.device_ids] == [
@@ -115,13 +113,13 @@ def _placement(binding, deployment):
 
 
 def _check_consumer(worker, deployment, source_payloads, expected):
-    for rank, address in enumerate(deployment.addresses):
-        assert _read(worker, address + L.XP, 1024) == source_payloads[rank]
+    for rank, ep in enumerate(deployment.inputs):
+        assert _read(worker, ep.address, 1024) == source_payloads[rank]
     _check_reduction(worker, deployment)
     actual = _outputs(deployment)["weights"]
     compare(actual, expected, exact=True)
     assert deployment.transfers is not None
-    assert deployment.transfers.region_binding.publications == (None,) * 80
+    assert all(e.device_id in deployment.device_ids for pair in deployment.transfers.transfers for e in pair)
     return dict(
         result_sha256=_digest(actual.tobytes()),
         full_reduction_replicas=1,
@@ -134,7 +132,7 @@ def _check_consumer(worker, deployment, source_payloads, expected):
 def _generation(
     worker,
     hc_handle,
-    entry,
+    compiled,
     work,
     generation,
     members,
@@ -145,11 +143,8 @@ def _generation(
     device_ids=(0, 1, 2, 3),
 ):
     operands = fixture(41080 + generation)
-    binding = hc_program.deploy(
-        worker, (operands, "fixed_batch"), workspace_offset=0, global_offset=64 * 1024 * 1024, device_ids=device_ids
-    )
+    binding = hc_program.prepare(worker, (operands, "fixed_batch"), device_ids=device_ids)
     endpoints = binding.output_endpoints["norm"]
-    source = _source(worker, endpoints)
     oracle_run = hc_program.launch(
         worker, hc_handle, binding, _config(work, f"generation-{generation}-hc-oracle", chip_level)
     )
@@ -175,45 +170,51 @@ def _generation(
         weight_members=members,
         resident_cores=80,
         weight_owner=members[37],
-        input_source=source,
     )
     producer_config = _config(work, f"generation-{generation}-hc-live", chip_level)
     consumer_config = _config(work, f"generation-{generation}-weights", chip_level)
+    consumer_config.enable_dep_gen = True
 
     # The same real binding recomputes the normalized input on Device. The caller
     # performs no wait, done query, Worker query, copy or registration in between.
-    source["completion"] = hc_program.launch(worker, hc_handle, binding, producer_config)
+    completion = hc_program.launch(worker, hc_handle, binding, producer_config)
+    source = hc_program.resident_norm(binding, completion)
+    inputs["input_source"] = source
     deployment = program.prepare(
         worker,
         inputs,
         arena_offset=16 * 1024 * 1024,
         placement=rows,
-        global_offset=8 * 1024 * 1024,
-        build_dir=work / "transfer-build",
-        pto_isa_root=None,
+        upstream=binding,
         device_ids=device_ids,
     )
 
     # Successful Host readback after prepare requires producer fence cleanup.
     assert _read_source(worker, endpoints)[0] == payloads
     if rows is not None:
-        check_arenas(deployment, rows, members)
-        for owner, _, destination, _ in deployment.transfers.receivers:
-            rank = members.index(owner)
+        _check_arenas(deployment, rows, members)
+        for src, destination in deployment.transfers.transfers:
+            rank = next(i for i, ep in endpoints.items() if ep == src)
             child, core = deployment.placement[rank]
             check_endpoint(worker, destination, device_ids, child, core)
-            assert destination.address == deployment.addresses[rank] + L.XP
+            assert destination == deployment.inputs[rank]
     placement = _placement(binding, deployment)
-    assert deployment.outputs["weights"] == [(37, L.RESULT, 512)]
+    assert deployment.owner == 37 and deployment.weight.nbytes == 512
     addresses = [address.base for address in deployment.addresses]
     if previous_addresses is not None:
         assert addresses == previous_addresses
+    entry = compiled.register(deployment)
     completion = deployment.launch(entry, config=consumer_config)
-    completion.wait(timeout=600)
+    entry.wait(completion, timeout=600)
+    check_projection(consumer_config.output_prefix, device_ids, binding=deployment, entry=entry.handle)
     if rows is not None:
-        check_launches(consumer_config, entry, rows, [20] * 3, group_devices=device_ids)
+        _check_launches(consumer_config, entry, rows, device_ids, deployment.transfers)
     checks = _check_consumer(worker, deployment, payloads, expected)
     assert _read_source(worker, endpoints)[0] == payloads
+    target = endpoints[2] if generation == 0 else deployment.transfers.tables[-1]
+    check_replaced_input(deployment, entry, target)
+    entry.retire(completion)
+    deployment.batch.close()
     return (
         dict(
             generation=generation,
@@ -228,9 +229,7 @@ def _generation(
             prior_consumer_acknowledged=generation > 0,
             producer_arena_bytes=ARENA_BYTES,
             producer_arena_offset=0,
-            producer_global_offset=64 * 1024 * 1024,
             consumer_arena_offset=16 * 1024 * 1024,
-            consumer_global_offset=8 * 1024 * 1024,
             source_field=FIELDS["norm"],
             final_output_logical_rank=37,
             final_output_member=members[37],
@@ -275,7 +274,6 @@ def run_resident(work, *, placement=None, chip_level=0, platform="wsesim", devic
             num_sub_workers=0,
         )
         hc_handle = worker.register(hc_callable)
-        entry = compiled.register(worker)
         worker.init()
         # Logical K64 ranks retain their source order; only physical placement
         # swaps Device 0/1 within each quartet. Device 2/3 remain local routes.
@@ -285,7 +283,7 @@ def run_resident(work, *, placement=None, chip_level=0, platform="wsesim", devic
             record, addresses = _generation(
                 worker,
                 hc_handle,
-                entry,
+                compiled,
                 work,
                 generation,
                 members,

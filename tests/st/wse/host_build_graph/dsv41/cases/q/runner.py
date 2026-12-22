@@ -17,10 +17,10 @@ from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
+from tests.st.wse.host_build_graph.dsv41.cases.common.indexer_checks import check_replaced_input
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_groups, read
+from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
 from tests.st.wse.host_build_graph.dsv41.cases.q import application, golden, qa_norm_input
-from tests.st.wse.host_build_graph.dsv41.common import tensor_transfer
-from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
 from tests.st.wse.host_build_graph.dsv41.operators.q import program
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.deploy import core_count
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.qa_norm_input import validate_source
@@ -59,10 +59,6 @@ def run_case(
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     compiled = program.build(build_dir=work / "build", pto_isa_root=pto_isa_root)
-    gather_program = exchange.build(build_dir=work / "exchange-build", pto_isa_root=pto_isa_root)
-    producer_program = (
-        tensor_transfer.build(build_dir=work / "producer-build", pto_isa_root=pto_isa_root) if source_mode else None
-    )
     with Worker(
         level=3, platform="wsesim", runtime="host_build_graph", device_ids=device_ids, num_sub_workers=0
     ) as worker:
@@ -96,24 +92,24 @@ def run_case(
                 placement = tuple(
                     tuple((29 - 7 * block + child) % 30 for block in range(cores // 4)) for child in range(4)
                 )
-            binding = program.prepare(worker, inputs, memories=memories, device_ids=device_ids, placement=placement)
+            binding = program.prepare(
+                worker, inputs, device_ids=device_ids, placement=placement, producer=producer or ()
+            )
             if remap:
                 for child in range(4):
                     assert tuple(core for c, core, _ in binding.placement if c == child) == placement[child]
-            handles = compiled.register(worker, binding.counts, kernel_id=inputs.get("kernel_id", 0))
-            gather_handles = gather_program.register(
-                worker, set.union(*(g.counts for g in binding.gathers)), kernel_id=inputs.get("gather_kernel_id", 1)
-            )
+            registration = compiled.register(binding)
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
-            config.output_prefix = str(work / "capture")
-            producer_handles = producer_program.register(worker, producer.counts) if producer is not None else {}
-
-            def launch(orch, _args, _config):
-                ready = producer.launch(orch, producer_handles, config) if producer is not None else ()
-                return binding.launch(orch, handles, gather_handles, config, dependencies=ready)
-
-            worker.submit(launch).wait(timeout=1800)
+            config.enable_dep_gen = True
+            config.output_prefix = str(work / f"capture-{len(evidence)}")
+            completion = registration.launch(binding, config)
+            registration.wait(completion, timeout=1800)
+            check_projection(config.output_prefix, device_ids, binding=binding, entry=registration.handle)
+            if producer:
+                probe = binding.fixture.transfers[0][0] if not evidence else binding.transfers[0].tables[-1]
+                check_replaced_input(binding, registration, probe)
+            registration.retire(completion)
             for guard in guards:
                 assert np.all(read(worker, guard, "u1", (guard.nbytes,)) == 0xA5)
             evidence.append(
@@ -121,10 +117,10 @@ def run_case(
                     case=case,
                     source_mode=source_mode,
                     owners=cores,
-                    frontend_stages=[1, 2],
+                    frontend_stages=[1, 2] if inputs["mode"] else [],
                     frontend_kernel_id=inputs.get("kernel_id", 0),
                     gather_kernel_id=inputs.get("gather_kernel_id", 1),
-                    publication_kernel_id=120,
+                    producer_kernel_id=120 if producer else None,
                     logical_gather_members=list(range(cores)),
                     placement=[
                         dict(owner=owner, child=child, core=core, device=device)
@@ -132,7 +128,7 @@ def run_case(
                     ],
                     qr_source_regions=list(source_frames),
                     private_allocations=list(binding.allocations),
-                    gather_count=len(binding.gathers),
+                    gather_count=sum(p is not None for p in binding.transfers),
                     producer_kind="native_prequantized_fixture_copy" if source_mode else None,
                     actual_qa_predecessor=False if source_mode else None,
                 )
@@ -173,6 +169,7 @@ def run_case(
                         for owner in receivers
                     ]
                 )
+            binding.batch.close()
             return actual
 
         checks = []

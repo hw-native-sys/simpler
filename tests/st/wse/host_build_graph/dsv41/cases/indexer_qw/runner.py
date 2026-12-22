@@ -11,18 +11,19 @@
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.indexer_checks import check_replaced_input
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
 from tests.st.wse.host_build_graph.dsv41.common import indexer_build, indexer_qw
-from tests.st.wse.host_build_graph.dsv41.common.deployment import require_die
 from tests.st.wse.host_build_graph.dsv41.common.index_traffic import track_transfers
 
-from . import application
+from . import application, golden
 
 
 def compare(actual, expected, *, exact):
@@ -30,29 +31,8 @@ def compare(actual, expected, *, exact):
     np.testing.assert_array_equal(actual, expected)
 
 
-def deploy(worker, inputs, built, work, device_ids, chip_level, remap):
-    memories = require_die(worker, device_ids)
-    operands = indexer_qw.make_qw_inputs(inputs, 120)
-    rows = tuple(tuple((29 - 7 * i + child) % 30 for i in range(30)) for child in range(4)) if remap else None
-    projection = indexer_qw.prepare(
-        worker, operands, built=built, device_ids=device_ids, build_dir=work / "input", q_placement=rows
-    )
-    scan, plan = indexer_qw.prepare_scan(
-        worker, projection, memories, device_ids=device_ids, global_offset=projection.next_global_offset
-    )
-    registration = projection.register(built, build_dir=work / "transport")
-    handles = built.exchange.register(worker, plan.counts, kernel_id=plan.kernel_id)
-    config = CallConfig()
-    config.enable_chip_swimlane = chip_level
-    config.output_prefix = str(work / "capture")
-
-    def launch(orch, _args, _config):
-        ready = projection.launch_into(orch, registration, config)
-        return plan.launch(orch, handles, config, dependencies=ready)
-
-    completion = worker.submit(launch)
-    completion.wait(timeout=1800)
-    check_projection(Path(config.output_prefix), device_ids, scan=True)
+def _read_outputs(worker, projection, inputs, rows, device_ids):
+    scan = projection.scan_inputs
     queries = indexer_qw.local_scan_q(scan["scan_q"])
     weights = indexer_qw.local_scan_weights(scan["scan_weights"])
     outputs = dict(
@@ -60,20 +40,36 @@ def deploy(worker, inputs, built, work, device_ids, chip_level, remap):
         scan_weights=np.stack([read(worker, e, "bf16", (1, 32)) for e in weights]),
     )
     if inputs.get("observe_rope"):
-        endpoint = projection.q_binding.fields[0, "destination"].slice(
-            operands["q_inputs"]["phase_stride"] + 64, 32 * 128 * 2
-        )
+        endpoint = projection.projection.frames[queries[0].child, queries[0].core].endpoint("rope")
         outputs["query_rope"] = read(worker, endpoint, "bf16", (1, 32, 128))
-    assert len(projection.q_binding.gathers) == 2
+    assert len(projection.projection.tables) == 120
     for owner, endpoint in enumerate(queries):
         child, block = divmod(owner, 30)
-        assert (endpoint.device_id, endpoint.core) == (device_ids[child], rows[child][block] if remap else block)
+        assert (endpoint.device_id, endpoint.core) == (
+            device_ids[child],
+            rows[child][block] if rows is not None else block,
+        )
         assert weights[owner].core == endpoint.core
+    return outputs
+
+
+def deploy(worker, inputs, built, work, device_ids, chip_level, remap):
+    rows = tuple(tuple((29 - 7 * i + child) % 30 for i in range(30)) for child in range(4)) if remap else None
+    projection = indexer_qw.prepare(worker, inputs, device_ids=device_ids, q_placement=rows)
+    registration = built.register(projection)
+    config = CallConfig()
+    config.enable_chip_swimlane = chip_level
+    config.enable_dep_gen = True
+    config.output_prefix = str(work / "capture")
+    completion = registration.launch(projection, config)
+    registration.wait(completion, timeout=1800)
+    check_projection(Path(config.output_prefix), device_ids, binding=projection, entry=registration.handle)
+    outputs = _read_outputs(worker, projection, inputs, rows, device_ids)
+    scan = projection.scan_inputs
     ledger = dict(
-        frames=projection.frames,
+        frames=track_transfers(q=projection.projection.allocations, weights=projection.delivery.allocations),
         fields=track_transfers(
-            q_records=projection.q["records"].values(),
-            weights=(projection.weight,),
+            weights=(projection.delivery.weight,),
             scan_q=scan["scan_q"].values(),
             scan_weights=scan["scan_weights"].values(),
         ),
@@ -81,15 +77,14 @@ def deploy(worker, inputs, built, work, device_ids, chip_level, remap):
     )
     (work / "indexer.json").write_text(json.dumps(ledger, indent=2) + "\n")
     registration.retire(completion)
-    for handle in handles.values():
-        worker.unregister(handle)
+    projection.batch.close()
     return outputs
 
 
 def run_case(case, work, *, chip_level=0, device_ids, remap=False):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
-    built = indexer_build.add_qw(build_dir=work / "build")
+    built = indexer_build.build(build_dir=work / "build")
     with Worker(
         level=3,
         platform="wsesim",
@@ -102,3 +97,58 @@ def run_case(case, work, *, chip_level=0, device_ids, remap=False):
         application.example(
             case, lambda inputs: deploy(worker, inputs, built, work, device_ids, chip_level, remap), compare
         )
+
+
+def replay_and_rebind(work, device_ids, chip_level):
+    """Observe the original, a pure replay and the same changed inputs in two Worker sessions."""
+    built = indexer_build.build(build_dir=work / "build")
+    devices = tuple(device_ids)
+    observed = []
+
+    def run(worker, case, label, repeat):
+        data = golden.make_inputs(case)
+        expected = golden.reference(data)
+        op = indexer_qw.prepare(worker, data, device_ids=devices)
+        registration = built.register(op)
+        config = CallConfig()
+        config.enable_dep_gen = True
+        config.enable_chip_swimlane = chip_level
+        with patch.object(worker, "copy_to", side_effect=AssertionError("replay performed an initialization")):
+            for i in range(repeat):
+                config.output_prefix = str(work / f"{label}-{i}")
+                completion = registration.launch(op, config)
+                registration.wait(completion, timeout=1800)
+                check_projection(config.output_prefix, devices, binding=op, entry=registration.handle)
+                results = _read_outputs(worker, op, data, None, devices)
+                assert set(results) == set(expected)
+                for name, value in results.items():
+                    compare(value, expected[name], exact=True)
+                observed.append(results)
+        addresses = tuple((v.child, v.core, v.offset) for pair in op.projection.inputs for v in pair)
+        frame = next(f for f in op.projection.frames.values() if f.rank == 0)
+        targets = {
+            "original": frame.endpoint("weight"),
+            "changed": next(iter(op.projection.tables.values()))[0],
+            "fresh": op.delivery.tables[0][2],
+        }
+        check_replaced_input(op, registration, targets[label])
+        registration.retire(completion)
+        op.batch.close()
+        return addresses
+
+    options = dict(
+        level=3, platform="wsesim", runtime="host_build_graph", transport="local", device_ids=devices, num_sub_workers=0
+    )
+    with Worker(**options) as worker:
+        worker.init()
+        addresses = run(worker, "fixed_batch", "original", 2)
+        assert addresses == run(worker, "query_midpoints", "changed", 1)
+    with Worker(**options) as worker:
+        worker.init()
+        assert addresses == run(worker, "query_midpoints", "fresh", 1)
+    first, replay, changed, fresh = observed
+    for source, target in ((first, replay), (changed, fresh)):
+        assert source.keys() == target.keys()
+        for name, value in source.items():
+            compare(value, target[name], exact=True)
+    assert not np.array_equal(first["scan_q"], changed["scan_q"])

@@ -7,55 +7,91 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Native compiler and public registration for the original operator."""
+"""Build the same rank-ordered weight projection for a root or a caller."""
 
-from dataclasses import dataclass
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
+from simpler.task_interface import CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.deployment import CORE_LIST_WORDS
-from .kernels.orchestration.deploy import prepare
+from ...common import host_binding, indexer_exchange, indexer_runtime
+from .kernels.orchestration import deploy
+from .kernels.orchestration.upstream_input import validate_source
 
-__all__ = ["Program", "build", "prepare"]
-
-
-@dataclass
-class Program:
-    core: object
-    orchestration: bytes
-
-    def register(self, worker, *, kernel_id=0):
-        return worker.register(
-            ChipCallable.build(
-                signature=[D.INOUT] * 20 + [D.IN, D.INOUT] + [D.SCALAR] * (7 + CORE_LIST_WORDS),
-                func_name="aicpu_orchestration_entry",
-                config_name="aicpu_orchestration_config",
-                binary=self.orchestration,
-                children=[(kernel_id, self.core)],
-            )
-        )
+__all__ = ["build", "prepare"]
 
 
-def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+def build_core(platform="wsesim", *, build_dir, pto_isa_root=None):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
-    here = Path(__file__).parent
+    source = Path(__file__).parent / "kernels/incore/kernel.cpp"
     compiler = KernelCompiler(platform)
-    core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.INOUT] + [D.SCALAR] * 5,
+    return CoreCallable.build(
+        signature=[D.INOUT, D.IN, D.SCALAR, D.SCALAR],
         binary=compiler.compile_incore(
-            str(here / "kernels/incore/kernel.cpp"),
+            str(source),
             core_type="",
             build_dir=build_dir,
             pto_isa_root=pto_isa_root,
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
-    orch = compiler.compile_orchestration(
-        "host_build_graph", str(here / "kernels/orchestration/orchestration.cpp"), build_dir=build_dir
+
+
+def build(platform="wsesim", *, build_dir, pto_isa_root=None):
+    root = Path(build_dir)
+    options = dict(platform=platform, pto_isa_root=pto_isa_root)
+    return indexer_runtime.Program(
+        platform,
+        root,
+        Path(__file__).parent / "kernels/orchestration/orchestration.cpp",
+        dict(
+            weights=build_core(build_dir=root / "weights", **options),
+            exchange=indexer_exchange.build_core(build_dir=root / "exchange", **options),
+        ),
     )
-    return Program(core, orch)
+
+
+class Deployment(deploy.Prepared):
+    def launch(self, entry, *, config=None):
+        return entry.launch(self, config)
+
+
+def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, arena_offset=16 * 1024 * 1024, upstream=None):
+    source = validate_source(worker, inputs["input_source"]) if "input_source" in inputs else None
+    if source is not None and "producer_stage" in source:
+        raise ValueError("a pending norm requires the producing graph and its real dependency")
+    publication = source["publication"] if source is not None else None
+    if publication is not None:
+        if upstream is not None and upstream is not publication.producer:
+            raise ValueError("weights requires the actual HC norm producer")
+        upstream = publication.producer
+    elif upstream is not None and "norm_publication" in upstream:
+        raise ValueError("resident HC norm requires its published generation")
+    with host_binding.preparation(worker, None, upstream) as batch:
+        binding = deploy.prepare(
+            worker,
+            inputs,
+            device_ids=device_ids,
+            placement=placement,
+            arena_offset=arena_offset,
+            batch=batch,
+            source=source,
+            binding_type=Deployment,
+        )
+        stages = dict(weights=binding.arguments, norm=indexer_runtime.arguments(binding.transfers))
+        kernels = dict(weights=inputs.get("kernel_id", 0))
+        if binding.transfers is not None:
+            kernels["exchange"] = binding.transfers.kernel
+        binding.root = indexer_runtime.Root(
+            batch,
+            binding.device_ids,
+            stages,
+            kernels,
+            images=(binding.image,),
+            dependencies=binding.input_dependencies,
+            operands=(indexer_exchange.operand(batch, e) for e in (*binding.allocations, *binding.inputs)),
+        )
+    return binding

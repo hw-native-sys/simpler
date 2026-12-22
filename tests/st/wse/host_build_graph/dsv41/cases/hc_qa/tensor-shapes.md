@@ -1,12 +1,12 @@
 # Source tensor contract: hc_qa (D80–D83)
 
-The source device compute entry is in `hc_qa/kernel.cpp`; Host sharding is bound by `mla_prolog/deploy.py`. The case directory's `application.py` declares build, run and acceptance entries; `golden.py` generates logical inputs and computes the CPU reference. [Device entry](../../operators/hc_qa/kernels/incore/kernel.cpp) · [Host deployment](../../operators/mla_prolog/kernels/orchestration/deploy.py) · [Case entry](application.py) · [Numerical reference](golden.py)
+The [normalization stage](../../operators/hc_qa/kernels/incore/norm.cpp) and [projection stage](../../operators/hc_qa/kernels/incore/kernel.cpp) share the [HC QA deployment](../../operators/hc_qa/kernels/orchestration/deploy.h). The [case](application.py) checks the results against the [CPU reference](golden.py).
 
-In wse-kernel-lib, the standalone case launches one 80-Core × 4-PE task as ID 1 `hc_qa_sharded`. The complete layer's ID 16 `hc_qa` reuses the same two compute functions, delivering every pair of HC shards to one KV Core when `norm` is ready.
+The independent program and MLA Prolog use the same normalization and QA projection stages. MLA consumes the normalized shards as soon as they are ready.
 
 ## Core partitioning
 
-In the 120-Core Runtime, logical blocks 0–79 execute D80–D84, with 4 PEs per block. They map to physical Cores 0–79 by default; when `owners` is specified, use the `owners[r]` mapping. Logical block `r` owns hidden-dimension shard `Hᵣ = [64r, 64(r+1))`, covering all 8 tokens and 4 residual branches. The Host receives complete `X [8,4,5120]` and writes each Core's `X [8,4,64]` in `[token, residual branch, local hidden channel]` order. Quantization scales are partitioned along the same hidden axis; block `r` corresponds to global MX32 groups `2r` and `2r+1`.
+In the 120-Core Runtime, logical blocks 0–79 execute D80–D84, with 4 PEs per block. Block `r` uses Device child `r % 4` and entry `r // 4` in its ordered Core list. Logical block `r` owns hidden-dimension shard `Hᵣ = [64r, 64(r+1))`, covering all 8 tokens and 4 residual branches. The program accepts complete `X [8,4,5120]` and the kernel loads each Core’s `X [8,4,64]` in `[token, residual branch, local hidden channel]` order. Quantization scales are partitioned along the same hidden axis; block `r` corresponds to global MX32 groups `2r` and `2r+1`.
 
 ## Operator inputs and outputs
 
@@ -22,33 +22,36 @@ In standalone runs, D80 HC Pre also uses `1e-20`. D81 RMSNorm uses `1e-6`, which
 
 ### PE partitioning, layout and reduction
 
-- **D80** mixing and squared sums are partitioned by token; PE `p` handles rows `2p` and `2p+1`. Coefficient projection instead partitions by residual branch; each PE loads its branch's eight input rows once and reuses them for three N16 weight panels. Flattened `Fn [24,4,5120]` corresponds to `[24,20480]` in the deployment table. Weights are first rounded to HF32, then split into BF16 high parts and remainders, stored per Core as `[4,64,3,2,8]` (residual branch,K,N16 panel,high part/remainder,coefficient). Each PE first adds two 8×8 FP32 subblocks, then publishes its panel to a SharedTile with masked TMOV. All four PEs read the panels into local Tiles and add them in PE order 0–3. Each block has 256 B of valid data, carried in a 1 KiB M32 tile. PE `p` masks writes to only the eight coefficients in rows `2p,2p+1`; three panels cover 24 columns. In each FP32 `statistics [8,32]` row, slots 0–23 hold coefficient partial sums, slots 24 and 25 hold squared sums of `X` and BF16 `y`, respectively, and slots 26–31 are padding. Each PE uses platform AllReduce for an 80-Core SUM of these 32 slots; `y` remains local.
+- **D80** mixing and squared sums are partitioned by token. PE `p` handles rows `2p` and `2p+1`. Coefficient projection instead partitions by residual branch. Each PE loads its branch's eight input rows once and reuses them for three N16 weight panels. Flattened `Fn [24,4,5120]` corresponds to `[24,20480]` in the deployment table. Weights are first rounded to HF32, then split into BF16 high parts and remainders, stored per Core as `[4,64,3,2,8]` (residual branch,K,N16 panel,high part/remainder,coefficient). Each PE first adds two 8×8 FP32 subblocks, then publishes its panel to a SharedTile with masked TMOV. All four PEs read the panels into local Tiles and add them in PE order 0–3. Each block has 256 B of valid data, carried in a 1 KiB M32 tile. PE `p` masks writes to only the eight coefficients in rows `2p,2p+1`. Three panels cover 24 columns.
+- **D80 statistics**. In each FP32 `statistics` row, slots 0–23 hold coefficient partial sums. Slots 24 and 25 hold squared sums of `X` and BF16 `y`, respectively. PE `p` works on rows `2p` and `2p+1` with a stride of 32 FP32 elements. Logical rank 0 reduces the even row and rank 1 reduces the odd row. Each owner adds all 80 contributions in rank order. The other 79 participants gather the result. Both phases access only the first 104 bytes of each row. Slots 26–31 have no Host initializer or runtime accesses. The BF16 `y` remains local.
 - **D81/D82** execute consecutively. Each PE handles two tokens and two contiguous 32-column Tiles per row. D81 scales in FP32 and multiplies by Gamma, then rounds to BF16 and writes `norm`. D82 uses that same BF16 Tile to compute E8M0 scales and E4M3FN codes, writing both downstream fields and D83 activation panels.
-- **D83** partitions input dimension K across 80 Cores, with K64 per Core. The four PEs synchronize within the Core after publishing A panels. Within the Core, output dimension N is partitioned: PE `p` reads the shared 8 activation rows and computes 320 contiguous output channels `[320p,320(p+1))`, processing 10 N32 panels in order and reusing activation-code and scale Tiles loaded before the loop. The FP32 [8,32] accumulator is written directly to packed with a row stride of 1280. `wqa` is arranged as `[40,64,32]`, with axes N panel,effective K,output column within panel. Per-Core logical `wscale [1280,2]` corresponds to two local K32 groups and is encoded at deployment as E8M0 panels `[40,32,4]`. Each channel in a panel stores `[s0,s1,127,127]`, with 128 contiguous B per panel. Prebound weights must provide this physical encoding, with `fn` 24,576 B and `wscale` 5,120 B per Core.
+- **D83** partitions input dimension K across 80 Cores, with K64 per Core. The four PEs synchronize within the Core after publishing A panels. Within the Core, output dimension N is partitioned: PE `p` reads the shared 8 activation rows and computes 320 contiguous output channels `[320p,320(p+1))`, processing 10 N32 panels in order and reusing activation-code and scale Tiles loaded before the loop. The FP32 [8,32] accumulator is written directly to packed with a row stride of 1280. `wqa` is arranged as `[40,64,32]`, with axes N panel,effective K,output column within panel. Per-Core logical `wscale [1280,2]` corresponds to two local K32 groups and is encoded at deployment as E8M0 panels `[40,32,4]`. Each channel in a panel stores `[s0,s1,127,127]`, with 128 contiguous B per panel. The projection kernel loads `wscale` as two bytes per output channel, then writes the scale pair and its two neutral padding bytes in separate Tiles.
 - **Cube staging**. The first 1024 bytes of `cube_a` are shared activations `[8,128]`, followed by 4 weight panels ordered by PE, each `[128,32]`. `cube_as` stores only 32 B of activation scales `[8,4]`. The effective K of activation and weight panels is the first 64 elements; the remaining 64 elements use zero codes, and the last two scales use E8M0 unit-scale byte `127`.
-- **D84 and finalization**. After column-wise writes to `packed`, the four PEs synchronize within the Core, then invoke platform AllReduce for two rows per PE, summing 80 FP32 partial sums `packed [8,1280]` in place. `finalize` rounds reduced QA to BF16 for two rows per PE and writes coefficients per row as `[AttnPre(4),Post(4),Comb(16)]`, with `Comb` in row-major order. Each PE's two 4×4 FP32 matrices total 128 B and occupy the upper and lower 16 rows of an M32 tile; the four terms within each row and column are added in original order. 20 normalization rounds execute in registers.
+- **D84 and finalization**. After column-wise writes to `packed`, the four PEs drain their writes and enter the Group barrier in the AllReduce for two rows per PE, summing 80 FP32 partial sums `packed [8,1280]` in place. `finalize` rounds reduced QA to BF16 for two rows per PE and writes coefficients per row as `[AttnPre(4),Post(4),Comb(16)]`, with `Comb` in row-major order. Each PE's two 4×4 FP32 matrices total 128 B and occupy the upper and lower 16 rows of an M32 tile; the four terms within each row and column are added in original order. 20 normalization rounds execute in registers.
 
 ## Simpler deployment
 
-Logical rank `r` uses child `r % 4` and physical Core `cores[r % 4][r // 4]`. The default lists contain Cores 0–19 on each Device. Deployment uses the same ordered Core list for SRAM binding, task placement and Group members. The six grouped launches prepare and publish local statistics, reduce statistics, gather statistics and normalize, project and publish local QA partials, reduce QA, and gather QA and finalize. Each PE publishes its own 320 QA columns. In MLA prolog, `launch_prepare_norm()` makes the normalized shards ready. MLA gathers the normalized shards before calling `launch_finish()` for the QA projection, reduction and finalization.
+Logical rank `r` uses child `r % 4` and physical Core `cores[r % 4][r // 4]`. The default lists contain Cores 0–19 on each Device. Deployment uses the same ordered Core list for SRAM binding, task placement and Group members. Each Device schedules two 20-Block tasks. `deploy_norm()` submits kernel 201 for local preparation, statistics reduction and gather, normalization and quantization. `deploy_projection()` submits kernel 1 for QA projection, reduction, gather and finalization. MLA gathers the normalized shards between these tasks so the KV branch can start independently of QA projection. Both reductions use the shared in-place AllReduce on the 80 SRAM endpoints registered during Host preparation.
 
 [Native arena layout](../../operators/hc_qa/kernels/orchestration/layout.py) · [Native deployment](../../operators/hc_qa/kernels/orchestration/deploy.py)
 
 ## Source SRAM writes and handoff
 
-The table below lists wse-kernel-lib offsets for the default standalone case; composed or prebound inputs follow bindings exported by deployment. Offsets start at each Core's SRAM base. Fields have the same intra-Core offsets on the physical Cores corresponding to logical blocks 0–79, with valid data in row-major order.
+The table below lists Simpler arena offsets for the default standalone case; composed or prebound inputs follow bindings exported by deployment. Offsets start at each Core’s allocated arena base. Fields have the same intra-Core offsets on the physical Cores corresponding to logical blocks 0–79, with valid data in row-major order.
 
 | Field | Per-Core shape and type | Starting byte offset | Bytes | Subsequent reads |
 | ----- | ----------------------- | -------------------: | ----: | ---------------- |
-| x | BF16 `[8,4,64]` | 0x1080 | 4096 | D80,hc_ffn |
-| y | BF16 `[8,64]` | 0x1d500 | 1024 | D81 |
-| norm | BF16 `[8,64]` | 0x1d900 | 1024 | D82 uses the corresponding BF16 Tile |
-| statistics | FP32 `[8,32]` | 0x23280 | 1024 | Statistics reduction,D81,coefficient finalization |
-| packed | FP32 `[8,1280]` | 0x23680 | 40960 | D84,QA finalization |
-| q | E4M3FN `[8,64]` | 0x1dd00 | 512 | D83 uses the corresponding Cube panel |
-| qscale | E8M0 `[8,2]` | 0x1df00 | 16 | D83 uses the corresponding Cube panel |
-| coefficients | FP32 `[8,24]` | 0x22f80 | 768 | hc_ffn reads the local copy |
-| qa | BF16 `[8,1280]` | 0x1df80 | 20480 | qa_norm selects one complete row from each source Core and computes RMSNorm |
+| x | BF16 `[8,4,64]` | 0x0 | 4096 | D80,hc_ffn |
+| y | BF16 `[8,64]` | 0x2c5c0 | 1024 | D81 |
+| norm | BF16 `[8,64]` | 0x2c9c0 | 1024 | D82 uses the corresponding BF16 Tile |
+| statistics | FP32 `[8,26]` with row stride 32 | 0x2cdc0 | 1024 reserved, 832 active | Statistics reduction, D81 (slot 25), coefficient finalization (slots 0–24) |
+| packed | FP32 `[8,1280]` | 0x2d1c0 | 40960 | D84,QA finalization |
+| q | E4M3FN `[8,64]` | 0x371c0 | 512 | D83 uses the corresponding Cube panel |
+| qscale | E8M0 `[8,2]` | 0x373c0 | 16 | D83 uses the corresponding Cube panel |
+| coefficients | FP32 `[8,24]` | 0x37400 | 768 | hc_ffn reads the local copy |
+| qa | BF16 `[8,1280]` | 0x37700 | 20480 | qa_norm selects one complete row from each source Core and computes RMSNorm |
+
+Each HC Core has a 265536-byte frame followed by an ordered 3200-byte peer table. Host initialization pads the K64 projection panels to K128 and supplies neutral scale exponents. The last panel of each PE shares the observed Cube input layout.
 
 The complete layer directly binds HC norm, residuals and coefficients. QA source Cores directly produce K128 codes and four scales; Indexer consumes them at the producer Cores' actual addresses. [QA shards](../qa_norm/tensor-shapes.md) · [FFN residual reads](../hc_ffn/tensor-shapes.md)
 

@@ -9,62 +9,187 @@
 
 """Native build, registration and resident deployment interface."""
 
+import hashlib
+import json
 from pathlib import Path
 
+import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
+from simpler.task_interface import ChipCallable, CoreCallable, Tensor
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.deployment import CORE_LIST_WORDS
-from .kernels.orchestration.deploy import capture_projection_inputs, deploy, launch, prepare_resident
+from ...common.host_binding import encode_bf16, preparation
+from ...common.rotation import bf16_rotation
+from .kernels.orchestration import deploy as deployment
+from .kernels.orchestration.deploy import arguments
 
-__all__ = ["build", "register", "deploy", "launch", "prepare_resident", "capture_projection_inputs"]
+
+def checked(root, meta, name):
+    raw = (root / (name + ".bin")).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != meta["sha256"][name]:
+        raise ValueError("capture hash mismatch " + name)
+    return raw
+
+
+def capture(path):
+    root = Path(path)
+    meta = json.loads((root / "source.json").read_text())
+
+    def read(name, dtype, shape):
+        return np.frombuffer(checked(root, meta, name), dtype).reshape(shape)
+
+    return read
+
+
+def capture_projection_inputs(opts):
+    q, kv, rot = [capture(opts[key]) for key in ("projection", "kv_projection", "rotation")]
+    rotation = np.stack([rot(n, "<f4", (8, 64))[:, ::2] for n in ("cos", "sin")], axis=2)
+    return (
+        dict(wq=q("w_nz", "u1", (1024, 1280, 32)), sq=q("w_scale", "u1", (20, 32768, 2))),
+        dict(
+            wkv=kv("w_nz", "u1", (16, 5120, 32)),
+            skv=kv("w_scale", "u1", (80, 512, 2)).transpose(1, 0, 2).reshape(512, 160),
+        ),
+        rotation,
+    )
+
+
+def encode_inputs(inputs):
+    encoded = {}
+    for name, (shape, _) in deployment.SPECS.items():
+        if name not in inputs and name in ("qr_input", "qr_scales", "hidden"):
+            continue
+        value = inputs[name]
+        if isinstance(value, (Tensor, dict)):
+            raise TypeError(f"QKV Host encoding requires an array for {name}")
+        value = np.asarray(getattr(value, "data", value))
+        if name == "wq":
+            value = value.reshape(1024, 1280, 32).transpose(1, 0, 2).reshape(shape)
+        elif name == "sq":
+            value = value.reshape(20, 32768, 2).transpose(1, 0, 2).reshape(shape)
+        elif name == "wkv":
+            value = value.reshape(16, 5120, 32).transpose(1, 0, 2).reshape(shape)
+        elif name == "hidden":
+            value = np.frombuffer(encode_bf16(value), dtype="<u2").reshape(8, 80, 64).transpose(1, 0, 2)
+        elif name == "rotation":
+            value = bf16_rotation(value)
+        encoded[name] = np.ascontiguousarray(
+            value, dtype="<f4" if name == "rotation" else "<u2" if name == "hidden" else "u1"
+        )
+        if encoded[name].shape != shape:
+            raise ValueError(f"QKV complete {name} must have shape {shape}")
+    return encoded
+
+
+def prepare(
+    worker,
+    inputs,
+    *,
+    batch=None,
+    device_ids=(0, 1, 2, 3),
+    query_cores=None,
+    kv_cores=None,
+    group_id=5,
+    compensated=False,
+):
+    if "options" in inputs:
+        q, kv, rotation = capture_projection_inputs(inputs["options"])
+        inputs = dict(inputs, **q, **kv, rotation=rotation)
+    encoded = encode_inputs(inputs)
+    missing = deployment.SPECS.keys() - encoded.keys()
+    if missing:
+        raise ValueError(f"missing QKV input fields: {sorted(missing)}")
+    with preparation(worker, batch) as active:
+        return deployment.prepare(
+            active,
+            encoded,
+            device_ids=device_ids,
+            query_cores=query_cores,
+            kv_cores=kv_cores,
+            group_id=group_id,
+            compensated=compensated,
+        )
+
+
+def signature():
+    return [D.INOUT] * 26 + [D.IN] * 10 + [D.SCALAR] * (7 + 8 * CORE_LIST_WORDS)
+
+
+def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
+    compiler = KernelCompiler(platform)
+    root = Path(__file__).parent / "kernels"
+    if build_dir is not None:
+        Path(build_dir).mkdir(parents=True, exist_ok=True)
+    include = compiler.get_orchestration_include_dirs("host_build_graph")
+    result = []
+    for kernel_id, source, signature in (
+        (17, "incore/standard.cpp", [D.INOUT]),
+        (137, "incore/compensated.cpp", [D.INOUT]),
+        (18, "incore/kernel.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 3),
+    ):
+        result.append(
+            (
+                kernel_id,
+                CoreCallable.build(
+                    signature=signature,
+                    binary=compiler.compile_incore(
+                        str(root / source),
+                        core_type="",
+                        extra_include_dirs=include,
+                        build_dir=build_dir,
+                        pto_isa_root=pto_isa_root,
+                    ),
+                ),
+            )
+        )
+    return result
 
 
 def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
-    if build_dir is not None:
-        Path(build_dir).mkdir(parents=True, exist_ok=True)
-    compiler = KernelCompiler(platform)
-    root = Path(__file__).parent / "kernels"
-
-    def build_core(source, signature):
-        return CoreCallable.build(
-            signature=signature,
-            binary=compiler.compile_incore(
-                str(root / "incore" / source),
-                core_type="",
-                extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
-                build_dir=build_dir,
-                pto_isa_root=pto_isa_root,
-            ),
-        )
-
-    compensated_core = build_core("compensated.cpp", [D.INOUT])
-    query_core = build_core("standard.cpp", [D.INOUT])
-    kv_core = build_core("kernel.cpp", [D.INOUT, D.IN, D.INOUT] + [D.SCALAR] * 3)
-    orchestration = compiler.compile_orchestration(
-        "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
+    compiled_children = children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
+    source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
+    binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
+    return ChipCallable.build(
+        signature=signature(),
+        func_name="aicpu_orchestration_entry",
+        config_name="aicpu_orchestration_config",
+        binary=binary,
+        children=compiled_children,
     )
-    modes = (
-        (17, query_core, [D.INOUT] * 16),
-        (18, kv_core, [D.INOUT] * 10 + [D.IN, D.INOUT]),
-        (137, compensated_core, [D.INOUT] * 16),
-    )
-    return {
-        mode: ChipCallable.build(
-            signature=signature + [D.SCALAR] * (3 + CORE_LIST_WORDS),
-            func_name="aicpu_orchestration_entry",
-            config_name="aicpu_orchestration_config",
-            binary=orchestration,
-            children=[(mode, core)],
-        )
-        for mode, core, signature in modes
-    }
 
 
-def register(worker, platform="wsesim", *, build_dir=None, pto_isa_root=None):
-    return {
-        mode: worker.register(callable)
-        for mode, callable in build(platform, build_dir=build_dir, pto_isa_root=pto_isa_root).items()
-    }
+def invoke(orch, handle, binding, config, *, dependencies=()):
+    """Dispatch prepared native operands inside the caller's Host graph."""
+    calls = []
+    for child in range(4):
+        args = arguments(binding, child)
+        for dependency in dependencies:
+            args.add_dep(dependency)
+        calls.append(args)
+    return orch.submit_next_level_group(handle, calls, config, workers=list(range(4)))
+
+
+def launch(worker, handle, binding, config):
+    if worker is not binding["batch"].worker:
+        raise ValueError("SRAM binding belongs to another Worker")
+    return binding["batch"].launch(lambda orch, _args, _config: invoke(orch, handle, binding, config))
+
+
+def register(worker, platform="wsesim", **kwargs):
+    return worker.register(build(platform, **kwargs))
+
+
+__all__ = [
+    "invoke",
+    "encode_inputs",
+    "prepare",
+    "arguments",
+    "signature",
+    "children",
+    "build",
+    "launch",
+    "register",
+    "capture_projection_inputs",
+]

@@ -105,7 +105,7 @@ scale_and_store(Shard<float> &values, float *gamma, Scalar &inverse, BF *output)
 
 // Keep both pool tiles live through RMSNorm and the K64 stores.
 __attribute__((always_inline)) inline void
-normalize_and_store(Shard<BF> &left_pool, Shard<BF> &right_pool, float *gamma, BF *output) {
+normalize_and_store(Shard<BF> &left_pool, Shard<BF> &right_pool, float *gamma, BF *left, BF *right) {
     Shard<float> first, second;
     TCVT(first, left_pool);
     TCVT(second, right_pool);
@@ -119,7 +119,7 @@ normalize_and_store(Shard<BF> &left_pool, Shard<BF> &right_pool, float *gamma, B
     TSQRT(root, stabilized);
     TRECIP(inverse, root);
 
-    scale_and_store(first, gamma, inverse, output);
-    scale_and_store(second, gamma + ShardK, inverse, output + ShardK);
+    scale_and_store(first, gamma, inverse, left);
+    scale_and_store(second, gamma + ShardK, inverse, right);
 }
 }  // namespace c2

@@ -9,19 +9,18 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+
 #include <cstdint>
-namespace layout {
-inline constexpr uint64_t X = 0;
-inline constexpr uint64_t W = 1024;
-inline constexpr uint64_t PARTIAL = 66560;
-inline constexpr uint64_t GAMMA = 82944;
-inline constexpr uint64_t Q_SOURCE = 84992;
-inline constexpr uint64_t Q_GATHER = 85312;
-inline constexpr uint64_t LATENT = 102720;
-inline constexpr uint64_t NORMALIZED = 110912;
-inline constexpr uint64_t ROTATED = 111936;
-inline constexpr uint64_t ROTATION = 112064;
-inline constexpr uint64_t PAGES = 114112;
-inline constexpr uint64_t MAIN = 118208;
-inline constexpr uint64_t ARENA = 118272;
-}  // namespace layout
+#include <type_traits>
+
+namespace dsv41::c1_compressor {
+enum class Mode : uint32_t { Project, Collect, Cache };
+inline constexpr uint32_t Missing = UINT32_MAX;
+
+struct Layout {
+    uint32_t row, gathers;
+    uint32_t partial[2], table[2], gamma, result[2], peers[2];
+    uint32_t rotation, rotated, slots[2], scratch;
+};
+static_assert(sizeof(Layout) == 64 && std::is_standard_layout_v<Layout> && std::is_trivially_copyable_v<Layout>);
+}  // namespace dsv41::c1_compressor

@@ -7,16 +7,19 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Native build and original l24_c1_reindex public layer deployment."""
+"""One C1 projection, candidate rescore and paged attention layer."""
 
 from pathlib import Path
 
-from ...common.indexer_build import add_qw
-from ...common.sparse_attn import fetch
-from ...operators.retrieval import program as retrieve
-from ..l0_swa.program import build_backbone
-from .kernels.orchestration.deploy import deploy
+from ...common.candidate_pool import borrow_candidates
+from ...common.indexer_qw import require_index_cache_basis
+from ..l0_swa.program import build_backbone, create_binding
+from ..l20_c1_full.program import indexed_children, run_indexed
+from ..l25_c1_reuse.kernels.orchestration.deploy import accept
+from ..retirement import deployment
+from .kernels.orchestration.deploy import prepare
 
+MIB = 1024 * 1024
 __all__ = ["build", "deploy", "resident_outputs"]
 
 
@@ -30,12 +33,49 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, publish_layer_outp
         recipes_bf16=True,
         compensated_projection=True,
     )
-    programs["index_project"] = add_qw(
-        platform, build_dir=root / "index_project", pto_isa_root=pto_isa_root, with_k=False
-    )
-    programs["reindex"] = retrieve.build_program(root / "reindex", pto_isa_root=pto_isa_root)
-    programs["indexed_attention"] = fetch.build_program(root / "indexed_attention", pto_isa_root=pto_isa_root)
+    programs["children"] = indexed_children(programs, root)
     return programs
+
+
+def deploy(
+    worker,
+    inputs,
+    *,
+    built,
+    build_dir,
+    device_ids=(0, 1, 2, 3),
+    global_offset=160 * MIB,
+    config=None,
+    stage_placements=None,
+    pto_isa_root=None,
+    stage_offsets=None,
+):
+    inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
+    incoming = inputs["incoming"]
+    require_index_cache_basis(incoming.get("index_cache_basis"), inputs["options"])
+    resident_fields = ("pool_binding", "index_cache", "cand_pool", "page_bindings")
+    global_offset = accept(worker, incoming, global_offset, resident_fields)
+    binding = create_binding(
+        worker,
+        stage_placements=stage_placements,
+        built=built,
+        build_dir=build_dir,
+        device_ids=device_ids,
+        global_offset=global_offset,
+        config=config,
+        pto_isa_root=pto_isa_root,
+        stage_offsets=stage_offsets,
+    )
+    binding.resident_inputs = incoming
+    binding.layer_contract = dict(
+        dsv41_layer=inputs["options"]["layer"],
+        predecessor_outputs=inputs.get("incoming", {}).get("provenance", []),
+        task_traffic_peer_bytes=True,
+        max_steps=inputs["options"].get("step_budget", 2_000_000_000),
+    )
+    with borrow_candidates(binding, incoming, inputs["options"]), deployment(binding):
+        run_indexed(binding, inputs, Path(__file__).parent / "kernels/orchestration/orchestration.cpp", prepare)
+        return binding
 
 
 def resident_outputs(binding):

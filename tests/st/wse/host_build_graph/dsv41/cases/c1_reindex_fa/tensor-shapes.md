@@ -9,7 +9,7 @@ For each query, 15 Cores use this layer's Q/W to recheck split K and scales from
 | Stage | Logical inputs and types | Effective shards and compute members | Output, layout and delivery |
 | ----- | ------------------------ | ------------------------------------ | --------------------------- |
 | Read producers | This layer's Q FP4+E8M0, W BF16, source-layer candidate blocks and valid counts, split index K and scales and compressed pool | Each query traverses only valid positions in candidate blocks; each block reads 8×64 B of codes and 8×4 B of E8M0 | Preserve logical position IDs; access split index pages and main KV pages through their respective page tables |
-| LI scan and selection | 32 heads per query, head dimension 128; K grouped FP4/E8M0, position weights BF16[32]; valid history length floor((start+t+1)/1) | 15 Cores in three columns of one reticle divide the candidate blocks into stripes. Each Core scores 128 positions per tile (32 per PE) and masks invalid entries | Each query root gathers 15 summaries and selects at most 512 positions; the header contains an I32 valid count plus 512 I32 IDs, with unused IDs=-1 |
+| LI scan and selection | 32 heads per query, head dimension 128; K grouped FP4/E8M0, position weights BF16[32]; valid history length floor((start+t+1)/1) | 15 Cores in three columns of one reticle divide the candidate blocks into stripes. Each Core scores 128 positions per tile (32 per PE) and masks invalid entries | Each query root combines nonempty summaries in stripe order and selects at most 512 positions; the header contains an I32 valid count plus 512 I32 IDs, with unused IDs=-1 |
 | Locate window and compressed records | Q BF16 [8,64,512], sink FP32 [64]; at most 128 window slots and at most 512 compressed IDs per query | Two groups of 32 heads per query; 5 Cores partition S in each group, with 8 heads per PE. Window-only mode partitions positions as 26/26/26/25/25. In sparse mode, the first Core handles the window, and each of the other 4 Cores handles at most 128 compressed records | Window U8[256,544] contains FP8[512]+BF16[16]; each compressed-pool row U8[320] contains 256 B of E2M1 FP4[512] codes and BF16[32] scales, grouped by 16 channels |
 | Score and merge within group | Valid records decode to BF16[512]; skip window -1; locate compressed positions through the page table with 128 rows per page | Each head on each Core computes QK, an FP32 maximum and denominator; PV weights are rounded to BF16. The 5 Cores exchange statistics, counting sink once per head | Each group root publishes BF16[32,512], totaling [8,64,512]; WO-input reads heads from 16 roots |
 
@@ -48,14 +48,40 @@ The following device final-state views are for `fixed_batch`. Shapes include the
 Reindex shares [Scan 138](../../common/index_scan_tile.h) with
 [C1 Retrieval](../c1_retrieval/tensor-shapes.md). Each of the 120 Cores
 reads a `cand_pool` row from L20 or the Host with an I32 count and space
-for 2048 I32 block IDs. Scan moves a partial block to the end of its
+for 2048 I32 block IDs. For standalone Host rows without a fixed placement,
+the eight split K and scale replicas go to the Cores with the most valid
+positions in their assigned stripes. A resident cache retains its original
+physical owners. Scan moves a partial block to the end of its
 stripe to mask invisible positions. Empty stripes report zero.
 The root writes up to 512 positions in ascending ID order and synchronizes
 its four PEs. Reindex produces no new candidate list.
 Inside Scan, all 15 stripes join the publication barriers while ranks 0 through 9
-receive their own 513-word selection header. [Fetch](../../common/sparse_attn/fetch.py)
-(ID 56) consumes these same addresses on lanes 1 through 4, then attention
-(ID 134) consumes the local records and count. The shared home GM pool and
+receive their own 513-word selection header. [Attention](../../operators/sparse_attn/kernels/orchestration/reuse.py)
+(ID 134) follows Scan in the same graph. Each active pair reads the actual count.
+One primary delivers the selected records to both halves before local decode. The shared home GM pool and
 the source-specific compressed and split index page tables remain distinct.
 
-The shared summary reserves two count words followed by ID and score storage.
+Only stripes that can receive a candidate block reserve score inputs,
+K/S staging and ID/BF16 score intervals. At visible lengths 9 through
+16 only stripes 7 and 14 can score. Stripe 0 merges and retains its
+selection scratch. Each of the other 14 stripes keeps its directory
+entry, pointing to the local control prefix when it can never send.
+The merger derives their live widths from the same candidate header,
+including the position of a partial block. It obtains the ID capacity
+of each sender from its packet extent. Only live entries move.
+The root supplies its local header directly. Nine other Cores receive
+the count and its bounded position segment. A runtime count below
+`min(visible, 512)` requires filling the remaining IDs in that segment
+with `-1`. The constant tail beyond that maximum is initialized once per
+batch at each receiver. All attention readers retain a full 2052-byte header.
+
+A resident rescan requires the original [L20 publication](../../common/candidate_pool.py).
+K138 writes the ordered 8196 B root directly in its final slot and
+distributes it to the other 14 receivers in its selection barrier round. Hold all 120 destinations and the matching
+cache generation until the rescan has completed. Reject mixed generations
+even when the replacement header has the same length or count.
+
+Plan attention and Scan together. Protect fixed headers and cache inputs
+before allocating dynamic storage. Validate the cache images and page order
+and complete the SRAM batch before the single Host pool upload, if needed. A partial upload
+invalidates the preparation. The next attempt initializes a complete plan.

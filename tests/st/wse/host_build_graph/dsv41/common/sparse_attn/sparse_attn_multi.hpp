@@ -148,7 +148,7 @@ template <class dtype, int HeadDim>
 void sparse_attn_partial_matmul(
     float *local_stat, float *all_stats, float *out_num, dtype *q, const uint8_t *window_pool,
     const uint8_t *cache_pool, const int *positions, int count, int mode, dtype *kv_block, float *sink,
-    ThreadGroups *groups, const uint32_t *pages, uint64_t page_count, uint64_t cache_rows
+    ThreadGroups *groups, unsigned root, const float *mask_row, bool dynamic_selection
 ) {
     static_assert(sizeof(dtype) == 2, "Cube baseline requires FP16/BF16 storage");
     static_assert(HeadDim > 0 && HeadDim % 64 == 0, "HeadDim must be a multiple of 64");
@@ -231,36 +231,36 @@ void sparse_attn_partial_matmul(
 
     const unsigned pe = get_pe_id();
     if (count < 0 || count > kKeysPerBlock) __builtin_trap();
-    const bool paged = mode == 3;
     for (int key_slot = pe; key_slot < kKeysPerBlock; key_slot += 4) {
         dtype *dst = kv_block + key_slot * HeadDim;
         const int slot = key_slot;
         const int position = slot < count ? (mode == 2 ? 0 : positions[slot]) : -1;
-        if (paged && slot < count && position < 0) __builtin_trap();
         const bool valid = slot < count && (mode == 2 || position >= 0);
         if (!valid) {
-            for (int dim = 0; dim < HeadDim; ++dim)
-                dst[dim] = dtype(0.0f);
-        } else {
-            uint64_t row = mode == 2 ? slot : position;
-            if (paged) {
-                if (row / 128 >= page_count) __builtin_trap();
-                row = 128ull * pages[row / 128] + row % 128;
-                if (row >= cache_rows) __builtin_trap();
+            if (dynamic_selection) {
+                BFWindow zeros;
+                TEXPANDS(zeros, 0.0f);
+                for (int dim = 0; dim < HeadDim; dim += 32) {
+                    gmBFWindow dest(dst + dim);
+                    TSTORE(dest, zeros);
+                }
             }
+        } else {
+            const uint64_t row = mode == 2 ? slot : position;
             const uint8_t *record = mode == 0 ? window_pool + row * kWindowRecord : cache_pool + row * kCacheRecord;
             if (mode == 0) decode_window(record, dst);
             else decode_cache(record, dst);
         }
     }
-    // Window QK, compressed QK and PV read rows decoded by all four PEs.
+    // All 128 KV rows are now visible to every PE before QK/PV.  The QK-B
+    // Shared tile and PV-V Local tile are then TLOADed from this staging
+    // block; a decoded Vec tile cannot be a TMATMUL B operand directly.
+    pipe_sync();
     groups[pe].block.sync();
     int valid_count = 0, extent = 0;
-    for (int key_slot = 0; key_slot < kKeysPerBlock; ++key_slot) {
-        const int slot = key_slot;
-        const bool valid = slot < count && (mode == 2 || paged || positions[slot] >= 0);
-        mask[slot] = valid ? 0.0f : -__builtin_inff();
-        if (valid) {
+    for (int slot = 0; slot < kKeysPerBlock; ++slot) {
+        mask[slot] = mask_row ? mask_row[slot] : (slot < count ? 0.0f : -__builtin_inff());
+        if (mask[slot] == 0.0f) {
             ++valid_count;
             extent = slot + 1;
         }
@@ -298,10 +298,9 @@ void sparse_attn_partial_matmul(
     // Each PE owns eight real heads. Publish one 32-head vector per rank;
     // gather_rows copies this PE's eight floats from each peer into all_stats.
     constexpr uint32_t stat_prefix[] = {0, 128, 256, 384, 512, 640};
-    auto gather_stats = [&]() {
-        exchange::gather_rows(
-            groups[pe].lane, pe, 1, stat_prefix, reinterpret_cast<const uint8_t *>(local_stat),
-            reinterpret_cast<uint8_t *>(all_stats), -1
+    auto gather_stats = [&](int recipient) {
+        exchange::allgather_inplace(
+            groups[pe].lane, pe, stat_prefix, reinterpret_cast<uint8_t *>(all_stats), recipient
         );
     };
     auto load_rank_stats = [&](HeadStats &values, unsigned rank) {
@@ -313,7 +312,7 @@ void sparse_attn_partial_matmul(
     TSTORE(gReduce, reduce);
     for (unsigned r = 0; r < 8; ++r)
         local_stat[8 * pe + r] = reduce_stage[r * kKeysPerBlock];
-    gather_stats();
+    gather_stats(-1);
     // Rank i uses the maximum through i. At the merge its contribution
     // is added after rescaling the previous prefix into these units.
     alignas(128) float peak[kHeads] = {};
@@ -339,20 +338,23 @@ void sparse_attn_partial_matmul(
     TEXP(scores, scores);
     if (valid_count == extent) dense_masses(local_stat + 8 * pe, scores, valid_count);
     else sparse_masses(local_stat + 8 * pe, scores, reduce_stage, mask, extent);
-    gather_stats();
-    HeadStats denominator;
-    TEXPANDS(denominator, 1.0f);
-    for (unsigned rank = 0; rank < 5; ++rank) {
-        HeadStats mass, previous;
-        load_rank_stats(mass, rank);
-        TMUL(previous, denominator, corrections[rank]);
-        TADD(denominator, previous, mass);
-        // The root reuses each consumed mass slot for the PV merge factor.
-        gmHeadStats target(all_stats + 32 * rank + 8 * pe);
-        TSTORE(target, corrections[rank]);
+    gather_stats(static_cast<int>(root));
+    if (groups[pe].lane.rank() == root) {
+        HeadStats denominator;
+        TEXPANDS(denominator, 1.0f);
+        for (unsigned rank = 0; rank < 5; ++rank) {
+            HeadStats mass, previous;
+            load_rank_stats(mass, rank);
+            TMUL(previous, denominator, corrections[rank]);
+            TADD(denominator, previous, mass);
+            // The root reuses each consumed mass slot for the PV merge factor.
+            gmHeadStats target(all_stats + 32 * rank + 8 * pe);
+            TSTORE(target, corrections[rank]);
+        }
+        // The initial numerator is zero, so rank zero needs no correction slot.
+        gmHeadStats result(all_stats + 8 * pe);
+        TSTORE(result, denominator);
     }
-    gmHeadStats result(local_stat + 8 * pe);
-    TSTORE(result, denominator);
     tileP probability;
     TCVT(probability, scores);
 #pragma clang loop unroll(full)

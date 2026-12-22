@@ -7,12 +7,10 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-CODES = 0
-SCALES = 32768
-WA = 33792
-SA = 558080
-WB = 574464
-SB = 1229824
-PARTIAL = 1250304
-OUT = 1414144
-ARENA = 1415168
+OUT = 0
+PARTIAL = 1024
+SCRATCH = PARTIAL + 8 * 5120 * 4
+ACTIVATION = 8 * (4096 + 128)
+TABLE_BYTES = 64 * 40
+WEIGHTS = (("wa", (4096, 128)), ("sa", (128, 128)), ("wb", (128, 5120)), ("sb", (5120, 4)))
+WEIGHT_BYTES = sum(rows * cols for _, (rows, cols) in WEIGHTS)

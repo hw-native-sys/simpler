@@ -10,8 +10,8 @@
 from functools import partial
 
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import RetrievalMode
-from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import deploy as deploy_scan
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import build_program
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import prepare as deploy_scan
 
 from . import golden
 

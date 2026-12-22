@@ -7,39 +7,13 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Original L25 private front, L20 cache plus L24 selection, and output sequence."""
+"""Accept a completed C1 cache in this Worker and validate its high watermark."""
 
 from simpler.worker import RunHandle
 
-from .....common.deployment import require_die as require_native_die
-from .....common.sparse_attn.fetch import fetch_attention
-from ....l0_swa.program import create_binding, input_window, output_ffn
 
-CORES = 120
-MIB = 1024 * 1024
-
-
-def require_die(worker, device_ids=(0, 1, 2, 3)):
-    return require_native_die(worker, device_ids)
-
-
-def deploy(  # noqa: PLR0912, PLR0913
-    worker,
-    inputs,
-    *,
-    built,
-    build_dir,
-    device_ids=(0, 1, 2, 3),
-    global_offset=160 * MIB,
-    config=None,
-    stage_placements=None,
-    pto_isa_root=None,
-    stage_offsets=None,
-    observe_dispatch=False,
-):
-    inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
-    incoming = inputs["incoming"]
-    resident_fields = ("pool_binding", "selection_fa", "page_bindings")
+def accept(worker, incoming, global_offset, fields):
+    resident_fields = fields
     completion = incoming.get("completion")
     if any(name in incoming for name in resident_fields) and not isinstance(completion, RunHandle):
         raise ValueError("resident layer predecessors require their actual native whole-run completion")
@@ -62,73 +36,12 @@ def deploy(  # noqa: PLR0912, PLR0913
             if high_watermark < start + size:
                 raise ValueError("resident GM high watermark does not cover the live predecessor pool")
         global_offset = max(global_offset, high_watermark)
-    binding = create_binding(
-        worker,
-        stage_placements=stage_placements,
-        built=built,
-        build_dir=build_dir,
-        device_ids=device_ids,
-        global_offset=global_offset,
-        config=config,
-        pto_isa_root=pto_isa_root,
-        stage_offsets=stage_offsets,
-    )
-    binding.resident_inputs = incoming
-    binding.layer_contract = dict(
-        dsv41_layer=inputs["options"]["layer"],
-        predecessor_outputs=inputs.get("incoming", {}).get("provenance", []),
-        task_traffic_peer_bytes=True,
-        max_steps=inputs["options"].get("step_budget", 2_000_000_000),
-    )
-    cache = input_window(binding, dict(inputs, compensated_wq_b=True), window_rms_epsilon=1e-6)
-    opts = inputs["options"]
-    sparse = dict(
-        inputs["attention"],
-        ratio=opts["index_ratio"],
-        start=opts["index_start"],
-        history=inputs["index"]["history"],
-        pool=incoming["pool"],
-        table=incoming["table"],
-        cache_bindings={},
-    )
-    for token in range(8):
-        for half in range(2):
-            for lane in range(5):
-                owner = 30 * (token // 2) + 6 * lane + 3 * (token % 2) + half
-                sparse["cache_bindings"][token, half, lane] = dict(
-                    query=cache.outputs["query"][owner], window=cache.outputs["window"][owner], query_compact=True
-                )
-    if "selection_fa" in incoming:
-        sparse["selection_fa"] = incoming["selection_fa"]
-    else:
-        sparse["ids"] = incoming["ids"]
+    return global_offset
+
+
+def prepare(incoming):
+    source = dict(pool=incoming["pool"], table=incoming["table"])
     for name in ("pool_binding", "pool_slots", "page_bindings", "page_count"):
         if name in incoming:
-            sparse[name] = incoming[name]
-    attention = fetch_attention(
-        worker,
-        sparse,
-        device_ids=device_ids,
-        workspace_offset=binding.offset("attention", 40 * MIB),
-        global_offset=binding.next_global_offset,
-    )
-    handles = built["c1_reuse_fa"].register(worker, attention)
-    config = binding.config_for("c1_reuse_fa")
-    binding.complete(
-        worker.submit(lambda orch, _args, _config: attention.launch(orch, handles, config)),
-        registrations=(handles["fetch"], handles["attention"]),
-    )
-    binding.stages["c1_reuse_fa"] = attention
-    binding.next_global_offset = attention.next_global_offset
-    output_ffn(
-        binding,
-        dict(
-            inputs,
-            front=cache,
-            attention=attention.output_endpoints,
-        ),
-        observe_dispatch=observe_dispatch,
-    )
-    binding.outputs["window"] = tuple(cache.outputs["window"][r] for r in sorted(cache.outputs["window"]))
-    binding.outputs["provenance"] = incoming.get("provenance", [])
-    return binding
+            source[name] = incoming[name]
+    return source

@@ -17,7 +17,7 @@ from simpler.task_interface import CallConfig
 
 from ....common.deployment import LI_GROUPS
 from ....layers.l24_c1_reindex import program
-from ...common.layer_outputs import check_c1, collect, tail_fields, verify_c1_fetch, verify_indexer
+from ...common.layer_outputs import check_c1, collect, deploy_checked, tail_fields, verify_c1_fetch, verify_indexer
 from ...common.native_predecessor import export_layer, target_fingerprint
 from ...common.task_barrier import check_layer
 from .. import context
@@ -54,7 +54,9 @@ def run_with_worker(
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
-    binding = program.deploy(
+    config.enable_dep_gen = True
+    binding = deploy_checked(
+        program.deploy,
         worker,
         inputs,
         built=built,
@@ -89,7 +91,7 @@ def run_with_worker(
     failed = {name: result for name, result in checks.items() if not result["passed"]}
     if failed:
         raise AssertionError(json.dumps(failed, indent=2))
-    binding.completion.wait()
+    assert binding.completion.finalized and binding.calls.completed == (binding.completion,)
     topology = []
     for child, device in enumerate(binding.device_ids):
         memory = worker.device_memory(worker_id=child)

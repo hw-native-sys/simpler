@@ -9,7 +9,6 @@
 
 """Public native program for the full-vocabulary LM head layer."""
 
-from tests.st.wse.host_build_graph.dsv41.layers.lm_head.kernels.orchestration.deploy import prepare
-from tests.st.wse.host_build_graph.dsv41.operators.lm_head.program import build
+from tests.st.wse.host_build_graph.dsv41.operators.lm_head.program import build, prepare
 
 __all__ = ["build", "prepare"]

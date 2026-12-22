@@ -61,6 +61,18 @@ def test_k_public_binding(request, source_mode, tmp_path, st_device_ids):
     )
 
 
+@pytest.mark.parametrize("source_mode", ("local", "prefix"))
+def test_external_tile_layout(request, source_mode, tmp_path, st_device_ids):
+    run_case(
+        "pipeline",
+        tmp_path,
+        chip_level=requested_chip_level(request),
+        profile=os.environ["DSV41_PROFILE"],
+        source_mode=source_mode,
+        device_ids=st_device_ids,
+    )
+
+
 def test_k_remapped(request, tmp_path, st_device_ids):
     run_case(
         "pipeline",

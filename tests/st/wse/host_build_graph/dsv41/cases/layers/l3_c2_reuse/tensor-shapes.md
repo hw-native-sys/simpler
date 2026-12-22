@@ -1,8 +1,9 @@
 # l3_c2_reuse
 
-The contract comes from original wse-kernel-lib revision
-`7ac79f42060231d9b320d50587ae83337497b235`, matching
-`examples/dsv41/layers/l3_c2_reuse/tensor-shapes.md` and `application.py`.
+The default Gate score producers store `selected` and `weights` for token `r`
+on child `r % 4`, Core `r // 4`. Slot outputs use the expert placement.
+
+See [the Simpler case](application.py) and [its CPU reference](golden.py).
 
 The full die has four Devices, each with 30 Cores and four PEs. Logical
 geometry owner `o` is Device child `o // 30`, Core `o % 30`; physical
@@ -31,9 +32,21 @@ padding come from the original golden rather than reduced diagnostic cases.
 
 L3 builds its own Q and updates its own window. Its selected I32[513]
 headers, compressed pool and page table all come from the same verified
-L2 run. A missing or rejected predecessor stops input preparation; no
-replacement fixture or independently computed IDs are generated. The
-native resident interface retains the producer storage and waits for its
-actual completion before child memory access. File-backed native handoffs
-use `native-layer.json`; the raw verifier's `execution.json` stays a
-separate format and validation path.
+L2 run. A missing or rejected predecessor stops input preparation.
+For resident inputs the L2 exporter records the successful invocation,
+its final wait and its full accepted manifest. The reader verifies the
+single active lease and waits for that same completion before accessing
+child memory. The eight complete root allocations, all four original
+page copies and the shared pool remain reserved through the last reader.
+The K134 preparation uses the active lease to validate its eight sources,
+their counts, the ordered page table and the original pool generation.
+The receiving batch owns the loan through the final L3 wait.
+K134 reads the actual selected rows and shares only valid records with
+the second half. Each active role has its own dynamically allocated
+storage. A single grouped Run covers the private front, attention and
+output chain with 64 Tasks and 1360 Blocks across four Devices. A confirmed failure before that point returns the lease to its
+holder. Unconfirmed retirement keeps it isolated until Worker teardown.
+A busy or released lease cannot be borrowed again.
+
+File-backed native handoffs use `native-layer.json`. The raw verifier's
+`execution.json` has its own validation path.

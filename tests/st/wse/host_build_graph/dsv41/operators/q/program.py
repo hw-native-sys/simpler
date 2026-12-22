@@ -9,15 +9,20 @@
 
 """Native public compilation and registration interface."""
 
-from dataclasses import dataclass
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
+from simpler.task_interface import CoreCallable
+from simpler.wse import SramBinding
 
 from simpler_setup.kernel_compiler import KernelCompiler
-from tests.st.wse.host_build_graph.dsv41.common.deployment import CORE_LIST_WORDS
-from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.deploy import prepare  # noqa: E402
+
+from ...common import indexer_exchange, indexer_runtime
+from ..qa_norm import program as qa_norm
+from .kernels.orchestration import deploy
+from .kernels.orchestration.qa_norm_input import pending_source, wait_for_source
+
+__all__ = ["prepare", "build"]
 
 
 class Compiler(KernelCompiler):
@@ -28,57 +33,96 @@ class Compiler(KernelCompiler):
         ]
 
 
-@dataclass
-class Program:
-    cores: tuple
-    orchestration: bytes
-
-    def register(self, worker, counts, *, kernel_id=0):
-        return {
-            count: worker.register(
-                ChipCallable.build(
-                    signature=SIGNATURE(count),
-                    func_name="aicpu_orchestration_entry",
-                    config_name="aicpu_orchestration_config",
-                    binary=self.orchestration,
-                    children=CHILDREN(self.cores, kernel_id),
-                )
-            )
-            for count in sorted(set(counts))
-        }
-
-
-def build(platform="wsesim", *, build_dir, pto_isa_root=None):
+def build_core(platform="wsesim", *, build_dir, pto_isa_root=None):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     root = Path(__file__).parent / "kernels"
     compiler = Compiler(platform)
-    binaries = []
-    binaries.append(
-        CoreCallable.build(
-            signature=[D.INOUT, D.IN, D.SCALAR],
-            binary=compiler.compile_incore(
-                str(root / "incore/kernel.cpp"),
-                core_type="",
-                build_dir=str(build_dir),
-                pto_isa_root=pto_isa_root,
-                extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
-            ),
-        )
-    )
-    return Program(
-        tuple(binaries),
-        compiler.compile_orchestration(
-            "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=str(build_dir)
+    return CoreCallable.build(
+        signature=[D.INOUT, D.IN, D.IN, D.SCALAR],
+        binary=compiler.compile_incore(
+            str(root / "incore/kernel.cpp"),
+            core_type="",
+            build_dir=str(build_dir),
+            pto_isa_root=pto_isa_root,
+            extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
 
 
-def SIGNATURE(count):
-    return [d for _ in range(count) for d in (D.INOUT, D.IN)] + [D.SCALAR] * (3 + CORE_LIST_WORDS)
+def build(platform="wsesim", *, build_dir, pto_isa_root=None, with_qa=False):
+    root = Path(build_dir)
+    options = dict(platform=platform, pto_isa_root=pto_isa_root)
+    exchange = indexer_exchange.build_core(build_dir=root / "exchange", **options)
+    cores = dict(q=build_core(build_dir=root / "q", **options), exchange=exchange, producer=exchange)
+    if with_qa:
+        cores["qa"] = qa_norm.build_core(build_dir=root / "qa", **options)
+    return indexer_runtime.Program(
+        platform, root, Path(__file__).parent / "kernels/orchestration/orchestration.cpp", cores
+    )
 
 
-def CHILDREN(cores, kernel_id=0):
-    return [(kernel_id, cores[0])]
+def prepare(
+    worker,
+    inputs,
+    *,
+    device_ids=(0, 1, 2, 3),
+    arena_offset=0x10000,
+    placement=None,
+    producer=(),
+    qa_inputs=None,
+    token_count=8,
+):
+    source = inputs.get("qr_source")
+    if source is not None:
+        wait_for_source(source)
+    devices = tuple(device_ids)
+    with SramBinding(worker) as batch:
+        qa = None
+        if qa_inputs is not None:
+            if source is not None or producer:
+                raise ValueError("Indexer Q requires exactly one QR producer")
+            qa = qa_norm.prepare(worker, qa_inputs, batch=batch, device_ids=devices, token_count=token_count)
+            inputs = dict(inputs, qr_source=pending_source(qa))
+        if producer:
 
+            def key(e):
+                return e.address.identity, e.address.base, e.nbytes, e.child, e.core
 
-__all__ = ["prepare", "build"]
+            if source is None or {key(e.target) for e in producer} != {
+                key(r[name]) for r in source["shards"] for name in ("payload", "scale")
+            }:
+                raise ValueError("Q fixture must produce exactly the declared QR shards")
+        fixture = indexer_exchange.prepare(
+            batch, ((e.source, e.target) for e in producer), device_ids=devices, kernel=120, group=1
+        )
+        binding = deploy.prepare(
+            batch,
+            inputs,
+            device_ids=devices,
+            placement=placement,
+            arena_offset=arena_offset,
+            qa=qa,
+            producer=fixture,
+        )
+        binding.qa = qa
+        binding.fixture = fixture
+        kernels = dict(exchange=inputs.get("gather_kernel_id", 1))
+        if inputs["mode"]:
+            kernels["q"] = inputs.get("kernel_id", 0)
+        if qa is not None:
+            kernels["qa"] = qa_norm.KERNEL_ID
+        if fixture is not None:
+            kernels["producer"] = fixture.kernel
+        stages = binding.stages()
+        stages["producer"] = indexer_runtime.arguments(fixture)
+        stages["qa"] = tuple(qa_norm.arguments(qa, c) for c in range(4)) if qa is not None else indexer_runtime.empty()
+        binding.root = indexer_runtime.Root(
+            batch,
+            devices,
+            stages,
+            kernels,
+            images=(binding.image,),
+            operands=(indexer_exchange.operand(batch, e) for e in binding.arenas),
+            dependencies=binding.input_dependencies,
+        )
+    return binding

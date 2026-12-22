@@ -23,16 +23,22 @@ from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArg
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ..host_binding import CORE_CAPACITY, core_words, pack_cores
+from .. import fixed_global_regions as storage
+from ..host_binding import CORE_CAPACITY, core_words, pack_cores, registering
+from ..peer_binding import Uploads
 from ..peer_binding import prepare_peers as bind_peers
 from ..tensor_transfer import reject_source_destination_overlaps
 
 
-def upload(worker, address, payload):
+def upload(worker, address, payload, *, permit=None):
+    target = storage.region("upload", address, len(payload))
+    storage.preflight(worker, (target,), permit=permit)
     host = worker.create_buffer(len(payload))
     try:
         host.host_view()[:] = payload
+        writes = storage.check_upload(worker, address, len(payload), permit=permit)
         worker.copy_to(address, host)
+        storage.written(permit, writes)
     finally:
         worker.release_buffer(host)
 
@@ -45,19 +51,22 @@ class Program:
     def register(self, worker, counts, *, kernel_id=120):
         if type(kernel_id) is not int or not 0 <= kernel_id <= 0xFFFFFFFF:
             raise ValueError("invalid gather kernel ID")
-        return {
-            count: worker.register(
-                ChipCallable.build(
-                    signature=[direction for _ in range(count) for direction in (D.IN, D.INOUT, D.IN, D.IN)]
-                    + [D.SCALAR] * (5 + core_words(CORE_CAPACITY)),
-                    func_name="aicpu_orchestration_entry",
-                    config_name="aicpu_orchestration_config",
-                    binary=self.orchestration,
-                    children=[(identifier, self.core) for identifier in dict.fromkeys((120, kernel_id))],
+        with registering(worker) as keep:
+            return {
+                count: keep(
+                    worker.register(
+                        ChipCallable.build(
+                            signature=[direction for _ in range(count) for direction in (D.IN, D.INOUT, D.IN, D.IN)]
+                            + [D.SCALAR] * (5 + core_words(CORE_CAPACITY)),
+                            func_name="aicpu_orchestration_entry",
+                            config_name="aicpu_orchestration_config",
+                            binary=self.orchestration,
+                            children=[(identifier, self.core) for identifier in dict.fromkeys((120, kernel_id))],
+                        )
+                    )
                 )
-            )
-            for count in sorted(set(counts))
-        }
+                for count in sorted(set(counts))
+            }
 
 
 def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
@@ -89,13 +98,40 @@ class Plan:
     group_base: int
     local_barriers: bool
     bindings: tuple = field(kw_only=True)
+    worker: object = field(kw_only=True)
+    writes: tuple = field(kw_only=True)
+    permit: object = field(default=None, kw_only=True)
+    arguments: tuple = field(init=False, repr=False)
     kernel_id: int = field(default=120, kw_only=True)
+
+    def _arguments(self):
+        stages = tuple(
+            tuple(tuple((child, tuple(batch)) for child, batch in sorted(group.items())) for group in groups)
+            for groups in (self.publications, self.gathers)
+        )
+        return (
+            self.bindings,
+            stages,
+            self.worker,
+            self.writes,
+            self.permit,
+            self.group_base,
+            self.local_barriers,
+            self.kernel_id,
+        )
+
+    def __post_init__(self):
+        self.arguments = self._arguments()
 
     @property
     def counts(self):
         return {
             len(batch) for groups in (self.publications, self.gathers) for group in groups for batch in group.values()
         }
+
+    @property
+    def images(self):
+        return tuple(dict.fromkeys(binding.uploads.image for binding in self.bindings))
 
     def _launch(self, orch, handles, groups, config, phase, dependencies):
         complete = []
@@ -135,16 +171,35 @@ class Plan:
             complete.append(orch.submit_next_level_group(handles[counts[0]], arguments, config, workers=children))
         return tuple(complete)
 
+    def validate(self):
+        if self._arguments() != self.arguments:
+            raise ValueError("exchange changed after destination validation")
+        for uploads in dict.fromkeys(binding.uploads for binding in self.bindings):
+            uploads.verify()
+            storage.preflight(self.worker, uploads.publications)
+        storage.preflight(self.worker, self.writes, permit=self.permit)
+        if self.permit is not None:
+            self.permit.expect(self.writes)
+
     def launch(self, orch, handles, config, *, dependencies=()):
+        self.validate()
+        if not self.counts.issubset(handles or ()):
+            raise ValueError("missing handle for an exchange group")
+        writes = storage.begin_writes(self.worker, self.writes, permit=self.permit)
+        storage.check_targets(
+            self.worker, (dst for group in self.publications for batch in group.values() for _, dst, *_ in batch)
+        )
         # Indirect sources are absent from the gather's explicit Tensor arguments.
         for binding in self.bindings:
             binding.bind(orch)
         published = self._launch(orch, handles, self.publications, config, 0, dependencies)
-        return (
+        result = (
             self._launch(orch, handles, self.gathers, config, 1, (*dependencies, *published))
             if self.gathers
             else (*dependencies, *published)
         )
+        storage.written(self.permit, writes)
+        return result
 
 
 def _group(operations):
@@ -178,7 +233,7 @@ def _group(operations):
     return tuple(groups)
 
 
-def _publications(worker, sources, peers, memories, cursor):
+def _publications(uploads, sources, peers, memories, cursor):
     operations = []
     # Each selected logical source publishes its own bounded field.
     for rank, (source, slots) in enumerate(zip(sources, peers.publications, strict=True)):
@@ -188,7 +243,7 @@ def _publications(worker, sources, peers, memories, cursor):
         payload = struct.pack("<8I", *values)
         address = memories[source.child].get_base_addr(memory="global") + cursor
         cursor += 64
-        upload(worker, address, payload)
+        uploads.add(upload, address, payload)
         metadata = address.tensor(shapes=(len(payload),), dtype=DataType.UINT8)
         operations.append(
             (
@@ -220,6 +275,7 @@ def prepare_publication(
         raise ValueError("publication must select actual logical source indices")
     consumers = tuple(consumer_devices)
     readers = [consumers if index in selected else () for index in range(len(sources))]
+    uploads = Uploads(worker, memories, device_ids)
     peers = bind_peers(
         worker,
         sources,
@@ -228,9 +284,12 @@ def prepare_publication(
         global_offset=global_offset,
         device_ids=device_ids,
         consumer_devices_by_source=readers,
+        _pending=uploads,
     )
-    operations, cursor = _publications(worker, sources, peers, memories, peers.next_global_offset)
-    return peers, Plan(_group(operations), (), cursor, 0, False, bindings=(peers,))
+    operations, cursor = _publications(uploads, sources, peers, memories, peers.next_global_offset)
+    plan = Plan(_group(operations), (), cursor, 0, False, bindings=(peers,), worker=worker, writes=())
+    uploads.initialize()
+    return peers, plan
 
 
 def _row_reads(group, sources, rank, destination, data):
@@ -285,7 +344,15 @@ def _receiver_reads(group, sources, rank, reference, destination, data, memories
         raise ValueError("native exchange kind must name a source row or segment gather")
 
 
-def _checked_groups(groups, memories, device_ids):
+def _targets(worker, writes, permit=None):
+    targets = tuple(storage.region("gather", ep.address + offset, size) for ep, offset, size in writes if size)
+    storage.preflight(worker, targets, permit=permit)
+    if permit is not None:
+        permit.expect(targets)
+    return targets
+
+
+def _checked_groups(worker, groups, memories, device_ids):
     """Check all receivers together before any group's tables are uploaded."""
     checked, reads, writes = [], [], []
     for group in groups:
@@ -307,7 +374,7 @@ def _checked_groups(groups, memories, device_ids):
                 writes.append((destination, 0, total))
         checked.append((group, sources, receivers, source_consumers))
     reject_source_destination_overlaps(reads, writes)
-    return checked
+    return checked, _targets(worker, writes)
 
 
 def prepare(
@@ -335,7 +402,9 @@ def prepare(
     gathers = []
     cursor = global_offset
     bindings = []
-    for group, sources, receivers, source_consumers in _checked_groups(groups, memories, device_ids):
+    checked, targets = _checked_groups(worker, groups, memories, device_ids)
+    uploads = Uploads(worker, memories, device_ids)
+    for group, sources, receivers, source_consumers in checked:
         peers = bind_peers(
             worker,
             sources,
@@ -344,10 +413,11 @@ def prepare(
             global_offset=cursor,
             device_ids=device_ids,
             consumer_devices_by_source=source_consumers,
+            _pending=uploads,
         )
         bindings.append(peers)
         cursor = peers.next_global_offset
-        phase, cursor = _publications(worker, sources, peers, memories, cursor)
+        phase, cursor = _publications(uploads, sources, peers, memories, cursor)
         publications.extend(phase)
         for rank, reference, destination, data in receivers:
             kind = 1 if group["kind"] == "rows" else 2
@@ -367,7 +437,7 @@ def prepare(
             child = destination.child
             address = memories[child].get_base_addr(memory="global") + cursor
             cursor += (len(payload) + 63) // 64 * 64
-            upload(worker, address, payload)
+            uploads.add(upload, address, payload)
             metadata = address.tensor(shapes=(len(payload),), dtype=DataType.UINT8)
             gathers.append(
                 (
@@ -385,21 +455,28 @@ def prepare(
         locations = [(child, operation[-1]) for child, operation in gathers]
         if len(set(locations)) != len(locations):
             raise ValueError("one local barrier cohort cannot bind two logical receivers to the same physical Core")
-    return Plan(
+    plan = Plan(
         _group(publications),
         _group(gathers),
         cursor,
         group_base,
         local_barriers,
         bindings=tuple(bindings),
+        worker=worker,
+        writes=targets,
         kernel_id=kernel_id,
     )
+    uploads.initialize()
+    return plan
 
 
 @dataclass
 class RegionPlan(Plan):
     members: int
     receivers: tuple
+
+    def _arguments(self):
+        return super()._arguments(), self.members, self.receivers
 
     @property
     def region_binding(self):
@@ -418,6 +495,8 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
     group_base=0,
     local_barriers=True,
     kernel_id=120,
+    permit=None,
+    _pending=None,
 ):  # noqa: PLR0913
     """Run the same ordered segment loop over disjoint bounded source regions.
 
@@ -524,8 +603,10 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
             reads.append((region.endpoint, start - region.offset, count))
             writes.append((destination, to, count))
     reject_source_destination_overlaps(reads, writes)
+    targets = _targets(worker, writes, permit)
     if local_barriers and len(set(locations)) != len(locations):
         raise ValueError("logical members cannot share a physical barrier participant")
+    uploads = _pending if _pending is not None else Uploads(worker, memories, device_ids)
     binding = peer_binding.prepare_regions(
         worker,
         regions,
@@ -533,6 +614,7 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
         members=members,
         consumer_devices_by_region=readers,
         source_aliases=source_aliases,
+        _pending=uploads,
         device_ids=devices,
         global_offset=global_offset,
     )
@@ -546,7 +628,7 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
         payload = struct.pack("<8I", 0, members, region.member, 0, source.nbytes, 0, 0, source.nbytes)
         address = memories[source.child].get_base_addr(memory="global") + cursor
         cursor += 64
-        upload(worker, address, payload)
+        uploads.add(upload, address, payload)
         config = address.tensor(shapes=(32,), dtype=DataType.UINT8)
         publications.append(
             (
@@ -567,7 +649,7 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
         child = destination.child
         address = memories[child].get_base_addr(memory="global") + cursor
         cursor += (len(payload) + 63) // 64 * 64
-        upload(worker, address, payload)
+        uploads.add(upload, address, payload)
         config = address.tensor(shapes=(len(payload),), dtype=DataType.UINT8)
         gathers.append(
             (
@@ -581,7 +663,7 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
                 ),
             )
         )
-    return RegionPlan(
+    plan = RegionPlan(
         _group(publications),
         _group(gathers),
         cursor,
@@ -590,11 +672,19 @@ def prepare_regions(  # noqa: PLR0912,PLR0913
         members,
         receivers,
         bindings=(binding,),
+        worker=worker,
+        writes=targets,
+        permit=permit,
         kernel_id=kernel_id,
     )
+    if _pending is None:
+        uploads.initialize()
+    return plan
 
 
-def prepare_strided_rows(worker, sources, destinations, memories, *, rows, width, device_ids, global_offset):
+def prepare_strided_rows(
+    worker, sources, destinations, memories, *, rows, width, device_ids, global_offset, _pending=None
+):
     """Gather one strided source shard per member into contiguous rows."""
     from ..peer_binding import Region  # noqa: PLC0415
 
@@ -612,5 +702,12 @@ def prepare_strided_rows(worker, sources, destinations, memories, *, rows, width
                 spans.append((rank, row * stride, row * width, width))
         receivers.append((rank, dst, dst, spans))
     return prepare_regions(
-        worker, regions, receivers, memories, members=len(receivers), device_ids=device_ids, global_offset=global_offset
+        worker,
+        regions,
+        receivers,
+        memories,
+        members=len(receivers),
+        device_ids=device_ids,
+        global_offset=global_offset,
+        _pending=_pending,
     )

@@ -16,20 +16,25 @@ The default path quantizes the BF16 result to MXFP4 with ties to even.
 The explicit Hadamard path carries a distinct cache basis.
 
 A token has 15 recipients, covering three adjacent columns of five
-Cores on its logical reticle in column-major order. Each recipient
-gathers the BF16 projection for its own token and writes its encoded
-row into the eight-row view at byte 64 of its Q records. The row stride
-is 2176 bytes. Its own row contains 32 contiguous 68-byte records,
-each with 64 packed code bytes followed by four scales. A single-row
-scan view uses stride zero. L20 can assign fewer Q recipients and
-copies only missing rows from the first producer of the token.
+Cores on its logical reticle in column-major order. Each recipient collects
+the missing 128-byte half-heads in order. A local half-head is produced at
+its final offset in the assembled RoPE row. The explicit Hadamard path
+also reserves 8 KiB of stable zero padding. Each receiver writes a single
+2176-byte packet with 32 contiguous 68-byte records. Its scan view uses
+stride zero.
 
 The BF16 hidden state `[8,5120]` and weights `[32,5120]` supply 80
-ordered K64 shards. The weight owner at rank 37 publishes scaled BF16
-`[8,32]`. Each scan recipient gathers 64 bytes for its token, with 16
-bytes per PE. The default delivery reads the 512-byte matrix directly
-from source SRAM, with 1920 bytes read by same-Device consumers and
-5760 bytes by same-domain peer Devices. No Q row moves in this step.
+ordered K64 shards. In the independent cases the owner at rank 37
+publishes scaled BF16 `[8,32]`. The colocated recipient consumes its own
+64-byte row directly. The other 119 recipients read a total logical
+7616 bytes of weights. Each receiver reads its missing projection halves
+and weight row in the same Post task. Two full-die Group barriers cover
+readiness and completion.
+
+A single grouped invocation places 20 Weights, 16 projection and 30
+Post Blocks on each Device. In a full layer, the same projections read
+the live HC and QR operands. Only active Scan roles request Post outputs.
+The Query delivery and Scan barriers cover those cross-Device reads.
 
 ## Observations
 
@@ -40,3 +45,7 @@ RoPE values before quantization. Its heads cover positive and negative
 E2M1 ties, both immediate BF16 neighbors, and an all-zero head.
 The [C2 writeback case](../c2_cache_writeback/tensor-shapes.md) consumes
 the same views with a real retrieval scan.
+
+The replay case compares each original array after the first execution and
+a second invocation without initialization. It then binds the midpoint
+inputs at the same Worker offsets and compares them with a fresh Worker.

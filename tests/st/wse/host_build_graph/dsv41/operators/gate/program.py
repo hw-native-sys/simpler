@@ -7,22 +7,21 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Native reusable compilation/registration interface; Worker ownership stays with the caller."""
+"""Reusable compilation/registration interface; Worker ownership stays with the caller."""
 
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
+from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs, TensorArgType
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common import tensor_transfer
-from ...common.deployment import CORE_LIST_WORDS
-from ...common.exchange import native
-from .kernels.orchestration.deploy import prepare
-
-__all__ = ["Program", "build", "prepare"]
+from ...common.deployment import EXPERT_UP
+from ...common.host_binding import encode_bf16, preparation
+from ...common.tensor_transfer import Endpoint
+from .kernels.orchestration.deploy import prepare as bind
 
 
 class Compiler(KernelCompiler):
@@ -41,32 +40,29 @@ class Compiler(KernelCompiler):
 class Program:
     core: object
     orchestration: bytes
-    exchange: object
-    transfer: object
-    entries: tuple
 
-    def register(self, worker, counts):
-        return {
-            count: worker.register(
-                ChipCallable.build(
-                    signature=[direction for _ in range(count) for direction in (D.INOUT, D.IN, D.IN, D.INOUT)]
-                    + [D.SCALAR] * (5 + CORE_LIST_WORDS),
-                    func_name="aicpu_orchestration_entry",
-                    config_name="aicpu_orchestration_config",
-                    binary=self.orchestration,
-                    children=[(entry, self.core) for entry in self.entries],
-                )
+    @property
+    def children(self):
+        return [(238, self.core)]
+
+    def register(self, worker):
+        return worker.register(
+            ChipCallable.build(
+                signature=[D.INOUT] * 30 + [D.SCALAR] * 128,
+                func_name="aicpu_orchestration_entry",
+                config_name="aicpu_orchestration_config",
+                binary=self.orchestration,
+                children=self.children,
             )
-            for count in sorted(set(counts))
-        }
+        )
 
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_dispatch=True):
+    root = Path(__file__).parent / "kernels"
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = Compiler(platform, recipes_dispatch=recipes_dispatch)
-    root = Path(__file__).parent / "kernels"
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.IN, D.INOUT] + [D.SCALAR] * 4,
+        signature=[D.INOUT] + [D.SCALAR] * 5,
         binary=compiler.compile_incore(
             str(root / "incore/kernel.cpp"),
             core_type="",
@@ -80,7 +76,90 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_dispatch=T
         compiler.compile_orchestration(
             "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=build_dir
         ),
-        native.build(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
-        tensor_transfer.build(platform, build_dir=build_dir, pto_isa_root=pto_isa_root),
-        (38, 39, 139, 40, 41, 42, 43),
     )
+
+
+def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, batch=None):
+    producer = inputs.get("hc_binding")
+    local = inputs.get("xffn", inputs.get("local"))
+    if producer is not None:
+        local = producer["outputs"]["xffn"]
+    if isinstance(local, dict):
+        local = local["endpoints"]
+    if isinstance(local, (tuple, list)) and local and isinstance(local[0], Endpoint):
+        local = tuple(local)
+    else:
+        local = np.frombuffer(encode_bf16(local), "<u2").reshape(8, 5120)
+    values = dict(
+        inputs,
+        xffn=local,
+        weights=np.frombuffer(encode_bf16(np.asarray(inputs["weights"]).T), "<u2").reshape(5120, 384),
+        bias=np.asarray(inputs["bias"], "<f4").reshape(384).tobytes(),
+    )
+    with preparation(worker, batch, producer) as active:
+        return bind(active, values, device_ids, placement, batch is not None)
+
+
+def arguments(binding, child, *, group_ids):
+    if len(group_ids) != 2 or len(set(group_ids)) != 2 or any(g not in range(8) for g in group_ids):
+        raise ValueError("Gate requires two distinct groups")
+    args = TaskArgs()
+    for frame in binding["frames"][30 * child : 30 * child + 30]:
+        args.add_tensor(frame, TensorArgType.INOUT)
+    for value in (
+        child,
+        *binding["device_ids"],
+        group_ids[0] + 8 * group_ids[1],
+        binding["capacity"],
+        binding["external_rows"],
+        *binding["words"],
+    ):
+        args.add_scalar(value)
+    return args
+
+
+def resident_outputs(binding):
+    cap = binding["capacity"]
+    plans = binding["plans"]
+    fields = {"selection": tuple(plans[r].endpoint("selection") for r in binding["scores"][:8])}
+    for name, offset, size in (
+        ("expert_input_q", 0, cap * 5120),
+        ("expert_input_s", cap * 5120, cap * 160),
+        ("slot_count", cap * 5280, 8),
+        ("slot_map", cap * 5280 + 8, cap * 8),
+    ):
+        fields[name] = tuple(
+            p.endpoint("dispatch").slice(offset, size) if "dispatch" in p.sizes else None for p in plans
+        )
+    return fields
+
+
+def output_bindings(worker, binding, *, observe_dispatch=False):
+    if worker is not binding["worker"]:
+        raise ValueError("Gate outputs belong to another Worker")
+    fields = resident_outputs(binding)
+    result = dict(
+        selected=tuple(ep.slice(0, 24) for ep in fields["selection"]),
+        weights=tuple(ep.slice(24, 24) for ep in fields["selection"]),
+    )
+    for slot, members in enumerate(EXPERT_UP):
+        prefix = f"slot{slot}_"
+        result[prefix + "count"] = tuple(fields["slot_count"][r] for r in members)
+        if observe_dispatch:
+            for key in ("expert_input_q", "expert_input_s"):
+                result[prefix + key] = tuple(fields[key][r] for r in members)
+        if slot < 3:
+            result[prefix + "map"] = (fields["slot_map"][members[0]],)
+            pairs = binding["plans"][members[0]].endpoint("pair")
+            for row in range(binding["capacity"]):
+                result[prefix + f"index_{row}"] = (pairs.slice(8 * row, 4),)
+                result[prefix + f"weight_{row}"] = (pairs.slice(8 * row + 4, 4),)
+    return result
+
+
+def launch(worker, program, binding, *, group_ids, config=None):
+    """Submit the four native Device calls once; the caller owns the outer wait."""
+    from ...common.host_binding import launch_grouped  # noqa: PLC0415
+
+    calls = [arguments(binding, child, group_ids=group_ids) for child in range(4)]
+    return launch_grouped(worker, binding["batch"], lambda: program.register(worker), calls, config)

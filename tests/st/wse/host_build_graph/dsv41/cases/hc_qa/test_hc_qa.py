@@ -16,7 +16,9 @@ import pytest
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
+from simpler_setup.tools.wse.memory_capture import dispatch_files
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.mla_prolog.audit import submitted
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
@@ -52,13 +54,23 @@ def test_hc_qa(request, case, tmp_path, native_profile, st_platform, st_device_i
         config = CallConfig()
         config.enable_chip_swimlane = requested_chip_level(request)
         all_values = {}
+        samples = []
         checks = set()
 
         def run(inputs):
-            binding = program.deploy(worker, inputs, device_ids=st_device_ids)
+            binding = program.prepare(worker, inputs, device_ids=st_device_ids)
             for iteration in range(2):
                 config.output_prefix = str(tmp_path / "trace" / str(iteration))
-                program.launch(worker, handle, binding, config).wait(timeout=1800)
+                with submitted("hc", binding):
+                    program.launch(worker, handle, binding, config).wait(timeout=1800)
+                if config.enable_chip_swimlane:
+                    paths = list(dispatch_files(tmp_path / "trace" / str(iteration), "chip_swimlane_records.json"))
+                    assert len(paths) == len(st_device_ids)
+                    for path in paths:
+                        norm, projection = json.loads(path.read_text())["tasks"]
+                        assert norm["block_num"] == projection["block_num"] == 20
+                        assert norm["sync_start"] and projection["sync_start"]
+                        assert not norm["waits"] and norm["task_id"] in projection["waits"]
                 values = {
                     name: {
                         rank: read(worker, endpoint, dtype, shape)
@@ -70,6 +82,7 @@ def test_hc_qa(request, case, tmp_path, native_profile, st_platform, st_device_i
                     for name, owners in values.items():
                         for rank, value in owners.items():
                             assert np.array_equal(value, all_values[name][rank])
+                samples.append(values)
                 all_values.update(values)
             return all_values
 
@@ -77,9 +90,11 @@ def test_hc_qa(request, case, tmp_path, native_profile, st_platform, st_device_i
             checks.add(final_check)
 
         application.example(case, run, compare)
-        for check in checks:
-            errors, count = application.final_checks[check](case, all_values)
-            assert count > 0 and not errors, "\n".join(errors)
+        assert len(samples) == 2 and checks == {"hc_qa_precision", "mx_panels"}
+        for sample in samples:
+            for check in sorted(checks):
+                errors, count = application.final_checks[check](case, sample)
+                assert count > 0 and not errors, "\n".join(errors)
         (tmp_path / "validation.json").write_text(
             json.dumps(dict(case=case, repetitions=2, checks=sorted(checks)), indent=2)
         )

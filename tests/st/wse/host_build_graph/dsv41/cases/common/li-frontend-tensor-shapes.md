@@ -9,7 +9,7 @@ operators with their own placement and live cache bindings.
 
 The QA normalization entry publishes 80 source shards,
 each E4M3[1,128]+E8M0[1,4], forming [8,1280]+[8,40]. Q consumes them directly. See the [input contract](../q/tensor-shapes.md#qr-and-projection)
-and [real-producer composition](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/qa_norm_indexer_q/tensor-shapes.md).
+and [real-producer composition](../qa_norm/token0/tensor-shapes.md).
 
 Let Q be query_count (1..8), R be qr_width (128 or 1280), H be heads (1..32),
 D=128 and N=H*D. `cases/q/golden.py` creates seeded logical inputs. Numerical

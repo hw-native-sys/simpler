@@ -9,8 +9,28 @@
 
 """Host-only native Tensor collection; no source math."""
 
+import struct
+from unittest.mock import patch
+
 import numpy as np
 from simpler.task_interface import ArgDirection as D
+
+from ...common.exchange.native import upload
+from ...common.fixed_global_regions import native_span
+from ...common.tensor_transfer import Endpoint
+
+
+def check_cache_readers(worker, regions):
+    """The participating writer must reject both boundaries before copy_to."""
+    with patch.object(worker, "copy_to", side_effect=AssertionError("write reached a held cache")):
+        for address, size in regions:
+            for target in (address, address + (size - 1)):
+                try:
+                    upload(worker, target, b"\x01")
+                except ValueError as error:
+                    assert "reader" in str(error)
+                else:
+                    raise AssertionError("write admitted during cache read")
 
 
 def check_registration(chip, *, chip_args, core_args):
@@ -25,24 +45,204 @@ def check_registration(chip, *, chip_args, core_args):
 def check_retrieval_registration(scan):
     # Arena, Q, weights, split pages and candidate header.
     block = [D.INOUT] + [D.IN] * 4
-    peers = [D.IN] * 4
     check_registration(
         scan,
-        chip_args=block * 30 + peers + [D.SCALAR] * 3,
-        core_args=block + peers + [D.SCALAR],
+        chip_args=block * 30 + [D.SCALAR] * 3,
+        core_args=block + [D.SCALAR],
     )
 
 
-def read(worker, endpoint, dtype, shape):
+def read(worker, endpoint, dtype, shape, *, capture=None):
     host = worker.create_buffer(endpoint.nbytes)
     try:
         worker.copy_from(host, endpoint.address)
         raw = bytes(host.host_view())
     finally:
         worker.release_buffer(host)
+    if capture is not None:
+        capture.append(raw)
     if dtype == "bf16":
         return (np.frombuffer(raw, "<u2").astype("<u4") << 16).view("<f4").reshape(shape)
     return np.frombuffer(raw, dtype).copy().reshape(shape)
+
+
+def verify_scan_sources(worker, scan, replicas=None):
+    """Read the actual K/S endpoint tables. A nonlocal read must resolve to the same complete producer pair."""
+    count = 0
+    for key, arena in scan.arenas.items():
+        prefix = read(worker, arena.slice(0, 16), "<u4", (4,))
+        assert tuple(prefix[:2]) == key
+        active = int(prefix[2]) & 1
+        assert bool(active) == (key in scan.cache_sources)
+        if not active:
+            continue
+        control = read(worker, arena.slice(0, 128), "<u4", (32,))
+        offset = int(control[13])
+        assert int(control[6]) > 0 and offset % 8 == 0
+        raw = read(worker, arena.slice(offset, 80), "u1", (80,)).tobytes()
+        pair = scan.cache_sources[key]
+        assert len(pair) == 2 and (pair[0].child, pair[0].core) == (pair[1].child, pair[1].core)
+        for i, name in enumerate(("split_k", "split_s")):
+            source = pair[i]
+            assert struct.unpack_from("<QQQIIII", raw, 40 * i) == (
+                source.base,
+                0,
+                source.nbytes,
+                source.device,
+                source.core,
+                1,
+                0,
+            )
+            assert source.nbytes == int(control[11]) * (64 if i == 0 else 4)
+            assert source.contiguous and source.device == scan.device_ids[source.child]
+            if replicas is not None:
+                endpoints = replicas[name]["endpoints"]
+                matches = [
+                    rank
+                    for rank, ep in endpoints.items()
+                    if (ep.address.base, ep.nbytes, ep.device_id, ep.core, ep.address.identity)
+                    == (source.base, source.nbytes, source.device, source.core, source.tensor.buffer.identity)
+                ]
+                assert len(matches) == 1
+                if i == 0:
+                    rank = matches[0]
+                else:
+                    assert rank == matches[0]
+                local = [(ep.child, ep.core) for ep in endpoints.values()]
+                if (arena.child, arena.core) in local:
+                    assert (source.child, source.core) == (arena.child, arena.core)
+            count += 1
+    return count
+
+
+def _ordered_blocks(worker, tensor, arena, visible):
+    address, size = native_span(tensor)
+    home = worker.device_memory(worker_id=arena.child).get_base_addr(coreid=arena.core)
+    assert size == 8196
+    ep = Endpoint(home + (address - home.base), size, arena.child, arena.core, arena.device_id)
+    header = read(worker, ep, "<i4", (2049,))
+    n = int(header[0])
+    assert 0 <= n <= min(2048, (visible + 7) // 8)
+    ids = tuple(map(int, header[1 : 1 + n]))
+    assert len(set(ids)) == n and all(0 <= x < (visible + 7) // 8 for x in ids)
+    return ids
+
+
+def _scan_communication(roles):
+    # A rescan can allocate its entire directory and synchronize all stripes
+    # even when this invocation's ordered candidate header has no entries.
+    for token in range(8):
+        members = [r for r in roles if r["token"] == token]
+        assert sorted(r["stripe"] for r in members) == list(range(15))
+        (merge,) = (r for r in members if r["merge"])
+        senders = [r for r in members if r["summary_sender"]]
+        entries = sum(r["summary_entry"] for r in members)
+        assert all(r["gather_barrier"] == bool(entries) for r in members)
+        assert all(r["summary_entry"] for r in senders)
+        merge.update(
+            summary_receiver=bool(senders),
+            summary_entries=entries,
+            summary_directory_bytes=40 * entries,
+            summary_received_bytes=sum(r["summary_bytes"] for r in senders),
+        )
+
+
+def scan_roles(worker, scan):
+    """Count actual producers separately from launched and communicating Blocks."""
+    roles = []
+    ordered = {}
+    for child, device in enumerate(scan.device_ids):
+        args = scan.task_args[child]
+        block = 0
+        for key, arena in scan.arenas.items():
+            if arena.child != child:
+                continue
+            token, stripe, flags, visible = map(int, read(worker, arena.slice(0, 16), "<u4", (4,)))
+            assert (token, stripe) == key and args.tensor(5 * block) == arena.tensor()
+            if flags & 16:
+                ids = _ordered_blocks(worker, args.tensor(5 * block + 4), arena, visible)
+                assert ordered.setdefault(token, ids) == ids
+            else:
+                ids = range((visible + 7) // 8)
+            span = ids[len(ids) * stripe // 15 : len(ids) * (stripe + 1) // 15]
+            count = sum(min(8, visible - 8 * i) for i in span)
+            if not flags & 16:
+                assert bool(flags & 1) == bool(count)
+            sender = bool(count and not flags & 2)
+            broadcast = bool(flags & 2048)
+            if flags & 8:
+                header_sites = {
+                    (ep.child, ep.core) for (t, _, _), ep in scan.outputs["selection_fa"].items() if t == token
+                }
+                assert len(header_sites) == 10
+                assert broadcast == ((child, arena.core) in header_sites and not flags & 2)
+                assert bool(flags & 4096) == ("cand_pool" in scan.outputs and not flags & 2)
+            payload = 6 * (min(count, 512) + (len(span) if flags & 1024 else 0)) if sender else 0
+            roles.append(
+                dict(
+                    device=device,
+                    core=arena.core,
+                    token=token,
+                    stripe=stripe,
+                    rows=count,
+                    scoring=bool(count),
+                    merge=bool(flags & 2),
+                    root=bool(flags & 4),
+                    remote_cache=bool(count and not flags & 128),
+                    summary_sender=sender,
+                    summary_receiver=False,
+                    summary_entry=bool((flags & 1 or flags & 16 and flags & 32) and not flags & 2),
+                    summary_entries=0,
+                    summary_directory_bytes=0,
+                    summary_bytes=payload,
+                    summary_received_bytes=0,
+                    header_sender=bool(flags & 2 and flags & 64),
+                    header_receiver=bool(flags & 4 and flags & 64),
+                    header_bytes=4 * (1 + min(visible, 512)) if flags & 2 and flags & 64 else 0,
+                    selection_sender=bool(flags & 8 and flags & 2),
+                    selection_receiver=broadcast,
+                    selection_bytes=4 * (1 + min(visible, 512)) if broadcast else 0,
+                    selection_barrier=bool(flags & 8),
+                    control_only=not (count or flags & 6 or broadcast or flags & 4096),
+                    gather_barrier=bool(flags & 32),
+                    header_barrier=bool(flags & 64),
+                )
+            )
+            if "cand_pool" in scan.outputs:
+                roles[-1]["candidate_bytes"] = 4 * (1 + min((visible + 7) // 8, 2048)) if flags & 4096 else 0
+            block += 1
+        assert block == 30
+    _scan_communication(roles)
+    counts = {}
+    for name in (
+        "scoring",
+        "merge",
+        "root",
+        "remote_cache",
+        "summary_sender",
+        "summary_receiver",
+        "summary_entries",
+        "summary_directory_bytes",
+        "summary_bytes",
+        "summary_received_bytes",
+        "selection_sender",
+        "selection_receiver",
+        "selection_bytes",
+        "selection_barrier",
+        "header_bytes",
+        "header_sender",
+        "header_receiver",
+        "control_only",
+        "gather_barrier",
+        "header_barrier",
+        *(("candidate_bytes",) if "cand_pool" in scan.outputs else ()),
+    ):
+        counts[name] = [sum(r[name] for r in roles if r["device"] == device) for device in scan.device_ids]
+    return dict(
+        launched_scan_cores_per_device=[sum(r["device"] == d for r in roles) for d in scan.device_ids],
+        scan_roles_per_device=counts,
+        scan_roles=roles,
+    )
 
 
 def verify_full_scan(worker, scan):
@@ -65,8 +265,9 @@ def verify_full_scan(worker, scan):
         ledger.append(dict(field=name, shape=list(binding["shape"]), owners=tuple(entries), owner_placement=placement))
     return dict(
         cache_ledger=tuple(ledger),
+        actual_cache_endpoints=verify_scan_sources(worker, scan, scan.outputs),
         traffic_ranges=scan.traffic_ranges,
-        active_scan_cores_per_device=[30] * 4,
+        **scan_roles(worker, scan),
     )
 
 

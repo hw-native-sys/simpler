@@ -11,7 +11,6 @@
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.common import tensor_transfer
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.frontend_plan import default_plan
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Edge, Endpoint
@@ -111,5 +110,4 @@ def producer_config(worker, inputs, memories, *, device_ids=(0, 1, 2, 3)):
         )
     # The original validator normalizes an intentionally shuffled producer list.
     source["shards"].reverse()
-    producer = tensor_transfer.prepare(worker, edges, memories, global_offset=0x70000000, device_ids=device_ids)
-    return source, producer, tuple(guards), tuple(frames)
+    return source, tuple(edges), tuple(guards), tuple(frames)

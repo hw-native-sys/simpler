@@ -2,16 +2,14 @@
 
 ## Source contract
 
-Source revision: `7ac79f42060231d9b320d50587ae83337497b235`.
-Original operator: `models/dsv41/operators/sparse_attn/deploy.py`.
-Shared computation: `models/dsv41/common/sparse_attn/{kernel.cpp,sparse_attn_multi.hpp}`.
+See the [Simpler deployment](../../operators/sparse_attn/kernels/orchestration/deploy.py) and [shared computation](../../common/sparse_attn/sparse_attn_multi.hpp).
 
 Eight queries each carry 64 heads of dimension 512. Each query has two 32-head groups,
 each group has five KV owners. By default, logical `(token, half, lane)` maps to physical
 `device_ids[token // 2]`, local Core `6 * lane + 3 * (token % 2) + half`.
 An optional `scope_owners` permutation remaps those Cores within each Device.
 Each Device uses 20 Cores with four PEs; the selected model has 30 Cores per Device.
-Each group root (lane 0) returns BF16 `[32,512]`; reconstructed output is `[16,32,512]`.
+Standalone lane 0 returns BF16 `[32,512]` for each group. Reconstructed output is `[16,32,512]`.
 
 | Case | Window | Cache pool | Selected cache | Seed | Comparison |
 | ---- | ------ | ---------- | -------------- | ---- | ---------- |
@@ -21,14 +19,19 @@ Each group root (lane 0) returns BF16 `[32,512]`; reconstructed output is `[16,3
 
 Window rows store 512 E4M3 codes plus 16 BF16 scales (544 bytes).
 Compressed rows store 256 packed E2M1 bytes plus 32 BF16 scales (320 bytes).
-Standalone attention resolves page indices on the host. The C1 paths and
-`c2_reuse_fa` use [Fetch](../../common/sparse_attn/fetch.cpp) to supply
-lanes 1–4 with local `U8[128,320]` records and one `U32` count each.
-In `l2_c2_full`, attention reads the paged cache directly.
+Host preparation resolves static page indices before H2D. The C1 paths and
+`c2_reuse_fa` use [paired readers](../../operators/sparse_attn/kernels/orchestration/reuse.py)
+to deliver up to 128 records of 320 bytes to each active compressed lane.
+Static window and cache rows are packed in order of first use. Repeated
+positions preserve their original order and reference the same row.
+In [L2](../layers/l2_c2_full/tensor-shapes.md), one primary per active
+segment uses dynamic Scan IDs and the real home-GM pool. An indexed
+transfer shares each read with both halves. The paired lanes decode
+local records. The physical output owner can hold a cache lane.
 
 ## Device storage and arithmetic
 
-Standalone Q is padded BF16 `[128,512]`; the Shared QK reads its first 64 rows.
+The Host packer reads exactly 32 heads per half and packs BF16 `[64,512]` for Shared QK.
 PE p owns eight real heads at rows `16*p..16*p+7`; the remaining eight rows are zero.
 A compact chained Q `[32,512]` is packed with device PTO loads/stores into private Q storage.
 
@@ -51,19 +54,28 @@ four 128-byte batches per head, or 32 stores per PE and 8,192 per layer
 at Top-512. The last batch stores only its live rows. Batching reduces
 the store count while the score payload remains 4 KiB per PE.
 
-The private workspace occupies 467840 bytes per participating Core. Query, sink, positions,
-window, records and lengths are separately bound ordinary device Tensors. Workspace metadata
-contains binding flags, dimensions, record counts and the KV layout. Input and workspace owners
-must remain alive through grouped completion; buffers cannot be reused while attention runs.
+The common arithmetic workspace occupies 328384 bytes through the end
+of decoded KV. The output owner needs another 32768 bytes for gathered
+numerators and 32768 bytes for BF16 output at byte 361152. Its workspace
+therefore ends at byte 393920. Each role appends a 128-byte sink and,
+where the valid positions are static, a 512-byte FP32 mask. Window lanes
+also retain visibility and any remote row list. Active primaries have
+two 40-byte Endpoints. Reuse inputs append the actual record capacity
+and a four-byte count where the selection length is dynamic. L2 temporary
+records and remote IDs occupy disjoint slices of the partial-output area
+before PV. A Block join after decoding protects the subsequent reuse.
+Keep input and workspace ownership until every consumer completes.
 
-Four full-PE Groups (IDs 0..3) on each Device retain logical five-Core rank order.
-Merging four PE lane barriers into one 20-member native Group keeps compatible barrier sequences;
-root-only arithmetic never skips the next rendezvous. No cross-Device payload transport is required.
+One Group spans all four PEs on the 20 participating Cores per Device.
+The local five-Core peer tables preserve each cohort's logical rank order.
+All members execute the same barriers, including ranks without root-only arithmetic.
+The reduction stays within each Device. A completed selection root can reside on another Device.
 
 ## Entry selection and precision
 
-The standalone program binds child ID 1. Chained calls bind ID 134.
-Both entries use online softmax. For each head, rank i takes the maximum
+The standalone and MLA entries launch kernel 134 with preinitialized SRAM controls.
+Paged inputs use the same kernel after decoding the four local fields and the shared home view.
+The kernel uses online softmax. For each head, rank i takes the maximum
 of the sink and the scores on ranks 0 through i. It rounds the exponentials
 relative to that peak to BF16 before PV. The denominator uses the FP32
 exponentials of valid positions. Each rank sums eight interleaved columns,

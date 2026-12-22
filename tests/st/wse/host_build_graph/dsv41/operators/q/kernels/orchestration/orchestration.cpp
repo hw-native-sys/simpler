@@ -8,26 +8,29 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "../../../../common/core_placement.h"
-#include <vector>
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &a) {
-    return {.expected_arg_count = 2 * a.scalar<unsigned>(0) + 3 + dsv41::CoreListWords};
+#include "deploy.h"
+#include "../../../qa_norm/kernels/orchestration/deploy.h"
+#include "../../../../common/indexer_runtime.h"
+
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
+    return {.expected_arg_count = dsv41::indexer::RootWindows};
 }
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
-    const dsv41::CoreList cores(a, 3);
-    const unsigned count = a.scalar<unsigned>(0), stage = a.scalar<unsigned>(1);
-    if (!count || count > 30) __builtin_trap();
-    std::vector<CoreTaskArgs> blocks(count);
-    WseLaunchSpec launch;
-    launch.thread_num = 4;
-    for (unsigned block = 0; block < count; ++block) {
-        blocks[block].add_inout(a.tensor(2 * block).ref());
-        blocks[block].add_input(a.tensor(2 * block + 1).ref());
-        blocks[block].add_scalar(stage);
-        launch.placement.emplace_back(cores.core_at(block));
-        launch.block_args.push_back(&blocks[block]);
-    }
-    CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(count);
-    rt_submit_wse_task(a.scalar<unsigned>(2), invocation, launch);
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
+    using namespace dsv41;
+    indexer::validate(root);
+    orchestration::Composition graph;
+    auto qa = index_bindings::qa(root);
+    orchestration::Tasks ready;
+    if (qa->value.tensor_count()) ready = graph.call(qa->value, qa_norm::deploy);
+    auto source = index_bindings::producer(root);
+    ready = indexer_exchange::deploy(graph, source->value, ready);
+    auto input = index_bindings::qr(root);
+    auto projected = index_bindings::qb(root);
+    auto rope = index_bindings::rope(root);
+    auto post = index_bindings::post(root);
+    auto latent = index_bindings::latent(root);
+    auto weight = index_bindings::weight(root);
+    q::deploy(
+        graph, q::Route{input->value, projected->value, rope->value, post->value, latent->value, weight->value}, ready
+    );
 }

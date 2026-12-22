@@ -4,14 +4,11 @@ The source deployment uses 4 reticles × 30 Cores, with 4 PEs per Core. Each ent
 
 ## Task completion
 
-Kernel-lib `7ac79f42060231d9b320d50587ae83337497b235` uses
-`dsv41_task_barrier` (139) to join PE0 across the source scope after each
-Core has joined its producer PEs. In native HBG, all four Devices submit
-one grouped producer. Within a Run, each reader uses `TaskArgs.add_dep`
-on that group's completion. Across Runs, `RunHandle.wait()` finishes the
-producer and its cleanup before the consumer binds storage. Device-local
-Group IDs remain independent. Source 139 has no device payload or native
-child registration. Native Gate child 139 is unrelated.
+Within a Simpler Run, a consumer of another grouped dispatch uses
+`TaskArgs.add_dep` on its completion. Inside a native graph, use
+`set_dependencies` for local ordering and Group rendezvous for remote
+visibility and final consumption. Independent Runs must establish
+producer completion before consumers access the same storage.
 
 With synchronization recording enabled, [task_barrier.py](task_barrier.py)
 checks physical participants and paired kernel end and begin events across
@@ -24,9 +21,42 @@ The deployment's explicit dependencies provide the ordering guarantee.
 use the same [Retrieval operator](../../operators/retrieval/kernels/orchestration/deploy.py).
 Three packed words per Device map the 30 logical blocks to physical Cores.
 Both the launch placement and the 15-Core synchronization groups use this map.
-Each stripe stores 16 U32 byte offsets at `PREFIX = 256` in its SRAM workspace.
-The root uses adjacent offsets to determine each of the 15 summary widths
-for `gather_rows`. The next field begins at byte 320.
+One K138 invocation uses 30 groups of five Tensors followed by three
+scalars. Each Block binds its byte arena for in-place updates and reads
+Q bytes, BF16 weights, U32 split pages and an I32 candidate view.
+The low bit of the Block scalar selects the token's 60-PE Group.
+In the L2 graph the remaining bits encode Group 4 for cache publication
+and final consumption. Independent calls leave these bits clear.
+Only a scoring stripe reads Q and weights in this graph. Other stripes
+use the local control word for the unused input slots. Dense C2 participants
+with no work use only a 16-byte control record. Other roles have 128
+bytes of control and a role-specific allocation. Each active stripe
+has an 80-byte pair of K and scale Endpoints.
+
+For dense Scan, let `v` be the visible position count and
+`B = ceil(v/8)`. Stripe `s` handles blocks from `floor(B*s/15)` through
+`floor(B*(s+1)/15)-1`. Its summary contains at most 512 I32 position IDs
+and the corresponding BF16 scores. The merger writes its local contribution
+directly and gathers nonempty remote contributions in stripe order.
+When the merger differs from the public owner, only the valid header
+prefix returns to the owner. Dense C2 keeps a preinitialized -1 tail.
+C1 retains a complete 2,052-byte I32 header at each of ten attention
+receivers, including its original root. K138 transfers only the bounded
+prefix. The unused tail is initialized once with -1. Candidate rescoring
+determines valid summary lengths from the actual input header on the
+device. The candidate count and 2,048-entry capacity remain observable
+at each of the 15 Cores of that query.
+
+The [L2 graph](../layers/l2_c2_full/tensor-shapes.md) connects the
+local K138 completion to paged K134 with an explicit TaskId dependency.
+Only the primary owner of a nonempty cache segment reads its selected IDs.
+
+For a Host pool, the ordered U32 `table` supplies the page numbers.
+Optional `page_bindings` assign the final SRAM locations at all 80
+receivers. Initialization writes only each active primary's required
+prefix, even if the same storage was used for an earlier table.
+Replay reads these protected prefixes without an upload. An L20 resident
+pool already has verified prefixes and shares them with L24 and L25.
 
 ## Standalone operators
 
@@ -56,27 +86,27 @@ for `gather_rows`. The next field begins at byte 320.
 
 ## Representative source layers and LM Head
 
-- [l0_swa](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l0_swa/tensor-shapes.md)
-- [l20_c1_full](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l20_c1_full/tensor-shapes.md)
-- [l24_c1_reindex](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l24_c1_reindex/tensor-shapes.md)
-- [l25_c1_reuse](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l25_c1_reuse/tensor-shapes.md)
-- [l2_c2_full](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l2_c2_full/tensor-shapes.md)
-- [l3_c2_reuse](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/l3_c2_reuse/tensor-shapes.md)
-- [lm_head](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/layers/lm_head/tensor-shapes.md)
+- [l0_swa](../layers/l0_swa/tensor-shapes.md)
+- [l20_c1_full](../layers/l20_c1_full/tensor-shapes.md)
+- [l24_c1_reindex](../layers/l24_c1_reindex/tensor-shapes.md)
+- [l25_c1_reuse](../layers/l25_c1_reuse/tensor-shapes.md)
+- [l2_c2_full](../layers/l2_c2_full/tensor-shapes.md)
+- [l3_c2_reuse](../layers/l3_c2_reuse/tensor-shapes.md)
+- [lm_head](../layers/lm_head/tensor-shapes.md)
 
 ## Additional source scenarios
 
 - [Indexer Q and Weights](../indexer_qw/tensor-shapes.md)
 - [Resident LI chain](../li_chain/tensor-shapes.md)
 
-- [c1_cache_writeback](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c1_cache_writeback/tensor-shapes.md)
-- [c1_candidate_capacity](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c1_candidate_capacity/tensor-shapes.md)
-- [c1_reindex_history](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c1_reindex_history/tensor-shapes.md)
-- [c2_cache_writeback](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c2_cache_writeback/tensor-shapes.md)
-- [c2_compressor_two_batches](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c2_compressor_two_batches/tensor-shapes.md)
-- [c2_cross_page_top512](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/c2_cross_page_top512/tensor-shapes.md)
-- [expert_skew_empty](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/expert_skew_empty/tensor-shapes.md)
-- [wo_mx32_boundary](https://github.com/zhusy54/wse-kernel-lib/blob/7ac79f42060231d9b320d50587ae83337497b235/examples/dsv41/cases/wo_mx32_boundary/tensor-shapes.md)
+- [c1_cache_writeback](../c1_cache_writeback/tensor-shapes.md)
+- [c1_candidate_capacity](../c1_candidate_capacity/tensor-shapes.md)
+- [c1_reindex_history](../layers/l24_c1_reindex/tensor-shapes.md)
+- [c2_cache_writeback](../c2_cache_writeback/tensor-shapes.md)
+- [c2_compressor_two_batches](../c2_compressor/tensor-shapes.md)
+- [c2_cross_page_top512](../c2_retrieval/tensor-shapes.md)
+- [expert_skew_empty](../ffn/tensor-shapes.md)
+- [wo_mx32_boundary](../wo_projection/tensor-shapes.md)
 
 ## Coordinates, encoding and runtime addresses
 
@@ -114,4 +144,4 @@ published GM interval. Wait for all readers before reusing their input.
 
 ## Single-entry expert fusion
 
-Six backbone layers use models/dsv41/operators/ffn with sole entry ffn_entry. Up directly reuses the public 24/24/24/36 member lists, matching Gate; routed experts have 96 columns per Core, and the shared expert has 64 columns per Core and spans reticles. Down has logical Cores 0–79 each compute three routed experts, with 64 columns per expert per Core; Cores 80–119 compute the shared expert, with 128 columns per Core. Gate/Up, activation and quantization remain Tile-resident; communication reuses platform interfaces. All four stage synchronizations cover 480 PEs. Input/output dtypes, shapes and root Cores remain unchanged; internal offsets match the new contract routed80-shared40-fp32-v5. See [FFN tensor contract](../ffn/tensor-shapes.md).
+The six backbone layers reuse the [FFN deployment](../../operators/ffn/kernels/orchestration/deploy.h). Up directly reuses the public 24/24/24/36 member lists, matching Gate; routed experts have 96 columns per Core, and the shared expert has 64 columns per Core and spans reticles. Down has logical Cores 0–79 each compute three routed experts, with 64 columns per expert per Core; Cores 80–119 compute the shared expert, with 128 columns per Core. Gate/Up, activation and quantization remain Tile-resident; communication reuses platform interfaces. All four stage synchronizations cover 480 PEs. Input/output dtypes, shapes and root Cores remain unchanged; internal offsets match the new contract routed80-shared40-fp32-v5. See [FFN tensor contract](../ffn/tensor-shapes.md).

@@ -37,7 +37,8 @@ struct QueryTile {
 };
 
 // The caller pads each K block to 128 tokens and reuses Q for the whole stripe.
-inline void compute_scores(__bf16 *scores, QueryTile &q, uint8_t *k_payload, uint8_t *k_scale, unsigned pe) {
+inline void
+compute_scores(__bf16 *scores, QueryTile &q, uint8_t *k_payload, uint8_t *k_scale, unsigned pe, unsigned rows) {
     using Head = CubeAccumulatorM32<float, 32, 1>;
     SharedTile<SharedMatrixLeft<__fp4_e2m1x2, 128, 128>> key_payload;
     SharedTile<SharedMatrixLeft<__fp8_e8m0, 128, 32, 128, 4>> key_scales;
@@ -60,7 +61,15 @@ inline void compute_scores(__bf16 *scores, QueryTile &q, uint8_t *k_payload, uin
         TSHUF(weight, q.weights, controls, 3ull | (4ull << 8));
         TFMA(weighted_scores, positive, weight, weighted_scores);
     }
+    if (rows <= pe * 32) return;
+    const unsigned valid = rows - pe * 32;
     global_tensor<__bf16, RowMajor<32, 1>> score_output(scores + pe * 32);
-    TSTORE(score_output, weighted_scores);
+    if (valid >= 32) {
+        TSTORE(score_output, weighted_scores);
+    } else {
+        VecTileM32<__bf16, 32, 2, DYNAMIC, 1> tail(valid);
+        TMOV(tail, weighted_scores);
+        TSTORE(score_output, tail);
+    }
 }
 }  // namespace dsv41_qli_topk

@@ -15,13 +15,20 @@ from simpler import Worker
 from simpler.task_interface import CallConfig, DataType
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import headers
+from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import (
+    check_rebind,
+    check_reuse,
+    invoke,
+    measure_initialization,
+    poison_records,
+)
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.index_scan_inputs import SELECTION
-from tests.st.wse.host_build_graph.dsv41.common.sparse_attn.fetch import build_program, fetch_attention
 from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, CORES_PER_DEVICE, FA_GROUPS, LI_GROUPS
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn import program as attention_program
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
-from . import application
+from . import application, golden
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -57,7 +64,7 @@ def test_c2_reuse_fa(request, case, remap, tmp_path, st_platform, st_device_ids,
     assert native_profile["hardware"]["pe_per_core"] == 4
     devices = tuple(st_device_ids)
     assert len(devices) == 4
-    program = build_program(tmp_path / "build", gather=True)
+    program = attention_program.build_reuse(tmp_path / "build")
     worker = Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
     )
@@ -85,9 +92,9 @@ def test_c2_reuse_fa(request, case, remap, tmp_path, st_platform, st_device_ids,
                 )
                 roots = tuple(group[-1] for group in LI_GROUPS[2:] + LI_GROUPS[:2])
                 inputs = dict(inputs, roots=roots, scope_owners=owners)
-            options = dict(device_ids=devices, gather=True)
+            options = dict(device_ids=devices)
             with monkeypatch.context() as guard:
-                guard.setattr(worker, "copy_to", reject_write)
+                guard.setattr(Worker, "copy_to", reject_write)
                 slots = len(inputs["pool"])
                 windows = [worker.device_memory(worker_id=i).get_base_addr(memory="global") for i in range(4)]
                 pool_views = tuple(base.tensor(shapes=(slots, 320), dtype=DataType.UINT8) for base in windows)
@@ -104,43 +111,38 @@ def test_c2_reuse_fa(request, case, remap, tmp_path, st_platform, st_device_ids,
                     dict(pool_binding=pool_views[::-1], pool_slots=slots),
                 ):
                     with pytest.raises(ValueError):
-                        fetch_attention(worker, dict(inputs, **bad), **options)
+                        attention_program.prepare(worker, dict(inputs, **bad), **options)
 
-            deployment = fetch_attention(worker, inputs, **options)
-            handles = program.register(worker, deployment)
+            with measure_initialization(tmp_path / "preparation", pool=True):
+                deployment = attention_program.prepare(worker, inputs, **options)
+            handle = worker.register(program)
             expected = headers(inputs["ids"], SELECTION - 1)
             owners = inputs.get("scope_owners", range(CORES))
-            assert len(deployment.endpoints) == sum(len(group) for group in FA_GROUPS)
+            assert len(deployment["endpoints"]) == sum(len(group) for group in FA_GROUPS)
             previous = None
             for generation in range(2):
-                if generation:
-                    # Clear the first delivery so a missed gather cannot pass on stale headers.
-                    for fields in deployment.endpoints.values():
-                        upload(worker, fields["selection"].address, bytes(fields["selection"].nbytes))
+                poison_records(worker, deployment, upload)
                 config = CallConfig()
                 config.enable_chip_swimlane = requested_chip_level(request)
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
-                def launch(orch, _args, _config):
-                    deployment.launch(orch, handles, config)
-
-                worker.submit(launch).wait(timeout=1800)
-                for (token, half, lane), fields in deployment.endpoints.items():
-                    endpoint = fields["selection"]
-                    owner = owners[FA_GROUPS[2 * token + half][lane]]
-                    assert (endpoint.child, endpoint.core) == divmod(owner, CORES_PER_DEVICE)
-                    if case == "full_640":
-                        assert endpoint.child != owners[roots[token]] // CORES_PER_DEVICE
-                    header = read(worker, endpoint.address, expected[token].shape, "u1")
-                    np.testing.assert_array_equal(header, expected[token])
-                    if lane:
-                        ids = inputs["ids"][token][128 * (lane - 1) : 128 * lane]
-                        count = read(worker, fields["count"].address, (1,), "<u4")[0]
-                        assert count == len(ids)
-                        if count:
-                            slots = 128 * inputs["table"][ids // 128] + ids % 128
-                            rows = read(worker, fields["records"].address, (len(ids), 320), "u1")
-                            np.testing.assert_array_equal(rows, inputs["pool"][slots])
+                submitted = invoke(
+                    worker,
+                    lambda: attention_program.launch(worker, handle, deployment, config),
+                    config,
+                    devices,
+                    (134,),
+                    timeout=1800,
+                )
+                check_reuse(worker, deployment, submitted, inputs, inputs["ids"])
+                if case == "full_640":
+                    for token, root in enumerate(roots):
+                        fields = deployment["endpoints"][token, 0, 1]
+                        endpoint = fields["selection"]
+                        assert (endpoint.child, endpoint.core) == divmod(owners[root], CORES_PER_DEVICE)
+                        assert endpoint.child != token // 2
+                        header = read(worker, endpoint.address, expected[token].shape, "u1")
+                        np.testing.assert_array_equal(header, expected[token])
                 bits = np.stack(
                     [read(worker, endpoint.address, (32, 512), "<u2") for endpoint in deployment.output_endpoints]
                 )
@@ -148,6 +150,8 @@ def test_c2_reuse_fa(request, case, remap, tmp_path, st_platform, st_device_ids,
                 if previous is not None:
                     np.testing.assert_array_equal(actual, previous)
                 previous = actual.copy()
+            worker.unregister(handle)
+            deployment["batch"].close()
             return dict(attention=actual)
 
         def compare(actual, expected, *, atol=0, rtol=0, max_nrms=None):
@@ -164,3 +168,15 @@ def test_c2_reuse_fa(request, case, remap, tmp_path, st_platform, st_device_ids,
         application.example(case, run, compare)
     finally:
         worker.close()
+
+
+def test_c2_reuse_rebind(request, tmp_path, st_platform, st_device_ids, native_profile):
+    assert native_profile["hardware"]["core_count"] == 30
+    check_rebind(
+        golden.make_inputs("fixed_batch"),
+        golden.reference,
+        st_platform,
+        tuple(reversed(st_device_ids)),
+        tmp_path,
+        requested_chip_level(request),
+    )

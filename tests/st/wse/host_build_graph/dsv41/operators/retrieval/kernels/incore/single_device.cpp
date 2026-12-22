@@ -48,7 +48,7 @@ extern "C" void kernel_entry(int64_t *args) {
         const peer::Group scale_group{reinterpret_cast<uint8_t *>(scale_base), scales.nbytes(), 0, 1, &scale_base};
         retrieval::scan(
             block, barrier, stripe, arena, arena + query, reinterpret_cast<const __bf16 *>(arena + weight),
-            reinterpret_cast<uint32_t *>(arena + pages), key_group, scale_group, nullptr
+            reinterpret_cast<uint32_t *>(arena + pages), key_group, scale_group
         );
     });
 }

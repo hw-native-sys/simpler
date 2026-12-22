@@ -7,10 +7,18 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Native compilation and public deployment of the source L0 SWA layer."""
+"""Compile and launch the shared L0 input and output deployment subgraphs."""
 
+from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
+from simpler.task_interface import CallConfig
+
+from ...common.deployment import require_die
+from ...common.host_binding import preparation, validate
+from ...common.orchestration.native_arguments import NativeBindings
+from ...common.tensor_transfer import Endpoint
 from ...operators.engram import program as engram_program
 from ...operators.ffn import program as ffn_program
 from ...operators.gate import program as gate_program
@@ -19,15 +27,121 @@ from ...operators.mla_prolog import program as mla_program
 from ...operators.sparse_attn import program as attention
 from ...operators.wo_input import program as input_program
 from ...operators.wo_projection import program as projection_program
-from .kernels.orchestration.deploy import create_binding, deploy, input_window, output_ffn
+from ..retirement import Calls, deployment
+from ..sources import ENGRAM_LAYERS
+from .kernels.orchestration import deploy as binding_api
+from .kernels.orchestration.deploy import (
+    FRONT_GROUPS,
+    output_bindings,
+    validate_stage_placements,
+)
 
-__all__ = ["build", "build_backbone", "create_binding", "deploy", "input_window", "output_ffn"]
+HERE = Path(__file__).parent
+__all__ = [
+    "build",
+    "build_backbone",
+    "create_binding",
+    "compile_children",
+    "checked_children",
+    "prepare",
+    "compile",
+    "launch",
+    "deploy",
+    "input_window",
+    "output_ffn",
+]
+
+
+@dataclass
+class Binding:
+    worker: object
+    device_ids: tuple
+    config: object
+    built: object
+    build_dir: Path
+    pto_isa_root: object
+    bindings: object
+    batch: object = None
+    stages: dict = field(default_factory=dict)
+    outputs: dict = field(default_factory=dict)
+    runs: list = field(default_factory=list)
+    capture_prefix: str = ""
+    stage_placements: dict = field(default_factory=dict)
+
+    calls: Calls = field(init=False, repr=False)
+
+    def __post_init__(self):
+        self.calls = Calls(self.worker)
+
+    def config_for(self, name):
+        return stage_config(self, name)
+
+    def complete(self, run, *, registrations=(), retry_timeout=False):
+        return complete(self, run, registrations=registrations, retry_timeout=retry_timeout)
+
+    @property
+    def completion(self):
+        return self.runs[-1]
+
+
+@dataclass(kw_only=True)
+class MixedBinding(Binding):
+    """External cache and selection records use fixed GM and SRAM offsets."""
+
+    next_global_offset: int
+    stage_offsets: dict = field(default_factory=dict)
+
+    def offset(self, name, default=None):
+        value = self.stage_offsets.get(name, default)
+        if type(value) is not int or value < 0 or value % 512:
+            raise ValueError(f"{name}: stage base must be a nonnegative 512-byte SRAM offset")
+        return value
+
+
+def create_binding(
+    worker,
+    *,
+    built,
+    build_dir,
+    device_ids=(0, 1, 2, 3),
+    global_offset=None,
+    config=None,
+    pto_isa_root=None,
+    stage_offsets=None,
+    stage_placements=None,
+):
+    devices = tuple(device_ids)
+    config = config or CallConfig()
+    placements = validate_stage_placements(stage_placements)
+    fields = dict(
+        worker=worker,
+        device_ids=devices,
+        config=config,
+        built=built,
+        build_dir=Path(build_dir),
+        pto_isa_root=pto_isa_root,
+        bindings=NativeBindings(worker, devices),
+        capture_prefix=config.output_prefix,
+        stage_placements=placements,
+    )
+    if global_offset is None:
+        return Binding(**fields)
+    offsets = {} if stage_offsets is None else dict(stage_offsets)
+    if any(type(value) is not int or value < 0 or value % 512 for value in offsets.values()):
+        raise ValueError("stage bases must be nonnegative 512-byte SRAM offsets")
+    return MixedBinding(**fields, next_global_offset=global_offset, stage_offsets=offsets)
+
+
+@dataclass(frozen=True)
+class Build:
+    platform: str
+    build_dir: Path
+    pto_isa_root: object = None
+    options: dict = field(default_factory=dict)
 
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None, **kwargs):
-    programs = build_backbone(platform, build_dir=build_dir, pto_isa_root=pto_isa_root, **kwargs)
-    programs["swa"] = attention.build_program(Path(build_dir) / "swa", pto_isa_root=pto_isa_root)
-    return programs
+    return Build(platform, Path(build_dir), pto_isa_root, dict(kwargs))
 
 
 def build_backbone(
@@ -40,19 +154,434 @@ def build_backbone(
     recipes_bf16=False,
     compensated_projection=False,
 ):
-    root = Path(build_dir)
-    root.mkdir(parents=True, exist_ok=True)
-    programs = {}
+    """Describe the shared subgraphs and prepare the optional Combine program."""
+    descriptor = build(
+        platform,
+        build_dir=build_dir,
+        pto_isa_root=pto_isa_root,
+        publish_layer_output=publish_layer_output,
+        recipes_dispatch=recipes_dispatch,
+        recipes_bf16=recipes_bf16,
+        compensated_projection=compensated_projection,
+    )
+    return {"_layer": descriptor}
+
+
+def _descriptor(built):
+    if isinstance(built, Build):
+        return built
+    return built["_layer"]
+
+
+def wo_weights(root):
+    root = Path(root)
+    return dict(
+        wa=np.memmap(root / "D99/w_nz.bin", mode="r", dtype="u1", shape=(8, 32, 4096, 32)),
+        sa=np.memmap(root / "D99/w_scale.bin", mode="r", dtype="u1", shape=(8, 64, 1024, 2)),
+        wb=np.memmap(root / "D102/w_nz.bin", mode="r", dtype="u1", shape=(160, 8192, 32)),
+        sb=np.memmap(root / "D102/w_scale.bin", mode="r", dtype="u1", shape=(128, 5120, 2)),
+    )
+
+
+def prepare_input_window(
+    binding, inputs, *, window_rms_epsilon=1e-20, group_ids=FRONT_GROUPS, query_cores=None, kv_cores=None
+):
+    if inputs["options"].get("input_layout", "sharded") != "sharded":
+        raise ValueError("hc_qa supports only the sharded input layout on the 120-core runtime")
+    has_engram = inputs["options"].get("layer") in ENGRAM_LAYERS
+    active = has_engram and engram_program.active(inputs["engram"])
+    front = mla_program.prepare(
+        binding.worker,
+        inputs,
+        device_ids=binding.device_ids,
+        batch=binding.batch,
+        pending_x=active,
+        group_ids=group_ids,
+        query_cores=query_cores,
+        kv_cores=kv_cores,
+        rms_epsilon=1e-20,
+        window_rms_epsilon=window_rms_epsilon,
+    )
+    if has_engram:
+        x = (inputs.get("resident") or {}).get("x", inputs["front"][0][0])
+        stage = engram_program.prepare_layer(
+            binding.batch, dict(inputs["engram"], x=x), front["hc"], group_id=group_ids[0]
+        )
+        binding.stages["engram"] = stage
+        binding.outputs["engram_y"] = stage.outputs["y"]
+        if active:
+            binding.bindings.add("engram", stage.arguments)
+    binding.stages["front"] = front
+    return front
+
+
+def prepare_output_ffn(binding, inputs, front, attention, *, wo_input_placement=None, hc_inputs=None):
+    """Reserve the shared output chain from pending or completed native inputs."""
+    worker, devices, stages = binding.worker, binding.device_ids, binding.stages
+    options = inputs["options"]
+    rotation = front["outputs"]["rotation"]
+    packed = stages["wo_input"] = input_program.prepare(
+        worker,
+        dict(attention=attention, rotation=rotation),
+        placement=binding.stage_placements.get("wo_input", wo_input_placement),
+        device_ids=devices,
+        batch=binding.batch,
+    )
+    projected = stages["wo_projection"] = projection_program.prepare(
+        worker,
+        wo_weights(options["capture_root"]),
+        placement=binding.stage_placements.get("wo_projection"),
+        device_ids=devices,
+        batch=binding.batch,
+        pending=packed,
+    )
+    if hc_inputs is None:
+        hc_inputs = dict(front_frames=dict(front["hc_frames"], windows=front["hc"]["allocations"]))
+    mixed = stages["hc_ffn"] = hc_program.prepare(
+        worker,
+        dict(hc_inputs, projection=projected, native_root=options["native_root"]),
+        placement=binding.stage_placements.get("hc_ffn"),
+        device_ids=devices,
+        batch=binding.batch,
+        front_offsets=(front["front_offsets"]["residual"], front["front_offsets"]["coefficients"]),
+    )
+    routed = stages["gate"] = gate_program.prepare(
+        worker,
+        dict(
+            hc_binding=mixed,
+            weights=inputs["gate"][0],
+            bias=inputs["gate"][1],
+            external_mx=inputs["ep_mx"],
+            options=options,
+        ),
+        placement=binding.stage_placements.get("gate"),
+        device_ids=devices,
+        batch=binding.batch,
+    )
+    outputs = stages["ffn"] = ffn_program.prepare(
+        worker,
+        dict(
+            gate=routed,
+            expert_weights=inputs["expert_weights"],
+            keep_down_shards=inputs.get("publish_layer_output", False),
+            options=dict(seed=options.get("expert_seed", 41112)),
+        ),
+        capacity=routed["capacity"],
+        placement=binding.stage_placements.get("ffn"),
+        device_ids=devices,
+        batch=binding.batch,
+    )
+    if inputs.get("publish_layer_output", False):
+        routes = gate_program.resident_outputs(routed)
+        routes["selection_replicas"] = tuple(routed["plans"][rank].endpoint("selected") for rank in (0, 30, 60))
+        combined = stages["combine"] = ffn_program.prepare_combine(
+            binding.batch,
+            ffn_program.combine_inputs(outputs),
+            routes,
+            hc_program.output_bindings(worker, mixed),
+            inputs["remote_expert_outputs"],
+            device_ids=devices,
+            group_id=front["hc"]["group_id"],
+        )
+        combined.validate()
+        binding.bindings.add("combine", combined.arguments)
+        binding.outputs.update(combined.outputs)
+    return outputs
+
+
+def prepare(
+    worker,
+    inputs,
+    *,
+    device_ids=(0, 1, 2, 3),
+    built=None,
+    build_dir=".",
+    config=None,
+    pto_isa_root=None,
+    stage_placements=None,
+):
+    """Encode Host inputs and prepare every child through its shared native binding."""
+    inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
+    binding = create_binding(
+        worker,
+        built=built,
+        build_dir=build_dir,
+        device_ids=device_ids,
+        config=config,
+        pto_isa_root=pto_isa_root,
+        stage_placements=stage_placements,
+    )
+    return _prepare_graph(binding, inputs)
+
+
+def _prepare_graph(binding, inputs):
+    with preparation(binding.worker) as batch:
+        binding.batch = batch
+        return _bind_graph(binding, inputs)
+
+
+def _bind_graph(binding, inputs):
+    front = prepare_input_window(binding, inputs)
+    visible, sink = inputs["sliding"]
+    attended = attention.prepare(
+        binding.worker,
+        dict(query=front["outputs"]["query"], window=front["outputs"]["window"], visible=visible, sink=sink),
+        device_ids=binding.device_ids,
+        batch=binding.batch,
+        group_id=1,
+    )
+    binding.stages["swa"] = attended
+    prepare_output_ffn(binding, inputs, front, attended.output_endpoints)
+    return binding_api.prepare(binding)
+
+
+def compile_children(built, *, include_front):
+    options = dict(platform=built.platform, pto_isa_root=built.pto_isa_root)
+    root, children = built.build_dir, []
+    if include_front:
+        for name, module in (("front", mla_program), ("swa", attention)):
+            children.extend(module.children(build_dir=root / name, **options))
+    children.append((26, input_program.build_core(build_dir=root / "wo_input", **options)))
+    children.append((101, projection_program.build_core(build_dir=root / "wo_projection", **options)))
     for name, module, flags in (
-        ("engram", engram_program, {}),
-        ("front", mla_program, {}),
-        ("wo_input", input_program, {}),
-        ("wo_projection", projection_program, {}),
         ("hc_ffn", hc_program, {}),
-        ("gate", gate_program, {"recipes_dispatch": recipes_dispatch}),
-        ("ffn", ffn_program, {"recipes_bf16": recipes_bf16, "compensated_projection": compensated_projection}),
+        ("gate", gate_program, {"recipes_dispatch": built.options.get("recipes_dispatch", False)}),
+        (
+            "ffn",
+            ffn_program,
+            {
+                "recipes_bf16": built.options.get("recipes_bf16", False),
+                "compensated_projection": built.options.get("compensated_projection", False),
+            },
+        ),
     ):
-        programs[name] = module.build(platform, build_dir=root / name, pto_isa_root=pto_isa_root, **flags)
-    if publish_layer_output:
-        programs["combine"] = ffn_program.build_combine(platform, build_dir=root / "combine", pto_isa_root=pto_isa_root)
-    return programs
+        children.extend(module.build(build_dir=root / name, **options, **flags).children)
+    return children
+
+
+def checked_children(children):
+    """Deduplicate the actual Core ABI and binary by submitted function ID."""
+    import ctypes  # noqa: PLC0415
+
+    from simpler.task_interface import ArgDirection  # noqa: PLC0415
+
+    unique = {}
+    fingerprints = {}
+    signatures = {}
+    for child_id, child in children:
+        if type(child_id) is not int or not 0 <= child_id < 2048:
+            raise ValueError("native child ID outside the Chip callable range")
+        if not 0 <= child.sig_count <= 32:
+            raise ValueError(f"native child ID {child_id} exceeds the Core argument limit")
+        signature = tuple(child.sig(i) for i in range(child.sig_count))
+        scalars = signature.count(ArgDirection.SCALAR)
+        if scalars > 16:
+            raise ValueError(f"native child ID {child_id} exceeds the Core scalar limit")
+        if ArgDirection.SCALAR in signature[: child.sig_count - scalars]:
+            raise ValueError(f"native child ID {child_id} requires Tensor arguments before scalars")
+        image = ctypes.string_at(child.buffer_ptr(), child.buffer_size())
+        if child_id in unique and (fingerprints[child_id] != image or signatures[child_id] != signature):
+            raise ValueError(f"native child ID {child_id} has different ABI or binary")
+        unique.setdefault(child_id, child)
+        fingerprints[child_id] = image
+        signatures[child_id] = signature
+    return sorted(unique.items())
+
+
+def layer_children(built, bindings, header, children):
+    """Specialize the root for the actual Engram and Combine branches."""
+    active = "engram" in bindings.records
+    publish = "combine" in bindings.records
+    (header.parent / "layer_features.h").write_text(
+        f"#pragma once\n#define DSV41_ENGRAM {int(active)}\n#define DSV41_COMBINE {int(publish)}\n"
+    )
+    if publish:
+        core = ffn_program.build_combine_core(
+            built.platform, build_dir=header.parent / "combine", pto_isa_root=built.pto_isa_root
+        )
+        children = [*children, (136, core)]
+    if active:
+        child = engram_program.build_core(
+            built.platform, build_dir=header.parent / "engram", pto_isa_root=built.pto_isa_root
+        )
+        children = [*children, (104, child)]
+    return checked_children(children)
+
+
+def _compile(built, bindings, *, front_headers=()):
+    from simpler.task_interface import ChipCallable  # noqa: PLC0415
+
+    from simpler_setup.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    root = built.build_dir
+    root.mkdir(parents=True, exist_ok=True)
+    header = bindings.generate(root, namespace="l0_bindings")
+    children = layer_children(built, bindings, header, compile_children(built, include_front=bool(front_headers)))
+    includes = [str(header.parent)]
+    if front_headers:
+        includes.extend(str(path.parent) for path in front_headers)
+        source = HERE / "kernels/orchestration/orchestration.cpp"
+    else:
+        source = root / "output_ffn.cpp"
+        source.write_text(
+            f'#include "{HERE / "kernels/orchestration/output.h"}"\n'
+            'extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) '
+            "{ return {.expected_arg_count=args.tensor_count()}; }\n"
+            'extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) '
+            "{ dsv41::orchestration::Composition graph; dsv41::l0_swa::deploy_output_ffn(graph,args); }\n"
+        )
+    layer_dir = root / "layer"
+    layer_dir.mkdir(parents=True, exist_ok=True)
+    binary = KernelCompiler(built.platform).compile_orchestration(
+        "host_build_graph",
+        str(source),
+        build_dir=layer_dir,
+        extra_include_dirs=includes,
+    )
+    return ChipCallable.build(
+        signature=bindings.signature(),
+        func_name="aicpu_orchestration_entry",
+        config_name="aicpu_orchestration_config",
+        binary=binary,
+        children=children,
+    )
+
+
+def compile(built, bindings, stages):
+    descriptor = _descriptor(built)
+    headers = (
+        mla_program.binding_header(stages["front"], descriptor.build_dir / "front_bindings"),
+        attention.binding_header(stages["swa"], descriptor.build_dir / "attention_bindings"),
+    )
+    return _compile(descriptor, bindings, front_headers=headers)
+
+
+def compile_output_ffn(built, bindings):
+    return _compile(_descriptor(built), bindings)
+
+
+def launch(worker, handle, binding, config=None):
+    arguments = binding.bindings.arguments()
+    config = binding.config if config is None else config
+    if "swa" in binding.stages:
+        for dependency in binding.stages["front"]["dependencies"]:
+            for args in arguments:
+                args.add_dep(dependency)
+    if worker is not binding.batch.worker:
+        raise ValueError("L0 submission requires the binding Worker")
+    return binding.batch.launch(
+        lambda orch, _args, _config: orch.submit_next_level_group(
+            handle, arguments, config, workers=list(range(len(binding.device_ids)))
+        ),
+    )
+
+
+def complete(binding, run, *, registrations=(), retry_timeout=False):
+    binding.runs.append(run)
+    try:
+        run.wait(timeout=1200)
+    except TimeoutError:
+        if not retry_timeout or run.finalized:
+            raise
+        run.wait()
+    binding.calls.completed = (*binding.calls.completed, run)
+    binding.calls.retire(*registrations)
+    return run
+
+
+def stage_config(binding, name):
+    config = binding.config
+    if binding.capture_prefix:
+        config.output_prefix = binding.capture_prefix if name is None else f"{binding.capture_prefix}-{name}"
+    return config
+
+
+def _submit(binding, callable_, name=None):
+    handle = binding.worker.register(callable_)
+    # Registration follows preparation. The public deployment owns rollback through batch.close().
+    binding.calls.keep(handle)
+    run = launch(binding.worker, handle, binding, stage_config(binding, name))
+    return complete(binding, run, registrations=(handle,), retry_timeout=True)
+
+
+def _validate_attention_residual(binding, inputs, outputs, attention_frames):
+    if attention_frames is None:
+        return
+    memories = require_die(binding.worker, binding.device_ids)
+    residual = outputs["x"]
+    writes = []
+    for endpoint in residual.values():
+        child, core = endpoint.child, endpoint.core
+        window = memories[child].get_base_addr(coreid=core)
+        writes.extend(
+            (name, Endpoint(window + offset, size, child, core, binding.device_ids[child]))
+            for name, offset, size in attention_frames(binding, inputs, child, core)
+        )
+    validate(
+        memories,
+        binding.device_ids,
+        live=[(f"residual[{rank}]", endpoint) for rank, endpoint in residual.items()],
+        writes=writes,
+    )
+
+
+def input_window(binding, inputs, *, attention_frames=None, window_rms_epsilon=1e-20):
+    inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
+    descriptor = _descriptor(binding.built)
+    front = prepare_input_window(binding, inputs, window_rms_epsilon=window_rms_epsilon)
+    binding.batch = front["batch"]
+    _validate_attention_residual(binding, inputs, front.outputs, attention_frames)
+    callable_ = mla_program.build(
+        front, descriptor.platform, build_dir=binding.build_dir / "front", pto_isa_root=binding.pto_isa_root
+    )
+    handle = mla_program.register(binding.worker, callable_)
+    binding.calls.keep(handle)
+    run = mla_program.launch(binding.worker, handle, front, stage_config(binding, "front"))
+    complete(binding, run, registrations=(handle,))
+    return front
+
+
+def output_ffn(binding, inputs, *, observe_dispatch=False):
+    inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
+    front = inputs["front"]
+    with preparation(binding.worker, None, front) as batch:
+        binding.batch = batch
+        prepare_output_ffn(binding, inputs, front, inputs["attention"])
+        binding_api.bind_output_ffn(binding)
+    _submit(binding, compile_output_ffn(binding.built, binding.bindings), "output_ffn")
+    output_bindings(binding, observe_dispatch=observe_dispatch)
+    return binding.outputs
+
+
+def deploy(
+    worker,
+    inputs,
+    *,
+    built,
+    build_dir=None,
+    device_ids=(0, 1, 2, 3),
+    global_offset=160 * 1024 * 1024,
+    config=None,
+    pto_isa_root=None,
+    stage_offsets=None,
+    stage_placements=None,
+):
+    descriptor = _descriptor(built)
+    values = vars(inputs) if not isinstance(inputs, dict) else inputs
+    mixed = values.get("publish_layer_output", False)
+    binding = create_binding(
+        worker,
+        built=built,
+        build_dir=build_dir or descriptor.build_dir,
+        device_ids=device_ids,
+        global_offset=global_offset if mixed else None,
+        config=config,
+        pto_isa_root=pto_isa_root or descriptor.pto_isa_root,
+        stage_offsets=stage_offsets,
+        stage_placements=stage_placements,
+    )
+    with deployment(binding):
+        _prepare_graph(binding, values)
+        _submit(binding, compile(descriptor, binding.bindings, binding.stages))
+        output_bindings(binding)
+        return binding

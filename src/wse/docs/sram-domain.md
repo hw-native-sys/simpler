@@ -16,7 +16,14 @@ executes its configured number of local Cores. Host passes the configured
 domain width to the PE runtime. The region table contains one complete set of
 Core windows per active Device, up to that width. Each Device has [local and cross-region Group slots](groups-and-peer-dma.md).
 An internal same-domain Group reserves the same cross-region slot on each participating
-Device, with independent disjoint Groups retaining separate barrier instances.
+Device for the full submission. Local task dependencies cannot release a
+slot held by a multi-Device declaration. Independent disjoint Groups retain
+separate barrier instances. The shared-domain test protocol maps multi-Device
+IDs 0–7 to the matching cross-region slots. A Device can skip an exchange
+without shifting the slot of another exchange. Other IDs use the remaining
+slots in first-use order and require matching allocation order for peers.
+Single-Device declarations retain their logical ID range and can reuse
+unreserved slots when their users are ordered.
 
 The simulation requires page-aligned Core capacities and runtime reserves for
 shared mappings; allocation alignment remains 128 bytes.

@@ -14,7 +14,7 @@ import pytest
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from .application import cases
-from .runner import run_case
+from .runner import replay_and_rebind, run_case
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -36,3 +36,7 @@ def test_indexer_qw(request, case, tmp_path, st_device_ids):
 
 def test_indexer_qw_remapped(request, tmp_path, st_device_ids):
     run_case("fixed_batch", tmp_path, device_ids=st_device_ids, chip_level=requested_chip_level(request), remap=True)
+
+
+def test_replay_and_rebind(request, tmp_path, st_device_ids):
+    replay_and_rebind(tmp_path, st_device_ids, requested_chip_level(request))

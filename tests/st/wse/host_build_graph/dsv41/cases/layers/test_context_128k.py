@@ -37,17 +37,6 @@ ROOTS = tuple(group[0] for group in LI_GROUPS)
 CONTEXTS = ("short", "128k")
 
 
-COMMON_STAGES = {"front", "wo_input", "wo_projection", "hc_ffn", "gate", "ffn"}
-ATTENTION_STAGES = {
-    0: {"swa"},
-    2: {"compressor", "index_project", "scan_inputs", "key", "retrieval", "selection_to_attention", "attention"},
-    3: {"reuse"},
-    20: {"compressor", "index_project", "scan_inputs", "retrieve", "gen_cand_pool", "indexed_attention"},
-    24: {"index_project", "scan_inputs", "reindex"},
-    25: {"c1_reuse_fa"},
-}
-
-
 def _case(layer, context, standalone):
     assert context in CONTEXTS and (standalone or layer != 0)
     suffix = "_standalone" if standalone and layer in (3, 24, 25) else ""
@@ -219,10 +208,10 @@ def record_execution(work, layer, chip_level, handoffs):
     starts, stops = [], []
     kernels = 0
     stages = {}
-    required = COMMON_STAGES | ATTENTION_STAGES[layer]
+    required = {"capture" if layer == 0 else "layer"}
     if chip_level:
-        dispatches = {p.parent for p in work.glob("capture-*/rank*/d*/dispatch_identity.json")}
-        captures = list(work.glob("capture-*/rank*/d*/chip_swimlane_records.json"))
+        dispatches = {p.parent for p in work.glob("capture*/rank*/d*/dispatch_identity.json")}
+        captures = list(work.glob("capture*/rank*/d*/chip_swimlane_records.json"))
         assert dispatches and dispatches == {p.parent for p in captures}, "incomplete PE captures"
         for path in captures:
             stage = path.parents[2].name.removeprefix("capture-")
@@ -256,7 +245,7 @@ def _check_evidence(root, layer, context, standalone, evidence, chip_level):
     assert (root.parent.name, root.name) == ("standalone" if standalone else "strict", context)
     assert evidence["case"] == case and evidence["layer"] == layer
     assert evidence["chip_swimlane_level"] == chip_level and 0 <= chip_level <= 4
-    assert evidence["runs"] == len(COMMON_STAGES | ATTENTION_STAGES[layer])
+    assert evidence["runs"] == 1
     outputs = layer_output_owners(layer, case)
     names = evidence["source_outputs" if layer >= 20 else "output_names"]
     assert names == sorted(outputs) and evidence["checks"].keys() == outputs.keys()
@@ -274,7 +263,7 @@ def _check_evidence(root, layer, context, standalone, evidence, chip_level):
     functional = {
         0: ("attention_sources", "gate_ffn_devices"),
         2: ("indexer", "retrieval"),
-        20: ("indexer", "retrieve", "gen_cand_pool"),
+        20: ("indexer", "retrieve", "candidate_replicas"),
         24: ("indexer",),
     }
     for name in functional.get(layer, ()):

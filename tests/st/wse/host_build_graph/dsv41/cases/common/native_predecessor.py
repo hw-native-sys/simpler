@@ -11,7 +11,11 @@
 
 import hashlib
 import json
+import logging
+import os
+import shutil
 import subprocess
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -28,7 +32,7 @@ from ...common.deployment import (
 )
 from .golden.backbone import slot_rows
 from .golden.experts import route_capacity
-from .layer_outputs import check, check_c1, validate_c1_layout
+from .layer_outputs import check, check_c1, checked_fields, validate_c1_layout, verify_retained
 
 BACKEND = "simpler-native-wsesim-layer-v1"
 
@@ -134,12 +138,12 @@ def layer_output_owners(layer, case):
 
 
 def _location(name, rank, experts):
-    if name.startswith("slot") or name in ("selected", "weights"):
+    if name.startswith("slot"):
         return experts[rank][:2]
     if name in ("window", "selected_positions", "candidate_blocks", "cand_pool"):
         child, row, column = coordinate(rank)
         return child, row * COLUMNS + column
-    if name in ("c2_state", "engram_y"):
+    if name in ("c2_state", "engram_y", "selected", "weights"):
         return rank % 4, rank // 4
     if name == "compressed_pool":
         return 0, 0
@@ -252,6 +256,32 @@ def _check_export_profile(profile, topology):
         raise ValueError("native handoff runtime binary changed")
 
 
+def _preflight_l2(case, binding, fields, expected, profile, topology, target, provenance):
+    edge = binding.stages["scan_attention"]
+    if edge.receipt is not None or edge.remapped or edge.terminals is None or not edge.terminals.fields:
+        raise ValueError("L2 export requires the complete unused original deployment")
+    fields = checked_fields(binding.worker, binding, expected, fields)
+    verify_retained(fields)
+    owners = layer_output_owners(2, case)
+    devices = tuple(item["device_id"] for item in topology)
+    if devices != tuple(binding.device_ids) or owners.keys() != fields.keys():
+        raise ValueError("L2 terminal roster or topology differs")
+    experts = balanced_expert_placement(devices)
+    for name, ranks in owners.items():
+        if tuple(ranks) != tuple(fields[name]["owners"]):
+            raise ValueError(f"{name}: terminal owner order differs")
+        for rank, ep in zip(ranks, fields[name]["endpoints"], strict=True):
+            child, core = _location(name, rank, experts)
+            if (ep.child, ep.core, ep.device_id) != (child, core, devices[child]):
+                raise ValueError(f"{name}[{rank}]: terminal physical placement differs")
+    checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
+    if target != target_fingerprint(checkout) or profile != json.loads(Path(os.environ["DSV41_PROFILE"]).read_text()):
+        raise ValueError("L2 source or native profile differs from the executing case")
+    if list(provenance) != json.loads(edge.terminals.provenance):
+        raise ValueError("L2 input provenance differs from the executing layer")
+    return fields
+
+
 def export_layer(
     binding,
     root,
@@ -272,15 +302,20 @@ def export_layer(
     This function never uploads a reference or an intermediate tensor.
     """
     worker = binding.worker
+    publish_l2 = layer == 2 and case in ("l2_c2_full", "l2_c2_full_128k")
+    if publish_l2 != (hasattr(binding, "scan_producer") and "engram_y" not in binding.outputs):
+        raise ValueError("L2 source binding, case and layer differ")
     metadata = _cache_metadata(
         layer, binding.resident_inputs if layer == 24 else getattr(binding, "layer_contract", {})
     )
     root = Path(root)
-    if root.exists():
+    if root.exists() or root.is_symlink():
         raise ValueError("native predecessor output directory must be fresh")
     _check_export_profile(profile, topology)
     if set(fields) != set(expected):
         raise ValueError("native handoff must observe the complete original output set")
+    if publish_l2:
+        fields = _preflight_l2(case, binding, fields, expected, profile, topology, target, provenance)
     actual, records = {}, {}
     payloads = {}
     for name, field in fields.items():
@@ -330,14 +365,6 @@ def export_layer(
     if checks.keys() != records.keys() or any(not result["passed"] for result in checks.values()):
         raise ValueError("native predecessor requires every complete original golden check to PASS")
     references = _archive_references(final_references, payloads)
-    root.mkdir(parents=True)
-    (root / "actual").mkdir()
-    (root / "reference").mkdir()
-    for path, raw in payloads.items():
-        (root / path).write_bytes(raw)
-    for name, values in expected.items():
-        np.save(root / records[name]["reference"], values, allow_pickle=False)
-        records[name]["reference_sha256"] = sha(root / records[name]["reference"])
     manifest = dict(
         backend=BACKEND,
         status="PASS",
@@ -354,8 +381,53 @@ def export_layer(
         provenance=list(provenance),
         **metadata,
     )
-    (root / "native-layer.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    _publish_archive(binding, root, manifest, payloads, expected, publish_l2)
     return manifest
+
+
+def _publish_archive(binding, root, manifest, payloads, expected, publish_l2):
+    records = manifest["outputs"]
+    edge = binding.stages["scan_attention"] if publish_l2 else None
+    acceptance = None
+    root.parent.mkdir(parents=True, exist_ok=True)
+    private = Path(tempfile.mkdtemp(prefix=f".{root.name}-", dir=root.parent))
+    try:
+        (private / "actual").mkdir()
+        (private / "reference").mkdir()
+        for path, raw in payloads.items():
+            (private / path).write_bytes(raw)
+        for name, values in expected.items():
+            path = private / records[name]["reference"]
+            np.save(path, values, allow_pickle=False)
+            if publish_l2:
+                saved = np.load(path, allow_pickle=False)
+                if saved.dtype != values.dtype or saved.shape != values.shape or saved.tobytes() != values.tobytes():
+                    raise ValueError(f"{name}: archived reference changed")
+            records[name]["reference_sha256"] = sha(path)
+        if publish_l2:
+            from ...layers.l2_c2_full.kernels.orchestration.publication import prepare_acceptance  # noqa: PLC0415
+
+            _check_index_archive(private, records)
+            for path, raw in payloads.items():
+                if (private / path).read_bytes() != raw:
+                    raise ValueError("L2 archived bytes differ from the original terminal read")
+            acceptance = prepare_acceptance(binding, manifest)
+        encoded = json.dumps(manifest, indent=2, allow_nan=False) + "\n"
+        (private / "native-layer.json").write_text(encoded)
+        if (private / "native-layer.json").read_text() != encoded:
+            raise ValueError("native predecessor manifest was not written completely")
+        if root.exists() or root.is_symlink():
+            raise ValueError("native predecessor output directory must be fresh")
+        private.rename(root)
+    except BaseException:
+        try:
+            (private / "native-layer.json").unlink(missing_ok=True)
+            shutil.rmtree(private)
+        except OSError:
+            logging.getLogger(__name__).exception("Failed to remove incomplete private archive %s", private)
+        raise
+    if edge is not None:
+        edge.receipt = acceptance
 
 
 def _check_index_archive(root, outputs):

@@ -11,6 +11,9 @@
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
 #include "intrinsic.h"
+#include "sram_args.h"
+#include "../orchestration/layout.h"
+#include "../../../../common/exchange/indexed_rows.h"
 #include "../../../../common/linx_core_context.h"
 
 using namespace pto;
@@ -42,11 +45,9 @@ __attribute__((always_inline)) inline void round_bf16(Vec &values) {
 }
 
 __attribute__((always_inline)) inline void
-finish_half(Vec &routed, BF *shared, BF *post_z, const float *coeff, BF *output) {
+finish_half(Vec &routed, Vec &moe, BF *post_z, const float *coeff, BF *output) {
     // Decode EP produces BF16 routed output before the model adds shared in BF16.
     round_bf16(routed);
-    Vec moe;
-    load_bf16(moe, shared);
     TADD(moe, routed, moe);
     round_bf16(moe);
 
@@ -56,6 +57,7 @@ finish_half(Vec &routed, BF *shared, BF *post_z, const float *coeff, BF *output)
     load_bf16(z1, post_z + width);
     load_bf16(z2, post_z + 2 * width);
     load_bf16(z3, post_z + 3 * width);
+    if (post_z == output) pipe_sync();
     for (unsigned out = 0; out < streams; ++out) {
         Vec residual, weighted;
         TMULS(residual, z0, coeff[8 + out]);
@@ -75,17 +77,38 @@ finish_half(Vec &routed, BF *shared, BF *post_z, const float *coeff, BF *output)
         TSTORE(dest, result);
     }
 }
-}  // namespace
+
+struct Receiver {
+    unsigned device, core;
+
+    bool local(const peer::Endpoint &ep) const { return ep.device_id == device && ep.core_id == core; }
+
+    template <typename T>
+    T *row(const peer::Endpoint &ep, unsigned index, unsigned count, uint8_t *landing) const {
+        const unsigned bytes = count * sizeof(T);
+        if (local(ep)) return reinterpret_cast<T *>(exchange::range(ep, uint64_t(index) * bytes, bytes));
+        // The previous use of this PE's unpublished row drains before another indexed transfer.
+        pipe_sync();
+        exchange::read_indexed_row(ep, index, bytes, 1, landing);
+        pipe_sync();
+        return reinterpret_cast<T *>(landing);
+    }
+};
 
 void combine_expert_residual(
-    BF *const *sources, const Selection *const *selections, BF *remote, BF *post_z, float *coefficients, BF *output,
-    float *pre_mix, unsigned pe
+    const dsv41::ffn::CombineSources &sources, const Receiver &receiver, unsigned rank, unsigned pe, uint8_t *frame
 ) {
+    using dsv41::ffn::OutputBytes;
+    auto *pre_mix = reinterpret_cast<float *>(frame + dsv41::ffn::XBytes);
+    auto *scratch = receiver.local(sources.coefficients) ? nullptr : frame + OutputBytes + pe * 24 * sizeof(float);
     for (unsigned token = pe; token < tokens; token += 4) {
+        // The future x row is private to this PE. A routed row and its selection occupy disjoint intervals.
+        auto *pending = frame + token * streams * width * sizeof(BF);
+        auto *output = reinterpret_cast<BF *>(pending);
         Vec low, high;
         TEXPANDS(low, 0.0f);
         TEXPANDS(high, 0.0f);
-        const auto &choice = *selections[token];
+        const auto &choice = *receiver.row<Selection>(sources.selection[token], 0, 1, pending + width * sizeof(BF));
         unsigned seen = 0;
         for (unsigned k = 0; k < top_k; ++k) {
             const auto expert = static_cast<unsigned>(choice.ids[k]);
@@ -94,9 +117,10 @@ void combine_expert_residual(
 
             BF *values;
             if (expert < local_experts) {
-                values = sources[expert] + token * width;
+                values = receiver.row<BF>(sources.packed[expert], token, width, pending);
             } else {
-                values = remote + (token * (top_k - local_experts) + expert - local_experts) * width;
+                const auto row = token * (top_k - local_experts) + expert - local_experts;
+                values = receiver.row<BF>(sources.remote, row, width, pending);
             }
             Vec low_values, high_values;
             load_bf16(low_values, values);
@@ -107,39 +131,44 @@ void combine_expert_residual(
             TADD(low, low, low_values);
             TADD(high, high, high_values);
         }
-        auto *shared_values = sources[local_experts] + token * width;
 
-        const float *coeff = coefficients + token * 24;
+        // The shared shard is [8,128]. Its two halves belong to consecutive logical hidden ranks.
+        auto *shared = receiver.row<BF>(sources.packed[local_experts], 2 * token + rank % 2, width, pending);
+        Vec shared_low, shared_high;
+        load_bf16(shared_low, shared);
+        load_bf16(shared_high, shared + tile_width);
+        auto *post_z = receiver.row<BF>(sources.post_z, token, streams * width, pending);
+        const auto *coeff = receiver.row<float>(sources.coefficients, token, 24, scratch);
         VecTileM32<float, 1, streams> mix;
         global_tensor<const float, RowMajor<1, streams>> source(coeff);
         global_tensor<float, RowMajor<1, streams>> dest(pre_mix + token * streams);
         TLOAD(mix, source);
         TSTORE(dest, mix);
 
-        const unsigned offset = token * streams * width;
-        finish_half(low, shared_values, post_z + offset, coeff, output + offset);
-        finish_half(
-            high, shared_values + tile_width, post_z + offset + tile_width, coeff, output + offset + tile_width
-        );
+        finish_half(low, shared_low, post_z, coeff, output);
+        finish_half(high, shared_high, post_z + tile_width, coeff, output + tile_width);
     }
 }
-
-namespace {
-template <class T>
-T *pointer(int64_t argument) {
-    const auto &tensor = *reinterpret_cast<const Tensor *>(argument);
-    return reinterpret_cast<T *>(tensor.buffer.addr + tensor.start_offset);
-}
 }  // namespace
+
 extern "C" void kernel_entry(int64_t *args) {
-    auto *arena = pointer<uint8_t>(args[0]);
-    const auto *offset = pointer<uint64_t>(args[1]);
+    const unsigned rank = args[2], device = args[3], core = get_core_id(args);
+    const Receiver receiver{device, core};
+    wse::SramView frame, table;
+    if (rank >= 80 || core != rank / 4 ||
+        !wse::make_sram_view(args, *reinterpret_cast<const Tensor *>(args[0]), frame, core) ||
+        !wse::make_sram_view(args, *reinterpret_cast<const Tensor *>(args[1]), table, core) ||
+        table.bytes != sizeof(dsv41::ffn::CombineSources))
+        __builtin_trap();
+    const auto &sources = *reinterpret_cast<const dsv41::ffn::CombineSources *>(table.address);
+    const auto scratch = receiver.local(sources.coefficients) ? 0 : dsv41::ffn::CoefficientScratch;
+    if (frame.bytes != dsv41::ffn::OutputBytes + scratch) __builtin_trap();
     operator_linx::invoke(args, [&] {
-        combine_expert_residual(
-            reinterpret_cast<BF *const *>(arena + offset[0]),
-            reinterpret_cast<const Selection *const *>(arena + offset[1]), reinterpret_cast<BF *>(arena + offset[2]),
-            reinterpret_cast<BF *>(arena + offset[3]), reinterpret_cast<float *>(arena + offset[4]),
-            reinterpret_cast<BF *>(arena + offset[5]), reinterpret_cast<float *>(arena + offset[6]), get_pe_id()
-        );
+        auto group = wse::init_group(args, args[4]);
+        pipe_sync();
+        group.sync();
+        combine_expert_residual(sources, receiver, rank, get_pe_id(), reinterpret_cast<uint8_t *>(frame.address));
+        pipe_sync();
+        group.sync();
     });
 }

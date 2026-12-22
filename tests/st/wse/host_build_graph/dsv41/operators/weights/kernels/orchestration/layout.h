@@ -10,10 +10,14 @@
  */
 #pragma once
 #include <cstdint>
-namespace layout {
-inline constexpr uint64_t XP = 0;
-inline constexpr uint64_t WT = 8192;
-inline constexpr uint64_t PARTIAL = 12288;
-inline constexpr uint64_t RESULT = 13312;
-inline constexpr uint64_t ARENA = 13824;
-}  // namespace layout
+#include <type_traits>
+
+namespace dsv41::weights {
+struct Control {
+    uint32_t rank, owner, device, projection;
+    uint32_t wt, partial, result, row;
+    uint32_t reduction, gather, extent, reserved[5];
+};
+static_assert(sizeof(Control) == 64);
+static_assert(std::is_trivially_copyable_v<Control> && std::is_standard_layout_v<Control>);
+}  // namespace dsv41::weights

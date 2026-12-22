@@ -9,11 +9,94 @@
 
 """Host input encoding, live SRAM validation and resident completion dependencies."""
 
+import logging
+from contextlib import contextmanager
+
 import numpy as np
+
+from . import fixed_global_regions as storage
 
 CORE_BITS = 5
 CORE_CAPACITY = 1 << CORE_BITS
 CORES_PER_WORD = 64 // CORE_BITS
+
+
+def rollback_batch(batch):
+    """A secondary close failure cannot establish retirement or replace the preparation error."""
+    try:
+        batch.close()
+    except BaseException:
+        storage.quarantine(batch.worker)
+        logging.getLogger(__name__).exception("Failed batch cleanup requires Worker teardown")
+
+
+def retire_registrations(worker, handles, *, cause=None):
+    """Attempt each public token once. An ambiguous result belongs to Worker teardown."""
+    first = cause
+    seen = set()
+    for handle in handles:
+        if id(handle) in seen:
+            continue
+        seen.add(id(handle))
+        try:
+            worker.unregister(handle)
+        except BaseException as error:
+            storage.unresolved_registration(worker, handle, error)
+            if first is None:
+                first = error
+            else:
+                logging.getLogger(__name__).exception("Secondary registration cleanup failure for %r", handle)
+    if cause is None and first is not None:
+        raise first
+
+
+@contextmanager
+def registering(worker, *, owned=None):
+    """Rollback partial registrations before an invocation can take ownership."""
+    if owned is None:
+        owned = []
+
+    def keep(value):
+        owned.extend(value.values() if isinstance(value, dict) else (value,))
+        return value
+
+    try:
+        yield keep
+    except BaseException as error:
+        retire_registrations(worker, reversed(owned), cause=error)
+        raise
+
+
+def launch_grouped(worker, batch, register, calls, config=None):
+    """Pass the registration to the caller only after a grouped launch returns its handle."""
+    from simpler.task_interface import CallConfig  # noqa: PLC0415
+
+    if batch.worker is not worker:
+        raise ValueError("SRAM binding belongs to another Worker")
+    storage.preflight(worker, ())
+    config = CallConfig() if config is None else config
+    handle = register()
+    entered = False
+
+    def root(orch, _args, _config):
+        nonlocal entered
+        entered = True
+        orch.submit_next_level_group(handle, calls, config, workers=[0, 1, 2, 3])
+
+    try:
+        run = batch.launch(root)
+    except BaseException as error:
+        # A busy batch can still own an earlier Run. Only this graph can use the new token.
+        try:
+            if entered:
+                batch.close()
+        except BaseException as cleanup_error:
+            storage.quarantine(worker)
+            storage.unresolved_registration(worker, handle, cleanup_error)
+        else:
+            retire_registrations(worker, (handle,), cause=error)
+        raise
+    return run, (handle,)
 
 
 def core_words(count):
@@ -87,7 +170,9 @@ def validate(memories, device_ids, *, live, writes):
             windows[key] = memories[endpoint.child].get_base_addr(coreid=endpoint.core)
         window = windows[key]
         if endpoint.address.identity != window.identity:
-            raise ValueError(f"{name}: endpoint backing differs from its actual Core SRAM window")
+            from simpler.task_interface import DataType  # noqa: PLC0415
+
+            memories[endpoint.child].bind_input(endpoint.tensor(), shape=(endpoint.nbytes,), dtype=DataType.UINT8)
         relative = endpoint.address.base - window.base
         if relative < 0 or relative > window.nbytes or endpoint.nbytes > window.nbytes - relative:
             raise ValueError(f"{name}: endpoint exceeds its actual Core application SRAM")
@@ -111,26 +196,34 @@ def tensor_endpoint(tensor, memory, *, child, core, device_id, allow_global=Fals
     retain their complete bounding byte extent, including row gaps.
     """
 
-    from simpler.task_interface import DataType, Tensor, get_element_size  # noqa: PLC0415
+    from simpler.task_interface import DataType, Tensor  # noqa: PLC0415
 
+    from .fixed_global_regions import native_span  # noqa: PLC0415
     from .tensor_transfer import Endpoint  # noqa: PLC0415
 
     if not isinstance(tensor, Tensor):
         raise TypeError("resident field must be an ordinary Tensor")
-    extent = (1 + sum((shape - 1) * stride for shape, stride in zip(tensor.shapes, tensor.strides, strict=True))) * int(
-        get_element_size(tensor.dtype)
-    )
     window = memory.get_base_addr(coreid=core)
-    descriptor = window.tensor(shapes=(1,), dtype=DataType.UINT8).buffer
-    if tensor.buffer == descriptor:
-        return Endpoint(window + tensor.byte_offset, extent, child, core, device_id)
+    declared = memory.get_base_addr(coreid=core, deviceid=device_id)
+    if window.identity != declared.identity or window.base != declared.base:
+        raise ValueError("resident physical Device differs from its Worker child")
+    address, extent = native_span(tensor)
+    relative = address - window.base
+    if 0 <= relative <= window.nbytes and 0 < extent <= window.nbytes - relative:
+        # Resolving an observed root is not a new lifetime-long borrow. Still
+        # validate the full live descriptor, shape, strides and exact offset.
+        if tensor.buffer.identity == window.identity:
+            expected = (window + relative).tensor(tensor.shapes, DataType(tensor.dtype), tensor.strides)
+            if tensor != expected:
+                raise ValueError("observed SRAM Tensor differs from its actual root window")
+        else:
+            memory.bind_input(tensor, shape=tensor.shapes, dtype=DataType(tensor.dtype), strides=tensor.strides)
+        return Endpoint(window + relative, extent, child, core, device_id)
     if allow_global:
         gm = memory.get_base_addr(memory="global")
-        gm_descriptor = gm.tensor(shapes=(1,), dtype=DataType.UINT8).buffer
-        if tensor.buffer == gm_descriptor:
-            relative = tensor.byte_offset
-            if relative > gm.nbytes or extent > gm.nbytes - relative:
-                raise ValueError("resident Tensor exceeds actual home GM")
+        relative = address - gm.base
+        if 0 <= relative <= gm.nbytes and 0 < extent <= gm.nbytes - relative:
+            memory.bind_input(tensor, shape=tensor.shapes, dtype=DataType(tensor.dtype), strides=tensor.strides)
             return None
     raise ValueError("resident Tensor does not name its declared actual Core SRAM or permitted home GM")
 
@@ -189,3 +282,33 @@ def bind_input(memory, value, *, shape, dtype, strides=None):
     if isinstance(value, Tensor):
         return memory.bind_input(value, shape=shape, dtype=dtype, strides=strides)
     return {"source": value, "shape": tuple(shape), "dtype": dtype, "strides": strides}
+
+
+@contextmanager
+def preparation(worker, batch=None, *sources):
+    """Join the caller's batch or adopt the frames of completed upstream calls."""
+    from simpler.wse import SramBinding  # noqa: PLC0415
+
+    sources = [source for source in sources if source is not None]
+    if batch is not None:
+        if batch.worker is not worker or any(source["batch"] is not batch for source in sources):
+            raise ValueError("pending operands require their producing batch")
+        yield batch
+        return
+    if any(source["batch"].worker is not worker for source in sources):
+        raise ValueError("resident operands belong to another Worker")
+    retained = []
+    try:
+        for source in sources:
+            cleanup = source["cleanup"]
+            retained.append((cleanup, cleanup.pop_all()))
+        with SramBinding(worker) as active:
+            for cleanup, frames in retained:
+                cleanup.callback(frames.close)
+                active.callback(cleanup.close)
+            retained.clear()
+            yield active
+    finally:
+        # A rejected acquisition leaves the previous, possibly running, owner intact.
+        for cleanup, frames in retained:
+            cleanup.callback(frames.close)
