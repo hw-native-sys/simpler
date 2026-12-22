@@ -33,6 +33,7 @@ __all__ = [
     "require_die",
     "require_collective_die",
     "collective_lanes",
+    "input_exchange",
     "core_lists",
     "allocate_frames",
     "FrameInputs",
@@ -81,7 +82,7 @@ def collective_lanes(memories, devices, slots, addresses):
     """Encode canonical Core ranks and independent application SRAM offsets in logical order."""
     import struct  # noqa: PLC0415
 
-    indices = {slot: i for i, slot in enumerate(sorted(slots, key=lambda s: (devices[s[0]], s[1])))}
+    indices = {slot: sorted(devices).index(devices[slot[0]]) * 30 + slot[1] for slot in slots}
     return b"".join(
         struct.pack("<II", indices[child, core], address.base - memories[child].get_base_addr(coreid=core).base)
         for (child, core), address in zip(slots, addresses, strict=True)
@@ -220,3 +221,42 @@ def allocate_frames(batch, memories, rows, sizes):
             by_core.update(zip(owners, addresses, strict=True))
         windows.append(tuple(by_core[core] for core in cores))
     return tuple(windows), cleanup
+
+
+def input_exchange(batch, memories, devices, transfers):
+    """Pack one AllToAllV block per ordered pair per pass, using distinct receive counters."""
+    import struct  # noqa: PLC0415
+
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    def rank(child, core):
+        return sorted(devices).index(devices[child]) * 30 + core
+
+    pairs = {}
+    passes = []
+    for source, delta, child, core, address, offset, size, notify in transfers:
+        src, dst = rank(source.child, source.core), rank(child, core)
+        step = pairs.get((src, dst), 0)
+        pairs[src, dst] = step + 1
+        if step == len(passes):
+            passes.append([])
+        base = address.base - memories[child].get_base_addr(coreid=core).base
+        passes[step].append((src, dst, source.offset + delta, base + offset, size, base + notify + 4 * step))
+    if len(passes) > 12:
+        raise ValueError("input exchange exceeds reserved counters")
+    payload = bytearray(struct.pack("<I", len(passes)))
+    for entries in passes:
+        payload.extend(struct.pack("<I", len(entries)))
+        for entry in entries:
+            payload.extend(struct.pack("<6I", *entry))
+    windows, cleanup = allocate_frames(batch, memories, (tuple(range(30)),) * 4, len(payload))
+    initial = FrameInputs(batch)
+    plans = []
+    for child, row in enumerate(windows):
+        plans.append([])
+        for core, address in enumerate(row):
+            view = batch.view(address.tensor((len(payload),), DataType.UINT8), address=address, child=child, core=core)
+            initial.write(view, bytes(payload))
+            plans[child].append(view.tensor)
+    initial.retain(cleanup)
+    return plans

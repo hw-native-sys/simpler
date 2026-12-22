@@ -40,11 +40,13 @@ def audit(binding, calls, records=None):
             fields = [ledger.resolve_native(args, t) for t in record["tensors"]]
             scalars = record["scalars"]
             tags = [t["tag"] for t in record["tensors"]]
+        assert fields[-30:] == [ledger.resolve(t) for t in binding["plans"][child]]
+        assert tags[-30:] == [TensorArgType.INPUT.value] * 30
+        fields = fields[:-30]
+        tags = tags[:-30]
         assert scalars[:5] == [child, *devices] and len(scalars) == 20
         roots = scalars[6]
-        assert scalars[7] >> 17 == int(any(binding["remote"])) and scalars[7] & 0xFFFF == binding["remote"][child]
-        if scalars[7] & (1 << 16):
-            assert roots == 16 and not any(binding["remote"])
+        assert scalars[7] == binding["remote"][child]
         assert roots == len(binding["attention"]) and len(fields) == 32 + roots
         assert tags == [TensorArgType.INOUT.value] * 16 + [TensorArgType.INPUT.value] * (16 + roots)
         assert fields[32:] == [ledger.resolve(v.tensor) for v in binding["attention"]]
@@ -62,7 +64,7 @@ def audit(binding, calls, records=None):
             packet = _field(arena, 8192, 4224, DataType.UINT8, (4224,), (1,))
             accesses.append(Access("packet", rank, executing, packet, "TSTORE", "write"))
 
-            def transfer(name, source, size, order, primitive="exchange::gather_rows"):
+            def transfer(name, source, size, order, primitive="wse::alltoallv"):
                 sync = Transfer(primitive, (source.owner, executing), order, size)
                 assert source.nbytes == size
                 accesses.append(Access(name, rank, executing, source, "TLOAD", "read", sync))
@@ -72,7 +74,7 @@ def audit(binding, calls, records=None):
             assert rotation == ledger.resolve(binding["rotation"][child][block].tensor)
             assert rotation.shape == (8, 32, 2) and rotation.dtype == DataType.FLOAT32.value
             if scalars[7] & (1 << block):
-                transfer("rotation", rotation, 2048, (rank,), "exchange::gather_input")
+                transfer("rotation", rotation, 2048, (rank,))
                 rotation = _field(arena, 12416, 2048, DataType.FLOAT32, (8, 32, 2), (64, 2, 1))
             accesses.append(Access("rotation", rank, executing, rotation, "TLOAD", "read"))
             if roots:

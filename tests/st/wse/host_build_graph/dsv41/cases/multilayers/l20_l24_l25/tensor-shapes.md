@@ -10,9 +10,9 @@ separately from new submissions and from the waits in rejection tests.
 
 | Layer | Tasks | Blocks | Producer and consumer |
 | ----- | ----: | -----: | --------------------- |
-| L20 | 89 | 1808 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
-| L24 | 84 | 1720 | K138 rescores the L20 candidates, K134 reads the new selection |
-| L25 | 68 | 1440 | K134 uses the accepted L24 selection and L20 pool |
+| L20 | 89 | 1904 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
+| L24 | 84 | 1816 | K138 rescores the L20 candidates, K134 reads the new selection |
+| L25 | 68 | 1536 | K134 uses the accepted L24 selection and L20 pool |
 | Full chain | 241 | 4968 | Three distinct root submissions and 12 Device dispatches |
 
 ```bash

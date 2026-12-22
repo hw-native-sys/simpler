@@ -36,6 +36,10 @@ def audit(binding, calls, records=None):
             fields = [ledger.resolve_native(args, t) for t in record["tensors"]]
             tags = [t["tag"] for t in record["tensors"]]
             scalars = record["scalars"]
+        assert fields[-30:] == [ledger.resolve(t) for t in binding["plans"][child]]
+        assert tags[-30:] == [T.INPUT.value] * 30
+        fields = fields[:-30]
+        tags = tags[:-30]
         assert scalars[:5] == [child, *devices] and len(scalars) == 86
         assert tags == [T.INOUT.value] * 20 + [T.INPUT.value] * 60
         block = 0
@@ -74,7 +78,7 @@ def audit(binding, calls, records=None):
                     host += size
                 if word & (256 << i):
                     assert source.owner != executing
-                    sync = Transfer("exchange::gather_input", (source.owner, executing), (rank,), size)
+                    sync = Transfer("wse::alltoallv", (source.owner, executing), (rank,), size)
                     accesses.append(Access(name, rank, executing, source, "TLOAD", "read", sync))
                     traffic[name] += size
                     source = replace(source, owner=executing, allocation=frame.allocation, offset=landing)

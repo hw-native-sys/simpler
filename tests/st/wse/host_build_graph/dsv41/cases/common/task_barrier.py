@@ -42,6 +42,11 @@ def check_projection(path, devices, *, binding, entry):
     return inspect_projection(path, devices, binding, entry)
 
 
+def _hc_order(stages, child):
+    owners = tuple(stages["hc_ffn"]["cores"][child])
+    return owners + tuple(core for core in range(30) if core not in owners)
+
+
 def _layer_orders(binding, child):
     stages = binding.stages
     front = stages["front"]
@@ -68,9 +73,9 @@ def _layer_orders(binding, child):
         "post": [post[key].core for key in sorted(post) if post[key].child == child],
         138: binding.scan_audit["scan_rows"][child],
         134: binding.scan_audit["attention_rows"][child],
-        26: stages["wo_input"]["cores"][child][:16],
+        26: stages["wo_input"]["cores"][child],
         101: stages["wo_projection"]["cores"][child],
-        234: stages["hc_ffn"]["cores"][child],
+        234: _hc_order(stages, child),
     }
     for k, name in ((238, "gate"), (244, "ffn")):
         orders[k] = [r % 30 for r in stages[name]["owners"] if r // 30 == child]
@@ -85,7 +90,6 @@ def _layer_groups(binding, orders):
     for child, device in enumerate(devices):
         if child == 0:
             expected[132, device, 0] = (_members((device,), orders[device][132]), 5)
-        expected[26, device, 0] = (_members((device,), orders[device][26]), 3)
         for index in range(2):
             token = 2 * child + index
             blocks = orders[device][138][15 * index : 15 * index + 15]
@@ -112,7 +116,6 @@ def _layer_groups(binding, orders):
         (138, 4, 2),
         (134, 2, 20),
         (101, 6, 2 + exchange),
-        (234, 5, 9),
         (238, 5, 7),
         (238, 4, 5),
         (244, 4, 5 + keep),
@@ -122,7 +125,7 @@ def _layer_groups(binding, orders):
             gate = binding.stages["gate"]
             selected = [gate["owners"][rank] for rank in gate["scores"]]
             members = {(devices[x // 30], x % 30, pe) for x in selected for pe in range(4)}
-            assert members == expected[234, None, 5][0]
+            assert members == {(d, k, pe) for d in devices for k in orders[d][234][:20] for pe in range(4)}
         expected[kernel, None, group] = members, count
     return expected
 
@@ -225,9 +228,9 @@ def _paged_graph(binding, layer, folder, child, combine):
         216: range(30),
         221: range(30),
         134: stages["attention"]["cores"][child],
-        26: stages["wo_input"]["cores"][child][:16],
+        26: stages["wo_input"]["cores"][child],
         101: stages["wo_projection"]["cores"][child],
-        234: stages["hc_ffn"]["cores"][child],
+        234: _hc_order(stages, child),
     }
     for k, name in ((238, "gate"), (244, "ffn")):
         orders[k] = [r % 30 for r in stages[name]["owners"] if r // 30 == child]

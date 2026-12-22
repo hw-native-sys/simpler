@@ -13,13 +13,18 @@ Each of 16 FA group roots delivers [32,512] for one query. 64 head owners perfor
 
 `pack_wo_head` starts from the BF16 data delivered by 16 FA group roots and performs inverse rotation using the same cos/sin table as Q/K. The last 64 channels are rounded to BF16 in the Tile and immediately undergo MX32; only the resulting FP8 and E8M0 values enter SRAM. Each head is packed into 4224 B. After the eight-head AllGather, each owner exposes its local codes and scales to `wo_projection`.
 
-Standalone Host preparation places the eight BF16 rows directly on each head owner. A resident source uses the shared row gather from 16 ordered roots or one complete SRAM tensor. Each Core reuses a local FP32 rotation replica when present. Preparation initializes only missing tables when the Host values are available. For a resident-only table on another Core, four PEs each copy 512 bytes through the shared exchange primitive into the future codes area. A Block barrier precedes rotation, and the packet barrier protects that scratch through its last read.
+Standalone Host preparation places eight BF16 rows directly on each head owner.
+For resident attention, PE 0 on each source pushes 1024-byte rows from the 16
+ordered roots or a complete SRAM tensor using AllToAllV. Each owner reuses a
+local rotation replica if available. Scalar 7 marks the owners that need a
+2048-byte remote rotation table in the future codes area. Their first Block
+barrier makes the received data available to all four PEs. The second protects
+the rotation table through its last read.
 
-The packed control at scalar 7 contains a 16-bit rotation transfer mask.
-Bit 16 selects a Device-local packet Group when all sixteen attention
-roots have completed a shared publication barrier and every rotation is
-local. The eight packet sources for each head group belong to its Device.
-Bit 17 reports whether any Device needs remote rotation. All Devices make the same decision about the input rendezvous.
+All 120 Cores hold the static input plan, including Cores that only send.
+Each ordered pair uses at most one block per pass. The last 48 bytes of the
+counter area reserve 12 independent input counters. One complete attention
+source requires eight passes, plus one when it also supplies remote rotation.
 
 Each active Core reserves 80,128 bytes for heads, packet, codes, scales, the 33,792-byte AllGather result, a 64-byte rank table and 64 bytes for counters and padding, plus 2,048 bytes only for a missing table supplied by the Host. The 14 inactive Cores per Device reserve no WO-input frame.
 

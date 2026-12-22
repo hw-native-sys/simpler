@@ -62,7 +62,7 @@ U8 [p,320] home view of the GM pool. Only child zero writes the four
 scheduled rows. Generated stage descriptors preserve the original data
 types, strides, physical offsets and access directions.
 
-The default layer has 85 Tasks and 1720 Blocks across four Devices.
+The default layer has 85 Tasks and 1816 Blocks across four Devices.
 MLA accounts for 40 Tasks and 816 Blocks. K61 reads each of the 80 local
 normalized X shards and writes the four compressed pool rows, the eight
 state outputs and eight BF16 [4,64] K input prefixes. K132 reads each

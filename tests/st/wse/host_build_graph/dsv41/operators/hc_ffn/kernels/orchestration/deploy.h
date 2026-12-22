@@ -16,7 +16,7 @@
 #include "../../../../common/orchestration/composition.h"
 namespace dsv41::hc_ffn {
 #include "layout.h"
-inline constexpr unsigned Tensors = 20 + 60, Scalars = 6 + 80;
+inline constexpr unsigned Tensors = 20 + 60 + 30, Scalars = 6 + 80;
 
 // Each rank word gives the physical owner and the three incoming peer transfers.
 inline void deploy(const ChipTaskArgs &args) {
@@ -28,25 +28,28 @@ inline void deploy(const ChipTaskArgs &args) {
     if (child >= 4 || devices[child] != rt_wse_device_id() || id >= 8)
         throw std::invalid_argument("HC FFN placement/Group");
 
-    std::array<CoreTaskArgs, 20> blocks;
+    std::array<CoreTaskArgs, 30> blocks;
     std::array<simpler::hbg::Tensor, Tensors> views;
     std::array<bool, 120> seen{};
     std::vector<wse::GroupEndpoint> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {id};
-    bool peer_inputs = false;
-    for (unsigned rank = 0; rank < 80; ++rank)
-        peer_inputs |= (args.scalar<unsigned>(6 + rank) >> 8) != 0;
+    for (auto device : devices)
+        for (unsigned core = 0; core < 30; ++core)
+            for (unsigned pe = 0; pe < 4; ++pe)
+                members.push_back({device, core, pe});
+    for (unsigned core = 0; core < 30; ++core) {
+        views[80 + core] = args.tensor(80 + core).ref();
+        views[80 + core].manual_dep = true;
+    }
     unsigned slot = 0;
     for (unsigned rank = 0; rank < 80; ++rank) {
         const unsigned word = args.scalar<unsigned>(6 + rank), owner = word & 255, mask = word >> 8;
         if (owner >= seen.size() || seen[owner] || mask >= 8) throw std::invalid_argument("HC owner");
         seen[owner] = true;
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({devices[owner / 30], owner % 30, pe});
         if (owner / 30 != child) continue;
-        if (slot >= blocks.size()) throw std::invalid_argument("HC Block count");
+        if (slot >= 20) throw std::invalid_argument("HC Block count");
         auto &block = blocks[slot];
         auto &frame = views[slot];
         frame = args.tensor(slot).ref();
@@ -67,16 +70,28 @@ inline void deploy(const ChipTaskArgs &args) {
         }
         if (frame.nbytes() != extent || frame.dtype != DataType::UINT8 || !frame.is_contiguous)
             throw std::invalid_argument("HC frame");
-        block.add_scalar(rank, id, mask, static_cast<unsigned>(peer_inputs));
+        block.add_input(views[80 + owner % 30]);
+        block.add_scalar(rank, id, mask);
         launch.placement.emplace_back(owner % 30);
         launch.block_args.push_back(&block);
         ++slot;
     }
-    if (slot != blocks.size()) throw std::invalid_argument("HC local Block count");
+    if (slot != 20) throw std::invalid_argument("HC local Block count");
+    for (unsigned core = 0; core < 30; ++core) {
+        if (seen[30 * child + core]) continue;
+        auto &block = blocks[slot++];
+        auto &plan = views[80 + core];
+        block.add_inout(plan);
+        for (unsigned i = 0; i < 3; ++i)
+            block.add_input(views[20 + i]);
+        block.add_input(plan);
+        block.add_scalar(80u, id, 0u);
+        launch.placement.emplace_back(core);
+        launch.block_args.push_back(&block);
+    }
     orchestration::define_group(id, members, true);
     CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(20);
-    invocation.launch_spec.set_require_sync_start(peer_inputs);
+    invocation.launch_spec.set_block_num(30);
     orchestration::submit(234, invocation, launch);
 }
 }  // namespace dsv41::hc_ffn

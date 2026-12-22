@@ -34,7 +34,7 @@ class Program:
     def register(self, worker):
         return worker.register(
             ChipCallable.build(
-                signature=[D.INOUT] * 20 + [D.IN] * 60 + [D.SCALAR] * 86,
+                signature=[D.INOUT] * 20 + [D.IN] * 90 + [D.SCALAR] * 86,
                 func_name="aicpu_orchestration_entry",
                 config_name="aicpu_orchestration_config",
                 binary=self.orchestration,
@@ -48,7 +48,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
     root = Path(__file__).parent / "kernels"
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     core = CoreCallable.build(
-        signature=[D.INOUT] + [D.IN] * 3 + [D.SCALAR] * 4,
+        signature=[D.INOUT] + [D.IN] * 4 + [D.SCALAR] * 3,
         binary=compiler.compile_incore(
             str(root / "incore/kernel.cpp"),
             core_type="",
@@ -141,7 +141,7 @@ def arguments(binding, child, *, group_id):
     from simpler.task_interface import TensorArgType as T  # noqa: PLC0415
 
     if type(group_id) is not int or group_id not in range(8):
-        raise ValueError("HC FFN requires its 80-owner Group ID")
+        raise ValueError("HC FFN requires a full-die Group ID")
     args = TaskArgs()
     blocks = [binding["blocks"][r] for r in binding["ranks"][child]]
     for block in blocks:
@@ -149,6 +149,8 @@ def arguments(binding, child, *, group_id):
     for block in blocks:
         for source in block[1:]:
             args.add_tensor(source, T.INPUT)
+    for plan in binding["plans"][child]:
+        args.add_tensor(plan, T.INPUT)
     for value in (child, *binding["device_ids"], group_id):
         args.add_scalar(value)
     for owner, mask in zip(binding["owners"], binding["masks"], strict=True):

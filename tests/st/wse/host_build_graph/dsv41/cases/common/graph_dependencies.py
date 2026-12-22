@@ -185,9 +185,9 @@ def _layer_plan(child, active, *, engram=False):
             # K138 reuses K221 directly on every Core not occupied by Post.
             138: (30, (index, "post", 221) if active < 30 else (index, "post")),
             134: (20, (216, 221, 138)),
-            26: (16, (134,)),
+            26: (30, (134,)),
             101: (20, (26,)),
-            234: (20, (101,)),
+            234: (30, (101,)),
             238: (30, (234,)),
             244: (30, (238,)),
         }

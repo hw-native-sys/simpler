@@ -772,7 +772,7 @@ def check_capture(binding, events):
     assert single_dispatch(counts, binding.device_ids), counts
     post = len(binding.scan_producer.index.scan_inputs["scan_q"])
     eng = int("engram" in binding.bindings.records)
-    assert counts["tasks"] == 85 + 4 * eng and counts["blocks"] == 1712 + post + 80 * eng
+    assert counts["tasks"] == 85 + 4 * eng and counts["blocks"] == 1808 + post + 80 * eng, counts
     if eng:
         assert counts["by_kernel"]["104"] == dict(role="compute", tasks=4, blocks=80)
     assert counts["unclassified"] == 0

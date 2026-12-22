@@ -11,7 +11,7 @@
 #include "deploy.h"
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
-    return {.expected_arg_count = static_cast<int>(32 + dsv41::wo_input::Scalars + args.scalar<unsigned>(6))};
+    return {.expected_arg_count = static_cast<int>(62 + dsv41::wo_input::Scalars + args.scalar<unsigned>(6))};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     dsv41::orchestration::Composition graph;
