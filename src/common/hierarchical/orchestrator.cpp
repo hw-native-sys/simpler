@@ -214,9 +214,10 @@ void Orchestrator::collect_run_resources(
             }
             // Host descriptors can expose their backing to host-side helpers.
             // Conservatively cover all of it; device tensors use stride-aware bounds.
+            const auto origin = host_window_origin(tensor.buffer);
             auto bytes = tensor.buffer.address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ?
                              tensor_byte_range(tensor) :
-                             TensorByteRange{0, tensor.buffer.nbytes};
+                             TensorByteRange{origin, origin + tensor.buffer.nbytes};
             bool write = args.tag(i) != TensorArgType::INPUT;
             if (args.tag(i) == TensorArgType::NO_DEP) {
                 write = tensor.buffer.access != static_cast<uint8_t>(AccessMode::READ);

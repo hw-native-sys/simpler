@@ -59,11 +59,21 @@ Tensor make_tensor() {
     return r;
 }
 
-// An address-bearing backend body is exactly one u64 LE base.
+// An address-bearing backend starts with a u64 LE base.
 void set_address_body(Tensor &r, uint64_t base) {
     std::memset(r.buffer.body, 0, DESC_MAX_BYTES);
     r.buffer.body_len = static_cast<uint16_t>(BACKEND_ADDRESS_BODY_BYTES);
     std::memcpy(r.buffer.body, &base, sizeof(base));
+}
+
+Tensor make_host_window(BackendKind kind, uint64_t origin) {
+    Tensor r = make_tensor();
+    r.buffer.backend_kind = static_cast<uint8_t>(kind);
+    if (kind == BackendKind::FORK_SHM_WINDOW) set_address_body(r, 0x7F0000000000ULL);
+    std::memcpy(r.buffer.body + r.buffer.body_len, &origin, sizeof(origin));
+    r.buffer.body_len += sizeof(origin);
+    r.byte_offset = 0;
+    return r;
 }
 
 void set_vmm_shareable_body(BufferDescriptor &h, int32_t device_id, uint64_t handle, uint64_t mapping_bytes) {
@@ -123,6 +133,9 @@ TEST(BufferAbi, EnumValuesAreFrozen) {
     EXPECT_EQ(static_cast<uint8_t>(BackendKind::DEVICE_MALLOC), 4);
     EXPECT_EQ(static_cast<uint8_t>(BackendKind::FORK_COW), 5);
     EXPECT_EQ(static_cast<uint8_t>(BackendKind::VMM_SHAREABLE), 6);
+    EXPECT_EQ(static_cast<uint8_t>(BackendKind::SHARED_FD_SLICE), 7);
+    EXPECT_EQ(static_cast<uint8_t>(BackendKind::POSIX_SHM_WINDOW), 8);
+    EXPECT_EQ(static_cast<uint8_t>(BackendKind::FORK_SHM_WINDOW), 9);
 }
 
 // --- memcpy round trip -------------------------------------------------------------------------
@@ -370,8 +383,33 @@ TEST(BufferAbi, VmmShareableRejectsMalformedBody) {
     EXPECT_THROW(validate_buffer_descriptor(negative_device), std::invalid_argument);
 
     BufferDescriptor out_of_range = make_vmm_shareable_descriptor();
-    out_of_range.backend_kind = 8;
+    out_of_range.backend_kind = 10;
     EXPECT_THROW(validate_buffer_descriptor(out_of_range), std::invalid_argument);
+}
+
+TEST(BufferAbi, HostWindowRequiresValidBackingAndRepresentableSpan) {
+    for (auto kind : {BackendKind::POSIX_SHM_WINDOW, BackendKind::FORK_SHM_WINDOW}) {
+        SCOPED_TRACE(static_cast<int>(kind));
+        Tensor window = make_host_window(kind, 128);
+        EXPECT_NO_THROW(validate_tensor(window));
+        EXPECT_THROW(validate_tensor(make_host_window(kind, 1)), std::invalid_argument);
+        EXPECT_THROW(validate_buffer_descriptor(make_host_window(kind, UINT64_MAX).buffer), std::invalid_argument);
+
+        std::memset(window.buffer.body, 0, DESC_MAX_BYTES);
+        EXPECT_THROW(validate_buffer_descriptor(window.buffer), std::invalid_argument);
+        window.buffer.body_len = sizeof(uint64_t);
+        std::memcpy(window.buffer.body, "psm_test", window.buffer.body_len);
+        EXPECT_THROW(validate_buffer_descriptor(window.buffer), std::invalid_argument);
+    }
+}
+
+TEST(BufferAbi, HostWindowOverlapUsesOwnerCoordinates) {
+    Tensor left = make_host_window(BackendKind::POSIX_SHM_WINDOW, 128);
+    const Tensor right = make_host_window(BackendKind::FORK_SHM_WINDOW, 256);
+    // Both views span 128 bytes. Equal local offsets name adjacent owner ranges.
+    EXPECT_FALSE(tensors_overlap(left, right));
+    left.byte_offset = 128;
+    EXPECT_TRUE(tensors_overlap(left, right));
 }
 
 TEST(BufferAbi, VmmShareableIsNotAnAddressBearingEightByteBody) {

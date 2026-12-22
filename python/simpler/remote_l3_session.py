@@ -21,7 +21,7 @@ import struct
 import threading
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
@@ -123,6 +123,7 @@ from .remote_l3_protocol import (
     FrameHeader,
     FrameType,
     HelloPayload,
+    ImportBufferRequest,
     ImportBufferResult,
     ReadyState,
     RemoteAddressSpace,
@@ -234,9 +235,8 @@ class _RemoteBufferEntry:
         """The owner-side ``Buffer`` every task arg over this backing views.
 
         One per entry, so two args naming different sub-ranges of one backing carry one canonical
-        identity and dependency inference sees the edge between them. The descriptor spans the whole
-        entry (``nbytes`` from ``addr``); a sub-range is a ``byte_offset`` on the view, never a
-        second identity.
+        identity and dependency inference sees the edge between them. The descriptor spans
+        the import window or the owned allocation. Tensor offsets start at that span's base.
         """
         if isinstance(self.data, Buffer):
             return self.data
@@ -567,24 +567,18 @@ def _buffer_key(buffer_id: int, generation: int) -> tuple[int, int]:
     return int(buffer_id), int(generation)
 
 
-def _import_wire_buffer(export_desc: Any, shm: SharedMemoryAttachment, base: int) -> Buffer:
-    """The wire ``Buffer`` naming an imported backing, whose owner is another worker's process.
-
-    The backing is named by ``remote_backing_identity`` — the one rule the submitting L4's
-    ``REMOTE_SIDECAR`` placeholder also uses — so one remote backing carries one identity on both
-    sides of the hop. It is minted here, at IMPORT_BUFFER, because a local address for an imported
-    shm exists from then on and every later task over it must name the same backing.
-    """
+def _import_wire_buffer(request: ImportBufferRequest, shm: SharedMemoryAttachment) -> Buffer:
+    """Name the owner's allocation while exposing only the importing worker's grant."""
+    export_desc = request.export_desc
     return Buffer(
         identity=remote_backing_identity(export_desc.owner_worker_id, export_desc.buffer_id, export_desc.generation),
         owner_worker_path_id=intern_worker_path(f"remote/{int(export_desc.owner_worker_id)}"),
         address_space=AddressSpace.HOST,
-        access=AccessMode.READWRITE,
-        backend_kind=BackendKind.POSIX_SHM,
-        nbytes=shm.size,
-        body=shm.name.encode("utf-8"),
-        shm=None,
-        base=int(base),
+        access=_ACCESS_MODES[request.requested_access_flags],
+        backend_kind=BackendKind.POSIX_SHM_WINDOW,
+        nbytes=export_desc.nbytes,
+        body=shm.name.encode("utf-8") + struct.pack("<Q", export_desc.offset),
+        base=shm.address + export_desc.offset,
     )
 
 
@@ -840,7 +834,7 @@ class _HostStage:
             ):
                 raise ValueError("invalid Host stage extent or direction")
             if self.pool is not None:
-                access = {1: AccessMode.READ, 2: AccessMode.WRITE, 3: AccessMode.READWRITE}[direction]
+                access = _ACCESS_MODES[direction]
                 buf, reused = self.pool.acquire(size, access)
             else:
                 buf = self.worker.create_buffer(size)
@@ -913,6 +907,7 @@ class _HostStage:
 
 
 _ACCESS_BITS = {AccessMode.READ: 1, AccessMode.WRITE: 2, AccessMode.READWRITE: 3}
+_ACCESS_MODES = {bits: mode for mode, bits in _ACCESS_BITS.items()}
 
 
 def _host_access(grant, flags, meta, chip: ChipCallable | None, index: int) -> AccessMode:
@@ -1041,9 +1036,8 @@ def _materialize_task_args(  # noqa: PLR0912, PLR0913 -- inline and resident Hos
                         host_writebacks.append(backing)
             else:
                 entry = _resolve_session_backing(desc, buffers, worker_id, placeholder=tensor.buffer)
-                # The placeholder starts at the import window. A POSIX mapping starts at the allocation.
-                expected_offset += entry.offset
-                backing, byte_offset = entry.wire_buffer(), int(desc.offset)
+                # The sidecar uses owner coordinates. Both Tensor descriptors start at the window.
+                backing, byte_offset = entry.wire_buffer(), int(desc.offset) - entry.offset
             if expected_offset != int(byte_offset):
                 raise ValueError("remote TASK tensor byte_offset disagrees with its sidecar range")
             # Inline L3 buffers are registered on the Worker, so downstream
@@ -1051,12 +1045,14 @@ def _materialize_task_args(  # noqa: PLR0912, PLR0913 -- inline and resident Hos
             if (
                 forward_mapped_host
                 and desc.address_space != RemoteAddressSpace.HOST_INLINE
-                and backing.backend_kind == BackendKind.POSIX_SHM
+                and backing.backend_kind in (BackendKind.POSIX_SHM, BackendKind.POSIX_SHM_WINDOW)
             ):
                 backing = _borrow_host_mapping_for_child(backing)
                 inline_backings.append(backing)
             view = backing.tensor(tensor.shapes, tensor.dtype, strides=tensor.strides, byte_offset=byte_offset)
             tag, transfer = l3_args or (TensorArgType.INPUT, None)
+            if desc.address_space == RemoteAddressSpace.REMOTE_WINDOW and backing.access == AccessMode.WRITE:
+                tag = TensorArgType.OUTPUT_EXISTING
             if chip is not None and l3_args is None and desc.address_space == RemoteAddressSpace.HOST_INLINE:
                 # Untagged H2D copies use the CHIP signature validated during binding.
                 tag = {
@@ -1080,6 +1076,12 @@ def _borrow_host_mapping_for_child(backing: Buffer) -> Buffer:
     # This L3 already holds a shared mapping. Expose its process-local VA to
     # the L3 scheduler's inline staging, while the command loop retains the
     # original mapping through the child task and output writeback.
+    if backing.backend_kind == BackendKind.POSIX_SHM_WINDOW:
+        return replace(
+            backing,
+            backend_kind=BackendKind.FORK_SHM_WINDOW,
+            body=struct.pack("<Q", backing.base) + backing.body[-8:],
+        )
     identity = backing.identity
     return wrap_fork_inherited(
         backing.base,
@@ -2084,7 +2086,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             export_desc.address_space,
                             offset=int(export_desc.offset),
                         )
-                        entry.wire = _import_wire_buffer(export_desc, shm, entry.addr)
+                        entry.wire = _import_wire_buffer(request, shm)
                         buffers[key] = entry
                         result = ImportBufferResult(
                             importer_worker_id=worker_id,

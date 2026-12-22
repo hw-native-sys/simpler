@@ -62,12 +62,10 @@ inline constexpr uint16_t BUFFER_DESCRIPTOR_MAGIC = 0x5342;  // 'BS' little-endi
 // process and second.
 inline constexpr uint32_t OWNER_INSTANCE_ID_BYTES = 8;
 
-// Backend body upper bound. POSIX_SHM uses a shm name; VMM_SHAREABLE uses a fixed 24-byte overlay;
-// every address-bearing backend stores a single u64 address.
+// A Host window appends its u64 byte origin to the shm name or local address.
 inline constexpr uint32_t DESC_MAX_BYTES = 32;
 
-// Body width of every address-bearing backend: one u64 little-endian base. Exact, not a maximum —
-// a shorter body reads as a truncated pointer indistinguishable from a real one.
+// Width of a little-endian base address in the backend body.
 inline constexpr uint32_t BACKEND_ADDRESS_BODY_BYTES = 8;
 
 // VMM_SHAREABLE body: int32 device_id, uint32 reserved 0, uint64 shareable_handle, uint64 mapping_bytes.
@@ -83,8 +81,7 @@ enum class AccessMode : uint8_t {
 
 // Materialization backend of a buffer. The consumer resolves a Tensor to a local address via the
 // import registry keyed by canonical identity; this tag selects how. REMOTE_SIDECAR is reserved for
-// P2 and rejected on decode in P1. Values 0–7 are assigned; 8.. reserved
-// (unknown tag => reject).
+// the separate remote argument descriptor.
 //
 // FORK_SHM and FORK_COW materialize identically — the body is a base VA the child already has,
 // inherited across the fork — but the kernel's write semantics are opposite, so they are separate
@@ -104,6 +101,8 @@ enum class BackendKind : uint8_t {
     FORK_COW = 5,
     VMM_SHAREABLE = 6,
     SHARED_FD_SLICE = 7,
+    POSIX_SHM_WINDOW = 8,
+    FORK_SHM_WINDOW = 9,
 };
 
 /**
@@ -195,10 +194,26 @@ static_assert(offsetof(BufferDescriptor, owner_worker_path_id) == 48);
 static_assert(offsetof(BufferDescriptor, body_len) == 52);
 static_assert(offsetof(BufferDescriptor, body) == 56);
 
+inline bool is_host_window(const BufferDescriptor &descriptor) {
+    const auto kind = static_cast<BackendKind>(descriptor.backend_kind);
+    return kind == BackendKind::POSIX_SHM_WINDOW || kind == BackendKind::FORK_SHM_WINDOW;
+}
+
+// Tensor offsets are window-relative. Dependency keys use the owner's byte coordinates.
+inline uint64_t host_window_origin(const BufferDescriptor &descriptor) {
+    if (!is_host_window(descriptor)) return 0;
+    const auto len = descriptor.body_len;
+    if (len <= sizeof(uint64_t) || len > DESC_MAX_BYTES)
+        throw std::invalid_argument("invalid BufferDescriptor: missing Host window backing or origin");
+    uint64_t origin;
+    std::memcpy(&origin, descriptor.body + len - sizeof(origin), sizeof(origin));
+    return origin;
+}
+
 inline bool is_fork_host_buffer(const BufferDescriptor &descriptor) {
     const auto kind = static_cast<BackendKind>(descriptor.backend_kind);
     return descriptor.address_space == static_cast<uint8_t>(AddressSpace::HOST) &&
-           (kind == BackendKind::FORK_SHM || kind == BackendKind::FORK_COW);
+           (kind == BackendKind::FORK_SHM || kind == BackendKind::FORK_COW || kind == BackendKind::FORK_SHM_WINDOW);
 }
 
 // Field-wise, so neither the struct padding nor the unused tail of `body` takes part: two decodes of
@@ -266,7 +281,7 @@ inline void validate_buffer_descriptor(const BufferDescriptor &h) {
     if (h.address_space > static_cast<uint8_t>(AddressSpace::DEVICE))
         reject("invalid BufferDescriptor: address_space out of range");
     if (h.access > static_cast<uint8_t>(AccessMode::READWRITE)) reject("invalid BufferDescriptor: access out of range");
-    if (h.backend_kind > static_cast<uint8_t>(BackendKind::SHARED_FD_SLICE))
+    if (h.backend_kind > static_cast<uint8_t>(BackendKind::FORK_SHM_WINDOW))
         reject("invalid BufferDescriptor: backend_kind out of range");
     if (h.body_len > DESC_MAX_BYTES) reject("invalid BufferDescriptor: body_len exceeds DESC_MAX_BYTES");
     if (h.identity.generation == 0) reject("invalid BufferDescriptor: generation 0 is reserved (uninitialized)");
@@ -290,12 +305,19 @@ inline void validate_buffer_descriptor(const BufferDescriptor &h) {
     // Per-backend body schema. `backend_kind` says how the consumer reads `body`, so a body that
     // does not fit the reading is not a smaller backing — it is a different value. A DEVICE_MALLOC
     // body of 3 bytes reads as a TRUNCATED pointer with nothing to distinguish it from a real one.
+    auto backing_len = h.body_len;
+    if (is_host_window(h)) {
+        if (host_window_origin(h) > UINT64_MAX - h.nbytes)
+            reject("invalid BufferDescriptor: Host window span overflows uint64");
+        backing_len -= sizeof(uint64_t);
+    }
     switch (backend) {
+    case BackendKind::FORK_SHM_WINDOW:
     case BackendKind::FORK_SHM:
     case BackendKind::FORK_COW:
     case BackendKind::DEVICE_MALLOC:
     case BackendKind::VMM_WINDOW: {
-        if (h.body_len != BACKEND_ADDRESS_BODY_BYTES)
+        if (backing_len != BACKEND_ADDRESS_BODY_BYTES)
             reject("invalid BufferDescriptor: an address-bearing backend body must be exactly 8 bytes");
         uint64_t base = 0;
         std::memcpy(&base, h.body, BACKEND_ADDRESS_BODY_BYTES);
@@ -303,14 +325,15 @@ inline void validate_buffer_descriptor(const BufferDescriptor &h) {
         if (base == 0) reject("invalid BufferDescriptor: address-bearing backend body is a null base");
         break;
     }
+    case BackendKind::POSIX_SHM_WINDOW:
     case BackendKind::POSIX_SHM: {
         // The consumer opens this by name, and the Python side decodes it as UTF-8 before the open.
         // Restricting the name to printable ASCII other than '/' makes that decode total instead of
         // a second, weaker schema: it is a UTF-8 subset, so bytes that pass here always decode. '/'
         // is excluded because shm_open forbids it inside a name; space and the control range because
         // the name is rendered into paths and diagnostics.
-        if (h.body_len == 0) reject("invalid BufferDescriptor: POSIX_SHM body must carry a shm name");
-        for (uint16_t i = 0; i < h.body_len; ++i) {
+        if (backing_len == 0) reject("invalid BufferDescriptor: POSIX_SHM body must carry a shm name");
+        for (uint16_t i = 0; i < backing_len; ++i) {
             const auto c = static_cast<unsigned char>(h.body[i]);
             if (c < 0x21 || c > 0x7E || c == '/') {
                 reject("invalid BufferDescriptor: POSIX_SHM shm name must be printable ASCII without '/'");
@@ -396,6 +419,7 @@ inline void validate_tensor(const Tensor &r) {
     const uint64_t elem = get_element_size(r.dtype);
     if (elem == 0) reject("invalid Tensor: unknown dtype");
     if (r.byte_offset % elem != 0) reject("invalid Tensor: byte_offset is not a multiple of the dtype size");
+    if (host_window_origin(h) % elem != 0) reject("invalid Tensor: Host window origin is not dtype-aligned");
 
     for (uint32_t i = 0; i < r.ndims; ++i) {
         if (r.shapes[i] == 0) reject("invalid Tensor: shape dimension is zero");
@@ -484,8 +508,9 @@ struct TensorFootprint {
 
 inline TensorFootprint tensor_footprint(const Tensor &r) {
     TensorFootprint f{};
-    f.byte_offset = r.byte_offset;
-    f.backing_nbytes = r.buffer.nbytes;
+    const auto origin = host_window_origin(r.buffer);
+    f.byte_offset = tensor_add_sat(origin, r.byte_offset);
+    f.backing_nbytes = tensor_add_sat(origin, r.buffer.nbytes);
     f.ndims = r.ndims;
     f.dtype = r.dtype;
     for (uint32_t i = 0; i < MAX_WIRE_TENSOR_DIMS; ++i) {

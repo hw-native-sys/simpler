@@ -824,7 +824,11 @@ class _RemoteTaskArgsSidecar:
 
 @dataclass(frozen=True)
 class RemoteTensorRef:
-    """A tensor argument that lives on, or travels to, a remote worker."""
+    """A tensor argument that lives on, or travels to, a remote worker.
+
+    ``nbytes`` defaults to the byte size of the tensor view. An explicit
+    range must cover the view and fit within the handle.
+    """
 
     handle: RemoteBufferHandle
     offset: int = 0
@@ -843,12 +847,15 @@ class RemoteTensorRef:
         object.__setattr__(self, "offset", int(self.offset))
         if self.offset < 0:
             raise ValueError("RemoteTensorRef.offset must be non-negative")
-        nbytes = _remote_tensor_nbytes(shape, self.dtype) if self.nbytes is None else int(self.nbytes)
+        view_nbytes = _remote_tensor_nbytes(shape, self.dtype)
+        nbytes = view_nbytes if self.nbytes is None else int(self.nbytes)
         object.__setattr__(self, "nbytes", nbytes)
         payload = bytes(self.inline_payload)
         object.__setattr__(self, "inline_payload", payload)
         if nbytes < 0:
             raise ValueError("RemoteTensorRef.nbytes must be non-negative")
+        if nbytes < view_nbytes:
+            raise ValueError("RemoteTensorRef.nbytes is smaller than the tensor view extent")
         if self.handle.address_space == RemoteAddressSpace.HOST_INLINE:
             if len(payload) != nbytes:
                 raise ValueError("HOST_INLINE payload length must match RemoteTensorRef.nbytes")
