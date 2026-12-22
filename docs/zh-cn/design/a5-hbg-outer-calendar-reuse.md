@@ -111,6 +111,8 @@ A5 与 WSE 的手写 Orch、PyPTO 生成器、示例、测试与基准脚本一�
 两层也都直接复用，不再采样或训练。需要训练某一层时，可以为该层选一个新桶。
 
 Worker 或 Callable 注册时设置 `disable_pgo=True` 会同时跳过两层缓存和训练，此时无需设置 `outer_calendar_hash`。
+此时，Host 在一次绑定内为每个录制的 Graph 模板只生成一份静态排程。即使 `calendar_hash` 不同，
+同一模板的调用也共享这份排程。每次调用仍有独立的实参、外部依赖和完成状态。下一次绑定会重新排程。
 A5 和 WSE 的 Graph 提交始终要求显式传入 `GraphSubmitOptions`。
 
 ### 2.4 多卡独立排布
