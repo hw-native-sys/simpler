@@ -31,6 +31,8 @@ __all__ = [
     "EXPERT_UP",
     "EXPERT_DOWN",
     "require_die",
+    "require_collective_die",
+    "collective_lanes",
     "core_lists",
     "allocate_frames",
     "FrameInputs",
@@ -65,6 +67,25 @@ def require_die(worker, device_ids=(0, 1, 2, 3)):
             continue
         raise ValueError("DSv4.1 requires the selected 30-Core test model")
     return memories
+
+
+def require_collective_die(worker, device_ids):
+    """Match child tensor order to physical collective endpoints before any upload."""
+    devices = tuple(device_ids)
+    if tuple(worker._config["device_ids"]) != devices:
+        raise ValueError("Collective device_ids must match Worker device order")
+    return devices
+
+
+def collective_lanes(memories, devices, slots, addresses):
+    """Encode canonical Core ranks and independent application SRAM offsets in logical order."""
+    import struct  # noqa: PLC0415
+
+    indices = {slot: i for i, slot in enumerate(sorted(slots, key=lambda s: (devices[s[0]], s[1])))}
+    return b"".join(
+        struct.pack("<II", indices[child, core], address.base - memories[child].get_base_addr(coreid=core).base)
+        for (child, core), address in zip(slots, addresses, strict=True)
+    )
 
 
 def _ordered_values(values):

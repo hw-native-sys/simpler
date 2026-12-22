@@ -32,7 +32,7 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     return CoreCallable.build(
-        signature=[D.INOUT] + [D.IN] * 17 + [D.SCALAR] * 2,
+        signature=[D.INOUT] + [D.IN] * 9 + [D.SCALAR] * 3,
         binary=compiler.compile_incore(
             str(Path(__file__).parent / "kernels/incore/kernel.cpp"),
             core_type="",
@@ -81,6 +81,9 @@ def _encode(value, name):
 
 def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, batch=None):
     """Bind resident sources or encode the Host fields directly for their consumers."""
+    from ...common.deployment import require_collective_die  # noqa: PLC0415
+
+    device_ids = require_collective_die(worker, device_ids)
     attention = _encode(inputs["attention"], "attention")
     rotation = inputs["rotation"]
     with preparation(worker, batch) as active:
@@ -119,7 +122,7 @@ def arguments(binding, *, group_id, local_packets=False):
             args.add_tensor(address.tensor((L.ARENA,), DataType.UINT8), TensorArgType.INOUT)
         for source in (*binding["rotation"][child], *binding["attention"]):
             args.add_tensor(source.tensor, TensorArgType.INPUT)
-        transfers = binding["remote"][child] | (int(local_packets) << 16)
+        transfers = binding["remote"][child] | (int(local_packets) << 16) | (int(any(binding["remote"])) << 17)
         for value in (child, *binding["device_ids"], group_id, len(binding["attention"]), transfers):
             args.add_scalar(value)
         for cores in binding["cores"]:

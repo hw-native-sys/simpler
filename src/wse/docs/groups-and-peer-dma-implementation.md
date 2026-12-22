@@ -9,12 +9,9 @@ can still publish to home GM and pull from that GM into Local SRAM.
 Each Device has four regions of 16 local slots and eight cross-region slots. The application declares
 `GroupMember{core_id, pe_id}`. The orchestration wrapper adds the executing
 Device ID to form each `GroupEndpoint` in the launch image. Admission and DFX
-retain physical ownership. The kernel's `member(rank)` returns the original pair.
-
-The [shared-domain test model](../../../tests/st/wse/configs/README.md) retains
-internal coverage of multi-Device admission and physical endpoint validation.
-These tests inject physical lists directly into the backend. The public Group
-API accepts only members of the executing Device.
+retain physical ownership. The kernel receives the complete physical endpoint
+from `member(rank)`. The [shared-domain test model](../../../tests/st/wse/configs/README.md)
+exercises `rt_define_wse_domain_group` on all participating Devices.
 
 Whole submissions validate every participating Device before releasing any
 kernel, including ordinary SS peers. Runtime start cohorts, Block barriers and
@@ -154,8 +151,8 @@ regression coverage. The output bundle records the exact executed checks.
 
 ## Direct peer DMA checks
 
-The [DMA engine tests](../../../tests/ut/py/wse/dma_engine_check.cpp) reject
-cross-Device pushes and pulls even when the Devices share a GM domain.
+The [DMA engine tests](../../../tests/ut/py/wse/dma_engine_check.cpp) cover
+cross-Device pushes and pulls in one GM domain and reject transfers outside it.
 The [lifetime test](../../../tests/st/wse/host_build_graph/dma/test_dma_lifetime.py)
 holds the producer through a delayed copy and a timed-out wait.
 

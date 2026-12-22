@@ -24,9 +24,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         if (mode == 3) members.back().device_id = other;
         if (mode == 4 && device == right) members.back().pe_id = 1;
         if (mode == 5 && device == right) std::swap(members[0], members[1]);
-        // Exercise the multi-Device admission protocol directly on the shared-domain test profile.
-        auto *ctx = current_orch_context();
-        static_cast<const WseOrchOps *>(ctx->ops)->define_group(ctx, 0, std::move(members));
+        rt_define_wse_domain_group(0, std::move(members));
         launch.group_ids = {0};
     }
     CoreTaskArgs task;

@@ -11,7 +11,7 @@
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
 #include "intrinsic.h"
-#include <wse/group.h>
+#include "../../../../common/collective_lanes.h"
 #include "../orchestration/layout.h"
 #include "../../../../common/exchange/rows.h"
 #include "mx32_tile.h"
@@ -49,6 +49,14 @@ static void pack_wo_head(unsigned pe, HeadAt head_at, float *rotation_base, uint
         }
     }
 }
+static void unpack_wo_heads(unsigned pe, uint8_t *packet, uint8_t *codes_base, uint8_t *scales_base) {
+    for (unsigned t = 2 * pe; t < 2 * pe + 2; ++t)
+        for (unsigned h = 0; h < 8; ++h) {
+            exchange::copy_bytes(codes_base + 4096 * t + 512 * h, packet + 4224 * h + 512 * t, 512);
+            exchange::copy_bytes(scales_base + 128 * t + 16 * h, packet + 4224 * h + 4096 + 16 * t, 16);
+        }
+}
+
 }  // namespace
 
 extern "C" void kernel_entry(int64_t *args) {
@@ -58,14 +66,14 @@ extern "C" void kernel_entry(int64_t *args) {
     };
     auto *arena = bytes(0);
     const unsigned pe = get_pe_id();
-    auto group = wse::init_group(args, args[18]);
+    auto group = wse::init_group(args, args[10]);
     auto block = wse::init_block_group(args);
     pipe_sync();
-    group.sync();
+    if (args[12]) group.sync();
     auto head = [&](unsigned token, uint64_t) {
         return bytes(2 + token);
     };
-    const unsigned transfers = args[19];
+    const unsigned transfers = args[11];
     if (transfers & 2) exchange::gather_rows(pe, 1, 8, exchange::UniformColumns{1024}, head, arena + layout::HEADS);
     auto *rotation = bytes(1);
     if (transfers & 1) {
@@ -79,17 +87,28 @@ extern "C" void kernel_entry(int64_t *args) {
         return reinterpret_cast<Bf16 *>((transfers & 2) ? arena + layout::HEADS + token * 1024 : bytes(2 + token));
     };
     pack_wo_head(pe, local_head, reinterpret_cast<float *>(rotation), arena + layout::PACKET);
-    // All input reads are complete and all eight packets in each head group are ready.
     pipe_sync();
-    group.sync();
-    auto codes = [&](unsigned source, uint64_t) {
-        return bytes(10 + source);
-    };
-    auto scales = [&](unsigned source, uint64_t) {
-        return bytes(10 + source) + 4096;
-    };
-    exchange::gather_rows(pe, 8, 8, exchange::UniformColumns{512}, codes, arena + layout::CODES);
-    exchange::gather_rows(pe, 8, 8, exchange::UniformColumns{16}, scales, arena + layout::SCALES);
+    block.sync();
+    if (pe == 0) {
+        constexpr unsigned width = 4224;
+        constexpr auto count = wse::allgather_requirements(8, 0, width).counter_count;
+        static_assert(count * sizeof(uint32_t) <= layout::ARENA - layout::NOTIFY);
+        std::array<dsv41::LaneEntry, 8> entries{};
+        std::array<wse::CollectiveBuffer, 8> buffers{};
+        const auto *table = reinterpret_cast<const dsv41::LaneEntry *>(arena + layout::TABLE);
+        for (unsigned i = 0; i < 8; ++i) {
+            entries[i] = table[i];
+            // A local packet Group contains only this Device's 16 Cores.
+            if (group.size() == 16 * 4) entries[i].core_rank %= 16;
+            const auto offset = entries[i].offset;
+            buffers[i] = {offset + layout::PACKET, width, offset + layout::GATHERED, 8 * width, 0, 0,
+                          offset + layout::NOTIFY, count};
+        }
+        wse::allgather(args, dsv41::CollectiveLanes<8>(group, entries.data()), buffers, width);
+        // No more writes to these slots until the next grouped launch.
+        std::fill_n(reinterpret_cast<uint32_t *>(arena + layout::NOTIFY), count, 0u);
+    }
+    block.sync();
+    unpack_wo_heads(pe, arena + layout::GATHERED, arena + layout::CODES, arena + layout::SCALES);
     pipe_sync();
-    group.sync();
 }

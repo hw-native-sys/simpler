@@ -45,6 +45,12 @@ static inline void rt_define_wse_group(uint32_t id, const std::vector<wse::Group
         endpoints.push_back({ops->device_id, member.core_id, member.pe_id});
     ops->define_group(ctx, id, std::move(endpoints));
 }
+// All participating Devices declare the same ordered physical endpoints.
+static inline void rt_define_wse_domain_group(uint32_t id, std::vector<wse::GroupEndpoint> members) {
+    auto *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return;
+    static_cast<const WseOrchOps *>(ctx->ops)->define_group(ctx, id, std::move(members));
+}
 static inline int32_t rt_available_core_count() { return rt_available_cluster_count(); }
 
 #include "arg_with_deps.h"  // NOLINT(build/include_subdir)

@@ -14,7 +14,7 @@ from math import prod
 from simpler.task_interface import DataType, get_element_size
 from simpler.wse import SramOperand
 
-from .....common.deployment import FrameInputs, allocate_frames, core_lists, require_die
+from .....common.deployment import FrameInputs, allocate_frames, collective_lanes, core_lists, require_die
 from .....common.fixed_global_regions import native_span
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
@@ -70,6 +70,9 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
     placement = tuple(
         (child, row[block]) for start in (0, 8) for child, row in enumerate(rows) for block in range(start, start + 8)
     ) + tuple((child, row[block]) for block in range(16, 30) for child, row in enumerate(rows))
+    lanes = collective_lanes(
+        memories, device_ids, placement[:64], [windows[c][rows[c].index(k)] for c, k in placement[:64]]
+    )
     tables = [[] for _ in rows]
     remote = [0] * 4
     outputs = dict(codes=[], scales=[])
@@ -83,7 +86,14 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
             initial.write(view, heads[rank])
         start = L.PACKET if heads is not None else L.HEADS
         runtime = address + start
-        batch.workspace(batch.view(runtime.tensor((L.ARENA - start,), DataType.UINT8), address=runtime, **owner))
+        batch.workspace(batch.view(runtime.tensor((L.TABLE - start,), DataType.UINT8), address=runtime, **owner))
+        base = address + L.TABLE
+        group = rank // 8
+        initial.write(
+            batch.view(base.tensor((64,), DataType.UINT8), address=base, **owner), lanes[group * 64 : (group + 1) * 64]
+        )
+        notify = address + L.NOTIFY
+        batch.workspace(batch.view(notify.tensor((64,), DataType.UINT8), address=notify, **owner), data=0)
         table = local.get((child, core))
         if table is None and coefficients is not None:
             target = address + L.ARENA
