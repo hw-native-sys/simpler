@@ -125,7 +125,6 @@ jobs:
           mkdir -p outputs/framework-ci
           git rev-parse HEAD | tee outputs/framework-ci/source.txt
           task-submit --version || echo "::warning::Could not determine task-submit version"
-          task-submit --list
           task-submit --env CANN_ENV --env MANUAL_MODE --env PLATFORM --env PYTEST_ADDOPTS --env FRAMEWORK_WHEEL_SITE \
             --env SIMPLER_FRAMEWORK_BUILD_DIR --env SIMPLER_FRAMEWORK_NATIVE_PROBE --env SIMPLER_FRAMEWORK_DESTROY_SHIM \
             --timeout "$QUEUE_TIMEOUT_S" --max-time "${DEVICE_TIMEOUT_S:-1200}" --device auto --device-num 4 \

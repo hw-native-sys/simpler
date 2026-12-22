@@ -334,7 +334,7 @@ def test_framework_workflow_propagates_manual_selection(tmp_path, mode, platform
     task.write_text(
         f"#!{sys.executable}\nimport json, os, subprocess, sys\n"
         "args = sys.argv[1:]\n"
-        "if args in (['--list'], ['--version']): sys.exit(0)\n"
+        "if args == ['--version']: sys.exit(0)\n"
         "assert args[:6] == ['--env', 'CANN_ENV', '--env', 'MANUAL_MODE', '--env', 'PLATFORM'], args\n"
         "subprocess.run(['bash', '-e', '-c', args[args.index('--run') + 1]], "
         "env={**os.environ, 'TASK_DEVICE': '0'}, check=True)\n"
