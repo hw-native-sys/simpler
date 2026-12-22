@@ -174,20 +174,11 @@ def _paused_tload(worker, domain, dispatch):
                     gate.sendall(b"G")
                     released = True
 
-            control = worker._global_domain_control
-
-            def send(node, command, data, **kwargs):
-                # An early read would block on the paused rank. An early write reaches the idle peer.
-                if command == ControlName.COPY_FROM_DOMAIN:
-                    assert first.done, "read issued before prior TLOAD completion"
-                return control(node, command, data, **kwargs)
+            assert not first.done, "paused TLOAD completed before release"
 
             # A whole-run handoff would wait for the very signal emitted after submit.
             blocked = AssertionError("domain reuse waited for the paused TLOAD run")
-            with (
-                patch.object(first, "_wait_for_handoff", side_effect=blocked),
-                patch.object(worker, "_global_domain_control", send),
-            ):
+            with patch.object(first, "_wait_for_handoff", side_effect=blocked):
                 try:
                     yield resume
                 finally:
@@ -217,12 +208,25 @@ def _check_retained_reuse(worker, domain, dispatch):
     def copy_behind_tload(operation):
         def copy(orch, *_):
             native = orch._o
+            control = worker._global_domain_control
+            admitted = False
 
             def admit(run_id):
+                nonlocal admitted
                 resume()
                 native.await_run_admission(run_id)
+                admitted = True
 
-            with patch.object(orch, "_o", wraps=native) as observed:
+            def send(node, command, data, **kwargs):
+                # Physical END can admit the copy before the prior RunHandle publishes its result.
+                if command in (ControlName.COPY_FROM_DOMAIN, ControlName.COPY_TO_DOMAIN):
+                    assert admitted, f"{command} issued before run admission"
+                return control(node, command, data, **kwargs)
+
+            with (
+                patch.object(orch, "_o", wraps=native) as observed,
+                patch.object(worker, "_global_domain_control", send),
+            ):
                 observed.await_run_admission.side_effect = admit
                 operation(orch)
 

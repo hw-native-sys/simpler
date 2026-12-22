@@ -2,7 +2,10 @@
 
 [Chinese design guide](zh-cn/direct-mpi.md)
 
-A parent Worker schedules its children through one of two backends.
+A [WorkerSpec tree](worker-topology.md#start-and-close-a-tree) uses a single
+transport for the whole hierarchy. Pass `transport="mailbox"` or `"mpi"` to
+`Worker(spec)` to choose explicitly. `"auto"` selects MPI for a cross-host tree.
+The examples below use the level-based constructor.
 
 - **Local mailbox** connects forked children on the same host through
   shared memory. For a local L4 or higher, call `add_worker()` for each

@@ -2,7 +2,7 @@
 
 [English](../direct-mpi.md)
 
-每个父 Worker 使用一种后端调度子节点。后端决定子进程如何启动、任务如何传递，以及父子进程如何共享数据。
+用 [WorkerSpec 声明的树](worker-topology.md)在各层使用同一种传输方式。给 `Worker(spec)` 传入 `transport="mailbox"` 或 `"mpi"` 可显式选择后端，`"auto"` 会为跨机树选择 MPI。下面的示例使用按层级构造 Worker 的方式。
 
 - **本地 Mailbox** 用共享内存连接同一台机器上由父进程 fork 出来的子进程。L4 及以上的父节点在初始化前调用 `add_worker()` 组装本地树。
 - **Direct MPI** 把子节点部署成 MPI 进程，支持单机和多机。只有一个 L3 调度器时，用 `device_ids` 和 `device_ips` 为每个 L2 指定设备和主机。需要多个 L3 调度器时，用 L4 的 `deployment` 一次声明所有子节点。和控制器同机的 L3 也写在部署中，同一个 L4 不能再调用 `add_worker()`。

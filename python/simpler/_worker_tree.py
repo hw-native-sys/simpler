@@ -10,15 +10,20 @@
 
 from __future__ import annotations
 
+import math
 import socket
-from collections.abc import Iterable, Mapping
+import sys
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from ipaddress import IPv4Address
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from .worker_spec import WorkerSpec, WorkerTopology
+
+
+LaunchMode = Literal["local", "mpi", "default_mpi"]
 
 
 def _snapshot_settings(settings: Mapping[str, object]) -> Mapping[str, object]:
@@ -47,15 +52,148 @@ class WorkerPlan:
     """A view of a subtree with one shared snapshot of the root settings."""
 
     topology: WorkerTopology
-    settings: Mapping[str, object]
+    settings: Mapping[str, Any]
+    spec: WorkerSpec | None = None
 
     @classmethod
     def resolve(cls, spec: WorkerSpec, settings: Mapping[str, object]) -> WorkerPlan:
-        return cls(spec.resolve(), _snapshot_settings(settings))
+        return cls(spec.resolve(), _snapshot_settings(settings), spec)
+
+    @classmethod
+    def from_topology(cls, topology: WorkerTopology, settings: Mapping[str, object]) -> WorkerPlan:
+        """An attached MPI executor's placement is fixed by its supervisor."""
+        return cls(topology, _snapshot_settings(settings))
 
     @property
     def children(self) -> tuple[WorkerPlan, ...]:
-        return tuple(WorkerPlan(child, self.settings) for child in self.topology.children)
+        return tuple(
+            WorkerPlan(child, self.settings, self.spec.children[i] if self.spec else None)
+            for i, child in enumerate(self.topology.children)
+        )
+
+    @property
+    def child_id(self) -> int:
+        """Logical ID within a parent. Only the application root has no ID."""
+        assert self.topology.worker_id is not None
+        return self.topology.worker_id
+
+    def _slots(self, kind: str) -> tuple[WorkerPlan, ...]:
+        """Native slots are dense within a kind and follow ascending logical ID."""
+        children = (child for child in self.children if child.topology.kind == kind)
+        return tuple(sorted(children, key=lambda child: child.child_id))
+
+    @property
+    def workers(self) -> tuple[WorkerPlan, ...]:
+        return self._slots("worker")
+
+    @property
+    def subworkers(self) -> tuple[WorkerPlan, ...]:
+        return self._slots("sub")
+
+
+def default_l3_mpi(platform: str, runtime: str) -> bool:
+    from .mpi_direct_topology import supports_direct_mpi  # noqa: PLC0415
+
+    return sys.platform == "linux" and platform in ("a2a3", "a2a3sim") and supports_direct_mpi(platform, runtime)
+
+
+def _descendants(root: WorkerTopology) -> Iterator[WorkerTopology]:
+    for child in root.children:
+        yield child
+        yield from _descendants(child)
+
+
+def _select_launch_mode(plan: WorkerPlan, transport: str, platform_declared: bool) -> LaunchMode:
+    root, settings = plan.topology, plan.settings
+    if transport not in ("auto", "mpi", "mailbox"):
+        raise ValueError("transport must be 'auto', 'mpi' or 'mailbox'")
+    preparation = bool(settings.get("startup_hook") or settings.get("startup_artifacts"))
+    interpreter = settings.get("mpi_python_executable") is not None
+    if root.level == 2:
+        if transport != "auto" or preparation or interpreter:
+            raise ValueError("a standalone L2 has no child transport and requires transport='auto'")
+        return "local"
+    if preparation and not any(child.level >= 3 for child in root.workers):
+        raise ValueError("startup_hook and startup_artifacts require a non-root Direct MPI scheduler")
+    remote = any(child.host != root.host for child in _descendants(root))
+    if remote or preparation or interpreter:
+        if transport == "mailbox":
+            raise ValueError("cross-host placement, startup preparation and mpi_python_executable require MPI")
+        return "mpi"
+    if transport == "auto":
+        # Only standalone L3s use the platform default. A CPU pool opts in
+        # by declaring its platform, and nested schedulers follow the root.
+        if (
+            root.level == 3
+            and (root.workers or (platform_declared and root.subworkers))
+            and default_l3_mpi(settings["platform"], settings["runtime"])
+        ):
+            return "default_mpi"
+        return "local"
+    return "mpi" if transport == "mpi" else "local"
+
+
+def validate_heap_ring_size(size: object) -> None:
+    """The native Worker takes a uint64 byte count. Zero disables the shared heap."""
+    if size is not None and (type(size) is not int or not 0 <= size < 2**64):
+        raise ValueError("heap_ring_size must be a non-negative uint64 byte count")
+
+
+def resolve_launch_plan(spec: WorkerSpec, config: dict[str, Any]) -> tuple[WorkerPlan, LaunchMode]:
+    """Resolve one root declaration and choose the transport for every edge."""
+    from simpler_setup.platform_info import parse_platform  # noqa: PLC0415
+
+    from .mpi_direct_topology import direct_mpi_comm_profile, supports_direct_mpi  # noqa: PLC0415
+    from .startup_preparation import NodeStartupHook  # noqa: PLC0415
+
+    conflicts = config.keys() & {
+        "name",
+        "kind",
+        "worker_id",
+        "host",
+        "children",
+        "device_id",
+        "device_ids",
+        "global_device_rank",
+        "global_device_ranks",
+        "remote_devices",
+        "controller_host",
+        "l2_transport",
+        "num_sub_workers",
+        "subworkers",
+        "remote_session_timeout_s",
+    }
+    if conflicts:
+        raise TypeError(f"unexpected Worker arguments with WorkerSpec: {sorted(conflicts)}")
+    validate_heap_ring_size(config.get("heap_ring_size"))
+    platform_declared = "platform" in config
+    platform = config.setdefault("platform", "a2a3")
+    runtime = config.setdefault("runtime", "tensormap_and_ringbuffer")
+    parse_platform(platform)
+    if not isinstance(runtime, str) or not runtime.strip():
+        raise ValueError("runtime must be a non-empty string")
+    if config.get("comm_profile") is None:
+        config["comm_profile"] = direct_mpi_comm_profile(platform)
+    if config.get("collect_across_runs") is None:
+        config["collect_across_runs"] = False
+    if not isinstance(config["collect_across_runs"], bool):
+        raise TypeError("collect_across_runs must be a bool")
+    if config.get("startup_hook") is not None and not isinstance(config["startup_hook"], NodeStartupHook):
+        raise TypeError("startup_hook must be a NodeStartupHook")
+    for name, default in (("startup_timeout_s", 120.0), ("session_timeout_s", 30.0)):
+        value = config.setdefault(name, default)
+        if type(value) not in (int, float) or not (value > 0 and math.isfinite(value)):
+            raise ValueError(f"Worker {name} must be a positive finite number of seconds")
+    if spec.host is not None and not IPv4Address(spec.host).is_loopback and _source_address(spec.host) != spec.host:
+        raise ValueError(f"root host {spec.host} must be a local address of the application process")
+    plan = WorkerPlan.resolve(spec, config)
+    mode = _select_launch_mode(plan, config.get("transport", "auto"), platform_declared)
+    if mode != "local":
+        if not supports_direct_mpi(platform, runtime):
+            raise ValueError(f"Direct MPI does not support {platform}/{runtime}")
+        if config["comm_profile"] != direct_mpi_comm_profile(platform):
+            raise ValueError("Worker.comm_profile does not match the MPI deployment platform")
+    return plan, mode
 
 
 def _source_address(peer: str) -> str | None:

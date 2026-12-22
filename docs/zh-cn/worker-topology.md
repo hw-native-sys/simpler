@@ -2,7 +2,7 @@
 
 [English](../worker-topology.md)
 
-`WorkerSpec` 是不可变的节点声明。`spec.resolve()` 校验整棵树，为每个节点生成只读的 `WorkerTopology`。解析过程不启动进程、建立 MPI 会话或分配设备。[Worker 执行接口](../user/reference/python-api.md)仍使用独立的构造参数。
+`WorkerSpec` 是不可变的节点声明。`spec.resolve()` 校验整棵树，为每个节点生成只读的 `WorkerTopology`。解析过程不启动进程、建立 MPI 会话或分配设备。将声明传给 [Worker](../user/reference/python-api.md#worker) 即可启动整棵树。
 
 ## 声明节点
 
@@ -83,3 +83,39 @@ nested = site.resolve()["cluster"]["pod"]
 assert nested.worker_id == 0 and tree.worker_id is None
 assert nested["decode"] is not tree["decode"]
 ```
+
+## 启动和关闭整棵树
+
+拓扑在构造时就能显示稀疏逻辑 ID。计算节点的注册、提交和资源接口仍按连续下标寻址。通过这些接口执行任务时，请给计算节点使用从 0 开始的连续 ID。SubWorker 可以使用显式指定的稀疏 ID。
+
+`Worker(spec)` 只解析一次声明。根节点运行在应用进程中，显式填写的根地址必须属于本机。启动前就能从 `worker.spec` 读取原始声明，从 `worker.topology` 查询实际放置。构造后拓扑固定。需要调整树结构时，用新声明创建另一个 Worker。
+
+```python
+from simpler import Worker, WorkerSpec
+
+stage = WorkerSpec(3, name="decode", children=[
+    WorkerSpec(2, name="chip", device_id=0),
+    WorkerSpec(kind="sub", name="cpu"),
+])
+pod = WorkerSpec(4, children=[stage])
+
+with Worker(pod, platform="a2a3sim", transport="mailbox") as worker:
+    assert worker.spec is pod
+    assert worker.topology["decode"]["chip"].global_device_rank == 0
+    worker.init()
+```
+
+进入 `with` 后仍需显式调用 `init()`。它等待整棵树就绪，各层共享同一个启动截止时间。同步的原生初始化调用无法中途打断，可能在截止时间后才返回。Worker 在宣布就绪前会再次检查时间，超时则回滚。启动失败时，根节点回收已取得的资源并拒绝执行任务。复用资源前应检查清理错误。退出 `with` 时自动调用 `close()`，停止接收任务、等待已接收的工作完成并关闭整棵树。
+
+| 部署方式 | 传输选择 |
+| -------- | -------- |
+| 独立 L2 | 在当前进程运行，只接受 `transport="auto"`。 |
+| 单机 L3 至 L6 | `"mailbox"` 使用本地子进程。支持的平台也可以用 `"mpi"` 选择 [Direct MPI](direct-mpi.md)。 |
+| 单机 `"auto"` | 在 Linux 上，带设备的 A2/A3 L3 在两种受支持的运行时均默认使用 MPI。纯 CPU 的 L3 仅在显式指定 A2/A3 平台时采用该默认值。其他本地树使用 Mailbox。 |
+| 跨机、MPI 启动准备或指定 `mpi_python_executable` | 整棵树必须使用 Direct MPI，`"auto"` 会选择它。 |
+
+根节点统一配置，默认值为 `platform="a2a3"`、`runtime="tensormap_and_ringbuffer"`、`transport="auto"`、`startup_timeout_s=120` 和 `session_timeout_s=30`。超时以秒为单位，会话超时适用于 MPI。Direct MPI 使用平台默认的 `comm_profile`。各级调度节点继承 `heap_ring_size`。芯片启动时继承 `collect_across_runs`、适用于 A5 host_build_graph 的 `disable_pgo` 和传给 `init()` 的 `runtime_env`。在 A2/A3 和 A5 真机上，每个自主管理上下文的设备节点都会准备 [SDMA 工作区](../comm-domain.md#sdma-workspace-and-peer-access)。
+
+使用 Direct MPI 时，`startup_artifacts` 接收 `simpler.startup_artifacts` 中的 `StartupArtifactSpec` 对象序列，`startup_hook` 接收 `simpler.startup_preparation` 中的 `NodeStartupHook`。每个非根调度节点先安装归档，再执行一次准备函数。根节点、芯片和 SubWorker 跳过准备。准备函数可返回带 `close()` 方法的对象，用于释放资源。
+
+使用 Direct MPI 时，`worker.init()` 启动内部 Supervisor，由它拉起所有非根 rank 并协调启动和清理。应用进程持有根 Worker，在合并后的通信域中担任 rank 0。

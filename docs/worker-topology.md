@@ -2,7 +2,7 @@
 
 [Chinese](zh-cn/worker-topology.md)
 
-`WorkerSpec` is an immutable declaration. Call `spec.resolve()` to check the tree and get a read-only `WorkerTopology` for each node. Resolution starts no processes, opens no MPI session and allocates no devices. The [execution API](user/reference/python-api.md) takes its own arguments.
+`WorkerSpec` is an immutable declaration. Call `spec.resolve()` to check the tree and get a read-only `WorkerTopology` for each node. Resolution starts no processes, opens no MPI session and allocates no devices. Pass the declaration to [Worker](user/reference/python-api.md#worker) to start the tree.
 
 ## Declare a node
 
@@ -83,3 +83,42 @@ nested = site.resolve()["cluster"]["pod"]
 assert nested.worker_id == 0 and tree.worker_id is None
 assert nested["decode"] is not tree["decode"]
 ```
+
+## Start and close a tree
+
+The topology exposes sparse logical IDs from construction time. Compute
+registration, dispatch and resource APIs still use their existing dense
+worker indices. Use consecutive compute IDs starting at zero when running
+tasks through these APIs. Explicit SubWorker IDs are supported.
+
+`Worker(spec)` resolves the declaration once. The application owns the root, so an explicit root address must be local. `worker.spec` retains the original declaration and `worker.topology` shows the resolved placement before startup. A declared tree is fixed. To change it, create another Worker with a new declaration.
+
+```python
+from simpler import Worker, WorkerSpec
+
+stage = WorkerSpec(3, name="decode", children=[
+    WorkerSpec(2, name="chip", device_id=0),
+    WorkerSpec(kind="sub", name="cpu"),
+])
+pod = WorkerSpec(4, children=[stage])
+
+with Worker(pod, platform="a2a3sim", transport="mailbox") as worker:
+    assert worker.spec is pod
+    assert worker.topology["decode"]["chip"].global_device_rank == 0
+    worker.init()
+```
+
+Entering the block leaves startup explicit. `init()` waits for the whole tree and applies one startup deadline across all levels. A synchronous native initialization call can run past the deadline. The Worker checks the deadline again before publishing readiness, so a late return triggers rollback. If startup fails, the root rolls back acquired resources and rejects work. Check any cleanup errors before reusing the resources. Exiting the block calls `close()`, which stops admission, drains accepted work and shuts down the tree.
+
+| Deployment | Transport |
+| ---------- | --------- |
+| Standalone L2 | Runs in process. Only `transport="auto"` applies. |
+| Single host, L3 to L6 | `"mailbox"` uses local child processes. `"mpi"` uses [Direct MPI](direct-mpi.md) on supported platforms. |
+| Single host, `"auto"` | On Linux, an A2/A3 L3 with devices defaults to MPI for either supported runtime. A CPU-only L3 uses that default when the A2/A3 platform is explicit. Other local trees use Mailbox. |
+| Multiple hosts, MPI preparation or `mpi_python_executable` | Requires Direct MPI for the entire tree. `"auto"` selects it. |
+
+Set options once on the root. The defaults are `platform="a2a3"`, `runtime="tensormap_and_ringbuffer"`, `transport="auto"`, `startup_timeout_s=120` and `session_timeout_s=30`. The session timeout applies to MPI. The platform supplies the default `comm_profile`, which Direct MPI requires. Schedulers inherit `heap_ring_size`. Chip startup inherits `collect_across_runs`, `disable_pgo` for A5 host-built graphs, and the `runtime_env` passed to `init()`. Each owned onboard A2/A3 or A5 chip prepares its [SDMA workspace](comm-domain.md#sdma-workspace-and-peer-access).
+
+For Direct MPI, pass a sequence of `StartupArtifactSpec` objects from `simpler.startup_artifacts` as `startup_artifacts` and an optional `NodeStartupHook` from `simpler.startup_preparation` as `startup_hook`. Each non-root scheduler installs the archives before calling its hook once. The root, chips and SubWorkers skip preparation. A hook may return an object with a `close()` method to release its resources.
+
+With Direct MPI, `worker.init()` starts an internal supervisor that launches all non-root ranks. The application keeps the root Worker and joins the merged communicator as rank 0. The supervisor coordinates startup and cleanup.
