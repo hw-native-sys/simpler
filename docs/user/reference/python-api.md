@@ -314,10 +314,13 @@ Use `buf.tensor(shapes, dtype)` to describe a tensor within a device allocation.
 | `copy_from(dst, src, *, dst_offset=0, src_offset=0, nbytes=None)` | D2H; `dst` is the host `Buffer` (at L2, also any writable buffer). Same defaulting, measured from `dst_offset` on the host side |
 | `create_buffer(nbytes) -> Buffer` / `Buffer.close()` | Shared host backing this Worker owns; build a view over `handle.shm.buf`, name it on the wire with `Tensor(handle, shapes=shapes, dtype=dtype)` |
 | `Buffer.host_view()` | CPU view of the local Host backing. Release the view and its derivatives before closing the backing |
-| `release_buffer(buffer)` | Release Worker-owned storage after accepted uses retire. For a mapped Host Buffer, this also releases its cached registration |
+| `release_buffer(buffer)` | After accepted uses retire, pass the original Host Buffer to its creating Worker to release storage and any cached registration. On direct L2, the registering Worker can also close a wrapped or native device source. Repeated release is safe. |
 | `Buffer.shm.buf` | CPU bytes of shared Host storage. Host-source domain buffers expose the whole rank window; select slices with `domain.buffer_range(name)`. Device-source HBM buffers have `shm=None` |
 | `remote_malloc` / `remote_free` / `remote_copy_to` / `remote_copy_from` | Allocate Host storage on a selected Direct MPI child, transfer data and retire the owner handle. Use the original handle with the parent Worker and session that created it. |
 | `remote_export` / `remote_import` / `remote_release_import` | Share a bounded window between children in the same POSIX shared memory namespace. See [remote buffer ownership](../../direct-mpi/buffers.md#resident-remote-buffers) for access and lifetime rules. |
+
+For [Direct MPI copies](../../direct-mpi/buffers.md), use Host and device
+buffers from the same Worker.
 
 A partial update names the **whole allocation plus an offset** — `copy_to(dev, src,
 dst_offset=32, nbytes=16)`. A handle rebuilt at `base + 32` is not an interior view of that

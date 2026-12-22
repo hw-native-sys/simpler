@@ -245,7 +245,7 @@ device argument. To read a prior device result on the host, wait and explicitly
 copy it before submitting the next call. The caller retains host backing through
 completion; argument registration does not transfer its ownership.
 
-Remote protocol v11 represents location defaults and carries transfer metadata
+Remote protocol v12 represents location defaults and carries transfer metadata
 for staged Host tensors on declarative L4-to-L3 endpoints and A2/A3 `host_build_graph`
 L2 Direct MPI endpoints. The encoder rejects requests the selected endpoint cannot represent.
 The 72-byte `ChipTensor` uses byte 70 for the request. Local endpoints must use the same build, as for every
@@ -417,11 +417,10 @@ ta.add_tensor(Tensor(out_h, shapes=(SIZE,), dtype=DataType.FLOAT32), TensorArgTy
 orch.submit_next_level(chip_handle, ta, cfg, worker=0)
 ```
 
-`TaskArgs` carries `Tensor`s. Tags drive dependency inference, which keys on
-the **canonical identity** — buffer granularity, the successor of the former
-buffer-address key, so every view of one backing lands on one key and no real
-dependency hides behind a differing offset. Which of those candidates actually
-conflict is then decided by their **view geometry**, in two stages:
+`TaskArgs` carries `Tensor`s. Tags drive dependency inference. The scheduler
+groups views by the identity of the underlying allocation. For an imported
+window it adds the window's byte origin to the view offset exactly once.
+It checks for conflicts in allocation coordinates in two stages:
 
 1. **Bounding range.** `[byte_offset, byte_offset + extent)` on each side.
    Disjoint boxes are disjoint views, answered in O(1).
@@ -485,26 +484,30 @@ A `Tensor` on the wire is materialized differently by each consumer:
 | -------- | ------------ |
 | **Chip leaf (L2 runtime)** | Decode the POD blob with `read_args_from_blob`, then materialize each one to a `ChipTensor` (native identity or validated mapping reference) via `ImportRegistry.materialize_args`, including **strided** views, and submit with `_submit_chip_run_materialized`. |
 | **Python sub-worker** (compute) | Map each one into a `MappedArg`; the callable computes with `torch.frombuffer(arg.buffer, ...)`. No `ChipTensor`. |
-| **Nested L4→L3 orch** (forwarding) | **Re-export** each backing to a descriptor `H'` that keeps the source's canonical identity — no pass-through, no map on the forwarding hop. |
+| **Nested L4→L3 orch** (forwarding) | Re-export local backings or forward a Direct MPI import within its granted window. |
 
-**Re-export (no pass-through).** An upper-level tensor is forwarded on receipt as a
-descriptor `H'` that keeps the source's **canonical identity unchanged** (invariant
-across every edge — an L4 buffer forwarded L4→L3→L2 carries one identity at all
-three layers; only role / materialized VA / view change), per-backing and without
-mapping. A downstream compute leaf maps lazily, so pure forwarding carries no map
-cost. Dependency inference keys on the invariant identity, so an alias /
-retain-release does not split across layers.
+**Local re-export.** On the mailbox path, L3 creates one forwarding handle
+per backing and preserves the source descriptor's canonical identity. Only
+the compute leaf needs to map the backing.
+
+**Direct MPI Host windows.** Each [import](direct-mpi/buffers.md#share-a-window-between-two-l3-ranks-on-one-host)
+has its own lifetime, bounds and permissions. An L3 that stages these windows
+for children gives each local mapping a distinct descriptor identity. It also
+retains the original allocation identity and byte origin for scheduling.
+For example, a write at offset 1 in a window starting at byte 2 touches the
+same first byte as a read at offset 2 in a window starting at byte 1.
 
 ## Canonical identity
 
 Every backing carries a fixed-length 32-byte identity — an opaque per-incarnation
 `owner_instance_id`, a `buffer_id` unique within that incarnation, and a `generation` that starts at
 1 and increments whenever a `buffer_id` slot is reused (so a stale descriptor for a recycled slot is
-rejected rather than silently resolving). It is **invariant across every edge**: an L4 buffer
-forwarded L4→L3→L2 carries one identity at all three layers.
+rejected rather than silently resolving).
 
-Identity is what dependency inference and the map-once import cache key on — never a materialized
-address, which means nothing different in another process.
+The import cache keys on the descriptor identity. Dependency inference uses
+the original allocation identity when a mapping has a separate storage
+reference. This lets two imports have independent lifetimes while ordering
+conflicting accesses to the same bytes, even at different virtual addresses.
 
 Nothing inside the identity bounds a read: it has no length field. Hashing and comparison are
 therefore in-bounds for any bytes that arrive, structurally rather than by validation. The owning

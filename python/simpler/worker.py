@@ -334,7 +334,7 @@ from .orchestrator import (
     _check_domain_initializer_context,
     direct_control,
 )
-from .remote_l3_protocol import DIRECT_MPI_TRANSPORT_PROFILE, MAX_INLINE_PAYLOAD_BYTES
+from .remote_l3_protocol import DIRECT_MPI_TRANSPORT_PROFILE
 from .task_interface import (
     _AUTOMATIC_IDENTITY_DIRECTORY_SETS,
     MAILBOX_ARGS_CAPACITY,
@@ -385,6 +385,7 @@ from .task_interface import (
     _initialize_host_log,
     _materialize_chip_task_args,
     _remote_sidecar_for,
+    _RemoteTaskArgsSidecar,
     _RemoteTensorDesc,
     _RemoteTensorSidecar,
     _required_remote_access_for_tag,
@@ -5450,6 +5451,14 @@ class RunReclamationUnconfirmed(RuntimeError):
         self.__cause__ = cause
 
 
+class _MpiHostWindow(NamedTuple):
+    """Local grant and original storage coordinates for a peer mapping."""
+
+    descriptor: BufferDescriptor
+    origin: tuple[CanonicalIdentity, int, int, int]
+    attachment: SharedMemoryAttachment
+
+
 class _RemoteBufferBinding(NamedTuple):
     """Immutable transport identity, retained through deferred release."""
 
@@ -6861,10 +6870,12 @@ class Worker:
         self._owner_instance_id: bytes = mint_owner_instance_id()
         self._device_group_directory: tempfile.TemporaryDirectory | None = None
         self._buffer_identity_allocator = LocalEndpointBufferIdentityAllocator(self._owner_instance_id)
-        self._buffers: dict[int, Buffer] = {}
+        self._buffers: dict[CanonicalIdentity, Buffer] = {}
         # A nested task sees a fresh descriptor. Only the private backing is
         # registered for teardown and shared with downstream MPI endpoints.
         self._mpi_host_loans: dict[CanonicalIdentity, tuple[Buffer, Buffer]] = {}
+        self._mpi_window_owner_id = mint_owner_instance_id()
+        self._mpi_host_windows: dict[CanonicalIdentity, _MpiHostWindow] = {}
         self._shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = ()
         self._exec_chip = False
         # Local chip endpoint incarnation facts, frozen once per (chip index, deployment).
@@ -7519,18 +7530,6 @@ class Worker:
             binding.import_id,
         )
 
-    def _send_remote_release_import_fields(self, fields: Any) -> None:
-        worker_id = int(fields[0])
-        self._require_remote_transport(worker_id)
-        assert self._worker is not None
-        self._worker.remote_release_import(
-            worker_id,
-            int(fields[1]),
-            int(fields[2]),
-            int(fields[3]),
-            int(fields[4]),
-        )
-
     def remote_malloc(self, *, worker: int, nbytes: int) -> RemoteBufferHandle:
         """Allocate ``nbytes`` on a started remote worker and return an owner handle.
 
@@ -7724,7 +7723,7 @@ class Worker:
             str(transport_profile),
             handle.nbytes,
         )
-        return RemoteBufferExport._from_remote_export(
+        exported = RemoteBufferExport._from_remote_export(
             owner_worker_id=int(fields[0]),
             buffer_id=int(fields[1]),
             generation=int(fields[2]),
@@ -7741,6 +7740,16 @@ class Worker:
             _owner_handle=handle,
             worker_owner_id=self._owner_id,
         )
+        if (
+            exported.owner_worker_id != handle.owner_worker_id
+            or exported._buffer_id != handle._buffer_id
+            or exported._generation != handle._generation
+            or exported.offset != handle._offset + start
+            or exported.nbytes != size
+            or exported.access_flags != flags
+        ):
+            raise RuntimeError("Worker.remote_export reply differs from the requested allocation or grant")
+        return exported
 
     def remote_import(
         self, exported: RemoteBufferExport, *, worker: int, access: str | int | None = None
@@ -7772,7 +7781,7 @@ class Worker:
         with self._operation_lease("remote_import"), self._control_admission("remote_import"):
             return self._remote_import_locked(exported, worker=worker, access=access)
 
-    def _remote_import_locked(  # noqa: PLR0912 -- import and rollback phases share one ownership journal
+    def _remote_import_locked(
         self, exported: RemoteBufferExport, *, worker: int, access: str | int | None = None
     ) -> RemoteBufferHandle:
         importer_worker_id = int(worker)
@@ -7785,71 +7794,50 @@ class Worker:
         owner_handle = exported._owner_handle
         assert owner_handle is not None
         owner_ref_token = object()
-        owner_acquire = _IsolatedCallResult()
         call_result = _IsolatedCallResult()
 
-        def retire_owner_reference(message: str) -> None:
-            owner_release = _IsolatedCallResult()
+        def import_mapping():
+            result = native_worker.remote_import(
+                importer_worker_id,
+                exported._owner_worker_id,
+                exported._buffer_id,
+                exported._generation,
+                int(exported._address_space),
+                exported._offset,
+                exported._nbytes,
+                exported._export_id,
+                exported._remote_addr,
+                exported._rkey_or_token,
+                exported._ub_ldst_va,
+                exported._access_flags,
+                exported._transport_profile,
+                exported._transport_descriptor,
+                flags,
+            )
+            # Only a confirmed reply can supply the identity for RELEASE_IMPORT.
+            if (
+                result[:4] != (importer_worker_id, exported.owner_worker_id, exported._buffer_id, exported._generation)
+                or result[5:8] != (int(exported.address_space), exported.nbytes, exported.offset)
+                or result[9] != result[4]
+                or result[11] != flags
+            ):
+                raise RuntimeError("Worker.remote_import reply differs from the requested allocation, window or grant")
+            return result
 
-            def release_owner_reference() -> None:
-                with self._remote_import_release_mu:
-                    owner_handle._release_import_ref(owner_ref_token)
-
-            try:
-                _run_isolated_call(
-                    owner_release,
-                    release_owner_reference,
-                    name_prefix="simpler-remote-import-owner-release-",
-                )
-            except BaseException as exc:  # noqa: BLE001
-                if owner_release.error is None:
-                    owner_release.error = exc
-            if not owner_release.completed:
-                cleanup_error = owner_release.error or RuntimeError(
-                    "Worker.remote_import: owner reference rollback did not settle"
-                )
-                self._record_unreclaimable(message, cleanup_error)
-
-        def acquire_owner_reference() -> object:
+        def rollback() -> None:
+            if call_result.value is not None:
+                native_worker.remote_release_import(*call_result.value[:5])
             with self._remote_import_release_mu:
-                return owner_handle._acquire_import_ref(owner_ref_token)
+                owner_handle._release_import_ref(owner_ref_token)
 
         try:
-            _run_isolated_call(
-                owner_acquire,
-                acquire_owner_reference,
-                name_prefix="simpler-remote-import-owner-acquire-",
-            )
-            if owner_acquire.error is not None:
-                raise owner_acquire.error
-            if not owner_acquire.completed:
-                raise RuntimeError("Worker.remote_import: owner reference acquisition did not settle")
-            _run_isolated_call(
-                call_result,
-                lambda: native_worker.remote_import(
-                    importer_worker_id,
-                    exported._owner_worker_id,
-                    exported._buffer_id,
-                    exported._generation,
-                    int(exported._address_space),
-                    exported._offset,
-                    exported._nbytes,
-                    exported._export_id,
-                    exported._remote_addr,
-                    exported._rkey_or_token,
-                    exported._ub_ldst_va,
-                    exported._access_flags,
-                    exported._transport_profile,
-                    exported._transport_descriptor,
-                    flags,
-                ),
-                name_prefix="simpler-remote-import-",
-            )
+            with self._remote_import_release_mu:
+                owner_handle._acquire_import_ref(owner_ref_token)
+            _run_isolated_call(call_result, import_mapping, name_prefix="simpler-remote-import-")
             if call_result.error is not None:
                 raise call_result.error
             fields = call_result.value
-            if fields is None:
-                raise RuntimeError("Worker.remote_import: remote transport returned no import descriptor")
+            assert fields is not None
             handle = RemoteBufferHandle._from_imported_mapping(
                 worker_id=int(fields[0]),
                 owner_worker_id=int(fields[1]),
@@ -7867,51 +7855,27 @@ class Worker:
                 owner_import_ref_token=owner_ref_token,
             )
             return self._bind_remote_buffer(handle)
-        except BaseException as original_error:
-            fields = call_result.value
-            if fields is not None:
-                release_result = _IsolatedCallResult()
-                try:
-                    _run_isolated_call(
-                        release_result,
-                        lambda: self._send_remote_release_import_fields(fields),
-                        name_prefix="simpler-remote-import-rollback-",
-                    )
-                except BaseException as exc:  # noqa: BLE001
-                    if release_result.error is None:
-                        release_result.error = exc
-                if not release_result.completed:
-                    cleanup_error = release_result.error or RuntimeError(
-                        "Worker.remote_import: rollback did not settle"
-                    )
-                    self._record_unreclaimable(
-                        "Worker.remote_import: a committed remote import could not be rolled back; "
-                        "the mapping is retained until whole-tree teardown",
-                        cleanup_error,
-                    )
-                else:
-                    retire_owner_reference(
-                        "Worker.remote_import: the remote mapping was rolled back but its owner reference "
-                        "could not be retired"
-                    )
-            elif call_result.completed:
+        except BaseException:
+            if call_result.error is not None:
                 self._record_unreclaimable(
-                    "Worker.remote_import: the transport completed without publishing an import descriptor; "
-                    "remote ownership is retained until whole-tree teardown",
-                    original_error,
-                )
-            elif call_result.error is None:
-                retire_owner_reference(
-                    "Worker.remote_import: the transport failed before publishing an import descriptor, but "
-                    "its owner reference could not be retired"
-                )
-            else:
-                self._record_unreclaimable(
-                    "Worker.remote_import: import ownership is ambiguous after a failed transport call; "
-                    "the owner reference is retained until whole-tree teardown",
+                    "Worker.remote_import: import was not confirmed; the owner reference is retained until teardown",
                     call_result.error,
                 )
-            raise original_error
+                raise
+            # The RPC never started or returned a confirmed mapping. Retire the
+            # owner token only after any required release has succeeded.
+            cleanup = _IsolatedCallResult()
+            try:
+                _run_isolated_call(cleanup, rollback, name_prefix="simpler-remote-import-rollback-")
+            except BaseException as exc:  # noqa: BLE001
+                if cleanup.error is None:
+                    cleanup.error = exc
+            if not cleanup.completed:
+                self._record_unreclaimable(
+                    "Worker.remote_import: rollback was not confirmed; resources are retained until teardown",
+                    cleanup.error,
+                )
+            raise
 
     def _publish_pending_remote_import_release(
         self,
@@ -8001,37 +7965,6 @@ class Worker:
                     )
                     self._flush_pending_remote_frees()
 
-    @staticmethod
-    def _remote_sidecar_handles(remote_sidecars: Any) -> list[RemoteBufferHandle]:
-        handles: list[RemoteBufferHandle] = []
-        for remote_sidecar in remote_sidecars:
-            if remote_sidecar is None:
-                continue
-            for tensor_sidecar in getattr(remote_sidecar, "tensors", ()):
-                if tensor_sidecar is None or not getattr(tensor_sidecar, "present", False):
-                    continue
-                handle = getattr(tensor_sidecar, "handle", None)
-                if handle is None:
-                    continue
-                if not isinstance(handle, RemoteBufferHandle):
-                    raise TypeError("remote sidecar handle must be a RemoteBufferHandle")
-                handles.append(handle)
-        return handles
-
-    def _capture_remote_sidecar_refs(self, remote_sidecar: Any) -> list[_RemoteSlotRefClaim]:
-        captured: list[_RemoteSlotRefClaim] = []
-        try:
-            for handle in self._remote_sidecar_handles((remote_sidecar,)):
-                self._require_remote_buffer_owner(handle)
-                claim = _RemoteSlotRefClaim(handle)
-                captured.append(claim)
-                with self._remote_import_release_mu:
-                    handle._acquire_slot_ref(claim.token)
-        except BaseException:
-            self._release_remote_slot_refs(captured)
-            raise
-        return captured
-
     def _adopt_remote_slot_refs(self, handles: list[Any]) -> None:
         resources = self._building_run_resources
         if resources is None:
@@ -8042,22 +7975,6 @@ class Worker:
             # cleanup that reaches off this process.
             if handles:
                 resources.requires_ordered_cleanup = True
-
-    def _adopt_remote_sidecar_refs(self, remote_sidecars: Any) -> None:
-        handles = self._remote_sidecar_handles(remote_sidecars)
-        if not handles:
-            return
-        for handle in handles:
-            self._require_remote_buffer_owner(handle)
-        resources = self._building_run_resources
-        refs = self._active_remote_slot_refs if resources is None else resources.remote_slot_refs
-        if resources is not None:
-            resources.requires_ordered_cleanup = True
-        for handle in handles:
-            claim = _RemoteSlotRefClaim(handle)
-            refs.append(claim)
-            with self._remote_import_release_mu:
-                handle._acquire_slot_ref(claim.token)
 
     def _release_remote_slot_refs(self, refs: list[Any]) -> None:
         while refs:
@@ -15093,7 +15010,7 @@ class Worker:
                 identity = descriptor.identity
                 if bytes(identity.owner_instance_id) != self._owner_instance_id:
                     continue
-                owner = self._buffers.get(int(identity.buffer_id))
+                owner = self._buffers.get(identity)
                 if owner is not None:
                     if not owner.closed and owner.to_descriptor() == descriptor:
                         continue
@@ -16240,8 +16157,12 @@ class Worker:
 
         assert handle._remote_ref is not None
         worker_id = int(handle.owner_worker_id)
-        # Keep one live mapping across every chunk and its reply.
-        with host._pin_host_mapping() as view:
+        with self._registry_lock:
+            if self._mpi_host_storage_locked(host.identity) is not host:
+                raise ValueError("Direct MPI copy requires a live Host Buffer created by this Worker")
+            # Pin before a staging loan can retire. Drop the registry lock before sending.
+            view = host._pin_host_mapping()
+        with view:
             chunk_bytes = 1024 * 1024
             for start in range(0, nbytes, chunk_bytes):
                 size = min(chunk_bytes, nbytes - start)
@@ -16295,11 +16216,7 @@ class Worker:
             # This worker's lock spans authorization and the native call. `free` and a CommDomain
             # release both take it before revoking an allocation on this chip, so neither can retire
             # the identity in between; `_clear_child_prov` does not, and needs not -- close drains
-            # every leased op before teardown reaches it. The device end is the only end authorized:
-            # it names memory behind a chip boundary, so only owner-side state knows whether that
-            # identity still resolves to a live allocation. A host end is either a Buffer the child
-            # materializes for itself (L3+) or memory already mapped in this process (L2), and the
-            # second is reachable by the caller with or without this API.
+            # every leased op before teardown reaches it.
             with self._child_prov_worker_lock(wid):
                 with self._child_prov_lock:
                     registered = self._require_device_capability_locked(
@@ -16370,11 +16287,7 @@ class Worker:
             # This worker's lock spans authorization and the native call. `free` and a CommDomain
             # release both take it before revoking an allocation on this chip, so neither can retire
             # the identity in between; `_clear_child_prov` does not, and needs not -- close drains
-            # every leased op before teardown reaches it. The device end is the only end authorized:
-            # it names memory behind a chip boundary, so only owner-side state knows whether that
-            # identity still resolves to a live allocation. A host end is either a Buffer the child
-            # materializes for itself (L3+) or memory already mapped in this process (L2), and the
-            # second is reachable by the caller with or without this API.
+            # every leased op before teardown reaches it.
             with self._child_prov_worker_lock(wid):
                 with self._child_prov_lock:
                     registered = self._require_device_capability_locked(
@@ -16481,7 +16394,7 @@ class Worker:
 
             buffer._release_mpi_imports = retire
         with self._registry_lock:
-            self._buffers[int(identity.buffer_id)] = buffer
+            self._buffers[identity] = buffer
         return buffer
 
     def _l2_import_registry(self) -> ImportRegistry:
@@ -16496,7 +16409,7 @@ class Worker:
 
                 def lookup(identity):
                     worker = owner()
-                    return None if worker is None else worker._buffers.get(int(identity.buffer_id))
+                    return None if worker is None else worker._buffers.get(identity)
 
                 registry.host_mappings = HostMappingRegistry(
                     chip,
@@ -16552,7 +16465,7 @@ class Worker:
                     and self._worker is native
                     and self._owner_instance_id == owner_instance_id,
                     admission=self._host_group_control,
-                    lookup=lambda identity: self._buffers.get(int(identity.buffer_id)),
+                    lookup=self._buffers.get,
                     dispatch=dispatch,
                     fanout=lambda items, target: _start_and_join_threads(items, target, name_prefix="host_ddr_chip_"),
                 )
@@ -16590,10 +16503,41 @@ class Worker:
                 self._building_run_resources.retained_host_run_id = frame.run_id
             mappings.acquire(frame.run_id, args, worker_id)
 
-    def _bind_mpi_host_views(self, args, sidecar, worker_id):
+    @contextlib.contextmanager
+    def _prepare_mpi_submission(
+        self, sidecars: Iterable[_RemoteTaskArgsSidecar] = ()
+    ) -> Iterator[dict[CanonicalIdentity, memoryview]]:
+        """Validate the entire submission, then hand its Host pins and remote references to the Run."""
+        claims = []
+        for sidecar in sidecars:
+            for tensor in sidecar.tensors:
+                if tensor is not None and tensor.present and tensor.handle is not None:
+                    self._require_remote_buffer_owner(tensor.handle)
+                    claims.append(_RemoteSlotRefClaim(tensor.handle))
+
+        pending: dict[CanonicalIdentity, memoryview] = {}
+        try:
+            yield pending
+        except BaseException:
+            for view in pending.values():
+                view.release()
+            raise
+
+        # Native submission may commit before raising. From here only Run cleanup
+        # may release resources, including an interrupted token acquisition.
+        if pending:
+            assert self._building_run_resources is not None
+            self._building_run_resources.mpi_host_views.update(pending)
+        if claims:
+            self._adopt_remote_slot_refs(claims)
+            with self._remote_import_release_mu:
+                for claim in claims:
+                    claim.handle._acquire_slot_ref(claim.token)
+
+    def _bind_mpi_host_views(self, args, sidecar, worker_id, *, pending):
         link = self._mpi_host_links.get(worker_id)
         fds = [-1] * args.tensor_count() if link is not None else []
-        bound = self._bind_mpi_host_buffers(args, fds)
+        bound = self._bind_mpi_host_buffers(args, fds, pending=pending)
         if link is not None:
             sidecar = replace(sidecar, host_socket=link.fileno(), host_fds=tuple(fds))
         return bound, sidecar
@@ -16621,19 +16565,54 @@ class Worker:
             loan.base = 0
             return backing
 
-    def _pin_mpi_host_view_locked(self, descriptor, resources: _RunResources) -> memoryview:
-        identity = descriptor.identity
+    def _mpi_host_storage_locked(self, identity: CanonicalIdentity) -> Buffer | None:
         entry = self._mpi_host_loans.get(identity)
-        storage = entry[0] if entry else self._buffers.get(int(identity.buffer_id))
+        return entry[0] if entry else self._buffers.get(identity)
+
+    def _release_mpi_host_window(self, identity: CanonicalIdentity) -> None:
+        # The command loop is serial, but a failed Run may still have native writebacks.
+        with self._hierarchical_start_cv:
+            if any(identity in run._resources.touched_identities for run in self._abandoned_run_handles):
+                raise RuntimeError("Direct MPI Host window is still referenced by an abandoned run")
+        self._mpi_host_windows[identity].attachment.close()
+        del self._mpi_host_windows[identity]
+
+    def _pin_mpi_host_view_locked(
+        self, descriptor, resources: _RunResources, pending: dict[CanonicalIdentity, memoryview] | None = None
+    ) -> memoryview:
+        identity = descriptor.identity
+        storage = self._mpi_host_storage_locked(identity)
         if storage is None or storage.shm is None or storage.closed or storage.to_descriptor() != descriptor:
             raise ValueError("Direct MPI Host tensor requires a live Buffer created by this Worker")
-        if identity not in resources.mpi_host_views:
-            resources.mpi_host_views[identity] = storage._pin_host_mapping()
-        return resources.mpi_host_views[identity]
+        if identity in resources.mpi_host_views:
+            return resources.mpi_host_views[identity]
+        views = resources.mpi_host_views if pending is None else pending
+        if identity not in views:
+            views[identity] = storage._pin_host_mapping()
+        return views[identity]
 
-    def _bind_mpi_host_buffers(self, args: TaskArgs, fds: list[int] | None = None) -> TaskArgs:
+    def _bind_mpi_host_buffers(
+        self,
+        args: TaskArgs,
+        fds: list[int] | None = None,
+        *,
+        pending: dict[CanonicalIdentity, memoryview] | None = None,
+    ) -> TaskArgs:
         shared = (BackendKind.POSIX_SHM, BackendKind.SHARED_FD_SLICE)
-        if not any(args.tensor(i).buffer.backend_kind in shared for i in range(args.tensor_count())):
+        origins = {}
+        has_shared = False
+        for index in range(args.tensor_count()):
+            descriptor = args.tensor(index).buffer
+            if descriptor.backend_kind in shared:
+                has_shared = True
+            elif descriptor.backend_kind == BackendKind.FORK_SHM_WINDOW:
+                window = self._mpi_host_windows.get(descriptor.identity)
+                if window is None or window.descriptor != descriptor:
+                    raise ValueError("Direct MPI Host window is stale or differs from its registration")
+                origins[index] = window.origin
+        if origins:
+            args = args._with_storage_references(origins)
+        if not has_shared:
             return args
         # Caller-owned views keep their DAG identity. Staging loans bind to
         # the private backing only in the downstream submission.
@@ -16647,7 +16626,7 @@ class Worker:
                 descriptor = tensor.buffer
                 if descriptor.backend_kind in shared:
                     identity = descriptor.identity
-                    view = self._pin_mpi_host_view_locked(descriptor, resources)
+                    view = self._pin_mpi_host_view_locked(descriptor, resources, pending)
                     if fds and descriptor.backend_kind == BackendKind.SHARED_FD_SLICE:
                         fds[index] = int.from_bytes(descriptor.body[4:8], "little")
                     entry = self._mpi_host_loans.get(identity)
@@ -16773,35 +16752,22 @@ class Worker:
             self._fork_tensor_handles[base] = handle
         return handle.tensor(shapes=shapes, dtype=dtype, strides=strides, byte_offset=byte_offset)
 
-    def _bind_mpi_subworker_buffers(self, args: TaskArgs) -> TaskArgs:
+    def _bind_mpi_subworker_buffers(self, members: list[TaskArgs]) -> list[TaskArgs]:
         if not self._mpi_subworker_specs:
-            return args
-        from .remote_l3_session import _tensor_extent_bytes  # noqa: PLC0415 -- both staging paths use the wire extent
-
-        backing_sizes: dict[CanonicalIdentity, int] = {}
-        writeback_size = 0
-        for i in range(args.tensor_count()):
-            tensor = args.tensor(i)
-            extent = _tensor_extent_bytes(tensor)
-            identity = tensor.buffer.identity
-            backing_sizes[identity] = max(backing_sizes.get(identity, 0), tensor.byte_offset + extent)
-            tag = args.tag(i)
-            if tag != TensorArgType.INPUT and (tag != TensorArgType.NO_DEP or tensor.buffer.access != AccessMode.READ):
-                writeback_size += extent
-        if max(sum(backing_sizes.values()), writeback_size) > MAX_INLINE_PAYLOAD_BYTES:
-            raise ValueError(
-                "Direct MPI SubWorker Host arguments exceed the 1 MiB per-task staging or writeback limit. "
-                'For a standalone local L3 pool, use l2_transport="mailbox" for larger Host arguments.'
-            )
-        return self._bind_mpi_host_buffers(args)
+            return members
+        bound = []
+        with self._prepare_mpi_submission() as pending:
+            for args in members:
+                member = self._bind_mpi_host_buffers(args, pending=pending)
+                member._validate_mpi_subworker()
+                bound.append(member)
+        return bound
 
     def _reexport(self, source: BufferDescriptor) -> Buffer:
         """Re-export a received backing for forwarding (per-backing, memoized, no map).
 
-        An upper-level ref reaching this worker's orch is forwarded as a handle H' that keeps the
-        source's canonical identity unchanged (invariant across every edge, frozen model §5/§8) — H'
-        is never mapped here (a downstream compute leaf maps it lazily), and is built once per source
-        backing (keyed by identity). Worker-scoped lifetime for now.
+        Local re-exports preserve the descriptor identity and live for the Worker lifetime.
+        Direct MPI Host windows have separate registrations in ``_mpi_host_windows``.
         """
         if source.backend_kind == BackendKind.REMOTE_SIDECAR:
             with self._child_prov_lock:
@@ -16844,16 +16810,15 @@ class Worker:
         ):
             return self._new_mpi_host_buffer(nbytes)
         identity = self._burn_buffer_identity()
-        buffer_id = int(identity.buffer_id)
         buffer = create_host_shared_buffer(
             nbytes,
             owner_instance_id=bytes(identity.owner_instance_id),
-            buffer_id=buffer_id,
+            buffer_id=int(identity.buffer_id),
             owner_worker_path=_format_worker_path(int(self.level)),
             generation=int(identity.generation),
         )
         with self._registry_lock:
-            self._buffers[buffer_id] = buffer
+            self._buffers[identity] = buffer
         return buffer
 
     def _close_chip_import_registry(self) -> None:
@@ -16863,8 +16828,10 @@ class Worker:
             self._chip_import_registry = None
 
     def release_buffer(self, buffer: Buffer) -> None:
-        """Close + unlink one owner Buffer, drop its registry entry, and tell every descendant to
-        drop its own cached import for the identity.
+        """Release a Host Buffer or a direct L2 device source registered with this Worker.
+
+        Host storage is closed and unlinked. A device source drops its registration
+        and any retained native reference. Its allocator owns the backing memory.
 
         Rejects outright if any currently in-flight L3+ run (not yet past ``_cleanup_published``)
         sent this identity as a NEXT_LEVEL or SUB Tensor arg, or any in-flight L2 direct-chip run
@@ -16898,10 +16865,22 @@ class Worker:
         retire, unlink is attempted even if local shm close fails. The surviving owner entry
         retains that mapping for cleanup retry; an already successful unlink is not repeated.
 
-        The slot is dropped only when it still holds *this* buffer: a buffer_id minted elsewhere can
-        collide with a registry key, and evicting the live entry it names would strand that
-        backing."""
+        Only the exact Host handle returned by this Worker's create_buffer can release its backing.
+        Other Workers can allocate the same numeric buffer_id independently."""
         _check_domain_initializer_context(self, "Worker.release_buffer")
+        identity = buffer.identity
+        registration = buffer._source_registration
+        if registration is not None:
+            source, registered_identity = registration
+            if source is not self._device_buffer_source or registered_identity != identity:
+                raise ValueError("Worker.release_buffer requires a Buffer created by this Worker")
+        else:
+            with self._registry_lock:
+                owner = self._buffers.get(identity)
+                if owner is None and buffer.closed and bytes(identity.owner_instance_id) == self._owner_instance_id:
+                    return
+                if owner is not buffer:
+                    raise ValueError("Worker.release_buffer requires a Buffer created by this Worker")
         if not buffer.closed:
             # Exclusive, not shared: `shared()` would already exclude admission and so
             # satisfy the "never mid-callback" argument above, but this keeps the
@@ -16909,26 +16888,23 @@ class Worker:
             # is not on a hot path, so there is nothing to win by weakening it.
             with self._submit_mu.exclusive(), self._hierarchical_start_cv:
                 for handle in self._accepted_run_handles:
-                    if not handle._cleanup_published and buffer.identity in handle._resources.touched_identities:
-                        raise RuntimeError(f"release_buffer: {buffer.identity} is still referenced by an in-flight run")
+                    if not handle._cleanup_published and identity in handle._resources.touched_identities:
+                        raise RuntimeError(f"release_buffer: {identity} is still referenced by an in-flight run")
                 for handle in self._abandoned_run_handles:
-                    if buffer.identity in handle._resources.touched_identities:
+                    if identity in handle._resources.touched_identities:
                         raise RuntimeError(
-                            f"release_buffer: {buffer.identity} is still referenced by an abandoned run "
+                            f"release_buffer: {identity} is still referenced by an abandoned run "
                             f"whose native teardown has not completed"
                         )
             with self._registry_lock:
                 for touched in self._chip_run_touched_identities.values():
-                    if buffer.identity in touched:
-                        raise RuntimeError(
-                            f"release_buffer: {buffer.identity} is still referenced by an in-flight L2 run"
-                        )
+                    if identity in touched:
+                        raise RuntimeError(f"release_buffer: {identity} is still referenced by an in-flight L2 run")
         buffer.close()
-        self._release_import_recursive(buffer.identity)
-        with self._registry_lock:
-            buffer_id = int(buffer.identity.buffer_id)
-            if self._buffers.get(buffer_id) is buffer:
-                del self._buffers[buffer_id]
+        self._release_import_recursive(identity)
+        if registration is None:
+            with self._registry_lock:
+                self._buffers.pop(identity, None)
 
     def teardown_reports(self) -> dict[int, TeardownReport]:
         """What each reaped chip child observed about its own device teardown.
@@ -16971,14 +16947,21 @@ class Worker:
             self._mpi_host_loans.clear()
             entries = list(self._buffers.items())
         errors: list[BaseException] = []
-        for buffer_id, buffer in entries:
+        for identity, window in list(self._mpi_host_windows.items()):
+            try:
+                window.attachment.close()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+            else:
+                del self._mpi_host_windows[identity]
+        for identity, buffer in entries:
             try:
                 buffer.close()
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
                 continue
             with self._registry_lock:
-                self._buffers.pop(buffer_id, None)
+                self._buffers.pop(identity, None)
         if errors:
             raise errors[0]
 
@@ -19447,8 +19430,9 @@ class Worker:
             if self.level == 3 and self._host_group_mappings is not None
             else set()
         )
-        defer_host_buffers = bool(retained_host_runs) or any(
-            h._resources.mpi_host_views for h in self._abandoned_run_handles
+        defer_host_buffers = bool(retained_host_runs or self._mpi_host_windows) or any(
+            h._resources.mpi_host_views or not h._resources.touched_identities.isdisjoint(self._buffers)
+            for h in self._abandoned_run_handles
         )
         self._cleanup_journal.add_once(
             "native",

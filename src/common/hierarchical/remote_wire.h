@@ -24,8 +24,9 @@
 namespace remote_l3 {
 
 // Tasks carry explicit domain identities for target-side context scalar binding.
-// SLR3 v11 requires an explicit L2 drain status in task completions.
-static constexpr uint32_t PROTOCOL_VERSION = 11;
+// Completions carry explicit L2 drain status. SLR3 v12 uses owner-relative
+// byte offsets for imported windows in both the TASK tensor and its sidecar.
+static constexpr uint32_t PROTOCOL_VERSION = 12;
 inline constexpr size_t FRAME_HEADER_BYTES = 40;
 static constexpr uint32_t MAX_FRAME_PAYLOAD_BYTES = 16U * 1024U * 1024U;
 static constexpr uint32_t MAX_STRING_BYTES = 1024U;

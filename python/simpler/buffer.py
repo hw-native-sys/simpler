@@ -692,17 +692,10 @@ class FixedMemoryAddress:
 
 
 def re_export(source: BufferDescriptor) -> Buffer:
-    """Re-export a received buffer descriptor for forwarding — identity **invariant**, no mapping.
+    """Forward a local descriptor with its original identity, bounds and access.
 
-    Canonical identity is invariant across every edge (frozen model §5/§8): the re-exported ``H'``
-    keeps the SOURCE ``(owner_instance_id, buffer_id, generation)`` and the SAME
-    backing (backend_kind / body / nbytes / address_space / access) as ``source`` — an
-    L4-owned buffer forwarded L4→L3→L2 carries one identity at all three layers. Only the mapping is
-    stripped: ``base=0``, ``shm=None`` (no mmap on the forwarding hop); a downstream compute leaf
-    materializes lazily. Dependency inference keys on the (invariant) identity, so an alias /
-    retain-release does not split across layers. Re-export is per-backing (memoize by identity), so
-    pure forwarding carries no per-tensor map cost.
-
+    The forwarding handle has no local mapping. The compute leaf materializes
+    the backing lazily. Direct MPI Host imports register their windows separately.
     """
     return Buffer(
         identity=source.identity,
@@ -756,10 +749,9 @@ def buffer_reference(
 def remote_backing_identity(owner_worker_id: int, buffer_id: int, generation: int) -> CanonicalIdentity:
     """The protocol-derived identity of an ordinary remote allocation.
 
-    An ordinary allocation's ``owner_instance_id`` does not cross the remote L3 wire, so its nonce
-    is the owning worker's id instead. For these allocations, the submitting
-    L4's ``REMOTE_SIDECAR`` placeholder and the importing session runner both derive from it, so one
-    remote backing carries one identity on both sides of the hop.
+    The owning worker's ID supplies the nonce for the L4 placeholder and
+    the scheduler's view of a peer allocation. Each imported mapping can
+    have a separate local identity and access grant.
     """
     oid = int(owner_worker_id).to_bytes(OWNER_INSTANCE_ID_BYTES, "little")
     # A HOST_INLINE placeholder has no backing and so no generation of its own; 0 is the reserved
@@ -786,8 +778,8 @@ def remote_sidecar_tensor(
     (``owner_worker_id`` folded into the opaque nonce, plus ``buffer_id`` / ``generation``) so
     dependency inference and routing stay stable across the hop.
 
-    ``nbytes`` is the whole backing length and ``byte_offset`` is the view origin, matching the
-    ordinary local Tensor ABI. The view's transport range is carried separately in the sidecar.
+    For an imported window, ``nbytes`` is its exclusive end and ``byte_offset`` is the view origin.
+    Both are measured from the start of the owner's allocation. The sidecar carries the view range.
 
     This placeholder is what the remote L3 wire carries verbatim as the task's per-argument record.
     """
@@ -797,8 +789,6 @@ def remote_sidecar_tensor(
         address_space=address_space,
         access=AccessMode.READWRITE,
         backend_kind=BackendKind.REMOTE_SIDECAR,
-        # The placeholder follows the normal Tensor ABI: this is the whole backing length. The
-        # remote sidecar carries the transport view range separately.
         nbytes=nbytes,
         body=b"",
     )

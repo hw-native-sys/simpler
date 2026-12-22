@@ -24,8 +24,22 @@ args.add_tensor(source.tensor((4,), DataType.FLOAT32), TensorArgType.INPUT)
 ```
 
 Keep the buffer alive through the last run that uses it. After that run
-finishes, call `worker.release_buffer(source)`. For results, provide a
-writable buffer and use `OUTPUT_EXISTING` or `INOUT`.
+finishes, pass the original handle to `worker.release_buffer(source)` on
+the Worker that created it. For results, provide a writable buffer and
+use `OUTPUT_EXISTING` or `INOUT`.
+
+The selected worker must be eligible for both the registered callable and
+its tensor arguments. A group is submitted only after every member passes
+these checks. An invalid target in the last member prevents the entire
+group from running.
+
+For NEXT_LEVEL and SUB, the Worker checks remote handles and binds Host
+arguments for the whole submission. If binding fails, it releases only the
+new mappings, including those acquired for earlier group members.
+Before calling the native scheduler, the Worker transfers the mappings and
+remote references to the Run. Even if native submission raises, the Run
+keeps them through cleanup. If completion is uncertain, they stay live
+until the Worker tree shuts down.
 
 Direct MPI chooses the transport separately on each hop.
 
@@ -109,8 +123,9 @@ finally:
 ```
 
 The view starts four bytes into the imported window, at byte 2052 of
-the owner allocation. `remote_export()` returns a `RemoteBufferExport`
-describing the window. Export and import can narrow access. `INPUT` needs
+the owner allocation. Both offsets must be aligned to the element size.
+`remote_export()` returns a `RemoteBufferExport` describing the window.
+Export and import can narrow access. `INPUT` needs
 read access, `OUTPUT` and `OUTPUT_EXISTING` need write access, and `INOUT`
 and `NO_DEP` need both. For grouped submissions the parent checks every
 handle against its target before publishing the group.
@@ -120,6 +135,16 @@ view at byte offset zero starts at owner byte 2048. Re-slicing and
 forwarding preserve the access granted at import, so adding this tensor
 as an `INOUT` argument or extending a view past the window raises
 `ValueError`.
+
+When an L3 forwards overlapping windows of one allocation to the same
+MPI SubWorker task, the callback sees shared bytes. A write through one
+window is immediately visible through a readable view of those bytes.
+Each window retains its own bounds and permissions.
+
+For a chip task, each H2D argument has its own device copy. Overlapping
+H2D views of the same allocation are allowed only when both are read-only.
+This check uses byte ranges in the owner allocation, even when the views
+come from separate imports.
 
 ### Release policy
 
@@ -139,6 +164,9 @@ the selected mapping. An accepted run holds its references through
 retirement. The owner reclaims the allocation after the last mapping
 and the last in-flight use have retired.
 
+If the parent cannot confirm an import, it keeps the owner alive and stops
+accepting work. Close the Worker tree before starting a new session.
+
 ## Device allocations and communication domains
 
 On a Worker with dynamic device memory, select the target chip with
@@ -146,6 +174,12 @@ On a Worker with dynamic device memory, select the target chip with
 `memory.malloc(nbytes)`, transfer data with `worker.copy_to` and
 `worker.copy_from`, then call `memory.free(buffer)` after all uses retire.
 The same API works when the L2 runs on a Direct MPI rank.
+
+Create the Host buffer and allocate device memory through the same Worker.
+Two live Workers can both have a chip 0 and a buffer 1. Passing either
+handle to the other Worker's Direct MPI copy raises `ValueError` before
+any bytes move. Use the copy offsets and `nbytes` to select a range within
+each allocation.
 
 A communication domain owns its members' buffers. Use a named buffer on
 the selected member to build a tensor view. Use `copy_to_domain` and

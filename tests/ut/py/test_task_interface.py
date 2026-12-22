@@ -1743,6 +1743,34 @@ class TestRemoteTaskArgsSidecar:
         ref = RemoteTensorRef(handle, offset=4, shape=(2,), dtype=DataType.FLOAT32, nbytes=12)
         assert ref.nbytes == 12
 
+    def test_imported_views_use_owner_coordinates_and_validate_both_origins(self):
+        def window(offset):
+            return RemoteBufferHandle._from_imported_mapping(
+                worker_id=1,
+                owner_worker_id=0,
+                buffer_id=2,
+                generation=1,
+                import_id=offset + 1,
+                address_space=RemoteAddressSpace.REMOTE_WINDOW,
+                nbytes=16,
+                offset=offset,
+                access_flags=3,
+            )
+
+        with pytest.raises(ValueError, match="smaller"):
+            RemoteTensorRef(window(0), shape=(2,), dtype=DataType.FLOAT32, nbytes=4)
+        with pytest.raises(ValueError, match="align"):
+            RemoteTensorRef(window(2), shape=(1,), dtype=DataType.FLOAT32)
+        with pytest.raises(ValueError, match="align"):
+            RemoteTensorRef(window(2), offset=2, shape=(1,), dtype=DataType.FLOAT32)
+
+        args = TaskArgs()
+        for origin, offset in ((0, 8), (8, 0), (16, 0)):
+            ref = RemoteTensorRef(window(origin), offset=offset, shape=(1,), dtype=DataType.FLOAT32, nbytes=8)
+            args.add_tensor(ref, TensorArgType.OUTPUT_EXISTING)
+        assert args.tensor(0).buffer.identity == args.tensor(1).buffer.identity == args.tensor(2).buffer.identity
+        assert [args.tensor(i).byte_offset for i in range(3)] == [8, 8, 16]
+
     def test_remote_buffer_export_is_opaque_to_public_constructor_and_repr(self):
         with pytest.raises(TypeError, match="Worker.remote_export"):
             RemoteBufferExport(
@@ -2195,7 +2223,11 @@ class TestRemoteL3SessionTaskArgsMaterialization:
 
     @pytest.mark.parametrize(
         ("access", "tag"),
-        [(AccessMode.READWRITE, TensorArgType.INPUT), (AccessMode.WRITE, TensorArgType.OUTPUT_EXISTING)],
+        [
+            (AccessMode.READWRITE, TensorArgType.INPUT),
+            (AccessMode.READ, TensorArgType.INPUT),
+            (AccessMode.WRITE, TensorArgType.OUTPUT_EXISTING),
+        ],
     )
     @pytest.mark.skipif(sys.platform != "linux", reason="Linux Host FD transport")
     def test_mpi_map_requires_local_attachment_and_preserves_the_owner(self, access, tag):
@@ -2242,7 +2274,12 @@ class TestRemoteL3SessionTaskArgsMaterialization:
                     assert not backings and args.transfer(1) == TensorTransfer.MAP
                     assert args.tag(1) == tag and alias.access == access
                     assert args.tensor(0).buffer.identity == args.tensor(1).buffer.identity == alias.identity
-                ctypes.memmove(alias.base + args.tensor(1).byte_offset, b"test", 4)
+                    assert args.tensor(1).byte_offset == 4
+                if access == AccessMode.READ:
+                    with pytest.raises(ValueError, match="access"):
+                        TaskArgs().add_tensor(args.tensor(1), TensorArgType.OUTPUT_EXISTING)
+                else:
+                    ctypes.memmove(alias.base + args.tensor(1).byte_offset, b"test", 4)
                 for bid in (8, 9):
                     other = struct.pack("<8sQI", bytes(identity.owner_instance_id), bid, 3)
                     socket.send_fds(sender, [other], [fd])
@@ -2259,7 +2296,8 @@ class TestRemoteL3SessionTaskArgsMaterialization:
                     stage.control(wire.ControlName.IMPORT_HOST_FD, key, reject_import=True)
                 assert receiver.fileno() == -1
                 stage.control(wire.ControlName.RELEASE_HOST_FD, key)
-                assert alias.closed and ctypes.string_at(parent.base + 4, 4) == b"test"
+                assert alias.closed
+                assert ctypes.string_at(parent.base + 4, 4) == (bytes(4) if access == AccessMode.READ else b"test")
                 with pytest.raises(ValueError, match="missing"):
                     stage.fd.resolve(placeholder)
         finally:
@@ -2438,7 +2476,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         finally:
             backing.close()
 
-    def test_materialized_args_forward_to_a_next_level_submit(self):
+    def test_materialized_args_forward_only_while_owner_is_live(self):
         from simpler.orchestrator import _split_next_level_args
         from simpler.remote_l3_protocol import (
             RemoteAddressSpace as WireRemoteAddressSpace,
@@ -2450,9 +2488,10 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         )
         from simpler.remote_l3_session import _materialize_task_args, _RemoteBufferEntry
 
-        backing = create_host_shared_buffer(8, mint_owner_instance_id(), buffer_id=9)
-        try:
-            entry = _RemoteBufferEntry(backing, 8, 1, WireRemoteAddressSpace.REMOTE_DEVICE)
+        with Worker(level=3, num_sub_workers=1) as worker:
+            worker.init()
+            backing = worker._create_exportable_host_buffer(8)
+            entry = _RemoteBufferEntry(backing, 8, 1, WireRemoteAddressSpace.REMOTE_DEVICE, owner=worker)
             desc = RemoteTensorDesc(
                 address_space=WireRemoteAddressSpace.REMOTE_DEVICE,
                 owner_worker_id=2,
@@ -2471,7 +2510,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
             )
 
             args, _inline_backings = _materialize_task_args(
-                wire, {(9, 1): entry}, worker_id=2, mint_inline_buffer=_session_buffer_minter()
+                wire, {(9, 1): entry}, worker_id=2, mint_inline_buffer=worker.create_buffer, forward_mapped_host=True
             )
 
             # What a remote orchestration function does with its args: name them in a child's
@@ -2481,8 +2520,14 @@ class TestRemoteL3SessionTaskArgsMaterialization:
             forwarded, remote_sidecar = _split_next_level_args(child_args)
             assert forwarded is child_args
             assert remote_sidecar is None
-        finally:
-            backing.close()
+
+            def forward(_orch, _args, _cfg):
+                worker._bind_mpi_host_buffers(forwarded)
+
+            worker.run(forward)
+            entry.close()
+            with pytest.raises(ValueError, match="live Buffer"):
+                worker.run(forward)
 
 
 # ============================================================================

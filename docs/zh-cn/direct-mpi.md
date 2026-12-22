@@ -60,6 +60,9 @@ with Worker(level=4, deployment=deployment, platform="a2a3sim") as worker:
 应用主线程调用第一个 MPI Worker 的 `init()`。Supervisor 启动执行进程并等待就绪，应用进程作为 rank 0 继续运行。启动和清理报告需要各主机能连接控制器的监听地址。任务和控制请求通过 [MPI 协议](../direct-mpi/protocol.md) 传输。`close()` 停止接收新任务，等待在途任务结束，再关闭各进程。发生心跳超时时，复用资源前应查看各 rank 的清理报告。
 
 - 同机 Host 张量通过文件描述符共享映射。跨机传递连续视图时，调度器在依赖满足后发送输入，成功完成后回写输出。设备常驻数据可使用[设备缓冲区或通信域](../direct-mpi/buffers.md)。
+- Direct MPI 的 `copy_to` 和 `copy_from` 要求 Host 缓冲区与设备分配来自同一个 Worker。即使两棵树的芯片和缓冲区编号相同，也不能混用句柄。最后一次使用结束后，由创建者用原句柄调用 `release_buffer` 释放 Host 缓冲区。
+- 单发和组发都会检查实际目标是否能执行该程序并使用对应的张量。组发中任一成员检查失败，整组都不会提交。
+- 提交 NEXT_LEVEL 或 SUB 任务时，Worker 先检查远端句柄，再绑定整组 Host 参数。绑定失败时，只释放本次提交新增的映射，包括前面成员新增的映射。调用原生调度器前，Worker 将映射和远端引用交给 Run。此后即使原生提交报错，也由 Run 统一清理。若无法确认任务已经结束，资源会保留到 Worker 树关闭。
 - 设备间访问对端窗口需要[通信域](../comm-domain.md)。用 `args.add_domain_context(domain, rank)` 传递域和域内编号，由目标 L2 解析本地设备上下文。
 - A2/A3 的 Direct MPI 支持 `tensormap_and_ringbuffer` 和 `host_build_graph`。A5 和 A5Sim 的 Direct MPI 仅支持 `tensormap_and_ringbuffer`，不提供 Fabric 窗口。默认后端及 CPU SubWorker 放置方式见 [Python API](../user/reference/python-api.md#l4-direct-mpi-deployment)。
 
@@ -96,13 +99,19 @@ finally:
     l4.remote_free(buf)
 ```
 
-`view` 从窗口起点偏移 4 字节，对应原始分配的第 2052 字节（从 0 计数）。该只读视图只能作为输入提交给导入者 1。导入者按名称映射窗口，只有分配者 0 负责删除共享内存对象。普通 Host 任务参数仍通过文件描述符共享。更多示例见[远端 Buffer 使用指南](../direct-mpi/buffers.md#resident-remote-buffers)。
+`view` 从窗口起点偏移 4 字节，对应原始分配的第 2052 字节（从 0 计数）。两个偏移都要按元素大小对齐。调度器按原始分配和绝对偏移判断不同窗口是否重叠。导入者按名称映射窗口，只有分配者 0 负责删除共享内存对象。普通 Host 任务参数仍通过文件描述符共享。更多示例见[远端 Buffer 使用指南](../direct-mpi/buffers.md#resident-remote-buffers)。
+
+L3 将同一分配的多个窗口转给同一个 MPI SubWorker 任务时，重叠部分共享暂存空间。回调通过一个窗口写入后，能立即从另一个可读窗口看到对应字节的变化。各窗口仍保留自己的边界和访问权限。
+
+芯片任务会为每个 H2D 参数单独创建设备副本。两个 H2D 视图只有在都只读时才允许重叠。即使分别导入了两个窗口，提交时也会按原始分配中的字节范围检查重叠。
 
 在 L3 上，`args.tensor(0).buffer` 的长度为 2048 字节，从偏移 0 重新切片对应原始分配的第 2048 字节。重新切片和向下转发时仍遵守导入时的权限。创建超出窗口的视图，或把只读张量作为 `INOUT` 参数传递，都会触发 `ValueError`。
 
 `RemoteTensorRef` 默认根据 `shape` 和 `dtype` 计算字节数。显式指定的 `nbytes` 可以更大，但范围必须落在句柄内。如果字节数不足以容纳视图，构造时就会抛出 `ValueError`。
 
 每个句柄只在创建它的父 Worker 和原 MPI 会话中有效。父 Worker 会核对分配 ID、代次、所有者、使用者、窗口范围和访问权限。调用 `remote_free()` 后，原始句柄失效，已有导入仍可使用。`remote_release_import()` 只解除指定的导入。所有导入和在途任务都释放引用后，分配者才回收底层存储。
+
+如果父 Worker 无法确认导入结果，它会保留对原始分配的引用并停止接受新任务。此时应关闭整棵 Worker 树，再创建新会话。
 
 ## 示例
 

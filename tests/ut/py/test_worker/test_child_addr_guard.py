@@ -873,7 +873,7 @@ class TestProvenanceTransactions:
         o = Orchestrator(MagicMock(), w)
         monkeypatch.setattr(w, "_names_device_allocation", MagicMock(side_effect=RuntimeError("boom")))
         adopt = MagicMock()
-        monkeypatch.setattr(w, "_adopt_remote_sidecar_refs", adopt)
+        monkeypatch.setattr(w, "_adopt_remote_slot_refs", adopt)
         with pytest.raises(RuntimeError, match="boom"):
             o.submit_next_level(object(), _child_args(_dev_handle(0x1000)), None, worker=0)
         adopt.assert_not_called()

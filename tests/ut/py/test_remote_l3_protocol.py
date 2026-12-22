@@ -48,10 +48,10 @@ def test_hello_rejects_earlier_protocol_versions():
     header = FrameHeader(FrameType.HELLO, 7, 2, 0)
     hello = HelloPayload(7, 2, PROTOCOL_VERSION, "", 0, ReadyState.READY)
     frame = encode_frame(header, encode_hello(hello))
-    assert struct.unpack_from("<I", frame, 4) == (11,)
-    assert struct.unpack_from("<I", decode_frame(frame).payload, 12) == (11,)
+    assert struct.unpack_from("<I", frame, 4) == (12,)
+    assert struct.unpack_from("<I", decode_frame(frame).payload, 12) == (12,)
 
-    for version in (7, 8, 9, 10):
+    for version in (7, 8, 9, 10, 11):
         old_frame = bytearray(frame)
         struct.pack_into("<I", old_frame, 4, version)
         with pytest.raises(ValueError, match="unsupported frame version"):

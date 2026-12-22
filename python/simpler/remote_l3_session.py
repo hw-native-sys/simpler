@@ -42,7 +42,6 @@ from .buffer import (
     intern_worker_path,
     mint_owner_instance_id,
     remote_backing_identity,
-    wrap_fork_inherited,
 )
 from .buffer_export import (
     _EXTERNAL_BORROW_TOKEN_BASE,
@@ -164,6 +163,7 @@ from .worker import (
     Worker,
     _forward_delegated_region,
     _level_capture_prefix,
+    _MpiHostWindow,
     _NoBufferConsumerError,
     _provider_sweep_debt_errors,
 )
@@ -206,8 +206,7 @@ class _RemoteBufferEntry:
     owner: Worker | None = None
     offset: int = 0
     released: bool = False
-    # An imported backing's owner lives in another process, so no ``Buffer`` of this session
-    # describes it; ``_import_wire_buffer`` builds one at IMPORT_BUFFER and it is stored here.
+    # An import owns its attachment and lends a bounded view to each task.
     wire: Buffer | None = None
     borrowed_domain: tuple[int, int] | None = None
     native_slice: bool = False
@@ -233,12 +232,7 @@ class _RemoteBufferEntry:
             del self.export_leases[token]
 
     def wire_buffer(self) -> Buffer:
-        """The owner-side ``Buffer`` every task arg over this backing views.
-
-        One per entry, so two args naming different sub-ranges of one backing carry one canonical
-        identity and dependency inference sees the edge between them. The descriptor spans
-        the import window or the owned allocation. Tensor offsets start at that span's base.
-        """
+        """Return the local allocation or import window shared by views of this entry."""
         if isinstance(self.data, Buffer):
             return self.data
         if self.wire is None:
@@ -286,7 +280,10 @@ class _RemoteBufferEntry:
             self.owner = None
             return
         if isinstance(self.data, SharedMemoryAttachment):
-            self.data.close()
+            if self.owner is not None and self.wire is not None:
+                self.owner._release_mpi_host_window(self.wire.identity)  # noqa: SLF001
+            else:
+                self.data.close()
         self.owner = None
 
 
@@ -575,6 +572,24 @@ def _import_wire_buffer(request: ImportBufferRequest, shm: SharedMemoryAttachmen
         body=shm.name.encode("utf-8") + struct.pack("<Q", export_desc.offset),
         base=shm.address + export_desc.offset,
     )
+
+
+def _register_mpi_host_window(
+    worker: Worker, window: Buffer, shm: SharedMemoryAttachment, import_id: int, owner_worker_id: int
+) -> Buffer:
+    """Give each borrowed mapping its own staging identity, retaining the storage identity for dependencies."""
+    borrowed = replace(
+        window,
+        identity=CanonicalIdentity(worker._mpi_window_owner_id, import_id, window.identity.generation),  # noqa: SLF001
+        backend_kind=BackendKind.FORK_SHM_WINDOW,
+        body=struct.pack("<Q", window.base) + window.body[-8:],
+    )
+    # The native window descriptor already carries the byte origin. An extra
+    # storage offset would shift the scheduler's footprint a second time.
+    worker._mpi_host_windows[borrowed.identity] = _MpiHostWindow(  # noqa: SLF001
+        borrowed.to_descriptor(), (window.identity, owner_worker_id, 0, shm.size), shm
+    )
+    return borrowed
 
 
 def _resolve_task_scalars(args: RemoteTaskArgsWire, resolve_domain_context: Callable[[Any], int] | None) -> list[int]:
@@ -990,7 +1005,7 @@ def _materialize_task_args(  # noqa: PLR0912, PLR0913 -- inline and resident Hos
             if tensor.byte_offset + desc.nbytes > tensor.buffer.nbytes:
                 raise ValueError("remote TASK descriptor view range exceeds the wire backing")
             l3_args = None
-            expected_offset = int(tensor.byte_offset)
+            window_origin = 0
             if desc.address_space == RemoteAddressSpace.HOST_INLINE and desc.flags & HOST_FD:
                 if stage is None or not stage.local or desc.nbytes != view_extent:
                     raise ValueError("Host FD requires a same-host Direct MPI endpoint and a valid view")
@@ -1031,19 +1046,13 @@ def _materialize_task_args(  # noqa: PLR0912, PLR0913 -- inline and resident Hos
                         host_writebacks.append(backing)
             else:
                 entry = _resolve_session_backing(desc, buffers, worker_id, placeholder=tensor.buffer)
-                # The sidecar uses owner coordinates. Both Tensor descriptors start at the window.
-                backing, byte_offset = entry.wire_buffer(), int(desc.offset) - entry.offset
-            if expected_offset != int(byte_offset):
+                # The wire uses owner coordinates. The local mapping starts at the window.
+                window_origin = entry.offset
+                backing, byte_offset = entry.wire_buffer(), int(desc.offset)
+            if int(tensor.byte_offset) != int(byte_offset):
                 raise ValueError("remote TASK tensor byte_offset disagrees with its sidecar range")
-            # Inline L3 buffers are registered on the Worker, so downstream
-            # dispatch can either stage them or map them on a local L2.
-            if (
-                forward_mapped_host
-                and desc.address_space != RemoteAddressSpace.HOST_INLINE
-                and backing.backend_kind in (BackendKind.POSIX_SHM, BackendKind.POSIX_SHM_WINDOW)
-            ):
-                backing = _borrow_host_mapping_for_child(backing)
-                inline_backings.append(backing)
+            byte_offset -= window_origin
+            # Keep the registered descriptor until child submission can validate and pin the backing.
             view = backing.tensor(tensor.shapes, tensor.dtype, strides=tensor.strides, byte_offset=byte_offset)
             tag, transfer = l3_args or (TensorArgType.INPUT, None)
             if desc.address_space == RemoteAddressSpace.REMOTE_WINDOW and backing.access == AccessMode.WRITE:
@@ -1065,28 +1074,6 @@ def _materialize_task_args(  # noqa: PLR0912, PLR0913 -- inline and resident Hos
         raise
 
     return task_args, inline_backings
-
-
-def _borrow_host_mapping_for_child(backing: Buffer) -> Buffer:
-    # This L3 already holds a shared mapping. Expose its process-local VA to
-    # the L3 scheduler's inline staging, while the command loop retains the
-    # original mapping through the child task and output writeback.
-    if backing.backend_kind == BackendKind.POSIX_SHM_WINDOW:
-        return replace(
-            backing,
-            backend_kind=BackendKind.FORK_SHM_WINDOW,
-            body=struct.pack("<Q", backing.base) + backing.body[-8:],
-        )
-    identity = backing.identity
-    return wrap_fork_inherited(
-        backing.base,
-        backing.nbytes,
-        identity.owner_instance_id,
-        identity.buffer_id,
-        generation=identity.generation,
-        access=backing.access,
-        backend_kind=BackendKind.FORK_SHM,
-    )
 
 
 def _tensor_extent_bytes(tensor) -> int:
@@ -2073,6 +2060,11 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         if export_desc.transport_profile != DIRECT_MPI_TRANSPORT_PROFILE:
                             raise ValueError("IMPORT_BUFFER transport_profile is not supported by Direct MPI")
                         shm_name = export_desc.transport_descriptor.decode("utf-8")
+                        local = None
+                        if export_desc.owner_worker_id == worker_id:
+                            local = buffers.get(_buffer_key(export_desc.buffer_id, export_desc.generation))
+                            if local is None or local.released or local.shm_name != shm_name:
+                                raise ValueError("IMPORT_BUFFER does not match its local owner")
                         shm = SharedMemoryAttachment.from_name(shm_name)
                         if export_desc.offset + export_desc.nbytes > shm.size:
                             shm.close()
@@ -2085,9 +2077,18 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             int(export_desc.nbytes),
                             int(export_desc.generation),
                             export_desc.address_space,
+                            owner=inner_worker if forward_mapped_host else None,
                             offset=int(export_desc.offset),
                         )
-                        entry.wire = _import_wire_buffer(request, shm)
+                        window = _import_wire_buffer(request, shm)
+                        if forward_mapped_host:
+                            if local is not None:
+                                # Match ordinary views of the allocation on its owning L3.
+                                window.identity = local.wire_buffer().identity
+                            window = _register_mpi_host_window(
+                                inner_worker, window, shm, import_id, export_desc.owner_worker_id
+                            )
+                        entry.wire = window
                         buffers[key] = entry
                         result = ImportBufferResult(
                             importer_worker_id=worker_id,
@@ -2128,8 +2129,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         if entry.borrowed_domain is not None:
                             raise ValueError("RELEASE_IMPORT cannot release a borrowed communication domain slice")
                         entry.released = True
-                        buffers.pop(key, None)
                         entry.close()
+                        buffers.pop(key)
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )

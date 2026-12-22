@@ -66,7 +66,6 @@ from simpler.task_interface import (
     TaskArgs,
     TaskCompletion,
     TensorArgType,
-    _remote_sidecar_for,
 )
 from simpler.worker import RemoteCallable, Worker, _Lifecycle
 
@@ -1890,12 +1889,15 @@ def test_controller_attach_rejects_local_children(children):
 
 
 @contextmanager
-def _mpi_buffer_session(level=4):
+def _mpi_buffer_session(level=4, *, expanded=False):
     if level == 3:
         worker = Worker(level=3, platform="a2a3sim", controller_host="127.0.0.1", device_ids=[0])
     else:
         worker = Worker(level=4, platform="a2a3sim")
-        worker._configure_mpi_direct(MpiDirectTopology.from_dict(_topology_dict()), 1, Mock())
+        topology = _topology_dict()
+        if expanded:
+            topology, _ = expand_l4_mpi_topology(topology)
+        worker._configure_mpi_direct(MpiDirectTopology.from_dict(topology), 1, Mock())
     backing = ctypes.c_uint64()
     native = Mock(remote_malloc=Mock(return_value=(0, 1, 1, int(RemoteAddressSpace.REMOTE_DEVICE), 8, 0, 0, 0)))
     native.remote_copy_to.side_effect = lambda _worker, _buffer, _gen, _offset, source, size, _capacity: (
@@ -1911,6 +1913,56 @@ def _mpi_buffer_session(level=4):
     finally:
         worker._worker = None
         worker.close()
+
+
+def _read_only_import(worker, native):
+    window = int(RemoteAddressSpace.REMOTE_WINDOW)
+    profile = wire.DIRECT_MPI_TRANSPORT_PROFILE
+    native.remote_export.return_value = (0, 1, 1, window, 0, 8, 1, 0, 1, 0, 1, profile, b"mapping")
+    native.remote_import.return_value = (1, 0, 1, 1, 7, window, 8, 0, 0, 7, 0, 1)
+    owner = worker.remote_malloc(worker=0, nbytes=8)
+    exported = worker.remote_export(owner, access="read")
+    return owner, exported, worker.remote_import(exported, worker=1)
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["single", "group"])
+def test_rejected_next_level_submission_releases_only_unused_host_buffers(grouped):
+    with _mpi_buffer_session() as (other, peer), _mpi_buffer_session(expanded=True) as (worker, native):
+        owner, _, foreign = _read_only_import(other, peer)
+        target = worker.register(RemoteCallable("app:dispatch"), workers=[0, 1])
+        worker._orch = Orchestrator(native, worker=worker)
+        native._begin_run.return_value = 1
+        active = worker.create_buffer(8)
+        unused = worker.create_buffer(8)
+
+        def graph(orch, _args, cfg):
+            accepted = TaskArgs()
+            accepted.add_tensor(active.tensor((8,), DataType.UINT8))
+            orch.submit_next_level(target, accepted, cfg, worker=0)
+
+            first = TaskArgs()
+            first.add_tensor(active.tensor((8,), DataType.UINT8))
+            first.add_tensor(unused.tensor((8,), DataType.UINT8))
+            last = TaskArgs() if grouped else first
+            last.add_tensor(RemoteTensorRef(foreign, shape=(8,), dtype=DataType.UINT8))
+            with pytest.raises(ValueError, match="different Worker"):
+                if grouped:
+                    orch.submit_next_level_group(target, [first, last], cfg, workers=[0, 1])
+                else:
+                    orch.submit_next_level(target, first, cfg, worker=1)
+
+        run = worker.submit(graph)
+        try:
+            native.submit_next_level.assert_called_once()
+            native.submit_next_level_group.assert_not_called()
+            worker.release_buffer(unused)
+            with pytest.raises(BufferError, match="live CPU exports"):
+                active.close()
+        finally:
+            run.result()
+        worker.release_buffer(active)
+        other.remote_release_import(foreign)
+        other.remote_free(owner)
 
 
 @pytest.mark.parametrize("level", [3, 4])
@@ -1930,10 +1982,6 @@ def test_mpi_buffer_from_previous_session_cannot_access_reused_id(level):
             second.remote_copy_from(stale, result, 8)
         with pytest.raises(ValueError, match="different.*session"):
             second.remote_free(stale)
-        args = TaskArgs()
-        args.add_tensor(RemoteTensorRef(stale, shape=(8,), dtype=DataType.UINT8))
-        with pytest.raises(ValueError, match="different.*session"):
-            second._adopt_remote_sidecar_refs((_remote_sidecar_for(args),))
         native.remote_free.assert_not_called()
         second.remote_copy_from(current, result, 8)
         assert result.value == 42
@@ -1956,16 +2004,36 @@ def test_mpi_buffer_rejects_forged_or_retargeted_allocation(monkeypatch):
         native.remote_free.assert_called_once_with(0, 1, 1)
 
 
-def test_mpi_import_checks_owner_session_and_consumer_before_dispatch(monkeypatch):
+def test_mpi_export_rejects_a_broader_grant():
     with _mpi_buffer_session() as (worker, native):
+        owner = worker.remote_malloc(worker=0, nbytes=8)
         window = int(RemoteAddressSpace.REMOTE_WINDOW)
         profile = wire.DIRECT_MPI_TRANSPORT_PROFILE
-        native.remote_export.return_value = (0, 1, 1, window, 0, 8, 1, 0, 1, 0, 1, profile, b"mapping")
-        native.remote_import.return_value = (1, 0, 1, 1, 7, window, 8, 0, 0, 7, 0, 1)
+        native.remote_export.return_value = (0, 1, 1, window, 2, 4, 1, 0, 1, 0, 3, profile, b"mapping")
+        with pytest.raises(RuntimeError, match="export.*request"):
+            worker.remote_export(owner, offset=2, nbytes=4, access="read")
+        worker.remote_free(owner)
+
+
+def test_mpi_unconfirmed_import_keeps_owner_until_teardown():
+    with _mpi_buffer_session() as (worker, native):
+        owner, exported, live = _read_only_import(worker, native)
+        # A reply granting write access cannot confirm the requested read-only mapping.
+        window = int(RemoteAddressSpace.REMOTE_WINDOW)
+        native.remote_import.return_value = (1, 0, 1, 1, 8, window, 8, 0, 0, 8, 0, 3)
+        with pytest.raises(RuntimeError, match="import.*request"):
+            worker.remote_import(exported, worker=1)
+        native.remote_release_import.assert_not_called()
+        assert not live.released
+        assert owner._live_import_refs == 2
+        with pytest.raises(RuntimeError, match="no further work"):
+            worker.remote_import(exported, worker=1)
+
+
+def test_mpi_import_checks_owner_session_and_consumer_before_dispatch(monkeypatch):
+    with _mpi_buffer_session() as (worker, native):
         handle = worker.register(RemoteCallable("app:dispatch"), workers=[0, 1])
-        owner = worker.remote_malloc(worker=0, nbytes=8)
-        exported = worker.remote_export(owner, access="read")
-        peer = worker.remote_import(exported, worker=1)
+        owner, exported, peer = _read_only_import(worker, native)
         assert (peer.worker_id, peer.owner_worker_id) == (1, 0)
         args = TaskArgs()
         args.add_tensor(RemoteTensorRef(peer, shape=(8,), dtype=DataType.UINT8))
@@ -2337,6 +2405,55 @@ def _subworker_disconnect_case():
             worker.close()
 
 
+def _two_live_buffer_owners():
+    def controller():
+        return Worker(level=3, platform="a2a3sim", device_ids=[0], l2_transport="mpi")
+
+    with controller() as left, controller() as right:
+        left.init()
+        right.init()
+        first, second = left.create_buffer(4), right.create_buffer(4)
+        a, b = left.device_memory(worker_id=0), right.device_memory(worker_id=0)
+        x, y = a.malloc(6), b.malloc(6)
+        assert first.identity.buffer_id == second.identity.buffer_id
+        assert x._remote_ref == y._remote_ref
+        assert x.identity.owner_instance_id != y.identity.owner_instance_id
+        pairs = ((left, first, x, b"left"), (right, second, y, b"rght"))
+        for worker, host, device, data in pairs:
+            with host.host_view() as view:
+                view[:] = data
+            worker.copy_to(device, host, dst_offset=1)
+
+        with pytest.raises(ValueError, match="created by this Worker"):
+            right.copy_to(y, first, dst_offset=1)
+        with pytest.raises(ValueError, match="created by this Worker"):
+            right.copy_from(first, y, src_offset=1)
+        with pytest.raises(ValueError, match="created by this Worker"):
+            right.release_buffer(first)
+        with pytest.raises(ValueError, match="not a live device allocation"):
+            right.copy_to(x, second, dst_offset=1)
+        with pytest.raises(ValueError, match="not a live device allocation"):
+            right.copy_from(second, x, src_offset=1)
+        with pytest.raises(ValueError, match="not a live device allocation"):
+            b.free(x)
+
+        for worker, host, device, data in pairs:
+            with host.host_view() as view:
+                assert bytes(view) == data
+                view[:] = bytes(4)
+            worker.copy_from(host, device, src_offset=1)
+            with host.host_view() as view:
+                assert bytes(view) == data
+            worker.device_memory(worker_id=0).free(device)
+            worker.release_buffer(host)
+
+
+@pytest.mark.direct_mpi
+def test_two_live_mpi_workers_isolate_colliding_buffer_ids(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case("_two_live_buffer_owners()")
+
+
 def _run_mpi_subworker_case(expression):
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join((str(Path(__file__).parent), env.get("PYTHONPATH", "")))
@@ -2388,6 +2505,59 @@ def test_cpu_subworker_default_transport_and_host_limit(automatic, platform, tra
 def test_automatic_a3_mpi_cpu_pool_copies_host_arguments(require_mpi):
     require_mpi(native=True, default_mpich=True)
     _run_mpi_subworker_case("_subworker_host_copy_case(nested=False, platform='a2a3sim', automatic=True)")
+
+
+@pytest.mark.direct_mpi
+@pytest.mark.parametrize("grouped", [False, True], ids=["single", "group"])
+def test_rejected_sub_submission_releases_only_unused_host_buffers(tmp_path, require_mpi, grouped):
+    require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case(f"_rejected_sub_submission_case({str(tmp_path)!r}, {grouped!r})")
+
+
+def _rejected_sub_submission_case(directory, grouped):
+    root = Path(directory)
+    gate = root / "gate"
+    os.mkfifo(gate)
+    with (
+        Worker(level=3, platform="a2a3sim", num_sub_workers=2, l2_transport="mpi") as worker,
+        os.fdopen(os.open(gate, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0) as release,
+    ):
+        handle = worker.register(transfer)
+        worker.init()
+        limit = wire.MAX_INLINE_PAYLOAD_BYTES
+        active = worker.create_buffer(8)
+        unused = worker.create_buffer(8)
+        large = worker.create_buffer(limit + 8)
+
+        def graph(orch, _args, _config):
+            command = task_args(dict(result=str(root / "result"), value=3, gate=str(gate)))
+            accepted = TaskArgs()
+            accepted.add_tensor(active.tensor((1,), DataType.INT64), TensorArgType.INPUT)
+            for index in range(command.scalar_count()):
+                accepted.add_scalar(command.scalar(index))
+            orch.submit_sub(handle, accepted)
+
+            first = TaskArgs()
+            first.add_tensor(active.tensor((1,), DataType.INT64), TensorArgType.INPUT)
+            first.add_tensor(unused.tensor((1,), DataType.INT64), TensorArgType.INPUT)
+            last = TaskArgs() if grouped else first
+            last.add_tensor(large.tensor((1,), DataType.INT64, byte_offset=limit), TensorArgType.INPUT)
+            with pytest.raises(ValueError, match="1 MiB per-task"):
+                if grouped:
+                    orch.submit_sub_group(handle, [first, last])
+                else:
+                    orch.submit_sub(handle, first)
+
+        run = worker.submit(graph)
+        try:
+            worker.release_buffer(unused)
+            worker.release_buffer(large)
+            with pytest.raises(BufferError, match="live CPU exports"):
+                active.close()
+        finally:
+            release.write(b"x")
+            run.result()
+        worker.release_buffer(active)
 
 
 @pytest.mark.direct_mpi
@@ -2936,6 +3106,95 @@ def test_fork_fd_snapshot_does_not_close_a_reused_descriptor(tmp_path):
                 pass
 
 
+def _copy_window_bytes(args):
+    source, *owner_views, target = args
+    assert source.buffer.readonly
+    assert source.byte_offset == target.byte_offset == 1
+    assert struct.unpack_from("BB", source.buffer) == (2, 3)
+    struct.pack_into("<H", target.buffer, 0, struct.unpack_from("<H", source.buffer)[0])
+    expected = (2, 2) if args.scalar(0) == 2 else (2, 3)
+    assert struct.unpack_from("BB", source.buffer) == expected
+    for view in owner_views:
+        assert struct.unpack_from("BB", view.buffer) == expected
+
+
+def _forward_peer_windows(orch, args, _config):
+    from simpler.buffer import AccessMode, ImportContext, ImportRegistry  # noqa: PLC0415
+    from simpler.comm_endpoints import HOST_CPU  # noqa: PLC0415
+    from simpler.remote_l3_session import get_inner_handle  # noqa: PLC0415
+
+    source, target = args.tensor(0), args.tensor(args.tensor_count() - 1)
+    assert source.buffer.access == AccessMode.READ and target.buffer.access == AccessMode.WRITE
+    assert args.tag(args.tensor_count() - 1) == TensorArgType.OUTPUT_EXISTING
+    assert source.buffer.nbytes == target.buffer.nbytes == 4
+    assert source.byte_offset == target.byte_offset == 1
+    windows = orch._worker._mpi_host_windows
+    origin = windows[source.buffer.identity].origin
+    assert (source.buffer.window_origin, target.buffer.window_origin) == (1, args.scalar(4))
+    assert origin[2:] == (0, 10)
+    assert windows[target.buffer.identity].origin == origin
+    if args.tensor_count() == 3:
+        # On the owner, child dependencies must match ordinary views of the allocation.
+        assert origin[0] == args.tensor(1).buffer.identity
+    with closing(ImportRegistry(ImportContext(deployment=HOST_CPU))) as imports:
+        assert imports.materialize(source.buffer).base != imports.materialize(target.buffer).base
+    with pytest.raises(ValueError, match="access"):
+        TaskArgs().add_tensor(target, TensorArgType.INPUT)
+
+    digest = b"".join(args.scalar(i).to_bytes(8, "little") for i in range(4)).hex()
+    copy = get_inner_handle(digest)
+    with pytest.raises(ValueError, match="access"):
+        invalid = TaskArgs()
+        invalid.add_tensor(source, TensorArgType.NO_DEP)
+        orch.submit_sub(copy, invalid, worker=15)
+    child = TaskArgs()
+    child.add_tensor(source, TensorArgType.INPUT)
+    if args.tensor_count() == 3:
+        child.add_tensor(args.tensor(1), TensorArgType.INPUT)
+    child.add_tensor(target, TensorArgType.OUTPUT_EXISTING)
+    child.add_scalar(target.buffer.window_origin)
+    orch.submit_sub(copy, child, worker=15)
+
+
+@pytest.mark.direct_mpi
+@pytest.mark.parametrize("owner_id", [0, 1])
+@pytest.mark.parametrize("dst_start", [5, 2], ids=["disjoint", "overlap"])
+def test_forward_windows_of_one_allocation_to_subworker(require_mpi, owner_id, dst_start):
+    require_mpi(native=True, default_mpich=True)
+    deployment = {"children": [{"num_sub_workers": 1}, {"subworker_ids": [15], "subworker_ips": [None]}]}
+    with Worker(level=4, platform="a2a3sim", deployment=deployment) as worker:
+        copy = worker.register(_copy_window_bytes)
+        forward = worker.register(RemoteCallable("tests.ut.py.test_mpi_direct:_forward_peer_windows"), workers=[1])
+        worker.init()
+        owner = worker.remote_malloc(worker=owner_id, nbytes=10)
+        data = (ctypes.c_ubyte * 10)(*range(10))
+        worker.remote_copy_to(owner, data, 10)
+        src = worker.remote_import(worker.remote_export(owner, offset=1, nbytes=4), worker=1, access="read")
+        dst = worker.remote_import(worker.remote_export(owner, offset=dst_start, nbytes=4), worker=1, access="write")
+
+        def dispatch(orch, _args, config):
+            task = TaskArgs()
+            task.add_tensor(RemoteTensorRef(src, offset=1, shape=(2,), dtype=DataType.UINT8))
+            if owner_id == 1:
+                task.add_tensor(RemoteTensorRef(owner, offset=2, shape=(2,), dtype=DataType.UINT8))
+            task.add_tensor(
+                RemoteTensorRef(dst, offset=1, shape=(2,), dtype=DataType.UINT8), TensorArgType.OUTPUT_EXISTING
+            )
+            for offset in range(0, len(copy.digest), 8):
+                task.add_scalar(int.from_bytes(copy.digest[offset : offset + 8], "little"))
+            task.add_scalar(dst_start)
+            orch.submit_next_level(forward, task, config, worker=1)
+
+        worker.run(dispatch)
+        worker.remote_release_import(src)
+        worker.remote_release_import(dst)
+        worker.remote_copy_from(owner, data, 10)
+        expected = list(range(10))
+        expected[dst_start + 1 : dst_start + 3] = [2, 3]
+        assert list(data) == expected
+        worker.remote_free(owner)
+
+
 def _check_read_only_window(_orch, args, _config):
     from simpler.buffer import AccessMode, ImportContext, ImportRegistry, MappedArg  # noqa: PLC0415
     from simpler.comm_endpoints import HOST_CPU  # noqa: PLC0415
@@ -2943,6 +3202,7 @@ def _check_read_only_window(_orch, args, _config):
 
     tensor = args.tensor(0)
     assert tensor.buffer.access == AccessMode.READ
+    assert tensor.buffer.nbytes == 4 and tensor.byte_offset == 1
     for tag in (TensorArgType.INOUT, TensorArgType.OUTPUT_EXISTING, TensorArgType.OUTPUT, TensorArgType.NO_DEP):
         with pytest.raises(ValueError, match="access"):
             TaskArgs().add_tensor(tensor, tag)
@@ -2965,6 +3225,65 @@ def _check_read_only_window(_orch, args, _config):
 
 
 @pytest.mark.direct_mpi
+def test_two_live_mpi_trees_reject_foreign_allocations_and_imports(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+
+    def controller():
+        children = [{"num_sub_workers": 1}, {"num_sub_workers": 1}]
+        return Worker(level=4, platform="a2a3sim", deployment={"children": children})
+
+    with controller() as left, controller() as right:
+        target = right.register(RemoteCallable("tests.ut.py.test_mpi_direct:_check_read_only_window"), workers=[0, 1])
+        left.init()
+        right.init()
+        first, second = (w.remote_malloc(worker=0, nbytes=8) for w in (left, right))
+        assert (first._buffer_id, first._generation) == (second._buffer_id, second._generation)
+        pairs = ((left, first, 41), (right, second, 42))
+        for worker, buf, value in pairs:
+            worker.remote_copy_to(buf, (ctypes.c_ubyte * 8)(0, 1, 42, value, 44, 45, 6, 7), 8)
+        exports = [w.remote_export(buf, offset=2, nbytes=4, access="read") for w, buf, _ in pairs]
+        a, b = left.remote_import(exports[0], worker=1), right.remote_import(exports[1], worker=1)
+        assert a.import_id == b.import_id
+        with pytest.raises(ValueError, match="different Worker"):
+            right.remote_import(exports[0], worker=1)
+        with pytest.raises(ValueError, match="different Worker"):
+            right.remote_release_import(a)
+        for worker, foreign in ((left, second), (right, first)):
+            with pytest.raises(ValueError, match="different Worker"):
+                worker.remote_copy_to(foreign, ctypes.c_uint64(0), 8)
+            with pytest.raises(ValueError, match="different Worker"):
+                worker.remote_copy_from(foreign, ctypes.c_uint64(), 8)
+            with pytest.raises(ValueError, match="different Worker"):
+                worker.remote_export(foreign)
+            with pytest.raises(ValueError, match="different Worker"):
+                worker.remote_free(foreign)
+
+        def arguments(peer):
+            args = TaskArgs()
+            args.add_tensor(RemoteTensorRef(peer, offset=1, shape=(2,), dtype=DataType.UINT8))
+            args.add_scalar(42)
+            return args
+
+        def dispatch(orch, _args, cfg):
+            with pytest.raises(ValueError, match="different Worker"):
+                orch.submit_next_level(target, arguments(a), cfg, worker=1)
+            with pytest.raises(ValueError, match="different Worker"):
+                orch.submit_next_level_group(target, [TaskArgs(), arguments(a)], cfg, workers=[0, 1])
+            orch.submit_next_level(target, arguments(b), cfg, worker=1)
+
+        right.run(dispatch)
+        assert not a.released and not b.released
+        left.remote_release_import(a)
+        right.remote_release_import(b)
+        for worker, buf, value in pairs:
+            result = (ctypes.c_ubyte * 8)()
+            worker.remote_copy_from(buf, result, 8)
+            assert list(result) == [0, 1, 42, value, 44, 45, 6, 7]
+            worker.remote_free(buf)
+            assert buf.released
+
+
+@pytest.mark.direct_mpi
 def test_direct_mpi_read_only_window_survives_owner_free_until_last_run(require_mpi):
     require_mpi(native=True, default_mpich=True)
     deployment = {"children": [{"num_sub_workers": 1}, {"num_sub_workers": 1}]}
@@ -2973,8 +3292,8 @@ def test_direct_mpi_read_only_window_survives_owner_free_until_last_run(require_
         worker.init()
         owner = worker.remote_malloc(worker=0, nbytes=8)
         worker.remote_copy_to(owner, (ctypes.c_ubyte * 8)(*range(40, 48)), 8)
-        exported = worker.remote_export(owner, offset=2, nbytes=4, access="read")
-        peer = worker.remote_import(exported, worker=1)
+        exported = worker.remote_export(owner, offset=2, nbytes=4, access="readwrite")
+        peer = worker.remote_import(exported, worker=1, access="read")
         with pytest.raises(ValueError, match="range exceeds"):
             RemoteTensorRef(peer, offset=3, shape=(2,), dtype=DataType.UINT8)
 

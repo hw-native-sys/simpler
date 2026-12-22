@@ -310,6 +310,33 @@ Tensor staged_tensor(std::vector<uint8_t> &storage) {
     return ref;
 }
 
+TEST(RemoteEndpoint, SubWorkerCountsOverlappingStorageOnceButEachWritebackSeparately) {
+    constexpr uint64_t limit = remote_l3::MAX_INLINE_PAYLOAD_BYTES;
+    std::vector<uint8_t> storage(3 * limit / 4);
+    auto view = staged_tensor(storage);
+    view.shapes[0] = static_cast<uint32_t>(storage.size());
+    view.byte_offset = 0;
+    const auto owner = view.buffer.identity;
+    TaskArgs args;
+    for (int i = 0; i < 2; ++i) {
+        ++view.buffer.identity.buffer_id;
+        args.add_tensor(view, TensorArgType::INPUT);
+    }
+    // Reverse input order. The union fits exactly, although neither mapping contains the other.
+    args.set_storage_reference(0, owner, 0, limit / 4, 2 * limit);
+    args.set_storage_reference(1, owner, 0, 0, 2 * limit);
+    EXPECT_NO_THROW(RemoteL3Endpoint::validate_sub_task_args(args));
+    args.set_storage_reference(0, owner, 0, limit / 4 + 1, 2 * limit);
+    EXPECT_THROW(RemoteL3Endpoint::validate_sub_task_args(args), std::invalid_argument);
+    auto other = owner;
+    ++other.owner_instance_id[0];
+    args.set_storage_reference(0, other, 0, 0, 2 * limit);
+    EXPECT_THROW(RemoteL3Endpoint::validate_sub_task_args(args), std::invalid_argument);
+    args.set_storage_reference(0, owner, 0, 0, 2 * limit);
+    args.tag(0) = args.tag(1) = TensorArgType::INOUT;
+    EXPECT_THROW(RemoteL3Endpoint::validate_sub_task_args(args), std::invalid_argument);
+}
+
 TEST(RemoteEndpoint, MixedGroupUsesOneInlineLimitForExternalHostViews) {
     Ring ring;
     ring.init(1ULL << 20);
@@ -584,6 +611,34 @@ TEST(RemoteEndpoint, HostFdImportRequiresAckAndReusesTheAcceptedIdentity) {
     ring.shutdown();
 }
 #endif
+
+TEST(RemoteEndpoint, ChipStagingChecksImportedWindowsInOwnerCoordinates) {
+    std::vector<uint8_t> first(6), second(6);
+    const auto owner = staged_tensor(first).buffer.identity;
+    auto window = [](std::vector<uint8_t> &storage, uint64_t id, uint64_t origin) {
+        auto view = staged_tensor(storage);
+        view.buffer.identity.buffer_id = id;
+        view.buffer.backend_kind = static_cast<uint8_t>(BackendKind::FORK_SHM_WINDOW);
+        const uint64_t body[] = {reinterpret_cast<uintptr_t>(storage.data()), origin};
+        view.buffer.body_len = sizeof(body);
+        std::memcpy(view.buffer.body, body, sizeof(body));
+        return view;
+    };
+    TaskArgs args;
+    args.add_tensor(window(first, 1, 2), TensorArgType::INPUT, TensorTransfer::H2D);
+    args.add_tensor(window(second, 2, 6), TensorArgType::OUTPUT_EXISTING, TensorTransfer::H2D);
+    args.set_storage_reference(0, owner, 0, 0, 12);
+    args.set_storage_reference(1, owner, 0, 0, 12);
+    RemoteTaskArgsSidecar sidecar;
+    sidecar.host_directions = {ArgDirection::IN, ArgDirection::OUT};
+    // Owner ranges [3, 7) and [7, 11) touch. Moving the output left by one byte creates an overlap.
+    EXPECT_NO_THROW(remote_l3::plan_host_staging(args, sidecar, false, false, true));
+    args.tensor(1).byte_offset = 0;
+    EXPECT_THROW(remote_l3::plan_host_staging(args, sidecar, false, false, true), std::invalid_argument);
+    args.tag(1) = TensorArgType::INPUT;
+    sidecar.host_directions[1] = ArgDirection::IN;
+    EXPECT_NO_THROW(remote_l3::plan_host_staging(args, sidecar, false, false, true));
+}
 
 TEST(RemoteEndpoint, HbgAllowsAnInputSnapshotBeforeAnOverlappingHostWrite) {
     std::vector<uint8_t> storage(18);

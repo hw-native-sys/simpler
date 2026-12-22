@@ -26,6 +26,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 #include "ring.h"
@@ -405,19 +406,41 @@ void RemoteL3Endpoint::finish_progress_command(uint64_t sequence) {
     command_cv_.notify_all();
 }
 
-remote_l3::TaskPayloadWire RemoteL3Endpoint::build_sub_task_payload(
-    const Ring &ring, const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks
-) {
+namespace {
+
+struct SubHostLayout {
     struct Backing {
-        BufferDescriptor descriptor;
+        const BufferDescriptor &descriptor;
+        const CanonicalIdentity &storage;
+        uint64_t origin;
         size_t size;
         size_t inline_offset{0};
         uint8_t *base{nullptr};
     };
-    const TaskArgs &args = slot.args(group_index);
-    if (!args.ccu_bindings().empty()) throw std::invalid_argument("MPI SubWorker requires Host arguments");
+    struct View {
+        size_t backing_index;
+        size_t extent;
+        TensorArgType tag;
+
+        bool reads() const { return tag != TensorArgType::OUTPUT && tag != TensorArgType::OUTPUT_EXISTING; }
+        bool writes() const { return tag != TensorArgType::INPUT; }
+    };
     std::vector<Backing> backings;
-    std::vector<size_t> backing_indices;
+    std::vector<View> views;
+    size_t arena_size{0};
+};
+
+SubHostLayout plan_sub_host_layout(const TaskArgs &args) {
+    constexpr auto limit = remote_l3::MAX_INLINE_PAYLOAD_BYTES;
+    constexpr auto limit_error =
+        "Direct MPI SubWorker Host arguments exceed the 1 MiB per-task staging or writeback limit. "
+        "For a standalone local L3 pool, use l2_transport=\"mailbox\" for larger Host arguments.";
+    if (!args.ccu_bindings().empty()) throw std::invalid_argument("MPI SubWorker requires Host arguments");
+    SubHostLayout layout;
+    layout.views.reserve(args.tensor_count());
+    std::unordered_map<CanonicalIdentity, size_t, CanonicalIdentityHash> mappings;
+    std::unordered_map<CanonicalIdentity, std::vector<size_t>, CanonicalIdentityHash> groups;
+    size_t writeback_size = 0;
     for (int32_t i = 0; i < args.tensor_count(); ++i) {
         const auto &tensor = args.tensor(i);
         const auto &desc = tensor.buffer;
@@ -431,31 +454,76 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_sub_task_payload(
             throw std::invalid_argument("MPI SubWorker tensor view exceeds its backing");
         }
         const auto end = tensor.byte_offset + extent;
-        if (end > remote_l3::MAX_INLINE_PAYLOAD_BYTES) {
-            throw std::invalid_argument("MPI SubWorker Host tensor staging exceeds the inline byte limit");
+        if (end > limit) throw std::invalid_argument(limit_error);
+        const auto access = static_cast<AccessMode>(desc.access);
+        auto tag = args.tag(i);
+        if (tag == TensorArgType::NO_DEP) {
+            // The scheduler consumes NO_DEP. SUB carries only the copy direction.
+            if (access == AccessMode::READ) tag = TensorArgType::INPUT;
+            if (access == AccessMode::WRITE) tag = TensorArgType::OUTPUT_EXISTING;
         }
-        const auto found = std::find_if(backings.begin(), backings.end(), [&](const auto &backing) {
-            return backing.descriptor.identity == desc.identity;
-        });
-        backing_indices.push_back(static_cast<size_t>(found - backings.begin()));
-        if (found == backings.end()) {
-            backings.push_back({desc, static_cast<size_t>(end)});
+        const auto [it, inserted] = mappings.try_emplace(desc.identity, layout.backings.size());
+        const size_t index = it->second;
+        const auto &view = layout.views.emplace_back(SubHostLayout::View{index, static_cast<size_t>(extent), tag});
+        if ((view.reads() && access == AccessMode::WRITE) || (view.writes() && access == AccessMode::READ))
+            throw std::invalid_argument("MPI SubWorker Host tensor access does not cover the task argument direction");
+        if (view.writes()) {
+            if (extent > limit - writeback_size) throw std::invalid_argument(limit_error);
+            writeback_size += extent;
+        }
+        const auto *ref = args.storage_reference(i);
+        const auto &storage = ref ? ref->identity : desc.identity;
+        const auto window = host_window_origin(desc);
+        const auto base = ref ? ref->byte_origin : 0;
+        const auto capacity = ref ? ref->nbytes : UINT64_MAX;
+        if (base > capacity || window > capacity - base || desc.nbytes > capacity - base - window)
+            throw std::invalid_argument("MPI SubWorker Host window exceeds the original storage");
+        const auto origin = window + base;
+        if (inserted) {
+            layout.backings.push_back({desc, storage, origin, static_cast<size_t>(end)});
+            groups[storage].push_back(index);
         } else {
-            if (!(found->descriptor == desc))
+            auto &backing = layout.backings[index];
+            if (backing.descriptor != desc || backing.storage != storage || backing.origin != origin)
                 throw std::invalid_argument("MPI SubWorker arguments disagree about their shared Host backing");
-            found->size = std::max(found->size, static_cast<size_t>(end));
+            backing.size = std::max(backing.size, static_cast<size_t>(end));
         }
     }
 
+    // Each mapping exposes only its own prefix. Overlapping prefixes share arena bytes,
+    // while gaps between windows of a large allocation consume no staging space.
+    for (auto &[storage, indices] : groups) {
+        std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+            return layout.backings[a].origin < layout.backings[b].origin;
+        });
+        uint64_t covered_end = 0;
+        for (size_t index : indices) {
+            auto &backing = layout.backings[index];
+            const auto overlap = covered_end > backing.origin ? covered_end - backing.origin : 0;
+            backing.inline_offset = layout.arena_size - overlap;
+            if (backing.size > limit - backing.inline_offset) throw std::invalid_argument(limit_error);
+            layout.arena_size = std::max(layout.arena_size, backing.inline_offset + backing.size);
+            covered_end = std::max(covered_end, backing.origin + backing.size);
+        }
+    }
+    return layout;
+}
+
+}  // namespace
+
+void RemoteL3Endpoint::validate_sub_task_args(const TaskArgs &args) { (void)plan_sub_host_layout(args); }
+
+remote_l3::TaskPayloadWire RemoteL3Endpoint::build_sub_task_payload(
+    const Ring &ring, const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks
+) {
+    const TaskArgs &args = slot.args(group_index);
+    auto layout = plan_sub_host_layout(args);
     remote_l3::TaskPayloadWire payload;
     payload.callable_digest = slot.callable.digest;
     payload.config = slot.config;
     auto &wire = payload.args;
-    for (auto &backing : backings) {
-        if (backing.size > remote_l3::MAX_INLINE_PAYLOAD_BYTES - wire.inline_payload.size())
-            throw std::invalid_argument("MPI SubWorker Host tensor staging exceeds the inline byte limit");
-        backing.inline_offset = wire.inline_payload.size();
-        wire.inline_payload.resize(backing.inline_offset + backing.size);
+    wire.inline_payload.resize(layout.arena_size);
+    for (auto &backing : layout.backings) {
         const auto &desc = backing.descriptor;
         if (is_fork_host_buffer(desc)) {
             uint64_t base = 0;
@@ -468,36 +536,21 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_sub_task_payload(
         }
     }
 
-    size_t writeback_size = 0;
     for (int32_t i = 0; i < args.tensor_count(); ++i) {
         Tensor tensor = args.tensor(i);
-        const auto &backing = backings[backing_indices[static_cast<size_t>(i)]];
-        const auto access = static_cast<AccessMode>(tensor.buffer.access);
-        auto tag = args.tag(i);
-        if (tag == TensorArgType::NO_DEP) {
-            // The scheduler has consumed NO_DEP. SUB carries only the copy direction.
-            if (access == AccessMode::READ) tag = TensorArgType::INPUT;
-            if (access == AccessMode::WRITE) tag = TensorArgType::OUTPUT_EXISTING;
-        }
-        const bool reads = tag != TensorArgType::OUTPUT && tag != TensorArgType::OUTPUT_EXISTING;
-        const bool writes = tag != TensorArgType::INPUT;
-        if ((reads && access == AccessMode::WRITE) || (writes && access == AccessMode::READ))
-            throw std::invalid_argument("MPI SubWorker Host tensor access does not cover the task argument direction");
+        const auto &view = layout.views[i];
+        const auto &backing = layout.backings[view.backing_index];
 
         auto *address = backing.base + tensor.byte_offset;
-        const auto extent = static_cast<size_t>(tensor_extent_bytes(tensor));
         const auto element_size = get_element_size(tensor.dtype);
         auto copy_mask = host_view_copy_mask(tensor);
-        if (reads)
+        if (view.reads())
             copy_host_view(
-                wire.inline_payload.data() + backing.inline_offset + tensor.byte_offset, address, extent, element_size,
-                copy_mask
+                wire.inline_payload.data() + backing.inline_offset + tensor.byte_offset, address, view.extent,
+                element_size, copy_mask
             );
-        if (writes) {
-            if (extent > remote_l3::MAX_INLINE_PAYLOAD_BYTES - writeback_size)
-                throw std::invalid_argument("MPI SubWorker Host tensor writeback exceeds the inline byte limit");
-            writeback_size += extent;
-            host_writebacks.push_back({address, extent, element_size, std::move(copy_mask)});
+        if (view.writes()) {
+            host_writebacks.push_back({address, view.extent, element_size, std::move(copy_mask)});
         }
 
         RemoteTensorSidecar sidecar{};
@@ -508,8 +561,8 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_sub_task_payload(
         desc.nbytes = backing.size;
         desc.inline_payload_offset = backing.inline_offset;
         desc.inline_payload_len = backing.size;
-        desc.flags = remote_l3::host_inline_l3_args_flags(tag, args.transfer(i));
-        if (writes) desc.flags |= remote_l3::HOST_INLINE_WRITEBACK;
+        desc.flags = remote_l3::host_inline_l3_args_flags(view.tag, args.transfer(i));
+        if (view.writes()) desc.flags |= remote_l3::HOST_INLINE_WRITEBACK;
         tensor.buffer.backend_kind = static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR);
         tensor.buffer.nbytes = backing.size;
         tensor.buffer.body_len = 0;

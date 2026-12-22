@@ -12,7 +12,7 @@ Each MPI message contains a versioned frame.
 ```text
 FrameHeader:
   magic = "SLR3"
-  version = 11
+  version = 12
   frame_type =
     HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | CANCEL_TASK | PEER_CANCEL
     TASK_IMPORT_FD | TASK_STAGE | TASK_STAGE_ACK | TASK_PROGRESS | TASK_PREPARE | TASK_LAUNCH | TASK_ACTIVATE | TASK_CANCEL
@@ -71,7 +71,7 @@ Encoding rules:
 - Reserved fields must be written as zero and rejected when non-zero unless a
   later protocol version assigns them.
 
-SLR3 v11 encodes the following `CallConfigWire` fields in order.
+SLR3 v12 encodes the following `CallConfigWire` fields in order.
 Every TASK carries the L0 switch, the per-physical-subcore ring size, the
 per-dispatch A5 HBG Calendar PGO mode (`0 = default`, `1 = graph_only`,
 `2 = disabled`), and the top-level outer calendar bucket (`has_outer_calendar_hash`
@@ -100,7 +100,7 @@ The local fork/shm mailbox (task protocol v12) copies all 1,072 bytes of
 `CallConfig` directly (`=10iQ1024s` in Python). The nine `int32` fields occupy bytes 0–35 followed by
 a reserved alignment word at offset 36 and `outer_calendar_hash` at offset
 40. Writers must zero all four reserved bytes. C++ admission and the Python
-mailbox reader reject nonzero values. SLR3 v11 omits this word. `enable_core_swimlane` starts at offset 4, `core_swimlane_ring_size_mib` at
+mailbox reader reject nonzero values. SLR3 v12 omits this word. `enable_core_swimlane` starts at offset 4, `core_swimlane_ring_size_mib` at
 24, `calendar_pgo_mode` at 28, and `has_outer_calendar_hash` at 32. The
 1,024-byte `output_prefix` starts at offset 48. The [local run-state entry](../worker-manager.md#34-frame-layout)
 holds dispatch identity separately from the request frame.
@@ -112,9 +112,10 @@ The session runner decodes these wire records into a local `CallConfig` and a
 wire `TaskArgs` before calling `inner_worker.run()`. Each tensor becomes a
 `Tensor` over the allocation or import window selected by the validated
 descriptor. Its `byte_offset` is relative to that allocation or window.
-An imported buffer keeps the owner's identity, the window origin and
-length, and the access granted at import. L3 can forward this tensor to
-a child. Conversion to `ChipTensor` happens at the L2 leaf.
+An imported buffer keeps the window origin, length and access granted
+at import. Dependencies use the original allocation identity. L3 can
+forward this tensor to a child. Conversion to `ChipTensor` happens at
+the L2 leaf.
 
 ## HELLO Payload
 
@@ -133,12 +134,13 @@ ready_state
 
 The parent treats the endpoint as schedulable only after the `HELLO` exchange
 confirms `ready_state=READY`, matching `session_id`, matching `worker_id`,
-protocol version 11 in both the frame header and the HELLO payload, and
+protocol version 12 in both the frame header and the HELLO payload, and
 compatible feature sets.
 
-Deploy v11 on both ends of every SLR3 route. Version 10 peers interpret
-L2 drain status differently, so the handshake rejects mixed versions before
-the parent admits work.
+Deploy v12 on both ends of every SLR3 route. The handshake rejects mixed
+versions before the parent admits work. Both peers must agree on the
+owner-relative offsets of imported windows and the explicit L2 drain
+status in task completions.
 
 `READY` is a scheduling barrier. A session that can answer liveness probes but
 has not completed prestart reports a non-ready state and must not receive TASK
@@ -173,12 +175,16 @@ inner orchestration.
 
 Local and remote Direct MPI CPU SubWorkers use the standard TASK payload with
 inline Host staging. The parent Scheduler copies readable views at dispatch, once
-their dependencies are ready. Views of the same backing share one staged byte
-range and keep their byte offsets. On success, the completion carries writable
+their dependencies are ready. Views of the same backing share staged bytes,
+including overlapping imports and ordinary views of the owner allocation.
+Each mapping keeps its own access grant and window-relative offsets.
+On success, the completion carries writable
 views back to the parent, which applies them before releasing dependent tasks.
 A failed task returns an error without Host writes. The staged arena and the
 writeback payload each have a 1 MiB per-task limit. The arena counts each
-backing through its highest referenced byte.
+mapping from its origin through its highest referenced byte. Overlapping
+bytes count once, and gaps between disjoint mappings consume no space.
+Writeback counts each writable view separately.
 The ordered `MPI_SUB_CONTROL` command carries the Python callable registration or
 unregistration before dispatch. CPU ranks may run on a different host from
 their direct parent. They own no devices and do not participate in Fabric domains.
@@ -245,7 +251,7 @@ zero are never on the wire.
 Each tensor's `remote_desc[i]` identifies a Host transfer, a registered
 allocation or an imported window. A `REMOTE_SIDECAR` placeholder has an empty body. The
 executor uses the descriptor to find the live backing. The tensor carries
-the backing size and view geometry, including its byte offset. The view
+the upper bound of the permitted range and the view geometry, including its byte offset. The view
 extent must fit both the backing and the descriptor range. A process-local
 pointer cannot identify storage in another rank.
 
@@ -364,12 +370,12 @@ Rules:
   on one another even when their starting offsets differ. Only `HOST_INLINE`
   sidecars include the descriptor offset in the key.
 - An owner or imported descriptor must match a live generation on the
-  target worker. Its range must fit the handle. The sidecar stores the
-  absolute offset in the owner's allocation. The tensor stores the view
-  offset relative to its handle. For an import, the executor checks that
-  the window origin plus the tensor offset equals the sidecar offset.
-  A view at offset 4 in a window starting at byte 2048 therefore names
-  byte 2052 on both the owner and the importer.
+  target worker. Its range must fit the handle. The sender adds the window
+  origin to the handle-relative view offset. Both the wire tensor and the
+  sidecar carry this absolute offset so overlap checks use owner coordinates.
+  The executor checks that the two offsets agree and subtracts the window
+  origin when constructing the local view. For a window starting at byte
+  2048, wire byte 2052 becomes byte 4 in the receiving orchestration.
 - For `HOST_INLINE`, `inline_payload_offset + inline_payload_len` must fit
   inside `inline_payload_bytes_len`. Ordinary staged views require
   `inline_payload_len == nbytes`. Remote handle fields (`owner_worker_id`, `buffer_id`,
@@ -824,11 +830,23 @@ grant. The `direct_mpi` profile carries the owner's POSIX shared memory name
 in the export descriptor. The importer must share the owner's namespace.
 It attaches the mapping without taking responsibility for unlinking it.
 
+Each importer assigns strictly increasing, nonzero import IDs within a
+session. The parent checks that the TASK mapping token equals the import
+ID and that the reply matches the requested importer, allocation, range
+and access. Only a confirmed reply permits the parent to publish a handle
+or send `RELEASE_IMPORT` if local handle creation fails. An unconfirmed
+import or release stops further work and keeps the owner reference until
+session teardown.
+
 The parent can retire an owner handle while existing imports are live.
 It defers `RELEASE_IMPORT` until the last task using that mapping retires.
 It defers `FREE_REMOTE_BUFFER` until all imports and all accepted uses of
 the allocation have retired. A peer mapping has its own import ID and
-lifetime, while dependency tracking uses the original allocation identity.
+lifetime. Each local mapping has a distinct descriptor so imports can differ
+in range and access. On child submission the scheduler tracks dependencies
+using the original allocation identity and the window's byte origin.
+If the executor cannot confirm that child tasks have stopped, it keeps
+their mappings alive until native teardown completes.
 
 ### Device buffer leases and export retirement
 
@@ -961,8 +979,8 @@ The frame codec must reject:
 - `HOST_INLINE` payload offsets or lengths outside the inline byte arena;
 - non-`HOST_INLINE` descriptors with non-zero inline payload lengths;
 - a remote TASK argument that carries a local backing (any `backend_kind` other
-  than `REMOTE_SIDECAR`), or a Tensor whose `byte_offset + extent` exceeds its
-  whole backing;
+  than `REMOTE_SIDECAR`), or a Tensor whose `byte_offset + extent` exceeds
+  the upper bound in `buffer.nbytes`;
 - stale generations;
 - unknown control names or control versions;
 - completion sequence mismatch;

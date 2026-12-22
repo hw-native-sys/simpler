@@ -639,18 +639,13 @@ def test_submit_sub_group_rejects_remote_tensor_ref_sidecar():
 
 @pytest.mark.parametrize("acquire_committed", [False, True])
 def test_remote_slot_ref_journal_cleans_both_sides_of_acquire_boundary(monkeypatch, acquire_committed):
-    class FakeTensorSidecar:
-        present = True
-
-        def __init__(self, handle):
-            self.handle = handle
-
-    class FakeRemoteSidecar:
-        def __init__(self, *handles):
-            self.tensors = tuple(FakeTensorSidecar(handle) for handle in handles)
-
     worker = Worker(level=4, num_sub_workers=0)
-    remote_buf = _remote_allocation(worker)
+    (worker_id,) = _configure_direct_workers(worker)
+    target = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id])
+    remote_buf = _remote_allocation(worker, worker_id)
+    args = TaskArgs()
+    args.add_tensor(RemoteTensorRef(remote_buf, shape=(4,), dtype=DataType.UINT8))
+    orch = Orchestrator(MagicMock(), worker=worker)
     resources = worker_mod._RunResources()
     worker._building_run_resources = resources
     real_acquire = RemoteBufferHandle._acquire_slot_ref
@@ -664,7 +659,7 @@ def test_remote_slot_ref_journal_cleans_both_sides_of_acquire_boundary(monkeypat
     monkeypatch.setattr(RemoteBufferHandle, "_acquire_slot_ref", interrupt_acquire)
 
     with pytest.raises(SystemExit) as caught:
-        worker._adopt_remote_sidecar_refs([FakeRemoteSidecar(remote_buf)])
+        orch.submit_next_level(target, args, worker=worker_id)
 
     assert caught.value is interrupt
     assert remote_buf._live_slot_refs == int(acquire_committed)
@@ -1061,43 +1056,6 @@ def test_remote_import_pins_owner_and_retains_it_after_ambiguous_transport_error
     assert worker._ordered_cleanup_error is not None
 
 
-def test_remote_import_interrupt_after_owner_pin_retires_the_pin(monkeypatch):
-    worker = Worker(level=4, num_sub_workers=0)
-    _configure_direct_workers(worker)
-    owner, exported = _make_remote_import_test_values(worker)
-
-    class FakeRemoteWorker:
-        def __init__(self):
-            self.import_calls = 0
-
-        def remote_import(self, *args):
-            self.import_calls += 1
-            raise AssertionError("transport must not start after the acquisition interruption")
-
-    fake = FakeRemoteWorker()
-    worker_id = _start_fake_remote_worker(worker, fake)
-    interrupt = KeyboardInterrupt("after owner reference acquisition")
-    helper_calls = 0
-
-    def interrupt_after_acquire(items, target, **_kwargs):
-        nonlocal helper_calls
-        helper_calls += 1
-        for item in items:
-            target(item)
-        if helper_calls == 1:
-            raise interrupt
-
-    monkeypatch.setattr(worker_mod, "_start_and_join_threads", interrupt_after_acquire)
-
-    with pytest.raises(KeyboardInterrupt) as caught:
-        worker.remote_import(exported, worker=worker_id)
-
-    assert caught.value is interrupt
-    assert fake.import_calls == 0
-    assert owner._live_import_refs == 0
-    assert worker._ordered_cleanup_error is None
-
-
 def test_remote_import_owner_pin_token_recovers_an_acquire_error_after_mutation(monkeypatch):
     worker = Worker(level=4, num_sub_workers=0)
     _configure_direct_workers(worker)
@@ -1122,24 +1080,6 @@ def test_remote_import_owner_pin_token_recovers_an_acquire_error_after_mutation(
     assert caught.value is interrupt
     assert owner._live_import_refs == 0
     assert worker._ordered_cleanup_error is None
-
-
-def test_remote_import_completion_without_descriptor_retains_owner_and_poisons():
-    worker = Worker(level=4, num_sub_workers=0)
-    _configure_direct_workers(worker)
-    owner, exported = _make_remote_import_test_values(worker)
-
-    class FakeRemoteWorker:
-        def remote_import(self, *args):
-            return None
-
-    worker_id = _start_fake_remote_worker(worker, FakeRemoteWorker())
-
-    with pytest.raises(RuntimeError, match="returned no import descriptor"):
-        worker.remote_import(exported, worker=worker_id)
-
-    assert owner._live_import_refs == 1
-    assert worker._ordered_cleanup_error is not None
 
 
 def test_remote_import_releases_remote_mapping_when_handle_build_fails(monkeypatch):
@@ -1193,14 +1133,11 @@ def test_remote_import_rolls_back_a_mapping_published_before_caller_interruption
     worker._worker = fake  # type: ignore[assignment]
     worker._lifecycle = worker_mod._Lifecycle.READY
     interrupt = KeyboardInterrupt("after remote import returned")
-    helper_calls = 0
 
     def interrupt_after_import_target(items, target, **_kwargs):
-        nonlocal helper_calls
-        helper_calls += 1
         for item in items:
             target(item)
-        if helper_calls == 2:
+        if fake.import_calls and not fake.release_calls:
             raise interrupt
 
     monkeypatch.setattr(worker_mod, "_start_and_join_threads", interrupt_after_import_target)

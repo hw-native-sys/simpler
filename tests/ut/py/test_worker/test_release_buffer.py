@@ -28,6 +28,7 @@ from _task_interface import DataType, TensorArgType
 from simpler.buffer import (
     AccessMode,
     BackendKind,
+    CanonicalIdentity,
     create_host_shared_buffer,
     mint_owner_instance_id,
     wrap_device_malloc,
@@ -338,6 +339,57 @@ def _enable_mpi_l3(w: Worker) -> None:
 
 
 class TestDirectMPIHostLifetime:
+    @pytest.mark.parametrize("operation", ["copy", "submit", "release"])
+    def test_changed_host_generation_is_not_a_live_registration(self, monkeypatch, operation):
+        worker = _l3()
+        _enable_mpi_l3(worker)
+        host = worker.create_buffer(64)
+        identity = host.identity
+        run = _RunResources()
+        worker._building_run_resources = run
+        control = MagicMock(return_value=struct.pack("<QQ", 10, 1))
+        monkeypatch.setattr(worker, "_mpi_device_control", control)
+        device = worker.device_memory(worker_id=0).malloc(64)
+        control.reset_mock()
+        try:
+            host.identity = CanonicalIdentity(
+                bytes(identity.owner_instance_id), identity.buffer_id, identity.generation + 1
+            )
+            with pytest.raises(ValueError, match="created by this Worker"):
+                if operation == "copy":
+                    worker.copy_to(device, host)
+                elif operation == "submit":
+                    worker._bind_mpi_host_buffers(_buffer_args(host))
+                else:
+                    worker.release_buffer(host)
+            control.assert_not_called()
+            assert not host.closed and not run.mpi_host_views
+        finally:
+            host.identity = identity
+            run.release_mpi_host_backings()
+            worker.release_buffer(host)
+
+    @pytest.mark.parametrize("to_device", [True, False], ids=["h2d", "d2h"])
+    def test_foreign_host_copy_rejected_before_control(self, monkeypatch, to_device):
+        worker, other = _l3(), _l3()
+        _enable_mpi_l3(worker)
+        _enable_mpi_l3(other)
+        host = other.create_buffer(4)
+        control = MagicMock(return_value=struct.pack("<QQ", 10, 1))
+        monkeypatch.setattr(worker, "_mpi_device_control", control)
+        device = worker.device_memory(worker_id=0).malloc(4)
+        control.reset_mock()
+        control.return_value = b"data"
+        try:
+            with pytest.raises(ValueError, match="created by this Worker"):
+                if to_device:
+                    worker.copy_to(device, host)
+                else:
+                    worker.copy_from(host, device)
+            control.assert_not_called()
+        finally:
+            other.release_buffer(host)
+
     @pytest.mark.parametrize("to_device", [True, False], ids=["h2d", "d2h"])
     def test_copy_pins_only_the_live_host_mapping(self, monkeypatch, to_device):
         w = _l3()
@@ -510,7 +562,7 @@ class TestReleaseBuffer:
         with pytest.raises(RuntimeError, match="abandoned run"):
             w.release_buffer(buf)
         assert not buf.closed
-        assert w._buffers.get(int(buf.identity.buffer_id)) is buf
+        assert w._buffers.get(buf.identity) is buf
         w._abandoned_run_handles.clear()
         w.release_buffer(buf)  # cleanup
 
@@ -520,8 +572,7 @@ class TestReleaseBuffer:
         with pytest.raises(RuntimeError, match="in-flight run"):
             w.release_buffer(buf)
         assert not buf.closed
-        buffer_id = int(buf.identity.buffer_id)
-        assert w._buffers.get(buffer_id) is buf  # rejection must not half-apply the registry drop
+        assert w._buffers.get(buf.identity) is buf  # rejection must not half-apply the registry drop
         w._accepted_run_handles.clear()
         w.release_buffer(buf)  # cleanup
 
@@ -530,13 +581,13 @@ class TestReleaseBuffer:
         w._accepted_run_handles.add(_in_flight_handle(w, buf.identity, done=True))
         w.release_buffer(buf)
         assert buf.closed
-        assert int(buf.identity.buffer_id) not in w._buffers
+        assert buf.identity not in w._buffers
 
     def test_succeeds_with_no_in_flight_runs(self):
         w, buf = _l3_with_registered_buffer()
         w.release_buffer(buf)
         assert buf.closed
-        assert int(buf.identity.buffer_id) not in w._buffers
+        assert buf.identity not in w._buffers
 
     def test_is_idempotent(self):
         w, buf = _l3_with_registered_buffer()
@@ -734,8 +785,7 @@ class TestReleaseBufferL2InFlight:
         with pytest.raises(RuntimeError, match="in-flight L2 run"):
             w.release_buffer(buf)
         assert not buf.closed
-        buffer_id = int(buf.identity.buffer_id)
-        assert w._buffers.get(buffer_id) is buf  # rejection must not half-apply the registry drop
+        assert w._buffers.get(buf.identity) is buf  # rejection must not half-apply the registry drop
 
     def test_succeeds_once_the_l2_run_is_gone(self, l2_buffer):
         w, buf = l2_buffer
@@ -743,7 +793,7 @@ class TestReleaseBufferL2InFlight:
         del w._chip_run_touched_identities[1]
         w.release_buffer(buf)
         assert buf.closed
-        assert int(buf.identity.buffer_id) not in w._buffers
+        assert buf.identity not in w._buffers
 
 
 class TestReleaseBufferReexport:

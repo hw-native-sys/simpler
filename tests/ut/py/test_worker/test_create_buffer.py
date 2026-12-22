@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -48,6 +49,7 @@ def _bare_worker(level: int, *, chip: int = 0, sub: int = 0, next_level: int = 0
     w._mpi_direct_session = None
     w._mpi_host_links = {}
     w._mpi_host_loans = {}
+    w._mpi_host_windows = {}
     w._registry_lock = threading.Lock()
     w._owner_instance_id = mint_owner_instance_id()
     w._buffer_identity_allocator = LocalEndpointBufferIdentityAllocator(w._owner_instance_id)
@@ -188,6 +190,29 @@ def test_release_buffer_drops_only_its_own_entry():
         assert list(w._buffers.values()) == [keep]
     finally:
         _drain(w)
+
+
+def test_release_buffer_rejects_foreign_and_copied_handles_before_close(monkeypatch):
+    owner, other = _bare_worker(2), _bare_worker(2)
+    try:
+        first = owner._create_buffer_locked(4)
+        second = other._create_buffer_locked(4)
+        assert first.identity.buffer_id == second.identity.buffer_id
+        released = []
+        monkeypatch.setattr(other, "_release_import_recursive", released.append)
+        for invalid in (first, replace(second)):
+            with pytest.raises(ValueError, match="created by this Worker"):
+                other.release_buffer(invalid)
+        assert not released
+        for worker, buf in ((owner, first), (other, second)):
+            with buf.host_view() as view:
+                view[:] = b"live"
+            worker.release_buffer(buf)
+            worker.release_buffer(buf)
+        assert released == [second.identity]
+    finally:
+        _drain(owner)
+        _drain(other)
 
 
 def test_release_buffer_keeps_the_entry_when_close_fails():

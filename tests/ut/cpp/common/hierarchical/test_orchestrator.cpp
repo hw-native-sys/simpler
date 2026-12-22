@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <future>
 #include <new>
 #include <utility>
@@ -313,6 +314,33 @@ TEST_F(OrchestratorFixture, StorageReferencesJoinAliasedDeviceViewsAcrossExecuti
     input.tensor(0).byte_offset = 2;
     auto disjoint = orch.submit_next_level(C(43), input, cfg, 1);
     EXPECT_EQ(S(disjoint.task_slot).state.load(), TaskState::READY);
+}
+
+TEST_F(OrchestratorFixture, SubTasksTrackImportedHostWindowsInOwnerCoordinates) {
+    auto window = [](uint64_t mapping_id, uint64_t origin, TensorArgType tag) {
+        auto args = row_view_args(mapping_id, 1, 4, tag);
+        auto &tensor = args.tensor(0);
+        tensor.shapes[0] = 2;
+        tensor.buffer.backend_kind = static_cast<uint8_t>(BackendKind::FORK_SHM_WINDOW);
+        const uint64_t body[] = {0x1000 * mapping_id, origin};
+        tensor.buffer.body_len = sizeof(body);
+        std::memcpy(tensor.buffer.body, body, sizeof(body));
+        args.set_storage_reference(0, identity_for(0xCAFE), 0, 0, 10);
+        return args;
+    };
+
+    // All mappings use local bytes [1, 3). The writer covers owner bytes [3, 5).
+    auto writer = orch.submit_sub(C(42), window(1, 2, TensorArgType::OUTPUT_EXISTING));
+    auto overlap = orch.submit_sub(C(43), window(2, 1, TensorArgType::INPUT));
+    auto owner = orch.submit_sub(C(43), row_view_args(0xCAFE, 4, 10, TensorArgType::INPUT));
+    for (auto slot : {overlap.task_slot, owner.task_slot}) {
+        EXPECT_EQ(S(slot).state.load(), TaskState::PENDING);
+        ASSERT_EQ(S(slot).fanin_producers.size(), 1u);
+        EXPECT_EQ(S(slot).fanin_producers[0], writer.task_slot);
+    }
+    auto disjoint = orch.submit_sub(C(43), window(3, 4, TensorArgType::INPUT));
+    EXPECT_EQ(S(disjoint.task_slot).state.load(), TaskState::READY);
+    EXPECT_TRUE(S(disjoint.task_slot).fanin_producers.empty());
 }
 
 TEST_F(OrchestratorFixture, DistinctSourceStorageAndUnannotatedDeviceViewsRemainIndependent) {

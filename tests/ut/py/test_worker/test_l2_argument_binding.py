@@ -229,7 +229,8 @@ def test_source_wrap_is_not_a_worker_registration(l2):
     with pytest.raises(ValueError, match="borrowed"):
         worker.device_memory().free(backing)
     worker._finalize_run_handle(handle, handle._run_id, None)
-    backing.close()
+    worker.release_buffer(backing)
+    assert backing.closed
     assert not frees
     with pytest.raises(ValueError, match="released|not a live"):
         worker._submit_l2_locked(3, args, CallConfig())
@@ -357,6 +358,9 @@ def test_source_wrap_rejects_other_context_and_closed_incarnation(l2):
     other._lifecycle = _Lifecycle.READY
     other._chip_worker = worker._chip_worker
     try:
+        with pytest.raises(ValueError, match="created by this Worker"):
+            other.release_buffer(backing)
+        assert not backing.closed
         with pytest.raises(ValueError, match="not a live"):
             other._submit_l2_locked(3, arguments(backing), CallConfig())
         assert not calls

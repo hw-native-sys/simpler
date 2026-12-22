@@ -215,6 +215,17 @@ public:
         return reference ? &*reference : nullptr;
     }
 
+    // Overlap checks use the storage identity. tensor_footprint adds the Host window origin.
+    Tensor storage_view(int32_t index) const {
+        Tensor view = tensor(index);
+        if (const auto *storage = storage_reference(static_cast<size_t>(index))) {
+            view.buffer.identity = storage->identity;
+            view.buffer.nbytes = storage->nbytes;
+            view.byte_offset = tensor_add_sat(storage->byte_origin, view.byte_offset);
+        }
+        return view;
+    }
+
     bool has_storage_references() const {
         for (const auto &entry : storage_references_)
             if (entry) return true;
@@ -489,21 +500,12 @@ inline void validate_submit_access(const std::vector<TaskArgs> &args_list) {
 // Diagnose conflicting arguments within one task. Group members may share output tokens.
 // Inter-task dependency inference uses the TensorMap independently of this diagnostic.
 inline void validate_write_overlaps(const std::vector<TaskArgs> &args_list) {
-    const auto storage_view = [](const TaskArgs &args, int32_t index) {
-        Tensor view = args.tensor(index);
-        if (const auto *storage = args.storage_reference(static_cast<size_t>(index))) {
-            view.buffer.identity = storage->identity;
-            view.buffer.nbytes = storage->nbytes;
-            view.byte_offset = tensor_add_sat(storage->byte_origin, view.byte_offset);
-        }
-        return view;
-    };
     for (const TaskArgs &args : args_list) {
         for (int32_t i = 0; i < args.tensor_count(); ++i) {
             if (!tag_writes(args.tag(i))) continue;
-            const Tensor writer = storage_view(args, i);
+            const Tensor writer = args.storage_view(i);
             for (int32_t j = i + 1; j < args.tensor_count(); ++j) {
-                if (!tensors_overlap(writer, storage_view(args, j))) continue;
+                if (!tensors_overlap(writer, args.storage_view(j))) continue;
                 // A read-only H2D input is snapshotted before Host orchestration.
                 // It may follow a HOST/NONE writer just as it may precede one.
                 if (args.tag(j) == TensorArgType::INPUT && args.transfer(j) == TensorTransfer::H2D &&
