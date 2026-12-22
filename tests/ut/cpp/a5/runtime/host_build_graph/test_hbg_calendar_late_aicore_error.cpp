@@ -364,6 +364,7 @@ struct alignas(128) CalendarGraphMockImage {
         calendar.graph_order_offset = static_cast<uint32_t>(offsetof(CalendarGraphMockImage, graph_order) - cal);
         calendar.notify_slots_offset = static_cast<uint32_t>(offsetof(CalendarGraphMockImage, notify_slot) - cal);
         calendar.notify_slots_count = 1;
+        calendar.notify_reset_flags = simpler::percounter::CALENDAR_NOTIFY_PHASE_PARTITION;
         calendar.source_bytes = static_cast<uint32_t>(offsetof(CalendarGraphMockImage, rows) - cal);
         calendar.execution_bytes = static_cast<uint32_t>(sizeof(CalendarGraphMockImage) - cal);
         for (uint32_t w = 0; w < workers; ++w)
@@ -435,6 +436,7 @@ protected:
         PercounterGraphPrepare prepare{};
         CalendarRangeHeader calendar{};
         uint32_t order[kCount]{2, 0, 1, 3, 4, 5, 6, 8, 7};
+        uint64_t notify_slots[kCount + 1]{};
         CalendarDispatchPatch patches[kCount * (1 + kBodySize)]{};
         CalendarDispatch dispatches[kCount][CALENDAR_DISPATCH_REPLICAS]{};
     } image;
@@ -518,6 +520,20 @@ TEST_F(CalendarInvocation, StartupClaimBindsWholeFirstGraphAndLeavesLaterInvocat
 }
 
 TEST_F(CalendarInvocation, OrdinaryPrefixHoldsNinthClaimUntilFirstInvocationPublishes) {
+    // Reset intervals follow execution order, which differs from invocation rank.
+    uint32_t words[kCount + 1]{};
+    image.calendar.notify_slots_offset = offsetof(Image, notify_slots) - image.control.calendar_offset;
+    image.calendar.notify_slots_count = kCount + 1;
+    image.calendar.notify_reset_flags = CALENDAR_NOTIFY_PHASE_PARTITION;
+    for (uint32_t step = 0; step < kCount; ++step) {
+        words[step] = 77;
+        image.notify_slots[step] = reinterpret_cast<uint64_t>(&words[step]);
+        auto &inv = image.invocations[image.order[step]];
+        inv.notify_reset_begin = step;
+        inv.notify_reset_end = step + 1;
+    }
+    image.notify_slots[kCount] = image.calendar.progress_notify = reinterpret_cast<uint64_t>(&words[kCount]);
+    words[kCount] = 1;
     uint64_t tasks = 0;
     EXPECT_FALSE(
         calendar_graph_prepare_step(&runtime, &image.control, 0, &tasks, nullptr, CalendarPreparePhase::STARTUP)
@@ -545,7 +561,10 @@ TEST_F(CalendarInvocation, OrdinaryPrefixHoldsNinthClaimUntilFirstInvocationPubl
         EXPECT_TRUE(calendar_graph_prepare_step(&runtime, &image.control, 1, &tasks));
         EXPECT_EQ(tasks, step * kBodySize);
         EXPECT_EQ(image.invocations[image.order[step]].prep_state, PERCOUNTER_GRAPH_PREP_MATERIALIZED);
+        EXPECT_EQ(words[step], 0U);
     }
+    EXPECT_EQ(words[0], 77U);
+    EXPECT_EQ(words[kWindow], 77U);
     const uint32_t ninth = image.order[kWindow];
     EXPECT_TRUE(calendar_graph_prepare_step(&runtime, &image.control, 1, &tasks));
     EXPECT_EQ(tasks, (kWindow - 1) * kBodySize);
@@ -558,11 +577,15 @@ TEST_F(CalendarInvocation, OrdinaryPrefixHoldsNinthClaimUntilFirstInvocationPubl
     first.join();
 
     EXPECT_EQ(first_tasks, kBodySize);
+    EXPECT_EQ(words[0], 0U);
+    EXPECT_EQ(words[kWindow], 77U);
     ASSERT_EQ(image.prepare.published_step, kWindow);
     EXPECT_FALSE(calendar_graph_prepare_step(&runtime, &image.control, 1, &tasks));
     EXPECT_EQ(tasks, kWindow * kBodySize);
     EXPECT_EQ(image.prepare.next_graph_step, kCount);
     EXPECT_EQ(image.prepare.published_step, kCount);
+    EXPECT_EQ(words[kWindow], 0U);
+    EXPECT_EQ(words[kCount], 1U);
     for (int cluster = 0; cluster < 2; ++cluster)
         EXPECT_EQ(image.prepare.cluster_ready[cluster].state, uint64_t{kCount} << PERCOUNTER_GRAPH_READY_STEP_SHIFT);
     for (uint32_t rank = 0; rank < kCount; ++rank) {
@@ -1015,7 +1038,7 @@ struct alignas(128) OneshotMockImage {
     simpler::percounter::CalendarLane lanes[kWorkers]{};
     uint32_t worker_indices[kWorkers + 1]{};
     uint32_t graph_order[1]{0};
-    uint64_t notify_slots[2]{};
+    uint64_t notify_slots[4]{};
     alignas(64) simpler::percounter::CalendarExecutionRow rows[kWorkers]{};
     alignas(ChipTaskStorage) uint64_t dummy_storage{0};
     uint64_t dummy_callable{0x1000};
@@ -1033,6 +1056,7 @@ struct alignas(128) OneshotMockImage {
             graphs != 0 ? static_cast<uint32_t>(offsetof(OneshotMockImage, graph_order) - cal) : 0;
         calendar.notify_slots_offset = static_cast<uint32_t>(offsetof(OneshotMockImage, notify_slots) - cal);
         calendar.notify_slots_count = 1;
+        calendar.notify_reset_flags = graphs != 0 ? simpler::percounter::CALENDAR_NOTIFY_PHASE_PARTITION : 0U;
         calendar.execution_bytes = static_cast<uint32_t>(sizeof(OneshotMockImage) - cal);
         calendar.source_bytes =
             graphs != 0 ? static_cast<uint32_t>(offsetof(OneshotMockImage, rows) - cal) : calendar.execution_bytes;
@@ -1722,6 +1746,87 @@ TEST(CalendarProgressWatchdog, DistinguishesOneTickFromDisabledAcrossCounterWrap
     EXPECT_FALSE(one_tick.stalled(image.calendar, UINT64_MAX));
     EXPECT_FALSE(disabled.stalled(image.calendar, 0));
     EXPECT_TRUE(one_tick.stalled(image.calendar, 0));
+}
+
+TEST(CalendarProgressWatchdog, IgnoresUnmaterializedDeferredSlotsAndTracksAfterMaterialized) {
+    constexpr uint64_t budget = 160;
+    const auto make_phased_image = [](OneshotMockImage &image, uint32_t &head_word, uint32_t &deferred_word,
+                                      uint32_t &progress_word) {
+        image.init(1, &progress_word);
+        image.notify_slots[0] = reinterpret_cast<uint64_t>(&head_word);
+        image.notify_slots[1] = reinterpret_cast<uint64_t>(&deferred_word);
+        image.notify_slots[2] = reinterpret_cast<uint64_t>(&progress_word);
+        image.calendar.notify_slots_count = 3;
+        image.calendar.head_notify_slots_count = 1;
+        image.calendar.notify_reset_flags = simpler::percounter::CALENDAR_NOTIFY_PHASE_PARTITION;
+        image.calendar.progress_notify = image.notify_slots[2];
+        image.invocations[0].prep_state = simpler::percounter::PERCOUNTER_GRAPH_PREP_PENDING;
+        image.invocations[0].notify_reset_begin = 1;
+        image.invocations[0].notify_reset_end = 2;
+    };
+
+    // 1. Stale non-zero deferred slot cleared to 0 before MATERIALIZED must not renew a stalled run.
+    {
+        OneshotMockImage image{};
+        uint32_t head_word = 0;
+        uint32_t deferred_word = 5;  // Stale prior-run count.
+        uint32_t progress_word = 0;
+        make_phased_image(image, head_word, deferred_word, progress_word);
+        simpler::percounter::CalendarProgressWatchdog watchdog(image.control, budget);
+        EXPECT_FALSE(watchdog.stalled(image.calendar, 0));
+        EXPECT_FALSE(watchdog.stalled(image.calendar, 10));
+        // Clearing the deferred slot and publishing MATERIALIZED leaves total credits at 0.
+        deferred_word = 0;
+        __atomic_store_n(
+            &image.invocations[0].prep_state, simpler::percounter::PERCOUNTER_GRAPH_PREP_MATERIALIZED, __ATOMIC_SEQ_CST
+        );
+        EXPECT_FALSE(watchdog.stalled(image.calendar, 80));
+        EXPECT_FALSE(watchdog.stalled(image.calendar, 159));
+        EXPECT_TRUE(watchdog.stalled(image.calendar, 160));
+    }
+
+    // 2. Clearing a stale deferred slot cannot cancel real HEAD progress (-5 + 5 == 0 bug if unmaterialized read).
+    {
+        OneshotMockImage image{};
+        uint32_t head_word = 0;
+        uint32_t deferred_word = 5;
+        uint32_t progress_word = 0;
+        make_phased_image(image, head_word, deferred_word, progress_word);
+        simpler::percounter::CalendarProgressWatchdog watchdog(image.control, budget);
+        EXPECT_FALSE(watchdog.stalled(image.calendar, 0));
+        EXPECT_FALSE(watchdog.stalled(image.calendar, 10));
+        deferred_word = 0;
+        __atomic_store_n(
+            &image.invocations[0].prep_state, simpler::percounter::PERCOUNTER_GRAPH_PREP_MATERIALIZED, __ATOMIC_SEQ_CST
+        );
+        head_word = 5;
+        EXPECT_FALSE(watchdog.stalled(image.calendar, 80));
+        EXPECT_FALSE(watchdog.stalled(image.calendar, 160));
+        EXPECT_FALSE(watchdog.stalled(image.calendar, 239));
+        EXPECT_TRUE(watchdog.stalled(image.calendar, 240));
+    }
+
+    // 3. Once MATERIALIZED, real credits on the deferred slot renew the watchdog budget.
+    {
+        OneshotMockImage image{};
+        uint32_t head_word = 0;
+        uint32_t deferred_word = 5;
+        uint32_t progress_word = 0;
+        make_phased_image(image, head_word, deferred_word, progress_word);
+        simpler::percounter::CalendarProgressWatchdog watchdog(image.control, budget);
+        EXPECT_FALSE(watchdog.stalled(image.calendar, 0));
+        EXPECT_FALSE(watchdog.stalled(image.calendar, 10));
+        deferred_word = 0;
+        __atomic_store_n(
+            &image.invocations[0].prep_state, simpler::percounter::PERCOUNTER_GRAPH_PREP_MATERIALIZED, __ATOMIC_SEQ_CST
+        );
+        EXPECT_FALSE(watchdog.stalled(image.calendar, 80));
+        deferred_word = 1;
+        EXPECT_FALSE(watchdog.stalled(image.calendar, 120));
+        EXPECT_FALSE(watchdog.stalled(image.calendar, 160));
+        EXPECT_FALSE(watchdog.stalled(image.calendar, 279));
+        EXPECT_TRUE(watchdog.stalled(image.calendar, 280));
+    }
 }
 
 class OneshotEarlyProgress : public OneshotRun,

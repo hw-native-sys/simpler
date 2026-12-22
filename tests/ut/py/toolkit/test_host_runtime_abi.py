@@ -144,7 +144,7 @@ def test_host_runtime_exports_required_pipeline_symbols(arch: str, variant: str,
         if variant == "onboard":
             lib = ctypes.CDLL(str(runtime_path))
             lib.simpler_a5_calendar_host_contract_version.restype = ctypes.c_uint32
-            assert lib.simpler_a5_calendar_host_contract_version() == 1
+            assert lib.simpler_a5_calendar_host_contract_version() == 2
         else:
             sim_context = next((_PROJECT_ROOT / "build" / "lib").glob("libcpu_sim_context.*"), None)
             if sim_context is not None and sim_context.is_file():
@@ -156,7 +156,7 @@ def test_host_runtime_exports_required_pipeline_symbols(arch: str, variant: str,
                         "ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL); "
                         "lib = ctypes.CDLL(sys.argv[2]); "
                         "lib.simpler_a5_calendar_host_contract_version.restype = ctypes.c_uint32; "
-                        "assert lib.simpler_a5_calendar_host_contract_version() == 1",
+                        "assert lib.simpler_a5_calendar_host_contract_version() == 2",
                         str(sim_context),
                         str(runtime_path),
                     ],

@@ -11,7 +11,9 @@
 /**
  * The AICPU's part in a percounter run.
  *
- * AICPU publishes the topology, resets the SoC SRAM counters, releases the AICores and
+ * AICPU publishes the topology, resets the startup SoC SRAM counters (all on
+ * 0-Graph; HEAD plus progress_notify on phased Graph calendars, with deferred
+ * counters cleared before publishing MATERIALIZED), releases the AICores and
  * watches run completion.
  *
  * Header-only because aicpu_executor.cpp is included by name into a unit test.
@@ -281,9 +283,13 @@ inline bool percounter_task_published(const CalendarSink &sink) {
     return (percounter_read_slot(sink.address) & CALENDAR_COUNT_MASK) >= sink.target;
 }
 
-// All notification slots start at zero before START. Their low 24 bits only
-// increase during a run, including ordinary DONE and Graph boundary credits.
-// The high defer bits are accounted for separately by registration counts.
+// Upfront notification slots (all slots on 0-Graph calendars; HEAD plus
+// progress_notify on phased Graph calendars) start at zero before START, and
+// each deferred Graph invocation's [notify_reset_begin, notify_reset_end) range
+// is cleared and drained before prep_state becomes MATERIALIZED. Their low 24
+// bits only increase during a run, including ordinary DONE and Graph boundary
+// credits. The high defer bits are accounted for separately by registration
+// counts.
 class CalendarProgressWatchdog {
 public:
     CalendarProgressWatchdog(PercounterControl &control, uint64_t timeout_cycles) :
@@ -341,11 +347,24 @@ public:
     }
 
 private:
-    static uint64_t read_credits(const CalendarRangeHeader &calendar) {
+    uint64_t read_credits(const CalendarRangeHeader &calendar) const {
         const auto *slots = percounter_calendar_slots(calendar);
+        const bool phased = calendar_notify_reset_is_phased(calendar);
+        const uint32_t upfront = phased ? calendar.head_notify_slots_count : calendar.notify_slots_count;
         uint64_t total = 0;
-        for (uint32_t i = 0; i < calendar.notify_slots_count; ++i)
+        for (uint32_t i = 0; i < upfront; ++i)
             total += percounter_read_slot(slots[i]) & CALENDAR_COUNT_MASK;
+        if (!phased) return total;
+
+        total += percounter_read_slot(calendar.progress_notify) & CALENDAR_COUNT_MASK;
+        const auto *invocations =
+            percounter_region<PercounterGraphInvocation>(&control_, control_.graph_invocations_offset);
+        for (uint64_t rank = 0; rank < control_.graph_invocation_count; ++rank) {
+            const auto &inv = invocations[rank];
+            if (__atomic_load_n(&inv.prep_state, __ATOMIC_ACQUIRE) != PERCOUNTER_GRAPH_PREP_MATERIALIZED) continue;
+            for (uint32_t i = inv.notify_reset_begin; i < inv.notify_reset_end; ++i)
+                total += percounter_read_slot(slots[i]) & CALENDAR_COUNT_MASK;
+        }
         return total;
     }
 

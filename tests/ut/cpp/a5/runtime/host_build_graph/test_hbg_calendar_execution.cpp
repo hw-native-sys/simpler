@@ -2063,10 +2063,12 @@ TEST_F(CalendarDeferTest, SharedPredicateGraphInstancesIsolateAndReplaySnapshot)
         PercounterControl control{};
         PercounterGraphPrepare prepare{};
         std::array<PercounterCounter, 6> counters{};
+        std::array<PercounterGraphInvocation, 2> graph_invocations{};
     } tables{};
     tables.control.cluster_count = kClusters;
     tables.control.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
     tables.control.graph_invocation_count = invocations.size();
+    tables.control.graph_invocations_offset = offsetof(GraphHostTables, graph_invocations);
     tables.control.graph_prepare_offset = offsetof(GraphHostTables, prepare);
     tables.control.counters_offset = offsetof(GraphHostTables, counters);
     tables.control.task_count = tables.counters.size();
@@ -2083,6 +2085,8 @@ TEST_F(CalendarDeferTest, SharedPredicateGraphInstancesIsolateAndReplaySnapshot)
     layout.task_count = tables.counters.size();
     layout.control_offset = offsetof(GraphHostTables, control);
     layout.counters_offset = offsetof(GraphHostTables, counters);
+    layout.graph_invocation_count = invocations.size();
+    layout.graph_invocations_offset = offsetof(GraphHostTables, graph_invocations);
     ASSERT_TRUE(bind_range_calendar(image, layout, &tables, notify_addrs));
 
     std::vector<uint8_t> exec_storage;
@@ -2167,8 +2171,10 @@ TEST_F(CalendarDeferTest, SharedPredicateGraphInstancesIsolateAndReplaySnapshot)
             EXPECT_TRUE(ok[w]) << "worker=" << w;
     };
 
-    const uint32_t inst0_slot = image.completion.tasks[inst0_mix].slot;
-    const uint32_t inst1_slot = image.completion.tasks[inst1_mix].slot;
+    ASSERT_LT(image.completion.tasks[inst0_mix].slot, image.completion_slot_remap.size());
+    ASSERT_LT(image.completion.tasks[inst1_mix].slot, image.completion_slot_remap.size());
+    const uint32_t inst0_slot = image.completion_slot_remap[image.completion.tasks[inst0_mix].slot];
+    const uint32_t inst1_slot = image.completion_slot_remap[image.completion.tasks[inst1_mix].slot];
     ASSERT_LT(inst0_slot, notify_slots.size());
     ASSERT_LT(inst1_slot, notify_slots.size());
     const uint32_t inst0_expected_final =

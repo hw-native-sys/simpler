@@ -10,11 +10,12 @@
 3. Bind leases SoC SRAM slots. Prepare snapshots the scheduler data and
    execution image. On board, [ordered copies](../../../../../docs/design/native-hbg-resource-reset.md)
    populate scheduler state before the entry fork. The AICPU validates the
-   reported core topology, initializes the lease and releases execution.
-4. Before START, AICPU threads materialize all Graph instances, bind their
-   arguments, and assemble a continuous calendar for each lane. The AICore
-   indexes only its lane's final row table. SyncAll control rows separate
-   phases and use the same hardware handoff on every participating lane.
+   reported core topology and clears the startup counters.
+4. Before START, AICPU threads prepare each lane's initial rows and materialize
+   any Graph in the first phase. While lanes run, the threads assemble later
+   rows, bind subsequent Graphs and clear each Graph's newly allocated counters
+   before publishing it. Each lane waits for the next Graph at its entry
+   boundary. SyncAll control rows separate phases on all participating lanes.
 5. Each AICore checks its row's conditions, performs any MIX or
    `sync_start` rendezvous, runs the kernel and retires the row. The output
    fence precedes DONE publication. A deferred row frees the physical lane
@@ -56,7 +57,8 @@ a calendar from the submitted DAG and execution shapes and enables the online
 samples for the chosen invocation. A completed run returns kernel start,
 output-fence end, defer registration and defer completion timings to the Host.
 The Host can use those timings to replace the cached calendar. Repeated Graphs
-with the same key share a plan and retain separate bindings and counters.
+with the same key share a plan and retain separate bindings. A completion
+counter reused across phases keeps its cumulative target and sticky defer bits.
 Closing the worker releases its cache.
 
 ## Diagnostics and errors

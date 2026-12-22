@@ -45,12 +45,30 @@ inline const uint64_t *percounter_calendar_slots(const CalendarRangeHeader &cale
     );
 }
 
+inline bool calendar_notify_reset_is_phased(const CalendarRangeHeader &calendar) {
+    return calendar.notify_reset_flags == CALENDAR_NOTIFY_PHASE_PARTITION;
+}
+
+inline void percounter_clear_slot(uint64_t address) {
+    __atomic_store_n(reinterpret_cast<uint32_t *>(address), uint32_t{0}, __ATOMIC_RELAXED);
+}
+
+inline void percounter_drain_slot(uint64_t address) {
+    (void)__atomic_load_n(reinterpret_cast<const volatile uint32_t *>(address), __ATOMIC_RELAXED);
+}
+
 inline bool percounter_reset_calendar_notifications_partition(
     const CalendarRangeHeader &calendar, int32_t thread, int32_t threads, bool *wrote_any = nullptr
 ) {
     if (wrote_any != nullptr) *wrote_any = false;
     if (thread < 0 || threads <= 0 || thread >= threads) return false;
     const uint32_t total = calendar.notify_slots_count;
+    const bool phased = calendar_notify_reset_is_phased(calendar);
+    if (phased) {
+        if (total == 0 || calendar.head_notify_slots_count >= total) return false;
+    } else if (calendar.notify_reset_flags != 0 || calendar.head_notify_slots_count != 0) {
+        return false;
+    }
     const uint32_t lo =
         static_cast<uint32_t>((uint64_t{total} * static_cast<uint32_t>(thread)) / static_cast<uint32_t>(threads));
     const uint32_t hi =
@@ -58,10 +76,13 @@ inline bool percounter_reset_calendar_notifications_partition(
     if (lo >= hi) return true;
     const auto *slots = percounter_calendar_slots(calendar);
     cache_invalidate_range(slots + lo, static_cast<size_t>(hi - lo) * sizeof(*slots));
+    const uint32_t head_count = calendar.head_notify_slots_count;
     for (uint32_t i = lo; i < hi; ++i) {
         if (slots[i] == 0) return false;
-        *reinterpret_cast<volatile uint32_t *>(slots[i]) = 0;
-        if (wrote_any != nullptr) *wrote_any = true;
+        if (!phased || i < head_count || i + 1 == total) {
+            percounter_clear_slot(slots[i]);
+            if (wrote_any != nullptr) *wrote_any = true;
+        }
     }
     return true;
 }
@@ -212,7 +233,9 @@ inline bool validate_calendar_graph_spans(PercounterControl *control, const Cale
          (boot_cut == full_cut ||
           ((boot_cut & 1U) == 0U && (boot_cut >> 1U) >= 1U && (boot_cut >> 1U) <= header.boundary_count)) &&
          calendar_span<CalendarLaneBootstrap>(boot_table_offset, header.worker_count, header.source_bytes));
-    return header.progress_notify != 0 &&
+    return header.progress_notify != 0 && header.notify_slots_count != 0 && calendar_notify_reset_is_phased(header) &&
+           header.head_notify_slots_count < header.notify_slots_count &&
+           calendar_span<uint64_t>(header.notify_slots_offset, header.notify_slots_count, header.source_bytes) &&
            uint64_t{header.boundary_count} + header.worker_count <= CALENDAR_COUNT_MASK && valid_boundaries &&
            valid_bootstrap && header.graph_order_offset != 0 &&
            calendar_span<uint32_t>(header.graph_order_offset, control->graph_invocation_count, header.source_bytes) &&
@@ -294,6 +317,26 @@ inline bool validate_calendar_invocations_and_order(
     for (uint64_t step = scheduled; step < total; ++step)
         invocations[order[step]].entry_boundary = header.boundary_count;
     prepare->scheduled_graph_steps = scheduled;
+    if (header.notify_slots_count == 0 || !calendar_notify_reset_is_phased(header)) return false;
+    const uint32_t deferred_limit = header.notify_slots_count - 1U;
+    if (header.head_notify_slots_count > deferred_limit) return false;
+    uint32_t reset_cursor = header.head_notify_slots_count;
+    for (uint64_t step = 0; step < total; ++step) {
+        const auto &invocation = invocations[order[step]];
+        const uint32_t begin = invocation.notify_reset_begin;
+        const uint32_t end = invocation.notify_reset_end;
+        if (begin > end) return false;
+        const bool is_initial = (step == 0 && header.initial_graph_invocation != 0);
+        if (begin == end) {
+            if (begin != 0 &&
+                (end > deferred_limit || (step < scheduled ? begin != reset_cursor : begin < reset_cursor)))
+                return false;
+            continue;
+        }
+        if (is_initial || step >= scheduled || begin != reset_cursor || end > deferred_limit) return false;
+        reset_cursor = end;
+    }
+    if (reset_cursor != deferred_limit) return false;
     if (header.bootstrap_lane_cut != 0) {
         const uint64_t init_steps = header.initial_graph_invocation != 0 ? 1U : 0U;
         const uint32_t expected_cut = init_steps >= scheduled ? ((header.boundary_count << 1U) | 1U) :
@@ -447,6 +490,7 @@ inline bool validate_calendar_assembly(
     if (control->graph_invocation_count == 0)
         return header.boundary_count == 0 && header.boundary_graphs_offset == 0 && header.graph_order_offset == 0 &&
                header.initial_graph_invocation == 0 && header.bootstrap_lane_cut == 0 && header.progress_notify == 0 &&
+               header.head_notify_slots_count == 0 && header.notify_reset_flags == 0 &&
                header.source_bytes == header.execution_bytes;
 
     if (!validate_calendar_graph_spans(control, header)) return false;
@@ -948,6 +992,29 @@ inline bool calendar_graph_prepare_step(
                 calendar_prepare_fail(control, progress, rank + 1, result);
                 return false;
             }
+        }
+        if (inv.notify_reset_begin < inv.notify_reset_end) {
+            if (inv.notify_reset_end >= header.notify_slots_count) {
+                calendar_prepare_fail(control, progress, rank + 1, SchedulerGraphResult::INVALID_ARGUMENTS);
+                return false;
+            }
+            const auto *slots = percounter_calendar_slots(header);
+            cache_invalidate_range(
+                slots + inv.notify_reset_begin,
+                static_cast<size_t>(inv.notify_reset_end - inv.notify_reset_begin) * sizeof(*slots)
+            );
+            for (uint32_t i = inv.notify_reset_begin; i < inv.notify_reset_end; ++i) {
+                if (slots[i] == 0) {
+                    calendar_prepare_fail(control, progress, rank + 1, SchedulerGraphResult::INVALID_ARGUMENTS);
+                    return false;
+                }
+                percounter_clear_slot(slots[i]);
+            }
+            // CntNotify slots can span 4 KB granules. Each posted SET must drain before publication in Normal GM.
+            for (uint32_t i = inv.notify_reset_begin; i < inv.notify_reset_end; ++i)
+                percounter_drain_slot(slots[i]);
+            rmb();
+            wmb();
         }
         if (tasks_prepared != nullptr) *tasks_prepared += inv.task_count;
         graph_execution_publish_materialized(*execution);

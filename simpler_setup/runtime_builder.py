@@ -45,7 +45,7 @@ def platform_embeds_pto_isa(platform: str) -> bool:
     return arch in {"a2a3", "a5"}
 
 
-_A5_CALENDAR_HOST_CONTRACT_VERSION = 1
+_A5_CALENDAR_HOST_CONTRACT_VERSION = 2
 
 
 def _binary_digest(path: Path) -> str:
@@ -57,7 +57,8 @@ def _binary_digest(path: Path) -> str:
 
 
 def _calendar_manifest(arch: str, name: str, output_dir: Path) -> Optional[Path]:
-    # The register table extent and EXIT release word are shared by all three binaries.
+    # The register table extent, Calendar range header / notification reset layout,
+    # and EXIT release word are shared by all three binaries.
     if arch == "a5" and name == "host_build_graph":
         return output_dir / "calendar.sha256"
     return None

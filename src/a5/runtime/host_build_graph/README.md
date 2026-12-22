@@ -241,7 +241,18 @@ counter demand visible at the point of failure so it can be investigated.
 The `complete SoC SRAM lease required` error reports `requested`, `received`
 and `status`. Check the requested slot count and the SDK allocation error in
 the preceding `scheduler notification acquire failed` message when diagnosing
-quota exhaustion. The AICPU clears the calendar counters before it releases the lanes. The
+quota exhaustion. For `0-Graph` calendars the AICPU clears all calendar counters
+before releasing the lanes; for calendars with Graph invocations each counter
+belongs to the phase that first allocates it and is cleared at most once per run
+(deferred slots may remain un-cleared if a run stops before binding that
+invocation). Counters first
+allocated by ordinary phases (including trailing phases) or any phase-0
+`initial_graph_invocation` are cleared upfront in `HEAD` alongside
+`progress_notify`, while counters first allocated by deferred Graph invocations
+are cleared and drained via per-slot SET readback plus read/write barriers
+inside `calendar_graph_prepare_step` before publishing `MATERIALIZED`. Later phases (including subsequent Graphs or trailing ordinary
+phases) that reuse an earlier completion chain preserve its accumulated target
+and sticky defer bits without clearing it again. The
 last physical lane contributes one progress credit when it issues each
 boundary. Each lane contributes another after its final work and boundary.
 The supervisor also waits for all asynchronous registrations to settle.
@@ -319,7 +330,10 @@ partition retires directly on its lanes' coherent `Handshake::retired_lifecycle`
 writes while monitoring `lane_error`, Graph preparation failures, and the
 progress watchdog. Each deferred registration or settlement renews the full
 no-progress budget. While other progress signals are quiet, the watchdog checks
-completion credits every sixteenth of that budget. A retiring partition compares
+completion credits every sixteenth of that budget. On phased Graph
+calendars the scan covers `HEAD` counters, `progress_notify`, and deferred
+Graph invocations whose `prep_state` has reached `MATERIALIZED`, skipping
+unmaterialized deferred slots that have not yet been cleared. A retiring partition compares
 the sum with the previous scan, initially zero at START. The supervisor polls
 sinks and Graph boundaries directly. When it confirms new credits, it normally
 uses the confirmed total as the next baseline. If a prior scan already saw
