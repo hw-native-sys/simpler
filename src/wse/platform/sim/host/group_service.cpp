@@ -81,7 +81,7 @@ constexpr uint64_t Magic = 0x5753454752500006ull;
 timespec deadline() {
     timespec t{};
     clock_gettime(CLOCK_MONOTONIC, &t);
-    t.tv_sec += 15;
+    t.tv_sec += GROUP_WAIT_SECONDS;
     return t;
 }
 template <class T>

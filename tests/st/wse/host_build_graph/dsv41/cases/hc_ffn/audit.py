@@ -51,7 +51,7 @@ def audit(binding, calls, records=None):
             reserved = ledger.resolve(binding["rank_frames"][rank])
             assert frame.allocation == reserved.allocation and frame.offset == 0 and frame.owner == executing
             assert frame.dtype == DT.UINT8.value and frame.strides == (1,)
-            landing = L.INPUTS
+            landing = binding["frame_bytes"]
             host = frame.nbytes
             for i, (name, size, shape, strides, dtype) in enumerate(
                 (

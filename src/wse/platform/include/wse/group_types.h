@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <type_traits>
 namespace wse {
+inline constexpr uint32_t GROUP_WAIT_SECONDS = 15;
 inline constexpr uint32_t GROUP_REGION_CORES = 36;
 inline constexpr uint32_t LOCAL_GROUPS_PER_REGION = 16;
 inline constexpr uint32_t CROSS_GROUP_COUNT = 8;

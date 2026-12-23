@@ -15,6 +15,9 @@ static_assert(wse::broadcast_requirements(8, 7, 16).counter_count == 1);
 static_assert(wse::scatter_requirements(6, 4, 16).scratch_bytes == 32);
 static_assert(wse::gather_requirements(8, 4, 16).scratch_bytes == 64);
 static_assert(wse::gather_requirements(8, 0, 16).counter_count == 3);
+// The largest scratch region and counter array belong to different ranks.
+constexpr auto uniform = wse::uniform_requirements(8, 16, wse::gather_requirements);
+static_assert(uniform.scratch_bytes == 64 && uniform.counter_count == 3);
 static_assert(wse::reduce_requirements<double>(8, 0, 16).scratch_bytes == 64);
 static_assert(wse::allgather_requirements(12, 0, 16).counter_count == 4);
 static_assert(wse::allgather_requirements(12, 1, 16).counter_count == 1);
@@ -39,6 +42,12 @@ static_assert(wse::allreduce_requirements<double>(80, 16, 512).scratch_bytes == 
 static_assert(wse::allreduce_requirements<double>(80, 63, 512).counter_count == 12);
 static_assert(wse::allreduce_requirements<double>(80, 64, 512).scratch_bytes == 0);
 static_assert(wse::allreduce_requirements<double>(80, 79, 512).counter_count == 1);
+
+constexpr wse::CollectiveBuffer paired{0, 4, 4, 4, 8, 8, 16, 2};
+static_assert(wse::collective_counter_bytes(2) == 16);
+static_assert(wse::detail::valid_buffers(paired, 32, false));
+static_assert(!wse::detail::valid_buffers(paired, 28, false));
+static_assert(!wse::detail::valid_buffers({0, 4, 24, 4, 8, 8, 16, 2}, 32, false));
 
 int main() {
     for (auto req : {std::array<unsigned, 3>{0, 0, 4}, {8, 8, 4}, {8, 0, 0}, {8, 0, 5}}) {

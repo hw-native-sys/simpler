@@ -20,12 +20,6 @@
 namespace wse {
 
 enum class ReduceOp { SUM, MAX, MIN };
-// Byte offsets within each group rank's application SRAM window.
-struct CollectiveBuffer {
-    uint32_t src_offset, src_bytes, dst_offset, dst_bytes;
-    uint32_t scratch_offset, scratch_bytes, notify_offset, counter_count;
-};
-
 // Logical rank order within a registered PE group. The Host supplies the
 // parent rank of each participant. No additional barrier or Group ID is needed.
 template <size_t N>
@@ -52,20 +46,6 @@ template <class B>
 inline constexpr uint32_t ranks = std::extent_v<B>;
 template <size_t N>
 inline constexpr uint32_t ranks<std::array<CollectiveBuffer, N>> = N;
-
-constexpr bool overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m) { return n && m && a < b + m && b < a + n; }
-constexpr bool valid_buffers(CollectiveBuffer b, uint64_t limit, bool sparse) {
-    const uint64_t offsets[] = {b.src_offset, b.dst_offset, b.scratch_offset, b.notify_offset};
-    const uint64_t sizes[] = {b.src_bytes, b.dst_bytes, b.scratch_bytes, 4ull * b.counter_count};
-    if (b.notify_offset % 4) return false;
-    for (unsigned i = 0; i < 4; ++i) {
-        if (offsets[i] + sizes[i] > limit) return false;
-        if (sparse && i == 1) continue;  // Check actual source and destination blocks below.
-        for (unsigned j = 0; j < i; ++j)
-            if (overlaps(offsets[i], sizes[i], offsets[j], sizes[j])) return false;
-    }
-    return true;
-}
 
 template <class G>
 inline const SramAllocation &rank_window(const int64_t *args, const G &group, uint32_t rank) {
@@ -115,6 +95,17 @@ inline void require_capacity(bool ok) {
 inline void require_storage(const CollectiveBuffer &b, CollectiveRequirements req) {
     require_capacity(b.scratch_bytes >= req.scratch_bytes && b.counter_count >= req.counter_count);
 }
+// The validated counter region contains arrival words followed by receiver-owned
+// targets. Early arrivals count toward this round, so advance from the saved target.
+inline DmaSubscription subscribe_next(const int64_t *args, uint64_t address, uint64_t bytes, uint32_t counter_count) {
+    auto &expect_cnt = reinterpret_cast<uint32_t *>(address)[counter_count];
+    if (bytes > UINT32_MAX - expect_cnt) throw std::out_of_range("WSE collective cumulative byte count overflow");
+    const auto next = expect_cnt + static_cast<uint32_t>(bytes);
+    auto sub = wse::dma_subscribe(args, address, next);
+    expect_cnt = next;
+    return sub;
+}
+
 // Check each Core's reads against its writes, including the local copy.
 // Multiple destinations may read the same input. Empty blocks have no footprint.
 template <class B, class BlockAt>
@@ -206,7 +197,10 @@ inline void broadcast(const int64_t *args, const Group &group, const B &buffers,
     }
 
     const auto children = detail::children(rank, n);
-    if (rank) dma_wait_notify(args, dma_subscribe(args, base[rank] + local.notify_offset, width));
+    if (rank)
+        dma_wait_notify(
+            args, detail::subscribe_next(args, base[rank] + local.notify_offset, width, local.counter_count)
+        );
     const auto data = base[rank] + local.dst_offset;
     if (!rank) detail::tile_copy(data, base[rank] + local.src_offset, width);
     for (unsigned k = children; k-- > 0;) {
@@ -235,7 +229,11 @@ inline void scatter(const int64_t *args, const Group &group, const B &buffers, u
 
     const auto children = detail::children(rank, n);
     if (rank)
-        dma_wait_notify(args, dma_subscribe(args, base[rank] + local.notify_offset, width * detail::subtree(rank, n)));
+        dma_wait_notify(
+            args, detail::subscribe_next(
+                      args, base[rank] + local.notify_offset, width * detail::subtree(rank, n), local.counter_count
+                  )
+        );
     const auto data = base[rank] + (!rank ? local.src_offset : children ? local.scratch_offset : local.dst_offset);
     if (!rank || children) detail::tile_copy(base[rank] + local.dst_offset, data, width);
     for (unsigned k = children; k-- > 0;) {
@@ -269,8 +267,9 @@ inline void gather(const int64_t *args, const Group &group, const B &buffers, ui
     if (!rank || children) detail::tile_copy(data, base[rank] + local.src_offset, width);
     for (unsigned k = 0; k < children; ++k) {
         dma_wait_notify(
-            args, dma_subscribe(
-                      args, base[rank] + local.notify_offset + 4ull * k, width * detail::subtree(rank ^ (1u << k), n)
+            args, detail::subscribe_next(
+                      args, base[rank] + local.notify_offset + 4ull * k, width * detail::subtree(rank ^ (1u << k), n),
+                      local.counter_count
                   )
         );
     }
@@ -303,7 +302,9 @@ inline void reduce(const int64_t *args, const Group &group, const B &buffers, ui
     const auto data = base[rank] + local.scratch_offset + children * width;
     detail::tile_copy(data, base[rank] + local.src_offset, width);
     for (unsigned k = 0; k < children; ++k) {
-        dma_wait_notify(args, dma_subscribe(args, base[rank] + local.notify_offset + 4ull * k, width));
+        dma_wait_notify(
+            args, detail::subscribe_next(args, base[rank] + local.notify_offset + 4ull * k, width, local.counter_count)
+        );
         detail::tile_reduce<T>(data, base[rank] + local.scratch_offset + k * width, width, op);
     }
     if (rank) {
@@ -342,13 +343,18 @@ inline void allgather(const int64_t *args, const G &group, const B &buffers, uin
                    width, base[peer] + buffers[peer].notify_offset + 4ull * (steps)}
         );
         dma_wait_source(args, ticket);
-        dma_wait_notify(args, dma_subscribe(args, base[rank] + local.notify_offset, full));
+        dma_wait_notify(
+            args, detail::subscribe_next(args, base[rank] + local.notify_offset, full, local.counter_count)
+        );
         return;
     }
     const auto data = base[rank] + local.dst_offset;
     detail::tile_copy(data + rank * width, base[rank] + local.src_offset, width);
     if (lane < extra) {
-        dma_wait_notify(args, dma_subscribe(args, base[rank] + local.notify_offset + 4ull * (steps), width));
+        dma_wait_notify(
+            args,
+            detail::subscribe_next(args, base[rank] + local.notify_offset + 4ull * (steps), width, local.counter_count)
+        );
     }
     for (unsigned k = 0; k < steps; ++k) {
         const auto bit = 1u << k;
@@ -357,7 +363,8 @@ inline void allgather(const int64_t *args, const G &group, const B &buffers, uin
         const auto mine = detail::boundary(own, extra) * width, theirs = detail::boundary(away, extra) * width;
         const auto own_bytes = detail::boundary(own + bit, extra) * width - mine;
         const auto peer_bytes = detail::boundary(away + bit, extra) * width - theirs;
-        auto sub = dma_subscribe(args, base[rank] + local.notify_offset + 4ull * k, peer_bytes);
+        auto sub =
+            detail::subscribe_next(args, base[rank] + local.notify_offset + 4ull * k, peer_bytes, local.counter_count);
         auto ticket = dma_submit(
             args, {base[peer] + buffers[peer].dst_offset + mine, data + mine, 1, own_bytes, own_bytes, own_bytes,
                    base[peer] + buffers[peer].notify_offset + 4ull * k}
@@ -403,13 +410,18 @@ reduce_scatter(const int64_t *args, const Group &group, const B &buffers, uint32
                    base[peer] + buffers[peer].notify_offset + 4ull * (steps)}
         );
         dma_wait_source(args, ticket);
-        dma_wait_notify(args, dma_subscribe(args, base[rank] + local.notify_offset, width));
+        dma_wait_notify(
+            args, detail::subscribe_next(args, base[rank] + local.notify_offset, width, local.counter_count)
+        );
         return;
     }
     const auto data = base[rank] + local.scratch_offset;
     detail::tile_copy(data, base[rank] + local.src_offset, full);
     if (lane < extra) {
-        dma_wait_notify(args, dma_subscribe(args, base[rank] + local.notify_offset + 4ull * (steps), full));
+        dma_wait_notify(
+            args,
+            detail::subscribe_next(args, base[rank] + local.notify_offset + 4ull * (steps), full, local.counter_count)
+        );
         detail::tile_reduce<T>(data, data + detail::rs_blocks(n, lane, steps) * width, full, op);
     }
     for (unsigned k = 0; k < steps; ++k) {
@@ -419,7 +431,8 @@ reduce_scatter(const int64_t *args, const Group &group, const B &buffers, uint32
         const auto mine = detail::boundary(own, extra) * width, theirs = detail::boundary(away, extra) * width;
         const auto own_bytes = detail::boundary(own + bit, extra) * width - mine;
         const auto peer_bytes = detail::boundary(away + bit, extra) * width - theirs;
-        auto sub = dma_subscribe(args, base[rank] + local.notify_offset + 4ull * k, own_bytes);
+        auto sub =
+            detail::subscribe_next(args, base[rank] + local.notify_offset + 4ull * k, own_bytes, local.counter_count);
         auto ticket = dma_submit(
             args, {base[peer] + buffers[peer].scratch_offset + detail::rs_blocks(n, other, k) * width, data + theirs, 1,
                    peer_bytes, peer_bytes, peer_bytes, base[peer] + buffers[peer].notify_offset + 4ull * k}
@@ -466,13 +479,19 @@ inline void allreduce(const int64_t *args, const G &group, const B &buffers, uin
                    width, width, base[peer] + buffers[peer].notify_offset + 4ull * (2 * steps)}
         );
         dma_wait_source(args, ticket);
-        dma_wait_notify(args, dma_subscribe(args, base[rank] + local.notify_offset, width));
+        dma_wait_notify(
+            args, detail::subscribe_next(args, base[rank] + local.notify_offset, width, local.counter_count)
+        );
         return;
     }
     const auto data = base[rank] + local.dst_offset;
     detail::tile_copy(data, base[rank] + local.src_offset, width);
     if (rank < extra) {
-        dma_wait_notify(args, dma_subscribe(args, base[rank] + local.notify_offset + 4ull * (2 * steps), width));
+        dma_wait_notify(
+            args, detail::subscribe_next(
+                      args, base[rank] + local.notify_offset + 4ull * (2 * steps), width, local.counter_count
+                  )
+        );
         detail::tile_reduce<T>(data, base[rank] + local.scratch_offset + offsets[steps], width, op);
     }
     struct Slice {
@@ -488,7 +507,8 @@ inline void allreduce(const int64_t *args, const G &group, const B &buffers, uin
         keep.bytes = low;
         if (rank & bit) std::swap(keep, give);
         given[k] = give;
-        auto sub = dma_subscribe(args, base[rank] + local.notify_offset + 4ull * k, keep.bytes);
+        auto sub =
+            detail::subscribe_next(args, base[rank] + local.notify_offset + 4ull * k, keep.bytes, local.counter_count);
         DmaEvent ticket{};
         if (give.bytes)
             ticket = dma_submit(
@@ -503,7 +523,9 @@ inline void allreduce(const int64_t *args, const G &group, const B &buffers, uin
     // AllGather reverses the pairs and fills the missing output slices directly.
     for (unsigned k = steps; k-- > 0;) {
         const auto peer = rank ^ (active >> (k + 1)), slot = steps + k;
-        auto sub = dma_subscribe(args, base[rank] + local.notify_offset + 4ull * slot, given[k].bytes);
+        auto sub = detail::subscribe_next(
+            args, base[rank] + local.notify_offset + 4ull * slot, given[k].bytes, local.counter_count
+        );
         DmaEvent ticket{};
         if (keep.bytes)
             ticket = dma_submit(
@@ -559,7 +581,10 @@ inline void alltoall(const int64_t *args, const Group &group, const B &buffers, 
     }
     while (pending)
         dma_wait_source(args, tickets[--pending]);
-    if (expected) dma_wait_notify(args, dma_subscribe(args, base[rank] + local.notify_offset, expected));
+    if (expected)
+        dma_wait_notify(
+            args, detail::subscribe_next(args, base[rank] + local.notify_offset, expected, local.counter_count)
+        );
 }
 
 template <class B>
@@ -591,7 +616,10 @@ allgatherv(const int64_t *args, const Group &group, const B &buffers, const DmaL
     }
     while (pending)
         dma_wait_source(args, tickets[--pending]);
-    if (expected) dma_wait_notify(args, dma_subscribe(args, base[rank] + local.notify_offset, expected));
+    if (expected)
+        dma_wait_notify(
+            args, detail::subscribe_next(args, base[rank] + local.notify_offset, expected, local.counter_count)
+        );
 }
 
 // The planner checks cross-source collisions and computes the incoming threshold.
@@ -607,8 +635,11 @@ alltoallv(const int64_t *args, const G &group, const AllToAllVSend *sends, uint3
     auto fits = [](uint32_t offset, uint32_t bytes, uint64_t capacity) {
         return uint64_t(offset) + bytes <= capacity;
     };
+    constexpr auto state_bytes = collective_counter_bytes(1);
     if (receive.remote_bytes)
-        detail::require_capacity(receive.notify_offset % 4 == 0 && fits(receive.notify_offset, 4, local.bytes));
+        detail::require_capacity(
+            receive.notify_offset % 4 == 0 && fits(receive.notify_offset, state_bytes, local.bytes)
+        );
     for (uint32_t i = 0; i < count; ++i) {
         const auto &a = sends[i];
         const auto &dst = detail::rank_window(args, group, a.dst_rank);
@@ -616,15 +647,15 @@ alltoallv(const int64_t *args, const G &group, const AllToAllVSend *sends, uint3
             a.bytes && fits(a.src_offset, a.bytes, local.bytes) && fits(a.dst_offset, a.bytes, dst.bytes)
         );
         if (receive.remote_bytes)
-            detail::require_capacity(!detail::overlaps(a.src_offset, a.bytes, receive.notify_offset, 4));
+            detail::require_capacity(!detail::overlaps(a.src_offset, a.bytes, receive.notify_offset, state_bytes));
         if (a.dst_rank != rank) {
             detail::require_capacity(
-                dst.base != local.base && a.notify_offset % 4 == 0 && fits(a.notify_offset, 4, dst.bytes) &&
-                !detail::overlaps(a.dst_offset, a.bytes, a.notify_offset, 4)
+                dst.base != local.base && a.notify_offset % 4 == 0 && fits(a.notify_offset, state_bytes, dst.bytes) &&
+                !detail::overlaps(a.dst_offset, a.bytes, a.notify_offset, state_bytes)
             );
         } else {
             if (receive.remote_bytes)
-                detail::require_capacity(!detail::overlaps(a.dst_offset, a.bytes, receive.notify_offset, 4));
+                detail::require_capacity(!detail::overlaps(a.dst_offset, a.bytes, receive.notify_offset, state_bytes));
             for (uint32_t j = 0; j < count; ++j)
                 detail::require_capacity(!detail::overlaps(a.dst_offset, a.bytes, sends[j].src_offset, sends[j].bytes));
         }
@@ -656,6 +687,8 @@ alltoallv(const int64_t *args, const G &group, const AllToAllVSend *sends, uint3
     while (pending)
         dma_wait_source(args, tickets[--pending]);
     if (receive.remote_bytes)
-        dma_wait_notify(args, dma_subscribe(args, local.base + receive.notify_offset, receive.remote_bytes));
+        dma_wait_notify(
+            args, detail::subscribe_next(args, local.base + receive.notify_offset, receive.remote_bytes, 1)
+        );
 }
 }  // namespace wse

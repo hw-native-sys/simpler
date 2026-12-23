@@ -14,6 +14,8 @@
 #include "sram_access.h"
 #include "wse/dma_counter.h"
 #include "wse/dma_types.h"
+#include "wse/group_types.h"
+#include <chrono>
 #include <stdexcept>
 
 namespace wse {
@@ -54,9 +56,9 @@ class DmaSubscription {
     uint32_t threshold_;
 };
 
-// The threshold is the absolute byte count, including any initial counter value.
-inline DmaSubscription dma_subscribe(const int64_t *args, uint64_t address, uint64_t threshold) {
-    if (threshold > UINT32_MAX) throw std::out_of_range("WSE DMA byte threshold exceeds counter capacity");
+// expect_cnt is the absolute cumulative byte count. Subscribing never changes it.
+inline DmaSubscription dma_subscribe(const int64_t *args, uint64_t address, uint64_t expect_cnt) {
+    if (expect_cnt > UINT32_MAX) throw std::out_of_range("WSE DMA byte threshold exceeds counter capacity");
     const auto &port = dma_port(args);
     const auto *global = reinterpret_cast<const GlobalContext *>(args[SPMD_GLOBAL_CONTEXT_INDEX]);
     const auto &access = *reinterpret_cast<const SramAccess *>(global->sram_base + global->sram_access_offset);
@@ -64,7 +66,7 @@ inline DmaSubscription dma_subscribe(const int64_t *args, uint64_t address, uint
     if (address % alignof(uint32_t) ||
         !resolve_sram(global->sram_base, access, address, sizeof(uint32_t), view, get_core_id()))
         throw std::out_of_range("WSE DMA subscription requires an aligned local SRAM counter");
-    return DmaSubscription(port.engine, address, static_cast<uint32_t>(threshold));
+    return DmaSubscription(port.engine, address, static_cast<uint32_t>(expect_cnt));
 }
 
 inline bool dma_test(const int64_t *args, DmaSubscription sub) {
@@ -76,6 +78,11 @@ inline void dma_wait_notify(const int64_t *args, DmaSubscription sub) {
     if (dma_test(args, sub)) return;
     const auto *local = reinterpret_cast<const LocalContext *>(args[SPMD_LOCAL_CONTEXT_INDEX]);
     if (!local || !local->run_failed) throw std::logic_error("WSE DMA wait requires a live run");
-    detail::wait_counter(sub.counter_, sub.threshold_, *local->run_failed);
+    // A Group peer can exit without publishing its bytes or reporting an error.
+    // Bound the wait independently of scheduler cancellation, as for Group barriers.
+    using Clock = std::chrono::steady_clock;
+    const auto deadline =
+        local->group_count ? Clock::now() + std::chrono::seconds(GROUP_WAIT_SECONDS) : Clock::time_point::max();
+    detail::wait_counter(sub.counter_, sub.threshold_, *local->run_failed, deadline);
 }
 }  // namespace wse

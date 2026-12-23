@@ -11,10 +11,10 @@
 
 from simpler.task_interface import DataType as DT
 
+from .....common.collective_plan import query_workspace
 from .....common.deployment import (
     FrameInputs,
     allocate_frames,
-    collective_table,
     place_blocks,
     require_die,
 )
@@ -52,7 +52,7 @@ def _sources(batch, inputs, devices, pending):
     return resident
 
 
-def _initialize(initial, address, slot, device, rank, inputs, resident, mask):
+def _initialize(spec, initial, address, slot, device, rank, inputs, resident, mask):
     batch = initial.batch
     child, core = slot
 
@@ -68,12 +68,13 @@ def _initialize(initial, address, slot, device, rank, inputs, resident, mask):
         (L.GAMMA, inputs["gamma"][col].tobytes()),
     ):
         initial.write(region(start, len(payload)), payload)
-    batch.output(region(L.Z, L.TABLE - L.Z))
-    batch.workspace(region(L.PARTIAL, L.INPUTS - L.PARTIAL))
+    batch.output(region(L.Z, spec.table_offset - L.Z))
+    batch.workspace(region(spec.mutable_begin, spec.state_offset - spec.mutable_begin))
+    batch.workspace(region(spec.state_offset, spec.frame_bytes - spec.state_offset), data=0)
     remote = sum(size for index, (_, size, _, _) in enumerate(FIELDS) if mask & (1 << index))
     if remote:
-        batch.workspace(region(L.INPUTS, remote))
-    arena = region(0, L.INPUTS + remote)
+        batch.workspace(region(spec.frame_bytes, remote))
+    arena = region(0, spec.frame_bytes + remote)
     if arena.device != device:
         raise ValueError("HC destination Device mapping differs from Worker")
     cursor = arena.nbytes
@@ -87,7 +88,7 @@ def _initialize(initial, address, slot, device, rank, inputs, resident, mask):
             value = (address + cursor).tensor(shape, dtype)
             cursor += size
         operands.append(value)
-    return (arena.tensor, *operands), region(0, cursor).tensor, region(L.TABLE, L.PARTIAL - L.TABLE)
+    return (arena.tensor, *operands), region(0, cursor).tensor, region(spec.table_offset, spec.table_bytes)
 
 
 def prepare(batch, inputs, *, device_ids, owners, placement, pending):
@@ -101,9 +102,10 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
         raise ValueError("HC FFN requires 20 owners on each Device")
     memories = require_die(batch.worker, device_ids)
     resident = _sources(batch, inputs, device_ids, pending)
+    spec = query_workspace("hc_ffn")
     masks, sizes = [], []
     for rank, slot in enumerate(slots):
-        mask, size = 0, L.INPUTS
+        mask, size = 0, spec.frame_bytes
         for index, (name, count, _, _) in enumerate(FIELDS):
             if name in resident:
                 source = resident[name][rank]
@@ -116,39 +118,20 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
             size += count
         masks.append(mask)
         sizes.append(size)
-    windows, cleanup = allocate_frames(batch, memories, rows, tuple(tuple(sizes[r] for r in local) for local in ranks))
+    windows, cleanup = allocate_frames(
+        batch, memories, rows, tuple(tuple(sizes[r] for r in local) for local in ranks), alignment=spec.alignment
+    )
     initial = FrameInputs(batch)
     by_child = tuple(map(iter, windows))
     addresses = tuple(next(by_child[child]) for child, _ in slots)
+    images = spec.prepare(memories, device_ids, slots, addresses)
     plans = [
-        _initialize(initial, address, slot, device_ids[slot[0]], rank, inputs, resident, masks[rank])
+        _initialize(spec, initial, address, slot, device_ids[slot[0]], rank, inputs, resident, masks[rank])
         for rank, (address, slot) in enumerate(zip(addresses, slots, strict=True))
     ]
     blocks, frames, tables = zip(*plans, strict=True)
-    members = sorted(slots, key=lambda slot: (device_ids[slot[0]], slot[1]))
-
-    def buffers(pe):
-        return collective_table(
-            memories,
-            slots,
-            addresses,
-            members,
-            pe,
-            lambda base: (
-                base + L.PARTIAL + 512 * pe,
-                512,
-                base + L.PARTIAL + 2048 + 512 * pe,
-                512,
-                base + L.PARTIAL + 4096 + 1024 * pe,
-                1024,
-                base + L.NOTIFY + 4 * 13 * pe,
-                13,
-            ),
-        )
-
-    data = b"".join(buffers(pe) for pe in range(4))
-    for table in tables:
-        initial.write(table, data)
+    for table, image in zip(tables, images, strict=True):
+        initial.write(table, image)
     initial.retain(cleanup)
     outputs = {
         name: tuple(
@@ -158,6 +141,7 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
         for name, offset, size in OUTPUTS
     }
     return dict(
+        frame_bytes=spec.frame_bytes,
         worker=batch.worker,
         batch=batch,
         cleanup=cleanup,

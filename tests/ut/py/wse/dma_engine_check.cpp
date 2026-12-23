@@ -15,6 +15,7 @@
 #include <cstring>
 #include <cassert>
 #include <future>
+#include <string_view>
 
 namespace {
 template <typename Action>
@@ -107,11 +108,22 @@ void check_shared_counter() {
     left.wait_source(left.engine, one);
     right.wait_source(right.engine, two);
     assert(dst.counter == threshold);
+    const auto expired = std::chrono::steady_clock::now();
+    // An already satisfied subscription succeeds even at the deadline.
+    detail::wait_counter(&dst.counter, threshold, failed, expired);
+    try {
+        detail::wait_counter(&dst.counter, threshold + 1, failed, expired);
+        assert(false && "unsatisfied counter returned success after its deadline");
+    } catch (const std::runtime_error &error) {
+        assert(std::string_view(error.what()).find("timed out") != std::string_view::npos);
+    }
     failed = true;
     try {
         detail::wait_counter(&dst.counter, threshold + 1, failed);
         assert(false && "cancelled counter wait returned success");
-    } catch (const std::runtime_error &) {}
+    } catch (const std::runtime_error &error) {
+        assert(std::string_view(error.what()).find("cancelled") != std::string_view::npos);
+    }
     first.unbind();
     second.unbind();
 }

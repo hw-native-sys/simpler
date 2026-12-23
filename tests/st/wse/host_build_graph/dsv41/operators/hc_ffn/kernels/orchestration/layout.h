@@ -20,19 +20,32 @@ constexpr unsigned STATISTICS = 39232;
 constexpr unsigned FFN_COEFF = 40256;
 constexpr unsigned NORM = 41024;
 constexpr unsigned TABLE = 42048;
-constexpr unsigned PARTIAL = TABLE + 4 * 80 * 36;
-constexpr unsigned TOTAL = PARTIAL + 2048;
-constexpr unsigned SCRATCH = TOTAL + 2048;
-// Rank 0 also absorbs a surplus rank, so its requirements cover all 80 ranks.
 constexpr unsigned RANKS = 80;
+constexpr unsigned LANES = 4;
 constexpr unsigned PAYLOAD = 64 * sizeof(double);
-constexpr auto REQ = wse::allreduce_requirements<double>(RANKS, 0, PAYLOAD);
-// Keep the deployed 64-byte PE stride alignment and the Python arena boundaries.
-constexpr unsigned SCRATCH_STRIDE = (REQ.scratch_bytes + 63) / 64 * 64;
-constexpr unsigned NOTIFY = SCRATCH + 4 * SCRATCH_STRIDE;
+constexpr auto REQ = wse::uniform_requirements(RANKS, PAYLOAD, wse::allreduce_requirements<double>);
+constexpr unsigned ALIGNMENT = 64;
+constexpr unsigned TABLE_STRIDE = RANKS * (sizeof(uint32_t) + sizeof(wse::CollectiveBuffer));
+constexpr unsigned PARTIAL = TABLE + LANES * TABLE_STRIDE;
+constexpr unsigned TOTAL = PARTIAL + LANES * PAYLOAD;
+constexpr unsigned SCRATCH = TOTAL + LANES * PAYLOAD;
+constexpr unsigned SCRATCH_STRIDE = (REQ.scratch_bytes + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+constexpr unsigned NOTIFY = SCRATCH + LANES * SCRATCH_STRIDE;
 constexpr unsigned COUNTERS = REQ.counter_count;
-static_assert(SCRATCH % REQ.alignment == 0 && SCRATCH_STRIDE % REQ.alignment == 0);
-static_assert(NOTIFY == SCRATCH + 4096 && COUNTERS == 13, "Update the matching deployment layout");
-constexpr unsigned INPUTS = NOTIFY + 256;
-static_assert(4 * COUNTERS * sizeof(uint32_t) <= INPUTS - NOTIFY);
+constexpr unsigned INPUTS =
+    NOTIFY + (wse::collective_counter_bytes(LANES * COUNTERS) + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+static_assert(ALIGNMENT % REQ.alignment == 0 && SCRATCH % ALIGNMENT == 0 && PAYLOAD % ALIGNMENT == 0);
+
+constexpr wse::CollectiveBuffer buffer(uint32_t base, unsigned pe) {
+    return {
+        base + PARTIAL + pe * PAYLOAD,
+        PAYLOAD,
+        base + TOTAL + pe * PAYLOAD,
+        PAYLOAD,
+        base + SCRATCH + pe * SCRATCH_STRIDE,
+        SCRATCH_STRIDE,
+        base + NOTIFY + pe * uint32_t(wse::collective_counter_bytes(COUNTERS)),
+        COUNTERS
+    };
+}
 }  // namespace layout

@@ -20,7 +20,10 @@ static_assert(req.alignment == 8);
 ```
 
 Each function returns `CollectiveRequirements`. Reserve `scratch_bytes` bytes
-and `counter_count` separate 32-bit words. The common byte alignment
+and `wse::collective_counter_bytes(counter_count)` bytes at `notify_offset`.
+For a capacity of N, the first N uint32 words hold DMA arrival counts.
+The next N words hold the corresponding receiver-owned cumulative targets.
+Use the reserved capacity even when a rank needs fewer than N counters. The common byte alignment
 `alignment` is sufficient for the start of every region. Individual counters
 remain four bytes apart. Input, output and padding are additional.
 
@@ -41,7 +44,7 @@ For HC FFN each PE reduces 512 bytes of FP64 data. Ranks 0 through 15
 require 1016 bytes and 13 counters, ranks 16 through 63 need 504 bytes
 and 12 counters, and ranks 64 through 79 need only one counter. The
 [operator](../../../tests/st/wse/host_build_graph/dsv41/operators/hc_ffn/kernels/orchestration/layout.h)
-uses rank 0 as the maximum and rounds the scratch stride to 1024 bytes
+takes the maximum across all ranks and rounds the scratch stride to 1024 bytes
 to preserve its existing 64-byte layout.
 
 ## Resource lifetime
@@ -55,11 +58,12 @@ send as soon as its source is ready, even if its peer has yet to subscribe.
 | Before launch | Bind each Core's SRAM window, reserve the ranges and establish how counters will be initialized. |
 | Execution | Use the reserved ranges directly. DMA makes the payload visible before adding its byte count to the receiver's counter. |
 
-Zero counters before any producer can send. WO Input PE 0 clears three
-counters per Core and each HC FFN PE clears its own 13 counters on every
-invocation. Their existing input Group barrier orders those stores before
-the first push. This also covers replay without additional Host transfers.
-A receiver must preserve notifications that arrive before it subscribes.
+Zero both arrays at deployment before any producer can send. Each receive
+advances its own target by the expected remote bytes for that step. For example,
+rounds of 192, 192 and 128 bytes wait for 192, 384 and 512 respectively.
+The receiver computes the next target from the preceding target so writes
+that arrive before subscription still count. Waiting leaves both words intact.
+Each slot has a single receiver. Independent operations need disjoint slots.
 
 ## Logical rank selection
 
@@ -85,7 +89,7 @@ launch.group_ids = {0};
 ```
 
 Submit the children together. Bind each local application window as a tensor and
-keep all sources live through completion. Initialize counters before any child
+keep all sources live through completion. Initialize counters and targets before any child
 can send. Each process resolves the physical Device and Core to its own mapping
 and adds the corresponding rank's byte offset. DMA writes the payload to peer
 SRAM and updates the receiving Core's counter. See the
@@ -136,7 +140,7 @@ require three butterfly steps per phase. Physical Core IDs can be bound later.
 
 Each rank sums 128 KiB of FP32 data. Scratch receives 64, 32 and 16 KiB
 in consecutive ReduceScatter steps. AllGather writes directly to the output.
-Each step has its own 32-bit counter. Each window needs 368 KiB plus 24 bytes.
+Each step has one arrival word and one target. Each window needs 368 KiB plus 48 bytes.
 
 ```cpp
 #include <wse/collective.h>
@@ -151,8 +155,8 @@ inline constexpr uint32_t SRC_OFFSET     = 0;
 inline constexpr uint32_t DST_OFFSET     = SRC_OFFSET + INPUT_BYTES;
 inline constexpr uint32_t SCRATCH_OFFSET = DST_OFFSET + OUTPUT_BYTES;
 inline constexpr uint32_t NOTIFY_OFFSET  = SCRATCH_OFFSET + SCRATCH_BYTES;
-inline constexpr uint32_t TOTAL_BYTES    = NOTIFY_OFFSET + COUNTER_COUNT * sizeof(uint32_t);
-static_assert(TOTAL_BYTES == 376856);
+inline constexpr uint32_t TOTAL_BYTES    = NOTIFY_OFFSET + wse::collective_counter_bytes(COUNTER_COUNT);
+static_assert(TOTAL_BYTES == 376880);
 ```
 
 ### 2. Build the resource table at compile time
@@ -176,7 +180,7 @@ inline constexpr auto buffers = [] {
 ### 3. Place ranks and prepare SRAM before launch
 
 Use PE 0 of Cores 1, 3, 5, 7, 9, 11, 13 and 15 in rank order on one Device.
-Bind at least `TOTAL_BYTES` per Core, reserve the ranges above and clear 24 bytes
+Bind at least `TOTAL_BYTES` per Core, reserve the ranges above and clear 48 bytes
 starting at `NOTIFY_OFFSET` before any producer can send.
 
 ### 4. Register the ordered members and bind the group during host orchestration
@@ -290,7 +294,7 @@ are disjoint. Capacities must fit the window and stay clear of scratch and count
 
 Deployment gives each Core its own nonempty sends and one receive record.
 Offsets are bytes from the respective application SRAM bases. For example,
-rank 0 sends two blocks to rank 1. The destination counter is at offset 64
+rank 0 sends two blocks to rank 1. The destination counter is at offset 64 and its target at 68
 on rank 1. Other ranks have no work in this example.
 
 ```cpp
@@ -309,9 +313,9 @@ A rank can send and receive in the same call.
 Self copies use TileOps and contribute zero notification bytes.
 
 Before launch, verify that all remote sends to a receiver name its one
-aligned, zeroed counter and sum to its exact 32-bit threshold. Check all
+aligned counter and sum to the current round's `remote_bytes`. Check all
 incoming writes, including self copies, against each other, live sources
-and counter storage. Reads may repeat. The primitive checks the supplied
+and both notification words. Reads may repeat. The primitive checks the supplied
 list and window bounds locally. It cannot detect conflicts with another
 rank's list or a mismatched threshold. A wrong threshold can cause early
 completion or an indefinite wait.
@@ -329,15 +333,22 @@ been consumed. No operation calls a group barrier. A receiver may subscribe
 after the write arrives. The [DMA API](sram.md#write-with-notify-and-receiver-subscriptions)
 distinguishes local source reuse from incoming data visibility.
 
-Assign each invocation fresh zeroed counters. Only clear counters in a kernel
-when synchronization prevents every sender from writing until the reset completes. The caller must establish that
-previous consumers have finished before reusing data ranges. Independent
-in-flight operations need disjoint storage. WSESim validates the group, windows,
+Replay keeps the same SRAM and advances the targets without a Host upload.
+The caller must order successive uses so later writes cannot count toward
+an earlier round or overwrite data still in use. Retire all producers, DMA
+updates and consumers before resetting or releasing the state. Redeploy
+before a cumulative target would exceed `UINT32_MAX`. An out-of-range
+subscription fails and does not reset the channel. Discard the deployment
+after a failed or cancelled run that may have partially advanced it.
+
+WSESim validates the group, windows,
 capacities, counter counts and write ranges visible to the caller before issuing DMA. See the [test layouts](../../../tests/st/wse/host_build_graph/collective/layout.h)
 for independent invocations and asymmetric offsets.
 
 ## Binary compatibility
 
+Regenerate old layouts that reserved only four bytes per counter.
+The buffer record still has eight fields, but each logical slot now uses eight bytes.
 Rebuild the simulator, PE executor and kernels together. The DMA port now
 consumes a ticket in one call and Group lookup returns a Device endpoint.
 DeviceRunner requires `wse_create_run_with_gm_windows_v3` and the kernel loader

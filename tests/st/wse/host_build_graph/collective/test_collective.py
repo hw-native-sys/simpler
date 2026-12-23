@@ -67,10 +67,11 @@ def rank_input(r):
     start = 120 * 4096 + 32 * r
     raw[start : start + 32] = bytes([r + 1]) * 32
     raw[start + 256 : start + 288] = bytes([r + 11]) * 32
+    raw[501000:501032] = bytes([r + 1]) * 32
     return data
 
 
-def check_rank(r, out):
+def check_rank(r, out, rounds=1):
     base = 20480 + r * 8
     assert out[base + LARGE_ELEMENTS : base + 2 * LARGE_ELEMENTS] == array(
         "f", (2800 + 8 * (j + 1) for j in range(LARGE_ELEMENTS))
@@ -79,9 +80,15 @@ def check_rank(r, out):
     start = 120 * 4096 + 32 * r
     assert raw[start + 128 : start + 192] == bytes([(r - 1) % 8 + 1]) * 32 + bytes([(r - 2) % 8 + 11]) * 32
     assert raw[start + 192 : start + 256] == b"".join(bytes([s + (11 if s % 2 else 1)]) * 8 for s in range(8))
-    assert list(raw[start + 2560 : start + 2568].cast("I")) == [64, 56]
+    assert list(raw[start + 2560 : start + 2576].cast("I")) == [64 * rounds] * 2 + [56 * rounds] * 2
+    length = rounds * 4
+    assert raw[501032 : 501032 + length] == bytes([(r - 1) % 8 + 1]) * length
+    assert list(raw[501064:501072].cast("I")) == [sum(range(4, length + 1, 4))] * 2
     words = memoryview(out).cast("B").cast("I")
-    assert list(words[base + 3 * LARGE_ELEMENTS : base + 3 * LARGE_ELEMENTS + 6]) == [65536, 32768, 16384] * 2
+    assert (
+        list(words[base + 3 * LARGE_ELEMENTS : base + 3 * LARGE_ELEMENTS + 12])
+        == [65536 * rounds, 32768 * rounds, 16384 * rounds] * 4
+    )
     for i in range(20):
         off = i * 1024 + r * 8
         actual = out[off + 64 : off + 128].tolist()
@@ -90,6 +97,11 @@ def check_rank(r, out):
         else:
             assert actual == expected_output(i, r), (r, i)
         counters = list(words[off + 640 : off + 646])
+        # AllToAllV uses one pair. The six-rank AllReduce reserves its exact per-rank capacity.
+        count = 1 if i == 6 else 6
+        if i == 11 and r < 6:
+            count = (5, 5, 4, 4, 1, 1)[r]
+        assert counters[:count] == list(words[off + 640 + count : off + 640 + 2 * count]), (r, i, counters)
         children = (r & -r).bit_length() - 1 if r else 3
         stages = {
             0: [131] if r else [],
@@ -100,12 +112,12 @@ def check_rank(r, out):
             8: [64, 32, 16],
         }
         if i in stages:
-            assert counters == stages[i] + [0] * (6 - len(stages[i])), (r, i, counters)
+            assert counters == [n * rounds for n in stages[i]] + [0] * (6 - len(stages[i])), (r, i, counters)
         if i == 9:
-            assert counters == [128, 64, 32] * 2
+            assert counters == [128 * rounds, 64 * rounds, 32 * rounds] * 2
         if i in (5, 6):
             d = r if i == 6 else 0
-            assert counters[0] == 4 * sum((s + d) % 5 for s in range(8) if s != r)
+            assert counters[0] == rounds * 4 * sum((s + d) % 5 for s in range(8) if s != r)
 
 
 @pytest.mark.device_count(1)
@@ -114,8 +126,8 @@ def test_collective(st_platform, st_device_ids):
         st_platform, Path(__file__).parent, "orchestration.cpp", [D.INOUT] * 8, [("kernel.cpp", [D.INOUT])]
     )
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0])
-    worker.init()
     try:
+        worker.init()
         memory = worker.device_memory()
         args = TaskArgs()
         windows = []
@@ -125,32 +137,36 @@ def test_collective(st_platform, st_device_ids):
             data = rank_input(r)
             worker.copy_to(w, data)
             args.add_tensor(w.tensor(shapes=(WINDOW_FLOATS,), dtype=DataType.FLOAT32), TensorArgType.INOUT)
-        worker.run(worker.register(entry), args, CallConfig())
-        for r, w in enumerate(windows):
-            out = array("f", [0]) * WINDOW_FLOATS
-            worker.copy_from(out, w)
-            check_rank(r, out)
+        registration = worker.register(entry)
+        # Replay the same SRAM without a second upload. Each run retires before the next.
+        for rounds in (1, 2, 3):
+            worker.run(registration, args, CallConfig())
+            for r, w in enumerate(windows):
+                out = array("f", [0]) * WINDOW_FLOATS
+                worker.copy_from(out, w)
+                check_rank(r, out, rounds)
     finally:
         worker.close()
 
 
 @pytest.mark.device_count(4, aligned=True)
 @pytest.mark.usefixtures("shared_domain_profile")
-def test_domain_collectives(st_platform, st_device_ids):
+@pytest.mark.parametrize("kernel", ["kernel.cpp", "missing_sender.cpp"], ids=["normal", "missing-sender"])
+def test_domain_collectives(st_platform, st_device_ids, kernel, capfd):
     """Interleave physical Devices with identical Core IDs and asymmetric offsets."""
     devices = list(reversed(st_device_ids))
     worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
-    entry = worker.register(
-        build_callable(
-            st_platform,
-            Path(__file__).parent,
-            "domain.cpp",
-            [D.INOUT] * 2 + [D.SCALAR] * 4,
-            [("kernel.cpp", [D.INOUT])],
-        )
-    )
-    worker.init()
     try:
+        entry = worker.register(
+            build_callable(
+                st_platform,
+                Path(__file__).parent,
+                "domain.cpp",
+                [D.INOUT] * 2 + [D.SCALAR] * 4,
+                [(kernel, [D.INOUT])],
+            )
+        )
+        worker.init()
         # Both operators must reject an inconsistent order before processing any input.
         for operator in (hc_ffn, wo_input):
             with pytest.raises(ValueError, match="Worker device order"):
@@ -175,6 +191,11 @@ def test_domain_collectives(st_platform, st_device_ids):
             def launch(orch, _args, _config):
                 orch.submit_next_level_group(entry, bindings, CallConfig(), workers=list(range(4)))
 
+            if kernel == "missing_sender.cpp":
+                with pytest.raises(RuntimeError):
+                    worker.submit(launch).wait(timeout=60)
+                assert "WSE DMA counter wait timed out" in capfd.readouterr().err
+                return
             worker.submit(launch).wait(timeout=120)
             for r, w in enumerate(windows):
                 worker.copy_from(host, w)

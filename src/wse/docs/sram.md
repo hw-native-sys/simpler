@@ -339,11 +339,20 @@ wse::dma_wait_notify(args, ready);
 // Both payloads are now visible.
 ```
 
+`dma_subscribe(args, address, expect_cnt)` takes an absolute cumulative byte
+count. Subscribing again to the same threshold leaves the counter unchanged.
+The [collective library](collectives.md#resource-lifetime) maintains its own
+expected counts across rounds. For two rounds of 192 bytes it passes 192
+and then 384, even if some writes arrived before subscription.
+
 The nonblocking subscription holds a local counter address and an absolute
 threshold. `dma_test(args, ready)` uses an acquire load and returns true at
 `counter >= threshold`. `dma_wait_notify` checks the same condition before sleeping,
-so late subscribers also observe completion. Linux uses a process-private
-futex with periodic cancellation checks. Other hosts yield between checks.
+so late subscribers also observe completion. Linux uses a process-shared
+futex so a remote Device process can wake the receiver. Waiters recheck
+cancellation periodically. Other hosts yield between checks. For a task bound
+to a Group, an unsatisfied blocking wait fails after 15 seconds. The deadline
+starts at the wait and leaves nonblocking subscriptions and tests unaffected.
 Several PEs can wait on the same word. A subscription consumes no event slot
 and needs no release. It neither resets the counter nor reserves the buffer.
 Keep the counter and payloads alive through consumption. Prevent wraparound

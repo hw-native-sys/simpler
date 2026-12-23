@@ -400,10 +400,6 @@ extern "C" void kernel_entry(int64_t *args) {
     const unsigned rank = args[4], id = args[6], mask = args[7], pe = get_pe_id();
     operator_linx::invoke(args, [&] {
         auto group = wse::init_group(args, id);
-        // Clear only this PE's counters before any peer can pass the input barrier.
-        auto *notify = reinterpret_cast<uint32_t *>(arena + layout::NOTIFY) + layout::COUNTERS * pe;
-        for (unsigned i = 0; i < layout::COUNTERS; ++i)
-            notify[i] = 0;
         pipe_sync();
         // Every producer Device reaches this Group after its incoming tasks.
         group.sync();
@@ -428,12 +424,12 @@ extern "C" void kernel_entry(int64_t *args) {
             reinterpret_cast<BF *>(arena + layout::Z), work, statistics, reinterpret_cast<BF *>(arena + layout::NORM)
         );
         pipe_sync();
-        constexpr auto stride = layout::RANKS * (sizeof(uint32_t) + sizeof(wse::CollectiveBuffer));
-        static_assert(layout::TABLE + 4 * stride == layout::PARTIAL);
-        const auto *ranks = reinterpret_cast<const std::array<uint32_t, 80> *>(arena + layout::TABLE + pe * stride);
-        const auto *buffers = reinterpret_cast<const std::array<wse::CollectiveBuffer, 80> *>(ranks + 1);
+        constexpr auto stride = layout::TABLE_STRIDE;
+        const auto *ranks =
+            reinterpret_cast<const std::array<uint32_t, layout::RANKS> *>(arena + layout::TABLE + pe * stride);
+        const auto *buffers = reinterpret_cast<const std::array<wse::CollectiveBuffer, layout::RANKS> *>(ranks + 1);
         // Keep FP64 accumulation across ranks and round once before normalization.
-        constexpr unsigned count = 2 * kStatSlots;
+        static_assert(2 * kStatSlots * sizeof(double) == layout::PAYLOAD);
         auto *partial = reinterpret_cast<double *>(arena + layout::PARTIAL);
         auto *total = reinterpret_cast<double *>(arena + layout::TOTAL);
         for (unsigned row = 2 * pe; row < 2 * pe + 2; ++row) {
@@ -446,7 +442,7 @@ extern "C" void kernel_entry(int64_t *args) {
             TSTORE(dst, wide);
         }
         wse::allreduce<double>(
-            args, wse::GroupRanks<80>{group, *ranks}, *buffers, count * sizeof(double), wse::ReduceOp::SUM
+            args, wse::GroupRanks<layout::RANKS>{group, *ranks}, *buffers, layout::PAYLOAD, wse::ReduceOp::SUM
         );
         for (unsigned row = 2 * pe; row < 2 * pe + 2; ++row) {
             GlobalRow<double, kStatSlots> src(total + row * kStatSlots);

@@ -27,7 +27,8 @@ The coefficients, scale, bias and Fn inputs are cast to FP32 before encoding.
 Before launch each rank receives its packed Fn, scales, bias, 64 gamma values,
 Host activation shards and four Host tables of 2,880 bytes each. Each table
 contains 80 parent PE ranks and 80 complete buffer records. The frame reserves
-62,016 bytes plus 4,096 bytes for residual, 1,024 for attention and 768 for
+62,208 bytes, including 448 bytes for counters, cumulative targets and padding,
+plus 4,096 bytes for residual, 1,024 for attention and 768 for
 coefficients when supplied by the Host or a remote producer. Local resident
 inputs use their original allocations. Each Device launches 20 Blocks.
 Each owner reads its remote inputs before computing. Each PE reduces

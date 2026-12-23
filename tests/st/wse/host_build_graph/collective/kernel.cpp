@@ -52,9 +52,36 @@ static void check_sparse(const int64_t *args, const wse::Group &group) {
     wse::alltoallv(args, group, sends, 2, receive);
     for (auto &b : sparse) {
         b.dst_offset += 64;
-        b.notify_offset += 4;
+        b.notify_offset += wse::collective_counter_bytes(1);
+        b.counter_count = 1;
     }
     wse::allgatherv(args, group, sparse, gather_blocks);
+}
+
+// Each completed invocation sends a longer prefix on the same channel.
+static void check_replay(const int64_t *args, const wse::Group &group) {
+    const auto rank = group.rank();
+    const auto &window = wse::detail::rank_window(args, group, rank);
+    constexpr uint32_t src = 501000, dst = 501032, state = 501064;
+    auto &length = *reinterpret_cast<uint32_t *>(window.base + state + 8);
+    length += 4;
+    const wse::AllToAllVSend send{(rank + 1) % 8, src, dst, length, state};
+    auto overlap = send;
+    overlap.dst_offset = state + 4;  // Only the software target overlaps.
+    expect_invalid([&] {
+        wse::alltoallv(args, group, &overlap, 1, {state, length});
+    });
+    wse::alltoallv(args, group, &send, 1, {state, length});
+
+    // An exhausted channel must reject the next target without wrapping it.
+    auto *exhausted = reinterpret_cast<uint32_t *>(window.base + state + 16);
+    exhausted[0] = exhausted[1] = UINT32_MAX;
+    try {
+        wse::alltoallv(args, group, nullptr, 0, {state + 16, 1});
+    } catch (const std::out_of_range &) {
+        if (exhausted[1] == UINT32_MAX) return;
+    }
+    throw std::logic_error("Collective threshold wrapped");
 }
 
 static void check_busy_pe(const int64_t *args, const wse::Group &group) {
@@ -80,6 +107,7 @@ extern "C" void kernel_entry(int64_t *args) {
     auto group = wse::init_group(args, 0);
     check_busy_pe(args, group);
     check_sparse(args, group);
+    check_replay(args, group);
     const auto rank = group.rank();
     std::array<wse::AllToAllVSend, 8> sends{};
     unsigned count = 0, incoming = 0;
