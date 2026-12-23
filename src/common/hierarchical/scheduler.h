@@ -214,6 +214,8 @@ private:
     std::optional<ReservationStallEpisode> reservation_stall_episode_;
 
     void run();
+    // Caller holds loop_mu_ for the entire drain to keep task slots live.
+    uint64_t drain_completions();
     void on_task_complete(const WorkerCompletion &completion);
     void poison_task(TaskSlot slot, const std::string &root_message);
 
