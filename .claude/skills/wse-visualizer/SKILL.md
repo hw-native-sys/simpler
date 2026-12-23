@@ -1,6 +1,6 @@
 ---
 name: wse-visualizer
-description: Build a standalone interactive HTML report of a Simpler WSE layer from deployment source and matching wsesim captures. Use for WSE operator dependencies, tensor flow, per-Device task graphs, physical Core placement, calendar swimlanes, task wait origins, PE counter retries, cross-Core transfers or reproducing L1_SWA-PR3778.html. For hardware-independent tensor math use compute-graph.
+description: Build a standalone interactive HTML report of a Simpler WSE layer from deployment source and matching wsesim captures. Use for WSE operator dependencies, tensor flow, per-Device task graphs, physical Core placement, Block roles, in-kernel communication, calendar swimlanes, task wait origins, PE counter retries, cross-Core transfers or reproducing L1_SWA-PR3778.html. For hardware-independent tensor math use compute-graph.
 ---
 
 # WSE visualizer
@@ -8,13 +8,27 @@ description: Build a standalone interactive HTML report of a Simpler WSE layer f
 Explain three questions separately. Which tensors cross an operator boundary?
 Which tasks must finish before another can run? Which physical Cores provide each slice?
 
-For **task lanes and runtime waits**, follow [the offline task lane
-guide](references/task-lanes.md). Use the [generic renderer](scripts/task_lanes.py)
-to compare planned ticks with measured execution, trace direct predecessor
-checks to Blocks and PEs, and distinguish call, Core reuse, inferred tensor
-dependencies and verified data handoffs. Start without annotations and add
-source evidence for the selected layer. Use the task lane guide's output
-checks for this mode. The instructions below cover the layer and transfer report.
+Default to **one offline report per dispatch**. Follow the
+[renderer and annotation contract](references/task-lanes.md). Run
+[scripts/task_lanes.py](scripts/task_lanes.py) on the capture first, then
+derive a separate spec from the matching source and render again. Keep
+case-specific extraction scripts and specs beside the output. Reuse them
+only after checking the revision, placement, inputs and launch order.
+
+1. Lead with tensor flow. On a Task click distinguish declared calls,
+   verified tensor handoffs, Core reuse and automatic dependency sources.
+   Show the real direct waits even when another path exists.
+2. Keep planned and measured Core lanes in a second section. Explain D
+   (logical Device), T (Task), K (kernel), B (Block), C (physical Core)
+   and PE. Key launches by Device and Task, then Block. Resolve placement
+   before describing a Core. For each distinct role follow reads, compute,
+   synchronization and outputs through deployment and Kernel branches.
+   Populate block evidence. Label unknowns. Check at least a receiving and
+   a non-receiving Block where applicable. Include concise diagnostics.
+3. Link transfers to physical receiver and source grids. Distinguish
+   traffic across tasks from communication within a task.
+4. Finish with simulation and source evidence. Deliver links to the
+   HTML and trace with the exact evidence level and remaining gaps.
 
 For the complete, runnable **L1_SWA-PR3778** example, follow
 [the capture and replay recipe](references/l1-swa.md). It includes an offline
@@ -57,15 +71,6 @@ renderer and acceptance values. It needs no previously generated report.
    Classify source/destination pairs as same Core, other Core on the same Device,
    or another Device. Separate pure synchronization participants. Identify which
    transfers the estimate excludes and label all inferred payloads as logical bytes.
-
-For a new case, use [capture.py](scripts/capture.py) for runs matching its
-single-dispatch schema. `read_run(Path(case_dir))` returns evidence and per-rank
-task records, ordered owners, direct edges and reduced edges. Adapt a **scratch
-copy** of [the layer adapter](scripts/l1_swa.py) and [HTML template](assets/report.html)
-outside the skill. Rebuild the node registry, flow, receiver equations, layout,
-links, legends and evidence checks for the target. Keep task IDs as keys when
-kernel IDs repeat. The L1 adapter assumes one launch per kernel per rank and
-the default L1 layout. Re-derive these assumptions before changing revisions.
 
 ## Render and verify
 

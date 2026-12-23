@@ -90,13 +90,55 @@ per-Device overrides of `default`.
   `source` URL and an optional `deployment` URL. Keep inferred routes
   separate from measured traffic. Review annotation text before sharing.
 
+## Bind internal execution to the selected Block
+
+Use task-level `steps` (short ordered operations), `stage` (explanation)
+and `sync_only` (physical Device ID to list of verified sync-only Core
+IDs). For nonuniform kernels derive top-level `blocks` from the actual
+role assignment. Index by **physical Device ID → local Task ID → Block
+ID**, then verify `core` against the calendar. Do not equate Block, Core,
+collective rank or lane. Use Task IDs even for repeated Kernel IDs.
+
+```json
+{
+  "blocks": {
+    "7": {
+      "1": {
+        "0": {
+          "kernels": [8], "core": 0,
+          "name": "Receiver lane 2",
+          "steps": "Fetch → Quantize → Publish",
+          "cards": [
+            ["Input shard and source endpoint"],
+            ["Operations, PE partition and barriers"],
+            ["Output bytes and consumer read method"]
+          ],
+          "note": "Distinguish in-kernel synchronization from sync_start.",
+          "refs": [["Kernel", "https://example.org/revision/kernel.cpp#L42"]]
+        }
+      }
+    }
+  }
+}
+```
+
+Pin refs to real source. Derive roles from deploy arguments and actual
+branch guards. Record which stages are skipped. For each input identify
+producer, same-Core reuse or remote pull, source Device/Core ranges,
+shape, dtype and valid bytes. Trace intra-task forwarding separately.
+For each output follow the next reader, including partial counts,
+quantization scales and side outputs. Never infer broadcast from a
+barrier or a common address alone. Distinguish participation in an
+AllReduce from consuming the result. If roles change across Core IDs,
+generate one entry per Block, checking source counts and placement
+against the capture. Keep raw task annotations when evidence is missing.
+
 ## Interpret the report
 
-1. Start in the combined graph. Solid arrows show direct Task waits.
-   Dashed arrows show verified handoffs without a direct wait. Inspect
-   the indirect path and verify remote synchronization separately.
-   Missing annotations leave the data relationship unknown.
-2. Filter the full table by origin. Each Task pair has one wait with
+1. Start in tensor flow. With no annotated inputs the report opens in
+   direct waits. Click a node to compare handoffs and direct waits.
+   Check any indirect wait path. Missing annotations leave data unknown.
+2. Use the edge tags in both views. Each Task pair has one wait with
    all observed sources. `explicit` can match both call and Core reuse.
    Count additional reuse against declared calls. Count automatic
    `creator` and `tensormap` additions against all explicit pairs.
@@ -114,9 +156,42 @@ per-Device overrides of `default`.
    and double-click to reset. Jump to the longest PE waits. Purple marks
    predecessor waits and gold marks synchronized startup. Bands show
    unions across PEs. Check the first value, target and retries per PE.
+   Wait totals cover all predecessors. Do not assign that time to a single edge.
    Investigate storage reuse, synchronization scope and placement before
    proposing to split a Task. Recheck correctness and measure end-to-end
    time for any proposed schedule.
 
 Run the offline tests from the repository root with
 `python3 -B -m unittest discover -s .claude/skills/wse-visualizer/scripts`.
+
+## Whole-layer views and transfer roles
+
+The report shares one Task selection across the full DAG, direct wait
+matrix and lanes. Deep link with `?d=0&t=1&b=0#inside` using logical
+Device index, Task ID and Block ID. The DAG layout follows data branches.
+Read the calendar for execution order. Open the map from Task details to check its receiver. When a Block has no
+matching transfer entry, check the receiver label before drawing conclusions.
+
+Use optional top-level `subtitle`, `links` (label and URL), task `kind`
+(`compute` or `communication`) and input `shape` for source context.
+Add `transfers` when a layer adapter can verify receiver and source roles.
+Each item has a receiver Task ID, label, optional rule, bytes per shard
+and rows of [role label, destination, sources]. Endpoints use logical rank
+and physical Core. Repeat a source for every distinct logical read.
+For example, a 16-byte local read and a 16-byte peer read produce one
+32-byte receiver role.
+
+```json
+{
+  "transfers": [
+    {"task": "1", "label": "X", "size": 16,
+     "rows": [["Lane 0", [0, 0], [[0, 0], [1, 2]]]]}
+  ]
+}
+```
+
+This route format requires a matching Task ID across ranks and one Block
+on each receiving Core for that Task. Omit routes when these assumptions
+do not hold. The source adapter must verify slice sizes, physical owners
+and actual read conditions. The renderer checks the receiver placement
+and source bounds and derives locality totals and the Device matrix.

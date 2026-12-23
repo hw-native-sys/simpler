@@ -91,7 +91,15 @@ def timing(doc, tasks, relations, zero):
         require(i in tasks and type(x["target"]) is int and type(x["value"]) is int, "Invalid completion")
         require(owners.setdefault(x["offset"], (i, x["target"])) == (i, x["target"]), "Ambiguous completion word")
         require(
-            type(x["core_id"]) is int and type(x["pe_id"]) is int and type(x.get("block_idx", 0)) is int,
+            type(x["core_id"]) is int
+            and type(x["pe_id"]) is int
+            and type(x.get("block_idx", 0)) is int
+            and any(
+                q["c"] == x["core_id"]
+                and str(x["pe_id"]) in q["pe"]
+                and ("block_idx" not in x or x["block_idx"] == q["b"])
+                for q in tasks[i]["blocks"]
+            ),
             "Invalid completion location",
         )
         if x["value"] == x["target"]:
@@ -171,6 +179,7 @@ def analyze(folder, spec, device):
     tasks = annotated_tasks(raw, info)
     actual, dep = dependencies(doc, raw, tasks)
     zero = placement(meta, cal, doc, tasks)
+    attach_roles(tasks, spec.get("blocks", {}).get(str(device), {}))
     relations, reach, creach = classify(desc, tasks, actual, dep)
     timing(doc, tasks, relations, zero)
     known = all("call" in info.get(i, {}) for i in tasks)
@@ -189,6 +198,43 @@ def analyze(folder, spec, device):
     )
     rank["findings"] = summarize(rank)
     return rank
+
+
+def attach_roles(tasks, roles):
+    """Validate optional per-device execution notes against the actual launch."""
+    for task_id, entries in roles.items():
+        require(task_id in tasks and isinstance(entries, dict), f"Unknown role task T{task_id}")
+        task = tasks[task_id]
+        for key, note in entries.items():
+            where = f"T{task_id} B{key}"
+            require(key.isdecimal() and str(int(key)) == key and int(key) < len(task["blocks"]), where)
+            block = task["blocks"][int(key)]
+            require(
+                isinstance(note, dict)
+                and note.get("kernels") == task["k"]
+                and type(note.get("core")) is int
+                and note["core"] == block["c"],
+                f"Role placement or kernel mismatch at {where}",
+            )
+            cards = note.get("cards")
+            refs = note.get("refs")
+            require(
+                all(isinstance(note.get(k), str) and note[k].strip() for k in ("name", "steps", "note"))
+                and isinstance(cards, list)
+                and len(cards) == 3
+                and all(isinstance(card, list) and card and all(isinstance(v, str) for v in card) for card in cards)
+                and isinstance(refs, list)
+                and refs
+                and all(
+                    isinstance(ref, list)
+                    and len(ref) == 2
+                    and all(isinstance(v, str) and v for v in ref)
+                    and ref[1].startswith(("https://", "http://"))
+                    for ref in refs
+                ),
+                f"Invalid role evidence at {where}",
+            )
+            block["explain"] = note
 
 
 def annotated_tasks(raw, info):
@@ -366,10 +412,47 @@ def classify(desc, tasks, actual, dep):
     return relations, reach, creach
 
 
+def transfers(spec, ranks):
+    """Resolve receiver roles to rank-local Blocks and compute logical byte totals."""
+    result = []
+    count = len(ranks)
+    tasks = [{t["id"]: t for t in rank["tasks"]} for rank in ranks]
+    for item in spec.get("transfers", []):
+        size = item["size"]
+        require(type(size) is int and size > 0 and item["rows"], "Empty transfer")
+        split = [0, 0, 0]
+        matrix = [[0] * count for _ in ranks]
+        rows = []
+        task = str(item["task"])
+        require(all(task in rank for rank in tasks), "Route requires matching local Task IDs")
+        for name, (d, c), sources in item["rows"]:
+            require(0 <= d < count and sources, "Invalid transfer endpoint")
+            matches = [q["b"] for q in tasks[d][task]["blocks"] if q["c"] == c]
+            require(len(matches) == 1, "Expected one receiver Block per Core for this route")
+            for src, core in sources:
+                require(0 <= src < count and 0 <= core < ranks[src]["cores"], "Invalid source Core")
+                matrix[src][d] += size
+                split[2 if src != d else int(core != c)] += size
+            rows.append([name, [d, c], sources, matches[0]])
+        result.append(
+            dict(
+                task=task,
+                label=item["label"],
+                rule=item.get("rule", ""),
+                size=size,
+                rows=rows,
+                split=split,
+                matrix=matrix,
+            )
+        )
+    return result
+
+
 def render(folder, spec, out):
     if (folder / "deps.json").is_file():
         ranks = [analyze(folder, spec, read(folder / "wse_sram.json")["device_id"])]
         checks = None
+        summary = {}
     else:
         evidence, directories = checked_dispatch(folder)
         ranks = []
@@ -383,10 +466,31 @@ def render(folder, spec, out):
             "Run totals differ",
         )
         checks = len(evidence["checks"])
-    data = dict(title=spec.get("title", "WSE"), version=spec.get("version", ""), ranks=ranks, checks=checks)
+        fields = (
+            "runs next_level host_submissions completion_waits tasks blocks dispatches "
+            "communication compute directory bind copy"
+        )
+        summary = {key: int(evidence[key]) for key in fields.split() if key in evidence}
+    require(
+        set(spec.get("blocks", {})) <= {str(rank["device"]) for rank in ranks},
+        "Unknown role device",
+    )
+    data = dict(
+        title=spec.get("title", "WSE"),
+        version=spec.get("version", ""),
+        ranks=ranks,
+        checks=checks,
+        summary=summary,
+        transfers=transfers(spec, ranks),
+        links=spec.get("links", []),
+        subtitle=spec.get("subtitle", ""),
+    )
     result = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("<", r"\u003c")
     template = Path(__file__).resolve().parents[1] / "assets/task_lanes.html"
-    html = template.read_text(encoding="utf-8").replace("__PAYLOAD__", result)
+    html = template.read_text(encoding="utf-8")
+    for ext in ("css", "js"):
+        html = html.replace(f"__LAYER_{ext.upper()}__", template.with_name(f"layer.{ext}").read_text(encoding="utf-8"))
+    html = html.replace("__PAYLOAD__", result)
     out.mkdir(parents=True, exist_ok=True)
     require(not (out / "trace.json").exists() and not (out / "index.html").exists(), "Output exists")
     for name, content in [("trace.json", result), ("index.html", html)]:

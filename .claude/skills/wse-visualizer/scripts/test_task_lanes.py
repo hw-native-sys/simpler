@@ -13,6 +13,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 from capture import read
 from task_lanes import render
@@ -25,7 +26,7 @@ class TaskLanesTest(unittest.TestCase):
         self.folder = Path(work.name) / "d0"
         self.folder.mkdir()
         self.output = self.folder.parent / "out"
-        self.spec = {
+        self.spec: dict[str, Any] = {
             "default": {
                 "composition_order": [0, 1],
                 "tasks": {
@@ -68,6 +69,28 @@ class TaskLanesTest(unittest.TestCase):
     def write(self, name, value):
         (self.folder / f"{name}.json").write_text(json.dumps(value))
 
+    def test_role_for_repeated_kernel(self):
+        note = {
+            "core": 0,
+            "kernels": [8],
+            "name": "Receiver",
+            "steps": "Gather",
+            "cards": [["Input"], ["Compute"], ["Output"]],
+            "note": "One PE",
+            "refs": [["Kernel", "https://example.org/src"]],
+        }
+        self.spec["blocks"] = {"7": {"1": {"0": note}}}
+        for key, bad in (("core", 1), ("kernels", [9]), ("refs", []), ("cards", [[]])):
+            old = note[key]
+            note[key] = bad
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                render(self.folder, self.spec, self.output)
+            note[key] = old
+        render(self.folder, self.spec, self.output)
+        a, b = read(self.output / "trace.json")["ranks"][0]["tasks"]
+        self.assertNotIn("explain", a["blocks"][0])
+        self.assertEqual(b["blocks"][0]["explain"], note)
+
     def test_one_wait_for_overlapping_sources(self):
         render(self.folder, self.spec, self.output)
         (rank,) = read(self.output / "trace.json")["ranks"]
@@ -103,6 +126,22 @@ class TaskLanesTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     render(self.folder, {}, self.output)
 
+    def test_completion_coordinates_must_match_placement(self):
+        records = self.trace["calendar_sync"]
+        for field in ("block_idx", "core_id", "pe_id"):
+            with self.subTest(field=field):
+                bad = dict(records[1], **{field: 1})
+                self.write("chip_swimlane_records", {**self.trace, "calendar_sync": [records[0], bad, records[2]]})
+                with self.assertRaisesRegex(ValueError, "completion location"):
+                    render(self.folder, {}, self.output / field)
+
+    def test_completion_without_block_id(self):
+        del self.trace["calendar_sync"][1]["block_idx"]
+        self.write("chip_swimlane_records", self.trace)
+        render(self.folder, {}, self.output)
+        (rank,) = read(self.output / "trace.json")["ranks"]
+        self.assertEqual(rank["edges"][0]["pub"], [0, None, 0, 5])
+
     def test_unannotated_single_pe(self):
         self.trace["metadata"]["pes_per_core"] = 4
         self.calendar["pes"][0].extend([[], [], []])
@@ -135,4 +174,19 @@ class TaskLanesTest(unittest.TestCase):
             entry["pe_count"] = 1
         self.write("chip_swimlane_records", self.trace)
         with self.assertRaisesRegex(ValueError, "[Pp]lacement"):
+            render(self.folder, self.spec, self.output)
+
+    def test_transfer_preserves_repeated_reads(self):
+        self.spec["transfers"] = [dict(task="1", label="Input", size=16, rows=[["role", [0, 0], [[0, 0], [0, 0]]]])]
+        render(self.folder, self.spec, self.output)
+        report = read(self.output / "trace.json")
+        (route,) = report["transfers"]
+        self.assertEqual(route["matrix"], [[32]])
+        self.assertEqual(route["split"], [32, 0, 0])
+        self.assertEqual(route["rows"][0][-1], 0)
+        self.assertNotIn("__LAYER_", (self.output / "index.html").read_text())
+
+    def test_invalid_receiver(self):
+        self.spec["transfers"] = [dict(task="1", label="Input", size=16, rows=[["role", [0, 2], [[0, 0]]]])]
+        with self.assertRaisesRegex(ValueError, "receiver Block"):
             render(self.folder, self.spec, self.output)
