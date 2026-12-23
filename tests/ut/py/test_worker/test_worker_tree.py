@@ -142,6 +142,13 @@ def test_sparse_tree_uses_the_declared_device_owners():
             assert not scheduler._use_default_l3_mpi
 
 
+def test_a5_hbg_mpi_tree_uses_root_calendar_policy():
+    spec = WorkerSpec(4, children=[WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])])
+    with Worker(spec, platform="a5sim", runtime="host_build_graph", transport="mpi", disable_pgo=True) as worker:
+        assert worker._owned_mpi_launch is not None
+        assert worker._owned_mpi_launch.topology.controller_disable_pgo
+
+
 def test_declared_trees_cannot_be_extended_or_attached():
     node = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
     with Worker(WorkerSpec(4, children=[node])) as parent, Worker(level=3) as child:
@@ -182,7 +189,7 @@ def test_sim_device_starts_alone_and_nested(level):
         ({"heap_ring_size": -1}, "heap_ring_size"),
         ({"heap_ring_size": 1 << 64}, "heap_ring_size"),
         ({"transport": "unsupported"}, "transport"),
-        ({"transport": "mpi", "platform": "a5sim", "runtime": "host_build_graph"}, "Direct MPI"),
+        ({"transport": "mpi", "platform": "a5sim", "runtime": "invalid"}, "Direct MPI"),
         ({"transport": "mpi", "platform": "a2a3sim", "comm_profile": "a3-fabric-v1"}, "comm_profile"),
         ({"transport": "mailbox", "platform": "a5sim", "comm_profile": "a5-fabric-v1"}, "comm_profile"),
         ({"transport": "mailbox", "mpi_python_executable": sys.executable}, "require MPI"),

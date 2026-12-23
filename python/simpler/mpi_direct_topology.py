@@ -27,9 +27,10 @@ from .worker_spec import WorkerTopology
 
 
 def supports_direct_mpi(platform: str, runtime: str) -> bool:
-    if platform in ("a5", "a5sim"):
-        return runtime == "tensormap_and_ringbuffer"
-    return platform in ("a2a3", "a2a3sim") and runtime in ("tensormap_and_ringbuffer", "host_build_graph")
+    return platform in ("a2a3", "a2a3sim", "a5", "a5sim") and runtime in (
+        "tensormap_and_ringbuffer",
+        "host_build_graph",
+    )
 
 
 def direct_mpi_comm_profile(platform: str, config: Mapping[str, Any] | None = None) -> str:
@@ -40,7 +41,7 @@ def direct_mpi_comm_profile(platform: str, config: Mapping[str, Any] | None = No
 
 
 def supports_mpi_l2_host_none(platform: str, runtime: str) -> bool:
-    return platform in ("a2a3", "a2a3sim") and runtime == "host_build_graph"
+    return runtime == "host_build_graph" and supports_direct_mpi(platform, runtime)
 
 
 def _normalize_device_ips(device_ips: Sequence[str | None] | None, count: int) -> tuple[str | None, ...]:
@@ -202,12 +203,18 @@ def _l4_controller_platform(default: str, child_platforms: set[str]) -> str:
     return platform
 
 
+def _l4_default_runtime(platform: str, runtime: str) -> str:
+    # A2/A3 deployments select HBG per child and otherwise use tensor-ring.
+    return runtime if platform in ("a5", "a5sim") else "tensormap_and_ringbuffer"
+
+
 def build_l4_mpi_topology(
     deployment: Mapping[str, Any],
     *,
     num_sub_workers: int = 0,
     subworkers: Sequence[tuple[int, str | None]] = (),
     platform: str | None = None,
+    runtime: str = "tensormap_and_ringbuffer",
 ) -> dict[str, Any]:
     """Convert a Worker deployment into a rank tree in child declaration order."""
     if not isinstance(deployment, Mapping) or deployment.keys() - {"controller_host", "children"}:
@@ -243,12 +250,9 @@ def build_l4_mpi_topology(
         child_platform = child.get("platform", default_platform)
         if platform and child_platform != platform:
             raise ValueError("L4 deployment children must match the parent platform")
-        runtime = child.get("runtime", "tensormap_and_ringbuffer")
-        if not supports_direct_mpi(child_platform, runtime):
-            raise ValueError(
-                "automatic L4 launch requires A2/A3 with a tensor-map or host-built graph runtime "
-                "or A5 with tensormap_and_ringbuffer"
-            )
+        child_runtime = child.get("runtime", _l4_default_runtime(child_platform, runtime))
+        if not supports_direct_mpi(child_platform, child_runtime):
+            raise ValueError(f"unsupported Direct MPI platform {child_platform!r} with runtime {child_runtime!r}")
         if role == "subworker":
             if child.keys() - {"role", "host", "platform"}:
                 raise ValueError("a Host subworker cannot own devices or children")
@@ -271,7 +275,7 @@ def build_l4_mpi_topology(
                 "worker_id": worker_id,
                 "host": host,
                 "platform": child_platform,
-                "runtime": runtime,
+                "runtime": child_runtime,
                 "device_ids": list(devices),
                 "comm_profile": direct_mpi_comm_profile(child_platform),
             }
@@ -290,6 +294,8 @@ def build_l4_mpi_topology(
         {
             "controller_host": root,
             "controller_platform": controller_platform,
+            "controller_runtime": _l4_default_runtime(controller_platform, runtime),
+            "controller_comm_profile": direct_mpi_comm_profile(controller_platform),
             "executor_ranks": executors,
             "num_sub_workers": _subworker_count(num_sub_workers),
         },
@@ -393,6 +399,7 @@ def mpi_deployment(plan: WorkerPlan) -> dict[str, Any]:
         "controller_name": root.name,
         "controller_platform": platform,
         "controller_runtime": settings["runtime"],
+        "controller_disable_pgo": settings.get("disable_pgo", False),
         "controller_comm_profile": settings["comm_profile"],
         "heap_ring_size": settings.get("heap_ring_size"),
         "collect_across_runs": settings["collect_across_runs"],
@@ -457,8 +464,8 @@ class MpiDirectExecutorSpec:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MpiDirectExecutorSpec:
-        if "enable_sdma" in data:
-            raise ValueError("executor no longer accepts enable_sdma")
+        if unsupported := data.keys() & {"enable_sdma", "disable_pgo"}:
+            raise ValueError(f"executor does not accept {min(unsupported)}")
         for field in ("device_ips", "subworker_ips", "subworker_ids"):
             if field in data:
                 raise ValueError(
@@ -569,6 +576,7 @@ class MpiDirectTopology:
     controller_name: str | None = None
     heap_ring_size: int | None = None
     collect_across_runs: bool = False
+    controller_disable_pgo: bool = False
 
     @property
     def effective_health_timeout_s(self) -> float:
@@ -665,6 +673,7 @@ class MpiDirectTopology:
             collect_across_runs=data.get("collect_across_runs", False),
             controller_host=str(data.get("controller_host", "localhost")),
             controller_level=int(data.get("controller_level", 4)),
+            controller_disable_pgo=data.get("controller_disable_pgo", False),
             controller_platform=str(data.get("controller_platform", "")),
             controller_runtime=str(data.get("controller_runtime", "tensormap_and_ringbuffer")),
             controller_comm_profile=str(data.get("controller_comm_profile", "sim")),
@@ -709,6 +718,17 @@ class MpiDirectTopology:
         if [spec.rank for spec in self.executors] != list(range(1, self.world_size)):
             raise ValueError("executor ranks must be dense and ordered from 1 to world_size-1")
         self._validate_worker_tree()
+        if type(self.controller_disable_pgo) is not bool:
+            raise ValueError("controller_disable_pgo must be a boolean")
+        if self.controller_disable_pgo and (
+            self.controller_platform not in ("a5", "a5sim")
+            or self.controller_runtime != "host_build_graph"
+            or any(
+                spec.level and (spec.platform != self.controller_platform or spec.runtime != self.controller_runtime)
+                for spec in self.executors
+            )
+        ):
+            raise ValueError("controller_disable_pgo requires an A5 host_build_graph tree")
         all_global_ranks = [rank for spec in self.executors for rank in spec.global_device_ranks]
         if len(set(all_global_ranks)) != len(all_global_ranks):
             raise ValueError("global_device_ranks must be unique across all executors")

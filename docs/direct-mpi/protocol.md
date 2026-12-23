@@ -397,7 +397,7 @@ Rules:
   that bits 2–3 carry `TensorTransfer` (`NONE` or `H2D`) and bits 4–6 carry
   `TensorArgType`. The receiving L3 advertises this support in HELLO and
   restores both values before invoking its orchestration.
-  A Direct MPI A2/A3 `host_build_graph` L2 also accepts this metadata with
+  A Direct MPI `host_build_graph` L2 on A2/A3 or A5 also accepts this metadata with
   `NONE` so its Host graph can read a staged control tensor. The CHIP
   signature supplies the copy direction and the corresponding wire tag.
   TMR device orchestration requires an uploaded or mapped view.

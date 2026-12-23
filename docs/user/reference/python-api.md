@@ -60,7 +60,7 @@ The recognized placement and configuration keys are:
 | `device_ids` | L3+ | one chip child process per entry |
 | `device_ips` | L3 | optional host address for each entry in `device_ids` |
 | `comm_profile` | A5 Direct MPI, standalone L3 and L4 | Omit for automatic selection. An explicit value must match the platform, `"a5-fabric-v1"` on A5 hardware or `"sim"` on A5Sim. |
-| `l2_transport` | standalone L3 | `"mailbox"` or `"mpi"`. On Linux, A2/A3 device workers default to MPI for both runtimes, and CPU-only workers default to MPI when an A2/A3 platform is explicit. A5 and A5Sim default to mailbox. To use Direct MPI on A5 or A5Sim, select `tensormap_and_ringbuffer` and set `l2_transport="mpi"` or supply `device_ips` or `subworker_ips`. |
+| `l2_transport` | standalone L3 | `"mailbox"` or `"mpi"`. On Linux, A2/A3 device workers default to MPI for both runtimes, and CPU-only workers default to MPI when an A2/A3 platform is explicit. A5 and A5Sim default to mailbox. To use Direct MPI on A5 or A5Sim, select `tensormap_and_ringbuffer` or `host_build_graph` and set `l2_transport="mpi"` or supply `device_ips` or `subworker_ips`. |
 | `subworker_ids` | L3, L4 | nonempty list of distinct non-negative integer IDs for this parent's Python SubWorkers |
 | `subworker_ips` | L3 and L4 | optional Direct MPI placement, one IPv4 address or `None` per explicit SubWorker ID |
 | `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
@@ -133,8 +133,8 @@ application-restart rules above also apply to CPU-only MPI pools.
 
 For explicit host placement, pair each ID with an entry in `subworker_ips`.
 A standalone L3 can do this with or without devices, including on `a5` and
-`a5sim` with `tensormap_and_ringbuffer`. It cannot combine the address list
-with `l2_transport="mailbox"`.
+`a5sim` with `tensormap_and_ringbuffer` or `host_build_graph`. The address
+list selects Direct MPI and cannot be combined with `l2_transport="mailbox"`.
 
 ```python
 worker = Worker(
@@ -202,15 +202,24 @@ support. Call the first MPI Worker's `init()` on the application main thread.
 Use a reachable controller address for a multi-host job.
 
 On `a5` and `a5sim`, Direct MPI supports L3 and L2 compute workers with
-`tensormap_and_ringbuffer`. Set the platform on the L4 to apply it to every
-child, or specify the same platform on all children. Each L3 owns the L2s in
-its `device_ids` list. A `None` entry in `device_ips` places that L2 on the
+`tensormap_and_ringbuffer` or `host_build_graph`. Set the platform on the L4 to
+apply it to every child, or specify the same platform on all children.
+An A5 L3 inherits the L4 runtime unless its deployment specifies one.
+L4 registers each `ChipCallable` across all device-owning children. These
+children must use the same runtime for registration. Use the same Simpler
+build on every host. A nested `deployment` uses the default Calendar PGO
+policy. With `WorkerSpec`, set the policy once at the root for the entire tree.
+Supply `CallConfig.outer_calendar_hash` on chip submissions when caching is enabled.
+
+Each L3 owns the L2s in its `device_ids` list. A `None` entry in `device_ips` places that L2 on the
 L3's own host. Device numbers are local to a host, so two hosts can both
 use device 0. A5 hardware can run these tasks without a global communication
 domain. Both the L4 controller and each L3 can run local and remote Python
 SubWorkers. Set `subworker_ids` and `subworker_ips` on the parent that
 calls `submit_sub`. An incompatible `comm_profile` raises `ValueError` during
 Worker construction, including when L4 infers its platform from its children.
+See the [A5 HBG example](../../../examples/workers/l4/direct_mpi_tasks/README.md#a5-host-build-graph)
+for a nested deployment with Host control tensors.
 
 On real A5 devices in one superpod, Direct MPI maps [global Device
 windows](../../comm-domain.md) with Fabric V2. Local A5 mailbox domains

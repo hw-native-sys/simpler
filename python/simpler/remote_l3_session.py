@@ -1279,6 +1279,11 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     """
     session_id = int(manifest["session_id"])
     worker_id = int(manifest["worker_id"])
+    label = f"remote worker_id={worker_id}"
+    if "mpi_worker_path" in manifest:
+        label += f" path={manifest['mpi_worker_path']}"
+        if inner_worker.level == 2 and manifest.get("device_ids"):
+            label += f" device={manifest['device_ids'][0]}"
     dispatch_registry: dict[bytes, Callable[..., Any]] = dict(manifest_dispatch_registry or {})
     prepared_dispatcher: dict[bytes, Callable[..., Any]] = {}
     prepared_inner: dict[tuple[CallableKind, bytes], Any] = {}
@@ -1649,7 +1654,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             code = L3_CHILD_DRAINING
         elif isinstance(exc, ParentTaskCancelled):
             return encode_completion(header.sequence, 108, str(exc))
-        context = f"remote worker_id={worker_id} sequence={header.sequence}"
+        context = f"{label} sequence={header.sequence}"
         if task_token is not None:
             context += f" token={task_token}"
         if isinstance(prepared, _PreparedTask):
@@ -2348,7 +2353,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         control_name,
                         control_version,
                         error_code,
-                        _format_remote_error(f"remote worker_id={worker_id} control sequence={header.sequence}", exc),
+                        _format_remote_error(f"{label} control sequence={header.sequence}", exc),
                     )
                 continue
             if header.frame_type not in (FrameType.TASK, FrameType.TASK_ACTIVATE):
