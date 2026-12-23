@@ -145,9 +145,9 @@ public:
         Referenced = 0,
         /** No reference left: contents may be overwritten and bytes released. */
         ProvenUnused = 1,
-        /** An ordinary release was attempted and the platform free failed. */
+        /** The backend failed or refused physical release. */
         ReleaseUnconfirmed = 2,
-        /** Last consumer unprovable: excluded from every release path. */
+        /** Unsafe to reuse or free individually after unproven use, a retained mapping, or a fatal device error. */
         Quarantined = 3,
     };
 
@@ -167,7 +167,7 @@ public:
         Freed = 0,
         /** Still mapped into this process: the bytes must not be freed at all. */
         StillMapped,
-        /** Unmapped, but the platform free failed: the bytes are still there. */
+        /** Unmapped, but physical release is unconfirmed or was refused. */
         FreeFailed,
     };
 
@@ -179,7 +179,7 @@ public:
      * having changed nothing.
      *
      * `release` unmaps before it frees and reports which of the three outcomes
-     * it reached, writing the platform code into `platform_rc` when it has one.
+     * it reached, writing the backend status into `platform_rc` on failure or refusal.
      * Anything but `Freed` leaves the allocation recorded on the backend side,
      * so this manager keeps charging for it rather than dropping the pointer or
      * reporting a release that did not happen.
@@ -676,18 +676,15 @@ public:
      * Attempt an ordinary release of every block no consumer references, and
      * classify the rest. Quarantined blocks are not touched.
      *
-     * @return the last non-zero platform release code, or 0
+     * @return the last non-zero backend release status, or 0
      */
     int release_unreferenced() {
         std::scoped_lock lk(mu_);
         int last_error = 0;
         for (Block &b : blocks_) {
             if (b.quarantined || !b.refs.empty() || b.prepared_references() || b.released || b.swept) continue;
-            // A release that already failed is not attempted again here. Its
-            // bytes keep their charge and its record keeps the failure, and
-            // the terminal sweep below still gets the one further attempt that
-            // can reach a proved outcome — trying again on this ordinary path
-            // would only add a second failure to the same block.
+            // Unconfirmed storage stays charged. Only the terminal sweep may
+            // retry it here, and a fatal device error rules out that retry.
             if (b.release_unconfirmed) continue;
             const int rc = apply_release_locked(b);
             if (rc != 0) last_error = rc;
@@ -727,7 +724,7 @@ public:
      * The caller must have this thread attached to the device, because the
      * backend release is a device call. Nothing here retries a failure.
      *
-     * @return the last platform code from a failed release, or 0
+     * @return the last backend status from a failed or refused release, or 0
      */
     int reclaim_obsolete(uint32_t staging_slot = 0, size_t staging_bytes = 0) {
         std::scoped_lock lk(mu_);
@@ -1123,7 +1120,7 @@ private:
      * Called with `mu_` held. The backend reports a disposition rather than
      * calling back here, so this stays non-reentrant.
      *
-     * @return the platform code when the bytes are still there, else 0
+     * @return the backend error or -1 for an unconfirmed release, otherwise 0
      */
     int apply_release_locked(Block &b) {
         int platform_rc = 0;
@@ -1151,7 +1148,7 @@ private:
             degrade_locked();
             return platform_rc != 0 ? platform_rc : -1;
         }
-        // Unmapped, but the platform kept the bytes: the charge stays and the
+        // Unmapped, but physical release is unconfirmed: the charge stays and the
         // block is never offered again. Not retried here.
         b.release_unconfirmed = true;
         b.release_rc = platform_rc;

@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstddef>
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -73,21 +74,20 @@
  *
  * **An unproven run's facts are permanent, and they belong to the allocation.** When a run ended
  * without its last consumer being proven finished, the device may still be reading those bytes and
- * may still be writing the ones it declared; no later event can prove otherwise. So the allocation
- * keeps both marks for the process's remaining life: `free` refuses from then on, and a host read
- * of those bytes is refused from then on. They sit on the allocation rather than on the run's
+ * may still be writing the ones it declared. The allocation keeps both marks until its device
+ * generation is retired by confirmed owner reset. Until then, `free` and host reads of unproven
+ * writes are refused. They sit on the allocation rather than on the run's
  * identity because the run is gone and its slot — and so its identity — is handed to the next run,
  * which must inherit neither its permissions nor its debts. In one sentence: every path that ends
  * a run unproven also poisons the lane, so what these marks actually guard is a `free` or a host
  * read arriving *after* that — the lane is gone, so the refusal has to live on the allocation.
  *
- * This table is not teardown's authority and makes no claim about it. What a retained reference
- * says is that *this* path must not release the allocation; what teardown then does with it — a
- * successful reset that ends the generation, a failed release it records, a quarantine — is
- * decided where those outcomes are known, not here.
+ * The runner consults permanent caller retention before choosing ordinary close or owner reset.
+ * The runner and allocator establish which physical storage has been retired; this table
+ * retires the corresponding caller registrations and references.
  *
- * Release holds this table's mutex before the allocator lock; release callbacks
- * must not reenter this table. Other operations call no external code under the lock.
+ * Release and retirement callbacks hold this table's mutex before taking the allocator lock.
+ * They must not reenter this table.
  */
 class CallerDeviceBuffers {
     struct Identity {
@@ -110,6 +110,7 @@ class CallerDeviceBuffers {
     struct Records {
         std::vector<uint64_t> bases;
         uint64_t active_alias{0};
+        bool external_borrow{false};
         Records() = default;
         Records(std::vector<uint64_t> values, uint64_t alias = 0) :
             bases(std::move(values)),
@@ -119,7 +120,8 @@ class CallerDeviceBuffers {
 public:
     enum class DomainReleaseStartStatus { Reserved, Busy, InvalidState };
 
-    // Compute borrows use pipeline-slot IDs; external buffer leases use the high-bit namespace.
+    // A bound context uses low IDs for pipeline slots and high IDs for external leases.
+    // An unbound context has no slots. Its borrows stay external across device binding.
     static constexpr uint64_t EXTERNAL_BORROW_MIN_ID = uint64_t{1} << 63;
 
     /** One span of a caller allocation a run names. */
@@ -185,7 +187,7 @@ public:
      *
      * @return true when every span resolved; false still requires release(identity, keep).
      */
-    bool borrow(uint64_t identity, const Span *spans, std::size_t count) {
+    bool borrow(uint64_t identity, const Span *spans, std::size_t count, bool unbound = false) {
         if (identity == 0) return false;
         std::scoped_lock lk(mu_);
         std::vector<uint64_t> taken;
@@ -202,7 +204,7 @@ public:
                 all_resolved = false;
             }
         }
-        replace_borrow_locked(identity, std::move(taken));
+        replace_borrow_locked(identity, std::move(taken), unbound);
         return all_resolved;
     }
 
@@ -213,8 +215,10 @@ public:
      * spans name mandatory communication views. A refusal leaves the previous loan intact.
      */
     template <typename DeviceSpan>
-    KernelBorrowStatus
-    borrow_kernel(uint64_t identity, const DeviceSpan *spans, std::size_t count, std::size_t application_count) {
+    KernelBorrowStatus borrow_kernel(
+        uint64_t identity, const DeviceSpan *spans, std::size_t count, std::size_t application_count,
+        bool unbound = false
+    ) {
         if (identity == 0 || application_count > count || (count != 0 && !spans))
             return KernelBorrowStatus::InvalidSpan;
         std::scoped_lock lk(mu_);
@@ -234,28 +238,34 @@ public:
                 return KernelBorrowStatus::Unavailable;
             taken.push_back(allocation.base);
         }
-        replace_borrow_locked(identity, std::move(taken));
+        replace_borrow_locked(identity, std::move(taken), unbound);
         return KernelBorrowStatus::Accepted;
     }
 
     /**
-     * Discharge everything `identity` established, or keep it for good.
+     * Discharge the borrow and declared writes, or retain them on the allocation.
      *
-     * Both facts are discharged, and independently: the borrow over the allocations this run
+     * An external lease owns no writes of a later pipeline slot with the same number.
+     * For a run, both facts are discharged independently: the borrow over the allocations this run
      * named, and its declaration of which of them it produces. A run can hold either without the
      * other — a declaration may be recorded without an admission borrow — and a slot holds
      * exactly one run at a time, so a later run under this
      * identity must inherit neither.
      *
-     * `keep` is for a run whose last consumer could not be proven finished. It does not merely
-     * delay the drop: each allocation is marked instead, so the release stays refused and the
-     * bytes this run had declared stay unreadable, because nothing later can establish what the
-     * device no longer holds or no longer writes. Marking is an update in place, so this call
-     * allocates nothing and cannot fail on a teardown path.
+     * With `keep`, the last device use is unproven. In-place marks prevent
+     * ordinary release and host reads of declared writes for the rest of this
+     * device generation. A confirmed Program owner reset invalidates the storage.
+     * Borrowed Kernel contexts cannot reset their owner's device.
      */
     void release(uint64_t identity, bool keep) {
         std::scoped_lock lk(mu_);
         release_locked(Identity(identity), keep);
+    }
+
+    /** Only the slot's own borrow and writes retire automatically. */
+    void release_slot(uint64_t identity) {
+        std::scoped_lock lk(mu_);
+        release_locked(Identity(identity), false, /*slot_only=*/true);
     }
 
     /** Keep the slot's current borrows and writes under the original run handle. */
@@ -267,7 +277,9 @@ public:
         const auto borrowed = borrows_.find(active_identity);
         const auto written = writes_.find(active_identity);
         Records retained_borrows(
-            borrowed == borrows_.end() ? std::vector<uint64_t>{} : borrowed->second.bases, active_identity
+            borrowed == borrows_.end() || borrowed->second.external_borrow ? std::vector<uint64_t>{} :
+                                                                             borrowed->second.bases,
+            active_identity
         );
         Records retained_writes(
             written == writes_.end() ? std::vector<uint64_t>{} : written->second.bases, active_identity
@@ -427,17 +439,18 @@ public:
         return count;
     }
 
-    /** Count original borrows at or above minimum_identity; zero includes retained references. */
-    std::size_t borrow_count(uint64_t minimum_identity = 0) const {
+    /** Count original borrows and detached references, or just external leases that prevent close. */
+    std::size_t borrow_count(bool external_only = false) const {
         std::scoped_lock lk(mu_);
         std::size_t count = 0;
         for (const auto &[key, records] : borrows_) {
-            if (key.active >= minimum_identity && !records.bases.empty() && records.active_alias == 0) ++count;
+            if (external_only && !records.external_borrow) continue;
+            if (!records.bases.empty() && records.active_alias == 0) ++count;
         }
         return count;
     }
 
-    /** How many allocations are retained for the process's remaining life. */
+    /** How many allocations carry a permanent retention mark. */
     std::size_t retained_count() const {
         std::scoped_lock lk(mu_);
         std::size_t count = 0;
@@ -445,6 +458,48 @@ public:
             if (entry.release_refused) ++count;
         }
         return count;
+    }
+
+    /** Whether a caller allocation must survive ordinary close. Domain owners retire separately. */
+    bool has_retained_caller_allocation() const {
+        std::scoped_lock lk(mu_);
+        for (const auto &entry : allocations_) {
+            if (!entry.second.domain_managed && entry.second.release_refused) return true;
+        }
+        return false;
+    }
+
+    /** Retire only caller storage the allocator has released or invalidated. */
+    template <typename StillTracked>
+    void retire_released_caller_allocations(StillTracked still_tracked) {
+        std::scoped_lock lk(mu_);
+        auto released = [&](uint64_t base) {
+            const auto entry = allocations_.find(base);
+            return entry != allocations_.end() && !entry->second.domain_managed &&
+                   !still_tracked(reinterpret_cast<void *>(base));
+        };
+        auto retire_references = [&](auto &records) {
+            for (auto it = records.begin(); it != records.end();) {
+                auto &bases = it->second.bases;
+                bases.erase(
+                    std::remove_if(
+                        bases.begin(), bases.end(),
+                        [&](uint64_t base) {
+                            return released(base);
+                        }
+                    ),
+                    bases.end()
+                );
+                if (bases.empty()) it = records.erase(it);
+                else ++it;
+            }
+        };
+        retire_references(borrows_);
+        retire_references(writes_);
+        for (auto it = allocations_.begin(); it != allocations_.end();) {
+            if (released(it->first)) it = allocations_.erase(it);
+            else ++it;
+        }
     }
 
     /** All registered storage extents. */
@@ -654,9 +709,14 @@ public:
     }
 
 private:
-    void release_locked(Identity identity, bool keep) {
-        const auto borrowed = borrows_.find(identity);
-        const auto written = writes_.find(identity);
+    void release_locked(Identity identity, bool keep, bool slot_only = false) {
+        auto borrowed = borrows_.find(identity);
+        auto written = writes_.find(identity);
+        // An external lease taken before binding can share a number with a later slot's writes.
+        if (borrowed != borrows_.end() && borrowed->second.external_borrow) {
+            if (slot_only) borrowed = borrows_.end();
+            else if (identity.active < EXTERNAL_BORROW_MIN_ID) written = writes_.end();
+        }
         if (keep) {
             if (borrowed != borrows_.end()) {
                 for (const uint64_t base : borrowed->second.bases)
@@ -676,11 +736,9 @@ private:
     /** One registered extent, its owner kind and facts that can outlive every run. */
     struct Entry {
         uint64_t bytes{0};
-        // The allocation may never be released: a run that could still reach it ended without its
-        // last consumer being proven finished.
+        // Ordinary release stays refused for this generation after unproven use.
         bool release_refused{false};
-        // Its bytes may never be read on the host: a run that had declared it produces them ended
-        // the same way, so nothing can establish that the write completed.
+        // Host reads of this generation's bytes require proof that the writer finished.
         bool write_unproven{false};
         bool domain_managed{false};
         bool revoked{false};
@@ -726,9 +784,14 @@ private:
         return false;
     }
 
-    void replace_borrow_locked(uint64_t identity, std::vector<uint64_t> taken) {
-        if (taken.empty()) borrows_.erase(identity);
-        else borrows_[identity] = std::move(taken);
+    void replace_borrow_locked(uint64_t identity, std::vector<uint64_t> taken, bool unbound) {
+        if (taken.empty()) {
+            borrows_.erase(identity);
+            return;
+        }
+        auto &record = borrows_[identity];
+        record.bases = std::move(taken);
+        record.external_borrow = unbound || identity >= EXTERNAL_BORROW_MIN_ID;
     }
 
     // Registered allocations are disjoint. A partial intersection rules out any covering owner.

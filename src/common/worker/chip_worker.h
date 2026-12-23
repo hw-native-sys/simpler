@@ -453,8 +453,9 @@ public:
         std::optional<size_t> kernel_application_count = std::nullopt
     );
 
-    /// Drop `borrow_id`'s reference. `keep` retains it for the process's
-    /// remaining life, for a run whose last device consumer is unproven.
+    /// Drop the borrow. With `keep`, ordinary release is refused for the
+    /// remaining device generation. Only a confirmed owner reset can retire
+    /// that storage; a borrowed Kernel context cannot perform the reset.
     void release_caller_device_borrow(uint64_t borrow_id, bool keep) noexcept;
 
     /// Distributed communication primitives (optional — only available when

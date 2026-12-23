@@ -438,10 +438,10 @@ typedef struct SimplerWorkspaceReport {
     uint64_t limit_bytes;
     /* Backing bytes charged against the budget, retained generations included. */
     uint64_t reserved_bytes;
-    /* Bytes forgotten without being freed, because their last consumer could
-       not be proven finished. Device reclamation of these is unknown. */
+    /* Bytes relinquished without a confirmed free. Outstanding use, a retained
+       mapping or a fatal device error can prevent individual release. */
     uint64_t relinquished_bytes;
-    /* Host mappings deliberately left registered for the same reason. */
+    /* Bytes in quarantined host mappings that remain registered. */
     uint64_t quarantined_mapped_bytes;
     uint32_t release_unconfirmed_blocks;
     uint32_t quarantined_blocks;
@@ -521,14 +521,11 @@ create_device_context_for_group(const char *directory, const int32_t *device_ids
 
 /**
  * Destroy a device context created by create_device_context().
- * The caller must finalize every prepared native run and call
- * finalize_device() first. Two conditions make this operation log an error and
- * leave the context alive: an active native run, and a kernel context that
- * still owns a device resource because its close reported failure — that one is
- * deliberately leaked, since destroying it would free handles a captured
- * ACLGraph may still reference. This entry returns void, so the caller learns
- * of a refusal from the failing finalize_device(), not from here; otherwise it
- * frees the underlying object.
+ * The caller must finalize every prepared native run and check finalize_device()
+ * before destruction. Onboard runtimes refuse destruction while caller storage
+ * still needs owner close, or while active runs, prepared storage, kernel
+ * resources, external borrows or retained diagnostics still require the context.
+ * This entry returns void.
  */
 void destroy_device_context(DeviceContextHandle ctx);
 
@@ -540,6 +537,8 @@ size_t get_runtime_alignment(void);
 
 /**
  * Allocate device memory in the given device context, on a caller's request.
+ * A5 Program memory operations require no execution timeout setup after ACL device binding.
+ * After a confirmed terminal reset, new onboard allocations require a fresh handle even if ACL is rebound.
  *
  * The allocation is recorded as the caller's, which is what lets a run's arguments name it and what
  * makes `device_free_caller_buffer_ctx` able to refuse a release a run still needs. Memory the
@@ -551,6 +550,9 @@ typedef int (*CallerStorageReleaseFn)(void *storage, void *base);
 
 /**
  * Adopt a fresh allocation. Ownership of storage transfers only on success.
+ * A confirmed terminal reset also ends the onboard handle's ability to adopt storage.
+ * A5 refuses new storage after a fatal error or while close still owes ACL cleanup after
+ * the storage sweep. The original owner retains the storage and its release callback.
  * logical_bytes bounds views; physical_bytes includes padding and controls HBM accounting.
  */
 int device_adopt_caller_buffer_ctx(
@@ -569,7 +571,8 @@ void device_free_ctx(DeviceContextHandle ctx, void *dev_ptr);
  * question and its release cannot be missed.
  *
  * @return 0 when the allocation is gone, PTO_RUNTIME_ERR_INVALID_STATE when a borrow still holds
- *         it — in which case nothing changed — or the allocator error when storage release fails.
+ *         it, PTO_RUNTIME_ERR_INTERNAL when an unusable A5 device precludes release,
+ *         or a failure from context selection or storage release.
  */
 int device_free_caller_buffer_ctx(DeviceContextHandle ctx, void *dev_ptr);
 
@@ -584,6 +587,9 @@ typedef struct CallerBufferSpan {
  *
  * Every known allocation is retained, including when other spans are external. Re-borrowing
  * replaces this id's set. The caller must release the id even after incomplete coverage.
+ * Onboard borrows taken before device binding remain external until released or replaced.
+ * Automatic retirement of a pipeline slot with the same number leaves the external lease intact.
+ * After binding, external callers use IDs with the high bit set. Low IDs name pipeline slots.
  *
  * @return 0 when every span resolved; PTO_RUNTIME_ERR_INVALID_STATE when any did not, so joined
  *         admission stays refused while references to known allocations remain held.
@@ -629,11 +635,11 @@ int device_begin_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, u
 int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int outcome);
 
 /**
- * Drop `borrow_id`'s reference, or keep it for the process's remaining life.
+ * Drop `borrow_id`'s reference, or retain the referenced allocation until its device
+ * generation is retired.
  *
- * Nonzero `keep` is for a run whose last device consumer could not be proven finished: the device
- * may still name those bytes and nothing later can establish otherwise, so the reference is moved
- * beyond the reach of any release rather than merely delayed.
+ * Nonzero `keep` indicates that the last device consumer could not be proven finished.
+ * Ordinary release is refused. An owned device's confirmed reset may retire the allocation.
  */
 void device_release_caller_buffers_ctx(DeviceContextHandle ctx, uint64_t borrow_id, int keep);
 
@@ -939,7 +945,12 @@ const char *simpler_get_init_error_ctx(DeviceContextHandle ctx);
 /**
  * Release all device resources held by the context.
  * Must be called before destroy_device_context() / dlclose(). Returns an error
- * without teardown while a prepared native run remains unfinalized.
+ * without teardown while a prepared native run remains unfinalized. Onboard
+ * ordinary cleanup cannot release permanently retained caller storage. Program owner
+ * close enters device recovery for that storage; borrowed Kernel close refuses.
+ * Close also retires caller allocations and adopted storage on an unbound handle.
+ * A failed caller release retains ownership for retry or confirmed owner reset.
+ * Managed A5 cleanup preserves the original release error if its recovery attempt also fails.
  */
 int finalize_device(DeviceContextHandle ctx);
 

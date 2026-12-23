@@ -9562,4 +9562,638 @@ TEST_F(NativeAdmissionTest, CallerSubmitPartialRetainsClaimUntilDualStreamSyncCo
     }
 }
 
+TEST_F(NativeAdmissionTest, OrdinaryCallerKeepPreventsTerminalFree) {
+    for (bool managed : {false, true}) {
+        struct CloseRunner : Runner {
+            explicit CloseRunner(bool managed) :
+                Runner(managed) {}
+            int finalize_impl() override {
+                if (can_accept_run()) return finalize_common();
+                begin_fatal_close();
+                device_health_.retire_generation();
+                native_admission_transport::release_provider_state();
+                const int rc = abandon_common_after_device_failure();
+                if (rc == 0) {
+                    device_id_ = -1;
+                    admission_poisoned = false;
+                }
+                return rc;
+            }
+        } runner(managed);
+        ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+        auto &c = control();
+        void *ptr = device_malloc_ctx(&runner, 512);
+        ASSERT_NE(ptr, nullptr);
+        const CallerBufferSpan span{reinterpret_cast<uint64_t>(ptr), 512};
+        constexpr uint64_t id = CallerDeviceBuffers::EXTERNAL_BORROW_MIN_ID;
+        ASSERT_EQ(device_borrow_caller_buffers_ctx(&runner, &span, 1, id), 0);
+        device_release_caller_buffers_ctx(&runner, id, 1);
+        c.selected_free = ptr;
+        EXPECT_NE(device_free_caller_buffer_ctx(&runner, ptr), 0);
+        EXPECT_EQ(finalize_device(&runner), 0);
+        EXPECT_EQ(c.selected_free_attempts, 0U);
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        EXPECT_EQ(runner.caller_buffer_count(), 0U);
+        EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+
+        const auto allocations = c.allocations;
+        EXPECT_EQ(device_malloc_ctx(&runner, 512), nullptr);
+        ASSERT_EQ(runner.attach_current_thread(0), 0);
+        EXPECT_EQ(device_malloc_ctx(&runner, 512), nullptr);
+        EXPECT_EQ(c.allocations, allocations);
+        alignas(64) std::array<unsigned char, 512> storage{};
+        auto release = [](void *, void *) {
+            return 0;
+        };
+        EXPECT_NE(device_adopt_caller_buffer_ctx(&runner, storage.data(), 64, storage.size(), release, nullptr), 0);
+        EXPECT_EQ(runner.caller_buffer_count(), 0U);
+        EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+        EXPECT_EQ(finalize_device(&runner), 0);
+    }
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryBorrowedKeepRefusesCloseWithoutReset) {
+    struct BorrowedRunner : Runner {
+        void external_owner_reset() {
+            native_admission_transport::release_provider_state();
+            mem_alloc_.abandon_after_device_failure();
+            caller_device_buffers_.retire_released_caller_allocations([&](void *base) {
+                return mem_alloc_.tracks_allocation(base);
+            });
+        }
+    } runner;
+    ASSERT_EQ(initialize_capture_runner(runner), 0);
+    const size_t before = committed_device_memory_ctx(&runner);
+    void *ptr = device_malloc_ctx(&runner, 512);
+    ASSERT_NE(ptr, nullptr);
+    const CallerBufferSpan span{reinterpret_cast<uint64_t>(ptr), 512};
+    constexpr uint64_t id = CallerDeviceBuffers::EXTERNAL_BORROW_MIN_ID;
+    ASSERT_EQ(device_borrow_caller_buffers_ctx(&runner, &span, 1, id), 0);
+    device_release_caller_buffers_ctx(&runner, id, 1);
+    control().selected_free = ptr;
+    EXPECT_NE(finalize_device(&runner), 0);
+    EXPECT_NE(finalize_device(&runner), 0);
+    EXPECT_EQ(control().selected_free_attempts, 0U);
+    EXPECT_FALSE(runner.terminal_reset_confirmed());
+    EXPECT_EQ(committed_device_memory_ctx(&runner), before + 512U);
+    runner.external_owner_reset();
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryCallerStorageBlocksDestroyUntilClose) {
+    struct OwnedRunner : Runner {
+        explicit OwnedRunner(bool &destroyed) :
+            destroyed_(destroyed) {}
+        ~OwnedRunner() override { destroyed_ = true; }
+        bool &destroyed_;
+    };
+    bool destroyed = false;
+    auto *runner = new OwnedRunner(destroyed);
+    ASSERT_NE(device_malloc_ctx(runner, 512), nullptr);
+    destroy_device_context(runner);
+    ASSERT_FALSE(destroyed);
+    ASSERT_EQ(finalize_device(runner), 0);
+    destroy_device_context(runner);
+    EXPECT_TRUE(destroyed);
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryUnboundCloseRetriesUnpublishedStorage) {
+    ColdKernelRunner runner;
+    auto &c = control();
+    c.fail_allocation = c.allocations + 1;
+    c.allocation_failure_rc = -44;
+    c.allocation_failure_with_storage = true;
+    ASSERT_EQ(device_malloc_ctx(&runner, 512), nullptr);
+    ASSERT_EQ(committed_device_memory_ctx(&runner), 512U);
+    c.selected_free = c.allocated_device_blocks.back().first;
+    c.selected_free_rc = -32;
+    EXPECT_EQ(finalize_device(&runner), -32);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 512U);
+    c.selected_free_rc = 0;
+    EXPECT_EQ(finalize_device(&runner), 0);
+    EXPECT_EQ(c.selected_free_attempts, 2U);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryUnboundBorrowSurvivesKernelSlotRetirement) {
+    enum class Path { Prepared, Submitted, ExternalFirst };
+    for (Path path : {Path::Prepared, Path::Submitted, Path::ExternalFirst}) {
+        alignas(64) std::array<unsigned char, 512> storage{};
+        int releases = 0;
+        ColdKernelRunner runner;
+        auto release = [](void *state, void *) {
+            ++*static_cast<int *>(state);
+            return 0;
+        };
+        ASSERT_EQ(device_adopt_caller_buffer_ctx(&runner, storage.data(), 64, storage.size(), release, &releases), 0);
+        const CallerBufferSpan span{reinterpret_cast<uint64_t>(storage.data()), 64};
+        ASSERT_EQ(device_borrow_caller_buffers_ctx(&runner, &span, 1, 1), 0);
+        ASSERT_EQ(initialize_cold_kernel_runner(runner, 2), 0);
+        Attempt attempt(runner, 0, 9871);
+        use_caller_preparation(attempt);
+        ASSERT_EQ(attempt.prepare(), 0);
+        int caller;
+        if (path == Path::ExternalFirst) {
+            void *out = device_malloc_ctx(&runner, 64);
+            ASSERT_NE(out, nullptr);
+            const CallerDeviceBuffers::Span write{reinterpret_cast<uint64_t>(out), 64};
+            ASSERT_TRUE(runner.declare_caller_buffer_writes(1, &write, 1));
+            device_release_caller_buffers_ctx(&runner, 1, 0);
+            EXPECT_TRUE(runner.caller_buffer_written_by_other_run(2, write.addr, write.bytes));
+            ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+            EXPECT_FALSE(runner.caller_buffer_written_by_other_run(2, write.addr, write.bytes));
+        } else {
+            if (path == Path::Submitted) {
+                ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
+                EXPECT_TRUE(runner.external_buffer_borrows_live());
+                EXPECT_EQ(runner.caller_buffer_borrow_count(), 1U);
+            }
+            ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+            EXPECT_TRUE(runner.external_buffer_borrows_live());
+            const auto charge = committed_device_memory_ctx(&runner);
+            EXPECT_EQ(device_free_caller_buffer_ctx(&runner, storage.data()), PTO_RUNTIME_ERR_INVALID_STATE);
+            EXPECT_EQ(finalize_device(&runner), PTO_RUNTIME_ERR_INVALID_STATE);
+            EXPECT_EQ(committed_device_memory_ctx(&runner), charge);
+            EXPECT_EQ(releases, 0);
+            device_release_caller_buffers_ctx(&runner, 1, 0);
+        }
+        EXPECT_EQ(finalize_device(&runner), 0);
+        EXPECT_EQ(releases, 1);
+    }
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryUnboundBorrowSurvivesProgramInitialization) {
+    alignas(64) std::array<unsigned char, 512> storage{};
+    int releases = 0;
+    ColdKernelRunner runner;
+    auto release = [](void *state, void *) {
+        ++*static_cast<int *>(state);
+        return 0;
+    };
+    ASSERT_EQ(device_adopt_caller_buffer_ctx(&runner, storage.data(), 64, storage.size(), release, &releases), 0);
+    const CallerBufferSpan span{reinterpret_cast<uint64_t>(storage.data()), 64};
+    ASSERT_EQ(device_borrow_caller_buffers_ctx(&runner, &span, 1, 1), 0);
+    control().loader_start_rc = 0;
+    const uint8_t binary = 1;
+    const auto env = test_runtime_env();
+    ASSERT_EQ(
+        simpler_init(
+            &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(), aicore_executor.size(),
+            &binary, 1, &env, nullptr, 0
+        ),
+        0
+    );
+    const auto charged = committed_device_memory_ctx(&runner);
+    EXPECT_EQ(finalize_device(&runner), PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), charged);
+    EXPECT_EQ(releases, 0);
+    device_release_caller_buffers_ctx(&runner, 1, 0);
+    EXPECT_EQ(finalize_device(&runner), 0);
+    EXPECT_EQ(releases, 1);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryCallerPartialCloseRevokesOnlyReleasedStorage) {
+    Runner runner;
+    auto &c = control();
+    void *a = device_malloc_ctx(&runner, 512);
+    void *b = device_malloc_ctx(&runner, 512);
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    void *released = nullptr;
+    void *retained = nullptr;
+    c.free_hook = [&](void *ptr) {
+        if (ptr != a && ptr != b) return 0;
+        if (released != nullptr) {
+            retained = ptr;
+            return -44;
+        }
+        released = ptr;
+        return 0;
+    };
+    EXPECT_EQ(finalize_device(&runner), -44);
+    ASSERT_NE(released, nullptr);
+    ASSERT_NE(retained, nullptr);
+    EXPECT_EQ(runner.caller_buffer_count(), 1U);
+    const CallerBufferSpan stale{reinterpret_cast<uint64_t>(released), 512};
+    const CallerBufferSpan live{reinterpret_cast<uint64_t>(retained), 512};
+    constexpr uint64_t id = CallerDeviceBuffers::EXTERNAL_BORROW_MIN_ID;
+    EXPECT_NE(device_borrow_caller_buffers_ctx(&runner, &stale, 1, id), 0);
+    EXPECT_EQ(device_borrow_caller_buffers_ctx(&runner, &live, 1, id), 0);
+    device_release_caller_buffers_ctx(&runner, id, 0);
+    c.free_hook = {};
+    EXPECT_EQ(finalize_device(&runner), 0);
+    EXPECT_EQ(runner.caller_buffer_count(), 0U);
+    EXPECT_EQ(c.bytes, 0U);
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryCallerReinitAcceptsCombinedAddressRange) {
+    alignas(64) std::array<unsigned char, 1024> backing{};
+    auto &c = control();
+    c.loader_start_rc = 0;
+    ColdKernelRunner runner;
+    const uint8_t binary = 1;
+    const auto env = test_runtime_env();
+    auto initialize = [&] {
+        return simpler_init(
+            &runner, 0, aicpu_executor.data(), aicpu_executor.size(), aicore_executor.data(), aicore_executor.size(),
+            &binary, 1, &env, nullptr, 0
+        );
+    };
+    ASSERT_EQ(initialize(), 0);
+    auto *base = backing.data();
+    auto *second = base + 512;
+    // The transport retires these ranges, while the test owns their shared backing.
+    c.free_hook = [&](void *ptr) {
+        if (ptr == base || ptr == second) c.reuse_once = {ptr, 0};
+        return 0;
+    };
+    c.reuse_once = {base, 512};
+    ASSERT_EQ(device_malloc_ctx(&runner, 512), base);
+    c.reuse_once = {second, 512};
+    ASSERT_EQ(device_malloc_ctx(&runner, 512), second);
+    ASSERT_EQ(finalize_device(&runner), 0);
+    EXPECT_EQ(simpler_execution_environment_releasable_ctx(&runner), 1);
+    ASSERT_EQ(initialize(), 0);
+    c.reuse_once = {base, backing.size()};
+    ASSERT_EQ(device_malloc_ctx(&runner, backing.size()), base);
+    const CallerBufferSpan last{reinterpret_cast<uint64_t>(base) + backing.size() - 1, 1};
+    const CallerBufferSpan over{last.addr, 2};
+    constexpr uint64_t id = CallerDeviceBuffers::EXTERNAL_BORROW_MIN_ID;
+    EXPECT_NE(device_borrow_caller_buffers_ctx(&runner, &over, 1, id), 0);
+    device_release_caller_buffers_ctx(&runner, id, 0);
+    ASSERT_EQ(device_borrow_caller_buffers_ctx(&runner, &last, 1, id), 0);
+    EXPECT_EQ(device_free_caller_buffer_ctx(&runner, base), PTO_RUNTIME_ERR_INVALID_STATE);
+    device_release_caller_buffers_ctx(&runner, id, 0);
+    EXPECT_EQ(device_free_caller_buffer_ctx(&runner, base), 0);
+    EXPECT_EQ(finalize_device(&runner), 0);
+    c.reuse_once = {};
+    c.free_hook = {};
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryCallerRecordsRetireAtClose) {
+    for (bool managed : {false, true}) {
+        Runner runner(managed);
+        void *a = device_malloc_ctx(&runner, 512);
+        void *b = device_malloc_ctx(&runner, 1024);
+        ASSERT_NE(a, nullptr);
+        ASSERT_NE(b, nullptr);
+        ASSERT_EQ(finalize_device(&runner), 0);
+        EXPECT_EQ(runner.caller_buffer_count(), 0U);
+    }
+}
+
+#ifdef CONTEXT_ARCH_A5
+TEST_F(NativeAdmissionTest, OrdinaryCallerFatalFreeStopsAdmission) {
+    GateRecoveryRunner runner;
+    auto &c = control();
+    void *a = device_malloc_ctx(&runner, 512);
+    ASSERT_NE(a, nullptr);
+    c.selected_free = a;
+    c.selected_free_rc = 507899;
+    ASSERT_EQ(device_free_caller_buffer_ctx(&runner, a), 507899);
+    const bool available = runner.can_accept_run();
+    void *b = device_malloc_ctx(&runner, 512);
+    alignas(64) std::array<unsigned char, 512> external{};
+    int releases = 0;
+    auto release = [](void *state, void *) {
+        ++*static_cast<int *>(state);
+        return 0;
+    };
+    const int adopted =
+        device_adopt_caller_buffer_ctx(&runner, external.data(), 64, external.size(), release, &releases);
+    EXPECT_EQ(adopted, PTO_RUNTIME_ERR_INTERNAL);
+    const CallerBufferSpan span{reinterpret_cast<uint64_t>(external.data()), 64};
+    constexpr uint64_t id = CallerDeviceBuffers::EXTERNAL_BORROW_MIN_ID;
+    EXPECT_EQ(device_borrow_caller_buffers_ctx(&runner, &span, 1, id), PTO_RUNTIME_ERR_INVALID_STATE);
+    device_release_caller_buffers_ctx(&runner, id, 0);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 512U);
+    EXPECT_EQ(releases, 0);
+    c.selected_free_rc = 0;
+    runner.reset_succeeds = true;
+    EXPECT_EQ(finalize_device(&runner), 0);
+    EXPECT_TRUE(runner.terminal_reset_confirmed());
+    EXPECT_FALSE(available);
+    EXPECT_EQ(b, nullptr);
+    EXPECT_EQ(releases, 0);
+    EXPECT_EQ(c.selected_free_attempts, 1U);
+    native_admission_transport::release_provider_state();
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryCallerFatalReleaseSerializesAdmission) {
+    struct PausedRunner : GateRecoveryRunner {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool publishing{false};
+        bool proceed{false};
+        void mark_device_unusable(int rc) override {
+            std::unique_lock lock(mu);
+            publishing = true;
+            cv.notify_all();
+            cv.wait(lock, [&] {
+                return proceed;
+            });
+            GateRecoveryRunner::mark_device_unusable(rc);
+        }
+        bool caller_memory_available() {
+            std::unique_lock lock(caller_memory_mu_, std::try_to_lock);
+            return lock.owns_lock();
+        }
+    } runner;
+    auto &c = control();
+    void *a = device_malloc_ctx(&runner, 512);
+    void *b = device_malloc_ctx(&runner, 512);
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    c.selected_free = a;
+    c.selected_free_rc = 507899;
+    const size_t allocation_calls = c.allocations;
+    int first_rc = 0, second_rc = 0;
+    void *next = nullptr;
+    std::thread first([&] {
+        first_rc = device_free_caller_buffer_ctx(&runner, a);
+    });
+    {
+        std::unique_lock lock(runner.mu);
+        const bool publishing = runner.cv.wait_for(lock, std::chrono::seconds(5), [&] {
+            return runner.publishing;
+        });
+        EXPECT_TRUE(publishing);
+        if (publishing) EXPECT_FALSE(runner.caller_memory_available());
+    }
+    std::thread second([&] {
+        next = device_malloc_ctx(&runner, 512);
+        second_rc = device_free_caller_buffer_ctx(&runner, b);
+    });
+    {
+        std::lock_guard lock(runner.mu);
+        runner.proceed = true;
+    }
+    runner.cv.notify_all();
+    first.join();
+    second.join();
+    EXPECT_EQ(first_rc, 507899);
+    EXPECT_EQ(second_rc, PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(next, nullptr);
+    EXPECT_EQ(c.allocations, allocation_calls);
+    EXPECT_EQ(c.selected_free_attempts, 1U);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 1024U);
+    runner.reset_succeeds = true;
+    EXPECT_EQ(finalize_device(&runner), 0);
+    native_admission_transport::release_provider_state();
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryCallerNeedsDeviceBindingWithoutExecutionTimeout) {
+    struct AclOnlyRunner : Runner {
+        AclOnlyRunner() { timeout_configuration_rc_ = PTO_RUNTIME_ERR_INVALID_STATE; }
+    } runner;
+    const auto before = control().attach_calls;
+    void *ptr = device_malloc_ctx(&runner, 512);
+    ASSERT_NE(ptr, nullptr);
+    EXPECT_EQ(device_free_caller_buffer_ctx(&runner, ptr), 0);
+    EXPECT_EQ(control().attach_calls, before + 2);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryCallerUsesItsOwnDeviceContext) {
+    struct BoundRunner : GateRecoveryRunner {
+        int current{1};
+        int bind_current_thread(int device) override {
+            const int rc = GateRecoveryRunner::bind_current_thread(device);
+            if (rc == 0) current = device;
+            return rc;
+        }
+    } runner;
+    auto &c = control();
+    const size_t allocations = c.allocations;
+    c.next_attach_rc = -44;
+    EXPECT_EQ(device_malloc_ctx(&runner, 512), nullptr);
+    EXPECT_EQ(c.allocations, allocations);
+    void *ptr = device_malloc_ctx(&runner, 512);
+    ASSERT_NE(ptr, nullptr);
+    EXPECT_EQ(runner.current, 0);
+    runner.current = 1;
+    c.selected_free = ptr;
+    c.next_attach_rc = -44;
+    EXPECT_EQ(device_free_caller_buffer_ctx(&runner, ptr), -44);
+    EXPECT_EQ(c.selected_free_attempts, 0U);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 512U);
+    EXPECT_EQ(device_free_caller_buffer_ctx(&runner, ptr), 0);
+    EXPECT_EQ(runner.current, 0);
+    EXPECT_EQ(c.selected_free_attempts, 1U);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryCallerCloseStopsAfterWorkspaceFatalError) {
+    struct WorkspaceRunner : GateRecoveryRunner {
+        using GateRecoveryRunner::workspace_;
+        int finalize_impl() override {
+            if (!can_accept_run()) return GateRecoveryRunner::finalize_impl();
+            const int rc = finalize_common();
+            return rc != 0 ? recover_failed_close(rc) : 0;
+        }
+    } runner;
+    void *w1 = runner.workspace_.acquire(WorkspaceManager::staging_region(20), {}, 512);
+    void *w2 = runner.workspace_.acquire(WorkspaceManager::staging_region(21), {}, 512);
+    void *caller = device_malloc_ctx(&runner, 512);
+    ASSERT_NE(w1, nullptr);
+    ASSERT_NE(w2, nullptr);
+    ASSERT_NE(caller, nullptr);
+    auto &c = control();
+    size_t ws_calls = 0, caller_calls = 0;
+    c.free_hook = [&](void *ptr) {
+        if (ptr == caller) ++caller_calls;
+        if (ptr == w1 || ptr == w2) return ++ws_calls == 1 ? 507899 : -44;
+        return 0;
+    };
+    EXPECT_EQ(finalize_device(&runner), 507899);
+    EXPECT_FALSE(runner.can_accept_run());
+    EXPECT_EQ(ws_calls, 1U);
+    EXPECT_EQ(caller_calls, 0U);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 1536U);
+    EXPECT_NE(finalize_device(&runner), 0);
+    EXPECT_EQ(caller_calls, 0U);
+    EXPECT_EQ(ws_calls, 1U);
+    runner.reset_succeeds = true;
+    EXPECT_EQ(finalize_device(&runner), 0);
+    EXPECT_TRUE(runner.terminal_reset_confirmed());
+    EXPECT_EQ(caller_calls, 0U);
+    EXPECT_EQ(ws_calls, 1U);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+    c.free_hook = {};
+    native_admission_transport::release_provider_state();
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryCallerClosePreservesFirstErrorAndStopsAfterLaterFatal) {
+    struct WorkspaceRunner : GateRecoveryRunner {
+        using GateRecoveryRunner::workspace_;
+    } runner;
+    for (uint32_t slot : {20U, 21U, 22U}) {
+        ASSERT_NE(runner.workspace_.acquire(WorkspaceManager::staging_region(slot), {}, 512), nullptr);
+    }
+    void *caller = device_malloc_ctx(&runner, 512);
+    ASSERT_NE(caller, nullptr);
+    auto &c = control();
+    size_t releases = 0;
+    c.free_hook = [&](void *ptr) {
+        EXPECT_NE(ptr, caller);
+        ++releases;
+        return releases == 1 ? -44 : 507899;
+    };
+    EXPECT_EQ(finalize_device(&runner), -44);
+    EXPECT_EQ(runner.quarantine_rc, 507899);
+    EXPECT_FALSE(runner.can_accept_run());
+    EXPECT_EQ(releases, 2U);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 2048U);
+    SimplerWorkspaceReport report{};
+    ASSERT_TRUE(runner.workspace_.report(&report));
+    EXPECT_EQ(report.release_unconfirmed_blocks, 3U);
+    EXPECT_NE(finalize_device(&runner), 0);
+    EXPECT_EQ(releases, 2U);
+    runner.reset_succeeds = true;
+    EXPECT_EQ(finalize_device(&runner), 0);
+    EXPECT_TRUE(runner.terminal_reset_confirmed());
+    EXPECT_EQ(releases, 2U);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+    c.free_hook = {};
+    native_admission_transport::release_provider_state();
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryCloseStopsOnFatalWorkspaceRetry) {
+    struct WorkspaceRunner : GateRecoveryRunner {
+        using GateRecoveryRunner::workspace_;
+    } runner;
+    void *w1 = runner.workspace_.acquire(WorkspaceManager::staging_region(20), {}, 512);
+    void *w2 = runner.workspace_.acquire(WorkspaceManager::staging_region(21), {}, 512);
+    ASSERT_NE(w1, nullptr);
+    ASSERT_NE(w2, nullptr);
+    size_t attempts = 0;
+    auto &c = control();
+    c.free_hook = [&](void *ptr) {
+        if (ptr != w1 && ptr != w2) return 0;
+        ++attempts;
+        if (attempts <= 2) return -44;
+        return attempts == 3 ? 507899 : -45;
+    };
+    EXPECT_EQ(finalize_device(&runner), -44);
+    EXPECT_EQ(attempts, 3U);
+    EXPECT_EQ(runner.quarantine_rc, 507899);
+    EXPECT_FALSE(runner.can_accept_run());
+    EXPECT_EQ(device_malloc_ctx(&runner, 512), nullptr);
+    SimplerWorkspaceReport report{};
+    ASSERT_TRUE(runner.workspace_.report(&report));
+    EXPECT_EQ(report.reserved_bytes + report.relinquished_bytes, 1024U);
+    EXPECT_EQ(report.relinquished_bytes, 512U);
+    runner.reset_succeeds = true;
+    EXPECT_EQ(finalize_device(&runner), 0);
+    EXPECT_TRUE(runner.terminal_reset_confirmed());
+    EXPECT_EQ(attempts, 3U);
+    c.free_hook = {};
+    native_admission_transport::release_provider_state();
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryCallerSweepStopsBeforeRuntimeStorageOnFailure) {
+    struct MixedRunner : Runner {
+        using Runner::mem_alloc_;
+    } runner;
+    auto &c = control();
+    void *ordinary = runner.mem_alloc_.alloc(1024);
+    void *caller = device_malloc_ctx(&runner, 512);
+    ASSERT_NE(ordinary, nullptr);
+    ASSERT_NE(caller, nullptr);
+    size_t runtime_releases = 0;
+    c.free_hook = [&](void *ptr) {
+        if (ptr == ordinary) ++runtime_releases;
+        return ptr == caller ? -44 : 0;
+    };
+    EXPECT_EQ(finalize_device(&runner), -44);
+    EXPECT_EQ(runtime_releases, 0U);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 1536U);
+    c.free_hook = {};
+    EXPECT_EQ(finalize_device(&runner), 0);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryCallerFatalAllocationRetainsUnpublishedStorage) {
+    GateRecoveryRunner runner;
+    auto &c = control();
+    void *a = device_malloc_ctx(&runner, 512);
+    ASSERT_NE(a, nullptr);
+    c.fail_allocation = c.allocations + 1;
+    c.allocation_failure_rc = 507899;
+    c.allocation_failure_with_storage = true;
+    EXPECT_EQ(device_malloc_ctx(&runner, 1024), nullptr);
+    ASSERT_FALSE(runner.can_accept_run());
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 1536U);
+    c.selected_free = a;
+    EXPECT_EQ(device_free_caller_buffer_ctx(&runner, a), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(c.selected_free_attempts, 0U);
+    runner.reset_succeeds = true;
+    EXPECT_EQ(finalize_device(&runner), 0);
+    EXPECT_EQ(c.selected_free_attempts, 0U);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+    native_admission_transport::release_provider_state();
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryBorrowedCloseRetainsUnconfirmedFailure) {
+    struct BorrowedClose : Runner {
+        int finalize_impl() override {
+            if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+            int rc = finalize_common();
+            return rc != 0 ? recover_failed_close(rc) : 0;
+        }
+        void external_owner_reset() {
+            native_admission_transport::release_provider_state();
+            mem_alloc_.abandon_after_device_failure();
+            caller_device_buffers_.retire_released_caller_allocations([&](void *base) {
+                return mem_alloc_.tracks_allocation(base);
+            });
+        }
+    } runner;
+    ASSERT_EQ(initialize_capture_runner(runner), 0);
+    auto &c = control();
+    void *p = device_malloc_ctx(&runner, 512);
+    ASSERT_NE(p, nullptr);
+    c.selected_free = p;
+    c.selected_free_rc = 507899;
+    const int first = finalize_device(&runner);
+    EXPECT_EQ(first, 507899);
+    const bool available = runner.can_accept_run();
+    const size_t retained = committed_device_memory_ctx(&runner);
+    c.selected_free_rc = 0;
+    const int second = finalize_device(&runner);
+    EXPECT_FALSE(available);
+    EXPECT_NE(second, 0);
+    EXPECT_NE(runner.teardown_proof(), TeardownProof::SweptClean);
+    EXPECT_EQ(retained, 512U);
+    EXPECT_EQ(c.selected_free_attempts, 1U);
+    EXPECT_FALSE(runner.terminal_reset_confirmed());
+    runner.external_owner_reset();
+}
+
+TEST_F(NativeAdmissionTest, OrdinaryCallerRetryableCloseKeepsAccounting) {
+    Runner runner;
+    auto &c = control();
+    void *p = device_malloc_ctx(&runner, 512);
+    ASSERT_NE(p, nullptr);
+    c.selected_free = p;
+    c.selected_free_rc = -32;
+    EXPECT_EQ(device_free_caller_buffer_ctx(&runner, p), -32);
+    EXPECT_EQ(c.selected_free_attempts, 1U);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 512U);
+    EXPECT_EQ(simpler_execution_environment_releasable_ctx(&runner), 0);
+    c.selected_free_rc = -44;
+    EXPECT_EQ(finalize_device(&runner), -44);
+    EXPECT_EQ(c.selected_free_attempts, 2U);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 512U);
+    EXPECT_EQ(simpler_execution_environment_releasable_ctx(&runner), 0);
+    c.selected_free_rc = 0;
+    EXPECT_EQ(finalize_device(&runner), 0);
+    EXPECT_EQ(c.selected_free_attempts, 3U);
+    EXPECT_EQ(committed_device_memory_ctx(&runner), 0U);
+    EXPECT_EQ(simpler_execution_environment_releasable_ctx(&runner), 1);
+    EXPECT_EQ(c.bytes, 0U);
+    native_admission_transport::release_provider_state();
+}
+#endif
+
 }  // namespace native_admission_test

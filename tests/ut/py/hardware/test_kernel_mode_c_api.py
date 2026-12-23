@@ -946,6 +946,41 @@ def _run_borrowed_bringup(arch: str, runtime: str, device_id: int):
                 _reset_caller_device(lib, device_id)
 
 
+def _run_acl_only_caller_memory(runtime, device):
+    lib = _load("a5", "onboard", runtime)
+    lib.ensure_acl_ready_ctx.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.device_malloc_ctx.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    lib.device_malloc_ctx.restype = ctypes.c_void_p
+    lib.device_free_caller_buffer_ctx.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    ctx = lib.create_device_context()
+    assert ctx
+    try:
+        assert lib.ensure_acl_ready_ctx(ctx, device) == 0
+        before = lib.committed_device_memory_ctx(ctx)
+        ptr = lib.device_malloc_ctx(ctx, 512)
+        assert ptr
+        assert lib.committed_device_memory_ctx(ctx) == before + 512
+        assert lib.device_free_caller_buffer_ctx(ctx, ptr) == 0
+        assert lib.committed_device_memory_ctx(ctx) == before
+    finally:
+        assert lib.finalize_device(ctx) == 0
+        lib.destroy_device_context(ctx)
+
+
+@pytest.mark.requires_hardware
+@pytest.mark.platforms(["a5"])
+@pytest.mark.parametrize("runtime", _RUNTIMES)
+def test_acl_only_caller_memory(runtime, request):
+    _host_runtime_path("a5", "onboard", runtime)
+    device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
+    subprocess.run(
+        [sys.executable, "-m", _PROBE_MODULE, "a5", runtime, device, "acl_only_caller_memory"],
+        cwd=_PROJECT_ROOT,
+        check=True,
+        timeout=180,
+    )
+
+
 @pytest.mark.parametrize(("arch", "runtime"), _ONBOARD_CASES)
 def test_kernel_context_brings_up_and_closes_on_a_borrowed_device(arch: str, runtime: str, request):
     """Bring up and close a borrowed kernel context with an exclusive mode claim."""
@@ -2272,6 +2307,8 @@ if __name__ == "__main__":
             128 << 20,
             refusal_phase="launch" if sys.argv[4] == "public_launch_retry" else "prepare",
         )
+    elif sys.argv[4] == "acl_only_caller_memory":
+        _run_acl_only_caller_memory(sys.argv[2], int(sys.argv[3]))
     elif sys.argv[4] == "borrowed_bringup":
         _run_borrowed_bringup(sys.argv[1], sys.argv[2], int(sys.argv[3]))
     elif sys.argv[4].startswith("borrowed_prepare"):

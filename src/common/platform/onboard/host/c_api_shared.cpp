@@ -745,6 +745,10 @@ void destroy_device_context(DeviceContextHandle ctx) {
         LOG_ERROR("destroy_device_context: external buffer consumers still hold this context");
         return;
     }
+    if (runner != nullptr && runner->caller_storage_requires_close()) {
+        LOG_ERROR("destroy_device_context: caller storage requires owner close; leaving context alive");
+        return;
+    }
     if (runner != nullptr && runner->prepared_storage_in_use()) {
         LOG_ERROR("destroy_device_context: prepared resources still reference this context");
         return;

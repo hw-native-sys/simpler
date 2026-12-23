@@ -512,8 +512,12 @@ public:
      */
     void *allocate_caller_buffer(std::size_t bytes);
 
+    bool caller_storage_requires_close() const {
+        return caller_device_buffers_.has_retained_caller_allocation() || mem_alloc_.has_caller_allocations();
+    }
+
     bool external_buffer_borrows_live() const {
-        return caller_device_buffers_.borrow_count(CallerDeviceBuffers::EXTERNAL_BORROW_MIN_ID) != 0;
+        return caller_device_buffers_.borrow_count(/*external_only=*/true) != 0;
     }
 
     /** Adopt one fresh caller allocation; the allocator owns storage only after a successful return. */
@@ -525,11 +529,12 @@ public:
     /**
      * Release a caller's allocation, unless a run may still be using it.
      *
-     * The caller keeps the right to free throughout; this only answers *now*. A refusal names the
-     * borrow that is outstanding and changes nothing, so the caller retries once its run is done.
+     * An outstanding borrow leaves ownership intact for retry after the run.
+     * An unusable A5 device refuses per-buffer release until owner recovery.
      *
      * @return 0 when the allocation is gone, `PTO_RUNTIME_ERR_INVALID_STATE` when a borrow still
-     *         holds it, or the allocator error if storage release fails.
+     *         holds it, `PTO_RUNTIME_ERR_INTERNAL` on an unusable A5 device, or a failure
+     *         from context selection or storage release.
      */
     int free_caller_buffer(void *dev_ptr);
 
@@ -543,10 +548,10 @@ public:
     CallerDeviceBuffers::KernelBorrowStatus borrow_kernel_buffers(
         uint64_t identity, const CallerBufferSpan *spans, std::size_t count, std::size_t application_count
     ) {
-        return caller_device_buffers_.borrow_kernel(identity, spans, count, application_count);
+        return caller_device_buffers_.borrow_kernel(identity, spans, count, application_count, device_id_ == -1);
     }
 
-    /** Drop `identity`'s borrow, or keep it for good when its last consumer is unproven. */
+    /** Drop the borrow. With `keep`, ordinary release stays refused for this device generation. */
     void release_caller_buffers(uint64_t identity, bool keep);
 
     bool register_domain_buffer_owner(
@@ -1495,6 +1500,7 @@ public:
      * enqueue fail-fast guard.
      */
     virtual bool can_accept_run() const = 0;
+    virtual bool can_accept_caller_memory() const { return can_accept_run(); }
 
     const std::shared_ptr<UrmaCommContext> &urma_comm_context() const { return urma_comm_; }
 
@@ -2864,6 +2870,8 @@ protected:
      */
     int finalize_common();
     int recover_failed_close(int rc);
+    std::unique_lock<std::mutex> lock_caller_memory();
+    int enter_caller_memory();
 
     void release_graph_staging();
 
@@ -3139,6 +3147,9 @@ protected:
     // AICPU op loader — handles dispatcher bootstrap and per-task launches.
     host::LoadAicpuOp load_aicpu_op_;
 
+    // Serializes A5 caller allocation, adoption and release with fatal error publication.
+    // An operation admitted before an independent execution fault may still be in flight.
+    std::mutex caller_memory_mu_;
     MemoryAllocator mem_alloc_;
     // Only idle storage and deferred frees are shared between calls.
     ReportedPool reported_pool_{mem_alloc_};
@@ -3152,6 +3163,13 @@ protected:
     // One budget and one ownership ledger for this context's workspace
     // regions. Off unless a caller latches a budget.
     WorkspaceManager workspace_;
+    // The first error is reported to the caller. A later fatal error still stops the drain.
+    struct WorkspaceCloseErrors {
+        int first{0};
+        int fatal{0};
+        void record(int rc) noexcept;
+    };
+    WorkspaceCloseErrors *workspace_close_errors_{nullptr};
     // Which slots have proved they can carry a run, who may grow now, and what
     // each saved plan is waiting for. Holds no byte figure: whether a request
     // fits is the allocator's answer, reported here only as a proof or a
