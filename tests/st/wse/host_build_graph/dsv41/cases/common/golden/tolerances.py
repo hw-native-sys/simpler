@@ -47,6 +47,45 @@ SPARSE_ATTENTION = Rule(
     source="PyPTO-Lib sparse_attention.py:3009",
 )
 
+WO = Rule(
+    "allclose",
+    atol=0.003,
+    rtol=1 / 128,
+    max_error_ratio=0.0,
+    source="PyPTO-Lib o_proj.py:2149; retained atol is stricter (0.003)",
+)
+
+ATTN_RESIDUAL = Rule(
+    "reldiff",
+    diff_thd=1e-2,
+    pct_thd=0.05,
+    source="PyPTO-Lib decode_layer.py:1168 (x_mixed)",
+)
+
+MOE_OUTPUT = Rule(
+    "allclose",
+    atol=1e-2,
+    rtol=1e-2,
+    max_error_ratio=1e-2,
+    source="PyPTO-Lib 4ec10cb8 decode_moe.py:857-861, 1005-1007 output",
+)
+
+LAYER_OUTPUT = Rule(
+    "allclose",
+    atol=1e-2,
+    rtol=1e-2,
+    max_error_ratio=1e-2,
+    source="PyPTO-Lib 4ec10cb8 decode_c1a_reindex.py:338 output",
+)
+
+HC_POST_SAME_INPUT = Rule(
+    "allclose",
+    atol=1e-6,
+    rtol=1e-5,
+    max_error_ratio=0.0,
+    source="PyPTO-Lib hc.py:1007",
+)
+
 # cann-recipes-infer ops/ascendc/examples/test_npu_moe_gating_top_k.py:207.
 GATE_WEIGHT = Rule(
     "allclose",

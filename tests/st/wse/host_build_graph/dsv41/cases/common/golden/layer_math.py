@@ -19,6 +19,9 @@ import numpy as np
 from tests.st.wse.host_build_graph.dsv41.common.deployment import EXPERT_UP
 from tests.st.wse.host_build_graph.dsv41.layers.sources import layer_sources
 
+from ...ffn import golden as ffn_golden
+from ...layers.production_moe import moe_outputs
+from . import remote_experts
 from .attention import attend, c1_reuse_attention, read_bf16, rotate, update_window, window_projection, wo
 from .cann_hc import RMS_NORM_EPS, hc_post, hc_pre, recipes_rms_norm
 from .expert_projection import decoded_weight, expert_outputs
@@ -206,11 +209,7 @@ def evaluate(inputs):
     fa = attend(q, window, visible, sink, pool, table, ids)
     attention = wo(cfg, fa, cs, sn)
     coeff = mix["coefficients"]
-    comb = coeff[:, 8:].reshape(8, 4, 4)
-    combined = x[:, 0, None, :] * comb[:, 0, :, None]
-    for j in range(1, 4):
-        combined += x[:, j, None, :] * comb[:, j, :, None]
-    z = bf16(combined + attention[:, None, :] * coeff[:, 4:8, None])
+    z = hc_post(attention, x, coeff)
     native = Path(cfg["native_root"])
     pre = native / "ffn-hc-950"
     post = hc_results(
@@ -441,15 +440,14 @@ def _recipes_select_ids(cfg, qr, hidden, sample, split_k, split_s, split_pages, 
     head_w = bf16((bf16(hidden).astype(np.float64) @ ww.astype(np.float64).T).astype(np.float32) / np.float32(64.0))
     ratio, start = cfg["index_ratio"], cfg["index_start"]
     ids = []
+    if observations is not None:
+        observations.update(index_q=packet[..., :64], index_scale=packet[..., 64:], index_weights=head_w)
     if split_pages is not None:
         from .retrieval import ordered_ids  # noqa: PLC0415
 
         if observations is not None:
             counts = (start + np.arange(1, len(qr) + 1)) // ratio
             observations.update(
-                index_q=packet[..., :64],
-                index_scale=packet[..., 64:],
-                index_weights=head_w,
                 visible_counts=counts,
                 scores=np.zeros((len(qr), counts[-1]), dtype=np.float32),
             )
@@ -584,6 +582,7 @@ def evaluate_recipes(inputs, *, a5_mla=False, a5_mhc=False, wse_mhc=False, obser
                 None,
                 None,
                 inputs.incoming,
+                observations=observations,
             )
         else:
             ids = inputs.incoming["ids"]
@@ -616,13 +615,91 @@ def evaluate_recipes(inputs, *, a5_mla=False, a5_mhc=False, wse_mhc=False, obser
     gw, bias = inputs.gate
     choices, weights = select_from_logits(bf16(hidden) @ bf16(gw).T, bias, upstream=True)
     outputs.update(choices=choices, weights=weights, dispatch_input=hidden, post_z=z, ffn_coeff=post["coefficients"])
-    if not reuse:
+    if layer in (20, 24):
+        if observations is not None:
+            observations.update(
+                attn_coefficients=coeff,
+                attn_norm=mix["norm"],
+                qa=qa,
+                qr=qr,
+                window=window,
+                attn_residual=z,
+                ffn_coefficients=post["coefficients"],
+                ffn_norm=hidden,
+            )
+        outputs.update(moe_outputs(inputs, outputs))
+    elif not reuse:
         mapped = recipes_routes(cfg, choices)
         rows = _recipes_expert_outputs(
             cfg.get("expert_seed", 41112), hidden, mapped, inputs.expert_weights, inputs.tensors["ep"].data
         )
         outputs.update(expert=list(rows), mapping=mapped)
     return outputs
+
+
+def combine_experts(result, remote_rows):
+    """Combine the expert rows of one layer as the combine of the EP decode path does.
+
+    ``result`` carries ``choices`` [token, 6], ``weights`` [token, 6],
+    ``mapping`` and ``expert`` of the four slots, with the shared expert in
+    slot 3, in the layout of ``evaluate_recipes``. ``remote_rows`` are the
+    unweighted rows of the experts of the other ranks,
+    [token, expert - 3, hidden].
+
+    The six routed experts, local and remote, are weighted with the FP32
+    routing weights and accumulated in route order in one FP32 sum, which is
+    rounded to BF16 once. The model then adds the shared expert output in
+    BF16: ``DeepseekV41MoE.forward`` of cann-recipes-infer takes the routed
+    output of one combine operator and computes
+    ``hidden_states + hidden_states_share``. The WSE combine kernel,
+    ``operators/ffn/kernels/incore/combine.cpp``, accumulates the same way.
+    """
+    choices, weights = result["choices"], result["weights"]
+    if choices.shape != weights.shape or len(choices) != len(remote_rows):
+        raise ValueError("routing, weights and remote rows must describe the same dispatch")
+    for slot in range(4):
+        if len(result["mapping"][slot]) != len(result["expert"][slot]):
+            raise ValueError(f"slot {slot} row count differs from its routing")
+    local = {}
+    for slot in range(3):
+        local.update(
+            {
+                (slot, token): row
+                for (rank, token), row in zip(result["mapping"][slot], result["expert"][slot])
+                if rank == 0
+            }
+        )
+    combined = np.zeros((len(choices), remote_rows.shape[-1]), dtype=np.float32)
+    for token, (route, weight) in enumerate(zip(choices, weights)):
+        for slot, scale in zip(route, weight):
+            row = local.get((slot, token)) if slot < 3 else remote_rows[token, slot - 3]
+            if row is not None:
+                combined[token] += scale * row
+    routed_output = bf16(combined)
+    # The shared expert also serves the rows other ranks request; a token of
+    # rank 0 takes its own row, as the WSE combine kernel does.
+    shared = np.zeros_like(routed_output)
+    for (rank, token), row in zip(result["mapping"][3], result["expert"][3]):
+        if rank == 0:
+            shared[token] = row
+    ffn_output = bf16(routed_output + shared)
+    return dict(routed_output=routed_output, ffn_output=ffn_output)
+
+
+def recipes_moe_tail(inputs, result, *, remote_outputs=None):
+    """Complete the layer reference after the experts.
+
+    The combine order is the one of ``combine_experts`` and the final
+    ``hc_post`` produces the layer output. ``remote_outputs`` are the
+    unweighted rows of ``remote_experts.expert_outputs`` when the caller
+    already holds them; otherwise they are evaluated here.
+    """
+    hidden, choices = result["dispatch_input"], result["choices"]
+    if remote_outputs is None:
+        remote_outputs = remote_experts.expert_outputs(hidden, choices, inputs.options.get("expert_seed", 41112))
+    combined = combine_experts(result, remote_outputs)
+    layer_output = hc_post(combined["ffn_output"], result["post_z"], result["ffn_coeff"])
+    return dict(combined, layer_output=layer_output)
 
 
 def _measure_layer_tensor(actual, expected, tolerance=None):
@@ -733,6 +810,16 @@ def measure_layer_fp4(name, actual, expected, inputs):
     return results
 
 
+def _measure_expert_rows(actual, reference, count):
+    """Keep one archive observation per slot with independent budgets per valid row."""
+    if actual.shape != reference.shape or actual.dtype != reference.dtype:
+        return _measure_layer_tensor(actual, reference)
+    rows = int(count[0, 0].view("<u8")[0])
+    checks = {f"row{row}": ffn_golden.measure(actual[:, row], reference[:, row], "result") for row in range(rows)}
+    checks["padding"] = ffn_golden.measure(actual[:, rows:], reference[:, rows:], "exact")
+    return dict(passed=all(check["passed"] for check in checks.values()), elements=int(reference.size), checks=checks)
+
+
 def measure_layer_outputs(inputs, views, expected):
     """Measure layer outputs against the reference in logical shard order."""
     results = {}
@@ -743,6 +830,8 @@ def measure_layer_outputs(inputs, views, expected):
         actual = np.stack([views[name][owner] for owner in sorted(views[name])])
         if name == "weights" or "_weight_" in name:
             results[name] = _measure_layer_tensor(actual, ref, LAYER_WEIGHT_TOL)
+        elif name.endswith("_result") and inputs.options["layer"] in (20, 24, 25):
+            results[name] = _measure_expert_rows(actual, ref, expected[name.replace("_result", "_count")])
         elif name.endswith("_result"):
             results[name] = _measure_layer_tensor(actual, ref, LAYER_RESULT_TOL)
         elif name in ("split_k", "combined_k"):

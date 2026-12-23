@@ -59,7 +59,7 @@ L20 candidate headers I32[2049], their valid counts, split K[position,64] and sc
 
 The standalone CPU reference checks all eight selection headers exactly.
 The separate `layer_precision` check uses `evaluate_recipes(..., wse_mhc=True)`
-for every output, including those headers. The device uses ordinary Gate
+for every output, including those headers. The device uses Recipes Gate
 dispatch, compensated WQ-B and FFN projections, BF16 Gate and Up outputs
 before SwiGLU, and online softmax.
 
@@ -75,3 +75,23 @@ publication before preparing the front and again at Scan binding. A changed
 endpoint or a stale completion invalidates the borrow. One batch binds the actual
 Scan and attention operands. A confirmed rejection releases the failed
 preparation and leaves the original producer responsible for its cache.
+
+Gate dispatch rounds MX scales up for both local and remote inputs. Each
+valid expert row has an independent `FFN_RESULT` budget (relative difference
+threshold 0.002, at most 1% outside). Padding must match exactly.
+
+## Whole-layer replay
+
+From cann-recipes-infer at `2239704f`, put the Simpler root on `PYTHONPATH`
+and set `DSV41_FIXTURES` to the writable fixture directory and
+`DSV41_RUN_ROOT` to the run containing the accepted L20 outputs.
+Run the following on a single visible Ascend 950 with the QSLI metadata operator installed.
+
+```bash
+python -m tests.st.wse.host_build_graph.dsv41.cases.layers.l24_c1_reindex.whole_layer_recipes --out /tmp/l24-replay
+```
+
+Use a fresh output directory. The staged replay in `recipes.py` remains available.
+The full replay checks selection membership, counts and padding. Indexer query
+rotation is diagnostic. The independent CPU forward supplies the acceptance
+reference. Same-input combine and HC Post checks isolate propagation errors.

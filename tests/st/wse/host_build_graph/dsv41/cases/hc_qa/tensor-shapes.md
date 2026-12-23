@@ -58,3 +58,6 @@ The complete layer directly binds HC norm, residuals and coefficients. QA source
 ## Standalone cases
 
 `sharded` validates numerical results on 80 Cores with fixed inputs. `boundary` adds zero rows, MX32 rounding and scale boundaries, and effective K columns on the last Core. Both cases check `y`, `norm`, `coefficients` and `qa`, recompute `q` and `qscale` from the independent CPU reference's BF16 `norm`, and compare them byte for byte. Observed views of codes and scales use U8; `cube_a` and `cube_as` are exported as U8 `[1,17408]` and `[1,32]`, respectively, to check valid activations and K128 padding.
+
+The CPU QA reference accumulates decoded MX dot products in FP64 and
+rounds once to FP32 before BF16 conversion, as in the WO reference.

@@ -26,12 +26,20 @@ def qa_projection(codes, scales, weight, weight_scale):
 
 
 def recipes_mx_dot(activation, weight):
-    """Project decoded MX operands with a plain FP32 matmul; weight is [N,K]."""
-    activation = np.asarray(activation, dtype=np.float32)
-    weight = np.asarray(weight, dtype=np.float32)
+    """Project decoded MX operands; weight is [N,K].
+
+    Shared by the WO-A, WO-B and hc_qa references. The dot product is
+    accumulated in double precision and rounded to FP32 once, as ``hc_pre``
+    does for its projection, so the result does not depend on the reduction
+    order of the host BLAS. No product alignment, truncation or accumulation
+    order of a device is modelled.
+    """
+    activation = np.asarray(activation)
+    weight = np.asarray(weight)
     if activation.ndim != 2 or weight.ndim != 2 or activation.shape[1] != weight.shape[1]:
         raise ValueError("incompatible projection operands")
-    return activation @ weight.T
+    product = activation.astype(np.float64) @ weight.astype(np.float64).T
+    return product.astype(np.float32)
 
 
 def project_kv(activation, codes, scales):
@@ -132,7 +140,7 @@ def tiled_online_attention(q, pools, sinks):
 def recipes_wo(x, wa, sa, wb, sb):
     """Concatenate Wo-A's quantized group outputs before the Recipes Wo-B projection.
 
-    Both projections use plain FP32 matmul on decoded MX operands. Wo-A's result is rounded to BF16
+    Both projections round the FP64 dot product to FP32 once. Wo-A's result is rounded to BF16
     and quantized to MX32 before the eight groups are concatenated.
     """
     groups = []

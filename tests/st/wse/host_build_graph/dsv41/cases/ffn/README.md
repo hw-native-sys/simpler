@@ -21,9 +21,9 @@ empty experts, tail rows, reversed owners and the shared-weight layout.
 | ------ | --------------------- | --------------------------- | --------------------- |
 | Standalone FFN | `standard.cpp` | Yes | No Gate stage |
 | L0, L2, L3 and their Engram variants | `standard.cpp` | No | No |
-| Standalone L20 and L24 | `compensated.cpp` | Yes | No |
+| Standalone L20 and L24 | `compensated.cpp` | Yes | Yes |
 | Standalone L25 | `standard.cpp` | Yes | Yes |
-| Resident L20, L24 and L25 | `compensated.cpp` | Yes | No |
+| Resident L20, L24 and L25 | `compensated.cpp` | Yes | Yes |
 
 Both entry files instantiate the same implementation in `kernel.cpp`.
 Gate and Up each process 40 K128 panels. The standard BF16 path uses

@@ -60,13 +60,14 @@ static float tile_row_sum(TileRow<float, C> &v, float *scratch) {
     return *reinterpret_cast<volatile float *>(scratch);
 }
 
-static void scale_input_stream(BF *source, float weight, TileRow<float, kTileWidth> &result) {
+static void add_scaled_stream(BF *source, float weight, TileRow<float, kTileWidth> &result) {
     GlobalRow<BF, kTileWidth> memory(source);
     TileRow<BF, kTileWidth> raw;
-    TileRow<float, kTileWidth> value;
+    TileRow<float, kTileWidth> value, coefficient;
     TLOAD(raw, memory);
     TCVT(value, raw);
-    TMULS(result, value, weight);
+    TEXPANDS(coefficient, weight);
+    TFMA(result, value, coefficient, result);
 }
 
 struct LocalSums {
@@ -329,19 +330,13 @@ static void post_and_mix_ffn(
             TLOAD(attention_raw, attention_source);
             TCVT(post_att, attention_raw);
             for (unsigned out_stream = 0; out_stream < kStreamCount; ++out_stream) {
-                TileRow<float, kTileWidth> a0, a1, a2, a3;
-                TileRow<float, kTileWidth> sum01, sum012, sum4, weighted, output;
-
-                scale_input_stream(residual + block, mix_coefficients[8 + out_stream], a0);
-                scale_input_stream(residual + column_count + block, mix_coefficients[12 + out_stream], a1);
-                scale_input_stream(residual + 2 * column_count + block, mix_coefficients[16 + out_stream], a2);
-                scale_input_stream(residual + 3 * column_count + block, mix_coefficients[20 + out_stream], a3);
-                TADD(sum01, a0, a1);
-                TADD(sum012, sum01, a2);
-                TADD(sum4, sum012, a3);
-
-                TMULS(weighted, post_att, mix_coefficients[4 + out_stream]);
-                TADD(output, weighted, sum4);
+                // Round once per residual stream, in the production HC Post order.
+                TileRow<float, kTileWidth> output;
+                TMULS(output, post_att, mix_coefficients[4 + out_stream]);
+                add_scaled_stream(residual + block, mix_coefficients[8 + out_stream], output);
+                add_scaled_stream(residual + column_count + block, mix_coefficients[12 + out_stream], output);
+                add_scaled_stream(residual + 2 * column_count + block, mix_coefficients[16 + out_stream], output);
+                add_scaled_stream(residual + 3 * column_count + block, mix_coefficients[20 + out_stream], output);
                 TCVT(post[out_stream], output);
                 GlobalRow<BF, kTileWidth> z_dest(z + out_stream * column_count + block);
                 TSTORE(z_dest, post[out_stream]);

@@ -29,6 +29,7 @@ import numpy as np
 from tests.st.wse.host_build_graph.dsv41.cases.c1_reindex_fa import recipes as reindex
 from tests.st.wse.host_build_graph.dsv41.cases.c1_retrieval import recipes as retrieval
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import RMS_NORM_EPS
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_replay import replay_layer_index
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.k_reference import (
     decode,
@@ -36,6 +37,8 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden.k_reference import 
 )
 from tests.st.wse.host_build_graph.dsv41.cases.ffn import recipes as ffn
 from tests.st.wse.host_build_graph.dsv41.cases.hc_qa import recipes as hc
+from tests.st.wse.host_build_graph.dsv41.cases.layers import c1_decoder_replay
+from tests.st.wse.host_build_graph.dsv41.cases.layers.c1_inputs import expert_inputs
 from tests.st.wse.host_build_graph.dsv41.cases.window_qkv import recipes as qkv
 from tests.st.wse.host_build_graph.dsv41.cases.wo_projection import golden as wo
 
@@ -216,14 +219,17 @@ def execute(engine, inputs, *, index_stage=select_and_attend, observations=None)
     )
     ids, weights, _ = gate_topk_ascendc(router, logits, None)
     ids, weights = ids.to(torch.int32).cpu().numpy(), engine.host(weights)
-    mapping = layer_math.recipes_routes(cfg, ids)
-    data.update(
-        window=window,
-        choices=ids,
-        weights=weights,
-        mapping=mapping,
-        expert=expert_results(engine, inputs, hidden, mapping),
-    )
+    if cfg["layer"] in (20, 24):
+        loaded = ffn.load_experts(expert_inputs(inputs), *ffn.production_config(len(hidden), rms_norm_eps=RMS_NORM_EPS))
+        fields, outputs = c1_decoder_replay.dispatch_experts(
+            engine, inputs, engine.tensor(ids, torch.int32), hidden, loaded
+        )
+        mapping = [[(int(rank), int(token)) for rank, token in fields[f"slot{slot}_rows"]] for slot in range(4)]
+        expert = [outputs[slot][2] if mapping[slot] else np.empty((0, 5120), "f4") for slot in range(4)]
+    else:
+        mapping = layer_math.recipes_routes(cfg, ids)
+        expert = expert_results(engine, inputs, hidden, mapping)
+    data.update(window=window, choices=ids, weights=weights, mapping=mapping, expert=expert)
     return layer_math.layer_outputs(inputs, data)
 
 
