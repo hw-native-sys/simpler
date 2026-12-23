@@ -15383,9 +15383,7 @@ class Worker:
             self._fixed_input_ranges.add((identity, offset, extent))
         return tensor
 
-    def _alloc_fixed_local(
-        self, worker_id: int, cores, deviceid, shape, dtype, *, remaining=False
-    ) -> tuple[FixedMemoryAddress, ...]:
+    def _alloc_fixed_local(self, worker_id: int, cores, deviceid, shape, dtype) -> tuple[FixedMemoryAddress, ...]:
         cores, shape = tuple(cores), tuple(shape)
         if any(isinstance(value, bool) for value in (*cores, *shape)):
             raise ValueError("Core IDs and Tensor dimensions must be integers, not bools")
@@ -15415,22 +15413,16 @@ class Worker:
                     + [(offset, size) for origin, offset, size in self._fixed_input_ranges if origin == window.identity]
                 )
                 cursor = 0
-                largest = 0
-                start = 0
-                for offset, size in [*occupied, (window.nbytes, 0)]:
-                    gap = (offset - cursor) // 128 * 128
-                    if gap > largest:
-                        start, largest = cursor, gap
-                    if not remaining and gap >= reserved:
+                for offset, size in occupied:
+                    if cursor + reserved <= offset:
                         break
                     cursor = (max(cursor, offset + size) + 127) // 128 * 128
-                if largest < reserved:
+                if cursor > window.nbytes or reserved > window.nbytes - cursor:
                     raise MemoryError("WSE application SRAM capacity exhausted")
-                extent = largest if remaining else nbytes
-                plans.append((window, start, extent))
+                plans.append((window, cursor))
             created = []
             try:
-                for core, (window, cursor, extent) in zip(cores, plans):
+                for core, (window, cursor) in zip(cores, plans):
                     identity = self._burn_buffer_identity()
                     with self._child_prov_lock:
                         origin = self._child_alloc.get(window.identity)
@@ -15439,7 +15431,7 @@ class Worker:
                         owner = origin.owner_worker_id
                     buffer = wrap_vmm_window(
                         window.base + cursor,
-                        extent,
+                        nbytes,
                         bytes(identity.owner_instance_id),
                         int(identity.buffer_id),
                         f"L{self.level}",
@@ -15450,13 +15442,8 @@ class Worker:
                     with self._child_prov_lock:
                         self._record_device_alloc(buffer)
                     self._grant_fixed_mapping(buffer, worker_id, core, -1 if deviceid is None else deviceid)
-                for buffer, (window, cursor, extent) in zip(created, plans):
-                    self._fixed_allocations[buffer.identity] = (
-                        buffer,
-                        window.identity,
-                        cursor,
-                        (extent + 127) // 128 * 128,
-                    )
+                for buffer, (window, cursor) in zip(created, plans):
+                    self._fixed_allocations[buffer.identity] = (buffer, window.identity, cursor, reserved)
             except BaseException:
                 with self._child_prov_lock:
                     for buffer in created:

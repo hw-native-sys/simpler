@@ -1,0 +1,84 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Per-Core SRAM workspace allocation for standalone operators and composed layers."""
+
+from .deployment import allocate_frames
+
+
+def require_device_order(worker, device_ids):
+    """Validate the mapping from child indices to physical Devices before allocation."""
+    devices = tuple(device_ids)
+    if tuple(worker._config["device_ids"]) != devices:
+        raise ValueError("device_ids must match Worker device order")
+    return devices
+
+
+def _available_bytes(worker, window):
+    """Find the largest contiguous range usable by alloc_local in this application window."""
+    # Read the same reservations as alloc_local, including borrowed root inputs.
+    # The allocator remains responsible for the actual reservation and validation.
+    with worker._fixed_memory_lock:
+        occupied = [
+            (offset, size)
+            for _, origin, offset, size in worker._fixed_allocations.values()
+            if origin == window.identity
+        ]
+        occupied.extend(
+            (offset, size) for origin, offset, size in worker._fixed_input_ranges if origin == window.identity
+        )
+    cursor = largest = 0
+    for offset, size in sorted(occupied) + [(window.nbytes, 0)]:
+        largest = max(largest, offset - cursor)
+        cursor = (max(cursor, offset + size) + 127) // 128 * 128
+    return largest // 128 * 128
+
+
+def allocate_workspaces(batch, *stages):
+    """Finalize per-Core workspace after all stages have allocated their I/O."""
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    requests = {}
+    for stage in stages:
+        if stage["batch"] is not batch or "workspace" in stage:
+            raise ValueError("workspace requires an unbound stage from the current batch")
+        stage["workspace"] = {}
+        for child, core in stage["workspace_cores"]:
+            requests.setdefault(child, {}).setdefault(core, []).append(stage["workspace"])
+
+    # Workspace lives only as long as this batch. Retaining an output for the
+    # next batch must not retain the producer's temporary allocation.
+    children = sorted(requests)
+    memories = tuple(batch.worker.device_memory(worker_id=child) for child in children)
+    rows = tuple(tuple(requests[child]) for child in children)
+    sizes = []
+    for child, memory, cores in zip(children, memories, rows, strict=True):
+        counts = []
+        for core in cores:
+            size = _available_bytes(batch.worker, memory.get_base_addr(coreid=core))
+            if size < 128 * len(requests[child][core]):
+                raise MemoryError(f"No aligned workspace on child {child}, Core {core}")
+            counts.append(size)
+        sizes.append(counts)
+    windows, _ = allocate_frames(batch, memories, rows, sizes)
+    for child, cores, addresses in zip(children, rows, windows, strict=True):
+        for core, address in zip(cores, addresses, strict=True):
+            users = requests[child][core]
+            units, extra = divmod(address.nbytes // 128, len(users))
+            start = 0
+            for index, workspace in enumerate(users):
+                size = (units + (index < extra)) * 128
+                target = address + start
+                owner = dict(child=child, core=core)
+                workspace[child, core] = batch.view(target.tensor((size,), DataType.UINT8), address=target, **owner)
+                # Reset only the deployment marker. C++ initializes the used prefix on first launch.
+                batch.workspace(target.tensor((1,), DataType.UINT8), address=target, data=0, **owner)
+                rest = target + 1
+                batch.workspace(rest.tensor((size - 1,), DataType.UINT8), address=rest, **owner)
+                start += size

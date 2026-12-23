@@ -117,7 +117,7 @@ point-to-point DMA notifications.
   its two rows to FP64 for an 80-Core AllReduce and rounds once to FP32.
 
 WO Input and HC FFN allocate their input activations, weights and output
-frames first. A standalone entry then calls `allocate_workspaces` for that
+frames first. A standalone entry then calls [`allocate_workspaces`](common/workspace.py) for that
 operator. With a caller-owned batch, the operator returns its I/O and
 placement. The layer [binds both workspaces](layers/l0_swa/kernels/orchestration/deploy.py)
 after all stages have reserved their I/O.

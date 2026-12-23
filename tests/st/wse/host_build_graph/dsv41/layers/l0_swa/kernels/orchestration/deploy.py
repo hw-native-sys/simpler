@@ -9,7 +9,8 @@
 
 """Pending operand binding for the shared L0 input and output subgraphs."""
 
-from .....common.deployment import allocate_workspaces, core_lists
+from .....common.deployment import core_lists
+from .....common.workspace import allocate_workspaces
 from .....operators.ffn import program as ffn
 from .....operators.gate import program as gate
 from .....operators.hc_ffn import program as hc_ffn
