@@ -192,8 +192,8 @@ TEST(HbgHeapCacheTest, CacheAllocationFailurePreservesThePlacementAndPreviousEnt
     };
 
     // Warm the shared scratch pool and populate the cache. Steady-state hits perform zero
-    // allocations; warm misses end with 5 cache-publication allocations: key, offsets,
-    // old_vaddrs, live_mask, and the shared HeapPlacement snapshot.
+    // allocations; warm misses end with 4 cache-publication allocations: key_tasks, key_users,
+    // buf_info, and the shared HeapPlacement snapshot.
     // Advance budget per repeat so multi-slot LRU entries from earlier --gtest_repeat passes do not mask misses.
     static uint64_t repeat_epoch = 0;
     const uint64_t budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + (repeat_epoch++) * 8;
@@ -202,8 +202,8 @@ TEST(HbgHeapCacheTest, CacheAllocationFailurePreservesThePlacementAndPreviousEnt
     EXPECT_EQ(allocations.count, 0u);
     bind(budget + 1, false);
     const size_t miss = allocations.count;
-    ASSERT_GE(miss, 5u);
-    for (size_t fail_at : {miss - 4, miss - 3, miss - 2, miss - 1, miss}) {
+    ASSERT_GE(miss, 4u);
+    for (size_t fail_at : {miss - 3, miss - 2, miss - 1, miss}) {
         SCOPED_TRACE(fail_at);
         EXPECT_NO_THROW(bind(budget + 2, false, fail_at));
         bind(budget + 1, true);
@@ -550,9 +550,9 @@ TEST(HbgHeapCacheTest, ByteCapEvictsLeastRecentlyUsedBeforeSlotLimit) {
     OrchestratorState orch{};
     constexpr uint64_t base_budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 6000;
 
-    // Each graph has 3,400 tasks in a sequential chain with 120 explicit fanin edges per task
-    // after the warm prefix: ~394k fanin edges -> ~3.3 MiB retained snapshot (< 4 MiB single-entry cap).
-    // Five entries (~16.5 MiB) exceed the 16 MiB total cache byte cap well before the 16-slot limit.
+    // Each graph has 7,000 tasks in a sequential chain with 120 explicit fanin edges per task
+    // after the warm prefix: ~826k fanin edges -> ~3.42 MiB retained snapshot (< 4 MiB single-entry cap).
+    // Five entries (~17.1 MiB) exceed the 16 MiB total cache byte cap well before the 16-slot limit.
     auto run_large_entry = [&](uint64_t idx, bool expect_hit) {
         ASSERT_TRUE(orch.init(
             sm->sm_base, reinterpret_cast<void *>(HEAP_VIRTUAL_BASE), MAX_HEAP_CAPACITY, CHIP_DEFAULT_GRAPH_TASKS
@@ -562,7 +562,7 @@ TEST(HbgHeapCacheTest, ByteCapEvictsLeastRecentlyUsedBeforeSlotLimit) {
         kernels.aiv0_kernel_id = 0;
         uint32_t shape[] = {16};
         TensorCreateInfo output(shape, 1, DataType::INT32);
-        constexpr int kTasks = 3400;
+        constexpr int kTasks = 7000;
         constexpr int kFaninWindow = 120;
         std::vector<TaskId> tids;
         tids.reserve(kTasks);
@@ -613,16 +613,16 @@ TEST(HbgHeapCacheTest, SingleEntryByteLimitUsesUnifiedSnapshotAccounting) {
     auto *sm = simpler::ut::make_shared_memory(arena, CHIP_DEFAULT_GRAPH_TASKS);
     ASSERT_NE(sm, nullptr);
     OrchestratorState orch{};
-    constexpr int kTasks = 4400;
+    constexpr int kTasks = 8500;
     constexpr int kMaxFanin = 120;
     constexpr uint64_t base_budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 7000;
 
-    // With kTasks = 4400 (nbufs = 4400, flat_users = 4400):
-    //   fixed_words = 6 + 2*4400 + 4*4400 + 4400 = 30,806 -> 246,448 bytes
-    //   per-buffer snapshot arrays = 4400 * (2*8 + 1) = 74,800 bytes
-    //   base excluding sizeof(HeapPlacement) = 321,248 bytes.
-    // Adding 484,132 fanin words reaches exactly 4,194,304 bytes (4 MiB) before sizeof(HeapPlacement),
-    // so unified accounting must reject it; 484,100 fanin words stays within 4 MiB including
+    // With kTasks = 8500 (nbufs = 8500, flat_users = 8500):
+    //   task headers + users = (8500 + 8500) * 4 = 68,000 bytes
+    //   per-buffer CachedBufferInfo = 8500 * 32 = 272,000 bytes
+    //   base excluding sizeof(HeapPlacement) = 340,000 bytes.
+    // Adding 963,576 int32 fanin words reaches exactly 4,194,304 bytes (4 MiB) before sizeof(HeapPlacement),
+    // so unified accounting must reject it; 963,500 fanin words stays within 4 MiB including
     // sizeof(HeapPlacement) and must be admitted and hit with zero allocations.
     auto run_with_fanins = [&](size_t target_fanins, uint64_t budget, bool expect_hit, size_t *alloc_out) {
         ASSERT_TRUE(orch.init(
@@ -673,13 +673,13 @@ TEST(HbgHeapCacheTest, SingleEntryByteLimitUsesUnifiedSnapshotAccounting) {
     };
 
     // Over 4 MiB once sizeof(HeapPlacement) is included: never cached.
-    run_with_fanins(484132, base_budget, false, nullptr);
-    run_with_fanins(484132, base_budget, false, nullptr);
+    run_with_fanins(963576, base_budget, false, nullptr);
+    run_with_fanins(963576, base_budget, false, nullptr);
 
     // Just below 4 MiB including sizeof(HeapPlacement): admitted and hits with zero allocations.
     size_t allocs = 999;
-    run_with_fanins(484100, base_budget + 1, false, nullptr);
-    run_with_fanins(484100, base_budget + 1, true, &allocs);
+    run_with_fanins(963500, base_budget + 1, false, nullptr);
+    run_with_fanins(963500, base_budget + 1, true, &allocs);
     EXPECT_EQ(allocs, 0u);
 }
 
@@ -826,4 +826,208 @@ TEST(HbgHeapCacheTest, WarmGraphCacheHitPerformsZeroHeapAllocations) {
     allocs = 999;
     run_graph_bind(true, base_budget + 1, true, &allocs);
     EXPECT_EQ(allocs, 0u);
+}
+
+TEST(HbgHeapCacheTest, WarmShuffledIndirectInputHitsPerformZeroHeapAllocations) {
+    if (run_in_isolated_child(
+            "SIMPLER_HEAP_INDIRECT_ZERO_ALLOC_CHILD",
+            "HbgHeapCacheTest.WarmShuffledIndirectInputHitsPerformZeroHeapAllocations"
+        )) {
+        return;
+    }
+
+    DeviceArena arena;
+    auto *sm = simpler::ut::make_shared_memory(arena, CHIP_DEFAULT_GRAPH_TASKS);
+    ASSERT_NE(sm, nullptr);
+    OrchestratorState orch{};
+    constexpr uint64_t base_budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 9000;
+
+    auto run_indirect_bind = [&](bool swap_last_source, bool expect_hit, size_t *alloc_out) {
+        ASSERT_TRUE(orch.init(
+            sm->sm_base, reinterpret_cast<void *>(HEAP_VIRTUAL_BASE), MAX_HEAP_CAPACITY, CHIP_DEFAULT_GRAPH_TASKS
+        ));
+        orch.begin_scope();
+        MixedKernels kernels{};
+        kernels.aiv0_kernel_id = 0;
+        uint32_t shape[] = {16};
+        TensorCreateInfo output(shape, 1, DataType::INT32);
+        CoreTaskArgs prod_args;
+        prod_args.add_output(output);
+        std::vector<TaskOutputTensors> tasks;
+        tasks.reserve(264);
+        tasks.push_back(orch.submit_task(kernels, prod_args));
+        const TaskId t0_id = tasks[0].task_id();
+        for (int i = 1; i < 260; ++i) {
+            CoreTaskArgs args;
+            args.add_output(output);
+            if (i == 1) args.set_dependencies(&t0_id, 1);
+            tasks.push_back(orch.submit_task(kernels, args));
+        }
+        orch.end_scope();
+
+        uint64_t table[32]{};
+        for (int k = 0; k < 32; ++k) {
+            const int slot_idx = (k * 13 + 5) & 31;  // Shuffled non-monotonic slots.
+            const int src_idx = (k == 31 && swap_last_source) ? 4 : ((k % 3) + 1);
+            const uint64_t view_addr =
+                (k == 15) ? 0x20000ULL : tasks[static_cast<size_t>(src_idx)].get_ref(0).buffer.addr;
+            orch.indirect_inputs.push_back(
+                {&table[slot_idx], view_addr, tasks[static_cast<size_t>(20 + k)].task_id().local_id(), UINT32_MAX}
+            );
+        }
+
+        simpler::hbg::HeapPlanOptions options;
+        options.max_conflict_checks = base_budget;
+        simpler::hbg::HeapPlanStats stats;
+        PlanAllocations allocations{0, 0, false, false};
+        bool planned = false;
+        {
+            plan_allocations = &allocations;
+            RAIIScopeGuard stop([] {
+                plan_allocations = nullptr;
+            });
+            planned =
+                simpler::hbg::plan_and_rewrite_host_heap(orch, orch.task_allocator.active_count(), options, &stats);
+        }
+        ASSERT_TRUE(planned);
+        EXPECT_FALSE(stats.fell_back_to_raw);
+        EXPECT_EQ(stats.placement_cache_hit, expect_hit);
+        if (alloc_out != nullptr) *alloc_out = allocations.count;
+    };
+
+    // Populate both same-header indirect variants so scratch reaches steady-state capacity.
+    run_indirect_bind(false, false, nullptr);
+    run_indirect_bind(true, false, nullptr);
+
+    // Warm MRU hit and warm same-header secondary hit must both perform zero heap allocations.
+    size_t allocs = 999;
+    run_indirect_bind(true, true, &allocs);
+    EXPECT_EQ(allocs, 0u);
+
+    allocs = 999;
+    run_indirect_bind(false, true, &allocs);
+    EXPECT_EQ(allocs, 0u);
+
+    allocs = 999;
+    run_indirect_bind(true, true, &allocs);
+    EXPECT_EQ(allocs, 0u);
+}
+
+TEST(HbgHeapCacheTest, SpeculativeRollbackPreservesOriginalAddressesOnBadAlloc) {
+    if (run_in_isolated_child(
+            "SIMPLER_HEAP_SPEC_OOM_ROLLBACK_CHILD",
+            "HbgHeapCacheTest.SpeculativeRollbackPreservesOriginalAddressesOnBadAlloc"
+        )) {
+        return;
+    }
+
+    DeviceArena arena;
+    auto *sm = simpler::ut::make_shared_memory(arena, CHIP_DEFAULT_GRAPH_TASKS);
+    ASSERT_NE(sm, nullptr);
+    OrchestratorState orch{};
+    constexpr uint64_t kBufferBytes = PACKED_OUTPUT_ALIGN;
+    constexpr uint64_t base_budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 9500;
+
+    auto build_graph = [&](bool with_many_tail_refs) {
+        ASSERT_TRUE(orch.init(
+            sm->sm_base, reinterpret_cast<void *>(HEAP_VIRTUAL_BASE), MAX_HEAP_CAPACITY, CHIP_DEFAULT_GRAPH_TASKS
+        ));
+        orch.begin_scope();
+        MixedKernels kernels{};
+        kernels.aiv0_kernel_id = 0;
+        uint32_t shape[] = {16};
+        TensorCreateInfo output(shape, 1, DataType::INT32);
+        CoreTaskArgs prod_args;
+        prod_args.add_output(output);
+        auto pre0 = orch.submit_task(kernels, prod_args);
+        CoreTaskArgs pre1_args;
+        pre1_args.add_output(output);
+        TaskId pre0_id = pre0.task_id();
+        pre1_args.set_dependencies(&pre0_id, 1);
+        auto pre1 = orch.submit_task(kernels, pre1_args);
+        CoreTaskArgs g0_args;
+        g0_args.add_input(pre1.get_ref(0));
+        auto g0 = orch.submit_task(kernels, g0_args);
+        std::vector<TaskId> tail_readers;
+        CoreTaskArgs reader_args;
+        reader_args.add_input(pre1.get_ref(0));
+        reader_args.add_output(output);
+        for (int i = 0; i < 256; ++i) {
+            auto r = orch.submit_task(kernels, i < 64 ? reader_args : prod_args);
+            if (with_many_tail_refs && i < 64) tail_readers.push_back(r.task_id());
+        }
+        orch.end_scope();
+
+        void *exec_base = nullptr;
+        void *exec_end = nullptr;
+        void *out_base = nullptr;
+        void *out_end = nullptr;
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &exec_base, &exec_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(2 * kBufferBytes), &out_base, &out_end)
+        );
+        auto &g0_st = orch.sm_header->tasks.storage_at(g0.task_id().local_id());
+        g0_st.slot.task_kind = TaskKind::GRAPH;
+        g0_st.task.graph_execution_address = reinterpret_cast<uint64_t>(exec_base);
+        g0_st.task.graph_execution_bytes = kBufferBytes;
+        g0_st.task.packed_buffer_base = out_base;
+        g0_st.task.packed_buffer_end = out_end;
+
+        for (TaskId tid : tail_readers) {
+            auto &st = orch.sm_header->tasks.storage_at(tid.local_id());
+            st.payload.tensor_data()[0].buffer.addr = reinterpret_cast<uint64_t>(out_base);
+            st.payload.tensor_data()[0].owner_task_id = g0.task_id();
+        }
+    };
+
+    // Warm the cache with zero tail refs so tail_rewrites/tail_users start with 0 capacity,
+    // while pre1 reuses pre0's slot (non-identity speculative rewrite!).
+    simpler::hbg::HeapPlanOptions options;
+    options.max_conflict_checks = base_budget;
+    simpler::hbg::HeapPlanStats stats;
+    build_graph(false);
+    ASSERT_TRUE(simpler::hbg::plan_and_rewrite_host_heap(orch, orch.task_allocator.active_count(), options, &stats));
+    const uint64_t planned_pre0 = orch.sm_header->tasks.storage_at(0).payload.tensor_data()[0].buffer.addr;
+    const uint64_t planned_pre1 = orch.sm_header->tasks.storage_at(1).payload.tensor_data()[0].buffer.addr;
+    EXPECT_EQ(planned_pre1, planned_pre0);
+    EXPECT_NE(planned_pre1, HEAP_VIRTUAL_BASE + kBufferBytes);
+
+    // Now build same-header graph with 64 tail refs and fail the very first allocation (tail_rewrites growth)
+    // AFTER pre0 and pre1 have been speculatively rewritten. Every original tensor address must be restored.
+    build_graph(true);
+    const int32_t total_tasks = orch.task_allocator.active_count();
+    std::vector<std::vector<uint64_t>> orig_addrs(static_cast<size_t>(total_tasks));
+    for (int32_t i = 0; i < total_tasks; ++i) {
+        const auto &payload = orch.sm_header->tasks.storage_at(i).payload;
+        orig_addrs[static_cast<size_t>(i)].reserve(static_cast<size_t>(payload.tensor_count));
+        for (int32_t j = 0; j < payload.tensor_count; ++j) {
+            orig_addrs[static_cast<size_t>(i)].push_back(payload.tensor_data()[j].buffer.addr);
+        }
+    }
+    ASSERT_EQ(orig_addrs[1][0], HEAP_VIRTUAL_BASE + kBufferBytes);
+
+    PlanAllocations allocations{0, 1, true, false};
+    bool threw = false;
+    {
+        plan_allocations = &allocations;
+        RAIIScopeGuard stop([] {
+            plan_allocations = nullptr;
+        });
+        try {
+            simpler::hbg::plan_and_rewrite_host_heap(orch, total_tasks, options, &stats);
+        } catch (const std::bad_alloc &) {
+            threw = true;
+        }
+    }
+    EXPECT_TRUE(threw);
+    EXPECT_TRUE(allocations.failed);
+    for (int32_t i = 0; i < total_tasks; ++i) {
+        const auto &payload = orch.sm_header->tasks.storage_at(i).payload;
+        for (int32_t j = 0; j < payload.tensor_count; ++j) {
+            EXPECT_EQ(payload.tensor_data()[j].buffer.addr, orig_addrs[static_cast<size_t>(i)][static_cast<size_t>(j)])
+                << "task=" << i << " tensor=" << j << " leaked speculative write after bad_alloc";
+        }
+    }
 }
