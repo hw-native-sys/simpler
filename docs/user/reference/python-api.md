@@ -701,7 +701,7 @@ See [passing programs to nested schedulers](../../callable-identity-registration
 
 ### SpmdTaskArgs
 
-For a local or standalone Direct MPI L3 submitting one CHIP callable to several workers,
+For a local or Direct MPI L3 submitting one CHIP callable to several workers,
 construct one template in the orchestration callback. Keep each backing
 allocation live through run completion.
 
@@ -740,11 +740,16 @@ group = orch.submit_next_level_group(chip, args, config, workers=workers)
 - `add_domain_context(domain)` appends the device context for `workers[r]`,
   even if domain membership uses a different order. Supply window descriptors
   in logical rank order. For Direct MPI the L2 resolves its device context in
-  the scalar slot you specified. Only local CHIP groups support `ccu_bindings`.
+  the scalar slot you specified. A standalone L3 and an L3 under L4 both
+  address their direct L2 children by worker ID. Worker IDs are scoped to the
+  submitting L3 and are independent of MPI ranks, physical device IDs and
+  global device ranks. For an L4 domain borrowed with `orch.get_domain(ref)`, only chips
+  granted to this L3 can participate. Each keeps its global domain rank.
+  Only local CHIP groups support `ccu_bindings`.
 - `add_dep(*handles)` and `add_dep_wait(*handles)` apply to the whole group.
   A consumer of just `outputs[0]` waits for every member to finish. An invalid
   member prevents the entire submission. Use a list of complete `TaskArgs`
-  for nested controllers, remote dispatchers or members needing different
+  for L4-to-L3 dispatch, remote dispatchers or members needing different
   computation to prepare their arguments.
 
 ### Invocation workspace capacity

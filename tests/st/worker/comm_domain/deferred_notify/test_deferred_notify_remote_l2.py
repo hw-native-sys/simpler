@@ -16,9 +16,8 @@ import pytest
 import torch
 from simpler.mpi_direct_supervisor import run_supervisor
 from simpler.remote_l3_protocol import ControlName
-from simpler.remote_l3_session import get_inner_handle
 from simpler.startup_preparation import NodeStartupHook
-from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType
+from simpler.task_interface import CallConfig, CommBufferSpec, DataType, SpmdTaskArgs, TaskArgs, TensorArgType
 from simpler.worker import RemoteCallable, Worker
 
 from simpler_setup import SceneTestLevel, scene_level
@@ -251,7 +250,7 @@ def _run_deferred_notify(worker, targets, platform):
 
 
 @contextmanager
-def _deferred_notify_request(worker, targets, handle):
+def _deferred_notify_request(worker, targets, handle, *, spmd=False):
     scene = local_scene.TestDeferredNotifyDemo()
     expected = scene.generate_args({})
     scene.compute_golden(expected, {})
@@ -294,9 +293,17 @@ def _deferred_notify_request(worker, targets, handle):
                 # The CHIP signature drives Host writeback even with the default dependency tag.
                 args.add_tensor(make_tensor_arg(worker, host_result))
             args.add_tensor(member.buffers["notify_counter"].tensor((1,), DataType.INT32))
-            args.add_domain_context(domain, rank)
+            if not spmd:
+                args.add_domain_context(domain, rank)
             tasks.append(args)
-        orch.submit_next_level_group(handle, tasks, cfg, workers=targets)
+        if spmd:
+            template = SpmdTaskArgs()
+            for index in range(tasks[0].tensor_count()):
+                template.add_tensor([task.tensor(index) for task in reversed(tasks)], tasks[0].tag(index))
+            template.add_domain_context(domain)
+            orch.submit_next_level_group(handle, template, cfg, workers=targets[::-1])
+        else:
+            orch.submit_next_level_group(handle, tasks, cfg, workers=targets)
 
     def verify(orch, _args, _cfg):
         data = orch.copy_from_domain(domain, 0, nbytes, buffer="result")
@@ -327,9 +334,7 @@ class _NestedDeferredNotify:
     @contextmanager
     def task_scope(self, args):
         global _nested_exchange  # noqa: PLW0603 -- scoped bridge to the importable dispatcher
-        digest = b"".join(int(args.scalar(i)).to_bytes(8, "little") for i in range(4))
-        handle = get_inner_handle(digest.hex())
-        with _deferred_notify_request(self.worker, [0, 1], handle) as exchange:
+        with _deferred_notify_request(self.worker, [0, 1], args.handle(0), spmd=bool(args.scalar(0))) as exchange:
             _nested_exchange = exchange
             try:
                 yield
@@ -356,16 +361,16 @@ def _nested_controller(context):
     scene = local_scene.TestDeferredNotifyDemo()
     chip = worker.register(scene._compile_l3_callables(l3.platform)["deferred_notify"])  # noqa: SLF001
     dispatcher = worker.register(RemoteCallable(f"{__name__}:_nested_orchestration"), workers=[0])
-    args = TaskArgs()
-    digest = bytes(chip.digest)
-    for index in range(0, len(digest), 8):
-        args.add_scalar(int.from_bytes(digest[index : index + 8], "little"))
     worker.init()
 
     def submit(orch, task, config):
         orch.submit_next_level(dispatcher, task, config, worker=0)
 
-    worker.run(submit, args)
+    for spmd in (False, True):
+        args = TaskArgs()
+        args.add_handle(chip)
+        args.add_scalar(int(spmd))
+        worker.run(submit, args)
 
 
 def _run_nested_deferred_notify(tmp_path, platform, host, devices, device_ips=None, python_executable=None):

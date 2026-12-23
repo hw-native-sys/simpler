@@ -528,9 +528,10 @@ class Orchestrator:
     def _expand_spmd(self, args: SpmdTaskArgs, workers: list[int], remote_chips: list[bool]) -> list[TaskArgs]:
         direct_mpi = any(remote_chips)
         if direct_mpi:
-            session = self._worker._mpi_direct_session if self._worker is not None else None
-            if not all(remote_chips) or session is None or session.topology.controller_level != 3:
-                raise ValueError("SpmdTaskArgs requires local CHIPs or a standalone Direct MPI L3-to-L2 group")
+            assert self._worker is not None
+            chips = self._worker._mpi_direct_chip_ids
+            if self._worker.level != 3 or not all(remote_chips) or not chips.issuperset(workers):
+                raise ValueError("SpmdTaskArgs requires direct L2 CHIP children of the submitting L3")
         elif self._worker is not None:
             if self._worker.level != 3:
                 raise ValueError("SpmdTaskArgs requires an L3-to-L2 CHIP submission")
@@ -576,8 +577,8 @@ class Orchestrator:
         """Submit one group DAG node from a list of TaskArgs or a CHIP template.
 
         A single ``SpmdTaskArgs`` selects tensor descriptors by logical rank
-        and resolves domain resources by worker ID for local or standalone
-        Direct MPI L3-to-L2 submissions. The full group must pass
+        and resolves domain resources by worker ID for local or Direct MPI
+        L3-to-L2 submissions, including nested L3s. The full group must pass
         the same validation as an explicit list before it can be published.
 
         ``workers`` contains the exact stable NEXT_LEVEL worker id for each
