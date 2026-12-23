@@ -14,5 +14,8 @@ constexpr unsigned HEADS = 0;
 constexpr unsigned PACKET = 8192;
 constexpr unsigned CODES = 12416;
 constexpr unsigned SCALES = 45184;
-constexpr unsigned ARENA = 46208;
+constexpr unsigned GATHERED = 46208;
+constexpr unsigned TABLE = GATHERED + 8 * 4224;
+constexpr unsigned NOTIFY = TABLE + 320;
+constexpr unsigned ARENA = NOTIFY + 64;
 }  // namespace layout

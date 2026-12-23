@@ -12,6 +12,7 @@
 #include "dma_engine.h"
 #include "wse/dma_counter.h"
 #include <array>
+#include <cstring>
 #include <cassert>
 #include <future>
 
@@ -60,11 +61,9 @@ void check_byte_progress() {
     started.get_future().wait();
     auto small = port.submit(port.engine, 1, {to + bytes, from, 1, 1, 0, 0});
     admitted.set_value();
-    port.wait(port.engine, large);
-    port.wait(port.engine, small);
+    port.wait_source(port.engine, large);
+    port.wait_source(port.engine, small);
     assert(dst.counter == bytes && dst.payload[bytes - 1] == 17);
-    port.release(port.engine, large);
-    port.release(port.engine, small);
     engine.unbind();
 }
 
@@ -105,10 +104,8 @@ void check_shared_counter() {
     const auto one = left.submit(left.engine, 0, {windows[2].base, windows[0].base, 1, bytes, 0, 0, counter});
     const auto two = right.submit(right.engine, 0, {windows[2].base + bytes, windows[1].base, 1, bytes, 0, 0, counter});
     read.get();
-    left.wait(left.engine, one);
-    right.wait(right.engine, two);
-    left.release(left.engine, one);
-    right.release(right.engine, two);
+    left.wait_source(left.engine, one);
+    right.wait_source(right.engine, two);
     assert(dst.counter == threshold);
     failed = true;
     try {
@@ -124,7 +121,8 @@ int main() {
     check_byte_progress();
     check_shared_counter();
     using namespace wse;
-    std::array<uint8_t, 32> src{}, peer{}, foreign{};
+    std::array<uint8_t, 32> src{}, foreign{};
+    alignas(uint32_t) std::array<uint8_t, 32> peer{};
     struct {
         std::array<uint8_t, 32> payload;
         uint32_t counters[2];
@@ -202,9 +200,6 @@ int main() {
     a_begun.get_future().wait();
     const auto second = port.submit(port.engine, 3, {to + 24, from + 20, 1, 4, 0, 0, notify + 4});
     assert(!port.test(port.engine, first));
-    must_reject([&] {
-        port.release(port.engine, first);
-    });
     admit_b.set_value();
     b_finished.get_future().wait();
     assert(port.test(port.engine, second) && !port.test(port.engine, first));
@@ -213,19 +208,21 @@ int main() {
     for (size_t i = 0; i < 4; ++i)
         assert(dst[24 + i] == src[20 + i]);
 
-    port.release(port.engine, second);
+    port.wait_source(port.engine, second);
     must_reject([&] {
         port.test(port.engine, second);
     });
     resume_a.set_value();
-    port.wait(port.engine, first);
+    port.wait_source(port.engine, first);
     assert(__atomic_load_n(notices, __ATOMIC_ACQUIRE) == 12);
     for (size_t row = 0; row < 3; ++row) {
         for (size_t i = 0; i < 4; ++i)
             assert(dst[6 * row + i] == src[8 * row + i]);
         assert(dst[6 * row + 4] == 0xff && dst[6 * row + 5] == 0xff);
     }
-    port.release(port.engine, first);
+    must_reject([&] {
+        port.wait_source(port.engine, first);
+    });
     engine.unbind();
     engine.unbind();
 
@@ -261,15 +258,18 @@ int main() {
         assert(dst[row * prefetch.dst_stride_bytes + 4] == 0xff && dst[row * prefetch.dst_stride_bytes + 5] == 0xff);
     }
     engine.bind(slots, done, {});
-    for (const auto index : {2, 3}) {
-        must_reject([&] {
-            port.submit(port.engine, 0, {to, windows[index].base, 1, 4, 0, 0});
-        });
-        must_reject([&] {
-            port.submit(port.engine, 0, {to, windows[index].base, 1, 4, 0, 0, notify});
-        });
-    }
-    assert(notices[0] == 24);  // Same-Device pull and home GM prefetch.
+    peer[0] = 91;
+    auto pull = port.submit(port.engine, 0, {to, windows[2].base, 1, 4, 0, 0, notify});
+    port.wait_source(port.engine, pull);
+    assert(dst[0] == 91 && notices[0] == 28);
+
+    must_reject([&] {
+        port.submit(port.engine, 0, {to, windows[3].base, 1, 4, 0, 0});
+    });
+    must_reject([&] {
+        port.submit(port.engine, 0, {to, windows[3].base, 1, 4, 0, 0, notify});
+    });
+    assert(notices[0] == 28);
     DmaTransfer edge{to + 28, from + src.size() - 4, 1, 4, 4, 4};
     auto beyond = edge;
     ++beyond.src;
@@ -282,8 +282,7 @@ int main() {
         port.submit(port.engine, 3, beyond);
     });
     const auto edge_event = port.submit(port.engine, 3, edge);
-    port.wait(port.engine, edge_event);
-    port.release(port.engine, edge_event);
+    port.wait_source(port.engine, edge_event);
     engine.unbind();
     for (size_t i = 28; i < 32; ++i)
         assert(dst[i] == src[src.size() - 32 + i]);
@@ -306,28 +305,35 @@ int main() {
     reject({to, home_gm.base, 1, 4, 0, 0});
     reject({home_gm.base, from, 1, 4, 0, 0});
     reject({to, windows[2].base, 1, 4, 0, 0});
-    reject({windows[2].base, from, 1, 4, 0, 0});
+    reject({windows[2].base, from, 1, 4, 0, 0, notify});
     reject({windows[3].base, from, 1, 4, 0, 0});
     reject({to + sizeof(receiver) - 9, from, 2, 4, 8, 6});
     reject({to, from, 2, 4, 8, 3});
-    reject({windows[2].base, from, 1, 4, 0, 0, windows[2].base + 8});
+    reject({windows[2].base, from, 1, 4, 0, 0, windows[2].base + 32});
     reject({to, from, 1, 4, 0, 0, to});
     reject({to, from, 2, 3, 4, 7, to + 4});  // Last counter byte overlaps row two.
     reject({to, from, 1, 4, 0, 0, from});
     reject({to, from, 1, 4, 0, 0, to + sizeof(receiver)});
     const auto pushed = sender.submit(sender.engine, 0, a);
-    sender.wait(sender.engine, pushed);
+    sender.wait_source(sender.engine, pushed);
     assert(__atomic_load_n(notices, __ATOMIC_ACQUIRE) == 12);
     for (size_t i = 0; i < dst.size(); ++i)
         assert(dst[i] == (i < 18 && i % 6 < 4 ? src[i / 6 * 8 + i % 6] : 0xff));
-    sender.release(sender.engine, pushed);
     const auto reused_push = sender.submit(sender.engine, 0, a);
     assert(reused_push.slot == pushed.slot && reused_push.id != pushed.id);
     must_reject([&] {
         sender.test(sender.engine, pushed);
     });
-    sender.wait(sender.engine, reused_push);
-    sender.release(sender.engine, reused_push);
+    sender.wait_source(sender.engine, reused_push);
     assert(notices[0] == 24);
+    producer.unbind();
+    producer.bind(slots, done, {}, [&](const DmaTraceEntry &e) {
+        assert(e.src_device == 8 && e.src_core == 0 && e.dst_device == 11 && e.dst_core == 1);
+    });
+    auto remote = sender.submit(sender.engine, 0, {windows[2].base, from, 2, 4, 8, 8, windows[2].base + 16});
+    sender.wait_source(sender.engine, remote);
+    uint32_t bytes = 0;
+    std::memcpy(&bytes, peer.data() + 16, sizeof(bytes));
+    assert(bytes == 8 && peer[0] == 0 && peer[11] == 11);
     producer.unbind();
 }

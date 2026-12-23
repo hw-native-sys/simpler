@@ -11,8 +11,13 @@
 
 from simpler.task_interface import DataType as DT
 
-from .....common.deployment import FrameInputs, allocate_frames, place_blocks, require_die
-from .....common.peer_binding import prepare_sram_peers
+from .....common.deployment import (
+    FrameInputs,
+    allocate_frames,
+    collective_table,
+    place_blocks,
+    require_die,
+)
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
 
@@ -64,6 +69,8 @@ def _initialize(initial, address, slot, device, rank, inputs, resident, mask):
     ):
         initial.write(region(start, len(payload)), payload)
     batch.output(region(L.Z, L.TABLE - L.Z))
+    batch.workspace(region(L.PARTIAL, L.NOTIFY - L.PARTIAL))
+    batch.counters(region(L.NOTIFY, L.INPUTS - L.NOTIFY))
     remote = sum(size for index, (_, size, _, _) in enumerate(FIELDS) if mask & (1 << index))
     if remote:
         batch.workspace(region(L.INPUTS, remote))
@@ -81,7 +88,7 @@ def _initialize(initial, address, slot, device, rank, inputs, resident, mask):
             value = (address + cursor).tensor(shape, dtype)
             cursor += size
         operands.append(value)
-    return (arena.tensor, *operands), region(0, cursor).tensor, region(L.STATISTICS, 1024), region(L.TABLE, 3200)
+    return (arena.tensor, *operands), region(0, cursor).tensor, region(L.TABLE, L.PARTIAL - L.TABLE)
 
 
 def prepare(batch, inputs, *, device_ids, owners, placement, pending):
@@ -118,9 +125,32 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
         _initialize(initial, address, slot, device_ids[slot[0]], rank, inputs, resident, masks[rank])
         for rank, (address, slot) in enumerate(zip(addresses, slots, strict=True))
     ]
-    blocks, frames, stats, tables = zip(*plans, strict=True)
-    prepare_sram_peers(batch, name="HC statistics", sources=stats, targets=tables)
-    initial.retain(cleanup, tables)
+    blocks, frames, tables = zip(*plans, strict=True)
+    members = sorted(slots, key=lambda slot: (device_ids[slot[0]], slot[1]))
+
+    def buffers(pe):
+        return collective_table(
+            memories,
+            slots,
+            addresses,
+            members,
+            pe,
+            lambda base: (
+                base + L.PARTIAL + 512 * pe,
+                512,
+                base + L.PARTIAL + 2048 + 512 * pe,
+                512,
+                base + L.PARTIAL + 4096 + 1024 * pe,
+                1024,
+                base + L.NOTIFY + 4 * 13 * pe,
+                13,
+            ),
+        )
+
+    data = b"".join(buffers(pe) for pe in range(4))
+    for table in tables:
+        initial.write(table, data)
+    initial.retain(cleanup)
     outputs = {
         name: tuple(
             Endpoint(address + offset, size, child, core, device_ids[child])

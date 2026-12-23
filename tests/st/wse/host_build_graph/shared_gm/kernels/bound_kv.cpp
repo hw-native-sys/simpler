@@ -28,8 +28,7 @@ extern "C" void kernel_entry(int64_t *args) {
         );
         auto probe = reinterpret_cast<void (*)(bool)>(dlsym(RTLD_DEFAULT, "wse_dma_submitted"));
         if (probe) probe(wse::dma_test(args, event));
-        wse::dma_wait(args, event);
-        wse::dma_release(args, event);
+        wse::dma_wait_source(args, event);
         return;
     }
     pto::Tile<pto::Location::Vec, int32_t, 1, 128> tile;

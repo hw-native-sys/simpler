@@ -85,7 +85,7 @@ def _layer_groups(binding, orders):
     for child, device in enumerate(devices):
         if child == 0:
             expected[132, device, 0] = (_members((device,), orders[device][132]), 5)
-        expected[26, device, 0] = (_members((device,), orders[device][26]), 3)
+        expected[26, device, 0] = (_members((device,), orders[device][26]), 1)
         for index in range(2):
             token = 2 * child + index
             blocks = orders[device][138][15 * index : 15 * index + 15]
@@ -112,7 +112,7 @@ def _layer_groups(binding, orders):
         (138, 4, 2),
         (134, 2, 20),
         (101, 6, 2 + exchange),
-        (234, 5, 9),
+        (234, 5, 2),
         (238, 5, 7),
         (238, 4, 5),
         (244, 4, 5 + keep),

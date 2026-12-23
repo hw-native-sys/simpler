@@ -11,7 +11,7 @@
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
 #include "intrinsic.h"
-#include <wse/group.h>
+#include <wse/collective.h>
 #include "../orchestration/layout.h"
 #include "../../../../common/exchange/rows.h"
 #include "mx32_tile.h"
@@ -49,6 +49,14 @@ static void pack_wo_head(unsigned pe, HeadAt head_at, float *rotation_base, uint
         }
     }
 }
+static void unpack_wo_heads(unsigned pe, uint8_t *packet, uint8_t *codes_base, uint8_t *scales_base) {
+    for (unsigned t = 2 * pe; t < 2 * pe + 2; ++t)
+        for (unsigned h = 0; h < 8; ++h) {
+            exchange::copy_bytes(codes_base + 4096 * t + 512 * h, packet + 4224 * h + 512 * t, 512);
+            exchange::copy_bytes(scales_base + 128 * t + 16 * h, packet + 4224 * h + 4096 + 16 * t, 16);
+        }
+}
+
 }  // namespace
 
 extern "C" void kernel_entry(int64_t *args) {
@@ -79,17 +87,16 @@ extern "C" void kernel_entry(int64_t *args) {
         return reinterpret_cast<Bf16 *>((transfers & 2) ? arena + layout::HEADS + token * 1024 : bytes(2 + token));
     };
     pack_wo_head(pe, local_head, reinterpret_cast<float *>(rotation), arena + layout::PACKET);
-    // All input reads are complete and all eight packets in each head group are ready.
     pipe_sync();
-    group.sync();
-    auto codes = [&](unsigned source, uint64_t) {
-        return bytes(10 + source);
-    };
-    auto scales = [&](unsigned source, uint64_t) {
-        return bytes(10 + source) + 4096;
-    };
-    exchange::gather_rows(pe, 8, 8, exchange::UniformColumns{512}, codes, arena + layout::CODES);
-    exchange::gather_rows(pe, 8, 8, exchange::UniformColumns{16}, scales, arena + layout::SCALES);
+    block.sync();
+    if (pe == 0) {
+        const auto *ranks = reinterpret_cast<const std::array<uint32_t, 8> *>(arena + layout::TABLE);
+        const auto *buffers = reinterpret_cast<const std::array<wse::CollectiveBuffer, 8> *>(ranks + 1);
+        // The parent may span four Devices. Head groups stay within one Device.
+        const auto first = group.rank() / 64 * 64;
+        wse::allgather(args, wse::GroupRanks<8>{group, *ranks, first}, *buffers, 4224);
+    }
+    block.sync();
+    unpack_wo_heads(pe, arena + layout::GATHERED, arena + layout::CODES, arena + layout::SCALES);
     pipe_sync();
-    group.sync();
 }
