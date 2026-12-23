@@ -116,7 +116,7 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
                     core=core,
                     device_id=device_ids[child],
                 )
-                replicas.append(_read(worker, frame.address + L.STATISTICS, 1024))
+                replicas.append(_read(worker, frame.address + L.WORKSPACE, 1024))
             assert all(value == replicas[0] for value in replicas)
             assert deployment["placement"] == tuple((owner % 4, owner // 4) for owner in owners)
             return current, deployment

@@ -26,6 +26,7 @@ public:
     std::vector<wse::GlobalMemoryWindow> global_memory_windows() const override {
         return sram_.global_memory_windows();
     }
+    std::vector<wse::SramAllocation> sram_allocations() const override { return sram_.allocations(); }
     std::vector<wse::KernelSyncWindow> kernel_sync_windows() const override { return sram_.kernel_sync_windows(); }
     wse::MemoryWindow fixed_memory_window(int32_t core, int32_t device = -1) const {
         return sram_.window(core, device);

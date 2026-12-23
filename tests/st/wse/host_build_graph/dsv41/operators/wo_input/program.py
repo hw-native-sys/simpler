@@ -31,7 +31,7 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     return CoreCallable.build(
-        signature=[D.INOUT] + [D.IN] * 17 + [D.SCALAR] * 2,
+        signature=[D.INOUT] + [D.IN] * 9 + [D.SCALAR] * 2,
         binary=compiler.compile_incore(
             str(Path(__file__).parent / "kernels/incore/kernel.cpp"),
             core_type="",

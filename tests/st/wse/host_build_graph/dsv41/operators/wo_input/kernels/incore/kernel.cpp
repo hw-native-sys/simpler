@@ -66,20 +66,19 @@ extern "C" void kernel_entry(int64_t *args) {
     };
     auto *arena = bytes(0);
     const unsigned pe = get_pe_id();
-    auto group = wse::init_group(args, args[18]);
+    auto group = wse::init_group(args, args[10]);
     auto block = wse::init_block_group(args);
     pipe_sync();
     group.sync();
     auto head = [&](unsigned token, uint64_t) {
         return bytes(2 + token);
     };
-    const unsigned transfers = args[19];
+    const unsigned transfers = args[11];
     if (transfers & 2) exchange::gather_rows(pe, 1, 8, exchange::UniformColumns{1024}, head, arena + layout::HEADS);
     auto *rotation = bytes(1);
     if (transfers & 1) {
-        // Gathered codes become live only after rotation has drained on every PE.
-        exchange::gather_input(pe, *reinterpret_cast<const Tensor *>(args[1]), arena + layout::CODES, 2048);
-        rotation = arena + layout::CODES;
+        exchange::gather_input(pe, *reinterpret_cast<const Tensor *>(args[1]), arena + layout::ROTATION, 2048);
+        rotation = arena + layout::ROTATION;
     }
     pipe_sync();
     block.sync();

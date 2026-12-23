@@ -7,12 +7,14 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
+from .....common.deployment import OPERATOR_WORKSPACE_BYTES
+
 FN = 0
 SCALE = 32768
 BIAS = 32832
 GAMMA = 32960
 Z = 33088
-WORK = 37184
-STATISTICS = 39232
-FFN_COEFF = 40256
-NORM = 41024
+FFN_COEFF = Z + 4096
+NORM = FFN_COEFF + 768
+WORKSPACE = NORM + 1024
+FRAME_BYTES = WORKSPACE + OPERATOR_WORKSPACE_BYTES
