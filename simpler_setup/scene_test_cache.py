@@ -129,8 +129,20 @@ def _scan_source(path: Path) -> tuple[bytes, tuple[tuple[str, bool], ...]]:
     return scanned
 
 
+class IncludeLookupCache:
+    """Reuse include lookups only while computing keys for one callable.
+
+    Both missing headers and higher-priority matches may change between builds.
+    Each lookup includes the parent file and the ordered include directories.
+    """
+
+    def __init__(self):
+        self.resolve = cache(_resolve_include)
+        self.visible_path = cache(compiler_visible_path)
+
+
 def _source_closure(
-    source: str | Path, include_dirs: Iterable[str | Path]
+    source: str | Path, include_dirs: Iterable[str | Path], lookups: IncludeLookupCache
 ) -> tuple[Path, dict[Path, bytes], list[tuple[Path, str, Path]]]:
     """Return the root path, the digest of every file in its include closure, and the closure's edges.
 
@@ -157,7 +169,7 @@ def _source_closure(
         file_digest, directives = _scan_source(path)
         files[path] = file_digest
         for name, quoted in directives:
-            dependency = _resolve_include(name, quoted, path, roots)
+            dependency = lookups.resolve(name, quoted, path, roots)
             if dependency is not None:
                 edges.append((path, name, dependency))
                 if dependency not in files:
@@ -170,7 +182,10 @@ def _compile_source_key(
     compilation_units: Iterable[tuple[str | Path, Iterable[str | Path]]],
     *,
     abi_token: str | None,
+    lookups: IncludeLookupCache | None = None,
 ) -> str:
+    if lookups is None:
+        lookups = IncludeLookupCache()
     digest = hashlib.sha256()
     if abi_token is not None:
         encoded_abi_token = abi_token.encode()
@@ -182,14 +197,14 @@ def _compile_source_key(
 
     for source, include_dirs in compilation_units:
         normalized_include_dirs = tuple(Path(os.path.abspath(directory)) for directory in include_dirs)
-        source_path, file_digests, edges = _source_closure(source, normalized_include_dirs)
-        encoded_paths = {path: os.fsencode(compiler_visible_path(path)) for path in file_digests}
+        source_path, file_digests, edges = _source_closure(source, normalized_include_dirs, lookups)
+        encoded_paths = {path: os.fsencode(lookups.visible_path(path)) for path in file_digests}
         digest.update(b"unit")
         # The complete, ordered -I list affects preprocessing even when no
         # matching #include appears in the source closure (for example,
         # __has_include can select different source branches).
         for include_dir in normalized_include_dirs:
-            encoded_include_dir = os.fsencode(compiler_visible_path(include_dir))
+            encoded_include_dir = os.fsencode(lookups.visible_path(include_dir))
             digest.update(b"include-dir")
             digest.update(len(encoded_include_dir).to_bytes(8, "little"))
             digest.update(encoded_include_dir)
@@ -234,14 +249,18 @@ def compile_artifact_key(
 
 
 def compile_incore_artifact_key(
-    metadata: Mapping[str, Any], source: str | Path, include_dirs: Iterable[str | Path]
+    metadata: Mapping[str, Any],
+    source: str | Path,
+    include_dirs: Iterable[str | Path],
+    *,
+    lookups: IncludeLookupCache | None = None,
 ) -> str:
     """Return a content key for one independently compiled incore artifact."""
     if metadata.get("platform") in ("a2a3", "a5", "a6"):
         from .elf_parser import ELF_TEXT_POLICY_VERSION  # noqa: PLC0415
 
         metadata = {**metadata, "text_extraction_policy": ELF_TEXT_POLICY_VERSION}
-    return _compile_source_key(metadata, [(source, include_dirs)], abi_token=None)
+    return _compile_source_key(metadata, [(source, include_dirs)], abi_token=None, lookups=lookups)
 
 
 def _entry_paths(key: str) -> tuple[Path, Path, Path]:

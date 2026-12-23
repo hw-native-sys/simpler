@@ -42,6 +42,7 @@ from .compile_pool import compile_slot, current_compile_workers
 from .log_config import DEFAULT_LOG_LEVEL, LOG_LEVEL_CHOICES, TIMING, configure_logging
 from .pto_isa import ensure_pto_isa_root, prepared_pto_isa_root
 from .scene_test_cache import (
+    IncludeLookupCache,
     compile_artifact_key,
     compile_incore_artifact_key,
     get_or_compile,
@@ -1869,6 +1870,7 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key, *, cache_only
     ]
     resolved_extra_dirs = []
     incore_artifact_keys = []
+    lookups = IncludeLookupCache()
     for k in incores:
         extra = _resolve_incore_include_dirs(k["extra_include_dirs"], k) if k.get("extra_include_dirs") else []
         resolved_extra_dirs.append(extra)
@@ -1889,6 +1891,7 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key, *, cache_only
                 },
                 k["source"],
                 include_dirs,
+                lookups=lookups,
             )
         )
     compiler_token = kc.compile_cache_token(runtime, [k["core_type"] for k in incores])
