@@ -305,6 +305,13 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the request pool and it
                 }
             )
 
+        def dispatch(orch, request, cfg):
+            orch.submit_next_level(chip_handle, request, cfg, worker=0)
+            if len(runs) == args.inject_partial_at:
+                raise RuntimeError("injected partial Qwen submission")
+
+        dispatch_entry = worker.register(dispatch, kind="orch")
+
         def submit(state, step):
             slot = slots[state["slot"]]
             frame = step % 2
@@ -321,7 +328,6 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the request pool and it
                 directions=directions,
                 cache_pages=fixture.num_pages,
             )
-            attempt = len(runs)
             attempt_row = {
                 "request_id": state["request"],
                 "step": step,
@@ -331,13 +337,8 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the request pool and it
             attempts.append(attempt_row)
             predecessor = _arrival_predecessor(rows, completed) if step == 0 else None
 
-            def dispatch(orch, _args, cfg):
-                orch.submit_next_level(chip_handle, bound, cfg, worker=0)
-                if attempt == args.inject_partial_at:
-                    raise RuntimeError("injected partial Qwen submission")
-
             try:
-                handle = worker.submit(dispatch, args=None, config=config)
+                handle = worker.submit(dispatch_entry, args=bound, config=config)
             except BaseException as exc:
                 attempt_row.update(
                     status="submission_failed",

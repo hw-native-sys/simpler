@@ -93,11 +93,12 @@ def run_domain_groups(output, physical, mode=0, monkeypatch=None, chip_level=2):
         def launch(orch, _args, _config):
             orch.submit_next_level_group(entry, bindings, config, workers=list(range(3)))
 
+        launch_entry = worker.register(launch, kind="orch")
         for iteration in range(1 if mode else 2):
             config.output_prefix = str(output / str(iteration))
             if mode:
                 with pytest.raises(RuntimeError):
-                    worker.submit(launch).wait(timeout=90)
+                    worker.submit(launch_entry).wait(timeout=90)
                 root = directories[0]
                 page = os.sysconf("SC_PAGE_SIZE")
                 with (root / "gm").open("rb") as backing:
@@ -111,7 +112,7 @@ def run_domain_groups(output, physical, mode=0, monkeypatch=None, chip_level=2):
                     trace = generate_wse_trace(read_recording(record), 2)
                     assert not any(e.get("cat") == "wse.kernel" for e in trace["traceEvents"])
             else:
-                worker.submit(launch).wait(timeout=90)
+                worker.submit(launch_entry).wait(timeout=90)
                 for marker, (device, child, _size) in zip(markers, expected, strict=True):
                     buffer = worker.create_buffer(24)
                     try:

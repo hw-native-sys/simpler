@@ -333,12 +333,13 @@ def test_graph_calendar_runs_without_pgo_in_l3_worker(st_platform, st_device_ids
             orch.submit_next_level(handle, args, config, worker=0)
 
         with host.host_view() as host_view:
+            submit_entry = worker.register(submit, kind="orch")
             for mark, bucket in enumerate((0, 0, 77, (1 << 64) - 1), start=1):
                 invocation = _Invocation(mark=mark, bucket=bucket)
                 ctypes.memmove(host.base, sentinel.data_ptr(), host.nbytes)
                 for buffer in buffers:
                     worker.copy_to(buffer, host)
-                worker.run(submit, _graph_args(buffers, sentinel.shape, 2, invocation))
+                worker.run(submit_entry, _graph_args(buffers, sentinel.shape, 2, invocation))
                 for buffer, item in zip(buffers, (invocation, None)):
                     worker.copy_from(host, buffer)
                     output = torch.frombuffer(bytearray(host_view), dtype=torch.float32)
@@ -682,6 +683,7 @@ def test_local_group_plans_calendars_independently(st_platform, st_device_ids, c
                 orch.submit_next_level_group(handle, frames, cfg, workers=[0, 1])
 
         with host.host_view() as view:
+            submit_entry = worker.register(submit, kind="orch")
             for mark in range(1, 6):
                 warmup = mark == 1
                 invocation = _Invocation(mark=mark)
@@ -690,7 +692,7 @@ def test_local_group_plans_calendars_independently(st_platform, st_device_ids, c
                 for pair in buffers:
                     for buf in pair:
                         worker.copy_to(buf, host)
-                worker.submit(submit).wait(timeout=30)
+                worker.submit(submit_entry).wait(timeout=30)
                 for rank, pair in enumerate(buffers):
                     expected = sentinel if warmup and rank == 1 else _expected_output(2, invocation)
                     for buf in pair:

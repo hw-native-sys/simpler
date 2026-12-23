@@ -77,8 +77,9 @@ def test_mpi_host_sdma(st_platform, st_device_ids, require_mpi):
                 tasks.append(args)
             orch.submit_next_level_group(chip, tasks, cfg, workers=members)
 
+        gather_entry = w.register(gather, kind="orch")
         for step in (1, 2):
-            w.run(gather)
+            w.run(gather_entry)
             assert domains[-1] is domains[0]
             for rank, pair in enumerate(outputs):
                 for index, out in enumerate(pair):

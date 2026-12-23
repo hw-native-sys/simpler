@@ -59,6 +59,10 @@ def _dev_handle(ptr: int, *, wid: int = 0):
 # ---------------------------------------------------------------------------
 
 
+def _noop_stage(orch, args, cfg):
+    pass
+
+
 def _make_shared_counter(slots: int = 1):
     """Allocate `slots` 4-byte shared counters accessible from forked subprocesses.
 
@@ -247,7 +251,7 @@ class TestL4DynamicRegister:
                     orch.submit_next_level_group(entry, [TaskArgs(), TaskArgs()], cfg, workers=[0, 1])
                 orch.submit_next_level(entry, TaskArgs(), cfg, worker=2)
 
-            run = parent.submit(dispatch)
+            run = parent.submit(parent.register(dispatch, kind="orch"))
             try:
                 parent.unregister(chip)
             finally:
@@ -287,14 +291,15 @@ class TestL4DynamicRegister:
             def run_child(orch, args, cfg):
                 orch.submit_next_level(entry, TaskArgs(), cfg, worker=worker_id)
 
-            run = parent.submit(run_child)
+            run_child_entry = parent.register(run_child, kind="orch")
+            run = parent.submit(run_child_entry)
             try:
                 with pytest.raises(RuntimeError, match="unretired"):
                     parent.unregister(second)
             finally:
                 run.wait()
             parent.unregister(second)
-            parent.run(run_child)
+            parent.run(run_child_entry)
             parent.unregister(parent.register(empty_kernel))
 
     def test_child_unregister_preserves_parent_until_retirement(self, empty_kernel):
@@ -303,7 +308,11 @@ class TestL4DynamicRegister:
             child.init()
             parent = child._register_child_chip(empty_kernel, digest=local.digest)
             child.unregister(local)
-            run = child.submit(lambda orch, args, cfg: orch.submit_next_level(parent, TaskArgs(), cfg, worker=0))
+            run = child.submit(
+                child.register(
+                    lambda orch, args, cfg: orch.submit_next_level(parent, TaskArgs(), cfg, worker=0), kind="orch"
+                )
+            )
             try:
                 with pytest.raises(RuntimeError, match="unretired"):
                     child.unregister(parent)
@@ -314,7 +323,11 @@ class TestL4DynamicRegister:
             for stale in (local, parent):
                 with pytest.raises(KeyError, match="not live"):
                     child.unregister(stale)
-            child.run(lambda orch, args, cfg: orch.submit_next_level(replacement, TaskArgs(), cfg, worker=0))
+            child.run(
+                child.register(
+                    lambda orch, args, cfg: orch.submit_next_level(replacement, TaskArgs(), cfg, worker=0), kind="orch"
+                )
+            )
 
     @requires_sim_binaries
     def test_unrelated_run_does_not_retain_a_scoped_program(self, monkeypatch):
@@ -327,11 +340,15 @@ class TestL4DynamicRegister:
             Worker(WorkerSpec(4, children=stages), platform=SIM_PLATFORM, transport="mailbox") as root,
             hard_timeout(TEST_WALL_BUDGET_S),
         ):
-            entry = root.register(lambda orch, args, cfg: None, kind="orch", level=3)
+            entry = root.register(_noop_stage, kind="orch", level=3)
             decode = root.child("decode")
             unused = decode.register(chip_callable())
             root.init()
-            run = root.submit(lambda orch, args, cfg: orch.submit_next_level(entry, TaskArgs(), cfg, worker=0))
+            run = root.submit(
+                root.register(
+                    lambda orch, args, cfg: orch.submit_next_level(entry, TaskArgs(), cfg, worker=0), kind="orch"
+                )
+            )
             try:
                 decode.unregister(unused)
                 with pytest.raises(RuntimeError, match="unretired run"):
@@ -368,7 +385,7 @@ class TestL4DynamicRegister:
                 parent.add_worker(Worker(level=3, device_ids=devices, platform=SIM_PLATFORM, runtime=SIM_RUNTIME))
         with parent, hard_timeout(TEST_WALL_BUDGET_S):
             selection = {"kind": "orch", "level": 3} if declared else {}
-            entry = parent.register(lambda orch, args, cfg: None, **selection)
+            entry = parent.register(_noop_stage, **selection)
             parent.init()
             kernel = chip_callable()
             if rollback:
@@ -396,7 +413,7 @@ class TestL4DynamicRegister:
                     orch.submit_next_level_group(entry, [TaskArgs(), TaskArgs()], cfg, workers=[1, 0])
                 orch.submit_next_level(entry, TaskArgs(), cfg, worker=1)
 
-            parent.run(dispatch)
+            parent.run(parent.register(dispatch, kind="orch"))
 
     @requires_sim_binaries
     def test_nested_register_surfaces_chip_failure_at_l6(self, monkeypatch):
@@ -424,7 +441,7 @@ class TestL4DynamicRegister:
             def bootstrap(orch, args, config):
                 orch.submit_next_level(bootstrap_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
 
-            w4.run(bootstrap)
+            w4.run(w4.register(bootstrap, kind="orch"))
 
             def dynamic_l3_orch(orch, args, config):
                 orch.submit_sub(l3_sub_handle)
@@ -434,7 +451,7 @@ class TestL4DynamicRegister:
             def l4_orch(orch, args, config):
                 orch.submit_next_level(dynamic_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
 
-            w4.run(l4_orch)
+            w4.run(w4.register(l4_orch, kind="orch"))
             w4.close()
 
             assert _read_counter(counter_buf) == 1
@@ -474,7 +491,7 @@ class TestL4ToL3SingleDispatch:
             def l4_orch(orch, args, config):
                 orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
 
-            w4.run(l4_orch)
+            w4.run(w4.register(l4_orch, kind="orch"))
             w4.close()
 
             assert _read_counter(counter_buf) == 1
@@ -513,7 +530,7 @@ class TestL4ToL3MultipleDispatches:
                 consumer = orch.submit_next_level(l3_handle, consumer_args, CallConfig(), worker=l3_worker_id)
                 assert isinstance(consumer, TaskHandle)
 
-            w4.run(l4_orch)
+            w4.run(w4.register(l4_orch, kind="orch"))
             w4.close()
 
             assert _read_counter(counter_buf) == 2
@@ -541,7 +558,7 @@ class TestL4ToL3MultipleDispatches:
                 for _ in range(3):
                     orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
 
-            w4.run(l4_orch)
+            w4.run(w4.register(l4_orch, kind="orch"))
             w4.close()
 
             assert _read_counter(counter_buf) == 3
@@ -589,7 +606,7 @@ class TestL4ChildCaptureNamespace:
             for worker_id in (first_id, second_id):
                 orch.submit_next_level(l3_handle, TaskArgs(), child_config, worker=worker_id)
 
-        w4.run(l4_orch)
+        w4.run(w4.register(l4_orch, kind="orch"))
         w4.close()
 
         probes = {path.parent.name: path.read_text() for path in tmp_path.rglob("probe.txt")}
@@ -635,7 +652,7 @@ class TestL4WithOwnSubs:
                 orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
                 orch.submit_sub(l4_verify_handle)
 
-            w4.run(l4_orch)
+            w4.run(w4.register(l4_orch, kind="orch"))
             w4.close()
 
             assert _read_counter(counter_buf, L3_SLOT) == 1, "L3 sub callable did not run"
@@ -670,8 +687,9 @@ class TestL4MultipleRuns:
             def l4_orch(orch, args, config):
                 orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
 
+            l4_orch_entry = w4.register(l4_orch, kind="orch")
             for _ in range(5):
-                w4.run(l4_orch)
+                w4.run(l4_orch_entry)
 
             w4.close()
 
@@ -711,7 +729,7 @@ class TestL4L3WithMultipleSubs:
             def l4_orch(orch, args, config):
                 orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
 
-            w4.run(l4_orch)
+            w4.run(w4.register(l4_orch, kind="orch"))
             w4.close()
 
             assert _read_counter(counter_buf) == 2
@@ -747,7 +765,7 @@ class TestL3OwnOrchestrator:
             def l4_orch(orch, args, config):
                 orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
 
-            w4.run(l4_orch)
+            w4.run(w4.register(l4_orch, kind="orch"))
             w4.close()
 
             assert _read_counter(counter_buf) == 1
@@ -958,13 +976,14 @@ class TestFatalBoundary:
         worker._lifecycle = _Lifecycle.READY
         worker._worker = object()
         worker._config = {**worker._config, "platform": "a2a3sim", "device_ids": [0]}
+        root_entry = worker.register(lambda *_args: None, kind="orch")
         first = RuntimeError("callback-fatal")
         worker._latch_delegated_session_fatal(first)
         with pytest.raises(RuntimeError, match="no further work is admitted") as control_exc:
             worker._create_worker_chip_region(0, 64, 8)
         assert control_exc.value.__cause__ is first
         with pytest.raises(RuntimeError, match="no further work is admitted") as submit_exc:
-            worker.submit(lambda *_args, **_kwargs: None)
+            worker.submit(root_entry)
         assert submit_exc.value.__cause__ is first
         assert worker._delegated_session_fatal is first
 
@@ -983,7 +1002,7 @@ class TestFatalBoundary:
             return RunHandle._completed(worker)
 
         worker._submit_locked = _submit_locked
-        handle = worker.submit(lambda *_args, **_kwargs: None)
+        handle = worker.submit(worker.register(lambda *_args, **_kwargs: None, kind="orch"))
         assert handle.done is True
         assert closes == [0]
         assert threading.get_ident() not in worker._lease_depth
@@ -1051,7 +1070,7 @@ class TestFatalBoundary:
 
         worker._submit_locked = _submit_locked
         with pytest.raises(RuntimeError) as excinfo:
-            worker.submit(lambda *_args, **_kwargs: None)
+            worker.submit(worker.register(lambda *_args, **_kwargs: None, kind="orch"))
         assert excinfo.value is primary
         assert any(
             "delegated-fatal teardown failed: RuntimeError: close-failed" in note

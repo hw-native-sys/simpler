@@ -2455,50 +2455,51 @@ class SceneTestCase:
             # Get orch function (plain function from CALLABLE)
             orch_fn = self.CALLABLE["orchestration"]
 
-            # Execute rounds. As for L2 (see _run_and_validate_l2), per-round
-            # timing is obtained offline from the `[STRACE]` stderr markers via
-            # `strace_timing --rounds-table`; the L3 chip children emit their own
-            # markers (grouped by (pid, inv)), so multi-round works without any
-            # inline fd capture here.
-            for round_idx in range(rounds):
-                if round_idx > 0:
-                    for name, initial in initial_tensors.items():
-                        getattr(test_args, name).copy_(initial)
+            def task_orch(orch, _args, config):
+                orch_fn(orch, ns, test_args, config)
 
-                # See _run_and_validate_l2: the per-round masking is dead code
-                # under the existing upstream gate. Keep parity by passing through.
-                config = self._build_config(
-                    config_dict,
-                    enable_chip_swimlane=enable_chip_swimlane,
-                    enable_core_swimlane=enable_core_swimlane,
-                    core_swimlane_ring_size_mib=core_swimlane_ring_size_mib,
-                    enable_dump_args=enable_dump_args,
-                    enable_pmu=enable_pmu,
-                    enable_dep_gen=enable_dep_gen,
-                    enable_scope_stats=enable_scope_stats,
-                    output_prefix=output_prefix,
-                    case_name=case.get("name", ""),
-                )
+            entry = worker.register(task_orch, kind="orch")
+            try:
+                # Execute rounds. As for L2 (see _run_and_validate_l2), per-round
+                # timing is obtained offline from the `[STRACE]` stderr markers via
+                # `strace_timing --rounds-table`; the L3 chip children emit their own
+                # markers (grouped by (pid, inv)), so multi-round works without any
+                # inline fd capture here.
+                for round_idx in range(rounds):
+                    if round_idx > 0:
+                        for name, initial in initial_tensors.items():
+                            getattr(test_args, name).copy_(initial)
 
-                # Orch fn signature: (orch, args, cfg) — inner fn forwards to
-                # the user's scene orch which takes (orch, callables, task_args, config).
-                def task_orch(orch, _args, _cfg, _ns=ns, _test_args=test_args, _config=config):
-                    orch_fn(orch, _ns, _test_args, _config)
+                    # See _run_and_validate_l2: the per-round masking is dead code
+                    # under the existing upstream gate. Keep parity by passing through.
+                    config = self._build_config(
+                        config_dict,
+                        enable_chip_swimlane=enable_chip_swimlane,
+                        enable_core_swimlane=enable_core_swimlane,
+                        core_swimlane_ring_size_mib=core_swimlane_ring_size_mib,
+                        enable_dump_args=enable_dump_args,
+                        enable_pmu=enable_pmu,
+                        enable_dep_gen=enable_dep_gen,
+                        enable_scope_stats=enable_scope_stats,
+                        output_prefix=output_prefix,
+                        case_name=case.get("name", ""),
+                    )
 
-                with _temporary_env(self._resolve_env()):
-                    # The config reaches the chips through the orchestration
-                    # closure, but its output prefix also enables this process
-                    # tree's stable Host-log spool (`Worker._submit_l3_locked`).
-                    # Without it the L3 scheduler's `node.*` spans go to stderr,
-                    # while the chip children export only capture-local clock
-                    # logs, and the merged swimlane has no scheduler lane to
-                    # draw. At L3
-                    # the submit's own config is read for nothing else, and
-                    # `task_orch` discards the copy it is handed.
-                    worker.run(task_orch, config=config)
+                    with _temporary_env(self._resolve_env()):
+                        worker.run(entry, config=config)
 
-                if not skip_golden:
-                    self.compare_outputs(test_args, golden_args, all_tensor_names, params)
+                    if not skip_golden:
+                        self.compare_outputs(test_args, golden_args, all_tensor_names, params)
+            except BaseException:
+                # A failed run can leave device state unreclaimed. The original
+                # error determines whether the harness must retire the Worker.
+                try:
+                    worker.unregister(entry)
+                except Exception as error:  # noqa: BLE001 -- preserve the original run failure
+                    logger.warning("SceneTest root unregistration failed: %s", error)
+                raise
+            else:
+                worker.unregister(entry)
         finally:
             rehosted.release()
 

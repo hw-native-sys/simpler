@@ -9,11 +9,9 @@
 """Worker — unified factory for all hierarchy levels.
 
 Callable identity is exposed as an opaque ``CallableHandle`` returned by
-``Worker.register(callable)``. L2 ``Worker.run`` and hierarchical
-``Orchestrator.submit_next_level`` / ``submit_sub`` consume handles, never raw
-``ChipCallable`` objects. L3+ ``Worker.run`` keeps the existing raw Python
-orchestration-function entry point; that function captures handles and submits
-them through the Orchestrator. L≥3 targets resolve the handle's stable SHA-256
+``Worker.register``. Root execution uses a chip program at L2 or a registered
+Python orchestration at L3 and above. The orchestration submits child handles
+through the Orchestrator. L≥3 targets resolve the handle's stable SHA-256
 digest to a private L2-side slot. Python registrations for Direct MPI
 SubWorkers use MPI_SUB_CONTROL, including dynamic registrations. Later
 registrations for mailbox SubWorkers use the mailbox control plane.
@@ -38,7 +36,8 @@ Usage::
         r = orch.submit_next_level(chip_handle, chip_args_ptr, cfg, worker=0)
         orch.submit_sub(sub_handle, sub_args)
 
-    w.run(my_orch, my_args, my_config)
+    entry = w.register(my_orch, kind="orch")
+    w.run(entry, my_args, my_config)
     w.close()
 
     # L4: recursive composition — L3 Workers as children
@@ -54,7 +53,8 @@ Usage::
         orch.submit_next_level(l3_handle, chip_args, config, worker=l3_worker_id)
         orch.submit_sub(verify_handle)
 
-    w4.run(my_l4_orch)
+    entry = w4.register(my_l4_orch, kind="orch")
+    w4.run(entry)
     w4.close()
 """
 
@@ -139,7 +139,7 @@ from ._callable_args import borrow_arguments, freeze_descendant_handles, retain_
 from ._host_exports import HostMemfd
 from ._parent_cancel import RUN_CANCELLATION_ATTEMPTS as _RUN_CANCELLATION_ATTEMPTS
 from ._parent_cancel import MailboxCancellation, ParentCancellation, bind_parent_run
-from ._registration_scope import WorkerRef, child_ref, select_targets
+from ._registration_scope import WorkerRef, child_ref, select_targets, validate_child_orchestration, validate_target
 from ._runtime_env import RuntimeEnvFields, a2a3_cleanup_timeout_s
 from ._scoped_registration import REGISTER_SUBTREE, UNREGISTER_SUBTREE, Registration
 from ._shared_memory import SharedMemoryAttachment
@@ -1959,13 +1959,15 @@ class _ScopedSubworkerCallable:
         return self.function(args)
 
 
-def _import_registration(target: RemoteCallable, worker_ids: tuple[int, ...] = ()) -> _CallableRegistration:
+def _import_registration(
+    target: RemoteCallable, worker_ids: tuple[int, ...] = (), *, mailbox: bool = False
+) -> _CallableRegistration:
     descriptor = build_python_import_descriptor(target.module, target.qualname)
     hashid = compute_callable_hashid(descriptor)
     return _CallableRegistration(
         target=target,
         kind="PYTHON_IMPORT",
-        target_namespace="REMOTE_TASK_DISPATCHER",
+        target_namespace="LOCAL_PYTHON" if mailbox else "REMOTE_TASK_DISPATCHER",
         descriptor=descriptor,
         hashid=hashid,
         digest=hashid_to_digest(hashid),
@@ -2344,16 +2346,21 @@ def _handle_py_callable_control(
     sub_cmd: int,
     *,
     context: str,
+    orchestration: bool = False,
 ) -> None:
     digest = _read_control_digest(buf)
     payload = b""
     if sub_cmd in (_CTRL_PY_REGISTER, _CTRL_PY_IMPORT_REGISTER):
         with _ctrl_payload(buf, what="Python callable") as staged:
             payload = bytes(staged)
-    _apply_py_callable_control(registry, identity_table, identity_refs, sub_cmd, digest, payload, context=context)
+    _apply_py_callable_control(
+        registry, identity_table, identity_refs, sub_cmd, digest, payload, context=context, orchestration=orchestration
+    )
 
 
-def _apply_py_callable_control(registry, identity_table, identity_refs, sub_cmd, digest, payload, *, context):
+def _apply_py_callable_control(
+    registry, identity_table, identity_refs, sub_cmd, digest, payload, *, context, orchestration=False
+):
     if sub_cmd == _CTRL_PY_REGISTER:
         descriptor = build_python_serialized_descriptor(payload)
         _validate_descriptor_digest(expected=digest, descriptor=descriptor, context=f"{context} python callable")
@@ -2375,13 +2382,10 @@ def _apply_py_callable_control(registry, identity_table, identity_refs, sub_cmd,
         if digest in identity_table:
             identity_refs[digest] = identity_refs.get(digest, 1) + 1
             return
-        _install_local_identity(
-            registry,
-            identity_table,
-            identity_refs,
-            digest,
-            _load_py_import_target(target),
-        )
+        fn = _load_py_import_target(target)
+        if orchestration:
+            validate_child_orchestration(fn)
+        _install_local_identity(registry, identity_table, identity_refs, digest, fn)
     elif sub_cmd == _CTRL_PY_UNREGISTER:
         _remove_local_identity(registry, identity_table, identity_refs, digest)
     else:
@@ -5040,7 +5044,7 @@ def _child_worker_loop(
 
     Polls the unified mailbox for (callable digest, config, args_blob). Looks
     up the orchestration function in the L2-side registry, then delegates to
-    ``inner_worker.run(orch_fn, args, cfg)`` which opens its own scope,
+    ``inner_worker._run_dispatched(orch_fn, args, cfg)`` which opens its own scope,
     runs the orch function, and drains. Also services CONTROL_REQUEST
     so the L4 parent's dynamic register/unregister broadcasts cascade
     into the inner Worker (see docs section 7).
@@ -5075,7 +5079,7 @@ def _child_worker_loop(
                 parent_cancel.task(cancel_addr, inner_worker),
                 borrow_arguments(inner_worker, args, refs, parent_chips),
             ):
-                inner_worker.run(orch_fn, args, cfg)
+                inner_worker._run_dispatched(orch_fn, args, cfg)
         except Exception as e:  # noqa: BLE001
             return 1, _format_exc(f"child_worker level={inner_worker.level}", e)
         finally:
@@ -5116,6 +5120,7 @@ def _child_worker_loop(
                     identity_refs,
                     sub_cmd,
                     context=f"child_worker level={inner_worker.level}",
+                    orchestration=True,
                 )
             elif sub_cmd == _CTRL_GLOBAL_DOMAIN_NODE:
                 if global_node is None:
@@ -7526,13 +7531,20 @@ class Worker:
                         self._uncertain_hashids.add(digest)
             raise
 
+    def _startup_dispatch_targets(self):
+        """Snapshot only programs intended for child execution at startup."""
+        with self._registry_lock:
+            return [
+                state
+                for state in self._identity_registry.values()
+                if state.target_namespace != "LOCAL_PYTHON" or state.slot_id >= 0
+            ]
+
     def _publish_initial_mpi_direct_callables(self) -> None:  # noqa: PLR0912 -- registration transaction spans three callable namespaces
         if not self._mpi_direct_worker_specs:
             return
         assert self._worker is not None
-        with self._registry_lock:
-            states = tuple(self._identity_registry.values())
-        for state in states:
+        for state in self._startup_dispatch_targets():
             if state.target_namespace == "LOCAL_CHIP":
                 # L4 shares one inner registration across its handles. L3 releases
                 # one registration on each direct L2 for every handle it drops.
@@ -8343,7 +8355,9 @@ class Worker:
         if digest in self._uncertain_hashids:
             raise RuntimeError(f"REGISTER_CLEANUP_UNCERTAIN: {_format_digest(digest)}")
 
-    def _install_registration_locked(self, reg: _CallableRegistration) -> tuple[CallableHandle, bool]:
+    def _install_registration_locked(
+        self, reg: _CallableRegistration, *, root_only: bool = False
+    ) -> tuple[CallableHandle, bool]:
         self._require_known_registration_locked(reg.digest)
         state = self._identity_registry.get(reg.digest)
         if state is not None:
@@ -8360,8 +8374,8 @@ class Worker:
             state.ref_count += 1
             return self._make_handle_locked(state, reg.local_program), False
 
-        is_remote = reg.target_namespace == "REMOTE_TASK_DISPATCHER"
-        slot_id = -1 if is_remote else self._allocate_cid()
+        # Application callbacks never occupy a child executable slot.
+        slot_id = -1 if root_only or reg.target_namespace == "REMOTE_TASK_DISPATCHER" else self._allocate_cid()
         state = _CallableIdentityState(
             hashid=reg.hashid,
             digest=reg.digest,
@@ -8376,7 +8390,7 @@ class Worker:
             python_payload=reg.payload if reg.target_namespace == "LOCAL_PYTHON" else None,
         )
         self._identity_registry[reg.digest] = state
-        if not is_remote:
+        if slot_id >= 0:
             self._callable_registry[slot_id] = reg.target
         return self._make_handle_locked(state, reg.local_program), True
 
@@ -8938,13 +8952,16 @@ class Worker:
     def _acquire_registration(self, registration: Registration) -> CallableHandle:
         def reserve():
             with self._registry_lock:
-                handle, _ = self._install_registration_locked(registration.program)
+                handle, _ = self._install_registration_locked(registration.program, root_only=registration.root_only)
                 self._scoped_handles[handle._handle_id] = registration
                 return handle
 
         with self._hierarchical_start_cv:
             self._wait_out_init_locked("register")
             if self._lifecycle is _Lifecycle.NEW:
+                return reserve()
+        if registration.root_only:
+            with self._operation_lease("register"):
                 return reserve()
         with self._operation_lease("register"), self._registration_transaction(registration.program):
             handle = reserve()
@@ -8961,7 +8978,7 @@ class Worker:
         token = self._borrowed_handles.get(handle._handle_id, handle._handle_id)
         return self._scoped_handles.get(token)
 
-    def _unregister_scoped(self, scope: WorkerTopology, handle: CallableHandle, *, strict: bool = False) -> None:
+    def _unregister_scoped(self, scope: WorkerTopology | None, handle: CallableHandle, *, strict: bool = False) -> None:
         if not isinstance(handle, CallableHandle):
             raise TypeError("Worker.unregister expects a CallableHandle returned by Worker.register")
 
@@ -8989,6 +9006,11 @@ class Worker:
             if self._lifecycle is _Lifecycle.NEW:
                 grant = consume(pending=False)
                 return
+            registration = self._registration_for(handle)
+        if registration is not None and registration.root_only:
+            with self._operation_lease("unregister"), self._hierarchical_start_cv:
+                grant = consume(pending=False)
+            return
         with self._operation_lease("unregister"), self._registration_transaction(handle, unregister=True):
             pending = handle.target_namespace == "LOCAL_PYTHON"
             with self._hierarchical_start_cv:
@@ -9017,6 +9039,8 @@ class Worker:
         Chip programs default to all L2s. Python orchestrations select this
         scheduler and sub programs select its direct CPU pool. Select an
         absolute level or an exact list of child references or topology nodes.
+        On a declared tree, only a root-only orchestration may capture a closure.
+        Child schedulers import a module-level function on either transport.
 
         On host_build_graph, ``disable_pgo=True`` opts a ChipCallable out of
         Calendar PGO for A5 (including simulation) or A6 L2. The option is
@@ -9029,8 +9053,11 @@ class Worker:
             return self._register_scoped(
                 self.topology, target, kind=kind, level=level, children=children, disable_pgo=disable_pgo
             )
+        if kind == "orch" and self.level >= 3 and level is None and children is None and workers is None:
+            validate_target(target, kind)
+            return self._acquire_registration(Registration.root(self, None, target, disable_pgo=disable_pgo))
         if kind is not None or level is not None or children is not None:
-            raise TypeError("kind, level and children require Worker(spec)")
+            raise TypeError("selecting registration targets requires Worker(spec)")
         return self._register_direct(target, workers=workers, disable_pgo=disable_pgo)
 
     def _register_direct(self, target, *, workers=None, disable_pgo=False) -> CallableHandle:
@@ -9687,6 +9714,7 @@ class Worker:
                         or (state.target_namespace == "LOCAL_CHIP" and resources.uses_nested_chips)
                         or (
                             state.kind == "PYTHON_SERIALIZED"
+                            and state.slot_id >= 0
                             and not state.eligible_worker_ids
                             and resources.uses_nested_subworkers
                         )
@@ -9753,7 +9781,7 @@ class Worker:
             and self.level >= 3
             and (self.spec is not None or self._registration_for(handle_or_slot) is not None)
         ):
-            self._unregister_scoped(self.topology, handle_or_slot)
+            self._unregister_scoped(self.topology if self.spec is not None else None, handle_or_slot)
             return
         if self._pre_start_unregister_if_needed(handle_or_slot):
             return
@@ -10147,9 +10175,8 @@ class Worker:
         """
         if self.level < 3 or self.spec is not None:
             return
-        with self._registry_lock:
-            states = list(self._identity_registry.items())
-        for digest, state in states:
+        for state in self._startup_dispatch_targets():
+            digest = state.digest
             need = self._eligible_target_need(state.target_namespace, state.eligible_worker_ids)
             if need is not None:
                 raise RuntimeError(
@@ -10615,17 +10642,13 @@ class Worker:
         # Freeze the startup registry snapshot. init() already holds the epoch in
         # the INITIALIZING state, so a concurrent register/unregister is blocked
         # on the lifecycle condition and cannot slip a mutation in after this point.
-        with self._registry_lock:
-            identity_snapshot = [
-                (digest, state.target, state.ref_count, state.kind, state.target_namespace)
-                for digest, state in self._identity_registry.items()
-                if self.spec is None and (state.target_namespace != "LOCAL_PYTHON" or not state.eligible_worker_ids)
-            ]
-            scoped = [
-                state
-                for state in self._identity_registry.values()
-                if state.target_namespace == "LOCAL_PYTHON" and state.eligible_worker_ids
-            ]
+        dispatch = self._startup_dispatch_targets() if self.spec is None else []
+        identity_snapshot = [
+            (state.digest, state.target, state.ref_count, state.kind, state.target_namespace)
+            for state in dispatch
+            if state.target_namespace != "LOCAL_PYTHON" or not state.eligible_worker_ids
+        ]
+        scoped = [state for state in dispatch if state.target_namespace == "LOCAL_PYTHON" and state.eligible_worker_ids]
 
         # Seed this process's logger before the first fork: the spans its own
         # scheduler emits obey the Python logger level, and every child inherits
@@ -10944,7 +10967,7 @@ class Worker:
     def _publish_initial_mpi_subworker_callables(self) -> None:
         if not self._mpi_subworker_specs:
             return
-        for state in self._identity_registry.values():
+        for state in self._startup_dispatch_targets():
             if state.target_namespace != "LOCAL_PYTHON":
                 continue
             sub_cmd = _CTRL_PY_REGISTER if state.kind == "PYTHON_SERIALIZED" else _CTRL_PY_IMPORT_REGISTER
@@ -17558,7 +17581,7 @@ class Worker:
 
     def submit(
         self,
-        callable,
+        callable: CallableHandle,
         args=None,
         config=None,
         *,
@@ -17590,9 +17613,9 @@ class Worker:
           - L2: ``callable`` is a ``CallableHandle`` returned by
             ``Worker.register(chip_callable)``. Routes to the private slot
             carried by the handle and returns a live completion handle.
-          - L3+: ``callable`` is a Python orch fn invoked with the
-            ``Orchestrator`` handle. Graph construction completes synchronously;
-            device completion is reported by the returned handle.
+          - L3+: register the orchestration with ``kind="orch"`` on this root.
+            Graph construction completes synchronously. The returned handle
+            reports device completion and retains the entry until retirement.
 
         ``args``  : TaskArgs (optional)
         ``config``: Pass a CallConfig with an explicit ``outer_calendar_hash``
@@ -17670,14 +17693,26 @@ class Worker:
             if self.level != 2:
                 raise ValueError("caller_stream requires a direct L2 Worker")
             submit_options["caller_stream"] = _nonzero_uint64(caller_stream, "caller_stream")
+        with self._submission_lease():
+            if self.level >= 3 and not isinstance(callable, CallableHandle):
+                raise TypeError("Worker.submit expects a CallableHandle returned by Worker.register")
+            return self._submit_locked(callable, args, config, **submit_options)
+
+    @contextlib.contextmanager
+    def _submission_lease(self):
         try:
             with self._operation_lease("submit"):
-                result = self._submit_locked(callable, args, config, **submit_options)
+                yield
         except BaseException as primary:
             self._teardown_delegated_fatal_if_safe(primary)
             raise
         self._teardown_delegated_fatal_if_safe()
-        return result
+
+    def _run_dispatched(self, graph: Callable, args, config) -> None:
+        """Execute the orchestration resolved by the parent-facing dispatch registry."""
+        with self._submission_lease():
+            run = self._submit_locked(graph, args, config)
+        run.wait()
 
     def prepare_submission(
         self, callable, args=None, config=None, *, caller_stream: int, keepalive: tuple[Any, ...] = ()
@@ -17726,7 +17761,7 @@ class Worker:
                 raise
             return handle
 
-    def run(self, callable, args=None, config=None, *, caller_stream: int | None = None) -> None:
+    def run(self, callable: CallableHandle, args=None, config=None, *, caller_stream: int | None = None) -> None:
         """Execute one task or DAG synchronously as ``submit(...).wait()``.
 
         Per-stage run timing (host wall, on-NPU device wall +
@@ -18528,6 +18563,14 @@ class Worker:
             pass
         return cancellation_error
 
+    def _root_orchestration(self, handle: CallableHandle) -> Callable:
+        with self._registry_lock:
+            self._resolve_handle_locked(handle)
+            registration = self._scoped_handles.get(handle._handle_id)
+            if registration is None or registration.entry is None:
+                raise TypeError("expected an orchestration registered for this root Worker")
+            return registration.entry
+
     def _submit_l3_locked(
         self,
         callable,
@@ -18538,6 +18581,9 @@ class Worker:
         completion_callback: Callable[[BaseException | None], None] | None = None,
         failed_completion: list[BaseException | None] | None = None,
     ) -> RunHandle:
+        entry = callable if isinstance(callable, CallableHandle) else None
+        if entry is not None:
+            callable = self._root_orchestration(entry)
         host_args, mappings, mpi_maps = self._prepare_l3_host_args(args)
         assert self._orch is not None
         assert self._worker is not None
@@ -18556,6 +18602,10 @@ class Worker:
         scope_open = False
         self._building_run_resources = resources
         try:
+            if entry is not None:
+                # Admission can race with unregister. Recheck the exact acquisition
+                # after publishing the run and before executing application code.
+                self._retain_task_callable(entry, ())
             self._retain_native_domains(resources)
             retain_root_arguments(self, args)
             self._acquire_l3_host_args(run_id, resources, host_args, mappings, mpi_maps)

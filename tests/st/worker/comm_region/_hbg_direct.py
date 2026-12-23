@@ -47,6 +47,13 @@ def _forward(orch, args, config):
 
 
 def _run_golden(worker, chip, target, worker_ids, *, resident):
+    def orchestrate(orch, _args, cfg):
+        if len(worker_ids) == 1:
+            orch.submit_next_level(target, frames[0], cfg, worker=worker_ids[0])
+        else:
+            orch.submit_next_level_group(target, frames, cfg, workers=list(worker_ids))
+
+    orchestrate_entry = worker.register(orchestrate, kind="orch")
     for round_id in (1, 2):
         with ExitStack() as stack:
             frames = []
@@ -74,14 +81,7 @@ def _run_golden(worker, chip, target, worker_ids, *, resident):
                         args.add_scalar(int.from_bytes(chip.digest[i : i + 8], "little"))
                 frames.append(args)
                 outputs.append((host, device_output, (values[0] + values[1] + 1) * (values[0] + values[1] + 2)))
-
-            def orchestrate(orch, _args, cfg):
-                if len(worker_ids) == 1:
-                    orch.submit_next_level(target, frames[0], cfg, worker=worker_ids[0])
-                else:
-                    orch.submit_next_level_group(target, frames, cfg, workers=list(worker_ids))
-
-            worker.run(orchestrate)
+            worker.run(orchestrate_entry)
             for index, (host, device_output, expected) in enumerate(outputs):
                 if device_output is not None:
                     worker.copy_from(host, device_output)
@@ -122,7 +122,7 @@ def _run_host_control(worker, chip, target, worker_ids, *, nested):
             else:
                 orch.submit_next_level_group(target, frames, cfg, workers=list(worker_ids))
 
-        worker.run(orchestrate)
+        worker.run(worker.register(orchestrate, kind="orch"))
         for destination, output, expected in outputs:
             with output.host_view() as view:
                 assert values.unpack(view) == (expected,) * 4096

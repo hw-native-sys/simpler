@@ -523,9 +523,6 @@ def test_next_level_submit_requires_valid_explicit_targets():
         orch.submit_next_level(handle, TaskArgs())
     with pytest.raises(ValueError, match="non-negative"):
         orch.submit_next_level(handle, TaskArgs(), worker=-1)
-    for worker in (True, 1.0, "1"):
-        with pytest.raises(TypeError, match="integer"):
-            orch.submit_next_level(handle, TaskArgs(), worker=cast(int, worker))
     with pytest.raises(TypeError, match="workers"):
         orch.submit_next_level_group(handle, [TaskArgs()])
     with pytest.raises(ValueError, match="length"):
@@ -533,8 +530,11 @@ def test_next_level_submit_requires_valid_explicit_targets():
     with pytest.raises(ValueError, match="non-negative"):
         orch.submit_next_level_group(handle, [TaskArgs()], workers=[-1])
     for worker in (True, 1.0, "1"):
+        invalid = cast(int, worker)
         with pytest.raises(TypeError, match="integer"):
-            orch.submit_next_level_group(handle, [TaskArgs()], workers=[cast(int, worker)])
+            orch.submit_next_level(handle, TaskArgs(), worker=invalid)
+        with pytest.raises(TypeError, match="integer"):
+            orch.submit_next_level_group(handle, [TaskArgs()], workers=[invalid])
     with pytest.raises(ValueError, match="duplicate"):
         orch.submit_next_level_group(handle, [TaskArgs(), TaskArgs()], workers=[0, 0])
 
@@ -942,7 +942,7 @@ def test_direct_mpi_imported_buffer_runs_on_peer_worker(require_mpi, capfd):
             )
             orch.submit_next_level(handle, task_args, cfg, worker=peer_worker_id)
 
-        worker.run(parent_orch)
+        worker.run(worker.register(parent_orch, kind="orch"))
 
         worker.remote_release_import(peer_buf)
         dst = (ctypes.c_ubyte * 8)()
@@ -1926,8 +1926,10 @@ def test_pending_sub_registration_cannot_release_last_reference_of_a_queued_run(
     with Worker(level=3, num_sub_workers=1, platform="a2a3sim", l2_transport=transport) as worker:
         handle = worker.register(_py_target)
         worker.init()
-        predecessor = worker.submit(lambda *_: None)
-        queued = worker.submit(lambda orch, *_: orch.submit_sub(handle), success_predecessor=predecessor)
+        predecessor = worker.submit(worker.register(lambda *_: None, kind="orch"))
+        queued = worker.submit(
+            worker.register(lambda orch, *_: orch.submit_sub(handle), kind="orch"), success_predecessor=predecessor
+        )
         broadcast = worker._broadcast_py_control_results
 
         def duplicate(pause):
@@ -1960,7 +1962,7 @@ def test_rejected_submission_does_not_hold_unused_callable_until_wait():
                 orch.submit_sub(rejected, worker=1)
             orch.submit_sub(submitted, worker=1)
 
-        run = worker.submit(dispatch)
+        run = worker.submit(worker.register(dispatch, kind="orch"))
         try:
             worker.unregister(rejected)
             with pytest.raises(RuntimeError, match="unretired run"):
@@ -2185,7 +2187,7 @@ def test_l4_interrupted_isolation_finishes_chip_cleanup(monkeypatch, transport, 
             orch.submit_next_level(task, TaskArgs(), worker=0)
         orch.submit_next_level(task, TaskArgs(), worker=2)
 
-    worker.run(graph)
+    worker.run(worker.register(graph, kind="orch"))
     scheduler.submit_next_level.assert_called_once()
 
 
@@ -2249,7 +2251,7 @@ def test_l4_rejects_child_isolated_during_submission(monkeypatch, transport, gro
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         monkeypatch.setattr(worker, "_prepare_child_resources", prepare_then_isolate)
-        worker.run(graph)
+        worker.run(worker.register(graph, kind="orch"))
     scheduler.submit_next_level.assert_called_once()
 
 
@@ -2287,12 +2289,13 @@ def test_l4_rollback_waits_for_native_submission(monkeypatch, transport, group):
     start_rollback = threading.Event()
     monkeypatch.setattr(worker, "_scheduler_admission_lock", ObservedLock())
     scheduler.submit_next_level.side_effect = scheduler.submit_next_level_group.side_effect = submit
+    root_entry = worker.register(graph, kind="orch")
     with ThreadPoolExecutor(max_workers=1) as executor:
         pending = executor.submit(rollback)
-        worker.run(graph)
+        worker.run(root_entry)
         pending.result(timeout=5)
     with pytest.raises(RuntimeError, match="worker 0 is unavailable"):
-        worker.run(graph)
+        worker.run(root_entry)
 
 
 @pytest.mark.parametrize("failure", ["unregister", "rollback", "interrupt"])

@@ -15,7 +15,7 @@ real ``tensormap_and_ringbuffer`` runtime on Ascend.  The flow under test:
   1. Build an L3 ``Worker`` and call ``init()``.  No static comm_plan —
      base HCCL membership is established lazily on the first
      ``orch.allocate_domain`` call inside ``Worker.run``.
-  2. Inside ``Worker.run(orch_fn)``, call ``orch.allocate_domain(...)``
+  2. Inside ``Worker.run(orch_handle)``, call ``orch.allocate_domain(...)``
      to drive ``comm_alloc_domain_windows`` (VMM allocation + Fabric V2
      handle exchange and import).
   3. Verify the returned per-chip ``ChipDomainContext`` carries a non-zero
@@ -107,8 +107,9 @@ def test_two_rank_allocate_release_round_trip(st_platform, st_device_ids, runtim
     try:
         worker.init()
         repetitions = 8
+        orch_fn_entry = worker.register(orch_fn, kind="orch")
         for _ in range(repetitions):
-            worker.run(orch_fn, args=None, config=CallConfig())
+            worker.run(orch_fn_entry, args=None, config=CallConfig())
             root = Path(worker._comm_plan_rootinfo_path())
             count = len(list(root.parent.glob(f"barrier_{root.name}_alloc_*")))
             marker_counts.append(count)

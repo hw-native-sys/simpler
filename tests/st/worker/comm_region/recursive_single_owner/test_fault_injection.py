@@ -86,7 +86,7 @@ def _exception_chain(exc: BaseException) -> list[BaseException]:
 
 def _run_expect_fatal(worker: Worker, orch) -> None:
     with pytest.raises(BaseException) as excinfo:  # noqa: PT011
-        worker.run(orch)
+        worker.run(worker.register(orch, kind="orch"))
     fatal = worker._delegated_session_fatal
     assert fatal is not None
     assert any(item is fatal for item in _exception_chain(excinfo.value))

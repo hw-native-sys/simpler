@@ -57,7 +57,7 @@ def _check_l3_single_hop(st_platform, st_device_ids, transport):
     worker, chip_handle = make_l3_worker(st_platform, int(st_device_ids[0]), l2_transport=transport)
     primary = None
     try:
-        worker.run(lambda orch, _, cfg: check_spsc_queue(orch, chip_handle, cfg))
+        worker.run(worker.register(lambda orch, _, cfg: check_spsc_queue(orch, chip_handle, cfg), kind="orch"))
     except BaseException as exc:
         primary = exc
         raise

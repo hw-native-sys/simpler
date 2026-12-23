@@ -63,5 +63,7 @@ def test_unaligned_segment_tails(request, tmp_path, st_device_ids, st_platform):
         config = CallConfig()
         config.enable_chip_swimlane = requested_chip_level(request)
         config.output_prefix = str(tmp_path / "gather")
-        worker.submit(lambda orch, _args, _config: plan.launch(orch, handles, config)).wait(timeout=2400)
+        worker.submit(
+            worker.register(lambda orch, _args, _config: plan.launch(orch, handles, config), kind="orch")
+        ).wait(timeout=2400)
         assert read(worker, target, "u1", (target.nbytes,)).tobytes() == expected

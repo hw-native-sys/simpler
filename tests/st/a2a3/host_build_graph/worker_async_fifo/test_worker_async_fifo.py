@@ -406,7 +406,7 @@ class TestWorkerAsyncWholeRunFifo(SceneTestCase):
                     pass
                 orch.submit_sub(sub_handle)
 
-            first = st_worker.submit(first_graph)
+            first = st_worker.submit(st_worker.register(first_graph, kind="orch"))
             assert _SUB_ENTERED.wait(30.0), "the first run never reached its SUB fence"
 
             def finish_first():
@@ -434,7 +434,7 @@ class TestWorkerAsyncWholeRunFifo(SceneTestCase):
 
             def submit_second():
                 try:
-                    result["handle"] = st_worker.submit(second_graph)
+                    result["handle"] = st_worker.submit(st_worker.register(second_graph, kind="orch"))
                 except BaseException as error:  # noqa: BLE001 -- re-raised on the test thread
                     result["error"] = error
 
@@ -511,7 +511,12 @@ class TestWorkerAsyncWholeRunFifo(SceneTestCase):
                     orch.submit_sub(sub_handle)
 
             first = st_worker.submit(
-                lambda orch, _args, _cfg: submit_vector(orch, first_bufs, gate_address=gate.address, hold_open=True)
+                st_worker.register(
+                    lambda orch, _args, _cfg: submit_vector(
+                        orch, first_bufs, gate_address=gate.address, hold_open=True
+                    ),
+                    kind="orch",
+                )
             )
             # HBG reads the scalar from b during native host construction;
             # TMR's device orchestration uses its constant step increment.
@@ -529,7 +534,7 @@ class TestWorkerAsyncWholeRunFifo(SceneTestCase):
                 submit_vector(orch, second_bufs)
                 second_graph_done.set()
 
-            second = st_worker.submit(second_graph)
+            second = st_worker.submit(st_worker.register(second_graph, kind="orch"))
             assert second_graph_done.is_set(), "the second run did not build ahead"
             _wait_for_backend_prepared_successor(st_worker, first._run_id, second._run_id)
 
@@ -541,7 +546,7 @@ class TestWorkerAsyncWholeRunFifo(SceneTestCase):
 
             def submit_deferred():
                 try:
-                    deferred_result["handle"] = st_worker.submit(deferred_graph)
+                    deferred_result["handle"] = st_worker.submit(st_worker.register(deferred_graph, kind="orch"))
                 except BaseException as error:  # noqa: BLE001 -- re-raised on the test thread
                     deferred_result["error"] = error
 
@@ -718,12 +723,16 @@ class TestWorkerAsyncWholeRunFifoTmrMultiRank(SceneTestCase):
                 if hold_open:
                     orch.submit_sub(sub_handle)
 
-            first = st_worker.submit(lambda orch, _args, _cfg: submit_rank_vectors(orch, 0, hold_open=True))
+            first = st_worker.submit(
+                st_worker.register(lambda orch, _args, _cfg: submit_rank_vectors(orch, 0, hold_open=True), kind="orch")
+            )
             for gate in gates:
                 gate.wait_entered()
             assert _SUB_ENTERED.wait(10.0), "the first run's SubTask did not start"
 
-            second = st_worker.submit(lambda orch, _args, _cfg: submit_rank_vectors(orch, 3))
+            second = st_worker.submit(
+                st_worker.register(lambda orch, _args, _cfg: submit_rank_vectors(orch, 3), kind="orch")
+            )
             _wait_for_backend_prepared_successor(
                 st_worker, first._run_id, second._run_id, worker_indices=worker_indices
             )
@@ -847,15 +856,21 @@ class TestWorkerAsyncRetainedDomainFifoHbgMultiRank(TestWorkerAsyncWholeRunFifoH
             gates.extend(DeviceGate(st_worker, rank) for rank in self.DOMAIN_RANKS)
             if self.EXPECT_JOINED_LAUNCH:
                 successor_gates.extend(DeviceGate(st_worker, rank) for rank in self.DOMAIN_RANKS)
-            st_worker.run(initialize)
+            st_worker.run(st_worker.register(initialize, kind="orch"))
             if self.EXPECT_JOINED_LAUNCH:
-                st_worker.run(lambda orch, _args, _cfg: vectors(orch, "first", ungated=True))
-            first = st_worker.submit(lambda orch, _args, _cfg: vectors(orch, "first", hold_open=True))
+                st_worker.run(
+                    st_worker.register(lambda orch, _args, _cfg: vectors(orch, "first", ungated=True), kind="orch")
+                )
+            first = st_worker.submit(
+                st_worker.register(lambda orch, _args, _cfg: vectors(orch, "first", hold_open=True), kind="orch")
+            )
             for gate in gates:
                 gate.wait_entered()
             if not self.EXPECT_JOINED_LAUNCH:
                 assert _SUB_ENTERED.wait(10.0)
-            second = st_worker.submit(lambda orch, _args, _cfg: vectors(orch, "second"))
+            second = st_worker.submit(
+                st_worker.register(lambda orch, _args, _cfg: vectors(orch, "second"), kind="orch")
+            )
             self._observe_successor(st_worker, first, second, gates, successor_gates)
             assert not saved[0].released and not saved[0].freed
             for gate in gates:
@@ -1035,14 +1050,14 @@ class TestWorkerAsyncRetainedDomainPeerFenceHbg(TestWorkerAsyncWholeRunFifoHbgMu
 
         try:
             gates.extend(DeviceGate(st_worker, rank) for rank in (0, 1))
-            st_worker.run(initialize)
-            first = st_worker.submit(predecessor)
+            st_worker.run(st_worker.register(initialize, kind="orch"))
+            first = st_worker.submit(st_worker.register(predecessor, kind="orch"))
             for gate in gates:
                 gate.wait_entered()
             local_entry = _wait_for_chip_run_entry(st_worker, 0, first._run_id, _TASK_LAUNCHED)
             gates[0].release()
             _wait_for_chip_run_retirement(local_entry)
-            second = st_worker.submit(successor)
+            second = st_worker.submit(st_worker.register(successor, kind="orch"))
             # A materialized local front cannot prepare before activation:
             # an earlier dispatch may still arrive ahead of it in this lane.
             _wait_for_chip_run_entry(st_worker, 0, second._run_id, _FRAME_STAGED, disposition=_VALIDATED_ONLY)
@@ -1141,15 +1156,15 @@ class TestWorkerAsyncIndependentDomainsHbg(TestWorkerAsyncRetainedDomainPeerFenc
 
         try:
             gates.extend(DeviceGate(st_worker, rank) for _slot in range(2) for rank in (0, 1))
-            st_worker.run(initialize)
+            st_worker.run(st_worker.register(initialize, kind="orch"))
             assert domains[0].allocation_id != domains[1].allocation_id
-            st_worker.run(lambda orch, _a, _c: submit(orch, 1, ungated=True))
+            st_worker.run(st_worker.register(lambda orch, _a, _c: submit(orch, 1, ungated=True), kind="orch"))
             for rank in (0, 1):
                 st_worker._orch.copy_to_domain(domains[1], rank, bytes(_SIZE * 4), buffer="x")
-            runs.append(st_worker.submit(lambda orch, _a, _c: submit(orch, 0)))
+            runs.append(st_worker.submit(st_worker.register(lambda orch, _a, _c: submit(orch, 0), kind="orch")))
             for gate in gates[:2]:
                 gate.wait_entered()
-            runs.append(st_worker.submit(lambda orch, _a, _c: submit(orch, 1)))
+            runs.append(st_worker.submit(st_worker.register(lambda orch, _a, _c: submit(orch, 1), kind="orch")))
             _wait_for_joined_successor(st_worker, runs[0]._run_id, runs[1]._run_id, worker_indices=(0, 1))
             gates[0].release()
             gates[2].wait_entered()
@@ -1292,12 +1307,16 @@ class TestWorkerAsyncSameDomainHeldTmr(SceneTestCase):
                 outputs.append(worker.device_memory(worker_id=rank).malloc(nbytes))
                 worker.copy_to(outputs[rank], host, nbytes=nbytes)
                 gates[2 + rank].release()
-            worker.run(initialize)
-            first = worker.submit(lambda orch, *_: submit(orch, False), completion_callback=complete)
+            worker.run(worker.register(initialize, kind="orch"))
+            first = worker.submit(
+                worker.register(lambda orch, *_: submit(orch, False), kind="orch"), completion_callback=complete
+            )
             runs.append(first)
             for gate in gates[:2]:
                 gate.wait_entered()
-            second = worker.submit(lambda orch, *_: submit(orch, True), success_predecessor=first)
+            second = worker.submit(
+                worker.register(lambda orch, *_: submit(orch, True), kind="orch"), success_predecessor=first
+            )
             runs.append(second)
             for rank in ranks:
                 entries.append(_wait_for_chip_run_entry(worker, rank, second._run_id, _FRAME_STAGED, held=True))

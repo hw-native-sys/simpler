@@ -320,10 +320,11 @@ def _check_shared_table(st_device_ids, transport):
 
         outer = TaskArgs()
         outer.add_tensor(table_view, TensorArgType.INPUT, transfer=TensorTransfer.MAP)
+        dispatch_entry = worker.register(dispatch, kind="orch")
         for value, payload in ((2.0, None), (3.0, outer)):
             with table.host_view() as host:
                 host[:] = np.full(shape, value, dtype=np.float32).tobytes()
-            worker.run(dispatch, payload)
+            worker.run(dispatch_entry, payload)
             with result.host_view() as host:
                 np.testing.assert_array_equal(np.frombuffer(host, dtype=np.float32), 2 * value)
         worker.release_buffer(table)

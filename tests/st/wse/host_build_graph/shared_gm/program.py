@@ -87,4 +87,4 @@ def submit(worker, entry, binding, config, *, mode=0):
         binding.domain = domain
         orch.submit_next_level(entry, arguments(binding, domain.member(1).buffers["kv"], mode), config, worker=2)
 
-    return worker.submit(root)
+    return worker.submit(worker.register(root, kind="orch"))

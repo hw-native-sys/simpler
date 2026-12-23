@@ -271,9 +271,11 @@ def test_domain_rank_uses_caller_order_with_sparse_worker_ids(level, transport, 
             for rank in range(2):
                 assert orch.copy_from_domain(domain, rank, 1, buffer="payload") == bytes([rank + 1])
 
+        write_entry = worker.register(write, kind="orch")
+        read_entry = worker.register(read, kind="orch")
         with domain.request():
-            worker.run(write)
-            worker.run(read)
+            worker.run(write_entry)
+            worker.run(read_entry)
         domain.release()
         assert domain.freed
 
@@ -289,7 +291,9 @@ def _close_with_domain_debt(worker):
 
 def _retained(worker, members):
     saved = []
-    worker.run(lambda orch, _args, _cfg: saved.append(orch.allocate_domain(**_request(members))))
+    worker.run(
+        worker.register(lambda orch, _args, _cfg: saved.append(orch.allocate_domain(**_request(members))), kind="orch")
+    )
     return saved[0]
 
 
@@ -307,18 +311,24 @@ def test_local_and_global_domains_share_one_reference_sequence():
             assert orch.get_domain(global_domain.ref) is global_domain
             assert orch.get_domain(local_domain.ref) is local_domain
 
-        worker.run(allocate)
+        worker.run(worker.register(allocate, kind="orch"))
 
 
 def test_explicit_empty_workspace_selection_round_trips_to_chip(domain_worker):
     worker, members = domain_worker
     saved = []
     request = _request(members, workspace_engines=[])
-    worker.run(lambda orch, _args, _cfg: saved.append(orch.allocate_domain(**request)))
+    worker.run(worker.register(lambda orch, _args, _cfg: saved.append(orch.allocate_domain(**request)), kind="orch"))
     assert saved[0]._config.workspace_mask() == 0
-    worker.run(lambda orch, _args, _cfg: saved.append(orch.get_or_allocate_domain(**request)))
+    worker.run(
+        worker.register(lambda orch, _args, _cfg: saved.append(orch.get_or_allocate_domain(**request)), kind="orch")
+    )
     assert saved[0] is saved[1]
-    worker.run(lambda orch, _args, _cfg: saved.append(orch.get_or_allocate_domain(**_request(members))))
+    worker.run(
+        worker.register(
+            lambda orch, _args, _cfg: saved.append(orch.get_or_allocate_domain(**_request(members))), kind="orch"
+        )
+    )
     assert saved[0] is saved[2]
 
 
@@ -376,7 +386,7 @@ def test_unaligned_buffer_sizes_are_rejected_before_allocation(domain_worker, mo
         assert worker.live_domains == {}
         assert tuple(spec.nbytes for spec in specs) == sizes
 
-    worker.run(build)
+    worker.run(worker.register(build, kind="orch"))
 
 
 def test_unaligned_window_size_is_rejected_before_allocation(domain_worker, monkeypatch):
@@ -394,7 +404,7 @@ def test_unaligned_window_size_is_rejected_before_allocation(domain_worker, monk
                 allocate(**_request(members, window_size=65))
         assert worker.live_domains == {}
 
-    worker.run(build)
+    worker.run(worker.register(build, kind="orch"))
 
 
 def test_caller_padded_buffers_keep_exact_offsets_and_logical_sizes(domain_worker):
@@ -423,7 +433,7 @@ def test_caller_padded_buffers_keep_exact_offsets_and_logical_sizes(domain_worke
             assert domain._config is not None
             assert [(spec.count, spec.nbytes) for spec in domain._config.specs()] == [(1, 64), (80, 128), (1, 64)]
 
-    worker.run(build)
+    worker.run(worker.register(build, kind="orch"))
 
 
 def test_reuse_snapshot_data_and_second_run_release(domain_worker):
@@ -446,7 +456,7 @@ def test_reuse_snapshot_data_and_second_run_release(domain_worker):
         orch.copy_to_domain(handle, 0, b"retained", buffer="payload", offset=3)
         saved.append((handle, orch))
 
-    worker.run(first)
+    worker.run(worker.register(first, kind="orch"))
     handle, orch = saved[0]
     allocation_count = worker._next_alloc_id
     assert not handle.released and not handle.freed
@@ -470,7 +480,7 @@ def test_reuse_snapshot_data_and_second_run_release(domain_worker):
         with pytest.raises(RuntimeError, match="released"):
             same.member(0)
 
-    worker.run(second)
+    worker.run(worker.register(second, kind="orch"))
     assert handle.freed and worker.live_domains == {}
     handle.release()
 
@@ -508,7 +518,7 @@ def test_configuration_conflicts_have_no_device_effect(domain_worker, monkeypatc
         assert orch.get_domain("tp") is handle
         handle.release()
 
-    worker.run(build)
+    worker.run(worker.register(build, kind="orch"))
 
 
 def test_release_rebuild_does_not_remove_replacement(domain_worker):
@@ -532,11 +542,11 @@ def test_release_rebuild_does_not_remove_replacement(domain_worker):
         assert orch.get_domain("tp") is new
         saved.extend((old, new))
 
-    worker.run(build)
+    worker.run(worker.register(build, kind="orch"))
     old, new = saved
     assert old.freed and not new.freed
     assert worker.live_domains == {"tp": new}
-    worker.run(lambda orch, _args, _cfg: orch.release_domain(orch.get_domain("tp")))
+    worker.run(worker.register(lambda orch, _args, _cfg: orch.release_domain(orch.get_domain("tp")), kind="orch"))
     assert new.freed
 
 
@@ -554,7 +564,7 @@ def test_context_exit_and_worker_close(domain_worker):
         saved.append(handle)
         saved.append(orch.allocate_domain(**_request(members)))
 
-    worker.run(build)
+    worker.run(worker.register(build, kind="orch"))
     assert saved[0].freed and not saved[1].freed
     worker.close()
     assert saved[1].released and saved[1].freed
@@ -579,7 +589,7 @@ def test_missing_lookup(domain_worker):
             orch.get_domain("missing")
         orch.allocate_domain(**_request(members)).release()
 
-    worker.run(build)
+    worker.run(worker.register(build, kind="orch"))
 
 
 def test_post_allocation_failure_does_not_publish_an_incomplete_handle(monkeypatch):
@@ -605,9 +615,13 @@ def test_post_allocation_failure_does_not_publish_an_incomplete_handle(monkeypat
             with pytest.raises(KeyError):
                 orch.get_domain("tp")
 
-        worker.run(build)
+        worker.run(worker.register(build, kind="orch"))
         assert worker.live_domains == {}
-        worker.run(lambda orch, _args, _cfg: orch.get_or_allocate_domain(**_request([0])).release())
+        worker.run(
+            worker.register(
+                lambda orch, _args, _cfg: orch.get_or_allocate_domain(**_request([0])).release(), kind="orch"
+            )
+        )
     finally:
         worker.close()
 
@@ -681,7 +695,10 @@ def test_nonretained_and_failed_retained_runs_are_closed(domain_worker):
     worker, members = domain_worker
     saved = []
     worker.run(
-        lambda orch, _args, _cfg: saved.append(orch.allocate_domain(**_request(members, retain_after_run=False)))
+        worker.register(
+            lambda orch, _args, _cfg: saved.append(orch.allocate_domain(**_request(members, retain_after_run=False))),
+            kind="orch",
+        )
     )
     assert saved[0].released and saved[0].freed
 
@@ -690,7 +707,7 @@ def test_nonretained_and_failed_retained_runs_are_closed(domain_worker):
         raise LookupError("orchestration failed")
 
     with pytest.raises(LookupError, match="orchestration failed"):
-        worker.run(failing)
+        worker.run(worker.register(failing, kind="orch"))
     assert saved[1].released and saved[1].freed
     assert worker.live_domains == {}
 
@@ -723,14 +740,16 @@ def test_legacy_entrypoints_share_reuse_and_release(domain_worker):
             orch.allocate_domain(**_request(members))
         orch.release_domain(domain)
 
-    worker.run(build)
+    worker.run(worker.register(build, kind="orch"))
 
 
 @pytest.mark.parametrize("release_api", ["handle", "orchestrator"])
 def test_retained_domain_release_after_run(domain_worker, release_api, monkeypatch):
     worker, members = domain_worker
     saved = []
-    worker.run(lambda orch, _args, _cfg: saved.append(orch.allocate_domain(**_request(members))))
+    worker.run(
+        worker.register(lambda orch, _args, _cfg: saved.append(orch.allocate_domain(**_request(members))), kind="orch")
+    )
     domain = saved[0]
     release_calls = []
     backend_name = "_release_domain_claimed" if worker.level == 3 else "_release_global_domain_claimed"
@@ -770,10 +789,10 @@ def test_success_held_domain_copy_is_rejected_before_use(domain_worker, writing)
         else:
             current.copy_from_global_domain(domain, 0, 8, buffer="payload")
 
-    predecessor = worker.submit(lambda *_: None, completion_callback=fail_completion)
+    predecessor = worker.submit(worker.register(lambda *_: None, kind="orch"), completion_callback=fail_completion)
     try:
         with pytest.raises(RuntimeError, match="success-held callback"):
-            worker.submit(copy, success_predecessor=predecessor)
+            worker.submit(worker.register(copy, kind="orch"), success_predecessor=predecessor)
     finally:
         with pytest.raises(RuntimeError, match="outer completion failed"):
             predecessor.result()
@@ -787,27 +806,31 @@ def test_global_domain_copy_cannot_block_behind_an_unresolved_successor():
 
     with _domain_worker(4) as (worker, members):
         domain = _retained(worker, members)
-        first = worker.submit(lambda *_: None)
-        held = worker.submit(lambda *_: None, success_predecessor=first)
+        noop = worker.register(lambda *_: None, kind="orch")
+        first = worker.submit(noop)
+        held = worker.submit(noop, success_predecessor=first)
 
         def write(orch, _args, _cfg):
             orch.copy_to_domain(domain, 0, b"data", buffer="payload")
 
+        write_entry = worker.register(write, kind="orch")
         with ThreadPoolExecutor(max_workers=1) as executor:
-            submitted = executor.submit(worker.submit, write)
+            submitted = executor.submit(worker.submit, write_entry)
             try:
                 with pytest.raises(RuntimeError, match="earlier success predecessor"):
                     submitted.result(timeout=10)
             finally:
                 first.result()
-        worker.run(write)
+        worker.run(write_entry)
         held.result()
 
 
 def test_retained_domain_serial_access_and_run_registration(domain_worker):
     worker, members = domain_worker
     saved = []
-    worker.run(lambda orch, _args, _cfg: saved.append(orch.allocate_domain(**_request(members))))
+    worker.run(
+        worker.register(lambda orch, _args, _cfg: saved.append(orch.allocate_domain(**_request(members))), kind="orch")
+    )
     domain = saved[0]
     orch = worker._orch
     assert orch is not None
@@ -833,7 +856,7 @@ def test_retained_domain_serial_access_and_run_registration(domain_worker):
         table = resources.live_domains if worker.level == 3 else resources.live_global_domains
         assert table.get("tp") is current
 
-    worker.run(lookup)
+    worker.run(worker.register(lookup, kind="orch"))
     with domain as current:
         assert current is domain
     assert domain.freed
@@ -850,8 +873,9 @@ def test_domain_request_spans_runs_and_copies(domain_worker):
             with domain.request():
                 pytest.fail("nested request was admitted")
         orch.copy_to_domain(domain, 0, b"request", buffer="payload")
+        entry_point = worker.register(lambda current, _args, _cfg: current.get_domain(domain.ref), kind="orch")
         for _ in range(2):
-            worker.run(lambda current, _args, _cfg: current.get_domain(domain.ref))
+            worker.run(entry_point)
         assert orch.copy_from_domain(domain, 0, 7, buffer="payload") == b"request"
     with pytest.raises(RuntimeError, match="requires domain.request"):
         orch.copy_to_domain(domain, 0, b"outside", buffer="payload")
@@ -909,7 +933,7 @@ def test_rejected_group_preserves_domain_uses(group_worker, domain_group_callabl
         for name, ranks in (("first", members), ("second", members[::-1])):
             domains.append(orch.allocate_domain(**_request(ranks, name=name)))
 
-    worker.run(allocate)
+    worker.run(worker.register(allocate, kind="orch"))
     cached = [_tensor_args(domain) for domain in domains]
 
     def submit(orch, _args, _cfg):
@@ -928,15 +952,16 @@ def test_rejected_group_preserves_domain_uses(group_worker, domain_group_callabl
         assert resources.live_domains == {domain.name: domain}
         assert resources.touched_identities == set(cached[allowed].identities())
 
+    submit_entry = worker.register(submit, kind="orch")
     with domains[denied].request():
-        worker.run(submit)
+        worker.run(submit_entry)
     if caught:
-        worker.run(catch_rejection)
+        worker.run(worker.register(catch_rejection, kind="orch"))
     else:
         with pytest.raises(RuntimeError, match="requires domain.request"):
-            worker.run(submit)
+            worker.run(submit_entry)
     with domains[denied].request():
-        worker.run(submit)
+        worker.run(submit_entry)
 
 
 @pytest.fixture
@@ -984,7 +1009,7 @@ def test_rejected_domain_releases_new_host_input(local_tmr_worker, domain_group_
         native.submit_next_level_group.assert_not_called()
         assert fresh._mapping_registration is None
 
-    run = worker.submit(submit)
+    run = worker.submit(worker.register(submit, kind="orch"))
     try:
         with pytest.raises(RuntimeError, match="in-flight run"):
             worker.release_buffer(prior)
@@ -1063,7 +1088,7 @@ def test_accepted_callback_can_release_while_close_drains(domain_worker):
         orch.copy_to_domain(domain, 0, b"abcdefgh", offset=60)
         saved.append(domain)
 
-    worker.run(allocate)
+    worker.run(worker.register(allocate, kind="orch"))
     entered, resume = threading.Event(), threading.Event()
     errors = []
 
@@ -1083,7 +1108,7 @@ def test_accepted_callback_can_release_while_close_drains(domain_worker):
 
     def run():
         try:
-            worker.run(build)
+            worker.run(worker.register(build, kind="orch"))
         except BaseException as exc:
             errors.append(exc)
 
@@ -1137,7 +1162,7 @@ def test_reuse_after_submission_has_no_device_control(domain_worker):
             with pytest.raises(RuntimeError, match="direct device control"):
                 orch.allocate_domain(**_request(members, name="new"))
 
-    worker.run(build)
+    worker.run(worker.register(build, kind="orch"))
 
 
 @pytest.mark.parametrize("use", ["cached", "release_inside", "failed", "copy_to", "copy_from"])
@@ -1163,12 +1188,13 @@ def test_cached_domain_use_enrolls_current_run(domain_worker, use):
             assert domain.released and not domain.freed
             assert worker._building_run_resources.requires_ordered_cleanup
 
+    consume_entry = worker.register(consume, kind="orch")
     if use in ("failed", "copy_to", "copy_from"):
         with pytest.raises(LookupError, match="consumer failed"):
-            worker.submit(consume)
+            worker.submit(consume_entry)
         assert domain.released and domain.freed and worker.live_domains == {}
     else:
-        run = worker.submit(consume)
+        run = worker.submit(consume_entry)
         table = run._resources.live_domains if worker.level == 3 else run._resources.live_global_domains
         assert run._resources.requires_ordered_cleanup is (use == "release_inside")
         if use == "release_inside":
@@ -1231,7 +1257,7 @@ def test_interrupted_pending_publication_preserves_owner(domain_worker, retained
         assert table.get("tp") is domain and resources.requires_ordered_cleanup
         assert domain.released and not domain.freed
 
-    worker.run(build)
+    worker.run(worker.register(build, kind="orch"))
     assert saved[0].freed
 
 
@@ -1261,8 +1287,9 @@ def test_failed_release_keeps_debt_without_blocking_tree_teardown(domain_worker,
         raise RuntimeError("backend release failed")
 
     try:
+        build_entry = worker.register(build, kind="orch")
         if path in ("external", "failed_consumer", "close"):
-            worker.run(build)
+            worker.run(build_entry)
         with monkeypatch.context() as patch:
             patch.setattr(worker, backend, release)
             with pytest.raises(
@@ -1271,11 +1298,11 @@ def test_failed_release_keeps_debt_without_blocking_tree_teardown(domain_worker,
                 if path == "external":
                     saved[0].release()
                 elif path == "failed_consumer":
-                    worker.run(fail_consumer)
+                    worker.run(worker.register(fail_consumer, kind="orch"))
                 elif path == "close":
                     worker.close()
                 else:
-                    worker.run(build)
+                    worker.run(build_entry)
             if path == "close":
                 assert worker._worker is None and not worker._chip_pids and not worker._next_level_pids
         domain = saved[0]
@@ -1312,13 +1339,14 @@ def test_interrupted_free_entry_remains_close_owned(domain_worker, monkeypatch, 
 
     boundary = "_free_domain_after_fence" if worker.level == 3 else "_free_global_domain_after_fence"
     try:
+        build_entry = worker.register(build, kind="orch")
         if not pending:
-            worker.run(build)
+            worker.run(build_entry)
             boundary = "_release_domain_now" if worker.level == 3 else "_release_global_domain_now"
         with monkeypatch.context() as patch:
             patch.setattr(worker, boundary, interrupt)
             with pytest.raises(RuntimeError, match="before free entry"):
-                worker.run(build) if pending else saved[0].release()
+                worker.run(build_entry) if pending else saved[0].release()
         assert saved[0].released and not saved[0].freed
         assert not worker._cleanup_journal.empty
         with pytest.raises(RuntimeError, match="unconfirmed"):
@@ -1369,7 +1397,12 @@ def test_concurrent_creation_is_serialized(domain_worker, conflict):
         with pytest.raises(ValueError, match="window_size") if conflict else nullcontext():
             saved.append(orch.get_or_allocate_domain(**_request(members, window_size=8192 if conflict else 4096)))
 
-    with _race(lambda: worker.run(first), lambda: worker.run(second), entered, resume):
+    with _race(
+        lambda: worker.run(worker.register(first, kind="orch")),
+        lambda: worker.run(worker.register(second, kind="orch")),
+        entered,
+        resume,
+    ):
         assert not second_entered.wait(0.05)
     assert worker._next_alloc_id == next_id + 1
     assert len(saved) == (1 if conflict else 2)
@@ -1407,7 +1440,7 @@ def test_release_waits_for_use_publication_and_staging(domain_worker, monkeypatc
 
     def action():
         if operation == "cached":
-            worker.run(consume)
+            worker.run(worker.register(consume, kind="orch"))
         else:
             worker._orch.copy_to_domain(domain, 0, b"safe")
 
@@ -1491,10 +1524,10 @@ def test_predecessor_destructor_can_access_domain(domain_worker, monkeypatch, ac
     worker, members = domain_worker
     saved, results = [], []
 
-    class Graph:
-        def __call__(self, orch, _args, _cfg):
-            saved.append(orch.allocate_domain(**_request(members)))
+    def allocate(orch, _args, _cfg):
+        saved.append(orch.allocate_domain(**_request(members)))
 
+    class DomainArgs(TaskArgs):
         def __del__(self):
             try:
                 if action == "release":
@@ -1505,7 +1538,7 @@ def test_predecessor_destructor_can_access_domain(domain_worker, monkeypatch, ac
             except BaseException as exc:
                 results.append(exc)
 
-    first = worker.submit(Graph())
+    first = worker.submit(worker.register(allocate, kind="orch"), DomainArgs())
     entered, resume = threading.Event(), threading.Event()
 
     def pause(phase):
@@ -1519,13 +1552,14 @@ def test_predecessor_destructor_can_access_domain(domain_worker, monkeypatch, ac
         resume.set()
         handoff()
 
+    noop = worker.register(lambda *_: None, kind="orch")
     if waiter:
         first._wait_boundary_hook = pause
         monkeypatch.setattr(first, "_wait_for_handoff", resume_waiter)
-        with _race(first.wait, lambda: worker.submit(lambda *_: None).wait(), entered, resume):
+        with _race(first.wait, lambda: worker.submit(noop).wait(), entered, resume):
             pass
     else:
-        worker.submit(lambda *_: None).wait()
+        worker.submit(noop).wait()
     first.wait()
     assert results == ["done"] and saved[0].freed == (action == "release")
 
@@ -1709,7 +1743,7 @@ def test_checked_device_context_rejects_missing_urma(domain_worker, engines):
         with pytest.raises(ValueError, match="urma.*not initialized"):
             handle.device_context(handle.workers[0], workspace_engines=("urma",))
 
-    worker.run(build)
+    worker.run(worker.register(build, kind="orch"))
 
 
 @pytest.mark.parametrize("spmd", [False, True], ids=["explicit", "spmd"])
@@ -1742,16 +1776,17 @@ def test_group_context_use_waits_for_the_last_target(group_worker, domain_group_
         assert not worker._building_run_resources.live_domains
         assert not worker._building_run_resources.touched_identities
 
-    worker.run(catch)
+    worker.run(worker.register(catch, kind="orch"))
+    reject_entry = worker.register(reject, kind="orch")
     with pytest.raises(ValueError, match="logical rank 1|wrong worker"):
-        worker.run(reject)
+        worker.run(reject_entry)
     assert not domain.released
 
     def reuse(orch, _args, _cfg):
         orch.submit_next_level_group(context_only, valid, workers=members)
         assert worker._building_run_resources.live_domains == {domain.name: domain}
 
-    worker.run(reuse)
+    worker.run(worker.register(reuse, kind="orch"))
 
 
 def test_checked_device_context_validates_live_domain_and_scalar_use(domain_worker):
@@ -1771,7 +1806,7 @@ def test_checked_device_context_validates_live_domain_and_scalar_use(domain_work
         with pytest.raises(ValueError, match="distinct names"):
             handle.device_context(target, workspace_engines=("unknown",))
 
-    worker.run(allocate)
+    worker.run(worker.register(allocate, kind="orch"))
     handle = saved[0]
     cached_args = TaskArgs()
     cached_args.add_scalar(17)
@@ -1792,7 +1827,7 @@ def test_checked_device_context_validates_live_domain_and_scalar_use(domain_work
         table = resources.live_domains if worker.level == 3 else resources.live_global_domains
         assert table[handle.name] is handle
 
-    worker.run(reuse)
+    worker.run(worker.register(reuse, kind="orch"))
     handle.release()
     with pytest.raises(ValueError, match="stale or foreign"):
         worker._bind_domain_contexts(cached_args, worker_mod._remote_sidecar_for(cached_args), handle.workers[0], [])
@@ -1839,7 +1874,7 @@ def test_native_host_retention_control(domain_worker, native_host_memory, monkey
     request = _request(
         sorted(members), retain_after_run=retained, memory_source=AddressSpace.HOST, workspace_engines=engines
     )
-    worker.run(lambda orch, *_: orch.allocate_domain(**request))
+    worker.run(worker.register(lambda orch, *_: orch.allocate_domain(**request), kind="orch"))
     if retained:
         worker.live_domains[request["name"]].release()
     assert observed == [retained and not engines] * len(members)
@@ -1905,15 +1940,16 @@ def test_host_domain_wire_cpu_import_retention_and_rollback(
     def allocate(orch, _args, _cfg):
         orch.get_or_allocate_domain(**request)
 
+    allocate_entry = worker.register(allocate, kind="orch")
     if fail_second_import:
         with pytest.raises(RuntimeError, match="CPU import failure"):
-            worker.run(allocate)
+            worker.run(allocate_entry)
         assert captured[0].released and captured[0].freed
         assert len(imports) == 1 and imports[0].buf is None
         assert owners == {}
         return
 
-    worker.run(allocate)
+    worker.run(allocate_entry)
     domain = captured[0]
     offset, nbytes = domain.buffer_range("table")
     table = domain.member(1).buffers["table"]
@@ -1922,7 +1958,7 @@ def test_host_domain_wire_cpu_import_retention_and_rollback(
         view[:] = bytes([37]) * 64
     assert bytes(owners[1].buf[64:128]) == bytes([37]) * 64
     assert bytes(owners[0].buf[64:128]) == bytes(64)
-    worker.run(allocate)
+    worker.run(allocate_entry)
     assert captured == [domain]  # Reuse does not allocate or clear the backing.
     saved = domain.member(1).buffers["table"]
     with saved.shm.buf[offset : offset + nbytes] as view:
@@ -2005,11 +2041,12 @@ def test_host_domain_creator_death_is_reclaimed_by_worker_close(
         saved.append(orch.allocate_domain(**_request([0, 1], memory_source=AddressSpace.HOST)))
 
     try:
+        allocate_entry = worker.register(allocate, kind="orch")
         if before_reply:
             with pytest.raises(RuntimeError, match="creator exited"):
-                worker.run(allocate)
+                worker.run(allocate_entry)
         else:
-            worker.run(allocate)
+            worker.run(allocate_entry)
             assert len(saved[0]._host_mappings) == 2
             for creator in creators:
                 creator.kill()
@@ -2056,11 +2093,12 @@ def test_host_exports_fence_worker_domain_cleanup(domain_worker, native_host_mem
         views.append(np.ndarray((8,), dtype=np.int32, buffer=domain._host_mappings[-1].buf)[1:3])
 
     try:
+        allocate_entry = worker.register(allocate, kind="orch")
         if release_path == "automatic":
             with pytest.raises(BufferError, match="export"):
-                worker.run(allocate)
+                worker.run(allocate_entry)
         else:
-            worker.run(allocate)
+            worker.run(allocate_entry)
             with pytest.raises(BufferError, match="export"):
                 saved[0].release() if release_path == "explicit" else worker.close()
         domain = saved[0]
@@ -2095,7 +2133,7 @@ def test_worker_close_checks_exports_before_releasing_any_domain(domain_worker, 
             domain._host_mappings.append(HostBufferMapping(owner.name, owner.size))
             domains.append(domain)
 
-    worker.run(allocate)
+    worker.run(worker.register(allocate, kind="orch"))
     with domains[0]._host_mappings[0].buf:
         with pytest.raises(BufferError, match="export"):
             worker.close()
@@ -2125,7 +2163,7 @@ def test_worker_close_rechecks_exports_created_by_admitted_run(domain_worker, na
 
     def run():
         try:
-            worker.run(allocate)
+            worker.run(worker.register(allocate, kind="orch"))
         except BaseException as exc:
             errors.append(exc)
 
@@ -2215,8 +2253,11 @@ def test_a3_host_domain_reclaims_backing_after_lost_reply(domain_worker, monkeyp
     monkeypatch.setattr(worker, "_dispatch_control_domain", dispatch)
     with pytest.raises(RuntimeError, match="injected Host registration failure"):
         worker.run(
-            lambda orch, _args, _cfg: orch.get_or_allocate_domain(
-                **_request(members, memory_source=AddressSpace.HOST, workspace_engines=("sdma",))
+            worker.register(
+                lambda orch, _args, _cfg: orch.get_or_allocate_domain(
+                    **_request(members, memory_source=AddressSpace.HOST, workspace_engines=("sdma",))
+                ),
+                kind="orch",
             )
         )
     assert len(set(names)) == len(members)
@@ -2310,7 +2351,7 @@ def test_l3_run_end_sweep_deferred_domain_release_retries_and_admits_work(
     with monkeypatch.context() as patch:
         patch.setattr(worker, "_worker", release)
         with pytest.raises(CommTeardownDeferred):
-            worker.run(allocate_in_run)
+            worker.run(worker.register(allocate_in_run, kind="orch"))
         domain = saved[0]
         assert not domain.freed
         assert domain.released
@@ -2322,7 +2363,7 @@ def test_l3_run_end_sweep_deferred_domain_release_retries_and_admits_work(
         assert not worker._cleanup_journal.has_kind("domain-retirement")
 
         # Clean deferral during run-end sweep must not block subsequent worker admission.
-        worker.run(lambda orch, _args, _cfg: None)
+        worker.run(worker.register(lambda orch, _args, _cfg: None, kind="orch"))
 
         release.deferred = False
         if not retry_via_close:
@@ -2552,11 +2593,11 @@ def test_l3_mixed_cleanup_failure_precedes_domain_deferral_both_orders(domain_wo
         patch.setattr(worker, "_free_domain_after_fence", patched_free)
         patch.setattr(worker._orch, "_release_run", patched_release_run)
         with pytest.raises(RuntimeError) as exc_info:
-            worker.run(release_domains)
+            worker.run(worker.register(release_domains, kind="orch"))
         assert not isinstance(exc_info.value, CommTeardownDeferred)
         assert worker._ordered_cleanup_error is not None
         with pytest.raises(RuntimeError, match="ordered cleanup failed"):
-            worker.run(lambda orch, _args, _cfg: None)
+            worker.run(worker.register(lambda orch, _args, _cfg: None, kind="orch"))
     if not defer_first:
         worker._expected_domain_debt = True
 
@@ -2724,7 +2765,7 @@ def test_l3_run_wait_interrupted_join_preserves_collective_deferral_retry(monkey
                 dom.release()
 
         try:
-            run = worker.submit(release_in_orch)
+            run = worker.submit(worker.register(release_in_orch, kind="orch"))
             domain = saved[0]
             interrupt = KeyboardInterrupt("run wait release join interrupted")
             _inject_next_domain_free_interrupt(monkeypatch, interrupt)
@@ -2904,7 +2945,7 @@ def test_l3_domain_request_body_error_beats_interrupted_exit_drain(monkeypatch):
         try:
             with pytest.raises(RuntimeError, match="domain request body failed") as exc_info:
                 with domain.request():
-                    worker.submit(release_in_orch)
+                    worker.submit(worker.register(release_in_orch, kind="orch"))
                     raise body_error
 
             assert exc_info.value is body_error
@@ -2962,7 +3003,7 @@ def test_l3_close_surfaces_deferred_run_interrupt_when_teardown_retry_succeeds(m
         with monkeypatch.context() as patch:
             _inject_next_domain_free_interrupt(patch, interrupt)
             patch.setattr(worker, "_worker", _DeferOnceThenSucceed())
-            worker.submit(release_in_orch)
+            worker.submit(worker.register(release_in_orch, kind="orch"))
             with pytest.raises(KeyboardInterrupt, match="ctrl-c during draining join") as exc_info:
                 worker.close()
             assert exc_info.value is interrupt
@@ -3032,7 +3073,7 @@ def test_l3_domain_request_exit_deferral_retries_across_two_ranks(monkeypatch, b
             expected_message = "domain request failed" if body_fails else "deferred across 2/2 chips"
             with pytest.raises(expected_type, match=expected_message) as observed:
                 with domain.request():
-                    worker.submit(release_in_orch)
+                    worker.submit(worker.register(release_in_orch, kind="orch"))
                     if body_fails:
                         raise body_error
             if body_fails:
@@ -3078,7 +3119,7 @@ def test_l3_close_draining_deferred_run_succeeds_when_retry_succeeds(domain_work
     with monkeypatch.context() as patch:
         patch.setattr(worker, "_worker", release)
         patch.setattr(worker, "_teardown_ready_tree", stop_deferring_before_retry)
-        run = worker.submit(release_in_orch)
+        run = worker.submit(worker.register(release_in_orch, kind="orch"))
         worker.close()
         worker.close()
 
@@ -3117,7 +3158,7 @@ def test_l3_close_draining_deferred_run_surfaces_terminal_retry_failure(domain_w
         if interrupt_join:
             _inject_next_domain_free_interrupt(patch, KeyboardInterrupt("ctrl-c during draining join"))
         patch.setattr(worker, "_worker", _DeferThenFail())
-        run = worker.submit(release_in_orch)
+        run = worker.submit(worker.register(release_in_orch, kind="orch"))
         with pytest.raises(RuntimeError, match="terminal retry boom") as exc_info:
             worker.close()
         assert not isinstance(exc_info.value, CommTeardownDeferred)
@@ -3281,7 +3322,11 @@ def test_l3_deferred_then_terminal_failure_clears_deferred_journal_entry(domain_
     worker, members = domain_worker
     failing = _retained(worker, members)
     other: list[CommDomainHandle] = []
-    worker.run(lambda orch, _args, _cfg: other.append(orch.allocate_domain(**_request(members, name="other"))))
+    worker.run(
+        worker.register(
+            lambda orch, _args, _cfg: other.append(orch.allocate_domain(**_request(members, name="other"))), kind="orch"
+        )
+    )
     surviving = other[0]
     dw = worker._worker
     assert dw is not None
@@ -3322,8 +3367,11 @@ def test_l3_close_mixed_deferred_and_terminal_domains_fences_buffers_until_retry
     dom_a = _retained(worker, members)
     created: list[CommDomainHandle] = []
     worker.run(
-        lambda orch, _args, _cfg: created.append(
-            orch.allocate_domain(**_request(members, name="dom_b", retain_after_run=True))
+        worker.register(
+            lambda orch, _args, _cfg: created.append(
+                orch.allocate_domain(**_request(members, name="dom_b", retain_after_run=True))
+            ),
+            kind="orch",
         )
     )
     dom_b = created[0]
@@ -3423,7 +3471,7 @@ def test_l3_pending_release_completion_does_not_clobber_concurrent_deferral(doma
         entered.set()
         assert proceed.wait(timeout=5.0)
 
-    run = worker.submit(lambda orch, _args, _cfg: orch.get_domain(domain.name))
+    run = worker.submit(worker.register(lambda orch, _args, _cfg: orch.get_domain(domain.name), kind="orch"))
     try:
         with monkeypatch.context() as patch:
             patch.setattr(worker, "_worker", release)

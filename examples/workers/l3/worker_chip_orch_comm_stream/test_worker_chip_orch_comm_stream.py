@@ -164,7 +164,7 @@ def run_closed_loop_stream(platform: str, device_id: int, *, l2_transport: str |
             data_ready.notify(stop_seq, NotifyOp.Set)
             region.free()
 
-        worker.run(orch)
+        worker.run(worker.register(orch, kind="orch"))
     finally:
         worker.close()
 

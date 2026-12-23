@@ -6,11 +6,13 @@ backend can achieve.
 
 ## What a new submission executes
 
-At L3 and above, `Worker.submit()` invokes the user's orchestration callback
-to build this run's DAG. At L2, a direct submission or a task dispatched by
-a parent invokes a registered chip callable. For host-built graphs (HBG),
-each new invocation that reaches graph construction runs its Host
-orchestration entry with the current arguments.
+Both `Worker.run()` and `Worker.submit()` take a [registered program handle](callable-identity-registration.md#running-a-registered-program-at-the-root)
+that targets this root. At L3 and above, each submission invokes the
+registered Python callback to build this run's DAG. At L2, a direct
+submission or a task dispatched by a parent invokes a registered chip
+callable. For host-built graphs (HBG), each new invocation that reaches
+graph construction runs its Host orchestration entry with the current
+arguments.
 
 Simpler must not skip either callback by restoring a previous run's task
 list, dependencies or arguments. Identical addresses, shapes, scalar values

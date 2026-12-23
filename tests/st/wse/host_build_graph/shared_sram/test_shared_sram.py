@@ -301,7 +301,7 @@ def test_live_peer_source_cannot_be_freed_until_all_consumers_retire(tmp_path, s
                 args.add_scalar(gate_read)
                 orch.submit_next_level(handle, args, worker=rank)
 
-        run = worker.submit(pipeline)
+        run = worker.submit(worker.register(pipeline, kind="orch"))
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(arrival_read, selectors.EVENT_READ)
@@ -361,6 +361,35 @@ def test_automatic_peer_dependencies_and_explicit_last_reader_reuse(tmp_path, st
         gm = memories[0].get_base_addr(memory="global")
         config = CallConfig()
         config.enable_chip_swimlane = 1
+
+        def args(input_address, output_address, index):
+            value = TaskArgs()
+            _tensor(value, input_address, (128,))
+            _tensor(value, output_address, (128,), output=True)
+            value.add_scalar(arrivals[index][1])
+            value.add_scalar(gates[index][0])
+            return value
+
+        def pipeline(orch, _args, _config):
+            orch.submit_next_level(handle, args(gm, source[0], 0), config, worker=0, completion=complete[0])
+            readers = []
+            for index, target in enumerate((3, 1), 1):
+                # No add_dep(producer): source geometry must provide this edge.
+                readers.append(
+                    orch.submit_next_level(
+                        handle,
+                        args(source_alias, outputs[index - 1], index),
+                        config,
+                        worker=target,
+                        completion=complete[index],
+                    )
+                )
+            reuse = args(gm + 512, source[0], 3)
+            for reader in readers:
+                reuse.add_dep(reader)
+            orch.submit_next_level(handle, reuse, config, worker=0, completion=complete[3])
+
+        pipeline_entry = worker.register(pipeline, kind="orch")
         for iteration in range(2):
             expected = np.arange(128, dtype=np.float32) + 31 + iteration * 1000
             replacement = expected + 500
@@ -368,35 +397,7 @@ def test_automatic_peer_dependencies_and_explicit_last_reader_reuse(tmp_path, st
             upload(worker, gm + 512, replacement)
             complete = [TaskCompletion() for _ in range(4)]
             config.output_prefix = str(tmp_path / f"run-{iteration}")
-
-            def args(input_address, output_address, index):
-                value = TaskArgs()
-                _tensor(value, input_address, (128,))
-                _tensor(value, output_address, (128,), output=True)
-                value.add_scalar(arrivals[index][1])
-                value.add_scalar(gates[index][0])
-                return value
-
-            def pipeline(orch, _args, _config):
-                orch.submit_next_level(handle, args(gm, source[0], 0), config, worker=0, completion=complete[0])
-                readers = []
-                for index, target in enumerate((3, 1), 1):
-                    # No add_dep(producer): source geometry must provide this edge.
-                    readers.append(
-                        orch.submit_next_level(
-                            handle,
-                            args(source_alias, outputs[index - 1], index),
-                            config,
-                            worker=target,
-                            completion=complete[index],
-                        )
-                    )
-                reuse = args(gm + 512, source[0], 3)
-                for reader in readers:
-                    reuse.add_dep(reader)
-                orch.submit_next_level(handle, reuse, config, worker=0, completion=complete[3])
-
-            run = worker.submit(pipeline)
+            run = worker.submit(pipeline_entry)
             try:
                 arrived(0)
                 assert not complete[0].done

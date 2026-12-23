@@ -581,7 +581,8 @@ def run(
                 orch.submit_next_level_group(chip_handle, args_list, cfg, workers=list(range(nranks)))
 
         print("[ep_dispatch] running 2-chip dispatch DAG...")
-        worker.run(orch_fn, args=None, config=CallConfig())
+        entry = worker.register(orch_fn, kind="orch")
+        worker.run(entry, args=None, config=CallConfig())
 
         if platform.endswith("sim"):
             # Sim keeps intermediate child outputs (recv_y) device-local when they

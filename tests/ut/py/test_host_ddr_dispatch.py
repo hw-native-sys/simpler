@@ -183,7 +183,7 @@ def test_child_map_does_not_require_outer_map(l3, platform, outer_none):
         assert not any(chip._map_host_ddr.called for chip in l3.chips)
         orch.submit_next_level(l3.handle, _args(l3.native), config, worker=0)
 
-    pending = l3.worker.submit(callback, outer)
+    pending = l3.worker.submit(l3.worker.register(callback, kind="orch"), outer)
     l3.native_orch.submit_next_level.assert_called_once()
     assert l3.chips[0]._map_host_ddr.call_count == 1
     l3.chips[1]._map_host_ddr.assert_not_called()
@@ -271,8 +271,10 @@ def test_failed_run_releases_only_proven_successor_buffers(l3, monkeypatch, succ
     l3.native_orch._release_run.side_effect = None  # Only the child loop retires child uses.
     try:
         harness.start()
-        first = l3.worker.submit(submit_first, TaskArgs())
-        second = l3.worker.submit(submit_successor, TaskArgs()) if separate_runs else None
+        first = l3.worker.submit(l3.worker.register(submit_first, kind="orch"), TaskArgs())
+        second = (
+            l3.worker.submit(l3.worker.register(submit_successor, kind="orch"), TaskArgs()) if separate_runs else None
+        )
         harness.cw.poll_errors[(0, 11)] = RuntimeError("predecessor failed")
         with pytest.raises(RuntimeError, match="predecessor failed"):
             first.wait()
@@ -309,15 +311,16 @@ def test_cached_maps_allow_callback_subviews_and_group_dispatch(l3):
         view = l3.table.tensor((2,), DataType.INT32, byte_offset=24)
         orch.submit_next_level_group(l3.handle, [_args(view), _args(view)], config, workers=[0, 1])
 
+    callback_entry = l3.worker.register(callback, kind="orch")
     for _ in range(2):
-        l3.worker.submit(callback, TaskArgs()).wait()
+        l3.worker.submit(callback_entry, TaskArgs()).wait()
     assert all(chip._map_host_ddr.call_count == 1 for chip in l3.chips)
     l3.transport.control_payload.assert_not_called()
     assert [local.tensor(0).data for _, local in l3.local_args] == [0x1000018, 0x1010018] * 2
 
 
 def test_new_backing_maps_with_a_previous_run_still_accepted(l3):
-    first = l3.worker.submit(dispatch_both(l3), TaskArgs())
+    first = l3.worker.submit(l3.worker.register(dispatch_both(l3), kind="orch"), TaskArgs())
     second_table = l3.worker.create_buffer(128)
     second_args = _args(second_table.tensor((4,), DataType.INT32))
 
@@ -325,7 +328,7 @@ def test_new_backing_maps_with_a_previous_run_still_accepted(l3):
         assert not first._cleanup_published
         orch.submit_next_level(l3.handle, second_args, config, worker=0)
 
-    second = l3.worker.submit(callback, TaskArgs())
+    second = l3.worker.submit(l3.worker.register(callback, kind="orch"), TaskArgs())
     assert l3.chips[0]._map_host_ddr.call_count == 2
     assert l3.chips[1]._map_host_ddr.call_count == 1
     l3.transport.control_payload.assert_not_called()
@@ -343,7 +346,7 @@ def test_failed_mapping_keeps_partial_setup_for_coordinated_cleanup(l3):
         orch.submit_next_level(l3.handle, _args(l3.native), config, worker=1)
 
     with pytest.raises(RuntimeError, match="registration failed"):
-        l3.worker.submit(callback, TaskArgs())
+        l3.worker.submit(l3.worker.register(callback, kind="orch"), TaskArgs())
     assert not l3.worker._accepted_run_handles
     assert l3.worker._host_group_mappings.holds_resources
     assert not l3.table.closed
@@ -354,7 +357,7 @@ def test_failed_mapping_keeps_partial_setup_for_coordinated_cleanup(l3):
 def test_outer_host_buffer_is_retained_without_mapping_or_child_dispatch(l3):
     outer = TaskArgs()
     outer.add_tensor(l3.native, transfer=TensorTransfer.NONE)
-    pending = l3.worker.submit(lambda *_args: None, outer)
+    pending = l3.worker.submit(l3.worker.register(lambda *_args: None, kind="orch"), outer)
     assert l3.table.identity in pending._resources.touched_identities
     for release in (l3.table.close, lambda: l3.worker.release_buffer(l3.table)):
         with pytest.raises(RuntimeError):
@@ -366,7 +369,7 @@ def test_outer_host_buffer_is_retained_without_mapping_or_child_dispatch(l3):
 
 
 def test_completed_calls_keep_registration_until_worker_close(l3):
-    l3.worker.submit(dispatch_both(l3), TaskArgs()).wait()
+    l3.worker.submit(l3.worker.register(dispatch_both(l3), kind="orch"), TaskArgs()).wait()
     assert all(not chip._unmap_host_ddr.called for chip in l3.chips)
     l3.worker.close()
     assert l3.table.closed and l3.table.unlinked
@@ -397,7 +400,7 @@ def test_admitted_callback_can_submit_host_args_while_close_drains(l3, monkeypat
 
     def submit():
         try:
-            worker.submit(callback, TaskArgs())
+            worker.submit(worker.register(callback, kind="orch"), TaskArgs())
         except BaseException as error:  # noqa: BLE001
             errors.append(error)
 
@@ -426,7 +429,7 @@ def test_mapping_manager_refuses_a_replaced_native_context(l3):
 
 
 def test_failed_close_keeps_backing_and_transport_for_retry(l3):
-    l3.worker.submit(dispatch_both(l3), TaskArgs()).wait()
+    l3.worker.submit(l3.worker.register(dispatch_both(l3), kind="orch"), TaskArgs()).wait()
     l3.chips[1]._unmap_host_ddr.side_effect = RuntimeError("unregister failed")
     with pytest.raises(RuntimeError, match="RELEASE failed"):
         l3.worker.close()
@@ -474,7 +477,7 @@ def test_close_recovers_unknown_child_submission_before_releasing_backing(l3, tr
 
 
 def test_idle_cache_does_not_block_unrelated_cleanup_recovery(l3):
-    l3.worker.submit(dispatch_both(l3), TaskArgs()).wait()
+    l3.worker.submit(l3.worker.register(dispatch_both(l3), kind="orch"), TaskArgs()).wait()
     l3.worker._ordered_cleanup_error = RuntimeError("unrelated failure")
     l3.worker._close_host_group_mappings()
     assert not l3.worker._host_group_mappings.holds_resources
@@ -488,7 +491,7 @@ def test_raw_close_in_callback_refuses_without_poisoning_mapping(l3):
             l3.table.close()
         assert not l3.table.closed
 
-    l3.worker.submit(callback, TaskArgs()).wait()
+    l3.worker.submit(l3.worker.register(callback, kind="orch"), TaskArgs()).wait()
     l3.table.close()
 
 
@@ -502,6 +505,6 @@ def test_unsupported_l3_child_map_is_refused_before_dispatch(l3, platform, runti
     config = CallConfig()
     config.outer_calendar_hash = 0
     with pytest.raises(RuntimeError, match="L3 MAP requires"):
-        l3.worker.submit(dispatch_both(l3), TaskArgs(), config)
+        l3.worker.submit(l3.worker.register(dispatch_both(l3), kind="orch"), TaskArgs(), config)
     l3.native_orch.submit_next_level_group.assert_not_called()
     l3.transport.control_payload.assert_not_called()

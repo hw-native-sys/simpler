@@ -57,7 +57,7 @@ def test_task_completed_runs_after_drain_before_completion(monkeypatch, failure)
     class InnerWorker:
         level = 3
 
-        def run(self, fn, args, config):
+        def _run_dispatched(self, fn, args, config):
             events.append("entry")
             fn(None, args, config)
             if failure == "native":
@@ -142,7 +142,7 @@ def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal, protected):
             conn,
             {"session_id": 1, "worker_id": 3, "mpi_worker_path": "L4/L3[1]/L2[3]", "device_ids": [5]},
             worker,
-            {(CallableKind.CHIP_CALLABLE, digest): Mock()},
+            {(CallableKind.CHIP_CALLABLE, digest): Mock(spec=CallableHandle)},
         )
 
     if fatal and not protected:

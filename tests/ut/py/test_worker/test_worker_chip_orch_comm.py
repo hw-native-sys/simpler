@@ -1932,7 +1932,7 @@ def test_sim_worker_region_payload_roundtrip(platform):
             region.payload_read(0, host)
             assert bytes(buf) == bytes((i + 41) & 0xFF for i in range(16))
 
-        worker.run(orch)
+        worker.run(worker.register(orch, kind="orch"))
     finally:
         worker.close()
 
@@ -1963,7 +1963,7 @@ def test_sim_worker_counter_wait_timeout_does_not_poison_region_and_free_is_idem
             region.free()
             region.free()
 
-        worker.run(orch)
+        worker.run(worker.register(orch, kind="orch"))
     finally:
         worker.close()
 
@@ -2018,7 +2018,8 @@ def test_sim_public_api_two_shm_objects_and_two_consecutive_lifecycles(platform,
             assert region.counter(0).test(3, WaitCmp.EQ).matched
             region.free()
 
-        worker.run(orch)
+        root_entry = worker.register(orch, kind="orch")
+        worker.run(root_entry)
         first_pair = imports[:2]
         leftover_names.extend(name for name, _size in first_pair)
         assert len(first_pair) == 2
@@ -2030,7 +2031,7 @@ def test_sim_public_api_two_shm_objects_and_two_consecutive_lifecycles(platform,
             with pytest.raises(FileNotFoundError):
                 SharedMemory(name=name)
 
-        worker.run(orch)
+        worker.run(root_entry)
         second_pair = imports[2:]
         leftover_names.extend(name for name, _size in second_pair)
         assert len(second_pair) == 2

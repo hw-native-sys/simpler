@@ -55,7 +55,7 @@ def test_timeout_is_nonterminal(st_platform, st_device_ids):
             assert queue.input.try_enqueue(_SMALL_ECHO, len(_SMALL_ECHO)) is True
             queue.free()
 
-        worker.run(orch)
+        worker.run(worker.register(orch, kind="orch"))
     except BaseException as exc:
         primary = exc
         raise
@@ -98,14 +98,15 @@ def _check_zero_transaction(st_platform, st_device_ids, transport):
 
         # The chip reports SIMPLER_ERROR_EXPLICIT_ORCH_FATAL for an invalid queue binding.
         fatal_code = 101001 if st_platform.startswith("a2a3") else 9
+        probe = worker.register(lambda *_: pytest.fail("entered a draining worker"), kind="orch")
         with pytest.raises(RuntimeError, match=rf"failed with code -{fatal_code}\b") as excinfo:
-            worker.run(orch)
+            worker.run(worker.register(orch, kind="orch"))
         assert submitted
         text = _exception_text(excinfo.value)
         if transport == "mpi":
             assert "invalid queue binding" in text
             with pytest.raises(RuntimeError, match="no further work is admitted") as blocked:
-                worker.run(lambda *_: pytest.fail("entered a draining worker"))
+                worker.run(probe)
             assert "L2 is draining" in str(blocked.value.__cause__)
         assert "transaction=" not in text
         assert worker._region_instance_registry._instances == {}
@@ -134,7 +135,7 @@ def test_peer_rejects_wrong_magic(st_platform, st_device_ids):
             orch_handle.submit_next_level(chip_handle, task_args, cfg, worker=0)
 
         with pytest.raises(BaseException) as excinfo:  # noqa: PT011
-            worker.run(orch)
+            worker.run(worker.register(orch, kind="orch"))
         text = _exception_text(excinfo.value)
         assert "transaction=" not in text
     except BaseException as exc:
@@ -162,7 +163,7 @@ def test_malformed_descriptor_poisons_with_identity(st_platform, st_device_ids):
             queue.output.peek(timeout=_TIMEOUT_S)
 
         with pytest.raises(BaseException) as excinfo:  # noqa: PT011
-            worker.run(orch)
+            worker.run(worker.register(orch, kind="orch"))
         text = _exception_text(excinfo.value)
         assert "remote abort" in text
     except BaseException as exc:
@@ -193,7 +194,7 @@ def test_stale_release_poisons_locally(st_platform, st_device_ids):
             saw_local_poison = True
 
         try:
-            worker.run(orch)
+            worker.run(worker.register(orch, kind="orch"))
         except BaseException:
             if not saw_local_poison:
                 raise

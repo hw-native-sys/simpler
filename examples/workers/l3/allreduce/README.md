@@ -11,7 +11,8 @@ Walks through the full flow:
    `CommBufferSpec` scratch window
 5. **`orch.submit_next_level_group(chip_handle, args_list, cfg, workers=...)`** —
    submit every mutually waiting allreduce rank as one group
-6. **`worker.run(orch_fn, ...)`** — execute the DAG and golden-check against
+6. **`entry = worker.register(orch_fn, kind="orch")`** — keep the orchestration in the parent
+7. **`worker.run(entry, ...)`** — execute the DAG and golden-check against
    the known expected sum
 
 For the full algorithm corpus (twophase, ring, bidirectional_ring, ibing),

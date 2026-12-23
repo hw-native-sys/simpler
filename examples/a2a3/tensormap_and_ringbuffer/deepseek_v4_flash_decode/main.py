@@ -870,14 +870,16 @@ def run(  # noqa: PLR0913 -- one knob per CLI flag
             output_prefix=output_prefix,
         )
         log_torch_backend_autoload_once()
+        keepalive: list = []
+
+        def task_orch(orch, _args, _cfg):
+            _submit(orch, chip_handle, params, whole, config, N_RANKS, keepalive, runtime)
+
+        entry = worker.register(task_orch, kind="orch")
         for round_idx in range(rounds):
             print(f"[dsv4] round {round_idx + 1}/{rounds}", flush=True)
-            keepalive: list = []
-
-            def task_orch(orch, _args, _cfg, _keep=keepalive):
-                _submit(orch, chip_handle, params, whole, config, N_RANKS, _keep, runtime)
-
-            worker.run(task_orch)
+            keepalive.clear()
+            worker.run(entry)
     finally:
         worker.close()
         if output_prefix:

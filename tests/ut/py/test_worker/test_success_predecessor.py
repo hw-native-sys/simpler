@@ -188,8 +188,9 @@ def test_cached_callback_interrupt_allows_successor_to_drain(error_type):
 def test_successor_snapshot_can_outlive_worker_close():
     worker = Worker(level=3, num_sub_workers=0)
     worker.init()
-    first = worker.submit(lambda *_args: None)
-    second = worker.submit(lambda *_args: None, success_predecessor=first)
+    noop = worker.register(lambda *_args: None, kind="orch")
+    first = worker.submit(noop)
+    second = worker.submit(noop, success_predecessor=first)
     close_started = False
 
     class CloseOnSnapshot(list[int]):
@@ -225,8 +226,9 @@ def test_callback_cannot_wait_on_its_held_successor():
             except RuntimeError as error:
                 refused.append(str(error))
 
-        first = worker.submit(lambda *_args: None, completion_callback=completion)
-        second = worker.submit(lambda *_args: None, success_predecessor=first)
+        noop = worker.register(lambda *_args: None, kind="orch")
+        first = worker.submit(noop, completion_callback=completion)
+        second = worker.submit(noop, success_predecessor=first)
         second.result(timeout=3)
         assert refused == ["RunHandle.wait() cannot wait from this run's completion callback"]
 
@@ -243,9 +245,10 @@ def test_independent_wait_drives_held_fifo_head(monkeypatch, close_first, failed
         if failed:
             raise RuntimeError("outer failure")
 
-    first = worker.submit(lambda *_: None, completion_callback=completion)
-    held = worker.submit(lambda *_: None, success_predecessor=first)
-    last = worker.submit(lambda *_: None)
+    noop = worker.register(lambda *_: None, kind="orch")
+    first = worker.submit(noop, completion_callback=completion)
+    held = worker.submit(noop, success_predecessor=first)
+    last = worker.submit(noop)
     assert first.done and not first.finalized
     assert not held.done and not last.done
 
@@ -299,9 +302,10 @@ def test_independent_wait_timeout_preserves_outstanding_callback_and_retry():
             entered.set()
             assert release.wait(5)
 
-        first = worker.submit(lambda *_: None, completion_callback=completion)
-        held = worker.submit(lambda *_: None, success_predecessor=first)
-        last = worker.submit(lambda *_: None)
+        noop = worker.register(lambda *_: None, kind="orch")
+        first = worker.submit(noop, completion_callback=completion)
+        held = worker.submit(noop, success_predecessor=first)
+        last = worker.submit(noop)
         with ThreadPoolExecutor(max_workers=1) as executor:
             waiter = executor.submit(first.result)
             try:
@@ -320,8 +324,9 @@ def test_independent_wait_leaves_unrelated_completion_unobserved():
     with Worker(level=3, num_sub_workers=0) as worker:
         worker.init()
         callbacks = []
-        first = worker.submit(lambda *_: None, completion_callback=callbacks.append)
-        worker.submit(lambda *_: None).result(timeout=3)
+        noop = worker.register(lambda *_: None, kind="orch")
+        first = worker.submit(noop, completion_callback=callbacks.append)
+        worker.submit(noop).result(timeout=3)
         assert first.done and not first.finalized
         assert not callbacks
         first.result()
@@ -331,9 +336,10 @@ def test_independent_wait_leaves_unrelated_completion_unobserved():
 def test_wait_any_requires_progress_for_earliest_selected_run():
     with Worker(level=3, num_sub_workers=0) as worker:
         worker.init()
-        first = worker.submit(lambda *_: None)
-        held = worker.submit(lambda *_: None, success_predecessor=first)
-        last = worker.submit(lambda *_: None)
+        noop = worker.register(lambda *_: None, kind="orch")
+        first = worker.submit(noop)
+        held = worker.submit(noop, success_predecessor=first)
+        last = worker.submit(noop)
         try:
             for selection in ([held], [last], [last, held]):
                 with pytest.raises(ValueError, match="success predecessor"):
@@ -353,8 +359,9 @@ def test_callback_cannot_wait_any_on_its_held_successor():
             with pytest.raises(RuntimeError, match="completion callback"):
                 worker.wait_any([held], timeout=0)
 
-        first = worker.submit(lambda *_: None, completion_callback=completion)
-        held = worker.submit(lambda *_: None, success_predecessor=first)
+        noop = worker.register(lambda *_: None, kind="orch")
+        first = worker.submit(noop, completion_callback=completion)
+        held = worker.submit(noop, success_predecessor=first)
         first.result(timeout=3)
         held.result(timeout=3)
 
@@ -369,7 +376,7 @@ def test_async_callback_is_rejected_before_graph_construction():
 
         callback = cast("Callable[[BaseException | None], None]", completion)
         with pytest.raises(TypeError, match="completion_callback must be synchronous"):
-            worker.submit(lambda *_args: built.append(True), completion_callback=callback)
+            worker.submit(worker.register(lambda *_args: built.append(True), kind="orch"), completion_callback=callback)
         assert not built
 
 
@@ -383,8 +390,9 @@ def test_callback_returning_coroutine_cancels_successor():
         coroutine = finish()
         callback = cast("Callable[[BaseException | None], None]", lambda _error: coroutine)
         try:
-            first = worker.submit(lambda *_args: None, completion_callback=callback)
-            second = worker.submit(lambda *_args: None, success_predecessor=first)
+            noop = worker.register(lambda *_args: None, kind="orch")
+            first = worker.submit(noop, completion_callback=callback)
+            second = worker.submit(noop, success_predecessor=first)
             with pytest.raises(RuntimeError, match="predecessor failed"):
                 second.result(timeout=3)
             with pytest.raises(TypeError, match="completion_callback returned an awaitable"):
@@ -412,7 +420,7 @@ def test_graph_failure_calls_completion_outside_submit_lock():
             raise ValueError("completion failed too")
 
         with pytest.raises(RuntimeError) as failed:
-            worker.submit(graph, completion_callback=completion)
+            worker.submit(worker.register(graph, kind="orch"), completion_callback=completion)
         assert failed.value is graph_error
         (completion_error,) = callback_errors
         assert isinstance(completion_error, RuntimeError)
@@ -440,7 +448,7 @@ def test_close_keeps_tree_until_outer_callback_finishes(monkeypatch, background_
         entered.set()
         assert release.wait(5)
 
-    handle = worker.submit(lambda *_args: None, completion_callback=completion)
+    handle = worker.submit(worker.register(lambda *_args: None, kind="orch"), completion_callback=completion)
 
     def observed_wait(self, *args, **kwargs):
         if self is handle and threading.current_thread() is threading.main_thread():
@@ -492,14 +500,15 @@ def test_cached_predecessor_result_resolves_new_held_run(failed):
             raise RuntimeError("outer failure")
 
     try:
-        first = worker.submit(lambda *_args: None, completion_callback=completion)
+        noop = worker.register(lambda *_args: None, kind="orch")
+        first = worker.submit(noop, completion_callback=completion)
         if failed:
             with pytest.raises(RuntimeError, match="outer failure"):
                 first.result()
         else:
             first.result()
         assert first._run_id is None
-        second = worker.submit(lambda *_args: None, success_predecessor=first)
+        second = worker.submit(noop, success_predecessor=first)
         if failed:
             with pytest.raises(RuntimeError, match="predecessor failed"):
                 second.result()
@@ -551,7 +560,9 @@ def test_completion_callback_cannot_close_its_own_worker():
     worker = Worker(level=3, num_sub_workers=0)
     worker.init()
     try:
-        handle = worker.submit(lambda *_args: None, completion_callback=lambda _error: worker.close())
+        handle = worker.submit(
+            worker.register(lambda *_args: None, kind="orch"), completion_callback=lambda _error: worker.close()
+        )
         with pytest.raises(RuntimeError, match="within run finalization"):
             handle.result()
     finally:
@@ -562,17 +573,18 @@ def test_completion_callback_cannot_submit_behind_its_own_cleanup():
     worker = Worker(level=3, num_sub_workers=0)
     worker.init()
     rejected = []
+    noop = worker.register(lambda *_args: None, kind="orch")
 
     def submit_from_callback(_error):
         try:
-            worker.submit(lambda *_args: None)
+            worker.submit(noop)
         except RuntimeError as error:
             rejected.append(error)
         else:
             rejected.append(None)
 
     try:
-        handle = worker.submit(lambda *_args: None, completion_callback=submit_from_callback)
+        handle = worker.submit(noop, completion_callback=submit_from_callback)
         # A completion callback defers ordered cleanup until it returns, so a
         # submit from inside it would wait for the run that is running it.
         handle._resources.requires_ordered_cleanup = True
@@ -588,11 +600,12 @@ def test_completion_observer_can_drain_after_execution_admission_failure():
     worker = Worker(level=3, num_sub_workers=0)
     worker.init()
     try:
+        noop = worker.register(lambda *_args: None, kind="orch")
         worker._ordered_cleanup_error = RuntimeError("prior cleanup failed")
         # The observer admits no execution; it must still drain cancelled work.
         assert worker.wait_any([], timeout=0) is None
         with pytest.raises(RuntimeError, match="ordered cleanup failed"):
-            worker.submit(lambda *_args: None)
+            worker.submit(noop)
     finally:
         worker._ordered_cleanup_error = None
         worker.close()
@@ -610,16 +623,19 @@ def test_submit_drives_success_dependency_only_when_full_fifo_blocks_admission(f
         if failed:
             raise RuntimeError("outer failure")
 
-    first = worker.submit(lambda *_: None, completion_callback=completion)
+    noop = worker.register(lambda *_: None, kind="orch")
+    first = worker.submit(noop, completion_callback=completion)
     assert worker._orch is not None
     capacity = worker._orch._o._admissible_depth
     assert capacity > 0
-    held = [worker.submit(lambda *_: None, success_predecessor=first) for _ in range(capacity)]
+    held = [worker.submit(noop, success_predecessor=first) for _ in range(capacity)]
     assert first.done and not first.finalized
     assert not any(handle.done for handle in held)
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
-            submitted = executor.submit(worker.submit, lambda *_: events.append("admitted"))
+            submitted = executor.submit(
+                worker.submit, worker.register(lambda *_: events.append("admitted"), kind="orch")
+            )
             try:
                 last = submitted.result(timeout=5)
             finally:

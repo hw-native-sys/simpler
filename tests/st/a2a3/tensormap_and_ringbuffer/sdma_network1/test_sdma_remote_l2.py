@@ -124,12 +124,12 @@ def _run_peer_fetch(worker, platform):
     config = CallConfig()
     config.enable_chip_swimlane = 0
     worker.init()
-    worker.run(allocate)
+    worker.run(worker.register(allocate, kind="orch"))
     domain = domains[0]
     try:
         with domain.request():
-            worker.run(exchange, config=config)
-            worker.run(verify)
+            worker.run(worker.register(exchange, kind="orch"), config=config)
+            worker.run(worker.register(verify, kind="orch"))
     finally:
         domain.release()
     assert domain.freed

@@ -107,4 +107,4 @@ def submit(worker, entry, binding, *, run_id, config):
     def launch(orch, _args, _config):
         orch.submit_next_level_group(entry, arguments, config, workers=list(range(4)))
 
-    return worker.submit(launch)
+    return worker.submit(worker.register(launch, kind="orch"))

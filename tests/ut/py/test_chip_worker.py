@@ -24,7 +24,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from _task_interface import (  # pyright: ignore[reportMissingImports]
@@ -933,6 +933,7 @@ def semantic_terminal_owner(monkeypatch, kernel_symbol_runtime, request):
     )
     target = ChipCallable.build(signature=[], func_name="semantic_terminal_bridge", binary=b"\0", children=[])
     handle = worker.register(target)
+    entry = worker.register(lambda orch, args, cfg: orch.submit_next_level(handle, TaskArgs(), worker=0), kind="orch")
     worker.init()
 
     def entry_state(run_id):
@@ -954,7 +955,7 @@ def semantic_terminal_owner(monkeypatch, kernel_symbol_runtime, request):
 
     try:
         assert worker._chip_run_resource_set_counts == [depth]
-        yield worker, control, handle, entry_state
+        yield worker, control, entry, entry_state
     finally:
         control.test_progress_set(16, 1)
         control.test_progress_set(3, 1)
@@ -988,16 +989,13 @@ def l3_progress_owner(monkeypatch, kernel_symbol_runtime, request):
     )
     target = ChipCallable.build(signature=[], func_name="physical_delivery", binary=b"\0", children=[])
     handle = worker.register(target)
+    entry = worker.register(lambda orch, args, cfg: orch.submit_next_level(handle, TaskArgs(), worker=0), kind="orch")
     worker.init()
     try:
-        yield worker, control, handle
+        yield worker, control, entry
     finally:
         control.test_progress_set(3, 1)
         worker.close()
-
-
-def _submit_progress_call(worker, handle):
-    return worker.submit(lambda orch, args, cfg: orch.submit_next_level(handle, TaskArgs(), worker=0))
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -1270,7 +1268,7 @@ class TestWorkerNativeChip:
         # Hold the child's execution poll after the frame scan and before result observation.
         control.test_progress_set(29, 1)
         control.test_progress_set(9, 1)
-        first = _submit_progress_call(worker, handle)
+        first = worker.submit(handle)
         second = None
         observer = threading.Thread(target=first.wait, kwargs={"timeout": 10})
         try:
@@ -1278,7 +1276,7 @@ class TestWorkerNativeChip:
             control.test_progress_set(9, 0)
             observer.start()
             wait_for_word(request_words, 1)
-            second = _submit_progress_call(worker, handle)
+            second = worker.submit(handle)
             wait_for_word(frame_states, worker_module._PREPARE_READY)
             control.test_progress_set(31, 1)
 
@@ -1296,7 +1294,7 @@ class TestWorkerNativeChip:
 
     def test_l3_late_successor_stages_while_predecessor_observation_is_pending(self, l3_progress_owner):
         worker, control, handle = l3_progress_owner
-        first = _submit_progress_call(worker, handle)
+        first = worker.submit(handle)
         assert control.test_progress_wait(1, 1, 5000)
         results = []
 
@@ -1317,7 +1315,7 @@ class TestWorkerNativeChip:
                 threading.Event().wait(0.001)
             # This frame does not exist until AFTER the request has entered
             # native observation. The old pre-wait mailbox rescan cannot see it.
-            second = _submit_progress_call(worker, handle)
+            second = worker.submit(handle)
             assert control.test_progress_wait(0, 2, 1000), "B's late frame was not prepared while A ran"
             assert control.test_progress_get(6) == 0, "A entered a blocking physical wait"
             assert control.test_progress_get(2) == control.test_progress_get(37) == 0
@@ -1343,9 +1341,9 @@ class TestWorkerNativeChip:
         worker, control, handle = l3_progress_owner
         control.test_progress_set(26, 1)
         control.test_progress_set(29, 1)
-        first = _submit_progress_call(worker, handle)
+        first = worker.submit(handle)
         assert control.test_progress_wait(1, 1, 5000)
-        second = _submit_progress_call(worker, handle)
+        second = worker.submit(handle)
         result = []
         waiter = None
         wait_called = threading.Event()
@@ -1607,8 +1605,8 @@ class TestWorkerNativeChip:
         worker, control, handle = l3_progress_owner
         control.test_progress_set(12, 1)  # One native observer reports an error; the later observer returns zero.
         control.test_progress_set(18, 507018)
-        first = _submit_progress_call(worker, handle)
-        second = _submit_progress_call(worker, handle)
+        first = worker.submit(handle)
+        second = worker.submit(handle)
         assert control.test_progress_wait(1, 2, 5000)
         assert control.test_progress_get(5) != os.getpid(), "the native leaves must execute in the forked child"
         outcomes = {}
@@ -1655,7 +1653,7 @@ class TestWorkerNativeChip:
     @pytest.mark.parametrize("l3_progress_owner", [1, 2], indirect=True)
     def test_l3_explicit_wait_polls_a_launched_call_before_physical_end(self, l3_progress_owner):
         worker, control, handle = l3_progress_owner
-        run = _submit_progress_call(worker, handle)
+        run = worker.submit(handle)
         assert control.test_progress_wait(1, 1, 5000)
         result = []
 
@@ -1683,7 +1681,7 @@ class TestWorkerNativeChip:
 
     def test_l3_requested_observation_times_out_without_false_end(self, l3_progress_owner):
         worker, control, handle = l3_progress_owner
-        run = _submit_progress_call(worker, handle)
+        run = worker.submit(handle)
         assert control.test_progress_wait(1, 1, 5000)
         result = []
 
@@ -1717,7 +1715,7 @@ class TestWorkerNativeChip:
         self, l3_progress_owner, cleanup_refusal
     ):
         worker, control, handle = l3_progress_owner
-        first = _submit_progress_call(worker, handle)
+        first = worker.submit(handle)
         assert control.test_progress_wait(1, 1, 5000)
         results = []
 
@@ -1733,7 +1731,7 @@ class TestWorkerNativeChip:
         second = None
         try:
             assert control.test_progress_wait(38, 1, 5000)
-            second = _submit_progress_call(worker, handle)
+            second = worker.submit(handle)
             assert control.test_progress_wait(1, 2, 5000)
             assert control.test_progress_get(40) == 1, "B must actually be joined behind A"
             assert control.test_progress_get(37) == 0, "neither run has a physical completion receipt"
@@ -1784,7 +1782,7 @@ class TestWorkerNativeChip:
         worker, control, handle, _entry_state = semantic_terminal_owner
 
         def submit():
-            return worker.submit(lambda orch, args, cfg: orch.submit_next_level(handle, TaskArgs(), worker=0))
+            return worker.submit(handle)
 
         first = submit()
         second = submit()
@@ -1847,7 +1845,7 @@ class TestWorkerNativeChip:
         worker, control, handle, entry_state = semantic_terminal_owner
         control.test_progress_set(18, observed_rc)
         control.test_progress_set(9, 1)
-        run = worker.submit(lambda orch, args, cfg: orch.submit_next_level(handle, TaskArgs(), worker=0))
+        run = worker.submit(handle)
         assert control.test_progress_wait(1, 1, 5000), "the real child did not launch"
         assert control.test_progress_get(5) == worker._chip_pids[0] != os.getpid()
         control.test_progress_set(9, 1)
@@ -1893,7 +1891,7 @@ class TestWorkerNativeChip:
     def test_chip_child_close_waits_for_observation(self, semantic_terminal_owner):
         worker, control, handle, _entry_state = semantic_terminal_owner
         control.test_progress_set(9, 1)
-        run = worker.submit(lambda orch, args, cfg: orch.submit_next_level(handle, TaskArgs(), worker=0))
+        run = worker.submit(handle)
         assert control.test_progress_wait(1, 1, 5000)
         assert control.test_progress_wait(2, 1, 5000)
         assert control.test_progress_get(37) >= 1
@@ -2840,7 +2838,7 @@ class TestPublicWorkerBorrowed:
     def test_hierarchical_submit_refuses_a_process_local_stream(self):
         worker = Worker(level=3)
         with pytest.raises(ValueError, match="direct L2"):
-            worker.submit(lambda *_: None, caller_stream=0x1234)
+            worker.submit(worker.register(lambda *_: None, kind="orch"), caller_stream=0x1234)
         assert worker._lifecycle is _Lifecycle.NEW
         worker.close()
 
@@ -3539,7 +3537,7 @@ class TestChipWorkerBorrowedInit:
             assert not chip.initialized and owner._cleanup_journal.empty
             assert owner._lifecycle is _Lifecycle.CLOSED
             with pytest.raises(RuntimeError, match="requires an initialized"):
-                owner.submit(None)
+                owner.submit(cast(Any, None))
         finally:
             observer.test_validation(0)
             owner.close()

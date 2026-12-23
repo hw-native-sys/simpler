@@ -39,7 +39,9 @@ The parent initializes the L3 in the child process. Use the ID returned by
 ## Place one L3 on each host
 
 Start the application on the first host. Replace the example addresses
-with IPv4 addresses reachable from both hosts.
+with IPv4 addresses reachable from both hosts. Supply `args` as the
+`TaskArgs` for `my_app:dispatch`. The L4 root runs `route` locally and
+uses the dispatcher handle to submit to an L3.
 
 ```python
 from simpler import Worker
@@ -54,8 +56,13 @@ deployment = {
 }
 with Worker(level=4, deployment=deployment, platform="a2a3sim") as worker:
     handle = worker.register(RemoteCallable("my_app:dispatch"), workers=[0, 1])
+
+    def route(orch, args, cfg):
+        orch.submit_next_level(handle, args, cfg, worker=1)
+
+    entry = worker.register(route, kind="orch")
     worker.init()
-    # Use handle in an orchestration submitted to worker.run().
+    worker.run(entry, args)
 ```
 
 ```text

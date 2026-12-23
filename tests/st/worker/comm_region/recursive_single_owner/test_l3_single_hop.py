@@ -79,8 +79,9 @@ def test_mpi_endpoint_failure_identifies_one_provider(st_platform, st_device_ids
             args = _chip_task_args(regions[1], data_ready_counter=_COUNTER_BYTES)
             orch.submit_next_level(handle, args, config, worker=1)
 
+        probe = worker.register(lambda *_: pytest.fail("entered a draining worker"), kind="orch")
         with pytest.raises(RuntimeError, match="L3-L2 endpoint error") as error:
-            worker.run(submit)
+            worker.run(worker.register(submit, kind="orch"))
         assert regions[0].region_id != regions[1].region_id
         assert f"region={regions[1].region_id} " in str(error.value)
         assert regions[0]._instance.data_plane_error is None
@@ -88,7 +89,7 @@ def test_mpi_endpoint_failure_identifies_one_provider(st_platform, st_device_ids
         assert len(releases) == 2
         assert not worker._region_instance_registry._instances
         with pytest.raises(RuntimeError, match="no further work is admitted"):
-            worker.run(lambda *_: pytest.fail("entered a draining worker"))
+            worker.run(probe)
 
 
 def _check_l3_lifecycles(st_platform, st_device_ids, transport):
@@ -148,7 +149,7 @@ def test_mpi_region_reuses_device_after_host_failure(st_platform, st_device_ids,
             raise RuntimeError("controlled host failure after Region commit")
 
         with pytest.raises(RuntimeError, match="controlled host failure after Region commit"):
-            worker.run(fail_after_region_commit)
+            worker.run(worker.register(fail_after_region_commit, kind="orch"))
         _assert_clean_session(worker, next_transaction_id=2, releases=releases)
 
     with Worker(level=3, device_ids=[device], platform=st_platform, runtime=_RUNTIME) as worker:
@@ -162,5 +163,5 @@ def test_mpi_region_reuses_device_after_host_failure(st_platform, st_device_ids,
             submit(orch, region, config)
             _handshake(orch, region, 1)
 
-        worker.run(reuse)
+        worker.run(worker.register(reuse, kind="orch"))
         _assert_clean_session(worker, next_transaction_id=2, releases=releases)

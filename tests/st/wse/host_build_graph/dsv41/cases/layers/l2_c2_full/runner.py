@@ -528,7 +528,7 @@ def _resident(worker, binding, expected, manifest, work, devices, layer):
     )
     target = successor.golden.reference(inputs)
     # Obtain a genuine unrelated successful handle without launching another model or Chip task.
-    foreign = worker.submit(lambda *_: None)
+    foreign = worker.submit(worker.register(lambda *_: None, kind="orch"))
     foreign_id = foreign._run_id
     foreign.wait(timeout=1200)
     assert foreign.finalized and foreign is not binding.completion and foreign._worker is worker

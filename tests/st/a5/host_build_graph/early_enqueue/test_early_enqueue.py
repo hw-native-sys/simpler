@@ -800,7 +800,7 @@ class _A5EarlyEnqueueBase(SceneTestCase):
             chip_args = _chip_args(arg_buffers, vector_signature, spin_iters)
             orch.submit_next_level(vector_handle, chip_args, config, worker=0)
 
-        return worker.submit(graph)
+        return worker.submit(worker.register(graph, kind="orch"))
 
     @staticmethod
     def _expected(a, b):
@@ -1548,7 +1548,7 @@ class TestA5ThreeRunCapacity(_GatedCapacityCase):
                                 worker=0,
                             )
 
-                        fourth.append(worker.submit(graph))
+                        fourth.append(worker.submit(worker.register(graph, kind="orch")))
                     except BaseException as error:  # noqa: BLE001 -- carried back rather than lost in the thread
                         thread_errors.append(error)
 

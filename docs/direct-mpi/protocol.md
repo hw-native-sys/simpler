@@ -109,7 +109,7 @@ A remote TASK argument is a `TensorWire`, defined with the rest of the TASK
 payload below.
 
 The session runner decodes these wire records into a local `CallConfig` and a
-wire `TaskArgs` before calling `inner_worker.run()`. Each tensor becomes a
+wire `TaskArgs` before starting the inner Worker run. Each tensor becomes a
 `Tensor` over the allocation or import window selected by the validated
 descriptor. Its `byte_offset` is relative to that allocation or window.
 An imported buffer keeps the window origin, length and access granted
@@ -191,7 +191,7 @@ their direct parent. They own no devices and do not participate in Fabric domain
 For a nested L3, `RemoteL3Endpoint` builds the payload from `TaskSlotState`
 and sends it through `MpiDirectTransport`. The receiving dispatcher resolves
 the digest in its registry, materializes the tensor views from their sidecar
-descriptors and calls `inner_worker.run()`.
+descriptors and starts the inner Worker run with the resolved program.
 
 `RemoteTaskArgsWire` contains the following fields.
 
@@ -366,7 +366,7 @@ Rules:
 
 - `ChipTensor` remains the L2 ABI. The session runner rebuilds each incoming
   `TensorWire`'s view over the local backing its descriptor names, immediately
-  before `inner_worker.run()`; the L2 leaf under it materializes those into
+  before the inner Worker run. The L2 leaf materializes those views into
   `ChipTensor` as it does on every path.
 - The incoming `TensorWire` carries no address and no local backing. The
   session runner derives the executable local address only from the validated
@@ -961,9 +961,8 @@ the same endpoint. Reply frames carry the answered request sequence and become
 visible only after the corresponding request side effects.
 
 The baseline endpoint admits at most one TASK in flight. State-changing CONTROL
-frames serialize with that TASK and are not applied concurrently with
-`inner_worker.run()`. This serializes callable registration, buffer release
-and domain lifetime changes with task execution.
+frames serialize with that TASK. Callable registration, buffer release and
+domain lifetime changes wait for the inner Worker run to finish.
 
 A Direct MPI controller can send a header-only `PEER_CANCEL` with the in-flight
 L2 task's sequence on the `COMMAND_REQUEST` tag. Before submission or ordered

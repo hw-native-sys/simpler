@@ -83,7 +83,7 @@ def _assert_host_sdma_rejected(worker, request, device_ids, capabilities, *, mpi
         orch.get_or_allocate_domain(**request)
 
     with pytest.raises(RuntimeError, match=r"\(code -7\)") as failure:
-        worker.run(prepare)
+        worker.run(worker.register(prepare, kind="orch"))
     assert "failed on 2/2 chips" in str(failure.value)
     assert not worker.live_domains
     worker.close()
@@ -245,7 +245,7 @@ def test_a3_host_source_domain(  # noqa: PLR0912, PLR0915 -- covers supported an
                     orch.copy_to_domain(device, rank, bytes(depth * nbytes), buffer=name)
 
         if sdma:
-            worker.run(allocate_outputs)
+            worker.run(worker.register(allocate_outputs, kind="orch"))
         device = state.get("device")
 
         def run_gather(orch, _args, cfg, *, slot=0):
@@ -284,17 +284,19 @@ def test_a3_host_source_domain(  # noqa: PLR0912, PLR0915 -- covers supported an
             def read(orch, _args, _cfg):
                 values.append(orch.copy_from_domain(device, rank, nbytes, buffer=name, offset=slot * nbytes))
 
-            worker.run(read)
+            worker.run(worker.register(read, kind="orch"))
             return struct.unpack(f"<{count}f", values[0])
 
         with device.request() if mpi and device is not None else nullcontext():
             if device is not None:
-                worker.run(initialize_outputs)
+                worker.run(worker.register(initialize_outputs, kind="orch"))
+            run_gather_entry = worker.register(run_gather, kind="orch")
+            second_entry = worker.register(partial(run_gather, slot=1), kind="orch")
             for value in (1.0, 5.0):
                 if "host" in state:
                     fill_tables(state["host"], value)
-                pending = worker.submit(run_gather)
-                following = worker.submit(partial(run_gather, slot=1)) if depth == 2 else None
+                pending = worker.submit(run_gather_entry)
+                following = worker.submit(second_entry) if depth == 2 else None
                 pending.wait()
                 if following is not None:
                     following.wait()

@@ -175,8 +175,8 @@ def _run_peer_fetch(worker, nodes, forwards, cleanup, *, digest=None):
     try:
         assert domain.memory_source == AddressSpace.DEVICE
         with domain.request():
-            worker.run(exchange)
-            worker.run(verify)
+            worker.run(worker.register(exchange, kind="orch"))
+            worker.run(worker.register(verify, kind="orch"))
     finally:
         domain.release()
     assert domain.freed and worker.live_domains == {}
@@ -188,7 +188,7 @@ def _allocate_device_domain(worker, allocate, cleanup):
     log_dir = Path(directory)
     offsets = {path: path.stat().st_size for path in log_dir.glob("host.*.log")}
     try:
-        worker.run(allocate)
+        worker.run(worker.register(allocate, kind="orch"))
     except RuntimeError as error:
         if "comm_global_domain_prepare failed with code -1" not in str(error):
             raise

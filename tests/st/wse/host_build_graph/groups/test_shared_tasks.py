@@ -77,6 +77,11 @@ def test_shared_group_tasks(tmp_path, st_platform, st_device_ids, monkeypatch, m
     try:
         worker.init()
         handle = worker.register(built)
+
+        def launch(orch, _args, _config):
+            orch.submit_next_level_group(handle, arguments, config, workers=list(range(4)))
+
+        launch_entry = worker.register(launch, kind="orch")
         for repeat in range(1 if invalid else 2):
             addresses, arguments = [], []
             for child in range(4):
@@ -96,15 +101,11 @@ def test_shared_group_tasks(tmp_path, st_platform, st_device_ids, monkeypatch, m
             output = tmp_path / f"run-{repeat}"
             config.output_prefix = str(output)
             config.enable_chip_swimlane = 2
-
-            def launch(orch, _args, _config):
-                orch.submit_next_level_group(handle, arguments, config, workers=list(range(4)))
-
             if invalid:
                 with pytest.raises(RuntimeError):
-                    worker.submit(launch).wait(timeout=90)
+                    worker.submit(launch_entry).wait(timeout=90)
             else:
-                worker.submit(launch).wait(timeout=90)
+                worker.submit(launch_entry).wait(timeout=90)
             for address in addresses:
                 buffer = worker.create_buffer(4096)
                 try:

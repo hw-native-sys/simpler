@@ -163,7 +163,7 @@ def test_prepare_new_identity_after_start_then_run(st_platform, st_device_ids):
         def orch_pre(o, _args, _cfg):
             o.submit_next_level(pre_handle, chip_args_pre, config, worker=0)
 
-        worker.run(orch_pre)
+        worker.run(worker.register(orch_pre, kind="orch"))
         got_pre = args_pre.f
         assert torch.allclose(got_pre, torch.full_like(got_pre, expected), rtol=1e-5, atol=1e-5), (
             f"pre_handle={pre_handle.hashid}: expected {expected}, got {got_pre[:4].tolist()}..."
@@ -182,7 +182,7 @@ def test_prepare_new_identity_after_start_then_run(st_platform, st_device_ids):
         def orch_post(o, _args, _cfg):
             o.submit_next_level(post_handle, chip_args_post, config, worker=0)
 
-        worker.run(orch_post)
+        worker.run(worker.register(orch_post, kind="orch"))
         got_post = args_post.f
         assert torch.allclose(got_post, torch.full_like(got_post, expected), rtol=1e-5, atol=1e-5), (
             f"post_handle={post_handle.hashid}: expected {expected}, got {got_post[:4].tolist()}..."
@@ -231,7 +231,7 @@ def test_prepare_capacity_overflow_post_start(st_platform, st_device_ids):
         def orch_pre(o, _a, _c):
             o.submit_next_level(chip_handle, chip_args_pre, config, worker=0)
 
-        worker.run(orch_pre)
+        worker.run(worker.register(orch_pre, kind="orch"))
 
         # The very next dynamic prepare of a new identity hits the capacity
         # ceiling. Re-preparing ``chip_callable`` itself would only create
@@ -281,7 +281,7 @@ def test_duplicate_prepare_same_hashid_survives_one_unregister(st_platform, st_d
         def orch_one(o, _args, _cfg):
             o.submit_next_level(pre_handle, chip_args_one, config, worker=0)
 
-        worker.run(orch_one)
+        worker.run(worker.register(orch_one, kind="orch"))
         assert torch.allclose(args_one.f, torch.full_like(args_one.f, expected), rtol=1e-5, atol=1e-5)
 
         # 2. Prepare the same callable after start. This returns another
@@ -296,18 +296,27 @@ def test_duplicate_prepare_same_hashid_survives_one_unregister(st_platform, st_d
         worker.unregister(pre_handle)
 
         with pytest.raises(KeyError, match="not live"):
-            worker.run(lambda o, _args, _cfg: o.submit_next_level(pre_handle, chip_args_one, config, worker=0))
+            worker.run(
+                worker.register(
+                    lambda o, _args, _cfg: o.submit_next_level(pre_handle, chip_args_one, config, worker=0), kind="orch"
+                )
+            )
 
         def orch_two(o, _args, _cfg):
             o.submit_next_level(duplicate_handle, chip_args_two, config, worker=0)
 
-        worker.run(orch_two)
+        worker.run(worker.register(orch_two, kind="orch"))
         assert torch.allclose(args_two.f, torch.full_like(args_two.f, expected), rtol=1e-5, atol=1e-5)
 
         # 4. Dropping the final handle invalidates it through the public API.
         worker.unregister(duplicate_handle)
         with pytest.raises(KeyError, match="not live"):
-            worker.run(lambda o, _args, _cfg: o.submit_next_level(duplicate_handle, chip_args_two, config, worker=0))
+            worker.run(
+                worker.register(
+                    lambda o, _args, _cfg: o.submit_next_level(duplicate_handle, chip_args_two, config, worker=0),
+                    kind="orch",
+                )
+            )
     finally:
         worker.close()
 
@@ -350,7 +359,7 @@ def test_unregister_last_handle_allows_reprepare_same_hashid(st_platform, st_dev
         def orch_one(o, _args, _cfg):
             o.submit_next_level(pre_handle, chip_args_one, config, worker=0)
 
-        worker.run(orch_one)
+        worker.run(worker.register(orch_one, kind="orch"))
         assert torch.allclose(args_one.f, torch.full_like(args_one.f, expected), rtol=1e-5, atol=1e-5)
 
         dyn_handle = worker.register(post_callable)
@@ -358,12 +367,16 @@ def test_unregister_last_handle_allows_reprepare_same_hashid(st_platform, st_dev
         def orch_two(o, _args, _cfg):
             o.submit_next_level(dyn_handle, chip_args_two, config, worker=0)
 
-        worker.run(orch_two)
+        worker.run(worker.register(orch_two, kind="orch"))
         assert torch.allclose(args_two.f, torch.full_like(args_two.f, expected), rtol=1e-5, atol=1e-5)
 
         worker.unregister(dyn_handle)
         with pytest.raises(KeyError, match="not live"):
-            worker.run(lambda o, _args, _cfg: o.submit_next_level(dyn_handle, chip_args_two, config, worker=0))
+            worker.run(
+                worker.register(
+                    lambda o, _args, _cfg: o.submit_next_level(dyn_handle, chip_args_two, config, worker=0), kind="orch"
+                )
+            )
 
         # Re-prepare the same hashid after its final handle was dropped.
         again_handle = worker.register(post_callable)
@@ -374,7 +387,7 @@ def test_unregister_last_handle_allows_reprepare_same_hashid(st_platform, st_dev
         def orch_three(o, _args, _cfg):
             o.submit_next_level(again_handle, chip_args_three, config, worker=0)
 
-        worker.run(orch_three)
+        worker.run(worker.register(orch_three, kind="orch"))
         assert torch.allclose(args_three.f, torch.full_like(args_three.f, expected), rtol=1e-5, atol=1e-5)
     finally:
         worker.close()

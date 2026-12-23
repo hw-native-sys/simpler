@@ -11,7 +11,8 @@
 ```text
 TMR L3 场景声明每个 rank 执行的 ChipCallable
   框架编译 AICPU 编排与 AIV 内核 → Worker.register → Worker.init
-Worker.run(rdma_host_orchestration, ...)
+entry = worker.register(rdma_host_orchestration, kind="orch")
+worker.run(entry, ...)
   HostOrchestrator.get_or_allocate_domain / allocate_domain
     Worker._allocate_domain → 原生 comm_alloc_domain_windows
       domain_alloc_via_rdma

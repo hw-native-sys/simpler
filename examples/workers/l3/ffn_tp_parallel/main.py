@@ -236,7 +236,8 @@ def run(
                 orch.submit_next_level_group(allreduce_handle, allreduce_args, cfg, workers=list(range(nranks)))
 
         print("[ffn_tp_parallel] running 2-chip 2-stage DAG...")
-        worker.run(orch_fn, args=None, config=CallConfig())
+        entry = worker.register(orch_fn, kind="orch")
+        worker.run(entry, args=None, config=CallConfig())
 
         # Golden: every rank's y should equal sum over r of x_shard[r] @ w_shard[r].
         expected = torch.zeros(M, N, dtype=torch.float32)

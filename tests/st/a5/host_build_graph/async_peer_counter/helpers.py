@@ -244,8 +244,10 @@ class PeerCounterRunner:
         failure = None
         outputs_ready = False
         try:
-            self.worker.submit(orchestrate, config=config).wait(timeout=30)
+            entry = self.worker.register(orchestrate, kind="orch")
+            self.worker.submit(entry, config=config).wait(timeout=30)
             outputs_ready = True
+            self.worker.unregister(entry)
             self._check(capture, epoch, value_tag, inputs)
         except BaseException as error:
             failure = repr(error)

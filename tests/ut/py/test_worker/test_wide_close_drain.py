@@ -47,15 +47,9 @@ def _raise_sentinel(args):
 
 def _submit_prefix(worker, ok_handle, fail_handle, failing_index):
     """`_WIDE_RUNS` runs, none of them waited, returned in submission order."""
-    handles = []
-    for index in range(_WIDE_RUNS):
-        target = fail_handle if index == failing_index else ok_handle
-
-        def graph(orch, _args, _cfg, target=target):
-            orch.submit_sub(target)
-
-        handles.append(worker.submit(graph))
-    return handles
+    ok = worker.register(lambda orch, *_: orch.submit_sub(ok_handle), kind="orch")
+    fail = worker.register(lambda orch, *_: orch.submit_sub(fail_handle), kind="orch")
+    return [worker.submit(fail if index == failing_index else ok) for index in range(_WIDE_RUNS)]
 
 
 def _outstanding(worker):

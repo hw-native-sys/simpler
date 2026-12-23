@@ -292,7 +292,7 @@ def test_close_drains_mpi_task_before_scheduler_hook(tmp_path, monkeypatch, requ
             peer.sendall(b"x")
             assert peer.recv(1) == b"y"
 
-        run = worker.submit(dispatch)
+        run = worker.submit(worker.register(dispatch, kind="orch"))
         with listener.accept()[0] as peer, ThreadPoolExecutor(max_workers=1) as pool:
             released = pool.submit(release_on_close, peer)
             worker.close()

@@ -53,8 +53,7 @@ def run(output, platform, device_ids):
         [("reuse_copy.cpp", [D.IN, D.INOUT] + [D.SCALAR] * 3)],
     )
     entry = worker.register(native)
-    saved = []
-    all_records = []
+    saved, all_records = [], []
     try:
         worker.init()
         memories = [worker.device_memory(worker_id=i) for i in range(3)]
@@ -71,6 +70,40 @@ def run(output, platform, device_ids):
         def tensor(address, count=128):
             return address.tensor(shapes=(count,), dtype=DataType.FLOAT32)
 
+        def root(orch, _args, _config):
+            domain = orch.get_or_allocate_domain(
+                name="kv",
+                members=[1, 2],
+                bindings={"kv": {"source": tensor(gm, 1024), "reader_ranks": [1]}},
+                retain_after_run=True,
+            )
+            saved.append(domain)
+            alias = domain.member(1).buffers["kv"].tensor(shapes=(128,), dtype=DataType.FLOAT32)
+            stages = [
+                (1, tensor(a), tensor(x), "produce"),
+                (1, tensor(x), tensor(gm), "publish"),
+                (0, tensor(remote_x), tensor(direct), "direct-sram"),
+                (2, alias, tensor(imported), "granted-gm"),
+                (1, tensor(b), tensor(x), "reuse-sram"),
+                (1, tensor(b), tensor(gm), "reuse-gm"),
+            ]
+            handles = []
+            for index, (child, source, target, name) in enumerate(stages):
+                args = TaskArgs()
+                args.add_tensor(source, TensorArgType.INPUT)
+                args.add_tensor(target, TensorArgType.INOUT)
+                for scalar in (report_write, gates[index][0], index):
+                    args.add_scalar(scalar)
+                if index == 4:
+                    args.add_dep(handles[1], handles[2])
+                elif index == 5:
+                    args.add_dep(handles[3])
+                config = CallConfig()
+                config.enable_chip_swimlane = 2
+                config.output_prefix = str(output / f"batch{batch}" / name)
+                handles.append(orch.submit_next_level(entry, args, config, worker=child))
+
+        root_entry = worker.register(root, kind="orch")
         for batch in range(2):
             expected = np.arange(128, dtype=np.float32) + 211 + batch * 3000
             reused = expected + 10000
@@ -78,41 +111,7 @@ def run(output, platform, device_ids):
             copy_in(worker, b, reused)
             copy_in(worker, gm, np.zeros(1024, dtype=np.float32))
             records = []
-
-            def root(orch, _args, _config):
-                domain = orch.get_or_allocate_domain(
-                    name="kv",
-                    members=[1, 2],
-                    bindings={"kv": {"source": tensor(gm, 1024), "reader_ranks": [1]}},
-                    retain_after_run=True,
-                )
-                saved.append(domain)
-                alias = domain.member(1).buffers["kv"].tensor(shapes=(128,), dtype=DataType.FLOAT32)
-                stages = [
-                    (1, tensor(a), tensor(x), "produce"),
-                    (1, tensor(x), tensor(gm), "publish"),
-                    (0, tensor(remote_x), tensor(direct), "direct-sram"),
-                    (2, alias, tensor(imported), "granted-gm"),
-                    (1, tensor(b), tensor(x), "reuse-sram"),
-                    (1, tensor(b), tensor(gm), "reuse-gm"),
-                ]
-                handles = []
-                for index, (child, source, target, name) in enumerate(stages):
-                    args = TaskArgs()
-                    args.add_tensor(source, TensorArgType.INPUT)
-                    args.add_tensor(target, TensorArgType.INOUT)
-                    for scalar in (report_write, gates[index][0], index):
-                        args.add_scalar(scalar)
-                    if index == 4:
-                        args.add_dep(handles[1], handles[2])
-                    elif index == 5:
-                        args.add_dep(handles[3])
-                    config = CallConfig()
-                    config.enable_chip_swimlane = 2
-                    config.output_prefix = str(output / f"batch{batch}" / name)
-                    handles.append(orch.submit_next_level(entry, args, config, worker=child))
-
-            task = worker.submit(root)
+            task = worker.submit(root_entry)
 
             def wait(phase, stage):
                 with selectors.DefaultSelector() as selector:

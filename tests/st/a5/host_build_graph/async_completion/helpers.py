@@ -368,7 +368,7 @@ class CounterRunner:
                 orch.copy_to(domain[0].buffers["payload"], self.payload_staging)
             orch.submit_next_level(self.callable_handle, self._args(domain[0], case), config, worker=0)
 
-        return self.worker.submit(orchestrate, config=config)
+        return self.worker.submit(self.worker.register(orchestrate, kind="orch"), config=config)
 
     def check(self, case: Case | None = None, *, check_guards: bool = True):
         case = case or self.case
@@ -512,7 +512,7 @@ def run_sdma(platform: str, devices: list[int], directory: Path, elements: int):
             orch.submit_next_level(callable_handle, args, rank_config, worker=rank)
 
     try:
-        worker.submit(orchestrate, config=config).wait(timeout=30)
+        worker.submit(worker.register(orchestrate, kind="orch"), config=config).wait(timeout=30)
         for rank in range(2):
             meta = metadata[rank]
             assert int(meta[16]) == 0, "calendar deferred context unavailable; no SDMA support was exercised"

@@ -74,4 +74,4 @@ def submit(worker, entry, binding, *, epoch, config, invalid=0):
     def root(orch, _args, _config):
         orch.submit_next_level_group(entry, arguments, config, workers=[0, 1])
 
-    return worker.submit(root)
+    return worker.submit(worker.register(root, kind="orch"))

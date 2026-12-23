@@ -150,7 +150,7 @@ class TestCommittedDeviceMemory:
                 for child in orch.topology.workers:
                     assert orch.committed_device_memory(child) == worker.committed_device_memory(child.worker_id)
 
-            worker.run(check_accounting)
+            worker.run(worker.register(check_accounting, kind="orch"))
             with pytest.raises(ValueError, match="belongs to worker_id 25, selected worker_id 7"):
                 second.free(handle)
             with pytest.raises(ValueError):

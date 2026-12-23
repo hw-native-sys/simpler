@@ -137,7 +137,8 @@ def run(platform: str, device_id: int, *, l2_transport: str | None = None) -> in
                 orch.submit_next_level(chip_handle, chip_args, config, worker=0)
 
         print(f"[worker_runtime_env] running DAG ({len(L2_TASKS)} L2 tasks)...")
-        worker.run(orch_fn, args=None, config=CallConfig())
+        entry = worker.register(orch_fn, kind="orch")
+        worker.run(entry, args=None, config=CallConfig())
 
         for spec, (_, _, output) in zip(L2_TASKS, buffers):
             expected = spec["a"] + spec["b"]

@@ -105,10 +105,18 @@ def test_directs_tasks_to_local_and_remote_subworkers(parent, st_platform, st_ne
                     args.add_scalar(int.from_bytes(stamp.digest[i : i + 8], "little"))
                 args.add_scalar(target)
                 args.add_scalar(fail)
-                worker.run(lambda orch, _args, config: orch.submit_next_level(forward, args, config, worker=0))
+                worker.run(
+                    worker.register(
+                        lambda orch, _args, config: orch.submit_next_level(forward, args, config, worker=0), kind="orch"
+                    )
+                )
             else:
                 args.add_scalar(fail)
-                worker.run(lambda orch, _args, _config: orch.submit_sub(stamp, args, worker=target))
+                worker.run(
+                    worker.register(
+                        lambda orch, _args, _config: orch.submit_sub(stamp, args, worker=target), kind="orch"
+                    )
+                )
 
         try:
             with host.host_view() as data:

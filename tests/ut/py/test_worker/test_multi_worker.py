@@ -78,7 +78,7 @@ class TestTwoWorkersParallel:
 
                     return orch
 
-                hw.run(make_orch(handle))
+                hw.run(hw.register(make_orch(handle), kind="orch"))
 
             # Each counter must be incremented exactly once
             assert _read(counters[0]) == 1
@@ -117,7 +117,7 @@ class TestManyTasksNoLeak:
                 for _ in range(n_tasks):
                     o.submit_sub(handle)
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             hw.close()
 
             assert _read(counter) == n_tasks
@@ -143,7 +143,7 @@ class TestManyTasksNoLeak:
                 for i in range(n_tasks):
                     o.submit_sub(handles[i])
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             hw.close()
 
             # Every task's dedicated counter must be exactly 1

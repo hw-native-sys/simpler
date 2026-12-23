@@ -60,12 +60,14 @@ def _release_host(host):
 
 
 def _run_automatic(worker, submit, gates, runs, host, inputs, host_outputs):
-    runs.append(worker.submit(lambda orch, *_: submit(orch, 0)))
+    step = 0
+    entry = worker.register(lambda orch, *_: submit(orch, step), kind="orch")
+    runs.append(worker.submit(entry))
     for gate in gates[:2]:
         gate.wait_entered()
     mappings = []
     for step in range(1, len(inputs)):
-        runs.append(worker.submit(lambda orch, *_, step=step: submit(orch, step)))
+        runs.append(worker.submit(entry))
         previous, current = runs[-2:]
         _wait_for_joined_successor(worker, previous._run_id, current._run_id)
         current_gates = gates[2 * step : 2 * step + 2]
@@ -119,10 +121,14 @@ def _run_held_pair(worker, submit, gates, runs, host, *, cancel):
     # An unintended launch must leave evidence without blocking the test.
     for gate in gates[2:]:
         gate.release()
-    runs.append(worker.submit(lambda orch, *_: submit(orch, 0), completion_callback=complete))
+    runs.append(
+        worker.submit(worker.register(lambda orch, *_: submit(orch, 0), kind="orch"), completion_callback=complete)
+    )
     for gate in gates[:2]:
         gate.wait_entered()
-    runs.append(worker.submit(lambda orch, *_: submit(orch, 1), success_predecessor=runs[0]))
+    runs.append(
+        worker.submit(worker.register(lambda orch, *_: submit(orch, 1), kind="orch"), success_predecessor=runs[0])
+    )
     for rank in _RANKS:
         entries.append(
             _wait_for_chip_run_entry(worker, rank, runs[1]._run_id, _FRAME_STAGED, disposition=_NATIVE_PREPARED)
@@ -296,7 +302,7 @@ class TestRetainedHostJoinHbg(SceneTestCase):
                 orch.submit_next_level_group(compiled_callables["peer_read"], members, config, workers=ranks)
 
         try:
-            worker.run(initialize)
+            worker.run(worker.register(initialize, kind="orch"))
             # Each run has a fresh gate so a stale acknowledgement cannot satisfy a later turn.
             gates.extend(DeviceGate(worker, rank) for _ in inputs for rank in _RANKS)
             for slot in range(2):
@@ -309,7 +315,7 @@ class TestRetainedHostJoinHbg(SceneTestCase):
                             if not host_outputs
                             else worker.create_buffer(_NBYTES)
                         )
-            worker.run(lambda orch, *_: submit(orch, 0, warmup=True))
+            worker.run(worker.register(lambda orch, *_: submit(orch, 0, warmup=True), kind="orch"))
             scratch.shm.buf[:_NBYTES] = _SENTINEL
             for output in outputs:
                 if not host_outputs:

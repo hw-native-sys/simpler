@@ -11,7 +11,7 @@
 Covers the three failure paths that the mailbox OFF_ERROR / OFF_ERROR_MSG
 channel has to carry:
 
-1. SubWorker callable raises   →  Worker.run(orch) re-raises with original
+1. SubWorker callable raises   →  Worker.run(orch_handle) re-raises with original
                                   Python exception type + message in the text.
 2. Scope mid-failure           →  Nth submit sees its run error; the next
                                   Worker.run uses an independent error state.
@@ -77,7 +77,7 @@ class TestSubWorkerException:
                 o.submit_sub(handle)
 
             with pytest.raises(RuntimeError) as info:
-                hw.run(orch)
+                hw.run(hw.register(orch, kind="orch"))
 
             text = str(info.value)
             assert "sub_worker" in text
@@ -95,7 +95,7 @@ class TestSubWorkerException:
                 o.submit_sub(42)
 
             with pytest.raises(TypeError) as info:
-                hw.run(orch)
+                hw.run(hw.register(orch, kind="orch"))
             assert "CallableHandle returned by Worker.register" in str(info.value)
         finally:
             hw.close()
@@ -116,9 +116,9 @@ class TestScopeMidFailure:
                 raise SentinelError("graph-build-failure")
 
             with pytest.raises(SentinelError, match="graph-build-failure"):
-                hw.run(graph_boom)
+                hw.run(hw.register(graph_boom, kind="orch"))
 
-            assert hw.run(lambda orch, args, cfg: None) is None
+            assert hw.run(hw.register(lambda orch, args, cfg: None, kind="orch")) is None
         finally:
             hw.close()
 
@@ -154,12 +154,13 @@ class TestScopeMidFailure:
                     o.submit_sub(ok_handle)
 
                 with pytest.raises(RuntimeError, match=r"unexpected text: \[L2 draining\]"):
-                    hw.run(failing_orch)
+                    hw.run(hw.register(failing_orch, kind="orch"))
 
-                hw.run(ok_orch)
+                ok_orch_entry = hw.register(ok_orch, kind="orch")
+                hw.run(ok_orch_entry)
                 assert _read_counter(counter_buf) == 1
 
-                hw.run(ok_orch)
+                hw.run(ok_orch_entry)
                 assert _read_counter(counter_buf) == 2
             finally:
                 hw.close()
@@ -198,7 +199,7 @@ class TestScopeMidFailure:
                 o.submit_sub(handle)
 
             with pytest.raises(RuntimeError) as info:
-                hw.run(orch)
+                hw.run(hw.register(orch, kind="orch"))
             assert "SentinelError" in str(info.value)
             assert "fail-fast" in str(info.value)
         finally:
@@ -243,7 +244,7 @@ class TestL4ChainedFailure:
                 orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
 
             with pytest.raises(RuntimeError) as info:
-                w4.run(l4_orch)
+                w4.run(w4.register(l4_orch, kind="orch"))
             text = str(info.value)
             # Two layers of prefix should both be visible in the message chain.
             assert "child_worker" in text

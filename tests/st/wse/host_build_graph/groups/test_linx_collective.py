@@ -92,6 +92,11 @@ def run_case(output, platform="wsesim"):
                 upload(worker, address, arena.tobytes())
         upload(worker, shared[0], bytes([0xCC]) * (16 * 4096))
         linear = np.arange(ELEMENTS, dtype=np.float32) % 11
+
+        def launch(orch, _args, _config):
+            orch.submit_next_level_group(entry, bindings, config, workers=list(range(4)))
+
+        launch_entry = worker.register(launch, kind="orch")
         for generation in range(3):
             empty = generation == 1
             seed = 17 + 100 * generation
@@ -120,11 +125,7 @@ def run_case(output, platform="wsesim"):
                 config = CallConfig()
                 config.enable_chip_swimlane = 2
                 config.output_prefix = str(output / str(generation) / str(phase))
-
-                def launch(orch, _args, _config):
-                    orch.submit_next_level_group(entry, bindings, config, workers=list(range(4)))
-
-                worker.submit(launch).wait(timeout=120)
+                worker.submit(launch_entry).wait(timeout=120)
             for device in devices:
                 for core_rank, core in enumerate((2, 6)):
                     actual = download(worker, addresses[device, core])

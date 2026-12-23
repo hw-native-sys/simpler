@@ -245,10 +245,11 @@ def run(worker, handle, host_slots, output, *, rounds, diagnostics, full_accurac
     def dispatch(orch, _args, config):
         fixture.dispatch(orch, config, handle, host_slots)
 
+    dispatch_entry = worker.register(dispatch, kind="orch")
     for config in configs or [fixture.config()]:
         for _ in range(rounds):
             fixture.restore()
-            worker.run(dispatch, config=config)
+            worker.run(dispatch_entry, config=config)
             fixture.validate(full_accuracy=full_accuracy)
 
     report = {"passed": True, "rounds": rounds, "full_accuracy": full_accuracy}

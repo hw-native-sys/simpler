@@ -961,7 +961,7 @@ class _EarlyEnqueueBase(SceneTestCase):
             chip_args = _chip_args(arg_buffers, vector_signature, control)
             orch.submit_next_level(vector_handle, chip_args, config, worker=0)
 
-        return worker.submit(graph)
+        return worker.submit(worker.register(graph, kind="orch"))
 
     @staticmethod
     def _expected(a, b):

@@ -24,12 +24,13 @@ and passes the handle to the user's orch function::
         sub_args.add_tensor(output_handle.tensor(shape, dtype), TensorArgType.INPUT)
         orch.submit_sub(sub_handle, sub_args)
 
-    handle = w.submit(my_orch, my_args, my_config)
+    entry = w.register(my_orch, kind="orch")
+    handle = w.submit(entry, my_args, my_config)
     handle.wait()
 
 Scope and submission-close lifecycle is managed by ``Worker.submit()``;
 completion is managed by its ``RunHandle``. ``Worker.run()`` remains the
-blocking ``submit(...).wait()`` compatibility entry point.
+blocking ``submit(...).wait()`` entry point.
 """
 
 from __future__ import annotations
@@ -361,7 +362,7 @@ def direct_control(worker: Any, native_orch: Any, api: str, *, allow_after_submi
 
 
 class Orchestrator:
-    """DAG builder. Valid only inside the orch function passed to Worker.run().
+    """DAG builder. Valid only inside the registered orchestration.
 
     Wraps a borrowed reference to the C++ Orchestrator owned by the parent
     Worker. The Python ``Worker`` keeps a strong reference to the parent

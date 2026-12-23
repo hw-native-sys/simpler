@@ -97,7 +97,7 @@ def test_explicit_cross_domain_gm_grant(tmp_path, st_platform, st_device_ids, mo
             orch.submit_next_level(entry, args, config, worker=2)
 
         with pytest.raises((ValueError, RuntimeError), match="live|stale|released"):
-            worker.submit(stale).wait(timeout=90)
+            worker.submit(worker.register(stale, kind="orch")).wait(timeout=90)
         with pytest.raises(ValueError):
             TaskArgs().add_tensor(old, TensorArgType.INOUT)
         assert read(worker, binding.source, 4096) == original
@@ -154,7 +154,7 @@ def test_grant_release_drains_a_gated_kernel_before_unmapping(tmp_path, st_platf
             saved.append((domain, args))
             orch.submit_next_level(entry, args, worker=2)
 
-        run = worker.submit(root)
+        run = worker.submit(worker.register(root, kind="orch"))
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(arrival_read, selectors.EVENT_READ)
@@ -175,7 +175,7 @@ def test_grant_release_drains_a_gated_kernel_before_unmapping(tmp_path, st_platf
             orch.submit_next_level(entry, old_args, worker=2)
 
         with pytest.raises((ValueError, RuntimeError), match="live|stale|released"):
-            worker.submit(stale).wait(timeout=60)
+            worker.submit(worker.register(stale, kind="orch")).wait(timeout=60)
     finally:
         worker.close()
         for fd in (arrival_read, arrival_write, gate_read, gate_write):
@@ -211,13 +211,14 @@ def test_grant_configuration_and_reader_permissions_are_immutable(st_platform, s
             (dict(source=tensor, reader_ranks=[2]), "indices"),
             (dict(source=tensor, reader_ranks=[True]), "bools"),
         ]
+
+        def reject(orch, _args, _config):
+            orch.allocate_domain(name="invalid", members=[1, 2], bindings={"kv": record})
+
+        reject_entry = worker.register(reject, kind="orch")
         for record, message in invalid:
-
-            def reject(orch, _args, _config, record=record):
-                orch.allocate_domain(name="invalid", members=[1, 2], bindings={"kv": record})
-
             with pytest.raises(ValueError, match=message):
-                worker.submit(reject).wait(timeout=60)
+                worker.submit(reject_entry).wait(timeout=60)
         saved = []
 
         def bind(orch, _args, _config):
@@ -230,30 +231,32 @@ def test_grant_configuration_and_reader_permissions_are_immutable(st_platform, s
                 )
             )
 
-        worker.submit(bind).wait(timeout=60)
+        bind_entry = worker.register(bind, kind="orch")
+        worker.submit(bind_entry).wait(timeout=60)
         domain = saved[0]
         assert "kv" not in domain.member(0).buffers
         with pytest.raises(KeyError):
             domain.member(0).buffers["kv"]
+
+        def mismatch(orch, _args, _config):
+            orch.get_or_allocate_domain(
+                name="immutable", members=[1, 2], retain_after_run=True, bindings={"kv": record}
+            )
+
+        mismatch_entry = worker.register(mismatch, kind="orch")
         for record in (
             dict(source=(source + 4096).tensor(shapes=(1024,), dtype=DataType.INT32), reader_ranks=[1]),
             dict(source=tensor, reader_ranks=[0]),
         ):
-
-            def mismatch(orch, _args, _config, record=record):
-                orch.get_or_allocate_domain(
-                    name="immutable", members=[1, 2], retain_after_run=True, bindings={"kv": record}
-                )
-
             with pytest.raises(ValueError, match="configuration differs"):
-                worker.submit(mismatch).wait(timeout=60)
+                worker.submit(mismatch_entry).wait(timeout=60)
             assert not domain.released
         assert read(worker, domain.member(1).buffers["kv"], 4096) == original
         assert read(worker, source, 4096) == original
         original_ref = domain.ref
         domain.release()
         assert domain.freed
-        worker.submit(bind).wait(timeout=60)
+        worker.submit(bind_entry).wait(timeout=60)
         replacement = saved[-1]
         assert replacement is not domain and replacement.ref != original_ref
         assert read(worker, replacement.member(1).buffers["kv"], 4096) == original
@@ -281,6 +284,30 @@ def test_two_granted_pages_keep_distinct_offsets_across_repeated_batches(tmp_pat
         domains = []
         old_arguments = []
         capacity = [worker.committed_device_memory(worker_id=child) for child in range(3)]
+
+        def root(orch, _args, _config):
+            domain = orch.allocate_domain(
+                name="two-pages",
+                members=[1, 2],
+                bindings={
+                    f"page{i}": dict(
+                        source=binding.source.tensor(shapes=(1024,), dtype=DataType.INT32),
+                        reader_ranks=[1],
+                    )
+                    for i, binding in enumerate(bindings)
+                },
+            )
+            domains.append(domain)
+            for index, binding in enumerate(bindings):
+                alias = domain.member(1).buffers[f"page{index}"]
+                args = program.arguments(binding, alias, 0)
+                old_arguments.append(args)
+                config = CallConfig()
+                config.enable_chip_swimlane = 2
+                config.output_prefix = str(tmp_path / f"batch{batch}-page{index}")
+                orch.submit_next_level(entry, args, config, worker=2)
+
+        root_entry = worker.register(root, kind="orch")
         for batch in range(2):
             expected = [initial + batch * 2000 + page * 700 for page in range(2)]
             host = worker.create_buffer(4096)
@@ -290,30 +317,7 @@ def test_two_granted_pages_keep_distinct_offsets_across_repeated_batches(tmp_pat
                     worker.copy_to(binding.source, host)
             finally:
                 worker.release_buffer(host)
-
-            def root(orch, _args, _config, batch=batch):
-                domain = orch.allocate_domain(
-                    name="two-pages",
-                    members=[1, 2],
-                    bindings={
-                        f"page{i}": dict(
-                            source=binding.source.tensor(shapes=(1024,), dtype=DataType.INT32),
-                            reader_ranks=[1],
-                        )
-                        for i, binding in enumerate(bindings)
-                    },
-                )
-                domains.append(domain)
-                for index, binding in enumerate(bindings):
-                    alias = domain.member(1).buffers[f"page{index}"]
-                    args = program.arguments(binding, alias, 0)
-                    old_arguments.append(args)
-                    config = CallConfig()
-                    config.enable_chip_swimlane = 2
-                    config.output_prefix = str(tmp_path / f"batch{batch}-page{index}")
-                    orch.submit_next_level(entry, args, config, worker=2)
-
-            worker.submit(root).wait(timeout=90)
+            worker.submit(root_entry).wait(timeout=90)
             assert domains[-1].released and domains[-1].freed
             for binding, values in zip(bindings, expected, strict=True):
                 assert read(worker, binding.output, 4096) == values.tobytes()
@@ -325,6 +329,6 @@ def test_two_granted_pages_keep_distinct_offsets_across_repeated_batches(tmp_pat
             orch.submit_next_level(entry, old_arguments[0], worker=2)
 
         with pytest.raises((ValueError, RuntimeError), match="live|stale|released"):
-            worker.submit(stale).wait(timeout=60)
+            worker.submit(worker.register(stale, kind="orch")).wait(timeout=60)
     finally:
         worker.close()

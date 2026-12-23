@@ -245,7 +245,7 @@ def test_explicit_subworker_ids_route_scoped_and_unrestricted_calls(tmp_path, le
             with pytest.raises(ValueError, match="requires a worker"):
                 submit(pair, 5, 15)
 
-        worker.run(graph)
+        worker.run(worker.register(graph, kind="orch"))
         pids = [(tmp_path / str(i)).read_text() for i in range(4)]
         assert pids[0] == pids[1]
         assert len(set(pids)) == 3
@@ -270,7 +270,7 @@ def test_a5_mpi_host_failure_identifies_the_target(require_mpi):
         with pytest.raises(
             RuntimeError, match=r"(?s)worker_id=17 rank=\d+ host=\S+ sequence=\d+.*communication task failed"
         ):
-            worker.run(run)
+            worker.run(worker.register(run, kind="orch"))
         assert done.done
 
 
@@ -324,7 +324,7 @@ def test_busy_local_subworker_keeps_its_next_task_ready(tmp_path, remote):
                 release.write(b"x")
             assert slow.wait(5) and following.wait(5)
 
-        worker.run(run)
+        worker.run(worker.register(run, kind="orch"))
         worker.unregister(fast_handle)
         worker.unregister(selected)
         worker.unregister(handle)

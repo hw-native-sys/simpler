@@ -52,7 +52,7 @@ def test_alloc_shared_tensor_returns_managed_fork_handle():
         def orch(o, _args, cfg):
             captured["h"] = hw.alloc_shared_tensor((4, 8), DataType.FLOAT32)
 
-        hw.run(orch, args=None, config=CallConfig())
+        hw.run(hw.register(orch, kind="orch"), args=None, config=CallConfig())
         h = captured["h"]
         assert h.nbytes == 4 * 8 * 4  # prod(shape) * element_size
         # Backed by the orchestrator's HeapRing VA (FORK_SHM, no POSIX shm), runtime-managed.
@@ -184,7 +184,7 @@ def test_make_tensor_arg_share_memory_output_across_fork():
             sa.add_tensor(hw.make_tensor_arg(t, shapes=(4,), dtype=_F32), TensorArgType.INOUT)
             o.submit_sub(handle, sa)
 
-        hw.run(orch, args=None, config=CallConfig())
+        hw.run(hw.register(orch, kind="orch"), args=None, config=CallConfig())
         assert torch.allclose(t, torch.full((4,), 6.0)), t.tolist()
     finally:
         hw.close()
@@ -212,8 +212,9 @@ def test_default_cpu_l3_reads_plain_tensor_across_resource_reuse():
             args.add_tensor(worker.make_tensor_arg(target, shapes=(4,), dtype=_F32), TensorArgType.OUTPUT_EXISTING)
             orch.submit_sub(handle, args)
 
+        root_entry = worker.register(graph, kind="orch")
         for _ in range(5):
-            worker.run(graph)
+            worker.run(root_entry)
             torch.testing.assert_close(target, source)
     finally:
         worker.close()
@@ -257,7 +258,7 @@ def test_alloc_shared_tensor_managed_intermediate_deps_and_share(shape):
             ca.add_tensor(out_h.tensor(shapes=(4,), dtype=_F32), TensorArgType.OUTPUT_EXISTING)
             o.submit_sub(ch, ca)
 
-        hw.run(orch, args=None, config=CallConfig())
+        hw.run(hw.register(orch, kind="orch"), args=None, config=CallConfig())
         assert torch.allclose(out_t, torch.full((4,), 9.0)), out_t.tolist()
     finally:
         out_t = None
@@ -285,7 +286,7 @@ def test_sub_worker_mapped_arg_readwrite():
             sa.add_tensor(buf_h.tensor(shapes=(4,), dtype=_F32), TensorArgType.INOUT)
             o.submit_sub(handle, sa)
 
-        hw.run(orch, args=None, config=CallConfig())
+        hw.run(hw.register(orch, kind="orch"), args=None, config=CallConfig())
         assert torch.allclose(t, torch.full((4,), 6.0)), t.tolist()
     finally:
         t = None

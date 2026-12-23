@@ -94,14 +94,15 @@ unlinks it. Ordinary Host task arguments keep using the FD path above.
 
 Both selection and ownership use logical IDs within the parent. Here the
 L4 declares `prefill` with ID 25 and `decode` with ID 7. The former owns
-the allocation. The latter runs `reader`, a registered `RemoteCallable`
-that consumes one float.
+the allocation. Register the importable Python function `read_float` on
+`decode` to read one float from the window.
 
 ```python
 import ctypes
 
 from simpler.task_interface import DataType, RemoteTensorRef, TaskArgs, TensorArgType
 
+reader = l4.child("decode").register(read_float, kind="orch")
 buf = l4.remote_malloc(worker=l4.topology["prefill"], nbytes=4096)
 try:
     l4.remote_copy_to(buf, ctypes.c_float(42), 4, offset=2052)
@@ -116,8 +117,9 @@ try:
         def submit(orch, _args, cfg):
             orch.submit_next_level(reader, args, cfg, worker=peer.worker_id)
 
-        l4.run(submit)
-        l4.run(submit)
+        entry = l4.register(submit, kind="orch")
+        l4.run(entry)
+        l4.run(entry)
     finally:
         l4.remote_release_import(peer)
 finally:

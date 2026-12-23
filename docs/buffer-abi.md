@@ -459,7 +459,8 @@ read outputs) or **inside a Python sub-worker** (a compute leaf):
 ```python
 h = worker.create_buffer(n * 4)
 torch.frombuffer(h.host_view(), dtype=torch.float32, count=n).fill_(5.0)  # before run()
-worker.run(my_orch, ...)                                             # orch names tensors only
+entry = worker.register(my_orch, kind="orch")
+worker.run(entry, args)                                                 # orch names tensors only
 result = torch.frombuffer(out_h.host_view(), dtype=torch.float32, count=n)  # after run()
 ```
 

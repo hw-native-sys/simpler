@@ -94,15 +94,28 @@ def test_submit_step_uses_worker_submit_and_worker_id():
             events.append((args, kwargs))
 
     class Worker:
-        def submit(self, callback, *, args, config):
-            assert args is None
-            callback(Orchestrator(), args, config)
+        def register(self, callback, *, kind):
+            assert kind == "orch"
+            self.callback = callback
+            return object()
+
+        def submit(self, program, *, args, config):
+            assert program is entry
+            if args is None:
+                raise ValueError("missing task args")
+            self.callback(Orchestrator(), args, config)
             return SimpleNamespace(wait=lambda: None)
 
-    step, handle = state.submit_step(Worker(), chip_handle="chip", task_args="args", config="cfg", worker_id=3)
-    assert step.index == 0
-    assert handle is not None
-    assert events == [(("chip", "args", "cfg"), {"worker": 3})]
+    worker = Worker()
+    entry = state.register_step(worker, chip_handle="chip", worker_id=3)
+    with pytest.raises(ValueError, match="missing task args"):
+        state.submit_step(worker, entry=entry, task_args=None, config="cfg")
+    for index in range(2):
+        step, handle = state.submit_step(worker, entry=entry, task_args=index, config="cfg")
+        assert step.index == index
+        handle.wait()
+        state.complete_step(step.expected_output_token_ids)
+    assert events == [(("chip", index, "cfg"), {"worker": 3}) for index in range(2)]
 
 
 @pytest.mark.parametrize("columns", [1, 8])

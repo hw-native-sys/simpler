@@ -583,7 +583,7 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
         def graph(orch, _args, _cfg):
             orch.submit_next_level(handle, self._chip_args(buffers, spin_iters), chip_config, worker=0)
 
-        return worker.submit(graph)
+        return worker.submit(worker.register(graph, kind="orch"))
 
     def _submit_pair(self, worker, root: Path, simulated: bool, *, disagree: bool):
         """Two submissions, each with its own buffers and its own destination.

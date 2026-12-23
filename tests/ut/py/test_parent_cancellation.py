@@ -67,7 +67,7 @@ def check_peer_exit(worker, nodes, remote):
 
     try:
         with pytest.raises(RuntimeError, match="test origin 106"):
-            worker.run(parent)
+            worker.run(worker.register(parent, kind="orch"))
         assert _marker(token, "cancelled").exists()
     finally:
         for name in ("started", "cancelled"):
@@ -111,14 +111,15 @@ def test_local_mailbox_cancel_between_decode_and_entry_skips_only_that_callback(
         def parent(orch, args, config):
             orch.submit_next_level(handle, args, config, worker=node)
 
+        parent_entry = worker.register(parent, kind="orch")
         for sequence in (9, 10):
             args = TaskArgs()
             args.add_scalar(sequence)
             if sequence == 9:
                 with pytest.raises(RuntimeError, match="peer error 108"):
-                    worker.run(parent, args)
+                    worker.run(parent_entry, args)
             else:
-                worker.run(parent, args)
+                worker.run(parent_entry, args)
     assert sorted(path.name for path in tmp_path.iterdir()) == ["10"]
 
 
@@ -216,7 +217,7 @@ def test_unsettled_parent_cancel_retains_running_work_and_refuses_a_successor(tm
         cancel = SessionCancellation()
         try:
             with cancel.task(1, worker):
-                handle = worker.submit(graph)
+                handle = worker.submit(worker.register(graph, kind="orch"))
                 del graph
                 _wait_until(started.exists)
                 notifier = threading.Thread(target=cancel.request, args=(1,), daemon=True)
@@ -244,7 +245,7 @@ def test_unsettled_parent_cancel_retains_running_work_and_refuses_a_successor(tm
                 assert release_backing.alive
                 assert handle in worker._abandoned_run_handles and handle._keepalive is not None
                 with pytest.raises(RuntimeError, match="no further work is admitted"):
-                    worker.submit(lambda *_args: None)
+                    worker.submit(worker.register(lambda *_args: None, kind="orch"))
         finally:
             release.touch()
     assert not release_backing.alive

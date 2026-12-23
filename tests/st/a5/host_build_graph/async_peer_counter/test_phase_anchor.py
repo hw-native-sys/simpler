@@ -155,10 +155,11 @@ def _run_peer_wait(st_platform, st_device_ids, callable_, *, rounds, capture=Non
                     config.calendar_pgo_mode = "disabled"
                 orch.submit_next_level(handle, args, config, worker=rank)
 
+        orchestrate_entry = worker.register(orchestrate, kind="orch")
         for _ in range(rounds):
             for result in results:
                 result.zero_()
-            worker.submit(orchestrate, config=CallConfig()).wait(timeout=30)
+            worker.submit(orchestrate_entry, config=CallConfig()).wait(timeout=30)
             assert [int(result[0]) for result in results] == [1, 1]
     finally:
         close_after_failure(worker)

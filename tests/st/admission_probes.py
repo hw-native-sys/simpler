@@ -34,8 +34,9 @@ def fill_fifo(worker, handles):
     assert len(handles) <= capacity <= min(worker._chip_run_resource_set_counts)
     # A closed empty graph waits behind the live FIFO head. Its retirement
     # adds no device records to the independently observed prefix.
+    idle = worker.register(lambda *_: None, kind="orch")
     for _ in range(capacity - len(handles)):
-        handles.append(worker.submit(lambda *_: None))
+        handles.append(worker.submit(idle))
     assert not handles[0].done, "device prefix retired before FIFO saturation"
 
 

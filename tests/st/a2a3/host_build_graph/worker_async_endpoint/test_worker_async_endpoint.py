@@ -209,13 +209,13 @@ class TestWorkerAsyncEndpoint(SceneTestCase):
             def first_graph(orch, _args, _cfg):
                 submit_vector(orch, first_bufs, hold_open=True)
 
-            first = st_worker.submit(first_graph)
+            first = st_worker.submit(st_worker.register(first_graph, kind="orch"))
             assert _SUB_ENTERED.wait(30.0), "the predecessor never reached its SubTask fence"
 
             def second_graph(orch, _args, _cfg):
                 submit_vector(orch, second_bufs)
 
-            second = st_worker.submit(second_graph)
+            second = st_worker.submit(st_worker.register(second_graph, kind="orch"))
 
             shm_buf = st_worker._chip_shms[0].buf
             assert shm_buf is not None
@@ -329,8 +329,9 @@ def test_direct_mpi_prepares_successors_and_executes_in_order(
             orch.submit_next_level(handle, args, cfg, worker=0)
 
         # Warm the Host FD imports before staging a successor.
+        graph_entry = worker.register(graph, kind="orch")
         for args, output in zip(tasks, outputs):
-            worker.run(graph, args=args)
+            worker.run(graph_entry, args=args)
             with output.host_view() as view:
                 view[:] = struct.pack("<f", -1.0) * _SIZE
         capfd.readouterr()
@@ -339,10 +340,10 @@ def test_direct_mpi_prepares_successors_and_executes_in_order(
         armed.touch()
         first = second = None
         try:
-            first = worker.submit(graph, args=tasks[0])
+            first = worker.submit(graph_entry, args=tasks[0])
             _wait_for_gate(entered.exists, "first L2 run was not launched and held")
             assert not first.done
-            second = worker.submit(graph, args=tasks[1])
+            second = worker.submit(graph_entry, args=tasks[1])
 
             def has_ack():
                 return any(event[0] == "ack" for event in _read_mpi_events(events_path))

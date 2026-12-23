@@ -242,8 +242,9 @@ def run_two_lifecycles(
         submit_chip(orch_handle, region, cfg)
         _handshake(orch_handle, region, 1)
 
-    worker.run(orch)
-    worker.run(orch)
+    orch_entry = worker.register(orch, kind="orch")
+    worker.run(orch_entry)
+    worker.run(orch_entry)
     assert seen == [1, 2]
     _assert_clean_session(worker, next_transaction_id=3, releases=releases)
     assert [item["acknowledged_transaction_id"] for item in releases] == [None, None if provider_forked else 1]

@@ -64,10 +64,13 @@ def run_case(output, st_platform, mode=0, reverse=False, repeats=1, diagnostics=
         def launch(orch, _args, _config):
             orch.submit_next_level_group(entry, args, config, workers=list(range(len(devices))))
 
+        launch_entry = worker.register(launch, kind="orch") if len(devices) > 1 else None
         for invocation in range(repeats):
             if diagnostics:
                 config.output_prefix = str(output / str(invocation))
-            (worker.submit(entry, args[0], config) if len(devices) == 1 else worker.submit(launch)).wait(timeout=90)
+            (worker.submit(entry, args[0], config) if len(devices) == 1 else worker.submit(launch_entry)).wait(
+                timeout=90
+            )
         for local in outputs:
             result = worker.create_buffer(48 if mode == 13 else 24)
             worker.copy_from(result, local)
@@ -253,7 +256,11 @@ def run_lanes(tmp_path, devices, st_platform, chip_level=2):
         def launch(orch, _args, _config):
             orch.submit_next_level_group(entry, args, config, workers=list(range(len(devices))))
 
-        (worker.submit(entry, args[0], config) if len(devices) == 1 else worker.submit(launch)).wait(timeout=90)
+        (
+            worker.submit(entry, args[0], config)
+            if len(devices) == 1
+            else worker.submit(worker.register(launch, kind="orch"))
+        ).wait(timeout=90)
         for local in outputs:
             result = worker.create_buffer(16)
             worker.copy_from(result, local)

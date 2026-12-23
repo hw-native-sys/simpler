@@ -207,8 +207,9 @@ class TestWorkerSmoke:
                 def orch(o, args, cfg):
                     o.submit_sub(handle)
 
-                hw.run(orch)
-                hw.run(orch)
+                root_entry = hw.register(orch, kind="orch")
+                hw.run(root_entry)
+                hw.run(root_entry)
                 assert struct.unpack_from("i", buf, 0)[0] == 2
             finally:
                 hw.close()

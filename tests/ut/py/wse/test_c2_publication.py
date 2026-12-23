@@ -44,12 +44,23 @@ class Boundary:
         self._config = dict(platform="wsesim", runtime="host_build_graph", device_ids=DEVICES)
         self._next_level_id = range(len(DEVICES)).__getitem__
         self.device_memory = Mock(return_value=Mock(spec=FixedDeviceMemory))
+        self.programs = {}
         self.submits = 0
         self.rejection = None
         self.unconfirmed = False
         self.copy_to = Mock(side_effect=AssertionError("invalid K64 input reached H2D"))
 
-    def submit(self, graph, *, completion_callback):
+    def register(self, graph, *, kind):
+        assert kind == "orch"
+        entry = object()
+        self.programs[entry] = graph
+        return entry
+
+    def unregister(self, entry):
+        del self.programs[entry]
+
+    def submit(self, entry, *, completion_callback):
+        graph = self.programs[entry]
         self.submits += 1
         orch = Mock()
         orch.submit_next_level_group.side_effect = self.rejection

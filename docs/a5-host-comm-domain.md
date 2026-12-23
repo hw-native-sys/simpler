@@ -110,8 +110,9 @@ def infer(orch, args, config):
     state["table"] = domain
     submit_model(orch, domain, args, config)
 
+entry = worker.register(infer, kind="orch")
 for args in batches:
-    worker.run(infer, args, config)
+    worker.run(entry, args, config)
 domain = state["table"]
 ```
 

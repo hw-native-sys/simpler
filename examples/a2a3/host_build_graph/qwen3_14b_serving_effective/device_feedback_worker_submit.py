@@ -333,11 +333,13 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the bounded chain and i
             buffers = _feedback_buffers(resident, output, metadata[frame], previous_output)
             return _bind(specs, buffers, directions=directions, cache_pages=fixture.num_pages)
 
-        def submit(index, bound_args):
-            def dispatch(orch, _args, cfg):
-                orch.submit_next_level(chip_handle, bound_args, cfg, worker=0)
+        def dispatch(orch, request, cfg):
+            orch.submit_next_level(chip_handle, request, cfg, worker=0)
 
-            handle = worker.submit(dispatch, args=None, config=config)
+        dispatch_entry = worker.register(dispatch, kind="orch")
+
+        def submit(index, bound_args):
+            handle = worker.submit(dispatch_entry, args=bound_args, config=config)
             report["accepted_count"] += 1
             report["run_ids"].append(handle._run_id)
             if handle._run_id is None:

@@ -969,7 +969,7 @@ class _A2a3TmrEarlyEnqueueBase(SceneTestCase):
         def graph(orch, _args, _cfg):
             orch.submit_next_level(handle, _chip_args(arg_buffers, signature, spin_iters), config, worker=chip_index)
 
-        return worker.submit(graph)
+        return worker.submit(worker.register(graph, kind="orch"))
 
     @staticmethod
     def _expected(a, b):

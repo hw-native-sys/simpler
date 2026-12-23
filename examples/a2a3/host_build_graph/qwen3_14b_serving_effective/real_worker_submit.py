@@ -174,6 +174,12 @@ def main() -> int:
                 orch.copy_to(device, host_buffers[name])
                 device_buffers[name] = device
 
+        def submit_next_level(orch, _args, cfg):
+            ensure_device_buffers(orch)
+            task_args = _bind(specs, device_buffers, directions=directions, cache_pages=pages)
+            orch.submit_next_level(chip_handle, task_args, cfg, worker=0)
+
+        dispatch_entry = worker.register(submit_next_level, kind="orch")
         dynamic_names = ("sampled_ids_in", "seq_lens", "block_table", "slot_mapping", "sampled_ids")
         for _ in range(args.steps):
             step = adapter.next_step()
@@ -187,15 +193,7 @@ def main() -> int:
                 for name in dynamic_names:
                     worker.copy_to(device_buffers[name], host_buffers[name])
 
-            task_args = None
-
-            def submit_next_level(orch, _args, cfg):
-                nonlocal task_args
-                ensure_device_buffers(orch)
-                task_args = _bind(specs, device_buffers, directions=directions, cache_pages=pages)
-                orch.submit_next_level(chip_handle, task_args, cfg, worker=0)
-
-            handle = worker.submit(submit_next_level, args=None, config=config)
+            handle = worker.submit(dispatch_entry, args=None, config=config)
             handle.wait()
             worker.copy_from(host_buffers["sampled_ids"], device_buffers["sampled_ids"])
             sampled = _view(host_buffers["sampled_ids"], (BATCH, 8), torch.int32).clone()

@@ -120,7 +120,7 @@ def compute(worker, entry, buffers):
             args.add_tensor(buf.tensor((VECTOR,), DataType.FLOAT32), kind)
         orch.submit_next_level(entry, args, config, worker=0)
 
-    worker.run(dispatch, config=CallConfig())
+    worker.run(worker.register(dispatch, kind="orch"), config=CallConfig())
 
 
 def copy_ranges(acl, source, target, ranges):

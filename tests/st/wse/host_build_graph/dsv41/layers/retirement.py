@@ -88,7 +88,8 @@ class Calls:
 
         return completed
 
-    def submit(self, graph, *, callback=None, readers=()):
+    def submit(self, entry, *, callback=None, readers=()):
+        """Keep reader images alive while a caller-owned root handle executes."""
         # Delayed arguments can name physical metadata outside the TaskArgs.
         # Hold those inputs from admission through the actual completion callback.
         with ExitStack() as pending:
@@ -106,7 +107,7 @@ class Calls:
                 else:
                     quarantine(self.worker)
 
-        return self.worker.submit(graph, completion_callback=completed)
+        return self.worker.submit(entry, completion_callback=completed)
 
     def rollback(self, binding):
         # A raw call can lose cancellation before it ever returns a RunHandle.

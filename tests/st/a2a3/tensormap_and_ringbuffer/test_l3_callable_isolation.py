@@ -206,13 +206,14 @@ def test_dispatch_runs_the_named_callable(
         for args in argsets:
             buffers.callback(_RehostedTaskArgs(worker, args).release)
         chip_args = [_build_l3_task_args(args, _ORCH_SIG)[0] for args in argsets]
+
+        def orch(o, _args, _cfg):
+            o.submit_next_level(handle, args, CallConfig(), worker=0)
+
+        orch_entry = worker.register(orch, kind="orch")
         for i, kind in enumerate(sequence):
             handle, args = handles[kind], chip_args[i]
-
-            def orch(o, _args, _cfg, _handle=handle, _args_i=args):
-                o.submit_next_level(_handle, _args_i, CallConfig(), worker=0)
-
-            worker.run(orch)
+            worker.run(orch_entry)
             a, b = _INPUTS[i % len(_INPUTS)]
             _check(argsets[i].f.clone(), kind, a, b, slot=f"{i}:{kind}")
 
@@ -256,5 +257,5 @@ def test_dispatch_runs_the_named_callable_fresh_worker_each(
             def orch(o, _args, _cfg, _handle=handle, _args_i=args):
                 o.submit_next_level(_handle, _args_i, CallConfig(), worker=0)
 
-            worker.run(orch)
+            worker.run(worker.register(orch, kind="orch"))
             _check(argset.f.clone(), kind, a, b, slot=f"{i}:{kind}")

@@ -101,7 +101,7 @@ def test_close_drains_admitted_host_access(host_domain_worker, retained):
         _fill(domain)
 
     if retained:
-        worker.run(lambda orch, *_: orch.allocate_domain(**env.request))
+        worker.run(worker.register(lambda orch, *_: orch.allocate_domain(**env.request), kind="orch"))
 
     def model(orch, *_):
         if retained:
@@ -110,7 +110,7 @@ def test_close_drains_admitted_host_access(host_domain_worker, retained):
             orch.allocate_domain(**env.request, initializer=access)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        run = pool.submit(worker.run, model)
+        run = pool.submit(worker.run, worker.register(model, kind="orch"))
         assert entered.wait(10)
         worker.close()
         run.result(timeout=10)
@@ -144,7 +144,7 @@ def test_host_window_rejects_device_copy(host_domain_worker, monkeypatch, writin
                 with pytest.raises(ValueError, match=r"Buffer\.shm\.buf"):
                     env.worker.copy_from(staging, window)
 
-    env.worker.run(model)
+    env.worker.run(env.worker.register(model, kind="orch"))
 
 
 @pytest.mark.parametrize("api", ["allocate_domain", "get_or_allocate_domain"])
@@ -165,13 +165,14 @@ def test_initializer_once_per_domain_instance(host_domain_worker, api):
         assert orch.get_domain("engram") is domain
         _admit_task_submission(env.worker)
 
+    model_entry = env.worker.register(model, kind="orch")
     for _ in range(3):
-        env.worker.run(model)
+        env.worker.run(model_entry)
     assert initialized == [seen[0]]
     assert all(domain is seen[0] for domain in seen)
     seen[0].release()
     seen.clear()
-    env.worker.run(model)
+    env.worker.run(model_entry)
     assert len(initialized) == 2 and initialized[0] is not initialized[1]
 
 
@@ -184,23 +185,34 @@ def test_initializer_is_not_retained_or_compared_on_reuse(host_domain_worker):
 
     loader = Loader()
     reference = weakref.ref(loader)
-    env.worker.run(lambda orch, *_: orch.get_or_allocate_domain(**env.request, initializer=reference()))
+    env.worker.run(
+        env.worker.register(
+            lambda orch, *_: orch.get_or_allocate_domain(**env.request, initializer=reference()), kind="orch"
+        )
+    )
     del loader
     assert reference() is None
 
     def unexpected(_domain):
         pytest.fail("reuse must not invoke a replacement initializer")
 
-    env.worker.run(lambda orch, *_: orch.get_or_allocate_domain(**env.request, initializer=unexpected))
-    env.worker.run(lambda orch, *_: orch.get_or_allocate_domain(**env.request))
+    env.worker.run(
+        env.worker.register(
+            lambda orch, *_: orch.get_or_allocate_domain(**env.request, initializer=unexpected), kind="orch"
+        )
+    )
+    env.worker.run(env.worker.register(lambda orch, *_: orch.get_or_allocate_domain(**env.request), kind="orch"))
 
 
 def test_initializer_does_not_backfill_existing_domain(host_domain_worker):
     env = host_domain_worker
-    env.worker.run(lambda orch, *_: orch.allocate_domain(**env.request))
+    env.worker.run(env.worker.register(lambda orch, *_: orch.allocate_domain(**env.request), kind="orch"))
     env.worker.run(
-        lambda orch, *_: orch.get_or_allocate_domain(
-            **env.request, initializer=lambda _: pytest.fail("existing domain")
+        env.worker.register(
+            lambda orch, *_: orch.get_or_allocate_domain(
+                **env.request, initializer=lambda _: pytest.fail("existing domain")
+            ),
+            kind="orch",
         )
     )
 
@@ -216,10 +228,14 @@ def test_initializer_failure_rolls_back_all_ranks(host_domain_worker, api):
         raise ValueError("checkpoint truncated")
 
     with pytest.raises(ValueError, match="checkpoint truncated"):
-        env.worker.run(lambda orch, *_: getattr(orch, api)(**env.request, initializer=fail))
+        env.worker.run(
+            env.worker.register(lambda orch, *_: getattr(orch, api)(**env.request, initializer=fail), kind="orch")
+        )
     assert saved[0].freed and saved[0].released
     assert not env.owners and "engram" not in env.worker.live_domains
-    env.worker.run(lambda orch, *_: orch.get_or_allocate_domain(**env.request, initializer=_fill))
+    env.worker.run(
+        env.worker.register(lambda orch, *_: orch.get_or_allocate_domain(**env.request, initializer=_fill), kind="orch")
+    )
     assert len(env.allocations) == 2
 
 
@@ -232,6 +248,8 @@ def test_initializer_failure_rolls_back_all_ranks(host_domain_worker, api):
         "context",
         "submit",
         "run",
+        "register",
+        "unregister",
         "control",
         "scope_begin",
         "scope_end",
@@ -246,6 +264,7 @@ def test_initializer_failure_rolls_back_all_ranks(host_domain_worker, api):
 )
 def test_initializer_reentry_is_rejected_without_breaking_fill(host_domain_worker, operation):
     env = host_domain_worker
+    entry = env.worker.register(lambda *_: None, kind="orch")
 
     def model(orch, *_):
         def initialize(domain):
@@ -255,7 +274,9 @@ def test_initializer_reentry_is_rejected_without_breaking_fill(host_domain_worke
                 "release": domain.release,
                 "context": lambda: domain.device_context(0),
                 "submit": lambda: _admit_task_submission(env.worker),
-                "run": lambda: env.worker.run(lambda *_: None),
+                "run": lambda: env.worker.run(entry),
+                "register": lambda: env.worker.register(lambda *_: None, kind="orch"),
+                "unregister": lambda: env.worker.unregister(entry),
                 "control": lambda: orch.alloc_child_tensor(0, (64,), DataType.UINT8),
                 "scope_begin": orch.scope_begin,
                 "scope_end": orch.scope_end,
@@ -273,14 +294,18 @@ def test_initializer_reentry_is_rejected_without_breaking_fill(host_domain_worke
 
         orch.get_or_allocate_domain(**env.request, initializer=initialize)
 
-    env.worker.run(model)
+    env.worker.run(env.worker.register(model, kind="orch"))
 
 
 @pytest.mark.parametrize("bad", [False, 123, object()])
 def test_initializer_type_is_checked_before_allocation(host_domain_worker, bad):
     env = host_domain_worker
     with pytest.raises(TypeError, match="initializer"):
-        env.worker.run(lambda orch, *_: orch.get_or_allocate_domain(**env.request, initializer=bad))
+        env.worker.run(
+            env.worker.register(
+                lambda orch, *_: orch.get_or_allocate_domain(**env.request, initializer=bad), kind="orch"
+            )
+        )
     assert not env.allocations
 
 
@@ -288,7 +313,9 @@ def test_initializer_rejects_device_source_before_allocation(host_domain_worker)
     env = host_domain_worker
     request = dict(env.request, memory_source=AddressSpace.DEVICE)
     with pytest.raises(ValueError, match="Host-source"):
-        env.worker.run(lambda orch, *_: orch.allocate_domain(**request, initializer=_fill))
+        env.worker.run(
+            env.worker.register(lambda orch, *_: orch.allocate_domain(**request, initializer=_fill), kind="orch")
+        )
     assert not env.allocations
 
 
@@ -299,7 +326,11 @@ def test_initializer_must_complete_synchronously(host_domain_worker):
         pass
 
     with pytest.raises(TypeError, match="synchronous"):
-        env.worker.run(lambda orch, *_: orch.allocate_domain(**env.request, initializer=asynchronous))
+        env.worker.run(
+            env.worker.register(
+                lambda orch, *_: orch.allocate_domain(**env.request, initializer=asynchronous), kind="orch"
+            )
+        )
     assert not env.allocations
 
 
@@ -319,7 +350,7 @@ def test_caught_initializer_failure_cannot_continue(host_domain_worker, operatio
             else:
                 env.worker.alloc_shared_tensor((64,), DataType.UINT8)
 
-    env.worker.run(model)
+    env.worker.run(env.worker.register(model, kind="orch"))
     assert not env.owners
 
 
@@ -344,7 +375,7 @@ def test_failed_initializer_keeps_live_export_owned(host_domain_worker, caught):
 
     try:
         with pytest.raises((ValueError, BufferError, RuntimeError)) as error:
-            env.worker.run(model)
+            env.worker.run(env.worker.register(model, kind="orch"))
         assert "loader failed" in str(error.value) or "export" in str(error.value)
         domain = saved[0]
         assert not domain.freed and not domain.released
@@ -364,17 +395,26 @@ def test_failed_initializer_keeps_live_export_owned(host_domain_worker, caught):
 def test_initializer_return_value_failure_rolls_back(host_domain_worker):
     env = host_domain_worker
     with pytest.raises(TypeError, match="return None"):
-        env.worker.run(lambda orch, *_: orch.allocate_domain(**env.request, initializer=lambda _: 1))
+        env.worker.run(
+            env.worker.register(
+                lambda orch, *_: orch.allocate_domain(**env.request, initializer=lambda _: 1), kind="orch"
+            )
+        )
     assert not env.owners
 
 
 def test_initializer_not_called_for_configuration_mismatch(host_domain_worker):
     env = host_domain_worker
-    env.worker.run(lambda orch, *_: orch.get_or_allocate_domain(**env.request, initializer=_fill))
+    env.worker.run(
+        env.worker.register(lambda orch, *_: orch.get_or_allocate_domain(**env.request, initializer=_fill), kind="orch")
+    )
     with pytest.raises(ValueError, match="configuration differs"):
         env.worker.run(
-            lambda orch, *_: orch.get_or_allocate_domain(
-                **dict(env.request, window_size=8192), initializer=lambda _: pytest.fail("configuration mismatch")
+            env.worker.register(
+                lambda orch, *_: orch.get_or_allocate_domain(
+                    **dict(env.request, window_size=8192), initializer=lambda _: pytest.fail("configuration mismatch")
+                ),
+                kind="orch",
             )
         )
     assert len(env.allocations) == 1
@@ -384,12 +424,14 @@ def test_nonretained_domain_initializes_on_each_creation(host_domain_worker):
     env = host_domain_worker
     calls = []
     request = dict(env.request, retain_after_run=False)
+    entry_point = env.worker.register(
+        lambda orch, *_: orch.get_or_allocate_domain(
+            **request, initializer=lambda domain: calls.append(domain.domain_id)
+        ),
+        kind="orch",
+    )
     for _ in range(2):
-        env.worker.run(
-            lambda orch, *_: orch.get_or_allocate_domain(
-                **request, initializer=lambda domain: calls.append(domain.domain_id)
-            )
-        )
+        env.worker.run(entry_point)
         assert not env.owners
     assert len(calls) == 2 and calls[0] != calls[1]
 
@@ -423,7 +465,7 @@ def test_initializer_cannot_release_buffer_before_serializer(host_domain_worker,
         else:
             orch.allocate_domain(**env.request, initializer=initialize)
 
-    env.worker.run(model)
+    env.worker.run(env.worker.register(model, kind="orch"))
     env.worker.release_buffer(buffer)
     assert buffer.closed
 
@@ -440,13 +482,19 @@ def test_initializer_returned_export_does_not_block_rollback(host_domain_worker,
         return result
 
     with pytest.raises(TypeError, match="return None") as caught:
-        env.worker.run(lambda orch, *_: orch.allocate_domain(**env.request, initializer=bad_result))
+        env.worker.run(
+            env.worker.register(
+                lambda orch, *_: orch.allocate_domain(**env.request, initializer=bad_result), kind="orch"
+            )
+        )
     try:
         # Retain the exception to prove runtime-owned traceback locals cannot pin the export.
         released = references[0]() is None
         assert released
         assert not env.owners and not env.worker.live_domains
-        env.worker.run(lambda orch, *_: orch.allocate_domain(**env.request, initializer=_fill))
+        env.worker.run(
+            env.worker.register(lambda orch, *_: orch.allocate_domain(**env.request, initializer=_fill), kind="orch")
+        )
     finally:
         traceback.clear_frames(caught.value.__traceback__)
 
@@ -481,8 +529,9 @@ def test_initializer_submits_domain_tensor_in_same_orchestration(host_domain_wor
             patch.setattr(orch, "_o", SimpleNamespace(submit_next_level=native_submit))
             orch.submit_next_level(entry, args, worker=1)
 
+    model_entry = env.worker.register(model, kind="orch")
     for _ in range(2):
-        env.worker.run(model)
+        env.worker.run(model_entry)
     assert len(initialized) == 1 and len(calls) == 2
     for call in calls:
         assert call[0] == entry.digest

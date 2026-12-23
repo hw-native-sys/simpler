@@ -49,6 +49,8 @@ class SramBinding:
         self._worker = worker
         self._state = "new"
         self._resources = ExitStack()
+        self._entry = ExitStack()
+        self._resources.callback(self._entry.close)
         self._roles: dict[SramOperand, OperandRole | None] = {}
         self._init_writes: dict[SramOperand, bytes | None] = {}
         self._indirect_inputs: dict[SramOperand, tuple[int, TaskArgs]] = {}
@@ -289,8 +291,13 @@ class SramBinding:
             if self._run is not None and self._run._error is not None:
                 raise RuntimeError("previous WSE Run failed; prepare a new SRAM binding") from self._run._error
             self._validate()
+            # A replay can use a different orchestration. The previous run
+            # has retired, so only this launch needs a registration.
+            self._entry.close()
+            entry = self.worker.register(graph, kind="orch")
+            self._entry.callback(self.worker.unregister, entry)
             self._reclaimed = False
-            self._run = self.worker.submit(graph, completion_callback=self._completed)
+            self._run = self.worker.submit(entry, completion_callback=self._completed)
             self._state = "running"
             return self._run
         except BaseException:

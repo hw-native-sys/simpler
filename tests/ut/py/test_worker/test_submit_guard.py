@@ -33,7 +33,7 @@ def _run(orch_fn):
     sub = w.register(lambda args: None)
     w.init()
     try:
-        w.run(lambda o, a, c: orch_fn(o, sub))
+        w.run(w.register(lambda o, a, c: orch_fn(o, sub), kind="orch"))
     finally:
         w.close()
 

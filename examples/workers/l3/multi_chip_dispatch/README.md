@@ -76,7 +76,7 @@ sub_handle  = worker.register(subworker)        # Python SubWorker: BEFORE init(
 address, so when the kernel writes to `host_out[i]`, the parent's tensor sees
 it immediately. No explicit copy back.
 
-This example calls **`register()` before `init()`** for every callable — both
+This example calls **`register()` before `init()`** for child programs — both
 the `ChipCallable` dispatched to chips and the Python sub functions — so
 startup can seed child registries and pre-warm chip callables before the first
 DAG dispatch.
@@ -110,10 +110,11 @@ nodes and dispatches them to the chip child processes. The orch function
 returns immediately after submitting all nodes — `Worker.run` will then drain
 the DAG before returning.
 
-### 4. `Worker.run(orch_fn, ...)` — blocks until DAG drains
+### 4. `Worker.run(entry, ...)` — blocks until DAG drains
 
 ```python
-worker.run(orch_fn, args=None, config=CallConfig())
+entry = worker.register(orch_fn, kind="orch")
+worker.run(entry, args=None, config=CallConfig())
 ```
 
 After this returns, all tags on `host_out` are satisfied: chip tasks have
@@ -174,7 +175,8 @@ worker = Worker(
 # Register ChipCallables here.
 worker.init()
 try:
-    worker.run(orchestration, args, config)
+    entry = worker.register(orchestration, kind="orch")
+    worker.run(entry, args, config)
 finally:
     worker.close()
 ```

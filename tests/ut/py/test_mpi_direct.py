@@ -2086,7 +2086,7 @@ def test_rejected_next_level_submission_releases_only_unused_host_buffers(groupe
                 else:
                     orch.submit_next_level(target, first, cfg, worker=1)
 
-        run = worker.submit(graph)
+        run = worker.submit(worker.register(graph, kind="orch"))
         try:
             native.submit_next_level.assert_called_once()
             native.submit_next_level_group.assert_not_called()
@@ -2372,11 +2372,12 @@ def _cpu_subworker_transport_case(*, automatic, platform, transport, mpi):
             def submit(orch, run_args, _cfg):
                 orch.submit_sub(handle, run_args)
 
+            submit_entry = worker.register(submit, kind="orch")
             if mpi:
                 with pytest.raises(ValueError, match='1 MiB per-task.*l2_transport="mailbox"'):
-                    worker.run(submit, args=args)
+                    worker.run(submit_entry, args=args)
             else:
-                worker.run(submit, args=args)
+                worker.run(submit_entry, args=args)
             with large.host_view() as view:
                 assert struct.unpack_from("<q", view, limit) == (31 if mpi else 33,)
 
@@ -2384,7 +2385,7 @@ def _cpu_subworker_transport_case(*, automatic, platform, transport, mpi):
                 struct.pack_into("<q", view, 0, 17)
             small_args = TaskArgs()
             small_args.add_tensor(small.tensor((1,), DataType.INT64), TensorArgType.INOUT)
-            worker.run(submit, args=small_args)
+            worker.run(submit_entry, args=small_args)
             with small.host_view() as view:
                 assert struct.unpack_from("<q", view) == (19,)
         finally:
@@ -2431,7 +2432,9 @@ def _subworker_host_copy_case(*, nested, platform, automatic=False):
             oversized_args = TaskArgs()
             oversized_args.add_tensor(oversize.tensor((1,), DataType.INT64, byte_offset=wire.MAX_INLINE_PAYLOAD_BYTES))
             with pytest.raises(ValueError, match="1 MiB per-task"):
-                worker.run(lambda orch, _args, _cfg: orch.submit_sub(update, oversized_args))
+                worker.run(
+                    worker.register(lambda orch, _args, _cfg: orch.submit_sub(update, oversized_args), kind="orch")
+                )
             with host.host_view() as data:
                 struct.pack_into("<5q", data, 0, 3, 5, -7, 19, -11)
 
@@ -2456,10 +2459,10 @@ def _subworker_host_copy_case(*, nested, platform, automatic=False):
                     orch.submit_next_level(forward, child, cfg, worker=0)
 
             with pytest.raises(RuntimeError, match="injected SUB error"):
-                worker.run(lambda orch, _args, cfg: graph(orch, 1, cfg))
+                worker.run(worker.register(lambda orch, _args, cfg: graph(orch, 1, cfg), kind="orch"))
             with host.host_view() as data:
                 assert struct.unpack_from("<5q", data) == (3, 5, -7, 19, -11)
-            run = worker.submit(lambda orch, _args, cfg: graph(orch, 0, cfg))
+            run = worker.submit(worker.register(lambda orch, _args, cfg: graph(orch, 0, cfg), kind="orch"))
             try:
                 if nested:
                     worker.unregister(direct_only)
@@ -2502,7 +2505,7 @@ def _a5_subworker_pool_case(directory):
                 release.write(b"x")
             assert blocked.wait(5)
 
-        worker.run(graph)
+        worker.run(worker.register(graph, kind="orch"))
         assert (root / "fast").read_text() == "7"
         assert (root / "slow").read_text() == "3"
 
@@ -2528,7 +2531,9 @@ def _subworker_disconnect_case():
             args = TaskArgs()
             args.add_tensor(host.tensor((1,), DataType.INT64), TensorArgType.INOUT)
             with pytest.raises(RuntimeError):
-                worker.run(lambda orch, _args, _cfg: orch.submit_sub(target, args, worker=3))
+                worker.run(
+                    worker.register(lambda orch, _args, _cfg: orch.submit_sub(target, args, worker=3), kind="orch")
+                )
             disconnected = True
             with host.host_view() as data:
                 assert struct.unpack_from("<q", data) == (41,)
@@ -2685,7 +2690,7 @@ def _rejected_sub_submission_case(directory, grouped):
                 else:
                     orch.submit_sub(handle, first)
 
-        run = worker.submit(graph)
+        run = worker.submit(worker.register(graph, kind="orch"))
         try:
             worker.release_buffer(unused)
             worker.release_buffer(large)
@@ -3322,7 +3327,7 @@ def test_forward_windows_of_one_allocation_to_subworker(require_mpi, owner_id, d
             task.add_scalar(dst_start)
             orch.submit_next_level(forward, task, config, worker=1)
 
-        worker.run(dispatch)
+        worker.run(worker.register(dispatch, kind="orch"))
         worker.remote_release_import(src)
         worker.remote_release_import(dst)
         worker.remote_copy_from(owner, data, 10)
@@ -3431,7 +3436,7 @@ def test_two_live_mpi_trees_reject_foreign_allocations_and_imports(require_mpi):
             orch.submit_next_level(target, arguments(b), cfg, worker=b.worker_id)
             orch.submit_next_level_group(target, [arguments(same_node), arguments(b)], cfg, workers=[25, 7])
 
-        right.run(dispatch)
+        right.run(right.register(dispatch, kind="orch"))
         assert not a.released and not b.released
         left.remote_release_import(a)
         right.remote_release_import(b)
@@ -3469,14 +3474,15 @@ def test_direct_mpi_read_only_window_survives_owner_free_until_last_run(require_
 
         first = TaskArgs()
         first.add_scalar(43)
-        worker.run(dispatch, args=first)
+        dispatch_entry = worker.register(dispatch, kind="orch")
+        worker.run(dispatch_entry, args=first)
         worker.remote_copy_to(owner, ctypes.c_ubyte(71), 1, offset=3)
         worker.remote_free(owner)
         assert owner.released and worker._pending_remote_buffer_frees == [owner]
 
         second = TaskArgs()
         second.add_scalar(71)
-        run = worker.submit(dispatch, args=second)
+        run = worker.submit(dispatch_entry, args=second)
         worker.remote_release_import(peer)
         assert peer.released and worker._pending_remote_import_releases == [peer]
         assert worker._pending_remote_buffer_frees == [owner]
@@ -3525,7 +3531,7 @@ def test_direct_mpi_forwarded_window_honors_narrower_import_access(require_mpi):
                 task.add_scalar(int.from_bytes(write.digest[offset : offset + 8], "little"))
             orch.submit_next_level(forward, task, config, worker=1)
 
-        worker.run(dispatch)
+        worker.run(worker.register(dispatch, kind="orch"))
         worker.remote_release_import(peer)
         result = (ctypes.c_ubyte * 8)()
         worker.remote_copy_from(owner, result, 8)
@@ -3565,7 +3571,7 @@ def mpi_direct_cpu_controller(context, *, task_delay=0):
             args.add_scalar(task_delay)
             orch.submit_next_level(handle, args, config, worker=spec.worker_id)
 
-    worker.run(parent)
+    worker.run(worker.register(parent, kind="orch"))
 
 
 def _interrupt_idle_mpi_job(proc, mode, controller_path, supervisor_ready):
