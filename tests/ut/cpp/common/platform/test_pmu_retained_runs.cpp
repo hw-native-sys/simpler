@@ -222,6 +222,20 @@ struct RetainedPmuFixture {
         return collector.run_begin(epoch, csv.string(), event_type);
     }
 
+    // Publishing a CSV does not wait for the host to refill the device's free queue.
+    // produce() initializes a PMU buffer even when the replay has no records.
+    bool wait_for_buffer(int core) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(simpler::dfx::pmu::kCutAckBudgetMs);
+        const auto *s = state(core);
+        do {
+            rmb();
+            if (s->current_buf_ptr != 0 || s->free_queue.head != s->free_queue.tail) return true;
+            std::this_thread::yield();
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    }
+
     /** The device side of one run: acquire a buffer, fill it, publish it. */
     void produce(uint64_t epoch, int records, int core = 0, int thread = 0, bool finish = true) {
         simpler::ut::bind_test_dfx_execution(epoch, DfxExecutionFeature::Pmu);
@@ -961,6 +975,7 @@ TEST(PmuRecordedWindow, ReplaysPublishAndReleaseShardsBeforeClose) {
     ASSERT_TRUE(fx.collector.begin_recorded_window(1800, csv.string(), PmuEventType::MEMORY, "held"));
     for (size_t replay = 0; replay < 32; ++replay) {
         const int rows = static_cast<int>(replay % 3);
+        ASSERT_TRUE(fx.wait_for_buffer(0)) << "No PMU buffer for replay " << replay;
         fx.produce(1800, rows);
         ASSERT_EQ(fx.publish(fx.execution_ends.back()), PublishResult::Published);
         const auto output = fx.execution_csv(csv, 1800, replay);
