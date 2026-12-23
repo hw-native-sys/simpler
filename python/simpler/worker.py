@@ -6871,6 +6871,8 @@ class Worker:
         self._next_level_worker_ids: list[int] = []
         self._next_level_shms: list[SharedMemory] = []
         self._next_level_pids: list[int] = []
+        self._region_host_exports: dict[bytes, tuple[memoryview, bool]] = {}
+        self._region_exports_sealed = False
         self._mpi_direct_session: _MpiDirectSessionRuntime | None = None
         self._mpi_direct_worker_ids: list[int] = []
         self._mpi_host_links: dict[int, socket.socket] = {}
@@ -11194,6 +11196,14 @@ class Worker:
             import_owner=import_owner,
         )
 
+    def register_region_host_buffer(self, name: str, data, *, writable: bool = False) -> None:
+        """Publish contiguous L2 Host storage before the Direct MPI executor starts."""
+        from .region_mpi import publish_host_buffer  # noqa: PLC0415
+
+        if self.level != 2 or self._region_exports_sealed:
+            raise RuntimeError("publish Region Host buffers on L2 before entering the command loop")
+        publish_host_buffer(self._region_host_exports, name, data, writable=writable)
+
     def _create_worker_chip_region(self, worker_id: int, payload_bytes: int, counter_bytes: int):
         if payload_bytes <= 0:
             raise ValueError("create_worker_chip_region: payload_bytes must be positive")
@@ -11211,7 +11221,12 @@ class Worker:
             layout = RegionLayoutSpec(payload_bytes=int(payload_bytes), counter_bytes=int(counter_bytes))
             members = (at(root_path, HOST_CPU), provider)
             topology = SingleOwner(provider=provider)
-            instance = self._materialize_region_instance(members, topology, layout)
+            if self.level == 3 and self._is_remote_chip(int(worker_id)):
+                from .remote_region import materialize_chip_region  # noqa: PLC0415
+
+                instance = materialize_chip_region(self, members, topology, layout, int(worker_id))
+            else:
+                instance = self._materialize_region_instance(members, topology, layout)
             payload_view = instance.local_view(RegionPartKind.PAYLOAD)
             counter_view = instance.local_view(RegionPartKind.COUNTER)
             if payload_view is None or counter_view is None:

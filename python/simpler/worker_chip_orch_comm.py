@@ -124,6 +124,11 @@ class WorkerChipOrchRegion:
         self._ensure_live()
         return self._descriptor.scalars()
 
+    def host_buffer(self, name: str):
+        """Resolve an L2-published Host buffer for use within this Region."""
+        self._ensure_live()
+        return self._instance.host_buffer(name)
+
     def payload_write(self, offset: int, host_buffer: Any, nbytes: int | None = None) -> None:
         self._ensure_live()
         try:

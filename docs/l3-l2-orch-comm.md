@@ -47,8 +47,10 @@ region.free()
 
 The L3 handle exposes `descriptor_scalars`, `payload_write`, `payload_read`,
 `counter(offset)`, and `free`. Payload operations copy contiguous bytes between
-the caller's Host buffer and the region payload range. The steady-state data
-path runs in the L3 Host process on both simulation and onboard platforms.
+the caller's Host buffer and the region payload range. For a cross-host Direct MPI child, see
+[Direct MPI Regions](direct-l2-region.md) for remote Host references and the
+command path. On one node, the steady-state data path runs in the L3 Host
+process on both simulation and onboard platforms.
 Simulation uses POSIX shared memory. On hardware the Host imports the child’s
 payload and counter ranges through separate VMM shareable handles. It transfers
 payload bytes with ACL copies. Counter handles expose `notify`, `test`, and
@@ -135,6 +137,10 @@ checks determine descriptor validity.
 
 ## 3. Control Path
 
+A direct off-node L3-to-L2 pair uses
+[Region requests on the MPI command lane](direct-l2-region.md).
+The following import and delegation rules describe same-node storage.
+
 The lifecycle control path carries a delegated-region command over the worker
 mailbox or the ordered Direct MPI control lane. An A2/A3 TMR Direct MPI tree
 routes the command to the provider's L2 rank, including through an intermediate
@@ -143,7 +149,7 @@ and publishes the reply with its commit tag written last. Create returns the
 six-scalar L2 descriptor and Host-private mapping metadata. Release follows
 the L2 task drain and closure of the Host mappings.
 
-The Host consumer and L2 provider must be on the same node. In a multi-node MPI
+Importing a mapping requires the Host consumer and L2 provider on the same node. In a multi-node MPI
 job, a nested L3 can create a region for an L2 on that L3's node. The Host can
 access the imported Region while the L2 task is running.
 
@@ -388,7 +394,7 @@ the L3 Host orchestration code: runtime Host tensors, `bytes`, `bytearray`, and
 writable contiguous memoryviews for reads are valid according to the
 operation's read/write direction.
 
-On hardware, the L3 Host imports the child-owned payload range through its VMM
+On same-node hardware, the L3 Host imports the child-owned payload range through its VMM
 shareable handle and transfers payload bytes with `aclrtMemcpy`. Payload buffers must be
 ordinary contiguous L3 Host-accessible byte spans according to the operation's
 read/write direction.
@@ -438,6 +444,9 @@ If a provider enters release-only drain without a published region ID, the
 Host stops admitting work and retains the release path for all mappings.
 
 ## 9. Platform Support
+
+The entries below describe same-node primitives. For cross-host support and
+limits, see [Direct MPI Regions](direct-l2-region.md).
 
 - `a2a3sim`: full API and protocol support.
 - `a5sim`: full API and protocol support.

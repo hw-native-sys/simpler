@@ -58,6 +58,7 @@ public:
         uint32_t staging_limit = 0
     );
     std::optional<MpiDirectOutboundFrame> poll_outbound(double timeout_s);
+    std::vector<uint8_t> region_exchange(int32_t worker_id, const std::vector<uint8_t> &request, double timeout_s);
     void complete_outbound(uint64_t ticket);
     void deliver(int32_t source_rank, MpiDirectTag tag, const std::vector<uint8_t> &frame);
     void check_health(double timeout_s);
@@ -88,6 +89,9 @@ private:
         std::string comm_profile;
         uint32_t staging_limit{0};
         std::deque<std::vector<uint8_t>> replies;
+        uint64_t region_sequence{0};
+        bool region_pending{false};
+        std::optional<std::vector<uint8_t>> region_reply;
         std::unordered_map<uint64_t, StagingReceipt> staging_replies;
         // Staging receipts and promotions share the MPI reply tag but have separate consumers.
         uint64_t promotions_received{0};
@@ -100,6 +104,10 @@ private:
         bool accepts_cancel{false};
     };
 
+    void accept_staging_locked(Route &route, const remote_l3::DecodedFrame &decoded);
+    void route_reply_locked(
+        Route &route, MpiDirectTag tag, remote_l3::DecodedFrame &decoded, const std::vector<uint8_t> &frame
+    );
     void cancel_route(int32_t worker_id, const std::string &message);
     bool enqueue(
         int32_t worker_id, MpiDirectTag tag, const std::vector<uint8_t> &frame, double timeout_s,

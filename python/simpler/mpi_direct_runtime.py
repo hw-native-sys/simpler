@@ -82,6 +82,7 @@ class _CommandLoopOptions(TypedDict, total=False):
     forward_mapped_host: bool
     task_scope: Callable[[Any], contextlib.AbstractContextManager[Any]]
     poll_staging: bool
+    direct_regions: Any
     defer_early_launch: Callable[[int], bool]
     cleanup_errors: list[BaseException]
     task_completed: Callable[[], None] | None
@@ -652,6 +653,7 @@ class _ExecutorChannel:
         self._shutdown_frame: bytes | None = None
         self._failure = failure
         self._task_sequence = 0
+        self.region_service: Any = None
         self._queued_staging: deque[bytes] = deque()
         self._parent_progress = parent_progress
         self._session_timeout_s = session_timeout_s
@@ -725,6 +727,7 @@ class _ExecutorChannel:
         if header.frame_type in (
             FrameType.COMPLETION,
             FrameType.CONTROL_REPLY,
+            FrameType.REGION_REPLY,
             FrameType.TASK_STAGE_ACK,
             FrameType.TASK_PROGRESS,
         ):
@@ -757,13 +760,48 @@ class _ExecutorChannel:
             raise RuntimeError("invalid MPI peer cancellation")
         return decoded
 
+    def start_regions(self, worker) -> None:
+        from .region_mpi import RegionService  # noqa: PLC0415
+
+        worker._region_exports_sealed = True
+        self.region_service = RegionService(self._spec, worker._region_host_exports)
+
+    def has_regions(self) -> bool:
+        return self.region_service is not None and bool(self.region_service.owners)
+
+    def finish_regions(self, worker, errors) -> bool:
+        if self.region_service is None:
+            return True
+        if self.has_regions():
+            worker._abandoned_regions = self.region_service
+            errors.append(RuntimeError("unreleased MPI Regions"))
+            return False
+        self.region_service.views.clear()
+        worker._region_host_exports.clear()
+        return True
+
+    def _region_request(self, decoded, *, active: bool) -> bool:
+        from .remote_l3_protocol import FrameHeader, FrameType  # noqa: PLC0415
+
+        header = decoded.header
+        if header.frame_type != FrameType.REGION_REQUEST:
+            return False
+        if self.region_service is None or header.flags:
+            raise RuntimeError("invalid Direct L2 Region request")
+        payload = self.region_service.handle(header.sequence, decoded.payload, active=active)
+        reply = FrameHeader(FrameType.REGION_REPLY, self._session_id, self._spec.worker_id, header.sequence)
+        self.send_frame(reply, payload)
+        return True
+
     def _poll_command(self) -> bytes | None:
         with self._mpi_mu:
             received = _receive_frame(self._MPI, self._world, self._spec.parent_rank, COMMAND_REQUEST_TAG)
         if received is None:
             return None
         status, raw = received
-        self._decode_request(int(status.Get_tag()), raw)
+        decoded = self._decode_request(int(status.Get_tag()), raw)
+        if self._region_request(decoded, active=True):
+            return None
         return raw
 
     def defer_early_launch(self, token: int) -> bool:
@@ -884,7 +922,8 @@ class _ExecutorChannel:
                 activate()
             while not cancellation_received:
                 try:
-                    run.wait(timeout=0.0002 if stage_command is not None else 0.005)
+                    interactive = self.has_regions()
+                    run.wait(timeout=0.0002 if stage_command is not None or interactive else 0.005)
                     return
                 except TimeoutError:
                     if run._terminal is True:  # noqa: SLF001
@@ -910,6 +949,16 @@ class _ExecutorChannel:
             if self._health_error is not None:
                 raise _L2EndpointFailure("executor heartbeat failed") from self._health_error
             raise
+
+    def _consume_idle_command(self, decoded) -> bool:
+        from .remote_l3_protocol import FrameType  # noqa: PLC0415
+
+        if decoded.header.frame_type == FrameType.PEER_CANCEL:
+            if decoded.header.sequence > self._task_sequence:
+                raise RuntimeError("MPI peer cancellation did not name an admitted task")
+            # The device may have completed before the cancellation arrived.
+            return True
+        return self._region_request(decoded, active=False)
 
     def receive_frame(self) -> Frame:
         from .remote_l3_protocol import FrameType, decode_frame  # noqa: PLC0415
@@ -937,10 +986,7 @@ class _ExecutorChannel:
                 self.cancellation.accept_frame(decode_frame(frame), self._session_id, self._spec.worker_id)
                 continue
             decoded = self._decode_request(tag, frame)
-            if decoded.header.frame_type == FrameType.PEER_CANCEL:
-                if decoded.header.sequence > self._task_sequence:
-                    raise RuntimeError("MPI peer cancellation did not name an admitted task")
-                # The device may have completed before the cancellation arrived.
+            if self._consume_idle_command(decoded):
                 continue
             if decoded.header.frame_type in (FrameType.TASK, FrameType.TASK_ACTIVATE):
                 self._task_sequence = decoded.header.sequence
@@ -1241,10 +1287,10 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         ):
             failure.request(health_error if health_error is not None else exc)
 
+    kwargs: _CommandLoopOptions = {"cleanup_errors": cleanup_errors, "cancellation": cancellation}
     try:
         if spec.level == 3:
             worker._retired_forwarded_exports = {}
-        kwargs: _CommandLoopOptions = {"cleanup_errors": cleanup_errors, "cancellation": cancellation}
         if parent_progress is not None:
             kwargs["forward_mapped_host"] = True
             task_scope = getattr(hook_state, "task_scope", None)
@@ -1262,11 +1308,16 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
                 manifest["staging_grant"] = worker._mpi_staging_grant  # noqa: SLF001
                 kwargs["poll_staging"] = True
                 kwargs["defer_early_launch"] = channel.defer_early_launch
+            if not manifest["local_mpi_chip"]:
+                channel.start_regions(worker)
+                kwargs["direct_regions"] = channel.region_service
             kwargs["run_task"] = channel.run_l2_task
         _run_command_loop(channel, manifest, worker, inner_handles, dispatch_registry, **kwargs)
     except BaseException as exc:  # noqa: BLE001
         fatal_error = exc
         request_failure(exc)
+    if "direct_regions" in kwargs and not channel.finish_regions(worker, cleanup_errors):
+        fatal_error = _UnconfirmedExecutorDrain("MPI Region shutdown before confirmed release")
     failures = [cleanup_failure("command-loop buffer release", exc) for exc in cleanup_errors]
     if fatal_error is None:
         fatal_error = next((exc for exc in cleanup_errors if not isinstance(exc, Exception)), None)

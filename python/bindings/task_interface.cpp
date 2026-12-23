@@ -1347,6 +1347,7 @@ struct RegionVmmInspect {
 };
 
 struct RegionVmmAllocation {
+    uint64_t counter_view{0};
     int64_t superpod_id{-1};
     void *borrowed_context{nullptr};
     int device_id{-1};
@@ -1811,18 +1812,37 @@ bool region_vmm_run_cleanup_stage(
     return true;
 }
 
-void region_vmm_release(uint64_t handle, bool retry_safe_only = false) {
+// A Direct L2 service runs in the allocating process. Grant access on its own
+// mapping. IPC import and link selection apply only to a different process.
+std::optional<RegionHandle> region_vmm_owner_counter(uint64_t handle) {
     std::lock_guard<std::mutex> lk(region_vmm_mu());
-    auto it = g_region_vmm_allocations().find(handle);
-    if (it == g_region_vmm_allocations().end()) {
-        return;
+    auto &record = g_region_vmm_allocations().at(handle);
+    if (!record.mapped || !record.exported || record.release_once_done || record.borrowed_context ||
+        record.counter_view != 0 || record.va == nullptr) {
+        throw std::runtime_error("region counter requires a live, unclaimed owner mapping");
     }
-    RegionVmmAllocation &record = it->second;
-    record.first_cleanup_failure.clear();
-    if (retry_safe_only) {
-        record.local_cleanup_details.clear();
+    if (region_vmm_test_hooks().use_fake || !acl_api().try_vmm_set_host_access(record.va, record.mapping_bytes)) {
+        return std::nullopt;
     }
-    record.release_once_done = true;
+
+    // Only host_counter_addr is borrowed. The view owns no device mapping,
+    // address reservation or physical handle. The VMM ledger drains it below.
+    auto view = std::make_unique<RegionMapping>();
+    view->profile = RegionMappingProfile::OnboardVmm;
+    view->owner_token = "direct-l2-counter-" + std::to_string(handle);
+    view->mapping_bytes = record.mapping_bytes;
+    auto owner = import_region_mapping(std::move(view), [&](RegionMapping &mapping) {
+        mapping.host_counter_addr = reinterpret_cast<uint64_t>(record.va);
+    });
+    record.counter_view = owner.value();
+    return std::optional<RegionHandle>(std::move(owner));
+}
+
+void prepare_vmm_release(RegionVmmAllocation &record) {
+    if (record.counter_view != 0) {
+        close_region(record.counter_view);
+        record.counter_view = 0;
+    }
     try {
         if (record.borrowed_context != nullptr) {
             void *current = nullptr;
@@ -1836,6 +1856,21 @@ void region_vmm_release(uint64_t handle, bool retry_safe_only = false) {
         region_vmm_note_cleanup_failure(record, std::string("bind_device failed: ") + exc.what());
         throw std::runtime_error(record.first_cleanup_failure);
     }
+}
+
+void region_vmm_release(uint64_t handle, bool retry_safe_only = false) {
+    std::lock_guard<std::mutex> lk(region_vmm_mu());
+    auto it = g_region_vmm_allocations().find(handle);
+    if (it == g_region_vmm_allocations().end()) {
+        return;
+    }
+    RegionVmmAllocation &record = it->second;
+    record.first_cleanup_failure.clear();
+    if (retry_safe_only) {
+        record.local_cleanup_details.clear();
+    }
+    record.release_once_done = true;
+    prepare_vmm_release(record);
 
     bool unmap_ok = true;
     if (record.mapped) {
@@ -2108,9 +2143,9 @@ std::vector<std::string> region_vmm_issued_ops() {
     return region_vmm_test_hooks().issued_ops;
 }
 
-void region_vmm_test_use_fake_driver() {
+bool region_vmm_test_use_fake_driver(bool enabled) {
     std::lock_guard<std::mutex> lk(region_vmm_mu());
-    region_vmm_test_hooks().use_fake = true;
+    return std::exchange(region_vmm_test_hooks().use_fake, enabled);
 }
 
 void region_vmm_test_reset_hooks() {
@@ -5983,101 +6018,60 @@ NB_MODULE(_task_interface, m) {
         nb::call_guard<nb::gil_scoped_release>(), "Poll one L3 Host-side L3-L2 signal counter until match or timeout."
     );
     m.def(
-        "_region_vmm_granularity",
-        [](int device_id) -> uint64_t {
-            return region_vmm_query_granularity(device_id);
-        },
-        nb::arg("device_id"), nb::call_guard<nb::gil_scoped_release>(),
-        "Provider/consumer runtime VMM granularity for one device."
+        "_region_vmm_granularity", &region_vmm_query_granularity, nb::arg("device_id"),
+        nb::call_guard<nb::gil_scoped_release>(), "Provider/consumer runtime VMM granularity for one device."
     );
     m.def(
-        "_region_vmm_begin",
-        [](int device_id) -> uint64_t {
-            return region_vmm_begin(device_id);
-        },
-        nb::arg("device_id"), nb::call_guard<nb::gil_scoped_release>(),
+        "_region_vmm_begin", &region_vmm_begin, nb::arg("device_id"), nb::call_guard<nb::gil_scoped_release>(),
         "Insert an empty native VMM owner record with no physical side effect."
     );
     m.def(
-        "_region_vmm_allocate_export",
-        [](uint64_t handle, uint64_t logical_bytes) -> RegionVmmExport {
-            return region_vmm_allocate_export(handle, logical_bytes);
-        },
-        nb::arg("handle"), nb::arg("logical_bytes"), nb::call_guard<nb::gil_scoped_release>(),
+        "_region_vmm_allocate_export", &region_vmm_allocate_export, nb::arg("handle"), nb::arg("logical_bytes"),
+        nb::call_guard<nb::gil_scoped_release>(),
         "Physically allocate, map, and export one native VMM record without rollback."
     );
     m.def(
-        "_region_vmm_release",
-        [](uint64_t handle, bool retry_safe_only) {
-            region_vmm_release(handle, retry_safe_only);
-        },
-        nb::arg("handle"), nb::arg("retry_safe_only") = false, nb::call_guard<nb::gil_scoped_release>(),
+        "_region_vmm_owner_counter", &region_vmm_owner_counter, nb::arg("handle"),
+        nb::call_guard<nb::gil_scoped_release>(),
+        "Borrow a Host counter view until owner release, or return None for ACL copies."
+    );
+    m.def(
+        "_region_vmm_release", &region_vmm_release, nb::arg("handle"), nb::arg("retry_safe_only") = false,
+        nb::call_guard<nb::gil_scoped_release>(),
         "Make one dependency-aware cleanup pass and delete the record only after complete success."
     );
     m.def(
-        "_region_vmm_zero_bytes",
-        [](uint64_t handle, uint64_t offset, uint64_t nbytes) {
-            region_vmm_zero_range(handle, offset, nbytes);
-        },
-        nb::arg("handle"), nb::arg("offset"), nb::arg("nbytes"), nb::call_guard<nb::gil_scoped_release>(),
-        "Zero a mapped native VMM byte range."
+        "_region_vmm_zero_bytes", &region_vmm_zero_range, nb::arg("handle"), nb::arg("offset"), nb::arg("nbytes"),
+        nb::call_guard<nb::gil_scoped_release>(), "Zero a mapped native VMM byte range."
+    );
+    m.def("_region_vmm_inspect", &region_vmm_inspect, nb::arg("handle"), "Inspect one native VMM ledger record.");
+    m.def(
+        "_region_vmm_test_use_fake_driver", &region_vmm_test_use_fake_driver, nb::arg("enabled") = true,
+        "Select the in-process fake VMM driver and return the previous selection."
     );
     m.def(
-        "_region_vmm_inspect",
-        [](uint64_t handle) -> RegionVmmInspect {
-            return region_vmm_inspect(handle);
-        },
-        nb::arg("handle"), "Inspect one native VMM ledger record."
-    );
-    m.def(
-        "_region_vmm_test_use_fake_driver",
-        []() {
-            region_vmm_test_use_fake_driver();
-        },
-        "Route native VMM physical calls through the in-process fake driver."
-    );
-    m.def(
-        "_region_vmm_test_reset_hooks",
-        []() {
-            region_vmm_test_reset_hooks();
-        },
+        "_region_vmm_test_reset_hooks", &region_vmm_test_reset_hooks,
         "Clear native VMM fail-injection and issued-op logs without dropping live records."
     );
     m.def(
-        "_region_vmm_test_fail_stage",
-        [](const std::string &stage, const std::string &when) {
-            region_vmm_test_fail_stage(stage, when);
-        },
-        nb::arg("stage"), nb::arg("when"),
+        "_region_vmm_test_fail_stage", &region_vmm_test_fail_stage, nb::arg("stage"), nb::arg("when"),
         "Fail one native VMM stage before issue, after commit, or in the fake driver."
     );
     m.def(
-        "_region_vmm_test_set_unmap_already_gone",
-        []() {
-            region_vmm_test_set_unmap_already_gone();
-        },
+        "_region_vmm_test_set_unmap_already_gone", &region_vmm_test_set_unmap_already_gone,
         "Make the next fake unmap report a backend-defined already-gone outcome."
     );
     m.def(
-        "_region_vmm_test_issued_ops",
-        []() -> std::vector<std::string> {
-            return region_vmm_issued_ops();
-        },
+        "_region_vmm_test_issued_ops", &region_vmm_issued_ops,
         "Return native VMM driver operations issued since the last hook reset."
     );
     m.def(
-        "_region_vmm_test_live_handles",
-        []() -> std::vector<uint64_t> {
-            return region_vmm_live_handles();
-        },
+        "_region_vmm_test_live_handles", &region_vmm_live_handles,
         "Return currently retained native VMM registry handles."
     );
     m.def(
-        "_region_vmm_test_fake_bytes",
-        [](uint64_t handle) -> std::vector<uint8_t> {
-            return region_vmm_test_fake_bytes(handle);
-        },
-        nb::arg("handle"), "Return fake-driver VA backing bytes for one native VMM record."
+        "_region_vmm_test_fake_bytes", &region_vmm_test_fake_bytes, nb::arg("handle"),
+        "Return fake-driver VA backing bytes for one native VMM record."
     );
     bind_worker(m);
 }

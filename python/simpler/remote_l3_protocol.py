@@ -98,6 +98,8 @@ class FrameType(enum.IntEnum):
     TASK_PREPARE = 15
     TASK_PROGRESS = 16
     TASK_IMPORT_FD = 17
+    REGION_REQUEST = 18
+    REGION_REPLY = 19
     TASK_ACTIVATE = 9
     TASK_CANCEL = 10
 

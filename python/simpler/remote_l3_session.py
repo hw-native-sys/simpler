@@ -1270,6 +1270,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     forward_mapped_host: bool = False,
     task_scope: Callable[[TaskArgs], contextlib.AbstractContextManager[Any]] | None = None,
     poll_staging: bool = False,
+    direct_regions: Any = None,
     defer_early_launch: Callable[[int], bool] | None = None,
 ) -> None:
     """Collect release errors separately when the caller supplies a cleanup ledger.
@@ -1297,6 +1298,9 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     session_owner_instance_id = mint_owner_instance_id()
     global_comm_inits: dict[str, Any] = {}
     regions = _DelegatedRegions()
+
+    def has_regions() -> bool:
+        return regions.holds_resources or bool(direct_regions and direct_regions.owners)
 
     def unregister_inner(kind: CallableKind, digest: bytes) -> None:
         key = (kind, digest)
@@ -1391,6 +1395,9 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         if staging_grant < 1:
             raise ValueError("MPI L2 staging requires a positive grant")
     staged: dict[int, _PreparedTask | Exception] = {}
+    if direct_regions is not None:
+        # A successor may already be running before ordered TASK_ACTIVATE.
+        direct_regions.staged_tokens = staged.keys()
     trace_staging = inner_worker.level == 2 and os.environ.get("SIMPLER_MPI_L2_TRACE") == "1"
 
     def trace_task(event: str, token: int, **fields: object) -> None:
@@ -1648,7 +1655,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     ) -> bytes:
         header = frame.header
         code = 1
-        if inner_worker.level == 2 and task_admission_closed and regions.holds_resources:
+        if inner_worker.level == 2 and task_admission_closed and has_regions():
             code = L2_DRAINING
         elif inner_worker.level == 3 and parent_task is not None and parent_task.l2_draining:
             code = L3_CHILD_DRAINING
@@ -2468,13 +2475,16 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             inner_worker._global_node_domains  # noqa: SLF001
                             or inner_worker._mpi_native_contexts  # noqa: SLF001
                             or inner_worker._buffer_exports  # noqa: SLF001
-                            or regions.holds_resources
+                            or has_regions()
                             or any(entry.export_leases for entry in buffers.values())
                         ):
                             # Keep the release path open until the caller drops its mappings.
                             # A failed runtime may still reference the staged tensors.
                             stage.retained = bool(stage.views)
                             task_admission_closed = True
+                            if direct_regions is not None:
+                                direct_regions.draining = True
+                                direct_regions.release_blocked = not staging_drained
                             terminate_endpoint = False
                         else:
                             if before_fatal_close is not None:

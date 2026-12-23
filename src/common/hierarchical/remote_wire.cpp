@@ -117,27 +117,8 @@ void validate_access_flags(uint32_t flags, const char *field_name) {
 }
 
 bool valid_frame_type(uint32_t v) {
-    switch (static_cast<FrameType>(v)) {
-    case FrameType::HELLO:
-    case FrameType::TASK:
-    case FrameType::CONTROL:
-    case FrameType::CONTROL_REPLY:
-    case FrameType::COMPLETION:
-    case FrameType::HEALTH:
-    case FrameType::SHUTDOWN:
-    case FrameType::CANCEL_TASK:
-    case FrameType::PEER_CANCEL:
-    case FrameType::TASK_STAGE:
-    case FrameType::TASK_STAGE_ACK:
-    case FrameType::TASK_PROGRESS:
-    case FrameType::TASK_LAUNCH:
-    case FrameType::TASK_PREPARE:
-    case FrameType::TASK_IMPORT_FD:
-    case FrameType::TASK_ACTIVATE:
-    case FrameType::TASK_CANCEL:
-        return true;
-    }
-    return false;
+    // The SLR3 frame discriminants form a contiguous range.
+    return v >= static_cast<uint32_t>(FrameType::HELLO) && v <= static_cast<uint32_t>(FrameType::REGION_REPLY);
 }
 
 bool valid_control_name(uint32_t v) {

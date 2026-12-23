@@ -46,7 +46,7 @@
 
 #include "chip_run_lane.h"
 #include "ring.h"
-#include "mpi_direct_transport.h"
+#include "mpi_direct_bind.h"
 #include "orchestrator.h"
 #include "types.h"
 #include "worker.h"
@@ -314,73 +314,7 @@ inline void bind_worker(nb::module_ &m) {
     m.attr("_REMOTE_DEVICE_LEASE_RETRY") = remote_l3::DEVICE_LEASE_RETRY;
     m.attr("_REMOTE_FRAME_HEADER_BYTES") = remote_l3::FRAME_HEADER_BYTES;
     m.attr("_REMOTE_MAX_FRAME_PAYLOAD_BYTES") = remote_l3::MAX_FRAME_PAYLOAD_BYTES;
-    nb::enum_<MpiDirectTag>(m, "_MpiDirectTag")
-        .value("COMMAND_REQUEST", MpiDirectTag::COMMAND_REQUEST)
-        .value("COMMAND_REPLY", MpiDirectTag::COMMAND_REPLY)
-        .value("HEALTH", MpiDirectTag::HEALTH)
-        .value("LIFECYCLE", MpiDirectTag::LIFECYCLE);
-
-    nb::class_<MpiDirectTransportHub>(m, "_MpiDirectTransportHub")
-        .def(nb::init<size_t>(), nb::arg("max_pending_frame_bytes"))
-        .def(
-            "register_route", &MpiDirectTransportHub::register_route, nb::arg("worker_id"), nb::arg("mpi_rank"),
-            nb::arg("session_id"), nb::arg("comm_profile"), nb::arg("staging_limit") = 0
-        )
-        .def(
-            "poll_outbound",
-            [](MpiDirectTransportHub &self, double timeout_s) -> nb::object {
-                std::optional<MpiDirectOutboundFrame> result;
-                {
-                    nb::gil_scoped_release release;
-                    result = self.poll_outbound(timeout_s);
-                }
-                if (!result.has_value()) return nb::none();
-                const auto &frame = result->frame;
-                return nb::make_tuple(
-                    result->ticket, result->target_rank, result->tag,
-                    nb::bytes(reinterpret_cast<const char *>(frame.data()), frame.size())
-                );
-            },
-            nb::arg("timeout_s") = 0.0
-        )
-        .def(
-            "complete_outbound", &MpiDirectTransportHub::complete_outbound, nb::arg("ticket"),
-            nb::call_guard<nb::gil_scoped_release>()
-        )
-        .def(
-            "deliver",
-            [](MpiDirectTransportHub &self, int32_t source_rank, int32_t raw_tag, nb::bytes frame) {
-                if (raw_tag < static_cast<int32_t>(MpiDirectTag::COMMAND_REQUEST) ||
-                    raw_tag > static_cast<int32_t>(MpiDirectTag::LIFECYCLE)) {
-                    throw std::invalid_argument("MPI direct tag is outside the fixed transport lanes");
-                }
-                const auto *begin = reinterpret_cast<const uint8_t *>(frame.c_str());
-                std::vector<uint8_t> native_frame(begin, begin + frame.size());
-                {
-                    nb::gil_scoped_release release;
-                    self.deliver(source_rank, static_cast<MpiDirectTag>(raw_tag), native_frame);
-                }
-            },
-            nb::arg("source_rank"), nb::arg("tag"), nb::arg("frame")
-        )
-        .def("fail", &MpiDirectTransportHub::fail, nb::arg("message"))
-        .def(
-            "check_health", &MpiDirectTransportHub::check_health, nb::arg("timeout_s"),
-            nb::call_guard<nb::gil_scoped_release>()
-        )
-        .def("close", &MpiDirectTransportHub::close)
-        .def(
-            "session_snapshot",
-            [](const MpiDirectTransportHub &self) {
-                auto snapshot = self.session_snapshot();
-                return nb::make_tuple(snapshot.closed, snapshot.terminal_error, snapshot.unavailable_workers);
-            }
-        )
-        .def_prop_ro("staging_grant", &MpiDirectTransportHub::staging_grant)
-        .def_prop_ro("pending_frame_bytes", &MpiDirectTransportHub::pending_frame_bytes)
-        .def_prop_ro("terminal", &MpiDirectTransportHub::terminal)
-        .def_prop_ro("all_routes_shutdown", &MpiDirectTransportHub::all_routes_shutdown)
-        .def_prop_ro("terminal_error", &MpiDirectTransportHub::terminal_error);
+    bind_mpi_direct_hub(m);
 
 #ifdef SIMPLER_NATIVE_MPI
     nb::class_<MpiDirectProgress>(m, "_MpiDirectProgress")
