@@ -39,7 +39,6 @@ private:
     bool launched{false};
     bool drain_proved{false};
     bool no_submission{false};
-    bool copyback_returned{false};
     bool bindings_released{false};
     bool context_destroyed{false};
 };
@@ -207,12 +206,10 @@ public:
         DrainProvedComplete = 2,
         /** This run never reached the device, so it has no device consumer. */
         NoDeviceSubmission = 3,
-        /** The copy-back consumer returned; no copy-back reader remains. */
-        CopybackReturned = 4,
         /** This run's bindings were released successfully. */
-        BindingsReleased = 5,
+        BindingsReleased = 4,
         /** The run context is gone: no further fact about it can arrive. */
-        ContextDestroyed = 6,
+        ContextDestroyed = 5,
     };
 
     using Run = std::shared_ptr<WorkspaceRun>;
@@ -585,24 +582,12 @@ public:
         }
     }
 
-    /** A completed execution returns scratch and inputs. Host output readers remain. */
-    bool retire_execution(const Run &run) {
-        std::scoped_lock lk(mu_);
-        if (!enabled_) return true;
-        if (!run || !run->drain_proved) return false;
-        for (Block &block : blocks_) {
-            if (block.region.domain != Domain::HostStaging) drop_ref(block, run);
-        }
-        return true;
-    }
-
     /**
      * Record one fact about a run, and retire the run when its facts are
      * complete.
      *
-     * Retirement needs the device side settled — either a drain that returned
-     * success or the ownership fact that nothing was ever submitted — together
-     * with the copy-back consumer having returned and the bindings released.
+     * Scratch, inputs and outputs retire together after bindings are released
+     * and either the drain succeeded or nothing was submitted.
      * A context destroyed before that quarantines whatever the run still
      * references, because no further fact can arrive.
      */
@@ -622,9 +607,6 @@ public:
             break;
         case RunFact::NoDeviceSubmission:
             r.no_submission = true;
-            break;
-        case RunFact::CopybackReturned:
-            r.copyback_returned = true;
             break;
         case RunFact::BindingsReleased:
             r.bindings_released = true;
@@ -656,11 +638,9 @@ public:
      * Runs that still reference a block and whose completion a caller can
      * still establish.
      *
-     * Any run holding a reference counts while its context exists: one that has
-     * only prepared, one executing, and one whose device work is done but whose
-     * copy-back or bindings have not reported. All three are resolvable the
-     * same way — finalize that run and close again — and a prior drain attempt
-     * is not proof its host consumers are gone.
+     * This includes prepared runs, executing runs and completed runs that
+     * still hold bindings. In all three cases the caller can finalize the
+     * run and try closing again.
      *
      * A destroyed context is the one thing that stops counting: no further fact
      * about that run can arrive, so its blocks are quarantined instead. Which
@@ -1022,7 +1002,7 @@ private:
     }
 
     static bool retired(const WorkspaceRun &r) {
-        return (r.drain_proved || (r.no_submission && !r.launched)) && r.copyback_returned && r.bindings_released;
+        return (r.drain_proved || (r.no_submission && !r.launched)) && r.bindings_released;
     }
 
     static bool finished(const Run &run) { return run && (run->context_destroyed || retired(*run)); }

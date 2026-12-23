@@ -96,24 +96,20 @@ So a run gets a boundary of its own.
 
 ## Direct L2 execution completion and result delivery
 
-A direct L2 call can physically retire and return its execution slot before
-result observation. Its native carrier, original streams, Program IO and error
-attribution remain owned until explicit wait/finalize or owner close.
-`RunHandle.done()` caches that call's execution completion or terminal error;
-it does not observe SDK success or deliver Program outputs. A later explicit
-wait can still observe subsequent work queued on shared streams. On A2/A3 and A5,
-Program early enqueue leases an exclusive pair through result observation.
+A direct L2 call can return its execution slot before result observation.
+Its native carrier, original streams, error attribution and caller buffer
+borrows remain live through wait/finalize or owner close. An L2
+`RunHandle.done` query can drive physical retirement and cache completion or
+a terminal error. The caller still needs a successful wait before consuming
+[Program Host outputs](../execution-model.md#program-host-outputs). A later
+explicit wait can observe subsequent work queued on shared streams. On
+A2/A3 and A5, Program early enqueue leases an exclusive pair through result
+observation.
 
-The current admission capacity bounds new leases. A retired call
-can still hold its carrier and staging until the caller collects its result.
-The retained set can grow with the number of outstanding results.
-Program staging pressure triggers the typed resource wait, which delivers
-an older completed call to free its backing; a caller-owned-IO workload reaches
-no such pressure, so `ChipWorker.unobserved_completed_run_count` and its
-`..._high_water` peak are what make the retained set visible before it becomes
-a footprint surprise. Both count what this worker has *recorded* as complete —
-a call whose device work has finished stays uncounted until a poll or wait
-records it — so they are a lower bound, not a device measurement.
+The pipeline grant bounds active executions. Outstanding results can retain
+more carriers than that grant. `ChipWorker.unobserved_completed_run_count`
+counts completions already recorded by a poll or wait, and
+`unobserved_completed_run_high_water` tracks the largest sampled count.
 
 Hierarchical L3 endpoints publish physical completion separately from semantic
 terminal results. Each member's physical END returns its endpoint lane credit;
@@ -153,16 +149,12 @@ SDK result and a retired predecessor keeps its own physical completion proof.
 Shutdown joins the recovery worker and settles outstanding watches before
 releasing the device monitor.
 
-A still-unobserved call that the lane already rejects does not publish Program
-HOST outputs during finalization. The internal finalization operation receives
-that delivery decision before copyback, while retaining the call's actual native
-observation and mandatory cleanup. An earlier lane error does not turn a later
-native zero into a fabricated SDK error. A result already confirmed and delivered
-stays cached; caller DEVICE writes cannot be rolled back by this host decision.
+A lane error can reject a result even after the device has written the
+output and the run's own SDK observation succeeds. Preserve both the original
+observation and the lane error. Finalization still drains and releases the
+run. Failed outputs are unspecified. A previously confirmed result stays
+cached. Kernel calls have no implicit tensor transfers.
 
-The strong observer and Program copyback remain the native call's existing
-wait/finalize path. Kernel calls gain no implicit tensor transfers. Physical
-completion does not replace strong error observation or Program output delivery.
 A host wait deadline and the configured RTS stream-synchronization budget are
 separate limits; this host protocol does not change either timeout budget.
 
@@ -214,8 +206,8 @@ For a joinable Program invocation with no caller stream, A2/A3 and A5 lease
 an exclusive AICPU/AICore pair at launch. A physical END releases the execution
 slot but the retained call keeps its streams until result observation and cleanup.
 For example, while N+1 is running, `result(N)` synchronizes both streams of N,
-including SDK errors reported after physical completion. It can deliver N's
-outputs without waiting for N+1 to finish. The successor's AICPU stream waits
+including SDK errors reported after physical completion. It can confirm N's
+result without waiting for N+1 to finish. The successor's AICPU stream waits
 for the predecessor's whole-operator event. The CPU-to-Core fork propagates
 that ordering to the successor's AICore stream. Both kernels stay ordered.
 The SDK stream synchronization still determines success.
@@ -229,10 +221,60 @@ destruction and reset abandonment cover every owned pair. Kernel, caller-stream 
 non-joinable paths retain their existing stream contract. A device-wide fault
 can still affect every outstanding run.
 
+### Program Host output transfers
+
+On A2/A3 and A5, the callable direction selects the `HOST/H2D` outputs.
+With pinned staging, the AICPU stream waits for its own AICore
+completion and queues asynchronous D2H into pinned Host storage before
+recording its completion event. The event covers the last device read of
+the output and the last DMA write to the pinned destination. The transfer
+only applies to staged outputs. `HOST/NONE` and `MAP` use their backing
+directly and have no implicit D2H.
+
+```text
+AICore      kernel -> record CoreDone
+AICPU       kernel -> wait CoreDone -> output D2H -> record CpuDone
+Host        prove physical completion -> copy to borrowed outputs -> return slot
+```
+
+The runner reuses pinned transfer storage per execution slot. This keeps
+DMA independent of the caller's choice of Host allocator. Before submission
+the runner reserves space for the outputs using the device staging alignment.
+Adjacent slices share a DMA transfer even when the binder placed them in a
+different order. Retirement copies only the tensor bytes to the caller in
+argument order.
+
+A growing buffer can fit the pinned memory budget on its own even when the
+old and new buffers cannot coexist. A cached output can also leave too little
+space for a later run's execution gate, URMA drain report or launch metadata.
+If one of these required allocations or the output reservation runs out of
+pinned memory, the runner reclaims idle transfer buffers. An input checkout
+or an outstanding DMA reference protects its buffer. The runner retries only
+the failed allocation, once, if it freed storage. It never repeats preparation,
+queue acquisition or stream submission to recover memory.
+
+A required allocation that still fails stops preparation. For an output
+reservation that still lacks space, the runner selects direct D2H before
+submission. It waits for physical completion, then copies each output
+synchronously from the bound device slice before releasing the bindings.
+A transfer error fails the result. An enqueue error never switches a run
+that has already started to direct D2H.
+
+Polling, blocking progress and direct finalization share this retirement
+step. When the execution gate reports cancellation, the producer skipped
+the computation. The runner waits for any queued DMA and releases staging
+without copying stale data into the caller's buffers. This does not promise
+unchanged outputs for other failures.
+
+The caller's output remains borrowed through finalization, even when the
+copy has completed. A timeout or partial launch without last-use proof
+leaves the affected storage live. A completion event alone cannot establish
+a successful result.
+
 ## Borrowed caller ordering
 
 The caller orders its own device input writes before the native launch and may
-queue output consumers immediately after that launch returns successfully.
+queue device consumers immediately after that launch returns successfully.
 `simpler_launch_run_on_stream(ctx, run, caller, predecessor)` uses the existing
 prepare/launch/poll/wait/finalize transaction; `predecessor` is null for ordinary
 launch, or names the same joined-launch predecessor as `simpler_launch_run_joined`.
@@ -251,7 +293,7 @@ cannot certify that later host cleanup succeeded, and no asynchronous callback
 or private success verdict is substituted for those lifecycle results.
 
 ```text
-caller/AICPU: prior work -> metadata/descriptor H2D -> record Fork -> kernel -> wait CoreDone -> record CpuDone -> record Tail -> later work
+caller/AICPU: prior work -> metadata/descriptor H2D -> record Fork -> kernel -> wait CoreDone -> [output D2H] -> record CpuDone -> record Tail -> later work
 AICore:                                            wait Fork -> kernel -> record CoreDone
 ```
 
@@ -264,15 +306,12 @@ A controlled AICPU failure is therefore on the caller stream itself. Completion
 events and nonblocking queries are not error verdicts; the caller observes the
 RTS execution error through stream synchronization.
 
-Ordinary physical progress and slot refill use only own boundary and
-queued-wait-consumption proofs. They perform no private-result D2H, whole-stream
-synchronize, semantic result observation, or Program tensor copyback. The
-execution-only `wait_run_completion` follows the same result-observation boundary.
-When retained resource capacity is exhausted, blocking lane progress can instead
-observe and finalize an older completed call, including its required Program
-copyback, to release that call's host staging. The pipeline grant bounds active
-execution, not caller-owned unresolved observations: memory grows with outstanding
-handles until wait/finalize/close, and prelaunch carrier allocation can refuse.
+Ordinary physical progress and slot refill use the run's own boundaries and
+queued-wait-consumption proofs. They can finish copying Program outputs to
+borrowed Host ranges without a private-result read or whole-stream synchronization.
+The internal `wait_run_completion` follows the same rule. Neither operation
+observes SDK success. Blocking admission may need to observe an older
+completed call to release retained resources.
 Explicit native wait/finalize observes
 the original bound streams once and caches its result. That observation is
 stream-wide: later caller work can affect its latency or returned RTS error.
@@ -360,8 +399,8 @@ successor can wait in the lane until it becomes eligible.
 
 The stream is recorded on that run, including a declined join's ordinary-launch
 fallback. Poll/wait/finalize and argument borrows remain the lane's existing
-lifecycle. Caller ordering covers device work; Program host output copy-back
-still requires run completion/finalization. The public `Worker.submit` exposes
+lifecycle. Caller ordering covers device work. Callers must wait for a
+successful result before reading Program Host outputs. The public `Worker.submit` exposes
 this argument on direct L2 and supports borrowed RTS initialization.
 
 `ChipWorker::init` / internal `_ChipWorker.init` can select a borrowed,
@@ -578,10 +617,10 @@ Its normal path performs no private-result read, including resident HBG. On an
 RTS error it may read the call's retained record for error detail; HBG uses that
 record's signed scalar instead of a shared scheduler header that a successor may
 have reset. Diagnostic codes and failed diagnostic transfers do not replace the
-stream observer's verdict. Program outputs still require their own successful
-D2H after the strong observer. A5 resident target qualification remains a
-separate delivery requirement; CPU return-path tests do not establish RTS
-propagation on hardware.
+stream observer's verdict. Successful Program results require both a
+successful SDK observation and completion of all required output transfers.
+A5 resident target qualification still requires evidence of RTS propagation
+on hardware.
 
 Physical retirement is separate: poll queries own completion and actual wait
 consumption, and the internal `simpler_wait_run_completion` blocks on those
@@ -591,18 +630,20 @@ to retire the named stream-pair owner. A lock timeout retains the execution for
 a later attempt. Its stream lease and slot remain held through diagnostics.
 The active execution retains its own proof of stream-owner retirement so a
 later poll can resume cleanup even after a joined run retires on the pair.
-Neither operation synchronizes the whole streams or consumes a semantic result.
+Neither operation invokes the whole-stream observer or consumes its result.
+Only the completion query in `simpler_poll_run` is nonblocking. When the run
+is ready, the polling thread can perform the Host copy, including synchronous
+D2H if pinned storage ran out. Use `simpler_query_run_completion` to check
+the completion boundary without retiring the run.
 An event/observer error without independent stop proof retains unknown debt.
 
 A live call keeps its opaque carrier and original stream handles through explicit
-observation. Kernel and input-only calls release their large host Runtime and
-bindings after physical last use. Calls with pending host outputs retain their
-accepted arguments, bound entry arguments and original `HostStaging` backing
-until copyback. Execution `ExecScratch` references end after device and diagnostic readers stop. Detaching
-the slot's staging alias frees no memory. The next call obtains backing through
-the same workspace allocator and budget. Live-call facts remain until their IO
-and bindings end; they are not an automatic result cache or a new depth quota.
-Ordinary finalized carriers and idle result allocations remain reusable.
+observation. Execution scratch and tensor staging remain protected through
+their last device, transfer and diagnostic uses. Once retirement has finished
+the Host copy, collecting a result does not require its original device
+output staging. The next call obtains backing through the same workspace
+allocator and budget. Ordinary finalized carriers and idle result allocations
+remain reusable.
 
 For diagnostics, `ChipWorker.runtime_buffer_addr(run)` reads the carrier of that
 native run under the worker lock. A submitted `ChipRun` queries its own native
@@ -614,9 +655,8 @@ being finalized while dereferencing its address.
 For direct L2 calls, `RunHandle.done` reports own execution completion or an
 already cached terminal failure. A known true value stays true while a later
 explicit observer waits, so it does not promise an immediately nonblocking
-`wait`. It neither delivers Program outputs nor proves physical
-reclamation is safe on a failed/abandoned host future. Program host-readable
-publication follows explicit observation and successful required tensor copyback.
+`wait`. A true value alone does not authorize reading Program outputs or
+reclaiming storage after a failed or abandoned Host future.
 Hierarchical L3 `done` remains result-terminal rather than this L2 physical-progress query.
 The chip child is the single owner of mailbox admission and native lane progress.
 A parent's observation request is sticky, not a command to block the child:
@@ -630,10 +670,9 @@ pending operation's budget. At expiry, the runtime queries the actual Event
 wait verdict with a bounded positive SDK wait; it does not fabricate an SDK
 error or assert physical END. Ordinary pending progress is nonblocking.
 When observation fails, the lane retains the runtime error, poisons admission
-and enters the existing native error/finalization path without Program output
-delivery. Failed cleanup retains its native ownership.
-Physical END returns execution credit; the strong observer still establishes
-the semantic result and completes required output delivery before terminal publication.
+and enters native finalization. Failed cleanup retains its native ownership.
+Physical END returns execution credit. The strong observer still checks the
+semantic result before terminal publication.
 The hierarchical Program child calls `ChipRun._raise_if_failed()` before sending
 its completion message; that result-delivery step can synchronize streams. It is
 separate from native physical progress and is not a Kernel progression gate.
@@ -843,11 +882,11 @@ freed on an unproven path and nothing is re-executed.
 
 A successor waits on its actual CPU stream for the predecessor's whole-operator
 boundary before publication or any shared-state reuse. That boundary already
-covers both predecessor kernels. The successor's publication fork then carries
-this ordering to its Core stream:
+covers both predecessor kernels and any queued Program output D2H. The
+successor's publication fork carries this ordering to its Core stream.
 
 ```text
-predecessor CPU: kernel -> wait own CoreDone -> record WholeDone
+predecessor CPU: kernel -> wait own CoreDone -> [output D2H] -> record WholeDone
 successor CPU:  wait WholeDone -> record proof -> publication -> Fork -> kernel
 successor Core:                                               wait Fork -> kernel
 ```

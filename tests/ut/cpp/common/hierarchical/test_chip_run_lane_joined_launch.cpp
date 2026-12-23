@@ -123,7 +123,7 @@ int wait_run_completion(void *, void *runtime) {
     return 0;
 }
 
-int finalize_run(void *, void *runtime, int) {
+int finalize_run(void *, void *runtime, char *, size_t) {
     g_events.push_back("finalize" + std::to_string(slot_of(runtime)));
     return g_finalize_rc;
 }
@@ -664,8 +664,8 @@ TEST(ChipRunLaneJoinedLaunchTest, UnstartedSuccessorReleasesOnlyItsBorrowAndRetr
     int caller;
     ChipRun first = lane.submit(1, device_args(), CallConfig{}, nullptr, 0, &caller);
     g_joined_rc = -777;
-    worker.finalize_run_fn_ = [](void *ctx, void *runtime, int deliver_outputs) {
-        const int rc = finalize_run(ctx, runtime, deliver_outputs);
+    worker.finalize_run_fn_ = [](void *ctx, void *runtime, char *detail, size_t capacity) {
+        const int rc = finalize_run(ctx, runtime, detail, capacity);
         if (rc == 0 && slot_of(runtime) == 1) publish_released_preparation(runtime, ctx);
         return rc;
     };
@@ -1408,8 +1408,7 @@ TEST(ChipRunLaneJoinedLaunchTest, AJoinedSuccessorIsNotReportedFinishedAheadOfIt
     // The device cannot finish the successor first — it waits on the
     // predecessor's whole-operator boundary — so a poll that says otherwise is
     // answering about the wrong run. The lane drives the front first and
-    // refuses to finalize out of order, which is what keeps one run's
-    // copy-back and errors from being charged to the other.
+    // refuses to finalize out of order, preserving each run's own result.
     g_complete[1] = true;
     EXPECT_FALSE(second.done());
     EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "joined1behind0"}));
@@ -1501,9 +1500,9 @@ struct CalendarQuotaBackend : scheduler_notification_test::Fixture {
             backend.launches.push_back(backend.run_ids.at(runtime));
             return launch_run(ctx, runtime);
         };
-        worker.finalize_run_fn_ = [](void *ctx, void *runtime, int status) {
+        worker.finalize_run_fn_ = [](void *ctx, void *runtime, char *detail, size_t capacity) {
             static_cast<CalendarQuotaBackend *>(ctx)->leases.erase(runtime);
-            return finalize_run(ctx, runtime, status);
+            return finalize_run(ctx, runtime, detail, capacity);
         };
     }
 };
@@ -3016,7 +3015,7 @@ TEST_F(ChipWorkerDomainOwnersTest, DirectRunRetainedAfterUrmaDrainFailureIsIrrec
     worker.wait_run_fn_ = [](void *, void *) -> int {
         return SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED;
     };
-    worker.finalize_run_fn_ = [](void *, void *, int) -> int {
+    worker.finalize_run_fn_ = [](void *, void *, char *, size_t) -> int {
         return SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED;
     };
     const auto entry = launched_run(404);
@@ -3043,7 +3042,7 @@ TEST_F(ChipWorkerDomainOwnersTest, DirectRunRetainedWithSdkFirstErrorBlocksDomai
     worker.wait_run_fn_ = [](void *, void *) -> int {
         return -4371;
     };
-    worker.finalize_run_fn_ = [](void *, void *storage, int) -> int {
+    worker.finalize_run_fn_ = [](void *, void *storage, char *, size_t) -> int {
         std::memcpy(storage, &kNativeRunContextRetainedMagic, sizeof(kNativeRunContextRetainedMagic));
         return -4371;
     };
@@ -3076,7 +3075,7 @@ TEST_F(ChipWorkerDomainOwnersTest, DirectRunContextRefusalRemainsRetryable) {
     worker.wait_run_fn_ = [](void *, void *) -> int {
         return 0;
     };
-    worker.finalize_run_fn_ = [](void *, void *storage, int) -> int {
+    worker.finalize_run_fn_ = [](void *, void *storage, char *, size_t) -> int {
         if (attempt++ == 0) return PTO_RUNTIME_ERR_INVALID_STATE;
         std::memset(storage, 0, sizeof(kNativeRunContextMagic));
         return 0;
@@ -3118,20 +3117,14 @@ int release_gate(void *, void *runtime, uint32_t decision) {
     g_events.push_back((decision == 1 ? "go" : "cancel") + std::to_string(slot));
     return 0;
 }
-int finalize_gate(void *ctx, void *runtime, int deliver) {
+int finalize_gate(void *ctx, void *runtime, char *detail, size_t capacity) {
     const auto slot = slot_of(runtime);
     const auto gate = g_gate_decisions.find(slot);
-    if (gate == g_gate_decisions.end()) return finalize_run(ctx, runtime, deliver);
-    if (gate->second == 0) {
-        EXPECT_EQ(deliver, 0);
-        release_gate(ctx, runtime, 2);
-    }
+    if (gate == g_gate_decisions.end()) return finalize_run(ctx, runtime, detail, capacity);
+    if (gate->second == 0) release_gate(ctx, runtime, 2);
     g_events.push_back("drain" + std::to_string(slot));
     if (gate->second == 0) return PTO_RUNTIME_ERR_INVALID_STATE;
-    if (gate->second == 2) {
-        EXPECT_EQ(deliver, 0);
-        return g_gate_cancel_result;
-    }
+    if (gate->second == 2) return g_gate_cancel_result;
     return 0;
 }
 void prime_gate(ChipWorker &worker, uint32_t granted_sets = 2) {

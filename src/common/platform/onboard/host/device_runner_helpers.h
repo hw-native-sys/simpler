@@ -79,6 +79,9 @@ int query_stream_pair_nonblocking(rtStream_t aicpu_stream, rtStream_t aicore_str
  */
 int query_stream_pair_error(rtStream_t aicpu_stream, rtStream_t aicore_stream);
 
+using PinnedHostAllocator = std::function<int(void **, size_t)>;
+inline int allocate_rt_pinned_host(void **ptr, size_t bytes) { return static_cast<int>(rtMallocHost(ptr, bytes, 0)); }
+
 // Persistent backing for a slot: shared worker state, pinned metadata and
 // Host launch staging. A retained use keeps its storage generation alive.
 struct SlotPersistentArgs {
@@ -189,7 +192,10 @@ struct KernelArgsHelper {
     MemoryAllocator *allocator_{nullptr};
 
     // RTS packets carry the descriptor for both modes. Shared-state backing is retained.
-    int prepare_runtime_args(const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot);
+    int prepare_runtime_args(
+        const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot,
+        const PinnedHostAllocator &allocate_host = allocate_rt_pinned_host
+    );
 
     int prepare_entry_args(const simpler::tmr::EntryCallableIdentity &identity);
 
@@ -352,9 +358,6 @@ private:
  */
 int publish_for_launch(KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, LaunchProgressSink &sink);
 
-// Reserve the pinned source for an initialization or launch upload.
-int reserve_upload_source(SlotPersistentArgs &slot, size_t upload_bytes, bool optional = false);
-
 /**
  * Reserve shared worker state and initialize its reports once.
  * Pinned sources cover only external metadata published by DMA.
@@ -362,7 +365,8 @@ int reserve_upload_source(SlotPersistentArgs &slot, size_t upload_bytes, bool op
  * storage and leave missing pinned backing retryable.
  */
 int reserve_slot_runtime_args(
-    const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot, uint64_t metadata_bytes
+    const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot, uint64_t metadata_bytes,
+    const PinnedHostAllocator &allocate_host = allocate_rt_pinned_host
 );
 
 /**

@@ -1175,7 +1175,9 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     return state->completion_rc;
 }
 
-static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, bool deliver_outputs) try {
+int simpler_finalize_run_with_detail(
+    DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity
+) try {
     SimNativeRunContext *state = native_run_context(ctx, runtime, "simpler_finalize_run");
     if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
@@ -1235,15 +1237,13 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
         if (attach_rc == 0) {
             {
                 STRACE("chip.run.validate");
-                validation_rc =
-                    (deliver_outputs || execution_rc != 0) && (state->runtime != nullptr || execution_rc != 0) ?
-                        copy_back_run_outputs_impl(
-                            state->runtime.get(), &state->host_api, launched ? execution_rc : PTO_RUNTIME_ERR_INTERNAL,
-                            launched ? 1 : 0
-                        ) :
-                        0;
-                // This run is the only user of its bindings, so they end here,
-                // after output delivery or its refusal has ended that reader.
+                validation_rc = state->runtime != nullptr || execution_rc != 0 ?
+                                    copy_back_run_outputs_impl(
+                                        state->runtime.get(), &state->host_api,
+                                        launched ? execution_rc : PTO_RUNTIME_ERR_INTERNAL, launched ? 1 : 0
+                                    ) :
+                                    0;
+                state->host_api.copy_orch_error(detail, capacity);
                 const int release_rc =
                     state->runtime != nullptr ? release_run_bindings_impl(state->runtime.get(), &state->host_api) : 0;
                 if (validation_rc == 0) validation_rc = release_rc;
@@ -1274,13 +1274,8 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
     return PTO_RUNTIME_ERR_INTERNAL;
 }
 
-int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs) {
-    if (deliver_outputs != 0 && deliver_outputs != 1) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    return finalize_native_run(ctx, runtime, deliver_outputs != 0);
-}
-
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
-    return simpler_finalize_run_with_delivery(ctx, runtime, 1);
+    return simpler_finalize_run_with_detail(ctx, runtime, nullptr, 0);
 }
 
 int simpler_run(

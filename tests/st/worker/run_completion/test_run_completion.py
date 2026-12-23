@@ -78,7 +78,7 @@ class _RunCompletion(SceneTestCase):
             deadline = time.monotonic() + 30
             while not run.done:
                 assert time.monotonic() < deadline, f"Run {index} did not complete before the deadline"
-            torch.testing.assert_close(tensors.out, torch.full_like(tensors.out, -999.0))
+            assert st_worker.unobserved_completed_run_count == len(frames)
             assert all(previous.done for previous, _, _ in frames)
         assert len(frames) == 6
         for index in _WAIT_ORDER:

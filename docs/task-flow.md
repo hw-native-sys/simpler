@@ -248,13 +248,17 @@ resolve to allocations owned by the target chip. The native `ChipWorker`
 takes a snapshot of those descriptors and scalars at submission. The lane and
 the native run share that snapshot through finalization, including cleanup by
 the Worker when a handle is dropped. This leaves the caller free to refill its
-argument container. Borrowed buffer storage must remain live until delivery.
+argument container. Caller storage remains borrowed through release. Observe
+the [Host output rules](execution-model.md#program-host-outputs) even when a
+run has returned its execution slot.
 
 For staged tensors, the original tensor index identifies both the host view in
 the accepted snapshot and the device address in the bound entry arguments.
-The runtime freezes transfer directions at bind. Physical retirement detaches
-staging with pending outputs, so a successor can reuse the slot before the
-first run copies back. Device arguments and local host controls skip staging.
+The runtime freezes transfer directions at bind. On A2/A3 and A5, the
+AICPU stream normally waits for AICore completion after its own kernel and
+performs [output D2H](design/run-completion-fence.md#program-host-output-transfers).
+Physical retirement finishes the Host copy before releasing the slot,
+including direct D2H when pinned memory is exhausted. Device arguments and local host controls skip staging.
 
 The stream/pipeline boundary behind that lifecycle — what the CANN stream does
 and does not provide — is explained in [run-pipeline.md](run-pipeline.md).
@@ -485,8 +489,8 @@ enforce their own allocation limits. TensorMap keys remain
 
 The L2 runtime lifecycle is `prepare → launch → poll/wait → finalize`.
 Preparation binds the run's storage. Launch enqueues its device work.
-Finalization owns result validation, output copy-back, diagnostic release
-and Runtime destruction. `simpler_run` and `ChipWorker.run` compose those
+Finalization ensures completion, validates the result and releases the
+remaining run resources. `simpler_run` and `ChipWorker.run` compose those
 phases into a blocking call.
 
 #### HBG build ownership
@@ -748,9 +752,9 @@ that completion through `Scheduler::worker_done`.
 
 At this point:
 
-- Host-backed output data has been copied back during native finalization
-  and is visible through the shared backing. Device-backed output stays on
-  its owning chip until the caller requests a copy
+- A successful task has finished writing its Host outputs through the shared
+  backing. Failed output contents are unspecified. Device-backed outputs stay
+  on their owning chip until the caller requests a copy
 - Control returns to the Scheduler, which marks the slot `COMPLETED` on
   success or `FAILED` on task/endpoint failure, then releases fanout refs and
   either wakes or poisons downstream consumers
@@ -902,7 +906,7 @@ Step-by-step (one chip worker):
 | 5 | WT_chip_0 parent side | encode one leased task frame: write `config`, digest prefix, and the args blob; publish `TASK_READY` for the active lane or `PREPARE_READY` for a staged successor |
 | 6 | chip_0 child process | validate the request, resolve the digest and report the snapshot and native preparation disposition |
 | 7 | chip_0 native-run path | prepare if needed, enqueue in FIFO order after any required activation, poll execution and finalize the run |
-| 8 | runtime.so | copy resolved host-backed tensors in to the device; dispatch AICPU / AICore; copy output back to `c` during finalization |
+| 8 | runtime.so | copy inputs to the device, dispatch AICPU and AICore, and finish copying the result into `c` before reporting success |
 | 9 | chip_0 child | native finalization returns; write `TASK_DONE` |
 | 10 | WT_chip_0 parent | observe `TASK_DONE`; push success completion |
 | 11 | Scheduler | mark slot COMPLETED; fanout release (none in this DAG); scope_end will release scope ref |

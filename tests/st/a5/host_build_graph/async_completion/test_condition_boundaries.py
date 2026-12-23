@@ -61,7 +61,7 @@ def _check_graph_overflow(raw, instances):
     for shell in range(0, 2 * instances, 2):
         consumers.add(TaskId.make_sub_task(shell, 2).raw)
         consumers.add(TaskId.make_global(shell + 1).raw)
-    # Failed runs skip tensor copy-back. Inspect both device streams independently.
+    # Failed Host outputs are unspecified. Inspect both device streams independently.
     for task in raw["aicore_tasks"]:
         assert task[1] not in consumers, f"Graph consumer ran during overflow: {task}"
     for event in events["records"]:

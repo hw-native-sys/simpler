@@ -53,6 +53,20 @@ available resources and required ordering.
 | Successful result | The run has completed its required finalization, including any runtime copyback and completion callback. |
 | Resource retirement | Each resource can be reused after its last use is established. A slot may become available before the caller collects its result. |
 
+## Program Host outputs
+
+Submitting a Program call borrows each Host output or input/output range
+(`OUT` or `INOUT`), including its aliases. Keep the storage alive and
+exclusive until the run releases it. The runtime may write these bytes
+before finalization. Do not read, modify, free or reuse them while borrowed,
+even if the device has finished or the handle reports `done`.
+
+Use the values after `run()`, `wait()` or `result()` succeeds. A failed run
+leaves output contents unspecified. After release, restore any required
+`INOUT` inputs before resubmitting. A wait timeout leaves the borrow in place.
+If cleanup cannot confirm release, retain the storage through successful
+Worker teardown.
+
 ## Who establishes ordering
 
 Simpler enforces dependencies expressed through the API, including those

@@ -111,8 +111,11 @@ only the backing descriptor and view geometry. `TensorTransfer` belongs to each
 TaskArgs entry: `NONE` borrows storage, `H2D` requests Program-managed device storage,
 `MAP` requests local direct Device access to Host storage, and `D2H` is reserved
 and rejected. Callable direction still controls input copies
-and output copy-back; H2D does not mean every argument is copied in. Buffer identity,
-import grants and `TensorArgType` access checks are unchanged.
+and output copy-back. An `OUT` argument skips the input copy. The caller
+lends the full `OUT` or `INOUT` destination exclusively through release and can
+consume it only on success. See [Program Host outputs](execution-model.md#program-host-outputs)
+for failure and timeout rules. Buffer identity, import grants and
+`TensorArgType` access checks apply throughout the borrow.
 
 `Worker.create_buffer(nbytes)` retains ordinary shared Host backing and its native
 grant. A direct A3 or A5 L2 Worker accepts an explicit per-call mapping request:

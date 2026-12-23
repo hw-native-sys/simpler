@@ -212,8 +212,10 @@ public:
     std::size_t trim_idle_staging(uint32_t requester, const std::vector<bool> &reserved, Detach detach) {
         std::scoped_lock lk(mu_);
         std::size_t count = 0;
-        for (uint32_t slot = 0; slot < reserved.size() && slot < plans_.size(); ++slot) {
-            if (slot == requester || reserved[slot] || plans_[slot].phase != Phase::None) continue;
+        for (uint32_t slot = 0; slot < reserved.size(); ++slot) {
+            if (slot == requester || reserved[slot]) continue;
+            // Fixed grants need no plan entries except where a saved plan is supported.
+            if (slot < plans_.size() && plans_[slot].phase != Phase::None) continue;
             if (!detach(slot)) continue;
             clear_proven_locked(slot);
             ++count;

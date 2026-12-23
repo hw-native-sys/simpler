@@ -24,14 +24,10 @@
 
 namespace simpler::host_transfer {
 
-// Small/medium retained temporary arguments are priced primarily by per-call
-// rtMemcpy overhead rather than PCIe bandwidth. Grouping IN, INOUT, and OUT
-// slices into contiguous bands inside the pipeline slot's RetainedTempBump
-// lets multi-tensor H2D (IN + INOUT) and D2H (INOUT + OUT) execute as one
-// transfer per direction through the slot's pinned host transfer staging buffer
-// without changing total device staging bytes. When pinned staging is
-// unavailable (e.g. simulation or allocation fallback), transfers stay on the
-// direct per-tensor path to avoid an unpinned double-copy.
+// Group retained slices by direction so eligible inputs share a synchronous
+// H2D transfer. Without pinned staging, inputs use direct per-tensor copies.
+// The onboard runner queues asynchronous D2H for contiguous ranges of output
+// slices. The simulator copies outputs during finalization.
 inline constexpr size_t kCoalesceMaxTensorBytes = 4u * 1024u * 1024u;
 inline constexpr size_t kCoalesceMaxSpanBytes = 16u * 1024u * 1024u;
 
@@ -218,8 +214,7 @@ inline int slice_and_copy_in_retained_temp_args(
         return 0;
     };
 
-    // Band order puts IN + INOUT contiguous for one H2D transfer and
-    // INOUT + OUT contiguous for one D2H transfer during validate.
+    // INOUT borders both IN for copy-in and OUT for readback.
     if (acquire_band(in_band) != 0 || acquire_band(inout_band) != 0 || acquire_band(out_band) != 0 ||
         acquire_band(direct_band) != 0) {
         return -1;
@@ -321,7 +316,7 @@ inline int copy_back_retained_temp_outputs(
 
     // Planning allocations must never throw out of copy-back: on std::bad_alloc,
     // drop planning state and fall through to the zero-allocation direct loop so
-    // callers still record CopybackReturned and BindingsReleased cleanly.
+    // callers can finish releasing the bindings.
     try {
         std::vector<Candidate> candidates;
         if (count >= 2 && api->has_host_transfer_staging() && retained_raw != nullptr && retained_size != 0) {

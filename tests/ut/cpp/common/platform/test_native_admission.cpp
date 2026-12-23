@@ -319,12 +319,13 @@ public:
 };
 
 // Only kernel execution is supplied by the transport. The C API, boundary
-// fence, strong observer, result reader and runtime copy-back stay real.
+// fence, strong observer, result reader and output transfers stay real.
 class FencedCompletionRunner : public Runner {
 public:
     explicit FencedCompletionRunner(bool managed_workspace = true, AdmissionMode mode = AdmissionMode::Automatic) :
         Runner(managed_workspace, mode) {
         callables_.at(1).residency_generation = 1;
+        control().defer_downloads = true;
     }
     bool publish_success{true};
     int published_error{0};
@@ -390,6 +391,13 @@ public:
         auto result = exact_launch_transaction(
             prepared.identity, std::move(permit),
             [&](LaunchProgressSink &sink) {
+                if (prepared.execution_gate) {
+                    const int gate_rc = prepared.execution_gate->enqueue_waits(
+                        prepared.streams.aicpu, prepared.streams.aicore, sink,
+                        prepared.kernel_args.args.dfx_recording_key
+                    );
+                    if (gate_rc != 0) return gate_rc;
+                }
                 const int entry_rc = queue_run_entry(prepared, sink);
                 if (entry_rc != 0) return entry_rc;
                 ++launch_calls;
@@ -399,6 +407,8 @@ public:
             [&](LaunchProgressSink &sink) {
                 if (aicpu_submission_error != 0) return aicpu_submission_error;
                 sink.mark_submitted();
+                const int copy_rc = queue_program_outputs(prepared, prepared.streams.aicpu);
+                if (copy_rc != 0) return copy_rc;
                 const int rc = record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicpu);
                 return rc == 0 ? queue_caller_exit(prepared) : rc;
             }
@@ -430,7 +440,7 @@ public:
         if (!exception_before_proof) throw_progress_exception();
         retire_run_fence(prepared);
         prepared.resources_owned = false;
-        // Inject a failure after the execution fence to exercise host output retention.
+        // Retirement must not allocate a separate output owner after the fence.
         if (std::exchange(refuse_retirement_owner, false)) refuse_next_host_allocation = true;
         return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
     }
@@ -565,8 +575,8 @@ int program_lane_wait(void *context, void *storage) {
     program_lane_wait_results.push_back(rc);
     return rc;
 }
-int program_lane_finalize(void *context, void *storage, int deliver_outputs) {
-    const int rc = simpler_finalize_run_with_delivery(context, storage, deliver_outputs);
+int program_lane_finalize(void *context, void *storage, char *detail, size_t capacity) {
+    const int rc = simpler_finalize_run_with_detail(context, storage, detail, capacity);
     program_lane_finalize_results.push_back(rc);
     return rc;
 }
@@ -624,7 +634,7 @@ public:
 TEST_F(NativeAdmissionTest, ExecutionGateStreamRefusalOwnsNoDeviceResources) {
     control().fail_stream_create = 1;
     NativeExecutionGate gate(NativeRunIdentity{1, 1, 0}, 1000);
-    EXPECT_NE(gate.initialize(), 0);
+    EXPECT_NE(gate.initialize(aclrtMallocHost), 0);
     EXPECT_EQ(gate.retire(false), 0);
     EXPECT_EQ(control().stream_destroy_calls, 0u);
     EXPECT_EQ(control().bytes, 0u);
@@ -634,7 +644,7 @@ TEST_F(NativeAdmissionTest, ExecutionGateStreamRefusalOwnsNoDeviceResources) {
 TEST_F(NativeAdmissionTest, ExecutionGatePartialNotifyInitializationReleasesKnownOwners) {
     control().fail_notify_create = 2;
     NativeExecutionGate gate(NativeRunIdentity{1, 2, 0}, 1000);
-    EXPECT_NE(gate.initialize(), 0);
+    EXPECT_NE(gate.initialize(aclrtMallocHost), 0);
     EXPECT_EQ(gate.retire(false), 0);
     EXPECT_EQ(control().stream_destroy_calls, 1u);
     EXPECT_EQ(control().bytes, 0u);
@@ -644,7 +654,7 @@ TEST_F(NativeAdmissionTest, ExecutionGatePartialNotifyInitializationReleasesKnow
 
 TEST_F(NativeAdmissionTest, ExecutionGateCancellationRequiresEntryProofAndDecisionCannotChange) {
     NativeExecutionGate gate(NativeRunIdentity{2, 3, 0}, 1000);
-    ASSERT_EQ(gate.initialize(), 0);
+    ASSERT_EQ(gate.initialize(aclrtMallocHost), 0);
     int cpu = 0, core = 0;
     LaunchProgressSink sink;
     ASSERT_EQ(gate.enqueue_waits(&cpu, &core, sink, 0), 0);
@@ -757,7 +767,7 @@ TEST_F(NativeAdmissionTest, HeldRollbackCannotReclaimSubmittedWaits) {
         static_cast<uint32_t>(ExecutionGateOutcome::Cancel);
     ASSERT_EQ(gate->validate_completed(true, true), 0);
     // The fake SDK's stream completions were successful; no user entry ran.
-    EXPECT_EQ(simpler_finalize_run_with_delivery(&runner, attempt.storage, 0), SIMPLER_NATIVE_RUN_CANCELLED);
+    EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), SIMPLER_NATIVE_RUN_CANCELLED);
 }
 
 TEST_F(NativeAdmissionTest, CancelledSwimlaneWithdrawsOnlyItsAdmissionAfterNativeProof) {
@@ -798,7 +808,7 @@ TEST_F(NativeAdmissionTest, CancelledSwimlaneWithdrawsOnlyItsAdmissionAfterNativ
     EXPECT_EQ(collector.run_terminal_bank_of(cancelled_epoch), -1);
     EXPECT_EQ(runner.withdraw_gate_cancelled_swimlane(prepared), 0);
     EXPECT_EQ(collector.retained_run_stats_for_test().open_slots, slots - 1);
-    EXPECT_EQ(simpler_finalize_run_with_delivery(&runner, attempt.storage, 0), SIMPLER_NATIVE_RUN_CANCELLED);
+    EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), SIMPLER_NATIVE_RUN_CANCELLED);
     EXPECT_TRUE(collector.abandon_run(kept_epoch));
     ASSERT_TRUE(collector.run_begin(10022, diagnostic_path, ChipSwimlaneLevel::TASK_TIMING, nullptr, 0, false));
     EXPECT_TRUE(collector.abandon_run(10022));
@@ -969,7 +979,6 @@ TEST_F(NativeAdmissionTest, ManualWorkspaceRefusalKeepsRetainedSourceAndSameRequ
     size_t extent = 0;
     runner.get_retained_temp_buffer(0, &backing, &extent);
     ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
-    ASSERT_EQ(simpler_wait_run_completion(&runner, first.storage), 0);
     const auto *source = static_cast<const uint8_t *>(backing);
     ASSERT_NE(source, nullptr);
     ASSERT_GT(extent, 0u);
@@ -980,7 +989,7 @@ TEST_F(NativeAdmissionTest, ManualWorkspaceRefusalKeepsRetainedSourceAndSameRequ
     ASSERT_LT(held.reserved_bytes, budget / 2);
     // Exceed current headroom by half the retained staging extent. Releasing
     // the first run makes room for the exact same request and its metadata.
-    Attempt candidate(runner, 0, 2, budget - held.reserved_bytes + extent / 2);
+    Attempt candidate(runner, 1, 2, budget - held.reserved_bytes + extent / 2);
     volatile int32_t accepted = 73;
     candidate.descriptor.accepted_state = &accepted;
     candidate.descriptor.accepted_value = 1;
@@ -990,9 +999,10 @@ TEST_F(NativeAdmissionTest, ManualWorkspaceRefusalKeepsRetainedSourceAndSameRequ
     EXPECT_EQ(accepted, 73);
     EXPECT_EQ(runner.launch_calls, launches_before_retry);
     ASSERT_TRUE(candidate.consume_release());
-    EXPECT_EQ(runner.reservations(), 0u);
-    EXPECT_EQ(runner.plan(0).phase, AutoAdmissionState::Phase::None);
+    EXPECT_EQ(runner.reservations(), 1u);
+    EXPECT_EQ(runner.plan(1).phase, AutoAdmissionState::Phase::None);
     EXPECT_EQ(std::memcmp(source, snapshot.data(), extent), 0);
+    ASSERT_EQ(simpler_wait_run_completion(&runner, first.storage), 0);
     ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
     candidate.descriptor.generation = candidate.descriptor.dispatch_id = 3;
     const int retry = candidate.prepare();
@@ -1187,7 +1197,7 @@ TEST_F(InputCachePressureTest, FailedOutputReplacementWithdrawsTheSlotsAdmission
 namespace {
 enum class PressureBoundary { FitsAlongside, NeedsOldOutput, TooLarge };
 enum class LimitSource { Workspace, Device };
-enum class OutputOwner { Released, PendingReadback, CollectedAfterCompletion };
+enum class OutputOwner { Released, PendingObservation, CollectedAfterCompletion };
 
 using OutputPressureParams = std::tuple<LimitSource, AdmissionMode, OutputOwner, PressureBoundary>;
 
@@ -1195,7 +1205,7 @@ class OutputPressureBoundaryTest : public InputCachePressureTest,
                                    public ::testing::WithParamInterface<OutputPressureParams> {};
 }  // namespace
 
-TEST_P(OutputPressureBoundaryTest, OutputGrowthRespectsCapacityAndPendingReadback) {
+TEST_P(OutputPressureBoundaryTest, OutputGrowthRespectsCapacityAfterRetirement) {
     const auto [limit_source, mode, owner, boundary] = GetParam();
     constexpr size_t limit = 12 * mib;
     FixedBudgetProgramRunner runner;
@@ -1211,7 +1221,7 @@ TEST_P(OutputPressureBoundaryTest, OutputGrowthRespectsCapacityAndPendingReadbac
     runner.get_retained_temp_buffer(0, &base, &old_capacity);
     ASSERT_NE(base, nullptr);
     ASSERT_NO_FATAL_FAILURE(launch_output(old, old.bytes, 0x42));
-    const bool pending = owner == OutputOwner::PendingReadback;
+    const bool pending = owner == OutputOwner::PendingObservation;
     control().selected_free = base;
     if (owner != OutputOwner::Released) {
         ASSERT_EQ(simpler_wait_run_completion(&runner, old.storage), 0);
@@ -1234,7 +1244,7 @@ TEST_P(OutputPressureBoundaryTest, OutputGrowthRespectsCapacityAndPendingReadbac
     size_t requested = free - mib;
     if (boundary == PressureBoundary::NeedsOldOutput) requested = free + old_capacity / 2;
     if (boundary == PressureBoundary::TooLarge) requested = free + old_capacity + mib;
-    const bool fits_after_readback = requested <= free + old_capacity;
+    const bool fits_after_retirement = requested <= free + old_capacity;
     const int refusal = mode == AdmissionMode::FixedGrant && limit_source == LimitSource::Device ?
                             PTO_RUNTIME_ERR_INTERNAL :
                             SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
@@ -1243,26 +1253,11 @@ TEST_P(OutputPressureBoundaryTest, OutputGrowthRespectsCapacityAndPendingReadbac
     if (owner == OutputOwner::CollectedAfterCompletion) ASSERT_NO_FATAL_FAILURE(check_output(old, old.bytes, 0x42));
     Attempt next(runner, 0, 2, requested);
     const int launches = runner.launch_calls;
-    int rc = next.prepare();
-    const bool blocked_by_readback = pending && requested > free;
-    if (blocked_by_readback) {
-        ASSERT_EQ(rc, mode == AdmissionMode::Automatic ? SIMPLER_RUNTIME_ERR_RESOURCE_WAIT : refusal);
-        EXPECT_EQ(runner.launch_calls, launches);
-        EXPECT_EQ(control().selected_free_attempts, 0u);
-        if (rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
-            ASSERT_TRUE(next.empty());
-            EXPECT_NE(runner.plan(0).phase, AutoAdmissionState::Phase::None);
-        } else {
-            ASSERT_TRUE(next.consume_release());
-        }
-        ASSERT_NO_FATAL_FAILURE(check_output(old, old.bytes, 0x42));
-        rc = next.prepare();
-    }
-    if (fits_after_readback) {
+    const int rc = next.prepare();
+    if (fits_after_retirement) {
         ASSERT_EQ(rc, 0);
         ASSERT_NO_FATAL_FAILURE(launch_output(next, next.bytes, 0x35));
         ASSERT_NO_FATAL_FAILURE(check_output(next, next.bytes, 0x35));
-        if (pending && !blocked_by_readback) ASSERT_NO_FATAL_FAILURE(check_output(old, old.bytes, 0x42));
     } else {
         ASSERT_EQ(rc, refusal);
         EXPECT_EQ(runner.launch_calls, launches);
@@ -1274,6 +1269,7 @@ TEST_P(OutputPressureBoundaryTest, OutputGrowthRespectsCapacityAndPendingReadbac
         }
         ASSERT_NO_FATAL_FAILURE(run_output(runner, 0, 3, old.bytes.size()));
     }
+    if (pending) ASSERT_NO_FATAL_FAILURE(check_output(old, old.bytes, 0x42));
     if (mode == AdmissionMode::Automatic) EXPECT_EQ(runner.admissible_run_resource_sets(), 2u);
 }
 
@@ -1282,12 +1278,14 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Combine(
         ::testing::Values(LimitSource::Workspace, LimitSource::Device),
         ::testing::Values(AdmissionMode::FixedGrant, AdmissionMode::Automatic),
-        ::testing::Values(OutputOwner::Released, OutputOwner::PendingReadback, OutputOwner::CollectedAfterCompletion),
+        ::testing::Values(
+            OutputOwner::Released, OutputOwner::PendingObservation, OutputOwner::CollectedAfterCompletion
+        ),
         ::testing::Values(PressureBoundary::FitsAlongside, PressureBoundary::NeedsOldOutput, PressureBoundary::TooLarge)
     )
 );
 
-TEST_F(InputCachePressureTest, LateReadbackAndFailedOutputGrowthKeepSuccessorProofWithoutStaging) {
+TEST_F(InputCachePressureTest, LateObservationKeepsSuccessorProofUntilItsRetainedStagingIsEvicted) {
     FixedBudgetProgramRunner runner;
     constexpr size_t limit = 12 * mib;
     ASSERT_EQ(runner.install_workspace_with_budget(limit), 0);
@@ -1298,7 +1296,7 @@ TEST_F(InputCachePressureTest, LateReadbackAndFailedOutputGrowthKeepSuccessorPro
     ASSERT_EQ(simpler_launch_run(&runner, old.storage), 0);
     ASSERT_EQ(simpler_wait_run_completion(&runner, old.storage), 0);
 
-    // The successor commits its own resources while the old host output is outstanding.
+    // The successor commits its own resources while the old result still awaits observation.
     runner.use_input_argument();
     Attempt successor(runner, 0, 2);
     successor.args.tensor(0).address_space = AddressSpace::DEVICE;
@@ -1308,13 +1306,22 @@ TEST_F(InputCachePressureTest, LateReadbackAndFailedOutputGrowthKeepSuccessorPro
     const auto cost = runner.admission_proven_cost(0).total_bytes();
     ASSERT_GT(cost, 0u);
     ASSERT_EQ(simpler_finalize_run(&runner, old.storage), 0);
+    EXPECT_EQ(runner.admission_proven_cost(0).total_bytes(), cost);
+    EXPECT_EQ(runner.admissible_run_resource_sets(), 2u);
+    const auto retained = runner.retained_temp_addr(0);
+    ASSERT_NE(retained, 0u);
+    control().selected_free = reinterpret_cast<void *>(retained);
 
     runner.use_output_argument();
     Attempt too_large(runner, 0, 3, limit + mib);
     ASSERT_EQ(too_large.prepare(), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
     ASSERT_TRUE(too_large.consume_release());
+    EXPECT_EQ(control().selected_free_attempts, 1u);
+    EXPECT_EQ(runner.retained_temp_addr(0), 0u);
+    EXPECT_EQ(runner.admissible_run_resource_sets(), 1u);
+    EXPECT_EQ(runner.admission_proven_cost(0).total_bytes(), 0u);
+    ASSERT_NO_FATAL_FAILURE(run_output(runner, 0, 4, limit / 3));
     EXPECT_EQ(runner.admissible_run_resource_sets(), 2u);
-    EXPECT_EQ(runner.admission_proven_cost(0).total_bytes(), cost);
 }
 
 TEST_F(InputCachePressureTest, ReleasedBlockCanServeEitherRoleAcrossSlots) {
@@ -1356,7 +1363,7 @@ TEST_F(InputCachePressureTest, ReleasedBlockCanServeEitherRoleAcrossSlots) {
     }
 }
 
-TEST_F(InputCachePressureTest, PendingOutputCannotBackTheNextInput) {
+TEST_F(InputCachePressureTest, RetiredOutputCanBackTheNextInputBeforeObservation) {
     FixedBudgetProgramRunner runner;
     constexpr size_t bytes = 8 * mib;
     ASSERT_EQ(runner.install_workspace_with_budget(24 * mib), 0);
@@ -1372,13 +1379,13 @@ TEST_F(InputCachePressureTest, PendingOutputCannotBackTheNextInput) {
     ASSERT_EQ(next.prepare(), 0);
     ASSERT_EQ(bound_runtime(next).get_orch_args().tensor_count(), 1);
     auto *next_ptr = bound_runtime(next).get_orch_args().tensor(0).data_as<void>();
-    EXPECT_NE(old_ptr, next_ptr);
+    EXPECT_EQ(old_ptr, next_ptr);
     EXPECT_EQ(std::memcmp(next.bytes.data(), next_ptr, bytes), 0);
     ASSERT_NO_FATAL_FAILURE(complete_run(next));
     ASSERT_NO_FATAL_FAILURE(check_output(old, old.bytes, 0x42));
 }
 
-TEST_F(InputCachePressureTest, OversizedHostInputAfterDetachedOutputChecksPriorProof) {
+TEST_F(InputCachePressureTest, OversizedHostInputAfterRetiredOutputChecksPriorProof) {
     FixedBudgetProgramRunner runner;
     constexpr size_t limit = 12 * mib;
     ASSERT_EQ(runner.install_workspace_with_budget(limit), 0);
@@ -1836,7 +1843,7 @@ TEST_F(NativeAdmissionTest, ReusedSlotReleasesCallerBorrowOnlyAfterItsOwnBoundar
     }
 }
 
-TEST_F(NativeAdmissionTest, KnownLaneFailureDoesNotPublishUnobservedProgramOutput) {
+TEST_F(NativeAdmissionTest, LaneObserverErrorsSurviveCompletedProgramDownloads) {
     struct Case {
         const char *name;
         int first_error;
@@ -1857,7 +1864,6 @@ TEST_F(NativeAdmissionTest, KnownLaneFailureDoesNotPublishUnobservedProgramOutpu
             ChipRunLane lane(worker);
             std::vector<uint8_t> first_host(16384 * sizeof(float), 0x71);
             std::vector<uint8_t> second_host(first_host.size(), 0x71);
-            std::array<void *, 2> device_outputs{};
             CallConfig config{};
             config.set_outer_calendar_hash(0u);
             auto submit = [&](std::vector<uint8_t> &host, uint32_t slot, uint64_t run_id, uint8_t result) {
@@ -1872,12 +1878,11 @@ TEST_F(NativeAdmissionTest, KnownLaneFailureDoesNotPublishUnobservedProgramOutpu
                         return row.second == host.data();
                     });
                 EXPECT_NE(upload, control().uploads.end());
-                if (upload != control().uploads.end()) {
-                    device_outputs[slot] = upload->first;
-                    std::memset(upload->first, result, host.size());
-                }
+                if (upload != control().uploads.end()) std::memset(upload->first, result, host.size());
                 EXPECT_TRUE(run.done());
-                EXPECT_EQ(host, std::vector<uint8_t>(host.size(), 0x71));
+                EXPECT_EQ(host, std::vector<uint8_t>(host.size(), result));
+                EXPECT_EQ(control().async_downloads.size(), slot + 1u);
+                if (!control().async_downloads.empty()) EXPECT_TRUE(control().async_downloads.back().complete);
                 return run;
             };
             auto observe = [](ChipRun &run) {
@@ -1889,30 +1894,16 @@ TEST_F(NativeAdmissionTest, KnownLaneFailureDoesNotPublishUnobservedProgramOutpu
                 }
             };
             ChipRun first = submit(first_host, 0, 1, 0x42);
-            size_t first_downloads = 0;
-            if (test.confirm_first) {
-                const size_t cursor = control().downloads.size();
-                EXPECT_TRUE(observe(first).empty());
-                first_downloads =
-                    std::count(control().downloads.begin() + cursor, control().downloads.end(), device_outputs[0]);
-            }
+            if (test.confirm_first) EXPECT_TRUE(observe(first).empty());
             ChipRun second = submit(second_host, 1, 2, 0x53);
             if (!test.confirm_first) {
                 EXPECT_TRUE(control().observed_streams.empty());
                 EXPECT_EQ(control().d2h_calls, 0u);
             }
             control().stream_sync_rc = test.first_error;
-            const size_t first_cursor = control().downloads.size();
             const std::string first_error = observe(first);
-            if (!test.confirm_first)
-                first_downloads = std::count(
-                    control().downloads.begin() + first_cursor, control().downloads.end(), device_outputs[0]
-                );
             control().stream_sync_rc = test.second_error;
-            const size_t second_cursor = control().downloads.size();
             const std::string second_error = observe(second);
-            const size_t second_downloads =
-                std::count(control().downloads.begin() + second_cursor, control().downloads.end(), device_outputs[1]);
             if (test.first_error != 0) EXPECT_NE(first_error.find(std::to_string(test.first_error)), std::string::npos);
             else EXPECT_TRUE(first_error.empty());
             if (test.second_error != 0) {
@@ -1927,20 +1918,10 @@ TEST_F(NativeAdmissionTest, KnownLaneFailureDoesNotPublishUnobservedProgramOutpu
             EXPECT_EQ(program_lane_finalize_results, (std::vector<int>{test.first_error, test.second_error}));
             EXPECT_TRUE(worker.native_runs_.empty());
             EXPECT_EQ(runner.reservations(), 0u);
-            const bool first_delivered = test.first_error == 0;
-            const bool second_delivered = test.first_error == 0 && test.second_error == 0;
-            EXPECT_EQ(first_host, std::vector<uint8_t>(first_host.size(), first_delivered ? 0x42 : 0x71));
-            EXPECT_EQ(second_host, std::vector<uint8_t>(second_host.size(), second_delivered ? 0x53 : 0x71));
-            EXPECT_EQ(first_downloads, first_delivered ? 1u : 0u);
-            EXPECT_EQ(second_downloads, second_delivered ? 1u : 0u);
-            std::fprintf(
-                stderr,
-                "PROGRAM_LANE_COPYBACK case=%s native=[%d,%d] finalize=[%d,%d] output_reads=[%zu,%zu] first=%u "
-                "second=%u owners=%zu\n",
-                test.name, program_lane_wait_results.at(0), program_lane_wait_results.at(1),
-                program_lane_finalize_results.at(0), program_lane_finalize_results.at(1), first_downloads,
-                second_downloads, first_host.front(), second_host.front(), worker.native_runs_.size()
-            );
+            if (test.first_error == 0) EXPECT_EQ(first_host, std::vector<uint8_t>(first_host.size(), 0x42));
+            if (test.first_error == 0 && test.second_error == 0)
+                EXPECT_EQ(second_host, std::vector<uint8_t>(second_host.size(), 0x53));
+            EXPECT_EQ(control().async_downloads.size(), 2u);
             if (test.confirm_first) {
                 const size_t observations = control().observed_streams.size();
                 EXPECT_TRUE(observe(first).empty());
@@ -2112,7 +2093,7 @@ TEST_F(NativeAdmissionTest, HostBindMeasurementFinalizesWithoutSubmissionAndRele
         ASSERT_NE(records, nullptr);
         host_phase_pool_append(records, HostPhaseKind::OrchSubmitTask, 100, 150, epoch, 0);
         runner.host_phase_pool_finish(0, 1, epoch);
-        ASSERT_EQ(simpler_finalize_run_with_delivery(&runner, call.storage, 0), 0);
+        ASSERT_EQ(simpler_finalize_run(&runner, call.storage), 0);
         EXPECT_EQ(control().d2h_calls, reads);
         EXPECT_EQ(call.bytes, original);
         EXPECT_EQ(runner.launch_calls, 0);
@@ -2145,7 +2126,7 @@ TEST_F(NativeAdmissionTest, HostBindExportFailureStillReleasesThePreparedSlot) {
     host_phase_pool_append(records, HostPhaseKind::OrchSubmitTask, 100, 150, 10, 0);
     runner.host_phase_pool_finish(0, 1, 10);
     refuse_next_host_allocation = true;
-    const int status = simpler_finalize_run_with_delivery(&runner, call.storage, 0);
+    const int status = simpler_finalize_run(&runner, call.storage);
     EXPECT_FALSE(std::exchange(refuse_next_host_allocation, false));
     EXPECT_EQ(status, 0);
     EXPECT_TRUE(call.empty());
@@ -2344,30 +2325,184 @@ TEST_F(NativeAdmissionTest, RepeatedReadOnlyHostInputReusesDeviceStaging) {
     }
 }
 
-TEST_F(NativeAdmissionTest, ProgramOutputStaysPrivateUntilObservationAndCopyback) {
-    FencedCompletionRunner runner;
-    runner.use_inout_argument();
+TEST_F(NativeAdmissionTest, ProgramDownloadIsFencedAndScatteredAtRetirement) {
+    class MixedRunner : public FencedCompletionRunner {
+    public:
+        MixedRunner() { callables_.at(1).signature = {ArgDirection::OUT, ArgDirection::INOUT}; }
+    } runner;
+    std::array<uint8_t, 19> other{};
+    ChipTensor tensor;
+    const uint32_t shape[] = {other.size()};
+    tensor.init_external(other.data(), other.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
     Attempt active(runner, 0, 10);
+    active.args.add_tensor(tensor);
     ASSERT_EQ(active.prepare(), 0);
-    auto upload = std::find_if(control().uploads.begin(), control().uploads.end(), [&](const auto &item) {
-        return item.second == active.bytes.data();
-    });
-    ASSERT_NE(upload, control().uploads.end());
-    void *const output_backing = upload->first;
+    const auto &bound = bound_runtime(active).get_orch_args();
+    auto *output_backing = bound.tensor(0).data_as<uint8_t>();
+    auto *inout_backing = bound.tensor(1).data_as<uint8_t>();
     ASSERT_NE(output_backing, active.bytes.data());
     ASSERT_EQ(simpler_launch_run(&runner, active.storage), 0);
+    auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(active.storage);
+    ASSERT_EQ(control().async_downloads.size(), 1u);
+    const auto &copy = control().async_downloads.front();
+    // HBG may place INOUT before OUT. Both slices share one transfer in device order.
+    const auto *first = std::min(output_backing, inout_backing);
+    EXPECT_EQ(copy.source, first);
+    EXPECT_NE(copy.destination, active.bytes.data());
+    EXPECT_EQ(
+        copy.bytes,
+        static_cast<size_t>(std::max(output_backing + active.bytes.size(), inout_backing + other.size()) - first)
+    );
+    ASSERT_NE(copy.event, nullptr);
+    EXPECT_EQ(copy.stream, state->active_execution->prepared->streams.aicpu);
+    EXPECT_EQ(copy.event, runner.boundary_events(state->identity())[0]);
     std::memset(output_backing, 0x42, active.bytes.size());
-    ASSERT_EQ(simpler_poll_run(&runner, active.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
-    EXPECT_TRUE(control().observed_streams.empty());
-    EXPECT_EQ(control().d2h_calls, 0u);
+    std::memset(inout_backing, 0x5d, other.size());
+    control().events_complete = false;
+    ASSERT_EQ(simpler_poll_run(&runner, active.storage), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+    EXPECT_FALSE(copy.complete);
+    EXPECT_TRUE(runner.holds(active.workspace));
     EXPECT_EQ(active.bytes, std::vector<uint8_t>(active.bytes.size(), 0x71));
+    control().events_complete = true;
+    ASSERT_EQ(simpler_poll_run(&runner, active.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    EXPECT_TRUE(copy.complete);
+    EXPECT_TRUE(std::all_of(other.begin(), other.end(), [](uint8_t b) {
+        return b == 0x5d;
+    }));
+    EXPECT_TRUE(state->bindings_released);
+    EXPECT_FALSE(runner.holds(active.workspace));
+    EXPECT_TRUE(control().observed_streams.empty());
+    EXPECT_EQ(active.bytes, std::vector<uint8_t>(active.bytes.size(), 0x42));
     EXPECT_EQ(simpler_wait_run(&runner, active.storage), 0);
     EXPECT_EQ(control().observed_streams.size(), 2u);
-    EXPECT_EQ(active.bytes, std::vector<uint8_t>(active.bytes.size(), 0x71));
     EXPECT_EQ(simpler_finalize_run(&runner, active.storage), 0);
     EXPECT_EQ(active.bytes, std::vector<uint8_t>(active.bytes.size(), 0x42));
-    EXPECT_EQ(control().d2h_calls, 1u);
-    EXPECT_EQ(control().d2h_bytes, active.bytes.size());
+    EXPECT_EQ(control().async_downloads.size(), 1u);
+    EXPECT_EQ(control().d2h_calls, 0u);
+}
+
+TEST_F(NativeAdmissionTest, ProgramOutputGrowthReclaimsOnlyIdlePinnedStorage) {
+    FencedCompletionRunner runner;
+    runner.use_output_argument();
+    auto &transport = control();
+    // The same slot grows from 64 to 80 KiB. Either fits, but holding both would
+    // exceed 100 KiB. A 128 KiB output must be read directly after completion.
+    constexpr size_t budget = 100 * 1024;
+    uint64_t epoch = 0;
+    struct Request {
+        size_t bytes;
+        size_t refusals;
+    };
+    for (const auto [bytes, refusals] : {Request{64 * 1024, 0}, Request{80 * 1024, 1}, Request{128 * 1024, 3}}) {
+        Attempt call(runner, 0, ++epoch, bytes);
+        ASSERT_EQ(call.prepare(), 0);
+        if (epoch == 1) transport.pinned_available = budget;
+        auto *device = bound_runtime(call).get_orch_args().tensor(0).data_as<uint8_t>();
+        const auto copies = transport.async_downloads.size();
+        const auto direct = transport.d2h_calls;
+        const bool fits = bytes <= budget;
+        ASSERT_EQ(simpler_launch_run(&runner, call.storage), 0);
+        EXPECT_EQ(transport.async_downloads.size(), copies + fits);
+        EXPECT_EQ(transport.pinned_refusals.size(), refusals);
+        transport.events_complete = false;
+        ASSERT_EQ(simpler_poll_run(&runner, call.storage), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+        EXPECT_TRUE(runner.holds(call.workspace));
+        EXPECT_EQ(transport.d2h_calls, direct);
+        EXPECT_EQ(call.bytes.front(), 0x71);
+        std::memset(device, static_cast<int>(epoch), bytes);
+        transport.events_complete = true;
+        ASSERT_EQ(simpler_wait_run_completion(&runner, call.storage), 0);
+        EXPECT_FALSE(runner.holds(call.workspace));
+        EXPECT_EQ(transport.d2h_calls, direct + !fits);
+        EXPECT_EQ(call.bytes, std::vector<uint8_t>(bytes, epoch));
+        ASSERT_EQ(simpler_wait_run(&runner, call.storage), 0);
+        ASSERT_EQ(simpler_finalize_run(&runner, call.storage), 0);
+        EXPECT_EQ(transport.d2h_calls, direct + !fits);
+    }
+    EXPECT_EQ(transport.pinned_available, budget);
+
+    // The direct copy can fail during polling or during finalization. Its error
+    // must survive cleanup without a second read of an already released slice.
+    struct Failure {
+        bool poll;
+        int stream_rc;
+    };
+    for (const auto [poll, stream_rc] : {Failure{false, 0}, Failure{true, 0}, Failure{true, 507018}}) {
+        Attempt call(runner, 0, ++epoch, 128 * 1024);
+        ASSERT_EQ(call.prepare(), 0);
+        ASSERT_EQ(simpler_launch_run(&runner, call.storage), 0);
+        transport.downloads.clear();
+        const auto device = bound_runtime(call).get_orch_args().tensor(0).data_as<void>();
+        transport.copy_error_bytes = call.bytes.size();
+        transport.copy_rc = -764;
+        if (poll) {
+            ASSERT_EQ(simpler_poll_run(&runner, call.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+            EXPECT_FALSE(runner.holds(call.workspace));
+            transport.stream_sync_rc = stream_rc;
+            EXPECT_EQ(simpler_wait_run(&runner, call.storage), stream_rc);
+            transport.stream_sync_rc = 0;
+        }
+        EXPECT_EQ(simpler_finalize_run(&runner, call.storage), stream_rc == 0 ? -764 : stream_rc);
+        transport.copy_rc = 0;
+        EXPECT_TRUE(call.empty());
+        EXPECT_EQ(std::count(transport.downloads.begin(), transport.downloads.end(), device), 1);
+    }
+}
+
+TEST_F(NativeAdmissionTest, ProgramDownloadFailuresDistinguishReservationFromPartialSubmission) {
+    class SparseOutputRunner : public FencedCompletionRunner {
+    public:
+        SparseOutputRunner() { callables_.at(1).signature = {ArgDirection::OUT, ArgDirection::OUT, ArgDirection::OUT}; }
+    } runner;
+    std::array<uint8_t, 19> other{};
+    ChipTensor tensor;
+    const uint32_t shape[] = {other.size()};
+    tensor.init_external(other.data(), other.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
+
+    // A discarded output occupies a device slice with no host destination.
+    // Fail the second download after the first has reached the stream.
+    ChipTensor discarded;
+    discarded.init_external(nullptr, other.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
+    Attempt rejected(runner, 0, 10);
+    rejected.args.add_tensor(discarded);
+    rejected.args.add_tensor(tensor);
+    ASSERT_EQ(rejected.prepare(), 0);
+    const auto pinned = control().live_host_allocations;
+    control().host_alloc_rc = -762;
+    const int rc = simpler_launch_run(&runner, rejected.storage);
+    control().host_alloc_rc = 0;
+    ASSERT_EQ(rc, -762);
+    EXPECT_EQ(runner.launch_calls, 0);
+    EXPECT_TRUE(control().async_downloads.empty());
+    EXPECT_EQ(control().live_host_allocations, pinned);
+    EXPECT_EQ(simpler_finalize_run(&runner, rejected.storage), 0);
+    EXPECT_TRUE(rejected.consume_release());
+
+    Attempt partial(runner, 0, 11);
+    partial.args.add_tensor(discarded);
+    partial.args.add_tensor(tensor);
+    ASSERT_EQ(partial.prepare(), 0);
+    const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(partial.storage);
+    const void *record =
+        reinterpret_cast<const void *>(state->prepared_execution->kernel_args.args.run_result_data_base);
+    const auto &bound = bound_runtime(partial).get_orch_args();
+    ASSERT_EQ(bound.tensor_count(), 3);
+    control().failed_download_source = bound.tensor(2).data_as<void>();
+    control().async_copy_rc = -763;
+    ASSERT_EQ(simpler_launch_run(&runner, partial.storage), -763);
+    ASSERT_EQ(control().async_downloads.size(), 1u);
+    const auto &first = control().async_downloads.front();
+    EXPECT_EQ(first.source, bound.tensor(0).data_as<void>());
+    EXPECT_FALSE(first.complete);
+    EXPECT_EQ(first.event, nullptr);
+    EXPECT_TRUE(runner.holds(partial.workspace));
+    EXPECT_EQ(simpler_finalize_run(&runner, partial.storage), -763);
+    EXPECT_TRUE(first.complete);
+    EXPECT_TRUE(partial.empty());
+    EXPECT_FALSE(partial.consume_release());
+    EXPECT_FALSE(runner.holds(partial.workspace));
+    EXPECT_EQ(control().downloads, std::vector<const void *>{record});
+    EXPECT_EQ(control().d2h_bytes, sizeof(DeviceRunResultRegion));
 }
 
 TEST_F(NativeAdmissionTest, PhysicalProgressExceptionsKeepTheSameOwnerRetryable) {
@@ -2433,13 +2568,15 @@ TEST_F(NativeAdmissionTest, PhysicalProgressExceptionsKeepTheSameOwnerRetryable)
                 ASSERT_EQ(simpler_wait_run(&runner, active.storage), 0);
                 ASSERT_EQ(simpler_finalize_run(&runner, active.storage), 0);
                 EXPECT_TRUE(active.empty());
-                EXPECT_EQ(control().d2h_calls, 1u);
+                EXPECT_EQ(control().d2h_calls, 0u);
+                ASSERT_EQ(control().async_downloads.size(), 1u);
+                EXPECT_TRUE(control().async_downloads.front().complete);
             }
         }
     }
 }
 
-TEST_F(NativeAdmissionTest, WorkspaceRetirementPreservesPendingOutputAcrossHostAllocationFailure) {
+TEST_F(NativeAdmissionTest, WorkspaceRetirementReturnsOutputStorageWithoutAllocating) {
     for (bool blocking : {false, true}) {
         SCOPED_TRACE(blocking ? "wait_completion" : "poll");
         ASSERT_EQ(control().bytes, 0u);
@@ -2473,40 +2610,31 @@ TEST_F(NativeAdmissionTest, WorkspaceRetirementPreservesPendingOutputAcrossHostA
             escaped = true;
         }
         const bool allocation_attempted = !std::exchange(refuse_next_host_allocation, false);
-        EXPECT_TRUE(allocation_attempted);
+        EXPECT_FALSE(allocation_attempted);
         EXPECT_FALSE(runner.refuse_retirement_owner);
         EXPECT_FALSE(escaped);
-        const int expected_rc =
-            blocking ? static_cast<int>(PTO_RUNTIME_ERR_INTERNAL) : static_cast<int>(SIMPLER_NATIVE_RUN_POLL_ERROR);
-        EXPECT_EQ(rc, expected_rc);
+        ASSERT_EQ(rc, blocking ? 0 : SIMPLER_NATIVE_RUN_POLL_COMPLETE);
         EXPECT_FALSE(active.empty());
         EXPECT_TRUE(runner.owns_native_run_observation(active.storage));
-        EXPECT_TRUE(runner.holds(active.workspace));
-        EXPECT_EQ(runner.reservations(), 1u);
+        EXPECT_FALSE(runner.holds(active.workspace));
+        EXPECT_EQ(runner.reservations(), 0u);
         EXPECT_EQ(runner.charged(), charged);
         EXPECT_EQ(runner.retained_temp_addr(0), staging);
+        // The observation still owns the prepared arena, independently of the released run bindings.
         for (size_t region = 0; region != arena_refs.size(); ++region)
             EXPECT_EQ(runner.arena_referenced(arena_bank(0), region), arena_refs[region]);
         EXPECT_TRUE(control().observed_streams.empty());
-        EXPECT_EQ(control().d2h_calls, 0u);
-        EXPECT_EQ(active.bytes, std::vector<uint8_t>(active.bytes.size(), 0x71));
-        std::fprintf(
-            stderr, "RETIRE_OWNER entry=%s allocation_consumed=%d escaped=%d rc=%d reservation=%zu\n",
-            blocking ? "wait_completion" : "poll", allocation_attempted, escaped, rc, runner.reservations()
-        );
-        if (blocking) ASSERT_EQ(simpler_wait_run_completion(&runner, active.storage), 0);
-        else ASSERT_EQ(simpler_poll_run(&runner, active.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
-        EXPECT_EQ(runner.reservations(), 0u);
-        EXPECT_TRUE(control().observed_streams.empty());
+        EXPECT_EQ(active.bytes, std::vector<uint8_t>(active.bytes.size(), 0x42));
         EXPECT_EQ(simpler_wait_run(&runner, active.storage), 0);
         EXPECT_EQ(control().observed_streams.size(), 2u);
-        EXPECT_EQ(control().d2h_calls, 0u);
         EXPECT_EQ(simpler_finalize_run(&runner, active.storage), 0);
         EXPECT_TRUE(active.empty());
         EXPECT_FALSE(runner.native_runs_outstanding());
+        for (size_t region = 0; region != arena_refs.size(); ++region)
+            EXPECT_FALSE(runner.arena_referenced(arena_bank(0), region));
         EXPECT_EQ(active.bytes, std::vector<uint8_t>(active.bytes.size(), 0x42));
-        EXPECT_EQ(control().d2h_calls, 1u);
-        EXPECT_EQ(control().d2h_bytes, active.bytes.size());
+        EXPECT_EQ(control().d2h_calls, 0u);
+        EXPECT_EQ(control().async_downloads.size(), 1u);
     }
 }
 
@@ -2526,7 +2654,7 @@ TEST_F(NativeAdmissionTest, PreparedUsesWithEqualMetadataNeedTheirOwnWaitAndObse
         return prepared;
     };
     auto observe = [&](const DeviceRunnerBase::PreparedExecution &prepared) {
-        for (auto fact : {Fact::CopybackReturned, Fact::BindingsReleased, Fact::ContextDestroyed})
+        for (auto fact : {Fact::BindingsReleased, Fact::ContextDestroyed})
             runner.note_prepared_run_fact(prepared.prepared_use, fact);
     };
     auto first = prepare();
@@ -2563,7 +2691,7 @@ TEST_F(NativeAdmissionTest, DroppingPreparedExecutionDoesNotSettleItsOutstanding
     ASSERT_FALSE(outstanding.expired());
     EXPECT_TRUE(runner.prepared_storage_in_use());
     auto retained = outstanding.lock()->resources();
-    for (auto fact : {Fact::CopybackReturned, Fact::BindingsReleased, Fact::ContextDestroyed})
+    for (auto fact : {Fact::BindingsReleased, Fact::ContextDestroyed})
         runner.note_prepared_run_fact(outstanding.lock(), fact);
     EXPECT_TRUE(outstanding.expired());
     EXPECT_TRUE(runner.prepared_storage_in_use());
@@ -2591,7 +2719,7 @@ TEST_F(NativeAdmissionTest, PreparedBackingSurvivesSlotReuseUntilItsObservationE
     EXPECT_FALSE(original.expired());
     EXPECT_EQ(control().d2h_calls, 0u);
     EXPECT_TRUE(control().observed_streams.empty());
-    ASSERT_EQ(simpler_finalize_run_with_delivery(&runner, first.storage, 0), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
     EXPECT_TRUE(original.expired());
     EXPECT_EQ(first.bytes, std::vector<uint8_t>(first.bytes.size(), 0x71));
     EXPECT_EQ(control().d2h_calls, 0u);
@@ -2624,9 +2752,49 @@ TEST_F(NativeAdmissionTest, ReassigningRetainedInputStagingChangesAdmission) {
     }
 }
 
+class HeldOutputRunner : public FencedCompletionRunner {
+public:
+    bool supports_execution_gate() const override { return true; }
+    int bind_execution_gate(PreparedExecution &) override { return 0; }
+};
+
+TEST_F(NativeAdmissionTest, ExecutionGateReclaimsIdleOutputWithoutDisturbingPendingDownload) {
+    HeldOutputRunner runner;
+    runner.use_output_argument();
+    Attempt previous(runner, 1, 1, 64 * 1024);
+    Attempt pending(runner, 0, 2, 1024);
+    ASSERT_EQ(previous.prepare(), 0);
+    auto &transport = control();
+    constexpr size_t budget = 1u << 30;
+    transport.pinned_available = budget;
+    ASSERT_EQ(simpler_launch_run(&runner, previous.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, previous.storage), 0);
+    const auto idle_bytes = budget - transport.pinned_available;
+    ASSERT_EQ(pending.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, pending.storage), 0);
+    ASSERT_EQ(transport.async_downloads.size(), 2u);
+    std::memset(bound_runtime(pending).get_orch_args().tensor(0).data_as<void>(), 0x43, pending.bytes.size());
+
+    // Gate preparation precedes reservation of the next run's output bytes.
+    Attempt next(runner, 1, 3);
+    ASSERT_EQ(next.prepare(), 0);
+    auto &prepared = *static_cast<NativeRunContext<DeviceRunnerBase> *>(next.storage)->prepared_execution;
+    // Account for architecture-specific metadata before applying pressure.
+    ASSERT_TRUE(transport.pinned_refusals.empty());
+    transport.pinned_available = 0;
+    ASSERT_EQ(runner.prepare_execution_gate(prepared), 0);
+    EXPECT_EQ(transport.pinned_refusals, std::vector<size_t>{sizeof(ExecutionGateRecord)});
+    EXPECT_EQ(transport.pinned_available, idle_bytes - sizeof(ExecutionGateRecord));
+    ASSERT_EQ(runner.rollback_unsubmitted_execution_gate(prepared), 0);
+    EXPECT_EQ(transport.pinned_available, idle_bytes);
+    EXPECT_FALSE(transport.async_downloads.back().complete);
+    ASSERT_EQ(simpler_finalize_run(&runner, pending.storage), 0);
+    EXPECT_EQ(pending.bytes, std::vector<uint8_t>(pending.bytes.size(), 0x43));
+}
+
 TEST_F(NativeAdmissionTest, ObservedProgramOutputReusesStagingWithoutPublishingAnotherBlock) {
-    FencedCompletionRunner runner;
-    runner.use_inout_argument();
+    HeldOutputRunner runner;
+    runner.use_output_argument();
     uint64_t staging = 0;
     SimplerWorkspaceReport first{};
     for (uint64_t epoch = 1; epoch <= 3; ++epoch) {
@@ -2641,11 +2809,38 @@ TEST_F(NativeAdmissionTest, ObservedProgramOutputReusesStagingWithoutPublishingA
         }
         EXPECT_EQ(runner.retained_temp_addr(0), staging);
         EXPECT_EQ(report.blocks_published, first.blocks_published);
-        ASSERT_EQ(simpler_launch_run(&runner, call.storage), 0);
+        const bool cancel = epoch == 2;
+        const size_t download = control().async_downloads.size();
+        ASSERT_EQ(simpler_enqueue_run_held(&runner, call.storage, nullptr), 0);
+        ASSERT_EQ(control().async_downloads.size(), download + 1);
+        const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(call.storage);
+        const auto &prepared = *state->active_execution->prepared;
+        const auto decision = cancel ? ExecutionGateDecision::Cancel : ExecutionGateDecision::Go;
+        ASSERT_EQ(simpler_release_execution_gate(&runner, call.storage, static_cast<uint32_t>(decision)), 0);
+        auto *record = reinterpret_cast<ExecutionGateRecord *>(prepared.execution_gate->device_address());
+        record->aicpu.outcome = record->aic.outcome = record->aiv.outcome =
+            static_cast<uint32_t>(cancel ? ExecutionGateOutcome::Cancel : ExecutionGateOutcome::Go);
+        // CANCEL leaves the preceding GO's bytes in the same pure OUT slice.
+        auto *out = bound_runtime(call).get_orch_args().tensor(0).data_as<uint8_t>();
+        if (cancel) {
+            EXPECT_EQ(*out, 0x41);
+        } else {
+            std::memset(out, static_cast<int>(0x40 + epoch), call.bytes.size());
+        }
+        control().events_complete = false;
+        EXPECT_EQ(simpler_poll_run(&runner, call.storage), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+        EXPECT_TRUE(prepared.output_staging);
+        EXPECT_FALSE(control().async_downloads[download].complete);
+        control().events_complete = true;
         ASSERT_EQ(simpler_wait_run_completion(&runner, call.storage), 0);
-        ASSERT_EQ(runner.retained_temp_addr(0), 0u);
-        ASSERT_EQ(simpler_wait_run(&runner, call.storage), 0);
-        ASSERT_EQ(simpler_finalize_run(&runner, call.storage), 0);
+        ASSERT_EQ(prepared.execution_gate->validate_completed(true, true), 0);
+        EXPECT_TRUE(control().async_downloads[download].complete);
+        EXPECT_FALSE(prepared.output_staging);
+        ASSERT_EQ(runner.retained_temp_addr(0), staging);
+        const int expected = cancel ? SIMPLER_NATIVE_RUN_CANCELLED : 0;
+        EXPECT_EQ(simpler_wait_run(&runner, call.storage), expected);
+        EXPECT_EQ(simpler_finalize_run(&runner, call.storage), expected);
+        EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), cancel ? 0x71 : 0x40 + epoch));
     }
 }
 
@@ -2662,24 +2857,25 @@ TEST_F(NativeAdmissionTest, CurrentInputStagingCoversNextBindAfterLateOutputObse
     runner.use_input_argument();
     Attempt input(runner, 0, 2, 2048);
     ASSERT_EQ(input.prepare(), 0);
-    const auto current = runner.retained_temp_addr(0);
-    ASSERT_NE(current, old);
+    void *const current = bound_runtime(input).get_orch_args().tensor(0).data_as<void>();
+    ASSERT_NE(current, nullptr);
+    control().selected_free = input_allocation_base(current, input.bytes.size());
+    ASSERT_NE(control().selected_free, nullptr);
     ASSERT_EQ(simpler_launch_run(&runner, input.storage), 0);
     ASSERT_EQ(simpler_wait_run(&runner, input.storage), 0);
     ASSERT_EQ(simpler_finalize_run(&runner, input.storage), 0);
-    control().selected_free = reinterpret_cast<void *>(old);
     ASSERT_EQ(simpler_wait_run(&runner, output.storage), 0);
     ASSERT_EQ(simpler_finalize_run(&runner, output.storage), 0);
     ASSERT_EQ(control().selected_free_attempts, 0u);
 
-    Attempt next(runner, 0, 3);
+    Attempt next(runner, 0, 3, input.bytes.size());
     ASSERT_EQ(next.prepare(), 0);
-    EXPECT_EQ(runner.retained_temp_addr(0), current);
-    EXPECT_EQ(control().selected_free_attempts, 1u);
+    EXPECT_EQ(bound_runtime(next).get_orch_args().tensor(0).data_as<void>(), current);
+    EXPECT_EQ(control().selected_free_attempts, 0u);
     ASSERT_EQ(simpler_finalize_run(&runner, next.storage), 0);
 }
 
-TEST_F(NativeAdmissionTest, MissingOrOutOfRangeArgumentsSweepIdleStagingBeforeBind) {
+TEST_F(NativeAdmissionTest, MissingOrOutOfRangeArgumentsPreserveReusableStaging) {
     for (bool missing : {true, false}) {
         FencedCompletionRunner runner;
         runner.use_inout_argument();
@@ -2689,18 +2885,23 @@ TEST_F(NativeAdmissionTest, MissingOrOutOfRangeArgumentsSweepIdleStagingBeforeBi
         ASSERT_NE(staging, 0u);
         ASSERT_EQ(simpler_launch_run(&runner, output.storage), 0);
         ASSERT_EQ(simpler_wait_run_completion(&runner, output.storage), 0);
-        ASSERT_EQ(runner.retained_temp_addr(0), 0u);
+        ASSERT_EQ(runner.retained_temp_addr(0), staging);
         ASSERT_EQ(simpler_wait_run(&runner, output.storage), 0);
         ASSERT_EQ(simpler_finalize_run(&runner, output.storage), 0);
 
         Attempt next(runner, 0, 2);
         --next.args.tensor(0).buffer.size;
         const auto *args = missing ? nullptr : &next.args;
-        // A distinct release error proves prepare reached the sweep before bind.
         control().selected_free = reinterpret_cast<void *>(staging);
-        control().selected_free_rc = -761;
-        EXPECT_EQ(simpler_prepare_run(&runner, next.storage, 1, args, &next.config, &next.descriptor), -761);
-        control().selected_free_rc = 0;
+        const int rc = simpler_prepare_run(&runner, next.storage, 1, args, &next.config, &next.descriptor);
+        EXPECT_EQ(rc, missing ? PTO_RUNTIME_ERR_INTERNAL : PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(control().selected_free_attempts, 0u);
+        ASSERT_EQ(runner.retained_temp_addr(0), staging);
+        Attempt retry(runner, 0, 3);
+        ASSERT_EQ(retry.prepare(), 0);
+        EXPECT_EQ(runner.retained_temp_addr(0), staging);
+        EXPECT_EQ(control().selected_free_attempts, 0u);
+        ASSERT_EQ(simpler_finalize_run(&runner, retry.storage), 0);
         control().selected_free = nullptr;
     }
 }
@@ -2710,7 +2911,7 @@ TEST_F(NativeAdmissionTest, ReusedExecutionSlotsPreserveSixUnobservedProgramOutp
     ASSERT_TRUE(runner.set_run_resource_grant(2));
     runner.use_inout_argument();
     std::vector<std::unique_ptr<Attempt>> calls;
-    std::vector<void *> output_backings;
+    std::array<void *, 2> pinned{};
     for (uint64_t invocation = 0; invocation != 6; ++invocation) {
         auto call = std::make_unique<Attempt>(runner, invocation % 2, invocation + 10);
         ASSERT_EQ(call->prepare(), 0) << "an unobserved output is not an execution-slot occupant";
@@ -2719,17 +2920,26 @@ TEST_F(NativeAdmissionTest, ReusedExecutionSlotsPreserveSixUnobservedProgramOutp
         });
         ASSERT_NE(upload, control().uploads.end());
         void *const backing = upload->first;
-        EXPECT_EQ(std::find(output_backings.begin(), output_backings.end(), backing), output_backings.end());
-        output_backings.push_back(backing);
         ASSERT_EQ(simpler_launch_run(&runner, call->storage), 0);
         std::memset(backing, static_cast<int>(0x40 + invocation), call->bytes.size());
         ASSERT_EQ(simpler_poll_run(&runner, call->storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
         EXPECT_EQ(control().d2h_calls, 0u);
         EXPECT_TRUE(control().observed_streams.empty());
+        ASSERT_EQ(control().async_downloads.size(), invocation + 1);
+        const auto &copy = control().async_downloads.back();
+        EXPECT_TRUE(copy.complete);
+        EXPECT_EQ(copy.source, backing);
+        auto &slot = pinned[invocation % 2];
+        if (invocation < 2) slot = copy.destination;
+        EXPECT_EQ(copy.destination, slot);
+        EXPECT_FALSE(runner.holds(call->workspace));
         calls.push_back(std::move(call));
-        for (const auto &unobserved : calls)
-            EXPECT_EQ(unobserved->bytes, std::vector<uint8_t>(unobserved->bytes.size(), 0x71));
+        for (size_t i = 0; i < calls.size(); ++i) {
+            const auto &bytes = calls[i]->bytes;
+            EXPECT_EQ(bytes, std::vector<uint8_t>(bytes.size(), static_cast<uint8_t>(0x40 + i)));
+        }
     }
+    EXPECT_NE(pinned[0], pinned[1]);
     for (size_t remaining = calls.size(); remaining != 0; --remaining) {
         const size_t index = remaining - 1;
         auto &call = *calls[index];
@@ -2739,10 +2949,11 @@ TEST_F(NativeAdmissionTest, ReusedExecutionSlotsPreserveSixUnobservedProgramOutp
         EXPECT_TRUE(call.empty());
         for (size_t i = 0; i < calls.size(); ++i) {
             const auto &bytes = calls[i]->bytes;
-            const uint8_t expected = i < index ? 0x71 : static_cast<uint8_t>(0x40 + i);
+            const uint8_t expected = static_cast<uint8_t>(0x40 + i);
             EXPECT_EQ(bytes, std::vector<uint8_t>(bytes.size(), expected)) << "output " << i << " after " << index;
         }
-        EXPECT_EQ(control().d2h_calls, calls.size() - index);
+        EXPECT_EQ(control().d2h_calls, 0u);
+        EXPECT_EQ(control().async_downloads.size(), calls.size());
         EXPECT_EQ(control().observed_streams.size(), 2 * (calls.size() - index));
     }
 }
@@ -2781,7 +2992,7 @@ TEST_F(NativeAdmissionTest, HbgReusesCompletedInputsWithUnobservedOutputs) {
         EXPECT_EQ(runner.workspace_live_consumers(), 0u);
     }
     std::vector<std::unique_ptr<Call>> calls;
-    std::vector<void *> outputs;
+    void *first_output = nullptr;
     void *input = nullptr;
     size_t first_charge = 0;
     for (size_t index = 0; index != 4; ++index) {
@@ -2804,13 +3015,14 @@ TEST_F(NativeAdmissionTest, HbgReusesCompletedInputsWithUnobservedOutputs) {
         ASSERT_NE(input, nullptr);
         EXPECT_EQ(std::memcmp(input, input_bytes_for_run.data(), input_bytes_for_run.size()), 0);
         void *output = args.tensor(1).data_as<void>();
-        EXPECT_EQ(std::find(outputs.begin(), outputs.end(), output), outputs.end());
-        outputs.push_back(output);
-        EXPECT_LE(runner.charged(), first_charge + index * (output_bytes + 1023));
+        if (index == 0) first_output = output;
+        EXPECT_EQ(output, first_output);
+        EXPECT_EQ(runner.charged(), first_charge);
         ASSERT_EQ(simpler_launch_run(&runner, storage), 0);
         std::memset(output, static_cast<int>(0x41 + index), output_bytes);
         ASSERT_EQ(simpler_wait_run_completion(&runner, storage), 0);
         EXPECT_EQ(control().d2h_calls, 0u);
+        EXPECT_EQ(calls.back()->output, std::vector<uint8_t>(output_bytes, 0x41 + index));
     }
     for (size_t remaining = calls.size(); remaining > 0; --remaining) {
         auto &call = *calls[remaining - 1];
@@ -2820,15 +3032,16 @@ TEST_F(NativeAdmissionTest, HbgReusesCompletedInputsWithUnobservedOutputs) {
             return value == remaining;
         }));
     }
-    EXPECT_EQ(control().d2h_calls, calls.size());
+    EXPECT_EQ(control().d2h_calls, 0u);
+    EXPECT_EQ(control().async_downloads.size(), calls.size());
 }
 
-TEST_F(NativeAdmissionTest, UnmanagedWorkspaceKeepsPendingHostOutputsAcrossSlotReuse) {
+TEST_F(NativeAdmissionTest, UnmanagedWorkspaceKeepsCompletedHostOutputsAcrossSlotReuse) {
     FencedCompletionRunner runner(false);
     ASSERT_FALSE(runner.workspace_enabled());
     runner.use_inout_argument();
     std::vector<std::unique_ptr<Attempt>> calls;
-    std::vector<void *> output_backings;
+    void *first_backing = nullptr;
     for (uint64_t index = 0; index != 2; ++index) {
         auto call = std::make_unique<Attempt>(runner, 0, index + 10);
         ASSERT_EQ(call->prepare(), 0);
@@ -2837,26 +3050,29 @@ TEST_F(NativeAdmissionTest, UnmanagedWorkspaceKeepsPendingHostOutputsAcrossSlotR
         });
         ASSERT_NE(upload, control().uploads.end());
         void *const backing = upload->first;
-        EXPECT_EQ(std::find(output_backings.begin(), output_backings.end(), backing), output_backings.end());
-        output_backings.push_back(backing);
+        if (index == 0) first_backing = backing;
+        EXPECT_EQ(backing, first_backing);
         ASSERT_EQ(simpler_launch_run(&runner, call->storage), 0);
         std::memset(backing, static_cast<int>(0x50 + index), call->bytes.size());
         ASSERT_EQ(simpler_poll_run(&runner, call->storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
         EXPECT_TRUE(control().observed_streams.empty());
         EXPECT_EQ(control().d2h_calls, 0u);
         calls.push_back(std::move(call));
-        for (const auto &pending : calls)
-            EXPECT_EQ(pending->bytes, std::vector<uint8_t>(pending->bytes.size(), 0x71));
+        for (size_t i = 0; i < calls.size(); ++i) {
+            const auto &bytes = calls[i]->bytes;
+            EXPECT_EQ(bytes, std::vector<uint8_t>(bytes.size(), static_cast<uint8_t>(0x50 + i)));
+        }
     }
     for (size_t remaining = calls.size(); remaining != 0; --remaining) {
         const size_t index = remaining - 1;
         auto &call = *calls[index];
         ASSERT_EQ(simpler_wait_run(&runner, call.storage), 0);
-        EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x71));
+        EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), static_cast<uint8_t>(0x50 + index)));
         ASSERT_EQ(simpler_finalize_run(&runner, call.storage), 0);
         EXPECT_TRUE(call.empty());
         EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), static_cast<uint8_t>(0x50 + index)));
-        EXPECT_EQ(control().d2h_calls, calls.size() - index);
+        EXPECT_EQ(control().d2h_calls, 0u);
+        EXPECT_EQ(control().async_downloads.size(), calls.size());
         EXPECT_EQ(control().observed_streams.size(), 2 * (calls.size() - index));
     }
 }
@@ -2922,7 +3138,8 @@ TEST_F(NativeAdmissionTest, CooperativeObservationKeepsProofWhileRetirementIsPen
     ASSERT_EQ(simpler_wait_run(&runner, first.storage), 0);
     ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
     EXPECT_EQ(first.bytes, std::vector<uint8_t>(first.bytes.size(), 0x42));
-    EXPECT_EQ(control().d2h_calls, 1u);
+    EXPECT_EQ(control().d2h_calls, 0u);
+    EXPECT_EQ(control().async_downloads.size(), 2u);
     ASSERT_EQ(simpler_wait_run_completion(&runner, second.storage), 0);
     ASSERT_EQ(simpler_wait_run(&runner, second.storage), 0);
     ASSERT_EQ(simpler_finalize_run(&runner, second.storage), 0);
@@ -2960,7 +3177,8 @@ TEST_F(NativeAdmissionTest, CooperativeRetryCleansUpAfterBlockingRetirementAndJo
     EXPECT_EQ(control().d2h_calls, 0u);
     ASSERT_EQ(simpler_wait_run(&runner, call.storage), 0);
     ASSERT_EQ(simpler_finalize_run(&runner, call.storage), 0);
-    EXPECT_EQ(control().d2h_calls, 1u);
+    EXPECT_EQ(control().d2h_calls, 0u);
+    EXPECT_EQ(control().async_downloads.size(), 1u);
     EXPECT_FALSE(runner.holds(call.workspace));
 
     Attempt next(runner, 0, 11);
@@ -3039,6 +3257,8 @@ static void check_retirement_pending_program_lane(bool blocking) {
         ChipRun second = submit(1, 1, 2);
         EXPECT_TRUE(first.launched());
         set_result(0, 0x42);
+        // A blocking observation can drain both downloads on the shared stream.
+        set_result(1, 0x53);
         control().events_complete = true;
         if (!blocking) {
             EXPECT_FALSE(first.progress_observation());
@@ -3054,7 +3274,6 @@ static void check_retirement_pending_program_lane(bool blocking) {
         EXPECT_EQ(runner.pending_retirements, 1);
         EXPECT_EQ(host[0], std::vector<uint8_t>(host[0].size(), 0x42));
         EXPECT_TRUE(second.launched());
-        set_result(1, 0x53);
         EXPECT_TRUE(second.progress_observation());
         EXPECT_NO_THROW(EXPECT_TRUE(second.wait_until(ChipRun::Deadline::max())));
         EXPECT_EQ(host[1], std::vector<uint8_t>(host[1].size(), 0x53));
@@ -3187,7 +3406,7 @@ TEST_F(NativeAdmissionTest, RetiredProgramCallKeepsItsOutputAndIdentityAcrossBin
     });
     ASSERT_NE(second_upload, control().uploads.end());
     void *const second_output = second_upload->first;
-    ASSERT_NE(second_output, first_output);
+    ASSERT_EQ(second_output, first_output);
     ASSERT_EQ(simpler_launch_run(&runner, second.storage), 0);
     std::memset(second_output, 0x53, second.bytes.size());
     ASSERT_EQ(simpler_poll_run(&runner, second.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
@@ -3201,7 +3420,7 @@ TEST_F(NativeAdmissionTest, RetiredProgramCallKeepsItsOutputAndIdentityAcrossBin
     EXPECT_EQ(control().bytes, owned_bytes) << "refused binding freed call-owned backing";
     EXPECT_TRUE(control().observed_streams.empty());
     EXPECT_EQ(control().d2h_calls, 0u);
-    EXPECT_EQ(first.bytes, std::vector<uint8_t>(first.bytes.size(), 0x71));
+    EXPECT_EQ(first.bytes, std::vector<uint8_t>(first.bytes.size(), 0x42));
 
     control().attach_rc = 0;
     EXPECT_EQ(simpler_wait_run(&runner, first.storage), 0) << "binding refusal must not cache a call error";
@@ -3274,7 +3493,7 @@ TEST_F(NativeAdmissionTest, CompletedBoundariesCannotHideALaterStreamObserverErr
             if (simpler_wait_run(&runner, active.storage) != -735) std::_Exit(6);
             if (simpler_finalize_run(&runner, active.storage) != -735) std::_Exit(7);
             if (control().observed_streams.size() != observations) std::_Exit(8);
-            if (active.bytes != std::vector<uint8_t>(active.bytes.size(), 0x71)) std::_Exit(10);
+            if (control().async_downloads.size() != 1 || !control().async_downloads.front().complete) std::_Exit(10);
             std::_Exit(0);
         },
         ::testing::ExitedWithCode(0), ""
@@ -3304,7 +3523,7 @@ TEST_F(NativeAdmissionTest, FailedObservationWithoutBoundaryProofRetainsTheCall)
     );
 }
 
-TEST_F(NativeAdmissionTest, SdkObserverErrorOutranksPrivateFailureAndPreservesProgramOutputs) {
+TEST_F(NativeAdmissionTest, SdkObserverErrorOutranksPrivateFailureAfterDownload) {
     for (int private_error : {-100, -5}) {
         SCOPED_TRACE(private_error);
         EXPECT_EXIT(
@@ -3337,7 +3556,8 @@ TEST_F(NativeAdmissionTest, SdkObserverErrorOutranksPrivateFailureAndPreservesPr
                 if (control().observed_streams != std::vector<void *>{cpu_stream}) std::_Exit(11);
                 if (control().downloads != std::vector<const void *>{record}) std::_Exit(12);
                 if (control().d2h_bytes != sizeof(DeviceRunResultRegion)) std::_Exit(13);
-                if (active.bytes != std::vector<uint8_t>(active.bytes.size(), 0x71)) std::_Exit(14);
+                if (control().async_downloads.size() != 1 || !control().async_downloads.front().complete)
+                    std::_Exit(14);
                 std::_Exit(0);
             },
             ::testing::ExitedWithCode(0), ""
@@ -5066,7 +5286,10 @@ TEST_F(NativeAdmissionTest, ParkedHbgPrepareKeepsInputOnlyForASavedGraph) {
         ASSERT_EQ(simpler_launch_run(&runner, candidate.storage), 0);
         std::memset(result, 0x42, sizeof(output));
         ASSERT_EQ(simpler_wait_run_completion(&runner, candidate.storage), 0);
-        EXPECT_EQ(output[0], 0);
+        EXPECT_EQ(output[0], 0x42);
+        ASSERT_FALSE(control().async_downloads.empty());
+        EXPECT_EQ(control().async_downloads.back().source, result);
+        EXPECT_TRUE(control().async_downloads.back().complete);
         ASSERT_EQ(simpler_finalize_run(&runner, candidate.storage), 0);
         EXPECT_TRUE(std::all_of(std::begin(output), std::end(output), [](uint8_t value) {
             return value == 0x42;
@@ -5179,7 +5402,7 @@ TEST_F(NativeAdmissionTest, AWaitingPlanCannotReleaseBorrowsWhileItsSlotStillOwn
 }
 
 namespace {
-void check_finalize_prefix_allocation_failure(bool launched, bool delivery_entry) {
+void check_finalize_prefix_allocation_failure(bool launched, bool detail_entry) {
     Runner runner;
     Attempt run(runner, 0, 8100);
     const std::string prefix(160, 'p');
@@ -5205,8 +5428,9 @@ void check_finalize_prefix_allocation_failure(bool launched, bool delivery_entry
     std::memcpy(carrier.data(), run.storage, carrier.size());
 
     const auto finalize = [&] {
-        return delivery_entry ? simpler_finalize_run_with_delivery(&runner, run.storage, 1) :
-                                simpler_finalize_run(&runner, run.storage);
+        char detail[96]{};
+        return detail_entry ? simpler_finalize_run_with_detail(&runner, run.storage, detail, sizeof(detail)) :
+                              simpler_finalize_run(&runner, run.storage);
     };
     refused_host_allocation_bytes = refused_host_allocation_count = 0;
     refuse_next_host_allocation = true;
@@ -5219,8 +5443,8 @@ void check_finalize_prefix_allocation_failure(bool launched, bool delivery_entry
     }
     const bool fault_unconsumed = std::exchange(refuse_next_host_allocation, false);
     std::printf(
-        "FINALIZE_PREFIX backend=onboard launched=%d delivery_entry=%d consumed=%zu escaped=%d rc=%d bytes=%zu\n",
-        launched, delivery_entry, refused_host_allocation_count, escaped, rc, refused_host_allocation_bytes
+        "FINALIZE_PREFIX backend=onboard launched=%d detail_entry=%d consumed=%zu escaped=%d rc=%d bytes=%zu\n",
+        launched, detail_entry, refused_host_allocation_count, escaped, rc, refused_host_allocation_bytes
     );
     EXPECT_FALSE(fault_unconsumed);
     EXPECT_EQ(refused_host_allocation_count, 1u);
@@ -5255,16 +5479,16 @@ void check_finalize_prefix_allocation_failure(bool launched, bool delivery_entry
 }  // namespace
 
 TEST_F(NativeAdmissionTest, FinalizePrefixAllocationFailureKeepsPreparedOwnerRetryable) {
-    for (bool delivery_entry : {false, true}) {
-        SCOPED_TRACE(delivery_entry);
-        check_finalize_prefix_allocation_failure(false, delivery_entry);
+    for (bool detail_entry : {false, true}) {
+        SCOPED_TRACE(detail_entry);
+        check_finalize_prefix_allocation_failure(false, detail_entry);
     }
 }
 
 TEST_F(NativeAdmissionTest, FinalizePrefixAllocationFailureKeepsLaunchedOwnerRetryable) {
-    for (bool delivery_entry : {false, true}) {
-        SCOPED_TRACE(delivery_entry);
-        check_finalize_prefix_allocation_failure(true, delivery_entry);
+    for (bool detail_entry : {false, true}) {
+        SCOPED_TRACE(detail_entry);
+        check_finalize_prefix_allocation_failure(true, detail_entry);
     }
 }
 
@@ -5409,7 +5633,6 @@ TEST_F(NativeAdmissionTest, FrameworkTransferRefusesHostInputAtItsRuntimeBoundar
     const auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
     ASSERT_TRUE(state->physical_complete);
     ASSERT_TRUE(state->execution_retired);
-    ASSERT_TRUE(state->copyback_returned);
     ASSERT_TRUE(state->bindings_released);
     ASSERT_FALSE(state->result_observed);
     ASSERT_EQ(state->completion_rc, 0);
@@ -9168,14 +9391,14 @@ TEST_F(NativeAdmissionTest, PolledHostOutputSurvivesWaitAndFinalizeBindRefusals)
     EXPECT_EQ(runner.bind_calls, binds + 1);
     EXPECT_EQ(runner.drain_calls, 0);
     ASSERT_FALSE(call.empty());
-    EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x71));
+    EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x42));
 
     runner.fail_bind_on_call = binds + 2;
     EXPECT_EQ(simpler_finalize_run(&runner, call.storage), runner.bind_error);
     EXPECT_EQ(runner.bind_calls, binds + 2);
     EXPECT_EQ(runner.drain_calls, 0);
     ASSERT_FALSE(call.empty());
-    EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x71));
+    EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x42));
 
     runner.fail_bind_on_call = 0;
     EXPECT_EQ(simpler_finalize_run(&runner, call.storage), 0);
@@ -9236,16 +9459,18 @@ static void check_lane_bind_refusal(bool fail_poll) {
     }
     EXPECT_EQ(runner.drain_calls, 1);
     EXPECT_EQ(std::count(control().downloads.begin(), control().downloads.end(), backing), 0);
-    EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x71));
+    ASSERT_EQ(control().async_downloads.size(), 1u);
+    EXPECT_EQ(control().async_downloads.front().source, backing);
+    EXPECT_TRUE(control().async_downloads.front().complete);
     EXPECT_TRUE(worker.native_runs_.empty());
     EXPECT_EQ(runner.reservations(), 0u);
 }
 
-TEST_F(NativeAdmissionTest, LanePollBindRefusalWithholdsHostOutputDuringSuccessfulCleanup) {
+TEST_F(NativeAdmissionTest, LanePollBindRefusalPreservesErrorDuringSuccessfulCleanup) {
     check_lane_bind_refusal(/*fail_poll=*/true);
 }
 
-TEST_F(NativeAdmissionTest, LaneWaitBindRefusalWithholdsHostOutputThroughWorkerClose) {
+TEST_F(NativeAdmissionTest, LaneWaitBindRefusalPreservesErrorThroughWorkerClose) {
     check_lane_bind_refusal(/*fail_poll=*/false);
 }
 
@@ -9359,7 +9584,6 @@ TEST_F(NativeAdmissionTest, WorkerFirstWaitBindRefusalRetriesBackendAndPreserves
                 EXPECT_EQ(message.find("107002"), std::string::npos);
             }
             EXPECT_TRUE(threw);
-            EXPECT_EQ(host_bytes, std::vector<uint8_t>(host_bytes.size(), 0x71));
         }
         EXPECT_TRUE(worker.native_runs_.empty());
         EXPECT_EQ(runner.reservations(), 0u);

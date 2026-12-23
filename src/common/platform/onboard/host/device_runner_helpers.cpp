@@ -97,7 +97,9 @@ static int release_upload_source(void *&source) {
     return rc;
 }
 
-int reserve_upload_source(SlotPersistentArgs &slot, size_t upload_bytes, bool optional) {
+static int reserve_upload_source(
+    SlotPersistentArgs &slot, size_t upload_bytes, const PinnedHostAllocator &allocate_host, bool optional
+) {
     if (int rc = release_upload_source(slot.pending_upload_release); rc != 0) return rc;
     if (slot.runtime_upload_bytes >= upload_bytes) return 0;
     // Keep the prerequisites available if optional snapshot growth fails.
@@ -106,7 +108,7 @@ int reserve_upload_source(SlotPersistentArgs &slot, size_t upload_bytes, bool op
         slot.runtime_upload_bytes = 0;
     }
     void *source = nullptr;
-    const int rc = rtMallocHost(&source, upload_bytes, 0);
+    const int rc = allocate_host(&source, upload_bytes);
     if (rc != 0 || !source) {
         slot.pending_upload_release = source;
         if (int free_rc = release_upload_source(slot.pending_upload_release); free_rc != 0) return free_rc;
@@ -119,7 +121,8 @@ int reserve_upload_source(SlotPersistentArgs &slot, size_t upload_bytes, bool op
 }
 
 int reserve_slot_runtime_args(
-    const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot, uint64_t metadata_bytes
+    const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot, uint64_t metadata_bytes,
+    const PinnedHostAllocator &allocate_host
 ) {
     if (slot.private_initialization_pending) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (slot.shared_state == nullptr) {
@@ -136,11 +139,12 @@ int reserve_slot_runtime_args(
         if (copy_rc != 0) return copy_rc;
         slot.workers_initialized = true;
     }
-    return reserve_upload_source(slot, metadata_bytes);
+    return reserve_upload_source(slot, metadata_bytes, allocate_host, /*optional=*/false);
 }
 
 int KernelArgsHelper::prepare_runtime_args(
-    const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot
+    const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot,
+    const PinnedHostAllocator &allocate_host
 ) {
     if (runtime_args_state_ == RuntimeArgsState::Prepared) return PTO_RUNTIME_ERR_INVALID_STATE;
     // Ahead of the allocation and of the snapshot, so a descriptor carrying
@@ -155,8 +159,9 @@ int KernelArgsHelper::prepare_runtime_args(
     release_run_view();
     allocator_ = &allocator;
 
-    const int reserve_rc =
-        reserve_slot_runtime_args(host_runtime, allocator, slot, slot.staged_launch_metadata.non_pinned_size());
+    const int reserve_rc = reserve_slot_runtime_args(
+        host_runtime, allocator, slot, slot.staged_launch_metadata.non_pinned_size(), allocate_host
+    );
     if (reserve_rc != 0) return reserve_rc;
     const size_t publish_bytes = runtime_device_copy_size(host_runtime);
     runtime_image_.prepare(host_runtime, publish_bytes);
@@ -276,7 +281,7 @@ int KernelArgsHelper::prepare_device_snapshot(const SnapshotUpload &upload) {
     if (bytes == 0) return 0;
 
     auto &slot = *slot_;
-    const int reserve_rc = reserve_upload_source(slot, bytes, /*optional=*/true);
+    const int reserve_rc = reserve_upload_source(slot, bytes, allocate_rt_pinned_host, /*optional=*/true);
     if (reserve_rc != 0 || slot.runtime_upload_bytes < bytes) return reserve_rc;
     if (slot.snapshot_capacity < bytes) {
         const int release_rc = release_device_snapshot(slot, *allocator_);

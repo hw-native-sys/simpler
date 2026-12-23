@@ -27,7 +27,7 @@
  *   - prepared run: simpler_register_callable, simpler_prepare_run,
  *                   simpler_launch_run, simpler_launch_run_joined,
  *                   simpler_poll_run, simpler_wait_run,
- *                   simpler_finalize_run_with_delivery, simpler_finalize_run,
+ *                   simpler_finalize_run_with_detail, simpler_finalize_run,
  *                   simpler_run, simpler_launch_run_on_stream,
  *                   simpler_validate_caller_stream, simpler_validate_execution_context,
  *                   simpler_unregister_callable,
@@ -1090,7 +1090,7 @@ int simpler_run(
  * A successful prepare must be paired with simpler_finalize_run(), even when
  * launch is abandoned or fails. For staged Program tensors the runtime borrows
  * the caller's immutable ChipStorageTaskArgs snapshot at `args` through final
- * release, including deferred output delivery and finalize retries.
+ * release, including finalize retries.
  *
  * SIMPLER_RUNTIME_ERR_RESOURCE_WAIT can park an already built graph. Retry
  * with the same callable, directions, ordered tensor descriptors (including
@@ -1259,9 +1259,9 @@ int supports_joined_diagnostic_launch_ctx(DeviceContextHandle ctx, RuntimeHandle
  * The successor's native submission reaches the device while the predecessor is
  * still executing; the device still executes one at a time, ordered by a queued
  * wait for the predecessor's whole-operator completion boundary. Each call
- * retains its own results and output backing. Explicit observation synchronizes
- * that call's retained streams, so later work on those streams can affect its
- * latency or returned SDK error; per-call SDK error isolation is not promised.
+ * keeps its own result. Explicit observation synchronizes that call's retained
+ * streams, so later work on those streams can affect its latency or returned
+ * SDK error. Per-call SDK error isolation is not promised.
  *
  * Returns PTO_RUNTIME_ERR_UNSUPPORTED, having changed nothing, when this
  * context, this runtime or this moment cannot order the two — the run is still
@@ -1285,9 +1285,10 @@ int simpler_enqueue_run_held(DeviceContextHandle ctx, RuntimeHandle runtime, Run
 int simpler_release_execution_gate(DeviceContextHandle ctx, RuntimeHandle runtime, uint32_t decision);
 
 /**
- * Nonblocking own-execution completion query after launch. Returns POLL_*.
- * COMPLETE proves owned physical retirement, without reading semantic status
- * or copying Program outputs. The live call still requires wait/finalize.
+ * Query this run's completion without waiting and retire it when ready.
+ * Retirement may perform synchronous Program output D2H. Returns POLL_*.
+ * COMPLETE proves physical retirement. Wait/finalize must still establish
+ * success before reading HOST outputs, which may already have changed.
  */
 int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
@@ -1333,32 +1334,27 @@ int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runt
 int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
 /**
- * Wait if needed, validate/copy results, and release the opaque prepared run.
+ * Wait if needed and release the opaque prepared run. Once launched, HOST
+ * outputs may change before finalization. Use them only after success.
+ * A failed execution leaves OUT and INOUT contents unspecified.
  * Also safely aborts a run that was prepared but never launched.
  * A launch explicitly known not to have submitted execution-visible work
  * leaves its release marker after successful cleanup. A returned
  * NotStarted transaction supplies that fact; a backend exception or an absent
  * ActiveExecution alone does not. The original launch error remains observable.
- * Onboard binding-cleanup failure keeps the carrier live for a finalize retry;
- * returned copyback is not repeated and the carrier cannot be launched again.
+ * Onboard binding-cleanup failure keeps the carrier live for a finalize retry.
+ * That carrier cannot be launched again.
  * An unverified A5 HBG URMA drain retains the queue claim, domain and borrowed
  * buffers for device recovery and preserves any earlier execution error.
  */
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
 /**
- * Internal worker finalization: observe and release the run while permitting
- * (1) or withholding (0) successful Program HOST-output delivery. A rejected
- * result still owes the same drain and ownership cleanup. The run's own native
- * status is returned unchanged; an earlier lane failure is reported by its
- * caller. This operation is required before a worker accepts any run.
+ * Finalize and optionally retrieve the first orchestrator fatal. Pass a zeroed
+ * buffer of at least 96 bytes for detail, or nullptr and zero to omit it.
+ * The runtime and its host consumers must be rebuilt together.
  */
-int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs);
-
-/** Optional diagnostic variant. Supply a zeroed buffer of at least 96 bytes for the first orchestrator fatal. */
-int simpler_finalize_run_with_error(
-    DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs, char *detail, size_t capacity
-);
+int simpler_finalize_run_with_detail(DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity);
 
 // Internal same-build framework owner operations. Transfer requires independently
 // retired eager DEVICE/NONE work without requested diagnostics/model references.

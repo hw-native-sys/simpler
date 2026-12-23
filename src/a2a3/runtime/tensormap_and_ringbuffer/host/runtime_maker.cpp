@@ -25,9 +25,9 @@
  *     endpoint rather than passing over it
  *
  * copy_back_run_outputs_impl:
- *   - Reads the device-side status of a failed run that reached a stream
- *   - Copies OUTPUT/INOUT tensors back from device to host (read-only inputs
- *     are skipped). Releases nothing
+ *   - Reports failed execution using the observed device status.
+ *   - Copies OUT/INOUT tensors on simulator success. Onboard Program runs
+ *     queue D2H on the AICPU stream and finish the Host copy at retirement.
  *
  * release_run_bindings_impl:
  *   - Ends the borrow of the accepted arguments. The platform owns the staging block.
@@ -436,8 +436,7 @@ extern "C" int copy_in_run_inputs_impl(const Runtime *runtime, const HostApi *ap
 /**
  * Release the tensor bindings the bind recorded.
  *
- * Its own entry rather than the tail of the copy-back, so that reading a run's
- * results and retiring the device memory behind them are separately orderable.
+ * Onboard retirement can release bindings before the final stream verdict.
  */
 extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     if (runtime == nullptr || api == nullptr) {
@@ -448,7 +447,7 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     return 0;
 }
 
-// Return the copy-back status. The caller retains the execution error and releases the bindings.
+// Failure diagnostics accept a null runtime after onboard retirement has released the bindings.
 extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched) {
     if (runtime == nullptr && execution_rc == 0) {
         LOG_ERROR("Runtime pointer is null");

@@ -241,10 +241,10 @@ A complete `Worker::run()` call traverses all three tiers:
    - releases dependents into the ready queue
    - on the last task, writes FIN back to the host
 
-5. Host
-   - polls host-visible completion flag
-   - copies outputs D2H
-   - frees GM
+5. Program output and retirement
+   - With pinned staging, the AICPU stream waits for AICore then queues output D2H
+   - After proof of completion, Host copies from staging or reads directly if pinned memory ran out
+   - Host checks the stream verdict before reporting success
 ```
 
 The detailed wire formats and queue shapes are documented in

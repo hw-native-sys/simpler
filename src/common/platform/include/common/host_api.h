@@ -309,12 +309,9 @@ struct HostApiOps {
     int (*acquire_calendar_sample_storage)(
         void *, uint32_t, size_t, size_t, void **, void **, std::shared_ptr<void> *
     ) = nullptr;
-    // Acquire and release a per-pipeline-slot pinned host scratch buffer for
-    // coalescing synchronous retained-temp H2D and D2H transfers. The slot
-    // buffer is checked out exclusively until release_host_transfer_staging()
-    // runs; a concurrent acquire on the same slot returns non-zero so the
-    // caller falls back to direct per-tensor transfers. Optional: nullptr
-    // (e.g. simulation or mocks) keeps transfers on the direct per-tensor path.
+    // Optional exclusive checkout of per-slot pinned storage for synchronous
+    // transfers. A5 HBG can coalesce H2D or use direct copies if unavailable.
+    // The onboard runner reserves staging for asynchronous D2H separately.
     int (*acquire_host_transfer_staging)(
         void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **host_out
     ) = nullptr;

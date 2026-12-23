@@ -535,7 +535,7 @@ struct ChipRunLaneState {
     }
 
     void retire_execution(const std::shared_ptr<ChipRunState> &run, bool observing = false) {
-        // Physical retirement returns execution capacity. The handle still owns its result and Program IO.
+        // Physical retirement returns execution capacity. The handle still owns its result.
         completed.push_back(run);
         release_device_spans(run, true);
         run->phase = ChipRunState::Phase::ENDED;
@@ -585,10 +585,7 @@ struct ChipRunLaneState {
     }
 
     void finish(const std::shared_ptr<ChipRunState> &run, std::exception_ptr joined_failure = {}) noexcept {
-        // A later successful cleanup cannot establish a healthy result after
-        // this lane already observed failure. Withhold Program HOST delivery
-        // before finalization, while preserving its mandatory cleanup and this run's own error;
-        // previously confirmed terminal results no longer enter this path.
+        // A successful cleanup cannot clear a previously observed lane failure.
         const std::exception_ptr prior_poison = poison;
         if (prior_poison != nullptr && run->poison_error == nullptr) run->poison_error = prior_poison;
         auto record_finalize_error = [&](const std::exception_ptr &finalize_error) {
@@ -604,21 +601,14 @@ struct ChipRunLaneState {
         bool finalized = true;
         bool no_submission_released = false;
         try {
-            worker->finalize_native_run_impl(
-                run->native_run, &no_submission_released,
-                run->error == nullptr && prior_poison == nullptr && joined_failure == nullptr,
-                &run->native_context_destroyed
-            );
+            worker->finalize_native_run_impl(run->native_run, &no_submission_released, &run->native_context_destroyed);
         } catch (const CoreSwimlaneCaptureFailed &) {
             record_finalize_error(std::current_exception());
         } catch (...) {
             finalized = no_submission_released;
             const std::exception_ptr finalize_error = std::current_exception();
             record_finalize_error(finalize_error);
-            if (!finalized) {
-                worker->withhold_native_run_outputs(run->native_run);
-                poison_with(run, joined_failure != nullptr ? joined_failure : finalize_error);
-            }
+            if (!finalized) poison_with(run, joined_failure != nullptr ? joined_failure : finalize_error);
         }
         if (joined_failure != nullptr && !no_submission_released) poison_with(run, joined_failure);
         if (prior_poison != nullptr && run->error == nullptr) run->error = prior_poison;
@@ -635,9 +625,7 @@ struct ChipRunLaneState {
                 }
             } catch (...) {}
         }
-        // After the finalize, never before: that call drains the device work,
-        // delivers or withholds this run's outputs and releases its bindings,
-        // ending the last consumer of a borrowed address.
+        // A borrowed address stays live through the device drain and binding release.
         release_device_spans(run, finalized);
         run->phase = ChipRunState::Phase::TERMINAL;
         // By identity rather than from the front. Ordinarily the front is what
@@ -808,9 +796,7 @@ struct ChipRunLaneState {
         bool finalized = true;
         if (run->phase == ChipRunState::Phase::PREPARED) {
             try {
-                worker->finalize_native_run_impl(
-                    run->native_run, nullptr, !retry_on_close, &run->native_context_destroyed
-                );
+                worker->finalize_native_run_impl(run->native_run, nullptr, &run->native_context_destroyed);
             } catch (...) {
                 // The admission failure is this run's first cause and is kept:
                 // a cleanup that then failed is a second fact about the lane,
@@ -1124,8 +1110,7 @@ struct ChipRunLaneState {
                 return false;
             }
             if (target->observation_started) {
-                // Observation failure is not a last-use proof. Preserve the
-                // runtime verdict and suppress HOST delivery before cleanup.
+                // Observation failure is not a last-use proof. Preserve the runtime verdict through cleanup.
                 if (target->error == nullptr) target->error = poll_error;
                 poison_with(target, target->error);
                 if (target->owner == ChipRunOwner::FrameworkObserver) std::rethrow_exception(target->error);
@@ -1138,8 +1123,7 @@ struct ChipRunLaneState {
                 poison_with(target, target->error);
                 std::rethrow_exception(target->error);
             }
-            // Withhold outputs before cleanup, but let a native error take precedence over the poll error.
-            worker->withhold_native_run_outputs(target->native_run);
+            // A native error takes precedence over the poll error.
             finish(target);
             if (target->error == nullptr) target->error = poll_error;
             poison_with(target, target->error);
@@ -1230,8 +1214,8 @@ struct ChipRunLaneState {
             return DrainOutcome::Progressed;
         }
         if (run->waiting_attempt && !completed.empty()) {
-            // Actual workspace pressure may require delivery of an old call's
-            // retained host outputs. Poll/progress never takes this path.
+            // Workspace pressure may require an older call's finalization.
+            // Poll and progress never take this path.
             const auto previous = completed.front();
             if (previous->owner == ChipRunOwner::FrameworkObserver && !observe) {
                 if (!transfer_framework(previous)) throw std::runtime_error("framework transfer is busy");
@@ -1759,7 +1743,7 @@ void ChipRun::finalize_after_last_use() {
     if (!run_->native_run) lane_->rethrow_run_error(run_);
     std::exception_ptr error;
     try {
-        lane_->worker->finalize_native_run_impl(run_->native_run, nullptr, false, &run_->native_context_destroyed);
+        lane_->worker->finalize_native_run_impl(run_->native_run, nullptr, &run_->native_context_destroyed);
     } catch (...) {
         error = std::current_exception();
     }

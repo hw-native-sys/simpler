@@ -422,7 +422,6 @@ def _controlled_stream_fault_case(
     alter_log=None,
     alter_error=None,
     wrong_success_output=False,
-    copied_failed_output=False,
     fatal_succeeds=False,
     missing_frame=False,
     fault_index=None,
@@ -491,8 +490,8 @@ def _controlled_stream_fault_case(
                     f"runner=0xabc rc=507018 generation={generation} "
                     f"dispatch_id={dispatch} pipeline_slot={slot} cid=1 chip_hash=0x1 chip_dev=0x2 runtime_args=0x3"
                 )
-            if copied_failed_output:
-                module.torch.frombuffer(self.buffers[2].shm.buf, dtype=module.torch.float32)[-1] = 1
+            # Device writes can reach the output before the stream reports an error.
+            module.torch.frombuffer(self.buffers[2].shm.buf, dtype=module.torch.float32)[-1] = 1
             if self.index == count - 1:
                 if alter_log is not None:
                     log.write_text(alter_log(log.read_text()))
@@ -667,14 +666,11 @@ def test_queued_fault_uses_owned_native_error_without_device_timing(scene, monke
 
 
 @pytest.mark.parametrize("scene", ["a2a3_narrow", "a5_narrow", "a5_wide"])
-@pytest.mark.parametrize(
-    "fault", ["bare_poison", "unsupported_status", "copied_failure", "fatal_success", "missing_frame"]
-)
-def test_queued_fault_keeps_failure_output_identity_and_drain_guards(scene, fault, monkeypatch, tmp_path):
+@pytest.mark.parametrize("fault", ["bare_poison", "unsupported_status", "fatal_success", "missing_frame"])
+def test_queued_fault_keeps_error_identity_and_drain_guards(scene, fault, monkeypatch, tmp_path):
     controls = {
         "bare_poison": {"alter_error": lambda _error: "chip run lane is poisoned"},
         "unsupported_status": {"alter_error": lambda error: error.replace("507018", "507046")},
-        "copied_failure": {"copied_failed_output": True},
         "fatal_success": {"fatal_succeeds": True},
         "missing_frame": {"missing_frame": True},
     }
@@ -682,7 +678,6 @@ def test_queued_fault_keeps_failure_output_identity_and_drain_guards(scene, faul
     reason = {
         "bare_poison": "unsupported or unowned stream error",
         "unsupported_status": "unsupported or unowned stream error",
-        "copied_failure": "failed observation copied output",
         "fatal_success": "completed successfully",
         "missing_frame": "five accepted native identities" if scene.endswith("wide") else "two runs were not both seen",
     }[fault]

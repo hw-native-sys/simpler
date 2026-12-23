@@ -26,9 +26,10 @@
  *   - Sets up runtime state for host orchestration
  *
  * copy_back_run_outputs_impl / release_run_bindings_impl:
- *   - Copies tensors marked for readback to their host addresses, then releases
- *     the argument bindings. The workspace can reuse a separate read-only input
- *     block after device execution completes and its last reference ends.
+ *   - Reports execution failures and copies OUT/INOUT tensors on simulator success.
+ *     The onboard runner handles Program outputs on the AICPU stream and at retirement.
+ *   - Releases argument bindings. A separate read-only input block becomes reusable
+ *     after device execution completes and its last reference ends.
  */
 
 #include <dlfcn.h>
@@ -1596,8 +1597,7 @@ extern "C" int copy_in_run_inputs_impl(const Runtime * /*runtime*/, const HostAp
 /**
  * Release the tensor bindings the bind recorded.
  *
- * Its own entry rather than the tail of the copy-back, so that reading a run's
- * results and retiring the device memory behind them are separately orderable.
+ * Onboard retirement can release bindings before the final stream verdict.
  */
 extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     if (runtime == nullptr || api == nullptr) {
@@ -1618,18 +1618,13 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
 }
 
 /**
- * Inspect one run's results.
+ * Report the observed execution failure or copy a successful simulator run's outputs.
  *
- * A failed launch can report its own terminal status and retirement detail.
- * Only successful executions deliver tensor outputs.
- *
- * It releases nothing; `release_run_bindings_impl` ends the bindings it reads.
- *
- * @param runtime       Pointer to Runtime
+ * @param runtime       Required for simulator copies. Onboard diagnostics pass nullptr.
  * @param execution_rc  Device-runner drain status after successful enqueue,
  *                      or enqueue status on failure
  * @param launched      Nonzero when this run reached a stream
- * @return Output delivery status. The platform retains the execution error.
+ * @return Copy status. The platform retains the execution error.
  */
 extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched) {
     if (runtime == nullptr && execution_rc == 0) {

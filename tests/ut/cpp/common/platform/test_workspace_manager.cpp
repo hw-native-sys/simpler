@@ -95,7 +95,6 @@ void report_launched_and_drained(WorkspaceManager &m, const WorkspaceManager::Ru
 }
 
 void report_host_side_done(WorkspaceManager &m, const WorkspaceManager::Run &run) {
-    m.note_run_fact(run, WorkspaceManager::RunFact::CopybackReturned);
     m.note_run_fact(run, WorkspaceManager::RunFact::BindingsReleased);
 }
 
@@ -180,7 +179,7 @@ TEST(WorkspaceManager, SameSlotReadersKeepIndependentProofsWhenObservationLags) 
     EXPECT_EQ(manager.live_drainable_consumers(), 1u);
 }
 
-TEST(WorkspaceManager, ExecutionInputCanBeReusedBeforeOutputsAreObserved) {
+TEST(WorkspaceManager, ScratchAndStagingRetireTogetherAfterDrainAndBindingRelease) {
     FakeBackend backend;
     WorkspaceManager manager;
     auto run = std::make_shared<WorkspaceRun>();
@@ -194,16 +193,24 @@ TEST(WorkspaceManager, ExecutionInputCanBeReusedBeforeOutputsAreObserved) {
     void *output = manager.acquire(WorkspaceManager::staging_region(0), run, 1024);
     ASSERT_NE(output, nullptr);
 
+    void *scratch =
+        manager.acquire(WorkspaceManager::arena_region(0, WorkspaceManager::ArenaRegion::GmHeap), run, 1024);
+    ASSERT_NE(scratch, nullptr);
+
     manager.note_run_fact(run, WorkspaceManager::RunFact::Launched);
-    EXPECT_FALSE(manager.retire_execution(run));
     EXPECT_EQ(reuse_execution_input(manager, peer, 4096), nullptr);
     manager.note_run_fact(run, WorkspaceManager::RunFact::DrainProvedComplete);
-    ASSERT_TRUE(manager.retire_execution(run));
-    EXPECT_EQ(reuse_execution_input(manager, peer, 4096), input);
-    EXPECT_EQ(manager.block_state(output), WorkspaceManager::BlockState::Referenced);
+    for (void *block : {scratch, input, output})
+        EXPECT_EQ(manager.block_state(block), WorkspaceManager::BlockState::Referenced);
+    EXPECT_EQ(reuse_execution_input(manager, peer, 4096), nullptr);
+    report_host_side_done(manager, run);
+    for (void *block : {scratch, input, output})
+        EXPECT_EQ(manager.block_state(block), WorkspaceManager::BlockState::ProvenUnused);
 
-    // Only an idle input can fund a larger request, and cancelling the
-    // unsubmitted prepare does not change the earlier output's ownership.
+    // Cancelling a new input reservation can fund growth without disturbing
+    // an independent consumer of the old output block.
+    EXPECT_EQ(reuse_execution_input(manager, peer, 4096), input);
+    ASSERT_TRUE(manager.reference(output, third));
     const auto other = WorkspaceManager::arena_region(1, WorkspaceManager::ArenaRegion::GmHeap);
     EXPECT_EQ(manager.acquire(other, third, 10 * 1024), nullptr);
     manager.release_unsubmitted_attempt_refs(peer, false);
@@ -223,7 +230,7 @@ TEST(WorkspaceManager, OverlappingSlotsKeepBothExecutionInputsAcrossRetirement) 
     void *first = manager.acquire(inputs, run, 4096);
     ASSERT_NE(first, nullptr);
     report_launched_and_drained(manager, run);
-    ASSERT_TRUE(manager.retire_execution(run));
+    report_host_side_done(manager, run);
 
     ASSERT_EQ(reuse_execution_input(manager, peer, 4096), first);
     ASSERT_EQ(reuse_execution_input(manager, third, 8192), nullptr);
@@ -232,12 +239,12 @@ TEST(WorkspaceManager, OverlappingSlotsKeepBothExecutionInputsAcrossRetirement) 
     ASSERT_NE(second, first);
     for (int i = 0; i < 8; ++i) {
         report_launched_and_drained(manager, peer);
-        ASSERT_TRUE(manager.retire_execution(peer));
+        report_host_side_done(manager, peer);
         ASSERT_EQ(manager.reclaim_obsolete(), 0);
         peer = std::make_shared<WorkspaceRun>();
         EXPECT_EQ(reuse_execution_input(manager, peer, 4096), first);
         report_launched_and_drained(manager, third);
-        ASSERT_TRUE(manager.retire_execution(third));
+        report_host_side_done(manager, third);
         ASSERT_EQ(manager.reclaim_obsolete(), 0);
         third = std::make_shared<WorkspaceRun>();
         EXPECT_EQ(reuse_execution_input(manager, third, 8192), second);
@@ -397,9 +404,7 @@ TEST(WorkspaceManager, ADrainThatDidNotProveCompletionDoesNotRetire) {
     void *block = m.acquire(WorkspaceManager::arena_region(0, WorkspaceManager::ArenaRegion::GmHeap), run, 4096);
     ASSERT_NE(block, nullptr);
 
-    // Everything except the drain's own success: an attempted drain, a returned
-    // copy-back and released bindings. The device side is not settled, so the
-    // block keeps its consumer.
+    // Releasing bindings does not prove that an attempted drain completed.
     m.note_run_fact(run, WorkspaceManager::RunFact::Launched);
     m.note_run_fact(run, WorkspaceManager::RunFact::DrainAttempted);
     report_host_side_done(m, run);
@@ -887,8 +892,6 @@ TEST(WorkspaceManagerOwnership, ARunIsLiveFromItsFirstReferenceUntilItRetires) {
     m.note_run_fact(run, WorkspaceManager::RunFact::DrainAttempted);
     m.note_run_fact(run, WorkspaceManager::RunFact::DrainProvedComplete);
     // Device side proved, host side not: still live.
-    EXPECT_EQ(m.live_drainable_consumers(), 1u);
-    m.note_run_fact(run, WorkspaceManager::RunFact::CopybackReturned);
     EXPECT_EQ(m.live_drainable_consumers(), 1u);
     m.note_run_fact(run, WorkspaceManager::RunFact::BindingsReleased);
     EXPECT_EQ(m.live_drainable_consumers(), 0u);
@@ -2013,7 +2016,6 @@ TEST(WorkspaceManagerOwnership, AnUnreportedDrainQuarantinesTheRegionTheNextRunR
             m.note_run_fact(run, WorkspaceManager::RunFact::DrainAttempted);
             m.note_run_fact(run, WorkspaceManager::RunFact::DrainProvedComplete);
         }
-        m.note_run_fact(run, WorkspaceManager::RunFact::CopybackReturned);
         m.note_run_fact(run, WorkspaceManager::RunFact::BindingsReleased);
         m.note_run_fact(run, WorkspaceManager::RunFact::ContextDestroyed);
 

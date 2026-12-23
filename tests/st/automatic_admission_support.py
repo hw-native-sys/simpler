@@ -563,14 +563,14 @@ class AutomaticAdmissionScene(SceneTestCase):
                     records = []
                     # A strong wait may observe a queued successor's fault. Only
                     # this pair's owned observation can anchor propagated failure.
+                    good_outcome = (None, None, good_error)
+                    if good_error is None:
+                        good_outcome = (tensors[2].clone(), torch.full_like(tensors[2], self.expected(19.0)), None)
                     stream_evidence._assert_stream_observations(
                         trace,
                         worker._chip_pids[0],
                         case_runs,
-                        [
-                            (tensors[2], torch.full_like(tensors[2], self.expected(19.0)), good_error),
-                            (bad_tensors[2], torch.full_like(bad_tensors[2], self.expected(2.0)), failure_error),
-                        ],
+                        [good_outcome, (None, None, failure_error)],
                         records,
                         "automatic admission queued stream failure",
                     )

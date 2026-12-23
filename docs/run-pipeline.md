@@ -120,13 +120,15 @@ know those buffers exist.
 
 ### A run has a host head and a host tail
 
-A run is not only a device segment. It has:
-
 1. The host resolves arguments, acquires resources and prepares the
    runtime-specific launch state.
-2. The AICPU and AICore execute on their respective streams.
-3. The host observes completion, validates results, copies back outputs,
-   drains DFX and returns the resource lease.
+2. The AICPU and AICore execute on their respective streams. Onboard Program
+   runs with [staged Host outputs](design/run-completion-fence.md#program-host-output-transfers)
+   normally enqueue D2H on the AICPU stream after both kernels.
+3. At physical retirement the host copies from pinned storage into the borrowed
+   destinations, or reads the device slices directly if pinned memory was
+   exhausted. Result observation checks the original streams and finalization
+   releases the remaining resources.
 
 The host owns state across these phases. An execution slot may return to
 the pool before its caller receives the result. The retained handle keeps
@@ -137,9 +139,10 @@ the data required for finalization alive.
 A run submits on an AICPU stream and an AICore stream. The AICPU Run kernel
 spins in the handshake waiting for the AICore workers to report. If both were
 serialized onto one stream, the AICore submission would sit behind a spin that
-can never end. The two streams therefore stay distinct and have no mutual
-ordering. Queued cross-run event waits order a successor behind its predecessor
-on both execution roles; sharing scratch requires that device order.
+can never end. The kernels execute concurrently. For queued Program output D2H,
+the AICPU stream waits for the AICore completion event after its own kernel.
+Queued cross-run event waits order both successor streams behind the
+predecessor before they reuse shared scratch.
 
 ## What overlaps today
 

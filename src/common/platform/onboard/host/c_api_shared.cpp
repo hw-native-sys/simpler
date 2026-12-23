@@ -162,19 +162,8 @@ int publish_run_image_impl(Runtime *runtime, const HostApi *api);
  * implements this as a no-op.
  */
 int copy_in_run_inputs_impl(const Runtime *runtime, const HostApi *api);
-/**
- * One run's result inspection: read the device-side runtime status when it
- * failed on the device, then copy every written tensor back to the caller's
- * buffers.
- *
- * Releases nothing, so that reading a run's results and retiring the device
- * memory behind them are separately orderable — which is what a partially
- * submitted run needs, where the results are readable but the bindings must be
- * retained until quiescence is proven. `launched` distinguishes a run that
- * reached a stream, and whose device-side status is therefore readable, from one
- * that never did; it is an argument rather than an inference from the image so
- * that a failing prepare does not have to mutate what it was about to publish.
- */
+// The common runtime entry decodes a failed launch's retained diagnostics.
+// The runner finishes onboard tensor transfers before releasing bindings.
 int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched);
 const std::function<void(const HostApi &)> *runtime_completion_feedback_impl(const Runtime *runtime)
     __attribute__((weak));
@@ -1755,7 +1744,7 @@ emit_overlap_storage_marks(OnboardNativeRunContext *state, const PipelineContrac
  * needs are held by a consumer this context will finish.
  *
  * Deliberately not `cleanup_failed_prepare`: that path reports
- * `NoDeviceSubmission`, `CopybackReturned` and `BindingsReleased`, which
+ * `NoDeviceSubmission` and `BindingsReleased`, which
  * together retire the run and drop every reference it holds — correct for a
  * run that is over, and wrong for one that is going to continue. A saved graph
  * and its input backing must survive the wait. If the attempt reached no saved
@@ -1823,7 +1812,6 @@ static int cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_
     // and clean-refusal publication must both be withheld.
     const bool no_device_submission = runner == nullptr || runner->can_accept_run();
     if (no_device_submission) note_workspace_fact(state, WorkspaceManager::RunFact::NoDeviceSubmission);
-    note_workspace_fact(state, WorkspaceManager::RunFact::CopybackReturned);
     if (validation_rc == 0) note_workspace_fact(state, WorkspaceManager::RunFact::BindingsReleased);
     int resources_rc = 0;
     if (state->prepared_execution != nullptr) {
@@ -1902,13 +1890,14 @@ static int prepare_urma_report(OnboardNativeRunContext &state, bool caller_owns_
     if (address == 0 || address % alignof(UrmaDrainReport) != 0) return PTO_RUNTIME_ERR_INVALID_STATE;
 
     void *host = nullptr;
-    const int rc = rtMallocHost(&host, sizeof(UrmaDrainReport), 0);
-    if (rc != 0) return rc;
-    if (host == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-    std::memset(host, 0, sizeof(UrmaDrainReport));
+    const int rc = state.runner->allocate_required_pinned_host(&host, sizeof(UrmaDrainReport));
+    if (host == nullptr) return rc != 0 ? rc : PTO_RUNTIME_ERR_INTERNAL;
     urma.host_report = std::shared_ptr<void>(host, [](void *p) {
-        (void)rtFreeHost(p);
+        const int free_rc = rtFreeHost(p);
+        if (free_rc != 0) LOG_ERROR("rtFreeHost(URMA drain report) failed: %d", free_rc);
     });
+    if (rc != 0) return rc;
+    std::memset(host, 0, sizeof(UrmaDrainReport));
     state.prepared_execution->urma_report_source = address;
     state.prepared_execution->urma_report_target = host;
     return 0;
@@ -2801,6 +2790,22 @@ static int verify_urma_report(OnboardNativeRunContext &state, bool allow_sync_fa
     return SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED;
 }
 
+// Both poll-driven retirement and direct finalization reach this point only
+// after the streams stop using the bindings, or after a confirmed non-launch.
+static int finish_run_bindings(OnboardNativeRunContext *state) {
+    if (state->bindings_released) return 0;
+    if (state->active_execution && state->active_execution->prepared) {
+        DeviceRunnerBase::finish_program_outputs(*state->active_execution, state->host_api);
+    }
+    if (state->runtime) {
+        const int rc = release_run_bindings_impl(state->runtime.get(), &state->host_api);
+        if (rc != 0) return rc;
+    }
+    state->bindings_released = true;
+    note_workspace_fact(state, WorkspaceManager::RunFact::BindingsReleased);
+    return 0;
+}
+
 enum class NativeRetirementMode { Poll, Wait };
 
 static int
@@ -2825,23 +2830,11 @@ retire_completed_native_run(OnboardNativeRunContext *state, NativeRetirementMode
     if (execution_gate_cancelled(state) && state->completion_rc == 0)
         state->completion_rc = SIMPLER_NATIVE_RUN_CANCELLED;
     if (state->completion_rc == 0) collect_completion_feedback(state);
-    const bool pending_outputs = state->runtime != nullptr && state->runtime->has_pending_outputs();
-    if (!state->runner->retire_run_workspace(
-            state->descriptor.pipeline_slot, state->workspace, pending_outputs, &state->retired_host_staging
-        ))
-        return SIMPLER_NATIVE_RUN_POLL_ERROR;
-    // No host-output reader remains for a device-only/input-only call. Its
-    // bindings and large host Runtime can end independently of error observation.
-    if (!pending_outputs && state->runtime != nullptr) {
-        const int release_rc = release_run_bindings_impl(state->runtime.get(), &state->host_api);
-        if (release_rc != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-        state->copyback_returned = true;
-        state->bindings_released = true;
-        note_workspace_fact(state, WorkspaceManager::RunFact::CopybackReturned);
-        note_workspace_fact(state, WorkspaceManager::RunFact::BindingsReleased);
-        state->active_execution->prepared->runtime = nullptr;
-        state->runtime.reset();
-    }
+    if (finish_run_bindings(state) != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+    auto &prepared = *state->active_execution->prepared;
+    if (prepared.prepared_use) prepared.prepared_use->resources()->release_temporary_lease();
+    prepared.runtime = nullptr;
+    state->runtime.reset();
     STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
     emit_native_run_runner_wall(state);
     emit_device_phase_markers(state->runner, state->descriptor.pipeline_slot);
@@ -3065,8 +3058,8 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
  * This entry only resolves and validates the two runs; the sequence itself
  * lives beside the peer. On return the predecessor is still Running and the
  * successor is Complete, so the caller finalizes each exactly as it would after
- * an ordinary wait — the predecessor's drain, its DFX teardown and its
- * copy-back are all the production path, reached from the phase it is left in.
+ * an ordinary wait. The predecessor drains, retires its bindings and runs
+ * DFX teardown using the production path.
  */
 int simpler_probe_run_retention(
     DeviceContextHandle ctx, RuntimeHandle runtime, RuntimeHandle runtime_successor,
@@ -3168,8 +3161,8 @@ int simpler_probe_run_retention(
 enum class NativeFinalizeMode { StrongObserve, FrameworkTransfer };
 
 static int finalize_native_run(
-    DeviceContextHandle ctx, RuntimeHandle runtime, bool deliver_outputs,
-    NativeFinalizeMode mode = NativeFinalizeMode::StrongObserve, char *detail = nullptr, size_t capacity = 0
+    DeviceContextHandle ctx, RuntimeHandle runtime, NativeFinalizeMode mode = NativeFinalizeMode::StrongObserve,
+    char *detail = nullptr, size_t capacity = 0
 ) try {
     OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_finalize_run");
     if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
@@ -3179,9 +3172,9 @@ static int finalize_native_run(
     const bool transfer = mode == NativeFinalizeMode::FrameworkTransfer;
     if (transfer) {
         if (!state->framework_transfer_eligible || state->caller_owns_submission || state->result_observed ||
-            !state->execution_retired || !state->physical_complete || !state->copyback_returned ||
-            !state->bindings_released || native_run_completion_with_urma(*state) != 0 ||
-            state->active_execution == nullptr || state->active_execution->prepared == nullptr)
+            !state->execution_retired || !state->physical_complete || !state->bindings_released ||
+            native_run_completion_with_urma(*state) != 0 || state->active_execution == nullptr ||
+            state->active_execution->prepared == nullptr)
             return PTO_RUNTIME_ERR_INVALID_STATE;
         // Allocate the owed pair before the first destructive cleanup step.
         state->runner->retain_framework_observation(state->active_execution->prepared->streams);
@@ -3211,7 +3204,7 @@ static int finalize_native_run(
     // is not, which is why the launch transaction reports its own progress
     // where it happens. The ledger keeps that earlier report, so the branch
     // below can only ever add "never submitted" to a run no launch claimed.
-    // Drain and copy-back need the correct current device. Program owns that
+    // Drain and diagnostics need the correct current device. Program owns that
     // binding; a borrowed context only verifies the caller's binding.
     int attach_rc = PTO_RUNTIME_ERR_INTERNAL;
     try {
@@ -3279,11 +3272,6 @@ static int finalize_native_run(
         state->physical_complete = true;
         note_workspace_fact(state, WorkspaceManager::RunFact::DrainProvedComplete);
     }
-    if (execution_rc == SIMPLER_NATIVE_RUN_CANCELLED && execution_gate_cancelled(state) && state->physical_complete) {
-        state->copyback_returned = true;
-        state->failure_reported = true;
-        note_workspace_fact(state, WorkspaceManager::RunFact::CopybackReturned);
-    }
     state->completion_rc = execution_rc;
     if (launched && !state->physical_complete) {
         // A cached error is not permission to release a live or unknown reader.
@@ -3334,41 +3322,15 @@ static int finalize_native_run(
                         terminal.state == DeviceRunTerminalState::Failed ? terminal.code : 0
                     );
                 }
-                // Device-only calls may have retired their Runtime before the
-                // explicit observer reports an error. Their cached run record
-                // remains call-owned; report it without visiting tensor bindings.
-                if (state->copyback_returned && launched && execution_rc != 0 && !state->failure_reported) {
+                if (launched && execution_rc != 0 && !execution_gate_cancelled(state) && !state->failure_reported) {
                     (void)copy_back_run_outputs_impl(nullptr, &state->host_api, execution_rc, 1);
                     state->failure_reported = true;
                 }
-                if (!state->copyback_returned) {
-                    state->copyback_rc = !caller_owned && (deliver_outputs || execution_rc != 0) &&
-                                                 (state->runtime != nullptr || execution_rc != 0) ?
-                                             copy_back_run_outputs_impl(
-                                                 state->runtime.get(), &state->host_api,
-                                                 launched ? execution_rc : PTO_RUNTIME_ERR_INTERNAL, launched ? 1 : 0
-                                             ) :
-                                             0;
-                    state->copyback_returned = true;
-                    state->failure_reported = launched && execution_rc != 0;
-                    note_workspace_fact(state, WorkspaceManager::RunFact::CopybackReturned);
-                }
-                validation_rc = state->copyback_rc;
                 state->host_api.copy_orch_error(detail, capacity);
-                // This run is the only user of its bindings, so they end here,
-                // after output delivery or its refusal has ended that reader.
-                // Returning at all is what ends the copy-back reader, whether
-                // it read outputs or withheld them for a failed/rejected result;
-                // the bindings are only proven released when their own code is
-                // zero, because a failed release may leave a borrower behind.
-                if (!state->bindings_released) {
-                    const int release_rc = state->runtime != nullptr ?
-                                               release_run_bindings_impl(state->runtime.get(), &state->host_api) :
-                                               0;
-                    if (release_rc != 0) return validation_rc != 0 ? validation_rc : release_rc;
-                    state->bindings_released = true;
-                    note_workspace_fact(state, WorkspaceManager::RunFact::BindingsReleased);
-                }
+                validation_rc = finish_run_bindings(state);
+                if (validation_rc != 0) return validation_rc;
+                if (execution_rc == 0 && state->active_execution)
+                    validation_rc = state->active_execution->direct_output_rc;
             }
             if (launched && execution_rc == 0 && !state->execution_retired) {
                 emit_device_phase_markers(state->runner, state->descriptor.pipeline_slot);
@@ -3383,7 +3345,7 @@ static int finalize_native_run(
         validation_rc = PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    if (state->copyback_returned && !state->bindings_released) return validation_rc;
+    if (!state->bindings_released) return validation_rc;
     // Unconditional: this run is over, so its slot's device-timing storage is
     // reusable whether or not the result was emitted above. A run that never
     // launched, failed, lost its attach, or threw has no result to read — but it
@@ -3467,10 +3429,6 @@ static int finalize_native_run(
         }
         if (caller_reference) state->runner->release_caller_submission(state);
     }
-    if (state->retired_host_staging != nullptr && state->runner->accepts_new_run()) {
-        state->runner->free_tensor(state->retired_host_staging);
-        state->retired_host_staging = nullptr;
-    }
     const int core_swimlane_capture_rc = state->core_swimlane_capture_rc;
     state->runner->release_native_run_observation(state);
     if (never_submitted) state->host_api.urma.retire_queues();
@@ -3498,7 +3456,7 @@ static int finalize_native_run(
 }
 
 int simpler_transfer_completed_kernel_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
-    const int rc = finalize_native_run(ctx, runtime, false, NativeFinalizeMode::FrameworkTransfer);
+    const int rc = finalize_native_run(ctx, runtime, NativeFinalizeMode::FrameworkTransfer);
     if (rc != 0 && ctx != nullptr) {
         auto *runner = static_cast<DeviceRunnerBase *>(ctx);
         if (runner->execution_mode_latch().is_kernel()) runner->kernel_execution_state().poison(rc);
@@ -3517,19 +3475,12 @@ int simpler_observe_framework_submissions(DeviceContextHandle ctx, int *all_obse
     }
 }
 
-int simpler_finalize_run_with_error(
-    DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs, char *detail, size_t capacity
-) {
-    if (deliver_outputs != 0 && deliver_outputs != 1) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    return finalize_native_run(ctx, runtime, deliver_outputs != 0, NativeFinalizeMode::StrongObserve, detail, capacity);
-}
-
-int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs) {
-    return simpler_finalize_run_with_error(ctx, runtime, deliver_outputs, nullptr, 0);
+int simpler_finalize_run_with_detail(DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity) {
+    return finalize_native_run(ctx, runtime, NativeFinalizeMode::StrongObserve, detail, capacity);
 }
 
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
-    return simpler_finalize_run_with_delivery(ctx, runtime, 1);
+    return simpler_finalize_run_with_detail(ctx, runtime, nullptr, 0);
 }
 
 int simpler_run(

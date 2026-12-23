@@ -845,8 +845,9 @@ both readers. If either fails to start, the runtime releases both slots so
 a later run can retry.
 
 If the device reports out of memory for the default ring,
-the kernels still execute and their outputs are copied back. Observing the run then
-raises `simpler.task_interface.CoreSwimlaneCaptureFailed` with an initialization error.
+the kernels still execute. Observing the run raises
+`simpler.task_interface.CoreSwimlaneCaptureFailed` with an initialization error.
+Host outputs may already have changed. Treat their contents as unspecified.
 If the caller requests an explicit ring size and its allocation runs out of
 memory, preparation returns the allocation error before kernel submission.
 A device allocation fault such as a driver error propagates before business

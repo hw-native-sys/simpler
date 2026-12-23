@@ -245,7 +245,7 @@ def kernel_symbol_runtime(tmp_path_factory):
         copy_to_device_ctx copy_from_device_ctx simpler_register_callable simpler_run
         simpler_prepare_run simpler_launch_run simpler_launch_run_joined simpler_poll_run simpler_wait_run
         simpler_wait_run_completion simpler_progress_run_observation
-        simpler_finalize_run simpler_finalize_run_with_delivery
+        simpler_finalize_run simpler_finalize_run_with_detail
         supports_concurrent_native_prepare_ctx supports_joined_native_launch_ctx
         get_arena_bank_gm_heap_base_ctx get_retained_temp_addr_ctx
         simpler_unregister_callable get_aicpu_dlopen_count get_host_dlopen_count get_run_stream_set_create_count
@@ -522,7 +522,7 @@ def kernel_symbol_runtime(tmp_path_factory):
             "simpler_wait_run_completion",
             "simpler_progress_run_observation",
             "simpler_finalize_run",
-            "simpler_finalize_run_with_delivery",
+            "simpler_finalize_run_with_detail",
             "supports_concurrent_native_prepare_ctx",
             "supports_joined_native_launch_ctx",
             "get_run_stream_set_create_count",
@@ -578,7 +578,6 @@ def kernel_symbol_runtime(tmp_path_factory):
                         uint64_t magic;
                         NativeRunDescriptor descriptor;
                         int ordinal;
-                        int observed_rc = 0;
                         bool observation_started = false;
                     };
                     static_assert(sizeof(ProgressRun) <= sizeof(NativeRunDescriptor) + 24);
@@ -599,6 +598,8 @@ def kernel_symbol_runtime(tmp_path_factory):
                         if (run->descriptor.accepted_state)
                             __atomic_store_n(run->descriptor.accepted_state,
                                 run->descriptor.accepted_value, __ATOMIC_RELEASE);
+                        // Model an early device write, independent of the later stream verdict.
+                        if (run->ordinal <= 2) test_progress_set(20 + run->ordinal, 1000 + run->ordinal);
                         increment(1);
                         return 0;
                     }
@@ -659,25 +660,19 @@ def kernel_symbol_runtime(tmp_path_factory):
                             test_progress_set(12 + run->ordinal, increment(15));
                             test_progress_set(run->ordinal == 1 ? 17 : 19, result);
                         }
-                        run->observed_rc = result;
                         return result;
                     }
-                    int simpler_finalize_run_with_delivery(
-                        DeviceContextHandle, RuntimeHandle storage, int deliver_outputs) {
+                    int simpler_finalize_run_with_detail(
+                        DeviceContextHandle, RuntimeHandle storage, char *, size_t) {
                         increment(4);
                         if (const int error = test_progress_get(33)) return error;
-                        // Model call-owned Program result delivery at this C ABI leaf.
-                        // These are CPU outputs, not a claim about device DMA.
-                        const auto *run = static_cast<const ProgressRun *>(storage);
-                        if (deliver_outputs && run->observed_rc == 0)
-                            test_progress_set(20 + run->ordinal, 1000 + run->ordinal);
                         *static_cast<uint64_t *>(storage) = 0;
                         increment(45);
                         --live_progress_runs;
                         return 0;
                     }
                     int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle storage) {
-                        return simpler_finalize_run_with_delivery(ctx, storage, 1);
+                        return simpler_finalize_run_with_detail(ctx, storage, nullptr, 0);
                     }
                     int device_borrow_caller_buffers_ctx(DeviceContextHandle, const CallerBufferSpan *,
                                                         uint32_t count, uint64_t) {
@@ -1191,7 +1186,7 @@ class TestChipWorkerKernelSymbols:
             *_KERNEL_LIFECYCLE_SYMBOLS,
             "simpler_execution_environment_releasable_ctx",
             "simpler_get_init_error_ctx",
-            "simpler_finalize_run_with_delivery",
+            "simpler_finalize_run_with_detail",
         ),
     )
     def test_missing_required_runtime_symbol_allows_retry(self, kernel_symbol_runtime, missing):
@@ -1624,7 +1619,6 @@ class TestWorkerNativeChip:
             assert control.test_progress_get(37) >= 2, "both calls must have actual physical COMPLETE receipts"
             assert not first.done and not second.done, "neither call has a semantic result before observation"
             assert control.test_progress_get(4) == 0, "neither call has delivered a semantic result"
-            assert control.test_progress_get(21) == control.test_progress_get(22) == 0
             control.test_progress_set(16, 1)
             for name, run in (("first", first), ("second", second)):
                 try:
@@ -1640,7 +1634,6 @@ class TestWorkerNativeChip:
                 "observer_order": [control.test_progress_get(13), control.test_progress_get(14)],
                 "native_results": [control.test_progress_get(17), control.test_progress_get(19)],
                 "finalizes": control.test_progress_get(4),
-                "outputs": [control.test_progress_get(21), control.test_progress_get(22)],
                 "public_outcomes": outcomes,
             }
             print(f"OBSERVATION_RACE_FACTS {facts}", flush=True)
@@ -1648,7 +1641,6 @@ class TestWorkerNativeChip:
             assert facts["observer_order"] == [1, 2]
             assert facts["native_results"] == [507018, 0]
             assert facts["finalizes"] == 2
-            assert facts["outputs"] == [0, 0]
             assert outcomes["second"] is not None, (
                 "the failed child freshly published success for its still-unobserved successor during teardown; "
                 f"facts={facts}"
@@ -1707,8 +1699,7 @@ class TestWorkerNativeChip:
         try:
             assert control.test_progress_wait(38, 1, 5000)
             control.test_progress_set(39, 507047)
-            # No physical completion was published. Expiry must still reach
-            # the native error/cleanup path, with no output delivery.
+            # Expiry must still reach native cleanup without a physical completion receipt.
             assert control.test_progress_wait(2, 1, 5000)
             assert control.test_progress_get(37) == control.test_progress_get(6) == 0
             assert not run.done
@@ -1720,7 +1711,6 @@ class TestWorkerNativeChip:
         assert len(result) == 1 and isinstance(result[0], RuntimeError)
         assert "progress_run_observation failed with code 507047" in str(result[0])
         assert control.test_progress_get(4) == 1
-        assert control.test_progress_get(21) == 0
 
     @pytest.mark.parametrize("cleanup_refusal", [False, True], ids=["wait-incomplete", "finalize-refused"])
     def test_l3_observation_failure_retains_unfinished_joined_runs_until_owner_close(
@@ -1781,7 +1771,6 @@ class TestWorkerNativeChip:
             # physical wait. It still cannot prove completion in this scenario.
             assert control.test_progress_get(6) == 1
             assert control.test_progress_get(45) == 0, "unproved carriers must not be destroyed"
-            assert control.test_progress_get(21) == control.test_progress_get(22) == 0
             worker.close()
             assert control.test_progress_get(44) == 1, "only the owner close discharges unresolved debt"
             assert control.test_progress_get(37) == control.test_progress_get(45) == 0
@@ -1869,7 +1858,6 @@ class TestWorkerNativeChip:
             assert state_before not in (worker_module._TASK_DONE, worker_module._TASK_FAILED)
             assert not run.done, "physical completion alone published a semantic terminal result"
             assert control.test_progress_get(4) == 0, "finalization escaped the blocked observer"
-            assert control.test_progress_get(21) == 0, "Program output escaped the blocked observer"
         finally:
             control.test_progress_set(16, 1)
         if observed_rc:
@@ -1882,7 +1870,8 @@ class TestWorkerNativeChip:
             run.wait(timeout=5)
         assert run.done
         assert control.test_progress_get(2) == control.test_progress_get(4) == 1
-        assert control.test_progress_get(21) == (0 if observed_rc else 1001)
+        if not observed_rc:
+            assert control.test_progress_get(21) == 1001
         worker.close()
         assert worker._lifecycle is _Lifecycle.CLOSED
         print(
@@ -1895,7 +1884,6 @@ class TestWorkerNativeChip:
                     "entry_before_observer_return": state_before,
                     "observations": control.test_progress_get(2),
                     "finalizes": control.test_progress_get(4),
-                    "program_output": control.test_progress_get(21),
                 },
                 sort_keys=True,
             ),
@@ -1909,7 +1897,7 @@ class TestWorkerNativeChip:
         assert control.test_progress_wait(1, 1, 5000)
         assert control.test_progress_wait(2, 1, 5000)
         assert control.test_progress_get(37) >= 1
-        assert not run.done and control.test_progress_get(21) == 0
+        assert not run.done
         close_wait_entered = threading.Event()
         errors = []
 
@@ -1921,7 +1909,7 @@ class TestWorkerNativeChip:
             try:
                 assert close_wait_entered.wait(5), "owner close did not drain its unwaited handle"
                 assert worker._close_completion is not None and not worker._close_completion.done
-                assert control.test_progress_get(4) == control.test_progress_get(21) == 0
+                assert control.test_progress_get(4) == 0
             except BaseException as error:  # noqa: BLE001 -- relayed after the owned helper joins
                 errors.append(error)
             finally:
@@ -2017,7 +2005,6 @@ class TestWorkerNativeChip:
             assert run._keepalive is keepalive and run._finalization_abandoned
             assert worker._abandoned_run_handles == [run] and worker._chip_source_uses
             assert control.test_progress_get(36) == 1
-            assert control.test_progress_get(21) == 0, "a failed call must not deliver HOST output"
             with pytest.raises(RuntimeError, match="in-flight"):
                 backing.close()
             if owner_refusal:

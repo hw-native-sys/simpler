@@ -27,31 +27,33 @@ these obligations end.
 | Shared state and scheduler resources | Simpler retains the shared AICPU/AICore backing, each workspace lease, and scheduler notification and counter owners until the last use. Both device roles receive the same shared addresses. |
 | HBG GM heap | Preparation retains a fixed heap lease through its last use, including external model uses. |
 | Internal streams, fences and caller-order events | Actual stream generation and event storage survive their recording/execution/wait references. |
-| Program tensor staging | Writable HOST staging stays with the run through observation and cleanup. For ordinary Program preparation of HOST arguments on A2/A3 onboard HBG, with workspace management enabled and diagnostics disabled, read-only input staging has a separate workspace reference that ends at proved execution retirement. |
+| Program tensor staging | Device storage and pinned output buffers remain live until the execution proves transfer completion and finishes any Host copy. The caller's output range remains borrowed through finalization. |
 
-Host orchestration scratch, draft mirrors, and Program-mode per-slot synchronous
-pinned transfer staging (`bind.args` H2D and `validate` D2H) can be reused once
-their synchronous copies or readers end. Transfer staging is checked out
-exclusively per slot for the duration of one synchronous transfer; a concurrent
-same-slot caller (such as a retired run's copy-back overlapping a successor
-bind) falls back to direct per-tensor transfers, and D2H coalescing bounds come
-from the run's own `Runtime` state rather than mutable slot storage. Retired
-pinned generations stay on the runner until reclaim or finalize. RTS launch snapshots and the Simpler-owned sources of
-recorded DMA carry their respective replay lifetimes. Borrowed device addresses
-in either carrier refer to separately retained backing.
+A2/A3 and A5 Program calls use the callable signature to select transfers.
+For a nonempty `HOST/H2D` argument, `IN` skips readback and `OUT` skips copy-in.
+An absent direction defaults to `INOUT`. Ordinary managed A2/A3 HBG calls
+without diagnostics stage read-only inputs in separate workspace blocks.
 
-The callable signature identifies read-only inputs (`IN`). Prepare copies their
-bytes into execution input storage. Only an explicit `IN` skips HOST readback. Writable tensors and tensors
-without a declared direction keep their device storage until readback. The next
-call can overwrite the input once device execution has been proved complete and
-the block has no remaining references.
+For [Program Host outputs](run-completion-fence.md#program-host-output-transfers),
+the AICPU completion event covers any queued D2H transfers. Physical
+retirement copies the pinned data into the original caller ranges. When
+pinned memory is exhausted, retirement reads the outputs directly from the
+still-bound device slices. A cancelled execution gate skips both forms of
+delivery to the caller.
+A later wait can observe the original SDK result after another execution has
+reused the same slot and staging. The caller may read the output only on
+success. The simulator uses CPU copies.
 
-Each managed native run owns a workspace record. Its blocks and any admission
-waiters share that record, so a late observation updates only the original
-run even after another call takes its slot. Execution retirement requires
-proof of completion. It returns scratch and read-only inputs while the run
-keeps writable HOST staging through copyback and binding release. Destruction
-with incomplete proof quarantines every block the run still holds.
+Host orchestration scratch and draft mirrors can be reused after their readers
+finish. Retired pinned generations stay on the runner until reclaim or
+finalize. RTS launch snapshots and the Simpler-owned sources of recorded DMA
+carry their respective replay lifetimes. Borrowed device addresses in either
+carrier refer to separately retained backing.
+
+Each managed native run owns a workspace record shared by its blocks and
+admission waiters. A late observation updates only the original run. Retirement
+releases scratch and staging after their last uses. Destruction with incomplete
+proof quarantines every block the run still holds.
 
 A parked prepare gives back scratch. A saved graph keeps the same workspace
 record and tensor backing across retries. An attempt without a saved graph
@@ -65,10 +67,10 @@ input first. Under pressure it can return that output block and retry, then
 allocate just the output capacity it needs. When an output must grow, the slot
 can likewise return its idle, undersized output block after allocation fails.
 Automatic admission retries with those bytes before trimming another slot.
-Under a fixed grant a failed device
-allocation can also retry once after returning idle input blocks or superseded
-output blocks whose last reader has finished.
-Live executions, pending outputs and saved graphs keep their backing until
+Under a fixed grant a failed staging allocation can also retry once after
+returning idle input or output blocks. Another slot can donate an idle block
+only after its reservation, saved plan and last reader have all gone.
+Live executions, pending transfers and saved graphs keep their backing until
 their respective owners release it. Capture and diagnostics keep their existing
 resource contracts.
 

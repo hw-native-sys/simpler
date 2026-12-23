@@ -203,7 +203,7 @@ int wait_run_completion(void *, void *) {
     return 0;
 }
 
-int finalize_run(void *, void *runtime, int) {
+int finalize_run(void *, void *runtime, char *, size_t) {
     ++g_finalize_calls;
     if (g_finalize_destroys) {
         uint64_t cleared = 0;

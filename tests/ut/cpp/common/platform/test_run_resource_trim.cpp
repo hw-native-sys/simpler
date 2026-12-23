@@ -149,7 +149,6 @@ public:
         ledger.note_run_fact(run, WorkspaceManager::RunFact::Launched);
         ledger.note_run_fact(run, WorkspaceManager::RunFact::DrainAttempted);
         ledger.note_run_fact(run, WorkspaceManager::RunFact::DrainProvedComplete);
-        ledger.note_run_fact(run, WorkspaceManager::RunFact::CopybackReturned);
         ledger.note_run_fact(run, WorkspaceManager::RunFact::BindingsReleased);
     }
 

@@ -260,8 +260,7 @@ public:
     }
     void retire(uint32_t slot) {
         for (auto fact :
-             {Fact::DrainAttempted, Fact::DrainProvedComplete, Fact::CopybackReturned, Fact::BindingsReleased,
-              Fact::ContextDestroyed})
+             {Fact::DrainAttempted, Fact::DrainProvedComplete, Fact::BindingsReleased, Fact::ContextDestroyed})
             note_workspace_run_fact(direct_runs[slot], fact);
     }
     void stop_serving() { workspace_.enter_closed(); }

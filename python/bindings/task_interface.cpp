@@ -5232,14 +5232,10 @@ NB_MODULE(_task_interface, m) {
             "unobserved_completed_run_count", &ChipWorker::unobserved_completed_run_count,
             "Calls whose completion this worker has recorded and whose result "
             "has not been delivered yet, including one a finalization already "
-            "owns. Each holds a native carrier and, for Program, its staging, "
-            "so host footprint tracks this number rather than the pipeline "
-            "depth -- the depth bounds concurrent execution only. Nothing caps "
-            "it: these are results a caller is still entitled to, held by its "
-            "own handles, so a rising value means handles are being kept rather "
-            "than that anything leaked. Recorded, not probed: a call whose "
-            "device work has finished stays uncounted until a poll or wait "
-            "records it, so this is a lower bound on what the device finished."
+            "owns. Each call retains its native carrier until finalization "
+            "releases it. The count can exceed the pipeline depth because an "
+            "execution slot can be reused before result collection. A poll or "
+            "wait must record the completion before the call counts."
         )
         .def_prop_ro(
             "unobserved_completed_run_high_water", &ChipWorker::unobserved_completed_run_high_water,

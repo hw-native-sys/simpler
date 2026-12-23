@@ -198,9 +198,9 @@ public:
      *
      * Preparation does not launch device work. launch_native_run returns only
      * after the backend crosses its launch fence (or terminates with an error), while
-     * poll/wait observe completion and finalize owns validation, copy-back,
-     * diagnostics, and Runtime destruction. The blocking run() overloads are
-     * the compatibility composition of these phases. A successful prepare
+     * poll and wait observe completion. HOST outputs can change during
+     * execution and are valid only after successful finalization.
+     * The blocking run() overloads compose these phases. A successful prepare
      * requires the caller to finalize the handle even if launch fails. Worker
      * close drains any remaining runs, including ones with no external handle.
      *
@@ -261,8 +261,7 @@ public:
      * it, which for an onboard module means the build is stale.
      *
      * Leaves both runs finalizable, and the caller still owes
-     * `finalize_native_run` for each — the predecessor's drain, copy-back and
-     * DFX teardown are the ordinary path, reached from the phase it is left in.
+     * `finalize_native_run` for each, including any remaining drain and DFX teardown.
      */
     RunRetentionProbeReport probe_run_retention(
         const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &successor, const RunRetentionProbeConfig &config
@@ -315,7 +314,7 @@ public:
     // Direct admission uses the lane's capacity and generations. With a caller
     // stream, success means the whole run and its exit wait have been enqueued;
     // a non-joinable predecessor is drained before returning. The caller owns
-    // the stream through retirement. Host copy-back still requires wait/finalize.
+    // the stream through retirement. HOST output access requires a successful result.
     // run() is the blocking composition without caller stream ordering.
     ChipRun submit_chip_run(
         int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
@@ -382,14 +381,10 @@ public:
     /// Calls whose completion this worker has recorded and whose result has not
     /// been delivered yet, and the largest such backlog it has sampled.
     ///
-    /// Each one owns a native carrier and, for Program, its staging, so the
-    /// worker's host footprint scales with this number rather than with the
-    /// pipeline depth. The depth bounds concurrent execution only; a retired
-    /// call leaves it, which is what lets a slot refill before its predecessor
-    /// is waited on. Nothing caps this backlog: it is the count of results a
-    /// caller is still entitled to, and the caller's handles are what hold it.
-    /// A call a finalization already owns is included — that finalization has
-    /// not returned the carrier yet.
+    /// Each outstanding result keeps a native carrier until finalization
+    /// returns it. Physical retirement frees the execution slot, so the
+    /// result backlog can grow beyond the number of concurrent executions.
+    /// The count includes calls whose finalization is still running.
     ///
     /// **Recorded, not probed.** A call whose device work has finished stays
     /// uncounted until a poll or wait records it, because establishing that
@@ -679,7 +674,7 @@ private:
     using SimplerRunFn = decltype(&simpler_run);
     using SimplerPrepareRunFn = decltype(&simpler_prepare_run);
     using SimplerNativeRunFn = decltype(&simpler_launch_run);
-    using SimplerFinalizeRunFn = decltype(&simpler_finalize_run_with_delivery);
+    using SimplerFinalizeRunFn = decltype(&simpler_finalize_run_with_detail);
     using ObserveFrameworkSubmissionsFn = decltype(&simpler_observe_framework_submissions);
     using SimplerJoinedLaunchFn = decltype(&simpler_launch_run_joined);
     using ValidateExecutionContextFn = decltype(&simpler_validate_execution_context);
@@ -837,7 +832,6 @@ private:
     SimplerNativeRunFn wait_run_completion_fn_ = nullptr;
     decltype(&simpler_progress_run_observation) progress_run_observation_fn_ = nullptr;
     SimplerFinalizeRunFn finalize_run_fn_ = nullptr;
-    decltype(&simpler_finalize_run_with_error) finalize_with_error_fn_ = nullptr;
     SimplerNativeRunFn transfer_completed_run_fn_ = nullptr;
     ObserveFrameworkSubmissionsFn observe_framework_submissions_fn_ = nullptr;
     SimplerProbeRunRetentionFn probe_run_retention_fn_ = nullptr;
@@ -1070,8 +1064,8 @@ private:
         const uint64_t generation;
         const uint64_t run_id;
         const uint64_t dispatch_id;
-        // Worker teardown can still deliver outputs after the lane and client
-        // have dropped their handles. The runtime borrows this snapshot.
+        // The runtime borrows this snapshot through cleanup, which worker teardown
+        // may perform after the lane and client have dropped their handles.
         std::shared_ptr<const ChipStorageTaskArgs> args;
         RuntimeStorage storage;
         NativeRunPhase phase{NativeRunPhase::PREPARING};
@@ -1085,8 +1079,6 @@ private:
         int pending_rc{0};
         bool pending_rc_set{false};
         bool result_observed{false};
-        // A terminal lane failure forbids delivery even if a later cleanup wait succeeds.
-        bool outputs_withheld{false};
         bool permits_prepared_successor{false};
 
         bool idle_for_teardown() const noexcept {
@@ -1212,7 +1204,6 @@ private:
     void note_native_run_launched(NativeRunEntry &entry) noexcept;
     void note_native_run_completion(NativeRunEntry &entry, int rc, bool result_observed = true) noexcept;
     void note_native_run_result(NativeRunEntry &entry, int rc) noexcept;
-    void withhold_native_run_outputs(const ChipWorkerNativeRun &run) noexcept;
     void note_native_run_wait(NativeRunEntry &entry, int rc) noexcept;
     void drop_preparing_native_run(const std::shared_ptr<NativeRunEntry> &entry) noexcept;
     void retire_native_run_locked(const std::shared_ptr<NativeRunEntry> &entry) noexcept;
@@ -1250,12 +1241,10 @@ private:
     };
     // Cleanup facts survive a persisted run error; its code establishes neither.
     void finalize_native_run_impl(
-        const ChipWorkerNativeRun &run, bool *no_submission_released, bool deliver_outputs = true,
-        bool *context_destroyed = nullptr
+        const ChipWorkerNativeRun &run, bool *no_submission_released, bool *context_destroyed = nullptr
     );
-    NativeRunFinalizeOutcome finalize_native_run_entry(
-        const std::shared_ptr<NativeRunEntry> &entry, FinalizeMode mode, bool deliver_outputs = true
-    ) noexcept;
+    NativeRunFinalizeOutcome
+    finalize_native_run_entry(const std::shared_ptr<NativeRunEntry> &entry, FinalizeMode mode) noexcept;
     void clear_finalize_reservation_noexcept(NativeRunEntry &entry) noexcept;
     PipelineSlotGenerationFilter pipeline_generations_;
     PipelineContract pipeline_contract_{PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 1, {}};
