@@ -12,6 +12,7 @@
 #include "host_build_graph/host/orchestration/orchestration_base.h"
 #include "host_build_graph/host/orchestration/calendar_graph_submit.h"
 #include "launch_spec.h"
+#include <stdexcept>
 
 static inline TaskOutputTensors
 rt_submit_wse_task(int32_t kernel_id, const CoreTaskArgs &args, const WseLaunchSpec &launch) {
@@ -34,6 +35,14 @@ static inline uint64_t rt_wse_kernel_sync_address(uint32_t device, uint64_t byte
 }
 static inline uint32_t rt_wse_device_id() {
     return static_cast<const WseOrchOps *>(current_orch_context()->ops)->device_id;
+}
+// The local Device's application windows precede peer mappings in physical Core order.
+static inline wse::MemoryWindow rt_wse_local_sram(uint32_t core) {
+    const auto *ops = static_cast<const WseOrchOps *>(current_orch_context()->ops);
+    if (!ops->sram || core >= ops->sram->size()) throw std::out_of_range("Missing local SRAM window");
+    const auto &window = ops->sram->at(core);
+    if (window.device_id != ops->device_id || window.owner != core) throw std::out_of_range("Invalid local SRAM Core");
+    return {window.base, window.bytes};
 }
 static inline void rt_define_wse_group(uint32_t id, const std::vector<wse::GroupMember> &members) {
     auto *ctx = current_orch_context();

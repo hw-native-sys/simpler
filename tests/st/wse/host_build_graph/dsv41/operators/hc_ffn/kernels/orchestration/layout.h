@@ -15,11 +15,19 @@ constexpr unsigned SCALE = 32768;
 constexpr unsigned BIAS = 32832;
 constexpr unsigned GAMMA = 32960;
 constexpr unsigned Z = 33088;
-constexpr unsigned WORK = 37184;
-constexpr unsigned STATISTICS = 39232;
-constexpr unsigned FFN_COEFF = 40256;
-constexpr unsigned NORM = 41024;
-constexpr unsigned TABLE = 42048;
+constexpr unsigned FFN_COEFF = Z + 4096;
+constexpr unsigned NORM = FFN_COEFF + 768;
+constexpr unsigned WORKSPACE = NORM + 1024;
+
+constexpr unsigned STATISTICS = WORKSPACE;
+constexpr unsigned ACTIVATION_BYTES[] = {4096, 1024, 768};
+constexpr unsigned RESIDUAL = STATISTICS + 1024;
+constexpr unsigned ATTENTION = RESIDUAL + ACTIVATION_BYTES[0];
+constexpr unsigned COEFF = ATTENTION + ACTIVATION_BYTES[1];
+constexpr unsigned ACTIVATION_OFFSETS[] = {RESIDUAL, ATTENTION, COEFF};
+constexpr unsigned WORK = COEFF + ACTIVATION_BYTES[2];
+constexpr unsigned PRE_NORM = WORK + 2048;
+constexpr unsigned TABLE = PRE_NORM + 1024;
 constexpr unsigned RANKS = 80;
 constexpr unsigned LANES = 4;
 constexpr unsigned PAYLOAD = 64 * sizeof(double);
@@ -32,8 +40,8 @@ constexpr unsigned SCRATCH = TOTAL + LANES * PAYLOAD;
 constexpr unsigned SCRATCH_STRIDE = (REQ.scratch_bytes + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
 constexpr unsigned NOTIFY = SCRATCH + LANES * SCRATCH_STRIDE;
 constexpr unsigned COUNTERS = REQ.counter_count;
-constexpr unsigned INPUTS =
-    NOTIFY + (wse::collective_counter_bytes(LANES * COUNTERS) + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+constexpr unsigned READY = NOTIFY + wse::collective_counter_bytes(LANES * COUNTERS);
+constexpr unsigned REQUIRED = (READY + 1 + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
 static_assert(ALIGNMENT % REQ.alignment == 0 && SCRATCH % ALIGNMENT == 0 && PAYLOAD % ALIGNMENT == 0);
 
 constexpr wse::CollectiveBuffer buffer(uint32_t base, unsigned pe) {

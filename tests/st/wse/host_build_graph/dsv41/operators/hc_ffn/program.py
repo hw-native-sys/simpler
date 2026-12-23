@@ -48,7 +48,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
     root = Path(__file__).parent / "kernels"
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     core = CoreCallable.build(
-        signature=[D.INOUT] + [D.IN] * 3 + [D.SCALAR] * 4,
+        signature=[D.INOUT] + [D.IN] * 3 + [D.SCALAR] * 3,
         binary=compiler.compile_incore(
             str(root / "incore/kernel.cpp"),
             core_type="",
@@ -151,8 +151,8 @@ def arguments(binding, child, *, group_id):
             args.add_tensor(source, T.INPUT)
     for value in (child, *binding["device_ids"], group_id):
         args.add_scalar(value)
-    for owner, mask in zip(binding["owners"], binding["masks"], strict=True):
-        args.add_scalar(owner | (mask << 8))
+    for owner, mask, offset in zip(binding["owners"], binding["masks"], binding["offsets"], strict=True):
+        args.add_scalar(owner | (mask << 8) | (offset << 32))
     return args
 
 

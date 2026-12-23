@@ -41,4 +41,5 @@ struct WseOrchOps : OrchOps {
     void (*define_group)(OrchContext *, uint32_t, std::vector<wse::GroupEndpoint>);
     TaskOutputTensors (*submit_wse)(OrchContext *, int32_t, const CoreTaskArgs &, const WseLaunchSpec &);
     simpler::hbg::Tensor (*global_tensor)(OrchContext *, uint32_t, uint64_t, const uint32_t *, uint32_t, DataType);
+    const std::vector<wse::SramAllocation> *sram{};  // Borrowed for the Host orchestration call.
 };

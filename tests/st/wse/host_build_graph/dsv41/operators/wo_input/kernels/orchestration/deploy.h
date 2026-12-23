@@ -16,6 +16,7 @@
 #include <array>
 #include "../../../../common/core_placement.h"
 #include "../../../../common/orchestration/composition.h"
+#include "../../../../common/orchestration/collective_plan.h"
 
 namespace dsv41::wo_input {
 #include "layout.h"
@@ -45,7 +46,9 @@ inline void deploy(const ChipTaskArgs &args) {
     orchestration::define_group(collect, members, true);
     constexpr unsigned count = 16;
     std::array<CoreTaskArgs, count> blocks;
-    std::array<std::array<Tensor, 18>, count> views;
+    std::array<std::array<Tensor, 10>, count> views;
+    std::array<orchestration::Placement, count> placement{};
+    std::array<uint8_t *, count> frames{};
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {collect};
@@ -53,6 +56,18 @@ inline void deploy(const ChipTaskArgs &args) {
         const unsigned rank = (block / 8) * 32 + child * 8 + block % 8;
         auto &v = views[block];
         v[0] = args.tensor(block).ref();
+        const auto &frame = v[0];
+        const auto core = local.core_at(block);
+        const auto window = rt_wse_local_sram(core);
+        const auto address = frame.buffer.addr + frame.start_offset;
+        if (frame.dtype != DataType::UINT8 || !frame.is_contiguous || frame.address_space != AddressSpace::DEVICE ||
+            address < frame.buffer.addr)
+            throw std::invalid_argument("WO input frame");
+        const auto offset = orchestration::frame_offset(
+            window.base, window.bytes, address, frame.nbytes(), layout::REQUIRED, layout::ALIGNMENT, layout::WORKSPACE
+        );
+        placement[block] = {rt_wse_device_id(), core, offset};
+        frames[block] = reinterpret_cast<uint8_t *>(address);
         v[1] = args.tensor(16 + block).ref();
         for (unsigned source = 0; source < 8; ++source) {
             const unsigned root = 2 * source + rank / 32;
@@ -71,8 +86,6 @@ inline void deploy(const ChipTaskArgs &args) {
                 );
                 v[2 + source].owner_task_id = v[0].owner_task_id;
             }
-            const unsigned peer = (block / 8) * 8 + source;
-            v[10 + source] = args.tensor(peer).ref().slice(0, layout::PACKET, layout::CODES, 1, true);
         }
         for (auto &view : v)
             view.manual_dep = true;
@@ -84,6 +97,9 @@ inline void deploy(const ChipTaskArgs &args) {
         launch.placement.emplace_back(local.core_at(block));
         launch.block_args.push_back(&blocks[block]);
     }
+    orchestration::prepare_tables<layout::RANKS, 1>(
+        placement, frames, layout::TABLE, layout::READY, layout::REQUIRED, layout::buffer
+    );
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(count);
     invocation.launch_spec.set_require_sync_start(true);

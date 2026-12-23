@@ -14,11 +14,13 @@
 #include <stdexcept>
 #include <vector>
 #include "../../../../common/orchestration/composition.h"
+#include "../../../../common/orchestration/collective_plan.h"
 namespace dsv41::hc_ffn {
 #include "layout.h"
 inline constexpr unsigned Tensors = 20 + 60, Scalars = 6 + 80;
 
-// Each rank word gives the physical owner and the three incoming peer transfers.
+// Low bits encode the owner and three inbound transfers. High 32 bits
+// carry the physical frame offset relative to the owner's SRAM window.
 inline void deploy(const ChipTaskArgs &args) {
     if (args.tensor_count() != Tensors || args.scalar_count() != Scalars) throw std::invalid_argument("HC FFN ABI");
     const unsigned child = args.scalar<unsigned>(0), id = args.scalar<unsigned>(5);
@@ -35,11 +37,18 @@ inline void deploy(const ChipTaskArgs &args) {
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {id};
+    std::array<orchestration::Placement, layout::RANKS> placement{};
+    std::array<uint8_t *, layout::RANKS> frames{};
     unsigned slot = 0;
     for (unsigned rank = 0; rank < 80; ++rank) {
-        const unsigned word = args.scalar<unsigned>(6 + rank), owner = word & 255, mask = word >> 8;
+        const auto word = args.scalar<uint64_t>(6 + rank);
+        const unsigned owner = word & 255, mask = uint32_t(word) >> 8;
+        const auto offset = static_cast<uint32_t>(word >> 32);
         if (owner >= seen.size() || seen[owner] || mask >= 8) throw std::invalid_argument("HC owner");
+        if (offset % layout::ALIGNMENT || offset > UINT32_MAX - layout::REQUIRED)
+            throw std::invalid_argument("HC frame offset");
         seen[owner] = true;
+        placement[rank] = {devices[owner / 30], owner % 30, offset};
         for (unsigned pe = 0; pe < 4; ++pe)
             members.push_back({devices[owner / 30], owner % 30, pe});
         if (owner / 30 != child) continue;
@@ -49,27 +58,36 @@ inline void deploy(const ChipTaskArgs &args) {
         frame = args.tensor(slot).ref();
         frame.manual_dep = true;
         block.add_inout(frame);
-        unsigned extent = layout::INPUTS;
-        constexpr unsigned bytes[] = {4096, 1024, 768};
+
         for (unsigned field = 0; field < 3; ++field) {
             const auto index = 20 + 3 * slot + field;
             auto &source = views[index];
             source = args.tensor(index).ref();
-            if (!source.is_contiguous || source.nbytes() != bytes[field] ||
+            if (!source.is_contiguous || source.nbytes() != layout::ACTIVATION_BYTES[field] ||
                 source.dtype != (field == 2 ? DataType::FLOAT32 : DataType::BFLOAT16))
                 throw std::invalid_argument("HC activation");
-            if (mask & (1u << field)) extent += bytes[field];
             source.manual_dep = true;
             block.add_input(source);
         }
-        if (frame.nbytes() != extent || frame.dtype != DataType::UINT8 || !frame.is_contiguous)
+        if (frame.dtype != DataType::UINT8 || !frame.is_contiguous || frame.address_space != AddressSpace::DEVICE)
             throw std::invalid_argument("HC frame");
-        block.add_scalar(rank, devices[child], id, mask);
+        const auto window = rt_wse_local_sram(owner % 30);
+        const auto address = frame.buffer.addr + frame.start_offset;
+        if (address < frame.buffer.addr || orchestration::frame_offset(
+                                               window.base, window.bytes, address, frame.nbytes(), layout::REQUIRED,
+                                               layout::ALIGNMENT, layout::WORKSPACE
+                                           ) != offset)
+            throw std::invalid_argument("HC frame placement");
+        frames[rank] = reinterpret_cast<uint8_t *>(address);
+        block.add_scalar(rank, id, mask);
         launch.placement.emplace_back(owner % 30);
         launch.block_args.push_back(&block);
         ++slot;
     }
     if (slot != blocks.size()) throw std::invalid_argument("HC local Block count");
+    orchestration::prepare_tables<layout::RANKS, layout::LANES>(
+        placement, frames, layout::TABLE, layout::READY, layout::REQUIRED, layout::buffer
+    );
     orchestration::define_group(id, members, true);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(20);

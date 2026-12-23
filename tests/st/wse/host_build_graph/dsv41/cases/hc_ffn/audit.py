@@ -40,6 +40,7 @@ def audit(binding, calls, records=None):
         assert tags == [T.INOUT.value] * 20 + [T.INPUT.value] * 60
         block = 0
         for rank, word in enumerate(scalars[6:]):
+            assert word >> 32 == binding["offsets"][rank]
             owner, core = divmod(word & 255, 30)
             assert (owner, core) == binding["placement"][rank]
             if owner != child:
@@ -51,7 +52,8 @@ def audit(binding, calls, records=None):
             reserved = ledger.resolve(binding["rank_frames"][rank])
             assert frame.allocation == reserved.allocation and frame.offset == 0 and frame.owner == executing
             assert frame.dtype == DT.UINT8.value and frame.strides == (1,)
-            landing = binding["frame_bytes"]
+            assert frame.nbytes == binding["frame_bytes"]
+            landing = L.WORKSPACE + 1024  # Statistics precede the three activation slots.
             host = frame.nbytes
             for i, (name, size, shape, strides, dtype) in enumerate(
                 (
@@ -78,15 +80,15 @@ def audit(binding, calls, records=None):
                     accesses.append(Access(name, rank, executing, source, "TLOAD", "read", sync))
                     traffic[name] += size
                     source = replace(source, owner=executing, allocation=frame.allocation, offset=landing)
-                    landing += size
+                landing += size
                 accesses.append(Access(name, rank, executing, source, "scalar" if i == 2 else "TLOAD", "read"))
-            assert landing == frame.nbytes and host == reserved.nbytes
+            assert landing <= frame.nbytes and host == reserved.nbytes
             for name, offset, size, instruction, direction in (
                 ("fn", L.FN, 32768, "TLOAD", "read"),
                 ("scale", L.SCALE, 12, "scalar", "read"),
                 ("bias", L.BIAS, 96, "scalar", "read"),
                 ("gamma", L.GAMMA, 128, "TLOAD", "read"),
-                ("statistics", L.STATISTICS, 1024, "TSTORE", "write"),
+                ("statistics", L.WORKSPACE, 1024, "TSTORE", "write"),
                 ("post_z", L.Z, 4096, "TSTORE", "write"),
                 ("xffn", L.NORM, 1024, "TSTORE", "write"),
                 ("ffn_coeff", L.FFN_COEFF, 768, "TSTORE", "write"),

@@ -16,7 +16,10 @@ from . import fixed_global_regions as storage
 from .host_binding import core_words, pack_cores
 from .topology import COLUMNS, CORES, FA_GROUPS, LI_GROUPS, RETICLES, ROWS, coordinate, core_id
 
+OPERATOR_WORKSPACE_BYTES = 1024 * 1024
+
 __all__ = [
+    "OPERATOR_WORKSPACE_BYTES",
     "COLUMNS",
     "CORES",
     "FA_GROUPS",
@@ -184,7 +187,7 @@ class FrameInputs:
         return image
 
 
-def allocate_frames(batch, memories, rows, sizes, *, alignment=1):
+def allocate_frames(batch, memories, rows, sizes):
     """Allocate per-role frames in launch order and register rollback immediately."""
     from simpler.task_interface import DataType  # noqa: PLC0415
 
@@ -204,9 +207,6 @@ def allocate_frames(batch, memories, rows, sizes, *, alignment=1):
         for count, owners in grouped.items():
             addresses = memory.alloc_local(tuple(owners), shape=(count,), dtype=DataType.UINT8)
             cleanup.callback(memory.free_local, addresses)
-            # alloc_local provides fixed alignment and has no alignment parameter.
-            if any(address.base % alignment for address in addresses):
-                raise ValueError("Core allocation does not satisfy the requested workspace alignment")
             storage.allocated(batch.worker, addresses)
             by_core.update(zip(owners, addresses, strict=True))
         windows.append(tuple(by_core[core] for core in cores))

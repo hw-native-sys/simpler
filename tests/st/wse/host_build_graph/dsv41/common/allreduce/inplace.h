@@ -9,7 +9,6 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include <type_traits>
 #include "../peer.h"
 
 namespace allreduce {
@@ -31,34 +30,17 @@ inline void load_member(const peer::Group &group, unsigned rank, float *local, C
     pto::TLOAD(value, source);
 }
 
-// Peer storage and the published chunk are FP32 for both owner precisions.
-template <unsigned Members, typename Acc, unsigned Width>
+template <unsigned Members, unsigned Width>
 inline void accumulate(const peer::Group &group, float *local, bool publish) {
-    static_assert(std::is_same_v<Acc, float> || std::is_same_v<Acc, double>);
-    using Total = pto::VecTileM32<Acc, 32, 1, Width, 1>;
-    Total total;
-    constexpr bool wide = std::is_same_v<Acc, double>;
-    if constexpr (wide) pto::TEXPANDS(total, 0.0);
-    else load_member<Width>(group, 0, local, total);
-    for (unsigned rank = wide ? 0 : 1; rank < Members; ++rank) {
+    Chunk<Width> total;
+    load_member<Width>(group, 0, local, total);
+    for (unsigned rank = 1; rank < Members; ++rank) {
         Chunk<Width> input;
         load_member<Width>(group, rank, local, input);
-        if constexpr (wide) {
-            Total term;
-            pto::TCVT(term, input);
-            pto::TADD(total, total, term);
-        } else {
-            pto::TADD(total, total, input);
-        }
+        pto::TADD(total, total, input);
     }
     Memory<Width> owner(local);
-    if constexpr (wide) {
-        Chunk<Width> rounded;
-        pto::TCVT(rounded, total);
-        pto::TSTORE(owner, rounded);
-    } else {
-        pto::TSTORE(owner, total);
-    }
+    pto::TSTORE(owner, total);
     if (publish) group.publish(local, Width * sizeof(float));
 }
 }  // namespace inplace
@@ -67,7 +49,7 @@ enum class Phase { Reduce, Gather, Complete };
 
 // Members denotes all receivers. A single destination still joins both barriers with every rank.
 
-template <unsigned Rows, unsigned Cols, unsigned Stride, unsigned Members = 36, typename Acc = float>
+template <unsigned Rows, unsigned Cols, unsigned Stride, unsigned Members = 36>
 __attribute__((noinline)) void sum_inplace(
     const peer::Group &group, Fp32View<Rows, Cols, Stride> tile, Phase phase = Phase::Complete,
     unsigned first_owner = 0, unsigned destination = Members
@@ -89,7 +71,7 @@ __attribute__((noinline)) void sum_inplace(
         const unsigned first_chunk = (group.rank() + Members - first_owner) % Members;
         for (unsigned chunk = first_chunk; chunk < Rows * per_row; chunk += Members) {
             auto *local = tile.data + (chunk / per_row) * Stride + (chunk % per_row) * 32;
-            inplace::accumulate<Members, Acc, width>(group, local, publish);
+            inplace::accumulate<Members, width>(group, local, publish);
         }
         if (group.has_barrier()) group.sync();
     }

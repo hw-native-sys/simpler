@@ -14,7 +14,6 @@ from math import prod
 from simpler.task_interface import DataType, get_element_size
 from simpler.wse import SramOperand
 
-from .....common.collective_plan import query_workspace
 from .....common.deployment import FrameInputs, allocate_frames, core_lists, require_die
 from .....common.fixed_global_regions import native_span
 from .....common.tensor_transfer import Endpoint
@@ -61,23 +60,16 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
         existing = local.setdefault((view.child, view.core), view)
         if existing.base != view.base or existing.tensor.buffer != view.tensor.buffer:
             raise ValueError("conflicting rotation replicas on one Core")
-    spec = query_workspace("wo_input")
     active = tuple(row[:16] for row in rows)
     sizes = tuple(
-        tuple(
-            spec.frame_bytes + (2048 if coefficients is not None and (child, core) not in local else 0) for core in row
-        )
+        tuple(L.FRAME_BYTES + (2048 if coefficients is not None and (child, core) not in local else 0) for core in row)
         for child, row in enumerate(active)
     )
-    windows, cleanup = allocate_frames(batch, memories, active, sizes, alignment=spec.alignment)
+    windows, cleanup = allocate_frames(batch, memories, active, sizes)
     initial = FrameInputs(batch)
     placement = tuple(
         (child, row[block]) for start in (0, 8) for child, row in enumerate(rows) for block in range(start, start + 8)
     ) + tuple((child, row[block]) for block in range(16, 30) for child, row in enumerate(rows))
-    images = [
-        spec.prepare(memories, device_ids, [(child, core) for core in row], windows[child])
-        for child, row in enumerate(active)
-    ]
     tables = [[] for _ in rows]
     remote = [0] * 4
     outputs = dict(codes=[], scales=[])
@@ -86,33 +78,21 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
         block = len(tables[child])
         address = windows[child][block]
         owner = dict(child=child, core=core)
-        start = L.HEADS
         if heads is not None:
             view = batch.view(address.tensor((8, 512), DataType.BFLOAT16), address=address, **owner)
             initial.write(view, heads[rank])
-            start += view.nbytes
-        runtime = address + start
+        else:
+            batch.workspace(batch.view(address.tensor((L.CODES,), DataType.UINT8), address=address, **owner))
+        output = address + L.CODES
+        batch.output(batch.view(output.tensor((L.WORKSPACE - L.CODES,), DataType.UINT8), address=output, **owner))
+        workspace = address + L.WORKSPACE
         batch.workspace(
-            batch.view(runtime.tensor((spec.table_offset - start,), DataType.UINT8), address=runtime, **owner)
-        )
-        data = images[child][block]
-        target = address + spec.table_offset
-        initial.write(batch.view(target.tensor((len(data),), DataType.UINT8), address=target, **owner), data)
-        if spec.state_offset > spec.mutable_begin:
-            scratch = address + spec.mutable_begin
-            batch.workspace(
-                batch.view(
-                    scratch.tensor((spec.state_offset - spec.mutable_begin,), DataType.UINT8), address=scratch, **owner
-                )
-            )
-        state = address + spec.state_offset
-        batch.workspace(
-            batch.view(state.tensor((spec.frame_bytes - spec.state_offset,), DataType.UINT8), address=state, **owner),
+            batch.view(workspace.tensor((L.OPERATOR_WORKSPACE_BYTES,), DataType.UINT8), address=workspace, **owner),
             data=0,
         )
         table = local.get((child, core))
         if table is None and coefficients is not None:
-            target = address + spec.frame_bytes
+            target = address + L.FRAME_BYTES
             table = batch.view(target.tensor((8, 32, 2), DataType.FLOAT32), address=target, **owner)
             initial.write(table, coefficients)
         if table is None:
@@ -125,7 +105,7 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
             outputs[name].append(Endpoint(address + offset, size, child, core, device_ids[child]))
     initial.retain(cleanup)
     return dict(
-        frame_bytes=spec.frame_bytes,
+        frame_bytes=L.FRAME_BYTES,
         worker=batch.worker,
         batch=batch,
         cleanup=cleanup,

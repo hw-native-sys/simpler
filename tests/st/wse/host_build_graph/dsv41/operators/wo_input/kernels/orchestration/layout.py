@@ -7,6 +7,10 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
+from .....common.deployment import OPERATOR_WORKSPACE_BYTES
+
 HEADS = 0
-CODES = 12416
-SCALES = 45184
+CODES = HEADS + 8192
+SCALES = CODES + 32768
+WORKSPACE = SCALES + 1024
+FRAME_BYTES = WORKSPACE + OPERATOR_WORKSPACE_BYTES

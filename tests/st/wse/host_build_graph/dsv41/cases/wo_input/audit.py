@@ -14,6 +14,7 @@ from dataclasses import replace
 
 from simpler.task_interface import DataType, TensorArgType
 
+from ...operators.wo_input.kernels.orchestration import layout as L
 from ..common.locality import Access, SramLedger, Transfer, check_physical, physical_counts
 
 
@@ -55,11 +56,11 @@ def audit(binding, calls, records=None):
             executing = (devices[child], core)
             assert (child, core) == binding["placement"][rank]
             arena = fields[block]
-            assert (arena.nbytes, arena.offset, arena.dtype) == (80384, 0, DataType.UINT8.value)
+            assert (arena.nbytes, arena.offset, arena.dtype) == (binding["frame_bytes"], 0, DataType.UINT8.value)
             assert arena.allocation == binding["windows"][child][block].identity
             heads = _field(arena, 0, 8192, DataType.BFLOAT16, (8, 512), (512, 1))
             accesses.append(Access("heads", rank, executing, heads, "TLOAD", "read"))
-            packet = _field(arena, 8192, 4224, DataType.UINT8, (4224,), (1,))
+            packet = _field(arena, L.WORKSPACE, 4224, DataType.UINT8, (4224,), (1,))
             accesses.append(Access("packet", rank, executing, packet, "TSTORE", "write"))
 
             def transfer(name, source, size, order, primitive="exchange::gather_rows"):
@@ -73,7 +74,7 @@ def audit(binding, calls, records=None):
             assert rotation.shape == (8, 32, 2) and rotation.dtype == DataType.FLOAT32.value
             if scalars[7] & (1 << block):
                 transfer("rotation", rotation, 2048, (rank,), "exchange::gather_input")
-                rotation = _field(arena, 12416, 2048, DataType.FLOAT32, (8, 32, 2), (64, 2, 1))
+                rotation = _field(arena, L.WORKSPACE + 4224, 2048, DataType.FLOAT32, (8, 32, 2), (64, 2, 1))
             accesses.append(Access("rotation", rank, executing, rotation, "TLOAD", "read"))
             if roots:
                 order = tuple(range(rank // 32, 16, 2))
@@ -87,12 +88,12 @@ def audit(binding, calls, records=None):
             for index in order:
                 transfer(
                     "packet",
-                    _field(fields[index], 8192, 4224, DataType.UINT8, (4224,), (1,)),
+                    _field(fields[index], L.WORKSPACE, 4224, DataType.UINT8, (4224,), (1,)),
                     4224,
                     order,
                     "wse::allgather",
                 )
-            for name, offset, width in (("codes", 12416, 4096), ("scales", 45184, 128)):
+            for name, offset, width in (("codes", L.CODES, 4096), ("scales", L.SCALES, 128)):
                 destination = _field(arena, offset, 8 * width, DataType.UINT8, (8, width), (width, 1))
                 assert destination == ledger.resolve(binding["operands"][name][rank].tensor)
                 accesses.append(Access(name, rank, executing, destination, "TSTORE", "write"))

@@ -367,7 +367,7 @@ static void post_and_mix_ffn(
 
 static void normalize_ffn_owner(
     unsigned core_rank, unsigned pe_index, float *scale_base, float *bias_base, BF *gamma_base, float *work_base,
-    float *statistics_base, float *ffn_coeff_base, BF *norm_base
+    float *statistics_base, float *ffn_coeff_base, BF *pre_norm, BF *norm_base
 ) {
     using namespace mhc_ref;
     const unsigned column_count = 64;
@@ -377,8 +377,8 @@ static void normalize_ffn_owner(
         float *stats_row = statistics_base + kStatSlots * token;
         const float inv_rms = 1.f / tile_sqrt(stats_row[kStatSumSqY] / kHiddenSize + kRmsEpsilon, scratch);
         for (unsigned block = 0; block < column_count; block += kTileWidth) {
-            BF *shard = norm_base + token * column_count + block;
-            normalize_tile(shard, gamma_base + block, inv_rms, shard);
+            const auto offset = token * column_count + block;
+            normalize_tile(pre_norm + offset, gamma_base + block, inv_rms, norm_base + offset);
         }
 
         finalize_coefficients(
@@ -397,31 +397,31 @@ uint8_t *operand_pointer(int64_t value) {
 extern "C" void kernel_entry(int64_t *args) {
     using namespace mhc_ref;
     auto *arena = operand_pointer(args[0]);
-    const unsigned rank = args[4], id = args[6], mask = args[7], pe = get_pe_id();
+    const unsigned rank = args[4], id = args[5], mask = args[6], pe = get_pe_id();
     operator_linx::invoke(args, [&] {
         auto group = wse::init_group(args, id);
         pipe_sync();
         // Every producer Device reaches this Group after its incoming tasks.
         group.sync();
-        auto *landing = arena + layout::INPUTS;
-        auto activation = [&](unsigned field, unsigned bytes) {
-            auto *source = operand_pointer(args[1 + field]);
-            if (!(mask & (1u << field))) return source;
-            auto *local = landing;
-            landing += bytes;
-            exchange::gather_input(pe, *reinterpret_cast<const Tensor *>(args[1 + field]), local, bytes);
+        auto activation = [&](unsigned field) {
+            if (!(mask & (1u << field))) return operand_pointer(args[1 + field]);
+            auto *local = arena + layout::ACTIVATION_OFFSETS[field];
+            exchange::gather_input(
+                pe, *reinterpret_cast<const Tensor *>(args[1 + field]), local, layout::ACTIVATION_BYTES[field]
+            );
             return local;
         };
-        auto *residual = reinterpret_cast<BF *>(activation(0, 4096));
-        auto *attention = reinterpret_cast<BF *>(activation(1, 1024));
-        auto *coeff = reinterpret_cast<float *>(activation(2, 768));
+        auto *residual = reinterpret_cast<BF *>(activation(0));
+        auto *attention = reinterpret_cast<BF *>(activation(1));
+        auto *coeff = reinterpret_cast<float *>(activation(2));
         pipe_sync();
         group.sync();
         auto *work = reinterpret_cast<float *>(arena + layout::WORK);
         auto *statistics = reinterpret_cast<float *>(arena + layout::STATISTICS);
         post_and_mix_ffn(
             rank, pe, residual, attention, coeff, reinterpret_cast<float *>(arena + layout::FN),
-            reinterpret_cast<BF *>(arena + layout::Z), work, statistics, reinterpret_cast<BF *>(arena + layout::NORM)
+            reinterpret_cast<BF *>(arena + layout::Z), work, statistics,
+            reinterpret_cast<BF *>(arena + layout::PRE_NORM)
         );
         pipe_sync();
         constexpr auto stride = layout::TABLE_STRIDE;
@@ -457,7 +457,8 @@ extern "C" void kernel_entry(int64_t *args) {
         normalize_ffn_owner(
             rank, pe, reinterpret_cast<float *>(arena + layout::SCALE), reinterpret_cast<float *>(arena + layout::BIAS),
             reinterpret_cast<BF *>(arena + layout::GAMMA), work, statistics,
-            reinterpret_cast<float *>(arena + layout::FFN_COEFF), reinterpret_cast<BF *>(arena + layout::NORM)
+            reinterpret_cast<float *>(arena + layout::FFN_COEFF), reinterpret_cast<BF *>(arena + layout::PRE_NORM),
+            reinterpret_cast<BF *>(arena + layout::NORM)
         );
         pipe_sync();
         wse::init_block_group(args).sync();

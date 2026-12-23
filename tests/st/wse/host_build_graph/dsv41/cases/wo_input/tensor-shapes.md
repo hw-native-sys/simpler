@@ -16,13 +16,15 @@ Each of 16 FA group roots delivers [32,512] for one query. 64 head owners perfor
 Standalone Host preparation places eight BF16 rows directly on each head owner.
 For resident attention, each owner reads eight 1024-byte rows from the
 16 ordered roots or a complete SRAM tensor. It reads a remote 2048-byte
-rotation table into the codes area only when no local replica is available.
+rotation table into the workspace only when no local replica is available.
 After packing, PE 0 uses an eight-rank AllGather and the four PEs unpack
 the result. Each Device launches 16 Blocks.
 
-Each active Core reserves 80,384 bytes including the 33,792-byte AllGather
-result, a 288-byte Host table, padding and 64 bytes for counters and cumulative targets. A missing
-rotation table supplied by the Host takes an additional 2048 bytes.
+Each active Core reserves 41,984 bytes for input heads and final outputs.
+A rotation table supplied by the Host takes another 2,048 bytes.
+The 1 MiB workspace uses 40,448 bytes for the packed head (4,224 bytes),
+a remote rotation copy (2,048 bytes), the AllGather result (33,792 bytes),
+the C++ rank table (288 bytes), notification state, the ready flag and padding.
 
 `fixed_batch` aligns with Recipes BF16 angle inputs. The Host reads D96 cos and inverse-rotation sin, restores sin to the forward coefficient, rounds both to BF16 using round-to-nearest-even, then expands them to FP32 and distributes them interleaved as `[token, pair, (cos, sin)]`. L0, L2, L3, L20, L24 and L25 round forward coefficients to BF16 during Q/KV projection deployment; WO directly reuses this FP32-stored table for inverse rotation. The six layers' CPU Golden also computes Q, KV and WO from the same forward logical inputs.
 

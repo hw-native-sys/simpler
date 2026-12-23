@@ -25,12 +25,18 @@ rounding error in the post-mix factor before it scales the expert output.
 Host BF16 inputs accept raw `uint16` bits or numeric values converted to BF16.
 The coefficients, scale, bias and Fn inputs are cast to FP32 before encoding.
 Before launch each rank receives its packed Fn, scales, bias, 64 gamma values,
-Host activation shards and four Host tables of 2,880 bytes each. Each table
+and Host activation shards. C++ orchestration builds four tables of 2,880 bytes each. Each table
 contains 80 parent PE ranks and 80 complete buffer records. The frame reserves
-62,208 bytes, including 448 bytes for counters, cumulative targets and padding,
-plus 4,096 bytes for residual, 1,024 for attention and 768 for
-coefficients when supplied by the Host or a remote producer. Local resident
-inputs use their original allocations. Each Device launches 20 Blocks.
+38,976 bytes for fixed inputs and outputs. Host inputs add 4,096 bytes for
+residual, 1,024 for attention and 768 for coefficients when present.
+Local resident inputs use their original allocations.
+
+Each rank reserves 1 MiB of workspace. Statistics, scratch for computation,
+pre-normalization values and AllReduce resources occupy 24,256 bytes.
+C++ orchestration reserves another 5,888 bytes for three remote input slots,
+bringing the total to 30,144 bytes. The kernel receives the rank, Group ID
+and a mask selecting which slots to fill. Local inputs are read directly.
+Each Device launches 20 Blocks.
 Each owner reads its remote inputs before computing. Each PE reduces
 512 bytes of FP64 statistics across 80 Cores.
 

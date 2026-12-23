@@ -26,6 +26,7 @@ from simpler_setup.runtime_builder import RuntimeBuilder
 from ...common.deployment import allocate_frames
 from ...common.host_binding import encode_bf16
 from ...operators.wo_input import program
+from ...operators.wo_input.kernels.orchestration import layout
 from ..common.measurement import collect
 from . import application, golden
 from .audit import audit
@@ -164,8 +165,8 @@ def _check(events, expected):
     assert ops["submit"] == ops["submit_next_level_group"] == ops["wait"] == 1 and not ops["submit_next_level"]
     uploads = [event for event in events if event["op"] == "h2d"]
     assert all(event["memory"] == "sram" for event in uploads)
-    # The Host uploads the table and zeroes the notification state only during deployment.
-    expected = {**expected, 288: 64, 64: 64} if expected else {}
+    # One zeroed workspace per active Core at deployment. No Python table upload.
+    expected = {**expected, layout.OPERATOR_WORKSPACE_BYTES: 64} if expected else {}
     assert Counter(event["nbytes"] for event in uploads) == expected
 
 
