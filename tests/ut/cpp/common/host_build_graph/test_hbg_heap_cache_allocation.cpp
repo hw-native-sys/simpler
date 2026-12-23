@@ -821,7 +821,7 @@ TEST(HbgHeapCacheTest, WarmGraphCacheHitPerformsZeroHeapAllocations) {
     run_graph_bind(false, base_budget, true, &allocs);
     EXPECT_EQ(allocs, 0u);
 
-    // Non-speculative Pass-1 hit path (ordinary consumer reads Graph's tail-allocated output).
+    // Speculative Pass-1 hit path with deferred Graph tail-output consumer.
     run_graph_bind(true, base_budget + 1, false, nullptr);
     allocs = 999;
     run_graph_bind(true, base_budget + 1, true, &allocs);

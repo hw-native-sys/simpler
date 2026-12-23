@@ -1383,22 +1383,31 @@ TEST_F(HbgHeapPlannerTest, StreamingMruRejectsSwappedReadersWithIdenticalUserCou
         auto pre1 = produce({pre0.task_id()});
         auto p0 = produce();
         auto p1 = produce();
-        // Consumer c0 depends on p0; c1 depends on p1.
-        // Variant A: c0 reads p0, c1 reads p1 -> p0 dies at c0, so tail_after_c0 can reuse p0.
-        // Variant B: c0 reads p1, c1 reads p0 -> p0 stays live through c1 (cannot alias tail_after_c0).
+        // Keep both consumers' task fanins identical ({p0, p1}) across variants so AUTO-scope
+        // dependency inference never alters task keys; only each buffer's user list changes.
+        // Variant A: c0 reads p0, c1 reads p1 -> p0 dies at c0, so after_c0 can reuse p0.
+        // Variant B: c0 reads p1, c1 reads p0 -> p0 stays live through c1 (cannot alias after_c0).
+        TaskId both_deps[2] = {p0.task_id(), p1.task_id()};
         CoreTaskArgs c0_args;
         c0_args.add_input(swap_readers ? p1.get_ref(0) : p0.get_ref(0));
         c0_args.add_output(output);
-        TaskId c0_dep = p0.task_id();
-        c0_args.set_dependencies(&c0_dep, 1);
+        c0_args.set_dependencies(both_deps, 2);
         auto c0 = submit(c0_args);
 
         CoreTaskArgs c1_args;
         c1_args.add_input(swap_readers ? p0.get_ref(0) : p1.get_ref(0));
         c1_args.add_output(output);
-        TaskId c1_dep = p1.task_id();
-        c1_args.set_dependencies(&c1_dep, 1);
+        c1_args.set_dependencies(both_deps, 2);
         auto c1 = submit(c1_args);
+
+        const auto &c0_payload = entry(c0.task_id()).payload;
+        const auto &c1_payload = entry(c1.task_id()).payload;
+        ASSERT_EQ(c0_payload.fanin_count, 2);
+        ASSERT_EQ(c1_payload.fanin_count, 2);
+        EXPECT_EQ(c0_payload.fanin_data()[0], p0.task_id().local_id());
+        EXPECT_EQ(c0_payload.fanin_data()[1], p1.task_id().local_id());
+        EXPECT_EQ(c1_payload.fanin_data()[0], p0.task_id().local_id());
+        EXPECT_EQ(c1_payload.fanin_data()[1], p1.task_id().local_id());
 
         // Task depending only on c0: can reuse p0 only when swap_readers == false.
         auto after_c0 = produce({c0.task_id()});
@@ -1461,6 +1470,7 @@ TEST_F(HbgHeapPlannerTest, StreamingMruRejectsCompletedTaskStateAndBufferSplitDi
     run_completed(false, false);
     run_completed(true, false);
     run_completed(false, true);
+    run_completed(true, true);
     run_completed(true, true);
 
     // Part B: same raw_heap_bytes & ntasks, differing only in whether task 0's 2-slot packed range
@@ -1533,12 +1543,20 @@ TEST_F(HbgHeapPlannerTest, OrdinaryTailOrdinarySpeculationRollbackAndTailUserMis
         tc_args.set_dependencies(&g0_dep, 1);
         auto tc = submit(tc_args);
 
-        // Task with ONLY a predicate pointing to Graph tail output (no tail tensor) in the non-swapped case.
+        // Two identical-fanin sibling tasks reading pre1 untouched; moving only the tail predicate
+        // between them keeps every task key and ordinary-buffer user list identical while changing
+        // the tail_users sequence from [tc, pred_only] to [tc, pred_alt].
         CoreTaskArgs po_args;
         po_args.add_input(pre1.get_ref(0));
         po_args.add_output(output);
         po_args.set_dependencies(&g0_dep, 1);
         auto pred_only = submit(po_args);
+
+        CoreTaskArgs pa_args;
+        pa_args.add_input(pre1.get_ref(0));
+        pa_args.add_output(output);
+        pa_args.set_dependencies(&g0_dep, 1);
+        auto pred_alt = submit(pa_args);
 
         // Ordinary speculative suffix after tail references + zero-size tensor after.
         auto post_p = produce();
@@ -1569,13 +1587,12 @@ TEST_F(HbgHeapPlannerTest, OrdinaryTailOrdinarySpeculationRollbackAndTailUserMis
         g0_st.task.packed_buffer_end = out_end;
 
         const uint64_t tail_addr = reinterpret_cast<uint64_t>(out_base) + 64;
-        TaskId consumer_target = swap_tail_consumer ? pred_only.task_id() : tc.task_id();
-        auto &tc_st = entry(consumer_target);
+        auto &tc_st = entry(tc.task_id());
         tc_st.payload.tensor_data()[0].buffer.addr = tail_addr;
         tc_st.payload.tensor_data()[0].owner_task_id = g0_res.task_id();
 
-        // Tail predicate without tail tensor on the non-consumer task.
-        TaskId pred_target = swap_tail_consumer ? tc.task_id() : pred_only.task_id();
+        // Tail predicate without tail tensor moves between pred_only and pred_alt.
+        TaskId pred_target = swap_tail_consumer ? pred_alt.task_id() : pred_only.task_id();
         auto &p_st = entry(pred_target);
         p_st.payload.predicate.op = PredicateOp::EQ;
         p_st.payload.predicate.addr = reinterpret_cast<uint64_t>(out_base) + 128;
@@ -1584,7 +1601,7 @@ TEST_F(HbgHeapPlannerTest, OrdinaryTailOrdinarySpeculationRollbackAndTailUserMis
         if (corrupt_late_extent) {
             entry(last_id).payload.tensor_data()[0].buffer.size = kBufferBytes * 4;
         }
-        return {pre0.task_id(), pre1.task_id(),   g0_res.task_id(), consumer_target,
+        return {pre0.task_id(), pre1.task_id(),   g0_res.task_id(), tc.task_id(),
                 pred_target,    post_r.task_id(), last_id,          reinterpret_cast<uint64_t>(out_base)};
     };
 
@@ -1632,7 +1649,8 @@ TEST_F(HbgHeapPlannerTest, OrdinaryTailOrdinarySpeculationRollbackAndTailUserMis
     }
     (void)ids_bad;
 
-    // 3. Same-header Graph with swapped tail consumer/predicate triggers abort_stream_mru during tail_users loop.
+    // 3. Same-header Graph with identical task keys & ordinary users but different tail reader ID triggers
+    // abort_stream_mru in tail_users loop.
     auto ids_swap = build_fixture(true, false);
     stats = {};
     ASSERT_TRUE(plan(stats, options));

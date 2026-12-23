@@ -2186,9 +2186,8 @@ bool plan_and_rewrite_host_heap(
     bool mru_stream_hit = false;
     size_t indirect_done = 0;
     if (stream_mru) {
-        if (!resolved_all_in_pass1) {
-            stream_mru = false;
-        } else if (!prev_match || nbufs != prev_nbufs || prev_pos != prev_tasks_size) {
+        always_assert(resolved_all_in_pass1);
+        if (!prev_match || nbufs != prev_nbufs || prev_pos != prev_tasks_size) {
             abort_stream_mru(nbufs);
         } else {
             if (!orch.indirect_inputs.empty()) {
@@ -2248,24 +2247,6 @@ bool plan_and_rewrite_host_heap(
         reused_buffers = hit_entry->reused;
         host_bytes = hit_entry->host_bytes;
     } else {
-        auto &vaddrs = scratch.vaddrs;
-        const auto lookup_buffer = [&](uint64_t addr, int32_t owner_hint) -> uint32_t {
-            if (owner_hint >= 0 && owner_hint < total_tasks) {
-                const auto span = span_ptr[static_cast<size_t>(owner_hint)];
-                const uint32_t b0 = span.first;
-                const uint32_t bc = span.count;
-                if (bc == 1) {
-                    const auto &buf = buffers[b0];
-                    if (addr >= buf.vaddr && addr - buf.vaddr < buf.vsize) return b0;
-                }
-            }
-            const auto it = std::upper_bound(vaddrs.begin(), vaddrs.begin() + static_cast<std::ptrdiff_t>(nbufs), addr);
-            if (it == vaddrs.begin()) return UINT32_MAX;
-            const uint32_t idx = static_cast<uint32_t>((it - vaddrs.begin()) - 1);
-            if (addr - buffers[idx].vaddr >= buffers[idx].vsize) return UINT32_MAX;
-            return idx;
-        };
-
         if (!resolved_all_in_pass1) {
             spec_guard.rollback();
             use_graph_shell_refs = false;
@@ -2275,6 +2256,7 @@ bool plan_and_rewrite_host_heap(
                     return a.vaddr < b.vaddr;
                 });
             }
+            auto &vaddrs = scratch.vaddrs;
             if (vaddrs.size() < nbufs) vaddrs.resize(nbufs);
             std::fill(span_ptr, span_ptr + ntasks, TaskBufSpan{0, 0});
             total_user_entries = 0;
@@ -2290,6 +2272,23 @@ bool plan_and_rewrite_host_heap(
                 buffers[b].user_count = buffers[b].has_fallback_owner_user ? 1u : 0u;
                 if (buffers[b].has_fallback_owner_user) ++total_user_entries;
             }
+            const auto lookup_buffer = [&](uint64_t addr, int32_t owner_hint) -> uint32_t {
+                if (owner_hint >= 0 && owner_hint < total_tasks) {
+                    const auto span = span_ptr[static_cast<size_t>(owner_hint)];
+                    const uint32_t b0 = span.first;
+                    const uint32_t bc = span.count;
+                    if (bc == 1) {
+                        const auto &buf = buffers[b0];
+                        if (addr >= buf.vaddr && addr - buf.vaddr < buf.vsize) return b0;
+                    }
+                }
+                const auto it =
+                    std::upper_bound(vaddrs.begin(), vaddrs.begin() + static_cast<std::ptrdiff_t>(nbufs), addr);
+                if (it == vaddrs.begin()) return UINT32_MAX;
+                const uint32_t idx = static_cast<uint32_t>((it - vaddrs.begin()) - 1);
+                if (addr - buffers[idx].vaddr >= buffers[idx].vsize) return UINT32_MAX;
+                return idx;
+            };
 
             rw_len = 0;
             ru_len = 0;
