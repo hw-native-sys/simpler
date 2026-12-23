@@ -11,16 +11,7 @@
 
 #pragma once
 
-#ifndef __gm__
-#define __gm__
-#endif
-
-#include <pto/comm/async_common/async_event_impl.hpp>
-#include <pto/comm/comm_types.hpp>
-#include <pto/comm/pto_comm_inst.hpp>
-
-#include "platform_comm/async/backends/sdma/completion.h"
-#include "platform_comm/async/writer.h"
+#include "platform_comm/async/backends/sdma/queued_submit.h"
 
 namespace simpler::comm::async {
 namespace sdma {
@@ -33,6 +24,8 @@ struct Request {
     Scratch scratch;
     __gm__ uint8_t *workspace{nullptr};
     uint32_t sync_id{0};
+    // Only TPUT can complete by the inline MTE copy. A TGET remains
+    // queue-backed even when a caller leaves this field at its default.
     TputCompletion tput_completion{TputCompletion::SYNCHRONOUS};
 };
 
@@ -51,78 +44,40 @@ inline __aicore__ Request<Dst, Src, Scratch> tput(
     return Request<Dst, Src, Scratch>{Operation::TPUT, dst, src, scratch, workspace, sync_id, tput_completion};
 }
 
-inline __aicore__ bool is_post_done_record(pto::comm::CompletionKind kind) {
-    return kind == pto::comm::CompletionKind::SDMA_POST_DONE;
-}
-
 namespace detail {
 
-template <typename Writer, typename Src>
-inline __aicore__ bool
-needs_submission(Writer &writer, Operation operation, Src &src, bool workspace_matches, SubmitResult &result) {
-    const auto error = writer.error_code();
-    if (error != SIMPLER_ERROR_NONE) {
-        result = {SubmitState::REJECTED, error, 0, 0};
-    } else if ((operation != Operation::TGET && operation != Operation::TPUT) || !workspace_matches) {
-        fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-        result = {SubmitState::REJECTED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, 0, 0};
-    } else if (src.GetShape(static_cast<int>(pto::GlobalTensorDim::DIM_4)) == 0) {
-        result = {SubmitState::COMPLETED_SYNCHRONOUSLY, SIMPLER_ERROR_NONE, 0, 0};
-    } else {
-        return true;
-    }
-    publish(writer);
-    return false;
-}
-
-// A synchronous TPUT copies inline. It only needs completion space if the SDK returns a handle.
+// A5 permits a nonempty TPUT to finish inline. GET and explicitly queued
+// PUT requests need the same up-front reservation as on A2/A3.
 template <typename Writer, typename Dst, typename Src>
 inline __aicore__ SubmitResult submit_with_session(
     Writer &writer, Operation operation, Dst &dst, Src &src, pto::comm::AsyncSession &session,
     TputCompletion tput_completion
 ) {
-    if (!session.valid || session.engine != pto::comm::DmaEngine::SDMA || session.cfg.sdma.queueNum == 0) {
-        fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-        publish(writer);
-        return {SubmitState::REJECTED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, 0, 0};
+    if (operation != Operation::TPUT || tput_completion != TputCompletion::SYNCHRONOUS) {
+        return submit_queued(writer, operation, dst, src, session);
     }
 
-    const bool synchronous_tput = operation == Operation::TPUT && tput_completion == TputCompletion::SYNCHRONOUS;
+    SubmitResult result;
+    if (!check_session(writer, session, result)) return result;
+    pto::comm::AsyncEvent event = pto::comm::TPUT_ASYNC(dst, src, session);
+    // The inline copy has no post-done record. A zero handle alone does
+    // not establish success when PTO reports a failed post.
+    if (!event.postFailed && event.handle == 0) {
+        publish(writer);
+        return {SubmitState::COMPLETED_SYNCHRONOUSLY, SIMPLER_ERROR_NONE, 1, 0};
+    }
 
+    // PTO has already seen this request. A late overflow therefore
+    // counts one submission even if no completion can be registered.
     CompletionReservation reservation{};
-    if (!synchronous_tput && !reserve(writer, session.cfg.sdma.queueNum, reservation)) {
-        const int32_t error =
-            writer.error_code() != SIMPLER_ERROR_NONE ? writer.error_code() : SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW;
-        publish(writer);
-        return {SubmitState::REJECTED, error, 0, 0};
-    }
-
-    pto::comm::AsyncEvent event = operation == Operation::TGET ? pto::comm::TGET_ASYNC(dst, src, session) :
-                                                                 pto::comm::TPUT_ASYNC(dst, src, session);
-
-    if (synchronous_tput) {
-        if (!event.postFailed && event.handle == 0) {
-            publish(writer);
-            return {SubmitState::COMPLETED_SYNCHRONOUSLY, SIMPLER_ERROR_NONE, 1, 0};
-        }
-        // The copy already ran, so capacity is only needed for the records the
-        // SDK unexpectedly exported.
-        if (!reserve(writer, session.cfg.sdma.queueNum, reservation)) {
-            const int32_t error =
-                writer.error_code() != SIMPLER_ERROR_NONE ? writer.error_code() : SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW;
-            publish(writer);
-            return {SubmitState::REJECTED, error, 1, 0};
-        }
-    }
-
-    return commit_event_records(
-        writer, reservation, event, session, static_cast<uint32_t>(pto::comm::DmaEngine::SDMA),
-        pto::comm::kCompletionRecordCountError, is_post_done_record
-    );
+    if (!reserve(writer, session.cfg.sdma.queueNum, reservation)) return reservation_failed(writer, 1);
+    return register_event(writer, reservation, event, session);
 }
 
 }  // namespace detail
 
+// Fresh sessions snapshot the queue tails. An empty request completes
+// before building a session and touches no queue state.
 template <typename Writer, typename Dst, typename Src, typename Scratch>
 inline __aicore__ SubmitResult submit_request(
     Writer &writer, Operation operation, Dst &dst, Src &src, Scratch &scratch, __gm__ uint8_t *workspace,
