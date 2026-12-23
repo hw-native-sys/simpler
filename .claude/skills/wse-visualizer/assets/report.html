@@ -56,6 +56,20 @@ svg { display:block; width:100%; font:600 13px system-ui }
 .dest { outline:2px solid #152e47; outline-offset:1px }
 .bar { height:10px; display:flex; min-width:90px }
 .bar i { padding:0; border-radius:0 }
+#placementTabs[hidden] { display:none }
+#placement { container-type:inline-size }
+#placementDevices { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px }
+#placement .chip { gap:3px; grid-template-columns:repeat(6,minmax(0,1fr)) }
+#placement .chip button { padding:0; border:0; border-radius:4px; font:12px/24px monospace;
+  color:white; background:var(--role); min-width:0 }
+#placement .chip button.idle { background:#edf1f5; color:#627285 }
+#placement .chip button.mixed { background:linear-gradient(135deg,var(--role) 6px,#2262a3 6px) }
+#placement .chip button:is(:hover,[aria-pressed=true]) { outline:2px solid #152e47; outline-offset:1px }
+#placementLegend { gap:8px; margin:10px 0 }
+#placementLegend span::before { content:""; display:inline-block; width:9px; height:9px;
+  border-radius:2px; margin-right:4px; background:var(--role) }
+#coreDetail { padding:8px; background:#f4f7fb; border-radius:6px; overflow-wrap:anywhere }
+@container (max-width:305px) { #placementDevices { grid-template-columns:1fr } }
 @media(max-width:850px) {
   main { padding-top:15px }
   .grid { grid-template-columns:minmax(0,1fr) }
@@ -86,7 +100,22 @@ svg { display:block; width:100%; font:600 13px system-ui }
 <div class="scroll"><div id="graph"></div></div>
 </div>
 <aside class="card">
+<div class="legend" id="placementTabs">
+  <button aria-pressed="true" aria-controls="detail">任务详情</button>
+  <button aria-pressed="false" aria-controls="placement">任务划分</button>
+</div>
 <div id="detail" aria-live="polite"></div>
+<div id="placement" hidden>
+  <h3 id="placementTitle"></h3>
+  <div id="placementSummary" class="mini"></div>
+  <div class="line"><p class="mini">格内编号</p><div class="legend" id="numbering">
+    <button aria-pressed="true">Core</button><button aria-pressed="false">Block</button>
+  </div></div>
+  <div id="placementDevices" class="mini"></div>
+  <div id="placementLegend" class="legend mini"></div>
+  <div id="coreDetail" class="mini" aria-live="polite"></div>
+  <small>悬停预览，点击锁定。多个 Block 共用一核时，格内显示首个编号和 +。</small>
+</div>
 <hr>
 <p>蓝色节点为计算任务，橙色为通信任务。计算任务也可能读取远端分片。</p>
 <p>K1 等待 K229，量化输入来自 K201。K216 等待 K20，Query 来自 K17。调度边与张量流向分别核对。</p>
@@ -186,7 +215,103 @@ $('links').innerHTML = [link('layers/sources.py','层号规则'), link('layers/l
   link('cases/layers/l0_swa/runner.py','采集验证'), link('cases/layers/l0_swa/tensor-shapes.md','张量契约'),
   link('common/deployment.py','专家布局')].join(' ')
 
+let placementOpen = false, showBlocks = false
+let pinnedLocation = null
+const roleColors = {
+  计算:'#2262a3', 通信:'#566578', 接收:'#08796e', 提供:'#a94d0b', 收发:'#7252aa', 同步:'#566578', 未参与:'#dce4ed'
+}
+
+function renderPlacement() {
+  const receivers = new Set(), providers = new Set()
+  const isCommunication = communication.includes(selected)
+  for (const transfer of routes.filter(r => r.k === selected)) {
+    for (const [, destination, inputs] of transfer.rows) {
+      receivers.add(site(destination))
+      for (const input of inputs) providers.add(site(input))
+    }
+  }
+  function roleAt(location) {
+    if (receivers.has(location)) return providers.has(location) ? '收发' : '接收'
+    if (providers.has(location)) return '提供'
+    if (!isCommunication) return '计算'
+    return receivers.size ? '同步' : '通信'
+  }
+  let taskCount = 0, blockCount = 0, coreCount = 0
+  const counts = new Map()
+  const devices = $('placementDevices')
+  devices.replaceChildren()
+  let pinned, saved, fallback
+  function preview(button) {
+    $('coreDetail').textContent = button.getAttribute('aria-label')
+  }
+  function pin(button) {
+    pinned?.setAttribute('aria-pressed', 'false')
+    pinned = button
+    pinned.setAttribute('aria-pressed', 'true')
+    preview(button)
+  }
+  ranks.forEach((r, d) => {
+    const perCore = seq(r.cores).map(() => [])
+    for (const [tid, task] of Object.entries(r.tasks)) {
+      if (!task.kernels.includes(selected)) continue
+      taskCount++
+      blockCount += task.owners.length
+      task.owners.forEach((core, block) => perCore[core].push({tid, block}))
+    }
+    const active = perCore.filter(items => items.length).length
+    coreCount += active
+    const card = document.createElement('div')
+    card.textContent = `D${d} · 物理 ${r.device} · ${active} 核`
+    const grid = document.createElement('div')
+    grid.className = 'chip'
+    perCore.forEach((items, c) => {
+      const location = site([d,c])
+      const role = items.length ? roleAt(location) : '未参与'
+      const mixed = items.length && !isCommunication && role !== '计算'
+      const description = mixed ? '计算 + '+role : role
+      counts.set(role, (counts.get(role) || 0) + 1)
+      const button = document.createElement('button')
+      button.style.setProperty('--role', roleColors[role])
+      button.classList.toggle('idle', !items.length)
+      button.classList.toggle('mixed', mixed)
+      const label = items.length ? items[0].block + (items.length > 1 ? '+' : '') : '·'
+      button.dataset.core = c
+      button.dataset.block = label
+      button.textContent = showBlocks ? label : c
+      const tasks = items.map(({tid,block}) => `Task ${tid} · Block ${block}`)
+      if (items.length) tasks.push(r.pes+' PE / Block')
+      button.setAttribute('aria-label', [location,description,...tasks].join('　'))
+      button.setAttribute('aria-pressed', 'false')
+      button.onmouseenter = button.onfocus = () => preview(button)
+      button.onmouseleave = button.onblur = () => preview(pinned)
+      button.onclick = () => {
+        pinnedLocation = location
+        pin(button)
+      }
+      grid.append(button)
+      if (items.length && location === pinnedLocation) saved = button
+      if (items.length && (!fallback || (r === rank() && items[0].block === 0))) fallback = button
+    })
+    card.append(grid)
+    devices.append(card)
+  })
+  pin(saved || fallback || devices.querySelector('button'))
+  $('placementTitle').textContent = 'K'+selected+'　'+nodes[selected][0]
+  $('placementSummary').textContent = `${taskCount} Tasks · ${blockCount} Blocks · ${coreCount} 核`
+  $('placementLegend').replaceChildren(...Array.from(counts, ([role,count]) => {
+    const label = document.createElement('span')
+    label.style.setProperty('--role', roleColors[role])
+    const mixed = !isCommunication && ['收发','提供','接收'].includes(role)
+    label.textContent = (mixed ? '计算 + ' : '')+role+' '+count
+    return label
+  }))
+}
+
 function detail() {
+  $('placementTabs').hidden = mode !== 0
+  $('detail').hidden = mode === 0 && placementOpen
+  $('placement').hidden = !$('detail').hidden
+  if (!$('placement').hidden) return renderPlacement()
   const [title] = nodes[selected], [op, file] = sources[selected]
   const id = task(selected), owners = rank().tasks[id].owners
   const peers = i => rank().edges.filter(e => e[i] == id).map(e => 'K'+kernel(e[1-i])).join(' · ') || '无'
@@ -301,6 +426,18 @@ function selectRoute(route) {
   showReceiver()
 }
 Array.from($('modes').children).forEach((b,i) => b.onclick = () => { mode=i; render() })
+Array.from($('placementTabs').children).forEach((button, index) => button.onclick = () => {
+  placementOpen = index === 1
+  for (const tab of $('placementTabs').children) tab.setAttribute('aria-pressed', tab === button)
+  detail()
+})
+Array.from($('numbering').children).forEach((button, index) => button.onclick = () => {
+  showBlocks = index === 1
+  for (const option of $('numbering').children) option.setAttribute('aria-pressed', option === button)
+  for (const cell of $('placementDevices').querySelectorAll('button')) {
+    cell.textContent = showBlocks ? cell.dataset.block : cell.dataset.core
+  }
+})
 $('device').onchange = render
 $('moves').querySelectorAll('button').forEach((b,i) => b.onclick = () => selectRoute(routes[i]))
 $('receiver').onchange = showReceiver
