@@ -10,6 +10,7 @@
  */
 #pragma once
 #include <array>
+#include <wse/collective_requirements.h>
 #include <stdexcept>
 #include <vector>
 #include "../../../../common/orchestration/composition.h"

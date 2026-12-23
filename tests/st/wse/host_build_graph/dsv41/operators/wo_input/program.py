@@ -81,6 +81,9 @@ def _encode(value, name):
 
 def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, batch=None):
     """Bind resident sources or encode the Host fields directly for their consumers."""
+    from ...common.deployment import require_collective_die  # noqa: PLC0415
+
+    device_ids = require_collective_die(worker, device_ids)
     attention = _encode(inputs["attention"], "attention")
     rotation = inputs["rotation"]
     with preparation(worker, batch) as active:

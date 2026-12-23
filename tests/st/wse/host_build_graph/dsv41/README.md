@@ -101,6 +101,28 @@ in-range integer IDs in each row, including rows for ordinary launches.
 
 ## Layer output stages
 
+## WO Input and HC FFN collectives
+
+WO Input launches 16 Blocks per Device and HC FFN launches 20. The original
+synchronized starts and input reads remain in place. Participating Cores
+read resident inputs directly, so a remote source needs no extra Block.
+Input barriers protect the producer data. The collectives themselves use
+point-to-point DMA notifications.
+
+- WO Input reads attention rows and rotation data before packing. PE 0
+  gathers the eight packets with [AllGather](../../../../../src/wse/docs/collectives.md).
+  The three steps receive 4224, 8448 and 16896 bytes. Four PEs unpack
+  the result after a Block barrier.
+- HC FFN reads remote residuals, attention and coefficients. Each PE widens
+  its two rows to FP64 for an 80-Core AllReduce and rounds once to FP32.
+
+At deployment the Host writes the ordered parent PE indices and complete
+`CollectiveBuffer` records into each Core's SRAM. The kernel reads the table
+through `wse::GroupRanks` without registering another Group. For WO Input
+the indices are relative to the Device's 64 PE members. HC FFN has four
+tables, one per PE lane. The Host initializes counters before the first
+launch and resets only their storage after a completed Run and before replay.
+
 Pass `stage_placements` to a layer's `deploy` to override any of the following
 stages. Each row has 30 entries for `wo_input`, `gate` and `ffn`, or 20 for
 `wo_projection` and `hc_ffn`. Omitted stages keep their defaults. The resident

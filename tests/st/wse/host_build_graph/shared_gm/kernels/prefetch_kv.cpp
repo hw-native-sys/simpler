@@ -39,7 +39,6 @@ extern "C" void kernel_entry(int64_t *args) {
         {reinterpret_cast<uint64_t>(staging), reinterpret_cast<uint64_t>(source), 1, WORDS * sizeof(int32_t), 0, 0}
     );
     copy_page(home, staging + WORDS);
-    wse::dma_wait(args, event);
+    wse::dma_wait_source(args, event);
     copy_page(staging, staging + 2 * WORDS);
-    wse::dma_release(args, event);
 }

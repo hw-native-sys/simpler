@@ -12,9 +12,9 @@
 #include "tensor.h"
 #include "../../../../common/exchange/rows.h"
 #include "intrinsic.h"
-#include <wse/group.h>
+#include <wse/collective.h>
 #include "../orchestration/layout.h"
-#include "../../../../common/allreduce/inplace.h"
+
 using namespace pto;
 namespace mhc_ref {
 
@@ -365,15 +365,6 @@ static void post_and_mix_ffn(
     }
 }
 
-static void reduce_ffn_stats(
-    unsigned core_rank, unsigned pe_index, float *statistics, const peer::Group &lane_group, allreduce::Phase phase
-) {
-    using namespace mhc_ref;
-    if (core_rank >= kOwnerCount) return;
-    allreduce::Fp32View<2, kStatSlots, kStatSlots> view2{statistics + 2 * kStatSlots * pe_index};
-    allreduce::sum_inplace<2, kStatSlots, kStatSlots, kOwnerCount, double>(lane_group, view2, phase);
-}
-
 static void normalize_ffn_owner(
     unsigned core_rank, unsigned pe_index, float *scale_base, float *bias_base, BF *gamma_base, float *work_base,
     float *statistics_base, float *ffn_coeff_base, BF *norm_base
@@ -406,15 +397,11 @@ uint8_t *operand_pointer(int64_t value) {
 extern "C" void kernel_entry(int64_t *args) {
     using namespace mhc_ref;
     auto *arena = operand_pointer(args[0]);
-    const unsigned rank = args[4], device = args[5], id = args[6], mask = args[7], pe = get_pe_id();
+    const unsigned rank = args[4], id = args[6], mask = args[7], pe = get_pe_id();
     operator_linx::invoke(args, [&] {
-        auto barrier = wse::init_group(args, id);
-        auto lane = peer::mixed_group(
-            arena + layout::STATISTICS, 1024, rank, 80, reinterpret_cast<const peer::Endpoint *>(arena + layout::TABLE),
-            device, &barrier
-        );
+        auto group = wse::init_group(args, id);
         // Every producer Device reaches this Group after its incoming tasks.
-        barrier.sync();
+        group.sync();
         auto *landing = arena + layout::INPUTS;
         auto activation = [&](unsigned field, unsigned bytes) {
             auto *source = operand_pointer(args[1 + field]);
@@ -428,7 +415,7 @@ extern "C" void kernel_entry(int64_t *args) {
         auto *attention = reinterpret_cast<BF *>(activation(1, 1024));
         auto *coeff = reinterpret_cast<float *>(activation(2, 768));
         pipe_sync();
-        barrier.sync();
+        group.sync();
         auto *work = reinterpret_cast<float *>(arena + layout::WORK);
         auto *statistics = reinterpret_cast<float *>(arena + layout::STATISTICS);
         post_and_mix_ffn(
@@ -436,19 +423,42 @@ extern "C" void kernel_entry(int64_t *args) {
             reinterpret_cast<BF *>(arena + layout::Z), work, statistics, reinterpret_cast<BF *>(arena + layout::NORM)
         );
         pipe_sync();
-        barrier.sync();
-        reduce_ffn_stats(rank, pe, statistics, lane, allreduce::Phase::Reduce);
+        constexpr auto stride = layout::RANKS * (sizeof(uint32_t) + sizeof(wse::CollectiveBuffer));
+        static_assert(layout::TABLE + 4 * stride == layout::PARTIAL);
+        const auto *ranks = reinterpret_cast<const std::array<uint32_t, 80> *>(arena + layout::TABLE + pe * stride);
+        const auto *buffers = reinterpret_cast<const std::array<wse::CollectiveBuffer, 80> *>(ranks + 1);
+        // Keep FP64 accumulation across ranks and round once before normalization.
+        constexpr unsigned count = 2 * kStatSlots;
+        auto *partial = reinterpret_cast<double *>(arena + layout::PARTIAL);
+        auto *total = reinterpret_cast<double *>(arena + layout::TOTAL);
+        for (unsigned row = 2 * pe; row < 2 * pe + 2; ++row) {
+            GlobalRow<float, kStatSlots> src(statistics + row * kStatSlots);
+            GlobalRow<double, kStatSlots> dst(partial + row * kStatSlots);
+            TileRow<float, kStatSlots> value;
+            TileRow<double, kStatSlots> wide;
+            TLOAD(value, src);
+            TCVT(wide, value);
+            TSTORE(dst, wide);
+        }
+        wse::allreduce<double>(
+            args, wse::GroupRanks<80>{group, *ranks}, *buffers, count * sizeof(double), wse::ReduceOp::SUM
+        );
+        for (unsigned row = 2 * pe; row < 2 * pe + 2; ++row) {
+            GlobalRow<double, kStatSlots> src(total + row * kStatSlots);
+            GlobalRow<float, kStatSlots> dst(statistics + row * kStatSlots);
+            TileRow<double, kStatSlots> wide;
+            TileRow<float, kStatSlots> value;
+            TLOAD(wide, src);
+            TCVT(value, wide);
+            TSTORE(dst, value);
+        }
         pipe_sync();
-        barrier.sync();
-        reduce_ffn_stats(rank, pe, statistics, lane, allreduce::Phase::Gather);
-        pipe_sync();
-        barrier.sync();
         normalize_ffn_owner(
             rank, pe, reinterpret_cast<float *>(arena + layout::SCALE), reinterpret_cast<float *>(arena + layout::BIAS),
             reinterpret_cast<BF *>(arena + layout::GAMMA), work, statistics,
             reinterpret_cast<float *>(arena + layout::FFN_COEFF), reinterpret_cast<BF *>(arena + layout::NORM)
         );
         pipe_sync();
-        barrier.sync();
+        wse::init_block_group(args).sync();
     });
 }

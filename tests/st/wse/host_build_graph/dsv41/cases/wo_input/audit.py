@@ -55,7 +55,7 @@ def audit(binding, calls, records=None):
             executing = (devices[child], core)
             assert (child, core) == binding["placement"][rank]
             arena = fields[block]
-            assert (arena.nbytes, arena.offset, arena.dtype) == (46208, 0, DataType.UINT8.value)
+            assert (arena.nbytes, arena.offset, arena.dtype) == (80384, 0, DataType.UINT8.value)
             assert arena.allocation == binding["windows"][child][block].identity
             heads = _field(arena, 0, 8192, DataType.BFLOAT16, (8, 512), (512, 1))
             accesses.append(Access("heads", rank, executing, heads, "TLOAD", "read"))
@@ -85,7 +85,13 @@ def audit(binding, calls, records=None):
                     )
             order = tuple(range(block // 8 * 8, block // 8 * 8 + 8))
             for index in order:
-                transfer("packet", _field(fields[index], 8192, 4224, DataType.UINT8, (4224,), (1,)), 4224, order)
+                transfer(
+                    "packet",
+                    _field(fields[index], 8192, 4224, DataType.UINT8, (4224,), (1,)),
+                    4224,
+                    order,
+                    "wse::allgather",
+                )
             for name, offset, width in (("codes", 12416, 4096), ("scales", 45184, 128)):
                 destination = _field(arena, offset, 8 * width, DataType.UINT8, (8, width), (width, 1))
                 assert destination == ledger.resolve(binding["operands"][name][rank].tensor)

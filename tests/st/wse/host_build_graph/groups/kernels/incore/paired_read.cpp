@@ -47,8 +47,7 @@ extern "C" void kernel_entry(int64_t *args) {
             auto event = wse::dma_submit(
                 args, {reinterpret_cast<uint64_t>(local), reinterpret_cast<uint64_t>(src), 2, 64, 128, 96}
             );
-            wse::dma_wait(args, event);
-            wse::dma_release(args, event);
+            wse::dma_wait_source(args, event);
             consume<24>(local, out);
         } else {
             consume<32>(src, out);
