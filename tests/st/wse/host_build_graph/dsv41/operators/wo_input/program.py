@@ -18,10 +18,11 @@ from simpler.wse import SramOperand
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.deployment import CORE_LIST_WORDS, allocate_workspaces, pack_core_list
+from ...common.deployment import CORE_LIST_WORDS, pack_core_list
 from ...common.host_binding import encode_bf16, preparation
 from ...common.rotation import RotationReplica
 from ...common.tensor_transfer import Endpoint
+from ...common.workspace import allocate_workspaces, require_device_order
 from .kernels.orchestration import deploy as binder
 
 
@@ -80,9 +81,7 @@ def _encode(value, name):
 
 def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, batch=None):
     """Bind resident sources or encode the Host fields directly for their consumers."""
-    from ...common.deployment import require_collective_die  # noqa: PLC0415
-
-    device_ids = require_collective_die(worker, device_ids)
+    device_ids = require_device_order(worker, device_ids)
     attention = _encode(inputs["attention"], "attention")
     rotation = inputs["rotation"]
     with preparation(worker, batch) as active:

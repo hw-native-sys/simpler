@@ -23,8 +23,9 @@ from simpler.wse import SramBinding
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 
-from ...common.deployment import allocate_frames, allocate_workspaces
+from ...common.deployment import allocate_frames
 from ...common.host_binding import encode_bf16
+from ...common.workspace import allocate_workspaces
 from ...operators.wo_input import program
 from ..common.measurement import collect
 from . import application, golden

@@ -17,9 +17,9 @@ from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.deployment import allocate_workspaces
 from ...common.host_binding import preparation
 from ...common.tensor_transfer import Endpoint
+from ...common.workspace import allocate_workspaces, require_device_order
 from .kernels.orchestration.deploy import prepare as prepare_binding
 
 
@@ -110,9 +110,7 @@ def encode(inputs):
 
 
 def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), owners=None, placement=None, front_offsets=None, batch=None):
-    from ...common.deployment import require_collective_die  # noqa: PLC0415
-
-    device_ids = require_collective_die(worker, device_ids)
+    device_ids = require_device_order(worker, device_ids)
     values = dict(inputs)
     if "front_frames" in values:
         front = values.pop("front_frames")

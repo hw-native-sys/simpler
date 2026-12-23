@@ -25,10 +25,10 @@ from simpler.wse import SramBinding
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.runtime_builder import RuntimeBuilder
 
-from ...common.deployment import allocate_workspaces
 from ...common.fixed_global_regions import native_span
 from ...common.host_binding import tensor_endpoint
 from ...common.orchestration.native_arguments import NativeBindings
+from ...common.workspace import allocate_workspaces
 from ...operators.hc_ffn import program as hc_program
 from ...operators.wo_input import program as input_program
 from ...operators.wo_projection import program as wo_program
