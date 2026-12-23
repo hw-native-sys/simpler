@@ -1222,9 +1222,10 @@ the operator value; its reported setting is not a measured firing deadline.
 
 - **Device-side graceful flush (primary).** At 20 s of no progress
   the AICPU declares the hang, runs the end-of-loop flush, *and*
-  dumps the **partial output** of every task still RUNNING on a core
-  — written at the `after_completion` stage, reflecting current GM,
-  so you can see how far a stuck kernel got and how much it wrote.
+  dumps the **partial output** of tasks still RUNNING on the shutdown
+  winner's cores. On A2/A3 HBG and A2/A3 or A5 TMR, a peer can still be
+  updating its dispatch slots, so the winner skips those slots. Records at
+  the `after_completion` stage show how much output reached GM.
   Because this fires before STARS reaps the op (45 s), it
   normally completes while the kernel is still wedged. Only records whose
   publication reaches the host are available without a later stop proof. Best-effort:

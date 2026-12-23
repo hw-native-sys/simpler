@@ -507,6 +507,12 @@ already observed during that attempt. The normal tiers share that observation; t
 starts fresh. Any nonzero pending-drain state reserves all lanes. These are scheduling snapshots,
 not an atomic reservation across scheduler threads.
 
+Each scheduler publishes a three-bit `IdleCoreHint` for idle AICs, idle AIVs and fully idle
+clusters (MIX). It samples its own tracker at core assignment, after a dispatch batch and
+when a completion batch releases cores. A matching peer hint can defer local PENDING
+placement so an idle peer can pick up the work. The sample can be stale. It grants no
+ownership and is never used for deadlines or the synchronized capacity check in a drain.
+
 CoreTracker filters physical offsets before preparing pure IDLE or PENDING work. A pure vector
 block's logical AIV0 subtask may execute on either physical vector lane. A shape-only peer-idle hint
 does not suppress local PENDING work when only one physical vector lane is eligible. PMU keeps
@@ -574,6 +580,18 @@ M does not wait for external fanin and does not join the S drain barrier.
 Published tasks execute only after their ordinary dependencies are satisfied.
 M uses its own launch-package Graph image view. Invalid identities, BUSY results
 and zero-progress pending slices terminate through the scheduler error protocol.
+
+Each S thread checks its own running cores against its deadline. Staging
+blocks during sync-start counts as progress. A capacity retry alone does not.
+S marks its completion queue busy before launching on its first core. When
+its last core becomes idle, S publishes the device timestamp after delivering
+the completions. The timestamp also covers partial retirements of wide tasks
+that leave the completion queue empty.
+
+At its deadline, P checks these published states, each completion queue,
+the next published mailbox message and M progress. It reports a global stall
+only if work remains after a full idle interval. A reserved mailbox entry
+without a published message cannot keep the watchdog from firing.
 
 Materialization progress contributes to the S/P stall budget. Normal completion
 requires both all submitted tasks and M publication-tail completion. The executor

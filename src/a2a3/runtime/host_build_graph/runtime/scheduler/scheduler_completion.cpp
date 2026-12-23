@@ -248,6 +248,7 @@ LoopAction SchedulerContext::check_running_cores_for_completion(
     auto &chip_swimlane = sched_chip_swimlane_[thread_idx];
 #endif
     CoreTracker &tracker = core_trackers_[thread_idx];
+    bool released_core = false;
     auto running_core_states = tracker.get_all_running_cores();
     while (running_core_states.has_value()) {
         int32_t bit_pos = running_core_states.pop_first();
@@ -403,6 +404,7 @@ LoopAction SchedulerContext::check_running_cores_for_completion(
         // 3. Update tracker bitmap
         bool is_idle = (core.running_reg_task_id == AICPU_TASK_INVALID);
         if (is_idle) {
+            released_core = true;
             tracker.change_core_state(bit_pos);       // Mark idle
             tracker.clear_pending_occupied(bit_pos);  // Idle safeguard: no payload to protect
         } else if (t.pending_freed && core.pending_reg_task_id == AICPU_TASK_INVALID) {
@@ -417,6 +419,7 @@ LoopAction SchedulerContext::check_running_cores_for_completion(
             made_progress = true;
         }
     }
+    if (released_core) publish_idle_cores(thread_idx);
     return LoopAction::NONE;
 }
 
@@ -611,7 +614,7 @@ SchedulerContext::SyncStartStageResult SchedulerContext::stage_sync_start_cores(
 //      (running_slot_count) for a gated drain, and reopens the gate
 //      (a release-store the followers acquire, so the seed is visible before any
 //      completion promotes a pending block). Followers spin until the gate reopens.
-void SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]] uint64_t *out_stage_wall_cycles) {
+int32_t SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]] uint64_t *out_stage_wall_cycles) {
 #if SIMPLER_DFX
     bool drain_prof = (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES && out_stage_wall_cycles != nullptr);
     uint64_t drain_acked_ts = 0;  // set immediately before staging; used to measure the stage wall
@@ -629,10 +632,10 @@ void SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]] ui
     // Spin until drain is fully initialized (sentinel -1 -> block_num > 0).
     int32_t block_num;
     do {
-        if (is_completed()) return;
+        if (is_completed()) return 0;
         block_num = drain_state_.sync_start_pending.load(std::memory_order_acquire);
     } while (block_num < 0);
-    if (block_num == 0) return;
+    if (block_num == 0) return 0;
 
     uint32_t all_acked = (1u << thread_plan_.scheduler_count()) - 1;
     uint64_t drain_attempt = drain_state_.drain_attempt.load(std::memory_order_acquire);
@@ -642,16 +645,16 @@ void SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]] ui
     for (int32_t child : {thread_idx * 2 + 1, thread_idx * 2 + 2}) {
         if (child >= thread_plan_.scheduler_count()) continue;
         while (drain_ack_tokens_[child].load(std::memory_order_acquire) != subtree_token) {
-            if (is_completed()) return;
-            if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt) return;
+            if (is_completed()) return 0;
+            if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt) return 0;
             SPIN_WAIT_HINT();
         }
     }
     drain_ack_tokens_[thread_idx].store(subtree_token, std::memory_order_release);
     if (thread_idx != 0) {
         while (drain_ack_tokens_[0].load(std::memory_order_acquire) != subtree_token) {
-            if (is_completed()) return;
-            if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt) return;
+            if (is_completed()) return 0;
+            if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt) return 0;
             SPIN_WAIT_HINT();
         }
     }
@@ -669,7 +672,7 @@ void SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]] ui
     // Not the converse case: a thread already past this load cannot see the clear,
     // because the coordinator waits on drain_stage_done_mask for every thread and a
     // thread sets its bit only after staging, which is after this load.
-    if (slot_state == nullptr) return;
+    if (slot_state == nullptr) return 0;
     // OWNER is acquired before the drain is published and persists through
     // completion, so every staging thread makes the same gate decision even if
     // producer release changes early_dispatch_state during the barrier.
@@ -683,7 +686,7 @@ void SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]] ui
         if (available < block_num) {
             // Insufficient -- reset so all threads resume completion polling to free cores, then retry.
             drain_state_.drain_attempt.store(sync_start_drain_next_attempt(drain_attempt), std::memory_order_release);
-            return;
+            return 0;
         }
         // Release parallel staging: every thread (this one included) now stages its own cores.
         drain_state_.drain_running_staged.store(0, std::memory_order_relaxed);
@@ -693,8 +696,8 @@ void SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]] ui
         // Followers wait for the go signal, or bail if the coordinator
         // advanced the attempt after finding insufficient resources.
         while (drain_state_.drain_stage_go.load(std::memory_order_acquire) == 0) {
-            if (is_completed()) return;
-            if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt) return;
+            if (is_completed()) return 0;
+            if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt) return 0;
             SPIN_WAIT_HINT();
         }
     }
@@ -718,16 +721,17 @@ void SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]] ui
         // sync_start_pending==0 synchronizes with finalize, so the running_slot_count seed is
         // visible before this thread resumes completions.
         while (drain_state_.sync_start_pending.load(std::memory_order_acquire) != 0) {
-            if (is_completed()) return;
-            if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt) return;
+            if (is_completed()) return staged.staged_blocks;
+            if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt)
+                return staged.staged_blocks;
             SPIN_WAIT_HINT();
         }
-        return;
+        return staged.staged_blocks;
     }
 
     // Coordinator: wait for all threads to finish staging, then seed the rendezvous and reopen.
     while ((drain_state_.drain_stage_done_mask.load(std::memory_order_acquire) & all_acked) != all_acked) {
-        if (is_completed()) return;
+        if (is_completed()) return staged.staged_blocks;
         SPIN_WAIT_HINT();
     }
     if (gated) {
@@ -758,4 +762,5 @@ void SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]] ui
         sched_->try_launch_sync_start_cohort(*slot_state, thread_idx);
     }
     SchedulerState::finish_early_sync_drain(slot_state->to_payload());
+    return staged.staged_blocks;
 }

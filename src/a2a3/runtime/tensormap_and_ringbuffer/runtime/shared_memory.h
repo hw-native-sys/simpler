@@ -154,8 +154,8 @@ struct alignas(CHIP_ALIGN_SIZE) SharedMemoryHeader {
     std::atomic<int32_t> sched_stall_detail;          // SIMPLER_STALL_DETAIL_* (NONE when no timeout)
     std::atomic<int32_t> sched_stall_completed;       // completed_tasks_ at timeout
     std::atomic<int32_t> sched_stall_total;           // current run ring heads summed at timeout
-    std::atomic<int32_t> sched_stall_cnt_running;     // tasks observed RUNNING (on a core)
-    std::atomic<int32_t> sched_stall_cnt_ready;       // tasks fanin-satisfied but not dispatched
+    std::atomic<int32_t> sched_stall_cnt_running;     // tasks running on the reporter's cores
+    std::atomic<int32_t> sched_stall_cnt_ready;       // other fanin-satisfied tasks, possibly running on peers
     std::atomic<int32_t> sched_stall_cnt_waiting;     // tasks still waiting on fanin
     std::atomic<int32_t> sched_stall_orch_done;       // orchestrator_done flag at timeout (0/1)
     std::atomic<int32_t> application_error_code;      // explicit application report, published with orch_error_code

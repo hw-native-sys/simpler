@@ -13,6 +13,7 @@
 #include "aicpu/device_phase_aicpu.h"
 #include "aicpu/platform_regs.h"
 #include "common/chip_swimlane_profiling.h"
+#include "common/idle_core_hint.h"
 #include "common/unified_log.h"
 #include "scheduler_types.h"
 
@@ -94,8 +95,8 @@ public:
     // Latch completion + shutdown cores on a handshake failure seen without the
     // barrier (non-DFX path). Idempotent.
     void abort_and_shutdown(Runtime *runtime);
-    // Leader-only profiling-subsystem init (DFX builds); called behind a barrier
-    // in the barrier-free path since pmu_aicpu_init needs all physical_core_ids_.
+    // The DFX leader publishes the core mapping and initializes profiling
+    // after all scheduler threads have finished assigning cores.
     void post_handshake_profiling_init(Runtime *runtime);
     int32_t retirement_error() const { return retirement_error_.load(std::memory_order_acquire); }
     bool handshake_failed() const { return handshake_failed_.load(std::memory_order_acquire); }
@@ -136,7 +137,6 @@ public:
     int32_t retire_all_cores();
 
     // Run all post-orchestration scheduler bookkeeping:
-    //  - publishes core assignments to the perf collector (SIMPLER_DFX)
     //  - stores the final task count supplied by the orchestrator
     //  - folds inline_completed_tasks into completed_tasks_
     //  - flips orchestrator_done_ once no more tasks can be submitted
@@ -178,6 +178,7 @@ private:
 
     // Cluster-ordered core trackers, one per scheduler thread
     CoreTracker core_trackers_[MAX_AICPU_THREADS];
+    IdleCoreHint idle_core_hints_[MAX_AICPU_THREADS];
 
     // Per-owner scratch: dummy, normal and early staging calls do not overlap.
     // Every pop fills the handle prefix it consumes; early pops also fill the
@@ -211,6 +212,7 @@ private:
 
     // --- Task-execution tracking ---
     std::atomic<int32_t> completed_tasks_{0};
+    IdleDeadlines idle_deadlines_;
     // Only on_orchestration_done publishes the final count. Readers must
     // acquire orchestrator_done_ before using it, including for an empty run.
     int32_t total_tasks_{0};
@@ -363,7 +365,7 @@ private:
             const int core = handles[i].core_id;
             cores[core / 64] |= 1ULL << (core % 64);
         }
-        return core_publications_.publish_batch(thread_idx, cores, [&] {
+        const bool published = core_publications_.publish_batch(thread_idx, cores, [&] {
             for (int i = 0; i < count; ++i) {
                 const auto &h = handles[i];
                 if (h.dispatch_timestamp_slot != nullptr) *h.dispatch_timestamp_slot = dispatch_ts;
@@ -382,6 +384,8 @@ private:
                     staged[w] |= cores[w];
             }
         });
+        publish_idle_cores(thread_idx);
+        return published;
     }
 
     // Fan out one block's subtasks (1 for AIC/AIV, 1-3 for MIX) into the
@@ -431,10 +435,11 @@ private:
         int32_t thread_idx, CoreTracker &tracker, bool pmu_active, bool &made_progress, bool &try_pushed
     );
 
-    // Returns true if any *other* scheduler thread currently has an idle core
-    // matching `shape`. Used as a scheduling hint on the PENDING dispatch path
-    // — see the implementation in scheduler_dispatch.cpp for the hint-semantics
-    // rationale and the safety argument against the drain worker.
+    // Recompute once per batch, including partial completions of multi-block tasks.
+    void publish_idle_cores(int32_t thread_idx) {
+        if (active_sched_threads_ > 1) idle_core_hints_[thread_idx].publish(core_trackers_[thread_idx]);
+    }
+
     bool has_idle_in_other_threads(int32_t self_thread_idx, ResourceShape shape) const;
 
     // Priority snapshots may interleave with other owners' enqueue/pop/claim.
@@ -486,9 +491,9 @@ private:
     SyncStartStageResult stage_sync_start_cores(
         ChipTaskSlotState *slot_state, int32_t block_num, int32_t thread_idx, bool gated, bool record_drain_phases
     );
-    void handle_drain_mode(
-        int32_t thread_idx, uint64_t *out_stage_wall_cycles = nullptr, int32_t *out_staged_blocks = nullptr
-    );
+    // Return the blocks staged by this owner in this attempt. The next
+    // drain can already be armed when a follower returns to the loop.
+    int32_t handle_drain_mode(int32_t thread_idx, uint64_t *out_stage_wall_cycles = nullptr);
 
     // =========================================================================
     // Cold path: exit checks, stall diagnostics, profiling
@@ -511,27 +516,17 @@ private:
     // Called only by the owner, while its dispatch/completion path is paused.
     __attribute__((noinline, cold)) void log_owned_dispatch_records(int32_t thread_idx, StallDumpReport report);
 
-    __attribute__((noinline, cold)) void
-    log_global_stall_diagnostics(int32_t trigger_thread_idx, int32_t idle_iterations, int32_t last_progress_count);
-
     __attribute__((noinline, cold)) void log_shutdown_stall_snapshot(
         int32_t trigger_thread_idx, int32_t trigger_idle_iterations, int32_t trigger_last_progress_count,
         const char *reason
     );
 
-    // Reverse lookup: given a global core_id, find which scheduler thread's
-    // tracker owns it. Returns -1 if not found. Linear scan — only used on
-    // the cold diagnostic path.
-    int32_t find_core_owner_thread(int32_t core_id) const;
-
-    bool self_owns_running_task(int32_t thread_idx) const;
     // Evaluated only after the idle budget expires.
-    bool should_latch_timeout(int32_t thread_idx, int32_t task_count) const;
+    bool should_latch_timeout(int32_t thread_idx, int32_t task_count);
 
-    // Scan the rings once (same ground truth as log_global_stall_diagnostics: a slot is
-    // RUNNING iff a core holds it as running_slot_state) and reduce to a
-    // StallClassification. Pure reads — safe to call from any scheduler thread.
-    __attribute__((noinline, cold)) StallClassification classify_stall_reason() const;
+    // Only the caller owns a stable dispatch view. Supplying the iteration also emits TASK/SUMMARY.
+    __attribute__((noinline, cold)) StallClassification
+    classify_stall_reason(int32_t thread_idx, int32_t idle_iterations = -1, int32_t last_progress_count = 0) const;
 
     void retire_after_failure(Runtime *runtime, int32_t thread_idx, const simpler::tmr::Failure &failure);
     void record_progress_timeout(int32_t thread_idx, SharedMemoryHeader *header, int32_t idle_iterations);

@@ -124,7 +124,7 @@ static_assert(sizeof(CoreExecState) == 64, "CoreExecState must occupy exactly on
 //   bit i*3   = AIC of cluster i   (1 = idle, 0 = running)
 //   bit i*3+1 = AIV0 of cluster i
 //   bit i*3+2 = AIV1 of cluster i
-// Max 21 clusters per tracker (63 bits in uint64_t).
+// During ordinary dispatch only the owner reads these bits. Peers sample IdleCoreHint.
 // =============================================================================
 
 class alignas(64) CoreTracker {

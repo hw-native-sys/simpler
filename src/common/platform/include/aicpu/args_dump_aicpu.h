@@ -342,7 +342,7 @@ inline void dump_args_for_task(
     );
 }
 
-// Dump the OUTPUT tensors of every task still RUNNING on a core, for the
+// Dump the OUTPUT tensors of tasks still RUNNING on the caller's cores for the
 // scheduler-hang / timeout path. These tasks never reached completion, so their
 // AFTER_COMPLETION output was never captured; reading the current GM contents
 // shows how far each stuck kernel got and how much output it wrote.
@@ -354,7 +354,7 @@ inline void dump_args_for_task(
 //
 // The runtime supplies its own core/slot accessors so this stays platform-side
 // and reusable across runtimes:
-//   get_running_slot(cid)   -> SlotState* for the task running on core cid, or
+//   get_running_slot(index) -> SlotState* for the task at this owner-local index, or
 //                              nullptr if idle. A cluster's cores share one
 //                              SlotState pointer; pointer identity is used to
 //                              emit each running task exactly once.
@@ -363,15 +363,15 @@ inline void dump_args_for_task(
 //                              reaches. Keeping the extraction there is what lets
 //                              the two runtimes hold that relation differently.
 template <typename GetRunningSlotFn, typename DumpOneFn>
-inline void dump_running_task_outputs(int32_t cores_total_num, GetRunningSlotFn get_running_slot, DumpOneFn dump_one) {
-    for (int32_t cid = 0; cid < cores_total_num; cid++) {
-        auto *running = get_running_slot(cid);
+inline void dump_running_task_outputs(int32_t owned_cores, GetRunningSlotFn get_running_slot, DumpOneFn dump_one) {
+    for (int32_t index = 0; index < owned_cores; index++) {
+        auto *running = get_running_slot(index);
         if (running == nullptr) {
             continue;
         }
-        // Dedup: let the lowest-id core of each running task drive the dump.
+        // Emit only the first occurrence of each slot in the caller's tracker.
         bool already_dumped = false;
-        for (int32_t prev = 0; prev < cid; prev++) {
+        for (int32_t prev = 0; prev < index; prev++) {
             if (get_running_slot(prev) == running) {
                 already_dumped = true;
                 break;

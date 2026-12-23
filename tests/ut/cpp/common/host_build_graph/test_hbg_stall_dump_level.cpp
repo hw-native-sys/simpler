@@ -88,18 +88,26 @@ public:
         }
     }
 
-    static void emit(SchedulerContext &context, SchedulerState &state, StallDumpReport report, int task_count = 0) {
+    static void
+    emit(SchedulerContext &context, SchedulerState &state, StallDumpReport report, int task_count = 0, int owner = 0) {
         context.sched_ = &state;
-        context.thread_plan_ = {2, false};
-        context.completed_tasks_.store(0, std::memory_order_relaxed);
-        context.log_stall_diagnostics(
-            /*thread_idx=*/0, task_count, /*idle_iterations=*/480000, /*last_progress_count=*/0, report
-        );
+        context.thread_plan_ = {3, false};
+        set_completion(context, task_count, 0);
+        if (report == StallDumpReport::Shutdown) {
+            context.log_shutdown_stall_snapshot(owner, 480000, 0);
+        } else {
+            context.log_stall_diagnostics(owner, task_count, 480000, 0, report);
+        }
     }
 
     static void set_running(SchedulerContext &context, ChipTaskSlotState *slot) {
-        context.cores_total_num_ = 1;
-        context.core_exec_states_[0].running_slot_state = slot;
+        context.cores_total_num_ = 6;
+        for (int owner = 0; owner < 2; ++owner) {
+            auto &tracker = context.core_trackers_[owner];
+            tracker.init(1);
+            tracker.set_cluster(0, owner * 3, owner * 3 + 1, owner * 3 + 2);
+        }
+        context.core_exec_states_[3].running_slot_state = slot;
     }
 };
 
@@ -187,9 +195,9 @@ TEST(StallDumpStateTest, DeferredTaskWaitsForAllSubtasksAndStopsCountingAfterCom
     auto state = std::make_unique<SchedulerState>();
     state->task_view.tasks = &tasks;
     SchedulerContext context;
-    auto dump = [&]() {
+    auto dump = [&](int owner = 0) {
         testing::internal::CaptureStderr();
-        SchedulerContextTestPeer::emit(context, *state, StallDumpReport::Shutdown, 1);
+        SchedulerContextTestPeer::emit(context, *state, StallDumpReport::Shutdown, 1, owner);
         return testing::internal::GetCapturedStderr();
     };
 
@@ -201,9 +209,14 @@ TEST(StallDumpStateTest, DeferredTaskWaitsForAllSubtasksAndStopsCountingAfterCom
     EXPECT_NE(partial.find("state=READY"), std::string::npos) << partial;
     EXPECT_NE(partial.find("scan_async_wait=0"), std::string::npos);
     SchedulerContextTestPeer::set_running(context, &storage->slot);
-    EXPECT_NE(dump().find("state=RUNNING"), std::string::npos);
+    EXPECT_EQ(dump(0).find("state=RUNNING"), std::string::npos);
+    EXPECT_NE(dump(1).find("running_on=[owner_thread=1 cores=[core=3"), std::string::npos);
+    const auto resolution = dump(2);
+    EXPECT_NE(resolution.find("SUMMARY"), std::string::npos);
+    EXPECT_EQ(resolution.find("CLUSTER"), std::string::npos);
+    EXPECT_EQ(resolution.find("state=RUNNING"), std::string::npos);
     tasks.store_completed(0);
-    const auto completed = dump();
+    const auto completed = dump(1);
     EXPECT_EQ(completed.find(" TASK "), std::string::npos);
     EXPECT_NE(completed.find("scan_ready=0 scan_waiting=0 scan_running=0 scan_async_wait=0"), std::string::npos);
 }

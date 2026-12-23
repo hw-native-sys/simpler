@@ -75,17 +75,9 @@ const char *SchedulerContext::shape_name(ResourceShape shape) {
 }
 
 bool SchedulerContext::has_idle_in_other_threads(int32_t self_thread_idx, ResourceShape shape) const {
-    // Cross-thread read of peer trackers without explicit synchronization. The
-    // backing `core_states_` is a naturally aligned uint64_t; aarch64 guarantees
-    // single-copy atomicity for an 8-byte aligned load, so no torn read. The
-    // value is consumed only as a scheduling *hint* — a stale read at worst
-    // causes one missed/extra pending dispatch, corrected on the next iteration.
-    // Drain-mode cross-thread writes are serialized by handle_drain_mode's ack
-    // barrier (all peers spin out of the dispatch path before any tracker
-    // mutation), so this routine is never racing the drain worker.
     for (int32_t t = 0; t < active_sched_threads_; t++) {
         if (t == self_thread_idx) continue;
-        if (core_trackers_[t].get_idle_core_offset_states(shape).has_value()) {
+        if (idle_core_hints_[t].has_idle(shape)) {
             return true;
         }
     }
@@ -1043,13 +1035,18 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
     }
 #endif
 
-    // Wall-clock timestamp of the last completed task on this thread.
-    // Updated on made_progress; consulted to decide whether the wall-clock
-    // budget for declaring a scheduler hang has elapsed. Initialized to
-    // "now" so the first budget cycle starts when this thread does, not at
-    // an undefined value.
     uint64_t last_progress_ts = get_sys_cnt_aicpu();
     bool stall_warning_reported = false;
+    bool idle_reported = false;
+    auto resume = [&]() {
+        if (idle_reported) {
+            idle_deadlines_.withdraw(thread_idx);
+            idle_reported = false;
+        }
+        stall_warning_reported = false;
+        idle_iterations = 0;
+        last_progress_ts = get_sys_cnt_aicpu();
+    };
     // Per-device override latched once at worker init by simpler_aicpu_init
     // (InitArgs.scheduler_timeout_ms -> resident-SO global). 0 means no
     // override; fall back to the compile-time SCHEDULER_TIMEOUT_CYCLES.
@@ -1059,6 +1056,36 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
         scheduler_timeout_cycles =
             static_cast<uint64_t>(scheduler_timeout_ms_override) * (PLATFORM_PROF_SYS_CNT_FREQ / 1000);
     }
+
+    auto check_idle = [&](int32_t task_count) {
+        idle_iterations++;
+
+        uint64_t idle_elapsed = get_sys_cnt_aicpu() - last_progress_ts;
+        if (!stall_warning_reported && idle_elapsed >= scheduler_timeout_cycles / 2) {
+            stall_warning_reported = true;
+            log_stall_diagnostics(thread_idx, idle_iterations, StallDumpReport::Periodic);
+            // Diagnostic time belongs to this thread's timeout budget.
+            idle_elapsed = get_sys_cnt_aicpu() - last_progress_ts;
+        }
+        if (idle_elapsed > scheduler_timeout_cycles) {
+            if (should_latch_timeout(thread_idx, task_count)) {
+                // Leave through the common cleanup to flush diagnostics.
+                timeout_rc = handle_timeout_exit(
+                    thread_idx, header, runtime, idle_iterations, last_progress_count
+#if SIMPLER_DFX
+                    ,
+                    chip_swimlane.sched_start_ts
+#endif
+                );
+                return true;
+            }
+            // Recheck a pending consensus at each idle boundary, without
+            // waiting another timeout period or touching the hot path.
+            idle_reported = task_count > 0;
+            if (!idle_reported) last_progress_ts = get_sys_cnt_aicpu();
+        }
+        return false;
+    };
 
     uint32_t fatal_check_countdown = FATAL_ERROR_CHECK_INTERVAL;
     while (true) {
@@ -1225,8 +1252,7 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
             // iteration that enters the drain; retries appear as multiple bars).
             uint64_t drain_t0 = (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) ? get_sys_cnt_aicpu() : 0;
             uint64_t drain_stage_wall = 0;  // set by handle_drain_mode ONLY if this thread staged
-            int32_t drain_staged_blocks = 0;
-            handle_drain_mode(thread_idx, &drain_stage_wall, &drain_staged_blocks);
+            const int32_t drain_staged_blocks = handle_drain_mode(thread_idx, &drain_stage_wall);
             // Record a Drain bar only when this thread actually did drain work (reached
             // stage_sync_start_cores). The many no-op entries — ack + availability-insufficient
             // reset or follower bail before stage_go — never stage, so they
@@ -1238,8 +1264,13 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
                 );
             }
 #else
-            handle_drain_mode(thread_idx);
+            const int32_t drain_staged_blocks = handle_drain_mode(thread_idx);
 #endif
+            if (made_progress || drain_staged_blocks > 0) {
+                resume();
+            } else if (check_idle(task_count)) {
+                break;
+            }
             continue;
         }
 
@@ -1353,8 +1384,7 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
 #endif
         }
 
-        // Phase 4: MIX-strict-priority dispatch with phase-split and
-        // cross-thread idle gating. See dispatch_ready_tasks for the policy.
+        // Ready dispatch gives sync_start cohorts priority over regular work.
 #if SIMPLER_DFX
         uint64_t dispatch_t0 = (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) ? get_sys_cnt_aicpu() : 0;
 #endif
@@ -1437,9 +1467,7 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
 #endif
 
         if (made_progress) {
-            idle_iterations = 0;
-            last_progress_ts = get_sys_cnt_aicpu();
-            stall_warning_reported = false;
+            resume();
         } else {
 #if SIMPLER_DFX
             uint64_t rel_t0 = (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES && deferred_release_count > 0) ?
@@ -1475,38 +1503,9 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
             // pinned, the stall is outside this deferred-advance path.
             bool advanced_reclaim = sched_->drain_pending_ring_advances();
             if (advanced_reclaim) {
-                idle_iterations = 0;
-                last_progress_ts = get_sys_cnt_aicpu();
-                stall_warning_reported = false;
+                resume();
             } else {
-                idle_iterations++;
-
-                uint64_t idle_elapsed = get_sys_cnt_aicpu() - last_progress_ts;
-                if (!stall_warning_reported && idle_elapsed >= scheduler_timeout_cycles / 2) {
-                    stall_warning_reported = true;
-                    log_stall_diagnostics(thread_idx, idle_iterations, StallDumpReport::Periodic);
-                    // Diagnostic time belongs to this thread's timeout budget.
-                    idle_elapsed = get_sys_cnt_aicpu() - last_progress_ts;
-                }
-                if (idle_elapsed > scheduler_timeout_cycles) {
-                    if (should_latch_timeout(thread_idx, task_count)) {
-                        // Latch the error + emergency_shutdown, then break to the
-                        // shared end-of-loop cleanup so the diagnostic buffers get
-                        // flushed to the host. An early return here would strand the
-                        // stuck task's already-dumped inputs and every completed
-                        // task's in/out records in the unflushed per-thread dump
-                        // buffer — exactly the state we need to triage the hang.
-                        timeout_rc = handle_timeout_exit(
-                            thread_idx, header, runtime, idle_iterations, last_progress_count
-#if SIMPLER_DFX
-                            ,
-                            chip_swimlane.sched_start_ts
-#endif
-                        );
-                        break;
-                    }
-                    last_progress_ts = get_sys_cnt_aicpu();
-                }
+                if (check_idle(task_count)) break;
             }
             SPIN_WAIT_HINT();
 #if SIMPLER_DFX
