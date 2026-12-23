@@ -32,8 +32,8 @@ void rejects(F call) {
 
 void check_hc() {
     namespace l = hc::layout;
-    static_assert(l::WORKSPACE == l::NORM + 1024);
-    static_assert(l::STATISTICS == l::WORKSPACE && l::WORK >= l::STATISTICS + 1024);
+    static_assert(l::IO_BYTES == l::NORM + 1024);
+    static_assert(l::STATISTICS == 64 && l::WORK >= l::STATISTICS + 1024);
     static_assert(l::PRE_NORM >= l::WORK + 2048 && l::TABLE >= l::PRE_NORM + 1024);
     unsigned next = l::STATISTICS + 1024;
     for (unsigned field = 0; field < 3; ++field) {
@@ -42,7 +42,7 @@ void check_hc() {
     }
     assert(next <= l::WORK);
     rejects([] {
-        frame_offset(0, l::REQUIRED, 0, l::REQUIRED - 1, l::REQUIRED, l::ALIGNMENT, l::WORKSPACE);
+        frame_offset(0, l::REQUIRED, 0, l::REQUIRED - 1, l::REQUIRED, l::ALIGNMENT);
     });
     std::array<Placement, 80> members{};
     constexpr unsigned devices[] = {3, 0, 2, 1};
@@ -76,8 +76,8 @@ void check_hc() {
 
 void check_wo() {
     namespace l = wo::layout;
-    static_assert(l::WORKSPACE == l::SCALES + 1024);
-    static_assert(l::PACKET == l::WORKSPACE && l::ROTATION >= l::PACKET + l::PAYLOAD);
+    static_assert(l::IO_BYTES == l::SCALES + 1024);
+    static_assert(l::PACKET == 64 && l::ROTATION >= l::PACKET + l::PAYLOAD);
     static_assert(l::GATHERED >= l::ROTATION + 2048 && l::TABLE >= l::GATHERED + l::RANKS * l::PAYLOAD);
     std::array<Placement, 16> members{};
     std::array<uint8_t *, 16> frames{};
@@ -101,23 +101,23 @@ void check_wo() {
 }
 
 int main() {
-    constexpr uint32_t budget = 1024 * 1024, io = hc::layout::WORKSPACE;
-    assert(frame_offset(0, io + budget, 0, io + budget, io + budget, 64, io) == 0);
+    constexpr uint32_t budget = 1024 * 1024;
+    assert(frame_offset(0, budget, 0, budget, budget, 64) == 0);
     try {
-        frame_offset(0, io + budget, 0, io + budget, io + budget + 1, 64, io);
+        frame_offset(0, budget, 0, budget, budget + 1, 64);
         assert(false);
     } catch (const std::invalid_argument &error) {
         assert(std::string(error.what()).find("required 1048577 bytes, available 1048576 bytes") != std::string::npos);
     }
-    assert(frame_offset(1024, 512, 1152, 384, 384, 64, 0) == 128);
+    assert(frame_offset(1024, 512, 1152, 384, 384, 64) == 128);
     rejects([] {
-        frame_offset(1024, 512, 1152, 383, 384, 64, 0);
+        frame_offset(1024, 512, 1152, 383, 384, 64);
     });
     rejects([] {
-        frame_offset(1024, 512, 1152, 385, 384, 64, 0);
+        frame_offset(1024, 512, 1152, 385, 384, 64);
     });
     rejects([] {
-        frame_offset(1024, 512, 1025, 384, 384, 64, 0);
+        frame_offset(1024, 512, 1025, 384, 384, 64);
     });
     check_hc();
     check_wo();

@@ -23,10 +23,9 @@ from simpler.wse import SramBinding
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 
-from ...common.deployment import allocate_frames
+from ...common.deployment import allocate_frames, allocate_workspaces
 from ...common.host_binding import encode_bf16
 from ...operators.wo_input import program
-from ...operators.wo_input.kernels.orchestration import layout
 from ..common.measurement import collect
 from . import application, golden
 from .audit import audit
@@ -128,6 +127,7 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
                 with pytest.raises(ValueError, match="stale rotation"):
                     program.prepare(worker, dict(inputs, rotation=stale), device_ids=device_ids, batch=batch)
                 deployment = program.prepare(worker, inputs, device_ids=device_ids, placement=placement, batch=batch)
+                allocate_workspaces(batch, deployment)
             result = execute(deployment, resident, "resident")
         _check(events, {32768: 16, 2048: 64})
         for name in reference:
@@ -144,6 +144,7 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
                 batch.input(rotation, data=changed["rotation"].data.astype("<f4").tobytes())
                 inputs = dict(attention=attention, rotation=rotation)
                 deployment = program.prepare(worker, inputs, device_ids=device_ids, placement=placement, batch=batch)
+                allocate_workspaces(batch, deployment)
                 assert sum(mask.bit_count() for mask in deployment["remote"]) == 63
             result = execute(deployment, complete, "complete")
         _check(events, {524288: 1, 2048: 1})
@@ -165,8 +166,8 @@ def _check(events, expected):
     assert ops["submit"] == ops["submit_next_level_group"] == ops["wait"] == 1 and not ops["submit_next_level"]
     uploads = [event for event in events if event["op"] == "h2d"]
     assert all(event["memory"] == "sram" for event in uploads)
-    # One zeroed workspace per active Core at deployment. No Python table upload.
-    expected = {**expected, layout.OPERATOR_WORKSPACE_BYTES: 64} if expected else {}
+    # One deployment marker per active Core at deployment. No Python table upload.
+    expected = {**expected, 1: 64} if expected else {}
     assert Counter(event["nbytes"] for event in uploads) == expected
 
 

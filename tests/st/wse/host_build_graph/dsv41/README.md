@@ -116,13 +116,23 @@ point-to-point DMA notifications.
 - HC FFN reads remote residuals, attention and coefficients. Each PE widens
   its two rows to FP64 for an 80-Core AllReduce and rounds once to FP32.
 
-Python reserves 1 MiB of workspace per active Core for each of HC FFN and
-WO Input. Input activations, weights and final outputs have separate storage.
-Deployment initializes inputs and zeroes the workspace once. C++ orchestration
-places computation intermediates, temporary copies of remote data and
-collective resources within that budget. Python passes tensors and placement
-directly to the operator. HC FFN includes each rank's allocation offset in
-its placement word because each Device only sees its 20 local frames.
+WO Input and HC FFN allocate their input activations, weights and output
+frames first. A standalone entry then calls `allocate_workspaces` for that
+operator. With a caller-owned batch, the operator returns its I/O and
+placement. The layer [binds both workspaces](layers/l0_swa/kernels/orchestration/deploy.py)
+after all stages have reserved their I/O.
+
+Each active Core contributes its largest contiguous free SRAM range aligned
+to 128 bytes. A single user receives the entire range. Co-resident stages
+split the range evenly in 128-byte units, with any extra units going to
+the first stages. Separate slices keep the tables and notification state
+live across replay. Workspace belongs to the batch, so retaining producer
+outputs for another batch does not retain the workspace.
+
+Python submits a separate workspace tensor and resets its first byte once.
+HC FFN includes each rank's workspace offset in its placement word because
+each Device only sees its 20 local frames. C++ initializes the used prefix
+and plans intermediate values, remote input copies and communication resources.
 
 During the first launch, [C++ orchestration](common/orchestration/collective_plan.h)
 validates the local frames against the SRAM windows and the space required
@@ -135,7 +145,7 @@ or placement require a fresh deployment.
 The kernel shares the orchestration's `layout.h` and reads the table
 through `wse::GroupRanks` without registering another Group. For WO Input
 the indices are relative to the Device's 64 PE members. HC FFN has four
-tables, one per PE lane. Deployment zeroes the writable notification state
+tables, one per PE lane. C++ orchestration zeroes the writable notification state
 once. WO Input reserves three counter and target pairs per Core. HC FFN
 reserves 13 pairs per PE. Each collective advances its receive targets by
 the expected byte counts on replay. The input Group barriers still order

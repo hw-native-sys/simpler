@@ -396,18 +396,19 @@ uint8_t *operand_pointer(int64_t value) {
 }  // namespace
 extern "C" void kernel_entry(int64_t *args) {
     using namespace mhc_ref;
-    auto *arena = operand_pointer(args[0]);
-    const unsigned rank = args[4], id = args[5], mask = args[6], pe = get_pe_id();
+    auto *io = operand_pointer(args[0]);
+    auto *arena = operand_pointer(args[1]);
+    const unsigned rank = args[5], id = args[6], mask = args[7], pe = get_pe_id();
     operator_linx::invoke(args, [&] {
         auto group = wse::init_group(args, id);
         pipe_sync();
         // Every producer Device reaches this Group after its incoming tasks.
         group.sync();
         auto activation = [&](unsigned field) {
-            if (!(mask & (1u << field))) return operand_pointer(args[1 + field]);
+            if (!(mask & (1u << field))) return operand_pointer(args[2 + field]);
             auto *local = arena + layout::ACTIVATION_OFFSETS[field];
             exchange::gather_input(
-                pe, *reinterpret_cast<const Tensor *>(args[1 + field]), local, layout::ACTIVATION_BYTES[field]
+                pe, *reinterpret_cast<const Tensor *>(args[2 + field]), local, layout::ACTIVATION_BYTES[field]
             );
             return local;
         };
@@ -419,9 +420,8 @@ extern "C" void kernel_entry(int64_t *args) {
         auto *work = reinterpret_cast<float *>(arena + layout::WORK);
         auto *statistics = reinterpret_cast<float *>(arena + layout::STATISTICS);
         post_and_mix_ffn(
-            rank, pe, residual, attention, coeff, reinterpret_cast<float *>(arena + layout::FN),
-            reinterpret_cast<BF *>(arena + layout::Z), work, statistics,
-            reinterpret_cast<BF *>(arena + layout::PRE_NORM)
+            rank, pe, residual, attention, coeff, reinterpret_cast<float *>(io + layout::FN),
+            reinterpret_cast<BF *>(io + layout::Z), work, statistics, reinterpret_cast<BF *>(arena + layout::PRE_NORM)
         );
         pipe_sync();
         constexpr auto stride = layout::TABLE_STRIDE;
@@ -455,10 +455,10 @@ extern "C" void kernel_entry(int64_t *args) {
         }
         pipe_sync();
         normalize_ffn_owner(
-            rank, pe, reinterpret_cast<float *>(arena + layout::SCALE), reinterpret_cast<float *>(arena + layout::BIAS),
-            reinterpret_cast<BF *>(arena + layout::GAMMA), work, statistics,
-            reinterpret_cast<float *>(arena + layout::FFN_COEFF), reinterpret_cast<BF *>(arena + layout::PRE_NORM),
-            reinterpret_cast<BF *>(arena + layout::NORM)
+            rank, pe, reinterpret_cast<float *>(io + layout::SCALE), reinterpret_cast<float *>(io + layout::BIAS),
+            reinterpret_cast<BF *>(io + layout::GAMMA), work, statistics,
+            reinterpret_cast<float *>(io + layout::FFN_COEFF), reinterpret_cast<BF *>(arena + layout::PRE_NORM),
+            reinterpret_cast<BF *>(io + layout::NORM)
         );
         pipe_sync();
         wse::init_block_group(args).sync();

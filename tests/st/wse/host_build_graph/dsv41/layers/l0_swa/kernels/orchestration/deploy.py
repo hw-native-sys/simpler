@@ -9,7 +9,7 @@
 
 """Pending operand binding for the shared L0 input and output subgraphs."""
 
-from .....common.deployment import core_lists
+from .....common.deployment import allocate_workspaces, core_lists
 from .....operators.ffn import program as ffn
 from .....operators.gate import program as gate
 from .....operators.hc_ffn import program as hc_ffn
@@ -64,6 +64,7 @@ def output_bindings(binding, *, observe_dispatch=False):
 def bind_output_ffn(binding, *, projection_group=5, hc_group=6, score_group=3, local_packets=False):
     """Bind the shared tail stages without encoding or uploading Host payloads."""
     stages = binding.stages
+    allocate_workspaces(binding.batch, stages["wo_input"], stages["hc_ffn"])
     binding.bindings.add("wo_input", wo_input.arguments(stages["wo_input"], group_id=0, local_packets=local_packets))
     binding.bindings.add("wo", wo.arguments(stages["wo_projection"], group_id=projection_group))
     # Gate and FFN share the full-die Group with the MLA broadcasts.

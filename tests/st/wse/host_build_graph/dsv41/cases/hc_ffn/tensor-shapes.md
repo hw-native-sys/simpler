@@ -31,10 +31,10 @@ contains 80 parent PE ranks and 80 complete buffer records. The frame reserves
 residual, 1,024 for attention and 768 for coefficients when present.
 Local resident inputs use their original allocations.
 
-Each rank reserves 1 MiB of workspace. Statistics, scratch for computation,
+Each rank needs a 64-byte workspace header. Statistics, scratch for computation,
 pre-normalization values and AllReduce resources occupy 24,256 bytes.
 C++ orchestration reserves another 5,888 bytes for three remote input slots,
-bringing the total to 30,144 bytes. The kernel receives the rank, Group ID
+bringing the total to 30,208 bytes. The kernel receives the rank, Group ID
 and a mask selecting which slots to fill. Local inputs are read directly.
 Each Device launches 20 Blocks.
 Each owner reads its remote inputs before computing. Each PE reduces

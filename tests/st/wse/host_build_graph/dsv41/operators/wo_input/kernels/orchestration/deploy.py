@@ -81,15 +81,10 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
         if heads is not None:
             view = batch.view(address.tensor((8, 512), DataType.BFLOAT16), address=address, **owner)
             initial.write(view, heads[rank])
-        else:
-            batch.workspace(batch.view(address.tensor((L.CODES,), DataType.UINT8), address=address, **owner))
-        output = address + L.CODES
-        batch.output(batch.view(output.tensor((L.WORKSPACE - L.CODES,), DataType.UINT8), address=output, **owner))
-        workspace = address + L.WORKSPACE
-        batch.workspace(
-            batch.view(workspace.tensor((L.OPERATOR_WORKSPACE_BYTES,), DataType.UINT8), address=workspace, **owner),
-            data=0,
-        )
+        # Resident heads are gathered into the input portion of the I/O frame.
+        writable = L.CODES if heads is not None else L.HEADS
+        output = address + writable
+        batch.output(batch.view(output.tensor((L.FRAME_BYTES - writable,), DataType.UINT8), address=output, **owner))
         table = local.get((child, core))
         if table is None and coefficients is not None:
             target = address + L.FRAME_BYTES
@@ -106,6 +101,7 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
     initial.retain(cleanup)
     return dict(
         frame_bytes=L.FRAME_BYTES,
+        workspace_cores=placement[:64],
         worker=batch.worker,
         batch=batch,
         cleanup=cleanup,
