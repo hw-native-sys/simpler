@@ -45,9 +45,9 @@ inline __aicore__ CompletionToken post_done_token(uint64_t record_addr, uint64_t
 // CompletionRecordCount returns when the event cannot be decoded. `is_post_done`
 // accepts a record kind that names a post-done record.
 //
-// Every event reaching here was expected to post asynchronous work, so a zero
-// handle means the queue rejected it. submit_request answers a synchronous
-// TPUT before calling this helper.
+// A synchronous TPUT completes in submit_request. An asynchronous post
+// reporting success needs a nonzero handle. A failed post can still have
+// valid records for work already queued, which must remain tracked.
 template <typename Writer, typename Event, typename Session, typename IsPostDone>
 inline __aicore__ SubmitResult commit_event_records(
     Writer &writer, CompletionReservation &reservation, const Event &event, const Session &session,
@@ -62,19 +62,7 @@ inline __aicore__ SubmitResult commit_event_records(
 
     const uint32_t count = event.CompletionRecordCount(session);
     const bool bad_count = count == 0 || count == count_error || count > reservation.capacity;
-    if (event.postFailed && bad_count) {
-        finish(writer, reservation, 0);
-        fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-        publish(writer);
-        return {SubmitState::REJECTED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, 1, 0};
-    }
-    if (!event.postFailed && event.handle == 0) {
-        finish(writer, reservation, 0);
-        fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-        publish(writer);
-        return {SubmitState::REJECTED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, 1, 0};
-    }
-    if (!event.postFailed && bad_count) {
+    if (bad_count || (!event.postFailed && event.handle == 0)) {
         finish(writer, reservation, 0);
         fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
         publish(writer);
