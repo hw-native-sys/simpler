@@ -97,8 +97,8 @@ public:
         c.completed_.store(false);
         c.drain_state_.sync_start_pending.store(0);
         auto &tracker = c.core_trackers_[0];
-        tracker.init(1);
         tracker.set_cluster(0, 0, 1, 2);
+        tracker.init(1);
         for (int i = 0; i < 3; ++i) {
             auto &core = c.core_exec_states_[i];
             core = {};

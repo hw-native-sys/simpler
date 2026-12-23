@@ -30,6 +30,7 @@ namespace {
 std::vector<std::pair<const void *, size_t>> invalidations;
 struct RetirementBatch {
     std::vector<const void *> lines;
+    std::vector<bool> fail_mask;
     std::promise<void> *started = nullptr;
     std::shared_future<void> resume;
 };
@@ -54,18 +55,25 @@ extern "C" const uint32_t *aicpu_peer_cancel_flag() {
     return cancel_storage ? &cancel_storage->peer_cancel_requested : nullptr;
 }
 uint64_t read_reg(uint64_t, RegId) {
-    ADD_FAILURE() << "cancel selection must not read core registers";
+    if (current_batch == nullptr) ADD_FAILURE() << "cancel selection must not read core registers";
     return 0;
 }
 int32_t platform_retire_aicore_group(
     const AicoreExitTarget *targets, size_t count, uint64_t, bool *released, AicoreExitReadiness
 ) {
     if (current_batch != nullptr) {
+        bool any_failed = false;
         for (size_t i = 0; i < count; ++i) {
-            targets[i].teardown->post_close_release = AICORE_POST_CLOSE_RELEASE;
-            released[i] = true;
+            const bool fail = i < current_batch->fail_mask.size() && current_batch->fail_mask[i];
+            if (fail) {
+                released[i] = false;
+                any_failed = true;
+            } else {
+                targets[i].teardown->post_close_release = AICORE_POST_CLOSE_RELEASE;
+                released[i] = true;
+            }
         }
-        return 0;
+        return any_failed ? -1 : 0;
     }
     ADD_FAILURE() << "cancel selection must not retire a device core";
     return -1;
@@ -100,7 +108,7 @@ public:
         context.rt_ = &runtime;
         context.sched_ = &runtime.scheduler;
         context.cores_total_num_ = 1;
-        context.retirement_state_[0] = SchedulerContext::RETIREMENT_RELEASED;
+        context.core_exec_states_[0].retirement_state = SchedulerContext::RETIREMENT_RELEASED;
         context.completed_.store(true);
         context.payload_per_core_[0][0].local_context.async_ctx.task_token = task;
         return context.deferred_slab_per_core_[0][0];
@@ -113,12 +121,17 @@ public:
             state.pending_slot_state = &pending;
             state.running_reg_task_id = 17;
             state.pending_reg_task_id = 19;
+            state.retirement_state = SchedulerContext::RETIREMENT_STATE_MASK;
         }
+        context.released_clean_count_.store(17, std::memory_order_relaxed);
+        context.sched_retire_ready_mask_.store(0x7u, std::memory_order_relaxed);
+        context.orch_retire_assist_ = true;
     }
     static void publish_workers(SchedulerContext &context, Runtime &runtime, int32_t count) {
         context.cores_total_num_ = count;
         runtime.set_worker_count(count);
         for (int32_t i = 0; i < count; ++i) {
+            context.core_exec_states_[i].retirement_state = 0;
             context.core_exec_states_[i].reg_addr = i + 1;
             context.publish_retirement_cores(&runtime, &i, 1);
         }
@@ -133,6 +146,24 @@ public:
         });
         return context.retire_cores(&runtime, ids.data(), static_cast<int32_t>(ids.size()));
     }
+    static int32_t retire_ids(
+        SchedulerContext &context, Runtime &runtime, const std::vector<int32_t> &ids,
+        const std::vector<bool> &fail_mask = {}
+    ) {
+        RetirementBatch batch;
+        batch.fail_mask = fail_mask;
+        current_batch = &batch;
+        auto clear = RAIIScopeGuard([] {
+            current_batch = nullptr;
+        });
+        return context.retire_cores(&runtime, ids.data(), static_cast<int32_t>(ids.size()));
+    }
+    static int32_t released_clean_count(const SchedulerContext &context) {
+        return context.released_clean_count_.load(std::memory_order_acquire);
+    }
+    static void set_fatal_shutdown(SchedulerContext &context, bool value) {
+        context.fatal_shutdown_started_.store(value, std::memory_order_release);
+    }
     static void set_retirement_state(
         SchedulerContext &context, int32_t core_count, uint8_t state_mask, int32_t error = 0,
         int32_t incomplete_core = -1, uint8_t incomplete_mask = 0, bool fatal_shutdown = false,
@@ -142,13 +173,17 @@ public:
         context.retirement_error_.store(error, std::memory_order_release);
         context.fatal_shutdown_started_.store(fatal_shutdown, std::memory_order_release);
         context.handshake_failed_.store(handshake_failed, std::memory_order_release);
+        int32_t clean_count = 0;
         for (int32_t i = 0; i < RUNTIME_MAX_WORKER; ++i) {
             if (i < core_count) {
-                context.retirement_state_[i] = (i == incomplete_core) ? incomplete_mask : state_mask;
+                const uint8_t s = (i == incomplete_core) ? incomplete_mask : state_mask;
+                context.core_exec_states_[i].retirement_state = s;
+                if (s == SchedulerContext::RETIREMENT_STATE_MASK) ++clean_count;
             } else {
-                context.retirement_state_[i] = 0;
+                context.core_exec_states_[i].retirement_state = 0;
             }
         }
+        context.released_clean_count_.store(clean_count, std::memory_order_release);
     }
     static uint8_t full_retirement_mask() { return SchedulerContext::RETIREMENT_STATE_MASK; }
     static uint8_t claimed_without_release_mask() {
@@ -162,7 +197,114 @@ public:
             EXPECT_EQ(state.pending_slot_state, nullptr);
             EXPECT_EQ(state.running_reg_task_id, 0);
             EXPECT_EQ(state.pending_reg_task_id, 0);
+            EXPECT_EQ(state.retirement_state, 0u);
         }
+        EXPECT_EQ(context.released_clean_count_.load(std::memory_order_acquire), 0);
+        EXPECT_EQ(context.sched_retire_ready_mask_.load(std::memory_order_acquire), 0u);
+        EXPECT_FALSE(context.orch_retire_assist_);
+    }
+    static void dirty_all_coordination_state(SchedulerContext &context, ChipTaskSlotState &slot) {
+        context.drain_state_.sync_start_pending.store(2, std::memory_order_relaxed);
+        context.drain_state_.drain_attempt.store(9, std::memory_order_relaxed);
+        for (auto &tok : context.drain_ack_tokens_) {
+            tok.store(123, std::memory_order_relaxed);
+        }
+        context.drain_state_.drain_stage_go.store(1, std::memory_order_relaxed);
+        context.drain_state_.drain_stage_done_mask.store(0x7u, std::memory_order_relaxed);
+        context.drain_state_.drain_running_staged.store(5, std::memory_order_relaxed);
+        context.drain_state_.pending_task.store(&slot, std::memory_order_relaxed);
+        context.completed_tasks_.store(42, std::memory_order_relaxed);
+        context.orchestrator_done_.store(true, std::memory_order_relaxed);
+        context.completed_.store(true, std::memory_order_relaxed);
+        context.clean_dispatch_completed_.store(true, std::memory_order_relaxed);
+        context.shutdown_path_.store(SchedulerContext::ShutdownPath::Retiring, std::memory_order_relaxed);
+        context.fatal_shutdown_started_.store(true, std::memory_order_relaxed);
+        context.retirement_error_.store(-1, std::memory_order_relaxed);
+        context.released_clean_count_.store(72, std::memory_order_relaxed);
+        context.sched_retire_ready_mask_.store(0x7u, std::memory_order_relaxed);
+        context.orch_retire_assist_ = true;
+        context.aic_count_ = 24;
+        context.aiv_count_ = 48;
+        context.cores_total_num_ = 72;
+        context.aicpu_thread_num_ = 4;
+        context.sched_thread_num_ = 3;
+        context.active_sched_threads_ = 3;
+        context.regs_ = 0xdeadbeefULL;
+        context.runtime_bound_.store(true, std::memory_order_relaxed);
+        for (int t = 0; t < MAX_AICPU_THREADS; ++t) {
+            context.core_trackers_[t].set_cluster(0, 10 + t, 20 + t, 30 + t);
+            context.core_trackers_[t].set_cluster(1, 40 + t, 50 + t, 60 + t);
+            context.core_trackers_[t].init(2);
+            context.core_trackers_[t].change_core_state(0);
+            context.core_trackers_[t].set_pending_occupied(1);
+        }
+    }
+    static void expect_all_coordination_reset(const SchedulerContext &context) {
+        EXPECT_EQ(context.drain_state_.sync_start_pending.load(std::memory_order_acquire), 0);
+        EXPECT_EQ(context.drain_state_.drain_attempt.load(std::memory_order_acquire), 0u);
+        for (const auto &tok : context.drain_ack_tokens_) {
+            EXPECT_EQ(tok.load(std::memory_order_acquire), 0u);
+        }
+        EXPECT_EQ(context.drain_state_.drain_stage_go.load(std::memory_order_acquire), 0);
+        EXPECT_EQ(context.drain_state_.drain_stage_done_mask.load(std::memory_order_acquire), 0u);
+        EXPECT_EQ(context.drain_state_.drain_running_staged.load(std::memory_order_acquire), 0);
+        EXPECT_EQ(context.drain_state_.pending_task.load(std::memory_order_acquire), nullptr);
+        EXPECT_EQ(context.completed_tasks_.load(std::memory_order_acquire), 0);
+        EXPECT_FALSE(context.orchestrator_done_.load(std::memory_order_acquire));
+        EXPECT_FALSE(context.completed_.load(std::memory_order_acquire));
+        EXPECT_FALSE(context.clean_dispatch_completed_.load(std::memory_order_acquire));
+        EXPECT_EQ(context.shutdown_path_.load(std::memory_order_acquire), SchedulerContext::ShutdownPath::Open);
+        EXPECT_FALSE(context.fatal_shutdown_started_.load(std::memory_order_acquire));
+        EXPECT_EQ(context.retirement_error_.load(std::memory_order_acquire), 0);
+        EXPECT_EQ(context.released_clean_count_.load(std::memory_order_acquire), 0);
+        EXPECT_EQ(context.sched_retire_ready_mask_.load(std::memory_order_acquire), 0u);
+        EXPECT_FALSE(context.orch_retire_assist_);
+        EXPECT_EQ(context.aic_count_, 0);
+        EXPECT_EQ(context.aiv_count_, 0);
+        EXPECT_EQ(context.cores_total_num_, 0);
+        EXPECT_EQ(context.aicpu_thread_num_, 0);
+        EXPECT_EQ(context.sched_thread_num_, 0);
+        EXPECT_EQ(context.active_sched_threads_, 0);
+        EXPECT_EQ(context.regs_, 0u);
+        EXPECT_FALSE(context.runtime_bound_.load(std::memory_order_acquire));
+        for (int t = 0; t < MAX_AICPU_THREADS; ++t) {
+            const auto &tracker = context.core_trackers_[t];
+            EXPECT_EQ(tracker.get_cluster_count(), 0);
+            EXPECT_EQ(tracker.core_num(), 0);
+            EXPECT_FALSE(tracker.has_any_running_cores());
+            EXPECT_FALSE(tracker.has_any_free_slot());
+            EXPECT_EQ(tracker.count_available_blocks(ResourceShape::AIC, LaneMask::all(), true), 0);
+            EXPECT_EQ(tracker.count_available_blocks(ResourceShape::AIV, LaneMask::all(), true), 0);
+            EXPECT_EQ(tracker.count_available_blocks(ResourceShape::MIX, LaneMask::all(), true), 0);
+        }
+    }
+    static void check_core_exec_state_cache_line_isolation(const SchedulerContext &context) {
+        const auto addr0 = reinterpret_cast<uintptr_t>(&context.core_exec_states_[0].retirement_state);
+        const auto addr1 = reinterpret_cast<uintptr_t>(&context.core_exec_states_[1].retirement_state);
+        EXPECT_EQ(addr1 - addr0, 64u);
+    }
+    static void check_scheduler_context_hot_cache_lines(const SchedulerContext &context) {
+        static_assert(alignof(SchedulerContext) >= 64, "SchedulerContext must be cache-line aligned");
+        const auto cache_line_of = [](const void *ptr) {
+            return reinterpret_cast<uintptr_t>(ptr) >> 6;
+        };
+        for (int t = 0; t < MAX_AICPU_THREADS; ++t) {
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(&context.core_trackers_[t]) % 64u, 0u);
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(&context.early_staging_[t]) % 64u, 0u);
+        }
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(&context.completed_tasks_) % 64u, 0u);
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(&context.total_tasks_) % 64u, 0u);
+        const auto completed_tasks_cl = cache_line_of(&context.completed_tasks_);
+        for (int t = 0; t < MAX_AICPU_THREADS; ++t) {
+            EXPECT_NE(completed_tasks_cl, cache_line_of(&context.drain_ack_tokens_[t]));
+        }
+        const auto read_mostly_cl = cache_line_of(&context.total_tasks_);
+        EXPECT_NE(completed_tasks_cl, read_mostly_cl);
+        EXPECT_EQ(cache_line_of(&context.orchestrator_done_), read_mostly_cl);
+        EXPECT_EQ(cache_line_of(&context.completed_), read_mostly_cl);
+        EXPECT_EQ(cache_line_of(&context.clean_dispatch_completed_), read_mostly_cl);
+        EXPECT_EQ(cache_line_of(&context.fatal_shutdown_started_), read_mostly_cl);
+        EXPECT_EQ(cache_line_of(&context.shutdown_path_), read_mostly_cl);
     }
 };
 namespace aicpu_cache_maintenance {
@@ -936,4 +1078,128 @@ TEST(EntryCacheDeinit, MissingPeerCounterRetainsIdentityAndOriginalError) {
     EXPECT_EQ(cleanup.complete, 1u);
     EXPECT_EQ(cleanup.drained_conditions, 1u);
     EXPECT_EQ(header->sched_error_code.load(), SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE);
+}
+
+TEST(EntryCacheDeinit, CoreExecStateLayoutPlacesRetirementStateInDedicatedCacheLine) {
+    EXPECT_EQ(sizeof(CoreExecState), 64u);
+    EXPECT_EQ(alignof(CoreExecState), 64u);
+    EXPECT_EQ(offsetof(CoreExecState, retirement_state), 38u);
+    EXPECT_TRUE(std::is_trivially_copyable_v<CoreExecState>);
+    auto executor = std::make_unique<AicpuExecutor>();
+    SchedulerContextTestPeer::check_core_exec_state_cache_line_isolation(executor->sched_ctx_);
+}
+
+TEST(EntryCacheDeinit, DeinitAndResetEntryStateResetAllCoordinationAtomicsAndTrackers) {
+    auto runtime = std::make_unique<Runtime>();
+    int32_t affinity_index = 0;
+    ASSERT_EQ(platform_aicpu_affinity_bind_thread(&affinity_index), 0);
+    auto unbind = RAIIScopeGuard([] {
+        platform_aicpu_affinity_bind_thread(nullptr);
+    });
+    auto executor = std::make_unique<AicpuExecutor>();
+    ChipTaskSlotState slot{};
+    SchedulerContextTestPeer::dirty_all_coordination_state(executor->sched_ctx_, slot);
+    executor->runtime_init_ready_.store(true, std::memory_order_relaxed);
+    executor->normal_path_claims_.store(4, std::memory_order_relaxed);
+    executor->aicpu_thread_num_ = 4;
+    executor->sched_thread_num_ = 3;
+    executor->serial_orch_sched_ = true;
+    executor->init_done_.store(true, std::memory_order_relaxed);
+    executor->init_failed_.store(true, std::memory_order_relaxed);
+    executor->hs_setup_done_.store(true, std::memory_order_relaxed);
+    executor->hs_arrived_.store(3, std::memory_order_relaxed);
+    executor->hs_thread_seq_.store(4, std::memory_order_relaxed);
+    executor->thread_idx_.store(4, std::memory_order_relaxed);
+
+    executor->deinit(runtime.get());
+
+    SchedulerContextTestPeer::expect_all_coordination_reset(executor->sched_ctx_);
+    EXPECT_FALSE(executor->runtime_init_ready_.load(std::memory_order_acquire));
+    EXPECT_EQ(executor->normal_path_claims_.load(std::memory_order_acquire), 0);
+    EXPECT_EQ(executor->aicpu_thread_num_, 0);
+    EXPECT_EQ(executor->sched_thread_num_, 0);
+    EXPECT_FALSE(executor->serial_orch_sched_);
+    EXPECT_FALSE(executor->init_done_.load(std::memory_order_acquire));
+    EXPECT_FALSE(executor->init_failed_.load(std::memory_order_acquire));
+    EXPECT_FALSE(executor->hs_setup_done_.load(std::memory_order_acquire));
+    EXPECT_EQ(executor->hs_arrived_.load(std::memory_order_acquire), 0);
+    EXPECT_EQ(executor->hs_thread_seq_.load(std::memory_order_acquire), 0);
+    EXPECT_EQ(executor->thread_idx_.load(std::memory_order_acquire), 0);
+
+    runtime->dev.worker_count = 6;
+    runtime->dev.gm_sm_ptr_ = nullptr;
+    runtime->dev.callable_table_addr_ = 0;
+    runtime->dev.callable_table_len_ = 0;
+    EXPECT_EQ(executor->sched_ctx_.pre_handshake_init(runtime.get(), 2, 1, 0), 0);
+}
+
+TEST(EntryCacheDeinit, ReleasedCleanCountTracksUniqueReleasesWithoutDoubleCount) {
+    auto runtime = std::make_unique<Runtime>();
+    int32_t affinity_index = 0;
+    ASSERT_EQ(platform_aicpu_affinity_bind_thread(&affinity_index), 0);
+    auto unbind = RAIIScopeGuard([] {
+        platform_aicpu_affinity_bind_thread(nullptr);
+    });
+    auto executor = std::make_unique<AicpuExecutor>();
+    auto &context = executor->sched_ctx_;
+    SchedulerContextTestPeer::publish_workers(context, *runtime, 6);
+    EXPECT_EQ(SchedulerContextTestPeer::released_clean_count(context), 0);
+
+    EXPECT_EQ(SchedulerContextTestPeer::retire_ids(context, *runtime, {0, 1, 1, 4}), 0);
+    EXPECT_EQ(SchedulerContextTestPeer::released_clean_count(context), 3);
+    EXPECT_FALSE(context.active_workers_clean_invalidated());
+
+    EXPECT_EQ(SchedulerContextTestPeer::retire_ids(context, *runtime, {0, 1, 4}), 0);
+    EXPECT_EQ(SchedulerContextTestPeer::released_clean_count(context), 3);
+    EXPECT_FALSE(context.active_workers_clean_invalidated());
+
+    EXPECT_EQ(SchedulerContextTestPeer::retire_ids(context, *runtime, {2, 3, 5}), 0);
+    EXPECT_EQ(SchedulerContextTestPeer::released_clean_count(context), 6);
+    EXPECT_TRUE(context.active_workers_clean_invalidated());
+
+    executor->deinit(runtime.get());
+    EXPECT_EQ(SchedulerContextTestPeer::released_clean_count(context), 0);
+}
+
+TEST(EntryCacheDeinit, ReleasedCleanCountExcludesFailedReleasesAndEmergencyOverlap) {
+    auto runtime = std::make_unique<Runtime>();
+    int32_t affinity_index = 0;
+    ASSERT_EQ(platform_aicpu_affinity_bind_thread(&affinity_index), 0);
+    auto unbind = RAIIScopeGuard([] {
+        platform_aicpu_affinity_bind_thread(nullptr);
+    });
+    auto executor = std::make_unique<AicpuExecutor>();
+    auto &context = executor->sched_ctx_;
+
+    // Partial failure: released[i] == false must not increment released_clean_count_.
+    SchedulerContextTestPeer::publish_workers(context, *runtime, 6);
+    EXPECT_EQ(SchedulerContextTestPeer::retire_ids(context, *runtime, {0, 1}), 0);
+    EXPECT_EQ(SchedulerContextTestPeer::released_clean_count(context), 2);
+    EXPECT_EQ(SchedulerContextTestPeer::retire_ids(context, *runtime, {2, 3}, {false, true}), -1);
+    EXPECT_EQ(SchedulerContextTestPeer::released_clean_count(context), 3);
+    EXPECT_FALSE(context.active_workers_clean_invalidated());
+    EXPECT_EQ(SchedulerContextTestPeer::retire_ids(context, *runtime, {4, 5}), 0);
+    EXPECT_EQ(SchedulerContextTestPeer::released_clean_count(context), 5);
+    EXPECT_FALSE(context.active_workers_clean_invalidated());
+
+    executor->deinit(runtime.get());
+    EXPECT_EQ(SchedulerContextTestPeer::released_clean_count(context), 0);
+
+    // Emergency overlap: even when every worker reaches released_clean_count_ == 6,
+    // fatal_shutdown_started_ keeps active_workers_clean_invalidated() false.
+    SchedulerContextTestPeer::publish_workers(context, *runtime, 6);
+    EXPECT_EQ(SchedulerContextTestPeer::retire_ids(context, *runtime, {0, 1, 2}), 0);
+    EXPECT_EQ(SchedulerContextTestPeer::released_clean_count(context), 3);
+    SchedulerContextTestPeer::set_fatal_shutdown(context, true);
+    EXPECT_EQ(SchedulerContextTestPeer::retire_ids(context, *runtime, {3, 4, 5}), 0);
+    EXPECT_EQ(SchedulerContextTestPeer::released_clean_count(context), 6);
+    EXPECT_FALSE(context.active_workers_clean_invalidated());
+
+    executor->deinit(runtime.get());
+    EXPECT_EQ(SchedulerContextTestPeer::released_clean_count(context), 0);
+}
+
+TEST(EntryCacheDeinit, SchedulerContextIsolatesEarlyStagingAndCompletedTasksCacheLines) {
+    auto context = std::make_unique<SchedulerContext>();
+    SchedulerContextTestPeer::check_scheduler_context_hot_cache_lines(*context);
 }

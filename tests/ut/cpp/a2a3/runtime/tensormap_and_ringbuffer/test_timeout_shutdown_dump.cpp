@@ -73,11 +73,11 @@ public:
         ctx.func_id_to_addr_count_ = 1;
         ctx.cores_total_num_ = 6;
         auto &tracker = ctx.core_trackers_[1];
-        tracker.init(1);
         tracker.set_cluster(0, 3, 4, 5);
+        tracker.init(1);
         ctx.core_exec_states_[3].running_slot_state = &slot;
         ctx.core_exec_states_[3].reg_addr = 1;
-        ctx.retirement_state_[3] = SchedulerContext::RETIREMENT_READY;
+        ctx.core_exec_states_[3].retirement_state = SchedulerContext::RETIREMENT_READY;
     }
     static void start_timeout(SchedulerContext &ctx, SharedMemoryHeader &header) {
         EXPECT_TRUE(ctx.latch_timeout_error(&header, 0));

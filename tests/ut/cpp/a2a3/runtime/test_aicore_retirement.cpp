@@ -17,6 +17,8 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <future>
 #include <mutex>
 #include <thread>
 
@@ -49,8 +51,23 @@ struct CloseReadbackProbe {
     const volatile uint32_t *release;
     uint32_t previous;
     bool observed = false;
+    const volatile uint32_t *second_window = nullptr;
+    const volatile uint32_t *second_release = nullptr;
+    uint32_t second_previous = 0;
+    bool second_observed = false;
+    std::function<void()> on_readback{};
 };
 static thread_local CloseReadbackProbe *close_readback_probe = nullptr;
+struct SysCntProbe {
+    std::function<uint64_t(uint64_t)> on_call{};
+};
+static thread_local SysCntProbe *sys_cnt_probe = nullptr;
+extern "C" uint64_t __real__Z17get_sys_cnt_aicpuv();
+extern "C" uint64_t __wrap__Z17get_sys_cnt_aicpuv() {
+    const uint64_t real_now = __real__Z17get_sys_cnt_aicpuv();
+    auto *probe = sys_cnt_probe;
+    return (probe && probe->on_call) ? probe->on_call(real_now) : real_now;
+}
 extern "C" uint32_t __real__Z16reg_load_acquirePVKj(const volatile uint32_t *);
 extern "C" uint32_t __wrap__Z16reg_load_acquirePVKj(const volatile uint32_t *p) {
     const auto value = __real__Z16reg_load_acquirePVKj(p);
@@ -59,6 +76,15 @@ extern "C" uint32_t __wrap__Z16reg_load_acquirePVKj(const volatile uint32_t *p) 
         if (value != REG_SPR_FAST_PATH_CLOSE || __atomic_load_n(probe->release, __ATOMIC_ACQUIRE) != probe->previous)
             std::_Exit(59);
         probe->observed = true;
+        if (probe->on_readback) {
+            auto callback = std::move(probe->on_readback);
+            callback();
+        }
+    } else if (probe && probe->second_window == p) {
+        if (value != REG_SPR_FAST_PATH_CLOSE || __atomic_load_n(probe->release, __ATOMIC_ACQUIRE) != probe->previous ||
+            __atomic_load_n(probe->second_release, __ATOMIC_ACQUIRE) != probe->second_previous)
+            std::_Exit(59);
+        probe->second_observed = true;
     }
     return value;
 }
@@ -337,6 +363,22 @@ TEST(AicoreRetirement, FillsReleasedOnRejectedGroups) {
     bool null_targets[1] = {true};
     EXPECT_EQ(platform_retire_aicore_group(nullptr, 1, 0, null_targets), -1);
     EXPECT_FALSE(null_targets[0]);
+
+    // Fixed batches exceeding PLATFORM_MAX_CORES must initialize only the first
+    // PLATFORM_MAX_CORES entries and never overrun the caller's trailing guard slot.
+    std::array<AicoreExitTarget, PLATFORM_MAX_CORES + 1> oversize_targets{};
+    for (size_t i = 0; i < PLATFORM_MAX_CORES + 1; ++i) {
+        oversize_targets[i] = {reinterpret_cast<uint64_t>(registers.data()), &control};
+    }
+    std::array<bool, PLATFORM_MAX_CORES + 1> oversize_released{};
+    oversize_released.fill(true);
+    EXPECT_EQ(
+        platform_retire_aicore_group(oversize_targets.data(), oversize_targets.size(), 0, oversize_released.data()), -1
+    );
+    for (size_t i = 0; i < PLATFORM_MAX_CORES; ++i) {
+        EXPECT_FALSE(oversize_released[i]);
+    }
+    EXPECT_TRUE(oversize_released[PLATFORM_MAX_CORES]);
 }
 
 void check_retirement_before_idle(CoreType core_type, uint32_t retained_cond = AICORE_EXITED_VALUE) {
@@ -694,4 +736,435 @@ TEST(AicoreFreshnessDeathTest, ReplayedAicRejectsRetainedAckBeforeIdle) {
 }
 TEST(AicoreFreshnessDeathTest, ReplayedAivRejectsRetainedAckBeforeIdle) {
     EXPECT_EXIT(check_replay_before_idle(CoreType::AIV), testing::ExitedWithCode(0), "");
+}
+
+TEST(AicoreRetirement, WavePipelinedClosesFastCoreBeforeSlowCoreAcksAndReleasesBothAfterDrain) {
+    alignas(64) std::array<uint32_t, 0x500 / sizeof(uint32_t)> regs0{};
+    alignas(64) std::array<uint32_t, 0x500 / sizeof(uint32_t)> regs1{};
+    AicoreTeardownControl gates[2]{};
+    alignas(64) uint32_t ack[2] = {0, 0};
+    const AicoreExitTarget targets[2] = {
+        {reinterpret_cast<uint64_t>(regs0.data()), &gates[0], &ack[0]},
+        {reinterpret_cast<uint64_t>(regs1.data()), &gates[1], &ack[1]},
+    };
+    for (const auto &t : targets)
+        platform_init_aicore_regs(t.reg_addr);
+
+    bool released[2]{};
+    std::atomic<int32_t> rc{-2};
+#ifdef __linux__
+    std::promise<void> first_readback;
+    CloseReadbackProbe readback{
+        get_reg_ptr(targets[0].reg_addr, RegId::FAST_PATH_ENABLE), &gates[0].post_close_release, 0, false,
+        get_reg_ptr(targets[1].reg_addr, RegId::FAST_PATH_ENABLE), &gates[1].post_close_release, 0,
+    };
+    readback.on_readback = [&] {
+        first_readback.set_value();
+    };
+#endif
+    AicoreExitReadiness wave_readiness;
+    wave_readiness.wave_close = true;
+    std::thread retiring([&] {
+#ifdef __linux__
+        close_readback_probe = &readback;
+#endif
+        rc.store(
+            platform_retire_aicore_group(targets, 2, platform_aicore_exit_deadline(), released, wave_readiness),
+            std::memory_order_release
+        );
+#ifdef __linux__
+        close_readback_probe = nullptr;
+#endif
+    });
+
+    const bool both_signaled = wait_until(
+        [&] {
+            return read_reg(targets[0].reg_addr, RegId::DATA_MAIN_BASE) == AICORE_EXIT_SIGNAL &&
+                   read_reg(targets[1].reg_addr, RegId::DATA_MAIN_BASE) == AICORE_EXIT_SIGNAL;
+        },
+        std::chrono::seconds(5)
+    );
+    EXPECT_TRUE(both_signaled);
+
+    // Acknowledge only target 0: its window must close and be read back in wave 1
+    // while target 1 stays open and neither post_close_release is written yet.
+    __atomic_store_n(&ack[0], AICORE_EXIT_ACKNOWLEDGED, __ATOMIC_RELEASE);
+#ifdef __linux__
+    EXPECT_EQ(first_readback.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+#endif
+    EXPECT_TRUE(wait_until(
+        [&] {
+            return read_reg(targets[0].reg_addr, RegId::FAST_PATH_ENABLE) == REG_SPR_FAST_PATH_CLOSE &&
+                   read_reg(targets[0].reg_addr, RegId::DATA_MAIN_BASE) == AICPU_IDLE_TASK_ID;
+        },
+        std::chrono::seconds(5)
+    ));
+    EXPECT_EQ(read_reg(targets[1].reg_addr, RegId::FAST_PATH_ENABLE), REG_SPR_FAST_PATH_OPEN);
+    EXPECT_EQ(read_reg(targets[1].reg_addr, RegId::DATA_MAIN_BASE), AICORE_EXIT_SIGNAL);
+    EXPECT_EQ(__atomic_load_n(&gates[0].post_close_release, __ATOMIC_ACQUIRE), 0U);
+    EXPECT_EQ(__atomic_load_n(&gates[1].post_close_release, __ATOMIC_ACQUIRE), 0U);
+
+    // Acknowledge target 1: trailing drain + both post_close_release stores complete.
+    __atomic_store_n(&ack[1], AICORE_EXIT_ACKNOWLEDGED, __ATOMIC_RELEASE);
+    retiring.join();
+
+    EXPECT_EQ(rc.load(std::memory_order_acquire), 0);
+    EXPECT_TRUE(released[0]);
+    EXPECT_TRUE(released[1]);
+#ifdef __linux__
+    EXPECT_TRUE(readback.observed);
+    EXPECT_TRUE(readback.second_observed);
+#endif
+    for (size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(read_reg(targets[i].reg_addr, RegId::FAST_PATH_ENABLE), REG_SPR_FAST_PATH_CLOSE);
+        EXPECT_EQ(read_reg(targets[i].reg_addr, RegId::DATA_MAIN_BASE), AICPU_IDLE_TASK_ID);
+        EXPECT_EQ(__atomic_load_n(&gates[i].post_close_release, __ATOMIC_ACQUIRE), AICORE_POST_CLOSE_RELEASE);
+    }
+}
+
+TEST(AicoreRetirement, WavePipelinedTimeoutLeavesUnackedWindowOpenAndReleasesAckedWave) {
+    alignas(64) std::array<uint32_t, 0x500 / sizeof(uint32_t)> regs0{};
+    alignas(64) std::array<uint32_t, 0x500 / sizeof(uint32_t)> regs1{};
+    AicoreTeardownControl gates[2]{};
+    alignas(64) uint32_t ack[2] = {AICORE_EXIT_ACKNOWLEDGED, 0};
+    const AicoreExitTarget targets[2] = {
+        {reinterpret_cast<uint64_t>(regs0.data()), &gates[0], &ack[0]},
+        {reinterpret_cast<uint64_t>(regs1.data()), &gates[1], &ack[1]},
+    };
+    for (const auto &t : targets)
+        platform_init_aicore_regs(t.reg_addr);
+
+    bool released[2] = {false, true};
+#ifdef __linux__
+    CloseReadbackProbe readback{
+        get_reg_ptr(targets[0].reg_addr, RegId::FAST_PATH_ENABLE), &gates[0].post_close_release, 0
+    };
+    close_readback_probe = &readback;
+#endif
+    AicoreExitReadiness wave_readiness;
+    wave_readiness.wave_close = true;
+    const int32_t rc = platform_retire_aicore_group(targets, 2, 0, released, wave_readiness);
+#ifdef __linux__
+    close_readback_probe = nullptr;
+#endif
+
+    EXPECT_EQ(rc, -1);
+    EXPECT_TRUE(released[0]);
+    EXPECT_FALSE(released[1]);
+#ifdef __linux__
+    EXPECT_TRUE(readback.observed);
+#endif
+    EXPECT_EQ(read_reg(targets[0].reg_addr, RegId::FAST_PATH_ENABLE), REG_SPR_FAST_PATH_CLOSE);
+    EXPECT_EQ(read_reg(targets[0].reg_addr, RegId::DATA_MAIN_BASE), AICPU_IDLE_TASK_ID);
+    EXPECT_EQ(__atomic_load_n(&gates[0].post_close_release, __ATOMIC_ACQUIRE), AICORE_POST_CLOSE_RELEASE);
+    EXPECT_EQ(read_reg(targets[1].reg_addr, RegId::FAST_PATH_ENABLE), REG_SPR_FAST_PATH_OPEN);
+    EXPECT_EQ(read_reg(targets[1].reg_addr, RegId::DATA_MAIN_BASE), AICORE_EXIT_SIGNAL);
+    EXPECT_EQ(__atomic_load_n(&gates[1].post_close_release, __ATOMIC_ACQUIRE), 0U);
+}
+
+TEST(AicoreRetirement, DefaultNonWaveCloseWaitsForAllAcksBeforeClosing) {
+#ifdef __linux__
+    alignas(64) std::array<uint32_t, 0x500 / sizeof(uint32_t)> regs0{};
+    alignas(64) std::array<uint32_t, 0x500 / sizeof(uint32_t)> regs1{};
+    AicoreTeardownControl gates[2]{};
+    // Pre-acknowledge core 0 before signaling so it is accepted on the first sweep,
+    // while core 1 stays unacknowledged until two post-first-sweep polls complete.
+    alignas(64) uint32_t ack[2] = {AICORE_EXIT_ACKNOWLEDGED, 0};
+    const AicoreExitTarget targets[2] = {
+        {reinterpret_cast<uint64_t>(regs0.data()), &gates[0], &ack[0]},
+        {reinterpret_cast<uint64_t>(regs1.data()), &gates[1], &ack[1]},
+    };
+    for (const auto &t : targets)
+        platform_init_aicore_regs(t.reg_addr);
+
+    bool released[2]{};
+    std::atomic<int32_t> rc{-2};
+    unsigned post_first_sweep_polls = 0;
+    std::promise<void> observed_two_sweeps;
+    std::promise<void> ack1_published;
+    auto ack1_future = ack1_published.get_future().share();
+    bool ack1_published_before_first_close = false;
+    SysCntProbe clock_probe{[&](uint64_t) -> uint64_t {
+        if (post_first_sweep_polls < 2) {
+            EXPECT_EQ(__atomic_load_n(&ack[1], __ATOMIC_ACQUIRE), 0U);
+        }
+        if (++post_first_sweep_polls == 2) {
+            observed_two_sweeps.set_value();
+            EXPECT_EQ(ack1_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        }
+        return 100;
+    }};
+    CloseReadbackProbe readback{
+        get_reg_ptr(targets[0].reg_addr, RegId::FAST_PATH_ENABLE),
+        &gates[0].post_close_release,
+        0,
+        false,
+        get_reg_ptr(targets[1].reg_addr, RegId::FAST_PATH_ENABLE),
+        &gates[1].post_close_release,
+        0,
+        false,
+        [&] {
+            ack1_published_before_first_close =
+                (__atomic_load_n(&ack[1], __ATOMIC_ACQUIRE) == AICORE_EXIT_ACKNOWLEDGED);
+        },
+    };
+    std::thread retiring([&] {
+        sys_cnt_probe = &clock_probe;
+        close_readback_probe = &readback;
+        rc.store(platform_retire_aicore_group(targets, 2, 1000, released), std::memory_order_release);
+        close_readback_probe = nullptr;
+        sys_cnt_probe = nullptr;
+    });
+
+    // With wave_close == false (default), acknowledging target 0 alone on first sweep
+    // must NOT close its fast-path window before target 1 also acknowledges.
+    EXPECT_EQ(observed_two_sweeps.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_EQ(read_reg(targets[0].reg_addr, RegId::FAST_PATH_ENABLE), REG_SPR_FAST_PATH_OPEN);
+    EXPECT_EQ(read_reg(targets[0].reg_addr, RegId::DATA_MAIN_BASE), AICORE_EXIT_SIGNAL);
+    EXPECT_EQ(__atomic_load_n(&gates[0].post_close_release, __ATOMIC_ACQUIRE), 0U);
+
+    __atomic_store_n(&ack[1], AICORE_EXIT_ACKNOWLEDGED, __ATOMIC_RELEASE);
+    ack1_published.set_value();
+    retiring.join();
+
+    EXPECT_EQ(rc.load(std::memory_order_acquire), 0);
+    EXPECT_TRUE(ack1_published_before_first_close);
+    EXPECT_TRUE(released[0]);
+    EXPECT_TRUE(released[1]);
+    EXPECT_TRUE(readback.observed);
+    EXPECT_TRUE(readback.second_observed);
+    for (size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(read_reg(targets[i].reg_addr, RegId::FAST_PATH_ENABLE), REG_SPR_FAST_PATH_CLOSE);
+        EXPECT_EQ(read_reg(targets[i].reg_addr, RegId::DATA_MAIN_BASE), AICPU_IDLE_TASK_ID);
+        EXPECT_EQ(__atomic_load_n(&gates[i].post_close_release, __ATOMIC_ACQUIRE), AICORE_POST_CLOSE_RELEASE);
+    }
+#else
+    GTEST_SKIP() << "Requires GNU ld --wrap on Linux";
+#endif
+}
+
+TEST(AicoreRetirement, WavePipelinedDeadlineSemanticsAcrossWaves) {
+#ifdef __linux__
+    // 1. Late ACK observed on a post-first sweep past deadline is rejected and leaves window open.
+    {
+        alignas(64) std::array<uint32_t, 0x500 / sizeof(uint32_t)> regs0{};
+        AicoreTeardownControl gate0{};
+        alignas(64) uint32_t ack0 = 0;
+        AicoreExitTarget target{reinterpret_cast<uint64_t>(regs0.data()), &gate0, &ack0};
+        platform_init_aicore_regs(target.reg_addr);
+        unsigned calls = 0;
+        SysCntProbe clock_probe{[&](uint64_t) -> uint64_t {
+            if (++calls == 1) {
+                __atomic_store_n(&ack0, AICORE_EXIT_ACKNOWLEDGED, __ATOMIC_RELEASE);
+                return 999;
+            }
+            return 1002;
+        }};
+        bool released = true;
+        AicoreExitReadiness wave_readiness;
+        wave_readiness.wave_close = true;
+        sys_cnt_probe = &clock_probe;
+        const int32_t rc = platform_retire_aicore_group(&target, 1, 1000, &released, wave_readiness);
+        sys_cnt_probe = nullptr;
+        EXPECT_EQ(rc, -1);
+        EXPECT_FALSE(released);
+        EXPECT_EQ(read_reg(target.reg_addr, RegId::FAST_PATH_ENABLE), REG_SPR_FAST_PATH_OPEN);
+        EXPECT_EQ(read_reg(target.reg_addr, RegId::DATA_MAIN_BASE), AICORE_EXIT_SIGNAL);
+        EXPECT_EQ(__atomic_load_n(&gate0.post_close_release, __ATOMIC_ACQUIRE), 0U);
+    }
+
+    // 2. Non-final wave readback crossing deadline rejects remaining slow target;
+    //    timely second wave succeeds; final wave succeeds even if its readback crosses deadline.
+    struct WaveCase {
+        uint32_t init_ack1;
+        uint64_t post_first_readback_now;
+        bool ack1_on_readback;
+        int32_t expected_rc;
+        bool expected_released1;
+    };
+    constexpr uint64_t kDeadline = 200;
+    const WaveCase cases[] = {
+        {0, kDeadline + 1, true, -1, false},
+        {0, kDeadline - 10, true, 0, true},
+        {AICORE_EXIT_ACKNOWLEDGED, kDeadline + 50, false, 0, true},
+    };
+    for (const auto &c : cases) {
+        alignas(64) std::array<uint32_t, 0x500 / sizeof(uint32_t)> regs0{}, regs1{};
+        AicoreTeardownControl gates[2]{};
+        alignas(64) uint32_t ack[2] = {AICORE_EXIT_ACKNOWLEDGED, c.init_ack1};
+        const AicoreExitTarget targets[2] = {
+            {reinterpret_cast<uint64_t>(regs0.data()), &gates[0], &ack[0]},
+            {reinterpret_cast<uint64_t>(regs1.data()), &gates[1], &ack[1]},
+        };
+        for (const auto &t : targets)
+            platform_init_aicore_regs(t.reg_addr);
+
+        uint64_t synthetic_now = 100;
+        SysCntProbe clock_probe{[&](uint64_t) -> uint64_t {
+            return synthetic_now;
+        }};
+        CloseReadbackProbe readback{
+            get_reg_ptr(targets[0].reg_addr, RegId::FAST_PATH_ENABLE),
+            &gates[0].post_close_release,
+            0,
+            false,
+            get_reg_ptr(targets[1].reg_addr, RegId::FAST_PATH_ENABLE),
+            &gates[1].post_close_release,
+            0,
+            false,
+            [&] {
+                synthetic_now = c.post_first_readback_now;
+                if (c.ack1_on_readback) __atomic_store_n(&ack[1], AICORE_EXIT_ACKNOWLEDGED, __ATOMIC_RELEASE);
+            },
+        };
+        bool released[2] = {false, true};
+        AicoreExitReadiness wave_readiness;
+        wave_readiness.wave_close = true;
+        sys_cnt_probe = &clock_probe;
+        close_readback_probe = &readback;
+        const int32_t rc = platform_retire_aicore_group(targets, 2, kDeadline, released, wave_readiness);
+        close_readback_probe = nullptr;
+        sys_cnt_probe = nullptr;
+
+        EXPECT_EQ(rc, c.expected_rc);
+        EXPECT_TRUE(readback.observed);
+        EXPECT_EQ(readback.second_observed, c.expected_released1);
+        EXPECT_TRUE(released[0]);
+        EXPECT_EQ(released[1], c.expected_released1);
+        EXPECT_EQ(read_reg(targets[0].reg_addr, RegId::FAST_PATH_ENABLE), REG_SPR_FAST_PATH_CLOSE);
+        EXPECT_EQ(__atomic_load_n(&gates[0].post_close_release, __ATOMIC_ACQUIRE), AICORE_POST_CLOSE_RELEASE);
+        EXPECT_EQ(
+            read_reg(targets[1].reg_addr, RegId::FAST_PATH_ENABLE),
+            c.expected_released1 ? REG_SPR_FAST_PATH_CLOSE : REG_SPR_FAST_PATH_OPEN
+        );
+        EXPECT_EQ(
+            __atomic_load_n(&gates[1].post_close_release, __ATOMIC_ACQUIRE),
+            c.expected_released1 ? AICORE_POST_CLOSE_RELEASE : 0U
+        );
+    }
+#else
+    GTEST_SKIP() << "Requires GNU ld --wrap on Linux";
+#endif
+}
+
+TEST(AicoreRetirement, WaveCloseReadinessSingleCheckEnforcesWriterDeadline) {
+#ifdef __linux__
+    // 1. When all GM exit_ack targets pass the single initial readiness check, wave-close runs once per core.
+    {
+        alignas(64) std::array<uint32_t, 0x500 / sizeof(uint32_t)> regs0{};
+        alignas(64) std::array<uint32_t, 0x500 / sizeof(uint32_t)> regs1{};
+        AicoreTeardownControl gates[2]{};
+        alignas(64) uint32_t ack[2] = {AICORE_EXIT_ACKNOWLEDGED, 0};
+        const AicoreExitTarget targets[2] = {
+            {reinterpret_cast<uint64_t>(regs0.data()), &gates[0], &ack[0]},
+            {reinterpret_cast<uint64_t>(regs1.data()), &gates[1], &ack[1]},
+        };
+        for (const auto &t : targets)
+            platform_init_aicore_regs(t.reg_addr);
+
+        struct ReadyState {
+            size_t calls[2]{};
+        } ready_state;
+        AicoreExitReadiness readiness{
+            &ready_state,
+            [](const void *ctx, size_t i) -> bool {
+                auto *state = const_cast<ReadyState *>(static_cast<const ReadyState *>(ctx));
+                ++state->calls[i];
+                return true;
+            },
+            true,
+        };
+        SysCntProbe clock_probe{[](uint64_t) -> uint64_t {
+            return 100;
+        }};
+        CloseReadbackProbe readback{
+            get_reg_ptr(targets[0].reg_addr, RegId::FAST_PATH_ENABLE),
+            &gates[0].post_close_release,
+            0,
+            false,
+            get_reg_ptr(targets[1].reg_addr, RegId::FAST_PATH_ENABLE),
+            &gates[1].post_close_release,
+            0,
+            false,
+            [&] {
+                __atomic_store_n(&ack[1], AICORE_EXIT_ACKNOWLEDGED, __ATOMIC_RELEASE);
+            },
+        };
+        bool released[2]{};
+        sys_cnt_probe = &clock_probe;
+        close_readback_probe = &readback;
+        const int32_t rc = platform_retire_aicore_group(targets, 2, 200, released, readiness);
+        close_readback_probe = nullptr;
+        sys_cnt_probe = nullptr;
+
+        EXPECT_EQ(rc, 0);
+        EXPECT_EQ(ready_state.calls[0], 1u);
+        EXPECT_EQ(ready_state.calls[1], 1u);
+        EXPECT_TRUE(readback.observed);
+        EXPECT_TRUE(readback.second_observed);
+        for (size_t i = 0; i < 2; ++i) {
+            EXPECT_TRUE(released[i]);
+            EXPECT_EQ(read_reg(targets[i].reg_addr, RegId::FAST_PATH_ENABLE), REG_SPR_FAST_PATH_CLOSE);
+            EXPECT_EQ(__atomic_load_n(&gates[i].post_close_release, __ATOMIC_ACQUIRE), AICORE_POST_CLOSE_RELEASE);
+        }
+    }
+
+    // 2. If a target fails its single initial check and deadline expires as its writer finishes,
+    //    it must stay in WaitingForWriter and never receive EXIT while ready peers still retire.
+    {
+        alignas(64) std::array<uint32_t, 0x500 / sizeof(uint32_t)> regs0{};
+        alignas(64) std::array<uint32_t, 0x500 / sizeof(uint32_t)> regs1{};
+        AicoreTeardownControl gates[2]{};
+        alignas(64) uint32_t ack[2] = {AICORE_EXIT_ACKNOWLEDGED, AICORE_EXIT_ACKNOWLEDGED};
+        const AicoreExitTarget targets[2] = {
+            {reinterpret_cast<uint64_t>(regs0.data()), &gates[0], &ack[0]},
+            {reinterpret_cast<uint64_t>(regs1.data()), &gates[1], &ack[1]},
+        };
+        for (const auto &t : targets)
+            platform_init_aicore_regs(t.reg_addr);
+
+        struct WriterRaceState {
+            size_t calls[2]{};
+            uint64_t synthetic_now = 50;
+            bool writer_finished = false;
+        } race_state;
+        AicoreExitReadiness readiness{
+            &race_state,
+            [](const void *ctx, size_t i) -> bool {
+                auto *state = const_cast<WriterRaceState *>(static_cast<const WriterRaceState *>(ctx));
+                const size_t call_idx = state->calls[i]++;
+                if (i == 0) {
+                    if (call_idx == 0) {
+                        state->synthetic_now = 101;
+                        state->writer_finished = true;
+                        return false;
+                    }
+                    return state->writer_finished;
+                }
+                return true;
+            },
+            true,
+        };
+        SysCntProbe clock_probe{[&](uint64_t) -> uint64_t {
+            return race_state.synthetic_now;
+        }};
+        bool released[2] = {true, false};
+        sys_cnt_probe = &clock_probe;
+        const int32_t rc = platform_retire_aicore_group(targets, 2, 100, released, readiness);
+        sys_cnt_probe = nullptr;
+
+        EXPECT_EQ(rc, -1);
+        EXPECT_EQ(race_state.calls[0], 1u);
+        EXPECT_EQ(race_state.calls[1], 1u);
+        EXPECT_FALSE(released[0]);
+        EXPECT_TRUE(released[1]);
+        EXPECT_EQ(read_reg(targets[0].reg_addr, RegId::DATA_MAIN_BASE), AICPU_IDLE_TASK_ID);
+        EXPECT_EQ(read_reg(targets[0].reg_addr, RegId::FAST_PATH_ENABLE), REG_SPR_FAST_PATH_OPEN);
+        EXPECT_EQ(__atomic_load_n(&gates[0].post_close_release, __ATOMIC_ACQUIRE), 0U);
+        EXPECT_EQ(read_reg(targets[1].reg_addr, RegId::FAST_PATH_ENABLE), REG_SPR_FAST_PATH_CLOSE);
+        EXPECT_EQ(__atomic_load_n(&gates[1].post_close_release, __ATOMIC_ACQUIRE), AICORE_POST_CLOSE_RELEASE);
+    }
+#else
+    GTEST_SKIP() << "Requires GNU ld --wrap on Linux";
+#endif
 }

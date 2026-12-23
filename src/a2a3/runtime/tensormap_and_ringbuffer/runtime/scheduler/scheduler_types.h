@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "common/core_type.h"
 #include "common/platform_config.h"
@@ -98,7 +99,10 @@ struct alignas(64) CoreExecState {
     uint32_t dispatch_seq;                  // offset 32: monotonic dispatch counter
     SubtaskSlot running_subslot;            // offset 36: which subtask slot is running
     SubtaskSlot pending_subslot;            // offset 37: which subtask slot is pending
-    uint8_t pad0_[2];                       // offset 38: alignment padding
+    // Atomic per-core retirement claim/release bits; isolated on this core's
+    // cache line to eliminate cross-core false sharing during parallel teardown.
+    uint8_t retirement_state;  // offset 38: atomic per-core retirement bits
+    uint8_t pad0_;             // offset 39: alignment padding
     // Precomputed COND register pointer; resolved once in handshake so the
     // hot completion poll does a single volatile load instead of recomputing
     // reg_base + reg_offset(COND) on every iteration.
@@ -116,6 +120,8 @@ struct alignas(64) CoreExecState {
 #endif
 };
 static_assert(sizeof(CoreExecState) == 64, "CoreExecState must occupy exactly one cache line");
+static_assert(offsetof(CoreExecState, retirement_state) == 38, "retirement_state must occupy offset 38");
+static_assert(std::is_trivially_copyable_v<CoreExecState>, "CoreExecState must remain trivially copyable");
 
 // =============================================================================
 // CoreTracker: cluster-based bitmask tracker for idle/running core state.
@@ -192,11 +198,12 @@ public:
 public:
     static_assert(MAX_CORE_PER_THREAD <= 128, "CoreTracker state bits must fit BitStates::Storage");
 
+    // Callers populating `core_id_map_` via `set_cluster()` must do so before
+    // `init()` so the release store on `cluster_count_` publishes both map and masks.
     void init(int32_t cluster_count) {
         always_assert(
             cluster_count >= 0 && cluster_count <= MAX_CLUSTERS && "cluster_count outside CoreTracker capacity"
         );
-        cluster_count_ = cluster_count;
         aic_mask_.init();
         aiv_mask_.init();
         pending_occupied_.init();
@@ -205,6 +212,17 @@ public:
             aiv_mask_ |= (BitStates::bit(i * 3 + 1) | BitStates::bit(i * 3 + 2));
         }
         core_states_ = aic_mask_ | aiv_mask_;
+        __atomic_store_n(&cluster_count_, cluster_count, __ATOMIC_RELEASE);
+    }
+
+    // The setup leader publishes the reset via hs_setup_done_. The sole
+    // cleanup owner resets after all participants arrive, before its release fence.
+    void reset_relaxed() {
+        aic_mask_.init();
+        aiv_mask_.init();
+        core_states_.init();
+        pending_occupied_.init();
+        __atomic_store_n(&cluster_count_, 0, __ATOMIC_RELAXED);
     }
 
     void set_cluster(int32_t cluster_idx, int32_t aic_wid, int32_t aiv0_wid, int32_t aiv1_wid) {
@@ -214,7 +232,7 @@ public:
         core_id_map_[cluster_idx * 3 + 2] = aiv1_wid;
     }
 
-    int32_t get_cluster_count() const { return cluster_count_; }
+    int32_t get_cluster_count() const { return __atomic_load_n(&cluster_count_, __ATOMIC_ACQUIRE); }
 
     // --- Running core queries ---
 
@@ -454,10 +472,10 @@ public:
     int32_t get_core_id_by_offset(int32_t offset) const { return core_id_map_[offset]; }
 
     const int32_t *core_ids() const { return core_id_map_; }
-    int32_t core_num() const { return cluster_count_ * PLATFORM_CORES_PER_BLOCKDIM; }
+    int32_t core_num() const { return get_cluster_count() * PLATFORM_CORES_PER_BLOCKDIM; }
 
 private:
-    int32_t cluster_count_;
+    int32_t cluster_count_{0};
     BitStates aic_mask_;
     BitStates aiv_mask_;
     BitStates core_states_;

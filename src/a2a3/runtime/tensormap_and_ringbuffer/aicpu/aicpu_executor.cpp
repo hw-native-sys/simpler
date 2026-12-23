@@ -895,7 +895,7 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         }
     }
 
-    // Scheduler thread (orchestrator thread skips dispatch and exits after orchestration)
+    // Scheduler thread (orchestrator thread skips dispatch and joins teardown via shutdown())
     if (!sched_ctx_.is_completed() && thread_idx < sched_thread_num_) {
         // Device orchestration: wait for the primary orchestrator to initialize the SM header
         while (!runtime_init_ready_.load(std::memory_order_acquire)) {
@@ -922,15 +922,10 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         }
     }
 
-    // This thread has stopped dispatching, so it can retire the cores it owns
-    // without waiting for its peers. Retirement stays ahead of the completion
-    // gate below because that gate is a last-one-out latch, not a barrier: it
-    // opens on the arrival that completes the round, so every participant has
-    // to reach it — which is why a failed run_orchestration reports back here
-    // instead of returning out of run(). A worker whose gate was never released
-    // would spin until the op-execute timeout.
-    // platform_retire_aicore_group claims per core, so a concurrent
-    // emergency_shutdown sweep and this call retire each core exactly once.
+    // Each scheduler can start retirement when it stops dispatching. The
+    // orchestrator may wait for handoffs in shutdown(). A concurrent emergency
+    // sweep competes for the same per-core claims. Every participant reports
+    // its shutdown outcome before arriving at the completion gate.
     int32_t shutdown_rc = sched_ctx_.shutdown(thread_idx, runtime);
     // Both outcomes reach the terminal record before this thread's arrival, and
     // with the state that produced each: folding shutdown_rc into run_rc first
@@ -1043,19 +1038,20 @@ void AicpuExecutor::handoff_run_terminal() {
 void AicpuExecutor::reset_entry_state() {
     // Only invocation-private coordination is reset. The terminal publisher
     // and resource owners remain valid through teardown and publication.
-    completion_gate_.reset();
-    runtime_init_ready_.store(false, std::memory_order_release);
-    terminal_.reset();
-    normal_path_claims_.store(0, std::memory_order_release);
+    completion_gate_.reset_relaxed();
+    runtime_init_ready_.store(false, std::memory_order_relaxed);
+    terminal_.reset_relaxed();
+    normal_path_claims_.store(0, std::memory_order_relaxed);
     aicpu_thread_num_ = 0;
     sched_thread_num_ = 0;
     serial_orch_sched_ = false;
-    init_done_.store(false, std::memory_order_release);
-    init_failed_.store(false, std::memory_order_release);
-    hs_setup_done_.store(false, std::memory_order_release);
-    hs_arrived_.store(0, std::memory_order_release);
-    hs_thread_seq_.store(0, std::memory_order_release);
-    thread_idx_.store(0, std::memory_order_release);
+    init_done_.store(false, std::memory_order_relaxed);
+    init_failed_.store(false, std::memory_order_relaxed);
+    hs_setup_done_.store(false, std::memory_order_relaxed);
+    hs_arrived_.store(0, std::memory_order_relaxed);
+    hs_thread_seq_.store(0, std::memory_order_relaxed);
+    thread_idx_.store(0, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
 }
 
 void AicpuExecutor::deinit(Runtime *runtime) {
@@ -1175,17 +1171,10 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
         LOG_ERROR("aicpu_execute: Thread execution failed with rc=%d", rc);
     }
 
-    // PostOrch measures only the real teardown (deinit), and only on the last
-    // thread to finish. Stamping it on every thread would let an orchestrator
-    // thread that finished early (it submits then returns while the scheduler
-    // threads are still draining) open the window at its early exit, so the
-    // cross-thread max(end)-min(start) reduction would absorb the orch-waits-for-
-    // sched overlap into post_orch — inflating it well past the actual teardown.
-    // The finalizer publishes cleanup eligibility only after unbinding.
-    // Exactly one thread reaches teardown and it observes
-    // everything the finalizer wrote — including the terminal record it then
-    // commits. Committing after the phase scope closes keeps the record behind
-    // the last work of this run that the host can still be told about.
+    // The last arrival publishes cleanup eligibility after unbinding. Any
+    // participant can win the claim. Only the winner times deinit() as PostOrch,
+    // keeping earlier waits and retirement out of the cross-thread time span.
+    // It hands off the terminal record after the phase scope closes.
     if (g_aicpu_executor.completion_gate_.claim_cleanup()) {
         {
             AicpuPhaseScope post_orch(AicpuPhase::PostOrch);

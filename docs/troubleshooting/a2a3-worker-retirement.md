@@ -64,7 +64,25 @@ replay, the AICore writes its physical identity and core type before publishing
 Each AICPU thread retires the cores it owns as it leaves the dispatch loop,
 before it reaches the completion latch. Core ownership is a partition —
 `assign_cores_to_threads` hands every cluster to exactly one scheduler thread —
-so those retirements run concurrently and never name the same core.
+so concurrent retirements never name the same core. In `tensormap_and_ringbuffer`,
+on decoupled 4-thread / 72-core runs, when a runtime is bound and no abort or
+failure is latched before donation, each scheduler thread publishes readiness to
+donate its trailing 6 cores and retires 18 cores while the idle orchestrator thread
+collects all 18 donated cores into one cooperative batch; on abort, fatal shutdown,
+or assistant no-progress watchdog timeout
+(`SCHEDULER_TIMEOUT_CYCLES` / `scheduler_timeout_ms`), the assistant latches
+`kOrchAssistAbortedBit`, adopts and retires any already-donated straggler cores
+without wave close (without failing healthy long-running dispatches on watchdog
+expiry alone), and late schedulers fall back to retiring all 24 cores; on
+pre-runtime creation failure, fatal shutdown, or abort observed before donation
+during `shutdown()`, each scheduler thread falls back to retiring all 24 cores,
+whereas earlier init failures exit `init()` before `shutdown()`: a
+`pre_handshake_init()` failure latches `init_failed_` and returns before any
+core handshake occurs; a decoupled handshake failure calls
+`abort_and_shutdown()` inside `init()` (leaving initialized or late-publishing
+cores to the emergency sweep and READY publishers); and a serial
+`post_handshake_init()` failure calls `publish_all_retirement_cores()` and
+`emergency_shutdown()` before latching `init_failed_` and returning.
 
 Retirement must not hang off the completion latch. `ThreadCompletionGate` is a
 last-one-out counter, not a barrier: no participant waits, and a thread that
@@ -84,10 +102,13 @@ AICPU clears the request and return gate before READY or EXIT.
 The helper retires one claimed set in passes.
 
 1. Publish HBG nonce requests before sending EXIT to every core in the set.
-2. Poll for each target's current response against one shared deadline.
-   A core that never responds remains unclosed and unreleased for host recovery.
+2. Poll for each target's current response against the shared exit deadline.
+   - **Wave-close fast path** (`!wrote_exit_request && readiness.wave_close` when every target passes its single initial readiness check or `readiness.ready == nullptr`, using Core-owned GM `exit_ack`): every target gets one immediate first-sweep poll; on subsequent sweeps, each newly observed ACK is checked individually against the deadline via an ordered counter read (`read_ordered_sys_cnt_aicpu()`) before closing that target, and any overdue core stays open and unreleased for host recovery.
+   - **Ordinary path** (when HBG nonce requests are used, `wave_close` is false, or any target fails its single initial `readiness.ready` check): targets observed unready remain in `WaitingForWriter` and re-check the shared deadline and readiness before signaling EXIT, accepted ACKs are collected across the sweep, and the deadline is checked at the end of each sweep while `remaining != 0`.
 3. Reset dispatch to IDLE and close every acknowledged window. Read back the
    MMIO windows, then drain those reads before publishing any GM return gate.
+   - On the **wave-close fast path**, acknowledged cores are closed and read back wave-by-wave while slower peers drain, with non-final waves' MMIO close/readback ordered before checking the deadline against remaining peers while targets already accepted on time still finish close, trailing drain, and release.
+   - On the **ordinary path**, closing and readback wait until the shared-deadline sweep finishes before one trailing drain covers all acknowledged cores; if `CorePublication` leaves any active register writer on the single initial `ClosedGroup::ready` check, `platform_retire_aicore_group()` keeps unready targets in `WaitingForWriter` on this ordinary path.
 4. Store `AICORE_POST_CLOSE_RELEASE` into `post_close_release` for acknowledged cores.
 5. AICore waits for that value and completes a final drain before returning.
 
@@ -136,16 +157,20 @@ handshake publishers have joined. Opening a window and storing `CoreExecState`
 alone do not publish READY. The normal dispatch loop does not read these bits.
 
 Both READY and REQUESTED use `__atomic_fetch_or` with acquire-release ordering
-on a `uint8_t` array, as in A5 TMR. Whichever atomic operation adds the second
-claim bit owns retirement. The request path acquires the publisher's initialized
-state.
+on a per-core `uint8_t` state byte (stored inside `CoreExecState::retirement_state`
+in A2/A3 TMR to avoid cross-core false sharing, and in a dedicated array in HBG/A5),
+preserving atomic state during handshake field initialization. Whichever atomic
+operation adds the second claim bit owns retirement. The request path acquires the
+publisher's initialized state.
 Duplicate requests and normal/emergency overlap cannot elect another owner.
 
 In A2/A3 TMR, the retirement owner clears the startup report for each
 successfully released core and completes the report writebacks in one batch.
-After the batch completes, the owner publishes `READY | REQUESTED | RELEASED`
-with a release store for each successful core. The cancellation drain reads
-`RELEASED` with acquire ordering before counting that core as retired.
+After the batch completes, the owner executes a `std::memory_order_release`
+fence, publishes `READY | REQUESTED | RELEASED` (`__ATOMIC_RELAXED`) for each
+successful core, and increments `released_clean_count_` with release ordering.
+The cancellation drain reads `RELEASED` with acquire ordering (synchronizing
+with the release fence) before counting that core as retired.
 
 Initialization failure must also publish the successfully opened windows.
 The serial initializer does so after joining every handshake, before emergency

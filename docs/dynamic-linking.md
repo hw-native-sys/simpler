@@ -462,23 +462,66 @@ core-transition flags, one-time init coordination, etc.).
 
 When the AICPU SO is dlclosed and re-dlopen'd between tasks, the static is
 reconstructed. But when the AICPU SO is **reused** (same runtime, consecutive
-tasks), `deinit()` must reset all fields. Responsibilities are split so that
-SchedulerContext owns its own teardown:
+tasks), `deinit()` resets per-run coordination and bindings before the next
+invocation starts. Responsibilities are split so that SchedulerContext owns
+its own teardown:
 
-- `SchedulerContext::deinit()` resets every scheduler-owned field —
-  per-core states, payloads, sync-start drain coordination
-  (`sync_start_pending` / `drain_attempt` / `drain_ack_tokens_` /
-  `pending_task` / parallel-stage state), task counters, worker-id lists,
-  core trackers, `cores_total_num_` / `aic_count_` / `aiv_count_`,
-  `regs_`, `sched_`, and `func_id_to_addr_`.
-- `AicpuExecutor::deinit()` calls `sched_ctx_.deinit()` first, then resets
-  only its own fields: `thread_num_`, `sched_thread_num_`,
-  `orch_func_`, `orch_args_cached_`, `orch_so_handle_`, `orch_so_path_`,
-  `runtime_init_ready_`, and the lifecycle atomics
-  (`initialized_`, `init_done_`, `init_failed_`, `finished_`, `thread_idx_`,
-  `finished_count_`).
+- **A2A3 HBG and A5 TMR**: `SchedulerContext::deinit()` resets its per-run
+  execution, coordination, and binding fields (`core_exec_states_` with
+  `AICPU_TASK_INVALID`, sync-start drain coordination, task counters,
+  completion/shutdown flags, `core_trackers_[t] = CoreTracker{}`,
+  `cores_total_num_` / `aic_count_` / `aiv_count_`, `regs_`, `sched_`, `rt_`,
+  and `func_id_to_addr_`) using release stores for the coordination atomics.
+  The next `pre_handshake_init()` resets `retirement_state_` and
+  `retirement_error_`, plus `core_publications_` on A5 TMR.
+  `AicpuExecutor::deinit()` calls
+  `sched_ctx_.deinit()`, clears its per-run bindings (`rt` on A2A3 HBG;
+  `orch_args_cached_`, `launch_entry_storage_`, and `dep_gen_aicpu_finalize()`
+  on A5 TMR while preserving `orch_so_table_`), and calls `reset_entry_state()`
+  with per-field release stores over `completion_gate_`, `runtime_init_ready_`,
+  `terminal_`, `normal_path_claims_`, `init_done_`,
+  `init_failed_`, `hs_setup_done_`, `hs_arrived_`, `hs_thread_seq_`, and
+  `thread_idx_` (plus `classify_ready_` / `reset_arrived_` on A2A3 HBG).
+  Thread counts and the A5 TMR serial-mode flag use ordinary assignments.
+- **A2A3 TMR**: `SchedulerContext::deinit()` resets per-run control,
+  teardown-retirement, and binding fields (`sync_start_pending` /
+  `drain_attempt` / `drain_ack_tokens_` / `pending_task` / parallel-stage state,
+  task counters, completion/shutdown/abort state, `retirement_error_`,
+  `released_clean_count_`, `sched_retire_ready_mask_`, `orch_retire_assist_`,
+  `cores_total_num_` / `aic_count_` / `aiv_count_`, `regs_`, `sched_`, `rt_`,
+  and `func_id_to_addr_`) with relaxed stores for atomics plus one trailing
+  `std::atomic_thread_fence(std::memory_order_release)` under sole cleanup
+  ownership (`completion_gate_.claim_cleanup()`). It clears the idle hints and
+  resets tracker state via `core_trackers_[t].reset_relaxed()` while retaining
+  `CoreTracker::core_id_map_` slots. The next `pre_handshake_init()` clears
+  `core_exec_states_` (including `retirement_state`), resets
+  `core_publications_`, `idle_deadlines_`, tracker counts and masks.
+  In serial mode, `post_handshake_init()` fills the active prefixes of
+  `aic_worker_ids_` and `aiv_worker_ids_`. In decoupled mode,
+  `assign_own_clusters()` derives worker IDs directly from cluster indices.
+  Both paths call `set_cluster()` for the assigned triples before
+  `CoreTracker::init()` publishes `cluster_count_` with release ordering.
+  Readers acquire the count via `get_cluster_count()` or `core_num()` and
+  use only the published prefix. If a run shrinks from 72 to 36 cores,
+  unused slots can still contain IDs from the larger run.
+  `AicpuExecutor::deinit()` calls
+  `sched_ctx_.deinit()`, clears `orch_args_cached_`, `launch_entry_storage_`,
+  and `dep_gen_aicpu_finalize()` (preserving `orch_so_table_`), and calls
+  `reset_entry_state()` using relaxed stores plus one trailing
+  `std::atomic_thread_fence(std::memory_order_release)` over
+  `completion_gate_`, `runtime_init_ready_`, `terminal_`,
+  `normal_path_claims_`, `init_done_`, `init_failed_`, `hs_setup_done_`,
+  `hs_arrived_`, `hs_thread_seq_`, and `thread_idx_`. The same owner resets
+  `aicpu_thread_num_`, `sched_thread_num_`, and `serial_orch_sched_` with
+  ordinary assignments.
 
-This scheduler-owned teardown applies to A2A3 HBG/TMR and A5 TMR.
+On A2A3 HBG/TMR and A5 TMR, setup initializes per-core payload constants
+and deferred-completion slab pointers and capacity. It resets the slab
+count and error code. Entries beyond the count can retain old values.
+Dispatch supplies the task-specific fields for the selected core and buffer.
+For example, A2A3 TMR's `build_payload()` sets the function address, block
+information and task token. It fills the active arguments for a ready task
+or supplies `src_payload` so the AICore can fill them for a gated task.
 
 A5 HBG instead owns an `AicoreLifecycle` and resident argument-dump services.
 Its per-run reset clears only invocation coordination; retirement proof gates
@@ -499,7 +542,7 @@ must not destroy unresolved owners or reuse backing from unproved retirement.
 | AICPU | `DeviceRunner::aicpu_so_handle_` | Per-init: loaded lazily by the first `prepare_execution()`, retained across runs, closed by `finalize()` |
 | AICore | `DeviceRunner::aicore_so_handle_` | Per-run: reloaded for the run's kernel binary, closed after a successful `drain_execution()` (or by final cleanup) |
 | Kernel | `DeviceRunner::func_id_to_addr_` (map by func_id) | Per-task: uploaded in `init_runtime_impl()`, removed in `release_run_bindings_impl()` |
-| Orchestration | `AicpuExecutor::orch_so_handle_` | Per-run: loaded by orchestrator thread, closed by last thread in `deinit()` |
+| Orchestration | `AicpuExecutor::orch_so_table_` | Per-registration (TMR): populated once per registered callable ID, preserved across `deinit()`, released by `release_callables()` / executor destruction |
 
 ### Onboard
 

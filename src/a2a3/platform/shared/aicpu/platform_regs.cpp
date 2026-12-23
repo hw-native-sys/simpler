@@ -72,6 +72,70 @@ void platform_signal_aicore_exit(uint64_t reg_addr) { write_reg(reg_addr, RegId:
 
 uint64_t platform_aicore_exit_deadline() { return get_sys_cnt_aicpu() + inner_get_deinit_timeout_ticks(); }
 
+namespace {
+inline uint64_t read_ordered_sys_cnt_aicpu() {
+    // Order prior MMIO readbacks ahead of CNTVCT_EL0, which AArch64 may execute speculatively.
+    rmb();
+#if defined(__aarch64__)
+    __asm__ __volatile__("isb" ::: "memory");
+#endif
+    return get_sys_cnt_aicpu();
+}
+
+int32_t
+retire_aicore_group_wave_close(const AicoreExitTarget *targets, size_t count, uint64_t deadline, bool *released) {
+    for (size_t i = 0; i < count; ++i) {
+        platform_signal_aicore_exit(targets[i].reg_addr);
+    }
+    wmb();
+
+    static_assert(PLATFORM_MAX_CORES <= 255, "wave index fits in uint8_t");
+    bool acked[PLATFORM_MAX_CORES] = {};
+    uint8_t wave[PLATFORM_MAX_CORES];
+    size_t remaining = count;
+    bool first_sweep = true;
+    while (remaining != 0) {
+        size_t wave_count = 0;
+        bool expired = false;
+        for (size_t i = 0; i < count; ++i) {
+            if (acked[i]) continue;
+            if (__atomic_load_n(targets[i].exit_ack, __ATOMIC_ACQUIRE) == AICORE_EXIT_ACKNOWLEDGED) {
+                if (!first_sweep && read_ordered_sys_cnt_aicpu() > deadline) {
+                    expired = true;
+                    break;
+                }
+                acked[i] = true;
+                --remaining;
+                wave[wave_count++] = static_cast<uint8_t>(i);
+            }
+        }
+        first_sweep = false;
+        if (wave_count != 0) {
+            for (size_t w = 0; w < wave_count; ++w) {
+                const uint32_t idx = wave[w];
+                write_reg(targets[idx].reg_addr, RegId::DATA_MAIN_BASE, AICPU_IDLE_TASK_ID);
+                write_reg(targets[idx].reg_addr, RegId::FAST_PATH_ENABLE, REG_SPR_FAST_PATH_CLOSE);
+            }
+            for (size_t w = 0; w < wave_count; ++w) {
+                (void)read_reg(targets[wave[w]].reg_addr, RegId::FAST_PATH_ENABLE);
+            }
+        }
+        if (expired || remaining == 0) break;
+        const uint64_t now = (wave_count != 0) ? read_ordered_sys_cnt_aicpu() : get_sys_cnt_aicpu();
+        if (now > deadline) break;
+    }
+
+    rmb();
+    for (size_t i = 0; i < count; ++i) {
+        if (acked[i]) {
+            __atomic_store_n(&targets[i].teardown->post_close_release, AICORE_POST_CLOSE_RELEASE, __ATOMIC_RELAXED);
+        }
+        if (released != nullptr) released[i] = acked[i];
+    }
+    return remaining == 0 ? 0 : -1;
+}
+}  // namespace
+
 int32_t platform_retire_aicore_group(
     const AicoreExitTarget *targets, size_t count, uint64_t deadline, bool *released, AicoreExitReadiness readiness
 ) {
@@ -107,17 +171,30 @@ int32_t platform_retire_aicore_group(
     // every request before any core can observe the EXIT that asks for it.
     if (wrote_exit_request) wmb();
 
-    // Broadcast to the whole group before waiting on any member, so the cores
-    // drain concurrently and a dead core's wait does not serialize behind the
-    // cores ahead of it.
+    // Evaluate each target's initial writer readiness once so any target
+    // observed with an active writer stays in WaitingForWriter and enforces the
+    // shared deadline before signaling EXIT.
     enum class ExitState : uint8_t { WaitingForAck, Acknowledged, WaitingForWriter };
     ExitState state[PLATFORM_MAX_CORES];
+    bool all_ready = true;
     for (size_t i = 0; i < count; ++i) {
         if (readiness.ready && !readiness.ready(readiness.context, i)) {
             state[i] = ExitState::WaitingForWriter;
+            all_ready = false;
         } else {
-            platform_signal_aicore_exit(targets[i].reg_addr);
             state[i] = ExitState::WaitingForAck;
+        }
+    }
+    if (!wrote_exit_request && readiness.wave_close && all_ready) {
+        return retire_aicore_group_wave_close(targets, count, deadline, released);
+    }
+
+    // Broadcast to the whole group before waiting on any member, so the cores
+    // drain concurrently and a dead core's wait does not serialize behind the
+    // cores ahead of it.
+    for (size_t i = 0; i < count; ++i) {
+        if (state[i] == ExitState::WaitingForAck) {
+            platform_signal_aicore_exit(targets[i].reg_addr);
         }
     }
     wmb();
