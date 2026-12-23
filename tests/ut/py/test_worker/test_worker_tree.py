@@ -39,7 +39,7 @@ def test_mailbox_tree_has_one_lifecycle(level, tmp_path):
         def record_pid(_args):
             report.write_text(str(os.getpid()))
 
-        handle = worker.register(record_pid, workers=[target])
+        handle = worker.register(record_pid, children=[tree.subworkers[0]])
         worker.init()
         assert worker.topology is tree
         worker.run(lambda orch, _args, _cfg: orch.submit_sub(handle, worker=target))

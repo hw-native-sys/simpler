@@ -28,6 +28,7 @@ from simpler.remote_l3_session import get_inner_handle
 from simpler.startup_preparation import NodeStartupHook
 from simpler.task_interface import CallConfig, CommBufferSpec, CommDomainHandle, DataType, TaskArgs, TensorArgType
 from simpler.worker import RemoteCallable, Worker
+from simpler.worker_spec import WorkerSpec
 
 from examples.workers.l4.global_tload_mixed_l3.main import (
     COUNT,
@@ -535,8 +536,8 @@ def test_direct_mpi_chip_registration(st_platform, st_device_ids, tmp_path, requ
 @pytest.mark.direct_mpi
 def test_declarative_l4_starts_mpi_tree_and_writes_host_output(st_platform, st_device_ids, require_mpi, capfd):
     require_mpi(native=True, default_mpich=True)
-    deployment = {"children": [{"device_ids": st_device_ids, "platform": st_platform}]}
-    with Worker(level=4, deployment=deployment) as worker:
+    stage = WorkerSpec(3, children=[WorkerSpec(2, device_id=st_device_ids[0])])
+    with Worker(WorkerSpec(4, children=[stage]), platform=st_platform, transport="mpi") as worker:
         launch = worker._owned_mpi_launch
         _run_l4_host_tasks(worker, _build_chip_callable(st_platform, RUNTIME), [(0, 0)], host_cases())
     _check_clean_shutdown(launch, capfd)
@@ -577,15 +578,22 @@ def _run_l4_host_tasks(worker, program, routes, cases):
     chip = worker.register(program)
     topology = worker._owned_mpi_launch.topology
     nodes = topology.children_of(0)
-    dispatcher = RemoteCallable(f"{_SCENE_MODULE}:_routed_vector_add")
-    target = worker.register(dispatcher, workers=[n.worker_id for n in nodes])
+    target = worker.register(f"{_SCENE_MODULE}:_routed_vector_add", kind="orch", level=3)
     worker.init()
     buffers = [worker.create_buffer(NBYTES) for _ in range(3)]
 
     def graph(orch, args, cfg):
         orch.submit_next_level(target, args, cfg, worker=args.scalar(1))
 
+    handles = [chip] * len(routes)
     for iteration in range(2):
+        if iteration:
+            # Keep the same program live through independent leaf registrations.
+            handles = []
+            for node, device in routes:
+                stage = worker.child(worker.topology.workers[node])
+                handles.append(stage.child(stage.topology.workers[device]).register(program))
+            worker.unregister(chip)
         for index, (node, device) in enumerate(routes):
             lhs, rhs, sentinel, golden = cases[2 * iteration + index]
             task = TaskArgs()
@@ -597,7 +605,7 @@ def _run_l4_host_tasks(worker, program, routes, cases):
             expected = topology.children_of(nodes[node].rank)[device]
             release = TaskArgs()
             for request in (task, release):
-                request.add_handle(chip)
+                request.add_handle(handles[index])
                 request.add_scalar(device)
                 request.add_scalar(node)
                 request.add_scalar(expected.rank)
@@ -631,16 +639,18 @@ def _check_l4_compute(
     startup_timeout_s=120,
 ):
     local_device, remote_device = devices
+    local = WorkerSpec(2, device_id=local_device)
+    peer = WorkerSpec(2, host=remote_host, device_id=remote_device)
     if split_l3:
-        children = [{"device_ids": [local_device]}, {"host": remote_host, "device_ids": [remote_device]}]
+        children = [WorkerSpec(3, children=[local]), WorkerSpec(3, host=remote_host, children=[peer])]
         routes = [(0, 0), (1, 0)]
     else:
-        children = [{"device_ids": [local_device, remote_device], "device_ips": [None, remote_host]}]
+        children = [WorkerSpec(3, children=[local, peer])]
         routes = [(0, 0), (0, 1)]
     with Worker(
-        level=4,
+        WorkerSpec(4, host=controller_host, children=children),
         platform=platform,
-        deployment={"controller_host": controller_host, "children": children},
+        transport="mpi",
         mpi_python_executable=mpi_python_executable,
         startup_timeout_s=startup_timeout_s,
     ) as worker:

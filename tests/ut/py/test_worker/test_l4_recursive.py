@@ -26,6 +26,7 @@ from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 
 import pytest
+from simpler import WorkerSpec
 from simpler.buffer import mint_owner_instance_id, wrap_device_malloc
 from simpler.callable_identity import CallableHandle
 from simpler.task_interface import CallConfig, TaskArgs, TaskHandle
@@ -316,8 +317,33 @@ class TestL4DynamicRegister:
             child.run(lambda orch, args, cfg: orch.submit_next_level(replacement, TaskArgs(), cfg, worker=0))
 
     @requires_sim_binaries
+    def test_unrelated_run_does_not_retain_a_scoped_program(self, monkeypatch):
+        install_fake_chip(monkeypatch)
+        stages = [
+            WorkerSpec(3, name=name, children=[WorkerSpec(2, device_id=device)])
+            for device, name in enumerate(("prefill", "decode"))
+        ]
+        with (
+            Worker(WorkerSpec(4, children=stages), platform=SIM_PLATFORM, transport="mailbox") as root,
+            hard_timeout(TEST_WALL_BUDGET_S),
+        ):
+            entry = root.register(lambda orch, args, cfg: None, kind="orch", level=3)
+            decode = root.child("decode")
+            unused = decode.register(chip_callable())
+            root.init()
+            run = root.submit(lambda orch, args, cfg: orch.submit_next_level(entry, TaskArgs(), cfg, worker=0))
+            try:
+                decode.unregister(unused)
+                with pytest.raises(RuntimeError, match="unretired run"):
+                    root.unregister(entry)
+            finally:
+                run.wait()
+            root.unregister(entry)
+
+    @requires_sim_binaries
+    @pytest.mark.parametrize("declared", [False, True])
     @pytest.mark.parametrize("rollback", [False, True])
-    def test_unconfirmed_release_isolates_only_the_affected_subtree(self, monkeypatch, rollback):
+    def test_unconfirmed_release_isolates_only_the_affected_subtree(self, monkeypatch, rollback, declared, capsys):
         install_fake_chip(monkeypatch)
 
         def register(chip, cid, addr):
@@ -330,20 +356,36 @@ class TestL4DynamicRegister:
 
         monkeypatch.setattr(_FakeChipImpl, "register_callable_from_blob", register)
         monkeypatch.setattr(_FakeChipImpl, "unregister_callable", unregister)
-        with Worker(level=4) as parent, hard_timeout(TEST_WALL_BUDGET_S):
+        if declared:
+            stages = [
+                WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices])
+                for devices in ([0, 1], [2])
+            ]
+            parent = Worker(WorkerSpec(4, children=stages), platform=SIM_PLATFORM, transport="mailbox")
+        else:
+            parent = Worker(level=4)
             for devices in ([0, 1], [2]):
                 parent.add_worker(Worker(level=3, device_ids=devices, platform=SIM_PLATFORM, runtime=SIM_RUNTIME))
-            entry = parent.register(lambda orch, args, cfg: None)
+        with parent, hard_timeout(TEST_WALL_BUDGET_S):
+            selection = {"kind": "orch", "level": 3} if declared else {}
+            entry = parent.register(lambda orch, args, cfg: None, **selection)
             parent.init()
             kernel = chip_callable()
             if rollback:
-                with pytest.raises(RuntimeError, match="REGISTER_PARTIAL_FAILURE"):
+                failure = "chip rejected registration" if declared else "REGISTER_PARTIAL_FAILURE"
+                with pytest.raises(RuntimeError, match=failure):
                     parent.register(kernel)
             else:
                 handle = parent.register(kernel)
                 parent.unregister(handle)
+                if declared:
+                    assert "chip release failed" in capsys.readouterr().err
                 with pytest.raises(KeyError, match="not live"):
                     parent.unregister(handle)
+            if declared:
+                # Retrying on the healthy branch alone must also hit the root's fence.
+                with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
+                    parent.child(parent.topology.workers[1]).register(kernel)
             with pytest.raises(RuntimeError, match="REGISTER_CLEANUP_UNCERTAIN"):
                 parent.register(kernel)
 

@@ -137,7 +137,9 @@ from ._callable_args import borrow_arguments, freeze_descendant_handles, retain_
 from ._host_exports import HostMemfd
 from ._parent_cancel import RUN_CANCELLATION_ATTEMPTS as _RUN_CANCELLATION_ATTEMPTS
 from ._parent_cancel import MailboxCancellation, ParentCancellation, bind_parent_run
+from ._registration_scope import WorkerRef, child_ref, select_targets
 from ._runtime_env import RuntimeEnvFields, a2a3_cleanup_timeout_s
+from ._scoped_registration import REGISTER_SUBTREE, UNREGISTER_SUBTREE, Registration
 from ._shared_memory import SharedMemoryAttachment
 from ._worker_tree import LaunchMode, WorkerPlan, default_l3_mpi, resolve_launch_plan
 from .buffer import (
@@ -1927,6 +1929,22 @@ class _ScopedSubworkerCallable:
         return self.function(args)
 
 
+def _import_registration(target: RemoteCallable, worker_ids: tuple[int, ...] = ()) -> _CallableRegistration:
+    descriptor = build_python_import_descriptor(target.module, target.qualname)
+    hashid = compute_callable_hashid(descriptor)
+    return _CallableRegistration(
+        target=target,
+        kind="PYTHON_IMPORT",
+        target_namespace="REMOTE_TASK_DISPATCHER",
+        descriptor=descriptor,
+        hashid=hashid,
+        digest=hashid_to_digest(hashid),
+        payload_digest=descriptor,
+        payload=target.target.encode("utf-8"),
+        eligible_worker_ids=worker_ids,
+    )
+
+
 def _build_callable_registration(
     worker: Worker, target, *, workers: list[int] | None = None, disable_pgo: bool = False
 ) -> _CallableRegistration:
@@ -1935,7 +1953,7 @@ def _build_callable_registration(
     if disable_pgo:
         if (
             not isinstance(target, ChipCallable)
-            or worker.level not in (2, 3)
+            or (worker.level not in (2, 3) and worker._worker_plan is None)
             or worker._config.get("platform") not in ("a5", "a5sim")  # noqa: SLF001
             or worker._config.get("runtime") != "host_build_graph"  # noqa: SLF001
         ):
@@ -1949,19 +1967,7 @@ def _build_callable_registration(
             raise ValueError("Worker.register(RemoteCallable): worker ids must be non-negative")
         if len(set(worker_ids)) != len(worker_ids):
             raise ValueError("Worker.register(RemoteCallable): workers must not contain duplicates")
-        descriptor = build_python_import_descriptor(target.module, target.qualname)
-        hashid = compute_callable_hashid(descriptor)
-        return _CallableRegistration(
-            target=target,
-            kind="PYTHON_IMPORT",
-            target_namespace="REMOTE_TASK_DISPATCHER",
-            descriptor=descriptor,
-            hashid=hashid,
-            digest=hashid_to_digest(hashid),
-            payload_digest=descriptor,
-            payload=target.target.encode("utf-8"),
-            eligible_worker_ids=worker_ids,
-        )
+        return _import_registration(target, worker_ids)
     if isinstance(target, ChipCallable):
         if workers is not None:
             raise TypeError("Worker.register: workers= is only supported for RemoteCallable")
@@ -5047,7 +5053,17 @@ def _child_worker_loop(
 
     def handle_control(sub_cmd: int) -> tuple[int, str]:  # noqa: PLR0912
         try:
-            if sub_cmd == _CTRL_REGISTER:
+            if sub_cmd == REGISTER_SUBTREE:
+                token = _read_control_digest(buf)
+                with _ctrl_payload(buf, what="subtree registration") as raw:
+                    payload = bytes(raw)
+                if token in parent_chips or hashlib.sha256(payload).digest() != token:
+                    raise ValueError("invalid subtree registration token")
+                parent_chips[token] = inner_worker._install_subtree(token, payload)
+            elif sub_cmd == UNREGISTER_SUBTREE:
+                token = _read_control_digest(buf)
+                inner_worker._unregister_subtree(token, parent_chips.pop(token, None))
+            elif sub_cmd == _CTRL_REGISTER:
                 digest = _read_control_digest(buf)
                 callable_obj = _read_chip_callable(buf)
                 if digest in parent_chips:
@@ -6683,6 +6699,9 @@ class Worker:
         self._callable_registry: dict[int, Any] = {}
         self._identity_registry: dict[bytes, _CallableIdentityState] = {}
         self._live_handles: dict[int, bytes] = {}
+        self._scoped_handles: dict[int, Registration] = {}
+        self._failed_subtree_installs: dict[bytes, str] = {}
+        self._direct_registrations: dict[tuple[str, int, bytes], int] = {}
         self._borrowed_handles: dict[int, int] = {}
         self._forked_by: Worker | None = None
         self._inherited_handle_ids: frozenset[int] = frozenset()
@@ -8323,7 +8342,11 @@ class Worker:
         expected_namespace: str | None = None,
     ) -> _CallableIdentityState:
         with self._registry_lock:
-            return self._resolve_handle_locked(handle, expected_namespace=expected_namespace)
+            state = self._resolve_handle_locked(handle, expected_namespace=expected_namespace)
+            grant = self._registration_for(handle)
+            if grant is not None and grant.kind == "chip":
+                return replace(state, eligible_worker_ids=grant.direct)
+            return state
 
     def _retain_task_callable(self, handle: CallableHandle, next_level_ids: Sequence[int]) -> None:
         """Recheck liveness and retain the callable atomically with respect to unregister."""
@@ -8331,6 +8354,10 @@ class Worker:
             state = self._resolve_handle_locked(handle)
             resources = self._building_run_resources
             if resources is None:
+                return
+            if self._registration_for(handle) is not None:
+                # A declared subtree can use only the registrations explicitly lent to it.
+                resources.inherited_handle_ids.add(self._borrowed_handles.get(handle._handle_id, handle._handle_id))
                 return
             resources.callable_digests.add(state.digest)
             if self.level >= 4 and next_level_ids:
@@ -8767,23 +8794,142 @@ class Worker:
                 return handle
         return None
 
-    def register(self, target, *, workers: list[int] | None = None, disable_pgo: bool = False) -> CallableHandle:
-        """Register a callable for dispatch and return an opaque handle.
+    def child(self, key: str | WorkerTopology) -> WorkerRef:
+        """Select a direct child by name or by node in this Worker's topology."""
+        if self.spec is None:
+            raise TypeError("child() requires Worker(spec)")
+        return child_ref(self, self.topology, key)
 
-        Pass a Python function to register on all local and MPI Subworkers.
-        Supply workers=[...] to restrict the function to direct Subworker IDs.
-        When subworker_ids is set, use its values regardless of the number of compute children.
-        Integer execution slots remain private to the local target process.
-        Submit APIs consume the returned handle and dispatch by its stable
-        SHA-256 callable identity.
+    def _check_scope_open(self) -> None:
+        with self._hierarchical_start_cv:
+            self._wait_out_init_locked("child")
 
-        ``disable_pgo=True`` opts a ChipCallable out of Calendar PGO on an A5
-        host_build_graph L2 or L3 Worker. The option is part of the callable
-        identity. Worker-level opt-out applies to every registration.
+    def _register_scoped(self, scope, target, *, kind, level, children, disable_pgo):
+        kind, targets = select_targets(self, scope, target, kind=kind, level=level, children=children)
+        if self.level == 2:
+            return self._register_direct(target, disable_pgo=disable_pgo)
+        registration = Registration.create(
+            self,
+            scope,
+            kind,
+            targets,
+            target,
+            targeted=children is not None or scope.kind == "sub",
+            disable_pgo=disable_pgo,
+        )
+        return self._acquire_registration(registration)
 
-        A post-init dynamic register re-validates eligibility against the
-        frozen topology (``_eligible_target_need``), same as init().
+    def _install_subtree(self, token: bytes, payload: bytes) -> CallableHandle:
+        registration = Registration.receive(self, payload)
+        try:
+            return self._acquire_registration(registration)
+        except BaseException as error:
+            # The parent's compensating release names the loan even when no handle was returned.
+            with self._registry_lock:
+                if registration.program.digest in self._uncertain_hashids:
+                    self._failed_subtree_installs[token] = str(error)
+            raise
+
+    def _unregister_subtree(self, token: bytes, handle: CallableHandle | None) -> None:
+        if handle is not None:
+            self._unregister_scoped(self.topology, handle, strict=True)
+        elif token in self._failed_subtree_installs:
+            raise RuntimeError(f"REGISTER_CLEANUP_UNCERTAIN: {self._failed_subtree_installs.pop(token)}")
+
+    def _acquire_registration(self, registration: Registration) -> CallableHandle:
+        def reserve():
+            with self._registry_lock:
+                handle, _ = self._install_registration_locked(registration.program)
+                self._scoped_handles[handle._handle_id] = registration
+                return handle
+
+        with self._hierarchical_start_cv:
+            self._wait_out_init_locked("register")
+            if self._lifecycle is _Lifecycle.NEW:
+                return reserve()
+        with self._operation_lease("register"), self._registration_transaction(registration.program):
+            handle = reserve()
+            try:
+                registration.publish(self)
+            except BaseException:
+                with self._registry_lock:
+                    self._scoped_handles.pop(handle._handle_id)
+                    self._rollback_handle_locked(handle)
+                raise
+            return handle
+
+    def _registration_for(self, handle: CallableHandle) -> Registration | None:
+        token = self._borrowed_handles.get(handle._handle_id, handle._handle_id)
+        return self._scoped_handles.get(token)
+
+    def _unregister_scoped(self, scope: WorkerTopology, handle: CallableHandle, *, strict: bool = False) -> None:
+        if not isinstance(handle, CallableHandle):
+            raise TypeError("Worker.unregister expects a CallableHandle returned by Worker.register")
+
+        def consume(*, pending: bool):
+            with self._registry_lock:
+                token, _, state = self._coerce_handle_state(handle)
+                grant = self._scoped_handles[token]
+                if grant.scope is not scope:
+                    raise ValueError("only the original registration scope can unregister this handle")
+                if any(
+                    token in run._resources.inherited_handle_ids
+                    for run in itertools.chain(self._accepted_run_handles, self._abandoned_run_handles)
+                ):
+                    raise RuntimeError("Worker.unregister: callable is referenced by an unretired run")
+                self._scoped_handles.pop(token)
+                if pending:
+                    self._pending_unregister_cids.add(state.slot_id)
+                    self._live_handles.pop(token)
+                else:
+                    self._rollback_handle_locked(handle)
+                return grant
+
+        with self._hierarchical_start_cv:
+            self._wait_out_init_locked("unregister")
+            if self._lifecycle is _Lifecycle.NEW:
+                grant = consume(pending=False)
+                return
+        with self._operation_lease("unregister"), self._registration_transaction(handle, unregister=True):
+            pending = handle.target_namespace == "LOCAL_PYTHON"
+            with self._hierarchical_start_cv:
+                grant = consume(pending=pending)
+            try:
+                grant.release(self, strict=strict)
+            finally:
+                if pending:
+                    with self._registry_lock:
+                        state = self._identity_registry[handle.digest]
+                        self._pending_unregister_cids.discard(state.slot_id)
+                        self._rollback_handle_locked(handle)
+
+    def register(
+        self,
+        target,
+        *,
+        kind: str | None = None,
+        level: int | None = None,
+        children: Sequence[WorkerRef | WorkerTopology] | None = None,
+        disable_pgo: bool = False,
+        workers: list[int] | None = None,
+    ) -> CallableHandle:
+        """Register a program in this subtree and return an independently owned handle.
+
+        Chip programs default to all L2s. Python orchestrations select this
+        scheduler and sub programs select its direct CPU pool. Select an
+        absolute level or an exact list of child references or topology nodes.
         """
+        if self.spec is not None:
+            if workers is not None:
+                raise TypeError("Worker(spec).register selects explicit targets with children=")
+            return self._register_scoped(
+                self.topology, target, kind=kind, level=level, children=children, disable_pgo=disable_pgo
+            )
+        if kind is not None or level is not None or children is not None:
+            raise TypeError("kind, level and children require Worker(spec)")
+        return self._register_direct(target, workers=workers, disable_pgo=disable_pgo)
+
+    def _register_direct(self, target, *, workers=None, disable_pgo=False) -> CallableHandle:
         if isinstance(target, RemoteCallable) and self.level < 4:
             raise TypeError("Worker.register(RemoteCallable): remote L3 dispatch requires a level >= 4 parent")
         if self.level == 2 and not isinstance(target, ChipCallable):
@@ -8823,15 +8969,19 @@ class Worker:
 
     def _register_ready(self, reg: _CallableRegistration) -> CallableHandle:
         """Keep provisional references private until all child controls finish."""
-        with self._operation_lease("register"):
-            if reg.target_namespace == "LOCAL_PYTHON" and self._python_unregister_pending(reg.digest):
-                raise RuntimeError(f"REGISTER_TOMBSTONE_ACTIVE: {reg.hashid}")
-            with self._callable_transaction_lock(reg.digest):
-                if reg.target_namespace == "REMOTE_TASK_DISPATCHER":
-                    return self._post_start_register_remote(reg)
-                if reg.target_namespace == "LOCAL_CHIP":
-                    return self._post_start_register_chip(reg, reg.target)
-                return self._post_start_register_python(reg)
+        with self._operation_lease("register"), self._registration_transaction(reg):
+            if reg.target_namespace == "REMOTE_TASK_DISPATCHER":
+                return self._post_start_register_remote(reg)
+            if reg.target_namespace == "LOCAL_CHIP":
+                return self._post_start_register_chip(reg, reg.target)
+            return self._post_start_register_python(reg)
+
+    def _registration_transaction(self, program: _CallableRegistration | CallableHandle, *, unregister=False):
+        if program.target_namespace == "LOCAL_PYTHON" and self._python_unregister_pending(program.digest):
+            if unregister:
+                raise KeyError("UNREGISTER_TOMBSTONE_ACTIVE: callable handle already pending unregister")
+            raise RuntimeError(f"REGISTER_TOMBSTONE_ACTIVE: {program.hashid}")
+        return self._callable_transaction_lock(program.digest)
 
     def _python_unregister_pending(self, digest: bytes) -> bool:
         # A busy Python child can be waiting for the caller. Reject competing
@@ -9482,6 +9632,13 @@ class Worker:
           KeyError: handle was never registered.
           RuntimeError: the last registration still has an unretired use.
         """
+        if (
+            isinstance(handle_or_slot, CallableHandle)
+            and self.level >= 3
+            and (self.spec is not None or self._registration_for(handle_or_slot) is not None)
+        ):
+            self._unregister_scoped(self.topology, handle_or_slot)
+            return
         if self._pre_start_unregister_if_needed(handle_or_slot):
             return
         # Every post-start path takes the READY-only lease before touching the
@@ -9491,11 +9648,7 @@ class Worker:
         with self._operation_lease("unregister"):
             if not isinstance(handle_or_slot, CallableHandle):
                 raise TypeError("Worker.unregister expects a CallableHandle returned by Worker.register")
-            if handle_or_slot.target_namespace == "LOCAL_PYTHON" and self._python_unregister_pending(
-                handle_or_slot.digest
-            ):
-                raise KeyError("UNREGISTER_TOMBSTONE_ACTIVE: callable handle already pending unregister")
-            with self._callable_transaction_lock(handle_or_slot.digest):
+            with self._registration_transaction(handle_or_slot, unregister=True):
                 if handle_or_slot.target_namespace == "REMOTE_TASK_DISPATCHER":
                     self._unregister_remote_handle(handle_or_slot)
                 else:
@@ -9876,7 +10029,7 @@ class Worker:
         registered, so it is not subject to this check.) See
         ``_eligible_target_need`` for the per-kind rule.
         """
-        if self.level < 3:
+        if self.level < 3 or self.spec is not None:
             return
         with self._registry_lock:
             states = list(self._identity_registry.items())
@@ -10350,7 +10503,7 @@ class Worker:
             identity_snapshot = [
                 (digest, state.target, state.ref_count, state.kind, state.target_namespace)
                 for digest, state in self._identity_registry.items()
-                if state.target_namespace != "LOCAL_PYTHON" or not state.eligible_worker_ids
+                if self.spec is None and (state.target_namespace != "LOCAL_PYTHON" or not state.eligible_worker_ids)
             ]
             scoped = [
                 state
@@ -10661,8 +10814,12 @@ class Worker:
         self._orch = Orchestrator(dw.get_orchestrator(), self)
 
         self._connect_mpi_host_links(deadline)
-        self._publish_initial_mpi_direct_callables()
-        self._publish_initial_mpi_subworker_callables()
+        if self.spec is not None:
+            for registration in self._scoped_handles.values():
+                registration.publish(self)
+        else:
+            self._publish_initial_mpi_direct_callables()
+            self._publish_initial_mpi_subworker_callables()
 
         # Every ChipCallable in the startup snapshot was already uploaded by its
         # chip child before that child published INIT_READY (see
@@ -18982,10 +19139,14 @@ class Worker:
                                 self._callable_registry,
                                 self._identity_registry,
                                 self._live_handles,
+                                self._scoped_handles,
                             )
                             self._callable_registry = {}
                             self._identity_registry = {}
                             self._live_handles = {}
+                            self._scoped_handles = {}
+                            self._failed_subtree_installs.clear()
+                            self._direct_registrations.clear()
                     cleanup_complete = (
                         drain_complete and (not teardown_tree or teardown_completed) and self._close_cleanup_complete()
                     )

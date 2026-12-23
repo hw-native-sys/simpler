@@ -198,6 +198,7 @@ bool valid_remote_registry_target(uint32_t v) {
     case RemoteRegistryTarget::REMOTE_TASK_DISPATCHER:
     case RemoteRegistryTarget::INNER_L3_WORKER:
     case RemoteRegistryTarget::REMOTE_CHIP_WORKER:
+    case RemoteRegistryTarget::WORKER_SUBTREE:
         return true;
     }
     return false;

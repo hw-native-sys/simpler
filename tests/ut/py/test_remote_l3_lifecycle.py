@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 
 import contextlib
+import hashlib
 import struct
 import threading
 from dataclasses import replace
@@ -16,9 +17,9 @@ from typing import cast
 from unittest.mock import Mock
 
 import pytest
+from simpler import WorkerSpec, remote_l3_session
 from simpler import global_comm_domain as domain_wire
 from simpler import remote_l3_protocol as wire
-from simpler import remote_l3_session
 from simpler._parent_cancel import SessionCancellation, bind_parent_run
 from simpler._shared_memory import SharedMemoryAttachment
 from simpler.buffer import (
@@ -47,6 +48,53 @@ def _manifest(**extra):
     }
     manifest.update(extra)
     return manifest
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_subtree_unregister_reports_unconfirmed_cleanup(monkeypatch, rollback):
+    stage = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)])
+    worker = Worker(stage, platform="a2a3sim", transport="mpi")
+    worker._lifecycle = _Lifecycle.READY
+    native = Mock()
+    worker._worker = native
+    ok = SimpleNamespace(ok=True)
+    native.remote_prepare_register.return_value = ok
+    native.remote_commit_register.side_effect = [ok, RuntimeError("commit failed") if rollback else ok]
+    native.remote_abort_register.return_value = ok
+    native.remote_unregister.side_effect = [RuntimeError("chip release failed"), ok]
+
+    with Worker(WorkerSpec(4, children=[stage]), platform="a2a3sim", transport="mpi") as root:
+        handle = root.register(ChipCallable.build(signature=[], func_name="x", binary=b"x", children=[]))
+        grant = root._registration_for(handle)
+        assert grant is not None
+        payload = grant._envelope(grant.branches[0])
+    token = hashlib.sha256(payload).digest()
+    registry = wire.RemoteRegistryTarget.WORKER_SUBTREE
+    kind = wire.CallableKind.PYTHON_SERIALIZED
+    reference = wire.encode_digest_callable_command(registry, kind, token)
+    commands = [
+        (
+            wire.ControlName.PREPARE_REGISTER_CALLABLE,
+            wire.encode_register_callable_command(registry, kind, token, 1, payload),
+        ),
+        (wire.ControlName.COMMIT_REGISTER_CALLABLE, reference),
+        (wire.ControlName.UNREGISTER_CALLABLE, reference),
+    ]
+
+    def requests():
+        for seq, (name, body) in enumerate(commands, 1):
+            frame = struct.pack("<III", name, 1, len(body)) + body
+            yield wire.Frame(wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, seq), frame)
+        yield wire.Frame(wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 0), b"")
+
+    replies = Mock()
+    monkeypatch.setattr(remote_l3_session, "_control_reply", replies)
+    remote_l3_session._run_command_loop(Mock(receive_frame=requests().__next__), _manifest(), worker)
+    prepare, commit, release = replies.call_args_list
+    assert prepare.args[-2] == 0
+    assert (commit.args[-2] != 0) == rollback
+    assert release.args[-2] != 0
+    assert "chip release failed" in release.args[-1]
 
 
 @pytest.mark.parametrize("duplicate_committed", [False, True])

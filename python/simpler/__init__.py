@@ -24,7 +24,7 @@ helpers.
 """
 
 import importlib
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 # Importing _log configures the Python-side simpler logger to TIMING if unset.
 from ._log import (
@@ -37,6 +37,9 @@ from ._log import (
 from .worker_spec import WorkerSpec, WorkerTopology
 from .workspace_config import CcuConfig, RdmaConfig, SdmaConfig, UrmaConfig
 
+if TYPE_CHECKING:
+    from ._registration_scope import WorkerRef
+
 __all__ = [
     "CcuConfig",
     "RdmaConfig",
@@ -44,6 +47,7 @@ __all__ = [
     "UrmaConfig",
     "DEFAULT_THRESHOLD",
     "Worker",
+    "WorkerRef",
     "WorkerSpec",
     "WorkerTopology",
     "RuntimeEnv",
@@ -59,6 +63,7 @@ __all__ = [
 # name -> (module, attribute). Resolved by __getattr__ on first access.
 _LAZY_ATTRS = {
     "Worker": (f"{__name__}.worker", "Worker"),
+    "WorkerRef": (f"{__name__}._registration_scope", "WorkerRef"),
     "RuntimeEnv": (f"{__name__}.task_interface", "RuntimeEnv"),
 }
 _LAZY_SUBMODULES = ("comm_endpoints", "task_interface", "trace")

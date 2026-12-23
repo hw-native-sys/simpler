@@ -154,6 +154,7 @@ enum class RemoteRegistryTarget : uint32_t {
     REMOTE_TASK_DISPATCHER = 1,
     INNER_L3_WORKER = 2,
     REMOTE_CHIP_WORKER = 3,
+    WORKER_SUBTREE = 4,
 };
 
 // No frame flags are currently defined. Both encoder and decoder reject reserved bits.

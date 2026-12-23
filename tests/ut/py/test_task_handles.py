@@ -9,8 +9,8 @@
 """Program arguments across scheduler and compute boundaries."""
 
 import pytest
+from simpler import Worker, WorkerSpec
 from simpler.task_interface import TaskArgs
-from simpler.worker import Worker
 
 
 def _args(*handles):
@@ -44,30 +44,37 @@ def _relay(orch, args, cfg):
     orch.submit_next_level(args.handle(0), child, cfg, worker=0)
 
 
-def test_relay_through_l6_and_expire_borrowed_programs():
-    leaf = Worker(level=3, num_sub_workers=1)
-    sub = leaf.register(_cpu)
-    root = leaf
-    registrations = [sub]
-    for level in range(4, 7):
-        parent = Worker(level=level, num_sub_workers=0)
-        parent.add_worker(root)
-        registrations.insert(0, parent.register(_dispatch if level == 4 else _relay))
-        root = parent
-    with root:
+@pytest.mark.parametrize("transport", ["mailbox", pytest.param("mpi", marks=pytest.mark.direct_mpi)])
+def test_relay_through_l6_and_expire_borrowed_programs(transport, require_mpi):
+    if transport == "mpi":
+        require_mpi(native=True, default_mpich=True)
+    node = WorkerSpec(3, name="node", children=[WorkerSpec(kind="sub", name="cpu")])
+    pod = WorkerSpec(4, name="pod", children=[node])
+    spec = WorkerSpec(6, children=[WorkerSpec(5, name="cluster", children=[pod])])
+    with Worker(spec, platform="a2a3sim", transport=transport) as root:
+        cluster = root.child("cluster")
+        pod_ref = cluster.child("pod")
+        cpu = pod_ref.child("node").child("cpu")
+        relay = root.register(_relay, children=[cluster, pod_ref])
+        dispatch = root.register(_dispatch, kind="orch", level=3)
+        sub = cpu.register(_cpu, kind="sub")
         root.init()
-        args = _args(*registrations)
+        args = _args(relay, relay, dispatch, sub)
         run = root.submit(_relay, args)
         try:
             with pytest.raises(RuntimeError, match="unretired run"):
-                leaf.unregister(sub)
+                cpu.unregister(sub)
         finally:
             run.wait()
-        root.run(_relay, args)
-        leaf.unregister(sub)
+        with pytest.raises(ValueError, match="scope"):
+            root.unregister(sub)
+        other = root.register(_cpu, kind="sub", level=2)
+        cpu.unregister(sub)
         with pytest.raises(KeyError, match="not live"):
             root.run(_relay, args)
-        assert args.handle(0) is registrations[0]
+        root.run(_relay, _args(relay, relay, dispatch, other))
+        root.unregister(other)
+        assert args.handle(0) is relay
         assert args.snapshot_for_replay() is None
         args.clear()
         with pytest.raises(IndexError):
@@ -104,3 +111,68 @@ def test_group_validates_every_member_and_rejects_foreign_or_stale_handles():
             with pytest.raises(KeyError, match="does not belong"):
                 root.run(group, _args(foreign.register(_cpu)))
         root.run(group, TaskArgs())
+
+
+@pytest.mark.parametrize("transport", ["mailbox", pytest.param("mpi", marks=pytest.mark.direct_mpi)])
+def test_registration_restricts_each_branch_before_group_admission(transport, require_mpi):
+    if transport == "mpi":
+        require_mpi(native=True, default_mpich=True)
+    stages = [WorkerSpec(3, name=name, children=[WorkerSpec(kind="sub", name="cpu")]) for name in ("first", "second")]
+    with Worker(WorkerSpec(4, children=stages), platform="a2a3sim", transport=transport) as root:
+        first = root.child("first")
+        dispatch = root.register(_dispatch, kind="orch", level=3)
+        task = root.register(_cpu, kind="sub", level=2)
+        root.init()
+        local = first.register(_dispatch, kind="orch")
+        cpu = first.child("cpu").register(_cpu, kind="sub")
+
+        def check(orch, _args_unused, cfg):
+            with pytest.raises(ValueError, match="authorized"):
+                orch.submit_next_level_group(local, [_args(task), _args(task)], cfg, workers=[0, 1])
+            with pytest.raises(ValueError, match="authorized"):
+                orch.submit_next_level_group(dispatch, [_args(cpu), _args(cpu)], cfg, workers=[0, 1])
+            orch.submit_next_level_group(dispatch, [_args(cpu), _args(task)], cfg, workers=[0, 1])
+
+        root.run(check, TaskArgs())
+        root.unregister(dispatch)
+        root.unregister(task)
+        second = root.child("second")
+        unused = second.register(lambda args: None, kind="sub")
+        run = root.submit(lambda orch, args, cfg: orch.submit_next_level(local, args, cfg, worker=0), _args(cpu))
+        try:
+            second.unregister(unused)
+            with pytest.raises(RuntimeError, match="unretired run"):
+                first.child("cpu").unregister(cpu)
+        finally:
+            run.wait()
+        first.unregister(local)
+        first.child("cpu").unregister(cpu)
+
+
+def test_lost_mailbox_reply_rolls_back_only_the_new_subtree_loans(monkeypatch):
+    from simpler._scoped_registration import REGISTER_SUBTREE, UNREGISTER_SUBTREE  # noqa: PLC0415
+
+    stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(WorkerSpec(4, children=[stage, stage]), transport="mailbox") as root:
+        first = root.child(root.topology.workers[0])
+        dispatch = first.register(_dispatch, kind="orch")
+        sub = first.register(_cpu, kind="sub")
+        root.init()
+        native = type(root._worker)
+        send = native.broadcast_control_all
+        releases = []
+
+        def lose_reply(self, pool, command, payload, digest, **options):
+            results = send(self, pool, command, payload, digest, **options)
+            if command == REGISTER_SUBTREE and options["workers"] == [1]:
+                raise TimeoutError("lost registration reply")
+            if command == UNREGISTER_SUBTREE:
+                releases.extend(options["workers"])
+            return results
+
+        with monkeypatch.context() as patch:
+            patch.setattr(native, "broadcast_control_all", lose_reply)
+            with pytest.raises(TimeoutError, match="lost registration reply"):
+                root.register(_cpu, kind="sub", level=2)
+        assert sorted(releases) == [0, 1]
+        root.run(lambda orch, args, cfg: orch.submit_next_level(dispatch, args, cfg, worker=0), _args(sub))

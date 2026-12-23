@@ -23,7 +23,6 @@ from simpler.mpi_direct_topology import MpiDirectTopology, load_runtime_manifest
 from simpler.startup_artifacts import StartupArtifactSpec
 from simpler.startup_preparation import NodeStartupHook
 from simpler.task_interface import TaskArgs
-from simpler.worker import RemoteCallable
 
 from tests.ut.py.test_worker._harness import requires_sim_binaries
 
@@ -257,7 +256,7 @@ def test_close_drains_mpi_task_before_scheduler_hook(tmp_path, monkeypatch, requ
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         listener.settimeout(10)
-        handle = worker.register(RemoteCallable("tree_hooks.entry:blocked_task"), workers=[0])
+        handle = worker.register("tree_hooks.entry:blocked_task", kind="orch", level=3)
         worker.init()
 
         def dispatch(orch, _args, config):

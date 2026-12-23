@@ -75,6 +75,11 @@ def _reference(worker: Worker, child_id: int, handle: CallableHandle) -> bytes:
     if handle._owner_id == worker._owner_id:
         # Only the control channel's own registrations may resolve by digest.
         state = worker._resolve_handle(handle)
+        grant = worker._registration_for(handle)
+        if grant is not None:
+            if child_id not in grant.references:
+                raise ValueError(f"CallableHandle has no authorized target in child subtree {child_id}")
+            return grant.references[child_id]
         if (state.target_namespace == "LOCAL_CHIP" and child_id in worker._nested_chip_targets) or (
             state.kind == "PYTHON_SERIALIZED"
             and not state.eligible_worker_ids

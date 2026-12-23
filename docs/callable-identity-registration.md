@@ -15,7 +15,8 @@ Related background:
 cid-based IPC design; the hashid identity contract in this document is the
 source of truth. For remote dispatch, see the [Direct MPI protocol](direct-mpi/protocol.md).
 
-See the [Chinese lifecycle guide](zh-cn/design/callable-identity-registration.md) for a nested registration example.
+For the public API, see [registration on a Worker tree](#registration-on-a-worker-tree)
+or the [Chinese registration guide](zh-cn/design/callable-identity-registration.md).
 
 ## Overview
 
@@ -135,11 +136,9 @@ parent-owned Python dispatch registry for those children. It does not populate
 an inner Worker's own `_callable_registry`; callables owned by an inner Worker
 are registered on that inner Worker separately.
 
-`Worker.register` derives `target_namespace` from the target object and the
-Worker topology:
-
-- `ChipCallable` targets produce `LOCAL_CHIP`.
-- Python callable targets produce `LOCAL_PYTHON`.
+The program kind and the selected execution path determine the resolver.
+Local chip and Python dispatch use `LOCAL_CHIP` and `LOCAL_PYTHON` respectively.
+Direct MPI can also resolve imported orchestrations through its remote dispatcher.
 
 Submit APIs validate that the selected execution path can resolve the handle's
 namespace. For example, `submit_next_level` on an L3 Worker with chip children
@@ -335,79 +334,123 @@ identifies the concrete serialized callable payload that was registered.
 
 ## Runtime Contracts
 
-Registration returns a callable handle, not an integer child slot:
+### Registration on a Worker tree
 
-```python
-handle = Worker.register(callable)
+On a [declared tree](worker-topology.md), the root Worker or a child reference
+owns each registration. The owner selects execution targets from its own
+subtree, including itself, and releases the resulting `CallableHandle`.
+Registering a program runs no tasks.
+
+```text
+scope.child(name_or_direct_topology_node)
+scope.register(target, *, kind=None, level=None, children=None, disable_pgo=False)
+scope.unregister(handle)
 ```
 
-Every eligible endpoint in a registration's scope must install the callable
-before dispatch. A chip registration covers the Worker's chip-bearing
-subtrees. For a Python SubWorker function or a remote dispatcher, `workers`
-can restrict the registration to selected children.
-`orch.submit_next_level(..., worker=...)` and
-`orch.submit_next_level_group(..., workers=...)` require exact submit-time
-placement; they do not define registration scope. NEXT_LEVEL placement uses
-stable worker ids. For a local child, use the ID returned by `add_worker(...)`.
-For an L3 chip, use the chip index. For a [Direct MPI L4](direct-mpi.md),
-use the L3 index in the deployment's `children` list.
-
-`CallableHandle` is the public callable token returned by registration:
+`child()` selects a direct child by name or topology node. Chain calls to
+reach a descendant. The reference exposes the child's `topology` and
+registration operations. The root manages startup, execution and shutdown
+for the whole tree. Looking up the same path again gives access to the
+same registrations.
 
 ```python
-CallableHandle(
-    hashid: str,
-    kind: Literal["CHIP_CALLABLE", "PYTHON_SERIALIZED"],
-    target_namespace: str,
-)
+from simpler import Worker, WorkerSpec
+from simpler.task_interface import TaskArgs
+
+def stage(name, device):
+    return WorkerSpec(3, name=name, children=[
+        WorkerSpec(2, name="chip", device_id=device),
+        WorkerSpec(kind="sub", name="cpu"),
+    ])
+
+pod = WorkerSpec(4, children=[
+    stage("prefill", 0),
+    stage("decode", 1),
+    WorkerSpec(kind="sub", name="notify"),
+])
 ```
 
-The handle is an opaque parent-side registration object. Its `hashid` is the
-stable callable identity used in task frames. Repeated registrations with
-the same descriptor return distinct handles with the same `hashid`. For
-serialized Python functions, the selected SubWorker IDs are part of the
-descriptor, so changing the selection changes the `hashid`.
-Unregistering one handle must not invalidate another live handle that shares
-the same `hashid`.
+**Choose the program and its level.** `WorkerSpec.kind` describes the node.
+The `kind` in `register` describes what the program does. Without `children`,
+supply `kind` for Python functions and import paths. A `ChipCallable` implies
+`"chip"`. An explicit `level` selects all matching nodes at that absolute
+level within the owner's subtree, including the owner where applicable.
 
-The parent Worker tracks live handle ids separately from the target-local
-`ref_count`. This keeps public handle lifetime independent from target-side
-deduplication: unregistering one live handle consumes exactly that handle and
-only releases target-local state when the `ref_count` reaches zero.
+| `kind` | `target` | Execution nodes | Default selection |
+| ------ | -------- | --------------- | ----------------- |
+| `"chip"` | `ChipCallable` | L2 Workers | All devices in scope, including the owner on L2 |
+| `"orch"` | `fn(orch, args, config)` or `"module:qualname"` | L3 through L6 Workers | The scheduling Worker itself |
+| `"sub"` | `fn(args)` | SubWorkers | Direct SubWorkers, or the SubWorker itself on a leaf reference |
 
-Constructing a `CallableHandle` directly from its public fields does not create
-a live registration. Submit and unregister paths must validate that the handle
-belongs to the `Worker` that returned it and that its public fields still match
-the parent-side live registration record.
-
-Submit APIs accept only `CallableHandle`:
+Here `kernel` is a chip program for the selected runtime. The application
+supplies `stage_orch` and `cpu_task` with the signatures above. A SubWorker
+takes its parent's level minus one, so `notify` is L3 and both `cpu` nodes
+are L2. A root orchestration can be a local closure. For Direct MPI, the
+orchestration must be importable in each receiving scheduler process.
 
 ```python
-matmul = worker.register(chip_callable)
-postprocess = worker.register(py_callable)
-
-def parent_orch(orch, args, config):
-    orch.submit_next_level(matmul, args, config, worker=0)
-    orch.submit_sub(postprocess, args)
+with Worker(pod, platform="a2a3sim", transport="mailbox") as l4:
+    stages = l4.register(stage_orch, kind="orch", level=3)
+    chips = l4.register(kernel)
+    cpus = l4.register(cpu_task, kind="sub", level=2)
+    notify = l4.register(cpu_task, kind="sub")
+    l4.init()
 ```
 
-They do not accept bare strings or raw callables. Direct string hashids are
-registration internals, not submit arguments.
+`disable_pgo=True` opts a supported A5 `host_build_graph` chip program out
+of Calendar PGO. Other targets reject it. A registration cannot enable PGO
+when the root disabled it.
 
-This contract covers the `Worker`, `Orchestrator`, and public `ChipWorker`
-wrapper APIs. Manual `callable_id` slots are private implementation details
-inside the worker and the underscore `_ChipWorker` binding ABI. They are not
-valid `CallableHandle` values, orchestration submit arguments, task slots, or
-mailbox task callable references.
+**Choose individual targets.** `children` accepts references and topology
+nodes from this tree. Only the listed nodes are selected. Their execution
+roles determine `kind` when omitted. An explicit `kind` must match them all.
 
-Top-level `Worker.run` keeps the current behavior:
+```python
+with Worker(pod, platform="a2a3sim", transport="mailbox") as l4:
+    decode = l4.child(l4.topology["decode"])
+    local = decode.register(stage_orch, kind="orch")
+    one_chip = l4.register(kernel, children=[decode.child("chip")])
+    pair = l4.register(cpu_task, children=[l4.topology["notify"], decode.child("cpu")])
+    l4.init()
+    l4.unregister(pair)
+    decode.unregister(local)
+```
 
-- L2 runs a registered `CallableHandle`.
-- L3+ runs the raw Python orchestration function in the parent process.
+`pair` covers two levels and excludes `prefill.cpu`. Schedulers at different
+levels may likewise share an orchestration. Mixing device, scheduler or
+SubWorker roles fails. For example, `decode.register(kernel)` selects the
+devices under `decode`, while `l4.register(kernel, children=[decode])` fails
+because the L3 scheduler cannot execute a chip program.
 
-The L3+ orchestration function captures `CallableHandle` values and passes
-them to `orch.submit_next_level` or `orch.submit_sub`. Hashid does not add a
-new top-level registration requirement for `Worker.run`.
+`level` and `children` are mutually exclusive. All targets are checked
+before installation. Empty selections, duplicate nodes (including a reference and
+its own topology), ancestors, siblings outside the scope, and nodes from
+another tree or a separate resolution are invalid. Ordering the same set
+differently leaves the authorization unchanged.
+
+**Manage the registration.** Before `init()`, registration and release
+update the pending programs. After startup a registration returns only when
+all selected targets confirm installation. A child reference works at both
+times. Closing the root invalidates references and handles for the session.
+
+Each successful call returns a distinct opaque handle. Two handles may
+share program content and a `hashid` while carrying different rights.
+The public fields `hashid`, `kind` and `target_namespace` describe the
+registered program. Constructing another handle from those fields grants
+no rights. Only the original scope may release a handle. A modified,
+stale or foreign handle fails validation without consuming a valid registration.
+Orchestrator submits require handles. Their `worker` or `workers` arguments
+choose where to run each task within its registration's authorized targets.
+
+With `Worker(level=...)`, the registration's `workers` argument selects
+direct SubWorkers or remote dispatchers by ID. The serialized Python
+descriptor includes the selected SubWorker IDs. For these Workers,
+`add_worker()` returns a local child ID, L3 chips use their indices, and
+[Direct MPI](direct-mpi.md) deployments identify L3s by child index.
+
+The root runs a chip handle at L2 and a Python orchestration at L3 and
+above. Local `callable_id` slots remain private to the Worker and the
+`_ChipWorker` binding.
 
 ### Registry Contract
 
@@ -442,34 +485,29 @@ Worker's `ref_count` for that `hashid`. Unregistering one handle drops one
 reference. The target removes local resolution and frees executable state only
 when its last reference is gone.
 
-A parent owns one chip registration per digest on each scheduler child
-with devices in its subtree. This applies recursively to Local Mailbox and
-to both declared and attached Direct MPI L4 trees. CPU-only branches take
-no chip references. Each L3 passes its individual acquisitions and releases
-to its L2s, including independent registrations of the same kernel.
+Chip registration reaches the selected devices through their scheduler
+ancestors. CPU-only branches acquire no chip references. Local Mailbox and
+Direct MPI keep parent and child acquisitions independent. With
+`Worker(spec)`, each Direct MPI scheduler uses `WORKER_SUBTREE` to
+register a program below a scheduler child. Each branch receives a
+distinct reference even when registrations overlap. The last hop to
+an L2 uses `REMOTE_CHIP_WORKER`. With `Worker(level=4)`, the L3 holds
+the parent's chip registration in `INNER_L3_WORKER`.
 
-In a Local Mailbox tree, the forked child acquires the parent's handle
-before its own `init()`. The child keeps this handle separate from those
-acquired locally. A registration made on the original child object after
-fork belongs to that object alone. In Direct MPI, the corresponding L3
-registration lives in `INNER_L3_WORKER` and the L2 registrations live in
-`REMOTE_CHIP_WORKER`.
-
-For example, given a kernel and a chip-backed L3 child, the parent's last
-release leaves the child's registration usable.
+In this example, releasing both L4 handles leaves the registration owned
+by `decode` usable on its device.
 
 ```python
-local = child.register(kernel)
-with Worker(level=4) as parent:
-    parent.add_worker(child)
-    first = parent.register(kernel)
-    parent.init()
-    second = parent.register(kernel)
-    parent.unregister(first)
-    parent.unregister(second)
-    # The L3 orchestration can still submit local.
-    replacement = parent.register(kernel)
-    parent.unregister(replacement)
+with Worker(pod, platform="a2a3sim", transport="mailbox") as l4:
+    decode = l4.child("decode")
+    first = l4.register(kernel)
+    local = decode.register(kernel)
+    l4.init()
+    second = l4.register(kernel)
+    l4.unregister(first)
+    l4.unregister(second)
+    decode.unregister(local)
+    replacement = decode.register(kernel)
 ```
 
 Reversing the release order also preserves the outstanding reference.
@@ -492,11 +530,15 @@ Current local slot reuse rule:
   handle live. Python validation must succeed for the entire submission
   before the run retains its callable. Once native submission begins, the
   run retains it even if the call raises after dispatch.
-- A scheduler child can look up any chip program it inherited. Dispatch to
-  a chip-backed child therefore retains all such programs. Dispatch to a
+- Direct L2 prepared submissions retain their registration.
+- With `Worker(spec)`, a run retains the individual handles it uses as
+  task entries or receives as arguments. A run submitted to `prefill`
+  alone does not prevent release of an unused `decode` registration.
+- With `Worker(level=...)`, dispatch to a chip-backed scheduler child retains
+  all chip programs that child inherited. Dispatch to a
   Direct MPI L3 with SubWorkers also retains the unscoped Python functions
   published to that L3. Functions restricted to the parent's own SubWorkers
-  remain independent. Direct L2 prepared submissions retain their registration.
+  remain independent.
 
 This rule prevents stale slot reuse without exposing any extra public field.
 A future multi-flight control channel must add explicit
@@ -517,9 +559,10 @@ Python unregister is pending, a competing registration raises
 1. Parent builds the canonical descriptor and computes the `hashid`.
 2. Parent allocates an unpublished parent-side registration entry and handle
    id, but does not expose it to user code yet.
-3. Parent sends `REGISTER_CALLABLE` to every target that needs a reference.
-   Repeated chip registrations share the parent's existing reference on
-   each scheduler child. Only the final release sends its matching unregister.
+3. The parent installs each new direct target and forwards the selected
+   paths to scheduler children. Direct MPI prepares all new registry
+   entries at this parent before committing any of them. Overlapping
+   registrations share direct installations until their last release.
 4. Target validates descriptor bytes, payload digest, feature gates, and
    namespace.
 5. Target installs `hashid -> local_slot`, or increments `ref_count` when the
@@ -535,7 +578,9 @@ If any target fails or times out:
   per-target results. Each scheduler child reports its own cleanup outcome
   even when its registration failed. Only a child holding a handle for this
   parent releases a reference. A child without that handle reports whether
-  its own rollback completed.
+  its own rollback completed. For a scoped registration the child records
+  an unconfirmed rollback under the branch reference, so the parent can
+  retrieve that outcome even if installation failed before returning a handle.
 - If cleanup is unconfirmed during rollback or final release, each parent
   blocks that digest and stops single and group submissions to the affected
   scheduler child. Other live handles can still dispatch to healthy children.
@@ -565,9 +610,9 @@ member before dispatch. A receiver can forward a borrowed handle further
 within that subtree. It cannot unregister the borrowed handle or reuse it
 after the invocation. Keep the owning registration live until the run retires.
 
-The example uses a local L3 and a simulator kernel that takes one scalar.
-The L4 forwards only the chip program. The L3 receives it at index zero,
-independently of the scalar at the same index.
+The L4 below sends a task to `prefill` (Worker 0). It forwards only the
+chip program, so the L3 receives that handle at index zero and the scalar
+42 at its own index zero. The simulator kernel takes one scalar.
 
 ```python
 def dispatch_l3(orch, args, config):
@@ -584,9 +629,8 @@ def dispatch_l4(orch, args, config):
     orch.submit_next_level(args.handle(0), request, config, worker=0)
 
 
-with Worker(level=4) as root:
-    root.add_worker(Worker(level=3, device_ids=[0], l2_transport="mailbox", platform="a2a3sim"))
-    entry = root.register(dispatch_l3)
+with Worker(pod, platform="a2a3sim", transport="mailbox") as root:
+    entry = root.register(dispatch_l3, kind="orch", level=3)
     program = root.register(kernel)
     root.init()
     args = TaskArgs()
@@ -596,10 +640,10 @@ with Worker(level=4) as root:
 ```
 
 The control channel resolves a propagated program through the receiving
-scheduler's parent-owned registrations. A pre-fork local registration
-instead identifies one descendant instance and one acquisition inherited
-at fork. An identical program in a sibling or a later registration on the
-application's copy of a child cannot extend that scope. The wire format
+scheduler's parent-owned registrations. For a local child attached with
+`add_worker()`, a pre-fork registration identifies one descendant instance
+and one inherited acquisition. A later registration on the application's
+copy of that object stays local to that copy. The wire format
 carries one 32-byte reference per program. The [Direct MPI example](../examples/workers/l4/vector_add_mpi_direct_l3/main.py)
 uses the same argument API for a remote orchestration.
 
