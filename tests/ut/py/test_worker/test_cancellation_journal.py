@@ -80,7 +80,7 @@ def _publish_spmd_group(mailboxes, token):
     native.init()
     plan = worker_mod.SpmdTaskArgs()
     plan.add_scalar([1, 2])
-    group, _ = plan._local_group([0, 1], [], token)
+    group, _ = plan._local_group([0, 1], [], token, None)
     orch = native.get_orchestrator()
     run_id = orch._begin_run()
     orch._scope_begin()

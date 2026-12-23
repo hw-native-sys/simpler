@@ -528,7 +528,7 @@ def _fake_handle(monkeypatch):
     state = {"eligible": (0,)}
 
     def _fake(callable_handle, **_kwargs):
-        return (b"d" * 32, "NEXT_LEVEL", "LOCAL_CHIP", state["eligible"])
+        return (b"d" * 32, "NEXT_LEVEL", "LOCAL_CHIP", state["eligible"], None)
 
     monkeypatch.setattr(orch_mod, "_require_handle", _fake)
     return state

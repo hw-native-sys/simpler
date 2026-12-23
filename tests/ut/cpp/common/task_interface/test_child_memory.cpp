@@ -184,6 +184,19 @@ TEST(ChildMemory, ReusingAnOwnedViewAcrossGrowthPreservesEachRequest) {
     }
 }
 
+TEST(ChildMemory, ReplacingOnlyHostPermissionsUpdatesCallableCheck) {
+    auto host = make_wire_tensor(1, AddressSpace::HOST);
+    TaskArgs args;
+    args.add_tensor(host, TensorArgType::INPUT, TensorTransfer::H2D);
+    EXPECT_FALSE(args.tensor_usage().host_control);
+    host.buffer.access = static_cast<uint8_t>(AccessMode::READ);
+    args.set_tensor(0, host);
+    EXPECT_TRUE(args.tensor_usage().host_control);
+    host.buffer.access = static_cast<uint8_t>(AccessMode::READWRITE);
+    args.set_tensor(0, host);
+    EXPECT_FALSE(args.tensor_usage().host_control);
+}
+
 TEST(ChildMemory, TensorUsageTracksCopiesReplacementsAndEscapedMutableViews) {
     auto host = make_wire_tensor(1, AddressSpace::HOST);
     auto device = make_wire_tensor(2, AddressSpace::DEVICE);

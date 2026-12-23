@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "../task_interface/call_config.h"
+#include "../task_interface/callable.h"
 #include "../task_interface/data_type.h"
 #include "../task_interface/spmd_task_args.h"
 #include "../task_interface/tensor.h"
@@ -65,7 +66,7 @@ class LocalSpmdGroup {
 public:
     static std::optional<LocalSpmdGroup> prepare(
         const SpmdTaskArgs &source, const std::vector<int32_t> &workers, const SpmdTaskArgs::Contexts &contexts,
-        const std::string &token
+        const std::string &token, const ChipCallable *chip = nullptr
     );
 
     const SpmdTaskArgs &snapshot() const { return *plan; }
@@ -78,7 +79,7 @@ private:
     using HostVisitor = std::function<void(size_t, size_t, const BufferDescriptor &)>;
     static std::optional<LocalSpmdGroup> prepare_snapshot(
         std::shared_ptr<const SpmdTaskArgs> plan, std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts,
-        std::string token, const HostVisitor &visit_host
+        std::string token, const ChipCallable *chip, const HostVisitor &visit_host
     );
 
     LocalSpmdGroup(

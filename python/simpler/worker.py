@@ -15409,12 +15409,12 @@ class Worker:
         """Every tensor arg's identity in ``args``."""
         return set(args.identities())
 
-    def _prepare_local_spmd(self, plan, workers, contexts, context_domains):
+    def _prepare_local_spmd(self, plan, workers, contexts, context_domains, chip):
         """Authorize a shared template while the callback owns its backing resources."""
         resources = self._building_run_resources
         if resources is None:
             return None
-        prepared = plan._local_group(workers, contexts, self._shm_token)
+        prepared = plan._local_group(workers, contexts, self._shm_token, chip)
         if prepared is None:
             return None
         group, host = prepared

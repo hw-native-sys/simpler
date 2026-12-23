@@ -1558,16 +1558,16 @@ SubmitResult Orchestrator::submit_next_level_group(
 
 std::optional<LocalSpmdGroup> LocalSpmdGroup::prepare(
     const SpmdTaskArgs &source, const std::vector<int32_t> &workers, const SpmdTaskArgs::Contexts &contexts,
-    const std::string &token
+    const std::string &token, const ChipCallable *chip
 ) {
     // Moving a vector would leave caller-held element references pointing
     // into the validated snapshot. Only the binding owns a copy-on-write plan.
-    return prepare_snapshot(std::make_shared<const SpmdTaskArgs>(source), workers, contexts, token, {});
+    return prepare_snapshot(std::make_shared<const SpmdTaskArgs>(source), workers, contexts, token, chip, {});
 }
 
 std::optional<LocalSpmdGroup> LocalSpmdGroup::prepare_snapshot(
     std::shared_ptr<const SpmdTaskArgs> plan, std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts,
-    std::string token, const HostVisitor &visit_host
+    std::string token, const ChipCallable *chip, const HostVisitor &visit_host
 ) {
     const size_t count = workers.size();
     if (!plan || !count) throw std::invalid_argument("SpmdTaskArgs requires a plan and at least one worker");
@@ -1577,6 +1577,19 @@ std::optional<LocalSpmdGroup> LocalSpmdGroup::prepare_snapshot(
             const Tensor view = plan->checked_tensor(i, rank, workers[rank], count, &request);
             const auto kind = static_cast<BackendKind>(view.buffer.backend_kind);
             if (request == TensorTransfer::MAP || kind == BackendKind::REMOTE_SIDECAR) return std::nullopt;
+            if (needs_host_grant_check(view.buffer, request)) {
+                const bool declared = chip && i < static_cast<size_t>(chip->sig_count());
+                const auto direction = declared ? chip->sig(static_cast<int32_t>(i)) : ArgDirection::SCALAR;
+                if (!host_access_permits(static_cast<AccessMode>(view.buffer.access), direction)) {
+                    throw std::invalid_argument(
+                        "SpmdTaskArgs rank " + std::to_string(rank) + ", worker " + std::to_string(workers[rank]) +
+                        ", argument " + std::to_string(i) + ": HOST/" +
+                        (request == TensorTransfer::H2D ? "H2D" : "NONE") +
+                        " access grant does not cover callable direction " +
+                        (declared ? arg_direction_name(direction) : "None")
+                    );
+                }
+            }
             if (visit_host && (kind == BackendKind::POSIX_SHM || kind == BackendKind::SHARED_FD_SLICE))
                 visit_host(rank, i, view.buffer);
         }

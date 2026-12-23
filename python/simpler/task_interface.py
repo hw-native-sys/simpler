@@ -132,7 +132,7 @@ from _task_interface import (
     scalar_to_uint64 as _native_scalar_to_uint64,
 )
 
-from .buffer import AccessMode, AddressSpace, Buffer, ImportContext, ImportRegistry, Tensor, TensorTransfer
+from .buffer import AddressSpace, Buffer, ImportContext, ImportRegistry, Tensor, TensorTransfer
 from .comm_domain import CommDomainRef, normalize_workspace_engines, seal_host_mappings
 from .comm_endpoints import DEVICE_AICPU
 
@@ -144,14 +144,7 @@ def _validate_host_control_access(target: ChipCallable | None, args: TaskArgs) -
     for i in args._host_control_slots():
         buffer = args.tensor(i).buffer
         direction = target.sig(i) if target is not None and i < target.sig_count else None
-        needed = {
-            ArgDirection.IN: AccessMode.READ,
-            ArgDirection.OUT: AccessMode.WRITE,
-            ArgDirection.INOUT: AccessMode.READWRITE,
-        }.get(direction)
-        # Wire TaskArgs do not carry dependency tags. The callable signature governs
-        # actual host reads/writes, so a weaker caller tag cannot widen the grant.
-        if needed is None or buffer.access not in (needed, AccessMode.READWRITE):
+        if direction is None or not _ti_module._host_access_permits(buffer.access, direction):
             raise ValueError(
                 f"argument {i}: HOST/{args.transfer(i).name} access grant does not cover callable direction {direction}"
             )

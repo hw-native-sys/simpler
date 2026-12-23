@@ -7,11 +7,11 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Upload one device-resident weight on L3 and use it in two kernel calls.
+"""Reuse a device weight across L3 runs with a changing Host input.
 
 Select the allocator for child 0 with ``worker.device_memory(worker_id=0)``.
 Allocate the weight buffer once, copy in its contents, and pass a Tensor view
-to both kernel submissions. Release the buffer after the run completes.
+to both kernel submissions in each run. Release it after the last run.
 
 Reuses the kernels from ``examples/a2a3/tensormap_and_ringbuffer/vector_example/``
 (``f = (a + w + 1) * (a + w + 2) + (a + w)``) — only a2a3 kernels exist for
@@ -138,13 +138,7 @@ def run(platform: str, device_id: int, *, l2_transport: str | None = None) -> in
         w = _view(w_src)
         f1 = _view(f1_h)
         f2 = _view(f2_h)
-        a.fill_(2.0)
         w.fill_(3.0)
-        f1.zero_()
-        f2.zero_()
-        s = a + w
-        expected = (s + 1) * (s + 2) + s
-
         memory = worker.device_memory(worker_id=0)
         w_h = memory.malloc(NBYTES)
         worker.copy_to(w_h, w_src)
@@ -157,18 +151,22 @@ def run(platform: str, device_id: int, *, l2_transport: str | None = None) -> in
                 ta.add_tensor(Tensor(out_h, shapes=(SIZE,), dtype=f32), TensorArgType.OUTPUT_EXISTING)
                 orch.submit_next_level(chip_handle, ta, cfg, worker=0)
 
-        print("[child_memory] running two kernels with one device weight...")
         entry = worker.register(orch_fn, kind="orch")
-        worker.run(entry, args=None, config=CallConfig())
-        memory.free(w_h)
+        for value in (7.0, 9.0):
+            # run() waits for both consumers before we reuse the same Host storage.
+            a.fill_(value)
+            f1.zero_()
+            f2.zero_()
+            worker.run(entry, args=None, config=CallConfig())
 
-        # --- 3. Verify — both outputs must equal the same golden, and they must agree with each other
-        # (proves the second invocation read the same weight, not freed/garbage memory).
-        for tag, got in (("f1", f1), ("f2", f2)):
-            max_diff = float(torch.max(torch.abs(got - expected)))
-            print(f"[child_memory] {tag}: max |got - expected| = {max_diff:.3e}")
-            assert torch.allclose(got, expected, rtol=1e-5, atol=1e-5), f"{tag} mismatch"
-        assert torch.equal(f1, f2), "f1 and f2 diverged — weight buffer was not preserved"
+            s = a + w
+            expected = (s + 1) * (s + 2) + s
+            for tag, got in (("f1", f1), ("f2", f2)):
+                max_diff = float(torch.max(torch.abs(got - expected)))
+                print(f"[child_memory] input={value} {tag}: max |got - expected| = {max_diff:.3e}")
+                assert torch.allclose(got, expected, rtol=1e-5, atol=1e-5), f"{tag} mismatch"
+            assert torch.equal(f1, f2), "f1 and f2 diverged — weight buffer was not preserved"
+        memory.free(w_h)
         print("[child_memory] golden + cross-invocation checks PASSED")
     finally:
         a = w = f1 = f2 = got = None  # drop views before close unlinks the shm

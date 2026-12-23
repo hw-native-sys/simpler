@@ -72,8 +72,8 @@ def _fake_orchestrator(w: Worker, monkeypatch: pytest.MonkeyPatch) -> Orchestrat
         # and a NEXT_LEVEL submit a LOCAL_CHIP one, so a fake that answered NEXT_LEVEL/LOCAL_CHIP
         # for both would let a SUB test pass over an impossible dispatch contract.
         if kind.startswith("orch.submit_sub"):
-            return (b"d" * 32, "SUB", "LOCAL_PYTHON", ())
-        return (b"d" * 32, "NEXT_LEVEL", "LOCAL_CHIP", (0,))
+            return (b"d" * 32, "SUB", "LOCAL_PYTHON", (), None)
+        return (b"d" * 32, "NEXT_LEVEL", "LOCAL_CHIP", (0,), None)
 
     monkeypatch.setattr(orch_mod, "_require_handle", _fake_require_handle)
     return Orchestrator(MagicMock(), w)
@@ -165,6 +165,53 @@ class TestTouchedIdentityTracking:
         finally:
             buf_a.close()
             buf_b.close()
+
+    @pytest.mark.parametrize(
+        ("submission", "direction", "access", "accepted"),
+        [
+            ("single", ArgDirection.INOUT, AccessMode.READ, False),
+            ("group", ArgDirection.INOUT, AccessMode.READ, False),
+            ("spmd", ArgDirection.INOUT, AccessMode.READ, False),
+            ("spmd", ArgDirection.INOUT, AccessMode.READWRITE, True),
+            ("spmd", ArgDirection.IN, AccessMode.READ, True),
+        ],
+    )
+    def test_chip_checks_host_grants_before_dispatch(self, submission, direction, access, accepted):
+        from simpler import WorkerSpec  # noqa: PLC0415
+
+        spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)])
+        with Worker(spec, platform="a2a3sim", transport="mailbox") as worker:
+            chip = ChipCallable.build(signature=[direction], func_name="update", binary=b"x", children=[])
+            handle = worker.register(chip)
+            native = MagicMock()
+            orch = Orchestrator(native, worker)
+            worker._chip_shms = [object(), object()]
+            worker._building_run_resources = _RunResources()
+            first = create_host_shared_buffer(64, _OID, buffer_id=1)
+            second = create_host_shared_buffer(64, _OID, buffer_id=2)
+            try:
+                second.access = access
+                if accepted:
+                    orch.submit_next_level_group(handle, _group_args(first, second, template=True), workers=[0, 1])
+                    native.submit_local_spmd.assert_called_once()
+                    assert worker._building_run_resources.touched_identities == {first.identity, second.identity}
+                    return
+                prefix = "rank 1, worker 1, " if submission == "spmd" else ""
+                with pytest.raises(ValueError, match=prefix + "argument 0.*HOST/H2D.*grant"):
+                    if submission == "single":
+                        orch.submit_next_level(handle, _buffer_args(second), worker=1)
+                    else:
+                        args = _group_args(first, second, template=submission == "spmd")
+                        orch.submit_next_level_group(handle, args, workers=[0, 1])
+                native.submit_next_level.assert_not_called()
+                native.submit_next_level_group.assert_not_called()
+                native.submit_local_spmd.assert_not_called()
+                assert not worker._building_run_resources.touched_identities
+            finally:
+                worker._chip_shms = []
+                worker._building_run_resources = None
+                first.close()
+                second.close()
 
     def test_spmd_tracks_shared_and_per_rank_backings_after_all_members_validate(self, monkeypatch):
         w = _l3()
