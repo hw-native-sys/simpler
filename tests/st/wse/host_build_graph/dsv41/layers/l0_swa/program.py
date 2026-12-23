@@ -502,14 +502,18 @@ def complete(binding, run, *, registrations=(), retry_timeout=False):
     except TimeoutError:
         if not retry_timeout or run.finalized:
             raise
-        run.wait()
+        run.wait(timeout=1200)
     binding.calls.completed = (*binding.calls.completed, run)
     binding.calls.retire(*registrations)
     return run
 
 
 def stage_config(binding, name):
-    config = binding.config
+    # Native CallConfig exposes writable properties but has no Python copy constructor.
+    config = CallConfig()
+    for attribute, prop in vars(CallConfig).items():
+        if isinstance(prop, property) and prop.fset is not None:
+            setattr(config, attribute, getattr(binding.config, attribute))
     if binding.capture_prefix:
         config.output_prefix = binding.capture_prefix if name is None else f"{binding.capture_prefix}-{name}"
     return config

@@ -10,6 +10,8 @@
 """Build the L2 C2 decode layer and issue one native four-Device invocation."""
 
 import logging
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from simpler.task_interface import ChipCallable
@@ -42,7 +44,7 @@ from .kernels.orchestration.backbone import prepare_front, prepare_tail
 from .kernels.orchestration.deploy import MIB
 from .kernels.orchestration.publication import resident_outputs
 
-__all__ = ["build", "deploy", "resident_outputs"]
+__all__ = ["build", "prepare", "deploy", "resident_outputs"]
 
 _LOG = logging.getLogger(__name__)
 
@@ -150,6 +152,8 @@ def _abort_updates(binding, cache, run, error):
         confirmed = True
     try:
         cache_producers.finish_updates(cache, run, error=error, confirmed=confirmed)
+        if confirmed and cache.phase == "aborted":
+            cache.sources.release()
     except BaseException:
         binding.calls.quarantined = True
         fixed_global_regions.quarantine(binding.worker)
@@ -190,26 +194,49 @@ def _execute(binding, prepared, handle, *, config=None):
     return run
 
 
-def _prepare_and_run(binding, inputs, placement):
+@dataclass
+class Replay:
+    """One registered layer with fixed inputs, valid inside prepare()."""
+
+    binding: object
+    prepared: edge.PreparedLayer
+    handle: object
+
+    def launch(self, *, config=None):
+        return _execute(self.binding, self.prepared, self.handle, config=config)
+
+    def close(self):
+        """Retire the registration and retain successful outputs for a successor."""
+        if self.prepared.completed:
+            return
+        if self.prepared.submitted is None:
+            self.binding.calls.rollback(self.binding)
+            return
+        self.binding.calls.retire(self.handle)
+        self.prepared.finish(self.binding)
+
+
+def _register(binding, inputs, placement):
     worker = binding.worker
     sources = edge.reserve_sources(binding, inputs, require_die(worker, binding.device_ids))
     with SramBinding(worker) as batch:
         binding.batch = batch
         batch.callback(sources.release)
         prepared = _prepare(binding, inputs, sources, placement)
-        binding.layer_program = _compile(binding)
-        handle = worker.register(binding.layer_program)
-        binding.calls.batch_registration(batch, handle)
-        prepared.handle = handle
-        binding.bindings.require_live(batch, prepared.tasks)
+        registration = ExitStack()
+        batch.callback(registration.close)
+    binding.layer_program = _compile(binding)
+    handle = worker.register(binding.layer_program)
+    binding.calls.batch_registration(registration, handle)
+    prepared.handle = handle
+    binding.bindings.require_live(batch, prepared.tasks)
     cache_producers.publish_static(prepared.producer.cache)
     prepared.producer.published()
-    _execute(binding, prepared, handle)
-    binding.calls.retire(handle)
-    prepared.finish(binding)
+    return Replay(binding, prepared, handle)
 
 
-def deploy(
+@contextmanager
+def prepare(
     worker,
     inputs,
     *,
@@ -221,6 +248,11 @@ def deploy(
     stage_placements=None,
     pto_isa_root=None,
 ):
+    """Yield a session for repeated launch() calls on the same operands.
+
+    Leaving the context closes the registration. A successful session retains
+    its final outputs in session.binding for the next layer.
+    """
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
     options = inputs["options"]
     if len(inputs["index"]["history"][-2]):
@@ -241,5 +273,13 @@ def deploy(
     )
     binding.layer_contract = dict(index_cache_basis=indexer_qw.index_cache_basis(options))
     with deployment(binding):
-        _prepare_and_run(binding, inputs, placement)
-        return binding
+        replay = _register(binding, inputs, placement)
+        yield replay
+        replay.close()
+
+
+def deploy(worker, inputs, **options):
+    """Run once and return the resident outputs."""
+    with prepare(worker, inputs, **options) as replay:
+        replay.launch()
+        return replay.binding

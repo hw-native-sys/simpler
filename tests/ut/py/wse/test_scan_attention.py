@@ -735,7 +735,9 @@ def _layer_capture(child=0, active=2, query_kernel=17) -> tuple[dict, dict, dict
     ]
     if child == 0:
         orders[132] = dense[:8]
-        edges.extend([(61, 132), (132, 131), (132, 138)])
+        edges.extend([(61, 132), ("post", 132), (132, 138)])
+        if not set(orders[132]) <= set(orders["post"]):
+            edges.append((221, 132))
     else:
         edges.append((61, 138))
     if active < 30:
@@ -801,6 +803,15 @@ def test_layer_rejects_branch_serialization_and_cycles(source, target, kind):
     layer["edges"].append(dict(pred=ids[source], succ=ids[target], source=kind))
     message = "contains a cycle" if source in (244, 101) else "unexpected ancestor path"
     with pytest.raises(AssertionError, match=message):
+        assert_layer_graph(layer, 0, 2)
+
+
+def test_key_does_not_delay_index_weights():
+    layer, ids, _ = _layer_capture()
+    for source in (221, "post"):
+        layer["edges"].remove(_link(layer, ids, source, 132))
+    layer["edges"].append(dict(pred=ids[132], succ=ids[131], source="explicit"))
+    with pytest.raises(AssertionError, match="Key blocks Index Weights"):
         assert_layer_graph(layer, 0, 2)
 
 

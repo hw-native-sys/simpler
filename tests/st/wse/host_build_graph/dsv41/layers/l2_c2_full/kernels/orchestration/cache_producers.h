@@ -16,16 +16,16 @@
 #include "bindings.h"
 
 namespace dsv41::l2_c2_full {
-struct CacheReady {
-    orchestration::Tasks main, state, index;
-};
+inline orchestration::Tasks
+deploy_compress(orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &norm) {
+    return c2_compressor::deploy(graph, args, norm);
+}
 
-inline CacheReady
-deploy_cache(orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &norm) {
-    auto c2 = l2_bindings::c2_compress(root);
-    const auto compressed = c2_compressor::deploy(graph, c2->value, norm);
-    if (c2->value.scalar<unsigned>(0) != 0) return {compressed, compressed, compressed};
+inline orchestration::Tasks deploy_key(
+    orchestration::Composition &graph, const ChipTaskArgs &root, unsigned child, const orchestration::Tasks &compressed
+) {
+    if (child != 0) return compressed;
     auto key = l2_bindings::k_project(root);
-    return {compressed, compressed, k::deploy(graph, key->value, compressed)};
+    return k::deploy(graph, key->value, compressed);
 }
 }  // namespace dsv41::l2_c2_full

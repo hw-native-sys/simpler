@@ -55,7 +55,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     const auto kv = graph.call(qkv->value, window_qkv::deploy_kv, delivered);
     const auto updated = graph.call(cache->value, window_cache::deploy_prepare, kv);
 
-    const auto stored = l2_c2_full::deploy_cache(graph, root, norm);
+    auto c2 = l2_bindings::c2_compress(root);
+    const auto compressed = l2_c2_full::deploy_compress(graph, c2->value, norm);
     auto idx_weights = l2_bindings::idx_weights(root);
     const auto weights = index_qw::deploy_weights(graph, idx_weights->value, norm);
     const auto projected = graph.call(hc->value, hc_qa::deploy_projection, delivered);
@@ -70,8 +71,10 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     const auto window = graph.call(cache->value, window_cache::deploy_replicas, updated);
     auto idx_post = l2_bindings::idx_post(root);
     const auto post = index_qw::deploy_post(graph, idx_post->value, qb, weights, visible);
+    // Only Scan consumes the key. Its eight Cores are shared with the dense Query path.
+    const auto key = l2_c2_full::deploy_key(graph, root, c2->value.scalar<unsigned>(0), compressed);
     const auto attention =
-        l2_c2_full::deploy_scan_attention(graph, root, joined(stored.index, post), joined(visible, window));
+        l2_c2_full::deploy_scan_attention(graph, root, query->value, joined(key, post), joined(visible, window));
 
     auto input = l2_bindings::wo_input(root);
     auto wo = l2_bindings::wo(root);
