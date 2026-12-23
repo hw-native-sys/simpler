@@ -694,18 +694,134 @@ TEST(AsyncProtocol, SdmaRecordsFollowThePostResult) {
     EXPECT_EQ(writer.publish_count, 1);
 }
 
-TEST(AsyncProtocol, SdmaTputCompletesSynchronously) {
+TEST(AsyncProtocol, SdmaGetAndExplicitAsyncPostReserveBeforePosting) {
+    namespace sdma = simpler::comm::async::sdma;
+    uint8_t workspace{};
+    // The completion policy only describes TPUT. A GET remains queued
+    // even when the request carries the default synchronous PUT policy.
+    auto get = sdma::tget(Transfer{}, Transfer{}, Scratch{}, &workspace);
+    get.tput_completion = sdma::TputCompletion::SYNCHRONOUS;
+    const auto put = sdma::tput(Transfer{}, Transfer{}, Scratch{}, &workspace, 0, sdma::TputCompletion::ASYNC_POST);
+
+    for (const auto &request : {get, put}) {
+        SCOPED_TRACE(static_cast<int>(request.operation));
+        g_sdma.reset();
+        CountingWriter writer;
+        writer.capacity = 0;
+        const auto result = sdma::submit_request(writer, request);
+        EXPECT_EQ(result.state, SubmitState::REJECTED);
+        EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+        EXPECT_EQ(result.submitted_count, 0u);
+        EXPECT_EQ(result.registered_count, 0u);
+        EXPECT_EQ(writer.fail_count, 1);
+        EXPECT_EQ(writer.publish_count, 1);
+        EXPECT_TRUE(writer.tokens.empty());
+        EXPECT_EQ(g_sdma.steps, (std::vector<std::string>{"reserve"}));
+    }
+}
+
+TEST(AsyncProtocol, SdmaExplicitAsyncPostRejectsMockZeroHandleAfterPosting) {
+    // The explicit policy expects a queued event even when PTO returns the synchronous MTE result.
+    namespace sdma = simpler::comm::async::sdma;
     g_sdma.reset();
+    uint8_t workspace{};
+    const auto put = sdma::tput(Transfer{}, Transfer{}, Scratch{}, &workspace, 0, sdma::TputCompletion::ASYNC_POST);
     CountingWriter writer;
-    const auto synchronous = submit_tput(writer, 4);
-    EXPECT_EQ(synchronous.state, SubmitState::COMPLETED_SYNCHRONOUSLY);
-    EXPECT_EQ(synchronous.submitted_count, 1u);
-    EXPECT_EQ(synchronous.registered_count, 0u);
-    EXPECT_EQ(writer.fail_count, 0);
+    writer.capacity = 1;
+    const auto result = sdma::submit_request(writer, put);
+    EXPECT_EQ(result.state, SubmitState::REJECTED);
+    EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(result.submitted_count, 1u);
+    EXPECT_EQ(result.registered_count, 0u);
+    EXPECT_EQ(writer.fail_count, 1);
     EXPECT_EQ(writer.publish_count, 1);
     EXPECT_TRUE(writer.tokens.empty());
-    EXPECT_EQ(g_sdma.steps, (std::vector<std::string>{"post"}));
+    EXPECT_EQ(g_sdma.steps, (std::vector<std::string>{"reserve", "post"}));
+}
 
+TEST(AsyncProtocol, SdmaMockTputHandleCountsThePostOnLateReservationFailure) {
+    g_sdma.reset();
+    g_sdma.handle = 8;
+    CountingWriter writer;
+    writer.capacity = 0;
+    writer.tokens.push_back(simpler::comm::async::sdma::post_done_token(0x2000, 7));
+    const auto result = submit_tput(writer, 4);
+    EXPECT_EQ(result.state, SubmitState::REJECTED);
+    EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+    EXPECT_EQ(result.submitted_count, 1u);
+    EXPECT_EQ(result.registered_count, 0u);
+    ASSERT_EQ(writer.tokens.size(), 1u);
+    EXPECT_EQ(writer.tokens[0].addr, 0x2000u);
+    EXPECT_EQ(writer.tokens[0].backend_cookie, 7u);
+    EXPECT_EQ(writer.fail_count, 1);
+    EXPECT_EQ(writer.publish_count, 1);
+    EXPECT_EQ(g_sdma.steps, (std::vector<std::string>{"post", "reserve"}));
+}
+
+TEST(AsyncProtocol, SdmaMockFailedTputKeepsExportedRecords) {
+    g_sdma.reset();
+    g_sdma.post_failed = true;
+    g_sdma.handle = 8;
+    g_sdma.record_count = 1;
+    g_sdma.record_addr = reinterpret_cast<int *>(0x1000);
+    g_sdma.record_expected = 3;
+    CountingWriter writer;
+    const auto result = submit_tput(writer, 4);
+    EXPECT_EQ(result.state, SubmitState::PARTIAL_FAILURE);
+    EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(result.submitted_count, 1u);
+    EXPECT_EQ(result.registered_count, 1u);
+    ASSERT_EQ(writer.tokens.size(), 1u);
+    EXPECT_EQ(writer.tokens[0].addr, 0x1000u);
+    EXPECT_EQ(writer.tokens[0].backend_cookie, 3u);
+    EXPECT_EQ(writer.fail_count, 1);
+    EXPECT_EQ(writer.publish_count, 1);
+    EXPECT_EQ(g_sdma.steps, (std::vector<std::string>{"post", "reserve"}));
+}
+
+TEST(AsyncProtocol, SdmaCallerSessionChecksWorkspaceBeforeEmptyTransfer) {
+    namespace sdma = simpler::comm::async::sdma;
+    g_sdma.reset();
+    uint8_t workspace{}, other{};
+    pto::comm::AsyncSession session{};
+    session.valid = 1;
+    session.contextGm = &workspace;
+    session.cfg.sdma.queueNum = 1;
+    auto request = sdma::tget(Transfer{}, Transfer{0}, Scratch{}, &other);
+    CountingWriter wrong;
+    const auto rejected = sdma::submit_request(wrong, request, session);
+    EXPECT_EQ(rejected.state, SubmitState::REJECTED);
+    EXPECT_EQ(rejected.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(wrong.publish_count, 1);
+
+    request.workspace = &workspace;
+    CountingWriter empty;
+    const auto completed = sdma::submit_request(empty, request, session);
+    EXPECT_EQ(completed.state, SubmitState::COMPLETED_SYNCHRONOUSLY);
+    EXPECT_EQ(completed.submitted_count, 0u);
+    EXPECT_EQ(empty.publish_count, 1);
+    EXPECT_TRUE(g_sdma.steps.empty());
+}
+
+TEST(AsyncProtocol, SdmaDefaultTputCompletesSynchronouslyWithoutReserving) {
+    for (const auto capacity : {0u, 1u}) {
+        SCOPED_TRACE(capacity);
+        g_sdma.reset();
+        CountingWriter writer;
+        writer.capacity = capacity;
+        const auto result = submit_tput(writer, 4);
+        EXPECT_EQ(result.state, SubmitState::COMPLETED_SYNCHRONOUSLY);
+        EXPECT_EQ(result.error_code, SIMPLER_ERROR_NONE);
+        EXPECT_EQ(result.submitted_count, 1u);
+        EXPECT_EQ(result.registered_count, 0u);
+        EXPECT_EQ(writer.fail_count, 0);
+        EXPECT_EQ(writer.publish_count, 1);
+        EXPECT_TRUE(writer.tokens.empty());
+        EXPECT_EQ(g_sdma.steps, (std::vector<std::string>{"post"}));
+    }
+}
+
+TEST(AsyncProtocol, SdmaMockTputRegistersUnexpectedHandle) {
     g_sdma.reset();
     g_sdma.handle = 8;
     g_sdma.record_count = 1;
@@ -714,6 +830,7 @@ TEST(AsyncProtocol, SdmaTputCompletesSynchronously) {
     CountingWriter recorded;
     const auto unexpected = submit_tput(recorded, 4);
     EXPECT_EQ(unexpected.state, SubmitState::ACCEPTED);
+    EXPECT_EQ(unexpected.submitted_count, 1u);
     EXPECT_EQ(unexpected.registered_count, 1u);
     ASSERT_EQ(recorded.tokens.size(), 1u);
     EXPECT_EQ(recorded.tokens[0].completion_type, static_cast<int32_t>(CompletionType::SDMA_EVENT_RECORD));
