@@ -631,9 +631,17 @@ Pure Tile arithmetic contributes no SRAM or GM accesses.
 For example, a row-major FP4 `TLOAD` with 32 rows, 128 columns and 68 B row
 stride reads 32 × 64 B. The four padding bytes after each row stay untouched.
 The raw record needs one descriptor even when the CPU implementation reads
-each packed byte twice. The client filters fixed-width application operands
-inside the transfer. Other instruction forms still pass through window checks
-to avoid double counting and preserve Runtime and sync observations.
+each packed byte twice.
+
+During capture, the client skips address calculations inside LINX vector
+and matrix helpers when their operands and fragment parents lie outside all
+WSE windows. The same fast path applies to transfers once the collector has
+validated their layout or active offsets. A per-PE guard remains in the
+instrumented code. A descriptor in Runtime Reserve, a transfer touching sync
+SRAM or an unrecognized operand keeps CPU observation active. Peer moves
+also keep address checks because the issuing PE cannot bound the peer's
+destination. Scalar accesses before and after a helper remain visible.
+
 The decoded data has a separate group per window and direction, joined by `pto_call`.
 
 | Field | Meaning |

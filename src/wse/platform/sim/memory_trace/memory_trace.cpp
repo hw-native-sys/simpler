@@ -111,6 +111,7 @@ struct TraceTls {
     Lane *lane;
     WordAccess *pending;
     Lane *dynamic_tile;
+    Lane *observed;
     uintptr_t start, last_chunk;
     uintptr_t payload_offset, payload_chunks;
 };
@@ -350,6 +351,7 @@ void begin_execution(void *wrap, void **data) {
     local.start = first - std::min(first, CHUNK_BYTES - 1);
     local.last_chunk = end > local.start ? (end - 1 - local.start) >> CHUNK_SHIFT : 0;
     local.lane = state;
+    local.observed = state;
     local.payload_chunks = 0;
     *data = state;
 }
@@ -390,6 +392,7 @@ void end_execution(void *wrap, void *data) {
         session->sync_records += state->sync_records;
         session->runtime_records += state->runtime_records;
     }
+    tls().observed = nullptr;
     tls().lane = nullptr;
     state->~Lane();
     dr_thread_free(drwrap_get_drcontext(wrap), state, sizeof(Lane));
@@ -586,6 +589,20 @@ void dma_complete(void *wrap, void **) {
     );
 }
 
+// No Tile instruction can replace a pending sync word. Only suspend a PE
+// after proving that its operands and descriptors are outside WSE storage.
+void tile_body(void *wrap, void **) {
+    auto &local = tls();
+    auto *who = local.lane;
+    if (!who || !who->in_kernel) return;
+    const auto first = arg(wrap, 0), last = arg(wrap, 1);
+    if (last == 0) {
+        local.observed = who;
+    } else if ((!who->tile.opcode || who->tile.semantic) && last > first && !find_window(*who, first, last - first)) {
+        local.observed = nullptr;
+    }
+}
+
 void register_kernel(void *wrap, void **) {
     auto *module = dr_lookup_module(reinterpret_cast<app_pc>(arg(wrap, 0)));
     if (!module) fail("registered PE kernel has no loaded module");
@@ -594,6 +611,8 @@ void register_kernel(void *wrap, void **) {
         auto *end = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, "wse_pto_end"));
         if (!begin || !end || !drwrap_wrap(begin, tile_begin, nullptr) || !drwrap_wrap(end, tile_end, nullptr))
             fail("cannot attach WSE Tile probes");
+        auto *body = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, "wse_pto_body"));
+        if (body && !drwrap_wrap(body, tile_body, nullptr)) fail("cannot attach WSE Tile body probe");
     }
     dr_free_module_data(module);
 }
@@ -905,8 +924,7 @@ reg_id_t scratch_register(opnd_t mem, reg_id_t reg) {
     return reg;
 }
 
-void guarded_call(void *ctx, instrlist_t *bb, instr_t *inst, uint offset, app_pc pc) {
-    const auto mem = pc ? fixed_operand(inst) : opnd_create_null();
+void guarded_call(void *ctx, instrlist_t *bb, instr_t *inst, uint offset, app_pc pc, opnd_t mem = opnd_create_null()) {
     auto *skip = INSTR_CREATE_label(ctx);
     auto *done = INSTR_CREATE_label(ctx);
     auto add = [&](instr_t *i) {
@@ -969,11 +987,15 @@ dr_emit_flags_t instrument(void *ctx, void *, instrlist_t *bb, instr_t *inst, bo
     if (!instr_is_app(inst) || instr_is_prefetch(inst) ||
         (!instr_reads_memory(inst) && !instr_writes_memory(inst) && instr_get_opcode(inst) != OP_dc_zva))
         return DR_EMIT_DEFAULT;
+    // PE stacks are private host memory. An indexed SP operand can still form a device address.
+    const auto mem = fixed_operand(inst);
+    if (!opnd_is_null(mem) && opnd_get_base(mem) == DR_REG_SP && opnd_get_index(mem) == DR_REG_NULL)
+        return DR_EMIT_DEFAULT;
     const auto observed = session->detail == TileDetail::TILE_ONLY && !session->sync ?
                               offsetof(TraceTls, dynamic_tile) :
-                              offsetof(TraceTls, lane);
-    guarded_call(ctx, bb, inst, tls_offset + observed, instr_get_app_pc(inst));
-    if (!session->sync) {
+                              offsetof(TraceTls, observed);
+    guarded_call(ctx, bb, inst, tls_offset + observed, instr_get_app_pc(inst), mem);
+    if (!session->sync || !scalar_transfer(inst, instr_writes_memory(inst))) {
         uint32_t bits;
         std::memcpy(&bits, instr_get_app_pc(inst), sizeof(bits));
         if (atomic_operation(inst, bits) == WordOp::NONE) return DR_EMIT_DEFAULT;
