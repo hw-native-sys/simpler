@@ -665,25 +665,23 @@ int create_scheduler_state(
         LOG_ERROR("A5 HBG AICore scheduler: invalid worker count %d for complete clusters", worker_count);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    simpler::percounter::OuterCalendarLookup lookup;
+    if (const int rc = lookup.acquire(*api, runtime->get_active_callable_id()); rc != 0) return rc;
     struct SchedulerStateScratch {
+        std::vector<int32_t> graph_shells;
         std::vector<int64_t> inline_completed_task_refs;
         std::vector<SchedulerTaskMetadata> task_metadata;
-        std::vector<uint32_t> fanin_seen;
-        uint32_t fanin_seen_base{0};
     };
     static simpler::percounter::BoundedScratchPool<SchedulerStateScratch> sched_scratch_pool;
     simpler::percounter::BoundedScratchLease<SchedulerStateScratch> sched_lease(sched_scratch_pool);
+    auto &shells = sched_lease.item->graph_shells;
+    shells.clear();
     auto &inline_completed_task_refs = sched_lease.item->inline_completed_task_refs;
     auto &task_metadata = sched_lease.item->task_metadata;
-    auto &fanin_seen = sched_lease.item->fanin_seen;
-    auto &fanin_seen_base = sched_lease.item->fanin_seen_base;
     inline_completed_task_refs.clear();
     task_metadata.resize(static_cast<size_t>(total_tasks));
-    const uint32_t run_seen_base =
-        simpler::percounter::advance_seen_epoch_base(fanin_seen, fanin_seen_base, static_cast<size_t>(total_tasks));
     uint64_t classified = 0;
     auto *storage_base = host_sm_handle.header->tasks.task_storage;
-    uint32_t *const fanin_seen_ptr = fanin_seen.data();
     // The progress byte is PENDING or COMPLETED throughout this walk, never
     // PUBLISHED: that value is stored only by the device dispatch path, which
     // has not run yet, and orch::prepare_task resets every claimed slot this
@@ -691,17 +689,9 @@ int create_scheduler_state(
     // future host-side publication would silently change what these tests mean.
     for (int64_t task_ref = 0; task_ref < total_tasks; ++task_ref) {
         if (task_ref + 4 < total_tasks) __builtin_prefetch(&storage_base[task_ref + 4], 0, 3);
-        if (task_ref + 2 < total_tasks && storage_base[task_ref + 2].payload.fanin_count > 0) {
-            __builtin_prefetch(storage_base[task_ref + 2].payload.fanin_data(), 0, 3);
-        }
         auto &storage = storage_base[task_ref];
         ChipTaskSlotState &slot = storage.slot;
         const size_t t_idx = static_cast<size_t>(task_ref);
-        if (slot.task_kind == TaskKind::GRAPH) {
-            task_metadata[t_idx] = SchedulerTaskMetadata{};
-            ++classified;
-            continue;
-        }
         const TaskDescriptor &task = storage.task;
         const TaskPayload &payload = storage.payload;
         bool inline_dispatch_task = false;
@@ -710,17 +700,12 @@ int create_scheduler_state(
             LOG_ERROR("A5 HBG calendar: invalid task or fanin count at ref=%" PRId64, task_ref);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        const auto *fanins = payload.fanin_data();
-        const uint32_t seen_epoch = run_seen_base + static_cast<uint32_t>(task_ref) + 1U;
-        for (int32_t i = 0; i < payload.fanin_count; ++i) {
-            const int32_t dep = fanins[i];
-            if (__builtin_expect(
-                    dep < 0 || dep >= task_ref || fanin_seen_ptr[static_cast<size_t>(dep)] == seen_epoch, 0
-                )) {
-                LOG_ERROR("A5 HBG calendar: invalid fanin at task ref=%" PRId64, task_ref);
-                return PTO_RUNTIME_ERR_INTERNAL;
-            }
-            fanin_seen_ptr[static_cast<size_t>(dep)] = seen_epoch;
+        if (slot.task_kind == TaskKind::GRAPH) {
+            if (!classified) lookup.select();
+            task_metadata[t_idx] = SchedulerTaskMetadata{};
+            shells.push_back(static_cast<int32_t>(task_ref));
+            ++classified;
+            continue;
         }
         LaneMask active_mask = slot.active_mask;
         if (slot.active_mask.is_empty()) {
@@ -763,12 +748,16 @@ int create_scheduler_state(
             LOG_ERROR("A5 HBG AICore scheduler: task ref=%" PRId64 " has inconsistent shape/state", task_ref);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
+        if (!classified) lookup.select();
+        // The cached path resolves and checks the registered address in the
+        // ordinary argument binder. Cold plans must validate it before publication.
+        const bool verify_registration = !lookup.plan || lookup.dfx;
         for (uint32_t subtask_slot = 0; subtask_slot < 3; ++subtask_slot) {
             const bool enabled = slot.active_mask.has(static_cast<SubtaskSlot>(subtask_slot));
             const int32_t kernel_id = task.kernel_id[subtask_slot];
             if ((!enabled && kernel_id != INVALID_KERNEL_ID) ||
-                (enabled &&
-                 (kernel_id < 0 || kernel_id >= CHIP_MAX_FUNC_ID || runtime->get_function_bin_addr(kernel_id) == 0))) {
+                (enabled && (kernel_id < 0 || kernel_id >= CHIP_MAX_FUNC_ID ||
+                             (verify_registration && runtime->get_function_bin_addr(kernel_id) == 0)))) {
                 LOG_ERROR(
                     "A5 HBG AICore scheduler: task ref=%" PRId64 " kernel id %d has no registered callable", task_ref,
                     kernel_id
@@ -789,6 +778,15 @@ int create_scheduler_state(
             LOG_ERROR("A5 HBG AICore scheduler: sync-start task ref=%" PRId64 " must have block_num > 1", task_ref);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
+        if (!plan.launch_image && !inline_dispatch_task && (payload.tensor_count || payload.scalar_count)) {
+            const auto tensors = static_cast<uint32_t>(payload.tensor_count);
+            if (tensors > MAX_TENSOR_ARGS) return PTO_RUNTIME_ERR_INTERNAL;
+            const auto bytes = (simpler::percounter::CALENDAR_DISPATCH_REPLICAS - 1) *
+                               simpler::percounter::calendar_argument_copy_bytes(tensors);
+            if (bytes > UINT64_MAX - lookup.argument_bytes) return PTO_RUNTIME_ERR_INTERNAL;
+            lookup.argument_bytes += bytes;
+        }
+        lookup.check_task(t_idx, slot, inline_dispatch_task ? 1u : expected_subtasks);
         SchedulerTaskMetadata &metadata = task_metadata[t_idx];
         for (uint32_t subtask_slot = 0; subtask_slot < 3; ++subtask_slot) {
             metadata.kernel_ids[subtask_slot] = static_cast<uint16_t>(task.kernel_id[subtask_slot]);
@@ -801,8 +799,9 @@ int create_scheduler_state(
 
     if (classified + inline_completed_task_refs.size() != static_cast<uint64_t>(total_tasks))
         return PTO_RUNTIME_ERR_INTERNAL;
+    if (!classified && lookup.dfx) lookup.select();
     return simpler::percounter::publish_calendar_state(
-        runtime, api, host_sm_handle, plan, task_metadata, inline_completed_task_refs, heap
+        runtime, api, host_sm_handle, plan, task_metadata, inline_completed_task_refs, shells, lookup, heap
     );
 }
 

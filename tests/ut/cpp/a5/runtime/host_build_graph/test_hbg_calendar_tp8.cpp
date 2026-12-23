@@ -35,7 +35,7 @@ constexpr uint32_t clusters = 32;
 constexpr uint32_t tasks = 1159;
 constexpr uint32_t rows = 37410;
 constexpr uint32_t notifications = 646;
-using range_calendar_detail::PreparedOrdinaryCalendar;
+using range_calendar_detail::CalendarProtocol;
 
 struct Exchange {
     enum class Kind { Mesh, Engram, Head };
@@ -189,7 +189,7 @@ struct LocalEvents {
 
 uint32_t excluding(uint32_t rank, uint32_t peer) { return peer - (peer > rank); }
 
-void trace(const Capture &capture, const PreparedOrdinaryCalendar &table, uint32_t rank, Replay &result) {
+void trace(const Capture &capture, const CalendarProtocol &table, uint32_t rank, Replay &result) {
     const auto &layout = table.layout;
     const auto &waits = layout.barrier_waits;
     const auto &schedule = layout.barrier_schedule;
@@ -339,8 +339,8 @@ void replay_choices(bool first, bool second, bool anchors = false) {
         phase.tasks, clusters, {}, baseline.get(), {.stable_mix_blocks = true, .record_batches = true}
     ));
     ASSERT_EQ(baseline->rows.size(), rows);
-    auto prepared = std::make_shared<PreparedOrdinaryCalendar>();
-    ASSERT_TRUE(prepare_ordinary_calendar(phase, *baseline, clusters, *prepared));
+    auto prepared = std::make_shared<CalendarProtocol>();
+    ASSERT_TRUE(prepare_calendar_protocol(phase, *baseline, clusters, *prepared));
     baseline->prepared = prepared;
     capture.check_waits(*baseline);
 
@@ -373,8 +373,8 @@ void replay_choices(bool first, bool second, bool anchors = false) {
         ASSERT_EQ(injected, rank == 2);
         PhaseOptimizationResult result;
         ASSERT_TRUE(optimize_sampled_phase(
-            phase, clusters, baseline, costs, &records, true, calendar_plan_id(*baseline),
-            std::chrono::steady_clock::now(), &result
+            phase, clusters, baseline, costs, &records, calendar_plan_id(*baseline), std::chrono::steady_clock::now(),
+            &result
         ));
         ASSERT_TRUE(result.selected && result.selected->prepared);
         layouts.insert(calendar_plan_id(*result.selected));

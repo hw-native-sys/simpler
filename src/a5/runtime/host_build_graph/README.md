@@ -2,8 +2,9 @@
 
 The Host places each kernel block and role on an AICore and builds a Calendar
 for each physical lane. A lane executes its rows in order. Ordinary tasks and
-Graph invocations can appear in the same submission. The Host partitions the
-outer DAG into phases and inserts `SyncAll` control rows at Graph boundaries.
+Graph invocations can appear in the same submission. The Host compiles the
+outer DAG into ordinary lane rows and Graph slots. The slots determine where
+all lanes execute `SyncAll`.
 
 ## Resource dependencies
 
@@ -50,27 +51,27 @@ scheduler has no knowledge of peer ranks or message order.
 | SoC SRAM | Run-wide START and EXIT, logical DONE counts, defer indicators, and Graph-run progress credits. |
 | SPR | Fallback per-core quiescence acknowledgement through each core's `COND` nonce on non-calendar runs or TMR. |
 
-Several invocations can share a Graph's read-only source rows. All phases in an
-image share one dispatch replica stride so the Host supplies only the compact
-source image (embedding pre-resolved startup row prefixes up to the first
-post-START Graph entry boundary using replica-zero offsets), while each lane
-selects its reader-group replica at entry. Only inter-phase transitions carry
-`SyncAll` control rows: an initial Graph at Phase 0 is materialized before START
-without a pre-entry barrier, and a final Graph phase settles unobserved deferred
-records at lane exit without a trailing barrier. Non-leader AICPU threads
-overlap notification counter reset, per-cluster readiness reset, startup-prefix
-staging and any Phase-0 Graph materialization with leader handshake setup and
-topology configuration; once the startup prefix and any Phase-0 Graph are ready,
-the leader publishes START immediately. AICPU threads continue assembling lane
-segments and preparing later Graphs concurrently with AICore execution.
+A single `CalendarHeader` describes the calendar. Each ordinary span or
+Graph invocation has one `CalendarSpanRecord`. Invocations of the same
+Graph plan share its immutable rows and one `CalendarLaneSlice` per worker.
+The AICPU reads each slice as it assembles the lane, including the startup
+prefix. Each lane selects its dispatch replica at entry using the common stride.
+
+Adjacent spans share one `SyncAll` control row. A leading Graph needs no
+entry barrier. A final Graph settles outstanding deferred completions at
+lane exit. During the handshake, AICPU workers reset notifications and
+readiness, assemble the initial rows and prepare any leading Graph. The
+last successful partition records the completed cut. The leader publishes
+START once the startup rows and any leading Graph are ready. AICPU workers
+resume from each lane's span and row cursors while AICore executes.
 
 One cursor assigns invocations in calendar order across handshake, startup and
 execution. Each owner materializes every task and binds every dispatch replica
 before claiming another invocation. Preparation may finish out of order.
 A cluster sees only the continuous prefix for which both the Graphs and the
-required lane segments are ready. A startup prefix embedded by the Host counts
-as ready for publication. The leader waits for all partitions to finish copying
-it before issuing `START`. Each physical cluster polls its own 128-byte
+required lane segments are ready. The first Graph can finish binding
+during lane assembly, but its readiness still depends on the completed
+startup cut. Each physical cluster polls its own 128-byte
 Graph-ready sector at a Graph-entry `SyncAll` before entering the invocation's
 rows. A lane checks each business row's dependencies and calls the
 bound kernel with its block index and block count.
@@ -144,8 +145,8 @@ Graph invocations in cold and trained calendars. Use DAG edges for local
 dependencies. A synchronous task can need an anchor even when `may_defer`
 is false.
 
-Each phase uses the same placement, completion barrier, and input wait
-planning as a single-phase calendar. The Host folds dependency-only Graph
+During construction each local DAG uses the same placement, completion barrier,
+and input wait planning as an ordinary calendar. The Host folds dependency-only Graph
 rows when the phase can carry their dependencies directly.
 
 While the release is pending, the lane can bind the next window in
@@ -261,6 +262,28 @@ After its output fence, a producer publishes its completion credit or registers 
 work. Consumers use the counted dependency to enter the kernel. Deferred work contributes
 its credit after settlement. MIX rendezvous, ordered group barriers and cluster-local
 input sharing use their own synchronization paths.
+
+The planner links counted producers only through true completion dependencies.
+Each local chain records cumulative credits, task boundaries and sticky defer
+bits. The Host checks the maximum chain width and the sum of the largest local
+demands. When a 24-bit count or eight defer bits could saturate, admission
+also checks the limiting quota in batches and splits only at task boundaries.
+Fan-in groups and the run-wide Graph progress word have separate reservations.
+
+At launch, the leading ordinary rows have zero prefixes. Each AICPU thread
+advances its private cursor over skipped ranges using their chain summaries.
+It relocates the claimed Graph and the ordinary rows through the next Graph
+entry, including exit waits and inline waits on all replicas. The producer
+and all its observers use the same physical slot and adjusted target.
+`SyncAll` orders reuse without clearing credits or sticky bits. A new launch
+resets every cursor. With profiling enabled, Graph materialization records
+three elapsed device-counter durations within the materialization interval.
+`prefix_ticks` covers prefix setup and skipped ranges after counter clearing.
+`completion_relocate_ticks` covers the current Graph's chain bases, split-chain
+members when needed, and the following ordinary ranges. `task_bind_ticks`
+covers the Graph task loop and exit waits, including the per-task completion
+targets, dispatches and argument copies. The interval also includes setup,
+counter clearing and GraphExecution materialization outside these durations.
 
 ## SoC SRAM capacity
 
@@ -497,7 +520,10 @@ local release before each probe.
 An AIV task qualifies for exclusive observation only when each vector
 worker it uses has a single deferred execution row in the phase. A second
 row disqualifies both tasks, even when ordered by a wait or barrier.
-A phase exit drains deferred sinks before SyncAll.
+A phase exit drains deferred sinks before SyncAll. The selected plan
+retains the eligibility bit with each local task. The Host counts all
+uses of the plan when setting up URMA domains. Graph owners propagate
+both defer bits when writing execution records.
 Only a single URMA condition covering one outstanding CQE can use the
 exclusive probe. The sealed registration supplies the CQE sequence. The
 observer compares it with the CQ tail and checks the published SQ head
@@ -644,85 +670,75 @@ retirement. It uses the latest ready block and the measured duration from the
 latest kernel entry of each cooperative cohort. Both `outer` and `graph_bucket`
 cache events log the selected `variant`.
 
-`CalendarCache` separates plan ownership into two independent scopes per
-registered Callable, each assigning monotonic `plan_uid` identities to published
-plans:
+Each chip owns two independent LRU maps per Callable registration.
 
-1. **Top-level outer scope (`outer_calendars[outer_calendar_hash]`)**: owns
-   `OuterCalendarPlan`, capturing the outer phase skeleton (initial and placed
-   phase counts, fixed Graph invocation `(phase_index, shell_task_id)` slots,
-   and cross-phase ordinary task membership `positions`) together with
-   the final ordinary phases, folded dependencies, sink IDs and executable
-   plans. Pure-Graph outer
-   orchestrations publish their phase skeleton directly on first miss without
-   device sampling. In `"default"` mode, a miss with ordinary tasks samples all
-   ordinary phases and runs cross-phase ordinary placement plus intra-phase
-   candidate optimization together in `OuterCalendarTraining::finish()`.
-2. **Sub-Graph scope (`graph_plans[{config_id, calendar_hash}]`)**: every A5
-   `rt_submit_graph` call requires an explicit `GraphSubmitOptions{calendar_hash}`
-   (`uint64_t`), combined with the collision-free Callable `config_id`
-   (`graph_id`, `Config::hash()`, type, and `Config::operator==`). Switching a
-   sub-Graph's `calendar_hash` or `Config` leaves the outer plan warm, and
-   switching `outer_calendar_hash` leaves sub-Graph plans warm.
+- `outer_calendars[outer_calendar_hash]` holds at most 128 `OuterCalendarPlan` entries.
+  One plan stores the ordinary task IDs, dependency folds, contiguous lane
+  sources and Graph slots. Each slot identifies the invocation and shell and
+  describes the preceding ordinary rows. The tail follows the last slot.
+  Pure Graph submissions need no outer samples.
+- `graph_plans[{config_id, calendar_hash}]` holds at most 512 `GraphCalendarPlan`
+  entries. The Config registry uses Graph ID, Config type, hash and equality
+  to distinguish colliding configurations. Every A5 `rt_submit_graph` supplies
+  `GraphSubmitOptions{calendar_hash}`. A new Graph bucket leaves the outer
+  plan and other Graph buckets intact.
 
-Each chip plans, trains and caches its own calendar, including when an L3
-worker submits a group. Each chip may move ordinary tasks across phases
-within its own dependency windows. A device start gate synchronizes execution
-without exchanging calendar plans or training data between chips.
+The Host runs orchestration on every invocation. It pins each selected plan
+under the cache lock and assembles outside the lock. A miss partitions only
+the affected scope. Phase objects exist during construction and training.
+The published rows carry their MIX joins, barrier schedule, polling and
+completion rules. The last invocation of a repeated bucket supplies its
+sample. Other calls can borrow the complete cold plan during training
+(`REUSE`). Feedback must still own its training token and registration to
+publish. Eviction drops the lookup reference. In-flight readers retain
+their selected rows. When training moves resource arrays to a new outer plan,
+their bytes transfer from training to encoded storage without increasing
+live or peak storage. Each chip can optimize ordinary placement within
+its own dependency windows, independently of a device start gate.
 
-The Host looks up each scope before planning it. A hit reuses the final
-phase mapping, lane order, barriers and waits. Each plan retains its prepared
-templates for its lifetime, including after eviction from both assembly
-caches. The template pool limit therefore bounds the index, while memory for
-live plans also depends on their phase and row counts. Graph invocations bind
-their current task base and arguments on every run. A mixed hit only plans
-the missing scope.
+For both outer and Graph `STORE` records, `training_us` starts after sample
+readback and cost extraction. It includes scoring and final encoding of the
+selected plan and stops before taking the publication lock. A static
+Graph-only skeleton has no training work and reports zero.
 
-On top of the selected plans, `CalendarCache` maintains two `plan_uid`-driven
-assembly caches without re-traversing task or Graph templates on warm binds:
+The outer calendar stores the complete execution order, the mapping from
+invocation ranks to spans and the resource totals for ordinary spans. It
+validates their relative dispatch, wait and extra offsets before publication.
+The existing submission checks also collect Graph shell IDs, compare ordinary
+task shapes and count argument copy bytes. With structural DFX disabled, an
+outer HIT or REUSE skips top-level `TaskInput` construction and fold replay,
+even if a Graph bucket misses. The Host reads producer IDs only when building
+the corresponding plan or checking structural DFX. An outer miss does not
+cause another read of a cached Graph's dependencies. Device-side Graph
+materialization still loads its own topology. The plan retains kernel task IDs in their
+original order and the folded sink list for ordinary-only calendars. Binding
+reads current arguments and resolves the registered entries for those IDs.
 
-- **Phase templates** (`CachedPhaseTemplate` / `CachedRangeCalendar::PhaseTemplate`),
-  keyed in O(1) by `(plan_uid, clusters, allow_cross_group_handoffs,
-  phase_exit_sync, is_graph)` alongside a non-owning `owner_plan`
-  (`std::weak_ptr<const CalendarPlan>`), cache the emitted execution rows, local
-  joins, barrier schedule, and wait plan in a bounded 256-entry MRU pool
-  (`CalendarCache::phase_templates`). Graph-free runs use the ordinary
-  plan's prepared prefix on assembly and skip this pool.
-- **Unbound range images** (`RangeCalendarImage`), bounded to 8 most-recently-
-  used entries per Callable, key complete unbound images in O(number of phases) by
-  `(clusters, allow_cross_group_handoffs, pmu_enabled, outer_plan_uid,
-  [phase_plan_uid...])` whenever a published `outer_plan_uid` is active and
-  every phase uses a cacheable, non-sampling plan (`input.cacheable &&
-  !input.sample`). The same rules apply with or without Graphs. Empty
-  submissions bypass the image cache. A change to the PMU setting selects
-  another image while keeping compatible trained plans.
+The Host combines the cached totals with one contribution per distinct Graph plan,
+scaling additive demands by the number of uses. It assigns each lane a
+contiguous output interval before the AICPU starts assembling rows.
+Concurrent binds lease separate scratch buffers and release all plan
+references on return. Only sampled binds retain timing offsets for feedback. The
+Host links repeated selections of each Graph plan during lookup and uploads
+each source once. The chosen combination, final offsets, notification leases
+and writable outputs belong to the current call. PMU and sampling use their
+own diagnostic tables without changing the selected plans.
 
-`OuterCalendarTraining` and `GraphCalendarTraining` purge rolled-back or
-replaced plans by `plan_uid`. Evicting an outer or Graph plan also removes
-dependent images and templates. The Host snapshots `plan_eviction_generation`
-under the plan lookup lock. If a purge advances the generation during
-assembly, the current bind can use the result but cannot write it back to
-either cache. Borrowed in-flight plans can read live templates but cannot
-populate either cache.
+The Host reserves a private output interval and argument copy area per
+invocation. Each selected plan contributes one read-only table of local tasks,
+waits and exits. The AICPU owner uses the body base and local task index to
+write the final dispatch replicas, predicate metadata and waits. It advances
+the argument cursor using the actual task payload and checks the final size
+before publishing the instance. Graph counters and dispatch outputs occupy
+device workspace outside the Host upload. Ordinary dispatches are staged
+compactly and copied into their final replica positions during startup.
 
-On a full-image hit or cacheable first build, `build_cached_range_calendar_shared`
-returns an immutable image. For samples and other bypasses it fills the
-run's own Calendar image. The Host copies the bytes into the launch image or
-scheduler upload buffer and patches argument replica addresses there.
-`bind_range_calendar_to_buffer` binds the current notification leases, waits
-and dispatch addresses in that buffer. The cached bytes and patch tables remain
-unchanged.
-
-A repeated Graph bucket in the same submission samples its last matching
-invocation.
-
-When building each phase, the Host counts one execution row per block and
-participating role, excluding inline-completed tasks. Before reusing a plan
-or image, it checks the plan rows and wait tables against the current
-phase's execution row count and task count. A full image hit also requires
-the current total task count to match the cached completion table before
-copying or patching the image. These checks run with DFX off. Equal counts
-can still hide changes to individual tasks, dependencies or kernels.
+The Host checks topology, ordinary task mappings, shell positions, and the
+task and row counts of each selected Graph. As it binds each Graph task,
+the AICPU checks its roles, row count, predicate, synchronization and defer
+flags, and timing slot. A mismatch prevents publication of the invocation.
+Inline-completed tasks retain their original IDs. A caller must still keep
+the DAG and kernel contract consistent within a bucket.
 
 Setting `SIMPLER_HBG_CALENDAR_DFX_ENABLE=1` (default `0` / unset) enables
 outer and sub-Graph structure verification in all three modes when caching
@@ -731,13 +747,14 @@ Callable bypasses the cache.
 A pending training entry retains its immutable reference until publication
 or rollback. A rejected bind leaves the pending entry intact.
 Cold binds with DFX record exact reference structures (covering
-cluster count, task counts, Graph phase slot positions, active kernel IDs,
+cluster count, task counts, Graph invocation and shell positions, active kernel IDs,
 block/subtask counts, sync/predicate/defer/anchor flags, task timing slots,
 sub-Graph argument prefetch layout words, and dependencies before folding),
 and warm hits report the first mismatching task and field and fail bind without
 corrupting the cached plan. Buckets for the same Config share an immutable
-reference. Each bucket records independently whether DFX was enabled when it
-was created. Hitting an entry created while
+reference. Both the initial lookup and the recheck after waiting for a builder
+pin the selected Graph plan and its own reference together. A sibling bucket
+cannot supply a missing reference. Hitting an entry created while
 `SIMPLER_HBG_CALENDAR_DFX_ENABLE=0` after enabling DFX fails bind with an
 explicit missing-reference diagnostic. When `SIMPLER_HBG_CALENDAR_DFX_ENABLE` is
 unset or `0`, zero reference structures are built or compared.
@@ -747,7 +764,9 @@ Calendar cache diagnostics label each `MISS`, `REUSE`, `HIT`, and `STORE` as
 in logs. `REUSE` denotes an in-flight initial plan. `STORE` records publication
 of a trained plan or a `"default"` pure-Graph outer skeleton. A static
 miss in a scope with training disabled publishes immediately, so the next
-lookup can log `HIT` without an intervening `STORE`.
+lookup can log `HIT` without an intervening `STORE`. When a cold Graph needs
+training but feedback is disabled, repeated uses share one unpublished plan
+within the bind. Each use logs `MISS` because no training entry exists.
 
 Chip Swimlane is a separate diagnostic stream. It can display actual kernel runs
 and scheduler events for all invocations, including the rows for which online

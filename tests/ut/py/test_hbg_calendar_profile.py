@@ -137,6 +137,9 @@ def test_calendar_scheduler_tracks_preserve_role_and_defer_actor(tmp_path, level
             "aicpu_thread_id": 1,
             "graph_shell_id": 5,
             "materialize_start_cycles": 10,
+            "prefix_ticks": 2,
+            "completion_relocate_ticks": 3,
+            "task_bind_ticks": 4,
             "materialize_end_cycles": 20,
         },
         {
@@ -175,12 +178,39 @@ def test_calendar_scheduler_tracks_preserve_role_and_defer_actor(tmp_path, level
     done = next(e for e in scheduler if e["ph"] == "i" and e["args"]["kind"] == "deferred_completion_issue")
     assert register["tid"] != done["tid"]
     assert done["args"]["source_worker_id"] == register["args"]["worker_id"]
-    assert any(e.get("pid") == 6 and e["ph"] == "X" and e["args"].get("graph_shell_id") == 5 for e in events)
+    materialize = next(
+        e for e in events if e.get("pid") == 6 and e["ph"] == "X" and e["args"].get("graph_shell_id") == 5
+    )
+    assert materialize["args"]["prefix_ticks"] == 2
+    assert materialize["args"]["completion_relocate_ticks"] == 3
+    assert materialize["args"]["task_bind_ticks"] == 4
     prepared = next(e for e in events if e.get("pid") == 6 and e["name"] == "Prepare Calendar")
     sync = next(e for e in scheduler if e.get("cat") == "calendar_boundary" and e["ph"] == "X")
     assert prepared["args"]["graph_tasks_prepared"] == 16
     assert sync["ts"] >= prepared["ts"] + prepared["dur"]
     assert sync["args"]["boundary"] == 2
+
+
+def test_graph_materialization_without_optional_costs():
+    trace = generate_chrome_trace_json(
+        [],
+        None,
+        runtime_name=HBG_RUNTIME,
+        scheduler_model=CALENDAR_MODEL,
+        scheduler_task_producer="aicore",
+        chip_swimlane_level=2,
+        aicpu_lifecycle_records=[
+            {
+                "aicpu_thread_id": 1,
+                "graph_shell_id": 5,
+                "materialize_start_time_us": 10,
+                "materialize_end_time_us": 20,
+            }
+        ],
+    )
+    event = next(e for e in trace["traceEvents"] if e.get("name") == "Materialize Graph 5")
+    assert event["args"] == {"aicpu_thread_id": 1, "graph_shell_id": 5}
+    assert event["dur"] == 10
 
 
 def test_same_runtime_calendar_tag_controls_current_aicore_wire(tmp_path):

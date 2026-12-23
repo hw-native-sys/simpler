@@ -14,7 +14,7 @@
 template <typename T>
 inline __aicore__ const __gm__ T *
 percounter_calendar_table(const __gm__ uint8_t *image, uint64_t bytes, uint32_t offset, uint64_t count) {
-    if (offset < sizeof(CalendarRangeHeader) || offset % alignof(T) != 0 || offset > bytes ||
+    if (offset < sizeof(CalendarHeader) || offset % alignof(T) != 0 || offset > bytes ||
         count > (bytes - offset) / sizeof(T))
         return nullptr;
     return reinterpret_cast<const __gm__ T *>(image + offset);
@@ -1233,6 +1233,7 @@ struct CalendarSyncState {
     uint32_t count;
     uint32_t received{0};
     uint32_t graphs_entered{0};
+    uint32_t graphs_visible{0};
     bool issued{false};
     uint64_t boundary_credit{0};
 #if defined(__CPU_SIM)
@@ -1280,7 +1281,7 @@ struct CalendarSyncState {
 
 inline __aicore__ bool
 percounter_calendar_wait_graph_ready(const LaneConfig &cfg, uint32_t target_step, CalendarSyncState &boundaries) {
-    (void)boundaries;
+    if (target_step <= boundaries.graphs_visible) return true;
     auto *ready = cfg.graph_ready_state;
     if (ready == nullptr) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
@@ -1319,25 +1320,12 @@ percounter_calendar_wait_graph_ready(const LaneConfig &cfg, uint32_t target_step
             observed < required)
             return false;
     }
-    percounter_memory_barrier();
+    // Ready covers the entire published prefix, including dispatch replicas,
+    // waits and argument copies outside the lane rows. Drop speculative Scalar
+    // cache lines once per observed prefix before consuming any of these records.
+    percounter_observe_data_cache(const_cast<__gm__ uint64_t *>(ready));
+    boundaries.graphs_visible = static_cast<uint32_t>(observed >> PERCOUNTER_GRAPH_READY_STEP_SHIFT);
     return true;
-}
-
-inline __aicore__ void percounter_observe_calendar_range(__gm__ void *begin, __gm__ void *end) {
-    if (begin >= end) return;
-    constexpr uintptr_t line_bytes = CALENDAR_PREFETCH_LINE_BYTES;
-    uintptr_t line = reinterpret_cast<uintptr_t>(begin) & ~(line_bytes - 1);
-    const uintptr_t limit = reinterpret_cast<uintptr_t>(end);
-    for (; line < limit; line += line_bytes) {
-        percounter_scalar_memory_issue(ProfilePhase::DcciSingle, 1, [=]() __aicore__ {
-#if defined(__CCE_AICORE__)
-            dcci(reinterpret_cast<__gm__ void *>(line), SINGLE_CACHE_LINE);
-#else
-            (void)line;
-#endif
-        });
-    }
-    percounter_memory_barrier();
 }
 
 #if defined(__CCE_AICORE__)
@@ -1363,7 +1351,7 @@ struct CalendarLaunchWindow {
     CalendarLocalCall calls[CALENDAR_WINDOW_SIZE];
     const __gm__ uint8_t *dispatch_base;
     const __gm__ CalendarExecutionRow *rows;
-    const __gm__ CalendarRangeHeader *calendar;
+    const __gm__ CalendarHeader *calendar;
     const __gm__ CalendarLane *lane;
     uint64_t first_prefetch;
     uint32_t count;
@@ -1844,22 +1832,6 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 return false;
             if (calendar_row_is_graph_entry_sync(row->flags)) {
                 if (!percounter_calendar_wait_graph_ready(cfg, ++boundaries.graphs_entered, boundaries)) return false;
-                // Invalidate any Scalar DCache lines covering or prefetched past
-                // this SyncAll row before reading the newly assembled Graph segment.
-                const uint32_t remaining_rows = row_count - (i + 1);
-                if (remaining_rows != 0) {
-                    constexpr uint32_t prefetch_guard_rows = 16;
-                    const uint32_t guard_count =
-                        remaining_rows > prefetch_guard_rows ? prefetch_guard_rows : remaining_rows;
-                    auto *next_rows = const_cast<__gm__ CalendarExecutionRow *>(row + 1);
-                    percounter_observe_calendar_range(next_rows, next_rows + guard_count);
-                    if constexpr (RecordDiagnostics) {
-                        if (diagnostics != nullptr) {
-                            auto *next_diags = const_cast<__gm__ CalendarRowDiagnostics *>(diagnostics + i + 1);
-                            percounter_observe_calendar_range(next_diags, next_diags + guard_count);
-                        }
-                    }
-                }
             }
             if (!boundaries.issued) boundaries.issue(cfg);
             sequence_base = uint32_t{row->block_index} | (uint32_t{row->block_count} << 16);
@@ -2569,8 +2541,8 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
 }
 
 inline __aicore__ void
-percounter_calendar_loop(const LaneConfig &cfg, const __gm__ CalendarRangeHeader *calendar, uint64_t capacity) {
-    if (cfg.aiv_per_cluster != 2 || calendar == nullptr || capacity < sizeof(CalendarRangeHeader)) {
+percounter_calendar_loop(const LaneConfig &cfg, const __gm__ CalendarHeader *calendar, uint64_t capacity) {
+    if (cfg.aiv_per_cluster != 2 || calendar == nullptr || capacity < sizeof(CalendarHeader)) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
         return;
     }

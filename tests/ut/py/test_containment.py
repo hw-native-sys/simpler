@@ -322,6 +322,21 @@ def test_the_extent_counts_every_record_the_converter_draws():
     assert with_lifecycle.extent == (1_900, 3_400)
 
 
+def test_calendar_durations_do_not_shift_device_time_zero():
+    lifecycle = {
+        "aicpu_thread_id": 0,
+        "graph_shell_id": 1,
+        "materialize_start_cycles": 1_800,
+        "prefix_ticks": 7,
+        "completion_relocate_ticks": 19,
+        "task_bind_ticks": 13,
+        "materialize_end_cycles": 1_860,
+    }
+    capture = containment.capture_windows(_capture(aicpu_lifecycle_records=[lifecycle]))
+    assert capture.extent == (1_800, 2_200)
+    assert containment.join_origin(_window(), capture).interval_cycles == (1_150, 1_200)
+
+
 def test_a_record_outside_the_run_wall_is_caught_rather_than_drawn_outside_it():
     """The join is what enforces containment, so the extent has to feed it."""
     capture = containment.capture_windows(

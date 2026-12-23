@@ -81,7 +81,7 @@ struct ProfiledLane {
 
 template <uint32_t Rows>
 struct Program {
-    CalendarRangeHeader header{};
+    CalendarHeader header{};
     std::array<CalendarExecutionRow, Rows> rows{};
     CalendarDispatch dispatch{};
     CalendarExecutionExtra extra{};

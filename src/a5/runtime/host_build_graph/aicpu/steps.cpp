@@ -25,7 +25,7 @@ struct OneshotMonitor {
     AicoreLifecycle *lifecycle{nullptr};
     simpler::percounter::PercounterControl *control{nullptr};
     SharedMemoryHeader *header{nullptr};
-    const simpler::percounter::CalendarRangeHeader *calendar{nullptr};
+    const simpler::percounter::CalendarHeader *calendar{nullptr};
     simpler::percounter::PercounterGraphPrepare *graph_prepare{nullptr};
     simpler::percounter::CalendarProgressWatchdog watchdog;
     size_t last_remaining{SIZE_MAX};

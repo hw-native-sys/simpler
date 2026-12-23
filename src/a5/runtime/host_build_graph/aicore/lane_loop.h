@@ -305,7 +305,7 @@ struct PercounterLaneBinding {
     uint64_t async_completion_capacity;
     uint64_t task_count;
     uint64_t image_bytes;
-    const __gm__ CalendarRangeHeader *calendar;
+    const __gm__ CalendarHeader *calendar;
     uint64_t calendar_bytes;
     uint64_t profiling_level;
     uint32_t barrier_count;
@@ -316,24 +316,24 @@ struct PercounterLaneBinding {
 inline __aicore__ void
 percounter_warm_calendar_metadata(__gm__ PercounterControl *control, int block_idx, PercounterLaneBinding &binding) {
     const uint64_t max_bytes = calendar_capacity(control);
-    if (block_idx < 0 || max_bytes < sizeof(CalendarRangeHeader)) return;
+    if (block_idx < 0 || max_bytes < sizeof(CalendarHeader)) return;
     const auto *calendar = calendar_header_at(control);
     binding.calendar = calendar;
     binding.calendar_bytes = max_bytes;
     if (calendar->barrier_count != 0) {
         const uint64_t barrier_offset = calendar->barrier_kinds_offset;
         const uint64_t barrier_bytes = uint64_t{calendar->barrier_count} * sizeof(CalendarBarrierKind);
-        if (barrier_offset >= sizeof(CalendarRangeHeader) && barrier_offset % alignof(CalendarBarrierKind) == 0 &&
+        if (barrier_offset >= sizeof(CalendarHeader) && barrier_offset % alignof(CalendarBarrierKind) == 0 &&
             barrier_offset <= max_bytes && barrier_bytes <= max_bytes - barrier_offset)
             binding.barrier_count = calendar->barrier_count;
     }
 #if defined(__CCE_AICORE__)
     const uint64_t bytes = calendar->source_bytes;
     const uint32_t workers = calendar->worker_count;
-    if (bytes >= sizeof(CalendarRangeHeader) && bytes <= max_bytes && static_cast<uint32_t>(block_idx) < workers &&
-        calendar->lanes_offset >= sizeof(CalendarRangeHeader) && calendar->lanes_offset % alignof(CalendarLane) == 0 &&
+    if (bytes >= sizeof(CalendarHeader) && bytes <= max_bytes && static_cast<uint32_t>(block_idx) < workers &&
+        calendar->lanes_offset >= sizeof(CalendarHeader) && calendar->lanes_offset % alignof(CalendarLane) == 0 &&
         calendar->lanes_offset <= bytes && uint64_t{workers} * sizeof(CalendarLane) <= bytes - calendar->lanes_offset) {
-        auto *preload_base = reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ CalendarRangeHeader *>(calendar));
+        auto *preload_base = reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ CalendarHeader *>(calendar));
         dc_preload(preload_base, calendar->lanes_offset + static_cast<uint32_t>(block_idx) * sizeof(CalendarLane));
     }
 #endif
@@ -1095,7 +1095,9 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
 #endif
         write_reg(RegId::COND, AICORE_IDLE_VALUE);
         // Even an idle lane validates the current control topology before retirement.
-        if (packet_calendar) percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
+        // START publishes the initial lane rows and device-generated bindings.
+        if (packet_calendar || control->graph_invocation_count != 0)
+            percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
         if constexpr (!Empty) {
             if (packet_calendar)
                 binding =

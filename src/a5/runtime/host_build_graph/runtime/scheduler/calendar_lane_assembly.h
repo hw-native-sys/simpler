@@ -27,132 +27,139 @@ inline bool calendar_span(uint64_t offset, uint64_t count, uint64_t bytes) {
 
 #if !defined(__CCE_AICORE__)
 
+// Resolve a lane only when it is consumed. No worker-by-invocation array
+// is materialized in either the upload or the device workspace.
+struct CalendarLaneRange {
+    uint32_t rows_offset, row_count, binding_offset, sequence_base;
+    uint32_t exit_wait_offset, exit_wait_count, sample_offset, pmu_offset;
+};
+
+inline bool calendar_spans_valid(const CalendarHeader &header) {
+    return header.span_count && header.span_count - 1 == header.boundary_count &&
+           header.span_offset >= sizeof(header) &&
+           calendar_span<CalendarSpanRecord>(header.span_offset, header.span_count, header.source_bytes);
+}
+
+inline bool calendar_lane_range(
+    const uint8_t *base, const CalendarHeader &header, uint32_t worker, uint32_t index, CalendarLaneRange &range
+) {
+    if (worker >= header.worker_count || index >= header.span_count) return false;
+    const auto &span = reinterpret_cast<const CalendarSpanRecord *>(base + header.span_offset)[index];
+    if ((span.exit_wait_count && (span.exit_worker >= header.worker_count || span.exit_wait_offset < sizeof(header))) ||
+        span.slices_offset < sizeof(header) ||
+        !calendar_span<CalendarLaneSlice>(span.slices_offset, header.worker_count, header.source_bytes))
+        return false;
+    const auto &slice = reinterpret_cast<const CalendarLaneSlice *>(base + span.slices_offset)[worker];
+    if (slice.first > span.row_count || slice.count > span.row_count - slice.first ||
+        span.rows_offset < sizeof(header) ||
+        !calendar_span<CalendarExecutionRow>(span.rows_offset, span.row_count, header.source_bytes) ||
+        (span.sample_offset &&
+         !calendar_span<CalendarTiming>(span.sample_offset, span.row_count, header.source_bytes)) ||
+        (span.pmu_offset && !calendar_span<CalendarPmuCell>(span.pmu_offset, span.row_count, header.source_bytes)))
+        return false;
+    range.rows_offset = span.rows_offset + slice.first * sizeof(CalendarExecutionRow);
+    range.row_count = slice.count;
+    range.binding_offset = span.binding_offset;
+    range.sequence_base = slice.count ? span.sequence_base : 0;
+    const bool exit = worker == span.exit_worker && span.exit_wait_count;
+    range.exit_wait_offset = exit ? span.exit_wait_offset : 0;
+    range.exit_wait_count = exit ? span.exit_wait_count : 0;
+    range.sample_offset = span.sample_offset ? span.sample_offset + slice.first * sizeof(CalendarTiming) : 0;
+    range.pmu_offset = span.pmu_offset ? span.pmu_offset + slice.first * sizeof(CalendarPmuCell) : 0;
+    return !exit || (slice.count && span.exit_wait_count <= UINT16_MAX &&
+                     calendar_span<CalendarWait>(
+                         span.exit_wait_offset, span.exit_wait_count,
+                         header.patch_offset ? header.graph_output_end : header.source_bytes
+                     ));
+}
+
 template <typename EmitRow>
 inline bool assemble_calendar_lane_rows(
-    const uint8_t *base, const CalendarRangeHeader &header, uint32_t source_limit, uint32_t start_index,
-    uint32_t end_index, uint32_t total_rows, uint32_t replica_stride, bool has_diagnostics, uint32_t until_boundary,
-    bool finish_lane, PercounterLaneAssemblyCursor &state, EmitRow &&emit_row
+    const uint8_t *base, const CalendarHeader &header, uint32_t worker, uint32_t total_rows, uint32_t replica_stride,
+    bool has_diagnostics, uint32_t until_boundary, bool finish_lane, PercounterLaneAssemblyCursor &state,
+    EmitRow &&emit_row
 ) {
-    if (until_boundary > header.boundary_count || (header.boundary_count != 0 && header.boundary_graphs_offset == 0))
+    if (!calendar_spans_valid(header) || until_boundary > header.boundary_count ||
+        (header.boundary_count &&
+         (!header.boundary_graphs_offset ||
+          !calendar_span<uint32_t>(header.boundary_graphs_offset, header.boundary_count, header.source_bytes))) ||
+        (finish_lane && until_boundary != header.boundary_count) || state.row_cursor > total_rows || !replica_stride ||
+        replica_stride % sizeof(CalendarDispatchLine))
         return false;
-    if (state.range_index < start_index || state.range_index > end_index || state.boundary > until_boundary ||
-        state.row_cursor > total_rows || replica_stride == 0 || replica_stride % sizeof(CalendarDispatchLine) != 0)
-        return false;
-
-    const auto *sources = reinterpret_cast<const CalendarRange *>(base + header.range_offset);
-    const auto *boundary_graphs = header.boundary_graphs_offset == 0 ?
-                                      nullptr :
-                                      reinterpret_cast<const uint32_t *>(base + header.boundary_graphs_offset);
-    const auto *sample_offsets = header.sample_index_offset == 0 ?
-                                     nullptr :
-                                     reinterpret_cast<const uint32_t *>(base + header.sample_index_offset);
-
-    const auto append_boundaries = [&](uint32_t until) {
-        if (until < state.boundary || until > header.boundary_count ||
-            until - state.boundary > total_rows - state.row_cursor)
+    const auto *entries = reinterpret_cast<const uint32_t *>(base + header.boundary_graphs_offset);
+    const uint32_t limit = header.patch_offset ? header.graph_output_end : header.source_bytes;
+    if (limit > header.execution_bytes) return false;
+    const uint32_t stop = finish_lane ? header.span_count : until_boundary;
+    if (state.span_index > stop) return false;
+    if (state.span_index == stop) return !finish_lane || state.row_cursor == total_rows;
+    CalendarLaneRange range{};
+    if (!calendar_lane_range(base, header, worker, state.span_index, range)) return false;
+    while (state.span_index < stop) {
+        const auto index = state.span_index;
+        if (range.row_count > total_rows - state.row_cursor || range.binding_offset % alignof(CalendarDispatchLine) ||
+            range.binding_offset > limit ||
+            uint64_t{CALENDAR_DISPATCH_REPLICAS - 1} * replica_stride > limit - range.binding_offset)
             return false;
-        while (state.boundary < until) {
-            ++state.boundary;
-            const bool graph_entry = boundary_graphs != nullptr && boundary_graphs[state.boundary - 1] != 0;
-            const bool has_range_after =
-                state.range_index < end_index && sources[state.range_index].boundary_before == state.boundary;
-            const uint32_t next_sequence = has_range_after ? sources[state.range_index].sequence_base : 0;
-            uint16_t sync_flags = CALENDAR_EXEC_SYNC_ALL;
-            if (graph_entry) sync_flags |= CALENDAR_EXEC_SYNC_GRAPH_ENTRY;
-            if (!has_range_after && state.boundary < header.boundary_count) sync_flags |= CALENDAR_EXEC_NEXT_SYNC_ALL;
+        const uint64_t room = limit - range.binding_offset - uint64_t{CALENDAR_DISPATCH_REPLICAS - 1} * replica_stride;
+        const auto max_dispatch = std::min<uint64_t>(replica_stride, room);
+        const bool boundary = index < header.boundary_count;
+        CalendarLaneRange next{};
+        if (boundary && !calendar_lane_range(base, header, worker, index + 1, next)) return false;
+        bool prefetch = false;
+        // Look past idle lanes only within the current Graph entry window.
+        if (range.row_count && boundary && !entries[index]) {
+            auto ahead = next;
+            uint32_t i = index + 1;
+            while (!ahead.row_count && i < header.boundary_count && !entries[i]) {
+                if (!calendar_lane_range(base, header, worker, ++i, ahead)) return false;
+            }
+            if (ahead.row_count)
+                prefetch = calendar_row_prefetchable(
+                    reinterpret_cast<const CalendarExecutionRow *>(base + ahead.rows_offset)->flags
+                );
+        }
+        const auto *source = reinterpret_cast<const CalendarExecutionRow *>(base + range.rows_offset);
+        for (uint32_t i = 0; i < range.row_count; ++i) {
+            const auto row = source[i];
+            if (uint64_t{calendar_dispatch_offset(row.dispatch_and_barriers)} + sizeof(CalendarDispatch) > max_dispatch)
+                return false;
+            auto resolved =
+                calendar_resolve_row(row, range.rows_offset + i * sizeof(CalendarExecutionRow), range.binding_offset);
+            if (i + 1 == range.row_count) {
+                if (boundary) resolved.flags |= CALENDAR_EXEC_NEXT_SYNC_ALL;
+                if (prefetch) resolved.flags |= CALENDAR_EXEC_PREFETCH_SUCCESSOR;
+            }
+            emit_row(
+                resolved, has_diagnostics ? calendar_row_diagnostics(range.sample_offset, range.pmu_offset, i) :
+                                            CalendarRowDiagnostics{}
+            );
+            ++state.row_cursor;
+        }
+        ++state.span_index;
+        if (boundary) {
+            if (state.row_cursor == total_rows) return false;
+            uint16_t flags = CALENDAR_EXEC_SYNC_ALL;
+            if (entries[index]) flags |= CALENDAR_EXEC_SYNC_GRAPH_ENTRY;
+            if (!next.row_count && state.span_index < header.boundary_count) flags |= CALENDAR_EXEC_NEXT_SYNC_ALL;
             emit_row(
                 CalendarExecutionRow{
-                    state.waits,
-                    state.boundary,
-                    static_cast<uint16_t>(next_sequence),
-                    static_cast<uint16_t>(next_sequence >> 16),
-                    static_cast<uint16_t>(state.wait_count),
-                    sync_flags,
+                    range.exit_wait_offset, state.span_index, static_cast<uint16_t>(next.sequence_base),
+                    static_cast<uint16_t>(next.sequence_base >> 16), static_cast<uint16_t>(range.exit_wait_count), flags
                 },
                 CalendarRowDiagnostics{}
             );
             ++state.row_cursor;
-            state.waits = 0;
-            state.wait_count = 0;
         }
-        return true;
-    };
-
-    uint32_t prev_boundary = state.range_index > start_index && state.range_index <= end_index ?
-                                 sources[state.range_index - 1].boundary_before :
-                                 0;
-    while (state.range_index < end_index &&
-           (finish_lane || sources[state.range_index].boundary_before < until_boundary)) {
-        const uint32_t index = state.range_index;
-        const CalendarRange range = sources[index];
-        if ((index != start_index && range.boundary_before <= prev_boundary) ||
-            range.boundary_before < state.boundary || !append_boundaries(range.boundary_before) ||
-            range.row_count == 0 || range.row_count > total_rows - state.row_cursor ||
-            range.exit_wait_count > UINT16_MAX ||
-            !calendar_span<CalendarWait>(range.exit_wait_offset, range.exit_wait_count, source_limit) ||
-            !calendar_span<CalendarExecutionRow>(range.rows_offset, range.row_count, source_limit) ||
-            range.dispatch_replica_stride != replica_stride ||
-            range.binding_offset % alignof(CalendarDispatchLine) != 0 || range.binding_offset > source_limit ||
-            uint64_t{CALENDAR_DISPATCH_REPLICAS - 1} * range.dispatch_replica_stride >
-                source_limit - range.binding_offset)
-            return false;
-        const uint64_t replica_tail_room = source_limit - range.binding_offset -
-                                           uint64_t{CALENDAR_DISPATCH_REPLICAS - 1} * range.dispatch_replica_stride;
-        const uint64_t max_dispatch_end = std::min<uint64_t>(range.dispatch_replica_stride, replica_tail_room);
-        bool prefetch_next_range = false;
-        if (index + 1 < end_index) {
-            const CalendarRange next_range = sources[index + 1];
-            if (next_range.boundary_before <= range.boundary_before ||
-                next_range.boundary_before > header.boundary_count || next_range.row_count == 0 ||
-                !calendar_span<CalendarExecutionRow>(next_range.rows_offset, next_range.row_count, source_limit))
-                return false;
-            bool crosses_graph_entry = false;
-            if (boundary_graphs != nullptr) {
-                for (uint32_t b = range.boundary_before; b < next_range.boundary_before; ++b) {
-                    if (boundary_graphs[b] != 0) {
-                        crosses_graph_entry = true;
-                        break;
-                    }
-                }
-            }
-            if (!crosses_graph_entry) {
-                const auto *next_source = reinterpret_cast<const CalendarExecutionRow *>(base + next_range.rows_offset);
-                prefetch_next_range = calendar_row_prefetchable(next_source[0].flags);
-            }
-        }
-        const auto *source = reinterpret_cast<const CalendarExecutionRow *>(base + range.rows_offset);
-        const uint32_t sample = sample_offsets == nullptr ? 0 : sample_offsets[index];
-        for (uint32_t i = 0; i < range.row_count; ++i) {
-            const CalendarExecutionRow src_row = source[i];
-            const auto source_offset = static_cast<uint32_t>(range.rows_offset + i * sizeof(CalendarExecutionRow));
-            const uint32_t local_dispatch = calendar_dispatch_offset(src_row.dispatch_and_barriers);
-            if (uint64_t{local_dispatch} + sizeof(CalendarDispatch) > max_dispatch_end) return false;
-            auto resolved = calendar_resolve_row(src_row, source_offset, range.binding_offset);
-            if (i + 1 == range.row_count) {
-                if (state.boundary < header.boundary_count) resolved.flags |= CALENDAR_EXEC_NEXT_SYNC_ALL;
-                if (prefetch_next_range) resolved.flags |= CALENDAR_EXEC_PREFETCH_SUCCESSOR;
-            }
-            const auto diag =
-                !has_diagnostics ? CalendarRowDiagnostics{} : calendar_row_diagnostics(sample, range.pmu_offset, i);
-            emit_row(resolved, diag);
-            ++state.row_cursor;
-        }
-        prev_boundary = range.boundary_before;
-        state.waits = range.exit_wait_offset;
-        state.wait_count = range.exit_wait_count;
-        ++state.range_index;
+        range = next;
     }
-    if (!append_boundaries(finish_lane ? header.boundary_count : until_boundary)) return false;
-    if (finish_lane && (state.range_index != end_index || state.row_cursor != total_rows)) return false;
-    return true;
+    return !finish_lane || state.row_cursor == total_rows;
 }
 
 inline bool assemble_calendar_lane_segment(
-    uint8_t *base, const CalendarRangeHeader &header, uint32_t worker, uint32_t until_boundary, bool finish_lane,
+    uint8_t *base, const CalendarHeader &header, uint32_t worker, uint32_t until_boundary, bool finish_lane,
     PercounterLaneAssemblyCursor &state
 ) {
     if (worker >= header.worker_count) return false;
-    const auto *indices = reinterpret_cast<const uint32_t *>(base + header.worker_index_offset);
     const auto &lane = reinterpret_cast<const CalendarLane *>(base + header.lanes_offset)[worker];
     if ((lane.row_count != 0 &&
          !calendar_span<CalendarExecutionRow>(lane.rows_offset, lane.row_count, header.execution_bytes)) ||
@@ -183,18 +190,17 @@ inline bool assemble_calendar_lane_segment(
         if (++staged == STAGE_CAPACITY) flush_stage();
     };
     if (!assemble_calendar_lane_rows(
-            base, header, header.source_bytes, indices[worker], indices[worker + 1], lane.row_count,
-            lane.dispatch_replica_stride, dst_diags != nullptr, until_boundary, finish_lane, state, emit
+            base, header, worker, lane.row_count, lane.dispatch_replica_stride, dst_diags != nullptr, until_boundary,
+            finish_lane, state, emit
         ))
         return false;
     flush_stage();
     return true;
 }
 
-inline bool assemble_calendar_lane(uint8_t *base, const CalendarRangeHeader &header, uint32_t worker) {
+inline bool assemble_calendar_lane(uint8_t *base, const CalendarHeader &header, uint32_t worker) {
     if (worker >= header.worker_count) return false;
-    const auto *indices = reinterpret_cast<const uint32_t *>(base + header.worker_index_offset);
-    PercounterLaneAssemblyCursor state{indices[worker], 0, 0, 0, 0};
+    PercounterLaneAssemblyCursor state{};
     return assemble_calendar_lane_segment(base, header, worker, header.boundary_count, true, state);
 }
 

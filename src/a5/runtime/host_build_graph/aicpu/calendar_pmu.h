@@ -19,13 +19,14 @@
 #include "common/memory_barrier.h"
 #include "runtime.h"
 #include "scheduler/calendar_wire.h"
+#include "scheduler/calendar_lane_assembly.h"
 #include "scheduler/wire_types.h"
 
 namespace simpler::percounter {
 
 template <typename T>
 inline const T *calendar_pmu_table(const uint8_t *image, uint64_t bytes, uint64_t offset, uint64_t count) {
-    if (offset < sizeof(CalendarRangeHeader) || offset % alignof(T) != 0 || offset > bytes ||
+    if (offset < sizeof(CalendarHeader) || offset % alignof(T) != 0 || offset > bytes ||
         count > (bytes - offset) / sizeof(T))
         return nullptr;
     return reinterpret_cast<const T *>(image + offset);
@@ -39,21 +40,18 @@ inline bool collect_calendar_pmu_records(Runtime *runtime, int32_t thread_idx, u
     if (control == nullptr) return false;
     const uint64_t calendar_offset = control->calendar_offset;
     if (calendar_offset < sizeof(PercounterControl) || calendar_offset > control->image_bytes ||
-        control->image_bytes - calendar_offset < sizeof(CalendarRangeHeader))
+        control->image_bytes - calendar_offset < sizeof(CalendarHeader))
         return false;
     const auto *image = reinterpret_cast<const uint8_t *>(control) + calendar_offset;
     const uint64_t bytes = control->image_bytes - calendar_offset;
 
-    const auto *calendar = reinterpret_cast<const CalendarRangeHeader *>(image);
+    const auto *calendar = reinterpret_cast<const CalendarHeader *>(image);
     const uint32_t workers = calendar->worker_count;
     if (workers != static_cast<uint32_t>(runtime->get_worker_count()) || workers % PLATFORM_CORES_PER_BLOCKDIM != 0)
         return false;
-    const auto *indices =
-        calendar_pmu_table<uint32_t>(image, bytes, calendar->worker_index_offset, uint64_t{workers} + 1);
-    const auto *ranges = calendar_pmu_table<CalendarRange>(image, bytes, calendar->range_offset, calendar->range_count);
-    if (indices == nullptr || ranges == nullptr || indices[0] != 0 || indices[workers] != calendar->range_count)
-        return false;
-
+    if (calendar->source_bytes < sizeof(*calendar) || calendar->source_bytes > bytes) return false;
+    if (!calendar->span_count) return !control->graph_invocation_count && !calendar->boundary_count;
+    if (!calendar_spans_valid(*calendar)) return false;
     const auto *graphs = calendar_pmu_table<PercounterGraphInvocation>(
         reinterpret_cast<const uint8_t *>(control), calendar_offset, control->graph_invocations_offset,
         control->graph_invocation_count
@@ -61,12 +59,11 @@ inline bool collect_calendar_pmu_records(Runtime *runtime, int32_t thread_idx, u
     if (control->graph_invocation_count != 0 && graphs == nullptr) return false;
     const uint32_t cubes = workers / PLATFORM_CORES_PER_BLOCKDIM;
     for (uint32_t worker = 0; worker < workers; ++worker) {
-        const uint32_t begin = indices[worker];
-        const uint32_t end = indices[worker + 1];
-        if (begin > end || end > calendar->range_count) return false;
         const auto core_type = worker < cubes ? CoreType::AIC : CoreType::AIV;
-        for (uint32_t r = begin; r < end; ++r) {
-            const auto &range = ranges[r];
+        for (uint32_t span = 0; span < calendar->span_count; ++span) {
+            CalendarLaneRange range{};
+            if (!calendar_lane_range(image, *calendar, worker, span, range)) return false;
+            if (!range.row_count) continue;
             const auto *rows =
                 calendar_pmu_table<CalendarExecutionRow>(image, bytes, range.rows_offset, range.row_count);
             const auto *cells = calendar_pmu_table<CalendarPmuCell>(image, bytes, range.pmu_offset, range.row_count);

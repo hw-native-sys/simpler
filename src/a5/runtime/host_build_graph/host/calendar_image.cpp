@@ -12,15 +12,13 @@
 #include "calendar_image.h"
 
 #include <algorithm>
-#include <map>
-#include <unordered_set>
 #include <utility>
 
-#include "calendar_cache.h"
 #include "calendar_plan.h"
 #include "calendar_template.h"
 #include "common/unified_log.h"
 #include "scheduler/calendar_lane_assembly.h"
+#include "scheduler/calendar_prefix.h"
 
 namespace simpler::percounter {
 
@@ -28,580 +26,1046 @@ namespace {
 
 using namespace range_calendar_detail;
 
-struct RangeRecord {
-    CalendarRange range;
-    uint32_t timing;
+class CalendarOffsets {
+public:
+    template <typename T>
+    uint32_t reserve(size_t count, uint32_t alignment = alignof(T)) {
+        if (!count || !valid) return 0;
+        const uint64_t offset = (uint64_t{size} + alignment - 1) & ~(uint64_t{alignment} - 1);
+        if (offset > UINT32_MAX || count > (UINT32_MAX - offset) / sizeof(T)) {
+            valid = false;
+            return 0;
+        }
+        size = offset + count * sizeof(T);
+        return static_cast<uint32_t>(offset);
+    }
+
+    uint32_t size{};
+    bool valid{true};
 };
 
-uint32_t physical_task(uint32_t local, const CalendarPhase &phase, uint32_t base) {
-    return base + phase.task_ids[local];
+// Admission groups adjacent requests with equal headroom. A dimension whose
+// worst-case demand fits the entire run needs no accounting here.
+struct CapacityBatch {
+    uint32_t first;
+    uint32_t count;
+    uint32_t room;
+};
+
+}  // namespace
+
+void CalendarResources::add(const CalendarSource &source, const CalendarSpan &span, uint32_t references) {
+    const uint64_t repeats = references;
+    chain_count = std::max(chain_count, span.chain_count);
+    credits += repeats * span.max_credits;
+    deferred += repeats * span.max_deferred;
+    fanins += repeats * span.fanin_count;
+    barriers += repeats * span.barrier_count;
+    active_slices += repeats * span.active_lanes;
+    exclusive_urma_task_count += repeats * span.exclusive_urma_task_count;
+    for (size_t k = 0; k < fusion_counts.size(); ++k)
+        fusion_counts[k] += repeats * span.fusion_counts[k];
+    for (size_t k = 0; k < sync_widths.size(); ++k)
+        sync_widths[k] = std::max(sync_widths[k], source.sync_widths[k]);
+    uses_cluster_input_share |= source.uses_cluster_input_share;
+    has_task_timing |= source.has_task_timing;
+    has_deferred_tasks |= source.has_deferred_tasks;
 }
 
-void materialize_fused_fanins(
-    const CalendarPhase &phase, const CalendarWaitPlan &waits, uint32_t base, RangeCalendarImage &image,
-    std::vector<uint32_t> &fused_consumers, std::vector<bool> &no_counter
+// Boundary reuse consumes the first eligible reservation and promotes the
+// last unclaimed one into its place. This order is independent of addresses.
+bool reserve_calendar_completion(
+    const std::vector<CalendarSelection> &inputs, const CalendarResources &resources, uint32_t &count,
+    CalendarUpload &upload
 ) {
-    if (waits.fused_fanin_credits.empty()) return;
-    fused_consumers.assign(phase.tasks.size(), UINT32_MAX);
-    no_counter.resize(phase.tasks.size());
-    for (size_t consumer = 0; consumer < phase.tasks.size(); ++consumer) {
-        const uint32_t credits = waits.fused_fanin_credits[consumer];
-        if (credits == 0) continue;
-        const auto &inputs = waits.task_fanins[consumer];
-        RangeCalendarImage::FusedFanin group{};
-        group.producer_count = static_cast<uint32_t>(inputs.size());
-        group.credits = credits;
-        group.slot = image.fanin_slot_count++;
-        for (size_t i = 0; i < inputs.size(); ++i) {
-            const auto producer = inputs[i];
-            group.producers[i] = physical_task(producer, phase, base);
-            group.defer_mask |= uint32_t{phase.tasks[producer].may_defer} << i;
-            no_counter[producer] = true;
-        }
-        fused_consumers[consumer] = static_cast<uint32_t>(image.fused_fanins.size());
-        image.fused_fanins.push_back(group);
+    if (resources.credits <= CALENDAR_COUNT_MASK && resources.deferred <= 8) {
+        count = resources.chain_count;
+        return true;
     }
-}
-
-uint32_t emit_execution_extra(RangeCalendarImage &image, const CalendarExecutionExtra &execution, bool align_plain) {
-    struct alignas(CALENDAR_PREFETCH_LINE_BYTES) AlignedExtra {
-        CalendarExecutionExtra value;
-    };
-    static_assert(sizeof(AlignedExtra) == CALENDAR_PREFETCH_LINE_BYTES);
-    const uint32_t offset = align_plain ? image.allocate<AlignedExtra>(1) : image.allocate<CalendarExecutionExtra>(1);
-    if (offset == 0) return 0;
-    // The allocated wire record and any trailing cache-line padding start at zero.
-    image.store(offset + offsetof(CalendarExecutionExtra, task_id), execution.task_id);
-    image.store(offset + offsetof(CalendarExecutionExtra, timing_slot), execution.timing_slot);
-    image.store(offset + offsetof(CalendarExecutionExtra, predicate_address), execution.predicate_address);
-    image.store(
-        offset + offsetof(CalendarExecutionExtra, barrier_defer_wait_offset), execution.barrier_defer_wait_offset
-    );
-    image.store(
-        offset + offsetof(CalendarExecutionExtra, barrier_defer_wait_count), execution.barrier_defer_wait_count
-    );
-    image.store(offset + offsetof(CalendarExecutionExtra, may_defer), execution.may_defer);
-    image.store(offset + offsetof(CalendarExecutionExtra, shared_predicate), execution.shared_predicate);
-    return offset;
-}
-
-CachedRangeCalendar::PhaseTemplateKey
-make_phase_template_key(const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters) {
-    return {
-        plan.plan_uid, clusters, phase.allow_cross_group_handoffs, phase.phase_exit_sync, phase.invocation >= 0,
-    };
-}
-
-bool validate_range_image_key_inputs(
-    const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint64_t outer_plan_uid,
-    bool *allow_cross_group_handoffs_out
-) {
-    if ((graphs.template_count != 0 && !graphs.templates) || (graphs.invocation_count != 0 && !graphs.invocations) ||
-        inputs.empty() || outer_plan_uid == 0 || inputs.front().phase == nullptr)
-        return false;
-    const bool allow_handoffs = inputs.front().phase->allow_cross_group_handoffs;
+    // A change of compatible tail can concentrate either resource.
+    uint64_t all_credits = 0, all_deferred = 0;
     for (const auto &input : inputs) {
-        if (input.phase == nullptr || input.plan == nullptr || input.plan->plan_uid == 0 ||
-            input.phase->allow_cross_group_handoffs != allow_handoffs) {
-            return false;
+        for (uint32_t i = 0; i < input.span->chain_count; ++i) {
+            const auto demand = input.source->chains[input.span->first_chain + i].demand;
+            all_credits += demand & CALENDAR_COUNT_MASK;
+            all_deferred += demand >> 24;
         }
     }
-    *allow_cross_group_handoffs_out = allow_handoffs;
-    return true;
-}
-
-bool make_range_image_key(
-    CachedRangeCalendar::RangeImageKey &key, const std::vector<RangeCalendarInput> &inputs,
-    const GraphPlanInput &graphs, uint32_t clusters, const SchedulerTaskMetadata *pmu_outer_tasks,
-    uint64_t outer_plan_uid
-) {
-    bool allow_handoffs = false;
-    if (!validate_range_image_key_inputs(inputs, graphs, outer_plan_uid, &allow_handoffs)) return false;
-    key.clusters = clusters;
-    key.allow_cross_group_handoffs = allow_handoffs;
-    key.pmu_enabled = pmu_outer_tasks != nullptr;
-    key.outer_plan_uid = outer_plan_uid;
-    key.phase_plan_uids.clear();
-    key.phase_plan_uids.reserve(inputs.size());
-    for (const auto &input : inputs) {
-        key.phase_plan_uids.push_back(input.plan->plan_uid);
-    }
-    return true;
-}
-
-using RangeImages = std::vector<std::shared_ptr<const CachedRangeCalendar>>;
-using PhaseTemplatesByInput = std::vector<const CachedRangeCalendar::PhaseTemplate *>;
-
-bool matches_range_image_key(
-    const CachedRangeCalendar::RangeImageKey &key, const std::vector<RangeCalendarInput> &inputs, uint32_t clusters,
-    bool allow_cross_group_handoffs, bool pmu_enabled, uint64_t outer_plan_uid
-) {
-    return key.matches(clusters, allow_cross_group_handoffs, pmu_enabled, outer_plan_uid, inputs.size(), [&](size_t i) {
-        return inputs[i].plan->plan_uid;
-    });
-}
-
-bool validate_range_input_dimensions(
-    const std::vector<RangeCalendarInput> &inputs, uint32_t outer_count, uint64_t outer_plan_uid,
-    uint32_t *total_tasks_out, bool *cache_full_image_out
-) {
-    uint32_t total_tasks = outer_count;
-    bool cache_full_image = outer_plan_uid != 0;
-    for (size_t p = 0; p < inputs.size(); ++p) {
-        const auto &input = inputs[p];
-        if (!input.phase || !input.plan) return false;
-        const auto &plan = *input.plan;
-        const size_t tasks = input.execution_phase()->task_count();
-        const size_t rows = input.execution_phase()->execution_rows;
-        if (plan.rows.size() != rows || !plan.waits.has_dimensions(rows, tasks)) {
-            LOG_ERROR(
-                "A5 calendar: plan dimensions mismatch: phase=%zu planned_tasks=%zu current_tasks=%zu "
-                "planned_rows=%zu current_rows=%zu",
-                p, plan.waits.task_fanins.size(), tasks, plan.rows.size(), rows
-            );
-            return false;
-        }
-        if (input.phase->invocation >= 0) {
-            if (tasks > UINT32_MAX - total_tasks) return false;
-            total_tasks += static_cast<uint32_t>(tasks);
-        }
-        // Borrowed seeds and one-shot samples must never populate the full image cache.
-        cache_full_image &= input.cacheable && !input.sample;
-    }
-    *total_tasks_out = total_tasks;
-    *cache_full_image_out = cache_full_image;
-    return true;
-}
-
-// Called under the callable cache mutex. The caller owns the result while cloning or binding.
-std::shared_ptr<const CachedRangeCalendar>
-find_range_image(RangeImages &images, const CachedRangeCalendar::RangeImageKey &key) {
-    const auto found = std::find_if(images.begin(), images.end(), [&](const auto &entry) {
-        return entry->key == key;
-    });
-    if (found == images.end()) return nullptr;
-    std::rotate(images.begin(), found, std::next(found));
-    return images.front();
-}
-
-void retain_phase_templates(
-    CalendarCache::PhaseTemplatePool &pool, const std::vector<std::shared_ptr<const CachedPhaseTemplate>> &candidates
-) {
-    pool.erase(
-        std::remove_if(
-            pool.begin(), pool.end(),
-            [](const std::shared_ptr<const CachedPhaseTemplate> &entry) {
-                return entry == nullptr || entry->owner_plan.expired();
-            }
-        ),
-        pool.end()
-    );
-    for (const auto &tmpl : candidates) {
-        if (tmpl == nullptr || tmpl->owner_plan.expired()) continue;
-        const auto found =
-            std::find_if(pool.begin(), pool.end(), [&](const std::shared_ptr<const CachedPhaseTemplate> &item) {
-                return item == tmpl || (!item->owner_plan.owner_before(tmpl->owner_plan) &&
-                                        !tmpl->owner_plan.owner_before(item->owner_plan) && item->key == tmpl->key);
+    const uint32_t limits = (all_credits > CALENDAR_COUNT_MASK ? CALENDAR_COUNT_MASK : 0U) |
+                            (all_deferred > 8 ? 8 * CALENDAR_DEFER_CREDIT : 0U);
+    upload.split.resize(inputs.size());
+    const uint32_t mask = (limits & CALENDAR_COUNT_MASK) | (limits >> 24 ? ~CALENDAR_COUNT_MASK : 0U);
+    count = 0;
+    std::vector<CapacityBatch> available, booked;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto &input = inputs[i];
+        const auto &span = *input.span;
+        if (!span.chain_count) continue;
+        const auto &links = input.source->links;
+        if (links.steps.size() < uint64_t{span.first_member} + span.member_count) return false;
+        auto &result = upload.split[i];
+        const auto acquire = [&](uint32_t minimum, uint32_t &ticket, uint32_t &used) {
+            const auto it = std::find_if(available.begin(), available.end(), [&](const auto &batch) {
+                return calendar_chain_fits(limits - batch.room, minimum);
             });
-        if (found != pool.end()) {
-            std::rotate(pool.begin(), found, std::next(found));
-            continue;
-        }
-        if (pool.size() == CalendarCache::max_phase_templates) pool.pop_back();
-        pool.insert(pool.begin(), tmpl);
-    }
-}
-
-bool prepare_range_templates(
-    const std::vector<RangeCalendarInput> &inputs, uint32_t clusters, const RangeImages &previous_images,
-    const CalendarCache::PhaseTemplatePool &previous_templates, CachedRangeCalendar::Templates &templates,
-    PhaseTemplatesByInput &by_input,
-    std::vector<std::shared_ptr<const CachedPhaseTemplate>> *reusable_templates = nullptr
-) {
-    by_input.clear();
-    by_input.reserve(inputs.size());
-    std::unordered_set<const CachedPhaseTemplate *> recorded_reusable;
-    if (reusable_templates != nullptr) {
-        reusable_templates->reserve(inputs.size());
-        recorded_reusable.reserve(inputs.size());
-    }
-    const auto record_reusable = [&](const std::shared_ptr<const CachedPhaseTemplate> &tmpl) {
-        if (reusable_templates == nullptr || tmpl == nullptr) return;
-        if (recorded_reusable.insert(tmpl.get()).second) reusable_templates->push_back(tmpl);
-    };
-    for (const auto &input : inputs) {
-        if (!input.phase || !input.plan || input.plan->plan_uid == 0 ||
-            input.execution_phase()->fanins.size() != input.execution_phase()->tasks.size() ||
-            input.execution_phase()->task_ids.size() != input.execution_phase()->tasks.size()) {
-            return false;
-        }
-        CachedRangeCalendar::PhaseTemplateKey key =
-            make_phase_template_key(*input.execution_phase(), *input.plan, clusters);
-        auto [entry, first] = templates.try_emplace(key);
-        if (!first) {
-            if (input.cacheable) record_reusable(entry->second);
-            by_input.push_back(entry->second.get());
-            continue;
-        }
-        if (const auto &prepared = input.execution_phase()->prepared) {
-            if (prepared->key != key) return false;
-            entry->second = prepared;
-            if (input.cacheable) record_reusable(prepared);
-            by_input.push_back(prepared.get());
-            continue;
-        }
-        // Allow borrowed in-flight REUSE plans (input.cacheable == false) to
-        // read already-cached live templates for this bind without admitting
-        // them back into phase_templates or range_images.
-        for (const auto &image : previous_images) {
-            const auto found = image->templates.find(entry->first);
-            if (found != image->templates.end()) {
-                const auto owner = found->second->owner_plan.lock();
-                if (owner && owner->plan_uid == input.plan->plan_uid) {
-                    entry->second = found->second;
-                    break;
-                }
+            if (it == available.end()) {
+                if (count == UINT32_MAX) return false;
+                ticket = count++;
+                return true;
             }
+            ticket = it->first++;
+            used = limits - it->room;
+            const auto index = it - available.begin();
+            --it->count;
+            if (!available.back().count) {
+                available.pop_back();
+                return true;
+            }
+            auto &last = available.back();
+            const CapacityBatch replacement{last.first + last.count - 1, 1, last.room};
+            --last.count;
+            if (!it->count) *it = replacement;
+            else available.insert(available.begin() + index, replacement);
+            if (!available.back().count) available.pop_back();
+            return true;
+        };
+        // Each active tail owns exactly one reservation. A task may continue
+        // a different prevalidated path when its preferred one has no room.
+        std::vector<uint32_t> tails(span.member_count, UINT32_MAX);
+        std::vector<uint32_t> assignment;
+        assignment.reserve(span.member_count);
+        for (uint32_t t = 0; t < span.member_count; ++t) {
+            const auto &step = links.steps[span.first_member + t];
+            uint32_t ordinal = UINT32_MAX;
+            for (auto k = step.begin; k < step.end; ++k) {
+                auto &tail = tails[links.tips[k]];
+                if (tail == UINT32_MAX || !calendar_chain_fits(limits - booked[tail].room, step.demand)) continue;
+                ordinal = tail;
+                tail = UINT32_MAX;
+                break;
+            }
+            if (ordinal == UINT32_MAX) {
+                uint32_t ticket = 0, used = 0;
+                if (!acquire(step.demand, ticket, used)) return false;
+                ordinal = booked.size();
+                booked.push_back({ticket, 1, limits - used});
+                result.chains.emplace_back();
+            }
+            booked[ordinal].room -= step.demand & mask;
+            auto &chain = result.chains[ordinal];
+            if (!calendar_chain_fits(chain.demand, step.demand)) return false;
+            chain.demand += step.demand;
+            ++chain.end;
+            tails[t] = ordinal;
+            assignment.push_back(ordinal);
         }
-        if (!entry->second) {
-            const auto found = std::find_if(
-                previous_templates.begin(), previous_templates.end(),
-                [&](const std::shared_ptr<const CachedPhaseTemplate> &item) {
-                    if (item == nullptr || item->key != entry->first) return false;
-                    const auto owner = item->owner_plan.lock();
-                    return owner && owner->plan_uid == input.plan->plan_uid;
-                }
-            );
-            if (found != previous_templates.end()) entry->second = *found;
+        uint32_t end = 0;
+        std::vector<uint32_t> next;
+        for (auto &chain : result.chains) {
+            next.push_back(end);
+            end += chain.end;
+            chain.end = end;
         }
-        if (!entry->second) {
-            auto candidate = std::make_shared<CachedPhaseTemplate>();
-            candidate->key = entry->first;
-            candidate->owner_plan = input.plan;
-            if (!prepare_range_template(*input.execution_phase(), *input.plan, clusters, candidate->prepared))
-                return false;
-            entry->second = std::move(candidate);
+        result.members.resize(end);
+        std::vector<uint32_t> local(result.chains.size());
+        for (uint32_t t = 0; t < span.member_count; ++t) {
+            const auto &step = links.steps[span.first_member + t];
+            const auto ordinal = assignment[t];
+            const auto bit = step.demand >> 24 ? uint32_t{1} << (24 + (local[ordinal] >> 24)) : 0;
+            local[ordinal] += step.demand;
+            const uint32_t index = next[ordinal]++;
+            result.members[index] = {step.task, local[ordinal] & CALENDAR_COUNT_MASK, bit};
         }
-        if (input.cacheable) record_reusable(entry->second);
-        by_input.push_back(entry->second.get());
+        booked.insert(booked.end(), available.begin(), available.end());
+        std::sort(booked.begin(), booked.end(), [](const auto &a, const auto &b) {
+            return a.first < b.first;
+        });
+        available.clear();
+        for (auto batch : booked) {
+            if (!available.empty() && available.back().room == batch.room) available.back().count += batch.count;
+            else available.push_back(batch);
+        }
+        booked.clear();
     }
     return true;
 }
 
-bool assemble_range_calendar(
-    const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks,
-    const PhaseTemplatesByInput *prepared_templates
-) {
-    if (clusters == 0 || clusters > PLATFORM_MAX_BLOCKDIM || out == nullptr) return false;
-    RangeCalendarImage image;
-    image.bytes.resize(sizeof(CalendarRangeHeader));
-    std::vector<uint32_t> body_base;
-    uint32_t total_tasks = outer_count;
-    for (size_t i = 0; i < graphs.invocation_count; ++i) {
-        const auto &graph = graphs.invocations[i];
-        const size_t tasks = graphs.templates[graph.template_index].tasks.size();
-        if (tasks > UINT32_MAX - total_tasks) return false;
-        body_base.push_back(total_tasks);
-        total_tasks += static_cast<uint32_t>(tasks);
+// Encode relative task and dependency information once per selected Graph plan.
+static bool encode_graph_bindings(CalendarSource &source, CalendarSpan &span) {
+    using Kind = CalendarWaitKind;
+    if (span.task_count > UINT32_MAX - source.graph_tasks.size() || source.waits.size() > UINT32_MAX) return false;
+    span.graph_tasks = source.graph_tasks.size();
+    span.graph_waits = source.graph_waits.size();
+    for (uint32_t i = 0; i < span.task_count; ++i) {
+        const auto &task = source.tasks[span.first_task + i];
+        if (task.id != i || task.rows > UINT16_MAX) return false;
+        auto &local = source.graph_tasks.emplace_back();
+        std::copy(task.bindings.begin(), task.bindings.end(), local.bindings);
+        local.extra = task.extra_offset;
+        local.mask = task.mask;
+        local.sync_start = task.sync_start;
+        local.rows = task.rows;
+        local.timing_slot = task.timing_slot;
+        local.predicate = task.has_predicate ? (task.rows > 1 ? 2 : 1) : 0;
+        local.slot = task.counter.slot;
+        local.target = task.counter.target;
+        local.defer_bit = task.counter.defer_bit;
+        local.may_defer = task.defer_flags;
+        local.inline_wait = task.inline_wait;
+        local.first_wait = source.graph_waits.size() - span.graph_waits;
+        local.wait_count = task.wait_count;
+        local.waits = task.waits_offset;
+        local.barrier_count = task.barrier_wait_count;
+        local.barrier_waits = task.barrier_wait_offset;
+        for (uint32_t k = 0; k < task.wait_count + task.barrier_wait_count; ++k) {
+            const auto &wait = source.waits[task.first_wait + k];
+            CalendarGraphWait stored{wait.kind, wait.index, wait.target};
+            if (wait.kind == Kind::FUSED_FANIN) {
+                if (wait.index >= span.fusion_count) return false;
+                const auto &group = source.fusions[span.first_fusion + wait.index];
+                stored.index = group.slot;
+                stored.target = (uint64_t{group.producer_count} << 32) | group.credits;
+            }
+            source.graph_waits.push_back(stored);
+        }
     }
-    image.completion.tasks.resize(total_tasks);
-    CompletionChains chains(image.completion);
-    const uint32_t patch_offset = graphs.invocation_count == 0 ? 0 : image.allocate<CalendarDispatchPatch>(total_tasks);
-    if (graphs.invocation_count != 0 && patch_offset == 0) return false;
+    span.graph_wait_count = source.graph_waits.size() - span.graph_waits;
+    for (uint32_t f = 0; f < span.fusion_count; ++f) {
+        const auto &group = source.fusions[span.first_fusion + f];
+        for (uint32_t m = 0; m < group.producer_count; ++m) {
+            if (group.producers[m] >= span.task_count) return false;
+            auto &task = source.graph_tasks[span.graph_tasks + group.producers[m]];
+            task.fused = true;
+            task.slot = group.slot;
+            task.target = group.credits;
+            if (group.defer_mask & (1u << m)) task.defer_bit = 1u << (24 + m);
+        }
+    }
+    return true;
+}
 
+bool encode_calendar_rows(
+    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, bool standalone, CalendarSource &source,
+    CalendarSpan &span
+) {
+    using Kind = CalendarImage::WaitKind;
+    CalendarProtocol local;
+    if (!plan.prepared && !prepare_calendar_protocol(phase, plan, clusters, local)) return false;
+    const auto &prepared = plan.prepared ? *plan.prepared : local;
+    const auto &layout = prepared.layout;
+    const auto &waits = layout.barrier_waits;
+    const auto n = phase.tasks.size();
+    if (layout.worker_count != clusters * PLATFORM_CORES_PER_BLOCKDIM ||
+        (source.workers && source.workers != layout.worker_count) || !waits.has_dimensions(plan.rows.size(), n) ||
+        phase.task_ids.size() != n || n == 0 || plan.rows.empty() || plan.rows.size() != phase.execution_rows ||
+        n > UINT32_MAX - source.tasks.size() || plan.rows.size() > UINT32_MAX - source.row_tasks.size())
+        return false;
+    source.workers = layout.worker_count;
+    source.uses_cluster_input_share |= prepared.uses_cluster_input_share;
+    const size_t end = prepared.barrier_count ? prepared.barrier_kinds_offset : prepared.prefix.size();
+    const size_t bytes = end - layout.rows_offset;
+    if (bytes > UINT32_MAX - source.rows.size()) return false;
+    span.first_byte = source.rows.size();
+    span.row_bytes = bytes;
+    span.first_row = source.row_tasks.size();
+    span.row_count = plan.rows.size();
+    span.binding_count = layout.binding_count;
+    span.first_lane = source.lanes.size();
+    span.first_task = source.tasks.size();
+    span.task_count = n;
+    span.first_barrier = source.barriers.size();
+    span.barrier_count = prepared.barrier_count;
+    span.first_exit = source.exits.size();
+    span.first_chain = source.chains.size();
+    span.first_member = source.members.size();
+    span.first_fusion = source.fusions.size();
+    source.rows.insert(source.rows.end(), prepared.prefix.begin() + layout.rows_offset, prepared.prefix.begin() + end);
+    if (standalone) {
+        // The ordinary-only row and binding offsets precede every optional diagnostic table.
+        CalendarOffsets offsets;
+        offsets.reserve<CalendarHeader>(1);
+        const auto rows = offsets.reserve<std::byte>(span.row_bytes, alignof(CalendarExecutionRow));
+        offsets.reserve<CalendarBarrierKind>(span.barrier_count);
+        span.standalone_bindings = offsets.reserve<CalendarDispatchLine>(1);
+        if (!offsets.valid) return false;
+        for (uint32_t i = 0; i < span.row_count; ++i) {
+            const uint32_t delta = i * sizeof(CalendarExecutionRow);
+            const auto row = calendar_resolve_row(prepared.row(i), rows + delta, span.standalone_bindings);
+            std::memcpy(source.rows.data() + span.first_byte + delta, &row, sizeof(row));
+        }
+    }
+    source.barriers.insert(source.barriers.end(), layout.barrier_schedule.begin(), layout.barrier_schedule.end());
+    for (const auto &row : plan.rows)
+        source.row_tasks.push_back(phase.task_ids[percounter_order_task_id(row.entry)]);
+    span.exit_worker = source.workers;
+    for (uint32_t w = 0; w < source.workers; ++w) {
+        const auto first = plan.indices[w];
+        const auto count = plan.indices[w + 1] - first;
+        span.longest = std::max(span.longest, count);
+        if (count && span.exit_worker == source.workers) span.exit_worker = w;
+        span.active_lanes += count != 0;
+        source.lanes.push_back({first, count});
+        source.lane_flags.push_back((!count || layout.plain_workers[w]) ? CALENDAR_LANE_PLAIN_CALLS : 0);
+    }
+    std::vector<bool> skip(n);
+    for (uint32_t t = 0; t < n; ++t) {
+        const auto &task = phase.tasks[t];
+        const auto observer = layout.completion_observers[t];
+        skip[t] = observer == CompletionObserver::BarrierOnly;
+        if (observer == CompletionObserver::PhaseExit && task.active_mask != 0)
+            source.exits.push_back(phase.task_ids[t]);
+        if (task.sync_start) {
+            auto &width = source.sync_widths[task.is_mix ? 2 : task.core_type_index];
+            width = std::max(width, static_cast<uint64_t>(task.block_num));
+        }
+        const auto credits = waits.fused_fanin_credits.empty() ? 0 : waits.fused_fanin_credits[t];
+        if (!credits) continue;
+        auto &group = source.fusions.emplace_back();
+        const auto &inputs = waits.task_fanins[t];
+        if (inputs.size() > group.producers.size()) return false;
+        group.producer_count = inputs.size();
+        group.credits = credits;
+        ++span.fusion_counts[group.producer_count];
+        group.slot = span.fanin_count++;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const uint32_t pred = inputs[i];
+            if (pred >= t) return false;
+            group.producers[i] = phase.task_ids[pred];
+            group.defer_mask |= uint32_t{phase.tasks[pred].may_defer} << i;
+            skip[pred] = true;
+        }
+    }
+    span.exit_count = source.exits.size() - span.first_exit;
+    span.fusion_count = source.fusions.size() - span.first_fusion;
+    CalendarCompletionPlan counters;
+    if (!CompletionChains{}.build(
+            phase, skip, counters, source.chains, source.members, standalone ? nullptr : &source.links
+        ))
+        return false;
+    span.chain_count = counters.slot_count;
+    span.member_count = source.members.size() - span.first_member;
+    for (size_t c = span.first_chain; c < source.chains.size(); ++c) {
+        const auto value = source.chains[c].demand;
+        span.max_credits = std::max(span.max_credits, value & CALENDAR_COUNT_MASK);
+        span.max_deferred = std::max(span.max_deferred, value >> 24);
+    }
+    CalendarOffsets auxiliary;
+    auxiliary.reserve<CalendarWait>(span.exit_count);
+    span.use_count = span.exit_count;
+    uint32_t group = 0;
+    for (uint32_t t = 0; t < n; ++t) {
+        const auto &shape = phase.tasks[t];
+        auto &task = source.tasks.emplace_back();
+        task.id = phase.task_ids[t];
+        task.rows = static_cast<uint32_t>(shape.block_num) * shape.subtask_count;
+        task.bindings = layout.binding_indexes[t];
+        task.counter = counters.tasks[t];
+        task.mask = shape.active_mask;
+        task.sync_start = shape.sync_start;
+        task.barrier_only = layout.completion_observers[t] == CompletionObserver::BarrierOnly;
+        task.has_predicate = shape.has_predicate;
+        task.defer_flags = shape.may_defer ? CALENDAR_MAY_DEFER : 0;
+        if (deferred_vector_task(shape) && (layout.shared_urma_rows.empty() || !layout.shared_urma_rows[t])) {
+            task.defer_flags |= CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
+            ++span.exclusive_urma_task_count;
+        }
+        source.has_deferred_tasks |= task.mask && shape.may_defer;
+        if (!shape.inline_completed && shape.timing_slot >= 0 && shape.timing_slot < NUM_TASK_TIMING_SLOTS) {
+            task.timing_slot = shape.timing_slot;
+            source.has_task_timing = true;
+        }
+        task.first_wait = source.waits.size();
+        const auto add = [&](Kind kind, uint32_t index, uint32_t target = 0) {
+            source.waits.push_back({0, kind, index, target});
+        };
+        const bool fused = !waits.fused_fanin_credits.empty() && waits.fused_fanin_credits[t];
+        if (layout.polls_task_fanins[t]) {
+            const auto &producers = waits.task_fanins[t];
+            if (fused) add(Kind::FUSED_FANIN, group);
+            else if (waits.summarized_fanins[t]) add(Kind::FANIN, span.fanin_count++, producers.size());
+            for (uint32_t pred : producers) {
+                if (pred >= t) return false;
+                add(fused ? Kind::FUSED_PRODUCER : Kind::COMPLETION, phase.task_ids[pred]);
+            }
+            task.wait_count = source.waits.size() - task.first_wait;
+            task.inline_wait = waits.has_inline_wait(t);
+            if (!task.wait_count || (task.inline_wait && task.wait_count != 1)) return false;
+        }
+        group += fused;
+        if (!layout.barrier_inputs.empty()) {
+            for (uint32_t pred : layout.barrier_inputs[t]) {
+                if (pred >= t) return false;
+                const auto &producer = source.tasks[span.first_task + pred];
+                if (!(producer.defer_flags & CALENDAR_MAY_DEFER)) continue;
+                add(producer.barrier_only ? Kind::BARRIER_DEFER : Kind::COMPLETION, producer.id, producer.rows);
+                ++task.barrier_wait_count;
+            }
+        }
+        if (!task.inline_wait) task.waits_offset = auxiliary.reserve<CalendarWait>(task.wait_count);
+        task.barrier_wait_offset = auxiliary.reserve<CalendarWait>(task.barrier_wait_count);
+        for (uint32_t i = task.first_wait; i < source.waits.size(); ++i) {
+            if (source.waits[i].kind != Kind::COMPLETION) continue;
+            span.use_count += (task.inline_wait && i == task.first_wait) ?
+                                  std::count_if(
+                                      task.bindings.begin(), task.bindings.end(),
+                                      [](auto index) {
+                                          return index != UINT32_MAX;
+                                      }
+                                  ) :
+                                  1;
+        }
+        if (phase.invocation >= 0 && !task.has_predicate)
+            task.extra_offset = auxiliary.reserve<CalendarExecutionExtra>(1);
+        else
+            task.extra_offset =
+                auxiliary.reserve<std::byte>(CALENDAR_PREFETCH_LINE_BYTES, CALENDAR_PREFETCH_LINE_BYTES);
+    }
+    span.auxiliary_bytes = auxiliary.size;
+    if (!auxiliary.valid) return false;
+    return span.longest != 0 && (phase.invocation < 0 || encode_graph_bindings(source, span));
+}
+
+bool layout_calendar(
+    const std::vector<CalendarSelection> &inputs, const GraphPlanInput &graphs, uint32_t outer_count, uint32_t clusters,
+    const CalendarSource::OrdinaryRecords &outer, bool pmu, CalendarUpload &upload, CalendarImage &image
+) {
     const uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     const bool has_graph = graphs.invocation_count != 0;
-    if (inputs.size() > CALENDAR_COUNT_MASK - workers || (!has_graph && inputs.size() > 1)) return false;
-    if (has_graph && (inputs.empty() || inputs.front().phase == nullptr || inputs.back().phase == nullptr))
+    if (!clusters || clusters > PLATFORM_MAX_BLOCKDIM || inputs.size() > CALENDAR_COUNT_MASK - workers ||
+        (has_graph && (!graphs.invocations || !graphs.templates || inputs.empty())) ||
+        (!has_graph && inputs.size() > 1))
         return false;
-    const uint32_t boundary_count = has_graph ? static_cast<uint32_t>(inputs.size() - 1) : 0;
-    if (boundary_count > CALENDAR_COUNT_MASK - workers) return false;
-    uint32_t initial_graph_invocation = 0;
-    std::vector<uint32_t> boundary_graphs(boundary_count, 0);
-    std::vector<uint32_t> graph_order;
-    std::vector<bool> graph_seen(graphs.invocation_count, false);
-    graph_order.reserve(graphs.invocation_count);
-    std::vector<bool> plain_lanes(workers, true);
-    std::vector<std::vector<RangeRecord>> ranges(workers);
-    std::map<CachedRangeCalendar::PhaseTemplateKey, RangeCalendarTemplate> templates;
-    std::map<const CachedRangeCalendar::PhaseTemplate *, uint32_t> prepared_offsets;
-    std::vector<const RangeCalendarTemplate *> phase_templates(inputs.size(), nullptr);
-    std::vector<uint32_t> phase_rows_offsets(inputs.size(), 0);
-    uint64_t total_binding_lines = 0;
-    uint32_t shared_bindings = 0;
-    uint32_t shared_replica_stride = 0;
-    if (has_graph) {
-        for (uint32_t p = 0; p < inputs.size(); ++p) {
-            const auto &input = inputs[p];
-            if (input.phase == nullptr || input.plan == nullptr) return false;
-            const RangeCalendarTemplate *layout = nullptr;
-            uint32_t rows_offset = 0;
-            if (prepared_templates != nullptr) {
-                const auto *phase_template = (*prepared_templates)[p];
-                const auto &source = phase_template->prepared;
-                auto [entry, inserted] = prepared_offsets.try_emplace(phase_template);
-                if (inserted) entry->second = append_range_template(image, source);
-                rows_offset = entry->second;
-                if (rows_offset == 0) return false;
-                layout = &source.layout;
-            } else {
-                if (input.execution_phase()->fanins.size() != input.execution_phase()->tasks.size() ||
-                    input.execution_phase()->task_ids.size() != input.execution_phase()->tasks.size()) {
-                    return false;
-                }
-                CachedRangeCalendar::PhaseTemplateKey key =
-                    make_phase_template_key(*input.execution_phase(), *input.plan, clusters);
-                auto [entry, inserted] = templates.try_emplace(key);
-                if (inserted && !emit_template(image, *input.execution_phase(), *input.plan, clusters, entry->second))
-                    return false;
-                layout = &entry->second;
-                rows_offset = layout->rows_offset;
-            }
-            phase_templates[p] = layout;
-            phase_rows_offsets[p] = rows_offset;
-            const size_t lines = (size_t{layout->binding_count} + 1) / 2;
-            const size_t guard_lines = (p > 0 && input.phase->invocation >= 0) ? 1 : 0;
-            const size_t reserved_lines = lines + guard_lines;
-            if (lines == 0 || reserved_lines > UINT32_MAX / sizeof(CalendarDispatchLine) ||
-                total_binding_lines >
-                    UINT32_MAX / sizeof(CalendarDispatchLine) / CALENDAR_DISPATCH_REPLICAS - reserved_lines)
-                return false;
-            total_binding_lines += reserved_lines;
+    auto &header = image.header;
+    header.worker_count = workers;
+    header.boundary_count = inputs.empty() ? 0 : inputs.size() - 1;
+    if (outer.positions.size() != inputs.size() || outer.order.size() != graphs.invocation_count ||
+        outer.span_by_rank.size() != graphs.invocation_count || outer.boundaries.size() != header.boundary_count ||
+        outer.lanes.size() != workers)
+        return false;
+    header.span_count = inputs.size();
+    header.initial_graph_invocation = outer.initial_graph;
+    upload.outer = &outer;
+    upload.spans.resize(inputs.size());
+    upload.lanes.resize(workers);
+    image.body_bases.resize(graphs.invocation_count);
+    uint32_t total_tasks = outer_count;
+    for (size_t i = 0; i < graphs.invocation_count; ++i) {
+        const auto &inv = graphs.invocations[i];
+        if (inv.template_index >= graphs.template_count) return false;
+        const auto count = graphs.templates[inv.template_index].tasks.size();
+        if (count > UINT32_MAX - total_tasks) return false;
+        const auto arguments = graphs.templates[inv.template_index].argument_bytes;
+        if (arguments > UINT64_MAX - upload.graph_argument_bytes) return false;
+        image.body_bases[i] = total_tasks;
+        if (const auto index = outer.span_by_rank[i]; index != UINT32_MAX) {
+            if (index >= inputs.size() || inputs[index].invocation != static_cast<int32_t>(i)) return false;
+            upload.spans[index].argument_offset = upload.graph_argument_bytes;
         }
-        shared_bindings =
-            image.allocate<CalendarDispatchLine>(static_cast<size_t>(total_binding_lines) * CALENDAR_DISPATCH_REPLICAS);
-        if (shared_bindings == 0) return false;
-        shared_replica_stride = static_cast<uint32_t>(total_binding_lines * sizeof(CalendarDispatchLine));
+        upload.graph_argument_bytes += arguments;
+        total_tasks += count;
     }
-    uint64_t shared_line_cursor = 0;
-    std::vector<CalendarBarrierKind> barrier_schedule;
-    uint32_t sequence_base = 0;
-    bool has_deferred_tasks = false;
+
+    CalendarOffsets offsets;
+    offsets.reserve<CalendarHeader>(1);
+    image.task_count = total_tasks;
+    image.fixed = &outer.bindings;
+    if (has_graph) {
+        header.outer_stride = outer.bindings.dispatch_stride;
+        header.outer_bindings = offsets.reserve<CalendarDispatchLine>(
+            outer.bindings.dispatch_stride / sizeof(CalendarDispatchLine) * CALENDAR_DISPATCH_REPLICAS
+        );
+        if (!outer.auxiliary.empty() &&
+            offsets.reserve<std::byte>(outer.auxiliary.size(), CALENDAR_PREFETCH_LINE_BYTES) != outer.auxiliary_offset)
+            return false;
+    }
+    header.patch_offset = offsets.reserve<CalendarGraphBinding>(graphs.invocation_count);
+    uint64_t lines = has_graph ? outer.bindings.dispatch_stride / sizeof(CalendarDispatchLine) : 0;
+    uint64_t sequence = 0;
+    uint64_t boot_rows = uint64_t{outer.boot_boundary} * workers;
+    bool ordinary_sampled = false;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto &input = inputs[i];
+        if (!input.source || !input.span || input.source->workers != workers ||
+            outer.positions[i].invocation != input.invocation)
+            return false;
+        const auto &span = *input.span;
+        auto &placed = upload.spans[i];
+        if (input.invocation >= 0) {
+            const auto inv = static_cast<uint32_t>(input.invocation);
+            if (inv >= graphs.invocation_count) return false;
+            placed.base = image.body_bases[inv];
+            if (i) ++lines;
+            placed.bindings = lines * sizeof(CalendarDispatchLine);
+            lines += (uint64_t{span.binding_count} + 1) / 2;
+        } else {
+            placed.bindings = outer.positions[i].bindings;
+            placed.auxiliary = outer.positions[i].auxiliary;
+            ordinary_sampled |= input.sample;
+        }
+        if (input.previous_use == UINT32_MAX) {
+            placed.first_span = i;
+            placed.rows = offsets.reserve<std::byte>(span.row_bytes, alignof(CalendarExecutionRow));
+            if (input.invocation >= 0) {
+                placed.tasks = offsets.reserve<CalendarGraphTask>(span.task_count);
+                placed.waits = offsets.reserve<CalendarGraphWait>(span.graph_wait_count);
+                placed.exits = offsets.reserve<uint32_t>(span.exit_count);
+            }
+        } else {
+            if (input.previous_use >= i || inputs[input.previous_use].span != &span) return false;
+            placed.first_span = upload.spans[input.previous_use].first_span;
+            const auto &shared = upload.spans[placed.first_span];
+            placed.rows = shared.rows;
+            placed.tasks = shared.tasks;
+            placed.waits = shared.waits;
+            placed.exits = shared.exits;
+        }
+        auto &shared = upload.spans[placed.first_span];
+        ++shared.references;
+        shared.last_span = i;
+        shared.sampled |= input.sample;
+        placed.sequence = sequence;
+        sequence += span.longest;
+        if (sequence > UINT32_MAX || !span.binding_count || (has_graph && span.exit_count > UINT16_MAX) ||
+            lines > UINT32_MAX / sizeof(CalendarDispatchLine) / CALENDAR_DISPATCH_REPLICAS)
+            return false;
+        header.has_samples |= input.sample;
+        if (outer.boot_finish || i < outer.boot_boundary) boot_rows += span.row_count;
+    }
+
+    // A lane's business rows cannot exceed the already checked sum of
+    // per-span maxima (sequence). Keep the inner loop free of overflow branches.
+    auto resources = outer.resources;
+    std::array<CalendarSource::LaneSummary, PLATFORM_MAX_CORES> totals;
+    std::copy(outer.lanes.begin(), outer.lanes.end(), totals.begin());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto &input = inputs[i];
+        const auto &shared = upload.spans[i];
+        if (input.invocation < 0 || !shared.references) continue;
+        const auto &span = *input.span;
+        resources.add(*input.source, span, shared.references);
+        const auto *slices = input.source->lanes.data() + span.first_lane;
+        const auto *flags = input.source->lane_flags.data() + span.first_lane;
+        const uint32_t last = shared.last_span;
+        const uint32_t sampled = shared.sampled;
+        const uint32_t repetitions = shared.references;
+        for (uint32_t w = 0; w < workers; ++w) {
+            auto &lane = totals[w];
+            const uint32_t rows = slices[w].count;
+            const uint32_t active = rows != 0;
+            lane.rows += rows * repetitions;
+            lane.last_span = std::max(lane.last_span, active * last);
+            lane.flags &= flags[w];
+            lane.sampled |= active & sampled;
+        }
+    }
+    if (!reserve_calendar_completion(inputs, resources, image.completion.slot_count, upload)) return false;
+    const uint64_t slots = resources.fanins + image.completion.slot_count + has_graph;
+    if (slots > UINT32_MAX || resources.active_slices > UINT32_MAX || resources.barriers > UINT32_MAX) return false;
+    image.fanin_slots = resources.fanins;
+    image.active_slices = resources.active_slices;
+    if (resources.exclusive_urma_task_count > image.task_count) return false;
+    image.exclusive_urma_task_count = resources.exclusive_urma_task_count;
+    image.sync_widths = resources.sync_widths;
+    image.uses_cluster_input_share = resources.uses_cluster_input_share;
+    image.has_task_timing = resources.has_task_timing;
+    header.has_deferred_tasks = resources.has_deferred_tasks;
+    for (size_t k = 0; k < resources.fusion_counts.size(); ++k)
+        image.fusion_counts[k] = resources.fusion_counts[k];
+    if (header.has_samples) image.sample_offsets.resize(inputs.size());
+    const bool split = !upload.split.empty();
+    if (has_graph && image.completion.slot_count) {
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            auto &placed = upload.spans[i];
+            const auto &span = *inputs[i].span;
+            if (!span.chain_count) continue;
+            if (split || placed.references) {
+                placed.chains =
+                    offsets.reserve<CalendarChain>(split ? upload.split[i].chains.size() : span.chain_count);
+                if (split || inputs[i].invocation < 0)
+                    placed.members = offsets.reserve<CalendarChainMember>(span.member_count);
+            } else {
+                const auto &shared = upload.spans[placed.first_span];
+                placed.chains = shared.chains;
+                placed.members = shared.members;
+            }
+        }
+    }
+    header.notify_slots_count = slots;
+    header.barrier_count = resources.barriers;
+    header.barrier_kinds_offset = offsets.reserve<CalendarBarrierKind>(header.barrier_count);
+    if (has_graph && image.completion.slot_count) {
+        header.completion_ranges = offsets.reserve<CalendarCompletionRange>(inputs.size());
+        header.completion_slots = image.completion.slot_count;
+        header.split_chains = split;
+    }
+    if (has_graph) {
+        header.replica_stride = lines * sizeof(CalendarDispatchLine);
+        upload.replica_stride = header.replica_stride;
+        if (split && outer.bindings.dispatch_stride) {
+            header.outer_patches = offsets.reserve<CalendarOuterPatch>(outer_count);
+            const auto slots = image.completion.slot_count;
+            static_cast<CalendarBindings &>(image) = outer.bindings;
+            image.completion.slot_count = slots;
+            image.fixed = nullptr;
+        }
+    } else if (!inputs.empty()) {
+        upload.replica_stride = outer.bindings.dispatch_stride;
+        const auto binding_begin = offsets.reserve<CalendarDispatchLine>(
+            outer.bindings.dispatch_stride / sizeof(CalendarDispatchLine) * CALENDAR_DISPATCH_REPLICAS
+        );
+        if (binding_begin != outer.positions.front().bindings ||
+            offsets.reserve<std::byte>(outer.auxiliary.size(), CALENDAR_PREFETCH_LINE_BYTES) != outer.auxiliary_offset)
+            return false;
+    }
+    const auto use_base = offsets.reserve<CalendarCompletionUse>(header.completion_ranges ? outer.uses.size() : 0);
+    uint32_t graph_fanin = image.completion.slot_count + outer.bindings.fanin_slot_count;
+    for (uint32_t i = 0; i < inputs.size(); ++i) {
+        const auto &span = *inputs[i].span;
+        auto &placed = upload.spans[i];
+        if (inputs[i].invocation < 0) {
+            if (header.completion_ranges && span.use_count)
+                placed.uses = use_base + outer.positions[i].first_use * sizeof(CalendarCompletionUse);
+        } else {
+            placed.fanin_base = graph_fanin;
+            graph_fanin += span.fanin_count;
+        }
+        if (placed.references) placed.slices = offsets.reserve<CalendarLaneSlice>(workers);
+        else placed.slices = upload.spans[placed.first_span].slices;
+        if (inputs[i].sample) image.sample_offsets[i] = offsets.reserve<CalendarTiming>(span.row_count);
+        if (pmu) placed.pmu = offsets.reserve<CalendarPmuCell>(span.row_count);
+    }
+    if (has_graph) header.notify_slots_offset = offsets.reserve<uint64_t>(slots);
+    header.boundary_arrivals_offset = offsets.reserve<uint64_t>(header.boundary_count);
+    header.boundary_graphs_offset = offsets.reserve<uint32_t>(header.boundary_count);
+    header.graph_order_offset = offsets.reserve<uint32_t>(outer.order.size());
+    constexpr uint32_t max_bootstrap_rows = 4096;
+    if (outer.boot_boundary && boot_rows <= max_bootstrap_rows)
+        header.bootstrap_lane_cut = (outer.boot_boundary << 1) | uint32_t{outer.boot_finish};
+    header.lanes_offset =
+        offsets.reserve<CalendarLane>(workers, has_graph ? alignof(CalendarLane) : sizeof(CalendarLane));
+    if (!has_graph) header.notify_slots_offset = offsets.reserve<uint64_t>(slots);
+    header.span_offset = offsets.reserve<CalendarSpanRecord>(inputs.size());
+    for (uint32_t w = 0; w < workers; ++w) {
+        auto &lane = upload.lanes[w];
+        const auto &total = totals[w];
+        if (total.rows > UINT32_MAX - header.boundary_count) return false;
+        lane.dispatch_replica_stride = upload.replica_stride;
+        lane.flags = total.flags;
+        lane.business_end = total.rows ? total.rows + total.last_span : 0;
+        lane.row_count = total.rows + header.boundary_count;
+        if (total.sampled || (ordinary_sampled && outer.lanes[w].rows) || (pmu && total.rows))
+            lane.diagnostics_offset = 1;
+        if (lane.diagnostics_offset && !has_graph)
+            lane.diagnostics_offset = offsets.reserve<CalendarRowDiagnostics>(lane.row_count);
+        if (lane.row_count) image.active_worker_end[w < clusters ? 0 : 1] = w + 1;
+    }
+    if (!offsets.valid) return false;
+    header.source_bytes = offsets.size;
+    if (has_graph) {
+        header.dispatch_offset = offsets.reserve<CalendarDispatchLine>(lines * CALENDAR_DISPATCH_REPLICAS);
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            auto &placed = upload.spans[i];
+            if (inputs[i].invocation < 0) placed.bindings -= header.outer_bindings;
+            placed.bindings += header.dispatch_offset;
+            if (inputs[i].invocation >= 0)
+                placed.auxiliary = offsets.reserve<std::byte>(inputs[i].span->auxiliary_bytes, 128);
+        }
+        header.graph_output_end = offsets.size;
+        for (auto &lane : upload.lanes) {
+            lane.rows_offset = offsets.reserve<CalendarExecutionRow>(std::max(1u, lane.row_count), 128);
+            if (lane.diagnostics_offset)
+                lane.diagnostics_offset = offsets.reserve<CalendarRowDiagnostics>(lane.row_count, 128);
+        }
+        if (header.completion_slots && !calendar_prefix_stride(header.completion_slots)) return false;
+        if (header.completion_slots)
+            header.prefix_offset = offsets.reserve<std::byte>(
+                uint64_t{calendar_prefix_stride(header.completion_slots)} * PLATFORM_MAX_AICPU_THREADS, 128
+            );
+    }
+    if (!inputs.empty()) {
+        const auto &last = *inputs.back().span;
+        if (last.exit_count) {
+            if (last.exit_worker >= workers) return false;
+            auto &lane = upload.lanes[last.exit_worker];
+            lane.exit_wait_offset = upload.spans.back().auxiliary;
+            lane.exit_wait_count = last.exit_count;
+        }
+    }
+    header.execution_bytes = offsets.size;
+    return offsets.valid;
+}
+
+namespace {
+bool emit_outer_bindings(
+    CalendarBindings &image, const CalendarSource &source, const CalendarSpan &span, const CalendarUpload::Span &placed,
+    std::byte *auxiliary
+) {
+    const uint32_t bindings = placed.bindings;
+    const auto first_fanin = image.fanin_slot_count;
+    const auto first_fusion = image.fused_fanins.size();
+    if (span.fanin_count > UINT32_MAX - first_fanin) return false;
+    image.fanin_slot_count += span.fanin_count;
+    for (uint32_t f = 0; f < span.fusion_count; ++f) {
+        auto group = source.fusions[span.first_fusion + f];
+        group.slot += first_fanin;
+        image.fused_fanins.push_back(group);
+    }
+    const uint32_t exit_offset = placed.auxiliary;
+    using Kind = CalendarImage::WaitKind;
+    for (uint32_t i = 0; i < span.exit_count; ++i)
+        image.waits.push_back(
+            {static_cast<uint32_t>(exit_offset + i * sizeof(CalendarWait)), Kind::COMPLETION,
+             source.exits[span.first_exit + i], 0}
+        );
+    uint32_t emitted = 0;
+    for (uint32_t t = 0; t < span.task_count; ++t) {
+        const auto &task = source.tasks[span.first_task + t];
+        if (task.id >= image.completion.tasks.size()) return false;
+        const uint32_t global = task.id;
+        const auto emit_waits = [&](uint32_t offset, bool inlined) {
+            for (uint32_t i = 0; i < task.wait_count; ++i) {
+                auto patch = source.waits[task.first_wait + i];
+                patch.offset = offset + i * sizeof(CalendarWait);
+                patch.inlined = inlined;
+                patch.index += patch.kind == Kind::FANIN       ? first_fanin :
+                               patch.kind == Kind::FUSED_FANIN ? first_fusion :
+                                                                 0;
+                image.waits.push_back(patch);
+            }
+        };
+        const auto &role_bindings = task.bindings;
+        const bool inline_wait = task.inline_wait;
+        uint32_t wait_offset = 0;
+        uint32_t barrier_wait = 0;
+        image.completion.tasks[global] = task.counter;
+        image.barrier_only_completion[global] = task.barrier_only;
+        if (task.wait_count && !inline_wait) {
+            wait_offset = placed.auxiliary + task.waits_offset;
+            if (!wait_offset) return false;
+            emit_waits(wait_offset, false);
+        }
+        barrier_wait = task.barrier_wait_count ? placed.auxiliary + task.barrier_wait_offset : 0;
+        if (task.barrier_wait_count && !barrier_wait) return false;
+        for (uint32_t i = 0; i < task.barrier_wait_count; ++i) {
+            auto patch = source.waits[task.first_wait + task.wait_count + i];
+            patch.offset = barrier_wait + i * sizeof(CalendarWait);
+            image.waits.push_back(patch);
+        }
+
+        const CalendarExecutionExtra extra{
+            global,
+            task.timing_slot,
+            0,
+            barrier_wait,
+            task.barrier_wait_count,
+            task.defer_flags,
+            task.has_predicate && task.rows > 1
+        };
+        const uint32_t extra_offset = placed.auxiliary + task.extra_offset;
+        std::memcpy(auxiliary + task.extra_offset, &extra, sizeof(extra));
+        image.extras.push_back({extra_offset, global});
+        for (uint32_t role = 0; role < 3; ++role) {
+            const uint32_t index = role_bindings[role];
+            if (index == UINT32_MAX) continue;
+            // Dense role indices guarantee that only the final half-line
+            // of an odd span can remain unwritten after binding.
+            if (index != emitted || index >= span.binding_count) return false;
+            ++emitted;
+            const auto offset = static_cast<uint32_t>(bindings + index * sizeof(CalendarDispatch));
+            uint32_t role_wait_offset = wait_offset;
+            uint32_t inline_wait_index = UINT32_MAX;
+            if (inline_wait) {
+                role_wait_offset = offset + offsetof(CalendarDispatch, inline_wait);
+                inline_wait_index = static_cast<uint32_t>(image.waits.size());
+                emit_waits(role_wait_offset, true);
+            }
+            image.dispatches.push_back({offset, global, role, inline_wait_index, role_wait_offset, extra_offset});
+        }
+    }
+    return emitted == span.binding_count;
+}
+}  // namespace
+
+// The immutable offsets and inline wait references are checked once, before
+// the plan can be published. Dynamic addresses are bound independently.
+bool CalendarBindings::valid_dispatches() const {
+    const uint64_t end = dispatch_begin + uint64_t{dispatch_stride} * CALENDAR_DISPATCH_REPLICAS;
+    if (end > auxiliary_end) return false;
+    size_t inline_count = 0;
+    for (const auto &wait : waits) {
+        if (wait.inlined) ++inline_count;
+        else if (wait.offset < end || uint64_t{wait.offset} + sizeof(CalendarWait) > auxiliary_end) return false;
+    }
+    for (const auto &patch : dispatches) {
+        if (patch.offset < dispatch_begin ||
+            uint64_t{patch.offset - dispatch_begin} + sizeof(CalendarDispatch) > dispatch_stride ||
+            patch.extra_offset < end || uint64_t{patch.extra_offset} + sizeof(CalendarExecutionExtra) > auxiliary_end)
+            return false;
+        const bool inlined = patch.waits_offset == patch.offset + offsetof(CalendarDispatch, inline_wait);
+        if (inlined) {
+            if (!inline_count || patch.inline_wait_index >= waits.size()) return false;
+            const auto &wait = waits[patch.inline_wait_index];
+            if (!wait.inlined || wait.offset != patch.waits_offset) return false;
+            --inline_count;
+        } else if (patch.inline_wait_index != UINT32_MAX ||
+                   (patch.waits_offset && (patch.waits_offset < end ||
+                                           uint64_t{patch.waits_offset} + sizeof(CalendarWait) > auxiliary_end))) {
+            return false;
+        }
+    }
+    return inline_count == 0;
+}
+
+// All ordinary records share the same compact address space even if a Graph
+// separates adjacent ordinary spans. Only the execution replica stride varies.
+bool encode_outer_records(
+    CalendarSource &source, const std::vector<CalendarSelection> &inputs, uint32_t count, uint32_t graph_count
+) {
+    auto records = std::make_unique<CalendarSource::OrdinaryRecords>();
+    auto &bindings = records->bindings;
+    bindings.completion.tasks.resize(count);
+    bindings.barrier_only_completion.resize(count);
+    bindings.waits.reserve(source.waits.size() + source.exits.size());
+    bindings.extras.reserve(source.tasks.size());
+    records->lanes.assign(source.workers, {0, 0, CALENDAR_LANE_PLAIN_CALLS, 0});
+    records->boundaries.resize(inputs.empty() ? 0 : inputs.size() - 1);
+    records->positions.reserve(inputs.size());
+    records->span_by_rank.assign(graph_count, UINT32_MAX);
+    uint64_t lines = 0;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto &input = inputs[i];
+        records->positions.push_back({input.invocation});
+        if (input.invocation >= 0) {
+            const auto rank = static_cast<uint32_t>(input.invocation);
+            if (rank >= graph_count || records->span_by_rank[rank] != UINT32_MAX) return false;
+            records->span_by_rank[rank] = i;
+            records->order.push_back(rank);
+            if (!i) records->initial_graph = rank + 1;
+            else {
+                records->boundaries[i - 1] = rank + 1;
+                if (!records->boot_boundary) records->boot_boundary = i;
+            }
+        } else {
+            if (!input.span || input.source != &source) return false;
+            lines += (uint64_t{input.span->binding_count} + 1) / 2;
+        }
+    }
+    for (uint32_t i = 0; i < graph_count; ++i)
+        if (records->span_by_rank[i] == UINT32_MAX) records->order.push_back(i);
+    if (!records->boundaries.empty() && !records->boot_boundary) {
+        records->boot_boundary = records->boundaries.size();
+        records->boot_finish = true;
+    }
+    if (lines > UINT32_MAX / sizeof(CalendarDispatchLine) / CALENDAR_DISPATCH_REPLICAS) return false;
+    bindings.dispatch_stride = lines * sizeof(CalendarDispatchLine);
+    uint32_t next = 0;
+    if (lines) {
+        next = graph_count ? sizeof(CalendarHeader) : inputs.front().span->standalone_bindings;
+        if (!next || next % alignof(CalendarDispatchLine)) return false;
+        bindings.dispatch_begin = next;
+        const uint64_t end = next + uint64_t{bindings.dispatch_stride} * CALENDAR_DISPATCH_REPLICAS;
+        if (end > UINT32_MAX) return false;
+        records->auxiliary_offset = end;
+    }
+    bindings.dispatches.reserve(lines * 2);
+    CalendarOffsets aux;
+    for (uint32_t i = 0; i < inputs.size(); ++i) {
+        if (inputs[i].invocation >= 0) continue;
+        const auto &span = *inputs[i].span;
+        records->resources.add(source, span);
+        auto &pos = records->positions[i];
+        pos.bindings = next;
+        next += ((uint64_t{span.binding_count} + 1) / 2) * sizeof(CalendarDispatchLine);
+        const auto start = aux.reserve<std::byte>(span.auxiliary_bytes, CALENDAR_PREFETCH_LINE_BYTES);
+        if (!aux.valid || aux.size > UINT32_MAX - records->auxiliary_offset) return false;
+        pos.auxiliary = records->auxiliary_offset + start;
+        for (uint32_t w = 0; w < source.workers; ++w) {
+            const auto k = span.first_lane + w;
+            const auto rows = source.lanes[k].count;
+            if (!rows) continue;
+            auto &lane = records->lanes[w];
+            if (rows > UINT32_MAX - lane.rows) return false;
+            lane.rows += rows;
+            lane.last_span = i;
+            lane.flags &= source.lane_flags[k];
+        }
+    }
+    records->auxiliary.resize(aux.size);
+    bindings.auxiliary_end = records->auxiliary_offset + aux.size;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        if (inputs[i].invocation >= 0) continue;
+        const auto &span = *inputs[i].span;
+        auto &pos = records->positions[i];
+        const size_t first_wait = bindings.waits.size();
+        CalendarUpload::Span placed{};
+        placed.bindings = pos.bindings;
+        placed.auxiliary = pos.auxiliary;
+        if (!emit_outer_bindings(
+                bindings, source, span, placed, records->auxiliary.data() + (pos.auxiliary - records->auxiliary_offset)
+            ))
+            return false;
+        if (!graph_count) continue;
+        pos.first_use = records->uses.size();
+        for (size_t j = first_wait; j < bindings.waits.size(); ++j) {
+            const auto &wait = bindings.waits[j];
+            if (wait.kind == CalendarWaitKind::COMPLETION)
+                records->uses.push_back({wait.index, wait.offset | uint32_t{wait.inlined}});
+        }
+        if (records->uses.size() - pos.first_use != span.use_count) return false;
+    }
+    bindings.completion.slot_count = records->resources.chain_count;
+    if (!bindings.valid_dispatches()) return false;
+    decltype(source.tasks){}.swap(source.tasks);
+    decltype(source.waits){}.swap(source.waits);
+    decltype(source.exits){}.swap(source.exits);
+    decltype(source.fusions){}.swap(source.fusions);
+    source.ordinary = std::move(records);
+    return true;
+}
+
+bool write_calendar(
+    const std::vector<CalendarSelection> &inputs, const GraphPlanInput &graphs, const CalendarUpload &upload,
+    CalendarImage &image, const SchedulerTaskMetadata *pmu_outer_tasks
+) {
+    const auto &header = image.header;
+    auto *dst = image.data();
+    if (!dst || upload.spans.size() != inputs.size()) return false;
+    const bool has_graph = graphs.invocation_count != 0;
+    const uint32_t replica_stride = upload.replica_stride;
+    const uint32_t workers = header.worker_count;
+    const uint32_t patch_offset = header.patch_offset;
+    const uint32_t completion_ranges = header.completion_ranges;
+    const bool split = header.split_chains;
+    const auto &outer = *upload.outer;
+    if (!outer.auxiliary.empty())
+        std::memcpy(dst + outer.auxiliary_offset, outer.auxiliary.data(), outer.auxiliary.size());
+    if (has_graph) {
+        if (header.outer_patches) {
+            std::memset(dst + header.outer_patches, 0, image.completion.tasks.size() * sizeof(CalendarOuterPatch));
+            for (const auto &d : outer.bindings.dispatches) {
+                const uint32_t target = header.dispatch_offset + (d.offset - header.outer_bindings);
+                image.store(
+                    header.outer_patches + d.global_task * sizeof(CalendarOuterPatch) + d.role * sizeof(uint32_t),
+                    target
+                );
+            }
+        }
+        std::memcpy(dst + header.graph_order_offset, outer.order.data(), outer.order.size() * sizeof(uint32_t));
+        if (!outer.boundaries.empty()) {
+            std::memcpy(
+                dst + header.boundary_graphs_offset, outer.boundaries.data(), outer.boundaries.size() * sizeof(uint32_t)
+            );
+            std::memset(dst + header.boundary_arrivals_offset, 0, outer.boundaries.size() * sizeof(uint64_t));
+        }
+    }
+    image.store(0, header);
+    uint32_t barrier = header.barrier_kinds_offset;
     for (uint32_t p = 0; p < inputs.size(); ++p) {
         const auto &input = inputs[p];
-        if (input.phase == nullptr || input.plan == nullptr) return false;
-        const auto &phase = *input.execution_phase();
-        const auto slot = input.phase->invocation;
-        const auto &plan = *input.plan;
-        if (slot >= 0) {
-            const auto inv = static_cast<size_t>(slot);
-            if (inv >= graphs.invocation_count || graph_seen[inv]) return false;
-            graph_seen[inv] = true;
-            if (p == 0) {
-                initial_graph_invocation = static_cast<uint32_t>(inv) + 1;
-            } else {
-                if (p > boundary_count) return false;
-                boundary_graphs[p - 1] = static_cast<uint32_t>(inv) + 1;
-            }
-            graph_order.push_back(static_cast<uint32_t>(inv));
+        const auto &source = *input.source;
+        const auto &span = *input.span;
+        const auto &placed = upload.spans[p];
+        const auto *graph =
+            input.invocation < 0 ? nullptr : &graphs.templates[graphs.invocations[input.invocation].template_index];
+        const uint32_t base = placed.base;
+        const uint32_t rows_offset = placed.rows;
+        if (!graph && (span.binding_count & 1U)) {
+            const auto padding = outer.positions[p].bindings + span.binding_count * sizeof(CalendarDispatch);
+            for (uint32_t r = 0; r < CALENDAR_DISPATCH_REPLICAS; ++r)
+                std::memset(dst + padding + r * outer.bindings.dispatch_stride, 0, sizeof(CalendarDispatch));
         }
-        const auto *invocation = slot < 0 ? nullptr : &graphs.invocations[slot];
-        const auto *graph = invocation == nullptr ? nullptr : &graphs.templates[invocation->template_index];
-        const uint32_t base = graph == nullptr ? 0 : body_base[slot];
-        const auto *prepared = !has_graph ? plan.prepared.get() : nullptr;
-        RangeCalendarTemplate ordinary_template;
-        const RangeCalendarTemplate *layout;
-        uint32_t rows_offset;
-        if (prepared != nullptr) {
-            image.bytes = prepared->prefix;
-            image.barrier_kinds_offset = prepared->barrier_kinds_offset;
-            image.barrier_count = prepared->barrier_count;
-            image.uses_cluster_input_share = prepared->uses_cluster_input_share;
-            layout = &prepared->layout;
-            rows_offset = layout->rows_offset;
-        } else {
-            if (has_graph) {
-                layout = phase_templates[p];
-                rows_offset = phase_rows_offsets[p];
-            } else {
-                // Non-Graph runs have at most one phase, so skip composite shape
-                // key construction and emit directly into the stack-local template.
-                if (!emit_template(image, phase, plan, clusters, ordinary_template)) return false;
-                layout = &ordinary_template;
-                rows_offset = layout->rows_offset;
-            }
-            const auto &schedule = layout->barrier_schedule;
-            if (schedule.size() > UINT32_MAX - barrier_schedule.size()) return false;
-            barrier_schedule.insert(barrier_schedule.end(), schedule.begin(), schedule.end());
-        }
-        const auto &tmpl = *layout;
-        const auto &waits = tmpl.barrier_waits;
-
-        std::vector<uint32_t> fused_consumers;
-        std::vector<bool> no_counter;
-        materialize_fused_fanins(phase, waits, base, image, fused_consumers, no_counter);
-        if (!tmpl.barrier_schedule.empty() || has_graph) {
-            image.barrier_only_completion.resize(total_tasks);
-            no_counter.resize(phase.tasks.size());
-            for (uint32_t task = 0; task < phase.tasks.size(); ++task) {
-                if (tmpl.completion_observers[task] != CompletionObserver::BarrierOnly) continue;
-                image.barrier_only_completion[physical_task(task, phase, base)] = true;
-                no_counter[task] = true;
-            }
-        }
-        if (!chains.append_phase(phase, base, no_counter)) return false;
-
-        std::vector<uint32_t> exit_tasks;
-        for (uint32_t task = 0; task < phase.tasks.size(); ++task)
-            if (tmpl.completion_observers[task] == CompletionObserver::PhaseExit && phase.tasks[task].active_mask != 0)
-                exit_tasks.push_back(physical_task(task, phase, base));
-        if (has_graph && exit_tasks.size() > UINT16_MAX) return false;
-        const uint32_t exit_offset = image.allocate<CalendarWait>(exit_tasks.size());
-        if (!exit_tasks.empty() && exit_offset == 0) return false;
-        for (size_t i = 0; i < exit_tasks.size(); ++i)
-            image.waits.push_back(
-                {static_cast<uint32_t>(exit_offset + i * sizeof(CalendarWait)),
-                 RangeCalendarImage::WaitKind::COMPLETION, exit_tasks[i], 0}
+        if (placed.references) {
+            std::memcpy(
+                dst + placed.slices, source.lanes.data() + span.first_lane, workers * sizeof(CalendarLaneSlice)
             );
-
-        // A Graph materialization patch owns the entire cache line of each dispatch.
-        const size_t lines = (size_t{tmpl.binding_count} + 1) / 2;
-        uint32_t bindings = 0;
-        uint32_t replica_stride = 0;
-        if (has_graph) {
-            if (p > 0 && phase.invocation >= 0) ++shared_line_cursor;
-            bindings = shared_bindings + static_cast<uint32_t>(shared_line_cursor * sizeof(CalendarDispatchLine));
-            shared_line_cursor += lines;
-            replica_stride = shared_replica_stride;
-        } else {
-            bindings = image.allocate<CalendarDispatchLine>(lines * CALENDAR_DISPATCH_REPLICAS);
-            if (bindings == 0) return false;
-            replica_stride = static_cast<uint32_t>(lines * sizeof(CalendarDispatchLine));
+            std::memcpy(dst + placed.rows, source.rows.data() + span.first_byte, span.row_bytes);
         }
-
-        for (uint32_t task = 0; task < phase.tasks.size(); ++task) {
-            const uint32_t global = physical_task(task, phase, base);
-            const auto &task_input = phase.tasks[task];
-            if (task_input.sync_start) {
-                const uint32_t domain = task_input.is_mix ? 2 : task_input.core_type_index;
-                image.sync_widths[domain] =
-                    std::max(image.sync_widths[domain], static_cast<uint64_t>(task_input.block_num));
+        const auto chain_count = split ? upload.split[p].chains.size() : span.chain_count;
+        if (placed.chains && (split || placed.references)) {
+            const auto *chains = split ? upload.split[p].chains.data() : source.chains.data() + span.first_chain;
+            std::memcpy(dst + placed.chains, chains, chain_count * sizeof(CalendarChain));
+            if (placed.members) {
+                const auto *members =
+                    split ? upload.split[p].members.data() : source.members.data() + span.first_member;
+                std::memcpy(dst + placed.members, members, span.member_count * sizeof(CalendarChainMember));
             }
-            const auto &producers = waits.task_fanins[task];
-            const bool fanin = waits.summarized_fanins[task];
-            const uint32_t group = fused_consumers.empty() ? UINT32_MAX : fused_consumers[task];
-            const auto emit_waits = [&](uint32_t wait_offset, bool inlined) {
-                if (group != UINT32_MAX) {
-                    image.waits.push_back({wait_offset, RangeCalendarImage::WaitKind::FUSED_FANIN, group, 0, inlined});
-                } else if (fanin) {
-                    image.waits.push_back(
-                        {wait_offset, RangeCalendarImage::WaitKind::FANIN, image.fanin_slot_count++,
-                         static_cast<uint32_t>(producers.size()), inlined}
-                    );
-                }
-                const auto kind = group != UINT32_MAX ? RangeCalendarImage::WaitKind::FUSED_PRODUCER :
-                                                        RangeCalendarImage::WaitKind::COMPLETION;
-                for (size_t i = 0; i < producers.size(); ++i) {
-                    const int32_t producer = producers[i];
-                    if (producer < 0 || static_cast<uint32_t>(producer) >= task) return false;
-                    image.waits.push_back(
-                        {static_cast<uint32_t>(wait_offset + (i + fanin) * sizeof(CalendarWait)), kind,
-                         physical_task(producer, phase, base), 0, inlined}
-                    );
-                }
-                return true;
-            };
-            const auto &role_bindings = tmpl.binding_indexes[task];
-            const bool inline_wait = waits.has_inline_wait(task);
-            uint32_t wait_offset = 0;
-            if (tmpl.polls_task_fanins[task] && !inline_wait) {
-                wait_offset = image.allocate<CalendarWait>(producers.size() + fanin);
-                if (wait_offset == 0 || !emit_waits(wait_offset, false)) return false;
-            }
-            const int32_t slot = task_input.timing_slot;
-            const bool timed = !task_input.inline_completed && slot >= 0 && slot < NUM_TASK_TIMING_SLOTS;
-            image.has_task_timing |= timed;
-            const auto prefetch =
-                graph == nullptr ? CalendarArgumentPrefetch{} : graph->tasks[phase.task_ids[task]].prefetch;
-            has_deferred_tasks |= task_input.active_mask != 0 && task_input.may_defer;
-            uint32_t barrier_wait = 0;
-            uint32_t barrier_count = 0;
-            if (!tmpl.barrier_inputs.empty()) {
-                const auto &barrier_producers = tmpl.barrier_inputs[task];
-                const auto may_defer = [&](int32_t producer) {
-                    return phase.tasks[producer].may_defer;
-                };
-                barrier_count =
-                    static_cast<uint32_t>(std::count_if(barrier_producers.begin(), barrier_producers.end(), may_defer));
-                if (barrier_count != 0) {
-                    barrier_wait = image.allocate<CalendarWait>(barrier_count);
-                    if (barrier_wait == 0) return false;
-                }
-                uint32_t i = 0;
-                for (int32_t producer : barrier_producers) {
-                    if (!may_defer(producer)) continue;
-                    const uint32_t physical = physical_task(producer, phase, base);
-                    const auto &shape = phase.tasks[producer];
-                    const auto credits = static_cast<uint32_t>(shape.block_num) * shape.subtask_count;
-                    const auto kind = image.barrier_only_completion[physical] ?
-                                          RangeCalendarImage::WaitKind::BARRIER_DEFER :
-                                          RangeCalendarImage::WaitKind::COMPLETION;
-                    image.waits.push_back(
-                        {static_cast<uint32_t>(barrier_wait + i * sizeof(CalendarWait)), kind, physical, credits}
-                    );
-                    ++i;
-                }
-            }
-            uint32_t defer = task_input.may_defer ? CALENDAR_MAY_DEFER : 0;
-            if (deferred_vector_task(task_input) && (tmpl.shared_urma_rows.empty() || !tmpl.shared_urma_rows[task])) {
-                defer |= CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
-                ++image.exclusive_urma_task_count;
-            }
-            const CalendarExecutionExtra extra{
-                global,
-                timed ? slot : TASK_TIMING_SLOT_NONE,
-                0,
-                barrier_wait,
-                barrier_count,
-                defer,
-                task_input.has_predicate && (task_input.block_num > 1 || task_input.subtask_count > 1)
-            };
-            const uint32_t extra_offset =
-                emit_execution_extra(image, extra, graph == nullptr || task_input.has_predicate);
-            if (extra_offset == 0) return false;
-            image.extras.push_back({extra_offset, global, graph != nullptr});
-            CalendarDispatchPatch patch{};
-            patch.replica_tensor_count = prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor);
-            patch.dispatch_replica_stride = replica_stride;
-            if (task_input.has_predicate) patch.predicate_extra_offset = extra_offset;
-            for (uint32_t role = 0; role < 3; ++role) {
-                const uint32_t index = role_bindings[role];
-                if (index == UINT32_MAX) continue;
-                const auto offset = static_cast<uint32_t>(bindings + index * sizeof(CalendarDispatch));
-                uint32_t role_wait_offset = wait_offset;
-                uint32_t inline_wait_index = UINT32_MAX;
-                if (tmpl.polls_task_fanins[task] && inline_wait) {
-                    role_wait_offset = offset + offsetof(CalendarDispatch, inline_wait);
-                    inline_wait_index = static_cast<uint32_t>(image.waits.size());
-                    if (!emit_waits(role_wait_offset, true)) return false;
-                }
-                image.store(offset + offsetof(CalendarDispatch, waits_offset), role_wait_offset);
-                image.store(offset + offsetof(CalendarDispatch, extra_offset), extra_offset);
-                image.store(
-                    offset + offsetof(CalendarDispatch, prefetch_word), calendar_argument_prefetch_word(prefetch)
+        }
+        if (span.barrier_count) {
+            const uint32_t bytes = span.barrier_count * sizeof(CalendarBarrierKind);
+            std::memcpy(dst + barrier, source.barriers.data() + span.first_barrier, bytes);
+            barrier += bytes;
+        }
+        if (graph) {
+            if (placed.references) {
+                std::memcpy(
+                    dst + placed.tasks, source.graph_tasks.data() + span.graph_tasks,
+                    span.task_count * sizeof(CalendarGraphTask)
                 );
-                image.store(offset + offsetof(CalendarDispatch, profile_task_id), global);
-                image.dispatches.push_back({offset, global, graph != nullptr, role, replica_stride, inline_wait_index});
-                if (graph != nullptr && task_input.active_mask != 0) patch.dispatch_offsets[role] = offset;
+                if (span.graph_wait_count)
+                    std::memcpy(
+                        dst + placed.waits, source.graph_waits.data() + span.graph_waits,
+                        span.graph_wait_count * sizeof(CalendarGraphWait)
+                    );
+                if (span.exit_count)
+                    std::memcpy(
+                        dst + placed.exits, source.exits.data() + span.first_exit, span.exit_count * sizeof(uint32_t)
+                    );
             }
-            if (graph != nullptr) image.store(patch_offset + global * sizeof(CalendarDispatchPatch), patch);
+            if (placed.argument_offset > UINT64_MAX - upload.graph_argument_base) return false;
+            const CalendarGraphBinding binding{
+                placed.tasks,
+                placed.waits,
+                span.graph_wait_count,
+                placed.exits,
+                span.exit_count,
+                placed.bindings,
+                span.binding_count,
+                placed.auxiliary,
+                span.auxiliary_bytes,
+                placed.fanin_base,
+                span.fanin_count,
+                span.task_count,
+                graph->argument_bytes ? upload.graph_argument_base + placed.argument_offset : 0,
+                graph->argument_bytes
+            };
+            image.store(patch_offset + input.invocation * sizeof(binding), binding);
         }
-
-        const uint32_t samples = input.sample ? image.allocate<CalendarTiming>(plan.rows.size()) : 0;
-        if (input.sample && samples == 0) return false;
-        image.sample_offsets.push_back(samples);
-
-        const uint32_t pmu = pmu_outer_tasks == nullptr ? 0 : image.allocate<CalendarPmuCell>(plan.rows.size());
+        if (split && !graph) {
+            const auto &mapped = upload.split[p];
+            uint32_t member = 0;
+            for (uint32_t c = 0; c < mapped.chains.size(); ++c) {
+                while (member < mapped.chains[c].end) {
+                    const auto &entry = mapped.members[member++];
+                    image.completion.tasks[base + entry.task] = {c, entry.target, entry.defer_bit};
+                }
+            }
+        }
+        if (completion_ranges) {
+            const uint32_t uses = graph ? 0 : span.use_count;
+            if (uses)
+                std::memcpy(
+                    dst + placed.uses, outer.uses.data() + outer.positions[p].first_use,
+                    uses * sizeof(CalendarCompletionUse)
+                );
+            const CalendarCompletionRange range{placed.chains,  static_cast<uint32_t>(chain_count),
+                                                placed.members, base,
+                                                placed.uses,    uses,
+                                                replica_stride};
+            image.store(completion_ranges + p * sizeof(range), range);
+        }
+        const auto sample = input.sample ? image.sample_offsets[p] : 0;
+        if (sample) std::memset(dst + sample, 0, span.row_count * sizeof(CalendarTiming));
+        const auto pmu = placed.pmu;
         if (pmu_outer_tasks != nullptr) {
             if (pmu == 0) return false;
-            for (uint32_t i = 0; i < plan.rows.size(); ++i) {
+            std::memset(dst + pmu, 0, span.row_count * sizeof(CalendarPmuCell));
+            for (uint32_t i = 0; i < span.row_count; ++i) {
                 const auto row = image.load<CalendarExecutionRow>(rows_offset + i * sizeof(CalendarExecutionRow));
                 if ((row.flags & CALENDAR_EXEC_CONTROL) != 0) continue;
-                const auto task = static_cast<uint32_t>(percounter_order_task_id(plan.rows[i].entry));
+                const auto id = source.row_tasks[span.first_row + i];
                 const uint32_t role = row.flags & CALENDAR_EXEC_ROLE_MASK;
-                const auto kernel_id = graph == nullptr ? pmu_outer_tasks[phase.task_ids[task]].kernel_ids[role] :
-                                                          graph->tasks[phase.task_ids[task]].kernel_ids[role];
+                const auto kernel_id =
+                    graph == nullptr ? pmu_outer_tasks[id].kernel_ids[role] : graph->tasks[id].kernel_ids[role];
                 if (kernel_id == UINT16_MAX) return false;
                 image.store(
                     pmu + i * sizeof(CalendarPmuCell) + offsetof(CalendarPmuCell, kernel_id),
@@ -609,471 +1073,36 @@ bool assemble_range_calendar(
                 );
             }
         }
-
-        // Poll otherwise unobserved defer records after this worker's final row.
-        // Other workers can finish their ranges while this one settles the records.
-        uint32_t exit_worker = 0;
-        if (!exit_tasks.empty()) {
-            while (exit_worker < workers && plan.indices[exit_worker] == plan.indices[exit_worker + 1])
-                ++exit_worker;
-            if (exit_worker == workers) return false;
-        }
-
-        uint32_t longest = 0;
-        for (uint32_t worker = 0; worker < workers; ++worker) {
-            const uint32_t first = plan.indices[worker];
-            const uint32_t last = plan.indices[worker + 1];
-            longest = std::max(longest, last - first);
-            if (first == last) continue;
-            plain_lanes[worker] = plain_lanes[worker] && tmpl.plain_workers[worker];
-            const bool settles = worker == exit_worker && !exit_tasks.empty();
-            const uint32_t begin = rows_offset + first * sizeof(CalendarExecutionRow);
-            ranges[worker].push_back(
-                {{begin, last - first, bindings, sequence_base, settles ? exit_offset : 0,
-                  settles ? static_cast<uint32_t>(exit_tasks.size()) : 0, has_graph ? p : 0,
-                  pmu == 0 ? 0 : static_cast<uint32_t>(pmu + first * sizeof(CalendarPmuCell)), replica_stride},
-                 samples == 0 ? 0 : static_cast<uint32_t>(samples + first * sizeof(CalendarTiming))}
-            );
-        }
-        if (longest == 0 || longest > UINT32_MAX - sequence_base) return false;
-        sequence_base += longest;
+        const CalendarSpanRecord record{
+            placed.slices,
+            placed.rows,
+            span.row_count,
+            has_graph ? placed.bindings : 0,
+            placed.sequence,
+            span.exit_worker,
+            span.exit_count ? placed.auxiliary : 0,
+            span.exit_count,
+            sample,
+            placed.pmu
+        };
+        image.store(header.span_offset + p * sizeof(record), record);
     }
-
-    if (!barrier_schedule.empty()) {
-        image.barrier_kinds_offset = image.append_table(barrier_schedule);
-        if (image.barrier_kinds_offset == 0) return false;
-        image.barrier_count = static_cast<uint32_t>(barrier_schedule.size());
-    }
-    uint32_t total_ranges = 0;
-    bool sampled = false;
-    for (const auto &worker : ranges) {
-        if (worker.size() > UINT32_MAX - total_ranges) return false;
-        total_ranges += static_cast<uint32_t>(worker.size());
-        sampled |= std::any_of(worker.begin(), worker.end(), [](const auto &range) {
-            return range.timing != 0;
-        });
-    }
-    if (has_graph) {
-        for (size_t inv = 0; inv < graphs.invocation_count; ++inv) {
-            if (!graph_seen[inv]) graph_order.push_back(static_cast<uint32_t>(inv));
-        }
-    }
-    uint32_t boot_boundary = 0;
-    bool boot_finish = false;
-    if (has_graph && boundary_count != 0) {
-        for (uint32_t b = 0; b < boundary_count; ++b) {
-            if (boundary_graphs[b] != 0) {
-                boot_boundary = b + 1;
-                break;
-            }
-        }
-        if (boot_boundary == 0) {
-            boot_boundary = boundary_count;
-            boot_finish = true;
-        }
-    }
-    struct WorkerLaneMeta {
-        uint32_t row_count{0};
-        uint32_t boot_row_count{0};
-        uint32_t boot_range_advance{0};
-        bool diagnostics{false};
-    };
-    std::vector<WorkerLaneMeta> lane_meta(workers);
-    uint64_t total_boot_rows = 0;
-    uint64_t total_boot_diag_rows = 0;
-    for (uint32_t worker = 0; worker < workers; ++worker) {
-        uint64_t rows = boundary_count;
-        bool diagnostics = false;
-        uint32_t boot_ranges = 0;
-        uint64_t boot_business_rows = 0;
-        for (const auto &record : ranges[worker]) {
-            rows += record.range.row_count;
-            diagnostics |= record.timing != 0 || record.range.pmu_offset != 0;
-            if (boot_boundary != 0 && (boot_finish || record.range.boundary_before < boot_boundary)) {
-                ++boot_ranges;
-                boot_business_rows += record.range.row_count;
-            }
-        }
-        const uint64_t boot_rows = boot_boundary == 0 ? 0 : boot_business_rows + boot_boundary;
-        if (rows > UINT32_MAX || boot_rows > UINT32_MAX) return false;
-        lane_meta[worker] = {static_cast<uint32_t>(rows), static_cast<uint32_t>(boot_rows), boot_ranges, diagnostics};
-        total_boot_rows += boot_rows;
-        if (diagnostics) total_boot_diag_rows += boot_rows;
-    }
-
-    constexpr uint64_t MAX_HOST_BOOTSTRAP_ROWS = 4096;
-    const bool embed_bootstrap = has_graph && boot_boundary != 0 && total_boot_rows <= MAX_HOST_BOOTSTRAP_ROWS;
-    static_assert(sizeof(CalendarLane) % sizeof(CalendarLaneBootstrap) == 0);
-    static_assert(alignof(CalendarLane) == alignof(CalendarLaneBootstrap));
-    const size_t lane_table_units =
-        size_t{workers} * (sizeof(CalendarLane) / sizeof(CalendarLaneBootstrap) + size_t{embed_bootstrap});
-    const uint32_t sample_indexes = image.allocate<uint32_t>(sampled ? total_ranges : 0);
-    const uint32_t lane_table = image.allocate<CalendarLaneBootstrap>(lane_table_units);
-    const uint32_t boot_lane_table =
-        embed_bootstrap ? lane_table + static_cast<uint32_t>(workers * sizeof(CalendarLane)) : 0;
-    const uint32_t ranges_offset = image.allocate<CalendarRange>(std::max(1U, total_ranges));
-    const uint32_t worker_offset = image.allocate<uint32_t>(workers + 1);
-    const uint64_t slots = uint64_t{image.completion.slot_count} + image.fanin_slot_count + has_graph;
-    if (slots > UINT32_MAX) return false;
-    const uint32_t notify_slots = image.allocate<uint64_t>(slots);
-    const uint32_t arrivals = image.allocate<uint64_t>(boundary_count);
-    const uint32_t boundary_graphs_offset = boundary_count != 0 ? image.append_table(boundary_graphs) : 0;
-    const uint32_t graph_order_offset = has_graph ? image.append_table(graph_order) : 0;
-    if (worker_offset == 0 || ranges_offset == 0 || lane_table == 0 || (sampled && sample_indexes == 0) ||
-        (slots != 0 && notify_slots == 0) || (boundary_count != 0 && (arrivals == 0 || boundary_graphs_offset == 0)) ||
-        (has_graph && graph_order_offset == 0))
-        return false;
-    CalendarRangeHeader header{
-        workers,
-        worker_offset,
-        ranges_offset,
-        total_ranges,
-        patch_offset,
-        sample_indexes,
-        notify_slots,
-        static_cast<uint32_t>(slots),
-        image.barrier_kinds_offset,
-        image.barrier_count,
-        has_deferred_tasks
-    };
-    header.lanes_offset = lane_table;
-    header.boundary_count = boundary_count;
-    header.boundary_arrivals_offset = arrivals;
-    header.boundary_graphs_offset = boundary_graphs_offset;
-    header.graph_order_offset = graph_order_offset;
-    header.initial_graph_invocation = initial_graph_invocation;
-
-    uint32_t index = 0;
-    for (uint32_t worker = 0; worker < workers; ++worker) {
-        image.store(worker_offset + worker * sizeof(uint32_t), index);
-        for (const auto &record : ranges[worker]) {
-            auto range = record.range;
-            if (!has_graph) range.binding_offset = 0;  // Ordinary rows are resolved in place below.
-            image.store(ranges_offset + index * sizeof(CalendarRange), range);
-            if (sampled) image.store(sample_indexes + index * sizeof(uint32_t), record.timing);
-            ++index;
-        }
-    }
-    image.store(worker_offset + workers * sizeof(uint32_t), index);
-
-    uint32_t boot_rows_cursor = 0;
-    uint32_t boot_diags_cursor = 0;
-    if (embed_bootstrap) {
-        boot_rows_cursor = image.allocate<CalendarExecutionRow>(static_cast<size_t>(total_boot_rows));
-        if (boot_rows_cursor == 0) return false;
-        if (total_boot_diag_rows != 0) {
-            boot_diags_cursor = image.allocate<CalendarRowDiagnostics>(static_cast<size_t>(total_boot_diag_rows));
-            if (boot_diags_cursor == 0) return false;
-        }
-        header.bootstrap_lane_cut = (boot_boundary << 1U) | uint32_t{boot_finish};
-    }
-    if (image.bytes.size() > UINT32_MAX) return false;
-    header.source_bytes = static_cast<uint32_t>(image.bytes.size());
-    uint64_t execution_end = header.source_bytes;
-    const auto reserve_output = [&](uint64_t count, uint64_t element_size, uint32_t &destination) {
-        uint64_t offset = 0;
-        if (!scheduler_layout_reserve(&execution_end, count * element_size, 128, &offset) || execution_end > UINT32_MAX)
-            return false;
-        destination = static_cast<uint32_t>(offset);
-        return true;
-    };
-    for (uint32_t worker = 0; worker < workers; ++worker) {
-        const auto &meta = lane_meta[worker];
-        CalendarLane lane{};
-        lane.flags = plain_lanes[worker] ? CALENDAR_LANE_PLAIN_CALLS : 0;
-        lane.row_count = meta.row_count;
-        if (!ranges[worker].empty()) {
-            const auto &last = ranges[worker].back().range;
-            lane.business_end = lane.row_count - (boundary_count - last.boundary_before);
-            if (last.boundary_before == boundary_count) {
-                lane.exit_wait_offset = last.exit_wait_offset;
-                lane.exit_wait_count = last.exit_wait_count;
-            }
-        }
-        if (has_graph) {
-            lane.dispatch_replica_stride = shared_replica_stride;
-            if (!reserve_output(meta.row_count, sizeof(CalendarExecutionRow), lane.rows_offset) ||
-                (meta.diagnostics &&
-                 !reserve_output(meta.row_count, sizeof(CalendarRowDiagnostics), lane.diagnostics_offset)))
-                return false;
-            if (embed_bootstrap) {
-                CalendarLaneBootstrap boot{};
-                boot.rows_offset = boot_rows_cursor;
-                boot.row_count = meta.boot_row_count;
-                boot.range_advance = meta.boot_range_advance;
-                boot_rows_cursor += static_cast<uint32_t>(meta.boot_row_count * sizeof(CalendarExecutionRow));
-                if (meta.diagnostics) {
-                    boot.diagnostics_offset = boot_diags_cursor;
-                    boot_diags_cursor += static_cast<uint32_t>(meta.boot_row_count * sizeof(CalendarRowDiagnostics));
-                }
-                const uint32_t start_idx = image.load<uint32_t>(worker_offset + worker * sizeof(uint32_t));
-                const uint32_t end_idx = image.load<uint32_t>(worker_offset + (worker + 1) * sizeof(uint32_t));
-                auto *raw_image = reinterpret_cast<uint8_t *>(image.bytes.data());
-                auto *dst_rows = reinterpret_cast<CalendarExecutionRow *>(raw_image + boot.rows_offset);
-                auto *dst_diags = boot.diagnostics_offset == 0 ?
-                                      nullptr :
-                                      reinterpret_cast<CalendarRowDiagnostics *>(raw_image + boot.diagnostics_offset);
-                PercounterLaneAssemblyCursor cursor{start_idx, 0, 0, 0, 0};
-                uint32_t emitted = 0;
-                const bool boot_assembled = assemble_calendar_lane_rows(
-                    raw_image, header, header.source_bytes, start_idx, end_idx, lane.row_count,
-                    lane.dispatch_replica_stride, dst_diags != nullptr, boot_boundary, boot_finish, cursor,
-                    [&](const CalendarExecutionRow &row, const CalendarRowDiagnostics &diag) {
-                        dst_rows[emitted] = row;
-                        if (dst_diags != nullptr) dst_diags[emitted] = diag;
-                        ++emitted;
-                    }
-                );
-                if (!boot_assembled || emitted != meta.boot_row_count ||
-                    cursor.range_index != start_idx + meta.boot_range_advance ||
-                    cursor.row_cursor != meta.boot_row_count || cursor.boundary != boot_boundary ||
-                    (!boot_finish && (cursor.waits != 0U || cursor.wait_count != 0U)))
-                    return false;
-                image.store(boot_lane_table + worker * sizeof(CalendarLaneBootstrap), boot);
-            }
-        } else if (!ranges[worker].empty()) {
-            const auto &record = ranges[worker].front();
-            lane.rows_offset = record.range.rows_offset;
-            lane.dispatch_replica_stride = record.range.dispatch_replica_stride;
-            if (meta.diagnostics) {
-                lane.diagnostics_offset = image.allocate<CalendarRowDiagnostics>(meta.row_count);
-                if (lane.diagnostics_offset == 0) return false;
-            }
-            for (uint32_t i = 0; i < meta.row_count; ++i) {
-                const auto offset = static_cast<uint32_t>(lane.rows_offset + i * sizeof(CalendarExecutionRow));
+    for (uint32_t w = 0; w < workers; ++w) {
+        auto lane = upload.lanes[w];
+        if (!has_graph && !inputs.empty()) {
+            const auto &part = inputs[0].source->lanes[inputs[0].span->first_lane + w];
+            const auto &placed = upload.spans[0];
+            if (part.count) lane.rows_offset = placed.rows + part.first * sizeof(CalendarExecutionRow);
+            for (uint32_t i = 0; lane.diagnostics_offset && i < part.count; ++i)
                 image.store(
-                    offset,
-                    calendar_resolve_row(image.load<CalendarExecutionRow>(offset), offset, record.range.binding_offset)
+                    lane.diagnostics_offset + i * sizeof(CalendarRowDiagnostics),
+                    calendar_row_diagnostics(
+                        header.has_samples ? image.sample_offsets[0] : 0, placed.pmu, part.first + i
+                    )
                 );
-                if (meta.diagnostics)
-                    image.store(
-                        lane.diagnostics_offset + i * sizeof(CalendarRowDiagnostics),
-                        calendar_row_diagnostics(record.timing, record.range.pmu_offset, i)
-                    );
-            }
         }
-        if (meta.row_count != 0) image.range_worker_end[worker < clusters ? 0 : 1] = worker + 1;
-        image.store(lane_table + worker * sizeof(CalendarLane), lane);
+        image.store(header.lanes_offset + w * sizeof(lane), lane);
     }
-    if (!has_graph) {
-        if (image.bytes.size() > UINT32_MAX) return false;
-        header.source_bytes = static_cast<uint32_t>(image.bytes.size());
-    }
-    header.execution_bytes = has_graph ? static_cast<uint32_t>(execution_end) : header.source_bytes;
-    image.store(0, header);
-    *out = std::move(image);
-    return true;
-}
-
-}  // namespace
-
-bool build_range_calendar(
-    const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks
-) {
-    return build_cached_range_calendar(inputs, graphs, outer_count, clusters, out, pmu_outer_tasks, nullptr);
-}
-
-RangeCalendarLookupStatus lookup_cached_range_calendar(
-    const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, std::shared_ptr<const RangeCalendarImage> *out_cached,
-    const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache, uint64_t outer_plan_uid
-) {
-    if (!out_cached) return RangeCalendarLookupStatus::ERROR;
-    out_cached->reset();
-    if (clusters == 0 || clusters > PLATFORM_MAX_BLOCKDIM) return RangeCalendarLookupStatus::ERROR;
-
-    uint32_t total_tasks = 0;
-    bool cache_full_image = false;
-    if (!validate_range_input_dimensions(inputs, outer_count, outer_plan_uid, &total_tasks, &cache_full_image))
-        return RangeCalendarLookupStatus::ERROR;
-    if (!cache || inputs.empty() || !cache_full_image) return RangeCalendarLookupStatus::MISS;
-
-    bool allow_handoffs = false;
-    if (!validate_range_image_key_inputs(inputs, graphs, outer_plan_uid, &allow_handoffs))
-        return RangeCalendarLookupStatus::ERROR;
-    const bool pmu_enabled = pmu_outer_tasks != nullptr;
-
-    std::shared_ptr<const CachedRangeCalendar> hit;
-    {
-        const std::scoped_lock lock(cache->mutex);
-        auto &images = cache->range_images;
-        if (!images.empty()) {
-            if (matches_range_image_key(
-                    images.front()->key, inputs, clusters, allow_handoffs, pmu_enabled, outer_plan_uid
-                )) {
-                hit = images.front();
-            } else {
-                const auto found = std::find_if(std::next(images.begin()), images.end(), [&](const auto &entry) {
-                    return matches_range_image_key(
-                        entry->key, inputs, clusters, allow_handoffs, pmu_enabled, outer_plan_uid
-                    );
-                });
-                if (found != images.end()) {
-                    std::rotate(images.begin(), found, std::next(found));
-                    hit = images.front();
-                }
-            }
-        }
-    }
-    if (!hit) return RangeCalendarLookupStatus::MISS;
-    if (hit->image->completion.tasks.size() != total_tasks) {
-        LOG_ERROR(
-            "A5 calendar: image task count mismatch: cached=%zu current=%u", hit->image->completion.tasks.size(),
-            total_tasks
-        );
-        return RangeCalendarLookupStatus::ERROR;
-    }
-    *out_cached = hit->image;
-    return RangeCalendarLookupStatus::HIT;
-}
-
-bool build_cached_range_calendar_shared(
-    const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, std::shared_ptr<const RangeCalendarImage> *out_cached, RangeCalendarImage *out_owned,
-    const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache, uint64_t outer_plan_uid,
-    const uint64_t *expected_plan_eviction_generation
-) {
-    if (!out_cached || !out_owned) return false;
-    out_cached->reset();
-    if (clusters == 0 || clusters > PLATFORM_MAX_BLOCKDIM) return false;
-    const bool has_graph = graphs.invocation_count != 0;
-
-    // Prepared prefixes and cached templates bypass emit_template's dimension check.
-    // Check both dimensions against this bind even when structural DFX is disabled.
-    uint32_t total_tasks = 0;
-    bool cache_full_image = false;
-    if (!validate_range_input_dimensions(inputs, outer_count, outer_plan_uid, &total_tasks, &cache_full_image))
-        return false;
-    const auto all_materialized = [&]() {
-        return std::all_of(inputs.begin(), inputs.end(), [](const RangeCalendarInput &input) {
-            return input.phase != nullptr && input.execution_phase()->materialized;
-        });
-    };
-    if (!cache || inputs.empty() || (!has_graph && !cache_full_image)) {
-        if (!all_materialized()) return false;
-        return assemble_range_calendar(inputs, graphs, outer_count, clusters, out_owned, pmu_outer_tasks, nullptr);
-    }
-    if (!cache_full_image) {
-        if (!all_materialized()) return false;
-        RangeImages previous_images;
-        CalendarCache::PhaseTemplatePool previous_templates;
-        uint64_t snapshot_eviction_gen = 0;
-        {
-            const std::scoped_lock lock(cache->mutex);
-            snapshot_eviction_gen = expected_plan_eviction_generation != nullptr ? *expected_plan_eviction_generation :
-                                                                                   cache->plan_eviction_generation;
-            previous_images = cache->range_images;
-            previous_templates = cache->phase_templates;
-        }
-        CachedRangeCalendar::Templates local_templates;
-        std::vector<std::shared_ptr<const CachedPhaseTemplate>> reusable_templates;
-        PhaseTemplatesByInput phase_templates;
-        if (!prepare_range_templates(
-                inputs, clusters, previous_images, previous_templates, local_templates, phase_templates,
-                &reusable_templates
-            ) ||
-            !assemble_range_calendar(
-                inputs, graphs, outer_count, clusters, out_owned, pmu_outer_tasks, &phase_templates
-            ))
-            return false;
-        if (!reusable_templates.empty()) {
-            const std::scoped_lock lock(cache->mutex);
-            if (cache->plan_eviction_generation == snapshot_eviction_gen) {
-                retain_phase_templates(cache->phase_templates, reusable_templates);
-            }
-        }
-        return true;
-    }
-    std::shared_ptr<const CachedRangeCalendar> recent;
-    uint64_t snapshot_eviction_gen = 0;
-    {
-        const std::scoped_lock lock(cache->mutex);
-        snapshot_eviction_gen = expected_plan_eviction_generation != nullptr ? *expected_plan_eviction_generation :
-                                                                               cache->plan_eviction_generation;
-        if (!cache->range_images.empty()) recent = cache->range_images.front();
-    }
-    CachedRangeCalendar::RangeImageKey key;
-    if (!make_range_image_key(key, inputs, graphs, clusters, pmu_outer_tasks, outer_plan_uid)) return false;
-    // Inline-completed outer tasks still occupy slots in the replica patch table.
-    const auto reuse_image = [&](const CachedRangeCalendar &entry) {
-        if (entry.image->completion.tasks.size() != total_tasks) {
-            LOG_ERROR(
-                "A5 calendar: image task count mismatch: cached=%zu current=%u", entry.image->completion.tasks.size(),
-                total_tasks
-            );
-            return false;
-        }
-        *out_cached = entry.image;
-        return true;
-    };
-    if (recent && recent->key == key) return reuse_image(*recent);
-    std::shared_ptr<const CachedRangeCalendar> hit;
-    RangeImages previous_images;
-    CalendarCache::PhaseTemplatePool previous_templates;
-    {
-        const std::scoped_lock lock(cache->mutex);
-        hit = find_range_image(cache->range_images, key);
-        if (!hit && has_graph) {
-            previous_images = cache->range_images;
-            previous_templates = cache->phase_templates;
-        }
-    }
-    if (hit) return reuse_image(*hit);
-    if (!all_materialized()) return false;
-    auto entry = std::make_shared<CachedRangeCalendar>();
-    entry->key = std::move(key);
-    entry->plans.reserve(inputs.size());
-    std::unordered_set<const CalendarPlan *> seen_plans;
-    seen_plans.reserve(inputs.size());
-    for (const auto &input : inputs) {
-        if (seen_plans.insert(input.plan.get()).second) entry->plans.push_back(input.plan);
-    }
-    std::vector<std::shared_ptr<const CachedPhaseTemplate>> reusable_templates;
-    PhaseTemplatesByInput phase_templates;
-    const PhaseTemplatesByInput *prepared_ptr = nullptr;
-    if (has_graph) {
-        if (!prepare_range_templates(
-                inputs, clusters, previous_images, previous_templates, entry->templates, phase_templates,
-                &reusable_templates
-            ))
-            return false;
-        prepared_ptr = &phase_templates;
-    }
-    auto built = std::make_shared<RangeCalendarImage>();
-    if (!assemble_range_calendar(inputs, graphs, outer_count, clusters, built.get(), pmu_outer_tasks, prepared_ptr))
-        return false;
-    entry->image = std::move(built);
-    *out_cached = entry->image;
-    {
-        const std::scoped_lock lock(cache->mutex);
-        if (cache->plan_eviction_generation == snapshot_eviction_gen) {
-            if (!reusable_templates.empty()) retain_phase_templates(cache->phase_templates, reusable_templates);
-            auto &images = cache->range_images;
-            if (!find_range_image(images, entry->key)) {
-                if (images.size() == CalendarCache::max_range_images) {
-                    hit = std::move(images.back());
-                    images.pop_back();
-                }
-                images.insert(images.begin(), std::move(entry));
-            }
-        }
-    }
-    return true;
-}
-
-bool build_cached_range_calendar(
-    const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks, CalendarCache *cache,
-    uint64_t outer_plan_uid
-) {
-    if (out == nullptr) return false;
-    std::shared_ptr<const RangeCalendarImage> cached;
-    if (!build_cached_range_calendar_shared(
-            inputs, graphs, outer_count, clusters, &cached, out, pmu_outer_tasks, cache, outer_plan_uid
-        ))
-        return false;
-    if (cached) *out = *cached;
     return true;
 }
 

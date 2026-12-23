@@ -38,6 +38,8 @@ a5_hbg_case(test_hbg_ccu_completion.cpp NO_OBJS LINK a5_ut_support TIMEOUT 20
 
 a5_hbg_case(test_hbg_calendar_execution.cpp NO_OBJS TIMEOUT 20
     SOURCES ${A5_HBG_CALENDAR_SOURCES} test_hbg_calendar_profile_events.cpp ${HOST_LOG_TEST_SOURCES}
+        ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/cache_ops.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/device_time.cpp
     INCLUDES ${A5_HBG_DIR} ${A5_HBG_DIR}/aicore ${SIMPLER_SRC}/a5/platform/sim/aicore
     DEFINES __CPU_SIM)
 
@@ -54,6 +56,10 @@ a5_hbg_case(test_hbg_calendar_phases.cpp ORCH TIMEOUT 20
 a5_hbg_case(test_hbg_calendar_tp8.cpp NO_OBJS TIMEOUT 120
     SOURCES ${A5_HBG_CALENDAR_SOURCES} ${HOST_LOG_TEST_SOURCES}
     INCLUDES ${A5_HBG_DIR})
+
+# Count planner entries only in the tests that verify zero work on cache hits.
+target_compile_definitions(test_a5_hbg_calendar_phases PRIVATE SIMPLER_HBG_CALENDAR_TEST_STATS=1)
+target_compile_definitions(test_a5_hbg_bind_ledger PRIVATE SIMPLER_HBG_CALENDAR_TEST_STATS=1)
 
 a5_hbg_case(test_hbg_scheduler_contracts.cpp
     INCLUDES ${A5_HBG_DIR}/aicpu)

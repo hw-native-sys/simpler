@@ -23,6 +23,7 @@ namespace simpler::percounter::range_calendar_detail {
 namespace {
 
 bool plan_paced_waits(const CalendarPhase &phase, const RangeCalendarTemplate &layout, std::vector<bool> &paced) {
+    CalendarPlanningObserver::record(&CalendarPlanningStats::polling);
     paced_wait_planning_call_counter().fetch_add(1, std::memory_order_relaxed);
     const auto &waits = layout.barrier_waits;
     const size_t tasks = phase.tasks.size();
@@ -161,9 +162,10 @@ uint32_t adjacent_input_release(
 }  // namespace
 
 bool emit_template(
-    RangeCalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters,
+    CalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters,
     RangeCalendarTemplate &result
 ) {
+    CalendarPlanningObserver::record(&CalendarPlanningStats::emit);
     const uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     if (!calendar_detail::valid_calendar_indices(plan, workers) ||
         !plan.waits.has_dimensions(plan.rows.size(), phase.tasks.size()))
@@ -450,13 +452,13 @@ CalendarExecutionRow RangeCalendarTemplate::row(const std::vector<std::byte> &by
     return row;
 }
 
-CalendarExecutionRow PreparedOrdinaryCalendar::row(uint32_t index) const { return layout.row(prefix, index); }
+CalendarExecutionRow CalendarProtocol::row(uint32_t index) const { return layout.row(prefix, index); }
 
-bool prepare_ordinary_calendar(
-    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedOrdinaryCalendar &prepared
+bool prepare_calendar_protocol(
+    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, CalendarProtocol &prepared
 ) {
-    RangeCalendarImage image;
-    image.bytes.resize(sizeof(CalendarRangeHeader));
+    CalendarImage image;
+    image.bytes.resize(sizeof(CalendarHeader));
     if (!emit_template(image, phase, plan, clusters, prepared.layout)) return false;
     const auto &schedule = prepared.layout.barrier_schedule;
     prepared.barrier_kinds_offset = image.append_table(schedule);
@@ -467,31 +469,11 @@ bool prepare_ordinary_calendar(
     return true;
 }
 
-bool prepare_range_template(
-    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedRangeTemplate &prepared
-) {
-    RangeCalendarImage image;
-    image.bytes.resize(sizeof(CalendarRangeHeader));
-    PreparedRangeTemplate result;
-    if (!emit_template(image, phase, plan, clusters, result.layout)) return false;
-    result.execution_rows.resize(result.layout.rows.size());
-    const size_t rows_bytes = result.execution_rows.size() * sizeof(CalendarExecutionRow);
-    std::memcpy(result.execution_rows.data(), image.bytes.data() + result.layout.rows_offset, rows_bytes);
-    result.has_join_table = image.bytes.size() > result.layout.rows_offset + rows_bytes;
-    result.layout.rows_offset = 0;
-    result.uses_cluster_input_share = image.uses_cluster_input_share;
-    prepared = std::move(result);
+bool encode_calendar_protocol(const CalendarPhase &phase, CalendarPlan &plan, uint32_t clusters) {
+    auto prepared = std::make_shared<CalendarProtocol>();
+    if (!prepare_calendar_protocol(phase, plan, clusters, *prepared)) return false;
+    plan.prepared = std::move(prepared);
     return true;
-}
-
-uint32_t append_range_template(RangeCalendarImage &image, const PreparedRangeTemplate &prepared) {
-    // When materialized, joins immediately follow aligned rows in both images,
-    // so each row's relative join delta is invariant.
-    static_assert(alignof(CalendarExecutionRow) % alignof(CalendarLocalJoin) == 0);
-    const uint32_t rows_offset = image.append_table(prepared.execution_rows);
-    if (rows_offset == 0 || (prepared.has_join_table && image.append_table(prepared.layout.joins) == 0)) return 0;
-    image.uses_cluster_input_share |= prepared.uses_cluster_input_share;
-    return rows_offset;
 }
 
 }  // namespace simpler::percounter::range_calendar_detail

@@ -203,7 +203,7 @@ inline int32_t percounter_post_handshake_init(
     control->scheduler_timeout_cycles = scheduler_timeout_cycles;
     publish_dma_workspaces(*control);
     cache_flush_range(control, sizeof(*control));
-    if (calendar_capacity(control) < sizeof(CalendarRangeHeader)) return -1;
+    if (calendar_capacity(control) < sizeof(CalendarHeader)) return -1;
     const auto *calendar = calendar_header_at(control);
     cache_invalidate_range(calendar, sizeof(*calendar));
     if (calendar->worker_count != static_cast<uint32_t>(aic_count) * PLATFORM_CORES_PER_BLOCKDIM ||
@@ -293,7 +293,7 @@ public:
 
     void reset() { armed_ = false; }
 
-    void confirm_credits(const CalendarRangeHeader &calendar, uint64_t previous, uint64_t current, uint64_t now) {
+    void confirm_credits(const CalendarHeader &calendar, uint64_t previous, uint64_t current, uint64_t now) {
         // A prior scan can include partial work on either the newly completed
         // sink or a different sink. Only the table distinguishes those cases.
         if (credits_ > previous) {
@@ -317,7 +317,7 @@ public:
 
     uint64_t outstanding() const { return registered_ - settled_; }
 
-    bool stalled(const CalendarRangeHeader &calendar, uint64_t now) {
+    bool stalled(const CalendarHeader &calendar, uint64_t now) {
         if (!armed_) {
             armed_ = true;
             last_progress_ = last_probe_ = now;
@@ -341,7 +341,7 @@ public:
     }
 
 private:
-    static uint64_t read_credits(const CalendarRangeHeader &calendar) {
+    static uint64_t read_credits(const CalendarHeader &calendar) {
         const auto *slots = percounter_calendar_slots(calendar);
         uint64_t total = 0;
         for (uint32_t i = 0; i < calendar.notify_slots_count; ++i)
@@ -361,7 +361,7 @@ private:
 };
 
 inline void percounter_observe_completion_counts(
-    PercounterControl *control, const CalendarRangeHeader *calendar, uint64_t &resolved, uint64_t &completion_target
+    PercounterControl *control, const CalendarHeader *calendar, uint64_t &resolved, uint64_t &completion_target
 ) {
     resolved = 0;
     completion_target = 0;
@@ -392,7 +392,7 @@ inline void percounter_observe_completion_counts(
 
 inline uint64_t percounter_check_lane_error(
     PercounterControl *control, SharedMemoryHeader &header, uint64_t resolved, uint64_t completion_target,
-    const CalendarRangeHeader *calendar = nullptr
+    const CalendarHeader *calendar = nullptr
 ) {
     cache_invalidate_range(&control->lane_error, sizeof(control->lane_error));
     const uint64_t error = __atomic_load_n(&control->lane_error, __ATOMIC_ACQUIRE);

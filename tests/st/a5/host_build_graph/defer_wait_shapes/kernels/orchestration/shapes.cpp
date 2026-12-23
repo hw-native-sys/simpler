@@ -89,16 +89,16 @@ extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orch
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const int32_t mask = static_cast<int32_t>(args.scalar<int64_t>(0));
     const int32_t mode = static_cast<int32_t>(args.scalar<int64_t>(1));
-    const bool graph = args.scalar<int64_t>(2) != 0;
+    const int32_t instances = static_cast<int32_t>(args.scalar<int64_t>(2));
     const int32_t capacity = mask == 2 ? rt_available_aiv_count() : rt_available_cluster_count();
     const int32_t blocks = mode == 1 ? capacity + 1 : mode == 2 ? capacity : 1;
     const ShapeConfig config{mask, blocks, mode, static_cast<int32_t>(args.scalar<int64_t>(3))};
     const auto &out = args.tensor(0).ref();
     const uint32_t shape[]{64};
-    for (int32_t instance = 0; instance < (graph ? 2 : 1); ++instance) {
+    for (int32_t instance = 0; instance < (instances ? instances : 1); ++instance) {
         const uint32_t offset[]{static_cast<uint32_t>(instance) * 64};
         const auto view = out.view(shape, offset);
-        if (graph) {
+        if (instances) {
             GraphTaskArgs task;
             task.add_output(view);
             (void)rt_submit_graph(&graph_shape, task, config, simpler::hbg::GraphSubmitOptions{0});

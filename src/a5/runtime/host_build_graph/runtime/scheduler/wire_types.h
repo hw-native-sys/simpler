@@ -145,8 +145,14 @@ struct alignas(64) PercounterGraphProfile {
     uint64_t materialize_start_cycles;
     uint64_t materialize_end_cycles;
     uint64_t materializer_thread_id;
+    uint64_t prefix_ticks;
+    uint64_t completion_relocate_ticks;
+    uint64_t task_bind_ticks;
 };
 static_assert(sizeof(PercounterGraphProfile) == 64);
+static_assert(
+    std::is_trivially_copyable_v<PercounterGraphProfile> && std::is_standard_layout_v<PercounterGraphProfile>
+);
 
 inline constexpr uint64_t PERCOUNTER_GRAPH_READY_FAILED = 1;
 inline constexpr uint32_t PERCOUNTER_GRAPH_READY_STEP_SHIFT = 1;
@@ -163,11 +169,8 @@ static_assert(
 );
 
 struct PercounterLaneAssemblyCursor {
-    uint32_t range_index;
+    uint32_t span_index;
     uint32_t row_cursor;
-    uint32_t boundary;
-    uint32_t waits;
-    uint32_t wait_count;
 };
 
 // Graph claims follow calendar order. Publication also waits for the corresponding lane segments.
@@ -180,7 +183,7 @@ struct alignas(128) PercounterGraphPrepare {
     uint32_t assembled_lane_cut;
     uint32_t completed_lane_workers;
     uint32_t lane_cut_lock;
-    uint32_t lazy_cursor_base_cut;
+    uint32_t completion_cursors[PLATFORM_MAX_AICPU_THREADS];
     alignas(64) uint64_t error;
     uint64_t error_claim;
     uint64_t error_invocation;
@@ -348,9 +351,9 @@ static_assert(
 );
 static_assert(std::is_trivially_copyable_v<PercounterControl> && std::is_standard_layout_v<PercounterControl>);
 
-inline __aicore__ const __gm__ CalendarRangeHeader *calendar_header_at(const __gm__ PercounterControl *control) {
-    if (control->packet_calendar) return reinterpret_cast<const __gm__ CalendarRangeHeader *>(control->packet_calendar);
-    return reinterpret_cast<const __gm__ CalendarRangeHeader *>(
+inline __aicore__ const __gm__ CalendarHeader *calendar_header_at(const __gm__ PercounterControl *control) {
+    if (control->packet_calendar) return reinterpret_cast<const __gm__ CalendarHeader *>(control->packet_calendar);
+    return reinterpret_cast<const __gm__ CalendarHeader *>(
         reinterpret_cast<const __gm__ uint8_t *>(control) + control->calendar_offset
     );
 }
@@ -358,7 +361,7 @@ inline __aicore__ const __gm__ CalendarRangeHeader *calendar_header_at(const __g
 inline __aicore__ uint64_t calendar_capacity(const __gm__ PercounterControl *control) {
     if (control->packet_calendar) return control->packet_calendar_bytes;
     const auto offset = control->calendar_offset;
-    if (offset < sizeof(*control) || offset % alignof(CalendarRangeHeader) || offset > control->image_bytes) return 0;
+    if (offset < sizeof(*control) || offset % alignof(CalendarHeader) || offset > control->image_bytes) return 0;
     return control->image_bytes - offset;
 }
 

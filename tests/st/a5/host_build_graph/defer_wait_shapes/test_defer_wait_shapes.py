@@ -36,40 +36,51 @@ class TestDeferWaitShapes(SceneTestCase):
             for func_id, core_type in enumerate(["aic", "aiv"])
         ],
     }
-    CASES = [
-        {
-            "name": f"mask_{mask}_{name}",
-            "platforms": ["a5sim", "a5"],
-            "params": {"mask": mask, "mode": mode, "graph": graph},
-        }
-        for mask in [1, 2, 3, 5, 6, 7]
-        for name, mode, graph in [
-            ("single", 0, False),
-            ("waves", 1, False),
-            ("sync_start", 2, False),
-            ("graph_instances", 0, True),
+    CASES = (
+        [
+            {
+                "name": f"mask_{mask}_{name}",
+                "platforms": ["a5sim", "a5"],
+                "params": {"mask": mask, "mode": mode, "instances": instances},
+            }
+            for mask in [1, 2, 3, 5, 6, 7]
+            for name, mode, instances in [
+                ("single", 0, 0),
+                ("waves", 1, 0),
+                ("sync_start", 2, 0),
+                ("graph_instances", 0, 2),
+            ]
         ]
-    ] + [
-        {
-            "name": f"mask_{mask}_predicate_{mode == 4}",
-            "platforms": ["a5sim", "a5"],
-            "params": {"mask": mask, "mode": mode, "graph": False},
-        }
-        for mask in [1, 2]
-        for mode in [3, 4]
-    ]
+        + [
+            {
+                "name": f"mask_{mask}_predicate_{mode == 4}",
+                "platforms": ["a5sim", "a5"],
+                "params": {"mask": mask, "mode": mode, "instances": 0},
+            }
+            for mask in [1, 2]
+            for mode in [3, 4]
+        ]
+        + [
+            {
+                "name": f"mask_{mask}_ninth_graph_defer",
+                "platforms": ["a5sim", "a5"],
+                "params": {"mask": mask, "mode": 0, "instances": 9},
+            }
+            for mask in [2, 7]
+        ]
+    )
 
     def generate_args(self, params):
         return TaskArgsBuilder(
-            TensorArg("out", torch.zeros(128, dtype=torch.int32)),
+            TensorArg("out", torch.zeros(max(2, params["instances"]) * 64, dtype=torch.int32)),
             Scalar("mask", params["mask"]),
             Scalar("mode", params["mode"]),
-            Scalar("graph", int(params["graph"])),
+            Scalar("instances", params["instances"]),
             Scalar("condition_capacity", params.get("condition_capacity", 64)),
         )
 
     def compute_golden(self, args, params):
-        for instance in range(2 if params["graph"] else 1):
+        for instance in range(params["instances"] or 1):
             args.out[instance * 64] = 1
             args.out[instance * 64 + 32] = 1
 
