@@ -1319,25 +1319,11 @@ percounter_calendar_wait_graph_ready(const LaneConfig &cfg, uint32_t target_step
             observed < required)
             return false;
     }
+    // READY publishes disjoint lane rows, dispatch replicas and argument storage.
+    // Order the bypass load before invalidating the lane's Scalar DCache.
     percounter_memory_barrier();
+    percounter_observe_data_cache(cfg.control);
     return true;
-}
-
-inline __aicore__ void percounter_observe_calendar_range(__gm__ void *begin, __gm__ void *end) {
-    if (begin >= end) return;
-    constexpr uintptr_t line_bytes = CALENDAR_PREFETCH_LINE_BYTES;
-    uintptr_t line = reinterpret_cast<uintptr_t>(begin) & ~(line_bytes - 1);
-    const uintptr_t limit = reinterpret_cast<uintptr_t>(end);
-    for (; line < limit; line += line_bytes) {
-        percounter_scalar_memory_issue(ProfilePhase::DcciSingle, 1, [=]() __aicore__ {
-#if defined(__CCE_AICORE__)
-            dcci(reinterpret_cast<__gm__ void *>(line), SINGLE_CACHE_LINE);
-#else
-            (void)line;
-#endif
-        });
-    }
-    percounter_memory_barrier();
 }
 
 #if defined(__CCE_AICORE__)
@@ -1844,22 +1830,6 @@ inline __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_lan
                 return false;
             if (calendar_row_is_graph_entry_sync(row->flags)) {
                 if (!percounter_calendar_wait_graph_ready(cfg, ++boundaries.graphs_entered, boundaries)) return false;
-                // Invalidate any Scalar DCache lines covering or prefetched past
-                // this SyncAll row before reading the newly assembled Graph segment.
-                const uint32_t remaining_rows = row_count - (i + 1);
-                if (remaining_rows != 0) {
-                    constexpr uint32_t prefetch_guard_rows = 16;
-                    const uint32_t guard_count =
-                        remaining_rows > prefetch_guard_rows ? prefetch_guard_rows : remaining_rows;
-                    auto *next_rows = const_cast<__gm__ CalendarExecutionRow *>(row + 1);
-                    percounter_observe_calendar_range(next_rows, next_rows + guard_count);
-                    if constexpr (RecordDiagnostics) {
-                        if (diagnostics != nullptr) {
-                            auto *next_diags = const_cast<__gm__ CalendarRowDiagnostics *>(diagnostics + i + 1);
-                            percounter_observe_calendar_range(next_diags, next_diags + guard_count);
-                        }
-                    }
-                }
             }
             if (!boundaries.issued) boundaries.issue(cfg);
             sequence_base = uint32_t{row->block_index} | (uint32_t{row->block_count} << 16);
@@ -2592,7 +2562,11 @@ percounter_calendar_loop(const LaneConfig &cfg, const __gm__ CalendarRangeHeader
     // A single Graph still requires lane retirement credits even without a SyncAll.
     uint64_t credit = 0;
     if (calendar->graph_order_offset != 0) {
-        if (calendar->initial_graph_invocation != 0) boundaries.graphs_entered = 1;
+        if (calendar->initial_graph_invocation != 0) {
+            // START publishes the initial Graph without a Graph-entry SyncAll.
+            percounter_observe_data_cache(cfg.control);
+            boundaries.graphs_entered = 1;
+        }
         credit = percounter_soc_sram_add_address(calendar->progress_notify);
         if (worker + 1 == workers) boundaries.boundary_credit = credit;
     }

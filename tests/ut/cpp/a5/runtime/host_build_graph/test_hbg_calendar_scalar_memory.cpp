@@ -28,9 +28,11 @@ struct ProfileCompilation<> {
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <vector>
 
 void exercise_unprofiled_memory_helpers();
+volatile uint8_t *sim_get_reg_base() { std::abort(); }
 CompletionPollResult poll_unprofiled_urma(const CompletionToken &token, const UrmaRunBinding &domain);
 
 namespace {
@@ -76,6 +78,56 @@ TEST(PercounterScalarMemory, ProfiledCounterReadsKeepTheirTranslationUnitPolicy)
     CompletionPollResult (*volatile poll)(const CompletionToken &) = &percounter_poll_valid_completion;
     EXPECT_EQ(poll(token).state, CompletionPollState::READY);
     EXPECT_EQ(observation.phases(), (std::vector{ProfilePhase::BypassLoad, ProfilePhase::BypassLoad}));
+}
+
+TEST(PercounterScalarMemory, GraphReadyAcquiresAllPublishedMemoryOnlyOnSuccess) {
+    LaneConfig cfg{};
+    CalendarSyncState boundaries{};
+    uint64_t ready = uint64_t{2} << PERCOUNTER_GRAPH_READY_STEP_SHIFT;
+    cfg.graph_ready_state = &ready;
+    {
+        Observation observation;
+        ASSERT_TRUE(percounter_calendar_wait_graph_ready(cfg, 1, boundaries));
+        EXPECT_EQ(
+            observation.phases(),
+            (std::vector{
+                ProfilePhase::BypassLoad, ProfilePhase::DsbAll, ProfilePhase::DcciEntire, ProfilePhase::DsbAll
+            })
+        );
+    }
+    ready = PERCOUNTER_GRAPH_READY_FAILED;
+    Observation observation;
+    EXPECT_FALSE(percounter_calendar_wait_graph_ready(cfg, 1, boundaries));
+    EXPECT_EQ(observation.phases(), (std::vector{ProfilePhase::BypassLoad}));
+}
+
+TEST(PercounterScalarMemory, StartAcquiresOnlyAnInitialGraph) {
+    struct Image {
+        CalendarRangeHeader header;
+        CalendarLane lanes[PLATFORM_CORES_PER_BLOCKDIM];
+        uint32_t graph_order;
+    } image{};
+    alignas(32) uint32_t progress = 0;
+    image.header.worker_count = PLATFORM_CORES_PER_BLOCKDIM;
+    image.header.execution_bytes = sizeof(image);
+    image.header.lanes_offset = offsetof(Image, lanes);
+    image.header.progress_notify = reinterpret_cast<uint64_t>(&progress);
+    PercounterControl control{};
+    PercounterSsbufRegion cluster{};
+    LaneConfig cfg{};
+    cfg.control = &control;
+    cfg.cluster_count = 1;
+    cfg.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
+    cfg.bind_ssbuf(&cluster);
+    for (const auto initial : {false, true}) {
+        image.header.graph_order_offset = initial ? offsetof(Image, graph_order) : 0;
+        image.header.initial_graph_invocation = initial ? 1 : 0;
+        Observation observation;
+        percounter_calendar_loop(cfg, &image.header, sizeof(image));
+        ASSERT_EQ(control.lane_error, 0U);
+        const auto phases = observation.phases();
+        EXPECT_EQ(std::count(phases.begin(), phases.end(), ProfilePhase::DcciEntire), initial ? 1 : 0);
+    }
 }
 
 TEST(PercounterScalarMemory, SimulatedSynchronizationTokensRetainEveryAccess) {

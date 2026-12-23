@@ -2416,6 +2416,13 @@ TEST_F(CalendarDeferTest, GraphEntrySyncAllWaitsForLocalClusterSectorAndLateRepl
         constexpr uint32_t first_off = offsetof(Program, replicas);
         program.replicas[replica].records[0].kernel_entry = reinterpret_cast<uint64_t>(add_one);
         program.replicas[replica].records[0].args_address = reinterpret_cast<uint64_t>(&first_args) - base;
+        // A previous binding can be fully populated before this invocation is published.
+        DispatchPayload stale_args{};
+        const PercounterKernelFunc stale_kernel = [](int64_t *) {
+            ADD_FAILURE() << "Stale Graph entry";
+        };
+        program.replicas[replica].records[1].kernel_entry = reinterpret_cast<uint64_t>(stale_kernel);
+        program.replicas[replica].records[1].args_address = reinterpret_cast<uint64_t>(&stale_args) - base;
         program.replicas[replica].records[0].extra_offset = program.replicas[replica].records[1].extra_offset =
             offsetof(Program, extra);
         program.rows[0] = {first_off, 0, 0, 1, 0, CALENDAR_EXEC_NEXT_SYNC_ALL};
@@ -2478,6 +2485,7 @@ TEST_F(CalendarDeferTest, GraphEntrySyncAllWaitsForLocalClusterSectorAndLateRepl
         EXPECT_EQ(state.control.lane_error, 0U);
         EXPECT_EQ(percounter_gm_read(arrivals), 3U);
         EXPECT_EQ(second_args.args[0], 42);
+        EXPECT_EQ(stale_args.args[0], 0);
     }
 }
 

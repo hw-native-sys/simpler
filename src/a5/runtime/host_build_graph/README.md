@@ -116,9 +116,17 @@ physical lane issues and receives each `SyncAll` in order, including lanes with
 no business rows. The output fence and assigned deferred waits precede the
 issue. A lane acquires visibility before the next business kernel reads its
 inputs.
-Adjacent Graphs share the boundary between them. A lane stops prefetching
-at each Graph entry. Before issuing that entry's `SyncAll`, it waits for
-the AICPU to publish the Graph and invalidates the affected row cache lines.
+Adjacent Graphs share the boundary between them. A lane stops explicit
+prefetch at each Graph entry. Before issuing that entry's `SyncAll`, it
+waits for the AICPU to publish the Graph. The ready word is read through
+a bypass load. Each lane orders that observation, invalidates its Scalar
+data cache and waits for invalidation before binding any call. The rows,
+dispatch replicas, argument vectors and Tensor descriptors occupy separate
+GM regions. Refreshing only the lines next to the entry row would leave
+other published data cached. When the first phase is a Graph, `START`
+publishes it and the lane performs the same invalidation before its first
+row. Ordinary phase transitions need no Graph invalidation.
+
 At other boundaries a lane can issue a wait-free `SyncAll` when its
 preceding window completes. The control row advances the boundary ordinal
 and consumes the release exactly once. When this ordinary boundary has
