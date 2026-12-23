@@ -81,14 +81,18 @@
  * This structure facilitates communication and synchronization between
  * AICPU and AICore during task execution.
  *
- * Protocol State Machine:
- * 1. AICore publishes physical_core_id, core_type, and aicore_done on launch
+ * A2/A3 HBG Register-Dispatch Protocol State Machine:
+ * 1. AICore writes physical_core_id, core_type, and COND=IDLE, then publishes aicore_done on launch
  * 2. AICPU publishes the task pointer and opens the register window with DATA_MAIN_BASE=IDLE
- * 3. AICore observes window-open, reports initial idle state, and reads the task pointer
+ * 3. AICore observes window-open and reads the task pointer
  * 4. Task Dispatch: AICPU writes DATA_MAIN_BASE after updating the per-core payload
  * 5. Task Execution: AICore reads the cached DispatchPayload and executes
  * 6. Task Completion: AICore writes FIN to COND; AICPU observes completion
- * 7. A2/A3 shutdown follows EXIT -> COND nonce -> close and readback -> GM release -> return
+ * 7. Shutdown follows EXIT -> COND nonce -> close and readback -> GM release -> return
+ *
+ * A5 HBG Calendar instead writes SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL to task
+ * before aicore_done, waits for START/Retire/Rejected admission, and writes
+ * COND=IDLE only on the Start branch.
  *
  * Each AICore instance has its own handshake buffer to enable concurrent
  * task execution across multiple cores.

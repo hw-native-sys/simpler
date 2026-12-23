@@ -280,10 +280,29 @@ Program and Kernel use the same report on every execution, including replay.
 On hardware the Host initializes each worker array once. The simulator
 initializes the live array on each run. AICore writes the physical ID, core
 type and any startup resets, orders those stores, then publishes
-`aicore_done` and writes back the line. AICPU waits for this marker and orders
-the payload reads before opening the register window. A5 HBG Calendar acquires
-each ready marker and issues one `rmb()` before reading the identities of that
-batch. Register-path launches reset
+`aicore_done` and writes back the line. On A2/A3 (`tensormap_and_ringbuffer` and `host_build_graph`), AICore also writes
+`RegId::COND = AICORE_IDLE_VALUE` before calling
+`publish_aicore_ready(&my_hank->aicore_done, ...)`. On `a2a3sim`, both calls are
+atomic release stores on host memory, so release-acquire synchronization orders
+that reset before `aicore_done`. On A2/A3 onboard hardware,
+`publish_aicore_ready` emits `dsb(DSB_DDR)` before storing `aicore_done`;
+`dsb(DSB_DDR)` is documented for GM accesses rather than SPR-to-MMIO visibility.
+Relying on the pre-window `set_cond(AICORE_IDLE_VALUE)` store being observed on
+AICPU's first MMIO `COND` read after `FAST_PATH` opens is based on empirical
+Ascend A3 (`DAV_2201`) observation — across 6 consecutive `benchmark_bgemm`
+rounds, 432/432 AIC/AIV cores observed `0xffffffff` on window-open with 0 stale
+`FIN`, versus 1/72 stale on round 0 and 297/360 stale on rounds 1–5 with the
+post-window write — not a vendor `dsb(DSB_DDR)` guarantee, and has not been
+separately probed on A2 silicon. On A2/A3, no `COND = AICORE_IDLE_VALUE` write
+runs after `DATA_MAIN_BASE` becomes non-zero or on entry rejection, so the
+startup reset cannot race with `platform_retire_aicore_group`'s nonce read or
+echo. On A5, `tensormap_and_ringbuffer` writes `COND = AICORE_IDLE_VALUE` after
+window-open and HBG Calendar writes it only on the `Start` branch after
+admission; `platform_retire_aicore_group` preserves its per-target nonce
+challenge on A2/A3 HBG, A5 TMR, and non-calendar A5 HBG retirement paths. AICPU waits for `aicore_done` and
+orders the payload reads before opening the register window. A5 HBG Calendar
+acquires each ready marker and issues one `rmb()` before reading the
+identities of that batch. Register-path launches reset
 the separate CPU-owned request and release gate before any READY or EXIT; A5 HBG
 Calendar launches clear them on first use or after wrap, backing change, growth,
 external slot mutation, cold close, startup abort or incomplete retirement.
@@ -376,8 +395,8 @@ use a challenge in `platform_retire_aicore_group`.
 
 | Order | AICPU | AICore |
 | ----- | ----- | ------ |
-| 1 | Reset request/release before READY; accept the current report; claim each target once | Publish the current physical-core report |
-| 2 | Read that target's retained COND; choose `0xfffffff1` or `0xfffffff2`, different from that observation | Continue or fail before the first IDLE |
+| 1 | Reset request/release before READY; accept the current report; claim each target once | Publish the current physical-core report (A2/A3 HBG writes `COND = AICORE_IDLE_VALUE` first) |
+| 2 | Read that target's observed COND; choose `0xfffffff1` or `0xfffffff2`, different from that observation | Continue or fail before window-open (A2/A3 HBG) or before the first IDLE write (A5) |
 | 3 | Store each request, `wmb()`, then broadcast DMB EXIT from the retirement helper | Observe current EXIT; complete preceding writes with `dsb(DSB_DDR)` |
 | 4 | Accept only COND equal to that target's request, within the shared absolute deadline | Bypass-load the request, publish the nonce once, then perform no further SPR writes |
 | 5 | Close acknowledged targets, read back, drain, then publish post-close release | Bypass-poll release; final drain; return |

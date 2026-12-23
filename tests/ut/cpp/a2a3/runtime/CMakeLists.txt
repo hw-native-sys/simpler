@@ -62,16 +62,26 @@ set(RETIREMENT_SOURCES
     ${SIMPLER_SRC}/a2a3/platform/sim/aicpu/inner_platform_regs.cpp
     ${SIMPLER_SRC}/common/platform/sim/aicpu/device_time.cpp
     ${SIMPLER_SRC}/common/platform/sim/aicpu/cache_ops.cpp)
-set(RETIREMENT_INCLUDES ${SIMPLER_SRC}/a2a3/platform/sim/aicore)
+set(RETIREMENT_INCLUDES
+    ${SIMPLER_SRC}/a2a3/platform/sim/aicore
+    ${SIMPLER_SRC}/common/platform/sim/aicpu)
 
 hbg_case(test_aicore_retirement.cpp ARCHS a2a3 NO_OBJS TIMEOUT 20
     SOURCES  ${SIMPLER_SRC}/a2a3/runtime/host_build_graph/aicore/aicore_executor.cpp
+             ${SIMPLER_SRC}/a2a3/runtime/host_build_graph/runtime/scheduler/scheduler_completion.cpp
              ${RETIREMENT_SOURCES}
-    INCLUDES ${RETIREMENT_INCLUDES})
+    INCLUDES ${RETIREMENT_INCLUDES}
+    DEFINES  SIMPLER_DFX=0
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_retirement_gc_link_option})
 tmr_case(test_aicore_retirement.cpp ARCHS a2a3 NO_OBJS TIMEOUT 20
     SOURCES  ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/aicore/aicore_executor.cpp
+             ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/runtime/scheduler/scheduler_completion.cpp
              ${RETIREMENT_SOURCES}
-    INCLUDES ${RETIREMENT_INCLUDES})
+    INCLUDES ${RETIREMENT_INCLUDES}
+    DEFINES  SIMPLER_DFX=0
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_retirement_gc_link_option})
 
 # Observe the real executor's polling branch without adding product test hooks.
 # GNU ld wrapping is available on the Linux CPU-test runners.

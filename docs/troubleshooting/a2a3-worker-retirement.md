@@ -56,7 +56,8 @@ The AICPU publishes `post_close_release` only after it has observed the
 worker's exit acknowledgement, closed the window and drained the readback.
 The retirement owner clears `aicore_done` and `aicpu_ready` for each released
 worker before the array can be reused. On every execution, including capture
-replay, the AICore writes its physical identity and core type before publishing
+replay, the AICore writes its physical identity, core type, and
+`COND = AICORE_IDLE_VALUE` (plus `exit_ack = 0` on TMR) before publishing
 `aicore_done`. No Host reset is required between launches.
 
 ## Retirement
@@ -75,7 +76,9 @@ cost every core on the chip.
 Retirement uses a current-response predicate, described in the
 [freshness contract](../hardware/cache-coherency.md#exit-acknowledgement-freshness).
 Both runtimes call `platform_retire_aicore_group` after report acceptance and
-exclusive claim. TMR clears its Core-owned GM `exit_ack` before publishing
+exclusive claim. Both A2/A3 paths reset `COND = AICORE_IDLE_VALUE` before publishing
+`aicore_done`, with no post-window `COND = IDLE` write after `DATA_MAIN_BASE`
+becomes non-zero. TMR clears its Core-owned GM `exit_ack` before publishing
 `aicore_done` on each execution, including replay. HBG chooses a reserved nonce
 that differs from this physical core's observed COND. Core acknowledges only
 after completing preceding accesses and makes no subsequent SPR writes.
