@@ -130,6 +130,7 @@ static_assert(std::is_trivially_copyable_v<CoreExecState>, "CoreExecState must r
 //   bit i*3   = AIC of cluster i   (1 = idle, 0 = running)
 //   bit i*3+1 = AIV0 of cluster i
 //   bit i*3+2 = AIV1 of cluster i
+// BitStates covers all clusters even with a single scheduler owner.
 // During ordinary dispatch only the owner reads these bits. Peers sample IdleCoreHint.
 // =============================================================================
 
@@ -351,16 +352,15 @@ public:
         return MixPlacement::PENDING;
     }
 
-    BitStates get_mix_running_cluster_offset_states(LaneMask lanes) const {
-        BitStates result;
-        BitStates candidates = get_cluster_offset_states();
-        while (candidates.has_value()) {
-            int32_t cluster_offset = candidates.pop_first();
-            if (classify_mix_cluster(cluster_offset, lanes) == MixPlacement::RUNNING) {
-                result |= BitStates::bit(cluster_offset);
-            }
-        }
-        return result;
+    // Active lane bits share a cluster origin after shifting. A running placement
+    // requires every used core to be idle with no pending payload.
+    __attribute__((noinline)) BitStates get_mix_running_cluster_offset_states(LaneMask lanes) const {
+        const BitStates free = core_states_ & ~pending_occupied_;
+        BitStates starts = lanes.is_empty() ? BitStates{} : aic_mask_;
+        if (lanes.has_aic()) starts &= free;
+        if (lanes.has_aiv0()) starts &= free >> 1;
+        if (lanes.has_aiv1()) starts &= free >> 2;
+        return starts;
     }
 
     int32_t count_mix_running_clusters(LaneMask lanes) const {
@@ -537,12 +537,12 @@ struct alignas(64) SchedChipSwimlaneCounters {
 // sync_start drain coordination
 // =============================================================================
 
-// When sync_start_pending != 0, all scheduler threads skip dispatch
-// (only process completions) until the fixed coordinator finishes launching all blocks.
+// Positive block counts select the capacity drain.
+// SchedulerContext::READY_SS_GATE selects unified ready sync_start wave dispatch.
 struct alignas(64) SyncStartDrainState {
-    std::atomic<int32_t> sync_start_pending{0};              // 0=normal; -1=initializing; >0=active (value=block_num)
+    std::atomic<int32_t> sync_start_pending{0};              // 0=idle; -1=init; >0=block_num or READY_SS_GATE
     std::atomic<ChipTaskSlotState *> pending_task{nullptr};  // held task (not re-queued)
-    std::atomic<uint64_t> drain_attempt{0};                  // incremented whenever an ack round is reset
+    std::atomic<uint64_t> drain_attempt{0};                  // generation of the current wave or capacity check
     // The coordinator publishes stage_go after global capacity is confirmed.
     // Each scheduler stages its local cores, publishes its bit in
     // stage_done_mask, and contributes running-slot cores to running_staged.

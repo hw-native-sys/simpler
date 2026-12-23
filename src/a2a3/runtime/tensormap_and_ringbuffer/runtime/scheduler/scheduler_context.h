@@ -51,6 +51,7 @@ struct RuntimeContext;
  */
 class SchedulerContext {
     friend class MixAdmissionTestPeer;
+    friend class UnifiedReadyWaveTestPeer;
 
 public:
     // =========================================================================
@@ -472,13 +473,13 @@ private:
         LaneMask &observed
     );
 
-    // Early-dispatch (Hook 1). Mirrors dispatch_ready_tasks: owns its
-    // own gating (off-PMU, this thread has a spare slot, and no normal ready work
-    // is queued) and sets made_progress / try_pushed when it stages, so the caller
-    // is a single unconditional call like normal dispatch. After normal dispatch
-    // leaves idle cores spare, pre-stage the consumers of any RUNNING flagged
-    // producer onto those cores with a non-zero src_payload (gated). Touches no dependency
-    // state — the task is released by the doorbell at its normal ready-pop (Hook 2).
+    // Early dispatch requires PMU off, a free local slot, an open sync
+    // gate and empty ready queues for both sync and regular work.
+    // A speculative block occupies a running or pending slot with a
+    // nonzero src_payload until its producer releases the doorbell.
+    // An early sync cohort also waits for all of its cores to reach
+    // running slots. Local staging reports progress to the loop and
+    // contributes its block count to the EarlyDispatch event.
     int32_t try_early_dispatch(
         int32_t thread_idx, CoreTracker &tracker, bool pmu_active, bool &made_progress, bool &try_pushed
     );
@@ -546,6 +547,71 @@ private:
         bool &made_progress, ChipTaskSlotState *deferred_release_slot_states[], int32_t &deferred_release_count
     );
 
+    enum class ReadyWaveState : uint8_t { Idle, Collecting, Publishing, Fallback };
+    // A logical block count fits in int16_t and cannot alias the ready gate.
+    static constexpr int32_t READY_SS_GATE = INT32_MAX;
+    static constexpr uint64_t READY_WAVE_OFFER_COMMITTED = uint64_t{1} << 63;
+    static constexpr uint64_t READY_WAVE_OFFER_FALLBACK = uint64_t{1} << 62;
+    static constexpr int32_t READY_WAVE_OFFER_BITS = 8;
+    static constexpr uint64_t READY_WAVE_OFFER_MASK = (uint64_t{1} << READY_WAVE_OFFER_BITS) - 1;
+    static constexpr int32_t READY_WAVE_IDLE_SPIN_LIMIT = 256;
+    static_assert(MAX_AICPU_THREADS <= 7, "64-bit offer word fits up to 7 owners plus 2 status bits");
+    // Zero means the owner has not left its dispatch pass. One encodes an empty offer.
+    static_assert(CoreTracker::MAX_CORE_PER_THREAD + 1 <= READY_WAVE_OFFER_MASK);
+
+    struct alignas(64) ReadyWaveDesc {
+        int32_t block_num{0};
+        ResourceShape shape{ResourceShape::MIX};
+        LaneMask lanes{};
+        bool can_handoff{false};
+        bool deferred_mix_pop{false};
+        int32_t slice_first[MAX_AICPU_THREADS]{};
+        int32_t slice_count[MAX_AICPU_THREADS]{};
+        std::atomic<uint64_t> offer{0};
+        std::atomic<int32_t> remaining{0};
+        std::atomic<ReadyWaveState> state{ReadyWaveState::Idle};
+
+        void reset() {
+            block_num = 0;
+            shape = ResourceShape::MIX;
+            lanes = LaneMask::none();
+            can_handoff = false;
+            deferred_mix_pop = false;
+            for (int i = 0; i < MAX_AICPU_THREADS; ++i) {
+                slice_first[i] = 0;
+                slice_count[i] = 0;
+            }
+            offer.store(0, std::memory_order_relaxed);
+            remaining.store(0, std::memory_order_relaxed);
+            state.store(ReadyWaveState::Idle, std::memory_order_release);
+        }
+    };
+    struct alignas(64) ReadyWaveLocal {
+        uint64_t gen{0};
+        uint64_t published_gen{0};
+        uint64_t gated_checked_gen{0};
+        int32_t offered{-1};
+        CoreTracker::BitStates frozen_slots{};
+    };
+    ReadyWaveDesc ready_wave_{};
+    ReadyWaveLocal ready_wave_local_[MAX_AICPU_THREADS]{};
+
+    __attribute__((visibility("hidden"))) CoreTracker::BitStates
+    compute_local_ready_slots(int32_t owner, ResourceShape shape, LaneMask lanes) const;
+    __attribute__((visibility("hidden"))) bool has_local_gated_work(int32_t owner) const;
+    __attribute__((visibility("hidden"))) bool
+    enter_ready_drain(int32_t owner, ChipTaskSlotState *slot_state, int32_t block_num);
+    __attribute__((visibility("hidden"))) bool
+    dispatch_ready_sync_mix(int32_t owner, CoreTracker &tracker, bool &made_progress, bool &try_pushed);
+    __attribute__((visibility("hidden"))) void
+    install_ready_drain(int32_t owner, ChipTaskSlotState *slot_state, int32_t block_num, bool defer_mix_pop = false);
+    __attribute__((visibility("hidden"))) void pop_reserved_mix(int32_t owner, ChipTaskSlotState *slot);
+    __attribute__((visibility("hidden"))) int32_t publish_ready_wave_slice(
+        int32_t owner, ChipTaskSlotState &slot, ResourceShape shape, int32_t first, int32_t count,
+        CoreTracker::BitStates slots, bool wave = true
+    );
+    __attribute__((noinline, visibility("hidden"))) int32_t service_ready_sync_wave(int32_t owner);
+    __attribute__((visibility("hidden"))) bool try_handoff_ready_mix(int32_t owner, uint64_t gen);
     bool enter_drain_mode(ChipTaskSlotState *slot_state, int32_t block_num);
     int32_t count_global_available(ResourceShape shape, LaneMask lanes, bool include_pending = false);
     struct SyncStartStageResult {

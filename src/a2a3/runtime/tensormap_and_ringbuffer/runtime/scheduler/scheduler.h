@@ -34,6 +34,7 @@
 #include "common/core_type.h"
 #include "common/memory_barrier.h"
 #include "tensormap_and_ringbuffer/core_publication.h"
+#include "tensormap_and_ringbuffer/scheduler_timeout.h"
 #include "common/tagged_ptr.h"
 #include "common/lane_demand_counter.h"
 #include "utils/device_arena.h"
@@ -100,7 +101,7 @@ public:
     std::atomic<uint64_t> dequeue_pos;
     char _pad2[64 - sizeof(std::atomic<uint64_t>)];  // Own cache line
 
-    uint64_t size() {
+    __attribute__((visibility("hidden"))) uint64_t size() {
         uint64_t e = enqueue_pos.load(std::memory_order_relaxed);
         uint64_t d = dequeue_pos.load(std::memory_order_relaxed);
         return (e >= d) ? (e - d) : 0;
@@ -144,6 +145,17 @@ public:
         return pop_values<PayloadKind::Plain>(out, ids, count);
     }
     LaneMask mix_demand() const { return mixed_lanes.reserved(); }
+
+    // A producer may have advanced enqueue_pos without publishing its cell yet.
+    bool head_published(uint64_t pos) const {
+        return slots[pos & mask].sequence.load(std::memory_order_acquire) == static_cast<int64_t>(pos + 1);
+    }
+
+    // Only the exclusive consumer of the ready sync MIX queue may inspect the value.
+    ChipTaskSlotState *exclusive_mix_head(uint64_t pos) const {
+        if (dequeue_pos.load(std::memory_order_relaxed) != pos || !head_published(pos)) return nullptr;
+        return slots[pos & mask].slot_value.ptr();
+    }
 
     bool push_shaped(ChipTaskSlotState *slot, ResourceShape shape, TaskId id = TaskId::invalid()) {
         return shape == ResourceShape::MIX ? push_mix(slot, id) : push_tagged(slot, id);
@@ -685,9 +697,9 @@ struct SchedulerState {
 
     // Ready sync_start queues, one per shape. A ready sync_start cohort parks here
     // instead of ready_queues[] so the dispatch loop can drain it as a strict Tier-0
-    // (sync_start > MIX > C/V) before any regular ready task takes a core, while
-    // reusing the same per-shape dispatch_shape machinery (fits-local inline vs
-    // stop-the-world drain, per-core MIX placement, head-start spacing).
+    // (sync_start > MIX > C/V). All consumers of the ready sync MIX queue hold
+    // sync_start_pending while inspecting and removing a published head. The pure
+    // AIC/AIV queues use dispatch_shape.
     ChipReadyQueue ready_sync_queues[NUM_RESOURCE_SHAPES];
 
     // Dependency-only tasks (active_mask is empty, shape == DUMMY). Drained by
@@ -716,7 +728,7 @@ struct SchedulerState {
             (slot_state->task_attrs.has_predicate() && !slot_state->payload->predicate.pass())) {
             dummy_ready_queue.push(slot_state);
         } else if (slot_state->task_attrs.requires_sync_start()) {
-            ready_sync_queues[static_cast<int32_t>(shape)].push_shaped(slot_state, shape);
+            check_sync_enqueue(ready_sync_queues[static_cast<int32_t>(shape)].push_shaped(slot_state, shape));
         } else {
             ready_queues[static_cast<int32_t>(shape)].push_shaped(slot_state, shape);
         }
@@ -926,8 +938,8 @@ struct SchedulerState {
     // when its tracker fits and falls back to the global drain otherwise.
     //
     // Deliberately single, vs the normal source's per-shape ready_sync_queues[]: a READY
-    // sync cohort (producer done) can dispatch inline when it fits, so it reuses the
-    // per-shape dispatch_shape. An EARLY sync cohort always carries a non-zero
+    // sync cohort (producer done) can dispatch inline when it fits. An EARLY sync
+    // cohort always carries a non-zero
     // src_payload gate; it stages directly when one owner tracker can hold the whole
     // cohort and falls back to the global drain otherwise. The shape-agnostic
     // rendezvous makes one queue sufficient.
@@ -1253,6 +1265,13 @@ struct SchedulerState {
         return slot_state.next_block_idx.load(std::memory_order_seq_cst) >= slot_state.logical_block_num;
     }
 
+    // A claimed task has no second producer. Overflow must reach the host even
+    // when the orchestrator enqueued the task without a scheduler thread ID.
+    bool check_sync_enqueue(bool queued) {
+        if (!queued) latch_scheduler_error(sm_header, -1, SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
+        return queued;
+    }
+
     bool route_ready_once(ChipTaskSlotState &slot_state, EarlyDispatchReleaseSink *sink = nullptr) {
         if (!try_claim_ready_once(slot_state)) return false;
 
@@ -1271,7 +1290,7 @@ struct SchedulerState {
             (slot_state.task_attrs.has_predicate() && !slot_state.payload->predicate.pass())) {
             dummy_ready_queue.push(&slot_state);
         } else if (slot_state.task_attrs.requires_sync_start()) {
-            ready_sync_queues[static_cast<int32_t>(shape)].push_shaped(&slot_state, shape);
+            return check_sync_enqueue(ready_sync_queues[static_cast<int32_t>(shape)].push_shaped(&slot_state, shape));
         } else {
             ready_queues[static_cast<int32_t>(shape)].push_shaped(&slot_state, shape);
         }
@@ -1312,7 +1331,9 @@ struct SchedulerState {
             (slot_state.task_attrs.has_predicate() && !slot_state.payload->predicate.pass())) {
             dummy_ready_queue.push(&slot_state, atomic_count, push_wait);
         } else if (slot_state.task_attrs.requires_sync_start()) {
-            ready_sync_queues[static_cast<int32_t>(shape)].push_shaped(&slot_state, shape, atomic_count, push_wait);
+            return check_sync_enqueue(
+                ready_sync_queues[static_cast<int32_t>(shape)].push_shaped(&slot_state, shape, atomic_count, push_wait)
+            );
         } else {
             ready_queues[static_cast<int32_t>(shape)].push_shaped(&slot_state, shape, atomic_count, push_wait);
         }

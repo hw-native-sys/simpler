@@ -559,7 +559,9 @@ Ready queues use a lock-free bounded MPMC (Vyukov) design:
   `ready_sync_queues[]` (sync_start Tier-0) and the speculative `early_dispatch_queues[]` /
   `early_sync_start_queue` — see §8.6 for the full source × tier model.
 - **Push** — The orchestrator or scheduler routes ready work by `active_mask.to_shape()`, using the sync lane for sync_start cohorts. Fully staged work can bypass the ready queues (§8.6).
-- **Pop**: scheduler threads pop from the queue matching the idle core's resource shape
+- **Pop** — A wide ready sync MIX can be selected even if its owner has no idle
+  clusters. It claims blocks only after the complete group fits. Regular work
+  uses the dispatchable slots of the selected shape.
 - Per-slot sequence counters prevent ABA problems
 - `enqueue_pos` and `dequeue_pos` are on separate cache lines to avoid false sharing
 
@@ -645,9 +647,9 @@ occupancy model. Two orthogonal axes decide *what* runs and *where*:
   block launches independently). "is it ready" (source) and "does it need a rendezvous"
   (cohort) are orthogonal.
 
-Within a source, `sync_start` takes priority. For regular work, `run_staging_order`
-tries local IDLE placements before PENDING placements and considers MIX first in
-each phase. PMU disables PENDING placement.
+Within a source, `sync_start` takes priority. Ready sync-start cohorts use idle slots only.
+For regular work, `run_staging_order` tries local IDLE placements before PENDING
+placements and considers MIX first in each phase. PMU disables PENDING placement.
 
 Each scheduler publishes a three-bit `IdleCoreHint` for idle AICs, idle AIVs and fully idle
 clusters (MIX). It samples its own tracker at core assignment, after a dispatch batch and
@@ -664,18 +666,54 @@ ownership and is never used for deadlines or the synchronized capacity check in 
 
 A task routes to the sync lane iff `task_attrs.requires_sync_start()`. In each source the
 sync lane is serviced as a strict **Tier-0** before the regular lane (`sync_start > MIX > C/V`),
-and early dispatch runs only once *both* normal lanes are empty (normal ▸ early).
+and early dispatch checks that the shared sync gate is open and both normal lanes are empty.
 
 **Asymmetry (deliberate):** the normal sync lane is per-shape (3 queues) because a ready sync
-cohort can dispatch *inline* when it fits, reusing the per-shape `dispatch_shape`; the early
-sync lane is a single, shape-agnostic queue because its per-task owner must make one
+cohort can dispatch *inline* when it fits. The early sync lane is a single,
+shape-agnostic queue because its per-task owner must make one
 all-or-nothing decision. The owner stages locally when its tracker can hold the complete
 cohort and falls back to the global drain only when local capacity is short. Both paths use
 the same gated, core-counting rendezvous.
 
-#### sync_start local fast path, drain fallback, and rendezvous
+#### Ready sync-start admission
 
-A sync_start cohort of `block_num` logical blocks must occupy all of its required core slots
+For MIX, a scheduler checks that the queue cell is published, acquires the shared request gate,
+then rechecks the head position and sequence before reading the task. Other schedulers
+leave the next entry queued. A local fit releases the gate after claiming all blocks.
+For a wider request each owner holds the idle slots it offers. A full-chip, full-lane
+MIX spanning multiple owners stays at the published queue head during collection
+when the total task window fits the queue. Each live task uses at most one cell.
+An owner that passed the loop gate can still see the reserved head at the ready-queue
+check. Work already past that check can finish its batch. With larger windows the
+selecting owner frees the cell immediately and retains the task under the gate.
+A failed sync enqueue reports `READY_QUEUE_OVERFLOW`.
+
+Wide ready requests for MIX, AIC and AIV share the same admission protocol.
+Each owner reports after leaving its dispatch pass, even if it has zero idle
+slots. Once every owner has reported
+and the offers cover the request, the owner completing that condition dequeues
+any reserved head, claims the entire range and assigns disjoint slices.
+Each owner publishes its own slice through the same retirement-aware batch interface
+as regular dispatch. A rejected batch receives no publication credit or fanout.
+If gated staging requires a capacity drain, the owner transferring the request
+dequeues any reserved head. Other shapes and smaller cohorts dequeue on selection.
+Owners assigned zero blocks release their reference to the descriptor without
+waiting for their busy cores to finish. The last owner releases the gate.
+
+When all owners publish a full-chip, full-lane MIX, the last publisher propagates
+dispatch fanin and checks the next ready sync MIX head. Direct handoff requires a
+published, unclaimed, full-chip, full-lane successor with no early staging or early
+drain ownership. Waiting sync AIC, sync AIV, dependency-only or early sync work
+at this check makes the publisher reopen the gate and leave the successor queued.
+
+On handoff the last publisher dequeues one successor under the same gate, clears
+the offers and publishes a new generation. The successor collects fresh idle slots
+after completion polling. It cannot claim any blocks while a required lane is busy.
+Its final publisher reopens the gate even when another full cohort is ready.
+
+#### Early sync-start local staging, capacity drain and rendezvous
+
+An early sync-start cohort of `block_num` logical blocks must occupy all of its required core slots
 before any core runs. The early Tier-0 owner first asks its own `CoreTracker` for complete
 idle+pending capacity. AIC/AIV capacity is counted in cores; MIX capacity is counted in
 logical clusters even though each block may stage multiple cores.
@@ -960,10 +998,10 @@ does not suppress local PENDING work when only one physical vector lane is eligi
 IDLE placement and disables PENDING and early staging. Normal admission and early sync-start
 cohort ownership remain independent of lane-demand accounting.
 
-A pure ready sync-start cohort uses one filtered bucket for its complete fit and claim. If it cannot
-fit while MIX protects any lane of its shape, it is requeued rather than entering a global drain
-that would bypass the lane filter. An exact fit uses the spare lanes. With no intersecting demand,
-the existing global-drain path remains available. A failed normal requeue reports
+A pure ready sync-start cohort uses one filtered bucket for its complete fit and claim.
+A local fit uses the spare lanes. If local capacity falls short while MIX protects
+any lane of that shape, the owner requeues the task. With no intersecting demand,
+the owner can collect idle slots across schedulers. A failed normal requeue reports
 `SIMPLER_ERROR_READY_QUEUE_OVERFLOW` and stops the dispatch pass.
 
 The shared `TaggedPtr` and `LaneDemandCounter` headers serve all four scheduler
