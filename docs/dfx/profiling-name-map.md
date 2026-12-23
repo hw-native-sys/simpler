@@ -153,11 +153,13 @@ When `--enable-chip-swimlane` is used, SceneTest automatically:
 2. Writes `<output_prefix>/name_map_<ClassName_casename>.json`.
 3. Passes the file to `swimlane_converter.py` via `--func-names`.
 
-No manual steps are needed.  If no `"name"` fields are defined, no
-mapping file is written and the tools fall back to default labels:
-`func_<id>(<task-id>)` when a `deps.json` resolved the `func_id`, or
-`task(<task-id>)` when none is available (the host emits `func_id = -1`,
-so without `deps.json` tasks cannot be told apart by function — see
+If no `"name"` fields are defined, SceneTest skips the mapping file.
+The converter falls back to a function ID when available or `task` otherwise.
+For A5 HBG Calendar L1/L2 Graph members, the template index in
+`graph_instances` selects a table in `graph_kernel_ids`. The converter
+uses the local task and logical slot to look up the function ID. With a
+name map this gives labels such as `G0#0/t2 · QK` without `deps.json`.
+Other tasks use `deps.json` to resolve IDs (see
 [dfx/chip-swimlane-profiling.md §3.5](chip-swimlane-profiling.md#35-dependency-arrows-from-dep_gen)).
 
 ## Tool Usage

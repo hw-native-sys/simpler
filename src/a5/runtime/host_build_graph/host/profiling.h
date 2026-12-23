@@ -10,6 +10,7 @@
  */
 #pragma once
 #include <map>
+#include <vector>
 
 #include "host_build_graph/host/graph_cache.h"
 #include "region_plan.h"
@@ -20,7 +21,8 @@ struct CalendarImage;
 void retain_profile_state(
     Runtime *runtime, const HostApi *api, void *device, const void *scheduler, const PercounterLayout &layout,
     const std::vector<int64_t> &folded_task_indices, const std::vector<int64_t> &inline_completed_task_indices,
-    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, const CalendarImage &calendar
+    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, const CalendarImage &calendar,
+    const std::vector<HostGraphTemplate> &templates
 );
 bool publish_calendar_profiling(Runtime *runtime, uint64_t recording_key);
 void release_calendar_profiling(Runtime *runtime);

@@ -478,7 +478,9 @@ def test_two_rank_graph_colors_scope_definition_and_invocation(tmp_path, same_ca
             .build()
         )
         content = 10 if same_callable else 10 + rank
-        raw["graph_instances"] = [{"shell": 0, "definition": f"callable/{content}/id/7"}]
+        raw["graph_instances"] = [[0, f"callable/{content}/id/7", 0]]
+        raw["graph_kernel_ids"] = [[[-1, 7 + rank, -1]]]
+        (path / "name_map.json").write_text(json.dumps({"callable_id_to_name": {str(7 + rank): f"kernel_r{rank}"}}))
         records.write_text(json.dumps(raw))
     output = tmp_path / "graphs.json"
     args = sc._build_parser().parse_args(
@@ -497,16 +499,18 @@ def test_two_rank_graph_colors_scope_definition_and_invocation(tmp_path, same_ca
         ]
     )
     sc._generate_l3_trace(args, root)
+    events = json.loads(output.read_text())["traceEvents"]
+    assert {e["name"] for e in events if "graph_shell" in e.get("args", {})} == {
+        "G0#0/t0 · kernel_r0",
+        f"G{0 if same_callable else 1}#0/t0 · kernel_r1",
+    }
     members = sorted(
-        (
-            event["args"]
-            for event in json.loads(output.read_text())["traceEvents"]
-            if "graph_shell" in event.get("args", {})
-        ),
+        (event["args"] for event in events if "graph_shell" in event.get("args", {})),
         key=lambda a: a["rank"],
     )
     left, right = members
     assert (left["rank"], right["rank"]) == (0, 1)
+    assert (left["subtask_slot"], right["subtask_slot"]) == (1, 1)
     assert (left["graph_instance"] == right["graph_instance"]) == same_callable
     assert left["correlation_id"] != right["correlation_id"]
     assert left["graph_hue"] != right["graph_hue"]
@@ -2711,17 +2715,25 @@ def test_identify_spmd_task_ids_respects_authoritative_block_num_one():
 
 def test_calendar_l2_worker_labels_put_task_id_first():
     tasks = [_task_row(2, 1), _task_row(7, 0, "aic", func_id=1), _task_row(7, 2, func_id=2)]
+    # MIX Graph members have a captured block count but no entry in deps.json.
+    member = _hbg_sub_task(8, 0)
+    for block in range(2):
+        fields = {"parent_task_id": 8, "block_num": 2, "block_idx": block}
+        tasks.append(_task_row(member, 3 + block, "aic", func_id=3) | fields)
+        tasks.append(_task_row(member, 5 + block, "aiv", func_id=4) | fields)
     trace = _trace(
         tasks,
         None,
         runtime_name=HBG_RUNTIME,
         scheduler_model=CALENDAR_MODEL,
         chip_swimlane_level=2,
-        func_id_to_name={"0": "add", "1": "proj_aic", "2": "proj_aiv"},
+        func_id_to_name={"0": "add", "1": "proj_aic", "2": "proj_aiv", "3": "proj_aic__3", "4": "lookup_aiv__3"},
         deps_block_map={2: 1, 7: 2},
+        graph_instances=[{"shell": 8, "definition": "body/1", "execution_sequence": 1}],
     )
     workers = [e for e in trace["traceEvents"] if e["pid"] == 4 and e["ph"] == "X"]
-    assert sorted(event["name"] for event in workers) == ["t2-add", "t7-proj_spmd", "t7-proj_spmd"]
+    graph_label = "G0#0/t0 · lookup_aiv__3_spmd / proj_aic__3_spmd"
+    assert sorted(event["name"] for event in workers) == [graph_label] * 4 + ["t2-add", "t7-proj_spmd", "t7-proj_spmd"]
 
 
 def test_spmd_task_display_name_suffix():

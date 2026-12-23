@@ -10,6 +10,9 @@
 
 from bisect import bisect_right
 from collections import defaultdict
+from functools import cache
+
+from simpler_setup.tools.hbg.task_id import TaskId
 
 INPUT_WAIT = "input_wait"
 
@@ -102,6 +105,60 @@ def calendar_subtask_slot(kernel_ids, cluster_lane):
     if cluster_lane in active:
         return cluster_lane
     raise ValueError(f"calendar lane {cluster_lane} does not execute a kernel in roles {active}")
+
+
+def parse_graph_instances(rows, sequence):
+    """Decode [shell, definition, template_index] rows before assigning Graph colors."""
+    if not isinstance(rows, list):
+        raise ValueError("invalid graph_instances section, recapture the trace")
+    instances = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 3:
+            shell = row[0] if isinstance(row, list) and row else None
+            if isinstance(row, dict):
+                shell = row.get("shell")
+            raise ValueError(f"Graph shell {shell} requires [shell, definition, template_index], recapture the trace")
+        shell, definition, index = row
+        if type(shell) is not int or shell < 0 or shell in seen or not isinstance(definition, str) or not definition:
+            raise ValueError(f"invalid or duplicate Graph shell {shell}, recapture the trace")
+        if type(index) is not int or index < 0:
+            raise ValueError(f"Graph shell {shell} requires a nonnegative template_index, recapture the trace")
+        seen.add(shell)
+        instances.append(dict(shell=shell, definition=definition, template_index=index, execution_sequence=sequence))
+    return instances
+
+
+def resolve_graph_kernels(tasks, instances, templates):
+    """Resolve Graph members within one execution, before combining captures from different ranks."""
+    if not instances or not isinstance(templates, list):
+        raise ValueError("invalid graph_kernel_ids section, recapture the trace")
+    by_shell = {}
+    for row in instances:
+        shell, index = row["shell"], row["template_index"]
+        if index >= len(templates) or not isinstance(templates[index], list):
+            raise ValueError(f"Graph shell {shell} has no kernel table for template {index}, recapture the trace")
+        by_shell[shell] = templates[index]
+
+    @cache
+    def resolve(shell, token, lane):
+        table = by_shell.get(shell)
+        if table is None:
+            raise ValueError(f"missing Graph shell {shell} in graph_instances, recapture the trace")
+        local = TaskId(token).local_id()
+        if local >= len(table) or not isinstance(table[local], list):
+            raise ValueError(f"invalid kernel IDs for Graph shell {shell}, local task {local}, recapture the trace")
+        ids = table[local]
+        try:
+            slot = calendar_subtask_slot(ids, lane)
+        except ValueError as error:
+            raise ValueError(f"Graph shell {shell}, local task {local}, {error}, recapture the trace") from error
+        return slot, ids[slot]
+
+    for task in tasks:
+        shell = task.get("parent_task_id")
+        if shell is not None:
+            task["subtask_slot"], task["func_id"] = resolve(shell, task["task_id"], task["cluster_lane"])
 
 
 def worker_lane(cluster, role):

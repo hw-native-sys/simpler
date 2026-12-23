@@ -1618,6 +1618,7 @@ private:
 
         uint64_t settled_buffers() const;
     };
+    static constexpr size_t kReceiptBytes = sizeof(std::pair<const uint64_t, ExecutionReceipt>) + 4 * sizeof(void *);
 
     /**
      * One open recording. Slots are the capacity bound: a bucket occupies one in
@@ -1661,6 +1662,8 @@ private:
          * whose published section, were dropped.
          */
         bool admission_metadata_complete{true};
+        // A late L1 buffer can reclaim the table even after the host metadata snapshot.
+        bool graph_kernel_ids_evicted{false};
         bool host_inputs_closed{false};
         /**
          * Guards this bucket's loss accounting as one unit: the identity it is
@@ -2113,13 +2116,15 @@ private:
     /**
      * Charge host bytes to one recording before the allocation they pay for.
      *
-     * Called from collector-shard threads, so every figure it touches is
-     * atomic. A refusal withdraws retention for the rest of that recording —
+     * The normal path uses only atomic accounting. L1 record storage can
+     * reclaim its own optional Graph table before a final refusal.
+     * A refusal withdraws retention for the rest of that recording —
      * receipts keep counting and the artifact reports the loss — rather than
      * blocking the shard, which would hold up the very acknowledgement the
      * publisher is waiting for.
      */
-    bool charge_run_bytes(size_t slot, size_t bytes);
+    bool charge_run_bytes(size_t slot, size_t bytes, bool record_storage = false);
+    bool reclaim_graph_kernel_ids(size_t slot, size_t bytes);
     void credit_run_bytes(size_t slot, size_t bytes);
 
     /**
@@ -2154,7 +2159,7 @@ private:
             // one may fit as soon as the writer releases its predecessor.
             if (!host_budget_.charge(bytes)) return false;
             retained_runs_[slot].charged_bytes.fetch_add(bytes, std::memory_order_acq_rel);
-        } else if (!charge_run_bytes(slot, bytes)) {
+        } else if (!charge_run_bytes(slot, bytes, /*record_storage=*/true)) {
             return false;
         }
         try {

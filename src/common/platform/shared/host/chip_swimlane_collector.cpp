@@ -66,6 +66,8 @@
 
 namespace {
 
+constexpr size_t extension_charge(size_t payload_size) { return sizeof(std::string) + payload_size + 1; }
+
 std::string linux_boot_clock_domain_id() {
     std::ifstream boot_id_file("/proc/sys/kernel/random/boot_id");
     std::string boot_id;
@@ -169,6 +171,7 @@ bool ChipSwimlaneCollector::set_json_extension(
         if (bucket.state.load(std::memory_order_acquire) != static_cast<int>(RecordingState::Admitting)) continue;
         if (bucket.recording_key.load(std::memory_order_acquire) != recording_key) continue;
         if (bucket.recorded_window || bucket.host_inputs_closed) return false;
+        if (section == ChipSwimlaneExtensionSection::GraphKernelIds && bucket.graph_kernel_ids_evicted) return false;
         std::string &slot = bucket.pending.json_extensions[index];
         if (!slot.empty()) {
             LOG_ERROR(
@@ -189,7 +192,7 @@ bool ChipSwimlaneCollector::set_json_extension(
         // park; a section this run cannot pay for is a metadata loss and must
         // not take that run's records with it. The charge is credited back with
         // every other byte this bucket holds when its slot is released.
-        const size_t charge = sizeof(std::string) + json_size + 1;
+        const size_t charge = extension_charge(json_size);
         if (!host_budget_.charge(charge)) {
             // This run's caller-sized metadata is not kept in full, and the
             // artifact has to say so: an absent section is otherwise read as a
@@ -1248,12 +1251,14 @@ ChipSwimlaneCollector::get_execution_receipt(size_t slot, uint64_t sequence, boo
     }
     if (auto found = bucket.executions.find(sequence); found != bucket.executions.end()) return &found->second;
     if (!bucket.recorded_window && !bucket.executions.empty()) return nullptr;
-    size_t charge = sizeof(std::pair<const uint64_t, ExecutionReceipt>) + 4 * sizeof(void *);
+    // A Program owns one prepaid receipt. Recorded windows pay per live execution.
+    size_t charge = 0;
     if (bucket.recorded_window) {
         const size_t streams = 2 * (static_cast<size_t>(num_aicore_) + PLATFORM_MAX_AICPU_THREADS);
-        charge += retained_run_fixed_bytes() + streams * sizeof(std::vector<ChipSwimlaneAicoreTaskRecord>);
+        charge =
+            kReceiptBytes + retained_run_fixed_bytes() + streams * sizeof(std::vector<ChipSwimlaneAicoreTaskRecord>);
+        if (!host_budget_.charge(charge)) return nullptr;
     }
-    if (!host_budget_.charge(charge)) return nullptr;
     try {
         std::unique_ptr<RunExport> live;
         if (bucket.recorded_window) {
@@ -1266,10 +1271,10 @@ ChipSwimlaneCollector::get_execution_receipt(size_t slot, uint64_t sequence, boo
         auto &receipt = bucket.executions.try_emplace(sequence).first->second;
         receipt.live = std::move(live);
         receipt.charged_bytes = charge;
-        bucket.charged_bytes.fetch_add(charge, std::memory_order_acq_rel);
+        if (charge != 0) bucket.charged_bytes.fetch_add(charge, std::memory_order_acq_rel);
         return &receipt;
     } catch (...) {
-        host_budget_.credit(charge);
+        if (charge != 0) host_budget_.credit(charge);
         return nullptr;
     }
 }
@@ -2964,6 +2969,8 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
     }
     if (const auto *graphs = extension(ChipSwimlaneExtensionSection::GraphInstances))
         outfile << ",\n  \"graph_instances\": " << *graphs;
+    if (const auto *tables = extension(ChipSwimlaneExtensionSection::GraphKernelIds))
+        outfile << ",\n  \"graph_kernel_ids\": " << *tables;
     if (const auto *ranges = extension(ChipSwimlaneExtensionSection::CalendarTaskIdRanges)) {
         outfile << ",\n  \"" << chip_swimlane_extension_section_name(ChipSwimlaneExtensionSection::CalendarTaskIdRanges)
                 << "\": " << *ranges;
@@ -3672,12 +3679,37 @@ void ChipSwimlaneCollector::note_transport_progress() {
     if (credit_notifier_) credit_notifier_();
 }
 
-bool ChipSwimlaneCollector::charge_run_bytes(size_t slot, size_t bytes) {
+bool ChipSwimlaneCollector::reclaim_graph_kernel_ids(size_t slot, size_t bytes) {
+    // Serialize with extension publication and other late shards. The writer
+    // cannot move pending until all shards have released their references.
+    std::scoped_lock lock(retained_mu_);
+    auto &bucket = retained_runs_[slot];
+    auto &ids = bucket.pending.json_extensions[static_cast<size_t>(ChipSwimlaneExtensionSection::GraphKernelIds)];
+    if (ids.empty() && !bucket.graph_kernel_ids_evicted) return false;
+
+    // Transfer the table's charge directly. Crediting it first would let a
+    // different recording take the space before the waiting row can use it.
+    const size_t held = ids.empty() ? 0 : extension_charge(ids.size());
+    if (bytes > held) {
+        if (!host_budget_.charge(bytes - held)) return false;
+        bucket.charged_bytes.fetch_add(bytes - held, std::memory_order_acq_rel);
+    }
+    std::string{}.swap(ids);
+    bucket.graph_kernel_ids_evicted = true;
+    if (held > bytes) credit_run_bytes(slot, held - bytes);
+    return true;
+}
+
+bool ChipSwimlaneCollector::charge_run_bytes(size_t slot, size_t bytes, bool record_storage) {
     if (!retained_ready_.load(std::memory_order_acquire)) return true;
     if (bytes == 0) return true;
     if (slot >= retained_runs_.size()) return false;
     if (!host_budget_.charge(bytes)) {
         RecordingBucket &bucket = retained_runs_[slot];
+        if (record_storage && bucket.pending.level == ChipSwimlaneLevel::TASK_TIMING &&
+            reclaim_graph_kernel_ids(slot, bytes)) {
+            return true;
+        }
         // Withdraw retention for the rest of this recording rather than blocking
         // this shard: a shard parked here is a shard that cannot acknowledge a
         // reference release, which is exactly what the publisher is waiting
@@ -3982,6 +4014,7 @@ bool ChipSwimlaneCollector::begin_run_window(
         bucket.pending.device_execution_ends = bucket.device_execution_ends;
         bucket.pending.host_invocation = host_invocation;
         bucket.host_inputs_closed = false;
+        bucket.graph_kernel_ids_evicted = false;
         bucket.pending.direct_destination = direct_destination;
         // The submission this run's records belong to, owned by the export the
         // writer publishes from. A caller with none to state leaves the
@@ -3998,6 +4031,15 @@ bool ChipSwimlaneCollector::begin_run_window(
         bucket.terminal_ok = false;
         bucket.charged_bytes.store(0, std::memory_order_relaxed);
         bucket.verdict = simpler::dfx::runs::CollectionVerdict{};
+        // A Program needs both its one END receipt and its own lane types.
+        // Without the latter the converter could select a different kernel.
+        const bool program = device_execution_ends && !recorded_metadata;
+        const size_t core_type_bytes =
+            core_types && core_type_count > 0 ? static_cast<size_t>(core_type_count) * sizeof(CoreType) : 0;
+        if (program && !charge_run_bytes(slot, kReceiptBytes + core_type_bytes)) {
+            if (why != nullptr) *why = simpler::dfx::runs::AdmissionRefusal::Capacity;
+            return false;
+        }
         // After the charge ledger is zeroed and the verdict is initialized, or
         // this recording's first charge would be erased by its own reset and a
         // refusal recorded here would be overwritten a line later.
@@ -4015,9 +4057,8 @@ bool ChipSwimlaneCollector::begin_run_window(
         bucket.pending.core_types.clear();
         bucket.pending.host_orchestrated = host_orchestrated;
         bucket.admission_metadata_complete = true;
-        if (core_types != nullptr && core_type_count > 0) {
-            const size_t core_type_bytes = static_cast<size_t>(core_type_count) * sizeof(CoreType);
-            if (charge_run_bytes(slot, core_type_bytes)) {
+        if (core_type_bytes != 0) {
+            if (program || charge_run_bytes(slot, core_type_bytes)) {
                 bucket.pending.core_types.assign(core_types, core_types + core_type_count);
             } else {
                 bucket.admission_metadata_complete = false;
@@ -4677,7 +4718,7 @@ bool ChipSwimlaneCollector::seal_run_for_export(size_t slot, simpler::dfx::runs:
     }
     data.collection.unattributable_handoffs = unattributable_handoffs_.load(std::memory_order_relaxed);
     data.collection.handoff_identity_verified = !unverified_handoff_reported_.load(std::memory_order_relaxed);
-    data.collection.metadata_complete = bucket.verdict.metadata_complete;
+    data.collection.metadata_complete = bucket.verdict.metadata_complete && !bucket.graph_kernel_ids_evicted;
     // Decided when this recording was serviced, against that cut's own request. A
     // second reading here could find a count the retirement below has already
     // made meaningless.
