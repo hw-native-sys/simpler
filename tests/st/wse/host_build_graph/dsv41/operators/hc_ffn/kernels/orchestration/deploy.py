@@ -69,8 +69,7 @@ def _initialize(initial, address, slot, device, rank, inputs, resident, mask):
     ):
         initial.write(region(start, len(payload)), payload)
     batch.output(region(L.Z, L.TABLE - L.Z))
-    batch.workspace(region(L.PARTIAL, L.NOTIFY - L.PARTIAL))
-    batch.counters(region(L.NOTIFY, L.INPUTS - L.NOTIFY))
+    batch.workspace(region(L.PARTIAL, L.INPUTS - L.PARTIAL))
     remote = sum(size for index, (_, size, _, _) in enumerate(FIELDS) if mask & (1 << index))
     if remote:
         batch.workspace(region(L.INPUTS, remote))

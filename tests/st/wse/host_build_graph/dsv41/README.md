@@ -120,8 +120,9 @@ At deployment the Host writes the ordered parent PE indices and complete
 `CollectiveBuffer` records into each Core's SRAM. The kernel reads the table
 through `wse::GroupRanks` without registering another Group. For WO Input
 the indices are relative to the Device's 64 PE members. HC FFN has four
-tables, one per PE lane. The Host initializes counters before the first
-launch and resets only their storage after a completed Run and before replay.
+tables, one per PE lane. On each invocation WO Input PE 0 and each HC FFN
+PE clear their own counters before the existing input Group barrier.
+Replay requires no Host writes to the counter storage.
 
 Pass `stage_placements` to a layer's `deploy` to override any of the following
 stages. Each row has 30 entries for `wo_input`, `gate` and `ffn`, or 20 for

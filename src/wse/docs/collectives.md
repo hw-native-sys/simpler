@@ -52,13 +52,13 @@ send as soon as its source is ready, even if its peer has yet to subscribe.
 | Phase | Responsibility |
 | ----- | -------------- |
 | Layout | Define per-rank byte offsets and capacities for source, destination, required scratch and counters in the static table. |
-| Before launch | Bind each Core's SRAM window, reserve the ranges and zero the counters before any producer can send. |
+| Before launch | Bind each Core's SRAM window, reserve the ranges and establish how counters will be initialized. |
 | Execution | Use the reserved ranges directly. DMA makes the payload visible before adding its byte count to the receiver's counter. |
 
-WO Input and HC FFN register their notification areas with
-`SramBinding.counters()`. Host preparation initializes these areas once.
-Before replay the Host checks that the prior Run has finalized successfully
-and zeros the registered areas before submission. The kernel never clears them.
+Zero counters before any producer can send. WO Input PE 0 clears three
+counters per Core and each HC FFN PE clears its own 13 counters on every
+invocation. Their existing input Group barrier orders those stores before
+the first push. This also covers replay without additional Host transfers.
 A receiver must preserve notifications that arrive before it subscribes.
 
 ## Logical rank selection
@@ -329,8 +329,8 @@ been consumed. No operation calls a group barrier. A receiver may subscribe
 after the write arrives. The [DMA API](sram.md#write-with-notify-and-receiver-subscriptions)
 distinguishes local source reuse from incoming data visibility.
 
-Assign each invocation fresh zeroed counters. Never clear counters at kernel
-entry because a peer may already have written. The caller must establish that
+Assign each invocation fresh zeroed counters. Only clear counters in a kernel
+when synchronization prevents every sender from writing until the reset completes. The caller must establish that
 previous consumers have finished before reusing data ranges. Independent
 in-flight operations need disjoint storage. WSESim validates the group, windows,
 capacities, counter counts and write ranges visible to the caller before issuing DMA. See the [test layouts](../../../tests/st/wse/host_build_graph/collective/layout.h)

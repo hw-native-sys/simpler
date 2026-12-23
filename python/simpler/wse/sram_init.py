@@ -50,7 +50,6 @@ class SramBinding:
         self._state = "new"
         self._resources = ExitStack()
         self._roles: dict[SramOperand, OperandRole | None] = {}
-        self._replay_zeros: dict[SramOperand, bytes | None] = {}
         self._init_writes: dict[SramOperand, bytes | None] = {}
         self._indirect_inputs: dict[SramOperand, tuple[int, TaskArgs]] = {}
         self._run: RunHandle | None = None
@@ -155,11 +154,6 @@ class SramBinding:
         """Declare temporary storage, optionally with initial contents."""
         return self._register("workspace", tensor, child, core, address, data)
 
-    def counters(self, view: SramOperand) -> None:
-        """Zero notification storage at preparation and before each fenced replay."""
-        self.workspace(view, data=0)
-        self._replay_zeros[view] = None
-
     def _register(
         self,
         role: OperandRole,
@@ -212,16 +206,13 @@ class SramBinding:
         self._validate()
         if self._roles:
             validate_writes(self.worker, self._roles, self._init_writes)
-        self._copy_writes(self._init_writes)
-
-    def _copy_writes(self, writes: dict[SramOperand, bytes | None]) -> None:
-        if not writes:
+        if not self._init_writes:
             return
 
         # Each synchronous copy finishes reading the staging buffer before its next use.
-        host = self.worker.create_buffer(max(view.nbytes for view in writes))
+        host = self.worker.create_buffer(max(view.nbytes for view in self._init_writes))
         try:
-            for view, data in writes.items():
+            for view, data in self._init_writes.items():
                 assert view.address is not None
                 size = view.nbytes
                 host.host_view()[:size] = bytes(size) if data is None else data
@@ -298,8 +289,6 @@ class SramBinding:
             if self._run is not None and self._run._error is not None:
                 raise RuntimeError("previous WSE Run failed; prepare a new SRAM binding") from self._run._error
             self._validate()
-            if self._run is not None and self._replay_zeros:
-                self._copy_writes(self._replay_zeros)
             self._reclaimed = False
             self._run = self.worker.submit(graph, completion_callback=self._completed)
             self._state = "running"

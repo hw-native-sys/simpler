@@ -68,6 +68,14 @@ extern "C" void kernel_entry(int64_t *args) {
     const unsigned pe = get_pe_id();
     auto group = wse::init_group(args, args[18]);
     auto block = wse::init_block_group(args);
+    // The existing input barrier orders all resets before the first AllGather push.
+    if (pe == 0) {
+        constexpr auto count = wse::allgather_requirements(8, 0, 4224).counter_count;
+        static_assert(count == 3 && count * sizeof(uint32_t) <= layout::ARENA - layout::NOTIFY);
+        auto *notify = reinterpret_cast<uint32_t *>(arena + layout::NOTIFY);
+        for (unsigned i = 0; i < count; ++i)
+            notify[i] = 0;
+    }
     pipe_sync();
     group.sync();
     auto head = [&](unsigned token, uint64_t) {
