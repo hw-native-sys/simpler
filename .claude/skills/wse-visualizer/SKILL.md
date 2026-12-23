@@ -59,6 +59,33 @@ links, legends and evidence checks for the target. Keep task IDs as keys when
 kernel IDs repeat. The L1 adapter assumes one launch per kernel per rank and
 the default L1 layout. Re-derive these assumptions before changing revisions.
 
+## Task placement in the tensor flow
+
+Keep the existing detail view as the default. In the tensor-flow sidebar add
+“Task details” and “Task placement”. Select tasks directly on the graph.
+Keep the selected tab when changing nodes. Branches have no serial step order.
+Leave the dependency diagram, matrix and transfer explorer independent.
+
+- For every task node show all participating Devices together, including empty
+  grids for absent ranks. Label logical rank and physical Device separately.
+  External predecessor resources have no local deployment. Show their details only.
+- Use the selected node's matching task IDs in each dispatch. The bundled L1
+  template can select by kernel because its adapter checks uniqueness. When a
+  kernel repeats, bind each node to explicit task instances and filter the grid
+  by those IDs. Check coverage against the captured tasks, including transfers.
+- Invert ordered Block owners into a list per physical Core. Count Tasks,
+  Blocks and unique (Device, Core) pairs separately. Toggle Core and Block
+  labels. Hover or focus to preview, click to pin all assignments on a Core.
+  Retain the user's Device and Core across redraws. If it is inactive, show
+  a participating Core temporarily and restore the pin when it participates again.
+  Report PE counts only for verified participants.
+- Show recorded transfers for compute kernels too. Mark their receiver and
+  provider roles alongside computation. Keep other active Cores as compute.
+- Classify communication roles using the selected task's full receiver and
+  provider sets. Preserve overlapping roles. Label synchronization-only Cores
+  only when proven by the implementation. With partial evidence use a neutral
+  participant label. Keep the original transfer byte accounting separate.
+
 ## Render and verify
 
 - Write one self-contained HTML in the requested language and destination.
@@ -74,6 +101,8 @@ the default L1 layout. Re-derive these assumptions before changing revisions.
   total bytes received. Check the first and last receiver and a nontrivial remap.
   Count receiver roles separately from unique Cores and scheduled Blocks.
 - Open the file offline. Exercise every Device, graph mode, node and transfer.
+  Compare both grid label modes with the ordered owners for every task.
+  Check switching branches, pinned Core details and return to the default tab.
   Verify selected sources and destination against the capture. Inspect wide and
   narrow layouts, browser errors, missing links and overflow. Deliver the HTML
   path, exact revision, evidence scope and any remaining unknowns. Keep captures,
