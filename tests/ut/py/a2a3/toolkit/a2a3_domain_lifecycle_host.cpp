@@ -70,7 +70,13 @@ bool fail_context_upload = false;
 const void *fail_device_read = nullptr;
 int device_free_calls = 0;
 int fail_device_free_call = -1;
-int hccl_destroy_calls = 0;
+thread_local int hccl_destroy_calls = 0;
+aclrtContext caller_context = reinterpret_cast<aclrtContext>(0x101);
+aclrtContext current_context = caller_context;
+aclrtStream caller_stream = reinterpret_cast<aclrtStream>(0x303);
+bool barrier_pending = false;
+int barrier_submits = 0;
+std::string barrier_scenario;
 int device_alloc_calls = 0;
 int fail_device_alloc_call = -1;
 bool fail_device_memset = false;
@@ -253,6 +259,35 @@ aclrtMemImportFromShareableHandleV2(void *in, aclrtMemSharedHandleType, uint64_t
     uint64_t token = 0;
     std::memcpy(&token, in, sizeof(token));
     return aclrtMemImportFromShareableHandle(token, 0, out);
+}
+extern "C" aclError aclrtGetCurrentContext(aclrtContext *context) {
+    if (barrier_scenario == "barrier_get_error") return ACL_ERROR_FAILURE;
+    *context = current_context;
+    return ACL_SUCCESS;
+}
+extern "C" aclError aclrtSetCurrentContext(aclrtContext context) {
+    if (barrier_scenario == "barrier_restore_error") return ACL_ERROR_FAILURE;
+    current_context = context;
+    return ACL_SUCCESS;
+}
+extern "C" HcclResult HcclBarrier(HcclComm, aclrtStream stream) {
+    assert(stream == caller_stream);
+    ++barrier_submits;
+    if (barrier_scenario != "barrier_pending") current_context = reinterpret_cast<aclrtContext>(0x202);
+    if (barrier_scenario == "barrier_submit_error") return HCCL_E_INTERNAL;
+    barrier_pending = true;
+    if (barrier_scenario == "barrier_partial_submit" || barrier_scenario == "barrier_partial_submit_timeout")
+        return HCCL_E_INTERNAL;
+    return HCCL_SUCCESS;
+}
+extern "C" aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream, int32_t timeout) {
+    assert(stream == caller_stream && current_context == caller_context);
+    assert((barrier_pending || barrier_scenario == "barrier_submit_error") && timeout == 61234);
+    if (barrier_scenario == "barrier_timeout" || barrier_scenario == "barrier_partial_submit_timeout")
+        return ACL_ERROR_RT_STREAM_SYNC_TIMEOUT;
+    if (barrier_scenario == "barrier_aicpu_error") return ACL_ERROR_RT_AICPU_EXCEPTION;
+    barrier_pending = false;
+    return ACL_SUCCESS;
 }
 extern "C" HcclResult HcclCommDestroy(HcclComm) {
     ++hccl_destroy_calls;
@@ -547,13 +582,117 @@ static void test_destroy_device_free_and_marker() {
     run_case(3, true, -1);
 }
 
+// Only the root thread enables these faults. The peer uses the real filesystem.
+static thread_local std::string fail_departure;
+static thread_local std::string peer_departure;
+static thread_local bool fail_mapping = false;
+
+extern "C" int __real_rename(const char *, const char *);
+extern "C" int __wrap_rename(const char *from, const char *to) {
+    if (fail_departure != to) return __real_rename(from, to);
+    // The follower must already have departed. Otherwise even the old handshake can pass.
+    while (!std::filesystem::exists(peer_departure))
+        std::this_thread::yield();
+    fail_departure.clear();
+    errno = EIO;
+    return -1;
+}
+
+extern "C" void *__real_mmap(void *, size_t, int, int, int, off_t);
+extern "C" void *__wrap_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {
+    if (fail_mapping && length == 1 && (flags & MAP_SHARED) && fd >= 0) {
+        fail_mapping = false;
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    return __real_mmap(addr, length, prot, flags, fd, offset);
+}
+
+static void test_destroy_handshake(const std::string &scenario) {
+    char dir[] = "/tmp/simpler-a3-destroy-XXXXXX";
+    assert(mkdtemp(dir));
+    const std::string root = std::string(dir) + "/root";
+    constexpr uint64_t token = 23;
+    const bool fail = scenario != "destroy_success";
+    fail_mapping = scenario == "destroy_root_mapping_failure";
+    peer_departure = file_marker_handshake::marker_path(root, token, "destroy_departed", 1);
+    if (scenario == "destroy_root_failure") {
+        fail_departure = file_marker_handshake::marker_path(root, token, "destroy_departed", 0);
+    } else if (scenario == "destroy_follower_failure") {
+        assert(std::filesystem::create_directory(peer_departure + ".tmp"));
+    }
+    auto destroy = [&](int rank) {
+        auto *h = new CommHandle_{};
+        h->rank = rank;
+        h->nranks = 2;
+        h->run_token = token;
+        h->rootinfo_path = root;
+        h->hccl_comm = reinterpret_cast<HcclComm>(1);
+        const int rc = comm_destroy(h);
+        if (rc == COMM_RECLAMATION_UNCONFIRMED) {
+            assert(h->hccl_comm && h->cleanup_failed);
+            assert(comm_destroy(h) == COMM_RECLAMATION_UNCONFIRMED);
+            delete h;
+        }
+        assert(hccl_destroy_calls == (fail ? 0 : 1));
+        return rc;
+    };
+    auto peer = std::async(std::launch::async, destroy, 1);
+    const int root_rc = destroy(0);
+    assert(fail_departure.empty());
+    assert(!fail_mapping);
+    assert(root_rc == (fail ? COMM_RECLAMATION_UNCONFIRMED : 0));
+    assert(peer.get() == root_rc);
+    if (!fail) assert(std::filesystem::is_empty(dir));
+    std::filesystem::remove_all(dir);
+}
+
+static void test_barrier(const std::string &scenario) {
+    char dir[] = "/tmp/simpler-a3-barrier-XXXXXX";
+    assert(mkdtemp(dir));
+    auto *h = new CommHandle_{};
+    h->rootinfo_path = std::string(dir) + "/root";
+    h->nranks = 2;
+    h->hccl_comm = reinterpret_cast<HcclComm>(1);
+    h->stream = caller_stream;
+    barrier_scenario = scenario;
+    assert(setenv("SIMPLER_STREAM_SYNC_TIMEOUT_MS", "61234", 1) == 0);
+    const int rc = comm_barrier(h);
+    if (scenario == "barrier_get_error") {
+        assert(rc == ACL_ERROR_FAILURE && barrier_submits == 0);
+    } else if (scenario == "barrier_submit_error" || scenario == "barrier_partial_submit") {
+        assert(rc == HCCL_E_INTERNAL && current_context == caller_context && !barrier_pending);
+    } else if (scenario == "barrier_pending" || scenario == "barrier_switch") {
+        assert(rc == 0 && barrier_submits == 1 && !barrier_pending && current_context == caller_context);
+    } else {
+        assert(rc == COMM_RECLAMATION_UNCONFIRMED && barrier_pending);
+        assert(std::filesystem::exists(host_cleanup_failure_path(h)));
+        const uint32_t rank = 0;
+        uint64_t ctx = 0;
+        assert(comm_derive_context(h, &rank, 1, 0, 0, 4096, &ctx) == COMM_RECLAMATION_UNCONFIRMED);
+        assert(comm_barrier(h) == COMM_RECLAMATION_UNCONFIRMED && barrier_submits == 1);
+        assert(comm_destroy(h) == COMM_RECLAMATION_UNCONFIRMED && hccl_destroy_calls == 0);
+    }
+    assert(host_cleanup_failed(h) == (rc == COMM_RECLAMATION_UNCONFIRMED));
+    delete h;
+    std::filesystem::remove_all(dir);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
     fabric_supported = std::string(argv[1]) == "fabric";
     reject_explicit_access = std::string(argv[2]) == "map_grants_access";
     const std::string scenario = reject_explicit_access ? "success" : argv[2];
+    if (scenario.rfind("barrier_", 0) == 0) {
+        test_barrier(scenario);
+        return 0;
+    }
     if (scenario == "destroy_device_free_and_marker") {
         test_destroy_device_free_and_marker();
+        return 0;
+    }
+    if (scenario.rfind("destroy_", 0) == 0) {
+        test_destroy_handshake(scenario);
         return 0;
     }
     if (scenario == "host_notify_release" || scenario == "host_notify_abort" || scenario == "host_notify_destroy") {

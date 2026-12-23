@@ -1783,13 +1783,28 @@ TEST(NativeRunOperationLeaseTest, DomainAllocationOwnershipPrecedesOutputValidat
 }
 
 TEST(NativeRunOperationLeaseTest, FailedCommCleanupRetainsOwnerStreamAndDeviceAcrossClose) {
-    for (int operation = 0; operation < 3; ++operation) {
+    for (int operation = 0; operation < 6; ++operation) {
         SCOPED_TRACE(operation);
         const auto module = std::make_shared<RuntimeModule>(nullptr);
         {
+            int memory_calls = 0;
             ChipWorker worker;
             worker.runtime_module_ = module;
             prime(worker);
+            worker.device_ctx_ = &memory_calls;
+            worker.comm_get_local_window_base_fn_ = [](void *, uint64_t *addr) {
+                *addr = 0x200;
+                return 0;
+            };
+            worker.copy_to_device_ctx_fn_ =
+                worker.copy_from_device_ctx_fn_ = [](void *ctx, void *, const void *, size_t) {
+                    ++*static_cast<int *>(ctx);
+                    return 0;
+                };
+            worker.device_malloc_ctx_fn_ = [](void *ctx, size_t) {
+                ++*static_cast<int *>(ctx);
+                return ctx;
+            };
             worker.finalize_device_fn_ = stub_finalize_device;
             worker.comm_destroy_fn_ = stub_destroy_comm;
             worker.comm_release_domain_windows_fn_ = stub_release_domain;
@@ -1800,14 +1815,43 @@ TEST(NativeRunOperationLeaseTest, FailedCommCleanupRetainsOwnerStreamAndDeviceAc
             const uint64_t comm = reinterpret_cast<uint64_t>(&comm_placeholder);
             ASSERT_NE(worker.create_comm_session(&comm_placeholder, &stream_placeholder, true), nullptr);
             worker.base_comm_handle_ = comm;
+            const auto window = worker.comm_get_local_window_base(comm);
+            const auto host = reinterpret_cast<uint64_t>(&comm_placeholder);
+            worker.copy_to(window, host, sizeof(comm_placeholder));
+            worker.copy_from(host, window, sizeof(comm_placeholder));
+            EXPECT_NE(worker.malloc(4096), 0u);
+            ASSERT_EQ(memory_calls, 3);
+            memory_calls = 0;
             g_comm_rc = COMM_RECLAMATION_UNCONFIRMED;
             if (operation == 0) {
                 EXPECT_THROW(worker.comm_destroy(comm), std::runtime_error);
             } else if (operation == 1) {
                 EXPECT_THROW(worker.comm_release_domain_windows(comm, 1, 2, 0), std::runtime_error);
-            } else {
+            } else if (operation == 2) {
                 EXPECT_THROW(worker.comm_alloc_domain_windows(comm, 1, {0, 1}, 0, 4096, 2), std::runtime_error);
+            } else if (operation == 3) {
+                worker.comm_barrier_fn_ = [](void *) -> int {
+                    return COMM_RECLAMATION_UNCONFIRMED;
+                };
+                EXPECT_THROW(worker.comm_barrier(comm), std::runtime_error);
+            } else if (operation == 4) {
+                worker.comm_alloc_windows_fn_ = [](void *, size_t, uint64_t *) -> int {
+                    return COMM_RECLAMATION_UNCONFIRMED;
+                };
+                EXPECT_THROW(worker.comm_alloc_windows(comm, 4096), std::runtime_error);
+            } else {
+                worker.comm_derive_context_fn_ = [](void *, const uint32_t *, size_t, uint32_t, size_t, size_t,
+                                                    uint64_t *) -> int {
+                    return COMM_RECLAMATION_UNCONFIRMED;
+                };
+                EXPECT_THROW(worker.comm_derive_context(comm, {0, 1}, 0, 0, 4096), std::runtime_error);
             }
+            EXPECT_FALSE(worker.communication_cleanup_confirmed());
+            EXPECT_THROW(worker.copy_to(window, host, sizeof(comm_placeholder)), std::runtime_error);
+            EXPECT_THROW(worker.copy_from(host, window, sizeof(comm_placeholder)), std::runtime_error);
+            EXPECT_THROW(worker.malloc(4096), std::runtime_error);
+            EXPECT_EQ(memory_calls, 0);
+            EXPECT_FALSE(module->unload_allowed_);
             ASSERT_NE(worker.find_comm_session(comm), nullptr);
             EXPECT_EQ(worker.find_comm_session(comm)->handle, &comm_placeholder);
             EXPECT_EQ(worker.find_comm_session(comm)->stream, &stream_placeholder);

@@ -91,6 +91,129 @@ TEST(FileMarkerHandshakeTest, RankZeroWaitsForFollowerDepartureBeforeCleanup) {
     EXPECT_FALSE(std::filesystem::exists(follower_departure));
 }
 
+TEST(FileMarkerHandshakeTest, ThreeRanksCompleteDestroyWithRootConfirmation) {
+    HandshakeDirectory directory;
+    const auto root = directory.rootinfo_path();
+    constexpr uint64_t token = 0x3212;
+    const auto participate = [&](int rank) {
+        return file_marker_handshake::destroy_barrier(
+            root, rank, 3, token, {std::chrono::minutes(1), std::chrono::milliseconds(1)},
+            file_marker_handshake::DestroyWait::ROOT_CONFIRMATION
+        );
+    };
+    auto first = std::async(std::launch::async, participate, 1);
+    auto second = std::async(std::launch::async, participate, 2);
+    EXPECT_TRUE(participate(0).ok());
+    EXPECT_TRUE(first.get().ok());
+    EXPECT_TRUE(second.get().ok());
+    std::string marker;
+    std::ifstream(file_marker_handshake::marker_path(root, token, "destroy", 0)) >> marker;
+    EXPECT_EQ(marker, "C");
+}
+
+TEST(FileMarkerHandshakeTest, RootDepartureTimeoutLeavesFollowerToAbort) {
+    HandshakeDirectory directory;
+    const auto root = directory.rootinfo_path();
+    constexpr uint64_t token = 0x3212;
+    const auto arrival = file_marker_handshake::marker_path(root, token, "destroy", 0);
+    ASSERT_TRUE(file_marker_handshake::publish_marker(file_marker_handshake::marker_path(root, token, "destroy", 1)));
+    const file_marker_handshake::WaitOptions expired{std::chrono::milliseconds(0)};
+    const auto leader = file_marker_handshake::destroy_barrier(
+        root, 0, 2, token, expired, file_marker_handshake::DestroyWait::ROOT_CONFIRMATION
+    );
+    ASSERT_EQ(leader.stage, file_marker_handshake::Stage::DEPARTURE_WAIT);
+    ASSERT_EQ(leader.error, file_marker_handshake::Error::TIMED_OUT);
+    EXPECT_EQ(leader.path, file_marker_handshake::marker_path(root, token, "destroy_departed", 1));
+    EXPECT_EQ(leader.system_error.value(), ETIMEDOUT);
+    ASSERT_EQ(leader.rank, 1);
+    EXPECT_EQ(std::ifstream(arrival).get(), '1');
+
+    // The follower reaches its own deadline before the root publishes a separate failure marker.
+    const auto follower = file_marker_handshake::destroy_barrier(
+        root, 1, 2, token, expired, file_marker_handshake::DestroyWait::ROOT_CONFIRMATION
+    );
+    EXPECT_EQ(follower.stage, file_marker_handshake::Stage::CONFIRMATION);
+    EXPECT_EQ(follower.error, file_marker_handshake::Error::TIMED_OUT);
+    std::string marker;
+    std::ifstream(arrival) >> marker;
+    EXPECT_EQ(marker, "A");
+}
+
+TEST(FileMarkerHandshakeTest, InvalidDestroyMarkerStopsBeforeDeparture) {
+    HandshakeDirectory directory;
+    const auto root = directory.rootinfo_path();
+    const auto arrival = file_marker_handshake::marker_path(root, 7, "destroy", 0);
+    ASSERT_TRUE(file_marker_handshake::publish_marker(arrival, ""));
+    const auto result = file_marker_handshake::destroy_barrier(
+        root, 1, 2, 7, {}, file_marker_handshake::DestroyWait::ROOT_CONFIRMATION
+    );
+    EXPECT_EQ(result.stage, file_marker_handshake::Stage::CONFIRMATION);
+    EXPECT_EQ(result.error, file_marker_handshake::Error::MARKER_READ_FAILED);
+    EXPECT_EQ(result.path, arrival);
+    EXPECT_EQ(result.system_error.value(), EINVAL);
+    EXPECT_FALSE(std::filesystem::exists(file_marker_handshake::marker_path(root, 7, "destroy_departed", 1)));
+}
+
+TEST(FileMarkerHandshakeTest, FollowerTimeoutPreventsLateDestroyConfirmation) {
+    HandshakeDirectory directory;
+    const auto root = directory.rootinfo_path();
+    constexpr uint64_t token = 0x3212;
+    // All arrivals are visible, but rank zero has not confirmed any departures.
+    for (int rank : {0, 2}) {
+        ASSERT_TRUE(
+            file_marker_handshake::publish_marker(file_marker_handshake::marker_path(root, token, "destroy", rank))
+        );
+    }
+    file_marker_handshake::WaitOptions options;
+    options.timeout = std::chrono::milliseconds(0);
+    const auto first = file_marker_handshake::destroy_barrier(
+        root, 1, 3, token, options, file_marker_handshake::DestroyWait::ROOT_CONFIRMATION
+    );
+    ASSERT_EQ(first.stage, file_marker_handshake::Stage::CONFIRMATION);
+    ASSERT_EQ(first.error, file_marker_handshake::Error::TIMED_OUT);
+    // A second participant must observe the failed decision even without a separate abort file.
+    options.timeout = std::chrono::minutes(1);
+    const auto second = file_marker_handshake::destroy_barrier(
+        root, 2, 3, token, options, file_marker_handshake::DestroyWait::ROOT_CONFIRMATION
+    );
+    EXPECT_EQ(second.error, file_marker_handshake::Error::ABORTED);
+    const auto arrival = file_marker_handshake::marker_path(root, token, "destroy", 0);
+    file_marker_handshake::DestroyDecision leader;
+    ASSERT_EQ(leader.map(arrival), 0);
+    const auto late = leader.wait(arrival, 0, std::chrono::steady_clock::now() + options.timeout, options);
+    EXPECT_EQ(late.error, file_marker_handshake::Error::ABORTED);
+    EXPECT_EQ(std::ifstream(arrival).get(), 'A');
+}
+
+TEST(FileMarkerHandshakeTest, FollowerTimeoutDefeatsStalledRootConfirmation) {
+    HandshakeDirectory directory;
+    const auto arrival = file_marker_handshake::marker_path(directory.rootinfo_path(), 19, "destroy", 0);
+    ASSERT_TRUE(file_marker_handshake::publish_marker(arrival));
+    file_marker_handshake::DestroyDecision leader, follower;
+    ASSERT_EQ(leader.map(arrival), 0);
+    ASSERT_EQ(follower.map(arrival), 0);
+    // Resume the root at the exchange itself, after it already chose to confirm.
+    const auto result = follower.wait(arrival, 1, std::chrono::steady_clock::now(), {});
+    ASSERT_EQ(result.error, file_marker_handshake::Error::TIMED_OUT);
+    EXPECT_EQ(leader.decide('C'), 'A');
+    EXPECT_EQ(std::ifstream(arrival).get(), 'A');
+}
+
+TEST(FileMarkerHandshakeTest, ConfirmedDestroySurvivesSweepAndLateFollowerTimeout) {
+    HandshakeDirectory directory;
+    const auto root = directory.rootinfo_path();
+    const auto arrival = file_marker_handshake::marker_path(root, 19, "destroy", 0);
+    ASSERT_TRUE(file_marker_handshake::publish_marker(arrival));
+    file_marker_handshake::DestroyDecision leader, follower;
+    ASSERT_EQ(leader.map(arrival), 0);
+    ASSERT_EQ(follower.map(arrival), 0);
+    EXPECT_TRUE(leader.wait(arrival, 0, std::chrono::steady_clock::time_point::max(), {}).ok());
+    EXPECT_TRUE(file_marker_handshake::cleanup(root).ok());
+    EXPECT_FALSE(std::filesystem::exists(arrival));
+    EXPECT_EQ(follower.decide('A'), 'C');
+    EXPECT_TRUE(follower.wait(arrival, 1, std::chrono::steady_clock::now(), {}).ok());
+}
+
 TEST(FileMarkerHandshakeTest, FollowerReturnsOnlyAfterRootinfoRetirement) {
     HandshakeDirectory directory;
     constexpr uint64_t kRunToken = 0x1234;
@@ -193,6 +316,22 @@ TEST(FileMarkerHandshakeTest, FailedAtomicPublishLeavesNoVisibleMarker) {
     EXPECT_FALSE(std::filesystem::exists(path + ".tmp"));
 }
 
+TEST(FileMarkerHandshakeTest, DestroyReportsFailedMarkerPublication) {
+    for (const auto stage :
+         {file_marker_handshake::Stage::ARRIVAL_PUBLISH, file_marker_handshake::Stage::DEPARTURE_PUBLISH}) {
+        HandshakeDirectory directory;
+        const auto root = directory.rootinfo_path();
+        const auto tag = stage == file_marker_handshake::Stage::ARRIVAL_PUBLISH ? "destroy" : "destroy_departed";
+        const auto tmp = file_marker_handshake::marker_path(root, 7, tag, 0) + ".tmp";
+        ASSERT_TRUE(std::filesystem::create_directory(tmp));
+        const auto result = file_marker_handshake::destroy_barrier(root, 0, 1, 7);
+        EXPECT_EQ(result.stage, stage);
+        EXPECT_EQ(result.error, file_marker_handshake::Error::MARKER_WRITE_FAILED);
+        EXPECT_EQ(result.path, tmp);
+        EXPECT_EQ(result.system_error.value(), EISDIR);
+    }
+}
+
 TEST(FileMarkerHandshakeTest, FinalReleaseObservesAbort) {
     HandshakeDirectory directory;
     const std::string root = directory.rootinfo_path();
@@ -203,6 +342,8 @@ TEST(FileMarkerHandshakeTest, FinalReleaseObservesAbort) {
     );
     EXPECT_EQ(result.error, file_marker_handshake::Error::ABORTED);
     EXPECT_EQ(result.stage, file_marker_handshake::Stage::RELEASE_WAIT);
+    EXPECT_EQ(result.path, failure);
+    EXPECT_EQ(result.system_error.value(), ECANCELED);
 }
 
 TEST(FileMarkerHandshakeTest, FinalReleasePublishFailureNotifiesOtherFollowers) {
@@ -216,6 +357,8 @@ TEST(FileMarkerHandshakeTest, FinalReleasePublishFailureNotifiesOtherFollowers) 
     };
     const auto result = file_marker_handshake::release_after_cleanup(root, 0, 3, 7, options);
     EXPECT_EQ(result.error, file_marker_handshake::Error::MARKER_WRITE_FAILED);
+    EXPECT_EQ(result.path, blocked);
+    EXPECT_EQ(result.system_error.value(), EISDIR);
     EXPECT_TRUE(std::filesystem::exists(failure));
     const auto follower = file_marker_handshake::release_after_cleanup(root, 1, 3, 7, options);
     EXPECT_EQ(follower.error, file_marker_handshake::Error::ABORTED);

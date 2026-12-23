@@ -27,8 +27,10 @@
 #include "runtime_c_api.h"
 
 #include "common/unified_log.h"
+#include "common/platform_config.h"
 #include "host/file_marker_handshake.h"
 #include "host/comm_generation_lease.h"
+#include "host/runtime_timeout_config.h"
 
 #include <cerrno>
 #include <array>
@@ -214,10 +216,13 @@ barrier_marker_path(const std::string &rootinfo_path, uint64_t run_token, const 
 }
 
 static void log_marker_error(const file_marker_handshake::Result &result) {
+    const char *reason = "I/O error";
+    if (result.error == file_marker_handshake::Error::ABORTED) reason = "peer abort";
+    if (result.error == file_marker_handshake::Error::TIMED_OUT) reason = "timeout";
     LOG_ERROR(
-        "[comm] marker failure stage=%s rank=%d path=%s errno=%d failures=%zu",
-        file_marker_handshake::stage_name(result.stage), result.rank, result.path.c_str(), result.system_error.value(),
-        result.failure_count
+        "[comm] marker failure stage=%s rank=%d reason=%s path=%s errno=%d failures=%zu",
+        file_marker_handshake::stage_name(result.stage), result.rank, reason, result.path.c_str(),
+        result.system_error.value(), result.failure_count
     );
 }
 
@@ -1372,6 +1377,7 @@ comm_query_domain_fabric_handle(CommHandle h, uint64_t allocation_id, uint8_t *h
 
 extern "C" int comm_alloc_windows(CommHandle h, size_t win_size, uint64_t *device_ctx_out) try {
     if (!h || !device_ctx_out) return -1;
+    if (host_cleanup_failed(h)) return COMM_RECLAMATION_UNCONFIRMED;
 
     // A comm handle owns one base window set and one device context.
     if (h->device_ctx != nullptr) {
@@ -1432,6 +1438,7 @@ extern "C" int comm_derive_context(
     size_t window_size, uint64_t *device_ctx_out
 ) try {
     if (!h || !rank_ids || !device_ctx_out) return -1;
+    if (host_cleanup_failed(h)) return COMM_RECLAMATION_UNCONFIRMED;
     if (h->host_ctx.rankNum == 0) {
         LOG_ERROR("[comm rank %d] comm_derive_context: base windows are not allocated", h->rank);
         return -1;
@@ -1495,16 +1502,39 @@ extern "C" int comm_derive_context(
 
 extern "C" int comm_barrier(CommHandle h) {
     if (!h) return -1;
-    // HcclBarrier is synchronous — it blocks until all ranks arrive.
-    // Do NOT call aclrtSynchronizeStream after it: HcclBarrier internally
-    // switches the thread's ACL context, which invalidates the caller-owned
-    // stream for context-checked ACL calls (error 507018).
-    HcclResult hret = hccl_barrier(h->hccl_comm, h->stream);
+    RuntimeTimeoutConfig timeouts{};
+    try {
+        if (host_cleanup_failed(h)) return COMM_RECLAMATION_UNCONFIRMED;
+        timeouts = resolve_runtime_timeout_config(
+            {PLATFORM_OP_EXECUTE_TIMEOUT_US, PLATFORM_STREAM_SYNC_TIMEOUT_MS, PLATFORM_SCHEDULER_TIMEOUT_MS}
+        );
+    } catch (...) {
+        LOG_ERROR("[comm rank %d] failed to prepare barrier", h->rank);
+        return -1;
+    }
+    aclrtContext caller_context = nullptr;
+    aclError rc = aclrtGetCurrentContext(&caller_context);
+    if (rc != ACL_SUCCESS) return rc;
+
+    const HcclResult hret = hccl_barrier(h->hccl_comm, h->stream);
+    // HCCL can change the calling thread's context even on a failed submission.
+    rc = aclrtSetCurrentContext(caller_context);
+    if (rc != ACL_SUCCESS) {
+        comm_notify_cleanup_failed(h);
+        LOG_ERROR("[comm rank %d] restoring barrier context failed: %d", h->rank, static_cast<int>(rc));
+        return COMM_RECLAMATION_UNCONFIRMED;
+    }
     if (hret != HCCL_SUCCESS) {
         LOG_ERROR("[comm rank %d] HcclBarrier failed: %d", h->rank, static_cast<int>(hret));
-        return static_cast<int>(hret);
     }
-    return 0;
+    // A failed submission does not prove that the stream has no pending work.
+    rc = aclrtSynchronizeStreamWithTimeout(h->stream, timeouts.stream_sync_timeout_ms);
+    if (rc != ACL_SUCCESS) {
+        comm_notify_cleanup_failed(h);
+        LOG_ERROR("[comm rank %d] barrier stream completion is unconfirmed: %d", h->rank, static_cast<int>(rc));
+        return COMM_RECLAMATION_UNCONFIRMED;
+    }
+    return static_cast<int>(hret);
 }
 
 static bool domain_host_all_gather(void *opaque, const void *source, size_t bytes, void *destination) try {
@@ -2521,24 +2551,17 @@ extern "C" int comm_destroy(CommHandle h) try {
         it = h->domain_allocations.erase(it);
     }
 
-    // Final barrier is best-effort: if a peer already crashed we still need to
-    // release the local resources we own, so timeout just logs and proceeds.
     int rc = 0;
     file_marker_handshake::WaitOptions options;
     options.abort_path = host_cleanup_failure_path(h);
-    const auto destroy_handshake =
-        file_marker_handshake::destroy_barrier(h->rootinfo_path, h->rank, h->nranks, h->run_token, options);
+    const auto destroy_handshake = file_marker_handshake::destroy_barrier(
+        h->rootinfo_path, h->rank, h->nranks, h->run_token, options,
+        file_marker_handshake::DestroyWait::ROOT_CONFIRMATION
+    );
     if (!destroy_handshake.ok()) {
-        if (destroy_handshake.error == file_marker_handshake::Error::ABORTED || host_cleanup_failed(h)) {
-            h->cleanup_failed = true;
-            LOG_WARN("[comm rank %d] comm_destroy: peer Host cleanup failed; retaining communicator", h->rank);
-            return COMM_RECLAMATION_UNCONFIRMED;
-        }
-        LOG_WARN(
-            "[comm rank %d] comm_destroy: final barrier failed during %s for rank %d; releasing local state anyway",
-            h->rank, file_marker_handshake::stage_name(destroy_handshake.stage), destroy_handshake.rank
-        );
-        rc = -1;
+        comm_notify_cleanup_failed(h);
+        log_marker_error(destroy_handshake);
+        return COMM_RECLAMATION_UNCONFIRMED;
     }
 
     if (h->owns_device_ctx && h->device_ctx) {
@@ -2599,30 +2622,27 @@ extern "C" int comm_destroy(CommHandle h) try {
     // consumes its own release before return.
     // This post phase runs after HcclCommDestroy, so waiting cannot hold a
     // communicator resource needed by rank 0's teardown.
-    if (destroy_handshake.ok()) {
-        const auto destroy_release =
-            file_marker_handshake::release_after_cleanup(h->rootinfo_path, h->rank, h->nranks, h->run_token, options);
-        if (!destroy_release.ok()) {
-            log_marker_error(destroy_release);
-            LOG_WARN(
-                "[comm rank %d] comm_destroy: final release failed during %s for rank %d", h->rank,
-                file_marker_handshake::stage_name(destroy_release.stage), destroy_release.rank
-            );
-            if (rc == 0) {
-                rc =
-                    destroy_release.is_final_release_cleanup_only_error() ? COMM_RECLAMATION_MARKER_CLEANUP_FAILED : -1;
-            }
+    const auto destroy_release =
+        file_marker_handshake::release_after_cleanup(h->rootinfo_path, h->rank, h->nranks, h->run_token, options);
+    if (!destroy_release.ok()) {
+        log_marker_error(destroy_release);
+        LOG_WARN(
+            "[comm rank %d] comm_destroy: final release failed during %s for rank %d", h->rank,
+            file_marker_handshake::stage_name(destroy_release.stage), destroy_release.rank
+        );
+        if (rc == 0) {
+            rc = destroy_release.is_final_release_cleanup_only_error() ? COMM_RECLAMATION_MARKER_CLEANUP_FAILED : -1;
         }
     }
 
     delete h;
     return rc;
 } catch (const std::exception &e) {
+    comm_notify_cleanup_failed(h);
     LOG_ERROR("[comm] comm_destroy: exception: %s", e.what());
-    if (h) delete h;
-    return -1;
+    return COMM_RECLAMATION_UNCONFIRMED;
 } catch (...) {
+    comm_notify_cleanup_failed(h);
     LOG_ERROR("[comm] comm_destroy: unknown exception");
-    if (h) delete h;
-    return -1;
+    return COMM_RECLAMATION_UNCONFIRMED;
 }

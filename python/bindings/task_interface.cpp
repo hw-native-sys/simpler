@@ -1947,7 +1947,7 @@ RegionVmmExport allocate_shared_buffer(ChipWorker &worker, uint64_t nbytes, bool
     if (!worker.supports_shareable_storage()) {
         throw std::invalid_argument("VMM storage requires an initialized onboard ChipWorker");
     }
-    worker.validate_execution_context();
+    worker.validate_new_memory_request();
     auto &api = acl_api();
     void *context = api.current_context_with_check(worker.device_id());
     const auto pod = api.shareable_superpod(worker.device_id());

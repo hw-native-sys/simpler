@@ -70,6 +70,7 @@ def a2a3_lifecycle_binary(tmp_path_factory):
             "-ffunction-sections",
             "-fdata-sections",
             "-Wl,--gc-sections",
+            "-Wl,--wrap=rename,--wrap=mmap",
             *[f"-I{p}" for p in includes],
             str(Path(__file__).with_name("a2a3_domain_lifecycle_host.cpp")),
             "-ldl",
@@ -129,6 +130,31 @@ def test_a2a3_mapped_owner_needs_no_explicit_access_grant(a2a3_lifecycle_binary,
     ],
 )
 def test_a2a3_host_domain_registration_lifecycle(a2a3_lifecycle_binary, scenario):
+    subprocess.run([str(a2a3_lifecycle_binary), "fabric", scenario], check=True, timeout=5)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "barrier_pending",
+        "barrier_switch",
+        "barrier_get_error",
+        "barrier_submit_error",
+        "barrier_partial_submit",
+        "barrier_partial_submit_timeout",
+        "barrier_restore_error",
+        "barrier_timeout",
+        "barrier_aicpu_error",
+    ],
+)
+def test_a2a3_barrier_completion(a2a3_lifecycle_binary, scenario):
+    subprocess.run([str(a2a3_lifecycle_binary), "fabric", scenario], check=True, timeout=5)
+
+
+@pytest.mark.parametrize(
+    "scenario", ["destroy_success", "destroy_root_failure", "destroy_follower_failure", "destroy_root_mapping_failure"]
+)
+def test_a2a3_destroy_handshake(a2a3_lifecycle_binary, scenario):
     subprocess.run([str(a2a3_lifecycle_binary), "fabric", scenario], check=True, timeout=5)
 
 

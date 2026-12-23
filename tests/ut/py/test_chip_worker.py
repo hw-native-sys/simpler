@@ -761,6 +761,7 @@ def kernel_symbol_runtime(tmp_path_factory):
             "comm_init",
             "comm_release_domain_windows",
             "comm_alloc_domain_windows",
+            "comm_barrier",
             "comm_destroy",
         }
         if comm_admission:
@@ -795,6 +796,7 @@ def kernel_symbol_runtime(tmp_path_factory):
                         uint64_t *, uint64_t *, size_t *, const CommWorkspaceConfig *) {
                         return COMM_DOMAIN_ADMISSION_STOPPED;
                     }
+                    extern "C" int comm_barrier(CommHandle) { return COMM_RECLAMATION_UNCONFIRMED; }
                     extern "C" int comm_destroy(CommHandle) { record("comm-destroyed"); return 0; }
                 """)
                 )
@@ -4300,7 +4302,8 @@ def _shareable_acl(tmp_path, fabric):
         """
         #include <stdint.h>
         #include <string.h>
-        static int attempts, ipc_exports, frees, failed;
+        static int attempts, ipc_exports, frees, failed, allocations;
+        int allocation_count(void) { return allocations; }
         int v2_attempts(void) { return attempts; }
         int ipc_count(void) { return ipc_exports; }
         int free_count(void) { return frees; }
@@ -4318,6 +4321,7 @@ def _shareable_acl(tmp_path, fabric):
             return 0;
         }
         int aclrtMallocPhysical(void **out, size_t bytes, int *prop, uint64_t flags) {
+            ++allocations;
             size_t expected;
             aclrtMemGetAllocationGranularity(prop, 0, &expected);
             if (bytes != expected || flags) abort();
@@ -4357,8 +4361,40 @@ def _shareable_acl(tmp_path, fabric):
         """
     )
     library = tmp_path / "libascendcl.so"
-    subprocess.run(["cc", "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
+    # Resolve the binding's dlopen("libascendcl.so") to the same preloaded stub.
+    subprocess.run(
+        ["cc", "-shared", "-fPIC", "-Wl,-soname,libascendcl.so", str(source), "-o", str(library)], check=True
+    )
     return library
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires ELF interposition")
+def test_unconfirmed_barrier_blocks_shareable_allocation(tmp_path, kernel_symbol_runtime):
+    library = _shareable_acl(tmp_path, False)
+    runtime = kernel_symbol_runtime(borrowed=True, shared_storage=True, comm_admission=True)
+    program = r"""
+import ctypes, os, sys
+import _task_interface as native
+import pytest
+worker = native._ChipWorker()
+worker.init(sys.argv[1], os.devnull, os.devnull, "", device_id=4, borrowed_context_generation=77)
+comm = worker.comm_init(0, 1, sys.argv[2])
+with pytest.raises(RuntimeError, match="comm_barrier failed"):
+    worker.comm_barrier(comm)
+assert not worker.communication_cleanup_confirmed()
+with pytest.raises(RuntimeError, match="communication cleanup is unconfirmed"):
+    worker._malloc_shareable(4096)
+acl = ctypes.CDLL(os.environ["LD_PRELOAD"])
+assert (acl.allocation_count(), acl.ipc_count(), acl.free_count()) == (0, 0, 0)
+# This terminal Worker intentionally keeps its context until process exit.
+os._exit(0)
+"""
+    subprocess.run(
+        [sys.executable, "-c", program, str(runtime), str(tmp_path / "root")],
+        env=dict(os.environ, LD_PRELOAD=str(library)),
+        check=True,
+        timeout=30,
+    )
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires ELF interposition")

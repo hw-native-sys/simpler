@@ -13,6 +13,8 @@
 
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <array>
@@ -34,6 +36,7 @@ enum class Stage {
     ARRIVAL_WAIT,
     DEPARTURE_PUBLISH,
     DEPARTURE_WAIT,
+    CONFIRMATION,
     CLEANUP,
     RELEASE_PUBLISH,
     RELEASE_WAIT,
@@ -43,6 +46,7 @@ enum class Stage {
 enum class Error {
     NONE,
     MARKER_WRITE_FAILED,
+    MARKER_READ_FAILED,
     MARKER_REMOVE_FAILED,
     CLEANUP_FAILED,
     TIMED_OUT,
@@ -75,6 +79,8 @@ enum class TeardownVoteOutcome {
     FAILED,
 };
 
+enum class DestroyWait { ARRIVALS, ROOT_CONFIRMATION };
+
 struct WaitOptions {
     std::chrono::milliseconds timeout{std::chrono::seconds(120)};
     std::chrono::milliseconds poll_interval{std::chrono::milliseconds(50)};
@@ -93,6 +99,8 @@ inline const char *stage_name(Stage stage) {
         return "departure publish";
     case Stage::DEPARTURE_WAIT:
         return "departure wait";
+    case Stage::CONFIRMATION:
+        return "root confirmation";
     case Stage::CLEANUP:
         return "cleanup";
     case Stage::RELEASE_PUBLISH:
@@ -127,18 +135,25 @@ inline std::string marker_path(const std::string &rootinfo_path, uint64_t run_to
            run_token_hex(run_token) + "_" + std::to_string(rank) + ".ready";
 }
 
-inline bool publish_marker(const std::string &path, const char *payload = "1") {
+inline Result publish_marker(const std::string &path, Stage stage, int rank, const char *payload = "1") {
     // Waiters treat visibility as publication, so never expose a partial
     // marker. Each token/tag/rank path has exactly one serialized writer.
     const std::string tmp_path = path + ".tmp";
-    std::ofstream marker(tmp_path, std::ios::trunc);
-    marker << payload;
-    marker.close();
-    if (!marker.good() || std::rename(tmp_path.c_str(), path.c_str()) != 0) {
-        std::remove(tmp_path.c_str());
-        return false;
-    }
-    return true;
+    const auto failure = [&](const std::string &failed_path, int code) {
+        return Result{Error::MARKER_WRITE_FAILED, stage, rank, failed_path, {code, std::generic_category()}, 1};
+    };
+    auto *marker = std::fopen(tmp_path.c_str(), "w");
+    if (!marker) return failure(tmp_path, errno);
+    int error = std::fputs(payload, marker) == EOF ? errno : 0;
+    if (std::fclose(marker) != 0 && !error) error = errno;
+    if (!error && std::rename(tmp_path.c_str(), path.c_str()) == 0) return {};
+    const int code = error ? error : errno;
+    std::remove(tmp_path.c_str());
+    return failure(error ? tmp_path : path, code);
+}
+
+inline bool publish_marker(const std::string &path, const char *payload = "1") {
+    return publish_marker(path, Stage::COMPLETE, -1, payload).ok();
 }
 
 inline void record_cleanup_error(Result &result, const std::string &path, std::error_code ec) {
@@ -185,11 +200,13 @@ inline Result wait_for_path(
     std::chrono::milliseconds poll_interval, const std::string &abort_path = {}
 ) {
     while (true) {
-        if (!abort_path.empty() && std::ifstream(abort_path).good()) return {Error::ABORTED, stage, rank};
+        if (!abort_path.empty() && std::ifstream(abort_path).good()) {
+            return {Error::ABORTED, stage, rank, abort_path, {ECANCELED, std::generic_category()}};
+        }
         std::ifstream marker(path);
         if (marker.good()) return {};
         if (std::chrono::steady_clock::now() >= deadline) {
-            return {Error::TIMED_OUT, stage, rank};
+            return {Error::TIMED_OUT, stage, rank, path, {ETIMEDOUT, std::generic_category()}};
         }
         std::this_thread::sleep_for(poll_interval);
     }
@@ -270,34 +287,120 @@ inline bool publish_failure(const std::string &path) {
     return true;
 }
 
-inline Result
-destroy_barrier(const std::string &rootinfo_path, int rank, int nranks, uint64_t run_token, WaitOptions options = {}) {
+// Rank zero publishes its one-byte arrival marker before anyone maps it.
+// Each mapping stays valid across unlink. A stalled writer cannot prevent
+// another rank from committing a timeout or overwrite that decision later.
+class DestroyDecision {
+public:
+    DestroyDecision() = default;
+    DestroyDecision(const DestroyDecision &) = delete;
+    DestroyDecision &operator=(const DestroyDecision &) = delete;
+    ~DestroyDecision() {
+        if (state_) munmap(state_, 1);
+    }
+
+    int map(const std::string &path) {
+        int fd;
+        do {
+            fd = open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0) return errno;
+
+        struct stat st{};
+        int error = 0;
+        if (fstat(fd, &st) != 0) error = errno;
+        else if (!S_ISREG(st.st_mode) || st.st_size != 1) error = EINVAL;
+        else {
+            void *addr = mmap(nullptr, 1, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (addr == MAP_FAILED) error = errno;
+            else state_ = static_cast<char *>(addr);
+        }
+        close(fd);
+        return error;
+    }
+
+    // The exchange returns the winning byte even if a peer won between
+    // our last observation and this vote. No second I/O can undo success.
+    char decide(char vote) const {
+        static_assert(__atomic_always_lock_free(1, nullptr), "decision must be atomic across processes");
+        char expected = '1';
+        return __atomic_compare_exchange_n(state_, &expected, vote, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ?
+                   vote :
+                   expected;
+    }
+
+    Result wait(
+        const std::string &path, int rank, std::chrono::steady_clock::time_point deadline, const WaitOptions &options
+    ) const {
+        while (true) {
+            char state = __atomic_load_n(state_, __ATOMIC_ACQUIRE);
+            if (state == 'C') return {};
+            const bool aborted = !options.abort_path.empty() && std::ifstream(options.abort_path).good();
+            const bool expired = std::chrono::steady_clock::now() >= deadline;
+            if (state == '1') {
+                if (rank != 0 && !aborted && !expired) {
+                    std::this_thread::sleep_for(options.poll_interval);
+                    continue;
+                }
+                state = decide(aborted || expired ? 'A' : 'C');
+            }
+            if (state == 'C') return {};
+            if (state != 'A')
+                return {Error::MARKER_READ_FAILED, Stage::CONFIRMATION, rank, path, {EIO, std::generic_category()}};
+            const bool timeout = expired && !aborted;
+            return {
+                timeout ? Error::TIMED_OUT : Error::ABORTED,
+                Stage::CONFIRMATION,
+                rank,
+                path,
+                {timeout ? ETIMEDOUT : ECANCELED, std::generic_category()}
+            };
+        }
+    }
+
+private:
+    char *state_ = nullptr;
+};
+
+inline Result destroy_barrier(
+    const std::string &rootinfo_path, int rank, int nranks, uint64_t run_token, WaitOptions options = {},
+    DestroyWait wait = DestroyWait::ARRIVALS
+) {
     constexpr const char *kArrivalTag = "destroy";
     constexpr const char *kDepartureTag = "destroy_departed";
     const auto deadline = std::chrono::steady_clock::now() + options.timeout;
 
-    if (!publish_marker(marker_path(rootinfo_path, run_token, kArrivalTag, rank))) {
-        return {Error::MARKER_WRITE_FAILED, Stage::ARRIVAL_PUBLISH, rank};
-    }
+    const auto arrival =
+        publish_marker(marker_path(rootinfo_path, run_token, kArrivalTag, rank), Stage::ARRIVAL_PUBLISH, rank);
+    if (!arrival.ok()) return arrival;
     for (int peer_rank = 0; peer_rank < nranks; ++peer_rank) {
         Result result =
             wait_for_marker(rootinfo_path, run_token, kArrivalTag, peer_rank, Stage::ARRIVAL_WAIT, deadline, options);
         if (!result.ok()) return result;
     }
 
-    if (!publish_marker(marker_path(rootinfo_path, run_token, kDepartureTag, rank))) {
-        return {Error::MARKER_WRITE_FAILED, Stage::DEPARTURE_PUBLISH, rank};
+    // Publish departure only after acquiring the shared decision byte.
+    const bool confirm = wait == DestroyWait::ROOT_CONFIRMATION && nranks > 1;
+    DestroyDecision decision;
+    std::string path;
+    if (confirm) {
+        path = marker_path(rootinfo_path, run_token, kArrivalTag, 0);
+        const int error = decision.map(path);
+        if (error)
+            return {Error::MARKER_READ_FAILED, Stage::CONFIRMATION, rank, path, {error, std::generic_category()}};
     }
-    if (rank != 0) return {};
-
-    // A departure marker proves its follower has observed every arrival
-    // marker. Successful rank-0 return makes a later marker sweep safe.
-    for (int follower_rank = 1; follower_rank < nranks; ++follower_rank) {
-        Result result = wait_for_marker(
-            rootinfo_path, run_token, kDepartureTag, follower_rank, Stage::DEPARTURE_WAIT, deadline, options
-        );
-        if (!result.ok()) return result;
+    const auto departure =
+        publish_marker(marker_path(rootinfo_path, run_token, kDepartureTag, rank), Stage::DEPARTURE_PUBLISH, rank);
+    if (!departure.ok()) return departure;
+    if (rank == 0) {
+        for (int follower = 1; follower < nranks; ++follower) {
+            Result result = wait_for_marker(
+                rootinfo_path, run_token, kDepartureTag, follower, Stage::DEPARTURE_WAIT, deadline, options
+            );
+            if (!result.ok()) return result;
+        }
     }
+    if (confirm) return decision.wait(path, rank, deadline, options);
     return {};
 }
 
@@ -313,11 +416,12 @@ inline Result release_after_cleanup(
 
         Result first_error = cleanup_result;
         for (int follower_rank = 1; follower_rank < nranks; ++follower_rank) {
-            if (!publish_marker(release_path(rootinfo_path, run_token, follower_rank))) {
+            const auto release = publish_marker(
+                release_path(rootinfo_path, run_token, follower_rank), Stage::RELEASE_PUBLISH, follower_rank
+            );
+            if (!release.ok()) {
                 (void)publish_failure(options.abort_path);
-                if (first_error.ok()) {
-                    first_error = {Error::MARKER_WRITE_FAILED, Stage::RELEASE_PUBLISH, follower_rank};
-                }
+                if (first_error.ok()) first_error = release;
                 first_error.release_publish_failed = true;
             }
         }
@@ -333,7 +437,10 @@ inline Result release_after_cleanup(
 
     std::error_code ec;
     const bool removed = std::filesystem::remove(path, ec);
-    if (ec || !removed) return {Error::MARKER_REMOVE_FAILED, Stage::RELEASE_REMOVE, rank};
+    if (ec || !removed) {
+        if (!ec) ec = std::make_error_code(std::errc::no_such_file_or_directory);
+        return {Error::MARKER_REMOVE_FAILED, Stage::RELEASE_REMOVE, rank, path, ec, 1};
+    }
     return {};
 }
 
@@ -346,7 +453,8 @@ inline Result retire_allocation(
     const std::string prefix = "alloc_" + std::to_string(allocation_id) + "_";
     const std::string consumed = prefix + "release_consumed";
     const std::string own = marker_path(rootinfo_path, run_token, consumed, rank);
-    if (!publish_marker(own)) return {Error::MARKER_WRITE_FAILED, Stage::DEPARTURE_PUBLISH, rank, own};
+    const auto publication = publish_marker(own, Stage::DEPARTURE_PUBLISH, rank);
+    if (!publication.ok()) return publication;
     if (rank != 0) return {};
     const auto deadline = std::chrono::steady_clock::now() + options.timeout;
     for (int peer = 0; peer < nranks; ++peer) {

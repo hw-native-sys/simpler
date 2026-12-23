@@ -14,7 +14,7 @@ full comm lifecycle entirely through ChipWorker's public Python API:
 
     ChipWorker.init(device_id) → comm_init → comm_alloc_windows
     → comm_get_local_window_base → comm_get_window_size
-    → copy_from (reads back CommContext) → comm_barrier (known-issue tolerant)
+    → copy_from (reads back CommContext) → comm_barrier
     → comm_destroy → finalize
 
 ACL bring-up and aclrtStream lifetime are owned internally by
@@ -28,11 +28,8 @@ Each rank runs in a forked subprocess so HCCL sees a distinct device context
 per rank.  The parent only waits on exit codes plus a small result queue used
 to surface CommContext field values.
 
-Known issue inherited from the HCCL backend (HCCL 507018): on certain CANN builds
-`HcclBarrier` + `aclrtSynchronizeStream` report 507018 after ~52s of timeout.
-That is a CANN-coupling bug tracked separately; this test treats a barrier
-failure as a warning and still asserts the non-barrier invariants (init/alloc
-/ctx-fields/destroy) succeeded.
+The A2/A3 barrier must succeed before teardown. The manual A5 case reports
+barrier errors as warnings while checking the other lifecycle invariants.
 """
 
 from __future__ import annotations
@@ -102,6 +99,7 @@ def _rank_entry(
     bins,
     rootinfo_path: str,
     result_queue: mp.Queue,  # type: ignore[type-arg]
+    platform: str,
 ) -> None:
     """Worker-process body: runs comm_* lifecycle for one rank and reports results."""
     result: dict[str, object] = {"rank": rank, "stage": "start", "ok": False}
@@ -167,15 +165,13 @@ def _rank_entry(
         result["rank_id"] = int(host_ctx.rankId)
         result["rank_num"] = int(host_ctx.rankNum)
 
-        # Barrier.  The C++ HCCL UT observed CANN error 507018 here on some
-        # builds; that bug is tracked independently.  Surface the failure to
-        # the parent as a warning and continue with teardown so the
-        # non-barrier invariants above still gate this test.
         try:
             with _rank_phase(result, device_id, rootinfo_path, "barrier"):
                 worker.comm_barrier(comm)
             result["barrier_ok"] = True
         except Exception as barrier_exc:  # noqa: BLE001
+            if platform != "a5":
+                raise
             result["barrier_ok"] = False
             result["barrier_error"] = str(barrier_exc)
 
@@ -354,7 +350,7 @@ def _reap_rank_processes(procs):
     return reaped, cleanup_errors
 
 
-def _run_rank_processes(bins, device_ids, rootinfo_path):
+def _run_rank_processes(bins, device_ids, rootinfo_path, platform):
     """Own rank subprocesses until every started child has been reaped.
 
     Process exit is a test containment boundary, not proof of device drain.
@@ -364,7 +360,9 @@ def _run_rank_processes(bins, device_ids, rootinfo_path):
     procs = []
     try:
         for rank, device_id in enumerate(device_ids):
-            process = _RankProcess(ctx, (rank, len(device_ids), int(device_id), bins, rootinfo_path, result_queue))
+            process = _RankProcess(
+                ctx, (rank, len(device_ids), int(device_id), bins, rootinfo_path, result_queue, platform)
+            )
             # start() can create a child before raising or being interrupted.
             procs.append(process)
             process.start()
@@ -430,7 +428,7 @@ def test_two_rank_comm_lifecycle(st_platform, st_device_ids, tmp_path):
     nranks = 2
     rootinfo_path = str(tmp_path / "rootinfo.bin")
 
-    results_by_rank = _run_rank_processes(bins, st_device_ids[:nranks], rootinfo_path)
+    results_by_rank = _run_rank_processes(bins, st_device_ids[:nranks], rootinfo_path, st_platform)
 
     # Each rank's own-slot invariant (windowsIn[rank] == local_base) is
     # asserted inside _rank_entry; all peer slots are already checked to be
@@ -442,13 +440,10 @@ def test_two_rank_comm_lifecycle(st_platform, st_device_ids, tmp_path):
     # weaker check for the same reason — anything stricter would fail on
     # every well-formed HCCL deployment.
 
-    # Barrier is allowed to fail under the known 507018 regression; emit a
-    # warning instead of failing the test.  The non-barrier invariants above
-    # are the load-bearing assertions here.
     barrier_failures = [r for r in range(nranks) if not results_by_rank[r].get("barrier_ok")]
-    if barrier_failures:
+    if st_platform == "a5" and barrier_failures:
         msgs = "; ".join(f"rank {r}: {results_by_rank[r].get('barrier_error', '?')}" for r in barrier_failures)
         warnings.warn(
-            f"comm_barrier failed on {len(barrier_failures)}/{nranks} ranks (known issue 507018): {msgs}",
+            f"A5 comm_barrier failed on {len(barrier_failures)}/{nranks} ranks (see #3232): {msgs}",
             stacklevel=1,
         )

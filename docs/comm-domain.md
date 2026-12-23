@@ -1191,10 +1191,14 @@ Allocation IDs cannot be reused during an A5 communicator's lifetime. Used-ID
 bookkeeping remains until communicator close; device windows and communication
 resources do not. Python allocates fresh IDs automatically.
 
-On A5, an unconfirmed drain, handshake or communication destruction is reported as an
-error. The affected owner, its stream and device environment remain retained,
-new work is refused, and later close does not blindly retry uncertain handles.
-This is a terminal failure of that Worker, not successful resource reclamation.
+On both A2/A3 and A5, `comm_destroy` returns `COMM_RECLAMATION_UNCONFIRMED`
+if the handshake before communicator destruction fails or times out. A5 also
+returns this status for an unconfirmed drain or communicator destruction.
+`ChipWorker` treats this status as terminal. It retains the affected owner,
+stream and device environment, refuses new work (including allocation and
+copies using previously obtained window addresses) and skips further attempts
+to close the affected handles. A marker cleanup error after successful
+resource release leaves the communicator handle consumed.
 
 The workspace coverage is split by platform and execution layer:
 
@@ -1407,6 +1411,19 @@ A2/A3 and A5 dynamic allocation IDs increase strictly within each base
 communicator. Reusing or decreasing an ID is rejected before publishing files.
 The Worker allocates these IDs monotonically. Native callers serialize calls
 on a communicator and use the same ordering contract.
+
+For multi-rank A2/A3 teardown, all ranks must be able to create and rename
+markers in the same local directory, including for an external rootinfo path.
+The filesystem must support coherent, writable shared mappings (`MAP_SHARED`).
+Network filesystems are unsupported. Keep rank 0's arrival marker intact
+until cleanup. In particular, do not truncate it while mapped.
+
+Before publishing its departure, each rank maps the single byte in rank 0's
+arrival marker. A mapping failure stops that rank before departure. Once all
+departures are visible, rank 0 can confirm (`C`). A timeout or peer failure
+can abort (`A`). The first atomic change from the initial `1` decides the
+outcome for all ranks, even if a writer stalls or rank 0 unlinks the marker
+before a follower reads the result.
 
 After the subset release barrier, every member publishes a consumption ACK and
 ceases reading that allocation's handshake files. Subset domain rank zero waits

@@ -178,13 +178,14 @@ int run_rank(int rank, int nranks, int device_id, const char *rootinfo_path) {
 
     // Caller step 4: drive comm_* against the injected stream.
     int stage = 0;
-    int exit_code = 0;
     CommHandle h = api.comm_init(rank, nranks, stream, rootinfo_path);
     if (h == nullptr) {
         stage = EXIT_INIT;
     } else {
         uint64_t device_ctx_ptr = 0;
-        if (api.comm_alloc_windows(h, 4096, &device_ctx_ptr) != 0 || device_ctx_ptr == 0) {
+        const int alloc_rc = api.comm_alloc_windows(h, 4096, &device_ctx_ptr);
+        if (alloc_rc == COMM_RECLAMATION_UNCONFIRMED) return EXIT_ALLOC;
+        if (alloc_rc != 0 || device_ctx_ptr == 0) {
             stage = EXIT_ALLOC;
         } else {
             uint64_t local_base = 0;
@@ -239,26 +240,45 @@ int run_rank(int rank, int nranks, int device_id, const char *rootinfo_path) {
                             }
                         }
                     }
-
-                    if (stage == 0 && api.comm_barrier(h) != 0) {
-                        stage = EXIT_BARRIER;
-                    }
                 }
             }
         }
-        if (api.comm_destroy(h) != 0 && stage == 0) {
-            stage = EXIT_DESTROY;
+        if (stage == 0) {
+            aclrtContext before = nullptr;
+            const auto before_rc = aclrtGetCurrentContext(&before);
+            const int barrier_rc = api.comm_barrier(h);
+            fprintf(stderr, "[rank %d device %d] comm_barrier=%d\n", rank, device_id, barrier_rc);
+            if (barrier_rc == COMM_RECLAMATION_UNCONFIRMED) return EXIT_BARRIER;
+            if (barrier_rc != 0) {
+                stage = EXIT_BARRIER;
+            } else {
+                aclrtContext after = nullptr;
+                aclrtStreamStatus status = ACL_STREAM_STATUS_RESERVED;
+                if (before_rc != ACL_SUCCESS || before == nullptr || aclrtGetCurrentContext(&after) != ACL_SUCCESS ||
+                    after != before || aclrtStreamQuery(stream, &status) != ACL_SUCCESS ||
+                    status != ACL_STREAM_STATUS_COMPLETE) {
+                    fprintf(stderr, "[rank %d] barrier returned without a confirmed stream and context\n", rank);
+                    return EXIT_BARRIER;
+                }
+            }
+        }
+        const int destroy_rc = api.comm_destroy(h);
+        fprintf(stderr, "[rank %d device %d] comm_destroy=%d\n", rank, device_id, destroy_rc);
+        if (destroy_rc != 0 && stage == 0) stage = EXIT_DESTROY;
+        if (destroy_rc == COMM_RECLAMATION_UNCONFIRMED || destroy_rc == COMM_DOMAIN_ADMISSION_STOPPED) {
+            return stage;
         }
     }
-    exit_code = stage;
 
     // Caller step 5: cleanup in reverse order.  destroy_device_context
     // eventually drives DeviceRunner::finalize which calls aclrtResetDevice
     // and aclFinalize, so we do not call them ourselves.
-    aclrtDestroyStream(stream);
+    const auto stream_rc = aclrtDestroyStream(stream);
+    fprintf(stderr, "[rank %d device %d] aclrtDestroyStream=%d\n", rank, device_id, static_cast<int>(stream_rc));
+    if (stream_rc != ACL_SUCCESS) return stage == 0 ? EXIT_DESTROY : stage;
     api.destroy_device_context(dev_ctx);
-    dlclose(host_handle);
-    return exit_code;
+    if (dlclose(host_handle) != 0 && stage == 0) return EXIT_DESTROY;
+    return stage;
 }
 
 /// Read device ids allocated by CTest resource allocation.
