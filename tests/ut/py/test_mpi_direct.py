@@ -1538,20 +1538,20 @@ def test_worker_init_rejects_open_mpi_before_starting_executors(monkeypatch, cpu
 @pytest.mark.parametrize(
     ("scheduler_ms", "op_us", "sync_ms", "session_s", "expected"),
     [
-        (None, "45000000", "50000", 30, 130),
-        (None, "75000001", "80000", 30, 190.001),
-        ("2000", "3000000", "6000", 30, 46),
+        (None, "45000000", "50000", 30, 80),
+        (None, "75000001", "80000", 30, 110),
+        ("2000", "3000000", "6000", 30, 36),
         ("2000", "3000000", "6000", 200, 200),
-        (None, "invalid", "2147483648", 30, 130),
+        (None, "invalid", "2147483648", 30, 80),
         # Invalid ordering discards all overrides on the device.
-        (None, "3000000", "6000", 30, 130),
-        ("3000", "3000000", "6000", 30, 130),
-        ("2000", "6000000", "6000", 30, 130),
-        ("2000", "3000000", "3500", 30, 130),
-        ("2000", "3000000", "3501", 30, 43.501),
-        ("2000", str(2**64 - 1), "6000", 30, 130),
-        ("invalid", "3000000", "6000", 30, 130),
-        ("2000", "\u00a03000000", "6000", 30, 130),
+        (None, "3000000", "6000", 30, 80),
+        ("3000", "3000000", "6000", 30, 80),
+        ("2000", "6000000", "6000", 30, 80),
+        ("2000", "3000000", "3500", 30, 80),
+        ("2000", "3000000", "3501", 30, 33.501),
+        ("2000", str(2**64 - 1), "6000", 30, 80),
+        ("invalid", "3000000", "6000", 30, 80),
+        ("2000", "\u00a03000000", "6000", 30, 80),
     ],
 )
 def test_supervisor_reserves_device_cleanup_time(
@@ -1611,7 +1611,7 @@ def test_worker_waits_for_supervisor_cleanup_after_admitting_devices(admitted, p
     if admitted:
         assert timeout is not None
         if platform == "a2a3":
-            assert timeout > 100  # 50 s SDMA handoff and up to 50 s device drain before reset
+            assert 80 < timeout <= 80 + worker_launch_mod.SUPERVISOR_EXIT_GRACE_S
         else:
             assert 0 < timeout <= launch.topology.session_timeout_s
     else:
