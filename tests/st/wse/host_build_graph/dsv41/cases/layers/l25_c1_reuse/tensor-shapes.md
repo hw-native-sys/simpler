@@ -28,8 +28,8 @@ Its Gate uses `DSV41_GATE_RECIPES_DISPATCH` for local routed rows with upward-ro
 Cross-rank requests use the sample’s prequantized FP8 and scale bytes. The shared slot retains OCP quantization
 and the original local request order. `DSV41_FFN_RECIPES_BF16` rounds Gate and Up to BF16 before SwiGLU.
 Standalone L25 uses compensated WQ-B and online softmax. Its FFN uses the standard projection.
-The resident [three-layer case](../../multilayers/l20_l24_l25/tensor-shapes.md) uses its own Gate and FFN
-settings and keeps the Down shards for combine.
+The resident [three-layer case](../../multilayers/l20_l24_l25/tensor-shapes.md) uses the same Gate dispatch, compensated FFN
+projections and keeps the Down shards for combine.
 
 The following is the device end-state view for `l25_c1_reuse`. Shapes include the capacity and padding actually observed in this case.
 
@@ -81,7 +81,17 @@ The native manifest stores the bound archive and every observation grouped under
 Reading the manifest verifies the digest, per-output references and comparisons again.
 
 The separate `recipes.py` tool targets Recipes `2239704f` with the same verified L20 and L24 artifacts.
-It combines local expert rows with FP32 weights, adds the CPU remote contribution in FP32, rounds to BF16,
-adds the shared expert and observes the final `hc_post` output of shape `[8, 4, 5120]`.
-Its same-input combine checks and propagation analysis are specific to offline replay.
+It uses the shared DecoderLayer replay. The six routed rows are accumulated
+in route order with FP32 weights and rounded to BF16 once before the BF16
+shared addition. The independent CPU forward checks the final HC Post
+output of shape `[8, 4, 5120]`. Replaying dispatch, combine and HC Post
+on captured operands isolates errors at each boundary.
+
+Use the [L24 replay environment](../l24_c1_reindex/tensor-shapes.md#whole-layer-replay)
+with accepted L20 and L24 outputs in the same run.
+
+```bash
+python -m tests.st.wse.host_build_graph.dsv41.cases.layers.l25_c1_reuse.recipes --out /tmp/l25-replay
+```
+
 The wsesim case ends at the four expert result tensors and needs no NPU packages.

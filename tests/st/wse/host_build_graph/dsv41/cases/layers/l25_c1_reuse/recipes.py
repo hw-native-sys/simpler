@@ -7,391 +7,76 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-# ruff: noqa: PLC0415 -- optional vendor packages load only for the standalone NPU replay.
-"""Replay L25 with the Recipes DecoderLayer. WSE kernel simulation has a separate entry point."""
+# ruff: noqa: PLC0415 -- vendor packages load only for the standalone NPU replay.
+"""Replay L25 with the production DecoderLayer of the pinned Recipes.
+
+The layer is driven by the shared replay in ``layers/c1_decoder_replay.py``.
+The expected values come from this layer's Golden, ``golden.py``.
+"""
 
 import argparse
 import json
-import subprocess
 import sys
-import types
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.cases.ffn.recipes import (
-    checkpoint_weight,
-    load_experts,
-    production_config,
-    replay,
-)
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
 from tests.st.wse.host_build_graph.dsv41.cases.gate.recipes import (
     RECIPES_REVISION,
     input_sha256,
     optional_imports,
-    production_dispatch,
     recipes_model_namespace,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.layers import c1_decoder_replay
+from tests.st.wse.host_build_graph.dsv41.cases.layers.c1_decoder_replay import (
+    expert_input_digests,
+    revision,
+    run_layer,
+    source_status,
 )
 
 from . import golden
-from .precision import compare_combine, compare_observations, compare_routed_with_same_remote
-from .remote_experts import remote_contribution
-
-LAYER = 25
-BLOCK = 128
+from .precision import compare_combine, compare_observations
 
 
-def revision(directory):
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=directory, text=True).strip()
+def compare_layer(actual, prefix, tail, same_dispatch, remote_rows):
+    """Compare the observations with references that use different operands.
 
-
-def source_status(directory):
-    return subprocess.check_output(
-        ["git", "status", "--porcelain", "--untracked-files=all"],
-        cwd=directory,
-        text=True,
-    ).splitlines()
-
-
-def expert_input_digests(inputs):
-    return {
-        f"slot{slot}_{name}": input_sha256(dict(zip(("codes", "scales"), checkpoint_weight(inputs, slot, part))))
-        for slot in range(4)
-        for part, name in enumerate(("w1", "w3", "w2"))
-    }
-
-
-def checkpoint_projections(inputs):
-    """Pass logical E4M3/E8M0 checkpoint values to Recipes' own NZ converter."""
-    for name, module in (("wqa", "wq_a"), ("wqb", "wq_b"), ("wkv", "wkv"), ("wo_a", "wo_a"), ("wo_b", "wo_b")):
-        weight, scale = inputs[name], inputs[f"{name}_scale"]
-        yield module, weight.reshape(-1, weight.shape[-1]), scale.reshape(-1, scale.shape[-1])
-
-
-def run_layer(inputs, sample):
-    import custom_ops  # noqa: F401 register production operators
-    import torch
-    import torch_npu
-    from executor.core.config import CommManager
-    from models.deepseek_v4_1.models.modeling_deepseek import (
-        DeepseekV41DecoderLayer,
-        DeepseekV41ForCausalLM,
-        KVCache,
-        OpKernel,
-    )
-
-    if torch.npu.device_count() != 1:
-        raise RuntimeError("set ASCEND_RT_VISIBLE_DEVICES to the assigned physical card")
-    torch.npu.set_device(0)
-    print("runtime", torch.__version__, torch_npu.__version__, torch.npu.get_device_name(0), flush=True)
-    device = torch.device("npu:0")
-
-    def npu(array, dtype=None):
-        return torch.from_numpy(np.array(array, copy=True, order="C")).to(device=device, dtype=dtype)
-
-    def parameter(module, name, array, dtype=None):
-        value = npu(array, dtype or getattr(module, name).dtype)
-        template = getattr(module, name)
-        if value.shape != template.shape:
-            raise ValueError(f"{name}: fixture {value.shape} != Recipes {template.shape}")
-        setattr(module, name, torch.nn.Parameter(value, requires_grad=False))
-
-    config, quant, infer = production_config(len(inputs["hidden_states"]))
-    comm = CommManager(infer.parallel_config, infer.model_config.platform_version)
-    owner = torch.nn.Module()
-    owner.config, owner.infer_config, owner.comm_manager = config, infer, comm
-    owner.low_latency_tp, owner.enable_mega_moe, owner.moe_ep_size = False, False, 1
-    owner.megamoe_backend, owner.selected_op_kernels = None, {}
-    DeepseekV41ForCausalLM.update_op_kernel_dict(owner, ["hc_pre", "hc_post", "gate_topk"])
-    print("selected kernels", owner.selected_op_kernels, flush=True)
-
-    old_dtype = torch.get_default_dtype()
-    try:
-        torch.set_default_dtype(torch.bfloat16)
-        with torch.device("meta"):
-            layer = DeepseekV41DecoderLayer(config, infer, comm, layer_idx=LAYER, global_rank=0, prefix="layers.25")
-    finally:
-        torch.set_default_dtype(old_dtype)
-    print("L25 DecoderLayer constructed", flush=True)
-    owner.layers = torch.nn.ModuleDict({str(LAYER): layer})
-    owner.eval()
-
-    for stage in ("attn", "ffn"):
-        for suffix in ("fn", "scale", "base"):
-            name = f"hc_{stage}_{suffix}"
-            array = inputs[name]
-            parameter(layer, name, array.reshape(24, -1) if suffix == "fn" else array)
-        parameter(getattr(layer, f"{stage}_norm"), "weight", inputs[f"{stage}_gamma"])
-    parameter(layer.attn.q_norm, "weight", inputs["qr_gamma"])
-    parameter(layer.attn.kv_norm, "weight", inputs["kv_gamma"])
-    parameter(layer.attn, "attn_sink", inputs["sink"])
-    parameter(layer.ffn.gate, "weight", inputs["gate_weight"])
-    parameter(layer.ffn.gate, "e_score_correction_bias", inputs["gate_bias"])
-
-    for name, codes, scales in checkpoint_projections(inputs):
-        print(f"loading projection {name}", flush=True)
-        module = getattr(layer.attn, name)
-        # The checkpoint already contains E4M3 bytes, including signed zero.
-        parameter(module, "weight", codes, torch.uint8)
-        module.weight = torch.nn.Parameter(module.weight.view(torch.float8_e4m3fn), requires_grad=False)
-        parameter(module, "weight_scale", scales)
-
-    # Keep the production postprocessing for loaded projections. MoE weights
-    # remain on meta because the replay loads experts separately for the MC2 boundary.
-    print("running Recipes weight postprocessing", flush=True)
-    with ExitStack() as stack:
-        for expert in (layer.ffn.experts, layer.ffn.shared_experts):
-            for module in expert.modules():
-                if getattr(module, "quant_method", None) is not None:
-                    stack.enter_context(patch.object(module, "quant_method", None))
-        DeepseekV41ForCausalLM.process_weights_after_loading(owner)
-
-    print("running Recipes Decode forward", flush=True)
-    dispatch = moe_dispatcher(npu, torch, torch_npu, config, quant, infer, sample)
-    return observe_forward(layer, OpKernel, KVCache, inputs, npu, torch, dispatch)
-
-
-def moe_dispatcher(npu, torch, torch_npu, config, quant, infer, sample):
-    """Replay the single-card offload path at the DecoderLayer's MC2 boundary."""
-    expert = golden.expert_inputs(sample)
-    experts, shared = load_experts(expert, config, quant, infer)
-    requested = [[tuple(key) for key in route] for route in sample.options["slot_rows"]]
-    remote = npu(sample.tensors["ep"].data, torch.bfloat16)
-    engine = types.SimpleNamespace(torch=torch, npu=torch_npu)
-
-    def dispatch(x, topk_ids, topk_weights, capture):
-        fields = production_dispatch(engine, x, topk_ids.to(torch.int32), remote, requested)
-        for name, value in fields.items():
-            capture(name, npu(value))
-
-        shards = [(fields[f"slot{slot}_codes"], fields[f"slot{slot}_scales"]) for slot in range(4)]
-        outputs = replay(dict(expert, shards=shards), experts, shared)
-
-        all_rows = []
-        rows_by_source = {}
-        for slot in range(4):
-            rows = fields[f"slot{slot}_rows"]
-            hq, hs, value = outputs.get(
-                slot, (np.empty((0, 2304), "u1"), np.empty((0, 72), "u1"), np.empty((0, 5120), "f4"))
-            )
-            for key, array in (("hidden_codes", hq), ("hidden_scales", hs), ("output", value)):
-                capture(f"slot{slot}_{key}", npu(array))
-            if slot < 3:
-                offset = sum(len(chunk) for chunk in all_rows)
-                rows_by_source.update({(slot, token): offset + i for i, (rank, token) in enumerate(rows) if rank == 0})
-                all_rows.append(value)
-            else:
-                ordered_shared = np.empty_like(value)
-                ordered_shared[rows[:, 1]] = value
-
-        ids = topk_ids.cpu().numpy()
-        values = np.concatenate([*all_rows, np.zeros((1, x.shape[-1]), "f4")])
-        padding = len(values) - 1
-        row_index = np.full(ids.shape, padding, "i4")
-        for token, route in enumerate(ids):
-            for position, slot in enumerate(route):
-                if slot < 3:
-                    row_index[token, position] = rows_by_source[slot, token]
-
-        # vLLM-Ascend 59ce1e18, TokenDispatcherWithAllGather.token_combine.
-        # Pack by expert row, then map each flattened (token, top-k) to its
-        # packed row. CPU routes have zero weight in the NPU combine.
-        flat_rows = row_index.ravel()
-        order = np.argsort(flat_rows, kind="stable")
-        restore = np.empty_like(flat_rows)
-        restore[order] = np.arange(len(order), dtype=restore.dtype)
-        probs = topk_weights.float().masked_fill(npu(row_index == padding), 0)
-        local = torch_npu.npu_moe_token_unpermute(
-            permuted_tokens=npu(values[flat_rows[order]], torch.bfloat16),
-            sorted_indices=npu(restore),
-            probs=probs,
-        )
-
-        # Offload uses the original CPU routes. KTLayerOffload.merge adds the
-        # routed branches in FP32 and casts before the runner adds shared.
-        remote_output = remote_contribution(
-            x.float().cpu().numpy(),
-            ids,
-            topk_weights.float().cpu().numpy(),
-            expert["options"]["seed"],
-        )
-        remote_bf16 = npu(remote_output, torch.bfloat16)
-        routed = (local.float() + remote_bf16.float()).to(local.dtype)
-        capture("local_output", local)
-        capture("remote_output", remote_bf16)
-        capture("routed_output", routed)
-        return routed + npu(ordered_shared, torch.bfloat16)
-
-    return dispatch
-
-
-def decode_cache_lengths(inputs):
-    """Resolve per-request lengths for this short-history, ratio-one fixture."""
-    window = inputs["window_visible"]
-    selected = inputs["selected_positions"]
-    lengths = (window >= 0).sum(axis=1, dtype=np.int32)
-    if np.any(lengths >= window.shape[1]):
-        raise ValueError("a full window requires the original request sequence lengths")
-    if not np.array_equal((selected >= 0).sum(axis=1), inputs["selected_counts"]):
-        raise ValueError("compressed index padding disagrees with the fixture counts")
-    if np.any(selected >= lengths[:, None]):
-        raise ValueError("compressed index lies outside the ratio-one history")
-    if np.any(lengths == 0) or np.any(lengths > len(inputs["compressed_pages"]) * BLOCK):
-        raise ValueError("invalid short-history length for the compressed page table")
-    return lengths
-
-
-def observe_forward(layer, op_kernel, kv_type, inputs, npu, torch, dispatch):
-    n = inputs["hidden_states"].shape[0]
-    cache = kv_type(layer_idx=LAYER, source_layer=20)
-    cache.win_kv = npu(inputs["window"].reshape(-1, BLOCK, 1, 544)).view(torch.float8_e4m3fn)
-    cache.cmp_cache = npu(inputs["compressed_pool"].reshape(-1, BLOCK, 1, 320))
-    cache.shared_idx = npu(inputs["selected_positions"], torch.int32)
-
-    win_idx = inputs["window_visible"]
-    seq_len = decode_cache_lengths(inputs)
-    win_length = npu(seq_len[:, None], torch.int32)
-    cmp_length = npu(inputs["selected_counts"].reshape(n, 1), torch.int32)
-    cu = npu(np.arange(n + 1), torch.int32)
-    cos = npu(np.repeat(inputs["rope_cos"], 2, axis=1).reshape(n, 1, 1, -1), torch.bfloat16)
-    sin = npu(np.repeat(inputs["rope_sin"], 2, axis=1).reshape(n, 1, 1, -1), torch.bfloat16)
-
-    tables = torch.ops.cann_ops_transformer.ds41
-    kernel_metadata = tables.mixed_quant_sparse_flash_mla_metadata(
-        ori_topk_length=win_length,
-        cmp_topk_length=cmp_length,
-        cu_seqlens_q=cu,
-        num_heads_q=64,
-        num_heads_kv=1,
-        head_dim=512,
-        quant_mode=1,
-        layout_q="TND",
-        layout_kv="PA_BBND",
-        has_ori_kv=True,
-        has_cmp_kv=True,
-    ).to(cache.win_kv.device)
-
-    win_pages = cache.win_kv.shape[0]
-    cmp_pages = inputs["compressed_pages"]
-    meta = {
-        "is_prefill": False,
-        "block_table": {
-            "win_kv": npu(np.broadcast_to(np.arange(win_pages), (n, win_pages)).copy(), torch.int32),
-            "c1a_cmp_kv": npu(np.broadcast_to(cmp_pages, (n, len(cmp_pages))).copy(), torch.int32),
-        },
-        "cache_slot_mapping": {"win_kv": npu(inputs["window_slots"].astype(np.int32))},
-        "cos_sin": {"comp": (cos, sin), "comp_neg_sin": -sin},
-        "win_sparse_indices": npu(win_idx[:, None, :]),
-        "win_topk_length": win_length,
-        "actual_seq_k": npu(seq_len, torch.int32),
-        "cu_seq_lens_q": cu,
-        "compressed_seq_lens": {"1": npu(seq_len, torch.int32)},
-        "cmp_topk_length_by_ratio": {"1": cmp_length},
-        "kernel_metadata": {"c1a_metadata": kernel_metadata},
-    }
-
-    actual = {}
-
-    def capture(key, value):
-        actual[key] = value.detach().clone()
-        print(f"observed {key}: {tuple(value.shape)} {value.dtype}", flush=True)
-
-    def tap(module, key):
-        return module.register_forward_hook(lambda _module, _args, value: capture(key, value))
-
-    def wrap(stack, obj, attribute, observer):
-        original = getattr(obj, attribute)
-
-        def observed(*args, **kwargs):
-            value = original(*args, **kwargs)
-            observer(value, kwargs)
-            return value
-
-        stack.enter_context(patch.object(obj, attribute, observed))
-
-    def hc_pre(value, _):
-        _, post, comb, pre = value
-        key = "attn_coefficients" if "attn_coefficients" not in actual else "ffn_coefficients"
-        capture(key, torch.cat((pre.reshape(n, 4), post.reshape(n, 4), comb.reshape(n, 16)), dim=1))
-        if key == "ffn_coefficients":
-            capture("ffn_pre", pre.reshape(n, 4))
-
-    def hc_post(value, _):
-        key = "attn_residual" if "attn_residual" not in actual else "layer_output"
-        capture(key, value)
-
-    def gate(value, _):
-        capture("selected", value[0].to(torch.int32))
-        capture("weights", value[1])
-
-    def observe_dispatch(x, topk_ids, topk_weights, *_args, **_kwargs):
-        if not torch.equal(topk_ids, actual["selected"]) or not torch.equal(topk_weights, actual["weights"]):
-            raise RuntimeError("MC2 entry arguments differ from the observed router output")
-        capture("dispatch_input", x)
-        combined = dispatch(x, topk_ids, topk_weights, capture)
-        capture("ffn_output", combined)
-        return combined
-
-    with ExitStack() as stack:
-        for module, key in (
-            (layer.attn_norm, "attn_norm"),
-            (layer.attn.wq_a, "qa"),
-            (layer.attn.q_norm, "qr"),
-            (layer.attn, "attention"),
-            (layer.ffn_norm, "ffn_norm"),
-        ):
-            stack.callback(tap(module, key).remove)
-        wrap(stack, op_kernel, "hc_pre", hc_pre)
-        wrap(stack, op_kernel, "hc_post", hc_post)
-        wrap(stack, op_kernel, "gate_topk", gate)
-        stack.enter_context(patch.object(layer.ffn, "moe_infer_dispatch_combine", observe_dispatch))
-        layer(
-            npu(inputs["hidden_states"], torch.bfloat16),
-            npu(inputs["pre_mix"]),
-            attn_metadata=meta,
-            is_prefill=False,
-            kv_cache=cache,
-        )
-        if "layer_output" not in actual or "ffn_output" not in actual:
-            raise RuntimeError("Decode did not observe dispatch, combine and final hc_post")
-
-    capture("window", cache.win_kv.view(torch.uint8).reshape(-1, 544))
-    torch.npu.synchronize()
-    return {key: (value.float() if value.is_floating_point() else value).cpu().numpy() for key, value in actual.items()}
-
-
-def compare_layer(actual, prefix, tail):
-    # The independent forward checks and the same-input arithmetic checks
-    # use different operands. Keep both results in the replay report.
-    names = [name for name in tail if name not in ("local_output", "remote_output")]
-    post = compare_observations(actual, tail, names=names)
-    replay_combine = golden.combine_experts(
-        actual["selected"],
-        actual["weights"],
-        actual,
-        actual["remote_output"],
+    ``prefix`` and ``tail`` come from the independent CPU forward and decide
+    the outcome. ``same_dispatch`` evaluates every expert and the tail again
+    from the dispatch, the attention residual and the mHC coefficients the NPU
+    produced; it is a diagnostic and never decides the outcome. The
+    same-input combine feeds the expert rows of the NPU and the remote rows
+    that entered its combine (``remote_rows``) to the CPU combine of the
+    Golden, and must equal the routed and the FFN output of the NPU. The
+    same-input HC Post feeds the FFN output, the attention residual and the
+    FFN coefficients the NPU produced to the HC Post of the Golden and
+    compares it with the final output of the NPU. ``same_dispatch`` and
+    ``same_input_combine`` check that the NPU computes what its operands
+    imply; ``pre_dispatch`` and ``post_dispatch`` check that these operands
+    agree with the independent reference. The equality of the combine is
+    numeric: positive and negative zero compare equal.
+    """
+    names = list(tail)
+    replay_combine = layer_math.combine_experts(
+        golden.expert_result(actual["selected"], actual["weights"], actual), remote_rows
     )
     stages = dict(
         pre_dispatch=compare_observations(actual, prefix, names=prefix),
-        post_dispatch=post,
+        post_dispatch=compare_observations(actual, tail, names=names),
+        same_dispatch=compare_observations(actual, same_dispatch, names=names),
         same_input_combine=compare_combine(actual, replay_combine),
+        hc_post_same_input={c1_decoder_replay.HC_POST_SAME_INPUT: c1_decoder_replay.hc_post_same_input(actual)},
     )
 
-    # An exact combine with the actual operands identifies where the difference
-    # enters. Substituting the Golden CPU contribution tests how much remains.
-    raw_routed = post["routed_output"]
-    same_remote = compare_routed_with_same_remote(actual, tail)
-    other_checks_pass = all(
-        result["pass"]
-        for stage, checks in stages.items()
-        for name, result in checks.items()
-        if (stage, name) != ("post_dispatch", "routed_output")
+    attribution = dict(
+        with_same_dispatch=stages["same_dispatch"]["routed_output"],
+        independent=stages["post_dispatch"]["routed_output"],
     )
-    explained = other_checks_pass and same_remote["pass"] and "out_of_tolerance" in raw_routed
-    attribution = dict(with_golden_remote=same_remote, explained=explained and not raw_routed["pass"])
-    return stages, attribution, other_checks_pass and (raw_routed["pass"] or explained)
+    return stages, attribution, c1_decoder_replay.passed(stages, diagnostic={"same_dispatch"})
 
 
 def main():
@@ -400,10 +85,7 @@ def main():
     parser.add_argument("--compat-unused-indexer-imports", action="store_true")
     args = parser.parse_args()
 
-    recipes, wse = (
-        Path.cwd().resolve(),
-        next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file()),
-    )
+    recipes, wse = Path.cwd().resolve(), Path(__file__).resolve().parents[8]
     if revision(recipes) != RECIPES_REVISION:
         parser.error(f"run from the Recipes checkout at {RECIPES_REVISION}")
     sources = dict(recipes=source_status(recipes), wse=source_status(wse))
@@ -412,7 +94,6 @@ def main():
     sample = golden.make_inputs("l25_c1_reuse")
     inputs = golden.logical_inputs(sample)
     prefix, experts, _ = golden.evaluate_device(sample, logical=inputs)
-    tail = golden.reference_post_dispatch(sample, prefix, experts)
     expert_digests = expert_input_digests(golden.expert_inputs(sample))
 
     with ExitStack() as stack:
@@ -430,7 +111,13 @@ def main():
         with torch.inference_mode():
             actual = run_layer(inputs, sample)
 
-    stages, routed_attribution, passed = compare_layer(actual, prefix, tail)
+    # The acceptance reference is the independent CPU forward, from the logical
+    # inputs through the tail. The dispatch the NPU produced only enters the
+    # diagnostic reference.
+    tail = golden.reference_post_dispatch(sample, prefix, experts)
+    remote_rows = actual["remote_rows"]
+    same_dispatch = golden.reference_from_dispatch(sample, actual, remote_rows=remote_rows)
+    stages, attribution, passed = compare_layer(actual, prefix, tail, same_dispatch, remote_rows)
 
     inputs.update(
         external=sample.tensors["ep"].data,
@@ -451,19 +138,27 @@ def main():
         input_sha256=input_sha256(inputs),
         local_combine="torch_npu.npu_moe_token_unpermute with FP32 probs",
         expert_weight_sha256=expert_digests,
-        remote_contribution="CPU reference from observed dispatch",
         predecessors=sample.incoming.get("provenance", []),
         torch=torch.__version__,
         torch_npu=torch_npu.__version__,
         numpy=np.__version__,
         device=torch.npu.get_device_name(0),
+        rms_norm_eps=actual.get("rms_norm_eps"),
         results=stages,
-        routed_attribution=routed_attribution,
+        routed_attribution=attribution,
+        tail_reference="independent CPU forward",
         passed=passed,
     )
 
     text = json.dumps(report, indent=2) + "\n"
     (args.out / "report.json").write_text(text, encoding="utf-8")
+    # The observations of the NPU and the references they were compared with, as the L24 replay saves them.
+    np.savez_compressed(
+        args.out / "observations.npz",
+        **{f"actual_{name}": value for name, value in actual.items() if isinstance(value, np.ndarray)},
+        **{f"expected_{name}": value for name, value in prefix.items() if isinstance(value, np.ndarray)},
+        **{f"tail_{name}": value for name, value in tail.items() if isinstance(value, np.ndarray)},
+    )
     print(text, end="")
     return 0 if passed else 1
 

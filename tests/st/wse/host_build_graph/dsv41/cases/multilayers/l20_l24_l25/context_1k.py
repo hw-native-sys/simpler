@@ -61,7 +61,8 @@ def evaluate_chain(inputs):
             rows = outputs[name][0]
             outputs[name] = rows.reshape(len(rows), -1, width).transpose(1, 0, 2)
         remote[layer] = golden.remote_expert_outputs(sample, result)
-        x, pre_mix = golden.combine(result, remote[layer])
+        tail = layer_math.recipes_moe_tail(sample, result, remote_outputs=remote[layer])
+        x, pre_mix = tail["layer_output"], result["ffn_coeff"][:, :4]
         outputs["x"] = golden.x_shards(x)
         outputs["pre_mix"] = np.broadcast_to(pre_mix, (80, 8, 4))
         expected.update({f"l{layer}_{name}": value for name, value in outputs.items()})

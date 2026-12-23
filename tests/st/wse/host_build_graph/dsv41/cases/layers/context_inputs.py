@@ -101,4 +101,4 @@ def source_inputs(layer, start):
     opts.update(
         index_start=start, cache_capture=window(layer, start), fa_sample=_history(f"c{opts['index_ratio']}", start)
     )
-    return with_index_history(sample(opts))
+    return with_index_history(sample(opts, round_up_ep=layer == 20))

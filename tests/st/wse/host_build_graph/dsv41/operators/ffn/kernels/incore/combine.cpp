@@ -59,18 +59,16 @@ finish_half(Vec &routed, Vec &moe, BF *post_z, const float *coeff, BF *output) {
     load_bf16(z3, post_z + 3 * width);
     if (post_z == output) pipe_sync();
     for (unsigned out = 0; out < streams; ++out) {
-        Vec residual, weighted;
-        TMULS(residual, z0, coeff[8 + out]);
-        TMULS(weighted, z1, coeff[12 + out]);
-        TADD(residual, residual, weighted);
-        TMULS(weighted, z2, coeff[16 + out]);
-        TADD(residual, residual, weighted);
-        TMULS(weighted, z3, coeff[20 + out]);
-        TADD(residual, residual, weighted);
-
-        Vec contribution;
+        Vec contribution, coefficient;
         TMULS(contribution, moe, coeff[4 + out]);
-        TADD(contribution, contribution, residual);
+        TEXPANDS(coefficient, coeff[8 + out]);
+        TFMA(contribution, z0, coefficient, contribution);
+        TEXPANDS(coefficient, coeff[12 + out]);
+        TFMA(contribution, z1, coefficient, contribution);
+        TEXPANDS(coefficient, coeff[16 + out]);
+        TFMA(contribution, z2, coefficient, contribution);
+        TEXPANDS(coefficient, coeff[20 + out]);
+        TFMA(contribution, z3, coefficient, contribution);
         BFVec result;
         TCVT(result, contribution);
         BFMem dest(output + out * width);

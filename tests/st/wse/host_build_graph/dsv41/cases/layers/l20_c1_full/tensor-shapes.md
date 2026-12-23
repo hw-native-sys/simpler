@@ -74,8 +74,8 @@ The source layer publishes I32[2049] candidate headers, I32[513] selection heade
 ## Precision and handoff
 
 The standalone CPU reference calls `evaluate_recipes` with its default mHC
-coefficients. The device uses compensated WQ-B and FFN projections, BF16
-Gate and Up outputs before SwiGLU, ordinary Gate dispatch and online softmax.
+coefficients. The device uses compensated WQ-B, WO-A and FFN projections, BF16
+Gate and Up outputs before SwiGLU, Recipes Gate dispatch and online softmax.
 The eight queries see 9–16 positions each in the short case and
 131,065–131,072 in the [128K case](../context-128k.md). Both `selected_positions`
 and `candidate_blocks` must match exactly, including order, count and padding.
@@ -102,3 +102,7 @@ uses 16 MiB, the four-PE K postprocess and every actual K134 home view.
 The successful layer wait publishes the cache and candidate records
 together. The eight roots and all 120 ordered destinations remain live
 through the L24 handoff and the final comparisons.
+
+Gate dispatch rounds MX scales up for both local and remote inputs. Each
+valid expert row has an independent `FFN_RESULT` budget (relative difference
+threshold 0.002, at most 1% outside). Padding must match exactly.

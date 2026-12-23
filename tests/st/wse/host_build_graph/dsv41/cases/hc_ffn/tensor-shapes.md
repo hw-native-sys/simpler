@@ -15,6 +15,10 @@ The Fn weight has logical shape `[24,20480]` and Host shape `[24,4,5120]`.
 Each logical rank packs its 64 hidden columns as HF32-in-FP32 `[4,64,32]`, padding the last eight output columns.
 Logical ranks index data shards. The Host assigns each rank to a physical Core, with 20 Cores per Device.
 
+HC Post starts with the attention output times the post coefficient.
+It accumulates residual streams 0–3 in order using FP32 fused multiply-add
+and converts the result to BF16 before the FFN pre-mix.
+
 For each pair of tokens, the kernel computes one K64 dot product per
 stream and adds the four FP32 results in a balanced tree. Each PE widens its two rows of FP32 statistics to FP64 before the
 80-Core butterfly AllReduce and rounds the result once into the original

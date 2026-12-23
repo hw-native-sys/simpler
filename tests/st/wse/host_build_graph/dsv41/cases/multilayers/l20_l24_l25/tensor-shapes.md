@@ -102,13 +102,13 @@ use different Cores from the FFN output shards when the caller remaps the stages
 
 ## Numerical acceptance
 
-All three resident layers use ordinary Gate dispatch, BF16 FFN projection
-outputs, compensated FFN and WQ-B projections, and online softmax. L25
-selects WQ-B entry 137. The CPU chain uses
-`evaluate_recipes(..., wse_mhc=True)` for L20 and L24. L25 retains its
-standalone pre-dispatch calculation with a window RMS epsilon of `1e-6`
-and the original FP32 expert projections before SwiGLU. Each layer combines
-its own expert rows before passing the result to the next layer.
+All three resident layers use Recipes Gate dispatch, compensated FFN projections
+with BF16 rounding before SwiGLU, compensated WQ-B and online softmax.
+L20 uses compensated WO-A. L25 selects WQ-B entry 137. The CPU chain uses
+`evaluate_recipes(..., wse_mhc=True)` for L20 and L24 and the standalone
+L25 reference for reuse. Each layer applies HC Post by multiplying the
+FFN output by the post coefficient and accumulating the four residual
+streams in order with FP32 fused multiply-add before BF16 conversion.
 L24 consumes logical L20 combined K and pages. The chain checks every
 replica of the L20 split and combined K bytes exactly. The single-layer
 FP4 byte budget applies only to standalone L20.

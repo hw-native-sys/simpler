@@ -7,7 +7,7 @@
 ## WO-A accumulation
 
 The standard kernel uses `TMATMUL_MX_ACC` after the first K128 product.
-C2 full and reuse layers select the compensated kernel at build time.
+L20 and the C2 full and reuse layers select the compensated kernel at build time.
 In that kernel, each PE computes 32 independent K128 products with `TMATMUL_MX`.
 For each panel after the first, TwoSum recovers the rounding error of the
 FP32 addition into a separate correction tile. The PE adds the correction
@@ -17,7 +17,9 @@ no additional SRAM or synchronization.
 
 The L14 `with_engram` case in [the C2 layer tests](../layers/l2_c2_full/test_l2_c2_full.py)
 covers a BF16 midpoint where the rounding decision changes a WO-A code
-and propagates to the expert outputs.
+and propagates to the expert outputs. In the 1K C1 chain, the WO-A code
+for token 1 at column 1760 changes the BF16 rounding of WO-B channel 2852.
+The resulting FFN coefficients affect the L24 Top-512 selection.
 
 ## Inputs, shards and delivery
 
@@ -61,10 +63,10 @@ The following device final-state view is for `fixed_batch`. Shapes include the c
 
 ## Recipes reference and replay
 
-The standalone and layer references use `recipes_wo`. WO-A applies FP32
-matmul to each group's decoded MX operands and rounds the result to BF16.
-After MX32 quantization and decoding, the eight groups concatenate in K
-order for one FP32 WO-B matmul and final BF16 conversion. The device keeps
+The standalone and layer references use `recipes_wo`. Both projections
+accumulate decoded MX dot products in FP64 and round once to FP32 before
+BF16 conversion. WO-A outputs undergo MX32 quantization and decoding,
+then the eight groups concatenate in K order for WO-B. The device keeps
 the original K128 panels and directed reduction described above.
 
 [Recipes replay](recipes.py) uses the input codes and scales directly in

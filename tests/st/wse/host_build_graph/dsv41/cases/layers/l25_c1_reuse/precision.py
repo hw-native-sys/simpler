@@ -11,7 +11,13 @@
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.tolerances import (
+    GATE_WEIGHT,
+    HC_COEFFICIENT,
+    LAYER_OUTPUT,
+    MOE_OUTPUT,
+    QKV_BF16,
+)
 from tests.st.wse.host_build_graph.dsv41.cases.ffn import golden as ffn_golden
 from tests.st.wse.host_build_graph.dsv41.cases.gate import golden as gate_golden
 
@@ -22,29 +28,31 @@ from tests.st.wse.host_build_graph.dsv41.cases.gate import golden as gate_golden
 COEFFICIENTS = {"attn_coefficients", "ffn_coefficients"}
 MHC_OUTPUTS = COEFFICIENTS | {"ffn_pre"}
 EXACT = {"window", "selected"}
-MHC_DIFF = 1e-4
-MHC_BAD_FRACTION = 0.005
-GATE_WEIGHT_TOLERANCE = (1e-3, 1e-2)
+MHC_DIFF = HC_COEFFICIENT.diff_thd
+MHC_BAD_FRACTION = HC_COEFFICIENT.pct_thd
+GATE_WEIGHT_TOLERANCE = (GATE_WEIGHT.atol, GATE_WEIGHT.rtol)
 
-# PyPTO-Lib c795bd7c, models/deepseek_v4_1_flash/:
-# qkv_proj_rope.py:1954-2001 supplies the BF16 query-latent budget and is
-# a proxy for BF16 norm/projection observations without their own test.
-# o_proj.py:2143-2150 supplies a proxy for the pre-mHC WO output.
-# decode_c1a_reuse.py:303-305 directly covers the post-Attention residual.
-QKV_TOLERANCE = (1e-2, 1 / 128, 0.005)
+# Rules come from the shared table: recipes operator tests first, then the
+# matching PyPTO-Lib layer/operator checks.
+QKV_TOLERANCE = (QKV_BF16.atol, QKV_BF16.rtol, QKV_BF16.max_error_ratio)
 PY_PTO_TOLERANCES = {
     "attn_norm": QKV_TOLERANCE,
     "qa": QKV_TOLERANCE,
     "qr": QKV_TOLERANCE,
-    "attention": (1e-2, 1 / 128, 0.005),
+    "attention": QKV_TOLERANCE,
     "attn_residual": (1e-2, 1e-2, 0.01),
     "ffn_norm": QKV_TOLERANCE,
     "dispatch_input": QKV_TOLERANCE,
 }
 
-# Keep the original #94 layer-level budgets. Expert observations use their
-# standalone comparator instead.
-PY_PTO_TOLERANCES.update(routed_output=QKV_TOLERANCE, ffn_output=QKV_TOLERANCE, layer_output=(1e-2, 1e-2, 0.01))
+# The MoE outputs follow the rule of the MoE output of PyPTO-Lib and the layer
+# output the rule of the layer output there, as the L24 replay does. Expert
+# observations use their standalone comparator instead.
+PY_PTO_TOLERANCES.update(
+    routed_output=(MOE_OUTPUT.atol, MOE_OUTPUT.rtol, MOE_OUTPUT.max_error_ratio),
+    ffn_output=(MOE_OUTPUT.atol, MOE_OUTPUT.rtol, MOE_OUTPUT.max_error_ratio),
+    layer_output=(LAYER_OUTPUT.atol, LAYER_OUTPUT.rtol, LAYER_OUTPUT.max_error_ratio),
+)
 
 
 def _compare_mhc(value, reference, delta):
@@ -134,7 +142,10 @@ def compare_observations(actual, expected, *, names):
 
 
 def compare_combine(actual, expected):
-    """Require equality at each boundary when the operands are identical."""
+    """Require numeric equality at each boundary when the operands are identical.
+
+    Positive and negative zero compare equal; the bits are not compared.
+    """
     results = {}
     for name, reference in expected.items():
         value = actual[name]
@@ -151,9 +162,3 @@ def compare_combine(actual, expected):
                 "max_abs": float(np.abs(value - reference).max()),
             }
     return results
-
-
-def compare_routed_with_same_remote(actual, expected):
-    """Hold the BF16 CPU contribution fixed to isolate routed error propagation."""
-    local, remote = actual["local_output"], expected["remote_output"]
-    return compare_tensor("routed_output", bf16(local + remote), expected["routed_output"])

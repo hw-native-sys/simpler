@@ -15,13 +15,12 @@ from pathlib import Path
 import numpy as np
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import indexer, layer_math
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.expert_projection import down_rows, hidden_rows
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.experts import weights as fixture_weights
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.generated_inputs import generated
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, decode_fp8, mx_decode
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.quant import quantize
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import decode_fp8
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l20_c1_full.golden import make_inputs as source_inputs
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l25_c1_reuse.golden import evaluate as evaluate_l25
+
+from ...common.golden import remote_experts
 
 
 def make_inputs(case):
@@ -36,43 +35,17 @@ def make_inputs(case):
 
 
 def remote_expert_outputs(sample, result):
-    """Return unweighted BF16 rows in [token, expert 3–5, hidden] order."""
-    seed = sample.options.get("expert_seed", 41112)
-    hidden = mx_decode(*quantize(result["dispatch_input"], "ocp_e4m3"))
+    """Return unweighted BF16 rows of the remote experts in [token, expert 3–5, hidden] order.
 
-    def remote_weights(seed, slot, rank, part, n, k):
-        return fixture_weights(seed, slot + 3, rank, part, n, k, routed=True)
-
-    rows = []
-    for slot in range(3):
-        codes, scales = hidden_rows(seed, slot, hidden, remote_weights, projection_bf16=False)
-        rows.append(down_rows(seed, slot, codes, scales, remote_weights))
-    return np.stack(rows, axis=1)
-
-
-def combine(result, remote):
-    """Combine the six routed rows and shared output in the local token order."""
-    local = [
-        {token: row for (rank, token), row in zip(mapping, rows, strict=True) if rank == 0}
-        for mapping, rows in zip(result["mapping"], result["expert"], strict=True)
-    ]
-    weights = result["weights"]
-    routed = np.zeros((8, 5120), "f4")
-    for token, selected in enumerate(result["choices"]):
-        if set(selected) != set(range(6)) or np.any(weights[token] == 0):
-            raise ValueError("expected six distinct nonzero routes per token for the EP fixture")
-        experts = [local[slot][token] for slot in range(3)] + list(remote[token])
-        for choice, expert in enumerate(selected):
-            routed[token] += weights[token, choice] * experts[expert]
-    shared = np.stack([local[3][token] for token in range(len(weights))])
-    moe = bf16(bf16(routed) + shared)
-    coefficients = result["ffn_coeff"]
-    combination = coefficients[:, 8:].reshape(8, 4, 4)
-    z = result["post_z"]
-    mixed = z[:, 0, None, :] * combination[:, 0, :, None]
-    for stream in range(1, 4):
-        mixed += z[:, stream, None, :] * combination[:, stream, :, None]
-    return bf16(mixed + moe[:, None, :] * coefficients[:, 4:8, None]), coefficients[:, :4]
+    The rows follow the CPU path of cann-recipes-infer for the experts of the
+    other ranks, the kt-kernel model in golden/remote_experts.py. The same
+    rows are injected into the WSE simulation and weighted by the CPU combine
+    of the reference, so each layer evaluates them once.
+    """
+    hidden, choices, weights = result["dispatch_input"], result["choices"], result["weights"]
+    if any(set(row) != set(range(6)) for row in choices) or np.any(weights == 0):
+        raise ValueError("expected six distinct nonzero routes per token for the EP fixture")
+    return remote_experts.expert_outputs(hidden, choices, sample.options.get("expert_seed", 41112))
 
 
 def with_boundary(sample, x, pre_mix, incoming):
@@ -129,7 +102,8 @@ def evaluate_chain(inputs, *, actual_boundary=None):
             incoming = dict(pool=incoming["pool"], table=sample.attention["table"], ids=result["ids"])
         remote = remote_expert_outputs(sample, result)
         remote_outputs[layer] = remote
-        x, pre_mix = combine(result, remote)
+        tail = layer_math.recipes_moe_tail(sample, result, remote_outputs=remote)
+        x, pre_mix = tail["layer_output"], result["ffn_coeff"][:, :4]
         outputs["x"] = x_shards(x)
         outputs["pre_mix"] = np.broadcast_to(pre_mix, (80, 8, 4))
         expected.update({f"l{layer}_{name}": value for name, value in outputs.items()})

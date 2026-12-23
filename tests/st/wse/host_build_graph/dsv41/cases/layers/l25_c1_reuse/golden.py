@@ -17,26 +17,31 @@ from tempfile import NamedTemporaryFile
 
 import numpy as np
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math, remote_experts
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import (
     c1_reuse_attention,
-    read_bf16,
     rotate,
     update_window,
     window_qkv,
 )
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import hc_post, hc_pre_rms
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import (
+    RMS_NORM_EPS,
+    hc_post,
+    hc_pre,
+    hc_pre_rms,
+    recipes_rms_norm,
+)
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.gate import select_from_logits
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import evaluate_experts
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, mx_decode, rms_norm
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.projection import qa_projection, recipes_wo
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.projection import recipes_mx_dot, recipes_wo
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.quant import quantize
 from tests.st.wse.host_build_graph.dsv41.cases.ffn import golden as ffn_golden
 from tests.st.wse.host_build_graph.dsv41.cases.gate import golden as gate_golden
 from tests.st.wse.host_build_graph.dsv41.cases.gate import wse_views as gate_views
+from tests.st.wse.host_build_graph.dsv41.cases.layers.c1_inputs import expert_inputs, front_inputs
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l20_c1_full.golden import make_inputs as source_inputs
 from tests.st.wse.host_build_graph.dsv41.cases.layers.predecessors import bind_selection, private_window_and_cache
-
-from .remote_experts import remote_contribution
+from tests.st.wse.host_build_graph.dsv41.cases.layers.production_moe import reference_experts
 
 PRECISION_CHECK = "layer_precision"
 
@@ -47,71 +52,19 @@ def make_inputs(case):
 
     base, cache, incoming = private_window_and_cache(inp, layer=25, cache_layer=20)
     bind_selection(inp, base, cache, incoming, id_layer=24)
-
-    inp.ep_mx = gate_golden.quantize_round_up(inp.tensors["ep"].data)
+    # The input factory already quantized the rows that other ranks request
+    # with the round-up MX rule of production routing (``ep_mx``).
     return inp
-
-
-def _read_mx_weights(root, n, k, *, groups=()):
-    codes = np.fromfile(root / "w_nz.bin", "u1").reshape(*groups, n // 32, k, 32)
-    scales = np.fromfile(root / "w_scale.bin", "u1").reshape(*groups, k // 64, n, 2)
-    return (
-        codes.swapaxes(-1, -2).reshape(*groups, n, k),
-        scales.swapaxes(-2, -3).reshape(*groups, n, k // 32),
-    )
 
 
 def logical_inputs(sample):
     """Read the same logical operands as deployment, including live cache and selection."""
-    opts, incoming = sample.options, sample.incoming
-    (hidden, pre, fn, gamma, scale, base, wqa, wqa_scale), qr_gamma = sample.front
-    window = Path(opts.get("rotated_cache_by_layer", {}).get(str(opts["layer"]), opts["cache_capture"]))
-    native = Path(opts["native_root"])
-    ffn = native / "ffn-hc-950"
-    wo = Path(opts["capture_root"])
-
-    positions = np.full((len(hidden), 512), -1, dtype="<i4")
-    counts = np.asarray([len(row) for row in incoming["ids"]], dtype="<i4")
-    for dest, row in zip(positions, incoming["ids"], strict=True):
+    operands = front_inputs(sample)
+    positions = np.full((len(operands["hidden_states"]), 512), -1, dtype="<i4")
+    counts = np.asarray([len(row) for row in sample.incoming["ids"]], dtype="<i4")
+    for dest, row in zip(positions, sample.incoming["ids"]):
         dest[: len(row)] = row
-
-    operands = dict(
-        hidden_states=hidden,
-        pre_mix=pre,
-        hc_attn_fn=fn,
-        attn_gamma=gamma,
-        hc_attn_scale=scale,
-        hc_attn_base=base,
-        wqa=wqa,
-        wqa_scale=wqa_scale,
-        qr_gamma=qr_gamma,
-        kv_gamma=read_bf16(Path(opts["kv_norm"]) / "gamma.bin", 512),
-        hc_ffn_fn=np.fromfile(ffn / "fn.bin", "<f4").reshape(24, 4, 5120),
-        hc_ffn_scale=np.fromfile(ffn / "scales.bin", "<f4"),
-        hc_ffn_base=np.fromfile(ffn / "base.bin", "<f4"),
-        ffn_gamma=read_bf16(native / "norm-a3-D105/gamma.bin", 5120),
-        gate_weight=sample.gate[0],
-        gate_bias=sample.gate[1],
-        window=np.fromfile(window / "initial.bin", "u1").reshape(256, 544),
-        window_slots=np.fromfile(window / "slots.bin", "<u4"),
-        window_visible=sample.attention["visible"],
-        sink=sample.attention["sink"],
-        compressed_pool=incoming["pool"],
-        compressed_pages=incoming["table"],
-        selected_positions=positions,
-        selected_counts=counts,
-    )
-
-    for name in ("cos", "sin"):
-        angles = Path(opts["rotation"]) / f"{name}.bin"
-        operands[f"rope_{name}"] = np.fromfile(angles, "<f4").reshape(8, 64)[:, ::2]
-    for name, directory, n, k, groups in (
-        ("wqb", Path(opts["projection"]), 32768, 1280, ()),
-        ("wkv", Path(opts["kv_projection"]), 512, 5120, ()),
-        ("wo_a", wo / "D99", 1024, 4096, (8,)),
-        ("wo_b", wo / "D102", 5120, 8192, ()),
-    ):
-        operands[name], operands[f"{name}_scale"] = _read_mx_weights(directory, n, k, groups=groups)
+    operands.update(selected_positions=positions, selected_counts=counts)
     return operands
 
 
@@ -119,16 +72,27 @@ def reference_pre_dispatch(inputs):
     """Evaluate the logical observations through the input to MoE dispatch."""
     x = inputs
     residual = x["hidden_states"]
-    attn = hc_pre_rms(residual, x["pre_mix"], x["hc_attn_fn"], x["attn_gamma"], x["hc_attn_scale"], x["hc_attn_base"])
+    # Every normalisation of the layer takes the epsilon of the model's configuration.
+    attn = hc_pre_rms(
+        residual,
+        x["pre_mix"],
+        x["hc_attn_fn"],
+        x["attn_gamma"],
+        x["hc_attn_scale"],
+        x["hc_attn_base"],
+        norm_eps=RMS_NORM_EPS,
+    )
     codes, scales = quantize(attn["norm"], "ocp_e4m3")
-    qa = qa_projection(codes, scales, x["wqa"], x["wqa_scale"])
-    qr = rms_norm(qa, x["qr_gamma"])
+    qa = bf16(recipes_mx_dot(mx_decode(codes, scales), mx_decode(x["wqa"], x["wqa_scale"])))
+    qr = rms_norm(qa, x["qr_gamma"], eps=RMS_NORM_EPS)
 
     cos, sin = bf16(x["rope_cos"]), bf16(x["rope_sin"])
     qkv = window_qkv(qr, attn["norm"], x["wqb"], x["wqb_scale"], x["wkv"], x["wkv_scale"], cos, sin)
-    window = update_window(qkv["kv_sum"], x["kv_gamma"], cos, sin, x["window"], x["window_slots"], norm_eps=1e-6)
+    window = update_window(
+        qkv["kv_sum"], x["kv_gamma"], cos, sin, x["window"], x["window_slots"], norm_eps=RMS_NORM_EPS
+    )
 
-    positions = [row[:count] for row, count in zip(x["selected_positions"], x["selected_counts"], strict=True)]
+    positions = [row[:count] for row, count in zip(x["selected_positions"], x["selected_counts"])]
     fa = c1_reuse_attention(
         qkv["query"], window, x["window_visible"], x["sink"], x["compressed_pool"], x["compressed_pages"], positions
     )
@@ -137,10 +101,15 @@ def reference_pre_dispatch(inputs):
     attention = recipes_wo(wo_input, x["wo_a"], x["wo_a_scale"], x["wo_b"], x["wo_b_scale"])
     attn_residual = hc_post(attention, residual, attn["coefficients"])
 
-    ffn = hc_pre_rms(
-        attn_residual, attn["coefficients"][:, :4], x["hc_ffn_fn"], x["ffn_gamma"], x["hc_ffn_scale"], x["hc_ffn_base"]
+    ffn = hc_pre(
+        attn_residual,
+        attn["coefficients"][:, :4],
+        x["hc_ffn_fn"],
+        x["hc_ffn_scale"],
+        x["hc_ffn_base"],
+        norm_eps=RMS_NORM_EPS,
     )
-    hidden = ffn["norm"]
+    hidden = recipes_rms_norm(ffn["y"], x["ffn_gamma"], eps=RMS_NORM_EPS)
     selected, weights = select_from_logits(hidden @ x["gate_weight"].T, x["gate_bias"], upstream=True)
     return dict(
         attn_coefficients=attn["coefficients"],
@@ -160,72 +129,72 @@ def reference_pre_dispatch(inputs):
 
 
 def evaluate(inputs):
-    """Evaluate the resident multilayer path with its own Gate and FFN rules."""
-    prefix = reference_pre_dispatch(logical_inputs(inputs))
-    tail = evaluate_experts(inputs, prefix["dispatch_input"], prefix["selected"], prefix["weights"])
-    return dict(tail, window=prefix["window"], post_z=prefix["attn_residual"], ffn_coeff=prefix["ffn_coefficients"])
+    """Evaluate L25 for the resident chain, in the layout of layer_math.evaluate_recipes.
+
+    The three-layer case calls this and feeds the result to
+    layer_math.tail_outputs and layer_math.recipes_moe_tail. The values come
+    from the same reference as the L25 precision check and the L25 replay.
+    """
+    prefix, experts, dispatch = evaluate_device(inputs)
+    return dict(
+        expert=[experts[f"slot{slot}_output"] for slot in range(4)],
+        mapping=[list(map(tuple, result.rows)) for result in dispatch.slots],
+        choices=prefix["selected"],
+        weights=prefix["weights"],
+        window=prefix["window"],
+        post_z=prefix["attn_residual"],
+        ffn_coeff=prefix["ffn_coefficients"],
+        dispatch_input=prefix["dispatch_input"],
+    )
 
 
 def gate_inputs(inputs, prefix):
     return dict(local=prefix["dispatch_input"], external_mx=inputs.ep_mx, options=inputs.options)
 
 
-def expert_inputs(inputs):
-    return dict(options=dict(seed=inputs.options.get("expert_seed", 41112)), expert_weights=inputs.expert_weights)
+def expert_result(ids, weights, experts):
+    """The MoE operands of one dispatch, in the layout of layer_math.evaluate_recipes.
+
+    ``experts`` holds ``slot{slot}_rows`` and ``slot{slot}_output`` of the
+    four slots.
+    """
+    return dict(
+        choices=np.asarray(ids),
+        weights=np.asarray(weights),
+        mapping=[[(int(rank), int(token)) for rank, token in experts[f"slot{slot}_rows"]] for slot in range(4)],
+        expert=[experts[f"slot{slot}_output"] for slot in range(4)],
+    )
 
 
-def reference_experts(inputs, dispatch):
-    """Evaluate the four slots through the last device output."""
-    expert = expert_inputs(inputs)
-    outputs = {}
+def reference_post_dispatch(inputs, prefix, experts, *, remote_rows=None):
+    """Complete the layer reference after the experts, for one dispatch.
 
-    for slot, result in enumerate(dispatch.slots):
-        hq, hs, value = ffn_golden.expert_rows(expert, slot, result.codes, result.scales)
-        outputs.update(
-            {
-                f"slot{slot}_rows": result.rows,
-                f"slot{slot}_codes": result.codes,
-                f"slot{slot}_scales": result.scales,
-                f"slot{slot}_hidden_codes": hq,
-                f"slot{slot}_hidden_scales": hs,
-                f"slot{slot}_output": value,
-            }
-        )
-    return outputs
-
-
-def combine_experts(ids, weights, experts, remote):
-    """Combine BF16 expert rows using the single-card EP128 offload order."""
-    local_by_token = {}
-    for slot in range(3):
-        rows = experts[f"slot{slot}_rows"]
-        values = experts[f"slot{slot}_output"]
-        local_by_token.update(
-            {(slot, token): value for (rank, token), value in zip(rows, values, strict=True) if rank == 0}
-        )
-
-    # Local combine consumes FP32 routing weights and returns BF16 activations.
-    combined = np.zeros_like(remote)
-    for token, (route, weight) in enumerate(zip(ids, weights, strict=True)):
-        for slot, scale in zip(route, weight, strict=True):
-            value = local_by_token.get((slot, token))
-            if value is not None:
-                combined[token] += scale * value
-    local = bf16(combined)
-    routed = bf16(local + remote)
-
-    shared = np.empty_like(remote)
-    shared[experts["slot3_rows"][:, 1]] = experts["slot3_output"]
-    return dict(local_output=local, routed_output=routed, ffn_output=bf16(routed + shared))
-
-
-def reference_post_dispatch(inputs, prefix, experts):
-    """Complete the layer reference for the Recipes replay."""
+    ``prefix`` and ``experts`` must describe the same dispatch: the expert
+    rows are evaluated from ``dispatch_input``, ``selected`` and ``weights``
+    of ``prefix``. ``remote_rows`` are the unweighted rows of the experts of
+    the other ranks for that dispatch; they are evaluated when not given. The
+    combine is the one of ``layer_math.combine_experts`` and the final
+    ``hc_post`` produces the layer output.
+    """
     hidden, ids, weights = (prefix[key] for key in ("dispatch_input", "selected", "weights"))
-    remote = remote_contribution(hidden, ids, weights, expert_inputs(inputs)["options"]["seed"])
-    combined = combine_experts(ids, weights, experts, remote)
+    if remote_rows is None:
+        remote_rows = remote_experts.expert_outputs(hidden, ids, expert_inputs(inputs)["options"]["seed"])
+    combined = layer_math.combine_experts(expert_result(ids, weights, experts), remote_rows)
     output = hc_post(combined["ffn_output"], prefix["attn_residual"], prefix["ffn_coefficients"])
-    return dict(experts, **combined, remote_output=remote, layer_output=output)
+    return dict(experts, **combined, layer_output=output)
+
+
+def reference_from_dispatch(sample, observed, *, remote_rows=None):
+    """Evaluate the experts and the tail from the dispatch a replay observed.
+
+    Every expert row is evaluated again from the observed ``dispatch_input``,
+    ``selected`` and ``weights``, so the result and the observations share one
+    dispatch. The attention residual and the mHC coefficients are the observed
+    ones as well. ``remote_rows`` are the rows of that dispatch when the
+    replay already holds them.
+    """
+    dispatch = gate_golden.reference_dispatch(gate_inputs(sample, observed), observed["selected"], observed["weights"])
+    return reference_post_dispatch(sample, observed, reference_experts(sample, dispatch), remote_rows=remote_rows)
 
 
 def evaluate_device(sample, *, logical=None):

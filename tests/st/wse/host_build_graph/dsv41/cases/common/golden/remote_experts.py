@@ -7,13 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""kt-kernel MXFP4 expert arithmetic for the DSv4.1 remote (CPU-side) experts.
-
-kt-kernel keeps activations BF16-valued and only quantizes the weights: every product is exact in FP32,
-and a result is rounded to BF16 at kt's three storage points only -- the gate/up GEMM outputs, the SwiGLU
-output and the down output. Weight layout is the checkpoint layout: packed E2M1 nibbles (low nibble first)
-[N, K/2] with one E8M0 scale per 32 K elements [N, K/32].
-"""
+"""kt-kernel MXFP4 GEMV reference for DSv4.1 remote experts in decode batches."""
 
 import numpy as np
 
@@ -39,18 +33,49 @@ def dequant_fp4(packed, scales):
     return grouped.reshape(codes.shape).astype(np.float32)
 
 
-def silu(gate):
-    with np.errstate(over="ignore"):
-        return gate / (1 + np.exp(-gate))
+def _fma_f32(a, b, accumulator):
+    return (np.float64(a) * np.float64(b) + accumulator).astype(np.float32)
+
+
+def _silu(gate):
+    # kt-kernel operators/amx/la/amx.hpp, exp_avx512.
+    exponent = np.minimum(-gate, np.float32(88)) * np.float32(1.44269504089)
+    integral = np.rint(exponent)
+    fraction = exponent - integral
+    coefficients = np.array(
+        [1, 0.6931471805, 0.2402265069, 0.0555041087, 0.0096181291, 0.0013333558],
+        dtype=np.float32,
+    )
+    polynomial = np.full_like(fraction, coefficients[-1])
+    for coefficient in coefficients[-2::-1]:
+        polynomial = _fma_f32(polynomial, fraction, coefficient)
+    return gate / (np.float32(1) + np.ldexp(polynomial, integral.astype(np.int32)))
+
+
+def _gemv(x, weight):
+    # kt-kernel operators/amx/fp4-moe.hpp, fp4_mat_vec_kgroup.
+    # Each lane accumulates one pair from every MX32 group, then reduces
+    # across lanes in the order of _mm512_reduce_add_ps.
+    accumulators = np.zeros((len(x), len(weight), 16), dtype=np.float32)
+    for start in range(0, x.shape[-1], 32):
+        group = slice(start, start + 32)
+        products = x[:, None, group] * weight[None, :, group]
+        accumulators += products[..., ::2] + products[..., 1::2]
+
+    while accumulators.shape[-1] > 1:
+        half = accumulators.shape[-1] // 2
+        accumulators = accumulators[..., :half] + accumulators[..., half:]
+    return accumulators[..., 0]
 
 
 def expert_rows(x, w1, s1, w3, s3, w2, s2, limit=SWIGLU_LIMIT):
     """Rows of one expert for BF16-valued activations x [R, K] held in an FP32 container."""
-    gate, up = bf16(x @ dequant_fp4(w1, s1).T), bf16(x @ dequant_fp4(w3, s3).T)
+    gate = bf16(_gemv(x, dequant_fp4(w1, s1)))
+    up = bf16(_gemv(x, dequant_fp4(w3, s3)))
 
     gate, up = np.minimum(gate, limit), np.clip(up, -limit, limit)
-    hidden = bf16(silu(gate) * up)
-    return bf16(hidden @ dequant_fp4(w2, s2).T)
+    hidden = bf16(_silu(gate) * up)
+    return bf16(_gemv(hidden, dequant_fp4(w2, s2)))
 
 
 def checkpoint_weights(seed, expert):
@@ -71,15 +96,20 @@ def checkpoint_weights(seed, expert):
     return projections
 
 
-def remote_contribution(x, expert_ids, weights, seed):
-    """BF16 sum of weighted kt-kernel-style expert rows for IDs outside local slots 0–2."""
-    out = np.zeros_like(x)
-    for expert in np.unique(expert_ids):
-        if expert < 3:
-            continue
+def expert_outputs(x, expert_ids, seed):
+    """Unweighted rows of the remote experts, [token, expert - 3, hidden].
 
-        tokens, positions = np.nonzero(expert_ids == expert)
+    A token that is not routed to an expert keeps a zero row. The WSE
+    simulation injects the same rows into the combine stage.
+    """
+    rows = np.zeros((len(expert_ids), 3, x.shape[-1]), dtype=np.float32)
+    for expert in np.unique(expert_ids[expert_ids >= 3]):
+        tokens = np.flatnonzero((expert_ids == expert).any(axis=1))
         projections = checkpoint_weights(seed, int(expert))
-        rows = expert_rows(x[tokens], *projections["w1"], *projections["w3"], *projections["w2"])
-        np.add.at(out, tokens, weights[tokens, positions, None] * rows)
-    return bf16(out)
+        rows[tokens, expert - 3] = expert_rows(
+            x[tokens],
+            *projections["w1"],
+            *projections["w3"],
+            *projections["w2"],
+        )
+    return rows
