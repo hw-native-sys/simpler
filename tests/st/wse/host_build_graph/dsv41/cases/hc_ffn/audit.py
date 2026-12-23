@@ -37,10 +37,10 @@ def audit(binding, calls, records=None):
             tags = [t["tag"] for t in record["tensors"]]
             scalars = record["scalars"]
         assert scalars[:5] == [child, *devices] and len(scalars) == 86
-        assert tags == [T.INOUT.value] * 20 + [T.INPUT.value] * 60
+        assert tags == [T.INOUT.value] * 40 + [T.INPUT.value] * 60
         block = 0
         for rank, word in enumerate(scalars[6:]):
-            assert word >> 32 == binding["offsets"][rank]
+            assert word >> 32 == binding["workspace"][binding["placement"][rank]].offset
             owner, core = divmod(word & 255, 30)
             assert (owner, core) == binding["placement"][rank]
             if owner != child:
@@ -53,7 +53,9 @@ def audit(binding, calls, records=None):
             assert frame.allocation == reserved.allocation and frame.offset == 0 and frame.owner == executing
             assert frame.dtype == DT.UINT8.value and frame.strides == (1,)
             assert frame.nbytes == binding["frame_bytes"]
-            landing = L.WORKSPACE + 1024  # Statistics precede the three activation slots.
+            workspace = fields[20 + block]
+            assert workspace == ledger.resolve(binding["workspace"][owner, core].tensor)
+            landing = workspace.offset + 64 + 1024  # Statistics precede the three activation slots.
             host = frame.nbytes
             for i, (name, size, shape, strides, dtype) in enumerate(
                 (
@@ -62,7 +64,7 @@ def audit(binding, calls, records=None):
                     ("coeff", 768, (8, 24), (24, 1), DT.FLOAT32),
                 )
             ):
-                source = fields[20 + 3 * block + i]
+                source = fields[40 + 3 * block + i]
                 assert (source.nbytes, source.shape, source.strides, source.dtype) == (
                     size,
                     shape,
@@ -79,16 +81,17 @@ def audit(binding, calls, records=None):
                     sync = Transfer("exchange::gather_input", (source.owner, executing), (rank,), size)
                     accesses.append(Access(name, rank, executing, source, "TLOAD", "read", sync))
                     traffic[name] += size
-                    source = replace(source, owner=executing, allocation=frame.allocation, offset=landing)
+                    source = replace(source, owner=executing, allocation=workspace.allocation, offset=landing)
                 landing += size
                 accesses.append(Access(name, rank, executing, source, "scalar" if i == 2 else "TLOAD", "read"))
-            assert landing <= frame.nbytes and host == reserved.nbytes
+            assert landing <= workspace.offset + workspace.nbytes and host == reserved.nbytes
+            stats = replace(workspace, offset=workspace.offset + 64, nbytes=1024, shape=(1024,))
+            accesses.append(Access("statistics", rank, executing, stats, "TSTORE", "write"))
             for name, offset, size, instruction, direction in (
                 ("fn", L.FN, 32768, "TLOAD", "read"),
                 ("scale", L.SCALE, 12, "scalar", "read"),
                 ("bias", L.BIAS, 96, "scalar", "read"),
                 ("gamma", L.GAMMA, 128, "TLOAD", "read"),
-                ("statistics", L.WORKSPACE, 1024, "TSTORE", "write"),
                 ("post_z", L.Z, 4096, "TSTORE", "write"),
                 ("xffn", L.NORM, 1024, "TSTORE", "write"),
                 ("ffn_coeff", L.FFN_COEFF, 768, "TSTORE", "write"),

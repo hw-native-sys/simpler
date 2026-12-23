@@ -22,22 +22,39 @@ struct Placement {
     auto key() const { return std::tie(device, core); }
 };
 
-// The frame is a contiguous UINT8 view in this Device's application SRAM.
+// Both operands must be contiguous, disjoint views of the executing Core's SRAM.
 inline uint32_t frame_offset(
-    uint64_t window, uint64_t capacity, uint64_t address, uint64_t size, uint32_t required, uint32_t alignment,
-    uint32_t io_bytes
+    uint64_t window, uint64_t capacity, uint64_t address, uint64_t size, uint32_t required, uint32_t alignment
 ) {
-    if (size < required) {
-        const auto available = size > io_bytes ? size - io_bytes : 0;
+    if (size < required)
         throw std::invalid_argument(
-            "Operator workspace too small: required " + std::to_string(required - io_bytes) + " bytes, available " +
-            std::to_string(available) + " bytes"
+            "Operator workspace too small: required " + std::to_string(required) + " bytes, available " +
+            std::to_string(size) + " bytes"
         );
-    }
     if (!alignment || address < window || size > capacity || address - window > capacity - size ||
         address - window > UINT32_MAX - required || address % alignment || (address - window) % alignment)
         throw std::invalid_argument("Invalid collective frame extent or alignment");
     return static_cast<uint32_t>(address - window);
+}
+
+template <class Window, class Tensor>
+inline uint32_t workspace_offset(
+    const Window &window, const Tensor &io, const Tensor &workspace, unsigned io_bytes, unsigned required,
+    unsigned alignment
+) {
+    auto offset = [&](const Tensor &t, unsigned bytes) {
+        const auto address = t.buffer.addr + t.start_offset;
+        if (address < t.buffer.addr || !t.is_contiguous || t.dtype != decltype(t.dtype)::UINT8 ||
+            t.address_space != decltype(t.address_space)::DEVICE)
+            throw std::invalid_argument("Invalid operator SRAM tensor");
+        return frame_offset(window.base, window.bytes, address, t.nbytes(), bytes, alignment);
+    };
+    if (io.nbytes() != io_bytes) throw std::invalid_argument("Invalid operator I/O size");
+    const auto input = offset(io, io_bytes);
+    const auto start = offset(workspace, required);
+    if (start < uint64_t(input) + io_bytes && input < uint64_t(start) + workspace.nbytes())
+        throw std::invalid_argument("Operator workspace overlaps I/O");
+    return start;
 }
 
 // Parent membership is canonicalized in define_group. WO selects eight of
@@ -53,14 +70,14 @@ inline void prepare_tables(
         std::array<wse::CollectiveBuffer, Ranks> buffers;
     };
     static_assert(sizeof(Table) == Ranks * (sizeof(uint32_t) + sizeof(wse::CollectiveBuffer)));
-    if (ready_offset >= required || table_offset > ready_offset || sizeof(Table) * Lanes > ready_offset - table_offset)
+    if (ready_offset >= table_offset || table_offset > required || sizeof(Table) * Lanes > required - table_offset)
         throw std::invalid_argument("Invalid collective table extent");
     for (size_t first = 0; first < N; first += Ranks) {
         std::array<Table, Lanes> tables;
         bool built = false;
         for (size_t owner = first; owner < first + Ranks; ++owner) {
             auto *frame = frames[owner];
-            // Only local frames are mapped here. A new deployment zeroes its workspace.
+            // Only local frames are mapped here. A new deployment resets the first byte.
             if (!frame || frame[ready_offset]) continue;
             if (!built) {
                 for (size_t rank = 0; rank < Ranks; ++rank) {
@@ -81,6 +98,7 @@ inline void prepare_tables(
                 }
                 built = true;
             }
+            std::memset(frame, 0, required);
             std::memcpy(frame + table_offset, tables.data(), sizeof(tables));
             frame[ready_offset] = 1;
         }

@@ -46,9 +46,9 @@ def audit(binding, calls, records=None):
         assert scalars[7] >> 17 == 0 and scalars[7] & 0xFFFF == binding["remote"][child]
         if scalars[7] >> 16:
             assert roots == 16 and not any(binding["remote"])
-        assert roots == len(binding["attention"]) and len(fields) == 32 + roots
-        assert tags == [TensorArgType.INOUT.value] * 16 + [TensorArgType.INPUT.value] * (16 + roots)
-        assert fields[32:] == [ledger.resolve(v.tensor) for v in binding["attention"]]
+        assert roots == len(binding["attention"]) and len(fields) == 48 + roots
+        assert tags == [TensorArgType.INOUT.value] * 32 + [TensorArgType.INPUT.value] * (16 + roots)
+        assert fields[48:] == [ledger.resolve(v.tensor) for v in binding["attention"]]
         for block in range(16):
             rank = block // 8 * 32 + child * 8 + block % 8
             word = scalars[8 + 3 * child + block // 12]
@@ -60,7 +60,9 @@ def audit(binding, calls, records=None):
             assert arena.allocation == binding["windows"][child][block].identity
             heads = _field(arena, 0, 8192, DataType.BFLOAT16, (8, 512), (512, 1))
             accesses.append(Access("heads", rank, executing, heads, "TLOAD", "read"))
-            packet = _field(arena, L.WORKSPACE, 4224, DataType.UINT8, (4224,), (1,))
+            workspace = fields[16 + block]
+            assert workspace == ledger.resolve(binding["workspace"][child, core].tensor)
+            packet = _field(workspace, 64, 4224, DataType.UINT8, (4224,), (1,))
             accesses.append(Access("packet", rank, executing, packet, "TSTORE", "write"))
 
             def transfer(name, source, size, order, primitive="exchange::gather_rows"):
@@ -69,17 +71,17 @@ def audit(binding, calls, records=None):
                 accesses.append(Access(name, rank, executing, source, "TLOAD", "read", sync))
                 traffic[name] += size
 
-            rotation = fields[16 + block]
+            rotation = fields[32 + block]
             assert rotation == ledger.resolve(binding["rotation"][child][block].tensor)
             assert rotation.shape == (8, 32, 2) and rotation.dtype == DataType.FLOAT32.value
             if scalars[7] & (1 << block):
                 transfer("rotation", rotation, 2048, (rank,), "exchange::gather_input")
-                rotation = _field(arena, L.WORKSPACE + 4224, 2048, DataType.FLOAT32, (8, 32, 2), (64, 2, 1))
+                rotation = _field(workspace, 64 + 4224, 2048, DataType.FLOAT32, (8, 32, 2), (64, 2, 1))
             accesses.append(Access("rotation", rank, executing, rotation, "TLOAD", "read"))
             if roots:
                 order = tuple(range(rank // 32, 16, 2))
                 for root in order:
-                    source = fields[32 + (root if roots == 16 else 0)]
+                    source = fields[48 + (root if roots == 16 else 0)]
                     start = (0 if roots == 16 else root * 32768) + (rank % 32) * 1024
                     transfer(
                         "attention", _field(source, start, 1024, DataType.BFLOAT16, (1, 512), (512, 1)), 1024, order
@@ -88,7 +90,7 @@ def audit(binding, calls, records=None):
             for index in order:
                 transfer(
                     "packet",
-                    _field(fields[index], L.WORKSPACE, 4224, DataType.UINT8, (4224,), (1,)),
+                    _field(fields[16 + index], 64, 4224, DataType.UINT8, (4224,), (1,)),
                     4224,
                     order,
                     "wse::allgather",

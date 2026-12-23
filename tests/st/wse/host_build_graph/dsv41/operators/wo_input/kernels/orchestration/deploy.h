@@ -33,7 +33,7 @@ inline void deploy(const ChipTaskArgs &args) {
         throw std::invalid_argument("invalid WO input Device, Group or transfer plan");
     if (attention_count != 0 && attention_count != 1 && attention_count != 16)
         throw std::invalid_argument("WO input attention requires local heads, a complete source or 16 roots");
-    if (args.tensor_count() != static_cast<int>(32 + attention_count)) throw std::invalid_argument("WO input ABI");
+    if (args.tensor_count() != static_cast<int>(48 + attention_count)) throw std::invalid_argument("WO input ABI");
     const CoreList local(args, 8 + child * CoreListWords);
     std::vector<wse::GroupEndpoint> members;
     for (unsigned device = 0; device < 4; ++device) {
@@ -46,7 +46,7 @@ inline void deploy(const ChipTaskArgs &args) {
     orchestration::define_group(collect, members, true);
     constexpr unsigned count = 16;
     std::array<CoreTaskArgs, count> blocks;
-    std::array<std::array<Tensor, 10>, count> views;
+    std::array<std::array<Tensor, 11>, count> views;
     std::array<orchestration::Placement, count> placement{};
     std::array<uint8_t *, count> frames{};
     WseLaunchSpec launch;
@@ -56,41 +56,37 @@ inline void deploy(const ChipTaskArgs &args) {
         const unsigned rank = (block / 8) * 32 + child * 8 + block % 8;
         auto &v = views[block];
         v[0] = args.tensor(block).ref();
-        const auto &frame = v[0];
+        v[1] = args.tensor(16 + block).ref();
         const auto core = local.core_at(block);
         const auto window = rt_wse_local_sram(core);
-        const auto address = frame.buffer.addr + frame.start_offset;
-        if (frame.dtype != DataType::UINT8 || !frame.is_contiguous || frame.address_space != AddressSpace::DEVICE ||
-            address < frame.buffer.addr)
-            throw std::invalid_argument("WO input frame");
-        const auto offset = orchestration::frame_offset(
-            window.base, window.bytes, address, frame.nbytes(), layout::REQUIRED, layout::ALIGNMENT, layout::WORKSPACE
-        );
+        const auto offset =
+            orchestration::workspace_offset(window, v[0], v[1], layout::IO_BYTES, layout::REQUIRED, layout::ALIGNMENT);
         placement[block] = {rt_wse_device_id(), core, offset};
-        frames[block] = reinterpret_cast<uint8_t *>(address);
-        v[1] = args.tensor(16 + block).ref();
+        frames[block] = reinterpret_cast<uint8_t *>(window.base + offset);
+        v[2] = args.tensor(32 + block).ref();
         for (unsigned source = 0; source < 8; ++source) {
             const unsigned root = 2 * source + rank / 32;
             if (attention_count) {
-                auto root_view = args.tensor(32 + (attention_count == 1 ? 0 : root)).ref();
+                auto root_view = args.tensor(48 + (attention_count == 1 ? 0 : root)).ref();
                 if (attention_count == 1) {
                     const uint32_t shape[] = {32, 512};
                     root_view = root_view.slice(0, root, root + 1).reshape(shape, 2, true);
                 }
-                v[2 + source] = root_view.slice(0, rank % 32, rank % 32 + 1, 1, true);
+                v[3 + source] = root_view.slice(0, rank % 32, rank % 32 + 1, 1, true);
             } else {
                 const uint32_t shape[] = {1, 512};
                 const auto row = v[0].buffer.addr + v[0].start_offset + layout::HEADS + 1024 * source;
-                v[2 + source] = simpler::hbg::make_tensor_external(
+                v[3 + source] = simpler::hbg::make_tensor_external(
                     reinterpret_cast<void *>(row), shape, 2, DataType::BFLOAT16, true, v[0].version, v[0].address_space
                 );
-                v[2 + source].owner_task_id = v[0].owner_task_id;
+                v[3 + source].owner_task_id = v[0].owner_task_id;
             }
         }
         for (auto &view : v)
             view.manual_dep = true;
         blocks[block].add_inout(v[0]);
-        for (unsigned field = 1; field < v.size(); ++field)
+        blocks[block].add_inout(v[1]);
+        for (unsigned field = 2; field < v.size(); ++field)
             blocks[block].add_input(v[field]);
         blocks[block].add_scalar(collect);
         blocks[block].add_scalar(((remote_rotation >> block) & 1) | (attention_count ? 2 : 0));

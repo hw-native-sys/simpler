@@ -59,6 +59,12 @@ class FixedDeviceMemory:
         """
         return self._worker._alloc_fixed_local(self._worker_id, cores, deviceid, shape, dtype)
 
+    def alloc_remaining_local(self, cores) -> tuple[FixedMemoryAddress, ...]:
+        """Reserve the largest contiguous aligned free range on each local Core."""
+        from .task_interface import DataType  # noqa: PLC0415
+
+        return self._worker._alloc_fixed_local(self._worker_id, cores, None, (1,), DataType.UINT8, remaining=True)
+
     def free_local(self, addresses) -> None:
         """Revoke complete allocations after every referencing run has retired."""
         self._worker._free_fixed_local(self._worker_id, addresses)

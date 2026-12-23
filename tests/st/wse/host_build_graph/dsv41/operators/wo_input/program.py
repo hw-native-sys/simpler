@@ -18,7 +18,7 @@ from simpler.wse import SramOperand
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common.deployment import CORE_LIST_WORDS, pack_core_list
+from ...common.deployment import CORE_LIST_WORDS, allocate_workspaces, pack_core_list
 from ...common.host_binding import encode_bf16, preparation
 from ...common.rotation import RotationReplica
 from ...common.tensor_transfer import Endpoint
@@ -31,7 +31,7 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     return CoreCallable.build(
-        signature=[D.INOUT] + [D.IN] * 9 + [D.SCALAR] * 2,
+        signature=[D.INOUT] * 2 + [D.IN] * 9 + [D.SCALAR] * 2,
         binary=compiler.compile_incore(
             str(Path(__file__).parent / "kernels/incore/kernel.cpp"),
             core_type="",
@@ -45,7 +45,7 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
 def signature(*, attention_count=0):
     if attention_count not in (0, 1, 16):
         raise ValueError("expected local heads, a complete tensor or sixteen attention roots")
-    return [D.INOUT] * 16 + [D.IN] * (16 + attention_count) + [D.SCALAR] * (8 + 4 * CORE_LIST_WORDS)
+    return [D.INOUT] * 32 + [D.IN] * (16 + attention_count) + [D.SCALAR] * (8 + 4 * CORE_LIST_WORDS)
 
 
 def build(platform="wsesim", *, build_dir=None, pto_isa_root=None, attention_count=0):
@@ -96,7 +96,7 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, batch=No
             value = _encode(rotation, "rotation")
             coefficients = value if isinstance(value, bytes) else None
             replicas = value if isinstance(value, tuple) else ()
-        return binder.prepare(
+        stage = binder.prepare(
             active,
             device_ids=tuple(device_ids),
             placement=placement,
@@ -105,6 +105,9 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, batch=No
             replicas=replicas,
             coefficients=coefficients,
         )
+        if batch is None:
+            allocate_workspaces(active, stage)
+        return stage
 
 
 def arguments(binding, *, group_id, local_packets=False):
@@ -119,6 +122,8 @@ def arguments(binding, *, group_id, local_packets=False):
         args = TaskArgs()
         for address in row:
             args.add_tensor(address.tensor((binding["frame_bytes"],), DataType.UINT8), TensorArgType.INOUT)
+        for core in binding["cores"][child][: len(row)]:
+            args.add_tensor(binding["workspace"][child, core].tensor, TensorArgType.INOUT)
         for source in (*binding["rotation"][child], *binding["attention"]):
             args.add_tensor(source.tensor, TensorArgType.INPUT)
         transfers = binding["remote"][child] | (int(local_packets) << 16)

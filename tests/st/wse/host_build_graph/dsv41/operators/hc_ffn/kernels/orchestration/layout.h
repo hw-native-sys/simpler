@@ -17,9 +17,9 @@ constexpr unsigned GAMMA = 32960;
 constexpr unsigned Z = 33088;
 constexpr unsigned FFN_COEFF = Z + 4096;
 constexpr unsigned NORM = FFN_COEFF + 768;
-constexpr unsigned WORKSPACE = NORM + 1024;
+constexpr unsigned IO_BYTES = NORM + 1024;
 
-constexpr unsigned STATISTICS = WORKSPACE;
+constexpr unsigned STATISTICS = 64;  // The first cache line holds the deployment marker.
 constexpr unsigned ACTIVATION_BYTES[] = {4096, 1024, 768};
 constexpr unsigned RESIDUAL = STATISTICS + 1024;
 constexpr unsigned ATTENTION = RESIDUAL + ACTIVATION_BYTES[0];
@@ -40,8 +40,9 @@ constexpr unsigned SCRATCH = TOTAL + LANES * PAYLOAD;
 constexpr unsigned SCRATCH_STRIDE = (REQ.scratch_bytes + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
 constexpr unsigned NOTIFY = SCRATCH + LANES * SCRATCH_STRIDE;
 constexpr unsigned COUNTERS = REQ.counter_count;
-constexpr unsigned READY = NOTIFY + wse::collective_counter_bytes(LANES * COUNTERS);
-constexpr unsigned REQUIRED = (READY + 1 + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+constexpr unsigned READY = 0;
+constexpr unsigned END = NOTIFY + wse::collective_counter_bytes(LANES * COUNTERS);
+constexpr unsigned REQUIRED = (END + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
 static_assert(ALIGNMENT % REQ.alignment == 0 && SCRATCH % ALIGNMENT == 0 && PAYLOAD % ALIGNMENT == 0);
 
 constexpr wse::CollectiveBuffer buffer(uint32_t base, unsigned pe) {

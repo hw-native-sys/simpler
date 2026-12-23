@@ -20,7 +20,6 @@ from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 
-from ...common.host_binding import tensor_endpoint
 from ...common.tensor_transfer import Endpoint
 from ...operators.hc_ffn import program
 from ...operators.hc_ffn.kernels.orchestration import layout as L
@@ -108,15 +107,8 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
                             np.testing.assert_array_equal(value, prior[name])
                     prior = current
             replicas = []
-            for (child, core), tensor in zip(deployment["placement"], deployment["rank_frames"], strict=True):
-                frame = tensor_endpoint(
-                    tensor,
-                    worker.device_memory(worker_id=child),
-                    child=child,
-                    core=core,
-                    device_id=device_ids[child],
-                )
-                replicas.append(_read(worker, frame.address + L.WORKSPACE, 1024))
+            for slot in deployment["placement"]:
+                replicas.append(_read(worker, deployment["workspace"][slot].address + 64, 1024))
             assert all(value == replicas[0] for value in replicas)
             assert deployment["placement"] == tuple((owner % 4, owner // 4) for owner in owners)
             return current, deployment

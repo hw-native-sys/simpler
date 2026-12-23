@@ -22,7 +22,7 @@ the result. Each Device launches 16 Blocks.
 
 Each active Core reserves 41,984 bytes for input heads and final outputs.
 A rotation table supplied by the Host takes another 2,048 bytes.
-The 1 MiB workspace uses 40,448 bytes for the packed head (4,224 bytes),
+The workspace uses 40,512 bytes for a 64-byte header, the packed head (4,224 bytes),
 a remote rotation copy (2,048 bytes), the AllGather result (33,792 bytes),
 the C++ rank table (288 bytes), notification state, the ready flag and padding.
 

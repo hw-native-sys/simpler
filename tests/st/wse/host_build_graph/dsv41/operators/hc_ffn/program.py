@@ -17,6 +17,7 @@ from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
+from ...common.deployment import allocate_workspaces
 from ...common.host_binding import preparation
 from ...common.tensor_transfer import Endpoint
 from .kernels.orchestration.deploy import prepare as prepare_binding
@@ -34,7 +35,7 @@ class Program:
     def register(self, worker):
         return worker.register(
             ChipCallable.build(
-                signature=[D.INOUT] * 20 + [D.IN] * 60 + [D.SCALAR] * 86,
+                signature=[D.INOUT] * 40 + [D.IN] * 60 + [D.SCALAR] * 86,
                 func_name="aicpu_orchestration_entry",
                 config_name="aicpu_orchestration_config",
                 binary=self.orchestration,
@@ -48,7 +49,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
     root = Path(__file__).parent / "kernels"
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     core = CoreCallable.build(
-        signature=[D.INOUT] + [D.IN] * 3 + [D.SCALAR] * 3,
+        signature=[D.INOUT] * 2 + [D.IN] * 3 + [D.SCALAR] * 3,
         binary=compiler.compile_incore(
             str(root / "incore/kernel.cpp"),
             core_type="",
@@ -131,9 +132,12 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), owners=None, placement=N
 
         values["attention"] = wo.output_bindings(worker, projection)["attention_out"]
     with preparation(worker, batch, projection) as active:
-        return prepare_binding(
+        stage = prepare_binding(
             active, encode(values), device_ids=device_ids, owners=owners, placement=placement, pending=batch is not None
         )
+        if batch is None:
+            allocate_workspaces(active, stage)
+        return stage
 
 
 def arguments(binding, child, *, group_id):
@@ -146,12 +150,15 @@ def arguments(binding, child, *, group_id):
     blocks = [binding["blocks"][r] for r in binding["ranks"][child]]
     for block in blocks:
         args.add_tensor(block[0], T.INOUT)
+    for core in binding["cores"][child]:
+        args.add_tensor(binding["workspace"][child, core].tensor, T.INOUT)
     for block in blocks:
         for source in block[1:]:
             args.add_tensor(source, T.INPUT)
     for value in (child, *binding["device_ids"], group_id):
         args.add_scalar(value)
-    for owner, mask, offset in zip(binding["owners"], binding["masks"], binding["offsets"], strict=True):
+    for owner, mask, slot in zip(binding["owners"], binding["masks"], binding["placement"], strict=True):
+        offset = binding["workspace"][slot].offset
         args.add_scalar(owner | (mask << 8) | (offset << 32))
     return args
 

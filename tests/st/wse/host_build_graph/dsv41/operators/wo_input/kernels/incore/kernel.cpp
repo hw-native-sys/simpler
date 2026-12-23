@@ -64,26 +64,27 @@ extern "C" void kernel_entry(int64_t *args) {
         const auto &t = *reinterpret_cast<const Tensor *>(args[index]);
         return reinterpret_cast<uint8_t *>(t.buffer.addr) + t.start_offset * get_element_size(t.dtype);
     };
-    auto *arena = bytes(0);
+    auto *io = bytes(0);
+    auto *arena = bytes(1);
     const unsigned pe = get_pe_id();
-    auto group = wse::init_group(args, args[10]);
+    auto group = wse::init_group(args, args[11]);
     auto block = wse::init_block_group(args);
     pipe_sync();
     group.sync();
     auto head = [&](unsigned token, uint64_t) {
-        return bytes(2 + token);
+        return bytes(3 + token);
     };
-    const unsigned transfers = args[11];
-    if (transfers & 2) exchange::gather_rows(pe, 1, 8, exchange::UniformColumns{1024}, head, arena + layout::HEADS);
-    auto *rotation = bytes(1);
+    const unsigned transfers = args[12];
+    if (transfers & 2) exchange::gather_rows(pe, 1, 8, exchange::UniformColumns{1024}, head, io + layout::HEADS);
+    auto *rotation = bytes(2);
     if (transfers & 1) {
-        exchange::gather_input(pe, *reinterpret_cast<const Tensor *>(args[1]), arena + layout::ROTATION, 2048);
+        exchange::gather_input(pe, *reinterpret_cast<const Tensor *>(args[2]), arena + layout::ROTATION, 2048);
         rotation = arena + layout::ROTATION;
     }
     pipe_sync();
     block.sync();
     auto local_head = [&](unsigned token) {
-        return reinterpret_cast<Bf16 *>((transfers & 2) ? arena + layout::HEADS + token * 1024 : bytes(2 + token));
+        return reinterpret_cast<Bf16 *>((transfers & 2) ? io + layout::HEADS + token * 1024 : bytes(3 + token));
     };
     pack_wo_head(pe, local_head, reinterpret_cast<float *>(rotation), arena + layout::PACKET);
     pipe_sync();
@@ -96,6 +97,6 @@ extern "C" void kernel_entry(int64_t *args) {
         wse::allgather(args, wse::GroupRanks<layout::RANKS>{group, *ranks, first}, *buffers, layout::PAYLOAD);
     }
     block.sync();
-    unpack_wo_heads(pe, arena + layout::GATHERED, arena + layout::CODES, arena + layout::SCALES);
+    unpack_wo_heads(pe, arena + layout::GATHERED, io + layout::CODES, io + layout::SCALES);
     pipe_sync();
 }

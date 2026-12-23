@@ -68,8 +68,7 @@ def _initialize(initial, address, slot, device, rank, inputs, resident):
     ):
         initial.write(region(start, len(payload)), payload)
 
-    batch.output(region(L.Z, L.WORKSPACE - L.Z))
-    batch.workspace(region(L.WORKSPACE, L.OPERATOR_WORKSPACE_BYTES), data=0)
+    batch.output(region(L.Z, L.FRAME_BYTES - L.Z))
     arena = region(0, L.FRAME_BYTES)
     if arena.device != device:
         raise ValueError("HC destination Device mapping differs from Worker")
@@ -118,11 +117,6 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
     initial = FrameInputs(batch)
     by_child = tuple(map(iter, windows))
     addresses = tuple(next(by_child[child]) for child, _ in slots)
-    # The Device processes map the same physical SRAM at different virtual addresses.
-    offsets = tuple(
-        address.base - memories[child].get_base_addr(coreid=core).base
-        for (child, core), address in zip(slots, addresses, strict=True)
-    )
     plans = [
         _initialize(initial, address, slot, device_ids[slot[0]], rank, inputs, resident)
         for rank, (address, slot) in enumerate(zip(addresses, slots, strict=True))
@@ -147,7 +141,7 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
         sources=tuple(view.tensor for views in resident.values() for view in views),
         device_ids=tuple(device_ids),
         masks=tuple(masks),
-        offsets=offsets,
+        workspace_cores=slots,
         ranks=ranks,
         blocks=blocks,
         rank_frames=frames,

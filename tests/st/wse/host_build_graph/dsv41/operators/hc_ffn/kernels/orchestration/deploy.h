@@ -17,10 +17,10 @@
 #include "../../../../common/orchestration/collective_plan.h"
 namespace dsv41::hc_ffn {
 #include "layout.h"
-inline constexpr unsigned Tensors = 20 + 60, Scalars = 6 + 80;
+inline constexpr unsigned Tensors = 40 + 60, Scalars = 6 + 80;
 
 // Low bits encode the owner and three inbound transfers. High 32 bits
-// carry the physical frame offset relative to the owner's SRAM window.
+// carry the workspace offset relative to the owner's SRAM window.
 inline void deploy(const ChipTaskArgs &args) {
     if (args.tensor_count() != Tensors || args.scalar_count() != Scalars) throw std::invalid_argument("HC FFN ABI");
     const unsigned child = args.scalar<unsigned>(0), id = args.scalar<unsigned>(5);
@@ -58,9 +58,13 @@ inline void deploy(const ChipTaskArgs &args) {
         frame = args.tensor(slot).ref();
         frame.manual_dep = true;
         block.add_inout(frame);
+        auto &workspace = views[20 + slot];
+        workspace = args.tensor(20 + slot).ref();
+        workspace.manual_dep = true;
+        block.add_inout(workspace);
 
         for (unsigned field = 0; field < 3; ++field) {
-            const auto index = 20 + 3 * slot + field;
+            const auto index = 40 + 3 * slot + field;
             auto &source = views[index];
             source = args.tensor(index).ref();
             if (!source.is_contiguous || source.nbytes() != layout::ACTIVATION_BYTES[field] ||
@@ -69,16 +73,12 @@ inline void deploy(const ChipTaskArgs &args) {
             source.manual_dep = true;
             block.add_input(source);
         }
-        if (frame.dtype != DataType::UINT8 || !frame.is_contiguous || frame.address_space != AddressSpace::DEVICE)
-            throw std::invalid_argument("HC frame");
         const auto window = rt_wse_local_sram(owner % 30);
-        const auto address = frame.buffer.addr + frame.start_offset;
-        if (address < frame.buffer.addr || orchestration::frame_offset(
-                                               window.base, window.bytes, address, frame.nbytes(), layout::REQUIRED,
-                                               layout::ALIGNMENT, layout::WORKSPACE
-                                           ) != offset)
-            throw std::invalid_argument("HC frame placement");
-        frames[rank] = reinterpret_cast<uint8_t *>(address);
+        if (orchestration::workspace_offset(
+                window, frame, workspace, layout::IO_BYTES, layout::REQUIRED, layout::ALIGNMENT
+            ) != offset)
+            throw std::invalid_argument("HC workspace placement");
+        frames[rank] = reinterpret_cast<uint8_t *>(window.base + offset);
         block.add_scalar(rank, id, mask);
         launch.placement.emplace_back(owner % 30);
         launch.block_args.push_back(&block);
