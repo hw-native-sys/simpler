@@ -650,10 +650,12 @@ tries local IDLE placements before PENDING placements and considers MIX first in
 each phase. PMU disables PENDING placement.
 
 Each scheduler publishes a three-bit `IdleCoreHint` for idle AICs, idle AIVs and fully idle
-clusters (MIX). It samples its own tracker at core assignment, after a dispatch batch and
-when a completion batch releases cores. A matching peer hint can defer local PENDING
-placement so an idle peer can pick up the work. The sample can be stale. It grants no
-ownership and is never used for deadlines or the synchronized capacity check in a drain.
+clusters (MIX). It samples its own tracker at core assignment, after a dispatch batch that can
+occupy idle cores (IDLE placement or any MIX batch, including MIX PENDING) and when a completion
+batch releases cores. Pure AIC/AIV PENDING placements leave idle bits unchanged and skip the
+update. A matching peer hint can defer local PENDING placement so an idle peer can pick up the
+work. The sample can be stale. It grants no ownership and is never used for deadlines or the
+synchronized capacity check in a drain.
 
 #### Queues
 

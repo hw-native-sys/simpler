@@ -24,7 +24,9 @@ class IdleDeadlines {
 public:
     void reset() { state_.store(0, std::memory_order_relaxed); }
 
-    void withdraw(int32_t owner) { state_.fetch_and(kReports & ~(1U << owner), std::memory_order_acq_rel); }
+    __attribute__((noinline)) void withdraw(int32_t owner) {
+        state_.fetch_and(kReports & ~(1U << owner), std::memory_order_acq_rel);
+    }
 
     IdleDecision observe(int32_t owner, int32_t schedulers) {
         const uint32_t bit = 1U << owner;
