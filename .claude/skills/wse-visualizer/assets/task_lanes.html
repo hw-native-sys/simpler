@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>WSE</title>
+    <style>
+      __LAYER_CSS__
+    </style>
+  </head>
+  <body>
+    <main>
+      <nav>
+        <b>SIMPLER / WSE</b>
+        <div class="legend">
+          <a href="#dag">计算流程</a><a href="#lane">核调度与执行泳道</a><a href="#traffic">核映射</a
+          ><a href="#audit">证据</a>
+        </div>
+      </nav>
+      <h1 id="heading"></h1>
+      <p id="subtitle"></p>
+      <div id="summary" class="legend"></div>
+      <section id="dag">
+        <div class="line">
+          <h2><span>01</span>　计算流程与数据依赖</h2>
+          <div class="legend" id="modes">
+            <button>张量流向</button><button>直接等待</button><button>依赖约简</button><button>直接依赖矩阵</button>
+          </div>
+        </div>
+        <div class="grid">
+          <div class="card">
+            <div class="line">
+              <small id="key"></small
+              ><select id="device" aria-label="查看 Device"></select>
+            </div>
+            <div class="scroll"><div id="graph"></div></div>
+          </div>
+          <aside class="card">
+            <div id="detail" aria-live="polite"></div>
+          </aside>
+        </div>
+      </section>
+      <section id="lane">
+        <div class="line">
+          <h2><span>02</span>　核调度与执行泳道</h2>
+          <div class="legend"><button id="plan">计划泳道 · tick</button><button id="real">实测泳道 · ms</button></div>
+        </div>
+        <div class="card" style="margin-top: 12px">
+          <div class="line">
+            <div class="legend">
+              <select id="dev" aria-label="设备"></select
+              ><select id="who" aria-label="任务"></select
+              ><select id="which" aria-label="执行块"></select>
+            </div>
+            <a id="goto" href="#inside">看任务内部 ↓</a>
+          </div>
+          <small
+            >D 逻辑设备 · K 内核 · T 任务 · B 执行块 · C 物理核 · PE
+            处理单元。每行对应一个核，每个矩形对应一个执行块。</small
+          >
+          <div id="rels"></div>
+          <div id="legend"></div>
+          <div id="brief"></div>
+          <div id="plot">
+            <div id="scale" hidden>
+              <div class="row">
+                <button id="zoomIn" aria-label="放大时间轴">＋</button>
+                <button id="zoomOut" aria-label="缩小时间轴">−</button>
+                <button id="resetTime">全层</button>
+                <button id="purple">定位紫色等待</button>
+                <button id="gold">定位金色等待</button>
+                <button id="taskGold">本任务金色等待</button>
+                <output id="interval"></output>
+              </div>
+              <div class="row">
+                <button id="scrollMode" title="点击切换滚轮缩放或翻页，捏合始终缩放" aria-pressed="true">
+                  滚轮缩放
+                </button>
+                <small>双指捏合缩放 · 左右滑动平移 · 横拖框选 · 双击复位 · 核号列滚动翻页</small>
+                <input id="pan" type="range" aria-label="移动时间窗口" min="0" max="10000" value="0" />
+              </div>
+              <div class="sub" id="timeHint"></div>
+              <div id="ruler"></div>
+            </div>
+            <div class="scroll" id="canvas"></div>
+          </div>
+
+          <div id="inside"></div>
+        </div>
+        <div id="diag" class="card"></div>
+      </section>
+      <div id="tip" hidden></div>
+      <section id="traffic">
+        <h2><span>03</span>　跨算子搬运与核映射</h2>
+        <p>
+          按有效分片 × 接收次数推算逻辑字节数。只统计下列边界的读取，排除算子内部集合通信、同步开销和 Host
+          初始化。链路实测流量未知。
+        </p>
+        <div class="card scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>边界 / 动作</th>
+                <th>接收角色</th>
+                <th>同核 B</th>
+                <th>同设备异核 B</th>
+                <th>跨设备 B</th>
+                <th>合计 B</th>
+                <th>来源占比</th>
+              </tr>
+            </thead>
+            <tbody id="moves"></tbody>
+          </table>
+        </div>
+        <div class="grid">
+          <div class="card">
+            <div class="line">
+              <h3 id="route"></h3>
+              <select id="receiver" aria-label="接收角色"></select>
+            </div>
+            <p id="rule"></p>
+            <p id="slice"></p>
+            <div class="legend mini">
+              <span class="local">同核源</span><span class="near">同设备源</span><span class="far">跨设备源</span
+              ><span class="dest">接收核</span>
+            </div>
+            <div id="maps"></div>
+          </div>
+          <div class="card">
+            <h3>设备间逻辑字节数</h3>
+            <p>行是来源，列是接收方。对角线包含同核读取。</p>
+            <div class="scroll"><table id="bytes"></table></div>
+            <p>全部接收角色合计。核格按本地编号排列，灰色表示未参与当前所选读取。</p>
+            <p>同一核可承担多个角色。统计范围以各边界的读取规则为准。</p>
+          </div>
+        </div>
+      </section>
+      <section id="audit">
+        <h2><span>04</span>　仿真与源码证据</h2>
+        <div class="card">
+          <h3 class="green" id="checks"></h3>
+          <p id="events"></p>
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>逻辑 Device</th>
+                  <th>物理编号</th>
+                  <th>Tasks</th>
+                  <th>Blocks</th>
+                  <th>直接依赖</th>
+                  <th>约简后</th>
+                </tr>
+              </thead>
+              <tbody id="proof"></tbody>
+            </table>
+          </div>
+          <p>
+            直接依赖取自 deps.json，落核与时序来自 calendar.json 和
+            chip_swimlane_records.json。核角色及逻辑字节数按源码与绑定推导。
+          </p>
+          <div id="links" class="legend"></div>
+        </div>
+      </section>
+    </main>
+    <script id="payload" type="application/json">
+      __PAYLOAD__
+    </script>
+    <script>
+      __LAYER_JS__
+    </script>
+  </body>
+</html>
