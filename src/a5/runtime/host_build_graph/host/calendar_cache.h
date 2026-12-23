@@ -530,7 +530,7 @@ prepare_cached_phase(CalendarPhase &phase, const std::shared_ptr<const CalendarP
 }
 
 struct CalendarCache {
-    static constexpr size_t max_range_images = 8;
+    static constexpr size_t max_range_images = 64;
     static constexpr size_t max_phase_templates = 256;
     static constexpr size_t DEFAULT_MAX_OUTER = 128;
     static constexpr size_t DEFAULT_MAX_GRAPH_BUCKET = 512;
