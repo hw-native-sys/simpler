@@ -30,6 +30,7 @@
 #include "common/device_phase.h"
 #include "dispatch_payload.h"
 #include "host/scheduler_notification_address.h"
+#include "host_build_graph/host/calendar_contract.h"
 #include "host_build_graph/host/control_folding.h"
 #include "host_build_graph/runtime_types.h"
 #include "scheduler/wire_types.h"
@@ -290,8 +291,14 @@ struct TaskInput {
     bool barrier_resources_available{false};
     bool may_defer{false};
     bool phase_anchor{false};
+    bool protects_resources{false};
+    int32_t resource_count{0};
+    const int32_t *resource_ids{nullptr};
 
-    bool can_move_between_phases() const { return !may_defer && !phase_anchor; }
+    // The independent phase mover cannot move a resource component atomically.
+    bool can_move_between_phases() const {
+        return !may_defer && !phase_anchor && !protects_resources && resource_count == 0;
+    }
 };
 
 // Fold only top-level joins with no payload, predicate or sync-start.
@@ -583,9 +590,31 @@ inline T *region_at(void *base, uint64_t offset) {
     return reinterpret_cast<T *>(static_cast<uint8_t *>(base) + offset);
 }
 
+inline bool collect_calendar_sinks(const std::vector<TaskInput> &tasks, std::vector<uint64_t> &sinks) {
+    static BoundedScratchPool<std::vector<uint8_t>> consumed_pool;
+    BoundedScratchLease<std::vector<uint8_t>> lease(consumed_pool);
+    auto &consumed = *lease.item;
+    consumed.assign(tasks.size(), 0);
+    sinks.clear();
+    for (size_t id = 0; id < tasks.size(); ++id) {
+        const auto &task = tasks[id];
+        if (task.inline_completed) continue;
+        if (task.fanin_count < 0 || (task.fanin_count != 0 && task.fanin_ids == nullptr)) return false;
+        for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
+            const int32_t producer = task.fanin_ids[edge];
+            if (producer < 0 || static_cast<size_t>(producer) >= id) return false;
+            consumed[producer] = 1;
+        }
+    }
+    for (size_t id = 0; id < tasks.size(); ++id)
+        if (!tasks[id].inline_completed && !consumed[id]) sinks.push_back(id);
+
+    return true;
+}
+
 inline bool build_tables(
     const std::vector<TaskInput> &tasks, const PercounterLayout &layout, void *base, const ExternalAddresses &external,
-    const GraphPlanInput &graph, void *profiling = nullptr
+    const GraphPlanInput &graph, void *profiling = nullptr, const std::vector<uint64_t> &sink_ids = {}
 ) {
     if (base == nullptr || tasks.size() != layout.table_task_count ||
         graph.invocation_count != layout.graph_invocation_count ||
@@ -602,33 +631,9 @@ inline bool build_tables(
     }
     auto *control = region_at<PercounterControl>(base, layout.control_offset);
     auto *sinks = region_at<uint64_t>(base, layout.sinks_offset);
-    const auto validate_edges = [&](auto &&record_producer) {
-        for (size_t id = 0; id < tasks.size(); ++id) {
-            const auto &task = tasks[id];
-            if (task.inline_completed) continue;
-            if (task.fanin_count < 0 || (task.fanin_count != 0 && task.fanin_ids == nullptr)) return false;
-            for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
-                const int32_t producer = task.fanin_ids[edge];
-                if (producer < 0 || static_cast<size_t>(producer) >= id) return false;
-                record_producer(producer);
-            }
-        }
-        return true;
-    };
-    if (graph.invocation_count != 0) {
-        if (!validate_edges([](int32_t) {})) return false;
-    } else {
-        static BoundedScratchPool<std::vector<uint8_t>> consumed_pool;
-        BoundedScratchLease<std::vector<uint8_t>> consumed_lease(consumed_pool);
-        auto &consumed = *consumed_lease.item;
-        consumed.assign(tasks.size(), 0);
-        if (!validate_edges([&](int32_t producer) {
-                consumed[producer] = 1;
-            }))
-            return false;
-        for (size_t id = 0; id < tasks.size(); ++id)
-            if (!tasks[id].inline_completed && !consumed[id]) sinks[control->sink_count++] = id;
-    }
+    if (sink_ids.size() > tasks.size()) return false;
+    control->sink_count = sink_ids.size();
+    std::copy(sink_ids.begin(), sink_ids.end(), sinks);
 
     auto *templates = region_at<PercounterGraphTemplate>(base, layout.graph_templates_offset);
     for (size_t i = 0; i < graph.template_count; ++i)

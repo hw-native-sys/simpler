@@ -12,7 +12,7 @@
 #include "calendar_protocol_score.h"
 
 #include "calendar_phases.h"
-#include "calendar_template.h"
+#include "common/unified_log.h"
 
 namespace simpler::percounter {
 
@@ -33,8 +33,17 @@ bool evaluate_calendar_protocol(
         if (!prepare_ordinary_calendar(phase, plan, clusters, fallback)) return false;
         prepared = &fallback;
     }
-    const auto &layout = prepared->layout;
+    return calendar_detail::replay_calendar_protocol(
+        phase, clusters, plan, shape, prepared->layout, prepared->prefix, costs, events, *prediction, allow_fused_fanins
+    );
+}
 
+bool calendar_detail::replay_calendar_protocol(
+    const CalendarPhase &phase, uint32_t clusters, const CalendarPlan &plan, const Shape &shape,
+    const range_calendar_detail::RangeCalendarTemplate &layout, const std::vector<std::byte> &bytes,
+    const std::vector<CalendarRowCost> &costs, const CalendarEventCosts &events, uint64_t &prediction,
+    bool allow_fused_fanins
+) {
     std::vector<CalendarRowProtocol> rows(plan.rows.size());
     const bool plain_run = std::none_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
         return task.may_defer || task.timing_slot != TASK_TIMING_SLOT_NONE;
@@ -47,7 +56,7 @@ bool evaluate_calendar_protocol(
         uint32_t window_end = plan.indices[worker];
         bool call_prepared = false;
         for (uint32_t i = plan.indices[worker]; i < end; ++i) {
-            const auto row = prepared->row(i);
+            const auto row = layout.row(bytes, i);
             // prepare_successor binds a single call. Its encoded suffix is
             // ignored, and its own exit may prepare another single call.
             if (i >= window_end && !call_prepared) window_end = i + calendar_window_length(row);
@@ -79,7 +88,7 @@ bool evaluate_calendar_protocol(
                 (packed >> CALENDAR_BARRIER_EXIT_SHIFT) & CALENDAR_BARRIER_TAG_MASK, cube, false
             );
             if (i + 1 == window_end) continue;
-            const auto next = prepared->row(i + 1);
+            const auto next = layout.row(bytes, i + 1);
             if (i >= window_end && calendar_can_prepare_successor(kind))
                 call_prepared = !calendar_resume_window(kind, cube, next);
             if (kind != CalendarBarrierKind::Mix) continue;
@@ -95,9 +104,32 @@ bool evaluate_calendar_protocol(
         }
     }
     const CalendarEventLayout executable{layout.rows, layout.joins, layout.barrier_waits, rows};
-    return calendar_detail::replay_calendar_events(
-        phase.tasks, clusters, plan, costs, shape, events, *prediction, allow_fused_fanins, &executable
-    );
+    uint32_t blocked_row = UINT32_MAX;
+    if (calendar_detail::replay_calendar_events(
+            phase.tasks, clusters, plan, costs, shape, events, prediction, allow_fused_fanins, &executable,
+            plan.batches.empty() ? nullptr : &blocked_row
+        ))
+        return true;
+    if (blocked_row != UINT32_MAX) {
+        const auto blocked = percounter_order_task_id(plan.rows[blocked_row].entry);
+        for (const auto &edge : phase.contract.resources) {
+            for (auto source : edge.predecessors) {
+                if (source != blocked && edge.task != blocked) continue;
+                LOG_ERROR(
+                    "A5 calendar cold proof UNPROVEN: phase first task=%u, resource=%d->%d, blocked local task=%u, "
+                    "row=%u",
+                    phase.task_ids.empty() ? UINT32_MAX : phase.task_ids.front(), source, edge.task,
+                    static_cast<uint32_t>(blocked), blocked_row
+                );
+                return false;
+            }
+        }
+        LOG_ERROR(
+            "A5 calendar cold proof UNPROVEN: blocked local task=%u, row=%u", static_cast<uint32_t>(blocked),
+            blocked_row
+        );
+    }
+    return false;
 }
 
 // Replay one candidate. A dependent launch pays the gap after both its inputs and

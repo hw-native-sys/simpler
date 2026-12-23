@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
@@ -154,15 +155,40 @@ struct GraphBucketKeyHash {
     size_t operator()(const GraphBucketKey &key) const { return graph_bucket_log_id(key); }
 };
 
+// One bind can invoke a template with several plans. The first plan per
+// template uses pooled storage. Only other plans need individual entries.
+class GraphBindingChecks {
+public:
+    GraphBindingChecks(std::vector<uint64_t> &scratch, size_t templates, size_t invocations) :
+        first_plan_(scratch) {
+        first_plan_.assign(invocations > templates ? templates : 0, 0);
+    }
+
+    bool first(uint32_t template_index, uint64_t plan_uid) {
+        if (first_plan_.empty()) return true;
+        auto &first = first_plan_[template_index];
+        if (first == plan_uid) return false;
+        if (first) return other_plans_.emplace(template_index, plan_uid).second;
+        first = plan_uid;
+        return true;
+    }
+
+private:
+    std::vector<uint64_t> &first_plan_;
+    std::set<std::pair<uint32_t, uint64_t>> other_plans_;
+};
+
 struct GraphTrainingSeed {
     std::weak_ptr<const CalendarPlan> plan;
     CalendarDfxReference reference_structure;
+    std::shared_ptr<const CalendarPhase> body{};
 };
 
 struct GraphCalendarEntry {
     std::shared_ptr<const CalendarPlan> plan;
     CalendarDfxReference reference_structure;
     const char *variant{"cold"};
+    std::shared_ptr<const CalendarPhase> body{};
 };
 
 // Fixed-capacity LRU map storing each key once inside its list node so
@@ -330,6 +356,12 @@ inline bool outer_graph_slots_match(
 // and cross-phase ordinary task membership) plus immutable CalendarPlans for every
 // surviving ordinary phase.
 struct OuterCalendarPlan {
+    uint32_t clusters{0};
+    size_t task_count{0};
+    std::vector<int64_t> folded;
+    std::vector<uint64_t> sinks;
+    std::vector<CalendarPhase> phases;
+    simpler::hbg::CalendarContract contract;
     uint64_t plan_uid{next_calendar_plan_uid()};
     uint32_t initial_phase_count{0};
     uint32_t placed_phase_count{0};
@@ -363,30 +395,22 @@ inline uint32_t outer_calendar_ordinary_rows(const OuterCalendarPlan &plan) {
 }
 
 inline std::optional<CalendarDfxDifference> check_outer_structure(
-    CalendarDfxReference &reference, uint32_t clusters, const std::vector<CalendarPhase> &phases,
-    const GraphPlanInput &graph, const std::vector<TaskInput> &inputs, const std::vector<bool> &inline_completed,
-    const std::vector<SchedulerTaskMetadata> &metadata, const std::vector<int32_t> &edges,
-    const std::vector<size_t> &edge_begin
+    CalendarDfxReference &reference, uint32_t clusters, const GraphPlanInput &graph,
+    const std::vector<TaskInput> &inputs, const std::vector<SchedulerTaskMetadata> &metadata
 ) {
     return check_calendar_structure(reference, [&](auto field) {
         field(-1, "clusters", clusters);
         field(-1, "task_count", inputs.size());
-        field(-1, "phase_count", phases.size());
+        // The raw graph determines folding and placement. DFX compares it before either transformation.
         field(-1, "graph_slot_count", graph.invocation_count);
-        for (size_t p = 0; p < phases.size(); ++p) {
-            const auto inv = phases[p].invocation;
-            if (inv < 0) continue;
-            const auto shell = graph.invocations[inv].shell_task_id;
-            field(shell, "graph_phase_index", p);
-            field(inv, "graph_shell_task_id", shell);
-        }
+        for (size_t i = 0; i < graph.invocation_count; ++i)
+            field(i, "graph_shell_task_id", graph.invocations[i].shell_task_id);
         for (size_t i = 0; i < inputs.size(); ++i) {
             const auto &task = inputs[i];
             field(i, "graph_invocation", static_cast<uint32_t>(task.graph_invocation));
-            field(i, "inline_completed", inline_completed[i]);
-            field(i, "folded_inline_completed", task.inline_completed);
+            field(i, "inline_completed", task.inline_completed);
             field(i, "phase_anchor", task.phase_anchor);
-            if (task.graph_invocation < 0 && !inline_completed[i]) {
+            if (task.graph_invocation < 0 && !task.inline_completed) {
                 field(i, "active_mask", task.active_mask);
                 field(i, "core_type_index", task.core_type_index);
                 field(i, "is_mix", task.is_mix);
@@ -399,13 +423,9 @@ inline std::optional<CalendarDfxDifference> check_outer_structure(
                 for (size_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane)
                     if (task.active_mask & (1U << lane)) field(i, "kernel_id", metadata[i].kernel_ids[lane]);
             }
-            const size_t end = i + 1 < inputs.size() ? edge_begin[i + 1] : edges.size();
-            field(i, "fanin_count", end - edge_begin[i]);
-            for (size_t e = edge_begin[i]; e < end; ++e)
-                field(i, "fanin", edges[e]);
-            field(i, "folded_fanin_count", task.fanin_count);
+            field(i, "fanin_count", task.fanin_count);
             for (int32_t e = 0; e < task.fanin_count; ++e)
-                field(i, "folded_fanin", task.fanin_ids[e]);
+                field(i, "fanin", task.fanin_ids[e]);
         }
     });
 }
@@ -420,6 +440,7 @@ struct OuterTrainingSeed {
     uint32_t initial_phase_count{0};
     std::vector<std::weak_ptr<const CalendarPlan>> ordinary_seeds;
     CalendarDfxReference reference_structure;
+    simpler::hbg::CalendarContract contract;
 };
 
 struct RangeCalendarImage;
@@ -478,11 +499,7 @@ struct CachedRangeCalendar {
         }
         bool operator!=(const RangeImageKey &other) const { return !(*this == other); }
     };
-    struct PhaseTemplate {
-        PhaseTemplateKey key;
-        std::weak_ptr<const CalendarPlan> owner_plan;
-        range_calendar_detail::PreparedRangeTemplate prepared;
-    };
+    using PhaseTemplate = CachedPhaseTemplate;
     using Templates = std::map<PhaseTemplateKey, std::shared_ptr<const PhaseTemplate>>;
 
     RangeImageKey key;
@@ -491,7 +508,26 @@ struct CachedRangeCalendar {
     std::shared_ptr<const RangeCalendarImage> image;
 };
 
-using CachedPhaseTemplate = CachedRangeCalendar::PhaseTemplate;
+struct CachedPhaseTemplate {
+    CachedRangeCalendar::PhaseTemplateKey key;
+    std::weak_ptr<const CalendarPlan> owner_plan;
+    range_calendar_detail::PreparedRangeTemplate prepared;
+};
+
+// A published plan owns its executable template independently of the image and template LRUs.
+inline bool
+prepare_cached_phase(CalendarPhase &phase, const std::shared_ptr<const CalendarPlan> &plan, uint32_t clusters) {
+    const CachedRangeCalendar::PhaseTemplateKey key{
+        plan->plan_uid, clusters, phase.allow_cross_group_handoffs, phase.phase_exit_sync, phase.invocation >= 0
+    };
+    if (phase.prepared && phase.prepared->key == key) return true;
+    auto entry = std::make_shared<CachedPhaseTemplate>();
+    entry->key = key;
+    entry->owner_plan = plan;
+    if (!range_calendar_detail::prepare_range_template(phase, *plan, clusters, entry->prepared)) return false;
+    phase.prepared = std::move(entry);
+    return true;
+}
 
 struct CalendarCache {
     static constexpr size_t max_range_images = 8;
@@ -500,6 +536,8 @@ struct CalendarCache {
     static constexpr size_t DEFAULT_MAX_GRAPH_BUCKET = 512;
     using PhaseTemplatePool = std::vector<std::shared_ptr<const CachedPhaseTemplate>>;
 
+    // Acquire before mutex when both are needed. Hits only take mutex.
+    std::mutex graph_seed_mutex;
     std::mutex mutex;
     std::vector<std::shared_ptr<const CachedRangeCalendar>> range_images;
     PhaseTemplatePool phase_templates;
@@ -508,6 +546,14 @@ struct CalendarCache {
     // Level 1: Top-level orchestration scope keyed solely by CallConfig.outer_calendar_hash.
     BoundedLruMap<uint64_t, OuterCalendarEntry> outer_calendars{DEFAULT_MAX_OUTER};
     std::unordered_map<uint64_t, OuterTrainingSeed> outer_training;
+
+    // Only concurrent cold builders for the same outer hash share a lock.
+    // Count waiters under mutex so the lock survives until its last user leaves.
+    struct OuterBuilder {
+        std::mutex mutex;
+        size_t users{0};
+    };
+    std::unordered_map<uint64_t, OuterBuilder> outer_builders;
 
     // Level 2: Sub-Graph scope keyed by (config_id, calendar_hash).
     BoundedLruMap<GraphBucketKey, GraphCalendarEntry, GraphBucketKeyHash> graph_plans{DEFAULT_MAX_GRAPH_BUCKET};
@@ -614,6 +660,31 @@ struct CalendarCache {
     }
 };
 
+class OuterSeedBuild {
+    CalendarCache &cache_;
+    const uint64_t hash_;
+    CalendarCache::OuterBuilder &builder_;
+    std::unique_lock<std::mutex> lock_;
+
+public:
+    // Register under cache.mutex, then wait only after dropping it.
+    OuterSeedBuild(CalendarCache &cache, uint64_t hash) :
+        cache_(cache),
+        hash_(hash),
+        builder_(cache.outer_builders[hash]),
+        lock_(builder_.mutex, std::defer_lock) {
+        ++builder_.users;
+    }
+
+    void lock() { lock_.lock(); }
+
+    ~OuterSeedBuild() {
+        if (lock_.owns_lock()) lock_.unlock();
+        const std::scoped_lock lock(cache_.mutex);
+        if (--builder_.users == 0) cache_.outer_builders.erase(hash_);
+    }
+};
+
 inline std::shared_ptr<void> make_calendar_cache() { return std::make_shared<CalendarCache>(); }
 
 inline std::optional<CalendarRowCost> calendar_sample_cost(const CalendarTiming &sample, uint64_t cohort_entry) {
@@ -694,12 +765,15 @@ calendar_training_placement_options(CalendarPlacementOptions options, bool reser
 }
 
 inline void copy_calendar_phase_deep(const CalendarPhase &source, CalendarPhase &dest) {
+    dest.prepared = source.prepared;
     dest.invocation = source.invocation;
     dest.phase_exit_sync = source.phase_exit_sync;
     dest.allow_cross_group_handoffs = source.allow_cross_group_handoffs;
     dest.task_ids = source.task_ids;
     dest.tasks = source.tasks;
     dest.fanins = source.fanins;
+    dest.contract = source.contract;
+    bind_calendar_contract(dest.tasks, dest.contract);
     calendar_phase_detail::bind_fanins(dest);
     dest.skeleton_task_count = dest.tasks.size();
     dest.materialized = true;
@@ -873,10 +947,12 @@ inline bool optimize_sampled_phase(
         selected_variant = name;
         return true;
     };
+    CalendarResourceIndex resource_index;
     for (const auto &variant : calendar_training_variants) {
         if (!calendar_allows_training_variant(variant.name, has_start_cohorts)) continue;
         auto candidate = std::make_shared<CalendarPlan>();
-        const auto options = calendar_training_placement_options(variant.placement, has_start_cohorts);
+        auto options = calendar_training_placement_options(variant.placement, has_start_cohorts);
+        options.resource_index = &resource_index;
         const bool ranked = options.ranking == CalendarPriority::WORK_AND_WAIT;
         if (ranked && planning_costs.empty() &&
             !calendar_placement_costs(tasks, cluster_count, costs, calendar_priority_costs, &planning_costs))
@@ -963,6 +1039,8 @@ struct GraphCalendarTraining {
             )) {
             return;
         }
+        if (!prepare_cached_phase(phase, optimized.selected, cluster_count)) return;
+        auto body = std::make_shared<CalendarPhase>(std::move(phase));
         const auto training_us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - training_start)
                 .count()
@@ -973,7 +1051,7 @@ struct GraphCalendarTraining {
         const bool keep_baseline = optimized.selected == baseline;
         const std::scoped_lock lock(cache->mutex);
         GraphCalendarEntry entry{
-            std::move(optimized.selected), std::move(reference_structure), optimized.selected_variant
+            std::move(optimized.selected), std::move(reference_structure), optimized.selected_variant, std::move(body)
         };
         const bool inserted = cache->publish_graph(key, entry);
         if (inserted && keep_baseline) {
@@ -1005,9 +1083,13 @@ struct OuterCalendarTraining {
     std::vector<bool> published_baselines;
     std::vector<std::shared_ptr<const CalendarPlan>> baselines;
     std::vector<uint32_t> ordinary_phase_indices;
+    size_t task_count{0};
+    std::vector<int64_t> folded;
+    std::vector<uint64_t> sinks;
     std::vector<CalendarPhase> initial_phases;
     std::vector<TaskInput> outer_tasks;
     std::vector<std::vector<int32_t>> outer_fanins;
+    simpler::hbg::CalendarContract outer_contract;
     std::vector<GraphInvocationInput> invocations;
 
     ~OuterCalendarTraining() {
@@ -1023,23 +1105,14 @@ struct OuterCalendarTraining {
         }
     }
 
-    void copy_outer_graph(
-        const std::vector<TaskInput> &inputs, const GraphPlanInput &graph, const std::vector<CalendarPhase> &phases
+    [[nodiscard]] bool copy_outer_graph(
+        const std::vector<TaskInput> &inputs, const simpler::hbg::CalendarContract &contract,
+        const GraphPlanInput &graph, const std::vector<CalendarPhase> &phases
     ) {
-        outer_tasks = inputs;
-        outer_fanins.resize(inputs.size());
-        for (size_t t = 0; t < inputs.size(); ++t) {
-            if (inputs[t].fanin_count > 0 && inputs[t].fanin_ids != nullptr) {
-                outer_fanins[t].assign(inputs[t].fanin_ids, inputs[t].fanin_ids + inputs[t].fanin_count);
-                outer_tasks[t].fanin_ids = outer_fanins[t].data();
-            } else {
-                outer_tasks[t].fanin_count = 0;
-                outer_tasks[t].fanin_ids = nullptr;
-            }
-        }
         if (graph.invocation_count != 0 && graph.invocations != nullptr) {
             invocations.assign(graph.invocations, graph.invocations + graph.invocation_count);
         }
+        task_count = inputs.size();
         initial_phases.resize(phases.size());
         ordinary_phase_indices.clear();
         for (uint32_t p = 0; p < phases.size(); ++p) {
@@ -1052,6 +1125,17 @@ struct OuterCalendarTraining {
                 copy_calendar_phase_deep(phases[p], initial_phases[p]);
             }
         }
+        outer_contract = contract;
+        // Only cross-phase placement needs the outer task IDs and dependencies after prepare.
+        if (ordinary_phase_indices.size() < 2) return true;
+        outer_tasks = inputs;
+        outer_fanins.resize(inputs.size());
+        for (size_t t = 0; t < inputs.size(); ++t) {
+            const auto &task = inputs[t];
+            if (task.fanin_count > 0) outer_fanins[t].assign(task.fanin_ids, task.fanin_ids + task.fanin_count);
+            outer_tasks[t].fanin_ids = task.fanin_count > 0 ? outer_fanins[t].data() : nullptr;
+        }
+        return bind_calendar_contract(outer_tasks, outer_contract);
     }
 
     void finish(

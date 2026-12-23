@@ -13,8 +13,10 @@
 
 #include <algorithm>
 
+#include "calendar_batch_proof.h"
 #include "calendar_image.h"
 #include "calendar_plan.h"
+#include "calendar_protocol_score.h"
 
 namespace simpler::percounter::range_calendar_detail {
 
@@ -166,6 +168,12 @@ bool emit_template(
     if (!calendar_detail::valid_calendar_indices(plan, workers) ||
         !plan.waits.has_dimensions(plan.rows.size(), phase.tasks.size()))
         return false;
+    calendar_detail::Shape shape;
+    if (!plan.batches.empty()) {
+        if (!calendar_detail::describe(phase.tasks, clusters, {}, &shape) ||
+            !calendar_detail::validate_calendar_layout(phase.tasks, clusters, shape, plan))
+            return false;
+    }
     result.worker_count = workers;
     result.indexes = plan.indices;
     result.rows = plan.rows;
@@ -177,6 +185,8 @@ bool emit_template(
     const auto &indices = plan.indices;
     const auto &waits = result.barrier_waits;
     if (!waits.has_dimensions(rows.size(), phase.tasks.size())) return false;
+    std::optional<CalendarBatchProof> proof;
+    if (!plan.batches.empty()) proof.emplace(phase, plan, result);
     const auto progress = plan_cube_progress(phase, result);
     result.rows_offset = image.allocate<CalendarExecutionRow>(rows.size());
     if (result.rows_offset == 0) return false;
@@ -320,14 +330,23 @@ bool emit_template(
             }
             uint32_t dispatch = binding * sizeof(CalendarDispatch);
             if (cube && progress[i] != 0) dispatch |= CALENDAR_CUBE_PROGRESS;
+            std::array<uint32_t, 3> generations{};
             if (!result.partial.empty() && result.partial[i].prefix >= 0) {
                 const auto prefix = next_barrier();
                 if (!cube && prefix == CalendarBarrierKind::Vector) dispatch |= CALENDAR_VECTOR_PREFIX;
                 else if (prefix != CalendarBarrierKind::Mix) return false;
                 dispatch |= CALENDAR_MIX_PREFIX;
+                generations[CALENDAR_RELAY_PREFIX_SLOT] = barrier_cursor;
             }
-            if ((flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 && !encode_barrier(true, dispatch)) return false;
-            if ((flags & CALENDAR_EXEC_COMPLETION_BARRIER) != 0 && !encode_barrier(false, dispatch)) return false;
+            if (flags & CALENDAR_EXEC_BARRIER_RECEIVE) {
+                if (!encode_barrier(true, dispatch)) return false;
+                generations[CALENDAR_RELAY_ENTRY_SLOT] = barrier_cursor;
+            }
+            if (flags & CALENDAR_EXEC_COMPLETION_BARRIER) {
+                if (!encode_barrier(false, dispatch)) return false;
+                generations[CALENDAR_RELAY_EXIT_SLOT] = barrier_cursor;
+            }
+            if (proof && !proof->observe(worker, i, task, generations)) return false;
             if (!cube && !result.partial.empty() && result.partial[i].entry >= 0 && result.partial[i].prefix < 0)
                 dispatch |= CALENDAR_VECTOR_LOOKAHEAD;
             if (cube && i != begin && mix_delta == 0 && wait_count == 0 &&
@@ -364,6 +383,7 @@ bool emit_template(
         if (next_barrier() != CalendarBarrierKind::None) return false;
     }
 
+    if (proof && !proof->finish()) return false;
     auto &observers = result.completion_observers;
     observers.assign(phase.tasks.size(), CompletionObserver::PhaseExit);
     for (size_t task = 0; task < phase.tasks.size(); ++task) {
@@ -411,14 +431,26 @@ bool emit_template(
             image.store(offset, row);
         }
     }
+    // Batch order alone cannot distinguish an uncertain ancestor from a branch
+    // that joins downstream. Replay the encoded lane, wait and barrier edges.
+    if (shape.has_resources && std::any_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
+            return task.has_predicate || task.may_defer;
+        })) {
+        uint64_t cycles = 0;
+        return calendar_detail::replay_calendar_protocol(
+            phase, clusters, plan, shape, result, image.bytes, {}, {}, cycles, true
+        );
+    }
     return true;
 }
 
-CalendarExecutionRow PreparedOrdinaryCalendar::row(uint32_t index) const {
+CalendarExecutionRow RangeCalendarTemplate::row(const std::vector<std::byte> &bytes, uint32_t index) const {
     CalendarExecutionRow row;
-    std::memcpy(&row, prefix.data() + layout.rows_offset + index * sizeof(row), sizeof(row));
+    std::memcpy(&row, bytes.data() + rows_offset + index * sizeof(row), sizeof(row));
     return row;
 }
+
+CalendarExecutionRow PreparedOrdinaryCalendar::row(uint32_t index) const { return layout.row(prefix, index); }
 
 bool prepare_ordinary_calendar(
     const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedOrdinaryCalendar &prepared

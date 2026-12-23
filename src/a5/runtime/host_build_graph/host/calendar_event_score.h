@@ -73,8 +73,12 @@ struct InputFollower {
 
 class CalendarEventGraph {
 public:
-    explicit CalendarEventGraph(uint32_t rows) {
-        events_.reserve(static_cast<size_t>(rows) * 7);
+    explicit CalendarEventGraph(uint32_t rows, size_t tasks = 0, bool physical = false) {
+        // Each row has five execution events and up to one input event.
+        // Physical replay also tracks output and both barriers per task.
+        // Keep at least one extra event per row for joins and helpers on wide tasks.
+        const size_t task_events = tasks * (physical ? 6 : 3);
+        events_.reserve(1 + static_cast<size_t>(rows) * 6 + std::max<size_t>(rows, task_events));
         edges_.reserve(static_cast<size_t>(rows) * 12);
     }
 
@@ -88,6 +92,14 @@ public:
         edges_.push_back({to, cost, events_[from].first});
         events_[from].first = edges_.size() - 1;
         ++events_[to].pending;
+    }
+
+    // Proof edges contribute to the topological count only. Even a zero-cost
+    // timing edge would incorrectly carry a predecessor's finish time.
+    void require(size_t from, size_t to) {
+        link(from, to);
+        edges_.back().successor |= proof_bit;
+        has_proof_edges_ = true;
     }
 
     void add_helper(const FaninHelper &helper, size_t summary) {
@@ -109,7 +121,15 @@ public:
         link(follower.done, ready);
     }
 
+    bool pending(size_t event) const { return events_[event].pending != 0; }
+
     bool replay(const CalendarEventCosts &costs, uint64_t &makespan) {
+        return has_proof_edges_ ? replay_edges<true>(costs, makespan) : replay_edges<false>(costs, makespan);
+    }
+
+private:
+    template <bool check_proof>
+    bool replay_edges(const CalendarEventCosts &costs, uint64_t &makespan) {
         std::vector<size_t> ready;
         ready.reserve(events_.size());
         for (size_t i = 0; i < events_.size(); ++i) {
@@ -126,10 +146,13 @@ public:
             last = std::max(last, event.cycles);
             for (size_t index = event.first; index != no_edge; index = edges_[index].next) {
                 const auto &edge = edges_[index];
-                if (edge.lag > UINT64_MAX - event.cycles) return false;
-                auto &next = events_[edge.successor];
-                next.cycles = std::max(next.cycles, event.cycles + edge.lag);
-                if (--next.pending == 0) ready.push_back(edge.successor);
+                const auto successor = check_proof ? edge.successor & ~proof_bit : edge.successor;
+                auto &next = events_[successor];
+                if (!check_proof || !(edge.successor & proof_bit)) {
+                    if (edge.lag > UINT64_MAX - event.cycles) return false;
+                    next.cycles = std::max(next.cycles, event.cycles + edge.lag);
+                }
+                if (--next.pending == 0) ready.push_back(successor);
             }
         }
         if (ready.size() != events_.size()) return false;
@@ -137,7 +160,7 @@ public:
         return true;
     }
 
-private:
+    static constexpr size_t proof_bit = SIZE_MAX / 2 + 1;
     static constexpr size_t no_event = SIZE_MAX;
     static constexpr size_t no_edge = SIZE_MAX;
     struct CalendarEventEdge {
@@ -152,6 +175,7 @@ private:
         size_t helper{no_event};
         size_t follower{no_event};
     };
+    bool has_proof_edges_{false};
     std::vector<Event> events_;
     std::vector<CalendarEventEdge> edges_;
     std::vector<FaninHelper> helpers_;
@@ -273,11 +297,73 @@ inline bool wire_calendar_helper(
     return true;
 }
 
+class CalendarProgress {
+    struct Events {
+        size_t finish{SIZE_MAX};
+        size_t gate{SIZE_MAX};
+        size_t admit{SIZE_MAX};
+    };
+    std::vector<Events> proof_;
+
+public:
+    size_t protected_prefix{SIZE_MAX};
+    std::vector<std::pair<uint32_t, size_t>> protected_rows;
+
+    bool wire(
+        const std::vector<TaskInput> &tasks, CalendarEventGraph &graph, const std::vector<CalendarTaskEvents> &events
+    ) {
+        proof_.resize(tasks.size());
+        for (size_t id = 0; id < tasks.size(); ++id) {
+            const auto &task = tasks[id];
+            auto &current = proof_[id];
+            if ((task.has_predicate || task.may_defer) && protected_prefix == SIZE_MAX)
+                protected_prefix = graph.add_event();
+            if (task.sync_start) current.admit = graph.add_event();
+            if (task.resource_count < 0 || (task.resource_count && (!task.resource_ids || task.inline_completed)))
+                return false;
+            if (task.resource_count) current.gate = graph.add_event();
+            for (int32_t e = 0; e < task.resource_count; ++e) {
+                const auto dep = static_cast<uint32_t>(task.resource_ids[e]);
+                if (dep >= id || tasks[dep].inline_completed) return false;
+                auto &producer = proof_[dep];
+                if (producer.finish == SIZE_MAX) {
+                    producer.finish = graph.add_event();
+                    graph.require(events[dep].done, producer.finish);
+                }
+                graph.require(producer.finish, current.gate);
+            }
+        }
+        return true;
+    }
+
+    void
+    row(CalendarEventGraph &graph, const TaskInput &task, uint32_t id, size_t entry, size_t exit, size_t retire,
+        uint32_t row) {
+        const auto &events = proof_[id];
+        // A path from an uncertain entry to a protected retirement closes a cycle through this proof-only cut.
+        if (protected_prefix != SIZE_MAX) {
+            if (task.may_defer || task.has_predicate) graph.require(protected_prefix, entry);
+            // A receiver may never retire. Only a resource predecessor must retire before this cut.
+            if (task.protects_resources || events.finish != SIZE_MAX) {
+                graph.require(retire, protected_prefix);
+                if (row != UINT32_MAX) protected_rows.emplace_back(row, retire);
+            }
+        }
+        if (events.admit != SIZE_MAX) {
+            graph.require(entry, events.admit);
+            graph.require(events.admit, exit);
+        }
+        if (events.finish != SIZE_MAX) graph.require(retire, events.finish);
+        if (events.gate != SIZE_MAX) graph.require(events.gate, exit);
+    }
+};
+
 // Replays a validated placement through its last task DONE or lane retirement.
 inline bool replay_calendar_events(
     const std::vector<TaskInput> &tasks, uint32_t cluster_count, const CalendarPlan &plan,
     const std::vector<CalendarRowCost> &row_costs, const Shape &shape, const CalendarEventCosts &costs,
-    uint64_t &predicted_cycles, bool allow_fused_fanins, const CalendarEventLayout *execution
+    uint64_t &predicted_cycles, bool allow_fused_fanins, const CalendarEventLayout *execution,
+    uint32_t *blocked_row = nullptr
 ) {
     const auto &rows = execution == nullptr ? plan.rows : execution->rows;
     const auto &joins = execution == nullptr ? plan.joins : execution->joins;
@@ -286,19 +372,23 @@ inline bool replay_calendar_events(
         return false;
     if (!waits.has_dimensions(rows.size(), tasks.size())) return false;
 
-    CalendarEventGraph graph(shape.row_count);
+    const bool physical = execution != nullptr;
+    CalendarEventGraph graph(shape.row_count, tasks.size(), physical);
     const size_t initial = graph.add_event();
     std::vector<CalendarTaskEvents> task_events;
     task_events.reserve(tasks.size());
     for (const auto &task : tasks) {
         const auto done = graph.add_event();
-        const bool physical = execution != nullptr;
+        const bool has_inputs = task.fanin_count != 0;
         task_events.push_back(
-            {done, graph.add_event(), graph.add_event(), task.sync_start ? graph.add_event() : initial,
-             physical ? graph.add_event() : done, physical ? graph.add_event() : initial,
-             physical ? graph.add_event() : initial}
+            {done, has_inputs ? graph.add_event() : initial, has_inputs ? graph.add_event() : initial,
+             task.sync_start ? graph.add_event() : initial, physical ? graph.add_event() : done,
+             physical ? graph.add_event() : initial, physical ? graph.add_event() : initial}
         );
     }
+    CalendarProgress progress;
+    const bool check_progress = shape.has_resources;
+    if (check_progress && !progress.wire(tasks, graph, task_events)) return false;
     for (size_t id = 0; id < tasks.size(); ++id) {
         if (!wire_calendar_task(
                 tasks[id], waits.task_fanins[id], tasks, task_events, waits.summarized_fanins[id],
@@ -340,6 +430,8 @@ inline bool replay_calendar_events(
             const size_t retire = graph.add_event();
             graph.link(previous_retire, arrival, costs.row_prepare_cycles);
             const auto row_duration = row_cost(row_costs, plan.logical_row_by_packed[i]);
+            if (check_progress)
+                progress.row(graph, task, id, entry, occupancy_end, retire, blocked_row ? i : UINT32_MAX);
             graph.link(ready, entry, costs.entry_cycles);
             graph.link(entry, occupancy_end, row_duration.occupancy_cycles);
             graph.link(occupancy_end, retire, costs.retire_after_occupancy_cycles);
@@ -361,7 +453,7 @@ inline bool replay_calendar_events(
                     if (source >= id) return false;
                     protocol_gate = task_events[source].exit_barrier;
                 }
-                graph.link(protocol_gate, ready, protocol_gate == initial ? 0 : costs.barrier_entry_cycles);
+                if (protocol_gate != initial) graph.link(protocol_gate, ready, costs.barrier_entry_cycles);
                 if (signals.relay_source >= 0)
                     graph.link(task_events[signals.relay_source].exit_barrier, ready, costs.barrier_entry_cycles);
                 if (signals.collect_cube >= 0) {
@@ -377,7 +469,7 @@ inline bool replay_calendar_events(
                     else if (signals.partial_exit == source) graph.link(output, retire, costs.barrier_entry_cycles);
                     else return false;
                 }
-                graph.link(pending_exit, ready);
+                if (pending_exit != initial) graph.link(pending_exit, ready);
                 pending_exit = initial;
                 if (signals.exit_barrier) {
                     const auto release =
@@ -432,7 +524,7 @@ inline bool replay_calendar_events(
                 arrive_at_inputs = join.arrivals;
             }
             const size_t inputs_ready = graph.add_event();
-            graph.link(events.all_dependencies, inputs_ready);
+            if (events.all_dependencies != initial) graph.link(events.all_dependencies, inputs_ready);
             if (protocol_gate != initial) graph.link(protocol_gate, arrive_at_inputs, costs.barrier_entry_cycles);
             if (!waits.row_waits[i]) {
                 graph.link(arrive_at_inputs, inputs_ready);
@@ -475,7 +567,15 @@ inline bool replay_calendar_events(
                                         )))
             return false;
     }
-    return graph.replay(costs, predicted_cycles);
+    if (graph.replay(costs, predicted_cycles)) return true;
+    if (!blocked_row) return false;
+    for (const auto &[row, retire] : progress.protected_rows) {
+        if (graph.pending(retire)) {
+            *blocked_row = row;
+            break;
+        }
+    }
+    return false;
 }
 
 }  // namespace calendar_detail

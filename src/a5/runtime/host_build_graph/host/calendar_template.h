@@ -70,6 +70,7 @@ struct RangeCalendarTemplate {
     uint32_t binding_count{0};
     uint32_t rows_offset{0};
 
+    CalendarExecutionRow row(const std::vector<std::byte> &bytes, uint32_t index) const;
     bool has_entry(size_t task) const { return !entry_kinds.empty() && entry_kinds[task] != CalendarBarrierKind::None; }
 };
 

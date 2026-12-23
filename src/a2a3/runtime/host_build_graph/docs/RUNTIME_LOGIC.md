@@ -32,9 +32,14 @@ whole graph before any device task can complete.
 `register_callable_impl` materializes the orchestration bytes as a temporary
 shared object, opens it with `dlopen(RTLD_LOCAL)`, and resolves:
 
-- `aicpu_orchestration_config`;
-- `aicpu_orchestration_entry`; and
-- `framework_bind_orch_context`.
+- the callable's named entry, usually `aicpu_orchestration_entry`
+- `framework_check_orch_abi`
+- `framework_bind_orch_context`
+- `framework_finish_orch` when present
+
+A2/A3 passes a zero capability mask and rejects nonempty Calendar resource
+lists at submission. Rebuild even zero-edge orchestration libraries with
+the matching runtime. See the [shared ABI contract](../../../../../docs/developer-guide.md#host-build-graph-orchestration-abi).
 
 The resolved handle and entry points belong to the registered callable and stay
 alive across prepared runs. Unregister/context teardown closes the handle and

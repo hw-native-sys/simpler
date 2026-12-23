@@ -859,6 +859,94 @@ static TaskOutputTensors submit_task_common(
     return result;
 }
 
+namespace {
+// Sorting small lists needs no scratch. Larger lists use four stable byte passes.
+constexpr uint32_t small_resource_list = 32;
+void canonicalize_resource_ids(std::vector<int32_t> &ids, std::vector<int32_t> &scratch) {
+    if (ids.size() <= small_resource_list) {
+        std::sort(ids.begin(), ids.end());
+        return;
+    }
+    scratch.resize(ids.size());
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        std::array<size_t, 256> offsets{};
+        for (auto id : ids)
+            ++offsets[(id >> shift) & 255];
+        size_t offset = 0;
+        for (auto &bucket : offsets) {
+            const auto count = bucket;
+            bucket = offset;
+            offset += count;
+        }
+        for (auto id : ids)
+            scratch[offsets[(id >> shift) & 255]++] = id;
+        ids.swap(scratch);
+    }
+}
+
+bool calendar_endpoint(OrchestratorState &orch, TaskId task) {
+    if (!task.is_global()) return false;
+    const int32_t id = task.local_id();
+    return id >= 0 && task == TaskId::make_global(id) && id < orch.task_allocator.active_count() &&
+           orch.sm_header->tasks.get_slot_state_by_task_id(id).task_kind == TaskKind::KERNEL;
+}
+}  // namespace
+
+TaskOutputTensors OrchestratorState::submit_task_with_resource_deps(
+    const MixedKernels &kernels, const CoreTaskArgs &args, const TaskId *deps, uint32_t count
+) {
+    if (is_fatal()) return {};
+    if (!count) return submit_task(kernels, args);
+    if (!calendar_supported || active_graph_recording(this) || !deps) {
+        report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "invalid Calendar resource submission (%u)", count);
+        return {};
+    }
+
+    // Validate and allocate before minting the recipient. No pointer into caller
+    // storage survives submit, even when task submission grows the mirror.
+    std::vector<int32_t> ids;
+    // Caller lists may contain arbitrarily many duplicates. Bound the initial
+    // reservation by the task window and grow further only for distinct IDs.
+    ids.reserve(std::min({count, static_cast<uint32_t>(task_allocator.active_count()), small_resource_list}));
+    // submit_task advances the epoch again before recording completion edges.
+    next_fanin_seen_epoch(this);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!calendar_endpoint(*this, deps[i])) {
+            report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "invalid Calendar resource predecessor %u", i);
+            return {};
+        }
+        const auto id = deps[i].local_id();
+        if (fanin_seen_epoch[id] == fanin_seen_current_epoch) continue;
+        fanin_seen_epoch[id] = fanin_seen_current_epoch;
+        ids.push_back(id);
+    }
+    std::vector<int32_t> scratch;
+    if (ids.size() > small_resource_list) scratch.reserve(ids.size());
+    auto &records = calendar.resources;
+    if (records.size() == records.capacity()) records.reserve(1 + 2 * records.size());
+    auto output = submit_task(kernels, args);
+    if (is_fatal() || !output.task_id().is_valid()) return output;
+
+    // Tensor inference can introduce real dependencies during submit. Completion
+    // dominates admission, and must retain its original lifetime and wait row.
+    const auto id = output.task_id().local_id();
+    ids.erase(
+        std::remove_if(
+            ids.begin(), ids.end(),
+            [&](int32_t predecessor) {
+                return fanin_seen_epoch[predecessor] == fanin_seen_current_epoch;
+            }
+        ),
+        ids.end()
+    );
+    canonicalize_resource_ids(ids, scratch);
+    if (!ids.empty()) {
+        if (ids.capacity() != ids.size()) ids.shrink_to_fit();
+        records.push_back({id, std::move(ids)});
+    }
+    return output;
+}
+
 TaskOutputTensors OrchestratorState::submit_task(const MixedKernels &mixed_kernels, const CoreTaskArgs &args) {
     return submit_task(mixed_kernels, args, nullptr, 0);
 }

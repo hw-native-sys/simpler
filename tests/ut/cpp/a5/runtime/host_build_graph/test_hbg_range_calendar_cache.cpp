@@ -1311,7 +1311,7 @@ TEST_F(RangeCalendarCacheTest, ExpiredAndReplacedPlanTemplatesArePurgedFromPool)
         training.owns_training = true;
         std::vector<CalendarPhase> race_phases;
         ASSERT_TRUE(plan_calendar_phases(race_tasks, {}, &race_phases));
-        training.copy_outer_graph(race_tasks, {}, race_phases);
+        ASSERT_TRUE(training.copy_outer_graph(race_tasks, {}, {}, race_phases));
         shared_cache->outer_training.insert_or_assign(outer_hash, OuterTrainingSeed{2, 1, {baseline}});
         // Make task 2 much longer than tasks 0 and 1 so longest-output-first beats cold order.
         const std::array<uint64_t, 3> durations{100, 100, 5000};
@@ -1785,7 +1785,7 @@ TEST_F(RangeCalendarCacheTest, ConcurrentPlanEvictionSkipsRangeImageWriteback) {
             training.owns_training = true;
             std::vector<CalendarPhase> flat;
             ASSERT_TRUE(plan_calendar_phases(phases[0].tasks, {}, &flat));
-            training.copy_outer_graph(phases[0].tasks, {}, flat);
+            ASSERT_TRUE(training.copy_outer_graph(phases[0].tasks, phases[0].contract, {}, flat));
             {
                 const std::scoped_lock lock(shared_cache->mutex);
                 shared_cache->outer_training.insert_or_assign(key_q, OuterTrainingSeed{1, 1, {plan_q}});
@@ -2158,6 +2158,50 @@ void expect_same_phase(const CalendarPhase &expected, const CalendarPhase &actua
             EXPECT_EQ(a.fanin_ids[k], e.fanin_ids[k]) << "task=" << i << " fanin=" << k;
         }
     }
+}
+
+TEST(GraphBindingChecksTest, RepeatedSlotsShareChecksOnlyWithinTheSameTemplatePlanAndBind) {
+    std::vector<uint64_t> scratch;
+    for (int bind = 0; bind < 2; ++bind) {
+        GraphBindingChecks checks(scratch, 2, 6);
+        EXPECT_TRUE(checks.first(0, 11));
+        EXPECT_TRUE(checks.first(1, 11));
+        EXPECT_TRUE(checks.first(0, 12));
+        EXPECT_FALSE(checks.first(0, 11));
+        EXPECT_FALSE(checks.first(0, 12));
+        EXPECT_FALSE(checks.first(1, 11));
+    }
+}
+
+TEST_F(RangeCalendarCacheTest, RepeatedGraphSlotsUseTheCachedBodyForAssemblyAndLookup) {
+    RangeCalendarImage reference;
+    ASSERT_TRUE(build_range_calendar(inputs, graphs(), outer_count, clusters, &reference, pmu));
+    std::vector<CalendarPhase> slots;
+    ASSERT_TRUE(plan_outer_calendar_phases(outer, graphs(), &slots));
+    ASSERT_EQ(slots.size(), inputs.size());
+    auto body = std::make_shared<CalendarPhase>();
+    copy_calendar_phase_deep(phases[1], *body);
+    auto bound = inputs;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        bound[i].phase = &slots[i];
+        if (slots[i].invocation < 0) continue;
+        ASSERT_TRUE(slots[i].tasks.empty());
+        bound[i].graph_body = body;
+    }
+
+    RangeCalendarImage image;
+    ASSERT_TRUE(
+        build_cached_range_calendar(bound, graphs(), outer_count, clusters, &image, pmu, &cache, outer_plan_uid)
+    );
+    expect_same_image(reference, image);
+    std::shared_ptr<const RangeCalendarImage> hit;
+    const auto lookup = [&] {
+        return lookup_cached_range_calendar(bound, graphs(), outer_count, clusters, &hit, pmu, &cache, outer_plan_uid);
+    };
+    EXPECT_EQ(lookup(), RangeCalendarLookupStatus::HIT);
+    ++body->execution_rows;
+    EXPECT_EQ(lookup(), RangeCalendarLookupStatus::ERROR);
+    EXPECT_FALSE(hit);
 }
 
 TEST_F(RangeCalendarCacheTest, SkeletonPlanningAndLazyMaterializationMatchFullPlanning) {
@@ -2664,8 +2708,16 @@ TEST_F(RangeCalendarCacheTest, ConcurrentScratchPoolsAndSkeletonLookupAreThreadS
                 std::vector<uint8_t> region(total_size + kAlign, 0);
                 void *aligned_ptr = region.data();
                 size_t space = region.size();
-                if (std::align(kAlign, total_size, aligned_ptr, space) == nullptr ||
-                    !build_tables(bt_tasks, layout, aligned_ptr, {}, bt_graph)) {
+                std::vector<uint64_t> sinks;
+                if ((!use_graph && !collect_calendar_sinks(bt_tasks, sinks)) ||
+                    std::align(kAlign, total_size, aligned_ptr, space) == nullptr ||
+                    !build_tables(bt_tasks, layout, aligned_ptr, {}, bt_graph, nullptr, sinks)) {
+                    failures.fetch_add(1);
+                    return;
+                }
+                const auto *control = region_at<PercounterControl>(aligned_ptr, layout.control_offset);
+                const auto *ids = region_at<uint64_t>(aligned_ptr, layout.sinks_offset);
+                if (control->sink_count != (use_graph ? 0U : 1U) || (!use_graph && ids[0] != 3U)) {
                     failures.fetch_add(1);
                     return;
                 }

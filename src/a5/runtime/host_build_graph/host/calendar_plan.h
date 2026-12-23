@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "calendar_resource_plan.h"
 #include "calendar_waits.h"
 #include "region_plan.h"
 #include "scheduler/calendar_wire.h"
@@ -56,6 +57,7 @@ struct CalendarPlan {
     std::vector<uint32_t> logical_row_by_packed;
     range_calendar_detail::CalendarWaitPlan waits;
     std::shared_ptr<const range_calendar_detail::PreparedOrdinaryCalendar> prepared;
+    CalendarPlacementBatches batches;
 
     CalendarPlan() = default;
     CalendarPlan(const CalendarPlan &other) :
@@ -65,7 +67,8 @@ struct CalendarPlan {
         joins(other.joins),
         logical_row_by_packed(other.logical_row_by_packed),
         waits(other.waits),
-        prepared(other.prepared) {}
+        prepared(other.prepared),
+        batches(other.batches) {}
     CalendarPlan &operator=(const CalendarPlan &other) {
         if (this == &other) return *this;
         plan_uid = next_calendar_plan_uid();
@@ -75,6 +78,7 @@ struct CalendarPlan {
         logical_row_by_packed = other.logical_row_by_packed;
         waits = other.waits;
         prepared = other.prepared;
+        batches = other.batches;
         return *this;
     }
     CalendarPlan(CalendarPlan &&) noexcept = default;
@@ -109,6 +113,7 @@ struct TaskShape {
 
 struct Shape {
     std::vector<TaskShape> tasks;
+    bool has_resources{false};
     uint32_t row_count{0};
     uint32_t group_count{0};
 };
@@ -126,6 +131,9 @@ inline bool describe(
             const int32_t dep = task.fanin_ids[i];
             if (dep < 0 || static_cast<uint32_t>(dep) >= id) return false;
         }
+        if (task.resource_count < 0 || (task.resource_count && (!task.resource_ids || task.inline_completed)))
+            return false;
+        shape->has_resources |= task.resource_count != 0;
         auto &s = shape->tasks[id];
         s.first_row = shape->row_count;
         s.first_group = shape->group_count;
@@ -237,8 +245,7 @@ public:
         return choices[width - 1].free_at;
     }
 
-    void update(uint32_t mask, uint32_t width) {
-        const auto first = ordered_[mask].front();
+    void update(uint32_t mask, uint32_t width, Placement first) {
         const uint32_t changed = width == 1 ? first.mask : lanes(mask);
         for (uint32_t other = 1; other < mask_count; ++other) {
             auto &choices = ordered_[other];
@@ -247,14 +254,21 @@ public:
                 choices.clear();
                 continue;
             }
-            // A single block only advances the affected lanes of one cluster.
-            // Each moves right into the sorted suffix, in reverse index order.
-            for (auto it = choices.end(); it != choices.begin();) {
-                --it;
-                if (it->cluster != first.cluster || !(it->mask & changed)) continue;
+            const auto advance = [&](auto it) {
                 it->free_at = availability(it->cluster, it->mask);
                 const auto pos = std::upper_bound(it + 1, choices.end(), *it, EarlierPlacement{});
                 std::rotate(it, it + 1, pos);
+            };
+            // An unrestricted single block takes the first choice. A reservation
+            // can skip that lane, and overlapping masks can affect both Vectors.
+            if (other == mask && choices.front().cluster == first.cluster && choices.front().mask == first.mask) {
+                advance(choices.begin());
+                continue;
+            }
+            for (auto it = choices.end(); it != choices.begin();) {
+                --it;
+                if (it->cluster != first.cluster || !(it->mask & changed)) continue;
+                advance(it);
                 if (other != 2 && other != 4) break;
             }
         }
@@ -485,7 +499,7 @@ inline void pipeline_cube_waves(
 // ordering affects placement only and leaves the data graph intact.
 inline void schedule_vector_branches(
     const std::vector<TaskInput> &tasks, uint32_t clusters, std::vector<std::vector<uint32_t>> &successors,
-    std::vector<uint32_t> &prerequisites
+    std::vector<uint32_t> &prerequisites, bool forward_only
 ) {
     const auto movable = [](const TaskInput &task) {
         return !task.inline_completed && !task.sync_start && !task.has_predicate && task.can_move_between_phases() &&
@@ -526,7 +540,7 @@ inline void schedule_vector_branches(
             const auto slot = fork_after[active];
             // No user of this branch can reach the proposed fork. Use
             // each fork once and leave the original fan-in arrays intact.
-            if (slot >= first || reserved[slot]) continue;
+            if (slot >= first || reserved[slot] || (forward_only && slot >= i)) continue;
             reserved[slot] = true;
             successors[slot].push_back(i);
             ++prerequisites[i];
@@ -540,7 +554,7 @@ inline void schedule_vector_branches(
 // ordering edges affect placement only. They never become data waits.
 inline void place_vector_tails(
     const std::vector<TaskInput> &tasks, uint32_t clusters, std::vector<std::vector<uint32_t>> &successors,
-    std::vector<uint32_t> &prerequisites
+    std::vector<uint32_t> &prerequisites, bool forward_only
 ) {
     struct Wave {
         uint32_t partial{0};
@@ -581,7 +595,7 @@ inline void place_vector_tails(
         if (partial >= first_use || waves[id].partial >= partial) continue;
         auto &wave = waves[partial];
         const auto width = static_cast<uint32_t>(tail.block_num);
-        if (width > wave.free_vectors) continue;
+        if (width > wave.free_vectors || (forward_only && wave.full >= id)) continue;
         bool cube = false;
         for (int32_t i = 0; i < tail.fanin_count; ++i) {
             const auto &input = tasks[tail.fanin_ids[i]];
@@ -661,12 +675,15 @@ inline bool validate_calendar_layout(
             if (plan.logical_row_by_packed[i] != logical || seen[logical]) return false;
             seen[logical] = true;
             if (task.is_mix) {
+                ++joined_rows;
+                // Uniqueness guarantees one row per active role. The lowest
+                // active lane checks every sibling's entry, join and ordinal.
+                if (task.active_mask & ((1U << lane) - 1U)) continue;
                 if (row.local_join >= joins.size()) return false;
                 const auto &join = joins[row.local_join];
                 if (join.arrive[lane] != i - indices[worker] + 1U || join.leader_lane >= lane_count ||
                     (task.active_mask & (1U << join.leader_lane)) == 0)
                     return false;
-                ++joined_rows;
                 for (uint32_t peer = 0; peer < lane_count; ++peer) {
                     const uint32_t ordinal = join.arrive[peer];
                     if ((ordinal != 0) != ((task.active_mask & (1U << peer)) != 0)) return false;
@@ -681,12 +698,9 @@ inline bool validate_calendar_layout(
             }
         }
     }
-    if (joins.size() > joined_rows || std::any_of(seen.begin(), seen.end(), [](bool v) {
-            return !v;
-        }))
-        return false;
-
-    return true;
+    // The row count equals the logical domain size. Distinct in-range
+    // logical indices therefore cover the entire domain.
+    return joins.size() <= joined_rows;
 }
 
 }  // namespace calendar_detail
@@ -711,6 +725,9 @@ struct CalendarPlacementOptions {
     uint64_t side_branch_window{0};
     bool stable_mix_blocks{false};
     bool reserve_mix_cohort_start{false};
+    bool record_batches{false};
+    // Lazily populated on the first resource-bearing candidate of an immutable phase.
+    CalendarResourceIndex *resource_index{nullptr};
 };
 
 struct CalendarPriorityCosts {
@@ -755,10 +772,16 @@ inline bool calendar_placement_costs(
     return true;
 }
 
+inline std::atomic<uint64_t> &calendar_placement_call_counter() {
+    static std::atomic<uint64_t> count{0};
+    return count;
+}
+
 inline bool build_static_calendar(
     const std::vector<TaskInput> &tasks, uint32_t cluster_count, const std::vector<CalendarRowCost> &costs,
     CalendarPlan *out, const CalendarPlacementOptions &options = {}
 ) {
+    calendar_placement_call_counter().fetch_add(1, std::memory_order_relaxed);
     using namespace calendar_detail;
     Shape shape;
     if (out == nullptr || !describe(tasks, cluster_count, costs, &shape)) return false;
@@ -766,6 +789,7 @@ inline bool build_static_calendar(
     std::vector<std::vector<uint32_t>> successors(tasks.size());
     std::vector<uint32_t> prerequisites(tasks.size(), 0);
     size_t cube_rows = 0, join_count = 0;
+    uint64_t ordering_edges = 0;
     std::vector<uint32_t> next_block(tasks.size(), 0);
     std::vector<uint64_t> priority(tasks.size(), 0);
     std::vector<uint64_t> data_ready(tasks.size(), 0), task_complete(tasks.size(), 0);
@@ -780,6 +804,7 @@ inline bool build_static_calendar(
             successors[dep].push_back(id);
             ++prerequisites[id];
         }
+        ordering_edges += prerequisites[id];
     }
     // Use bottom-level ranks only with measured costs.
     if (!costs.empty()) {
@@ -959,9 +984,24 @@ inline bool build_static_calendar(
     }
 
     if (costs.empty()) {
-        schedule_vector_branches(tasks, cluster_count, successors, prerequisites);
-        place_vector_tails(tasks, cluster_count, successors, prerequisites);
+        schedule_vector_branches(tasks, cluster_count, successors, prerequisites, shape.has_resources);
+        place_vector_tails(tasks, cluster_count, successors, prerequisites, shape.has_resources);
         pipeline_cube_waves(tasks, cluster_count, successors, prerequisites, priority);
+    }
+
+    CalendarPlacementBatches batches;
+    if (costs.empty() && (shape.has_resources || options.record_batches)) batches.prepare(tasks.size());
+    CalendarResourceIndex local_index;
+    const CalendarResourceIndex *index = nullptr;
+    std::optional<ResourcePlacement> resources;
+    if (shape.has_resources) {
+        auto *shared = options.resource_index ? options.resource_index : &local_index;
+        if (!shared->tasks && !calendar_resource_index(tasks, shared)) return false;
+        index = shared;
+        if (index->tasks != tasks.data() || index->slots.size() != tasks.size()) return false;
+        for (const auto &node : index->nodes)
+            prerequisites[node.task] += tasks[node.task].resource_count;
+        if (!costs.empty()) resources.emplace(tasks, *index, cluster_count, shape.row_count, ordering_edges);
     }
 
     // Tasks in each class have the same earliest available placement time.
@@ -993,20 +1033,48 @@ inline bool build_static_calendar(
             !task.has_predicate && !task.may_defer && blocks % options.independent_vector_batches == 0) {
             width = blocks / options.independent_vector_batches;
         }
+        width = std::min(width, blocks - next_block[id]);
         const uint32_t mask = shape.tasks[id].role_mask;
         const bool reserved_mix =
             options.reserve_mix_cohort_start && mask == 7U && width == cluster_count && calendar_start_cohort(task);
         const uint64_t ready_time = reserved_mix ? data_ready[id] : data_ready[id] + slack[id];
         ready[{mask, width, reserved_mix}].future.push({id, ready_time, priority[id]});
     };
+    // Resource edges transmit readiness once in measured placement and
+    // placement completion once in cold placement. Neither adds a data delay.
+    std::vector<uint32_t> newly_ready;
+    const auto activate = [&](uint32_t id) {
+        add_ready(id);
+        if (!resources) return;
+        const auto *node = index->find(id);
+        if (!node || node->children.empty()) return;
+        newly_ready.clear();
+        newly_ready.push_back(id);
+        for (size_t i = 0; i < newly_ready.size(); ++i) {
+            const auto parent = newly_ready[i];
+            for (auto child : index->find(parent)->children) {
+                data_ready[child] = std::max(data_ready[child], data_ready[parent]);
+                if (--prerequisites[child] == 0) {
+                    add_ready(child);
+                    newly_ready.push_back(child);
+                }
+            }
+        }
+    };
     const auto release_successors = [&](uint32_t id) {
         for (uint32_t successor : successors[id]) {
             data_ready[successor] = std::max(data_ready[successor], task_complete[id]);
-            if (--prerequisites[successor] == 0) add_ready(successor);
+            if (--prerequisites[successor] == 0) activate(successor);
         }
+        if (resources) return resources->placed(id, add_ready);
+        if (const auto *node = index ? index->find(id) : nullptr) {
+            for (auto child : node->children)
+                if (--prerequisites[child] == 0) add_ready(child);
+        }
+        return true;
     };
     for (uint32_t id = 0; id < tasks.size(); ++id)
-        if (!tasks[id].inline_completed && prerequisites[id] == 0) add_ready(id);
+        if (!tasks[id].inline_completed && prerequisites[id] == 0 && !tasks[id].resource_count) activate(id);
 
     const auto worker_count = static_cast<size_t>(cluster_count) * lane_count;
     PlacementState state{std::vector<std::vector<PackedRow>>(worker_count), std::vector<uint64_t>(worker_count, 0), {}};
@@ -1078,6 +1146,7 @@ inline bool build_static_calendar(
         return occupancy;
     };
     std::vector<GroupCandidate> candidates;
+    std::vector<Placement> filtered;
     while (!ready.empty()) {
         candidates.clear();
         uint64_t start = UINT64_MAX;
@@ -1137,13 +1206,38 @@ inline bool build_static_calendar(
             selected = reservation->task;
         }
         const uint32_t mask = picked->first.mask;
-        const uint32_t width = picked->first.width;
+        const uint32_t requested = picked->first.width;
+        auto width = requested;
         auto &queue = picked->second;
+        const auto pop_selected = [&]() {
+            if (queue.available.empty()) queue.future.pop();
+            else queue.available.pop();
+            if (queue.future.empty() && queue.available.empty()) ready.erase(picked);
+        };
+        const bool restricted = resources && resources->restricted(selected.id);
+        ResourceLanes batch;
+        if (restricted) {
+            filtered.clear();
+            const auto capacity = mask == 2U || mask == 4U ? 2U * cluster_count : cluster_count;
+            auto choice = choices.begin(mask);
+            for (uint32_t i = 0; i < capacity && filtered.size() < requested; ++i, ++choice) {
+                if (choice->free_at > start && resources->pending(selected.id)) break;
+                if (resources->probe(selected.id, choice->cluster, choice->mask, batch)) filtered.push_back(*choice);
+                if (resources->exhausted()) return false;
+            }
+            width = static_cast<uint32_t>(filtered.size());
+            if (!width || (width < requested && tasks[selected.id].sync_start)) {
+                if (!resources->defer(selected.id)) return false;
+                pop_selected();
+                continue;
+            }
+            start = std::max(start, filtered.back().free_at);
+        }
         const ReadyTask reserved = selected;
         const uint64_t reserved_start = start;
         bool backfilled = false;
-        const uint64_t free_at = choices.ready_at(mask, width);
-        if (options.fill_wait_gaps && start > free_at && !queue.available.empty()) {
+        const uint64_t free_at = restricted ? filtered.back().free_at : choices.ready_at(mask, width);
+        if (options.fill_wait_gaps && width == requested && start > free_at && !queue.available.empty()) {
             // Inspect a bounded number of the same placement class. They can
             // run before the selected task if all its lanes still meet the
             // original start time.
@@ -1155,6 +1249,21 @@ inline bool build_static_calendar(
                 const uint64_t other_start = std::max(free_at, other.data_ready);
                 if (other.id != selected.id && other_start < start) {
                     if (wave_occupancy(other.id, width) <= start - other_start) {
+                        // The two batches share exactly these lanes. If both
+                        // have resource constraints, avoid a speculative pair.
+                        if (resources && resources->restricted(other.id)) {
+                            ResourceLanes earlier;
+                            auto lane = choices.begin(mask);
+                            bool safe = !restricted;
+                            for (uint32_t i = 0; safe && i < width; ++i, ++lane)
+                                safe = resources->probe(other.id, lane->cluster, lane->mask, earlier);
+                            if (resources->exhausted()) return false;
+                            if (!safe) {
+                                deferred[deferred_count++] = other;
+                                continue;
+                            }
+                            if (!resources->commit(other.id, earlier)) return false;
+                        }
                         selected = other;
                         start = other_start;
                         backfilled = true;
@@ -1175,9 +1284,9 @@ inline bool build_static_calendar(
             const bool fixed = options.stable_mix_blocks && task.is_mix && task.sync_start && !task.has_predicate &&
                                !task.may_defer && task.active_mask == 7 &&
                                task.block_num == static_cast<int32_t>(cluster_count);
-            const bool ranked = !backfilled && prefer_shorter_clusters(id, width);
+            const bool ranked = !restricted && !backfilled && prefer_shorter_clusters(id, width);
             for (uint32_t i = 0; i < width; ++i, ++choice) {
-                const auto &placement = ranked ? preferred[i] : *choice;
+                const auto &placement = restricted ? filtered[i] : (ranked ? preferred[i] : *choice);
                 const uint32_t index = next_block[id]++;
                 const uint32_t block = fixed ? placement.cluster : (reorder ? block_order[id][index].second : index);
                 const uint64_t complete =
@@ -1186,22 +1295,31 @@ inline bool build_static_calendar(
             }
             return next_block[id] == static_cast<uint32_t>(tasks[id].block_num);
         };
+        if (restricted && !resources->commit(reserved.id, batch)) return false;
+        const auto record = [&](uint32_t id) {
+            return batches.record(id, next_block[id], width, static_cast<uint32_t>(tasks[id].block_num));
+        };
+        if (!batches.empty() && (!record(selected.id) || (backfilled && !record(reserved.id)))) return false;
         const bool selected_done = place(selected.id, start);
         // Commit the reservation on the same placements before allowing a
         // different resource class to compete for any overlapping lane.
         const bool reserved_done = backfilled ? place(reserved.id, reserved_start) : selected_done;
-        choices.update(mask, width);
-        if (reserved_done) {
-            if (queue.available.empty()) queue.future.pop();
-            else queue.available.pop();
-        }
-        if (backfilled && !selected_done) queue.available.push(selected);
-        if (queue.future.empty() && queue.available.empty()) ready.erase(picked);
-        if (backfilled && selected_done) release_successors(selected.id);
-        if (reserved_done) release_successors(reserved.id);
+        // A resource reservation can skip the earliest lane. Update the
+        // physical lane that was actually used for a single-block batch.
+        choices.update(mask, width, restricted ? filtered.front() : *choices.begin(mask));
+        const bool resize =
+            !reserved_done && (width != requested ||
+                               static_cast<uint32_t>(tasks[reserved.id].block_num) - next_block[reserved.id] < width);
+        if (reserved_done || resize) pop_selected();
+        if (resize) add_ready(reserved.id);
+        if (backfilled && !selected_done) add_ready(selected.id);
+        if (backfilled && selected_done && !release_successors(selected.id)) return false;
+        if (reserved_done && !release_successors(reserved.id)) return false;
     }
 
-    return pack(state, tasks, shape.row_count, out);
+    if (!pack(state, tasks, shape.row_count, out)) return false;
+    out->batches = std::move(batches);
+    return true;
 }
 
 struct CalendarReplay {

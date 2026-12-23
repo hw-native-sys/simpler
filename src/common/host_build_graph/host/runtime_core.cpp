@@ -214,9 +214,14 @@ static const OrchOps s_orch_ops = {
 #endif
     .graph_record_start = graph_record_start_impl,
     .graph_record_wait = graph_record_wait_impl,
-    .retain_graph_config_id = [](OrchContext *ctx) {
-        return ctx->retain_graph_config_id;
-    },
+    .retain_graph_config_id =
+        [](OrchContext *ctx) {
+            return ctx->retain_graph_config_id;
+        },
+    .submit_task_with_resource_deps =
+        [](OrchContext *ctx, const MixedKernels &k, const CoreTaskArgs &a, const TaskId *deps, uint32_t count) {
+            return ctx->orchestrator->submit_task_with_resource_deps(k, a, deps, count);
+        },
 };
 
 // Only the Host orchestration context holds the ops table.
