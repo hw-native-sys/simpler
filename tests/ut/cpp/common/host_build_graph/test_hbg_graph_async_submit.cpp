@@ -22,7 +22,9 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "host_build_graph/host/graph_recorder_pool.h"
@@ -65,6 +67,7 @@ struct FakeRuntime {
     uint32_t begin_explicit_dep_count{0};
     TaskId begin_first_explicit_dep{TaskId::invalid()};
     int prepare_calls{0};
+    int config_body_calls{0};
     int end_calls{0};
     // A recorded body reports a fatal on the recorder thread while the bind thread
     // reads it, which is what the runtime's own fatal_code is atomic for.
@@ -276,6 +279,42 @@ const OrchOps kFakeOps = {
 };
 
 }  // namespace
+
+TEST(HbgGraphAsyncSubmit, AllocationForwardsAllOutputsInOrderAndRejectsOverflow) {
+    OrchOps ops = kFakeOps;
+    ops.alloc_tensors = [](OrchContext *, const CoreTaskArgs &args) {
+        for (int32_t i = 0; i < args.tensor_count(); ++i) {
+            EXPECT_EQ(args.tag(i), TensorArgType::OUTPUT);
+            EXPECT_EQ(args.tensor(i).create_info().shapes[0], static_cast<uint32_t>(i + 1));
+        }
+        TaskOutputTensors outputs;
+        outputs.set_task_id(TaskId::make_global(args.tensor_count()));
+        return outputs;
+    };
+    FakeRuntime fake{};
+    fake.ops = &ops;
+    framework_bind_orch_context(reinterpret_cast<OrchContext *>(&fake));
+    std::array<TensorCreateInfo, MAX_TENSOR_ARGS + 1> infos;
+    for (uint32_t i = 0; i < infos.size(); ++i) {
+        const uint32_t shape[] = {i + 1};
+        infos[i] = TensorCreateInfo(shape, 1);
+    }
+    EXPECT_EQ(alloc_tensors(infos[0], infos[1]).task_id(), TaskId::make_global(2));
+    EXPECT_EQ(
+        alloc_tensors(static_cast<const TensorCreateInfo *>(infos.data()), uint32_t{3}).task_id(),
+        TaskId::make_global(3)
+    );
+    const auto rejected = std::apply(
+        [](const auto &...outputs) {
+            return alloc_tensors(outputs...);
+        },
+        infos
+    );
+    framework_bind_orch_context(nullptr);
+    EXPECT_FALSE(rejected.task_id().is_valid());
+    EXPECT_EQ(fake.report_fatal_calls, 1);
+    EXPECT_EQ(fake.fatal_code, SIMPLER_ERROR_INVALID_ARGS);
+}
 
 TEST(HbgGraphAsyncSubmit, PrewarmedRecorderPoolGrowsPastThePrewarmedCount) {
     // One more than the prewarmed count, so the pool must create a worker for
@@ -650,7 +689,138 @@ struct SubmitConfig : simpler::hbg::ConfigBase {
 void config_graph_body(const GraphTaskArgs & /*args*/, const SubmitConfig & /*config*/) {}
 void default_graph_body(const GraphTaskArgs & /*args*/) {}
 
+struct RecordingConfig : SubmitConfig {
+    explicit RecordingConfig(int value) :
+        SubmitConfig(value) {}
+    RecordingConfig(const RecordingConfig &other) :
+        SubmitConfig(other) {
+        if (other.reject_copy || (other.reject_prepared_copy && as_fake(current_orch_context())->prepare_calls != 0)) {
+            throw std::runtime_error("recording Config copy");
+        }
+    }
+    bool operator==(const RecordingConfig &other) const { return variant == other.variant; }
+    uint64_t hash() const { return SubmitConfig::hash(); }
+    bool reject_copy{false};
+    bool reject_prepared_copy{false};
+    mutable bool cache_ready{false};
+};
+
+void read_recording_config(const GraphTaskArgs &, const RecordingConfig &config) {
+    EXPECT_EQ(config.variant, 9);
+    config.cache_ready = true;
+    as_fake(current_orch_context())->config_body_calls++;
+}
+
+bool reject_after_taking_job(OrchContext *, const GraphTaskArgs &, void *job) {
+    auto &record = *static_cast<std::function<void(const GraphTaskArgs &)> *>(job);
+    auto discarded = std::move(record);
+    EXPECT_TRUE(discarded);
+    return false;
+}
+
 }  // namespace
+
+TEST(HbgGraphAsyncSubmit, AHitNeedsNoRecordingCopyAndTheWorkerOwnsItsConfig) {
+    FakeBoundary boundary;
+    FakeRuntime fake{};
+    fake.ops = &kFakeOps;
+    fake.boundaries = &boundary;
+    fake.boundary_capacity = 1;
+    framework_bind_orch_context(reinterpret_cast<OrchContext *>(&fake));
+    GraphTaskArgs args;
+    RecordingConfig config{9};
+    {
+        ScopeGuard scope;
+        const auto first = rt_submit_configured_graph(0x9011, read_recording_config, args, config, std::nullopt);
+        EXPECT_TRUE(first.recording);
+        config.variant = 10;
+        RecordingConfig same{9};
+        same.reject_copy = true;
+        EXPECT_NO_THROW({
+            auto hit = rt_submit_configured_graph(0x9011, read_recording_config, args, same, std::nullopt);
+            EXPECT_FALSE(hit.recording);
+            EXPECT_FALSE(hit.has_error);
+        });
+    }
+    rt_graph_commit();
+    EXPECT_EQ(fake.prepare_overlaps, 1);
+    EXPECT_EQ(fake.config_body_calls, 1);
+    EXPECT_FALSE(config.cache_ready);
+    EXPECT_EQ(fake.end_calls, 1);
+    framework_finish_orch();
+    framework_bind_orch_context(nullptr);
+}
+
+TEST(HbgGraphAsyncSubmit, InlineRecordingOwnsItsConfig) {
+    for (bool reject : {false, true}) {
+        SCOPED_TRACE(reject);
+        OrchOps ops = kFakeOps;
+        ops.graph_record_start = reject ? reject_after_taking_job : nullptr;
+        FakeBoundary boundary;
+        FakeRuntime fake{};
+        fake.ops = &ops;
+        fake.boundaries = &boundary;
+        fake.boundary_capacity = 1;
+        fake.later_submit_entered = true;  // Inline prepare cannot wait for a later submission.
+        framework_bind_orch_context(reinterpret_cast<OrchContext *>(&fake));
+        GraphTaskArgs args;
+        RecordingConfig config{9};
+        const auto result = rt_submit_configured_graph(0x9013, read_recording_config, args, config, std::nullopt);
+        EXPECT_TRUE(result.recording);
+        EXPECT_FALSE(result.has_error);
+        EXPECT_FALSE(config.cache_ready);
+        EXPECT_EQ(fake.prepare_calls, 1);
+        EXPECT_EQ(fake.config_body_calls, 1);
+        EXPECT_EQ(fake.end_calls, 1);
+        EXPECT_EQ(fake.abort_calls.load(), 0);
+        framework_finish_orch();
+        framework_bind_orch_context(nullptr);
+    }
+}
+
+TEST(HbgGraphAsyncSubmit, ThrowingInlineConfigCopyAbortsThePreparedRecording) {
+    OrchOps ops = kFakeOps;
+    ops.graph_record_start = reject_after_taking_job;
+    FakeBoundary boundary;
+    FakeRuntime fake{};
+    fake.ops = &ops;
+    fake.boundaries = &boundary;
+    fake.boundary_capacity = 1;
+    fake.later_submit_entered = true;
+    framework_bind_orch_context(reinterpret_cast<OrchContext *>(&fake));
+    GraphTaskArgs args;
+    RecordingConfig config{9};
+    config.reject_prepared_copy = true;
+    EXPECT_THROW(
+        rt_submit_configured_graph(0x9014, read_recording_config, args, config, std::nullopt), std::runtime_error
+    );
+    EXPECT_EQ(fake.prepare_calls, 1);
+    EXPECT_EQ(fake.config_body_calls, 0);
+    EXPECT_EQ(fake.end_calls, 0);
+    EXPECT_EQ(fake.abort_calls.load(), 1);
+    EXPECT_EQ(fake.abort_handle, &fake);
+    framework_finish_orch();
+    framework_bind_orch_context(nullptr);
+}
+
+TEST(HbgGraphAsyncSubmit, ThrowingJobCaptureAbortsTheAdmittedRecording) {
+    FakeBoundary boundary;
+    FakeRuntime fake{};
+    fake.ops = &kFakeOps;
+    fake.boundaries = &boundary;
+    fake.boundary_capacity = 1;
+    framework_bind_orch_context(reinterpret_cast<OrchContext *>(&fake));
+    GraphTaskArgs args;
+    RecordingConfig config{9};
+    const auto key = simpler::hbg::retain_config(0x9012, config);
+    config.reject_copy = true;
+    EXPECT_THROW(rt_submit_graph_impl(key, args, read_recording_config, std::nullopt, config), std::runtime_error);
+    EXPECT_EQ(fake.abort_calls.load(), 1);
+    EXPECT_EQ(fake.abort_handle, &fake);
+    EXPECT_EQ(fake.prepare_calls, 0);
+    framework_finish_orch();
+    framework_bind_orch_context(nullptr);
+}
 
 // Submitting with a Config retains it, and framework_finish_orch releases it. Those two
 // together are what keeps the registry covering the same window as the host's Graph

@@ -558,10 +558,9 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
 void retain_profile_state(
     Runtime *runtime, const HostApi *api, void *device, const void *scheduler, const PercounterLayout &layout,
     const std::vector<int64_t> &folded_task_indices, const std::vector<int64_t> &inline_completed_task_indices,
-    const std::vector<GraphInvocationInput> &invocations,
-    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, const CalendarImage &calendar,
-    const GraphPlanInput &graph_plan
+    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, const CalendarImage &calendar
 ) {
+    const auto &invocations = calendar.instances;
     if (layout.profiling_level == 0 || (layout.profiling_level == 1 && invocations.empty())) return;
     std::ostringstream graphs;
     if (layout.profiling_level <= 2 && !invocations.empty()) {
@@ -592,8 +591,8 @@ void retain_profile_state(
         mapping << '[';
         for (size_t i = 0; i < invocations.size(); ++i) {
             const auto &invocation = invocations[i];
-            const uint64_t body = calendar.body_bases[i];
-            const uint64_t end = body + graph_plan.templates[invocation.template_index].tasks.size();
+            const uint64_t body = invocation.body_base;
+            const uint64_t end = body + invocation.task_count;
             if (i != 0) mapping << ',';
             mapping << '[' << body << ',' << end << ','
                     << TaskId::to_uint64(TaskId::make_sub_task(invocation.shell_task_id, 0)) << ']';
@@ -616,7 +615,7 @@ void retain_profile_state(
                 calendar.load<CalendarGraphBinding>(header.patch_offset + rank * sizeof(CalendarGraphBinding));
             for (uint32_t j = 0; j < g.exit_count; ++j) {
                 const auto local = calendar.load<uint32_t>(g.exits + j * sizeof(uint32_t));
-                completion_tasks.emplace(g.auxiliary + j * sizeof(CalendarWait), calendar.body_bases[rank] + local);
+                completion_tasks.emplace(g.auxiliary + j * sizeof(CalendarWait), invocations[rank].body_base + local);
             }
         }
         for (uint32_t i = 0; i < header.span_count; ++i) {

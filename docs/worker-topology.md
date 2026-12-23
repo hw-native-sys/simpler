@@ -49,6 +49,39 @@ With an explicit root address, resolution accepts example addresses without chec
 
 Device ownership is checked by resolved IPv4 address and device number. Use one address per physical host throughout the tree. Offline resolution cannot tell whether different addresses belong to the same machine.
 
+## Host CPUs for local A5 chip processes
+
+On Linux, an L3 Worker starting multiple local A5 `host_build_graph` chip
+children by fork plans CPU affinity once before starting them. It uses the
+launching thread's allowed CPUs, groups hardware threads of the same physical
+core, and keeps each rank within one NUMA node. The initial plan maximizes the
+minimum number of physical cores per rank. It reserves local slots for
+all ranks first, then places displaced ranks on the nearest available
+nodes. Ranks without hints share the remaining capacity in local
+`device_ids` order. A node's ranks share its cores as evenly as possible.
+
+To keep submission and recording threads on the same L3 cache, the planner
+then checks the unified L3 sharing lists in Linux sysfs only for CPUs
+assigned to a rank by the initial plan. It narrows each
+rank's mask only if every rank can keep a whole L3 group within its initial
+mask. The groups must have equal physical core counts, each with at least
+three cores and more than half of its rank's initial cores. For example,
+a 12-core mask covering one complete 8-core L3 group and half of another
+can shrink to the complete group. If any rank fails these checks or cache
+information is missing or inconsistent, all ranks keep the initial plan.
+
+Only the device file lookup translates logical indices through
+`ASCEND_RT_VISIBLE_DEVICES`. Each child still initializes the original
+logical device. An invalid mapping, an out-of-range index or a container
+mapping via `ASCEND_VISIBLE_DEVICES` leaves the rank without a locality hint.
+
+Each child narrows its own mask before runtime initialization. The parent,
+SubWorkers and the caller's memory policy stay unchanged. These masks do
+not reserve CPUs against other processes. If topology is incomplete or
+there are fewer than three physical cores per rank on this basis, the
+children keep their inherited masks. A denied affinity change also leaves
+that child on its inherited mask.
+
 ## Inspect an L4 tree
 
 `children`, `workers` and `subworkers` are tuples in declaration order. An index selects a position. Use `tree["name"]` for a direct child. `global_device_rank` counts only L2 Workers, starting at zero in depth-first order by ascending logical ID at each parent. All other nodes report `None`.

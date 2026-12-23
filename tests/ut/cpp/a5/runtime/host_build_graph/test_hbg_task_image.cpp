@@ -219,6 +219,7 @@ TEST_F(CalendarTaskImage, PacketKeepsShortVectorsAlignedAcrossGraphAndEmptyTasks
     ASSERT_EQ(packet.tensor_slots, 1U);
     auto packed = image(layout.end);
     auto *out = static_cast<char *>(packed.get());
+    std::memset(out, 0xa5, layout.end);
     std::vector<HbgImageRelocation> entries;
     ASSERT_EQ(task_image::pack(source(), capacity, usage, layout, {0, 0}, out, 0, true, &entries), layout.end);
     ASSERT_EQ(entries.size(), 1U);
@@ -232,6 +233,9 @@ TEST_F(CalendarTaskImage, PacketKeepsShortVectorsAlignedAcrossGraphAndEmptyTasks
     EXPECT_EQ(task_image::payload(out, layout, 2).scalar_data(), args + 16);
     EXPECT_EQ(task_image::payload(out, layout, 3).scalar_data(), args + 24);
     EXPECT_EQ(args[24], 97U);
+    for (size_t i = 0; i < (layout.end - layout.scalar_pool) / sizeof(uint64_t); ++i) {
+        if (i != 8 && i != 24) EXPECT_EQ(args[i], 0U) << i;
+    }
 }
 
 TEST_F(CalendarTaskImage, FullRelocationTableFallsBackWithoutTruncation) {

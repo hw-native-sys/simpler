@@ -94,6 +94,50 @@ TEST(HbgTensorContiguity, TensorMapRecognizesTheSameRowView) {
     EXPECT_EQ(entry.check_overlap(row), OverlapStatus::COVERED);
 }
 
+TEST(HbgTensorContiguity, NestedViewsKeepTheirCreatorAndRecomputeTheActiveGeometry) {
+    const uint32_t shape[] = {4, 6, 8};
+    auto tensor = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0x1000), shape, 3);
+    tensor.owner_task_id = TaskId::make_global(17);
+    tensor.version = 3;
+    const uint32_t sizes[] = {2, 3, 4};
+    const uint32_t offsets[] = {1, 2, 1};
+    const auto window = tensor.view(sizes, offsets, true);
+    EXPECT_FALSE(window.is_contiguous);
+    EXPECT_EQ(window.start_offset, 65U);
+    EXPECT_EQ(window.extent_elem_cache, 68U);
+    EXPECT_TRUE(window.manual_dep);
+    EXPECT_EQ(window.owner_task_id, tensor.owner_task_id);
+    EXPECT_EQ(window.version, tensor.version);
+    const uint32_t row_shape[] = {1, 1, 3};
+    const uint32_t row_offsets[] = {1, 2, 1};
+    const auto row = window.view(row_shape, row_offsets);
+    EXPECT_TRUE(row.is_contiguous);
+    EXPECT_FALSE(row.manual_dep);
+    EXPECT_EQ(row.start_offset, 130U);
+    EXPECT_EQ(row.extent_elem_cache, 3U);
+    const uint32_t reshaped[] = {3, 1};
+    const auto flat = row.reshape(reshaped, 2, true);
+    EXPECT_EQ(flat.buffer.addr, tensor.buffer.addr);
+    EXPECT_EQ(flat.buffer.size, tensor.buffer.size);
+    EXPECT_EQ(flat.owner_task_id, tensor.owner_task_id);
+    EXPECT_EQ(flat.start_offset, row.start_offset);
+    EXPECT_EQ(flat.address_space, row.address_space);
+    EXPECT_EQ(flat.dtype, row.dtype);
+    EXPECT_EQ(flat.version, row.version);
+    EXPECT_TRUE(flat.manual_dep);
+    EXPECT_EQ(flat.ndims, 2U);
+    EXPECT_EQ(flat.shapes[0], 3U);
+    EXPECT_EQ(flat.strides[0], 1U);
+    EXPECT_EQ(flat.extent_elem_cache, 3U);
+    const uint32_t empty_shape[] = {2, 0, 4};
+    const uint32_t beyond[] = {90, 90, 90};
+    const auto empty = window.view(empty_shape, beyond);
+    EXPECT_EQ(empty.start_offset, window.start_offset);
+    EXPECT_EQ(empty.extent_elem_cache, 0U);
+    EXPECT_TRUE(empty.is_contiguous);
+    EXPECT_EQ(empty.strides[0], 48U);
+}
+
 TEST(HbgTensorContiguity, GraphImageCopyPreservesGappedStorage) {
     const uint32_t shapes[] = {64, 1};
     const uint32_t strides[] = {2, 64};

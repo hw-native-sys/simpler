@@ -81,7 +81,7 @@ struct CalendarBindings {
 
 struct CalendarImage : CalendarBindings {
     const CalendarBindings *fixed{};
-    std::vector<uint32_t> body_bases;
+    std::vector<GraphInstanceLayout> instances;
     uint32_t active_slices{};
     uint32_t exclusive_urma_task_count{};
     uint32_t fanin_slots{};
@@ -142,7 +142,7 @@ private:
 // Offsets address the owning calendar's flat arrays. A Graph slot can
 // interrupt the outer lanes, but owns no rows or plan from its child.
 struct CalendarSpan {
-    uint32_t first_lane{}, first_row{}, row_count{}, row_bytes{}, first_byte{};
+    uint32_t first_lane{}, first_row{}, row_count{}, record_bytes{}, first_byte{};
     uint32_t first_task{}, task_count{}, binding_count{}, longest{};
     uint32_t first_exit{}, exit_count{}, exit_worker{};
     uint32_t exclusive_urma_task_count{};
@@ -152,7 +152,7 @@ struct CalendarSpan {
     uint32_t first_barrier{}, barrier_count{};
     uint32_t auxiliary_bytes{}, use_count{}, active_lanes{};
     uint32_t standalone_bindings{};
-    uint32_t graph_tasks{}, graph_waits{}, graph_wait_count{};
+    uint32_t graph_tasks{}, graph_waits{}, graph_exits{}, graph_wait_count{};
     std::array<uint32_t, CALENDAR_FUSED_FANIN_MAX_PRODUCERS + 1> fusion_counts{};
 };
 
@@ -202,13 +202,12 @@ struct CalendarSource {
         bool boot_finish{};
     };
     std::unique_ptr<OrdinaryRecords> ordinary;
+    // Graph rows include the body-local task, wait and exit tables at row-relative offsets.
     std::vector<std::byte> rows;
     std::vector<uint32_t> row_tasks;
     std::vector<CalendarLaneSlice> lanes;
     std::vector<uint8_t> lane_flags;
     std::vector<Task> tasks;
-    std::vector<CalendarGraphTask> graph_tasks;
-    std::vector<CalendarGraphWait> graph_waits;
     std::vector<CalendarImage::WaitPatch> waits;
     std::vector<CalendarImage::FusedFanin> fusions;
     std::vector<uint32_t> exits;
@@ -237,9 +236,8 @@ bool encode_calendar_rows(
 // All offsets and borrowed sources in this layout expire with the bind.
 struct CalendarUpload {
     struct Span {
-        uint32_t rows{}, chains{}, members{}, bindings{}, auxiliary{}, uses{}, pmu{}, base{}, sequence{};
-        uint32_t tasks{}, waits{}, exits{}, fanin_base{};
         uint64_t argument_offset{};
+        uint32_t rows{}, chains{}, members{}, bindings{}, auxiliary{}, pmu{}, base{}, sequence{}, fanin_base{};
         uint32_t slices{}, references{}, first_span{}, last_span{};
         bool sampled{};
     };
@@ -251,7 +249,7 @@ struct CalendarUpload {
     std::vector<Span> spans;
     const CalendarSource::OrdinaryRecords *outer{};
     std::vector<CalendarLane> lanes;
-    uint32_t replica_stride{};
+    uint32_t replica_stride{}, uses{};
     uint64_t graph_argument_bytes{}, graph_argument_base{};
 };
 

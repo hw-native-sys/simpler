@@ -247,10 +247,8 @@ bool compact_graph_heap(
 
 }  // namespace
 
-// Move a captured boundary's parameters into the recording's own address space: each
-// tensor takes a recording-space address and an owner naming its own parameter index.
-// Returns false when the boundary is not one this runtime can represent. No tensor is
-// rewritten on that path, so the boundary still holds the caller's own addresses and owners.
+// Validate the alias partition before borrowing any storage. Capture the caller's
+// tensor metadata and assign each copy a recording-space address and parameter index.
 //
 // This is what closes the recording: after it, no address or provenance the caller owns is
 // reachable from the body, so a Graph recorded from it is a faithful relocatable
@@ -263,40 +261,52 @@ bool compact_graph_heap(
 // replays a DAG the body never had, while merging two buffers onto one invents edges it
 // never had. The partition graph_alias_partition settles is what makes both impossible.
 //
-// Runs on the submitting thread, before the entry is published, which is what keeps
-// GraphBoundary written once and read-only thereafter.
-bool graph_boundary_relocate_params(GraphBoundary &boundary) {
-    boundary.param_used_heap_size = 0;
-    const int32_t tensor_count = boundary.params.tensor_count();
-    if (tensor_count <= 0) return true;
-
-    // Built before the rewrite below, so it holds the caller's own geometry: this is what
-    // a later invocation's arguments are compared against, and the rewrite only replaces
-    // the buffer address and the owner, neither of which is compared.
-    boundary.match_info.tensors.resize(static_cast<size_t>(tensor_count));
-    for (int32_t i = 0; i < tensor_count; ++i) {
-        boundary.match_info.tensors[i] = graph_boundary_tensor_match_of(boundary.tensors[i], boundary.params.tag(i));
-    }
-
-    std::array<uint16_t, GRAPH_MAX_TENSOR_ARGS> alias_rep{};
-    if (!graph_alias_partition(boundary.params, alias_rep.data())) return false;
-
-    // A parameter takes as much of the recording space as its argument takes of the real
-    // heap, so the space stays a mirror of the heap a replay will need. Only a
-    // representative claims room; the rest of its partition joins it at the same address.
-    std::array<uint64_t, GRAPH_MAX_TENSOR_ARGS> base_of_rep{};
+// Capture finishes before the submitting thread publishes the entry. The recorder
+// reads the captured parameters and transfers match_info under the publication lock.
+bool graph_capture_boundary(GraphBoundary &boundary, const GraphTaskArgs &args) {
+    const int32_t tensor_count = args.tensor_count();
+    std::array<uint16_t, GRAPH_MAX_TENSOR_ARGS> alias_rep;
+    if (!graph_alias_partition(args, alias_rep.data())) return false;
+    boundary.tensors.reserve(tensor_count);
+    boundary.match_info.tensors.reserve(tensor_count);
     uint64_t cursor = 0;
     for (int32_t i = 0; i < tensor_count; ++i) {
-        simpler::hbg::Tensor &owned = boundary.tensors[i];
-        const int32_t rep = alias_rep[i];
-        boundary.match_info.tensors[i].alias_rep = alias_rep[i];
-        if (rep == i) {
-            base_of_rep[rep] = GRAPH_RECORD_BASE + cursor;
+        auto &owned = boundary.tensors.emplace_back(args.tensor(i).ref());
+        auto &match = boundary.match_info.tensors.emplace_back(graph_boundary_tensor_match_of(owned, args.tag(i)));
+        match.alias_rep = alias_rep[i];
+        // Representatives precede their aliases. Only a representative reserves space.
+        if (match.alias_rep == i) {
+            owned.buffer.addr = GRAPH_RECORD_BASE + cursor;
             cursor += CHIP_ALIGN_UP(owned.buffer.size, PACKED_OUTPUT_ALIGN);
+        } else {
+            owned.buffer.addr = boundary.tensors[match.alias_rep].buffer.addr;
         }
-        owned.buffer.addr = base_of_rep[rep];
         owned.owner_task_id = TaskId::make_param(i);
+        switch (args.tag(i)) {
+        case TensorArgType::INPUT:
+            boundary.params.add_input(owned);
+            break;
+        case TensorArgType::OUTPUT_EXISTING:
+            boundary.params.add_output(owned);
+            break;
+        case TensorArgType::INOUT:
+            boundary.params.add_inout(owned);
+            break;
+        case TensorArgType::NO_DEP:
+            boundary.params.add_no_dep(owned);
+            break;
+        case TensorArgType::OUTPUT:
+            // GraphTaskArgs::add_output rejects a TensorCreateInfo at compile time, so no
+            // boundary carries this tag. The case exists because the switch is exhaustive.
+            always_assert(false && "a Graph boundary cannot hold a runtime-allocated output");
+            break;
+        }
     }
+    boundary.params.gen_scalar_params_from_args(args);
+    boundary.params.launch_spec = args.launch_spec;
+    boundary.params.set_allow_early_resolve(args.allow_early_resolve());
+    if (args.task_timing_slot() != TASK_TIMING_SLOT_NONE) boundary.params.set_task_timing_slot(args.task_timing_slot());
+    boundary.params.set_predicate(args.predicate());
     boundary.param_used_heap_size = cursor;
     return true;
 }
@@ -394,7 +404,7 @@ std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
     //
     // No lower bound: a body that reaches its buffers through its Config passes no tensors, and
     // nothing here indexes one. The only reader of a boundary tensor on this path is a body
-    // tensor whose owner names a parameter, and `graph_boundary_relocate_params` stamps a PARAM
+    // tensor whose owner names a parameter, and `graph_capture_boundary` stamps a PARAM
     // owner once per boundary tensor — so a boundary of none produces no such owner.
     if (recording.unsupported || recording.task_count == 0 || recording.task_count > SUB_TASK_MAX_NUM ||
         recording.bound_boundary().params.tensor_count() > GRAPH_MAX_TENSOR_ARGS) {

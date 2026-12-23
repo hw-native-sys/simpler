@@ -296,8 +296,10 @@ bool graph_submit_outer(
         args.tensor_count(),       args.tensor_data(), args.tag_data(), static_cast<int32_t>(args.explicit_dep_count()),
         args.explicit_deps_data(),
     };
-    const int32_t tensormap_needed = count_registrable_outputs(boundary_inputs, orch->in_manual_scope());
-    if (tensormap_needed > 0 && !ensure_tensormap_capacity(orch, tensormap_needed)) return false;
+    if (orch->tensor_map.free_entries() < tensor_slots) {
+        const int32_t needed = count_registrable_outputs(boundary_inputs, orch->in_manual_scope());
+        if (needed > 0 && !ensure_tensormap_capacity(orch, needed)) return false;
+    }
     const TaskAllocResult allocation = allocator.alloc(defer_heap ? 0 : owned_heap);
     if (allocation.failed()) {
         orch_mark_fatal(orch, SIMPLER_ERROR_HEAP_RING_DEADLOCK);
@@ -365,9 +367,7 @@ bool graph_submit_outer(
     // once here.
     next_fanin_seen_epoch(orch);
     int32_t *fanin_slots = payload.fanin_data();
-    auto emit = [&](TaskId producer_id) -> bool {
-        return append_fanin_or_fail(*orch, producer_id, fanin_slots, payload.fanin_count);
-    };
+    const simpler::hbg::TaskFaninWriter emit(*orch, fanin_slots, payload.fanin_count);
     // An outer GRAPH task is an ordinary task, so the dependency graph
     // has to carry it: without this the whole Graph — and every edge into it —
     // is absent from deps.json, leaving a run of 40 replays described by only its
@@ -399,8 +399,14 @@ bool graph_submit_outer(
         // fanin computation succeeded.
         dep_gen_host_graph_end_task();
         if (!ok) return false;
-    } else if (!compute_task_fanin(boundary_inputs, orch->tensor_map, orch->in_manual_scope(), emit)) {
-        return false;
+    } else {
+        auto already_seen = [&](TaskId producer) {
+            return emit.contains(producer);
+        };
+        if (!compute_task_fanin(
+                boundary_inputs, orch->tensor_map, orch->in_manual_scope(), emit, NoDepAnnotate{}, already_seen
+            ))
+            return false;
     }
     register_task_outputs(boundary_inputs, task_id, orch->tensor_map, orch->in_manual_scope());
     // The region's length is settled, so the cursor closes it at the real count. The
@@ -972,56 +978,7 @@ GraphScopeResult OrchestratorState::graph_begin_inner(
 #if SIMPLER_DFX
     entry->submit_idx = g_orch_submit_idx;
 #endif
-    // The boundary is built once, here, and only read afterwards -- by the recorder that
-    // picks this entry up, and by later same-key submissions comparing against it.
-    //
-    // Tensors are filled before any TensorRef is made to point at them: `tensors` is a
-    // fixed-size array precisely so those pointers cannot move, but a slot must still hold
-    // its value before args names it.
-    GraphBoundary &boundary = entry->boundary;
-    for (int32_t i = 0; i < args.tensor_count(); ++i) {
-        boundary.tensors[i] = args.tensor(i).ref();
-    }
-    // Each parameter is named by reference, so the tensors below stay the storage `params`
-    // reads through.
-    for (int32_t i = 0; i < args.tensor_count(); ++i) {
-        simpler::hbg::Tensor &owned = boundary.tensors[i];
-        switch (args.tag(i)) {
-        case TensorArgType::INPUT:
-            boundary.params.add_input(owned);
-            break;
-        case TensorArgType::OUTPUT_EXISTING:
-            boundary.params.add_output(owned);
-            break;
-        case TensorArgType::INOUT:
-            boundary.params.add_inout(owned);
-            break;
-        case TensorArgType::NO_DEP:
-            boundary.params.add_no_dep(owned);
-            break;
-        case TensorArgType::OUTPUT:
-            // GraphTaskArgs::add_output rejects a TensorCreateInfo at compile time, so no
-            // boundary carries this tag. The case exists because the switch is exhaustive.
-            always_assert(false && "a Graph boundary cannot hold a runtime-allocated output");
-            break;
-        }
-    }
-    // Values resolved into slots that each name themselves, so `params` stays the basis
-    // recording resolves against.
-    boundary.params.gen_scalar_params_from_args(args);
-    boundary.params.launch_spec = args.launch_spec;
-    boundary.params.set_allow_early_resolve(args.allow_early_resolve());
-    if (args.task_timing_slot() != TASK_TIMING_SLOT_NONE) {
-        boundary.params.set_task_timing_slot(args.task_timing_slot());
-    }
-    // Before anything reads these tensors: the parameters move into the recording's own
-    // address space here, so every reader downstream -- the body, the recorder, a later
-    // same-key submission -- sees one consistent set of addresses. `params` already names
-    // them, and by reference, so it carries the move across.
-    //
-    // The entry is dropped before it is published, so a boundary this runtime cannot
-    // represent leaves no partial recording behind.
-    if (!graph_boundary_relocate_params(boundary)) {
+    if (!graph_capture_boundary(entry->boundary, args)) {
         orch->report_fatal(
             SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "%s",
             "[GraphExecution] boundary tensors must name non-empty buffers, and two at one address must "
@@ -1030,7 +987,6 @@ GraphScopeResult OrchestratorState::graph_begin_inner(
         result.has_error = true;
         return result;
     }
-    boundary.params.set_predicate(args.predicate());
     GraphInflightRecording *entry_ptr = entry.get();
     state->inflight.emplace(graph_key, std::move(entry));
     state->inflight_count.store(state->inflight.size(), std::memory_order_release);
@@ -1176,11 +1132,6 @@ bool OrchestratorState::graph_end() {
     }
     const bool built = layout.has_value() && graph_pack_image(*recording, *layout, image);
     if (built) {
-        // The boundary the reuse condition is checked against. Copied because the entry
-        // holding it is drained at graph_commit while the Graph stays in the cache.
-        // The counts are not copied: they are in the image, where the device checks this
-        // invocation's argument counts against them.
-        record.boundary_match_info = recording->bound_boundary().match_info;
         ORCH_PHASE_END_WITH_INDEX(HostPhaseKind::OrchBuildGraphImage, recording->task_count, entry->submit_idx);
     }
     const Graph *header = built ? graph_from_cache_record(*state, record) : nullptr;
@@ -1203,6 +1154,8 @@ bool OrchestratorState::graph_end() {
         if (entry->status() != GraphRecordingStatus::RECORDING || entry->graph_key != header->graph_key) {
             entry->set_status(GraphRecordingStatus::FAILED);
         } else {
+            // Later submissions probe the published Graph before the in-flight entry.
+            record.boundary_match_info = std::move(entry->boundary.match_info);
             state->graphs.emplace(header->graph_key, std::move(record));
             entry->set_status(GraphRecordingStatus::READY);
         }

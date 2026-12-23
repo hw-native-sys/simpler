@@ -72,6 +72,8 @@ struct alignas(64) ProducerLane {
     // pool. begin/end clear `active` and then drain the sum of these to zero, so a
     // record can never be reported by a bind it does not belong to.
     std::atomic<int32_t> in_flight{0};
+    uint32_t thread_id{0};
+    HostPhaseProducerLane records;
     std::array<KindCounter, kHostPhaseKindCount> counters{};
 };
 
@@ -116,7 +118,7 @@ TraceState &state() {
 // re-check it once admitted -- see host_phase_record.
 ProducerLane *producer_lane(TraceState &s, uint32_t &claimed_generation) {
     struct Cache {
-        ProducerLane *lane{};
+        uint32_t index{kProducerLanes};
         uint32_t generation{};
     };
     const uint32_t generation = s.generation.load(std::memory_order_acquire);
@@ -124,15 +126,14 @@ ProducerLane *producer_lane(TraceState &s, uint32_t &claimed_generation) {
     static simpler::ModuleThreadValue<Cache> cache;
     if (!cache.available()) return nullptr;
     auto local = cache.get();
-    auto &lane = local.lane;
+    auto &index = local.index;
     auto &lane_generation = local.generation;
-    if (lane == nullptr || lane_generation != generation) {
-        const uint32_t index = s.next_lane.fetch_add(1, std::memory_order_relaxed);
-        lane = index < kProducerLanes ? &s.lanes[index] : nullptr;
+    if (lane_generation != generation) {
+        index = s.next_lane.fetch_add(1, std::memory_order_relaxed);
         lane_generation = generation;
         if (!cache.cache(local)) return nullptr;
     }
-    return lane;
+    return index < kProducerLanes ? &s.lanes[index] : nullptr;
 }
 
 void record_lane_denial(TraceState &s, uint32_t claimed_generation) {
@@ -224,15 +225,17 @@ void record_counter(ProducerLane &lane, uint64_t start_ns, uint64_t end_ns, uint
     counter.payload_sum += payload;
 }
 
-void append_record(TraceState &s, uint64_t start_ns, uint64_t end_ns, uint32_t kind, uint64_t payload, uint32_t index) {
+void append_record(
+    TraceState &s, ProducerLane &lane, uint64_t start_ns, uint64_t end_ns, uint32_t kind, uint64_t payload,
+    uint32_t index
+) {
     // No lock: the pool claims a slot per record with one atomic increment, so
     // concurrent recording threads do not serialize here. `pool` is republished
     // only by begin/end, which bracket every record via the admission drain.
     HostPhaseRecordPool *pool = s.pool.load(std::memory_order_acquire);
     if (pool == nullptr) return;
-    host_phase_pool_append(
-        pool, static_cast<HostPhaseKind>(kind), start_ns, end_ns, payload, index, current_thread_id()
-    );
+    if (!lane.thread_id) lane.thread_id = current_thread_id();
+    host_phase_lane_append(pool, lane.records, {start_ns, end_ns, payload, kind, index, lane.thread_id, 0});
 }
 
 // A bind's totals for one kind, summed across the producers that recorded it.
@@ -254,6 +257,8 @@ KindCounter merged_counter(const TraceState &s, uint32_t kind) {
 
 void reset_lanes(TraceState &s) {
     for (ProducerLane &lane : s.lanes) {
+        lane.thread_id = 0;
+        lane.records = {};
         lane.counters = {};
     }
 }
@@ -313,7 +318,7 @@ host_phase_record(uint64_t start_ns, uint64_t end_ns, uint32_t kind, uint64_t pa
         return;
     }
     record_counter(*lane, start_ns, end_ns, kind, payload);
-    append_record(s, start_ns, end_ns, kind, payload, index);
+    append_record(s, *lane, start_ns, end_ns, kind, payload, index);
 }
 
 void host_phase_record_bind(uint32_t kind, uint64_t start_ns, const char *attrs, uint64_t payload, uint64_t end_ns) {
@@ -342,7 +347,7 @@ void host_phase_record_bind(uint32_t kind, uint64_t start_ns, const char *attrs,
         snprintf(s.bind_attrs[kind].data(), kBindAttrsCapacity, "%s", attrs);
     }
     record_counter(*lane, start_ns, end, kind, payload);
-    append_record(s, start_ns, end, kind, payload, 0);
+    append_record(s, *lane, start_ns, end, kind, payload, 0);
 }
 
 void host_phase_trace_begin(const void *host_api) {

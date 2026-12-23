@@ -173,12 +173,18 @@ void check_orchestration_budget() {
     for (int i = 0; i < 100; ++i) {
         EXPECT_FALSE(rt_submit_graph_impl(1, args, [](const GraphTaskArgs &) {}).has_error);
         rt_orchestration_done();
+        framework_finish_orch();
     }
     EXPECT_EQ(created_keys.load(), before);
     EXPECT_EQ(set_calls.load(), before_set);
     ops.record_orch_phase = [](uint32_t, uint64_t, uint64_t, uint64_t) {};
     EXPECT_FALSE(rt_submit_graph_impl(1, args, [](const GraphTaskArgs &) {}).has_error);
     EXPECT_EQ(created_keys.load(), before + 2);
+    EXPECT_EQ(rt_submit_phase_state().get().count, 1u);
+    framework_finish_orch();
+    EXPECT_EQ(rt_submit_phase_state().get().count, 0u);
+    EXPECT_EQ(rt_submit_phase_state().get().prev_exit_ns, 0u);
+    EXPECT_FALSE(rt_submit_graph_impl(1, args, [](const GraphTaskArgs &) {}).has_error);
     EXPECT_EQ(rt_submit_phase_state().get().count, 1u);
     rt_orchestration_done();
     EXPECT_EQ(rt_submit_phase_state().get().count, 0u);

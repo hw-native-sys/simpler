@@ -74,6 +74,7 @@
 #include "host/raii_scope_guard.h"
 #include "native_storage.h"
 #include "native_submission_bind.h"
+#include "common/acl_hal_device.h"
 #include "common/host_span_names.h"
 #include "common/host_span_scope.h"
 #include "common/log_clock.h"
@@ -2845,6 +2846,13 @@ NB_MODULE(_task_interface, m) {
             return simpler::host_trace::enabled();
         },
         "Return whether this extension currently emits TIMING-level host spans."
+    );
+    m.def(
+        "_driver_visible_device_id",
+        [](int64_t logical_id) {
+            return pto::try_acl_to_hal_device_id(logical_id, /*report=*/false);
+        },
+        "Map an ACL index without opening a device. Return None if the visible list cannot resolve it."
     );
     m.def(
         "_monotonic_now_ns",

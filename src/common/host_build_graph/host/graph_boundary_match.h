@@ -15,7 +15,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <iterator>
+#include <type_traits>
 #include <vector>
 
 #include "host_build_graph/host/tensormap.h"
@@ -49,10 +51,10 @@ struct GraphBoundaryTensorMatch {
     // the arrangement check reads it from the same line as the offset it pairs with.
     uint16_t alias_rep;
     uint8_t ndims;
-    TensorArgType tag;
     DataType dtype;
     bool manual_dep;
     bool is_contiguous;
+    TensorArgType tag;
 };
 static_assert(sizeof(GraphBoundaryTensorMatch) == 64, "one parameter's comparison must stay one cache line");
 
@@ -105,7 +107,7 @@ inline GraphBoundaryTensorMatch graph_boundary_tensor_match_of(const simpler::hb
 //   - an empty buffer, which holds no tensor and whose zero-width window would share an
 //     address with the parameter after it;
 //   - one address carrying two sizes, which contradicts what a parameter's recording-space
-//     window is: graph_boundary_relocate_params reserves one window per address and sizes
+//     window is: graph_capture_boundary reserves one window per address and sizes
 //     it from the representative, so the group has to agree on how wide that is.
 //
 // Any edit to one of the two must land in the other: a boundary they disagree about would
@@ -194,6 +196,21 @@ inline bool graph_alias_partition(const GraphTaskArgs &args, uint16_t *rep_out) 
     return true;
 }
 
+// TensorData and the compact record keep the same four adjacent bytes. Read
+// them without imposing alignment on the record or comparing any padding.
+template <typename T>
+inline uint32_t graph_boundary_tensor_flags(const T &tensor) {
+    constexpr size_t offset = offsetof(T, ndims);
+    static_assert(std::is_standard_layout_v<T> && std::has_unique_object_representations_v<bool>);
+    static_assert(
+        offsetof(T, dtype) == offset + 1 && offsetof(T, manual_dep) == offset + 2 &&
+        offsetof(T, is_contiguous) == offset + 3 && sizeof(bool) == 1
+    );
+    uint32_t flags;
+    memcpy(&flags, reinterpret_cast<const unsigned char *>(&tensor) + offset, sizeof(flags));
+    return flags;
+}
+
 // Whether one boundary tensor parameter is presented again as it was recorded.
 //
 // Deliberately not compared: `buffer.addr` and `owner_task_id`, which a captured parameter
@@ -205,15 +222,17 @@ inline bool graph_alias_partition(const GraphTaskArgs &args, uint16_t *rep_out) 
 inline bool graph_boundary_tensor_matches(
     const GraphBoundaryTensorMatch &expected, const simpler::hbg::Tensor &actual, TensorArgType actual_tag
 ) {
-    return actual.buffer.size == expected.buffer_size && actual.ndims == expected.ndims &&
-           actual.dtype == expected.dtype && actual_tag == expected.tag && actual.manual_dep == expected.manual_dep &&
-           actual.is_contiguous == expected.is_contiguous &&
-           std::equal(
-               std::begin(actual.shapes), std::begin(actual.shapes) + actual.ndims, std::begin(expected.shapes)
-           ) &&
-           std::equal(
-               std::begin(actual.strides), std::begin(actual.strides) + actual.ndims, std::begin(expected.strides)
-           );
+    if (actual.buffer.size != expected.buffer_size || actual_tag != expected.tag ||
+        graph_boundary_tensor_flags(actual) != graph_boundary_tensor_flags(expected))
+        return false;
+    // Compare adjacent axes in pairs. Never read the unused axis after an odd rank.
+    uint32_t d = 0;
+    for (; d + 1 < actual.ndims; d += 2) {
+        if (memcmp(actual.shapes + d, expected.shapes + d, 2 * sizeof(uint32_t)) != 0 ||
+            memcmp(actual.strides + d, expected.strides + d, 2 * sizeof(uint32_t)) != 0)
+            return false;
+    }
+    return d == actual.ndims || (actual.shapes[d] == expected.shapes[d] && actual.strides[d] == expected.strides[d]);
 }
 
 // Whether `args` presents the alias partition the recording was captured with, and each
@@ -238,6 +257,7 @@ inline bool graph_boundary_arrangement_matches(const GraphBoundaryTensorMatch *r
         // Signed, because a partition's representative is its lowest-numbered member
         // rather than its lowest-addressed one, so a member may sit before it.
         const int32_t rep = recorded[i].alias_rep;
+        if (rep == i) continue;
         const int64_t actual_delta = static_cast<int64_t>(args.tensor(i).ref().start_offset) -
                                      static_cast<int64_t>(args.tensor(rep).ref().start_offset);
         const int64_t recorded_delta =

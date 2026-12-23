@@ -111,8 +111,8 @@ inline size_t calendar_storage_bytes(const CalendarSource &source) {
     }
     return fixed + calendar_arrays(
                        source.rows, source.row_tasks, source.lanes, source.lane_flags, source.tasks, source.waits,
-                       source.fusions, source.graph_tasks, source.graph_waits, source.exits, source.chains,
-                       source.members, source.barriers, source.links.steps, source.links.tips
+                       source.fusions, source.exits, source.chains, source.members, source.barriers, source.links.steps,
+                       source.links.tips
                    );
 }
 

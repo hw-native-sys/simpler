@@ -66,6 +66,19 @@ TEST(AclToHalDeviceId, WhitespaceAndEmptyFieldsTolerated) {
     EXPECT_EQ(pto::acl_to_hal_device_id(1), 6);
 }
 
+TEST(AclToHalDeviceId, PlacementCanDistinguishIdentityFromAnUnresolvedMapping) {
+    set_vis(nullptr);
+    EXPECT_EQ(pto::try_acl_to_hal_device_id(1, false), 1);
+    set_vis("1,0");
+    EXPECT_EQ(pto::try_acl_to_hal_device_id(1, false), 0);
+    EXPECT_FALSE(pto::try_acl_to_hal_device_id(-1, false).has_value());
+    EXPECT_FALSE(pto::try_acl_to_hal_device_id(2, false).has_value());
+    set_vis("1,0x");
+    EXPECT_FALSE(pto::try_acl_to_hal_device_id(0, false).has_value());
+    EXPECT_EQ(pto::acl_to_hal_device_id(0), 0);
+    set_vis(nullptr);
+}
+
 TEST(AclToHalDeviceId, MalformedListFallsBackToIdentity) {
     set_vis("-1");
     EXPECT_EQ(pto::acl_to_hal_device_id(0), 0);

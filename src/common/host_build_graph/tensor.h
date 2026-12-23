@@ -218,29 +218,25 @@ struct alignas(64) Tensor : TensorData {
     /// runtime to honour the empty-view contract.
     Tensor view(const uint32_t view_shapes[], const uint32_t view_offsets[], bool in_manual_dep = false) const {
         Tensor result;
-        result.init_geometry_from(*this);
-        const uint32_t n = ndims;
+        result.init_view_from(*this, ndims, in_manual_dep);
+        Geometry geometry;
         bool empty = false;
-        for (uint32_t i = 0; i < n; i++) {
-            const uint32_t vs = view_shapes[i];
-            result.shapes[i] = vs;
+        for (int32_t i = static_cast<int32_t>(ndims) - 1; i >= 0; --i) {
+            result.shapes[i] = view_shapes[i];
             result.strides[i] = strides[i];
-            if (__builtin_expect(vs == 0, 0)) {
-                empty = true;
-            }
+            empty |= view_shapes[i] == 0;
+            geometry.include(view_shapes[i], strides[i]);
         }
-        result.manual_dep = in_manual_dep;
-        if (__builtin_expect(empty, 0)) {
-            result.is_contiguous = true;
-            result.extent_elem_cache = 0;
-        } else {
+        result.extent_elem_cache = empty ? 0 : geometry.extent;
+        result.is_contiguous = empty || geometry.contiguous;
+        // An empty view has no origin to resolve, even for out-of-range offsets.
+        if (!empty) {
             uint64_t off_delta = 0;
-            for (uint32_t i = 0; i < n; i++) {
+            for (uint32_t i = 0; i < ndims; i++) {
                 debug_assert(view_offsets[i] + view_shapes[i] <= shapes[i]);
-                off_delta += static_cast<uint64_t>(view_offsets[i]) * static_cast<uint64_t>(result.strides[i]);
+                off_delta += static_cast<uint64_t>(view_offsets[i]) * strides[i];
             }
             result.start_offset += off_delta;
-            result.refresh_derived();
             result.assert_in_buffer_bounds();
         }
         return result;
@@ -319,9 +315,7 @@ struct alignas(64) Tensor : TensorData {
         debug_assert(valid_reshape(new_shapes, new_ndims));
         always_assert(is_contiguous);
         Tensor result;
-        result.init_geometry_from(*this);
-        result.ndims = new_ndims;
-        result.manual_dep = in_manual_dep;
+        result.init_view_from(*this, new_ndims, in_manual_dep);
         // Single reverse pass: write new shapes, accumulate row-major stride, track numel in 64-bit.
         uint64_t s = 1;
         for (int32_t i = static_cast<int32_t>(new_ndims) - 1; i >= 0; --i) {
@@ -425,27 +419,42 @@ private:
     // Internal helpers
     // ------------------------------------------------------------------------
 
-    /// Recompute extent_elem_cache and is_contiguous from current shapes / stride.
-    /// Called after any op that mutates view metadata. Single reverse pass:
-    ///   extent_elem += (shapes[i] - 1) · strides[i]
-    ///   is_contiguous &&= (shapes[i] == 1 || strides[i] == prod(shapes[i+1..]))
-    void refresh_derived() {
-        uint64_t e = 1;
-        uint64_t expected = 1;
-        bool contig = true;
-        for (int32_t i = static_cast<int32_t>(ndims) - 1; i >= 0; --i) {
-            if (!tensor_stride_is_contiguous(shapes[i], strides[i], expected)) contig = false;
-            if (shapes[i] > 0) {
-                e += static_cast<uint64_t>(shapes[i] - 1) * static_cast<uint64_t>(strides[i]);
-            }
-            expected *= shapes[i];
+    // view and reshape replace every axis. Carry only the storage and creator
+    // metadata forward so neither operation copies the old shape first.
+    void init_view_from(const Tensor &source, uint32_t rank, bool manual) {
+        buffer = source.buffer;
+        start_offset = source.start_offset;
+        owner_task_id = source.owner_task_id;
+        address_space = source.address_space;
+        dtype = source.dtype;
+        ndims = rank;
+        version = source.version;
+        manual_dep = manual;
+    }
+
+    // Accumulate from the innermost axis out. Singleton axes may have any positive stride.
+    struct Geometry {
+        uint64_t extent{1};
+        uint64_t expected{1};
+        bool contiguous{true};
+
+        __attribute__((always_inline)) void include(uint32_t size, uint32_t stride) {
+            if (!tensor_stride_is_contiguous(size, stride, expected)) contiguous = false;
+            if (size != 0) extent += static_cast<uint64_t>(size - 1) * stride;
+            expected *= size;
         }
-        extent_elem_cache = e;
-        is_contiguous = contig;
+    };
+
+    void refresh_derived() {
+        Geometry geometry;
+        for (int32_t i = static_cast<int32_t>(ndims) - 1; i >= 0; --i)
+            geometry.include(shapes[i], strides[i]);
+        extent_elem_cache = geometry.extent;
+        is_contiguous = geometry.contiguous;
     }
 
     /// Assert the view stays inside the underlying buffer (byte-range safety).
-    void assert_in_buffer_bounds() const {
+    __attribute__((always_inline)) void assert_in_buffer_bounds() const {
 #ifndef NDEBUG
         const uint64_t elem_size = get_element_size(dtype);
         debug_assert(elem_size != 0);

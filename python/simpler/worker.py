@@ -136,6 +136,7 @@ from _task_interface import (
 from . import _log as _simpler_log
 from . import buffer_export as _buffer_export
 from ._callable_args import borrow_arguments, freeze_descendant_handles, retain_root_arguments
+from ._chip_affinity import bind_chip_cpus, plan_chip_cpus
 from ._host_exports import HostMemfd
 from ._parent_cancel import RUN_CANCELLATION_ATTEMPTS as _RUN_CANCELLATION_ATTEMPTS
 from ._parent_cancel import MailboxCancellation, ParentCancellation, bind_parent_run
@@ -10734,6 +10735,7 @@ class Worker:
         if device_ids:
             self._ensure_local_device_endpoint_identities()
             device_group = (group_directory, device_ids) if group_directory is not None else None
+            chip_cpus = plan_chip_cpus(self._config["platform"], self._config["runtime"], device_ids)
             for idx, dev_id in enumerate(device_ids):
                 pid = self._launch_chip_process(
                     idx,
@@ -10757,6 +10759,8 @@ class Worker:
                     # mailbox IDLE, so publish INIT_FAILED for a bounded parent
                     # error.
                     try:
+                        if chip_cpus:
+                            bind_chip_cpus(chip_cpus[idx])
                         _chip_process_loop(
                             buf,
                             self._l3_bins,

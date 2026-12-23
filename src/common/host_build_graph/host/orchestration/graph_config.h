@@ -18,6 +18,7 @@
 #include <type_traits>
 #include <typeinfo>
 #include <unordered_map>
+#include <utility>
 
 #include "host_build_graph/host/graph_cache.h"
 
@@ -67,8 +68,9 @@ inline uint64_t config_hash(const Fields &...fields) {
  * A Graph's construction parameters: the values its body reads as fixed data, as opposed to
  * the boundary scalars it forwards per invocation.
  *
- * A Config decides which Graph a submission reaches. Its hash selects a registry
- * bucket; the Graph identity, Config type, and operator== select an entry within it.
+ * A Config decides which Graph a submission reaches. The Graph identity,
+ * Config type and operator== determine equality. The persistent registry
+ * uses hash() to locate other candidates when its recent entry misses.
  * Configs equal under operator== must return the same hash.
  * Each distinct identity receives a unique key for the host cache, so a hash collision
  * records another Graph rather than replaying the wrong one or rejecting the run.
@@ -95,9 +97,7 @@ inline uint64_t config_hash(const Fields &...fields) {
  */
 class ConfigBase {
 public:
-    // The only member, and it carries two jobs: the retained Config is held by
-    // unique_ptr<ConfigBase> so deletion has to be virtual, and a polymorphic base is what
-    // lets the comparison recover the derived type with dynamic_cast.
+    // Registry comparisons require a polymorphic base for exact type identity.
     virtual ~ConfigBase() = default;
 };
 
@@ -145,23 +145,40 @@ inline void assert_config() {
 struct RetainedGraphConfig {
     uint64_t graph_id;
     uint64_t id;
-    std::unique_ptr<ConfigBase> config;
+    std::shared_ptr<const ConfigBase> config;
+    uint64_t callable_id{};
+
+    template <typename ConfigT>
+    bool matches(uint64_t graph, const ConfigT &candidate) const {
+        return graph_id == graph && typeid(*config) == typeid(ConfigT) &&
+               dynamic_cast<const ConfigT &>(*config) == candidate;
+    }
 };
 
 using GraphConfigRegistry = std::unordered_multimap<uint64_t, RetainedGraphConfig>;
 
-// Digest buckets may contain different Graph ids, Config types, or Config values.
-// Entries are only inserted during a bind and cleared together after recorder jobs
-// finish, matching the lifetime of the host Graph cache.
+// The bind registry has at most one entry per distinct submitted Graph.
+// Its keys are local ordinals and its lookup buckets are Graph ids.
 inline GraphConfigRegistry &config_registry() {
     static GraphConfigRegistry registry;
     return registry;
 }
 
-// The loader materializes a separate orchestration library for each Callable
-// registration. Keep the Config copies and their destructors in that library.
-__attribute__((visibility("hidden"))) inline GraphConfigRegistry &callable_config_registry() {
-    static GraphConfigRegistry registry;
+// A Callable owns all its persistent Configs. Rehashing preserves node
+// addresses. The most recent candidate still needs exact type and value checks.
+struct CallableConfigRegistry {
+    GraphConfigRegistry configs;
+    std::unordered_map<uint64_t, const RetainedGraphConfig *> recent;
+
+    void clear() {
+        recent.clear();
+        configs.clear();
+    }
+    bool empty() const { return configs.empty(); }
+};
+
+__attribute__((visibility("hidden"))) inline CallableConfigRegistry &callable_config_registry() {
+    static CallableConfigRegistry registry;
     return registry;
 }
 
@@ -173,33 +190,61 @@ inline std::mutex &config_registry_mutex() {
 }
 
 inline void clear_config_registry() {
-    const std::lock_guard<std::mutex> lock(config_registry_mutex());
+    const std::scoped_lock lock(config_registry_mutex());
     config_registry().clear();
 }
 
 template <typename ConfigT>
-inline uint64_t
-intern_graph_config(GraphConfigRegistry &registry, uint64_t digest, uint64_t graph_id, const ConfigT &config) {
-    const auto range = registry.equal_range(digest);
-    for (auto it = range.first; it != range.second; ++it) {
-        const auto &entry = it->second;
-        if (entry.graph_id != graph_id || typeid(*entry.config) != typeid(ConfigT)) continue;
-        if (dynamic_cast<const ConfigT &>(*entry.config) == config) return entry.id;
-    }
-    const uint64_t id = registry.size() + 1;
-    registry.emplace(digest, RetainedGraphConfig{graph_id, id, std::make_unique<ConfigT>(config)});
-    return id;
+inline RetainedGraphConfig *
+find_graph_config(GraphConfigRegistry &registry, uint64_t bucket, uint64_t graph_id, const ConfigT &config) {
+    const auto range = registry.equal_range(bucket);
+    for (auto it = range.first; it != range.second; ++it)
+        if (it->second.matches(graph_id, config)) return &it->second;
+    return nullptr;
 }
 
-// The Graph key is a bind-local ordinal. When requested, also return an
-// independently interned identity in the Callable's library.
+// A bind can request the stable Callable identity after a local-only lookup.
+// Both registries may share immutable Config storage, never a task or its arguments.
 template <typename ConfigT>
 [[nodiscard]] inline uint64_t retain_config(uint64_t graph_id, const ConfigT &config, uint64_t *config_id = nullptr) {
     assert_config<ConfigT>();
-    const uint64_t digest = rt_graph_make_key(graph_id, config.hash());
-    const std::lock_guard<std::mutex> lock(config_registry_mutex());
-    if (config_id != nullptr) *config_id = intern_graph_config(callable_config_registry(), digest, graph_id, config);
-    return intern_graph_config(config_registry(), digest, graph_id, config);
+    std::unique_lock lock(config_registry_mutex());
+    auto &local = config_registry();
+    auto *entry = find_graph_config(local, graph_id, graph_id, config);
+    if (entry && (!config_id || entry->callable_id)) {
+        if (config_id) *config_id = entry->callable_id;
+        return entry->id;
+    }
+
+    const RetainedGraphConfig *stable = nullptr;
+    if (config_id) {
+        auto &callable = callable_config_registry();
+        const auto found = callable.recent.find(graph_id);
+        if (found != callable.recent.end() && found->second->matches(graph_id, config)) {
+            stable = found->second;
+        } else {
+            lock.unlock();
+            const uint64_t digest = rt_graph_make_key(graph_id, config.hash());
+            lock.lock();
+            entry = find_graph_config(local, graph_id, graph_id, config);
+            stable = find_graph_config(callable.configs, digest, graph_id, config);
+            if (!stable) {
+                auto copy = entry ? entry->config : std::make_shared<ConfigT>(config);
+                const auto id = callable.configs.size() + 1;
+                stable = &callable.configs.emplace(digest, RetainedGraphConfig{graph_id, id, std::move(copy)})->second;
+            }
+            callable.recent.insert_or_assign(graph_id, stable);
+        }
+        *config_id = stable->id;
+    }
+    if (entry && stable) {
+        entry->callable_id = stable->id;
+        return entry->id;
+    }
+    const auto id = local.size() + 1;
+    auto copy = stable ? stable->config : std::make_shared<ConfigT>(config);
+    local.emplace(graph_id, RetainedGraphConfig{graph_id, id, std::move(copy), stable ? stable->id : 0});
+    return id;
 }
 
 }  // namespace simpler::hbg

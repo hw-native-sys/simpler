@@ -17,6 +17,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <string_view>
 
 #include "common/unified_log.h"
@@ -25,12 +26,13 @@ namespace pto {
 
 /**
  * Translate an ACL/rt *logical* device id into the *driver-visible* id that the
- * raw driver HAL indexes.
+ * raw driver HAL indexes. The strict lookup reports an unresolved mapping
+ * as std::nullopt. Only the HAL wrapper falls back to a logical id.
  *
  * Contract — every device id crossing into the driver must pick the right space:
  *   - Direct `hal*` / `dlsym`'d driver calls (`halMemCtl`, `halGetDeviceInfo*`,
  *     ...) index the driver-visible space and MUST translate through this
- *     function: `hal_fn(acl_to_hal_device_id(device_id))`.
+ *     wrapper: `hal_fn(acl_to_hal_device_id(device_id))`.
  *   - ACL/rt entry points (`aclrtSetDevice`, `rtMalloc`, `rtMemcpy`, stream
  *     APIs, ...) take the logical id and MUST NOT.
  *   - `aclrtMemAccessDesc::location.id` is Runtime-dependent on A2/A3:
@@ -43,14 +45,14 @@ namespace pto {
  *     `aclrtPhysicalMemProp::location.id` stays logical.
  *
  * `ASCEND_RT_VISIBLE_DEVICES` renumbers the logical space to `0..N-1` while the
- * HAL keeps indexing the driver-visible space; a direct HAL call made with the
- * logical id then targets the wrong device (`rc=42`). This returns the identity
+ * HAL keeps indexing the driver-visible space. A direct HAL call made with the
+ * logical id then targets the wrong device (`rc=42`). The lookup returns the identity
  * when the variable is unset (legacy / no isolation).
  *
  * The whole list is validated before any entry is trusted: one malformed token
- * means the environment is misconfigured, so we fall back to the unremapped
- * logical id rather than act on a half-parsed guess. Every fallback is logged so
- * a silent mis-target becomes a two-second diagnosis.
+ * invalidates all entries. A pre-fork placement query passes report=false to
+ * avoid starting a logger and discards the hint on failure. HAL calls log a
+ * warning when they have to use the original logical id.
  *
  * Note: the returned value is the *driver-visible* id, which need not equal the
  * absolute physical (`npu-smi`) id — a container-level `ASCEND_VISIBLE_DEVICES`
@@ -58,9 +60,10 @@ namespace pto {
  * into that already-remapped set. Indexing the driver-visible set is exactly
  * what the HAL needs.
  */
-inline int64_t acl_to_hal_device_id(int64_t logical_id) {
+inline std::optional<int64_t> try_acl_to_hal_device_id(int64_t logical_id, bool report) {
+    if (logical_id < 0) return std::nullopt;
     const char *vis = std::getenv("ASCEND_RT_VISIBLE_DEVICES");
-    if (vis == nullptr || vis[0] == '\0' || logical_id < 0) {
+    if (vis == nullptr || vis[0] == '\0') {
         return logical_id;
     }
     const std::string_view list(vis);
@@ -81,11 +84,13 @@ inline int64_t acl_to_hal_device_id(int64_t logical_id) {
         // malformed), and negative ids are invalid.
         const bool terminated = ptr == list.data() + list.size() || *ptr == ' ' || *ptr == ',';
         if (ptr == list.data() + pos || ec != std::errc() || value < 0 || !terminated) {
-            LOG_WARN(
-                "ASCEND_RT_VISIBLE_DEVICES=\"%s\" is malformed; using logical device id %lld unremapped", vis,
-                static_cast<long long>(logical_id)
-            );
-            return logical_id;
+            if (report) {
+                LOG_WARN(
+                    "ASCEND_RT_VISIBLE_DEVICES=\"%s\" is malformed; using logical device id %lld unremapped", vis,
+                    static_cast<long long>(logical_id)
+                );
+            }
+            return std::nullopt;
         }
         if (idx == logical_id) {
             driver_id = value;
@@ -94,17 +99,25 @@ inline int64_t acl_to_hal_device_id(int64_t logical_id) {
         pos = static_cast<std::size_t>(ptr - list.data());
     }
     if (driver_id < 0) {
-        // Distinct from the unset case above: the variable is set but too short,
-        // which is a definite misconfiguration rather than a no-isolation default.
-        LOG_WARN(
-            "logical device id %lld is out of range of ASCEND_RT_VISIBLE_DEVICES=\"%s\" (%lld visible); "
-            "using it unremapped",
-            static_cast<long long>(logical_id), vis, static_cast<long long>(idx)
-        );
-        return logical_id;
+        if (report) {
+            LOG_WARN(
+                "logical device id %lld is out of range of ASCEND_RT_VISIBLE_DEVICES=\"%s\" (%lld visible); "
+                "using it unremapped",
+                static_cast<long long>(logical_id), vis, static_cast<long long>(idx)
+            );
+        }
+        return std::nullopt;
     }
-    LOG_DEBUG("device id: acl %lld -> hal %lld", static_cast<long long>(logical_id), static_cast<long long>(driver_id));
+    if (report) {
+        LOG_DEBUG(
+            "device id: acl %lld -> hal %lld", static_cast<long long>(logical_id), static_cast<long long>(driver_id)
+        );
+    }
     return driver_id;
+}
+
+inline int64_t acl_to_hal_device_id(int64_t logical_id) {
+    return try_acl_to_hal_device_id(logical_id, /*report=*/true).value_or(logical_id);
 }
 
 }  // namespace pto

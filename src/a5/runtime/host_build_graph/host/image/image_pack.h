@@ -141,18 +141,22 @@ inline uint64_t pack(
             auto *task_scalars = (launch_image || graph) ? boundary : arguments[i].args + src.tensor_count;
             if (relocations) {
                 const auto words = packet_argument_words(src, graph);
-                std::memset(boundary, 0, words * sizeof(uint64_t));
-                if (!graph) {
-                    // RTS fills absolute descriptor addresses at the final packet base.
-                    // The child kernel sees the usual [Tensor*, ..., scalar, ...] ABI.
+                if (!graph && src.tensor_count != 0) {
+                    // RTS fills the pointer prefix at the final packet base.
+                    const auto arg_offset = static_cast<uint32_t>(reinterpret_cast<char *>(boundary) - out);
+                    const auto tensor_offset = static_cast<uint32_t>(reinterpret_cast<char *>(task_tensors) - out);
+                    std::memset(boundary, 0, src.tensor_count * sizeof(uint64_t));
                     task_scalars += src.tensor_count;
                     for (int32_t j = 0; j < src.tensor_count; ++j) {
                         relocations->push_back(
-                            {static_cast<uint32_t>(reinterpret_cast<char *>(boundary + j) - out),
-                             static_cast<uint32_t>(reinterpret_cast<char *>(task_tensors + j) - out)}
+                            {static_cast<uint32_t>(arg_offset + j * sizeof(uint64_t)),
+                             static_cast<uint32_t>(tensor_offset + j * sizeof(*task_tensors))}
                         );
                     }
                 }
+                auto *padding = task_scalars + src.scalar_count;
+                if (padding != boundary + words)
+                    std::memset(padding, 0, (boundary + words - padding) * sizeof(uint64_t));
                 boundary += words;
             }
             dst.bind_regions(
@@ -191,25 +195,12 @@ inline uint64_t pack(
         std::memset(reinterpret_cast<char *>(boundary), 0, static_cast<size_t>(pool_end - written_end));
     }
 
-    // Tile tensor copy + heap rebase in L1-friendly 8 KB chunks (64 * 128B).
-    constexpr uint64_t kTensorTile = 64;
-    for (uint64_t base = 0; base < used.tensor_elems; base += kTensorTile) {
-        const uint64_t end = base + kTensorTile < used.tensor_elems ? base + kTensorTile : used.tensor_elems;
-        if (end < used.tensor_elems) {
-            __builtin_prefetch(source_tensors + end, 0, 0);
-            __builtin_prefetch(tensors + end, 1, 1);
-        }
-        std::memcpy(
-            tensors + base, source_tensors + base, static_cast<size_t>((end - base) * sizeof(simpler::hbg::Tensor))
-        );
-        for (uint64_t i = base; i < end; ++i) {
-            const TaskId owner = tensors[i].owner_task_id;
-            always_assert(!owner.is_valid() || owner.is_global());
-            const uint64_t addr = tensors[i].buffer.addr;
-            if (addr >= HEAP_VIRTUAL_BASE) {
-                tensors[i].buffer.addr = sm_layout::rebased_heap_addr(addr, heap);
-            }
-        }
+    for (uint64_t i = 0; i < used.tensor_elems; ++i) {
+        const auto &src = source_tensors[i];
+        const TaskId owner = src.owner_task_id;
+        always_assert(!owner.is_valid() || owner.is_global());
+        std::memcpy(tensors + i, &src, sizeof(src));
+        tensors[i].buffer.addr = sm_layout::rebased_heap_addr(src.buffer.addr, heap);
     }
     return to.end;
 }
