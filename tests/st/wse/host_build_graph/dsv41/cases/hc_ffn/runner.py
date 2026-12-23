@@ -133,7 +133,7 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
         # Reconsume the changed activation shards on independent, sparse Cores.
         retained = deployment["cleanup"].pop_all()
         resident = dict(run_inputs)
-        offset = L.INPUTS - L.Z
+        offset = deployment["frame_bytes"] - L.Z
         traffic = {}
         for name, size in (("residual", 4096), ("attention", 1024), ("coeff", 768)):
             resident[name] = tuple(

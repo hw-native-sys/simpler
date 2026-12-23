@@ -52,8 +52,8 @@ static void pack_wo_head(unsigned pe, HeadAt head_at, float *rotation_base, uint
 static void unpack_wo_heads(unsigned pe, uint8_t *packet, uint8_t *codes_base, uint8_t *scales_base) {
     for (unsigned t = 2 * pe; t < 2 * pe + 2; ++t)
         for (unsigned h = 0; h < 8; ++h) {
-            exchange::copy_bytes(codes_base + 4096 * t + 512 * h, packet + 4224 * h + 512 * t, 512);
-            exchange::copy_bytes(scales_base + 128 * t + 16 * h, packet + 4224 * h + 4096 + 16 * t, 16);
+            exchange::copy_bytes(codes_base + 4096 * t + 512 * h, packet + layout::PAYLOAD * h + 512 * t, 512);
+            exchange::copy_bytes(scales_base + 128 * t + 16 * h, packet + layout::PAYLOAD * h + 4096 + 16 * t, 16);
         }
 }
 
@@ -68,14 +68,6 @@ extern "C" void kernel_entry(int64_t *args) {
     const unsigned pe = get_pe_id();
     auto group = wse::init_group(args, args[18]);
     auto block = wse::init_block_group(args);
-    // The existing input barrier orders all resets before the first AllGather push.
-    if (pe == 0) {
-        constexpr auto count = wse::allgather_requirements(8, 0, 4224).counter_count;
-        static_assert(count == 3 && count * sizeof(uint32_t) <= layout::ARENA - layout::NOTIFY);
-        auto *notify = reinterpret_cast<uint32_t *>(arena + layout::NOTIFY);
-        for (unsigned i = 0; i < count; ++i)
-            notify[i] = 0;
-    }
     pipe_sync();
     group.sync();
     auto head = [&](unsigned token, uint64_t) {
@@ -98,11 +90,11 @@ extern "C" void kernel_entry(int64_t *args) {
     pipe_sync();
     block.sync();
     if (pe == 0) {
-        const auto *ranks = reinterpret_cast<const std::array<uint32_t, 8> *>(arena + layout::TABLE);
-        const auto *buffers = reinterpret_cast<const std::array<wse::CollectiveBuffer, 8> *>(ranks + 1);
+        const auto *ranks = reinterpret_cast<const std::array<uint32_t, layout::RANKS> *>(arena + layout::TABLE);
+        const auto *buffers = reinterpret_cast<const std::array<wse::CollectiveBuffer, layout::RANKS> *>(ranks + 1);
         // The parent may span four Devices. Head groups stay within one Device.
         const auto first = group.rank() / 64 * 64;
-        wse::allgather(args, wse::GroupRanks<8>{group, *ranks, first}, *buffers, 4224);
+        wse::allgather(args, wse::GroupRanks<layout::RANKS>{group, *ranks, first}, *buffers, layout::PAYLOAD);
     }
     block.sync();
     unpack_wo_heads(pe, arena + layout::GATHERED, arena + layout::CODES, arena + layout::SCALES);

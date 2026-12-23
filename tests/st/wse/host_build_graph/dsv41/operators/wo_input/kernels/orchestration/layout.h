@@ -15,7 +15,21 @@ constexpr unsigned PACKET = 8192;
 constexpr unsigned CODES = 12416;
 constexpr unsigned SCALES = 45184;
 constexpr unsigned GATHERED = 46208;
-constexpr unsigned TABLE = GATHERED + 8 * 4224;
-constexpr unsigned NOTIFY = TABLE + 320;
-constexpr unsigned ARENA = NOTIFY + 64;
+constexpr unsigned RANKS = 8;
+constexpr unsigned PAYLOAD = CODES - PACKET;
+constexpr auto REQ = wse::uniform_requirements(RANKS, PAYLOAD, wse::allgather_requirements);
+constexpr unsigned ALIGNMENT = 64;
+constexpr unsigned TABLE = GATHERED + RANKS * PAYLOAD;
+constexpr unsigned TABLE_STRIDE = RANKS * (sizeof(uint32_t) + sizeof(wse::CollectiveBuffer));
+constexpr unsigned SCRATCH = TABLE + (TABLE_STRIDE + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+constexpr unsigned SCRATCH_BYTES = (REQ.scratch_bytes + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+constexpr unsigned NOTIFY = SCRATCH + SCRATCH_BYTES;
+constexpr unsigned COUNTERS = REQ.counter_count;
+constexpr unsigned ARENA = NOTIFY + (wse::collective_counter_bytes(COUNTERS) + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+static_assert(ALIGNMENT % REQ.alignment == 0);
+
+constexpr wse::CollectiveBuffer buffer(uint32_t base, unsigned) {
+    return {base + PACKET, PAYLOAD,       base + GATHERED, RANKS * PAYLOAD, SCRATCH_BYTES ? base + SCRATCH : 0,
+            SCRATCH_BYTES, base + NOTIFY, COUNTERS};
+}
 }  // namespace layout

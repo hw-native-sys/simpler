@@ -98,7 +98,9 @@ Each Device owns its barrier state and process-local service ports.
 
 Waiters are awakened on member exceptions, abandoned preparation and local abort.
 A PE that returns before a required round wakes its peers with an error.
-Explicit in-kernel barriers have a 15-second diagnostic for divergent calls.
+Explicit in-kernel barriers and blocking DMA notification waits in tasks bound
+to a Group have a 15-second deadline. A missing notification raises a PE error
+and aborts the run even when the peer exits without reporting a failure.
 Host admission and runtime startup wait for a healthy participant or cancellation. ID release requires physical execution and context cleanup. Per-parent
 failure storage survives until all submitted participants finish preparation;
 unrelated invocations can reuse the leases without erasing that failure.
@@ -159,4 +161,5 @@ holds the producer through a delayed copy and a timed-out wait.
 In the [single-Device push test](../../../tests/st/wse/host_build_graph/dma/test_dma_exchange.py),
 Core 0 pushes four rows to Core 29. The receiving PE acquires the notification,
 checks every row and padding element, then acknowledges consumption before
-the sender releases its slots. Imported GM and other Devices' SRAM are invalid DMA sources. See [the SRAM contract](sram.md#asynchronous-dma-pulls-and-pushes).
+the sender releases its slots. Imported GM and SRAM outside the issuing Device's GM domain
+are invalid DMA sources. Same-domain peer SRAM is a valid source. See [the SRAM contract](sram.md#asynchronous-dma-pulls-and-pushes).

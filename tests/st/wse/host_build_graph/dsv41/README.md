@@ -116,13 +116,26 @@ point-to-point DMA notifications.
 - HC FFN reads remote residuals, attention and coefficients. Each PE widens
   its two rows to FP64 for an 80-Core AllReduce and rounds once to FP32.
 
-At deployment the Host writes the ordered parent PE indices and complete
-`CollectiveBuffer` records into each Core's SRAM. The kernel reads the table
+Before allocating SRAM, Python queries the shared [Host C++ planner](common/orchestration/collective_plan.cpp)
+for the frame size and alignment. The planner uses each operator's `layout.h`
+and the maximum scratch and counter requirements across the logical ranks.
+The Python binding compiles and loads the planner on first use and caches it
+in the process. After allocation, Python passes the physical placement, SRAM
+windows and allocated frames for all 80 HC FFN Cores or the 16 active WO Input
+Cores on a Device. C++ validates the frames, computes window-relative offsets
+and builds the ordered parent PE indices and
+`CollectiveBuffer` records. Python uploads the resulting opaque tables with
+the static inputs once per deployment. Replay reuses the same tables.
+
+The kernel shares the planner's `layout.h` and reads the table
 through `wse::GroupRanks` without registering another Group. For WO Input
 the indices are relative to the Device's 64 PE members. HC FFN has four
-tables, one per PE lane. On each invocation WO Input PE 0 and each HC FFN
-PE clear their own counters before the existing input Group barrier.
-Replay requires no Host writes to the counter storage.
+tables, one per PE lane. Deployment zeroes the writable notification state
+once. WO Input reserves three counter and target pairs per Core. HC FFN
+reserves 13 pairs per PE. Each collective advances its receive targets by
+the expected byte counts on replay. The input Group barriers still order
+input accesses. Replay requires no Host writes to the notification state.
+Retire each run before reusing its buffers and redeploy before 32-bit overflow.
 
 Pass `stage_placements` to a layer's `deploy` to override any of the following
 stages. Each row has 30 entries for `wo_input`, `gate` and `ffn`, or 20 for

@@ -23,7 +23,6 @@ from ...common.host_binding import encode_bf16, preparation
 from ...common.rotation import RotationReplica
 from ...common.tensor_transfer import Endpoint
 from .kernels.orchestration import deploy as binder
-from .kernels.orchestration import layout as L
 
 
 def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
@@ -119,7 +118,7 @@ def arguments(binding, *, group_id, local_packets=False):
     for child, row in enumerate(binding["windows"]):
         args = TaskArgs()
         for address in row:
-            args.add_tensor(address.tensor((L.ARENA,), DataType.UINT8), TensorArgType.INOUT)
+            args.add_tensor(address.tensor((binding["frame_bytes"],), DataType.UINT8), TensorArgType.INOUT)
         for source in (*binding["rotation"][child], *binding["attention"]):
             args.add_tensor(source.tensor, TensorArgType.INPUT)
         transfers = binding["remote"][child] | (int(local_packets) << 16)

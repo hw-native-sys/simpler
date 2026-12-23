@@ -10,6 +10,7 @@
  */
 #pragma once
 #include <cstdint>
+#include <wse/collective_requirements.h>
 #include <stdexcept>
 #include <vector>
 #include <array>

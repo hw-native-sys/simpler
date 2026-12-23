@@ -17,6 +17,16 @@
 #include <type_traits>
 
 namespace wse {
+// At notify_offset, reserve N DMA arrival words followed by N receiver-owned
+// cumulative targets. Initialize both arrays to zero before the first send.
+constexpr uint64_t collective_counter_bytes(uint32_t count) { return 2ull * sizeof(uint32_t) * count; }
+
+// Byte offsets within each group rank's application SRAM window.
+struct CollectiveBuffer {
+    uint32_t src_offset, src_bytes, dst_offset, dst_bytes;
+    uint32_t scratch_offset, scratch_bytes, notify_offset, counter_count;
+};
+
 struct DmaBlock {
     uint32_t src_offset, dst_offset, bytes;
 };
@@ -31,7 +41,34 @@ struct CollectiveRequirements {
     uint32_t alignment;
 };
 
+// A uniform frame shared by all ranks must cover the largest demand for each resource.
+template <class Query>
+constexpr CollectiveRequirements uniform_requirements(uint32_t ranks, uint32_t bytes, Query query) {
+    auto result = query(ranks, 0, bytes);
+    for (uint32_t rank = 1; rank < ranks; ++rank) {
+        const auto req = query(ranks, rank, bytes);
+        result.scratch_bytes = std::max(result.scratch_bytes, req.scratch_bytes);
+        result.counter_count = std::max(result.counter_count, req.counter_count);
+        result.alignment = std::max(result.alignment, req.alignment);
+    }
+    return result;
+}
+
 namespace detail {
+constexpr bool overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m) { return n && m && a < b + m && b < a + n; }
+constexpr bool valid_buffers(CollectiveBuffer b, uint64_t limit, bool sparse) {
+    const uint64_t offsets[] = {b.src_offset, b.dst_offset, b.scratch_offset, b.notify_offset};
+    const uint64_t sizes[] = {b.src_bytes, b.dst_bytes, b.scratch_bytes, collective_counter_bytes(b.counter_count)};
+    if (b.notify_offset % 4) return false;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (offsets[i] + sizes[i] > limit) return false;
+        if (sparse && i == 1) continue;  // Check actual source and destination blocks below.
+        for (unsigned j = 0; j < i; ++j)
+            if (overlaps(offsets[i], sizes[i], offsets[j], sizes[j])) return false;
+    }
+    return true;
+}
+
 constexpr unsigned levels(uint32_t n) {
     unsigned k = 0;
     while ((2ull << k) <= n)

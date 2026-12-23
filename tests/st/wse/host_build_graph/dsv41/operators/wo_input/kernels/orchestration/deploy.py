@@ -14,7 +14,8 @@ from math import prod
 from simpler.task_interface import DataType, get_element_size
 from simpler.wse import SramOperand
 
-from .....common.deployment import FrameInputs, allocate_frames, collective_table, core_lists, require_die
+from .....common.collective_plan import query_workspace
+from .....common.deployment import FrameInputs, allocate_frames, core_lists, require_die
 from .....common.fixed_global_regions import native_span
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
@@ -60,32 +61,23 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
         existing = local.setdefault((view.child, view.core), view)
         if existing.base != view.base or existing.tensor.buffer != view.tensor.buffer:
             raise ValueError("conflicting rotation replicas on one Core")
+    spec = query_workspace("wo_input")
     active = tuple(row[:16] for row in rows)
     sizes = tuple(
-        tuple(L.ARENA + (2048 if coefficients is not None and (child, core) not in local else 0) for core in row)
+        tuple(
+            spec.frame_bytes + (2048 if coefficients is not None and (child, core) not in local else 0) for core in row
+        )
         for child, row in enumerate(active)
     )
-    windows, cleanup = allocate_frames(batch, memories, active, sizes)
+    windows, cleanup = allocate_frames(batch, memories, active, sizes, alignment=spec.alignment)
     initial = FrameInputs(batch)
     placement = tuple(
         (child, row[block]) for start in (0, 8) for child, row in enumerate(rows) for block in range(start, start + 8)
     ) + tuple((child, row[block]) for block in range(16, 30) for child, row in enumerate(rows))
-    # The two head groups on each Device share a sorted 16-Core parent.
-    groups = []
-    for start in range(0, 64, 8):
-        slots = placement[start : start + 8]
-        child = slots[0][0]
-        members = [(child, core) for core in sorted(rows[child][:16])]
-        groups.append(
-            collective_table(
-                memories,
-                slots,
-                [windows[c][rows[c].index(k)] for c, k in slots],
-                members,
-                0,
-                lambda base: (base + L.PACKET, 4224, base + L.GATHERED, 8 * 4224, 0, 0, base + L.NOTIFY, 3),
-            )
-        )
+    images = [
+        spec.prepare(memories, device_ids, [(child, core) for core in row], windows[child])
+        for child, row in enumerate(active)
+    ]
     tables = [[] for _ in rows]
     remote = [0] * 4
     outputs = dict(codes=[], scales=[])
@@ -94,20 +86,33 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
         block = len(tables[child])
         address = windows[child][block]
         owner = dict(child=child, core=core)
+        start = L.HEADS
         if heads is not None:
             view = batch.view(address.tensor((8, 512), DataType.BFLOAT16), address=address, **owner)
             initial.write(view, heads[rank])
-        start = L.PACKET if heads is not None else L.HEADS
+            start += view.nbytes
         runtime = address + start
-        batch.workspace(batch.view(runtime.tensor((L.TABLE - start,), DataType.UINT8), address=runtime, **owner))
-        data = groups[rank // 8]
-        target = address + L.TABLE
+        batch.workspace(
+            batch.view(runtime.tensor((spec.table_offset - start,), DataType.UINT8), address=runtime, **owner)
+        )
+        data = images[child][block]
+        target = address + spec.table_offset
         initial.write(batch.view(target.tensor((len(data),), DataType.UINT8), address=target, **owner), data)
-        notify = address + L.NOTIFY
-        batch.workspace(batch.view(notify.tensor((64,), DataType.UINT8), address=notify, **owner))
+        if spec.state_offset > spec.mutable_begin:
+            scratch = address + spec.mutable_begin
+            batch.workspace(
+                batch.view(
+                    scratch.tensor((spec.state_offset - spec.mutable_begin,), DataType.UINT8), address=scratch, **owner
+                )
+            )
+        state = address + spec.state_offset
+        batch.workspace(
+            batch.view(state.tensor((spec.frame_bytes - spec.state_offset,), DataType.UINT8), address=state, **owner),
+            data=0,
+        )
         table = local.get((child, core))
         if table is None and coefficients is not None:
-            target = address + L.ARENA
+            target = address + spec.frame_bytes
             table = batch.view(target.tensor((8, 32, 2), DataType.FLOAT32), address=target, **owner)
             initial.write(table, coefficients)
         if table is None:
@@ -120,6 +125,7 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
             outputs[name].append(Endpoint(address + offset, size, child, core, device_ids[child]))
     initial.retain(cleanup)
     return dict(
+        frame_bytes=spec.frame_bytes,
         worker=batch.worker,
         batch=batch,
         cleanup=cleanup,

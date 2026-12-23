@@ -32,7 +32,6 @@ __all__ = [
     "EXPERT_DOWN",
     "require_die",
     "require_collective_die",
-    "collective_table",
     "core_lists",
     "allocate_frames",
     "FrameInputs",
@@ -75,19 +74,6 @@ def require_collective_die(worker, device_ids):
     if tuple(worker._config["device_ids"]) != devices:
         raise ValueError("Collective device_ids must match Worker device order")
     return devices
-
-
-def collective_table(memories, slots, addresses, members, pe, layout):
-    """Pack the parent PE ranks and eight uint32 fields per CollectiveBuffer."""
-    import struct  # noqa: PLC0415
-
-    indices = {slot: 4 * i + pe for i, slot in enumerate(members)}
-    ranks = struct.pack(f"<{len(slots)}I", *(indices[slot] for slot in slots))
-    records = []
-    for (child, core), address in zip(slots, addresses, strict=True):
-        offset = address.base - memories[child].get_base_addr(coreid=core).base
-        records.append(struct.pack("<8I", *layout(offset)))
-    return ranks + b"".join(records)
 
 
 def _ordered_values(values):
@@ -198,7 +184,7 @@ class FrameInputs:
         return image
 
 
-def allocate_frames(batch, memories, rows, sizes):
+def allocate_frames(batch, memories, rows, sizes, *, alignment=1):
     """Allocate per-role frames in launch order and register rollback immediately."""
     from simpler.task_interface import DataType  # noqa: PLC0415
 
@@ -218,6 +204,9 @@ def allocate_frames(batch, memories, rows, sizes):
         for count, owners in grouped.items():
             addresses = memory.alloc_local(tuple(owners), shape=(count,), dtype=DataType.UINT8)
             cleanup.callback(memory.free_local, addresses)
+            # alloc_local provides fixed alignment and has no alignment parameter.
+            if any(address.base % alignment for address in addresses):
+                raise ValueError("Core allocation does not satisfy the requested workspace alignment")
             storage.allocated(batch.worker, addresses)
             by_core.update(zip(owners, addresses, strict=True))
         windows.append(tuple(by_core[core] for core in cores))
