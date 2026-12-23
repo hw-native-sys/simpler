@@ -164,8 +164,8 @@ def _check(events, expected):
     assert ops["submit"] == ops["submit_next_level_group"] == ops["wait"] == 1 and not ops["submit_next_level"]
     uploads = [event for event in events if event["op"] == "h2d"]
     assert all(event["memory"] == "sram" for event in uploads)
-    # Host prepares the table once and zeros the counter area on every launch.
-    expected = {**expected, 288: 64, 64: 64} if expected else {64: 64}
+    # The Host uploads the member and buffer table only during deployment.
+    expected = {**expected, 288: 64} if expected else {}
     assert Counter(event["nbytes"] for event in uploads) == expected
 
 

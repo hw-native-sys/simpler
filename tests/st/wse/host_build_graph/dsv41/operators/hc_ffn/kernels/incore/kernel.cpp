@@ -400,6 +400,11 @@ extern "C" void kernel_entry(int64_t *args) {
     const unsigned rank = args[4], id = args[6], mask = args[7], pe = get_pe_id();
     operator_linx::invoke(args, [&] {
         auto group = wse::init_group(args, id);
+        // Clear only this PE's counters before any peer can pass the input barrier.
+        auto *notify = reinterpret_cast<uint32_t *>(arena + layout::NOTIFY) + layout::COUNTERS * pe;
+        for (unsigned i = 0; i < layout::COUNTERS; ++i)
+            notify[i] = 0;
+        pipe_sync();
         // Every producer Device reaches this Group after its incoming tasks.
         group.sync();
         auto *landing = arena + layout::INPUTS;

@@ -104,7 +104,7 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
         target = address + L.TABLE
         initial.write(batch.view(target.tensor((len(data),), DataType.UINT8), address=target, **owner), data)
         notify = address + L.NOTIFY
-        batch.counters(batch.view(notify.tensor((64,), DataType.UINT8), address=notify, **owner))
+        batch.workspace(batch.view(notify.tensor((64,), DataType.UINT8), address=notify, **owner))
         table = local.get((child, core))
         if table is None and coefficients is not None:
             target = address + L.ARENA
