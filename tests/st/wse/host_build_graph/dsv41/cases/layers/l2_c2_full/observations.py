@@ -816,9 +816,9 @@ class LayerScope:
         self.controls = []
 
     @contextmanager
-    def observe(self, program):
+    def observe(self, deploy):
         allocate = self.worker._alloc_fixed_local
-        deploy, download = program.deploy, self.worker.copy_from
+        download = self.worker.copy_from
         self.application_reads = 0
 
         def readback(*args, **kwargs):
@@ -844,8 +844,8 @@ class LayerScope:
                     self.issued[owner] = _frame(address.identity, allocation)
             return addresses
 
-        with patch.object(self.worker, "_alloc_fixed_local", record), patch.object(program, "deploy", measured):
-            yield
+        with patch.object(self.worker, "_alloc_fixed_local", record):
+            yield measured
 
     def check_frames(self, binding, origins, retained, intervals, declared):
         assert binding.worker is self.worker

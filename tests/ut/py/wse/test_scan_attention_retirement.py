@@ -29,6 +29,7 @@ from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import (
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa import program as swa
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa.program import Binding
 from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full import program
+from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.kernels.orchestration.publication import Sources
 from tests.st.wse.host_build_graph.dsv41.layers.retirement import Calls, deployment
 
 
@@ -101,6 +102,8 @@ class Completion:
 
     def wait(self, timeout=None):
         self.waits.append(timeout)
+        if self.outcome == "timeout-twice-unconfirmed":
+            raise self.error
         if self.outcome.startswith("timeout") and len(self.waits) == 1:
             raise TimeoutError("still active")
         self.finish()
@@ -178,6 +181,7 @@ def _predecessor(worker, tmp_path):
         "wait-unconfirmed",
         "timeout-success",
         "timeout-unconfirmed",
+        "timeout-twice-unconfirmed",
         "success",
     ],
 )
@@ -188,12 +192,14 @@ def test_edge_retirement(tmp_path, outcome):
         memory = worker.device_memory(worker_id=0)
         frames = [source.identity]
         result = Completion(outcome)
+        if outcome == "timeout-twice-unconfirmed":
+            result.error = TimeoutError("original execution timed out")
         registration = object()
         positions = (object(),)
         scan = SimpleNamespace(output_addresses={"selected_positions": positions})
 
         sources = SimpleNamespace(release=binding.calls.resources.close)
-        producer = SimpleNamespace(cache=object(), published=Mock())
+        producer = SimpleNamespace(cache=SimpleNamespace(sources=sources, phase="aborted"), published=Mock())
         held = front["cleanup"].pop_all()
         binding.calls.resources.callback(held.close)
 
@@ -205,12 +211,21 @@ def test_edge_retirement(tmp_path, outcome):
                 batch.callback(stack.close)
                 frames.append(_frame(memory, stack).identity)
             return SimpleNamespace(
-                batch=batch, producer=producer, scan=scan, tasks=(), submitted=None, require_live=Mock(), finish=Mock()
+                batch=batch,
+                producer=producer,
+                scan=scan,
+                tasks=(),
+                submitted=None,
+                completed=(),
+                require_live=Mock(),
+                finish=Mock(),
             )
 
         def call():
             with deployment(binding):
-                program._prepare_and_run(binding, {}, None)
+                session = program._register(binding, {}, None)
+                session.launch()
+                session.close()
 
         with (
             patch.object(program, "require_die", return_value=(memory,)),
@@ -232,7 +247,7 @@ def test_edge_retirement(tmp_path, outcome):
                 binding.batch.close()
                 front["cleanup"].close()
             else:
-                with pytest.raises(ValueError, match="original execution") as caught:
+                with pytest.raises(type(result.error), match="original execution") as caught:
                     call()
                 assert caught.value is result.error
             cache.begin_updates.assert_called_once_with(producer.cache)
@@ -248,7 +263,7 @@ def test_edge_retirement(tmp_path, outcome):
                 )
                 producer.published.assert_called_once_with()
             assert result.waits == (
-                [] if outcome.startswith("submit") else [1200, None] if outcome.startswith("timeout") else [1200]
+                [] if outcome.startswith("submit") else [1200, 1200] if outcome.startswith("timeout") else [1200]
             )
             if outcome.endswith("unconfirmed"):
                 assert quarantined(worker)
@@ -295,7 +310,7 @@ def test_swa_public_retirement(tmp_path, outcome):
         ):
             if outcome.endswith("success"):
                 owner = swa.deploy(worker, {}, built=descriptor, device_ids=(0,))
-                assert owner.completion is result and result.waits == [1200, None]
+                assert owner.completion is result and result.waits == [1200, 1200]
                 owner.batch.close()
             else:
                 with pytest.raises(ValueError, match="original execution") as caught:
@@ -312,3 +327,37 @@ def test_swa_public_retirement(tmp_path, outcome):
                     retire.assert_not_called()
                 else:
                     retire.assert_called_once_with(registration)
+
+
+def test_stage_prefix_is_local(tmp_path):
+    config = CallConfig()
+    config.output_prefix = "capture"
+    config.enable_dep_gen = True
+    binding = Binding(None, (0,), config, {}, tmp_path, None, None, capture_prefix=config.output_prefix)
+    layer = binding.config_for("layer")
+    front = binding.config_for("front")
+    assert config.output_prefix == "capture"
+    assert layer.output_prefix == "capture-layer" and layer.enable_dep_gen
+    assert front.output_prefix == "capture-front"
+
+
+def test_submit_failure_releases_both_sources_without_deployment(tmp_path):
+    worker = Mock()
+    binding = Binding(worker, (0,), CallConfig(), {}, tmp_path, None, None)
+    main, index = Region("main", (64,), 64), Region("index", (192,), 64)
+    sources = Sources(binding, [main], [index], ())
+    batch = binding.batch = Mock()
+    cache = SimpleNamespace(batch=batch, sources=sources, active=(), permits=ExitStack(), phase="updating")
+    prepared = SimpleNamespace(batch=batch, producer=SimpleNamespace(cache=cache), submitted=None, require_live=Mock())
+
+    def fail(root):
+        sources.release()
+        raise OSError("launch")
+
+    batch.launch.side_effect = fail
+    cache.permits.enter_context(sources.main.writer([main]))
+    cache.permits.enter_context(sources.index.writer([index]))
+    with patch.object(program.cache_producers, "begin_updates"), pytest.raises(OSError, match="launch"):
+        program._execute(binding, prepared, object())
+    assert sources.main.writing is sources.index.writing is None
+    preflight(worker, [main, index])

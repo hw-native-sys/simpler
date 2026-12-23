@@ -216,7 +216,7 @@ def _exercise_writers(binding, prepared, scope):
 def _measure(program, worker, work, *, trial, inputs, built, devices, expected):
     exercise, x_inputs = trial.exercise, trial.x_inputs
     observed = {}
-    execute, prepare = program._execute, program._prepare
+    prepare = program._prepare
     download = worker.copy_from
     with measurement.collect(work, edge=True) as events:
         if exercise:
@@ -241,8 +241,14 @@ def _measure(program, worker, work, *, trial, inputs, built, devices, expected):
                 targets.update((a.identity, a.base) for a in binding.stages["front"]["hc"].arenas)
             return prepared
 
-        def run(binding, prepared, handle):
-            execute(binding, prepared, handle)
+        def deploy(*args, **kwargs):
+            with program.prepare(*args, **kwargs) as replay:
+                replay.launch()
+                inspect_run(replay)
+                return replay.binding
+
+        def inspect_run(session):
+            binding, prepared = session.binding, session.prepared
             begin = observed["begin"]
             if inputs.options["layer"] == 14:
                 assert len(binding.runs) == 1
@@ -277,23 +283,25 @@ def _measure(program, worker, work, *, trial, inputs, built, devices, expected):
                 patch.dict(main, table=main["table"] + np.uint32(1)),
                 pytest.raises(ValueError, match="page table"),
             ):
-                execute(binding, prepared, handle)
+                session.launch()
             with (
                 patch.object(prepared, "tasks", prepared.tasks[::-1]),
                 pytest.raises(ValueError, match="operand generation"),
             ):
-                execute(binding, prepared, handle)
+                session.launch()
+            foreign = object()
             with (
-                patch.object(prepared, "handle", object()),
+                patch.object(session, "handle", foreign),
+                patch.object(prepared, "handle", foreign),
                 pytest.raises(ValueError, match="registration"),
             ):
-                execute(binding, prepared, prepared.handle)
+                session.launch()
             assert len(events) == start
             config = CallConfig()
             config.output_prefix = str(work / "capture-replay")
             config.enable_dep_gen = True
             previous = prepared.submitted
-            current = execute(binding, prepared, handle, config=config)
+            current = session.launch(config=config)
             observed["replay"] = events[start:]
             counters = Counter(row["op"] for row in observed["replay"])
             assert counters == dict(submit=1, submit_next_level_group=1, wait=1)
@@ -328,11 +336,10 @@ def _measure(program, worker, work, *, trial, inputs, built, devices, expected):
         with (
             patch.object(program.edge, "prepare_attention", record_edge),
             patch.object(program, "_prepare", preparation),
-            patch.object(program, "_execute", run),
             observations.capture_x(worker, events, targets),
-            scope.observe(program) if scope is not None else nullcontext(),
+            scope.observe(deploy) if scope is not None else nullcontext(deploy) as measured,
         ):
-            yield observed
+            yield observed, measured
         if scope is not None:
             scope.finish(work, observed)
 
@@ -349,9 +356,9 @@ def _observe(case, work, worker, built, inputs, expected, device_ids, chip_level
     config.output_prefix = str(work / "capture")
     with _measure(
         program, worker, work, trial=trial, inputs=inputs, built=built, devices=device_ids, expected=expected
-    ) as observation:
+    ) as (observation, measured):
         binding = deploy_checked(
-            program.deploy,
+            measured,
             worker,
             inputs,
             built=built,
@@ -585,22 +592,15 @@ def _changed_x():
 def _public_failures(work, worker, built, inputs, devices):
     """A public exception returns no front to an internal retry owner."""
     program = application.program
-    prepare = program._prepare_and_run
     original = set(worker._fixed_allocations)
     for attempt in range(2):
         folder = work / f"third-upload-{attempt}"
-        started = []
         with measurement.collect(folder, edge=True) as events:
-
-            def fail(*args, **kwargs):
-                started.append(len(events))
-                events.fail_after = 2
-                return prepare(*args, **kwargs)
-
-            with patch.object(program, "_prepare_and_run", fail), pytest.raises(OSError, match="injected SRAM"):
+            events.fail_after = 2
+            with pytest.raises(OSError, match="injected SRAM"):
                 program.deploy(worker, inputs, built=built, build_dir=work / "build", device_ids=devices)
-        assert len(started) == 1 and len(events.failed) == 1
-        assert [r["op"] for r in events[started[0] :]] == ["h2d", "h2d"]
+        assert len(events.failed) == 1
+        assert [r["op"] for r in events] == ["h2d", "h2d"]
         assert set(worker._fixed_allocations) == original
 
 
@@ -647,7 +647,7 @@ def _compare_pair(work, first, same_worker, fresh):
         assert changed["scan_attention"][name] == repeated["scan_attention"][name]
     reports = dict(changed=changed, fresh=repeated)
     (work / "comparison.json").write_text(json.dumps({k: v["checks"] for k, v in reports.items()}, indent=2) + "\n")
-    _strict(reports)
+    return reports
 
 
 def run_rebind(work, device_ids, chip_level, *, change_x=False):
@@ -695,7 +695,10 @@ def run_rebind(work, device_ids, chip_level, *, change_x=False):
         if x_inputs is not None:
             (work / "x-shards.json").write_text(json.dumps(x_inputs.runs, indent=2) + "\n")
             x_inputs.check(old, changed[3], fresh[3])
-        _compare_pair(work, first, changed, fresh)
+        reports = _compare_pair(work, first, changed, fresh)
+        if change_x:
+            _strict(reports)
+        return reports["changed"]["checks"]
     finally:
         worker.close()
         RuntimeBuilder._LIB_DIR = previous

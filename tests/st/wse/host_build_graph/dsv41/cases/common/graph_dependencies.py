@@ -167,13 +167,9 @@ def _layer_plan(child, active, *, engram=False):
         20: (8, (18,)),
         61: (20, (201, 229)),
     }
-    if child == 0:
-        plan[132] = (8, (61,))
-    # Eight K Blocks leave twelve of the twenty dense Cores at K61. Query and QB
-    # occupy sixteen of the twenty QR Cores. K216 also meets both KV cohorts.
     plan.update(
         {
-            131: (20, (201, 61, 132) if child == 0 else (201, 61)),
+            131: (20, (201, 61)),
             1: (20, (229, 131)),
             14: (20, (1,)),
             226: (20, (14,)),
@@ -182,7 +178,7 @@ def _layer_plan(child, active, *, engram=False):
             216: (30, (18, 20, 131, 226, 17, "qb")),
             221: (30, (20, 216)),
             "post": (active, (131, "qb", 216, 221)),
-            # K138 reuses K221 directly on every Core not occupied by Post.
+            **({132: (8, (61,))} if child == 0 else {}),
             138: (30, (index, "post", 221) if active < 30 else (index, "post")),
             134: (20, (216, 221, 138)),
             26: (16, (134,)),
@@ -249,7 +245,9 @@ def assert_layer_graph(document, child, active, *, orders=None):
     actual = {_task_id(task["task_id"]): task for task in document["tasks"]}
     plan = _layer_plan(child, active, engram=orders is not None and 104 in orders)
     ids = _layer_roles(actual, plan, explicit)
-    dense = {ids[k] for k in (61, 132, 131, 226, "qb") if k in ids}
+    if child == 0:
+        assert _path(graph, ids[132], {ids[131]}) is None, "Key blocks Index Weights"
+    dense = {ids[k] for k in (61, 131, 226, "qb")}
     _independent(graph, dense, {ids[18], ids[20]})
     pair = {ids[138], ids[134]}
     scan = assert_scan_attention_graph(

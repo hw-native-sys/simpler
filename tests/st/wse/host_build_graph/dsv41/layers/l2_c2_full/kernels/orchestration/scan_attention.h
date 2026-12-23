@@ -16,8 +16,8 @@
 
 namespace dsv41::l2_c2_full {
 inline orchestration::Tasks deploy_scan_attention(
-    orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &inputs,
-    const orchestration::Tasks &front_ready
+    orchestration::Composition &graph, const ChipTaskArgs &root, const ChipTaskArgs &query,
+    const orchestration::Tasks &inputs, const orchestration::Tasks &front_ready
 ) {
     auto scan = l2_bindings::scan(root);
     auto paged = l2_bindings::attention(root);
@@ -26,6 +26,16 @@ inline orchestration::Tasks deploy_scan_attention(
         throw std::invalid_argument("incorrect L2 attention field table");
     orchestration::NativeArguments attention(20 * sparse_attn_layout::FIELDS);
     sparse_attn::bind_paged(attention, paged->value, 0, 0);
+    graph.call(query, [](const ChipTaskArgs &delivery) {
+        if (delivery.scalar_count() != 6 || delivery.scalar<unsigned>(1) != retrieval::LayerGroup)
+            throw std::invalid_argument("invalid Query delivery group for Scan");
+        std::vector<wse::GroupEndpoint> members;
+        for (unsigned child = 0; child < 4; ++child)
+            for (unsigned core = 0; core < retrieval::Blocks; ++core)
+                for (unsigned pe = 0; pe < 4; ++pe)
+                    members.push_back({delivery.scalar<unsigned>(2 + child), core, pe});
+        orchestration::define_group(retrieval::LayerGroup, members, true);
+    });
     const auto selected = retrieval::deploy_layer(graph, scan->value, inputs);
     return sparse_attn::deploy(graph, attention.value, orchestration::joined(selected, front_ready));
 }
