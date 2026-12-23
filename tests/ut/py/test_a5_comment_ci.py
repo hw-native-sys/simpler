@@ -103,7 +103,7 @@ def test_command_and_aggregate_publishers_share_the_short_writer_queue():
     assert set(command["jobs"]) == {"route", "dispatch", "feedback"}
     assert command["jobs"]["dispatch"]["name"] == (
         "Dispatch ${{ needs.route.outputs.command }} PR #${{ github.event.issue.number }} "
-        "@${{ needs.route.outputs.head }}"
+        "@${{ needs.route.outputs.head }} ci:${{ needs.route.outputs.ci_run_id }}"
     )
     assert command["env"]["CI_COMMAND"] == "a3-network1"
     assert command["jobs"]["route"]["if"] == (
@@ -112,7 +112,9 @@ def test_command_and_aggregate_publishers_share_the_short_writer_queue():
         "contains(github.event.comment.body, '/run a3-network1'))"
     )
     dispatch_env = next(step["env"] for step in command["jobs"]["dispatch"]["steps"] if step.get("id") == "dispatch")
-    for field in ("head", "base", "merge"):
+    assert command["jobs"]["route"]["permissions"]["actions"] == "read"
+    assert command["jobs"]["route"]["permissions"]["statuses"] == "read"
+    for field in ("head", "base", "merge", "ci_run_id", "checked_main"):
         assert command["jobs"]["route"]["outputs"][field] == "${{ steps.route.outputs." + field + " }}"
         assert dispatch_env[f"CI_ROUTED_{field.upper()}"] == "${{ needs.route.outputs." + field + " }}"
     lock = command["jobs"]["dispatch"]["concurrency"]
@@ -162,10 +164,14 @@ def test_a3_network1_reuses_daily_with_the_admitted_merge_and_independent_feedba
     assert jobs[suite]["concurrency"]["cancel-in-progress"] == "false"
     assert jobs[suite]["concurrency"]["queue"] == "max"
     assert jobs[suite]["uses"] == daily["uses"]
+    assert jobs[suite]["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert jobs[suite]["with"] == {
         **daily["with"],
         "repository": "${{ github.repository }}",
         "ref": "${{ needs.prepare.outputs.checkout_sha }}",
+        "pr_number": "${{ inputs.pr_number }}",
+        "head_sha": "${{ inputs.head_sha }}",
+        "checked_main": "${{ needs.prepare.outputs.checked_main }}",
     }
     inner = _workflow("_st-network1")["jobs"]["run"]["name"].replace("${{ inputs.platform }}", "a2a3")
     assert config["jobs"][suite] == f"{suite} / {inner}"
@@ -180,6 +186,7 @@ def test_a3_network1_reuses_daily_with_the_admitted_merge_and_independent_feedba
 
 @pytest.mark.parametrize("command,workflow", [("a5", "ci-a5-comment"), ("a3-network1", "ci-a3-network1")])
 def test_hardware_admission_serializes_with_comment_recovery(command, workflow):
+    assert _workflow(workflow)["on"]["workflow_dispatch"]["inputs"]["ci_run_id"]["required"] == "true"
     admission = _workflow(workflow)["jobs"]["prepare"]
     dispatch = _workflow("ci-command")["jobs"]["dispatch"]["concurrency"]
     assert admission["concurrency"] == {
@@ -209,3 +216,55 @@ def test_pr_jobs_pin_the_original_event_revision():
             if step.get("uses", "").startswith("actions/checkout@") and not step.get("with", {}).get("path")
         ]
         assert checkouts and all(step["with"]["ref"] == "${{ inputs.ref || github.sha }}" for step in checkouts), name
+
+
+@pytest.mark.parametrize("command, config", json.loads((_ROOT / ".github/ci-commands.json").read_text()).items())
+def test_all_comment_suites_recheck_the_queued_pr_before_checkout(command, config):
+    jobs = _workflow(Path(config["workflow"]).stem)["jobs"]
+    assert jobs["prepare"]["outputs"]["checked_main"] == "${{ steps.target.outputs.checked_main }}"
+    for suite in config["jobs"]:
+        caller = jobs[suite]
+        assert caller["permissions"] == {"contents": "read", "pull-requests": "read"}
+        assert caller["with"]["ref"] == "${{ needs.prepare.outputs.checkout_sha }}"
+        assert caller["with"]["checked_main"] == "${{ needs.prepare.outputs.checked_main }}"
+        assert caller["with"]["pr_number"] == "${{ inputs.pr_number }}"
+        assert caller["with"]["head_sha"] == "${{ inputs.head_sha }}"
+        reusable = _workflow(Path(caller["uses"]).stem)
+        steps = reusable["jobs"]["run"]["steps"]
+        target = next(i for i, step in enumerate(steps) if step["name"] == "Checkout target")
+        trusted, gate, checkout = steps[target - 2 : target + 1]
+        assert trusted["if"] == gate["if"] == "inputs.pr_number != ''"
+        assert trusted["with"]["ref"] == "${{ github.workflow_sha }}"
+        assert trusted["with"]["persist-credentials"] == "false"
+        assert "ci_control.py" in trusted["with"]["sparse-checkout"]
+        assert trusted["with"]["path"] == ".ci-command"
+        assert gate["run"] == "python3 -I .ci-command/.github/scripts/ci_control.py preflight"
+        # Three API reads can each take two 20s attempts plus a 1s backoff.
+        assert int(gate["timeout-minutes"]) * 60 > 180 + 3 * (2 * 20 + 1)
+        assert gate["env"] == {
+            "CI_COMMAND": command,
+            "GH_TOKEN": "${{ github.token }}",
+            "CI_PR_NUMBER": "${{ inputs.pr_number }}",
+            "CI_HEAD_SHA": "${{ inputs.head_sha }}",
+            "CI_CHECKOUT_SHA": "${{ inputs.ref }}",
+            "CI_CHECKED_MAIN": "${{ inputs.checked_main }}",
+        }
+        assert "if" not in checkout and "continue-on-error" not in gate
+        assert checkout["with"]["ref"] == "${{ inputs.ref || github.sha }}"
+        for workflow in ("ci", "daily"):
+            auto = _workflow(workflow)
+            if suite in auto["jobs"]:
+                job = auto["jobs"][suite]
+                assert "pr_number" not in job["with"]
+                assert job.get("permissions", auto["permissions"]) == {"contents": "read"}
+
+
+def test_failed_preflight_does_not_run_checkout_dependent_cleanup():
+    steps = _workflow("_st-network1")["jobs"]["run"]["steps"]
+    teardown = next(step for step in steps if step.get("uses") == "./.github/actions/network1-teardown")
+    assert "steps.stage.outcome != 'skipped'" in teardown["if"]
+    for name in ("_st-network1", "_st-npu-a5"):
+        steps = _workflow(name)["jobs"]["run"]["steps"]
+        assert next(step for step in steps if step.get("id") == "checkout")["name"] == "Checkout target"
+        diagnostics = next(step for step in steps if step.get("id") == "diagnostics")
+        assert "steps.checkout.outcome == 'success'" in diagnostics["if"]

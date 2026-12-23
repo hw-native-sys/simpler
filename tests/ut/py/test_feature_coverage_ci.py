@@ -323,7 +323,10 @@ def test_capture_changes_replace_the_full_onboard_sweep(platform):
     assert f"-m tests.st.common.kernel_capture.run_ci --platform {platform}" in step["run"]
     assert not step.get("continue-on-error")
     report_step = next(step for step in sweep if "feature_coverage_report" in step.get("run", ""))
-    assert report_step["if"] == "always() && inputs.capture_changes == ''"
+    expected = "always() && inputs.capture_changes == ''"
+    if platform == "a5":
+        expected += " && steps.checkout.outcome == 'success'"
+    assert report_step["if"] == expected
 
 
 @pytest.mark.parametrize(
@@ -593,6 +596,52 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
             assert args[args.index("--exclude-level") + 1] == "4"
         else:
             assert "--exclude-level" not in args
+
+
+@pytest.mark.parametrize(("elapsed", "remaining"), [(120, 3390), (3509, 1), (3510, 0)])
+def test_network1_counts_checkout_and_preflight_against_the_job_timeout(tmp_path, elapsed, remaining):
+    workflow = yaml.load((ROOT / ".github/workflows/_st-network1.yml").read_text(), Loader=yaml.BaseLoader)
+    job = workflow["jobs"]["run"]
+    assert elapsed + remaining + 90 == int(job["timeout-minutes"]) * 60
+    timer = job["steps"][0]
+    assert timer["name"] == "Record Network1 job start"
+    action = yaml.load((ROOT / ".github/actions/network1-run-pytest/action.yml").read_text(), Loader=yaml.BaseLoader)
+    reserve = next(step["run"] for step in action["runs"]["steps"] if "task-submit --device" in step["run"])
+
+    # Stop at the first peer request without reserving any devices.
+    helper = tmp_path / "ssh.sh"
+    helper.write_text('network1_ssh() { echo "$1" > "$RUN_DIR/request"; return 42; }\n')
+    script = f"""date() {{ echo "$now"; }}
+now=1000
+{timer["run"]}
+now=$((now + {elapsed}))
+{reserve}
+"""
+    result = subprocess.run(
+        ["bash", "-e", "-c", script],
+        check=False,
+        cwd=tmp_path,
+        env={
+            "RUNNER_TEMP": str(tmp_path),
+            "RUN_DIR": str(tmp_path),
+            "NETWORK1_SSH_HELPER": str(helper),
+            "REMOTE_WORKDIR": "/peer",
+            "NETWORK1_REMOTE_DEVICES": "0",
+            "GITHUB_RUN_ID": "1",
+            "GITHUB_RUN_ATTEMPT": "1",
+        },
+        timeout=10,
+        capture_output=True,
+        text=True,
+    )
+    request = tmp_path / "request"
+    if remaining:
+        assert result.returncode == 42, result.stderr
+        assert f"--max-time {remaining} " in request.read_text()
+    else:
+        assert result.returncode == 1
+        assert "network1 job time expired before task submission" in result.stderr
+        assert not request.exists()
 
 
 def test_network1_prepares_selected_scenes_before_reserving_either_host(tmp_path):

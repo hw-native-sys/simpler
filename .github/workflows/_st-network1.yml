@@ -1,7 +1,7 @@
 name: NPU Network1 Scene Tests
 
-permissions:
-  contents: read
+# Inherit read-only permissions from the caller. Daily grants contents: read.
+# Comment CI also grants pull-requests: read for the final queue check.
 
 # A network1 job spans two machines: the runner it lands on drives its peer entirely
 # over ssh, and the peer runs no workflow code. Every value that identifies
@@ -16,6 +16,15 @@ on:
         required: false
         type: string
       ref:
+        required: false
+        type: string
+      pr_number:
+        required: false
+        type: string
+      head_sha:
+        required: false
+        type: string
+      checked_main:
         required: false
         type: string
       platform:
@@ -37,7 +46,40 @@ jobs:
       SIMPLER_STREAM_SYNC_TIMEOUT_MS: "6000"
 
     steps:
+      # Count both checkouts and PR preflight against the task deadline so
+      # network1-run-pytest can reserve the last 90 seconds for cleanup.
+      - name: Record Network1 job start
+        run: date +%s > "$RUNNER_TEMP/network1-job-start"
+
+      # A PR can change while this suite waits for a runner. A failed-job
+      # rerun can also reuse an earlier successful prepare job.
+      - name: Checkout trusted PR checks
+        timeout-minutes: 10
+        if: inputs.pr_number != ''
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ci-command
+          sparse-checkout: |
+            .github/scripts/ci_control.py
+            .github/ci-commands.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Recheck the PR before checkout
+        timeout-minutes: 6
+        if: inputs.pr_number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_COMMAND: a3-network1
+          CI_PR_NUMBER: ${{ inputs.pr_number }}
+          CI_HEAD_SHA: ${{ inputs.head_sha }}
+          CI_CHECKOUT_SHA: ${{ inputs.ref }}
+          CI_CHECKED_MAIN: ${{ inputs.checked_main }}
+        run: python3 -I .ci-command/.github/scripts/ci_control.py preflight
+
       - name: Checkout target
+        id: checkout
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
@@ -49,7 +91,6 @@ jobs:
       - name: Load network1 machine config
         run: |
           set -euo pipefail
-          date +%s > "$RUNNER_TEMP/network1-job-start"
 
           # The runner root holds .env and sits two levels above
           # RUNNER_WORKSPACE (<root>/_work/<repo>). NETWORK1_ENV_FILE overrides the
@@ -189,6 +230,7 @@ jobs:
       # against the same tree and the same venv, so re-staging per test would
       # repeat the whole cost of the job.
       - name: Stage the checkout on the peer
+        id: stage
         uses: ./.github/actions/network1-stage
         with:
           platform: ${{ inputs.platform }}
@@ -207,13 +249,13 @@ jobs:
             --pto-session-timeout 1200
 
       - name: Clear the network1 staging tree
-        if: always()
+        if: always() && steps.checkout.outcome == 'success' && steps.stage.outcome != 'skipped'
         uses: ./.github/actions/network1-teardown
 
       # Artifact service availability must not override the network1 test result.
       - name: Checkout diagnostic upload action
         id: diagnostics
-        if: always()
+        if: always() && steps.checkout.outcome == 'success'
         continue-on-error: true
         uses: actions/checkout@v5
         with:
