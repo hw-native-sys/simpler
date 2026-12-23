@@ -121,7 +121,11 @@ def verify_capture(directory, *, require_sync=False):
     ]
     if require_sync:
         with (directory / "memory_access_records.jsonl").open() as stream:
-            calls = [r for r in map(json.loads, stream) if r["kind"] == "pto_begin"]
+            calls = [r for r in map(json.loads, stream) if r["kind"].startswith("pto")]
+        assert all(r["kind"] == "pto" and r["monotonic_ns"] <= r["end_ns"] for r in calls)
+        assert [(call["monotonic_ns"], call["end_ns"]) for call in calls] == [
+            (e["monotonic_ns"], e["end_ns"]) for e in root["accesses"] if "pto_call" in e
+        ]
         assert [r["op"] for r in calls] == ["TLOAD", "TLOAD", "MGATHER_MASK", "TSTORE", "MSCATTER_MASK"]
         for call in (calls[0], calls[1], calls[3]):
             layout = call["layout"]

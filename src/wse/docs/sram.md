@@ -617,10 +617,11 @@ Masked and atomic indexed operations retain their instruction names, such as
 `MGATHER_MASK` and `MSCATTER_ADD`. Other executed window accesses appear under **C++**.
 Offline tools can also read `TSTORE_FP` from older WSE captures.
 
-The default `--tile-detail semantic` records one interval per PTO memory call.
-The capture header snapshots the arguments of the issuing PE. The raw
-`pto_begin` and `pto_end` records bracket the operation in the same execution
-as the chip swimlane. Pure Tile arithmetic contributes no SRAM or GM accesses.
+The default `--tile-detail semantic` snapshots arguments at entry and emits
+one `pto` record at completion. Its `monotonic_ns` and `end_ns` use the chip
+swimlane clock. Each call carries a `layout`, active `indexed` offsets or
+observed `groups`. An empty `groups` list keeps calls with no visible data.
+Pure Tile arithmetic contributes no SRAM or GM accesses.
 
 | Instruction | Recorded during execution | Reconstructed offline |
 | ----------- | ------------------------- | --------------------- |
@@ -647,6 +648,10 @@ entire call.
 Ordinary C++ memory accesses, Runtime accesses and sync words retain their
 existing collection paths. Use `--tile-detail operands` to observe all Tile
 operations and retain individual CPU operands with PC and timestamp.
+Nested CPU operands and sync words stream before the completed call.
+The first such record carries `pto_start_ns` so the decoder can associate
+the observations with the correct interval on this PE. Offline decoding
+also accepts paired `pto_begin` and `pto_end` records.
 `tile_only` omits ordinary PE accesses, Runtime traffic and measured totals.
 Timestamps describe the instrumented CPU run. Logical bytes describe requests
 at the PTO interface and do not predict physical bus traffic.
