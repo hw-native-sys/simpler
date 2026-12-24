@@ -2960,6 +2960,64 @@ TEST(CalendarPhases, TaskTimingSlotKeepsTheSoftwareMixRelease) {
     }
 }
 
+TEST(CalendarPhases, OuterSeedCanDeferRowAssignmentsUntilAfterBarrierPlanning) {
+    const std::vector<std::vector<int32_t>> fanins{{}, {}, {0, 1}, {2}};
+    const auto tasks = cube_tasks(fanins);
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    const auto &phase = phases.front();
+    CalendarPlan reference, seed;
+    ASSERT_TRUE(build_initial_outer_calendar(phase, 2, {}, tasks.size(), &reference));
+    ASSERT_TRUE(build_initial_outer_calendar(phase, 2, {}, tasks.size(), &seed, true));
+    ASSERT_EQ(reference.waits.task_fanins, seed.waits.task_fanins);
+    ASSERT_TRUE(seed.waits.row_assignments.empty());
+    ASSERT_FALSE(seed.waits.has_dimensions(seed.rows.size(), tasks.size()));
+    uint64_t cycles = 0;
+    EXPECT_FALSE(evaluate_calendar_events(phase.tasks, 2, seed, {}, {}, &cycles, true));
+    range_calendar_detail::CalendarProtocol a, b;
+    ASSERT_TRUE(range_calendar_detail::prepare_calendar_protocol(phase, reference, 2, a));
+    ASSERT_TRUE(range_calendar_detail::prepare_calendar_protocol(phase, seed, 2, b));
+    EXPECT_EQ(a.prefix, b.prefix);
+    EXPECT_EQ(a.layout.barrier_waits.task_fanins, b.layout.barrier_waits.task_fanins);
+    EXPECT_EQ(a.layout.barrier_waits.row_input_owners, b.layout.barrier_waits.row_input_owners);
+    seed.waits.task_fanins.pop_back();
+    EXPECT_FALSE(range_calendar_detail::prepare_calendar_protocol(phase, seed, 2, b));
+}
+
+TEST(CalendarPhases, StaticOuterSeedPreservesMixedWaveAndMultiBatchWaitProtocol) {
+    const auto phase = wave_phase(
+        {cube_wave(5), vector_wave(4), mix_wave(2, {0, 1}, true), vector_wave(5, {2}), cube_wave(1, {0, 2, 3})}
+    );
+    CalendarPlan full, seed;
+    ASSERT_TRUE(build_initial_outer_calendar(phase, 2, {}, phase.tasks.size(), &full));
+    ASSERT_TRUE(build_initial_outer_calendar(phase, 2, {}, phase.tasks.size(), &seed, true));
+    ASSERT_EQ(seed.waits.barrier_input_rows, seed.rows.size());
+    ASSERT_EQ(full.waits.task_fanins, seed.waits.task_fanins);
+    range_calendar_detail::CalendarProtocol reference, actual;
+    ASSERT_TRUE(range_calendar_detail::prepare_calendar_protocol(phase, full, 2, reference));
+    ASSERT_TRUE(range_calendar_detail::prepare_calendar_protocol(phase, seed, 2, actual));
+    EXPECT_EQ(reference.prefix, actual.prefix);
+    EXPECT_EQ(reference.layout.barrier_schedule, actual.layout.barrier_schedule);
+    EXPECT_EQ(reference.layout.barrier_waits.row_waits, actual.layout.barrier_waits.row_waits);
+    EXPECT_EQ(reference.layout.barrier_waits.row_input_owners, actual.layout.barrier_waits.row_input_owners);
+}
+
+TEST(CalendarPhases, StaticOuterSeedKeepsControlProofsAndOfflineWaitPlans) {
+    const auto phase = wave_phase({cube_wave(1), vector_wave(1, {0})});
+    simpler::hbg::CalendarCostProfile profile{1, {2, 3}};
+    CalendarPlan offline;
+    ASSERT_TRUE(build_initial_outer_calendar(phase, 2, profile, 2, &offline, true));
+    EXPECT_TRUE(offline.waits.has_dimensions(offline.rows.size(), phase.tasks.size()));
+
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}};
+    auto tasks = cube_tasks(fanins);
+    tasks[1].core_type_index = 1;
+    tasks[1].active_mask = 0;
+    CalendarPlan control;
+    ASSERT_TRUE(build_static_calendar(tasks, 2, {}, &control, {.defer_row_assignments = true}));
+    EXPECT_TRUE(control.waits.has_dimensions(control.rows.size(), tasks.size()));
+}
+
 TEST(CalendarPhases, ImageAndEventScoringRejectMismatchedWaitTableDimensions) {
     const std::vector<std::vector<int32_t>> fanins{{}, {0}};
     const auto tasks = cube_tasks(fanins);
