@@ -37,7 +37,7 @@ from .native_validation import read
 from .resource_audit import check_lifetimes
 
 
-def deploy_checked(deploy, worker, inputs, *, edge_placement=None, **kwargs):
+def deploy_checked(deploy, worker, inputs, *, edge_placement=None, shared_root=False, **kwargs):
     """Check each actual root submission against all its bound stages."""
     submit = Orchestrator.submit_next_level_group
     calls = []
@@ -53,16 +53,21 @@ def deploy_checked(deploy, worker, inputs, *, edge_placement=None, **kwargs):
     with patch.object(Orchestrator, "submit_next_level_group", observe):
         binding = deploy(worker, inputs, **kwargs)
     layers = list(binding.layers.values()) if hasattr(binding, "layers") else [binding]
-    assert len(calls) == len(layers)
+    if shared_root:
+        assert len(calls) == 1, f"expected one grouped submission, observed {len(calls)}"
+        binding.actual_prefix = calls[0][0]
+        calls *= len(layers)
     for layer, (prefix, args, ledger) in zip(layers, calls, strict=True):
         assert prefix == layer.capture_prefix + "-layer"
         values = inputs[layer.layer_contract["dsv41_layer"]] if hasattr(binding, "layers") else inputs
         layer.actual_roots = args
-        _audit_layer(layer, args, ledger, inputs=values, edge_placement=edge_placement)
+        # The shared root carries the producer's write permission through both read-only consumers.
+        writes_pool = "c1_compress" in (layers[0] if shared_root else layer).bindings.records
+        _audit_layer(layer, args, ledger, inputs=values, edge_placement=edge_placement, writes_pool=writes_pool)
     return binding
 
 
-def _audit_paged(binding, roots):
+def _audit_paged(binding, roots, writes_pool):
     """Compare all 80 real Q inputs and every window reader with its local MLA producer."""
     from .scan_attention import _check_abi  # noqa: PLC0415
 
@@ -74,7 +79,7 @@ def _audit_paged(binding, roots):
     _check_abi(binding, roots, "attention", calls, tags, [19] * 4)
     for child, (task, root) in enumerate(zip(calls, roots, strict=True)):
         assert root.tensor_count() == 121 and not root.scalar_count()
-        writable = child == 0 and "c1_compress" in binding.bindings.records
+        writable = child == 0 and writes_pool
         assert root.tensor(120) == task.tensor(80)
         assert root.tag(120) == (tag.INOUT if writable else tag.INPUT)
         assert [root.tag(i) for i in range(120)] == [tag.INOUT] * 30 + [tag.INPUT] * 90
@@ -95,7 +100,7 @@ def _audit_paged(binding, roots):
     return fa
 
 
-def _audit_layer(binding, roots, ledger, *, inputs, edge_placement):
+def _audit_layer(binding, roots, ledger, *, inputs, edge_placement, writes_pool):
     stages = binding.stages
     front = stages["front"]
     mla_audit.audit(front, roots, records=binding.bindings.records.get("front"))
@@ -106,7 +111,7 @@ def _audit_layer(binding, roots, ledger, *, inputs, edge_placement):
         attention = stages["attention"]
         binding.scan_audit = audit(binding, roots, inputs, placement=edge_placement)
     else:
-        attention = _audit_paged(binding, roots)
+        attention = _audit_paged(binding, roots, writes_pool)
     packed = stages["wo_input"]
     for ep, operand in zip(attention.output_endpoints, packed["attention"], strict=True):
         assert native_span(operand.tensor) == (ep.address.base, ep.nbytes)

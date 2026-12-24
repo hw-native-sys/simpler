@@ -14,8 +14,12 @@
 #include "../../../l3_c2_reuse/kernels/orchestration/deploy.h"
 
 namespace dsv41::c1_layer {
+struct Outputs {
+    orchestration::Tasks cache, selection, activations;
+};
+
 template <class Publish>
-inline orchestration::Tasks deploy(
+inline Outputs deploy_indexed(
     orchestration::Composition &graph, const ChipTaskArgs &root, Publish publish,
     const orchestration::Tasks &dependencies = {}
 ) {
@@ -51,6 +55,14 @@ inline orchestration::Tasks deploy(
     const auto post = index_qw::deploy_post(graph, idx_post->value, qb, weights, visible);
     auto scan = paged_bindings::scan(root);
     const auto selected = retrieval::deploy_layer(graph, scan->value, joined(stored, post));
-    return paged_layer::tail(graph, root, joined(selected, joined(visible, window)));
+    return {stored, selected, paged_layer::tail(graph, root, joined(selected, joined(visible, window)))};
+}
+
+template <class Publish>
+inline orchestration::Tasks deploy(
+    orchestration::Composition &graph, const ChipTaskArgs &root, Publish publish,
+    const orchestration::Tasks &dependencies = {}
+) {
+    return deploy_indexed(graph, root, publish, dependencies).activations;
 }
 }  // namespace dsv41::c1_layer

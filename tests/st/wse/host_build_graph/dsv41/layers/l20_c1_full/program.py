@@ -70,7 +70,7 @@ def build(
     return programs
 
 
-def _publish(binding, prepared, inputs, *, shared=False, source=None):
+def prepare_publication(binding, prepared, inputs, *, shared=False, source=None):
     cache, scan = prepared.cache, prepared.scan
     if cache is not None:
         cache_producers.publish_static(cache)
@@ -132,17 +132,17 @@ def run_indexed(binding, inputs, source, prepare, **kwargs):
         binding.batch = batch
         prepared = binding.indexed = prepare(binding, inputs, **kwargs)
         handle = register_layer(binding, prepared.tasks, source, children=binding.built["children"])
-    execute_indexed(binding, inputs, handle)
-
-
-def execute_indexed(binding, inputs, handle, *, shared=False, source=None):
-    prepared = binding.indexed
-    publication = _publish(binding, prepared, inputs, shared=shared, source=source)
+    publication = prepare_publication(binding, prepared, inputs)
     scan = prepared.scan
     with publication.held.writer(scan.fixed_writes) if publication else nullcontext() as permit:
         _submit(binding, prepared, handle, permit)
     if publication is not None:
         publication.seal()
+    indexed_outputs(binding, inputs)
+
+
+def indexed_outputs(binding, inputs):
+    scan = binding.indexed.scan
     output_bindings(binding)
     binding.outputs.update(scan.outputs)
     binding.outputs["selected_records"] = tuple(scan.output_addresses["selected_positions"][g[0]] for g in LI_GROUPS)
