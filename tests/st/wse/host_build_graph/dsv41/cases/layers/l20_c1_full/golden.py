@@ -40,7 +40,7 @@ def input_options(case):
 
 
 def make_inputs(case):
-    return with_index_history(sample(input_options(case), round_up_ep=True))
+    return with_index_history(sample(input_options(case)))
 
 
 def check_precision(case, views, *, observations=None, provenance=None, exported=None):

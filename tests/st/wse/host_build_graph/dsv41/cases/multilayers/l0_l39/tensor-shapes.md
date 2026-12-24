@@ -98,8 +98,10 @@ The main test checks the full schedule before deployment. The reference
 uses each layer's real ID for data lookup and selects the rescan formula
 by layer family. Attention HC, KV and FFN HC use the Flash RMSNorm
 epsilon of `1e-20` in all 40 layers. C1 Reuse layers share the L25
-reference with their own inputs. SWA and C1 use the Flash QA Norm kernel and
-the Recipes Gate with upward-rounded MX scales for external rows.
+reference with their own inputs. SWA and C1 use the Flash QA Norm kernel.
+All layers use the Recipes Gate dispatch rule: local routed rows and
+cross-rank prequantized rows use upward-rounded MX scales, while the shared
+slot uses OCP.
 
 A separate selection test runs L0, L2, L20, L24, L36 and L37 in one graph.
 The C1 compressed history starts at 640 so that more than 512 rows compete

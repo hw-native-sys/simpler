@@ -24,9 +24,10 @@ the compressed pool and selections from logical inputs on CPU. L25 `golden.py`
 uses the math shared with standalone operators for mHC, Q/KV projection,
 window update, C1 Reuse Attention, WO, and Gate. Activations, expert IDs, and weights from Gate
 feed four slots.
-Its Gate uses `DSV41_GATE_RECIPES_DISPATCH` for local routed rows with upward-rounded MX32 scales.
-Cross-rank requests use the sample’s prequantized FP8 and scale bytes. The shared slot retains OCP quantization
-and the original local request order. `DSV41_FFN_RECIPES_BF16` rounds Gate and Up to BF16 before SwiGLU.
+Gate uses the Recipes dispatch rule: local routed rows use upward-rounded
+MX32 scales, cross-rank requests use the sample’s prequantized FP8 and
+scale bytes, and the shared slot retains OCP quantization and the original
+local request order. Gate and Up are rounded to BF16 before SwiGLU.
 Standalone L25 uses compensated WQ-B and online softmax. Its FFN uses the standard projection.
 The resident [three-layer case](../../multilayers/l20_l24_l25/tensor-shapes.md) uses the same Gate dispatch, compensated FFN
 projections and keeps the Down shards for combine.

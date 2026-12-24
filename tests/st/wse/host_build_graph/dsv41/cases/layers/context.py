@@ -12,7 +12,6 @@
 import json
 
 from ..common.golden import layer_math
-from ..gate import golden as gate
 from .context_inputs import START_128K, source_inputs, window
 from .context_selection import c1_full, cpu_inputs, cpu_predecessor, reindex_sample
 from .l0_swa import golden as swa
@@ -61,8 +60,6 @@ def make_inputs(layer, case):
     inp.options["layer"] = layer
     if layer == 24:
         inp.index = reindex_sample(inp.index, inp.options["index_seed"] + 4)
-    if layer == 25:
-        inp.ep_mx = gate.quantize_round_up(inp.tensors["ep"].data)
     if standalone:
         inp.options["rotated_cache_by_layer"] = {str(layer): window(layer, inp.options["index_start"])}
         inp.incoming = dict(cpu_predecessor(inp), cpu_fixture=True)

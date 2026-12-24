@@ -32,8 +32,6 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, publish_layer_outp
         pto_isa_root=pto_isa_root,
         publish_layer_output=publish_layer_output,
         flash_norm=True,
-        recipes_dispatch=True,
-        recipes_bf16=True,
         compensated_projection=True,
     )
     programs["children"] = indexed_children(programs, root)

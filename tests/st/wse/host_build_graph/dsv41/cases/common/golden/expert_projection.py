@@ -11,7 +11,6 @@
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden import experts as ex
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import (
     F4,
     bf16,
@@ -19,7 +18,6 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import (
     mx_decode,
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.projection import panel_dot
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.quant import quantize
 
 
 def dense_dot(left, weight):
@@ -35,9 +33,9 @@ def decoded_weight(weights, seed, slot, rank, part, width, k):
     ).reshape(width, k)
 
 
-def hidden_rows(seed, slot, inp, weights, shared_weights=None, *, projection_bf16=True):
-    # Direct-FP32 callers retain the K128 panel accumulation order.
-    project = panel_dot if slot == 3 or not projection_bf16 else dense_dot
+def hidden_rows(seed, slot, inp, weights, shared_weights=None):
+    # Routed FP4 uses MX_ACC; shared FP8 uses K128 panel sums before adding.
+    project = panel_dot if slot == 3 else dense_dot
     codes, scales = [], []
 
     def weight(rank, part):
@@ -51,8 +49,7 @@ def hidden_rows(seed, slot, inp, weights, shared_weights=None, *, projection_bf1
     for j in range(36):
         gate = project(inp, weight(j, 0))
         up = project(inp, weight(j, 1))
-        if projection_bf16:
-            gate, up = bf16(gate), bf16(up)
+        gate, up = bf16(gate), bf16(up)
         gate = np.minimum(gate, 10)
         up = np.clip(up, -10, 10)
         with np.errstate(over="ignore"):
@@ -77,28 +74,3 @@ def down_rows(seed, slot, codes, scales, weights):
         ],
         axis=1,
     )
-
-
-def expert_outputs(
-    seed,
-    shared,
-    mx_mode=None,
-    routed_mx=None,
-    local_routes=False,
-    slot_maps=None,
-    *,
-    weights,
-    external,
-    projection_bf16=True,
-):
-    for slot in range(4):
-        route = np.asarray(slot_maps[slot] if slot_maps is not None else ex.rows(slot), dtype=np.int32).reshape(-1, 2)
-        if not len(route):
-            yield np.empty((0, 5120), np.float32)
-            continue
-        x = shared[route[:, 1]] if slot == 3 else external[route[:, 0], route[:, 1]]
-        if local_routes and slot < 3:
-            local = route[:, 0] == 0
-            x[local] = shared[route[local, 1]]
-        inp = mx_decode(*quantize(x, mx_mode if slot == 3 else routed_mx))
-        yield down_rows(seed, slot, *hidden_rows(seed, slot, inp, weights, projection_bf16=projection_bf16), weights)

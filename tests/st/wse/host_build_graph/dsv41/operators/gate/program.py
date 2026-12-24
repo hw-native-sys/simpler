@@ -24,18 +24,6 @@ from ...common.tensor_transfer import Endpoint
 from .kernels.orchestration.deploy import prepare as bind
 
 
-class Compiler(KernelCompiler):
-    def __init__(self, platform, *, recipes_dispatch):
-        super().__init__(platform)
-        self.recipes_dispatch = recipes_dispatch
-
-    def _sim_incore_compile_flags(self, core_type):
-        return [
-            *super()._sim_incore_compile_flags(core_type),
-            *(["-DDSV41_GATE_RECIPES_DISPATCH"] if self.recipes_dispatch else []),
-        ]
-
-
 @dataclass
 class Program:
     core: object
@@ -57,10 +45,10 @@ class Program:
         )
 
 
-def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_dispatch=True):
+def build(platform="wsesim", *, build_dir, pto_isa_root=None):
     root = Path(__file__).parent / "kernels"
     Path(build_dir).mkdir(parents=True, exist_ok=True)
-    compiler = Compiler(platform, recipes_dispatch=recipes_dispatch)
+    compiler = KernelCompiler(platform)
     core = CoreCallable.build(
         signature=[D.INOUT] + [D.SCALAR] * 5,
         binary=compiler.compile_incore(

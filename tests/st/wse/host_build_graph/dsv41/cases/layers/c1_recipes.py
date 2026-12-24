@@ -221,16 +221,12 @@ def execute(engine, inputs, *, index_stage=select_and_attend, observations=None)
     )
     ids, weights, _ = gate_topk_ascendc(router, logits, None)
     ids, weights = ids.to(torch.int32).cpu().numpy(), engine.host(weights)
-    if cfg["layer"] in (20, 24):
-        loaded = ffn.load_experts(expert_inputs(inputs), *ffn.production_config(len(hidden), rms_norm_eps=RMS_NORM_EPS))
-        fields, outputs = c1_decoder_replay.dispatch_experts(
-            engine, inputs, engine.tensor(ids, torch.int32), hidden, loaded
-        )
-        mapping = [[(int(rank), int(token)) for rank, token in fields[f"slot{slot}_rows"]] for slot in range(4)]
-        expert = [outputs[slot][2] if mapping[slot] else np.empty((0, 5120), "f4") for slot in range(4)]
-    else:
-        mapping = layer_math.recipes_routes(cfg, ids)
-        expert = expert_results(engine, inputs, hidden, mapping)
+    loaded = ffn.load_experts(expert_inputs(inputs), *ffn.production_config(len(hidden), rms_norm_eps=RMS_NORM_EPS))
+    fields, outputs = c1_decoder_replay.dispatch_experts(
+        engine, inputs, engine.tensor(ids, torch.int32), hidden, loaded
+    )
+    mapping = [[(int(rank), int(token)) for rank, token in fields[f"slot{slot}_rows"]] for slot in range(4)]
+    expert = [outputs[slot][2] if mapping[slot] else np.empty((0, 5120), "f4") for slot in range(4)]
     data.update(window=window, choices=ids, weights=weights, mapping=mapping, expert=expert)
     return layer_math.layer_outputs(inputs, data)
 
@@ -246,28 +242,6 @@ def output_projection(engine, fa, cos, sin, *, attention_type="c1a"):
     return attn_post(
         engine, engine.tensor(fa, torch.bfloat16), weights, attention_type=attention_type, metadata=metadata
     )
-
-
-def expert_results(engine, inputs, shared, mapping):
-    torch = engine.torch
-    external = inputs.tensors["ep"].data
-    shards = []
-    for slot, route in enumerate(mapping):
-        if not route:
-            shards.append((np.empty((0, 5120), "u1"), np.empty((0, 160), "u1")))
-            continue
-        x = torch.stack(
-            [
-                shared[token] if rank == 0 or slot == 3 else engine.tensor(external[rank, token], torch.bfloat16)
-                for rank, token in route
-            ]
-        )
-        q, scale = engine.mx_bytes(x)
-        shards.append((q.reshape(len(route), 5120), scale.reshape(len(route), 160)))
-    operands = dict(expert_inputs(inputs), shards=shards)
-    experts = ffn.load_experts(operands, *ffn.production_config(len(shared), rms_norm_eps=engine.rms_norm_eps))
-    actual = ffn.replay(operands, *experts)
-    return [actual[slot][2] if route else np.empty((0, 5120), "f4") for slot, route in enumerate(mapping)]
 
 
 HANDOFF_OUTPUTS = ("compressed_pool", "compressed_pages", "candidate_blocks", "combined_k", "combined_pages")

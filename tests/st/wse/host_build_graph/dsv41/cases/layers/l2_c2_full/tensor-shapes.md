@@ -264,7 +264,7 @@ and orchestration code lives in `kernels/orchestration`.
 | QA normalization and C2 compression | L2 passes `flash_norm=True` to the MLA front end and compressor to set `DSV41_LAYER_RMS_NORM_EPS` to `1e-20f`. Standalone operators default to `1e-6f`. |
 | Index quantization | For exponent 0, `encode_main_group` uses `TANDS` to preserve the sign bit before conversion. For exponent 255, it clears the group with `TEXPANDS` and returns. `TLOAD` and `TSTORE` transfer eight bytes per group. |
 | Sparse attention | L3 and C2 Reuse FA set `c2_reuse_mla=True` to enable `DSV41_C2_REUSE_MLA` without changing the kernel signature. |
-| FFN | L2 and L3 set `compensated_projection=False` and use `TMATMUL_MX_ACC` for projection accumulation. |
+| FFN | L2 and L3 use the standard projection; routed FP4 weights use `TMATMUL_MX_ACC`, shared FP8 weights use panel sums, and Gate/Up round to BF16 before SwiGLU. |
 
 ### Reference computation and replay
 
