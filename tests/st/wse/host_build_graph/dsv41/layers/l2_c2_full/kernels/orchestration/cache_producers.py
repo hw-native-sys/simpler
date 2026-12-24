@@ -154,7 +154,7 @@ class CacheProducers:
             _abort(self.initial, RuntimeError("incomplete cache initialization"), self.batch.worker)
 
 
-def prepare(batch, inputs, *, device_ids, front, projection, sources, cache_offsets, pool_offset, groups=(3, 0)):
+def prepare(batch, inputs, *, device_ids, front, projection, sources, pool_offset, groups=(3, 0)):
     """Join the layer's only SRAM transaction without exposing an incomplete cache as a resident input."""
     devices = tuple(device_ids)
     options = inputs["options"]
@@ -173,7 +173,7 @@ def prepare(batch, inputs, *, device_ids, front, projection, sources, cache_offs
         sparse["table"],
         owners=range(rows),
         offset=pool_offset,
-        page_offset=cache_offsets["main_pages"],
+        page_offset=sources.fields["main_pages"],
         device_ids=devices,
         owner_placement={i: (0, i) for i in range(rows)},
         batch=batch,
@@ -183,7 +183,7 @@ def prepare(batch, inputs, *, device_ids, front, projection, sources, cache_offs
         sp,
         cp,
         owners=range(8),
-        offsets=cache_offsets,
+        offsets=sources.fields,
         history=(history, scales),
         device_ids=devices,
         owner_placement={i: (0, i) for i in range(8)},

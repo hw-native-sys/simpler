@@ -4,9 +4,10 @@ The Simpler test in this directory checks the logical outputs against the CPU re
 
 The same batch of eight tokens crosses three consecutive grouped Runs
 on one Worker. Each layer has one Host submission, one NEXT_LEVEL node,
-four Device dispatches and one terminal wait. The next layer borrows
-the completed storage. Report its confirmations of predecessor handles
-separately from new submissions and from the waits in rejection tests.
+four Device dispatches and one terminal wait. One SRAM binding plans all
+three layers before launch. The next layer uses its predecessor's actual
+addresses after that wait. WO Input and HC FFN each reserve a private
+64 KiB per participating Core in each layer.
 
 | Layer | Tasks | Blocks | Producer and consumer |
 | ----- | ----: | -----: | --------------------- |
@@ -76,7 +77,7 @@ In every layer the graph orders Gate, FFN Down and K136 explicitly.
 K136 uses the same 80 dense HC positions and the same four Devices.
 Rank `r` writes both `x` and `pre_mix` on child `r % 4`, Core `r // 4`.
 The following HC stage consumes those same SRAM views. Its owner and
-the cache leases remain valid through the final reader.
+the shared cache remain valid through the final reader.
 See [task completion](../../common/tensor-shapes.md#task-completion).
 
 Each layer retains the full BF16 Down outputs in Gate order. Ranks 0–79
@@ -103,7 +104,7 @@ CPU computes experts 3–5 for the fixed sample from each layer's independent re
 | `pre_mix` | [8, 4] FP32 | One identical [8, 4] replica per core |
 
 L24 and L25 `hc_qa` directly read the two addresses written by the preceding layer on the same core. The chain retains the MLA, WO, HC, Gate and FFN frames of each completed layer through final comparison.
-After the last reader finishes, the caller releases the chain with `binding.close()`. Replacing the final SRAM
+After the last reader finishes, the caller releases the chain with `binding.close()`. Replacing the shared SRAM
 binding also releases these frames. Gate's eight selection records follow the score producers, which may
 use different Cores from the FFN output shards when the caller remaps the stages.
 

@@ -22,34 +22,6 @@ from .....operators.sparse_attn.kernels.orchestration import deploy as attention
 from .publication import Sources, Terminals, front_identity, hold_frames, tensor_identity
 
 MIB = 1024 * 1024
-CACHE_OFFSETS = dict(
-    split_k=32 * MIB,
-    split_s=40 * MIB,
-    combined_k=41 * MIB,
-    main_pages=50 * MIB,
-    split_pages=50 * MIB + 4096,
-    combined_pages=50 * MIB + 8192,
-)
-
-
-def _cache_sizes(inputs):
-    sp, cp = inputs["index"]["history"][:2]
-    sparse = inputs["attention"]
-    return dict(
-        split_k=128 * len(sp) * 64,
-        split_s=128 * len(sp) * 4,
-        combined_k=16 * len(cp) * 544,
-        main_pages=np.asarray(sparse["table"]).size * 4,
-        split_pages=len(sp) * 4,
-        combined_pages=len(cp) * 4,
-    )
-
-
-def cache_frames(binding, inputs, child, core):
-    if child == 0 and core < 8:
-        for name, size in _cache_sizes(inputs).items():
-            if name != "main_pages" or core < 4:
-                yield name, binding.offset(name, CACHE_OFFSETS[name]), size
 
 
 def pool_offset(inputs):
@@ -66,24 +38,16 @@ def check_pool(worker, inputs):
     fixed_global_regions.preflight(worker, [fixed_global_regions.region("L2 pool", window + offset, nbytes)])
 
 
+def pool_region(binding, inputs, memories):
+    return fixed_global_regions.global_region(
+        "L2 pool", memories, binding.device_ids, pool_offset(inputs), np.asarray(inputs["attention"]["pool"]).nbytes
+    )
+
+
 def reserve_sources(binding, inputs, memories):
-    """Exclude the real fixed cache ranges before the first dynamic allocation."""
-    devices = binding.device_ids
-    main = [
-        fixed_global_regions.global_region(
-            "L2 pool", memories, devices, pool_offset(inputs), np.asarray(inputs["attention"]["pool"]).nbytes
-        )
-    ]
-    index = []
-    for core in range(8):
-        window = memories[0].get_base_addr(coreid=core)
-        for name, offset, size in cache_frames(binding, inputs, 0, core):
-            if not 0 < size <= window.nbytes - offset:
-                raise ValueError(f"invalid C2 cache extent for {name}")
-            target = main if name == "main_pages" else index
-            target.append(fixed_global_regions.region(name, window + offset, size))
-    fixed_global_regions.preflight(binding.worker, (*main, *index), replacing=True, disjoint=True)
-    return Sources(binding, main, index, inputs.get("incoming", {}).get("provenance", ()))
+    """Allocate cache replicas before planning the rest of the layer."""
+    main = [pool_region(binding, inputs, memories)]
+    return Sources(binding, inputs, memories[0], main, inputs.get("incoming", {}).get("provenance", ()))
 
 
 @dataclass(frozen=True)

@@ -268,9 +268,9 @@ def _check_lane(ep, key, devices, size):
 class Selection:
     """L24's actual successful rescan and its 80 local attention headers."""
 
-    def __init__(self, binding, scan):
+    def __init__(self, binding, scan, *, source=None):
         self.binding = binding
-        self.source = scan.candidate_publication
+        self.source = scan.candidate_publication if source is None else source
         self.endpoints = dict(scan.outputs["selection_fa"])
         self.stack = ExitStack()
         binding.calls.resources.callback(self.stack.close)
@@ -293,7 +293,8 @@ class Selection:
             raise ValueError("C1 selection already sealed")
         self.completed = _completed(self.binding, self.before, self.scan)
         self.held.record = weakref.ref(self)
-        self.source.stack.callback(self.stack.pop_all().close)
+        if self.binding.batch is not self.source.binding.batch:
+            self.source.stack.callback(self.stack.pop_all().close)
         self.source.selection = self
 
     def verify(self, worker, devices, inputs):

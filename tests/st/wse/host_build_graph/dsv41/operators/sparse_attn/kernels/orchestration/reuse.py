@@ -474,7 +474,7 @@ def _pages(batch, source, cleanup, memories, inputs, table, plan, key, site):
         if (ep.child, ep.core) != site:
             raise ValueError("page binding must be local to its actual primary")
         if source.producer is not None:
-            return ep, _input(batch, source, ep, DataType.UINT32)
+            return ep, _input(batch, source, ep, DataType.UINT32, pending=inputs.get("page_source") is not None)
         # A Host pool supplies the authoritative pages. The caller names
         # their final locations, which may still contain an earlier table.
         tensor = ep.tensor(shapes=(count,), dtype=DataType.UINT32)
@@ -535,7 +535,14 @@ def _inputs(batch, inputs, devices, memories, initialized):
         # An in-graph L24 rescan uses the preceding L20 publication.
         if sel.form != LOCAL_HEADER:
             raise ValueError("resident page prefixes require a C1 selection")
-        if (scan := inputs.get("selection_scan")) is not None:
+        if (origin := inputs.get("page_source")) is not None:
+            if (
+                origin["batch"] is not batch
+                or origin["source"].producer is not source.producer
+                or any(origin["endpoints"][key]["pages"] is not ep for key, ep in inputs["page_bindings"].items())
+            ):
+                raise ValueError("pending page prefixes must come from the same batch and pool")
+        elif (scan := inputs.get("selection_scan")) is not None:
             if scan.candidate_publication is None:
                 raise ValueError("resident page prefixes require a C1 publication")
             scan.candidate_publication.verify_pages(batch.worker, inputs)

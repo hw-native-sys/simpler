@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .....common import fixed_global_regions as storage
+from .....common.c1_cache import allocate_cache
 from .....common.deployment import LI_GROUPS, SOURCE_REVISION
 from .....common.index_cache_binding import index_target_spans
 from .terminals import completed_fields
@@ -60,12 +61,15 @@ def _hold(worker, targets, stack, *, replacing=False, publications=0):
 class Sources:
     """Own the layer inputs across planning, initialization, execution and replay."""
 
-    def __init__(self, binding, main, index, provenance):
+    def __init__(self, binding, inputs, memory, main, provenance):
         self.worker = binding.worker
         self.provenance = _serialized(list(provenance))
         self.stack = binding.calls.resources
         self.reader = ExitStack()
         self.stack.callback(self.reader.close)
+        index = []
+        self.fields = allocate_cache(self.worker, inputs, memory, main, index, self.reader, self.stack)
+        storage.preflight(self.worker, (*main, *index), replacing=True, disjoint=True)
         self.main = _hold(self.worker, main, self.reader, replacing=True, publications=2)
         self.index = _hold(self.worker, index, self.stack, replacing=True, publications=2)
         self.retained = [self.main, self.index]
@@ -124,9 +128,13 @@ def hold_frames(sources, scan, attention, tensors):
         raise ValueError("selection requires eight original allocations")
     scan_ids = {ep.address.identity for ep in scan.arenas.values()}
     attention_ids = {a.identity for group in attention["allocations"] for a in group}
+    # Cache replicas already have separate publication and reader lifetimes.
+    caches = {a.identity for field in sources.fields.values() for a in field.values()}
     areas = [{}, {}, {}, {}]
     for tensor in tensors:
         identity = tensor.buffer.identity
+        if identity in caches:
+            continue
         if identity in roots:
             kind = 1
         elif identity in scan_ids:
@@ -372,8 +380,8 @@ class SelectionLease:
         self.cleanup.close()
 
 
-def resident_outputs(binding, *, acceptance):
-    """Transfer the original allocations only after their complete successful export."""
+def require_acceptance(binding, acceptance):
+    """Verify the completed generation before either type of L3 handoff."""
     edge = binding.stages["scan_attention"]
     accepted = edge.receipt
     if accepted is None or _serialized(acceptance) != accepted.manifest or edge.exported is not None:
@@ -381,6 +389,14 @@ def resident_outputs(binding, *, acceptance):
     edge.producer.require_live()
     terms = accepted.terminals
     terms.verify_all(binding, edge)
+    return accepted
+
+
+def resident_outputs(binding, *, acceptance):
+    """Transfer the original allocations only after their complete successful export."""
+    accepted = require_acceptance(binding, acceptance)
+    edge = binding.stages["scan_attention"]
+    terms = accepted.terminals
     lease = SelectionLease(binding, accepted, ExitStack())
     native = dict(
         lease=lease,

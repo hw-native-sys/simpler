@@ -16,6 +16,7 @@ import numpy as np
 from simpler.task_interface import DataType
 
 from .....common import fixed_global_regions as storage
+from .....common.c1_cache import allocate_cache
 from .....common.deployment import LI_GROUPS, require_die
 from .....common.index_cache_binding import index_target_spans
 from .....operators.retrieval.kernels.orchestration import deploy as retrieval
@@ -24,15 +25,12 @@ from .... import index_project
 from ....l0_swa.kernels.orchestration.deploy import index_projection
 from ....l2_c2_full.kernels.orchestration import cache_producers
 from ....l2_c2_full.kernels.orchestration.backbone import prepare_front, prepare_tail
-from ....l2_c2_full.kernels.orchestration.deploy import _cache_sizes, _fixed_operands
+from ....l2_c2_full.kernels.orchestration.deploy import _fixed_operands
 from ....l3_c2_reuse.kernels.orchestration.deploy import prepare_attention
 from ....sources import layer_sources
 from ...index_inputs import validate_inputs
 
 MIB = 1024 * 1024
-CACHE_OFFSETS = dict(
-    split_k=50 * MIB, split_s=60 * MIB, combined_k=61 * MIB, split_pages=70 * MIB, combined_pages=70 * MIB + 4096
-)
 
 
 @dataclass(frozen=True)
@@ -62,7 +60,7 @@ def positions(inputs):
 class Caches:
     """Two complete initial releases followed by the ordered device writes."""
 
-    def __init__(self, binding, inputs, offsets, pool_offset):
+    def __init__(self, binding, inputs, pool_offset):
         self.worker = binding.worker
         self.frame_owner = None
         memories = require_die(self.worker, binding.device_ids)
@@ -76,18 +74,16 @@ class Caches:
             )
         ]
         index = []
-        for core in range(8):
-            base = memories[0].get_base_addr(coreid=core)
-            for name, size in _cache_sizes(inputs).items():
-                if not 0 < size <= base.nbytes - offsets[name]:
-                    raise ValueError("invalid C1 cache range")
-                target = main if name == "main_pages" else index
-                target.append(storage.region(name, base + offsets[name], size))
+        self.fields = allocate_cache(self.worker, inputs, memories[0], main, index, self.reader, self.stack)
         storage.preflight(self.worker, (*main, *index), disjoint=True)
         self.main = storage.Reservation(self.worker, main, publications=2)
         self.reader.callback(self.main.close)
         self.index = storage.Reservation(self.worker, index, publications=2)
         self.stack.callback(self.index.close)
+
+    def release(self):
+        """Called after abort has settled both cache writers."""
+        self.stack.close()
 
     def update_key(self, pages, start):
         targets = index_target_spans(self.worker, pages, start, 8)
@@ -100,6 +96,7 @@ class Indexed:
     scan: object
     attention: object
     tasks: tuple
+    destinations: ExitStack
     cache: object = None
 
 
@@ -118,12 +115,15 @@ def _scan(binding, inputs, front, layout, fields, sparse, *, cache=None):
     for name, args in index.arguments.items():
         abi.add(name, args)
     values = dict(index.scan_inputs, start=layout.start, ratio=1, history=inputs["index"]["history"], **fields)
+    destinations = ExitStack()
+    # An explicit cross-batch export moves the callbacks before this batch retires.
+    batch.callback(destinations.close)
     plan = retrieval.plan_scan(
         binding.worker,
         values,
         mode=retrieval.RetrievalMode.C1,
         device_ids=devices,
-        workspace_offset=binding.offset("retrieve", 42 * MIB),
+        destination_cleanup=destinations,
         projection=retrieval.Projection(batch, layout, index.scan_operands),
     )
     scan = retrieval.prepare(batch, plan, global_offset=binding.next_global_offset)
@@ -139,11 +139,12 @@ def _scan(binding, inputs, front, layout, fields, sparse, *, cache=None):
     prepare_tail(binding, inputs, front, fa)
     index.validate()
     tasks = abi.seal(batch, dependencies=front["dependencies"])
-    return Indexed(index, scan, fa, tasks, cache)
+    return Indexed(index, scan, fa, tasks, destinations, cache)
 
 
-def prepare(binding, inputs, *, sources, offsets, pool_offset):
+def prepare(binding, inputs, *, pool_offset):
     validate_inputs(inputs)
+    sources = Caches(binding, inputs, pool_offset)
     layout, front = start_front(binding, inputs)
     cache = cache_producers.prepare(
         binding.batch,
@@ -152,7 +153,6 @@ def prepare(binding, inputs, *, sources, offsets, pool_offset):
         front=front,
         projection=index_projection(inputs),
         sources=sources,
-        cache_offsets=offsets,
         pool_offset=pool_offset,
     )
     main, index = cache.main_cache, cache.index_cache
@@ -163,9 +163,7 @@ def prepare(binding, inputs, *, sources, offsets, pool_offset):
     abi.bind_operands(binding.batch, _fixed_operands(cache))
     for name, args in cache.arguments.items():
         abi.add(name, args)
-    fields = dict(
-        main_cache=main, index_cache=index, publish_pages=True, candidate_offset=binding.offset("cand_pool", 48 * MIB)
-    )
+    fields = dict(main_cache=main, index_cache=index, publish_pages=True)
     sparse = dict(main_cache=main, table=main["table"])
     return _scan(binding, inputs, front, layout, fields, sparse, cache=cache)
 

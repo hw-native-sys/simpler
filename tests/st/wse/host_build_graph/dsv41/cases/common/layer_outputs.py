@@ -32,6 +32,7 @@ from ..hc_ffn import audit as hc_audit
 from ..mla_prolog import audit as mla_audit
 from ..wo_input import audit as input_audit
 from ..wo_projection import audit as projection_audit
+from .locality import SramLedger
 from .native_validation import read
 from .resource_audit import check_lifetimes
 
@@ -45,18 +46,19 @@ def deploy_checked(deploy, worker, inputs, *, edge_placement=None, **kwargs):
     def observe(orch, handle, args, config, *, workers, **options):
         if config.output_prefix.endswith("-layer"):
             assert list(workers) == list(range(4)) and len(args) == 4
-            calls.append((config.output_prefix, tuple(args)))
+            # Scratch is batch-local and may be reused before the chain returns.
+            calls.append((config.output_prefix, tuple(args), SramLedger(worker)))
         return submit(orch, handle, args, config, workers=workers, **options)
 
     with patch.object(Orchestrator, "submit_next_level_group", observe):
         binding = deploy(worker, inputs, **kwargs)
     layers = list(binding.layers.values()) if hasattr(binding, "layers") else [binding]
     assert len(calls) == len(layers)
-    for layer, (prefix, args) in zip(layers, calls, strict=True):
+    for layer, (prefix, args, ledger) in zip(layers, calls, strict=True):
         assert prefix == layer.capture_prefix + "-layer"
         values = inputs[layer.layer_contract["dsv41_layer"]] if hasattr(binding, "layers") else inputs
         layer.actual_roots = args
-        _audit_layer(layer, args, inputs=values, edge_placement=edge_placement)
+        _audit_layer(layer, args, ledger, inputs=values, edge_placement=edge_placement)
     return binding
 
 
@@ -93,7 +95,7 @@ def _audit_paged(binding, roots):
     return fa
 
 
-def _audit_layer(binding, roots, *, inputs, edge_placement):
+def _audit_layer(binding, roots, ledger, *, inputs, edge_placement):
     stages = binding.stages
     front = stages["front"]
     mla_audit.audit(front, roots, records=binding.bindings.records.get("front"))
@@ -110,9 +112,10 @@ def _audit_layer(binding, roots, *, inputs, edge_placement):
         assert native_span(operand.tensor) == (ep.address.base, ep.nbytes)
         assert (operand.child, operand.core, operand.device) == (ep.child, ep.core, ep.device_id)
     records = binding.bindings.records
-    input_audit.audit(packed, roots, records["wo_input"])
+    input_audit.audit(packed, roots, records["wo_input"], ledger=ledger)
     projection_audit.check(binding.worker, stages["wo_projection"], roots, producer=packed, records=records["wo"])
-    for name, audit in (("hc_ffn", hc_audit), ("gate", gate_audit), ("ffn", ffn_audit)):
+    hc_audit.audit(stages["hc_ffn"], roots, records["hc_ffn"], ledger=ledger)
+    for name, audit in (("gate", gate_audit), ("ffn", ffn_audit)):
         audit.audit(stages[name], roots, records[name])
 
 
@@ -177,13 +180,16 @@ def validate_c1_layout(name, record, value, dtype, physical):
         identity = entry["backing_identity"]
         owner = entry["address_space"], entry["child"], entry["core"]
         window = owner, source["base"], source["size"]
-        bound, spans = physical.setdefault(identity, (window, []))
+        root = source.get("window_identity", source["identity"])
+        bound, spans = physical.setdefault(root, (window, []))
         alias = name in ("cand_pool", "candidate_blocks") and entry["owner"] in {g[0] for g in LI_GROUPS}
-        signature = (entry["owner"], entry.get("sha256")) if alias and size == 8196 else None
+        signature = (entry["owner"], entry.get("sha256"), identity) if alias and size == 8196 else None
         if (
             not identity
             or window != bound
-            or physical.setdefault(owner, identity) != identity
+            or not root
+            or physical.setdefault(owner, root) != root
+            or physical.setdefault(("allocation", identity), root) != root
             or any(
                 start < right
                 and left < start + size

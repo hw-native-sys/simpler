@@ -35,8 +35,12 @@ padding come from the original golden rather than reduced diagnostic cases.
 L3 builds its own Q and updates its own window. Its selected I32[513]
 headers, compressed pool and page table all come from the same verified
 L2 run. A missing or rejected predecessor stops input preparation.
-For resident inputs the L2 exporter records the successful invocation,
-its final wait and its full accepted manifest. The reader verifies the
+The [resident pair](../../../multilayers/l2_l3/program.py) plans both
+layers in a single SRAM binding. The L3 reader uses L2's Scan outputs,
+page tables and GM pool directly. The L2 exporter records the successful
+invocation, its final wait and its full accepted manifest before L3 starts.
+
+When passing a result between separate batches, the reader verifies the
 single active lease and waits for that same completion before accessing
 child memory. The eight complete root allocations, all four original
 page copies and the shared pool remain reserved through the last reader.

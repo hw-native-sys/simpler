@@ -20,6 +20,7 @@ from ..retirement import deployment
 from .kernels.orchestration.deploy import prepare
 
 MIB = 1024 * 1024
+ORCHESTRATION = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
 __all__ = ["build", "deploy", "resident_outputs"]
 
 
@@ -50,7 +51,6 @@ def deploy(
     config=None,
     stage_placements=None,
     pto_isa_root=None,
-    stage_offsets=None,
 ):
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
     incoming = inputs["incoming"]
@@ -66,7 +66,6 @@ def deploy(
         global_offset=global_offset,
         config=config,
         pto_isa_root=pto_isa_root,
-        stage_offsets=stage_offsets,
     )
     binding.resident_inputs = incoming
     binding.layer_contract = dict(
@@ -76,7 +75,7 @@ def deploy(
         max_steps=inputs["options"].get("step_budget", 2_000_000_000),
     )
     with borrow_candidates(binding, incoming, inputs["options"]), deployment(binding):
-        run_indexed(binding, inputs, Path(__file__).parent / "kernels/orchestration/orchestration.cpp", prepare)
+        run_indexed(binding, inputs, ORCHESTRATION, prepare)
         return binding
 
 

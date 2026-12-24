@@ -166,10 +166,24 @@ def _c1_layout(worker, name, endpoints):
             if name == "compressed_pool"
             else memory.get_base_addr(coreid=endpoint.core)
         )
-        if endpoint.address.identity != window.identity:
-            raise ValueError(f"{name}: C1 output has the wrong backing window")
+        identity = endpoint.address.identity
+        if identity != window.identity:
+            with worker._fixed_memory_lock:
+                allocation = worker._fixed_allocations.get(identity)
+                if allocation is None or allocation[1] != window.identity:
+                    raise ValueError(f"{name}: C1 output has the wrong backing window")
+                buffer, _, start, _ = allocation
+                relative = endpoint.address.base - window.base - start
+                if buffer.closed or relative < 0 or relative + endpoint.nbytes > buffer.nbytes:
+                    raise ValueError(f"{name}: C1 output exceeds its allocation")
         layout.append(
-            dict(address=endpoint.address.base, base=window.base, size=window.nbytes, identity=repr(window.identity))
+            dict(
+                address=endpoint.address.base,
+                base=window.base,
+                size=window.nbytes,
+                identity=repr(identity),
+                window_identity=repr(window.identity),
+            )
         )
     return layout
 

@@ -258,23 +258,29 @@ def _projected_placement(worker, inputs, physical, projection, c1):
     return placement
 
 
-def _fixed_destinations(memories, devices, workspace_offset, placement, pool_offset, full):
+def _destinations(worker, memories, devices, workspace_offset, placement, pool_offset, full, cleanup):
+    def destination(site, offset, size):
+        child, core = site
+        memory = memories[child]
+        if cleanup is None:
+            address = memory.get_base_addr(coreid=core) + offset
+        else:
+            addresses = memory.alloc_local((core,), shape=(size,), dtype=DataType.UINT8)
+            cleanup.callback(memory.free_local, addresses)
+            storage.allocated(worker, addresses)
+            address = addresses[0]
+        return Endpoint(address, size, child, core, devices[child])
+
     selection_fa, candidates, pool = {}, {}, {}
     for t, group in enumerate(LI_GROUPS):
         for stripe, owner in enumerate(group):
-            child, core = placement[t, stripe]
-            base = memories[child].get_base_addr(coreid=core)
+            site = placement[t, stripe]
             if stripe < 10:
-                header = Endpoint(base + workspace_offset + L.HEADER, 4 * SELECTION, child, core, devices[child])
-                selection_fa[t, stripe // 5, stripe % 5] = header
-            if pool_offset is not None:
-                pool[owner] = Endpoint(base + pool_offset, 4 * CAND_POOL, child, core, devices[child])
+                selection_fa[t, stripe // 5, stripe % 5] = destination(site, workspace_offset + L.HEADER, 4 * SELECTION)
+            if pool_offset is not None or (cleanup is not None and full):
+                pool[owner] = destination(site, pool_offset, 4 * CAND_POOL)
             if full and stripe == 0:
-                candidates[owner] = (
-                    pool[owner]
-                    if pool
-                    else Endpoint(base + workspace_offset + 2304, 4 * CAND_POOL, child, core, devices[child])
-                )
+                candidates[owner] = pool[owner] if pool else destination(site, workspace_offset + 2304, 4 * CAND_POOL)
     return selection_fa, candidates, pool
 
 
@@ -300,7 +306,16 @@ def _candidates(worker, devices, inputs, projection):
     return None
 
 
-def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, workspace_offset=0, projection=None):
+def plan_scan(
+    worker,
+    inputs,
+    *,
+    mode: RetrievalMode,
+    device_ids=DEVICE_IDS,
+    workspace_offset=0,
+    projection=None,
+    destination_cleanup=None,
+):
     if not isinstance(mode, RetrievalMode):
         raise ValueError("retrieval requires an explicit C1 or C2 mode")
     if type(workspace_offset) is not int or workspace_offset < 0 or workspace_offset % 4:
@@ -368,8 +383,15 @@ def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, wor
                     raise ValueError("each scan requires a complete cand_pool header on its own Core")
                 live.append((f"cand_pool[{owner}]", src))
     if c1:
-        selection_fa, candidates, pool = _fixed_destinations(
-            memories, devices, workspace_offset, placement, pool_offset, ratio == 1 and not rescan
+        selection_fa, candidates, pool = _destinations(
+            worker,
+            memories,
+            devices,
+            workspace_offset,
+            placement,
+            pool_offset,
+            ratio == 1 and not rescan,
+            destination_cleanup,
         )
     plan = ScanPlan(
         worker,
@@ -459,7 +481,7 @@ def _plan_headers(plan, frame, receiver):
     blocks = frame.flags & L.CANDIDATES
     if plan.c1:
         # At base zero the existing control record precedes the two fixed public outputs.
-        if not plan.workspace_offset and receiver < 10:
+        if plan.projection is None and not plan.workspace_offset and receiver < 10:
             frame.reserve("selection_out", 4 * SELECTION)
             if not receiver and blocks and not plan.pool:
                 frame.reserve("candidate_out", 4 * CAND_POOL, 128)

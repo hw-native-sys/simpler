@@ -146,7 +146,10 @@ Export runs the original comparisons, verifies a private archive and
 binds the acceptance to the actual layer completion. A single
 directory rename publishes the complete archive. A rejected export leaves
 the final destination unused and grants no new handoff.
-A resident transfer retains the eight whole selection allocations
+The [L2 and L3 pair](../../../multilayers/l2_l3/program.py) prepares the
+L3 reader against L2's planned Scan and cache in the same SRAM binding.
+Only the accepted L2 generation can start the second submission.
+The separate cross-batch test retains the eight whole selection allocations
 (342016 B), the four original 8 B page tables and the shared 81920 B pool
 through the last L3 paged-attention read. Cooperating writers check all home aliases
 and the physical byte ranges of retained SRAM. Direct external writes
@@ -195,7 +198,7 @@ number of uploads.
 
 ## Run identity and input replacement
 
-The resident test saves the unrelated native Run ID as soon as submission
+The cross-batch lease test saves the unrelated native Run ID as soon as submission
 returns and waits on that exact handle. It compares the saved ID with the
 measured L2 submission on the same Worker. In `resident/resident.json`,
 `negative_control_run` is the numeric ID. The existing `source_run_id`

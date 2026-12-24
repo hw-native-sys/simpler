@@ -444,7 +444,7 @@ def _run(case, work, worker, built, inputs, expected, device_ids, chip_level, *,
     return evidence, binding, topology, specs
 
 
-def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3), resident=False, publish_delay_iters=0):
+def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3), cross_batch=False, publish_delay_iters=0):
     work = Path(work)
     profile, previous = _setup(work)
     worker = _worker(device_ids)
@@ -474,7 +474,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3), resident=Fals
         checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
         export_root = (
             work / "producer"
-            if resident or case not in ("l2_c2_full", "l2_c2_full_128k")
+            if cross_batch or case not in ("l2_c2_full", "l2_c2_full_128k")
             else Path(os.environ.get("DSV41_NATIVE_EXPORT_ROOT", work / "producer"))
         )
         export = dict(
@@ -487,7 +487,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3), resident=Fals
             target=target_fingerprint(checkout),
             provenance=inputs.incoming.get("provenance", ()),
         )
-        if resident:
+        if cross_batch:
             ownership.reject_bad_sources(binding, export_root, export)
         manifest = export_layer(binding, export_root, **export)
         evidence["native_run_id"] = manifest["run_id"]
@@ -496,9 +496,15 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3), resident=Fals
         if case == "cross_page_top512":
             with pytest.raises(ValueError, match="unused acceptance"):
                 application.program.resident_outputs(binding, acceptance=manifest)
-        if resident:
+        if cross_batch:
+            # Failed GM admission must leave the accepted, unconsumed L2 result exportable.
+            bad = replace(inputs, attention=dict(inputs.attention, pool_offset=-1))
+            allocated = set(worker._fixed_allocations)
+            with pytest.raises(ValueError, match="exceeds a selected home GM window"):
+                application.program.deploy(worker, bad, built=built, build_dir=work / "build", device_ids=device_ids)
+            assert set(worker._fixed_allocations) == allocated
             layer = observations.submitted_run(worker, binding.completion, evidence["scan_attention"]["host"]["events"])
-            _resident(worker, binding, expected, manifest, work / "resident", device_ids, layer)
+            _cross_batch(worker, binding, expected, manifest, work / "resident", device_ids, layer)
         return evidence
     finally:
         worker.close()
@@ -515,10 +521,9 @@ def _changed():
     return inputs
 
 
-def _resident(worker, binding, expected, manifest, work, devices, layer):
+def _successor(expected):
     from ...common.golden.generated_inputs import generated  # noqa: PLC0415
     from ..l3_c2_reuse import application as successor  # noqa: PLC0415
-    from ..l3_c2_reuse import runner as reuse  # noqa: PLC0415
 
     # Only the independent L2 reference enters the L3 reference.
     inputs = golden.make_inputs("l2_c2_full")
@@ -530,6 +535,74 @@ def _resident(worker, binding, expected, manifest, work, devices, layer):
         ids=[row[1 : 1 + row[0]] for row in headers],
     )
     target = successor.golden.reference(inputs)
+    return inputs, target
+
+
+def run_pair(work, device_ids, chip_level):
+    from ....multilayers.l2_l3 import program as pair  # noqa: PLC0415
+    from ..l3_c2_reuse import application as successor  # noqa: PLC0415
+    from ..l3_c2_reuse import runner as reuse  # noqa: PLC0415
+
+    profile, previous = _setup(work)
+    worker = _worker(device_ids)
+    try:
+        inputs = context.make_inputs(2, "l2_c2_full")
+        expected = context.reference(inputs)
+        reader, target = _successor(expected)
+        root = work / "build"
+        built = {2: application.program.build(build_dir=root / "l2"), 3: successor.program.build(build_dir=root / "l3")}
+        worker.init()
+        config = CallConfig()
+        config.output_prefix = str(work / "capture")
+        config.enable_chip_swimlane = chip_level
+        config.enable_dep_gen = True
+        checkout = next(p for p in Path(__file__).resolve().parents if (p / "CLAUDE.md").is_file())
+
+        def accept(producer):
+            return export_layer(
+                producer,
+                work / "producer",
+                layer=2,
+                case="l2_c2_full",
+                fields=fields(producer, expected),
+                expected=expected,
+                profile=profile,
+                topology=_topology(worker, device_ids),
+                target=target_fingerprint(checkout),
+                provenance=inputs.incoming.get("provenance", ()),
+            )
+
+        chain = deploy_checked(
+            pair.deploy,
+            worker,
+            {2: inputs, 3: reader},
+            built=built,
+            build_dir=root,
+            device_ids=device_ids,
+            config=config,
+            accept=accept,
+        )
+        try:
+            producer, result = chain.layers.values()
+            assert producer.batch is result.batch is chain.batch
+            assert len(producer.runs) == len(result.runs) == 1
+            actual = collect(worker, result, target, specs=reuse.fields(result, target))
+            checks = successor.golden.check(actual, target)
+            assert checks and all(test["passed"] for test in checks.values())
+        finally:
+            chain.close()
+        assert not worker._fixed_allocations
+        ownership.reuse_released_pool(producer)
+    finally:
+        worker.close()
+        RuntimeBuilder._LIB_DIR = previous
+
+
+def _cross_batch(worker, binding, expected, manifest, work, devices, layer):
+    from ..l3_c2_reuse import application as successor  # noqa: PLC0415
+    from ..l3_c2_reuse import runner as reuse  # noqa: PLC0415
+
+    inputs, target = _successor(expected)
     # Obtain a genuine unrelated successful handle without launching another model or Chip task.
     foreign = worker.submit(worker.register(lambda *_: None, kind="orch"))
     foreign_id = foreign._run_id
