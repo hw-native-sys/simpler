@@ -30,13 +30,11 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import F4,
 RECIPES_REVISION = "2239704f489094605cf6db9bf9d5837841754c1c"
 
 
-def cann_environment():
+def cann_installation():
+    """Check the selected CANN package and read its component versions."""
     root = Path(os.environ["ASCEND_HOME_PATH"]).resolve()
     if Path(os.environ["ASCEND_OPP_PATH"]).resolve() != (root / "opp").resolve():
         raise RuntimeError("ASCEND_OPP_PATH must point to the selected CANN package")
-    if os.environ.get("ASCEND_CUSTOM_OPP_PATH"):
-        raise RuntimeError("clear ASCEND_CUSTOM_OPP_PATH before replaying with the package operators")
-
     versions = {}
     for component in ("runtime", "ops_transformer"):
         manifest = root / "share/info" / component / "version.info"
@@ -50,8 +48,22 @@ def cann_environment():
     return root, versions
 
 
+def cann_environment():
+    if os.environ.get("ASCEND_CUSTOM_OPP_PATH"):
+        raise RuntimeError("clear ASCEND_CUSTOM_OPP_PATH before replaying with the package operators")
+    return cann_installation()
+
+
 def revision(directory):
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=directory, text=True).strip()
+
+
+def source_status(directory):
+    return subprocess.check_output(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=directory,
+        text=True,
+    ).splitlines()
 
 
 def _unused_indexer_metadata(*args, **kwargs):

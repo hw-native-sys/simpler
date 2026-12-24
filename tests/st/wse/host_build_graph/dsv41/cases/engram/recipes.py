@@ -27,7 +27,7 @@ def prepare(case):
     return inputs, expected
 
 
-def execute(engine, inputs):
+def _forward(engine, inputs):
     from models.deepseek_v4_1.models.modules.engram import Engram, NgramHashState  # noqa: PLC0415
 
     torch = engine.torch
@@ -77,7 +77,17 @@ def execute(engine, inputs):
         image_mask=engine.tensor(inputs["image_mask"]),
         precomputed=precomputed,
     )
-    key, value, _ = precomputed
+    return engram.residual_shards(engine.host(y)), precomputed, rows, codes, scales
+
+
+def residual(engine, inputs):
+    """Return the layer residual without exporting standalone KV observations."""
+    return _forward(engine, inputs)[0]
+
+
+def execute(engine, inputs):
+    y, (key, value, _), rows, codes, scales = _forward(engine, inputs)
+    torch = engine.torch
     features = torch.cat((key, value.float().unsqueeze(1)), dim=1)
     return dict(
         rows=rows.view("u1")[None],
@@ -86,7 +96,7 @@ def execute(engine, inputs):
         kv=np.stack(np.split(engine.host(features), engram.OWNERS, axis=-1)).reshape(
             engram.OWNERS, len(rows), engram.LOCAL_OUTPUT
         ),
-        y=engram.residual_shards(engine.host(y)),
+        y=y,
     )
 
 

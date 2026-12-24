@@ -137,6 +137,30 @@ def tiled_online_attention(q, pools, sinks):
     return accumulator * (np.float32(1) / denominator)[:, None]
 
 
+def wo_capture(root):
+    """Map the two NZ projection matrices and their MX scales without loading activations."""
+
+    def file(name, shape):
+        return np.memmap(root / name, mode="r", dtype="u1", shape=shape)
+
+    return dict(
+        wa=file("D99/w_nz.bin", (8, 32, 4096, 32)),
+        sa=file("D99/w_scale.bin", (8, 64, 1024, 2)),
+        wb=file("D102/w_nz.bin", (160, 8192, 32)),
+        sb=file("D102/w_scale.bin", (128, 5120, 2)),
+    )
+
+
+def logical_wo_weights(capture):
+    """Convert NZ weights and paired scale bytes to logical projection rows."""
+    return dict(
+        wa=capture["wa"].transpose(0, 1, 3, 2).reshape(8, 1024, 4096),
+        sa=capture["sa"].transpose(0, 2, 1, 3).reshape(8, 1024, 128),
+        wb=capture["wb"].transpose(0, 2, 1).reshape(5120, 8192),
+        sb=capture["sb"].transpose(1, 0, 2).reshape(5120, 256),
+    )
+
+
 def recipes_wo(x, wa, sa, wb, sb):
     """Concatenate Wo-A's quantized group outputs before the Recipes Wo-B projection.
 

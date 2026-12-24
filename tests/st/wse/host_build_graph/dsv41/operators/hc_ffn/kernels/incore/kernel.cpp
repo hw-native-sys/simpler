@@ -361,8 +361,8 @@ static void post_and_mix_ffn(
 }
 
 static void normalize_ffn_owner(
-    unsigned core_rank, unsigned pe_index, float *scale_base, float *bias_base, BF *gamma_base, float *work_base,
-    float *statistics_base, float *ffn_coeff_base, BF *pre_norm, BF *norm_base
+    unsigned core_rank, unsigned pe_index, double *total, float *scale_base, float *bias_base, BF *gamma_base,
+    float *work_base, float *statistics_base, float *ffn_coeff_base, BF *pre_norm, BF *norm_base
 ) {
     using namespace mhc_ref;
     const unsigned column_count = 64;
@@ -370,7 +370,22 @@ static void normalize_ffn_owner(
     float *scratch = work_base + 128 * pe_index;
     for (unsigned token = (2 * pe_index); token < (2 * pe_index) + 2; ++token) {
         float *stats_row = statistics_base + kStatSlots * token;
-        const float inv_rms = 1.f / tile_sqrt(stats_row[kStatSumSqY] / kHiddenSize + kRmsEpsilon, scratch);
+        // Keep the reduced sum in FP64 through the reciprocal square root.
+        using Wide = TileRow<double, 1>;
+        Wide sum, width, mean_square, mean, root, one, inverse;
+        GlobalRow<double, 1> source(total + token * kStatSlots + kStatSumSqY);
+        TLOAD(sum, source);
+        TEXPANDS(width, static_cast<double>(kHiddenSize));
+        TDIV(mean_square, sum, width);
+        TADDS(mean, mean_square, static_cast<double>(kRmsEpsilon));
+        TSQRT(root, mean);
+        TEXPANDS(one, 1.0);
+        TDIV(inverse, one, root);
+        ScalarSlot scale;
+        TCVT(scale, inverse);
+        GlobalRow<float, 1> dest(scratch);
+        TSTORE(dest, scale);
+        const float inv_rms = *reinterpret_cast<volatile float *>(scratch);
         for (unsigned block = 0; block < column_count; block += kTileWidth) {
             const auto offset = token * column_count + block;
             normalize_tile(pre_norm + offset, gamma_base + block, inv_rms, norm_base + offset);
@@ -423,7 +438,7 @@ extern "C" void kernel_entry(int64_t *args) {
         const auto *ranks =
             reinterpret_cast<const std::array<uint32_t, layout::RANKS> *>(arena + layout::TABLE + pe * stride);
         const auto *buffers = reinterpret_cast<const std::array<wse::CollectiveBuffer, layout::RANKS> *>(ranks + 1);
-        // Keep FP64 accumulation across ranks and round once before normalization.
+        // Keep the FP64 totals for RMSNorm and round the coefficient statistics to FP32.
         static_assert(2 * kStatSlots * sizeof(double) == layout::PAYLOAD);
         auto *partial = reinterpret_cast<double *>(arena + layout::PARTIAL);
         auto *total = reinterpret_cast<double *>(arena + layout::TOTAL);
@@ -450,8 +465,8 @@ extern "C" void kernel_entry(int64_t *args) {
         }
         pipe_sync();
         normalize_ffn_owner(
-            rank, pe, reinterpret_cast<float *>(io + layout::SCALE), reinterpret_cast<float *>(io + layout::BIAS),
-            reinterpret_cast<BF *>(io + layout::GAMMA), work, statistics,
+            rank, pe, total, reinterpret_cast<float *>(io + layout::SCALE),
+            reinterpret_cast<float *>(io + layout::BIAS), reinterpret_cast<BF *>(io + layout::GAMMA), work, statistics,
             reinterpret_cast<float *>(io + layout::FFN_COEFF), reinterpret_cast<BF *>(arena + layout::PRE_NORM),
             reinterpret_cast<BF *>(io + layout::NORM)
         );

@@ -36,7 +36,7 @@ def make_inputs(step, root):
     options.update(layer=i, seed=41080 + i, expert_seed=41112 + i, index_seed=41083 + i)
     if step.family.endswith("_reuse"):
         options["connected_index"] = False
-    inp = sample(options, round_up_ep=step.family.startswith("c1_"))
+    inp = sample(options, round_up_ep=step.family == "swa" or step.family.startswith("c1_"))
     if inp.index is not None:
         inp = with_index_history(inp)
     if step.cache is not None and step.cache != i:
@@ -59,14 +59,11 @@ def make_inputs(step, root):
 
 
 def _evaluate(step, inp):
-    if inp.engram is not None:
-        y = engram.reference(dict(inp.engram, x=inp.front[0][0]))["y"]
-        x = y.reshape(80, 8, 4, 64).transpose(1, 2, 0, 3).reshape(8, 4, 5120)
-        inp = with_boundary(inp, x, inp.front[0][1], inp.incoming)
+    inp, _ = engram.apply_to_layer(inp)
     if step.family == "c1_reuse":
         return evaluate_reuse(inp)
     if step.family == "swa":
-        return layer_math.evaluate(inp)
+        return layer_math.evaluate_swa(inp)
     result = layer_math.evaluate_recipes(inp, wse_mhc=True)
     if step.family == "c2_reuse":
         result.update(

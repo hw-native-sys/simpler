@@ -24,9 +24,11 @@ from unittest.mock import patch
 import numpy as np
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import pack_fp4
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.recipes import input_sha256
 
 from . import golden
 
+CHECKPOINT_PARTS = ("w1", "w3", "w2")
 RECIPES_REVISION = "2239704f489094605cf6db9bf9d5837841754c1c"
 
 
@@ -81,6 +83,18 @@ def checkpoint_weight(inputs, slot, part):
     if slot != 3:
         codes = np.frombuffer(pack_fp4(codes), "u1").reshape(len(codes), -1).copy()
     return codes, scales
+
+
+def checkpoint_digests(inputs):
+    """Hash each expert's logical codes and scales in checkpoint loading order."""
+    digests = []
+    for slot in range(4):
+        row = []
+        for part in range(len(CHECKPOINT_PARTS)):
+            codes, scales = checkpoint_weight(inputs, slot, part)
+            row.append(input_sha256(dict(codes=codes, scales=scales)))
+        digests.append(row)
+    return digests
 
 
 def production_config(tokens, *, rms_norm_eps=1e-6):
@@ -149,7 +163,7 @@ def load_experts(inputs, config, quant, infer):
         enable_custom_swiglu=True,
     ).to("npu:0")
     for slot in range(3):
-        for part, shard in enumerate(("w1", "w3", "w2")):
+        for part, shard in enumerate(CHECKPOINT_PARTS):
             codes, scales = checkpoint_weight(inputs, slot, part)
             param = "w2" if part == 2 else "w13"
             experts.weight_loader(

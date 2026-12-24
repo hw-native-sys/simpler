@@ -96,7 +96,9 @@ def source_inputs(layer, start):
     if layer == 0:
         opts = swa.make_inputs("l0_swa").options
         page = _history("swa", start)
-        return sample(dict(opts, cache_capture=window(0, start), swa_sample=page, swa_window_source=page))
+        return sample(
+            dict(opts, cache_capture=window(0, start), swa_sample=page, swa_window_source=page), round_up_ep=True
+        )
     opts = c2.input_options("l2_c2_full") if layer == 2 else c1.input_options("l20_c1_full")
     opts.update(
         index_start=start, cache_capture=window(layer, start), fa_sample=_history(f"c{opts['index_ratio']}", start)

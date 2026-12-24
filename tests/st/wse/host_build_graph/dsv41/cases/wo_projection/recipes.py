@@ -24,7 +24,7 @@ import json
 import sys
 from contextlib import ExitStack
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -48,21 +48,40 @@ def prepare(case):
     return logical, dict(attention_out=golden.compute(**logical)), RULES
 
 
-def execute(engine, inputs):
-    from module.quantization.utils.quant_utils import (  # noqa: PLC0415
-        reshape_mx_scale,
+def _wo_a(engine, weights):
+    from module.quantization.utils.quant_utils import reshape_mx_scale  # noqa: PLC0415
+
+    return SimpleNamespace(
+        weight=engine.tensor(weights["wa"].transpose(0, 2, 1)).view(engine.torch.float8_e4m3fn),
+        weight_scale=reshape_mx_scale(engine.tensor(weights["sa"])).transpose(1, 2).contiguous(),
     )
 
+
+def attn_post(engine, fa, weights, *, attention_type, metadata):
+    """Apply the model's inverse RoPE and both WO projections to an attention tensor."""
+    context = SimpleNamespace(
+        attention_type=attention_type,
+        partial_slice=[448, 512],
+        num_groups_per_rank=8,
+        mm_quant_mode="w8a8mxfloat8",
+        oproj_tp_size=1,
+        attn_tp_size=1,
+        low_latency_tp=False,
+        wo_a=_wo_a(engine, weights),
+        wo_b=lambda hidden: engine.linear(hidden, weights["wb"], weights["sb"]),
+    )
+    context.apply_rope = MethodType(engine.model.Attention.apply_rope, context)
+    return engine.model.Attention.attn_post(context, fa, metadata)
+
+
+def execute(engine, inputs):
     torch = engine.torch
     tokens = len(inputs["codes"])
     # cann-recipes-infer 2239704f, Attention.attn_post with w8a8mxfloat8: Wo-A
     # consumes the quantized attention output, then self.wo_b(o) projects the
     # concatenated groups. The operator's input is that quantized output, so
     # the fixture bytes are passed to the same two calls unchanged.
-    wo_a = SimpleNamespace(
-        weight=engine.tensor(inputs["wa"].transpose(0, 2, 1)).view(torch.float8_e4m3fn),
-        weight_scale=reshape_mx_scale(engine.tensor(inputs["sa"])).transpose(1, 2).contiguous(),
-    )
+    wo_a = _wo_a(engine, inputs)
     activation = engine.tensor(inputs["codes"].reshape(tokens, 8, 4096)).view(torch.float8_e4m3fn)
     # The dynamic MX call publishes scales as (..., K/64, 2); the operator
     # requires that four-dimensional layout for x1Scale.

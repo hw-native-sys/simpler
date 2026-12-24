@@ -26,6 +26,13 @@ FP32 slots. The order of summation follows the butterfly partners. The coefficie
 directly and rounds each sigmoid to FP32 after the division. This limits
 rounding error in the post-mix factor before it scales the expert output.
 
+FFN RMSNorm reads the FP64 sum of squares directly from the AllReduce
+output. Each PE computes the mean square, adds epsilon and takes the
+reciprocal square root in FP64 tiles. It rounds the inverse RMS once to
+FP32 before scaling the BF16 pre-mix and applying gamma. This avoids
+intermediate rounding near BF16 midpoints and reuses the existing
+AllReduce buffer and per-PE scratch.
+
 Host BF16 inputs accept raw `uint16` bits or numeric values converted to BF16.
 The coefficients, scale, bias and Fn inputs are cast to FP32 before encoding.
 Before launch each rank receives its packed Fn, scales, bias, 64 gamma values,

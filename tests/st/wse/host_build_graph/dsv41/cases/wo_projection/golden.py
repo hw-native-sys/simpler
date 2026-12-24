@@ -15,7 +15,7 @@ import numpy as np
 
 from ..common.golden.generated_inputs import generated
 from ..common.golden.numerics import bf16, mx_decode
-from ..common.golden.projection import recipes_wo
+from ..common.golden.projection import logical_wo_weights, recipes_wo, wo_capture
 from ..common.golden.quant import quantize
 from ..common.golden.tolerances import O_PROJECTION
 
@@ -32,28 +32,11 @@ def make_inputs(case):
         codes = np.fromfile(root / "D99/x.bin", "u1").reshape(8, 64, 512)
         scales = np.fromfile(root / "D99/x_scale.bin", "u1").reshape(8, 64, 16)
 
-    def file(name, shape):
-        return np.memmap(root / name, mode="r", dtype="u1", shape=shape)
-
-    return dict(
-        codes=codes,
-        scales=scales,
-        wa=file("D99/w_nz.bin", (8, 32, 4096, 32)),
-        sa=file("D99/w_scale.bin", (8, 64, 1024, 2)),
-        wb=file("D102/w_nz.bin", (160, 8192, 32)),
-        sb=file("D102/w_scale.bin", (128, 5120, 2)),
-    )
+    return dict(codes=codes, scales=scales, **wo_capture(root))
 
 
 def logical_inputs(inputs):
-    return dict(
-        codes=inputs["codes"],
-        scales=inputs["scales"],
-        wa=inputs["wa"].transpose(0, 1, 3, 2).reshape(8, 1024, 4096),
-        sa=inputs["sa"].transpose(0, 2, 1, 3).reshape(8, 1024, 128),
-        wb=inputs["wb"].transpose(0, 2, 1).reshape(5120, 8192),
-        sb=inputs["sb"].transpose(1, 0, 2).reshape(5120, 256),
-    )
+    return dict(codes=inputs["codes"], scales=inputs["scales"], **logical_wo_weights(inputs))
 
 
 def compute(codes, scales, wa, sa, wb, sb):

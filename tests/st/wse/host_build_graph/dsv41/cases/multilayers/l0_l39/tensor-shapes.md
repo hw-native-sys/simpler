@@ -12,10 +12,10 @@ count as compute tasks. Other operators keep their standalone IDs.
 
 | Operator | SWA | C2 Full | C2 Reuse | C1 |
 | -------- | --- | ------- | -------- | -- |
-| QA Norm | 14 | 246 | 246 | 246 |
+| QA Norm | 246 | 246 | 246 | 246 |
 | WO Projection | 101 | 247 | 247 | 247 (Full), 101 (Reindex and Reuse) |
-| Gate | 238 | 238 | 238 | 252 |
-| FFN | 244 | 248 | 248 | 245 |
+| Gate | 252 | 238 | 238 | 252 |
+| FFN | 248 | 248 | 248 | 245 |
 | Index Q | — | 249 | — | 130 (Full and Reindex) |
 | Index K | — | 250 | — | 132 (Full) |
 | Sparse Attention | 134 | 134 | 251 | 134 |
@@ -98,7 +98,7 @@ The main test checks the full schedule before deployment. The reference
 uses each layer's real ID for data lookup and selects the rescan formula
 by layer family. Attention HC, KV and FFN HC use the Flash RMSNorm
 epsilon of `1e-20` in all 40 layers. C1 Reuse layers share the L25
-reference with their own inputs. C1 uses the Flash QA Norm kernel and
+reference with their own inputs. SWA and C1 use the Flash QA Norm kernel and
 the Recipes Gate with upward-rounded MX scales for external rows.
 
 A separate selection test runs L0, L2, L20, L24, L36 and L37 in one graph.

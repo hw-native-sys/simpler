@@ -10,7 +10,6 @@
 """End-to-end CPU evaluation. Source weights, EP itinerary and incoming cache are logical inputs."""
 
 import json
-from dataclasses import replace
 from pathlib import Path
 from typing import NamedTuple
 
@@ -20,10 +19,12 @@ from tests.st.wse.host_build_graph.dsv41.common.deployment import EXPERT_UP
 from tests.st.wse.host_build_graph.dsv41.layers.sources import layer_sources
 
 from ...ffn import golden as ffn_golden
+from ...gate.golden import gate
+from ...hc_ffn.golden import HC_EPS, hc_ffn
 from ...layers.production_moe import moe_outputs
-from . import remote_experts
+from . import engram, remote_experts
 from .attention import attend, c1_reuse_attention, read_bf16, rotate, update_window, window_projection, wo
-from .cann_hc import RMS_NORM_EPS, hc_post, hc_pre, recipes_rms_norm
+from .cann_hc import RMS_NORM_EPS, hc_post, hc_pre, hc_pre_rms, recipes_rms_norm
 from .expert_projection import decoded_weight, expert_outputs
 from .experts import route_capacity
 from .gate import gate_reference, select_from_logits
@@ -32,8 +33,8 @@ from .index_projection import fused_query_packet, latent, norm
 from .index_search import dequant, main_cache_encoding, position_scores
 from .mix import attention_coefficients, hc_results
 from .numerics import bf16, mx_decode, mx_quantize, rms_norm, round_fp64_to_bf16
+from .projection import recipes_mx_dot
 from .quant import quantize
-from .weights_reference import from_bf16
 
 
 class LayerTolerance(NamedTuple):
@@ -64,39 +65,6 @@ def front(config, operands):
     return x, mix, qa, qr
 
 
-def source_cache(cfg, hidden, attention, sample):
-    ratio, start = cfg["index_ratio"], cfg["index_start"]
-    family, _, _ = layer_sources(cfg["layer"])
-    _, _, _, wk, wg, gamma, state, _ = sample["operands"]
-    pooled, carry = latent(dict(x=hidden, wk=wk, wg=wg, state=state, start=start, ratio=ratio))
-    y = norm(pooled, gamma)
-    table, pool = attention["table"], attention["pool"]
-    key_records = None
-    if family == "c1_full":
-        wk, gamma, cs = sample["history"][2:5]
-        key_records = index_key_records(y, wk, gamma, cs, cfg)
-    updated = updated_cache(y, ratio, start, table, pool, sample["history"], key_records=key_records)
-    return dict(updated, carry=carry)
-
-
-def index_key_projection(y, wk, gamma, cs, options):
-    from .k_reference import decode, postprocess, sylvester, wk_partial  # noqa: PLC0415
-    from .weights_reference import sum_partials  # noqa: PLC0415
-
-    matrix = options.get("li_hadamard_transpose")
-    ht = (
-        decode(matrix)
-        if matrix is not None
-        else (sylvester().T if options.get("index_transform") == "hadamard" else None)
-    )
-    reduced = sum_partials(wk_partial(y[:, b : b + 64], wk[:, b : b + 64]) for b in range(0, 512, 64))
-    cs = np.asarray(cs)[: len(y)]
-    _, _, _, output = postprocess(
-        reduced, gamma, np.repeat(cs[:, :, 1], 2, axis=1), np.repeat(cs[:, :, 0], 2, axis=1), ht
-    )
-    return output
-
-
 def fused_key_projection(y, wk, gamma, cs):
     projected = bf16(y.astype(np.float64) @ wk.astype(np.float64).T)
     key = rms_norm(projected, gamma, eps=RMS_NORM_EPS)
@@ -105,15 +73,6 @@ def fused_key_projection(y, wk, gamma, cs):
     key[:, -64::2] = bf16(even * cos - odd * sin)
     key[:, -63::2] = bf16(odd * cos + even * sin)
     return key
-
-
-def index_key_records(y, wk, gamma, cs, options):
-    output = index_key_projection(y, wk, gamma, cs, options)
-    if "li_hadamard_transpose" in options or options.get("index_transform") == "hadamard":
-        from .k_reference import quantize_k  # noqa: PLC0415
-
-        return quantize_k(output)
-    return fp4_pack(output)
 
 
 def updated_cache(y, ratio, start, table, pool, history, index_projection=None, *, key_records=None):
@@ -156,12 +115,78 @@ def updated_cache(y, ratio, start, table, pool, history, index_projection=None, 
     return dict(pool=pool, split_k=k, split_s=s, combined_k=both)
 
 
-def evaluate(inputs):
+def swa_window_inputs(cfg):
+    cache = Path(cfg.get("rotated_cache_by_layer", {}).get(str(cfg["layer"]), cfg["cache_capture"]))
+    return dict(
+        window=np.fromfile(cache / "initial.bin", "u1").reshape(256, 544),
+        write_slots=np.fromfile(cache / "slots.bin", "<u4"),
+        kv_gamma=read_bf16(Path(cfg["kv_norm"]) / "gamma.bin", 512),
+    )
+
+
+def swa_ffn_inputs(cfg):
+    root = Path(cfg["native_root"])
+    pre = root / "ffn-hc-950"
+    return dict(
+        fn=np.fromfile(pre / "fn.bin", "<f4").reshape(24, 4, 5120),
+        gamma=read_bf16(root / "norm-a3-D105/gamma.bin", 5120),
+        scale=np.fromfile(pre / "scales.bin", "<f4"),
+        bias=np.fromfile(pre / "base.bin", "<f4"),
+    )
+
+
+def evaluate_swa(inputs, *, observations=None):
+    """Project the logical SWA inputs once for both WSE checks and Recipes replay."""
+    cfg = inputs.options
+    x, pre, fn, gamma, scale, bias, w, ws = inputs.front[0]
+    mixing = hc_pre_rms(x, pre, fn, gamma, scale, bias, norm_eps=RMS_NORM_EPS, hc_eps=HC_EPS)
+    encoded = mx_decode(*quantize(mixing["norm"], "ocp_e4m3"))
+    qa = bf16(recipes_mx_dot(encoded, mx_decode(w, ws)))
+    qr = rms_norm(qa, inputs.front[1], eps=RMS_NORM_EPS)
+    q, kv, cos, sin = window_projection(cfg, qr, mixing["norm"], bf16_angles=True)
+    cache = swa_window_inputs(cfg)
+    window = update_window(
+        kv, cache["kv_gamma"], cos, sin, cache["window"], cache["write_slots"], norm_eps=RMS_NORM_EPS
+    )
+    visible, sink = inputs.sliding
+    swa = attend(q, window, visible, sink)
+    projected = wo(cfg, swa, cos, sin)
+    coeff = mixing["coefficients"]
+    ffn = hc_ffn(x, projected, coeff, **swa_ffn_inputs(cfg))
+    hidden = ffn["norm"]
+    gate_weight, bias = inputs.gate
+    choices, weights = gate(bf16(hidden), bf16(gate_weight), bias)
+    front = dict(dispatch_input=hidden, choices=choices, weights=weights)
+    experts = moe_outputs(inputs, front)
+    if observations is not None:
+        for slot in range(4):
+            for field in ("rows", "codes", "scales"):
+                key = f"slot{slot}_{field}"
+                observations[key] = experts[key]
+        observations.update(
+            attn_coefficients=coeff,
+            attn_norm=mixing["norm"],
+            qa=qa,
+            qr=qr,
+            query=q,
+            kv_projection=bf16(kv),
+            window=window,
+            swa=swa,
+            wo=projected,
+            attn_residual=ffn["post_z"],
+            ffn_coefficients=ffn["coefficients"],
+            ffn_norm=hidden,
+            selected=choices,
+            weights=weights[:, None, :],
+        )
+    return dict(front, window=window, post_z=ffn["post_z"], ffn_coeff=ffn["coefficients"], **experts)
+
+
+def _evaluate_c1_reuse(inputs):
     cfg = inputs.options
     layer = cfg["layer"]
-    family, _, _ = layer_sources(layer)
     cache_dir = Path(cfg.get("rotated_cache_by_layer", {}).get(str(layer), cfg["cache_capture"]))
-    x, mix, qa, qr = front(cfg, inputs.front)
+    x, mix, _, qr = front(cfg, inputs.front)
     q, kv, cs, sn = window_projection(cfg, qr, mix["norm"], bf16_angles=True)
     window = update_window(
         kv,
@@ -172,40 +197,12 @@ def evaluate(inputs):
         np.fromfile(cache_dir / "slots.bin", "<u4"),
     )
     outputs = {"window": window}
-    if family == "swa":
-        visible, sink = inputs.sliding
-        pool = None
-        table = None
-        ids = None
-    else:
-        visible = inputs.attention["visible"]
-        table = inputs.attention["table"]
-        sink = inputs.attention["sink"]
-        if family == "c1_full":
-            updated = source_cache(cfg, mix["norm"], inputs.attention, inputs.index)
-            outputs.update(updated)
-            pool = updated["pool"]
-            # For these signed short histories the entire visible set fits the 512 slots.
-            ids = [np.arange((cfg["index_start"] + t + 1) // cfg["index_ratio"], dtype="<i4") for t in range(8)]
-        else:
-            pool = inputs.incoming["pool"]
-            if family == "c1_reindex":
-                candidates = inputs.incoming["candidates"]
-                lengths = inputs.incoming["lengths"]
-                ids = [
-                    np.array(
-                        sorted(
-                            i
-                            for block in candidates[t, : lengths[t]]
-                            for i in range(int(block) * 8, min(int(block) * 8 + 8, cfg["index_start"] + t + 1))
-                        ),
-                        dtype="<i4",
-                    )
-                    for t in range(8)
-                ]
-            else:
-                ids = inputs.incoming["ids"]
-        outputs["ids"] = ids
+    visible = inputs.attention["visible"]
+    table = inputs.attention["table"]
+    sink = inputs.attention["sink"]
+    pool = inputs.incoming["pool"]
+    ids = inputs.incoming["ids"]
+    outputs["ids"] = ids
     fa = attend(q, window, visible, sink, pool, table, ids)
     attention = wo(cfg, fa, cs, sn)
     coeff = mix["coefficients"]
@@ -878,28 +875,11 @@ def check_layer_precision(
 
 def layer_reference(inp, *, a5_mla=False, a5_mhc=False, wse_mhc=False, observations=None):
     layer = inp.options["layer"]
-    engram_y = None
-    if getattr(inp, "engram", None) is not None:
-        from . import engram as engram_golden  # noqa: PLC0415
-
-        operands, qr_gamma = inp.front
-        x = operands[0]
-        x = np.asarray(x if isinstance(x, np.ndarray) else getattr(x, "data", x))
-        if x.dtype.kind == "u" and x.dtype.itemsize == 2:
-            x = from_bf16(x)
-        mask = np.asarray(inp.engram["image_mask"])
-        if mask.shape != (engram_golden.TOKENS,) or mask.dtype != np.bool_:
-            raise ValueError("Expected boolean image mask [8]")
-        if mask.all():
-            residual = bf16(x)
-            engram_y = engram_golden.residual_shards(residual)
-        else:
-            engram_y = engram_golden.reference(dict(inp.engram, x=x))["y"]
-            shards = engram_y.reshape(engram_golden.OWNERS, *x.shape[:2], engram_golden.SHARD)
-            residual = shards.transpose(1, 2, 0, 3).reshape(x.shape)
-        inp = replace(inp, front=((residual, *operands[1:]), qr_gamma))
-    family, _, _ = layer_sources(layer)
-    if family in ("c2_full", "c2_reuse", "c1_full", "c1_reindex"):
+    inp, engram_y = engram.apply_to_layer(inp)
+    family = layer_sources(layer)[0]
+    if family == "swa":
+        result = evaluate_swa(inp, observations=observations)
+    elif family in ("c2_full", "c2_reuse", "c1_full", "c1_reindex"):
         result = evaluate_recipes(
             inp,
             a5_mla=a5_mla,
@@ -908,7 +888,7 @@ def layer_reference(inp, *, a5_mla=False, a5_mhc=False, wse_mhc=False, observati
             observations=observations,
         )
     else:
-        result = evaluate(inp)
+        result = _evaluate_c1_reuse(inp)
     if family == "c2_reuse":
         result.update(
             evaluate_experts(inp, result["dispatch_input"], result["choices"], result["weights"], projection_bf16=True)

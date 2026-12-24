@@ -21,7 +21,7 @@ import json
 import sys
 from contextlib import ExitStack
 from pathlib import Path
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -41,6 +41,8 @@ from tests.st.wse.host_build_graph.dsv41.cases.layers import c1_decoder_replay
 from tests.st.wse.host_build_graph.dsv41.cases.layers.c1_inputs import expert_inputs
 from tests.st.wse.host_build_graph.dsv41.cases.window_qkv import recipes as qkv
 from tests.st.wse.host_build_graph.dsv41.cases.wo_projection import golden as wo
+
+from ..wo_projection.recipes import attn_post
 
 
 class Recipes(qkv.Recipes):
@@ -235,30 +237,15 @@ def execute(engine, inputs, *, index_stage=select_and_attend, observations=None)
 
 def output_projection(engine, fa, cos, sin, *, attention_type="c1a"):
     """Run the pinned model's inverse RoPE and output projection for the layer."""
-    from module.quantization.utils.quant_utils import reshape_mx_scale
-
     torch = engine.torch
     weights = wo.logical_inputs(wo.make_inputs("fixed_batch"))
-    context = SimpleNamespace(
-        attention_type=attention_type,
-        partial_slice=[448, 512],
-        num_groups_per_rank=8,
-        mm_quant_mode="w8a8mxfloat8",
-        oproj_tp_size=1,
-        attn_tp_size=1,
-        low_latency_tp=False,
-        wo_a=SimpleNamespace(
-            weight=engine.tensor(weights["wa"].transpose(0, 2, 1)).view(torch.float8_e4m3fn),
-            weight_scale=reshape_mx_scale(engine.tensor(weights["sa"])).transpose(1, 2).contiguous(),
-        ),
-        wo_b=lambda hidden: engine.linear(hidden, weights["wb"], weights["sb"]),
-    )
-    context.apply_rope = MethodType(engine.model.Attention.apply_rope, context)
     cos, sin = (
         engine.tensor(np.repeat(angle, 2, axis=-1).reshape(len(fa), 1, 1, -1), torch.bfloat16) for angle in (cos, sin)
     )
     metadata = {"cos_sin": {"comp": (cos, sin), "comp_neg_sin": -sin}}
-    return engine.model.Attention.attn_post(context, engine.tensor(fa, torch.bfloat16), metadata)
+    return attn_post(
+        engine, engine.tensor(fa, torch.bfloat16), weights, attention_type=attention_type, metadata=metadata
+    )
 
 
 def expert_results(engine, inputs, shared, mapping):
@@ -277,9 +264,7 @@ def expert_results(engine, inputs, shared, mapping):
         )
         q, scale = engine.mx_bytes(x)
         shards.append((q.reshape(len(route), 5120), scale.reshape(len(route), 160)))
-    operands = dict(
-        options={"seed": inputs.options.get("expert_seed", 41112)}, shards=shards, expert_weights=inputs.expert_weights
-    )
+    operands = dict(expert_inputs(inputs), shards=shards)
     experts = ffn.load_experts(operands, *ffn.production_config(len(shared), rms_norm_eps=engine.rms_norm_eps))
     actual = ffn.replay(operands, *experts)
     return [actual[slot][2] if route else np.empty((0, 5120), "f4") for slot, route in enumerate(mapping)]

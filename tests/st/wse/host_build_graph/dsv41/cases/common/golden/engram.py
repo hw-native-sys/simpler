@@ -9,10 +9,13 @@
 
 """Independent NumPy inputs and reference shared by the Engram operator and layers."""
 
+from dataclasses import replace
+
 import numpy as np
 
 from .cann_hc import RMS_NORM_EPS
 from .numerics import bf16, mx_decode
+from .weights_reference import from_bf16
 
 TOKENS, STREAMS, HIDDEN = 8, 4, 5120
 HASH_COLS, ROW_WIDTH, MX_GROUP = 24, 256, 32
@@ -152,3 +155,27 @@ def reference(inputs):
         ),
         y=residual_shards(y),
     )
+
+
+def apply_to_layer(inputs):
+    """Feed the Engram output to mHC and retain its owner shards for validation."""
+    if getattr(inputs, "engram", None) is None:
+        return inputs, None
+
+    operands, qr_gamma = inputs.front
+    x = operands[0]
+    x = np.asarray(x if isinstance(x, np.ndarray) else getattr(x, "data", x))
+    if x.dtype.kind == "u" and x.dtype.itemsize == 2:
+        x = from_bf16(x)
+    mask = np.asarray(inputs.engram["image_mask"])
+    if mask.shape != (TOKENS,) or mask.dtype != np.bool_:
+        raise ValueError("Expected boolean image mask [8]")
+    if mask.all():
+        residual = bf16(x)
+        engram_y = residual_shards(residual)
+    else:
+        engram_y = reference(dict(inputs.engram, x=x))["y"]
+        shards = engram_y.reshape(OWNERS, *x.shape[:2], SHARD)
+        residual = shards.transpose(1, 2, 0, 3).reshape(x.shape)
+    with_engram = replace(inputs, front=((residual, *operands[1:]), qr_gamma))
+    return with_engram, engram_y

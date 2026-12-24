@@ -93,7 +93,7 @@ def _matched_reference(local, step, layer, inp, remote):
         return local.advance(step, inp, remote)[1], None
 
     norms = []
-    hc = layer_math.hc_results if step.family == "swa" else layer_math._recipes_hc_pre_rms
+    hc = layer_math.hc_pre_rms if step.family == "swa" else layer_math._recipes_hc_pre_rms
     front_gamma = inp.front[0][3]
 
     def with_owner_norm(x, pre, fn, gamma, *args, **kwargs):
@@ -104,7 +104,7 @@ def _matched_reference(local, step, layer, inp, remote):
             mix["norm"] = norm
         return mix
 
-    # Both sublayers call the same HC helper. Only the attention input uses the front gamma.
+    # Only the attention input uses the front gamma.
     prior = local.boundary, local.cache
     with patch.object(layer_math, hc.__name__, with_owner_norm):
         _, expected = local.advance(step, inp, remote)
