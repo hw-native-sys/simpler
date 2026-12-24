@@ -76,7 +76,8 @@ inline const OrchOps kContractOps = [] {
         return as_contract_runtime(ctx)->retain_config_id;
     };
     ops.graph_begin = [](OrchContext *ctx, uint64_t graph_key, const GraphTaskArgs &,
-                         const std::optional<simpler::hbg::GraphCalendarHint> &hint) {
+                         const std::optional<simpler::hbg::GraphCalendarHint> &hint,
+                         simpler::hbg::ResourcePredecessors) {
         auto *rt = as_contract_runtime(ctx);
         rt->last_graph_key = graph_key;
         rt->last_hint = hint;

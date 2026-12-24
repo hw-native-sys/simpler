@@ -1115,6 +1115,10 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
+    for (auto &[key, record] : graph_state->graphs) {
+        if (!record.calendar.resources.empty()) plan.graph_contracts.emplace(key, std::move(record.calendar));
+    }
+
     if (!simpler::hbg::plan_and_rewrite_host_heap(
             orchestrator, total_tasks, {/*respect_early_dispatch=*/false}, &heap_stats
         )) {

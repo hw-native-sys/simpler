@@ -36,7 +36,18 @@
 // function of that exact name, and of the four others here, in its own orchestrator. The
 // using-declarations at the bottom keep both call sites spelling them unqualified.
 
+struct GraphRecording;
+
 namespace simpler::hbg {
+
+// Validate and reserve before claiming the task. Once the submitter has
+// inferred its fanins, only resource-only predecessors survive.
+struct CalendarResourceSubmission {
+    std::vector<int32_t> ids;
+    std::vector<int32_t> scratch;
+    bool prepare(OrchestratorState &orch, GraphRecording *recording, ResourcePredecessors deps);
+    void finish(OrchestratorState &orch, GraphRecording *recording, int32_t id);
+};
 
 // Raises the two edge kinds compute_task_fanin can discover, for the capture
 // instantiation. Shared by the ordinary submit path and the outer GRAPH task so

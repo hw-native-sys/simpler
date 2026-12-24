@@ -131,7 +131,7 @@ void fake_report_fatal(OrchContext *ctx, int32_t error_code, const char * /*func
 
 GraphScopeResult fake_graph_begin(
     OrchContext *ctx, uint64_t, const GraphTaskArgs &args,
-    const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint
+    const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint, simpler::hbg::ResourcePredecessors
 ) {
     FakeRuntime &fake = *as_fake(ctx);
     std::lock_guard<std::mutex> lock(fake.mutex);
@@ -814,7 +814,7 @@ TEST(HbgGraphAsyncSubmit, ThrowingJobCaptureAbortsTheAdmittedRecording) {
     RecordingConfig config{9};
     const auto key = simpler::hbg::retain_config(0x9012, config);
     config.reject_copy = true;
-    EXPECT_THROW(rt_submit_graph_impl(key, args, read_recording_config, std::nullopt, config), std::runtime_error);
+    EXPECT_THROW(rt_submit_graph_impl(key, args, read_recording_config, std::nullopt, {}, config), std::runtime_error);
     EXPECT_EQ(fake.abort_calls.load(), 1);
     EXPECT_EQ(fake.abort_handle, &fake);
     EXPECT_EQ(fake.prepare_calls, 0);

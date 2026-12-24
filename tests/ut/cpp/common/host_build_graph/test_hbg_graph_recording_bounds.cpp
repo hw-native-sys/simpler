@@ -482,12 +482,19 @@ INSTANTIATE_TEST_SUITE_P(ColdInflightCached, HbgGraphExplicitDependencyRejection
 TEST_F(HbgGraphRecordingBoundsTest, FallbackScratchIsReusedAndDuplicateAbortIsHarmless) {
     GraphTaskArgs args;
     orch.begin_scope();
+    orch.calendar_supported = true;
     const auto first = orch.graph_begin(0xFA110001, args);
     ASSERT_TRUE(first.recording);
     ASSERT_TRUE(orch.graph_prepare(first.recording_handle, args));
     auto *scratch = static_cast<GraphInflightRecording *>(first.recording_handle)->fallback_scratch.get();
     ASSERT_NE(scratch, nullptr);
     const auto *tensors = scratch->task_tensor_pool.get();
+    MixedKernels kernels{};
+    kernels.aiv0_kernel_id = 0;
+    CoreTaskArgs task;
+    const auto producer = orch.submit_task(kernels, task).task_id();
+    ASSERT_TRUE(orch.submit_task_with_resource_deps(kernels, task, &producer, 1).task_id().is_valid());
+    ASSERT_EQ(scratch->calendar.resources.size(), 1u);
     orch.graph_abort(first.recording_handle);
     EXPECT_EQ(scratch->boundary, nullptr);
     orch.graph_abort(first.recording_handle);
@@ -497,6 +504,10 @@ TEST_F(HbgGraphRecordingBoundsTest, FallbackScratchIsReusedAndDuplicateAbortIsHa
     ASSERT_TRUE(orch.graph_prepare(second.recording_handle, args));
     EXPECT_EQ(static_cast<GraphInflightRecording *>(second.recording_handle)->fallback_scratch.get(), scratch);
     EXPECT_EQ(scratch->task_tensor_pool.get(), tensors);
+    EXPECT_TRUE(scratch->calendar.resources.empty());
+    const auto next = orch.submit_task(kernels, task).task_id();
+    ASSERT_TRUE(orch.submit_task_with_resource_deps(kernels, task, &next, 1).task_id().is_valid());
+    EXPECT_EQ(scratch->calendar.resources, (std::vector<simpler::hbg::CalendarResources>{{1, {0}}}));
     // Retiring an old handle must not clear the new recording's identity.
     orch.graph_abort(first.recording_handle);
     EXPECT_EQ(active_graph_recording(&orch), scratch);

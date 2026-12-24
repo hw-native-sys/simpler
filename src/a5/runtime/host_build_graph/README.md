@@ -10,15 +10,29 @@ all lanes execute `SyncAll`.
 
 Use `rt_submit_task_with_resource_deps(kernels, args, predecessors, count)`
 when a kernel may hold a lane while it waits for work outside the local DAG.
-The Host copies the predecessor IDs during submission. Both ends must be
-ordinary kernels in the same A5 phase. A predecessor must already exist.
-The task window bounds distinct predecessors. The Host validates every
-supplied ID, folds duplicates and removes existing completion dependencies.
+The Host copies the predecessor IDs during submission. Within a Graph,
+use only earlier kernels of the same recording. At the outer level, use
+earlier kernels or the `task_id` of an earlier Graph call. To protect work
+from a Graph invocation, pass `GraphSubmitOptions{bucket, predecessors, count}`
+to [rt_submit_graph](../../../common/host_build_graph/docs/GRAPH_EXECUTION.md).
+The Host rejects dummy tasks, boundary parameters and handles from another
+scope, folds duplicates and removes existing completion dependencies.
+
+Every invocation has its own outer edges, including repeated calls of one
+definition. Phase planning follows both completion and resource predecessors
+of each shell and phase anchor. Existing `SyncAll` boundaries satisfy edges
+from earlier phases. Only same-phase edges constrain lane placement. An
+earlier phase must be able to finish without a response from a later one.
+Keep kernels requiring such overlap in the same phase.
 See the [shared ABI contract](../../../../docs/developer-guide.md#host-build-graph-orchestration-abi)
 before reusing a compiled orchestration library.
-Keep the set of resource edges fixed for a given `outer_calendar_hash`.
+Keep outer resource edges fixed for a given `outer_calendar_hash`. Inside a
+Graph, include all choices that change resource edges in the Graph Config.
+Each invocation reuses the definition's local task IDs. A cached or training
+plan for the same `(config_id, calendar_hash)` requires the same normalized
+resource edges, even when the Graph is invoked at another outer position.
 
-For an edge A → B, the placement must let A and its prerequisites make
+For an edge A → B in one phase, the placement must let A and its prerequisites make
 progress even if B never returns. B may start before A completes. The edge
 does not add a device wait, make data visible or extend buffer lifetime.
 Use ordinary dependencies for values that B reads from A.
@@ -682,7 +696,7 @@ Each chip owns two independent LRU maps per Callable registration.
 - `graph_plans[{config_id, calendar_hash}]` holds at most 512 `GraphCalendarPlan`
   entries. The Config registry uses Graph ID, Config type, hash and equality
   to distinguish colliding configurations. Every A5 `rt_submit_graph` supplies
-  `GraphSubmitOptions{calendar_hash}`. A new Graph bucket leaves the outer
+  a bucket in `GraphSubmitOptions`. A new Graph bucket leaves the outer
   plan and other Graph buckets intact.
 
 The Host runs orchestration on every invocation. It pins each selected plan

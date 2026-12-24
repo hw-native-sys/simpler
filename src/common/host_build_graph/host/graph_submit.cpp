@@ -103,6 +103,8 @@ bool graph_recording_reset(GraphRecording &recording, const GraphInflightRecordi
     recording.boundary = &entry.boundary;
     recording.next_virtual_offset = 0;
     recording.unsupported = false;
+    recording.calendar.resources.clear();
+    recording.resource_seen.clear();
     recording.scope_stack_top = -1;
     recording.manual_begin_depth = CHIP_MAX_SCOPE_DEPTH;
     // clear() keeps each array's capacity, and the stand-up above reserved every one of
@@ -559,7 +561,7 @@ TaskOutputTensors graph_record_submit_sub_task(
     // around says which of the two kinds of thing it names without any arithmetic:
     // a SUB_TASK id is a task of this body, indexed by its low field; a GLOBAL id is
     // a task submitted before the Graph, which nothing in the body may depend on.
-    const TaskId task_id = TaskId::make_sub_task(GRAPH_RECORD_NO_OWNING_GRAPH, task_index);
+    const TaskId task_id = TaskId::make_sub_task(recording.bound_boundary().shell_id, task_index);
     result.set_task_id(task_id);
 
     if (task_index >= SUB_TASK_MAX_NUM || args.has_error()) {
@@ -675,6 +677,7 @@ TaskOutputTensors graph_record_submit_sub_task(
     for (int32_t i = 0; i < tensor_count; ++i) {
         if (!graph_classify_tensor(recording, task_index, task_tensors[i])) {
             recording.unsupported = true;
+            return result;
         }
     }
     // A dispatch predicate resolves to an absolute GM address at submit, which a
@@ -783,7 +786,7 @@ TaskOutputTensors graph_record_submit_sub_task(
                 // there.
                 if (producer.space() != TaskId::Space::SUB_TASK) return true;
                 const int32_t producer_index = producer.local_id();
-                if (producer_index < task_index) {
+                if (producer_index >= 0 && producer_index < task_index) {
                     add_fanin(producer_index);
                 }
                 return true;
@@ -824,8 +827,16 @@ TaskOutputTensors graph_record_submit_sub_task(
             recording.unsupported = true;
             continue;
         }
+        if (!recording.owns_sub_task(dep)) {
+            LOG_WARN(
+                "[GraphExecution] sub-task %d depends on task %d of shell %d, expected shell %d", task_index,
+                dep.local_id(), dep.parent_id(), recording.bound_boundary().shell_id
+            );
+            recording.unsupported = true;
+            continue;
+        }
         const int32_t dep_index = dep.local_id();
-        if (dep_index >= task_index) {
+        if (dep_index < 0 || dep_index >= task_index) {
             // A task of this body that is not yet recorded: the Graph's edges are
             // acyclic by construction, so a forward reference cannot be expressed.
             recording.unsupported = true;
@@ -845,15 +856,24 @@ TaskOutputTensors graph_record_submit_sub_task(
 }
 
 GraphScopeResult OrchestratorState::graph_begin(
-    uint64_t graph_key, const GraphTaskArgs &args, const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint
+    uint64_t graph_key, const GraphTaskArgs &args, const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint,
+    simpler::hbg::ResourcePredecessors resources
 ) {
-    if (!require_device_arguments(this, args)) {
-        GraphScopeResult rejected;
-        rejected.has_error = true;
+    GraphScopeResult rejected;
+    rejected.has_error = true;
+    if (!require_device_arguments(this, args)) return rejected;
+    if (auto *active = active_graph_recording(this)) {
+        active->unsupported = true;
+        report_fatal(
+            SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "%s", "[GraphExecution] nested Graph recording is not supported"
+        );
         return rejected;
     }
+    simpler::hbg::CalendarResourceSubmission submission;
+    if (resources.count && !submission.prepare(*this, nullptr, resources)) return rejected;
     ORCH_PHASE_START_SPANNING(active_graph().entry != nullptr ? active_graph().entry->submit_idx : g_orch_submit_idx);
     const GraphScopeResult result = graph_begin_inner(graph_key, args, calendar_hint);
+    if (resources.count && !result.has_error) submission.finish(*this, nullptr, result.task_id.local_id());
     ORCH_PHASE_END_SPANNING(HostPhaseKind::OrchGraphBegin, graph_key);
     return result;
 }
@@ -872,14 +892,6 @@ GraphScopeResult OrchestratorState::graph_begin_inner(
             SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__,
             "[GraphExecution] boundary cannot open a Graph: tensors=%d scalars=%d explicit_deps=%u error=%d",
             args.tensor_count(), args.scalar_count(), args.explicit_dep_count(), static_cast<int>(args.has_error())
-        );
-        result.has_error = true;
-        return result;
-    }
-    if (GraphRecording *active = active_graph_recording(orch); active != nullptr) {
-        active->unsupported = true;
-        orch->report_fatal(
-            SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "%s", "[GraphExecution] nested Graph recording is not supported"
         );
         result.has_error = true;
         return result;
@@ -994,6 +1006,7 @@ GraphScopeResult OrchestratorState::graph_begin_inner(
     TaskId submitted = TaskId::invalid();
     ORCH_PHASE_START();
     if (graph_submit_pending(orch, state, graph_key, args, calendar_hint, &submitted)) {
+        if (calendar_supported) entry_ptr->boundary.shell_id = submitted.local_id();
         result.recording = true;
         result.recording_handle = entry_ptr;
         result.params = &entry_ptr->boundary.params;
@@ -1132,6 +1145,7 @@ bool OrchestratorState::graph_end() {
     }
     const bool built = layout.has_value() && graph_pack_image(*recording, *layout, image);
     if (built) {
+        record.calendar = std::move(recording->calendar);
         ORCH_PHASE_END_WITH_INDEX(HostPhaseKind::OrchBuildGraphImage, recording->task_count, entry->submit_idx);
     }
     const Graph *header = built ? graph_from_cache_record(*state, record) : nullptr;

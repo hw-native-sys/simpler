@@ -161,7 +161,7 @@ void check_orchestration_budget() {
         return false;
     };
     ops.graph_begin = [](OrchContext *, uint64_t, const GraphTaskArgs &,
-                         const std::optional<simpler::hbg::GraphCalendarHint> &) {
+                         const std::optional<simpler::hbg::GraphCalendarHint> &, simpler::hbg::ResourcePredecessors) {
         return GraphScopeResult{};
     };
     ops.orchestration_done = [](OrchContext *) {};

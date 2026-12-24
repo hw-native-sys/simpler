@@ -24,6 +24,13 @@ namespace simpler::hbg {
 
 enum class GraphIdSource : uint64_t { Function, Explicit };
 
+// Borrowed only until graph_begin returns. These IDs belong to the outer
+// invocation and never enter its recording job or its Calendar bucket key.
+struct ResourcePredecessors {
+    const TaskId *ids{nullptr};
+    uint32_t count{0};
+};
+
 // The bucket belongs to this invocation. config_id is stable for this registered
 // orchestration library and names the exact Graph and Config identity.
 struct GraphCalendarHint {

@@ -65,13 +65,38 @@ void heap_layout_body(const GraphTaskArgs &args, const BlockCount &blocks) {
     CoreTaskArgs left;
     left.add_output(left_info);
     left.set_dependencies(&prerequisite, 1);
-    rt_submit_aic_task(2, left);
+    const TaskId left_id = rt_submit_aic_task(2, left).task_id();
 
     const TensorCreateInfo right_info(right_shape, 1, DataType::FLOAT32);
     CoreTaskArgs right;
     right.add_output(right_info);
     right.set_dependencies(&prerequisite, 1);
-    rt_submit_aic_task(2, right);
+    MixedKernels kernels{};
+    kernels.aic_kernel_id = 2;
+    rt_submit_task_with_resource_deps(kernels, right, &left_id, 1);
+    graph_body(args, blocks);
+}
+
+// Deliberately omit the shape from Config to exercise the DFX contract.
+void resource_body(const GraphTaskArgs &args, const BlockCount &blocks) {
+    const uint32_t shape[]{256};
+    const TensorCreateInfo scratch(shape, 1, DataType::FLOAT32);
+    TaskId producers[3];
+    for (auto &id : producers) {
+        CoreTaskArgs producer;
+        producer.add_output(scratch);
+        id = rt_submit_aic_task(2, producer).task_id();
+    }
+    const auto elements = args.tensor(0).ref().shapes[0];
+    const auto [a, b, c] = producers;
+    const TaskId deps[]{elements == 384 ? b : a, c};
+    const TaskId reordered[]{c, a, a};
+    CoreTaskArgs gather;
+    gather.add_output(scratch);
+    MixedKernels kernels{};
+    kernels.aic_kernel_id = 2;
+    if (elements == 512) rt_submit_task_with_resource_deps(kernels, gather, reordered, 3);
+    else rt_submit_task_with_resource_deps(kernels, gather, deps, 2);
     graph_body(args, blocks);
 }
 
@@ -123,6 +148,40 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry_heap_layou
         args.scalar<uint64_t>(1), &heap_layout_body, graph, BlockCount{2},
         simpler::hbg::GraphSubmitOptions{args.scalar<uint64_t>(3)}
     );
+}
+
+__attribute__((visibility("default"))) void aicpu_orchestration_entry_resource(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
+    GraphTaskArgs graph;
+    graph.add_inout(args.tensor(0).ref());
+    graph.add_scalar(args.scalar<int64_t>(2));
+    rt_submit_graph(
+        args.scalar<uint64_t>(1), &resource_body, graph, BlockCount{2},
+        simpler::hbg::GraphSubmitOptions{args.scalar<uint64_t>(3)}
+    );
+}
+
+__attribute__((visibility("default"))) void aicpu_orchestration_entry_boundary_resources(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
+    // Each shell writes a separate buffer. Only resource edges join the four submissions.
+    const uint32_t shape[]{256};
+    const TensorCreateInfo scratch(shape, 1, DataType::FLOAT32);
+    CoreTaskArgs first;
+    first.add_output(scratch);
+    TaskId predecessor = rt_submit_aic_task(2, first).task_id();
+    for (int i = 0; i < 2; ++i) {
+        GraphTaskArgs graph;
+        graph.add_inout(args.tensor(i).ref());
+        graph.add_scalar(args.scalar<int64_t>(2 + i * 3));
+        predecessor =
+            rt_submit_graph(1, &graph_body, graph, BlockCount{2}, simpler::hbg::GraphSubmitOptions{0, &predecessor, 1})
+                .task_id;
+    }
+    CoreTaskArgs last;
+    last.add_output(scratch);
+    MixedKernels kernels{};
+    kernels.aic_kernel_id = 2;
+    rt_submit_task_with_resource_deps(kernels, last, &predecessor, 1);
 }
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry_outer(const ChipTaskArgs &args) {

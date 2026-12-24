@@ -19,10 +19,14 @@ namespace simpler::hbg {
 
 struct GraphSubmitOptions {
     uint64_t calendar_hash;
+    ResourcePredecessors resources{};
 
     GraphSubmitOptions() = delete;
     explicit constexpr GraphSubmitOptions(uint64_t hash) noexcept :
         calendar_hash(hash) {}
+    constexpr GraphSubmitOptions(uint64_t hash, const TaskId *ids, uint32_t count) noexcept :
+        calendar_hash(hash),
+        resources{ids, count} {}
 };
 
 }  // namespace simpler::hbg
@@ -33,7 +37,8 @@ static inline GraphSubmitResult rt_submit_calendar_graph(
     const ConfigT &config, const simpler::hbg::GraphSubmitOptions &options
 ) {
     return rt_submit_configured_graph(
-        graph_id, function, args, config, simpler::hbg::GraphCalendarHint{graph_id, options.calendar_hash, 0, source}
+        graph_id, function, args, config, simpler::hbg::GraphCalendarHint{graph_id, options.calendar_hash, 0, source},
+        options.resources
     );
 }
 

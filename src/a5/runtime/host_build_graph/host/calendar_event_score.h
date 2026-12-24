@@ -12,6 +12,7 @@
 #pragma once
 
 #include "calendar_plan.h"
+#include "calendar_planning_stats.h"
 
 namespace simpler::percounter {
 
@@ -312,6 +313,7 @@ public:
     bool wire(
         const std::vector<TaskInput> &tasks, CalendarEventGraph &graph, const std::vector<CalendarTaskEvents> &events
     ) {
+        CalendarPlanningObserver::record(&CalendarPlanningStats::resource_progress);
         proof_.resize(tasks.size());
         for (size_t id = 0; id < tasks.size(); ++id) {
             const auto &task = tasks[id];

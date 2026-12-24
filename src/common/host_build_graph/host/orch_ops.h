@@ -53,7 +53,7 @@ namespace simpler::hbg {
 struct CalendarCostProfile;
 }
 
-constexpr uint32_t ORCH_ABI_VERSION = 2;
+constexpr uint32_t ORCH_ABI_VERSION = 3;
 // Only A5 advertises support for nonempty resource predecessor lists.
 constexpr uint32_t ORCH_CALENDAR_RESOURCES = 1;
 using OrchCheckAbi = bool (*)(uint32_t version, uint32_t bytes, uint32_t capabilities);
@@ -90,7 +90,8 @@ struct OrchOps {
     int32_t (*available_aiv_count)(OrchContext *ctx);
     GraphScopeResult (*graph_begin)(
         OrchContext *ctx, uint64_t graph_key, const GraphTaskArgs &args,
-        const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint
+        const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint,
+        simpler::hbg::ResourcePredecessors resources
     );
     bool (*graph_prepare)(OrchContext *ctx, void *recording_handle, const GraphTaskArgs &args);
     void (*graph_abort)(OrchContext *ctx, void *recording_handle);

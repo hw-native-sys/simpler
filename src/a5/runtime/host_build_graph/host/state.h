@@ -135,6 +135,8 @@ struct OuterCalendarLookup {
     }
 };
 
+using GraphContracts = std::unordered_map<uint64_t, simpler::hbg::CalendarContract>;
+
 /** The bind's Graph templates and invocations, gathered from the task table. */
 struct GraphInputs {
     std::vector<HostGraphTemplate> templates;
@@ -155,7 +157,7 @@ struct GraphInputs {
  */
 inline TemplateResult gather_graph_inputs(
     const HostApi *api, SharedMemoryHandle &host_sm_handle, const std::vector<int32_t> &shells, uint64_t worker_count,
-    bool dfx_enabled, GraphInputs *out, int64_t *failed_task_id
+    bool dfx_enabled, const GraphContracts &contracts, GraphInputs *out, int64_t *failed_task_id
 ) {
     // Read on the first GRAPH task: a graph without one has no staging block.
     GraphImageView view{};
@@ -191,6 +193,8 @@ inline TemplateResult gather_graph_inputs(
                 return built;
             }
             // bind_recorded_graphs already checked every Kernel in this packed definition.
+            const auto contract = contracts.find(recorded_graph.graph.graph_key);
+            if (contract != contracts.end()) tmpl.contract = contract->second;
             out->section = view.section;
             out->section_bytes = std::max(out->section_bytes, graph_image_offset + recorded_graph.graph.total_bytes);
             out->layout.templates_bytes += sizeof(PercounterGraphTemplate);
@@ -239,7 +243,15 @@ inline bool validate_graph_bucket_reference(
     return true;
 }
 
-inline bool validate_graph_config_structures(
+inline int graph_resource_mismatch(int64_t shell, const GraphBucketKey &key) {
+    LOG_ERROR(
+        "A5 calendar: resource dependencies changed for Graph shell=%" PRId64 " config_id=%" PRIu64 " hash=%016" PRIx64,
+        shell, key.config_id, key.calendar_hash
+    );
+    return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+}
+
+inline int validate_graph_config_structures(
     GraphConfigStructures &structures, CalendarCache *cache, uint32_t clusters, const GraphInputs &graph,
     const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, GraphReferences &references
 ) {
@@ -252,7 +264,7 @@ inline bool validate_graph_config_structures(
                 "A5 HBG calendar DFX: scope=graph Graph shell=%" PRId64 " has no Callable Config identity",
                 inv.shell_task_id
             );
-            return false;
+            return PTO_RUNTIME_ERR_INTERNAL;
         }
         const auto &id = hint->second;
         const GraphBucketKey key{id.config_id, id.calendar_hash};
@@ -267,7 +279,7 @@ inline bool validate_graph_config_structures(
         if (!reference && cache) {
             const std::scoped_lock cache_lock(cache->mutex);
             if (const auto *saved = cache->graph_reference(key)) {
-                if (!validate_graph_bucket_reference(id, *saved, reference)) return false;
+                if (!validate_graph_bucket_reference(id, *saved, reference)) return PTO_RUNTIME_ERR_INTERNAL;
                 reference = *saved;
             }
         }
@@ -277,12 +289,13 @@ inline bool validate_graph_config_structures(
                 ") structure mismatch: task=%" PRId64 " field=%s expected=%" PRIu64 " actual=%" PRIu64,
                 id.graph_id, key.config_id, key.calendar_hash, diff->task, diff->field, diff->expected, diff->actual
             );
-            return false;
+            if (diff->resource) return graph_resource_mismatch(inv.shell_task_id, key);
+            return PTO_RUNTIME_ERR_INTERNAL;
         }
     }
     for (const auto &[id, reference] : references)
         structures.by_config.try_emplace(id, reference);
-    return true;
+    return 0;
 }
 
 inline int checked_urma_bindings_layout(
@@ -306,6 +319,7 @@ struct HostPreparePlan : RetainedHostPrepareState {
     std::optional<uint64_t> outer_calendar_hash;
     simpler::hbg::CalendarCostProfile calendar_costs;
     simpler::hbg::CalendarContract calendar_contract;
+    GraphContracts graph_contracts;
     sm_layout::SegmentOffsets device_segments{};
     bool launch_image{false};
     task_image::PacketLayout packet;
@@ -433,7 +447,8 @@ inline int publish_calendar_state(
     GraphInputs graph{};
     int64_t graph_failed_task = -1;
     const TemplateResult graph_status = gather_graph_inputs(
-        api, host_sm_handle, shells, runtime->get_worker_count(), dfx_enabled, &graph, &graph_failed_task
+        api, host_sm_handle, shells, runtime->get_worker_count(), dfx_enabled, plan.graph_contracts, &graph,
+        &graph_failed_task
     );
     if (graph_status.status == TemplateStatus::MALFORMED) {
         LOG_ERROR(
@@ -607,10 +622,10 @@ inline int publish_calendar_state(
                 }
             ));
             if (!structures) structures = std::make_shared<GraphConfigStructures>();
-            if (!validate_graph_config_structures(
-                    *structures, cache.get(), cluster_count, graph, calendar_hints, graph_references
-                ))
-                return PTO_RUNTIME_ERR_INTERNAL;
+            const int status = validate_graph_config_structures(
+                *structures, cache.get(), cluster_count, graph, calendar_hints, graph_references
+            );
+            if (status != 0) return status;
         }
         if (!outer) {
             STRACE("chip.run.bind.calendar.outer_seed");
@@ -756,6 +771,10 @@ inline int publish_calendar_state(
                     ))
                     return PTO_RUNTIME_ERR_INTERNAL;
             }
+            // Check resident plans, training seeds and repeated invocations
+            // before accepting a different definition in the same bucket.
+            if (choice.plan && choice.plan->contract.resources != body.contract.resources)
+                return graph_resource_mismatch(inv.shell_task_id, key);
             const bool cold = !choice.plan;
             if (cold) {
                 CalendarPlanningScope scope(&CalendarPlanningObserver::graph);
@@ -800,12 +819,7 @@ inline int publish_calendar_state(
                         sample->cold = choice.plan;
                         sample->cluster_count = cluster_count;
                         sample->phase = std::move(phase);
-                        sample->allocation.track(
-                            cache->storage,
-                            sizeof(*sample) + calendar_storage_bytes(*sample->baseline) +
-                                calendar_arrays(sample->phase.tasks, sample->phase.fanins, sample->phase.task_ids),
-                            true
-                        );
+                        sample->account(cache->storage);
                         sample->reference_structure = choice.reference_structure;
                         if (graph_training.empty()) graph_training.resize(selected.size());
                     }

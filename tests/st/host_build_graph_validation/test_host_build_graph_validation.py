@@ -169,10 +169,10 @@ def test_orchestration_abi(st_platform, st_device_ids, tmp_path, capfd, drain_ho
     check.argtypes = [ctypes.c_uint32] * 3
     check.restype = ctypes.c_bool
     size = library.table_size()
-    assert check(2, size, 0) and check(2, size, 1)
-    assert not check(1, size, 0) and not check(3, size, 0)
-    assert not check(2, size - 1, 0) and not check(2, size + 1, 0)
-    assert not check(2, size, 3)
+    assert check(3, size, 0) and check(3, size, 1)
+    assert not check(2, size, 0) and not check(4, size, 0)
+    assert not check(3, size - 1, 0) and not check(3, size + 1, 0)
+    assert not check(3, size, 3)
 
     source.write_text(
         'extern "C" void probe(const void *) {}\n'

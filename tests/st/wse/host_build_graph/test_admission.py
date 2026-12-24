@@ -160,6 +160,7 @@ def test_wse_orchestration_abi(st_platform, st_device_ids, tmp_path, capfd, drai
     source = tmp_path / "probe.cpp"
     source.write_text(
         '#include "orchestration_api.h"\n'
+        'extern "C" unsigned common_version() { return ORCH_ABI_VERSION; }\n'
         'extern "C" unsigned common_size() { return sizeof(OrchOps); }\n'
         'extern "C" unsigned wse_size() { return sizeof(WseOrchOps); }\n'
         'extern "C" void probe(const ChipTaskArgs &) {}\n'
@@ -183,7 +184,7 @@ def test_wse_orchestration_abi(st_platform, st_device_ids, tmp_path, capfd, drai
         'extern "C" void framework_finish_orch() {}\n'
         'extern "C" int simpler_host_log_bind_state(void *) { return 0; }\n'
         'extern "C" bool framework_check_orch_abi(unsigned v, unsigned n, unsigned caps) {\n'
-        f"    return v == 2 && n == {library.common_size()} && caps == 0;\n"
+        f"    return v == {library.common_version()} && n == {library.common_size()} && caps == 0;\n"
         "}\n"
     )
     stale = tmp_path / "common_only.so"

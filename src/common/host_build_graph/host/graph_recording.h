@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "common/args_dump_task_metadata.h"
+#include "host_build_graph/host/calendar_contract.h"
 #include "host_build_graph/host/graph_boundary_match.h"
 #include "host_build_graph/graph_execution.h"
 #include "host_build_graph/runtime_types.h"
@@ -107,6 +108,8 @@ static_assert(
                                     "update this size"
 );
 
+constexpr int32_t GRAPH_RECORD_NO_OWNING_GRAPH = 0;
+
 // The Graph boundary as the submitting thread captured it, deep-copied because the caller
 // only lends its arguments for the duration of the submit call.
 //
@@ -117,6 +120,9 @@ static_assert(
 //
 // The vector reserves all slots before any TensorRef borrows an element.
 struct GraphBoundary {
+    // The first shell distinguishes handles minted by simultaneous recordings.
+    int32_t shell_id{GRAPH_RECORD_NO_OWNING_GRAPH};
+
     // Each tensor carries a recording-space address and an owner of
     // TaskId::Space::PARAM naming its own index; graph_begin writes both over the caller's
     // after copying the geometry, which is what makes a recording a closed address space.
@@ -175,6 +181,9 @@ struct GraphRecording {
     // parameter index as it classifies, so there is no host-side kind left to translate.
     std::vector<GraphScalarInheritance> scalar_inheritance;
     std::vector<int32_t> internal_fanins;
+    simpler::hbg::CalendarContract calendar;
+    // Indexed by local producer, stamped with the recipient's local ID.
+    std::vector<uint32_t> resource_seen;
     // Indexed by RecordedSubTask::predicate_index; only predicated tasks
     // contribute an entry.
     std::vector<GraphRecordedPredicate> predicates;
@@ -218,6 +227,10 @@ struct GraphRecording {
         debug_assert(boundary != nullptr && "a recording reads its boundary only while bound");
         return *boundary;
     }
+
+    bool owns_sub_task(TaskId id) const {
+        return id == TaskId::make_sub_task(bound_boundary().shell_id, id.local_id());
+    }
 };
 
 // Entry capacity for one recorded body's hazard map. A Graph is capped at
@@ -235,14 +248,6 @@ constexpr int32_t GRAPH_RECORD_TENSORMAP_POOL_SIZE = 16384;
 // recording so it can finish.
 constexpr size_t GRAPH_RECORD_TENSOR_POOL_ELEMS =
     static_cast<size_t>(SUB_TASK_MAX_NUM) * static_cast<size_t>(CORE_MAX_TENSOR_ARGS);
-
-// The graph_local_id a recorded task's SUB_TASK id carries. A recorded task belongs
-// to no Graph task yet -- every shell replaying the Graph re-mints the id with
-// its own local id at materialize -- so record time names a task by its index alone,
-// and the id's low field is that index and nothing else. That is what keeps the
-// index inside the SUB_TASK_MAX_NUM task chains the recording's hazard map is
-// dimensioned for.
-constexpr int32_t GRAPH_RECORD_NO_OWNING_GRAPH = 0;
 
 // Turn one task's scalar slots into wire source refs. A slot is BOUNDARY exactly when it
 // inherits a parameter of THIS recording's boundary, which the subtraction below both

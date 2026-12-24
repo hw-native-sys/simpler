@@ -44,17 +44,15 @@ struct CalendarPhase {
     simpler::hbg::CalendarContract contract;
 };
 
-// Resource declarations refer to roots of the ordinary task table. Folding may
-// change fanins, but must never turn an endpoint into an unobserved completion.
+// Outer endpoints include Graph shells. Phase-local endpoints are kernels.
 inline bool bind_calendar_contract(std::vector<TaskInput> &tasks, const simpler::hbg::CalendarContract &contract) {
-    const auto ordinary = [&](int32_t id) {
-        return id >= 0 && static_cast<size_t>(id) < tasks.size() && !tasks[id].inline_completed &&
-               tasks[id].graph_invocation < 0;
+    const auto active = [&](int32_t id) {
+        return id >= 0 && static_cast<size_t>(id) < tasks.size() && !tasks[id].inline_completed;
     };
     for (const auto &row : contract.resources) {
-        if (!ordinary(row.task) || row.predecessors.empty() || row.predecessors.size() > INT32_MAX) return false;
+        if (!active(row.task) || row.predecessors.empty() || row.predecessors.size() > INT32_MAX) return false;
         for (const int32_t producer : row.predecessors) {
-            if (!ordinary(producer) || producer >= row.task) return false;
+            if (!active(producer) || producer >= row.task) return false;
             tasks[producer].protects_resources = true;
         }
         tasks[row.task].resource_count = static_cast<int32_t>(row.predecessors.size());
@@ -91,14 +89,11 @@ inline bool valid_outer(const std::vector<TaskInput> &outer, const GraphPlanInpu
         const auto &task = outer[id];
         if (task.fanin_count < 0 || (task.fanin_count != 0 && task.fanin_ids == nullptr) || task.graph_invocation < -1)
             return false;
-        if (task.resource_count < 0 || (task.resource_count && !task.resource_ids) ||
-            (task.resource_count && (task.inline_completed || task.graph_invocation >= 0)))
+        if (task.resource_count < 0 || (task.resource_count && (!task.resource_ids || task.inline_completed)))
             return false;
         for (int32_t i = 0; i < task.resource_count; ++i) {
             const int32_t dep = task.resource_ids[i];
-            if (dep < 0 || static_cast<size_t>(dep) >= id || outer[dep].inline_completed ||
-                outer[dep].graph_invocation >= 0)
-                return false;
+            if (dep < 0 || static_cast<size_t>(dep) >= id || outer[dep].inline_completed) return false;
         }
         if (task.graph_invocation >= 0) {
             if (task.inline_completed || task.sync_start || task.has_predicate ||
@@ -196,7 +191,8 @@ inline bool populate_graph_phase(const HostGraphTemplate &body, CalendarPhase &p
         phase.execution_rows -= folded.size();
         if (!folded.empty()) phase.fanins.swap(folded_fanins);
     }
-    return true;
+    phase.contract = body.contract;
+    return bind_calendar_contract(phase.tasks, phase.contract);
 }
 
 inline void
@@ -220,24 +216,24 @@ filter_local_fanins(const TaskInput &task, const std::vector<int32_t> &local_ids
     }
 }
 
-// A single all-active phase keeps the outer IDs. Folded and split phases
-// translate both resource endpoints to the phase's local task table.
-inline bool
-append_ordinary_contract(CalendarPhase &phase, const TaskInput &task, int32_t recipient, const int32_t *local_ids) {
+// The ancestor closure and placement check order every external predecessor
+// before this phase. SyncAll satisfies it. Rebind only local edges below.
+inline bool append_ordinary_contract(CalendarPhase &phase, int32_t recipient, const int32_t *local_ids) {
+    auto &task = phase.tasks[recipient];
+    task.protects_resources = false;
     if (task.resource_count) {
         if (task.resource_count < 0 || !task.resource_ids) return false;
-        auto &deps = phase.contract.resources.emplace_back();
-        deps.task = recipient;
-        deps.predecessors.reserve(task.resource_count);
+        std::vector<int32_t> predecessors;
         for (int32_t e = 0; e < task.resource_count; ++e) {
             const int32_t source = task.resource_ids[e];
             const int32_t local = local_ids ? local_ids[source] : source;
-            if (local < 0) {
-                LOG_ERROR("A5 calendar: resource predecessor %d outside phase of local task %d", source, recipient);
-                return false;
-            }
-            deps.predecessors.push_back(local);
+            if (local < 0) continue;
+            if (predecessors.empty()) predecessors.reserve(task.resource_count - e);
+            predecessors.push_back(local);
         }
+        if (!predecessors.empty()) phase.contract.resources.push_back({recipient, std::move(predecessors)});
+        task.resource_count = 0;
+        task.resource_ids = nullptr;
     }
     return true;
 }
@@ -257,9 +253,9 @@ inline bool append_ordinary_phase(
         auto &row = phase.fanins.emplace_back();
         filter_local_fanins(task, local_ids, row);
         const auto recipient = static_cast<int32_t>(phase.tasks.size());
-        if (!append_ordinary_contract(phase, task, recipient, local_ids.data())) return false;
-        local_ids[id] = recipient;
         phase.tasks.push_back(task);
+        if (!append_ordinary_contract(phase, recipient, local_ids.data())) return false;
+        local_ids[id] = recipient;
     }
     for (uint32_t id : phase.task_ids)
         local_ids[id] = -1;
@@ -269,6 +265,8 @@ inline bool append_ordinary_phase(
 
 }  // namespace calendar_phase_detail
 
+// Follow completion and resource dependencies before emitting a Graph.
+// Independent ordinary tasks remain available for later placement.
 inline bool plan_calendar_phases(
     const std::vector<TaskInput> &outer, const GraphPlanInput &graph, std::vector<CalendarPhase> *out
 ) {
@@ -290,13 +288,16 @@ inline bool plan_calendar_phases(
 
         ancestors.clear();
         const auto collect_producers = [&](const TaskInput &task) {
-            for (int32_t e = 0; e < task.fanin_count; ++e) {
-                const auto dep = static_cast<uint32_t>(task.fanin_ids[e]);
+            const auto collect = [&](uint32_t dep) {
                 if (!scheduled[dep]) {
                     scheduled[dep] = 1;
                     ancestors.push_back(dep);
                 }
-            }
+            };
+            for (int32_t e = 0; e < task.fanin_count; ++e)
+                collect(task.fanin_ids[e]);
+            for (int32_t e = 0; e < task.resource_count; ++e)
+                collect(task.resource_ids[e]);
         };
         // A phase anchor has dependencies outside the local DAG. Preserve its
         // submitted position relative to every Graph even on the cold plan.

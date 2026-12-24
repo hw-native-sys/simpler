@@ -81,7 +81,11 @@ def _build_callable(platform, entry="aicpu_orchestration_entry"):
             },
         ],
     }
-    if entry == "aicpu_orchestration_entry_heap_layout":
+    if entry in (
+        "aicpu_orchestration_entry_heap_layout",
+        "aicpu_orchestration_entry_resource",
+        "aicpu_orchestration_entry_boundary_resources",
+    ):
         spec["incores"].append(
             {
                 "func_id": 2,
@@ -404,6 +408,53 @@ def _check_structure_mismatch(worker, buffers, handle, read_log, disable_pgo):
     else:
         for log in (first, new_config, same_new_config, original_config):
             _expect_static_calendar(log)
+
+
+@pytest.mark.parametrize("disable_at", [None, "worker", "callable"])
+def test_graph_config_checks_normalized_resources(
+    st_platform, st_device_ids, capfd, drain_host_log, monkeypatch, disable_at
+):
+    monkeypatch.setenv("SIMPLER_HBG_CALENDAR_DFX_ENABLE", "1")
+    target = _build_callable(st_platform, entry="aicpu_orchestration_entry_resource")
+    with _calendar_worker(st_platform, st_device_ids[0], disable_pgo=disable_at == "worker") as (worker, buffers):
+        handle = worker.register(target, disable_pgo=disable_at == "callable")
+        _run(worker, handle, buffers[:2], _Invocation(1), tensor_elements=256)
+        drain_host_log(capfd)
+        # Only the first predecessor changes, including on a never-seen bucket.
+        for bucket in (77, 0):
+            with pytest.raises(RuntimeError, match="prepare_native_run failed"):
+                _run(worker, handle, buffers[:2], _Invocation(1, bucket), tensor_elements=384)
+            log = drain_host_log(capfd)
+            assert "resource dependencies changed for Graph shell=" in log, log
+            assert "task=3 field=resource_predecessor expected=0 actual=1" in log, log
+        # [C, A, A] and [A, C] describe the same constraints.
+        for elements in (512, 256):
+            _run(worker, handle, buffers[:2], _Invocation(1, 77), tensor_elements=elements)
+
+
+def test_resource_edges_between_repeated_graph_invocations(calendar_worker, st_platform, capfd, drain_host_log):
+    worker, (out_a, out_b, _) = calendar_worker
+    handle = worker.register(_build_callable(st_platform, entry="aicpu_orchestration_entry_boundary_resources"))
+    for mark in (1, 3):
+        _run(worker, handle, (out_a, out_b), _Invocation(mark), prefix=_Invocation(mark + 1))
+        log = drain_host_log(capfd)
+        assert "phases=4 graph_invocations=2" in log, log
+        if mark == 1:
+            _expect_events(log, "outer", "MISS", "STORE")
+            reused, miss, stored = _expect_events(log, "graph_bucket", "REUSE", "MISS", "STORE")
+            assert reused == miss == stored
+        else:
+            _expect_events(log, "outer", "HIT")
+            assert _expect_events(log, "graph_bucket", "HIT", "HIT") == (stored, stored)
+
+
+def test_graph_resource_edges_without_pgo(st_platform, st_device_ids, caplog, capfd, drain_host_log):
+    caplog.set_level(logging.INFO, logger="simpler")
+    target = _build_callable(st_platform, entry="aicpu_orchestration_entry_heap_layout")
+    with _calendar_worker(st_platform, st_device_ids[0], disable_pgo=True) as (worker, (out_a, out_b, _)):
+        handle = worker.register(target)
+        _run(worker, handle, (out_a, out_b), _Invocation(mark=1), tensor_elements=256)
+        _expect_static_calendar(drain_host_log(capfd))
 
 
 def test_graph_calendar_reuses_bucket_across_heap_offsets(calendar_worker, st_platform, capfd, drain_host_log):
