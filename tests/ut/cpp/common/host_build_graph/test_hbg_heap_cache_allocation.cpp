@@ -36,6 +36,9 @@ struct PlanAllocations {
     size_t fail_at = 0;
     bool fail_all_after_hit = false;
     bool failed = false;
+    const uint64_t *watch_addr = nullptr;
+    uint64_t observed_addr = 0;
+    bool observed = false;
 };
 thread_local PlanAllocations *plan_allocations = nullptr;
 
@@ -83,6 +86,10 @@ extern "C" void *__wrap__Znwm(std::size_t bytes) {
             throw std::bad_alloc();
         }
         if (++plan_allocations->count == plan_allocations->fail_at) {
+            if (plan_allocations->watch_addr != nullptr && !plan_allocations->observed) {
+                plan_allocations->observed_addr = *plan_allocations->watch_addr;
+                plan_allocations->observed = true;
+            }
             plan_allocations->failed = true;
             throw std::bad_alloc();
         }
@@ -860,17 +867,21 @@ TEST(HbgHeapCacheTest, WarmShuffledIndirectInputHitsPerformZeroHeapAllocations) 
         for (int i = 1; i < 260; ++i) {
             CoreTaskArgs args;
             args.add_output(output);
-            if (i == 1) args.set_dependencies(&t0_id, 1);
+            // Make t1 and all indirect consumers (tasks[20..51]) depend on t0 so t1 reuses t0's slot,
+            // shifting t1..t4 to non-identity addresses and proving indirect views actively relocate.
+            if (i == 1 || (i >= 20 && i < 52)) args.set_dependencies(&t0_id, 1);
             tasks.push_back(orch.submit_task(kernels, args));
         }
         orch.end_scope();
 
         uint64_t table[32]{};
+        uint64_t raw_views[32]{};
         for (int k = 0; k < 32; ++k) {
             const int slot_idx = (k * 13 + 5) & 31;  // Shuffled non-monotonic slots.
             const int src_idx = (k == 31 && swap_last_source) ? 4 : ((k % 3) + 1);
             const uint64_t view_addr =
                 (k == 15) ? 0x20000ULL : tasks[static_cast<size_t>(src_idx)].get_ref(0).buffer.addr;
+            raw_views[k] = view_addr;
             orch.indirect_inputs.push_back(
                 {&table[slot_idx], view_addr, tasks[static_cast<size_t>(20 + k)].task_id().local_id(), UINT32_MAX}
             );
@@ -892,6 +903,21 @@ TEST(HbgHeapCacheTest, WarmShuffledIndirectInputHitsPerformZeroHeapAllocations) 
         ASSERT_TRUE(planned);
         EXPECT_FALSE(stats.fell_back_to_raw);
         EXPECT_EQ(stats.placement_cache_hit, expect_hit);
+        const uint64_t t0_addr = orch.sm_header->tasks.storage_at(0).payload.tensor_data()[0].buffer.addr;
+        const uint64_t t1_addr = orch.sm_header->tasks.storage_at(1).payload.tensor_data()[0].buffer.addr;
+        EXPECT_EQ(t1_addr, t0_addr);
+        EXPECT_NE(t1_addr, raw_views[0]);
+        for (int k = 0; k < 32; ++k) {
+            if (k == 15) {
+                EXPECT_EQ(orch.indirect_inputs[static_cast<size_t>(k)].view_address, 0x20000ULL);
+            } else {
+                const int src_idx = (k == 31 && swap_last_source) ? 4 : ((k % 3) + 1);
+                const uint64_t expected_addr =
+                    orch.sm_header->tasks.storage_at(src_idx).payload.tensor_data()[0].buffer.addr;
+                EXPECT_EQ(orch.indirect_inputs[static_cast<size_t>(k)].view_address, expected_addr);
+                EXPECT_NE(orch.indirect_inputs[static_cast<size_t>(k)].view_address, raw_views[k]);
+            }
+        }
         if (alloc_out != nullptr) *alloc_out = allocations.count;
     };
 
@@ -1009,6 +1035,7 @@ TEST(HbgHeapCacheTest, SpeculativeRollbackPreservesOriginalAddressesOnBadAlloc) 
     ASSERT_EQ(orig_addrs[1][0], HEAP_VIRTUAL_BASE + kBufferBytes);
 
     PlanAllocations allocations{0, 1, true, false};
+    allocations.watch_addr = &orch.sm_header->tasks.storage_at(1).payload.tensor_data()[0].buffer.addr;
     bool threw = false;
     {
         plan_allocations = &allocations;
@@ -1023,6 +1050,11 @@ TEST(HbgHeapCacheTest, SpeculativeRollbackPreservesOriginalAddressesOnBadAlloc) 
     }
     EXPECT_TRUE(threw);
     EXPECT_TRUE(allocations.failed);
+    // Confirm the fault fired AFTER pre1 had already been speculatively rewritten to its cached offset,
+    // proving rollback actively undid the speculative write rather than throwing before Pass 1 wrote anything.
+    EXPECT_TRUE(allocations.observed);
+    EXPECT_EQ(allocations.observed_addr, planned_pre1);
+    EXPECT_NE(allocations.observed_addr, orig_addrs[1][0]);
     for (int32_t i = 0; i < total_tasks; ++i) {
         const auto &payload = orch.sm_header->tasks.storage_at(i).payload;
         for (int32_t j = 0; j < payload.tensor_count; ++j) {

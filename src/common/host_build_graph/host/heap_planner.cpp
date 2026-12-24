@@ -1941,32 +1941,17 @@ bool plan_and_rewrite_host_heap(
                                     all_speculative = false;
                                 }
                                 if (__builtin_expect(active, 1)) {
-                                    if (__builtin_expect(
-                                            info.expected_users() > 0 && prev_users[info.key_users_offset] == i, 1
-                                        )) {
-                                        buffers[buf_begin_idx].user_count = 1;
-                                        ++total_user_entries;
-                                    } else {
-                                        abort_mru_and_append_raw_user(buf_begin_idx, buf_begin_idx, i);
-                                        buffers[buf_begin_idx].user_count = 1;
-                                        ++total_user_entries;
-                                    }
+                                    record_active_ordinary_user_with_info(
+                                        buf_begin_idx, buffers[buf_begin_idx], info, i
+                                    );
                                 }
                             } else {
                                 abort_stream_mru(buf_begin_idx);
-                                if (active) {
-                                    buffers[buf_begin_idx].user_count = 1;
-                                    ++total_user_entries;
-                                    append_raw_user(buf_begin_idx, i);
-                                }
+                                if (active) record_active_ordinary_user(buf_begin_idx, i);
                             }
                         } else {
                             if (stream_mru) abort_stream_mru(buf_begin_idx);
-                            if (active) {
-                                buffers[buf_begin_idx].user_count = 1;
-                                ++total_user_entries;
-                                append_raw_user(buf_begin_idx, i);
-                            }
+                            if (active) record_active_ordinary_user(buf_begin_idx, i);
                         }
                     }
                 } else {
@@ -2182,6 +2167,17 @@ bool plan_and_rewrite_host_heap(
         return true;
     }
 
+    const auto resolve_indirect_buffer = [&](uint64_t view_addr, uint32_t &last_b)
+                                             __attribute__((always_inline)) -> uint32_t {
+        if (last_b != UINT32_MAX) {
+            const auto &lb = buffers[last_b];
+            if (view_addr >= lb.vaddr && view_addr - lb.vaddr < lb.vsize) return last_b;
+        }
+        const uint32_t b = bsearch_flat_buffers(buffers, view_addr);
+        if (b != UINT32_MAX) last_b = b;
+        return b;
+    };
+
     // Attempt streaming exact MRU hit before resorting to fallback resolution or scatter.
     bool mru_stream_hit = false;
     size_t indirect_done = 0;
@@ -2195,18 +2191,8 @@ bool plan_and_rewrite_host_heap(
                 for (; indirect_done < orch.indirect_inputs.size(); ++indirect_done) {
                     auto &input = orch.indirect_inputs[indirect_done];
                     if (input.view_address < HEAP_VIRTUAL_BASE) continue;
-                    uint32_t b = UINT32_MAX;
-                    if (last_b != UINT32_MAX) {
-                        const auto &lb = buffers[last_b];
-                        if (input.view_address >= lb.vaddr && input.view_address - lb.vaddr < lb.vsize) {
-                            b = last_b;
-                        }
-                    }
-                    if (b == UINT32_MAX) {
-                        b = bsearch_flat_buffers(buffers, input.view_address);
-                        if (b == UINT32_MAX) return false;
-                        last_b = b;
-                    }
+                    const uint32_t b = resolve_indirect_buffer(input.view_address, last_b);
+                    if (b == UINT32_MAX) return false;
                     if (total_user_entries >= UINT32_MAX) return false;
                     input.buffer_index = b;
                     auto &buf = buffers[b];
@@ -2349,18 +2335,8 @@ bool plan_and_rewrite_host_heap(
             for (size_t k = indirect_done; k < orch.indirect_inputs.size(); ++k) {
                 auto &input = orch.indirect_inputs[k];
                 if (input.view_address < HEAP_VIRTUAL_BASE) continue;
-                uint32_t b = UINT32_MAX;
-                if (last_b != UINT32_MAX) {
-                    const auto &lb = buffers[last_b];
-                    if (input.view_address >= lb.vaddr && input.view_address - lb.vaddr < lb.vsize) {
-                        b = last_b;
-                    }
-                }
-                if (b == UINT32_MAX) {
-                    b = bsearch_flat_buffers(buffers, input.view_address);
-                    if (b == UINT32_MAX) return false;
-                    last_b = b;
-                }
+                const uint32_t b = resolve_indirect_buffer(input.view_address, last_b);
+                if (b == UINT32_MAX) return false;
                 if (total_user_entries >= UINT32_MAX) return false;
                 input.buffer_index = b;
                 ++buffers[b].user_count;
