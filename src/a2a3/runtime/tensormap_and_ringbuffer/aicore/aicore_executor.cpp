@@ -50,7 +50,7 @@ execute_task(__gm__ DispatchPayload *payload, CoreType core_type) {
  * AICore main execution loop
  *
  * Implements the AICPU-AICore register-based dispatch protocol:
- * 1. Report physical core ID and core type, signal aicore_done (no AICPU wait)
+ * 1. Report physical core ID, core type, exit_ack=0, and COND=IDLE, then signal aicore_done (no AICPU wait)
  * 2. Wait for the AICPU to open our register window (DATA_MAIN_BASE != 0)
  * 3. Cache per-core DispatchPayload pointer from my_hank->task
  * 4. Poll DATA_MAIN_BASE register for task dispatch until exit signal
@@ -78,8 +78,9 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime *runtime, in
 
     my_hank->physical_core_id = get_physical_core_id();
     my_hank->core_type = core_type;
-    // This report must never expose the previous execution's ACK.
+    // This report must never expose the previous execution's ACK or COND state.
     my_hank->exit_ack = 0;
+    write_reg(RegId::COND, AICORE_IDLE_VALUE);
     publish_aicore_ready(&my_hank->aicore_done, block_idx + 1);
     dcci(my_hank, SINGLE_CACHE_LINE, CACHELINE_OUT);
 
@@ -96,13 +97,11 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime *runtime, in
         SPIN_WAIT_HINT();
     }
     // Entry rejection can cancel before tasks or profiling state are published.
-    // Acknowledge without accessing those buffers or writing an initial IDLE.
+    // Acknowledge without accessing those buffers.
     if (read_reg(RegId::DATA_MAIN_BASE) == AICORE_EXIT_SIGNAL) {
         acknowledge_aicore_exit_and_wait(&my_hank->exit_ack, gate);
         return;
     }
-    // Report initial idle status via register (FAST_PATH is now open).
-    write_reg(RegId::COND, AICORE_IDLE_VALUE);
 
     // The AICPU writes task after observing our report (so our CACHELINE_OUT flush
     // above cannot clobber it) and before opening the window; dcci to read its

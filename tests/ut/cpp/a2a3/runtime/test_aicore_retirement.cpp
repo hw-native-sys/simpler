@@ -29,8 +29,18 @@
 #include "aicpu/device_time.h"
 #include "../../support/aicore_exit_responder.h"
 #include "runtime.h"
+#include "scheduler/scheduler_context.h"
 
 void aicore_execute(Runtime *runtime, int block_idx, CoreType core_type);
+
+class SchedulerContextTestPeer {
+public:
+    static SlotTransition decide_slot_transition(
+        int32_t reg_task_id, int32_t reg_state, int32_t running_id, int32_t pending_id, bool pending_gated = false
+    ) {
+        return SchedulerContext::decide_slot_transition(reg_task_id, reg_state, running_id, pending_id, pending_gated);
+    }
+};
 
 #ifdef __linux__
 namespace {
@@ -108,9 +118,10 @@ extern "C" int __wrap_sched_yield() {
 
 namespace {
 
-std::atomic<bool> g_pause_first_register{false};
+std::atomic<Handshake *> g_pause_after_report{nullptr};
 std::atomic<bool> g_first_register_paused{false};
 std::atomic<bool> g_resume_first_register{false};
+std::atomic<bool> g_normal_startup_entered{false};
 alignas(64) std::array<uint32_t, 0x500 / sizeof(uint32_t)> registers{};
 
 uint32_t load_register(RegId reg) {
@@ -138,24 +149,33 @@ void check_repeated_retirement(CoreType core_type) {
     for (int generation = 0; generation < 32; ++generation) {
         __atomic_store_n(&control.post_close_release, 0U, __ATOMIC_RELEASE);
         __atomic_store_n(&control.exit_request, 0U, __ATOMIC_RELEASE);
+        g_normal_startup_entered.store(false, std::memory_order_release);
         std::atomic<bool> returned{false};
         store_register(RegId::FAST_PATH_ENABLE, REG_SPR_FAST_PATH_OPEN);
         store_register(RegId::COND, 0);
         store_register(RegId::DATA_MAIN_BASE, AICPU_IDLE_TASK_ID);
+        auto *report = &runtime.get_workers()[0];
         std::thread worker([&] {
             aicore_execute(&runtime, 0, core_type);
             returned.store(true, std::memory_order_release);
         });
         if (!wait_until(
-                [] {
-                    return load_register(RegId::COND) == AICORE_IDLE_VALUE;
+                [&] {
+                    return aicore_report_accepted(report);
                 },
                 std::chrono::seconds(5)
             ))
             std::_Exit(2);
-        auto *report = &runtime.get_workers()[0];
-        if (!aicore_report_accepted(report) || report->physical_core_id != 0 || report->core_type != core_type)
-            std::_Exit(7);
+        if (load_register(RegId::COND) != AICORE_IDLE_VALUE) std::_Exit(9);
+        if (report->physical_core_id != 0 || report->core_type != core_type) std::_Exit(7);
+        // Wait until the worker passes the entry EXIT check so retirement covers the normal loop exit.
+        if (!wait_until(
+                [] {
+                    return g_normal_startup_entered.load(std::memory_order_acquire);
+                },
+                std::chrono::seconds(5)
+            ))
+            std::_Exit(10);
         const auto target =
             startup_abort_target<AicoreExitTarget>(reinterpret_cast<uint64_t>(registers.data()), &control, report);
         if (platform_retire_aicore_group(&target, 1, platform_aicore_exit_deadline()) != 0) std::_Exit(3);
@@ -381,14 +401,17 @@ TEST(AicoreRetirement, FillsReleasedOnRejectedGroups) {
     EXPECT_TRUE(oversize_released[PLATFORM_MAX_CORES]);
 }
 
+// Hold the executor after report publication (COND is already IDLE) and before
+// it observes DATA_MAIN_BASE != 0 (window-open IDLE or EXIT).
 void check_retirement_before_idle(CoreType core_type, uint32_t retained_cond = AICORE_EXITED_VALUE) {
     Runtime runtime;
     auto &control = runtime.get_teardown_gates()[0];
+    auto &report = runtime.get_workers()[0];
     registers.fill(0);
     store_register(RegId::COND, retained_cond);
     g_first_register_paused.store(false, std::memory_order_release);
     g_resume_first_register.store(false, std::memory_order_release);
-    g_pause_first_register.store(true, std::memory_order_release);
+    g_pause_after_report.store(&report, std::memory_order_release);
     std::atomic<bool> returned{false};
     std::thread worker([&] {
         aicore_execute(&runtime, 0, core_type);
@@ -401,10 +424,9 @@ void check_retirement_before_idle(CoreType core_type, uint32_t retained_cond = A
             std::chrono::seconds(5)
         ))
         std::_Exit(10);
-    if (!aicore_report_accepted(&runtime.get_workers()[0])) std::_Exit(11);
-    const AicoreExitTarget target = startup_abort_target<AicoreExitTarget>(
-        reinterpret_cast<uint64_t>(registers.data()), &control, &runtime.get_workers()[0]
-    );
+    if (!aicore_report_accepted(&report)) std::_Exit(11);
+    const AicoreExitTarget target =
+        startup_abort_target<AicoreExitTarget>(reinterpret_cast<uint64_t>(registers.data()), &control, &report);
     std::atomic<int32_t> rc{-2};
     std::thread retiring([&] {
         rc.store(platform_retire_aicore_group(&target, 1, platform_aicore_exit_deadline()), std::memory_order_release);
@@ -417,7 +439,7 @@ void check_retirement_before_idle(CoreType core_type, uint32_t retained_cond = A
         ))
         std::_Exit(13);
     if (rc.load(std::memory_order_acquire) != -2) std::_Exit(14);
-    if (load_register(RegId::COND) != retained_cond || load_register(RegId::DATA_MAIN_BASE) != AICORE_EXIT_SIGNAL ||
+    if (load_register(RegId::COND) != AICORE_IDLE_VALUE || load_register(RegId::DATA_MAIN_BASE) != AICORE_EXIT_SIGNAL ||
         __atomic_load_n(&control.post_close_release, __ATOMIC_ACQUIRE) != 0)
         std::_Exit(15);
     // Independent resume: no release gate or artificial ACK lets the core out.
@@ -447,6 +469,77 @@ TEST(AicoreFreshnessDeathTest, AivRetiresAfterFailureBeforeIdle) {
     EXPECT_EXIT(check_retirement_before_idle(CoreType::AIV), testing::ExitedWithCode(0), "");
 }
 
+void check_stale_fin_cleared_before_window_open(CoreType core_type) {
+    Runtime runtime;
+    auto &control = runtime.get_teardown_gates()[0];
+    auto &report = runtime.get_workers()[0];
+    registers.fill(0);
+    const uint32_t stale_fin = static_cast<uint32_t>(MAKE_FIN_VALUE(1));
+    store_register(RegId::COND, stale_fin);
+    store_register(RegId::DATA_MAIN_BASE, 0);
+    const SlotTransition stale_transition = SchedulerContextTestPeer::decide_slot_transition(
+        EXTRACT_TASK_ID(stale_fin), EXTRACT_TASK_STATE(stale_fin), /*running_id=*/1,
+        /*pending_id=*/AICPU_TASK_INVALID, /*pending_gated=*/false
+    );
+    if (!stale_transition.matched || !stale_transition.running_done) std::_Exit(70);
+
+    g_first_register_paused.store(false, std::memory_order_release);
+    g_resume_first_register.store(false, std::memory_order_release);
+    g_pause_after_report.store(&report, std::memory_order_release);
+    std::atomic<bool> returned{false};
+    std::thread worker([&] {
+        aicore_execute(&runtime, 0, core_type);
+        returned.store(true, std::memory_order_release);
+    });
+    if (!wait_until(
+            [&] {
+                return g_first_register_paused.load(std::memory_order_acquire);
+            },
+            std::chrono::seconds(5)
+        ))
+        std::_Exit(71);
+    const uint32_t cond_before_open = load_register(RegId::COND);
+    if (!aicore_report_accepted(&report) || load_register(RegId::DATA_MAIN_BASE) != 0) std::_Exit(72);
+    if (cond_before_open != AICORE_IDLE_VALUE || cond_before_open == stale_fin) std::_Exit(73);
+    const SlotTransition fresh_transition = SchedulerContextTestPeer::decide_slot_transition(
+        EXTRACT_TASK_ID(cond_before_open), EXTRACT_TASK_STATE(cond_before_open), /*running_id=*/1,
+        /*pending_id=*/AICPU_TASK_INVALID, /*pending_gated=*/false
+    );
+    if (fresh_transition.matched || fresh_transition.running_done) std::_Exit(74);
+
+    g_normal_startup_entered.store(false, std::memory_order_release);
+    store_register(RegId::FAST_PATH_ENABLE, REG_SPR_FAST_PATH_OPEN);
+    store_register(RegId::DATA_MAIN_BASE, AICPU_IDLE_TASK_ID);
+    g_resume_first_register.store(true, std::memory_order_release);
+    if (!wait_until(
+            [] {
+                return g_normal_startup_entered.load(std::memory_order_acquire);
+            },
+            std::chrono::seconds(5)
+        ))
+        std::_Exit(77);
+    const auto target =
+        startup_abort_target<AicoreExitTarget>(reinterpret_cast<uint64_t>(registers.data()), &control, &report);
+    if (platform_retire_aicore_group(&target, 1, platform_aicore_exit_deadline()) != 0) std::_Exit(75);
+    if (!wait_until(
+            [&] {
+                return returned.load(std::memory_order_acquire);
+            },
+            std::chrono::seconds(5)
+        ))
+        std::_Exit(76);
+    worker.join();
+    std::_Exit(0);
+}
+
+TEST(AicoreFreshnessDeathTest, AicClearsStaleFinBeforeWindowOpen) {
+    EXPECT_EXIT(check_stale_fin_cleared_before_window_open(CoreType::AIC), testing::ExitedWithCode(0), "");
+}
+
+TEST(AicoreFreshnessDeathTest, AivClearsStaleFinBeforeWindowOpen) {
+    EXPECT_EXIT(check_stale_fin_cleared_before_window_open(CoreType::AIV), testing::ExitedWithCode(0), "");
+}
+
 }  // namespace
 
 // Only handshake storage is used by these idle-worker tests. Keep host-side
@@ -459,7 +552,9 @@ Runtime::Runtime() :
 }
 
 volatile uint8_t *sim_get_reg_base() {
-    if (g_pause_first_register.exchange(false, std::memory_order_acq_rel)) {
+    if (Handshake *report = g_pause_after_report.load(std::memory_order_acquire);
+        report != nullptr && aicore_report_accepted(report) &&
+        g_pause_after_report.exchange(nullptr, std::memory_order_acq_rel) == report) {
         g_first_register_paused.store(true, std::memory_order_release);
         while (!g_resume_first_register.load(std::memory_order_acquire))
             std::this_thread::yield();
@@ -467,11 +562,15 @@ volatile uint8_t *sim_get_reg_base() {
     return reinterpret_cast<volatile uint8_t *>(registers.data());
 }
 uint32_t sim_get_physical_core_id() { return 0; }
-uint32_t get_aicore_profiling_flag() { return 0; }
+uint32_t get_aicore_profiling_flag() {
+    g_normal_startup_entered.store(true, std::memory_order_release);
+    return 0;
+}
 ChipSwimlaneActiveHead *get_chip_swimlane_aicore_head() { return nullptr; }
 
-// A report can precede this run's first COND write. The retained EXITED is
-// therefore not an acknowledgement when this run's core never answers EXIT.
+// Platform-level freshness contract: a retained EXITED (for example from a
+// caller or A5 path whose report precedes the first COND write) is not an
+// acknowledgement when this run's core never answers EXIT.
 TEST(ExitAckFreshnessRegression2520, PreviousExitedWithoutCurrentAckStaysUnreleased) {
     alignas(64) std::array<uint8_t, 65536> stale_registers{};
     AicoreTeardownControl stale_teardown{};
@@ -711,7 +810,7 @@ void check_replay_before_idle(CoreType type) {
     store_register(RegId::FAST_PATH_ENABLE, REG_SPR_FAST_PATH_OPEN);
     g_first_register_paused.store(false, std::memory_order_release);
     g_resume_first_register.store(false, std::memory_order_release);
-    g_pause_first_register.store(true, std::memory_order_release);
+    g_pause_after_report.store(&report, std::memory_order_release);
     std::thread worker([&] {
         aicore_execute(&runtime, 0, type);
     });

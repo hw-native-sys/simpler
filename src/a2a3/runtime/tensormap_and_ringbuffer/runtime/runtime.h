@@ -71,9 +71,9 @@
  * AICPU and AICore during task execution.
  *
  * Protocol State Machine:
- * 1. AICore publishes physical_core_id, core_type, and aicore_done on launch
+ * 1. AICore writes physical_core_id, core_type, exit_ack=0, and COND=IDLE, then publishes aicore_done on launch
  * 2. AICPU publishes the task pointer and opens the register window with DATA_MAIN_BASE=IDLE
- * 3. AICore observes window-open, reports initial idle state, and reads the task pointer
+ * 3. AICore observes window-open and reads the task pointer
  * 4. Task Dispatch: AICPU writes DATA_MAIN_BASE after updating the per-core payload
  * 5. Task Execution: AICore reads the cached DispatchPayload and executes
  * 6. Task Completion: AICore writes FIN to COND; AICPU observes completion
