@@ -168,6 +168,101 @@ temporary storage immediately. If execution may still be in progress after
 a native failure, close the Worker. It blocks further allocations, copies,
 releases and submissions, including calls with only scalar addresses.
 
+### Schedule compute and transfers on one Device
+
+The [five-task example](../../../tests/st/wse/host_build_graph/write_notify/test_write_notify.py)
+submits two inputs, one output and a receiver ID. The WSE deployment
+specifies the private pool sizes and Core selectors for its
+[orchestration](../../../tests/st/wse/host_build_graph/write_notify/kernels/orchestration.cpp).
+The receiver can change on each call. The following excerpt assumes
+that `args` contains the three external Tensors and that
+`config.output_prefix` names a directory dedicated to this run.
+
+```python
+handle = worker.register(program)
+args.add_scalar(72)
+run = worker.submit(handle, args, config)
+run.wait(timeout=60)
+```
+
+At direct L2 submission, WSE allocates a private pool on each selected
+Core and inserts its INOUT byte Tensor into the native argument snapshot.
+The caller's arguments stay unchanged. Pool sizes are positive multiples
+of four bytes and include room for notification counters. The allocator
+preserves the usual 128-byte alignment and padding. For a 3080-byte pool,
+the report lists `pool_bytes` as 3080 and `pool_reserved` as 3200. Only
+the requested 3080 bytes are available to the graph. Scratch buffers use ordinary
+`alloc_local` and `free_local` calls and can outlive a single run.
+
+Call `rt_wse_bind_sram` once before submitting tasks. Count all application
+tensors, including any INOUT workspace. Exclude scalars and private pools.
+The WSE deployment records the number of pools in the registered program.
+The Host rejects a missing bind or an inconsistent split before dispatch,
+even when diagnostics are disabled. A byte tensor with the same shape and
+direction as a pool remains an application tensor.
+
+The following fragment copies one contiguous input into a logical Tensor
+on Core 72. Submit its consumer with `add_input(x)`.
+
+```cpp
+rt_wse_bind_sram(3);
+const uint32_t shape[]{2048};
+auto x = rt_wse_tensor(72, TensorCreateInfo(shape, 1, DataType::UINT8));
+if (rt_is_fatal()) return;
+CoreTaskArgs transfer;
+transfer.add_input(args.tensor(0).ref());
+transfer.add_output(x);
+auto sent = rt_submit_wse_comm_task(transfer);
+```
+
+Use `Tensor::view` on an existing logical root for partial writes. A
+single-Block compute producer can also call `add_output(TensorCreateInfo)`
+and obtain its logical output with `get_ref`. The Host checks the required
+byte ranges and packs each Core separately. A same-address alias publishes a
+dependency, a local copy needs no counter and a remote push contributes
+`rows * row_bytes` on the destination. Byte pitches exclude padding from
+the count. The source PE can execute independent work after submission.
+The graph keeps the source live through destination visibility.
+
+For managed graphs, the Host checks the declared access direction of both
+SRAM and GM arguments. A task can read an `OUT` argument only after earlier
+tasks have written all the bytes it reads. Independent GM views created
+with `rt_global_tensor` still require a valid mapping and access grant.
+
+An unrolled repeat into the same destination slice may set
+`WseCommSpec::previous_round` to the previous transfer's `task_id()`.
+This continues the counter and waits for prior readers. All other remote
+transfers receive separate counters. Use an ordinary tracked view for each
+managed endpoint. Hand-written DMA must own separate counters, release its
+tickets before managed DMA uses the same PE, and finish producing its data
+before the compute kernel returns. A kernel's first DMA submission or
+collective preflight drains that PE's managed tickets. The collective
+requires an idle PE and can use both slots. The owner consumes each
+ticket once through `wait_source`. Compute without DMA can proceed
+while managed requests are outstanding.
+
+The [mixed AllToAllV example](../../../tests/st/wse/host_build_graph/write_notify/progress/kernels/mixed.cpp)
+declares its scratch space as a graph tensor. The planner places the
+64-byte payload and two private counter words inside the same pool as
+the scheduler's independent notification word. A deployment that already
+reserved all remaining SRAM cannot also allocate a separate pool there.
+
+At swimlane level 2 or higher, each remote transfer has a single visibility
+event on the destination Core's Receiver track. Each source DMA engine
+links its final payload write to that event, which then links to the PEs
+that consume the data. In the five-task example, four requests share one
+1024-byte threshold and another request satisfies a 2048-byte threshold.
+Only PEs 2 and 3 run the consumer. Source ticket release is a separate event.
+
+Use `calendar.json` to check bound views and waits. Join the events in
+`wse_events.jsonl` to the DMA swimlane by issuing Core and request ID within
+one dispatch. The simulator records the final counter values in ascending
+address order in `wse_sram.json` after DMA drains. On successful completion,
+WSE matches the native pool locations to the allocations held by this run.
+It writes the pool identities and the reservations present at submission
+in `hbg_layout` before releasing the pools. Application scratch buffers
+appear in `fixed_ranges` alongside other local allocations.
+
 ### Initialize local SRAM before submission
 
 A local L3 `wsesim` Worker running `host_build_graph` can prepare static inputs

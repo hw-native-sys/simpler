@@ -14,6 +14,8 @@
 #include "scheduler/scheduler_graph.h"
 
 namespace wse {
+struct CommArrival;
+struct ManagedDma;
 // Immutable calendar operands. Only the pointed-to words carry inter-PE state.
 struct SyncCondition {
     uint32_t *address;
@@ -32,10 +34,13 @@ struct Work {
     uint32_t block, thread_num;
     uint32_t group_count, pe_rank[PE_PER_CORE];
     SyncCondition block_join;
-    bool started, execute;
+    bool started, execute, joined;
     uint32_t tensor_count, scalar_count;
-    uint64_t tensors_offset, scalars_offset;
+    uint64_t tensors_offset;
+    // A calendar row carries kernel scalars or a Communication record, never both.
+    uint64_t parameters_offset;
 };
+static_assert(sizeof(Work) == 88 && std::is_standard_layout_v<Work> && std::is_trivially_copyable_v<Work>);
 struct PeCalendar {
     uint32_t *rows;
     uint32_t head, size;
@@ -49,6 +54,8 @@ struct CoreControl {
     SramAccess access;
     GlobalContext global;
     TaskRecord *first_control;
+    CommArrival *arrivals;
+    ManagedDma *managed_dma;
 };
 static_assert(std::is_standard_layout_v<TaskRecord> && std::is_trivially_copyable_v<TaskRecord>);
 static_assert(std::is_standard_layout_v<CoreControl> && std::is_trivially_copyable_v<CoreControl>);

@@ -1,4 +1,3 @@
-#include "graph_builder.h"
 /*
  * Copyright (c) PyPTO Contributors.
  * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
@@ -9,7 +8,9 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "graph_builder.h"
 #include "submission.h"
+#include <algorithm>
 #include <set>
 #include <cstring>
 #include <cstdio>
@@ -22,10 +23,14 @@
 #include "host_build_graph/host/graph_submit.h"
 
 namespace {
+WseLaunchState &launch_state(OrchContext *ctx) {
+    return *static_cast<WseLaunchState *>(static_cast<const WseOrchOps *>(ctx->ops)->launch_state);
+}
+
 simpler::hbg::Tensor global_tensor(
     OrchContext *ctx, uint32_t domain_id, uint64_t byte_offset, const uint32_t *shape, uint32_t ndims, DataType dtype
 ) {
-    const auto &state = *static_cast<WseLaunchState *>(static_cast<const WseOrchOps *>(ctx->ops)->launch_state);
+    const auto &state = launch_state(ctx);
     const auto width = get_element_size(dtype);
     if (!shape || !ndims || ndims > MAX_TENSOR_DIMS || !width || byte_offset % width) {
         ctx->orchestrator->report_fatal(
@@ -58,7 +63,7 @@ simpler::hbg::Tensor global_tensor(
 }
 
 uint64_t kernel_sync_address(OrchContext *ctx, uint32_t device, uint64_t byte_offset, uint32_t width) {
-    const auto &state = *static_cast<WseLaunchState *>(static_cast<const WseOrchOps *>(ctx->ops)->launch_state);
+    const auto &state = launch_state(ctx);
     if (active_graph_recording(ctx->orchestrator) || (width != 1 && width != 2 && width != 4 && width != 8) ||
         byte_offset % width) {
         ctx->orchestrator->report_fatal(
@@ -80,7 +85,7 @@ uint64_t kernel_sync_address(OrchContext *ctx, uint32_t device, uint64_t byte_of
 }
 
 void define_group(OrchContext *ctx, uint32_t id, std::vector<wse::GroupEndpoint> members) {
-    auto &state = *static_cast<WseLaunchState *>(static_cast<const WseOrchOps *>(ctx->ops)->launch_state);
+    auto &state = launch_state(ctx);
     try {
         if (active_graph_recording(ctx->orchestrator))
             throw std::invalid_argument("WSE groups cannot be defined during Graph recording");
@@ -102,21 +107,55 @@ void define_group(OrchContext *ctx, uint32_t id, std::vector<wse::GroupEndpoint>
         ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "%s", e.what());
     }
 }
-TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &args, const WseLaunchSpec &launch) {
+
+void require_auto(OrchContext *ctx) {
+    if (active_graph_recording(ctx->orchestrator) || ctx->orchestrator->in_manual_scope())
+        throw std::invalid_argument("managed WSE SRAM requires direct Auto Scope submission");
+}
+
+void bind_sram(OrchContext *ctx, int32_t external_tensors) {
+    try {
+        require_auto(ctx);
+        if (ctx->orchestrator->task_allocator.active_count())
+            throw std::invalid_argument("bind WSE SRAM pools before submitting tasks");
+        launch_state(ctx).sram.bind(external_tensors);
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "WSE SRAM binding rejected: %s\n", e.what());
+        ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "%s", e.what());
+    }
+}
+
+simpler::hbg::Tensor create_tensor(OrchContext *ctx, uint32_t core, const TensorCreateInfo &info) {
+    try {
+        require_auto(ctx);
+        return launch_state(ctx).sram.create(core, info);
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "WSE Tensor on Core %u rejected: %s\n", core, e.what());
+        ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "%s", e.what());
+        return {};
+    }
+}
+
+TaskOutputTensors submit_impl(
+    OrchContext *ctx, int32_t kernel, const CoreTaskArgs &args, const WseLaunchSpec &launch,
+    const WseCommPlan *comm = nullptr
+) {
     auto &orch = *ctx->orchestrator;
-    auto &state = *static_cast<WseLaunchState *>(static_cast<const WseOrchOps *>(ctx->ops)->launch_state);
+    auto &state = launch_state(ctx);
     if (orch.is_fatal()) return {};
     try {
         const int32_t count = args.launch_spec.block_num();
-        if (orch.total_cluster_count <= 0 || kernel < 0 || args.has_error() || count <= 0 || launch.thread_num < 1 ||
-            launch.thread_num > WSE_PE_PER_CORE ||
-            (!launch.block_args.empty() && launch.block_args.size() != static_cast<size_t>(count)))
+        const bool per_block = !launch.block_args.empty();
+        const bool managed = state.sram.active();
+        if (orch.total_cluster_count <= 0 || (!comm && kernel < 0) || args.has_error() || count <= 0 ||
+            launch.thread_num < 1 || launch.thread_num > WSE_PE_PER_CORE ||
+            (per_block && launch.block_args.size() != static_cast<size_t>(count)))
             throw std::invalid_argument("invalid WSE Block count, Thread count or launch table length");
         if (launch.placement.size() != static_cast<size_t>(count))
             throw std::invalid_argument("WSE SS/SPMD requires exactly one explicit Core ID per Block");
         if (count != 1 && args.predicate().op != PredicateOp::NONE)
             throw std::invalid_argument("WSE predicates require a single Block");
-        if (!launch.block_args.empty() && (args.tensor_count() || args.scalar_count()))
+        if (per_block && (args.tensor_count() || args.scalar_count()))
             throw std::invalid_argument("per-Block arguments require an empty common argument list");
         auto *recording = active_graph_recording(&orch);
         const bool sync_start = args.launch_spec.require_sync_start();
@@ -128,6 +167,12 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
         if (recording && !launch.group_ids.empty())
             throw std::invalid_argument("WSE group launches cannot be recorded in a Graph");
         WseKernelLaunch captured;
+        if (comm) captured.comm = *comm;
+        if (managed) {
+            require_auto(ctx);
+            if (args.predicate().op != PredicateOp::NONE || args.allow_early_resolve())
+                throw std::invalid_argument("managed WSE graphs require unconditional tasks with ordinary completion");
+        }
         if (!launch.group_ids.empty()) {
             std::lock_guard lock(state.launches_mutex);
             std::set<uint32_t> ids;
@@ -141,14 +186,22 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
         if (!captured.groups.empty() && args.predicate().op != PredicateOp::NONE)
             throw std::invalid_argument("WSE group launches cannot be predicated");
         captured.blocks.resize(count);
-        size_t tensor_count = 0;
+        // A common argument list contributes a single access set across all Blocks.
+        const auto *first = per_block ? launch.block_args.front() : &args;
+        if (!first || first->has_error()) throw std::invalid_argument("invalid WSE Block arguments");
+        const size_t tensor_count = static_cast<size_t>(first->tensor_count()) * (per_block ? count : 1);
+        auto tensors = std::make_unique<TensorRef[]>(tensor_count);
+        std::vector<TensorArgType> tags;
+        tags.reserve(tensor_count);
+        std::vector<TaskId> deps;
+        for (uint32_t i = 0; i < args.explicit_dep_count(); ++i)
+            deps.push_back(args.explicit_dep(i));
         for (int32_t b = 0; b < count; ++b) {
-            const auto *input = launch.block_args.empty() ? &args : launch.block_args[b];
+            const bool collect_accesses = per_block || b == 0;
+            const auto *input = per_block ? launch.block_args[b] : &args;
             if (!input || input->has_error()) throw std::invalid_argument("invalid WSE Block arguments");
-            if (!launch.block_args.empty() &&
-                (input->explicit_dep_count() || input->predicate().op != PredicateOp::NONE))
+            if (per_block && (input->explicit_dep_count() || input->predicate().op != PredicateOp::NONE))
                 throw std::invalid_argument("dependencies and predicate belong to the Kernel invocation");
-            const auto *first = launch.block_args.empty() ? &args : launch.block_args.front();
             if (input->tensor_count() != first->tensor_count() || input->scalar_count() != first->scalar_count())
                 throw std::invalid_argument("WSE Blocks must use the same Kernel argument signature");
             auto &block = captured.blocks[b];
@@ -179,8 +232,6 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
             block.plan.tensor_count = input->tensor_count();
             block.plan.scalar_count = input->scalar_count();
             block.tensors.resize(input->tensor_count());
-            block.directions.reserve(input->tensor_count());
-            tensor_count += input->tensor_count();
             for (int32_t i = 0; i < input->tensor_count(); ++i) {
                 if (input->tag(i) == TensorArgType::OUTPUT)
                     throw std::invalid_argument("WSE Block arguments require preallocated SRAM Tensor views");
@@ -196,7 +247,11 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
                             throw std::invalid_argument("WSE Block cannot write a read-only GM grant");
                     }
                 block.tensors[i].copy(tensor);
-                block.directions.push_back(input->tag(i));
+                if (collect_accesses) {
+                    // AutoSram tracks exact ranges, including holes in pitched DMA.
+                    tensors[tags.size()] = &tensor;
+                    tags.push_back(managed && !tensor.manual_dep ? TensorArgType::NO_DEP : input->tag(i));
+                }
                 if (recording) {
                     if (!graph_classify_tensor(*recording, recording->task_count, tensor))
                         throw std::invalid_argument("WSE Block Tensor is outside the Graph boundary");
@@ -212,6 +267,8 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
                     }
                 }
             }
+            if (managed && collect_accesses)
+                state.sram.track_block(*input, captured.comm, orch.task_allocator.active_count(), b, deps);
             block.scalars.resize(input->scalar_count());
             input->pack_scalars(block.scalars.data());
             block.scalar_parameters.assign(input->scalar_count(), -1);
@@ -229,23 +286,13 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
                 }
             }
         }
-        // A common argument list has one access set regardless of the number of Blocks.
-        // Per-Block argument lists still contribute every independently bound view.
-        if (launch.block_args.empty()) tensor_count = args.tensor_count();
-        auto tensors = std::make_unique<TensorRef[]>(tensor_count);
-        std::vector<TensorArgType> tags;
-        tags.reserve(tensor_count);
-        size_t cursor = 0;
-        for (int32_t b = 0; b < (launch.block_args.empty() ? 1 : count); ++b) {
-            const auto &input = launch.block_args.empty() ? args : *launch.block_args[b];
-            for (int32_t i = 0; i < input.tensor_count(); ++i) {
-                tensors[cursor++] = &input.tensor(i).ref();
-                tags.push_back(input.tag(i));
-            }
+        if (managed) {
+            std::sort(deps.begin(), deps.end());
+            deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
         }
         const DepInputs dependencies{
-            static_cast<int32_t>(tensor_count), tensors.get(), tags.data(),
-            static_cast<int32_t>(args.explicit_dep_count()), args.explicit_deps_data()
+            static_cast<int32_t>(tensor_count), tensors.get(), tags.data(), static_cast<int32_t>(deps.size()),
+            deps.data()
         };
         const auto result = wse::submit_placed_task(&orch, kernel, args, dependencies);
         if (orch.is_fatal() || !result.task_id().is_valid() || (recording && recording->unsupported)) return result;
@@ -254,8 +301,83 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
         dest.emplace(result.task_id().local_id(), std::move(captured));
         return result;
     } catch (const std::exception &error) {
-        std::fprintf(stderr, "WSE launch rejected: %s\n", error.what());
+        std::fprintf(
+            stderr, "WSE task %d rejected: %s\n", static_cast<int>(orch.task_allocator.active_count()), error.what()
+        );
         orch.report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "%s", error.what());
+        return {};
+    }
+}
+
+TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &args, const WseLaunchSpec &launch) {
+    const auto *end = args.tag_data() + args.tensor_count();
+    if (std::find(args.tag_data(), end, TensorArgType::OUTPUT) == end) return submit_impl(ctx, kernel, args, launch);
+    auto &state = launch_state(ctx);
+    if (!state.sram.active() || args.has_error() || launch.placement.size() != 1 || !launch.block_args.empty()) {
+        ctx->orchestrator->report_fatal(
+            SIMPLER_ERROR_INVALID_ARGS, __func__,
+            "implicit SRAM output requires one placed Block and a pool; use rt_wse_tensor for shared outputs"
+        );
+        return {};
+    }
+    // Lower the single-owner creation shorthand to the same logical roots as explicit views.
+    CoreTaskArgs converted;
+    converted.launch_spec = args.launch_spec;
+    std::vector<simpler::hbg::Tensor> roots(args.tensor_count());
+    for (int i = 0; i < args.tensor_count(); ++i) {
+        switch (args.tag(i)) {
+        case TensorArgType::OUTPUT:
+            roots[i] = create_tensor(ctx, launch.placement[0].core_id, args.tensor(i).create_info());
+            if (ctx->orchestrator->is_fatal()) return {};
+            converted.add_output(roots[i]);
+            break;
+        case TensorArgType::OUTPUT_EXISTING:
+            converted.add_output(args.tensor(i).ref());
+            break;
+        case TensorArgType::INPUT:
+            converted.add_input(args.tensor(i).ref());
+            break;
+        case TensorArgType::INOUT:
+            converted.add_inout(args.tensor(i).ref());
+            break;
+        case TensorArgType::NO_DEP:
+            converted.add_no_dep(args.tensor(i).ref());
+            break;
+        }
+    }
+    for (int i = 0; i < args.scalar_count(); ++i)
+        converted.add_scalar(args.scalar(i));
+    converted.set_dependencies(args.explicit_deps_data(), args.explicit_dep_count());
+    converted.set_predicate(args.predicate());
+    converted.set_allow_early_resolve(args.allow_early_resolve());
+    if (args.task_timing_slot() >= 0) converted.set_task_timing_slot(args.task_timing_slot());
+    auto result = submit_impl(ctx, kernel, converted, launch);
+    if (!ctx->orchestrator->is_fatal() && result.task_id().is_valid()) {
+        const auto id = result.task_id().local_id();
+        // Forwarded scalar handles carry values and origins. Retain the original types and dump selection.
+        wse::copy_dump_metadata(ctx->orchestrator->sm_header->tasks.storage_at(id).payload.dump_metadata, args);
+        const auto &block = state.launches.ordinary.at(id).blocks.front();
+        for (int i = 0; i < args.tensor_count(); ++i)
+            if (args.tag(i) == TensorArgType::OUTPUT) result.materialize_output(block.tensors[i]);
+    }
+    return result;
+}
+
+TaskOutputTensors submit_comm(OrchContext *ctx, const CoreTaskArgs &args, const WseCommSpec &spec) {
+    try {
+        require_auto(ctx);
+        auto &state = launch_state(ctx);
+        const auto [source, comm] = state.sram.communication(args, spec, state.launches);
+        WseLaunchSpec placement;
+        placement.placement.emplace_back(source, std::vector<uint32_t>{spec.pe});
+        return submit_impl(ctx, INVALID_KERNEL_ID, args, placement, &comm);
+    } catch (const std::exception &e) {
+        std::fprintf(
+            stderr, "WSE communication task %d rejected (rows=%llu width=%llu): %s\n",
+            static_cast<int>(ctx->orchestrator->task_allocator.active_count()),
+            static_cast<unsigned long long>(spec.rows), static_cast<unsigned long long>(spec.row_bytes), e.what()
+        );
+        ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "%s", e.what());
         return {};
     }
 }
@@ -268,6 +390,9 @@ void wse::bind_ops(OrchContext *ctx, WseOrchOps &ops, WseLaunchState &state) {
     ops.kernel_sync_address = kernel_sync_address;
     ops.define_group = define_group;
     ops.submit_wse = submit;
+    ops.submit_comm = submit_comm;
+    ops.bind_sram = bind_sram;
+    ops.tensor = create_tensor;
     ops.launch_state = &state;
     ctx->ops = &ops;
 }

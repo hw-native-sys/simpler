@@ -28,6 +28,7 @@ struct DmaTraceEntry {
     DmaEvent event;
     DmaTransfer transfer;
     uint64_t src_offset, dst_offset, completion_address, timestamp_ns;
+    uint64_t last_write_ns{};
 };
 // Observers handle their own capture failures and must not throw from either thread.
 using DmaObserver = std::function<void(const DmaTraceEntry &)>;

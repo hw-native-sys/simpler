@@ -611,11 +611,7 @@ TaskOutputTensors wse::graph_record_submit_with_dependencies(
     // contributes to the Graph is overwritten with a placeholder at build time.
     recording.scalars.resize(recording.scalars.size() + static_cast<size_t>(task.scalar_count));
     args.pack_scalars(recording.scalars.data() + task.scalar_offset);
-#if SIMPLER_DFX
-    task.dump_metadata.dump_arg_mask = args.dump_arg_mask();
-    task.dump_metadata.dump_arg_flags = args.dump_arg_index_ambiguous_mask();
-    memcpy(task.dump_metadata.scalar_dtypes, args.scalar_dtypes(), args.scalar_count() * sizeof(uint8_t));
-#endif
+    copy_dump_metadata(task.dump_metadata, args);
 
     // Classify each scalar's source: a slot holding its own value is static Graph
     // data, while an inherited slot names a boundary parameter refreshed on every replay.

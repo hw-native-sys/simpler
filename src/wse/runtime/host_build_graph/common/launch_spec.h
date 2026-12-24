@@ -34,6 +34,21 @@ struct WseLaunchSpec {
     std::vector<uint32_t> group_ids;
 };
 
+enum class WseCommMethod : uint32_t { AUTO, LOCAL_COPY, WRITE_WITH_NOTIFY };
+
+// Byte strides between successive rows. A zero width selects the entire contiguous view.
+struct WseCommSpec {
+    uint64_t rows{1}, row_bytes{0}, src_pitch{0}, dst_pitch{0};
+    WseCommMethod method{WseCommMethod::AUTO};
+    uint32_t pe{0};
+    // Explicitly continue a transfer into the same slot in this unrolled HBG.
+    TaskId previous_round{TaskId::invalid()};
+};
+
+// Bump for changes to the WSE callbacks or their argument layouts, even at unchanged size.
+inline constexpr uint32_t WSE_ORCH_ABI_VERSION = 2;
+using WseOrchCheckAbi = bool (*)(uint32_t version, uint32_t bytes);
+
 struct WseOrchOps : OrchOps {
     uint32_t device_id;
     void *launch_state;
@@ -42,4 +57,7 @@ struct WseOrchOps : OrchOps {
     TaskOutputTensors (*submit_wse)(OrchContext *, int32_t, const CoreTaskArgs &, const WseLaunchSpec &);
     simpler::hbg::Tensor (*global_tensor)(OrchContext *, uint32_t, uint64_t, const uint32_t *, uint32_t, DataType);
     const std::vector<wse::SramAllocation> *sram{};  // Borrowed for the Host orchestration call.
+    void (*bind_sram)(OrchContext *, int32_t);
+    simpler::hbg::Tensor (*tensor)(OrchContext *, uint32_t, const TensorCreateInfo &);
+    TaskOutputTensors (*submit_comm)(OrchContext *, const CoreTaskArgs &, const WseCommSpec &);
 };

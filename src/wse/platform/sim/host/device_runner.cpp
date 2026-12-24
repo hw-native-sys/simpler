@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include "calendar_sync_records.h"
 #include "host_build_graph/host/calendar_sync_layout.h"
+#include "host_build_graph/tensor.h"
 #include "swimlane_records.h"
 #include "cpu_sim_context.h"
 #include "host/raii_scope_guard.h"
@@ -22,6 +23,7 @@
 #include "host_log.h"
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
@@ -90,9 +92,24 @@ bool write_calendar(
                 out << ",\"sync_waits\":[";
                 const auto &node = nodes[row.task];
                 const auto *waits = reinterpret_cast<const uint32_t *>(base + node.waits_offset);
+                bool first_sync = true;
                 for (uint32_t j = 0; j < node.wait_count; ++j) {
-                    if (j) out << ',';
+                    if (descriptor.communication(nodes[waits[j]]).kind == WseCommKind::WRITE_WITH_NOTIFY) continue;
+                    if (!completions[waits[j]]) return false;
+                    if (!first_sync) out << ',';
+                    first_sync = false;
                     wse::write_sync_word(out, *completions[waits[j]]);
+                }
+                bool first_arrival = true;
+                for (uint32_t j = 0; j < node.wait_count; ++j) {
+                    const auto &producer = descriptor.communication(nodes[waits[j]]);
+                    if (producer.kind != WseCommKind::WRITE_WITH_NOTIFY) continue;
+                    if (first_arrival) out << "],\"arrival_waits\":[";
+                    else out << ',';
+                    first_arrival = false;
+                    out << "{\"task\":" << waits[j] << ",\"core\":" << producer.dst_core
+                        << ",\"counter\":" << producer.transfer.notify_address << ",\"target\":" << producer.target
+                        << ",\"bytes\":" << producer.transfer.rows * producer.transfer.row_bytes << "}";
                 }
                 out << "],\"sync_start\":" << (node.sync_start ? "true" : "false") << "}";
             }
@@ -104,6 +121,49 @@ bool write_calendar(
     for (uint64_t task = 0; task < descriptor.graph.task_count; ++task) {
         if (task) out << ",";
         write_waits(task);
+    }
+    if (descriptor.pool_count) {
+        out << "],\"bindings\":[";
+        for (uint64_t ref = 0; ref < descriptor.graph.task_count; ++ref) {
+            const auto &node = nodes[ref];
+            const char *kind = node.comm_index ? "communication" : node.entry ? "compute" : "control";
+            out << (ref ? "," : "") << "{\"task\":" << ref << ",\"kind\":\"" << kind << "\",\"blocks\":[";
+            const auto *blocks = reinterpret_cast<const WseBlockPlan *>(base + node.block_plans_offset);
+            for (uint32_t b = 0; b < node.block_plan_count; ++b) {
+                const auto &block = blocks[b];
+                out << (b ? "," : "") << "{\"core\":" << block.core_id << ",\"views\":[";
+                const auto *views = reinterpret_cast<const simpler::hbg::Tensor *>(base + block.tensors_offset);
+                for (uint32_t i = 0; i < block.tensor_count; ++i) {
+                    const auto &v = views[i];
+                    const auto width = get_element_size(v.dtype);
+                    out << (i ? "," : "") << "{\"base\":" << v.buffer.addr << ",\"offset\":" << v.start_offset * width
+                        << ",\"span\":" << v.extent_elem() * width << ",\"bytes\":" << v.nbytes()
+                        << ",\"version\":" << v.version << "}";
+                }
+                out << "]}";
+            }
+            out << "]}";
+        }
+    }
+    out << "],\"transfers\":[";
+    bool first_transfer = true;
+    for (uint64_t ref = 0; ref < descriptor.graph.task_count; ++ref) {
+        const auto &node = nodes[ref];
+        if (!node.comm_index) continue;
+        const auto &comm = descriptor.communication(node);
+        if (!first_transfer) out << ',';
+        first_transfer = false;
+        const auto &t = comm.transfer;
+        const auto *block = reinterpret_cast<const WseBlockPlan *>(base + node.block_plans_offset);
+        const char *kind = comm.kind == WseCommKind::ALIAS      ? "alias" :
+                           comm.kind == WseCommKind::LOCAL_COPY ? "local_copy" :
+                                                                  "write_with_notify";
+        out << "{\"task\":" << ref << ",\"kind\":\"" << kind << "\",\"src_core\":" << block->core_id
+            << ",\"pe\":" << block->thread_pes[0] << ",\"dst_core\":" << comm.dst_core << ",\"src\":" << t.src
+            << ",\"dst\":" << t.dst << ",\"rows\":" << t.rows << ",\"row_bytes\":" << t.row_bytes
+            << ",\"src_pitch\":" << t.src_stride_bytes << ",\"dst_pitch\":" << t.dst_stride_bytes
+            << ",\"counter\":" << t.notify_address << ",\"generation\":" << comm.generation
+            << ",\"target\":" << comm.target << "}";
     }
     out << "],\"groups\":[";
     const auto *groups = reinterpret_cast<const WseGroupPlan *>(base + descriptor.groups_offset);
@@ -356,6 +416,7 @@ int DeviceRunner::ensure_binaries_loaded() {
         reinterpret_cast<decltype(create_run_)>(dlsym(aicore_so_handle_, "wse_create_run_with_gm_windows_v3"));
     destroy_run_ = reinterpret_cast<decltype(destroy_run_)>(dlsym(aicore_so_handle_, "wse_destroy_run"));
     cancel_run_ = reinterpret_cast<decltype(cancel_run_)>(dlsym(aicore_so_handle_, "wse_cancel_run"));
+    dma_visible_ = reinterpret_cast<decltype(dma_visible_)>(dlsym(aicore_so_handle_, "wse_dma_visible"));
     execute_pe_ = reinterpret_cast<decltype(execute_pe_)>(dlsym(aicore_so_handle_, "wse_execute_pe"));
     run_events_ = reinterpret_cast<decltype(run_events_)>(dlsym(aicore_so_handle_, "wse_run_events"));
     completed_tasks_ = reinterpret_cast<decltype(completed_tasks_)>(dlsym(aicore_so_handle_, "wse_completed_tasks"));
@@ -363,8 +424,8 @@ int DeviceRunner::ensure_binaries_loaded() {
     memory_sections_ = reinterpret_cast<decltype(memory_sections_)>(dlsym(aicore_so_handle_, "wse_memory_sections"));
     sync_records_ = reinterpret_cast<decltype(sync_records_)>(dlsym(aicore_so_handle_, "wse_sync_records"));
     control_address_ = reinterpret_cast<decltype(control_address_)>(dlsym(aicore_so_handle_, "wse_control_address"));
-    if (!create_run_ || !destroy_run_ || !cancel_run_ || !execute_pe_ || !run_events_ || !completed_tasks_ ||
-        !runtime_used_ || !memory_sections_ || !control_address_ || !sync_records_) {
+    if (!create_run_ || !destroy_run_ || !cancel_run_ || !dma_visible_ || !execute_pe_ || !run_events_ ||
+        !completed_tasks_ || !runtime_used_ || !memory_sections_ || !control_address_ || !sync_records_) {
         LOG_ERROR("Incompatible WSE PE runtime. Rebuild executor and kernels for port ABI v3");
         unload_executor();
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -443,9 +504,15 @@ int DeviceRunner::prepare_execution(
     const char *memory = std::getenv("SIMPLER_WSE_CAPTURE_MEMORY");
     const bool capture_memory =
         std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID") && (!memory || std::string_view(memory) != "0");
-    if (run->dma_trace.swimlane || capture_memory)
-        observer = [&trace = run->dma_trace](const wse::DmaTraceEntry &entry) {
-            trace.observe(entry);
+    const bool capture = run->dma_trace.swimlane || capture_memory;
+    if (descriptor->pool_count || capture)
+        observer = [visible = descriptor->pool_count ? dma_visible_ : nullptr, state = run->state, capture,
+                    &trace = run->dma_trace](const wse::DmaTraceEntry &entry) {
+            // Complete is delivered outside the engine lock. The receiver must
+            // progress even when every PE on its Core is inside a kernel.
+            if (visible && entry.phase == wse::DmaPhase::Complete && entry.transfer.notify_address)
+                visible(state, entry.dst_core);
+            if (capture) trace.observe(entry);
         };
     uint64_t section_count = 0;
     const auto *sections = memory_sections_(run->state, &section_count);
@@ -570,21 +637,35 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         if (!write_calendar(config.output_prefix, *descriptor, pe_start_ns, sync_words, sync_word_count))
             return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
         std::ofstream trace(std::filesystem::path(config.output_prefix) / "wse_events.jsonl");
-        trace << "{\"pe_start_ns\":" << pe_start_ns << ",\"expected_tasks\":" << active_run_->expected
+        const auto &identity = active.prepared->identity;
+        const auto *nodes = reinterpret_cast<const WseNodePlan *>(descriptor->nodes_address);
+        trace << "{\"dispatch_id\":" << identity.dispatch_id << ",\"slot\":" << identity.pipeline_slot
+              << ",\"run_generation\":" << identity.generation << ",\"pe_start_ns\":" << pe_start_ns
+              << ",\"expected_tasks\":" << active_run_->expected
               << ",\"core_count\":" << active.prepared->num_aicore / WSE_PE_PER_CORE;
         if (config.enable_chip_swimlane) trace << ",\"clock\":\"CLOCK_MONOTONIC\",\"timestamp_unit\":\"ns\"";
         trace << "}\n";
-        for (size_t stream = 0; stream <= active_run_->threads.size(); ++stream) {
+        for (size_t stream = 0; stream <= active_run_->threads.size() + 1; ++stream) {
             const bool host = stream == active_run_->threads.size();
+            const bool receiver = stream > active_run_->threads.size();
             uint64_t count = 0;
-            const auto *events = run_events_(active_run_->state, host ? UINT32_MAX : stream, &count);
+            const auto source = receiver ? WSE_RECEIVER_STREAM : (host ? UINT32_MAX : stream);
+            const auto *events = run_events_(active_run_->state, source, &count);
             for (uint64_t i = 0; i < count; ++i) {
                 const auto &e = events[i];
                 trace << "{\"seq\":" << e.sequence << ",\"kind\":" << static_cast<uint32_t>(e.kind)
                       << ",\"core\":" << (host ? "null" : std::to_string(e.core))
-                      << ",\"pe\":" << (host ? "null" : std::to_string(e.pe))
-                      << (host ? ",\"source\":\"host_prepare\"" : "") << ",\"task\":" << e.task
-                      << ",\"block\":" << e.block << ",\"value\":" << e.value;
+                      << ",\"pe\":" << (host || receiver ? "null" : std::to_string(e.pe))
+                      << (host ? ",\"source\":\"host_prepare\"" : "") << (receiver ? ",\"source\":\"receiver\"" : "")
+                      << ",\"task\":" << e.task << ",\"block\":" << e.block << ",\"value\":" << e.value;
+                if (e.kind == WseEventKind::COMM_SUBMITTED || e.kind == WseEventKind::COMM_RELEASED ||
+                    e.kind == WseEventKind::COMM_ARRIVED) {
+                    const auto &comm = descriptor->communication(nodes[e.task]);
+                    trace << ",\"transfer_id\":" << e.task << ",\"generation\":" << comm.generation
+                          << ",\"target\":" << comm.target;
+                    if (e.kind != WseEventKind::COMM_ARRIVED)
+                        trace << ",\"segment\":" << e.block << ",\"request_id\":" << e.value;
+                }
                 if (e.monotonic_ns) trace << ",\"monotonic_ns\":" << e.monotonic_ns;
                 trace << "}\n";
             }
@@ -597,12 +678,57 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         for (size_t i = 0; i < effective.size(); ++i)
             memory << (i ? "," : "") << effective[i];
         memory << "],\"cores\":[";
+        const auto regions = sram_.regions();
+        if (regions.size() < sram_.core_count()) return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
         for (uint32_t core = 0; core < sram_.core_count(); ++core) {
             const auto info = sram_.info(core);
             memory << (core ? "," : "") << "{\"owner\":" << core << ",\"base\":" << info[0]
                    << ",\"capacity\":" << info[1] << ",\"reserve\":" << info[2] << ",\"application_used\":" << info[3]
-                   << ",\"runtime_base\":" << sram_.regions()[core].runtime_base << ",\"runtime_used\":" << info[6]
+                   << ",\"runtime_base\":" << regions[core].runtime_base << ",\"runtime_used\":" << info[6]
                    << ",\"control_address\":" << control_address_(active_run_->state, core) << "}";
+        }
+        const auto *pools = reinterpret_cast<const WsePoolPlan *>(
+            reinterpret_cast<const std::byte *>(descriptor) + descriptor->pool_offset
+        );
+        memory << "],\"hbg_pools\":[";
+        for (uint64_t i = 0; i < descriptor->pool_count; ++i) {
+            const auto &p = pools[i];
+            // All DMA engines have drained. Capture the words before the run returns its pool.
+            if (p.core >= sram_.core_count() || p.counter_bytes > p.bytes || p.counter_bytes % sizeof(uint32_t))
+                return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
+            const auto &region = regions[p.core];
+            if (p.base < region.base || p.base > region.runtime_base || p.bytes > region.runtime_base - p.base)
+                return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
+            memory << (i ? "," : "") << "{\"core\":" << p.core << ",\"base\":" << p.base << ",\"bytes\":" << p.bytes
+                   << ",\"counter_bytes\":" << p.counter_bytes << ",\"counter_values\":[";
+            const auto start = p.base + p.bytes - p.counter_bytes;
+            for (uint64_t j = 0; j < p.counter_bytes; j += sizeof(uint32_t)) {
+                uint32_t value;
+                std::memcpy(&value, reinterpret_cast<const void *>(start + j), sizeof(value));
+                memory << (j ? "," : "") << value;
+            }
+            memory << "]}";
+        }
+        const auto *storage = reinterpret_cast<const WseStoragePlan *>(
+            reinterpret_cast<const std::byte *>(descriptor) + descriptor->storage_offset
+        );
+        memory << "],\"intermediates\":[";
+        for (uint64_t i = 0; i < descriptor->storage_count; ++i) {
+            const auto &v = storage[i];
+            memory << (i ? "," : "") << "{\"storage_id\":" << v.id << ",\"core\":" << v.core
+                   << ",\"address\":" << v.address << ",\"offset\":" << v.offset << ",\"bytes\":" << v.bytes
+                   << ",\"reserved\":" << v.reserved << ",\"peak\":" << v.peak << ",\"first_task\":" << v.first_task
+                   << ",\"last_task\":" << v.last_task << ",\"version\":" << v.version << ",\"reused_from\":[";
+            bool first_alias = true;
+            for (uint64_t j = 0; j < descriptor->storage_count; ++j) {
+                const auto &other = storage[j];
+                if (other.core != v.core || other.last_task >= v.first_task ||
+                    other.offset + other.reserved <= v.offset || v.offset + v.reserved <= other.offset)
+                    continue;
+                memory << (first_alias ? "" : ",") << other.id;
+                first_alias = false;
+            }
+            memory << "]}";
         }
         memory << "],\"sram_domain_windows\":[";
         bool first_sram = true;
@@ -679,6 +805,7 @@ void DeviceRunner::unload_executor() {
     create_run_ = nullptr;
     destroy_run_ = nullptr;
     cancel_run_ = nullptr;
+    dma_visible_ = nullptr;
     execute_pe_ = nullptr;
     run_events_ = nullptr;
     completed_tasks_ = nullptr;

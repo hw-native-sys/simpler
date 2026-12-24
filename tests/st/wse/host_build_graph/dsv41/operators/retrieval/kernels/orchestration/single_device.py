@@ -19,7 +19,7 @@ from .....common.c1_cache import bind_index_cache, bind_main_cache, cache_output
 from .....common.host_binding import encode_bf16
 from .....common.index_scan_inputs import CAND_POOL, SELECTION, scan_context, scan_page_slice
 from .....common.tensor_transfer import Endpoint
-from .....common.topology import CORES, LI_GROUPS
+from .....common.topology import CORES, DEFAULT_CORE_IDS, LI_GROUPS
 from .cache import plan_cache
 from .deploy import RetrievalMode, _scan_blocks
 from .device_layout import (
@@ -32,9 +32,6 @@ from .device_layout import (
     summary_offset,
     workspace_bytes,
 )
-
-# Each pair of tokens occupies 30 physical Cores in the same 36-Core synchronization region.
-DEFAULT_CORE_IDS = tuple(36 * (owner // 30) + owner % 30 for owner in range(CORES))
 
 
 @dataclass

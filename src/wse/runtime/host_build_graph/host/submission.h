@@ -15,11 +15,11 @@
 #include "../common/launch_spec.h"
 #include "host_build_graph/host/orchestrator.h"
 #include "launch.h"
+#include "auto_sram.h"
 
 struct WseBlockArguments {
     WseBlockPlan plan{};
     std::vector<simpler::hbg::Tensor> tensors;
-    std::vector<TensorArgType> directions;
     std::vector<uint64_t> scalars;
     std::vector<int32_t> scalar_parameters;
 };
@@ -28,10 +28,13 @@ struct WseGroupDefinition {
     std::vector<wse::GroupEndpoint> members;
 };
 struct WseKernelLaunch {
+    WseCommPlan comm{};
     std::vector<uint32_t> groups;
     std::vector<WseBlockArguments> blocks;
 };
 struct WseLaunchRecords {
+    std::vector<WsePoolPlan> pools;
+    std::vector<WseStoragePlan> storage;
     std::vector<WseGroupDefinition> groups;
     std::unordered_map<uint32_t, uint32_t> current_groups;
     std::unordered_map<uint32_t, WseKernelLaunch> ordinary;
@@ -40,16 +43,19 @@ struct WseLaunchRecords {
 struct WseLaunchState {
     explicit WseLaunchState(
         const std::vector<wse::GlobalMemoryWindow> &windows, const std::vector<wse::KernelSyncWindow> &sync,
-        uint32_t device
+        const std::vector<wse::SramAllocation> &local_windows, uint32_t device, const ChipTaskArgs &boundary,
+        const ArgDirection *signature, int sig_count, int32_t pool_count
     ) :
         global_windows(windows),
         sync_windows(sync),
-        device_id(device) {}
+        device_id(device),
+        sram(local_windows, device, boundary, signature, sig_count, pool_count) {}
     const std::vector<wse::GlobalMemoryWindow> &global_windows;
     const std::vector<wse::KernelSyncWindow> &sync_windows;
     uint32_t device_id;
     std::mutex launches_mutex;
     WseLaunchRecords launches;
+    wse::AutoSram sram;
 };
 
 namespace wse {
