@@ -29,6 +29,11 @@ def test_a6_rejects_unsupported_diagnostics_before_bind(caller_probe, tmp_path):
     subprocess.run([caller_probe, "--a6-caller-diagnostics"], cwd=tmp_path, check=True, timeout=30)
 
 
+@pytest.mark.parametrize("scenario", ["program-output", "output-copy-error"])
+def test_a6_program_output_transfer(caller_probe, tmp_path, scenario):
+    subprocess.run([caller_probe, "--observer", scenario, "5"], cwd=tmp_path, check=True, timeout=30)
+
+
 @pytest.mark.parametrize(("override", "expected"), [(None, 4), ("1", 1), ("99", 4)])
 def test_a6_pmu_event_selection(caller_probe, tmp_path, monkeypatch, override, expected):
     if override is None:

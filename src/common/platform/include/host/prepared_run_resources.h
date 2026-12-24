@@ -233,9 +233,9 @@ public:
         shared_resources_ = std::move(resources);
     }
 
-    // The staging lease survives as long as any use or external owner can
-    // reach this preparation. The block uses this explicit count for growth
-    // and retirement.
+    // Program execution can return staging once its bindings are released,
+    // even while the result awaits observation. A retained caller preparation
+    // keeps its lease through its last use, including graph replay.
     void hold_temporary(std::shared_ptr<TemporaryStorage> storage) {
         temporary_ = std::move(storage);
         if (temporary_) {
@@ -303,9 +303,6 @@ public:
         case WorkspaceManager::RunFact::NoDeviceSubmission:
             not_submitted_ = true;
             break;
-        case WorkspaceManager::RunFact::CopybackReturned:
-            copyback_ended_ = true;
-            break;
         case WorkspaceManager::RunFact::BindingsReleased:
             bindings_ended_ = true;
             break;
@@ -319,7 +316,7 @@ public:
     void note_waits_consumed() { waits_ended_ = true; }
     bool obligations_ended() const {
         const bool unused = not_submitted_ && !launched_;
-        return host_ended_ && copyback_ended_ && bindings_ended_ && (unused || (device_ended_ && waits_ended_));
+        return host_ended_ && bindings_ended_ && (unused || (device_ended_ && waits_ended_));
     }
     bool host_ended() const { return host_ended_; }
 
@@ -329,7 +326,6 @@ private:
     bool not_submitted_{false};
     bool device_ended_{false};
     bool waits_ended_{false};
-    bool copyback_ended_{false};
     bool bindings_ended_{false};
     bool host_ended_{false};
 };

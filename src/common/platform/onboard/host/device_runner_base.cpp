@@ -24,6 +24,7 @@
 #include "device_runner_base.h"
 
 #include "run_resource_arena.h"
+#include "utils/retained_temp_bump.h"
 
 #include <runtime/rt.h>
 #include <acl/acl.h>
@@ -365,16 +366,16 @@ DeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepared, 
     if (outcome.prepared == nullptr) return outcome;
 
     std::unique_ptr<ActiveExecution> active;
-    try {
-        active = std::make_unique<ActiveExecution>(nullptr, LaunchProgress::NotStarted);
-    } catch (...) {
-        outcome.rc = PTO_RUNTIME_ERR_INTERNAL;
-        return outcome;
-    }
-
     LaunchTransactionResult transaction;
     try {
-        transaction = launch_execution_impl(*outcome.prepared, std::move(permit));
+        active = std::make_unique<ActiveExecution>(nullptr, LaunchProgress::NotStarted);
+        transaction.rc = reserve_program_outputs(*outcome.prepared);
+    } catch (...) {
+        transaction.rc = PTO_RUNTIME_ERR_INTERNAL;
+    }
+
+    try {
+        if (transaction.rc == 0) transaction = launch_execution_impl(*outcome.prepared, std::move(permit));
     } catch (...) {
         // Backend exceptions carry no proof that the device saw no submission.
         transaction.rc = PTO_RUNTIME_ERR_INTERNAL;
@@ -384,6 +385,8 @@ DeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepared, 
     outcome.progress = transaction.progress;
     outcome.receipt = std::move(transaction.receipt);
     if (transaction.progress == LaunchProgress::NotStarted) {
+        outcome.prepared->output_staging.reset();
+        outcome.prepared->direct_output_copy = false;
         if (!outcome.prepared->diagnostic_window_open) {
             const bool withdrawn = withdraw_unlaunched_collectors_for_run(
                 outcome.prepared->dfx, outcome.prepared->kernel_args.args.dfx_recording_key
@@ -440,7 +443,9 @@ int DeviceRunnerBase::prepare_execution_gate(PreparedExecution &prepared) {
         execution_gates_.insert(gate);
     }
     prepared.execution_gate = gate;
-    rc = gate->initialize();
+    rc = gate->initialize([this](void **ptr, size_t bytes) {
+        return allocate_required_pinned_host(ptr, bytes, aclrtMallocHost);
+    });
     if (rc != 0) {
         if (gate->retire(false) == 0) {
             std::lock_guard<std::mutex> lock(execution_gates_mu_);
@@ -1007,6 +1012,11 @@ static uint32_t bank_for_region(const RegionBanks &banks, std::size_t region_ind
 
 void DeviceRunnerBase::reclaim_after_refusal(uint32_t requesting_slot) {
     workspace_.detach_idle_execution_inputs();
+    detach_idle_staging(requesting_slot);
+    (void)reclaim_workspace_obsolete();
+}
+
+void DeviceRunnerBase::detach_idle_staging(uint32_t requesting_slot) {
     // An outstanding lease may outlive a decrease in the admission limit.
     std::vector<bool> reserved(temporary_storage_.size());
     {
@@ -1024,7 +1034,6 @@ void DeviceRunnerBase::reclaim_after_refusal(uint32_t requesting_slot) {
             return true;
         });
     }
-    (void)reclaim_workspace_obsolete();
 }
 
 int DeviceRunnerBase::claim_growth_permission(uint32_t pipeline_slot, AutoAdmissionState::Phase phase) {
@@ -1474,6 +1483,9 @@ int DeviceRunnerBase::grow_staging(
         const auto result = allocate();
         if (!may_yield_retained || result != GrowthAttempt::Refused) return result;
         may_yield_retained = false;
+        // Fixed grants only reclaim staging for a staging request. An earlier run
+        // may already have returned its slot before its result is observed.
+        if (!auto_admission_.enabled()) detach_idle_staging(pipeline_slot);
         {
             std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
             auto &old = *temporary_storage_[pipeline_slot];
@@ -1783,9 +1795,6 @@ int DeviceRunnerBase::acquire_host_transfer_staging(
         alignment > kMaxPinnedTransferAlignment || (alignment & (alignment - 1)) != 0) {
         return -1;
     }
-    auto free_pinned_host = [](void *ptr) {
-        return static_cast<int>(rtFreeHost(ptr));
-    };
     std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
     auto &slot = host_transfer_staging_[pipeline_slot];
     if (!slot.checked_out || slot.checked_out->exchange(true, std::memory_order_acq_rel)) {
@@ -1797,6 +1806,58 @@ int DeviceRunnerBase::acquire_host_transfer_staging(
             if (flag != nullptr) flag->store(false, std::memory_order_release);
         }
     } rollback{slot.checked_out.get()};
+    const int rc = acquire_transfer_storage_locked(pipeline_slot, bytes, alignment, host_out);
+    if (rc == 0) rollback.flag = nullptr;
+    return rc;
+}
+
+int DeviceRunnerBase::reclaim_idle_transfers_locked(bool &reclaimed) {
+    reclaimed = false;
+    // H2D holds a raw pointer under checked_out. In-flight D2H retains a shared owner.
+    for (auto &slot : host_transfer_staging_) {
+        if (!slot.checked_out || slot.checked_out->load(std::memory_order_acquire)) continue;
+        auto &cache = slot.storage;
+        if (!cache || !cache->is_pinned() || cache.use_count() != 1) continue;
+        // Keep a failed free reachable for teardown, but never reuse that block.
+        if (!reclaimed) {
+            try {
+                retired_pinned_host_storage_.reserve(retired_pinned_host_storage_.size() + 1);
+            } catch (...) {
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
+        }
+        const int rc = cache->release_pinned([](void *ptr) {
+            return static_cast<int>(rtFreeHost(ptr));
+        });
+        if (rc != 0) {
+            retired_pinned_host_storage_.push_back(std::move(cache));
+            return rc;
+        }
+        cache.reset();
+        reclaimed = true;
+    }
+    return 0;
+}
+
+int DeviceRunnerBase::allocate_required_pinned_host(void **ptr, size_t bytes, int (*allocate)(void **, size_t)) {
+    const int rc = allocate(ptr, bytes);
+    if (rc != ACL_ERROR_RT_MEMORY_ALLOCATION || *ptr != nullptr) return rc;
+    bool reclaimed = false;
+    {
+        std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+        const int free_rc = reclaim_idle_transfers_locked(reclaimed);
+        if (free_rc != 0) return free_rc;
+    }
+    return reclaimed ? allocate(ptr, bytes) : rc;
+}
+
+int DeviceRunnerBase::acquire_transfer_storage_locked(
+    uint32_t pipeline_slot, size_t bytes, size_t alignment, void **host_out, bool *out_of_memory
+) {
+    auto &slot = host_transfer_staging_[pipeline_slot];
+    auto free_pinned_host = [](void *ptr) {
+        return static_cast<int>(rtFreeHost(ptr));
+    };
     bool cleanup_failed = false;
     const int rc = PreparedRunResources::acquire_pinned_image(
         slot.storage, retired_pinned_host_storage_, bytes, alignment,
@@ -1805,6 +1866,7 @@ int DeviceRunnerBase::acquire_host_transfer_staging(
         },
         free_pinned_host, host_out, &cleanup_failed
     );
+    if (out_of_memory) *out_of_memory = rc == ACL_ERROR_RT_MEMORY_ALLOCATION && !cleanup_failed;
     if (rc != 0) {
         if (cleanup_failed) {
             LOG_ERROR(
@@ -1815,8 +1877,123 @@ int DeviceRunnerBase::acquire_host_transfer_staging(
         }
         return rc;
     }
-    rollback.flag = nullptr;
     return 0;
+}
+
+namespace {
+// Device slices can be packed in a different order from TaskArgs (e.g. INOUT before OUT).
+// Derive the mapping from the existing bindings, without retaining another per-run argument list.
+struct ProgramOutputLayout {
+    std::array<int, CHIP_MAX_TENSOR_ARGS> order;
+    std::array<size_t, CHIP_MAX_TENSOR_ARGS> offset;
+    int count{0};
+
+    explicit ProgramOutputLayout(const Runtime &runtime) {
+        const auto &transfers = runtime.host_transfers();
+        const auto &bound = runtime.get_orch_args();
+        for (int i = 0; i < transfers.args->tensor_count(); ++i) {
+            if (transfers.outputs[i]) order[count++] = i;
+        }
+        std::sort(order.begin(), order.begin() + count, [&](int a, int b) {
+            return bound.tensor(a).buffer.addr < bound.tensor(b).buffer.addr;
+        });
+        size_t next = 0;
+        for (int idx = 0; idx < count; ++idx) {
+            const int i = order[idx];
+            offset[i] = next;
+            next += RetainedTempBump::align_up(transfers.args->tensor(i).nbytes());
+        }
+    }
+};
+}  // namespace
+
+int DeviceRunnerBase::reserve_program_outputs(PreparedExecution &prepared) {
+    if (!prepared.runtime || !prepared.runtime->has_pending_outputs()) return 0;
+    const auto &transfers = prepared.runtime->host_transfers();
+    size_t bytes = 0;
+    for (int i = 0; i < transfers.args->tensor_count(); ++i) {
+        if (!transfers.outputs[i]) continue;
+        const size_t size = transfers.args->tensor(i).nbytes();
+        const size_t aligned = RetainedTempBump::align_up(size);
+        if (aligned < size || aligned > SIZE_MAX - bytes) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        bytes += aligned;
+    }
+    const auto slot = prepared.pipeline_slot;
+    std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+    if (slot >= host_transfer_staging_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    auto &storage = host_transfer_staging_[slot];
+    if (!storage.checked_out || storage.checked_out->load(std::memory_order_acquire))
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    void *out = nullptr;
+    bool out_of_memory = false;
+    auto acquire = [&] {
+        return acquire_transfer_storage_locked(slot, bytes, RetainedTempBump::kAlignment, &out, &out_of_memory);
+    };
+    int rc = acquire();
+    if (out_of_memory) {
+        bool reclaimed = false;
+        const int free_rc = reclaim_idle_transfers_locked(reclaimed);
+        if (free_rc != 0) return free_rc;
+        if (reclaimed) rc = acquire();
+        if (out_of_memory) {
+            prepared.direct_output_copy = true;
+            return 0;
+        }
+    }
+    if (rc != 0) return rc;
+    prepared.output_staging = std::shared_ptr<std::byte>(storage.storage, static_cast<std::byte *>(out));
+    return 0;
+}
+
+int DeviceRunnerBase::queue_program_outputs(PreparedExecution &prepared, rtStream_t stream) {
+    if (!prepared.output_staging) return 0;
+    const auto &bound = prepared.runtime->get_orch_args();
+    const auto &args = *prepared.runtime->host_transfers().args;
+    const ProgramOutputLayout layout(*prepared.runtime);
+    for (int idx = 0; idx < layout.count;) {
+        const int first = layout.order[idx++];
+        const auto src = bound.tensor(first).buffer.addr;
+        const auto offset = layout.offset[first];
+        size_t bytes = args.tensor(first).nbytes();
+        // Combine adjacent output slices including only their alignment padding.
+        // A gap occupied by an input starts a new transfer.
+        while (idx < layout.count) {
+            const int next = layout.order[idx];
+            const auto delta = layout.offset[next] - offset;
+            if (bound.tensor(next).buffer.addr - src != delta) break;
+            bytes = delta + args.tensor(next).nbytes();
+            ++idx;
+        }
+        const int rc = aclrtMemcpyAsync(
+            prepared.output_staging.get() + offset, bytes, bound.tensor(first).data_as<void>(), bytes,
+            ACL_MEMCPY_DEVICE_TO_HOST, stream
+        );
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+void DeviceRunnerBase::finish_program_outputs(ActiveExecution &active, const HostApi &api) {
+    auto &prepared = *active.prepared;
+    auto staging = std::move(prepared.output_staging);
+    const bool direct = std::exchange(prepared.direct_output_copy, false);
+    // A cancelled producer leaves old contents in a reused OUT slice. Its queued
+    // DMA has stopped, but those bytes must never reach the new caller.
+    if (active.progress != LaunchProgress::Complete ||
+        (prepared.execution_gate && prepared.execution_gate->cancelled()))
+        return;
+    if (direct) {
+        active.direct_output_rc = copy_back_host_outputs(*prepared.runtime, api);
+        return;
+    }
+    if (!staging) return;
+    const auto &transfers = prepared.runtime->host_transfers();
+    const ProgramOutputLayout layout(*prepared.runtime);
+    for (int i = 0; i < transfers.args->tensor_count(); ++i) {
+        if (!transfers.outputs[i]) continue;
+        const auto &host = transfers.args->tensor(i);
+        std::memcpy(host.data_as<void>(), staging.get() + layout.offset[i], host.nbytes());
+    }
 }
 
 void DeviceRunnerBase::release_host_transfer_staging(uint32_t pipeline_slot) noexcept {
@@ -6119,7 +6296,9 @@ int DeviceRunnerBase::init_runtime_args_with_metadata(
     Runtime &runtime, KernelArgsHelper &kernel_args, SlotPersistentArgs &slot
 ) {
     slot.scheduler_timeout_ms = timeout_config_.scheduler_timeout_ms;
-    int rc = kernel_args.prepare_runtime_args(runtime, mem_alloc_, slot);
+    int rc = kernel_args.prepare_runtime_args(runtime, mem_alloc_, slot, [this](void **ptr, size_t bytes) {
+        return allocate_required_pinned_host(ptr, bytes);
+    });
     if (rc != 0) {
         LOG_ERROR("prepare_runtime_args failed: %d", rc);
         return rc;
@@ -6954,19 +7133,6 @@ void DeviceRunnerBase::release_native_run_reservation(const void *owner) {
             return;
         }
     }
-}
-
-bool DeviceRunnerBase::retire_run_workspace(
-    uint32_t slot, const WorkspaceManager::Run &run, bool retain_host_outputs, void **retired_unmanaged_staging
-) {
-    if (!workspace_.retire_execution(run)) return false;
-    if (retired_unmanaged_staging != nullptr) *retired_unmanaged_staging = nullptr;
-    if (retain_host_outputs && temporary_storage_[slot]->base != nullptr) {
-        // Detach the slot alias while the original preparation keeps its IO
-        // allocation. Final observation must never free a successor's staging.
-        if (detach_retained_temporary(slot) != 0) return false;
-    }
-    return true;
 }
 
 void DeviceRunnerBase::release_native_run_observation(const void *owner) {

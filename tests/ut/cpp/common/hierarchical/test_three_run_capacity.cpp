@@ -162,7 +162,7 @@ int wait_run_completion(void *, void *runtime) {
     return 0;
 }
 
-int finalize_run(void *, void *runtime, int) {
+int finalize_run(void *, void *runtime, char *, size_t) {
     const uint32_t slot = slot_of(runtime);
     g_events.push_back("finalize" + std::to_string(slot));
     return slot == g_finalize_fails_slot ? PTO_RUNTIME_ERR_INTERNAL : 0;

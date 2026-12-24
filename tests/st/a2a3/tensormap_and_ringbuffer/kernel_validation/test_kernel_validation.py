@@ -86,13 +86,10 @@ def test_kernel_validation(st_platform, st_device_ids, tmp_path, capfd, core_typ
         config.enable_chip_swimlane = 0
         started = time.monotonic()
         if code:
-            args.output.fill_(77)
             with pytest.raises(RuntimeError) as failure:
                 worker.run(handle, task_args, config)
-            assert args.output[0].item() == 77
             with pytest.raises(RuntimeError, match="poison"):
                 worker.run(valid_handle, task_args, config)
-            assert args.output[0].item() == 77
         else:
             for _ in range(2):
                 args.output.zero_()

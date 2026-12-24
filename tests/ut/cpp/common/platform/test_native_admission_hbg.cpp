@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <functional>
 #include <atomic>
@@ -50,11 +51,12 @@ struct UrmaAcquireProbe {
     int calls = 0;
     uint64_t bound_context = 0;
     int accepted = 0;
+    uint64_t report_address = 0;
 };
 }  // namespace
 
 extern "C" int
-acquire_hbg_urma_run(void *handle, const uint64_t *scalars, int32_t count, UrmaRunLease *, bool allow_acquire) {
+acquire_hbg_urma_run(void *handle, const uint64_t *scalars, int32_t count, UrmaRunLease *lease, bool allow_acquire) {
     auto &probe = *static_cast<UrmaAcquireProbe *>(handle);
     EXPECT_EQ(count, 1);
     EXPECT_NE(scalars, nullptr);
@@ -62,6 +64,7 @@ acquire_hbg_urma_run(void *handle, const uint64_t *scalars, int32_t count, UrmaR
     if (count == 1 && scalars != nullptr && probe.bound_context != 0 && scalars[0] == probe.bound_context) {
         if (!allow_acquire) return PTO_RUNTIME_ERR_UNSUPPORTED;
         ++probe.accepted;
+        if (probe.report_address != 0) lease->domains.push_back({{}, {}, {}, probe.report_address});
     }
     return probe.backend_rc;
 }
@@ -681,6 +684,44 @@ TEST_F(NativeAdmissionTest, UrmaAcquireRefusalsUseHostPrepareCodesAndReleaseCarr
             EXPECT_EQ(simpler_finalize_run(&runner, predecessor.storage), 0);
         }
     }
+}
+
+TEST_F(NativeAdmissionTest, UrmaReportPreparationReclaimsIdlePinnedTransferStorage) {
+    if (std::strcmp(get_platform(), "a5sim") != 0) GTEST_SKIP() << "A5 URMA drain report";
+    UrmaDrainReport report{};
+    UrmaAcquireProbe probe{0};
+    probe.bound_context = 0x10000;
+    probe.report_address = reinterpret_cast<uint64_t>(&report);
+    Runner runner;
+    runner.urma_comm_context()->handle.store(&probe);
+    Attempt warm(runner, 0, 20);
+    warm.args.add_scalar(probe.bound_context);
+    ASSERT_EQ(warm.prepare(), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, warm.storage), 0);
+
+    // Retain an idle output-sized slice that leaves too little pinned memory for the report.
+    constexpr size_t budget = 100 * kUnit;
+    auto &transport = control();
+    transport.pinned_available = budget;
+    void *idle = nullptr;
+    ASSERT_EQ(runner.acquire_host_transfer_staging(0, 99 * kUnit, kUnit, &idle), 0);
+    runner.release_host_transfer_staging(0);
+    ASSERT_LT(transport.pinned_available, sizeof(report));
+
+    Attempt run(runner, 0, 21);
+    run.args.add_scalar(probe.bound_context);
+    ASSERT_EQ(run.prepare(), 0);
+    const auto &state = *static_cast<const NativeRunContext<DeviceRunnerBase> *>(run.storage);
+    EXPECT_EQ(probe.accepted, 2);
+    // Optional scheduler staging can also hit the limit before the report.
+    const auto &refusals = transport.pinned_refusals;
+    EXPECT_EQ(std::count(refusals.begin(), refusals.end(), sizeof(report)), 1);
+    EXPECT_EQ(state.prepared_execution->urma_report_source, probe.report_address);
+    ASSERT_NE(state.prepared_execution->urma_report_target, nullptr);
+    EXPECT_EQ(state.prepared_execution->urma_report_target, state.host_api.urma.host_report.get());
+    EXPECT_EQ(transport.pinned_available, budget - sizeof(report));
+    ASSERT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+    EXPECT_EQ(transport.pinned_available, budget);
 }
 
 TEST_F(NativeAdmissionTest, LiveOrdinaryRunStillQueriesTheChipBoundary) {
@@ -2780,8 +2821,8 @@ TEST_F(NativeAdmissionTest, CopyBackPlanningBadAllocFallsBackDirectAndPreservesW
     // dev + 1024 holding 11 and 22, inject std::bad_alloc at each planning and
     // pinned-staging operator new site (fail_after = 0..5). Copy-back must fall
     // back to zero-allocation direct D2H without throwing, deliver [11, 22],
-    // record CopybackReturned and BindingsReleased, release pinned staging, keep
-    // zero blocks quarantined, and let the next 4096 B acquisition reuse dev.
+    // record BindingsReleased, release pinned staging, keep zero blocks
+    // quarantined, and let the next 4096 B acquisition reuse dev.
     for (size_t fail_after = 0; fail_after < 6; ++fail_after) {
         PinnedSchedulerRunner runner;
         WorkspaceManager workspace;
@@ -2853,7 +2894,6 @@ TEST_F(NativeAdmissionTest, CopyBackPlanningBadAllocFallsBackDirectAndPreservesW
 
         bool threw = false;
         int copy_rc = -1;
-        bool copyback_recorded = false;
         bool bindings_recorded = false;
         const size_t refused_before = refused_host_allocation_count;
         try {
@@ -2866,8 +2906,6 @@ TEST_F(NativeAdmissionTest, CopyBackPlanningBadAllocFallsBackDirectAndPreservesW
                 &api, dev, 4096
             );
             refuse_host_allocation_after = std::numeric_limits<size_t>::max();
-            workspace.note_run_fact(run1, WorkspaceManager::RunFact::CopybackReturned);
-            copyback_recorded = true;
             workspace.note_run_fact(run1, WorkspaceManager::RunFact::BindingsReleased);
             bindings_recorded = true;
         } catch (...) {
@@ -2879,7 +2917,6 @@ TEST_F(NativeAdmissionTest, CopyBackPlanningBadAllocFallsBackDirectAndPreservesW
         EXPECT_GT(refused_host_allocation_count, refused_before) << "fail_after=" << fail_after;
         EXPECT_FALSE(threw) << "fail_after=" << fail_after;
         EXPECT_EQ(copy_rc, 0) << "fail_after=" << fail_after;
-        EXPECT_TRUE(copyback_recorded) << "fail_after=" << fail_after;
         EXPECT_TRUE(bindings_recorded) << "fail_after=" << fail_after;
         EXPECT_EQ(out0, 11) << "fail_after=" << fail_after;
         EXPECT_EQ(out1, 22) << "fail_after=" << fail_after;
@@ -2898,7 +2935,6 @@ TEST_F(NativeAdmissionTest, CopyBackPlanningBadAllocFallsBackDirectAndPreservesW
         EXPECT_EQ(dev2, dev) << "fail_after=" << fail_after;
 
         workspace.note_run_fact(run2, WorkspaceManager::RunFact::NoDeviceSubmission);
-        workspace.note_run_fact(run2, WorkspaceManager::RunFact::CopybackReturned);
         workspace.note_run_fact(run2, WorkspaceManager::RunFact::BindingsReleased);
         workspace.note_run_fact(run2, WorkspaceManager::RunFact::ContextDestroyed);
         ASSERT_EQ(runner.finalize(), 0);

@@ -22,7 +22,6 @@ static_assert(!std::is_copy_assignable_v<PreparedRunResources>);
 
 namespace {
 void end_host_use(PreparedRunUse &use) {
-    use.note(WorkspaceManager::RunFact::CopybackReturned);
     use.note(WorkspaceManager::RunFact::BindingsReleased);
     use.note(WorkspaceManager::RunFact::ContextDestroyed);
 }
@@ -62,7 +61,6 @@ TEST(PreparedRunUse, DeviceCompletionDoesNotProveQueuedWaitConsumption) {
 TEST(PreparedRunUse, UnsubmittedRunNeedsNoDeviceWaitButLaunchedFactOverridesIt) {
     PreparedRunUse use(make_preparation());
     use.note(WorkspaceManager::RunFact::NoDeviceSubmission);
-    use.note(WorkspaceManager::RunFact::CopybackReturned);
     use.note(WorkspaceManager::RunFact::ContextDestroyed);
     EXPECT_FALSE(use.obligations_ended());
     use.note(WorkspaceManager::RunFact::BindingsReleased);
@@ -201,8 +199,8 @@ struct ReusedArenaBackend {
     }
     void retire_run() {
         for (auto fact :
-             {WorkspaceManager::RunFact::NoDeviceSubmission, WorkspaceManager::RunFact::CopybackReturned,
-              WorkspaceManager::RunFact::BindingsReleased, WorkspaceManager::RunFact::ContextDestroyed})
+             {WorkspaceManager::RunFact::NoDeviceSubmission, WorkspaceManager::RunFact::BindingsReleased,
+              WorkspaceManager::RunFact::ContextDestroyed})
             workspace.note_run_fact(run, fact);
     }
 };
@@ -380,10 +378,13 @@ TEST(PreparedRunResources, TemporaryLeasesEndAcrossIndependentOwnerThreads) {
         resource.reset();
     });
     start.set_value();
-    second.reset();
+    second->release_temporary_lease();
     auto successor = make_preparation();
     successor->hold_temporary(storage);
     owner.join();
+    EXPECT_EQ(storage->run_leases.load(std::memory_order_relaxed), 1u);
+    // Late observation of the retired call must leave the successor's lease intact.
+    second.reset();
     EXPECT_EQ(storage->run_leases.load(std::memory_order_relaxed), 1u);
     successor.reset();
     EXPECT_EQ(storage->run_leases.load(std::memory_order_relaxed), 0u);

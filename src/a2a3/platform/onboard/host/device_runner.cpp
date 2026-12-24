@@ -950,22 +950,16 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
                 return launch_rc;
             }
             sink.mark_submitted();
-            // The AICPU kernel spins in the handshake until the AICore workers
-            // publish, but it returns on its own schedule: the AICore kernel may
-            // still be in its tail. Queueing this run's own AICore boundary ahead
-            // of the AICPU boundary record is what makes that record cover both
-            // kernels, and it is the only thing a successor can safely be
-            // ordered behind.
-            //
-            // A caller-bound run requires this reference; reservation failure
-            // fails its launch. Without a caller, an optional successor boundary
-            // can degrade to non-joinable. Once the wait is attempted, failure
-            // is Partial because the stream may already hold the reference.
+            // AICPU can return while AICore is still writing. Caller exit and
+            // output DMA require this join. A successor-only boundary can lose
+            // joinability if reservation fails. A failed enqueue is always
+            // Partial because the stream may already hold the reference.
             void *core_done = nullptr;
             bool whole_operator = false;
-            const bool needs_join = prepared.joinable_boundary || prepared.caller_stream != nullptr;
+            const bool required_join = prepared.caller_stream != nullptr || prepared.output_staging != nullptr;
+            const bool needs_join = prepared.joinable_boundary || required_join;
             const int own_rc = needs_join ? open_own_boundary_wait(prepared, &core_done) : 0;
-            if (prepared.caller_stream != nullptr && own_rc != 0) return own_rc;
+            if (required_join && own_rc != 0) return own_rc;
             if (needs_join && own_rc == 0) {
                 int wait_rc = queue_own_boundary_wait(prepared, streams.aicpu, core_done);
                 if (wait_rc != 0) return wait_rc;
@@ -977,6 +971,8 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
                 if (!prepared.caller_owns_submission)
                     (void)mark_run_boundary(RunBoundaryMarks::Position::WholeOperatorEnd, prepared, streams.aicpu);
             }
+            const int output_rc = queue_program_outputs(prepared, streams.aicpu);
+            if (output_rc != 0) return output_rc;
             const int boundary_rc =
                 record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicpu, -1, whole_operator);
             if (boundary_rc != 0) return boundary_rc;

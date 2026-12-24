@@ -209,7 +209,7 @@ fresh run storage, a valid descriptor and a nonempty `config.output_prefix`.
 ```cpp
 int rc = simpler_prepare_run(ctx, run, callable_id, args, &config, &descriptor);
 if (rc == 0) {
-    rc = simpler_finalize_run_with_delivery(ctx, run, 0);
+    rc = simpler_finalize_run(ctx, run);
 }
 ```
 

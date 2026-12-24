@@ -816,10 +816,6 @@ def _assert_stream_observations(trace, pid, case_runs, outcomes, records, what):
             assert "chip run lane is poisoned:" in error, (
                 f"{what}: a different call's error is not an explicit propagated lane failure: {error}"
             )
-        assert torch.count_nonzero(out).item() == 0, (
-            f"{what}: a failed observation copied output for {keys[index]} instead of retaining its zero sentinel.\n"
-            f"{_log_window_text(trace)}"
-        )
 
 
 def _wait_for_one_launched_frame(frames, timeout):
@@ -956,9 +952,13 @@ class _A5TmrEarlyEnqueueBase(SceneTestCase):
         return buffers, out, self._expected(a, b)
 
     @staticmethod
-    def _snapshot_host_output(buffer):
-        """A retired output copy can survive in an assertion traceback without pinning Host storage."""
-        return torch.frombuffer(buffer.shm.buf, dtype=torch.float32, count=_SIZE).clone()
+    def _host_outcome(buffer, expected, error):
+        """Only a successful result permits reading the borrowed output."""
+        if error is not None:
+            return None, None, error
+        # A copy can survive in an assertion traceback without pinning Host storage.
+        actual = torch.frombuffer(buffer.shm.buf, dtype=torch.float32, count=_SIZE).clone()
+        return actual, expected, None
 
     def _observe_two_launched_runs(self, frames, timeout, case_runs):
         """Watch for two different runs launched and accepted at once.
@@ -1386,7 +1386,7 @@ class TestA5TmrEarlyEnqueueErrorAttribution(_A5TmrEarlyEnqueueBase):
                     try:
                         good_group, good_out, good_expected = self._three_buffers(st_worker, 2.0, 3.0)
                         del good_out
-                        failing_group, failing_out, failing_expected = self._three_buffers(st_worker, 5.0, 7.0)
+                        failing_group, failing_out, _ = self._three_buffers(st_worker, 5.0, 7.0)
                         del failing_out
                         buffers.extend(good_group)
                         buffers.extend(failing_group)
@@ -1434,8 +1434,8 @@ class TestA5TmrEarlyEnqueueErrorAttribution(_A5TmrEarlyEnqueueBase):
             pid,
             case_runs,
             [
-                (self._snapshot_host_output(good_group[2]), good_expected, good_failure[0] if good_failure else None),
-                (self._snapshot_host_output(failing_group[2]), failing_expected, failing_error),
+                self._host_outcome(good_group[2], good_expected, good_failure[0] if good_failure else None),
+                (None, None, failing_error),
             ],
             records,
             "a5 TMR queued stream failure",
@@ -1834,7 +1834,7 @@ class TestA5TmrWideFailureAttribution(_A5TmrEarlyEnqueueBase):
                             good_handles.append(
                                 self._submit_vector(st_worker, group, output_prefix, spin_iters=_DEVICE_SPIN_ITERS)
                             )
-                        failing_group, failing_out, failing_expected = self._three_buffers(st_worker, 11.0, 13.0)
+                        failing_group, failing_out, _ = self._three_buffers(st_worker, 11.0, 13.0)
                         del failing_out
                         buffers.extend(failing_group)
                         failing_handle = self._submit_vector(
@@ -1864,10 +1864,9 @@ class TestA5TmrWideFailureAttribution(_A5TmrEarlyEnqueueBase):
             f"{case_runs.floor}: {case_runs.sorted_keys()}"
         )
         outcomes = [
-            (self._snapshot_host_output(buffer), expected, error)
-            for (buffer, expected), error in zip(expectations, good_errors)
+            self._host_outcome(buffer, expected, error) for (buffer, expected), error in zip(expectations, good_errors)
         ]
-        outcomes.append((self._snapshot_host_output(failing_group[2]), failing_expected, failing_error))
+        outcomes.append((None, None, failing_error))
         _assert_stream_observations(trace, pid, case_runs, outcomes, [], "a5 TMR wide stream observation")
 
 

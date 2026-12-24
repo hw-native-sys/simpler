@@ -18,7 +18,7 @@ the error and suggest the next action:
 ```
 
 A2/A3 `host_build_graph` can instead receive a signed status from the native
-run observer. On copy-back, that path logs only the observed status:
+run observer. The failure diagnostic then reports only that status.
 
 ```text
 [ERROR] Observed runtime status: -200101 (shared scheduler header not read)

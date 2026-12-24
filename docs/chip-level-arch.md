@@ -147,8 +147,8 @@ simpler_register_callable(ctx, cid, callable);        // one-time per callable
 // launch-acceptance target published at the kernel-launch marker.
 simpler_prepare_run(ctx, runtime, cid, args, config, &descriptor); // bind, no device launch
 simpler_launch_run(ctx, runtime);  // publishes descriptor acceptance and returns after launch fence
-simpler_wait_run(ctx, runtime);                                    // or poll until complete
-simpler_finalize_run(ctx, runtime);                                // validate, copy back, destroy
+simpler_wait_run(ctx, runtime);                                    // observe the stream verdict
+simpler_finalize_run(ctx, runtime);                                // validate and release
 
 simpler_unregister_callable(ctx, cid);
 finalize_device(ctx);
@@ -248,21 +248,15 @@ worker.run(callable, args, CallConfig())
        │
        ├─→ Copy Runtime to device memory
        │
-       ├─→ LaunchAiCpuKernel (main scheduler kernel)
-       │    └─→ Execute on AICPU: Task scheduler loop
-       │         ├─→ Find initially ready tasks
-       │         ├─→ Loop: dispatch tasks, wait for completion
-       │         └─→ Continue until all tasks done
-       │
        ├─→ LaunchAicoreKernel
-       │    └─→ Execute on AICore cores: Task workers
-       │         ├─→ Wait for task assignment
-       │         ├─→ Execute kernel
-       │         └─→ Signal completion, repeat
+       │    └─→ Task workers execute assignments and signal completion
+       ├─→ LaunchAiCpuKernel
+       │    └─→ Scheduler dispatches ready tasks and tracks completion
        │
-       ├─→ rtStreamSynchronize (wait for completion)
-       │
-       ├─→ Copy results from device to host
+       ├─→ With pinned Program outputs, wait for AICore on the AICPU stream
+       │    └─→ Queue D2H to pinned storage before the completion event
+       ├─→ Finish copying to the borrowed Host outputs at retirement
+       ├─→ Check stream status and run result
        └─→ Clean up device tensors and runtime
 ```
 

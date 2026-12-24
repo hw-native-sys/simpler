@@ -478,6 +478,12 @@ Concurrent host submissions alone cannot establish device-side overlap.
 `RunHandle` exposes the `done` property, `wait(timeout=None)`, and
 `result(timeout=None)`.
 
+For [Program Host outputs](../../execution-model.md#program-host-outputs),
+keep `OUT` and `INOUT` storage alive and exclusive from submission through
+release. A pending run may already have written the destination. Read it
+only on success. Failure leaves its contents unspecified, and a wait timeout
+does not release the storage.
+
 `caller_stream` applies only to direct L2 submissions. Hierarchical Workers
 support two other options. `success_predecessor` requires a handle from the
 same Worker and gates device activation while Host orchestration can run

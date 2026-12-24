@@ -5768,11 +5768,11 @@ class RunHandle:
     def done(self) -> bool:
         """True after this run's native completion or a terminal error is cached.
 
-        A direct L2 query reports physical execution completion without observing
-        errors or delivering Program outputs. Its explicit wait can include later
-        work queued on the same streams. Hierarchical runs report semantic
-        terminal completion. Cleanup finishes separately when wait returns;
-        this property alone does not grant permission to reclaim resources.
+        A direct L2 query reports physical execution completion. An explicit
+        wait checks stream errors and can include later work on the same
+        streams. Hierarchical runs report semantic terminal completion.
+        Wait for success before reading Program Host outputs. This property
+        alone does not grant permission to reclaim resources.
         """
         with self._cv:
             if self._execution_done:
@@ -17541,10 +17541,12 @@ class Worker:
 
         **Caller obligations across asynchronous runs**
 
-        1. Keep inputs stable and output storage exclusive through copyback,
-           including aliases and Host destinations. Before reusing a slot,
-           wait for the previous handle's ``result()`` and any external copies,
-           or give the next run a separate slot.
+        1. Keep inputs stable and output storage exclusive through release,
+           including aliases and Host destinations. Program Host outputs
+           can change during execution. Read them only on success. Failure
+           leaves their contents unspecified. A wait timeout does not release
+           storage. Wait for the previous handle's ``result()`` and any
+           external copies before reusing a slot, or use separate slots.
         2. Order conflicting accesses across ranks, including CPU writes to
            Host windows. Local completion cannot prove a peer has stopped
            reading. Share immutable data, use separate windows, or synchronize
@@ -19038,18 +19040,11 @@ class Worker:
     def unobserved_completed_run_count(self) -> int:
         """L2 only: recorded-complete calls whose result is not yet delivered.
 
-        Each holds its native carrier and, for Program, its staging, so this
-        tracks host footprint where the pipeline depth does not -- the depth
-        bounds concurrent execution, and a retired call leaves it so a slot can
-        refill before its predecessor is waited on. It is deliberately uncapped:
-        every entry is a result a live `RunHandle` still entitles its caller to.
-        A rising value means handles are being held, not that anything leaked.
-        A call a finalization already owns still counts, since that finalization
-        has not returned the carrier yet.
-
-        Recorded, not probed: a call whose device work has finished stays
-        uncounted until a poll or wait records it, so this is a lower bound on
-        what the device has actually finished.
+        Each call retains its native carrier until finalization releases it.
+        A retired call can return its execution slot while the caller still
+        holds the handle, so this count can exceed the pipeline depth.
+        The count includes calls undergoing finalization. It only includes
+        completions already recorded by a poll or wait.
         """
         if self.level != 2 or self._chip_worker is None:
             return 0

@@ -94,7 +94,6 @@ int settle_run(WorkspaceManager &m, const WorkspaceManager::Run &run, const Drai
     m.note_run_fact(run, WorkspaceManager::RunFact::DrainAttempted);
     const int caller_rc = drain.combined();
     if (drain.device_rc == 0) m.note_run_fact(run, WorkspaceManager::RunFact::DrainProvedComplete);
-    m.note_run_fact(run, WorkspaceManager::RunFact::CopybackReturned);
     m.note_run_fact(run, WorkspaceManager::RunFact::BindingsReleased);
     return caller_rc;
 }

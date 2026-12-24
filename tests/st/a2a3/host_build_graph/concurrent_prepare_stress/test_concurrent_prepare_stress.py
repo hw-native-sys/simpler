@@ -171,10 +171,8 @@ class TestConcurrentPrepareStressHbg(SceneTestCase):
         return (chip_run, test_args, golden_args, output_names, chip_args, iteration)
 
     def _retire(self, entry):
-        """Block one run to terminal (lane finalizes + copies back) and golden-check it."""
+        """Wait for a successful result before comparing with its golden output."""
         chip_run, test_args, golden_args, output_names, _chip_args, _iteration = entry
-        # Block to the completion fence; the lane finalizes (validate +
-        # copy-back) as part of reaching terminal.
         chip_run.wait(-1.0)
         # Distinct per-iteration data → corrupted run state fails this.
         _compare_outputs(test_args, golden_args, output_names, self.RTOL, self.ATOL)

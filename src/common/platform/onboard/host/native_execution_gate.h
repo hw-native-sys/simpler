@@ -22,7 +22,7 @@
 #include "worker/native_run_execution.h"
 
 // Device storage remains owned until both entry streams and the release stream
-// have proved last use. A failed ACL operation is never retried implicitly.
+// have proved last use. Stream operations are never replayed on failure.
 class NativeExecutionGate {
 public:
     explicit NativeExecutionGate(NativeRunIdentity identity, int32_t timeout_ms) :
@@ -38,11 +38,13 @@ public:
     const NativeRunIdentity &identity() const { return identity_; }
     uint64_t device_address() const { return reinterpret_cast<uint64_t>(device_); }
 
-    int initialize() {
+    template <typename AllocateHost>
+    int initialize(AllocateHost allocate_host) {
         int rc = aclrtCreateStream(&release_stream_);
         if (rc != 0) return fail(rc);
-        rc = aclrtMallocHost(reinterpret_cast<void **>(&host_), sizeof(ExecutionGateRecord));
+        rc = allocate_host(reinterpret_cast<void **>(&host_), sizeof(ExecutionGateRecord));
         if (rc != 0) return fail(rc);
+        if (host_ == nullptr) return fail(PTO_RUNTIME_ERR_INTERNAL);
         new (host_) ExecutionGateRecord{};
         host_->header.identity = identity_.dispatch_id;
         host_->header.generation = identity_.generation;

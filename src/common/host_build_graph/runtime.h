@@ -366,9 +366,7 @@ private:
         const uint64_t *callable_table_host_;
         uint64_t callable_entry_table_addr_;
 
-        // Run-owned bounds of the retained temporary buffer sliced at bind time.
-        // Preserved per run so validate can coalesce D2H copy-back even after
-        // retire_run_workspace detaches the slot's temporary_storage_.
+        // A5 simulator finalization passes the original staging bounds to its copy helper.
         void *retained_temp_base_{nullptr};
         size_t retained_temp_size_{0};
 

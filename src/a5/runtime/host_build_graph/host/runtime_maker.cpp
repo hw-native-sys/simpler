@@ -27,8 +27,8 @@
  *   - Sets up runtime state for host orchestration
  *
  * copy_back_run_outputs_impl / release_run_bindings_impl:
- *   - Copies OUTPUT/INOUT tensors back from device to host (read-only inputs
- *     are skipped)
+ *   - Reports execution failures and copies OUT/INOUT tensors on simulator success.
+ *     The onboard runner handles Program outputs on the AICPU stream and at retirement.
  *   - Ends the borrow of the accepted arguments. The platform owns the staging block.
  */
 
@@ -1454,9 +1454,9 @@ extern "C" int bind_callable_to_runtime_impl(
     // The retained temporary buffer is always used on the hbg path — it is an
     // internal allocation optimization, not user-facing config. The buffer
     // lives on the runner across runs, one per pipeline slot; here we grow it
-    // to this run's packed size and bump-slice from it. Retirement detaches
-    // staging with pending outputs so a successor can reuse the slot before
-    // the original run delivers its results.
+    // to this run's packed size and bump-slice from it. Onboard retirement
+    // finishes the Host copy before slot reuse. The simulator detaches
+    // staging with pending outputs until finalization.
     //
     // Inside the args span: growing the buffer is the only device allocation
     // this phase can make, so a steady-state workload reporting no allocation
@@ -1700,8 +1700,7 @@ extern "C" int copy_in_run_inputs_impl(const Runtime * /*runtime*/, const HostAp
  * Release the tensor bindings the bind recorded, and end this run's claim on
  * the scheduler state it published.
  *
- * Its own entry rather than the tail of the copy-back, so that reading a run's
- * results and retiring the device memory behind them are separately orderable.
+ * Onboard retirement can release bindings before the final stream verdict.
  */
 extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     if (runtime == nullptr || api == nullptr) {
@@ -1729,20 +1728,14 @@ extern "C" const std::function<void(const HostApi &)> *runtime_completion_feedba
 }
 
 /**
- * Inspect one run's results.
+ * Report the observed execution failure or copy a successful simulator run's outputs.
  *
- * This function:
- * 1. Reports the observed run terminal status when device execution failed
- * 2. Copies written tensors from device back to host
- *
- * It releases nothing; `release_run_bindings_impl` ends the bindings it reads.
- *
- * @param runtime       Pointer to Runtime
+ * @param runtime       Required for simulator copies. Onboard diagnostics pass nullptr.
  * @param execution_rc  Device-runner drain status after successful enqueue,
  *                      or enqueue status on failure
  * @param launched      Nonzero when this run reached a stream and may have an
  *                      observed terminal status
- * @return 0 on success, -1 on failure
+ * @return Copy status. The platform retains the execution error.
  */
 extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched) {
     if (runtime == nullptr && execution_rc == 0) {

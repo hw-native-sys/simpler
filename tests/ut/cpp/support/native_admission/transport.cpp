@@ -35,6 +35,19 @@ namespace {
 std::unordered_map<void *, size_t> allocations;
 std::unordered_set<void *> streams;
 thread_local std::optional<void *> instance_stream;
+
+std::mutex downloads_mutex;
+
+// A download is visible at the first event behind it on its own stream.
+// Waiting on the stream itself also consumes prior copies.
+void complete_downloads(void *event, rtStream_t stream) {
+    std::lock_guard<std::mutex> lock(downloads_mutex);
+    for (auto &copy : native_admission_transport::control().async_downloads) {
+        if (copy.complete || (event ? copy.event != event : copy.stream != stream)) continue;
+        std::memcpy(copy.destination, copy.source, copy.bytes);
+        copy.complete = true;
+    }
+}
 }  // namespace
 namespace native_admission_transport {
 void release_provider_state() {
@@ -96,16 +109,29 @@ int rtFree(void *ptr) {
     if (ptr != c.reuse_once.first) std::free(ptr);
     return 0;
 }
-int rtMallocHost(void **ptr, uint64_t bytes, uint16_t) {
+static int allocate_pinned_host(void **ptr, size_t bytes, bool acl) {
     auto &c = native_admission_transport::control();
     ++c.host_allocations;
     *ptr = nullptr;
-    if (c.host_alloc_rc != 0 && !c.host_alloc_failure_with_storage) return c.host_alloc_rc;
-    *ptr = std::malloc(bytes);
-    if (*ptr == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    if (c.host_alloc_rc != 0 && (acl || !c.host_alloc_failure_with_storage)) return c.host_alloc_rc;
+    if (bytes > c.pinned_available) {
+        c.pinned_refusals.push_back(bytes);
+        return ACL_ERROR_RT_MEMORY_ALLOCATION;
+    }
+    if (acl) {
+        if (posix_memalign(ptr, 64, bytes) != 0) return -12;
+    } else {
+        *ptr = std::malloc(bytes);
+        if (*ptr == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    if (c.pinned_available != std::numeric_limits<size_t>::max()) {
+        c.pinned_available -= bytes;
+        c.budgeted_pinned.emplace(*ptr, bytes);
+    }
     ++c.live_host_allocations;
     return c.host_alloc_rc;
 }
+int rtMallocHost(void **ptr, uint64_t bytes, uint16_t) { return allocate_pinned_host(ptr, bytes, false); }
 int rtFreeHost(void *ptr) {
     auto &c = native_admission_transport::control();
     if (ptr == c.selected_host_free && ptr != nullptr) {
@@ -113,6 +139,10 @@ int rtFreeHost(void *ptr) {
         if (c.selected_host_free_rc != 0) return c.selected_host_free_rc;
     }
     if (ptr != nullptr && c.host_free_rc != 0) return c.host_free_rc;
+    if (auto block = c.budgeted_pinned.find(ptr); block != c.budgeted_pinned.end()) {
+        c.pinned_available += block->second;
+        c.budgeted_pinned.erase(block);
+    }
     if (ptr != nullptr) --c.live_host_allocations;
     std::free(ptr);
     return 0;
@@ -121,6 +151,13 @@ int rtMemcpyAsync(
     void *dst, uint64_t capacity, const void *src, uint64_t bytes, rtMemcpyKind_t kind, rtStream_t stream
 ) {
     auto &c = native_admission_transport::control();
+    if (c.defer_downloads && kind == RT_MEMCPY_DEVICE_TO_HOST) {
+        if (bytes > capacity || !dst || !src || !stream) return -2;
+        if (src == c.failed_download_source) return c.async_copy_rc;
+        std::lock_guard<std::mutex> lock(downloads_mutex);
+        c.async_downloads.push_back({dst, src, static_cast<size_t>(bytes), stream});
+        return 0;
+    }
     if (c.defer_async_copies && (kind == RT_MEMCPY_HOST_TO_DEVICE || kind == RT_MEMCPY_DEVICE_TO_DEVICE)) {
         if (bytes > capacity || (bytes != 0 && (dst == nullptr || src == nullptr))) return -2;
         c.deferred_copies.push_back({dst, src, static_cast<size_t>(bytes), kind, stream});
@@ -189,6 +226,7 @@ int rtStreamSynchronize(rtStream_t stream) {
         control.observed_streams.push_back(stream);
     }
     if (control.stream_sync_hook) control.stream_sync_hook();
+    if (control.stream_sync_rc == 0) complete_downloads(nullptr, stream);
     return control.stream_sync_rc;
 }
 int rtRegisterAllKernel(const rtDevBinary_t *, void **out) {
@@ -220,15 +258,7 @@ int aclrtCreateStream(aclrtStream *out) { return rtStreamCreate(out, 0); }
 int aclrtDestroyStream(aclrtStream stream) { return rtStreamDestroy(stream); }
 int aclrtMalloc(void **out, size_t bytes, int) { return rtMalloc(out, bytes, 0, 0); }
 int aclrtFree(void *pointer) { return rtFree(pointer); }
-int aclrtMallocHost(void **out, size_t bytes) {
-    auto &c = native_admission_transport::control();
-    ++c.host_allocations;
-    *out = nullptr;
-    if (c.host_alloc_rc != 0) return c.host_alloc_rc;
-    if (posix_memalign(out, 64, bytes) != 0) return -12;
-    ++c.live_host_allocations;
-    return 0;
-}
+int aclrtMallocHost(void **out, size_t bytes) { return allocate_pinned_host(out, bytes, true); }
 int aclrtFreeHost(void *pointer) { return rtFreeHost(pointer); }
 int aclrtCreateNotify(aclrtNotify *out, uint64_t) {
     auto &c = native_admission_transport::control();
@@ -276,17 +306,23 @@ int aclrtDestroyEvent(aclrtEvent p) {
 }
 int aclrtRecordEvent(aclrtEvent event, aclrtStream stream) {
     auto &c = native_admission_transport::control();
+    std::lock_guard<std::mutex> lock(downloads_mutex);
+    for (auto &copy : c.async_downloads) {
+        if (copy.stream == stream && !copy.event && !copy.complete) copy.event = event;
+    }
     if (c.trace_stream_events)
         c.stream_events.push_back({native_admission_transport::StreamEvent::Op::Record, stream, event});
     return 0;
 }
 int aclrtResetEvent(aclrtEvent, aclrtStream) { return 0; }
-int aclrtQueryEventStatus(aclrtEvent, aclrtEventRecordedStatus *out) {
+int aclrtQueryEventStatus(aclrtEvent event, aclrtEventRecordedStatus *out) {
+    if (native_admission_transport::control().events_complete) complete_downloads(event, nullptr);
     *out = native_admission_transport::control().events_complete ? ACL_EVENT_RECORDED_STATUS_COMPLETE :
                                                                    ACL_EVENT_RECORDED_STATUS_NOT_READY;
     return 0;
 }
-int aclrtSynchronizeEventWithTimeout(aclrtEvent, int32_t) {
+int aclrtSynchronizeEventWithTimeout(aclrtEvent event, int32_t) {
+    if (native_admission_transport::control().event_wait_rc == 0) complete_downloads(event, nullptr);
     return native_admission_transport::control().event_wait_rc;
 }
 int aclrtEventGetTimestamp(aclrtEvent, uint64_t *out) {

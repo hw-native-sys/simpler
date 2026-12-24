@@ -281,9 +281,6 @@ public:
     void release_native_run_reservation(const void *owner);
     void release_native_run_observation(const void *owner);
     bool owns_native_run_observation(const void *owner) const;
-    bool retire_run_workspace(
-        uint32_t slot, const WorkspaceManager::Run &run, bool retain_host_outputs, void **retired_unmanaged_staging
-    );
     bool native_runs_outstanding(bool include_caller_owners = true) const;
     bool has_retirable_predecessor(uint32_t preparing_slot) const;
     struct RunStreams;
@@ -632,6 +629,9 @@ public:
     int
     acquire_host_transfer_staging(uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **host_out);
     void release_host_transfer_staging(uint32_t pipeline_slot) noexcept;
+    // Only retry the failed allocation. Its caller may already own a stream or a queue lease.
+    int
+    allocate_required_pinned_host(void **ptr, size_t bytes, int (*allocate)(void **, size_t) = allocate_rt_pinned_host);
     void get_graph_staging(uint32_t pipeline_slot, void **addr, std::size_t *size);
     /**
      * Take this run's packed Graph section into the slot's launch package.
@@ -1577,6 +1577,8 @@ public:
         PreparedExecution(PreparedExecution &&other) noexcept :
             identity(other.identity),
             runtime(std::exchange(other.runtime, nullptr)),
+            output_staging(std::move(other.output_staging)),
+            direct_output_copy(std::exchange(other.direct_output_copy, false)),
             config(other.config),
             dfx(std::move(other.dfx)),
             scope_stats_capacity(other.scope_stats_capacity),
@@ -1623,6 +1625,10 @@ public:
 
         NativeRunIdentity identity{};
         Runtime *runtime{nullptr};
+        // The stream owns these bytes until its completion is proved. The slot may then reuse them.
+        std::shared_ptr<std::byte> output_staging;
+        // Selected before submission only if the pinned allocation budget is exhausted.
+        bool direct_output_copy{false};
         CallConfig config{};
         /**
          * This run's diagnostics configuration, resolved from its own config.
@@ -1717,6 +1723,7 @@ public:
     virtual bool supports_execution_gate() const { return false; }
     virtual int bind_execution_gate(PreparedExecution &) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
     int prepare_execution_gate(PreparedExecution &prepared);
+
     int rollback_unsubmitted_execution_gate(PreparedExecution &prepared);
     bool execution_gate_diagnostics_eligible(const PreparedExecution &prepared) const;
     int withdraw_gate_cancelled_swimlane(PreparedExecution &prepared);
@@ -1740,8 +1747,12 @@ public:
 
         std::unique_ptr<PreparedExecution> prepared;
         LaunchProgress progress{LaunchProgress::NotStarted};
+        // Direct D2H can fail before the SDK observer runs. Keep its error separate.
+        int direct_output_rc{0};
         RunStreamPair::RetirementReceipt stream_retirement;
     };
+
+    static void finish_program_outputs(ActiveExecution &active, const HostApi &api);
 
     bool observes_shared_program_streams(const PreparedExecution &run) const {
         return !execution_mode_latch().is_kernel() && !run.caller_owns_submission && run.caller_stream == nullptr &&
@@ -2300,6 +2311,7 @@ protected:
     };
 
     void reclaim_after_refusal(uint32_t requesting_slot);
+    void detach_idle_staging(uint32_t requesting_slot);
 
     template <typename Attempt>
     GrowthAttempt grow_with_one_retry(uint32_t requesting_slot, bool rollback_before_retry, Attempt attempt) {
@@ -2554,6 +2566,9 @@ protected:
      * armed, so every teardown path may call it.
      */
     void retire_run_fence(const PreparedExecution &prepared) noexcept;
+
+    int reserve_program_outputs(PreparedExecution &prepared);
+    int queue_program_outputs(PreparedExecution &prepared, rtStream_t stream);
 
     // ---- Queued waits on this run's boundaries ---------------------------
     //
@@ -3222,6 +3237,10 @@ protected:
         std::shared_ptr<AlignedImageStorage> storage;
         std::unique_ptr<std::atomic<bool>> checked_out;
     };
+    int reclaim_idle_transfers_locked(bool &reclaimed);
+    int acquire_transfer_storage_locked(
+        uint32_t slot, size_t bytes, size_t alignment, void **out, bool *out_of_memory = nullptr
+    );
     RunResourceSlots<HostTransferStagingSlot> host_transfer_staging_;
     std::shared_ptr<RetainedSchedulerStorage> shared_scheduler_state_;
     std::mutex calendar_feedback_mutex_;

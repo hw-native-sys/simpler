@@ -131,8 +131,7 @@ def _controlled_admission_fault(monkeypatch, tmp_path, fault="propagated"):
                 if fault == "wrong_good_output":
                     self.output[-1] += 1
                 return
-            if fault == "copied_failure":
-                self.output[-1] = 1
+            self.output[-1] = 1  # Failure leaves output bytes unspecified.
             if fault == "arbitrary_error":
                 raise RuntimeError("unrelated teardown failure")
             if fault in ("independent_observations", "missing_independent_anchor"):
@@ -246,7 +245,6 @@ def test_automatic_admission_accepts_each_owned_stream_observer(monkeypatch, tmp
         ("missing_root", "missing or conflicting owned invocation"),
         ("conflicting_native", "unsupported or unowned stream error"),
         ("missing_independent_anchor", "no handle independently reported"),
-        ("copied_failure", "failed observation copied output"),
         ("wrong_good_output", "successful call.*incorrect output"),
         ("missing_join", "timed out observing this failing successor joined"),
         ("first_observer_good_missing_native", "unsupported or unowned stream error"),

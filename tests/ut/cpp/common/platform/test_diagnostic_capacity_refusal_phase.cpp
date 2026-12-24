@@ -761,10 +761,7 @@ TEST(DiagnosticCapacityRefusalPhaseTest, TraceAllocationFailureKeepsStagingAndRe
                 bool ok = !escaped && injected && rc == expected_rc && retained_result && staging_owned &&
                           run.state()->physical_complete && run.runner.claim_held_by(run.storage.handle()) &&
                           run.state()->runtime.get() == runtime_owner &&
-                          run.state()->active_execution.get() == execution_owner &&
-                          std::all_of(output.begin(), output.end(), [](unsigned char value) {
-                              return value == 0x71;
-                          });
+                          run.state()->active_execution.get() == execution_owner;
                 const int retry_rc = blocking ? simpler_wait_run_completion(&run.runner, run.storage.handle()) :
                                                 simpler_poll_run(&run.runner, run.storage.handle());
                 const bool claim_after_retry = run.runner.claim_held_by(run.storage.handle());
@@ -863,9 +860,11 @@ TEST(DiagnosticCapacityRefusalPhaseTest, ObserversReuseConsumedDrainAndKeepItsBu
                 EXPECT_TRUE(run.state()->execution_retired);
             }
             EXPECT_EQ(run.finalize(), business_rc);
-            EXPECT_TRUE(std::all_of(output.begin(), output.end(), [&](unsigned char value) {
-                return value == (business_rc == 0 ? 0x42 : 0x71);
-            }));
+            if (business_rc == 0) {
+                EXPECT_TRUE(std::all_of(output.begin(), output.end(), [](unsigned char value) {
+                    return value == 0x42;
+                }));
+            }
             EXPECT_EQ(run.runner.drain_calls, 1);
             EXPECT_EQ(run.runner.empty_drain_calls, 0);
             EXPECT_FALSE(run.runner.native_runs_outstanding());
@@ -988,69 +987,31 @@ TEST(DiagnosticCapacityRefusalPhaseTest, RetiredResultsAndOutputSurviveTheSucces
         }
         ASSERT_TRUE(run.state()->runtime->has_pending_outputs());
         EXPECT_EQ(run.state()->runtime->get_orch_args().tensor(0).data_as<void>(), backing);
-        EXPECT_EQ(output.front(), 0x71);
         EXPECT_EQ(simpler_finalize_run(&run.runner, successor.handle()), -6543);
         EXPECT_TRUE(run.runner.native_runs_outstanding());
         EXPECT_FALSE(run.state()->result_observed);
         EXPECT_EQ(simpler_wait_run(&run.runner, run.storage.handle()), business_rc);
         EXPECT_EQ(run.finalize(), business_rc);
-        EXPECT_TRUE(std::all_of(output.begin(), output.end(), [&](unsigned char value) {
-            return value == (business_rc == 0 ? 0x42 : 0x71);
-        }));
+        if (business_rc == 0) {
+            EXPECT_TRUE(std::all_of(output.begin(), output.end(), [](unsigned char value) {
+                return value == 0x42;
+            }));
+        }
         EXPECT_EQ(run.runner.drain_calls, 2);
         EXPECT_EQ(run.runner.empty_drain_calls, 0);
         EXPECT_FALSE(run.runner.native_runs_outstanding());
     }
 }
 
-TEST(DiagnosticCapacityRefusalPhaseTest, OutputDeliveryDoesNotChangeObservationOrCleanup) {
-    for (int delivery : {-1, 0, 1}) {
-        for (int business_rc : {0, -735}) {
-            SCOPED_TRACE(delivery);
-            SCOPED_TRACE(business_rc);
-            PreparedRun run;
-            run.runner.refuse_for_capacity = false;
-            run.runner.consume_drain_once = true;
-            run.runner.drain_rc = business_rc;
-            ASSERT_TRUE(run.runner.stand_up());
-            ASSERT_EQ(run.prepare(CallConfig{}), 0);
-            std::array<unsigned char, 64> output;
-            void *const backing = run.stage_output(output);
-            ASSERT_NE(backing, nullptr);
-            ASSERT_EQ(run.launch(), 0);
-            ASSERT_EQ(simpler_wait_run_completion(&run.runner, run.storage.handle()), 0);
-            EXPECT_EQ(output.front(), 0x71);
-            EXPECT_EQ(simpler_wait_run(&run.runner, run.storage.handle()), business_rc);
-            const int rc = delivery < 0 ?
-                               run.finalize() :
-                               simpler_finalize_run_with_delivery(&run.runner, run.storage.handle(), delivery);
-            EXPECT_EQ(rc, business_rc);
-            EXPECT_TRUE(std::all_of(output.begin(), output.end(), [&](unsigned char value) {
-                return value == (delivery != 0 && business_rc == 0 ? 0x42 : 0x71);
-            }));
-            EXPECT_EQ(run.runner.drain_calls, 1);
-            EXPECT_EQ(run.runner.empty_drain_calls, 0);
-            EXPECT_FALSE(run.runner.native_runs_outstanding());
-            std::fprintf(
-                stderr, "SIM_FINALIZE_DELIVERY flag=%d native=%d finalize=%d host=%u drain=%d\n", delivery, business_rc,
-                rc, output.front(), run.runner.drain_calls
-            );
-        }
-    }
-}
-
-TEST(DiagnosticCapacityRefusalPhaseTest, WithheldUnsubmittedDeliveryKeepsTheCleanRefusalProof) {
+TEST(DiagnosticCapacityRefusalPhaseTest, UnsubmittedFinalizeKeepsTheCleanRefusalProof) {
     PreparedRun run;
     ASSERT_TRUE(run.runner.stand_up());
     ASSERT_EQ(run.prepare(CallConfig{}), 0);
-    EXPECT_EQ(
-        simpler_finalize_run_with_delivery(&run.runner, run.storage.handle(), 2), PTO_RUNTIME_ERR_INVALID_ARGUMENT
-    );
     EXPECT_EQ(run.phase(), NativeRunPhase::Prepared);
     EXPECT_TRUE(run.runner.claim_held_by(run.storage.handle()));
     ASSERT_EQ(run.launch(), SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL);
     EXPECT_EQ(run.phase(), NativeRunPhase::Prepared);
-    EXPECT_EQ(simpler_finalize_run_with_delivery(&run.runner, run.storage.handle(), 0), 0);
+    EXPECT_EQ(run.finalize(), 0);
     EXPECT_TRUE(consume_released_preparation(run.storage.handle(), get_runtime_size(), &run.runner));
     EXPECT_EQ(run.runner.drain_calls, 0);
     EXPECT_FALSE(run.runner.native_runs_outstanding());
@@ -1151,7 +1112,7 @@ TEST(DiagnosticCapacityRefusalPhaseTest, ClockExportFollowsItsRootAfterSlotReuse
 }
 
 namespace {
-void check_sim_finalize_prefix_allocation_failure(bool launched, bool delivery_entry) {
+void check_sim_finalize_prefix_allocation_failure(bool launched, bool detail_entry) {
     PreparedRun run;
     ASSERT_TRUE(run.runner.stand_up());
     CallConfig config = diagnostic_config();
@@ -1174,8 +1135,10 @@ void check_sim_finalize_prefix_allocation_failure(bool launched, bool delivery_e
     std::vector<unsigned char> carrier(get_runtime_size());
     std::memcpy(carrier.data(), run.storage.handle(), carrier.size());
     const auto finalize = [&] {
-        return delivery_entry ? simpler_finalize_run_with_delivery(&run.runner, run.storage.handle(), 1) :
-                                run.finalize();
+        char detail[96]{};
+        return detail_entry ?
+                   simpler_finalize_run_with_detail(&run.runner, run.storage.handle(), detail, sizeof(detail)) :
+                   run.finalize();
     };
     auto &fault = finalize_prefix_test::prefix_allocation_fault;
     fault = {true, 0, 0};
@@ -1189,8 +1152,8 @@ void check_sim_finalize_prefix_allocation_failure(bool launched, bool delivery_e
     }
     const bool fault_unconsumed = std::exchange(fault.armed, false);
     std::printf(
-        "FINALIZE_PREFIX backend=sim launched=%d delivery_entry=%d consumed=%zu escaped=%d rc=%d bytes=%zu\n", launched,
-        delivery_entry, fault.consumed, escaped, rc, fault.bytes
+        "FINALIZE_PREFIX backend=sim launched=%d detail_entry=%d consumed=%zu escaped=%d rc=%d bytes=%zu\n", launched,
+        detail_entry, fault.consumed, escaped, rc, fault.bytes
     );
     EXPECT_FALSE(fault_unconsumed);
     EXPECT_EQ(fault.consumed, 1u);
@@ -1228,16 +1191,16 @@ void check_sim_finalize_prefix_allocation_failure(bool launched, bool delivery_e
 }  // namespace
 
 TEST(DiagnosticCapacityRefusalPhaseTest, FinalizePrefixAllocationFailureKeepsPreparedOwnerRetryable) {
-    for (bool delivery_entry : {false, true}) {
-        SCOPED_TRACE(delivery_entry);
-        check_sim_finalize_prefix_allocation_failure(false, delivery_entry);
+    for (bool detail_entry : {false, true}) {
+        SCOPED_TRACE(detail_entry);
+        check_sim_finalize_prefix_allocation_failure(false, detail_entry);
     }
 }
 
 TEST(DiagnosticCapacityRefusalPhaseTest, FinalizePrefixAllocationFailureKeepsLaunchedOwnerRetryable) {
-    for (bool delivery_entry : {false, true}) {
-        SCOPED_TRACE(delivery_entry);
-        check_sim_finalize_prefix_allocation_failure(true, delivery_entry);
+    for (bool detail_entry : {false, true}) {
+        SCOPED_TRACE(detail_entry);
+        check_sim_finalize_prefix_allocation_failure(true, detail_entry);
     }
 }
 #if defined(__linux__)

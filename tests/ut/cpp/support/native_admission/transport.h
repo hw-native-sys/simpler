@@ -18,6 +18,7 @@
 #include <utility>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 #include "runtime/rt.h"
 namespace native_admission_transport {
@@ -27,6 +28,14 @@ struct AsyncCopy {
     size_t bytes;
     rtMemcpyKind_t kind;
     rtStream_t stream;
+};
+struct Download {
+    void *destination;
+    const void *source;
+    size_t bytes;
+    rtStream_t stream;
+    void *event{nullptr};
+    bool complete{false};
 };
 struct StreamEvent {
     enum class Op { Record, Wait };
@@ -49,6 +58,9 @@ struct Control {
     int host_free_rc{0};
     size_t host_allocations{0};
     size_t live_host_allocations{0};
+    size_t pinned_available{std::numeric_limits<size_t>::max()};
+    std::unordered_map<void *, size_t> budgeted_pinned;
+    std::vector<size_t> pinned_refusals;
     void *selected_host_free{nullptr};
     int selected_host_free_rc{0};
     size_t selected_host_free_attempts{0};
@@ -74,6 +86,9 @@ struct Control {
     void *failed_async_destination{nullptr};
     int async_copy_rc{0};
     std::vector<AsyncCopy> deferred_copies;
+    bool defer_downloads{false};
+    const void *failed_download_source{nullptr};
+    std::vector<Download> async_downloads;
     std::vector<void *> private_upload_streams;
     int private_upload_rc{0};
     int free_rc{0};

@@ -685,11 +685,16 @@ device_worker_main(device_id)
                                                  + rtKernelLaunchWithHandleV2
                                                  + record core_done on that stream
                   launch_aicpu_kernel(Run)     rtsLaunchCpuKernel, cached rtFuncHandle
+                                                 + wait core_done for staged Program outputs
+                                                 + queue output D2H when pinned storage is available
                                                  + record cpu_done on that stream
                   publish acceptance from the completed launch receipt
-              simpler_poll_run(...)            nonblocking child progress query
-                DeviceRunner::poll_execution(active) nonblocking query of this run's
-                                                 two completion boundaries
+              simpler_poll_run(...)            check progress and retire a ready run
+                DeviceRunner::poll_execution(active) query this run's completion
+                                                 boundaries without waiting
+                finish_run_bindings(...)       after completion, copy staged bytes
+                                                 to the caller or perform synchronous
+                                                 D2H if pinned storage ran out
               simpler_wait_run(...)
                 DeviceRunner::drain_execution(active) wait on this run's two
                                                  boundaries, then read the
@@ -697,7 +702,7 @@ device_worker_main(device_id)
                                                  synchronize — the only call
                                                  that produces one
                                                  (docs/design/run-completion-fence.md)
-              simpler_finalize_run(...)        rtMemcpy results back; destroy state
+              simpler_finalize_run(...)        ensure retirement, validate and release
 
     ChipWorker.finalize()
       finalize_device(ctx)                     rtDeviceReset()

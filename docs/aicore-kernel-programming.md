@@ -106,7 +106,8 @@ Program and Kernel execution: an eager caller stream or captured model must
 observe the failure without depending on a Program Host observer. A failed
 stream is not a physical-completion or device-health proof; its resources and
 Worker remain isolated until the platform can establish safe retirement and
-recovery. Failed Program outputs are not delivered to the caller.
+recovery. A failed Program call can have already written its Host outputs.
+Their [contents are unspecified](execution-model.md#program-host-outputs).
 
 Local A2/A3 TMR also supports partial SPMD failure, gated dispatch and
 cooperatively cancellable MIX lanes. A lane that can wait for a failed partner
@@ -146,8 +147,8 @@ Cleanup checks both orchestration and scheduler error channels, even when an
 earlier orchestration error outranks a scheduler tracking error. The selected
 primary error remains unchanged, including the final nonzero AICPU return and
 caller-stream or captured-model failure; no Host-only success path is used.
-On hardware, RTS can report 507018 and block safe result copy-back even
-after AICPU reports a completed drain. The original
+On hardware, RTS can report 507018 even after AICPU reports a completed
+drain. Discard the failed run's outputs. The original
 code and drain result remain in device logs; this contract does not promise
 Host code recovery or reuse through that platform failure path.
 
@@ -174,8 +175,8 @@ status, not an additional value accepted by `report_kernel_error`.
 
 Cancellation uses the same cooperative core exit and registered-request drain.
 It does not manufacture missing notifications, prove remote retirement, or
-make a failed Worker reusable. AICPU/stream failure and failed-output isolation
-remain in force. Remote or nested L3 propagation, HBG, A5 and direct Kernel
+make a failed Worker reusable. AICPU and stream errors still propagate.
+Treat cancelled outputs as invalid. Remote or nested L3 propagation, HBG, A5 and direct Kernel
 mode require separate cancellation protocols. Checks belong before the unsafe
 operation and must respect the operator's valid shape, masking, and index
 semantics. The runtime does not insert checks into existing kernels.

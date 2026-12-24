@@ -369,8 +369,7 @@ class TestRunStreamReuseHbg(SceneTestCase):
                 test_args = self.generate_args({})
                 test_args.a.add_(index)
                 test_args.b.add_(2 * index)
-                sentinel = -1000.0 - index
-                test_args.f.fill_(sentinel)
+                test_args.f.fill_(-1000.0 - index)
                 golden = test_args.clone()
                 self.compute_golden(golden, {})
                 chip_args, output_names = _build_chip_task_args(test_args, signature)
@@ -379,7 +378,6 @@ class TestRunStreamReuseHbg(SceneTestCase):
                     "chip_args": chip_args,
                     "golden": golden,
                     "outputs": output_names,
-                    "sentinel": sentinel,
                     "run": None,
                 }
                 records.append(record)
@@ -388,25 +386,18 @@ class TestRunStreamReuseHbg(SceneTestCase):
                 )
                 record["run"] = native_run
                 storage = chip_worker.runtime_buffer_addr(native_run)
-                staging = chip_worker.retained_temp_addr(slot_id)
-                assert storage != 0 and staging != 0
-                assert all(storage != old["storage"] and staging != old["staging"] for old in records[:-1])
-                record.update(storage=storage, staging=staging)
+                assert storage != 0 and chip_worker.retained_temp_addr(slot_id) != 0
+                assert all(storage != old["storage"] for old in records[:-1])
+                record["storage"] = storage
                 chip_worker._launch_native_run(native_run)
                 deadline = time.monotonic() + 60.0
                 while not chip_worker._poll_native_run(native_run):
                     assert time.monotonic() < deadline, "native execution did not physically retire"
                     time.sleep(0)
-                # Physical progress releases capacity, not these calls' HOST outputs.
+                # The slot can be reused while the original call still owns its result.
                 for owner in records:
                     assert chip_worker.runtime_buffer_addr(owner["run"]) == owner["storage"]
-                    assert torch.all(owner["args"].f == owner["sentinel"]), (
-                        "physical poll delivered an unresolved output"
-                    )
                 stream_counts.append(st_worker.run_stream_set_create_count)
-            # host_build_graph serves every bank's graph heap from the Worker's
-            # shared ScratchPool, so the per-run runtime and staging addresses
-            # above are the ownership evidence; a per-bank heap base is not.
             # Both same-slot successors are admitted before any strong observation.
             while records:
                 record = records[-1]

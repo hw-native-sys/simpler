@@ -216,7 +216,7 @@ int wait_run_completion(void *, void *runtime) {
     return 0;
 }
 
-int finalize_run(void *ctx, void *runtime, int) {
+int finalize_run(void *ctx, void *runtime, char *, size_t) {
     const uint32_t slot = slot_of(runtime);
     g_events.push_back("finalize" + std::to_string(slot));
     if (g_finalize_no_submission[slot] && g_finalize_rc[slot] == 0) {
@@ -226,8 +226,8 @@ int finalize_run(void *ctx, void *runtime, int) {
     return g_finalize_rc[slot];
 }
 
-int finalize_with_transient_failure(void *ctx, void *storage, int delivery) {
-    const int rc = finalize_run(ctx, storage, delivery);
+int finalize_with_transient_failure(void *ctx, void *storage, char *detail, size_t capacity) {
+    const int rc = finalize_run(ctx, storage, detail, capacity);
     const uint64_t tag = rc ? kNativeRunContextMagic : 0;
     std::memcpy(storage, &tag, sizeof(tag));
     g_finalize_rc[slot_of(storage)] = 0;
@@ -627,8 +627,8 @@ TEST(ChipRunLaneTest, FrameworkKnownIntactCleanupRetryNeverRelaunchesOrStrongWai
 TEST(ChipRunLaneTest, FrameworkWaitRetriesIntactFinalizeAndPreservesFirstError) {
     ChipWorker worker;
     prime_capture_worker(worker);
-    worker.finalize_run_fn_ = [](void *ctx, void *runtime, int deliver_outputs) {
-        const int rc = finalize_run(ctx, runtime, deliver_outputs);
+    worker.finalize_run_fn_ = [](void *ctx, void *runtime, char *detail, size_t capacity) {
+        const int rc = finalize_run(ctx, runtime, detail, capacity);
         const uint64_t tag = rc == 0 ? 0 : kNativeRunContextMagic;
         std::memcpy(runtime, &tag, sizeof(tag));
         return rc;
@@ -2209,8 +2209,8 @@ TEST(ChipRunLaneTest, CallerOwnedRunFinalizedDuringCreditWaitRechecksTheExecutin
     worker->device_ctx_ = &context;
     static std::atomic<uint64_t> generation{1};
     generation.store(1);
-    worker->finalize_run_fn_ = [](void *ctx, void *runtime, int mode) {
-        const int rc = finalize_run(ctx, runtime, mode);
+    worker->finalize_run_fn_ = [](void *ctx, void *runtime, char *detail, size_t capacity) {
+        const int rc = finalize_run(ctx, runtime, detail, capacity);
         if (rc == 0 && generation.load() == 1) generation.fetch_add(1);
         return rc;
     };
@@ -2712,7 +2712,7 @@ TEST(ChipRunLaneTest, OriginCleanupProgressDoesNotReplaceTheHistoricalLaunchErro
     auto reference = origin_ref(state);
     int started = 0;
     state->register_model_destroy_notice(started);
-    worker->finalize_run_fn_ = [](void *, void *storage, int) {
+    worker->finalize_run_fn_ = [](void *, void *storage, char *, size_t) {
         g_events.push_back("finalize" + std::to_string(slot_of(storage)));
         const uint64_t tag = g_finalize_rc[0] != 0 ? kNativeRunContextMagic : 0;
         std::memcpy(storage, &tag, sizeof(tag));
@@ -3232,7 +3232,7 @@ TEST(ChipRunLaneTest, AclModelNoticeKeepsTheCheckedReleaseFailureRetryable) {
     state->submit();
     ASSERT_EQ(transport.registrations.size(), 1u);
     transport.registrations.front().notify();
-    worker->finalize_run_fn_ = [](void *, void *storage, int) {
+    worker->finalize_run_fn_ = [](void *, void *storage, char *, size_t) {
         uint64_t tag = g_finalize_rc[0] ? kNativeRunContextMagic : 0;
         std::memcpy(storage, &tag, sizeof(tag));
         return g_finalize_rc[0];

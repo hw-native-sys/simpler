@@ -64,7 +64,6 @@ def test_input_index_reaches_host(st_platform, st_device_ids, capfd, index, runt
             return
         with pytest.raises(RuntimeError):
             worker.run(handle, task_args, config)
-        assert args.output.item() == 77
     finally:
         worker.close()
     # The failure can reach the caller before the host finishes logging the diagnostic.

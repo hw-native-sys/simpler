@@ -914,8 +914,8 @@ allocates a separate 128-byte owner record for each physical queue row. The
 domain retains these records together with its workspace. A Core that
 observes the deferred condition owns the row while advancing its SQ and CQ tails
 and ringing its CQ doorbell. The next Run can submit to the same domain once the
-previous chip execution and its queues have drained. Any Host copy-back still
-holds the domain backing until its original Run finalizes.
+previous chip execution and its queues have drained. Domain and operand
+borrows cover all outstanding transfers.
 
 The AICore consumes CQEs on the normal path. After every core acknowledges
 retirement, the last AICPU participant checks the Run's bound URMA queues

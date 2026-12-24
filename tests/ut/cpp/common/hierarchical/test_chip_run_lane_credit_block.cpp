@@ -108,7 +108,7 @@ int wait_run_completion(void *, void *runtime) {
     return 0;
 }
 
-int finalize_run(void *, void *runtime, int) {
+int finalize_run(void *, void *runtime, char *, size_t) {
     g_events.push_back("finalize" + std::to_string(slot_of(runtime)));
     if (g_finalize_throws) return PTO_RUNTIME_ERR_INTERNAL;
     return g_finalize_rc;

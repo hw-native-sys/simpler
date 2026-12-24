@@ -34,8 +34,8 @@ lanes and guard regions must stay unchanged. Test-owned observations record
 early entry, missing context and bounded-producer failures. Each successful run
 also requires fresh swimlane evidence identifying the AICore resident producer.
 Successful numerical checks do not inspect scheduler directories, leases, check
-queues or join counters. Failed runs skip tensor copy-back, so
-zero host rows cannot establish whether a consumer ran. For Graph overflow
+queues or join counters. Failed Host outputs are unspecified, so use
+device traces to check whether a consumer ran. For Graph overflow
 a partial capture must report the overflow and identify Graph materialization.
 The test rejects any recorded inner or post-EXIT consumer execution in
 either AICore tasks or Calendar events. The partial trace covers only the

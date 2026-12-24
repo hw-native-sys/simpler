@@ -176,19 +176,19 @@ class PeerCounterRunner:
             args.add_scalar(int(value))
         return args
 
-    def _save_diagnostics(self, capture, epoch, value_tag, reset, error=None):
+    def _save_diagnostics(self, capture, epoch, value_tag, reset, error, *, outputs_ready):
         evidence = {
             "signal_epoch": epoch,
             "value_tag": value_tag,
             "reset_window": reset,
             "pressure": self.pressure,
             "error": error,
-            "host_diagnostics": [value.tolist() for value in self.diag],
-            "host_registration": [value.tolist() for value in self.registration],
-            "host_output": [value.tolist() for value in self.output],
             "captures": [str(path.relative_to(capture)) for path in capture.rglob("chip_swimlane_records.json")],
-            "note": ("On a failed invocation these Host buffers do not prove that device copyback completed."),
         }
+        if outputs_ready:
+            evidence["host_diagnostics"] = [value.tolist() for value in self.diag]
+            evidence["host_registration"] = [value.tolist() for value in self.registration]
+            evidence["host_output"] = [value.tolist() for value in self.output]
         (capture / "peer-counter-diagnostics.json").write_text(json.dumps(evidence, indent=2) + "\n")
 
     def run(self, epoch, value_tag, *, reset):
@@ -242,14 +242,16 @@ class PeerCounterRunner:
                 )
 
         failure = None
+        outputs_ready = False
         try:
             self.worker.submit(orchestrate, config=config).wait(timeout=30)
+            outputs_ready = True
             self._check(capture, epoch, value_tag, inputs)
         except BaseException as error:
             failure = repr(error)
             raise
         finally:
-            self._save_diagnostics(capture, epoch, value_tag, reset, failure)
+            self._save_diagnostics(capture, epoch, value_tag, reset, failure, outputs_ready=outputs_ready)
 
     def _audit_calendar_capture(self, capture, rank, expected_executions, expected_waiters):
         paths = list((capture / f"rank_{rank}").rglob("chip_swimlane_records.json"))

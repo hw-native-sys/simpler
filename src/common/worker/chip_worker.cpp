@@ -420,9 +420,7 @@ void ChipWorker::init(
         wait_run_completion_fn_ = module->required<SimplerNativeRunFn>("simpler_wait_run_completion");
         progress_run_observation_fn_ =
             module->required<decltype(progress_run_observation_fn_)>("simpler_progress_run_observation");
-        finalize_with_error_fn_ =
-            module->optional<decltype(finalize_with_error_fn_)>("simpler_finalize_run_with_error");
-        finalize_run_fn_ = module->required<SimplerFinalizeRunFn>("simpler_finalize_run_with_delivery");
+        finalize_run_fn_ = module->required<SimplerFinalizeRunFn>("simpler_finalize_run_with_detail");
         // A backend without stream observation cannot accept this private owner
         // transfer. It never falls back to ordinary strong finalization.
         transfer_completed_run_fn_ = module->optional<SimplerNativeRunFn>("simpler_transfer_completed_kernel_run");
@@ -1082,7 +1080,6 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     wait_run_fn_ = nullptr;
     wait_run_completion_fn_ = nullptr;
     progress_run_observation_fn_ = nullptr;
-    finalize_with_error_fn_ = nullptr;
     finalize_run_fn_ = nullptr;
     transfer_completed_run_fn_ = nullptr;
     observe_framework_submissions_fn_ = nullptr;
@@ -1572,7 +1569,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
         std::unique_lock<std::mutex> lk(native_run_mu_);
         if (admit_pipeline_generation && !pipeline_generations_.admit(lease)) {
             lk.unlock();
-            (void)finalize_run_fn_(device_ctx_, run_storage, 0);
+            (void)finalize_run_fn_(device_ctx_, run_storage, nullptr, 0);
             throw std::runtime_error(
                 "native-run pipeline lease generation became stale while prepare was in progress " +
                 format_native_run_identity(run)
@@ -1685,7 +1682,7 @@ bool ChipWorker::transfer_native_run(const ChipWorkerNativeRun &run, bool *conte
     validate_execution_process();
     if (transfer_completed_run_fn_ == nullptr)
         throw UnsupportedRuntimeOperation("runtime has no framework transfer operation");
-    const auto outcome = finalize_native_run_entry(run.entry_, FinalizeMode::FrameworkTransfer, false);
+    const auto outcome = finalize_native_run_entry(run.entry_, FinalizeMode::FrameworkTransfer);
     if (context_destroyed != nullptr) *context_destroyed = outcome.context_destroyed;
     if (outcome.fault == FinalizeFault::Reserved) return false;
     if (outcome.captured) std::rethrow_exception(outcome.captured);
@@ -1915,14 +1912,9 @@ void ChipWorker::note_native_run_result(NativeRunEntry &entry, int rc) noexcept 
     }
 }
 
-void ChipWorker::withhold_native_run_outputs(const ChipWorkerNativeRun &run) noexcept {
-    std::lock_guard<std::mutex> lk(native_run_mu_);
-    if (native_runs_.count(run.entry_)) run.entry_->outputs_withheld = true;
-}
-
 void ChipWorker::note_native_run_wait(NativeRunEntry &entry, int rc) noexcept {
     note_native_run_result(entry, rc);
-    // An error verdict does not establish last use. A nonblocking backend poll
+    // An error verdict does not establish last use. A backend poll
     // supplies the separate physical fact, including after a failed observer.
     int physical = SIMPLER_NATIVE_RUN_POLL_NOT_READY;
     try {
@@ -2076,8 +2068,8 @@ bool ChipWorker::progress_native_run_observation(const ChipWorkerNativeRun &run)
 bool ChipWorker::poll_native_run_impl(const ChipWorkerNativeRun &run, bool observation_requested) {
     validate_execution_process();
     const auto lease = acquire_native_run_op(run, NativeRunOp::Poll);
-    // Completion already established answers the question without a device call. A run another
-    // operation is inside reads as "not yet": a poll reports progress and never holds a thread.
+    // A completed run needs no device call. If another operation holds the
+    // lease, return immediately. Retiring a ready run can copy Host outputs.
     if (lease.status == LeaseStatus::Acquired || lease.status == LeaseStatus::AlreadyComplete)
         validate_execution_context();
     if (lease.status == LeaseStatus::AlreadyComplete) return true;
@@ -2145,13 +2137,12 @@ void ChipWorker::wait_native_run(const ChipWorkerNativeRun &run) {
 void ChipWorker::finalize_native_run(const ChipWorkerNativeRun &run) { finalize_native_run_impl(run, nullptr); }
 
 void ChipWorker::finalize_native_run_impl(
-    const ChipWorkerNativeRun &run, bool *no_submission_released, bool deliver_outputs, bool *context_destroyed
+    const ChipWorkerNativeRun &run, bool *no_submission_released, bool *context_destroyed
 ) {
     if (no_submission_released != nullptr) *no_submission_released = false;
     if (context_destroyed != nullptr) *context_destroyed = false;
     validate_execution_process();
-    const NativeRunFinalizeOutcome outcome =
-        finalize_native_run_entry(run.entry_, FinalizeMode::Caller, deliver_outputs);
+    const NativeRunFinalizeOutcome outcome = finalize_native_run_entry(run.entry_, FinalizeMode::Caller);
     if (context_destroyed != nullptr) *context_destroyed = outcome.context_destroyed;
     if (no_submission_released != nullptr && outcome.captured == nullptr &&
         (outcome.fault == FinalizeFault::None || outcome.fault == FinalizeFault::Failed)) {
@@ -2203,9 +2194,8 @@ void ChipWorker::clear_finalize_reservation_noexcept(NativeRunEntry &entry) noex
     }
 }
 
-ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_entry(
-    const std::shared_ptr<NativeRunEntry> &run, FinalizeMode mode, bool deliver_outputs
-) noexcept {
+ChipWorker::NativeRunFinalizeOutcome
+ChipWorker::finalize_native_run_entry(const std::shared_ptr<NativeRunEntry> &run, FinalizeMode mode) noexcept {
     const bool teardown = mode == FinalizeMode::Teardown;
     const bool transfer = mode == FinalizeMode::FrameworkTransfer;
     NativeRunFinalizeOutcome outcome;
@@ -2232,7 +2222,6 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_entry(
         native_run_ops_done_.wait(lk, [&] {
             return !run->op_in_flight;
         });
-        deliver_outputs = deliver_outputs && !run->outputs_withheld;
         lk.unlock();
         validate_execution_context();
     } catch (...) {
@@ -2247,7 +2236,6 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_entry(
     const NativeRunPhase phase = entry.phase;
     // The backend cancels and drains a pending gate during finalization, before releasing its carrier.
     const bool held = phase == NativeRunPhase::ENQUEUED_HELD;
-    if (held) deliver_outputs = false;
     int persisted_rc = entry.pending_rc;
     bool persisted = entry.pending_rc_set;
     const bool result_observed = entry.result_observed;
@@ -2284,15 +2272,8 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_entry(
         entered_finalize = true;
         const auto before = read_run_storage_tag(storage);
         try {
-            const int deliver = deliver_outputs && (!persisted || persisted_rc == 0) ? 1 : 0;
-            if (transfer) {
-                finalize_rc = transfer_completed_run_fn_(device_ctx_, storage);
-            } else if (finalize_with_error_fn_ != nullptr) {
-                finalize_rc =
-                    finalize_with_error_fn_(device_ctx_, storage, deliver, outcome.detail, sizeof(outcome.detail));
-            } else {
-                finalize_rc = finalize_run_fn_(device_ctx_, storage, deliver);
-            }
+            finalize_rc = transfer ? transfer_completed_run_fn_(device_ctx_, storage) :
+                                     finalize_run_fn_(device_ctx_, storage, outcome.detail, sizeof(outcome.detail));
             // A release marker already present at entry is noncanonical for a live run.
             if (before != RunStorageTag::Noncanonical) {
                 outcome.no_submission_released =
