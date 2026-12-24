@@ -140,7 +140,15 @@ from ._chip_affinity import bind_chip_cpus, plan_chip_cpus
 from ._host_exports import HostMemfd
 from ._parent_cancel import RUN_CANCELLATION_ATTEMPTS as _RUN_CANCELLATION_ATTEMPTS
 from ._parent_cancel import MailboxCancellation, ParentCancellation, bind_parent_run
-from ._registration_scope import WorkerRef, child_ref, select_targets, validate_child_orchestration, validate_target
+from ._registration_scope import (
+    WorkerRef,
+    check_callback_result,
+    child_ref,
+    require_synchronous_callback,
+    select_targets,
+    validate_child_orchestration,
+    validate_target,
+)
 from ._runtime_env import RuntimeEnvFields, a2a3_cleanup_timeout_s
 from ._scoped_registration import REGISTER_SUBTREE, UNREGISTER_SUBTREE, Registration
 from ._shared_memory import SharedMemoryAttachment
@@ -2020,6 +2028,7 @@ def _build_callable_registration(
         )
     if not callable(target):
         raise TypeError("Worker.register: non-ChipCallable target must be callable")
+    require_synchronous_callback(target, "Worker.register: Python target")
     selected: tuple[int, ...] = ()
     if workers is not None:
         if not workers or any(type(index) is not int for index in workers) or len(set(workers)) != len(workers):
@@ -2079,6 +2088,7 @@ def _load_py_callable_from_payload(payload: bytes):
     fn = cloudpickle.loads(serializer_payload)
     if not callable(fn):
         raise RuntimeError(f"python callable payload decoded to non-callable {type(fn).__name__}")
+    require_synchronous_callback(fn, "decoded Python callable")
     return fn
 
 
@@ -2089,6 +2099,7 @@ def _load_py_import_target(target: str):
         obj = getattr(obj, part)
     if not callable(obj):
         raise TypeError(f"python import target {target!r} is not callable")
+    require_synchronous_callback(obj, f"python import target {target!r}")
     return obj
 
 
@@ -2689,7 +2700,7 @@ def _sub_worker_loop(
             # callable computes on via torch.frombuffer(arg.buffer, ...).
             args_ptr = _buffer_field_addr(task_buf, _OFF_TASK_ARGS_BLOB)
             args = import_registry.mapped_args_from_blob(args_ptr, _MAILBOX_ARGS_CAPACITY)
-            fn(args)
+            check_callback_result(fn(args), "SubWorker callback")
         except Exception as e:  # noqa: BLE001
             return 1, _format_exc("sub_worker", e)
         return 0, ""
@@ -6845,7 +6856,7 @@ class Worker:
             weakref.WeakValueDictionary()
         )
         self._pending_unregister_cids: set[int] = set()
-        self._pending_remote_unregister_hashids: set[bytes] = set()
+        self._pending_unregister_hashids: set[bytes] = set()
         self._py_control_timeout_s = float(config.get("py_control_timeout_s", _PY_CONTROL_TIMEOUT_S))
         # Upper bound on how long the readiness barrier waits for a forked child
         # to report INIT_READY/INIT_FAILED before treating it as hung. Must be
@@ -8351,11 +8362,16 @@ class Worker:
         if digest in self._uncertain_hashids:
             raise RuntimeError(f"REGISTER_CLEANUP_UNCERTAIN: {_format_digest(digest)}")
 
+    @staticmethod
+    def _needs_local_slot(namespace: str, grant: Registration | None) -> bool:
+        return bool(grant.direct) if grant is not None else namespace != "REMOTE_TASK_DISPATCHER"
+
     def _install_registration_locked(
-        self, reg: _CallableRegistration, *, root_only: bool = False
+        self, reg: _CallableRegistration, *, grant: Registration | None = None
     ) -> tuple[CallableHandle, bool]:
         self._require_known_registration_locked(reg.digest)
         state = self._identity_registry.get(reg.digest)
+        is_new = state is None
         if state is not None:
             if state.slot_id in self._pending_unregister_cids:
                 raise RuntimeError(f"REGISTER_TOMBSTONE_ACTIVE: {reg.hashid}")
@@ -8367,32 +8383,34 @@ class Worker:
                 raise RuntimeError(f"HASHID_DESCRIPTOR_MISMATCH: {reg.hashid}")
             if state.eligible_worker_ids != reg.eligible_worker_ids:
                 raise RuntimeError(f"REMOTE_CALLABLE_ENDPOINT_SCOPE_MISMATCH: {reg.hashid}")
-            state.ref_count += 1
-            return self._make_handle_locked(state, reg.local_program), False
+        else:
+            state = _CallableIdentityState(
+                hashid=reg.hashid,
+                digest=reg.digest,
+                kind=reg.kind,  # type: ignore[arg-type]
+                target_namespace=reg.target_namespace,  # type: ignore[arg-type]
+                descriptor=reg.descriptor,
+                payload_digest=reg.payload_digest,
+                slot_id=-1,
+                target=reg.target,
+                eligible_worker_ids=reg.eligible_worker_ids,
+                python_payload=reg.payload if reg.target_namespace == "LOCAL_PYTHON" else None,
+            )
 
-        # Application callbacks never occupy a child executable slot.
-        slot_id = -1 if root_only or reg.target_namespace == "REMOTE_TASK_DISPATCHER" else self._allocate_cid()
-        state = _CallableIdentityState(
-            hashid=reg.hashid,
-            digest=reg.digest,
-            kind=reg.kind,  # type: ignore[arg-type]
-            target_namespace=reg.target_namespace,  # type: ignore[arg-type]
-            descriptor=reg.descriptor,
-            payload_digest=reg.payload_digest,
-            slot_id=slot_id,
-            target=reg.target,
-            ref_count=1,
-            eligible_worker_ids=reg.eligible_worker_ids,
-            python_payload=reg.payload if reg.target_namespace == "LOCAL_PYTHON" else None,
-        )
-        self._identity_registry[reg.digest] = state
-        if slot_id >= 0:
-            self._callable_registry[slot_id] = reg.target
-        return self._make_handle_locked(state, reg.local_program), True
-
-    def _drop_handle_locked(self, token: int) -> None:
-        self._live_handles.pop(token, None)
-        self._local_programs.pop(token, None)
+        # One digest can reach a direct child and a deeper subtree through
+        # different handles. Only the first direct acquisition needs a slot.
+        if self._needs_local_slot(reg.target_namespace, grant):
+            if state.slot_id < 0:
+                state.slot_id = self._allocate_cid()
+                self._callable_registry[state.slot_id] = state.target
+            state.direct_ref_count += 1
+        state.ref_count += 1
+        if is_new:
+            self._identity_registry[reg.digest] = state
+        handle = self._make_handle_locked(state, reg.local_program)
+        if grant is not None:
+            self._scoped_handles[handle._handle_id] = grant
+        return handle, is_new
 
     def _local_program_for(self, handle: CallableHandle | None) -> _LocalProgram | None:
         if handle is None or not self._local_programs:
@@ -8401,19 +8419,27 @@ class Worker:
             token = self._borrowed_handles.get(handle._handle_id, handle._handle_id)
             return self._local_programs.get(token)
 
-    def _rollback_handle_locked(self, handle: CallableHandle) -> None:
-        state = self._identity_registry.get(handle.digest)
-        self._drop_handle_locked(handle._handle_id)
-        if state is None:
-            return
+    def _release_handle_locked(self, handle: CallableHandle) -> None:
+        """Consume one acquisition on unregister or failed publication."""
+        state = self._identity_registry[handle.digest]
+        token = handle._handle_id
+        grant = self._scoped_handles.pop(token, None)
+        self._live_handles.pop(token, None)
+        self._local_programs.pop(token, None)
+        if self._needs_local_slot(state.target_namespace, grant):
+            state.direct_ref_count -= 1
         state.ref_count -= 1
-        if state.ref_count > 0:
-            return
-        if state.slot_id in self._pending_unregister_cids:
-            self._pending_unregister_cids.discard(state.slot_id)
-        if state.slot_id >= 0:
-            self._callable_registry.pop(state.slot_id, None)
-        self._identity_registry.pop(state.digest, None)
+        if state.slot_id not in self._pending_unregister_cids:
+            self._reclaim_registration_locked(state)
+
+    def _reclaim_registration_locked(self, state: _CallableIdentityState) -> None:
+        if state.slot_id >= 0 and state.direct_ref_count == 0:
+            self._callable_registry.pop(state.slot_id)
+            if state.ref_count:
+                # A live forwarding reference can acquire a new slot later.
+                state.slot_id = -1
+        if state.ref_count == 0:
+            self._identity_registry.pop(state.digest)
 
     def _resolve_handle_locked(
         self,
@@ -8948,8 +8974,7 @@ class Worker:
     def _acquire_registration(self, registration: Registration) -> CallableHandle:
         def reserve():
             with self._registry_lock:
-                handle, _ = self._install_registration_locked(registration.program, root_only=registration.root_only)
-                self._scoped_handles[handle._handle_id] = registration
+                handle, _ = self._install_registration_locked(registration.program, grant=registration)
                 return handle
 
         with self._hierarchical_start_cv:
@@ -8965,8 +8990,7 @@ class Worker:
                 registration.publish(self)
             except BaseException:
                 with self._registry_lock:
-                    self._scoped_handles.pop(handle._handle_id)
-                    self._rollback_handle_locked(handle)
+                    self._release_handle_locked(handle)
                 raise
             return handle
 
@@ -8989,12 +9013,12 @@ class Worker:
                     for run in itertools.chain(self._accepted_run_handles, self._abandoned_run_handles)
                 ):
                     raise RuntimeError("Worker.unregister: callable is referenced by an unretired run")
-                self._scoped_handles.pop(token)
                 if pending:
-                    self._pending_unregister_cids.add(state.slot_id)
+                    # Purely forwarded programs all have slot -1, so fence the release by digest.
+                    self._pending_unregister_hashids.add(state.digest)
                     self._live_handles.pop(token)
                 else:
-                    self._rollback_handle_locked(handle)
+                    self._release_handle_locked(handle)
                 return grant
 
         with self._hierarchical_start_cv:
@@ -9016,9 +9040,8 @@ class Worker:
             finally:
                 if pending:
                     with self._registry_lock:
-                        state = self._identity_registry[handle.digest]
-                        self._pending_unregister_cids.discard(state.slot_id)
-                        self._rollback_handle_locked(handle)
+                        self._pending_unregister_hashids.discard(handle.digest)
+                        self._release_handle_locked(handle)
 
     def register(
         self,
@@ -9127,7 +9150,9 @@ class Worker:
         # mutations before waiting for the unregister control to return.
         with self._registry_lock:
             state = self._identity_registry.get(digest)
-            return state is not None and state.slot_id in self._pending_unregister_cids
+            return digest in self._pending_unregister_hashids or (
+                state is not None and state.slot_id in self._pending_unregister_cids
+            )
 
     def _callable_transaction_lock(self, digest: bytes):
         # PREPARE, COMMIT, rollback and unregister share the peer's digest entry.
@@ -9149,7 +9174,7 @@ class Worker:
             self._post_init_register(target, handle.digest, is_new=is_new)
         except BaseException:
             with self._registry_lock:
-                self._rollback_handle_locked(handle)
+                self._release_handle_locked(handle)
             raise
         return handle
 
@@ -9172,7 +9197,7 @@ class Worker:
             self._chip_worker.register_callable(slot_id, target)
         except Exception:
             with self._registry_lock:
-                self._rollback_handle_locked(handle)
+                self._release_handle_locked(handle)
             raise
         return handle
 
@@ -9242,7 +9267,7 @@ class Worker:
                     raise
         except BaseException:
             with self._registry_lock:
-                self._rollback_handle_locked(handle)
+                self._release_handle_locked(handle)
             raise
         return handle
 
@@ -9733,19 +9758,11 @@ class Worker:
                 ):
                     raise RuntimeError("CallableHandle is retained by an unretired run")
                 if state.target_namespace == "REMOTE_TASK_DISPATCHER":
-                    if digest in self._pending_remote_unregister_hashids:
+                    if digest in self._pending_unregister_hashids:
                         raise KeyError("UNREGISTER_TOMBSTONE_ACTIVE: remote callable handle already pending unregister")
-                    self._rollback_handle_locked(handle_or_slot)
-                    return True
-                cid = state.slot_id
-                if cid in self._pending_unregister_cids:
+                elif state.slot_id in self._pending_unregister_cids:
                     raise KeyError("UNREGISTER_TOMBSTONE_ACTIVE: callable handle already pending unregister")
-                self._drop_handle_locked(handle_id)
-                state.ref_count -= 1
-                if state.ref_count > 0:
-                    return True
-                self._callable_registry.pop(cid)
-                self._identity_registry.pop(digest, None)
+                self._release_handle_locked(handle_or_slot)
             return True
 
     def unregister(self, handle_or_slot) -> None:
@@ -9808,38 +9825,24 @@ class Worker:
         Caller holds an operation lease that pins the worker in READY for the
         registry mutation and the complete child-facing cleanup.
         """
-        target = None
-        digest = b""
-        cid = -1
-        handle_id = -1
-        remove_target = False
         lifecycle = self._hierarchical_start_cv if self.level >= 3 else contextlib.nullcontext()
         with lifecycle, self._registry_lock:
-            handle_id, digest, state = self._coerce_handle_state(handle_or_slot)
+            _, digest, state = self._coerce_handle_state(handle_or_slot)
             cid = state.slot_id
             if cid in self._pending_unregister_cids:
                 raise KeyError("UNREGISTER_TOMBSTONE_ACTIVE: callable handle already pending unregister")
-            if self.level == 2 and state.ref_count == 1 and cid in self._chip_run_callable_ids.values():
-                raise RuntimeError("Worker.unregister: callable is referenced by an unretired L2 use")
-            if self.level == 2 and state.ref_count == 1:
-                assert self._chip_worker is not None
-                self._chip_worker.unregister_callable(cid)
-                self._drop_handle_locked(handle_id)
-                state.ref_count -= 1
-                self._callable_registry.pop(cid, None)
-                self._identity_registry.pop(digest, None)
-                return
-            self._drop_handle_locked(handle_id)
-            state.ref_count -= 1
-            should_broadcast_decrement = self.level >= 3
-            if state.ref_count > 0 and not should_broadcast_decrement:
+            if self.level == 2:
+                if state.ref_count == 1:
+                    if cid in self._chip_run_callable_ids.values():
+                        raise RuntimeError("Worker.unregister: callable is referenced by an unretired L2 use")
+                    assert self._chip_worker is not None
+                    self._chip_worker.unregister_callable(cid)
+                self._release_handle_locked(handle_or_slot)
                 return
             target = self._callable_registry[cid]
-            remove_target = state.ref_count <= 0
-            if should_broadcast_decrement:
-                self._pending_unregister_cids.add(cid)
-                if state.ref_count > 0:
-                    remove_target = False
+            self._pending_unregister_cids.add(cid)
+            self._release_handle_locked(handle_or_slot)
+            remove_target = state.ref_count == 0
 
         try:
             if isinstance(target, ChipCallable):
@@ -9874,11 +9877,8 @@ class Worker:
                     sys.stderr.flush()
         finally:
             with self._registry_lock:
-                current = self._identity_registry.get(digest)
-                if remove_target and current is not None and current is state and current.ref_count <= 0:
-                    self._callable_registry.pop(cid, None)
-                    self._identity_registry.pop(digest, None)
                 self._pending_unregister_cids.discard(cid)
+                self._reclaim_registration_locked(state)
 
     def _unregister_remote_handle(self, handle: CallableHandle) -> None:
         """Drop a READY worker's remote handle and release its dispatcher.
@@ -9892,13 +9892,13 @@ class Worker:
         remove_state = False
         with self._hierarchical_start_cv, self._registry_lock:
             _handle_id, digest, state = self._coerce_handle_state(handle)
-            if digest in self._pending_remote_unregister_hashids:
+            if digest in self._pending_unregister_hashids:
                 raise KeyError("UNREGISTER_TOMBSTONE_ACTIVE: remote callable handle already pending unregister")
             self._live_handles.pop(handle._handle_id, None)
             state.ref_count -= 1
             if state.ref_count > 0:
                 return
-            self._pending_remote_unregister_hashids.add(digest)
+            self._pending_unregister_hashids.add(digest)
             worker_ids = state.eligible_worker_ids
             kind = state.kind
             remove_state = True
@@ -9931,7 +9931,7 @@ class Worker:
             with self._registry_lock:
                 if remove_state:
                     self._identity_registry.pop(digest, None)
-                self._pending_remote_unregister_hashids.discard(digest)
+                self._pending_unregister_hashids.discard(digest)
 
     def _cleanup_chip_registration(self, digest: bytes) -> list[str]:
         if self._worker is None:
@@ -18642,7 +18642,7 @@ class Worker:
                 if _host_spans_active():
                     graph_start_ns = time.monotonic_ns()
                     try:
-                        callable(self._orch, args, cfg)
+                        result = callable(self._orch, args, cfg)
                     finally:
                         graph_end_ns = time.monotonic_ns()
                         _emit_host_span(
@@ -18655,7 +18655,8 @@ class Worker:
                             f"run_id={run_id} role=facade",
                         )
                 else:
-                    callable(self._orch, args, cfg)
+                    result = callable(self._orch, args, cfg)
+                check_callback_result(result, "orchestration callback")
             if self._delegated_session_fatal is not None:
                 raise RuntimeError(
                     "Worker.submit: delegated-region session is fatal and no further work is admitted"

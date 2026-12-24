@@ -14,7 +14,9 @@ import inspect
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from itertools import chain
+from types import WrapperDescriptorType
 from typing import TYPE_CHECKING
 
 from ._worker_tree import _descendants
@@ -102,8 +104,44 @@ def _explicit_targets(
     return nodes
 
 
+def require_synchronous_callback(target, context: str) -> None:
+    """Reject Python callables whose bodies will not run when called."""
+    checks = (inspect.iscoroutinefunction, inspect.isasyncgenfunction, inspect.isgeneratorfunction)
+    candidates = [target]
+    seen = set()
+    while candidates:
+        candidate = candidates.pop()
+        if id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+        if any(check(candidate) for check in checks):
+            raise TypeError(f"{context} must be synchronous")
+        if isinstance(candidate, partial):
+            candidates.append(candidate.func)
+        if callable(candidate):
+            # A callable descriptor can define its own asynchronous __call__.
+            call = type(candidate).__call__
+            if not isinstance(call, WrapperDescriptorType):
+                candidates.append(call)
+        wrapped = getattr(candidate, "__wrapped__", None)
+        if wrapped is not None:
+            candidates.append(wrapped)
+
+
+def check_callback_result(result, context: str) -> None:
+    """A synchronous wrapper can still return an unexecuted callback."""
+    if result is None:
+        return
+    if inspect.isgenerator(result) or inspect.iscoroutine(result):
+        result.close()
+    elif not (inspect.isasyncgen(result) or inspect.isawaitable(result)):
+        return
+    raise TypeError(f"{context} must be synchronous, got {type(result).__name__}")
+
+
 def validate_python_signature(target, kind: str) -> None:
     """Check that the scheduler can invoke the function with its positional arguments."""
+    require_synchronous_callback(target, f"{kind} target")
     args = ("orch", "args", "config") if kind == "orch" else ("args",)
     try:
         inspect.signature(target).bind(*args)

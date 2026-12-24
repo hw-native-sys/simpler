@@ -45,6 +45,8 @@ pod = WorkerSpec(4, children=[
 
 可以传入函数本身或导入路径，例如 `"programs:stage_orch"`。安装程序时，各目标进程必须能导入这个模块。子编排不能使用 lambda、嵌套函数、闭包或定义在 `__main__` 中的函数。通过 `TaskArgs` 传递任务数据和程序句柄。SubWorker 仍然支持可序列化的 Python 函数。
 
+Python 编排和 SubWorker 回调必须同步执行。注册时会检查可调用对象的 `__call__`、嵌套的 `functools.partial` 及装饰器通过 `__wrapped__` 暴露的函数，拒绝协程函数、生成器函数和异步生成器函数。使用导入路径时，由目标节点在加载程序时检查。执行时如果回调返回可等待对象、生成器或异步生成器，本次运行会报错。普通返回值会被忽略。
+
 ```python
 with Worker(pod, platform="a2a3sim", transport="mailbox") as l4:
     stages = l4.register(stage_orch, kind="orch", level=3)
@@ -96,6 +98,14 @@ with Worker(pod, platform="a2a3sim", transport="mailbox") as l4:
 
 重新注册产生新句柄，旧句柄仍然无效。伪造、篡改、已注销或其他树的句柄均被拒绝，校验失败不会消耗有效注册。
 
+### 注册容量按调度器计算
+
+每个调度器为直属子节点的程序提供 `MAX_REGISTERED_CALLABLE_IDS`（64）个槽位。同一个 L3 下，L2 芯片程序和 SubWorker 函数共用这 64 个槽位。两个独立的 L3 可以分别安装 33 个和 32 个程序。L4 仅向它们转发注册时，这些程序不占 L4 的槽位。L5 和 L6 也遵循这一规则，Local Mailbox 和 Direct MPI 行为一致。
+
+根编排不占子节点的槽位。同一程序的多个句柄共用一个槽位。最后一个指向直属子节点的句柄注销后，调度器释放该槽位，即使更深层的子树仍在使用这个程序。
+
+每个调度器在收到注册时检查容量。启动前登记的转发请求在 `init()` 时到达下层，启动后则在 `register()` 时到达。动态批量注册遇到某个分支已满时，其他分支回滚本次新增的引用，已有句柄仍然有效。
+
 ## 用注册句柄执行根任务
 
 `worker.run(entry, args, config)` 和 `worker.submit(entry, args, config)` 的第一个参数都是当前根 Worker 持有、且执行目标包含根节点的 `CallableHandle`。L2 根节点注册 `ChipCallable`，L3 至 L6 根节点用 `entry = worker.register(fn, kind="orch")` 注册 Python 编排。按层级构造的 Worker 也使用这个根编排入口。直接传入函数、仅授权子节点的句柄、其他实例的句柄或已注销的句柄，都会被拒绝。子节点引用只管理注册，任务由父编排提交。
@@ -108,7 +118,7 @@ with Worker(pod, platform="a2a3sim", transport="mailbox") as l4:
 
 `TaskArgs.add_handle(h)` 按添加顺序放入一个程序句柄。编排函数用 `args.handle(i)` 按下标取回，句柄、标量和张量各自从 0 编号。提交接口的第一个参数决定本次执行的程序。L2 和 SubWorker 的任务参数只能包含数据。
 
-根节点先检查句柄是否属于自己的树。每向下传递一层，接收方只能使用原授权范围与本次目标子树的交集。交集为空时，发送方拒绝提交。组发时先检查所有成员，再整组提交。接收方可在该范围内继续转交，不能注销借用的句柄。借用随本次编排结束而失效，原注册需保留到运行退役。
+根节点先检查句柄是否属于自己的树。每向下传递一层，接收方只能使用原授权范围与本次目标子树的交集。交集为空时，发送方拒绝提交，并在报错中给出目标子节点的逻辑 Worker ID。组发时先检查所有成员，再整组提交。接收方可在该范围内继续转交，不能注销借用的句柄。借用随本次编排结束而失效，原注册需保留到运行退役。
 
 下面先让 `dispatch_l3` 作为独立 L3 的根编排运行，再让它在 L4 下的 prefill（Worker 0）执行。两次运行的 L3 都用 `handle(0)` 读取芯片句柄，用 `scalar(0)` 读取 42，提交给接收一个标量的 `kernel`。
 

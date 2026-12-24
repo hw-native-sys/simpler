@@ -10,6 +10,7 @@
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -144,6 +145,30 @@ def test_interrupted_isolation_still_fences_scheduler_and_finishes_release(capsy
         worker.child(worker.topology.workers[0]).register(_program, kind="orch")
 
 
+@contextmanager
+def _pending_unregister(monkeypatch, worker, handle, expected_command):
+    started = threading.Event()
+    resume = threading.Event()
+    native = type(worker._worker)
+    send = native.broadcast_control_all
+
+    def pause_unregister(self, pool, command, *args, **kwargs):
+        if command == expected_command and not started.is_set():
+            started.set()
+            assert resume.wait(timeout=5)
+        return send(self, pool, command, *args, **kwargs)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as executor:
+        patch.setattr(native, "broadcast_control_all", pause_unregister)
+        release = executor.submit(worker.unregister, handle)
+        try:
+            assert started.wait(timeout=5)
+            yield
+        finally:
+            resume.set()
+        release.result(timeout=5)
+
+
 @pytest.mark.parametrize("overlap", [False, True])
 def test_competing_python_mutations_reject_pending_unregister(monkeypatch, overlap):
     from simpler.worker import _CTRL_PY_UNREGISTER  # noqa: PLC0415
@@ -154,32 +179,36 @@ def test_competing_python_mutations_reject_pending_unregister(monkeypatch, overl
         scope = worker.child("b") if overlap else worker
         other = scope.register(_program, kind="sub") if overlap else first
         worker.init()
-        started = threading.Event()
-        resume = threading.Event()
-        native = type(worker._worker)
-        send = native.broadcast_control_all
-
-        def pause_unregister(self, pool, command, *args, **kwargs):
-            if command == _CTRL_PY_UNREGISTER:
-                started.set()
-                assert resume.wait(timeout=5)
-            return send(self, pool, command, *args, **kwargs)
-
-        monkeypatch.setattr(native, "broadcast_control_all", pause_unregister)
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            release = executor.submit(worker.unregister, first)
-            try:
-                assert started.wait(timeout=5)
-                with pytest.raises(RuntimeError, match="REGISTER_TOMBSTONE_ACTIVE"):
-                    worker.register(_program, kind="sub")
-                with pytest.raises(KeyError, match="UNREGISTER_TOMBSTONE_ACTIVE"):
-                    scope.unregister(other)
-            finally:
-                resume.set()
-            release.result(timeout=5)
+        with _pending_unregister(monkeypatch, worker, first, _CTRL_PY_UNREGISTER):
+            with pytest.raises(RuntimeError, match="REGISTER_TOMBSTONE_ACTIVE"):
+                worker.register(_program, kind="sub")
+            with pytest.raises(KeyError, match="UNREGISTER_TOMBSTONE_ACTIVE"):
+                scope.unregister(other)
         if overlap:
             scope.unregister(other)
         worker.unregister(worker.register(_program, kind="sub"))
+
+
+def test_pending_unregister_isolates_forwarded_programs_by_digest(monkeypatch):
+    from simpler._scoped_registration import UNREGISTER_SUBTREE  # noqa: PLC0415
+
+    def other_program(args):
+        pass
+
+    stages = [WorkerSpec(3, name=name, children=[WorkerSpec(kind="sub", name="cpu")]) for name in ("a", "b")]
+    with Worker(WorkerSpec(4, children=stages), transport="mailbox") as worker:
+        first, second = (worker.child(name).child("cpu") for name in ("a", "b"))
+        handle = worker.register(_program, children=[first])
+        other = second.register(other_program, kind="sub")
+        worker.init()
+        with _pending_unregister(monkeypatch, worker, handle, UNREGISTER_SUBTREE):
+            with pytest.raises(RuntimeError, match="REGISTER_TOMBSTONE_ACTIVE"):
+                worker.register(_program, children=[first])
+            second.unregister(second.register(other_program, kind="sub"))
+            second.unregister(other)
+            with pytest.raises(KeyError, match="UNREGISTER_TOMBSTONE_ACTIVE"):
+                worker.unregister(handle)
+        worker.unregister(worker.register(_program, children=[first]))
 
 
 def test_scope_defaults_and_absolute_levels(root):
