@@ -235,7 +235,7 @@ Use `buf.tensor(shapes, dtype)` to describe a tensor within a device allocation.
 | `copy_from(dst, src, *, dst_offset=0, src_offset=0, nbytes=None)` | D2H; `dst` is the host `Buffer` (at L2, also any writable buffer). Same defaulting, measured from `dst_offset` on the host side |
 | `create_buffer(nbytes) -> Buffer` / `Buffer.close()` | Shared host backing this Worker owns; build a view over `handle.shm.buf`, name it on the wire with `Tensor(handle, shapes=shapes, dtype=dtype)` |
 | `Buffer.host_view()` | CPU view of the local Host backing. Release the view and its derivatives before closing the backing |
-| `release_buffer(buffer)` | After accepted uses retire, pass the original Host Buffer to its creating Worker to release storage and any cached registration. On direct L2, the registering Worker can also close a wrapped or native device source. Repeated release is safe. |
+| `release_buffer(buffer)` | After accepted uses retire, pass the original Host Buffer to its creating Worker to release storage and any cached registration. If a child still holds exported views, release them and retry with the same closed handle. After a mailbox timeout, close and recreate the Worker. On direct L2, the registering Worker can also close a wrapped or native device source. Repeated release is safe. |
 | `Buffer.shm.buf` | CPU bytes of shared Host storage. Host-source domain buffers expose the whole rank window; select slices with `domain.buffer_range(name)`. Device-source HBM buffers have `shm=None` |
 | `remote_malloc` / `remote_free` / `remote_copy_to` / `remote_copy_from` | Allocate Host storage on a selected Direct MPI child, transfer data and retire the owner handle. Use the original handle with the parent Worker and session that created it. |
 | `remote_export` / `remote_import` / `remote_release_import` | Share a bounded window between children in the same POSIX shared memory namespace. See [remote buffer ownership](../../direct-mpi/buffers.md#resident-remote-buffers) for access and lifetime rules. |
@@ -439,6 +439,7 @@ At L3 and above, the Worker calls the registered function as
 
 | Method | Notes |
 | ------ | ----- |
+| [`host_view(tensor)`](../../buffer-abi.md#reading-host-input-metadata-in-orchestration) | Read ready Host metadata as a read-only `memoryview` for vectors or a `HostTensorView` for higher dimensions. Creates no DAG edge and waits for no producer. |
 | `submit_next_level(callable_handle, args, config=None, *, worker: int, completion=None) -> TaskHandle` | Hands a callable to one exact NEXT_LEVEL child and returns an opaque handle for explicit task dependencies |
 | `submit_next_level_group(callable_handle, args_list, config=None, *, workers, ccu_bindings=None, completion=None) -> TaskHandle` | Select workers by ID or topology node. Submit one group DAG node from a list of `TaskArgs` or one L3 CHIP [`GroupTaskArgs`](#grouptaskargs) template |
 | `submit_sub(callable_handle, args=None, *, worker=None, completion=None)` | Schedules a registered host-side Python callable on the Subworker pool or one selected Subworker |

@@ -2480,6 +2480,8 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         worker._building_run_resources = run
         try:
             first = receive(b"a" * 16)
+            with worker._host_view_storage(first.to_descriptor()) as data:
+                assert bytes(data) == b"a" * 16
             args = TaskArgs()
             args.add_tensor(first.tensor((4,), DataType.UINT8, byte_offset=4), TensorArgType.INPUT, transfer=transfer)
             original = worker._bind_mpi_host_buffers(args).tensor(0)
@@ -2490,6 +2492,10 @@ class TestRemoteL3SessionTaskArgsMaterialization:
             pool.release(first, reuse=True)
             second = receive(b"b" * 16)
             assert first.closed and first.identity != second.identity
+            with pytest.raises(ValueError, match="live Host"):
+                worker._host_view_storage(args.tensor(0).buffer)
+            with worker._host_view_storage(second.to_descriptor()) as data:
+                assert bytes(data) == b"b" * 16
             with pytest.raises(ValueError, match="live Buffer"):
                 worker._bind_mpi_host_buffers(args)
             fresh = TaskArgs()

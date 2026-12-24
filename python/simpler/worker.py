@@ -840,12 +840,7 @@ _CTRL_COMM_INIT = 9
 _CTRL_PY_REGISTER = 10
 _CTRL_PY_UNREGISTER = 11
 _CTRL_PY_IMPORT_REGISTER = 12
-# Best-effort import-cache invalidation: the owner released a Buffer, this tells every consumer
-# (chip or SUB child, or a nested NEXT_LEVEL Worker forwarding it further down its own tree) to
-# drop its own materialized mapping for the identity if it has one. Reached via the generic
-# broadcast_control_all path (Worker._broadcast_import_release), the same mechanism _CTRL_PY_REGISTER
-# et al. already use — the digest slot carries a CanonicalIdentity's three meaningful fields
-# packed by _pack_identity_wire, not a callable hash.
+# Explicit Buffer eviction carries its canonical identity in the digest slot.
 _CTRL_IMPORT_RELEASE = 13
 # Operation names a child puts in its error message when a control command
 # fails, so the parent's re-raised text names the operation and not just a
@@ -2350,7 +2345,7 @@ def _format_exc(prefix: str, exc: BaseException) -> str:
     return f"{prefix}: {type(exc).__name__}: {exc}"
 
 
-def _reexport_args_from_mailbox(buf, worker: Worker) -> tuple[TaskArgs, list[bytes]]:
+def _reexport_args_from_mailbox(buf, worker: Worker) -> tuple[TaskArgs, list[bytes], dict[CanonicalIdentity, Buffer]]:
     """Re-export the mailbox tensor args for an orchestrator (nested L4→L3) child.
 
     Each received ref's backing is re-exported (per-backing, no map, canonical identity preserved), and
@@ -2364,9 +2359,19 @@ def _reexport_args_from_mailbox(buf, worker: Worker) -> tuple[TaskArgs, list[byt
     args_ptr = _buffer_field_addr(buf, _OFF_TASK_ARGS_BLOB)
     args = read_args_from_blob(args_ptr, _MAILBOX_ARGS_CAPACITY)
     out = TaskArgs()
+    borrowed: dict[CanonicalIdentity, Buffer] = {}
+    context = worker._owner_endpoint_context(mailbox=True)
     for i in range(args.tensor_count()):
         ref = args.tensor(i)
-        h_prime = worker._reexport(ref.buffer)
+        desc = ref.buffer
+        if context.borrows_mailbox_storage(desc):
+            h_prime = borrowed.get(desc.identity)
+            if h_prime is None:
+                borrowed[desc.identity] = h_prime = re_export(desc)
+            elif h_prime.to_descriptor() != desc:
+                raise ValueError("conflicting descriptors for a borrowed mailbox input")
+        else:
+            h_prime = worker._reexport(desc)
         out.add_tensor(
             h_prime.tensor(
                 shapes=ref.shapes,
@@ -2379,7 +2384,7 @@ def _reexport_args_from_mailbox(buf, worker: Worker) -> tuple[TaskArgs, list[byt
         )
     for i in range(args.scalar_count()):
         out.add_scalar(args.scalar(i))
-    return out, args._callable_refs()
+    return out, args._callable_refs(), borrowed
 
 
 # Idle mailbox polls between `getppid()` samples in a forked child. One poll
@@ -2650,7 +2655,9 @@ def _sub_worker_loop(
     identity_table: dict[bytes, int] = {}
     identity_refs: dict[bytes, int] = {}
     # SUB is a Python host process. Device VAs are never valid here.
-    import_registry = ImportRegistry(ImportContext(deployment=HOST_CPU, shared_heap_files=shared_heap_files))
+    import_registry = ImportRegistry(
+        ImportContext(deployment=HOST_CPU, shared_heap_files=shared_heap_files, mailbox=True)
+    )
 
     def handle_task(task_buf, _entry_buf) -> tuple[int, str]:
         digest = _read_task_digest(task_buf)
@@ -3413,7 +3420,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             device_owner_instance_id=owner_instance_id,
             fork_inherited=fork_inherited,
             shared_heap_files=shared_heap_files,
-        )
+            mailbox=True,
+        ),
     )
     if (
         chip_count >= 1
@@ -5099,6 +5107,18 @@ def _run_local_global_domain_control(  # noqa: PLR0912 -- one ordered dispatcher
     raise ValueError(f"unsupported local Global CommDomain control {int(control)}")
 
 
+def _with_mailbox_inputs(graph, inputs: dict[CanonicalIdentity, Buffer]):
+    """Only this invocation may resolve the borrowed descriptors received in its frame."""
+
+    def invoke(orch, args, config):
+        frame = _callback_frame_for(orch._worker)
+        assert frame is not None
+        frame.mailbox_inputs = inputs
+        return graph(orch, args, config)
+
+    return invoke
+
+
 def _child_worker_loop(
     buf: memoryview,
     registry: dict[int, Any],
@@ -5147,7 +5167,9 @@ def _child_worker_loop(
             # Orchestrator (not a compute leaf): re-export each received backing to a local
             # handle H' (per-backing, no map) so the inner orch sees only its own handles;
             # pure forwarding to L2 carries no map cost.
-            args, refs = _reexport_args_from_mailbox(task_buf, inner_worker)
+            args, refs, borrowed = _reexport_args_from_mailbox(task_buf, inner_worker)
+            if borrowed:
+                orch_fn = _with_mailbox_inputs(orch_fn, borrowed)
             cfg = _read_config_from_mailbox(task_buf, level_worker=inner_worker)
             cancel_addr = _buffer_field_addr(_entry_buf, _OFF_ENTRY_PEER_CANCEL_REQUESTED)
             if granted_sets > 1:
@@ -5235,7 +5257,9 @@ def _child_worker_loop(
             else:
                 raise RuntimeError(f"unknown control sub-command {sub_cmd}")
         except Exception as e:  # noqa: BLE001
-            if sub_cmd in (REGISTER_SUBTREE, UNREGISTER_SUBTREE) and isinstance(e, RuntimeError):
+            if sub_cmd == _CTRL_IMPORT_RELEASE and isinstance(e, BufferError):
+                return 1, "Release outstanding Host views and retry release_buffer with the same Buffer"
+            if sub_cmd in (REGISTER_SUBTREE, UNREGISTER_SUBTREE, _CTRL_IMPORT_RELEASE) and isinstance(e, RuntimeError):
                 # Every hop already adds its logical child ID. Keep the leaf
                 # diagnostic within the fixed-size mailbox error field.
                 return 1, str(e)
@@ -7033,6 +7057,7 @@ class Worker:
         # args itself (no forked child, no mailbox), resolving each ref's descriptor to a local base
         # map-once — the chip-child path minus the mailbox hop. Lazily created on first L2 run.
         self._chip_import_registry: ImportRegistry | None = None
+        self._host_import_registry: ImportRegistry | None = None
         self._host_group_mappings: ParentHostMappings | None = None
         self._host_group_mutex = threading.RLock()
         self._host_group_teardown_thread: int | None = None
@@ -8986,6 +9011,8 @@ class Worker:
 
     def _broadcast_import_release(self, identity: CanonicalIdentity) -> None:
         """Ask local children to drop cached shared-memory imports.
+        Orchestration children must confirm eviction before the owner can
+        forget its handle. The following policy applies to compute leaves only.
 
         The owner has already closed its Buffer. A slow or dead child is reported
         as a warning so it does not fail the completed owner-side release.
@@ -8993,6 +9020,7 @@ class Worker:
         if self._worker is None or self._mpi_direct_session is not None:
             return
         errors = []
+        unconfirmed = False
         digest = _pack_identity_wire(identity)
         for pool in (WorkerType.NEXT_LEVEL, WorkerType.SUB):
             results = self._worker.broadcast_control_all(
@@ -9007,6 +9035,13 @@ class Worker:
                         else self._next_level_id(slot)
                     )
                     errors.append(f"{pool.name}[{worker_id}]: {result.error_message}")
+                    if pool == WorkerType.NEXT_LEVEL and self.level >= 4:
+                        unconfirmed = True
+        if unconfirmed:
+            raise RuntimeError(
+                f"Child did not confirm Host import release: {', '.join(errors)}. "
+                "After a mailbox timeout, close and recreate the Worker."
+            )
         if errors:
             sys.stderr.write(
                 f"Worker.release_buffer(identity={identity}): {len(errors)} children reported errors "
@@ -9020,13 +9055,12 @@ class Worker:
         materialized ``identity`` further down its own tree (chip/SUB leaves, or its own
         NEXT_LEVEL children in turn).
 
-        Two caches name a released identity here, not one: the import cache holds a mapping of it,
-        and ``_reexport_by_source`` holds the forwarding handle built from it. A retained re-export
-        outlives its backing, and its ``to_descriptor()`` keeps answering — so a later forward of
-        the same identity would hand a child a descriptor for a name the owner has unlinked.
+        A forwarding handle can exist even when this endpoint never read the backing.
         """
         if self._chip_import_registry is not None:
             self._chip_import_registry.unregister(identity)
+        if self._host_import_registry is not None:
+            self._host_import_registry.unregister(identity)
         self._reexport_by_source.pop(identity, None)
         self._broadcast_import_release(identity)
 
@@ -9575,6 +9609,7 @@ class Worker:
                             device_group=device_group,
                             chip_rank=idx,
                             chip_count=len(device_ids),
+                            shared_heap_files=self._shared_heap_files,
                             collect_across_runs=bool(self._config.get("collect_across_runs", False)),
                             disable_pgo=self._disable_pgo,
                             automatic_admission=self._automatic_admission_requested,
@@ -9628,6 +9663,7 @@ class Worker:
                 assert buf is not None
 
                 def _setup(inner=inner_worker, startup_buf=buf):
+                    inner._shared_heap_files = self._shared_heap_files
                     # The subtree shares the parent deadline. Delay INIT_READY
                     # until we can publish its run-slot grant as well.
                     inner.init(
@@ -13843,7 +13879,7 @@ class Worker:
             )
         return registered
 
-    def _owner_endpoint_context(self) -> ImportContext:
+    def _owner_endpoint_context(self, *, mailbox: bool = False) -> ImportContext:
         """This Worker as a consumer endpoint: a host process that owns this nonce's chip children.
 
         ``device_owner_instance_id`` is what separates it from a SUB child, the other host
@@ -13853,6 +13889,8 @@ class Worker:
         return ImportContext(
             deployment=HOST_CPU,
             device_owner_instance_id=self._owner_instance_id,
+            shared_heap_files=self._shared_heap_files,
+            mailbox=mailbox,
         )
 
     def _device_worker_for(self, identity: CanonicalIdentity, *, api: str) -> int:
@@ -14320,7 +14358,7 @@ class Worker:
                 if owner is not None:
                     if not owner.closed and owner.to_descriptor() == descriptor:
                         continue
-                elif self._orch is not None and self._orch._owns_heap_slice(descriptor):
+                elif self._orch is not None and self._orch._local_heap_address(descriptor) is not None:
                     continue
                 name = (template._tensor_name(index) if template is not None else None) or f"arg {index}"
                 raise ValueError(
@@ -16010,6 +16048,47 @@ class Worker:
         entry = self._mpi_host_loans.get(identity)
         return entry[0] if entry else self._buffers.get(identity)
 
+    def _host_view_storage(self, descriptor: BufferDescriptor) -> memoryview:
+        """Resolve the backing at its granted origin. Tensor offsets apply to this view."""
+        identity = descriptor.identity
+        with self._registry_lock:
+            storage = self._mpi_host_storage_locked(identity)
+            if storage is not None:
+                if storage.to_descriptor() != descriptor:
+                    raise ValueError("host_view descriptor differs from its registered storage")
+                return storage.host_view()
+
+            # A borrowed MPI window belongs to this import only. Pin the live
+            # attachment and restrict the export to its grant before indexing.
+            if descriptor.backend_kind == BackendKind.FORK_SHM_WINDOW:
+                window = self._mpi_host_windows.get(identity)
+                if window is None or window.descriptor != descriptor or window.attachment.buf is None:
+                    raise ValueError("host_view requires a live Direct MPI Host window")
+                start = descriptor.window_origin
+                return window.attachment.buf[start : start + descriptor.nbytes]
+
+            if self._orch is not None:
+                address = self._orch._local_heap_address(descriptor)
+                if address is not None:
+                    return memoryview((ctypes.c_char * descriptor.nbytes).from_address(address))
+
+            # A mailbox forwards a descriptor without mapping it. Only resolve
+            # addresses received this way or registered by make_tensor_arg.
+            frame = _callback_frame_for(self)
+            handle = frame.mailbox_inputs.get(identity) if frame is not None and frame.mailbox_inputs else None
+            if handle is None:
+                handle = self._reexport_by_source.get(identity)
+            if handle is None and descriptor.backend_kind in (BackendKind.FORK_COW, BackendKind.FORK_SHM):
+                handle = self._fork_tensor_handles.get(int.from_bytes(descriptor.body[:8], "little"))
+            if handle is None or handle.closed or handle.to_descriptor() != descriptor:
+                raise ValueError("host_view requires a live Host buffer matching the descriptor")
+            if self._host_import_registry is None:
+                self._host_import_registry = ImportRegistry(self._owner_endpoint_context(mailbox=True))
+            imported = self._host_import_registry.materialize(descriptor)
+            if BufferCapability.DIRECT_LOAD not in imported.capabilities:
+                raise ValueError("host_view requires direct read access")
+            return imported._host_view()
+
     def _release_mpi_host_window(self, identity: CanonicalIdentity) -> None:
         # The command loop is serial, but a failed Run may still have native writebacks.
         with self._hierarchical_start_cv:
@@ -16129,8 +16208,8 @@ class Worker:
         identity = self._burn_buffer_identity()
         va, descriptor = orch._o._alloc_shared_buffer(dimensions, dtype, identity)
         handle = _wrap_heap_allocation(int(va), descriptor, identity, f"L{self.level}")
-        if handle.backend_kind == BackendKind.SHARED_FD_SLICE:
-            orch._heap_scopes[-1][int(identity.buffer_id)] = (handle, handle.to_descriptor())
+        if descriptor is not None and orch._heap_scopes:
+            orch._heap_scopes[-1][int(identity.buffer_id)] = (handle, handle.to_descriptor(), int(va))
         return handle
 
     def make_tensor_arg(self, tensor, shapes: tuple[int, ...], dtype: int, *, strides: tuple[int, ...] | None = None):
@@ -16208,7 +16287,8 @@ class Worker:
     def _reexport(self, source: BufferDescriptor) -> Buffer:
         """Re-export a received backing for forwarding (per-backing, memoized, no map).
 
-        Local re-exports preserve the descriptor identity and live for the Worker lifetime.
+        Explicit local re-exports preserve the descriptor identity until the owner retires it.
+        The mailbox receiver keeps borrowed input handles on the callback frame instead.
         Direct MPI Host windows have separate registrations in ``_mpi_host_windows``.
         """
         if source.backend_kind == BackendKind.REMOTE_SIDECAR:
@@ -16263,6 +16343,11 @@ class Worker:
             self._buffers[identity] = buffer
         return buffer
 
+    def _close_host_import_registry(self) -> None:
+        if self._host_import_registry is not None:
+            self._host_import_registry.close()
+            self._host_import_registry = None
+
     def _close_chip_import_registry(self) -> None:
         """Close the L2 in-process consumer import cache (drops its mapped shm imports)."""
         if self._chip_import_registry is not None:
@@ -16306,6 +16391,10 @@ class Worker:
         invalidation happens only after close succeeds. Once exports and native registrations
         retire, unlink is attempted even if local shm close fails. The surviving owner entry
         retains that mapping for cleanup retry; an already successful unlink is not repeated.
+
+        When a child still holds views, release the views and retry with the
+        same closed handle. A mailbox timeout requires closing and recreating
+        the Worker.
 
         Only the exact Host handle returned by this Worker's create_buffer can release its backing.
         Other Workers can allocate the same numeric buffer_id independently."""
@@ -18551,6 +18640,7 @@ class Worker:
                 self._fork_tensor_handles,
                 self._reexport_by_source,
                 self._chip_import_registry is not None,
+                self._host_import_registry is not None,
                 getattr(self, "_device_group_directory", None) is not None,
                 self._worker_host_mapped_cleanup_error is not None,
                 self._region_instance_registry.terminal_release_error is not None,
@@ -19071,6 +19161,7 @@ class Worker:
             ("buffer", "fork-inherited tensor buffers", self._fork_tensor_handles.clear),
             ("buffer", "re-exported forwarding handles", self._reexport_by_source.clear),
             ("buffer", "chip import registry", self._close_chip_import_registry),
+            ("buffer", "host import registry", self._close_host_import_registry),
         ):
             self._cleanup_journal.add_once(kind, identity, cleanup)
             if not defer_host_buffers or (kind, identity) != ("buffer", "all owner Buffers"):

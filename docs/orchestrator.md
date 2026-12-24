@@ -27,6 +27,21 @@ return opaque `TaskHandle` objects. A later `TaskArgs.add_dep(handle)` or
 inference cannot derive.
 `submit_sub` and `submit_sub_group` still return `None`.
 
+[`orch.host_view(tensor)`](buffer-abi.md#reading-host-input-metadata-in-orchestration)
+reads ready Host inputs during graph construction. The Worker reuses local
+buffers and active Direct MPI mappings, including staging loans and borrowed
+windows. A mailbox callback borrows inherited shared inputs and heap
+slices for the invocation. Forwarding alone needs no mapping. A local
+heap view must end within its allocating scope.
+
+For an explicitly allocated buffer, `release_buffer()` requests eviction
+from the mailbox children. If an exported view prevents eviction, release
+the view and retry with the same closed handle. If a mailbox control
+times out, close and recreate the Worker.
+
+The view refers to the receiving process's storage,
+which may already contain a copy transferred by MPI.
+
 `TaskArgs.snapshot_for_replay()` copies tensor views, tags, transfer requests,
 and scalars into an independent builder for local `submit_next_level` or
 `submit_next_level_group` calls. It returns `None` for explicit task dependencies,

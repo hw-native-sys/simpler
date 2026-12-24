@@ -33,6 +33,7 @@ from simpler.buffer import (
     LocalEndpointBufferIdentityAllocator,
     mint_owner_instance_id,
 )
+from simpler.task_interface import WorkerType
 from simpler.worker import Worker, _Lifecycle, _NoBufferConsumerError, _SharedExclusiveLock
 
 
@@ -61,6 +62,7 @@ def _bare_worker(level: int, *, chip: int = 0, sub: int = 0, next_level: int = 0
     w._submit_mu = _SharedExclusiveLock()
     w._chip_run_touched_identities = {}
     w._chip_import_registry = None
+    w._host_import_registry = None
     w._reexport_by_source = {}
     w._worker = None
     return w
@@ -117,6 +119,38 @@ def test_l4_mpi_tree_creates_and_releases_host_buffer(monkeypatch, capsys):
         assert not capsys.readouterr().err
     finally:
         _drain(root)
+
+
+def test_release_retries_unconfirmed_mailbox_eviction():
+    worker = _bare_worker(4, next_level=1)
+    worker._next_level_ids = (7,)
+    attempts = []
+
+    def broadcast(target, _command, _payload, digest, **_kwargs):
+        if target == WorkerType.NEXT_LEVEL:
+            attempts.append(digest)
+            if len(attempts) == 1:
+                return [
+                    SimpleNamespace(
+                        worker_type="NEXT_LEVEL", worker_id=0, ok=False, error_message="view still exported"
+                    )
+                ]
+        return []
+
+    worker._worker = SimpleNamespace(broadcast_control_all=broadcast)
+    worker._py_control_timeout_s = 1
+    try:
+        buffer = worker._create_buffer_locked(64)
+        with pytest.raises(RuntimeError, match=r"NEXT_LEVEL\[7\].*view still exported"):
+            worker.release_buffer(buffer)
+        assert buffer.closed
+        assert worker._buffers[buffer.identity] is buffer
+        worker.release_buffer(buffer)
+        worker.release_buffer(buffer)
+        assert len(attempts) == 2 and attempts[0] == attempts[1]
+        assert not worker._buffers
+    finally:
+        _drain(worker)
 
 
 def test_childless_l3_plus_is_refused():
