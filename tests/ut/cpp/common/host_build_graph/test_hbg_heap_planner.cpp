@@ -1369,6 +1369,593 @@ TEST_F(HbgHeapPlannerTest, CountsReusedBuffersInATaskChain) {
     EXPECT_EQ(stats.reused_buffer_count, 1u);
 }
 
+TEST_F(HbgHeapPlannerTest, StreamingMruRejectsSwappedReadersWithIdenticalUserCounts) {
+    // Two same-header graphs where buffers p0 and p1 each have identical user_count (2),
+    // differing only in which later consumer reads which buffer. Streaming MRU verification
+    // must reject the swap, flush verified prefix users via abort_stream_mru, and cache both.
+    static uint64_t repeat_epoch = 0;
+    const uint64_t shared_budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 50100 + (repeat_epoch++) * 16;
+    auto *sm_base = orch.sm_header;
+
+    auto run_variant = [&](bool swap_readers, bool expect_hit) {
+        begin_graph(sm_base);
+        auto pre0 = produce();
+        auto pre1 = produce({pre0.task_id()});
+        auto p0 = produce();
+        auto p1 = produce();
+        // Keep both consumers' task fanins identical ({p0, p1}) across variants so AUTO-scope
+        // dependency inference never alters task keys; only each buffer's user list changes.
+        // Variant A: c0 reads p0, c1 reads p1 -> p0 dies at c0, so after_c0 can reuse p0.
+        // Variant B: c0 reads p1, c1 reads p0 -> p0 stays live through c1 (cannot alias after_c0).
+        TaskId both_deps[2] = {p0.task_id(), p1.task_id()};
+        CoreTaskArgs c0_args;
+        c0_args.add_input(swap_readers ? p1.get_ref(0) : p0.get_ref(0));
+        c0_args.add_output(output);
+        c0_args.set_dependencies(both_deps, 2);
+        auto c0 = submit(c0_args);
+
+        CoreTaskArgs c1_args;
+        c1_args.add_input(swap_readers ? p0.get_ref(0) : p1.get_ref(0));
+        c1_args.add_output(output);
+        c1_args.set_dependencies(both_deps, 2);
+        auto c1 = submit(c1_args);
+
+        const auto &c0_payload = entry(c0.task_id()).payload;
+        const auto &c1_payload = entry(c1.task_id()).payload;
+        ASSERT_EQ(c0_payload.fanin_count, 2);
+        ASSERT_EQ(c1_payload.fanin_count, 2);
+        EXPECT_EQ(c0_payload.fanin_data()[0], p0.task_id().local_id());
+        EXPECT_EQ(c0_payload.fanin_data()[1], p1.task_id().local_id());
+        EXPECT_EQ(c1_payload.fanin_data()[0], p0.task_id().local_id());
+        EXPECT_EQ(c1_payload.fanin_data()[1], p1.task_id().local_id());
+
+        // Task depending only on c0: can reuse p0 only when swap_readers == false.
+        auto after_c0 = produce({c0.task_id()});
+        for (int i = 0; i < 256; ++i)
+            (void)produce();
+
+        HeapPlanOptions options{};
+        options.max_conflict_checks = shared_budget;
+        HeapPlanStats stats{};
+        ASSERT_TRUE(plan(stats, options));
+        EXPECT_EQ(stats.placement_cache_hit, expect_hit);
+        EXPECT_FALSE(stats.fell_back_to_raw);
+        EXPECT_EQ(addr(pre0), addr(pre1));
+        if (!swap_readers) {
+            EXPECT_EQ(addr(after_c0), addr(p0));
+        } else {
+            EXPECT_NE(addr(after_c0), addr(p0));
+        }
+        (void)c1;
+    };
+
+    run_variant(false, false);
+    run_variant(false, true);
+    run_variant(true, false);
+    run_variant(false, true);
+    run_variant(true, true);
+}
+
+TEST_F(HbgHeapPlannerTest, StreamingMruRejectsCompletedTaskStateAndBufferSplitDiff) {
+    static uint64_t repeat_epoch = 0;
+    const uint64_t epoch_base = (repeat_epoch++) * 16;
+    const uint64_t budget_completed = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 50200 + epoch_base;
+    const uint64_t budget_split = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 50201 + epoch_base;
+    auto *sm_base = orch.sm_header;
+
+    // Part A: same-header graphs differing only in whether task 0 is already completed (dead buffer vs live buffer).
+    auto run_completed = [&](bool mark_first_completed, bool expect_hit) {
+        begin_graph(sm_base);
+        auto t0 = produce();
+        auto t1 = produce({t0.task_id()});
+        for (int i = 0; i < 256; ++i)
+            (void)produce();
+        if (mark_first_completed) {
+            orch.sm_header->tasks.store_completed(t0.task_id().local_id());
+        }
+        HeapPlanOptions options{};
+        options.max_conflict_checks = budget_completed;
+        HeapPlanStats stats{};
+        ASSERT_TRUE(plan(stats, options));
+        EXPECT_EQ(stats.placement_cache_hit, expect_hit);
+        if (mark_first_completed) {
+            EXPECT_EQ(entry(t0.task_id()).payload.tensor_data()[0].buffer.size, 0u);
+            EXPECT_EQ(addr(t0), HEAP_VIRTUAL_BASE);
+            EXPECT_EQ(addr(t1), HEAP_VIRTUAL_BASE);
+        } else {
+            EXPECT_GT(entry(t0.task_id()).payload.tensor_data()[0].buffer.size, 0u);
+            EXPECT_EQ(addr(t0), addr(t1));
+        }
+    };
+    run_completed(false, false);
+    run_completed(true, false);
+    run_completed(false, true);
+    run_completed(true, true);
+    run_completed(true, true);
+
+    // Part B: same raw_heap_bytes & ntasks, differing only in whether task 0's 2-slot packed range
+    // splits into 2 owned buffers or falls back to 1 merged buffer with fallback owner user.
+    auto run_split = [&](bool force_fallback_merge, bool expect_hit) {
+        begin_graph(sm_base);
+        CoreTaskArgs two_out;
+        two_out.add_output(output);
+        two_out.add_output(output);
+        auto t0 = submit(two_out);
+        if (force_fallback_merge) {
+            // Clearing owner on tensor 0 prevents split_owned_buffer_range from starting at base,
+            // forcing a single fallback buffer with has_fallback_owner_user=1.
+            entry(t0.task_id()).payload.tensor_data()[0].owner_task_id = TaskId::invalid();
+        }
+        CoreTaskArgs read_first;
+        read_first.add_input(t0.get_ref(0));
+        read_first.add_output(output);
+        auto t1 = submit(read_first);
+        for (int i = 0; i < 256; ++i)
+            (void)produce();
+
+        HeapPlanOptions options{};
+        options.max_conflict_checks = budget_split;
+        HeapPlanStats stats{};
+        ASSERT_TRUE(plan(stats, options));
+        EXPECT_EQ(stats.placement_cache_hit, expect_hit);
+        EXPECT_EQ(stats.buffer_count, force_fallback_merge ? 258u : 259u);
+        (void)t1;
+    };
+    run_split(false, false);
+    run_split(true, false);
+    run_split(false, true);
+    run_split(true, true);
+}
+
+TEST_F(HbgHeapPlannerTest, OrdinaryTailOrdinarySpeculationRollbackAndTailUserMismatch) {
+    static uint64_t repeat_epoch = 0;
+    const uint64_t shared_budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 50300 + (repeat_epoch++) * 16;
+    auto *sm_base = orch.sm_header;
+
+    struct GraphFixtureIds {
+        TaskId pre0;
+        TaskId pre1;
+        TaskId g0;
+        TaskId tail_consumer;
+        TaskId pred_only_task;
+        TaskId post_reuser;
+        TaskId last_task;
+        uint64_t shared_base{0};
+    };
+
+    auto build_fixture = [&](bool use_alt_tail_pred, bool corrupt_late_extent) -> GraphFixtureIds {
+        begin_graph(sm_base);
+        auto pre0 = produce();
+        // Zero-size tensor before speculative suffix
+        auto pre1 = produce({pre0.task_id()});
+        auto z_before = produce();
+        entry(z_before.task_id()).payload.tensor_data()[0].buffer.size = 0;
+
+        CoreTaskArgs g0_args;
+        g0_args.add_input(pre1.get_ref(0));
+        TaskId pre1_dep = pre1.task_id();
+        g0_args.set_dependencies(&pre1_dep, 1);
+        auto g0_res = submit(g0_args);
+        CoreTaskArgs tc_args;
+        tc_args.add_input(pre1.get_ref(0));
+        tc_args.add_output(output);
+        TaskId g0_dep = g0_res.task_id();
+        tc_args.set_dependencies(&g0_dep, 1);
+        auto tc = submit(tc_args);
+
+        // Two identical-fanin sibling tasks reading pre1 untouched; moving only the tail predicate
+        // between them keeps every task key and ordinary-buffer user list identical while changing
+        // the tail_users sequence from [tc, pred_only] to [tc, pred_alt].
+        CoreTaskArgs po_args;
+        po_args.add_input(pre1.get_ref(0));
+        po_args.add_output(output);
+        po_args.set_dependencies(&g0_dep, 1);
+        auto pred_only = submit(po_args);
+
+        CoreTaskArgs pa_args;
+        pa_args.add_input(pre1.get_ref(0));
+        pa_args.add_output(output);
+        pa_args.set_dependencies(&g0_dep, 1);
+        auto pred_alt = submit(pa_args);
+
+        // Ordinary speculative suffix after tail references + zero-size tensor after.
+        auto post_p = produce();
+        auto post_r = produce({post_p.task_id()});
+        auto z_after = produce();
+        entry(z_after.task_id()).payload.tensor_data()[0].buffer.size = 0;
+
+        TaskId last_id{};
+        for (int i = 0; i < 256; ++i)
+            last_id = produce().task_id();
+
+        void *exec_base = nullptr;
+        void *exec_end = nullptr;
+        void *out_base = nullptr;
+        void *out_end = nullptr;
+        EXPECT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &exec_base, &exec_end)
+        );
+        EXPECT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(2 * kBufferBytes), &out_base, &out_end)
+        );
+
+        auto &g0_st = entry(g0_res.task_id());
+        g0_st.slot.task_kind = TaskKind::GRAPH;
+        g0_st.task.graph_execution_address = reinterpret_cast<uint64_t>(exec_base);
+        g0_st.task.graph_execution_bytes = kBufferBytes;
+        g0_st.task.packed_buffer_base = out_base;
+        g0_st.task.packed_buffer_end = out_end;
+
+        const uint64_t tail_addr = reinterpret_cast<uint64_t>(out_base) + 64;
+        auto &tc_st = entry(tc.task_id());
+        tc_st.payload.tensor_data()[0].buffer.addr = tail_addr;
+        tc_st.payload.tensor_data()[0].owner_task_id = g0_res.task_id();
+
+        // Tail predicate without tail tensor moves between pred_only and pred_alt.
+        TaskId pred_target = use_alt_tail_pred ? pred_alt.task_id() : pred_only.task_id();
+        auto &p_st = entry(pred_target);
+        p_st.payload.predicate.op = PredicateOp::EQ;
+        p_st.payload.predicate.addr = reinterpret_cast<uint64_t>(out_base) + 128;
+        p_st.payload.predicate.elem_size = 4;
+
+        if (corrupt_late_extent) {
+            entry(last_id).payload.tensor_data()[0].buffer.size = kBufferBytes * 4;
+        }
+        return {pre0.task_id(), pre1.task_id(),   g0_res.task_id(), tc.task_id(),
+                pred_target,    post_r.task_id(), last_id,          reinterpret_cast<uint64_t>(out_base)};
+    };
+
+    HeapPlanOptions options{};
+    options.max_conflict_checks = shared_budget;
+
+    // 1. Cold miss + warm MRU hit verifying ordinary->tail->ordinary speculation & tail predicate rewrite.
+    auto ids1 = build_fixture(false, false);
+    const uint64_t raw_pre1 = entry(ids1.pre1).payload.tensor_data()[0].buffer.addr;
+    const uint64_t raw_post_r = entry(ids1.post_reuser).payload.tensor_data()[0].buffer.addr;
+    HeapPlanStats stats{};
+    ASSERT_TRUE(plan(stats, options));
+    EXPECT_FALSE(stats.placement_cache_hit);
+    const uint64_t expected_pre1 = entry(ids1.pre1).payload.tensor_data()[0].buffer.addr;
+    const uint64_t expected_post_r = entry(ids1.post_reuser).payload.tensor_data()[0].buffer.addr;
+    EXPECT_NE(expected_pre1, raw_pre1);
+    EXPECT_NE(expected_post_r, raw_post_r);
+    const uint64_t expected_tail_base = reinterpret_cast<uint64_t>(entry(ids1.g0).task.packed_buffer_base);
+    EXPECT_EQ(entry(ids1.tail_consumer).payload.tensor_data()[0].buffer.addr, expected_tail_base + 64);
+    EXPECT_EQ(entry(ids1.pred_only_task).payload.predicate.addr, expected_tail_base + 128);
+
+    auto ids2 = build_fixture(false, false);
+    stats = {};
+    ASSERT_TRUE(plan(stats, options));
+    EXPECT_TRUE(stats.placement_cache_hit);
+    EXPECT_EQ(entry(ids2.pre1).payload.tensor_data()[0].buffer.addr, expected_pre1);
+    EXPECT_EQ(entry(ids2.post_reuser).payload.tensor_data()[0].buffer.addr, expected_post_r);
+    EXPECT_EQ(entry(ids2.tail_consumer).payload.tensor_data()[0].buffer.addr, expected_tail_base + 64);
+    EXPECT_EQ(entry(ids2.pred_only_task).payload.predicate.addr, expected_tail_base + 128);
+
+    // 2. Late invalid tensor extent after ordinary + tail refs must roll back ALL speculative writes cleanly.
+    auto ids_bad = build_fixture(false, true);
+    const int32_t ntasks = orch.task_allocator.active_count();
+    std::vector<std::vector<uint64_t>> orig_addrs(static_cast<size_t>(ntasks));
+    for (int32_t i = 0; i < ntasks; ++i) {
+        const auto &p = orch.sm_header->tasks.storage_at(i).payload;
+        for (int32_t j = 0; j < p.tensor_count; ++j) {
+            orig_addrs[static_cast<size_t>(i)].push_back(p.tensor_data()[j].buffer.addr);
+        }
+    }
+    stats = {};
+    EXPECT_FALSE(plan(stats, options));
+    for (int32_t i = 0; i < ntasks; ++i) {
+        const auto &p = orch.sm_header->tasks.storage_at(i).payload;
+        for (int32_t j = 0; j < p.tensor_count; ++j) {
+            EXPECT_EQ(p.tensor_data()[j].buffer.addr, orig_addrs[static_cast<size_t>(i)][static_cast<size_t>(j)])
+                << "task=" << i << " tensor=" << j;
+        }
+    }
+    (void)ids_bad;
+
+    // 3. Same-header Graph with identical task keys & ordinary users but different tail reader ID triggers
+    // abort_stream_mru in tail_users loop.
+    auto ids_swap = build_fixture(true, false);
+    stats = {};
+    ASSERT_TRUE(plan(stats, options));
+    EXPECT_FALSE(stats.placement_cache_hit);
+    const uint64_t swap_tail_base = reinterpret_cast<uint64_t>(entry(ids_swap.g0).task.packed_buffer_base);
+    EXPECT_EQ(entry(ids_swap.tail_consumer).payload.tensor_data()[0].buffer.addr, swap_tail_base + 64);
+    EXPECT_EQ(entry(ids_swap.pred_only_task).payload.predicate.addr, swap_tail_base + 128);
+
+    auto ids_alt_hit = build_fixture(true, false);
+    stats = {};
+    ASSERT_TRUE(plan(stats, options));
+    EXPECT_TRUE(stats.placement_cache_hit);
+    EXPECT_EQ(entry(ids_alt_hit.tail_consumer).payload.tensor_data()[0].buffer.addr, swap_tail_base + 64);
+    EXPECT_EQ(entry(ids_alt_hit.pred_only_task).payload.predicate.addr, swap_tail_base + 128);
+
+    // Original pred_only variant stays concurrently resident and hits via secondary lookup.
+    auto ids_orig_again = build_fixture(false, false);
+    stats = {};
+    ASSERT_TRUE(plan(stats, options));
+    EXPECT_TRUE(stats.placement_cache_hit);
+    EXPECT_EQ(entry(ids_orig_again.tail_consumer).payload.tensor_data()[0].buffer.addr, expected_tail_base + 64);
+    EXPECT_EQ(entry(ids_orig_again.pred_only_task).payload.predicate.addr, expected_tail_base + 128);
+
+    // 4. Same-header resource fallback AFTER non-identity speculative prefix rewrites must roll back
+    //    every task tensor to its exact original raw virtual address.
+    {
+        HeapPlanOptions bounded_opts{};
+        bounded_opts.max_conflict_checks = 600;
+        constexpr int kTasks = 260;
+
+        // Graph 1: sequential chain fits well within 600 conflict checks and caches pre1 -> HEAP_VIRTUAL_BASE.
+        begin_graph(sm_base);
+        TaskId prev = produce().task_id();
+        TaskId pre1_chain{};
+        for (int i = 1; i < kTasks; ++i) {
+            prev = produce({prev}).task_id();
+            if (i == 1) pre1_chain = prev;
+        }
+        HeapPlanStats chain_stats{};
+        ASSERT_TRUE(plan(chain_stats, bounded_opts));
+        EXPECT_FALSE(chain_stats.fell_back_to_raw);
+        EXPECT_EQ(entry(pre1_chain).payload.tensor_data()[0].buffer.addr, HEAP_VIRTUAL_BASE);
+
+        // Graph 2: identical header (raw_heap_bytes, ntasks, max_conflict_checks=600) and matching pre0->pre1
+        // prefix (triggering real non-identity speculative rewrite on pre1), followed by independent tasks
+        // whose packing exhausts max_conflict_checks=600 and triggers fallback to raw layout.
+        begin_graph(sm_base);
+        auto pre0_fb = produce();
+        auto pre1_fb = produce({pre0_fb.task_id()});
+        for (int i = 2; i < kTasks; ++i)
+            (void)produce();
+
+        std::vector<uint64_t> orig_raw_addrs(kTasks);
+        for (int i = 0; i < kTasks; ++i) {
+            orig_raw_addrs[static_cast<size_t>(i)] =
+                orch.sm_header->tasks.storage_at(i).payload.tensor_data()[0].buffer.addr;
+        }
+        ASSERT_EQ(orig_raw_addrs[1], HEAP_VIRTUAL_BASE + kBufferBytes);
+
+        HeapPlanStats fb_stats{};
+        ASSERT_TRUE(plan(fb_stats, bounded_opts));
+        EXPECT_FALSE(fb_stats.placement_cache_hit);
+        EXPECT_TRUE(fb_stats.fell_back_to_raw);
+        EXPECT_EQ(fb_stats.planned_heap_bytes, fb_stats.raw_heap_bytes);
+        for (int i = 0; i < kTasks; ++i) {
+            EXPECT_EQ(
+                orch.sm_header->tasks.storage_at(i).payload.tensor_data()[0].buffer.addr,
+                orig_raw_addrs[static_cast<size_t>(i)]
+            ) << "task="
+              << i << " leaked speculative write after resource fallback";
+        }
+    }
+}
+
+TEST_F(HbgHeapPlannerTest, IndirectInputsShuffledSlotsTailViewsAndMruMismatch) {
+    static uint64_t repeat_epoch = 0;
+    const uint64_t shared_budget = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 50400 + (repeat_epoch++) * 16;
+    auto *sm_base = orch.sm_header;
+
+    // 1. Shuffled non-monotonic slots with conflicting address must still be rejected even on raw fallback.
+    {
+        begin_graph(sm_base);
+        auto p0 = produce();
+        auto p1 = produce();
+        uint64_t slots[4] = {0, 0, 0, 0};
+        CoreTaskArgs r_args;
+        r_args.add_output(output);
+        auto r0 = submit_indirect(r_args, {{p0.get_ref(0), slots[3]}, {p1.get_ref(0), slots[1]}});
+        auto r1 = submit_indirect(r_args, {{p0.get_ref(0), slots[2]}, {p0.get_ref(0), slots[1]}});
+        (void)r0;
+        (void)r1;
+        HeapPlanOptions tiny_host{};
+        tiny_host.max_host_bytes = 1;
+        HeapPlanStats stats{};
+        EXPECT_FALSE(plan(stats, tiny_host));
+    }
+
+    // 2. Shuffled slots with shared (slot, addr) readers, Graph tail indirect view, external indirect view,
+    //    and same-header MRU mismatch on the final indirect input.
+    auto run_indirect = [&](bool alternate_last_indirect, bool expect_hit) {
+        begin_graph(sm_base);
+        auto p0 = produce();
+        auto p1 = produce({p0.task_id()});
+        auto p2 = produce();
+        CoreTaskArgs g0_args;
+        g0_args.add_input(p1.get_ref(0));
+        TaskId p1_dep = p1.task_id();
+        g0_args.set_dependencies(&p1_dep, 1);
+        auto g0 = submit(g0_args);
+        for (int i = 0; i < 256; ++i)
+            (void)produce();
+
+        void *exec_base = nullptr;
+        void *exec_end = nullptr;
+        void *out_base = nullptr;
+        void *out_end = nullptr;
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(kBufferBytes), &exec_base, &exec_end)
+        );
+        ASSERT_TRUE(
+            orch.task_allocator.reserve_deferred_heap(static_cast<int32_t>(2 * kBufferBytes), &out_base, &out_end)
+        );
+        auto &g0_st = entry(g0.task_id());
+        g0_st.slot.task_kind = TaskKind::GRAPH;
+        g0_st.task.graph_execution_address = reinterpret_cast<uint64_t>(exec_base);
+        g0_st.task.graph_execution_bytes = kBufferBytes;
+        g0_st.task.packed_buffer_base = out_base;
+        g0_st.task.packed_buffer_end = out_end;
+
+        uint64_t table[6] = {0, 0, 0, 0, 0, 0};
+        // Non-monotonic slot order: &table[4], &table[1], &table[3], &table[1] (duplicate), &table[0].
+        orch.indirect_inputs.push_back(
+            {&table[4], p1.get_ref(0).buffer.addr + 16, p1.task_id().local_id(), UINT32_MAX}
+        );
+        orch.indirect_inputs.push_back(
+            {&table[1], reinterpret_cast<uint64_t>(out_base) + 32, g0.task_id().local_id(), UINT32_MAX}
+        );
+        orch.indirect_inputs.push_back({&table[3], 0x10000ULL, p2.task_id().local_id(), UINT32_MAX});  // external view
+        orch.indirect_inputs.push_back(
+            {&table[1], reinterpret_cast<uint64_t>(out_base) + 32, p2.task_id().local_id(), UINT32_MAX}
+        );
+        const uint64_t last_view = alternate_last_indirect ? p2.get_ref(0).buffer.addr : p0.get_ref(0).buffer.addr;
+        orch.indirect_inputs.push_back({&table[0], last_view, p2.task_id().local_id(), UINT32_MAX});
+
+        HeapPlanOptions options{};
+        options.max_conflict_checks = shared_budget;
+        HeapPlanStats stats{};
+        ASSERT_TRUE(plan(stats, options));
+        EXPECT_EQ(stats.placement_cache_hit, expect_hit);
+        EXPECT_FALSE(stats.fell_back_to_raw);
+        // Host table words must NOT be written prematurely by the planner.
+        for (uint64_t w : table)
+            EXPECT_EQ(w, 0u);
+        // Rebased view_address entries must match relocated buffers.
+        const uint64_t reloc_p1 = addr(p1);
+        const uint64_t reloc_tail = reinterpret_cast<uint64_t>(entry(g0.task_id()).task.packed_buffer_base);
+        EXPECT_EQ(orch.indirect_inputs[0].view_address, reloc_p1 + 16);
+        EXPECT_EQ(orch.indirect_inputs[1].view_address, reloc_tail + 32);
+        EXPECT_EQ(orch.indirect_inputs[2].view_address, 0x10000ULL);
+        EXPECT_EQ(orch.indirect_inputs[3].view_address, reloc_tail + 32);
+        EXPECT_EQ(orch.indirect_inputs[4].view_address, alternate_last_indirect ? addr(p2) : addr(p0));
+        if (alternate_last_indirect) {
+            EXPECT_EQ(addr(p1), addr(p0));
+        } else {
+            EXPECT_NE(addr(p1), addr(p0));
+        }
+    };
+
+    run_indirect(false, false);
+    run_indirect(false, true);
+    run_indirect(true, false);
+    run_indirect(false, true);
+    run_indirect(true, true);
+}
+
+TEST_F(HbgHeapPlannerTest, RetainedScratchHighWaterShrinksCleanlyAcrossBinds) {
+    // Grow all high-water scratch vectors (ed_flags, is_completed, task_buf_span, tensor_rewrites,
+    // raw_users, flat_users, user_cursor, vaddrs, indirect_views, buf_new_offset, buf_aligned_size)
+    // with a large out-of-order + indirect bind, then run smaller binds on the same thread to verify
+    // no code path reads stale elements past the current bind's logical bounds.
+    static uint64_t repeat_epoch = 0;
+    const uint64_t epoch_base = simpler::hbg::kDefaultHeapPlannerMaxConflictChecks + 50600 + (repeat_epoch++) * 16;
+    auto *sm_base = orch.sm_header;
+
+    auto run_sized_bind = [&](int n_indep, int n_indirect, bool force_pass2, uint64_t budget, bool expect_hit) {
+        begin_graph(sm_base);
+        std::vector<TaskOutputTensors> tasks;
+        tasks.reserve(static_cast<size_t>(n_indep + 4));
+        auto t0 = produce();
+        auto t1 = produce({t0.task_id()});
+        tasks.push_back(t0);
+        tasks.push_back(t1);
+        for (int i = 0; i < n_indep; ++i) {
+            tasks.push_back(produce());
+        }
+        if (force_pass2) {
+            // Swap packed ranges of two independent tasks so Pass 1 observes out-of-order vaddrs
+            // and falls back to Pass 2 sorting + vaddrs binary search.
+            auto &a = entry(tasks[2].task_id());
+            auto &b = entry(tasks[3].task_id());
+            std::swap(a.task.packed_buffer_base, b.task.packed_buffer_base);
+            std::swap(a.task.packed_buffer_end, b.task.packed_buffer_end);
+            std::swap(a.payload.tensor_data()[0].buffer.addr, b.payload.tensor_data()[0].buffer.addr);
+        }
+        std::vector<uint64_t> table(static_cast<size_t>(n_indirect), 0);
+        for (int k = 0; k < n_indirect; ++k) {
+            const int slot = (n_indirect - 1) - k;  // Reverse order forces indirect_views sort.
+            const auto &src = tasks[static_cast<size_t>(k % 2)];
+            orch.indirect_inputs.push_back(
+                {&table[static_cast<size_t>(slot)], src.get_ref(0).buffer.addr, tasks.back().task_id().local_id(),
+                 UINT32_MAX}
+            );
+        }
+
+        HeapPlanOptions options{};
+        options.max_conflict_checks = budget;
+        HeapPlanStats stats{};
+        ASSERT_TRUE(plan(stats, options));
+        EXPECT_EQ(stats.placement_cache_hit, expect_hit);
+        EXPECT_FALSE(stats.fell_back_to_raw);
+        // t0 stays live until tasks.back() when indirect_inputs reference t0; otherwise t1 reuses t0.
+        if (n_indirect == 0) {
+            EXPECT_EQ(addr(t0), addr(t1));
+        } else {
+            EXPECT_NE(addr(t0), addr(t1));
+            EXPECT_EQ(orch.indirect_inputs[0].view_address, addr(t0));
+        }
+        EXPECT_EQ(stats.buffer_count, static_cast<uint32_t>(n_indep + 2));
+    };
+
+    // 1. Large bind (320 tasks, 16 reverse-ordered indirect inputs, Pass 2 vaddrs) expands scratch high-water marks.
+    run_sized_bind(318, 16, /*force_pass2=*/true, epoch_base, false);
+    run_sized_bind(318, 16, /*force_pass2=*/true, epoch_base, true);
+
+    // 2. Tiny uncached Pass-2 bind after the 320-task bind expanded vaddrs to 320 entries:
+    //    include a multi-alignment-unit last buffer plus an outputless predicate reader (owner_hint = -1)
+    //    whose address exceeds stale residual vaddrs[nbufs..319] so lookup_buffer must binary-search
+    //    strictly within vaddrs[0..nbufs).
+    {
+        begin_graph(sm_base);
+        auto t0 = produce();
+        auto t1 = produce({t0.task_id()});
+        auto t2 = produce();
+        auto t3 = produce();
+        auto t4 = produce();
+        // Produce a 16-unit buffer spanning past stale vaddrs[6..20] left by the 320-task bind.
+        uint32_t big_shape[] = {static_cast<uint32_t>((16 * kBufferBytes) / sizeof(int32_t))};
+        TensorCreateInfo big_output(big_shape, 1, DataType::INT32);
+        CoreTaskArgs big_args;
+        big_args.add_output(big_output);
+        auto big_out = submit(big_args);
+        const uint64_t big_raw_addr = big_out.get_ref(0).buffer.addr;
+        // Outputless consumer whose predicate reads inside big_out beyond stale vaddrs[6..15].
+        CoreTaskArgs pred_args;
+        TaskId big_dep = big_out.task_id();
+        pred_args.set_dependencies(&big_dep, 1);
+        auto pred_reader = submit(pred_args);
+        const uint64_t pred_offset = 10 * kBufferBytes + 64;
+        auto &pred_st = entry(pred_reader.task_id());
+        pred_st.payload.predicate.op = PredicateOp::EQ;
+        pred_st.payload.predicate.addr = big_raw_addr + pred_offset;
+        pred_st.payload.predicate.elem_size = 4;
+
+        // Swap t2 and t3 ranges/addresses so Pass 1 falls back to Pass 2 sorting + vaddrs binary search.
+        auto &a = entry(t2.task_id());
+        auto &b = entry(t3.task_id());
+        std::swap(a.task.packed_buffer_base, b.task.packed_buffer_base);
+        std::swap(a.task.packed_buffer_end, b.task.packed_buffer_end);
+        std::swap(a.payload.tensor_data()[0].buffer.addr, b.payload.tensor_data()[0].buffer.addr);
+
+        // Two reverse-ordered indirect inputs referencing t2/t3 keep t1 able to reuse t0 so big_out relocates.
+        uint64_t table[2] = {0, 0};
+        orch.indirect_inputs.push_back(
+            {&table[1], entry(t2.task_id()).payload.tensor_data()[0].buffer.addr, t4.task_id().local_id(), UINT32_MAX}
+        );
+        orch.indirect_inputs.push_back(
+            {&table[0], entry(t3.task_id()).payload.tensor_data()[0].buffer.addr, t4.task_id().local_id(), UINT32_MAX}
+        );
+
+        HeapPlanOptions options{};
+        options.max_conflict_checks = epoch_base + 1;
+        HeapPlanStats stats{};
+        ASSERT_TRUE(plan(stats, options));
+        EXPECT_FALSE(stats.placement_cache_hit);
+        EXPECT_FALSE(stats.fell_back_to_raw);
+        EXPECT_EQ(stats.buffer_count, 6u);
+        EXPECT_EQ(addr(t0), addr(t1));
+        EXPECT_NE(addr(big_out), big_raw_addr);
+        EXPECT_EQ(entry(pred_reader.task_id()).payload.predicate.addr, addr(big_out) + pred_offset);
+        EXPECT_EQ(orch.indirect_inputs[0].view_address, addr(t2));
+        EXPECT_EQ(orch.indirect_inputs[1].view_address, addr(t3));
+    }
+
+    // 3. Smaller cacheable bind (260 tasks, 4 indirect inputs, Pass 1 + cache miss -> cache hit).
+    run_sized_bind(258, 4, /*force_pass2=*/false, epoch_base + 2, false);
+    run_sized_bind(258, 4, /*force_pass2=*/false, epoch_base + 2, true);
+
+    // 4. Even smaller no-indirect bind confirming zero stale indirect/ed_flags leakage.
+    run_sized_bind(2, 0, /*force_pass2=*/false, epoch_base + 3, false);
+}
+
 }  // namespace
 
 namespace {
