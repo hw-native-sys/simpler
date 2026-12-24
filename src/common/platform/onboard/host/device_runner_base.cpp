@@ -683,29 +683,41 @@ int DeviceRunnerBase::enter_caller_memory() {
     return execution_mode_latch().is_kernel() ? validate_current_context() : bind_current_thread(device_id_);
 }
 
-void *DeviceRunnerBase::allocate_caller_buffer(std::size_t bytes) {
+int DeviceRunnerBase::allocate_caller_buffer(std::size_t bytes, bool huge_page, void **out) {
     auto caller_memory_lock = lock_caller_memory();
-    if (terminal_reset_confirmed()) return nullptr;
+    if (terminal_reset_confirmed()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (huge_page && !kA5CallerMemory) return PTO_RUNTIME_ERR_UNSUPPORTED;
+
     int rc = enter_caller_memory();
-    void *ptr = rc == 0 ? mem_alloc_.alloc(bytes, &rc, /*caller_owned=*/true) : nullptr;
-    if (rc != 0) {
-        if (kA5CallerMemory && requires_device_reset(rc)) mark_device_unusable(rc);
-        return nullptr;
+    void *ptr = nullptr;
+    if (rc == 0) {
+        if (huge_page) {
+            if constexpr (kA5CallerMemory) rc = mem_alloc_.alloc_huge_caller(bytes, &ptr);
+        } else {
+            ptr = mem_alloc_.alloc(bytes, &rc, /*caller_owned=*/true);
+        }
     }
-    if (ptr == nullptr) return nullptr;
-    try {
-        caller_device_buffers_.record(ptr, bytes);
-    } catch (...) {
-        // Recording allocates, and the entry is what makes this allocation the caller's. Without
-        // it the caller would be handed nothing while the device memory stayed committed to no
-        // one, so attempt rollback before reporting the failed allocation. A failed
-        // rollback retains the allocator record for owner close. No run has seen the address.
-        const int rollback_rc = free_tensor(ptr);
-        if (kA5CallerMemory && requires_device_reset(rollback_rc)) mark_device_unusable(rollback_rc);
-        LOG_ERROR("allocate_caller_buffer: could not record %zu bytes (rollback=%d)", bytes, rollback_rc);
-        return nullptr;
+    if (kA5CallerMemory && requires_device_reset(rc)) {
+        mark_device_unusable(rc);
+        return rc;
     }
-    return ptr;
+    if (ptr == nullptr) return rc != 0 ? rc : PTO_RUNTIME_ERR_INTERNAL;
+    if (rc == 0) {
+        try {
+            caller_device_buffers_.record(ptr, bytes);
+            *out = ptr;
+            return 0;
+        } catch (...) {
+            rc = PTO_RUNTIME_ERR_INTERNAL;
+        }
+    } else if (!huge_page) {
+        // Ordinary nonnull error outputs stay with the allocator until owner close.
+        return rc;
+    }
+    const int rollback_rc = huge_page ? mem_alloc_.discard_unpublished(ptr) : free_tensor(ptr);
+    if (kA5CallerMemory && requires_device_reset(rollback_rc)) mark_device_unusable(rollback_rc);
+    LOG_ERROR("Caller allocation failed (bytes=%zu, rc=%d, rollback=%d)", bytes, rc, rollback_rc);
+    return rc;
 }
 
 int DeviceRunnerBase::adopt_caller_buffer(

@@ -352,6 +352,28 @@ The selected device determines which operations are available.
 Use `worker.copy_to` and `worker.copy_from` with either kind of memory.
 Use `buf.tensor(shapes, dtype)` to describe a tensor within a device allocation.
 
+On a local A5 onboard chip, `memory.malloc(nbytes, huge_page=True)` requests
+verified 2 MiB pages for a positive byte count, for example for an out-of-domain
+URMA PUT source. Each allocation rounds up independently. A 512 KiB request
+charges 2 MiB to `committed_device_memory()` and exposes exactly 512 KiB.
+Allocation or verification failure raises an error without a small-page retry.
+The default `huge_page=False` leaves page selection to the platform.
+
+For inputs with a common lifetime, take views of one allocation and free
+the original buffer after all uses finish.
+
+```python
+memory = worker.device_memory(worker_id=rank)
+buf = memory.malloc(2 << 20, huge_page=True)
+sources = [buf.tensor((512 << 10,), DataType.UINT8, byte_offset=i << 19) for i in range(4)]
+# Submit the sources and wait for their consumers before releasing buf.
+memory.free(buf)
+```
+
+`huge_page=True` and `exportable=True` are mutually exclusive. Direct MPI
+children, A2/A3, A6 and simulation reject explicit huge pages with
+`NotImplementedError`. Communication windows use their own allocation policy.
+
 | Method | Notes |
 | ------ | ----- |
 | `copy_to(dst, src, *, dst_offset=0, src_offset=0, nbytes=None)` | H2D; `dst` is a device `Buffer`, `src` a host `Buffer` from `create_buffer` (at L2, also any torch tensor or writable buffer). `nbytes` defaults to the rest of the host side after `src_offset`, so `copy_to(dst, src)` transfers the whole host backing |
@@ -569,7 +591,7 @@ At L3 and above, the Worker calls the registered function as
 | `get_domain(name_or_ref)` / `release_domain(handle)` | Creator-local name lookup or borrowing by `CommDomainRef`; only the creator owns release |
 | `copy_to_domain(handle, rank, data, ...)` / `copy_from_domain(handle, rank, nbytes, ...)` | Synchronous bounded staging for Device-source domains before task submission. L3 requires declared slices. |
 | `alloc(shape, dtype) -> Buffer` | Allocates an orchestration intermediate on the shared heap and registers it for use as a message queue payload. The runtime reclaims it after its consumers and scope finish. |
-| `alloc_child_tensor(worker_id, shapes, dtype, *, exportable=False) -> Buffer` | Allocates a caller-owned buffer on the selected child chip. With `exportable=True`, the owner tries Fabric V2 and falls back to local IPC when unsupported. Release exports before freeing the buffer. |
+| `alloc_child_tensor(worker_id, shapes, dtype, *, exportable=False, huge_page=False) -> Buffer` | Allocates a caller-owned buffer on the selected child chip. The same huge-page rules as `memory.malloc` apply. With `exportable=True`, the owner tries Fabric V2 and falls back to local IPC when unsupported. Release exports before freeing the buffer. |
 | `export_child_buffer(buffer)` / `release_child_export(exported)` | Lease an exportable allocation to a trusted consumer and confirm retirement |
 | `free(handle)` | Releases a device allocation through its registered chip owner after all accepted uses retire. |
 

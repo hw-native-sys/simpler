@@ -48,6 +48,10 @@ struct Control {
     size_t bytes{0};
     size_t allocations{0};
     size_t successful_allocations{0};
+    uint32_t last_allocation_type{0};
+    uint32_t page_bytes{2U << 20};
+    uint32_t allocation_device{0};
+    int attributes_rc{0};
     size_t fail_allocation{0};
     int allocation_failure_rc{-12};
     size_t failed_allocation_bytes{0};

@@ -345,6 +345,7 @@ Device list. Applications that support both kinds of Device can use
 | Shared Host staging | `host = worker.create_buffer(nbytes)` | The caller uses `worker.release_buffer(host)` after its users finish. |
 | Orchestration intermediate | `tmp = orch.alloc(shape, dtype)` inside the orchestration function | The runtime reclaims the HeapRing allocation after the scope and its consumers finish. |
 | Dynamically allocated device buffer | `buf = memory.malloc(nbytes)` | The caller uses `memory.free(buf)` on the selected Device. |
+| Local A5 onboard huge pages | `buf = memory.malloc(nbytes, huge_page=True)` | One independently released allocation per request. The descriptor, copies and views are bounded by `nbytes`. Only the committed charge includes 2 MiB rounding. |
 | Fixed WSE window | `addr = memory.get_base_addr(coreid=2)` or `memory.get_base_addr(memory="global")` | The Worker owns the window until close. Use a byte offset to locate the application object. |
 
 `worker.copy_to` and `worker.copy_from` use the registered owner and bounds.

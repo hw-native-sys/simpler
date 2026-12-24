@@ -47,6 +47,7 @@
 class MemoryAllocator {
     struct AllocationRecord {
         size_t bytes;
+        size_t physical_bytes;
         bool caller_owned{false};
     };
     using Allocations = std::unordered_map<void *, AllocationRecord>;
@@ -67,15 +68,26 @@ public:
      * - sim: Allocates 64-byte-aligned host memory
      *
      * @param size  Size in bytes to allocate
-     * @param status Optional raw platform status. When supplied, return any
+     * @param status Optional raw platform status. When supplied, return a fresh
      *               nonnull output even on error so the caller can retain it.
      * @param caller_owned Keep this storage tracked until a checked caller release or confirmed reset.
      * @return The allocation on success. Without status, failure returns null.
-     *         Every nonnull platform output is tracked for checked cleanup;
-     *         an error does not establish that its contents are usable.
+     *         A duplicate base returns null and keeps the original allocation and charge.
+     *         An error does not establish that a tracked allocation is usable.
      */
     void *alloc(size_t size, int *status = nullptr, bool caller_owned = false) {
         return begin_reservation(caller_owned).commit_alloc(size, status);
+    }
+
+    /** A5 only. A nonnull error output is retained for rollback or confirmed reset. */
+    int alloc_huge_caller(size_t size, void **out);
+
+    /** An unpublished caller allocation has no usable extent, even if its release fails. */
+    int discard_unpublished(void *base) {
+        std::scoped_lock lock(mu_);
+        auto it = ptr_size_map_.find(base);
+        it->second.bytes = 0;
+        return release_locked(it);
     }
 
     bool tracks_allocation(void *base) const {
@@ -121,9 +133,9 @@ public:
             ptr_size_map_.count(base)) {
             return false;
         }
-        ptr_size_map_.emplace(base, AllocationRecord{logical_bytes, true});
+        ptr_size_map_.emplace(base, AllocationRecord{logical_bytes, physical_bytes, true});
         try {
-            adopted_.emplace(base, AdoptedStorage{physical_bytes, release_storage, storage});
+            adopted_.emplace(base, AdoptedStorage{release_storage, storage});
         } catch (...) {
             ptr_size_map_.erase(base);
             throw;
@@ -178,8 +190,8 @@ public:
          * @param status Optional raw platform status, with the same error-output
          *               ownership contract as alloc().
          * @return the allocation on success; null on error when status is absent.
-         *         A nonnull error output is tracked. An invalid reservation or
-         *         null platform output commits no allocation.
+         *         A fresh nonnull error output is tracked. A duplicate base, invalid
+         *         reservation or null platform output returns null and commits no allocation.
          */
         void *commit_alloc(size_t size, int *status = nullptr);
 
@@ -188,11 +200,20 @@ public:
         MemoryAllocator *owner_{nullptr};
         std::unique_lock<std::mutex> lock_;
         Allocations::node_type node_;
+
+        bool track(void *ptr, size_t bytes, size_t physical_bytes) {
+            node_.key() = ptr;
+            node_.mapped().bytes = bytes;
+            node_.mapped().physical_bytes = physical_bytes;
+            if (!owner_->ptr_size_map_.insert(std::move(node_)).inserted) return false;
+            owner_->committed_bytes_ += physical_bytes;
+            return true;
+        }
     };
 
     /**
      * Take a tracking slot for one upcoming allocation. Ownership applies to
-     * every nonnull platform output, including storage returned on error.
+     * every fresh nonnull platform output, including storage returned on error.
      *
      * May throw (it reserves bucket capacity and creates a map node); performs
      * no platform allocation, so a throw here leaves no allocation behind.
@@ -287,11 +308,11 @@ public:
      */
     bool owning_allocation(const void *ptr, void **base, size_t *size) const {
         if (ptr == nullptr) return false;
-        const auto *addr = static_cast<const unsigned char *>(ptr);
+        const auto addr = reinterpret_cast<uintptr_t>(ptr);
         std::scoped_lock lk(mu_);
         for (const auto &[alloc_ptr, alloc_size] : ptr_size_map_) {
-            const auto *alloc_addr = static_cast<const unsigned char *>(alloc_ptr);
-            if (addr < alloc_addr || addr >= alloc_addr + alloc_size.bytes) continue;
+            const auto alloc_addr = reinterpret_cast<uintptr_t>(alloc_ptr);
+            if (addr < alloc_addr || addr - alloc_addr >= alloc_size.bytes) continue;
             if (base != nullptr) *base = alloc_ptr;
             if (size != nullptr) *size = alloc_size.bytes;
             return true;
@@ -325,7 +346,6 @@ public:
 
 private:
     struct AdoptedStorage {
-        size_t physical_bytes;
         StorageReleaseFn release_storage;
         void *storage;
     };
@@ -355,7 +375,7 @@ private:
         const auto &record = allocation->second;
         const int status = record.release_storage(record.storage, base);
         if (status != 0) return status;
-        committed_bytes_ -= record.physical_bytes;
+        committed_bytes_ -= ptr_size_map_.at(base).physical_bytes;
         adopted_.erase(allocation);
         ptr_size_map_.erase(base);
         return 0;

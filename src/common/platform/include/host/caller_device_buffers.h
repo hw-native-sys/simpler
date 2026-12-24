@@ -26,23 +26,17 @@
 /**
  * The device allocations a caller minted here, and which runs are still using them.
  *
- * "Caller" is a distinction inside this device context, not a layer boundary: it means whoever
- * allocated through `device_malloc_ctx` (for example, via `DynamicDeviceMemory.malloc`), as
- * opposed to the regions this context mints for itself through `allocate_tensor`. Nothing here is
- * an L3-to-L2 protocol: no control command, no mailbox field, no change to the arguments' wire
- * form. Host-space tensors do not appear either, in any form: they are copied into a
- * `RetainedTempBump` slice the runner owns for the run's whole lifetime, which is a lifetime this
- * table has no question about, and the slice is not a caller mint so it could not resolve anyway.
+ * The context records storage allocated or adopted on the caller's behalf. Both
+ * `device_malloc_ctx` and `device_malloc_huge_ctx` register the requested extent.
+ * The caller's view excludes any padding used to back the allocation.
  *
  * A caller device buffer is allocated by this process on the caller's request and freed on the
  * caller's request: the allocator's right to release is the caller's throughout, and nothing here
  * takes it. What this holds is a *borrow* — the statement that a run may still read or write those
  * bytes — and a release the borrow outlives is refused rather than performed.
  *
- * **Only caller mints are recorded.** The entry is made by the caller-facing device-malloc path, so
- * an address this process allocated for itself — a workspace region, a retained temporary, an arena
- * bank — is absent, and `resolve` therefore refuses it. A caller has no business naming one, and the
- * absence is what makes that refusal automatic rather than a list to maintain.
+ * The runner's own allocations, including workspace regions, retained temporaries and
+ * arena banks, have no entry here and cannot resolve as caller buffers.
  *
  * **A span resolves to its containing allocation, not to a key.** A tensor may sit at an offset
  * inside a larger buffer, so the unit of proof is the allocation that covers the whole span — the

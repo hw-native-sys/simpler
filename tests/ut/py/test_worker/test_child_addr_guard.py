@@ -22,6 +22,7 @@ and CommDomain carved buffers.
 from __future__ import annotations
 
 import contextlib
+import struct
 from unittest.mock import MagicMock
 
 import pytest
@@ -493,6 +494,52 @@ class TestChildDeviceMemoryOps:
                 w.copy_from(dst, h, dst_offset=60, nbytes=8)
         assert nw.copy_from.call_count == 1
 
+    def test_huge_page_child_allocation_and_views(self):
+        worker, native = _l3_ready()
+        worker._config["platform"] = "a5"
+        worker._next_level_ids = (7, 42)
+        worker._next_level_slots = {7: 0, 42: 1}
+        page = 2 << 20
+        native.control_payload.return_value = struct.pack("<QQ", 0, 0x400000)
+        orch = Orchestrator(MagicMock(), worker)
+        buf = orch.alloc_child_tensor(42, (page,), DataType.UINT8, huge_page=True)
+        _, rank, command, payload, _ = native.control_payload.call_args.args
+        assert rank == 1 and command == 34
+        assert struct.unpack("<QQ", payload) == (page, 0)
+        assert buf.nbytes == page and _is_live(worker, 0x400000, 42)
+        for i in range(4):
+            view = buf.tensor((page // 4,), DataType.UINT8, byte_offset=i * page // 4)
+            assert view.byte_offset == i * page // 4
+        with pytest.raises(ValueError):
+            buf.tensor((2,), DataType.UINT8, byte_offset=page - 1)
+        orch.free(buf)
+        native.free.assert_called_once_with(1, 0x400000)
+        memory = worker.device_memory(worker_id=42)
+        ordinary = memory.malloc(64)
+        native.malloc.assert_called_once_with(1, 64)
+        memory.free(ordinary)
+
+    @pytest.mark.parametrize("status, error", [(1, NotImplementedError), (2, ValueError), (0, RuntimeError)])
+    def test_huge_page_child_failure_does_not_publish(self, status, error):
+        worker, native = _l3_ready()
+        worker._config["platform"] = "a5"
+        native.control_payload.return_value = struct.pack("<QQ", status, 0)
+        with pytest.raises(error):
+            worker.device_memory(worker_id=0).malloc(512, huge_page=True)
+        native.malloc.assert_not_called()
+        assert not _is_live(worker, 0, 0)
+
+    def test_remote_huge_page_rejected_before_identity(self):
+        worker, native = _l3_ready()
+        worker._config["platform"] = "a5"
+        worker._mpi_direct_worker_ids = {1}
+        worker._burn_buffer_identity = MagicMock()
+        with pytest.raises(NotImplementedError, match="Direct MPI"):
+            worker.device_memory(worker_id=1).malloc(64, huge_page=True)
+        worker._burn_buffer_identity.assert_not_called()
+        native.remote_l2_memory_control.assert_not_called()
+        native.control_payload.assert_not_called()
+
     def test_orch_delegates_to_worker(self):
         worker, native = _l3_ready(0x1000)
         orch = Orchestrator(MagicMock(), worker)
@@ -708,6 +755,49 @@ class TestL2WorkerPath:
         w._chip_worker = chip
         w._lifecycle = _Lifecycle.READY
         return w, chip
+
+    def test_explicit_huge_page_keeps_logical_size(self):
+        worker, chip = self._l2()
+        worker._config["platform"] = "a5"
+        chip.malloc_huge.return_value = 0x200000
+        memory = worker.device_memory()
+        buf = memory.malloc(512 << 10, huge_page=True)
+        chip.malloc_huge.assert_called_once_with(512 << 10)
+        chip.malloc.assert_not_called()
+        assert buf.nbytes == 512 << 10
+        memory.free(buf)
+        chip.free.assert_called_once_with(0x200000)
+
+    @pytest.mark.parametrize("platform", ["a2a3", "a6", "a5sim", "a2a3sim"])
+    def test_huge_page_unsupported(self, platform):
+        worker, chip = self._l2()
+        worker._config["platform"] = platform
+        with pytest.raises(NotImplementedError):
+            worker.device_memory().malloc(1, huge_page=True)
+        chip.malloc_huge.assert_not_called()
+        chip.malloc.assert_not_called()
+
+    @pytest.mark.parametrize("invalid", [1, 0, None, "yes"])
+    def test_huge_page_requires_bool(self, invalid):
+        worker, chip = self._l2()
+        worker._config["platform"] = "a5"
+        with pytest.raises(TypeError, match="huge_page"):
+            worker.device_memory().malloc(16, huge_page=invalid)
+        chip.malloc_huge.assert_not_called()
+        chip.malloc.assert_not_called()
+
+    def test_huge_page_validation_before_allocation(self):
+        worker, chip = self._l2()
+        worker._config["platform"] = "a5"
+        memory = worker.device_memory()
+        with pytest.raises(ValueError):
+            memory.malloc(16, exportable=True, huge_page=True)
+        with pytest.raises(ValueError):
+            memory.malloc(0, huge_page=True)
+        with pytest.raises(ValueError):
+            memory.malloc((1 << 64) - 1, huge_page=True)
+        chip.malloc_huge.assert_not_called()
+        chip.malloc.assert_not_called()
 
     def test_l2_malloc_records_and_free_clears(self):
         w, chip = self._l2()

@@ -906,6 +906,13 @@ _CTRL_BUFFER_EXPORT = 30
 _CTRL_FIXED_MEMORY_WINDOW = 31
 # Chip-child command 32 belongs to Global CommDomain unmapping.
 _CTRL_WSE_GM_RANGE = 33
+# Only the chip endpoint accepts this command. Scheduler children use 34 for REGISTER_SUBTREE.
+_CTRL_MALLOC_HUGE = 34
+# The child replaces (requested bytes, 0) with (status, address) in the same mapping.
+_HUGE_ALLOC_FRAME = struct.Struct("<QQ")
+_HUGE_ALLOC_UNSUPPORTED = 1
+_HUGE_ALLOC_INVALID = 2
+_HUGE_PAGE_BYTES = 2 << 20
 _CTRL_OP_NAMES[_CTRL_WSE_GM_RANGE] = "wse_gm_range"
 _WSE_GM_FRAME = struct.Struct("<QIIQQQQ")
 assert _WSE_GM_FRAME.size == 48
@@ -3522,6 +3529,17 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             if sub_cmd == _CTRL_BUFFER_EXPORT:
                 with _ctrl_payload(buf, what="VMM buffer") as payload:
                     payload[:] = _buffer_export._handle_command(cw, payload)
+            elif sub_cmd == _CTRL_MALLOC_HUGE:
+                with _ctrl_payload(buf, what="huge page allocation") as payload:
+                    nbytes, _ = _HUGE_ALLOC_FRAME.unpack(payload)
+                    try:
+                        ptr = cw.malloc_huge(nbytes)
+                    except NotImplementedError:
+                        _HUGE_ALLOC_FRAME.pack_into(payload, 0, _HUGE_ALLOC_UNSUPPORTED, 0)
+                    except ValueError:
+                        _HUGE_ALLOC_FRAME.pack_into(payload, 0, _HUGE_ALLOC_INVALID, 0)
+                    else:
+                        _HUGE_ALLOC_FRAME.pack_into(payload, 0, 0, ptr)
             elif sub_cmd == _CTRL_FIXED_MEMORY_WINDOW:
                 with _ctrl_payload(buf, what="fixed memory window") as payload:
                     if len(payload) != _FIXED_WINDOW_FRAME.size:
@@ -16050,8 +16068,39 @@ class Worker:
                 if not self._source_context_failed:
                     self._revoke_fixed_locked(local.blocks)
 
+    def _check_huge_page_request(self, worker_id: int, nbytes: int, exportable: bool) -> None:
+        if exportable:
+            raise ValueError("huge_page and exportable are mutually exclusive")
+        if not 0 < nbytes <= _MAX_DEVICE_BYTES - (_HUGE_PAGE_BYTES - 1):
+            raise ValueError("huge_page requires a positive size that fits after rounding to 2 MiB")
+        if self._is_remote_chip(worker_id):
+            raise NotImplementedError("Direct MPI does not support huge_page allocations")
+        if self._config["platform"] != "a5":
+            raise NotImplementedError("huge_page requires A5 onboard hardware")
+
+    def _malloc_huge(self, worker_id: int, nbytes: int) -> int:
+        if self.level == 2:
+            assert self._chip_worker is not None
+            return self._chip_worker.malloc_huge(nbytes)
+        assert self._worker is not None
+        reply = self._worker.control_payload(
+            WorkerType.NEXT_LEVEL,
+            worker_id,
+            _CTRL_MALLOC_HUGE,
+            _HUGE_ALLOC_FRAME.pack(nbytes, 0),
+            self._py_control_timeout_s,
+        )
+        status, ptr = _HUGE_ALLOC_FRAME.unpack(reply)
+        if status == _HUGE_ALLOC_UNSUPPORTED:
+            raise NotImplementedError("child runtime does not support huge pages")
+        if status == _HUGE_ALLOC_INVALID:
+            raise ValueError("invalid huge page allocation size")
+        if status or not ptr:
+            raise RuntimeError(f"invalid huge page allocation reply from child {worker_id}")
+        return ptr
+
     def _malloc_device_buffer(
-        self, worker_id: int, nbytes: int, *, exportable: bool, require_fabric: bool = False
+        self, worker_id: int, nbytes: int, *, exportable: bool, require_fabric: bool = False, huge_page: bool = False
     ) -> Buffer:
         if isinstance(nbytes, bool):
             raise TypeError("nbytes must be an integer byte count")
@@ -16065,11 +16114,17 @@ class Worker:
             self._check_device_memory_rank(worker_id)
             if self._has_fixed_memory_windows(worker_id):
                 raise NotImplementedError("chip uses fixed memory windows; use the selected memory's get_base_addr()")
+            if not isinstance(huge_page, bool):
+                raise TypeError("huge_page must be a bool")
+            if huge_page:
+                self._check_huge_page_request(worker_id, nbytes, exportable or require_fabric)
             identity = self._burn_buffer_identity()
             with self._child_prov_worker_lock(worker_id):
                 if self._is_remote_chip(worker_id):
                     return self._allocate_mpi_device_buffer(worker_id, nbytes, identity, exportable=exportable)
-                if exportable:
+                if huge_page:
+                    ptr = self._malloc_huge(worker_id, nbytes)
+                elif exportable:
                     ptr = self._allocate_exportable(identity, nbytes, worker_id, require_fabric)
                 elif self.level == 2:
                     assert self._chip_worker is not None

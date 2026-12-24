@@ -25,6 +25,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -35,6 +36,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -243,6 +245,40 @@ TEST(MailboxRegistration, SuccessfulMallocReplyDuringReapCannotGrantDeviceMemory
     EXPECT_THROW(endpoint.control_free(device_address), std::runtime_error);
 }
 #endif
+
+extern "C" void fail_chip_run_allocation_after(int count);
+
+TEST(MailboxRegistration, CompletedControlPayloadRetiresWithoutAllocation) {
+    std::vector<char> region(mailbox_size(1), 0);
+    LocalMailboxEndpoint endpoint(0, region.data(), region.size(), /*child_pid=*/-1, /*granted_sets=*/1);
+    constexpr uint64_t command = 34;
+    const uint64_t request[] = {512 << 10, 0};
+    EXPECT_THROW(endpoint.control_payload(command, request, sizeof(request), 0, false), std::runtime_error);
+    const auto *state = reinterpret_cast<const volatile int32_t *>(region.data() + MAILBOX_OFF_STATE);
+    ASSERT_EQ(static_cast<MailboxState>(__atomic_load_n(state, __ATOMIC_ACQUIRE)), MailboxState::CONTROL_REQUEST);
+    const auto name = std::string("/") + (region.data() + MAILBOX_OFF_ARGS);
+    const int fd = shm_open(name.c_str(), O_RDWR, 0);
+    ASSERT_GE(fd, 0);
+    const uint64_t response[] = {0, 0x200000};
+    void *mapped = mmap(nullptr, sizeof(response), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    ASSERT_NE(mapped, MAP_FAILED);
+    std::memcpy(mapped, response, sizeof(response));
+    munmap(mapped, sizeof(response));
+    publish_control_reply(region.data(), 0);
+
+    std::vector<uint8_t> reply;
+    fail_chip_run_allocation_after(0);
+    try {
+        reply = endpoint.control_payload(command, request, sizeof(request), 0, true);
+    } catch (const std::bad_alloc &) {
+        ADD_FAILURE() << "completed reply required a new allocation";
+    }
+    fail_chip_run_allocation_after(-1);
+    EXPECT_NO_THROW(endpoint.check_control_payload_retired());
+    ASSERT_EQ(reply.size(), sizeof(response));
+    EXPECT_EQ(std::memcmp(reply.data(), response, sizeof(response)), 0);
+}
 
 TEST(MailboxRegistration, ControlReleaseDomainMarkerCleanupErrorRequiresControlDone) {
     const size_t bytes = mailbox_size(1);

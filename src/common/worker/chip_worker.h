@@ -398,6 +398,7 @@ public:
     size_t unobserved_completed_run_high_water() const noexcept;
 
     uint64_t malloc(size_t size);
+    uint64_t malloc_huge(size_t size);
     /** Transfer fresh VMM storage into this initialized owner; a refusal transfers no ownership. */
     void adopt_shared_buffer(
         uint64_t base, size_t logical_bytes, size_t physical_bytes, CallerStorageReleaseFn release_storage,

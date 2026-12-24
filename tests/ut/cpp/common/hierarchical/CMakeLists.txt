@@ -104,6 +104,7 @@ hierarchical_case(test_pipeline_contract_loader.cpp
         RUNTIME_LIBRARY_ROOT="${SIMPLER_REPO_ROOT}/build/lib")
 
 hierarchical_case(test_mailbox_registration.cpp TIMEOUT 30)
+target_sources(test_mailbox_registration PRIVATE ${CMAKE_SOURCE_DIR}/support/chip_run_allocation_fault.cpp)
 simpler_ut_glob_cases(hierarchical_case)
 target_sources(test_chip_run_lane_joined_launch PRIVATE ${CMAKE_SOURCE_DIR}/support/chip_run_allocation_fault.cpp)
 

@@ -773,6 +773,17 @@ void *device_malloc_ctx(DeviceContextHandle ctx, size_t size) {
     }
 }
 
+int device_malloc_huge_ctx(DeviceContextHandle ctx, size_t size, void **ptr_out) {
+    if (ptr_out == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *ptr_out = nullptr;
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+    try {
+        return static_cast<DeviceRunnerBase *>(ctx)->allocate_caller_buffer(size, /*huge_page=*/true, ptr_out);
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
 int device_adopt_caller_buffer_ctx(
     DeviceContextHandle ctx, void *base, size_t logical_bytes, size_t physical_bytes,
     CallerStorageReleaseFn release_storage, void *storage

@@ -41,6 +41,17 @@ enum aclmdlRICaptureMode {
     ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL,
     ACL_MODEL_RI_CAPTURE_MODE_RELAXED,
 };
+enum class aclrtMemLocationType : uint32_t { Host = 0, Device = 1 };
+inline constexpr auto ACL_MEM_LOCATION_TYPE_DEVICE = aclrtMemLocationType::Device;
+struct aclrtMemLocation {
+    uint32_t id;
+    aclrtMemLocationType type;
+};
+struct aclrtPtrAttributes {
+    aclrtMemLocation location;
+    uint32_t pageSize;
+    uint32_t rsv[4];
+};
 extern "C" {
 const char *aclGetRecentErrMsg();
 int aclFinalize();
@@ -55,6 +66,7 @@ int aclrtRecordNotify(aclrtNotify, aclrtStream);
 int aclrtWaitAndResetNotify(aclrtNotify, aclrtStream, uint32_t);
 int aclrtMalloc(void **, size_t, int);
 int aclrtFree(void *);
+int aclrtPointerGetAttributes(const void *, aclrtPtrAttributes *);
 int aclrtMallocHost(void **, size_t);
 int aclrtFreeHost(void *);
 int aclrtGetMemInfo(int, size_t *, size_t *);

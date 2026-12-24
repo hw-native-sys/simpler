@@ -57,9 +57,9 @@ class DynamicDeviceMemory:
     _worker: Worker
     _worker_id: int
 
-    def malloc(self, nbytes: int, *, exportable: bool = False) -> Buffer:
-        """Allocate a nonnegative byte count. Exportable storage requires a supporting onboard platform."""
-        return self._worker._malloc_device_buffer(self._worker_id, nbytes, exportable=exportable)
+    def malloc(self, nbytes: int, *, exportable: bool = False, huge_page: bool = False) -> Buffer:
+        """Allocate device bytes. Huge pages require positive, non-exportable storage on a local A5 chip."""
+        return self._worker._malloc_device_buffer(self._worker_id, nbytes, exportable=exportable, huge_page=huge_page)
 
     def free(self, handle: Buffer) -> None:
         """Release a buffer on its owning chip after its users and export leases retire.

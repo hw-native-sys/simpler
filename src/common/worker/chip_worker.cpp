@@ -2985,6 +2985,19 @@ uint64_t ChipWorker::malloc(size_t size) {
     return reinterpret_cast<uint64_t>(ptr);
 }
 
+uint64_t ChipWorker::malloc_huge(size_t size) {
+    if (!initialized_) throw std::runtime_error("ChipWorker not initialized; call init() first");
+    validate_execution_context();
+    auto allocate = runtime_module_->optional<decltype(&device_malloc_huge_ctx)>("device_malloc_huge_ctx");
+    if (!allocate) throw UnsupportedRuntimeOperation("runtime does not support huge pages");
+    void *ptr = nullptr;
+    const int rc = allocate(device_ctx_, size, &ptr);
+    if (rc == PTO_RUNTIME_ERR_UNSUPPORTED) throw UnsupportedRuntimeOperation("huge pages require A5 onboard hardware");
+    if (rc == PTO_RUNTIME_ERR_INVALID_ARGUMENT) throw std::invalid_argument("invalid huge page allocation size");
+    if (rc != 0) throw std::runtime_error("huge page allocation failed with code " + std::to_string(rc));
+    return reinterpret_cast<uint64_t>(ptr);
+}
+
 bool ChipWorker::supports_shareable_storage() const noexcept {
     return initialized_ && device_owner_reserved_ && runtime_module_ != nullptr &&
            runtime_module_->optional<void *>("device_adopt_caller_buffer_ctx") != nullptr;

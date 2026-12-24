@@ -20,6 +20,7 @@ using rtFuncHandle = void *;
 using rtError_t = int32_t;
 constexpr int RT_ERROR_NONE = 0;
 constexpr int RT_MEMORY_HBM = 0;
+constexpr uint32_t RT_MEMORY_POLICY_HUGE_PAGE_ONLY = 0x800U;
 constexpr int RT_DEV_BINARY_MAGIC_ELF = 0;
 constexpr int RT_DEV_BINARY_MAGIC_ELF_AIVEC = 1;
 constexpr int RT_SCHEM_MODE_BATCH = 0;

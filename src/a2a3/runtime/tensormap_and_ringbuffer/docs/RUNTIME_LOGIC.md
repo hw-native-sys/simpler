@@ -118,9 +118,11 @@ A pure `OUT` tensor also takes a slice. It skips input copy and zero-fill,
 so the kernel must write every output byte that the caller reads. A reused
 slice can contain bytes from a different tensor or an earlier run.
 
-The selected device memory's `malloc` and `free` allocate and release caller-owned
-device buffers through `device_malloc_ctx` and `device_free_ctx`. TRB uses the
-retained buffer for internal temporary tensor staging.
+The selected device memory uses `device_malloc_ctx` for ordinary caller
+allocations. A2/A3 rejects explicit
+`huge_page=True` requests. The caller releases
+its buffer through `device_free_caller_buffer_ctx` after its users retire.
+TRB uses the retained buffer for internal temporary tensor staging.
 
 ---
 
