@@ -30,7 +30,7 @@ from _task_interface import _REMOTE_DEVICE_LEASE_RETRY, _ChipRunCancelledBeforeL
 
 from ._callable_args import borrow_arguments
 from ._parent_cancel import ParentCancellation, ParentTaskCancelled, SessionCancellation
-from ._registration_scope import validate_child_orchestration
+from ._registration_scope import require_synchronous_callback, validate_child_orchestration
 from ._shared_memory import SharedMemoryAttachment
 from .buffer import (
     AccessMode,
@@ -296,6 +296,7 @@ def _load_import_target(target: str) -> Callable[..., Any]:
         obj = getattr(obj, part)
     if not callable(obj):
         raise TypeError(f"remote callable {target!r} is not callable")
+    require_synchronous_callback(obj, f"remote callable {target!r}")
     return obj
 
 

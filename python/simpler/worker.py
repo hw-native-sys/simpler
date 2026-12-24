@@ -139,7 +139,14 @@ from ._callable_args import borrow_arguments, freeze_descendant_handles, retain_
 from ._host_exports import HostMemfd
 from ._parent_cancel import RUN_CANCELLATION_ATTEMPTS as _RUN_CANCELLATION_ATTEMPTS
 from ._parent_cancel import MailboxCancellation, ParentCancellation, bind_parent_run
-from ._registration_scope import WorkerRef, child_ref, select_targets, validate_child_orchestration, validate_target
+from ._registration_scope import (
+    WorkerRef,
+    child_ref,
+    require_synchronous_callback,
+    select_targets,
+    validate_child_orchestration,
+    validate_target,
+)
 from ._runtime_env import RuntimeEnvFields, a2a3_cleanup_timeout_s
 from ._scoped_registration import REGISTER_SUBTREE, UNREGISTER_SUBTREE, Registration
 from ._shared_memory import SharedMemoryAttachment
@@ -2025,6 +2032,7 @@ def _build_callable_registration(
         )
     if not callable(target):
         raise TypeError("Worker.register: non-ChipCallable target must be callable")
+    require_synchronous_callback(target, "Worker.register: Python target")
     selected: tuple[int, ...] = ()
     if workers is not None:
         if not workers or any(type(index) is not int for index in workers) or len(set(workers)) != len(workers):
@@ -2084,6 +2092,7 @@ def _load_py_callable_from_payload(payload: bytes):
     fn = cloudpickle.loads(serializer_payload)
     if not callable(fn):
         raise RuntimeError(f"python callable payload decoded to non-callable {type(fn).__name__}")
+    require_synchronous_callback(fn, "decoded Python callable")
     return fn
 
 
@@ -2094,6 +2103,7 @@ def _load_py_import_target(target: str):
         obj = getattr(obj, part)
     if not callable(obj):
         raise TypeError(f"python import target {target!r} is not callable")
+    require_synchronous_callback(obj, f"python import target {target!r}")
     return obj
 
 

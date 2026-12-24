@@ -14,6 +14,7 @@ import inspect
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from itertools import chain
 from typing import TYPE_CHECKING
 
@@ -102,8 +103,18 @@ def _explicit_targets(
     return nodes
 
 
+def require_synchronous_callback(target, context: str) -> None:
+    """Reject Python callables whose bodies will not run when called."""
+    checks = (inspect.iscoroutinefunction, inspect.isasyncgenfunction, inspect.isgeneratorfunction)
+    candidates = (target, target.func) if isinstance(target, partial) else (target,)
+    for candidate in candidates:
+        if any(check(candidate) or check(getattr(type(candidate), "__call__", None)) for check in checks):
+            raise TypeError(f"{context} must be synchronous")
+
+
 def validate_python_signature(target, kind: str) -> None:
     """Check that the scheduler can invoke the function with its positional arguments."""
+    require_synchronous_callback(target, f"{kind} target")
     args = ("orch", "args", "config") if kind == "orch" else ("args",)
     try:
         inspect.signature(target).bind(*args)

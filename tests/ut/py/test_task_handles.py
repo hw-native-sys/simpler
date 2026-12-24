@@ -119,7 +119,11 @@ def test_group_validates_every_member_and_rejects_foreign_or_stale_handles():
 def test_registration_restricts_each_branch_before_group_admission(transport, require_mpi):
     if transport == "mpi":
         require_mpi(native=True, default_mpich=True)
-    stages = [WorkerSpec(3, name=name, children=[WorkerSpec(kind="sub", name="cpu")]) for name in ("first", "second")]
+    first_id, second_id = 25, 7
+    stages = [
+        WorkerSpec(3, name=name, worker_id=worker_id, children=[WorkerSpec(kind="sub", name="cpu")])
+        for name, worker_id in (("first", first_id), ("second", second_id))
+    ]
     with Worker(WorkerSpec(4, children=stages), platform="a2a3sim", transport=transport) as root:
         first = root.child("first")
         dispatch = root.register(_dispatch, kind="orch", level=3)
@@ -130,10 +134,12 @@ def test_registration_restricts_each_branch_before_group_admission(transport, re
 
         def check(orch, _args_unused, cfg):
             with pytest.raises(ValueError, match="authorized"):
-                orch.submit_next_level_group(local, [_args(task), _args(task)], cfg, workers=[0, 1])
-            with pytest.raises(ValueError, match="authorized"):
-                orch.submit_next_level_group(dispatch, [_args(cpu), _args(cpu)], cfg, workers=[0, 1])
-            orch.submit_next_level_group(dispatch, [_args(cpu), _args(task)], cfg, workers=[0, 1])
+                orch.submit_next_level_group(local, [_args(task), _args(task)], cfg, workers=[first_id, second_id])
+            with pytest.raises(ValueError, match=r"no authorized target in child subtree 7$"):
+                orch.submit_next_level(dispatch, _args(cpu), cfg, worker=second_id)
+            with pytest.raises(ValueError, match=r"no authorized target in child subtree 7$"):
+                orch.submit_next_level_group(dispatch, [_args(cpu), _args(cpu)], cfg, workers=[first_id, second_id])
+            orch.submit_next_level_group(dispatch, [_args(cpu), _args(task)], cfg, workers=[first_id, second_id])
 
         root.run(root.register(check, kind="orch"), TaskArgs())
         root.unregister(dispatch)
@@ -141,7 +147,9 @@ def test_registration_restricts_each_branch_before_group_admission(transport, re
         second = root.child("second")
         unused = second.register(lambda args: None, kind="sub")
         run = root.submit(
-            root.register(lambda orch, args, cfg: orch.submit_next_level(local, args, cfg, worker=0), kind="orch"),
+            root.register(
+                lambda orch, args, cfg: orch.submit_next_level(local, args, cfg, worker=first_id), kind="orch"
+            ),
             _args(cpu),
         )
         try:

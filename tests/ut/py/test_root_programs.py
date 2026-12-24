@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Root programs execute only in the scope of their live registration."""
 
+from functools import partial
+
 import pytest
 from simpler import Worker, WorkerSpec
 from simpler.task_interface import TaskArgs
@@ -29,6 +31,59 @@ def _stage(orch, args, config):
     if value == 0:
         raise ValueError("stage input must be nonzero")
     orch.submit_sub(args.handle(0), _request(value + 1))
+
+
+async def _coroutine(*args):
+    pass
+
+
+async def _async_generator(*args):
+    yield args
+
+
+def _generator(*args):
+    yield args
+
+
+class _AsyncCallable:
+    async def __call__(self, *args):
+        pass
+
+
+@pytest.mark.parametrize(
+    "callback",
+    [_coroutine, _async_generator, _generator, _AsyncCallable(), partial(_AsyncCallable())],
+)
+def test_python_registration_rejects_non_synchronous_callbacks(callback):
+    stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(stage, transport="mailbox") as root:
+        for kind in ("orch", "sub"):
+            with pytest.raises(TypeError, match="synchronous"):
+                root.register(callback, kind=kind)
+
+
+def test_imported_orchestration_rejects_a_generator():
+    with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]), transport="mailbox") as root:
+        with pytest.raises(TypeError, match="synchronous"):
+            root.register(f"{__name__}:_generator", kind="orch")
+
+
+def test_synchronous_callable_instance_runs_as_root():
+    class Entry:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, orch, args, config):
+            self.calls.append(args)
+
+    callback = Entry()
+    stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(stage, transport="mailbox") as root:
+        entry = root.register(partial(callback), kind="orch")
+        root.init()
+        args = TaskArgs()
+        root.run(entry, args)
+        assert callback.calls == [args]
 
 
 def test_root_entry_owns_the_graph_until_retirement():
@@ -100,12 +155,16 @@ def test_same_orchestration_runs_on_root_and_child(transport, require_mpi, tmp_p
             root.register(record, children=[root.topology, child])
         with pytest.raises(ValueError, match="importable"):
             root.register("__main__:record", kind="orch", level=3)
+        with pytest.raises(TypeError, match="synchronous"):
+            child.register(_coroutine, kind="orch")
         nested = child.register(_stage, kind="orch")
         cpu = child.register(report, kind="sub")
         both = root.register(f"{__name__}:_stage", children=[root.topology, child])
         assert nested.kind == both.kind == "PYTHON_IMPORT"
         assert nested.digest == both.digest
         root.init()
+        with pytest.raises(RuntimeError, match="synchronous"):
+            child.register(f"{__name__}:_async_generator", kind="orch")
         with pytest.raises(TypeError, match="root"):
             root.run(nested, TaskArgs())
         child.unregister(nested)

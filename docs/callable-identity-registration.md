@@ -400,6 +400,10 @@ are L2.
 the application process and can close over live objects. If any target is
 a child scheduler, both Local Mailbox and Direct MPI require an importable
 module-level function. This includes `l4.child("decode").register(..., kind="orch")`.
+Python orchestration and SubWorker callbacks must be synchronous. Registration
+rejects coroutine functions, generator functions, async generator functions, and
+callable objects whose call method is one of these. An import path is checked when
+the program is loaded on the target.
 Pass the function or its import path, such as `"programs:stage_orch"`.
 The target processes must be able to import that module when the program
 is installed. Lambdas, nested functions, closures and functions defined in
@@ -645,8 +649,8 @@ SubWorker tasks receive data only.
 
 The root validates arguments against its tree. At each scheduler boundary
 the sender intersects the registration's targets with the destination
-subtree. An empty intersection rejects the submission. A group checks every
-member before dispatch. A receiver can forward a borrowed handle further
+subtree. An empty intersection rejects the submission and reports the destination
+child's logical worker ID. A group checks every member before dispatch. A receiver can forward a borrowed handle further
 within that subtree. It cannot unregister the borrowed handle or reuse it
 after the invocation. Keep the owning registration live until the run retires.
 
