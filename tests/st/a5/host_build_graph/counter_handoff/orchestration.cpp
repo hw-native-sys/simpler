@@ -18,6 +18,7 @@ extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orch
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const auto &state = args.tensor(0).ref();
     const auto deferred = args.scalar<int64_t>(0);
+    rt_set_outer_calendar_hash(deferred != 0);
 
     CoreTaskArgs producer;
     producer.launch_spec.set_may_defer(deferred != 0);

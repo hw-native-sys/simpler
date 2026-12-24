@@ -64,6 +64,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     const simpler::hbg::Tensor &out = args.tensor(0).ref();
     const int64_t cohort_count = args.scalar<int64_t>(0);
     const int64_t ordinary_count = args.scalar<int64_t>(1);
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(cohort_count, ordinary_count));
     const int64_t ordinary_hold_ms = args.scalar<int64_t>(2);
     const int64_t barrier_spin = args.scalar<int64_t>(3);
 

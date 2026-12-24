@@ -26,6 +26,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
     return OrchestrationConfig{.expected_arg_count = 17};
 }
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(args.scalar<int64_t>(5));
     const bool aic = args.scalar<int64_t>(5) == 0;
     const int32_t blocks = aic ? rt_available_cluster_count() : rt_available_aiv_count();
     always_assert(blocks > 0 && blocks <= 128);

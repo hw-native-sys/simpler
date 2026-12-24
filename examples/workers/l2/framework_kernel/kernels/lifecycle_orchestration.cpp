@@ -17,6 +17,7 @@ __attribute__((visibility("default"))) OrchestrationConfig framework_owner_x_con
 }
 
 __attribute__((visibility("default"))) void framework_owner_x(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     CoreTaskArgs task;
     task.add_input(args.tensor(0).ref());
     task.add_input(args.tensor(1).ref());
@@ -30,6 +31,7 @@ __attribute__((visibility("default"))) OrchestrationConfig framework_owner_y_con
 }
 
 __attribute__((visibility("default"))) void framework_owner_y(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     const auto &b = args.tensor(1).ref();
     const auto &out = args.tensor(2).ref();
     TensorCreateInfo intermediate(out.shapes, out.ndims, DataType::FLOAT32);

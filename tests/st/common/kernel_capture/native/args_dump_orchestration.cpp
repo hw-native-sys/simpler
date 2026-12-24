@@ -12,6 +12,7 @@
 #include "orchestration_api.h"
 
 extern "C" void args_dump_capture_orchestration(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     CoreTaskArgs first;
     first.add_inout(args.tensor(0).ref());
     first.add_scalar(args.scalar<int32_t>(0));

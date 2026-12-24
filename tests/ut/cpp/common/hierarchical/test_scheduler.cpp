@@ -7160,6 +7160,8 @@ TEST_F(CohortPrepareProgressSchedulerFixture, PeerFailureAndParentCancelWakeStag
         ASSERT_TRUE(endpoint0->wait_submitted(before0 + 1) && endpoint1->wait_submitted(before1 + 1));
         const WorkerDispatch d0 = endpoint0->submitted().back();
         const WorkerDispatch d1 = endpoint1->submitted().back();
+        // The group guard must already exist before either chip can report preparation.
+        EXPECT_EQ(allocator.slot_state(d0.task_slot)->pending_host_prepares.load(), 2);
         endpoint0->emit_staged(d0, MailboxPreparationDisposition::NATIVE_PREPARED);
         ASSERT_TRUE(wait_worker_staged_and_scheduler_settled(0));
         EXPECT_FALSE(endpoint0->wait_activated(run, std::chrono::milliseconds(0)));

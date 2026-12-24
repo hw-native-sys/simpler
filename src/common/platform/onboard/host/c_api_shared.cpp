@@ -1939,10 +1939,6 @@ static int prepare_native_run(
         LOG_ERROR("simpler_prepare_run: invalid calendar_pgo_mode=%d", config->calendar_pgo_mode);
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
-    if (const auto *error = config->outer_calendar_hash_error()) {
-        LOG_ERROR("simpler_prepare_run: %s", error);
-        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    }
     // Against the grant this context was given, not a compile-time width: a set
     // exists because this context was granted it, so a slot past the grant names
     // no resource here rather than one that happens to be laid out.
@@ -1973,15 +1969,6 @@ static int prepare_native_run(
     if (!runner->has_callable(callable_id)) {
         LOG_ERROR("simpler_prepare_run: callable_id=%d not registered", callable_id);
         return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    if (!config->outer_calendar_hash_set() && simpler_callable_calendar_pgo_opt_out_supported() &&
-        !runner->is_calendar_pgo_disabled(callable_id)) {
-        LOG_ERROR(
-            "simpler_prepare_run: CallConfig.outer_calendar_hash must be set when host_build_graph outer Calendar "
-            "caching is enabled (callable_id=%d)",
-            callable_id
-        );
-        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
     if (independent_preparation) {
         if (!runner->execution_mode_latch().is_kernel()) return PTO_RUNTIME_ERR_UNSUPPORTED;

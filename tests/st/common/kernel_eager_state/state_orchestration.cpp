@@ -14,6 +14,7 @@
 #include "orchestration_api.h"
 
 static void submit_state_write(const ChipTaskArgs &args, int32_t active, int32_t value) {
+    rt_set_outer_calendar_hash(active);
     for (int32_t i = 0; i < active; ++i) {
         CoreTaskArgs task;
         task.add_inout(args.tensor(0).ref());

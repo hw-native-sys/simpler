@@ -343,11 +343,15 @@ def run_scene(scene, consumer, monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", scene.torch)
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
     monkeypatch.setattr(worker_module, "Worker", lambda **kwargs: ExistingWorker())
-    helpers = consumer._helpers()
-    monkeypatch.setattr(helpers, "_load_bridge", lambda path: scene.bridge)
-    monkeypatch.setattr(helpers, "_compile", lambda *args: None)
-    monkeypatch.setattr(helpers, "_prepare_frames", lambda *args: ([scene.frame], []))
-    monkeypatch.setattr(consumer, "_helpers", lambda: helpers)
+    monkeypatch.setattr(
+        consumer,
+        "_helpers",
+        lambda: SimpleNamespace(
+            _load_bridge=lambda path: scene.bridge,
+            _compile=lambda *args: None,
+            _prepare_frames=lambda *args: ([scene.frame], []),
+        ),
+    )
     return lambda: consumer.run("host_build_graph", 0, Path("not-loaded"))
 
 

@@ -23,6 +23,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const int32_t capacity = args.scalar<int32_t>(0);
     const auto scenario = static_cast<Scenario>(args.scalar<int32_t>(1));
     const int32_t waves = args.scalar<int32_t>(2);
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(static_cast<int32_t>(scenario), waves));
     const bool handoff = scenario == Scenario::WindowHandoff;
     const bool vector = scenario == Scenario::Aiv;
     if (clusters < 2 || clusters > capacity) {

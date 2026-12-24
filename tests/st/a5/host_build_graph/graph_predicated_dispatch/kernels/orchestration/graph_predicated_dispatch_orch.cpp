@@ -163,6 +163,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 }
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &orch_args) {
+    rt_set_outer_calendar_hash(0);
     for (int32_t i = 0; i < GRAPH_INVOCATIONS; ++i) {
         GraphTaskArgs layer_args;
         layer_args.add_inout(orch_args.tensor(i).ref());

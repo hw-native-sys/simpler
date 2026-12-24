@@ -16,6 +16,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
     return OrchestrationConfig{.expected_arg_count = 7};
 }
 __attribute__((visibility("default"))) void host_ddr_gather(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     CoreTaskArgs gather;
     gather.add_input(args.tensor(0).ref());
     gather.add_input(args.tensor(1).ref());

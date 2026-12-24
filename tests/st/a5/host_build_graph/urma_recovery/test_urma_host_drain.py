@@ -87,9 +87,7 @@ def _exercise_rank(chip, rank, rootinfo, ready, image, observe):
         args.add_scalar(scalar)
 
     def execute(generation):
-        run = chip._prepare_native_run_with_pipeline_lease(
-            chip._resolve_handle(handle).slot_id, args, 0, generation, outer_calendar_hash=0
-        )
+        run = chip._prepare_native_run_with_pipeline_lease(chip._resolve_handle(handle).slot_id, args, 0, generation)
         chip._launch_native_run(run)
         if generation == 1 and observe == "poll":
             deadline = time.monotonic() + 20

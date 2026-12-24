@@ -17,6 +17,7 @@ __attribute__((visibility("default"))) OrchestrationConfig framework_add_config(
 }
 
 __attribute__((visibility("default"))) void framework_add(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(args.tensor(0).ref().ndims);
     CoreTaskArgs task;
     task.add_input(args.tensor(0).ref());
     task.add_input(args.tensor(1).ref());

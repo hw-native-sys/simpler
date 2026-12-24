@@ -57,7 +57,7 @@ class ReuseEvidence:
             # A result entry can outlive execution. Count only live executions.
             if state in (_IDLE, _TASK_ENDED, _TASK_DONE, _TASK_FAILED):
                 continue
-            slot, generation, dispatch = identity[2:5]
+            slot, generation, dispatch = identity[1:4]
             assert 0 <= slot < self.grant and generation > 0 and dispatch > 0, identity
             assert slot not in held, f"two live dispatches own slot {slot} in {snapshot}"
             held.add(slot)

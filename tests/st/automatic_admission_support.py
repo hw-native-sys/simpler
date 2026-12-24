@@ -134,7 +134,7 @@ def completed_capacity(row, run_id):
     # retires. Its even generation preserves this dispatch's terminal report;
     # an odd IDLE entry is newly allocated and may still carry an old capacity.
     terminal = state == _TASK_DONE or (state == _IDLE and generation > 0 and generation % 2 == 0)
-    return identity[1] == run_id and accepted == _TASK_ACCEPTED and terminal and capacity > 1
+    return identity.run_id == run_id and accepted == _TASK_ACCEPTED and terminal and capacity > 1
 
 
 class NativeRunTrace(evidence._RunTrace):
@@ -179,8 +179,8 @@ class Observe:
                 rows = snapshot(self.views)
                 self.case_runs.note([(r[0], r[1], r[2]) for r in rows])
                 own_rows = [r for r in rows if evidence._run_key(r[0]) in self.case_runs]
-                active_ids = [r[0][4] for r in own_rows if r[1] == _TASK_LAUNCHED]
-                done_ids = [r[0][4] for r in own_rows if r[1] == _TASK_DONE]
+                active_ids = [r[0].dispatch_id for r in own_rows if r[1] == _TASK_LAUNCHED]
+                done_ids = [r[0].dispatch_id for r in own_rows if r[1] == _TASK_DONE]
                 if active_ids and done_ids:
                     assert max(done_ids) < min(active_ids), "endpoint completion overtook FIFO order"
                 launched = []
@@ -206,8 +206,8 @@ class Observe:
                     ):
                         self.completed_identities.add(entry_identity)
                     if state == _TASK_LAUNCHED and accepted == _TASK_ACCEPTED:
-                        assert generation % 2 == 1 and identity[3] > 0
-                        full = (*key, identity[3])
+                        assert generation % 2 == 1 and identity.generation > 0
+                        full = (*key, identity.generation)
                         launched.append(full)
                         self.accepted.add(full)
                         history = self.by_slot.setdefault(key[1], [])
@@ -353,7 +353,7 @@ class AutomaticAdmissionScene(SceneTestCase):
                     "chip completion capacity",
                 )
                 assert not first.done, "chip completion incorrectly retired the whole logical run"
-                assert {r[0][2] for r in rows} == {0}
+                assert {r[0].slot_id for r in rows} == {0}
 
                 def submit_second():
                     try:
@@ -392,8 +392,8 @@ class AutomaticAdmissionScene(SceneTestCase):
                 handle = self.submit(worker, buffers, spin=0)
                 run_id = handle._run_id
                 handle.wait(_TIMEOUT)
-                rows = [r for r in snapshot(views) if r[0][1] == run_id]
-                assert rows and {r[0][2] for r in rows} == {0}, rows
+                rows = [r for r in snapshot(views) if r[0].run_id == run_id]
+                assert rows and {r[0].slot_id for r in rows} == {0}, rows
                 samples.append(max(r[4] for r in rows))
                 torch.testing.assert_close(tensors[2], torch.full_like(tensors[2], self.expected(value)))
         assert len(set(samples)) == 1, f"sequential calls grew capacity by call count: {samples}"
@@ -413,7 +413,7 @@ class AutomaticAdmissionScene(SceneTestCase):
                             (
                                 r
                                 for r in snapshot(views)
-                                if r[0][1] == run_id
+                                if r[0].run_id == run_id
                                 and r[1] in (_TASK_LAUNCHED, _TASK_ENDED, _TASK_DONE)
                                 and r[2] == _TASK_ACCEPTED
                             ),
@@ -484,7 +484,7 @@ class AutomaticAdmissionScene(SceneTestCase):
                     last_run = handles[-1]._run_id
                     until(
                         lambda: any(
-                            r[0][1] == last_run and r[1] == _TASK_LAUNCHED and r[2] == _TASK_ACCEPTED
+                            r[0].run_id == last_run and r[1] == _TASK_LAUNCHED and r[2] == _TASK_ACCEPTED
                             for r in snapshot(views)
                         ),
                         "last DEVICE consumer",
@@ -528,7 +528,7 @@ class AutomaticAdmissionScene(SceneTestCase):
                 good_id = good._run_id
                 until(
                     lambda: any(
-                        r[0][1] == good_id and r[1] == _TASK_LAUNCHED and r[2] == _TASK_ACCEPTED
+                        r[0].run_id == good_id and r[1] == _TASK_LAUNCHED and r[2] == _TASK_ACCEPTED
                         for r in snapshot(views)
                     ),
                     "good predecessor launched",
@@ -558,7 +558,7 @@ class AutomaticAdmissionScene(SceneTestCase):
                 case_runs.note([(r[0], r[1], r[2]) for r in rows])
                 if tmr:
                     assert failure is not None
-                    identities = {r[0][1]: evidence._run_key(r[0]) for r in rows}
+                    identities = {r[0].run_id: evidence._run_key(r[0]) for r in rows}
                     pair = (identities[good_id], identities[failure_id])
                     records = []
                     # A strong wait may observe a queued successor's fault. Only
@@ -705,12 +705,12 @@ class AutomaticTwoEndpointScene(AutomaticAdmissionScene):
                     if fast_before != snapshot(fast):
                         return False
                     return any(completed_capacity(r, run_id) for r in fast_before) and any(
-                        r[0][1] == run_id and r[1] == _TASK_LAUNCHED and r[2] == _TASK_ACCEPTED for r in slow_rows
+                        r[0].run_id == run_id and r[1] == _TASK_LAUNCHED and r[2] == _TASK_ACCEPTED for r in slow_rows
                     )
 
                 until(asymmetric_completion, "fast endpoint complete while slow endpoint holds the same logical run")
                 first.wait(_TIMEOUT)
-                capacities = [max(r[4] for r in snapshot(v) if r[0][1] == run_id) for v in (fast, slow)]
+                capacities = [max(r[4] for r in snapshot(v) if r[0].run_id == run_id) for v in (fast, slow)]
                 folded = min(capacities)
                 assert folded > 1
 

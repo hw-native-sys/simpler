@@ -621,11 +621,6 @@ void ChipWorker::init(
     }
 
     try {
-        const auto pgo_supported = module->optional<decltype(&simpler_callable_calendar_pgo_opt_out_supported)>(
-            "simpler_callable_calendar_pgo_opt_out_supported"
-        );
-        calendar_pgo_supported_ = pgo_supported != nullptr && pgo_supported() != 0;
-        calendar_pgo_disabled_ = disable_pgo;
         if (disable_pgo) {
             const auto disable_calendar_pgo =
                 module->optional<decltype(&simpler_disable_calendar_pgo_ctx)>("simpler_disable_calendar_pgo_ctx");
@@ -1163,8 +1158,6 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     retained_epoch_limit_granted_ = simpler::dfx::runs::kMaxOpenEpochs;
     flush_diagnostics_fn_ = nullptr;
     callable_artifacts_.clear();
-    calendar_pgo_supported_ = false;
-    calendar_pgo_disabled_ = false;
     runtime_bufs_.clear();
     runtime_storage_size_ = 0;
     runtime_storage_alignment_ = 0;
@@ -1432,14 +1425,6 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
     require_ccu_run_admission();
     try {
         config.validate();
-        if (calendar_pgo_supported_ && !calendar_pgo_disabled_ && !config.outer_calendar_hash_set()) {
-            const auto found = callable_artifacts_.find(callable_id);
-            if (found != callable_artifacts_.end() && !found->second.calendar_pgo_disabled) {
-                throw std::invalid_argument(
-                    "CallConfig.outer_calendar_hash must be set when host_build_graph outer Calendar caching is enabled"
-                );
-            }
-        }
     } catch (const std::invalid_argument &e) {
         throw RunPreparationRefused(e.what());
     }

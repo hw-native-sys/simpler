@@ -12,6 +12,7 @@
 #include "orchestration_api.h"
 
 extern "C" void capture_capacity_orchestration(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     const uint32_t shape[]{static_cast<uint32_t>(args.scalar<uint64_t>(0))};
     TensorCreateInfo intermediate(shape, 1, DataType::INT32);
     CoreTaskArgs first;

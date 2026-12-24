@@ -424,7 +424,6 @@ std::vector<uint8_t> encode_frame(const FrameHeader &header, const std::vector<u
     std::vector<uint8_t> out;
     out.reserve(FRAME_HEADER_BYTES + payload.size());
     put_bytes(out, MAGIC, sizeof(MAGIC));
-    put_u32(out, PROTOCOL_VERSION);
     put_u32(out, static_cast<uint32_t>(header.frame_type));
     put_u64(out, header.session_id);
     put_i32(out, header.worker_id);
@@ -439,8 +438,6 @@ FrameHeader decode_frame_header(const uint8_t *data, size_t size) {
     ensure(size >= FRAME_HEADER_BYTES, "remote_wire: truncated frame header");
     ensure(std::memcmp(data, MAGIC, sizeof(MAGIC)) == 0, "remote_wire: bad frame magic");
     size_t offset = sizeof(MAGIC);
-    uint32_t version = get_u32(data, size, offset);
-    ensure(version == PROTOCOL_VERSION, "remote_wire: unsupported frame version");
     uint32_t raw_type = get_u32(data, size, offset);
     ensure(valid_frame_type(raw_type), "remote_wire: unknown frame type");
     FrameHeader header;
@@ -465,11 +462,9 @@ DecodedFrame decode_frame(const std::vector<uint8_t> &data) { return decode_fram
 std::vector<uint8_t> encode_hello(const HelloPayload &payload) {
     ensure(payload.session_id != 0, "remote_wire: HELLO session_id must be non-zero");
     ensure(payload.worker_id >= 0, "remote_wire: HELLO worker_id must be non-negative");
-    ensure(payload.protocol_version == PROTOCOL_VERSION, "remote_wire: HELLO protocol version mismatch");
     std::vector<uint8_t> out;
     put_u64(out, payload.session_id);
     put_i32(out, payload.worker_id);
-    put_u32(out, payload.protocol_version);
     put_string(out, payload.comm_profile, MAX_STRING_BYTES, "HELLO.comm_profile");
     put_u64(out, payload.feature_flags);
     put_u32(out, static_cast<uint32_t>(payload.ready_state));
@@ -483,8 +478,6 @@ HelloPayload decode_hello(const uint8_t *data, size_t size) {
     ensure(payload.session_id != 0, "remote_wire: HELLO session_id must be non-zero");
     payload.worker_id = get_i32(data, size, offset);
     ensure(payload.worker_id >= 0, "remote_wire: HELLO worker_id must be non-negative");
-    payload.protocol_version = get_u32(data, size, offset);
-    ensure(payload.protocol_version == PROTOCOL_VERSION, "remote_wire: HELLO protocol version mismatch");
     payload.comm_profile = get_string(data, size, offset, MAX_STRING_BYTES, "HELLO.comm_profile");
     payload.feature_flags = get_u64(data, size, offset);
     uint32_t ready = get_u32(data, size, offset);
@@ -495,8 +488,6 @@ HelloPayload decode_hello(const uint8_t *data, size_t size) {
 }
 
 std::vector<uint8_t> encode_call_config(const CallConfig &config) {
-    if (const auto *error = config.outer_calendar_hash_error())
-        throw std::runtime_error(std::string("remote_wire: ") + error);
     std::vector<uint8_t> out;
     put_i32(out, config.enable_chip_swimlane);
     put_i32(out, config.enable_core_swimlane);
@@ -506,8 +497,6 @@ std::vector<uint8_t> encode_call_config(const CallConfig &config) {
     put_i32(out, config.enable_scope_stats);
     put_i32(out, config.core_swimlane_ring_size_mib);
     put_i32(out, config.calendar_pgo_mode);
-    put_i32(out, config.has_outer_calendar_hash);
-    put_u64(out, config.outer_calendar_hash);
     put_string(out, call_config_prefix(config), MAX_STRING_BYTES, "CallConfig.output_prefix");
     return out;
 }
@@ -522,10 +511,6 @@ CallConfig decode_call_config(const uint8_t *data, size_t size, size_t &offset) 
     config.enable_scope_stats = get_i32(data, size, offset);
     config.core_swimlane_ring_size_mib = get_i32(data, size, offset);
     config.calendar_pgo_mode = get_i32(data, size, offset);
-    config.has_outer_calendar_hash = get_i32(data, size, offset);
-    config.outer_calendar_hash = get_u64(data, size, offset);
-    if (const auto *error = config.outer_calendar_hash_error())
-        throw std::runtime_error(std::string("remote_wire: ") + error);
     std::string prefix = get_string(data, size, offset, MAX_STRING_BYTES, "CallConfig.output_prefix");
     ensure(prefix.size() < sizeof(config.output_prefix), "remote_wire: CallConfig.output_prefix is too long");
     std::memset(config.output_prefix, 0, sizeof(config.output_prefix));
@@ -703,10 +688,7 @@ std::vector<uint8_t> encode_remote_task_args(const RemoteTaskArgsWire &args) {
             }
         }
         if (args.transfers[i] != transfer) {
-            throw std::runtime_error(
-                "remote_wire: tensor transfer cannot be represented by protocol version " +
-                std::to_string(PROTOCOL_VERSION)
-            );
+            throw std::runtime_error("remote_wire: tensor transfer cannot be represented by SLR3");
         }
     }
     std::vector<uint8_t> out;

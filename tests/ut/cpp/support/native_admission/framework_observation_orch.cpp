@@ -8,15 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-// Inert orchestration image for exercising the actual registration/dlopen path.
-// Execution is supplied by the existing native-admission CPU transport.
-extern "C" void framework_observation_orch(const void *) {}
-extern "C" void framework_observation_orch_b(const void *) {}
-extern "C" void framework_bind_orch_context(void *) {}
-extern "C" void framework_finish_orch() {}
+#include "host_build_graph/host/orchestration/orchestration_base.h"
+
+extern "C" void framework_observation_orch(const ChipTaskArgs &) { rt_set_outer_calendar_hash(0); }
+extern "C" void framework_observation_orch_b(const ChipTaskArgs &) { rt_set_outer_calendar_hash(0); }
 extern "C" int simpler_host_log_bind_state(void *) { return 0; }
-// The transport never dereferences the table. Registration must still present
-// an ABI and a non-empty table before any of these inert callbacks can run.
-extern "C" bool framework_check_orch_abi(unsigned version, unsigned bytes, unsigned) {
-    return version != 0 && bytes != 0;
-}

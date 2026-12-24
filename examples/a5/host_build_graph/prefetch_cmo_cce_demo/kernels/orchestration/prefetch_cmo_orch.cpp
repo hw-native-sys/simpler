@@ -25,6 +25,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const auto offset = args.scalar<int64_t>(2);
     const auto tiles = args.scalar<int64_t>(3);
     const int blocks = posts > 1 ? 1 : rt_available_aiv_count();
+    rt_set_outer_calendar_hash(blocks);
     const uint64_t elements = static_cast<uint64_t>(blocks) * 16384;
     const uint64_t input_elements = args.tensor(0).ref().numel();
     const uint64_t start = static_cast<uint64_t>(offset);

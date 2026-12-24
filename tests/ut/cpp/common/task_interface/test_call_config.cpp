@@ -21,10 +21,8 @@
 TEST(CallConfig, WireLayoutMatchesConstant) {
     EXPECT_EQ(offsetof(CallConfig, enable_chip_swimlane), 0u);
     EXPECT_EQ(offsetof(CallConfig, calendar_pgo_mode), 7 * sizeof(int32_t));
-    EXPECT_EQ(offsetof(CallConfig, has_outer_calendar_hash), 8 * sizeof(int32_t));
-    EXPECT_EQ(offsetof(CallConfig, outer_calendar_hash), 10 * sizeof(int32_t));
-    EXPECT_EQ(offsetof(CallConfig, output_prefix), 10 * sizeof(int32_t) + sizeof(uint64_t));
-    EXPECT_EQ(sizeof(CallConfig), 10 * sizeof(int32_t) + sizeof(uint64_t) + 1024);
+    EXPECT_EQ(offsetof(CallConfig, output_prefix), 8 * sizeof(int32_t));
+    EXPECT_EQ(sizeof(CallConfig), 8 * sizeof(int32_t) + 1024);
 }
 
 TEST(RuntimeEnv, RingArraysMatchTheInitializationLayout) {
@@ -81,54 +79,6 @@ TEST(CallConfig, CalendarPgoModeAcceptsDefinedValuesOnly) {
     }
     for (int32_t mode : {-1, 3}) {
         cfg.calendar_pgo_mode = mode;
-        EXPECT_THROW(cfg.validate(), std::invalid_argument);
-    }
-}
-
-TEST(CallConfig, OuterCalendarHashDistinguishesUnsetZeroAndMaxUint64) {
-    CallConfig cfg;
-    EXPECT_FALSE(cfg.outer_calendar_hash_set());
-    EXPECT_EQ(cfg.has_outer_calendar_hash, 0);
-    EXPECT_EQ(cfg.outer_calendar_hash, 0u);
-    EXPECT_NO_THROW(cfg.validate());
-
-    cfg.set_outer_calendar_hash(0u);
-    EXPECT_TRUE(cfg.outer_calendar_hash_set());
-    EXPECT_EQ(cfg.has_outer_calendar_hash, 1);
-    EXPECT_EQ(cfg.outer_calendar_hash, 0u);
-    EXPECT_FALSE(cfg.diagnostics_any());
-    EXPECT_NO_THROW(cfg.validate());
-
-    cfg.set_outer_calendar_hash(UINT64_MAX);
-    EXPECT_TRUE(cfg.outer_calendar_hash_set());
-    EXPECT_EQ(cfg.outer_calendar_hash, UINT64_MAX);
-    EXPECT_NO_THROW(cfg.validate());
-
-    cfg.clear_outer_calendar_hash();
-    EXPECT_FALSE(cfg.outer_calendar_hash_set());
-    EXPECT_EQ(cfg.has_outer_calendar_hash, 0);
-    EXPECT_EQ(cfg.outer_calendar_hash, 0u);
-    EXPECT_NO_THROW(cfg.validate());
-
-    cfg.has_outer_calendar_hash = 2;
-    EXPECT_THROW(cfg.validate(), std::invalid_argument);
-
-    cfg = CallConfig{};
-    cfg.has_outer_calendar_hash = -1;
-    EXPECT_THROW(cfg.validate(), std::invalid_argument);
-
-    cfg = CallConfig{};
-    cfg.outer_calendar_hash = 7u;
-    EXPECT_THROW(cfg.validate(), std::invalid_argument);
-}
-
-TEST(CallConfig, RejectsNonzeroReservedCalendarWord) {
-    CallConfig cfg;
-    cfg.set_outer_calendar_hash(0);
-    ASSERT_EQ(offsetof(CallConfig, outer_calendar_hash_reserved_), 36u);
-    ASSERT_NO_THROW(cfg.validate());
-    for (int32_t word : {-1, 1}) {
-        cfg.outer_calendar_hash_reserved_ = word;
         EXPECT_THROW(cfg.validate(), std::invalid_argument);
     }
 }

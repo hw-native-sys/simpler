@@ -134,8 +134,6 @@ def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime, l2_transport=
             initialized.append(domain.domain_id)
 
         def submit(orch, _args, config, *, sources=("host", "device"), slot=0):
-            if runtime == "host_build_graph":
-                config.outer_calendar_hash = aiv_blocks
             for source in sources:
                 domain = _allocate(orch, source, initializer=initialize_host if source == "host" else None, depth=depth)
                 previous = domains.get(source)

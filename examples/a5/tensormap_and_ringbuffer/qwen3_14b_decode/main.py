@@ -518,7 +518,6 @@ def _build_config(
     output_prefix: str,
 ) -> CallConfig:
     config = CallConfig()
-    config.outer_calendar_hash = 0
     config.enable_chip_swimlane = enable_chip_swimlane
     config.enable_core_swimlane = enable_core_swimlane
     config.core_swimlane_ring_size_mib = core_swimlane_ring_size_mib

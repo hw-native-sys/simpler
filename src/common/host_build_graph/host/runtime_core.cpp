@@ -26,6 +26,7 @@
 #include <stdlib.h>
 
 #include "common/unified_log.h"
+#include "host_build_graph/host/graph_submit.h"
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/host/orch_ops.h"
 #include "host_build_graph/runtime_status.h"
@@ -184,6 +185,21 @@ void set_tensor_data(
 static int32_t available_cluster_count_impl(OrchContext *ctx) { return ctx->orchestrator->total_cluster_count; }
 static int32_t available_aiv_count_impl(OrchContext *ctx) { return ctx->orchestrator->total_aiv_count; }
 
+static void set_outer_calendar_hash_impl(OrchContext *ctx, uint64_t hash) {
+    auto &orch = *ctx->orchestrator;
+    if (ctx->outer_calendar_hash == nullptr || orch.is_fatal()) return;
+    // A recorder can run concurrently with the outer entry. Only the latter owns the key.
+    if (active_graph_recording(&orch)) {
+        orch.report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "rt_set_outer_calendar_hash called inside a Graph");
+        return;
+    }
+    if (ctx->outer_calendar_hash->has_value()) {
+        orch.report_fatal(SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "rt_set_outer_calendar_hash called more than once");
+        return;
+    }
+    *ctx->outer_calendar_hash = hash;
+}
+
 static const OrchOps s_orch_ops = {
     .submit_task = submit_task_impl,
     .scope_begin = rt_scope_begin,
@@ -218,6 +234,7 @@ static const OrchOps s_orch_ops = {
         [](OrchContext *ctx) {
             return ctx->retain_graph_config_id;
         },
+    .set_outer_calendar_hash = set_outer_calendar_hash_impl,
     .submit_task_with_resource_deps =
         [](OrchContext *ctx, const MixedKernels &k, const CoreTaskArgs &a, const TaskId *deps, uint32_t count) {
             return ctx->orchestrator->submit_task_with_resource_deps(k, a, deps, count);

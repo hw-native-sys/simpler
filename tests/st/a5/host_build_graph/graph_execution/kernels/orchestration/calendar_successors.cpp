@@ -44,6 +44,7 @@ extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orch
 }
 
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(args.tensor(0).ref().shapes[0], args.scalar<int32_t>(0)));
     const auto &out = args.tensor(0).ref();
     const int32_t blocks = rt_available_cluster_count();
     if (blocks < 1 || out.shapes[1] < static_cast<uint32_t>(blocks) * 3 * 16) {

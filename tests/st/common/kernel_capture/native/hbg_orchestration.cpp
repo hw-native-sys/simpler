@@ -68,6 +68,7 @@ extern "C" void hbg_capture_orchestration(const ChipTaskArgs &args) {
     const auto &input = args.tensor(0).ref();
     const auto &output = args.tensor(1).ref();
     const auto scenario = args.scalar<uint64_t>(0);
+    rt_set_outer_calendar_hash(scenario);
     if (scenario == 12) {
         CoreTaskArgs task;
         task.add_input(input);
@@ -116,6 +117,7 @@ extern "C" void hbg_inout_orchestration(const ChipTaskArgs &args) {
     const int32_t increment = args.scalar<int32_t>(0);
     // The L2 replay puts multiple records on one worker even if every AIV participates.
     const int32_t tasks = increment == -129 ? 129 : (increment == -5 ? 5 : 1);
+    rt_set_outer_calendar_hash(tasks);
     for (int32_t i = 0; i < tasks; ++i) {
         CoreTaskArgs task;
         task.add_inout(args.tensor(0).ref());
@@ -132,5 +134,6 @@ extern "C" void hbg_shared_heap_orchestration(const ChipTaskArgs &args) {
     // Captured models each require 64 KiB of scratch. The eager request needs
     // 256 KiB, which exceeds the fixed shared capacity of 128 KiB.
     const uint32_t scratch_elements = increment == 17 ? 65536 : 16384;
+    rt_set_outer_calendar_hash(scratch_elements);
     submit_capture_graph(&shared_heap_chain, boundary, SharedHeapConfig{scratch_elements});
 }

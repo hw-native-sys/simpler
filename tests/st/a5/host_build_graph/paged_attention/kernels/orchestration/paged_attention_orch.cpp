@@ -147,10 +147,12 @@ __attribute__((visibility("default"))) void build_paged_attention_graph(const Ch
 
     int total_tasks = 0;
 
+    uint64_t calendar_hash = simpler::hbg::config_hash(batch, q_loop, block_size);
     for (uint64_t b_idx = 0; b_idx < batch; b_idx++) {
         uint32_t cl_idx[1] = {static_cast<uint32_t>(b_idx)};
         uint64_t cur_seq = static_cast<uint64_t>(get_tensor_data<int32_t>(host_context_lens, 1, cl_idx));
         uint64_t bn_this_batch = (cur_seq + block_size - 1) / block_size;
+        calendar_hash = simpler::hbg::config_hash_field(calendar_hash, bn_this_batch);
         for (uint64_t q_idx = 0; q_idx < q_loop; q_idx++) {
             SIMPLER_SCOPE() {
                 CYCLE_COUNT_LAP(prof_scope);
@@ -250,6 +252,7 @@ __attribute__((visibility("default"))) void build_paged_attention_graph(const Ch
             CYCLE_COUNT_LAP(prof_scope);
         }
     }
+    rt_set_outer_calendar_hash(calendar_hash);
 
     uint64_t total = prof_param_extract + prof_ext_tensor + prof_make_tensor + prof_tensor_view + prof_param_setup +
                      prof_submit_task + prof_scope;

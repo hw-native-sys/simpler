@@ -53,7 +53,6 @@ def main():
             control_arg = worker.make_tensor_arg(control[1::2], shapes=(2,), strides=(2,), dtype=DataType.INT32)
             call_args, scalar_wrappers = helpers._arguments(tensors, (1.0, 0, 0, 0.0), host_control=control_arg)
             config = CallConfig()
-            config.outer_calendar_hash = 0
             ticket = worker.prepare_submission(
                 callable,
                 call_args,

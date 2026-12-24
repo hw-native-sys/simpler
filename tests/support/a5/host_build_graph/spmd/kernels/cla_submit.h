@@ -31,6 +31,7 @@ static inline void submit_cla_plan(
         rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "CLA probe: peer wait requires controlled tasks");
         return;
     }
+    uint64_t bucket = simpler::hbg::config_hash(count, sync_flags != nullptr);
     std::vector<TaskId> handles;
     handles.reserve(count);
     // Dependency ownership is explicit; the audit's read of the full table adds no artificial data edge.
@@ -76,6 +77,7 @@ static inline void submit_cla_plan(
                 return;
             }
         }
+        bucket = simpler::hbg::config_hash(bucket, n, mask, dependencies, sync_flags && sync_flags[task], wait_peer);
         std::vector<TaskId> fanins;
         fanins.reserve(dependencies);
         for (uint32_t i = 0; i < dependencies; ++i) {
@@ -84,6 +86,7 @@ static inline void submit_cla_plan(
                 rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "CLA probe: invalid predecessor");
                 return;
             }
+            bucket = simpler::hbg::config_hash_field(bucket, predecessor);
             fanins.push_back(handles[predecessor]);
         }
         CoreTaskArgs args;
@@ -110,4 +113,5 @@ static inline void submit_cla_plan(
         kernels.aiv1_kernel_id = (mask & 4U) ? 2 : INVALID_KERNEL_ID;
         handles.push_back(rt_submit_task(kernels, args).task_id());
     }
+    rt_set_outer_calendar_hash(bucket);
 }

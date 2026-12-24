@@ -22,6 +22,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     constexpr uint32_t line_words = 32;
     const int32_t cores = rt_available_aiv_count();
     const int32_t waiters = cores + static_cast<int32_t>(args.scalar<int64_t>(0));
+    rt_set_outer_calendar_hash(waiters);
     always_assert(cores > 1 && waiters > 0);
     const int32_t chunks = (waiters + 63) / 64;
     const uint32_t shape[]{static_cast<uint32_t>(2 * waiters + 3 + chunks) * line_words};

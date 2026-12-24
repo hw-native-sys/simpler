@@ -176,7 +176,6 @@ def test_fanout_spread_is_wide(st_platform, st_device_ids, tmp_path):
         output_prefix = tmp_path / "fanout_spread"
         output_prefix.mkdir(parents=True, exist_ok=True)
         config = CallConfig()
-        config.outer_calendar_hash = 0
         config.enable_chip_swimlane = SWIMLANE_SCHEDULE_TIMING
         config.output_prefix = str(output_prefix)
         worker.run(handle, args, config)

@@ -39,6 +39,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 }
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &orch_args) {
+    rt_set_outer_calendar_hash(0);
     const simpler::hbg::Tensor &a = orch_args.tensor(0).ref();
     const simpler::hbg::Tensor &b = orch_args.tensor(1).ref();
     const simpler::hbg::Tensor &f = orch_args.tensor(2).ref();  // external output, written in place

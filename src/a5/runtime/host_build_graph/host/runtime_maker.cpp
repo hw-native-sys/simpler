@@ -671,7 +671,8 @@ int create_scheduler_state(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     simpler::percounter::OuterCalendarLookup lookup;
-    if (const int rc = lookup.acquire(*api, runtime->get_active_callable_id()); rc != 0) return rc;
+    if (const int rc = lookup.acquire(*api, runtime->get_active_callable_id(), plan.outer_calendar_hash); rc != 0)
+        return rc;
     struct SchedulerStateScratch {
         std::vector<int32_t> graph_shells;
         std::vector<int64_t> inline_completed_task_refs;
@@ -930,6 +931,7 @@ int32_t run_host_orchestration(
     orch_ctx.orchestrator = &orchestrator;
     orch_ctx.retain_graph_config_id = true;
     orch_ctx.callable_content_hash = runtime->callable_content_hash();
+    orch_ctx.outer_calendar_hash = &plan.outer_calendar_hash;
     orch_ctx.calendar_costs = &plan.calendar_costs;
     RAIIScopeGuard retained_storage_return([&storage, &orchestrator]() {
         storage.swap_storage(orchestrator);

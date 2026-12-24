@@ -980,7 +980,6 @@ def _probe_resident_timeout(device, failure, output, shape=(4, 2)):  # noqa: PLR
     assert ctx
     env = RuntimeEnv()
     config = CallConfig()
-    config.has_outer_calendar_hash = 1
     aicpu, aicore, dispatcher = _binaries("a5", "host_build_graph")
     assert (
         lib.simpler_kernel_mode_init(
@@ -1264,7 +1263,6 @@ def _probe(arch, runtime, error_origin, device, failure, output):
         assert lib.aclrtMemset(device_tensor, 4, 0, 4) == 0
     env = RuntimeEnv()
     config = CallConfig()
-    config.has_outer_calendar_hash = 1
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
     assert (
         lib.simpler_kernel_mode_init(
@@ -1341,7 +1339,6 @@ def _probe(arch, runtime, error_origin, device, failure, output):
 
 def _public_observer_probe(arch, runtime, device, output):
     from simpler.buffer import Buffer  # noqa: PLC0415
-    from simpler.task_interface import CallConfig as RunConfig  # noqa: PLC0415
     from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
@@ -1381,13 +1378,11 @@ def _public_observer_probe(arch, runtime, device, output):
         args = TaskArgs()
         args.add_tensor(Tensor(buffer, shapes=(1,), dtype=DataType.INT32), TensorArgType.INOUT)
         task_args.append(args)
-    config = RunConfig()
-    config.outer_calendar_hash = 0
-    first = worker.submit(handles[0], task_args[0], config, caller_stream=caller.value)
+    first = worker.submit(handles[0], task_args[0], caller_stream=caller.value)
     deadline = time.monotonic() + 30
     while not first.done:
         assert time.monotonic() < deadline, "Healthy run did not reach its own completion boundary"
-    second = worker.submit(handles[1], task_args[1], config, caller_stream=caller.value)
+    second = worker.submit(handles[1], task_args[1], caller_stream=caller.value)
     mode, count = worker.scheduler_runtime_mode, worker.scheduler_mode_publish_count
     peek_before = lib.aclrtPeekAtLastError(0)
     observed_errors = []

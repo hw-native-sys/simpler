@@ -16,7 +16,6 @@ import pytest
 import torch
 from simpler.task_interface import (
     ArgDirection,
-    CallConfig,
     ChipCallable,
     CoreCallable,
     DataType,
@@ -92,9 +91,7 @@ def test_resident_entry_resets_prior_store_mode(st_platform, st_device_ids, tmp_
             target[:, 16:] = -1.0
             worker.copy_to(buffers[1], target)
             args = _task_args(buffers, poison)
-            cfg = CallConfig()
-            cfg.outer_calendar_hash = 0
-            worker.run(handle, args, cfg)
+            worker.run(handle, args)
             assert worker.scheduler_runtime_mode == 5, "the run must use the calendar scheduler"
             worker.copy_from(target, buffers[1])
             active = target[:, 16] >= 0
@@ -116,9 +113,7 @@ def test_resident_entry_resets_prior_store_mode(st_platform, st_device_ids, tmp_
     finally:
         try:
             if len(buffers) == 2:
-                cfg = CallConfig()
-                cfg.outer_calendar_hash = 0
-                worker.run(handle, _task_args(buffers, 2), cfg)
+                worker.run(handle, _task_args(buffers, 2))
         finally:
             for buffer in buffers:
                 memory.free(buffer)

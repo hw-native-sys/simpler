@@ -107,7 +107,6 @@ bool mailbox_compare_exchange_state(char *frame, MailboxState expected, MailboxS
 static constexpr size_t MAILBOX_FRAME_SIZE = 65536;
 static constexpr size_t MAILBOX_CONTROL_FRAME = 0;
 static constexpr size_t MAILBOX_FIRST_TASK_FRAME = 1;
-static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 13;
 
 // Error message region. 256 B of headroom is enough for
 // `<ExceptionType>: <short message>` produced by the child-side Python loops;
@@ -167,7 +166,6 @@ struct MailboxRunEntry {
        frame it published, so a missed observation is impossible. */
     uint64_t frame_consumed_generation;
     /* Parent, before publishing; the identity the child checks its frame against. */
-    uint64_t protocol;
     uint64_t run_id;
     uint64_t slot_id;
     uint64_t generation;
@@ -199,8 +197,6 @@ static_assert(
     std::is_trivially_copyable_v<MailboxRunEntry> && std::is_standard_layout_v<MailboxRunEntry>,
     "a run-state entry crosses a process boundary, so it must be POD and position-independent"
 );
-// Parent and forked child share a build. Reading the protocol word itself
-// already requires both sides to agree on this layout.
 
 /** Stride between entries. Rounded up so every entry keeps 8-byte field alignment. */
 static constexpr size_t MAILBOX_RUN_ENTRY_STRIDE = (sizeof(MailboxRunEntry) + 63) & ~size_t{63};
@@ -824,6 +820,7 @@ private:
         bool activation_requested{false};
         bool cancellation_requested{false};
         bool activation_published{false};
+        std::atomic<int32_t> *pending_group_prepares{nullptr};
         // The disposition this run was last reported with. A staged run may be
         // prepared later than it was staged — its own predecessor had not
         // launched yet when it arrived — and that promotion is published by the

@@ -329,6 +329,7 @@ FakeHostApi *g_fake = nullptr;
 
 OrchContext *g_orch_runtime = nullptr;
 void capture_orch_bind(OrchContext *ctx) { g_orch_runtime = ctx; }
+void set_outer_bucket(uint64_t bucket) { g_orch_runtime->ops->set_outer_calendar_hash(g_orch_runtime, bucket); }
 void recording_orch_entry(const ChipTaskArgs &) {
     ++g_fake->orchestration_count;
     auto &orch = *g_orch_runtime->orchestrator;
@@ -2585,6 +2586,7 @@ TEST_F(HbgCalendarStorageTest, OfflineAndColdSeedsEnforceResourceProgress) {
     using namespace simpler::percounter;
     eps_ = {
         +[](const ChipTaskArgs &input) {
+            set_outer_bucket(input.scalar(0) | (input.scalar(1) << 1) | (input.scalar(2) << 2));
             auto &orch = *g_orch_runtime->orchestrator;
             MixedKernels vector{}, cube{};
             vector.aiv0_kernel_id = 0;
@@ -2637,7 +2639,7 @@ TEST_F(HbgCalendarStorageTest, OfflineAndColdSeedsEnforceResourceProgress) {
         install_callable_tables(runtime);
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous,
-            CalendarPgoMode::Disabled, flags
+            CalendarPgoMode::Disabled
         );
         uint32_t ready = 1;
         uint32_t shape[]{1};
@@ -2663,7 +2665,7 @@ TEST_F(HbgCalendarStorageTest, OfflineAndColdSeedsEnforceResourceProgress) {
             if (cached) {
                 const auto cache = std::static_pointer_cast<CalendarCache>(probe.cache);
                 ASSERT_TRUE(cache);
-                const auto &plan = cache->outer_calendars.at(flags).plan;
+                const auto &plan = cache->outer_calendars.at(flags & 7).plan;
                 ASSERT_TRUE(plan);
                 // A valid offline seed must survive the check without falling back to cold placement.
                 if (!round) EXPECT_EQ(no_replan.outer.offline_seed, offline);
@@ -2680,6 +2682,7 @@ TEST_F(HbgCalendarStorageTest, UncertainResourceReceiverSurvivesTrainingAndReuse
     enum Seed : uint64_t { Cold, Offline, IncompleteProfile };
     eps_ = {
         +[](const ChipTaskArgs &input) {
+            set_outer_bucket(42);
             auto *ctx = g_orch_runtime;
             auto &orch = *ctx->orchestrator;
             MixedKernels cube{}, vector{};
@@ -2720,7 +2723,7 @@ TEST_F(HbgCalendarStorageTest, UncertainResourceReceiverSurvivesTrainingAndReuse
             install_callable_tables(runtime);
             api_ = HostApi(
                 &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous,
-                CalendarPgoMode::Default, 42
+                CalendarPgoMode::Default
             );
             uint32_t ready = 1;
             uint32_t shape[]{1};
@@ -2802,6 +2805,13 @@ std::shared_ptr<simpler::percounter::CalendarImage> ordinary_image(const simpler
     return image;
 }
 
+void bucketed_ordinary_entry(const ChipTaskArgs &args) {
+    set_outer_bucket(args.scalar_count() ? args.scalar(0) : 0);
+    ordinary_orch_entry(args);
+}
+
+void bucketed_empty_entry(const ChipTaskArgs &args) { set_outer_bucket(args.scalar_count() ? args.scalar(0) : 1); }
+
 TEST_F(HbgCalendarStorageTest, DisabledPgoReusesOrdinaryCalendarWithoutSamplingAndEvictsItsPlan) {
     using namespace simpler::percounter;
     CalendarProbe probe;
@@ -2810,7 +2820,7 @@ TEST_F(HbgCalendarStorageTest, DisabledPgoReusesOrdinaryCalendarWithoutSamplingA
     auto cache = std::make_shared<CalendarCache>();
     cache->outer_calendars.set_max_entries(1);
     probe.cache = cache;
-    eps_ = {ordinary_orch_entry, capture_orch_bind};
+    eps_ = {bucketed_ordinary_entry, capture_orch_bind};
     const auto run_bind = [&](uint64_t outer_hash, CalendarFeedbackMode feedback) {
         Runtime runtime;
         init_runtime(runtime);
@@ -2818,9 +2828,10 @@ TEST_F(HbgCalendarStorageTest, DisabledPgoReusesOrdinaryCalendarWithoutSamplingA
         install_callable_tables(runtime);
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr, feedback,
-            CalendarPgoMode::Disabled, outer_hash
+            CalendarPgoMode::Disabled
         );
         ChipStorageTaskArgs args;
+        args.add_scalar(outer_hash);
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
@@ -2845,6 +2856,7 @@ TEST_F(HbgCalendarStorageTest, DisabledPgoReusesOrdinaryCalendarWithoutSamplingA
 }
 
 void host_selected_views_orch_entry(const ChipTaskArgs &args) {
+    set_outer_bucket(17);
     ++g_fake->orchestration_count;
     auto *ctx = g_orch_runtime;
     const uint32_t index[]{0};
@@ -2879,7 +2891,7 @@ TEST_F(HbgCalendarStorageTest, WarmCalendarPublishesCurrentHostSelectedViews) {
     auto ops = calendar_ops();
     api_ = HostApi(
         &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous,
-        CalendarPgoMode::Disabled, 17
+        CalendarPgoMode::Disabled
     );
     Runtime runtime;
     init_runtime(runtime);
@@ -2961,7 +2973,7 @@ TEST_F(HbgCalendarStorageTest, OfflineCostsGuideTheColdOrderAndYieldToOnlineFeed
     ops.acquire_calendar_sample_storage = allocate_calendar_sample;
     api_ = HostApi(
         &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous,
-        CalendarPgoMode::Default, 42
+        CalendarPgoMode::Default
     );
     Runtime runtime;
     init_runtime(runtime);
@@ -2969,6 +2981,7 @@ TEST_F(HbgCalendarStorageTest, OfflineCostsGuideTheColdOrderAndYieldToOnlineFeed
     install_callable_tables(runtime, 2);
     eps_ = {
         [](const ChipTaskArgs &args) {
+            set_outer_bucket(42);
             auto *ctx = g_orch_runtime;
             for (int32_t kernel : {0, 1}) {
                 ASSERT_TRUE(ctx->ops->submit_task(ctx, MixedKernels{kernel}, {}).task_id().is_valid());
@@ -3020,6 +3033,7 @@ TEST_F(HbgCalendarStorageTest, OfflineSignatureChangesWithResourcePredecessors) 
     };
     eps_ = {
         +[](const ChipTaskArgs &input) {
+            set_outer_bucket(input.scalar(2));
             auto *ctx = g_orch_runtime;
             auto &orch = *ctx->orchestrator;
             const auto &spec = *reinterpret_cast<const Case *>(input.scalar(0));
@@ -3070,11 +3084,12 @@ TEST_F(HbgCalendarStorageTest, OfflineSignatureChangesWithResourcePredecessors) 
         for (const auto &spec : *group) {
             api_ = HostApi(
                 &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-                CalendarPgoMode::Disabled, hash++
+                CalendarPgoMode::Disabled
             );
             ChipStorageTaskArgs args;
             args.add_scalar(reinterpret_cast<uint64_t>(&spec));
             args.add_scalar(reinterpret_cast<uint64_t>(&profile));
+            args.add_scalar(hash++);
             ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
             ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
             ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
@@ -3086,6 +3101,7 @@ TEST_F(HbgCalendarStorageTest, ReusingAnOuterHashCannotChangeResourcePredecessor
     using namespace simpler::percounter;
     eps_ = {
         +[](const ChipTaskArgs &input) {
+            set_outer_bucket(7);
             auto &orch = *g_orch_runtime->orchestrator;
             MixedKernels kernels{};
             kernels.aiv0_kernel_id = 0;
@@ -3107,7 +3123,7 @@ TEST_F(HbgCalendarStorageTest, ReusingAnOuterHashCannotChangeResourcePredecessor
     install_callable_tables(runtime);
     api_ = HostApi(
         &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-        CalendarPgoMode::Default, uint64_t{7}
+        CalendarPgoMode::Default
     );
     const auto submit = [&](uint64_t predecessor) {
         ChipStorageTaskArgs args;
@@ -3142,6 +3158,7 @@ TEST_F(HbgCalendarStorageTest, ReusingAnOuterHashCannotChangeResourcePredecessor
 TEST_F(HbgCalendarStorageTest, OuterFeedbackCanReplanResourceEdgesAfterPrepareIsReleased) {
     eps_ = {
         +[](const ChipTaskArgs &) {
+            set_outer_bucket(7);
             auto &orch = *g_orch_runtime->orchestrator;
             MixedKernels vector{};
             vector.aiv0_kernel_id = 0;
@@ -3175,7 +3192,7 @@ TEST_F(HbgCalendarStorageTest, OuterFeedbackCanReplanResourceEdgesAfterPrepareIs
     install_callable_tables(runtime);
     api_ = HostApi(
         &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous,
-        CalendarPgoMode::Default, uint64_t{7}
+        CalendarPgoMode::Default
     );
     ChipStorageTaskArgs args;
     ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -3234,15 +3251,14 @@ TEST_F(HbgCalendarStorageTest, FeedbackDisabledColdBindsPreserveHotOuterSignatur
     CalendarProbe probe;
     auto ops = calendar_ops();
 
-    eps_ = {ordinary_orch_entry, capture_orch_bind};
+    eps_ = {bucketed_ordinary_entry, capture_orch_bind};
     const auto run_bind = [&](uint64_t outer_hash, CalendarFeedbackMode mode, bool complete_feedback = false) {
         Runtime runtime;
         init_runtime(runtime);
         auto cleanup = cleanup_runtime(runtime);
         install_callable_tables(runtime);
         api_ = HostApi(
-            &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr, mode,
-            CalendarPgoMode::Default, outer_hash
+            &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr, mode, CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
         args.add_scalar(outer_hash);
@@ -3350,13 +3366,13 @@ TEST_F(HbgCalendarStorageTest, OneImageBudgetServesTwoColdCallsAndRetriesWhenCap
     };
     api_ = HostApi(
         &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-        CalendarPgoMode::Default, uint64_t{0}
+        CalendarPgoMode::Default
     );
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
     install_callable_tables(runtime);
-    eps_ = {ordinary_orch_entry, capture_orch_bind};
+    eps_ = {bucketed_ordinary_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
     for (int attempt = 1; attempt <= 2; ++attempt) {
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -3421,6 +3437,7 @@ void prefill_graph_and_changing_ordinary_orch_entry(const ChipTaskArgs &args) {
 
     // Ordinary phase changes task count and scalar value every round.
     const uint64_t round = args.scalar_count() > 0 ? args.scalar(0) : 0;
+    set_outer_bucket(round % 3);
     const int ordinary_tasks = static_cast<int>((round % 3) + 1);
     for (int i = 0; i < ordinary_tasks; ++i) {
         CoreTaskArgs ordinary;
@@ -3457,7 +3474,7 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoCachesOuterPlansAndSamplesOnlyGraphMi
     };
     api_ = HostApi(
         &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr, CalendarFeedbackMode::Background,
-        CalendarPgoMode::GraphOnly, uint64_t{0}
+        CalendarPgoMode::GraphOnly
     );
     Runtime runtime;
     init_runtime(runtime, 4);
@@ -3498,7 +3515,7 @@ TEST_F(HbgCalendarStorageTest, GraphOnlyPgoCachesOuterPlansAndSamplesOnlyGraphMi
     for (uint64_t round = 1; round <= 20; ++round) {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
-            CalendarFeedbackMode::Background, CalendarPgoMode::GraphOnly, round % 3
+            CalendarFeedbackMode::Background, CalendarPgoMode::GraphOnly
         );
         ChipStorageTaskArgs args;
         args.add_scalar(round);
@@ -3543,12 +3560,12 @@ TEST_F(HbgCalendarStorageTest, EmptyInvocationBypassesBothCalendars) {
     init_runtime(runtime, 4);
     auto cleanup = cleanup_runtime(runtime);
     install_callable_tables(runtime);
-    eps_ = {empty_orch_entry, empty_orch_bind};
+    eps_ = {bucketed_empty_entry, capture_orch_bind};
 
     for (CalendarPgoMode mode : {CalendarPgoMode::Default, CalendarPgoMode::GraphOnly, CalendarPgoMode::Disabled}) {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
-            CalendarFeedbackMode::Background, mode, uint64_t{1}
+            CalendarFeedbackMode::Background, mode
         );
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -3576,7 +3593,7 @@ TEST_F(HbgCalendarStorageTest, EmptyInvocationPreservesPublishedOuterPlanAndRows
         eps_ = {entry, capture_orch_bind};
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous,
-            CalendarPgoMode::Default, bucket
+            CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
         args.add_scalar(bucket);
@@ -3591,20 +3608,21 @@ TEST_F(HbgCalendarStorageTest, EmptyInvocationPreservesPublishedOuterPlanAndRows
         ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
         if (feedback) feedback(api_);
     };
-    ASSERT_NO_FATAL_FAILURE(submit(ordinary_orch_entry, 7, true));
+    ASSERT_NO_FATAL_FAILURE(submit(bucketed_ordinary_entry, 7, true));
 
-    ASSERT_NO_FATAL_FAILURE(submit(ordinary_orch_entry, 7, false));
+    ASSERT_NO_FATAL_FAILURE(submit(bucketed_ordinary_entry, 7, false));
     const auto plan = cache->outer_calendars.at(7).plan;
     ASSERT_FALSE(plan->source.rows.empty());
-    ASSERT_NO_FATAL_FAILURE(submit(empty_orch_entry, 8, false));
+    ASSERT_NO_FATAL_FAILURE(submit(bucketed_empty_entry, 8, false));
     ASSERT_EQ(cache->outer_calendars.size(), 1u);
     EXPECT_EQ(cache->outer_calendars.at(7).plan, plan);
 
-    ASSERT_NO_FATAL_FAILURE(submit(ordinary_orch_entry, 7, false));
+    ASSERT_NO_FATAL_FAILURE(submit(bucketed_ordinary_entry, 7, false));
     EXPECT_EQ(cache->outer_calendars.at(7).plan, plan);
 }
 
 void parameterized_graph_two_task_orch_entry(const ChipTaskArgs & /*args*/) {
+    set_outer_bucket(7);
     auto &orch = *g_orch_runtime->orchestrator;
     uint32_t data[16]{};
     uint32_t shape[] = {16};
@@ -3690,7 +3708,7 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
 
     api_ = HostApi(
         &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr, CalendarFeedbackMode::Background,
-        CalendarPgoMode::Default, uint64_t{7}
+        CalendarPgoMode::Default
     );
     Runtime runtime;
     init_runtime(runtime, 4);
@@ -3904,7 +3922,7 @@ TEST_F(HbgCalendarStorageTest, DisabledPgoPublishesBothPlansForDefaultWithoutSam
     const auto run = [&](CalendarPgoMode mode) {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
-            CalendarFeedbackMode::Background, mode, uint64_t{0}
+            CalendarFeedbackMode::Background, mode
         );
         ChipStorageTaskArgs args;
         args.add_scalar(0);
@@ -3937,6 +3955,7 @@ TEST_F(HbgCalendarStorageTest, DisabledPgoPublishesBothPlansForDefaultWithoutSam
 }
 
 void single_graph_range_cache_orch_entry(const ChipTaskArgs &) {
+    set_outer_bucket(77);
     auto &orch = *g_orch_runtime->orchestrator;
     uint32_t data[16]{};
     uint32_t shape[] = {16};
@@ -3957,6 +3976,7 @@ void single_graph_range_cache_orch_entry(const ChipTaskArgs &) {
 }
 
 void second_graph_range_cache_orch_entry(const ChipTaskArgs &) {
+    set_outer_bucket(88);
     auto &orch = *g_orch_runtime->orchestrator;
     uint32_t data[16]{};
     uint32_t shape[] = {16};
@@ -3988,7 +4008,7 @@ TEST_F(HbgCalendarStorageTest, FeedbackDisabledLeavesColdGraphUnpublishedButHits
     for (int attempt = 0; attempt < 3; ++attempt) {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Disabled,
-            CalendarPgoMode::Default, uint64_t{77}
+            CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -4005,7 +4025,7 @@ TEST_F(HbgCalendarStorageTest, FeedbackDisabledLeavesColdGraphUnpublishedButHits
     {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous,
-            CalendarPgoMode::Default, uint64_t{77}
+            CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -4024,7 +4044,7 @@ TEST_F(HbgCalendarStorageTest, FeedbackDisabledLeavesColdGraphUnpublishedButHits
     for (int pass = 0; pass < 2; ++pass) {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Disabled,
-            CalendarPgoMode::Default, uint64_t{77}
+            CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -4053,7 +4073,7 @@ TEST_F(HbgCalendarStorageTest, FailedBackgroundSampleStorageRetriesDoNotEvictWar
     {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous,
-            CalendarPgoMode::Default, uint64_t{77}
+            CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -4072,7 +4092,7 @@ TEST_F(HbgCalendarStorageTest, FailedBackgroundSampleStorageRetriesDoNotEvictWar
     {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-            CalendarPgoMode::Default, uint64_t{77}
+            CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -4089,7 +4109,7 @@ TEST_F(HbgCalendarStorageTest, FailedBackgroundSampleStorageRetriesDoNotEvictWar
     for (int attempt = 0; attempt < 10; ++attempt) {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-            CalendarPgoMode::Default, uint64_t{88}
+            CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -4103,7 +4123,7 @@ TEST_F(HbgCalendarStorageTest, FailedBackgroundSampleStorageRetriesDoNotEvictWar
     {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-            CalendarPgoMode::Default, uint64_t{77}
+            CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -4114,6 +4134,7 @@ TEST_F(HbgCalendarStorageTest, FailedBackgroundSampleStorageRetriesDoNotEvictWar
 }
 
 void five_aiv_graph_range_cache_orch_entry(const ChipTaskArgs &) {
+    set_outer_bucket(91);
     auto &orch = *g_orch_runtime->orchestrator;
     uint32_t data[16]{};
     uint32_t shape[] = {16};
@@ -4150,7 +4171,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentReuseBindDoesNotRetainRolledBackOrRepla
     {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous,
-            CalendarPgoMode::Default, uint64_t{77}
+            CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -4166,7 +4187,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentReuseBindDoesNotRetainRolledBackOrRepla
     {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-            CalendarPgoMode::Default, uint64_t{77}
+            CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -4183,7 +4204,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentReuseBindDoesNotRetainRolledBackOrRepla
     {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-            CalendarPgoMode::Default, uint64_t{91}
+            CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -4201,7 +4222,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentReuseBindDoesNotRetainRolledBackOrRepla
         // Concurrent Bind B hits REUSE on in-flight P1 while feedback_a is pending.
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-            CalendarPgoMode::Default, uint64_t{91}
+            CalendarPgoMode::Default
         );
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
         EXPECT_EQ(probe.sample_requests, 1U);
@@ -4225,7 +4246,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentReuseBindDoesNotRetainRolledBackOrRepla
     {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-            CalendarPgoMode::Default, uint64_t{91}
+            CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -4249,7 +4270,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentReuseBindDoesNotRetainRolledBackOrRepla
         // Concurrent Bind B hits REUSE on in-flight P1 while feedback_a is pending.
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-            CalendarPgoMode::Default, uint64_t{91}
+            CalendarPgoMode::Default
         );
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
         EXPECT_EQ(probe.sample_requests, 2U);
@@ -4290,7 +4311,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentReuseBindDoesNotRetainRolledBackOrRepla
     {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-            CalendarPgoMode::Default, uint64_t{77}
+            CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -4518,6 +4539,7 @@ thread_local int tl_overlap_variant = 0;
 void overlap_orch_bind(OrchContext *ctx) { tl_overlap_orch_ctx = ctx; }
 
 void overlap_orch_entry(const ChipTaskArgs &) {
+    tl_overlap_orch_ctx->ops->set_outer_calendar_hash(tl_overlap_orch_ctx, tl_overlap_variant * 0x101ULL);
     auto &orch = *tl_overlap_orch_ctx->orchestrator;
     const uint32_t shape[]{16};
     const TensorCreateInfo out_info(shape, 1, DataType::UINT32);
@@ -4665,7 +4687,7 @@ TEST_F(HbgCalendarStorageTest, OverlappingCalendarPublishUsesDistinctPoolScratch
     bank1.notify_base = 0x51000000ULL;
     HostApi api1(
         &bank1, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-        CalendarPgoMode::Disabled, uint64_t{0x101}
+        CalendarPgoMode::Disabled
     );
     Runtime rt1;
     init_runtime(rt1, 2);
@@ -4676,7 +4698,7 @@ TEST_F(HbgCalendarStorageTest, OverlappingCalendarPublishUsesDistinctPoolScratch
     bank2.notify_base = 0x62000000ULL;
     HostApi api2(
         &bank2, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-        CalendarPgoMode::Disabled, uint64_t{0x202}
+        CalendarPgoMode::Disabled
     );
     Runtime rt2;
     init_runtime(rt2, 2);
@@ -4687,7 +4709,7 @@ TEST_F(HbgCalendarStorageTest, OverlappingCalendarPublishUsesDistinctPoolScratch
     bank3.notify_base = 0x63000000ULL;
     HostApi api3(
         &bank3, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-        CalendarPgoMode::Default, uint64_t{0x303}
+        CalendarPgoMode::Default
     );
     Runtime rt3;
     init_runtime(rt3, 2);
@@ -4698,7 +4720,7 @@ TEST_F(HbgCalendarStorageTest, OverlappingCalendarPublishUsesDistinctPoolScratch
     bank4.notify_base = 0x74000000ULL;
     HostApi api4(
         &bank4, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-        CalendarPgoMode::Disabled, uint64_t{0x404}
+        CalendarPgoMode::Disabled
     );
     Runtime rt4;
     init_runtime(rt4, 2);
@@ -4946,6 +4968,7 @@ TEST_F(HbgCalendarStorageTest, OverlappingCalendarPublishUsesDistinctPoolScratch
 }
 
 void two_mix_graphs_timing_orch_entry(const ChipTaskArgs &args) {
+    set_outer_bucket(0);
     auto &orch = *g_orch_runtime->orchestrator;
     uint32_t data[16]{};
     uint32_t shape[] = {16};
@@ -5058,7 +5081,7 @@ TEST_F(HbgCalendarStorageTest, MixedTimingGraphsPreserveUntimedEntryBarriersInBo
     {
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Synchronous,
-            CalendarPgoMode::Default, uint64_t{0}
+            CalendarPgoMode::Default
         );
         ChipStorageTaskArgs args;
         args.add_scalar(uint64_t{2});  // [untimed, timed]
@@ -5123,7 +5146,7 @@ TEST_F(HbgCalendarStorageTest, MixedTimingGraphsPreserveUntimedEntryBarriersInBo
         for (int pass = 0; pass < 2; ++pass) {
             api_ = HostApi(
                 &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-                CalendarPgoMode::Default, uint64_t{0}
+                CalendarPgoMode::Default
             );
             ChipStorageTaskArgs args;
             args.add_scalar(timed_mask);
@@ -5173,6 +5196,7 @@ TEST_F(HbgCalendarStorageTest, MixedTimingGraphsPreserveUntimedEntryBarriersInBo
 void two_level_five_round_orch_entry(const ChipTaskArgs &args) {
     auto &orch = *g_orch_runtime->orchestrator;
     const uint64_t outer_branch = args.scalar(0);
+    set_outer_bucket(outer_branch == 0 ? 0xA1 : 0xB2);
     const uint64_t sub_bucket = args.scalar(1);
     const uint64_t dynamic_scalar = args.scalar(2);
 
@@ -5226,9 +5250,9 @@ TEST_F(HbgCalendarStorageTest, IndependentOuterAndGraphMissesAndUnseenHitCombina
     init_runtime(runtime, 2);
     auto cleanup = cleanup_runtime(runtime);
     install_callable_tables(runtime);
-    eps_ = {two_level_five_round_orch_entry, capture_orch_bind};
+    eps_ = {ordinary_orch_entry, capture_orch_bind};
 
-    // Missing outer_calendar_hash under Default PGO mode fails directly in publish_calendar_state.
+    // An entry that submits work without selecting a bucket fails before plan publication.
     {
         std::vector<uint8_t> buf(64, 0x11);
         ChipStorageTaskArgs args;
@@ -5240,6 +5264,7 @@ TEST_F(HbgCalendarStorageTest, IndependentOuterAndGraphMissesAndUnseenHitCombina
         EXPECT_EQ(bind(runtime, args, nullptr, 0), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
     }
 
+    eps_ = {two_level_five_round_orch_entry, capture_orch_bind};
     struct RoundSpec {
         uint64_t outer_branch;
         uint64_t outer_hash;
@@ -5274,8 +5299,7 @@ TEST_F(HbgCalendarStorageTest, IndependentOuterAndGraphMissesAndUnseenHitCombina
         args.add_scalar(uint64_t{10000 + i * 777});
         const HostApi::DiagnosticConfig diag{0, spec.pmu_enabled};
         api_ = HostApi(
-            &probe, 0, RegionBanks{}, &ops, diag, nullptr, CalendarFeedbackMode::Synchronous, CalendarPgoMode::Default,
-            spec.outer_hash
+            &probe, 0, RegionBanks{}, &ops, diag, nullptr, CalendarFeedbackMode::Synchronous, CalendarPgoMode::Default
         );
         const uint64_t barriers_before =
             simpler::percounter::range_calendar_detail::barrier_planning_call_counter().load(std::memory_order_relaxed);
@@ -5356,6 +5380,7 @@ TEST_F(HbgCalendarStorageTest, IndependentOuterAndGraphMissesAndUnseenHitCombina
         ASSERT_NE(cache, nullptr);
 
         ASSERT_EQ(cache->outer_calendars.count(outer_a), 1U);
+        ASSERT_EQ(cache->outer_calendars.count(spec.outer_hash), 1U);
         if (i == 0) {
             saved_outer_a = cache->outer_calendars.at(outer_a).plan;
             ASSERT_NE(saved_outer_a, nullptr);
@@ -5389,6 +5414,7 @@ enum class DfxMutationKind : uint64_t {
 enum class DfxSyncTask : uint64_t { None, Outer, Graph };
 
 void calendar_dfx_validation_orch_entry(const ChipTaskArgs &args) {
+    set_outer_bucket(args.scalar(4));
     auto &orch = *g_orch_runtime->orchestrator;
     const auto mutation = static_cast<DfxMutationKind>(args.scalar(0));
     if (mutation == DfxMutationKind::Empty) return;
@@ -5529,9 +5555,10 @@ protected:
         args.add_scalar(sub_bucket);
         args.add_scalar(dynamic_seed);
         args.add_scalar(static_cast<uint64_t>(sync_task));
+        args.add_scalar(outer_hash);
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
-            defer_feedback ? CalendarFeedbackMode::Background : CalendarFeedbackMode::Synchronous, pgo_mode, outer_hash
+            defer_feedback ? CalendarFeedbackMode::Background : CalendarFeedbackMode::Synchronous, pgo_mode
         );
         const int rc = bind(runtime, args, nullptr, 0);
         if (rc != 0) return rc;
@@ -5741,6 +5768,7 @@ TEST_F(CalendarDfxTest, RejectsChangedOrdinaryDimensionsWithDfxOffAndKeepsTheBuc
     ops.acquire_calendar_sample_storage = allocate_calendar_sample;
     eps_ = {
         [](const ChipTaskArgs &args) {
+            set_outer_bucket(17);
             CoreTaskArgs task;
             task.launch_spec.set_block_num(args.scalar(1));
             MixedKernels kernels{};
@@ -5774,7 +5802,7 @@ TEST_F(CalendarDfxTest, RejectsChangedOrdinaryDimensionsWithDfxOffAndKeepsTheBuc
         probe.cache.reset();
         api_ = HostApi(
             &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-            CalendarPgoMode::Default, bucket
+            CalendarPgoMode::Default
         );
         ASSERT_EQ(submit(1), 0);
         auto cache = std::static_pointer_cast<Cache>(probe.cache);
@@ -6005,6 +6033,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentResourceMiss) {
     const HostApiOps ops = IsolatedBindBank::make_ops();
     TestHostOrchEntryPoints overlap_eps{
         +[](const ChipTaskArgs &input) {
+            tl_overlap_orch_ctx->ops->set_outer_calendar_hash(tl_overlap_orch_ctx, 0x101);
             auto &orch = *tl_overlap_orch_ctx->orchestrator;
             MixedKernels kernels{};
             kernels.aiv0_kernel_id = 0;
@@ -6034,7 +6063,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentResourceMiss) {
             bank1.notify_base = 0x51000000ULL;
             HostApi api1(
                 &bank1, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background,
-                CalendarPgoMode::Default, uint64_t{0x101}
+                CalendarPgoMode::Default
             );
             Runtime rt1;
             init_runtime(rt1, 2);
@@ -6043,10 +6072,7 @@ TEST_F(HbgCalendarStorageTest, ConcurrentResourceMiss) {
 
             IsolatedBindBank bank2;
             bank2.notify_base = 0x62000000ULL;
-            HostApi api2(
-                &bank2, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background, mode,
-                uint64_t{0x101}
-            );
+            HostApi api2(&bank2, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Background, mode);
             Runtime rt2;
             init_runtime(rt2, 2);
             CallableTableSet tables2;
@@ -7452,6 +7478,7 @@ void sync_mix_training_orch_entry(const ChipTaskArgs &args) {
     auto &orch = *g_orch_runtime->orchestrator;
     const bool in_graph = args.scalar(0) != 0;
     const bool reject_case = args.scalar(1) != 0;
+    set_outer_bucket(reject_case ? 0x2002ULL : 0x2001ULL);
     const uint64_t graph_bucket = args.scalar(2);
     if (!in_graph) {
         submit_sync_mix_training_dag(orch, reject_case);
@@ -7526,6 +7553,7 @@ TEST_F(HbgCalendarStorageTest, RepeatedGraphWithoutFeedbackSharesOneUnpublishedP
     install_callable_tables(runtime);
     eps_ = {
         [](const ChipTaskArgs &) {
+            set_outer_bucket(77);
             auto &orch = *g_orch_runtime->orchestrator;
             GraphTaskArgs args;
             for (int i = 0; i < 2; ++i) {
@@ -7541,9 +7569,7 @@ TEST_F(HbgCalendarStorageTest, RepeatedGraphWithoutFeedbackSharesOneUnpublishedP
         capture_orch_bind
     };
     for (auto mode : {CalendarPgoMode::Default, CalendarPgoMode::GraphOnly}) {
-        api_ = HostApi(
-            &probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Disabled, mode, uint64_t{77}
-        );
+        api_ = HostApi(&probe, 0, RegionBanks{}, &ops, std::nullopt, nullptr, CalendarFeedbackMode::Disabled, mode);
         for (int pass = 0; pass < 2; ++pass) {
             ChipStorageTaskArgs args;
             CalendarPlanningObserver observed;
@@ -7596,7 +7622,6 @@ TEST_F(HbgCalendarStorageTest, SyncMixTrainingAndCacheHitLogsSelectedVariantAndR
             const uint64_t graph_bucket = reject_case ? 0x3002ULL : 0x3001ULL;
             const GraphBucketKey graph_key{static_cast<uint64_t>(reject_case ? 2 : 1), graph_bucket};
             const auto pgo_mode = in_graph ? CalendarPgoMode::GraphOnly : CalendarPgoMode::Default;
-            const std::optional<uint64_t> hash_opt{outer_hash};
             const std::vector<uint64_t> durations = reject_case ? std::vector<uint64_t>{10000, 1000, 20000, 15000} :
                                                                   std::vector<uint64_t>{40000, 1000, 20000};
 
@@ -7605,7 +7630,7 @@ TEST_F(HbgCalendarStorageTest, SyncMixTrainingAndCacheHitLogsSelectedVariantAndR
                 ScopedStderrCapture stderr_capture;
                 api_ = HostApi(
                     &probe, 0, RegionBanks{}, &ops, HostApi::DiagnosticConfig{0, false}, nullptr,
-                    CalendarFeedbackMode::Synchronous, pgo_mode, hash_opt
+                    CalendarFeedbackMode::Synchronous, pgo_mode
                 );
                 ChipStorageTaskArgs args;
                 args.add_scalar(static_cast<uint64_t>(in_graph ? 1 : 0));

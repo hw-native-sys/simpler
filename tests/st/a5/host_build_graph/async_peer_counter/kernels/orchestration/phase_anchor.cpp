@@ -26,6 +26,7 @@ extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orch
 }
 
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     const auto &signal = args.tensor(0).ref();
     const auto &result = args.tensor(1).ref();
     const auto context = args.scalar<int64_t>(0);
@@ -92,10 +93,12 @@ void run_wave(const ChipTaskArgs &args, bool record_graph) {
 }  // namespace
 
 extern "C" __attribute__((visibility("default"))) void vector_wave_entry(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     run_wave(args, false);
 }
 
 extern "C" __attribute__((visibility("default"))) void graph_wave_entry(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     run_wave(args, true);
 }
 
@@ -126,6 +129,7 @@ struct PeerWaves {
 }  // namespace
 
 extern "C" __attribute__((visibility("default"))) void cube_collect_entry(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     const PeerWaves submit{args};
     const int n = rt_available_cluster_count();
     const auto t0 = submit(mix_call, n, {}, true);
@@ -140,6 +144,7 @@ extern "C" __attribute__((visibility("default"))) void cube_collect_entry(const 
 }
 
 extern "C" __attribute__((visibility("default"))) void cube_exit_entry(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     const PeerWaves submit{args};
     const int n = rt_available_cluster_count();
     const int half = n / 2;

@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType
+from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup.scene_test import _pto_isa_compile_cache_token, compile_chip_callable_spec, scene_level
@@ -108,9 +108,7 @@ def test_close_waits_for_all_peer_payloads(st_platform, st_device_ids, ranks, tm
                 orch.submit_next_level(callable_handle, args, config, worker=rank)
             domain.release()
 
-        chip_config = CallConfig()
-        chip_config.outer_calendar_hash = 0
-        handle = worker.submit(worker.register(orchestrate, kind="orch"), config=chip_config)
+        handle = worker.submit(worker.register(orchestrate, kind="orch"))
         assert not handle.done, "the accepted run must still be outstanding at close"
         worker.close()
         closed = True

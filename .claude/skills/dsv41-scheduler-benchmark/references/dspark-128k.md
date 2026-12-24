@@ -262,9 +262,9 @@ live row counts are still passed per dispatch. The experiment rotates 1, 3, 7
 and 8 active requests. Each arm must pass a CPU-only prepare and cache check.
 Run both arms on the same pair of devices and compare their output tensors and
 timing records before using the results. Both arms emit `graph_bucket` events.
-Check for four recurring keys in exact mode and one in bucket mode. The L3
-runner must set `CallConfig.outer_calendar_hash` on chip submissions when
-outer PGO is enabled.
+Check for four recurring keys in exact mode and one in bucket mode. Each chip's C++
+orchestration must call `rt_set_outer_calendar_hash` once per bind when
+outer caching is enabled.
 
 Prepare a B8 bundle with `--ep 2 --batch 8`. Then prepare both arms on CPU
 with the same Lib revision and run each arm as a separate device task.

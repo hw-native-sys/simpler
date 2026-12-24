@@ -132,7 +132,7 @@ dependency windows when the calendar predicts a shorter combined duration.
 Each local search pass budgets actual phase recomputations, including the
 origin and destination, and bounds paired-candidate checks independently.
 Each chip caches the placement in its own outer calendar plan, keyed by
-`CallConfig.outer_calendar_hash` within the registered Callable.
+the outer bucket selected by the orchestration within the registered Callable.
 
 Set `args.launch_spec.set_phase_anchor(true)` on tasks that publish or wait
 for a remote signal, including tasks recorded inside a Graph. Mark both ends
@@ -632,10 +632,12 @@ The mode determines what happens on a miss in each scope.
 | `1` / `"graph_only"` | Cache the static plan | Train and cache |
 | `2` / `"disabled"` | Cache the static plan | Cache the static plan |
 
-Set `CallConfig.outer_calendar_hash` explicitly for every A5 or a5sim HBG
-`ChipCallable` submission in all three modes. Zero is a valid bucket. Only
-Worker or registration-level `disable_pgo=True` bypasses the cache and lifts
-the outer hash requirement.
+On A5 and a5sim, call [`rt_set_outer_calendar_hash(uint64_t)`](../../../../docs/zh-cn/design/hbg-outer-calendar-hash.md)
+once before the top-level C++ entry returns. This is required in all three
+training modes unless the Worker or registration sets `disable_pgo=True`.
+Zero is a valid bucket. A missing key fails the bind. Repeated declarations
+and declarations inside Graph bodies fail orchestration. A retained plan
+keeps its key across resource retries.
 
 A scope with training disabled publishes its static plan during binding.
 For example, run a callable with `"disabled"` and then `"default"` with the

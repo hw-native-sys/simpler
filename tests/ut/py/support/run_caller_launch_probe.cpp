@@ -1293,7 +1293,6 @@ static void check_clock_export(uint32_t mode, const std::filesystem::path &direc
     std::memset(original, 0, get_runtime_size());
     std::memset(successor, 0, get_runtime_size());
     CallConfig config;
-    config.set_outer_calendar_hash(0);
     const std::string prefix = directory.string();
     assert(prefix.size() < sizeof(config.output_prefix));
     std::memcpy(config.output_prefix, prefix.c_str(), prefix.size() + 1);
@@ -1403,7 +1402,6 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
-    config.set_outer_calendar_hash(0);
     const NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     const int prepare_rc = simpler_prepare_run(runner, storage, 1, &args, &config, &descriptor);
     std::fprintf(stderr, "observer scenario=%s mode=%u prepare_rc=%d\n", scenario.c_str(), mode, prepare_rc);
@@ -1620,7 +1618,6 @@ static void check_owned_unknown_close(const std::string &scenario) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
-    config.set_outer_calendar_hash(0);
     const NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     const int prepare_rc = simpler_prepare_run(runner, storage, 1, &args, &config, &descriptor);
     std::fprintf(stderr, "owned-close scenario=%s prepare_rc=%d\n", scenario.c_str(), prepare_rc);
@@ -2409,7 +2406,6 @@ static void check_capture_host_effect_refusal() {
     assert(storage != nullptr);
     std::memset(storage, 0, get_runtime_size());
     CallConfig config;
-    config.set_outer_calendar_hash(0);
     NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     for (auto direction : {ArgDirection::OUT, ArgDirection::INOUT}) {
         runner.install_host_effect(direction);
@@ -2478,7 +2474,6 @@ static void check_standalone_collector_close(const std::string &scenario) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
-    config.set_outer_calendar_hash(0);
     const NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     assert(simpler_prepare_run(runner, storage, 1, &args, &config, &descriptor) == 0);
     // Inject the close failure after private worker initialization completes.
@@ -2783,7 +2778,6 @@ static int check_capture_submission(bool borrowed, int fault) {
     ChipStorageTaskArgs args;
     args.add_tensor(tensor);
     CallConfig config;
-    config.set_outer_calendar_hash(0);
     NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
     const auto prepare = borrowed ? simpler_prepare_caller_run : simpler_prepare_run;
     const bool a6 = std::strcmp(get_platform(), "a6") == 0;

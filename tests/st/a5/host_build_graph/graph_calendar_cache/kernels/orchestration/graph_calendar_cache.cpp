@@ -39,6 +39,11 @@ void submit_stamp_and_mark(const simpler::hbg::Tensor &out, int32_t blocks, Mark
     rt_submit_aiv_task(1, mark);
 }
 
+void set_hash_in_graph(const GraphTaskArgs &args, const BlockCount &blocks) {
+    rt_set_outer_calendar_hash(0);
+    submit_stamp_and_mark(args.tensor(0).ref(), blocks.value, uint64_t{1});
+}
+
 void graph_body(const GraphTaskArgs &args, const BlockCount &blocks) {
     const auto &out = args.tensor(0).ref();
     const int32_t block_count = blocks.value == 0 ? out.shapes[0] / 64 : blocks.value;
@@ -79,6 +84,16 @@ void submit_graph(
     rt_submit_graph(graph_id, &graph_body, graph, blocks, simpler::hbg::GraphSubmitOptions{bucket});
 }
 
+void submit_graphs(const ChipTaskArgs &args) {
+    const BlockCount blocks(static_cast<int32_t>(args.scalar<int64_t>(0)));
+    const auto graph_id = args.scalar<uint64_t>(1);
+    const auto prefix_graph_id = args.scalar<uint64_t>(4);
+    if (prefix_graph_id != 0) {
+        submit_graph(prefix_graph_id, args.tensor(1).ref(), blocks, args.scalar<int64_t>(5), args.scalar<uint64_t>(6));
+    }
+    submit_graph(graph_id, args.tensor(0).ref(), blocks, args.scalar<int64_t>(2), args.scalar<uint64_t>(3));
+}
+
 }  // namespace
 
 extern "C" {
@@ -89,16 +104,18 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 }
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    const BlockCount blocks(static_cast<int32_t>(args.scalar<int64_t>(0)));
-    const auto graph_id = args.scalar<uint64_t>(1);
-    const auto prefix_graph_id = args.scalar<uint64_t>(4);
-    if (prefix_graph_id != 0) {
-        submit_graph(prefix_graph_id, args.tensor(1).ref(), blocks, args.scalar<int64_t>(5), args.scalar<uint64_t>(6));
-    }
-    submit_graph(graph_id, args.tensor(0).ref(), blocks, args.scalar<int64_t>(2), args.scalar<uint64_t>(3));
+    submit_graphs(args);
+    rt_set_outer_calendar_hash(args.scalar<uint64_t>(4) != 0);
+}
+
+__attribute__((visibility("default"))) void aicpu_orchestration_entry_dfx(const ChipTaskArgs &args) {
+    // Deliberately alias layouts with and without a prefix to exercise DFX.
+    rt_set_outer_calendar_hash(args.scalar<uint64_t>(1));
+    submit_graphs(args);
 }
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry_heap_layout(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     GraphTaskArgs graph;
     graph.add_inout(args.tensor(0).ref());
     graph.add_scalar(args.scalar<int64_t>(2));
@@ -109,7 +126,21 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry_heap_layou
 }
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry_outer(const ChipTaskArgs &args) {
+    // A null graph ID exercises the path that omits the declaration.
+    if (args.scalar<uint64_t>(1) != 0) rt_set_outer_calendar_hash(args.scalar<uint64_t>(3));
     submit_stamp_and_mark(args.tensor(0).ref(), args.scalar<int32_t>(0), args.scalar<uint64_t>(2));
+}
+
+__attribute__((visibility("default"))) void aicpu_orchestration_entry_duplicate(const ChipTaskArgs &args) {
+    aicpu_orchestration_entry_outer(args);
+    rt_set_outer_calendar_hash(args.scalar<uint64_t>(3));
+}
+
+__attribute__((visibility("default"))) void aicpu_orchestration_entry_nested(const ChipTaskArgs &args) {
+    GraphTaskArgs graph;
+    graph.add_inout(args.tensor(0).ref());
+    rt_submit_graph(1, &set_hash_in_graph, graph, BlockCount{2}, simpler::hbg::GraphSubmitOptions{0});
+    rt_set_outer_calendar_hash(0);
 }
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry_alternate(const ChipTaskArgs &args) {
@@ -122,7 +153,8 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry_prefill_mi
     const auto mark = args.scalar<int64_t>(2);
     const auto bucket = args.scalar<uint64_t>(3);
     const auto outer_mark = args.scalar<int64_t>(5);
-    submit_graph(graph_id, args.tensor(0).ref(), blocks, mark, bucket);
+    submit_graph(graph_id, args.tensor(0).ref(), BlockCount{2}, mark, bucket);
+    rt_set_outer_calendar_hash(blocks.value);
 
     CoreTaskArgs outer_stamp;
     outer_stamp.add_inout(args.tensor(1).ref());
@@ -137,6 +169,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry_prefill_mi
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry_group(const ChipTaskArgs &args) {
     const BlockCount blocks(args.scalar<int32_t>(0));
+    rt_set_outer_calendar_hash(blocks.value);
     CoreTaskArgs first;
     first.add_inout(args.tensor(1).ref());
     first.launch_spec.set_block_num(blocks.value);

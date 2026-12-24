@@ -16,7 +16,6 @@ import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
-    CallConfig,
     CommBufferSpec,
     DataType,
     TaskArgs,
@@ -155,9 +154,7 @@ def test_sdma_error_keeps_domain_unreclaimed(st_platform, st_device_ids, ranks, 
                     args.add_scalar(last_start.address if last_start is not None and rank == ranks - 1 else 0)
                     orch.submit_next_level(handle, args, config, worker=rank)
 
-            chip_config = CallConfig()
-            chip_config.outer_calendar_hash = 0
-            return worker.submit(worker.register(orchestrate, kind="orch"), config=chip_config)
+            return worker.submit(worker.register(orchestrate, kind="orch"))
 
         submit().wait(timeout=30)
         domain = domains[0]

@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType, TensorTransfer
+from simpler.task_interface import DataType, TaskArgs, TensorArgType, TensorTransfer
 from simpler.worker import Worker
 
 from simpler_setup.scene_test import compile_chip_callable_spec
@@ -89,9 +89,7 @@ def run(device=0, runtime="tensormap_and_ringbuffer"):
                     control[:4] = count.to_bytes(4, "little")
                 args.add_tensor(table.tensor((1,), DataType.INT32), transfer=TensorTransfer.NONE)
             args.add_scalar(count)
-            config = CallConfig()
-            config.outer_calendar_hash = 0
-            pending = worker.submit(callable_handle, args, config)
+            pending = worker.submit(callable_handle, args)
             for release in (table.close, table.shm.close, table.shm.unlink, lambda: worker.release_buffer(table)):
                 try:
                     release()

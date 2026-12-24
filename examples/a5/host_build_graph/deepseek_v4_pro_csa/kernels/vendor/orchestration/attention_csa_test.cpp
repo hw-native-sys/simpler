@@ -23,6 +23,7 @@ OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs& orch_args) {
 
 __attribute__((visibility("default")))
 void aicpu_orchestration_entry(const ChipTaskArgs& orch_args) {
+    rt_set_outer_calendar_hash(orch_args.tensor(0).ref().shapes[0]);
     // External tensors
     const simpler::hbg::Tensor& ext_x_hc = orch_args.tensor(0).ref();
     const simpler::hbg::Tensor& ext_hc_attn_fn = orch_args.tensor(1).ref();

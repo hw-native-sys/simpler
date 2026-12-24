@@ -26,6 +26,7 @@ extern "C" __attribute__((visibility("default"))) OrchestrationConfig ccu_orches
 }
 
 extern "C" __attribute__((visibility("default"))) void ccu_orchestration(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     auto b = args.tensor(0).ref();
     auto a = args.tensor(1).ref();
     auto evidence = args.tensor(2).ref();

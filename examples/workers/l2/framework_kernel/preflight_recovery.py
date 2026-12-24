@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import functools
 import gc
 import importlib.util
 import json
@@ -29,7 +28,6 @@ HERE = Path(__file__).resolve().parent
 _UNPROVEN = {}
 
 
-@functools.cache
 def _helpers():
     spec = importlib.util.spec_from_file_location("framework_preflight_helpers", HERE / "main.py")
     if spec is None or spec.loader is None:
@@ -88,7 +86,6 @@ class _CallerContexts:
     def refuse(self, frame, runs):
         from simpler.task_interface import ExecutionContextRefused  # noqa: PLC0415
 
-        config = _helpers()._default_call_config()
         entry = None
         try:
             entry = self.current()
@@ -98,9 +95,7 @@ class _CallerContexts:
             if rc != 0 or self.current() != self.alternate.value:
                 raise RuntimeError(f"Cannot select alternate caller RTS context: rc={rc}")
             try:
-                unexpected = frame["worker"].submit(
-                    frame["callable"], frame["args"], config, caller_stream=frame["raw_stream"]
-                )
+                unexpected = frame["worker"].submit(frame["callable"], frame["args"], caller_stream=frame["raw_stream"])
             except ExecutionContextRefused:
                 pass
             else:
@@ -150,11 +145,10 @@ def _renew_registrations(frame):
 
 
 def _submit_frame(frame, contexts, runs, refusals):
-    config = _helpers()._default_call_config()
     if frame["index"] == 0:
         try:
             unexpected = frame["worker"].submit(
-                frame["callable"], frame["stale_args"], config, caller_stream=frame["raw_stream"]
+                frame["callable"], frame["stale_args"], caller_stream=frame["raw_stream"]
             )
         except ValueError as error:
             identity = frame["stale_args"].tensor(0).buffer.identity
@@ -170,7 +164,7 @@ def _submit_frame(frame, contexts, runs, refusals):
     elif frame["index"] == 1:
         contexts.refuse(frame, runs)
         refusals.append("context")
-    runs.append(frame["worker"].submit(frame["callable"], frame["args"], config, caller_stream=frame["raw_stream"]))
+    runs.append(frame["worker"].submit(frame["callable"], frame["args"], caller_stream=frame["raw_stream"]))
 
 
 def run(runtime, device, bridge_path, *, platform="a2a3"):

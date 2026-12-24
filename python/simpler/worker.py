@@ -87,7 +87,6 @@ import weakref
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from functools import partial
 from multiprocessing import resource_tracker
 from multiprocessing.shared_memory import SharedMemory
 from typing import Any, NamedTuple, NoReturn, Union
@@ -367,7 +366,6 @@ from .task_interface import (
     MAILBOX_RUN_ENTRY_STRIDE,
     MAILBOX_RUN_ENTRY_TABLE_OFFSET,
     MAILBOX_STATE_VALUES,
-    MAILBOX_TASK_PROTOCOL_VERSION,
     MAX_TENSOR_DIMS,
     PROV_NOT_LIVE,
     SIMPLER_TEARDOWN_REPORT_BYTES,
@@ -460,11 +458,10 @@ _OFF_ERROR = 4
 _OFF_CALLABLE = 8
 _OFF_CONFIG = 16
 # Packed CallConfig wire layout — must match call_config.h byte for byte:
-# 10 int32 (enable_chip_swimlane, enable_core_swimlane,
+# 8 int32 (enable_chip_swimlane, enable_core_swimlane,
 # enable_dump_args, enable_pmu, enable_dep_gen, enable_scope_stats,
-# core_swimlane_ring_size_mib, calendar_pgo_mode, has_outer_calendar_hash,
-# outer_calendar_hash_reserved_) + uint64 outer_calendar_hash + 1024-byte output_prefix.
-_CFG_FMT = struct.Struct("=10iQ1024s")
+# core_swimlane_ring_size_mib, calendar_pgo_mode) + 1024-byte output_prefix.
+_CFG_FMT = struct.Struct("=8i1024s")
 # The generation-safe pipeline lease follows CONFIG. Args start after the
 # lease, rounded up to 8 bytes so the first
 # Tensor.data (uint64_t at OFF_ARGS+8) is 8-byte aligned, avoiding
@@ -489,7 +486,6 @@ _DISPOSITION_NONE = 0
 _VALIDATED_ONLY = 1
 _NATIVE_PREPARED = 2
 _TASK_ACCEPTED = 1
-_TASK_PROTOCOL_VERSION = 13
 
 # A request frame's own header: which run-state entry this payload belongs to,
 # that entry's generation, and this frame's generation — which the child echoes
@@ -508,15 +504,14 @@ _OFF_ENTRY_ACCEPTED = 8
 _OFF_ENTRY_PREPARATION_DISPOSITION = 12
 _OFF_ENTRY_GENERATION = 16
 _OFF_ENTRY_FRAME_CONSUMED_GENERATION = 24
-_OFF_ENTRY_PROTOCOL = 32
-_OFF_ENTRY_RUN_ID = 40
-_OFF_ENTRY_SLOT_ID = 48
-_OFF_ENTRY_LEASE_GENERATION = 56
-_OFF_ENTRY_DISPATCH_ID = 64
-_OFF_ENTRY_TASK_SLOT = 72
-_OFF_ENTRY_GROUP_INDEX = 80
-_OFF_ENTRY_GROUP_SIZE = 88
-_OFF_ENTRY_ERROR_TEXT = 96
+_OFF_ENTRY_RUN_ID = 32
+_OFF_ENTRY_SLOT_ID = 40
+_OFF_ENTRY_LEASE_GENERATION = 48
+_OFF_ENTRY_DISPATCH_ID = 56
+_OFF_ENTRY_TASK_SLOT = 64
+_OFF_ENTRY_GROUP_INDEX = 72
+_OFF_ENTRY_GROUP_SIZE = 80
+_OFF_ENTRY_ERROR_TEXT = 88
 # The child publishes the number of run-resource sets it can hold atomically
 # before physical END and with semantic terminal. Zero means no capacity report.
 _OFF_ENTRY_ADMISSIBLE_SETS = _OFF_ENTRY_ERROR_TEXT + MAILBOX_ERROR_MSG_SIZE
@@ -644,7 +639,6 @@ def _assert_mailbox_wire_constants() -> None:
     layout = {
         "MAILBOX_OFF_TEARDOWN_REPORT": (_OFF_TEARDOWN_REPORT, MAILBOX_OFF_TEARDOWN_REPORT),
         "MAILBOX_ARGS_CAPACITY": (_MAILBOX_ARGS_CAPACITY, MAILBOX_ARGS_CAPACITY),
-        "MAILBOX_TASK_PROTOCOL_VERSION": (_TASK_PROTOCOL_VERSION, MAILBOX_TASK_PROTOCOL_VERSION),
         # The run-state entry's fields, against `offsetof` on the C++ struct.
         # These are the words this child writes into the parent's address
         # space, so a field placed differently is a store landing on another
@@ -661,7 +655,6 @@ def _assert_mailbox_wire_constants() -> None:
             _OFF_ENTRY_FRAME_CONSUMED_GENERATION,
             MAILBOX_RUN_ENTRY_OFFSETS["frame_consumed_generation"],
         ),
-        "entry.protocol": (_OFF_ENTRY_PROTOCOL, MAILBOX_RUN_ENTRY_OFFSETS["protocol"]),
         "entry.run_id": (_OFF_ENTRY_RUN_ID, MAILBOX_RUN_ENTRY_OFFSETS["run_id"]),
         "entry.slot_id": (_OFF_ENTRY_SLOT_ID, MAILBOX_RUN_ENTRY_OFFSETS["slot_id"]),
         "entry.generation": (_OFF_ENTRY_LEASE_GENERATION, MAILBOX_RUN_ENTRY_OFFSETS["generation"]),
@@ -2141,18 +2134,18 @@ def _read_request_frame_header(buf: memoryview) -> tuple[int, int, int]:
     )
 
 
-def _read_run_entry_identity(buf: memoryview) -> tuple[int, int, int, int, int, int, int, int]:
-    """Read the versioned parent-run identity from one run-state entry."""
-    return (
-        struct.unpack_from("=Q", buf, _OFF_ENTRY_PROTOCOL)[0],
-        struct.unpack_from("=Q", buf, _OFF_ENTRY_RUN_ID)[0],
-        struct.unpack_from("=Q", buf, _OFF_ENTRY_SLOT_ID)[0],
-        struct.unpack_from("=Q", buf, _OFF_ENTRY_LEASE_GENERATION)[0],
-        struct.unpack_from("=Q", buf, _OFF_ENTRY_DISPATCH_ID)[0],
-        struct.unpack_from("=Q", buf, _OFF_ENTRY_TASK_SLOT)[0],
-        struct.unpack_from("=Q", buf, _OFF_ENTRY_GROUP_INDEX)[0],
-        struct.unpack_from("=Q", buf, _OFF_ENTRY_GROUP_SIZE)[0],
-    )
+class _RunEntryIdentity(NamedTuple):
+    run_id: int
+    slot_id: int
+    generation: int
+    dispatch_id: int
+    task_slot: int
+    group_index: int
+    group_size: int
+
+
+def _read_run_entry_identity(buf: memoryview) -> _RunEntryIdentity:
+    return _RunEntryIdentity(*struct.unpack_from("=7Q", buf, _OFF_ENTRY_RUN_ID))
 
 
 def _write_error_fields(buf, code: int, msg: str, code_offset: int, message_offset: int) -> None:
@@ -2282,24 +2275,15 @@ class _DispatchProvenance(NamedTuple):
 def _write_dispatch_identity_sidecar(
     output_prefix: str,
     *,
-    frame_identity: tuple[int, int, int, int, int, int, int, int],
+    frame_identity: tuple[int, int, int, int, int, int, int],
     chip_rank: int,
     capture_index: int,
     callable_digest: bytes,
     owner_instance_id: bytes,
 ) -> None:
     """Write parent-DAG identity beside one Rank-local diagnostic artifact."""
-    protocol, run_id, pipeline_slot, generation, endpoint_dispatch_id, task_slot, group_index, group_size = (
-        frame_identity
-    )
-    if (
-        protocol != _TASK_PROTOCOL_VERSION
-        or run_id == 0
-        or generation == 0
-        or endpoint_dispatch_id == 0
-        or group_size == 0
-        or group_index >= group_size
-    ):
+    run_id, pipeline_slot, generation, endpoint_dispatch_id, task_slot, group_index, group_size = frame_identity
+    if run_id == 0 or generation == 0 or endpoint_dispatch_id == 0 or group_size == 0 or group_index >= group_size:
         raise RuntimeError(f"invalid diagnostic task frame identity {frame_identity}")
     os.makedirs(output_prefix, exist_ok=True)
     path = os.path.join(output_prefix, "dispatch_identity.json")
@@ -3466,7 +3450,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
 
     def read_task_config(
         task_buf: memoryview,
-        frame_identity: tuple[int, int, int, int, int, int, int, int],
+        frame_identity: _RunEntryIdentity,
         callable_digest: bytes,
     ) -> tuple[CallConfig, _DispatchProvenance]:
         nonlocal diagnostic_capture_index
@@ -3483,9 +3467,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             owner_instance_id=owner_instance_id,
             chip_rank=chip_rank if chip_rank is not None else 0,
             capture_index=capture_index,
-            task_slot=frame_identity[5],
-            group_index=frame_identity[6],
-            group_size=frame_identity[7],
+            task_slot=frame_identity.task_slot,
+            group_index=frame_identity.group_index,
+            group_size=frame_identity.group_size,
         )
         if chip_rank is not None and cfg.output_prefix and (_config_diagnostics_any(cfg) or external_capture):
             _write_dispatch_identity_sidecar(
@@ -3902,7 +3886,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             entry_buf: memoryview
             entry_addr: int
             entry_generation: int
-            identity: tuple[int, int, int, int, int, int, int, int]
+            identity: _RunEntryIdentity
             cid: int
             config: CallConfig
             provenance: _DispatchProvenance
@@ -3983,12 +3967,10 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             entry_addr = entry_addrs[entry_index]
             try:
                 identity = _read_run_entry_identity(entry_buf)
-                protocol, run_id, slot_id, generation, dispatch_id, _task_slot, group_index, group_size = identity
+                run_id, slot_id, generation, dispatch_id, _task_slot, group_index, group_size = identity
                 pipeline_slot, pipeline_reserved, pipeline_generation = _PIPELINE_LEASE_FMT.unpack_from(
                     frame_buf, _OFF_PIPELINE_LEASE
                 )
-                if protocol != _TASK_PROTOCOL_VERSION:
-                    raise RuntimeError(f"unsupported task protocol {protocol}")
                 if run_id == 0 or generation == 0 or dispatch_id == 0:
                     raise RuntimeError(f"invalid run identity {identity}")
                 if slot_id != pipeline_slot:
@@ -4066,7 +4048,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             return staged
 
         def submit_run(staged: _StagedRun, *, defer_staged_publish: bool = False) -> None:
-            _protocol, run_id, slot_id, generation, dispatch_id, _task_slot, _group_index, _group_size = staged.identity
+            run_id, slot_id, generation, dispatch_id, _task_slot, _group_index, _group_size = staged.identity
             # The bytes were decoded into the wire TaskArgs while the frame was still held; those
             # tensors resolve to local bases (map-once, cached by canonical identity) and rebuild
             # at those bases, as the non-pipelined task path does. The lane copies the args into
@@ -4160,7 +4142,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 return True
             for previous in staged_runs.values():
                 if (
-                    previous.identity[4] < staged.identity[4]
+                    previous.identity.dispatch_id < staged.identity.dispatch_id
                     and not previous.ended_published
                     and (previous.ccu_binding is not None or staged.ccu_binding is not None)
                 ):
@@ -4475,7 +4457,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if not activate_pending_runs():
                     break
 
-                ordered_new_runs = sorted(new_runs, key=lambda run: run.identity[4])
+                ordered_new_runs = sorted(new_runs, key=lambda run: run.identity.dispatch_id)
                 fast_cohort_wait = (
                     len(ordered_new_runs) == 1
                     and not staged_runs
@@ -4544,7 +4526,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     break
 
                 stop_progress = False
-                for staged in sorted(staged_runs.values(), key=lambda run: run.identity[4]):
+                for staged in sorted(staged_runs.values(), key=lambda run: run.identity.dispatch_id):
                     try:
                         republish_native_preparation(staged)
                         if staged.chip_run.launched and not staged.launched_published:
@@ -4608,7 +4590,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     _mailbox_load_u64(address + _OFF_ENTRY_GENERATION) % 2 for address in entry_addrs
                 )
                 pressure = occupied_entries == live_entry_count and not pending_activation
-                for staged in sorted(staged_runs.values(), key=lambda run: run.identity[4]):
+                for staged in sorted(staged_runs.values(), key=lambda run: run.identity.dispatch_id):
                     # Activation can terminal-publish and remove another member
                     # of this snapshot. Its entry is then the parent's to reuse.
                     if staged_runs.get(staged.index) is not staged:
@@ -4928,17 +4910,8 @@ def _read_config_from_mailbox(
         scope_stats,
         core_swimlane_ring_size_mib,
         calendar_pgo_mode,
-        has_outer_calendar_hash,
-        outer_calendar_hash_reserved,
-        outer_calendar_hash,
         prefix_bytes,
     ) = _CFG_FMT.unpack_from(buf, _OFF_CONFIG)
-    if outer_calendar_hash_reserved != 0:
-        raise ValueError(f"CallConfig.outer_calendar_hash_reserved_ must be 0, got {outer_calendar_hash_reserved}")
-    if has_outer_calendar_hash not in (0, 1):
-        raise ValueError(f"CallConfig: has_outer_calendar_hash must be 0 or 1, got {has_outer_calendar_hash}")
-    if has_outer_calendar_hash == 0 and outer_calendar_hash != 0:
-        raise ValueError("CallConfig: outer_calendar_hash must be 0 when has_outer_calendar_hash is 0")
     cfg = CallConfig()
     cfg.enable_chip_swimlane = swl
     cfg.enable_core_swimlane = bool(core_swl)
@@ -4948,8 +4921,6 @@ def _read_config_from_mailbox(
     cfg.enable_scope_stats = bool(scope_stats)
     cfg.core_swimlane_ring_size_mib = core_swimlane_ring_size_mib
     cfg.calendar_pgo_mode = calendar_pgo_mode
-    if has_outer_calendar_hash:
-        cfg.outer_calendar_hash = outer_calendar_hash
     # NUL-terminated C string in a 1024-byte field.
     cfg.output_prefix = prefix_bytes.split(b"\x00", 1)[0].decode("utf-8")
     # Applied before the log directory is bound, so this Worker's own records
@@ -6780,8 +6751,6 @@ class Worker:
                 raise ValueError("A6 requires a single-device L2 Worker without communication")
             if config.get("runtime") != "host_build_graph":
                 raise ValueError("A6 supports only host_build_graph")
-            # Avoid retaining the Worker through a bound method until cyclic GC.
-            self._validate_chip_submit_config = partial(type(self)._validate_a6_chip_submit_config, weakref.proxy(self))
         if disable_pgo and (
             (plan is None and level not in (2, 3))
             or config.get("platform") not in _CALENDAR_PGO_PLATFORMS
@@ -17695,10 +17664,8 @@ class Worker:
             reports device completion and retains the entry until retirement.
 
         ``args``  : TaskArgs (optional)
-        ``config``: Pass a CallConfig with an explicit ``outer_calendar_hash``
-        for A5, a5sim or A6 host_build_graph chip calls in all three PGO modes
-        when the Worker and Callable enable caching. Zero selects a valid bucket.
-        Other submissions can omit config to use a default CallConfig.
+        ``config``: Optional CallConfig for diagnostics and Calendar PGO training.
+        The HBG orchestration chooses its outer bucket with rt_set_outer_calendar_hash.
         ``caller_stream``: Direct L2 RTS stream handle, required for a borrowed
         environment. Successful submit enqueues the caller exit dependency before
         returning. The caller keeps the stream and external allocations alive through
@@ -17813,7 +17780,7 @@ class Worker:
             state = self._resolve_handle(callable, expected_namespace="LOCAL_CHIP")
             if self._local_program_for(callable) is not None:
                 raise ValueError("run-local storage requires direct submit")
-            self._validate_chip_submit_config(state, cfg)
+            self._validate_chip_submit_config(cfg)
             if getattr(cfg, "output_prefix", ""):
                 _bind_host_log_session_directory()
             run_id, args, chip_args, values, _ = self._prepare_l2_args(
@@ -17870,32 +17837,13 @@ class Worker:
             run = self._submit_locked(callable, args, config, peer_cancel=cancel, **options)
         return run, cancel.request
 
-    def _validate_outer_calendar_hash_for_chip_submit(self, state, cfg: CallConfig) -> None:
-        if cfg.outer_calendar_hash is not None or self._disable_pgo:
+    def _validate_chip_submit_config(self, cfg: CallConfig) -> None:
+        if self._config.get("platform") != "a6":
             return
-        if getattr(state, "target_namespace", None) != "LOCAL_CHIP" or not isinstance(
-            getattr(state, "target", None), ChipCallable
-        ):
-            return
-        if state.target.calendar_pgo_disabled():
-            return
-        platform, runtime = _chip_descriptor_context(self)
-        if platform in _CALENDAR_PGO_PLATFORMS and runtime == "host_build_graph":
-            arch = "A6" if platform == "a6" else "A5"
-            raise ValueError(
-                f"CallConfig.outer_calendar_hash must be set when {arch} host_build_graph outer Calendar caching "
-                "is enabled"
-            )
-
-    # Select the A6 checks at construction so other Workers call the Calendar validator directly.
-    _validate_chip_submit_config = _validate_outer_calendar_hash_for_chip_submit
-
-    def _validate_a6_chip_submit_config(self, state, cfg: CallConfig) -> None:
         if cfg.enable_core_swimlane or cfg.enable_pmu:
             raise ValueError("A6 does not support Core Swimlane or PMU collection")
         if cfg.enable_chip_swimlane:
             raise ValueError("A6 does not support Chip Swimlane yet")
-        self._validate_outer_calendar_hash_for_chip_submit(state, cfg)
 
     def _submit_locked(
         self,
@@ -17914,7 +17862,7 @@ class Worker:
         if self.level == 2:
             assert self._chip_worker is not None
             state = self._resolve_handle(callable, expected_namespace="LOCAL_CHIP")
-            self._validate_chip_submit_config(state, cfg)
+            self._validate_chip_submit_config(cfg)
             if getattr(cfg, "output_prefix", ""):
                 _bind_host_log_session_directory()
             return self._submit_l2_locked(

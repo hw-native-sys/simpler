@@ -21,6 +21,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const int32_t mask = args.scalar<int64_t>(0);
     const bool partial = args.scalar<int64_t>(1) != 0;
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(mask, partial));
     const int64_t spin_limit = args.scalar<int64_t>(2);
     const int32_t available = mask == 2 ? rt_available_aiv_count() : rt_available_cluster_count();
     const int32_t blocks = partial && available > 1 ? available / 2 : available;

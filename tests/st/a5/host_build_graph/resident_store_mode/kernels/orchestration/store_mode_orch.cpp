@@ -16,6 +16,7 @@ extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orch
 }
 
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     const int32_t width = 2 * rt_available_cluster_count();
     if (width < 1 || width > 320) {
         rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "invalid AIV width %d", width);

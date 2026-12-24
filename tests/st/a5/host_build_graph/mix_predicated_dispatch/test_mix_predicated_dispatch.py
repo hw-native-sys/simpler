@@ -147,12 +147,6 @@ def run_counts(worker, handle, mask, blocks, counts, config_for_count, before_ru
             memory.free(buffer)
 
 
-def _call_config(mask: int, blocks: int) -> CallConfig:
-    config = CallConfig()
-    config.outer_calendar_hash = (blocks << 3) | mask
-    return config
-
-
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
 @pytest.mark.parametrize("mask,blocks", list(_shape_params()))
@@ -161,7 +155,7 @@ def test_predicated_cooperative_task_retires(st_platform, st_device_ids, mask, b
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()
-        run_counts(worker, handle, mask, blocks, (0, blocks, 0, blocks), lambda *_: _call_config(mask, blocks))
+        run_counts(worker, handle, mask, blocks, (0, blocks, 0, blocks), lambda *_: CallConfig())
     finally:
         worker.close()
 

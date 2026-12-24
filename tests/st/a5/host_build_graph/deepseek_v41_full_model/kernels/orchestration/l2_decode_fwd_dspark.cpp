@@ -2340,6 +2340,12 @@ void aicpu_orchestration_entry(const ChipTaskArgs& orch_args) {
     Tensor residual_mix_inline344006 = local_pre_mix.reshape(residual_mix_inline344006_shapes, 2);
     uint32_t indices_local_moe_tokens_inline344011[1] = {static_cast<uint32_t>(rank)};
     int32_t local_moe_tokens_inline344011 = get_tensor_data<int32_t>(ext_moe_num_tokens, 1, indices_local_moe_tokens_inline344011);
+    rt_set_outer_calendar_hash(
+        simpler::hbg::config_hash(
+            attention_count_inline343992, local_moe_tokens_inline344011, B_DYN, TARGET_FWD_B_DYN,
+            TARGET_FWD_FWD_C1A_TABLE_DYN, TARGET_FWD_FWD_C2A_TABLE_DYN
+        )
+    );
     bool has_local_work_inline344012 = static_cast<bool>(static_cast<bool>((0 < static_cast<int64_t>(attention_count_inline343992))) | static_cast<bool>((0 < static_cast<int64_t>(local_moe_tokens_inline344011))));
 
     // Spmd initialize_balanced_routes_spmd_0: initialize_balanced_routes_0

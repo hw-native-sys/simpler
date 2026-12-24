@@ -76,14 +76,13 @@ struct OuterCalendarLookup {
     bool shapes_valid{true};
     std::optional<OuterSeedBuild> builder;
 
-    int acquire(const HostApi &api, int32_t callable_id) {
+    int acquire(const HostApi &api, int32_t callable_id, std::optional<uint64_t> key) {
         cache = std::static_pointer_cast<CalendarCache>(
             api.acquire_callable_host_state(callable_id, CallableHostStateKind::CalendarCache, make_calendar_cache)
         );
-        const auto key = api.outer_calendar_hash();
         if (cache && !key) {
             LOG_ERROR(
-                "A5 HBG calendar: CallConfig.outer_calendar_hash must be set when outer Calendar caching is enabled"
+                "A5 HBG calendar: rt_set_outer_calendar_hash must be called when outer Calendar caching is enabled"
             );
             return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         }
@@ -304,6 +303,7 @@ inline int checked_urma_bindings_layout(
 
 struct HostPreparePlan : RetainedHostPrepareState {
     std::vector<simpler::hbg::IndirectTensorUse> indirect_inputs;
+    std::optional<uint64_t> outer_calendar_hash;
     simpler::hbg::CalendarCostProfile calendar_costs;
     simpler::hbg::CalendarContract calendar_contract;
     sm_layout::SegmentOffsets device_segments{};

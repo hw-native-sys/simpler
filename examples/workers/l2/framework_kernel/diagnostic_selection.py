@@ -85,6 +85,7 @@ def _check_exports(root: Path, runtime: str):
 def run(runtime: str, device: int, bridge_path: Path, root: Path, *, platform="a2a3"):
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401 -- registers the framework backend
+    from simpler.task_interface import CallConfig  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
     root.mkdir(parents=True, exist_ok=False)
@@ -105,7 +106,7 @@ def run(runtime: str, device: int, bridge_path: Path, root: Path, *, platform="a
         for index, frame in enumerate(frames):
             folder = root / str(index)
             folder.mkdir()
-            config = reference._default_call_config()
+            config = CallConfig()
             config.enable_chip_swimlane, config.enable_pmu = _SELECTIONS[index]
             config.output_prefix = str(folder)
             frame.update(config=config, poison=poison)

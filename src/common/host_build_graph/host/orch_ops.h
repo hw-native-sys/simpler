@@ -119,6 +119,7 @@ struct OrchOps {
         OrchContext *, const MixedKernels &, const CoreTaskArgs &, const simpler::hbg::IndirectTensorInput *, uint32_t
     ){nullptr};
     simpler::hbg::CalendarCostProfile (*calendar_cost_profile)(OrchContext *ctx){nullptr};
+    void (*set_outer_calendar_hash)(OrchContext *ctx, uint64_t hash);
     bool (*set_calendar_costs)(OrchContext *ctx, const simpler::hbg::CalendarCostProfile &profile){nullptr};
     TaskOutputTensors (*submit_task_with_resource_deps)(
         OrchContext *, const MixedKernels &, const CoreTaskArgs &, const TaskId *, uint32_t

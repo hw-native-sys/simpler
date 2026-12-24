@@ -33,7 +33,7 @@
 namespace {
 struct Tag {
     uint64_t token{};
-    std::array<uint64_t, 8> identity{};
+    std::array<uint64_t, 7> identity{};
     bool issued{};
 };
 struct Gate {
@@ -66,14 +66,13 @@ void emit(const char *kind, const Tag &tag, int activated = 0, int launched = 0,
     char data[768];
     int size = std::snprintf(
         data, sizeof(data),
-        "{\"type\":\"%s\",\"pid\":%d,\"token\":%llu,\"identity\":[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu],"
+        "{\"type\":\"%s\",\"pid\":%d,\"token\":%llu,\"identity\":[%llu,%llu,%llu,%llu,%llu,%llu,%llu],"
         "\"run_id\":%llu,\"activated\":%d,\"launched\":%d,\"disposition\":%d}",
         kind, getpid(), static_cast<unsigned long long>(tag.token), static_cast<unsigned long long>(tag.identity[0]),
         static_cast<unsigned long long>(tag.identity[1]), static_cast<unsigned long long>(tag.identity[2]),
         static_cast<unsigned long long>(tag.identity[3]), static_cast<unsigned long long>(tag.identity[4]),
         static_cast<unsigned long long>(tag.identity[5]), static_cast<unsigned long long>(tag.identity[6]),
-        static_cast<unsigned long long>(tag.identity[7]), static_cast<unsigned long long>(tag.identity[1]), activated,
-        launched, disposition
+        static_cast<unsigned long long>(tag.identity[0]), activated, launched, disposition
     );
     std::lock_guard<std::mutex> lock(send_mutex);
     if (send(channel.load(), data, size, MSG_NOSIGNAL) != size) std::_Exit(81);

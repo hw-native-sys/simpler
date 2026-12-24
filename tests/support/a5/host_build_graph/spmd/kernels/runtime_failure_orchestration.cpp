@@ -29,6 +29,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
         requested = positions * 2;
     }
     const auto blocks = static_cast<int16_t>(requested);
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(blocks, mask));
     CoreTaskArgs root;
     root.add_inout(orch_args.tensor(0).ref());
     root.add_scalar(static_cast<int64_t>(blocks));

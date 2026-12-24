@@ -74,6 +74,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     }
 
     const uint8_t mask = static_cast<uint8_t>(orch_args.scalar<int64_t>(1));
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(graph_case, mask));
     TaskId previous = TaskId::invalid();
     for (int32_t task_index = 0; task_index < kTaskCount; ++task_index) {
         const bool chained = graph_case == 0 && task_index != 0;

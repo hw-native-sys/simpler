@@ -15,6 +15,7 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
 }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     uint32_t shape[] = {1};
     TensorCreateInfo info(shape, 1, DataType::INT32);
     CoreTaskArgs producer;

@@ -128,7 +128,7 @@ def _assert_caller(torch, state):
 def _submit(worker, handle, frame, state):
     assert _current_context() == state["context"], "callback RTS context changed"
     frame["callback_context"] = _current_context()
-    frame["run"] = worker.submit(handle, frame["args"], state["config"], caller_stream=state["raw_stream"])
+    frame["run"] = worker.submit(handle, frame["args"], caller_stream=state["raw_stream"])
 
 
 def _verify(torch, frame):
@@ -151,11 +151,9 @@ def run(runtime, device, bridge_path, *, platform="a2a3", successor_runtime=None
 
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
-    helpers = _helpers()
-    bridge = helpers._load_bridge(bridge_path)
+    bridge = _helpers()._load_bridge(bridge_path)
     first_worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
     state: dict = dict(device=device, frames=[], workers=[], callbacks=[], closed=[], context=_current_context())
-    state["config"] = helpers._default_call_config()
     _UNPROVEN[id(state)] = state
     runtimes = (runtime, successor_runtime or runtime)
     specs = {

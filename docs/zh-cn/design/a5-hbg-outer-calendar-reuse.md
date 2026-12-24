@@ -1,6 +1,6 @@
 # A5 HBG 日历缓存与 Calendar Hash
 
-**日历缓存唯一的 Key 是调用方提供的 `calendar_hash`。** 顶层日历和每个子 Graph 的日历独立查找、独立训练、独立复用。Host 每轮照常执行编排。只有 DFX 模式检查缓存命中后的 Task 调度结构。
+**顶层桶由 C++ 编排选择，子图桶由每次 Graph 提交指定。** 顶层日历和每个子 Graph 的日历独立查找、独立训练、独立复用。Host 每轮照常执行编排。只有 DFX 模式检查缓存命中后的 Task 调度结构。
 
 排核、同步协议和计数器如何随日历一起发布和展开，见
 [顶层与 Graph 独立排程，按调用直接展开](a5-hbg-calendar-direct-assembly.md)。
@@ -55,31 +55,20 @@ Callable ID
 
 ## 2. 用户接口
 
-### 2.1 顶层由调用方在提交前显式设置
+### 2.1 顶层由每张卡的 C++ 编排指定
 
-在交给 ChipWorker 的 [`CallConfig`](../../../src/common/task_interface/call_config.h) 上提供
-`outer_calendar_hash` 及显式设置标记（区分显式 `0` 和漏传）。业务调用方可直接填写固定值或使用业务策略产生的桶号。
-编排入口无需读取参数来推导这个值。以下为 C++ 用法（Python 侧对应 `config.outer_calendar_hash = 7` / `None`）：
+启用缓存时，每次绑定都要在顶层编排返回前调用一次
+[`rt_set_outer_calendar_hash(uint64_t)`](hbg-outer-calendar-hash.md)。
+固定结构可显式传入零。若只有行数影响顶层排程，可以使用编排已读取的行数。
 
 ```cpp
-CallConfig config{};
-config.set_outer_calendar_hash(7);
-worker.run(decode_id, &step_1_args, config);
-worker.run(decode_id, &step_2_args, config);
-
-config.set_outer_calendar_hash(8);
-worker.run(decode_id, &step_3_args, config);
+const auto rows = args.scalar<uint64_t>(0);
+rt_set_outer_calendar_hash(rows);
 ```
 
-L3 调用方在每次向下提交芯片任务前决定桶号并透传到对应的 ChipWorker。
-异步提交时快照化，每个在途调用持有自己的值。C++ 和 Python 接口、本地 mailbox、
-远端协议、编解码和布局测试同步更新。
-
-**漏传校验规则**：当提交目标为 **A5（含 `a5sim`）`host_build_graph` 的 `ChipCallable`**，
-且 Worker 与该 Callable 均未设置 `disable_pgo=True` 时，三种模式都必须显式设置 `outer_calendar_hash`。
-漏传在绑定目标 Callable 的提交入口直接报错拒绝（不在无目标上下文的 `CallConfig::validate()` 中拦截 A2/A3、WSE、TMR 或 L3 Python 编排入口）。
-`SceneTestCase` 优先使用用例配置中的 `outer_calendar_hash`。未指定时，有名称的用例使用名称的 UTF-8 字节生成 8 字节 BLAKE2b 摘要，按小端解释为桶号。无名称时使用 `0`。
-同一用例内若多次调用的任务拓扑不同，提交方仍需按拓扑分别设置桶号。
+同一组的各成员按本卡输入独立选择桶。Host 在绑定时保存桶号，资源重试沿用同一值。
+在子 Graph 内调用或重复设置会使编排失败。启用缓存时漏设会使该成员绑定失败。
+场景测试也遵循相同规则。用例名称不参与分桶。
 
 ### 2.2 每次提交 Graph Task 显式传入 Calendar Hash（仅 A5 与 WSE，与 A2/A3 分离）
 

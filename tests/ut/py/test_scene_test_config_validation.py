@@ -36,7 +36,6 @@ def test_scene_test_accepts_all_config_keys_and_custom_case_keys() -> None:
                     "device_count": 2,
                     "num_sub_workers": 1,
                     "calendar_pgo_mode": "default",
-                    "outer_calendar_hash": 0,
                 },
                 "required_sched_phases": ("release",),
             },
@@ -47,18 +46,12 @@ def test_scene_test_accepts_all_config_keys_and_custom_case_keys() -> None:
     assert decorated.CASES[0]["required_sched_phases"] == ("release",)
 
 
-def test_scene_calendar_config_passes_explicit_values_and_isolates_named_cases():
-    scene = SceneTestCase()
-    configured = scene._build_config({"calendar_pgo_mode": "graph_only", "outer_calendar_hash": 0}, case_name="named")
+def test_scene_calendar_training_mode():
+    configured = SceneTestCase()._build_config({"calendar_pgo_mode": "graph_only"})
     assert configured.calendar_pgo_mode == 1
-    assert configured.outer_calendar_hash == 0
-    assert scene._build_config({}, case_name="").outer_calendar_hash == 0
-    bucket = scene._build_config({}, case_name="first").outer_calendar_hash
-    assert bucket == scene._build_config({}, case_name="first").outer_calendar_hash
-    assert bucket != scene._build_config({}, case_name="second").outer_calendar_hash
 
 
-@pytest.mark.parametrize(("key", "value"), [("block_dim", 24), ("aicpu_thread_num", 0)])
+@pytest.mark.parametrize(("key", "value"), [("block_dim", 24), ("aicpu_thread_num", 0), ("outer_calendar_hash", 0)])
 def test_scene_test_rejects_unknown_config_key(key, value) -> None:
     with pytest.raises(ValueError, match=rf"ConfigScene\.CASES\[0\].*{key}.*allowed keys"):
         _decorate([{"name": "bad", "config": {key: value}}])

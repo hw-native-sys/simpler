@@ -29,6 +29,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 // through the Mix slots, because the coordinator's own slots never see it.
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const int64_t block_num = args.scalar<int64_t>(0);
+    rt_set_outer_calendar_hash(block_num);
     const int64_t spin_limit = args.scalar<int64_t>(1);
     constexpr int64_t kLanesPerBlock = 2;
     MixedKernels mixed;

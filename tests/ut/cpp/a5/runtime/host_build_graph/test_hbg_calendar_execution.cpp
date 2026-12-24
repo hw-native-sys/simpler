@@ -173,6 +173,27 @@ TEST(GraphCalendarCache, BoundsOuterCalendarsAndPreservesRecentlyUsedPlans) {
     EXPECT_EQ(cache.outer_calendars.count(1), 0U);
 }
 
+TEST(GraphCalendarCache, CollidingOuterBucketsKeepDistinctPlansAndRecency) {
+    struct ConstantHash {
+        size_t operator()(uint64_t) const { return 0; }
+    };
+    BoundedLruMap<uint64_t, OuterCalendarEntry, ConstantHash> buckets(2);
+    constexpr uint64_t low = 7;
+    constexpr uint64_t high = low | (uint64_t{1} << 63);
+    const auto first = std::make_shared<OuterCalendarPlan>();
+    const auto second = std::make_shared<OuterCalendarPlan>();
+    ASSERT_TRUE(buckets.try_emplace(low, OuterCalendarEntry{first}).second);
+    ASSERT_TRUE(buckets.try_emplace(high, OuterCalendarEntry{second}).second);
+    EXPECT_EQ(buckets.at(high).plan, second);
+    ASSERT_NE(buckets.find_and_touch(low), nullptr);
+    EXPECT_EQ(buckets.at(low).plan, first);
+
+    ASSERT_TRUE(buckets.try_emplace(0, OuterCalendarEntry{std::make_shared<OuterCalendarPlan>()}).second);
+    EXPECT_EQ(buckets.at(low).plan, first);
+    EXPECT_EQ(buckets.find(high), nullptr);
+    EXPECT_NE(buckets.find(0), nullptr);
+}
+
 TEST(GraphCalendarCache, TwoLevelCachesIsolateGraphBucketsFromOuterChurn) {
     CalendarCache cache;
     const auto plan = std::make_shared<const GraphCalendarPlan>();

@@ -24,6 +24,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const auto delay = orch_args.scalar<int64_t>(3);
     const auto sync_mode = orch_args.scalar<int64_t>(4);
     const bool may_defer = orch_args.scalar<int64_t>(5) != 0;
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(blocks, mask, tasks, sync_mode != 0, may_defer));
     const uint32_t shape[1] = {(static_cast<uint32_t>(blocks) * 3 + 1) * 16};
     MixedKernels kernels;
     kernels.aic_kernel_id = (mask & 1U) ? 0 : INVALID_KERNEL_ID;

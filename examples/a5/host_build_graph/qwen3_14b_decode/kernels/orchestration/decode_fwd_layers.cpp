@@ -92,6 +92,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     // Dynamic-dim symbols (extent of the declaring argument)
     int64_t BLOCK_TABLE_FLAT_DYN = (int64_t)orch_args.tensor(8).ref().shapes[0];
     int64_t KV_CACHE_ROWS_DYN = (int64_t)orch_args.tensor(12).ref().shapes[0];
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(BLOCK_TABLE_FLAT_DYN, KV_CACHE_ROWS_DYN));
 
     SIMPLER_SCOPE() {
         uint32_t pa_metadata_ci_shapes[1] = {27840};

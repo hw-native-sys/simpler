@@ -17,6 +17,7 @@ __attribute__((visibility("default"))) OrchestrationConfig framework_scope_stati
 }
 
 __attribute__((visibility("default"))) void framework_scope_statistics(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     SIMPLER_SCOPE() {
         const auto &a = args.tensor(0).ref();
         TensorCreateInfo intermediate(a.shapes, a.ndims, DataType::FLOAT32);

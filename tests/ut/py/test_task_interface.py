@@ -2103,7 +2103,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         from simpler.remote_l3_protocol import decode_task_payload
 
         prefix = b"/tmp/remote-scope"
-        config = struct.pack("<9iQ", 3, 1, 0, 0, 0, 1, 128, 1, 1, 0) + struct.pack("<I", len(prefix)) + prefix
+        config = struct.pack("<8i", 3, 1, 0, 0, 0, 1, 128, 1) + struct.pack("<I", len(prefix)) + prefix
         args = struct.pack("<IIIII", 0, 0, 0, 0, 0)
         wire = (b"\xab" * 32) + config + args
 
@@ -2113,32 +2113,16 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         assert payload.config.enable_scope_stats is True
         assert payload.config.core_swimlane_ring_size_mib == 128
         assert payload.config.calendar_pgo_mode == 1
-        assert payload.config.outer_calendar_hash == 0
         assert payload.config.output_prefix == prefix.decode()
 
-    def test_call_config_outer_calendar_hash_binding_contract(self):
+    def test_call_config_keeps_pgo_policy_separate_from_orchestration(self):
         from simpler.task_interface import CallConfig
 
         cfg = CallConfig()
-        assert cfg.outer_calendar_hash is None
-        assert "outer_calendar_hash=" not in repr(cfg)
-
-        cfg.outer_calendar_hash = 0
-        assert cfg.outer_calendar_hash == 0
-        assert "outer_calendar_hash=0" in repr(cfg)
-
-        cfg.outer_calendar_hash = (1 << 64) - 1
-        assert cfg.outer_calendar_hash == (1 << 64) - 1
-
-        cfg.outer_calendar_hash = None
-        assert cfg.outer_calendar_hash is None
-
-        for invalid in (True, False, -1, 1 << 64):
-            with pytest.raises(ValueError, match="outer_calendar_hash"):
-                cfg.outer_calendar_hash = invalid
-        for bad_type in ("7", 1.5):
-            with pytest.raises(TypeError, match="outer_calendar_hash"):
-                cfg.outer_calendar_hash = bad_type
+        cfg.calendar_pgo_mode = "graph_only"
+        assert cfg.calendar_pgo_mode == 1
+        with pytest.raises(AttributeError):
+            cfg.outer_calendar_hash = 0
 
     @pytest.mark.parametrize(
         ("flags", "tag", "transfer", "address_space"),

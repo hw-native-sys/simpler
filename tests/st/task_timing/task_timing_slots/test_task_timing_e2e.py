@@ -135,7 +135,6 @@ def _drive(
         args.add_tensor(out_h.tensor(shapes=(N_ROWS, N_COLS), dtype=DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
 
         config = CallConfig()
-        config.outer_calendar_hash = 0
         config.enable_chip_swimlane = False  # slots must work with swimlane OFF
 
         assert worker.run(chip_handle, args, config) is None

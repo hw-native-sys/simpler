@@ -25,6 +25,8 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
         args.add_scalar(inputs.scalar<int64_t>(index));
     const auto blocks = static_cast<int16_t>(inputs.scalar<int64_t>(0));
     args.launch_spec.set_block_num(blocks);
-    args.launch_spec.set_require_sync_start(inputs.scalar<int64_t>(2) != 0);
+    const bool sync = inputs.scalar<int64_t>(2) != 0;
+    args.launch_spec.set_require_sync_start(sync);
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(blocks, sync));
     rt_submit_task(MixedKernels{0, 1, 2}, args);
 }

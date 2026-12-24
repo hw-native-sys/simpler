@@ -21,6 +21,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 }
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &orch_args) {
+    rt_set_outer_calendar_hash(0);
     SIMPLER_SCOPE() {
         CoreTaskArgs args;
         args.add_scalar(orch_args.scalar<uint64_t>(0));

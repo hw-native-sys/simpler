@@ -40,10 +40,12 @@ __attribute__((visibility("default"))) void prefetch_async_orchestration(const C
         return;
     }
 
+    const auto blocks = elements / kBlockElements;
+    rt_set_outer_calendar_hash(blocks);
     CoreTaskArgs task_args;
     task_args.add_input(in);
     task_args.add_output(out);
-    task_args.launch_spec.set_block_num(static_cast<int16_t>(elements / kBlockElements));
+    task_args.launch_spec.set_block_num(static_cast<int16_t>(blocks));
     rt_submit_aiv_task(0, task_args);
 }
 

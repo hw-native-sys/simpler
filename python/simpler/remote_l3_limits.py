@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-FRAME_HEADER_BYTES = 40
+FRAME_HEADER_BYTES = 36
 MAX_FRAME_PAYLOAD_BYTES = 16 * 1024 * 1024
 MAX_FRAME_BYTES = FRAME_HEADER_BYTES + MAX_FRAME_PAYLOAD_BYTES
 

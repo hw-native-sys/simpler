@@ -17,6 +17,7 @@ __attribute__((visibility("default"))) OrchestrationConfig framework_alias_inout
 }
 
 __attribute__((visibility("default"))) void framework_alias_inout(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     CoreTaskArgs task;
     task.add_input(args.tensor(0).ref());
     task.add_inout(args.tensor(1).ref());

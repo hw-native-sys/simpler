@@ -14,6 +14,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
     return OrchestrationConfig{.expected_arg_count = 6};
 }
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     CoreTaskArgs task;
     task.launch_spec.set_may_defer(true);
     task.add_input(args.tensor(0).ref());

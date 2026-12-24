@@ -16,6 +16,7 @@ extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orch
 }
 
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &orch_args) {
+    rt_set_outer_calendar_hash(0);
     (void)orch_args;
     const uint32_t shape[] = {0};
     simpler::hbg::Tensor output;

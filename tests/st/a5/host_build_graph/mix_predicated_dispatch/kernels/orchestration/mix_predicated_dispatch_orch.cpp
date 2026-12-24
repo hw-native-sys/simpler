@@ -49,6 +49,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     const int64_t gate_value = orch_args.scalar<int64_t>(0);
     const int64_t mask_value = orch_args.scalar<int64_t>(1);
     const int64_t block_num = orch_args.scalar<int64_t>(2);
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(block_num, mask_value));
     if (mask_value < 1 || mask_value > 7 || block_num < 1 || block_num > 32 || gate_value < 0 ||
         gate_value > block_num) {
         rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "unsupported shape mask=%ld blocks=%ld", mask_value, block_num);

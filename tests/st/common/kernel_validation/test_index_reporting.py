@@ -55,7 +55,6 @@ def test_input_index_reaches_host(st_platform, st_device_ids, capfd, index, runt
         task_args, _keepalive = _build_l2_ref_args(args, [D.IN, D.OUT], worker)
         worker.init()
         config = CallConfig()
-        config.outer_calendar_hash = 0
         config.enable_dump_args = config.enable_chip_swimlane = config.enable_pmu = 0
         config.enable_scope_stats = config.enable_dep_gen = False
         if 0 <= index < 129280:

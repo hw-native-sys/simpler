@@ -908,6 +908,7 @@ int32_t run_host_orchestration(
     orch_ctx.orchestrator = &orchestrator;
     orch_ctx.retain_graph_config_id = true;
     orch_ctx.callable_content_hash = runtime->callable_content_hash();
+    orch_ctx.outer_calendar_hash = &plan.outer_calendar_hash;
     orch_ctx.calendar_costs = &plan.calendar_costs;
     RAIIScopeGuard retained_storage_return([&storage, &orchestrator]() {
         storage.swap_storage(orchestrator);

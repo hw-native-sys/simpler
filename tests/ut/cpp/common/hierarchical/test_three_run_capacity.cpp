@@ -501,6 +501,74 @@ TaskSlot capacity_progress_slot(Ring &ring, RunId run_id, uint32_t pipeline_slot
     return allocation.slot;
 }
 
+// A busy SubWorker can make the scheduler dispatch a group directly. Even
+// then neither chip may launch on the strength of its own preparation alone.
+TEST(ThreeRunCapacityEndpointTest, DirectGroupWaitsForBothNativePreparations) {
+    alignas(8) std::array<char, MAILBOX_SIZE> first{}, second{};
+    Ring allocator;
+    allocator.init(/*heap_bytes=*/0);
+    const TaskSlot slot = capacity_progress_slot(allocator, /*run_id=*/71, /*pipeline_slot=*/0, 5);
+    ASSERT_NE(slot, INVALID_SLOT);
+    auto *group = allocator.slot_state(slot);
+    group->is_group_ = true;
+    group->task_args_list.resize(2);
+    group->pending_host_prepares = 2;
+    LocalMailboxEndpoint a(0, first.data(), first.size(), -1, 1, /*supports_cohort_prepare=*/true);
+    LocalMailboxEndpoint b(1, second.data(), second.size(), -1, 1, /*supports_cohort_prepare=*/true);
+    a.submit_progress(&allocator, WorkerDispatch{slot, 0, 81});
+    b.submit_progress(&allocator, WorkerDispatch{slot, 1, 82});
+    for (auto *mailbox : {&first, &second}) {
+        int32_t state;
+        std::memcpy(&state, capacity_task_frame(*mailbox, 0) + MAILBOX_OFF_STATE, sizeof(state));
+        EXPECT_EQ(static_cast<MailboxState>(state), MailboxState::ACTIVE_PREPARE_READY);
+    }
+    auto *early = capacity_entry(first, 0);
+    auto *late = capacity_entry(second, 0);
+    WorkerEndpointProgress progress;
+    capacity_consume_frame(first, 0, MailboxPreparationDisposition::NATIVE_PREPARED);
+    ASSERT_TRUE(a.poll_progress(progress));
+    EXPECT_FALSE(a.poll_progress(progress));
+    capacity_consume_frame(second, 0, MailboxPreparationDisposition::VALIDATED_ONLY);
+    ASSERT_TRUE(b.poll_progress(progress));
+    EXPECT_EQ(late->prepare_ordered, 1);
+    EXPECT_FALSE(a.poll_progress(progress));
+    EXPECT_EQ(capacity_entry_state(early), MailboxState::FRAME_STAGED);
+    EXPECT_EQ(capacity_entry_state(late), MailboxState::FRAME_STAGED);
+
+    set_capacity_entry_disposition(late, MailboxPreparationDisposition::NATIVE_PREPARED);
+    ASSERT_TRUE(b.poll_progress(progress));
+    EXPECT_FALSE(a.poll_progress(progress));
+    EXPECT_EQ(capacity_entry_state(early), MailboxState::ACTIVATE);
+    EXPECT_EQ(capacity_entry_state(late), MailboxState::ACTIVATE);
+    allocator.shutdown();
+}
+
+TEST(ThreeRunCapacityEndpointTest, FailedPeerWakesPreparedGroupMemberOnlyToAbandon) {
+    alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
+    Ring allocator;
+    allocator.init(/*heap_bytes=*/0);
+    const TaskSlot slot = capacity_progress_slot(allocator, /*run_id=*/72, /*pipeline_slot=*/0, 6);
+    ASSERT_NE(slot, INVALID_SLOT);
+    auto *group = allocator.slot_state(slot);
+    group->is_group_ = true;
+    group->task_args_list.resize(2);
+    group->pending_host_prepares = 2;
+    LocalMailboxEndpoint endpoint(0, mailbox.data(), mailbox.size(), -1, 1, /*supports_cohort_prepare=*/true);
+    endpoint.submit_progress(&allocator, WorkerDispatch{slot, 0, 83, /*prepare_only=*/true});
+    auto *entry = capacity_entry(mailbox, 0);
+    capacity_consume_frame(mailbox, 0, MailboxPreparationDisposition::NATIVE_PREPARED);
+    WorkerEndpointProgress progress;
+    ASSERT_TRUE(endpoint.poll_progress(progress));
+    EXPECT_FALSE(endpoint.authorize_held_enqueue(72));
+    EXPECT_EQ(entry->enqueue_before_success, 0);
+    ASSERT_TRUE(endpoint.activate_progress(72));
+    EXPECT_EQ(capacity_entry_state(entry), MailboxState::FRAME_STAGED);
+    endpoint.request_peer_cancel(72);
+    EXPECT_EQ(entry->peer_cancel_requested, 1);
+    EXPECT_EQ(capacity_entry_state(entry), MailboxState::ACTIVATE);
+    allocator.shutdown();
+}
+
 // The interleaving the scheduler is allowed to produce: C is staged while B is only prepared, so
 // its own preparation cannot happen yet. It must stay eligible rather than fall back for good, and
 // the preparation it gets once B launches must be the one the parent sees.
@@ -1084,6 +1152,11 @@ TEST(ThreeRunCapacityEndpointTest, PeerCancellationNamesOnlyTheLiveRunAndDoesNot
     endpoint.request_peer_cancel(172);
     EXPECT_EQ(other->peer_cancel_requested, 0);
     other->dispatch_id = dispatch;
+    const auto group_index = other->group_index;
+    other->group_index++;
+    endpoint.request_peer_cancel(172);
+    EXPECT_EQ(other->peer_cancel_requested, 0);
+    other->group_index = group_index;
     set_capacity_entry_state(entry, MailboxState::TASK_FAILED);
     WorkerEndpointProgress progress;
     while (endpoint.poll_progress(progress)) {

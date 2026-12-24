@@ -29,8 +29,7 @@ from .task_interface import MAX_WIRE_TENSOR_DIMS, CallConfig, DataType, TensorAr
 # Tasks carry explicit domain identities for target-side context scalar binding.
 # Completions carry explicit L2 drain status. SLR3 uses owner-relative
 # byte offsets for imported windows in both the TASK tensor and its sidecar.
-# SLR3 v13 carries ordered callable references after domain context bindings.
-PROTOCOL_VERSION = 13
+# Ordered callable references follow domain context bindings.
 MAX_STRING_BYTES = 1024
 MAX_ERROR_BYTES = 4096
 L2_DRAINING = 2  # COMPLETION error code from a draining Region provider.
@@ -201,7 +200,6 @@ class Frame:
 class HelloPayload:
     session_id: int
     worker_id: int
-    protocol_version: int
     comm_profile: str
     feature_flags: int
     ready_state: ReadyState
@@ -446,8 +444,7 @@ def encode_frame(header: FrameHeader, payload: bytes) -> bytes:
     return (
         MAGIC
         + struct.pack(
-            "<IIQiQII",
-            PROTOCOL_VERSION,
+            "<IQiQII",
             int(header.frame_type),
             int(header.session_id),
             int(header.worker_id),
@@ -464,9 +461,7 @@ def decode_frame(data: bytes) -> Frame:
         raise ValueError("remote_wire: truncated frame header")
     if data[:4] != MAGIC:
         raise ValueError("remote_wire: bad frame magic")
-    version, raw_type, session_id, worker_id, sequence, payload_bytes, flags = struct.unpack_from("<IIQiQII", data, 4)
-    if version != PROTOCOL_VERSION:
-        raise ValueError("remote_wire: unsupported frame version")
+    raw_type, session_id, worker_id, sequence, payload_bytes, flags = struct.unpack_from("<IQiQII", data, 4)
     try:
         frame_type = FrameType(raw_type)
     except ValueError as exc:
@@ -484,10 +479,8 @@ def decode_frame(data: bytes) -> Frame:
 
 
 def encode_hello(payload: HelloPayload) -> bytes:
-    if payload.protocol_version != PROTOCOL_VERSION:
-        raise ValueError("remote_wire: HELLO protocol version mismatch")
     out = bytearray()
-    out.extend(struct.pack("<QiI", int(payload.session_id), int(payload.worker_id), int(payload.protocol_version)))
+    out.extend(struct.pack("<Qi", int(payload.session_id), int(payload.worker_id)))
     _put_string(out, payload.comm_profile, MAX_STRING_BYTES, "HELLO.comm_profile")
     out.extend(struct.pack("<QI", int(payload.feature_flags), int(payload.ready_state)))
     return bytes(out)
@@ -503,14 +496,6 @@ def decode_call_config(reader: _Reader) -> CallConfig:
     cfg.enable_scope_stats = bool(reader.i32())
     cfg.core_swimlane_ring_size_mib = reader.i32()
     cfg.calendar_pgo_mode = reader.i32()
-    has_outer_calendar_hash = reader.i32()
-    outer_calendar_hash = reader.u64()
-    if has_outer_calendar_hash not in (0, 1):
-        raise ValueError("remote_wire: CallConfig.has_outer_calendar_hash must be 0 or 1")
-    if has_outer_calendar_hash == 0 and outer_calendar_hash != 0:
-        raise ValueError("remote_wire: CallConfig.outer_calendar_hash must be 0 when unset")
-    if has_outer_calendar_hash == 1:
-        cfg.outer_calendar_hash = outer_calendar_hash
     prefix = reader.string(MAX_STRING_BYTES, "CallConfig.output_prefix")
     cfg.output_prefix = prefix
     return cfg

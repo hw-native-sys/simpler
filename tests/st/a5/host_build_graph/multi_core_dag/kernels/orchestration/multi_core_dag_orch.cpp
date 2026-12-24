@@ -97,6 +97,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     const simpler::hbg::Tensor &task_state = args.tensor(0).ref();
     const int64_t graph_case = args.scalar<int64_t>(0);
     const int64_t task_count = args.scalar<int64_t>(1);
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(graph_case, task_count));
     if (task_count < 1 || task_count > kTaskCapacity) {
         rt_report_fatal(
             SIMPLER_ERROR_INVALID_ARGS, "task_count must be in [1, %d], got %ld", kTaskCapacity, task_count

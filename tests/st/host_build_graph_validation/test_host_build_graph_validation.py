@@ -18,7 +18,6 @@ import pytest
 import torch
 from simpler.task_interface import (
     ArgDirection,
-    CallConfig,
     ChipCallable,
     CoreCallable,
     DataType,
@@ -120,11 +119,9 @@ def test_invalid_input_reports_orchestration_error(st_platform, st_device_ids, c
         args = TaskArgs()
         args.add_tensor(buffer.tensor(shapes=(1,), dtype=DataType.INT32), TensorArgType.INOUT)
         args.add_scalar(CASES[case_name])
-        config = CallConfig()
-        config.outer_calendar_hash = CASES[case_name]
         code = 100801 if st_platform == "a2a3sim" else 5
         with pytest.raises(RuntimeError, match=rf"(run_runtime|run) failed with code -{code}\b"):
-            worker.run(handle, args, config)
+            worker.run(handle, args)
 
         log = drain_host_log(capfd)
         assert f"orch_error_code={code}" in log, log
@@ -156,6 +153,7 @@ def test_orchestration_abi(st_platform, st_device_ids, tmp_path, capfd, drain_ho
         '#include "orchestration_api.h"\n'
         'extern "C" unsigned table_size() { return sizeof(OrchOps); }\n'
         'extern "C" void probe(const ChipTaskArgs &args) {\n'
+        "    rt_set_outer_calendar_hash(args.scalar<uint64_t>(0));\n"
         "    CoreTaskArgs task;\n"
         "    MixedKernels kernels;\n"
         "    kernels.aiv0_kernel_id = 0;\n"
@@ -201,13 +199,11 @@ def test_orchestration_abi(st_platform, st_device_ids, tmp_path, capfd, drain_ho
         for count in (0, 1):
             args = TaskArgs()
             args.add_scalar(count)
-            config = CallConfig()
-            config.outer_calendar_hash = count
             if count and st_platform != "a5sim":
                 with pytest.raises(RuntimeError):
-                    worker.run(handle, args, config)
+                    worker.run(handle, args)
                 assert "INVALID_ARGS" in drain_host_log(capfd)
             else:
-                worker.run(handle, args, config)
+                worker.run(handle, args)
     finally:
         worker.close()

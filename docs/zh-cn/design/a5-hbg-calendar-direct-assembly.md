@@ -38,7 +38,7 @@ Host 也只合并本轮所选计划的资源摘要并完成动态绑定，AICPU 
 
 | 作用域 | 查找键 | 完整日历持有的内容 |
 | ------ | ------ | ------------------ |
-| 顶层 `outer_calendars` | `CallConfig.outer_calendar_hash` | 普通任务的逐核执行行和 ID 映射、顶层同步协议、Graph 调用槽及其入口和出口的同步安排 |
+| 顶层 `outer_calendars` | 顶层编排通过 `rt_set_outer_calendar_hash` 设置的桶号 | 普通任务的逐核执行行和 ID 映射、顶层同步协议、Graph 调用槽及其入口和出口的同步安排 |
 | 图内 `graph_plans` | `(config_id, calendar_hash)` | 单个 Graph 的逐核执行行、图内依赖与同步协议、局部资源需求、入口和退出时须满足的条件 |
 
 顶层槽记录调用序号、shell 任务 ID 和边界关系。具体 Graph 计划由本轮调用选择，顶层不持有某个子桶的版本。

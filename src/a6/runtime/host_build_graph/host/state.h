@@ -213,6 +213,7 @@ inline bool validate_graph_config_structures(
 
 struct HostPreparePlan : RetainedHostPrepareState {
     std::vector<simpler::hbg::IndirectTensorUse> indirect_inputs;
+    std::optional<uint64_t> outer_calendar_hash;
     simpler::hbg::CalendarCostProfile calendar_costs;
     sm_layout::SegmentOffsets device_segments{};
     bool launch_image{false};
@@ -423,7 +424,7 @@ inline int publish_calendar_state(
     auto &range_inputs = scratch.range_inputs;
     std::shared_ptr<OuterCalendarTraining> outer_training;
     std::shared_ptr<CalendarCache> cache;
-    std::optional<uint64_t> outer_hash_opt;
+    const auto &outer_hash_opt = plan.outer_calendar_hash;
     OuterCalendarEntry pending_skeleton;
     std::vector<std::shared_ptr<GraphCalendarTraining>> graph_training;
     using CalendarEvent = PublishCalendarEvent;
@@ -452,14 +453,11 @@ inline int publish_calendar_state(
         const bool train_graph = pgo_mode != CalendarPgoMode::Disabled;
         const bool feedback_enabled = api->calendar_feedback_mode() != CalendarFeedbackMode::Disabled;
         const bool can_publish_outer = !train_outer || feedback_enabled;
-        if (cache) {
-            outer_hash_opt = api->outer_calendar_hash();
-            if (!outer_hash_opt.has_value()) {
-                LOG_ERROR(
-                    "A6 HBG calendar: CallConfig.outer_calendar_hash must be set when outer Calendar caching is enabled"
-                );
-                return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-            }
+        if (cache && !outer_hash_opt) {
+            LOG_ERROR(
+                "A6 HBG calendar: rt_set_outer_calendar_hash must be called when outer Calendar caching is enabled"
+            );
+            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         }
 
         CalendarDfxReference pending_outer_dfx_reference;

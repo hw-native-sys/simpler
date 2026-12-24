@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
 #include <functional>
 #include <new>
 #include <limits>
@@ -1717,7 +1718,6 @@ TEST_F(NativeAdmissionTest, ReusedSlotReleasesCallerBorrowOnlyAfterItsOwnBoundar
                 ChipStorageTaskArgs args;
                 args.add_tensor(tensor);
                 CallConfig config{};
-                config.set_outer_calendar_hash(0u);
                 auto actual_state = [&]() {
                     require(worker.native_runs_.size() == 1, 2);
                     return static_cast<NativeRunContext<DeviceRunnerBase> *>(
@@ -1865,7 +1865,6 @@ TEST_F(NativeAdmissionTest, LaneObserverErrorsSurviveCompletedProgramDownloads) 
             std::vector<uint8_t> first_host(16384 * sizeof(float), 0x71);
             std::vector<uint8_t> second_host(first_host.size(), 0x71);
             CallConfig config{};
-            config.set_outer_calendar_hash(0u);
             auto submit = [&](std::vector<uint8_t> &host, uint32_t slot, uint64_t run_id, uint8_t result) {
                 ChipTensor tensor;
                 const uint32_t shape[] = {static_cast<uint32_t>(host.size())};
@@ -3232,7 +3231,6 @@ static void check_retirement_pending_program_lane(bool blocking) {
     {
         ChipRunLane lane(worker);
         CallConfig config{};
-        config.set_outer_calendar_hash(0u);
         std::array<std::vector<uint8_t>, 3> host{
             std::vector<uint8_t>(64, 0x71), std::vector<uint8_t>(64, 0x71), std::vector<uint8_t>(64, 0x71)
         };
@@ -3918,47 +3916,49 @@ TEST_F(NativeAdmissionTest, InvalidCalendarPgoModeRejectedAndContextRemainsReusa
     EXPECT_EQ(runner.workspace_live_consumers(), 0u);
 }
 
+class CalendarHostRunner : public Runner {
+public:
+    using Runner::Runner;
+
+    // Only a registered Host orchestration image owns a Calendar cache.
+    void attach_image() {
+        auto &image = callables_.at(1).host_dlopen_handle;
+        image = dlopen(nullptr, RTLD_NOW | RTLD_LOCAL);
+        ASSERT_NE(image, nullptr);
+    }
+};
+
 TEST_F(NativeAdmissionTest, OuterCalendarHashRequiredInAllModesWhenA5HbgCacheIsEnabled) {
-    Runner runner;
+    CalendarHostRunner runner;
     const auto platform = std::string_view(SIMPLER_PLATFORM_NAME);
     const bool a5_hbg =
         (platform == "a5" || platform == "a5sim") && std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph";
+    if (a5_hbg) ASSERT_NO_FATAL_FAILURE(runner.attach_image());
 
-    Attempt omitted(runner, 0, 10);
-    omitted.config.clear_outer_calendar_hash();
-    if (a5_hbg) {
-        EXPECT_EQ(omitted.prepare(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-        EXPECT_TRUE(omitted.empty());
+    omit_outer_calendar_hash = true;
+    for (int32_t mode :
+         {CallConfig::kCalendarPgoDefault, CallConfig::kCalendarPgoGraphOnly, CallConfig::kCalendarPgoDisabled}) {
+        SCOPED_TRACE(mode);
+        Attempt omitted(runner, 0, 10 + mode);
+        omitted.config.calendar_pgo_mode = mode;
+        if (a5_hbg) {
+            const int prior = callbacks;
+            ASSERT_EQ(omitted.prepare(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+            EXPECT_EQ(callbacks, prior + 1);
+            ASSERT_TRUE(omitted.consume_release());
+        }
         EXPECT_EQ(
             simpler_run(&runner, omitted.storage, 1, &omitted.args, &omitted.config, &omitted.descriptor),
-            PTO_RUNTIME_ERR_INVALID_ARGUMENT
+            a5_hbg ? PTO_RUNTIME_ERR_INVALID_ARGUMENT : 0
         );
+        if (a5_hbg) ASSERT_TRUE(omitted.consume_release());
         EXPECT_TRUE(omitted.empty());
-
-        for (int32_t mode : {CallConfig::kCalendarPgoGraphOnly, CallConfig::kCalendarPgoDisabled}) {
-            omitted.config.calendar_pgo_mode = mode;
-            EXPECT_EQ(omitted.prepare(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
-            EXPECT_TRUE(omitted.empty());
-            EXPECT_EQ(
-                simpler_run(&runner, omitted.storage, 1, &omitted.args, &omitted.config, &omitted.descriptor),
-                PTO_RUNTIME_ERR_INVALID_ARGUMENT
-            );
-            EXPECT_TRUE(omitted.empty());
-        }
-
-        Attempt explicit_zero(runner, 0, 12);
-        explicit_zero.config.set_outer_calendar_hash(0u);
-        EXPECT_EQ(
-            simpler_run(
-                &runner, explicit_zero.storage, 1, &explicit_zero.args, &explicit_zero.config, &explicit_zero.descriptor
-            ),
-            0
-        );
-
-        Runner pgo_off_runner;
+    }
+    if (a5_hbg) {
+        CalendarHostRunner pgo_off_runner;
+        ASSERT_NO_FATAL_FAILURE(pgo_off_runner.attach_image());
         pgo_off_runner.disable_calendar_pgo();
         Attempt worker_disabled(pgo_off_runner, 0, 13);
-        worker_disabled.config.clear_outer_calendar_hash();
         EXPECT_EQ(
             simpler_run(
                 &pgo_off_runner, worker_disabled.storage, 1, &worker_disabled.args, &worker_disabled.config,
@@ -3966,8 +3966,15 @@ TEST_F(NativeAdmissionTest, OuterCalendarHashRequiredInAllModesWhenA5HbgCacheIsE
             ),
             0
         );
-    } else {
-        EXPECT_EQ(simpler_run(&runner, omitted.storage, 1, &omitted.args, &omitted.config, &omitted.descriptor), 0);
+
+        omit_outer_calendar_hash = false;
+        Attempt explicit_zero(runner, 0, 14);
+        EXPECT_EQ(
+            simpler_run(
+                &runner, explicit_zero.storage, 1, &explicit_zero.args, &explicit_zero.config, &explicit_zero.descriptor
+            ),
+            0
+        );
     }
     EXPECT_EQ(runner.reservations(), 0u);
     EXPECT_EQ(runner.workspace_live_consumers(), 0u);
@@ -5104,10 +5111,10 @@ TEST_F(NativeAdmissionTest, CalendarRetriesAndCancelsTheSavedGraphUnderOnePoolQu
     if ((platform != "a5" && platform != "a5sim") || std::string_view(SIMPLER_RUNTIME_NAME) != "host_build_graph")
         GTEST_SKIP() << "A5 HBG calendar counter quota";
 
-    class QuotaRunner : public Runner {
+    class QuotaRunner : public CalendarHostRunner {
     public:
         QuotaRunner() :
-            Runner(true, AdmissionMode::FixedGrant) {}
+            CalendarHostRunner(true, AdmissionMode::FixedGrant) {}
         scheduler_notification_test::Fixture notifications;
         int acquire_scheduler_notifications(
             uint32_t slot, SchedulerNotificationPurpose purpose, size_t count, SchedulerDoneNotifications *out
@@ -5122,6 +5129,7 @@ TEST_F(NativeAdmissionTest, CalendarRetriesAndCancelsTheSavedGraphUnderOnePoolQu
         SCOPED_TRACE(automatic);
         SCOPED_TRACE(cancel);
         QuotaRunner runner;
+        ASSERT_NO_FATAL_FAILURE(runner.attach_image());
         ASSERT_TRUE(runner.set_run_resource_grant(2));
         if (automatic) runner.enable_automatic_admission();
         ASSERT_EQ(runner.automatic_admission_enabled(), automatic);
@@ -9528,7 +9536,6 @@ TEST_F(NativeAdmissionTest, WorkerFirstWaitBindRefusalRetriesBackendAndPreserves
         ChipStorageTaskArgs args;
         args.add_tensor(tensor);
         CallConfig config{};
-        config.set_outer_calendar_hash(0u);
 
         const size_t upload_begin = control().uploads.size();
         const ChipWorkerNativeRun run =

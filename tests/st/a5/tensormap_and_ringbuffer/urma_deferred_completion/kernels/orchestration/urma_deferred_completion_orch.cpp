@@ -39,6 +39,7 @@ __attribute__((visibility("default"))) void urma_deferred_completion_orchestrati
     const uint64_t comm_ctx = orch_args.scalar<uint64_t>(0);
     const uint32_t elems = orch_args.scalar<uint32_t>(1);
     const uint32_t mode = orch_args.scalar<uint32_t>(2);
+    rt_set_outer_calendar_hash(mode);
     const uint32_t repeats = orch_args.scalar<uint32_t>(3);
 
     auto submit_transfer = [mode](CoreTaskArgs &args) {

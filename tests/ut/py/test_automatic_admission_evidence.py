@@ -26,7 +26,7 @@ from tests.st.a2a3.tensormap_and_ringbuffer.early_enqueue import test_early_enqu
 
 @pytest.mark.parametrize("state,generation", [(support._TASK_DONE, 3), (support._IDLE, 4)])
 def test_completion_capacity_survives_parent_entry_release(state, generation):
-    identity = (1, 7, 0, 9, 11, 0, 0, 1)
+    identity = worker_mod._RunEntryIdentity(7, 0, 9, 11, 0, 0, 1)
     row = (identity, state, support._TASK_ACCEPTED, generation, 2)
     assert support.completed_capacity(row, 7)
     assert not support.completed_capacity(row, 8)
@@ -43,7 +43,7 @@ def test_completion_capacity_survives_parent_entry_release(state, generation):
     ],
 )
 def test_completion_capacity_rejects_unproven_or_reused_entries(state, accepted, generation, capacity):
-    identity = (1, 7, 0, 9, 11, 0, 0, 1)
+    identity = worker_mod._RunEntryIdentity(7, 0, 9, 11, 0, 0, 1)
     assert not support.completed_capacity((identity, state, accepted, generation, capacity), 7)
 
 
@@ -153,7 +153,8 @@ def _controlled_admission_fault(monkeypatch, tmp_path, fault="propagated"):
         handle = Handle(index, buffers)
         handles.append(handle)
         run = index + 31
-        rows.append(((1, run, index, 5, run, run), support._TASK_LAUNCHED, support._TASK_ACCEPTED, 1, 2))
+        identity = worker_mod._RunEntryIdentity(run, index, 5, run, run, 0, 1)
+        rows.append((identity, support._TASK_LAUNCHED, support._TASK_ACCEPTED, 1, 2))
         if fault != "missing_root" or index == 0:
             append(span(index, "chip.run", f"run_id={run} slot_id={index} generation=5 dispatch_id={run} ctx=0xabc"))
         if index == 0 and fault == "first_observer_good_root_conflict":
@@ -293,10 +294,13 @@ def test_refill_failure_keeps_original_error_and_owned_child_window(monkeypatch,
             if len(waits) == 1:
                 raise original
 
+    def identity(run):
+        return worker_mod._RunEntryIdentity(run, 0, run, run, 0, 0, 1)
+
     observer = SimpleNamespace(
         trace=trace,
         accepted=set(),
-        completed_identities={((1, run), 1) for run in range(1, support._ROUNDS + 1)},
+        completed_identities={(identity(run), 1) for run in range(1, support._ROUNDS + 1)},
         failed_identities=set(),
         windows=set(),
         by_slot={},
@@ -306,7 +310,7 @@ def test_refill_failure_keeps_original_error_and_owned_child_window(monkeypatch,
     def submit(_worker, _buffers):
         handle = Handle(len(handles))
         handles.append(handle)
-        rows.append(((1, handle._run_id), support._TASK_LAUNCHED, support._TASK_ACCEPTED, 1, 2))
+        rows.append((identity(handle._run_id), support._TASK_LAUNCHED, support._TASK_ACCEPTED, 1, 2))
         return handle
 
     monkeypatch.setattr(support, "entries", lambda *_: contextlib.nullcontext([]))
@@ -400,10 +404,9 @@ def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, compl
         worker_mod._mailbox_store_i32(entry(slot) + worker_mod._OFF_ENTRY_ACCEPTED, 0)
         worker_mod._mailbox_store_i32(entry(slot) + worker_mod._OFF_ENTRY_STATE, support._IDLE)
         run = index + 1 if run_id is None else run_id
-        values = (1, run, slot, lease_generation, run, index, 0, 1)
+        values = (run, slot, lease_generation, run, index, 0, 1)
         for field, value in zip(
             (
-                "PROTOCOL",
                 "RUN_ID",
                 "SLOT_ID",
                 "LEASE_GENERATION",

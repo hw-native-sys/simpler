@@ -17,7 +17,7 @@ from time import perf_counter_ns
 import numpy as np
 import pytest
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, DataType, RunPreparationRefused, RuntimeEnv, TaskArgs, TensorArgType
+from simpler.task_interface import DataType, RunPreparationRefused, RuntimeEnv, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup.scene_test import compile_chip_callable_spec
@@ -110,11 +110,8 @@ def demo(platform, device, enabled=True, frames=1, tiles=1, runtime=HBG):
             args.add_scalar(posts)
             args.add_scalar(frame * LANES * tiles * WIDTH)
             args.add_scalar(tiles)
-            config = CallConfig()
-            # The wrap test uses one AIV. Regular runs use the full sync-start grid.
-            config.outer_calendar_hash = int(posts > 1)
             start = perf_counter_ns()
-            worker.run(handle, args, config)
+            worker.run(handle, args)
             host_ns = perf_counter_ns() - start
             worker.copy_from(report, buffers[2])
             worker.copy_from(output, buffers[1])

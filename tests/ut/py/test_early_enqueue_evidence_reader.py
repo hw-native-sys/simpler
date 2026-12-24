@@ -286,13 +286,12 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path, 
         gated_refill=gated_refill,
         UnsettledSubmission=UnsettledSubmission,
     )
-    from simpler.worker import _TASK_PROTOCOL_VERSION  # noqa: PLC0415
 
     def activated(run_id, _timeout):
         job = jobs[run_id - 1]
         return {
             "pid": 4242,
-            "identity": [_TASK_PROTOCOL_VERSION, run_id, job.slot, job.generation, run_id, run_id - 1, 0, 1],
+            "identity": [run_id, job.slot, job.generation, run_id, run_id - 1, 0, 1],
             "activated": 1,
             "launched": 1,
         }
@@ -451,7 +450,7 @@ def _controlled_stream_fault_case(
     submitted, waited, snapshots, trackers, sampler_events = [], [], [], [], []
 
     def identity(index):
-        return (1, index + 1, index if wide else index % 2, 1, index + 1, index + 1)
+        return (index + 1, index if wide else index % 2, 1, index + 1, index + 1, 0, 1)
 
     def append(text):
         with log.open("a") as stream:
@@ -461,7 +460,7 @@ def _controlled_stream_fault_case(
         return f"[STRACE] v=1 pid={pid} tid={pid} inv={100 + index} hid=abc depth=0 name={name} ts=100 dur=1 {attrs}"
 
     def error():
-        _, run, slot, generation, dispatch, _ = identity(original)
+        run, slot, generation, dispatch, *_ = identity(original)
         return (
             f"chip run lane is poisoned: finalize_native_run failed with code 507018 "
             f"(run_id={run} slot={slot} generation={generation} dispatch_id={dispatch})"
@@ -484,7 +483,7 @@ def _controlled_stream_fault_case(
                     views[2][-1] += 1
                 return
             if self.index == original:
-                _, _run, slot, generation, dispatch, _ = identity(original)
+                _run, slot, generation, dispatch, *_ = identity(original)
                 append(
                     f"[mono_ns=100][T0x1092][ERROR] log_run_failure: Run device failure: device={device} "
                     f"runner=0xabc rc=507018 generation={generation} "
@@ -514,7 +513,7 @@ def _controlled_stream_fault_case(
             snapshots.append((ident, module._TASK_LAUNCHED, module._TASK_ACCEPTED))
         for tracker in trackers:
             tracker.note(list(snapshots))
-        _, run, slot, generation, dispatch, _ = ident
+        run, slot, generation, dispatch, *_ = ident
         append(
             span(
                 index,
@@ -984,7 +983,7 @@ def hbg_suite(monkeypatch):
 def test_hbg_refill_slot_ownership(hbg_suite, refill, error):
     def snapshot(pairs):
         return [
-            ((1, dispatch, slot, dispatch, dispatch), hbg_suite._TASK_LAUNCHED, hbg_suite._TASK_ACCEPTED)
+            ((dispatch, slot, dispatch, dispatch, 0, 0, 1), hbg_suite._TASK_LAUNCHED, hbg_suite._TASK_ACCEPTED)
             for dispatch, slot in pairs
         ]
 
@@ -1037,7 +1036,7 @@ def test_hbg_occupancy_requires_the_live_entry_to_return_its_request_frame(hbg_s
 def test_hbg_first_gate_waits_for_occupancy_even_if_launches_do_not_change(hbg_suite, monkeypatch):
     launched = {1, 2, 3, 4}
     snapshot = [
-        ((1, dispatch, slot, dispatch, dispatch), hbg_suite._TASK_LAUNCHED, hbg_suite._TASK_ACCEPTED)
+        ((dispatch, slot, dispatch, dispatch, 0, 0, 1), hbg_suite._TASK_LAUNCHED, hbg_suite._TASK_ACCEPTED)
         for slot, dispatch in enumerate(sorted(launched))
     ]
     held = set(range(8))
@@ -1068,10 +1067,10 @@ def test_hbg_refill_requires_a_new_launch_with_a_larger_grant(hbg_suite, monkeyp
 
     def observe(first, last):
         snapshot = [
-            ((1, i, (i - 1) % 8, (i - 1) // 8 + 1, i), hbg_suite._TASK_LAUNCHED, hbg_suite._TASK_ACCEPTED)
+            ((i, (i - 1) % 8, (i - 1) // 8 + 1, i, 0, 0, 1), hbg_suite._TASK_LAUNCHED, hbg_suite._TASK_ACCEPTED)
             for i in range(first, last + 1)
         ]
-        observer._observe(snapshot, {row[0][2] for row in snapshot})
+        observer._observe(snapshot, {row[0][1] for row in snapshot})
 
     with observer._mapping_hold:
         observe(1, 8)
@@ -1116,7 +1115,7 @@ def test_hbg_gate_cleanup_preserves_primary_failure(hbg_suite, monkeypatch, fail
                     listener.settimeout(0.01)
                     notifications.listener = listener
                     notifications.wait("armed", timeout, token=self.token)
-            self.entered = {"identity": [1, 1, 0, 1, 1]}
+            self.entered = {"identity": [1, 0, 1, 1, 0, 0, 1]}
 
         def release(self):
             releases.append(self.token)
@@ -1476,7 +1475,7 @@ def test_reuse_evidence_distinguishes_physical_end_from_retained_result():
     from simpler.worker import _TASK_ACCEPTED, _TASK_ENDED, _TASK_LAUNCHED  # noqa: PLC0415
 
     def row(dispatch, slot, generation, state=_TASK_LAUNCHED):
-        return ((1, dispatch, slot, generation, dispatch, 0, 0, 1), state, _TASK_ACCEPTED)
+        return ((dispatch, slot, generation, dispatch, 0, 0, 1), state, _TASK_ACCEPTED)
 
     evidence = ReuseEvidence(grant=11)
     initial = [row(i + 1, i, 1) for i in range(8)]
@@ -1503,7 +1502,7 @@ def test_reuse_evidence_refuses_invalid_leases(invalid):
     from simpler.worker import _TASK_ACCEPTED, _TASK_LAUNCHED  # noqa: PLC0415
 
     def row(dispatch, slot, generation):
-        return ((1, dispatch, slot, generation, dispatch, 0, 0, 1), _TASK_LAUNCHED, _TASK_ACCEPTED)
+        return ((dispatch, slot, generation, dispatch, 0, 0, 1), _TASK_LAUNCHED, _TASK_ACCEPTED)
 
     evidence = ReuseEvidence(grant=8)
     evidence.observe([row(7, 1, 1)])

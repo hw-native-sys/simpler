@@ -54,6 +54,8 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
 
     // Tensor creators in the capture are not executable. Submit only compute
     // rows, in source order, and let Calendar choose the workers and barriers.
+    // The fixed schedule varies by phase anchors and the sync-start fault injection.
+    uint64_t calendar_hash = context != 0;
     std::vector<TaskId> ids(size);
     SIMPLER_SCOPE() {
         for (int32_t i = 0; i < size; ++i) {
@@ -95,6 +97,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
             }
             task.launch_spec.set_block_num(row.blocks);
             task.launch_spec.set_require_sync_start(row.sync_start);
+            if (row.sync_start) calendar_hash = simpler::hbg::config_hash_field(calendar_hash, i);
             task.launch_spec.set_may_defer(false);
             task.set_allow_early_resolve(row.early_dispatch);
             std::array<TaskId, kMaxInputs> inputs;
@@ -112,4 +115,5 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
             ids[i] = rt_submit_task(kernels, task).task_id();
         }
     }
+    rt_set_outer_calendar_hash(calendar_hash);
 }

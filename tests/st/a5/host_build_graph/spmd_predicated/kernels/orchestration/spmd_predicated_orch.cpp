@@ -37,6 +37,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     const simpler::hbg::Tensor &gate = args.tensor(0).ref();
     const simpler::hbg::Tensor &out = args.tensor(1).ref();
     const int64_t block_num = args.scalar<int64_t>(0);
+    rt_set_outer_calendar_hash(block_num);
     const int64_t gate_value = args.scalar<int64_t>(1);
 
     CoreTaskArgs gate_args;

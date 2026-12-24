@@ -129,7 +129,7 @@ def _activation(index, *, launched=True):
     )
     return {
         "pid": identity["host_pid"],
-        "identity": [control._TASK_PROTOCOL_VERSION, *(identity[key] for key in keys)],
+        "identity": [identity[key] for key in keys],
         "activated": 1,
         "launched": int(launched),
         "disposition": control._NATIVE_PREPARED,
@@ -363,7 +363,6 @@ def _mixed_mailbox(tmp_path, *, join_on_activation=False):
         start = control.MAILBOX_RUN_ENTRY_TABLE_OFFSET + index * control.MAILBOX_RUN_ENTRY_STRIDE
         values = {
             "GENERATION": 2 * index + 1,
-            "PROTOCOL": mailbox._TASK_PROTOCOL_VERSION,
             "RUN_ID": identity["run_id"],
             "SLOT_ID": identity["pipeline_slot"],
             "LEASE_GENERATION": identity["pipeline_generation"],
@@ -452,7 +451,7 @@ def test_launch_from_another_dispatch_cannot_qualify_an_exact_receipt(tmp_path, 
         model.submit(index)
     activation = _activation(1)
     keys = ("run_id", "pipeline_slot", "pipeline_generation", "endpoint_dispatch_id", "task_slot")
-    activation["identity"][keys.index(field) + 1] += 1
+    activation["identity"][keys.index(field)] += 1
     model.trace.await_launch = lambda _run_id, _timeout: activation
     with pytest.raises(AssertionError, match="different dispatch"):
         control.wait_receipt(model.trace, model.prefixes, model.accepted, 1)

@@ -15,6 +15,7 @@ extern "C" void kernel_prepare_orchestration() {}
 #include "orchestration_api.h"
 
 extern "C" void kernel_call_orchestration(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     if (args.scalar<int32_t>(1) != 0) {
         const uint32_t index[] = {0};
         const auto value = get_tensor_data<int32_t>(args.tensor(0).ref(), 1, index);

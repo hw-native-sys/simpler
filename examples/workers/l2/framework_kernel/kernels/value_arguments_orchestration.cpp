@@ -40,12 +40,14 @@ __attribute__((visibility("default"))) OrchestrationConfig framework_value_argum
     return {.expected_arg_count = 6};
 }
 __attribute__((visibility("default"))) void framework_value_arguments(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     submit_values(args, false);
 }
 __attribute__((visibility("default"))) OrchestrationConfig framework_host_value_arguments_config(const ChipTaskArgs &) {
     return {.expected_arg_count = 7};
 }
 __attribute__((visibility("default"))) void framework_host_value_arguments(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     submit_values(args, true);
 }
 }

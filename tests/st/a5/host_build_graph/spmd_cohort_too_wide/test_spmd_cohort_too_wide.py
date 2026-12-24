@@ -32,7 +32,6 @@ import pytest
 import torch
 from simpler.task_interface import (
     ArgDirection,
-    CallConfig,
     ChipCallable,
     CoreCallable,
     DataType,
@@ -90,9 +89,7 @@ def _run(worker, handle, sync_start, block_num=TOO_WIDE):
         args.add_tensor(buffer.tensor(shapes=(slots,), dtype=DataType.FLOAT32), TensorArgType.INOUT)
         args.add_scalar(block_num)
         args.add_scalar(1 if sync_start else 0)
-        cfg = CallConfig()
-        cfg.outer_calendar_hash = (block_num << 1) ^ int(bool(sync_start))
-        worker.run(handle, args, cfg)
+        worker.run(handle, args)
         worker.copy_from(host_out, buffer)
         return host_out
     finally:

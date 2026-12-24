@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 from _task_interface import ChipCallable, ChipStorageTaskArgs, CoreCallable
-from simpler.task_interface import CallConfig, ChipWorker
+from simpler.task_interface import ChipWorker
 
 from simpler_setup import ensure_pto_isa_root
 from simpler_setup.elf_parser import extract_text_section
@@ -70,8 +70,6 @@ class _Fixture:
         self.worker.init(device_id, RuntimeBuilder(platform).get_binaries(runtime))
         handle = self.worker.register_callable(_build_callable(platform, runtime))
         self.cid = self.worker._resolve_handle(handle).slot_id
-        self.config = CallConfig()
-        self.config.outer_calendar_hash = 0
         # The first launch after publishing AICore code replaces a stale stream.
         # Complete it before the two runs share that stream.
         self._run_once_normally()
@@ -79,9 +77,7 @@ class _Fixture:
     def _prepare(self, slot: int, gate_addr: int = 0):
         args = ChipStorageTaskArgs()
         args.add_scalar(gate_addr)
-        return self.worker._prepare_native_run_with_pipeline_lease(
-            self.cid, args, slot_id=slot, generation=_GENERATION, config=self.config
-        )
+        return self.worker._prepare_native_run_with_pipeline_lease(self.cid, args, slot_id=slot, generation=_GENERATION)
 
     def _run_once_normally(self):
         run = self._prepare(_PREDECESSOR_SLOT)
