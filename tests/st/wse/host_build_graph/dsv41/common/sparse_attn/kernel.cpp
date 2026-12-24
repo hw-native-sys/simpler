@@ -19,7 +19,7 @@ using BFVec = VecTileM32<BF, 1, 32>;
 using BFMem = global_tensor<BF, RowMajor<1, 32>>;
 
 static void merge_sparse_attn(
-    float *all_stats, float *partial_o, float *gathered_o, BF *output, unsigned root,
+    float *all_stats, float *partial_o, float *gathered_o, BF *output, unsigned root, bool split_window,
     sparse_attn_op::ThreadGroups *groups
 ) {
     const unsigned pe = get_pe_id();
@@ -49,7 +49,7 @@ static void merge_sparse_attn(
                 Mem src(contribution + pe * 512 + k);
                 Vec part;
                 TLOAD(part, src);
-                if (rank) TMULS(total, total, all_stats[rank * 32 + first + pe]);
+                if (!split_window && rank) TMULS(total, total, all_stats[rank * 32 + first + pe]);
                 TADD(total, total, part);
             }
             TDIV(total, total, denominator);
@@ -67,7 +67,8 @@ static void merge_sparse_attn(
 static void execute(
     BF *query, const BF *query_src, float *sink, const int32_t *positions, uint32_t count, uint32_t mode,
     float *all_stats, float *partial_o, float *gathered_o, BF *output, const uint8_t *window_pool,
-    const uint8_t *cache_pool, unsigned root, const float *mask_row, sparse_attn_op::ThreadGroups *groups
+    const uint8_t *cache_pool, unsigned root, const float *mask_row, bool split_window,
+    sparse_attn_op::ThreadGroups *groups
 ) {
     const unsigned pe = get_pe_id();
     if (query_src) {
@@ -87,10 +88,10 @@ static void execute(
     auto *local_stat = all_stats + groups[pe].lane.rank() * 32;
     sparse_attn_op::sparse_attn_partial_matmul<BF, 512>(
         local_stat, all_stats, partial_o + 16 * pe * 512, query, window_pool, cache_pool, positions, count, mode,
-        sink + 8 * pe, groups, root, mask_row
+        sink + 8 * pe, groups, root, mask_row, split_window
     );
     pipe_sync();
     groups[pe].block.sync();
-    merge_sparse_attn(all_stats, partial_o, gathered_o, output, root, groups);
+    merge_sparse_attn(all_stats, partial_o, gathered_o, output, root, split_window, groups);
     pipe_sync();
 }

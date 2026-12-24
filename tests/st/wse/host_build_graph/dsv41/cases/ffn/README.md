@@ -20,17 +20,18 @@ empty experts, tail rows, reversed owners and the shared-weight layout.
 | Caller | Projection entry file | Round to BF16 before SwiGLU | Gate Recipes dispatch |
 | ------ | --------------------- | --------------------------- | --------------------- |
 | Standalone FFN | `standard.cpp` | Yes | No Gate stage |
-| L0, L2, L3 and their Engram variants | `standard.cpp` | No | No |
+| L0 and L1 (Engram) | `standard.cpp` | Yes | Yes |
+| L2, L3 and the L14 Engram case | `standard.cpp` | Yes | No |
 | Standalone L20 and L24 | `compensated.cpp` | Yes | Yes |
 | Standalone L25 | `standard.cpp` | Yes | Yes |
 | Resident L20, L24 and L25 | `compensated.cpp` | Yes | Yes |
 
 Both entry files instantiate the same implementation in `kernel.cpp`.
 Gate and Up each process 40 K128 panels. The standard BF16 path uses
-`TMATMUL_MX_ACC` after the first panel. The FP32 path rounds each
-panel before adding the previous sum. This preserves the panel boundary
-for FP32 SwiGLU because LINX CPU seeds its accumulating instruction
-with the previous sum before the first multiply. The compensated projection
+`TMATMUL_MX_ACC` for routed FP4 weights. For shared FP8 weights and for
+FP32 SwiGLU, the operator reference uses `panel_dot`. The kernel rounds
+each panel to FP32 before adding the previous sum, since LINX CPU seeds
+the accumulating instruction with the previous sum. The compensated projection
 computes each panel separately and uses TwoSum to preserve an FP32
 residual. At a BF16 midpoint, the residual determines the rounding
 direction. An exact tie retains nearest-even rounding.

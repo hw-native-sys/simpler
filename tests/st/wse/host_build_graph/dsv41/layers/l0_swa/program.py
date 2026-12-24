@@ -132,7 +132,8 @@ class Build:
 
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None, **kwargs):
-    return Build(platform, Path(build_dir), pto_isa_root, dict(kwargs))
+    options = {"flash_norm": True, "recipes_dispatch": True, "recipes_bf16": True, **kwargs}
+    return Build(platform, Path(build_dir), pto_isa_root, options)
 
 
 def build_backbone(

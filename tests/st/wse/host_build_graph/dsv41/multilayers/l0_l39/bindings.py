@@ -16,9 +16,11 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from ...layers.l0_swa import program as swa
 
 # Child IDs are shared by the entire submission. Give distinct binaries their own ID.
-_C1 = {14: 246, 238: 252, 244: 245}
+_FLASH_GATE = {14: 246, 238: 252}
+_C1 = {**_FLASH_GATE, 244: 245}
 _C2 = {14: 246, 101: 247, 244: 248}
 KERNEL_VARIANTS = {
+    "swa": {**_FLASH_GATE, 244: 248},
     "c1_full": {**_C1, 101: 247},
     "c1_reindex": _C1,
     "c1_reuse": _C1,

@@ -27,7 +27,7 @@ from simpler.worker import RunHandle, Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import L25_CONFIG, digest
-from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import collect
+from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import check, collect
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa import program
 from tests.st.wse.host_build_graph.dsv41.operators.hc_ffn import program as hc_ffn
@@ -47,7 +47,6 @@ from ...sparse_attn import audit as swa_audit
 from ...wo_input import audit as input_audit
 from ...wo_projection import audit as projection_audit
 from .. import context
-from . import golden
 
 
 def audit_launch(binding, arguments):
@@ -185,7 +184,7 @@ def run_case(case, work, *, chip_level=0, stage_placements=None, device_ids=(0, 
             for endpoints in (tuple(binding.outputs[name]),)
         }
         actual = collect(worker, binding, expected, specs=specs)
-        checks = golden.check(actual, expected)
+        checks = check(actual, expected)
         assert len(checks) == (110 if basic else 111)
         _save_intermediates(worker, binding, work)
         (work / "checks.json").write_text(json.dumps(checks, indent=2) + "\n")

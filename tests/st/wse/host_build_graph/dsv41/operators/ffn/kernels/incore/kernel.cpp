@@ -98,15 +98,15 @@ accumulate_projection(Projection<Compensated> &output, Projection<Compensated> &
         TMATMUL_MX(partial, x, xs, w, ws);
         two_sum(output.value, error, previous.value, partial);
         TADD(output.residual, previous.residual, error);
-    } else {
 #ifdef DSV41_FFN_RECIPES_BF16
+    } else if constexpr (std::is_same_v<W, CubeTileN8<F4, 128, 32>>) {
         TMATMUL_MX_ACC(output.value, previous.value, x, xs, w, ws, fixp::Options<FixpAttr::keep_acc()>{});
-#else
-        // FP32 SwiGLU consumes a rounded K128 panel sum. LINX CPU's accumulating
-        // instruction instead seeds the first FMA with the previous panel.
+#endif
+    } else {
+        // The shared expert and FP32 SwiGLU paths use panel_dot. MX_ACC
+        // would seed the panel's first FMA with the previous sum.
         TMATMUL_MX(output.value, x, xs, w, ws);
         TADD(output.value, output.value, previous.value);
-#endif
     }
 }
 
@@ -135,6 +135,8 @@ activate_quantize(F8 *hq, E8 *hs, unsigned row, unsigned column, ProjectionTile 
     TADDS(denominator, exponent, 1.f);
     TDIV(silu, gc, denominator);
     TMUL(hidden, silu, uc);
+    // Match the golden's positive-zero normalization before MXFP8 grouping.
+    TADDS(hidden, hidden, 0.f);
     // Bound and scale before reduction: MAX commutes with these monotonic
     // FP32 operations, while the reduced CUBE carrier retains its wide columns.
     TABS(absolute, hidden);

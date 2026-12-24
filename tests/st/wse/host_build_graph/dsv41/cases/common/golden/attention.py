@@ -13,10 +13,8 @@ from pathlib import Path
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.common.topology import FA_GROUPS
-
 from .numerics import F4, bf16, decode_fp8, mx_decode, mx_quantize
-from .projection import panel_dot, project_kv, recipes_wo
+from .projection import logical_wo_weights, panel_dot, project_kv, recipes_wo, wo_capture
 from .quant import quantize
 
 
@@ -142,11 +140,8 @@ def attend(q, window, visible, sink, pool=None, table=None, selected=None, *, mo
     result = np.empty_like(q)
     for t in range(8):
         idx = visible[t]
-        if pool is None:
-            # Split window slots before dropping padding to preserve each lane's prefix peak.
-            pools = [win[part[part >= 0]] for part in np.array_split(idx, len(FA_GROUPS[0]))]
-        else:
-            pools = [win[idx[idx >= 0]]]
+        pools = [win[idx[idx >= 0]]]
+        if pool is not None:
             ids = selected[t]
             packed = pool[128 * table[ids // 128] + ids % 128]
             codes = packed[:, :256]
@@ -160,12 +155,6 @@ def attend(q, window, visible, sink, pool=None, table=None, selected=None, *, mo
 def wo(config, fa, cos, sin):
     root = Path(config["capture_root"])
     x = rotate(fa, cos, -sin).reshape(8, 8, 4096)
-    wa = np.fromfile(root / "D99/w_nz.bin", "u1").reshape(8, 32, 4096, 32)
-    sa = np.fromfile(root / "D99/w_scale.bin", "u1").reshape(8, 64, 1024, 2)
-    wb = np.fromfile(root / "D102/w_nz.bin", "u1").reshape(160, 8192, 32)
-    sb = np.fromfile(root / "D102/w_scale.bin", "u1").reshape(128, 5120, 2)
-    wa = wa.transpose(0, 1, 3, 2).reshape(8, 1024, 4096)
-    sa = sa.transpose(0, 2, 1, 3).reshape(8, 1024, 128)
-    wb = wb.transpose(0, 2, 1).reshape(5120, 8192)
-    sb = sb.transpose(1, 0, 2).reshape(5120, 256)
-    return recipes_wo(mx_decode(*quantize(x, "ocp_e4m3")), wa, sa, wb, sb)
+    weights = logical_wo_weights(wo_capture(root))
+    decoded = mx_decode(*quantize(x, "ocp_e4m3"))
+    return recipes_wo(decoded, **weights)

@@ -22,7 +22,7 @@ from simpler.task_interface import CallConfig
 
 from simpler_setup.tools.wse.group_trace import generate_group_trace
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
-from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import collect
+from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import check, collect
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa import program
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa.kernels.orchestration.deploy import (
     output_bindings,
@@ -30,6 +30,7 @@ from tests.st.wse.host_build_graph.dsv41.layers.l0_swa.kernels.orchestration.dep
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from ...common.dispatch_counts import summarize
+from .. import context
 from . import golden
 from .application import cases
 from .runner import audit_launch, check_graphs, run_case
@@ -43,7 +44,7 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("case", [*cases, "remapped_devices", "remapped_output_stages", "changed_input"])
-def test_whole_layer(request, case, tmp_path, st_device_ids, st_platform, dsv41_profile, monkeypatch):
+def test_whole_layer(request, case, tmp_path, st_device_ids, st_platform, monkeypatch):
     devices = tuple(st_device_ids)
     placement = None
     if case == "changed_input":
@@ -152,7 +153,7 @@ def _check_reuse(tmp_path, st_platform, st_device_ids, monkeypatch):
             if sample is changed:
                 binding = program.prepare(worker, sample, device_ids=st_device_ids)
                 assert _manifest(binding) == compiled
-            expected = golden.reference(sample)
+            expected = context.reference(sample)
             config = CallConfig()
             config.enable_chip_swimlane = 2
             config.enable_dep_gen = True
@@ -175,7 +176,7 @@ def _check_reuse(tmp_path, st_platform, st_device_ids, monkeypatch):
             assert len(submissions) == generation + 1
             output_bindings(binding)
             actual = _read_results(worker, binding, expected)
-            checks = golden.check(actual, expected)
+            checks = check(actual, expected)
             (output / "checks.json").write_text(json.dumps(checks, indent=2) + "\n")
             np.savez_compressed(output / "actual.npz", **actual)
             _check_precision(checks, changed=sample is changed)
@@ -204,7 +205,7 @@ def _check_reuse(tmp_path, st_platform, st_device_ids, monkeypatch):
         grouped.assert_called_once()
         audit_launch(binding, grouped.call_args.args[2])
         fresh = _read_results(baseline, binding, expected)
-        checks = golden.check(fresh, expected)
+        checks = check(fresh, expected)
         (tmp_path / "fresh-checks.json").write_text(json.dumps(checks, indent=2) + "\n")
         np.savez_compressed(tmp_path / "fresh-actual.npz", **fresh)
         _check_precision(checks, changed=True)

@@ -7,13 +7,12 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Original source full-layer inputs and reference, with the same comparison budget."""
+"""Independent CPU reference for the two sliding-window layers."""
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.backbone import sample
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.generated_inputs import generated
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import layer_reference as reference
-
-from ...common.layer_outputs import check, measure
+from ...common.golden.backbone import sample
+from ...common.golden.generated_inputs import generated
+from ...common.golden.layer_math import layer_reference as reference
+from ...common.layer_precision import check, measure
 
 __all__ = ["make_inputs", "reference", "measure", "check"]
 
@@ -31,15 +30,7 @@ def make_inputs(case):
             swa_sample=str(generated("swa")),
             swa_window_source=str(generated("c1")),
             layer=layer,
-            step_budget=16000000000,
             input_pattern="embedding",
-            full_backbone_image=True,
-            stable_task_roster=True,
-            attn_coeff_cube=True,
-            ffn_coeff_cube=True,
-            gate_cube=True,
-            index_bf16_cube=True,
-            c2_compressor_cube=True,
-            index_key_cube=True,
-        )
+        ),
+        round_up_ep=True,
     )

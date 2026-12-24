@@ -213,7 +213,7 @@ template <class dtype, int HeadDim>
 void sparse_attn_partial_matmul(
     float *local_stat, float *all_stats, float *out_num, dtype *q, const uint8_t *window_pool,
     const uint8_t *cache_pool, const int *positions, int count, int mode, float *sink, ThreadGroups *groups,
-    unsigned root, const float *mask_row
+    unsigned root, const float *mask_row, bool split_window
 ) {
     static_assert(std::is_same_v<dtype, BF>);
     static_assert(HeadDim > 0 && HeadDim % 64 == 0, "HeadDim must be a multiple of 64");
@@ -319,20 +319,24 @@ void sparse_attn_partial_matmul(
     for (unsigned r = 0; r < 8; ++r)
         local_stat[8 * pe + r] = valid_count ? reduce_stage[r * kKeysPerBlock] : -__builtin_inff();
     gather_stats(-1);
-    // Rank i uses the maximum through i. At the merge its contribution
-    // is added after rescaling the previous prefix into these units.
+    // SWA distributes one logical tile across all five ranks.
+    constexpr unsigned kRanks = 5;
     alignas(128) float peak[kHeads] = {};
     gmHeadStats sink_mem(sink);
-    HeadStats maximum, corrections[5];
-    TLOAD(maximum, sink_mem);
-    for (unsigned rank = 0; rank < 5; ++rank) {
-        HeadStats values, next, delta;
+    HeadStats initial, corrections[kRanks];
+    TLOAD(initial, sink_mem);
+    HeadStats maximum = initial;
+    for (unsigned rank = 0; rank < kRanks; ++rank) {
+        HeadStats values, next;
         load_rank_stats(values, rank);
         TMAX(next, maximum, values);
-        TSUB(delta, maximum, next);
-        TEXP(corrections[rank], delta);
+        if (!split_window) {
+            HeadStats delta;
+            TSUB(delta, maximum, next);
+            TEXP(corrections[rank], delta);
+        }
         maximum = next;
-        if (rank == groups[pe].lane.rank()) {
+        if (rank == (split_window ? kRanks - 1 : groups[pe].lane.rank())) {
             gmHeadStats prefix_mem(peak);
             TSTORE(prefix_mem, maximum);
         }
@@ -347,15 +351,23 @@ void sparse_attn_partial_matmul(
     gather_stats(static_cast<int>(root));
     if (groups[pe].lane.rank() == root) {
         HeadStats denominator;
-        TEXPANDS(denominator, 1.0f);
-        for (unsigned rank = 0; rank < 5; ++rank) {
-            HeadStats mass, previous;
+        if (split_window) {
+            HeadStats delta;
+            TSUB(delta, initial, maximum);
+            TEXP(denominator, delta);
+        } else {
+            TEXPANDS(denominator, 1.0f);
+        }
+        for (unsigned rank = 0; rank < kRanks; ++rank) {
+            HeadStats mass;
             load_rank_stats(mass, rank);
-            TMUL(previous, denominator, corrections[rank]);
-            TADD(denominator, previous, mass);
-            // The root reuses each consumed mass slot for the PV merge factor.
-            gmHeadStats target(all_stats + 32 * rank + 8 * pe);
-            TSTORE(target, corrections[rank]);
+            if (!split_window) {
+                TMUL(denominator, denominator, corrections[rank]);
+                // The root reuses each consumed mass slot for the PV merge factor.
+                gmHeadStats target(all_stats + 32 * rank + 8 * pe);
+                TSTORE(target, corrections[rank]);
+            }
+            TADD(denominator, denominator, mass);
         }
         // The initial numerator is zero, so rank zero needs no correction slot.
         gmHeadStats result(all_stats + 8 * pe);

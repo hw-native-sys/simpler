@@ -95,8 +95,8 @@ The reduction stays within each Device. A completed selection root can reside on
 
 The standalone and MLA entries launch kernel 134 with preinitialized SRAM controls.
 Paged inputs use the same kernel after decoding the four local fields and the shared home view.
-The kernel uses online softmax. For each head, rank i takes the maximum
-of the sink and the scores on ranks 0 through i. It rounds the exponentials
+The kernel uses online softmax. Each logical tile uses the maximum of
+the sink and all scores through the end of that tile. It rounds the exponentials
 relative to that peak to BF16 before PV. The denominator uses the FP32
 exponentials of valid positions. Each rank sums eight interleaved columns,
 combines them in a balanced tree and adds the remaining values in order.
@@ -105,16 +105,18 @@ For 128 keys, only the eight column sums per real head (256 bytes per PE)
 leave the tile for the final tree. If the mask has interior gaps, all heads
 share one ordered list of live indices. PV always reads the original tile.
 
-The five ranks gather maxima and masses separately. The running denominator
+The five ranks gather maxima and masses separately. With compressed KV, the running denominator
 starts at one for the sink and the numerator starts at zero. Before adding
 each rank's contribution, multiply both running values by the exponential
 of the previous peak minus the current peak. The kernel reuses the consumed
 mass slots to publish these factors to the root. The root gathers four
 head rows at a time and divides once after merging ranks 0 through 4.
 
-[SWA](../swa/tensor-shapes.md) and dense attention split the 128 window
-slots across five ranks before masking padding. With compressed KV, rank 0
-owns the window and ranks 1–4 each own up to 128 selected records.
+[SWA](../swa/tensor-shapes.md) and dense attention split one 128-key tile
+across five ranks. All ranks use the same peak. The denominator starts at
+exp(sink minus peak), so the root adds masses and PV without rescaling.
+With compressed KV, rank 0 owns the window and ranks 1–4 each own a
+separate tile of up to 128 selected records.
 
 The standalone check assembles all 16 roots into `[8,64,512]` and compares
 against an independent CPU online softmax. `rounding_sink` must match exactly.

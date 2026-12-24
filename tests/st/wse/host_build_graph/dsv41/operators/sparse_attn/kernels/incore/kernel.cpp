@@ -179,11 +179,14 @@ static void execute_sparse_attn_native(int64_t *args) {
         gather_window(temporary, window, sparse_tensor<int32_t>(args[7]), meta[3], pe, block);
         window = temporary;
     }
+    // The source and cache size describe the whole group, including empty lanes and the window owner.
+    const bool split_window = !paged && !reuse && meta[4] == 0;
     execute(
         query, query_src, sparse_tensor<float>(args[2]), positions, count, mode,
         reinterpret_cast<float *>(workspace + ALL_STATS), reinterpret_cast<float *>(temporary),
         rank == root ? reinterpret_cast<float *>(workspace + GATHERED_O) : nullptr,
-        rank == root ? reinterpret_cast<BF *>(workspace + OUTPUT) : nullptr, window, cache, root, mask, groups
+        rank == root ? reinterpret_cast<BF *>(workspace + OUTPUT) : nullptr, window, cache, root, mask, split_window,
+        groups
     );
 }
 

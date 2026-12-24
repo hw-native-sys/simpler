@@ -32,6 +32,7 @@ from ..hc_ffn import audit as hc_audit
 from ..mla_prolog import audit as mla_audit
 from ..wo_input import audit as input_audit
 from ..wo_projection import audit as projection_audit
+from .layer_precision import check, measure, measure_owner  # noqa: F401  Keep the multilayer comparison API.
 from .locality import SramLedger
 from .native_validation import read
 from .resource_audit import check_lifetimes
@@ -340,56 +341,6 @@ def collect(worker, binding, expected, *, specs=None, raw_owners=None):
                 raw_owners[name, owner] = raw
         actual[name] = np.stack(observed)
     return actual
-
-
-def measure_owner(value, ref, *, atol, rtol, max_nrms):
-    """Use the original reference dtype for pointwise limits and FP64 for the difference and norms."""
-    delta = value.astype("f8") - ref
-    norm = float(np.linalg.norm(ref.astype("f8")))
-    distance = float(np.linalg.norm(delta))
-    bad = int(np.count_nonzero(np.abs(delta) > atol + rtol * np.abs(ref)))
-    return dict(
-        passed=bool(np.isfinite(delta).all() and not bad and distance <= max_nrms * norm),
-        bad=bad,
-        nrms=distance / norm if norm else (float("inf") if distance else 0.0),
-        max_abs=float(np.max(np.abs(delta), initial=0)),
-    )
-
-
-def measure(name, actual, expected):
-    if actual.shape != expected.shape or actual.dtype != expected.dtype:
-        return dict(
-            passed=False,
-            reason="shape/dtype mismatch",
-            actual=(actual.shape, actual.dtype.str),
-            expected=(expected.shape, expected.dtype.str),
-        )
-    if name in ("weights", "c2_state") or "_weight_" in name:
-        atol, rtol, max_nrms = 1e-5, 1e-4, 0.008
-    elif name == "engram_y" or name.endswith("_result"):
-        atol, rtol, max_nrms = 0.002, 0.016, 0.008
-    else:
-        return dict(passed=bool(np.array_equal(actual, expected)), elements=int(expected.size), exact=True)
-    owners = [
-        dict(owner=owner, **measure_owner(value, ref, atol=atol, rtol=rtol, max_nrms=max_nrms))
-        for owner, (value, ref) in enumerate(zip(actual, expected, strict=True))
-    ]
-    return dict(
-        passed=all(owner["passed"] for owner in owners),
-        elements=int(expected.size),
-        owners=owners,
-        atol=atol,
-        rtol=rtol,
-        max_nrms=max_nrms,
-    )
-
-
-def check(actual, expected):
-    if set(actual) != set(expected):
-        raise ValueError(
-            f"source output names differ: missing={set(expected) - set(actual)}, extra={set(actual) - set(expected)}"
-        )
-    return {name: measure(name, actual[name], value) for name, value in expected.items()}
 
 
 def check_c1(application, case, actual, expected, owners, *, provenance=None):

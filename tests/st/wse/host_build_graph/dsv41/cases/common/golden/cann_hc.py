@@ -53,12 +53,12 @@ def hc_pre(x, pre, fn, scale, bias, *, norm_eps=1e-6, hc_eps=1e-6, cube_projecti
     eps = np.float32(hc_eps)
 
     def sigmoid(values):
-        return np.float32(1) / (np.float32(1) + np.exp(-values))
+        return np.float32(1) / (np.float32(1) + np.exp(-values.astype(np.float64)).astype(np.float32))
 
     next_pre = sigmoid(pre_logits * scale[0] + pre_bias) + eps
     post = np.float32(2) * sigmoid(post_logits * scale[1] + post_bias)
     comb = (comb_logits * scale[2] + comb_bias).reshape(len(x), streams, streams)
-    comb = np.exp(comb - comb.max(axis=-1, keepdims=True))
+    comb = np.exp((comb - comb.max(axis=-1, keepdims=True)).astype(np.float64)).astype(np.float32)
     comb = comb / comb.sum(axis=-1, keepdims=True) + eps
     comb /= comb.sum(axis=-2, keepdims=True) + eps
     for _ in range(19):
