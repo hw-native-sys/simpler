@@ -11,12 +11,43 @@
 from __future__ import annotations
 
 import operator
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .buffer import Buffer, FixedMemoryAddress
+    from .task_interface import CallConfig, ChipCallable, TaskArgs
     from .worker import Worker
+
+
+@dataclass(frozen=True)
+class _FixedPlacement:
+    core: int
+    window: FixedMemoryAddress
+    offset: int
+    nbytes: int
+    reserved: int
+
+
+@dataclass
+class _RunLocalMemory:
+    """Temporary fixed allocations owned by one direct chip submission."""
+
+    worker: Worker
+    blocks: list[FixedMemoryAddress] = field(default_factory=list)
+    on_success: Callable[[], None] | None = None
+
+    def alloc_local(self, cores, *, shape, dtype):
+        return self.worker._alloc_fixed_local(0, cores, None, shape, dtype, owner=self)
+
+
+@dataclass(frozen=True)
+class _LocalProgram:
+    """Backend lowering for a chip program with per-invocation local storage."""
+
+    chip: ChipCallable
+    bind: Callable[[_RunLocalMemory, TaskArgs, CallConfig], TaskArgs]
 
 
 @dataclass(frozen=True)

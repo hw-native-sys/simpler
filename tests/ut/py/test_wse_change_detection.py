@@ -20,6 +20,7 @@ import yaml
 _ROOT = Path(__file__).resolve().parents[3]
 _ONBOARD_PRECHECK = ".claude/skills/onboard-arch-precheck/check.sh"
 _WSE_PY_UT = "tests/ut/py/wse/test_wse_tile_operations.py"
+_WSE_PYTHON = "python/simpler/wse/_arena.py"
 
 
 _WSE_TOOL = "simpler_setup/tools/wse/memory_report.html"
@@ -84,6 +85,9 @@ def _detect(tmp_path, files=None, *, base_sha=None):
             (True, False),
         ),
         ("simpler_setup/kernel_compiler.py", (True, True, True), (True, True)),
+        (_WSE_PYTHON, (False, False, True), (True, True)),
+        (f"{_WSE_PYTHON}\npython/simpler/worker.py", (True, True, True), (True, True)),
+        ("python/simpler/wse_extra/helper.py", (True, True, True), (True, True)),
         (_WSE_TOOL, (False, False, True), (True, True)),
         (f"{_WSE_TOOL}\n{_SHARED_CONVERTER}", (True, True, True), (True, True)),
         ("tools/foo.py", (True, True, True), (False, True)),
@@ -120,7 +124,7 @@ def test_architecture_flags_from_actual_detector(tmp_path, files, arches, catego
             assert (f"st-{suite}-{arch}" in selected) == (affected and st)
     assert ("st-sim-wse" in selected) == (wse and st)
     if files:
-        for arch, affected in zip(("a2a3", "a5", "wse"), arches, strict=True):
+        for arch, affected in (("a2a3", a2a3), ("a5", a5), ("wse", wse)):
             if affected:
                 assert f"Files affecting {arch}:\n" in stdout
                 assert f"skipping {arch}" not in stdout
@@ -198,6 +202,8 @@ def _selected_jobs(flags):
         (f"{_ONBOARD_PRECHECK}\n{_WSE_PY_UT}", "a5,wse", "a5", ""),
         (".claude/skills/other/check.sh", "", "", ""),
         (_WSE_TOOL, "wse", "", ""),
+        (_WSE_PYTHON, "wse", "", ""),
+        (f"{_WSE_PYTHON}\npython/simpler/device_memory.py", "a2a3,a5,wse", "a2a3,a5", "a2a3,a5"),
         (f"{_WSE_TOOL}\n{_SHARED_CONVERTER}", "a2a3,a5,wse", "a2a3,a5", "a2a3,a5"),
         ("tests/st/a5/host_build_graph/test_scene.py", "", "", ""),
         ("examples/a5/tensormap_and_ringbuffer/host_ddr_gather/run_write.py", "a5", "a5", ""),
