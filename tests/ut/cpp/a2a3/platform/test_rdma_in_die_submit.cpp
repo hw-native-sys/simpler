@@ -738,6 +738,18 @@ TEST(InDieSubmit, PublicTensorEntryRejectsNonzeroQpEvenWhenAvailable) {
     }
 }
 
+TEST(InDieSubmit, SlabAndRequestFailuresShareTheFirstCompletionError) {
+    DeferredCompletionSlab slab{};
+    auto ctx = submission_context(slab);
+    simpler::comm::async::SlabCompletionWriter<AsyncCtx> writer{ctx};
+    writer.fail(SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+    writer.fail(SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+    EXPECT_EQ(writer.error_code(), SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+    EXPECT_FALSE(simpler::rdma::fail_request(ctx));
+    EXPECT_EQ(slab.error_code, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+    EXPECT_EQ(slab.count, 0u);
+}
+
 TEST(InDieSubmit, PublicEntriesRegisterEachGetAndPutExactlyOnce) {
     for (bool reuse : {false, true}) {
         SCOPED_TRACE(reuse);

@@ -9,8 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#ifndef PTO_ASYNC_KERNEL_API_H
-#define PTO_ASYNC_KERNEL_API_H
+#pragma once
 
 #include <stdint.h>
 
@@ -21,6 +20,7 @@
 #include "aicore_completion_mailbox_types.h"
 #include "host_build_graph/completion_token.h"
 #include "host_build_graph/runtime_status.h"
+#include "runtime_status/completion_error.h"
 
 #ifndef __aicore__
 #define __aicore__
@@ -46,9 +46,7 @@ inline __aicore__ void defer_load_slab(AsyncCtx &ctx) {
 }
 
 inline __aicore__ void defer_error(AsyncCtx &ctx, int32_t error_code) {
-    if (ctx.task_token.is_valid() && ctx.completion_error_code != nullptr) {
-        *ctx.completion_error_code = error_code;
-    }
+    simpler::runtime_status::record_completion_error(ctx, error_code);
 }
 
 inline __aicore__ void defer_flush_range(volatile __gm__ void *addr, uint32_t size_bytes) {
@@ -112,9 +110,8 @@ inline __aicore__ bool async_ctx_is_deferred(const AsyncCtx &ctx) { return ctx.t
 
 // Canonical writer: backend submit handlers build a CompletionToken and pass
 // it here. Writes one DeferredCompletionEntry to the AsyncCtx slab and
-// bumps completion_count. Returns false on overflow (also stores
-// SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW in ctx.completion_error_code) or when ctx is
-// not currently a deferred context.
+// bumps completion_count. A non-deferred context or overflow returns false.
+// Overflow records SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW unless an earlier error won.
 inline __aicore__ bool register_completion_condition(AsyncCtx &ctx, const CompletionToken &token) {
     if (!ctx.task_token.is_valid() || ctx.completion_count == nullptr || ctx.completion_entries == nullptr) {
         return false;
@@ -122,9 +119,7 @@ inline __aicore__ bool register_completion_condition(AsyncCtx &ctx, const Comple
 
     uint32_t idx = *ctx.completion_count;
     if (idx >= ctx.completion_capacity) {
-        if (ctx.completion_error_code != nullptr) {
-            *ctx.completion_error_code = SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW;
-        }
+        pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
         return false;
     }
 
@@ -156,5 +151,3 @@ save_expected_notification_counter(AsyncCtx &ctx, volatile __gm__ void *counter_
         writer, simpler::comm::async::counter::wait(reinterpret_cast<uint64_t>(counter_addr), expected_value)
     );
 }
-
-#endif  // PTO_ASYNC_KERNEL_API_H

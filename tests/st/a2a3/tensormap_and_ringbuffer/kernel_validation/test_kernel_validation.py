@@ -87,7 +87,7 @@ def test_kernel_validation(st_platform, st_device_ids, tmp_path, capfd, core_typ
         config.enable_chip_swimlane = 0
         started = time.monotonic()
         if code:
-            with pytest.raises(RuntimeError) as failure:
+            with pytest.raises(RuntimeError, match=rf"finalize_native_run failed with code -{code}\b") as failure:
                 worker.run(handle, task_args, config)
             with pytest.raises(RuntimeError, match="poison"):
                 worker.run(valid_handle, task_args, config)

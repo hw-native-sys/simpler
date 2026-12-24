@@ -14,6 +14,7 @@
 #include "intrinsic.h"
 #include "aicore_completion_mailbox_types.h"
 #include "runtime_status.h"
+#include "runtime_status/completion_error.h"
 
 namespace pto2::detail {
 
@@ -28,9 +29,7 @@ inline __aicore__ void defer_load_slab(AsyncCtx &ctx) {
 }
 
 inline __aicore__ void defer_error(AsyncCtx &ctx, int32_t error_code) {
-    if (ctx.task_token.is_valid() && ctx.completion_error_code != nullptr) {
-        *ctx.completion_error_code = error_code;
-    }
+    simpler::runtime_status::record_completion_error(ctx, error_code);
 }
 
 inline __aicore__ void defer_flush_range(volatile __gm__ void *addr, uint32_t size_bytes) {

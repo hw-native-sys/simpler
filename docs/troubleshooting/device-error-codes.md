@@ -63,6 +63,40 @@ same number:
 | **sim** (`a5sim` / `a2a3sim`) | A selected positive runtime code reaches the caller as `-N`. The AICPU executor can also return its own failure code. |
 | **onboard** | A platform error such as `507018` may reach the caller first. Correlate it with this run's status and device logs. |
 
+For **local A2/A3 L2 Program** calls, a failed execution with a valid failure
+record reports that run's signed device code at finalization. For example,
+an out-of-range index can produce `507018` in the SDK log and this exception
+in Python.
+
+```text
+RuntimeError: finalize_native_run failed with code -200302
+```
+
+The native stream wait retains its original status. A missing, unreadable or
+inconsistent record, or a record reporting success, leaves the execution
+error in place. If the lane already holds a wait error, only `507018` from
+this run's own completion event can give way to its confirmed device failure.
+A thread binding failure with the same number and event errors such as
+`507000` and `507046` stay visible.
+
+This rule covers TMR and HBG. Simulation has no SDK completion event.
+A completed simulation can report a device code equal to the reserved
+`WAIT_INCOMPLETE` value (`-1008`). In that case the local A2/A3 Program
+wait reports `PTO_RUNTIME_ERR_INTERNAL` and finalization reports `-1008`
+as a device failure.
+
+The blocking C call `simpler_run` reserves `-1006` for retrying preparation
+and `-1008` for an incomplete wait. If a confirmed device failure has either
+value, the call logs the device code and returns `PTO_RUNTIME_ERR_INTERNAL`
+(`-1000`). Retrying could repeat work or access a released context.
+If launch failed after a partial submission, its error takes priority over
+later device and cleanup failures. Check the log for cleanup errors.
+
+A5, A6, Kernel mode, caller submissions and mailbox dispatches keep their
+existing reporting rules. For a local A2/A3 Program preparation failure,
+check the log for any additional rollback error. The primary code alone
+cannot establish whether resources were released.
+
 ### Host runtime errors and an ambiguous -1
 
 The Host runtime has its own range beginning at `PTO_RUNTIME_ERR_INTERNAL`

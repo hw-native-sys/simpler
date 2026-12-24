@@ -26,31 +26,29 @@ inline __aicore__ AsyncCtx get_kernel_error_ctx(__gm__ int64_t *args) { return g
 // The caller must return from kernel_entry after reporting. This operation does
 // not cancel DMA requests or unblock a cooperating MIX lane.
 inline __aicore__ bool report_kernel_error(AsyncCtx &ctx, KernelErrorCode code) {
-    if (!ctx.task_token.is_valid() || ctx.completion_count == nullptr || ctx.completion_error_code == nullptr ||
-        !is_kernel_error(static_cast<int32_t>(code))) {
+    const int32_t value = static_cast<int32_t>(code);
+    if (ctx.completion_count == nullptr || !is_kernel_error(value) ||
+        !simpler::runtime_status::record_completion_error(ctx, value))
         return false;
-    }
-    if (*ctx.completion_error_code != SIMPLER_ERROR_NONE) return false;
-    *ctx.completion_error_code = static_cast<int32_t>(code);
     pto2::detail::defer_flush(ctx);
     return true;
 }
 
 inline __aicore__ bool report_kernel_error(AsyncCtx &ctx, KernelErrorCode code, const KernelErrorDetail &detail) {
     if (detail.arg_index < 0) return report_kernel_error(ctx, code);
-    if (!ctx.task_token.is_valid() || ctx.completion_count == nullptr || ctx.completion_error_code == nullptr ||
-        !is_kernel_error(static_cast<int32_t>(code)))
-        return false;
+    const int32_t value = static_cast<int32_t>(code);
+    if (ctx.completion_count == nullptr || !is_kernel_error(value)) return false;
     auto *slab = reinterpret_cast<volatile __gm__ DeferredCompletionSlab *>(ctx.completion_count);
-    if (ctx.completion_error_code != &slab->error_code || ctx.completion_entries != slab->entries ||
-        *ctx.completion_error_code != 0)
+    if (ctx.completion_error_code != &slab->error_code || ctx.completion_entries != slab->entries) return false;
+    auto write_detail = [&]() __aicore__ {
+        slab->kernel_error_detail.value = detail.value;
+        slab->kernel_error_detail.lower = detail.lower;
+        slab->kernel_error_detail.upper = detail.upper;
+        slab->kernel_error_detail.arg_index = detail.arg_index;
+        pto2::detail::defer_flush_range(&slab->kernel_error_detail, sizeof(slab->kernel_error_detail));
+    };
+    if (!simpler::runtime_status::record_completion_error(ctx, value | kernel_validation::detail_bit, write_detail))
         return false;
-    slab->kernel_error_detail.value = detail.value;
-    slab->kernel_error_detail.lower = detail.lower;
-    slab->kernel_error_detail.upper = detail.upper;
-    slab->kernel_error_detail.arg_index = detail.arg_index;
-    pto2::detail::defer_flush_range(&slab->kernel_error_detail, sizeof(slab->kernel_error_detail));
-    *ctx.completion_error_code = static_cast<int32_t>(code) | kernel_validation::detail_bit;
     pto2::detail::defer_flush(ctx);
     return true;
 }

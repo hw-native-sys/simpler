@@ -133,6 +133,7 @@ struct ChipRunState {
         return framework_release.load(std::memory_order_acquire) == FrameworkRelease::Transferred;
     }
     std::exception_ptr error;
+    std::exception_ptr wait_error;
     std::exception_ptr poison_error;
 
     // GO reuses the slot already granted to the held run.
@@ -595,6 +596,14 @@ struct ChipRunLaneState {
         return transferred && destroyed;
     }
 
+    void record_wait_error(const std::shared_ptr<ChipRunState> &run, const std::exception_ptr &error) {
+        if (run->error == nullptr) {
+            run->error = error;
+            if (run->owner == ChipRunOwner::Lane) run->wait_error = error;
+        }
+        poison_with(run, run->error);
+    }
+
     void finish(
         const std::shared_ptr<ChipRunState> &run, std::exception_ptr joined_failure = {},
         ChipWorker::FinalizeMode mode = ChipWorker::FinalizeMode::Caller
@@ -602,10 +611,12 @@ struct ChipRunLaneState {
         // A successful cleanup cannot clear a previously observed lane failure.
         const std::exception_ptr prior_poison = poison;
         if (prior_poison != nullptr && run->poison_error == nullptr) run->poison_error = prior_poison;
+        SimplerFinalizeResult result{};
         auto record_finalize_error = [&](const std::exception_ptr &finalize_error) {
-            // A plain poll only signalled that cleanup was needed. Prefer the
-            // terminal device error, keeping independent lane failures intact.
-            if (run->poll_cleanup_pending && !run->observation_started) {
+            // A plain poll only requested cleanup. A wait needs explicit permission
+            // and must still own the error. Keep independent lane failures intact.
+            if ((run->poll_cleanup_pending && !run->observation_started) ||
+                (result.replace_wait_error && run->wait_error && run->wait_error == run->error)) {
                 if (poison == run->error) poison = finalize_error;
                 if (run->poison_error == run->error) run->poison_error = finalize_error;
                 run->error = finalize_error;
@@ -616,7 +627,7 @@ struct ChipRunLaneState {
         bool no_submission_released = false;
         try {
             worker->finalize_native_run_impl(
-                run->native_run, &no_submission_released, &run->native_context_destroyed, mode
+                run->native_run, &no_submission_released, &run->native_context_destroyed, mode, &result
             );
         } catch (const CoreSwimlaneCaptureFailed &) {
             record_finalize_error(std::current_exception());
@@ -634,6 +645,7 @@ struct ChipRunLaneState {
                     return;
             }
         }
+        run->wait_error = nullptr;
         if (joined_failure != nullptr && !no_submission_released) poison_with(run, joined_failure);
         if (prior_poison != nullptr && run->error == nullptr) run->error = prior_poison;
         if (no_submission_released && run->error != nullptr) {
@@ -1149,18 +1161,19 @@ struct ChipRunLaneState {
             if (!complete) return false;
         } catch (...) {
             const std::exception_ptr poll_error = std::current_exception();
+            if (target->observation_started) record_wait_error(target, poll_error);
             if (defer_cleanup && target->owner == ChipRunOwner::Lane) {
                 // Keep the carrier and borrows live. Poison prevents later launches
                 // until a direct observer, unbounded waiter or drain can finish it.
-                if (target->error == nullptr) target->error = poll_error;
-                poison_with(target, target->error);
+                if (!target->observation_started) {
+                    if (target->error == nullptr) target->error = poll_error;
+                    poison_with(target, target->error);
+                }
                 target->poll_cleanup_pending = true;
                 return false;
             }
             if (target->observation_started) {
                 // Observation failure is not a last-use proof. Preserve the runtime verdict through cleanup.
-                if (target->error == nullptr) target->error = poll_error;
-                poison_with(target, target->error);
                 if (target->owner == ChipRunOwner::FrameworkObserver) std::rethrow_exception(target->error);
                 finish(target);
                 launch_ready_prefix();
@@ -1259,8 +1272,7 @@ struct ChipRunLaneState {
             try {
                 wait_for_execution(run);
             } catch (...) {
-                if (run->error == nullptr) run->error = std::current_exception();
-                poison_with(run, run->error);
+                record_wait_error(run, std::current_exception());
                 if (run->owner == ChipRunOwner::FrameworkObserver) std::rethrow_exception(run->error);
                 finish(run);
             }
@@ -1392,9 +1404,7 @@ struct ChipRunLaneState {
         try {
             wait_for_execution(front, front == observer);
         } catch (...) {
-            const std::exception_ptr wait_error = std::current_exception();
-            if (front->error == nullptr) front->error = wait_error;
-            poison_with(front, front->error);
+            record_wait_error(front, std::current_exception());
             if (front->owner == ChipRunOwner::FrameworkObserver) std::rethrow_exception(front->error);
             finish(front);
         }

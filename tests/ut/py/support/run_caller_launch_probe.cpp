@@ -1536,9 +1536,13 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
         assert(copyback_calls == 0);
     }
     const int syncs_before_finalize = syncs;
+    // Wait exposes the stream status. Finalize can report this run's confirmed device failure.
+    const bool device_failure =
+        std::strcmp(get_platform(), "a2a3") == 0 && (scenario == "error-record-error" || retired_error);
+    const int expected_final = device_failure ? -100 : expected;
     const int final_rc = simpler_finalize_run(runner, storage);
-    std::fprintf(stderr, "observer finalize=%d expected=%d output_reads=%d\n", final_rc, expected, output_reads);
-    assert(final_rc == expected);
+    std::fprintf(stderr, "observer finalize=%d expected=%d output_reads=%d\n", final_rc, expected_final, output_reads);
+    assert(final_rc == expected_final);
     if (retired_error) {
         assert(copyback_calls == 1 && output_reads == 0);
         assert(std::any_of(runtime_diagnostics.begin(), runtime_diagnostics.end(), [](const auto &message) {

@@ -140,6 +140,9 @@ constexpr int PLATFORM_STREAM_SYNC_TIMEOUT_MS = 50000;  // 50s (> op-exec 45s)
 // Batch spare worker clears on the control stream to avoid synchronous H2D copies.
 constexpr bool PLATFORM_BATCH_SPARE_WORKER_CLEARS = true;
 
+// Prefer a confirmed per-run failure over a stream error for local Program calls.
+constexpr bool PLATFORM_PROGRAM_DEVICE_ERROR = false;
+
 // =============================================================================
 // Derived Platform Limits
 // =============================================================================
