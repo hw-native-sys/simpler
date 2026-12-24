@@ -37,9 +37,12 @@ def sdk_files(tmp_path, monkeypatch):
     compiler = tmp_path / "g++"
     files = (
         *((sdk / header, header.encode()) for header in toolchain._CCU_SDK_HEADERS),
-        (
-            project / "src/a5/platform/include" / toolchain._CCU_ABI_HEADER,
-            (environment.PROJECT_ROOT / "src/a5/platform/include" / toolchain._CCU_ABI_HEADER).read_bytes(),
+        *(
+            (
+                project / "src/a5/platform/include" / header,
+                (environment.PROJECT_ROOT / "src/a5/platform/include" / header).read_bytes(),
+            )
+            for header in (toolchain._CCU_ABI_HEADER, toolchain._CCU_PRIMITIVES_HEADER)
         ),
         (
             project / "src/common/task_interface/ccu_build_identity.h",
@@ -168,6 +171,7 @@ def test_toolchain_cache_identity_changes(toolchain_files):
         sdk / "pkg_inc/hcomm/ccu/ccu_primitives_impl.h",
         nested,
         project / "src/a5/platform/include" / toolchain._CCU_ABI_HEADER,
+        project / "src/a5/platform/include" / toolchain._CCU_PRIMITIVES_HEADER,
         project / "pto_isa.pin",
     ):
         path.write_bytes(b"b" * 40 if path.name == "pto_isa.pin" else path.read_bytes() + b"changed")
@@ -323,6 +327,26 @@ def native_toolchain_files(sdk_files, tmp_path):
     for name in ("asccomm_ccu", "hcomm"):
         subprocess.run([compiler, "-shared", "-fPIC", str(source), "-o", str(sdk / f"lib64/lib{name}.so")], check=True)
     return sdk_files
+
+
+@pytest.mark.parametrize("sdk_namespace", ["AscendC", "hcomm"])
+def test_compile_ccu_sdk_primitives(native_toolchain_files, tmp_path, sdk_namespace):
+    sdk, _, _ = native_toolchain_files
+    (sdk / "include/hcomm/ccu/ccu_primitives.hpp").write_text(
+        f"namespace {sdk_namespace}::ccu {{\n"
+        "struct Event { int handle; };\n"
+        "inline int EventRecord(Event event) { return event.handle; }\n"
+        "}\n"
+    )
+    source = tmp_path / "module.cpp"
+    source.write_text(
+        '#include "comm/ccu/ccu_sdk_primitives.h"\n'
+        "namespace ccu = simpler::ccu::primitives;\n"
+        'extern "C" int record() { return ccu::EventRecord(ccu::Event{42}); }\n'
+    )
+    module = tmp_path / "module.so"
+    module.write_bytes(KernelCompiler("a5").compile_ccu(str(source)))
+    assert ctypes.CDLL(str(module)).record() == 42
 
 
 def test_compile_ccu_concurrent_modules_round_trip(native_toolchain_files, tmp_path, monkeypatch):

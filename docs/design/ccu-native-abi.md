@@ -22,6 +22,25 @@ Host's architecture subdirectory for each required header and library. A build
 or cache-token query may fetch the pinned PTO-ISA checkout if a usable local
 checkout is unavailable.
 
+For C++ primitives, include `comm/ccu/ccu_sdk_primitives.h` and use
+`namespace ccu = simpler::ccu::primitives;`. CANN 9.3 builds can expose the
+same API under either `AscendC::ccu` or `hcomm::ccu`. The header resolves
+the names from the selected SDK at compile time.
+
+When switching between SDKs in an editable checkout, start a fresh shell
+for each SDK, activate the project venv and use a separate build cache per
+installation. For example, from the project root with a weekly SDK:
+
+```bash
+source /path/to/weekly-build/install/cann/set_env.sh
+source .venv/bin/activate
+python simpler_setup/build_runtimes.py --platforms a5 --cache-dir build/cache/weekly-build
+```
+
+The build stages the selected A5 runtimes in `build/lib`. Recompile the
+native modules with the same SDK and start a new Python process. Use
+separate checkouts for concurrent runs with different SDKs.
+
 ```python
 from simpler_setup.kernel_compiler import KernelCompiler
 

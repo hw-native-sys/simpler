@@ -343,6 +343,7 @@ class Aarch64GxxToolchain(Toolchain):
 
 
 _CCU_ABI_HEADER = "comm/ccu/ccu_native_abi.h"
+_CCU_PRIMITIVES_HEADER = "comm/ccu/ccu_sdk_primitives.h"
 _CCU_SDK_HEADERS = (
     "include/acl/acl.h",
     "include/hcomm/ccu/ccu_res.h",
@@ -655,6 +656,7 @@ def _discover_ccu_build_inputs(
             *link_files,
             *library_paths,
             abi_header,
+            include_dirs[0] / _CCU_PRIMITIVES_HEADER,
             *(header for directory in header_dirs for header in _ccu_sdk_headers(directory)),
         )
     )
