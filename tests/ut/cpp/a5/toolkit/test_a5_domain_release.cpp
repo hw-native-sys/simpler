@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -22,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
@@ -100,6 +102,96 @@ extern "C" HcclResult HcclCommDestroy(HcclComm comm) {
     if (on_hccl_destroy) on_hccl_destroy(comm);
     return HCCL_SUCCESS;
 }
+
+namespace {
+using namespace std::chrono_literals;
+
+class A5DomainStartup : public ::testing::Test {
+protected:
+    struct Clock {
+        std::vector<std::chrono::microseconds> &delays;
+        std::function<void(std::chrono::steady_clock::duration)> on_wake;
+        std::chrono::steady_clock::time_point current{};
+
+        auto now() const { return current; }
+        void sleep_until(std::chrono::steady_clock::time_point wake) {
+            if (wake <= current) throw std::logic_error("poll did not advance the clock");
+            delays.push_back(std::chrono::duration_cast<std::chrono::microseconds>(wake - current));
+            current = wake;
+            on_wake(current.time_since_epoch());
+        }
+    };
+
+    std::vector<std::chrono::microseconds> delays;
+    std::string root;
+    static constexpr uint64_t token = 17;
+    static constexpr uint64_t allocation = 3;
+
+    void SetUp() override {
+        auto path = (std::filesystem::temp_directory_path() / "simpler_a5_startup_XXXXXX").string();
+        ASSERT_NE(mkdtemp(path.data()), nullptr);
+        root = path + "/root.bin";
+    }
+    void TearDown() override {
+        if (!root.empty()) std::filesystem::remove_all(std::filesystem::path(root).parent_path());
+    }
+};
+
+TEST_F(A5DomainStartup, ProbeReadyAnnouncementBeforeTimeout) {
+    IpcAnnounceFile peer{};
+    ASSERT_TRUE(domain_write_announce(root, allocation, 1, token, getpid(), 1, 42));
+    EXPECT_TRUE(domain_read_announce(root, allocation, 1, token, &peer, 0));
+    EXPECT_EQ(peer.shareable_handle, 42U);
+    EXPECT_FALSE(domain_read_announce(root, allocation, 2, token, &peer, 0));
+}
+
+TEST_F(A5DomainStartup, AnnouncementPublishedDuringLastWaitIsObserved) {
+    IpcAnnounceFile peer{};
+    Clock clock{delays, [&](auto elapsed) {
+                    if (elapsed == 1s) {
+                        ASSERT_TRUE(domain_write_announce(root, allocation, 1, token, getpid(), 1, 42));
+                    }
+                }};
+    ASSERT_TRUE(domain_read_announce(root, allocation, 1, token, &peer, 1, {}, clock));
+    EXPECT_EQ(peer.shareable_handle, 42U);
+    ASSERT_GE(delays.size(), 3U);
+    EXPECT_EQ(delays[0], 200us);
+    EXPECT_EQ(delays[1], 400us);
+    EXPECT_EQ(*std::max_element(delays.begin(), delays.end()), 100ms);
+    EXPECT_LT(delays.back(), 100ms);
+}
+
+TEST_F(A5DomainStartup, FailureTakesPriorityOverReadyPeer) {
+    const auto failure = root + ".failed";
+    IpcAnnounceFile peer{};
+    Clock clock{delays, [&](auto) {
+                    ASSERT_TRUE(domain_write_announce(root, allocation, 1, token, getpid(), 1, 42));
+                    ASSERT_TRUE(file_marker_handshake::publish_failure(failure));
+                }};
+    EXPECT_FALSE(domain_read_announce(root, allocation, 1, token, &peer, 1, failure, clock));
+    EXPECT_EQ(delays.size(), 1U);
+}
+
+TEST_F(A5DomainStartup, BackoffRestartsPerPeerButBarrierDeadlineIsShared) {
+    const auto tag = domain_barrier_tag(allocation, "p2p_ready");
+    Clock clock{delays, [&](auto elapsed) {
+                    if (elapsed >= 100ms && !std::filesystem::exists(barrier_marker_path(root, token, tag, 1))) {
+                        ASSERT_TRUE(file_marker_handshake::publish_marker(barrier_marker_path(root, token, tag, 1)));
+                    }
+                }};
+    EXPECT_FALSE(file_barrier(root, 0, 3, tag, token, 1, {}, BarrierPoll::DeviceStartup, clock));
+    ASSERT_FALSE(delays.empty());
+    EXPECT_EQ(*std::max_element(delays.begin(), delays.end()), 50ms);
+    EXPECT_EQ(std::count(delays.begin(), delays.end(), 200us), 2);
+    EXPECT_EQ(std::accumulate(delays.begin(), delays.end(), 0us), 1s);
+}
+
+TEST_F(A5DomainStartup, OtherBarriersKeepFixedInterval) {
+    Clock clock{delays, [](auto) {}};
+    EXPECT_FALSE(file_barrier(root, 0, 2, "rootinfo_ready", token, 1, {}, BarrierPoll::Fixed, clock));
+    EXPECT_EQ(delays, std::vector<std::chrono::microseconds>(20, 50ms));
+}
+}  // namespace
 
 TEST(A5DomainReleaseHelper, CmoPublishesOnlyDistinctEmptyStarsQueues) {
     struct Response {
