@@ -826,7 +826,7 @@ int simpler_init(
     // dma_workspace_release() sits past that guard, so a block acquired before
     // the attach would outlive the runner.
     try {
-        rc = runner->ensure_dma_workspace_provisioned(env.sdma_cmo != 0);
+        rc = runner->ensure_dma_workspace_provisioned();
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }

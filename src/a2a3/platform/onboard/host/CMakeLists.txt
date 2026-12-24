@@ -148,7 +148,7 @@ set(SIMPLER_PTO_ISA_BUILD_COMMIT "" CACHE STRING
     "PTO-ISA commit used for host_runtime cache key")
 
 # Bake the resolved pto-isa commit into the compile command. pto-isa headers
-# (e.g. kSdmaMaxChan in sdma_workspace_manager.hpp) are compiled into this .so,
+# such as sdma_workspace_manager.hpp are compiled into this .so,
 # but a pto-isa update leaves the runtime repo HEAD — and the pto-isa header
 # mtimes — untouched, so a plain reinstall serves a stale object from ccache.
 # This define perturbs the ccache key so a pto-isa bump forces a real recompile.

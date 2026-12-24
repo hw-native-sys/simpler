@@ -24,15 +24,15 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const auto posts = args.scalar<int64_t>(1);
     const auto offset = args.scalar<int64_t>(2);
     const auto tiles = args.scalar<int64_t>(3);
-    const int blocks = posts > 1 ? 1 : rt_available_aiv_count();
+    const int blocks = rt_available_aiv_count();
     rt_set_outer_calendar_hash(blocks);
     const uint64_t elements = static_cast<uint64_t>(blocks) * 16384;
     const uint64_t input_elements = args.tensor(0).ref().numel();
     const uint64_t start = static_cast<uint64_t>(offset);
-    if (mode < 0 || mode > 3 || posts < 1 || posts > INT32_MAX || tiles < 1 || tiles > 32 || offset < 0 ||
+    if (mode < 0 || mode > 1 || posts < 1 || posts > INT32_MAX || tiles < 1 || tiles > 32 || offset < 0 ||
         start > input_elements || elements * tiles > input_elements - start ||
         args.tensor(1).ref().numel() < elements || args.tensor(2).ref().numel() < static_cast<uint64_t>(blocks) * 16) {
-        rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "invalid CMO prefetch example arguments");
+        rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "invalid SDMA prefetch example arguments");
         return;
     }
     CoreTaskArgs task;

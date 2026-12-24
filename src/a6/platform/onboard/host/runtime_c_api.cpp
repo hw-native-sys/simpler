@@ -52,8 +52,8 @@ void *create_comm_stream_ctx(DeviceContextHandle) {
 int destroy_comm_stream_ctx(DeviceContextHandle, void *) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
 
 uint32_t dma_workspace_supported_mask() { return 0; }
-uint32_t dma_workspace_channel_count(const void *) { return 0; }
-int dma_workspace_provision(uint32_t, uint64_t *, int, void **, int32_t) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
+int dma_workspace_channel_count(uint64_t, uint32_t *) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
+int dma_workspace_provision(uint32_t, uint64_t *, int, void **) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
 int dma_workspace_release(void *handle) { return handle ? PTO_RUNTIME_ERR_UNSUPPORTED : 0; }
 void dma_workspace_abandon_after_reset(void *) {}
 

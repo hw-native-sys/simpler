@@ -14,7 +14,6 @@
 #include "backend/sdma/sdma_completion_kernel.h"
 #include "platform_comm/comm_context.h"
 
-using namespace pto;
 using namespace async_case;
 
 namespace {
@@ -24,23 +23,16 @@ __aicore__ void submit(__gm__ int64_t *args, AsyncCtx &ctx, __gm__ uint64_t *met
     auto *local = data<float>(args[0]);
     const uint64_t offset = reinterpret_cast<uint64_t>(local) - comm->windowsIn[comm->rankId];
     auto *remote = reinterpret_cast<__gm__ float *>(comm->windowsIn[1 - comm->rankId] + offset);
-    using ShapeType = Shape<1, 1, 1, 1, N>;
+    using ShapeType = pto::Shape<1, 1, 1, 1, N>;
     using StrideType = pto::Stride<N, N, N, N, 1>;
-    using Global = GlobalTensor<float, ShapeType, StrideType>;
-    Tile<TileType::Vec, uint8_t, 1, 32> scratch;
-    TASSIGN(scratch, 0);
+    using Global = pto::GlobalTensor<float, ShapeType, StrideType>;
+    pto::Tile<pto::TileType::Vec, uint8_t, 1, 32> scratch;
+    pto::TASSIGN(scratch, 0);
     pto::comm::AsyncSession session;
     auto *workspace = reinterpret_cast<__gm__ uint8_t *>(comm_workspace<CommWorkspaceKind::SDMA>(*comm).addr);
-    pto2::detail::SdmaSubmissionScope submission;
     pto2::resident::AsyncReservation reservation{};
     bool failed = workspace == nullptr || comm->rankNum != 2 || ctx.resident_enabled != 1;
-    if (!failed) failed = !submission.acquire(ctx);
-    if (!failed) {
-        failed = !pto::comm::BuildAsyncSession(
-            scratch, workspace, session, 0, {pto::comm::sdma::kDefaultSdmaBlockBytes, 0, 1},
-            pto2::detail::sdma_cluster_channel_group()
-        );
-    }
+    if (!failed) failed = !pto::comm::BuildAsyncSession(scratch, workspace, session, 0);
     if (!failed) {
         reservation = pto2::resident::reserve_conditions(ctx.resident, session.cfg.sdma.queueNum);
         failed = reservation.serial == 0;
@@ -75,7 +67,6 @@ __aicore__ void submit(__gm__ int64_t *args, AsyncCtx &ctx, __gm__ uint64_t *met
             if (!failed) add(meta + 112, count);
         }
     }
-    if (!submission.release(!failed, workspace)) failed = true;
     if (failed) {
         add(meta + 32, 1);
         pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);

@@ -7,7 +7,8 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-# The CPU fixture supplies synthetic STARS responses and communication windows.
+# Uses the CANN headers/libraries but replaces the allocation release calls;
+# the production release entry point runs on the CPU with synthetic windows.
 get_property(_pto_isa_root GLOBAL PROPERTY SIMPLER_UT_PTO_ISA_ROOT)
 set(_release_stubs "${CMAKE_CURRENT_BINARY_DIR}/release_stubs")
 foreach(_engine sdma urma rdma)

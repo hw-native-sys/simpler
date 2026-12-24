@@ -12,6 +12,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <type_traits>
 
 #include "comm/async/backends/urma/completion.h"
 #include "platform_comm/urma_run_binding.h"
@@ -32,7 +33,7 @@ struct DrainWorkspace {
     uint32_t layout;
     uint32_t jetty_count;
     uint32_t jetties_per_core;
-    uint32_t reserved_tail[11];
+    uint32_t reserved_tail[13];
 };
 
 struct DrainSq {
@@ -57,7 +58,8 @@ struct alignas(kCqBytes) DrainCq {
     uint32_t doorbell_mode;
 };
 
-static_assert(sizeof(DrainWorkspace) == 112);
+static_assert(std::is_trivially_copyable_v<DrainWorkspace> && std::is_standard_layout_v<DrainWorkspace>);
+static_assert(sizeof(DrainWorkspace) == 120);
 static_assert(offsetof(DrainWorkspace, rows_per_peer) == kInfoRows);
 static_assert(offsetof(DrainWorkspace, rank_count) == kInfoRankCount);
 static_assert(offsetof(DrainWorkspace, sq) == kInfoSq);

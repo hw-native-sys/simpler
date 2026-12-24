@@ -18,7 +18,6 @@
 #include "callable.h"
 #include "callable_protocol.h"
 #include "kernel_pipeline_contract.h"
-#include "platform_comm/comm.h"
 #include "runtime_c_api.h"
 #include "task_args.h"
 
@@ -50,13 +49,10 @@ inline int validate_worker_capacity(const RuntimeEnv &env) noexcept {
 inline int resolve_program_layout(const RuntimeEnv &env, WorkerLayoutPtr &layout) noexcept {
     if (const int status = validate_worker_capacity(env); status != 0) return status;
     try {
-        if (const int status = resolve_worker_layout_impl(env, layout, nullptr); status != 0) return status;
+        return resolve_worker_layout_impl(env, layout, nullptr);
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    // Attaching a simulated device changes the calling thread's binding.
-    if (env.sdma_cmo && !(dma_workspace_supported_mask() & kSdmaCmoBit)) return PTO_RUNTIME_ERR_UNSUPPORTED;
-    return 0;
 }
 
 inline int validate_kernel_init_args(

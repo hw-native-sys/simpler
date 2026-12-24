@@ -43,7 +43,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <string_view>
 #include <fcntl.h>
 #include <functional>
 #include <memory>
@@ -281,31 +280,32 @@ extern "C" CommHandle comm_init(int rank, int nranks, void *stream, const char *
     return nullptr;
 }
 
-extern "C" uint32_t dma_workspace_supported_mask(void) {
-    return std::string_view{SIMPLER_PLATFORM_NAME} == "a5sim" ? kSdmaWorkspaceBit | kSdmaCmoBit : kSdmaWorkspaceBit;
-}
+extern "C" uint32_t dma_workspace_supported_mask(void) { return uint32_t{1} << DMA_WORKSPACE_SDMA; }
 
-extern "C" int dma_workspace_provision(
-    uint32_t required_mask, uint64_t *addr_out, int count, void **handle_out, int32_t /*stream_sync_timeout_ms*/
-) {
+extern "C" int dma_workspace_provision(uint32_t required_mask, uint64_t *addr_out, int count, void **handle_out) {
     if (!addr_out || !handle_out || count < 0) return -1;
     for (int i = 0; i < count; ++i)
         addr_out[i] = 0;
     *handle_out = nullptr;
 
-    if (!required_mask) return 0;
-    const bool cmo = (required_mask & kSdmaCmoBit) != 0;
-    const uint32_t supported = dma_workspace_supported_mask();
-    if ((required_mask & ~supported) || !(required_mask & kSdmaWorkspaceBit) || count <= DMA_WORKSPACE_SDMA) return -1;
+    constexpr uint32_t kSdmaBit = uint32_t{1} << DMA_WORKSPACE_SDMA;
+    if ((required_mask & ~kSdmaBit) != 0) {
+        return -1;
+    }
+    if ((required_mask & kSdmaBit) == 0) {
+        return 0;
+    }
+    if (count <= DMA_WORKSPACE_SDMA) return -1;
 
-    // The simulated CMO view needs only a non-null address distinct from the ISA view.
+    // Simulated SDMA operations only consume an opaque workspace address.
     constexpr size_t kSimDmaWorkspaceBytes = 16 * 1024;
-    const size_t prefix = (supported & kSdmaCmoBit) ? kA5SdmaPrefixBytes : 0;
-    auto *storage = static_cast<uint8_t *>(std::calloc(1, prefix + kSimDmaWorkspaceBytes));
-    if (!storage) return -1;
-    if (cmo) *reinterpret_cast<uint64_t *>(storage) = reinterpret_cast<uint64_t>(storage + sizeof(uint64_t));
-    addr_out[DMA_WORKSPACE_SDMA] = reinterpret_cast<uint64_t>(storage + prefix);
-    *handle_out = storage;
+    void *workspace = std::calloc(1, kSimDmaWorkspaceBytes);
+    if (workspace == nullptr) {
+        return -1;
+    }
+
+    addr_out[DMA_WORKSPACE_SDMA] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(workspace));
+    *handle_out = workspace;
     return 0;
 }
 

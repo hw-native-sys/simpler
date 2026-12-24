@@ -103,10 +103,7 @@ Key fields:
   for incompatible task layouts, even when their names differ.
   The harness passes `runtime_env` to `Worker.init(runtime_env=...)`.
   Pytest and the standalone runner group cases by the ring capacities their
-  runtime consumes and the `sdma_cmo` request. For an owned A5 Program Worker,
-  set this boolean to `True` to request [local CCE prefetch](../comm-domain.md#a5-local-l2-prefetch).
-  Those cases use a separate Worker even when their ring capacities match.
-  Omitting the field is equivalent to `False`.
+  runtime consumes.
   The ring fields are `ring_task_window`, `ring_heap`, and `ring_dep_pool`.
   TMR uses all four rings and accepts a scalar broadcast or four values
   per ring field.

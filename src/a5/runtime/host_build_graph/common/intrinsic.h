@@ -39,7 +39,7 @@
  * (AICPU, HOST) where these qualifiers are not needed.
  *
  * Logical task partitions use the (args) accessors. Hardware launch IDs
- * can differ. A5 CMO selects a private queue by physical AIV identity.
+ * can differ. SDMA selects its queue by physical AIV identity.
  * See docs/aicore-kernel-programming.md for the distinction.
  */
 

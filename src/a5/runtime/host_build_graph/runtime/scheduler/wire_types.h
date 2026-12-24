@@ -245,7 +245,7 @@ struct alignas(64) CalendarLaunch {
     uint64_t workspace_bytes;
     uint64_t async_groups_offset;
     uint64_t async_entries_offset;
-    uint64_t sdma_guards_offset;
+    uint64_t reserved;
     uint64_t argument_base_field;
     uint64_t max_sync_blocks[3];
     uint64_t mix_task_count;
@@ -257,6 +257,8 @@ struct alignas(64) CalendarLaunch {
     }
 };
 static_assert(sizeof(CalendarLaunch) == 128);
+static_assert(offsetof(CalendarLaunch, argument_base_field) == 32);
+static_assert(std::is_trivially_copyable_v<CalendarLaunch> && std::is_standard_layout_v<CalendarLaunch>);
 
 struct alignas(128) PercounterControl {
     uint64_t task_count;
@@ -283,8 +285,7 @@ struct alignas(128) PercounterControl {
     // One registration scratch per physical lane. The device binds it to the current START.
     uint64_t async_groups_offset;
     uint64_t async_entries_offset;
-    // One shared GM submission guard per SDMA channel group.
-    uint64_t sdma_guards_offset;
+    uint64_t reserved;
     uint64_t async_completions_offset;
     uint64_t async_completion_capacity;
     uint64_t profiling_level;
@@ -338,6 +339,7 @@ static_assert(
     offsetof(PercounterControl, lane_error) / 128 != offsetof(PercounterControl, async_registered) / 128,
     "the supervisor's error word must not share a line with the counts lanes increment"
 );
+static_assert(offsetof(PercounterControl, async_completions_offset) == 192);
 static_assert(offsetof(PercounterControl, cluster_count) % 128 == 0);
 static_assert(offsetof(PercounterControl, dma_workspace) == PERCOUNTER_CONTROL_DMA_WORKSPACE_OFFSET);
 static_assert(

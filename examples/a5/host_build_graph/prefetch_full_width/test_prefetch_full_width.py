@@ -7,7 +7,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Worker-local CCE SDMA prefetch, including queues above physical AIV 47."""
+"""Native SDMA prefetch on every A5 vector core."""
 
 import ctypes
 from contextlib import contextmanager
@@ -17,16 +17,16 @@ from time import perf_counter_ns
 import numpy as np
 import pytest
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import DataType, RunPreparationRefused, RuntimeEnv, TaskArgs, TensorArgType
+from simpler.task_interface import DataType, RunPreparationRefused, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup.scene_test import compile_chip_callable_spec
 
 HERE = Path(__file__).resolve().parent
 LANES, WIDTH = 72, 16384
-DISABLED, BASELINE, RECORDED, UNRECORDED = range(4)
+BASELINE, PREFETCH = range(2)
 HBG, TMR = "host_build_graph", "tensormap_and_ringbuffer"
-INPUT_DIR = HERE.parents[3] / "build" / "prefetch_cmo"
+INPUT_DIR = HERE.parents[3] / "build" / "prefetch"
 TIMING_SHAPES = ((64, 1), (8, 16))
 
 
@@ -34,14 +34,14 @@ def compile_demo(platform, runtime, *, cache_only):
     signature = [D.IN, D.INOUT, D.INOUT, D.SCALAR, D.SCALAR, D.SCALAR, D.SCALAR]
     spec = {
         "orchestration": {
-            "source": str(HERE / "kernels/orchestration/prefetch_cmo_orch.cpp"),
+            "source": str(HERE / "kernels/orchestration/prefetch_orch.cpp"),
             "function_name": "aicpu_orchestration_entry",
             "signature": signature,
         },
         "incores": [
             {
                 "func_id": 0,
-                "source": str(HERE / "kernels/aiv/kernel_prefetch_cmo_copy.cpp"),
+                "source": str(HERE / "kernels/aiv/kernel_prefetch_copy.cpp"),
                 "core_type": "aiv",
                 "signature": [*signature, D.SCALAR],
             }
@@ -77,20 +77,20 @@ def _prepare_timing(platform):
 
 
 pytestmark = [
-    pytest.mark.platforms(["a5sim", "a5"]),
+    pytest.mark.platforms(["a5"]),
     pytest.mark.device_count(1),
     pytest.mark.precompile(prepare=_prepare),
 ]
 
 
 @contextmanager
-def demo(platform, device, enabled=True, frames=1, tiles=1, runtime=HBG):
-    chip = compile_demo(platform, runtime, cache_only=platform == "a5")
-    source = np.load(_input_path(frames, tiles), mmap_mode="c") if platform == "a5" else _source(frames, tiles)
+def demo(platform, device, frames=1, tiles=1, runtime=HBG):
+    chip = compile_demo(platform, runtime, cache_only=True)
+    source = np.load(_input_path(frames, tiles), mmap_mode="c")
     worker = Worker(level=2, platform=platform, runtime=runtime, device_id=device)
     try:
         handle = worker.register(chip)
-        worker.init(RuntimeEnv(sdma_cmo=True) if enabled else None)
+        worker.init()
         memory = worker.device_memory()
         output = np.empty((LANES, WIDTH), dtype=np.float32)
         report = np.empty((LANES, 16), dtype=np.int64)
@@ -120,14 +120,12 @@ def demo(platform, device, enabled=True, frames=1, tiles=1, runtime=HBG):
             assert np.all(report[:n, 0] == n) and np.all(report[n:] == -1)
             assert np.all(output[n:] == -1)
             np.testing.assert_array_equal(output[:n], source[frame, :n].sum(axis=1) + 8 * tiles)
-            if mode >= RECORDED:
+            assert np.all(report[:n, 8:10] == n)
+            np.testing.assert_array_equal(np.sort(report[:n, 1]), np.arange(n))
+            if mode == PREFETCH:
                 assert np.all(report[:n, 2] > 0)
-            if posts == 1:
-                expected_aivs = int(report[0, 8])
-                assert n == expected_aivs
-                if platform == "a5":
-                    assert np.all(report[:n, 9] == expected_aivs)
-                    np.testing.assert_array_equal(np.sort(report[:n, 1]), np.arange(expected_aivs))
+                assert np.all(report[:n, 10] > 0) and np.unique(report[:n, 10]).size == n
+                np.testing.assert_array_equal(report[:n, 11], report[:n, 1])
             return report[:n].copy(), host_ns
 
         try:
@@ -151,28 +149,19 @@ def _device_aiv_count(device):
 
 
 @pytest.mark.parametrize("runtime", [pytest.param(rt, marks=pytest.mark.runtime(rt)) for rt in (HBG, TMR)])
-def test_cmo(st_platform, st_device_ids, runtime):
+def test_prefetch(st_platform, st_device_ids, runtime):
     device = int(st_device_ids[0])
-    with demo(st_platform, device, enabled=False, runtime=runtime) as run:
-        run(DISABLED)
     with demo(st_platform, device, runtime=runtime) as run:
-        first, _ = run(RECORDED)
-        second, _ = run(RECORDED)
-        if st_platform == "a5":
-            assert len(first) == _device_aiv_count(device)
-            first_ids = dict(first[:, 1:3].tolist())
-            last_ids = dict(second[:, 1:3].tolist())
-            assert set(first_ids) == set(last_ids)
-            assert all(first_ids[lane] == 1 and last_ids[lane] == 2 for lane in first_ids)
-            print("CMO physical AIV records", sorted((lane, first_ids[lane], last_ids[lane]) for lane in first_ids))
-            for mode in (RECORDED, UNRECORDED):
-                report, _ = run(mode, posts=2600)
-                print("CMO wrap", mode, report[0, :8].tolist())
-                assert report[0, 0] == 1
-                lane, event = report[0, 1:3].tolist()
-                # Five automatic markers plus the last explicitly recorded post.
-                assert event - last_ids[lane] == (2600 if mode == RECORDED else 6)
-                last_ids[lane] = event
+        previous = None
+        for posts in (1, 65, 1):
+            report, _ = run(PREFETCH, posts=posts)
+            assert len(report) == _device_aiv_count(device)
+            current = report[np.argsort(report[:, 1])]
+            if previous is not None:
+                np.testing.assert_array_equal(current[:, 10], previous[:, 10])
+                np.testing.assert_array_equal(current[:, 2], previous[:, 2] + posts)
+            print("SDMA prefetch", runtime, posts, current[:, [1, 2, 10]].tolist())
+            previous = current
 
 
 @pytest.mark.runtime(HBG)
@@ -183,30 +172,30 @@ def test_cmo(st_platform, st_device_ids, runtime):
 def test_rejected_run(st_platform, st_device_ids, posts, frame):
     device = int(st_device_ids[0])
     with demo(st_platform, device) as run:
-        run(RECORDED)
+        run(PREFETCH)
         with pytest.raises(RunPreparationRefused, match="code -5 "):
-            run(RECORDED, posts=posts, frame=frame)
+            run(PREFETCH, posts=posts, frame=frame)
     # A new Worker can acquire the same device after the failed run and close.
     with demo(st_platform, device) as run:
-        run(RECORDED)
+        run(PREFETCH)
 
 
 @pytest.mark.runtime(HBG)
 @pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a5"])
 @pytest.mark.precompile(prepare=_prepare_timing)
-def test_cmo_timing(st_platform, st_device_ids):
+def test_prefetch_timing(st_platform, st_device_ids):
     # Each block reduces a contiguous span of 64 KiB tiles. Reverse both
     # the order and frame assignment so both arms see the same inputs.
     for frames, tiles in TIMING_SHAPES:
         with demo(st_platform, int(st_device_ids[0]), frames=frames, tiles=tiles) as run:
             run(BASELINE)
-            run(RECORDED)
+            run(PREFETCH)
             for pair in range(64):
-                modes = (BASELINE, RECORDED) if pair % 2 == 0 else (RECORDED, BASELINE)
+                modes = (BASELINE, PREFETCH) if pair % 2 == 0 else (PREFETCH, BASELINE)
                 for i, mode in enumerate(modes):
                     frame = (2 * pair + i + 1) % frames
                     if (pair // (frames // 2)) % 2:
                         frame = (frame + 2) % frames
                     report, host = run(mode, frame=frame)
-                    print("CMO timing", tiles, pair, mode, host, report[:, 3:8].tolist())
+                    print("Prefetch timing", tiles, pair, mode, host, report[:, 3:8].tolist())

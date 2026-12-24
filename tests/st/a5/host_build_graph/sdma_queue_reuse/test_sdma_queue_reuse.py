@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Two AIV lanes share each HBG cluster queue through 66+2 retained submissions."""
+"""Each AIV owns one HBG SDMA queue across 33 + 33 + 1 retained submissions."""
 
 import json
 import warnings
@@ -169,7 +169,7 @@ class QueueReuseRunner:
             lanes = int(meta[-1, 0])
             assert 0 < lanes <= MAX_LANES and lanes % 2 == 0
             expected = initial_metadata()
-            expected[-1, :4] = torch.tensor([lanes, posts, lanes, lanes])
+            expected[-1, :5] = torch.tensor([lanes, posts, lanes, lanes, lanes])
             received, golden = empty.clone(), empty.clone()
             queues = defaultdict(list)
             for index in range(lanes * posts):
@@ -177,37 +177,32 @@ class QueueReuseRunner:
                 incoming = source[(rank + 1) % self.ranks][start : start + count]
                 received[start : start + count] = incoming
                 golden[start : start + count] = incoming + 7
-                address, post_id, cluster = map(int, meta[index, 1:4])
+                address, post_id, aiv = map(int, meta[index, 1:4])
                 assert address > 0 and address % 8 == 0 and post_id > 0
-                expected[index, :8] = torch.tensor([1, address, post_id, cluster, index // posts, index % posts, 1, 0])
-                queues[address].append((post_id, cluster, index // posts))
+                expected[index, :8] = torch.tensor([1, address, post_id, aiv, index // posts, index % posts, 1, 0])
+                queues[address].append((post_id, aiv, index // posts))
             torch.testing.assert_close(meta, expected, rtol=0, atol=0)
             torch.testing.assert_close(self.outputs[rank], golden, rtol=0, atol=0)
             for name, value in (("source", source[rank]), ("destination", received)):
                 self.worker.copy_from(self.staging[rank][name], domain[rank].buffers[name])
                 torch.testing.assert_close(read(self.staging[rank][name], value), value, rtol=0, atol=0)
-            assert len(queues) == lanes // 2, "each HBG cluster queue must pair its two AIV lanes"
+            assert len(queues) == lanes, "each AIV must have a distinct completion address"
             if self.last[rank] is not None:
-                assert queues.keys() == self.last[rank].keys(), "retained queue record addresses changed"
+                assert len(self.last[rank]) == lanes, "AIV count changed across retained runs"
             current = {}
-            clusters = set()
             for address, rows in queues.items():
-                ids = sorted(row[0] for row in rows)
-                owners = {row[1] for row in rows}
-                blocks = {row[2] for row in rows}
-                assert len(rows) == 2 * posts and len(owners) == 1 and len(blocks) == 2
-                assert ids == list(range(ids[0], ids[0] + 2 * posts)), "post IDs repeat or skip within a shared queue"
+                first, aiv, block = rows[0]
+                assert rows == [(first + i, aiv, block) for i in range(posts)], "queue owner or post order changed"
                 if self.last[rank] is not None:
-                    assert ids[0] == self.last[rank][address] + 1, "post IDs reset across retained runs"
-                current[address] = ids[-1]
-                clusters.update(owners)
-            assert len(clusters) == lanes // 2
+                    assert self.last[rank][aiv] == (address, first - 1), "AIV queue or post ID changed across runs"
+                current[aiv] = (address, rows[-1][0])
+            assert set(current) == set(range(lanes)), "missing physical AIV"
             self.last[rank] = current
             report.append(
                 {
                     "rank": rank,
                     "lanes": lanes,
-                    "posts_per_queue": 2 * posts,
+                    "posts_per_queue": posts,
                     "queues": {str(address): rows for address, rows in queues.items()},
                 }
             )
@@ -216,7 +211,7 @@ class QueueReuseRunner:
                 {
                     "epoch": self.epoch,
                     "ranks": report,
-                    "limits": "66+2 posts per queue; concurrent in-flight count and SDK backpressure are not inferred.",
+                    "limits": "33+33+1 posts per queue do not establish concurrency or SDK backpressure.",
                 },
                 indent=2,
             )
@@ -256,7 +251,8 @@ pytestmark = [
 @l3_case
 def test_two_rank_queue_wrap_and_retention(st_platform, st_device_ids, tmp_path, diagnostics):
     with QueueReuseRunner(st_platform, st_device_ids[:2], tmp_path / "queues", diagnostics) as runner:
-        runner.run(33)
+        runner.run(POSTS_PER_LANE)
+        runner.run(POSTS_PER_LANE)
         runner.run(1)
 
 
@@ -265,5 +261,6 @@ def test_two_rank_queue_wrap_and_retention(st_platform, st_device_ids, tmp_path,
 @l3_case
 def test_four_rank_queue_wrap_and_retention(st_platform, st_device_ids, tmp_path, diagnostics):
     with QueueReuseRunner(st_platform, st_device_ids[:4], tmp_path / "queues", diagnostics) as runner:
-        runner.run(33)
+        runner.run(POSTS_PER_LANE)
+        runner.run(POSTS_PER_LANE)
         runner.run(1)

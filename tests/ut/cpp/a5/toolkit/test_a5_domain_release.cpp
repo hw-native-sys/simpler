@@ -15,7 +15,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -29,16 +28,9 @@
 #include <sys/stat.h>
 #include <system_error>
 #include <thread>
-#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
-#include <acl/acl.h>
-
-#define private public
-#include "a5/platform/onboard/host/sdma_cmo_workspace.h"
-#undef private
-#include "a5/platform/onboard/host/sdma_cmo_workspace.cpp"
 #include "a5/platform/onboard/host/comm_hccl.cpp"
 #include "comm_teardown_error.h"
 #include "host/caller_device_buffers.h"
@@ -88,15 +80,6 @@ extern "C" aclError aclrtUnmapMem(void *) { return injected(1); }
 extern "C" aclError aclrtReleaseMemAddress(void *) { return injected(2); }
 extern "C" aclError aclrtFreePhysical(aclrtDrvMemHandle) { return injected(3); }
 extern "C" aclError aclrtFree(void *) { return injected(4); }
-extern "C" aclError aclrtMemcpy(void *dst, size_t capacity, const void *src, size_t bytes, aclrtMemcpyKind) {
-    if (bytes > capacity) return ACL_ERROR_INVALID_PARAM;
-    std::memcpy(dst, src, bytes);
-    return ACL_SUCCESS;
-}
-extern "C" aclError aclrtDestroyStream(aclrtStream) { return injected(5); }
-extern "C" aclError aclrtSynchronizeStreamWithTimeout(aclrtStream, int32_t timeout_ms) {
-    return injected(timeout_ms) == ACL_SUCCESS ? ACL_SUCCESS : 507018;
-}
 extern "C" HcclResult HcclCommDestroy(HcclComm comm) {
     ++destroyed_comms;
     if (on_hccl_destroy) on_hccl_destroy(comm);
@@ -192,133 +175,6 @@ TEST_F(A5DomainStartup, OtherBarriersKeepFixedInterval) {
     EXPECT_EQ(delays, std::vector<std::chrono::microseconds>(20, 50ms));
 }
 }  // namespace
-
-TEST(A5DomainReleaseHelper, CmoPublishesOnlyDistinctEmptyStarsQueues) {
-    struct Response {
-        sdma_cmo::Header header;
-        sdma_cmo::Channel channels[2];
-    };
-    static_assert(std::is_trivially_copyable_v<Response> && std::is_standard_layout_v<Response>);
-    static_assert(offsetof(Response, channels) == sizeof(sdma_cmo::Header));
-    Response valid{};
-    valid.header.total_queue_num = 2;
-    std::vector<StreamInfo> streams(2);
-    for (uint32_t i = 0; i < 2; ++i) {
-        auto &channel = valid.channels[i];
-        streams[i].sq_id = 10 + i;
-        channel.sq_id = streams[i].sq_id;
-        channel.sq_base = 0x100000 + i * 0x20000;
-        channel.sq_reg_base = 0x400000 + i * 0x1000;
-        channel.sq_depth = 2048;
-    }
-    auto ready = valid;
-    ASSERT_TRUE(publish(&ready, streams));
-    EXPECT_EQ(ready.header.magic, sdma_cmo::kMagic);
-    EXPECT_EQ(ready.header.version, sdma_cmo::kVersion);
-    EXPECT_EQ(ready.header.channel_count, 2U);
-    EXPECT_EQ(std::memcmp(ready.channels, valid.channels, sizeof(valid.channels)), 0);
-
-    auto reject = [&](const char *reason, Response response) {
-        SCOPED_TRACE(reason);
-        const auto original = response;
-        EXPECT_FALSE(publish(&response, streams));
-        EXPECT_EQ(std::memcmp(&response, &original, sizeof(response)), 0);
-    };
-    auto bad = valid;
-    bad.header.total_queue_num = 1;
-    reject("queue count", bad);
-    bad = valid;
-    bad.channels[1].sq_id = 12;
-    reject("stream and queue mismatch", bad);
-    bad = valid;
-    bad.channels[1].sq_head = 1;
-    reject("nonzero head", bad);
-    bad = valid;
-    bad.channels[1].sq_tail = 1;
-    reject("nonzero tail", bad);
-    bad = valid;
-    bad.channels[1].sq_base = bad.channels[0].sq_base;
-    reject("shared queue storage", bad);
-    bad = valid;
-    bad.channels[1].sq_reg_base = bad.channels[0].sq_reg_base;
-    reject("shared doorbell", bad);
-    bad = valid;
-    streams[1].sq_id = streams[0].sq_id;
-    bad.channels[1].sq_id = streams[1].sq_id;
-    reject("duplicate queue ID matching both descriptors", bad);
-}
-
-TEST(A5DomainReleaseHelper, CmoQueryUsesWorkerTimeoutAndRetainsUnconfirmedResources) {
-    for (int32_t budget : {6000, 50000, 75000}) {
-        SdmaCmoWorkspaceManager cmo;
-        int query = 0;
-        cmo.query_ = &query;
-        cmo.reclamation_unconfirmed_ = true;
-        calls.clear();
-        fail_call = 1;
-        EXPECT_EQ(cmo.synchronize_query(budget), 507018);
-        fail_call = -1;
-        EXPECT_FALSE(cmo.finalize());
-        EXPECT_EQ(calls, (std::vector<int>{budget}));
-    }
-}
-
-TEST(A5DomainReleaseHelper, CmoConfirmedResetDiscardsOnlyHostState) {
-    int backing = 0;
-    int stream = 0;
-    auto *owner = new A5SdmaOwner;
-    owner->cmo.streams_.push_back(&stream);
-    owner->cmo.storage_ = &backing;
-    owner->cmo.reclamation_unconfirmed_ = true;
-    calls.clear();
-    dma_workspace_abandon_after_reset(owner);
-    EXPECT_TRUE(calls.empty());
-}
-
-TEST(A5DomainReleaseHelper, CmoFailureDoesNotRetryDeviceTeardown) {
-    for (int failure : {1, 2, 3}) {
-        auto *owner = new A5SdmaOwner;
-        int storage = 0;
-        int query = 0;
-        int stream = 0;
-        owner->cmo.storage_ = &storage;
-        owner->cmo.query_ = &query;
-        owner->cmo.streams_.push_back(&stream);
-        calls.clear();
-        fail_call = failure;
-        ASSERT_EQ(dma_workspace_release(owner), COMM_RECLAMATION_UNCONFIRMED);
-        EXPECT_EQ(owner->cmo.storage_, &storage);
-        EXPECT_EQ(calls.size(), static_cast<size_t>(failure));
-        fail_call = -1;
-        const int again = dma_workspace_release(owner);
-        EXPECT_EQ(again, COMM_RECLAMATION_UNCONFIRMED);
-        EXPECT_EQ(calls.size(), static_cast<size_t>(failure));
-        if (again != 0) delete owner;
-    }
-}
-
-TEST(A5DomainReleaseHelper, CmoFinalizeClearsQueuesAndDoesNotRepeatDeviceCalls) {
-    sdma_workspace_onboard::SdmaWorkspaceOwner isa;
-    A5SdmaOwner owner;
-    owner.isa = &isa;
-    int stream = 0;
-    int storage = 0;
-    int query = 0;
-    owner.cmo.streams_.push_back(&stream);
-    owner.cmo.storage_ = &storage;
-    owner.cmo.workspace_ = &storage;
-    owner.cmo.query_ = &query;
-    EXPECT_EQ(dma_workspace_channel_count(&owner), pto::comm::sdma::kSdmaMaxChannelGroups + 1U);
-    calls.clear();
-    fail_call = -1;
-    ASSERT_TRUE(owner.cmo.finalize());
-    EXPECT_FALSE(owner.cmo.reclamation_unconfirmed());
-    EXPECT_EQ(owner.cmo.address(), 0U);
-    EXPECT_EQ(owner.cmo.channel_count(), 0U);
-    EXPECT_EQ(calls, (std::vector<int>{5, 5, 4}));
-    EXPECT_TRUE(owner.cmo.finalize());
-    EXPECT_EQ(calls, (std::vector<int>{5, 5, 4}));
-}
 
 TEST(A5DomainReleaseHelper, AllocationQueryIncludesMappedHostPeerDeviceAddress) {
     CommHandle_ handle{};

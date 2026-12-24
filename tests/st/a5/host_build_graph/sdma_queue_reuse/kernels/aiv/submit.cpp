@@ -31,6 +31,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
         header[0] = lanes;
         header[1] = posts;
         header[2] = get_block_num(args);
+        header[4] = get_block_num() * get_subblockdim();
         sdma_reuse::flush(header);
     }
     auto *source = sdma_reuse::data<float>(args[0]);
@@ -64,7 +65,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
         row[0] = 1;
         row[1] = entry.addr;
         row[2] = entry.backend_cookie;
-        row[3] = get_block_idx();
+        row[3] = get_block_idx() * get_subblockdim() + get_subblockid();
         row[4] = lane;
         row[5] = i;
         sdma_reuse::flush(row);

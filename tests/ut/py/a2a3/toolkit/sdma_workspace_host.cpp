@@ -105,8 +105,7 @@ int main(int argc, char **argv) {
             uint64_t addresses[DMA_WORKSPACE_KIND_COUNT]{};
             void *handle = nullptr;
             assert(
-                dma_workspace_provision(1U << DMA_WORKSPACE_SDMA, addresses, DMA_WORKSPACE_KIND_COUNT, &handle, 6000) ==
-                0
+                dma_workspace_provision(1U << DMA_WORKSPACE_SDMA, addresses, DMA_WORKSPACE_KIND_COUNT, &handle) == 0
             );
             auto *manager = Manager::last;
             auto *allocation = reinterpret_cast<void *>(addresses[DMA_WORKSPACE_SDMA]);
@@ -125,9 +124,7 @@ int main(int argc, char **argv) {
         fail_free = true;
         uint64_t addresses[DMA_WORKSPACE_KIND_COUNT]{};
         void *handle = nullptr;
-        assert(
-            dma_workspace_provision(1U << DMA_WORKSPACE_SDMA, addresses, DMA_WORKSPACE_KIND_COUNT, &handle, 6000) != 0
-        );
+        assert(dma_workspace_provision(1U << DMA_WORKSPACE_SDMA, addresses, DMA_WORKSPACE_KIND_COUNT, &handle) != 0);
         assert(handle != nullptr);
         assert(live_streams == 1 && destructions == 0);
         assert(buffers.size() == 1 && addresses[DMA_WORKSPACE_SDMA] == 0);
@@ -145,9 +142,7 @@ int main(int argc, char **argv) {
     if (scenario == "release_free_failure") {
         uint64_t addresses[DMA_WORKSPACE_KIND_COUNT]{};
         void *handle = nullptr;
-        assert(
-            dma_workspace_provision(1U << DMA_WORKSPACE_SDMA, addresses, DMA_WORKSPACE_KIND_COUNT, &handle, 6000) == 0
-        );
+        assert(dma_workspace_provision(1U << DMA_WORKSPACE_SDMA, addresses, DMA_WORKSPACE_KIND_COUNT, &handle) == 0);
         fail_free = true;
         assert(dma_workspace_release(handle) == COMM_RECLAMATION_UNCONFIRMED);
         auto *owner = static_cast<SdmaWorkspaceOwner *>(handle);
@@ -179,8 +174,7 @@ int main(int argc, char **argv) {
         for (auto &address : addresses)
             address = UINT64_MAX;
         void *handle = reinterpret_cast<void *>(1);
-        const int rc =
-            dma_workspace_provision(1U << DMA_WORKSPACE_SDMA, addresses, DMA_WORKSPACE_KIND_COUNT, &handle, 6000);
+        const int rc = dma_workspace_provision(1U << DMA_WORKSPACE_SDMA, addresses, DMA_WORKSPACE_KIND_COUNT, &handle);
         assert(allocations == (initialized ? attempt + 1 : 0));
         assert(initializations == (initialized ? attempt + 1 : 0));
         if (success) {

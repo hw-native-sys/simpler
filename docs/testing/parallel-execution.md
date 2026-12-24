@@ -6,7 +6,7 @@
 
 Tests are dispatched through a **test dispatcher** (`conftest.py::_dispatch_test_phases` and `scene_test.py::_dispatch_test_phases_standalone`) that pipelines work along two complementary axes:
 
-1. **Resource reuse** — the L2 pool reuses a worker when the runtime, device and [startup settings](writing-tests.md#new-scene-test) match. These settings include the ring capacities the runtime consumes and the `sdma_cmo` request. Omitted and false requests share a group.
+1. **Resource reuse** — the L2 pool reuses a worker when the runtime, device and [startup settings](writing-tests.md#new-scene-test) match. These settings include the ring capacities the runtime consumes.
 2. **Parallelism** — when `--device` names more than one id, independent work is spread across subprocesses so N devices do N-way work.
 
 Pytest follows the hierarchy below. Standalone (`python test_*.py`) uses the

@@ -48,7 +48,6 @@ struct PercounterLayout {
     uint64_t control_offset;
     uint64_t sinks_offset;
     uint64_t counters_offset;
-    uint64_t sdma_guards_offset;
     uint64_t async_groups_offset;
     uint64_t async_entries_offset;
     uint64_t async_completions_offset;
@@ -176,7 +175,6 @@ inline bool plan_layout(
 #define PERCOUNTER_RESERVE(count, type, field) reserve((count), sizeof(type), alignof(type), next.field)
     if (!PERCOUNTER_RESERVE(1, PercounterControl, control_offset) ||
         !PERCOUNTER_RESERVE(graph.invocation_count == 0 ? table_task_count : 0, uint64_t, sinks_offset) ||
-        !PERCOUNTER_RESERVE(cluster_count, pto2::resident::AsyncSdmaSubmissionGuard, sdma_guards_offset) ||
         (graph.invocation_count != 0 &&
          (!PERCOUNTER_RESERVE(graph.invocation_count, PercounterGraphInvocation, graph_invocations_offset) ||
           !scheduler_layout_reserve(
@@ -690,7 +688,6 @@ inline bool build_tables(
     control->table_task_count = layout.table_task_count;
     control->sinks_offset = layout.sinks_offset;
     control->counters_offset = layout.counters_offset;
-    control->sdma_guards_offset = layout.sdma_guards_offset;
     control->mix_task_count = layout.mix_task_count;
     control->requires_mix_init = layout.requires_mix_init;
     control->graph_invocation_count = layout.graph_invocation_count;

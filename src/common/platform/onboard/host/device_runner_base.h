@@ -1065,7 +1065,7 @@ public:
      *
      * @return 0 on success, error code on failure.
      */
-    int ensure_device_initialized(bool sdma_cmo = false);
+    int ensure_device_initialized();
 
     /**
      * Print handshake results from device. Reads the per-core
@@ -2249,11 +2249,11 @@ protected:
     /**
      * Program-mode initialization: attach the calling thread, create persistent
      * streams, query core limits, register the AICPU runtime, provision DMA,
-     * complete AICPU initialization, then warm DMA. Executor and dispatcher
-     * binaries must be installed first. The initial sdma_cmo request selects
-     * the private queues. Subsequent calls reuse the provisioned workspaces.
+     * complete AICPU initialization, then warm DMA. Resources are reused on
+     * subsequent calls. Executor and dispatcher binaries must
+     * already be installed on the runner.
      */
-    int initialize_program_device(bool sdma_cmo);
+    int initialize_program_device();
 
     /**
      * Kernel-mode validation: require dispatch admission, AICPU registration
@@ -2400,9 +2400,9 @@ protected:
      * Provision supported Worker workspaces once before AICPU init.
      * finalize_common() releases the owner on normal close.
      *
-     * @return 0 on success, nonzero on failure.
+     * @return 0 on success, nonzero on provisioning or channel query failure.
      */
-    int ensure_dma_workspace_provisioned(bool sdma_cmo);
+    int ensure_dma_workspace_provisioned();
 
     /**
      * Walk the SDMA control path once after AICPU initialization publishes
@@ -3005,6 +3005,7 @@ protected:
     // A5 HBG publishes them in PercounterControl. TMR and A2/A3 HBG use
     // each core's GlobalContext. Unprovisioned slots stay zero.
     uint64_t dma_workspace_addr_[DMA_WORKSPACE_KIND_COUNT]{};
+    uint32_t sdma_channel_count_{0};
     // The optional warmup ELF is released after the first successful warmup.
     bool sdma_warmed_{false};
     std::vector<uint8_t> sdma_warmup_binary_;

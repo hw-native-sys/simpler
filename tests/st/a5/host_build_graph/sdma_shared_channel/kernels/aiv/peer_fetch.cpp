@@ -12,6 +12,7 @@
 #include <pto/pto-inst.hpp>
 
 #include "backend/sdma/sdma_completion_kernel.h"
+#include "intrinsic.h"
 #include "platform_comm/comm_context.h"
 #include "tensor.h"
 #include "common/platform_config.h"
@@ -52,7 +53,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     Scratch scratch;
     pto::TASSIGN(scratch, 0);
     auto *workspace = reinterpret_cast<__gm__ uint8_t *>(comm_workspace<CommWorkspaceKind::SDMA>(*comm).addr);
-    publish_stamp(stamps + lane * 16 + 1, get_block_idx());
+    publish_stamp(stamps + lane * 16 + 1, get_block_idx() * get_subblockdim() + get_subblockid());
     for (uint32_t iteration = 0; iteration < 16; ++iteration) {
         publish_stamp(stamps + lane * 16, iteration + 1);
         const uint64_t start = get_sys_cnt();
@@ -62,9 +63,34 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
                 return;
             }
         }
+        if (iteration == 0 && lane == 1) {
+            // The local prefetch drains before this AIV hands its queue to a fresh GET session.
+            Data local(local_input, Shape(1, 1, 1, 1, count), Stride(count, count, count, count, 1));
+            pto::PrefetchAsyncContext prefetch(get_dma_workspace(args, DMA_WORKSPACE_SDMA));
+            const auto event = pto::TPREFETCH_ASYNC(local, prefetch);
+            const auto &session = prefetch.session;
+            if (!event.valid() || !event.Wait(session) || event.CompletionRecordCount(session) != 1) {
+                // A bounded Wait can expire while the source is still in use.
+                if (event.valid()) {
+                    while (!event.Test(session)) {}
+                }
+                pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+                return;
+            }
+            const auto record = event.CompletionRecordAt(session, 0);
+            publish_stamp(stamps + lane * 16 + 3, reinterpret_cast<uint64_t>(record.addr));
+            publish_stamp(stamps + lane * 16 + 4, record.expected);
+        }
         if (!send_request_entry(ctx, SdmaTget(target, source, scratch, workspace))) return;
         const uint32_t registered = *ctx.completion_count;
-        publish_stamp(stamps + 32 + iteration * 32 + lane * 16, ctx.completion_entries[registered - 1].backend_cookie);
+        if (registered != iteration + 1) {
+            pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+            return;
+        }
+        const auto &entry = ctx.completion_entries[iteration];
+        auto *row = stamps + 32 + iteration * 32 + lane * 16;
+        publish_stamp(row, entry.backend_cookie);
+        publish_stamp(row + 1, entry.addr);
         publish_stamp(stamps + lane * 16 + 2, registered);
     }
 }

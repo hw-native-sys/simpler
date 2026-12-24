@@ -15,7 +15,7 @@
 #include "lane_loop.h"
 #include "kernel_error_api.h"
 #include "aicpu/urma_shutdown_drain.h"
-#include "backend/sdma/sdma_submission_guard.h"
+#include "async_condition_writer.h"
 #include "calendar_cache.h"
 #include "calendar_plan.h"
 #include "calendar_test_builder.h"
@@ -257,12 +257,12 @@ TEST(GraphCalendarCache, BoundedLruMapRollsBackListNodeOnIndexAllocationFailure)
     EXPECT_EQ(*map.find(2), 20);
 }
 
-TEST(CalendarSdma, SharesOneFreshGuardPerChannelGroupAcrossLanes) {
+TEST(CalendarSdma, SiblingLanesRegisterIndependentPostRecordsAndRetainFirstError) {
     using namespace pto2::resident;
     constexpr uint32_t cluster_count = 2;
     PercounterLayout layout{};
     ASSERT_TRUE(plan_layout(0, 0, &layout, cluster_count));
-    ASSERT_LE(layout.sdma_guards_offset + cluster_count * sizeof(AsyncSdmaSubmissionGuard), layout.upload_size);
+    EXPECT_EQ(layout.upload_size, sizeof(PercounterControl));
     std::vector<uint8_t> storage(layout.total_size + alignof(PercounterControl) - 1, 0xff);
     void *image = storage.data();
     auto storage_size = storage.size();
@@ -271,29 +271,33 @@ TEST(CalendarSdma, SharesOneFreshGuardPerChannelGroupAcrossLanes) {
     auto *control = region_at<PercounterControl>(image, layout.control_offset);
     control->cluster_count = cluster_count;
     const auto init_lane = [&](uint32_t lane) {
-        const auto binding = percounter_prepare_lane_binding(control, lane, cluster_count, 0);
+        const auto binding = percounter_prepare_lane_binding(control, lane, 0);
         return AsyncWriter{
             static_cast<uint8_t *>(image), layout.total_size, binding.generation, binding.group_offset, lane
         };
     };
     const auto v0 = init_lane(2);
     const auto v1 = init_lane(3);
-    auto *first = sdma_submission_guard(v0, 0);
-    auto *second = sdma_submission_guard(v1, 1);
-    ASSERT_NE(first, nullptr);
-    ASSERT_NE(second, nullptr);
-    EXPECT_NE(first, second);
-    auto *shared = sdma_submission_guard(v1, 0);
-    ASSERT_EQ(first, shared);
-    EXPECT_EQ(sdma_try_acquire(*first), SdmaGuardResult::ACQUIRED);
-    EXPECT_EQ(sdma_try_acquire(*shared), SdmaGuardResult::BUSY);
-    EXPECT_EQ(sdma_try_acquire(*second), SdmaGuardResult::ACQUIRED);
-    EXPECT_TRUE(sdma_release(*first, false));
-    EXPECT_TRUE(sdma_release(*second, true));
-    EXPECT_EQ(sdma_try_acquire(*first), SdmaGuardResult::FAILED);
-    EXPECT_FALSE(sdma_submission_guard(v0, cluster_count));
-    EXPECT_TRUE(build_tables({}, layout, image, {}, {}));
-    EXPECT_EQ(sdma_try_acquire(*first), SdmaGuardResult::ACQUIRED);
+    uint64_t done[2]{};
+    const auto post = [&](uint32_t lane, uint64_t id) {
+        return CompletionToken{
+            reinterpret_cast<uint64_t>(&done[lane]), 0, COMPLETION_ENGINE_SDMA, COMPLETION_TYPE_SDMA_EVENT_RECORD, id
+        };
+    };
+    ASSERT_TRUE(register_completion_condition(v0, post(0, 1)));
+    EXPECT_FALSE(register_completion_condition(v0, post(0, 0)));
+    EXPECT_FALSE(register_completion_condition(v0, post(0, 2)));
+    ASSERT_TRUE(register_completion_condition(v1, post(1, 1)));
+    EXPECT_FALSE(seal_conditions(v0));
+    EXPECT_TRUE(seal_conditions(v1));
+    const auto *first = region_at<AsyncGroupData>(image, v0.group_offset);
+    const auto *second = region_at<AsyncGroupData>(image, v1.group_offset);
+    EXPECT_EQ(first->error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(second->error_code, SIMPLER_ERROR_NONE);
+    EXPECT_EQ(first->count, 1U);
+    EXPECT_EQ(second->count, 1U);
+    EXPECT_EQ(region_at<DeferredCompletionEntry>(image, first->entries_offset)->addr, post(0, 1).addr);
+    EXPECT_EQ(region_at<DeferredCompletionEntry>(image, second->entries_offset)->addr, post(1, 1).addr);
 }
 
 TEST(CalendarAsync, ReplayRebindsRetainedScratchAcrossStartWrapAndFailedRegistration) {
@@ -310,7 +314,7 @@ TEST(CalendarAsync, ReplayRebindsRetainedScratchAcrossStartWrapAndFailedRegistra
     const auto replay = [&](uint32_t previous) {
         // Replay the same control prefix over the retained lane scratch and SSBUF.
         image.control = captured;
-        const auto binding = percounter_prepare_lane_binding(&image.control, 0, 1, previous);
+        const auto binding = percounter_prepare_lane_binding(&image.control, 0, previous);
         LaneConfig cfg{};
         percounter_prepare_lane_context(cfg, &image.control, 0, binding, {0, 0}, 1, PLATFORM_AIV_CORES_PER_BLOCKDIM);
         const auto &global = cfg.lane_context->global;
@@ -1403,7 +1407,7 @@ TEST_F(CalendarDeferTest, KernelValidationStopsTheLaneBeforeCompletionAndTheCons
             run.control.task_count = 2;
             run.control.async_groups_offset = offsetof(Run, group);
             run.control.async_entries_offset = offsetof(Run, entries);
-            const auto binding = percounter_prepare_lane_binding(&run.control, 0, 1, 0);
+            const auto binding = percounter_prepare_lane_binding(&run.control, 0, 0);
             percounter_prepare_lane_context(
                 producer, &run.control, 0, binding, {0, 0}, 1, PLATFORM_AIV_CORES_PER_BLOCKDIM
             );
@@ -2148,9 +2152,8 @@ TEST_F(CalendarDeferTest, SharedPredicateGraphInstancesIsolateAndReplaySnapshot)
         threads.reserve(kWorkers);
         for (uint32_t w = 0; w < kWorkers; ++w) {
             threads.emplace_back([&, w] {
-                const auto binding = percounter_prepare_lane_binding(
-                    &tables.control, static_cast<int>(w), kClusters, previous_lifecycle
-                );
+                const auto binding =
+                    percounter_prepare_lane_binding(&tables.control, static_cast<int>(w), previous_lifecycle);
                 LaneConfig cfg = producer;
                 cfg.control = &tables.control;
                 cfg.counters = binding.counters;
@@ -2189,7 +2192,7 @@ TEST_F(CalendarDeferTest, SharedPredicateGraphInstancesIsolateAndReplaySnapshot)
     // Verify percounter_prepare_lane_context wires binding.generation into cfg.run_generation.
     {
         const uint32_t prev = (AICORE_LIFECYCLE_GENERATION_MASK - 2U) | AICORE_LIFECYCLE_EXIT_BIT;
-        const auto binding = percounter_prepare_lane_binding(&tables.control, 0, kClusters, prev);
+        const auto binding = percounter_prepare_lane_binding(&tables.control, 0, prev);
         LaneConfig bound_cfg{};
         percounter_prepare_lane_context(
             bound_cfg, &tables.control, 0, binding, {0, 0}, kClusters, PLATFORM_AIV_CORES_PER_BLOCKDIM

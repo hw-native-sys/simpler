@@ -1152,17 +1152,12 @@ static int domain_alloc_via_ipc(
 
 extern "C" uint32_t dma_workspace_supported_mask(void) { return uint32_t{1} << DMA_WORKSPACE_SDMA; }
 
-extern "C" uint32_t dma_workspace_channel_count(const void *) {
-    // kSdmaMaxChannelGroups, not the device-side kSdmaMaxChannel: the two are the
-    // same 48 (PTO static_asserts kPostMaxQueues == kSdmaMaxChannelGroups) but
-    // only this one comes in through the host-safe workspace-manager header, and
-    // it is what SdmaWorkspaceManager::Init actually creates streams for.
-    return pto::comm::sdma::kSdmaMaxChannelGroups;
+extern "C" int dma_workspace_channel_count(uint64_t, uint32_t *count) {
+    *count = pto::comm::sdma::kSdmaMaxChannelGroups;
+    return 0;
 }
 
-extern "C" int dma_workspace_provision(
-    uint32_t required_mask, uint64_t *addr_out, int count, void **handle_out, int32_t /*stream_sync_timeout_ms*/
-) {
+extern "C" int dma_workspace_provision(uint32_t required_mask, uint64_t *addr_out, int count, void **handle_out) {
     return sdma_workspace_onboard::provision(required_mask, addr_out, count, handle_out);
 }
 

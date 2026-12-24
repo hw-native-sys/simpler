@@ -2027,9 +2027,8 @@ class ChipWorker:
             log_level: Threshold (10=DEBUG, 20=INFO, 25=TIMING, 30=WARN,
                 40=ERROR, 60=NUL). Defaults to a snapshot of the simpler
                 logger via `_log.get_current_config()`.
-            runtime_env: Ring capacities and the A5 CMO request are copied at
-                initialization. An owned A5 Program worker creates requested
-                CMO queues at that point. Borrowed contexts reject the request.
+            runtime_env: Runtime capacities copied at initialization. The worker
+                provisions storage as needed within the declared capacities.
             workspace_budget_bytes: Finite byte budget for this context's
                 workspace regions — the per-slot retained temporary buffer and
                 the three pooled arena regions. 0 (the default) enforces no

@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Paired AIV submitters must preserve unique SDMA posts and every deferred condition."""
+"""Paired AIVs use independent queues for local prefetch and deferred peer GETs."""
 
 import pytest
 import torch
@@ -108,11 +108,20 @@ class _PeerFetchBase(SceneTestCase):
         for rank in range(params["ranks"]):
             stamps = getattr(test_args, f"stamps_{rank}")
             assert int(stamps[0]) == 16 and int(stamps[16]) == 16, stamps[:32].tolist()
-            assert int(stamps[1]) == int(stamps[17]), "The two AIVs did not select the same SDK channel group"
+            aivs = [int(stamps[1]), int(stamps[17])]
+            assert aivs[0] % 2 == 0 and aivs[1] == aivs[0] + 1, f"expected both AIVs of one cluster: {aivs}"
             assert int(stamps[2]) == 16 and int(stamps[18]) == 16, f"lost registration count: {stamps[:32].tolist()}"
-            ids = [int(stamps[32 + iteration * 32 + lane * 16]) for iteration in range(16) for lane in range(2)]
-            print("SDMA_PAIRED_POST_IDS", rank, ids, flush=True)
-            assert sorted(ids) == list(range(1, 33)), f"rank {rank}: duplicate/lost SDMA post IDs: {ids}"
+            prefetch_addr, prefetch_id = map(int, stamps[19:21])
+            assert prefetch_addr > 0 and prefetch_id > 0
+            records = stamps[32 : 32 + 16 * 32].reshape(16, 2, 16)
+            addresses = records[0, :, 1].tolist()
+            assert addresses[0] > 0 and addresses[0] != addresses[1] == prefetch_addr
+            for lane in range(2):
+                assert records[:, lane, 1].tolist() == [addresses[lane]] * 16
+                ids = records[:, lane, 0].tolist()
+                first = prefetch_id + 1 if lane else ids[0]
+                assert first > 0 and ids == list(range(first, first + 16)), f"rank {rank}, AIV {aivs[lane]}: {ids}"
+                print("SDMA_PAIRED_POST_IDS", rank, aivs[lane], addresses[lane], ids, flush=True)
 
 
 def cases(ranks):

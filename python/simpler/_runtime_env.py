@@ -52,11 +52,10 @@ class RuntimeEnvFields:
     ring_task_window: tuple[int, ...]
     ring_heap: tuple[int, ...]
     ring_dep_pool: tuple[int, ...]
-    sdma_cmo: bool = False
 
     @classmethod
     def from_env(cls, env: RuntimeEnv) -> RuntimeEnvFields:
-        return cls(tuple(env.ring_task_window), tuple(env.ring_heap), tuple(env.ring_dep_pool), env.sdma_cmo)
+        return cls(tuple(env.ring_task_window), tuple(env.ring_heap), tuple(env.ring_dep_pool))
 
 
 def pack_runtime_env(env: RuntimeEnv | None) -> dict | None:

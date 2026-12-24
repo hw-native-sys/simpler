@@ -36,7 +36,8 @@ else()
 endif()
 set(ASCEND_ARCH_HOME "${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux")
 
-# Domains borrow the Worker SDMA workspace. Local CMO queues stay private to the Worker.
+# Owned Program Workers provision SDMA at startup. Domains borrow the
+# Worker workspace only when they request SDMA.
 
 # Pin-resolved checkout path is passed by RuntimeBuilder as -DPTO_ISA_ROOT=
 # (#1403). Do not read $ENV{PTO_ISA_ROOT} — ambient exports are not the pin.
@@ -85,7 +86,6 @@ list(APPEND HOST_RUNTIME_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/platform/shared/host/args_dump_retained_runs.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/platform/shared/host/scope_stats_retained_runs.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/comm_hccl.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/sdma_cmo_workspace.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host_ddr_mapping.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ccu_domain_registration_hcomm.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/ccu_domain_backend_hcomm.cpp"

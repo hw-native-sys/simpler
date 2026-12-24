@@ -51,14 +51,14 @@
 
 inline constexpr int RUNTIME_ENV_RING_COUNT = 4;
 inline constexpr int RUNTIME_ENV_FIELD_GROUPS = 3;  // ring_task_window, ring_heap, ring_dep_pool
-inline constexpr int RUNTIME_ENV_UINT64_FIELD_COUNT = RUNTIME_ENV_FIELD_GROUPS * RUNTIME_ENV_RING_COUNT + 1;
+inline constexpr int RUNTIME_ENV_UINT64_FIELD_COUNT = RUNTIME_ENV_FIELD_GROUPS * RUNTIME_ENV_RING_COUNT;
 
 #pragma pack(push, 1)
 // Worker ring capacities are copied at initialization. The platform determines the active AICPU threads.
 // TMR consumes all rings. A2/A3 and A5 HBG use ring_task_window[0] and ring_heap[0];
 // ring_heap[0] sets the context heap capacity (0 = 256 MiB). WSE uses only ring_task_window[0].
 //
-// Each ring capacity is a per-scope-depth-ring array (index 0..3). A 0 entry is
+// Each resource is a per-scope-depth-ring array (index 0..3). A 0 entry is
 // unset and falls through to the next precedence tier: per-ring entry >
 // compile-time default. ring_heap is bytes per ring.
 // The Python/scene-test layer accepts a scalar and broadcasts it to every ring
@@ -68,11 +68,9 @@ struct alignas(uint64_t) RuntimeEnv {
     uint64_t ring_task_window[RUNTIME_ENV_RING_COUNT] = {};
     uint64_t ring_heap[RUNTIME_ENV_RING_COUNT] = {};
     uint64_t ring_dep_pool[RUNTIME_ENV_RING_COUNT] = {};
-    uint64_t sdma_cmo = 0;  // Request full-width local CMO queues on an owned A5 Program Worker.
 
-    // The raw startup request must be valid even on platforms that do not support CMO.
+    // Throws if a ring sizing override violates the ring buffer's constraints.
     void validate() const {
-        if (sdma_cmo > 1) throw std::invalid_argument("RuntimeEnv: sdma_cmo must be 0 or 1");
         auto pow2 = [](uint64_t v) {
             return (v & (v - 1)) == 0;
         };
