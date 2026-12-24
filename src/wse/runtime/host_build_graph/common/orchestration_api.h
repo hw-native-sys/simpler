@@ -20,6 +20,27 @@ rt_submit_wse_task(int32_t kernel_id, const CoreTaskArgs &args, const WseLaunchS
     if (ctx->ops->is_fatal(ctx)) return {};
     return static_cast<const WseOrchOps *>(ctx->ops)->submit_wse(ctx, kernel_id, args, launch);
 }
+// Only the number of external tensors belongs to the orchestration. The Host
+// binds all deployment-owned storage operands in one pass, independently of Core order.
+static inline void rt_wse_bind_sram(int32_t external_tensors) {
+    auto *ctx = current_orch_context();
+    if (!ctx->ops->is_fatal(ctx)) static_cast<const WseOrchOps *>(ctx->ops)->bind_sram(ctx, external_tensors);
+}
+
+// Views derived from the returned logical root retain its identity until binding.
+static inline simpler::hbg::Tensor rt_wse_tensor(uint32_t core, const TensorCreateInfo &info) {
+    auto *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return {};
+    return static_cast<const WseOrchOps *>(ctx->ops)->tensor(ctx, core, info);
+}
+
+// One input and one destination view, plus optional control dependencies.
+static inline TaskOutputTensors rt_submit_wse_comm_task(const CoreTaskArgs &args, const WseCommSpec &spec = {}) {
+    auto *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return {};
+    return static_cast<const WseOrchOps *>(ctx->ops)->submit_comm(ctx, args, spec);
+}
+
 // Resolve a contiguous GM range in the address space of the Device executing this orchestration.
 static inline simpler::hbg::Tensor
 rt_global_tensor(uint32_t domain_id, uint64_t byte_offset, const uint32_t *shape, uint32_t ndims, DataType dtype) {

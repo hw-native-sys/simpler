@@ -15,6 +15,8 @@ import sys
 from pathlib import Path
 
 import pytest
+from simpler import Worker
+from simpler.task_interface import ChipCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
@@ -150,6 +152,52 @@ def test_prebuilt_target_admission(arch, admission_artifacts):
         [0, marker_after_registration],
         [0, marker_after_registration],
     ]
+
+
+@pytest.mark.device_count(1)
+def test_wse_orchestration_abi(st_platform, st_device_ids, tmp_path, capfd, drain_host_log):
+    compiler = KernelCompiler(st_platform)
+    source = tmp_path / "probe.cpp"
+    source.write_text(
+        '#include "orchestration_api.h"\n'
+        'extern "C" unsigned common_size() { return sizeof(OrchOps); }\n'
+        'extern "C" unsigned wse_size() { return sizeof(WseOrchOps); }\n'
+        'extern "C" void probe(const ChipTaskArgs &) {}\n'
+    )
+    binary = compiler.compile_orchestration("host_build_graph", str(source))
+    shared = tmp_path / "probe.so"
+    shared.write_bytes(binary)
+    library = ctypes.CDLL(str(shared))
+    check = library.framework_check_wse_orch_abi
+    check.argtypes = [ctypes.c_uint32] * 2
+    check.restype = ctypes.c_bool
+    size = library.wse_size()
+    assert check(2, size)
+    assert not check(1, size)
+    assert not check(2, size - 1)
+
+    # A library can implement the common table exactly and still lack WSE callbacks.
+    source.write_text(
+        'extern "C" void probe(const void *) {}\n'
+        'extern "C" void framework_bind_orch_context(void *) {}\n'
+        'extern "C" void framework_finish_orch() {}\n'
+        'extern "C" int simpler_host_log_bind_state(void *) { return 0; }\n'
+        'extern "C" bool framework_check_orch_abi(unsigned v, unsigned n, unsigned caps) {\n'
+        f"    return v == 2 && n == {library.common_size()} && caps == 0;\n"
+        "}\n"
+    )
+    stale = tmp_path / "common_only.so"
+    subprocess.run([compiler.host_gxx.cxx_path, "-shared", "-fPIC", str(source), "-o", str(stale)], check=True)
+
+    def chip(image):
+        return ChipCallable.build(signature=[], func_name="probe", binary=image, children=[])
+
+    with Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0]) as worker:
+        worker.init()
+        with pytest.raises(RuntimeError):
+            worker.register(chip(stale.read_bytes()))
+        assert "incompatible WSE orchestration ABI" in drain_host_log(capfd)
+        worker.register(chip(binary))
 
 
 def build_pe_probe(tmp_path, st_platform, source, extra_includes, *, with_host=False):

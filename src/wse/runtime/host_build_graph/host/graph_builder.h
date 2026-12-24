@@ -10,11 +10,21 @@
  */
 
 #pragma once
+#include <cstring>
+#include "common/args_dump_task_metadata.h"
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/host/graph_submit.h"
 #include "host_build_graph/host/dep_compute.h"
 
 namespace wse {
+inline void copy_dump_metadata(ArgsDumpTaskMetadata &dest, const CoreTaskArgs &args) {
+    if (const auto *types = args.scalar_dtypes()) {
+        dest.dump_arg_mask = args.dump_arg_mask();
+        dest.dump_arg_flags = args.dump_arg_index_ambiguous_mask();
+        std::memcpy(dest.scalar_dtypes, types, args.scalar_count() * sizeof(uint8_t));
+    }
+}
+
 TaskOutputTensors submit_placed_task(OrchestratorState *, int32_t kernel, const CoreTaskArgs &, const DepInputs &);
 TaskOutputTensors graph_record_submit_with_dependencies(
     OrchestratorState *, const CoreTaskArgs &, LaneMask, TaskAttrs, int32_t, int32_t, int32_t, const DepInputs *

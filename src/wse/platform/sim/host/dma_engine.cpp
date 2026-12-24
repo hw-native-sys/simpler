@@ -22,6 +22,12 @@
 
 namespace wse {
 namespace {
+uint64_t monotonic_ns() {
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return static_cast<uint64_t>(now.tv_sec) * 1000000000ull + now.tv_nsec;
+}
+
 bool fits(MemoryWindow window, uint64_t address, uint64_t rows, uint64_t row_bytes, uint64_t stride) {
     if (!window.base || !rows || !row_bytes || address < window.base) return false;
     const uint64_t offset = address - window.base;
@@ -192,8 +198,6 @@ void DmaEngine::wait_source(DmaEvent event) {
 
 DmaTraceEntry DmaEngine::record(DmaPhase phase, uint32_t slot) const {
     const auto &d = slots_[slot];
-    timespec now{};
-    clock_gettime(CLOCK_MONOTONIC, &now);
     return {
         phase,
         core_,
@@ -210,7 +214,7 @@ DmaTraceEntry DmaEngine::record(DmaPhase phase, uint32_t slot) const {
                              .base,
         d.transfer.dst - windows_[d.dst_window].base,
         reinterpret_cast<uintptr_t>(words_ + slot),
-        static_cast<uint64_t>(now.tv_sec) * 1000000000ull + now.tv_nsec
+        monotonic_ns()
     };
 }
 
@@ -246,6 +250,9 @@ void DmaEngine::run() {
         if (first && observer_) observer_(record(DmaPhase::Begin, slot));
         std::memcpy(reinterpret_cast<void *>(dst), reinterpret_cast<const void *>(src), bytes);
         // Publish only the payload just written, including a short final copy and excluding stride gaps.
+        // A receiver can observe the counter before the source ticket completes.
+        const bool last = d.row + 1 == t.rows && d.byte_in_row + bytes == t.row_bytes;
+        const auto last_write_ns = observer_ && t.notify_address && last ? monotonic_ns() : 0;
         if (t.notify_address)
             detail::add_counter_bytes(reinterpret_cast<uint32_t *>(t.notify_address), static_cast<uint32_t>(bytes));
         lock.lock();
@@ -256,7 +263,10 @@ void DmaEngine::run() {
         }
         if (d.row == t.rows) {
             DmaTraceEntry entry{};
-            if (observer_) entry = record(DmaPhase::Complete, slot);
+            if (observer_) {
+                entry = record(DmaPhase::Complete, slot);
+                entry.last_write_ns = last_write_ns;
+            }
             __atomic_store_n(words_ + slot, d.id, __ATOMIC_RELEASE);
             changed_.notify_all();
             if (observer_) {

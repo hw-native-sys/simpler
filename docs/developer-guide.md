@@ -162,6 +162,10 @@ symbol, a version or size mismatch, or an unknown bit fails registration.
 Reordering fields without changing the table size requires a version bump
 because the check cannot detect the change.
 
+WSE also checks its placement and communication callbacks with
+`framework_check_wse_orch_abi` (version 1 and `sizeof(WseOrchOps)`).
+Recompile WSE orchestration libraries built before this check was added.
+
 All three backends recognize bit 0 (`ORCH_CALENDAR_RESOURCES`). Only A5
 advertises it and accepts nonempty resource lists for ordinary tasks in
 the same phase. A2/A3 and WSE pass a zero mask and reject nonempty lists

@@ -321,6 +321,7 @@ struct HostOrchEntryPoints {
     // Lets the .so release what it holds for a bind, once that bind's entry has returned.
     // Optional: a .so built before this entry point existed holds nothing per bind.
     OrchestrationFinishFunc finish{nullptr};
+    int32_t pool_count{0};
 };
 
 // host_build_graph host-orch: the orchestrator builds the task graph in a host
@@ -579,14 +580,16 @@ bool create_scheduler_state(
         bytes += size;
         return offset;
     };
+    const auto pool_offset = reserve(launch_records.pools.size() * sizeof(WsePoolPlan), alignof(WsePoolPlan));
+    const auto storage_offset =
+        reserve(launch_records.storage.size() * sizeof(WseStoragePlan), alignof(WseStoragePlan));
     std::vector<WseGroupPlan> group_plans;
-    std::vector<const std::vector<wse::GroupEndpoint> *> group_members;
+    group_plans.reserve(launch_records.groups.size());
     for (const auto &[id, members] : launch_records.groups) {
         group_plans.push_back(
             {id, static_cast<uint32_t>(members.size()),
              reserve(members.size() * sizeof(wse::GroupEndpoint), alignof(wse::GroupEndpoint)), UINT32_MAX}
         );
-        group_members.push_back(&members);
     }
     const auto groups_offset = reserve(group_plans.size() * sizeof(WseGroupPlan), alignof(WseGroupPlan));
     std::vector<uint64_t> block_offsets(count);
@@ -639,6 +642,7 @@ bool create_scheduler_state(
     if (worker_count <= 0 || worker_count % WSE_PE_PER_CORE != 0) return false;
     const uint32_t core_count = worker_count / WSE_PE_PER_CORE;
     std::vector<WseNodePlan> plans(count);
+    std::vector<WseCommPlan> communications;
     std::vector<wse::CalendarTask> tasks(count);
     const SchedulerGraphAccess access(view);
     uint64_t expected = 0;
@@ -660,9 +664,14 @@ bool create_scheduler_state(
             plan.host_done = host_sm_handle.header->tasks.is_completed(original);
             control = host_sm_handle.header->tasks.get_slot_state_by_task_id(original).active_mask.is_empty();
         }
-        if ((plan.host_done || control) && launches[ref]) return false;
+        const bool scheduled = !plan.host_done && !control;
+        if (!scheduled && launches[ref]) return false;
         plan.blocks = 1;
-        if (!plan.host_done && !control) {
+        if (launches[ref] && launches[ref]->comm.kind != WseCommKind::NONE) {
+            if (communications.size() == UINT32_MAX) return false;
+            communications.push_back(launches[ref]->comm);
+            plan.comm_index = static_cast<uint32_t>(communications.size());
+        } else if (scheduled) {
             SchedulerTaskShape shape{};
             if (scheduler_classify_task_shape(access, ref, &shape) != SchedulerGraphResult::OK ||
                 shape.active_mask.count() != 1) {
@@ -694,6 +703,8 @@ bool create_scheduler_state(
                 LOG_ERROR("WSE sync_start requires a directly submitted SPMD task with at least two Blocks");
                 return false;
             }
+        }
+        if (scheduled) {
             tasks[ref].sync_start = plan.sync_start;
             const auto &blocks = block_plans[ref];
             if (blocks.size() != plan.blocks) {
@@ -739,6 +750,7 @@ bool create_scheduler_state(
         LOG_ERROR("WSE failed to plan the Core and PE calendars");
         return false;
     }
+    const auto comm_offset = reserve(communications.size() * sizeof(WseCommPlan), alignof(WseCommPlan));
     const uint64_t indices_offset = reserve(calendar.indices.size() * sizeof(uint32_t), alignof(uint32_t));
     const uint64_t rows_offset =
         calendar.rows.empty() ? 0 : reserve(calendar.rows.size() * sizeof(wse::CalendarRow), alignof(wse::CalendarRow));
@@ -753,56 +765,38 @@ bool create_scheduler_state(
     if (native) std::memcpy(host, image.bytes.get(), image.size);
     auto *descriptor_bytes = static_cast<std::byte *>(host) + descriptor_offset;
     if (count) std::memcpy(static_cast<std::byte *>(host) + nodes_offset, plans.data(), count * sizeof(WseNodePlan));
-    std::memcpy(descriptor_bytes + indices_offset, calendar.indices.data(), calendar.indices.size() * sizeof(uint32_t));
-    if (!calendar.rows.empty())
-        std::memcpy(
-            descriptor_bytes + rows_offset, calendar.rows.data(), calendar.rows.size() * sizeof(wse::CalendarRow)
-        );
-    std::memcpy(
-        descriptor_bytes + pe_indices_offset, pe_calendar.indices.data(), pe_calendar.indices.size() * sizeof(uint32_t)
-    );
-    if (!pe_calendar.rows.empty())
-        std::memcpy(
-            descriptor_bytes + pe_rows_offset, pe_calendar.rows.data(), pe_calendar.rows.size() * sizeof(uint32_t)
-        );
+    auto copy_table = [descriptor_bytes](uint64_t offset, const auto &table) {
+        if (!table.empty()) std::memcpy(descriptor_bytes + offset, table.data(), table.size() * sizeof(table[0]));
+    };
+    copy_table(indices_offset, calendar.indices);
+    copy_table(rows_offset, calendar.rows);
+    copy_table(pe_indices_offset, pe_calendar.indices);
+    copy_table(pe_rows_offset, pe_calendar.rows);
     for (uint64_t ref = 0; ref < count; ++ref) {
         const auto &plan = plans[ref];
-        if (plan.group_count)
-            std::memcpy(
-                descriptor_bytes + plan.groups_offset, launches[ref]->groups.data(), plan.group_count * sizeof(uint32_t)
-            );
-        if (plan.wait_count)
-            std::memcpy(
-                descriptor_bytes + plan.waits_offset, tasks[ref].waits.data(), plan.wait_count * sizeof(uint32_t)
-            );
-        if (launches[ref]) {
-            const auto &blocks = launches[ref]->blocks;
-            std::memcpy(
-                descriptor_bytes + plan.block_plans_offset, block_plans[ref].data(),
-                blocks.size() * sizeof(WseBlockPlan)
-            );
-            for (size_t b = 0; b < blocks.size(); ++b) {
-                const auto &block = blocks[b];
-                const auto &wire = block_plans[ref][b];
-                if (!block.tensors.empty())
-                    std::memcpy(
-                        descriptor_bytes + wire.tensors_offset, block.tensors.data(),
-                        block.tensors.size() * sizeof(simpler::hbg::Tensor)
-                    );
-                if (!block.scalars.empty()) {
-                    std::memcpy(
-                        descriptor_bytes + wire.scalars_offset, block.scalars.data(),
-                        block.scalars.size() * sizeof(uint64_t)
-                    );
-                    std::memcpy(
-                        descriptor_bytes + wire.scalars_offset + block.scalars.size() * sizeof(uint64_t),
-                        block.scalar_parameters.data(), block.scalar_parameters.size() * sizeof(int32_t)
-                    );
-                }
-            }
+        copy_table(plan.waits_offset, tasks[ref].waits);
+        if (!launches[ref]) continue;
+        copy_table(plan.groups_offset, launches[ref]->groups);
+        copy_table(plan.block_plans_offset, block_plans[ref]);
+        const auto &blocks = launches[ref]->blocks;
+        for (size_t b = 0; b < blocks.size(); ++b) {
+            const auto &block = blocks[b];
+            const auto &wire = block_plans[ref][b];
+            copy_table(wire.tensors_offset, block.tensors);
+            copy_table(wire.scalars_offset, block.scalars);
+            copy_table(wire.scalars_offset + block.scalars.size() * sizeof(uint64_t), block.scalar_parameters);
         }
     }
-    auto *descriptor = reinterpret_cast<WseGraphDescriptor *>(static_cast<char *>(host) + descriptor_offset);
+    auto *descriptor = reinterpret_cast<WseGraphDescriptor *>(descriptor_bytes);
+    descriptor->comm_offset = comm_offset;
+    descriptor->comm_count = communications.size();
+    copy_table(comm_offset, communications);
+    descriptor->pool_offset = pool_offset;
+    descriptor->pool_count = launch_records.pools.size();
+    copy_table(pool_offset, launch_records.pools);
+    descriptor->storage_offset = storage_offset;
+    descriptor->storage_count = launch_records.storage.size();
+    copy_table(storage_offset, launch_records.storage);
     descriptor->graph = view;
     descriptor->graph.storage_address = reinterpret_cast<uint64_t>(runtime->get_gm_sm_ptr()) + device_segments.storage;
     descriptor->graph.scheduler_state_address = reinterpret_cast<uint64_t>(device);
@@ -818,14 +812,9 @@ bool create_scheduler_state(
     descriptor->pe_calendar_row_count = pe_calendar.rows.size();
     descriptor->group_count = group_plans.size();
     descriptor->groups_offset = groups_offset;
-    if (!group_plans.empty()) {
-        std::memcpy(descriptor_bytes + groups_offset, group_plans.data(), group_plans.size() * sizeof(WseGroupPlan));
-        for (size_t i = 0; i < group_plans.size(); ++i)
-            std::memcpy(
-                descriptor_bytes + group_plans[i].members_offset, group_members[i]->data(),
-                group_members[i]->size() * sizeof(wse::GroupEndpoint)
-            );
-    }
+    copy_table(groups_offset, group_plans);
+    for (size_t i = 0; i < group_plans.size(); ++i)
+        copy_table(group_plans[i].members_offset, launch_records.groups[i].members);
     runtime->publish_scheduler_bootstrap(
         SCHEDULER_RUNTIME_MODE_RESIDENT_PENDING, reinterpret_cast<uint64_t>(device) + descriptor_offset
     );
@@ -968,7 +957,7 @@ int32_t run_host_orchestration(
     DeviceArena &host_arena, const RuntimeArenaLayout &layout, uint64_t sm_size, uint64_t task_capacity,
     void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan,
     const std::vector<wse::GlobalMemoryWindow> &global_windows, const std::vector<wse::KernelSyncWindow> &sync_windows,
-    const std::vector<wse::SramAllocation> &sram, uint32_t device_id
+    const std::vector<wse::SramAllocation> &sram, uint32_t device_id, const ArgDirection *signature, int sig_count
 ) {
     // The dep_gen graph belongs to the orchestration that is about to run.
     dep_gen_host_graph_begin_capture();
@@ -1001,7 +990,10 @@ int32_t run_host_orchestration(
     }
     auto &storage = *static_cast<OrchestrationScratch *>(scratch.get());
     OrchestratorState orchestrator{};
-    WseLaunchState launch_state(global_windows, sync_windows, device_id);
+    const auto *entry_points = static_cast<const HostOrchEntryPoints *>(host_orch_func_ptr);
+    WseLaunchState launch_state(
+        global_windows, sync_windows, sram, device_id, orch_l2, signature, sig_count, entry_points->pool_count
+    );
     storage.swap_storage(orchestrator);
     OrchContext orch_ctx{};
     orch_ctx.orchestrator = &orchestrator;
@@ -1060,7 +1052,6 @@ int32_t run_host_orchestration(
     orchestrator.total_aiv_count = block_dim * PLATFORM_AIV_CORES_PER_BLOCKDIM;
     // Host get/set operates only on explicit HOST/NONE arguments. Uploaded
     // arguments and runtime outputs are DEVICE tensors and cannot be read here.
-    const auto *entry_points = reinterpret_cast<const HostOrchEntryPoints *>(host_orch_func_ptr);
     if (entry_points->bind == nullptr) {
         LOG_ERROR("host-orch: orch .so framework_bind_orch_context was not resolved");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1143,6 +1134,18 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
+    if (entry_points->pool_count && !launch_state.sram.active()) {
+        LOG_ERROR("WSE orchestration did not bind its registered SRAM pools");
+        return runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS);
+    }
+    if (launch_state.sram.active()) {
+        try {
+            launch_state.sram.finalize(orchestrator, launch_state.launches, total_tasks);
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "WSE SRAM binding failed: %s\n", e.what());
+            return runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS);
+        }
+    }
     if (!bind_recorded_graphs(api, *graph_state, &plan.native_graph, total_tasks)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -1248,6 +1251,34 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
     *out = CallableArtifacts{};
     out->signature.assign(callable->signature_, callable->signature_ + callable->sig_count());
 
+    const auto *orch_so_binary = static_cast<const uint8_t *>(callable->binary_data());
+    size_t orch_so_size = callable->binary_size();
+    if (orch_so_binary == nullptr || orch_so_size == 0) {
+        LOG_ERROR("Orchestration SO binary is required for host orchestration");
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    // build_hbg_callable prefixes a managed DSO with a versioned tag and
+    // little-endian u16 pool count. Ordinary programs supply a bare DSO.
+    int32_t pool_count = 0;
+    constexpr char pool_tag[] = "WSEPOOL1";
+    constexpr size_t tag_bytes = sizeof(pool_tag) - 1;
+    constexpr size_t header_bytes = tag_bytes + sizeof(uint16_t);
+    if (orch_so_size >= tag_bytes && std::memcmp(orch_so_binary, pool_tag, tag_bytes) == 0) {
+        if (orch_so_size <= header_bytes) {
+            LOG_ERROR("Missing WSE pool count or orchestration DSO");
+            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        }
+        pool_count = orch_so_binary[tag_bytes] | (int32_t{orch_so_binary[tag_bytes + 1]} << 8);
+        const auto tensor_end = out->signature.end() - callable->scalar_count();
+        if (!pool_count || pool_count > tensor_end - out->signature.begin() ||
+            std::count(tensor_end - pool_count, tensor_end, ArgDirection::INOUT) != pool_count) {
+            LOG_ERROR("WSE pool count %d disagrees with the registered signature", pool_count);
+            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        }
+        orch_so_binary += header_bytes;
+        orch_so_size -= header_bytes;
+    }
+
     LOG_INFO("Registering %d kernel(s) in register_callable_impl", callable->child_count());
     if (upload_and_collect_child_addrs(
             callable, api, &out->kernel_addrs, &out->chip_buffer_dev, &out->chip_buffer_hash, &out->aicore_image_hash
@@ -1260,14 +1291,6 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
             LOG_ERROR("func_id=%d is out of range [0, %d)", c.func_id, CHIP_MAX_FUNC_ID);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-    }
-
-    const uint8_t *orch_so_binary = static_cast<const uint8_t *>(callable->binary_data());
-    size_t orch_so_size = callable->binary_size();
-
-    if (orch_so_binary == nullptr || orch_so_size == 0) {
-        LOG_ERROR("Orchestration SO binary is required for host orchestration");
-        return PTO_RUNTIME_ERR_INTERNAL;
     }
 
     out->orch_so_data = orch_so_binary;
@@ -1324,6 +1347,12 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
             dlclose(handle);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
+        auto check_wse = reinterpret_cast<WseOrchCheckAbi>(dlsym(handle, "framework_check_wse_orch_abi"));
+        if (!check_wse || !check_wse(WSE_ORCH_ABI_VERSION, sizeof(WseOrchOps))) {
+            LOG_ERROR("host-orch: incompatible WSE orchestration ABI, rebuild the orchestration library");
+            dlclose(handle);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
         void *bind_sym = dlsym(handle, "framework_bind_orch_context");
         if (bind_sym == nullptr) {
             LOG_ERROR("host-orch: orch .so does not export framework_bind_orch_context: %s", dlerror());
@@ -1338,6 +1367,7 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         auto *eps = new HostOrchEntryPoints{};
+        eps->pool_count = pool_count;
         eps->entry = reinterpret_cast<OrchestrationEntryFunc>(entry);
         eps->bind = reinterpret_cast<OrchestrationBindFunc>(bind_sym);
         // Optional, and looked up without failing the registration: a .so built before this
@@ -1571,7 +1601,7 @@ extern "C" int bind_callable_to_runtime_impl(
         orch_l2.create_from_entry_storage(runtime->get_orch_args());
         int32_t total_tasks = run_host_orchestration(
             runtime, api, tensor_access, rt, host_arena, layout, sm_size, task_capacity, host_orch_func_ptr, orch_l2,
-            *plan, global_windows, sync_windows, sram, device_id
+            *plan, global_windows, sync_windows, sram, device_id, signature, sig_count
         );
         const BindPhaseMark view_close_phase = bind_phase_begin();
         tensor_access.close();

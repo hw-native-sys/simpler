@@ -14,6 +14,8 @@ ROWS = 5
 COLUMNS = 6
 CORES = RETICLES * ROWS * COLUMNS
 CORES_PER_DEVICE = ROWS * COLUMNS
+# Single-device Retrieval places each logical Reticle in one 36-Core synchronization region.
+DEFAULT_CORE_IDS = tuple(36 * (owner // CORES_PER_DEVICE) + owner % CORES_PER_DEVICE for owner in range(CORES))
 
 
 def scope_placement(scope_owners=None):

@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <type_traits>
 #include "calendar_sync.h"
 #include "wse/dma_types.h"
 #include "common/hardware_spec.h"
@@ -29,6 +30,16 @@ struct WseBlockPlan {
     uint64_t tensors_offset, scalars_offset;
 };
 
+enum class WseCommKind : uint32_t { NONE, ALIAS, LOCAL_COPY, WRITE_WITH_NOTIFY };
+
+struct WseCommPlan {
+    WseCommKind kind;
+    uint32_t dst_core;
+    wse::DmaTransfer transfer;
+    uint32_t target, generation, previous;
+};
+static_assert(std::is_trivially_copyable_v<WseCommPlan> && std::is_standard_layout_v<WseCommPlan>);
+
 struct WseNodePlan {
     uint64_t entry;
     uint32_t blocks;
@@ -42,8 +53,11 @@ struct WseNodePlan {
     uint64_t waits_offset;
     // Indices into the submission's declarations, captured when this task was submitted.
     uint32_t group_count;
+    uint32_t comm_index;  // One-based index, zero for compute and control nodes.
     uint64_t groups_offset;
 };
+static_assert(sizeof(WseNodePlan) == 64);
+static_assert(std::is_trivially_copyable_v<WseNodePlan> && std::is_standard_layout_v<WseNodePlan>);
 
 namespace wse {
 // One row schedules one Block on its assigned Core.
@@ -61,8 +75,24 @@ struct WseGroupPlan {
 };
 static_assert(std::is_trivially_copyable_v<WseGroupPlan> && std::is_standard_layout_v<WseGroupPlan>);
 
+struct WsePoolPlan {
+    uint32_t core;
+    uint64_t base, bytes, counter_bytes;
+};
+static_assert(std::is_trivially_copyable_v<WsePoolPlan> && std::is_standard_layout_v<WsePoolPlan>);
+
+struct WseStoragePlan {
+    uint32_t id, core;
+    uint64_t address, bytes, offset, reserved, peak;
+    uint32_t first_task, last_task;
+    int32_t version;
+};
+static_assert(std::is_trivially_copyable_v<WseStoragePlan> && std::is_standard_layout_v<WseStoragePlan>);
+
 struct WseGraphDescriptor {
     SchedulerGraphView graph;
+    uint64_t storage_offset, storage_count, pool_offset, pool_count;
+    uint64_t comm_offset, comm_count;
     uint64_t nodes_address;
     uint64_t expected_tasks;
     uint64_t descriptor_bytes;
@@ -74,7 +104,16 @@ struct WseGraphDescriptor {
     uint32_t pe_calendar_row_count;
     uint32_t group_count;
     uint64_t groups_offset;
+
+    // Admission checks table bounds and the dense indices before this lookup.
+    const WseCommPlan &communication(const WseNodePlan &node) const {
+        static constexpr WseCommPlan none{};
+        if (!node.comm_index) return none;
+        const auto *start = reinterpret_cast<const std::byte *>(this) + comm_offset;
+        return reinterpret_cast<const WseCommPlan *>(start)[node.comm_index - 1];
+    }
 };
+static_assert(std::is_trivially_copyable_v<WseGraphDescriptor> && std::is_standard_layout_v<WseGraphDescriptor>);
 
 enum class WseEventKind : uint32_t {
     CONFIG_READY,
@@ -101,7 +140,10 @@ enum class WseEventKind : uint32_t {
     WAIT_GROUP_START,
     PREPARE_ARGUMENTS,
     RETIRE_ROW,
-    ROW_RETIRED
+    ROW_RETIRED,
+    COMM_SUBMITTED,
+    COMM_ARRIVED,
+    COMM_RELEASED
 };
 struct WseEvent {
     uint64_t sequence;
@@ -125,6 +167,7 @@ enum class WseSectionKind : uint32_t {
     ALLOCATIONS = 10,
     PE_CALENDAR = 12,
     DMA_DESCRIPTORS,
+    COMMUNICATION,
 };
 inline const char *wse_section_name(WseSectionKind kind) {
     switch (kind) {
@@ -146,6 +189,8 @@ inline const char *wse_section_name(WseSectionKind kind) {
         return "allocations";
     case WseSectionKind::DMA_DESCRIPTORS:
         return "dma_descriptors";
+    case WseSectionKind::COMMUNICATION:
+        return "communication";
     case WseSectionKind::PE_CALENDAR:
         return "pe_calendar";
     }
@@ -159,6 +204,8 @@ struct WseMemorySection {
 };
 
 struct WseRun;
+// The destination callback can advance without a PE running on its Core.
+inline constexpr uint32_t WSE_RECEIVER_STREAM = UINT32_MAX - 1;
 extern "C" {
 WseRun *wse_create_run_with_gm_windows_v3(
     const WseGraphDescriptor *, uint32_t cores, const wse::SramRegion *, size_t region_count,
@@ -172,8 +219,9 @@ const WseMemorySection *wse_memory_sections(const WseRun *, uint64_t *count);
 uint64_t wse_control_address(const WseRun *, uint32_t core);
 void wse_destroy_run(WseRun *);
 void wse_cancel_run(WseRun *);
+void wse_dma_visible(WseRun *, uint32_t destination_core);
 int wse_execute_pe(WseRun *, uint32_t worker);
-// UINT32_MAX selects logical completions emitted during host preparation.
+// UINT32_MAX selects host preparation. WSE_RECEIVER_STREAM selects destination callbacks.
 const WseEvent *wse_run_events(const WseRun *, uint32_t worker, uint64_t *count);
 uint64_t wse_completed_tasks(const WseRun *);
 }

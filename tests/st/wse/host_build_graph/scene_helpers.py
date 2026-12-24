@@ -9,13 +9,20 @@
 """Helpers for WSE scene execution and capture verification."""
 
 import json
+import os
 import subprocess
 import sys
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from unittest.mock import patch
 
-from simpler.task_interface import ChipCallable, CoreCallable
+from simpler import Worker
+from simpler.task_interface import CallConfig, ChipCallable, CoreCallable
+from simpler.wse._arena import build_hbg_callable
 
 from simpler_setup.environment import PROJECT_ROOT
 from simpler_setup.kernel_compiler import KernelCompiler
+from simpler_setup.runtime_builder import RuntimeBuilder
 
 _HARDWARE = json.loads((PROJECT_ROOT / "src/wse/platform/config/default_simulation.json").read_text())["hardware"]
 DEFAULT_CORES = _HARDWARE["core_count"]
@@ -23,19 +30,85 @@ DEFAULT_PES_PER_CORE = _HARDWARE["pe_per_core"]
 DEFAULT_TOTAL_PES = DEFAULT_CORES * DEFAULT_PES_PER_CORE
 
 
-def build_callable(platform, directory, orchestration, signature, kernels, extra_include_dirs=()):
+def build_callable(platform, directory, orchestration, signature, kernels, extra_include_dirs=(), *, pools=()):
     compiler = KernelCompiler(platform)
     includes = compiler.get_orchestration_include_dirs("host_build_graph") + list(extra_include_dirs)
     children = []
     for index, (source, arguments) in enumerate(kernels):
         binary = compiler.compile_incore(str(directory / source), core_type="", extra_include_dirs=includes)
         children.append((index, CoreCallable.build(signature=arguments, binary=binary)))
-    return ChipCallable.build(
+    program = dict(
         signature=signature,
         func_name="aicpu_orchestration_entry",
         binary=compiler.compile_orchestration("host_build_graph", str(directory / orchestration)),
         children=children,
     )
+    if pools:
+        return build_hbg_callable(**program, pools=pools)
+    return ChipCallable.build(**program)
+
+
+def capture_config(directory, level=2):
+    config = CallConfig()
+    config.output_prefix = str(directory)
+    config.enable_chip_swimlane = level
+    return config
+
+
+@contextmanager
+def dma_worker(platform, device, *, gated=True):
+    """Release the blocked DMA thread before closing the worker, even on failure."""
+    with ExitStack() as stack:
+        release = None
+        if gated:
+            gate, release = os.pipe()
+            stack.callback(os.close, gate)
+            stack.callback(os.close, release)
+            stack.enter_context(patch.dict(os.environ, {"SIMPLER_DMA_TEST_GATE_FD": str(gate)}))
+        worker = stack.enter_context(Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device))
+        if gated:
+            stack.callback(os.write, release, b"x")
+        worker.init()
+        yield worker, release
+
+
+def dma_scene_args():
+    _, platform, lib, device, output, *extra = sys.argv
+    RuntimeBuilder._LIB_DIR = Path(lib)
+    return platform, int(device), Path(output), *extra
+
+
+def run_with_dma_gate(module, root, tmp_path, platform, device, *extra):
+    """Run the scene in a fresh process with the DMA copy gate installed."""
+    gate = tmp_path / "copy_gate.so"
+    subprocess.run(
+        [
+            KernelCompiler(platform).gxx15.cxx_path,
+            "-std=c++17",
+            "-shared",
+            "-fPIC",
+            str(Path(__file__).parent / "dma/copy_gate.cpp"),
+            "-ldl",
+            "-o",
+            str(gate),
+        ],
+        check=True,
+        timeout=90,
+    )
+    env = os.environ.copy()
+    # ASan must remain first in the loader's list.
+    env["LD_PRELOAD"] = os.pathsep.join(filter(None, (env.get("LD_PRELOAD"), str(gate))))
+    result = subprocess.run(
+        [sys.executable, "-m", module, platform, str(RuntimeBuilder._LIB_DIR), str(device), str(tmp_path), *extra],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=150,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result
 
 
 def convert_swimlane(directory):

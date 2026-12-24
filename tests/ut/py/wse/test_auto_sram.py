@@ -10,6 +10,7 @@
 
 import ctypes
 import inspect
+import json
 import os
 import weakref
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from simpler import Worker, WorkerSpec
 from simpler.device_memory import _LocalProgram
 from simpler.task_interface import (
     ArgDirection,
+    CallConfig,
     ChipCallable,
     CoreCallable,
     DataType,
@@ -26,6 +28,7 @@ from simpler.task_interface import (
     TaskArgs,
     TensorArgType,
 )
+from simpler.wse._arena import build_hbg_callable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
@@ -517,3 +520,91 @@ def test_completion_lost_before_fixed_publication(worker, pool_program, monkeypa
         memory.alloc_local([0, 72], shape=(512,), dtype=DataType.UINT8)
     assert set(worker._fixed_allocations) == {held.identity}
     assert not worker._run_local_allocations
+
+
+def _hbg_handle(worker, pool_program, pools):
+    binary, child = pool_program
+    return worker.register(
+        build_hbg_callable(
+            signature=[],
+            pools=pools,
+            func_name="aicpu_orchestration_entry",
+            binary=binary,
+            children=[(0, child)],
+        )
+    )
+
+
+@pytest.mark.parametrize("failure", ["duplicate", "size", "capacity"])
+def test_hbg_partial_binding_rollback(worker, pool_program, failure):
+    memory = worker.device_memory()
+    root = memory.get_base_addr(coreid=36)
+    (block,) = memory.alloc_local([36], shape=(128,), dtype=DataType.UINT8)
+    last = {"duplicate": (72, 512), "size": (36, 5), "capacity": (36, root.nbytes)}
+    handle = _hbg_handle(worker, pool_program, ((72, 4096), last[failure]))
+    with pytest.raises(MemoryError if failure == "capacity" else ValueError):
+        worker.submit(handle, TaskArgs())
+    reused = memory.alloc_local([72], shape=(4096,), dtype=DataType.UINT8)
+    assert reused[0].base == memory.get_base_addr(coreid=72).base
+    memory.free_local([block, *reused])
+
+
+def test_hbg_dynamic_core_alias_rolls_back(worker, pool_program):
+    class CoreIndex:
+        def __index__(self):
+            return 72
+
+    handle = _hbg_handle(worker, pool_program, ((72, 4096), (lambda _: CoreIndex(), 512)))
+    with pytest.raises(ValueError, match="distinct non-negative Core IDs"):
+        worker.submit(handle, TaskArgs()).wait(timeout=30)
+    assert not worker._run_local_allocations
+
+
+@pytest.mark.parametrize("corrupt", [None, "device", "window", "pool", "counter"])
+def test_hbg_completion_report(worker, pool_program, tmp_path, monkeypatch, corrupt):
+    memory = worker.device_memory()
+    root = memory.get_base_addr(coreid=72)
+    memory.bind_input(root.tensor((32,), DataType.UINT8), shape=(32,), dtype=DataType.UINT8)
+    fixed = _allocate(memory, 72, 64)
+    (scratch,) = memory.alloc_local([72], shape=(73,), dtype=DataType.UINT8)
+    handle = _hbg_handle(worker, pool_program, ((72, 4096),))
+    config = CallConfig()
+    config.output_prefix = str(tmp_path)
+    path = tmp_path / "wse_sram.json"
+    # A native completion time and a per-run report are independent of the user's wait.
+    native = SimpleNamespace(wait=lambda _: True, lane_poisoned=False)
+    monkeypatch.setattr(type(worker._chip_worker), "_submit_chip_run_direct", lambda *_: native)
+    run = worker.submit(handle, TaskArgs(), config)
+    late = _allocate(memory, 72, 512)
+    pool = {"core": 72, "base": root.base + 384, "bytes": 4096, "counter_bytes": 8}
+    region = {"owner": 72, "base": root.base, "capacity": root.nbytes, "reserve": 0}
+    report = {"device_id": 0, "cores": [region], "hbg_pools": [pool]}
+    if corrupt == "device":
+        report["device_id"] += 1
+    elif corrupt == "window":
+        region["base"] += 1
+    elif corrupt == "pool":
+        pool["bytes"] += 1
+    elif corrupt == "counter":
+        pool["counter_bytes"] += 1
+    original = json.dumps(report)
+    path.write_text(original)
+    if corrupt:
+        with pytest.raises(ValueError):
+            run.wait(timeout=30)
+        assert path.read_text() == original
+    else:
+        run.wait(timeout=30)
+        saved = json.loads(path.read_text())
+        (layout,) = saved.pop("hbg_layout")
+        assert saved == report
+        assert (layout["pool_base"], layout["pool_bytes"], layout["counter_bytes"]) == (pool["base"], 4096, 8)
+        assert [(r["kind"], r["offset"], r["reserved"]) for r in layout["fixed_ranges"]] == [
+            ("bound_input", 0, 32),
+            ("allocation", 128, 128),
+            ("allocation", 256, 128),
+        ]
+    # Both success and a reporting error follow confirmed native completion.
+    recycled = _allocate(memory, 72, 4096)
+    assert recycled.base == root.base + 384
+    memory.free_local([late, fixed, scratch, recycled])
