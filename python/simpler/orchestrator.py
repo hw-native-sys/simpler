@@ -908,6 +908,9 @@ class Orchestrator:
         L3 with Direct MPI, use domain.request() around Runs that use a retained
         Fabric domain. A3 Host windows and domains requesting SDMA or RDMA use
         the native communicator and require all members to reside on the L3 host.
+        A5 Direct MPI uses the L3 host's communicator for Host windows and Device
+        SDMA or URMA workspaces on TMR and HBG. A5 RDMA requires TMR.
+        A5 CCU workspaces require mailbox workers.
         Domains provide synchronous mapped-window communication by default.
         A2/A3 TMR Device domains can request a single SDMA or RDMA engine.
         SDMA domains reuse the local Worker's workspace on each device.
@@ -918,7 +921,7 @@ class Orchestrator:
         through the URMA workspace. RDMA requires a separate domain with
         its own low-address window.
         ``memory_source=AddressSpace.HOST`` creates independent Host windows on
-        onboard L3 A2/A3 and A5 TMR. Local device access uses MTE. For A5 peer
+        onboard L3 A2/A3 TMR and A5 TMR or HBG. Local device access uses MTE. For A5 peer
         access, request ``workspace_engines=("urma",)``. For A2/A3 peer access,
         request ``workspace_engines=("sdma",)``.
         L3 CPU access uses ``Buffer.shm.buf`` and ``domain.buffer_range(name)``.

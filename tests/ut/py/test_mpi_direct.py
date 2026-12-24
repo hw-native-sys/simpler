@@ -579,7 +579,7 @@ def test_subworker_rank_follows_its_parent_without_renumbering_devices(platform)
     assert parsed.device_members(child) == ((5, "192.0.2.2", 0), (4, "192.0.2.1", 1))
     # Locality is relative to the nested L3, even when the second L2 is on the L4 host.
     assert [parsed.supports_host_map(spec) for spec in parsed.children_of(child.rank)] == [
-        platform == "a2a3",
+        platform in ("a2a3", "a5"),
         False,
         False,
     ]
@@ -1196,6 +1196,61 @@ def test_worker_registers_external_targets_without_starting_mpi(monkeypatch):
     finally:
         worker.close()
     launch.assert_not_called()
+
+
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+def test_a5_native_mpi_domains_use_l3_local_communicator_order(runtime):
+    with Worker(
+        level=3,
+        platform="a5",
+        runtime=runtime,
+        controller_host="192.0.2.10",
+        device_ids=[4, 4, 5],
+        device_ips=[None, "192.0.2.20", None],
+        global_device_ranks=[7, 9, 11],
+    ) as worker:
+        assert worker._native_comm_workers() == {0: 4, 2: 5}
+        # Device domains without workspaces can include remote Fabric ranks.
+        assert worker._domain_config((0, 1), 4096, (), True).members == (0, 1)
+        local_domains = [
+            {"workspace_engines": ("sdma",)},
+            {"workspace_engines": ("urma",)},
+            {"memory_source": AddressSpace.HOST},
+        ]
+        if runtime == "tensormap_and_ringbuffer":
+            local_domains.append({"workspace_engines": ("rdma",)})
+        for options in local_domains:
+            domain = worker._domain_config((2, 0), 4096, (), True, **options)
+            assert domain.members == (2, 0)
+            with pytest.raises(ValueError, match="on the L3 host"):
+                worker._domain_config((0, 1), 4096, (), True, **options)
+
+        # The first two native communicator ranks have logical IDs 0 and 2.
+        host = {"memory_source": AddressSpace.HOST, "workspace_engines": ("urma",)}
+        assert worker._domain_config((0, 2), 4096, (), False, **host).members == (0, 2)
+        with pytest.raises(ValueError, match="dense prefix"):
+            worker._domain_config((2, 0), 4096, (), False, **host)
+        with pytest.raises(ValueError, match="CCU"):
+            worker._domain_config((0, 2), 4096, (), False, ("ccu",))
+        with pytest.raises(ValueError, match="only the URMA"):
+            worker._domain_config((0, 2), 4096, (), False, ("sdma",), AddressSpace.HOST)
+
+
+@pytest.mark.parametrize("transport", ["mpi", "mailbox"])
+def test_a5_native_rdma_requires_tmr(transport):
+    def domain(worker, engine):
+        return worker._domain_config((0, 1), 4096, (), True, workspace_engines=(engine,))
+
+    with Worker(level=3, platform="a5", runtime="host_build_graph", device_ids=[0, 1], l2_transport=transport) as hbg:
+        with pytest.raises(ValueError, match="A5 RDMA.*tensormap_and_ringbuffer"):
+            domain(hbg, "rdma")
+        for engine in ("sdma", "urma"):
+            assert domain(hbg, engine).workspace_engines == (engine,)
+
+    with Worker(
+        level=3, platform="a5", runtime="tensormap_and_ringbuffer", device_ids=[0, 1], l2_transport=transport
+    ) as tmr:
+        assert domain(tmr, "rdma").workspace_engines == ("rdma",)
 
 
 def test_mpi_fabric_scenes_reject_a2_before_worker_start(monkeypatch):

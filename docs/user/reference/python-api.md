@@ -267,9 +267,11 @@ workspace on its device. Local prefetch on A2/A3 and A5 needs no communication d
 For peer SDMA, pass `workspace_engines=("sdma",)` when allocating a
 [supported L3 domain](../../comm-domain.md#sdma-workspace-and-peer-access).
 The domain maps the peer windows and borrows the local workspace.
-On A3 `tensormap_and_ringbuffer`, Direct MPI supports peer SDMA when
-all domain members run on the L3 host. Local mailbox Workers support
-peer SDMA on A2/A3 TMR and A5 TMR or HBG Device domains.
+Direct MPI supports peer SDMA on A3 TMR and A5 TMR or HBG when all
+domain members run on the L3 host. A5 requires Device windows.
+Pass `args.add_domain_context(handle, rank)` to bind the context at the
+target L2. Local mailbox Workers support peer SDMA on A2/A3 TMR and
+A5 TMR or HBG Device domains.
 
 In `ChipWorker.init()`, pass options after `runtime_env` by keyword.
 

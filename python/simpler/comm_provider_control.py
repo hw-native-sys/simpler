@@ -103,7 +103,7 @@ _BACKEND_KINDS = {int(kind): kind for kind in BackendKind}
 
 
 def supports_mpi_delegated_region(platform: str, runtime: str) -> bool:
-    return platform in ("a2a3", "a2a3sim") and runtime == "tensormap_and_ringbuffer"
+    return platform in ("a2a3", "a2a3sim", "a5", "a5sim") and runtime == "tensormap_and_ringbuffer"
 
 
 def mpi_region_owner_id(session_id: int, rank: int) -> bytes:

@@ -1219,7 +1219,7 @@ class _DelegatedRegions:
                 raise RuntimeError("L2 is draining and only delegated region release is allowed")
             if inner_worker.level == 2:
                 if not supports_mpi_delegated_region(str(manifest["platform"]), str(manifest["runtime"])):
-                    raise ValueError("delegated region control requires an A2/A3 TMR provider")
+                    raise ValueError("delegated region control requires an A2/A3 or A5 TMR provider")
                 local_path = f"L3/L2[{int(manifest['worker_id'])}]"
                 if request.provider_path not in (mpi_path.encode("ascii"), local_path.encode("ascii")):
                     raise ValueError("delegated region provider does not match the destination rank")

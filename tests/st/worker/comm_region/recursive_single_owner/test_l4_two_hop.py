@@ -48,10 +48,10 @@ def _mpi_forward(orch, args, cfg):
     orch.submit_next_level(get_inner_handle(digest.hex()), task_args, cfg, worker=0)
 
 
-@pytest.mark.platforms(["a2a3", "a2a3sim"])
+@pytest.mark.platforms(SUCCESS_PLATFORMS)
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
-@pytest.mark.manual(["a2a3"])
+@pytest.mark.manual(["a2a3", "a5"])
 @pytest.mark.direct_mpi
 def test_mpi_l4_two_hop_two_lifecycles(mpi_two_hop):
     worker, submit, recorder = mpi_two_hop
@@ -64,11 +64,11 @@ def test_mpi_l4_two_hop_two_lifecycles(mpi_two_hop):
     )
 
 
-@pytest.mark.platforms(["a2a3sim"])
+@pytest.mark.platforms(["a2a3sim", "a5sim"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.direct_mpi
-def test_mpi_l4_two_hop_provider_drain(mpi_two_hop):
+def test_mpi_l4_two_hop_provider_drain(mpi_two_hop, st_platform):
     worker, submit, recorder = mpi_two_hop
 
     def fail_provider(orch, _args, cfg):
@@ -80,7 +80,8 @@ def test_mpi_l4_two_hop_provider_drain(mpi_two_hop):
         submit(orch, region, cfg)
 
     probe = worker.register(lambda *_: pytest.fail("L4 admitted work after its L2 provider drained"), kind="orch")
-    with pytest.raises(RuntimeError, match="channel unknown opcode"):
+    expected = "failed with code -9" if st_platform == "a5sim" else "channel unknown opcode"
+    with pytest.raises(RuntimeError, match=expected):
         worker.run(worker.register(fail_provider, kind="orch"))
     assert recorder.events()[-1][0] == _LifecycleEventKind.RELEASE_RESULT
     assert not worker._region_instance_registry._instances

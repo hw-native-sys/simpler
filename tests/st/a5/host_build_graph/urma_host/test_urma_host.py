@@ -12,7 +12,7 @@
 import pytest
 
 from examples.a5.tensormap_and_ringbuffer.host_comm_domain import test_host_comm_domain as host_scene
-from simpler_setup import scene_test
+from simpler_setup import SceneTestLevel, scene_level, scene_test
 
 pytestmark = host_scene.pytestmark
 
@@ -20,6 +20,17 @@ pytestmark = host_scene.pytestmark
 @scene_test(level=3, runtime="host_build_graph")
 class TestHbgHostGather(host_scene.TestHostCommDomain):
     CASES = [{"name": "hbg_host_gather", "platforms": ["a5"], "manual": ["a5"], "config": {"device_count": 2}}]
+
+
+@scene_level(SceneTestLevel.NODE)
+@pytest.mark.platforms(["a5"])
+@pytest.mark.runtime("host_build_graph")
+@pytest.mark.device_count(2)
+@pytest.mark.manual(["a5"])
+@pytest.mark.direct_mpi
+def test_mpi_host_urma(st_platform, st_device_ids, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    host_scene.run_mpi_host_urma(TestHbgHostGather, st_platform, st_device_ids)
 
 
 if __name__ == "__main__":

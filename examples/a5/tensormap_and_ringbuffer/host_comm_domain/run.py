@@ -102,24 +102,31 @@ def _check_live_host_view(host, table_buffer, generation):
         assert bytes(exported) == _table(0, generation).tobytes()
 
 
-def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime):
+def _gather_worker(devices, runtime, l2_transport):
     if len(devices) != 2 or len(set(devices)) != 2:
         raise ValueError("this example requires two distinct A5 devices")
-    if aiv_blocks not in (1, 4):
-        raise ValueError("aiv_blocks must be 1 or 4")
-    depth = 2 if staged else 1
-    worker = Worker(
+    return Worker(
         level=3,
         platform="a5",
         runtime=runtime,
         device_ids=list(devices),
+        l2_transport=l2_transport,
         num_sub_workers=0,
     )
+
+
+def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime, l2_transport="mailbox"):
+    if aiv_blocks not in (1, 4):
+        raise ValueError("aiv_blocks must be 1 or 4")
+    depth = 2 if staged else 1
+    worker = _gather_worker(devices, runtime, l2_transport)
     entry = worker.register(compiled)
     domains = {}
     initialized = []
     try:
         worker.init()
+        if l2_transport == "mpi":
+            assert worker._mpi_direct_worker_ids == [0, 1]
         scratch = worker.create_buffer(OUTPUT_BYTES)
 
         def initialize_host(domain):
@@ -157,7 +164,7 @@ def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime):
                             output.tensor((len(INDICES), WIDTH), DataType.FLOAT32, byte_offset=slot * OUTPUT_BYTES),
                             TensorArgType.OUTPUT_EXISTING,
                         )
-                    args.add_scalar(domain.device_context(rank, workspace_engines=("urma",)))
+                    args.add_domain_context(domain, rank)
                     args.add_scalar(aiv_blocks)
                     orch.submit_next_level(entry, args, config, worker=rank)
 

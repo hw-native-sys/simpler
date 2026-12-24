@@ -70,7 +70,7 @@ def test_peer_rejects_zero_transaction(st_platform, st_device_ids):
     _check_zero_transaction(st_platform, st_device_ids, "mailbox")
 
 
-@pytest.mark.platforms(["a2a3sim"])
+@pytest.mark.platforms(FAULT_PLATFORMS)
 @pytest.mark.device_count(1)
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.direct_mpi
@@ -104,7 +104,8 @@ def _check_zero_transaction(st_platform, st_device_ids, transport):
         assert submitted
         text = _exception_text(excinfo.value)
         if transport == "mpi":
-            assert "invalid queue binding" in text
+            if st_platform == "a2a3sim":
+                assert "invalid queue binding" in text
             with pytest.raises(RuntimeError, match="no further work is admitted") as blocked:
                 worker.run(probe)
             assert "L2 is draining" in str(blocked.value.__cause__)

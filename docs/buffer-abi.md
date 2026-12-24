@@ -159,7 +159,7 @@ Outer arguments need no MAP declaration. Callback-created views of owned shared
 Host backing are supported; each child resolves its own Device address. Multiple
 backings and overlapping calls are supported, including first-time mappings,
 with parent-owned lifetime and coordinated cleanup. Direct MPI supports MAP on
-a same-host A3 TMR L3-to-L2 edge with an imported shared FD. Locality is
+a same-host A3 or A5 TMR L3-to-L2 edge with an imported shared FD. Locality is
 relative to the immediate parent, including a nested L3. Cross-host edges,
 L3 HBG, L4-to-L3, Host compute leaves, borrowed L2 contexts and unresolved
 native ChipWorker execution reject MAP. L3 HBG accepts HOST/NONE control

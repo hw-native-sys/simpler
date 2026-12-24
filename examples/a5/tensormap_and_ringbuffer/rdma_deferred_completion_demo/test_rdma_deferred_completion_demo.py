@@ -9,11 +9,13 @@
 # -----------------------------------------------------------------------------------------------------------
 """Two-rank A5 RDMA PUT and GET."""
 
+import pytest
 import torch
+from simpler import Worker
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
 
-from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
+from simpler_setup import SceneTestCase, SceneTestLevel, TaskArgsBuilder, TensorArg, scene_level, scene_test
 from simpler_setup.scene_test import _rehosted_buffer_for
 
 COUNT = 64
@@ -45,7 +47,7 @@ def rdma_host_orchestration(orch, callables, task_args, config):
             # The local put_dst and get_src views identify the matching slots in the peer MR.
             access = TensorArgType.OUTPUT_EXISTING if slot == "get_dst" else TensorArgType.INPUT
             args.add_tensor(view, access)
-        args.add_scalar(domain.device_context(rank, workspace_engines=("rdma",)))
+        args.add_domain_context(domain, rank)
         args.add_scalar(1 - rank)
         orch.submit_next_level(callables.rdma, args, config, worker=rank)
 
@@ -123,6 +125,24 @@ class TestRdmaDeferredCompletionDemo(SceneTestCase):
                 worker.copy_from(_rehosted_buffer_for(actual, getattr(actual, name)), domain[rank].buffers[slot])
                 destinations.append(name)
         super().compare_outputs(actual, golden, destinations, params)
+
+
+@scene_level(SceneTestLevel.NODE)
+@pytest.mark.platforms(["a5"])
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(2)
+@pytest.mark.manual(["a5"])
+@pytest.mark.direct_mpi
+def test_direct_mpi_rdma(st_platform, st_device_ids, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    scene = TestRdmaDeferredCompletionDemo()
+    compiled = scene._compile_l3_callables(st_platform)
+    with Worker(level=3, platform=st_platform, device_ids=list(st_device_ids[:2]), l2_transport="mpi") as worker:
+        compiled["rdma"] = worker.register(compiled["rdma"])
+        worker.init()
+        assert worker._mpi_direct_worker_ids == [0, 1]
+        scene._run_and_validate_l3(worker, compiled, {}, scene.CASES[0])
+        assert not worker.live_domains
 
 
 if __name__ == "__main__":

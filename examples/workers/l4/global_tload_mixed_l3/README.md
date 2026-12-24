@@ -11,8 +11,8 @@ The domain reference identifies the shared allocation and the local
 device index selects the target chip.
 The first chip under each L3 participates in a group submission. Additional
 chips receive individually directed tasks. The Network1 test uses two devices
-per host to exercise both forms of submission in one run. To run with one
-device on each host, pass `--local-devices 0 --remote-devices 0`.
+per host for TMR to exercise both forms of submission. The A5 HBG case uses
+one device per host for the group submission.
 
 ## Run from the application host
 
@@ -20,6 +20,7 @@ Follow the [two-host setup](../../README.md#examples-that-span-two-machines).
 Replace the addresses and interpreter path with values for your hosts.
 Direct MPI defaults to A3. For two A5 machines in the same superpod,
 add `--platform a5` to select `a5-fabric-v1` for Device HBM windows.
+Use `--runtime host_build_graph` for A5 HBG or omit it for TMR.
 
 ```bash
 python -m examples.workers.l4.global_tload_mixed_l3.main \

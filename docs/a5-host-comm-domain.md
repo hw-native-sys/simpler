@@ -157,12 +157,15 @@ window with a rank and does not route table indices automatically.
 
 ## Access from a kernel
 
-Pass `domain.device_context(worker_id)` as a scalar argument alongside the local
-domain Tensor. Obtain `worker_id` from `domain.member(rank).local_worker_id`;
-the domain rank and Worker ID can differ for reordered members. Each Device
-receives its own CommContext. For an URMA domain,
-request its workspace with `workspace_engines=("urma",)` on both allocation
-and context lookup.
+Pass `args.add_domain_context(domain, rank)` alongside the local domain
+Tensor. Direct MPI resolves the CommContext at the target L2. Submit to
+`domain.member(rank).local_worker_id` because the worker ID can differ
+from the domain rank. For URMA, request `workspace_engines=("urma",)`
+at allocation and use a dense prefix of the L3 host's communicator.
+
+Mailbox Workers can also pass `domain.device_context(worker_id)` as a
+scalar. Include `workspace_engines=("urma",)` in that lookup to check
+the URMA workspace before submission.
 
 ```text
 ChipWorker-owned Host DDR

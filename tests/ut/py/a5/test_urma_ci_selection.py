@@ -162,13 +162,14 @@ def test_a5_hbg_urma_collection_only_allows_pcie_host_gather_and_large_transfer_
     content = json.loads(inventory.read_text())
     assert not content["classification_errors"] and not content["collection_errors"] and not content["duplicates"]
     cases = {case["nodeid"]: case["feature"]["allowed_skip"] for case in content["cases"]}
-    host_gather = "tests/st/a5/host_build_graph/urma_host/test_urma_host.py::TestHbgHostGather::test_run"
+    host = "tests/st/a5/host_build_graph/urma_host/test_urma_host.py"
     pcie_reason = "Cross-rank URMA reads of Host memory hit an ACK timeout with a PCIe Host-Device link"
     expected_skips = {
-        f"{host_gather}[{blocks}-{mode}]": pcie_reason
+        f"{host}::TestHbgHostGather::test_run[{blocks}-{mode}]": pcie_reason
         for blocks in ("single_aiv", "multi_aiv")
         for mode in ("serial", "staged")
     }
+    expected_skips[f"{host}::test_mpi_host_urma"] = pcie_reason
     queues = "tests/st/a5/host_build_graph/urma_queues/test_urma_queues.py"
     expected_skips[f"{queues}::TestHbgUrmaLargeGets::test_run"] = (
         "A5 URMA GETs over 256 MiB are isolated pending investigation (#3085)"

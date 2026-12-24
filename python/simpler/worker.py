@@ -11814,6 +11814,17 @@ class Worker:
                 replace(row, node_worker_id=self._next_level_id(row.node_worker_id)) for row in handle.attachments
             )
 
+    def _validate_mpi_native_domain(self, config: DomainConfig) -> None:
+        platform = self._config.get("platform")
+        local = self._native_comm_workers()
+        if platform not in ("a2a3", "a5") or not set(config.members).issubset(local):
+            raise ValueError("Native Direct MPI domains require onboard A3 or A5 L2 ranks on the L3 host")
+        if "ccu" in config.workspace_engines:
+            raise ValueError("CCU workspaces require local mailbox L2 workers")
+        # Each L2 returns all its slice references in a single control reply.
+        if len(config.buffers) > GLOBAL_DOMAIN_MAX_BUFFER_REFS:
+            raise ValueError(f"Native MPI domains support at most {GLOBAL_DOMAIN_MAX_BUFFER_REFS} buffers per rank")
+
     def _domain_config(  # noqa: PLR0912 -- validate domain topology and platform-specific engines
         self, members, window_size, buffers, retain_after_run, workspace_engines=(), memory_source=AddressSpace.DEVICE
     ) -> DomainConfig:
@@ -11873,11 +11884,7 @@ class Worker:
             and remote_members.intersection(members)
             and (config.memory_source == AddressSpace.HOST or config.workspace_engines)
         ):
-            if self._config.get("platform") != "a2a3" or not set(members) <= self._native_comm_workers().keys():
-                raise ValueError("Host windows and workspaces require A3 Direct MPI L2 ranks on the L3 host")
-            # Each L2 returns its own slice references in a single control reply.
-            if len(config.buffers) > GLOBAL_DOMAIN_MAX_BUFFER_REFS:
-                raise ValueError(f"Native MPI domains support at most {GLOBAL_DOMAIN_MAX_BUFFER_REFS} buffers per rank")
+            self._validate_mpi_native_domain(config)
         if config.memory_source == AddressSpace.HOST:
             if self.level != 3 or self._config.get("platform") not in ("a2a3", "a5"):
                 raise ValueError("Host-source domains require onboard L3 A2/A3 or A5")
@@ -11903,6 +11910,8 @@ class Worker:
                 if runtime != "tensormap_and_ringbuffer":
                     raise ValueError("A2/A3 SDMA and RDMA domains require tensormap_and_ringbuffer")
             if "rdma" in config.workspace_engines:
+                if platform == "a5" and runtime != "tensormap_and_ringbuffer":
+                    raise ValueError("A5 RDMA domains require tensormap_and_ringbuffer")
                 rdma = config.rdma_config()
                 if rdma.roce_ips and len(rdma.roce_ips) != len(config.members):
                     raise ValueError("roce_ips must have one device address per domain member")
@@ -11913,8 +11922,11 @@ class Worker:
                     raise ValueError(
                         "URMA domain workspaces require the A5 tensormap_and_ringbuffer or host_build_graph runtime"
                     )
-                if config.memory_source == AddressSpace.HOST and config.members != tuple(range(len(config.members))):
-                    raise ValueError("Host-source URMA requires ranks in dense prefix order")
+                if config.memory_source == AddressSpace.HOST:
+                    # Native ranks omit any interleaved L2s on other hosts.
+                    prefix = tuple(self._native_comm_workers())[: len(config.members)]
+                    if config.members != prefix:
+                        raise ValueError("Host-source URMA requires ranks in dense prefix order")
         return config
 
     def _initialize_domain(self, handle, initializer) -> None:
@@ -17172,7 +17184,7 @@ class Worker:
                 session = self._mpi_direct_session
                 spec = next((s for s in self._mpi_direct_worker_specs if s.worker_id == worker_id), None)
                 if session is None or spec is None or not session.topology.supports_host_map(spec):
-                    raise ValueError("Direct MPI MAP requires a same-host A3 chip target with TMR")
+                    raise ValueError("Direct MPI MAP requires a same-host A3 or A5 chip target with TMR")
             return
         mappings = self._l3_host_mappings() if has_map else self._host_group_mappings
         if mappings is not None:
@@ -18575,7 +18587,7 @@ class Worker:
             if session is None or not any(
                 session.topology.supports_host_map(spec) for spec in self._mpi_direct_worker_specs
             ):
-                raise ValueError("Direct MPI MAP requires a same-host A3 chip target with TMR")
+                raise ValueError("Direct MPI MAP requires a same-host A3 or A5 chip target with TMR")
             # MPI pins outer MAP inputs for the Run. Only actual child submissions
             # select a target and register a device mapping on its L2.
             maps = [

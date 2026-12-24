@@ -42,14 +42,14 @@ def test_l3_single_hop_two_lifecycles(st_platform, st_device_ids):
     _check_l3_lifecycles(st_platform, st_device_ids, "mailbox")
 
 
-@pytest.mark.platforms(["a2a3", "a2a3sim"])
+@pytest.mark.platforms(SUCCESS_PLATFORMS)
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
-@pytest.mark.manual(["a2a3"])
+@pytest.mark.manual(["a2a3", "a5"])
 @pytest.mark.direct_mpi
 def test_mpi_l3_single_hop_two_lifecycles(st_platform, st_device_ids, require_mpi):
     require_mpi(native=True, default_mpich=True)
-    _check_l3_lifecycles(st_platform, st_device_ids, None)
+    _check_l3_lifecycles(st_platform, st_device_ids, "mpi" if st_platform.startswith("a5") else None)
 
 
 @pytest.mark.platforms(["a2a3sim"])
@@ -108,7 +108,7 @@ def _check_l3_lifecycles(st_platform, st_device_ids, transport):
         recorder = install_lifecycle_recorder(worker)
         chip_handle = worker.register(chip_callable)
         worker.init()
-        if transport is None:
+        if transport != "mailbox":
             assert worker._mpi_direct_worker_ids == [0]
         run_two_lifecycles(
             worker,
@@ -128,17 +128,17 @@ def _check_l3_lifecycles(st_platform, st_device_ids, transport):
                 recorder.restore()
 
 
-@pytest.mark.platforms(["a2a3", "a2a3sim"])
+@pytest.mark.platforms(SUCCESS_PLATFORMS)
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
-@pytest.mark.manual(["a2a3"])
+@pytest.mark.manual(["a2a3", "a5"])
 @pytest.mark.direct_mpi
 def test_mpi_region_reuses_device_after_host_failure(st_platform, st_device_ids, require_mpi):
     require_mpi(native=True, default_mpich=True)
     device = int(st_device_ids[0])
     chip = build_chip_callable(st_platform)
     provider = "L3/L2[0]"
-    with Worker(level=3, device_ids=[device], platform=st_platform, runtime=_RUNTIME) as worker:
+    with Worker(level=3, device_ids=[device], platform=st_platform, runtime=_RUNTIME, l2_transport="mpi") as worker:
         worker.register(chip)
         worker.init()
         releases = _install_release_probe(worker)
@@ -152,7 +152,7 @@ def test_mpi_region_reuses_device_after_host_failure(st_platform, st_device_ids,
             worker.run(worker.register(fail_after_region_commit, kind="orch"))
         _assert_clean_session(worker, next_transaction_id=2, releases=releases)
 
-    with Worker(level=3, device_ids=[device], platform=st_platform, runtime=_RUNTIME) as worker:
+    with Worker(level=3, device_ids=[device], platform=st_platform, runtime=_RUNTIME, l2_transport="mpi") as worker:
         submit = make_l3_submit(worker.register(chip))
         worker.init()
         releases = _install_release_probe(worker)

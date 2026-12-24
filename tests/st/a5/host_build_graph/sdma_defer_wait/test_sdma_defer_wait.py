@@ -39,7 +39,7 @@ def peer_fetch_orchestration(orch, callables, task_args, config):
             args.add_tensor(
                 _rehosted_ref_for(task_args, getattr(task_args, f"result_{rank}")), TensorArgType.OUTPUT_EXISTING
             )
-            args.add_scalar(domain.device_context(rank, workspace_engines=("sdma",)))
+            args.add_domain_context(domain, rank)
             args.add_scalar(int(task_args.transfer_elements))
             args.add_scalar(int(task_args.local_put))
             orch.submit_next_level(callables.peer_fetch, args, config, worker=rank)
