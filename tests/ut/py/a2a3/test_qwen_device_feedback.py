@@ -263,8 +263,9 @@ def chain_runtime(monkeypatch, tmp_path):
             self.allocations = []
             self._chip_pids = []
 
-        def register(self, chip):
-            return chip
+        def register(self, target, *, kind=None):
+            assert kind in (None, "orch")
+            return target
 
         def init(self):
             pass

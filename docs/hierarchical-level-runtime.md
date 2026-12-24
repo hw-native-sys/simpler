@@ -218,7 +218,7 @@ and enters a mailbox-polling loop (`_child_worker_loop`).
 ```python
 # L3 child: sub-only (or with chips via device_ids)
 l3 = Worker(level=3, num_sub_workers=1)
-l3_sub_handle = l3.register(lambda: verify_result())
+l3_sub_handle = l3.register(lambda args: verify_result())
 
 def my_l3_orch(orch, args, config):
     orch.submit_sub(l3_sub_handle)
@@ -232,7 +232,8 @@ w4.init()
 def my_l4_orch(orch, args, config):
     orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
 
-w4.run(my_l4_orch)
+entry = w4.register(my_l4_orch, kind="orch")
+w4.run(entry)
 w4.close()
 ```
 
@@ -243,10 +244,9 @@ vector index.
 When L4's `WorkerThread` writes a task frame to the L3 child's mailbox, the
 frame carries the callable hash digest plus `config` and `args_blob`. The child
 loop reads the digest, resolves it through its local identity table to a private
-orch-function slot, and calls `inner_worker.run(orch_fn, args, cfg)`. The inner
-Worker opens its own run and scope, executes the orch function with its own
-`Orchestrator`, closes submission, and waits for that run. Each level's orch fn
-receives its own Orchestrator — recursion is symmetric.
+orchestration slot, and starts an inner Worker run. The inner Worker opens
+its own scope, invokes the registered function with its own `Orchestrator`,
+arguments and configuration, closes submission and waits for that run.
 
 **Nested fork ordering**: L3's own children (sub/chip) are forked **inside**
 the L4 child process, in L3's eager `init()` (which the L4 child runs before it

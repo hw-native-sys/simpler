@@ -56,6 +56,11 @@ def run_probe(tmp_path, platform, physical, monkeypatch, invalid=None):
         worker.init()
         assert len(directories) == 1
         root = directories[0]
+
+        def launch(orch, _args, _config):
+            orch.submit_next_level_group(entry, bindings, config, workers=list(range(4)))
+
+        launch_entry = worker.register(launch, kind="orch")
         for round_id in range(1 if invalid else 4):
             bindings, offsets = [], []
             for child, device in enumerate(devices):
@@ -82,15 +87,11 @@ def run_probe(tmp_path, platform, physical, monkeypatch, invalid=None):
             config = CallConfig()
             config.enable_chip_swimlane = 2
             config.output_prefix = str(tmp_path / str(round_id))
-
-            def launch(orch, _args, _config):
-                orch.submit_next_level_group(entry, bindings, config, workers=list(range(4)))
-
             if invalid:
                 with pytest.raises(RuntimeError):
-                    worker.submit(launch).wait(timeout=90)
+                    worker.submit(launch_entry).wait(timeout=90)
             else:
-                worker.submit(launch).wait(timeout=90)
+                worker.submit(launch_entry).wait(timeout=90)
             with (root / "gm").open("rb") as backing:
                 for offset, sentinel in offsets:
                     backing.seek(offset)

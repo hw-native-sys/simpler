@@ -10,6 +10,10 @@ enumerates what each one demonstrates.
 
 ## The lifecycle
 
+Register the root Python orchestration with `kind="orch"`. Pass its handle
+to `run()` or `submit()`. The orchestration uses separate handles for chip
+and CPU tasks.
+
 ```python
 from simpler.worker import Worker
 
@@ -33,7 +37,8 @@ def my_orch(orch, args, cfg):
     orch.submit_sub(postprocess, sub_args)                     # schedule host-side work
 
 try:
-    worker.run(my_orch, args, config)
+    entry = worker.register(my_orch, kind="orch")
+    worker.run(entry, args, config)
 finally:
     worker.close()            # shuts the children down and releases shared memory
 ```
@@ -45,10 +50,9 @@ Three differences from L2 that trip people up:
 - **The orchestration function is Python and runs on the host.** At L2 the
   orchestration is a compiled `.cpp`; at L3 the top-level orchestration is a
   Python callable that hands compiled `ChipCallable`s down to the children.
-- **Register before use.** `init()` is the fork point. Earlier registrations
-  enter the startup snapshot; later registrations are installed through the
-  control plane on eligible live children before `register()` returns. Set up
-  the worker topology before `init()`.
+- **Register before use.** Set up the topology before `init()`. Programs for
+  children can be installed during startup or registered on live children.
+  The root orchestration stays in the application process.
 
 To direct a task at one specific child rather than any free one, see
 [Directed NEXT_LEVEL Scheduling](../../directed-next-level-scheduling.md).

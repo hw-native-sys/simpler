@@ -3018,7 +3018,7 @@ class TestLifecycle:
         hw = Worker(level=3, num_sub_workers=0)
         hw.init()
         try:
-            hw.run(lambda orch, args, cfg: None)
+            hw.run(hw.register(lambda orch, args, cfg: None, kind="orch"))
             with pytest.raises(ValueError, match=r"\(needs a SUB or next-level child\)"):
                 hw.register(lambda args: None)
         finally:
@@ -3684,7 +3684,7 @@ class TestLifecycle:
             def bootstrap(orch, args, cfg):
                 orch.submit_sub(bootstrap_handle)
 
-            hw.run(bootstrap)
+            hw.run(hw.register(bootstrap, kind="orch"))
             counter_name = counter_shm.name
 
             def dynamic_sub(args):
@@ -3699,7 +3699,7 @@ class TestLifecycle:
             def run_dynamic(orch, args, cfg):
                 orch.submit_sub(dynamic_handle)
 
-            hw.run(run_dynamic)
+            hw.run(hw.register(run_dynamic, kind="orch"))
             hw.close()
 
             assert _read_counter(counter_buf) == 1
@@ -3741,7 +3741,7 @@ class TestLifecycle:
 
             def run_blocking():
                 try:
-                    hw.run(lambda orch, args, cfg: orch.submit_sub(blocking_handle))
+                    hw.run(hw.register(lambda orch, args, cfg: orch.submit_sub(blocking_handle), kind="orch"))
                 except BaseException as exc:  # noqa: BLE001
                     run_errors.append(exc)
 
@@ -3785,7 +3785,7 @@ class TestLifecycle:
             assert register_errors == []
             assert len(dynamic_handles) == 1
 
-            hw.run(lambda orch, args, cfg: orch.submit_sub(dynamic_handles[0]))
+            hw.run(hw.register(lambda orch, args, cfg: orch.submit_sub(dynamic_handles[0]), kind="orch"))
             assert _read_counter(counter_buf) == 1
         finally:
             if control_shm.buf is not None:
@@ -3807,14 +3807,15 @@ class TestLifecycle:
             handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
 
-            hw.run(lambda orch, args, cfg: orch.submit_sub(handle))
+            entry_point = hw.register(lambda orch, args, cfg: orch.submit_sub(handle), kind="orch")
+            hw.run(entry_point)
             assert _read_counter(counter_buf) == 1
 
             slot = _slot_for(hw, handle)
             hw.unregister(handle)
             assert slot not in hw._callable_registry
             with pytest.raises(KeyError, match="not live"):
-                hw.run(lambda orch, args, cfg: orch.submit_sub(handle))
+                hw.run(entry_point)
 
             counter_name = counter_shm.name
 
@@ -3827,7 +3828,7 @@ class TestLifecycle:
 
             reused = hw.register(replacement)
             assert _slot_for(hw, reused) == slot
-            hw.run(lambda orch, args, cfg: orch.submit_sub(reused))
+            hw.run(hw.register(lambda orch, args, cfg: orch.submit_sub(reused), kind="orch"))
             hw.close()
 
             assert _read_counter(counter_buf) == 11
@@ -3841,7 +3842,7 @@ class TestLifecycle:
             hw = Worker(level=3, num_sub_workers=1)
             bootstrap_handle = hw.register(lambda args: None)
             hw.init()
-            hw.run(lambda orch, args, cfg: orch.submit_sub(bootstrap_handle))
+            hw.run(hw.register(lambda orch, args, cfg: orch.submit_sub(bootstrap_handle), kind="orch"))
 
             counter_name = counter_shm.name
 
@@ -3853,18 +3854,19 @@ class TestLifecycle:
                     shm.close()
 
             handle = hw.register(dynamic)
-            hw.run(lambda orch, args, cfg: orch.submit_sub(handle))
+            entry_point = hw.register(lambda orch, args, cfg: orch.submit_sub(handle), kind="orch")
+            hw.run(entry_point)
             assert _read_counter(counter_buf) == 1
 
             slot = _slot_for(hw, handle)
             hw.unregister(handle)
             assert slot not in hw._callable_registry
             with pytest.raises(KeyError, match="not live"):
-                hw.run(lambda orch, args, cfg: orch.submit_sub(handle))
+                hw.run(entry_point)
 
             reused = hw.register(dynamic)
             assert _slot_for(hw, reused) == slot
-            hw.run(lambda orch, args, cfg: orch.submit_sub(reused))
+            hw.run(hw.register(lambda orch, args, cfg: orch.submit_sub(reused), kind="orch"))
             hw.close()
 
             assert _read_counter(counter_buf) == 2
@@ -3877,14 +3879,14 @@ class TestLifecycle:
         bootstrap_handle = hw.register(lambda args: None)
         hw.init()
         try:
-            hw.run(lambda orch, args, cfg: orch.submit_sub(bootstrap_handle))
+            hw.run(hw.register(lambda orch, args, cfg: orch.submit_sub(bootstrap_handle), kind="orch"))
 
             def boom(args):
                 raise RuntimeError("dynamic callable boom")
 
             handle = hw.register(boom)
             with pytest.raises(RuntimeError, match="dynamic callable boom"):
-                hw.run(lambda orch, args, cfg: orch.submit_sub(handle))
+                hw.run(hw.register(lambda orch, args, cfg: orch.submit_sub(handle), kind="orch"))
         finally:
             hw.close()
 
@@ -3898,7 +3900,7 @@ class TestLifecycle:
             def bootstrap(orch, args, cfg):
                 orch.submit_sub(bootstrap_handle)
 
-            hw.run(bootstrap)
+            hw.run(hw.register(bootstrap, kind="orch"))
             counter_name = counter_shm.name
 
             def dynamic_sub(args):
@@ -3933,7 +3935,7 @@ class TestLifecycle:
         bootstrap_handle = hw.register(lambda args: None)
         hw.init()
         try:
-            hw.run(lambda orch, args, cfg: orch.submit_sub(bootstrap_handle))
+            hw.run(hw.register(lambda orch, args, cfg: orch.submit_sub(bootstrap_handle), kind="orch"))
             worker_impl = hw._worker
             assert worker_impl is not None
             results = worker_impl.broadcast_control_all(WorkerType.SUB, _CTRL_PY_REGISTER, b"bad", bytes([6]) * 32)
@@ -3948,7 +3950,7 @@ class TestLifecycle:
         bootstrap_handle = hw.register(lambda args: None)
         hw.init()
         try:
-            hw.run(lambda orch, args, cfg: orch.submit_sub(bootstrap_handle))
+            hw.run(hw.register(lambda orch, args, cfg: orch.submit_sub(bootstrap_handle), kind="orch"))
             worker_impl = hw._worker
             assert worker_impl is not None
             with pytest.raises(RuntimeError, match="payload pointer and size"):
@@ -4026,7 +4028,7 @@ class TestLifecycle:
         bootstrap_handle = hw.register(lambda args: None)
         hw.init()
         try:
-            hw.run(lambda orch, args, cfg: orch.submit_sub(bootstrap_handle))
+            hw.run(hw.register(lambda orch, args, cfg: orch.submit_sub(bootstrap_handle), kind="orch"))
             worker_impl = hw._worker
             assert worker_impl is not None
             register_results = worker_impl.broadcast_control_all(
@@ -4058,7 +4060,7 @@ class TestLifecycle:
         bootstrap_handle = hw.register(lambda args: None)
         hw.init()
         try:
-            hw.run(lambda orch, args, cfg: orch.submit_sub(bootstrap_handle))
+            hw.run(hw.register(lambda orch, args, cfg: orch.submit_sub(bootstrap_handle), kind="orch"))
             before = dict(hw._callable_registry)
 
             def captures_lock(args):
@@ -4221,7 +4223,7 @@ class TestSingleSubTask:
             def orch(o, args, cfg):
                 o.submit_sub(handle)
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             hw.close()
 
             assert _read_counter(counter_buf) == 1
@@ -4241,7 +4243,7 @@ class TestSingleSubTask:
                 for _ in range(3):
                     o.submit_sub(handle)
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             hw.close()
 
             assert _read_counter(counter_buf) == 3
@@ -4618,7 +4620,7 @@ class TestRunHandle:
                 o.submit_sub(target)
                 callback_done = True
 
-            handle = hw.submit(orch)
+            handle = hw.submit(hw.register(orch, kind="orch"))
             assert isinstance(handle, RunHandle)
             assert callback_done
             assert not handle.done
@@ -4664,7 +4666,7 @@ class TestRunHandle:
             second_target = hw.register(second_task)
             hw.init()
 
-            first = hw.submit(lambda o, _args, _cfg: o.submit_sub(first_target))
+            first = hw.submit(hw.register(lambda o, _args, _cfg: o.submit_sub(first_target), kind="orch"))
             deadline = time.monotonic() + 3.0
             while _get_flag(state_buf, 0) == 0 and time.monotonic() < deadline:
                 time.sleep(0.001)
@@ -4677,7 +4679,7 @@ class TestRunHandle:
                 o.submit_sub(second_target)
                 second_callback_done = True
 
-            second = hw.submit(second_graph)
+            second = hw.submit(hw.register(second_graph, kind="orch"))
             assert second_callback_done
             assert hw._orch is not None
             native_orch = hw._orch._o
@@ -4685,7 +4687,9 @@ class TestRunHandle:
             def third_graph(_o, _args, _cfg):
                 third_callback.set()
 
-            submitter = threading.Thread(target=lambda: third_result.setdefault("handle", hw.submit(third_graph)))
+            submitter = threading.Thread(
+                target=lambda: third_result.setdefault("handle", hw.submit(hw.register(third_graph, kind="orch")))
+            )
             submitter.start()
             _wait_for_observed_state(
                 lambda: native_orch._begin_run_waiter_count_for_test() == 1,
@@ -4725,7 +4729,7 @@ class TestRunHandle:
                 raise ValueError("bad graph")
 
             with pytest.raises(ValueError, match="bad graph"):
-                hw.submit(bad_graph)
+                hw.submit(hw.register(bad_graph, kind="orch"))
             assert not hw._accepted_run_handles
         finally:
             hw.close()
@@ -4741,8 +4745,8 @@ class TestRunHandle:
             failed_target = hw.register(fail)
             good_target = hw.register(lambda _args: _increment_counter(counter_buf))
             hw.init()
-            failed = hw.submit(lambda o, _args, _cfg: o.submit_sub(failed_target))
-            good = hw.submit(lambda o, _args, _cfg: o.submit_sub(good_target))
+            failed = hw.submit(hw.register(lambda o, _args, _cfg: o.submit_sub(failed_target), kind="orch"))
+            good = hw.submit(hw.register(lambda o, _args, _cfg: o.submit_sub(good_target), kind="orch"))
 
             with pytest.raises(RuntimeError, match="first run failed"):
                 failed.wait()
@@ -4767,7 +4771,8 @@ class TestRunHandle:
 
             target = hw.register(delayed)
             hw.init()
-            handle = hw.submit(lambda o, _args, _cfg: o.submit_sub(target))
+            root_entry = hw.register(lambda o, _args, _cfg: o.submit_sub(target), kind="orch")
+            handle = hw.submit(root_entry)
             close_waiting = threading.Event()
             run_handle_wait = RunHandle.wait
 
@@ -4797,7 +4802,7 @@ class TestRunHandle:
             assert close_wait_observed == [True], "close never waited for the accepted run handle"
             assert handle.done
             with pytest.raises(RuntimeError, match="requires an initialized"):
-                hw.submit(lambda *_args: None)
+                hw.submit(root_entry)
         finally:
             state_shm.close()
             state_shm.unlink()
@@ -4901,7 +4906,9 @@ class TestRunHandle:
             callback_entered.set()
             assert callback_release.wait(5.0)
 
-        submitter = threading.Thread(target=lambda: result.setdefault("handle", hw.submit(orch)))
+        submitter = threading.Thread(
+            target=lambda: result.setdefault("handle", hw.submit(hw.register(orch, kind="orch")))
+        )
         submitter.start()
         assert callback_entered.wait(3.0)
         real_monotonic = worker_mod._monotonic
@@ -4935,7 +4942,7 @@ class TestRunHandle:
         assert isinstance(handle, RunHandle)
         assert handle.done
 
-    def test_orchestration_callable_is_kept_alive_until_completion(self):
+    def test_orchestration_callable_is_kept_alive_until_unregistered(self):
         class Keepalive:
             pass
 
@@ -4959,12 +4966,15 @@ class TestRunHandle:
                 assert held is not None
                 o.submit_sub(target)
 
-            handle = hw.submit(orch)
+            root_entry = hw.register(orch, kind="orch")
+            handle = hw.submit(root_entry)
             del orch, token
             gc.collect()
             assert token_ref() is not None
             _set_flag(state_buf, 0, 1)
             handle.wait(5.0)
+            assert token_ref() is not None
+            hw.unregister(root_entry)
             gc.collect()
             assert token_ref() is None
             hw.close()
@@ -4990,8 +5000,9 @@ class TestRunHandle:
         def callback(*_args):
             return None
 
-        worker.run(callback, args="args", config="config")
-        assert events == [("submit", callback, "args", "config"), ("wait",)]
+        root_entry = worker.register(callback, kind="orch")
+        worker.run(root_entry, args="args", config="config")
+        assert events == [("submit", root_entry, "args", "config"), ("wait",)]
 
     def test_serialization_drain_does_not_swallow_async_interrupt(self, monkeypatch):
         handle = RunHandle._completed(Worker(level=3, num_sub_workers=0))
@@ -9328,7 +9339,7 @@ class TestSubmitReturnValue:
                 result = o.submit_sub(handle)
                 captured.append(result)
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             hw.close()
 
             assert captured == [None]
@@ -9355,7 +9366,7 @@ class TestScope:
             def orch(o, args, cfg):
                 o.submit_sub(handle)
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             hw.close()
 
             assert _read_counter(counter_buf) == 1
@@ -9379,7 +9390,7 @@ class TestScope:
                     o.submit_sub(handle)
                 o.submit_sub(handle)  # back on outer-scope ring
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             hw.close()
 
             assert _read_counter(counter_buf) == 3
@@ -9410,7 +9421,7 @@ class TestScope:
                 inner = o.alloc((32,), DataType.FLOAT32)
                 assert inner.base != 0
 
-        hw.run(orch)
+        hw.run(hw.register(orch, kind="orch"))
         hw.close()
 
     def test_user_nested_scope_three_deep(self):
@@ -9432,7 +9443,7 @@ class TestScope:
                             with o.scope():
                                 o.submit_sub(handle)  # clamps to ring 3
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             hw.close()
             assert _read_counter(counter_buf) == 5
         finally:
@@ -9459,7 +9470,7 @@ class TestOrchAlloc:
                     with pytest.raises(ValueError):
                         allocate((1073741823, 1073741825, 16), DataType.UINT8)
 
-            worker.run(graph)
+            worker.run(worker.register(graph, kind="orch"))
         finally:
             worker.close()
 
@@ -9482,7 +9493,7 @@ class TestOrchAlloc:
             sub_args.add_tensor(ref, TensorArgType.INPUT)
             o.submit_sub(handle, sub_args)
 
-        hw.run(orch)
+        hw.run(hw.register(orch, kind="orch"))
         hw.close()
 
         assert len(captured) == 1
@@ -9520,7 +9531,7 @@ class TestOrchAlloc:
                 c_args.add_tensor(inter.tensor((128,), DataType.FLOAT32), TensorArgType.INPUT)
                 o.submit_sub(consumer_handle, c_args)
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             hw.close()
 
             # Both ran (we don't assert order strictly — relies on dep enforcement
@@ -9542,7 +9553,7 @@ class TestOrchAlloc:
             # No submits using these — synthetic slots' fanout_total = 1 (scope only)
             # scope_end's release_ref alone hits the threshold (sim self + scope = 2 = total + 1).
 
-        hw.run(orch)
+        hw.run(hw.register(orch, kind="orch"))
         hw.close()
         # If munmap leaks or the slot doesn't reach CONSUMED, drain hangs above.
 
@@ -9561,8 +9572,9 @@ class TestOrchAlloc:
                 args.add_tensor(inter.tensor((64,), DataType.FLOAT32), TensorArgType.INPUT)
                 o.submit_sub(handle, args)
 
+            root_entry = hw.register(orch, kind="orch")
             for _ in range(8):
-                hw.run(orch)
+                hw.run(root_entry)
 
             hw.close()
             assert _read_counter(marker_buf) == 8
@@ -9604,7 +9616,7 @@ class TestSubCallableArgs:
                 sub_args.add_tensor(cref, TensorArgType.INPUT)
                 o.submit_sub(handle, sub_args)
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             hw.close()
 
             assert _read_counter(result_buf) == 1, "Sub callable did not receive correct args"
@@ -9630,7 +9642,7 @@ class TestSubCallableArgs:
                 sub_args.add_scalar(42)
                 o.submit_sub(handle, sub_args)
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             hw.close()
 
             assert _read_counter(result_buf) == 1, "Sub callable did not receive correct scalar"
@@ -9654,7 +9666,7 @@ class TestSubCallableArgs:
             def orch(o, args, cfg):
                 o.submit_sub(handle)
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             hw.close()
 
             assert _read_counter(result_buf) == 1, "Sub callable did not receive empty args"

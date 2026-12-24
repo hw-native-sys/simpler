@@ -539,7 +539,7 @@ class TestReadyBarrierHappyPath:
             def l4_orch(orch, args, config):
                 orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
 
-            w4.run(l4_orch)
+            w4.run(w4.register(l4_orch, kind="orch"))
             assert _read_counter(counter_buf) == 1
         finally:
             if w4 is not None:
@@ -581,7 +581,7 @@ class TestReadyBarrierHappyPath:
                 orch.submit_next_level(ha, TaskArgs(), CallConfig(), worker=l3a_worker_id)
                 orch.submit_next_level(hb, TaskArgs(), CallConfig(), worker=l3b_worker_id)
 
-            w4.run(l4_orch)
+            w4.run(w4.register(l4_orch, kind="orch"))
             assert _read_counter(a_buf) == 1
             assert _read_counter(b_buf) == 1
         finally:
@@ -633,11 +633,12 @@ class TestEagerInitContract:
             def orch(o, a, c):
                 o.submit_sub(sub)
 
+            root_entry = hw.register(orch, kind="orch")
             for expected_count in (1, 2):
                 hw._start_hierarchical()
                 assert tuple(hw._sub_pids) == child_pids
                 assert hw._hierarchical_started is True
-                hw.run(orch)
+                hw.run(root_entry)
                 assert _read_counter(counter_buf) == expected_count
         finally:
             hw.close()
@@ -680,7 +681,7 @@ class TestEagerInitContract:
             def orch(o, a, c):
                 o.submit_sub(sub)
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             assert calls["n"] == 0
             assert _read_counter(counter_buf) == 1
         finally:
@@ -1519,7 +1520,7 @@ class TestLevel2Lifecycle:
 
         def handle_two_tasks(_buf, _addr, *, handle_task, **_kwargs):
             # Core Swimlane is enabled only on the outer worker. Then reverse them and fail after the leaf dispatch.
-            monkeypatch.setattr(inner, "run", lambda *args: None)
+            monkeypatch.setattr(inner, "_run_dispatched", lambda *args: None)
             assert handle_task(parent_buf, parent_buf) == (0, "")
             parent_addr = worker_mod._buffer_field_addr(parent_buf, worker_mod._OFF_A5_CORE_SWIMLANE_USED)
             assert worker_mod._mailbox_load_i32(parent_addr) == 0
@@ -1531,7 +1532,7 @@ class TestLevel2Lifecycle:
                 )
                 raise ValueError("after Core Swimlane")
 
-            monkeypatch.setattr(inner, "run", run_then_fail)
+            monkeypatch.setattr(inner, "_run_dispatched", run_then_fail)
             code, message = handle_task(parent_buf, parent_buf)
             assert code and "after Core Swimlane" in message
             assert worker_mod._mailbox_load_i32(parent_addr) == 1
@@ -1682,8 +1683,9 @@ class TestLevel2Lifecycle:
         monkeypatch.setattr(Worker, "_submit_locked", paused_run)
         w = self._make_l2(monkeypatch)  # owner = this (main) thread
         with _hard_timeout(_TEST_WALL_BUDGET_S):
+            handle = w.register(chip_callable())
             w.init()
-            rt = threading.Thread(target=lambda: w.run(lambda *_a: None))
+            rt = threading.Thread(target=lambda: w.run(handle))
             rt.start()
             try:
                 assert entered.wait(3.0)  # run() admitted, holding a lease
@@ -1723,8 +1725,9 @@ class TestLevel2Lifecycle:
         monkeypatch.setattr(Worker, "_submit_locked", reentrant_run)
         w = self._make_l2(monkeypatch)  # owner = main
         with _hard_timeout(_TEST_WALL_BUDGET_S):
+            handle = w.register(chip_callable())
             w.init()
-            w.run(lambda *_a: None)  # inside, calls w.close() -> rejected
+            w.run(handle)  # inside, calls w.close() -> rejected
             assert isinstance(result["close_err"], RuntimeError)
             assert "within a run" in str(result["close_err"])
             w.close()  # after the op returns, close succeeds
@@ -1749,8 +1752,9 @@ class TestLevel2Lifecycle:
         monkeypatch.setattr(Worker, "_submit_locked", paused_run)
         w = self._make_l2(monkeypatch)  # owner = main
         with _hard_timeout(_TEST_WALL_BUDGET_S):
+            handle = w.register(chip_callable())
             w.init()
-            rt = threading.Thread(target=lambda: _run_catch(lambda: w.run(lambda *_a: None)))
+            rt = threading.Thread(target=lambda: _run_catch(lambda: w.run(handle)))
             rt.start()
             try:
                 assert entered.wait(3.0)
@@ -1787,8 +1791,9 @@ class TestLevel2Lifecycle:
         monkeypatch.setattr(Worker, "_submit_locked", paused_run)
         w = self._make_l2(monkeypatch)  # owner = main
         with _hard_timeout(_TEST_WALL_BUDGET_S):
+            handle = w.register(chip_callable())
             w.init()
-            rt = threading.Thread(target=lambda: _run_catch(lambda: w.run(lambda *_a: None)))
+            rt = threading.Thread(target=lambda: _run_catch(lambda: w.run(handle)))
             rt.start()
             try:
                 assert entered.wait(3.0)

@@ -60,7 +60,8 @@ def test_relay_through_l6_and_expire_borrowed_programs(transport, require_mpi):
         sub = cpu.register(_cpu, kind="sub")
         root.init()
         args = _args(relay, relay, dispatch, sub)
-        run = root.submit(_relay, args)
+        relay_entry = root.register(_relay, kind="orch")
+        run = root.submit(relay_entry, args)
         try:
             with pytest.raises(RuntimeError, match="unretired run"):
                 cpu.unregister(sub)
@@ -71,8 +72,8 @@ def test_relay_through_l6_and_expire_borrowed_programs(transport, require_mpi):
         other = root.register(_cpu, kind="sub", level=2)
         cpu.unregister(sub)
         with pytest.raises(KeyError, match="not live"):
-            root.run(_relay, args)
-        root.run(_relay, _args(relay, relay, dispatch, other))
+            root.run(relay_entry, args)
+        root.run(relay_entry, _args(relay, relay, dispatch, other))
         root.unregister(other)
         assert args.handle(0) is relay
         assert args.snapshot_for_replay() is None
@@ -105,12 +106,13 @@ def test_group_validates_every_member_and_rejects_foreign_or_stale_handles():
                 orch.submit_next_level_group(dispatch, [members[0]] * 2, cfg, workers=ids)
             orch.submit_next_level_group(dispatch, members, cfg, workers=ids)
 
+        group_entry = root.register(group, kind="orch")
         with pytest.raises(KeyError, match="not live"):
-            root.run(group, _args(stale))
+            root.run(group_entry, _args(stale))
         with Worker(level=3, num_sub_workers=1) as foreign:
             with pytest.raises(KeyError, match="does not belong"):
-                root.run(group, _args(foreign.register(_cpu)))
-        root.run(group, TaskArgs())
+                root.run(group_entry, _args(foreign.register(_cpu)))
+        root.run(group_entry, TaskArgs())
 
 
 @pytest.mark.parametrize("transport", ["mailbox", pytest.param("mpi", marks=pytest.mark.direct_mpi)])
@@ -133,12 +135,15 @@ def test_registration_restricts_each_branch_before_group_admission(transport, re
                 orch.submit_next_level_group(dispatch, [_args(cpu), _args(cpu)], cfg, workers=[0, 1])
             orch.submit_next_level_group(dispatch, [_args(cpu), _args(task)], cfg, workers=[0, 1])
 
-        root.run(check, TaskArgs())
+        root.run(root.register(check, kind="orch"), TaskArgs())
         root.unregister(dispatch)
         root.unregister(task)
         second = root.child("second")
         unused = second.register(lambda args: None, kind="sub")
-        run = root.submit(lambda orch, args, cfg: orch.submit_next_level(local, args, cfg, worker=0), _args(cpu))
+        run = root.submit(
+            root.register(lambda orch, args, cfg: orch.submit_next_level(local, args, cfg, worker=0), kind="orch"),
+            _args(cpu),
+        )
         try:
             second.unregister(unused)
             with pytest.raises(RuntimeError, match="unretired run"):
@@ -175,4 +180,7 @@ def test_lost_mailbox_reply_rolls_back_only_the_new_subtree_loans(monkeypatch):
             with pytest.raises(TimeoutError, match="lost registration reply"):
                 root.register(_cpu, kind="sub", level=2)
         assert sorted(releases) == [0, 1]
-        root.run(lambda orch, args, cfg: orch.submit_next_level(dispatch, args, cfg, worker=0), _args(sub))
+        root.run(
+            root.register(lambda orch, args, cfg: orch.submit_next_level(dispatch, args, cfg, worker=0), kind="orch"),
+            _args(sub),
+        )

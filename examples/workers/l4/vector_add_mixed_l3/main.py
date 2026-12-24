@@ -150,7 +150,8 @@ def run(*, platform="a2a3", runtime="tensormap_and_ringbuffer", cache_only=False
             orch.submit_next_level(dispatcher, local_args, cfg, worker=local_worker)
             orch.submit_next_level(dispatcher, remote_args, cfg, worker=remote_worker)
 
-        worker.run(parent_orch)
+        entry = worker.register(parent_orch, kind="orch")
+        worker.run(entry)
         _check_outputs("local", local_outputs)
         _check_outputs("remote", remote_outputs)
 

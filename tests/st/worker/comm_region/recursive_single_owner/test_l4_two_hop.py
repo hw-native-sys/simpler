@@ -79,12 +79,13 @@ def test_mpi_l4_two_hop_provider_drain(mpi_two_hop):
         region.counter(_DATA_READY_COUNTER).notify(1, NotifyOp.Set)
         submit(orch, region, cfg)
 
+    probe = worker.register(lambda *_: pytest.fail("L4 admitted work after its L2 provider drained"), kind="orch")
     with pytest.raises(RuntimeError, match="channel unknown opcode"):
-        worker.run(fail_provider)
+        worker.run(worker.register(fail_provider, kind="orch"))
     assert recorder.events()[-1][0] == _LifecycleEventKind.RELEASE_RESULT
     assert not worker._region_instance_registry._instances
     with pytest.raises(RuntimeError, match="no further work is admitted"):
-        worker.run(lambda *_: pytest.fail("L4 admitted work after its L2 provider drained"))
+        worker.run(probe)
 
 
 @pytest.mark.manual(["a5"])

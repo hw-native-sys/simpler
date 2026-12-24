@@ -1,10 +1,13 @@
 # Python Callable Serialization for L3+ Register
 
-This document describes the current serialized-Python callable payload used by
-hierarchical `Worker.register` for Python callables. The public registration
-contract is defined in
-[callable-identity-registration.md](callable-identity-registration.md):
-registration returns a `CallableHandle`, task frames carry the handle hash
+On a declared Worker tree, `Worker.register` uses this serialized Python
+payload for SubWorker programs. Child schedulers use a `PYTHON_IMPORT`
+descriptor on both Local Mailbox and Direct MPI.
+An orchestration registered only for the root runs in the application
+process and can capture live objects without serializing them. See the
+[root execution contract](callable-identity-registration.md#running-a-registered-program-at-the-root).
+
+Registration returns a `CallableHandle`. Task frames carry the handle hash
 digest, and integer execution slots remain target-local internals.
 
 ## Payload Envelope
@@ -98,10 +101,9 @@ hashid are rejected until the Worker is restarted.
 
 ## Supported Targets
 
-Python callable serialization applies to Python-capable hierarchical children:
-
-- SUB workers for `orch.submit_sub`;
-- next-level Worker child dispatch loops for Python orchestration callables.
+SubWorkers run serialized callables through `orch.submit_sub`. A level-based
+Worker assembled with `add_worker()` also uses this payload for its local
+Python child dispatch loops.
 
 It does not populate an inner Worker's own registry for callables that are
 owned by that inner Worker. Those must be registered on the inner Worker.

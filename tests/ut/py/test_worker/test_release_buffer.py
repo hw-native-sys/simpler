@@ -301,8 +301,8 @@ class TestTouchedIdentityTracking:
             with monkeypatch.context() as scoped:
                 scoped.setattr(w, "_orch", orch)
                 scoped.setattr(w, "_chip_shms", [object(), object()])
-                w.run(graph)
-                w.run(successor)
+                w.run(w.register(graph, kind="orch"))
+                w.run(w.register(successor, kind="orch"))
         finally:
             w.close()
 

@@ -158,7 +158,8 @@ def run(platform: str, device_id: int, *, l2_transport: str | None = None) -> in
                 orch.submit_next_level(chip_handle, ta, cfg, worker=0)
 
         print("[child_memory] running two kernels with one device weight...")
-        worker.run(orch_fn, args=None, config=CallConfig())
+        entry = worker.register(orch_fn, kind="orch")
+        worker.run(entry, args=None, config=CallConfig())
         memory.free(w_h)
 
         # --- 3. Verify — both outputs must equal the same golden, and they must agree with each other

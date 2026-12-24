@@ -189,7 +189,8 @@ def run(device_ids: list[int], platform: str = "a2a3", *, l2_transport: str | No
             orch.submit_next_level_group(chip_handle, args_list, cfg, workers=list(range(nranks)))
 
         print(f"[allreduce] running {nranks}-chip allreduce DAG...")
-        worker.run(orch_fn, args=None, config=CallConfig())
+        entry = worker.register(orch_fn, kind="orch")
+        worker.run(entry, args=None, config=CallConfig())
 
         assert domains[0].freed and not worker.live_domains
         if not check_outputs(host_outputs):

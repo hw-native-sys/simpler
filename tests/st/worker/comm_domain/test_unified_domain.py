@@ -68,7 +68,7 @@ def test_retained_domain_reaches_chip_in_second_run(st_platform, st_device_ids, 
             args.add_tensor(output.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
             cached_args.append(args)
 
-        worker.run(first)
+        worker.run(worker.register(first, kind="orch"))
         domain = saved[0]
 
         def second(orch, _args, cfg):
@@ -90,7 +90,7 @@ def test_retained_domain_reaches_chip_in_second_run(st_platform, st_device_ids, 
                 domain.release()
                 assert domain.released and not domain.freed
 
-        run = worker.submit(second)
+        run = worker.submit(worker.register(second, kind="orch"))
         if cached:
             assert run._resources.live_domains.get("tp") is domain
             assert not run._resources.requires_ordered_cleanup
@@ -123,11 +123,13 @@ def test_retained_domain_submits_cached_l2_work_before_activation(st_platform, s
         chip = worker.register(build_chip_callable(st_platform))
         worker.init()
         outputs = [worker.create_buffer(_NBYTES) for _ in range(2)]
-        worker.run(lambda orch, *_: orch.allocate_domain(**_payload_request([0])))
+        worker.run(worker.register(lambda orch, *_: orch.allocate_domain(**_payload_request([0])), kind="orch"))
         domain = worker.live_domains["tp"]
         with domain.request():
             data = struct.pack(f"<{_NUMEL}f", *([35.0] * _NUMEL))
-            worker.run(lambda orch, *_: orch.copy_to_domain(domain, 0, data, buffer="payload"))
+            worker.run(
+                worker.register(lambda orch, *_: orch.copy_to_domain(domain, 0, data, buffer="payload"), kind="orch")
+            )
             payload = domain.member(0).buffers["payload"].tensor([_NUMEL], DataType.FLOAT32)
 
             def dispatch(orch, args, cfg):
@@ -141,9 +143,10 @@ def test_retained_domain_submits_cached_l2_work_before_activation(st_platform, s
                 return args
 
             completions = []
-            gate = worker.submit(lambda *_: None, completion_callback=completions.append)
-            first = worker.submit(dispatch, task(outputs[0]), success_predecessor=gate)
-            second = worker.submit(dispatch, task(outputs[1]))
+            gate = worker.submit(worker.register(lambda *_: None, kind="orch"), completion_callback=completions.append)
+            dispatch_entry = worker.register(dispatch, kind="orch")
+            first = worker.submit(dispatch_entry, task(outputs[0]), success_predecessor=gate)
+            second = worker.submit(dispatch_entry, task(outputs[1]))
             assert not completions
             gate.result()
         assert completions == [None]
@@ -184,9 +187,10 @@ def test_global_release_waits_only_for_a_participating_l2(st_platform, st_device
 
         # Warm the Host mappings so the held task can prepare on this L2 before activation.
         source.shm.buf[:] = bytes(_NBYTES)
-        worker.run(dispatch, args)
+        dispatch_entry = worker.register(dispatch, kind="orch")
+        worker.run(dispatch_entry, args)
         source.shm.buf[:] = struct.pack(f"<{_NUMEL}f", *([35.0] * _NUMEL))
-        worker.run(lambda orch, *_: orch.allocate_domain(**_payload_request([0])))
+        worker.run(worker.register(lambda orch, *_: orch.allocate_domain(**_payload_request([0])), kind="orch"))
         domain = worker.live_domains["tp"]
         commands = []
         control = worker._global_domain_control
@@ -199,8 +203,11 @@ def test_global_release_waits_only_for_a_participating_l2(st_platform, st_device
         monkeypatch.setattr(worker, "_global_domain_control", observe)
         with domain.request():
             completions = []
-            first = worker.submit(lambda orch, *_: orch.get_domain("tp"), completion_callback=completions.append)
-            second = worker.submit(dispatch, args, success_predecessor=first)
+            first = worker.submit(
+                worker.register(lambda orch, *_: orch.get_domain("tp"), kind="orch"),
+                completion_callback=completions.append,
+            )
+            second = worker.submit(dispatch_entry, args, success_predecessor=first)
             assert not completions
             domain.release()
             first.result()
@@ -254,17 +261,19 @@ def test_mpi_retained_domain_reaches_chip_in_second_run(st_platform, st_device_i
                 saved[:] = [args]
             orch.submit_next_level(chip, saved[0], cfg, worker=0)
 
-        worker.run(initialize)
+        worker.run(worker.register(initialize, kind="orch"))
         domain = domains[0]
         identity = domain.member(0).buffers["payload"].identity
         with domain.request():
+            graph_entry = worker.register(graph, kind="orch")
+
+            def fill(orch, _args, _cfg):
+                orch.copy_to_domain(domain, 0, struct.pack(f"<{_NUMEL}f", *([value] * _NUMEL)), buffer="payload")
+
+            fill_entry = worker.register(fill, kind="orch")
             for value in (35.0, 17.0):
-
-                def fill(orch, _args, _cfg):
-                    orch.copy_to_domain(domain, 0, struct.pack(f"<{_NUMEL}f", *([value] * _NUMEL)), buffer="payload")
-
-                worker.run(fill)
-                worker.submit(graph).wait()
+                worker.run(fill_entry)
+                worker.submit(graph_entry).wait()
                 assert domain.member(0).buffers["payload"].identity == identity
                 with output.host_view() as view:
                     assert struct.unpack_from(f"<{_NUMEL}f", view) == (value * 2,) * _NUMEL
@@ -333,7 +342,7 @@ def _check_l4_retained_domain(worker, node, forward_handle, *, digest=None):
         orch.copy_to_domain(domain, 0, struct.pack(f"<{_NUMEL}f", *([35.0] * _NUMEL)), buffer="payload")
         saved.append(domain)
 
-    worker.run(first)
+    worker.run(worker.register(first, kind="orch"))
     allocation_count = worker._next_alloc_id
     assert not saved[0].released and not saved[0].freed
 
@@ -350,6 +359,6 @@ def _check_l4_retained_domain(worker, node, forward_handle, *, digest=None):
         domain.release()
         assert domain.released and not domain.freed
 
-    worker.run(second)
+    worker.run(worker.register(second, kind="orch"))
     assert saved[0].freed and worker.live_domains == {}
     assert struct.unpack_from(f"<{_NUMEL}f", output.shm.buf) == (70.0,) * _NUMEL

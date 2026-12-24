@@ -110,7 +110,9 @@ class TestPostForkHostBufferZeroCopy(SceneTestCase):
             a.fill_(5.0)  # in place → lands directly in the child-visible shm
             b.fill_(7.0)
             out.zero_()
-            worker.run(_one_task_orch(chip_handle, ba, bb, bout), args=None, config=CallConfig())
+            worker.run(
+                worker.register(_one_task_orch(chip_handle, ba, bb, bout), kind="orch"), args=None, config=CallConfig()
+            )
             result = torch.allclose(out, _golden(a, b), rtol=self.RTOL, atol=self.ATOL)
         finally:
             # Drop the views before freeing so the shm releases promptly, and do it

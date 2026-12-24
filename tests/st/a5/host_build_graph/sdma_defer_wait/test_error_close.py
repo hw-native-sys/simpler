@@ -115,7 +115,7 @@ def test_sdma_error_keeps_domain_unreclaimed(st_platform, st_device_ids, ranks, 
 
             chip_config = CallConfig()
             chip_config.outer_calendar_hash = 0
-            return worker.submit(orchestrate, config=chip_config)
+            return worker.submit(worker.register(orchestrate, kind="orch"), config=chip_config)
 
         submit(False).wait(timeout=30)
         domain = domains[0]

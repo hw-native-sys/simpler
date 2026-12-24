@@ -69,6 +69,8 @@ def test_default_hbg_accepts_bulk_host_inputs(st_platform, st_device_ids, requir
                 view[:] = scalar.pack(value) * elements
             args.add_tensor(buffer.tensor((elements,), DataType.FLOAT32), tag)
 
-        worker.run(lambda orch, _, cfg: orch.submit_next_level(handle, args, cfg, worker=0))
+        worker.run(
+            worker.register(lambda orch, _, cfg: orch.submit_next_level(handle, args, cfg, worker=0), kind="orch")
+        )
         with buffer.host_view() as view:
             assert tile.unpack(view) == (42.0,) * tile_elements

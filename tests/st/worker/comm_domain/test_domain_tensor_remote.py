@@ -149,7 +149,7 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
                 ] + [(result, TensorArgType.OUTPUT_EXISTING)]
                 cached_args.append(route_args(domain, rank, tensors))
 
-        worker.run(first)
+        worker.run(worker.register(first, kind="orch"))
         domain, allocation_count = saved[0], worker._next_alloc_id
         old_ref = domain.ref
         identities = [args.tensor(0).buffer.identity for args in cached_args]
@@ -163,7 +163,7 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
             if not cached:
                 domain.release()
 
-        run = worker.submit(second)
+        run = worker.submit(worker.register(second, kind="orch"))
         if cached:
             assert not run._resources.requires_ordered_cleanup
             assert run._resources.live_global_domains["tp"] is domain
@@ -206,7 +206,7 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
                 ]
                 orch.submit_next_level(routes[node], route_args(replacement, rank, tensors, True), cfg, worker=node)
 
-        worker.run(rebuild)
+        worker.run(worker.register(rebuild, kind="orch"))
 
         def finish(orch, _args, _cfg):
             replacement = orch.get_domain("tp")
@@ -223,7 +223,7 @@ def exercise_domain_tensors(worker, members, platform, *, local=None, cached=Tru
                 )
             replacement.release()
 
-        worker.run(finish)
+        worker.run(worker.register(finish, kind="orch"))
         assert saved[1].freed and worker.live_domains == {}
     finally:
         worker.close()
@@ -331,8 +331,10 @@ def test_nested_spmd_reads_peer_outputs_through_borrowed_domain(st_platform, st_
                 assert struct.unpack(f"<{COUNT}f", data) == expected
             domain.release()
 
+        submit_entry = worker.register(submit, kind="orch")
+        verify_entry = worker.register(verify, kind="orch")
         for offset in (0, 17):
-            worker.run(submit)
-            worker.run(verify)
+            worker.run(submit_entry)
+            worker.run(verify_entry)
             assert domains[-1].freed and not worker.live_domains
         assert domains[0].domain_id != domains[1].domain_id

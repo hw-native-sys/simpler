@@ -134,12 +134,13 @@ accepted handles within one cleanup budget before tearing down the worker
 tree. If that budget expires, teardown remains unattempted and the closed
 worker retains the handles/tree for a later `close()` retry.
 
-`Worker.run` remains source-compatible and blocking:
+Register the root orchestration once. `Worker.run` waits for the submitted
+run to finish. The next example runs two batches with the same entry.
 
 ```python
-worker.run(orchestration, args, config)
-# Equivalent to:
-worker.submit(orchestration, args, config).wait()
+entry = worker.register(orchestration, kind="orch")
+worker.run(entry, first_args, config)
+worker.submit(entry, second_args, config).wait()
 ```
 
 L2 `submit()` returns a `RunHandle` for the run admitted by its native

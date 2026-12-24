@@ -101,7 +101,7 @@ class TestGroupBasic:
             def orch(o, args, cfg):
                 o.submit_sub_group(handle, [TaskArgs(), TaskArgs()])
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             hw.close()
 
             assert _read(counter) == 2, f"Expected 2, got {_read(counter)}"
@@ -134,7 +134,7 @@ class TestGroupBasic:
             def orch(o, args, cfg):
                 o.submit_sub_group(handle, [TaskArgs()])
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             hw.close()
 
             assert _read(counter) == 1
@@ -186,7 +186,7 @@ class TestGroupDependency:
                 # a fanin on the group slot.
                 o.submit_sub(dep_handle, _sync_args(_SYNC_PTR, TensorArgType.INPUT))
 
-            hw.run(orch)
+            hw.run(hw.register(orch, kind="orch"))
             hw.close()
 
             assert _read(group_marker) == 1, "Group task didn't run"

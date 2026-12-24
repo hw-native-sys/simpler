@@ -39,7 +39,11 @@ pod = WorkerSpec(4, children=[
 | `"orch"` | `fn(orch, args, config)` 或 `"module:qualname"` | L3 至 L6 Worker | 当前调度 Worker 自己 |
 | `"sub"` | `fn(args)` | SubWorker | 直属 SubWorker，在 SubWorker 引用上选自己 |
 
-下面的 `kernel` 是匹配运行时的芯片程序，应用提供符合上表签名的 `stage_orch` 和 `cpu_task`。SubWorker 的层级等于父层级减一，所以 L4 直属的 `notify` 是 L3，两个 L3 直属的 `cpu` 都是 L2。根编排可以使用本地闭包。通过 Direct MPI 下发到其他调度进程的编排需要在各目标进程中可导入。
+下面的 `kernel` 是匹配运行时的芯片程序，应用提供符合上表签名的 `stage_orch` 和 `cpu_task`。SubWorker 的层级等于父层级减一，所以 L4 直属的 `notify` 是 L3，两个 L3 直属的 `cpu` 都是 L2。
+
+**根据执行目标选择函数。** 仅供根节点执行的编排在应用进程运行，可以通过闭包直接引用本地对象。只要目标包含子调度节点，Local Mailbox 和 Direct MPI 都要求使用可导入的模块级函数。通过 `l4.child("decode").register(..., kind="orch")` 注册也遵循这条规则。
+
+可以传入函数本身或导入路径，例如 `"programs:stage_orch"`。安装程序时，各目标进程必须能导入这个模块。子编排不能使用 lambda、嵌套函数、闭包或定义在 `__main__` 中的函数。通过 `TaskArgs` 传递任务数据和程序句柄。SubWorker 仍然支持可序列化的 Python 函数。
 
 ```python
 with Worker(pod, platform="a2a3sim", transport="mailbox") as l4:
@@ -92,37 +96,69 @@ with Worker(pod, platform="a2a3sim", transport="mailbox") as l4:
 
 重新注册产生新句柄，旧句柄仍然无效。伪造、篡改、已注销或其他树的句柄均被拒绝，校验失败不会消耗有效注册。
 
+## 用注册句柄执行根任务
+
+`worker.run(entry, args, config)` 和 `worker.submit(entry, args, config)` 的第一个参数都是当前根 Worker 持有、且执行目标包含根节点的 `CallableHandle`。L2 根节点注册 `ChipCallable`，L3 至 L6 根节点用 `entry = worker.register(fn, kind="orch")` 注册 Python 编排。按层级构造的 Worker 也使用这个根编排入口。直接传入函数、仅授权子节点的句柄、其他实例的句柄或已注销的句柄，都会被拒绝。子节点引用只管理注册，任务由父编排提交。
+
+要让同一个编排在两层运行，可以用 `l4.register(fn, children=[l4.topology, l4.child("decode")])` 同时选中根节点和 decode。根节点直接调用原函数，L3 按名称导入。即使两个节点在同一台机器上，这种混合选择也要求函数可导入。
+
+`run(...)` 等价于 `submit(...).wait()`。L3 至 L6 的 `submit()` 在返回前完成构图，构图错误会直接抛出。每次提交返回独立的 `RunHandle`，调用 `wait()` 等待执行完成并取得错误。同一份程序注册可以重复使用，等所有使用它的运行退役后再注销。
+
 ## 向下级编排传递程序
 
 `TaskArgs.add_handle(h)` 按添加顺序放入一个程序句柄。编排函数用 `args.handle(i)` 按下标取回，句柄、标量和张量各自从 0 编号。提交接口的第一个参数决定本次执行的程序。L2 和 SubWorker 的任务参数只能包含数据。
 
 根节点先检查句柄是否属于自己的树。每向下传递一层，接收方只能使用原授权范围与本次目标子树的交集。交集为空时，发送方拒绝提交。组发时先检查所有成员，再整组提交。接收方可在该范围内继续转交，不能注销借用的句柄。借用随本次编排结束而失效，原注册需保留到运行退役。
 
-下面的 `kernel` 接收一个标量。L4 向 prefill（Worker 0）提交任务时只转交芯片句柄，所以它在 L4 的下标是 1，到 L3 后变为 0。L3 仍用 `scalar(0)` 读取 42。
+下面先让 `dispatch_l3` 作为独立 L3 的根编排运行，再让它在 L4 下的 prefill（Worker 0）执行。两次运行的 L3 都用 `handle(0)` 读取芯片句柄，用 `scalar(0)` 读取 42，提交给接收一个标量的 `kernel`。
 
 ```python
+# programs.py
+from simpler.task_interface import TaskArgs
+
+
 def dispatch_l3(orch, args, config):
     program = args.handle(0)
     data = TaskArgs()
     data.add_scalar(args.scalar(0))
     orch.submit_next_level(program, data, config, worker=0)
+```
+
+在应用中，L4 根编排用闭包引用两个句柄。L3 通过 `TaskArgs` 接收芯片句柄和标量。
+
+```python
+from programs import dispatch_l3
 
 
-def dispatch_l4(orch, args, config):
-    request = TaskArgs()
-    request.add_handle(args.handle(1))
-    request.add_scalar(42)
-    orch.submit_next_level(args.handle(0), request, config, worker=0)
-
-
-with Worker(pod, platform="a2a3sim", transport="mailbox") as root:
-    entry = root.register(dispatch_l3, kind="orch", level=3)
+with Worker(stage("prefill", 0), platform="a2a3sim", runtime="host_build_graph", transport="mailbox") as root:
+    entry = root.register(dispatch_l3, kind="orch")
     program = root.register(kernel)
     root.init()
     args = TaskArgs()
-    args.add_handle(entry)
     args.add_handle(program)
-    root.run(dispatch_l4, args)
+    args.add_scalar(42)
+    root.run(entry, args)
+
+
+def run_pod(pod, kernel, transport):
+    with Worker(pod, platform="a2a3sim", runtime="host_build_graph", transport=transport) as root:
+        stage_handle = root.register(dispatch_l3, kind="orch", level=3)
+        program = root.register(kernel)
+
+        def dispatch_l4(orch, args, config):
+            request = TaskArgs()
+            request.add_handle(program)
+            request.add_scalar(args.scalar(0))
+            orch.submit_next_level(stage_handle, request, config, worker=0)
+
+        entry = root.register(dispatch_l4, kind="orch")
+        root.init()
+        args = TaskArgs()
+        args.add_scalar(42)
+        root.submit(entry, args).wait()
+
+
+run_pod(pod, kernel, "mailbox")
 ```
 
 使用 `Worker(level=...)` 和 `add_worker()` 挂载本地子节点时，派生进程前取得的注册同时标识子节点实例和当时的那份引用。派生后在应用进程中向原来的子 Worker 对象追加注册，只对该对象生效。每个程序在线上传递一个 32 字节的引用。[Direct MPI 示例](../../../examples/workers/l4/vector_add_mpi_direct_l3/main.py) 通过同一套参数接口向远端编排传递程序。
@@ -139,8 +175,13 @@ with Worker(pod, platform="a2a3sim", transport="mailbox") as root:
 
 ```python
 handle = worker.register(kernel)
-run = worker.submit(lambda orch, args, cfg: orch.submit_next_level(handle, args, cfg, worker=0), args)
+entry = worker.register(
+    lambda orch, args, cfg: orch.submit_next_level(handle, args, cfg, worker=0),
+    kind="orch",
+)
+run = worker.submit(entry, args)
 run.wait()
+worker.unregister(entry)
 worker.unregister(handle)
 fresh = worker.register(kernel)
 ```

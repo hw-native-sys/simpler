@@ -7,7 +7,8 @@ three results against PyTorch.
 ```python
 env = RuntimeEnv(ring_task_window=[128, 64, 32, 16], ring_heap=8 * 1024 * 1024, ring_dep_pool=256)
 worker.init(runtime_env=env)
-worker.run(orch_fn, args=None, config=CallConfig())
+entry = worker.register(orch_fn, kind="orch")
+worker.run(entry, args=None, config=CallConfig())
 ```
 
 The L2 child receives the four TMR task windows, heap sizes and dependency

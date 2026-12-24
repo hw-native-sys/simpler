@@ -184,6 +184,14 @@ def test_l3_records_after_rehost_before_run(monkeypatch):
     events = []
 
     class _Worker:
+        def register(self, task, *, kind):
+            assert kind == "orch"
+            events.append("register")
+            return task
+
+        def unregister(self, _task):
+            events.append("unregister")
+
         # `config` is what carries `output_prefix`, and at L3 that is what binds
         # this process's own `[STRACE]` log directory, so the double takes it
         # for the same reason `Worker.run` does.
@@ -213,4 +221,4 @@ def test_l3_records_after_rehost_before_run(monkeypatch):
         {"name": "case"},
     )
 
-    assert events == ["golden", "rehost", "record", "run", "release"]
+    assert events == ["golden", "rehost", "record", "register", "run", "unregister", "release"]

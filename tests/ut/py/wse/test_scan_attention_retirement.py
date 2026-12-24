@@ -9,7 +9,7 @@
 
 """Drive the application's real ownership paths through SramBinding callbacks."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -84,6 +84,26 @@ def test_failed_batch_unregister_prevents_public_return():
     assert outcome.value is error and attempted == [token] and quarantined(worker)
 
 
+@contextmanager
+def _chip_registry(worker, registration):
+    """Instrument chip ownership while the binding manages real root entries."""
+    register, unregister = worker.register, worker.unregister
+    issue, retire = Mock(return_value=registration), Mock()
+
+    def register_program(program, **options):
+        if options.get("kind") == "orch":
+            return register(program, **options)
+        return issue(program, **options)
+
+    def unregister_program(handle):
+        if handle is registration:
+            return retire(handle)
+        return unregister(handle)
+
+    with patch.object(worker, "register", register_program), patch.object(worker, "unregister", unregister_program):
+        yield issue, retire
+
+
 class Completion:
     """Inject at the Worker boundary. The callback and caller can see different errors."""
 
@@ -94,7 +114,8 @@ class Completion:
         self.finalized = False
         self.callback = None
 
-    def submit(self, graph, *, completion_callback):
+    def submit(self, entry, *, completion_callback):
+        self.entry = entry
         self.callback = completion_callback
         if self.outcome.startswith("submit"):
             self.finish()
@@ -131,7 +152,9 @@ def test_delayed_input_retires_only_after_real_callback(outcome):
     image = Image(worker, [field])
 
     def call():
-        handle = submit(worker, lambda *_: None, readers=(image,))
+        entry = object()
+        handle = submit(worker, entry, readers=(image,))
+        assert worker.entry is entry
         if outcome.startswith("timeout"):
             with pytest.raises(TimeoutError):
                 handle.wait(1200)
@@ -235,8 +258,7 @@ def test_edge_retirement(tmp_path, outcome):
             patch.object(program, "output_bindings"),
             patch.object(program, "cache_producers") as cache,
             patch.object(binding, "bindings", Mock()),
-            patch.object(worker, "register", return_value=registration),
-            patch.object(worker, "unregister") as retire,
+            _chip_registry(worker, registration) as (_, retire),
             patch.object(worker, "submit", result.submit),
         ):
             cache.finish_updates.return_value = {}
@@ -304,8 +326,7 @@ def test_swa_public_retirement(tmp_path, outcome):
                 swa, "compile", return_value=object(), side_effect=result.error if outcome == "compile" else None
             ),
             patch.object(swa, "output_bindings"),
-            patch.object(worker, "register", return_value=registration) as register,
-            patch.object(worker, "unregister") as retire,
+            _chip_registry(worker, registration) as (register, retire),
             patch.object(worker, "submit", result.submit),
         ):
             if outcome.endswith("success"):

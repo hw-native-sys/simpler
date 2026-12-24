@@ -185,17 +185,18 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd,
     try:
         worker.init()
         if retained:
-            worker.run(allocate)
+            worker.run(worker.register(allocate, kind="orch"))
         started = time.monotonic()
+        exchange_entry = worker.register(exchange, kind="orch")
         # CANN can surface an AICPU exception before the kernel status.
         # Require both device diagnostics below even when the Host sees 507018.
         status = "-200302" if platform.endswith("sim") else "(?:-200302|507018)"
         with pytest.raises(RuntimeError, match=rf"finalize_native_run failed with code {status}\b"):
             if retained:
                 with domains[0].request():
-                    worker.run(exchange, config=config)
+                    worker.run(exchange_entry, config=config)
             else:
-                worker.run(exchange, config=config)
+                worker.run(exchange_entry, config=config)
         domain = domains[0]
         elapsed = time.monotonic() - started
         assert domain.released, "failed run did not retire its communication domain"
@@ -245,7 +246,7 @@ def _run_deferred_notify(worker, targets, platform):
     handle = worker.register(chip)
     worker.init()
     with _deferred_notify_request(worker, targets, handle) as exchange:
-        worker.run(exchange)
+        worker.run(worker.register(exchange, kind="orch"))
 
 
 @contextmanager
@@ -311,12 +312,12 @@ def _deferred_notify_request(worker, targets, handle, *, spmd=False):
         torch.testing.assert_close(host_result, expected.result_1, rtol=scene.RTOL, atol=scene.ATOL)
 
     domains = []
-    worker.run(allocate)
+    worker.run(worker.register(allocate, kind="orch"))
     domain = domains[0]
     try:
         with domain.request():
             yield exchange
-            worker.run(verify)
+            worker.run(worker.register(verify, kind="orch"))
     finally:
         domain.release()
     assert domain.freed
@@ -365,11 +366,12 @@ def _nested_controller(context):
     def submit(orch, task, config):
         orch.submit_next_level(dispatcher, task, config, worker=0)
 
+    submit_entry = worker.register(submit, kind="orch")
     for spmd in (False, True):
         args = TaskArgs()
         args.add_handle(chip)
         args.add_scalar(int(spmd))
-        worker.run(submit, args)
+        worker.run(submit_entry, args)
 
 
 def _run_nested_deferred_notify(tmp_path, platform, host, devices, device_ips=None, python_executable=None):

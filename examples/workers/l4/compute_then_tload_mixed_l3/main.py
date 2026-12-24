@@ -165,10 +165,13 @@ def run(*, platform="a2a3", runtime="tensormap_and_ringbuffer", cache_only=False
                     raise AssertionError(f"round {round_index} rank {rank} local or peer TLOAD mismatch")
 
         # Each synchronous run drains both chips before the next phase touches their windows.
+        compute_phase_entry = worker.register(compute_phase, kind="orch")
+        communication_phase_entry = worker.register(communication_phase, kind="orch")
+        verify_phase_entry = worker.register(verify_phase, kind="orch")
         for round_index in range(2):
-            worker.run(compute_phase, args=None, config=CallConfig())
-            worker.run(communication_phase, args=None, config=CallConfig())
-            worker.run(verify_phase, args=None, config=CallConfig())
+            worker.run(compute_phase_entry, args=None, config=CallConfig())
+            worker.run(communication_phase_entry, args=None, config=CallConfig())
+            worker.run(verify_phase_entry, args=None, config=CallConfig())
 
         if domain_handle is None:
             raise RuntimeError("the Global CommDomain was not allocated")

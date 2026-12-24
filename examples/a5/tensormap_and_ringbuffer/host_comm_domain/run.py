@@ -173,11 +173,13 @@ def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime):
 
         original_host_id = None
         original_host_bases = None
+        submit_entry = worker.register(submit, kind="orch")
+        second_entry = worker.register(partial(submit, slot=1), kind="orch")
         for generation in (1, 1, 2):
             if generation == 2:
                 _write_host(domains["host"], generation)
-            pending = worker.submit(submit)
-            following = worker.submit(partial(submit, slot=1)) if staged else None
+            pending = worker.submit(submit_entry)
+            following = worker.submit(second_entry) if staged else None
             pending.wait()
             if following is not None:
                 following.wait()
@@ -200,7 +202,8 @@ def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime):
             host.release()
             assert host.released and not host.freed
 
-        worker.run(last_host_read)
+        last_read_entry = worker.register(last_host_read, kind="orch")
+        worker.run(last_read_entry)
         verify(2)
         assert host.released and host.freed
         assert saved_buffer.shm.buf is None
@@ -213,7 +216,8 @@ def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime):
         with scratch.shm.buf[:] as memory:
             memory[:] = bytes(OUTPUT_BYTES)
         worker.copy_to(device.member(0).buffers["device_result"], scratch)
-        worker.run(device_only)
+        device_entry = worker.register(device_only, kind="orch")
+        worker.run(device_entry)
         verify(2, sources=("device",))
         assert not device.released
         device.release()

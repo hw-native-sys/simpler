@@ -196,7 +196,7 @@ def run_worker_chip_message_queue_example(
 
             queue.free()
 
-        worker.run(orch)
+        worker.run(worker.register(orch, kind="orch"))
     finally:
         worker.close()
 

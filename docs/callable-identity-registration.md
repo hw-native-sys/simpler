@@ -116,12 +116,14 @@ worker id, not an affinity selector, and not by itself a platform/runtime
 identity. Platform and runtime compatibility for chip callables is encoded in
 the `CHIP_CALLABLE` descriptor fields and revalidated by the target.
 
-Local namespace values:
+Resolver namespaces:
 
 | Namespace | Callable kind | Resolver domain |
 | --------- | ------------- | --------------- |
 | `LOCAL_CHIP` | `CHIP_CALLABLE` | Chip execution registry. |
-| `LOCAL_PYTHON` | `PYTHON_SERIALIZED` | Python dispatch registry. |
+| `LOCAL_PYTHON` | `PYTHON_SERIALIZED` | Local Python entries and serialized SubWorker programs. |
+| `LOCAL_PYTHON` | `PYTHON_IMPORT` | Mailbox child orchestration imported by name. |
+| `REMOTE_TASK_DISPATCHER` | `PYTHON_IMPORT` | Direct MPI child orchestration imported by name. |
 
 `LOCAL_CHIP` is used for an L2 `ChipWorker`, direct L3 chip children created
 from `device_ids`, and descendant chip registries reached by the existing
@@ -201,6 +203,7 @@ Descriptor enum values:
 | ----- | ----- | ------- |
 | `callable_kind` | `1` | `CHIP_CALLABLE` |
 | `callable_kind` | `2` | `PYTHON_SERIALIZED` |
+| `callable_kind` | `3` | `PYTHON_IMPORT` |
 
 The implementation uses internal helpers for descriptor construction and
 hashing:
@@ -239,6 +242,12 @@ PYTHON_SERIALIZED:
   payload_format_version
   serializer_id
   payload_sha256: uint8[32]
+
+PYTHON_IMPORT:
+  descriptor_schema_version
+  callable_kind
+  module
+  qualname
 ```
 
 For `CHIP_CALLABLE`:
@@ -385,8 +394,17 @@ level within the owner's subtree, including the owner where applicable.
 Here `kernel` is a chip program for the selected runtime. The application
 supplies `stage_orch` and `cpu_task` with the signatures above. A SubWorker
 takes its parent's level minus one, so `notify` is L3 and both `cpu` nodes
-are L2. A root orchestration can be a local closure. For Direct MPI, the
-orchestration must be importable in each receiving scheduler process.
+are L2.
+
+**Choose where the function can run.** A root-only orchestration runs in
+the application process and can close over live objects. If any target is
+a child scheduler, both Local Mailbox and Direct MPI require an importable
+module-level function. This includes `l4.child("decode").register(..., kind="orch")`.
+Pass the function or its import path, such as `"programs:stage_orch"`.
+The target processes must be able to import that module when the program
+is installed. Lambdas, nested functions, closures and functions defined in
+`__main__` cannot serve as child orchestrations. Pass task data and program
+handles through `TaskArgs`. SubWorker functions still support serialization.
 
 ```python
 with Worker(pod, platform="a2a3sim", transport="mailbox") as l4:
@@ -448,8 +466,29 @@ descriptor includes the selected SubWorker IDs. For these Workers,
 `add_worker()` returns a local child ID, L3 chips use their indices, and
 [Direct MPI](direct-mpi.md) deployments identify L3s by child index.
 
-The root runs a chip handle at L2 and a Python orchestration at L3 and
-above. Local `callable_id` slots remain private to the Worker and the
+### Running a registered program at the root
+
+`worker.run(entry, args, config)` and `worker.submit(entry, args, config)`
+take a live `CallableHandle` that selects this root. Register a `ChipCallable`
+on an L2 root. At L3 through L6, use `entry = worker.register(fn, kind="orch")`
+for the root's Python callback. This also works on a level-based Worker.
+A registration limited to descendants cannot start a root run. Both calls
+reject a bare function, a foreign handle or a released registration.
+
+To use one orchestration at two levels, select both execution nodes with
+`l4.register(fn, children=[l4.topology, l4.child("decode")])`. The root
+invokes the function locally and the L3 imports it by name. This mixed
+selection requires an importable function even when both run on one host.
+
+`run(...)` is equivalent to `submit(...).wait()`. Each `submit` builds the
+graph synchronously at L3 and above, so graph construction errors reach
+the caller immediately. Its `RunHandle` reports completion or an execution
+error through `wait()`. Reuse the program handle across submissions and
+keep it registered until all runs that use it retire. The
+[standalone and nested L3 examples](#passing-programs-to-nested-schedulers)
+show both calls with the same L3 function.
+
+Local `callable_id` slots remain private to the Worker and the
 `_ChipWorker` binding.
 
 ### Registry Contract
@@ -476,7 +515,8 @@ slot_table:
 logs, but it must not appear in public handles, parent-side task slots, or
 control replies.
 
-`hashid` itself is content-derived and is not reused for a different callable.
+`hashid` identifies the registered descriptor. A root-only orchestration's
+identity is local to its registration and requires no child installation.
 Registering the same hashid with a different descriptor or payload is always a
 mismatch error.
 
@@ -610,33 +650,58 @@ member before dispatch. A receiver can forward a borrowed handle further
 within that subtree. It cannot unregister the borrowed handle or reuse it
 after the invocation. Keep the owning registration live until the run retires.
 
-The L4 below sends a task to `prefill` (Worker 0). It forwards only the
-chip program, so the L3 receives that handle at index zero and the scalar
-42 at its own index zero. The simulator kernel takes one scalar.
+The same `dispatch_l3` runs first as a standalone L3 entry, then as the
+`prefill` child of an L4. The L3 reads the chip handle at index zero in
+both runs. The Host Build Graph simulator kernel takes one scalar, 42,
+also at index zero.
 
 ```python
+# programs.py
+from simpler.task_interface import TaskArgs
+
+
 def dispatch_l3(orch, args, config):
     program = args.handle(0)
     data = TaskArgs()
     data.add_scalar(args.scalar(0))
     orch.submit_next_level(program, data, config, worker=0)
+```
+
+In the application, the L4 root closes over the two handles. The L3 receives the chip handle and scalar through `TaskArgs`.
+
+```python
+from programs import dispatch_l3
 
 
-def dispatch_l4(orch, args, config):
-    request = TaskArgs()
-    request.add_handle(args.handle(1))
-    request.add_scalar(42)
-    orch.submit_next_level(args.handle(0), request, config, worker=0)
-
-
-with Worker(pod, platform="a2a3sim", transport="mailbox") as root:
-    entry = root.register(dispatch_l3, kind="orch", level=3)
+with Worker(stage("prefill", 0), platform="a2a3sim", runtime="host_build_graph", transport="mailbox") as root:
+    entry = root.register(dispatch_l3, kind="orch")
     program = root.register(kernel)
     root.init()
     args = TaskArgs()
-    args.add_handle(entry)
     args.add_handle(program)
-    root.run(dispatch_l4, args)
+    args.add_scalar(42)
+    root.run(entry, args)
+
+
+def run_pod(pod, kernel, transport):
+    with Worker(pod, platform="a2a3sim", runtime="host_build_graph", transport=transport) as root:
+        stage_handle = root.register(dispatch_l3, kind="orch", level=3)
+        program = root.register(kernel)
+
+        def dispatch_l4(orch, args, config):
+            request = TaskArgs()
+            request.add_handle(program)
+            request.add_scalar(args.scalar(0))
+            orch.submit_next_level(stage_handle, request, config, worker=0)
+
+        entry = root.register(dispatch_l4, kind="orch")
+        root.init()
+        args = TaskArgs()
+        args.add_scalar(42)
+        root.submit(entry, args).wait()
+
+
+run_pod(pod, kernel, "mailbox")
 ```
 
 The control channel resolves a propagated program through the receiving
@@ -811,7 +876,7 @@ The public API is handle-based:
 - `Worker.register` returns `CallableHandle`.
 - `CallableHandle` validation rejects forged, stale, mutated, or
   wrong-namespace handles.
-- L3+ `Worker.run(raw_orch_fn, ...)` behavior is unchanged.
+- L3+ `Worker.run` and `Worker.submit` require a registered orchestration targeting the root.
 - Integer execution slots remain private to the target child process.
 
 Each target owns identity state:
@@ -859,7 +924,7 @@ Required tests:
 | Stable descriptor hash | Same descriptor bytes produce same hashid. |
 | Descriptor mismatch | Rejected with `HASHID_DESCRIPTOR_MISMATCH`. |
 | No public slot | Public APIs never return child-local slots. |
-| L3 run unchanged | `Worker.run(raw_orch_fn, ...)` still works at L3+. |
+| Root entry | L3+ accepts a root orchestration handle and rejects a descendant-only registration. |
 | Submit handle only | Submit rejects bare strings and raw callables. |
 | Task frame digest | Local mailbox task frames carry the raw 32-byte digest. |
 | Staged-frame digest | A staged successor retains the digest resolution and cannot be activated under a reused frame identity. |

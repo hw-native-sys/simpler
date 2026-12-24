@@ -1014,8 +1014,7 @@ class TestSpmdTaskArgs:
             orch.submit_next_level_group(self.handle, template, workers=[1, 0])
         assert len(sink.groups) == 2
 
-    @staticmethod
-    def _mpi_group(monkeypatch, *, nested):
+    def _mpi_group(self, monkeypatch, *, nested):
         from simpler.mpi_direct_topology import MpiDirectTopology, build_l3_mpi_topology, build_l4_mpi_topology
         from simpler.worker import _Lifecycle
 
@@ -1040,7 +1039,14 @@ class TestSpmdTaskArgs:
             eligible_worker_ids=(0, 1, 2),
             target=SimpleNamespace(sig_count=0),
         )
-        monkeypatch.setattr(worker, "_resolve_handle_locked", lambda *a, **kw: state)
+        resolve = worker._resolve_handle_locked
+
+        def resolve_handle(handle, **kwargs):
+            if handle is self.handle:
+                return state
+            return resolve(handle, **kwargs)
+
+        monkeypatch.setattr(worker, "_resolve_handle_locked", resolve_handle)
         sink = _GroupSink()
         return worker, sink, Orchestrator(sink, worker)
 
@@ -1096,7 +1102,7 @@ class TestSpmdTaskArgs:
                     else:
                         orch.submit_next_level_group(self.handle, [first, accepted], cfg, workers=[2, 0])
 
-        run = worker.submit(graph)
+        run = worker.submit(worker.register(graph, kind="orch"))
         try:
             native.submit_next_level.assert_called_once()
             native.submit_next_level_group.assert_not_called()
@@ -1539,8 +1545,9 @@ class TestTaskArgs:
                     add_dependency(task)
                     assert args.snapshot_for_replay() is None
 
+            replay_entry = worker.register(replay, kind="orch")
             for run_count in (1, 2):
-                worker.run(replay)
+                worker.run(replay_entry)
                 assert output.read_bytes() == b"*" * (worker_count * run_count)
         finally:
             worker.close()
@@ -2690,10 +2697,11 @@ class TestRemoteL3SessionTaskArgsMaterialization:
             def forward(_orch, _args, _cfg):
                 worker._bind_mpi_host_buffers(forwarded)
 
-            worker.run(forward)
+            forward_entry = worker.register(forward, kind="orch")
+            worker.run(forward_entry)
             entry.close()
             with pytest.raises(ValueError, match="live Buffer"):
-                worker.run(forward)
+                worker.run(forward_entry)
 
 
 # ============================================================================

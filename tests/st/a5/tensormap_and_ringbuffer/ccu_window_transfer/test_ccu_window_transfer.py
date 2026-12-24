@@ -80,6 +80,38 @@ def _exercise_window_transfer(
         worker.init()
         child_pids = set(worker._chip_pids)
         outputs = [[worker.create_buffer(64), worker.create_buffer(64), worker.create_buffer(32768)] for _ in members]
+
+        def run(orch, _args, config):
+            domain = orch.get_or_allocate_domain(
+                name=name,
+                members=list(members),
+                window_size=4 * 1024 * 1024,
+                buffers=[CommBufferSpec("data", "uint64", 4096, 32768)],
+                workspace_engines=("ccu",),
+                retain_after_run=True,
+            )
+            if name in retained:
+                assert retained[name] is domain
+            else:
+                retained[name] = domain
+                allocations.append(domain.allocation_id)
+            for rank in range(len(members)):
+                orch.copy_to_domain(domain, rank, payloads[rank], buffer="data")
+            bindings = {
+                chip_id: tuple(domain.get_or_register_ccu(chip, ccu_id=i, worker=chip_id) for i in range(2))
+                for chip_id in members
+            }
+            for rank, chip_id in enumerate(members):
+                args = TaskArgs()
+                for index, output in enumerate(outputs[rank]):
+                    args.add_tensor(
+                        output.tensor((4096 if index == 2 else 8,), DataType.UINT64), TensorArgType.OUTPUT_EXISTING
+                    )
+                args.add_scalar(domain.device_context(chip_id, workspace_engines=("ccu",)))
+                args.add_scalar(generation | ((mask + 1) << 32))
+                orch.submit_next_level(chip, args, config, worker=chip_id, ccu_bindings=bindings[chip_id])
+
+        run_entry = worker.register(run, kind="orch")
         for generation in range(1, rounds + 1):
             selection = (generation - 1) % len(member_sets)
             members = member_sets[selection]
@@ -89,38 +121,7 @@ def _exercise_window_transfer(
                 bytes((i * 17 + rank * 73 + generation * 11) % 256 for i in range(16384)) + bytes([0xA5]) * 16384
                 for rank in range(len(members))
             ]
-
-            def run(orch, _args, config):
-                domain = orch.get_or_allocate_domain(
-                    name=name,
-                    members=list(members),
-                    window_size=4 * 1024 * 1024,
-                    buffers=[CommBufferSpec("data", "uint64", 4096, 32768)],
-                    workspace_engines=("ccu",),
-                    retain_after_run=True,
-                )
-                if name in retained:
-                    assert retained[name] is domain
-                else:
-                    retained[name] = domain
-                    allocations.append(domain.allocation_id)
-                for rank in range(len(members)):
-                    orch.copy_to_domain(domain, rank, payloads[rank], buffer="data")
-                bindings = {
-                    chip_id: tuple(domain.get_or_register_ccu(chip, ccu_id=i, worker=chip_id) for i in range(2))
-                    for chip_id in members
-                }
-                for rank, chip_id in enumerate(members):
-                    args = TaskArgs()
-                    for index, output in enumerate(outputs[rank]):
-                        args.add_tensor(
-                            output.tensor((4096 if index == 2 else 8,), DataType.UINT64), TensorArgType.OUTPUT_EXISTING
-                        )
-                    args.add_scalar(domain.device_context(chip_id, workspace_engines=("ccu",)))
-                    args.add_scalar(generation | ((mask + 1) << 32))
-                    orch.submit_next_level(chip, args, config, worker=chip_id, ccu_bindings=bindings[chip_id])
-
-            worker.run(run)
+            worker.run(run_entry)
             domain = retained[name]
             bindings = {
                 chip_id: tuple(domain.get_or_register_ccu(chip, ccu_id=i, worker=chip_id) for i in range(2))

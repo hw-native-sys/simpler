@@ -172,6 +172,26 @@ def run(devices=(0, 1), *, staged=False, output_prefix=""):
                 )
                 return args
 
+            def orchestrate(invocation):
+                def dispatch(orch, outer, config):
+                    view = outer.tensor(0)
+                    args_by_rank = []
+                    for gathered, result, status in outputs[invocation]:
+                        args = TaskArgs()
+                        args.add_tensor(view, transfer=TensorTransfer.MAP)
+                        args.add_tensor(ids_host.tensor((6,), DataType.INT32), transfer=TensorTransfer.H2D)
+                        args.add_tensor(gathered.tensor((6, WIDTH), DataType.BFLOAT16), TensorArgType.OUTPUT_EXISTING)
+                        args.add_tensor(result.tensor((6, WIDTH), DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
+                        args.add_tensor(status.tensor((1,), DataType.INT32), TensorArgType.OUTPUT_EXISTING)
+                        args.add_scalar(count)
+                        args_by_rank.append(args)
+                    orch.submit_next_level_group(entry, args_by_rank, config, workers=list(range(len(devices))))
+                    if invocation == 0 and cold_gate is not None:
+                        orch.submit_sub(cold_gate)
+
+                return dispatch
+
+            dispatch = [worker.register(orchestrate(i), kind="orch") for i in range(len(outputs))]
             for round_id, (table_index, count) in enumerate(((0, 6), (1, 6), (0, 0), (1, 7), (0, 6))):
                 expected_by_backing = []
                 for backing, source in enumerate(tables):
@@ -198,29 +218,8 @@ def run(devices=(0, 1), *, staged=False, output_prefix=""):
                 # Only the cold pair has the initial grant. Later rounds may admit one graph at a time.
                 cold_gate = gate if round_id == 0 else None
 
-                def orchestrate(invocation):
-                    def dispatch(orch, outer, config):
-                        view = outer.tensor(0)
-                        args_by_rank = []
-                        for gathered, result, status in outputs[invocation]:
-                            args = TaskArgs()
-                            args.add_tensor(view, transfer=TensorTransfer.MAP)
-                            args.add_tensor(ids_host.tensor((6,), DataType.INT32), transfer=TensorTransfer.H2D)
-                            args.add_tensor(
-                                gathered.tensor((6, WIDTH), DataType.BFLOAT16), TensorArgType.OUTPUT_EXISTING
-                            )
-                            args.add_tensor(result.tensor((6, WIDTH), DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
-                            args.add_tensor(status.tensor((1,), DataType.INT32), TensorArgType.OUTPUT_EXISTING)
-                            args.add_scalar(count)
-                            args_by_rank.append(args)
-                        orch.submit_next_level_group(entry, args_by_rank, config, workers=list(range(len(devices))))
-                        if invocation == 0 and cold_gate is not None:
-                            orch.submit_sub(cold_gate)
-
-                    return dispatch
-
                 pending = worker.submit(
-                    orchestrate(0), outer_args(tables[table_index]), diagnostics(output_prefix, round_id)
+                    dispatch[0], outer_args(tables[table_index]), diagnostics(output_prefix, round_id)
                 )
                 try:
                     worker.release_buffer(tables[table_index])
@@ -231,7 +230,7 @@ def run(devices=(0, 1), *, staged=False, output_prefix=""):
                 if staged:
                     with cold_mapping_gate(listener, pending) if cold_gate is not None else nullcontext():
                         following = worker.submit(
-                            orchestrate(1),
+                            dispatch[1],
                             outer_args(tables[1 - table_index]),
                             diagnostics(output_prefix, round_id + 100),
                         )

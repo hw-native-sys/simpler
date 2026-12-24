@@ -163,7 +163,7 @@ class QueueReuseRunner:
                 Path(rank_config.output_prefix).mkdir()
                 orch.submit_next_level(self.callable, self._args(domain, rank, posts), rank_config, worker=rank)
 
-        self.worker.submit(orchestrate, config=config).wait(timeout=120)
+        self.worker.submit(self.worker.register(orchestrate, kind="orch"), config=config).wait(timeout=120)
         domain = self.worker.live_domains["sdma_queue_reuse"]
         report = []
         for rank in range(self.ranks):

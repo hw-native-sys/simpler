@@ -136,17 +136,19 @@ def _golden(worker, buffers, expected):
 def _standalone(worker, chip, options, stack):
     ranks = list(range(len(options.devices)))
     buffers = [_buffers(worker, stack, rank, True) for rank in ranks]
+
+    def dispatch(orch, _args, config):
+        if turn % 2 and len(ranks) > 1:
+            orch.submit_next_level_group(chip, frames, config, workers=ranks)
+        else:
+            for rank in ranks:
+                _direct(orch, chip, frames[rank], config, rank)
+
+    dispatch_entry = worker.register(dispatch, kind="orch")
     for turn in range(options.rounds):
         frames = [_frame(worker, buf, turn + i, i + 7) for i, buf in enumerate(buffers)]
 
-        def dispatch(orch, _args, config):
-            if turn % 2 and len(ranks) > 1:
-                orch.submit_next_level_group(chip, frames, config, workers=ranks)
-            else:
-                for rank in ranks:
-                    _direct(orch, chip, frames[rank], config, rank)
-
-        worker.run(dispatch)
+        worker.run(dispatch_entry)
         for rank in ranks:
             _golden(worker, buffers[rank], 2 * (turn + rank) + rank + 11)
         print(f"round={turn} golden=ok", flush=True)
@@ -213,7 +215,8 @@ def _nested(worker, chip, options, stack, targets, placements, hosts):
                 compute_one(turn, i)
             print(f"round={turn} golden=ok", flush=True)
 
-    worker.run(dispatch, config=CallConfig())
+    entry = worker.register(dispatch, kind="orch")
+    worker.run(entry, config=CallConfig())
 
 
 def run(options, chip, *, mpi_python=None):

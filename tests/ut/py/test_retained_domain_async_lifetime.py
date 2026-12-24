@@ -357,7 +357,7 @@ def test_close_waits_for_accepted_callback_before_domain_reclamation(monkeypatch
 
     def submit():
         try:
-            worker.submit(build).wait(10)
+            worker.submit(worker.register(build, kind="orch")).wait(10)
         except BaseException as exc:
             errors.append(exc)
 

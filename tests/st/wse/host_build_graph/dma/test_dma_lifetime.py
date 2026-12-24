@@ -60,7 +60,7 @@ def verify_lifetime(platform, devices):
         def root(orch, _args, _config):
             orch.submit_next_level(entry, args, worker=consumer)
 
-        handle = worker.submit(root)
+        handle = worker.submit(worker.register(root, kind="orch"))
         with selectors.DefaultSelector() as poller:
             poller.register(arrival_read, selectors.EVENT_READ)
             assert poller.select(30), "native DMA submission was not observed"

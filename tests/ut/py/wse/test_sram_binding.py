@@ -466,7 +466,7 @@ def test_failed_graph_construction_releases_binding(worker):
         binding.launch(fail)
     assert released == ["resource"]
     with exclusive(worker):
-        worker.submit(lambda *_: None).wait(timeout=30)
+        worker.submit(worker.register(lambda *_: None, kind="orch")).wait(timeout=30)
 
 
 def test_interrupted_cleanup_failure_quarantines_worker(worker):
@@ -533,7 +533,7 @@ def test_exclusion_during_transfer_and_before_launch(worker, slab):
         admitted = []
         for operation in (
             lambda: memory.free_local([allocation]),
-            lambda: worker.submit(lambda *_: None),
+            lambda: worker.submit(worker.register(lambda *_: None, kind="orch")),
             worker.close,
         ):
             with pytest.raises(RuntimeError), exclusive(worker):

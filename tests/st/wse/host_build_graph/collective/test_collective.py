@@ -191,12 +191,13 @@ def test_domain_collectives(st_platform, st_device_ids, kernel, capfd):
             def launch(orch, _args, _config):
                 orch.submit_next_level_group(entry, bindings, CallConfig(), workers=list(range(4)))
 
+            program = worker.register(launch, kind="orch")
             if kernel == "missing_sender.cpp":
                 with pytest.raises(RuntimeError):
-                    worker.submit(launch).wait(timeout=60)
+                    worker.submit(program).wait(timeout=60)
                 assert "WSE DMA counter wait timed out" in capfd.readouterr().err
                 return
-            worker.submit(launch).wait(timeout=120)
+            worker.submit(program).wait(timeout=120)
             for r, w in enumerate(windows):
                 worker.copy_from(host, w)
                 check_rank(r, array("f", bytes(host.host_view())))

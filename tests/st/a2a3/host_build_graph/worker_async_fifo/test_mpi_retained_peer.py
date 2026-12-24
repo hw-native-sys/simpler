@@ -234,7 +234,7 @@ def _exercise_peer_reads(worker, handle, submissions, network_host=None):
             with outputs[slot, rank].host_view() as view:
                 assert view == payload(slot, 1 - rank), (slot, rank)
 
-    worker.run(allocate)
+    worker.run(worker.register(allocate, kind="orch"))
     domain = domains[0]
     try:
         with domain.request(), PeerGates(network_host or "127.0.0.1", submissions) as signals:
@@ -243,20 +243,20 @@ def _exercise_peer_reads(worker, handle, submissions, network_host=None):
                     outputs[slot, rank] = (
                         domain.member(rank).buffers[f"result{slot}"] if network_host else worker.create_buffer(_NBYTES)
                     )
-            worker.run(initialize)
+            worker.run(worker.register(initialize, kind="orch"))
             if not network_host:
                 # Import all four Host FDs and clear warm-up output before staging.
                 for slot in range(2):
-                    worker.run(graph(slot, warmup=True))
+                    worker.run(worker.register(graph(slot, warmup=True), kind="orch"))
                     check_result(slot, warmup=True)
                     for rank in _RANKS:
                         with outputs[slot, rank].host_view() as view:
                             view[:] = bytes(_NBYTES)
 
-            first = worker.submit(graph(0))
+            first = worker.submit(worker.register(graph(0), kind="orch"))
             signals.await_launch(0)
             signals.await_entry(0)
-            second = worker.submit(graph(1))
+            second = worker.submit(worker.register(graph(1), kind="orch"))
             signals.await_launch(1)
             assert not first.done and not second.done
             signals.release(0)

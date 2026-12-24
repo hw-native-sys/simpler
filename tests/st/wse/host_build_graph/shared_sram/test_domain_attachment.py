@@ -219,7 +219,7 @@ def test_unrelated_workers_and_cross_domain_sram_are_isolated(tmp_path, st_devic
             orch.submit_next_level(handle, args, config, worker=1)
 
         with pytest.raises(ValueError, match="not a live"):
-            second.submit(invalid).wait(timeout=30)
+            second.submit(second.register(invalid, kind="orch")).wait(timeout=30)
         np.testing.assert_array_equal(_download(second, gm, (512,)), np.full(512, 551, dtype=np.float32))
         assert not list((tmp_path / "must_not_launch").rglob("wse_events.jsonl"))
         with pytest.raises(ValueError):
@@ -276,7 +276,7 @@ def test_peer_sram_survives_native_producer_process_exit(tmp_path, st_device_ids
         def consume(orch, _args, _config):
             orch.submit_next_level(handle, args, worker=1)
 
-        worker.submit(consume).wait(timeout=60)
+        worker.submit(worker.register(consume, kind="orch")).wait(timeout=60)
         actual = _download(worker, result, (12, 4, 128))
         np.testing.assert_array_equal(actual[0], (np.arange(512, dtype=np.float32) + 371).reshape(4, 128))
         np.testing.assert_array_equal(actual[1:], np.zeros((11, 4, 128), dtype=np.float32))
@@ -358,7 +358,7 @@ def test_eight_device_domain_admits_288_windows_and_reads_each_device(
         def consume(orch, _args, _config):
             orch.submit_next_level(entry, args, worker=0)
 
-        worker.submit(consume).wait(timeout=90)
+        worker.submit(worker.register(consume, kind="orch")).wait(timeout=90)
         np.testing.assert_array_equal(_download(worker, result, (8, 4, 128)), expected)
     finally:
         worker.close()

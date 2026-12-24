@@ -64,7 +64,7 @@ def test_l4_l3_reexport_to_sub():
             ta.add_tensor(buf_h.tensor(shapes=(4,), dtype=_F32), TensorArgType.INOUT)
             orch.submit_next_level(l3_orch_handle, ta, CallConfig(), worker=0)
 
-        w4.run(l4_orch)
+        w4.run(w4.register(l4_orch, kind="orch"))
         assert torch.allclose(t, torch.full((4,), 6.0)), t.tolist()
     finally:
         t = None
@@ -114,7 +114,7 @@ def test_l4_l3_reexport_carries_scalars(transfer):
             ta.add_scalar(11)
             orch.submit_next_level(l3_orch_handle, ta, CallConfig(), worker=0)
 
-        w4.run(l4_orch)
+        w4.run(w4.register(l4_orch, kind="orch"))
         assert t.tolist() == [7.0, 11.0, 0.0, 0.0], t.tolist()
     finally:
         t = None

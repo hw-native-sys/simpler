@@ -59,7 +59,7 @@ to C++:
 | Context | Namespace | How it's consumed |
 | ------- | --------- | ----------------- |
 | `w3.submit_next_level(handle, …)` dispatched to a chip child | `LOCAL_CHIP` | child resolves the digest to its private chip slot and submits through its native run lane |
-| `w4.submit_next_level(handle, …)` dispatched to an L3 `Worker` child | `LOCAL_PYTHON` | child resolves digest to an orchestration function and calls `inner_worker.run(orch_fn, …)` |
+| `w4.submit_next_level(handle, …)` dispatched to an L3 `Worker` child | `LOCAL_PYTHON` | child resolves the digest and starts an L3 run with the registered orchestration |
 | remote `w4.submit_next_level(handle, …)` dispatched to remote L3 | `REMOTE_TASK_DISPATCHER` | remote endpoint resolves digest in its dispatcher registry and calls its embedded L3 Worker |
 | `w3.submit_sub(handle, …)` dispatched to a SUB child | `LOCAL_PYTHON` | child resolves digest to a Python callable and calls `fn(args)` |
 
@@ -626,10 +626,11 @@ post-start registrations reach the live child through the control plane.
 
 ### L4+ recursion — no extra leaf type
 
-An L4 dispatches to an L3 by invoking `inner_worker.run(orch_fn, args, config)`
-in the L3 process. With a local mailbox, `_child_worker_loop` resolves the
-digest to a registered Python orchestration function. With Direct MPI, the
-L3 rank resolves the dispatcher registered through `RemoteCallable`.
+An L4 task starts a run on the selected L3. With a local mailbox,
+`_child_worker_loop` resolves the digest to a registered Python
+orchestration. With Direct MPI, the L3 rank looks up its registered
+dispatcher. The L3 invokes that orchestration with its own `Orchestrator`,
+the task arguments and the call configuration.
 Each L3 schedules the kernels on its L2 children.
 
 ---
@@ -774,15 +775,14 @@ NEXT_LEVEL child via a mailbox just like L3 does for `ChipWorker`. The
 parent side is uniform — `WorkerThread` calls the endpoint `run()` contract and
 doesn't care what kind of child is on the other end. The local forked
 child runs `_child_worker_loop`, which resolves each dispatched digest and
-delegates to
-`inner_worker.run(...)` — i.e. another full scheduling engine inside.
+starts a run on the embedded L3 Worker.
 
 ### Setup
 
 ```python
 # L3 child: sub-only (no chips for this example)
 l3 = Worker(level=3, num_sub_workers=1)
-l3_sub_handle = l3.register(lambda: verify_result())
+l3_sub_handle = l3.register(lambda args: verify_result())
 
 def my_l3_orch(orch, args, config):
     orch.submit_sub(l3_sub_handle)
@@ -801,7 +801,8 @@ def my_l4_orch(orch, args, config):
         worker=l3_worker_id,
     )
 
-w4.run(my_l4_orch)
+entry = w4.register(my_l4_orch, kind="orch")
+w4.run(entry)
 w4.close()
 ```
 
@@ -833,23 +834,23 @@ L4 parent process
                                  │       their INIT_READY
                                  ├─ publish INIT_READY (subtree ready)
                                  └─ _child_worker_loop()
-                                      └─ on dispatch: inner_worker.run(orch_fn, args, cfg)
+                                      └─ on dispatch: resolve digest and start the L3 run
 ```
 
 ### Dispatch walkthrough
 
 | Step | Where | What happens |
 | ---- | ----- | ------------ |
-| 1 | L4 parent Python | `w4.run(my_l4_orch)` → `scope_begin` → `my_l4_orch(orch4, ...)` |
+| 1 | L4 parent Python | `w4.run(entry)` → resolve root registration → `scope_begin` → `my_l4_orch(orch4, ...)` |
 | 2 | L4 `Orchestrator.submit_next_level` | the L3 callable handle digest is stored in the slot's callable identity; slot pushed to L4's ready queue |
 | 3 | L4 Scheduler | pop the target worker's FIFO → that L3 child's mailbox |
 | 4 | L4 WorkerThread (PROCESS compatibility endpoint) | encode `(callable digest, config, args_blob)` into the base frame; write `TASK_READY`; wait for terminal state |
 | 5 | L3 child `_child_worker_loop` | wake on `TASK_READY`; read digest → child-local slot → `my_l3_orch` |
-| 6 | L3 child | `inner_worker.run(my_l3_orch, args, cfg)` → `scope_begin` → `my_l3_orch(orch3, ...)` |
+| 6 | L3 child | start L3 run → `scope_begin` → `my_l3_orch(orch3, ...)` |
 | 7 | L3 `Orchestrator.submit_sub` | `l3_sub_handle` digest dispatched to L3's own sub worker child |
 | 8 | L3 sub child | child resolves digest to its local Python callable and executes `verify_result()` |
 | 9 | L3 run fence | all L3 tasks complete; `scope_end` + `wait_run` return |
-| 10 | L3 child | `inner_worker.run()` returns; `_child_worker_loop` writes `TASK_DONE` |
+| 10 | L3 child | the inner run completes and `_child_worker_loop` writes `TASK_DONE` |
 | 11 | L4 LocalMailboxEndpoint | sees `TASK_DONE`; returns success completion |
 | 12 | L4 run fence | L4 `scope_end` + `wait_run`; `w4.run()` returns |
 
@@ -892,7 +893,8 @@ try:
     def my_orch(orch, task_args, cfg):
         orch.submit_next_level(chip_handle, task_args, cfg, worker=0)
 
-    w3.run(my_orch, args, CallConfig())
+    entry = w3.register(my_orch, kind="orch")
+    w3.run(entry, args, CallConfig())
     # Read c here, while its backing is live.
 finally:
     w3.close()
@@ -902,8 +904,8 @@ Step-by-step (one chip worker):
 
 | Step | Where | What happens |
 | ---- | ----- | ------------ |
-| 1 | parent Python | user builds `args: TaskArgs`, calls `w3.run(my_orch, args, config)` |
-| 2 | `Worker::run` | invoke the Python orchestration callback with its Orchestrator facade, args, and config |
+| 1 | parent Python | user builds `args: TaskArgs`, calls `w3.run(entry, args, config)` |
+| 2 | `Worker.submit` | resolve `entry` and invoke the registered Python orchestration with its Orchestrator facade, args, and config |
 | 3 | `Orchestrator::submit_next_level` | allocate a task slot; store its args; infer dependencies using canonical buffer identities and overlapping views; enqueue ready work |
 | 4 | Scheduler thread | pop `slot` from worker 0's FIFO; resolve stable worker ID 0 to WT_chip_0; dispatch |
 | 5 | WT_chip_0 parent side | encode one leased task frame: write `config`, digest prefix, and the args blob; publish `TASK_READY` for the active lane or `PREPARE_READY` for a staged successor |
@@ -913,7 +915,7 @@ Step-by-step (one chip worker):
 | 9 | chip_0 child | native finalization returns; write `TASK_DONE` |
 | 10 | WT_chip_0 parent | observe `TASK_DONE`; push success completion |
 | 11 | Scheduler | mark slot COMPLETED; fanout release (none in this DAG); scope_end will release scope ref |
-| 12 | `Worker::run` returns | user's `w3.run(...)` returns; `c` contains result in shm, visible to user |
+| 12 | `Worker.run` returns | `c` contains the result in shared memory, visible to the caller |
 
 ---
 

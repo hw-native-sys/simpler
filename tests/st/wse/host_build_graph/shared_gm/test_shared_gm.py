@@ -70,7 +70,7 @@ def submit_kernel(worker, rank, handle, source, source_words, destination, resul
     def submit(orch, _args, _config):
         orch.submit_next_level(handle, args, config, worker=rank)
 
-    worker.submit(submit).wait(timeout=120)
+    worker.submit(worker.register(submit, kind="orch")).wait(timeout=120)
 
 
 def run_case(output, devices, platform="wsesim", *, chip_level=1, hardware=None):
@@ -131,7 +131,7 @@ def run_case(output, devices, platform="wsesim", *, chip_level=1, hardware=None)
             )
             orch.submit_next_level(read, args, config, worker=1)
 
-        worker.submit(consume).wait(timeout=120)
+        worker.submit(worker.register(consume, kind="orch")).wait(timeout=120)
         worker.copy_from(staging, local[1])
         expected = [seed + 3 * i for seed in (seeds[:1] if shared else seeds) for i in range(WORDS)]
         assert array("i", bytes(staging.shm.buf)).tolist() == expected
@@ -309,7 +309,7 @@ def test_dma_rejects_mapped_peer_kv(st_platform, capfd):
             orch.submit_next_level(reader, args, CallConfig(), worker=1)
 
         with pytest.raises(RuntimeError):
-            worker.submit(consume).wait(timeout=120)
+            worker.submit(worker.register(consume, kind="orch")).wait(timeout=120)
         assert "DMA source must fit in home GM" in capfd.readouterr().err
 
 

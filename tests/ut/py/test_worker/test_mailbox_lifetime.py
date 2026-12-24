@@ -27,9 +27,9 @@ def test_dynamic_registration_leaves_no_child_cleanup(tmp_path):
         result = Path(sys.argv[1])
         with Worker(level=3, num_sub_workers=1) as worker:
             worker.init()
-            worker.run(lambda orch, args, cfg: None)
+            worker.run(worker.register(lambda orch, args, cfg: None, kind="orch"))
             handle = worker.register(lambda args: result.write_text("ran"))
-            worker.run(lambda orch, args, cfg: orch.submit_sub(handle))
+            worker.run(worker.register(lambda orch, args, cfg: orch.submit_sub(handle), kind="orch"))
         """
     )
     marker = tmp_path / "result"

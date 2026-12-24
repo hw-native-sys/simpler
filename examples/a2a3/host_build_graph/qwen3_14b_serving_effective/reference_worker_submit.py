@@ -246,6 +246,12 @@ def main():  # noqa: PLR0912, PLR0915 -- execution and finalization share one re
         config = CallConfig()
         config.enable_dep_gen = False
         config.enable_chip_swimlane = 0
+
+        def submit_next_level(orch, request, cfg):
+            orch.submit_next_level(chip_handle, request, cfg, worker=0)
+
+        dispatch_entry = worker.register(submit_next_level, kind="orch")
+
         for index in range(args.steps):
             step = adapter.next_step()
             values = {
@@ -261,10 +267,7 @@ def main():  # noqa: PLR0912, PLR0915 -- execution and finalization share one re
                 worker.copy_to(devices[name], hosts[name])
             task_args = _bind(specs, devices, directions=directions, cache_pages=fixture.num_pages)
 
-            def submit_next_level(orch, _args, cfg):
-                orch.submit_next_level(chip_handle, task_args, cfg, worker=0)
-
-            handle = worker.submit(submit_next_level, args=None, config=config)
+            handle = worker.submit(dispatch_entry, args=task_args, config=config)
             run_id = handle._run_id
             handle.result(timeout=120)
             for name in ("sampled_ids", "out"):

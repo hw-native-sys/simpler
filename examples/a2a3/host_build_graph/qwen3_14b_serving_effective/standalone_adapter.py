@@ -153,28 +153,24 @@ class StandaloneDecodeAdapter:
         self._step += 1
         self._inflight = False
 
-    def submit_step(
-        self,
-        worker: Any,
-        *,
-        chip_handle: Any,
-        task_args: Any,
-        config: Any,
-        worker_id: int = 0,
-    ) -> tuple[DecodeStep, Any]:
-        """Submit the reserved step and return its metadata plus ``RunHandle``.
+    @staticmethod
+    def register_step(worker: Any, *, chip_handle: Any, worker_id: int = 0) -> Any:
+        """Register one root per chip target. The caller owns the returned handle."""
 
-        The caller must wait on the returned handle, read sampled IDs from its
-        ABI-owned output buffer, and call ``complete_step`` before requesting the
-        next step.
+        def submit_next_level(orch: Any, args: Any, cfg: Any) -> None:
+            orch.submit_next_level(chip_handle, args, cfg, worker=worker_id)
+
+        return worker.register(submit_next_level, kind="orch")
+
+    def submit_step(self, worker: Any, *, entry: Any, task_args: Any, config: Any) -> tuple[DecodeStep, Any]:
+        """Submit one step with the reusable handle returned by ``register_step``.
+
+        Wait on the returned run, read sampled IDs and call ``complete_step``
+        before requesting the next step. Unregister the entry after the last run.
         """
         step = self.next_step()
-
-        def submit_next_level(orch: Any, _args: Any, cfg: Any) -> None:
-            orch.submit_next_level(chip_handle, task_args, cfg, worker=worker_id)
-
         try:
-            handle = worker.submit(submit_next_level, args=None, config=config)
+            handle = worker.submit(entry, args=task_args, config=config)
         except BaseException:
             self._inflight = False
             raise

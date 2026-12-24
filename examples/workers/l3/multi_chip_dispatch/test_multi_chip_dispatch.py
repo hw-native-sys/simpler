@@ -126,9 +126,10 @@ def _check_exec_heap_slices(st_platform, st_device_ids):
             args.add_tensor(result.tensor((1,), DataType.INT32), TensorArgType.OUTPUT_EXISTING)
             orch.submit_sub(verify_handle, args)
 
+        graph_entry = worker.register(graph, kind="orch")
         for _ in range(3):
             result.shm.buf[:4] = b"\0" * 4
-            worker.run(graph, config=CallConfig())
+            worker.run(graph_entry, config=CallConfig())
             assert struct.unpack_from("i", result.shm.buf)[0] == 1
     finally:
         worker.close()
@@ -202,7 +203,9 @@ def test_direct_mpi_subworker_does_not_block_other_ranks(st_platform, st_device_
             return args
 
         with pytest.raises(RuntimeError, match="injected error after private update"):
-            worker.run(lambda orch, _args, _cfg: orch.submit_sub(fast, update(1), worker=1))
+            worker.run(
+                worker.register(lambda orch, _args, _cfg: orch.submit_sub(fast, update(1), worker=1), kind="orch")
+            )
         with counter.host_view() as data:
             assert struct.unpack_from("<q", data) == (41,)
 
@@ -232,7 +235,7 @@ def test_direct_mpi_subworker_does_not_block_other_ranks(st_platform, st_device_
                 release.write(b"x")
             assert blocked.wait(5)
 
-        worker.run(graph)
+        worker.run(worker.register(graph, kind="orch"))
         assert (tmp_path / "result").read_text() == "3"
         with counter.host_view() as data:
             assert struct.unpack_from("<q", data) == (42,)
@@ -301,6 +304,7 @@ def _check_direct_mpi_host_buffers(platform, device_ids, capsys, **placement):
             task.add_tensor(out.tensor(shape, DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
             orch.submit_next_level(chip, task, config, worker=request.scalar(0))
 
+        submit_entry = worker.register(submit, kind="orch")
         for round_index in range(4):
             for target, (host, device) in routes.items():
                 value = float(2 * round_index + target + 1)
@@ -309,7 +313,7 @@ def _check_direct_mpi_host_buffers(platform, device_ids, capsys, **placement):
                 ctypes.memmove(out.base, sentinel, payload.size)
                 request = TaskArgs()
                 request.add_scalar(target)
-                worker.run(submit, args=request)
+                worker.run(submit_entry, args=request)
                 assert ctypes.string_at(out.base, payload.size) == payload.pack(*([value + 3.0] * count)), (
                     round_index,
                     target,
@@ -327,24 +331,24 @@ def _check_direct_mpi_host_buffers(platform, device_ids, capsys, **placement):
                 task.add_tensor(buffer.tensor(shape, DataType.FLOAT32), access)
             producers.append(orch.submit_next_level(chip, task, config, worker=0))
 
-        worker.run(remember)
+        worker.run(worker.register(remember, kind="orch"))
 
+        def reject_stale_dep(orch, _args, config):
+            task = TaskArgs()
+            for index, buffer in enumerate(buffers):
+                access = TensorArgType.OUTPUT_EXISTING if index == 2 else TensorArgType.INPUT
+                task.add_tensor(buffer.tensor(shape, DataType.FLOAT32), access)
+            getattr(task, dep_method)(producers[0])
+            if submit_group:
+                orch.submit_next_level_group(chip, [task], config, workers=[0])
+            else:
+                orch.submit_next_level(chip, task, config, worker=0)
+
+        reject_stale_dep_entry = worker.register(reject_stale_dep, kind="orch")
         for dep_method in ("add_dep", "add_dep_wait"):
             for submit_group in (False, True):
-
-                def reject_stale_dep(orch, _args, config, dep_method=dep_method, submit_group=submit_group):
-                    task = TaskArgs()
-                    for index, buffer in enumerate(buffers):
-                        access = TensorArgType.OUTPUT_EXISTING if index == 2 else TensorArgType.INPUT
-                        task.add_tensor(buffer.tensor(shape, DataType.FLOAT32), access)
-                    getattr(task, dep_method)(producers[0])
-                    if submit_group:
-                        orch.submit_next_level_group(chip, [task], config, workers=[0])
-                    else:
-                        orch.submit_next_level(chip, task, config, worker=0)
-
                 with pytest.raises(ValueError, match="explicit dependency belongs to another run"):
-                    worker.run(reject_stale_dep)
+                    worker.run(reject_stale_dep_entry)
 
         for buffer, name in zip(buffers, names):
             worker.release_buffer(buffer)
@@ -387,9 +391,10 @@ def _check_direct_mpi_group_after_restart(platform, device_ids, program, **place
                 tasks.append(task)
             orch.submit_next_level_group(chip, tasks, config, workers=[1, 0])
 
+        submit_group_entry = worker.register(submit_group, kind="orch")
         for offset in (5.0, 9.0):
             ctypes.memmove(staging.base, payload.pack(*([offset] * count)), payload.size)
-            worker.run(submit_group)
+            worker.run(submit_group_entry)
             for target, buffer in enumerate(outputs):
                 worker.copy_from(staging, buffer)
                 assert ctypes.string_at(staging.base, payload.size) == payload.pack(*([offset + 2.0 + target] * count))
@@ -438,7 +443,7 @@ def _check_two_mpi_workers(first_id, second_id):
                 check.add_tensor(values[-1].tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
                 orch.submit_sub(verify, check)
 
-        return worker.submit(graph)
+        return worker.submit(worker.register(graph, kind="orch"))
 
     try:
         handles = [worker.register(chip) for worker in workers]
@@ -530,7 +535,7 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
             task.add_tensor(make_tensor_arg(worker, out))
             orch.submit_next_level(handle, task, config, worker=0)
 
-        worker.run(graph)
+        worker.run(worker.register(graph, kind="orch"))
         torch.testing.assert_close(out, torch.full_like(out, expected), rtol=0, atol=0)
 
     try:
@@ -554,7 +559,7 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
             orch.submit_sub(verify, check)
             orch.submit_sub_group(verify, [check, check])
 
-        worker.run(read_shared)
+        worker.run(worker.register(read_shared, kind="orch"))
 
         def use_heap_intermediate(orch, _args, config):
             shared = worker.alloc_shared_tensor(shape, DataType.FLOAT32).tensor(shape, DataType.FLOAT32)
@@ -568,7 +573,7 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
             orch.submit_next_level(second, consumer, config, worker=0)
 
         out.fill_(-77)
-        worker.run(use_heap_intermediate)
+        worker.run(worker.register(use_heap_intermediate, kind="orch"))
         torch.testing.assert_close(out, torch.full_like(out, 7), rtol=0, atol=0)
 
         private_input = torch.full(shape, 7.0)
@@ -578,7 +583,7 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
             private.add_tensor(make_tensor_arg(worker, private_input), TensorArgType.INPUT)
             orch.submit_sub(verify, private)
 
-        worker.run(read_private)
+        worker.run(worker.register(read_private, kind="orch"))
 
         run(second, large_lhs, rhs, 8)
         run(second, lhs, rhs, 7)

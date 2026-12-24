@@ -476,8 +476,8 @@ def stable_parts(regions, writes):
     return tuple(parts)
 
 
-def submit(worker, graph, *, readers, callback=None):
-    """Retain raw-submit inputs through real retirement, including a failed root."""
+def submit(worker, entry, *, readers, callback=None):
+    """Submit a caller-owned root handle and retain inputs through actual retirement."""
     from simpler.worker import RunReclamationUnconfirmed  # noqa: PLC0415
 
     with ExitStack() as pending:
@@ -501,7 +501,7 @@ def submit(worker, graph, *, readers, callback=None):
             held.close()
 
     try:
-        return worker.submit(graph, completion_callback=completed)
+        return worker.submit(entry, completion_callback=completed)
     except BaseException:
         if not retired:
             quarantine(worker)

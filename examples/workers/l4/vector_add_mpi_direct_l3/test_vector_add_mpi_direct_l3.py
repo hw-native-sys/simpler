@@ -74,7 +74,7 @@ class _CoexistingDomains:
                     retain_after_run=True,
                 )
 
-            self.worker.run(allocate)
+            self.worker.run(self.worker.register(allocate, kind="orch"))
             assert self.owned is not None and self.owned.domain_id == args.scalar(0)
         if action == 2:
             assert self.owned is not None
@@ -160,7 +160,7 @@ def _paused_tload(worker, domain, dispatch):
             assert orch.get_domain(domain.ref) is domain
             dispatch(orch, cfg, domain.ref, 0, gate_port=server.getsockname()[1])
 
-        first = worker.submit(read_peer)
+        first = worker.submit(worker.register(read_peer, kind="orch"))
         gate, _ = server.accept()
         with gate:
             gate.settimeout(15)
@@ -191,7 +191,7 @@ def _check_retained_reuse(worker, domain, dispatch):
         dispatch(orch, cfg, domain.ref, 0)
 
     with _paused_tload(worker, domain, dispatch):
-        second = worker.submit(read_again)
+        second = worker.submit(worker.register(read_again, kind="orch"))
     second.result()
 
     payload = struct.pack(f"<{COUNT}f", *(x + 900 for x in _input_values(1)))
@@ -229,9 +229,14 @@ def _check_retained_reuse(worker, domain, dispatch):
                 observed.await_run_admission.side_effect = admit
                 operation(orch)
 
-        worker.run(lambda orch, *_: orch.copy_to_global_domain(domain, 0, bytes(len(payload)), buffer="result"))
+        worker.run(
+            worker.register(
+                lambda orch, *_: orch.copy_to_global_domain(domain, 0, bytes(len(payload)), buffer="result"),
+                kind="orch",
+            )
+        )
         with _paused_tload(worker, domain, dispatch) as resume:
-            handle = worker.submit(copy)
+            handle = worker.submit(worker.register(copy, kind="orch"))
         handle.result()
 
     copy_behind_tload(check_result)
@@ -241,7 +246,7 @@ def _check_retained_reuse(worker, domain, dispatch):
         check_result(orch)
         assert orch.copy_from_global_domain(domain, 1, len(payload), buffer="input") == payload
 
-    worker.run(verify)
+    worker.run(worker.register(verify, kind="orch"))
 
 
 def _cross_l3_domain_controller(context):
@@ -304,17 +309,19 @@ def _cross_l3_domain_controller(context):
             domains.append(domain)
             dispatch(orch, cfg, domain.ref, 0, action=1)
 
-        worker.run(open_pair)
+        worker.run(worker.register(open_pair, kind="orch"))
         domain = domains[0]
         ref = domain.ref
 
         def action(number):
-            worker.run(lambda orch, _args, cfg: dispatch(orch, cfg, ref, 0, action=number))
+            worker.run(
+                worker.register(lambda orch, _args, cfg: dispatch(orch, cfg, ref, 0, action=number), kind="orch")
+            )
 
         if owned_first:
             action(2)
-            worker.run(lambda orch, _args, cfg: run_tload(orch, cfg, domain))
-            worker.run(lambda orch, _args, _cfg: check_tload(orch, domain))
+            worker.run(worker.register(lambda orch, _args, cfg: run_tload(orch, cfg, domain), kind="orch"))
+            worker.run(worker.register(lambda orch, _args, _cfg: check_tload(orch, domain), kind="orch"))
             _check_retained_reuse(worker, domain, dispatch)
             domain.release()
         else:
@@ -353,14 +360,14 @@ def _cross_l3_domain_controller(context):
         ]
         run_tload(orch, cfg, allocate(orch))
 
-    worker.run(build, config=CallConfig())
+    worker.run(worker.register(build, kind="orch"), config=CallConfig())
 
     def verify(orch, _args, _cfg):
         domain = orch.get_domain("cross-l3-tload")
         check_tload(orch, domain)
         domain.release()
 
-    worker.run(verify)
+    worker.run(worker.register(verify, kind="orch"))
     print("GLOBAL_DOMAIN_REVIEW_PASS coexistence=both_orders tload=golden rollback=unmap_before_release", flush=True)
 
 
@@ -428,7 +435,11 @@ class _LocalChipRegistration:
             task.add_tensor(args.tensor(0), TensorArgType.INPUT)
             task.add_tensor(args.tensor(1), TensorArgType.INPUT)
             task.add_tensor(args.tensor(2), TensorArgType.OUTPUT_EXISTING)
-            self.worker.run(lambda orch, _, cfg: orch.submit_next_level(self.handle, task, cfg, worker=0))
+            self.worker.run(
+                self.worker.register(
+                    lambda orch, _, cfg: orch.submit_next_level(self.handle, task, cfg, worker=0), kind="orch"
+                )
+            )
             self.worker.unregister(self.handle)
             self.handle = None
 
@@ -460,12 +471,13 @@ def _exercise_chip_registration(worker, platform, *, local_chips=False):
         return args
 
     def check_registration(handle, lhs):
+        dispatch_entry = worker.register(
+            lambda orch, task, cfg: orch.submit_next_level(vector_add, task, cfg, worker=node), kind="orch"
+        )
         for node in (0, 1):
             args = vector_args(handle, lhs + node)
             args.add_scalar(0)
-            run = worker.submit(
-                lambda orch, task, cfg: orch.submit_next_level(vector_add, task, cfg, worker=node), args=args
-            )
+            run = worker.submit(dispatch_entry, args=args)
             try:
                 with pytest.raises(RuntimeError, match="unretired run"):
                     worker.unregister(handle)
@@ -484,7 +496,7 @@ def _exercise_chip_registration(worker, platform, *, local_chips=False):
 
         args = TaskArgs()
         _add_digest_scalars(args, bytes(handle.digest))
-        worker.run(check_children, args=args)
+        worker.run(worker.register(check_children, kind="orch"), args=args)
         if local is not None:
             with buffers[2].host_view() as view:
                 assert bytes(view) == bytes(_array(20))
@@ -586,6 +598,7 @@ def _run_l4_host_tasks(worker, program, routes, cases):
         orch.submit_next_level(target, args, cfg, worker=args.scalar(1))
 
     handles = [chip] * len(routes)
+    graph_entry = worker.register(graph, kind="orch")
     for iteration in range(2):
         if iteration:
             # Keep the same program live through independent leaf registrations.
@@ -609,8 +622,8 @@ def _run_l4_host_tasks(worker, program, routes, cases):
                 request.add_scalar(device)
                 request.add_scalar(node)
                 request.add_scalar(expected.rank)
-            worker.run(graph, args=task)
-            worker.run(graph, args=release)
+            worker.run(graph_entry, args=task)
+            worker.run(graph_entry, args=release)
             with buffers[2].host_view() as view:
                 assert bytes(view) == golden, (iteration, node, device)
     for buffer in buffers:
@@ -757,7 +770,7 @@ def _run_l4_executor_exit(device):
     try:
         worker.init()
         with pytest.raises(RuntimeError, match="worker_id=0|MPI"):
-            worker.run(graph)
+            worker.run(worker.register(graph, kind="orch"))
     finally:
         with pytest.raises(RuntimeError, match="MPI Worker shutdown"):
             worker.close()

@@ -417,7 +417,7 @@ def test_real_mpi_bootstraps_packaged_controller_and_prefork_hooks(tmp_path, fai
                     args = TaskArgs()
                     args.add_scalar(42)
                     orch.submit_next_level(handle, args, config, worker=spec.worker_id)
-            worker.run(parent)
+            worker.run(worker.register(parent, kind="orch"))
     """).encode()
         + b"\n# "
         + random.Random(42).randbytes(128000).hex().encode()

@@ -147,7 +147,8 @@ def controller(context) -> None:
             for worker_id, task_args in tasks:
                 orch.submit_next_level(remote_handle, task_args, cfg, worker=worker_id)
 
-        worker.run(parent_orch)
+        entry = worker.register(parent_orch, kind="orch")
+        worker.run(entry)
         for result, wanted in results:
             output = FloatArray()
             worker.remote_copy_from(result, output, NBYTES)

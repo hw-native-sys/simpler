@@ -141,14 +141,15 @@ def test_onboard_provider_region_host_two_lifecycles(st_platform, st_device_ids,
             assert region._instance._state is comm_region.RegionInstanceState.LIVE
             assert [item[0] for item in events] == ["import", "import"]
 
-        worker.run(orch)
+        root_entry = worker.register(orch, kind="orch")
+        worker.run(root_entry)
         first = events[:]
         _assert_run_teardown(first, resource_ids[0])
         assert worker._region_instance_registry._instances == {}
         assert worker._region_instance_registry._instances == {}
 
         events.clear()
-        worker.run(orch)
+        worker.run(root_entry)
         second = events[:]
         _assert_run_teardown(second, resource_ids[1])
         assert {first[0][2], first[1][2]}.isdisjoint({second[0][2], second[1][2]})

@@ -116,7 +116,8 @@ def test_registration_isolated_across_two_live_domains(st_platform, st_device_id
                     retain_after_run=True,
                 )
 
-        worker.run(allocate)
+        allocate_entry = worker.register(allocate, kind="orch")
+        worker.run(allocate_entry)
         first, second = domains
         assert first.allocation_id != second.allocation_id
         initial = first.get_or_register_ccu(callable_handle, ccu_id=0, worker=0)
@@ -131,7 +132,7 @@ def test_registration_isolated_across_two_live_domains(st_platform, st_device_id
         second.release()
         assert second.freed
         domains.clear()
-        worker.run(allocate)
+        worker.run(allocate_entry)
         rebuilt = domains[0].get_or_register_ccu(callable_handle, ccu_id=0, worker=0)
         assert rebuilt.registration_id not in (initial.registration_id, other.registration_id)
         assert domains[0].allocation_id != first.allocation_id
@@ -164,7 +165,7 @@ def test_unenabled_domain_rejects_ccu_registration(st_platform, st_device_ids, t
                 )
             )
 
-        worker.run(allocate)
+        worker.run(worker.register(allocate, kind="orch"))
         assert not domains[0]._ccu_registrations
         with pytest.raises(ValueError, match="workspace_engines"):
             domains[0].get_or_register_ccu(callable_handle, ccu_id=0, worker=0)
@@ -224,8 +225,9 @@ def test_two_missions_b_before_a(st_platform, st_device_ids, tmp_path, request, 
                 args.add_scalar(round_index * 100 + rank * 10)
                 orch.submit_next_level(selected, args, config, worker=rank, ccu_bindings=bindings[rank])
 
+        run_round_entry = worker.register(run_round, kind="orch")
         for round_index in range(1, rounds + 1):
-            worker.run(run_round)
+            worker.run(run_round_entry)
             for rank in range(2):
                 value = round_index * 100 + rank * 10
                 assert [struct.unpack_from("<Q", output.shm.buf)[0] for output in outputs[rank]] == [
@@ -245,7 +247,7 @@ def test_two_missions_b_before_a(st_platform, st_device_ids, tmp_path, request, 
                 retained.clear()
                 print("Next round enables CCU on a fresh window allocation", flush=True)
         # Merely borrowing a retained domain does not launch CCU work.
-        worker.run(lambda orch, _args, _cfg: orch.get_domain("native_ccu"))
+        worker.run(worker.register(lambda orch, _args, _cfg: orch.get_domain("native_ccu"), kind="orch"))
         retained[0].release()
         assert retained[0].freed
     finally:
@@ -317,7 +319,7 @@ def test_interleaved_callable_association_during_active_run(st_platform, st_devi
             first_rank1 = submit(0, 1)
             submit(1, 1, first_rank1)
 
-        worker.run(interleave)
+        worker.run(worker.register(interleave, kind="orch"))
         for index, callable_outputs in enumerate(outputs):
             for rank, rank_outputs in enumerate(callable_outputs):
                 value = (index + 1) * 100 + rank * 10
@@ -400,11 +402,11 @@ def test_mission_failure_allows_terminal_cleanup(st_platform, st_device_ids, tmp
                 orch.submit_next_level(callable_handle, args, config, worker=rank, ccu_bindings=bindings[rank])
 
         with pytest.raises(RuntimeError) as failed_run:
-            worker.run(fail_round)
+            worker.run(worker.register(fail_round, kind="orch"))
         run_error = failed_run.value
         assert retained, "failure occurred before CCU domain creation and fault injection"
         with pytest.raises(RuntimeError):
-            worker.run(lambda *_: None)
+            worker.run(worker.register(lambda *_: None, kind="orch"))
     finally:
         exit_records = bytearray()
         close_error = None
@@ -515,53 +517,54 @@ def _exercise_multidomain_chip(st_platform, st_device_ids, tmp_path, request, ca
         single_handle = worker.register(_build_callable(tmp_path / "single")) if vary_missions else None
         worker.init()
         outputs = [[worker.create_buffer(64) for _ in range(3)] for _ in range(2)]
+
+        def run(orch, _args, config):
+            domains = [
+                orch.get_or_allocate_domain(
+                    name=f"multi-{i}",
+                    members=members,
+                    window_size=4 * 1024 * 1024,
+                    workspace_engines=("ccu",),
+                    retain_after_run=True,
+                )
+                for i, members in enumerate(([0, 1], [1, 0]))
+            ]
+            bindings = {
+                rank: (
+                    domains[0].get_or_register_ccu(handle, ccu_id=0, worker=rank),
+                    domains[1].get_or_register_ccu(handle, ccu_id=1, worker=rank),
+                    domains[1].get_or_register_ccu(handle, ccu_id=0, worker=rank),
+                )
+                for rank in range(2)
+            }
+            if retained:
+                assert domains == retained
+                assert bindings == registrations[0]
+            else:
+                retained.extend(domains)
+                registrations.append(bindings)
+            rank_args = []
+            for rank in range(2):
+                args = TaskArgs()
+                for output in outputs[rank]:
+                    args.add_tensor(output.tensor((8,), DataType.UINT64), TensorArgType.OUTPUT_EXISTING)
+                if not single_domain:
+                    args.add_scalar(domains[0].device_context(rank))
+                args.add_scalar(domains[1].device_context(rank))
+                args.add_scalar(generation * 100 + rank * 10)
+                rank_args.append(args)
+            orch.submit_next_level_group(
+                single_handle if single_domain else handle,
+                rank_args,
+                config,
+                workers=[0, 1],
+                ccu_bindings={rank: plan[1:] if single_domain else plan for rank, plan in bindings.items()},
+            )
+
+        run_entry = worker.register(run, kind="orch")
         for generation in range(1, rounds + 1):
             single_domain = vary_missions and generation % 2 == 1
-
-            def run(orch, _args, config):
-                domains = [
-                    orch.get_or_allocate_domain(
-                        name=f"multi-{i}",
-                        members=members,
-                        window_size=4 * 1024 * 1024,
-                        workspace_engines=("ccu",),
-                        retain_after_run=True,
-                    )
-                    for i, members in enumerate(([0, 1], [1, 0]))
-                ]
-                bindings = {
-                    rank: (
-                        domains[0].get_or_register_ccu(handle, ccu_id=0, worker=rank),
-                        domains[1].get_or_register_ccu(handle, ccu_id=1, worker=rank),
-                        domains[1].get_or_register_ccu(handle, ccu_id=0, worker=rank),
-                    )
-                    for rank in range(2)
-                }
-                if retained:
-                    assert domains == retained
-                    assert bindings == registrations[0]
-                else:
-                    retained.extend(domains)
-                    registrations.append(bindings)
-                rank_args = []
-                for rank in range(2):
-                    args = TaskArgs()
-                    for output in outputs[rank]:
-                        args.add_tensor(output.tensor((8,), DataType.UINT64), TensorArgType.OUTPUT_EXISTING)
-                    if not single_domain:
-                        args.add_scalar(domains[0].device_context(rank))
-                    args.add_scalar(domains[1].device_context(rank))
-                    args.add_scalar(generation * 100 + rank * 10)
-                    rank_args.append(args)
-                orch.submit_next_level_group(
-                    single_handle if single_domain else handle,
-                    rank_args,
-                    config,
-                    workers=[0, 1],
-                    ccu_bindings={rank: plan[1:] if single_domain else plan for rank, plan in bindings.items()},
-                )
-
-            worker.run(run)
+            worker.run(run_entry)
             for rank in range(2):
                 value = generation * 100 + rank * 10
                 assert [struct.unpack_from("<Q", o.shm.buf)[0] for o in outputs[rank]] == [
@@ -623,32 +626,33 @@ def test_register_and_launch_only_target_worker(st_platform, st_device_ids, tmp_
         outputs = [worker.create_buffer(64) for _ in range(3)]
         for output in outputs:
             output.shm.buf[:] = bytes(64)
+
+        def run(orch, _args, config):
+            domain = orch.get_or_allocate_domain(
+                name="target-only",
+                members=[1, 0],
+                window_size=4 * 1024 * 1024,
+                workspace_engines=("ccu",),
+                retain_after_run=True,
+            )
+            reg = domain.get_or_register_ccu(handle, ccu_id=0, worker=0)
+            assert domain.get_or_register_ccu(handle, ccu_id=0, worker=0) is reg
+            if retained:
+                assert domain is retained[0]
+                assert reg is registrations[0]
+            else:
+                retained.append(domain)
+                registrations.append(reg)
+            args = TaskArgs()
+            for output in outputs:
+                args.add_tensor(output.tensor((8,), DataType.UINT64), TensorArgType.OUTPUT_EXISTING)
+            args.add_scalar(domain.device_context(0))
+            args.add_scalar(generation * 100)
+            orch.submit_next_level(handle, args, config, worker=0, ccu_bindings=(reg, reg))
+
+        run_entry = worker.register(run, kind="orch")
         for generation in range(1, 4):
-
-            def run(orch, _args, config):
-                domain = orch.get_or_allocate_domain(
-                    name="target-only",
-                    members=[1, 0],
-                    window_size=4 * 1024 * 1024,
-                    workspace_engines=("ccu",),
-                    retain_after_run=True,
-                )
-                reg = domain.get_or_register_ccu(handle, ccu_id=0, worker=0)
-                assert domain.get_or_register_ccu(handle, ccu_id=0, worker=0) is reg
-                if retained:
-                    assert domain is retained[0]
-                    assert reg is registrations[0]
-                else:
-                    retained.append(domain)
-                    registrations.append(reg)
-                args = TaskArgs()
-                for output in outputs:
-                    args.add_tensor(output.tensor((8,), DataType.UINT64), TensorArgType.OUTPUT_EXISTING)
-                args.add_scalar(domain.device_context(0))
-                args.add_scalar(generation * 100)
-                orch.submit_next_level(handle, args, config, worker=0, ccu_bindings=(reg, reg))
-
-            worker.run(run)
+            worker.run(run_entry)
             assert struct.unpack_from("<Q", outputs[1].shm.buf)[0] == generation * 100
         retained[0].release()
         assert retained[0].freed

@@ -184,13 +184,14 @@ def run_lifecycle(worker, entry, runtime, inputs, config):  # noqa: PLR0915 -- o
             print(f"PASS runtime={runtime} generation={generation} domains={names} peer_and_consumer=True", flush=True)
 
         names = tuple(DOMAIN_MEMBERS)
+        run_domains = worker.register(lambda orch, args, cfg: submit(orch, args, cfg, names=names), kind="orch")
         identities = None
         for generation in (1, 2):
             if generation == 2:
                 for name in ("forward", "reverse"):
                     _write_host(domains[name], name, generation, inputs)
             clear(names)
-            worker.run(lambda orch, args, config: submit(orch, args, config, names=names), config=config)
+            worker.run(run_domains, config=config)
             current = tuple(
                 (
                     domains[name].domain_id,
@@ -206,27 +207,29 @@ def run_lifecycle(worker, entry, runtime, inputs, config):  # noqa: PLR0915 -- o
 
         saved_mapping = domains["forward"].member(0).buffers["payload"].shm
         clear(names)
-        release_domain_during_reads(
-            worker,
-            domains["forward"],
-            lambda gates: worker.submit(
-                lambda orch, args, config: submit(orch, args, config, names=names, gates=gates), config=config
-            ),
-        )
+
+        def submit_gated(gates):
+            gated_entry = worker.register(
+                lambda orch, args, cfg: submit(orch, args, cfg, names=names, gates=gates), kind="orch"
+            )
+            return worker.submit(gated_entry, config=config)
+
+        release_domain_during_reads(worker, domains["forward"], submit_gated)
         assert domains["forward"].freed and saved_mapping.buf is None
         verify(names, 2)
         print(f"PASS runtime={runtime} release_while_peer_reads_gated=True", flush=True)
 
         names = ("reverse", "device")
         clear(names)
-        worker.run(lambda orch, args, config: submit(orch, args, config, names=names), config=config)
+        worker.run(run_domains, config=config)
         verify(names, 2)
         domains["reverse"].release()
         assert domains["reverse"].released and domains["reverse"].freed
 
-        clear(("device",))
-        worker.run(lambda orch, args, config: submit(orch, args, config, names=("device",)), config=config)
-        verify(("device",), 2)
+        names = ("device",)
+        clear(names)
+        worker.run(run_domains, config=config)
+        verify(names, 2)
         domains["device"].release()
         assert domains["device"].freed
         for (_, worker_id), buffers in outputs.items():

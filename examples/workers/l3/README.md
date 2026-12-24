@@ -41,14 +41,15 @@ def my_orch(orch, args, cfg):
     ...
 
 try:
-    worker.run(my_orch, my_args, my_config)
+    entry = worker.register(my_orch, kind="orch")
+    worker.run(entry, my_args, my_config)
 finally:
     worker.close()            # shuts down child processes and releases shm
 ```
 
 Two things to know before reading the example:
 
-1. **This example registers callables before `init()`**. That keeps startup
+1. **This example registers child programs before `init()`**. That keeps startup
    simple and lets chip children pre-warm their callable state before the
    first DAG dispatch.
 2. **The orchestration function is a *plain Python function*, not a C++

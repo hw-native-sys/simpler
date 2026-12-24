@@ -250,11 +250,17 @@ uses Direct MPI. Set `l2_transport="mailbox"` to use local mailboxes instead.
 | ------ | ----- |
 | `child(name_or_node) -> WorkerRef` | Select a direct child of a declared tree. The reference can select children and manage its own registrations. |
 | `register(target, *, kind=None, level=None, children=None, disable_pgo=False) -> CallableHandle` | On [a declared Worker tree](../../callable-identity-registration.md#registration-on-a-worker-tree), select a whole level or a list of exact targets. The default is all L2s for chip programs, the current scheduler for orchestration and the direct CPU pool for SubWorkers. |
-| `register(target, *, workers=None, disable_pgo=False) -> CallableHandle` | On a level-based Worker, accepts a `ChipCallable` or, at L3+, a Python callable. A5 HBG L2/L3 and A6 HBG L2 workers can opt a chip callable out of Calendar PGO. Pre-init registrations enter the startup snapshot; post-init registration installs the callable on eligible live targets before returning |
+| `register(target, *, kind=None, workers=None, disable_pgo=False) -> CallableHandle` | On a level-based Worker, use `kind="orch"` for a root orchestration. Omit `kind` for a chip program or a Python callable dispatched to children. A5 HBG L2/L3 and A6 HBG L2 workers can opt a chip callable out of Calendar PGO. |
 | `unregister(handle_or_slot)` | Releases one [registration](../../callable-identity-registration.md#registry-contract). Wait for runs that may use it and [retire L2 prepared submissions](#native-framework-queue-submission) first. |
 | `add_worker(worker) -> int` | Attaches a child before `init()` in an individually assembled tree and returns its ID |
 | `init(runtime_env=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or starts children |
 | `close()` | Retires runtime resources and children; resets only an owned device. Put it in a `finally` |
+
+Register child programs before `init()` to install them at startup, or
+register them after initialization to install them on live targets before
+`register()` returns. A root-only orchestration stays in the application process
+and may capture local state. On a declared tree, any selection that includes
+a child scheduler requires an importable module-level function on both transports.
 
 Each onboard L2 program Worker that owns its context initializes a local SDMA
 workspace on its device. Local prefetch on A2/A3 and A5 needs no communication domain.
@@ -469,6 +475,21 @@ Concurrent host submissions alone cannot establish device-side overlap.
 
 ### Execution
 
+`run()` and `submit()` take a live `CallableHandle` as `callable`. An L2 root runs a
+registered chip program. At L3 and above, register the Python orchestration
+on the root with `entry = worker.register(fn, kind="orch")`. Passing a
+function directly, a handle from another Worker, a released handle or a
+registration that only targets children fails validation. Keep `entry`
+registered until all runs using it have retired.
+
+```python
+entry = worker.register(fn, kind="orch")
+worker.run(entry, first_args, config)
+run = worker.submit(callable=entry, args=second_args, config=config)
+run.wait()
+worker.unregister(entry)
+```
+
 | Method | Notes |
 | ------ | ----- |
 | `run(callable, args=None, config=None, *, caller_stream=None) -> None` | Blocks until the run completes |
@@ -531,9 +552,8 @@ allocation, free, copies, device-memory queries and diagnostic flush validate
 before calling the backend; cached host counters and descriptors do not perform
 device operations.
 
-At L2 the `callable` is a registered `ChipCallable` handle. At L3+ the top-level
-callable is a **Python orchestration function** `f(orch, args, cfg)`, where
-`orch` is the `Orchestrator`:
+At L3 and above, the Worker calls the registered function as
+`fn(orch, args, cfg)`. The `Orchestrator` passed as `orch` exposes these methods.
 
 | Method | Notes |
 | ------ | ----- |

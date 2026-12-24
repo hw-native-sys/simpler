@@ -17,7 +17,7 @@ The flow under test:
   1. ``Worker(comm_plan=...)`` declares one minimal "membership" domain so
      init runs the HCCL/sim ``comm_init`` handshake.  All chip children sit
      idle in their main loop after bootstrap.
-  2. Inside ``Worker.run(orch_fn)``, ``orch.allocate_domain(...)`` issues
+  2. Inside ``Worker.run(orch_handle)``, ``orch.allocate_domain(...)`` issues
      CTRL_ALLOC_DOMAIN to each participating chip in parallel; each chip
      calls ``comm_alloc_domain_windows`` (sim: shm_open + ftruncate +
      ready_count barrier) and returns its ``(device_ctx, local_window_base,
@@ -104,7 +104,7 @@ class TestDynamicAllocateBasic:
         worker = _make_worker(nranks=2)
         try:
             worker.init()
-            worker.run(orch_fn, args=None, config=CallConfig())
+            worker.run(worker.register(orch_fn, kind="orch"), args=None, config=CallConfig())
         finally:
             worker.close()
 
@@ -166,7 +166,7 @@ class TestDynamicAllocateContextManager:
         worker = _make_worker(nranks=2)
         try:
             worker.init()
-            worker.run(orch_fn, args=None, config=CallConfig())
+            worker.run(worker.register(orch_fn, kind="orch"), args=None, config=CallConfig())
         finally:
             worker.close()
 
@@ -202,7 +202,7 @@ class TestDynamicAllocateReuseName:
         worker = _make_worker(nranks=2)
         try:
             worker.init()
-            worker.run(orch_fn, args=None, config=CallConfig())
+            worker.run(worker.register(orch_fn, kind="orch"), args=None, config=CallConfig())
         finally:
             worker.close()
 
@@ -240,7 +240,7 @@ class TestDynamicAllocateDuplicateName:
         worker = _make_worker(nranks=2)
         try:
             worker.init()
-            worker.run(orch_fn, args=None, config=CallConfig())
+            worker.run(worker.register(orch_fn, kind="orch"), args=None, config=CallConfig())
         finally:
             worker.close()
 
@@ -268,7 +268,7 @@ class TestDynamicAllocateExceptionUnwind:
         try:
             worker.init()
             with pytest.raises(RuntimeError) as ei:
-                worker.run(orch_fn, args=None, config=CallConfig())
+                worker.run(worker.register(orch_fn, kind="orch"), args=None, config=CallConfig())
             assert ei.value is sentinel
             # After the failed run, no live handle should remain.  Otherwise
             # the next Worker.run would see a name collision.
@@ -328,7 +328,7 @@ class TestDynamicAllocateInterleavedSubsets:
         worker = _make_worker(nranks=4)
         try:
             worker.init()
-            worker.run(orch_fn, args=None, config=CallConfig())
+            worker.run(worker.register(orch_fn, kind="orch"), args=None, config=CallConfig())
         finally:
             worker.close()
 
@@ -374,7 +374,7 @@ class TestDynamicAllocateInterleavedSubsets:
         worker = _make_worker(nranks=4)
         try:
             worker.init()
-            worker.run(orch_fn, args=None, config=CallConfig())
+            worker.run(worker.register(orch_fn, kind="orch"), args=None, config=CallConfig())
         finally:
             worker.close()
 

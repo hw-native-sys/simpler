@@ -35,7 +35,7 @@ L4 应用进程 @ 192.0.2.10
     `-- L2 worker 0 @ 192.0.2.20 device 0
 ```
 
-将示例中的地址换成两台机器之间可达的 IPv4 地址。`RemoteCallable` 用模块名和函数名指定各个 L3 进程可以导入的 Python 编排函数。
+将示例中的地址换成两台机器之间可达的 IPv4 地址。`RemoteCallable` 用模块名和函数名指定各个 L3 进程可以导入的 Python 编排函数。应用提供 `my_app:dispatch` 需要的 `TaskArgs` 作为 `args`。L4 用 `entry` 在本地执行 `route`，再用 `handle` 向 L3 提交任务。
 
 ```python
 from simpler import Worker
@@ -50,7 +50,13 @@ deployment = {
 }
 with Worker(level=4, deployment=deployment, platform="a2a3sim") as worker:
     handle = worker.register(RemoteCallable("my_app:dispatch"), workers=[0, 1])
+
+    def route(orch, args, cfg):
+        orch.submit_next_level(handle, args, cfg, worker=1)
+
+    entry = worker.register(route, kind="orch")
     worker.init()
+    worker.run(entry, args)
 ```
 
 在 `worker.run()` 执行的编排函数里，`orch.submit_next_level(handle, args, cfg, worker=1)` 会选中第二台机器上的 L3。它执行 `my_app:dispatch` 时，自己的 L2 编号仍为 0。MPI 启动器可以按主机重排进程，提交任务时始终使用父节点下的逻辑编号。
@@ -76,13 +82,14 @@ with Worker(level=4, deployment=deployment, platform="a2a3sim") as worker:
 
 L4 可以用 `remote_malloc(worker=...)` 让指定的 L3 在本机分配 Host 内存，跨多次 `run()` 复用。即使 L3 没有 L2 设备，也可以分配。L4 可以位于另一台机器上，通过 `remote_copy_to()` 写入、`remote_copy_from()` 读回。复制操作只接受原始分配句柄。
 
-如果两个 L3 位于同一台机器并共享 POSIX 共享内存命名空间，L4 还可以把一个 L3 持有的窗口导入另一个 L3。下面的例子假设 `l4` 已初始化，两个 L3 分别为 `prefill`（逻辑 ID 25）和 `decode`（逻辑 ID 7），且已在 `decode` 上注册了读取单个浮点数的 `RemoteCallable`，句柄为 `reader`。
+如果两个 L3 位于同一台机器并共享 POSIX 共享内存命名空间，L4 还可以把一个 L3 持有的窗口导入另一个 L3。下面的例子假设 `l4` 已初始化，两个 L3 分别为 `prefill`（逻辑 ID 25）和 `decode`（逻辑 ID 7）。在 `decode` 上注册可导入的 Python 函数 `read_float`，用它从窗口读取一个浮点数。
 
 ```python
 import ctypes
 
 from simpler.task_interface import DataType, RemoteTensorRef, TaskArgs, TensorArgType
 
+reader = l4.child("decode").register(read_float, kind="orch")
 buf = l4.remote_malloc(worker=l4.topology["prefill"], nbytes=4096)
 try:
     l4.remote_copy_to(buf, ctypes.c_float(42), 4, offset=2052)
@@ -97,8 +104,9 @@ try:
         def submit(orch, _args, cfg):
             orch.submit_next_level(reader, args, cfg, worker=peer.worker_id)
 
-        l4.run(submit)
-        l4.run(submit)
+        entry = l4.register(submit, kind="orch")
+        l4.run(entry)
+        l4.run(entry)
     finally:
         l4.remote_release_import(peer)
 finally:

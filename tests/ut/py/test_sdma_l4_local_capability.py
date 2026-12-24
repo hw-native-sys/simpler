@@ -50,4 +50,9 @@ def test_only_current_fabric_export_unsupported_can_skip(scene, tmp_path, monkey
 
     expected = pytest.skip.Exception if unsupported else RuntimeError
     with pytest.raises(expected):
-        scene._run_peer_fetch(SimpleNamespace(run=fail), [0, 1], [], SimpleNamespace(close=lambda: None))
+        scene._run_peer_fetch(
+            SimpleNamespace(run=fail, register=lambda graph, *, kind: graph),
+            [0, 1],
+            [],
+            SimpleNamespace(close=lambda: None),
+        )

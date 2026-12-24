@@ -16,12 +16,13 @@ import json
 import secrets
 import struct
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from _task_interface import WorkerType
 
-from ._registration_scope import validate_python_signature
+from ._registration_scope import child_orchestration_path, validate_child_orchestration, validate_python_signature
 from .task_interface import ChipCallable
 
 if TYPE_CHECKING:
@@ -56,46 +57,57 @@ def _program(worker: Worker, kind: str, target, *, local: bool, disable_pgo: boo
     if not isinstance(disable_pgo, bool):
         raise TypeError("disable_pgo must be a bool")
     if kind == "orch" and not disable_pgo:
-        if not local and worker._mpi_direct_session is not None:
-            if not isinstance(target, str):
-                module = getattr(target, "__module__", None)
-                name = getattr(target, "__qualname__", None)
-                if not module or not name or module == "__main__" or "<" in name:
-                    raise ValueError("Direct MPI orchestration requires an importable module:qualname")
-                target = f"{module}:{name}"
-            remote = RemoteCallable(target)
-            return _import_registration(remote)
+        if not local:
+            remote = RemoteCallable(child_orchestration_path(target))
+            return _import_registration(remote, mailbox=worker._mpi_direct_session is None)
         if isinstance(target, str):
             target = _load_py_import_target(target)
             validate_python_signature(target, kind)
-        if local:
-            # A root callback can close over live, non-serializable application objects.
-            descriptor = b"root-orch" + secrets.token_bytes(16)
-            digest = hashlib.sha256(descriptor).digest()
-            return _CallableRegistration(
-                target, "PYTHON_SERIALIZED", "LOCAL_PYTHON", descriptor, "sha256:" + digest.hex(), digest, descriptor
-            )
+        # A root callback can close over live, non-serializable application objects.
+        descriptor = b"root-orch" + secrets.token_bytes(16)
+        digest = hashlib.sha256(descriptor).digest()
+        return _CallableRegistration(
+            target, "PYTHON_SERIALIZED", "LOCAL_PYTHON", descriptor, "sha256:" + digest.hex(), digest, descriptor
+        )
     return _build_callable_registration(worker, target, disable_pgo=disable_pgo)
 
 
 @dataclass
 class Registration:
-    scope: WorkerTopology
+    scope: WorkerTopology | None
     kind: str
     program: _CallableRegistration
     direct: tuple[int, ...]
     branches: dict[int, list[Path]]
     targeted: bool
-    includes_root: bool = False
+    entry: Callable | None = None
     references: dict[int, bytes] = field(default_factory=dict)
     acquired: list[int] = field(default_factory=list)
 
+    @property
+    def root_only(self) -> bool:
+        return self.entry is not None and not self.direct and not self.branches
+
+    @classmethod
+    def root(cls, worker, scope, target, *, disable_pgo):
+        program = _program(worker, "orch", target, local=True, disable_pgo=disable_pgo)
+        return cls(scope, "orch", program, (), {}, False, entry=program.target)
+
     @classmethod
     def create(cls, worker, scope, kind, targets, target, *, targeted, disable_pgo):
+        from .worker import _load_py_import_target  # noqa: PLC0415
+
+        if targets == (worker.topology,):
+            return cls.root(worker, scope, target, disable_pgo=disable_pgo)
         paths = tuple(_paths(worker.topology, set(targets)))
-        program = _program(worker, kind, target, local=not paths, disable_pgo=disable_pgo)
+        program = _program(worker, kind, target, local=False, disable_pgo=disable_pgo)
         registration = cls._route(worker, scope, kind, program, paths, targeted)
-        registration.includes_root = worker.topology in targets
+        if worker.topology in targets:
+            # Child schedulers import the program. The root runs it in the application.
+            if isinstance(target, str):
+                target = _load_py_import_target(target)
+                validate_child_orchestration(target)
+            registration.entry = target
         return registration
 
     @classmethod
@@ -156,7 +168,7 @@ class Registration:
                 raise ValueError("program does not match the selected child")
         if kind == "chip":
             program = _build_callable_registration(worker, ChipCallable.from_bytes(blob))
-        elif kind == "orch" and worker._mpi_direct_session is not None:
+        elif kind == "orch":
             program = _program(worker, kind, blob.decode(), local=False, disable_pgo=False)
         else:
             fn = _load_py_callable_from_payload(blob)
@@ -204,7 +216,13 @@ class Registration:
         staged: dict[_MpiKey, bytes],
         envelope: bytes | None = None,
     ) -> None:
-        from .worker import _CTRL_PY_REGISTER, _CTRL_PY_UNREGISTER, _CTRL_REGISTER, _CTRL_UNREGISTER  # noqa: PLC0415
+        from .worker import (  # noqa: PLC0415
+            _CTRL_PY_IMPORT_REGISTER,
+            _CTRL_PY_REGISTER,
+            _CTRL_PY_UNREGISTER,
+            _CTRL_REGISTER,
+            _CTRL_UNREGISTER,
+        )
 
         native = worker._worker
         assert native is not None
@@ -231,10 +249,11 @@ class Registration:
             command = REGISTER_SUBTREE if install else UNREGISTER_SUBTREE
         elif self.kind == "chip":
             command = _CTRL_REGISTER if install else _CTRL_UNREGISTER
+        elif self.kind == "orch":
+            command = _CTRL_PY_IMPORT_REGISTER if install else _CTRL_PY_UNREGISTER
         else:
-            if self.kind == "sub":
-                pool = WorkerType.SUB
-                slot = worker._subworker_slot(slot)
+            pool = WorkerType.SUB
+            slot = worker._subworker_slot(slot)
             command = _CTRL_PY_REGISTER if install else _CTRL_PY_UNREGISTER
         payload = (envelope if token is not None else self._blob()) if install else None
         results = native.broadcast_control_all(

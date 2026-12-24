@@ -30,7 +30,7 @@ from _task_interface import _REMOTE_DEVICE_LEASE_RETRY, _ChipRunCancelledBeforeL
 
 from ._callable_args import borrow_arguments
 from ._parent_cancel import ParentCancellation, ParentTaskCancelled, SessionCancellation
-from ._registration_scope import validate_python_signature
+from ._registration_scope import validate_child_orchestration
 from ._shared_memory import SharedMemoryAttachment
 from .buffer import (
     AccessMode,
@@ -369,7 +369,7 @@ def _prepare_register_callable(
         if command.callable_kind != CallableKind.PYTHON_IMPORT:
             raise ValueError("REMOTE_TASK_DISPATCHER only accepts PYTHON_IMPORT in protocol v1")
         digest, _target, target_callable = _validate_python_import_command(command_payload)
-        validate_python_signature(target_callable, "orch")
+        validate_child_orchestration(target_callable)
         return digest, command.callable_kind, command.target_registry, target_callable
     if command.target_registry == RemoteRegistryTarget.INNER_L3_WORKER:
         if int(manifest.get("remote_worker_level", 3)) != 3:
@@ -2451,7 +2451,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                                 borrow_arguments(inner_worker, task_args, refs, installed),
                                 task_scope(task_args) if task_scope is not None else contextlib.nullcontext(),
                             ):
-                                inner_worker.run(orch_fn, task_args, task.config)
+                                if isinstance(orch_fn, CallableHandle):
+                                    inner_worker.run(orch_fn, task_args, task.config)
+                                else:
+                                    inner_worker._run_dispatched(orch_fn, task_args, task.config)  # noqa: SLF001
                     task_returned = True
                     trace_task("execute_returned", header.sequence)
                     # Hook-owned invocation state can outlive the Python graph

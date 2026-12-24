@@ -71,6 +71,11 @@ def run(devices=(0, 1), *, staged=False, output_prefix=""):
                 (np.zeros((128, 64), np.float32), DataType.FLOAT32),
             ]
             rank_buffers.append([(device_array(worker, rank, array), array.shape, dtype) for array, dtype in data])
+
+        def orchestrate(orch, _args, config):
+            orch.submit_next_level_group(entry, args_by_rank, config, workers=list(range(len(devices))))
+
+        dispatch_entry = worker.register(orchestrate, kind="orch")
         for round_id in range(2):
             with table.host_view() as memory:
                 host = np.ndarray((4097, 64), np.uint8, buffer=memory)
@@ -90,12 +95,9 @@ def run(devices=(0, 1), *, staged=False, output_prefix=""):
                 args.add_scalar(128)
                 args_by_rank.append(args)
 
-            def orchestrate(orch, _args, config):
-                orch.submit_next_level_group(entry, args_by_rank, config, workers=list(range(len(devices))))
-
-            pending = worker.submit(orchestrate, outer, diagnostics(output_prefix, round_id))
+            pending = worker.submit(dispatch_entry, outer, diagnostics(output_prefix, round_id))
             following = (
-                worker.submit(orchestrate, outer, diagnostics(output_prefix, round_id * 2 + 100)) if staged else None
+                worker.submit(dispatch_entry, outer, diagnostics(output_prefix, round_id * 2 + 100)) if staged else None
             )
             pending.wait()
             if following is not None:

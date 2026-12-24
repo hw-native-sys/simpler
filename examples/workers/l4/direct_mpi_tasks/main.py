@@ -162,7 +162,8 @@ def controller(worker, path):
                         pool.shutdown(wait=True)
 
                 try:
-                    worker.run(dispatch)
+                    entry = worker.register(dispatch, kind="orch")
+                    worker.run(entry)
                 finally:
                     for pool in pools.values():
                         pool.shutdown(wait=True)

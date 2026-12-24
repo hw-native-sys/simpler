@@ -933,7 +933,7 @@ class _A5TmrEarlyEnqueueBase(SceneTestCase):
         def graph(orch, _args, _cfg):
             orch.submit_next_level(handle, _chip_args(arg_buffers, signature, spin_iters), config, worker=chip_index)
 
-        return worker.submit(graph)
+        return worker.submit(worker.register(graph, kind="orch"))
 
     @staticmethod
     def _expected(a, b):
@@ -1295,7 +1295,7 @@ class TestA5TmrEarlyEnqueueTwoEndpoints(_A5TmrEarlyEnqueueBase):
                                     worker=0,
                                 )
 
-                    run_handle = st_worker.submit(graph)
+                    run_handle = st_worker.submit(st_worker.register(graph, kind="orch"))
                     drain_failures = _drain_handles([run_handle], "a5 TMR comm refusal")
                     assert not drain_failures, f"the comm-refusal case's own graph failed: {drain_failures}"
                     _assert_results(expectations, trace, case_runs, "a5 TMR comm refusal")

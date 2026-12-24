@@ -134,6 +134,11 @@ def test_native_pto_domain_ready_consumed_successive_tasks(
                 args.add_scalar(device)
             args.add_scalar(int(separate))
             bindings.append(args)
+
+        def launch(orch, _args, _config):
+            orch.submit_next_level_group(entry, bindings, config, workers=list(range(4)))
+
+        launch_entry = worker.register(launch, kind="orch")
         for generation in range(2):
             expected = [
                 np.arange(2048, dtype=np.float32).reshape(SHAPE) + np.float32(10000 * generation + 3000 * device)
@@ -145,11 +150,7 @@ def test_native_pto_domain_ready_consumed_successive_tasks(
             config = CallConfig()
             config.output_prefix = str(output)
             config.enable_chip_swimlane = 2
-
-            def launch(orch, _args, _config):
-                orch.submit_next_level_group(entry, bindings, config, workers=list(range(4)))
-
-            worker.submit(launch).wait(timeout=120)
+            worker.submit(launch_entry).wait(timeout=120)
             for child in range(4):
                 np.testing.assert_array_equal(download(worker, outputs[child], SHAPE), expected[(child + 1) % 4])
                 np.testing.assert_array_equal(download(worker, payloads[child], (32, 32)), expected[child][1])

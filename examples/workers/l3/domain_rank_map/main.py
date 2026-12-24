@@ -234,13 +234,15 @@ def run(platform: str, device_ids: list[int], *, l2_transport: str | None = None
         worker.init()
 
         print("[domain_rank_map] verifying domain rank map...")
-        worker.run(verify_orch_fn, args=None, config=CallConfig())
+        verify_entry = worker.register(verify_orch_fn, kind="orch")
+        worker.run(verify_entry, args=None, config=CallConfig())
 
         # Run each domain's allreduce in its own DAG (separate runs keep the
         # overlapping chip 2 from juggling two collectives concurrently).
         print("[domain_rank_map] running one allreduce per domain...")
         for domain_name in DOMAINS:
-            worker.run(reduce_orch_fn(domain_name), args=None, config=CallConfig())
+            reduce_entry = worker.register(reduce_orch_fn(domain_name), kind="orch")
+            worker.run(reduce_entry, args=None, config=CallConfig())
 
         ok = state["ok"]
         for domain_name, worker_indices in DOMAINS.items():

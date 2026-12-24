@@ -312,6 +312,8 @@ def run(worker, handle, devices, options, output, models):
                 cfg.output_prefix = str(path)
             orch.submit_next_level(handle, args, cfg, worker=rank)
 
+    initialize_entry = worker.register(initialize, kind="orch")
+    launch_entry = worker.register(launch, kind="orch")
     for iteration in range(options["rounds"]):
         if output is not None:
             path = output / f"round{iteration}"
@@ -322,8 +324,8 @@ def run(worker, handle, devices, options, output, models):
             np.frombuffer(states[rank].shm.buf, dtype=np.uint8)[:] = initial_state
             np.frombuffer(staging[rank].shm.buf, dtype=np.int32)[:] = initial[rank]
         # Complete BOTH resets before either rank can publish a fresh signal.
-        worker.submit(initialize, config=CallConfig()).wait(timeout=30)
-        submission = worker.submit(launch, config=CallConfig())
+        worker.submit(initialize_entry, config=CallConfig()).wait(timeout=30)
+        submission = worker.submit(launch_entry, config=CallConfig())
         submission.wait(timeout=30)
         for rank in ranks:
             # A failed assertion keeps its arguments alive during Worker.close().

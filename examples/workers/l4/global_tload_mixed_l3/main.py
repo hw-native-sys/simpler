@@ -158,7 +158,8 @@ def run(*, platform="a2a3", runtime="tensormap_and_ringbuffer", cache_only=False
                     orch.submit_next_level(rank_handle, task, cfg, worker=node)
             domain_handle = domain
 
-        worker.run(build_and_run, args=None, config=CallConfig())
+        build_entry = worker.register(build_and_run, kind="orch")
+        worker.run(build_entry, args=None, config=CallConfig())
         if domain_handle is None:
             raise RuntimeError("the Global CommDomain was not allocated")
         observed: list[tuple[float, ...]] = []
@@ -172,7 +173,8 @@ def run(*, platform="a2a3", runtime="tensormap_and_ringbuffer", cache_only=False
             finally:
                 domain.release()
 
-        worker.run(read_and_release, args=None, config=CallConfig())
+        read_entry = worker.register(read_and_release, kind="orch")
+        worker.run(read_entry, args=None, config=CallConfig())
 
         expected = _expected_values(len(members))
         failed_ranks: list[int] = []

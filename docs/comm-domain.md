@@ -135,11 +135,13 @@ def stage(orch, args, cfg):
     domain = orch.get_domain("tp")
     orch.copy_to_domain(domain, 0, bytes(4096), buffer="payload")
 
-worker.run(allocate)
+allocate_entry = worker.register(allocate, kind="orch")
+stage_entry = worker.register(stage, kind="orch")
+worker.run(allocate_entry)
 domain = worker.live_domains["tp"]
 try:
     with domain.request():
-        worker.run(stage)
+        worker.run(stage_entry)
 finally:
     domain.release()
 ```
@@ -1341,7 +1343,10 @@ L3 Worker starts its chip children in new interpreters. Use `create_buffer` for
 inputs on this path and for host tensors created after `Worker.init()`:
 
 ```python
-worker = Worker(level=3, ...); worker.register(chip); worker.init()   # starts the chip workers
+worker = Worker(level=3, platform="a5", device_ids=[0])
+chip_handle = worker.register(chip)
+entry = worker.register(orch, kind="orch")
+worker.init()
 
 buf_h = worker.create_buffer(tokens * hidden_size * 4)   # POSIX shm
 buf_o = worker.create_buffer(batch * vocab * 4)
@@ -1351,7 +1356,7 @@ try:
     for step in batches:
         fill(hidden)
         # name each buffer as a ref in the task args; the child maps it once
-        worker.run(orch, ...)                   # no per-run copy — child reads/writes the same pages
+        worker.run(entry, args)                 # the child reads and writes the same pages
         use(out)
     del hidden, out                             # drop views before close
 finally:

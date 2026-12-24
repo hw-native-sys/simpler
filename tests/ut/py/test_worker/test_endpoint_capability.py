@@ -51,7 +51,7 @@ def test_submit_sub_rejects_device_tensor():
             orch_.submit_sub(sub, ta)
 
         with pytest.raises(ValueError, match="DEVICE-space"):
-            w.run(orch)
+            w.run(w.register(orch, kind="orch"))
         assert ran, "the orchestration fn never ran — the assertion above would pass vacuously"
     finally:
         w.close()
@@ -76,7 +76,7 @@ def test_submit_sub_accepts_host_tensor():
             ta.add_tensor(buf.tensor(shapes=(16,), dtype=DataType.INT32), TensorArgType.INOUT)
             orch_.submit_sub(sub, ta)
 
-        w.run(orch)
+        w.run(w.register(orch, kind="orch"))
         shm_buf = shm.buf
         assert shm_buf is not None
         with shm_buf:

@@ -62,7 +62,7 @@ def test_wse_serial_domain_allocation_and_release():
     worker = Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0])
     worker.init()
     try:
-        worker.run(use_domain)
+        worker.run(worker.register(use_domain, kind="orch"))
         (domain,) = domains
         domain.release()
         assert domain.freed

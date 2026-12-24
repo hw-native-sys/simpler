@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import inspect
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from itertools import chain
@@ -110,7 +111,30 @@ def validate_python_signature(target, kind: str) -> None:
         raise TypeError(f"{kind} target must accept ({', '.join(args)})") from exc
 
 
-def _validate_target(target, kind: str) -> None:
+def child_orchestration_path(target) -> str:
+    """Describe a program that every selected child can import independently."""
+    error = "child orchestration requires an importable module-level function"
+    if isinstance(target, str):
+        # A deployment may make the module available only on the target.
+        module, name = parse_python_import_target(target)
+    else:
+        if not inspect.isfunction(target) or target.__closure__:
+            raise ValueError(error)
+        module, name = target.__module__, target.__qualname__
+        if getattr(sys.modules.get(module), name, None) is not target:
+            raise ValueError(error)
+    if not module or module in ("__main__", "__mp_main__") or not name.isidentifier():
+        raise ValueError(error)
+    return f"{module}:{name}"
+
+
+def validate_child_orchestration(target) -> None:
+    """Check the resolved object too, including functions reached through a string alias."""
+    child_orchestration_path(target)
+    validate_python_signature(target, "orch")
+
+
+def validate_target(target, kind: str) -> None:
     if kind == "chip":
         if not isinstance(target, ChipCallable):
             raise TypeError("L2 Workers require a ChipCallable")
@@ -161,5 +185,5 @@ def select_targets(
         if not nodes:
             raise ValueError(f"no matching {kind} targets at level {level} in this registration scope")
 
-    _validate_target(target, kind)
+    validate_target(target, kind)
     return kind, nodes

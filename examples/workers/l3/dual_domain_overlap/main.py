@@ -247,8 +247,10 @@ def run(platform: str, device_ids: list[int], *, l2_transport: str | None = None
 
         print("[dual_domain_overlap] running two-domain DAG...")
         for domain_name in DOMAINS:
-            worker.run(reduce_orch_fn(domain_name), args=None, config=CallConfig())
-        worker.run(affine_orch_fn, args=None, config=CallConfig())
+            reduce_entry = worker.register(reduce_orch_fn(domain_name), kind="orch")
+            worker.run(reduce_entry, args=None, config=CallConfig())
+        affine_entry = worker.register(affine_orch_fn, kind="orch")
+        worker.run(affine_entry, args=None, config=CallConfig())
 
         ok = True
         for domain_name, worker_indices in DOMAINS.items():

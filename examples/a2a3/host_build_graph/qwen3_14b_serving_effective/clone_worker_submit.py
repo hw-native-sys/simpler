@@ -363,6 +363,11 @@ def main() -> int:  # noqa: PLR0912, PLR0915 -- one Worker owns the two request 
             for request in range(2):
                 _reset_sampled_ids(hosts[request]["sampled_ids"], devices[request]["sampled_ids"], worker.copy_to)
 
+        def dispatch(orch, request, cfg):
+            orch.submit_next_level(chip_handle, request, cfg, worker=0)
+
+        dispatch_entry = worker.register(dispatch, kind="orch")
+
         def submit(request):
             request_devices = devices[request]
             request_hosts = hosts[request]
@@ -371,10 +376,7 @@ def main() -> int:  # noqa: PLR0912, PLR0915 -- one Worker owns the two request 
             task_buffers.update({name: request_hosts[name] for name in _HOST_INPUTS})
             task_args = _bind(specs, task_buffers, directions=directions, cache_pages=fixture.num_pages)
 
-            def dispatch(orch, _args, cfg):
-                orch.submit_next_level(chip_handle, task_args, cfg, worker=0)
-
-            handle = worker.submit(dispatch, args=None, config=config)
+            handle = worker.submit(dispatch_entry, args=task_args, config=config)
             entry = {"step": step.index, "run_id": handle._run_id, "input": step.input_token_ids.tolist()}
             report["requests"][request].append(entry)
             return step, handle, entry

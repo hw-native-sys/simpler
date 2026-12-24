@@ -53,7 +53,7 @@ def verify_rollback(platform, devices):
             )
 
         try:
-            worker.submit(failing).wait(timeout=60)
+            worker.submit(worker.register(failing, kind="orch")).wait(timeout=60)
         except RuntimeError as error:
             assert "native GM grant failed" in str(error), str(error)
         else:
@@ -75,7 +75,7 @@ def verify_rollback(platform, devices):
                 )
             )
 
-        worker.submit(retry).wait(timeout=60)
+        worker.submit(worker.register(retry, kind="orch")).wait(timeout=60)
         alias = saved[0].member(1).buffers["first"]
         host = worker.create_buffer(4096)
         try:

@@ -326,7 +326,7 @@ class AutomaticAdmissionScene(SceneTestCase):
             if hold:
                 orch.submit_sub(type(self)._st_sub_handles["hold_open"])
 
-        return worker.submit(graph)
+        return worker.submit(worker.register(graph, kind="orch"))
 
     def assert_mode(self, worker, platform):
         assert platform in ("a2a3", "a5")
@@ -688,14 +688,15 @@ class AutomaticTwoEndpointScene(AutomaticAdmissionScene):
 
         def fill_capacity(count):
             try:
+                hold_graph_entry = st_worker.register(hold_graph, kind="orch")
                 for _ in range(count + 1):
-                    pending.append(st_worker.submit(hold_graph))
+                    pending.append(st_worker.submit(hold_graph_entry))
             except BaseException as error:  # noqa: BLE001 -- relayed after join
                 errors.append(error)
 
         try:
             with entries(st_worker, 0) as fast, entries(st_worker, 1) as slow:
-                first = st_worker.submit(graph)
+                first = st_worker.submit(st_worker.register(graph, kind="orch"))
                 run_id = first._run_id
 
                 def asymmetric_completion():

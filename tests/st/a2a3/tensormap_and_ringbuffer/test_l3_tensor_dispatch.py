@@ -111,7 +111,11 @@ class TestL3TensorDispatch(SceneTestCase):
             a_ref = a_h.tensor(shapes=(SIZE,), dtype=_F32)
             b_ref = b_h.tensor(shapes=(SIZE,), dtype=_F32)
             out_ref = out_h.tensor(shapes=(SIZE,), dtype=_F32)
-            worker.run(_one_task_orch(chip_handle, a_ref, b_ref, out_ref), args=None, config=CallConfig())
+            worker.run(
+                worker.register(_one_task_orch(chip_handle, a_ref, b_ref, out_ref), kind="orch"),
+                args=None,
+                config=CallConfig(),
+            )
             result = torch.allclose(out, _golden(a, b), rtol=self.RTOL, atol=self.ATOL)
         finally:
             # Drop views before the framework-driven close unlinks the shm.
@@ -181,12 +185,13 @@ class TestL3ReplaySnapshot(SceneTestCase):
             # Only the tensor tags order this consumer after both producers.
             orch.submit_next_level(vector, consumer, cfg, worker=0)
 
+        replay_entry = worker.register(replay, kind="orch")
         for step in range(2):
             expected = []
             for rank in range(2):
                 view(inputs[rank]).fill_(2 * step + rank + 3)
                 expected.append(_golden(view(inputs[rank]), torch.full((SIZE,), rank + 1, dtype=DTYPE)))
-            worker.run(replay)
+            worker.run(replay_entry)
             for rank in range(2):
                 torch.testing.assert_close(view(partials[rank]), expected[rank])
             torch.testing.assert_close(view(output), _golden(*expected))
@@ -199,7 +204,7 @@ class TestL3ReplaySnapshot(SceneTestCase):
                 with pytest.raises(ValueError, match=reason):
                     orch.submit_next_level_group(vector, group, cfg, workers=targets)
 
-            worker.run(reject)
+            worker.run(worker.register(reject, kind="orch"))
 
         check_rejected(0, [1, 0])  # Live allocation, wrong target.
         memories[1].free(addends[1])
@@ -256,10 +261,11 @@ class TestL3SpmdTemplate(SceneTestCase):
                     orch.submit_next_level_group(vector, template, cfg, workers=[0, 1])
                 orch.submit_next_level_group(vector, template, cfg, workers=[1, 0])
 
+            submit_entry = worker.register(submit, kind="orch")
             for step in range(2):
                 values[0].fill_(step + 2)
                 values[1].fill_(step + 7)
-                worker.run(submit)
+                worker.run(submit_entry)
                 torch.testing.assert_close(result[0], _golden(values[1], 1))
                 torch.testing.assert_close(result[1], _golden(values[0], 2))
             memories[1].free(addends[1])
@@ -270,7 +276,7 @@ class TestL3SpmdTemplate(SceneTestCase):
                 with pytest.raises(ValueError, match=reason):
                     orch.submit_next_level_group(vector, template, cfg, workers=[1, 0])
 
-            worker.run(stale)
+            worker.run(worker.register(stale, kind="orch"))
         finally:
             values = result = None
             for memory, addend in zip(memories, addends):

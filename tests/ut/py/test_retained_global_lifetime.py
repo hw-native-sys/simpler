@@ -61,7 +61,7 @@ def _retained(worker, members, name, *, buffers=()):
     def allocate(orch, _args, _cfg):
         orch.allocate_domain(name=name, members=members, window_size=4096, buffers=buffers, retain_after_run=True)
 
-    worker.run(allocate)
+    worker.run(worker.register(allocate, kind="orch"))
     return worker.live_domains[name]
 
 
@@ -117,8 +117,9 @@ def test_global_release_waits_for_both_accepted_runs(l4, monkeypatch, wait_secon
         assert orch.get_domain("tp") is domain
         assert orch.get_domain(domain.ref) is domain
 
-    first = worker.submit(use)
-    second = worker.submit(use)
+    use_entry = worker.register(use, kind="orch")
+    first = worker.submit(use_entry)
+    second = worker.submit(use_entry)
     assert not first.finalized and not second.finalized
     domain.release()
     assert domain.released and "tp" not in worker.live_domains
@@ -151,9 +152,12 @@ def test_cached_global_tensor_keeps_window_alive_without_lookup(l4):
         orch.submit_next_level(task, cached, worker=members[0][0])
 
     activated = Event()
-    gate = worker.submit(lambda *_: None, completion_callback=lambda _error: activated.set())
-    first = worker.submit(build, success_predecessor=gate)
-    second = worker.submit(build)
+    gate = worker.submit(
+        worker.register(lambda *_: None, kind="orch"), completion_callback=lambda _error: activated.set()
+    )
+    build_entry = worker.register(build, kind="orch")
+    first = worker.submit(build_entry, success_predecessor=gate)
+    second = worker.submit(build_entry)
     assert not activated.is_set()
     assert len(domain._run_uses) == 2
     domain.release()
@@ -172,11 +176,12 @@ def _submit_with_cancelled_consumer(worker, domain, *, cancel_last=False):
     def use(orch, _args, _cfg):
         assert orch.get_domain("tp") is domain
 
-    gate = worker.submit(lambda *_: None, completion_callback=fail)
+    gate = worker.submit(worker.register(lambda *_: None, kind="orch"), completion_callback=fail)
+    use_entry = worker.register(use, kind="orch")
     if cancel_last:
-        first = worker.submit(use)
-        return worker.submit(use, success_predecessor=gate), first
-    return worker.submit(use, success_predecessor=gate), worker.submit(use)
+        first = worker.submit(use_entry)
+        return worker.submit(use_entry, success_predecessor=gate), first
+    return worker.submit(use_entry, success_predecessor=gate), worker.submit(use_entry)
 
 
 def test_cancelled_global_consumer_keeps_accepted_successor_alive(l4):
@@ -209,7 +214,7 @@ def test_unconfirmed_global_cancellation_needs_release_proof_after_tree_exit(mon
             cancelled.result()
         other.result()
         with pytest.raises(RuntimeError, match="no further work is admitted"):
-            worker.submit(lambda *_: None)
+            worker.submit(worker.register(lambda *_: None, kind="orch"))
         assert not calls and not domain.freed
         assert cancelled._resources in domain._run_uses.values()
     assert domain.released and not domain.freed and not domain._run_uses
@@ -236,8 +241,8 @@ def test_global_consumers_do_not_alias_distinct_retained_domains(l4, monkeypatch
         assert orch.get_domain(other.ref) is other
         assert orch.get_domain(old_ref) is shared
 
-    first = worker.submit(lambda orch, *_: orch.get_domain(old_ref))
-    second = worker.submit(both)
+    first = worker.submit(worker.register(lambda orch, *_: orch.get_domain(old_ref), kind="orch"))
+    second = worker.submit(worker.register(both, kind="orch"))
     other.release()
     shared.release()
     assert not other.freed and not shared.freed
@@ -254,7 +259,7 @@ def test_global_consumers_do_not_alias_distinct_retained_domains(l4, monkeypatch
             orch.get_domain(old_ref)
         assert orch.get_domain("tp") is replacement
 
-    worker.run(check)
+    worker.run(worker.register(check, kind="orch"))
     replacement.release()
     assert [entry.args for entry in fence.call_args_list] == [
         (shared.domain_id, True),
@@ -282,15 +287,16 @@ def test_global_creation_requires_admission_and_fences_through_rollback(l4, monk
         orch.allocate_domain(name="tp", members=members, window_size=4096, retain_after_run=True)
 
     monkeypatch.setattr(worker, "_set_comm_execution_fence", observe)
-    gate = worker.submit(lambda *_: None)
+    gate = worker.submit(worker.register(lambda *_: None, kind="orch"))
+    create_entry = worker.register(create, kind="orch")
     try:
         with pytest.raises(RuntimeError, match="success-held callback"):
-            worker.submit(create, success_predecessor=gate)
+            worker.submit(create_entry, success_predecessor=gate)
     finally:
         gate.result()
     assert not calls and not changes
     with pytest.raises(RuntimeError, match="injected IMPORT failure"):
-        worker.run(create)
+        worker.run(create_entry)
     assert calls[-2:] == [(ControlName.RELEASE_DOMAIN, node) for node, _ in members]
     allocation = changes[0][0]
     assert changes == [(allocation, True, []), (allocation, False, calls)]
@@ -323,8 +329,9 @@ def test_unconfirmed_global_unmap_never_releases_or_replays(monkeypatch):
 
         monkeypatch.setattr(worker, "_global_domain_control", lose_reply)
         monkeypatch.setattr(worker, "_release_global_domain_claimed", pause_after_release_error)
-        first = worker.submit(lambda orch, *_: orch.get_domain("tp"))
-        second = worker.submit(lambda orch, *_: orch.get_domain("tp"))
+        entry_point = worker.register(lambda orch, *_: orch.get_domain("tp"), kind="orch")
+        first = worker.submit(entry_point)
+        second = worker.submit(entry_point)
         domain.release()
         second.result()
         assert not phases
@@ -333,7 +340,12 @@ def test_unconfirmed_global_unmap_never_releases_or_replays(monkeypatch):
             try:
                 assert failed.wait(10)
                 with pytest.raises(RuntimeError, match="no further work is admitted"):
-                    worker.submit(lambda orch, *_: orch.allocate_domain(name="new", members=members, window_size=4096))
+                    worker.submit(
+                        worker.register(
+                            lambda orch, *_: orch.allocate_domain(name="new", members=members, window_size=4096),
+                            kind="orch",
+                        )
+                    )
             finally:
                 resume.set()
             with pytest.raises(RuntimeError, match="UNMAP_DOMAIN failed"):

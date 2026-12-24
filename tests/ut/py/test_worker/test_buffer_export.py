@@ -34,6 +34,7 @@ from simpler.buffer_export import (
     _pack_allocation,
     _unpack_share,
 )
+from simpler.callable_identity import CallableHandle
 from simpler.comm_domain import CommDomainRef
 from simpler.comm_provider import RegionControlError
 from simpler.comm_provider_control import parse_request
@@ -252,8 +253,11 @@ def test_mpi_export_retires_after_host_cleanup_failure(monkeypatch, shareable_st
                 monkeypatch.setattr(owner, "_exchange_delegated_region", malformed_reply)
                 with pytest.raises(RegionControlError, match="unsupported delegated-region version"):
                     owner.run(
-                        lambda orch, _args, _cfg: orch.create_worker_chip_region(
-                            worker_id=1, payload_bytes=512, counter_bytes=64
+                        owner.register(
+                            lambda orch, _args, _cfg: orch.create_worker_chip_region(
+                                worker_id=1, payload_bytes=512, counter_bytes=64
+                            ),
+                            kind="orch",
                         )
                     )
             else:
@@ -434,7 +438,7 @@ def test_mpi_l2_keeps_channel_open_after_preparation_refusal(monkeypatch):
             ),
             {"session_id": 1, "worker_id": 0, "mpi_worker_path": "L3/L2[0]"},
             owner,
-            {(CallableKind.CHIP_CALLABLE, digest): Mock()},
+            {(CallableKind.CHIP_CALLABLE, digest): Mock(spec=CallableHandle)},
         )
         assert run.call_count == 2
     assert [reply.header.sequence for reply in replies] == [0, 1, 2]
@@ -507,7 +511,7 @@ def test_mpi_l2_can_release_export_after_task_failure_or_interruption(monkeypatc
             connection,
             {"session_id": 1, "worker_id": 0, "mpi_worker_path": "L3/L2[0]", "local_mpi_chip": True},
             owner,
-            {(CallableKind.CHIP_CALLABLE, digest): Mock()},
+            {(CallableKind.CHIP_CALLABLE, digest): Mock(spec=CallableHandle)},
         )
         owner.check_exports_retired()
     finally:
