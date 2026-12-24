@@ -12,11 +12,15 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <future>
 #include <new>
 #include <utility>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 
 #include "call_config.h"
 #include "ring.h"
@@ -25,6 +29,20 @@
 #include "tensormap.h"
 #include "types.h"
 #include "task_args.h"
+
+#ifdef __linux__
+// Fail only the reservation made by this test on the calling thread.
+static thread_local std::string *failed_reservation_path = nullptr;
+extern "C" int __real_posix_fallocate(int fd, off_t offset, off_t len);
+extern "C" int __wrap_posix_fallocate(int fd, off_t offset, off_t len) {
+    if (!failed_reservation_path) return __real_posix_fallocate(fd, offset, len);
+    char path[256];
+    const auto link = "/proc/self/fd/" + std::to_string(fd);
+    const ssize_t size = ::readlink(link.c_str(), path, sizeof(path));
+    if (size > 0) failed_reservation_path->assign(path, static_cast<size_t>(size));
+    return ENOSPC;
+}
+#endif
 
 // Producers under `key` whose written view overlaps `view`, in registration order.
 static std::vector<TaskSlot> map_hits(const TensorMap &tm, RunId run_id, TensorKey key, const TensorFootprint &view) {
@@ -291,6 +309,105 @@ TEST_F(OrchestratorFixture, DependentTaskIsPending) {
 
     TaskSlot extra;
     EXPECT_FALSE(rq.try_pop(extra));  // B should NOT be in ready queue
+}
+
+TEST_F(OrchestratorFixture, SharedTemplateRejectsReadOnlyInoutBeforeDispatch) {
+    auto tensor = single_tensor_args(22, TensorArgType::INPUT).tensor(0);
+    tensor.buffer.magic = BUFFER_DESCRIPTOR_MAGIC;
+    tensor.buffer.address_space = static_cast<uint8_t>(AddressSpace::HOST);
+    tensor.buffer.body_len = 1;
+    tensor.buffer.body[0] = 't';
+    tensor.buffer.identity.generation = 1;
+    auto read_only = tensor;
+    read_only.buffer.access = static_cast<uint8_t>(AccessMode::READ);
+    SpmdTaskArgs plan;
+    plan.tensors.push_back({{tensor, read_only}, true, TensorArgType::INOUT, std::nullopt, 0, 0, "state"});
+    try {
+        (void)LocalSpmdGroup::prepare(plan, {1, 0}, {}, "9a805ff1");
+        FAIL() << "accepted a read-only INOUT on the second rank";
+    } catch (const std::invalid_argument &e) {
+        EXPECT_NE(std::string(e.what()).find("rank 1, worker 0"), std::string::npos);
+        EXPECT_NE(std::string(e.what()).find("access not granted"), std::string::npos);
+    }
+}
+
+#ifdef __linux__
+TEST_F(OrchestratorFixture, FailedTemplateReservationUnlinksBeforeSlotAllocation) {
+    SpmdTaskArgs plan;
+    plan.scalars.emplace_back(uint64_t{7});
+    const auto prepared = LocalSpmdGroup::prepare(plan, {0, 1}, {}, "9a805ff1");
+    ASSERT_TRUE(prepared);
+    const auto before = allocator.next_task_id();
+    std::string path;
+    failed_reservation_path = &path;
+    EXPECT_THROW(orch.submit_local_spmd(C(3), *prepared, cfg, {}), std::runtime_error);
+    failed_reservation_path = nullptr;
+    ASSERT_NE(path.find("sp-9a805ff1-g-"), std::string::npos);
+    EXPECT_EQ(::access(path.c_str(), F_OK), -1);
+    EXPECT_EQ(errno, ENOENT);
+    EXPECT_EQ(allocator.next_task_id(), before);
+}
+#endif
+
+TEST_F(OrchestratorFixture, PreparedTemplateOwnsItsValidatedColumns) {
+    auto tensor = single_tensor_args(42, TensorArgType::INPUT).tensor(0);
+    tensor.buffer.magic = BUFFER_DESCRIPTOR_MAGIC;
+    tensor.buffer.address_space = static_cast<uint8_t>(AddressSpace::HOST);
+    tensor.buffer.body_len = 1;
+    tensor.buffer.body[0] = 't';
+    tensor.buffer.identity.generation = 1;
+    SpmdTaskArgs plan;
+    plan.tensors.push_back({{tensor, tensor}, true, TensorArgType::INOUT, std::nullopt, 0, 0, "state"});
+    plan.scalars.emplace_back(uint64_t{7});
+    auto &source = plan.tensors[0].sources[1];
+    auto &scalar = plan.scalars[0];
+    std::vector<int32_t> targets{0, 1};
+    auto &target = targets[1];
+    const auto prepared = LocalSpmdGroup::prepare(std::move(plan), std::move(targets), {}, "9a805ff1");
+    ASSERT_TRUE(prepared);
+    source.buffer.access = static_cast<uint8_t>(AccessMode::READ);
+    scalar = uint64_t{8};
+    target = 3;
+    EXPECT_EQ(prepared->targets()[1], 1);
+    EXPECT_EQ(prepared->snapshot().tensors[0].sources[1].buffer.access, static_cast<uint8_t>(AccessMode::READWRITE));
+    EXPECT_EQ(std::get<uint64_t>(prepared->snapshot().scalars[0]), 7u);
+    EXPECT_NO_THROW(orch.submit_local_spmd(C(3), *prepared, cfg, {}));
+}
+
+TEST_F(OrchestratorFixture, SharedTemplateTracksNonzeroRankAndReleasesOnCancellation) {
+    auto view = [&](size_t offset, TensorArgType tag) {
+        auto args = row_view_args(21, offset, 3, tag);
+        auto &buffer = args.tensor(0).buffer;
+        buffer.magic = BUFFER_DESCRIPTOR_MAGIC;
+        buffer.address_space = static_cast<uint8_t>(AddressSpace::HOST);
+        buffer.body_len = 1;
+        buffer.body[0] = 't';
+        buffer.identity.generation = 1;
+        return args;
+    };
+    const auto producer = orch.submit_next_level(C(1), view(1, TensorArgType::OUTPUT), cfg, 0);
+    const auto gate = orch.submit_next_level(C(2), TaskArgs{}, cfg, 1);
+    SpmdTaskArgs plan;
+    auto row = view(0, TensorArgType::INOUT).tensor(0);
+    plan.dependencies.add_dep_wait(gate);
+    plan.tensors.push_back({{row}, false, TensorArgType::INOUT, std::nullopt, 0, 1, "rows"});
+    const auto prepared = LocalSpmdGroup::prepare(plan, {1, 0}, {}, "9a805ff1");
+    ASSERT_TRUE(prepared);
+    const auto group = orch.submit_local_spmd(C(3), *prepared, cfg, {});
+    const auto &slot = S(group.task_slot);
+    ASSERT_EQ(slot.group_size(), 2);
+    EXPECT_TRUE(slot.task_args_list.empty());
+    std::weak_ptr<PosixShmHolder> storage = slot.spmd_payload;
+    ASSERT_FALSE(storage.expired());
+    EXPECT_EQ(slot.fanin_count, 2);
+    EXPECT_EQ(slot.fanin_producers, (std::vector<TaskSlot>{producer.task_slot}));
+    auto next = orch.submit_next_level(C(4), view(1, TensorArgType::INPUT), cfg, 0);
+    EXPECT_EQ(S(next.task_slot).fanin_producers, (std::vector<TaskSlot>{group.task_slot}));
+    auto disjoint = orch.submit_next_level(C(5), view(2, TensorArgType::INPUT), cfg, 0);
+    EXPECT_EQ(S(disjoint.task_slot).fanin_count, 0);
+
+    orch.fail_run_submission(run_id, std::make_exception_ptr(std::runtime_error("cancel")));
+    EXPECT_TRUE(storage.expired());
 }
 
 TEST_F(OrchestratorFixture, GroupDuplicateInputsKeepOneProducer) {

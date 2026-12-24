@@ -9,7 +9,10 @@
 """P0.2-c cooperative init cancellation and retryable resource cleanup journal."""
 
 import contextlib
+import mmap
+import multiprocessing
 import os
+import signal
 import threading
 import time
 import uuid
@@ -65,6 +68,26 @@ def _comm_marker_owner(monkeypatch, tmp_path, nested):
 
 def _trivial_orch(orch, args, config):
     return None
+
+
+def _publish_spmd_group(mailboxes, token):
+    """Leave a real L3 submission in flight with no L2 consuming either frame."""
+    os.setpgrp()
+    native = worker_mod._Worker(3, 1 << 20)
+    size = worker_mod.mailbox_size(1)
+    for rank in range(2):
+        native.add_next_level_worker(worker_mod._buffer_field_addr(mailboxes, rank * size), size)
+    native.init()
+    plan = worker_mod.SpmdTaskArgs()
+    plan.add_scalar([1, 2])
+    group, _ = plan._local_group([0, 1], [], token)
+    orch = native.get_orchestrator()
+    run_id = orch._begin_run()
+    orch._scope_begin()
+    orch.submit_local_spmd(b"d" * 32, "CHIP_CALLABLE", "LOCAL_CHIP", group, worker_mod.CallConfig(), [])
+    orch._scope_end()
+    orch._close_run_submission(run_id)
+    signal.pause()
 
 
 class TestCleanupJournal:
@@ -490,8 +513,57 @@ class TestShmNames:
             with contextlib.suppress(FileNotFoundError):
                 foreign_shm.unlink()
 
-    @pytest.mark.parametrize("kind", ["a3", "h"])
-    def test_host_backing_sweep_waits_for_the_creator_group(self, monkeypatch, kind):
+    def test_root_reclaims_native_spmd_template_after_nested_l3_is_killed(self):
+        if not os.path.isdir("/dev/shm"):
+            pytest.skip("namespace scanning requires Linux /dev/shm")
+        posixshmem = pytest.importorskip("_posixshmem")
+        nested = Worker(level=3, num_sub_workers=0)
+        root = Worker(level=4, num_sub_workers=0)
+        root.add_worker(nested)
+        root._assign_shm_namespace()
+        with mmap.mmap(-1, 2 * worker_mod.mailbox_size(1)) as mailboxes:
+            child = multiprocessing.get_context("fork").Process(
+                target=_publish_spmd_group, args=(mailboxes, nested._shm_token)
+            )
+            child.start()
+            prefix = f"sp-{nested._shm_token[:8]}-g-{child.pid:x}-"
+            name = None
+            try:
+                try:
+                    # The first frame's state publishes the template name to its L2 reader.
+                    frame = worker_mod.MAILBOX_FRAME_SIZE
+                    state = worker_mod._buffer_field_addr(mailboxes, frame)
+                    with _hard_timeout(_TEST_WALL_BUDGET_S, "L3 did not publish the SPMD request frame"):
+                        while worker_mod._mailbox_load_i32(state) == worker_mod._IDLE:
+                            assert child.is_alive()
+                            os.sched_yield()
+                    name = worker_mod._read_shm_name(mailboxes, frame + worker_mod._OFF_TASK_ARGS_BLOB)
+                    assert name.startswith(prefix)
+                finally:
+                    if child.is_alive():
+                        child.kill()
+                    child.join(_TEST_WALL_BUDGET_S)
+                assert child.exitcode == -signal.SIGKILL
+                worker_mod.SharedMemoryAttachment.from_name(name).close()
+                foreign_name = f"sp-{uuid.uuid4().hex[:8]}-g-{child.pid:x}-foreign"
+                foreign = worker_mod.SharedMemory(create=True, size=8, name=foreign_name)
+                try:
+                    root._reclaim_child_groups(time.monotonic())
+                    with pytest.raises(FileNotFoundError):
+                        worker_mod.SharedMemoryAttachment.from_name(name)
+                    worker_mod.SharedMemoryAttachment.from_name(foreign_name).close()
+                finally:
+                    foreign.close()
+                    with contextlib.suppress(FileNotFoundError):
+                        foreign.unlink()
+            finally:
+                for entry in os.listdir("/dev/shm"):
+                    if entry == name or entry.startswith(prefix):
+                        with contextlib.suppress(FileNotFoundError):
+                            posixshmem.shm_unlink(f"/{entry}")
+
+    @pytest.mark.parametrize("kind", ["a3", "h", "g"])
+    def test_backing_sweep_waits_for_the_creator_group(self, monkeypatch, kind):
         posixshmem = pytest.importorskip("_posixshmem")
         nested = Worker(level=3, num_sub_workers=0)
         root = Worker(level=4, num_sub_workers=0)
@@ -535,8 +607,8 @@ class TestShmNames:
             assert root._cleanup_journal.empty
             assert unlinked == [f"/{backing}"]
 
-    @pytest.mark.parametrize("kind", ["a3", "h"])
-    def test_local_host_backing_sweep_waits_for_l2_and_retries_unlink(self, monkeypatch, kind):
+    @pytest.mark.parametrize("kind", ["a3", "h", "g"])
+    def test_local_backing_sweep_waits_for_l2_and_retries_unlink(self, monkeypatch, kind):
         posixshmem = pytest.importorskip("_posixshmem")
         worker = Worker(level=3, num_sub_workers=0)
         worker._assign_shm_namespace()

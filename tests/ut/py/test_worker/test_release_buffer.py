@@ -32,6 +32,7 @@ from simpler.buffer import (
     create_host_shared_buffer,
     mint_owner_instance_id,
     wrap_device_malloc,
+    wrap_vmm_window,
 )
 from simpler.host_ddr import _live_registries
 from simpler.orchestrator import Orchestrator
@@ -79,6 +80,37 @@ def _fake_orchestrator(w: Worker, monkeypatch: pytest.MonkeyPatch) -> Orchestrat
 
 
 class TestTouchedIdentityTracking:
+    @pytest.mark.parametrize("binding", ["window", "allocation", "gm"])
+    def test_spmd_requires_member_storage_references_only_for_its_own_operands(self, monkeypatch, binding):
+        w = _l3()
+        w._chip_shms = [object(), object()]
+        orch = _fake_orchestrator(w, monkeypatch)
+        w._building_run_resources = _RunResources()
+        first = wrap_device_malloc(0x1000, 64, _OID, 1, owner_worker_id=0)
+        ordinary = wrap_device_malloc(0x2000, 64, _OID, 2, owner_worker_id=1)
+        window = wrap_vmm_window(0x3000, 256, _OID, 3, owner_worker_id=1)
+        operand = window if binding == "window" else wrap_vmm_window(0x3040, 64, _OID, 4, owner_worker_id=1)
+        with w._child_prov_lock:
+            for buf in (first, ordinary, window):
+                w._record_device_alloc(buf)
+            if operand is not window:
+                w._record_device_alloc(operand)
+            if binding == "gm":
+                w._gm_source_references[operand.identity] = (window.identity, 1, 64, 256)
+            else:
+                w._fixed_windows[1, 0, -1] = window
+                if binding == "allocation":
+                    w._fixed_allocations[operand.identity] = (operand, window.identity, 64, 64)
+
+        alias = _group_args(first, operand, template=True)
+        plain = _group_args(first, ordinary, template=True)
+        # Every use of an alias requires a storage reference, even once its lifetime is retained.
+        for args in (alias, plain, alias):
+            orch.submit_next_level_group(object(), args, workers=[0, 1])
+        orch._o.submit_local_spmd.assert_called_once()
+        assert orch._o.submit_next_level_group.call_count == 2
+        assert w._building_run_resources.touched_identities == {first.identity, operand.identity, ordinary.identity}
+
     def test_reused_args_track_only_current_backings_in_each_run(self, monkeypatch):
         w = _l3()
         o = _fake_orchestrator(w, monkeypatch)
@@ -290,14 +322,18 @@ class TestTouchedIdentityTracking:
                 orch.submit_next_level_group(reader, members, workers=[1, 0])
             assert w._building_run_resources is not None
             assert not w._building_run_resources.touched_identities
-            assert orch._o.submit_next_level_group.call_count == 2
+            assert dispatch.call_count == 2
 
         w.init()
         try:
             # Keep real native heap allocations and scope fences, intercept only chip dispatch.
             assert w._orch is not None
             orch = Orchestrator(MagicMock(wraps=w._orch._o), w)
-            orch._o.submit_next_level_group = MagicMock()
+            dispatch = MagicMock()
+            if template:
+                orch._o.submit_local_spmd = dispatch
+            else:
+                orch._o.submit_next_level_group = dispatch
             with monkeypatch.context() as scoped:
                 scoped.setattr(w, "_orch", orch)
                 scoped.setattr(w, "_chip_shms", [object(), object()])

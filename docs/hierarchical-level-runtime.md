@@ -200,7 +200,7 @@ Communication channels:
 | Orchestrator/Scheduler → Scheduler loop | condition-variable notification | ready wake-up |
 | Scheduler → WorkerThread | direct endpoint-lane submission | slot id |
 | WorkerThread → Scheduler | completion_queue (mutex + CV) | slot id + group index + outcome |
-| WorkerThread ↔ child | shm mailbox (state + error + task data) | encoded blob |
+| WorkerThread ↔ child | [Local mailbox](worker-manager.md#34-frame-layout) | inline arguments or shared CHIP template reference |
 | Python ↔ C++ | nanobind bindings | TaskArgs / CallConfig / callable handle |
 | Tensor data | `torch.share_memory_()` or host malloc | zero-copy shared address |
 

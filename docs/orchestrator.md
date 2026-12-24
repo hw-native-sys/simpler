@@ -63,6 +63,10 @@ public:
                                           const std::vector<int32_t> &workers,
                                           const std::vector<std::vector<int32_t>> &eligible_worker_ids = {},
                                           const std::vector<RemoteTaskArgsSidecar> &remote_sidecars = {});
+    SubmitResult submit_local_spmd(const CallableIdentity &callable,
+                                   const LocalSpmdGroup &group,
+                                   const CallConfig &config,
+                                   const std::vector<std::vector<int32_t>> &eligible_worker_ids);
     SubmitResult submit_sub(const CallableIdentity &callable,
                             const TaskArgs &args,
                             std::optional<int32_t> worker_id = std::nullopt,
@@ -374,19 +378,29 @@ its own strides and byte offset. For a leading-axis selection on a dense tensor,
 the callback passes the local shape, local strides and physical row pitch in
 bytes to the same method. Ordering tokens arrive prebound, indexed by worker ID.
 
-The facade snapshots the template together with its domain references before
-resolving contexts and releasing the GIL. Groups of
-one or two members expand on the submitting thread. For larger groups a lazy
-pool per orchestrator expands up to eight members concurrently, including
-the caller. Each thread builds a local `TaskArgs` and writes it to the group's
-logical rank position. Every helper finishes before an error is propagated.
-Only the orchestration thread checks Worker ownership, binds CCU registrations,
-records run lifetimes and calls the group entry below. Thus a failed expansion
-publishes no tasks. The TensorMap sees each actual view, and the mailbox
-carries the same bytes as an explicit list of members.
+Each submission snapshots the current template and domain references.
+L3 checks every tensor view against its target and access grants before
+publishing the group. TensorMap sees the exact view for each logical rank,
+including the byte offset and strides. L3 looks up the producers of every
+member's inputs before registering any of the group's writes. A bad member
+fails submission before any member can run.
+
+For an eligible local CHIP group, `submit_local_spmd` stages one immutable
+template for all targets. Device-only and scalar-only groups can use this
+path on TMR even when the Worker manages Host mappings. The L3 task slot
+owns the segment until it reaches `CONSUMED`, including cancellation.
+Reordering targets changes which rank each worker executes. Domain contexts
+follow worker IDs. The user callable receives only the arguments specified
+by its signature.
+
+Direct MPI and submissions with `ccu_bindings` use explicit member payloads.
+The same applies when operands need individual storage references or Host
+mapping metadata, including fixed-window aliases, `MAP` requests and
+TMR retention of registered Host buffers. For these groups L3 expands the
+template before dispatch, using a helper pool for groups larger than two.
 
 Each live domain keeps the most recent window views per slot, keyed by worker
-order, shape and dtype. Both input forms check the expanded descriptors
+order, shape and dtype. Both input forms check the submitted descriptors
 against the owning Worker's Host buffer registry, live HeapRing scopes and
 device allocations. The Worker checks each current operand against its target
 and descriptor, including repeated uses of a backing. It collects identities
@@ -406,6 +420,8 @@ windows across the run is independent of these access checks.
 Callers submit tasks that wait for same-level peers as one complete group.
 Submitting those members as independent singles can start one member before
 its peers are READY, leaving the running member unable to finish.
+
+The explicit group entry accepts the full member list.
 
 ```cpp
 SubmitResult Orchestrator::submit_next_level_group(
@@ -435,10 +451,16 @@ target. A local successor can prepare in FIFO order while those lanes
 are busy if each target has a free staged lane and request frame. Early
 activation follows the [A5 ordering rules](comm-domain.md#declaring-domains-for-early-enqueue).
 
-Member `i` receives `task_args_list[i]` on `workers[i]`. The group slot
-reports one result after every member is terminal. Completion validates
-both bookkeeping-vector sizes. Repair preserves already-terminal and
-still-running members before indexing.
+Both [local request forms](worker-manager.md#34-frame-layout) dispatch
+member `i` to `workers[i]`. For an explicit multi-member group the endpoint
+encodes `task_args_list[i]`. For a shared group the list is empty. Each L2
+uses `group_index` and `group_size` from its run-state entry to construct its
+own `TaskArgs` from `slot.spmd_payload`. It closes the mapping before
+acknowledging its frame.
+
+The group slot reports one result after every member is terminal. Completion
+validates both bookkeeping-vector sizes. Repair preserves already-terminal
+and still-running members before indexing.
 
 ---
 

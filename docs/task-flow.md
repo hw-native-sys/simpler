@@ -63,11 +63,12 @@ to C++:
 | remote `w4.submit_next_level(handle, …)` dispatched to remote L3 | `REMOTE_TASK_DISPATCHER` | remote endpoint resolves digest in its dispatcher registry and calls its embedded L3 Worker |
 | `w3.submit_sub(handle, …)` dispatched to a SUB child | `LOCAL_PYTHON` | child resolves digest to a Python callable and calls `fn(args)` |
 
-Each local request carries the run's generation-safe pipeline lease after
-`CallConfig` and the 32-byte callable digest before the argument blob.
-The receiving child resolves that digest in its own address space. On a chip
-endpoint, the parent can reuse the payload frame as soon as the child copies
-the request. A separate entry retains the identity through completion.
+Each [local request](worker-manager.md#34-frame-layout) carries the run's
+generation-safe pipeline lease after `CallConfig` and a 32-byte callable digest
+before the inline arguments or shared CHIP template reference. The child
+resolves the digest in its own address space. The parent can reuse a request
+frame after the child acknowledges its generation. A separate entry retains
+the dispatch identity through completion.
 
 The remote L3 path keeps the same callable identity contract, but
 sends it in a versioned TASK frame. The remote endpoint resolves the digest
@@ -90,9 +91,9 @@ registrations use the L3 Worker's own registry.
 
 ## 3. `TaskArgs` — one class, four representations
 
-One user-facing class. Its contents appear in four different physical
-representations across a task's lifetime — these are **phases**, not
-hierarchy levels.
+The four phases below trace arguments from the user callback to chip
+execution. A CHIP group may start with one `SpmdTaskArgs` template or a list
+of explicit `TaskArgs`.
 
 The C++ builder in
 [`task_args_wire.h`](../src/common/task_interface/task_args_wire.h)
@@ -119,9 +120,9 @@ The local mailbox path rejects these remote sidecars.
 
 | Phase | Form | Backing memory | Who writes | Who reads |
 | ----- | ---- | -------------- | ---------- | --------- |
-| **① User submit** | `TaskArgs` builder with `Tensor` records | parent heap | user orchestration | Orchestrator |
-| **② Slot storage** | `TaskArgs` inside the task slot | parent heap | Orchestrator | endpoint at dispatch |
-| **③ Dispatch wire (PROCESS only)** | counts, `Tensor` records, scalars, optional CCU bindings or callable references | shm mailbox | endpoint blob encoder | child decoder and ImportRegistry |
+| **① User submit** | `TaskArgs` or `SpmdTaskArgs` with `Tensor` records | parent heap | user orchestration | Orchestrator |
+| **② Slot storage** | `TaskArgs` or a shared template owned by the task slot | parent heap or POSIX shm | Orchestrator | endpoint at dispatch |
+| **③ Dispatch wire (PROCESS only)** | explicit argument blob or a local CHIP template reference | shm mailbox | endpoint | child decoder and ImportRegistry |
 | **④ L2 ABI edge** | `ChipStorageTaskArgs` containing `ChipTensor` records | child-owned materialization | child materializer | native chip runtime |
 
 ### Tags and explicit dependencies stay parent-side
@@ -136,8 +137,11 @@ references.
 
 ### Mailbox argument layout
 
-The ordinary header contains two signed 32-bit counts. The extended header
-holds six 32-bit words when CCU bindings or callable references are present.
+The [local request frame](worker-manager.md#34-frame-layout) distinguishes
+inline arguments from shared CHIP templates. Only inline arguments have the
+following blob layout. The ordinary header contains two signed 32-bit counts.
+The extended header holds six 32-bit words when CCU bindings or callable
+references are present.
 
 ```text
 ordinary header (H = 8)    T, S
@@ -155,6 +159,12 @@ to 4,096 references, subject to the space left in the 64 KiB request frame.
 `read_blob` checks all counts against the available bytes. Direct MPI uses
 the separate [TASK encoding](direct-mpi/protocol.md#task-payload).
 
+The shared segment contains a group header followed by tensor and scalar
+columns. Each column stores one value for broadcast or one value per logical
+rank. [`read_spmd_member`](../src/common/task_interface/spmd_task_args.cpp)
+checks column bounds, selects the appropriate source and applies the tensor's
+byte offset and rank stride. The resulting `TaskArgs` belongs to the child.
+
 ### TaskArgsView — the interface type
 
 `read_blob` returns a non-owning view of each array. The accessors
@@ -167,21 +177,14 @@ arguments. A staged endpoint owns an immutable frame snapshot.
 ### Conversion diagram
 
 ```text
-1. TaskArgs (views, scalars, tags, explicit dependencies, handles)
-   | Orchestrator consumes tags and explicit dependencies
-   v
-2. slot.task_args (parent heap)
-   | write_blob copies the header and arrays
-   v
-3. Mailbox bytes -> child-owned arguments
-   |-- Nested scheduler resolves references and can submit child tasks
-   |-- CPU SubWorker maps Host data and calls its function
-   |-- Chip worker resolves each descriptor through ImportRegistry
-   v
-4. ChipStorageTaskArgs (ChipTensor records + scalars)
-   | native run or prepare/launch/poll/finalize lifecycle
-   v
-   Chip runtime copies host-backed data in or uses owned device memory
+1. User arguments -> parent checks grants and infers dependencies
+2. Parent slot                 3. Local request       Child
+   Explicit TaskArgs ------------> inline blob ------> Nested scheduler or SUB
+                                        |
+                                        +------------> Chip child
+   Shared CHIP template ---------> name and length --> Chip child
+
+4. Chip child -> ChipStorageTaskArgs (ChipTensor + scalars) -> chip runtime
 ```
 
 A public L2 `Worker.run()` performs the same materialization in its own
@@ -208,17 +211,17 @@ struct CallConfig {
 };
 ```
 
-See the [local mailbox layout and remote wire encoding](direct-mpi/protocol.md#wire-encoding)
-for field offsets, padding and the encoded size. The worker receives `RuntimeEnv` once at startup.
+See the [local frame layout](worker-manager.md#34-frame-layout) and
+[`CallConfig` encoding](direct-mpi/protocol.md#wire-encoding) for field
+offsets, padding and the encoded size. The worker receives `RuntimeEnv` once at startup.
 
 Propagated by value throughout:
 
 1. User builds `CallConfig` and passes into `submit_next_level`
 2. Orchestrator stores it inline in `slot.config` (POD copy)
-3. Dispatch: `LocalMailboxEndpoint::run` memcpys the slot's `CallConfig`
-   into the shm mailbox
-4. Remote dispatch: `RemoteL3Endpoint::run` encodes the fields into
-   `CallConfigWire` instead of memcpying the POD
+3. `LocalMailboxEndpoint::submit_progress` copies the slot's `CallConfig`
+   into the request frame for either local argument form
+4. `RemoteL3Endpoint::submit_progress` uses `CallConfigWire` for remote dispatch
 5. Child reads `CallConfig` from mailbox by value, or the remote session
    runner reconstructs it from `CallConfigWire`
 6. `ChipWorker::run` receives `const CallConfig&`; passed on to
@@ -235,8 +238,9 @@ concrete leaves, each consumed by its own Python child loop.
 
 ### `ChipWorker` (NEXT_LEVEL, L2 leaf)
 
-The Python chip child resolves the callable digest to a local slot and decodes
-`TaskArgs`. `_materialize_chip_task_args` calls
+The Python chip child resolves the callable digest to a local slot and
+constructs its `TaskArgs` from inline arguments or its share of the template.
+`_materialize_chip_task_args` calls
 `ImportRegistry._materialize_chip_args` to build `ChipStorageTaskArgs` under
 the registry lock. The native import table uses matching live descriptors
 directly and calls the resolver for misses and mappings. The standalone
@@ -661,7 +665,9 @@ before a slot is allocated.
 Where the data goes after submit:
 
 1. `CallableIdentity` — copied into `slot.callable` (parent heap)
-2. `TaskArgs` — moved into `slot.task_args` (parent heap, vector-backed).
+2. The slot owns explicit `TaskArgs` or one shared local CHIP template.
+   The template stores each broadcast value once and each member list in
+   logical rank order.
    Tags and explicit handles are consumed during the same submit call for dep
    inference and **never carried across the dispatch boundary**.
 3. `CallConfig` — copied into `slot.config` (parent heap, POD)
@@ -674,13 +680,13 @@ fanout wiring), see [orchestrator.md](orchestrator.md).
 
 ## 7. Data flow through dispatch
 
-For local endpoints, after the Scheduler resolves the submitted NEXT_LEVEL
-target (or chooses an idle SUB worker), `LocalMailboxEndpoint` encodes
-`(callable digest, CallConfig, PipelineSlotLease, TaskArgs)` into the
-per-worker shm mailbox and
-the forked child decodes it. Remote NEXT_LEVEL dispatch through
-`RemoteL3Endpoint` serializes the same logical payload into a framed TASK
-request instead.
+The Scheduler resolves the NEXT_LEVEL target or chooses an idle SUB
+worker. A local mailbox carries the callable digest, `CallConfig` and
+`PipelineSlotLease`. Explicit arguments travel in the frame. For a shared
+local CHIP template, the frame carries its name and byte length. Each child
+selects its own tensor and scalar values by logical rank before building the
+L2 ABI arguments. Remote NEXT_LEVEL dispatch through `RemoteL3Endpoint`
+serializes explicit arguments in a framed TASK request.
 
 Every dispatched group member contributes one run-acceptance obligation.
 On A2/A3 and A5, the onboard native runner writes `TASK_ACCEPTED` after
@@ -691,13 +697,21 @@ the FIFO. Once the prior callback returns, `begin_run` may invoke the next
 serialized callback whenever the FIFO has capacity, even while
 the prior run remains below its acceptance or completion fence.
 
-Local mailbox path:
+The [local mailbox](worker-manager.md#34-frame-layout) carries the common
+callable, config and lease for either argument source.
 
 ```text
-slot.callable.digest ─┐
-slot.config          ─┼─► memcpy into shm mailbox ─► child resolves digest
-slot.pipeline_lease  ─┤    (submit_progress)         and runs local slot
-slot.task_args       ─┘
+LocalMailboxEndpoint::submit_progress              Child
+  Explicit single or group member i
+    slot.task_args or slot.task_args_list[i]
+       └─ write_blob ──► inline arguments ───────► decode member arguments
+
+  Shared local CHIP group
+    slot.spmd_payload (slot.task_args_list empty)
+       └─ reference ───► name and byte length ───► open the shared template
+    run-state entry
+       └───────────────► group_index, group_size ► select columns for this rank
+                                                   and build local TaskArgs
 ```
 
 For SUB children the same mailbox layout is reused; the Python child
@@ -708,15 +722,13 @@ tensor mapped into this process, the scalars alongside — and calls
 runs `_child_worker_loop` instead, which re-exports rather than maps
 (`_reexport_args_from_mailbox`) and hands its orch function a `TaskArgs`.
 
-The mailbox layout, fork ordering, and child loop are in
-[worker-manager.md](worker-manager.md).
-
 ### Memory partitioning
 
 | Region | Lives in | Used by | Lifetime |
 | ------ | -------- | ------- | -------- |
 | `Ring` slot-state pool (`std::deque<unique_ptr<TaskSlotState>>`) | parent heap | Orchestrator, Scheduler, WorkerThread parent side | monotonic task-id; compacted only when globally quiescent |
-| `slot.task_args` (single) or `task_args_list[N]` (group, vector-backed) | parent heap | same | until slot reaches CONSUMED |
+| Explicit `slot.task_args` (single) or `slot.task_args_list[N]` (group) | parent heap | same | until slot reaches CONSUMED |
+| `slot.spmd_payload` (local CHIP template) | POSIX shm | L3 writes once, each L2 reads its own member | until slot reaches CONSUMED |
 | per-WT mailbox | shm MAP_SHARED | parent WorkerThread writes, child reads | lifetime of WorkerThread |
 | **HeapRing[0..3]** (user OUTPUT auto-alloc + `orch.alloc`) | **4 separate shm MAP_SHARED mmaps**, one per scope-layer ring | output to user code; inherited by forked children | per-ring FIFO via `rings_[r].last_alive`; scope depth picks the ring |
 | tensor data bytes (user-provided) | torch shm (`share_memory_()` or equiv) | kernel reads/writes | user-managed |
@@ -745,6 +757,7 @@ reclaim independently of outer-scope tasks. See
 1. its mailbox (shm)
 2. parent's pre-fork heap via COW (read-only in practice)
 3. MAP_SHARED tensor data buffers
+4. its group's named template mapping, when present
 
 ## 8. Data flow on completion
 
@@ -844,7 +857,7 @@ L4 parent process
 | 1 | L4 parent Python | `w4.run(entry)` → resolve root registration → `scope_begin` → `my_l4_orch(orch4, ...)` |
 | 2 | L4 `Orchestrator.submit_next_level` | the L3 callable handle digest is stored in the slot's callable identity; slot pushed to L4's ready queue |
 | 3 | L4 Scheduler | pop the target worker's FIFO → that L3 child's mailbox |
-| 4 | L4 WorkerThread (PROCESS compatibility endpoint) | encode `(callable digest, config, args_blob)` into the base frame; write `TASK_READY`; wait for terminal state |
+| 4 | L4 LocalMailboxEndpoint | publish the digest, config, lease and inline arguments in a request frame and signal `TASK_READY` |
 | 5 | L3 child `_child_worker_loop` | wake on `TASK_READY`; read digest → child-local slot → `my_l3_orch` |
 | 6 | L3 child | start L3 run → `scope_begin` → `my_l3_orch(orch3, ...)` |
 | 7 | L3 `Orchestrator.submit_sub` | `l3_sub_handle` digest dispatched to L3's own sub worker child |
@@ -948,21 +961,24 @@ generation-safe `PipelineSlotLease.slot_id` does cross the mailbox boundary.
 
 ### Why slots on heap, mailbox on shm
 
-Slots carry scheduler-only state (atomics, mutex, `std::vector` of fanout
-consumers) that is parent-private. Putting them in shm would force cross-
-process atomics and shm-safe containers. The only data that needs to cross
-the fork boundary is per-task: callable, config, args — and that fits in a
-fixed 64 KiB request frame with one copy per dispatch. Local mailboxes
-reserve a separate control frame, two request frames and a table that
-tracks runs after the child has consumed each request.
+The slot's atomics, mutex and fanout vectors belong to the parent scheduler.
+Each 64 KiB request frame carries only what its target needs for handoff.
+The child can return that frame while the run-state entry remains live.
 
-### Why TaskArgs in slot (not encoded blob in slot)
+### How the slot stores arguments
 
-`TaskArgs` is vector-backed. Storing an `uint8_t args_blob[N]` inline in the
-slot would cap task size per level and waste memory per slot. Since the slot
-is parent-heap, there is no fork-boundary constraint on what it holds — just
-store the `TaskArgs` object and encode it into the mailbox blob at dispatch
-time.
+An explicit submission keeps vector-backed `TaskArgs` in the parent slot.
+The endpoint encodes the selected member when dispatching it. Each inline
+blob must fit in one request frame.
+
+For a shared CHIP group the parent writes a single immutable template to
+POSIX shared memory at submission. The slot holds its owner in
+`spmd_payload` and leaves `task_args_list` empty. Only a reference travels
+in each frame, so the entire template can exceed a frame even though each
+member must fit the ordinary argument limit. Acknowledging one frame
+allows its reuse while other members can still open the same template.
+See [shared template lifetime](worker-manager.md#shared-template-lifetime)
+for release on completion, cancellation and child failure.
 
 ### Why `TaskArgsView` is just pointers + counts
 

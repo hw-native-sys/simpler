@@ -52,7 +52,10 @@
 
 class Ring;  // forward decl — owns the slot state pool
 class WorkerManager;
-class PosixShmHolder;
+struct SpmdTaskArgs;
+std::shared_ptr<PosixShmHolder> stage_spmd_template(
+    const SpmdTaskArgs &plan, size_t count, const std::vector<std::vector<uint64_t>> &contexts, const std::string &token
+);
 
 // =============================================================================
 // Unified mailbox layout (PROCESS mode)
@@ -104,7 +107,7 @@ bool mailbox_compare_exchange_state(char *frame, MailboxState expected, MailboxS
 static constexpr size_t MAILBOX_FRAME_SIZE = 65536;
 static constexpr size_t MAILBOX_CONTROL_FRAME = 0;
 static constexpr size_t MAILBOX_FIRST_TASK_FRAME = 1;
-static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 12;
+static constexpr uint32_t MAILBOX_TASK_PROTOCOL_VERSION = 13;
 
 // Error message region. 256 B of headroom is enough for
 // `<ExceptionType>: <short message>` produced by the child-side Python loops;
@@ -271,7 +274,7 @@ static constexpr size_t MAILBOX_SIZE = mailbox_size(MAILBOX_DEFAULT_GRANTED_SETS
 // frames use the same relative layout without sharing those bytes.
 static constexpr ptrdiff_t MAILBOX_OFF_STATE = 0;
 static constexpr ptrdiff_t MAILBOX_OFF_ERROR = 4;
-static constexpr ptrdiff_t MAILBOX_OFF_CALLABLE = 8;  // also: control sub-command (uint64)
+static constexpr ptrdiff_t MAILBOX_OFF_CALLABLE = 8;  // task template bytes (0 for inline) or control sub-command
 static constexpr ptrdiff_t MAILBOX_OFF_CONFIG = 16;
 static constexpr ptrdiff_t MAILBOX_OFF_PIPELINE_LEASE =
     (MAILBOX_OFF_CONFIG + static_cast<ptrdiff_t>(sizeof(CallConfig)) + 7) & ~ptrdiff_t{7};

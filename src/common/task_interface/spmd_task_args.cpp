@@ -12,24 +12,26 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <exception>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
-void SpmdTaskArgs::TensorSlot::append(TaskArgs &args, size_t rank, size_t count) const {
-    if (per_rank && sources.size() != count) {
+namespace {
+
+void check_scalar_count(size_t index, size_t size, size_t count) {
+    if (size != count) {
         throw std::invalid_argument(
-            "sequence length " + std::to_string(sources.size()) + " does not match worker count " +
-            std::to_string(count)
+            "SpmdTaskArgs scalar " + std::to_string(index) + ": sequence length " + std::to_string(size) +
+            " does not match worker count " + std::to_string(count)
         );
     }
-    Tensor view = sources.at(per_rank ? rank : 0);
-    const auto &first = sources.front();
-    if (view.dtype != first.dtype || view.ndims != first.ndims ||
-        !std::equal(view.shapes, view.shapes + view.ndims, first.shapes)) {
-        throw std::invalid_argument("sequence members must have the same local shape and dtype");
-    }
+}
 
+TensorTransfer apply_view(
+    Tensor &view, size_t rank, int64_t offset_bytes, int64_t rank_stride_bytes, std::optional<TensorTransfer> transfer
+) {
     // Combining a uint64 base with a signed stride in uint64 would wrap a
     // negative start into an unrelated backing offset. All three terms fit
     // in signed 128 bits for a vector of int32 worker IDs.
@@ -44,11 +46,11 @@ void SpmdTaskArgs::TensorSlot::append(TaskArgs &args, size_t rank, size_t count)
          view.buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST))) {
         throw std::invalid_argument("expected a local CHIP tensor descriptor");
     }
-    if (!access_permits(view.buffer, tag)) {
-        throw std::invalid_argument("TensorArgType requires access not granted by the buffer");
-    }
     const auto request =
         transfer.value_or(legacy_tensor_transfer(static_cast<AddressSpace>(view.buffer.address_space)));
+    if (const char *error = tensor_transfer_error(static_cast<AddressSpace>(view.buffer.address_space), request)) {
+        throw std::invalid_argument(error);
+    }
     if (request == TensorTransfer::H2D) {
         uint64_t expected = 1;
         for (uint32_t i = view.ndims; i-- > 0;) {
@@ -58,35 +60,90 @@ void SpmdTaskArgs::TensorSlot::append(TaskArgs &args, size_t rank, size_t count)
             expected *= view.shapes[i];
         }
     }
-    args.add_tensor(view, tag, request);
+    return request;
+}
+
+// A tensor column is its header followed by one or count Tensor values.
+// Scalar columns use only a uint32_t width followed by that many uint64_t values.
+constexpr uint32_t kSpmdMagic = 0x53504D44;
+constexpr uint8_t kDefaultTransfer = UINT8_MAX;
+
+struct SpmdHeader {
+    uint32_t magic;
+    uint32_t members;
+    uint32_t tensors;
+    uint32_t scalars;
+};
+static_assert(std::is_trivially_copyable_v<SpmdHeader> && std::is_standard_layout_v<SpmdHeader>);
+
+struct TensorColumn {
+    int64_t offset_bytes;
+    int64_t rank_stride_bytes;
+    uint32_t width;
+    uint32_t transfer;
+};
+static_assert(std::is_trivially_copyable_v<TensorColumn> && std::is_standard_layout_v<TensorColumn>);
+
+template <typename T>
+T consume(const uint8_t *&src, size_t &remaining, size_t width = 1, size_t index = 0) {
+    if (index >= width || width > remaining / sizeof(T)) throw std::invalid_argument("invalid SPMD column extent");
+    T value;
+    std::memcpy(&value, src + index * sizeof(T), sizeof(T));
+    src += width * sizeof(T);
+    remaining -= width * sizeof(T);
+    return value;
+}
+
+}  // namespace
+
+Tensor SpmdTaskArgs::TensorSlot::view(size_t rank, size_t count, TensorTransfer *request) const {
+    if (rank >= count || sources.size() != (per_rank ? count : 1)) {
+        throw std::invalid_argument(
+            "sequence length " + std::to_string(sources.size()) + " does not match worker count " +
+            std::to_string(count)
+        );
+    }
+    Tensor result = sources[per_rank ? rank : 0];
+    const auto resolved = apply_view(result, rank, offset_bytes, rank_stride_bytes, transfer);
+    if (!access_permits(result.buffer, tag))
+        throw std::invalid_argument("TensorArgType requires access not granted by the buffer");
+    const auto &first = sources.front();
+    if (result.dtype != first.dtype || result.ndims != first.ndims ||
+        !std::equal(result.shapes, result.shapes + result.ndims, first.shapes)) {
+        throw std::invalid_argument("sequence members must have the same local shape and dtype");
+    }
+    if (request) *request = resolved;
+    return result;
+}
+
+Tensor
+SpmdTaskArgs::checked_tensor(size_t index, size_t rank, int32_t worker, size_t count, TensorTransfer *request) const {
+    const auto &slot = tensors.at(index);
+    try {
+        return slot.view(rank, count, request);
+    } catch (const std::invalid_argument &error) {
+        const auto label = slot.name.empty() ? "" : " (" + slot.name + ")";
+        throw std::invalid_argument(
+            "SpmdTaskArgs rank " + std::to_string(rank) + ", worker " + std::to_string(worker) + ", arg " +
+            std::to_string(index) + label + ": " + error.what()
+        );
+    }
 }
 
 TaskArgs SpmdTaskArgs::resolve(size_t rank, const std::vector<int32_t> &workers, const Contexts &contexts) const {
     TaskArgs args = dependencies;
     args.reserve(tensors.size(), scalars.size());
     for (size_t i = 0; i < tensors.size(); ++i) {
-        const auto &slot = tensors[i];
-        try {
-            slot.append(args, rank, workers.size());
-        } catch (const std::invalid_argument &error) {
-            const auto label = slot.name.empty() ? "" : " (" + slot.name + ")";
-            throw std::invalid_argument(
-                "SpmdTaskArgs rank " + std::to_string(rank) + ", worker " + std::to_string(workers[rank]) + ", arg " +
-                std::to_string(i) + label + ": " + error.what()
-            );
-        }
+        TensorTransfer request;
+        const Tensor tensor = checked_tensor(i, rank, workers.at(rank), workers.size(), &request);
+        args.add_tensor(tensor, tensors[i].tag, request);
     }
     for (size_t i = 0; i < scalars.size(); ++i) {
         const auto &slot = scalars[i];
         if (const auto *value = std::get_if<uint64_t>(&slot)) {
             args.add_scalar(*value);
         } else if (const auto *values = std::get_if<std::vector<uint64_t>>(&slot)) {
-            if (values->size() != workers.size()) {
-                throw std::invalid_argument(
-                    "SpmdTaskArgs scalar " + std::to_string(i) + ": sequence length " + std::to_string(values->size()) +
-                    " does not match worker count " + std::to_string(workers.size())
-                );
-            }
+            check_scalar_count(i, values->size(), workers.size());
             args.add_scalar(values->at(rank));
         } else {
             args.add_scalar(contexts.at(std::get<DomainIndex>(slot).value).at(rank));
@@ -180,4 +237,100 @@ SpmdExpander::~SpmdExpander() {
     ready_.notify_all();
     for (auto &thread : helpers_)
         thread.join();
+}
+
+size_t spmd_wire_size(const SpmdTaskArgs &plan, size_t count) {
+    if (!count || count > INT32_MAX || plan.tensors.size() > INT32_MAX || plan.scalars.size() > INT32_MAX) {
+        throw std::invalid_argument("invalid SPMD group or argument count");
+    }
+    size_t bytes = sizeof(SpmdHeader);
+    auto add = [&](size_t header, size_t width, size_t element) {
+        if (header > SIZE_MAX - bytes || width > (SIZE_MAX - bytes - header) / element) {
+            throw std::invalid_argument("SPMD template exceeds addressable size");
+        }
+        bytes += header + width * element;
+    };
+    for (const auto &slot : plan.tensors) {
+        if (slot.sources.size() != (slot.per_rank ? count : 1)) {
+            throw std::invalid_argument("SPMD tensor count does not match group");
+        }
+        add(sizeof(TensorColumn), slot.sources.size(), sizeof(Tensor));
+    }
+    for (size_t i = 0; i < plan.scalars.size(); ++i) {
+        const auto &slot = plan.scalars[i];
+        if (const auto *values = std::get_if<std::vector<uint64_t>>(&slot)) {
+            check_scalar_count(i, values->size(), count);
+        }
+        add(sizeof(uint32_t), std::holds_alternative<uint64_t>(slot) ? 1 : count, sizeof(uint64_t));
+    }
+    return bytes;
+}
+
+void write_spmd_wire(
+    uint8_t *dst, size_t capacity, const SpmdTaskArgs &plan, size_t count, const SpmdTaskArgs::Contexts &contexts
+) {
+    if (!dst || spmd_wire_size(plan, count) > capacity) throw std::invalid_argument("SPMD template does not fit");
+    auto put = [&dst](const auto *data, size_t n = 1) {
+        std::memcpy(dst, data, n * sizeof(*data));
+        dst += n * sizeof(*data);
+    };
+    const auto members = static_cast<uint32_t>(count);
+    const SpmdHeader header{
+        kSpmdMagic, members, static_cast<uint32_t>(plan.tensors.size()), static_cast<uint32_t>(plan.scalars.size())
+    };
+    put(&header);
+    for (const auto &slot : plan.tensors) {
+        const TensorColumn column{
+            slot.offset_bytes, slot.rank_stride_bytes, static_cast<uint32_t>(slot.sources.size()),
+            slot.transfer ? static_cast<uint32_t>(*slot.transfer) : kDefaultTransfer
+        };
+        put(&column);
+        put(slot.sources.data(), slot.sources.size());
+    }
+    for (const auto &slot : plan.scalars) {
+        if (const auto *value = std::get_if<uint64_t>(&slot)) {
+            const uint32_t width = 1;
+            put(&width);
+            put(value);
+        } else {
+            const auto *domain = std::get_if<SpmdTaskArgs::DomainIndex>(&slot);
+            const auto &values = domain ? contexts.at(domain->value) : std::get<std::vector<uint64_t>>(slot);
+            if (values.size() != count) throw std::invalid_argument("SPMD context count does not match group");
+            put(&members);
+            put(values.data(), count);
+        }
+    }
+}
+
+TaskArgs read_spmd_member(const uint8_t *src, size_t size, size_t rank, size_t count) {
+    if (!src || rank >= count) throw std::invalid_argument("invalid SPMD rank or template");
+    const auto header = consume<SpmdHeader>(src, size);
+    if (header.magic != kSpmdMagic || header.members != count || header.tensors > INT32_MAX ||
+        header.scalars > INT32_MAX || header.tensors > size / (sizeof(TensorColumn) + sizeof(Tensor)) ||
+        header.scalars > size / (sizeof(uint32_t) + sizeof(uint64_t))) {
+        throw std::invalid_argument("invalid SPMD template header");
+    }
+    auto index = [=](uint32_t width) -> size_t {
+        if (width != 1 && width != count) throw std::invalid_argument("invalid SPMD column width");
+        return width == 1 ? 0 : rank;
+    };
+    TaskArgs args;
+    args.reserve(header.tensors, header.scalars);
+    for (uint32_t i = 0; i < header.tensors; ++i) {
+        const auto col = consume<TensorColumn>(src, size);
+        if (col.transfer > kDefaultTransfer) {
+            throw std::invalid_argument("invalid SPMD tensor column");
+        }
+        Tensor tensor = consume<Tensor>(src, size, col.width, index(col.width));
+        std::optional<TensorTransfer> transfer;
+        if (col.transfer != kDefaultTransfer) transfer = static_cast<TensorTransfer>(col.transfer);
+        const auto request = apply_view(tensor, rank, col.offset_bytes, col.rank_stride_bytes, transfer);
+        args.add_tensor(tensor, TensorArgType::INPUT, request);
+    }
+    for (uint32_t i = 0; i < header.scalars; ++i) {
+        const auto width = consume<uint32_t>(src, size);
+        args.add_scalar(consume<uint64_t>(src, size, width, index(width)));
+    }
+    if (size) throw std::invalid_argument("trailing data in SPMD template");
+    return args;
 }

@@ -286,3 +286,37 @@ class TestL3SpmdTemplate(SceneTestCase):
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestL3SpmdTemplateMailbox(TestL3SpmdTemplate):
     """Run the same bindings and golden on the local mailbox backend."""
+
+    def test_group_reads_second_row_of_permuted_producer(self, st_worker):
+        """Only the second producer row feeds the next group, in the opposite worker order."""
+        vector = type(self)._st_chip_handles["vector"]
+        nbytes = SIZE * DTYPE.itemsize
+        inputs, partials, outputs = (st_worker.create_buffer(2 * nbytes) for _ in range(3))
+        bias = st_worker.create_buffer(nbytes)
+        torch.frombuffer(bias.shm.buf, dtype=DTYPE, count=SIZE).fill_(3)
+
+        producer = SpmdTaskArgs()
+        producer.add_tensor(inputs.tensor((SIZE,), _F32), rank_stride_bytes=nbytes)
+        producer.add_tensor(bias.tensor((SIZE,), _F32))
+        producer.add_tensor(partials.tensor((SIZE,), _F32), TensorArgType.OUTPUT_EXISTING, rank_stride_bytes=nbytes)
+
+        consumer = SpmdTaskArgs()
+        consumer.add_tensor(partials.tensor((SIZE,), _F32, byte_offset=nbytes))
+        consumer.add_tensor(inputs.tensor((SIZE,), _F32), rank_stride_bytes=nbytes)
+        consumer.add_tensor(outputs.tensor((SIZE,), _F32), TensorArgType.OUTPUT_EXISTING, rank_stride_bytes=nbytes)
+
+        def submit(orch, _args, cfg):
+            orch.submit_next_level_group(vector, producer, cfg, workers=[1, 0])
+            orch.submit_next_level_group(vector, consumer, cfg, workers=[0, 1])
+
+        entry = st_worker.register(submit, kind="orch")
+        values = torch.frombuffer(inputs.shm.buf, dtype=DTYPE, count=2 * SIZE).reshape(2, SIZE)
+        result = torch.frombuffer(outputs.shm.buf, dtype=DTYPE, count=2 * SIZE).reshape(2, SIZE)
+        try:
+            for step in range(2):
+                values[0].fill_(step + 1)
+                values[1].fill_(step + 5)
+                st_worker.run(entry)
+                torch.testing.assert_close(result, _golden(values, _golden(values[1], 3)))
+        finally:
+            values = result = None

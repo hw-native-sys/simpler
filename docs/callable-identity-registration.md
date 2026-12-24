@@ -803,36 +803,17 @@ Rules:
   and decrements the target-local `ref_count`.
 - A reply that returns a different `hashid` than requested is invalid.
 
-Local mailbox task callable reference (offsets are relative to the selected
-task frame):
+A [local task frame](worker-manager.md#34-frame-layout) carries the raw
+32-byte `sha256` digest before the inline arguments or shared CHIP template
+reference. The receiving mailbox determines the target namespace and
+resolves the digest in its own `identity_table`. The task frame contains
+neither a target namespace nor a child-local slot.
 
-```text
-MAILBOX_OFF_CALLABLE:
-  reserved uint64 = 0
-
-MAILBOX_OFF_ARGS:
-  callable_hash_digest: uint8[32]
-  task_args_blob: bytes
-
-task-frame trailer:
-  protocol, run_id, pipeline_slot, generation, dispatch_id
-```
-
-The local mailbox task frame is fixed to `sha256` and carries only the raw
-32-byte digest. It does not carry `target_namespace`; the receiving child
-mailbox determines the target namespace and resolves the digest in its own
-`identity_table`. Local chip mailboxes use a separate base control frame,
-two reusable request frames and a run-state table sized for the resource
-grant and handoffs. A request-frame index is independent of the lease slot.
-Only the native launch marker sets the sticky acceptance word in the
-run-state entry. See [staged progress](worker-manager.md#32-staged-progress-path).
-
-This task frame layout is a clean-break wire-format change from the prior
-integer callable-id layout where `MAILBOX_OFF_CALLABLE` carried the callable
-id. Parent and child processes must use the same mailbox layout version. There
-is no compatibility migration path in the current local fork model. The
-task-args capacity is computed after the digest prefix, so `task_args_blob`
-capacity is reduced by 32 bytes relative to a layout without the prefix.
+Local chip mailboxes use a separate base control frame, two reusable request
+frames and a run-state table sized for the resource grant and handoffs.
+The request-frame index is independent of the lease slot. Only the native
+launch marker sets the sticky acceptance word in the run-state entry.
+See [staged progress](worker-manager.md#32-staged-progress-path).
 
 Unregister uses `hashid` as the target-local primary key:
 
@@ -897,10 +878,9 @@ Submit and task records carry identities, not slots:
 
 Local mailbox task frames are hashid-based:
 
-- The local mailbox task payload is prefixed with the 32-byte `sha256` digest.
-- The existing `TaskArgs` blob follows the digest prefix.
-- Chip and sub child loops resolve `hashid -> local_slot` immediately before
-  execution.
+- Both [local request forms](worker-manager.md#34-frame-layout) use the
+  same 32-byte `sha256` digest.
+- Chip and SUB children resolve `hashid -> local_slot` in their own process.
 - A chip child retains the resolved slot and immutable payload at
   `FRAME_STAGED`. TMR and HBG both require native preparation and FIFO
   authorization for early activation.

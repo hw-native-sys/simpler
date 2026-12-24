@@ -147,11 +147,10 @@ tasks awaiting final delivery. The Python facade starts the child loops
 in `python/simpler/worker.py`.
 
 `WorkerDispatch` begins with `{task_slot, group_index}`. `WorkerThread` assigns
-`dispatch_id` under the lane lock before endpoint submission. A submission
-failure terminalizes that same identity exactly once. It also sets
-`prepare_only` for each staged successor. The endpoint combines this carrier
-with `slot.run_id`, `slot.pipeline_lease`, `slot.callable`, `slot.task_args`,
-and `slot.config` read from `ring->slot_state(task_slot)`. The request frame
+`dispatch_id` under the lane lock before endpoint submission and sets
+`prepare_only` for staged successors. A submission failure terminalizes that
+identity exactly once. The endpoint reads the run ID, lease, callable,
+config and argument source from `ring->slot_state(task_slot)`. The request frame
 names a run-state entry by index and generation. The entry holds the dispatch
 identity through completion, even after the frame has been reused.
 
@@ -168,10 +167,13 @@ from the endpoint grant.
 - A local group can stage only when all target workers can take their
   members. Its members retain the same task slot through promotion.
 
-For a group slot with `group_size() == N`, the Scheduler pushes N ordinary
-`WorkerDispatch` entries onto N exact NEXT_LEVEL targets, or N distinct idle
-SUB workers. `group_index` selects `task_args_list[i]`. There is no
-`WorkerPayload` wrapper.
+For a multi-member group the Scheduler issues one dispatch per target,
+using the specified NEXT_LEVEL workers or distinct idle SUB workers.
+Each dispatch names the same slot and a different `group_index`.
+For explicit arguments the endpoint encodes `task_args_list[group_index]`.
+For a shared CHIP template the list is empty and `group_size()` uses
+`target_worker_ids.size()`. The endpoint sends a reference to
+`slot.spmd_payload` and L2 uses its logical index to select a member.
 
 ---
 
@@ -195,10 +197,10 @@ small *run-state entries*:
 | request frames `F` | `MAILBOX_REQUEST_FRAMES` (2) | 64 KiB | concurrent **hand-off** |
 | run-state entries `E` | `M = granted + K` | 384 B stride | concurrent **in-flight runs** |
 
-A request frame carries one submission's bytes — callable digest, config, lease,
-args blob — and nothing about the run's life. The child copies the blob out,
-echoes that frame's generation into the entry its header names, and the parent
-takes the frame back while the run it carried is still executing. A run-state
+A request frame carries the callable digest, config, lease and either the
+member's arguments or a reference to the group's shared template. After its
+last read, the child echoes the frame generation into the corresponding
+entry. The parent can then reuse the frame while that run executes. A run-state
 entry carries the run's identity, state, return code, inline error text,
 preparation disposition, and the acceptance word. The native runner can
 publish acceptance after the parent has already reused the request frame.
@@ -243,20 +245,44 @@ standalone or nested L3.
 The scheduler tracks capacity by logical worker ID and uses the minimum
 across devices. See [Direct MPI L2 staging](direct-mpi/protocol.md#direct-mpi-l2-staging).
 
+Both progress paths use the [same request frame layout](#34-frame-layout).
+A CHIP child decodes its arguments and closes any template mapping before
+acknowledging the frame. The [template lifetime](#shared-template-lifetime)
+covers all members, including those that have yet to open the segment.
+If template lookup or decoding fails after the entry identity is verified,
+the child acknowledges the matching frame generation before publishing
+`TASK_FAILED` on that entry.
+
+### Shared template lifetime
+
+L3 stages a fresh POSIX shared memory segment for each shared submission.
+On Linux it reserves the pages before publishing the group. If reservation
+fails, L3 unlinks the segment without publishing a task. Otherwise the
+task slot owns the segment until `CONSUMED`, including on cancellation.
+
+In a Worker tree the name `sp-<token>-g-<pgid>-<nonce>` includes the
+creating Worker's eight-hex-digit token prefix and its process group ID in
+hexadecimal. On Linux, if a nested L3 dies, the root can unlink its orphan
+templates during namespace cleanup after confirming that the creator's
+process group has exited. The cleanup journal retains failed work for retry.
+
+When Host tracing is active, `node.submit` carries `spmd_template=1`,
+`spmd_bytes` and `spmd_stage_ns` for a shared submission. Staging precedes
+the submit span. The duration of `node.graph_build` already includes both.
+Each child's `chip.spmd_read` spans opening, decoding its own arguments and
+closing the mapping. Match these events by run ID, task slot and member index.
+
 ### 3.1 Single-set progress path
 
-`LocalMailboxEndpoint::submit_progress` copies `CallConfig`,
-`PipelineSlotLease`, the 32-byte callable digest, and the length-prefixed
-`TaskArgs` blob into a free request frame and publishes `TASK_READY`. The
-Scheduler keeps driving the endpoint lane and observes acceptance or completion
-through `poll_progress`; it does not wait inside a task call. A steady-clock
-liveness sample turns a child that exits before completion into `ENDPOINT_FAILURE`.
+`LocalMailboxEndpoint::submit_progress` fills a free frame and publishes
+`TASK_READY`. The Scheduler keeps driving the endpoint lane and observes
+acceptance or completion through `poll_progress`. A steady-clock liveness
+sample turns a child that exits before completion into `ENDPOINT_FAILURE`.
 
-The child uses `_run_mailbox_loop`, polls the base control state and request
-frames, resolves the digest to a private local slot, executes the task
-synchronously, writes its error tuple, and publishes `TASK_DONE`. Run admission
-remains one; the separate control frame prevents a control request from
-overwriting task state.
+SUB and nested scheduler children use `_run_mailbox_loop` for inline
+arguments. CHIP children use `run_staged_frame_loop` even with one set.
+The grant admits one active run. The separate control frame prevents a
+control request from overwriting task state.
 
 ### 3.2 Staged progress path
 
@@ -335,26 +361,35 @@ The child inherits the parent's full address space at fork time, so:
 
 ### 3.4 Frame layout
 
-```text
-frame + 0:                        int32   state
-frame + 4:                        int32   error
-frame + 8:                        uint64  reserved task field
-                                          or base-frame control sub-command
-frame + 16:                       CallConfig config / control args
-MAILBOX_OFF_PIPELINE_LEASE:       PipelineSlotLease
-MAILBOX_OFF_TASK_CALLABLE_HASH:   uint8[32] callable digest
-MAILBOX_OFF_TASK_ARGS_BLOB:       bytes [int32 T][int32 S]
-                                        [Tensor x T][uint64_t x S]
-MAILBOX_OFF_TEARDOWN_REPORT:      SimplerTeardownReport (40 B)
-MAILBOX_OFF_SHUTDOWN:             int32 sticky shutdown request
-request-frame trailer:            entry index, entry generation, frame generation
-frame tail:                       fixed-size NUL-terminated error message
-```
+The local mailbox uses task protocol **v13**. Parent and child must agree
+on the protocol for every request. Offsets are relative to the selected
+frame. The parent writes a byte length at offset 8 in a request frame and
+a sub-command at that offset in the separate base control frame.
 
-In the run-state entry, four 32-bit status words precede the 64-bit entry
-generation and frame consumption acknowledgement. The eight identity words
-start at byte 32, followed by the error text at byte 96 and the capacity,
-observation and peer cancellation words.
+| Field | Explicit request | Shared CHIP template request | Base control frame |
+| ----- | ---------------- | ---------------------------- | ------------------ |
+| 0, 4 | `int32` state and error | Same | Same |
+| 8 (`MAILBOX_OFF_CALLABLE`) | `uint64` zero | `uint64` byte length of the entire template, greater than zero | `uint64` control sub-command |
+| 16 | `CallConfig` | Same | Command arguments |
+| `MAILBOX_OFF_PIPELINE_LEASE` | `PipelineSlotLease` | Same | Command-specific |
+| `MAILBOX_OFF_TASK_CALLABLE_HASH` | 32-byte callable digest | Same | Start of control payload at `MAILBOX_OFF_ARGS` |
+| `MAILBOX_OFF_TASK_ARGS_BLOB` | [Inline argument blob](task-flow.md#mailbox-argument-layout) | NUL-terminated POSIX shm name in a zero-filled 32-byte slot | Command-specific |
+| Request trailer | Entry index, entry generation, frame generation | Same | Unused |
+
+The base frame also carries the 40-byte `SimplerTeardownReport` at
+`MAILBOX_OFF_TEARDOWN_REPORT` and the sticky shutdown word at
+`MAILBOX_OFF_SHUTDOWN`. All frames reserve these positions and a fixed-size,
+NUL-terminated error message at the tail.
+
+The run-state entry holds four 32-bit status words, the entry generation
+and the frame consumption acknowledgement. Its eight identity words start
+at byte 32 and include the task protocol, `group_index` and `group_size`.
+Error text starts at byte 96, followed by capacity and progress fields.
+For a shared template, L2 checks that the declared length fits in the
+mapping, which may be rounded up to a page. It decodes exactly the declared
+bytes and checks the template's member count against `group_size`. It selects only the
+column values for `group_index`, the logical position in the submitted
+worker list. The template contains no child-local callable slot.
 
 The C++ `MAILBOX_FRAME_SIZE`, `MAILBOX_RUN_ENTRY_STRIDE` and
 `MAILBOX_RUN_ENTRY_TABLE_OFFSET` constants and the `mailbox_size(granted_sets)`
@@ -448,8 +483,8 @@ The mailbox protocol is the local endpoint contract. Adding another local
 forked worker kind still follows the existing pattern:
 
 1. Define the worker entry point.
-2. Write a child-process loop that polls the mailbox, decodes the args blob,
-   and invokes that entry point.
+2. Write a child-process loop that polls the mailbox, decodes the supported
+   [request forms](#34-frame-layout) and invokes that entry point.
 3. Register the mailbox via `manager.add_next_level_at(worker_id, mailbox)`
    for an explicit NEXT_LEVEL worker id, `manager.add_next_level(mailbox)` to
    allocate the next stable local id, or `manager.add_sub(mailbox)`.

@@ -217,6 +217,7 @@ class TestRetainedHostJoinHbg(SceneTestCase):
             ("mixed_host_reuse", ("host",) * 4, None, ("single", "group") * 2),
             ("group_after_success", ("host", "host"), "success", ("group",) * 2),
             ("group_after_failure", ("host", "host"), "failure", ("group",) * 2),
+            ("spmd_consecutive", ("device", "device", "host", "host"), None, ("template",) * 4),
             ("spmd_device_reuse", ("device",) * 4, None, ("single", "template", "group", "template")),
             ("spmd_host_reuse", ("host",) * 4, None, ("single", "template", "group", "template")),
             ("spmd_after_success", ("host", "host"), "success", ("group", "template")),
@@ -265,7 +266,7 @@ class TestRetainedHostJoinHbg(SceneTestCase):
             group = submits[step] != "single"
             ranks = list(reversed(_RANKS)) if group and step % 2 else list(_RANKS)
             if submits[step] == "template":
-                # Worker order is reversed. The domain resolves by worker ID, while
+                # The domain resolves by worker ID even when the order reverses, while
                 # each gate address follows its tensor in submission order.
                 selected = [gates[2 * step + rank] for rank in ranks]
                 template = SpmdTaskArgs()
