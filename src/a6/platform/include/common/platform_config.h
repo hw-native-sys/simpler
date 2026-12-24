@@ -250,10 +250,6 @@ constexpr int PLATFORM_PROF_READYQUEUE_SIZE =
  * Used to convert timestamps to microseconds.
  */
 constexpr uint64_t PLATFORM_PROF_SYS_CNT_FREQ = 1000000000;  // 1000 MHz
-
-// Event timestamps are interpreted as microseconds since device startup.
-// The unit and alignment with normalized syscnt still need verification on A6.
-constexpr uint64_t PLATFORM_ACL_EVENT_TIMESTAMP_FREQ_HZ = 1000000;
 constexpr const char *PLATFORM_ACL_EVENT_TIMESTAMP_UNIT = "device_uptime_us";
 
 /**

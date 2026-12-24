@@ -20,6 +20,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from tests.st.early_enqueue_evidence import assert_aicore_order, requires_aicore_wall
 from tests.ut.py.hardware.storage_owner import StorageOwner, build_storage_owner
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
 from tests.ut.py.hardware.test_kernel_mode_c_api import (
@@ -342,28 +343,27 @@ def test_public_worker_orders_caller_work(arch, runtime, borrowed, task_queue, r
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def _check_joined_launch(output):
-    from simpler_setup.tools.strace_timing import parse_spans  # noqa: PLC0415
+def _check_joined_launch(output, arch, runtime):
+    from simpler_setup.tools.strace_timing import (  # noqa: PLC0415
+        _native_dispatches,
+        assert_device_wall_order,
+        check_joined_launch,
+        parse_spans,
+    )
 
-    boundaries, joins = {}, []
-    for span in parse_spans(output.splitlines()):
-        if span.name not in {"chip.run.runner_run.device_boundaries", "chip.run.joined_launch"}:
-            continue
-        fields = dict(pair.split("=", 1) for pair in span.attrs.split() if "=" in pair)
-        if span.name == "chip.run.joined_launch":
-            joins.append((span.pid, span.inv, fields))
-        else:
-            boundaries[span.pid, span.inv] = fields
-
+    spans = list(parse_spans(output.splitlines()))
+    joins = [span for span in spans if span.name == "chip.run.joined_launch"]
     assert len(joins) == 1, output
-    pid, invocation, joined = joins[0]
-    assert (joined["observed"], joined["unfired"], joined["rc"]) == ("1", "1", "0"), joined
-    assert 0 < int(joined["p_inv"]) < invocation
-    first = boundaries[pid, int(joined["p_inv"])]
-    second = boundaries[pid, invocation]
-    assert first["dev_id"] == second["dev_id"] and int(first["ts_hz"]) == int(second["ts_hz"]) > 0
-    assert first["wo_rc"] == second["aic_rc"] == "0"
-    assert 0 < int(first["wo_end"]) <= int(second["aic_start"])
+    # Both cases warm up once before holding the second submission for the third.
+    runs = _native_dispatches(spans)
+    assert len(runs) == 3 and len({(run.pid, run.ctx) for run in runs}) == 1, output
+    _, predecessor, successor = sorted(runs, key=lambda run: run.sequence)
+    first, second = runs[predecessor], runs[successor]
+    assert check_joined_launch(first["chip.run"], second["chip.run"], joins[0]), output
+    assert_device_wall_order(first["chip.run.runner_run.device_wall"], second["chip.run.runner_run.device_wall"])
+    if requires_aicore_wall(arch, runtime):
+        wall = "chip.run.runner_run.aicore_wall"
+        assert_aicore_order(first.get(wall), second.get(wall))
 
 
 def _check_successor(arch, runtime, request, tmp_path, *, borrowed):
@@ -387,7 +387,7 @@ def _check_successor(arch, runtime, request, tmp_path, *, borrowed):
     )
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
-    _check_joined_launch(output)
+    _check_joined_launch(output, arch, runtime)
 
 
 @pytest.mark.requires_hardware

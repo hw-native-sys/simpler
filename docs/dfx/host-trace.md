@@ -165,11 +165,6 @@ attribute names the predecessor in the same process. Join the two roots by
 `(pid, p_inv)` and `(pid, inv)` respectively. A fresh prepare attempt has a
 new invocation even if the scheduler retries the same lease.
 
-`chip.run.runner_run.device_boundaries` is a Host-clock point carrying device
-counter readings in its attributes. New logs tag it `clk=host`; the parser also
-recognizes old logs that tagged this point `clk=dev` so its absolute Host `ts`
-does not stretch a merged timeline.
-
 Span names and attributes percent-encode control bytes and record delimiters.
 They are length-capped (with `~` marking truncation) so each marker remains a
 single atomic pipe write even when forked workers share captured stderr.
@@ -661,7 +656,7 @@ tree, and the root span already carries the identity that tells two runs apart.
 | successor's preparation | `chip.run.bind` — its arena build + host orchestration |
 | predecessor's device work | `chip.run.runner_run` |
 | exclusive launch order | `chip.run.claim_release` |
-| joined enqueue and device order | `chip.run.joined_launch` and `chip.run.runner_run.device_boundaries` |
+| joined enqueue and AICPU order | `chip.run.joined_launch` and `chip.run.runner_run.device_wall` |
 | which run each belongs to | root `chip.run` attrs, joined by `(pid, inv)` |
 
 The Host interval `runner_run` starts at submission. For an exclusive
@@ -683,12 +678,18 @@ python -m simpler_setup.tools.strace_timing path/to/log --assert-native-overlap
 ```
 
 For each adjacent pair, `bind(N+1)` must overlap `runner_run(N)`.
-For a joined launch the check matches the predecessor invocation, both slots
-and both dispatch IDs. It then compares the predecessor's `wo_end` with the
-successor's `aic_start` on the same device and counter frequency. Equal
-ticks are allowed at the clock's resolution. Missing or invalid readings
-and a start earlier than the predecessor's end fail the check. Without a
-join marker, `runner_run(N+1)` must start at or after `claim_release(N)`.
+For a joined launch the check matches the two invocations, slots and dispatch
+IDs. The post-submission query must succeed (`observed=1 rc=0`). Only
+`unfired=1` proves that submission finished while the predecessor was still
+pending. Either result permits ordered execution. Without a join marker,
+`runner_run(N+1)` must start at or after `claim_release(N)`.
+
+The joined runs must have valid [AICPU device walls](#comparing-device-spans-across-runs)
+on the same chip and counter frequency. The successor's `dev_start_cycle`
+must be at least the predecessor's `dev_end_cycle`. These intervals measure
+AICPU execution. They cannot establish when the AICore kernels returned.
+The [completion fence](../design/run-completion-fence.md#the-boundary)
+orders whole operators through the wait on the predecessor's completion event.
 
 Reading `bind` rather than the whole prepare is deliberate: `bind` sits inside
 prepare, so an overlap it reports is one the prepare certainly had. It stays

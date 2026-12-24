@@ -325,10 +325,6 @@ int aclrtSynchronizeEventWithTimeout(aclrtEvent event, int32_t) {
     if (native_admission_transport::control().event_wait_rc == 0) complete_downloads(event, nullptr);
     return native_admission_transport::control().event_wait_rc;
 }
-int aclrtEventGetTimestamp(aclrtEvent, uint64_t *out) {
-    *out = 1;
-    return 0;
-}
 int aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event) {
     auto &c = native_admission_transport::control();
     if (c.trace_stream_events)

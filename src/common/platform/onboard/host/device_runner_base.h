@@ -99,7 +99,6 @@
 #include "host/pmu_collector.h"
 #include "host/queued_stream_waits.h"
 #include "host/queued_wait_discharge.h"
-#include "host/run_boundary_marks.h"
 #include "host/run_progress.h"
 #include "host/run_resource_slots.h"
 #include "host/run_stream_pair.h"
@@ -207,18 +206,6 @@ public:
      * than folding it into the answer.
      */
     int predecessor_boundary_unfired(const NativeRunJoin &join, bool *unfired) const;
-
-    /**
-     * Whether every stream that could have recorded a boundary marker is proven retired.
-     *
-     * Asked at teardown, immediately before the markers would be destroyed: a stream that kept
-     * its handle because its own destroy failed may still hold a queued record naming one of
-     * them, and destroying an event in that state is the one thing the markers must not do. A
-     * subclass that records markers answers from the pair it recorded them on; one that records
-     * none has nothing to wait for. This is not about the bootstrap stream pair, which records no
-     * markers and is destroyed later in the same teardown.
-     */
-    virtual bool marker_recording_streams_retired() const { return true; }
 
     /**
      * One successor's ordering observation, belonging to an exact pair.
@@ -1610,7 +1597,6 @@ public:
             joinable_boundary(other.joinable_boundary),
             join(other.join),
             device_progress(std::move(other.device_progress)),
-            boundary_marks(std::exchange(other.boundary_marks, {})),
             join_admitted_logged(other.join_admitted_logged.load(std::memory_order_relaxed)),
             join_declined_logged(other.join_declined_logged.load(std::memory_order_relaxed)),
             boundary_completion(std::exchange(other.boundary_completion, RunCompletionFence::Completion::Pending)),
@@ -1700,7 +1686,6 @@ public:
          */
         NativeRunJoin join{};
         RunProgress device_progress{};
-        RunBoundaryMarks::Recording boundary_marks{};
         mutable std::atomic<bool> join_admitted_logged{false};
         mutable std::atomic<bool> join_declined_logged{false};
         // The last event observation survives fence retirement. Stream sync can prove last use independently.
@@ -1714,10 +1699,6 @@ public:
         std::shared_ptr<CalendarFaultWatch> aicpu_fault_watch;
         int aicpu_fault_sdk_rc{0};
     };
-
-    // Passive timestamps are recorded and read while this execution still holds its slot.
-    int mark_run_boundary(RunBoundaryMarks::Position position, PreparedExecution &prepared, void *stream);
-    RunBoundaryMarks::Mark run_boundary_mark(RunBoundaryMarks::Position position, PreparedExecution &prepared);
 
     virtual bool supports_execution_gate() const { return false; }
     virtual int bind_execution_gate(PreparedExecution &) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
@@ -3351,7 +3332,6 @@ protected:
         RunResourceSlots<HostPhaseRunState>::Storage host_phase_runs;
         RunResourceSlots<RunResourceCost>::Storage run_resource_costs;
         QueuedStreamWaits::Storage queued_waits;
-        RunBoundaryMarks::Storage boundary_marks;
         ArchRunResourceStaging arch;
     };
 
@@ -3382,11 +3362,6 @@ protected:
     // the entry has to be reachable from the predecessor's drain, which is the
     // side that must not release anything while the wait is live.
     std::unique_ptr<QueuedStreamWaits> queued_waits_;
-
-    // Passive device-timestamp markers at two stream positions the fences bracket. Separate
-    // handles with a separate creation flag, because a timestamp needs a capability the
-    // completion flag does not promise and the fence contract must not change to borrow it.
-    std::unique_ptr<RunBoundaryMarks> boundary_marks_;
 
     // What this runner's finalize() observed about its own device teardown.
     // Outlives nothing: `copy_teardown_report` must be called while the runner

@@ -1529,44 +1529,6 @@ native_run_context(DeviceContextHandle ctx, RuntimeHandle runtime, const char *o
     return state;
 }
 
-/**
- * Publish one run's passive device-boundary times onto the host trace.
- *
- * A sibling of the device-wall span, on its own attribute budget and under the same non-diagnostic
- * capture gate, because it answers the question that wall cannot: the wall brackets
- * `aicpu_execute`, which returns at the AICore handshake, while `WholeOperatorEnd` is taken behind
- * the wait on this run's own AICore boundary and so is an instant at which its AICore kernel had
- * returned.
- *
- * Both values are `aclrtEventGetTimestamp` readings — "syscnt when event recorded", the device's
- * own counter — so a successor's `aic_start` is comparable with its predecessor's `wo_end` for
- * exactly the reason two runs' device walls are comparable: one free-running chip counter, never
- * reset per run. `ts_hz` is carried so a reader converts with the platform's own normalization
- * rather than assuming one, and so that a reader can see the quantum it is comparing at.
- *
- * A position that is unavailable is emitted as `*_rc=<why>` with no time. Nothing is emitted as a
- * time it does not have, so a reader cannot take an absence or an error for an ordering — and the
- * line is emitted for every launched run, including one at depth one whose whole-operator marker
- * was never recorded, so an absence is visible rather than silent.
- */
-static void emit_device_boundary_marks(OnboardNativeRunContext *state) {
-    if (!device_phase_capture_enabled()) return;
-    auto &prepared = *state->active_execution->prepared;
-    const RunBoundaryMarks::Mark start =
-        state->runner->run_boundary_mark(RunBoundaryMarks::Position::AicoreStart, prepared);
-    const RunBoundaryMarks::Mark end =
-        state->runner->run_boundary_mark(RunBoundaryMarks::Position::WholeOperatorEnd, prepared);
-    char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
-    (void)std::snprintf(
-        attrs, sizeof(attrs), "clk=host dev_id=%d aic_start=%llu aic_rc=%d wo_end=%llu wo_rc=%d ts_hz=%llu",
-        state->runner->device_id(), static_cast<unsigned long long>(start.available ? start.timestamp : 0), start.rc,
-        static_cast<unsigned long long>(end.available ? end.timestamp : 0), end.rc,
-        static_cast<unsigned long long>(PLATFORM_ACL_EVENT_TIMESTAMP_FREQ_HZ)
-    );
-    STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
-    STRACE_HOST_SPAN_AT_A("chip.run.runner_run.device_boundaries", STRACE_NOW_NS(), 0, 2, attrs);
-}
-
 static void
 emit_native_run_host_wall(uint64_t trace_inv, uint64_t trace_hid, long long trace_start_ns, const char *trace_attrs) {
     const long long end_ns = STRACE_NOW_NS();
@@ -2825,7 +2787,6 @@ retire_completed_native_run(OnboardNativeRunContext *state, NativeRetirementMode
     STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
     emit_native_run_runner_wall(state);
     emit_device_phase_markers(state->runner, state->descriptor.pipeline_slot);
-    emit_device_boundary_marks(state);
     state->runner->release_device_run_timing(state->descriptor.pipeline_slot);
     state->clock_alignment_log_required =
         state->runner->host_clock_alignment_log_required(state->descriptor.pipeline_slot);
@@ -3321,9 +3282,6 @@ static int finalize_native_run(
             }
             if (launched && execution_rc == 0 && !state->execution_retired) {
                 emit_device_phase_markers(state->runner, state->descriptor.pipeline_slot);
-                // Placed here and only here: this run's completion is established, which is what
-                // each retrieval's own host-blocking completion step is called after.
-                emit_device_boundary_marks(state);
             }
         } else {
             validation_rc = attach_rc;

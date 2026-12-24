@@ -10,7 +10,7 @@
 """Default-admission scenes shared by the four onboard program backends.
 
 The finite workload widens the observation window; only coherent mailbox identities,
-native admission observations and recorded joined-launch boundaries establish ordering.
+native admission observations and device execution intervals establish ordering.
 """
 
 import contextlib
@@ -49,7 +49,8 @@ from simpler.worker import (
 
 from simpler_setup import SceneTestCase
 from simpler_setup.scene_test import build_output_prefix
-from tests.st.a2a3.host_build_graph.early_enqueue import test_early_enqueue as evidence
+from tests.st import early_enqueue_evidence as evidence
+from tests.st.a2a3.host_build_graph.early_enqueue import test_early_enqueue as mailbox
 from tests.st.a2a3.host_build_graph.worker_async_fifo.test_worker_async_fifo import (
     _SUB_ENTERED,
     _SUB_RELEASE,
@@ -115,9 +116,9 @@ def entries(worker, endpoint=0):
 
 def snapshot(views):
     before = [_mailbox_load_u64(a + _OFF_ENTRY_GENERATION) for a, _ in views]
-    states = evidence._coherent_snapshot(views)
+    states = mailbox._coherent_snapshot(views)
     capacities = [_mailbox_load_i32(a + _OFF_ENTRY_ADMISSIBLE_SETS) for a, _ in views]
-    stable_states = states == evidence._coherent_snapshot(views)
+    stable_states = states == mailbox._coherent_snapshot(views)
     stable_capacities = capacities == [_mailbox_load_i32(a + _OFF_ENTRY_ADMISSIBLE_SETS) for a, _ in views]
     after = [_mailbox_load_u64(a + _OFF_ENTRY_GENERATION) for a, _ in views]
     if states is None or before != after or not stable_states or not stable_capacities:
@@ -137,17 +138,12 @@ def completed_capacity(row, run_id):
     return identity.run_id == run_id and accepted == _TASK_ACCEPTED and terminal and capacity > 1
 
 
-class NativeRunTrace(evidence._RunTrace):
+class NativeRunTrace(evidence.RunTrace):
     """Join mailbox lease identities to actual native invocations, including retries."""
 
     def __init__(self, worker):
         super().__init__(worker)
         self.invocations = {}
-        self._origins = dict(self._offsets)
-
-    def child_log_window(self):
-        # Owned PID paths and byte origins satisfy the shared raw-window reader contract.
-        return stream_evidence._RunTrace.child_log_window(self)
 
     def _note_identity(self, pid, span):
         super()._note_identity(pid, span)
@@ -160,7 +156,7 @@ class NativeRunTrace(evidence._RunTrace):
 class Observe:
     def __init__(self, worker, views):
         self.views = views
-        self.case_runs = evidence._CaseRuns(views)
+        self.case_runs = mailbox._CaseRuns(views)
         self.trace = NativeRunTrace(worker)
         self.stop = threading.Event()
         self.ready = threading.Event()
@@ -178,14 +174,14 @@ class Observe:
             while not self.stop.is_set():
                 rows = snapshot(self.views)
                 self.case_runs.note([(r[0], r[1], r[2]) for r in rows])
-                own_rows = [r for r in rows if evidence._run_key(r[0]) in self.case_runs]
+                own_rows = [r for r in rows if mailbox._run_key(r[0]) in self.case_runs]
                 active_ids = [r[0].dispatch_id for r in own_rows if r[1] == _TASK_LAUNCHED]
                 done_ids = [r[0].dispatch_id for r in own_rows if r[1] == _TASK_DONE]
                 if active_ids and done_ids:
                     assert max(done_ids) < min(active_ids), "endpoint completion overtook FIFO order"
                 launched = []
                 for identity, state, accepted, generation, _ in rows:
-                    key = evidence._run_key(identity)
+                    key = mailbox._run_key(identity)
                     if key is None or key not in self.case_runs:
                         continue
                     # Releasing a terminal entry advances its odd ownership
@@ -263,6 +259,7 @@ class Observe:
                 for r in records
                 if r.get("observed")
                 and r.get("unfired")
+                and r["query_rc"] == 0
                 and (r["pid"], *r["successor"], r["inv"]) in accepted
                 and (r["pid"], *r["predecessor"], r["predecessor_inv"]) in accepted
             ]
@@ -271,13 +268,10 @@ class Observe:
 
         def ordered():
             records.extend(self.trace.take())
-            order, overlap, same_tick, missing = evidence._whole_operator_order(
-                self.trace, accepted_records, self.case_runs
-            )
-            assert not overlap, f"whole operators overlapped: {overlap}"
-            return (order or same_tick) and not missing
+            pairs = self.trace.ordered_pairs(accepted_records, self.case_runs)
+            return pairs and pairs == evidence.established_pairs(accepted_records, self.case_runs)
 
-        assert until(ordered, "device whole-operator order for the observed joined identities")
+        assert until(ordered, "device execution order for the observed joined identities")
 
 
 class AutomaticAdmissionScene(SceneTestCase):
@@ -516,13 +510,13 @@ class AutomaticAdmissionScene(SceneTestCase):
         buffers, tensors = self.group(worker, 19.0)
         good, failure = None, None
         tmr = self._st_runtime == "tensormap_and_ringbuffer"
-        trace = stream_evidence._RunTrace(worker) if tmr else evidence._RunTrace(worker)
+        trace = evidence.RunTrace(worker)
         good_error, failure_error = None, None
         cleanup_errors = []
         with contextlib.ExitStack() as exports, entries(worker) as views:
             # A retained run error can keep this frame alive through its traceback.
             exports.callback(tensors.clear)
-            case_runs = evidence._CaseRuns(views)
+            case_runs = mailbox._CaseRuns(views)
             try:
                 good = self.submit(worker, buffers)
                 good_id = good._run_id
@@ -558,7 +552,7 @@ class AutomaticAdmissionScene(SceneTestCase):
                 case_runs.note([(r[0], r[1], r[2]) for r in rows])
                 if tmr:
                     assert failure is not None
-                    identities = {r[0].run_id: evidence._run_key(r[0]) for r in rows}
+                    identities = {r[0].run_id: mailbox._run_key(r[0]) for r in rows}
                     pair = (identities[good_id], identities[failure_id])
                     records = []
                     # A strong wait may observe a queued successor's fault. Only
@@ -577,7 +571,7 @@ class AutomaticAdmissionScene(SceneTestCase):
 
                     def joined_failure():
                         records.extend(trace.take())
-                        return pair in evidence._established_pairs(records, case_runs)
+                        return pair in trace.joined_pairs(records, case_runs, worker._chip_pids[0])
 
                     assert until(joined_failure, "this failing successor joined behind its successful predecessor")
             finally:

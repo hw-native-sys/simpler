@@ -918,13 +918,6 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
             }
             if (int caller_rc = queue_run_entry(prepared, sink); caller_rc != 0) return caller_rc;
 
-            // After any cross-run wait and before the kernel: the instant this stream was
-            // released to begin this run's AICore work. A record is not a wait and no stream
-            // waits on it, so a successor's marker cannot stand in for the production wait
-            // above. A failed record does not fail the run; it makes the position unavailable.
-            if (!prepared.caller_owns_submission)
-                (void)mark_run_boundary(RunBoundaryMarks::Position::AicoreStart, prepared, streams.aicore);
-
             LOG_INFO("=== launch_aicore_kernel ===");
             int launch_rc = launch_aicore_kernel(streams.aicore, prepared.kernel_args);
             if (launch_rc != 0) {
@@ -964,12 +957,6 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
                 int wait_rc = queue_own_boundary_wait(prepared, streams.aicpu, core_done);
                 if (wait_rc != 0) return wait_rc;
                 whole_operator = true;
-                // Behind that wait and ahead of the boundary record: the instant this run's own
-                // AICore kernel had returned, which is what makes the time a *whole-operator*
-                // end rather than an AICPU-kernel end. Recorded only on this path, because only
-                // here does the stream position carry that meaning.
-                if (!prepared.caller_owns_submission)
-                    (void)mark_run_boundary(RunBoundaryMarks::Position::WholeOperatorEnd, prepared, streams.aicpu);
             }
             const int output_rc = queue_program_outputs(prepared, streams.aicpu);
             if (output_rc != 0) return output_rc;
