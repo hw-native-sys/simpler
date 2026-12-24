@@ -10475,7 +10475,7 @@ def test_open_callback_receives_group_completion_after_both_chips(spmd):
         if spmd:
             plan = SpmdTaskArgs()
             plan.add_scalar([17, 41])
-            group, _ = plan._local_group([0, 1], [], uuid4().hex)
+            group, _ = plan._local_group([0, 1], [], uuid4().hex, None)
             orch.submit_local_spmd(*chip, group, CallConfig(), [], completion=completion)
         else:
             members = [TaskArgs(), TaskArgs()]
