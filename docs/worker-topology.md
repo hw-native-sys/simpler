@@ -47,7 +47,7 @@ assert standalone["cpu"].level == standalone["chip"].level == 2
 
 With an explicit root address, resolution accepts example addresses without checking local network interfaces. With no root address, a local tree uses `127.0.0.1`. For a cross-host tree the OS routing table supplies the local source address without sending packets. Specify the root address if a route is missing or routes disagree.
 
-Device ownership is checked by resolved IPv4 address and device number. Use one address per physical host throughout the tree. Offline resolution cannot tell whether different addresses belong to the same machine.
+When constructing a Worker, the runtime maps local interface addresses to the root address before checking device ownership and choosing a transport. Two local interfaces cannot claim the same device. Use one address per remote host. Different hosts can use the same device number.
 
 ## Inspect an L4 tree
 

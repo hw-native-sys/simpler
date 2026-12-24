@@ -148,6 +148,30 @@ def test_omitted_root_host_uses_routes_to_nested_nodes(monkeypatch):
         spec.resolve()
 
 
+def test_explicit_root_normalizes_local_interfaces_only_at_launch(monkeypatch):
+    home, alias, peer = "192.0.2.10", "192.0.2.11", "192.0.2.20"
+    route = Mock(side_effect={home: home, alias: alias, peer: home}.__getitem__)
+    monkeypatch.setattr(_worker_tree, "_source_address", route)
+
+    def pod(host, device):
+        local = WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])
+        other = WorkerSpec(3, host=host, children=[WorkerSpec(2, device_id=device)])
+        return WorkerSpec(4, host=home, children=[local, other])
+
+    duplicate = pod(alias, 0)
+    assert duplicate.resolve().workers[1].host == alias
+    route.assert_not_called()
+    with pytest.raises(ValueError, match="multiple L2 owners for device 0"):
+        _worker_tree.resolve_launch_plan(duplicate, {})
+
+    plan, mode = _worker_tree.resolve_launch_plan(pod(alias, 1), {"transport": "mailbox"})
+    assert mode == "local"
+    assert plan.topology.workers[1].workers[0].host == home
+    plan, mode = _worker_tree.resolve_launch_plan(pod(peer, 0), {})
+    assert mode == "mpi"
+    assert plan.topology.workers[1].workers[0].host == peer
+
+
 def test_reusable_declarations_are_independent_of_the_parent():
     children = [WorkerSpec(kind="sub", name="io")]
     pool = WorkerSpec(3, name="pool", children=children)

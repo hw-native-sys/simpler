@@ -86,12 +86,16 @@ class WorkerSpec:
 
     def resolve(self) -> WorkerTopology:
         """Resolve this root's placement and numbering without starting a Worker."""
+        return self._resolve(local_root=False)
+
+    def _resolve(self, *, local_root: bool) -> WorkerTopology:
         if self.level is None:
             raise ValueError("a SubWorker cannot be a root")
         if self.worker_id is not None:
             raise ValueError("a root Worker has no parent to assign a worker_id")
-        if self.host is None:
-            root_host, hosts = resolve_hosts(_declared_hosts(self))
+        # An explicit offline root can describe a machine other than this one.
+        if self.host is None or local_root:
+            root_host, hosts = resolve_hosts(_declared_hosts(self), self.host)
         else:
             root_host, hosts = self.host, {}
         devices: set[tuple[str, int]] = set()

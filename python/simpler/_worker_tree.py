@@ -57,7 +57,7 @@ class WorkerPlan:
 
     @classmethod
     def resolve(cls, spec: WorkerSpec, settings: Mapping[str, object]) -> WorkerPlan:
-        return cls(spec.resolve(), _snapshot_settings(settings), spec)
+        return cls(spec._resolve(local_root=True), _snapshot_settings(settings), spec)
 
     @classmethod
     def from_topology(cls, topology: WorkerTopology, settings: Mapping[str, object]) -> WorkerPlan:
