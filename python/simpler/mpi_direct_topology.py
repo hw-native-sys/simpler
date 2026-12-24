@@ -817,6 +817,7 @@ class MpiDirectTopology:
             kind="sub" if spec and spec.level == 0 else "worker",
             name=spec.name if spec else self.controller_name,
             worker_id=spec.public_worker_id if spec else None,
+            _slot=spec.worker_id if spec else None,
             host=host,
             device_id=spec.device_ids[0] if spec and spec.level == 2 else None,
             global_device_rank=spec.global_device_ranks[0] if spec and spec.level == 2 else None,

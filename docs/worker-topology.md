@@ -86,11 +86,6 @@ assert nested["decode"] is not tree["decode"]
 
 ## Start and close a tree
 
-The topology exposes sparse logical IDs from construction time. Compute
-registration, dispatch and resource APIs still use their existing dense
-worker indices. Use consecutive compute IDs starting at zero when running
-tasks through these APIs. Explicit SubWorker IDs are supported.
-
 `Worker(spec)` resolves the declaration once. The application owns the root, so an explicit root address must be local. `worker.spec` retains the original declaration and `worker.topology` shows the resolved placement before startup. A declared tree is fixed. To change it, create another Worker with a new declaration.
 
 ```python
@@ -122,3 +117,31 @@ Set options once on the root. The defaults are `platform="a2a3"`, `runtime="tens
 For Direct MPI, pass a sequence of `StartupArtifactSpec` objects from `simpler.startup_artifacts` as `startup_artifacts` and an optional `NodeStartupHook` from `simpler.startup_preparation` as `startup_hook`. Each non-root scheduler installs the archives before calling its hook once. The root, chips and SubWorkers skip preparation. A hook may return an object with a `close()` method to release its resources.
 
 With Direct MPI, `worker.init()` starts an internal supervisor that launches all non-root ranks. The application keeps the root Worker and joins the merged communicator as rank 0. The supervisor coordinates startup and cleanup.
+
+## Select a child and reuse its resources
+
+A logical ID belongs to one parent and one kind of child. Use the direct child from `worker.topology` or its ID to select memory and submit tasks. Inside the callback, `orch.topology` describes that scheduler's own subtree. A node from a separate resolution, a sibling tree or a different parent is invalid even if its number matches. Group submissions pair targets and arguments in the supplied order.
+
+### Select a device by its Buffer owner
+
+`Buffer.owner_worker_id` identifies the allocating chip under this L3. Here ID 25 selects device 3, the first child declared. ID 7 selects device 1. Neither 0 nor 1 names a child.
+
+```python
+local_stage = WorkerSpec(3, children=[
+    WorkerSpec(2, name="first", worker_id=25, device_id=3),
+    WorkerSpec(2, name="second", worker_id=7, device_id=1),
+])
+with Worker(local_stage, platform="a2a3sim", transport="mailbox") as l3:
+    l3.init()
+    buf = l3.device_memory(worker_id=l3.topology["first"]).malloc(64)
+    try:
+        assert buf.owner_worker_id == 25
+    finally:
+        l3.device_memory(worker_id=buf.owner_worker_id).free(buf)
+```
+
+For [Direct MPI imports](direct-mpi/buffers.md#share-a-window-between-two-l3-ranks-on-one-host), the consumer and owner may differ. The import's `worker_id` selects the child that can use the mapping. Its `owner_worker_id` still names the original allocator. A logical ID alone grants no access to another Worker's allocation.
+
+### Choose the rank order of a communication domain
+
+Pass logical IDs to [`orch.allocate_domain()`](comm-domain.md). An L3 uses `members=[25, 7]` for the two devices above. Rank 0 selects device 3 and rank 1 selects device 1. An L4 uses pairs of L3 and L2 IDs. In the earlier two-host example, `members=[(25, 1), (7, 1)]` selects global device ranks 3 and 1 in that order. Domain rank follows the supplied list across runs, regardless of the MPI launch order.

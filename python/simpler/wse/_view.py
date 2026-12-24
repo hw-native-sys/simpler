@@ -55,7 +55,7 @@ def resolve(worker: Worker, tensor: Tensor, child: int, core: int, address: Fixe
         raise TypeError("SRAM view requires a native Tensor")
     memory = worker.device_memory(worker_id=child)
     window = memory.get_base_addr(memory="local", coreid=core)
-    device = worker._config["device_ids"][child]
+    device = worker._config["device_ids"][memory._worker_id]
     desc = tensor.buffer
     if desc.backend_kind != BackendKind.VMM_WINDOW or len(desc.body) != 8:
         raise ValueError("expected a fixed SRAM allocation")
@@ -90,7 +90,7 @@ def revalidate(worker: Worker, view: SramOperand) -> None:
     """Tensor descriptors and layouts are immutable. Suballocations can be revoked independently."""
     memory = worker.device_memory(worker_id=view.child)
     window = memory.get_base_addr(memory="local", coreid=view.core)
-    if window.identity != view.window.identity or worker._config["device_ids"][view.child] != view.device:
+    if window.identity != view.window.identity or worker._config["device_ids"][memory._worker_id] != view.device:
         raise ValueError("SRAM window or physical Device changed")
     if view.address is not None and view.address.base != view.base:
         raise ValueError("SRAM write address changed")

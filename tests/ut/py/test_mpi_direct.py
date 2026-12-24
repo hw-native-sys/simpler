@@ -2128,7 +2128,7 @@ def test_mpi_buffer_rejects_forged_or_retargeted_allocation(monkeypatch):
         buf = worker.remote_malloc(worker=0, nbytes=8)
         with pytest.raises(ValueError):
             worker.remote_free(copy.copy(buf))
-        for field in ("_worker_id", "_buffer_id", "_generation"):
+        for field in ("_worker_slot", "_owner_slot", "_worker_id", "_owner_worker_id", "_buffer_id", "_generation"):
             with monkeypatch.context() as patch:
                 patch.setattr(buf, field, getattr(buf, field) + 1)
                 with pytest.raises(ValueError):
@@ -3365,24 +3365,44 @@ def _check_read_only_window(_orch, args, _config):
 def test_two_live_mpi_trees_reject_foreign_allocations_and_imports(require_mpi):
     require_mpi(native=True, default_mpich=True)
 
+    sub = WorkerSpec(kind="sub")
+    tree = WorkerSpec(
+        4,
+        children=[
+            WorkerSpec(3, name="prefill", worker_id=25, children=[sub]),
+            WorkerSpec(3, name="decode", worker_id=7, children=[sub]),
+        ],
+    )
+
     def controller():
-        children = [{"num_sub_workers": 1}, {"num_sub_workers": 1}]
-        return Worker(level=4, platform="a2a3sim", deployment={"children": children})
+        return Worker(tree, platform="a2a3sim", transport="mpi")
 
     with controller() as left, controller() as right:
-        target = right.register(RemoteCallable("tests.ut.py.test_mpi_direct:_check_read_only_window"), workers=[0, 1])
+        target = right.register(_check_read_only_window, kind="orch", children=right.topology.workers)
         left.init()
         right.init()
-        first, second = (w.remote_malloc(worker=0, nbytes=8) for w in (left, right))
+        with pytest.raises(ValueError, match="direct"):
+            right.remote_malloc(worker=left.topology["prefill"], nbytes=8)
+        with pytest.raises(ValueError, match="unknown"):
+            right.remote_malloc(worker=0, nbytes=8)
+        first = left.remote_malloc(worker=25, nbytes=8)
+        second = right.remote_malloc(worker=right.topology["prefill"], nbytes=8)
+        assert first.owner_worker_id == second.worker_id == second.owner_worker_id == 25
         assert (first._buffer_id, first._generation) == (second._buffer_id, second._generation)
         pairs = ((left, first, 41), (right, second, 42))
         for worker, buf, value in pairs:
             worker.remote_copy_to(buf, (ctypes.c_ubyte * 8)(0, 1, 42, value, 44, 45, 6, 7), 8)
         exports = [w.remote_export(buf, offset=2, nbytes=4, access="read") for w, buf, _ in pairs]
-        a, b = left.remote_import(exports[0], worker=1), right.remote_import(exports[1], worker=1)
+        assert exports[0].owner_worker_id == exports[1].owner_worker_id == 25
+        with pytest.raises(ValueError, match="direct"):
+            right.remote_import(exports[1], worker=left.topology["decode"])
+        a = left.remote_import(exports[0], worker=7)
+        b = right.remote_import(exports[1], worker=right.topology["decode"])
+        assert (b.worker_id, b.owner_worker_id) == (7, 25)
+        same_node = right.remote_import(exports[1], worker=b.owner_worker_id)
         assert a.import_id == b.import_id
         with pytest.raises(ValueError, match="different Worker"):
-            right.remote_import(exports[0], worker=1)
+            right.remote_import(exports[0], worker=7)
         with pytest.raises(ValueError, match="different Worker"):
             right.remote_release_import(a)
         for worker, foreign in ((left, second), (right, first)):
@@ -3403,15 +3423,19 @@ def test_two_live_mpi_trees_reject_foreign_allocations_and_imports(require_mpi):
 
         def dispatch(orch, _args, cfg):
             with pytest.raises(ValueError, match="different Worker"):
-                orch.submit_next_level(target, arguments(a), cfg, worker=1)
+                orch.submit_next_level(target, arguments(a), cfg, worker=7)
             with pytest.raises(ValueError, match="different Worker"):
-                orch.submit_next_level_group(target, [TaskArgs(), arguments(a)], cfg, workers=[0, 1])
-            orch.submit_next_level(target, arguments(b), cfg, worker=1)
+                orch.submit_next_level_group(target, [TaskArgs(), arguments(a)], cfg, workers=[25, 7])
+            with pytest.raises(ValueError, match="no eligible remote worker for target 25"):
+                orch.submit_next_level(target, arguments(b), cfg, worker=b.owner_worker_id)
+            orch.submit_next_level(target, arguments(b), cfg, worker=b.worker_id)
+            orch.submit_next_level_group(target, [arguments(same_node), arguments(b)], cfg, workers=[25, 7])
 
         right.run(dispatch)
         assert not a.released and not b.released
         left.remote_release_import(a)
         right.remote_release_import(b)
+        right.remote_release_import(same_node)
         for worker, buf, value in pairs:
             result = (ctypes.c_ubyte * 8)()
             worker.remote_copy_from(buf, result, 8)

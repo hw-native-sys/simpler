@@ -43,6 +43,7 @@ from simpler.task_interface import (
     TaskArgs,
 )
 from simpler.worker import Worker
+from simpler.worker_spec import WorkerSpec
 
 
 @pytest.fixture
@@ -217,6 +218,46 @@ def _request(members, **changes) -> dict[str, Any]:
     )
     config.update(changes)
     return config
+
+
+@pytest.mark.parametrize("level", [3, 4])
+@pytest.mark.parametrize("transport", ["mailbox", pytest.param("mpi", marks=pytest.mark.direct_mpi)])
+def test_domain_rank_uses_caller_order_with_sparse_worker_ids(level, transport, require_mpi):
+    if transport == "mpi":
+        require_mpi(native=True, default_mpich=True)
+    children = []
+    for device, (worker_id, chip_id) in enumerate(((25, 7), (7, 25))):
+        chip = WorkerSpec(2, worker_id=worker_id if level == 3 else chip_id, device_id=device)
+        children.append(chip if level == 3 else WorkerSpec(3, worker_id=worker_id, children=[chip]))
+    members = [25, 7] if level == 3 else [(25, 7), (7, 25)]
+    with Worker(WorkerSpec(level, children=children), platform="a2a3sim", transport=transport) as worker:
+        worker.init()
+        domain = _retained(worker, members)
+        for rank, worker_id in enumerate((25, 7)):
+            member = domain.member(rank)
+            assert (member.domain_rank, member.global_device_rank) == (rank, 1 - rank)
+            assert member.buffers["payload"].owner_worker_id == worker_id
+            if level == 3:
+                assert domain.workers[rank] == member.local_worker_id == worker_id
+                if transport == "mailbox":
+                    assert domain[worker_id] is domain.local_context(rank)
+            else:
+                assert (member.node_worker_id, member.local_worker_id) == members[rank]
+
+        def write(orch, _args, _cfg):
+            assert orch.get_or_allocate_domain(**_request(members)) is domain
+            for rank in range(2):
+                orch.copy_to_domain(domain, rank, bytes([rank + 1]), buffer="payload")
+
+        def read(orch, _args, _cfg):
+            for rank in range(2):
+                assert orch.copy_from_domain(domain, rank, 1, buffer="payload") == bytes([rank + 1])
+
+        with domain.request():
+            worker.run(write)
+            worker.run(read)
+        domain.release()
+        assert domain.freed
 
 
 def _close_with_domain_debt(worker):

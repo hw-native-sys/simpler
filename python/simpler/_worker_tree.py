@@ -78,9 +78,11 @@ class WorkerPlan:
         return self.topology.worker_id
 
     def _slots(self, kind: str) -> tuple[WorkerPlan, ...]:
-        """Native slots are dense within a kind and follow ascending logical ID."""
+        """MPI fixes its own slots. New trees allocate slots by logical ID within each kind."""
         children = (child for child in self.children if child.topology.kind == kind)
-        return tuple(sorted(children, key=lambda child: child.child_id))
+        return tuple(
+            sorted(children, key=lambda child: child.child_id if child.topology._slot is None else child.topology._slot)
+        )
 
     @property
     def workers(self) -> tuple[WorkerPlan, ...]:

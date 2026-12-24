@@ -351,6 +351,8 @@ class RemoteBufferHandle:
     __slots__ = (
         "_worker_id",
         "_owner_worker_id",
+        "_worker_slot",
+        "_owner_slot",
         "_buffer_id",
         "_generation",
         "_import_id",
@@ -395,6 +397,9 @@ class RemoteBufferHandle:
 
         self._worker_id = int(worker_id)
         self._owner_worker_id = int(worker_id if owner_worker_id is None else owner_worker_id)
+        # Tensor identity and MPI RPCs always address the native slots.
+        self._worker_slot = self._worker_id
+        self._owner_slot = self._owner_worker_id
         self._buffer_id = int(buffer_id)
         self._generation = int(generation)
         self._import_id = int(import_id)
@@ -509,7 +514,7 @@ class RemoteBufferHandle:
             raise ValueError("remote tensor descriptor exceeds its buffer")
         return _RemoteTensorDesc(
             address_space=self.address_space,
-            owner_worker_id=self.owner_worker_id,
+            owner_worker_id=self._owner_slot,
             buffer_id=self._buffer_id,
             generation=self._generation,
             offset=self._offset + offset,
@@ -520,12 +525,12 @@ class RemoteBufferHandle:
 
     @property
     def worker_id(self) -> int:
-        """Worker holding this reference — the importer, for an imported handle."""
+        """Logical ID of the consumer, which is the importer for a mapped window."""
         return self._worker_id
 
     @property
     def owner_worker_id(self) -> int:
-        """Worker that owns the underlying allocation."""
+        """Logical ID of the Worker that owns the underlying allocation."""
         return self._owner_worker_id
 
     @property
@@ -744,7 +749,7 @@ class RemoteBufferExport:
 
     @property
     def owner_worker_id(self) -> int:
-        """Worker that owns the exported allocation."""
+        """Logical ID of the Worker that owns the exported allocation."""
         return self._owner_worker_id
 
     @property
@@ -998,7 +1003,7 @@ def _task_args_add_tensor(
             dtype=int(tensor.dtype.value),
             # Overlap checks compare all imports of the same allocation in owner coordinates.
             nbytes=handle._offset + handle.nbytes,
-            owner_worker_id=0 if inline else int(handle.owner_worker_id),
+            owner_worker_id=0 if inline else handle._owner_slot,
             buffer_id=0 if inline else int(handle._buffer_id),
             generation=0 if inline else int(handle._generation),
             address_space=(
@@ -1340,6 +1345,8 @@ class CommDomainHandle:
         "_initializing",
         "_initialization_failed",
         "_domain_ranks",
+        "_worker_slots",
+        "_node_slots",
         "_borrowed",
         "_release_fn",
         "_run_use_lock",
@@ -1415,7 +1422,9 @@ class CommDomainHandle:
         self._request_owner = None
         self._request_required = False
         self._request_error = None
-        self.workers = tuple(workers)
+        # Cleanup and dispatch keep the backend routes even when the public member IDs are sparse.
+        self._node_slots = tuple(member.node_worker_id for member in members)
+        self._worker_slots = self.workers = tuple(workers)
         self.contexts: dict[int, ChipDomainContext] = dict(contexts or {})
         self._window_views: dict[str, tuple[tuple[tuple[int, ...], tuple[int, ...], DataType], tuple[Tensor, ...]]] = {}
         self.allocation_id = int(allocation_id)

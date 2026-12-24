@@ -410,9 +410,8 @@ class Buffer:
     owner_worker_path_id: int = 0
     shm: SharedMemory | SharedMemoryAttachment | None = None
     base: int = 0
-    # Owner-side only, never serialized into the descriptor: which next-level worker a DEVICE_MALLOC
-    # backing lives on (0 for a host backing or an L2 own-device malloc). The device-pointer provenance
-    # guard and free/copy key on (owner_worker_id, base).
+    # Public logical ID on the owning parent. Only its private registry snapshot
+    # records the dense slot used for dispatch, copy and release.
     owner_worker_id: int = 0
     closed: bool = False
     # Owner-side only: whether the backing's name has actually been removed. Distinct from `closed`,
@@ -420,6 +419,7 @@ class Buffer:
     # attempts the unlink again.
     unlinked: bool = False
     _remote_ref: tuple[int, int] | None = field(default=None, compare=False, repr=False)
+    _owner_slot: int = field(default=0, compare=False, repr=False)
     # Set only on a Buffer whose descriptor fields are final for the rest of its life — the private
     # snapshot `Worker._record_device_alloc` registers. `init=False` keeps `replace()` from carrying
     # it onto a copy, so a handle a caller still holds derives a fresh descriptor on every call and
@@ -1076,7 +1076,7 @@ def select_adapter(
     The owner-nonce check is Worker-grained, not chip-grained (see ``ImportContext``): it cannot by
     itself tell apart two chips forked from the same multi-device Worker. The exact-chip half is
     the dispatch guard's (``Worker._child_prov_check_dispatch_locked``, which compares the private
-    registered snapshot's ``owner_worker_id``); this is the backstop for a path that arrives
+    registered snapshot's ``_owner_slot``); this is the backstop for a path that arrives
     without one.
     """
     if desc.address_space == AddressSpace.DEVICE:
@@ -1344,7 +1344,7 @@ class ImportContext:
     siblings (``owner_worker_id`` is owner-side free/copy provenance, never serialized). A backing
     minted for chip 0 therefore also passes here on sibling chip 1. The exact-chip half is
     ``Worker._child_prov_check_dispatch_locked``, which compares the private registered snapshot's
-    ``owner_worker_id`` against the submitted target and holds that authorization through native
+    ``_owner_slot`` against the submitted target and holds that authorization through native
     submit. The chip-side nonce check is a backstop, not a replacement for the exact-worker gate.
 
     DEVICE-backing refusals are tagged ``RegionAccessReasonCode.UNSUPPORTED_ENDPOINT_RELATION``

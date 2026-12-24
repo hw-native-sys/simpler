@@ -22,7 +22,6 @@ and CommDomain carved buffers.
 from __future__ import annotations
 
 import contextlib
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -42,7 +41,7 @@ from simpler.buffer import (
     wrap_vmm_window,
 )
 from simpler.orchestrator import Orchestrator
-from simpler.task_interface import SpmdTaskArgs, TaskArgs
+from simpler.task_interface import CommDomainHandle, SpmdTaskArgs, TaskArgs
 from simpler.worker import Worker, _Lifecycle
 
 _F32 = 0  # DataType.FLOAT32 value
@@ -895,7 +894,7 @@ class TestProvenanceTransactions:
 
 
 class TestDomainReleaseOrdering:
-    def _domain_worker(self) -> tuple[Worker, SimpleNamespace, tuple[Buffer, Buffer]]:
+    def _domain_worker(self) -> tuple[Worker, CommDomainHandle, tuple[Buffer, Buffer]]:
         """A level-3 Worker holding one domain allocation's two carved buffers, plus a native worker."""
         w = _l3()
         w._worker = MagicMock()  # non-None so _release_domain_now proceeds
@@ -907,16 +906,7 @@ class TestDomainReleaseOrdering:
         with w._child_prov_lock:
             for buf in bufs:
                 w._record_device_alloc(buf, domain_allocation_id=9)
-        handle = SimpleNamespace(
-            name="d",
-            workers=(0, 1),
-            allocation_id=9,
-            _domain_size=2,
-            _domain_ranks={0: 0, 1: 1},
-            _allocation_pending=False,
-            _host_mappings=[],
-            _backend_release=None,
-        )
+        handle = CommDomainHandle(name="d", workers=(0, 1), allocation_id=9, _release_fn=w._release_domain_now)
         return w, handle, bufs
 
     def test_release_revokes_provenance_before_backend_free(self, monkeypatch):
@@ -928,7 +918,7 @@ class TestDomainReleaseOrdering:
             seen_live_at_dispatch["still_live"] = _is_live(w, 0x5000, 0)
 
         monkeypatch.setattr(w, "_dispatch_control_domain", _fake_dispatch)
-        w._release_domain_now(handle)  # type: ignore[arg-type]
+        w._release_domain_now(handle)
         assert seen_live_at_dispatch["still_live"] is False
         assert not _is_live(w, 0x5000, 0)
         assert not _is_live(w, 0x6000, 1)
@@ -952,7 +942,7 @@ class TestDomainReleaseOrdering:
                 outcome["dispatch"] = "rejected"
 
         monkeypatch.setattr(w, "_dispatch_control_domain", _fake_dispatch)
-        w._release_domain_now(handle)  # type: ignore[arg-type]
+        w._release_domain_now(handle)
         assert outcome["dispatch"] == "rejected"
 
     def test_release_backend_failure_leaves_provenance_dropped(self, monkeypatch):
@@ -965,7 +955,7 @@ class TestDomainReleaseOrdering:
 
         monkeypatch.setattr(w, "_dispatch_control_domain", _boom)
         with pytest.raises(RuntimeError, match="release failed"):
-            w._release_domain_now(handle)  # type: ignore[arg-type]
+            w._release_domain_now(handle)
         assert not _is_live(w, 0x5000, 0)
         assert not _is_live(w, 0x6000, 1)
 

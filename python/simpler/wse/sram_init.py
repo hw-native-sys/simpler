@@ -86,7 +86,7 @@ class SramBinding:
         try:
             if previous is not None:
                 previous._resources.close()
-            if not isinstance(worker.device_memory(worker_id=0), FixedDeviceMemory):
+            if not isinstance(worker.device_memory(worker_id=worker._next_level_id(0)), FixedDeviceMemory):
                 raise ValueError("SRAM preparation requires local fixed memory")
             self._planner = threading.get_ident()
             self._state = "planning"
@@ -196,7 +196,7 @@ class SramBinding:
         if view not in self._indirect_inputs:
             args = TaskArgs()
             args.add_tensor(view.tensor, TensorArgType.INPUT)
-            self._indirect_inputs[view] = (view.child, args)
+            self._indirect_inputs[view] = (self.worker._next_level_slot(view.child), args)
 
     def _validate(self) -> None:
         for view in self._roles:

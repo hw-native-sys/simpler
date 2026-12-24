@@ -327,8 +327,11 @@ run until graph destruction and checked cleanup. See the
 ### Memory
 
 Use `worker.device_memory()` after L2 initialization. At L3, select a
-child with `worker.device_memory(worker_id=rank)`. The rank is its index in
-`device_ids`. For example, with `device_ids=[3, 1]`, rank 0 selects Device 3.
+child with `worker.device_memory(worker_id=child)`. For a declared tree,
+`child` is a direct L2 topology node or its logical ID. A device Buffer's
+`owner_worker_id` selects that same child on the owning L3. See
+[resource selection](../../worker-topology.md#select-a-child-and-reuse-its-resources).
+With the level-based constructor and `device_ids=[3, 1]`, ID 0 selects device 3.
 The selected device determines which operations are available.
 
 | Selected memory | Obtaining storage | Lifetime |

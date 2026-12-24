@@ -42,7 +42,7 @@ def test_mailbox_tree_has_one_lifecycle(level, tmp_path):
         handle = worker.register(record_pid, children=[tree.subworkers[0]])
         worker.init()
         assert worker.topology is tree
-        worker.run(lambda orch, _args, _cfg: orch.submit_sub(handle, worker=target))
+        worker.run(lambda orch, _args, _cfg: orch.submit_sub(handle, worker=orch.topology.subworkers[0]))
         assert int(report.read_text()) == worker._sub_pids[0]
         with pytest.raises(RuntimeError, match="already initialized"):
             worker.init()
