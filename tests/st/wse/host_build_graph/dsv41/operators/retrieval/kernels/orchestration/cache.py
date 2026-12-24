@@ -128,6 +128,16 @@ def plan_cache(worker, inputs, memories, device_ids, sites, workspace_offset, hi
         for owner, (child, core) in enumerate(sites):
             window = memories[child].get_base_addr(coreid=core)
             for name, offset, size in fields:
+                if batch is not None and rescan:
+                    # A standalone reindex layer receives host replicas rather than a live L20 publication.
+                    memory = memories[child]
+                    addresses = memory.alloc_local((core,), shape=(size,), dtype=DataType.UINT8)
+                    batch.callback(memory.free_local, addresses)
+                    storage.allocated(worker, addresses)
+                    endpoint = Endpoint(addresses[0], size, child, core, device_ids[child])
+                    sources[name][owner] = endpoint
+                    cache_writes.append((f"initialize_{name}[{owner}]", endpoint))
+                    continue
                 begin = workspace_offset + offset
                 if begin + size > window.nbytes:
                     raise ValueError(

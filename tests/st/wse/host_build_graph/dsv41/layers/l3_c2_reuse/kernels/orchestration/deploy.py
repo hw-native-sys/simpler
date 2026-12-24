@@ -13,6 +13,7 @@ import numpy as np
 
 from .....common.deployment import SOURCE_REVISION
 from .....operators.sparse_attn import program as attention
+from .....operators.sparse_attn.kernels.orchestration import deploy as paged
 from ....l2_c2_full.kernels.orchestration.backbone import prepare_front, prepare_tail
 
 
@@ -75,4 +76,19 @@ def prepare(binding, inputs, sources):
     abi.bind_operands(batch, fa["fixed_operands"])
     abi.add("attention", fa["tasks"])
     prepare_tail(binding, inputs, front, fa)
+    return abi.seal(batch, dependencies=front["dependencies"])
+
+
+def prepare_c2(layer, inputs, scan, main):
+    front = prepare_front(layer, dict(inputs, compensated_wq_b=True))
+    abi, batch = layer.bindings, layer.batch
+    abi.bind_home(batch, main["pool"]["home_tensors"], writer_children=())
+    abi.bind_operands(batch, main["pages"]["pending"].values())
+    fields = dict(
+        inputs["attention"], front=front, scan=scan, main_cache=main, table=main["table"], fixed_receivers=False
+    )
+    attended = paged.prepare(batch, fields, device_ids=layer.device_ids, group_id=2, placement=None)
+    layer.stages["attention"] = attended
+    abi.add("attention", attended.task_args_by_device)
+    prepare_tail(layer, inputs, front, attended)
     return abi.seal(batch, dependencies=front["dependencies"])

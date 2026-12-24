@@ -63,8 +63,8 @@ its consumers.
 The shared 30-Core profile provides 160 MiB per Core. The runtime reserves
 2 MiB for task and tensor descriptors, leaving 158 MiB for application data.
 Weights, private windows, inputs and scratch frames share one SRAM binding.
-The allocator grows upward. Fixed cache records, candidates and selection
-headers grow downward in separate aligned ranges. The planner checks every
+The same allocator reserves the cache records, candidates and selection
+headers on their owning Cores. The planner checks every
 Core before initialization. GM pools are outside this budget.
 
 The layers share one batch, so allocating all free SRAM at L0 would leave
@@ -125,8 +125,7 @@ The case writes two files under `$DSV41_MULTI_WORK/l0_l39/`.
   occupied by live reservations on each Core, including allocator padding
   and the runtime reserve. `peak_bytes` and `min_free_bytes` are the maximum
   occupied and minimum total free bytes. Free bytes may be fragmented.
-  `sram_bound` also charges alignment gaps and unused fixed slots in the
-  planner layout. Elapsed time covers input generation through the wait.
+  `sram_bound` also charges gaps below the highest allocation on each Core. Elapsed time covers input generation through the wait.
 - `layers.jsonl` includes a checksum of x, all pre-mix replicas and route
   IDs at each layer. It reports both local and cumulative errors.
 

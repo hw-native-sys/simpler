@@ -251,7 +251,7 @@ def test_edge_retirement(tmp_path, outcome):
                 session.close()
 
         with (
-            patch.object(program, "require_die", return_value=(memory,)),
+            patch.object(program, "admit_pool", return_value=(memory,)),
             patch.object(program.edge, "reserve_sources", return_value=sources),
             patch.object(program, "_prepare", prepare),
             patch.object(program, "_compile", return_value=object()),
@@ -363,22 +363,48 @@ def test_stage_prefix_is_local(tmp_path):
 
 
 def test_submit_failure_releases_both_sources_without_deployment(tmp_path):
-    worker = Mock()
-    binding = Binding(worker, (0,), CallConfig(), {}, tmp_path, None, None)
-    main, index = Region("main", (64,), 64), Region("index", (192,), 64)
-    sources = Sources(binding, [main], [index], ())
-    batch = binding.batch = Mock()
-    cache = SimpleNamespace(batch=batch, sources=sources, active=(), permits=ExitStack(), phase="updating")
-    prepared = SimpleNamespace(batch=batch, producer=SimpleNamespace(cache=cache), submitted=None, require_live=Mock())
+    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0], num_sub_workers=0) as worker:
+        worker.init()
+        binding = Binding(worker, (0,), CallConfig(), {}, tmp_path, None, None)
+        inputs = dict(index=dict(history=([0], [0])), attention=dict(table=[0]), options=dict(index_ratio=2))
+        main = Region("main", (64,), 64)
+        sources = Sources(binding, inputs, worker.device_memory(worker_id=0), [main], ())
+        index = sources.index.regions[0]
+        batch = binding.batch = Mock()
+        cache = SimpleNamespace(batch=batch, sources=sources, active=(), permits=ExitStack(), phase="updating")
+        prepared = SimpleNamespace(
+            batch=batch, producer=SimpleNamespace(cache=cache), submitted=None, require_live=Mock()
+        )
 
-    def fail(root):
-        sources.release()
-        raise OSError("launch")
+        def fail(root):
+            sources.release()
+            raise OSError("launch")
 
-    batch.launch.side_effect = fail
-    cache.permits.enter_context(sources.main.writer([main]))
-    cache.permits.enter_context(sources.index.writer([index]))
-    with patch.object(program.cache_producers, "begin_updates"), pytest.raises(OSError, match="launch"):
-        program._execute(binding, prepared, object())
-    assert sources.main.writing is sources.index.writing is None
-    preflight(worker, [main, index])
+        batch.launch.side_effect = fail
+        cache.permits.enter_context(sources.main.writer([main]))
+        cache.permits.enter_context(sources.index.writer([index]))
+        with patch.object(program.cache_producers, "begin_updates"), pytest.raises(OSError, match="launch"):
+            program._execute(binding, prepared, object())
+        assert sources.main.writing is sources.index.writing is None
+        preflight(worker, [main, index])
+        assert not worker._fixed_allocations
+
+
+def test_bad_pool_keeps_previous_batch_live(tmp_path):
+    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0], num_sub_workers=0) as worker:
+        worker.init()
+        memory = worker.device_memory(worker_id=0)
+        previous, _, source = _predecessor(worker, tmp_path)
+        replacement = Binding(worker, (0,), CallConfig(), {}, tmp_path, None, None)
+        end = memory.get_base_addr(memory="global").nbytes
+        values = dict(options={}, attention=dict(pool=bytes(128), pool_offset=end))
+        with (
+            patch.object(program, "require_die", return_value=(memory,)),
+            pytest.raises(ValueError, match="exceeds a selected home GM window"),
+            deployment(replacement),
+        ):
+            program._register(replacement, values, None)
+        assert source.identity in worker._fixed_allocations
+        previous.complete(previous.batch.launch(lambda *_: None))
+        previous.batch.close()
+        assert source.identity not in worker._fixed_allocations

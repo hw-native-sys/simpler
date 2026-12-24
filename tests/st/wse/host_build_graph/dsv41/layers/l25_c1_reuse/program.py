@@ -47,7 +47,6 @@ def deploy(  # noqa: PLR0913
     config=None,
     stage_placements=None,
     pto_isa_root=None,
-    stage_offsets=None,
     observe_dispatch=False,
 ):
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
@@ -63,7 +62,6 @@ def deploy(  # noqa: PLR0913
         global_offset=global_offset,
         config=config,
         pto_isa_root=pto_isa_root,
-        stage_offsets=stage_offsets,
     )
     binding.resident_inputs = incoming
     binding.layer_contract = dict(

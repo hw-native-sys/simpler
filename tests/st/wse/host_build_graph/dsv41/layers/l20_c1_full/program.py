@@ -32,6 +32,7 @@ from ..retirement import deployment
 from .kernels.orchestration import deploy as planner
 from .kernels.orchestration.deploy import MIB
 
+ORCHESTRATION = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
 __all__ = ["build", "deploy", "resident_outputs"]
 
 
@@ -69,19 +70,25 @@ def build(
     return programs
 
 
-def _publish(binding, prepared, inputs):
+def _publish(binding, prepared, inputs, *, shared=False, source=None):
     cache, scan = prepared.cache, prepared.scan
     if cache is not None:
         cache_producers.publish_static(cache)
     attention.publish_pool(prepared.attention)
     if cache is not None:
         publication = Publication(binding, scan, cache.main_cache, cache.index_cache, inputs["options"]["index_start"])
-        publication.stack.callback(cache.sources.stack.pop_all().close)
+        if not shared:
+            publication.stack.callback(cache.sources.stack.pop_all().close)
+            publication.stack.callback(prepared.destinations.pop_all().close)
         return publication
     for image, _ in scan.images:
         image.retire_with(binding.batch)
+    if source is not None:
+        return Selection(binding, scan, source=source)
     if scan.candidate_publication is not None:
-        return Selection(binding, scan)
+        selection = Selection(binding, scan)
+        selection.stack.callback(prepared.destinations.pop_all().close)
+        return selection
     return None
 
 
@@ -125,7 +132,12 @@ def run_indexed(binding, inputs, source, prepare, **kwargs):
         binding.batch = batch
         prepared = binding.indexed = prepare(binding, inputs, **kwargs)
         handle = register_layer(binding, prepared.tasks, source, children=binding.built["children"])
-    publication = _publish(binding, prepared, inputs)
+    execute_indexed(binding, inputs, handle)
+
+
+def execute_indexed(binding, inputs, handle, *, shared=False, source=None):
+    prepared = binding.indexed
+    publication = _publish(binding, prepared, inputs, shared=shared, source=source)
     scan = prepared.scan
     with publication.held.writer(scan.fixed_writes) if publication else nullcontext() as permit:
         _submit(binding, prepared, handle, permit)
@@ -148,9 +160,6 @@ def deploy(  # noqa: PLR0913
     config=None,
     stage_placements=None,
     pto_isa_root=None,
-    stage_offsets=None,
-    cache_offsets=None,
-    main_page_offset=None,
 ):
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
     binding = create_binding(
@@ -162,8 +171,20 @@ def deploy(  # noqa: PLR0913
         global_offset=global_offset,
         config=config,
         pto_isa_root=pto_isa_root,
-        stage_offsets=stage_offsets,
     )
+    offset = prepare_contract(binding, inputs)
+    with deployment(binding):
+        run_indexed(
+            binding,
+            inputs,
+            ORCHESTRATION,
+            planner.prepare,
+            pool_offset=offset,
+        )
+        return binding
+
+
+def prepare_contract(binding, inputs):
     opts = inputs["options"]
     history_basis = opts.get("index_history_basis")
     if len(inputs["index"]["history"][-2]) or history_basis is not None:
@@ -175,37 +196,12 @@ def deploy(  # noqa: PLR0913
         task_traffic_peer_bytes=True,
         max_steps=inputs["options"].get("step_budget", 2_000_000_000),
     )
-    selected_cache_offsets = {name: binding.offset(name, default) for name, default in planner.CACHE_OFFSETS.items()}
-    if cache_offsets is not None:
-        if set(cache_offsets) != set(planner.CACHE_OFFSETS):
-            raise ValueError("cache offsets must retain every original index-cache field")
-        selected_cache_offsets.update(cache_offsets)
-    selected_page_offset = (
-        binding.offset("main_pages", 70 * MIB + 8192) if main_page_offset is None else main_page_offset
-    )
-    if any(
-        type(value) is not int or value < 0 or value % 512
-        for value in (*selected_cache_offsets.values(), selected_page_offset)
-    ):
-        raise ValueError("cache bases must be nonnegative 512-byte SRAM offsets")
-    with deployment(binding):
-        offset = inputs["attention"].get("pool_offset")
-        if offset is None:
-            offset = binding.next_global_offset
-        if type(offset) is not int or offset < 0 or offset % 64:
-            raise ValueError("L20 pool_offset must be a nonnegative GM byte offset aligned to 64")
-        offsets = dict(selected_cache_offsets, main_pages=selected_page_offset)
-        sources = planner.Caches(binding, inputs, offsets, offset)
-        run_indexed(
-            binding,
-            inputs,
-            Path(__file__).parent / "kernels/orchestration/orchestration.cpp",
-            planner.prepare,
-            sources=sources,
-            offsets=offsets,
-            pool_offset=offset,
-        )
-        return binding
+    offset = inputs["attention"].get("pool_offset")
+    if offset is None:
+        offset = binding.next_global_offset
+    if type(offset) is not int or offset < 0 or offset % 64:
+        raise ValueError("L20 pool_offset must be a nonnegative GM byte offset aligned to 64")
+    return offset
 
 
 def resident_outputs(binding):

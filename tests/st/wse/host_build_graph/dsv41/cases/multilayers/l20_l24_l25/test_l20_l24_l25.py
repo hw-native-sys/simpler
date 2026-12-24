@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import measure_owner
-from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import context_1k
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.runner import (
     run_with_worker,
     selection_source,
@@ -29,6 +29,8 @@ from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.layers.l20_c1_full import program as l20
 from tests.st.wse.host_build_graph.dsv41.layers.l24_c1_reindex import program as l24
 from tests.st.wse.host_build_graph.dsv41.layers.l25_c1_reuse import program as l25
+from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25 import program
+from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25.kernels.orchestration import layout
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [
@@ -69,14 +71,21 @@ def check_history(inputs, expected):
 def check_misbound_source(chain):
     worker = chain.worker
     peer = selection_source(worker, chain.layers[24].stages["reindex"].arenas[0, 1])
-    saved = read(worker, peer, "<u8", (1,)).tobytes()
-    wrong = chain.layers[20].outputs["selection_fa"][0, 0, 0]
-    try:
-        upload(worker, peer.address, int(wrong.address.base).to_bytes(8, "little"))
-        with pytest.raises(AssertionError, match="wrong L24 selection source"):
-            verify_selection(chain, 0, 1)
-    finally:
-        upload(worker, peer.address, saved)
+    key = (0, 0, 0)
+    earlier = chain.layers[20].outputs["selection_fa"]
+    latest = chain.layers[24].outputs["selection_fa"]
+    # The shared batch keeps the real directory immutable through the final read.
+    with pytest.raises(ValueError, match="overlaps retained"):
+        upload(worker, peer.address, int(earlier[key].address.base).to_bytes(8, "little"))
+    # Reverse the expected producer labels while reading the original device pointer.
+    first, second = earlier[key], latest[key]
+    with (
+        patch.dict(earlier, {key: second}),
+        patch.dict(latest, {key: first}),
+        pytest.raises(AssertionError, match="wrong L24 selection source"),
+    ):
+        verify_selection(chain, 0, 1)
+    verify_selection(chain, 0, 1)
 
 
 def _check_release(chain):
@@ -253,3 +262,19 @@ def test_remapped_multilayer_outputs(request, wse_layer_worker, st_device_ids):
             for stage in ("gate", "ffn"):
                 owners = stages[stage]["owners"]
                 assert tuple(owner % 30 for owner in owners if owner // 30 == child) == rows[stage][child]
+
+
+def test_rejected_sram_plan_releases_chain(wse_layer_worker, st_device_ids, tmp_path):
+    worker = wse_layer_worker
+    initial = set(worker._fixed_allocations)
+    inputs = context_1k.make_inputs("l20_l24_l25")
+    _, remote = context_1k.evaluate_chain(inputs)
+    inputs = {i: replace(sample, remote_expert_outputs=remote[i]) for i, sample in inputs.items()}
+    built = program.build(build_dir=tmp_path)
+    with (
+        patch.object(layout, "CODE_OFFSET", 0),
+        patch.object(worker, "submit", side_effect=AssertionError("invalid SRAM plan reached launch")),
+        pytest.raises(ValueError, match="exceeds the application boundary"),
+    ):
+        program.deploy(worker, inputs, built=built, build_dir=tmp_path, device_ids=st_device_ids)
+    assert set(worker._fixed_allocations) == initial

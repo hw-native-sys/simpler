@@ -24,6 +24,7 @@ from ..l2_c2_full.kernels.orchestration.publication import borrow_selection
 from ..retirement import deployment
 from .kernels.orchestration import deploy as planner
 
+ORCHESTRATION = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
 __all__ = ["build", "deploy"]
 
 
@@ -76,9 +77,17 @@ def execute_reuse(binding, inputs, sources, *, observe_dispatch=False):
     with SramBinding(worker) as batch:
         binding.batch = batch
         tasks = planner.prepare(binding, inputs, sources)
-        handle = register_layer(binding, tasks, Path(__file__).parent / "kernels/orchestration/orchestration.cpp")
+        handle = register_layer(binding, tasks, ORCHESTRATION)
+    submit_reuse(binding, tasks, handle, observe_dispatch=observe_dispatch)
+
+
+def submit_reuse(binding, tasks, handle, *, observe_dispatch=False):
+    batch = binding.batch
     fa = binding.stages["attention"]
-    attention.publish_pool(fa)
+    if "source" in fa:
+        attention.publish_pool(fa)
+    else:
+        fa.validate()
     binding.bindings.require_live(batch, tasks)
     config = binding.config_for("layer")
 

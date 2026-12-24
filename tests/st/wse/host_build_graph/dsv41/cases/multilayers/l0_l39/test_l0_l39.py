@@ -274,7 +274,7 @@ def test_backbone(wse_layer_worker, st_device_ids):
             workers=group.call_args.kwargs["workers"],
             elapsed=monotonic() - start,
             sram_bound=max(model.peak_bytes.values()),
-            fixed_and_runtime=(160 << 20) - model.cursor,
+            fixed_and_runtime=(160 << 20) - model.application_bytes,
             **audit_sram(model, L25_CONFIG),
         )
         (root / "summary.json").write_text(json.dumps(summary) + "\n")

@@ -133,6 +133,8 @@ def verify_selection(binding, token, stripe):
 def verify_resident(binding, inputs):
     """Check the exact views wired between the three native programs."""
     l20, l24, l25 = (binding.layers[layer] for layer in (20, 24, 25))
+    assert l20.batch is l24.batch is l25.batch
+    assert len(binding.runs) == 3 and all(run.finalized for run in binding.runs)
     for number, layer in binding.layers.items():
         verify_combine(layer, inputs[number].remote_expert_outputs, layer.actual_roots)
     for source, target in ((l20, l24), (l24, l25)):

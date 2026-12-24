@@ -13,7 +13,7 @@ import json
 
 
 def _usage(ranges, capacity, reserve):
-    """Charge whole aligned allocations and the actual fixed objects, including unused header tails."""
+    """Charge whole aligned allocations, including unused header tails."""
     end = used = 0
     for start, size, name in sorted([*ranges, (capacity - reserve, reserve, "runtime")]):
         assert start >= end and size > 0, (name, start, size, end)
@@ -23,7 +23,7 @@ def _usage(ranges, capacity, reserve):
     return used
 
 
-def _fixed(model):
+def _resident(model):
     for cache in model.caches.values():
         main, index = cache.main_cache, cache.index_cache
         split, combined = index["split_table"].size, index["combined_table"].size
@@ -93,11 +93,13 @@ def audit_sram(model, config):
                 _, origin, start, size = model.worker._fixed_allocations[view.address.identity]
                 assert origin == key and start <= view.offset <= start + size - view.nbytes
                 slices[key].append((view.offset, view.nbytes, name))
+    for name, ep, size in _resident(model):
+        window = model.windows[ep.child * 30 + ep.core]
+        frame, origin, _, _ = model.worker._fixed_allocations[ep.address.identity]
+        assert origin == window.identity and ep.nbytes == size, name
+        assert frame.base == ep.address.base and frame.nbytes == size, name
+        slices[origin].append((ep.address.base - window.base, size, name))
     for ranges in slices.values():
         _usage(ranges, capacity, reserve)
-    for name, ep, size in _fixed(model):
-        window = model.windows[ep.child * 30 + ep.core]
-        assert ep.nbytes == size and ep.address.identity == window.identity, name
-        spans[window.identity].append((ep.address.base - window.base, size, name))
     used = [_usage(spans[w.identity], capacity, reserve) for w in model.windows]
     return dict(cores=used, peak_bytes=max(used), min_free_bytes=capacity - max(used), reserve_bytes=reserve)

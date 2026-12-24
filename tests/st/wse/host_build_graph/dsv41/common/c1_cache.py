@@ -28,6 +28,34 @@ INDEX_LAYOUTS = {
 }
 
 
+def _cache_sizes(inputs):
+    sp, cp = inputs["index"]["history"][:2]
+    sparse = inputs["attention"]
+    return dict(
+        split_k=128 * len(sp) * 64,
+        split_s=128 * len(sp) * 4,
+        combined_k=16 * len(cp) * 544,
+        main_pages=np.asarray(sparse["table"]).size * 4,
+        split_pages=len(sp) * 4,
+        combined_pages=len(cp) * 4,
+    )
+
+
+def allocate_cache(worker, inputs, memory, main, index, reader, stack):
+    """Keep each bounded SRAM allocation with the reader that owns its lifetime."""
+    fields = {}
+    for name, size in _cache_sizes(inputs).items():
+        pages = name == "main_pages"
+        cores = tuple(range(8 // inputs["options"]["index_ratio"] if pages else 8))
+        addresses = memory.alloc_local(cores, shape=(size,), dtype=DataType.UINT8)
+        (reader if pages else stack).callback(memory.free_local, addresses)
+        storage.allocated(worker, addresses)
+        fields[name] = dict(zip(cores, addresses, strict=True))
+        target = main if pages else index
+        target.extend(storage.region(name, address, size) for address in addresses)
+    return fields
+
+
 def _page_table(table, slots):
     table = np.asarray(table)
     if (
@@ -149,9 +177,12 @@ def _resident(worker, memories, device_ids, owners, offset, axes, data, *, copie
     dtype = "u32" if values.dtype == np.dtype("<u4") else "u8"
     native = DataType.UINT32 if dtype == "u32" else DataType.UINT8
     placement = _cache_placement(memories, device_ids, owners, owner_placement)
-    addresses = {
-        owner: memories[placement[owner][0]].get_base_addr(coreid=placement[owner][1]) + offset for owner in owners
-    }
+    if isinstance(offset, dict):
+        addresses = {owner: offset[owner] for owner in owners}
+    else:
+        addresses = {
+            owner: memories[placement[owner][0]].get_base_addr(coreid=placement[owner][1]) + offset for owner in owners
+        }
     payload = values.tobytes()
     pending = {}
     for rank, address in addresses.items():

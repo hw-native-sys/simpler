@@ -20,8 +20,9 @@ from ...operators.hc_ffn.kernels.orchestration import layout as L
 from ..common.locality import Access, SramLedger, Transfer, check_physical, physical_counts
 
 
-def audit(binding, calls, records=None):
-    ledger = SramLedger(binding["worker"])
+def audit(binding, calls, records=None, *, ledger=None):
+    if ledger is None:
+        ledger = SramLedger(binding["worker"])
     accesses, traffic = [], Counter()
     devices = binding["device_ids"]
     assert len(calls) == 4

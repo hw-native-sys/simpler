@@ -7,39 +7,32 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Disjoint resident destinations, separate from the allocator's ordinary low addresses."""
-
-from .....common.topology import FA_GROUPS
-from .....layers.l2_c2_full.kernels.orchestration.deploy import _cache_sizes
-from .....operators.retrieval.kernels.orchestration.layout import HEADER
+"""Record actual SRAM endpoints retained across the C1 layers."""
 
 CODE_OFFSET = 0x6000000
 STACK_OFFSET = 0x6200000
 STACK_BYTES = 0x10000
-ALIGNMENT = 512
 CONTEXT = 1024
 PAGES = CONTEXT // 128
 
 
-def allocate(inputs):
-    """Reserve only the cache, candidate and selection sites used after a layer returns."""
-    cursor, offsets, ledger = 64 << 20, {20: {}, 24: {}, 25: {}}, []
-    cache = tuple(range(8))
-    attention = tuple(owner for group in FA_GROUPS for owner in group)
-
-    def reserve(layer, name, size, owners, *, displacement=0):
-        nonlocal cursor
-        offsets[layer][name] = cursor
-        start = cursor + displacement
-        end = start + size
-        ledger.append(dict(layer=layer, stage=name, offset=start, nbytes=size, end=end, owners=owners))
-        cursor = (end + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
-
-    for name, nbytes in _cache_sizes(inputs).items():
-        reserve(20, name, nbytes, cache)
-    reserve(20, "cand_pool", 2049 * 4, tuple(range(120)))
+def resident_ledger(binding):
+    """Use physical owner positions, including different offsets on different Cores."""
+    memories = [binding.worker.device_memory(worker_id=i) for i in range(len(binding.device_ids))]
+    outputs = binding.layers[20].outputs
+    fields = [(20, "main_pages", outputs["main_cache"]["pages"]["endpoints"])]
+    for name in ("split_k", "split_s", "combined_k", "split_pages", "combined_pages"):
+        fields.append((20, name, outputs["index_cache"][name]["endpoints"]))
+    fields.append((20, "cand_pool", outputs["cand_pool"]))
     for layer in (20, 24):
-        reserve(layer, "retrieve", 513 * 4, attention, displacement=HEADER)
-    if cursor > CODE_OFFSET:
-        raise ValueError("resident multi-layer data exceeds the original application code boundary")
-    return offsets, tuple(ledger), cursor
+        fields.append((layer, "retrieve", binding.layers[layer].outputs["selection_fa"]))
+    for layer, name, endpoints in fields:
+        for ep in endpoints.values():
+            window = memories[ep.child].get_base_addr(coreid=ep.core)
+            start = ep.address.base - window.base
+            end = start + ep.nbytes
+            if start < 0 or end > min(window.nbytes, CODE_OFFSET):
+                raise ValueError("resident multi-layer data exceeds the application boundary")
+            yield dict(
+                layer=layer, stage=name, offset=start, nbytes=ep.nbytes, end=end, owners=(ep.child * 30 + ep.core,)
+            )

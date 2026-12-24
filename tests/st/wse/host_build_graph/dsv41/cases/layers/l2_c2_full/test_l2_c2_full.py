@@ -17,7 +17,7 @@ import pytest
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full.application import (
     cases,
 )
-from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full.runner import run_case, run_rebind
+from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full.runner import run_case, run_pair, run_rebind
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [
@@ -71,12 +71,16 @@ def test_scan_attention_replay_and_rebind(request, tmp_path, st_device_ids):
 
 
 def test_l2_selection_resident_l3(request, tmp_path, st_device_ids):
+    run_pair(tmp_path / "resident", st_device_ids, requested_chip_level(request))
+
+
+def test_l2_cross_batch_selection_lease(request, tmp_path, st_device_ids):
     run_case(
         "l2_c2_full",
         tmp_path / "resident",
         chip_level=requested_chip_level(request),
         device_ids=st_device_ids,
-        resident=True,
+        cross_batch=True,
     )
 
 

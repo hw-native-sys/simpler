@@ -80,7 +80,9 @@ def reject_replay_writes(binding, prepared):
         initial=data,
         **options,
     )
-    placement[7] = (0, 0)
+    window = worker.device_memory(worker_id=0).get_base_addr(coreid=0)
+    base = window.base
+    offsets_at_owner = {name: cache[name]["addresses"][0].base - base for name in safe}
     with patch.object(worker, "copy_to", side_effect=AssertionError("overlapping writer reached H2D")):
         for field, raw in data.items():
             changed = raw.copy()
@@ -92,22 +94,14 @@ def reject_replay_writes(binding, prepared):
                     cache["combined_table"],
                     owners=(0,),
                     owner_placement={0: (0, 0)},
-                    offsets=application.program.edge.CACHE_OFFSETS,
+                    offsets=offsets_at_owner,
                     initial={**data, field: changed},
                     device_ids=binding.device_ids,
                 )
-        for name in safe:
-            offsets = dict(safe, **{name: application.program.edge.CACHE_OFFSETS[name]})
+        # Probe each exact root alias independently of allocations on other Cores.
+        for name, offset in offsets_at_owner.items():
             with pytest.raises(ValueError, match=f"overlaps retained {name}"):
-                bind_index_cache(
-                    worker,
-                    cache["split_table"],
-                    cache["combined_table"],
-                    owner_placement=placement,
-                    offsets=offsets,
-                    initial=data,
-                    **options,
-                )
+                upload(worker, window + offset, b"\x01")
         for address in sites:
             with pytest.raises(ValueError, match="overlaps retained"):
                 upload(worker, address, b"\x01")

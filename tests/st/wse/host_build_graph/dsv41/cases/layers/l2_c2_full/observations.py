@@ -647,6 +647,21 @@ def _frame_roles(binding, origins, frames):
             if start < high and low < end:
                 assert low <= start < end <= high, (role, site, start, end, owner)
                 roles[owner].add(role)
+    # Indirect cache replicas are published through the layer outputs. They do not
+    # all appear as direct tensor arguments in the root task.
+    for cache, names in (
+        (binding.outputs["main_cache"], ("pages",)),
+        (binding.outputs["index_cache"], ("split_k", "split_s", "combined_k", "split_pages", "combined_pages")),
+    ):
+        for name in names:
+            field = cache[name]
+            field["image"].verify(binding.worker, binding.device_ids, field)
+            for ep in field["endpoints"].values():
+                owner = repr(ep.address.identity)
+                window = binding.worker.device_memory(worker_id=ep.child).get_base_addr(coreid=ep.core)
+                start = ep.address.base - window.base
+                assert frames[owner][:3] == (f"{ep.device_id}/{ep.core}", start, start + ep.nbytes)
+                roles[owner].add(name)
     return roles
 
 

@@ -23,9 +23,10 @@ def _field(address, start, size, dtype, shape, strides):
     return replace(address, offset=address.offset + start, nbytes=size, dtype=dtype.value, shape=shape, strides=strides)
 
 
-def audit(binding, calls, records=None):
+def audit(binding, calls, records=None, *, ledger=None):
     """Check local pack loads/stores and the separate shared transfers for all heads."""
-    ledger = SramLedger(binding["worker"])
+    if ledger is None:
+        ledger = SramLedger(binding["worker"])
     for source in binding["attention"]:
         ledger.include_borrowed(binding["worker"], source.tensor, source.span)
     accesses, traffic = [], Counter()

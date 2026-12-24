@@ -103,7 +103,16 @@ def _compile(binding):
 def _prepare(binding, inputs, sources, placement):
     batch = binding.batch
     front = prepare_front(binding, dict(inputs, compensated_wq_b=True), scan_plan=placement)
-    _validate_attention_residual(binding, inputs, front.outputs, edge.cache_frames)
+
+    def cache_frames(binding, inputs, child, core):
+        if child == 0:
+            window = binding.worker.device_memory(worker_id=child).get_base_addr(coreid=core)
+            for name, fields in sources.fields.items():
+                if core in fields:
+                    address = fields[core]
+                    yield name, address.base - window.base, address.nbytes
+
+    _validate_attention_residual(binding, inputs, front.outputs, cache_frames)
     cache = cache_producers.prepare(
         batch,
         inputs,
@@ -111,7 +120,6 @@ def _prepare(binding, inputs, sources, placement):
         front=front,
         projection=index_projection(inputs),
         sources=sources,
-        cache_offsets={k: binding.offset(k, v) for k, v in edge.CACHE_OFFSETS.items()},
         pool_offset=edge.pool_offset(inputs),
         groups=(3, 0),
     )
@@ -216,15 +224,32 @@ class Replay:
         self.prepared.finish(self.binding)
 
 
+def admit_pool(binding, inputs):
+    memories = require_die(binding.worker, binding.device_ids)
+    region = edge.pool_region(binding, inputs, memories)
+    fixed_global_regions.preflight(binding.worker, (region,), replacing=True)
+    return memories
+
+
+def plan(batch, binding, inputs, placement, memories):
+    binding.batch = batch
+    sources = edge.reserve_sources(binding, inputs, memories)
+    batch.callback(sources.release)
+    prepared = _prepare(binding, inputs, sources, placement)
+    registration = ExitStack()
+    batch.callback(registration.close)
+    return prepared, registration
+
+
 def _register(binding, inputs, placement):
-    worker = binding.worker
-    sources = edge.reserve_sources(binding, inputs, require_die(worker, binding.device_ids))
-    with SramBinding(worker) as batch:
-        binding.batch = batch
-        batch.callback(sources.release)
-        prepared = _prepare(binding, inputs, sources, placement)
-        registration = ExitStack()
-        batch.callback(registration.close)
+    memories = admit_pool(binding, inputs)
+    with SramBinding(binding.worker) as batch:
+        prepared, registration = plan(batch, binding, inputs, placement, memories)
+    return activate(binding, prepared, registration)
+
+
+def activate(binding, prepared, registration):
+    worker, batch = binding.worker, binding.batch
     binding.layer_program = _compile(binding)
     handle = worker.register(binding.layer_program)
     binding.calls.batch_registration(registration, handle)
@@ -233,6 +258,19 @@ def _register(binding, inputs, placement):
     cache_producers.publish_static(prepared.producer.cache)
     prepared.producer.published()
     return Replay(binding, prepared, handle)
+
+
+def plan_layout(inputs, stage_placements=None):
+    """Validate the historical index basis and resolve all Core roles before allocation."""
+    options = inputs["options"]
+    if len(inputs["index"]["history"][-2]):
+        indexer_qw.require_index_cache_basis(options.get("index_history_basis"), options)
+    if stage_placements is not None and not isinstance(stage_placements, dict):
+        raise ValueError("stage_placements must be a dictionary")
+    placements = stage_placements or {}
+    placement = edge.plan_layout(options, placements)
+    stages = {k: v for k, v in placements.items() if k not in ("scan", "q", "attention")}
+    return placement, stages, indexer_qw.index_cache_basis(options)
 
 
 @contextmanager
@@ -254,13 +292,7 @@ def prepare(
     its final outputs in session.binding for the next layer.
     """
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
-    options = inputs["options"]
-    if len(inputs["index"]["history"][-2]):
-        indexer_qw.require_index_cache_basis(options.get("index_history_basis"), options)
-    if stage_placements is not None and not isinstance(stage_placements, dict):
-        raise ValueError("stage_placements must be a dictionary")
-    placements = stage_placements or {}
-    placement = edge.plan_layout(options, placements)
+    placement, stages, basis = plan_layout(inputs, stage_placements)
     binding = create_binding(
         worker,
         built=built,
@@ -269,9 +301,9 @@ def prepare(
         global_offset=global_offset,
         config=config,
         pto_isa_root=pto_isa_root,
-        stage_placements={k: v for k, v in placements.items() if k not in ("scan", "q", "attention")},
+        stage_placements=stages,
     )
-    binding.layer_contract = dict(index_cache_basis=indexer_qw.index_cache_basis(options))
+    binding.layer_contract = dict(index_cache_basis=basis)
     with deployment(binding):
         replay = _register(binding, inputs, placement)
         yield replay

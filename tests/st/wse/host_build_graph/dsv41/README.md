@@ -188,6 +188,21 @@ across replays. Rebind changed inputs only after the prior run has retired.
 A completed unborrowed binding retires on the next successful acquisition.
 Transferred outputs remain protected through their last reader.
 
+L2 and L20 use [per-Core allocations](common/c1_cache.py) for the index
+replicas and page tables. The compressed KV data stays in the shared GM
+pool. C1 also allocates its candidate and selection headers before the
+standalone layer assigns the remaining SRAM to workspace. Each consumer
+uses the producer's actual addresses, which can differ across Cores.
+
+The [L2 and L3 pair](multilayers/l2_l3/program.py) and the
+[L20, L24 and L25 chain](multilayers/l20_l24_l25/kernels/orchestration/deploy.py)
+plan all layers in one batch before submitting the first layer. Each layer
+reserves 64 KiB per participating Core for WO Input and another 64 KiB
+per participating Core for HC FFN. Each stage has its own workspace and
+counter state. The top-level caller keeps the entire batch through readback.
+Each submission waits for the preceding layer. L3 also requires the L2
+exporter to accept all original outputs before it can run.
+
 All application writers share the [fixed-range checks](common/fixed_global_regions.py).
 An active pool claims all four home aliases. The same checks cover the
 root-window aliases of retained SRAM allocations. Plan the complete target
@@ -214,16 +229,17 @@ Standalone C2 writes its results in the allocated Scan frames.
 The application assumes exclusive use of the Worker. Uncoordinated writes
 through raw Worker APIs or foreign pointers are outside this guarantee.
 
-Use the existing [C1 publication](common/candidate_pool.py) when passing
-resident L20 outputs through L24 to L25. It owns the 120 candidate copies,
-the shared cache, the eight short-history page prefixes and L24's 80 selection
-headers. The last consumer inherits cleanup on success. A caller retaining
-a producer for retry registers
+The [C1 publication](common/candidate_pool.py) validates the L20 cache,
+120 candidate copies, page prefixes and L24's 80 selection headers.
+Within the three-layer batch, the original owners keep these allocations
+until the caller closes or replaces the batch. A standalone L24 run with
+Host candidates also releases its headers with its own batch.
+
+For a separate cross-batch handoff, the last consumer inherits cleanup.
+A caller retaining a producer for retry registers
 `stack.callback(producer.candidate_publication.release, producer)` on its
-outer `ExitStack` before handing off. A confirmed failure leaves that
-caller able to retry or abandon the handoff by closing the stack. The
-[multilayer deployment](multilayers/l20_l24_l25/kernels/orchestration/deploy.py)
-does this for each handoff. Unconfirmed reclamation requires closing the Worker.
+outer `ExitStack` before handing off. Unconfirmed reclamation requires
+closing the Worker.
 
 - In [L2 C2 Full](cases/layers/l2_c2_full/tensor-shapes.md), a single
   grouped invocation covers the MLA inputs through the FFN outputs,

@@ -160,6 +160,7 @@ def check_context(inputs):
 
 def _run(root, layer, context, standalone, devices, monkeypatch, chip_level):
     from simpler.worker import Worker  # noqa: PLC0415
+    from simpler.wse import SramBinding  # noqa: PLC0415
 
     name = NAMES[layer]
     case = _case(layer, context, standalone)
@@ -176,7 +177,25 @@ def _run(root, layer, context, standalone, devices, monkeypatch, chip_level):
             level=3, platform="wsesim", runtime="host_build_graph", device_ids=devices, num_sub_workers=0
         ) as worker:
             worker.init()
-            *_, evidence = runner.run_with_worker(worker, case, work, device_ids=devices, chip_level=chip_level)
+            baseline = set(worker._fixed_allocations)
+            binding, inputs, *_, evidence = runner.run_with_worker(
+                worker, case, work, device_ids=devices, chip_level=chip_level
+            )
+            if standalone and layer == 24:
+                headers = {ep.address.identity for ep in binding.outputs["selection_fa"].values()}
+                assert len(headers) == 80 and headers <= worker._fixed_allocations.keys()
+                with SramBinding(worker) as replacement:
+                    assert headers.isdisjoint(worker._fixed_allocations)
+                replacement.close()
+                assert set(worker._fixed_allocations) == baseline
+                if context == "short":
+                    for _ in range(2):
+                        repeat = runner.program.deploy(
+                            worker, inputs, built=binding.built, build_dir=binding.build_dir, device_ids=devices
+                        )
+                        assert len(repeat.outputs["selection_fa"]) == 80
+                        repeat.batch.close()
+                        assert set(worker._fixed_allocations) == baseline
     verify_run(root, layer, context, standalone, evidence, chip_level)
 
 
