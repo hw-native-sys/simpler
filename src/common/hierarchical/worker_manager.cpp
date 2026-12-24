@@ -1971,10 +1971,14 @@ void WorkerManager::start(
 
     std::vector<int32_t> next_level_worker_ids;
     next_level_worker_ids.reserve(next_level_entries_.size() + next_level_endpoint_entries_.size());
+    bool ids_match_indices = next_level_threads_.empty();
     auto register_next_level_worker_id = [&](int32_t worker_id) {
         if (worker_id < 0) {
             throw std::runtime_error("WorkerManager::start: NEXT_LEVEL worker must have a stable worker_id");
         }
+        // Validation follows the thread pool's order, local mailboxes first
+        // and then remote endpoints. Either source can specify arbitrary IDs.
+        if (static_cast<size_t>(worker_id) != next_level_worker_ids.size()) ids_match_indices = false;
         if (std::find(next_level_worker_ids.begin(), next_level_worker_ids.end(), worker_id) !=
             next_level_worker_ids.end()) {
             throw std::runtime_error(
@@ -2032,6 +2036,7 @@ void WorkerManager::start(
         entries.clear();
     };
     start_remote(next_level_endpoint_entries_, next_level_threads_);
+    next_level_ids_match_indices_ = ids_match_indices;
     make_sub_threads(sub_entries_, sub_threads_);
     start_remote(sub_endpoint_entries_, sub_threads_);
 }
@@ -2054,6 +2059,7 @@ void WorkerManager::stop() {
     for (auto &wt : sub_threads_)
         wt->shutdown_child();
     next_level_threads_.clear();
+    next_level_ids_match_indices_ = false;
     sub_threads_.clear();
 }
 
@@ -2121,6 +2127,10 @@ WorkerThread *WorkerManager::get_worker_by_id(WorkerType type, int32_t worker_id
         return index < sub_threads_.size() && sub_threads_[index]->worker_id() == worker_id ?
                    sub_threads_[index].get() :
                    nullptr;
+    }
+    if (next_level_ids_match_indices_) {
+        const size_t index = static_cast<size_t>(worker_id);
+        return index < next_level_threads_.size() ? next_level_threads_[index].get() : nullptr;
     }
     for (auto &wt : next_level_threads_) {
         if (wt->worker_id() == worker_id) return wt.get();

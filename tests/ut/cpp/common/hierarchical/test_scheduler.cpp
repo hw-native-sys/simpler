@@ -1579,6 +1579,37 @@ TEST(WorkerManagerTest, StartRejectsDuplicateNextLevelWorkerId) {
     EXPECT_TRUE(threw);
 }
 
+TEST(WorkerManagerTest, NextLevelLookupFollowsTheRegisteredIdsAcrossRestarts) {
+    Ring allocator;
+    allocator.init(/*heap_bytes=*/0);
+    WorkerManager manager;
+    for (int32_t id : {0, 1, 2})
+        manager.add_next_level_endpoint(std::make_unique<FakeEndpoint>(id));
+    manager.start(&allocator, [](WorkerCompletion) {}, {});
+    EXPECT_NE(manager.get_worker_by_id(WorkerType::NEXT_LEVEL, 2), nullptr);
+    EXPECT_EQ(manager.get_worker_by_id(WorkerType::NEXT_LEVEL, 3), nullptr);
+    EXPECT_EQ(manager.get_worker_by_id(WorkerType::NEXT_LEVEL, -1), nullptr);
+    manager.stop();
+    EXPECT_EQ(manager.get_worker_by_id(WorkerType::NEXT_LEVEL, 0), nullptr);
+
+    // The restarted pool has no worker 1. IDs 0 and 2 are valid indices
+    // occupied by different endpoints, and worker 9 is outside the vector.
+    for (int32_t id : {2, 0, 9})
+        manager.add_next_level_endpoint(std::make_unique<FakeEndpoint>(id));
+    manager.start(&allocator, [](WorkerCompletion) {}, {});
+
+    for (int32_t id : {0, 2, 9}) {
+        auto *worker = manager.get_worker_by_id(WorkerType::NEXT_LEVEL, id);
+        EXPECT_NE(worker, nullptr);
+        if (worker) EXPECT_EQ(worker->worker_id(), id);
+    }
+    EXPECT_EQ(manager.get_worker_by_id(WorkerType::NEXT_LEVEL, 1), nullptr);
+    EXPECT_EQ(manager.get_worker_by_id(WorkerType::NEXT_LEVEL, -1), nullptr);
+
+    manager.stop();
+    allocator.shutdown();
+}
+
 TEST(WorkerManagerTest, SchedulerOwnsProgressAcrossWorkerEndpoints) {
     Ring allocator;
     ReadyQueue ready_sub;
@@ -5612,6 +5643,15 @@ struct ReservationStallSchedulerFixture : public GroupSchedulerFixture {
         reservation_stall_sink = capture_reservation_stall;
         reservation_stall_sink_context = &stall_capture;
     }
+
+    bool wait_for_stall() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!stall_capture.report_count.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    }
 };
 
 TEST_F(ReservationStallSchedulerFixture, BudgetWaitReportsIdleQueuedTargets) {
@@ -5629,11 +5669,7 @@ TEST_F(ReservationStallSchedulerFixture, BudgetWaitReportsIdleQueuedTargets) {
         S(group).remote_sidecars.front().stage_bytes = 4;
         queued = orch.submit_next_level(C(3), TaskArgs{}, cfg, 0).task_slot;
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!stall_capture.report_count.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
-        sched.notify_ready();
-        std::this_thread::yield();
-    }
+    ASSERT_TRUE(wait_for_stall());
     EXPECT_EQ(stall_capture.report_count.load(std::memory_order_acquire), 1);
     EXPECT_EQ(stall_capture.group_slot, group);
     EXPECT_EQ(stall_capture.idle_queued_target_count, 1u);
@@ -5648,6 +5684,43 @@ TEST_F(ReservationStallSchedulerFixture, BudgetWaitReportsIdleQueuedTargets) {
     worker_a.complete();
     wait_consumed(queued);
     wait_consumed(holder);
+}
+
+TEST_F(ReservationStallSchedulerFixture, BlockedGroupPairsIdleTargetsWithTheirFifoHeadsInMemberOrder) {
+    const auto holder = orch.submit_next_level(C(1), TaskArgs{}, cfg, 1);
+    worker_b.wait_running();
+    ASSERT_TRUE(worker_b.is_running.load());
+
+    TaskSlot group, first_a, first_c, queued_b, second_c;
+    {
+        // The scheduler must see all three queues on its first blocked pass.
+        std::scoped_lock lock(sched.loop_mutex());
+        group = orch.submit_next_level_group(C(2), {TaskArgs{}, TaskArgs{}, TaskArgs{}}, cfg, {2, 1, 0}).task_slot;
+        first_a = orch.submit_next_level(C(3), TaskArgs{}, cfg, 0).task_slot;
+        queued_b = orch.submit_next_level(C(4), TaskArgs{}, cfg, 1).task_slot;
+        first_c = orch.submit_next_level(C(5), TaskArgs{}, cfg, 2).task_slot;
+        second_c = orch.submit_next_level(C(6), TaskArgs{}, cfg, 2).task_slot;
+    }
+
+    ASSERT_TRUE(wait_for_stall());
+    EXPECT_EQ(stall_capture.group_slot, group);
+    ASSERT_EQ(stall_capture.busy_target_count, 1u);
+    EXPECT_EQ(stall_capture.busy_target_worker_ids[0], 1);
+    // Worker 1 also has queued work. Its head must be absent, and the
+    // other two heads must follow the group order rather than enqueue order.
+    ASSERT_EQ(stall_capture.idle_queued_target_count, 2u);
+    EXPECT_EQ(stall_capture.idle_queued_target_worker_ids[0], 2);
+    EXPECT_EQ(stall_capture.idle_queued_single_head_slots[0], first_c);
+    EXPECT_EQ(stall_capture.idle_queued_target_worker_ids[1], 0);
+    EXPECT_EQ(stall_capture.idle_queued_single_head_slots[1], first_a);
+    EXPECT_EQ(worker_a.dispatched_count(), 0);
+    EXPECT_EQ(worker_c.dispatched_count(), 0);
+
+    worker_a.drain();
+    worker_b.drain();
+    worker_c.drain();
+    for (TaskSlot slot : {holder.task_slot, group, first_a, queued_b, first_c, second_c})
+        wait_consumed(slot);
 }
 
 TEST_F(ReservationStallSchedulerFixture, ReportsStructuralStallOncePerEpisode) {

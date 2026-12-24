@@ -844,7 +844,6 @@ Scheduler::dispatch_next_level_group(const std::optional<RunId> &run_snapshot, b
         std::vector<WorkerThread *> workers;
         workers.reserve(static_cast<size_t>(group_size));
         result.reserved_worker_ids.reserve(static_cast<size_t>(group_size));
-        bool all_workers_idle = true;
         for (int32_t i = 0; i < group_size; ++i) {
             const int32_t worker_id = s.target_worker_id(i);
             WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
@@ -870,20 +869,17 @@ Scheduler::dispatch_next_level_group(const std::optional<RunId> &run_snapshot, b
             // idle would claim the whole group and fail the member that found
             // no transport.
             const bool worker_idle = worker->can_dispatch();
-            if (!worker_idle) {
-                all_workers_idle = false;
-                result.busy_target_worker_ids.push_back(worker_id);
-            }
-            workers.push_back(worker);
+            if (!worker_idle) result.busy_target_worker_ids.push_back(worker_id);
+            workers.push_back(worker_idle ? worker : nullptr);
         }
         const auto bytes = s.remote_sidecar_for(0).stage_bytes;
-        if (!all_workers_idle || stage_budget_busy(bytes)) {
+        if (!result.busy_target_worker_ids.empty() || stage_budget_busy(bytes)) {
+            // Busy members keep their place in the group. Reuse the admission
+            // result without a second search or another endpoint query.
             for (size_t i = 0; i < workers.size(); ++i) {
+                if (!workers[i]) continue;
                 TaskSlot single_head = INVALID_SLOT;
                 const int32_t worker_id = s.target_worker_id(static_cast<int32_t>(i));
-                if (std::find(result.busy_target_worker_ids.begin(), result.busy_target_worker_ids.end(), worker_id) !=
-                    result.busy_target_worker_ids.end())
-                    continue;
                 const bool has_queued_single =
                     run_snapshot ?
                         cfg_.ready_next_level_queues->try_front_single(worker_id, *run_snapshot, single_head) :
@@ -895,6 +891,7 @@ Scheduler::dispatch_next_level_group(const std::optional<RunId> &run_snapshot, b
             return result;
         }
 
+        // All members passed admission, so every worker pointer is populated.
         // The head was observed before the worker checks above, so a run
         // cancelling in that window can consume the slot and erase its whole
         // partition. That is legal, and throwing here would end the process:

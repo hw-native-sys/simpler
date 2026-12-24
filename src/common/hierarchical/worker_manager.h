@@ -1351,4 +1351,8 @@ private:
 
     std::vector<std::unique_ptr<WorkerThread>> next_level_threads_;
     std::vector<std::unique_ptr<WorkerThread>> sub_threads_;
+
+    // Registration order is fixed while the scheduler and control callers
+    // share this pool. Only a zero-based ID sequence permits direct lookup.
+    bool next_level_ids_match_indices_{false};
 };
