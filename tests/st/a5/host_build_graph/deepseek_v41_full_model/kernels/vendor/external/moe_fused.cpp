@@ -1205,13 +1205,17 @@ __aicore__ __forceinline__ void wait_until(const pred_t& pred, const print_timeo
 }
 
 __aicore__ inline void print_local_timeout(uint32_t rank_idx) {
+#if !defined(ASCENDC_DUMP) || ASCENDC_DUMP != 0
     __asc_aicore::printf("MegaMoE local wait timeout: rank=%u core=%u\n", rank_idx, static_cast<uint32_t>(block_idx));
+#endif
 }
 
 __aicore__ inline void print_peer_timeout(uint32_t rank_idx, uint32_t aiv_idx, uint32_t peer_idx,
                                          uint64_t prefix, bool wait_done) {
+#if !defined(ASCENDC_DUMP) || ASCENDC_DUMP != 0
     __asc_aicore::printf("MegaMoE peer wait timeout: rank=%u aiv=%u peer=%u prefix=0x%llx wait_done=%u\n",
                         rank_idx, aiv_idx, peer_idx, static_cast<unsigned long long>(prefix), static_cast<uint32_t>(wait_done));
+#endif
 }
 
 template <uint32_t kGridSyncIdx>
@@ -1270,8 +1274,10 @@ __aicore__ __forceinline__ void rank_barrier(__gm__ uint8_t* buffer, const layou
         asc_sync_data_barrier(DSB_DDR);
 
         wait_until([&]() __aicore__ { return asc_load_dev(signal_ptr) == target; }, [&]() __aicore__ {
+#if !defined(ASCENDC_DUMP) || ASCENDC_DUMP != 0
             __asc_aicore::printf("MegaMoE rank barrier timeout: rank=%u barrier=%u epoch=%llu signal=%d target=%d\n",
                    rank_idx, kBarrierIdx, static_cast<unsigned long long>(epoch), asc_load_dev(signal_ptr), target);
+#endif
         });
     }
     asc_sync_pipe(PIPE_ALL);
@@ -1489,8 +1495,10 @@ __aicore__ __forceinline__ uint32_t wait_dispatch_metadata(__gm__ uint8_t* buffe
         wait_until([&]() __aicore__ {
             return ((count = asc_load_dev(count_ptr)) & ~layout::kCountValueMask) == config.num_ranks * layout::kCountArrivalBit;
         }, [&]() __aicore__ {
+#if !defined(ASCENDC_DUMP) || ASCENDC_DUMP != 0
             __asc_aicore::printf("MegaMoE metadata count timeout: rank=%u local_expert=%u arrivals=%u expected=%u\n",
                    rank_idx, expert_idx, count / layout::kCountArrivalBit, config.num_ranks);
+#endif
         });
         count &= layout::kCountValueMask;
         // Accumulate received routes before padding; shared experts are excluded

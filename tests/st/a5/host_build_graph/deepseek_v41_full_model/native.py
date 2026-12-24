@@ -113,6 +113,8 @@ def _compile_incore(compiler, kernel, includes):
     assert toolchain is not None
     helpers = kernel.get("vpto_sources", ())
     flags = toolchain.get_compile_flags(core_type=kernel["core_type"])
+    # Full debug information can crash BiSheng with optimized A5 kernels.
+    flags = ["-gline-tables-only" if flag == "-g" else flag for flag in flags]
     if kernel.get("external"):
         flags = [*flags, "-DASCENDC_DUMP=0", "-fdata-sections", "-ffunction-sections"]
     with TemporaryDirectory(prefix="dsv41-incore-") as path:
