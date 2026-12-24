@@ -11,14 +11,16 @@
 #include "orchestration_api.h"
 extern "C" {
 __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return OrchestrationConfig{.expected_arg_count = 5};
+    return OrchestrationConfig{.expected_arg_count = 6};
 }
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     CoreTaskArgs task;
     task.launch_spec.set_may_defer(true);
     task.add_input(args.tensor(0).ref());
     task.add_inout(args.tensor(1).ref());
-    task.add_scalar(args.scalar<uint64_t>(0), args.scalar<int64_t>(1), args.scalar<int64_t>(2));
+    task.add_scalar(
+        args.scalar<uint64_t>(0), args.scalar<int64_t>(1), args.scalar<uint64_t>(2), args.scalar<uint64_t>(3)
+    );
     (void)rt_submit_aiv_task(0, task);
 }
 }

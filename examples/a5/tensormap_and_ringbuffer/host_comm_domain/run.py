@@ -37,7 +37,8 @@ PREFIX_BYTES = 256
 
 def _table(rank, generation, *, device=False):
     values = np.arange(ROWS * WIDTH, dtype=np.float32).reshape(ROWS, WIDTH)
-    return values + rank * 10000 + generation * 100000 + (500000 if device else 0)
+    offset = rank * 10000 + generation * 100000 + (500000 if device else 0)
+    return values + np.float32(offset)
 
 
 def _specs(*, outputs=False, depth=1):
@@ -126,6 +127,8 @@ def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime):
             initialized.append(domain.domain_id)
 
         def submit(orch, _args, config, *, sources=("host", "device"), slot=0):
+            if runtime == "host_build_graph":
+                config.outer_calendar_hash = aiv_blocks
             for source in sources:
                 domain = _allocate(orch, source, initializer=initialize_host if source == "host" else None, depth=depth)
                 previous = domains.get(source)

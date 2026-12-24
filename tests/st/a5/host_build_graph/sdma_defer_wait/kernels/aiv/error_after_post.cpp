@@ -12,6 +12,7 @@
 #include <pto/pto-inst.hpp>
 
 #include "backend/sdma/sdma_completion_kernel.h"
+#include "device_gate.h"
 #include "platform_comm/comm_context.h"
 #include "tensor.h"
 
@@ -40,12 +41,25 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     Scratch scratch;
     pto::TASSIGN(scratch, 0);
     auto *workspace = reinterpret_cast<__gm__ uint8_t *>(comm_workspace<CommWorkspaceKind::SDMA>(*comm).addr);
+    if (!wait_device_gate(static_cast<uint64_t>(args[5]))) {
+        pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+        return;
+    }
     const bool submitted = send_request_entry(ctx, SdmaTget(target, source, scratch, workspace));
     if (!submitted || ctx.completion_count == nullptr || *ctx.completion_count == 0) {
         pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
         return;
     }
     if (args[4] != 0) {
+        if (!wait_device_gate(static_cast<uint64_t>(args[4]))) {
+            pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+            return;
+        }
+        // The Host observes 1 while the rank is waiting and 2 at the injection point.
+        auto *ready = reinterpret_cast<__gm__ DeviceGateWord *>(args[4]);
+        ready->value = 2;
+        dcci(ready, cache_line_t::SINGLE_CACHE_LINE, dcci_dst_t::CACHELINE_OUT);
+        dsb(static_cast<mem_dsb_t>(0));
         // An accepted request already owns at least one condition slot.
         (void)pto2::resident::reserve_conditions(ctx.resident, ctx.completion_capacity);
     }
