@@ -18,6 +18,7 @@
 // Included for the two ops declarations below. The pool itself takes the context
 // only as an opaque owner token, so nothing here dereferences it.
 #include "host_build_graph/runtime_core.h"
+#include "utils/retained_temp_transfer.h"
 
 namespace {
 struct RecorderLifetime {
@@ -87,6 +88,7 @@ extern "C" void simpler_runtime_release_host_services() noexcept {
     // Jobs can still use graph_record_wait_impl while draining, so the lifetime
     // mutex must not be held while waiting for their closures to be destroyed.
     if (pool) pool->shutdown();
+    simpler::host_transfer::shutdown_transfer_copy_pool();
     {
         std::scoped_lock lock(lifetime.mutex);
         lifetime.pool.reset();

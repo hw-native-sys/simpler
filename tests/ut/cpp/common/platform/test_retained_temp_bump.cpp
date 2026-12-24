@@ -16,16 +16,27 @@
 
 #include <gtest/gtest.h>
 
+#if defined(__linux__)
+#include <dirent.h>
+#endif
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
+#include <fstream>
 #include <future>
+#include <limits>
+#include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -1187,4 +1198,472 @@ TEST(RetainedTempTransferTest, AbsentOrFailingPinnedStagingFallsBackDirectWithou
         EXPECT_EQ(inout1, inout1_dev);
         EXPECT_EQ(out2, out2_dev);
     }
+}
+
+TEST(RetainedTempTransferTest, ParallelH2dPackExactParityAndGapZeroingAcrossThresholds) {
+    auto run_case = [](const std::vector<size_t> &sizes, uint8_t seed_base) {
+        TransferFixture fx;
+        HostApi api = fx.api();
+
+        std::vector<std::vector<uint8_t>> bufs;
+        std::vector<simpler::host_transfer::StagedTempArg> args;
+        bufs.reserve(sizes.size());
+        args.reserve(sizes.size());
+        size_t required = 0;
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            bufs.push_back(make_pattern(sizes[i], static_cast<uint8_t>(seed_base + i * 7u)));
+            const bool is_inout = (i % 3u) == 1u;
+            args.push_back({static_cast<int>(i), bufs.back().data(), nullptr, sizes[i], true, is_inout});
+            required += RetainedTempBump::align_up(sizes[i]);
+        }
+
+        // Pre-dirty pooled staging with 0xAA to verify every inter-tensor alignment gap is zeroed.
+        fx.pinned_staging.assign(required, 0xAA);
+
+        RetainedTempBump bump;
+        ASSERT_EQ(bump.begin_status(&api, required), 0);
+        ASSERT_EQ(simpler::host_transfer::slice_and_copy_in_retained_temp_args(bump, &api, args), 0);
+        ASSERT_EQ(fx.h2d_calls, 1);
+
+        // Sort device pointers by address to verify both payload parity and zeroed inter-slice gaps.
+        std::vector<size_t> order(args.size());
+        for (size_t i = 0; i < order.size(); ++i)
+            order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return reinterpret_cast<uintptr_t>(args[a].dev_ptr) < reinterpret_cast<uintptr_t>(args[b].dev_ptr);
+        });
+
+        for (size_t k = 0; k < order.size(); ++k) {
+            const size_t idx = order[k];
+            const auto *dev = static_cast<const uint8_t *>(args[idx].dev_ptr);
+            ASSERT_NE(dev, nullptr);
+            EXPECT_EQ(std::memcmp(dev, bufs[idx].data(), bufs[idx].size()), 0) << "mismatch on arg " << idx;
+            if (k + 1u < order.size()) {
+                const auto *next_dev = static_cast<const uint8_t *>(args[order[k + 1u]].dev_ptr);
+                const size_t gap = static_cast<size_t>(next_dev - (dev + bufs[idx].size()));
+                for (size_t g = 0; g < gap; ++g) {
+                    ASSERT_EQ(dev[bufs[idx].size() + g], 0u) << "non-zero alignment gap after arg " << idx;
+                }
+            }
+        }
+    };
+
+    // Below kParallelCopyMinBytes (sequential pack path).
+    run_case({256u * 1024u, 128u * 1024u, 17u, 33u}, 0x10);
+
+    // Exact threshold boundary (kParallelCopyMinBytes - 1, exact, + 1) split across odd sizes.
+    constexpr size_t kMin = simpler::host_transfer::kParallelCopyMinBytes;
+    run_case({kMin / 2u - 1u, kMin / 2u}, 0x20);
+    run_case({kMin / 2u + 13u, kMin / 2u - 13u}, 0x30);
+    run_case({kMin / 2u + 1u, kMin / 2u}, 0x40);
+
+    // Skewed multi-MB + many tiny tensors (>= 2 MiB total, parallel pack path).
+    std::vector<size_t> skewed = {2u * 1024u * 1024u + 19u};
+    for (int i = 0; i < 24; ++i)
+        skewed.push_back(16u);
+    skewed.push_back(777u * 1024u + 7u);
+    skewed.push_back(13u);
+    skewed.push_back(513u);
+    run_case(skewed, 0x50);
+
+    // Overlapping and identical read-only host input buffers (>= kParallelCopyMinBytes):
+    // staging destinations are disjoint so concurrent reads from shared input spans are safe.
+    {
+        TransferFixture fx;
+        HostApi api = fx.api();
+        constexpr size_t kHalf = 512u * 1024u;
+        constexpr size_t kSlice = 640u * 1024u;
+        auto shared_in = make_pattern(kHalf + kSlice, 0x7A);
+        std::vector<simpler::host_transfer::StagedTempArg> args = {
+            {0, shared_in.data(), nullptr, kSlice, true, false},
+            {1, shared_in.data(), nullptr, kSlice, true, false},
+            {2, shared_in.data() + kHalf, nullptr, kSlice, true, false},
+        };
+        const size_t required = 3u * RetainedTempBump::align_up(kSlice);
+        fx.pinned_staging.assign(required, 0xAA);
+        RetainedTempBump bump;
+        ASSERT_EQ(bump.begin_status(&api, required), 0);
+        ASSERT_EQ(simpler::host_transfer::slice_and_copy_in_retained_temp_args(bump, &api, args), 0);
+        ASSERT_EQ(fx.h2d_calls, 1);
+        EXPECT_EQ(std::memcmp(args[0].dev_ptr, shared_in.data(), kSlice), 0);
+        EXPECT_EQ(std::memcmp(args[1].dev_ptr, shared_in.data(), kSlice), 0);
+        EXPECT_EQ(std::memcmp(args[2].dev_ptr, shared_in.data() + kHalf, kSlice), 0);
+    }
+}
+
+TEST(RetainedTempTransferTest, CopyLanePartitionsOddTotalsAndZeroSegmentsWithoutGapsOrOverlaps) {
+    constexpr uint8_t kGuard = 0xFD;
+    const std::vector<size_t> totals = {1u, 3u, 63u, 64u, 255u, 256u, 257u, 4099u};
+    for (size_t total : totals) {
+        std::vector<size_t> part_sizes;
+        if (total == 1u) {
+            part_sizes = {0u, 1u, 0u};
+        } else {
+            const size_t first = total / 3u;
+            const size_t second = total / 5u;
+            part_sizes = {0u, first, 0u, second, total - first - second, 0u};
+        }
+
+        std::vector<std::vector<uint8_t>> srcs;
+        std::vector<std::vector<uint8_t>> dsts;
+        std::vector<simpler::host_transfer::detail::CopySegment> segs;
+        for (size_t i = 0; i < part_sizes.size(); ++i) {
+            srcs.push_back(make_pattern(part_sizes[i], static_cast<uint8_t>(0x10 + i * 11u)));
+            dsts.emplace_back(part_sizes[i] + 2u, kGuard);
+            segs.push_back({dsts.back().data() + 1u, srcs.back().data(), part_sizes[i]});
+        }
+
+        constexpr size_t kLanes = 4u;
+        const size_t active_lanes = std::min(kLanes, total);
+        for (size_t lane = 0; lane < active_lanes; ++lane) {
+            simpler::host_transfer::detail::copy_lane(segs.data(), segs.size(), total, lane, active_lanes);
+        }
+        for (size_t i = 0; i < part_sizes.size(); ++i) {
+            EXPECT_EQ(dsts[i].front(), kGuard);
+            EXPECT_EQ(dsts[i].back(), kGuard);
+            if (part_sizes[i] > 0u) {
+                EXPECT_EQ(std::memcmp(dsts[i].data() + 1u, srcs[i].data(), part_sizes[i]), 0)
+                    << "total=" << total << " seg=" << i;
+            }
+        }
+    }
+}
+
+TEST(RetainedTempTransferTest, ConcurrentCallersParallelH2dPackStress) {
+    constexpr int kThreads = 4;
+    constexpr int kIters = 16;
+    const std::vector<size_t> sizes = {1024u * 1024u + 17u, 128u * 1024u + 3u, 17u, 513u, 64u * 1024u};
+
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+
+    for (int tid = 0; tid < kThreads; ++tid) {
+        threads.emplace_back([&, tid]() {
+            TransferFixture fx;
+            HostApi api = fx.api();
+            size_t required = 0;
+            for (size_t sz : sizes)
+                required += RetainedTempBump::align_up(sz);
+
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {}
+
+            for (int iter = 0; iter < kIters; ++iter) {
+                const uint8_t seed = static_cast<uint8_t>((tid * 37 + iter * 13) & 0xFF);
+                std::vector<std::vector<uint8_t>> host_bufs;
+                std::vector<simpler::host_transfer::StagedTempArg> args;
+                host_bufs.reserve(sizes.size());
+                args.reserve(sizes.size());
+
+                for (size_t i = 0; i < sizes.size(); ++i) {
+                    host_bufs.push_back(make_pattern(sizes[i], static_cast<uint8_t>(seed + i * 3u)));
+                    args.push_back(
+                        {static_cast<int>(i), host_bufs.back().data(), nullptr, sizes[i], true, (i % 2u) == 1u}
+                    );
+                }
+
+                fx.pinned_staging.assign(required, 0xAA);
+                fx.h2d_calls = 0;
+                RetainedTempBump bump;
+                ASSERT_EQ(bump.begin_status(&api, required), 0);
+                ASSERT_EQ(simpler::host_transfer::slice_and_copy_in_retained_temp_args(bump, &api, args), 0);
+                ASSERT_EQ(fx.h2d_calls, 1);
+
+                std::vector<size_t> order(args.size());
+                for (size_t i = 0; i < order.size(); ++i)
+                    order[i] = i;
+                std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                    return reinterpret_cast<uintptr_t>(args[a].dev_ptr) < reinterpret_cast<uintptr_t>(args[b].dev_ptr);
+                });
+                for (size_t k = 0; k < order.size(); ++k) {
+                    const size_t idx = order[k];
+                    const auto *dev = static_cast<const uint8_t *>(args[idx].dev_ptr);
+                    ASSERT_EQ(std::memcmp(dev, host_bufs[idx].data(), sizes[idx]), 0);
+                    if (k + 1u < order.size()) {
+                        const auto *next_dev = static_cast<const uint8_t *>(args[order[k + 1u]].dev_ptr);
+                        const size_t gap = static_cast<size_t>(next_dev - (dev + sizes[idx]));
+                        for (size_t g = 0; g < gap; ++g) {
+                            ASSERT_EQ(dev[sizes[idx] + g], 0u);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    while (ready.load(std::memory_order_acquire) < kThreads) {}
+    go.store(true, std::memory_order_release);
+    for (auto &t : threads)
+        t.join();
+}
+
+TEST(RetainedTempTransferTest, ShutdownIsIdempotentAndReinitializesOnNextLargeTransfer) {
+    auto run_large_h2d_pack = [](uint8_t seed) {
+        TransferFixture fx;
+        HostApi api = fx.api();
+        constexpr size_t kPart = 512u * 1024u + 19u;
+        auto in0 = make_pattern(kPart, seed);
+        auto in1 = make_pattern(kPart, static_cast<uint8_t>(seed + 17u));
+        std::vector<simpler::host_transfer::StagedTempArg> args = {
+            {0, in0.data(), nullptr, kPart, true, false},
+            {1, in1.data(), nullptr, kPart, true, true},
+        };
+        RetainedTempBump bump;
+        ASSERT_EQ(bump.begin_status(&api, 2u * RetainedTempBump::align_up(kPart)), 0);
+        ASSERT_EQ(simpler::host_transfer::slice_and_copy_in_retained_temp_args(bump, &api, args), 0);
+        ASSERT_EQ(fx.h2d_calls, 1);
+        ASSERT_EQ(std::memcmp(args[0].dev_ptr, in0.data(), kPart), 0);
+        ASSERT_EQ(std::memcmp(args[1].dev_ptr, in1.data(), kPart), 0);
+    };
+
+    const bool expects_workers = simpler::host_transfer::detail::copy_hardware_concurrency() >= 4u;
+    run_large_h2d_pack(0x11);
+    if (expects_workers) {
+        EXPECT_GT(simpler::host_transfer::detail::g_transfer_copy_pool.worker_count_for_test(), 0u);
+    }
+    simpler::host_transfer::shutdown_transfer_copy_pool();
+    EXPECT_EQ(simpler::host_transfer::detail::g_transfer_copy_pool.worker_count_for_test(), 0u);
+    simpler::host_transfer::shutdown_transfer_copy_pool();
+    EXPECT_EQ(simpler::host_transfer::detail::g_transfer_copy_pool.worker_count_for_test(), 0u);
+    run_large_h2d_pack(0x22);
+    if (expects_workers) {
+        EXPECT_GT(simpler::host_transfer::detail::g_transfer_copy_pool.worker_count_for_test(), 0u);
+    }
+    simpler::host_transfer::shutdown_transfer_copy_pool();
+    EXPECT_EQ(simpler::host_transfer::detail::g_transfer_copy_pool.worker_count_for_test(), 0u);
+}
+
+namespace {
+enum class ChildWaitResult {
+    kExited,
+    kTimedOut,
+    kWaitError,
+};
+
+ChildWaitResult wait_for_child_exit(pid_t pid, int *status, std::chrono::milliseconds timeout, int *wait_errno) {
+    if (wait_errno != nullptr) *wait_errno = 0;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        const pid_t rc = ::waitpid(pid, status, WNOHANG);
+        if (rc == pid) return ChildWaitResult::kExited;
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            if (wait_errno != nullptr) *wait_errno = errno;
+            return ChildWaitResult::kWaitError;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            (void)::kill(pid, SIGKILL);
+            for (;;) {
+                const pid_t reap_rc = ::waitpid(pid, status, 0);
+                if (reap_rc == pid) break;
+                if (reap_rc < 0 && errno == EINTR) continue;
+                break;
+            }
+            return ChildWaitResult::kTimedOut;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
+#if defined(__linux__)
+enum class ThreadWaitResult {
+    kZero,
+    kObservationFailed,
+    kTimedOut,
+};
+
+int count_transfer_copy_threads() {
+    DIR *dir = ::opendir("/proc/self/task");
+    if (dir == nullptr) return -1;
+    int count = 0;
+    while (struct dirent *ent = ::readdir(dir)) {
+        if (ent->d_name[0] == '.') continue;
+        std::ifstream comm(std::string("/proc/self/task/") + ent->d_name + "/comm");
+        std::string name;
+        if (std::getline(comm, name) && name == "transfer-copy") {
+            ++count;
+        }
+    }
+    ::closedir(dir);
+    return count;
+}
+
+// pthread_join() returns on CLONE_CHILD_CLEARTID before release_task() unlinks
+// /proc/self/task/<tid>, so poll briefly until zero transfer-copy entries remain.
+ThreadWaitResult wait_for_zero_transfer_copy_threads() {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    for (;;) {
+        const int count = count_transfer_copy_threads();
+        if (count < 0) return ThreadWaitResult::kObservationFailed;
+        if (count == 0) return ThreadWaitResult::kZero;
+        if (std::chrono::steady_clock::now() >= deadline) return ThreadWaitResult::kTimedOut;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+#endif
+}  // namespace
+
+TEST(RetainedTempTransferTest, ForkAfterPoolInitFallsBackSafelyAndExitsWithoutHanging) {
+#if defined(__SANITIZE_THREAD__)
+    GTEST_SKIP() << "ThreadSanitizer does not support fork() after spawning helper threads";
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    GTEST_SKIP() << "ThreadSanitizer does not support fork() after spawning helper threads";
+#endif
+#endif
+    auto run_large_h2d_pack = [](uint8_t seed) -> bool {
+        TransferFixture fx;
+        HostApi api = fx.api();
+        constexpr size_t kPart = 512u * 1024u + 31u;
+        auto in0 = make_pattern(kPart, seed);
+        auto in1 = make_pattern(kPart, static_cast<uint8_t>(seed + 23u));
+        std::vector<simpler::host_transfer::StagedTempArg> args = {
+            {0, in0.data(), nullptr, kPart, true, false},
+            {1, in1.data(), nullptr, kPart, true, true},
+        };
+        RetainedTempBump bump;
+        if (bump.begin_status(&api, 2u * RetainedTempBump::align_up(kPart)) != 0) return false;
+        if (simpler::host_transfer::slice_and_copy_in_retained_temp_args(bump, &api, args) != 0) return false;
+        if (fx.h2d_calls != 1) return false;
+        if (std::memcmp(args[0].dev_ptr, in0.data(), kPart) != 0) return false;
+        if (std::memcmp(args[1].dev_ptr, in1.data(), kPart) != 0) return false;
+        return true;
+    };
+
+    // Initialize the parent pool before fork().
+    ASSERT_TRUE(run_large_h2d_pack(0x10));
+
+    const pid_t pid = ::fork();
+    ASSERT_NE(pid, -1);
+    if (pid == 0) {
+        const bool ok = run_large_h2d_pack(0x40);
+        simpler::host_transfer::shutdown_transfer_copy_pool();
+        // Use std::exit() so static destructors (~TransferCopyPool) run in the child.
+        std::exit(ok ? 0 : 1);
+    }
+
+    int status = 0;
+    int wait_errno = 0;
+    const ChildWaitResult wait_rc = wait_for_child_exit(pid, &status, std::chrono::seconds(10), &wait_errno);
+    ASSERT_EQ(wait_rc, ChildWaitResult::kExited)
+        << (wait_rc == ChildWaitResult::kTimedOut ? "forked child timed out after 10s and was killed with SIGKILL" :
+                                                    "waitpid failed with errno=" + std::to_string(wait_errno));
+    ASSERT_TRUE(WIFEXITED(status)) << "child terminated abnormally, status=" << status;
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+
+    // Parent pool remains functional after child exits.
+    ASSERT_TRUE(run_large_h2d_pack(0x70));
+}
+
+TEST(RetainedTempTransferTest, ForkBeforePoolInitAllowsChildToClaimAndRunParallelCopy) {
+#if defined(__SANITIZE_THREAD__)
+    GTEST_SKIP() << "ThreadSanitizer does not support fork() after spawning helper threads";
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    GTEST_SKIP() << "ThreadSanitizer does not support fork() after spawning helper threads";
+#endif
+#endif
+    auto run_pool_copy = [](simpler::host_transfer::detail::TransferCopyPool &pool, uint8_t seed) -> bool {
+        constexpr size_t kPart = simpler::host_transfer::kParallelCopyMinBytes + 31u;
+        auto src0 = make_pattern(kPart, seed);
+        auto src1 = make_pattern(kPart, static_cast<uint8_t>(seed + 29u));
+        std::vector<uint8_t> dst0(kPart, 0u);
+        std::vector<uint8_t> dst1(kPart, 0u);
+        const simpler::host_transfer::detail::CopySegment segments[] = {
+            {dst0.data(), src0.data(), kPart},
+            {dst1.data(), src1.data(), kPart},
+        };
+        pool.copy(segments, 2u, 2u * kPart);
+        return dst0 == src0 && dst1 == src1;
+    };
+
+    // Ensure no unrelated process-global helper threads remain before fork().
+    simpler::host_transfer::shutdown_transfer_copy_pool();
+#if defined(__linux__)
+    const ThreadWaitResult pre_fork_wait = wait_for_zero_transfer_copy_threads();
+    if (pre_fork_wait == ThreadWaitResult::kObservationFailed) {
+        GTEST_SKIP() << "Cannot observe /proc/self/task to verify transfer-copy worker lifecycle";
+    }
+    ASSERT_EQ(pre_fork_wait, ThreadWaitResult::kZero) << "Unexpected transfer-copy threads present before fork()";
+#endif
+
+    // Pool starts unclaimed (owner_pid_ == 0); shutdown() before any copy must
+    // remain a lock-free no-op so a forked child can still claim it.
+    auto pool = std::make_unique<simpler::host_transfer::detail::TransferCopyPool>();
+    pool->shutdown();
+
+    constexpr int kChildCopy1Failed = 1;
+    constexpr int kChildCopy2Failed = 4;
+#if defined(__linux__)
+    constexpr int kChildThreadsAfterCopy1Missing = 2;
+    constexpr int kChildShutdownTimedOut = 3;
+    constexpr int kChildThreadsAfterCopy2Missing = 5;
+    constexpr int kChildDestructorTimedOut = 6;
+    constexpr int kChildObservationFailed = 77;
+#endif
+
+    const pid_t pid = ::fork();
+    ASSERT_NE(pid, -1);
+    if (pid == 0) {
+        if (!run_pool_copy(*pool, 0x31)) std::exit(kChildCopy1Failed);
+#if defined(__linux__)
+        if (simpler::host_transfer::detail::copy_hardware_concurrency() >= 4u) {
+            const int threads = count_transfer_copy_threads();
+            if (threads < 0) std::exit(kChildObservationFailed);
+            if (threads == 0) std::exit(kChildThreadsAfterCopy1Missing);
+        }
+#endif
+        pool->shutdown();
+#if defined(__linux__)
+        const ThreadWaitResult after_shutdown = wait_for_zero_transfer_copy_threads();
+        if (after_shutdown == ThreadWaitResult::kObservationFailed) std::exit(kChildObservationFailed);
+        if (after_shutdown != ThreadWaitResult::kZero) std::exit(kChildShutdownTimedOut);
+#endif
+        // Re-initialize after shutdown in the claiming child, then run ~TransferCopyPool().
+        if (!run_pool_copy(*pool, 0x62)) std::exit(kChildCopy2Failed);
+#if defined(__linux__)
+        if (simpler::host_transfer::detail::copy_hardware_concurrency() >= 4u) {
+            const int threads = count_transfer_copy_threads();
+            if (threads < 0) std::exit(kChildObservationFailed);
+            if (threads == 0) std::exit(kChildThreadsAfterCopy2Missing);
+        }
+#endif
+        pool.reset();
+#if defined(__linux__)
+        const ThreadWaitResult after_dtor = wait_for_zero_transfer_copy_threads();
+        if (after_dtor == ThreadWaitResult::kObservationFailed) std::exit(kChildObservationFailed);
+        if (after_dtor != ThreadWaitResult::kZero) std::exit(kChildDestructorTimedOut);
+#endif
+        std::exit(0);
+    }
+
+    int status = 0;
+    int wait_errno = 0;
+    const ChildWaitResult wait_rc = wait_for_child_exit(pid, &status, std::chrono::seconds(10), &wait_errno);
+    ASSERT_EQ(wait_rc, ChildWaitResult::kExited)
+        << (wait_rc == ChildWaitResult::kTimedOut ? "forked child timed out after 10s and was killed with SIGKILL" :
+                                                    "waitpid failed with errno=" + std::to_string(wait_errno));
+    ASSERT_TRUE(WIFEXITED(status)) << "child terminated abnormally, status=" << status;
+#if defined(__linux__)
+    if (WEXITSTATUS(status) == kChildObservationFailed) {
+        FAIL() << "child failed to observe /proc/self/task after parent verified it was readable";
+    }
+#endif
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+
+    // Parent's unclaimed pool remains independently claimable after child exits.
+    ASSERT_TRUE(run_pool_copy(*pool, 0x93));
+#if defined(__linux__)
+    if (simpler::host_transfer::detail::copy_hardware_concurrency() >= 4u) {
+        const int threads = count_transfer_copy_threads();
+        ASSERT_GE(threads, 0) << "failed to observe /proc/self/task in parent";
+        EXPECT_GT(threads, 0);
+    }
+#endif
+    pool.reset();
+#if defined(__linux__)
+    EXPECT_EQ(wait_for_zero_transfer_copy_threads(), ThreadWaitResult::kZero);
+#endif
 }
