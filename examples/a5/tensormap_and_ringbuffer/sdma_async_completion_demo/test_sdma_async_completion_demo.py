@@ -50,7 +50,7 @@ def sdma_async_completion_orch_fn(orch, callables, task_args, config):
             args.add_tensor(
                 _rehosted_ref_for(task_args, getattr(task_args, f"result_{rank}")), TensorArgType.OUTPUT_EXISTING
             )
-            args.add_scalar(domain.device_ctx)
+            args.add_domain_context(handle, rank)
             orch.submit_next_level(callables.sdma_async_completion, args, config, worker=rank)
 
 

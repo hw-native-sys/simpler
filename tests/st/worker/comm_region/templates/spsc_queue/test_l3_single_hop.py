@@ -43,10 +43,10 @@ def test_l3_single_hop(st_platform, st_device_ids):
     _check_l3_single_hop(st_platform, st_device_ids, "mailbox")
 
 
-@pytest.mark.platforms(["a2a3", "a2a3sim"])
+@pytest.mark.platforms(SUCCESS_PLATFORMS)
 @pytest.mark.device_count(1)
 @pytest.mark.runtime("tensormap_and_ringbuffer")
-@pytest.mark.manual(["a2a3"])
+@pytest.mark.manual(["a2a3", "a5"])
 @pytest.mark.direct_mpi
 def test_mpi_l3_single_hop(st_platform, st_device_ids, require_mpi):
     require_mpi(native=True, default_mpich=True)

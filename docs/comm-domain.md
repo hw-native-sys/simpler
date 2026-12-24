@@ -105,16 +105,22 @@ any member releases its window.
 
 On A3 TMR, Host-source windows (including peer SDMA) and Device-source
 domains requesting SDMA or RDMA use the native communicator on the L3 host.
-All domain members must reside there. Other L2 ranks in the same Worker
+On A5 TMR and HBG, the native communicator serves Device domains with SDMA
+or URMA workspaces and Host domains with MTE or URMA. A5 Device RDMA
+requires TMR.
+Host URMA members must form a dense prefix in local communicator order.
+That order excludes remote L2 ranks. CCU requires mailbox workers.
+Pass `args.add_domain_context(handle, rank)` to bind the context on the target.
+All native domain members must reside on the L3 host. Other L2 ranks in the same Worker
 can reside on remote hosts. Direct MPI returns all slice references in
 one reply per L2, so these domains accept up to 4,096 buffers per rank.
 
 | L3 path | What L3 holds | Task context and staging |
 | ------- | ------------- | ------------------------ |
 | Mailbox Device | A `VMM_WINDOW` descriptor | L3 binds the scalar locally. The chip resolves the shared Host Buffer and copies to the device. |
-| Native Direct MPI Device with SDMA or RDMA | A `REMOTE_SIDECAR` reference to the chip's `VMM_WINDOW` | The target resolves the bound context. Ordinary Buffer copies travel over MPI in chunks of up to 1 MiB. |
+| Native Direct MPI Device with workspaces | A `REMOTE_SIDECAR` reference to the chip's `VMM_WINDOW` | The target resolves the bound context. Ordinary Buffer copies travel over MPI in chunks of up to 1 MiB. |
 | Direct MPI Fabric Device | A member reference granted at commit | The target resolves the bound context. Domain copies use bounded global-domain control operations. |
-| Host source | A borrowed Host mapping | Access the window via `Buffer.shm.buf` within the slice bounds. The MPI target binds the context for peer SDMA. |
+| Host source | A borrowed Host mapping | Access the window via `Buffer.shm.buf` within the slice bounds. The MPI target binds the context for the selected engine. |
 
 For L3 member metadata, `node_worker_id=-1` denotes the creator's own node.
 
@@ -673,10 +679,11 @@ the workspace have closed.
 | A2/A3 TMR | SDMA | Local MTE or peer SDMA with Host mapping support |
 | A5 TMR and HBG | SDMA | MTE or URMA only |
 
-For A2/A3 TMR, standalone L3 Workers default to Direct MPI. On A3,
-Direct MPI supports peer SDMA when every domain member runs on the L3
-host. Local mailbox Workers also support SDMA on A2/A3 and A5. Use
-`l2_transport="mailbox"` for A5 peer SDMA.
+For A2/A3 TMR, standalone L3 Workers default to Direct MPI. On A5 TMR and HBG,
+select `l2_transport="mpi"` for a standalone L3 with local devices.
+Direct MPI supports peer SDMA on A3 TMR and A5 TMR or HBG when all members run on
+the L3 host. A5 requires Device windows. Local mailbox Workers support
+peer SDMA on A2/A3 TMR and A5 TMR or HBG.
 
 Cross-host L3 and L4 domains use Device windows without explicit workspace
 engines. A2/A3 kernels that access those mapped windows can still obtain
@@ -883,16 +890,20 @@ whose template argument is checked at compile time. Host publication rejects
 out-of-range enum values before indexing. An absent backend has zero address
 and size.
 
-Before submitting a URMA task, obtain its context through the checked host API:
+Request `workspace_engines=("urma",)` when allocating the domain. For
+Direct MPI, pass `args.add_domain_context(handle, rank)` so the target
+L2 resolves its context. Use the domain rank even when members are
+reordered. This binding also works with mailbox workers.
+
+For an explicit engine check on a local mailbox Worker, use the worker ID:
 
 ```python
 worker_id = handle.member(rank).local_worker_id
 args.add_scalar(handle.device_context(worker_id, workspace_engines=("urma",)))
 ```
 
-The required engines must have been selected when allocating that live domain.
-A missing or different
-engine, a released domain, an unknown worker or a null context raises before
+With `device_context()`, a missing or different engine, a released
+domain, an unknown worker or a null context raises before
 submission. Scalar-only context use also retains the domain for the current run.
 The engine set records successful native initialization; it is not inferred from
 an environment variable. Native allocation rejects a null URMA workspace address

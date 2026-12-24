@@ -136,7 +136,7 @@ checks determine descriptor validity.
 ## 3. Control Path
 
 The lifecycle control path carries a delegated-region command over the worker
-mailbox or the ordered Direct MPI control lane. An A2/A3 TMR Direct MPI tree
+mailbox or the ordered Direct MPI control lane. An A2/A3 or A5 TMR Direct MPI tree
 routes the command to the provider's L2 rank, including through an intermediate
 L3. Allocation and release use the same envelope. Each hop stages the request
 and publishes the reply with its commit tag written last. Create returns the

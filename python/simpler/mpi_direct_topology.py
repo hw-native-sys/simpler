@@ -615,7 +615,7 @@ class MpiDirectTopology:
     def supports_host_map(self, spec: MpiDirectExecutorSpec) -> bool:
         return (
             spec.level == 2
-            and spec.platform == "a2a3"
+            and spec.platform in ("a2a3", "a5")
             and spec.runtime == "tensormap_and_ringbuffer"
             and self.deployment_host(spec.rank) == self.deployment_host(spec.parent_rank)
         )

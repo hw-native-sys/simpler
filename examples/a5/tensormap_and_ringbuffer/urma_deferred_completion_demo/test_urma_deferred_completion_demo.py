@@ -49,7 +49,9 @@ def urma_deferred_completion_orch_fn(orch, callables, task_args, config):
             orch.copy_to(handle[rank].buffers["input_window"], _rehosted_buffer_for(task_args, source))
         for rank in range(NRANKS):
             domain = handle[rank]
-            assert domain.buffers["input_window"].base - domain.local_window_base == URMA_DATA_OFFSET_NBYTES
+            assert handle.buffer_range("input_window") == (URMA_DATA_OFFSET_NBYTES, input_nbytes)
+            if domain.buffers["input_window"].base:
+                assert domain.buffers["input_window"].base - domain.local_window_base == URMA_DATA_OFFSET_NBYTES
             args = TaskArgs()
             args.add_tensor(domain.buffers["input_window"].tensor((N,), DataType.FLOAT32), TensorArgType.INPUT)
             args.add_tensor(
@@ -58,7 +60,7 @@ def urma_deferred_completion_orch_fn(orch, callables, task_args, config):
             args.add_tensor(
                 _rehosted_ref_for(task_args, getattr(task_args, f"result_{rank}")), TensorArgType.OUTPUT_EXISTING
             )
-            args.add_scalar(handle.device_context(rank, workspace_engines=("urma",)))
+            args.add_domain_context(handle, rank)
             orch.submit_next_level(callables.urma_deferred_completion, args, config, worker=rank)
 
 

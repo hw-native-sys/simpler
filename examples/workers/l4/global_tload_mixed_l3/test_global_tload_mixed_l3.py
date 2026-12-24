@@ -19,14 +19,39 @@ def _device_spec(device_ids) -> str:
     return ",".join(str(device_id) for device_id in device_ids)
 
 
+def _prepare_hbg(platform):
+    _build_tload_callable(platform, "host_build_graph")
+
+
 @scene_level(SceneTestLevel.NETWORK1)
-@pytest.mark.platforms(["a2a3", "a5"])
-@pytest.mark.runtime("tensormap_and_ringbuffer")
-@pytest.mark.device_count(2)
-@pytest.mark.network1_remote_device_count(2)
 @pytest.mark.direct_mpi
-@pytest.mark.precompile(prepare=_build_tload_callable)
+@pytest.mark.parametrize(
+    "runtime",
+    [
+        pytest.param(
+            "tensormap_and_ringbuffer",
+            marks=[
+                pytest.mark.platforms(["a2a3", "a5"]),
+                pytest.mark.runtime("tensormap_and_ringbuffer"),
+                pytest.mark.device_count(2),
+                pytest.mark.network1_remote_device_count(2),
+                pytest.mark.precompile(prepare=_build_tload_callable),
+            ],
+        ),
+        pytest.param(
+            "host_build_graph",
+            marks=[
+                pytest.mark.platforms(["a5"]),
+                pytest.mark.runtime("host_build_graph"),
+                pytest.mark.device_count(1),
+                pytest.mark.network1_remote_device_count(1),
+                pytest.mark.precompile(prepare=_prepare_hbg),
+            ],
+        ),
+    ],
+)
 def test_global_tload_mixed_l3(
+    runtime,
     st_platform,
     st_device_ids,
     st_network1_peer,
@@ -39,6 +64,7 @@ def test_global_tload_mixed_l3(
     host, python = network1_mpi
     rc = run(
         cache_only=True,
+        runtime=runtime,
         local_host=host,
         remote_host=st_network1_peer.host,
         python_executable=python,

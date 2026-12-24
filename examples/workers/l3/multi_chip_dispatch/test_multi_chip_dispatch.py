@@ -25,6 +25,7 @@ from simpler.task_interface import (
     TaskArgs,
     TaskCompletion,
     TensorArgType,
+    TensorTransfer,
     _bind_host_log_session_directory,
 )
 from simpler.worker import Worker
@@ -149,6 +150,47 @@ def _check_exec_heap_slices(st_platform, st_device_ids):
 def test_direct_mpi_host_buffer_reuse(st_platform, st_device_ids, capsys, require_mpi):
     require_mpi(native=True, default_mpich=True)
     _check_direct_mpi_host_buffers(st_platform, st_device_ids, capsys)
+
+
+@scene_level(SceneTestLevel.NODE)
+@pytest.mark.platforms(["a5"])
+@pytest.mark.direct_mpi
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(2)
+@pytest.mark.manual(["a5"])
+def test_direct_mpi_a5_mapped_slices(st_platform, st_device_ids, require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    shape = (N_ROWS, N_COLS)
+    count = N_ROWS * N_COLS
+    payload = struct.Struct(f"{count}f")
+    with Worker(level=3, platform=st_platform, device_ids=list(st_device_ids), l2_transport="mpi") as worker:
+        chip = worker.register(build_chip_callable(st_platform))
+        worker.init()
+        source = worker.create_buffer(payload.size)
+        result = worker.create_buffer(2 * payload.size)
+        shared = source.tensor(shape, DataType.FLOAT32)
+        outer = TaskArgs()
+        outer.add_tensor(shared, TensorArgType.INPUT, transfer=TensorTransfer.MAP)
+
+        def dispatch(orch, inputs, config):
+            for rank in range(2):
+                task = TaskArgs()
+                task.add_tensor(inputs.tensor(0), TensorArgType.INPUT, transfer=TensorTransfer.MAP)
+                task.add_tensor(shared, TensorArgType.INPUT)
+                target = result.tensor(shape, DataType.FLOAT32, byte_offset=rank * payload.size)
+                task.add_tensor(target, TensorArgType.OUTPUT_EXISTING, transfer=TensorTransfer.MAP)
+                orch.submit_next_level(chip, task, config, worker=rank)
+
+        dispatch_entry = worker.register(dispatch, kind="orch")
+        for value in (2.0, 7.0):
+            with source.host_view() as data:
+                data[:] = payload.pack(*([value] * count))
+            worker.run(dispatch_entry, outer)
+            with result.host_view() as data:
+                assert bytes(data) == payload.pack(*([2 * value] * count)) * 2
+        for buffer in (source, result):
+            worker.release_buffer(buffer)
+            assert buffer.closed
 
 
 @pytest.mark.platforms(["a5sim", "a5"])

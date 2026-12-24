@@ -50,12 +50,14 @@ def _transfer(orch, callables, inputs, config):
             for name in ("out", "result"):
                 output = _rehosted_ref_for(inputs, getattr(inputs, f"{name}_{rank}"))
                 args.add_tensor(output, TensorArgType.OUTPUT_EXISTING)
-            args.add_scalar(domain.device_context(rank, workspace_engines=("urma",)))
+            args.add_domain_context(domain, rank)
             args.add_scalar(count)
             args.add_scalar(mode)
             args.add_scalar(1)
             if predecessor is not None:
                 args.add_dep(predecessor)
+            # PUT issues one task, while GET and readback also launch a consumer.
+            config.outer_calendar_hash = mode
             return orch.submit_next_level(callables.urma_deferred_completion, args, config, worker=rank)
 
         for rank in (0, 1):
