@@ -166,6 +166,7 @@ public:
 
 private:
     friend class SchedulerContextTestPeer;
+    friend class ReadyMixHandoffTestPeer;
     // =========================================================================
     // State
     // =========================================================================
@@ -356,6 +357,8 @@ private:
         return "?";
     }
 
+    void record_ready_pop(int32_t thread_idx, int count);
+    int pop_handoff_mix(CapturedReadySlot &head);
     int pop_ready_tasks_batch(
         ChipReadyQueue *queues, ResourceShape shape, int32_t thread_idx, CapturedReadySlot *out, int max_count
     );
@@ -502,8 +505,8 @@ private:
     int32_t
     early_dispatch_shape(int32_t thread_idx, ResourceShape shape, CoreTracker::DispatchPhase phase, LaneMask &observed);
 
-    // Ready sync_start precedes regular ready work. Each pure placement samples
-    // the applicable MIX priority prefix and retains observed demand for this pass.
+    // The scan visits sync_start first. A full-width publisher can hand one
+    // ordinary MIX wave to the next drain attempt before the next scan.
     void dispatch_ready_tasks(
         int32_t thread_idx, CoreTracker &tracker, bool pmu_active, bool &made_progress, bool &try_pushed
     );
@@ -547,18 +550,20 @@ private:
     );
 
     bool enter_drain_mode(ChipTaskSlotState *slot_state, int32_t block_num);
+    void arm_drain(ChipTaskSlotState *slot_state, int32_t block_limit);
+    bool try_handoff_ready_mix();
     int32_t count_global_available(ResourceShape shape, LaneMask lanes, bool include_pending = false);
     struct SyncStartStageResult {
         int32_t staged_blocks{0};
         int32_t running_cores{0};
         bool retired{false};
     };
-    // CAS-claim sync_start block indices and stage them onto THIS thread's own
-    // cores. The global drain invokes this in parallel on every scheduler;
-    // the local fast path invokes it once after proving this tracker has enough
-    // capacity. record_drain_phases keeps local work attributed to EarlyDispatch.
+    // Each owner claims block indices below the exclusive limit and stages its own cores.
+    // A ready MIX handoff may use pending slots without a doorbell. Early groups
+    // wait for the rendezvous and local staging is attributed to EarlyDispatch.
     SyncStartStageResult stage_sync_start_cores(
-        ChipTaskSlotState *slot_state, int32_t block_num, int32_t thread_idx, bool gated, bool record_drain_phases
+        ChipTaskSlotState *slot_state, int32_t block_end, int32_t thread_idx, bool gated, bool record_drain_phases,
+        bool pending_mix
     );
     // out_stage_wall_cycles (profiling only): cycles this thread spent in stage_sync_start_cores
     // (prepare + publish), set ONLY on threads that actually staged. Lets the caller isolate

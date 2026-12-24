@@ -660,7 +660,12 @@ position, and keep the parallel `scheduler_streams` metadata list aligned to it.
 | `loop_iter` (scheduler) / `submit_idx` (orchestrator) | Iteration / submit-call counter for the producing thread |
 | `tasks_processed` (scheduler) | Number of tasks or blocks handled by the phase; `dummy_task` and `predicated_skip` record one task |
 | `task_id` | Full runtime task id on orchestrator records, A5 HBG AICore Scheduler task phases, scheduler `dummy_task` / `predicated_skip`, Graph lifecycle records and `graph_prepare` |
-| `pop_hit` / `pop_miss` (dispatch only) | Ready-queue pop deltas since the previous dispatch emit |
+| `pop_hit` / `pop_miss` (dispatch only) | Ready-queue pop deltas since the previous dispatch emit, including A2/A3 TMR handoff attempts |
+
+On A2/A3 TMR, the detailed dispatch pop counters measure only regular queue
+scans. A handoff increments the swimlane hit or miss count. Its time remains
+in the enclosing local setup or global drain interval, and its atomic operations
+and wait time are excluded from the dispatch pop breakdown.
 
 The raw scheduler record has a phase-tagged union, and which member a phase
 selects is the owning runtime's to state rather than the record's: a phase
@@ -699,14 +704,14 @@ field but render differently in Perfetto:
 | `release` | outer | sched | deferred-release slots drained this iter |
 | `dummy` | outer | sched | `dummy_ready_queue` entries handled this iter (explicit dummies and false-predicate tasks) |
 | `early_dispatch` | outer | sched | blocks staged by speculative early-dispatch this pass |
-| `drain` | outer | sched | blocks staged by this thread's global sync-start drain pass |
+| `drain` | outer | sched | blocks staged by this thread during drain, including an ordinary MIX handoff on A2/A3 TMR |
 | `graph_localize` (Graph Init) | M initialization | sched | number of tasks in the Graph; covers shell initialization through topology validation |
 | `graph_prepare` | outer | sched | Recorded Graph sub-tasks materialized this pass |
 | `resolve` | inner (TMR) | TMR sched sub-lane | consumers visited after completion |
 | `resolution_intake` | P-thread outer (HBG) | HBG P sched lane | outer task slots examined in this intake pass |
 | `resolve_standalone` | P-thread outer (HBG); rendered as `resolve` | HBG P sched lane | completed SPSC slots |
-| `drain_prepare` | inner | sched, nested in `drain` | subtasks prepared for global sync-start publication |
-| `drain_publish` | inner | sched, nested in `drain` | subtasks published during global sync-start staging |
+| `drain_prepare` | inner | sched, nested in `drain` | subtasks prepared by this drain pass, including an ordinary MIX handoff on A2/A3 TMR |
+| `drain_publish` | inner | sched, nested in `drain` | subtasks published by this drain pass, including an ordinary MIX handoff on A2/A3 TMR |
 | `dummy_task` | separate-lane | Worker View AICPU_N (pid=4) | one dummy entering `on_task_complete()`; full identity is in `task_id` |
 | `predicated_skip` | separate-lane | Worker View AICPU_N (pid=4) | one real task retired inline after its dispatch predicate evaluated false; full identity is in `task_id` |
 

@@ -367,12 +367,11 @@ public:
         return get_mix_running_cluster_offset_states(lanes).count();
     }
 
-    // --- Gated MIX split placement ---
-    // A gated MIX block can place each core independently: idle cores take
-    // running slots and busy cores with free capacity take pending slots. Every
-    // core waits on the doorbell, so nothing executes before the rendezvous.
-    // Immediate dispatch instead uses classify_mix_cluster to require one
-    // placement for the whole cluster.
+    // Split MIX placement uses running slots on idle lanes and pending slots
+    // on busy lanes with capacity. Gated sync_start waits for its rendezvous.
+    // An ordinary ready wave uses the same capacity without a doorbell.
+    // Outside drain, classify_mix_cluster also distinguishes all-idle clusters
+    // from those requiring at least one pending slot.
 
     // Cores of `cluster_offset` named by lanes.
     BitStates mix_used_cores(int32_t cluster_offset, LaneMask lanes) const {
@@ -438,8 +437,8 @@ public:
 
     // Number of logical sync_start blocks this tracker can place. AIC/AIV use
     // one core per block; MIX uses one active-mask-compatible cluster per block.
-    // Gated early staging may use both idle running slots and free pending slots,
-    // while a ready cohort is restricted to idle running slots.
+    // Early sync and ordinary MIX handoff can use free pending slots.
+    // Ready sync and PMU dispatch require idle running slots.
     int32_t count_available_blocks(ResourceShape shape, LaneMask lanes, bool include_pending) const {
         if (shape == ResourceShape::MIX) {
             return include_pending ? count_mix_split_clusters(lanes) : count_mix_running_clusters(lanes);
@@ -537,10 +536,10 @@ struct alignas(64) SchedChipSwimlaneCounters {
 // sync_start drain coordination
 // =============================================================================
 
-// When sync_start_pending != 0, all scheduler threads skip dispatch
-// (only process completions) until the fixed coordinator finishes launching all blocks.
+// While a drain owns dispatch, the scheduler threads poll completions and stage the
+// held range. A full-width sync group may pass that ownership to one ordinary MIX wave.
 struct alignas(64) SyncStartDrainState {
-    std::atomic<int32_t> sync_start_pending{0};              // 0=normal; -1=initializing; >0=active (value=block_num)
+    std::atomic<int32_t> sync_start_pending{0};              // 0=normal; -1=initializing; >0=exclusive block limit
     std::atomic<ChipTaskSlotState *> pending_task{nullptr};  // held task (not re-queued)
     std::atomic<uint64_t> drain_attempt{0};                  // incremented whenever an ack round is reset
     // The coordinator publishes stage_go after global capacity is confirmed.

@@ -548,6 +548,11 @@ bool SchedulerContext::enter_drain_mode(ChipTaskSlotState *slot_state, int32_t b
         )) {
         return false;  // Another thread already holds the drain slot.
     }
+    arm_drain(slot_state, block_num);
+    return true;
+}
+
+void SchedulerContext::arm_drain(ChipTaskSlotState *slot_state, int32_t block_limit) {
     // Advance the attempt before publishing the new task so delayed participants
     // from the previous round cannot satisfy this round's ack tree.
     uint64_t next_attempt = sync_start_drain_next_attempt(drain_state_.drain_attempt.load(std::memory_order_relaxed));
@@ -557,15 +562,30 @@ bool SchedulerContext::enter_drain_mode(ChipTaskSlotState *slot_state, int32_t b
     drain_state_.drain_stage_done_mask.store(0, std::memory_order_relaxed);
     drain_state_.drain_running_staged.store(0, std::memory_order_relaxed);
     // Release store: all stores above are now visible to any thread that
-    // acquire-loads sync_start_pending and sees block_num > 0.
-    drain_state_.sync_start_pending.store(block_num, std::memory_order_release);
+    // acquire-loads sync_start_pending and sees a positive limit.
+    drain_state_.sync_start_pending.store(block_limit, std::memory_order_release);
+}
+
+// A full-width ready group transfers ownership only while dispatch is exclusive:
+// all peers are at the stage barrier, or a single scheduler owns every cluster.
+bool SchedulerContext::try_handoff_ready_mix() {
+    CapturedReadySlot head;
+    if (pop_handoff_mix(head) == 0) return false;
+    auto *slot = head.ptr();
+    const int32_t start = slot->next_block_idx.load(std::memory_order_relaxed);
+    const int32_t total = slot->logical_block_num;
+    // A ready MIX entry owns at least one block until it is popped.
+    always_assert(start < total);
+    const int32_t limit = start + aic_count_ < total ? start + aic_count_ : total;
+    drain_state_.sync_start_pending.store(-1, std::memory_order_release);
+    arm_drain(slot, limit);
     return true;
 }
 
 // Count total available resources across all scheduler threads for a given shape.
 // include_pending adds each thread's pending-capable cores/clusters — used by the
-// gated (early) sync_start drain, which pre-stages onto idle running slots AND onto
-// busy cores' pending slots. The ready drain (include_pending=false) counts idle only.
+// gated sync_start drain and the ordinary MIX handoff outside PMU mode.
+// Ready sync_start groups require idle slots.
 int32_t SchedulerContext::count_global_available(ResourceShape shape, LaneMask lanes, bool include_pending) {
     int32_t total = 0;
     for (int32_t t = 0; t < active_sched_threads_; t++) {
@@ -574,7 +594,7 @@ int32_t SchedulerContext::count_global_available(ResourceShape shape, LaneMask l
     return total;
 }
 
-// Stage one thread's share of a sync_start cohort: CAS-claim block indices and
+// Stage one thread's share of a held range: CAS-claim block indices and
 // publish them onto THIS thread's own cores. The global drain calls this
 // concurrently on peers; the local fast path calls it only after proving this
 // tracker can hold the entire cohort. Each thread touches only its own tracker
@@ -585,18 +605,18 @@ int32_t SchedulerContext::count_global_available(ResourceShape shape, LaneMask l
 // every block behind its doorbell (prepare_block_for_dispatch is force-gated for the claimed
 // range) and defers launch to the rendezvous: idle cores take a gated RUNNING slot; busy
 // cores take a gated PENDING slot (promoted by Case 3.3 as those cores' running tasks FIN).
-// A non-gated (ready) drain leaves early_dispatch_state==NONE, so every block launches
-// immediately on an idle running slot and the pending pass is skipped. For MIX, a gated
-// block uses SPLIT placement (each core independently: idle->running, busy->pending) — safe
-// only because gated.
+// A ready sync group takes only idle running slots. An ordinary MIX wave has
+// no rendezvous. As in ordinary dispatch, its used lanes may independently take
+// running or free pending slots. The pending placement decision does not enable
+// the early-dispatch doorbell.
 SchedulerContext::SyncStartStageResult SchedulerContext::stage_sync_start_cores(
-    ChipTaskSlotState *slot_state, int32_t block_num, int32_t thread_idx, bool gated,
-    [[maybe_unused]] bool record_drain_phases
+    ChipTaskSlotState *slot_state, int32_t block_end, int32_t thread_idx, bool gated,
+    [[maybe_unused]] bool record_drain_phases, bool pending_mix
 ) {
     CoreTracker &tracker = core_trackers_[thread_idx];
     ResourceShape shape = slot_state->active_mask.to_shape();
     LaneMask lanes = slot_state->active_mask;
-    bool mix_split = gated && shape == ResourceShape::MIX;
+    const bool mix_split = pending_mix && shape == ResourceShape::MIX;
     SyncStartStageResult result;
 
     // Stage from this thread's `valid` cores/clusters: CAS-claim a block-index range sized to
@@ -608,7 +628,7 @@ SchedulerContext::SyncStartStageResult SchedulerContext::stage_sync_start_cores(
         while (valid.has_value()) {
             int32_t avail = valid.count();
             int32_t start = 0;
-            int32_t claim = slot_state->claim_block_range(block_num, avail, start);
+            int32_t claim = slot_state->claim_block_range(block_end, avail, start);
             if (claim == 0) return;
 #if SIMPLER_DFX
             bool sub_prof = record_drain_phases && chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES;
@@ -683,7 +703,7 @@ SchedulerContext::SyncStartStageResult SchedulerContext::stage_sync_start_cores(
     };
 
     if (mix_split) {
-        // Gated MIX: to_pending=true opts every BUSY used core into its pending slot while idle
+        // to_pending=true opts every BUSY used core into its pending slot while idle
         // used cores take running slots (prepare_block_for_dispatch: to_pending && !is_core_idle).
         stage(tracker.get_mix_split_cluster_offset_states(lanes), /*to_pending=*/true);
     } else {
@@ -708,10 +728,10 @@ SchedulerContext::SyncStartStageResult SchedulerContext::stage_sync_start_cores(
 //      releases parallel staging (stage_go).
 //   3. Parallel stage: EVERY thread stages its OWN cores concurrently (CAS-claimed block
 //      indices), accumulates its running-slot cores, and marks its stage_done bit.
-//   4. Finalize: the coordinator waits for all stage_done bits, seeds the rendezvous
-//      (running_slot_count) for a gated drain, and reopens the gate
-//      (a release-store the followers acquire, so the seed is visible before any
-//      completion promotes a pending block). Followers spin until the gate reopens.
+//   4. Finalize: the coordinator waits for all stage_done bits and seeds the
+//      rendezvous for gated work before releasing peers. A ready full-width
+//      group can hand one ordinary MIX wave to a fresh attempt. Followers
+//      resume when the gate opens or the attempt changes.
 int32_t SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]] uint64_t *out_stage_wall_cycles) {
 #if SIMPLER_DFX
     bool drain_prof = (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES && out_stage_wall_cycles != nullptr);
@@ -727,13 +747,13 @@ int32_t SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]]
     // completed_ is always safe: any pending sync_start task is either already
     // dispatched (a stale re-popped slot) or moot under teardown, and deinit()
     // resets drain_state_ before the next run, so leaving it dirty is harmless.
-    // Spin until drain is fully initialized (sentinel -1 -> block_num > 0).
-    int32_t block_num;
+    // Spin until drain is fully initialized (sentinel -1 -> block_end > 0).
+    int32_t block_end;
     do {
         if (is_completed()) return 0;
-        block_num = drain_state_.sync_start_pending.load(std::memory_order_acquire);
-    } while (block_num < 0);
-    if (block_num == 0) return 0;
+        block_end = drain_state_.sync_start_pending.load(std::memory_order_acquire);
+    } while (block_end < 0);
+    if (block_end == 0) return 0;
 
     uint32_t all_acked = (1u << active_sched_threads_) - 1;
     uint64_t drain_attempt = drain_state_.drain_attempt.load(std::memory_order_acquire);
@@ -765,13 +785,18 @@ int32_t SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]]
     // completion, so every staging thread makes the same gate decision even if
     // producer release changes early_dispatch_state during the barrier.
     bool gated = slot_state->payload != nullptr && SchedulerState::owns_early_sync_drain(*slot_state->payload);
+    const bool ordinary = !slot_state->task_attrs.requires_sync_start();
+    bool pending_mix = gated || ordinary;
+#if SIMPLER_DFX
+    if (ordinary && is_pmu_enabled()) pending_mix = false;
+#endif
 
     if (coordinator) {
         ResourceShape shape = slot_state->active_mask.to_shape();
-        // A gated drain may pre-stage onto pending slots too (idle+pending); the ready drain
-        // needs block_num idle cores/clusters.
-        int32_t available = count_global_available(shape, slot_state->active_mask, /*include_pending=*/gated);
-        if (available < block_num) {
+        // The exclusive limit is fixed throughout the attempt. No range advances before GO.
+        int32_t needed = ordinary ? block_end - slot_state->next_block_idx.load(std::memory_order_relaxed) : block_end;
+        int32_t available = count_global_available(shape, slot_state->active_mask, pending_mix);
+        if (available < needed) {
             // Insufficient -- reset so all threads resume completion polling to free cores, then retry.
             drain_state_.drain_attempt.store(sync_start_drain_next_attempt(drain_attempt), std::memory_order_release);
             return 0;
@@ -795,7 +820,7 @@ int32_t SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]]
     if (drain_prof) drain_acked_ts = get_sys_cnt_aicpu();  // pre-stage
 #endif
     SyncStartStageResult staged =
-        stage_sync_start_cores(slot_state, block_num, thread_idx, gated, /*record_drain_phases=*/true);
+        stage_sync_start_cores(slot_state, block_end, thread_idx, gated, /*record_drain_phases=*/true, pending_mix);
     if (staged.retired) return 0;  // The other drain participants observe completed_.
 #if SIMPLER_DFX
     // out param carries the PURE stage_sync_start_cores wall (build_payload + MMIO publish of
@@ -806,7 +831,7 @@ int32_t SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]]
     drain_state_.drain_stage_done_mask.fetch_or(1u << thread_idx, std::memory_order_release);
 
     if (!coordinator) {
-        // Follower staging is done; wait for the coordinator to reopen the gate.
+        // The coordinator either releases dispatch or hands it to a new attempt.
         // sync_start_pending==0 synchronizes with finalize, so the running_slot_count seed is
         // visible before this thread resumes completions.
         while (drain_state_.sync_start_pending.load(std::memory_order_acquire) != 0) {
@@ -823,7 +848,17 @@ int32_t SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]]
         if (is_completed()) return staged.staged_blocks;
         SPIN_WAIT_HINT();
     }
-    if (gated) {
+    bool handed_off = false;
+    if (ordinary) {
+        always_assert(slot_state->next_block_idx.load(std::memory_order_relaxed) == block_end);
+        if (block_end < slot_state->logical_block_num) {
+            CapturedReadySlot tail(slot_state, slot_state->active_mask);
+            auto &queue = sched_->ready_queues[static_cast<int32_t>(ResourceShape::MIX)];
+            if (!requeue_ready_tasks(thread_idx, queue, &tail, 1, ResourceShape::MIX)) return staged.staged_blocks;
+        } else {
+            sched_->propagate_dispatch_fanin(*slot_state);
+        }
+    } else if (gated) {
         // Seed the rendezvous with the running-slot cores staged across all threads; pending
         // cores advance it as they promote. try_launch_sync_start_cohort (producer release) rings iff
         // this already equals popcount(staged_core_mask) — i.e. no pending spill.
@@ -831,18 +866,23 @@ int32_t SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]]
             static_cast<int16_t>(drain_state_.drain_running_staged.load(std::memory_order_acquire)),
             std::memory_order_seq_cst
         );
+    } else if (sched_->finish_ready_sync(*slot_state)) {
+        handed_off = try_handoff_ready_mix();
     }
-    // Clear drain state and reopen the gate FIRST, so the other threads resume immediately.
-    // Release fence sequences the seed + tracker mutations before sync_start_pending. The
-    // attempt remains published while the gate is open; the next drain owner advances it
-    // behind the -1 sentinel. Followers identify reopen by gate-open or attempt change.
-    // `slot_state` is a local holding the fa_fused slot (not drain_state_), so it stays valid for
-    // the propagate below even if a new drain reuses pending_task after reopen.
-    std::atomic_thread_fence(std::memory_order_release);
-    drain_state_.pending_task.store(nullptr, std::memory_order_release);
-    drain_state_.drain_stage_go.store(0, std::memory_order_relaxed);
-    drain_state_.drain_stage_done_mask.store(0, std::memory_order_relaxed);
-    drain_state_.sync_start_pending.store(0, std::memory_order_release);
+    // The handoff advances the attempt behind the initializing sentinel.
+    // Followers resume completion polling without a regular dispatch pass.
+    // Otherwise the release store publishes the seed and tracker updates
+    // to peers. The coordinator processes the prior sync group's fanout
+    // through its local slot even when pending_task already names the
+    // ordinary MIX wave.
+    if (!handed_off) {
+        std::atomic_thread_fence(std::memory_order_release);
+        drain_state_.pending_task.store(nullptr, std::memory_order_release);
+        drain_state_.drain_stage_go.store(0, std::memory_order_relaxed);
+        drain_state_.drain_stage_done_mask.store(0, std::memory_order_relaxed);
+        drain_state_.sync_start_pending.store(0, std::memory_order_release);
+    }
+    if (ordinary) return staged.staged_blocks;
 
     // Recheck after publishing the drain seed. The producer-side rendezvous check can race
     // ahead of drain completion and fail while running_slot_count is still incomplete. When
