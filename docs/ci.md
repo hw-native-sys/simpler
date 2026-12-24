@@ -797,7 +797,7 @@ The scoped skip audit preserves these existing exceptions:
 
 | Existing condition | Coverage treatment |
 | ------------------ | ------------------ |
-| Direct MPI Fabric scenes on a confirmed A2 in the A2/A3 pool | Only `Direct MPI device domains require A3 Fabric on both allocated devices` is exempt. An unknown model or failed probe fails the test. |
+| Direct MPI Fabric scenes on a confirmed A2 in the A2/A3 pool | Only `Direct MPI device domains require A3 Fabric on all allocated devices` is exempt. An unknown model or failed probe fails the test. |
 | MPI Host SDMA on a pair with zero Host mapping capability on either chip | Only `Host SDMA unsupported on the allocated devices` is exempt on A2/A3. The skipped case supplies no transfer receipt. |
 | Early-enqueue classes' unused `test_run` placeholder | Explicit auxiliary test and exact skip reason; actual sequence tests remain required. |
 | HBG unpublished-dlopen validation runs only on sim | Exact skip exception on its onboard architecture. |
@@ -1029,9 +1029,9 @@ SubWorkers without a chip. A5 simulation and onboard jobs run standalone L3
 cases with two local chip ranks and with one chip rank plus two Python
 SubWorkers. The onboard job compiles its vector-add kernels before requesting devices.
 Nested Fabric Deferred Notify runs in simulation and on single-host
-A3 with two allocated devices. The single-host lane assumes both allocated
-devices share a SoC model and probes it once. The case may skip when the
-CANN configuration identifies the host as A2. The Network1 lane sets up
+A3 with two allocated devices. The [hardware requirements](testing/writing-tests.md#selecting-tests-and-transports-by-hardware)
+probe every allocated local device in isolation. The Fabric case may skip
+when CANN identifies an A2 member and all probes succeed. The Network1 lane sets up
 Direct MPI on both hosts and verifies the peer environment before running the Level 4 cases.
 
 ## Hardware Classification

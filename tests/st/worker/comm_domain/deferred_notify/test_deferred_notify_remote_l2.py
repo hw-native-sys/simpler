@@ -21,8 +21,8 @@ from simpler.task_interface import CallConfig, CommBufferSpec, DataType, SpmdTas
 from simpler.worker import RemoteCallable, Worker
 
 from simpler_setup import SceneTestLevel, scene_level
+from simpler_setup.hardware import verify_l2_transport
 from simpler_setup.torch_interop import make_tensor_arg
-from tests.st.worker.comm_domain import fabric
 from tests.st.worker.comm_domain.deferred_notify import test_deferred_notify as local_scene
 from tests.st.worker.comm_domain.failed_notify.test_failed_notify import build_callable as build_fault_callable
 
@@ -90,14 +90,12 @@ def _network_worker(platform, device_ids, peer, remote_device_ids, network1_mpi)
 @pytest.mark.device_count(2)
 @pytest.mark.manual(["a2a3"])
 @pytest.mark.direct_mpi
-@pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
+@pytest.mark.requires_capability("a3_fabric")
 @pytest.mark.parametrize("retained", [True, False], ids=["retained", "run"])
 def test_deferred_notify_producer_failure(
     st_platform, st_device_ids, tmp_path, monkeypatch, capfd, require_mpi, retained
 ):
     require_mpi(native=True, default_mpich=True)
-    if st_platform == "a2a3":
-        fabric.require_a3_fabric(st_device_ids[0])
     worker = Worker(
         level=3,
         platform=st_platform,
@@ -184,6 +182,7 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd,
     reclamation_unknown = False
     try:
         worker.init()
+        verify_l2_transport(worker, None, 2)
         if retained:
             worker.run(worker.register(allocate, kind="orch"))
         started = time.monotonic()
@@ -421,11 +420,9 @@ def _run_nested_deferred_notify(tmp_path, platform, host, devices, device_ips=No
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
 @pytest.mark.direct_mpi
-@pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
+@pytest.mark.requires_capability("a3_fabric")
 def test_nested_deferred_notify(st_platform, st_device_ids, tmp_path, require_mpi):
     require_mpi(native=True, default_mpich=True)
-    if st_platform == "a2a3":
-        fabric.require_a3_fabric(st_device_ids[0])
     _run_nested_deferred_notify(tmp_path, st_platform, "127.0.0.1", st_device_ids)
 
 

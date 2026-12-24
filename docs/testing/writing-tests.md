@@ -254,6 +254,73 @@ standalone marker forms. An onboard execution remains in the default Per-PR
 sweep only when that case also declares the corresponding onboard platform;
 otherwise the selected architecture becomes Daily-only.
 
+## Selecting tests and transports by hardware
+
+Keep `platforms` and `manual` for static selection. For local pytest cases,
+put `@pytest.mark.requires_capability("host_urma_read")` on the function,
+class, method or individual `pytest.param` that needs it. Use exactly one
+framework fixture, either `st_device_ids` or the default `st_worker`.
+The default `SceneTestCase.test_run` inherits class markers. A class marker
+applies to the entire pytest item, including all its matching `CASES`.
+Keep controls that need different capabilities in separate items.
+
+The default L2 fixture checks its device before initialization and checks
+the actual pooled device again on reuse. L3 checks every allocated device
+before choosing the transport and creating the Worker. For an explicit
+`a3_fabric` requirement, A2 skips the item. An unmarked L3 scene using
+`mpi_platforms=("a3",)` still selects mailbox on A2. Custom fixtures that
+replace the framework allocation and remote Network1 devices are outside
+this marker's scope.
+
+Mark Direct MPI parameters with `direct_mpi`. Add `requires_capability("a3_fabric")`
+only when the transfer needs A3 Fabric. For example, `local-mte-mpi` in
+`test_a3_host_source_domain.py` uses Direct MPI without Fabric and must run on A2.
+Keep independent native RDMA cases required and leave mailbox controls unmarked.
+
+| Allocation | Explicit Fabric requirement | L3 scene with `mpi_platforms=("a3",)` | Host-source peer reads |
+| ---------- | --------------------------- | ------------------------------------- | ---------------------- |
+| A2 (`a2a3`) | Skip the marked parameter | Mailbox | Keep independent local MTE cases |
+| A3 (`a2a3`) | Run | Direct MPI on Linux | Keep independent local MTE cases |
+| A5 PR, typically PCIe | — | — | Run MTE, skip Host URMA on PCIe |
+| A5 DT, typically UB | — | — | Run MTE and Host URMA on UB |
+
+Use `requires_capability("host_sdma_mapping")` for a transfer that needs Host
+SDMA on A2/A3. The framework queries `aclrtHostMemMapCapabilities` with
+`ACL_RT_HAC_TYPE_SDMA` on every allocated device, independently of Fabric.
+All devices must return 1. A 0 skips the transfer only if every query succeeded.
+Leave the Host-domain rejection check active so it can verify unsupported mappings.
+
+With `--environment-receipts`, the parent prints `HARDWARE_PROBE` lines from
+each case's JUnit properties, including setup skips. For example,
+`host_sdma_mapping={"4": 0, "7": 1}` pairs each allocated device ID with its
+result. Fabric checks, including automatic L3 transport selection on
+`mpi_platforms=("a3",)`, report `device_family`. Host URMA checks report
+`host_link` for each allocated A5 device.
+Use the node ID and outcome to distinguish a skipped transfer from a passing
+rejection check. These diagnostics do not grant coverage exemptions.
+
+The A5 decision follows the actual Host–Device links. HCCS also runs,
+with transfer verification on hardware still pending. A5 Device-only URMA
+and Host MTE need no Host URMA read requirement.
+
+The framework projects the requirement into one platform-scoped
+`coverage_skip` during collection. Collection and precompilation never
+query ACL. After allocation, isolated processes identify every local device.
+Any A2 or PCIe member rules out the corresponding transfer. An unknown model,
+unknown link, failed query or execution failure is an error. A setup skip
+does not count as an executed case. L4 local SDMA uses `fabric_export`
+for its distinct coverage reason. Network1 requires a qualified A3 pair.
+A local probe cannot certify the peer, so the two-host tests must run
+without a local capability skip.
+
+For L3 scenes that can run with either backend, use `mpi_platforms` without
+a skip mark. The `a2a3` entry selects MPI across both families and `a3`
+selects MPI only with Fabric. Add `a2a3sim` for Linux simulation. The
+framework checks initialized chip endpoints and reports `l2_transport`.
+For multi-device scripts the parent prints the verified backend with the
+case name and the devices used by its Worker.
+A mailbox result provides no Direct MPI evidence.
+
 ## Sharing an Example Between examples/ and tests/st/
 
 If similar coverage exists in both `examples/` and `tests/st/`, collapse it into a single `test_*.py`: small cases get `platforms: ["a2a3sim", "a2a3"]`; large benchmark cases get `platforms: ["a2a3"], "manual": True`.

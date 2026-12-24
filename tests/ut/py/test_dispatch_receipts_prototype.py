@@ -17,11 +17,13 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
+from test_test_environments import DEVICE_FIXTURES
 
 from simpler_setup.test_environments import verify_result_files
 
 ROOT = Path(__file__).resolve().parents[3]
 HOOKS = (
+    *DEVICE_FIXTURES,
     "pytest_addoption",
     "pytest_configure",
     "pytest_itemcollected",

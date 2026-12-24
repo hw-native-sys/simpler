@@ -22,6 +22,8 @@ import numpy as np
 from simpler.task_interface import AddressSpace, CommBufferSpec, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
+from simpler_setup.hardware import unsupported_reason, verify_l2_transport
+
 if __package__:
     from .host_comm_callable import RUNTIME, build_callable
 else:
@@ -125,8 +127,7 @@ def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime, l2_transport=
     initialized = []
     try:
         worker.init()
-        if l2_transport == "mpi":
-            assert worker._mpi_direct_worker_ids == [0, 1]
+        verify_l2_transport(worker, l2_transport, len(devices))
         scratch = worker.create_buffer(OUTPUT_BYTES)
 
         def initialize_host(domain):
@@ -251,8 +252,15 @@ if __name__ == "__main__":
     if options.prepare:
         build_callable()
     else:
+        devices = tuple(int(item) for item in options.devices.split(","))
+        if len(devices) != 2:
+            parser.error("--devices requires two devices")
+        reason = unsupported_reason("host_urma_read", "a5", devices)
+        if reason:
+            print(f"SKIP: {reason}")
+            sys.exit(77)
         run(
-            tuple(int(item) for item in options.devices.split(",")),
+            devices,
             staged=options.staged,
             aiv_blocks=options.aiv_blocks,
         )

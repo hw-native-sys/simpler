@@ -8,25 +8,19 @@
 # -----------------------------------------------------------------------------------------------------------
 """Fetch peer Device-domain data with SDMA through two local L3 workers."""
 
-import re
 from contextlib import ExitStack
-from pathlib import Path
 
 import pytest
 import torch
-from _task_interface import _host_log_directory  # pyright: ignore[reportMissingImports]
 from simpler.remote_l3_session import get_inner_handle
 from simpler.task_interface import AddressSpace, CommBufferSpec, CommDomainRef, DataType, TaskArgs, TensorArgType
 from simpler.worker import RemoteCallable, Worker
 
 from examples.a2a3.tensormap_and_ringbuffer.sdma_async_completion_demo import test_sdma_async_completion_demo as scene
 from simpler_setup import SceneTestLevel, scene_level
-from tests.st.worker.comm_domain.fabric import A2_FABRIC_SKIP, require_a3_fabric
 
 _RUNTIME = "tensormap_and_ringbuffer"
 _BUFFERS = ("input", "out", "result")
-_FABRIC_UNSUPPORTED = "L4 Device domains require Fabric V2 handle export (ACL_ERROR_RT_FEATURE_NOT_SUPPORT)"
-_FABRIC_EXPORT_UNSUPPORTED = re.compile(r"\[global domain rank \d+\] export Fabric handle -> 207000(?:\s|$)")
 
 
 @scene_level(SceneTestLevel.NODE)
@@ -35,7 +29,7 @@ _FABRIC_EXPORT_UNSUPPORTED = re.compile(r"\[global domain rank \d+\] export Fabr
 @pytest.mark.sdma
 @pytest.mark.device_count(2)
 @pytest.mark.usefixtures("drain_host_log")
-@pytest.mark.coverage_skip(platforms=["a2a3"], reason=_FABRIC_UNSUPPORTED)
+@pytest.mark.requires_capability("fabric_export")
 def test_sdma_between_local_l3_workers(st_platform, st_device_ids):
     chip = scene.TestSdmaAsyncCompletionDemo()._compile_l3_callables(st_platform)["sdma_async_completion"]  # noqa: SLF001
     with ExitStack() as cleanup:
@@ -61,7 +55,7 @@ def test_sdma_between_local_l3_workers(st_platform, st_device_ids):
             forwards.append(worker.register(_forward_peer_fetch(handle, rank)))
         worker.register(chip)
         worker.init()
-        _run_peer_fetch(worker, nodes, forwards, cleanup)
+        _run_peer_fetch(worker, nodes, forwards)
 
 
 @scene_level(SceneTestLevel.NODE)
@@ -71,10 +65,9 @@ def test_sdma_between_local_l3_workers(st_platform, st_device_ids):
 @pytest.mark.device_count(2)
 @pytest.mark.direct_mpi
 @pytest.mark.usefixtures("drain_host_log")
-@pytest.mark.coverage_skip(platforms=["a2a3"], reason=A2_FABRIC_SKIP)
+@pytest.mark.requires_capability("a3_fabric")
 def test_sdma_between_mpi_l3_workers(st_platform, st_device_ids, require_mpi):
     require_mpi(native=True, default_mpich=True)
-    require_a3_fabric(st_device_ids[0])
     chip = scene.TestSdmaAsyncCompletionDemo()._compile_l3_callables(st_platform)["sdma_async_completion"]  # noqa: SLF001
     deployment = {
         "children": [
@@ -94,7 +87,7 @@ def test_sdma_between_mpi_l3_workers(st_platform, st_device_ids, require_mpi):
         nodes = list(range(scene.NRANKS))
         forward = worker.register(RemoteCallable(f"{__name__}:_forward_mpi_peer_fetch"), workers=nodes)
         worker.init()
-        _run_peer_fetch(worker, nodes, [forward] * scene.NRANKS, cleanup, digest=bytes(handle.digest))
+        _run_peer_fetch(worker, nodes, [forward] * scene.NRANKS, digest=bytes(handle.digest))
 
 
 def _forward_mpi_peer_fetch(orch, args, cfg):
@@ -123,7 +116,7 @@ def _submit_peer_fetch(orch, args, cfg, chip, rank):
     orch.submit_next_level(chip, chip_args, cfg, worker=0)
 
 
-def _run_peer_fetch(worker, nodes, forwards, cleanup, *, digest=None):
+def _run_peer_fetch(worker, nodes, forwards, *, digest=None):
     nbytes = scene.N * scene.DTYPE_NBYTES
     inputs = [torch.arange(scene.N, dtype=torch.float32) + rank * 100000 for rank in range(scene.NRANKS)]
     sentinel = torch.full((scene.N,), -77.0, dtype=torch.float32).numpy().tobytes()
@@ -170,7 +163,7 @@ def _run_peer_fetch(worker, nodes, forwards, cleanup, *, digest=None):
                 actual = torch.frombuffer(bytearray(data), dtype=torch.float32)
                 torch.testing.assert_close(actual, golden, rtol=0, atol=0, msg=f"rank={rank} buffer={name}")
 
-    _allocate_device_domain(worker, allocate, cleanup)
+    worker.run(worker.register(allocate, kind="orch"))
     domain = domains[0]
     try:
         assert domain.memory_source == AddressSpace.DEVICE
@@ -180,24 +173,3 @@ def _run_peer_fetch(worker, nodes, forwards, cleanup, *, digest=None):
     finally:
         domain.release()
     assert domain.freed and worker.live_domains == {}
-
-
-def _allocate_device_domain(worker, allocate, cleanup):
-    directory = _host_log_directory()
-    assert directory
-    log_dir = Path(directory)
-    offsets = {path: path.stat().st_size for path in log_dir.glob("host.*.log")}
-    try:
-        worker.run(worker.register(allocate, kind="orch"))
-    except RuntimeError as error:
-        if "comm_global_domain_prepare failed with code -1" not in str(error):
-            raise
-        # Worker shutdown drains the child Host-log writers before diagnostics are read.
-        cleanup.close()
-        # Only diagnostics emitted by this allocation establish unsupported Fabric export.
-        diagnostics = "".join(
-            path.read_bytes()[offsets.get(path, 0) :].decode(errors="replace") for path in log_dir.glob("host.*.log")
-        )
-        if _FABRIC_EXPORT_UNSUPPORTED.search(diagnostics):
-            pytest.skip(_FABRIC_UNSUPPORTED)
-        raise

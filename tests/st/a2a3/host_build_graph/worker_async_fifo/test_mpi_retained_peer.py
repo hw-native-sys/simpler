@@ -19,10 +19,10 @@ from simpler.task_interface import CommBufferSpec, DataType, SpmdTaskArgs, TaskA
 from simpler.worker import Worker
 
 from simpler_setup import SceneTestLevel, scene_level
+from simpler_setup.hardware import verify_l2_transport
 from simpler_setup.scene_test import compile_chip_callable_spec, l3_compile_cache_key
 from tests.st.a2a3.host_build_graph.worker_async_fifo.device_gate import device_gate_environment
 from tests.st.a2a3.host_build_graph.worker_async_fifo.mpi_peer_gate import PEER_COUNT, PeerGates, payload
-from tests.st.worker.comm_domain import fabric
 
 _NBYTES = PEER_COUNT * 4
 _RANKS = (0, 1)
@@ -64,11 +64,10 @@ def _observe_ranks(monkeypatch, directory):
 @pytest.mark.direct_mpi
 @pytest.mark.precompile(prepare=_peer_read)
 @pytest.mark.manual(["a2a3"])
-@pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
+@pytest.mark.requires_capability("a3_fabric")
 @pytest.mark.parametrize("submission", _SUBMISSIONS)
 def test_mpi_same_domain_peer_enqueue_and_result(st_platform, st_device_ids, require_mpi, monkeypatch, submission):
     require_mpi(native=True, default_mpich=True)
-    fabric.require_a3_fabric(st_device_ids[0])
     chip = _peer_read(st_platform)
     _observe_ranks(monkeypatch, Path(__file__).parent)
     with (
@@ -79,6 +78,7 @@ def test_mpi_same_domain_peer_enqueue_and_result(st_platform, st_device_ids, req
     ):
         handle = worker.register(chip)
         worker.init()
+        verify_l2_transport(worker, "mpi", 2)
         _exercise_peer_reads(worker, handle, (submission, submission))
 
 
@@ -89,7 +89,6 @@ def test_mpi_same_domain_peer_enqueue_and_result(st_platform, st_device_ids, req
 @pytest.mark.network1_remote_device_count(1)
 @pytest.mark.direct_mpi
 @pytest.mark.precompile(prepare=_peer_read)
-@pytest.mark.coverage_skip(reason=fabric.A2_FABRIC_SKIP, platforms=["a2a3"])
 @pytest.mark.parametrize("submissions", list(product(_SUBMISSIONS, repeat=2)), ids="-".join)
 def test_mpi_same_domain_peer_network1(
     st_platform,
@@ -104,7 +103,6 @@ def test_mpi_same_domain_peer_network1(
     submissions,
 ):
     require_mpi(native=True, default_mpich=True)
-    fabric.require_a3_fabric(st_device_ids[0])
     host, rank_python = network1_mpi
     peer = st_network1_peer.host
     assert host != peer
@@ -129,6 +127,7 @@ def test_mpi_same_domain_peer_network1(
     ):
         handle = worker.register(chip)
         worker.init()
+        verify_l2_transport(worker, "mpi", 2)
         _exercise_peer_reads(worker, handle, submissions, network_host=host)
 
     reports = [

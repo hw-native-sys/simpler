@@ -136,10 +136,8 @@ def test_mpi_prerequisites_require_mpirun_on_path(launcher, monkeypatch, require
         ("Ascend910_9392", None, 1, "SoC probe failed"),
     ],
 )
-def test_nested_deferred_notify_classifies_host_soc(tmp_path, monkeypatch, model, family, probe_rc, outcome):
-    from simpler_setup import a3_fabric  # noqa: PLC0415
-    from tests.st.worker.comm_domain import fabric  # noqa: PLC0415
-    from tests.st.worker.comm_domain.deferred_notify import test_deferred_notify_remote_l2 as scene  # noqa: PLC0415
+def test_fabric_classifies_allocated_soc(tmp_path, monkeypatch, model, family, probe_rc, outcome):
+    from simpler_setup import a3_fabric, hardware  # noqa: PLC0415
 
     monkeypatch.setenv("ASCEND_HOME_PATH", str(tmp_path))
     # Exercise both CANN layouts and prefer the process architecture.
@@ -150,33 +148,22 @@ def test_nested_deferred_notify_classifies_host_soc(tmp_path, monkeypatch, model
     if family is not None:
         (configs / f"{model}.ini").write_text(f"Short_SoC_version={family}\n", encoding="utf-8")
     probe = Mock(return_value=SimpleNamespace(returncode=probe_rc, stdout=json.dumps(model), stderr="ACL failure"))
-    run_nested = Mock()
-    require_mpi = Mock()
-    calls = Mock()
-    calls.attach_mock(require_mpi, "require_mpi")
-    calls.attach_mock(probe, "probe")
     monkeypatch.setattr(a3_fabric, "subprocess", SimpleNamespace(run=probe))
-    monkeypatch.setattr(scene, "_run_nested_deferred_notify", run_nested)
-    if outcome == "pass":
-        scene.test_nested_deferred_notify("a2a3", [4, 5], tmp_path, require_mpi)
-        run_nested.assert_called_once_with(tmp_path, "a2a3", "127.0.0.1", [4, 5])
-    elif outcome == "skip":
-        with pytest.raises(pytest.skip.Exception, match=fabric.A2_FABRIC_SKIP):
-            scene.test_nested_deferred_notify("a2a3", [4, 5], tmp_path, require_mpi)
+    if outcome in ("pass", "skip"):
+        reason = hardware.unsupported_reason("a3_fabric", "a2a3", [4, 5])
+        assert reason == (hardware.REQUIREMENTS["a3_fabric"].reason if outcome == "skip" else None)
     else:
         with pytest.raises(RuntimeError, match=outcome):
-            scene.test_nested_deferred_notify("a2a3", [4, 5], tmp_path, require_mpi)
-    if outcome != "pass":
-        run_nested.assert_not_called()
-    assert calls.mock_calls == [
-        call.require_mpi(native=True, default_mpich=True),
-        call.probe(
-            [sys.executable, "-c", a3_fabric._DEVICE_SOC_PROBE, "4"],
+            hardware.unsupported_reason("a3_fabric", "a2a3", [4, 5])
+    assert probe.call_args_list == [
+        call(
+            [sys.executable, "-c", a3_fabric._DEVICE_SOC_PROBE, device],
             capture_output=True,
             text=True,
             timeout=30,
             check=False,
-        ),
+        )
+        for device in (["4", "5"] if outcome in ("pass", "skip") else ["4"])
     ]
 
 
@@ -1253,18 +1240,63 @@ def test_a5_native_rdma_requires_tmr(transport):
         assert domain(tmr, "rdma").workspace_engines == ("rdma",)
 
 
-def test_mpi_fabric_scenes_reject_a2_before_worker_start(monkeypatch):
-    from examples.workers.l3.allreduce import test_allreduce as allreduce  # noqa: PLC0415
-    from tests.st.worker.comm_domain import fabric  # noqa: PLC0415
-    from tests.st.worker.comm_domain.deferred_notify import test_deferred_notify_remote_l2 as scene  # noqa: PLC0415
+@pytest.mark.parametrize("capabilities, skip", [([1, 1], False), ([0, 1], True), ([1, 0], True), ([0, 0], True)])
+def test_host_sdma_mapping_is_independent_of_fabric(monkeypatch, capabilities, skip):
+    from simpler_setup import hardware  # noqa: PLC0415
 
-    monkeypatch.setattr(allreduce, "run", Mock(side_effect=AssertionError("ran Fabric on A2")))
-    monkeypatch.setattr(scene, "Worker", Mock(side_effect=AssertionError("started a Fabric worker on A2")))
-    monkeypatch.setattr(fabric, "require_a3_fabric", lambda _: pytest.skip("A2"))
-    with pytest.raises(pytest.skip.Exception, match="A2"):
-        allreduce.test_allreduce("a2a3", [4, 5], None, Mock())
-    with pytest.raises(pytest.skip.Exception, match="A2"):
-        scene.test_deferred_notify_producer_failure("a2a3", [4, 5], None, monkeypatch, None, Mock(), False)
+    probe = Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps(capabilities)))
+    monkeypatch.setattr(hardware.subprocess, "run", probe)
+    assert hardware.unsupported_reason("host_sdma_mapping", "a2a3sim", [4, 7]) is None
+    probe.assert_not_called()
+    reason = hardware.unsupported_reason("host_sdma_mapping", "a2a3", [4, 7])
+    assert reason == ("Host SDMA unsupported on the allocated devices" if skip else None)
+    probe.assert_called_once()
+    assert probe.call_args.args[0] == [
+        sys.executable,
+        str(Path(hardware.__file__).with_name("probe_host_sdma.py")),
+        "4",
+        "7",
+    ]
+
+
+@pytest.mark.parametrize("rc, output", [(1, "[0, 1]"), (0, ""), (0, "[0]"), (0, "[0, 2]"), (0, "[0, false]")])
+def test_host_sdma_mapping_rejects_failed_or_invalid_probe(monkeypatch, rc, output):
+    from simpler_setup import hardware  # noqa: PLC0415
+
+    monkeypatch.setattr(hardware.subprocess, "run", Mock(return_value=subprocess.CompletedProcess([], rc, output)))
+    with pytest.raises(RuntimeError, match="Host SDMA"):
+        hardware.unsupported_reason("host_sdma_mapping", "a2a3", [4, 7])
+
+
+@pytest.mark.parametrize("rc, value", [(37, 1), (0, -1)])
+def test_host_sdma_unsupported_does_not_mask_later_query_error(monkeypatch, rc, value):
+    from simpler_setup import probe_host_sdma  # noqa: PLC0415
+
+    acl = Mock()
+    acl.aclInit.return_value = acl.aclFinalize.return_value = 0
+    acl.aclrtSetDevice.return_value = acl.aclrtResetDevice.return_value = 0
+
+    def query(device, kind, result):
+        assert kind == 6
+        ctypes.cast(result, ctypes.POINTER(ctypes.c_int))[0] = 0 if device == 4 else value
+        return 0 if device == 4 else rc
+
+    acl.aclrtHostMemMapCapabilities.side_effect = query
+    monkeypatch.setattr(ctypes, "CDLL", lambda _: acl)
+    with pytest.raises(RuntimeError, match=rf"device=7, rc={rc}, value={value}"):
+        probe_host_sdma.host_sdma_capabilities([4, 7])
+    assert acl.aclrtSetDevice.call_args_list == acl.aclrtResetDevice.call_args_list == [call(4), call(7)]
+    acl.aclFinalize.assert_called_once_with()
+
+
+def test_a2_does_not_mask_second_fabric_probe_failure(monkeypatch):
+    from simpler_setup import a3_fabric, hardware  # noqa: PLC0415
+
+    probe = Mock(side_effect=[False, RuntimeError("device 5 failed")])
+    monkeypatch.setattr(a3_fabric, "supports_a3_fabric", probe)
+    with pytest.raises(RuntimeError, match="device 5 failed"):
+        hardware.fabric_transport("a2a3", [4, 5])
+    assert probe.call_args_list == [call(4), call(5)]
 
 
 def test_native_domain_context_checks_target_and_revokes_on_release(monkeypatch):

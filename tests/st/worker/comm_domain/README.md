@@ -15,22 +15,24 @@ deferred completion under the `tensormap_and_ringbuffer` runtime.
 
 The isolated `sdma` partition includes [Direct MPI Host SDMA](test_a3_mpi_workspaces.py).
 It uses two local chips in reverse order and checks two runs on the same domain.
-A zero Host mapping capability on either chip skips the transfer.
+The `host_sdma_mapping` requirement skips this transfer if either chip reports
+zero Host SDMA mapping support. It is independent of A3 Fabric. The
+[Host-domain test](test_a3_host_source_domain.py) still checks rejection on
+unsupported devices, including through its mailbox control.
 The [MPI RDMA example](../../../../examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/test_rdma_async_completion_demo.py)
 requires one unique RoCE IPv4 address per chip and runs only by explicit selection.
-With Linux, matching MPICH and mpi4py, and two allocated A3 devices, run each case separately.
+With Linux, matching MPICH and mpi4py, and two allocated devices, run each case separately.
 
 ```bash
-python -m pytest tests/st/worker/comm_domain/test_a3_mpi_workspaces.py --platform a2a3 --device "$TASK_DEVICE" --require-direct-mpi
+python -m pytest tests/st/worker/comm_domain/test_a3_mpi_workspaces.py::test_mpi_host_sdma --platform a2a3 --device "$TASK_DEVICE" --require-direct-mpi
 python -m pytest examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/test_rdma_async_completion_demo.py::test_mpi_rdma --platform a2a3 --device "$TASK_DEVICE" --manual only --require-direct-mpi
 ```
 
 The L4 local SDMA test is a `NODE` scene because all participants run on one
 Host. Its `sdma` marker selects the single-Host SDMA CI partition. It requires
-Fabric V2 handle export even on one Host. A native export rejection with
-`ACL_ERROR_RT_FEATURE_NOT_SUPPORT` is an explicitly recorded coverage skip;
-all other allocation and execution failures remain errors. A skipped case
-does not verify SDMA transfer or its dependent consumer.
+Fabric V2 handle export even on one Host. The framework skips the case
+on confirmed A2 hardware before starting Workers. Export and execution
+failures on a qualified allocation fail the case.
 
 These are runtime-mechanism tests rather than public communication-API
 tutorials. For a direct `Worker` communication-domain walkthrough, see

@@ -16,6 +16,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
 
 from simpler_setup import Scalar, SceneTestCase, SceneTestLevel, TaskArgsBuilder, TensorArg, scene_level, scene_test
+from simpler_setup.hardware import verify_l2_transport
 from simpler_setup.scene_test import _rehosted_buffer_for
 
 COUNT = 64
@@ -150,6 +151,7 @@ def test_mpi_rdma(st_platform, st_device_ids, require_mpi):
         entries = scene._compile_l3_callables(st_platform)  # noqa: SLF001
         entries["rdma"] = worker.register(entries["rdma"])
         worker.init()
+        verify_l2_transport(worker, None, 2)
         scene._run_and_validate_l3(worker, entries, {}, scene.CASES[0], rounds=2)  # noqa: SLF001
         assert not worker.live_domains
 

@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Selection and expected rank data for the two-card RDMA scenes."""
 
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -21,6 +23,51 @@ from examples.a2a3.tensormap_and_ringbuffer.rdma_async_completion_demo import te
 from examples.a5.tensormap_and_ringbuffer.rdma_deferred_completion_demo import test_rdma_deferred_completion_demo as a5
 
 _ROOT = Path(__file__).resolve().parents[3]
+
+
+def test_manual_mpi_rdma_and_mailbox_controls_remain_required(tmp_path):
+    examples = ("allreduce", "domain_rank_map", "dual_domain_overlap", "ep_dispatch_combine", "ffn_tp_parallel")
+    inventory = tmp_path / "inventory.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            demo.__file__,
+            *(f"examples/workers/l3/{name}" for name in examples),
+            "--collect-only",
+            "--platform=a2a3",
+            "--manual=only",
+            "--environment-receipts",
+            "--verify-feature-coverage",
+            "-p",
+            "simpler_setup.tools.collection_inventory",
+            "--collection-inventory",
+            str(inventory),
+        ],
+        cwd=_ROOT,
+        env={key: value for key, value in os.environ.items() if not key.startswith("PYTEST_XDIST_")},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    data = json.loads(inventory.read_text())
+    required = data["policy"]["required_nodeids"]
+    assert any(node.endswith("::test_mpi_rdma") for node in required)
+    for name in examples:
+        assert any(node.endswith(f"::test_{name}[mailbox]") for node in required)
+        fabric = [
+            case
+            for case in data["cases"]
+            if f"::test_{name}[" in case["nodeid"] and not case["nodeid"].endswith("[mailbox]")
+        ]
+        assert len(fabric) == 1 and fabric[0]["nodeid"] not in required
+        assert (
+            fabric[0]["feature"]["allowed_skip"]
+            == "Direct MPI device domains require A3 Fabric on all allocated devices"
+        )
 
 
 @pytest.mark.parametrize("module,platform", [(demo, "a2a3"), (a5, "a5")])

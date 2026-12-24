@@ -147,6 +147,146 @@ def test_missing_classification_cannot_hide_behind_k(execution):
     assert "feature classification" in result.stderr
 
 
+def test_fabric_requirement_only_exempts_the_mpi_parameter(execution):
+    source = (
+        SOURCE
+        + """
+from types import SimpleNamespace
+from simpler_setup import a3_fabric, hardware
+
+@pytest.fixture(autouse=True)
+def allocated_a2(monkeypatch):
+    monkeypatch.setattr(a3_fabric, "supports_a3_fabric", lambda device: False)
+
+@pytest.mark.runtime("host_build_graph")
+@pytest.mark.device_count(2)
+@pytest.mark.parametrize("transport", [
+    "mailbox",
+    pytest.param("mpi", marks=[pytest.mark.direct_mpi, pytest.mark.requires_capability("a3_fabric")]),
+])
+def test_domain(st_device_ids, transport):
+    assert transport == "mailbox"
+    hardware.verify_l2_transport(SimpleNamespace(_mpi_direct_worker_ids=[]), transport, len(st_device_ids))
+"""
+    )
+    result, plan, paths = execution(source, "--verify-feature-coverage", "--require-direct-mpi", "--device", "4,5")
+    assert result.returncode == 0, result.stdout + result.stderr
+    content = json.loads(plan.read_text())
+    required = content["coverage"]["required_nodeids"]
+    assert "test_cpu.py::test_domain[mailbox]" in required
+    assert "test_cpu.py::test_domain[mpi]" not in required
+    transports = [
+        (case.get("name"), prop.get("value"))
+        for path in paths
+        for case in ET.parse(path).iter("testcase")
+        for prop in case.findall("properties/property[@name='l2_transport']")
+    ]
+    assert transports == [("test_domain[mailbox]", "mailbox")]
+    assert 'device_family={"4": "A2", "5": "A2"} outcome=skipped nodeid=test_cpu.py::test_domain[mpi]' in result.stdout
+    report = json.loads(plan.with_suffix(".coverage.json").read_text())
+    group = report["groups"]["program/host_build_graph"]
+    assert group["selected"] == 3 and group["executed"] == group["passed"] == 2 and group["skipped"] == 1
+
+
+def test_inherited_default_worker_skips_before_init_and_reports_all_devices(execution):
+    source = (
+        SOURCE
+        + """
+from simpler_setup import SceneTestCase, a3_fabric
+
+@pytest.fixture(autouse=True)
+def allocated_devices(monkeypatch):
+    monkeypatch.setattr(a3_fabric, "supports_a3_fabric", lambda device: device == 5)
+    monkeypatch.setattr("simpler.worker.Worker", lambda **kw: pytest.fail("unexpected Worker"))
+
+@pytest.mark.requires_capability("a3_fabric")
+class FabricScene(SceneTestCase):
+    _st_level = 3
+    _st_runtime = "host_build_graph"
+    _st_runtime_product = "kernel"
+    _st_execution_mode = "eager"
+    _st_mpi_platforms = ("a3",)
+    CASES = [{"name": "peer", "platforms": ["a2a3"], "config": {"device_count": 2}}]
+
+class TestPeer(FabricScene):
+    pass
+"""
+    )
+    result, plan, paths = execution(source, "--verify-feature-coverage", "--device", "4,5")
+    assert result.returncode == 0, result.stdout + result.stderr
+    required = json.loads(plan.read_text())["coverage"]["required_nodeids"]
+    assert "test_cpu.py::TestPeer::test_run" not in required
+    (case,) = [
+        case
+        for path in paths
+        for case in ET.parse(path).iter("testcase")
+        if case.get("classname", "").endswith("TestPeer")
+    ]
+    skipped = case.find("skipped")
+    assert skipped is not None
+    assert "all allocated devices" in skipped.get("message", "")
+    assert [p.get("value") for p in case.findall("properties/property[@name='hardware_probe']")] == [
+        'device_family={"4": "A2", "5": "A3"}'
+    ]
+
+
+def test_custom_worker_cannot_grant_an_unchecked_skip(execution):
+    source = (
+        SOURCE
+        + """
+@pytest.fixture
+def st_worker():
+    return object()
+
+@pytest.mark.requires_capability("a3_fabric")
+def test_custom(st_worker):
+    pass
+"""
+    )
+    result, _, _ = execution(source)
+    assert result.returncode != 0
+    assert "requires_capability needs" in result.stderr
+
+
+def test_host_sdma_mapping_exempts_only_the_transfer(execution):
+    source = (
+        SOURCE
+        + """
+from simpler_setup import hardware
+
+@pytest.fixture(autouse=True)
+def host_mapping(monkeypatch):
+    monkeypatch.setattr(hardware, "_probe_devices", lambda script, label, devices: [0, 1])
+
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(2)
+@pytest.mark.direct_mpi
+@pytest.mark.requires_capability("host_sdma_mapping")
+def test_transfer(st_device_ids):
+    pytest.fail("unsupported transfer ran")
+
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(2)
+def test_rejection(st_device_ids):
+    assert hardware.host_sdma_capabilities(st_device_ids) == [0, 1]
+"""
+    )
+    result, plan, paths = execution(source, "--verify-feature-coverage", "--require-direct-mpi", "--device", "4,7")
+    assert result.returncode == 0, result.stdout + result.stderr
+    required = json.loads(plan.read_text())["coverage"]["required_nodeids"]
+    assert "test_cpu.py::test_transfer" not in required
+    assert "test_cpu.py::test_rejection" in required
+    group = json.loads(plan.with_suffix(".coverage.json").read_text())["groups"]["program/tensormap_and_ringbuffer"]
+    assert group["selected"] == 3 and group["executed"] == group["passed"] == 2 and group["skipped"] == 1
+    reasons = [skip.get("message") for path in paths for skip in ET.parse(path).iter("skipped")]
+    assert reasons == ["Host SDMA unsupported on the allocated devices"]
+    records = [line for line in result.stdout.splitlines() if line.startswith("HARDWARE_PROBE ")]
+    assert sorted(records) == [
+        'HARDWARE_PROBE host_sdma_mapping={"4": 0, "7": 1} outcome=passed nodeid=test_cpu.py::test_rejection',
+        'HARDWARE_PROBE host_sdma_mapping={"4": 0, "7": 1} outcome=skipped nodeid=test_cpu.py::test_transfer',
+    ]
+
+
 def test_allowed_skip_is_not_a_pass(execution):
     result, plan, _ = execution(SOURCE + OPTIONAL, "--verify-feature-coverage")
     assert result.returncode == 0, result.stdout + result.stderr

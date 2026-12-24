@@ -26,7 +26,18 @@ import pytest
 from simpler_setup import test_environments
 
 _ROOT = Path(__file__).resolve().parents[3]
+# Both isolated pytest harnesses need the real allocation dependencies at collection time.
+DEVICE_FIXTURES = (
+    "_check_allocated_capability",
+    "st_worker",
+    "_l2_poisoned",
+    "st_device_ids",
+    "device_pool",
+    "_l2_worker_pool",
+    "st_platform",
+)
 _HOOKS = (
+    *DEVICE_FIXTURES,
     "pytest_addoption",
     "pytest_configure",
     "pytest_sessionstart",

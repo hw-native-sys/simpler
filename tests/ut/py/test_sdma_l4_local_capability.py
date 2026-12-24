@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""The L4 SDMA scene distinguishes absent Fabric support from real failures."""
+"""The L4 SDMA scene propagates allocation failures after hardware qualification."""
 
 import importlib.util
 from pathlib import Path
@@ -25,34 +25,10 @@ def scene():
     return module
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        ("", "[global domain rank 0] export Fabric handle -> 207000\n", "prepare", True),
-        ("", "[global domain rank 0] export Fabric handle -> 207001\n", "prepare", False),
-        ("", "[global domain rank 0] export Fabric handle -> 2070001\n", "prepare", False),
-        ("", "[global domain rank 0] create local Fabric window -> 207000\n", "prepare", False),
-        ("", "[global domain rank 0] export Fabric handle -> 207000\n", "dispatch failed", False),
-        ("[global domain rank 0] export Fabric handle -> 207000\n", "new failure\n", "prepare", False),
-    ],
-)
-def test_only_current_fabric_export_unsupported_can_skip(scene, tmp_path, monkeypatch, case):
-    previous, diagnostic, error, unsupported = case
-    monkeypatch.setattr(scene, "_host_log_directory", lambda: str(tmp_path), raising=False)
-    log = tmp_path / "host.123.log"
-    log.write_text(previous)
-    message = "comm_global_domain_prepare failed with code -1" if error == "prepare" else error
-
+@pytest.mark.parametrize("error", ["comm_global_domain_prepare failed with code -1", "dispatch failed"])
+def test_fabric_execution_failure_cannot_skip(scene, error):
     def fail(_allocate):
-        with log.open("a") as stream:
-            stream.write(diagnostic)
-        raise RuntimeError(message)
+        raise RuntimeError(error)
 
-    expected = pytest.skip.Exception if unsupported else RuntimeError
-    with pytest.raises(expected):
-        scene._run_peer_fetch(
-            SimpleNamespace(run=fail, register=lambda graph, *, kind: graph),
-            [0, 1],
-            [],
-            SimpleNamespace(close=lambda: None),
-        )
+    with pytest.raises(RuntimeError, match=error):
+        scene._run_peer_fetch(SimpleNamespace(run=fail, register=lambda graph, *, kind: graph), [0, 1], [])

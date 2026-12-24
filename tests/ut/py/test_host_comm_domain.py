@@ -45,6 +45,7 @@ def test_standalone_prepare_uses_scene_cache_without_pytest(monkeypatch):
         monkeypatch.syspath_prepend(str(driver.parent))
         monkeypatch.setattr(sys, "argv", [str(driver), "--prepare"])
         with patch.dict(sys.modules, {"pytest": None, TestHostCommDomain.__module__: None}):
+            sys.modules.pop("host_comm_callable", None)
             runpy.run_path(str(driver), run_name="__main__")
 
         compile_chip.assert_called_once_with(*args)
@@ -63,9 +64,7 @@ def test_standalone_driver_prefers_checkout_over_installed_setup(tmp_path, monke
 @pytest.mark.parametrize(("rc", "link"), [(107001, -1), (0, 9)], ids=["query_failure", "unknown_link"])
 @pytest.mark.ut_arches("a5")
 def test_pcie_first_device_does_not_mask_second_device_error(monkeypatch, rc, link):
-    probe = (
-        Path(__file__).resolve().parents[3] / "examples/a5/tensormap_and_ringbuffer/host_comm_domain/probe_host_link.py"
-    )
+    probe = Path(__file__).resolve().parents[3] / "simpler_setup/probe_host_link.py"
     acl = Mock()
     acl.aclInit.return_value = acl.aclFinalize.return_value = 0
 
@@ -82,6 +81,58 @@ def test_pcie_first_device_does_not_mask_second_device_error(monkeypatch, rc, li
         runpy.run_path(str(probe), run_name="__main__")
     assert [call.args[0] for call in acl.aclrtGetDeviceInfo.call_args_list] == [2, 7]
     acl.aclFinalize.assert_called_once_with()
+
+
+@pytest.mark.ut_arches("a5")
+@pytest.mark.parametrize(
+    "links, skip",
+    [(["PCIe", "UB"], True), (["UB", "PCIe"], True), (["UB", "UB"], False), (["HCCS", "UB"], False)],
+)
+def test_host_urma_uses_allocated_links(monkeypatch, links, skip):
+    import json  # noqa: PLC0415
+
+    from simpler_setup import hardware  # noqa: PLC0415
+
+    probe = Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps(links)))
+    monkeypatch.setattr(hardware.subprocess, "run", probe)
+    properties = []
+    with hardware.record_hardware(properties):
+        assert hardware.unsupported_reason("host_urma_read", "a5sim", [2, 7]) is None
+        probe.assert_not_called()
+        reason = hardware.unsupported_reason("host_urma_read", "a5", [2, 7])
+    assert properties == [("hardware_probe", "host_link=" + json.dumps({"2": links[0], "7": links[1]}))]
+    assert reason == (hardware.REQUIREMENTS["host_urma_read"].reason if skip else None)
+    assert probe.call_args.args[0] == [
+        sys.executable,
+        str(Path(hardware.__file__).with_name("probe_host_link.py")),
+        "2",
+        "7",
+    ]
+
+
+@pytest.mark.ut_arches("a5")
+@pytest.mark.parametrize("rc, output", [(77, ""), (1, ""), (0, "invalid"), (0, '["PCIe"]'), (0, '["PCIe", "other"]')])
+def test_host_urma_rejects_incomplete_or_failed_probe(monkeypatch, rc, output):
+    from simpler_setup import hardware  # noqa: PLC0415
+
+    monkeypatch.setattr(hardware.subprocess, "run", Mock(return_value=subprocess.CompletedProcess([], rc, output)))
+    with pytest.raises(RuntimeError, match="Host link"):
+        hardware.unsupported_reason("host_urma_read", "a5", [2, 7])
+
+
+@pytest.mark.ut_arches("a5")
+def test_host_urma_standalone_pcie_skips_before_build(monkeypatch):
+    from simpler_setup import hardware  # noqa: PLC0415
+
+    driver = Path(__file__).resolve().parents[3] / "examples/a5/tensormap_and_ringbuffer/host_comm_domain/run.py"
+    monkeypatch.syspath_prepend(str(driver.parent))
+    monkeypatch.setattr(sys, "argv", [str(driver), "--devices", "2,7"])
+    probe = Mock(return_value=["PCIe", "UB"])
+    monkeypatch.setattr(hardware, "_host_links", probe)
+    with patch.dict(sys.modules), pytest.raises(SystemExit) as error:
+        runpy.run_path(str(driver), run_name="__main__")
+    assert error.value.code == 77
+    probe.assert_called_once_with((2, 7))
 
 
 def test_memory_source_is_part_of_reuse_identity():

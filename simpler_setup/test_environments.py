@@ -581,6 +581,8 @@ def verify_result_files(  # noqa: PLR0912
             errors.append(str(error))
             invalid.update(p.get("value") for p in case.findall("properties/property[@name='simpler_nodeid']"))
             continue
+        for probe in case.findall("properties/property[@name='hardware_probe']"):
+            print(f"HARDWARE_PROBE {probe.get('value')} outcome={outcome} nodeid={nodeid}", flush=True)
         executions[nodeid] = executions.get(nodeid, False) or executed
         attempts = observed.setdefault(nodeid, [])
         attempts.append((path, outcome))

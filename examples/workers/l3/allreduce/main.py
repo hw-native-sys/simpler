@@ -45,6 +45,7 @@ from simpler.task_interface import (  # noqa: E402
 from simpler.worker import Worker  # noqa: E402
 
 from simpler_setup.elf_parser import extract_text_section  # noqa: E402
+from simpler_setup.hardware import fabric_transport, verify_l2_transport  # noqa: E402
 from simpler_setup.kernel_compiler import KernelCompiler  # noqa: E402
 from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: E402
 
@@ -156,7 +157,10 @@ def run(device_ids: list[int], platform: str = "a2a3", *, l2_transport: str | No
 
     try:
         print("[allreduce] init worker...")
+        # Explicit placement creates an MPI session before init, even on default-mailbox platforms.
+        expected = "mpi" if worker._mpi_direct_session is not None else l2_transport
         worker.init()
+        verify_l2_transport(worker, expected, len(device_ids), platform=platform)
 
         domains = []
 
@@ -208,9 +212,13 @@ def main() -> int:
     parser.add_argument(
         "-d", "--device", default="0-1", help="Device range, e.g. '0-1' or '0-3'. 2 to 16 chips required."
     )
-    parser.add_argument("--l2-transport", choices=["mailbox", "mpi"], help="Use mailbox for A2 Device domains.")
+    parser.add_argument(
+        "--l2-transport", choices=["mailbox", "mpi"], help="Override automatic A2 mailbox / A3 MPI selection."
+    )
     cli = parser.parse_args()
-    return run(parse_device_range(cli.device), platform=cli.platform, l2_transport=cli.l2_transport)
+    devices = parse_device_range(cli.device)
+    transport = fabric_transport(cli.platform, devices, cli.l2_transport)
+    return run(devices, platform=cli.platform, l2_transport=transport)
 
 
 if __name__ == "__main__":

@@ -65,14 +65,95 @@ def test_a3_fabric_route_is_resolved_only_after_device_allocation(monkeypatch):
     selected = {scene: [_case("domain")], ordinary: [_case("ordinary")]}
     assert list(_standalone_worker_groups(selected, "a2a3").values()) == [[scene], [ordinary]]
     policy = _scene_l2_transport(scene, "a2a3")
-    monkeypatch.setattr("simpler_setup.a3_fabric.supports_a3_fabric", lambda device: device == 4)
+    monkeypatch.setattr("simpler_setup.a3_fabric.supports_a3_fabric", lambda device: device in (4, 6))
     assert _resolve_scene_transport(policy, [4, 6]) is None
     assert _resolve_scene_transport(policy, [5, 7]) == "mailbox"
+    assert _resolve_scene_transport(policy, [4, 7]) == "mailbox"
     assert _resolve_scene_transport("mailbox", []) == "mailbox"
     assert _scene_l2_transport(scene, "a2a3sim") is None
     assert _scene_l2_transport(scene, "a5") == "mailbox"
     monkeypatch.setattr("sys.platform", "darwin")
     assert _scene_l2_transport(scene, "a2a3") == "mailbox"
+
+
+def test_registered_requirement_uses_its_own_probe(monkeypatch):
+    from simpler_setup import hardware  # noqa: PLC0415
+
+    requirement = hardware.Requirement("a5", "test-only link", lambda devices: (["absent"] * len(devices), False))
+    monkeypatch.setitem(hardware.REQUIREMENTS, "test_link", requirement)
+    assert hardware.unsupported_reason("test_link", "a5", [4, 7]) == "test-only link"
+
+
+def test_fabric_cli_uses_mailbox_on_a2_unless_mpi_is_required(monkeypatch):
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    from examples.workers.l3.allreduce import main  # noqa: PLC0415
+    from simpler_setup import a3_fabric  # noqa: PLC0415
+
+    probe = Mock(return_value=False)
+    monkeypatch.setattr(a3_fabric, "supports_a3_fabric", probe)
+    monkeypatch.setattr(main, "run", Mock(return_value=0))
+    args = ["allreduce", "--device", "4-5", "--platform", "a2a3"]
+    monkeypatch.setattr("sys.argv", args)
+    assert main.main() == 0
+    main.run.assert_called_once_with([4, 5], platform="a2a3", l2_transport="mailbox")
+    monkeypatch.setattr("sys.argv", [*args, "--l2-transport", "mpi"])
+    with pytest.raises(RuntimeError, match="A3 Fabric"):
+        main.main()
+    main.run.assert_called_once()
+    probe.reset_mock()
+    monkeypatch.setattr("sys.argv", [*args, "--l2-transport", "mailbox"])
+    assert main.main() == 0
+    probe.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "placement, endpoints, backend",
+    [
+        ({}, [], "mailbox"),
+        ({"device_ips": [None, None]}, [0, 1], "direct_mpi"),
+        ({"device_ips": [None, None]}, [0], None),
+        ({"device_ips": [None, None]}, [], None),
+    ],
+)
+def test_allreduce_checks_a5_placement_before_reporting_transport(monkeypatch, capsys, placement, endpoints, backend):
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    from examples.workers.l3.allreduce import main  # noqa: PLC0415
+
+    class Verified(Exception):
+        pass
+
+    def initialize(worker):
+        worker._mpi_direct_worker_ids = endpoints
+
+    monkeypatch.setattr(main, "build_chip_callable", Mock())
+    monkeypatch.setattr(main.Worker, "register", Mock())
+    monkeypatch.setattr(main.Worker, "init", initialize)
+    monkeypatch.setattr(main.Worker, "run", Mock(side_effect=Verified))
+    with pytest.raises(Verified if backend else RuntimeError, match=None if backend else "Direct MPI"):
+        main.run([0, 1], platform="a5sim", **placement)
+    output = capsys.readouterr().out
+    if backend:
+        assert f"l2_transport={backend}" in output
+    else:
+        assert "l2_transport=" not in output
+
+
+def test_standalone_rejects_partial_mpi_route_and_closes_worker(monkeypatch):
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("simpler_setup.a3_fabric.supports_a3_fabric", lambda _: True)
+    worker = Mock(_mpi_direct_worker_ids=[0])
+    monkeypatch.setattr("simpler.worker.Worker", Mock(return_value=worker))
+    cls = _cls("Domain")
+    cls._st_mpi_platforms = ("a3",)
+    cls.CALLABLE = {}
+    args = SimpleNamespace(platform="a2a3", device_ids=[2, 7])
+    with pytest.raises(RuntimeError, match="Direct MPI"):
+        _create_standalone_worker([cls], 3, args, {cls: [_case("domain", device_count=2)]})
+    worker.close.assert_called_once_with()
 
 
 def test_runtime_and_level_still_separate_groups():
@@ -192,14 +273,15 @@ def test_both_worker_factories_leave_admission_to_the_runtime(monkeypatch, autom
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         pool = SimpleNamespace(allocate=lambda count: [0], release=lambda ids: None)
-        fixture = module.st_worker.__wrapped__(
-            SimpleNamespace(node=SimpleNamespace(cls=cls)), "a2a3", pool, module._L2WorkerPool(), set()
-        )
+        request = SimpleNamespace(node=SimpleNamespace(cls=cls, get_closest_marker=lambda name: None))
+        check = module._check_allocated_capability.__wrapped__(request, "a2a3")
+        fixture = module.st_worker.__wrapped__(request, "a2a3", pool, module._L2WorkerPool(), set(), check)
         next(fixture)
         with pytest.raises(StopIteration):
             next(fixture)
     controls = {"pipeline_depth", "launch_depth", "pending_run_depth", "workspace_budget_bytes"}
     assert len(captured) == 1
+    assert captured[0]["l2_transport"] == "mailbox"
     assert controls.isdisjoint(captured[0])
     assert len(initialized) == 1
     assert initialized[0].ring_task_window == [32768, 0, 0, 0]
