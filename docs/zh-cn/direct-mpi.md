@@ -65,7 +65,7 @@ with Worker(level=4, deployment=deployment, platform="a2a3sim") as worker:
 
 自动部署要求 Linux，两台机器都要安装[匹配的 MPICH、mpi4py 和原生扩展](../developer-guide.md#building-with-mpi)。使用 SSH 启动时，先确认控制器能免交互登录对端。两台机器的工作目录可以不同。将 `mpi_python_executable` 设为两端相同的绝对路径，各自的启动脚本切换到本机代码目录并调用本机解释器。
 
-应用主线程调用第一个 MPI Worker 的 `init()`。Supervisor 启动执行进程并等待就绪，应用进程作为 rank 0 继续运行。启动和清理报告需要各主机能连接控制器的监听地址。任务和控制请求通过 [MPI 协议](../direct-mpi/protocol.md) 传输。`close()` 停止接收新任务，等待在途任务结束，再关闭各进程。发生心跳超时时，复用资源前应查看各 rank 的清理报告。
+应用主线程调用第一个 MPI Worker 的 `init()`。Supervisor 启动执行进程并等待就绪，应用进程作为 rank 0 继续运行。启动和清理报告需要各主机能连接控制器的监听地址。任务和控制请求通过 [MPI 协议](../direct-mpi/protocol.md) 传输。`close()` 停止接收新任务，等待在途任务结束，再关闭各进程。由 Worker 启动时，每个执行进程都要确认收到关闭命令，所有 rank 都要确认清理成功。缺少最终报告或清理失败时，即使启动器正常退出，`close()` 也会报错。心跳超时可能触发协调退出。复用资源前应查看各 rank 的清理报告。
 
 - 同机 Host 张量通过文件描述符共享映射。跨机传递连续视图时，调度器在依赖满足后发送输入，成功完成后回写输出。设备常驻数据可使用[设备缓冲区或通信域](../direct-mpi/buffers.md)。
 - Direct MPI 的 `copy_to` 和 `copy_from` 要求 Host 缓冲区与设备分配来自同一个 Worker。即使两棵树的芯片和缓冲区编号相同，也不能混用句柄。最后一次使用结束后，由创建者用原句柄调用 `release_buffer` 释放 Host 缓冲区。

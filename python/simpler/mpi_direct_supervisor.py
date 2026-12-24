@@ -434,6 +434,17 @@ def _wait_for_runtime_failure(
             if remaining <= 0 or select.select([control], [], [], min(0.1, remaining))[0]:
                 receiver.request_failure(f"{ledger.snapshot()[0].role} application cleanup was not confirmed")
                 break
+        # Executor reports are acknowledged synchronously before those processes
+        # exit. Only the application (outside mpirun) can still be finishing.
+        unconfirmed = [
+            rank
+            for rank, report in ledger.snapshot().items()
+            if report.sequence != 2
+            or report.cleanup != "succeeded"
+            or report.command != ("observed" if rank else "not_observed")
+        ]
+        if unconfirmed:
+            receiver.request_failure(f"MPI Worker shutdown not confirmed for ranks {unconfirmed}")
     return status or int(receiver.wait_for_failure(0))
 
 

@@ -118,8 +118,11 @@ can share a window of that allocation through `remote_export()` and
 device windows.
 
 `close()` stops admission, drains accepted work and requests shutdown.
-A missing heartbeat can trigger a coordinated failure. Check each rank's
-cleanup report before reusing its resources.
+For a Worker-managed launch, every executor must acknowledge shutdown and
+every rank must confirm successful cleanup. If a final report is missing
+or reports failure, `close()` raises even when the launcher exits successfully.
+Check the per-rank cleanup records before reusing resources. A missing
+heartbeat can trigger a coordinated failure.
 
 ## Examples
 

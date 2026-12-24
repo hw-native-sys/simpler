@@ -170,6 +170,36 @@ def test_external_receiver_accepts_all_ranks_independently(ledger):
     assert [item.cleanup for item in ledger.snapshot().values()] == ["succeeded", "succeeded", "failed"]
 
 
+@pytest.mark.parametrize(
+    "final",
+    [
+        None,
+        _record(2, sequence=1, cleanup="unknown"),
+        _record(2, cleanup="failed", failures=("release",)),
+        _record(2, command="not_observed"),
+        _record(2),
+    ],
+    ids=["missing", "ack-only", "failed", "no-shutdown", "complete"],
+)
+def test_worker_shutdown_requires_confirmation_after_launcher_success(ledger, final):
+    ledger.accept(_record(0))
+    ledger.accept(_record(1))
+    if final is not None:
+        ledger.accept(final)
+    proc: Any = SimpleNamespace(poll=lambda: 0, wait=lambda: 0)
+    with (
+        _CleanupReceiver("127.0.0.1", "token", ledger, coordinate_failure=True) as receiver,
+        socket.socket() as control,
+    ):
+        status = mpi_direct_supervisor._wait_for_runtime_failure(proc, receiver, ledger, 1, control)
+        if final == _record(2):
+            assert status == 0
+            assert receiver.failure is None
+        else:
+            assert status != 0
+            assert "ranks [2]" in receiver.failure
+
+
 @pytest.mark.parametrize("missing_peer", [False, True])
 def test_runtime_failure_notifies_peers_and_waits_for_cleanup(ledger, monkeypatch, missing_peer):
     with _CleanupReceiver("127.0.0.1", "token", ledger, coordinate_failure=True) as receiver:
