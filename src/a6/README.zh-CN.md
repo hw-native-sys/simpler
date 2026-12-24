@@ -1,0 +1,81 @@
+# A6 单卡 Host Build Graph
+
+本阶段的验收入口是 [C++ Vector Add](../../tests/st/a6/host_build_graph/vector_add/test_vector_add.py)。在一张 A6 上创建二级 Worker，提交一个 AIV 任务，回传两张 FP32 张量的和。关闭 Worker 后，在同一进程、同一设备上重新创建 Worker 并重复执行。
+
+## 执行路径
+
+| 环节 | A6 的处理 | 代码入口 |
+| ---- | --------- | -------- |
+| 构建与加载 | 仅提供 `host_build_graph`。Cube 和 Vector 分别使用 `dav-920r1-cube` 和 `dav-920r1-vec` | [构建配置](runtime/host_build_graph/build_config.py) |
+| 设备启动 | 54 个簇，每簇 1C1V。各核通过 GM 握手区报告就绪，AICPU 使用 CntNotify 发布 START。各核收到 START 后向 IPC4 写入 IDLE，按预先绑定的 Calendar 行执行 | [启动与退出](runtime/host_build_graph/aicore/lane_loop.h) |
+| 任务规划 | Host 为普通同步任务分配日历行和完成槽，将等待条件绑定为 HSCB 组号与累计目标。当前最多 32 组 | [任务检查](runtime/host_build_graph/host/state.h) · [完成槽绑定](runtime/host_build_graph/host/calendar_bind.cpp) |
+| 执行与收尾 | 每轮由 0 号核复位 HSCB 组。任务通过 Record 和 Wait、WaitSpr 交接。正常退休时，各核从 START 推导退出值，写入 GM 的 `retired_lifecycle` 并等待放行。异常退出时，AICPU 通过 CntNotify 广播 EXIT | [核间同步](runtime/host_build_graph/aicore/calendar_sync.h) |
+| 算子报错 | 每个常驻核保留一条 64 字节记录，用于传回错误详情。出错的核停止发布完成计数 | [错误记录](runtime/host_build_graph/runtime/kernel_error_record.h) · [核执行](runtime/host_build_graph/aicore/lane_loop.h) |
+
+## 在 A6 上运行
+
+### 1. 在仓库根目录构建
+
+先加载支持 `dav-920r1` 的 CANN 环境，激活独立的 Python 环境。需要 CMake、编译器、scikit-build-core、nanobind 2.x、pytest、NumPy 和 PyTorch 等依赖，版本见 [pyproject.toml](../../pyproject.toml)。构建会获取 `pto_isa.pin` 指定的 PTO-ISA，也可以提前在 `build/pto-isa` 准备相同提交的干净 Git 工作目录。
+
+下面的命令只编译 Python 绑定、A6 HBG 和一个 Vector Add 用例。构建阶段无需设备。请在 Bash 下执行，保留日志。
+
+```bash
+set -eo pipefail
+mkdir -p build/a6-check
+git rev-parse HEAD | tee build/a6-check/commit.txt
+python -m pip install --no-build-isolation --no-deps \
+    --config-settings=build.targets=_task_interface -e .
+python -m simpler_setup.build_runtimes --platforms a6 --runtime host_build_graph \
+    2>&1 | tee build/a6-check/build.log
+
+python - <<'PYTHON'
+from pathlib import Path
+from simpler_setup.runtime_builder import RuntimeBuilder
+
+root = Path(RuntimeBuilder._LIB_DIR).resolve()
+assert root == Path("build/lib").resolve(), root
+binaries = RuntimeBuilder(platform="a6").get_binaries("host_build_graph")
+for key in ("host_path", "aicpu_path", "aicore_path", "dispatcher_path"):
+    path = Path(getattr(binaries, key)).resolve()
+    assert root / "a6" in path.parents and path.stat().st_size, path
+    print(key, path)
+PYTHON
+
+python -m simpler_setup.tools.scene_test_compile tests/st/a6/host_build_graph/vector_add \
+    --platform a6 --runtime host_build_graph --manual only --require-pto-isa \
+    2>&1 | tee build/a6-check/compile.log
+grep -F 'compiled scene-test cache for 1 target(s)' build/a6-check/compile.log
+```
+
+构建成功后，`RuntimeBuilder` 将 Host、AICPU 和 AICore 的摘要写入同目录的 `calendar.sha256`。查找产物时会核对这三份文件。部署或回滚时请将它们与清单一起更新。若清单缺失或摘要不匹配，请重新构建整套运行时。
+
+若打印的运行时路径指向其他工作目录，检查当前 Python 环境中已有的可编辑安装。看到一项用例编译成功后再上板。
+
+### 2. 在一张已分配的 A6 上运行
+
+沿用构建环境，将 `TASK_DEVICE` 设为分配给当前任务的设备编号。在同一个仓库根目录执行。
+
+```bash
+set -eo pipefail
+python -m pytest tests/st/a6/host_build_graph/vector_add \
+    --platform a6 --runtime host_build_graph --device "${TASK_DEVICE:?Set TASK_DEVICE}" \
+    --manual only -k test_run --rounds 1 -s -v \
+    --junitxml=build/a6-check/vector-add.xml 2>&1 | tee build/a6-check/run.log
+```
+
+预期输出为 `1 passed`。一个测试内部会在同一进程创建、执行并关闭两次 Worker。记录提交号、设备型号、CANN 版本和 pytest 结果。若失败，请保留 `build/a6-check/` 下的日志与 XML，注明失败发生在编译、首次运行还是重启后。
+
+| 检查项 | 通过条件 |
+| ------ | -------- |
+| 构建 | 生成 Host、AICPU、AICore 和 AICPU dispatcher 四个产物，随后编译普通编排和 AIV 加法 |
+| 运行 | 用例执行且未跳过。单个 pytest 测试覆盖两次 Worker 创建、执行和关闭 |
+| 正确性 | 每次回传的 16 × 64 个 FP32 元素都与主机独立计算的 `x + y` 完全一致。第二次执行时 x 的每个元素加 32，避免上一次的结果通过比对。编排用 `INOUT` 将 NaN 初值传入设备，AIV 仍按 `OUT` 写出，漏写的元素会使比对失败 |
+
+## 支持边界
+
+- 使用 `Worker(level=2, platform="a6", runtime="host_build_graph", device_id=...)`。启用外层日历缓存时显式设置 `outer_calendar_hash`，值 0 有效。
+- 当前仅接入单卡普通同步任务。多卡通信、VMM 共享、延迟完成、独立 Graph 和条件任务不在支持范围内。保留加载器所需的通信符号，调用未支持的操作会报错。
+- 芯片泳道、核内泳道和 PMU 采集尚未开放。单 AIV 加法只检验基础执行和重启。跨核依赖、MIX 协同、长时间复用和异常恢复需要单独验证。
+- AICPU 无法直接读取 HSCB 的逐次 Record 计数。为了减少 GM 访问，普通任务只在区间退出时回写完成进度，不逐块镜像计数或发送周期性心跳。若长时间没有可见的区间进度或新的核退出，正在执行的任务也可能触发调度超时。长任务可按[超时配置说明](../../docs/troubleshooting/local-timeout-defaults.md)调整 `SIMPLER_SCHEDULER_TIMEOUT_MS`。
+- 若前驱异常退出，已经阻塞在 WaitSpr 上的核可能等到设备超时。错误记录有助于定位已上报的异常，无法主动唤醒正在等待的核。

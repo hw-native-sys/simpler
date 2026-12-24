@@ -155,14 +155,14 @@ class RuntimeCompiler:
             self.platform_dir = self.project_root / "src" / "a2a3" / "platform" / "onboard"
         elif platform == "a2a3sim":
             self.platform_dir = self.project_root / "src" / "a2a3" / "platform" / "sim"
-        elif platform == "a5":
-            self.platform_dir = self.project_root / "src" / "a5" / "platform" / "onboard"
+        elif platform in ("a5", "a6"):
+            self.platform_dir = self.project_root / "src" / platform / "platform" / "onboard"
         elif platform == "a5sim":
             self.platform_dir = self.project_root / "src" / "a5" / "platform" / "sim"
         elif platform == "wsesim":
             self.platform_dir = self.project_root / "src" / "wse" / "platform" / "sim"
         else:
-            raise ValueError(f"Unknown platform: {platform}. Supported: a2a3, a2a3sim, a5, a5sim, wsesim")
+            raise ValueError(f"Unknown platform: {platform}. Supported: a2a3, a2a3sim, a5, a5sim, a6, wsesim")
 
         if not self.platform_dir.is_dir():
             raise ValueError(f"Platform '{platform}' not found at {self.platform_dir}")
@@ -173,12 +173,15 @@ class RuntimeCompiler:
             self._init_a2a3sim()
         elif platform == "a5":
             self._init_a5()
+        elif platform == "a6":
+            env_manager.ensure("ASCEND_HOME_PATH")
+            self._init_onboard_targets()
         elif platform == "a5sim":
             self._init_a5sim()
         elif platform == "wsesim":
             self._init_wsesim()
         else:
-            raise ValueError(f"Unknown platform: {platform}. Supported: a2a3, a2a3sim, a5, a5sim, wsesim")
+            raise ValueError(f"Unknown platform: {platform}. Supported: a2a3, a2a3sim, a5, a5sim, a6, wsesim")
 
     def _init_a2a3(self):
         """Initialize toolchains for real a2a3 hardware."""
@@ -229,8 +232,11 @@ class RuntimeCompiler:
 
         self.pto_isa_root = ensure_pto_isa_root(verbose=True)
 
-        # AICore: Bisheng CCE compiler with A5 platform
-        ccec = CCECToolchain(platform="a5")
+        self._init_onboard_targets()
+
+    def _init_onboard_targets(self):
+        """A5 and A6 use the same build layout with different CCE targets."""
+        ccec = CCECToolchain(platform=self.platform)
         self.aicore_target = BuildTarget(ccec, str(self.platform_dir / "aicore"), "aicore_kernel.o")
 
         # AICPU: aarch64 cross-compiler

@@ -53,7 +53,7 @@ repos:
           language: python
           language_version: python3
           pass_filenames: false
-          files: ^src/(a2a3|a5)/platform/(sim|onboard)/host/device_runner\.cpp$
+          files: ^src/(a2a3|a5|a6)/platform/(sim|onboard)/host/device_runner\.cpp$
 
         - id: check-kernel-wire-isolation
           name: check-kernel-wire-isolation

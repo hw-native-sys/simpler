@@ -3496,11 +3496,11 @@ std::shared_ptr<void> DeviceRunnerBase::acquire_callable_host_state(
 }
 
 int DeviceRunnerBase::ensure_dma_workspace_provisioned(bool sdma_cmo) {
+    if constexpr (std::string_view{SIMPLER_PLATFORM_NAME} == "a6") return 0;
     if (dma_workspace_handle_ != nullptr) {
         return dma_workspace_failed_ ? COMM_RECLAMATION_UNCONFIRMED : 0;
     }
     const uint32_t required_mask = sdma_workspace_mask(sdma_cmo);
-
     for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind)
         dma_workspace_addr_[kind] = 0;
 

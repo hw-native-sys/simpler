@@ -1439,8 +1439,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
             const auto found = callable_artifacts_.find(callable_id);
             if (found != callable_artifacts_.end() && !found->second.calendar_pgo_disabled) {
                 throw std::invalid_argument(
-                    "CallConfig.outer_calendar_hash must be set when A5 host_build_graph outer Calendar caching is "
-                    "enabled"
+                    "CallConfig.outer_calendar_hash must be set when host_build_graph outer Calendar caching is enabled"
                 );
             }
         }

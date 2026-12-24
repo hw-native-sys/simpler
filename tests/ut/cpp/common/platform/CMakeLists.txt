@@ -341,16 +341,20 @@ set(KERNEL_ARGS_INCLUDES ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host ${SIMPLER_S
 # Compile the actual onboard helper/allocator without an SDK. support/kernel_args
 # stands in for the CANN headers and must precede the gtest prefix, which on a
 # machine with CANN installed carries acl/acl.h and runtime/rt.h of its own.
+set(ONBOARD_ALLOCATOR_SOURCES
+    A2A3_SOURCES ${SIMPLER_SRC}/a2a3/platform/onboard/host/memory_allocator.cpp
+    A5_SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/memory_allocator.cpp)
 set(KERNEL_ARGS_HELPER_TEST_SOURCES
-    ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/device_runner_helpers.cpp
-    ${SIMPLER_SRC}/@arch@/platform/onboard/host/memory_allocator.cpp)
+    ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/device_runner_helpers.cpp)
 
 tmr_case(test_kernel_args_helper.cpp
+    ${ONBOARD_ALLOCATOR_SOURCES}
     SOURCES ${KERNEL_ARGS_HELPER_TEST_SOURCES}
             ${SIMPLER_SRC}/@arch@/runtime/tensormap_and_ringbuffer/runtime/shared/runtime.cpp
     INCLUDES_BEFORE ${CMAKE_SOURCE_DIR}/support/kernel_args ${KERNEL_ARGS_INCLUDES})
 
 hbg_case(test_kernel_args_helper.cpp
+    ${ONBOARD_ALLOCATOR_SOURCES}
     SOURCES ${KERNEL_ARGS_HELPER_TEST_SOURCES} ${HBG_COMMON_SHARED_DIR}/runtime.cpp
     INCLUDES_BEFORE ${CMAKE_SOURCE_DIR}/support/kernel_args ${KERNEL_ARGS_INCLUDES})
 
@@ -374,11 +378,13 @@ hbg_case(test_runtime_workers_boundary.cpp
 # onboard helper and allocator, and takes the CANN stand-in its siblings above
 # do. The Runtime it publishes supplies the prefixes, nothing more.
 tmr_case(test_runtime_workers_publication.cpp
+    ${ONBOARD_ALLOCATOR_SOURCES}
     SOURCES ${KERNEL_ARGS_HELPER_TEST_SOURCES}
             ${SIMPLER_SRC}/@arch@/runtime/tensormap_and_ringbuffer/runtime/shared/runtime.cpp
     INCLUDES_BEFORE ${CMAKE_SOURCE_DIR}/support/kernel_args ${KERNEL_ARGS_INCLUDES})
 
 hbg_case(test_runtime_workers_publication.cpp
+    ${ONBOARD_ALLOCATOR_SOURCES}
     SOURCES ${KERNEL_ARGS_HELPER_TEST_SOURCES} ${HBG_COMMON_SHARED_DIR}/runtime.cpp
     INCLUDES_BEFORE ${CMAKE_SOURCE_DIR}/support/kernel_args ${KERNEL_ARGS_INCLUDES})
 
@@ -388,12 +394,14 @@ hbg_case(test_runtime_workers_publication.cpp
 # its own. The trb build additionally covers the descriptor's wire offsets and
 # the raw-byte decode in its explicit runtime-specific case source.
 tmr_case(test_launch_entry_args.cpp
+    ${ONBOARD_ALLOCATOR_SOURCES}
     SOURCES ${KERNEL_ARGS_HELPER_TEST_SOURCES}
             ${CMAKE_CURRENT_SOURCE_DIR}/test_launch_entry_args_tmr.cpp
             ${SIMPLER_SRC}/@arch@/runtime/tensormap_and_ringbuffer/runtime/shared/runtime.cpp
     INCLUDES_BEFORE ${KERNEL_ARGS_FIXTURES} ${KERNEL_ARGS_INCLUDES})
 
 hbg_case(test_launch_entry_args.cpp
+    ${ONBOARD_ALLOCATOR_SOURCES}
     SOURCES ${KERNEL_ARGS_HELPER_TEST_SOURCES} ${HBG_COMMON_SHARED_DIR}/runtime.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/test_launch_entry_args_hbg.cpp
     INCLUDES_BEFORE ${KERNEL_ARGS_FIXTURES} ${KERNEL_ARGS_INCLUDES})
@@ -990,7 +998,6 @@ set(NATIVE_ADMISSION_SOURCES
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/kernel_platform_ops.cpp
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/device_phase_capture.cpp
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/run_retention_probe.cpp
-    ${SIMPLER_SRC}/@arch@/platform/onboard/host/memory_allocator.cpp
     ${SIMPLER_SRC}/@arch@/platform/onboard/host/context_preparation.cpp
     ${SIMPLER_SRC}/@arch@/platform/onboard/host/host_regs.cpp
     ${SIMPLER_SRC}/@arch@/platform/onboard/host/aicpu_affinity_select.cpp
@@ -1009,6 +1016,7 @@ set(NATIVE_ADMISSION_INCLUDES
     ${SIMPLER_SRC}/common/log
     ${SIMPLER_SRC}/common/worker)
 hbg_case(test_native_admission.cpp
+    ${ONBOARD_ALLOCATOR_SOURCES}
     SOURCES ${NATIVE_ADMISSION_SOURCES}
         ${CMAKE_SOURCE_DIR}/support/native_admission/hbg_preparation.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/test_native_admission_hbg.cpp
@@ -1040,6 +1048,7 @@ if(TARGET test_a5_hbg_native_admission)
         ${A5_HBG_DIR}/host/profiling.cpp)
 endif()
 tmr_case(test_native_admission.cpp
+    ${ONBOARD_ALLOCATOR_SOURCES}
     SOURCES ${NATIVE_ADMISSION_SOURCES}
         ${CMAKE_SOURCE_DIR}/support/native_admission/tmr_preparation.cpp
         ${SIMPLER_SRC}/@arch@/runtime/tensormap_and_ringbuffer/host/runtime_maker.cpp

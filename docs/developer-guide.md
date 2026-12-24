@@ -91,8 +91,9 @@ Runtime binaries (host `.so`, aicpu `.so`, aicore `.o`) are pre-built during `pi
 2. `simpler_setup/runtime_builder.py` — orchestrates per-runtime build (lookup pre-built or compile)
 3. `simpler_setup/runtime_compiler.py` — invokes cmake for each target (host, aicpu, aicore)
 
-For A5 `host_build_graph`, deploy and roll back the host, AICPU and AICore
-binaries together with `calendar.sha256` on both hardware and simulation.
+For `host_build_graph` on A5 (hardware and simulation) and A6 (hardware),
+deploy and roll back the host, AICPU and AICore binaries together with
+`calendar.sha256`.
 The three binaries must agree on the register table size and the Calendar
 EXIT release word. A mixed pair can acknowledge EXIT while the worker
 continues waiting for a different release value.
@@ -101,8 +102,8 @@ continues waiting for a different release value.
 runtime)` output directory (even when callers use separate cache directories)
 through manifest publication while compiling targets in parallel within a build,
 records the three checksums after a successful build, and checks them when
-looking up prebuilt binaries. `ChipWorker::init` also verifies
-the loaded host runtime's A5 Calendar contract version
+looking up prebuilt binaries. On A5, `ChipWorker::init` also verifies
+the loaded host runtime's Calendar contract version
 (`simpler_a5_calendar_host_contract_version`) before launch. Because `dlopen`
 reuses an already-loaded `libhost_runtime.so` mapped from the same path, unload
 older runtime modules or restart the process (or deploy to a separate versioned

@@ -87,6 +87,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from multiprocessing import resource_tracker
 from multiprocessing.shared_memory import SharedMemory
 from typing import Any, NamedTuple, NoReturn, Union
@@ -879,6 +880,7 @@ _CTRL_OP_NAMES[_CTRL_DEVICE_MEMORY_INFO] = "device_memory_info"
 # Distributed Host registration uses generic control_payload transport.
 _CTRL_HOST_DDR = 29
 _CTRL_OP_NAMES[_CTRL_HOST_DDR] = "host_ddr"
+_CALENDAR_PGO_PLATFORMS = ("a5", "a5sim", "a6")
 _L3_HOST_MAP_PLATFORMS = ("a2a3", "a5")
 
 # Publish every diagnostic run this chip child has closed. 26 is the delegated
@@ -1973,10 +1975,13 @@ def _build_callable_registration(
         if (
             not isinstance(target, ChipCallable)
             or (worker.level not in (2, 3) and worker._worker_plan is None)
-            or worker._config.get("platform") not in ("a5", "a5sim")  # noqa: SLF001
+            or worker._config.get("platform") not in _CALENDAR_PGO_PLATFORMS  # noqa: SLF001
             or worker._config.get("runtime") != "host_build_graph"  # noqa: SLF001
         ):
-            raise ValueError("disable_pgo=True requires a ChipCallable on an A5 host_build_graph L2 or L3 Worker")
+            raise ValueError(
+                "disable_pgo=True requires a ChipCallable on an A5 host_build_graph Worker "
+                "(L2, L3 or a declared tree) or an A6 host_build_graph L2 Worker"
+            )
         target = target._with_calendar_pgo_disabled()  # noqa: SLF001
     if isinstance(target, RemoteCallable):
         if workers is None or len(workers) == 0:
@@ -6489,6 +6494,9 @@ def _reject_unsupported_worker_options(config: dict) -> None:
         raise TypeError("Worker no longer accepts enable_sdma")
     if "calendar_phase_selection" in config:
         raise TypeError("Worker does not support calendar_phase_selection")
+    # WorkerSpec resolution fills in a default profile even for a local chip.
+    if config.get("platform") == "a6" and config.get("comm_profile") is not None:
+        raise ValueError("A6 requires a single-device L2 Worker without communication")
 
 
 def _config_with_valid_workspace_budget_shape(config: dict) -> dict:
@@ -6550,8 +6558,8 @@ class Worker:
     On A5, ``init(runtime_env=RuntimeEnv(sdma_cmo=True))`` also provisions private
     queues for local CCE prefetch.
 
-    ``disable_pgo=True`` disables online Calendar PGO for an A5 HBG Worker
-    (L2 or L3, including simulation). It is a temporary DFX option for
+    ``disable_pgo=True`` disables online Calendar PGO for A5 HBG Workers
+    (including simulation) and A6 HBG L2 Workers. It is a temporary DFX option for
     diagnosing cache growth and is discouraged in production releases.
 
     Each local A5 HBG chip plans its own calendar, including group submissions.
@@ -6723,13 +6731,20 @@ class Worker:
         self, level: int, config: dict[str, Any], disable_pgo: bool, plan: WorkerPlan | None = None
     ) -> None:
         self._install_worker_plan(plan)
+        if config.get("platform") == "a6":
+            if level != 2 or config.get("device_ids") is not None:
+                raise ValueError("A6 requires a single-device L2 Worker without communication")
+            if config.get("runtime") != "host_build_graph":
+                raise ValueError("A6 supports only host_build_graph")
+            # Avoid retaining the Worker through a bound method until cyclic GC.
+            self._validate_chip_submit_config = partial(type(self)._validate_a6_chip_submit_config, weakref.proxy(self))
         if disable_pgo and (
             (plan is None and level not in (2, 3))
-            or config.get("platform") not in ("a5", "a5sim")
+            or config.get("platform") not in _CALENDAR_PGO_PLATFORMS
             or config.get("runtime") != "host_build_graph"
         ):
             scope = "declared tree" if plan else "Worker at level 2 or 3"
-            raise ValueError(f"disable_pgo=True requires an A5 host_build_graph {scope}")
+            raise ValueError(f"disable_pgo=True requires an A5 host_build_graph {scope}, or A6 at level 2")
         self._disable_pgo = disable_pgo
         self.level = level
         self._delegated_control_path = _format_worker_path(int(level))
@@ -8971,6 +8986,11 @@ class Worker:
         Chip programs default to all L2s. Python orchestrations select this
         scheduler and sub programs select its direct CPU pool. Select an
         absolute level or an exact list of child references or topology nodes.
+
+        On host_build_graph, ``disable_pgo=True`` opts a ChipCallable out of
+        Calendar PGO for A5 (including simulation) or A6 L2. The option is
+        part of the callable identity. Worker-level opt-out applies to all
+        registrations.
         """
         if self.spec is not None:
             if workers is not None:
@@ -10387,7 +10407,7 @@ class Worker:
             runtime_env=self._runtime_env,
             collect_across_runs=bool(self._config.get("collect_across_runs", False)),
             workspace_budget_bytes=workspace_budget,
-            automatic_admission=platform in ("a2a3", "a5"),
+            automatic_admission=platform in ("a2a3", "a5", "a6"),
             borrowed_context_generation=borrowed_context_generation,
             disable_pgo=self._disable_pgo,
         )
@@ -15937,6 +15957,8 @@ class Worker:
         retiring: bool = False,
     ) -> bytes:
         """Send a VMM command while the caller holds admission and the device lock."""
+        if self._config.get("platform") == "a6":
+            raise NotImplementedError("A6 does not support VMM buffer sharing")
         payload = _buffer_export._CONTROL_FRAME.pack(operation, base, size, token)
         if self.level == 2:
             assert self._chip_worker is not None
@@ -17392,7 +17414,7 @@ class Worker:
 
         ``args``  : TaskArgs (optional)
         ``config``: Pass a CallConfig with an explicit ``outer_calendar_hash``
-        for A5 or a5sim host_build_graph chip calls in all three PGO modes
+        for A5, a5sim or A6 host_build_graph chip calls in all three PGO modes
         when the Worker and Callable enable caching. Zero selects a valid bucket.
         Other submissions can omit config to use a default CallConfig.
         ``caller_stream``: Direct L2 RTS stream handle, required for a borrowed
@@ -17495,7 +17517,7 @@ class Worker:
         with self._operation_lease("prepare_submission"):
             cfg = config if config is not None else CallConfig()
             state = self._resolve_handle(callable, expected_namespace="LOCAL_CHIP")
-            self._validate_outer_calendar_hash_for_chip_submit(state, cfg)
+            self._validate_chip_submit_config(state, cfg)
             if getattr(cfg, "output_prefix", ""):
                 _bind_host_log_session_directory()
             run_id, args, chip_args, values = self._prepare_l2_args(
@@ -17562,10 +17584,22 @@ class Worker:
         if state.target.calendar_pgo_disabled():
             return
         platform, runtime = _chip_descriptor_context(self)
-        if platform in ("a5", "a5sim") and runtime == "host_build_graph":
+        if platform in _CALENDAR_PGO_PLATFORMS and runtime == "host_build_graph":
+            arch = "A6" if platform == "a6" else "A5"
             raise ValueError(
-                "CallConfig.outer_calendar_hash must be set when A5 host_build_graph outer Calendar caching is enabled"
+                f"CallConfig.outer_calendar_hash must be set when {arch} host_build_graph outer Calendar caching "
+                "is enabled"
             )
+
+    # Select the A6 checks at construction so other Workers call the Calendar validator directly.
+    _validate_chip_submit_config = _validate_outer_calendar_hash_for_chip_submit
+
+    def _validate_a6_chip_submit_config(self, state, cfg: CallConfig) -> None:
+        if cfg.enable_core_swimlane or cfg.enable_pmu:
+            raise ValueError("A6 does not support Core Swimlane or PMU collection")
+        if cfg.enable_chip_swimlane:
+            raise ValueError("A6 does not support Chip Swimlane yet")
+        self._validate_outer_calendar_hash_for_chip_submit(state, cfg)
 
     def _submit_locked(
         self,
@@ -17584,7 +17618,7 @@ class Worker:
         if self.level == 2:
             assert self._chip_worker is not None
             state = self._resolve_handle(callable, expected_namespace="LOCAL_CHIP")
-            self._validate_outer_calendar_hash_for_chip_submit(state, cfg)
+            self._validate_chip_submit_config(state, cfg)
             if getattr(cfg, "output_prefix", ""):
                 _bind_host_log_session_directory()
             return self._submit_l2_locked(

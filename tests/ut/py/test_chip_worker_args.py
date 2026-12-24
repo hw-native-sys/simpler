@@ -9,10 +9,13 @@
 """Shared Tensor arguments at the synchronous ChipWorker boundary."""
 
 import ctypes
+import gc
 import threading
+import weakref
 from unittest.mock import MagicMock
 
 import pytest
+from simpler import WorkerSpec, buffer_export
 from simpler.buffer import (
     AccessMode,
     AddressSpace,
@@ -62,6 +65,69 @@ def test_worker_rejects_disabling_pgo_outside_a5_hbg(level, platform, runtime):
         Worker(level=level, platform=platform, runtime=runtime, disable_pgo=True)
 
 
+@pytest.mark.parametrize("profile", [{}, {"comm_profile": None}], ids=["omitted", "none"])
+def test_a6_single_device_worker_constructors(profile):
+    Worker(level=2, device_id=0, platform="a6", runtime="host_build_graph", **profile).close()
+    Worker(WorkerSpec(2, device_id=0), platform="a6", runtime="host_build_graph", **profile).close()
+
+
+def test_a6_worker_requires_single_device_hbg():
+    chip = WorkerSpec(2, device_id=0)
+    group = WorkerSpec(3, children=[chip, WorkerSpec(2, device_id=1)])
+    with pytest.raises(ValueError, match="single-device"):
+        Worker(group, platform="a6", runtime="host_build_graph")
+    with pytest.raises(ValueError, match="single-device"):
+        Worker(chip, platform="a6", runtime="host_build_graph", comm_profile="sim")
+    with pytest.raises(ValueError, match="host_build_graph"):
+        Worker(chip, platform="a6", runtime="tensormap_and_ringbuffer")
+    with pytest.raises(ValueError, match="single-device"):
+        Worker(level=3, platform="a6", runtime="host_build_graph", device_ids=[0, 1])
+    with pytest.raises(ValueError, match="single-device"):
+        Worker(level=2, platform="a6", runtime="host_build_graph", comm_profile="sim")
+    with pytest.raises(ValueError, match="host_build_graph"):
+        Worker(level=2, platform="a6", runtime="tensormap_and_ringbuffer")
+
+
+def test_a6_worker_release_does_not_require_cyclic_gc():
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        worker = Worker(level=2, platform="a6", runtime="host_build_graph", device_id=0)
+        ref = weakref.ref(worker)
+        worker.close()
+        del worker
+        assert ref() is None
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def test_a6_calendar_submission_contract():
+    target = ChipCallable.build(signature=[], func_name="test", binary=b"x", children=[])
+    worker = Worker(level=2, platform="a6", runtime="host_build_graph", device_id=0)
+    try:
+        with pytest.raises(NotImplementedError, match="VMM"):
+            worker._vmm_request(0, buffer_export._ControlOp.ALLOCATE, 64)
+        handle = worker.register(target)
+        state = worker._resolve_handle(handle, expected_namespace="LOCAL_CHIP")
+        cfg = CallConfig()
+        with pytest.raises(ValueError, match="outer_calendar_hash"):
+            worker._validate_chip_submit_config(state, cfg)
+        cfg.outer_calendar_hash = 0
+        worker._validate_chip_submit_config(state, cfg)
+        for flag, message in (
+            ("enable_core_swimlane", "Core Swimlane"),
+            ("enable_chip_swimlane", "Chip Swimlane"),
+            ("enable_pmu", "PMU"),
+        ):
+            setattr(cfg, flag, True)
+            with pytest.raises(ValueError, match=message):
+                worker._validate_chip_submit_config(state, cfg)
+            setattr(cfg, flag, False)
+    finally:
+        worker.close()
+
+
 def test_register_validates_callable_pgo_option():
     target = ChipCallable.build(signature=[], func_name="test", binary=b"x", children=[])
     worker = Worker(level=2, platform="a2a3sim", runtime="host_build_graph")
@@ -108,9 +174,10 @@ def test_a5_hbg_submission_entry_requires_outer_calendar_hash(monkeypatch):
         l2._chip_worker = None
         l2.close()
 
-    # Worker-level disable_pgo=True and non-A5/non-HBG targets do not require outer_calendar_hash.
+    # Workers with Calendar caching disabled or unavailable do not require outer_calendar_hash.
     for platform, runtime, disable_pgo in (
         ("a5sim", "host_build_graph", True),
+        ("a6", "host_build_graph", True),
         ("a5sim", "tensormap_and_ringbuffer", False),
         ("a2a3sim", "host_build_graph", False),
         ("wsesim", "host_build_graph", False),
@@ -119,7 +186,7 @@ def test_a5_hbg_submission_entry_requires_outer_calendar_hash(monkeypatch):
         try:
             handle = other.register(target)
             state = other._resolve_handle(handle, expected_namespace="LOCAL_CHIP")
-            other._validate_outer_calendar_hash_for_chip_submit(state, CallConfig())
+            other._validate_chip_submit_config(state, CallConfig())
         finally:
             other.close()
 

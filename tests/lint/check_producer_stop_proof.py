@@ -64,7 +64,7 @@ JOINED_SETTLEMENT = "settle_run_after_producer_stop"
 def settling_sites() -> list[tuple[Path, bool]]:
     """Every file that states the proof, paired with whether it may claim one."""
     found: list[tuple[Path, bool]] = []
-    for arch in ("a2a3", "a5"):
+    for arch in ("a2a3", "a5", "a6"):
         for backend, simulated in (("sim", True), ("onboard", False)):
             path = REPO_ROOT / "src" / arch / "platform" / backend / "host" / "device_runner.cpp"
             if path.exists():

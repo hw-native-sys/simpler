@@ -58,8 +58,15 @@ def _binary_digest(path: Path) -> str:
 
 def _calendar_manifest(arch: str, name: str, output_dir: Path) -> Optional[Path]:
     # The register table extent and EXIT release word are shared by all three binaries.
-    if arch == "a5" and name == "host_build_graph":
+    if arch in ("a5", "a6") and name == "host_build_graph":
         return output_dir / "calendar.sha256"
+    return None
+
+
+def _a5_calendar_host_contract_version(arch: str, name: str) -> Optional[int]:
+    # Only A5 exports a version symbol for checking the host module already loaded by dlopen.
+    if arch == "a5" and name == "host_build_graph":
+        return _A5_CALENDAR_HOST_CONTRACT_VERSION
     return None
 
 
@@ -267,7 +274,7 @@ class RuntimeBuilder:
         Initialize RuntimeBuilder with platform selection.
 
         Args:
-            platform: Target platform ("a2a3", "a2a3sim", "a5", or "a5sim")
+            platform: Target platform (e.g. "a2a3", "a5sim", or "a6")
         """
         self.platform = platform
         self._arch, self._variant = parse_platform(platform)
@@ -377,6 +384,11 @@ class RuntimeBuilder:
             runtime_key = pto_isa.pto_isa_runtime_artifact_key(self._arch, self._variant, name)
             pto_isa.validate_runtime_pto_isa_current_pin(self._LIB_DIR, runtime_key=runtime_key)
 
+        build_command = (
+            f"python -m simpler_setup.build_runtimes --platforms a6 --runtime {name}"
+            if self._arch == "a6"
+            else "pip install --no-build-isolation ."
+        )
         compiler = self._runtime_compiler
         paths = {}
         missing = []
@@ -394,7 +406,7 @@ class RuntimeBuilder:
                 f"Pre-built runtime binaries not found for '{name}' "
                 f"(platform={self.platform}):\n"
                 + "\n".join(f"  {m}" for m in missing)
-                + "\nRun 'pip install --no-build-isolation .' to compile them."
+                + f"\nRun '{build_command}' to compile them."
             )
 
         manifest = _calendar_manifest(self._arch, name, output_dir)
@@ -402,7 +414,7 @@ class RuntimeBuilder:
             actual = {target: _binary_digest(path) for target, path in paths.items()}
             if not manifest.is_file() or manifest.read_text() != json.dumps(actual, sort_keys=True):
                 raise RuntimeError(
-                    f"A5 Calendar runtime binaries do not match {manifest}. "
+                    f"{self._arch.upper()} Calendar runtime binaries do not match {manifest}. "
                     "Rebuild or reinstall the host, AICPU and AICore binaries together."
                 )
 
@@ -422,7 +434,7 @@ class RuntimeBuilder:
         if dispatcher_path is not None and not dispatcher_path.is_file():
             raise FileNotFoundError(
                 f"Pre-built libsimpler_aicpu_dispatcher.so not found at {dispatcher_path}.\n"
-                "Run 'pip install --no-build-isolation .' to compile it."
+                f"Run '{build_command}' to compile it."
             )
 
         return RuntimeBinaries(
@@ -432,7 +444,7 @@ class RuntimeBuilder:
             sim_context_path=sim_context_path,
             dispatcher_path=dispatcher_path,
             sdma_warmup_path=self._resolve_sdma_warmup_path(),
-            a5_calendar_host_contract_version=(_A5_CALENDAR_HOST_CONTRACT_VERSION if manifest is not None else None),
+            a5_calendar_host_contract_version=_a5_calendar_host_contract_version(self._arch, name),
         )
 
     def get_binaries(
@@ -608,7 +620,7 @@ class RuntimeBuilder:
             sim_context_path=sim_context_path,
             dispatcher_path=dispatcher_path,
             sdma_warmup_path=self._resolve_sdma_warmup_path(),
-            a5_calendar_host_contract_version=(_A5_CALENDAR_HOST_CONTRACT_VERSION if manifest is not None else None),
+            a5_calendar_host_contract_version=_a5_calendar_host_contract_version(self._arch, name),
         )
 
     def _resolve_sdma_warmup_path(self) -> Optional[Path]:

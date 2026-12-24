@@ -9,7 +9,6 @@
 """Tests for the runtime pre-build entry point."""
 
 import subprocess
-import sys
 from unittest.mock import Mock
 
 import pytest
@@ -179,21 +178,16 @@ void HcclChannelConfigDestroy();
     assert "a6" not in platforms
 
 
-def test_explicit_a6_runtime_build_fails_with_standalone_compiler_hint(monkeypatch, tmp_path):
-    from simpler_setup.environment import PROJECT_ROOT  # noqa: PLC0415
+def test_explicit_a6_build_discovers_only_hbg(monkeypatch):
+    from simpler_setup import build_runtimes  # noqa: PLC0415
 
-    monkeypatch.delenv("SIMPLER_BUILD_RUNTIMES", raising=False)
-    script = PROJECT_ROOT / "simpler_setup" / "build_runtimes.py"
-    result = subprocess.run(
-        [sys.executable, str(script), "--platforms", "a6", "--lib-dir", str(tmp_path / "lib")],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode != 0
-    assert "Traceback" not in result.stderr
-    assert "no runtime" in result.stderr.lower()
-    assert 'KernelCompiler("a6")' in result.stderr
+    assert build_runtimes._resolve_build_platforms(["a6"]) == ["a6"]
+    assert build_runtimes.discover_runtimes("a6") == ["host_build_graph"]
+
+    # A source distribution without runtime configs still supports standalone kernels.
+    monkeypatch.setattr(build_runtimes, "discover_runtimes", lambda arch: [])
+    with pytest.raises(ValueError, match=r'No runtime configurations.*KernelCompiler\("a6"\)'):
+        build_runtimes._resolve_build_platforms(["a6"])
 
 
 def test_mixed_build_allows_a_runtime_available_on_only_one_platform(monkeypatch, tmp_path):
