@@ -1397,6 +1397,7 @@ def test_manifest_rejects_incomplete_duplicate_or_invalid_subworker_ids(bad_id):
 def test_worker_resolves_controller_and_validates_normalized_placement(monkeypatch):
     peer = "192.0.2.20"
     local = "192.0.2.10"
+    monkeypatch.setattr("_task_interface._local_ipv4_addresses", lambda: [local])
     probe = Mock()
     probe.getsockname.return_value = (local, 0)
     monkeypatch.setattr(socket, "socket", lambda *_: nullcontext(probe))

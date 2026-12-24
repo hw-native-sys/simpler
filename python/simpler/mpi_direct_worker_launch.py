@@ -72,12 +72,12 @@ def _resolve_placement(
         raise ValueError("device_ids must contain non-negative int32 values")
     controller = str(IPv4Address(controller_host)) if controller_host is not None else None
     addresses = _normalize_device_ips(device_ips, len(devices))
-    controller, hosts = resolve_hosts(
+    controller, local = resolve_hosts(
         addresses + tuple(ip for _, ip in subworkers), controller, field="controller_host"
     )
 
     def host(ip: str | None) -> str:
-        return hosts.get(ip, controller) if ip is not None else controller
+        return controller if ip is None or ip in local else ip
 
     placement = [(host(ip), device) for device, ip in zip(devices, addresses)]
     return controller, placement, tuple((sub_id, host(ip)) for sub_id, ip in subworkers)

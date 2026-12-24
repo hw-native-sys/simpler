@@ -9,11 +9,8 @@
 """Startup and shutdown of a declared Worker tree."""
 
 import os
-import socket
 import sys
 import time
-from contextlib import nullcontext
-from unittest.mock import Mock
 
 import pytest
 from simpler import Worker, WorkerSpec
@@ -300,11 +297,10 @@ def test_invalid_root_options_fail_before_startup(options, message):
         Worker(spec, **options)
 
 
-def test_placement_constraints_are_checked_only_at_worker_construction(monkeypatch):
-    local, remote = "192.0.2.10", "192.0.2.20"
-    probe = Mock()
-    monkeypatch.setattr(socket, "socket", lambda *_: nullcontext(probe))
-    probe.getsockname.return_value = (local, 0)
+@pytest.mark.parametrize("remote", ["192.0.2.20", "127.0.0.2"])
+def test_placement_constraints_are_checked_only_at_worker_construction(monkeypatch, remote):
+    local = "192.0.2.10"
+    monkeypatch.setattr("_task_interface._local_ipv4_addresses", lambda: [local])
     stage = WorkerSpec(3, host=remote, children=[WorkerSpec(kind="sub")])
     assert stage.resolve().host == remote
     with pytest.raises(ValueError, match="root host"):

@@ -33,13 +33,20 @@
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <system_error>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -307,7 +314,27 @@ inline void mailbox_spin_pause() {
 #endif
 }
 
+inline std::vector<std::string> local_ipv4_addresses() {
+    ifaddrs *interfaces = nullptr;
+    if (getifaddrs(&interfaces) != 0) {
+        throw std::system_error(errno, std::generic_category(), "getifaddrs");
+    }
+    std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> owner(interfaces, freeifaddrs);
+    std::vector<std::string> addresses;
+    for (auto *entry = owner.get(); entry != nullptr; entry = entry->ifa_next) {
+        if (entry->ifa_addr == nullptr || entry->ifa_addr->sa_family != AF_INET) continue;
+        const auto *addr = reinterpret_cast<const sockaddr_in *>(entry->ifa_addr);
+        char text[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &addr->sin_addr, text, sizeof(text)) == nullptr) {
+            throw std::system_error(errno, std::generic_category(), "inet_ntop");
+        }
+        addresses.emplace_back(text);
+    }
+    return addresses;
+}
+
 inline void bind_worker(nb::module_ &m) {
+    m.def("_local_ipv4_addresses", &local_ipv4_addresses);
     nb::exception<ParentCancelCleanupFailed>(m, "_ParentCancelCleanupFailed", PyExc_RuntimeError);
     nb::exception<DeviceLeaseControlNotSent>(m, "_DeviceLeaseControlNotSent", PyExc_RuntimeError);
     nb::exception<DeviceLeaseReplyPending>(m, "_DeviceLeaseReplyPending", PyExc_RuntimeError);

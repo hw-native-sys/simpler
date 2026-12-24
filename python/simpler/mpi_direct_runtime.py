@@ -26,13 +26,14 @@ import threading
 import time
 import traceback
 from collections import deque
+from ipaddress import IPv4Address
 from pathlib import Path
 from stat import S_ISDIR
 from typing import TYPE_CHECKING, Any, Callable, TypedDict, cast
 
 from ._parent_cancel import SessionCancellation
 from ._runtime_env import unpack_runtime_env
-from ._worker_tree import WorkerPlan
+from ._worker_tree import WorkerPlan, local_worker_ips, validate_local_ips
 from .buffer_export import _ExternalExportsActive
 from .comm_provider import ProviderRegionDrainUnconfirmed
 from .mpi_direct_bootstrap import receive_startup
@@ -105,6 +106,22 @@ def _launcher_rank() -> int:
     if len(set(values.values())) != 1:
         raise RuntimeError(f"MPI launcher rank variables disagree: {values}")
     return next(iter(values.values()))
+
+
+def _validate_rank_host(topology: MpiDirectTopology, rank: int) -> None:
+    # Addresses on this machine can belong to different branches of the tree.
+    hosts = topology.hosts
+    local = local_worker_ips(set(hosts))
+    validate_local_ips(local)
+    host = hosts[rank]
+    if host in local:
+        return
+    try:
+        IPv4Address(host)
+    except ValueError:
+        # Direct MPI also accepts hostnames resolved by the launcher.
+        return
+    raise ValueError(f"MPI rank {rank} host {host} is not assigned to this machine")
 
 
 def _open_fds() -> tuple[tuple[int, tuple[int, int, int]], ...]:
@@ -1561,6 +1578,7 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
     try:
         if data.get("bootstrap"):
             startup_record, deadline = _receive_rank_startup(startup_host, startup_port, startup_token, rank, deadline)
+        _validate_rank_host(topology, rank)
         _assert_native_wire_constants()
         if l3_controller or nested_scheduler or (rank == 0 and topology.uses_native_progress):
             _native_progress_type()
