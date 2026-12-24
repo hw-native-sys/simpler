@@ -86,10 +86,26 @@ these slices. The remapped `hybrid640` test leaves 326 KiB per Core for
 the entire frame, including standalone inputs.
 Keep input and workspace ownership until every consumer completes.
 
-One Group spans all four PEs on the 20 participating Cores per Device.
-The local five-Core peer tables preserve each cohort's logical rank order.
-All members execute the same barriers, including ranks without root-only arithmetic.
-The reduction stays within each Device. A completed selection root can reside on another Device.
+Each Device reduces four token halves independently. Five Cores with four
+PEs each exchange peaks, corrected masses and numerators for one half.
+All 20 PEs participate, including lanes with no valid records. The five
+peer addresses are in logical rank order even after a physical remap.
+
+K134 binds four native Device-local Groups, one per five-Core head group.
+Each executes 19 reduction rounds. After the root writes its output and
+the pipeline drains, standalone attention synchronizes the same 20 PEs.
+In a composed layer the reductions use logical IDs 8 through 11 on each
+Device. All 320 PEs synchronize once to publish the 16 roots to WO.
+The standalone L0 SWA layer uses Group 1 for this publication. Paged
+C1 and C2 layers and the entire L0–L39 graph use Group 2. Paged cache
+delivery pairs use Device-local Groups 0 and 1.
+
+The runtime owns the Group epochs and wakes waiters on member failure.
+K134 keeps no counters in Kernel Sync SRAM. A rejected graph can be
+corrected and submitted on the same Worker. After a failure during
+execution, close the Worker and recreate it before submitting again.
+See [Group recovery](../../../../../../../src/wse/docs/groups-and-peer-dma.md#failure-and-recovery)
+and the [early exit and admission tests](../../../groups/test_paired_read.py).
 
 ## Entry selection and precision
 

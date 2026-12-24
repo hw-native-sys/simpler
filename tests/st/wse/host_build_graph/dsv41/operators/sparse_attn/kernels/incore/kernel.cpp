@@ -129,16 +129,18 @@ static void execute_sparse_attn_native(int64_t *args) {
     auto *query_src = meta[0] ? sparse_tensor<BF>(args[1]) : nullptr;
     if (query_src && !meta[1]) __builtin_trap();
     auto block = wse::init_block_group(args);
-    auto barrier = wse::init_group(args, args[FIELDS + 1]);
-    const unsigned rank = args[FIELDS], pe = get_pe_id(args);
+    // Blocks stay in logical peer order even when their physical Cores are remapped.
+    const unsigned rank = get_block_idx(args) % HEAD_CORES, pe = get_pe_id(args);
+    auto barrier = wse::init_group(args, args[FIELDS]);
+    auto publication = wse::init_group(args, args[FIELDS + 1]);
     const bool paged = meta[2] == 2, reuse = meta[2] == 1;
     const unsigned root = meta[2] ? (meta[6] >> 3) & 7 : 0;
-    if (rank >= 5 || root >= 5 || meta[2] > 2) __builtin_trap();
-    uint64_t bases[5];
-    for (unsigned i = 0; i < 5; ++i)
+    if (root >= HEAD_CORES || meta[2] > 2) __builtin_trap();
+    uint64_t bases[HEAD_CORES];
+    for (unsigned i = 0; i < HEAD_CORES; ++i)
         bases[i] = args[FIELDS + 2 + i];
     const uint64_t end = rank == root ? WORKSPACE_BYTES : GATHERED_O;
-    peer::Group lane{workspace, end, rank, 5, bases, &barrier};
+    peer::Group lane{workspace, end, rank, HEAD_CORES, bases, &barrier};
     sparse_attn_op::ThreadGroups groups[] = {{block, lane}, {block, lane}, {block, lane}, {block, lane}};
     auto *window = sparse_tensor<uint8_t>(args[4]);
     auto *cache = sparse_tensor<uint8_t>(args[5]);
@@ -188,6 +190,7 @@ static void execute_sparse_attn_native(int64_t *args) {
         rank == root ? reinterpret_cast<BF *>(workspace + OUTPUT) : nullptr, window, cache, root, mask, split_window,
         groups
     );
+    publication.sync();
 }
 
 extern "C" void execute_sparse_attn(int64_t *args) {

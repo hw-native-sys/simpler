@@ -27,6 +27,9 @@ constexpr uint64_t REUSE = 1ull << 40;
 constexpr uint64_t DYNAMIC_COUNTS = 1ull << 41;
 // Reuse the two device-local Scan IDs after their last consumer has drained.
 constexpr unsigned PAIR_GROUP = 0;
+// Device-local reductions have their own logical IDs, separate from the layer's shared Groups.
+constexpr unsigned HEAD_GROUP_BASE = 8;
+constexpr unsigned HEAD_CORES = 5;
 static_assert(ALL_STATS == 65600 && PARTIAL_O == 66240);
 static_assert(GATHERED_O == 197312 && OUTPUT == 230080 && WORKSPACE_BYTES == 262848);
 }  // namespace sparse_attn_layout

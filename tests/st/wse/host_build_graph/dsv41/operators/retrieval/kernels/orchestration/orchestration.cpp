@@ -37,5 +37,5 @@ extern "C" void reindex_attention(const ChipTaskArgs &args) {
     for (unsigned i = 0; i < CoreListWords; ++i)
         scan.value.add_scalar(args.scalar<uint64_t>(i));
     const auto selected = retrieval::deploy(graph, scan.value);
-    sparse_attn::deploy_paged(graph, args, retrieval::TensorCount, CoreListWords, selected);
+    sparse_attn::deploy_paged<false>(graph, args, retrieval::TensorCount, CoreListWords, selected);
 }

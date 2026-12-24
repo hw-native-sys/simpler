@@ -9,6 +9,8 @@
 """Sparse attention on four Devices, including a remapped run with bounded SRAM."""
 
 import json
+import os
+import uuid
 from contextlib import ExitStack
 
 import numpy as np
@@ -43,8 +45,13 @@ def sparse_attn_profile(dsv41_profile):
     "case, remap",
     [pytest.param(name, False, id=name) for name in cases] + [pytest.param("hybrid640", True, id="remapped")],
 )
-def test_sparse_attn(request, case, remap, tmp_path, st_platform, st_device_ids, sparse_attn_profile):
+def test_sparse_attn(request, case, remap, tmp_path, st_platform, st_device_ids, sparse_attn_profile, monkeypatch):
     assert st_platform == "wsesim"
+    if remap:
+        monkeypatch.setenv("SIMPLER_WSE_CAPTURE_SYNC", "1")
+        if "SIMPLER_WSE_MEMORY_CAPTURE_ID" not in os.environ:
+            monkeypatch.setenv("SIMPLER_WSE_CAPTURE_MEMORY", "0")
+            monkeypatch.setenv("SIMPLER_WSE_MEMORY_CAPTURE_ID", uuid.uuid4().hex)
     assert sparse_attn_profile["hardware"]["core_count"] == 30
     assert sparse_attn_profile["hardware"]["pe_per_core"] == 4
     device_ids = tuple(st_device_ids)
