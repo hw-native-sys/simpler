@@ -201,6 +201,7 @@ class DelegatedAllocateRequest:
     counter_consumer_adapter_kind: AdapterKind = AdapterKind.OWNER_DELEGATED_COPY
     # The consumer may fall back to copies when importing a HOST_SVM_MAP request.
     counter_consumer_adapter_profile: AdapterProfile = AdapterProfile.HOST_VMM_COPY
+    host_retained: bool = False
 
     @property
     def spec(self) -> RegionAllocationSpec:
@@ -213,6 +214,7 @@ class DelegatedAllocateRequest:
                 planned_backing_kind=self.counter_backend_kind,
                 logical_bytes=self.counter_logical_bytes,
             ),
+            host_retained=self.host_retained,
         )
 
     @property
@@ -660,7 +662,7 @@ def _pack_projection(request: DelegatedAllocateRequest) -> bytes:
         int(request.payload_backend_kind),
         _adapter_kind_id(request.payload_consumer_adapter_kind),
         _adapter_profile_id(request.payload_consumer_adapter_profile),
-        0,
+        1 if request.host_retained else 0,
         int(request.counter_logical_bytes),
         int(request.counter_backend_kind),
         _adapter_kind_id(request.counter_consumer_adapter_kind),
@@ -739,7 +741,7 @@ def _decode_allocate_request(envelope: DelegatedRegionRequestEnvelope) -> Delega
         counter_profile,
         counter_reserved,
     ) = _ALLOCATE_PROJECTION.unpack(projection)
-    if int(reserved) != 0 or int(payload_reserved) != 0 or int(counter_reserved) != 0:
+    if int(reserved) != 0 or int(payload_reserved) not in (0, 1) or int(counter_reserved) != 0:
         raise RegionControlError(RegionControlErrorKind.RESERVED_NONZERO, "projection reserved fields must be zero")
     typed_topology = _require_wire_enum(RegionTopologyKind, int(topology), "topology")
     typed_initiator = _require_wire_enum(EndpointDeploymentKind, int(initiator_deployment), "initiator_deployment")
@@ -766,6 +768,7 @@ def _decode_allocate_request(envelope: DelegatedRegionRequestEnvelope) -> Delega
         payload_consumer_adapter_profile=payload_adapter_profile,
         counter_consumer_adapter_kind=counter_adapter,
         counter_consumer_adapter_profile=counter_adapter_profile,
+        host_retained=int(payload_reserved) == 1,
     )
     _require_first_shape_fields(request)
     try:

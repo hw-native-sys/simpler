@@ -107,7 +107,77 @@ def _assert_output_matches(output_tensor, expected: list[float]) -> None:
         assert abs(got - want) <= 1e-5, f"output[{i}] expected {want}, got {got}"
 
 
-def run_closed_loop_stream(platform: str, device_id: int, *, transport: str = "mailbox") -> None:
+def _exchange(orch_handle, handle, region, cfg, first_seq: int) -> None:
+    data_ready = region.counter(_DATA_READY_COUNTER)
+    completion = region.counter(_COMPLETION_COUNTER)
+    header = orch_handle.alloc([_HEADER_BYTES], DataType.UINT8)
+    host_input = orch_handle.alloc([_NUMEL], DataType.FLOAT32)
+    host_output = orch_handle.alloc([_NUMEL], DataType.FLOAT32)
+
+    task_args = TaskArgs()
+    for scalar in region.descriptor_scalars():
+        task_args.add_scalar(int(scalar))
+    task_args.add_scalar(_INPUT_OFFSET)
+    task_args.add_scalar(_OUTPUT_OFFSET)
+    task_args.add_scalar(_NUMEL)
+    task_args.add_scalar(DataType.FLOAT32.value)
+    task_args.add_scalar(_NBYTES)
+    task_args.add_scalar(_SCALAR)
+    task_args.add_scalar(_DATA_READY_COUNTER)
+    task_args.add_scalar(_COMPLETION_COUNTER)
+    task_args.add_scalar(first_seq)
+    orch_handle.submit_next_level(handle, task_args, cfg, worker=0)
+
+    for seq in range(first_seq, first_seq + _ROUNDS):
+        expected = _fill_input(host_input, seq)
+        region.payload_write(_INPUT_OFFSET, host_input, nbytes=_NBYTES)
+        _write_header(header, seq, 1)
+        region.payload_write(0, header, nbytes=_HEADER.size)
+        data_ready.notify(seq, NotifyOp.Set)
+        snapshot = completion.test(seq, WaitCmp.GE)
+        if not snapshot.matched:
+            assert snapshot.observed < seq
+            completion.wait(seq, WaitCmp.GE, timeout=5.0)
+        region.payload_read(_OUTPUT_OFFSET, host_output, nbytes=_NBYTES)
+        _assert_output_matches(host_output, expected)
+
+    stop_seq = first_seq + _ROUNDS
+    _write_header(header, stop_seq, 2)
+    region.payload_write(0, header, nbytes=_HEADER.size)
+    data_ready.notify(stop_seq, NotifyOp.Set)
+
+
+def run_batch(worker: Worker, handle, *, worker_owned: bool, runs: int) -> None:
+    """Exchange three records per chip task. STOP also consumes one sequence number."""
+    shared = None
+    if worker_owned:
+        shared = worker._create_owned_worker_chip_region(
+            worker_id=0, payload_bytes=_PAYLOAD_BYTES, counter_bytes=_COUNTER_BYTES
+        )
+
+    def orch(orch_handle, _args, cfg):
+        region = shared
+        if region is None:
+            region = orch_handle.create_worker_chip_region(
+                worker_id=0, payload_bytes=_PAYLOAD_BYTES, counter_bytes=_COUNTER_BYTES
+            )
+        _exchange(orch_handle, handle, region, cfg, first_seq)
+        if shared is None:
+            region.free()
+
+    first_seq = 1
+    root = worker.register(orch, kind="orch")
+    for _ in range(runs):
+        worker.run(root)
+        first_seq += _ROUNDS + 1
+    worker.unregister(root)
+    if shared is not None:
+        worker._release_owned_worker_chip_region(shared)
+
+
+def run_closed_loop_stream(
+    platform: str, device_id: int, *, transport: str = "mailbox", worker_owned: bool = False, runs: int = 1
+) -> None:
     chip_callable = _build_chip_callable(platform)
     worker = Worker(
         WorkerSpec(3, children=[WorkerSpec(2, device_id=int(device_id))]),
@@ -115,55 +185,13 @@ def run_closed_loop_stream(platform: str, device_id: int, *, transport: str = "m
         platform=platform,
         runtime=_RUNTIME,
     )
-    handle = worker.register(chip_callable)
-    worker.init()
     try:
+        handle = worker.register(chip_callable)
+        worker.init()
         if transport == "mpi" or (transport == "auto" and platform in ("a2a3", "a2a3sim")):
             assert worker._mpi_direct_worker_ids == [0]
 
-        def orch(orch_handle, _args, cfg):
-            region = orch_handle.create_worker_chip_region(
-                worker_id=0, payload_bytes=_PAYLOAD_BYTES, counter_bytes=_COUNTER_BYTES
-            )
-            data_ready = region.counter(_DATA_READY_COUNTER)
-            completion = region.counter(_COMPLETION_COUNTER)
-            header = orch_handle.alloc([_HEADER_BYTES], DataType.UINT8)
-            host_input = orch_handle.alloc([_NUMEL], DataType.FLOAT32)
-            host_output = orch_handle.alloc([_NUMEL], DataType.FLOAT32)
-
-            task_args = TaskArgs()
-            for scalar in region.descriptor_scalars():
-                task_args.add_scalar(int(scalar))
-            task_args.add_scalar(_INPUT_OFFSET)
-            task_args.add_scalar(_OUTPUT_OFFSET)
-            task_args.add_scalar(_NUMEL)
-            task_args.add_scalar(DataType.FLOAT32.value)
-            task_args.add_scalar(_NBYTES)
-            task_args.add_scalar(_SCALAR)
-            task_args.add_scalar(_DATA_READY_COUNTER)
-            task_args.add_scalar(_COMPLETION_COUNTER)
-            orch_handle.submit_next_level(handle, task_args, cfg, worker=0)
-
-            for seq in range(1, _ROUNDS + 1):
-                expected = _fill_input(host_input, seq)
-                region.payload_write(_INPUT_OFFSET, host_input, nbytes=_NBYTES)
-                _write_header(header, seq, 1)
-                region.payload_write(0, header, nbytes=_HEADER.size)
-                data_ready.notify(seq, NotifyOp.Set)
-                snapshot = completion.test(seq, WaitCmp.GE)
-                if not snapshot.matched:
-                    assert snapshot.observed < seq
-                    completion.wait(seq, WaitCmp.GE, timeout=5.0)
-                region.payload_read(_OUTPUT_OFFSET, host_output, nbytes=_NBYTES)
-                _assert_output_matches(host_output, expected)
-
-            stop_seq = _ROUNDS + 1
-            _write_header(header, stop_seq, 2)
-            region.payload_write(0, header, nbytes=_HEADER.size)
-            data_ready.notify(stop_seq, NotifyOp.Set)
-            region.free()
-
-        worker.run(worker.register(orch, kind="orch"))
+        run_batch(worker, handle, worker_owned=worker_owned, runs=runs)
     finally:
         worker.close()
 
@@ -185,3 +213,11 @@ def test_worker_chip_orch_comm_stream_mpi(st_platform, st_device_ids, require_mp
     require_mpi(native=True, default_mpich=True)
     transport = "mpi" if st_platform.startswith("a5") else "auto"
     run_closed_loop_stream(st_platform, int(st_device_ids[0]), transport=transport)
+
+
+@pytest.mark.platforms(["a2a3sim", "a5sim", "a5"])
+@pytest.mark.device_count(1)
+@pytest.mark.runtime(_RUNTIME)
+@pytest.mark.manual(["a5"])
+def test_worker_owned_stream(st_platform, st_device_ids):
+    run_closed_loop_stream(st_platform, int(st_device_ids[0]), worker_owned=True, runs=2)

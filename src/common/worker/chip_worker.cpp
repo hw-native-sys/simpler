@@ -905,7 +905,9 @@ bool ChipWorker::quiesce_host_uses() {
     if (unproven != 0) {
         // Live communication threads cannot be retired by a device drain.
         comm_reclamation_unconfirmed_ = true;
-        if (!comm_sessions_.empty() || !global_domains_.empty() || exported_device_regions_live_)
+        // All exports block joined launch. Only Worker-owned exports can outlive this drain.
+        if (!comm_sessions_.empty() || !global_domains_.empty() ||
+            (exported_device_regions_live_ && !exported_regions_all_host_retained_))
             retain_unconfirmed_comm_cleanup();
         require_comm_cleanup_confirmed();
         if (device_ctx_ == nullptr || quiesce_host_uses_fn_ == nullptr)
@@ -2162,6 +2164,9 @@ void ChipWorker::finalize_native_run_impl(
                                       "Core Swimlane capture publication failed ";
             throw CoreSwimlaneCaptureFailed(message + format_native_run_identity(run));
         }
+        endpoint_failures_.record(
+            {run.run_id(), run.slot_id(), run.generation(), run.dispatch_id()}, outcome.endpoint_failure
+        );
         throw std::runtime_error(
             "finalize_native_run failed with code " + std::to_string(outcome.rc) + " " +
             format_native_run_identity(run) + (outcome.detail[0] ? std::string(" ") + outcome.detail : "")
@@ -2179,7 +2184,7 @@ void ChipWorker::clear_finalize_reservation_noexcept(NativeRunEntry &entry) noex
     }
 }
 
-ChipWorker::NativeRunFinalizeOutcome
+NativeRunFinalizeOutcome
 ChipWorker::finalize_native_run_entry(const std::shared_ptr<NativeRunEntry> &run, FinalizeMode mode) noexcept {
     const bool teardown = mode == FinalizeMode::Teardown;
     const bool transfer = mode == FinalizeMode::FrameworkTransfer;
@@ -2258,7 +2263,7 @@ ChipWorker::finalize_native_run_entry(const std::shared_ptr<NativeRunEntry> &run
         const auto before = read_run_storage_tag(storage);
         try {
             finalize_rc = transfer ? transfer_completed_run_fn_(device_ctx_, storage) :
-                                     finalize_run_fn_(device_ctx_, storage, outcome.detail, sizeof(outcome.detail));
+                                     outcome.invoke(runtime_module_.get(), finalize_run_fn_, device_ctx_, storage);
             // A release marker already present at entry is noncanonical for a live run.
             if (before != RunStorageTag::Noncanonical) {
                 outcome.no_submission_released =
@@ -2302,13 +2307,7 @@ ChipWorker::finalize_native_run_entry(const std::shared_ptr<NativeRunEntry> &run
         return outcome;
     }
 
-    if (threw || outcome.fault != FinalizeFault::None) return outcome;
-    if (held && outcome.context_destroyed && finalize_rc == SIMPLER_NATIVE_RUN_CANCELLED) finalize_rc = 0;
-    const int rc = finalize_rc != 0 ? finalize_rc : (persisted ? persisted_rc : 0);
-    if (rc != 0) {
-        outcome.fault = FinalizeFault::Failed;
-        outcome.rc = rc;
-    }
+    outcome.settle(held, finalize_rc, persisted ? persisted_rc : 0);
     return outcome;
 }
 

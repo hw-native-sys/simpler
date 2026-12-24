@@ -19,6 +19,23 @@
 
 #include "runtime_core.h"
 
+#include "common/endpoint_failure_identity.h"
+#include "aicpu/worker_chip_orch_endpoint.h"
+
+static_assert(static_cast<uint32_t>(WorkerChipEndpointErrorKind::NONE) == 0);
+static_assert(static_cast<uint32_t>(WorkerChipEndpointErrorKind::BAD_DESCRIPTOR) == 1);
+static_assert(static_cast<uint32_t>(WorkerChipEndpointErrorKind::OUT_OF_BOUNDS) == 2);
+static_assert(static_cast<uint32_t>(WorkerChipEndpointErrorKind::SIGNAL_TIMEOUT) == 3);
+static_assert(static_cast<uint32_t>(WorkerChipEndpointErrorKind::SIGNAL_PROTOCOL) == 4);
+static_assert(static_cast<uint32_t>(WorkerChipEndpointErrorKind::LOCAL_OPERATION) == 5);
+static_assert(static_cast<uint32_t>(WorkerChipEndpointOp::INIT) == 1);
+static_assert(static_cast<uint32_t>(WorkerChipEndpointOp::COUNTER_ADDR) == 2);
+static_assert(static_cast<uint32_t>(WorkerChipEndpointOp::PAYLOAD_READ) == 3);
+static_assert(static_cast<uint32_t>(WorkerChipEndpointOp::PAYLOAD_WRITE) == 4);
+static_assert(static_cast<uint32_t>(WorkerChipEndpointOp::SIGNAL_NOTIFY) == 5);
+static_assert(static_cast<uint32_t>(WorkerChipEndpointOp::SIGNAL_TEST) == 6);
+static_assert(static_cast<uint32_t>(WorkerChipEndpointOp::SIGNAL_WAIT) == 7);
+
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -343,6 +360,11 @@ static void scope_set_site_impl(const char *file, int line) { scope_stats_set_pe
 static int32_t available_cluster_count_impl(RuntimeContext *rt) { return rt->orchestrator.total_cluster_count; }
 static int32_t available_aiv_count_impl(RuntimeContext *rt) { return rt->orchestrator.total_aiv_count; }
 
+static void
+report_endpoint_identity_impl(RuntimeContext * /*rt*/, uint64_t provider_resource_id, uint32_t kind, uint32_t op) {
+    endpoint_failure_identity_report(provider_resource_id, kind, op);
+}
+
 static const RuntimeOps s_runtime_ops = {
     .submit_task = submit_task_impl,
     .scope_begin = rt_scope_begin,
@@ -366,14 +388,16 @@ static const RuntimeOps s_runtime_ops = {
 #else
     .scope_set_site = nullptr,
 #endif
+    .report_endpoint_identity = report_endpoint_identity_impl,
 };
 
 // =============================================================================
 // Runtime Lifecycle (AICPU-only fixup)
 // =============================================================================
 //
-// The device ops table and handshake-derived core counts belong to this invocation.
+// Each invocation starts with an empty failure slot before the reporting callback becomes visible.
 void runtime_bind_execution(RuntimeContext *rt, int32_t aic_count, int32_t aiv_count) {
+    endpoint_failure_identity_reset();
     rt->ops = &s_runtime_ops;
     rt->orchestrator.total_cluster_count = aic_count;
     rt->orchestrator.total_aiv_count = aiv_count;

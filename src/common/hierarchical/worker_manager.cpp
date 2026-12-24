@@ -1431,15 +1431,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     const uint64_t task_slot = static_cast<uint64_t>(dispatch.task_slot);
     const uint64_t group_index = static_cast<uint64_t>(dispatch.group_index);
     const uint64_t group_size = static_cast<uint64_t>(state.group_size());
-    entry->error = 0;
-    entry->observation_requested = 0;
-    entry->peer_cancel_requested = 0;
-    // Cancellation or validation failure can return without a capacity report.
-    entry->admissible_run_resource_sets = 0;
-    entry->prepare_ordered = 0;
-    entry->enqueue_before_success = 0;
-    entry->preparation_disposition = static_cast<int32_t>(MailboxPreparationDisposition::NONE);
-    std::memset(entry->error_text, 0, MAILBOX_ERROR_MSG_SIZE);
+    reset_mailbox_run_status(*entry);
     entry->run_id = state.run_id;
     entry->slot_id = slot_id;
     entry->generation = state.pipeline_lease.generation;
@@ -1596,6 +1588,7 @@ WorkerCompletion LocalMailboxEndpoint::terminal_completion(
         completion.error_message = "LocalMailboxEndpoint child failed (worker_id=" + std::to_string(caps_.worker_id) +
                                    ", code=" + std::to_string(error_code) +
                                    "): " + std::string(entry->error_text, text_len);
+        completion.endpoint_identity = read_mailbox_endpoint_identity(*entry);
     }
     return completion;
 }
@@ -1877,6 +1870,7 @@ void LocalMailboxEndpoint::release_entry_locked(size_t index) {
     MailboxRunEntry *entry = run_entry(index);
     store_entry_u64(&entry->entry_generation, record.entry_generation + 1);
     store_entry_i32(&entry->state, static_cast<int32_t>(MailboxState::IDLE));
+    clear_mailbox_endpoint_identity(*entry);
     // A frame still published for this entry will never be echoed now, so it
     // comes back here rather than waiting for a level that cannot arrive.
     if (record.request_frame < request_frames_.size() && request_frames_[record.request_frame].entry == index) {

@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include "runtime_c_api.h"
 #include "runtime_host_services.h"
 
 /** Host runtime code ownership; context and native-run storage share this owner. */
@@ -20,6 +21,10 @@ public:
     ~RuntimeModule();
     RuntimeModule(const RuntimeModule &) = delete;
     RuntimeModule &operator=(const RuntimeModule &) = delete;
+
+    // Resolve once for this module. Older runtimes provide only the detail callback.
+    using FinalizeWithEndpoint = decltype(&simpler_finalize_run_with_endpoint);
+    FinalizeWithEndpoint finalize_with_endpoint() const noexcept { return finalize_with_endpoint_; }
 
     void *handle() const noexcept { return handle_; }
 
@@ -41,5 +46,6 @@ private:
     void *optional_symbol(const char *name) const noexcept;
     simpler::ReleaseHostServices release_host_services_{nullptr};
     void *handle_{nullptr};
+    FinalizeWithEndpoint finalize_with_endpoint_{nullptr};
     bool unload_allowed_{true};
 };

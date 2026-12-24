@@ -277,6 +277,20 @@ public:
      * Zero is "no report" and changes nothing.
      */
     void note_endpoint_capacity(int32_t worker_id, uint32_t sets);
+    void note_endpoint_failure(RunId run_id, const MailboxEndpointIdentity &identity, const std::string &message) {
+        const auto run = find_run(run_id);
+        if (run == nullptr) return;
+        std::lock_guard<std::mutex> lk(run->completion_mu);
+        run->endpoint_failures.push_back({identity, message});
+    }
+
+    std::vector<RunState::EndpointFailure> take_endpoint_failures(RunId run_id) {
+        const auto run = find_run(run_id);
+        if (run == nullptr) return {};
+        std::lock_guard<std::mutex> lk(run->completion_mu);
+        return std::exchange(run->endpoint_failures, {});
+    }
+
     void note_l2_draining(RunId run_id);
     void close_run_submission(RunId run_id);
     void fail_run_submission(RunId run_id, std::exception_ptr error = nullptr);

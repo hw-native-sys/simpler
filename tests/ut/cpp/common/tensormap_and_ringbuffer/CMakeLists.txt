@@ -204,4 +204,5 @@ tmr_case(test_trb_runtime_temp_buffer.cpp
 
 # Everything else here is a case of this runtime with nothing beyond the
 # directory's own contract, built for both arches.
+tmr_case(test_endpoint_failure_identity.cpp)
 simpler_ut_glob_cases(tmr_case)

@@ -23,6 +23,7 @@ RuntimeModule::RuntimeModule(const char *path) {
         const char *error = dlerror();
         throw std::runtime_error(std::string("dlopen failed: ") + (error != nullptr ? error : "unknown error"));
     }
+    finalize_with_endpoint_ = optional<FinalizeWithEndpoint>("simpler_finalize_run_with_endpoint");
     auto acquire = optional<simpler::AcquireHostServices>(simpler::kAcquireHostServicesSymbol);
     release_host_services_ = optional<simpler::ReleaseHostServices>(simpler::kReleaseHostServicesSymbol);
     if ((acquire == nullptr) != (release_host_services_ == nullptr) || (acquire && acquire() != 0)) {

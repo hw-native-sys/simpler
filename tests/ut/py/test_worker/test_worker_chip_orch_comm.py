@@ -12,6 +12,7 @@ import contextlib
 import ctypes
 import gc
 import importlib
+import logging
 import os
 import shutil
 import struct
@@ -36,6 +37,7 @@ from simpler.buffer import (
     BufferDescriptor,
     CanonicalIdentity,
     mint_owner_instance_id,
+    wrap_device_malloc,
     wrap_fork_inherited,
 )
 from simpler.comm_provider import (
@@ -47,13 +49,15 @@ from simpler.comm_provider import (
     RegionPartKind,
     RegionPartLocalView,
 )
-from simpler.orchestrator import Orchestrator
+from simpler.comm_provider_control import DelegatedRegionOperation, parse_request
+from simpler.orchestrator import Orchestrator, _callback_frame_for, _callback_run
 from simpler.task_interface import DataType
 from simpler.worker import (
     _IDLE,
     _OFF_STATE,
     Worker,
     _buffer_field_addr,
+    _held_control_reservations,
     _mailbox_store_i32,
 )
 from simpler.worker_chip_orch_comm import (
@@ -63,7 +67,9 @@ from simpler.worker_chip_orch_comm import (
 )
 
 from simpler_setup.runtime_builder import RuntimeBuilder
+from test_worker._harness import ObservedCondition
 
+LOGGER = logging.getLogger(__name__)
 _task_interface_ext = cast(Any, importlib.import_module("_task_interface"))
 _TASK_INTERFACE_CPP = Path(__file__).resolve().parents[4] / "python" / "bindings" / "task_interface.cpp"
 _WORKER_PY = Path(__file__).resolve().parents[4] / "python" / "simpler" / "worker.py"
@@ -2596,3 +2602,2132 @@ assert [driver.count(i) for i in range(6)] == [2, 0, 0, 1, 1, 1]
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_worker_owned_region_survives_run_cleanup_and_run_owned_expires(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    resources = worker_module._RunResources()
+    worker._building_run_resources = resources
+    try:
+        monkeypatch.setattr(
+            worker_module, "_worker_host_mapped_region_import_sim", lambda _token, _size, _owner_token: 55
+        )
+        region_a = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        assert resources.requires_ordered_cleanup is False
+        region_b = worker._create_worker_chip_region(0, 64, 128)
+        worker._building_run_resources = None
+        registry = worker._region_instance_registry
+        registry.cleanup_run(resources)
+        assert region_b.expired is True
+        with pytest.raises(RuntimeError, match="expired after orchestration run"):
+            region_b.descriptor_scalars()
+        assert region_a.expired is False
+        assert region_a._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region_a._instance) in registry._instances
+        assert registry._run_scopes[id(region_a._instance)] is registry.worker_scope
+    finally:
+        worker._building_run_resources = None
+        _release_started_worker(worker, shm)
+
+
+def test_owned_worker_chip_region_refuses_while_run_in_flight():
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    handle = worker_module.RunHandle(worker, 1, ())
+    worker._accepted_run_handles.add(handle)
+    try:
+        assert handle._cleanup_published is False
+        with pytest.raises(RuntimeError, match=r"run\(s\) still in flight"):
+            worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+    finally:
+        worker._accepted_run_handles.discard(handle)
+        _close_test_mailbox(shm)
+
+
+def test_owned_worker_chip_region_refuses_inside_orchestration_callback():
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        with _callback_run(1, worker):
+            with pytest.raises(RuntimeError, match=r"use Orchestrator\.create_worker_chip_region"):
+                worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        assert fake_c_worker.create_calls == []
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def _install_delegated_release_probe(worker: Worker) -> list[dict[str, object]]:
+    releases: list[dict[str, object]] = []
+    original = worker._dispatch_delegated_release
+
+    def _probe(*, session_instance_id, transaction_id, provider_path, acknowledged_transaction_id=None):
+        releases.append(
+            {
+                "session_instance_id": bytes(session_instance_id),
+                "transaction_id": int(transaction_id),
+                "provider_path": bytes(provider_path),
+            }
+        )
+        return original(
+            session_instance_id=session_instance_id,
+            transaction_id=transaction_id,
+            provider_path=provider_path,
+            acknowledged_transaction_id=acknowledged_transaction_id,
+        )
+
+    worker._dispatch_delegated_release = _probe
+    return releases
+
+
+def _owned_release_identity(region) -> tuple[bytes, int]:
+    instance = region._instance
+    return bytes(instance._delegated_session_instance_id), int(instance._delegated_transaction_id)
+
+
+def _releases_for_identity(releases: list[dict[str, object]], identity: tuple[bytes, int]) -> list[dict[str, object]]:
+    session_instance_id, transaction_id = identity
+    return [
+        item
+        for item in releases
+        if item["session_instance_id"] == session_instance_id and item["transaction_id"] == transaction_id
+    ]
+
+
+def _owned_region_sim_worker(platform: str) -> Worker:
+    return Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+        transport="mailbox",
+        platform=platform,
+        runtime="tensormap_and_ringbuffer",
+    )
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_sim_worker_owned_region_survives_real_run_and_closes_once(platform):
+    try:
+        RuntimeBuilder(platform=platform).get_binaries("tensormap_and_ringbuffer")
+    except FileNotFoundError as e:
+        pytest.skip(f"{platform} runtime binaries unavailable: {e}")
+
+    worker = _owned_region_sim_worker(platform)
+    try:
+        worker.init()
+        releases = _install_delegated_release_probe(worker)
+        region_a = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        owned_identity = _owned_release_identity(region_a)
+        assert owned_identity[1] >= 1
+        created = []
+
+        def orch(orch_handle, _args, _cfg):
+            created_region = orch_handle.create_worker_chip_region(worker_id=0, payload_bytes=16, counter_bytes=128)
+            assert created_region.descriptor_scalars()
+            created.append(created_region)
+
+        worker.run(worker.register(orch, kind="orch"))
+        assert len(created) == 1
+        region_b = created[0]
+        registry = worker._region_instance_registry
+        assert region_a.expired is False
+        assert region_a._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region_a._instance) in registry._instances
+        assert region_b.expired is True
+        remaining_ids = list(registry._instances)
+        assert remaining_ids == [id(region_a._instance)]
+        owned_releases_after_run = _releases_for_identity(releases, owned_identity)
+        assert owned_releases_after_run == []
+        buf = (ctypes.c_uint8 * 8)()
+        with pytest.raises(RuntimeError) as exc:
+            region_b.payload_write(0, buf, nbytes=8)
+        assert str(exc.value) == f"L3-L2 region {region_b.region_id} expired after orchestration run"
+
+        worker.close()
+        owned_releases_after_close = _releases_for_identity(releases, owned_identity)
+        assert len(owned_releases_after_close) == 1
+        assert region_a._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert registry._instances == {}
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_sim_worker_owned_region_survives_failed_run_and_closes_cleanly(platform):
+    try:
+        RuntimeBuilder(platform=platform).get_binaries("tensormap_and_ringbuffer")
+    except FileNotFoundError as e:
+        pytest.skip(f"{platform} runtime binaries unavailable: {e}")
+
+    class _OrchestrationUserError(Exception):
+        pass
+
+    worker = _owned_region_sim_worker(platform)
+    try:
+        worker.init()
+        releases = _install_delegated_release_probe(worker)
+        region_a = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        owned_identity = _owned_release_identity(region_a)
+        assert owned_identity[1] >= 1
+
+        def orch(_orch_handle, _args, _cfg):
+            raise _OrchestrationUserError("orchestration callback failed")
+
+        with pytest.raises(_OrchestrationUserError, match="orchestration callback failed"):
+            worker.run(worker.register(orch, kind="orch"))
+        registry = worker._region_instance_registry
+        assert region_a.expired is False
+        assert region_a._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region_a._instance) in registry._instances
+        assert _releases_for_identity(releases, owned_identity) == []
+
+        worker.close()
+        owned_releases_after_close = _releases_for_identity(releases, owned_identity)
+        assert len(owned_releases_after_close) == 1
+        assert region_a._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert registry._instances == {}
+    finally:
+        worker.close()
+
+
+def test_worker_owned_region_release_happens_once_on_close(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        monkeypatch.setattr(
+            worker_module, "_worker_host_mapped_region_import_sim", lambda _token, _size, _owner_token: 55
+        )
+        region_a = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        worker._sweep_region_instances()
+        worker._close_worker_chip_orch_comm()
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region_a._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert worker._region_instance_registry._instances == {}
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_worker_owned_region_survives_run_fence_that_closes_run_owned_one(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    resources = worker_module._RunResources()
+    released_transactions: list[int] = []
+    original_payload = fake_c_worker.control_payload
+
+    def payload(worker_type, worker_id, sub_cmd, request, timeout):
+        envelope = parse_request(request)
+        if envelope.operation is DelegatedRegionOperation.DELEGATED_RELEASE:
+            released_transactions.append(int(envelope.transaction_id))
+        return original_payload(worker_type, worker_id, sub_cmd, request, timeout)
+
+    fake_c_worker.control_payload = payload
+    try:
+        monkeypatch.setattr(
+            worker_module, "_worker_host_mapped_region_import_sim", lambda _token, _size, _owner_token: 55
+        )
+        region_a = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        worker._building_run_resources = resources
+        region_b = worker._create_worker_chip_region(0, 64, 128)
+        worker._building_run_resources = None
+        registry = worker._region_instance_registry
+        registry.cleanup_run(resources)
+
+        assert region_b._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert region_a._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region_a._instance) in registry._instances
+        owned_transaction = int(region_a._instance._delegated_transaction_id)
+        run_transaction = int(region_b._instance._delegated_transaction_id)
+        assert owned_transaction != run_transaction
+        assert released_transactions == [run_transaction]
+        # The stand-in records the latest allocated resource id, which is B after both creates.
+        assert fake_c_worker.release_calls == [(0, int(region_b._instance.provider_resource_id))]
+
+        worker._sweep_region_instances()
+
+        assert released_transactions == [run_transaction, owned_transaction]
+        assert released_transactions.count(owned_transaction) == 1
+        assert len(fake_c_worker.release_calls) == 2
+        assert region_a._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert registry._instances == {}
+    finally:
+        worker._building_run_resources = None
+        _release_started_worker(worker, shm)
+
+
+def test_delegated_release_failure_during_close_does_not_reenter_close(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    worker._init_owner_thread = threading.current_thread()
+    close_calls = 0
+    original_close = worker.close
+    observed: dict[str, bool] = {}
+    teardown_close_counts: list[int] = []
+
+    def counting_close():
+        nonlocal close_calls
+        close_calls += 1
+        if close_calls != 1:
+            raise RuntimeError("close reentered")
+        return original_close()
+
+    def spy_teardown(primary_error=None):
+        thread_id = threading.get_ident()
+        observed["fatal_latched"] = worker._delegated_session_fatal is not None
+        observed["in_lease"] = thread_id in worker._lease_depth
+        observed["in_run_finalization"] = thread_id in worker._run_finalization_depth
+        observed["holds_control_reservation"] = id(worker) in _held_control_reservations()
+        observed["in_callback"] = _callback_frame_for(worker) is not None
+        observed["close_completion_set"] = worker._close_completion is not None
+        observed["unsafe_to_close"] = worker._unsafe_to_close_now()
+        teardown_close_counts.append(close_calls)
+        original_teardown(primary_error)
+        teardown_close_counts.append(close_calls)
+
+    original_teardown = worker._teardown_delegated_fatal_if_safe
+    try:
+        monkeypatch.setattr(
+            worker_module, "_worker_host_mapped_region_import_sim", lambda _token, _size, _owner_token: 55
+        )
+        worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        original_payload = fake_c_worker.control_payload
+
+        def failing_release(worker_type, worker_id, sub_cmd, request, timeout):
+            envelope = parse_request(request)
+            if envelope.operation is DelegatedRegionOperation.DELEGATED_RELEASE:
+                raise RuntimeError("delegated release failed")
+            return original_payload(worker_type, worker_id, sub_cmd, request, timeout)
+
+        monkeypatch.setattr(fake_c_worker, "control_payload", failing_release)
+        monkeypatch.setattr(worker, "close", counting_close)
+        monkeypatch.setattr(worker, "_teardown_delegated_fatal_if_safe", spy_teardown)
+
+        with pytest.raises(RuntimeError, match="delegated release failed"):
+            worker.close()
+
+        assert close_calls == 1
+        assert observed["fatal_latched"] is True
+        assert observed["in_lease"] is False
+        assert observed["in_run_finalization"] is False
+        assert observed["holds_control_reservation"] is False
+        assert observed["in_callback"] is False
+        assert observed["close_completion_set"] is True
+        assert observed["unsafe_to_close"] is True
+        assert teardown_close_counts == [1, 1]
+    finally:
+        _close_test_mailbox(shm)
+
+
+def test_concurrent_close_does_not_sweep_owned_region_until_create_returns(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    at_gate = threading.Event()
+    release_gate = threading.Event()
+    drain_entered = threading.Event()
+    swept_while_gated = threading.Event()
+    close_progress = threading.Event()
+    created: dict[str, Any] = {}
+    create_error: list[BaseException] = []
+    close_error: list[BaseException] = []
+    real_region_cls = worker_module.WorkerChipOrchRegion
+    real_wait = worker._hierarchical_start_cv.wait
+    real_sweep = worker._sweep_region_instances
+
+    class _GatedWorkerChipOrchRegion(real_region_cls):
+        def __init__(self, owner, instance, desc):
+            super().__init__(owner, instance, desc)
+            created["region"] = self
+            at_gate.set()
+            if not release_gate.wait(5.0):
+                raise TimeoutError("owned region create gate was not released")
+
+    def observe_close_wait(timeout=None):
+        if (
+            threading.current_thread() is close_thread
+            and worker._lifecycle is worker_module._Lifecycle.CLOSED
+            and worker._active_ops > 0
+            and at_gate.is_set()
+            and not release_gate.is_set()
+        ):
+            drain_entered.set()
+            close_progress.set()
+        return real_wait(timeout)
+
+    def observe_sweep():
+        if at_gate.is_set() and not release_gate.is_set():
+            swept_while_gated.set()
+            close_progress.set()
+        return real_sweep()
+
+    def run_create() -> None:
+        try:
+            worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        except BaseException as exc:  # noqa: BLE001
+            create_error.append(exc)
+
+    def run_close() -> None:
+        try:
+            worker.close()
+        except BaseException as exc:  # noqa: BLE001
+            close_error.append(exc)
+
+    close_thread = threading.Thread(target=run_close, name="close-owned-region")
+    create_thread = threading.Thread(target=run_create, name="create-owned-region")
+    worker._init_owner_thread = close_thread
+    try:
+        monkeypatch.setattr(
+            worker_module, "_worker_host_mapped_region_import_sim", lambda _token, _size, _owner_token: 55
+        )
+        monkeypatch.setattr(worker_module, "WorkerChipOrchRegion", _GatedWorkerChipOrchRegion)
+        monkeypatch.setattr(worker._hierarchical_start_cv, "wait", observe_close_wait)
+        monkeypatch.setattr(worker, "_sweep_region_instances", observe_sweep)
+        create_thread.start()
+        assert at_gate.wait(5.0), "create did not reach the post-materialize gate"
+        region = created["region"]
+        registry = worker._region_instance_registry
+        assert id(region._instance) in registry._instances
+        close_thread.start()
+        assert close_progress.wait(5.0), (
+            "close neither entered drain nor swept "
+            f"(drain={drain_entered.is_set()} swept={swept_while_gated.is_set()} active_ops={worker._active_ops})"
+        )
+        assert drain_entered.is_set() and not swept_while_gated.is_set(), (
+            "close swept the owned region before create returned "
+            f"(drain={drain_entered.is_set()} swept={swept_while_gated.is_set()} "
+            f"active_ops={worker._active_ops} release_calls={fake_c_worker.release_calls})"
+        )
+        assert worker._lifecycle is worker_module._Lifecycle.CLOSED
+        assert worker._active_ops > 0
+        assert fake_c_worker.release_calls == []
+        assert region.expired is False
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in registry._instances
+        assert region.descriptor_scalars()
+        assert create_thread.is_alive()
+        close_thread.join(0)
+        assert close_thread.is_alive()
+        release_gate.set()
+        create_thread.join(5.0)
+        close_thread.join(5.0)
+        assert not create_thread.is_alive()
+        assert not close_thread.is_alive()
+        assert create_error == []
+        assert close_error == []
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert registry._instances == {}
+    finally:
+        release_gate.set()
+        if create_thread.ident is not None:
+            create_thread.join(5.0)
+        if close_thread.ident is not None:
+            close_thread.join(5.0)
+        _release_started_worker(worker, shm)
+
+
+def test_worker_owned_region_free_then_sweep_releases_once(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        monkeypatch.setattr(
+            worker_module, "_worker_host_mapped_region_import_sim", lambda _token, _size, _owner_token: 55
+        )
+        region_a = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        region_a.free()
+        registry = worker._region_instance_registry
+        assert id(region_a._instance) in registry._instances
+        worker._sweep_region_instances()
+        worker._close_worker_chip_orch_comm()
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region_a._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert registry._instances == {}
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def _stub_region_data_plane(monkeypatch) -> None:
+    monkeypatch.setattr(worker_module, "_worker_host_mapped_region_import_sim", lambda *_args: 99)
+    monkeypatch.setattr(comm_region, "_host_vmm_copy_to", lambda *_args: None)
+    monkeypatch.setattr(comm_region, "_host_vmm_copy_from", lambda *_args: None)
+    monkeypatch.setattr(comm_region, "_region_counter_notify", lambda *_args: None)
+    monkeypatch.setattr(comm_region, "_region_counter_test", lambda *_args: (True, 0))
+
+
+def _host_payload():
+    return wrap_fork_inherited(0x1234_0000, 16, mint_owner_instance_id(), 1, "L3")
+
+
+def _owned_gate_message(api: str, region_id: int) -> str:
+    return (
+        f"Worker.region_instance.{api}: RegionInstance access requires an active orchestration/control context; "
+        f"region {region_id} is worker-owned and LIVE, so enter this Worker's region host-access scope between runs"
+    )
+
+
+def _assert_exact_runtime_error(call, expected: str) -> str:
+    with pytest.raises(RuntimeError) as exc:
+        call()
+    message = str(exc.value)
+    assert message == expected
+    return message
+
+
+def _close_test_mailbox(shm: SharedMemory) -> None:
+    try:
+        shm.close()
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            shm.unlink()
+
+
+def _release_started_worker(worker: Worker, shm: SharedMemory) -> None:
+    try:
+        worker._building_run_resources = None
+        worker._accepted_run_handles.clear()
+        worker._close_worker_chip_orch_comm()
+    finally:
+        _close_test_mailbox(shm)
+
+
+@contextlib.contextmanager
+def _started_sim_worker():
+    worker, shm, fake = _make_started_sim_worker()
+    try:
+        yield worker, fake
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_failed_peer_setup_unlinks_the_first_mailbox(monkeypatch):
+    first = _make_started_sim_worker()
+    factory = MagicMock(side_effect=[first, OSError("second mailbox unavailable")])
+    monkeypatch.setattr(sys.modules[__name__], "_make_started_sim_worker", factory)
+    with pytest.raises(OSError, match="second mailbox unavailable"):
+        with _started_sim_worker(), _started_sim_worker():
+            pytest.fail("unexpected second worker")
+    with pytest.raises(FileNotFoundError):
+        SharedMemory(name=first[1].name)
+
+
+def test_failed_region_sweep_still_unlinks_the_mailbox():
+    worker = MagicMock()
+    worker._close_worker_chip_orch_comm.side_effect = RuntimeError("sweep failed")
+    mailbox = MagicMock()
+    with pytest.raises(RuntimeError, match="sweep failed"):
+        _release_started_worker(worker, mailbox)
+    mailbox.close.assert_called_once_with()
+    mailbox.unlink.assert_called_once_with()
+
+
+def test_failed_mailbox_close_still_unlinks_the_name():
+    mailbox = MagicMock()
+    mailbox.close.side_effect = BufferError("exported view")
+    with pytest.raises(BufferError, match="exported view"):
+        _close_test_mailbox(mailbox)
+    mailbox.unlink.assert_called_once_with()
+
+
+def test_host_access_outside_the_scope_names_the_owned_region(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    try:
+        _stub_region_data_plane(monkeypatch)
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        payload = _host_payload()
+        outside = (
+            ("payload_write", lambda: region.payload_write(0, payload, nbytes=8)),
+            ("payload_read", lambda: region.payload_read(0, payload, nbytes=8)),
+            ("counter", lambda: region.counter(0)),
+        )
+
+        def assert_outside() -> None:
+            for api, call in outside:
+                message = _assert_exact_runtime_error(call, _owned_gate_message(api, region.region_id))
+                assert "active orchestration/control context" in message
+                assert f"region {region.region_id}" in message
+                assert "worker-owned" in message
+                assert "LIVE" in message
+                assert "enter this Worker's region host-access scope between runs" in message
+
+        assert_outside()
+        with worker._worker_chip_region_host_access():
+            region.payload_write(0, payload, nbytes=8)
+            region.payload_read(0, payload, nbytes=8)
+            region.counter(0)
+        assert_outside()
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_run_owned_region_refusal_message_is_unchanged(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    resources = worker_module._RunResources()
+    worker._building_run_resources = resources
+    try:
+        _stub_region_data_plane(monkeypatch)
+        region = worker._create_worker_chip_region(0, 64, 128)
+        worker._building_run_resources = None
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert worker._region_instance_registry.is_worker_owned(region._instance) is False
+        _assert_exact_runtime_error(
+            lambda: region.payload_write(0, _host_payload(), nbytes=8),
+            (
+                "Worker.region_instance.payload_write: RegionInstance access requires an active "
+                "orchestration/control context"
+            ),
+        )
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_entering_the_host_access_scope_while_a_run_is_in_flight_is_refused(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    handle = worker_module.RunHandle(worker, 1, ())
+    try:
+        _stub_region_data_plane(monkeypatch)
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        worker._accepted_run_handles.add(handle)
+        assert handle._cleanup_published is False
+        with pytest.raises(RuntimeError) as exc:
+            with worker._worker_chip_region_host_access():
+                pass
+        message = str(exc.value)
+        assert message.startswith("Worker._worker_chip_region_host_access:")
+        assert "run(s) still in flight" in message
+        assert "wait for the outstanding run handles to finish before entering this scope" in message
+        assert "orchestration callback" not in message
+        assert message == (
+            "Worker._worker_chip_region_host_access: 1 run(s) still in flight. Device control that belongs to no "
+            "run is only ordered when nothing else is: wait for the outstanding run handles to finish before "
+            "entering this scope"
+        )
+        gate = _assert_exact_runtime_error(
+            lambda: region.payload_write(0, _host_payload(), nbytes=8),
+            _owned_gate_message("payload_write", region.region_id),
+        )
+        assert "active orchestration/control context" in gate
+        assert f"region {region.region_id}" in gate
+        assert "worker-owned" in gate
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_the_default_in_flight_advice_is_unchanged():
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    handle = worker_module.RunHandle(worker, 1, ())
+    worker._accepted_run_handles.add(handle)
+    try:
+        with pytest.raises(RuntimeError) as exc:
+            with worker._control_reservation("Worker.malloc"):
+                pass
+        assert str(exc.value) == (
+            "Worker.malloc: 1 run(s) still in flight. Device control that belongs to no "
+            "run is only ordered when nothing else is: wait on the outstanding handles first, "
+            "or issue it from inside a run's orchestration callback"
+        )
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_host_access_scope_is_refused_inside_an_orchestration_callback():
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    try:
+        with _callback_run(1, worker):
+            with pytest.raises(RuntimeError, match="orchestration callback") as exc:
+                with worker._worker_chip_region_host_access():
+                    pass
+            assert str(exc.value) == (
+                "Worker._worker_chip_region_host_access: host access inside an orchestration callback "
+                "is already permitted; this scope is for the gap between runs"
+            )
+            assert id(worker) not in worker_module._held_control_reservations()
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_host_access_scope_requires_a_hierarchical_worker():
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    worker.level = 2
+    try:
+        with pytest.raises(RuntimeError, match="hierarchical Worker") as exc:
+            with worker._worker_chip_region_host_access():
+                pass
+        assert str(exc.value) == "Worker._worker_chip_region_host_access: requires a hierarchical Worker"
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_region_close_refusal_distinguishes_worker_owned(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    resources = worker_module._RunResources()
+    worker._building_run_resources = resources
+    try:
+        _stub_region_data_plane(monkeypatch)
+        run_region = worker._create_worker_chip_region(0, 64, 128)
+        worker._building_run_resources = None
+        owned = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        _assert_exact_runtime_error(
+            lambda: run_region._instance.close(),
+            "Worker.region_instance.close: RegionInstance access requires an active orchestration/control context",
+        )
+        message = _assert_exact_runtime_error(
+            lambda: owned._instance.close(),
+            _owned_gate_message("close", owned.region_id),
+        )
+        assert f"region {owned.region_id}" in message
+        assert "worker-owned" in message
+        assert "LIVE" in message
+        assert "enter this Worker's region host-access scope between runs" in message
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def _record_direct_region_host_ops(monkeypatch, calls: list[tuple]) -> None:
+    monkeypatch.setattr(
+        worker_module,
+        "_worker_host_mapped_region_import_sim",
+        lambda token, mapping_bytes, owner_token: calls.append(("import", token, mapping_bytes, owner_token)) or 99,
+    )
+    monkeypatch.setattr(
+        comm_region,
+        "_host_vmm_copy_to",
+        lambda handle, offset, src, nbytes: calls.append(("write", handle, offset, src, nbytes)),
+    )
+    monkeypatch.setattr(
+        comm_region,
+        "_host_vmm_copy_from",
+        lambda handle, offset, dst, nbytes: calls.append(("read", handle, offset, dst, nbytes)),
+    )
+    monkeypatch.setattr(
+        comm_region,
+        "_region_counter_notify",
+        lambda handle, offset, value, op: calls.append(("notify", handle, offset, value, op)),
+    )
+    monkeypatch.setattr(
+        comm_region,
+        "_region_counter_test",
+        lambda handle, offset, value, cmp: calls.append(("test", handle, offset, value, cmp)) or (True, 7),
+    )
+
+
+def _assert_context_refusal_leaves_region_live(region, call, expected: str) -> None:
+    message = _assert_exact_runtime_error(call, expected)
+    assert "active orchestration/control context" in message
+    assert "poisoned" not in message
+    assert region._instance.data_plane_error is None
+
+
+def test_a_refused_host_access_leaves_the_region_usable(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    calls: list[tuple] = []
+    try:
+        _record_direct_region_host_ops(monkeypatch, calls)
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        payload = _host_payload()
+        _assert_context_refusal_leaves_region_live(
+            region,
+            lambda: region.payload_write(0, payload, nbytes=8),
+            _owned_gate_message("payload_write", region.region_id),
+        )
+
+        before = len(calls)
+        with worker._worker_chip_region_host_access():
+            region.payload_write(0, payload, nbytes=8)
+            region.payload_read(0, payload, nbytes=8)
+            counter = region.counter(0)
+            counter.notify(3, NotifyOp.Set)
+            result = counter.test(7, WaitCmp.EQ)
+        assert region._instance.data_plane_error is None
+        assert result == SignalTestResult(matched=True, observed=7)
+        assert [call[:3] for call in calls[before:]] == [
+            ("write", 99, 0),
+            ("read", 99, 0),
+            ("notify", 99, 0),
+            ("test", 99, 0),
+        ]
+
+        _assert_context_refusal_leaves_region_live(
+            region,
+            lambda: region.payload_write(0, payload, nbytes=8),
+            _owned_gate_message("payload_write", region.region_id),
+        )
+        _assert_context_refusal_leaves_region_live(
+            region,
+            lambda: region.payload_read(0, payload, nbytes=8),
+            _owned_gate_message("payload_read", region.region_id),
+        )
+        _assert_context_refusal_leaves_region_live(
+            region,
+            lambda: region.counter(0),
+            _owned_gate_message("counter", region.region_id),
+        )
+        _assert_context_refusal_leaves_region_live(
+            region,
+            lambda: counter.notify(4, NotifyOp.Set),
+            _owned_gate_message("counter", region.region_id),
+        )
+        _assert_context_refusal_leaves_region_live(
+            region,
+            lambda: counter.test(7, WaitCmp.EQ),
+            _owned_gate_message("counter", region.region_id),
+        )
+
+        before = len(calls)
+        with worker._worker_chip_region_host_access():
+            region.payload_write(0, payload, nbytes=8)
+            region.payload_read(0, payload, nbytes=8)
+            counter.notify(3, NotifyOp.Set)
+            result = counter.test(7, WaitCmp.EQ)
+        assert region._instance.data_plane_error is None
+        assert result == SignalTestResult(matched=True, observed=7)
+        assert [call[:3] for call in calls[before:]] == [
+            ("write", 99, 0),
+            ("read", 99, 0),
+            ("notify", 99, 0),
+            ("test", 99, 0),
+        ]
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_refused_counter_wait_leaves_the_owned_region_usable(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    calls: list[tuple] = []
+    try:
+        _record_direct_region_host_ops(monkeypatch, calls)
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        with worker._worker_chip_region_host_access():
+            counter = region.counter(0)
+
+        _assert_context_refusal_leaves_region_live(
+            region,
+            lambda: counter.wait(1, WaitCmp.EQ, timeout=0.001),
+            _owned_gate_message("counter", region.region_id),
+        )
+
+        payload = _host_payload()
+        before = len(calls)
+        with worker._worker_chip_region_host_access():
+            region.payload_write(0, payload, nbytes=8)
+            region.payload_read(0, payload, nbytes=8)
+            result = counter.test(7, WaitCmp.EQ)
+        assert region._instance.data_plane_error is None
+        assert result == SignalTestResult(matched=True, observed=7)
+        assert [call[:3] for call in calls[before:]] == [
+            ("write", 99, 0),
+            ("read", 99, 0),
+            ("test", 99, 0),
+        ]
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_refused_host_access_does_not_poison_a_run_owned_region(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    resources = worker_module._RunResources()
+    worker._building_run_resources = resources
+    calls: list[tuple] = []
+    try:
+        _record_direct_region_host_ops(monkeypatch, calls)
+        region = worker._create_worker_chip_region(0, 64, 128)
+        worker._building_run_resources = None
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert worker._region_instance_registry.is_worker_owned(region._instance) is False
+        payload = _host_payload()
+
+        def refused(api: str, call) -> None:
+            _assert_context_refusal_leaves_region_live(
+                region,
+                call,
+                (
+                    f"Worker.region_instance.{api}: RegionInstance access requires an active "
+                    "orchestration/control context"
+                ),
+            )
+
+        refused("payload_write", lambda: region.payload_write(0, payload, nbytes=8))
+
+        before = len(calls)
+        with worker._control_reservation("test_a_refused_host_access"):
+            region.payload_write(0, payload, nbytes=8)
+            region.payload_read(0, payload, nbytes=8)
+            counter = region.counter(0)
+            counter.notify(3, NotifyOp.Set)
+            result = counter.test(7, WaitCmp.EQ)
+        assert region._instance.data_plane_error is None
+        assert result == SignalTestResult(matched=True, observed=7)
+        assert [call[:3] for call in calls[before:]] == [
+            ("write", 99, 0),
+            ("read", 99, 0),
+            ("notify", 99, 0),
+            ("test", 99, 0),
+        ]
+
+        refused("payload_write", lambda: region.payload_write(0, payload, nbytes=8))
+        refused("payload_read", lambda: region.payload_read(0, payload, nbytes=8))
+        refused("counter", lambda: region.counter(0))
+        refused("counter", lambda: counter.notify(4, NotifyOp.Set))
+        refused("counter", lambda: counter.test(7, WaitCmp.EQ))
+
+        before = len(calls)
+        with worker._control_reservation("test_a_refused_host_access"):
+            region.payload_write(0, payload, nbytes=8)
+            counter.notify(3, NotifyOp.Set)
+            result = counter.test(7, WaitCmp.EQ)
+        assert region._instance.data_plane_error is None
+        assert result == SignalTestResult(matched=True, observed=7)
+        assert [call[:3] for call in calls[before:]] == [
+            ("write", 99, 0),
+            ("notify", 99, 0),
+            ("test", 99, 0),
+        ]
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def _sim_runtime_or_skip(platform: str) -> None:
+    try:
+        RuntimeBuilder(platform=platform).get_binaries("tensormap_and_ringbuffer")
+    except FileNotFoundError as e:
+        pytest.skip(f"{platform} runtime binaries unavailable: {e}")
+
+
+def _assert_owned_region_live(region, registry) -> None:
+    assert region.expired is False
+    assert region._instance._state is comm_region.RegionInstanceState.LIVE
+    assert id(region._instance) in registry._instances
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_sim_worker_owned_region_host_access_between_runs(platform):
+    _sim_runtime_or_skip(platform)
+
+    worker = _owned_region_sim_worker(platform)
+    try:
+        worker.init()
+        releases = _install_delegated_release_probe(worker)
+        region_a = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        owned_identity = _owned_release_identity(region_a)
+        assert owned_identity[1] >= 1
+        registry = worker._region_instance_registry
+
+        def orch(_orch_handle, _args, _cfg):
+            return None
+
+        root_entry = worker.register(orch, kind="orch")
+        worker.run(root_entry)
+        _assert_owned_region_live(region_a, registry)
+
+        nbytes = 16
+        pattern = (ctypes.c_uint8 * nbytes)(*(index + 1 for index in range(nbytes)))
+        out = (ctypes.c_uint8 * nbytes)()
+        counter_value = 0x13579BDF
+        with worker._worker_chip_region_host_access():
+            region_a.payload_write(0, pattern, nbytes=nbytes)
+            region_a.payload_read(0, out, nbytes=nbytes)
+            written = bytes(pattern)
+            read_back = bytes(out)
+            assert read_back == written == bytes(range(1, nbytes + 1))
+            region_a.counter(0).notify(counter_value, NotifyOp.Set)
+            result = region_a.counter(0).test(counter_value, WaitCmp.EQ)
+            assert result == SignalTestResult(matched=True, observed=counter_value)
+
+        worker.run(root_entry)
+        _assert_owned_region_live(region_a, registry)
+        assert _releases_for_identity(releases, owned_identity) == []
+
+        worker.close()
+        owned_releases_after_close = _releases_for_identity(releases, owned_identity)
+        assert len(owned_releases_after_close) == 1
+        assert region_a._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert registry._instances == {}
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_sim_host_access_scope_defers_another_threads_run(platform):
+    _sim_runtime_or_skip(platform)
+
+    thread: Optional[threading.Thread] = None
+    worker = _owned_region_sim_worker(platform)
+    try:
+        worker.init()
+        region_a = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        registry = worker._region_instance_registry
+        entered: list[str] = []
+        errors: list[BaseException] = []
+
+        def orch(_orch_handle, _args, _cfg):
+            entered.append(threading.current_thread().name)
+
+        def run_deferred() -> None:
+            try:
+                worker.run(worker.register(orch, kind="orch"))
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        run_waiting = threading.Event()
+        thread = threading.Thread(target=run_deferred, name="deferred-run")
+        with worker._worker_chip_region_host_access():
+            worker._submit_mu._cv = ObservedCondition(
+                worker._submit_mu._cv,
+                wait_entered=run_waiting,
+            )
+            thread.start()
+            assert run_waiting.wait(_TEST_WALL_BUDGET_S), "submit thread did not enter admission wait"
+            accepted_while_waiting = set(worker._accepted_run_handles)
+            assert thread.is_alive()
+            assert entered == []
+            assert accepted_while_waiting == set()
+            assert worker._submit_mu._waiting_exclusive == 1
+            assert worker._submit_mu._shared == 1
+            assert worker._submit_mu._exclusive is False
+        thread.join(_TEST_WALL_BUDGET_S)
+        assert thread.is_alive() is False
+        assert errors == []
+        assert entered == ["deferred-run"]
+        _assert_owned_region_live(region_a, registry)
+    finally:
+        if thread is not None and thread.is_alive():
+            thread.join(_TEST_WALL_BUDGET_S)
+        worker.close()
+
+
+def _assert_host_access_scope_released(worker: Worker, active_ops: int) -> None:
+    assert worker._active_ops == active_ops
+    assert id(worker) not in worker_module._held_control_reservations()
+    assert worker._submit_mu._shared == 0
+    assert worker._submit_mu._shared_threads == {}
+    assert worker._submit_mu._waiting_exclusive == 0
+
+
+def test_worker_owned_region_host_access_admits_payload_round_trip(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    calls: list[tuple] = []
+    counter_value = 0x5A5A_00FF
+    try:
+        _record_direct_region_host_ops(monkeypatch, calls)
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        payload = _host_payload()
+        before = len(calls)
+        with worker._worker_chip_region_host_access():
+            region.payload_write(0, payload, nbytes=8)
+            region.payload_read(0, payload, nbytes=8)
+            region.counter(0).notify(counter_value, NotifyOp.Set)
+            region.counter(0).test(counter_value, WaitCmp.EQ)
+        admitted = calls[before:]
+        assert [call[0] for call in admitted] == ["write", "read", "notify", "test"]
+        assert admitted[0][:3] == ("write", 99, 0)
+        assert admitted[0][4] == 8
+        assert admitted[1][:3] == ("read", 99, 0)
+        assert admitted[1][4] == 8
+        assert admitted[2] == ("notify", 99, 0, counter_value, int(NotifyOp.Set))
+        assert admitted[3] == ("test", 99, 0, counter_value, int(WaitCmp.EQ))
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_run_owned_region_stays_expired_inside_the_host_access_scope(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    resources = worker_module._RunResources()
+    calls: list[tuple] = []
+    counter_value = 0x5A5A_00FF
+    worker._building_run_resources = resources
+    try:
+        _record_direct_region_host_ops(monkeypatch, calls)
+        region_b = worker._create_worker_chip_region(0, 64, 128)
+        worker._building_run_resources = None
+        worker._region_instance_registry.cleanup_run(resources)
+        region_a = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        payload = _host_payload()
+        expired = f"L3-L2 region {region_b.region_id} expired after orchestration run"
+        with worker._worker_chip_region_host_access():
+            before_owned = len(calls)
+            _assert_exact_runtime_error(lambda: region_b.payload_write(0, payload, nbytes=8), expired)
+            _assert_exact_runtime_error(lambda: region_b.payload_read(0, payload, nbytes=8), expired)
+            _assert_exact_runtime_error(lambda: region_b.counter(0), expired)
+            assert len(calls) == before_owned
+            region_a.payload_write(0, payload, nbytes=8)
+            region_a.payload_read(0, payload, nbytes=8)
+            counter = region_a.counter(0)
+            counter.notify(counter_value, NotifyOp.Set)
+            result = counter.test(counter_value, WaitCmp.EQ)
+            assert result.matched is True
+            owned = calls[before_owned:]
+            assert [call[0] for call in owned] == ["write", "read", "notify", "test"]
+            assert owned[0][:3] == ("write", 99, 0)
+            assert owned[0][4] == 8
+            assert owned[1][:3] == ("read", 99, 0)
+            assert owned[1][4] == 8
+            assert owned[2] == ("notify", 99, 0, counter_value, int(NotifyOp.Set))
+            assert owned[3] == ("test", 99, 0, counter_value, int(WaitCmp.EQ))
+        assert region_a.expired is False
+        assert region_b.expired is True
+    finally:
+        _release_started_worker(worker, shm)
+
+
+@pytest.mark.timeout(_TEST_WALL_BUDGET_S)
+def test_nesting_the_host_access_scope_is_reentrant(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    calls: list[tuple] = []
+    try:
+        _record_direct_region_host_ops(monkeypatch, calls)
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        payload = _host_payload()
+        writes_after_inner = 0
+        with worker._worker_chip_region_host_access():
+            with worker._worker_chip_region_host_access():
+                region.payload_write(0, payload, nbytes=8)
+            writes_after_inner = sum(call[0] == "write" for call in calls)
+            assert writes_after_inner == 1
+            assert calls[-1][:3] == ("write", 99, 0)
+            region.payload_write(0, payload, nbytes=8)
+            assert sum(call[0] == "write" for call in calls) == writes_after_inner + 1
+        _assert_exact_runtime_error(
+            lambda: region.payload_write(0, payload, nbytes=8),
+            _owned_gate_message("payload_write", region.region_id),
+        )
+        assert sum(call[0] == "write" for call in calls) == writes_after_inner + 1
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_refused_scope_entry_leaves_no_residue(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    handle = worker_module.RunHandle(worker, 1, ())
+    try:
+        _stub_region_data_plane(monkeypatch)
+        worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        worker._accepted_run_handles.add(handle)
+        assert handle._cleanup_published is False
+        active_ops = worker._active_ops
+        with pytest.raises(RuntimeError) as exc:
+            with worker._worker_chip_region_host_access():
+                pass
+        assert str(exc.value) == (
+            "Worker._worker_chip_region_host_access: 1 run(s) still in flight. Device control that belongs to no "
+            "run is only ordered when nothing else is: wait for the outstanding run handles to finish before "
+            "entering this scope"
+        )
+        _assert_host_access_scope_released(worker, active_ops)
+    finally:
+        _release_started_worker(worker, shm)
+
+
+@pytest.mark.timeout(_TEST_WALL_BUDGET_S)
+def test_an_exception_inside_the_scope_releases_everything(monkeypatch):
+    class _HostAccessBodyFailed(Exception):
+        pass
+
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    calls: list[tuple] = []
+    try:
+        _record_direct_region_host_ops(monkeypatch, calls)
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        payload = _host_payload()
+        active_ops = worker._active_ops
+        with pytest.raises(_HostAccessBodyFailed, match="host-access body failed"):
+            with worker._worker_chip_region_host_access():
+                raise _HostAccessBodyFailed("host-access body failed")
+        _assert_host_access_scope_released(worker, active_ops)
+
+        before = len(calls)
+        with worker._worker_chip_region_host_access():
+            region.payload_write(0, payload, nbytes=8)
+        assert calls[before][:3] == ("write", 99, 0)
+        assert calls[before][4] == 8
+
+        submitted: list[tuple[Any, ...]] = []
+
+        def _record_submit(*args: Any) -> None:
+            submitted.append(args)
+
+        def orch(*_args: Any) -> None:
+            return None
+
+        worker._submit_l3_locked = cast(Any, _record_submit)
+        root_entry = worker.register(orch, kind="orch")
+        worker.submit(root_entry)
+        assert len(submitted) == 1
+        assert root_entry in submitted[0]
+        _assert_host_access_scope_released(worker, active_ops)
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def _host_access_self_lock_message(api: str) -> str:
+    return (
+        f"{api}: this thread already holds this Worker's run-admission serializer for "
+        "Worker._worker_chip_region_host_access; this call needs it exclusively and waiting here would "
+        "never return. Leave that scope first, or make this call from another thread."
+    )
+
+
+def _device_malloc_handle(worker: Worker):
+    return wrap_device_malloc(0x4000, 256, worker._owner_instance_id, 7, "L3", owner_worker_id=0)
+
+
+@pytest.mark.timeout(_TEST_WALL_BUDGET_S)
+def test_submitting_from_inside_the_host_access_scope_is_refused():
+    """A submit on the thread holding the host-access scope is refused before admission."""
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    submitted: list[tuple[Any, ...]] = []
+
+    def _record_submit(*args: Any) -> None:
+        submitted.append(args)
+
+    def orch(*_args: Any) -> None:
+        return None
+
+    try:
+        worker._submit_l3_locked = cast(Any, _record_submit)
+        root_entry = worker.register(orch, kind="orch")
+        active_ops = worker._active_ops
+        with worker._worker_chip_region_host_access():
+            with pytest.raises(RuntimeError) as exc:
+                worker.submit(root_entry)
+            message = str(exc.value)
+            assert message == _host_access_self_lock_message("Worker.submit")
+            assert "Worker.submit" in message
+            assert "_worker_chip_region_host_access" in message
+            assert "Leave that scope first, or make this call from another thread." in message
+            # The recorder runs only after exclusive() is acquired. The refusal raises first and
+            # does not register a waiter, so the call neither admitted a run nor blocked.
+            assert submitted == []
+            assert worker._submit_mu._waiting_exclusive == 0
+        worker.submit(root_entry)
+        assert len(submitted) == 1
+        assert root_entry in submitted[0]
+        _assert_host_access_scope_released(worker, active_ops)
+    finally:
+        _release_started_worker(worker, shm)
+
+
+@pytest.mark.timeout(_TEST_WALL_BUDGET_S)
+def test_another_thread_submit_waits_for_the_host_access_scope():
+    """Another thread's submission stays in exclusive() until the host-access scope exits."""
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    submit_entered = threading.Event()
+    errors: list[BaseException] = []
+    submitter: Optional[threading.Thread] = None
+
+    def _mark_admitted(*_args: Any) -> None:
+        submit_entered.set()
+
+    def _submit() -> None:
+        try:
+            worker._submit_locked(lambda *_args: None, None, None)
+        except BaseException as exc:  # noqa: BLE001 -- handed back to the test thread
+            errors.append(exc)
+
+    try:
+        worker._submit_l3_locked = cast(Any, _mark_admitted)
+        with worker._worker_chip_region_host_access():
+            submit_waiting = threading.Event()
+            worker._submit_mu._cv = ObservedCondition(
+                worker._submit_mu._cv,
+                wait_entered=submit_waiting,
+            )
+            submitter = threading.Thread(target=_submit, name="waiting-submit", daemon=True)
+            submitter.start()
+            assert submit_waiting.wait(_TEST_WALL_BUDGET_S), f"submit thread did not enter admission wait ({errors})"
+            # wait_entered is set from inside Condition.wait, while this thread still holds the
+            # shared reservation. Admission runs only after exclusive() returns, which that hold
+            # prevents, so the recorder is still clear and the waiter is still registered.
+            assert not submit_entered.is_set()
+            assert submitter.is_alive()
+            assert worker._submit_mu._waiting_exclusive == 1
+            assert worker._submit_mu._shared == 1
+            assert worker._submit_mu._exclusive is False
+        assert submit_entered.wait(_TEST_WALL_BUDGET_S), f"submission stayed blocked after the scope exited ({errors})"
+        submitter.join(_TEST_WALL_BUDGET_S)
+        assert not submitter.is_alive()
+        assert errors == []
+        assert submit_entered.is_set()
+    finally:
+        if submitter is not None:
+            submitter.join(_TEST_WALL_BUDGET_S)
+        _release_started_worker(worker, shm)
+
+
+@pytest.mark.timeout(_TEST_WALL_BUDGET_S)
+def test_concurrent_close_does_not_sweep_while_the_host_access_scope_is_open(monkeypatch):
+    """Close drains a live host-access lease and sweeps only after that lease ends.
+
+    The access thread creates the region, enters the scope, and waits. The close
+    thread only calls close. This thread watches drain, the sweep hook, and the region.
+    """
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    at_gate = threading.Event()
+    release_gate = threading.Event()
+    drain_entered = threading.Event()
+    swept_while_gated = threading.Event()
+    created: dict[str, Any] = {}
+    access_error: list[BaseException] = []
+    close_error: list[BaseException] = []
+    real_wait = worker._hierarchical_start_cv.wait
+    real_sweep = worker._sweep_region_instances
+
+    def observe_close_wait(timeout=None):
+        if (
+            threading.current_thread() is close_thread
+            and worker._lifecycle is worker_module._Lifecycle.CLOSED
+            and worker._active_ops > 0
+            and at_gate.is_set()
+            and not release_gate.is_set()
+        ):
+            drain_entered.set()
+        return real_wait(timeout)
+
+    def observe_sweep():
+        if at_gate.is_set() and not release_gate.is_set():
+            swept_while_gated.set()
+        return real_sweep()
+
+    def run_access() -> None:
+        try:
+            created["region"] = worker._create_owned_worker_chip_region(
+                worker_id=0, payload_bytes=64, counter_bytes=128
+            )
+            with worker._worker_chip_region_host_access():
+                at_gate.set()
+                if not release_gate.wait(_TEST_WALL_BUDGET_S):
+                    raise TimeoutError("host-access gate was not released")
+        except BaseException as exc:  # noqa: BLE001 -- handed back to the test thread
+            access_error.append(exc)
+
+    def run_close() -> None:
+        try:
+            if not at_gate.wait(_TEST_WALL_BUDGET_S):
+                raise TimeoutError("host-access scope was not entered before close")
+            worker.close()
+        except BaseException as exc:  # noqa: BLE001 -- handed back to the test thread
+            close_error.append(exc)
+
+    close_thread = threading.Thread(target=run_close, name="close-host-access")
+    access_thread = threading.Thread(target=run_access, name="host-access-scope")
+    worker._init_owner_thread = close_thread
+    try:
+        monkeypatch.setattr(
+            worker_module, "_worker_host_mapped_region_import_sim", lambda _token, _size, _owner_token: 55
+        )
+        monkeypatch.setattr(worker._hierarchical_start_cv, "wait", observe_close_wait)
+        monkeypatch.setattr(worker, "_sweep_region_instances", observe_sweep)
+        access_thread.start()
+        assert at_gate.wait(_TEST_WALL_BUDGET_S), f"access thread did not enter the host-access scope ({access_error})"
+        assert access_thread.is_alive()
+        assert not release_gate.is_set()
+        assert worker._active_ops > 0
+        region = created["region"]
+        registry = worker._region_instance_registry
+        close_thread.start()
+        assert drain_entered.wait(_TEST_WALL_BUDGET_S), (
+            "close did not enter drain "
+            f"(drain={drain_entered.is_set()} swept={swept_while_gated.is_set()} "
+            f"lifecycle={worker._lifecycle} active_ops={worker._active_ops} close_error={close_error})"
+        )
+        assert worker._lifecycle is worker_module._Lifecycle.CLOSED
+        assert worker._active_ops > 0
+        assert not release_gate.is_set()
+        assert not swept_while_gated.is_set(), (
+            "close swept the owned region while the host-access scope was still open "
+            f"(drain={drain_entered.is_set()} swept={swept_while_gated.is_set()} "
+            f"active_ops={worker._active_ops} release_calls={fake_c_worker.release_calls})"
+        )
+        assert region.expired is False
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in registry._instances
+        assert fake_c_worker.release_calls == []
+        assert close_thread.is_alive()
+        release_gate.set()
+        access_thread.join(_TEST_WALL_BUDGET_S)
+        close_thread.join(_TEST_WALL_BUDGET_S)
+        assert not access_thread.is_alive()
+        assert not close_thread.is_alive()
+        assert access_error == []
+        assert close_error == []
+        assert not swept_while_gated.is_set()
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert registry._instances == {}
+    finally:
+        release_gate.set()
+        if access_thread.ident is not None:
+            access_thread.join(_TEST_WALL_BUDGET_S)
+        if close_thread.ident is not None:
+            close_thread.join(_TEST_WALL_BUDGET_S)
+        _release_started_worker(worker, shm)
+
+
+@pytest.mark.timeout(_TEST_WALL_BUDGET_S)
+def test_release_buffer_from_inside_the_host_access_scope_is_refused():
+    """release_buffer on the scope's thread is refused before the buffer is closed."""
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    try:
+        buffer = worker.create_buffer(64)
+        try:
+            assert buffer.closed is False
+            with worker._worker_chip_region_host_access():
+                with pytest.raises(RuntimeError) as exc:
+                    worker.release_buffer(buffer)
+                assert str(exc.value) == _host_access_self_lock_message("Worker.release_buffer")
+                assert buffer.closed is False
+                assert worker._submit_mu._waiting_exclusive == 0
+        finally:
+            buffer.close()
+    finally:
+        _release_started_worker(worker, shm)
+
+
+@pytest.mark.timeout(_TEST_WALL_BUDGET_S)
+def test_device_free_from_inside_the_host_access_scope_is_refused():
+    """Device free on the scope's thread is refused before the buffer is released."""
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    handle = _device_malloc_handle(worker)
+    try:
+        with worker._worker_chip_region_host_access():
+            with pytest.raises(RuntimeError) as exc:
+                worker.device_memory(worker_id=0).free(handle)
+            assert str(exc.value) == _host_access_self_lock_message("Worker.free")
+            assert worker._submit_mu._waiting_exclusive == 0
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def _install_delegated_allocate_probe(worker: Worker) -> list[dict[str, object]]:
+    allocates: list[dict[str, object]] = []
+    original = worker._dispatch_delegated_allocate
+
+    def _probe(staged):
+        allocates.append({"nbytes": len(staged)})
+        return original(staged)
+
+    worker._dispatch_delegated_allocate = _probe
+    return allocates
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_sim_worker_owned_region_allocates_once_across_runs(platform):
+    _sim_runtime_or_skip(platform)
+
+    worker = _owned_region_sim_worker(platform)
+    try:
+        worker.init()
+        # Probe before the region exists, so the count starts at zero and is one after create.
+        allocates = _install_delegated_allocate_probe(worker)
+        releases = _install_delegated_release_probe(worker)
+        assert allocates == []
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        owned_identity = _owned_release_identity(region)
+        registry = worker._region_instance_registry
+        assert len(allocates) == 1
+
+        def orch(_orch_handle, _args, _cfg):
+            return None
+
+        root_entry = worker.register(orch, kind="orch")
+        for _ in range(3):
+            worker.run(root_entry)
+
+        allocate_count = len(allocates)
+        next_transaction_id = registry._next_delegated_transaction_id
+        LOGGER.info(
+            "worker-owned platform=%s allocate_count=%s next_delegated_transaction_id=%s",
+            platform,
+            allocate_count,
+            next_transaction_id,
+        )
+        assert allocate_count == 1
+        assert next_transaction_id == 2
+        _assert_owned_region_live(region, registry)
+        assert releases == []
+
+        worker.close()
+        release_count = len(_releases_for_identity(releases, owned_identity))
+        LOGGER.info("worker-owned platform=%s release_count_after_close=%s", platform, release_count)
+        assert release_count == 1
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_sim_run_owned_regions_allocate_once_per_run(platform):
+    _sim_runtime_or_skip(platform)
+
+    worker = _owned_region_sim_worker(platform)
+    try:
+        worker.init()
+        allocates = _install_delegated_allocate_probe(worker)
+        registry = worker._region_instance_registry
+        created = []
+
+        def orch(orch_handle, _args, _cfg):
+            created.append(orch_handle.create_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128))
+
+        root_entry = worker.register(orch, kind="orch")
+        for run_index in range(3):
+            worker.run(root_entry)
+            assert len(created) == run_index + 1
+            assert created[run_index].expired is True
+
+        allocate_count = len(allocates)
+        next_transaction_id = registry._next_delegated_transaction_id
+        LOGGER.info(
+            "run-owned platform=%s allocate_count=%s next_delegated_transaction_id=%s",
+            platform,
+            allocate_count,
+            next_transaction_id,
+        )
+        assert allocate_count == 3
+        assert next_transaction_id == 4
+        assert registry._instances == {}
+    finally:
+        worker.close()
+
+
+def _owned_region(worker: Worker, monkeypatch):
+    _stub_region_data_plane(monkeypatch)
+    return worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+
+
+def _run_owned_region(worker: Worker, monkeypatch):
+    resources = worker_module._RunResources()
+    worker._building_run_resources = resources
+    _stub_region_data_plane(monkeypatch)
+    region = worker._create_worker_chip_region(0, 64, 128)
+    worker._building_run_resources = None
+    return resources, region
+
+
+def _not_worker_owned_release_message(region_id: int, state_name: str) -> str:
+    return (
+        f"Worker._release_owned_worker_chip_region: region {region_id} is not worker-owned and "
+        f"{state_name}; a region that belongs to a run is reclaimed by that run's fence"
+    )
+
+
+def _callback_release_message(region_id: int, state_name: str) -> str:
+    return (
+        f"Worker._release_owned_worker_chip_region: region {region_id} is worker-owned and {state_name}; "
+        "it cannot be released from inside an orchestration callback, where this run's tasks may still "
+        "hold its descriptor; release it between runs"
+    )
+
+
+def _released_worker_owned_message(region_id: int) -> str:
+    return f"L3-L2 worker-owned region {region_id} has been released; create a new region to continue"
+
+
+def _reclaim_failed_worker_owned_message(region_id: int) -> str:
+    return (
+        f"L3-L2 worker-owned region {region_id} could not be fully reclaimed; no further work "
+        "is admitted on this Worker, which has to be closed"
+    )
+
+
+def _closed_worker_owned_message(region_id: int) -> str:
+    return (
+        f"L3-L2 worker-owned region {region_id} was reclaimed when this Worker closed; "
+        "create a new region on a new Worker"
+    )
+
+
+def _in_flight_release_message(region_id: int, state_name: str) -> str:
+    return (
+        "Worker._release_owned_worker_chip_region: 1 run(s) still in flight. Device control that belongs to no "
+        f"run is only ordered when nothing else is: region {region_id} is worker-owned and {state_name}; "
+        "wait for the outstanding run handles to finish, then release it between runs"
+    )
+
+
+def _unreclaimable_release_message() -> str:
+    return (
+        "Worker._release_owned_worker_chip_region: a prior run's ordered cleanup failed, so this worker's "
+        "device state is unreclaimed and no further work is admitted. "
+        "Retire any live buffer exports, then close() this worker"
+    )
+
+
+def test_releasing_a_worker_owned_region_closes_it_and_releases_once(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker._release_owned_worker_chip_region(region)
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert worker._region_instance_registry._instances == {}
+    finally:
+        _release_started_worker(worker, shm)
+
+
+@pytest.mark.timeout(_TEST_WALL_BUDGET_S)
+def test_release_waits_for_host_access_and_rejects_an_upgrade(monkeypatch):
+    worker, shm, fake = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        waiting = threading.Event()
+        worker._submit_mu._cv = ObservedCondition(worker._submit_mu._cv, wait_entered=waiting)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with worker._worker_chip_region_host_access():
+                with pytest.raises(RuntimeError, match="leave the active control or Host access scope"):
+                    worker._release_owned_worker_chip_region(region)
+                assert not region._owned_release_attempted
+                release = pool.submit(worker._release_owned_worker_chip_region, region)
+                assert waiting.wait(_TEST_WALL_BUDGET_S)
+                assert not release.done()
+                assert fake.release_calls == []
+                assert region._instance.state is comm_region.RegionInstanceState.LIVE
+            release.result(timeout=_TEST_WALL_BUDGET_S)
+        assert fake.release_calls == [(0, 1)]
+        assert region.expired
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_releasing_a_worker_owned_region_twice_is_a_quiet_no_op(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker._release_owned_worker_chip_region(region)
+        worker._release_owned_worker_chip_region(region)
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert worker._region_instance_registry._instances == {}
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_second_release_is_a_no_op_even_while_a_run_is_in_flight(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    handle = worker_module.RunHandle(worker, 1, ())
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker._release_owned_worker_chip_region(region)
+        worker._accepted_run_handles.add(handle)
+        assert handle._cleanup_published is False
+        worker._release_owned_worker_chip_region(region)
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_access_after_release_names_the_lifetime_and_the_release(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        with worker._worker_chip_region_host_access():
+            counter = region.counter(0)
+        worker._release_owned_worker_chip_region(region)
+        released = _released_worker_owned_message(region.region_id)
+        payload = _host_payload()
+        for call in (
+            lambda: region.payload_write(0, payload, nbytes=8),
+            lambda: region.payload_read(0, payload, nbytes=8),
+            lambda: region.counter(0),
+            lambda: region.descriptor_scalars(),
+            lambda: counter.notify(1, NotifyOp.Set),
+        ):
+            _assert_exact_runtime_error(call, released)
+        assert fake_c_worker.release_calls == [(0, 1)]
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_run_owned_region_still_expires_with_the_unchanged_message(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    try:
+        resources, region = _run_owned_region(worker, monkeypatch)
+        worker._region_instance_registry.cleanup_run(resources)
+        _assert_exact_runtime_error(
+            lambda: region.descriptor_scalars(),
+            f"L3-L2 region {region.region_id} expired after orchestration run",
+        )
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_releasing_while_a_run_is_in_flight_is_refused(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    handle = worker_module.RunHandle(worker, 1, ())
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker._accepted_run_handles.add(handle)
+        assert handle._cleanup_published is False
+        _assert_exact_runtime_error(
+            lambda: worker._release_owned_worker_chip_region(region),
+            _in_flight_release_message(region.region_id, "LIVE"),
+        )
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in worker._region_instance_registry._instances
+        assert fake_c_worker.release_calls == []
+        worker._accepted_run_handles.discard(handle)
+        worker._release_owned_worker_chip_region(region)
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert worker._region_instance_registry._instances == {}
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_close_after_an_explicit_release_does_not_release_again(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker._release_owned_worker_chip_region(region)
+        worker._sweep_region_instances()
+        worker._close_worker_chip_orch_comm()
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert worker._region_instance_registry._instances == {}
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_releasing_inside_an_orchestration_callback_is_refused(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        with _callback_run(1, worker):
+            _assert_exact_runtime_error(
+                lambda: worker._release_owned_worker_chip_region(region),
+                _callback_release_message(region.region_id, "LIVE"),
+            )
+        assert fake_c_worker.release_calls == []
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in worker._region_instance_registry._instances
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_poisoned_worker_owned_region_can_still_be_released_and_replaced(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        registry = worker._region_instance_registry
+        registry.record_data_plane_failure(registry.worker_scope, region.region_id, RuntimeError("endpoint"))
+        worker._release_owned_worker_chip_region(region)
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert registry._instances == {}
+        _assert_exact_runtime_error(
+            lambda: region.descriptor_scalars(),
+            _released_worker_owned_message(region.region_id),
+        )
+        replacement = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        assert replacement._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(replacement._instance) in registry._instances
+        assert fake_c_worker.release_calls == [(0, 1)]
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_releasing_a_run_owned_region_is_refused(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        _resources, region = _run_owned_region(worker, monkeypatch)
+        _assert_exact_runtime_error(
+            lambda: worker._release_owned_worker_chip_region(region),
+            _not_worker_owned_release_message(region.region_id, "LIVE"),
+        )
+        assert fake_c_worker.release_calls == []
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in worker._region_instance_registry._instances
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_free_then_release_still_returns_the_backend(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        region.free()
+        worker._release_owned_worker_chip_region(region)
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert worker._region_instance_registry._instances == {}
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_release_is_refused_while_the_worker_is_unreclaimable(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker._record_unreclaimable("ordered cleanup already failed", RuntimeError("x"))
+        _assert_exact_runtime_error(
+            lambda: worker._release_owned_worker_chip_region(region),
+            _unreclaimable_release_message(),
+        )
+        assert fake_c_worker.release_calls == []
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in worker._region_instance_registry._instances
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_failed_release_is_reraised_and_never_retried(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    dispatches: list[object] = []
+
+    class _CleanupIncomplete:
+        status = ProviderReleaseStatus.CLEANUP_INCOMPLETE
+
+    def _incomplete_release(*, session_instance_id, transaction_id, provider_path):
+        del session_instance_id, transaction_id, provider_path
+        dispatches.append(object())
+        return _CleanupIncomplete()
+
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker._dispatch_delegated_release = _incomplete_release
+        with pytest.raises(RuntimeError) as first:
+            worker._release_owned_worker_chip_region(region)
+        assert len(dispatches) == 1
+        assert worker._ordered_cleanup_error is not None
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSE_FAILED
+        _assert_exact_runtime_error(
+            lambda: region.descriptor_scalars(),
+            _reclaim_failed_worker_owned_message(region.region_id),
+        )
+        with pytest.raises(RuntimeError) as second:
+            worker._release_owned_worker_chip_region(region)
+        assert second.value is first.value
+        assert len(dispatches) == 1
+        worker._sweep_region_instances()
+        worker._close_worker_chip_orch_comm()
+        assert len(dispatches) == 1
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_region_reclaimed_by_close_says_so(monkeypatch):
+    """White-box check of the close sweep.
+
+    ``Worker.close()`` is not called. The test runs ``_close_worker_chip_orch_comm``,
+    the orchestration-mapping step the close journal executes, which reclaims a
+    region that was never released explicitly.
+    """
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker._close_worker_chip_orch_comm()
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert worker._region_instance_registry._instances == {}
+        _assert_exact_runtime_error(
+            lambda: region.descriptor_scalars(),
+            _closed_worker_owned_message(region.region_id),
+        )
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_release_after_worker_close_does_not_call_the_region_run_owned(monkeypatch):
+    """A worker-owned region reclaimed by Worker.close() stays worker-owned.
+
+    The release entry is refused because the Worker is no longer READY.
+    """
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker.close()
+        assert worker._lifecycle is worker_module._Lifecycle.CLOSED
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert worker._region_instance_registry._instances == {}
+        refused = "Worker._release_owned_worker_chip_region: requires an initialized (READY) worker"
+        message = _assert_exact_runtime_error(
+            lambda: worker._release_owned_worker_chip_region(region),
+            refused,
+        )
+        assert message != _not_worker_owned_release_message(region.region_id, "CLOSED")
+        assert "is not worker-owned" not in message
+        assert fake_c_worker.release_calls == [(0, 1)]
+    finally:
+        _close_test_mailbox(shm)
+
+
+def _empty_orch(_orch_handle, _args, _cfg):
+    return None
+
+
+def _print_owned_release_count(platform: str, step: str, count: int) -> None:
+    LOGGER.info("worker-owned release platform=%s step=%s count=%s", platform, step, count)
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_sim_worker_owned_region_releases_between_runs(platform):
+    """A region released between runs is reclaimed once, and close leaves that count."""
+    _sim_runtime_or_skip(platform)
+
+    worker = _owned_region_sim_worker(platform)
+    try:
+        worker.init()
+        releases = _install_delegated_release_probe(worker)
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        owned_identity = _owned_release_identity(region)
+        registry = worker._region_instance_registry
+        count_after_create = len(_releases_for_identity(releases, owned_identity))
+        _print_owned_release_count(platform, "after_create", count_after_create)
+        assert count_after_create == 0
+
+        root_entry = worker.register(_empty_orch, kind="orch")
+        worker.run(root_entry)
+        count_after_first_run = len(_releases_for_identity(releases, owned_identity))
+        _print_owned_release_count(platform, "after_first_run", count_after_first_run)
+        assert count_after_first_run == 0
+
+        worker._release_owned_worker_chip_region(region)
+        count_after_release = len(_releases_for_identity(releases, owned_identity))
+        _print_owned_release_count(platform, "after_release", count_after_release)
+        assert count_after_release == 1
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert id(region._instance) not in registry._instances
+
+        worker._release_owned_worker_chip_region(region)
+        count_after_second_release = len(_releases_for_identity(releases, owned_identity))
+        _print_owned_release_count(platform, "after_second_release", count_after_second_release)
+        assert count_after_second_release == 1
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+
+        worker.run(root_entry)
+        count_after_second_run = len(_releases_for_identity(releases, owned_identity))
+        _print_owned_release_count(platform, "after_second_run", count_after_second_run)
+        assert count_after_second_run == 1
+        assert worker._lifecycle is worker_module._Lifecycle.READY
+
+        worker.close()
+        count_after_close = len(_releases_for_identity(releases, owned_identity))
+        _print_owned_release_count(platform, "after_close", count_after_close)
+        assert count_after_close == 1
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_sim_worker_owned_region_access_after_release_is_refused(platform):
+    """Host payload access after an explicit release reports that the region was released."""
+    _sim_runtime_or_skip(platform)
+
+    worker = _owned_region_sim_worker(platform)
+    try:
+        worker.init()
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        worker.run(worker.register(_empty_orch, kind="orch"))
+        worker._release_owned_worker_chip_region(region)
+        expected = _released_worker_owned_message(region.region_id)
+        payload = (ctypes.c_uint8 * 8)()
+        with worker._worker_chip_region_host_access():
+            message = _assert_exact_runtime_error(
+                lambda: region.payload_write(0, payload, nbytes=8),
+                expected,
+            )
+        LOGGER.info("worker-owned release platform=%s access_after_release=%r", platform, message)
+        assert message == (
+            f"L3-L2 worker-owned region {region.region_id} has been released; create a new region to continue"
+        )
+    finally:
+        worker.close()
+
+
+def _foreign_worker_release_message(region_id: int) -> str:
+    return (
+        f"Worker._release_owned_worker_chip_region: region {region_id} belongs to another "
+        "Worker; release it on the Worker that created it"
+    )
+
+
+def test_releasing_another_workers_region_is_refused_and_leaves_the_entry_usable(monkeypatch):
+    with _started_sim_worker() as (owner, owner_fake), _started_sim_worker() as (other, other_fake):
+        region = _owned_region(owner, monkeypatch)
+        _assert_exact_runtime_error(
+            lambda: other._release_owned_worker_chip_region(region),
+            _foreign_worker_release_message(region.region_id),
+        )
+        assert region._owned_release_attempted is False
+        assert owner_fake.release_calls == []
+        assert other_fake.release_calls == []
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in owner._region_instance_registry._instances
+        owner._release_owned_worker_chip_region(region)
+        assert owner_fake.release_calls == [(0, 1)]
+        assert other_fake.release_calls == []
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert owner._region_instance_registry._instances == {}
+
+
+def test_releasing_another_workers_region_from_the_owners_callback_is_refused(monkeypatch):
+    with _started_sim_worker() as (owner, owner_fake), _started_sim_worker() as (other, other_fake):
+        region = _owned_region(owner, monkeypatch)
+        with _callback_run(1, owner):
+            message = _assert_exact_runtime_error(
+                lambda: other._release_owned_worker_chip_region(region),
+                _foreign_worker_release_message(region.region_id),
+            )
+        assert message != _callback_release_message(region.region_id, "LIVE")
+        assert region._owned_release_attempted is False
+        assert owner_fake.release_calls == []
+        assert other_fake.release_calls == []
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in owner._region_instance_registry._instances
+
+
+class _RunReleaseRecorder:
+    def __init__(self) -> None:
+        self.released: list[int] = []
+
+    def _take_endpoint_failures(self, run_id: int) -> list:
+        return []
+
+    def _run_cancel_cleanup_failed(self, run_id: int) -> bool:
+        return False
+
+    def _release_run(self, run_id: int) -> None:
+        self.released.append(int(run_id))
+
+
+def _finalize_recorded_run(worker: Worker, resources, run_id: int, native_error: Optional[BaseException]):
+    previous = worker._orch
+    recorder = _RunReleaseRecorder()
+    worker._orch = recorder
+    try:
+        handle = worker_module.RunHandle(worker, run_id, (), resources)
+        worker._accepted_run_handles.add(handle)
+        return worker._finalize_run_handle(handle, run_id, native_error), recorder
+    finally:
+        worker._orch = previous
+
+
+def _install_scribbling_payload_read(monkeypatch, reads: list[int]) -> None:
+    monkeypatch.setattr(worker_module, "_worker_host_mapped_region_import_sim", lambda *_args: 99)
+
+    def copy_from(_handle, _offset, host_ptr, nbytes):
+        reads.append(int(nbytes))
+        ctypes.memset(int(host_ptr), 0xAB, int(nbytes))
+
+    monkeypatch.setattr(comm_region, "_host_vmm_copy_from", copy_from)
+    monkeypatch.setattr(comm_region, "_host_vmm_copy_to", lambda *_args: None)
+    monkeypatch.setattr(comm_region, "_region_counter_notify", lambda *_args: None)
+    monkeypatch.setattr(comm_region, "_region_counter_test", lambda *_args: (True, 0))
+
+
+def _sentinel_host_payload():
+    storage = ctypes.create_string_buffer(b"\x11" * 16)
+    payload = wrap_fork_inherited(ctypes.addressof(storage), 16, mint_owner_instance_id(), 1, "L3")
+    return storage, payload
+
+
+def _assert_first_read_raises_run_failed(worker: Worker, region, reads: list[int]) -> None:
+    storage, payload = _sentinel_host_payload()
+    before = bytes(storage)
+    with pytest.raises(RuntimeError) as exc:
+        with worker._worker_chip_region_host_access():
+            region.payload_read(0, payload, nbytes=8)
+    assert str(exc.value) == (
+        f"L3-L2 worker-owned region {region.region_id} is unusable because the previous run failed; "
+        "release it and create another"
+    )
+    assert reads == []
+    assert bytes(storage) == before
+
+
+def test_a_run_failure_refuses_the_first_worker_owned_read(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    reads: list[int] = []
+    try:
+        _install_scribbling_payload_read(monkeypatch, reads)
+        resources = worker_module._RunResources()
+        worker._building_run_resources = resources
+        run_owned = worker._create_worker_chip_region(0, 64, 128)
+        worker._building_run_resources = None
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        other = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        assert region._instance.unusable_reason is None
+        assert other._instance.unusable_reason is None
+        result, _recorder = _finalize_recorded_run(worker, resources, 3, RuntimeError("run failed"))
+        assert result is not None
+        registry = worker._region_instance_registry
+        assert region.expired is False
+        assert other.expired is False
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert other._instance._state is comm_region.RegionInstanceState.LIVE
+        assert region._instance.unusable_reason is comm_region.WorkerOwnedRegionReason.RUN_FAILED
+        assert other._instance.unusable_reason is comm_region.WorkerOwnedRegionReason.RUN_FAILED
+        assert id(region._instance) in registry._instances
+        assert id(other._instance) in registry._instances
+        with pytest.raises(RuntimeError) as expired:
+            run_owned.descriptor_scalars()
+        assert str(expired.value) == f"L3-L2 region {run_owned.region_id} expired after orchestration run"
+        _assert_first_read_raises_run_failed(worker, region, reads)
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_lane_poison_fatal_marks_the_worker_owned_region_run_failed(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    reads: list[int] = []
+    try:
+        _install_scribbling_payload_read(monkeypatch, reads)
+        resources = worker_module._RunResources()
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        failure = RuntimeError("finalize_native_run failed with code 507018")
+        result, _recorder = _finalize_recorded_run(worker, resources, 5, failure)
+        assert result is failure
+        assert region._instance.unusable_reason is comm_region.WorkerOwnedRegionReason.RUN_FAILED
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in worker._region_instance_registry._instances
+        _assert_first_read_raises_run_failed(worker, region, reads)
+    finally:
+        _release_started_worker(worker, shm)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        comm_region.WorkerOwnedRegionReason.PEER_RELEASED,
+        comm_region.WorkerOwnedRegionReason.FATE_UNKNOWN,
+    ],
+)
+def test_run_failed_does_not_overwrite_a_more_specific_reason(monkeypatch, reason):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    try:
+        _install_scribbling_payload_read(monkeypatch, [])
+        resources = worker_module._RunResources()
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        region._instance._unusable_reason = reason
+        result, _recorder = _finalize_recorded_run(worker, resources, 9, RuntimeError("run failed"))
+        assert result is not None
+        assert region._instance.unusable_reason is reason
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in worker._region_instance_registry._instances
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_run_failed_worker_owned_region_releases_once_and_its_replacement_completes_a_run(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    reads: list[int] = []
+    writes: list[int] = []
+    try:
+        _install_scribbling_payload_read(monkeypatch, reads)
+
+        def copy_to(_handle, _offset, _src, nbytes):
+            writes.append(int(nbytes))
+
+        monkeypatch.setattr(comm_region, "_host_vmm_copy_to", copy_to)
+        resources = worker_module._RunResources()
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        result, _recorder = _finalize_recorded_run(worker, resources, 6, RuntimeError("run failed"))
+        assert result is not None
+        assert region._instance.unusable_reason is comm_region.WorkerOwnedRegionReason.RUN_FAILED
+        assert id(region._instance) in worker._region_instance_registry._instances
+        worker._release_owned_worker_chip_region(region)
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert len(fake_c_worker.release_calls) == 1
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert id(region._instance) not in worker._region_instance_registry._instances
+        replacement = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        success, recorder = _finalize_recorded_run(worker, worker_module._RunResources(), 7, None)
+        assert success is None
+        assert recorder.released == [7]
+        assert replacement._instance._state is comm_region.RegionInstanceState.LIVE
+        assert replacement._instance.unusable_reason is None
+        assert id(replacement._instance) in worker._region_instance_registry._instances
+        assert len(fake_c_worker.release_calls) == 1
+        _storage, payload = _sentinel_host_payload()
+        with worker._worker_chip_region_host_access():
+            replacement.payload_write(0, payload, nbytes=8)
+        assert writes == [8]
+    finally:
+        _release_started_worker(worker, shm)

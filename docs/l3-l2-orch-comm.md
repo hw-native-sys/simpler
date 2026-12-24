@@ -45,6 +45,9 @@ region.payload_read(output_offset, host_output)
 region.free()
 ```
 
+Which call creates the region decides its lifetime. See
+[§6. Lifetime Model](#6-lifetime-model).
+
 The L3 handle exposes `descriptor_scalars`, `payload_write`, `payload_read`,
 `counter(offset)`, and `free`. Payload operations copy contiguous bytes between
 the caller's Host buffer and the region payload range. The steady-state data
@@ -182,8 +185,10 @@ ranges — one for PAYLOAD, one for COUNTER — exports each through its own
 shareable handle, and returns the import metadata to the parent. The parent
 imports both and closes both mapped VMM imports before the child frees the
 physical allocations. The native import remains provisionally owned until the
-Python region is published into its run. An interruption during import, wrapper
-construction, or run publication closes the parent mapping and rolls back the
+Python region is published. A region that belongs to a run is published into
+that run. A region that belongs to the Worker is published onto the Worker and
+is not reclaimed when the run ends. An interruption during import, wrapper
+construction, or that publication closes the parent mapping and rolls back the
 child region instead of leaving either resource untracked.
 
 On the `a2a3` platform, a request to try Host counter mapping requires the Host
@@ -328,6 +333,14 @@ wrapper guarantees the target value cannot be skipped.
 
 Counter reset is expressed as `notify(0, NotifyOp.Set)`.
 
+A region that belongs to the Worker keeps its counter values across
+`worker.run`. The framework does not zero them between runs. The only writer
+of a counter is the side the protocol assigns. The next run's task must not
+assume a counter starts at 0. For a monotonic counter, use the previous run's
+ending value as the baseline. Wait for `GT baseline` or `GE next_target`,
+where `next_target > baseline`. If the previous run ended at 7, `GE 7` can
+succeed before the producer publishes new data, exposing the previous payload.
+
 ## 5. Ordering
 
 A single stream-style round can follow this order:
@@ -364,21 +377,119 @@ All waits must use finite timeouts. Unbounded waits hide protocol deadlocks.
 
 ## 6. Lifetime Model
 
-A region belongs to one L3 orchestration execution. It may be reused by multiple
-L2 orchestration runs submitted from that execution, but the handle is invalid
-after the L3 orchestration function returns.
+**Leaving a region that belongs to the Worker with neither a successful
+explicit release nor `Worker.close()` leaks it.** `Worker.close()` is the
+fallback and still reclaims a region that was never explicitly released. On an
+abnormal process exit, the chip child's `provider_region_store.sweep()` is
+the last line of defense, not a substitute for `close()`.
+
+A region has one of two lifetimes, depending on which call created it.
+
+`Orchestrator.create_worker_chip_region` creates a region that belongs to one
+L3 orchestration execution. It may be reused by multiple L2 orchestration runs
+submitted from that execution, but the handle is invalid after the L3
+orchestration function returns. The run fence reclaims it. If an L3
+orchestration execution exits with live regions, runtime cleanup marks them
+released, drains submitted work, and then releases the physical resources.
+
+`Worker._create_owned_worker_chip_region` creates a region that belongs to
+this Worker. Both this entry and `Worker._create_owned_worker_chip_queue`
+resolve a logical child ID to a slot once and require a local mailbox L2
+before allocation. Direct MPI still supports run-owned allocations.
+A run fence leaves the Worker-owned region in place. `Worker.close()` reclaims it.
+The call is accepted only when no run is in flight and only from outside an
+orchestration callback. A call while a run is in flight, and a call from
+inside an orchestration callback, are both refused.
 
 The handle has three important user-visible states. A live handle allows
-payload, counter, descriptor, and `free` operations. A released handle has seen
-`free()` and rejects further payload, counter, or descriptor use. A poisoned
-handle means progress is no longer trusted; only cleanup remains valid.
+payload, counter, descriptor, and `free` operations. `free()` marks the handle
+released and rejects further payload, counter, or descriptor use.
+A poisoned handle means progress is no longer trusted; only cleanup remains
+valid.
+
+After `free()`, the run fence reclaims a run-owned region. A Worker-owned
+region stays in place until `Worker.close()` or a successful explicit release.
+After explicit release, accessing that Worker-owned region fails with
+`L3-L2 worker-owned region <id> has been released; create a new region to continue`.
 
 Physical GM release is deferred until submitted L2 work that may hold the
 descriptor has drained. This allows a region handle to become released in L3
 without freeing memory still referenced by an in-flight L2 task.
+`Worker.close()` drains in-flight run fences before it reclaims a
+Worker-owned region. If a fence is still in flight after the cleanup
+budget, close leaves the region in place and raises: `TimeoutError` when
+running out of budget is the outcome, or the earlier error when the drain
+already failed for another reason. Either way the worker stays closed and a
+later `close()` retries the drain.
 
-If an L3 orchestration execution exits with live regions, runtime cleanup marks
-them released, drains submitted work, and then releases the physical resources.
+Three uses of a Worker-owned region are supported under the constraints below.
+Release uses the internal entry `Worker._release_owned_worker_chip_region`.
+That entry is not a public API.
+
+- Host access between runs goes through
+  `Worker._worker_chip_region_host_access`. Inside that block the calling
+  thread may read and write the payload and the counters. Outside the block,
+  and outside an orchestration callback, that access is refused.
+- Handing the region's descriptor to a task of some run is supported, with
+  three constraints:
+
+  - Counters keep their values across runs. See Signal Counters. The next
+    task must not assume they start at 0.
+  - `payload_base` and `counter_base` belong to the provider's device
+    allocation. Submit the descriptor only while the region is usable.
+    Never reuse cached GM addresses after a release or device reset.
+  - An endpoint error that carries this region id is routed as described in
+    Error Handling.
+
+- Releasing the region uses that internal entry. The release is accepted only
+  when no run is in flight and only from outside an orchestration callback.
+  Before that release has been attempted, a call while a run is in flight is
+  refused, and a call from inside an orchestration callback is refused.
+  Neither refusal releases the region. A region that belongs to a run is
+  refused; that run's fence reclaims it. A region that is never passed to
+  that entry is still reclaimed by `Worker.close()`. `free()` still only
+  marks the handle released and leaves the region in place until
+  `Worker.close()` or this release.
+
+  After a successful release, another call returns without releasing the
+  region again. If release fails, the Worker stops admitting new work.
+  A repeated explicit release raises the recorded error. `Worker.close()`
+  retries any unfinished mapping cleanup or pending provider release as
+  described in [Control Path](#3-control-path). Access after a failed
+  release reports
+  `L3-L2 worker-owned region <id> could not be fully reclaimed; no further work is admitted on this Worker, which has to be closed`.
+
+  Release waits for Host access blocks on other threads to end before
+  unmapping memory. Leave the calling thread's Host access block before
+  releasing a region. Attempting release inside that block raises an error.
+
+Concurrent creation is not supported. Registry tracking takes no lock, so two
+overlapping creates have no defined result.
+
+**Run admission and joined launch are separate decisions.** Creating a
+run-owned region makes the next submission wait for ordered cleanup of
+that run. Using an existing Worker-owned region adds no such wait.
+The Host can admit a successor subject to
+[automatic run admission](task-flow.md#automatic-run-admission).
+On the device, a live exported region makes
+`ChipWorker::joined_comm_generation()` return zero. The chip lane then
+keeps the successor in FIFO order without joining its launch to the
+predecessor. This also applies to unrelated tasks on the same ChipWorker.
+The successor can reach native preparation while waiting for execution.
+Draining the runs and explicitly releasing the last export restores joined
+launch eligibility if the other launch conditions still hold.
+[The A5 gate test](../tests/st/worker/comm_region/recursive_single_owner/test_worker_owned_joined_launch.py)
+checks the native launch receipt, mailbox state and results on both sides
+of that release.
+
+Host DDR unregistration separately requires proof that the device has
+finished using the backing. A Worker can retain every exported region and
+still have unproven native work. In that case a missing or failed device
+drain keeps the native run records and Host use records intact. Only a
+successful drain permits recovery to proceed. Allowing joined launches
+during export would require proof of last use across every queued
+successor in the same device generation, including after failure or
+cancellation, and reliable attribution of each failed operation.
 
 ## 7. Host Buffer Requirements
 
@@ -424,12 +535,47 @@ Pre-command validation failures do not poison the region:
 A poisoned region rejects `payload_write`, `payload_read`, counter operations,
 and `descriptor_scalars`. `free` and orchestration cleanup remain valid.
 
-L2 endpoint errors own structured fields inside L2, including `region_id`,
-operation, counter address, operand, observed counter, kind, and message. The
-current L3 Host poisoning path does not receive structured cross-level fatal
-metadata; it depends on the wrapper's canonical fatal text format:
-`L3-L2 endpoint error ... region=<id>`. When multiple live regions exist, the
-L3 Host poisons only the region parsed from that text.
+The mailbox can carry the device ID, provider resource ID, error kind and
+operation separately from the exception text. The Host processes every
+failed completion in a run, deduplicating regions by device and provider
+resource ID and SPSC queues by session and transaction ID. A queue failure
+does not hide a simultaneous region failure. The caller still receives the
+first exception with its original type and message.
+
+If the mailbox identity cannot select a unique Worker-owned region, the
+Host checks the reported region ID in the error text against both the
+run's and the Worker's regions. A missing or ambiguous match for a
+reported ID stops further admission. If any failure cannot be attributed,
+the Host conservatively marks all live Worker-owned regions unusable.
+A draining L2 closes admission independently of failure attribution.
+
+Once a Worker-owned region is poisoned, a later access fails with an error
+that names the region id and says the region is worker-owned. Nothing clears
+the poison, so the region cannot be used again. While the Worker still
+accepts work, the region can be released between runs through
+`Worker._release_owned_worker_chip_region`, and the same Worker can create a
+new region without being closed. After that release, a later access fails
+with the worker-owned released error in Lifetime Model. `Worker.close()`
+still reclaims a poisoned region that was not released. If the Worker
+already refuses further work, the release is refused, and `Worker.close()`
+is what reclaims the region.
+
+### Worker-owned region refusal reasons
+
+| Event | Instance reason | User next step |
+| ----- | --------------- | -------------- |
+| The previous run failed | `run_failed` | Release the region and create another. |
+| The chip process released its provider resources | `peer_released` | Do not use the region. |
+| The fate of the device memory is unknown | `fate_unknown` | Rebuild the Worker. |
+
+The chip child defers normal device teardown while the Host retains a
+region. A complete provider sweep record can confirm release of both
+parts. After the last Host unmap and before sending a delegated release,
+the Host checks this record and the child state, including on cleanup
+retries. If the child has exited, the Host checks once more for a final
+record. A complete record confirms release. Exit without that evidence
+leaves the device allocation's fate unknown. Neither case sends a release
+to the child.
 
 A2/A3 TMR carries the first explicit fatal prefix in the run's terminal
 snapshot. Direct MPI providers use the high 32 bits of the opaque region ID
@@ -460,13 +606,15 @@ followed by input and output tensor slices. It can use counter offset `0` for
 `completion >= seq`, and reads the output slice. Teardown can write
 `{seq + 1, STOP}` and publish it through `data_ready`.
 
-The related example lives in
-`examples/workers/l3/worker_chip_orch_comm_stream` and is marked for `a2a3sim`,
-`a2a3`, `a5sim`, and `a5`. It creates one region, submits one persistent L2
-orchestration task, and drives three DATA
-rounds from L3 while the L2 task stays in flight. Each round copies a
-`float32[128 * 128]` input slice and a small channel header into the region;
-L2 builds input/output GM tensor views from the descriptor, launches an AIV
-kernel that adds a scalar to the input, publishes completion, and L3 reads back
-and checks the output. The final STOP header lets L2 return, so `Worker.run`
-drain acts as the acknowledgement without requiring a third counter.
+The [stream example](../examples/workers/l3/worker_chip_orch_comm_stream/README.md)
+submits one L2 task per Run. Each task handles three DATA rounds. In
+each round L3 copies a `float32[128 * 128]` input and a channel header
+into the region. L2 builds GM tensor views from the descriptor, launches
+an AIV kernel to add a scalar and publishes completion. L3 then reads and
+checks the output.
+
+The first task consumes DATA 1 through 3 and exits on STOP 4. Returning
+from `Worker.run` acknowledges STOP, leaving Data Ready at 4 and Completion
+at 3. With a Worker-owned region the next task receives the same descriptor
+and waits for DATA 5. It exits on STOP 8. The two runs share one allocation
+and require two chip task submissions.
