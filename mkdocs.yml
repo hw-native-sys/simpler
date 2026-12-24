@@ -139,6 +139,7 @@ nav:
       - WSE Auto Scope 阶段一的通信 Task 与 3D SRAM 管理: zh-cn/design/wse/wse-hbg-write-notify.md
       - Local Host DDR access: design/a5-host-ddr.md
       - Run completion fences: design/run-completion-fence.md
+      - A2/A3 本地 L2 Program 错误传递: zh-cn/design/a3-error-propagation-design-v2.md
       - Hierarchical success dependencies: design/hierarchical-success-dependencies.md
       - Native framework submission: design/native-framework-submission.md
       - Native CCU ABI: design/ccu-native-abi.md

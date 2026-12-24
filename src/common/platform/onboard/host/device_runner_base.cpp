@@ -5695,6 +5695,7 @@ std::optional<int> DeviceRunnerBase::advance_execution_proofs(ActiveExecution &a
         }
         if (*rc != 0) {
             prepared.boundary_completion = fence.fenced(prepared.identity) ? Completion::Error : Completion::Unfenced;
+            prepared.first_observation_error.record(*rc, prepared.boundary_completion == Completion::Error);
             return *rc;
         }
         prepared.boundary_completion = Completion::Complete;

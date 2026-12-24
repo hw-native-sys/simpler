@@ -1076,7 +1076,9 @@ int simpler_register_callable_v2(
  * keep the context, runtime storage, staged argument snapshot and borrowed
  * buffers alive while retrying simpler_finalize_run(). On
  * SIMPLER_RUNTIME_ERR_RESOURCE_WAIT the retry contract of simpler_prepare_run()
- * applies.
+ * applies. If a confirmed local A2/A3 Program device failure has either
+ * numeric value, simpler_run logs the device code and returns
+ * PTO_RUNTIME_ERR_INTERNAL. Neither retry is valid for that failure.
  */
 int simpler_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
@@ -1326,7 +1328,10 @@ int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runt
  * poll or wait_run_completion to establish that separate fact.
  * On A5 onboard HBG, a failed bind while retrying URMA drain verification
  * preserves an observed execution error and leaves the queue claim held.
- * The reserved incomplete code is never a terminal run result. Host consumers
+ * A completed local A2/A3 Program in simulation can have a device code
+ * numerically equal to WAIT_INCOMPLETE. Wait reports PTO_RUNTIME_ERR_INTERNAL
+ * in that case and finalization reports the original device code.
+ * The reserved incomplete status only describes a wait. Host consumers
  * and runtime modules must be rebuilt together for this contract.
  */
 int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime);
@@ -1353,6 +1358,11 @@ int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  * The runtime and its host consumers must be rebuilt together.
  */
 int simpler_finalize_run_with_detail(DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity);
+
+/** Optional Worker variant. Finalizes once and preserves the selected error's
+ * origin. A reported error carries no proof of release or physical completion. */
+SimplerFinalizeResult
+simpler_finalize_run_with_origin(DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity);
 
 // Internal same-build framework owner operations. Transfer requires independently
 // retired eager DEVICE/NONE work without requested diagnostics/model references.

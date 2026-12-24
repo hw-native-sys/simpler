@@ -369,8 +369,7 @@ struct PreparedRunWith {
     /** The caller's acceptance sink, which only a matching receipt may write. */
     volatile int32_t accepted{kUnaccepted};
 
-    /** Drive the real `simpler_prepare_run` to a real PREPARED carrier. */
-    int prepare(const CallConfig &config = diagnostic_config()) {
+    NativeRunDescriptor make_descriptor() {
         NativeRunDescriptor descriptor{};
         descriptor.pipeline_slot = 0;
         descriptor.arena_bank = 0;
@@ -379,6 +378,12 @@ struct PreparedRunWith {
         descriptor.dispatch_id = 2;
         descriptor.accepted_state = &accepted;
         descriptor.accepted_value = kAccepted;
+        return descriptor;
+    }
+
+    /** Drive the real `simpler_prepare_run` to a real PREPARED carrier. */
+    int prepare(const CallConfig &config = diagnostic_config()) {
+        auto descriptor = make_descriptor();
         return simpler_prepare_run(
             static_cast<DeviceContextHandle>(&runner), storage.handle(), kCallableId, nullptr, &config, &descriptor
         );
@@ -832,6 +837,98 @@ TEST(DiagnosticCapacityRefusalPhaseTest, BindingReleaseFailureRetriesAfterConsum
         EXPECT_EQ(run.finalize(), 0);
         EXPECT_FALSE(run.runner.native_runs_outstanding());
         EXPECT_EQ(run.runner.drain_calls, 1);
+    }
+}
+
+TEST(DiagnosticCapacityRefusalPhaseTest, ProgramUsesPublishedFailureWithoutAuthorizingEventReplacement) {
+    PreparedRun run;
+    run.runner.refuse_for_capacity = false;
+    run.runner.consume_drain_once = true;
+    run.runner.drain_rc = 507018;
+    ASSERT_TRUE(run.runner.stand_up());
+    ASSERT_EQ(run.runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    ASSERT_EQ(run.prepare(), 0);
+    ASSERT_EQ(run.launch(), 0);
+    ASSERT_EQ(simpler_wait_run(&run.runner, run.storage.handle()), 507018);
+    run.state()->active_execution->prepared->result_storage.result.completion_code = -200302;
+    const auto report = simpler_finalize_run_with_origin(&run.runner, run.storage.handle(), nullptr, 0);
+    EXPECT_EQ(report.code, PLATFORM_PROGRAM_DEVICE_ERROR ? -200302 : 507018);
+    EXPECT_FALSE(report.replace_wait_error);
+    EXPECT_EQ(run.runner.drain_calls, 1);
+    EXPECT_FALSE(run.runner.native_runs_outstanding());
+}
+
+TEST(DiagnosticCapacityRefusalPhaseTest, BlockingRunNeverReturnsADeviceFailureAsARetryRequest) {
+    constexpr int codes[] = {SIMPLER_RUNTIME_ERR_RESOURCE_WAIT, SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE, -200302};
+    for (int code : codes) {
+        SCOPED_TRACE(code);
+        PreparedRun run;
+        run.runner.refuse_for_capacity = false;
+        run.runner.consume_drain_once = true;
+        run.runner.drain_rc = code;
+        ASSERT_TRUE(run.runner.stand_up());
+        ASSERT_EQ(run.runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+        auto descriptor = run.make_descriptor();
+        const auto config = diagnostic_config();
+        const int rc = simpler_run(&run.runner, run.storage.handle(), kCallableId, nullptr, &config, &descriptor);
+        const int expected = code == -200302 ? code : PTO_RUNTIME_ERR_INTERNAL;
+        EXPECT_EQ(rc, PLATFORM_PROGRAM_DEVICE_ERROR ? expected : code);
+        if (!PLATFORM_PROGRAM_DEVICE_ERROR && rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) {
+            ASSERT_TRUE(run.runner.native_runs_outstanding());
+            EXPECT_EQ(run.finalize(), code);
+        }
+        EXPECT_EQ(run.acceptance(), kAccepted);
+        EXPECT_EQ(run.runner.launch_calls, 1);
+        EXPECT_EQ(run.runner.drain_calls, 1);
+        EXPECT_FALSE(run.runner.native_runs_outstanding());
+    }
+}
+
+TEST(DiagnosticCapacityRefusalPhaseTest, PartialLaunchErrorPrecedesDeviceAndBindingReleaseFailures) {
+    PreparedRun run;
+    run.runner.refuse_for_capacity = false;
+    run.runner.fail_after_partial_submission = true;
+    run.runner.consume_drain_once = true;
+    run.runner.drain_rc = -200302;
+    ASSERT_TRUE(run.runner.stand_up());
+    ASSERT_EQ(run.runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    ASSERT_EQ(run.prepare(), 0);
+    const int launch_rc = run.launch();
+    ASSERT_EQ(launch_rc, SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL);
+    fail_binding_release = true;
+    const auto report = simpler_finalize_run_with_origin(&run.runner, run.storage.handle(), nullptr, 0);
+    ASSERT_FALSE(std::exchange(fail_binding_release, false));
+    EXPECT_EQ(report.code, PLATFORM_PROGRAM_DEVICE_ERROR ? launch_rc : PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_FALSE(report.device_failure);
+    EXPECT_FALSE(report.replace_wait_error);
+    EXPECT_EQ(run.runner.drain_calls, 1);
+    EXPECT_FALSE(run.runner.native_runs_outstanding());
+}
+
+TEST(DiagnosticCapacityRefusalPhaseTest, CompletedDeviceErrorCannotRequestAnotherWait) {
+    for (bool retired : {false, true}) {
+        SCOPED_TRACE(retired);
+        PreparedRun run;
+        run.runner.refuse_for_capacity = false;
+        run.runner.consume_drain_once = true;
+        run.runner.drain_rc = SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+        ASSERT_TRUE(run.runner.stand_up());
+        ASSERT_EQ(run.runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+        ASSERT_EQ(run.prepare(), 0);
+        ASSERT_EQ(run.launch(), 0);
+        if (retired) ASSERT_EQ(simpler_wait_run_completion(&run.runner, run.storage.handle()), 0);
+        for (int i = 0; i < 2; ++i) {
+            const int rc = simpler_wait_run(&run.runner, run.storage.handle());
+            EXPECT_EQ(
+                rc, PLATFORM_PROGRAM_DEVICE_ERROR ? PTO_RUNTIME_ERR_INTERNAL : SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE
+            );
+        }
+        const auto report = simpler_finalize_run_with_origin(&run.runner, run.storage.handle(), nullptr, 0);
+        EXPECT_EQ(report.code, SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
+        EXPECT_EQ(report.device_failure, PLATFORM_PROGRAM_DEVICE_ERROR);
+        EXPECT_FALSE(report.replace_wait_error);
+        EXPECT_EQ(run.runner.drain_calls, 1);
+        EXPECT_FALSE(run.runner.native_runs_outstanding());
     }
 }
 

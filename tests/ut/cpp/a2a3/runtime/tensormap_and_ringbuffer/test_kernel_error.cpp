@@ -92,6 +92,33 @@ TEST(KernelError, PublicApiPreservesFirstError) {
     EXPECT_EQ(slab.count, 0u);
 }
 
+TEST(KernelError, DeferredErrorsPreserveTheFirstCodeAndDetail) {
+    DeferredCompletionSlab slab{};
+    auto ctx = AsyncCtx::make(TaskId::make(1, 264), &slab);
+    ASSERT_TRUE(report_kernel_error(ctx, KernelErrorCode::INDEX_OUT_OF_RANGE, {130, 0, 128, 2}));
+    const int32_t first = slab.error_code;
+    pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+    EXPECT_EQ(slab.error_code, first);
+    EXPECT_EQ(slab.kernel_error_detail.value, 130);
+    pto2::detail::defer_error(ctx, 0);
+    EXPECT_EQ(slab.error_code, first);
+}
+
+TEST(KernelError, DeferredErrorNeedsAValidTokenSlotAndNonZeroCode) {
+    DeferredCompletionSlab slab{};
+    auto ctx = AsyncCtx::make(TaskId::make(1, 264), &slab);
+    pto2::detail::defer_error(ctx, SIMPLER_ERROR_NONE);
+    auto missing_slot = ctx;
+    missing_slot.completion_error_code = nullptr;
+    pto2::detail::defer_error(missing_slot, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+    auto invalid_token = ctx;
+    invalid_token.task_token = TaskId::invalid();
+    pto2::detail::defer_error(invalid_token, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+    EXPECT_EQ(slab.error_code, SIMPLER_ERROR_NONE);
+    pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+    EXPECT_EQ(slab.error_code, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+}
+
 TEST(KernelError, MissingContextAndInvalidCodeDoNotWrite) {
     AsyncCtx missing{};
     EXPECT_FALSE(report_kernel_error(missing, KernelErrorCode::INVALID_OUTPUT));

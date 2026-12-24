@@ -569,6 +569,11 @@ std::unique_ptr<Runner> make_fenced_completion_runner(int aicpu_submission_error
 extern "C" int simpler_execution_environment_releasable_ctx(DeviceContextHandle);
 
 namespace {
+#ifdef CONTEXT_ARCH_A5
+constexpr bool kExpectProgramDeviceError = false;
+#else
+constexpr bool kExpectProgramDeviceError = true;
+#endif
 std::vector<int> program_lane_wait_results;
 std::vector<int> program_lane_finalize_results;
 int program_lane_wait(void *context, void *storage) {
@@ -576,10 +581,10 @@ int program_lane_wait(void *context, void *storage) {
     program_lane_wait_results.push_back(rc);
     return rc;
 }
-int program_lane_finalize(void *context, void *storage, char *detail, size_t capacity) {
-    const int rc = simpler_finalize_run_with_detail(context, storage, detail, capacity);
-    program_lane_finalize_results.push_back(rc);
-    return rc;
+SimplerFinalizeResult program_lane_finalize(void *context, void *storage, char *detail, size_t capacity) {
+    const auto result = simpler_finalize_run_with_origin(context, storage, detail, capacity);
+    program_lane_finalize_results.push_back(result.code);
+    return result;
 }
 void bind_program_lane(ChipWorker &worker, FencedCompletionRunner &runner) {
     worker.initialized_ = true;
@@ -593,7 +598,9 @@ void bind_program_lane(ChipWorker &worker, FencedCompletionRunner &runner) {
     worker.poll_run_fn_ = simpler_poll_run;
     worker.wait_run_fn_ = program_lane_wait;
     worker.wait_run_completion_fn_ = simpler_wait_run_completion;
-    worker.finalize_run_fn_ = program_lane_finalize;
+    worker.progress_run_observation_fn_ = simpler_progress_run_observation;
+    worker.finalize_run_fn_ = simpler_finalize_run_with_detail;
+    worker.finalize_with_origin_fn_ = program_lane_finalize;
     worker.supports_concurrent_native_prepare_fn_ = supports_concurrent_native_prepare_ctx;
     worker.supports_joined_native_launch_fn_ = supports_joined_native_launch_ctx;
     worker.supports_joined_diagnostic_launch_fn_ = supports_joined_diagnostic_launch_ctx;
@@ -769,6 +776,39 @@ TEST_F(NativeAdmissionTest, HeldRollbackCannotReclaimSubmittedWaits) {
     ASSERT_EQ(gate->validate_completed(true, true), 0);
     // The fake SDK's stream completions were successful; no user entry ran.
     EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), SIMPLER_NATIVE_RUN_CANCELLED);
+}
+
+TEST_F(NativeAdmissionTest, CancelledGateNeverReplacesAnEventErrorWithACachedFailure) {
+    GateAdmissionRunner runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    Attempt attempt(runner, 0, 10011);
+    ASSERT_EQ(attempt.prepare(), 0);
+    auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+    ASSERT_EQ(simpler_enqueue_run_held(&runner, attempt.storage, nullptr), 0);
+    auto &prepared = *state->active_execution->prepared;
+    ASSERT_EQ(runner.release_execution_gate(prepared, ExecutionGateDecision::Cancel), 0);
+    auto gate = prepared.execution_gate;
+    auto *record = reinterpret_cast<ExecutionGateRecord *>(gate->device_address());
+    record->aicpu.outcome = record->aic.outcome = record->aiv.outcome =
+        static_cast<uint32_t>(ExecutionGateOutcome::Cancel);
+    ASSERT_EQ(gate->validate_completed(true, true), 0);
+
+    // Inject a conflicting cached verdict. A cancelled gate never ran the user entry.
+    auto &result = prepared.kernel_args.run_result;
+    result = std::make_shared<OnboardRunResult>(prepared.pipeline_slot);
+    result->region.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
+    result->region.completion_code = -100;
+    result->region.code_source = static_cast<uint32_t>(DeviceRunCodeSource::Header);
+    result->read = RunRecordRead::Ok;
+    ASSERT_EQ(runner.device_run_terminal(result).code, -100);
+    ASSERT_EQ(state->use_program_error_policy(), kExpectProgramDeviceError);
+    prepared.first_observation_error.record(507018, true);
+    state->record_drain_outcome(DrainOutcome::device_error(507018));
+    const auto report = simpler_finalize_run_with_origin(&runner, attempt.storage, nullptr, 0);
+    EXPECT_EQ(report.code, 507018);
+    EXPECT_FALSE(report.replace_wait_error);
+    EXPECT_TRUE(attempt.empty());
+    EXPECT_EQ(gate->device_address(), 0u);
 }
 
 TEST_F(NativeAdmissionTest, CancelledSwimlaneWithdrawsOnlyItsAdmissionAfterNativeProof) {
@@ -1691,6 +1731,7 @@ TEST_F(NativeAdmissionTest, ReusedSlotReleasesCallerBorrowOnlyAfterItsOwnBoundar
                     }
                 };
                 FencedCompletionRunner runner;
+                if (runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM) != 0) std::_Exit(90);
                 runner.use_inout_argument();
                 ChipWorker worker;
                 bind_program_lane(worker, runner);
@@ -1792,15 +1833,17 @@ TEST_F(NativeAdmissionTest, ReusedSlotReleasesCallerBorrowOnlyAfterItsOwnBoundar
                 require(runner.caller_buffer_borrow_count() == (own_complete ? 0u : 1u), 26);
                 control().stream_sync_rc = 507018;
                 control().event_wait_rc = own_complete ? 0 : 507018;
+                constexpr int expected_rc = kExpectProgramDeviceError ? -100 : 507018;
+                const auto expected_error = "failed with code " + std::to_string(expected_rc) + " ";
                 try {
                     (void)failed.wait_until(ChipRun::Deadline::max());
                     std::_Exit(27);
                 } catch (const std::runtime_error &error) {
-                    require(std::string(error.what()).find("507018") != std::string::npos, 28);
+                    require(std::string(error.what()).find(expected_error) != std::string::npos, 28);
                 }
                 require(control().observed_streams.size() == observer_cursor + 1, 29);
                 require(program_lane_wait_results == std::vector<int>({0, 507018}), 30);
-                require(program_lane_finalize_results == std::vector<int>({0, 507018}), 31);
+                require(program_lane_finalize_results == std::vector<int>({0, expected_rc}), 31);
                 std::fprintf(
                     stderr,
                     "RESIDENT_BORROW observed own_complete=%d owners=%zu reservations=%zu borrow=%zu retained=%zu\n",
@@ -1824,7 +1867,7 @@ TEST_F(NativeAdmissionTest, ReusedSlotReleasesCallerBorrowOnlyAfterItsOwnBoundar
                     (void)failed.wait_until(ChipRun::Deadline::max());
                     std::_Exit(39);
                 } catch (const std::runtime_error &error) {
-                    require(std::string(error.what()).find("507018") != std::string::npos, 40);
+                    require(std::string(error.what()).find(expected_error) != std::string::npos, 40);
                 }
                 require(control().observed_streams.size() == observations, 41);
                 std::fprintf(
@@ -1967,7 +2010,23 @@ TEST_F(NativeAdmissionTest, OptionalResultNativeKernelPreparationsDoNotBindAPriv
     }
 }
 
-TEST_F(NativeAdmissionTest, FailedPrepareReportsResultFreeFailureAndKeepsItRetryable) {
+enum class ErrorPolicyMode { Program, Unlatched, Kernel, Caller, Mailbox, PeerCancelled };
+
+int configure_error_policy_run(Runner &runner, Attempt &attempt, ErrorPolicyMode mode) {
+    using Mode = ErrorPolicyMode;
+    if (mode == Mode::Kernel || mode == Mode::Caller) {
+        use_caller_preparation(attempt);
+        attempt.caller_owned = mode == Mode::Caller;
+        // Keep a real device result even for a Kernel submission.
+        attempt.config.enable_scope_stats = 1;
+        return initialize_capture_runner(runner);
+    }
+    if (mode == Mode::Unlatched) return 0;
+    if (mode == Mode::Mailbox) attempt.descriptor.provenance.owner_instance_id[0] = 1;
+    return runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM);
+}
+
+TEST_F(NativeAdmissionTest, FailedPrepareKeepsResultFreeRetryable) {
     class FailedPrepareRunner : public FencedCompletionRunner {
     public:
         std::weak_ptr<OnboardRunResult> failed;
@@ -1978,25 +2037,33 @@ TEST_F(NativeAdmissionTest, FailedPrepareReportsResultFreeFailureAndKeepsItRetry
             const int rc = FencedCompletionRunner::prepare_execution(runtime, config, slot, identity, out);
             if (rc != 0) return rc;
             const auto &result = (*out)->kernel_args.run_result;
+            if (!result) return PTO_RUNTIME_ERR_INTERNAL;
             failed = result;
             set_result_retain_evidence(result);
             control().selected_free = result->lease.device_ptr();
             return -4311;
         }
-    } runner;
-    control().selected_free_rc = -919;
-    auto restore = RAIIScopeGuard([&] {
+    };
+    using Mode = ErrorPolicyMode;
+    for (Mode mode : {Mode::Program, Mode::Unlatched, Mode::Kernel, Mode::Caller, Mode::Mailbox}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        FailedPrepareRunner runner;
+        Attempt attempt(runner, 0, 94009);
+        ASSERT_EQ(configure_error_policy_run(runner, attempt, mode), 0);
+        const size_t before = control().selected_free_attempts;
+        control().selected_free_rc = -919;
+        auto restore = RAIIScopeGuard([&] {
+            control().selected_free_rc = 0;
+        });
+        EXPECT_EQ(attempt.prepare(), kExpectProgramDeviceError && mode == Mode::Program ? -4311 : -919);
+        EXPECT_EQ(control().selected_free_attempts, before + 1);
+        EXPECT_FALSE(attempt.consume_release());
+        EXPECT_FALSE(runner.failed.expired());
         control().selected_free_rc = 0;
-    });
-    Attempt attempt(runner, 0, 94009);
-    EXPECT_EQ(attempt.prepare(), -919);
-    EXPECT_EQ(control().selected_free_attempts, 1u);
-    EXPECT_FALSE(attempt.consume_release());
-    EXPECT_FALSE(runner.failed.expired());
-    control().selected_free_rc = 0;
-    EXPECT_EQ(runner.finalize(), 0);
-    EXPECT_EQ(control().selected_free_attempts, 2u);
-    EXPECT_TRUE(runner.failed.expired());
+        EXPECT_EQ(runner.finalize(), 0);
+        EXPECT_EQ(control().selected_free_attempts, before + 2);
+        EXPECT_TRUE(runner.failed.expired());
+    }
 }
 
 TEST_F(NativeAdmissionTest, ReportedPoolIdleGrowthPreservesFreeFailureClassification) {
@@ -3482,6 +3549,7 @@ TEST_F(NativeAdmissionTest, RetiredProgramCallKeepsItsOutputAndIdentityAcrossBin
 
 TEST_F(NativeAdmissionTest, LateErrorsReadEachCallsRecordAfterTheSharedArenaIsReused) {
     FencedCompletionRunner runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
     std::vector<std::unique_ptr<Attempt>> calls;
     std::vector<const void *> records;
     for (int index = 0; index != 2; ++index) {
@@ -3508,7 +3576,7 @@ TEST_F(NativeAdmissionTest, LateErrorsReadEachCallsRecordAfterTheSharedArenaIsRe
         testing::internal::CaptureStderr();
         const int finalized = simpler_finalize_run(&runner, call.storage);
         const std::string log = testing::internal::GetCapturedStderr();
-        EXPECT_EQ(finalized, stream_error);
+        EXPECT_EQ(finalized, kExpectProgramDeviceError ? -101 - static_cast<int>(index) : stream_error);
         EXPECT_NE(log.find("Skipping tensor copy-back because execution failed"), std::string::npos);
         EXPECT_TRUE(call.empty());
         ASSERT_EQ(control().downloads.size(), calls.size() - index);
@@ -3572,12 +3640,205 @@ TEST_F(NativeAdmissionTest, FailedObservationWithoutBoundaryProofRetainsTheCall)
     );
 }
 
-TEST_F(NativeAdmissionTest, SdkObserverErrorOutranksPrivateFailureAfterDownload) {
+TEST_F(NativeAdmissionTest, ProgramErrorPolicyExcludesEachExternalOwnerAndCancellation) {
+    FencedCompletionRunner runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    Attempt attempt(runner, 0, 10);
+    ASSERT_EQ(attempt.prepare(), 0);
+    using Context = NativeRunContext<DeviceRunnerBase>;
+    auto &state = *static_cast<Context *>(attempt.storage);
+    ASSERT_EQ(state.use_program_error_policy(), kExpectProgramDeviceError);
+    // Isolate each restriction. Kernel mode normally masks the ownership checks.
+    for (auto flag :
+         {&Context::caller_prepared, &Context::caller_owns_submission, &Context::framework_transfer_eligible,
+          &Context::peer_cancel_sent}) {
+        ASSERT_FALSE(state.*flag);
+        state.*flag = true;
+        EXPECT_FALSE(state.use_program_error_policy());
+        state.*flag = false;
+    }
+}
+
+TEST_F(NativeAdmissionTest, OnlyAnOwnedProgramEventAndPublishedFailureAuthorizeReplacement) {
+    using Mode = ErrorPolicyMode;
+    struct Case {
+        int wait_rc;
+        Mode mode = Mode::Program;
+        int device_rc = -100;
+        bool attach_failure = false;
+    };
+    for (const Case test :
+         {Case{507018}, Case{507018, Mode::Program, -100, true}, Case{507000}, Case{507046}, Case{507047},
+          Case{507018, Mode::Program, SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_PUBLICATION},
+          Case{507018, Mode::Program, SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED},
+          Case{507018, Mode::Program, SIMPLER_NATIVE_RUN_CANCELLED}, Case{507018, Mode::Program, 0},
+          Case{507018, Mode::Mailbox}, Case{507018, Mode::Unlatched}, Case{507018, Mode::Kernel},
+          Case{507018, Mode::PeerCancelled}}) {
+        SCOPED_TRACE(test.wait_rc);
+        SCOPED_TRACE(test.attach_failure);
+        SCOPED_TRACE(static_cast<int>(test.mode));
+        SCOPED_TRACE(test.device_rc);
+        EXPECT_EXIT(
+            {
+                FencedCompletionRunner runner;
+                runner.published_error = test.device_rc;
+                Attempt active(runner, 0, 10);
+                if (configure_error_policy_run(runner, active, test.mode) != 0 || active.prepare() != 0) std::_Exit(1);
+                int caller;
+                const int launch = test.mode == Mode::Kernel ?
+                                       simpler_launch_run_on_stream(&runner, active.storage, &caller, nullptr) :
+                                       simpler_launch_run(&runner, active.storage);
+                if (launch != 0) std::_Exit(2);
+                auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(active.storage);
+                if (test.mode == Mode::PeerCancelled) state->peer_cancel_sent = true;
+                control().events_complete = false;
+                if (test.attach_failure) control().attach_rc = test.wait_rc;
+                else control().event_wait_rc = test.wait_rc;
+                if (simpler_wait_run_completion(&runner, active.storage) != test.wait_rc) std::_Exit(3);
+                const int event_rc = test.attach_failure ? 0 : test.wait_rc;
+                const auto &first = state->active_execution->prepared->first_observation_error;
+                if (first.code != test.wait_rc || first.completion_event == test.attach_failure) std::_Exit(8);
+                // A later event must not upgrade an attach failure or erase the original event.
+                control().attach_rc = test.attach_failure ? 0 : 507046;
+                control().event_wait_rc = 507018;
+                const int next = simpler_wait_run_completion(&runner, active.storage);
+                // Kernel mode verifies the caller's binding instead of attaching the thread.
+                if (next != (test.attach_failure || test.mode == Mode::Kernel ? 507018 : 507046)) std::_Exit(12);
+                if (first.code != test.wait_rc || first.completion_event == test.attach_failure) std::_Exit(10);
+                control().attach_rc = control().event_wait_rc = 0;
+                control().stream_sync_rc = 507018;
+                if (simpler_wait_run(&runner, active.storage) != 507018) std::_Exit(4);
+                const auto &result = state->active_execution->prepared->kernel_args.run_result;
+                if (runner.device_run_terminal(result).code != test.device_rc) std::_Exit(9);
+                const bool selected = kExpectProgramDeviceError && test.mode == Mode::Program && test.device_rc != 0;
+                const auto report = simpler_finalize_run_with_origin(&runner, active.storage, nullptr, 0);
+                if (report.code != (selected ? test.device_rc : 507018)) std::_Exit(5);
+                if (report.replace_wait_error != (selected && event_rc == 507018)) std::_Exit(6);
+                if (report.device_failure != selected) std::_Exit(11);
+                if (active.empty()) std::_Exit(7);
+                std::_Exit(0);
+            },
+            ::testing::ExitedWithCode(0), ""
+        );
+    }
+}
+
+#ifdef SIMPLER_TEST_LINKER_WRAP
+extern "C" void set_binding_release_result(void *, int);
+
+TEST_F(NativeAdmissionTest, FailedUnbindKeepsTheProgramErrorAndTheLiveContextForRetry) {
+    for (int device_rc : {-100, 0}) {
+        SCOPED_TRACE(device_rc);
+        FencedCompletionRunner runner;
+        ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+        runner.published_error = device_rc;
+        Attempt active(runner, 0, 10);
+        ASSERT_EQ(active.prepare(), 0);
+        ASSERT_EQ(simpler_launch_run(&runner, active.storage), 0);
+        control().stream_sync_rc = 507018;
+        ASSERT_EQ(simpler_wait_run(&runner, active.storage), 507018);
+        control().stream_sync_rc = 0;
+        set_binding_release_result(nullptr, -4324);
+        const int first = simpler_finalize_run(&runner, active.storage);
+        set_binding_release_result(nullptr, 0);
+        const int primary = kExpectProgramDeviceError && device_rc ? device_rc : 507018;
+        EXPECT_EQ(first, kExpectProgramDeviceError ? primary : -4324);
+        ASSERT_FALSE(active.empty());
+        EXPECT_TRUE(runner.native_runs_outstanding());
+        EXPECT_FALSE(active.consume_release());
+        EXPECT_EQ(simpler_finalize_run(&runner, active.storage), primary);
+        EXPECT_EQ(runner.drain_calls, 1);
+        EXPECT_TRUE(active.empty());
+        EXPECT_FALSE(runner.native_runs_outstanding());
+    }
+}
+#endif
+
+TEST_F(NativeAdmissionTest, BlockingRunNeverReturnsADeviceFailureAsARetryRequest) {
+    class FailedStreamRunner : public FencedCompletionRunner {
+        DrainOutcome drain_execution(ActiveExecution &active) override {
+            control().stream_sync_rc = 507018;
+            const auto drain = FencedCompletionRunner::drain_execution(active);
+            control().stream_sync_rc = 0;
+            return drain;
+        }
+    };
+    constexpr int codes[] = {SIMPLER_RUNTIME_ERR_RESOURCE_WAIT, SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE, -200302};
+    for (int code : codes) {
+        SCOPED_TRACE(code);
+        FailedStreamRunner runner;
+        ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+        runner.published_error = code;
+        Attempt active(runner, 0, 10);
+        const int rc = simpler_run(&runner, active.storage, 1, &active.args, &active.config, &active.descriptor);
+        const int expected = code == -200302 ? code : PTO_RUNTIME_ERR_INTERNAL;
+        EXPECT_EQ(rc, kExpectProgramDeviceError ? expected : 507018);
+        EXPECT_EQ(runner.drain_calls, 1);
+        EXPECT_TRUE(active.empty());
+        EXPECT_FALSE(runner.native_runs_outstanding());
+    }
+}
+
+TEST_F(NativeAdmissionTest, PartialLaunchFailurePrecedesALaterDeviceDrainFailure) {
+    FencedCompletionRunner runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    runner.published_error = -200302;
+    runner.aicpu_submission_error = -763;
+    Attempt active(runner, 0, 10);
+    ASSERT_EQ(active.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, active.storage), -763);
+    auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(active.storage);
+    ASSERT_NE(state->active_execution, nullptr);
+    ASSERT_EQ(state->active_execution->progress, LaunchProgress::Partial);
+    control().stream_sync_rc = 507018;
+    EXPECT_EQ(simpler_wait_run(&runner, active.storage), -763);
+    control().stream_sync_rc = 0;
+    EXPECT_EQ(state->execution_failure, simpler::runtime_status::ExecutionFailure::Launch);
+    const auto &result = state->active_execution->prepared->kernel_args.run_result;
+    EXPECT_EQ(runner.device_run_terminal(result).code, -200302);
+#ifdef SIMPLER_TEST_LINKER_WRAP
+    set_binding_release_result(nullptr, -4324);
+    const auto first = simpler_finalize_run_with_origin(&runner, active.storage, nullptr, 0);
+    set_binding_release_result(nullptr, 0);
+    EXPECT_EQ(first.code, kExpectProgramDeviceError ? -763 : -4324);
+    EXPECT_FALSE(first.device_failure);
+    EXPECT_FALSE(first.replace_wait_error);
+    ASSERT_FALSE(active.empty());
+    EXPECT_TRUE(runner.native_runs_outstanding());
+    EXPECT_FALSE(active.consume_release());
+#endif
+    const auto report = simpler_finalize_run_with_origin(&runner, active.storage, nullptr, 0);
+    EXPECT_TRUE(active.empty());
+    EXPECT_FALSE(runner.native_runs_outstanding());
+    EXPECT_EQ(runner.drain_calls, 1);
+    EXPECT_EQ(report.code, -763);
+    EXPECT_FALSE(report.device_failure);
+    EXPECT_FALSE(report.replace_wait_error);
+}
+
+TEST_F(NativeAdmissionTest, DiagnosticsAloneDoNotSelectOrReadAProgramFailure) {
+    FencedCompletionRunner runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    runner.published_error = -100;
+    runner.drain_result = DrainOutcome::device_complete(-59);
+    Attempt active(runner, 0, 10);
+    ASSERT_EQ(active.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, active.storage), 0);
+    EXPECT_EQ(simpler_wait_run(&runner, active.storage), -59);
+    const auto report = simpler_finalize_run_with_origin(&runner, active.storage, nullptr, 0);
+    EXPECT_EQ(report.code, -59);
+    EXPECT_FALSE(report.replace_wait_error);
+    if (kExpectProgramDeviceError) EXPECT_TRUE(control().downloads.empty());
+    EXPECT_TRUE(active.empty());
+}
+
+TEST_F(NativeAdmissionTest, FailedStreamSelectsProgramErrorAfterDownload) {
     for (int private_error : {-100, -5}) {
         SCOPED_TRACE(private_error);
         EXPECT_EXIT(
             {
                 FencedCompletionRunner runner;
+                if (runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM) != 0) std::_Exit(90);
                 runner.use_inout_argument();
                 runner.published_error = private_error;
                 Attempt active(runner, 0, 10);
@@ -3600,7 +3861,9 @@ TEST_F(NativeAdmissionTest, SdkObserverErrorOutranksPrivateFailureAfterDownload)
                 if (control().downloads != std::vector<const void *>{record}) std::_Exit(7);
                 control().stream_sync_rc = 0;
                 if (simpler_wait_run(&runner, active.storage) != 507018) std::_Exit(8);
-                if (simpler_finalize_run(&runner, active.storage) != 507018) std::_Exit(9);
+                if (simpler_finalize_run(&runner, active.storage) !=
+                    (kExpectProgramDeviceError ? private_error : 507018))
+                    std::_Exit(9);
                 if (!active.empty()) std::_Exit(10);
                 if (control().observed_streams != std::vector<void *>{cpu_stream}) std::_Exit(11);
                 if (control().downloads != std::vector<const void *>{record}) std::_Exit(12);
@@ -3618,6 +3881,7 @@ TEST_F(NativeAdmissionTest, SdkErrorWithoutPhysicalCompletionRetainsTheOwner) {
     EXPECT_EXIT(
         {
             FencedCompletionRunner runner;
+            if (runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM) != 0) std::_Exit(90);
             runner.use_inout_argument();
             runner.published_error = -100;
             Attempt active(runner, 0, 10);
@@ -3636,7 +3900,8 @@ TEST_F(NativeAdmissionTest, SdkErrorWithoutPhysicalCompletionRetainsTheOwner) {
             if (control().observed_streams != std::vector<void *>{cpu_stream}) std::_Exit(6);
             control().stream_sync_rc = 0;
             if (simpler_wait_run(&runner, active.storage) != 507018) std::_Exit(7);
-            if (simpler_finalize_run(&runner, active.storage) != 507018) std::_Exit(8);
+            if (simpler_finalize_run(&runner, active.storage) != (kExpectProgramDeviceError ? -100 : 507018))
+                std::_Exit(8);
             if (state->physical_complete || active.empty()) std::_Exit(9);
             if (!runner.holds(active.workspace) || runner.reservations() != 1) std::_Exit(10);
             Attempt successor(runner, 0, 20);
@@ -4615,6 +4880,29 @@ TEST_F(NativeAdmissionTest, UnstartedLaunchWithFailedCleanupPublishesNoReleasePr
     EXPECT_TRUE(rejected.consume_release());
     EXPECT_TRUE(rejected.empty());
     EXPECT_EQ(runner.reservations(), 0u);
+}
+
+TEST_F(NativeAdmissionTest, BlockingRunRetriesARealResourceWaitBeforeSubmission) {
+    FencedCompletionRunner runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    ASSERT_EQ(staging(runner, 0, 20 * kUnit), 0);
+    launched(runner, 0);
+    control().ceiling = control().bytes;
+    Attempt run(runner, 1, 20);
+    run.descriptor.wait_owner = &run.descriptor;
+    auto attempt = [&] {
+        return simpler_run(&runner, run.storage, 1, &run.args, &run.config, &run.descriptor);
+    };
+    ASSERT_EQ(attempt(), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+    EXPECT_EQ(runner.plan(1).wait_owner, &run.descriptor);
+    EXPECT_EQ(runner.drain_calls, 0);
+    runner.retire(0);
+    control().ceiling = std::numeric_limits<size_t>::max();
+    EXPECT_EQ(attempt(), 0);
+    EXPECT_EQ(runner.drain_calls, 1);
+    EXPECT_EQ(runner.plan(1).wait_owner, nullptr);
+    EXPECT_TRUE(run.empty());
+    EXPECT_FALSE(runner.native_runs_outstanding());
 }
 
 TEST_F(NativeAdmissionTest, BlockingRunKeepsTheCarrierRetryableAfterTransientWaitRefusal) {
@@ -7014,12 +7302,18 @@ TEST_F(NativeAdmissionTest, KernelEagerAndCallerRunsUseTheirRespectiveSubmission
         control().capture_info_rc = -4255;
         if (caller_owned) {
             ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
+            EXPECT_EQ(simpler_wait_run_completion(&runner, attempt.storage), PTO_RUNTIME_ERR_UNSUPPORTED);
         } else {
             ASSERT_EQ(simpler_launch_run_on_stream(&runner, attempt.storage, &caller, nullptr), 0);
         }
+        EXPECT_EQ(state->caller_prepared, caller_owned);
         EXPECT_EQ(state->caller_owns_submission, caller_owned);
+        EXPECT_EQ(state->framework_transfer_eligible, !caller_owned);
+        EXPECT_FALSE(state->use_program_error_policy());
         EXPECT_FALSE(resources.expired());
-        ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+        const auto report = simpler_finalize_run_with_origin(&runner, attempt.storage, nullptr, 0);
+        ASSERT_EQ(report.code, 0);
+        EXPECT_FALSE(report.replace_wait_error);
         EXPECT_TRUE(resources.expired());
     }
 }

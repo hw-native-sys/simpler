@@ -1601,6 +1601,7 @@ public:
             join_declined_logged(other.join_declined_logged.load(std::memory_order_relaxed)),
             boundary_completion(std::exchange(other.boundary_completion, RunCompletionFence::Completion::Pending)),
             physical_complete(std::exchange(other.physical_complete, false)),
+            first_observation_error(std::exchange(other.first_observation_error, {})),
             retirement_diagnostics_rc(other.retirement_diagnostics_rc),
             retirement_device_rc(other.retirement_device_rc),
             scheduler_runtime_mode(other.scheduler_runtime_mode),
@@ -1691,6 +1692,16 @@ public:
         // The last event observation survives fence retirement. Stream sync can prove last use independently.
         RunCompletionFence::Completion boundary_completion{RunCompletionFence::Completion::Pending};
         bool physical_complete{false};
+        // The first failed blocking or cooperative observation owns the lane exception.
+        // Later progress may change the fence state but cannot change this origin.
+        struct ObservationError {
+            int code{0};
+            bool completion_event{false};
+
+            void record(int rc, bool from_event) {
+                if (code == 0 && rc != 0) *this = {rc, from_event};
+            }
+        } first_observation_error;
         int retirement_diagnostics_rc{0};
         // Sticky device failure discovered during retirement, after the run
         // boundary completed. Later poll/wait calls must preserve this result.

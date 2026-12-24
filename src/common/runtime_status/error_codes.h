@@ -77,13 +77,20 @@ enum {
  * `simpler_diagnostic_credit_generation_ctx` advances. A caller that treats it
  * as a failure turns a run that is merely waiting into one that is lost.
  *
- * It takes a value in the host-side band so it cannot collide with a latched
- * device code, and sits in its own enum because the band's other members are
+ * It sits in its own enum because the Host band's other members are
  * externally-contracted legacy names this one does not join.
  */
 enum {
     SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL = PTO_RUNTIME_ERR_BASE - 5,
 };
+
+// Device failures may have the same signed value as a Host control code.
+// Only an identified completion event can authorize replacing a wait error.
+typedef struct SimplerFinalizeResult {
+    int code;
+    int device_failure;
+    int replace_wait_error;
+} SimplerFinalizeResult;
 
 static inline int is_core_swimlane_capture_error(int rc) {
     return rc == SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION ||
