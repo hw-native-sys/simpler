@@ -270,6 +270,22 @@ void Scheduler::notify_ready() {
 // Scheduler loop
 // =============================================================================
 
+uint64_t Scheduler::drain_completions() {
+    uint64_t drained = 0;
+    while (true) {
+        WorkerCompletion completion;
+        {
+            std::lock_guard<std::mutex> lk(completion_mu_);
+            if (completion_queue_.empty()) return drained;
+            completion = std::move(completion_queue_.front());
+            completion_queue_.pop();
+        }
+        // Workers can publish more completions while this one releases its consumers.
+        on_task_complete(completion);
+        ++drained;
+    }
+}
+
 void Scheduler::run() {
     if (cfg_.transport_progress) cfg_.transport_progress->scheduler_started();
     uint64_t observed_wake_generation = 0;
@@ -325,25 +341,13 @@ void Scheduler::run() {
         // completion wake. Recheck nested credit on that transition as well.
         const bool endpoint_changed = cfg_.manager->progress();
 
-        // Phase 1: drain completions
-        [[maybe_unused]] uint64_t drained = 0;
-        while (true) {
-            WorkerCompletion completion;
-            {
-                std::lock_guard<std::mutex> lk(completion_mu_);
-                if (completion_queue_.empty()) break;
-                completion = std::move(completion_queue_.front());
-                completion_queue_.pop();
-            }
-            on_task_complete(completion);
-            drained++;
-        }
+        const uint64_t drained = drain_completions();
 
 #if SIMPLER_HOST_STRACE
         const int64_t drain_end_ns = trace_loop ? simpler::host_trace::now_ns() : 0;
 #endif
 
-        // Phase 2: dispatch ready tasks. Once teardown publishes stop, the
+        // Dispatch ready tasks. Once teardown publishes stop, the
         // existing endpoint-owned work drains but no new slot enters a worker.
         if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::RUNNING) {
             dispatch_ready(wake_advanced || drained != 0 || (cfg_.nested_depth_cb && endpoint_changed));
@@ -373,17 +377,8 @@ void Scheduler::run() {
         // Exit when stop requested and all workers idle
         if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::STOPPING) {
             if (!cfg_.manager->any_busy()) {
-                // Final drain
-                while (true) {
-                    WorkerCompletion completion;
-                    {
-                        std::lock_guard<std::mutex> lk(completion_mu_);
-                        if (completion_queue_.empty()) break;
-                        completion = std::move(completion_queue_.front());
-                        completion_queue_.pop();
-                    }
-                    on_task_complete(completion);
-                }
+                // Workers publish their last completion before becoming idle.
+                drain_completions();
                 break;  // loop_lk released on scope exit before exiting run()
             }
         }
