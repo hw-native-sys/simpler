@@ -212,6 +212,29 @@ private:
 
 }  // namespace simpler::dfx
 
+// The caller owns this lane exclusively. A new selector, including a denial,
+// must be retained for the next append even if the record was dropped.
+inline bool
+host_phase_lane_append(HostPhaseRecordPool *pool, HostPhaseProducerLane &lane, const HostPhaseRecord &record) {
+    const uint32_t generation = pool->generation.load(std::memory_order_acquire);
+    const bool fresh_pass = lane.pool != pool || lane.generation != generation;
+    const bool claim_buffer =
+        fresh_pass || (lane.buffer != HostPhaseProducerLane::denied &&
+                       pool->buffers[lane.buffer].count >= PLATFORM_HOST_PHASE_RECORDS_PER_BUFFER);
+    if (claim_buffer) {
+        if (!host_phase_lane_claim_buffer(pool, lane, generation)) {
+            pool->dropped.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    } else if (lane.buffer == HostPhaseProducerLane::denied) {
+        pool->dropped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    HostPhaseRecordBuffer &buffer = pool->buffers[lane.buffer];
+    buffer.records[buffer.count++] = record;
+    return claim_buffer;
+}
+
 /**
  * Append one record. A null pool means this pass collects no records, which is
  * the common case and costs one branch.
@@ -251,26 +274,6 @@ inline void host_phase_pool_append(
         return;
     }
     HostPhaseProducerLane lane = cache.get();
-    const uint32_t generation = pool->generation.load(std::memory_order_acquire);
-    const bool fresh_pass = lane.pool != pool || lane.generation != generation;
-    const bool claim_buffer =
-        fresh_pass || (lane.buffer != HostPhaseProducerLane::denied &&
-                       pool->buffers[lane.buffer].count >= PLATFORM_HOST_PHASE_RECORDS_PER_BUFFER);
-    if (claim_buffer) {
-        if (!host_phase_lane_claim_buffer(pool, lane, generation)) {
-            cache.cache(lane);
-            pool->dropped.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-    } else if (lane.buffer == HostPhaseProducerLane::denied) {
-        pool->dropped.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    HostPhaseRecordBuffer &buffer = pool->buffers[lane.buffer];
-    buffer.records[buffer.count] =
-        HostPhaseRecord{start_ns, end_ns, payload, static_cast<uint32_t>(kind), index, thread_id, 0};
-    // The buffer has one writer, and readers wait for the producer to drain.
-    // Retain this successfully stored record even if publishing the selector fails.
-    ++buffer.count;
-    if (claim_buffer) cache.cache(lane);
+    const HostPhaseRecord record{start_ns, end_ns, payload, static_cast<uint32_t>(kind), index, thread_id, 0};
+    if (host_phase_lane_append(pool, lane, record)) cache.cache(lane);
 }

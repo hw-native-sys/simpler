@@ -102,18 +102,26 @@ either is a compile error at the submission rather than a template expansion.
 A Graph that takes no construction parameters passes nothing, which is the same
 submission as passing `simpler::hbg::DefaultConfig{}`.
 
-A Config's hash selects a registry bucket. Within that bucket, the Graph id,
-Config type, and `operator==` identify a submission. Equal identities reuse one
-internal key; unequal identities receive different keys even when their hashes
-collide. Those keys select separate Graphs in both the host cache and the
-upload path. Keys live only for the bind and are reset with the Config registry.
+Within a bind the registry groups submissions by Graph id and checks the
+exact Config type and `operator==`. Equal identities share one local key
+even when they pass different execution scalars. Unequal identities select
+separate Graphs even when their hashes collide. Local keys expire at bind
+teardown.
+
+When a Calendar needs a persistent Config identity, the local entry retains
+that id for later calls in the same bind. On the first lookup the Callable
+compares its most recent Config for this Graph id by type and value. On a
+miss it uses the Config hash to find candidates and checks exact equality.
+The Callable can retain immutable Config values across binds. Each new
+bind still invokes the orchestration entry and records its own Graphs.
 Configs equal under `operator==` must return the same hash. Build it with
 `simpler::hbg::config_hash`, passing every field `operator==`
 compares, in the same order, to keep collision buckets small.
 
-A Config must be copy-constructible and self-contained: the retained copy outlives
-the submit call, and the recording job that reads it runs on another thread, so a
-pointer or `string_view` into caller storage dangles.
+A Config must be copy-constructible and self-contained. The registry can retain
+it beyond the submit call, so a pointer or `string_view` into caller storage can
+dangle. The Graph body receives its own copy whether a worker records it or the
+submitting thread records it inline. A cache hit skips the recording copy.
 
 Construction parameters are separate from the execution scalars in
 `GraphTaskArgs`: changing a Config selects a different Graph rather than
@@ -523,9 +531,9 @@ until that private job has been installed in the recorder queue; it does not wai
 for the operating system to schedule the thread or for `graph_prepare` to bind
 the private recording state. The keyed in-flight entry and zero-heap outer shell
 already exist before the job is enqueued, so later same-identity submissions can
-safely proceed immediately. Threads remain parked on a condition variable in the
-runtime-owned pool and are reused across callables and runs. Callable registration
-prewarms eight workers before any `host_orch` run. Each worker owns its recording
+safely proceed immediately. The runtime reuses the pool across callables and
+runs. Registration prewarms eight workers and parks them on a condition
+variable. Each worker owns its recording
 scratch as an ordinary object; a borrowed TLS pointer selects it while the worker
 runs, without registering a TLS destructor. Synchronous fallback recordings lease
 independent scratch from their GraphHostState and return it to a bounded cache on
@@ -539,10 +547,10 @@ pool if another loader reference kept the SO resident. Terminal abandonment reta
 both the module reference and its service lease.
 
 **Distinct identities record concurrently.** The recorder owns a fixed 16-slot
-job queue; each boundary lives on its own in-flight entry. The eight prewarmed
-workers cover
-a workload that cuts a forward pass into up to eight Graphs without creating
-threads or allocating boundary storage between shell submissions. A ninth or later
+job queue. The eight prewarmed workers reuse their recording scratch and handle
+up to eight concurrent recordings without creating threads during submission.
+Each new in-flight entry reserves space for its boundary tensors and matching
+metadata based on the number of tensor arguments in that call. A ninth or later
 concurrent miss grows one worker per additional job, up to the 16-Graph
 limit, so the prewarm does not turn into an eight-recording concurrency cap.
 Growth happens inside the submission that needs it, so it lands on the submitting

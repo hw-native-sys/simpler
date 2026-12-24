@@ -114,6 +114,13 @@ struct GraphInvocationInput {
     uint32_t template_index;
 };
 
+struct GraphInstanceLayout {
+    uint32_t shell_task_id;
+    uint32_t template_index;
+    uint32_t body_base;
+    uint32_t task_count;
+};
+
 struct GraphPlanInput {
     const HostGraphTemplate *templates{nullptr};
     size_t template_count{0};
@@ -622,13 +629,15 @@ inline bool collect_calendar_sinks(const std::vector<TaskInput> &tasks, std::vec
 
 inline bool build_tables(
     const std::vector<uint64_t> &sinks, const PercounterLayout &layout, void *base, const ExternalAddresses &external,
-    const GraphPlanInput &graph, const std::vector<uint32_t> &body_bases = {}, void *profiling = nullptr
+    const GraphPlanInput &graph, const std::vector<GraphInstanceLayout> &instances = {}, void *profiling = nullptr
 ) {
     if (base == nullptr || sinks.size() > layout.table_task_count || (graph.invocation_count && !sinks.empty()) ||
         graph.invocation_count != layout.graph_invocation_count ||
         graph.template_count * sizeof(PercounterGraphTemplate) != layout.graph_templates_bytes ||
-        (graph.template_count != 0 && graph.templates == nullptr) ||
-        (graph.invocation_count != 0 && graph.invocations == nullptr) ||
+        (graph.template_count != 0 && graph.templates == nullptr) || instances.size() != graph.invocation_count ||
+        (!instances.empty() &&
+         (instances.front().body_base != layout.table_task_count ||
+          uint64_t{instances.back().body_base} + instances.back().task_count != layout.task_count)) ||
         (layout.profiling_bytes != 0 && profiling == nullptr))
         return false;
     std::memset(base, 0, static_cast<size_t>(layout.upload_size));
@@ -649,26 +658,16 @@ inline bool build_tables(
     auto *invocations = region_at<PercounterGraphInvocation>(base, layout.graph_invocations_offset);
     auto *graph_profiles =
         profiling == nullptr ? nullptr : region_at<PercounterGraphProfile>(profiling, layout.graph_profiles_offset);
-    if (body_bases.size() != graph.invocation_count) return false;
-    for (size_t rank = 0; rank < graph.invocation_count; ++rank) {
-        const auto &invocation = graph.invocations[rank];
-        if (invocation.template_index >= graph.template_count || invocation.shell_task_id < 0 ||
-            static_cast<uint64_t>(invocation.shell_task_id) >= layout.table_task_count ||
-            (rank && invocation.shell_task_id <= graph.invocations[rank - 1].shell_task_id))
-            return false;
-        const auto &body = graph.templates[invocation.template_index];
-        const uint64_t body_id = body_bases[rank];
-        const uint64_t end = rank + 1 < body_bases.size() ? body_bases[rank + 1] : layout.task_count;
-        if ((!rank && body_id != layout.table_task_count) || end < body_id || end - body_id != body.tasks.size())
-            return false;
+    for (size_t rank = 0; rank < instances.size(); ++rank) {
+        const auto &instance = instances[rank];
         invocations[rank].template_offset =
-            layout.graph_templates_offset + invocation.template_index * sizeof(PercounterGraphTemplate);
-        invocations[rank].shell_task_id = static_cast<uint64_t>(invocation.shell_task_id);
-        invocations[rank].body_base = body_id;
-        invocations[rank].task_count = static_cast<uint32_t>(body.tasks.size());
+            layout.graph_templates_offset + instance.template_index * sizeof(PercounterGraphTemplate);
+        invocations[rank].shell_task_id = instance.shell_task_id;
+        invocations[rank].body_base = instance.body_base;
+        invocations[rank].task_count = instance.task_count;
         if (graph_profiles != nullptr) {
-            graph_profiles[rank].body_base = body_id;
-            graph_profiles[rank].shell_task_id = static_cast<uint64_t>(invocation.shell_task_id);
+            graph_profiles[rank].body_base = instance.body_base;
+            graph_profiles[rank].shell_task_id = instance.shell_task_id;
         }
     }
     if (profiling != nullptr) {

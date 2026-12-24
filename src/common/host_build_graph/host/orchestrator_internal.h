@@ -78,6 +78,45 @@ void next_fanin_seen_epoch(OrchestratorState *orch);
 
 bool append_fanin_or_fail(OrchestratorState &orch, TaskId producer_task_id, int32_t *fanin_slots, int32_t &fanin_count);
 
+// Ordinary tasks and Graph shells deduplicate producers in the same task epoch.
+// Only the diagnostic path handles a foreign id, an invalid slot or an overflow.
+class TaskFaninWriter {
+public:
+    TaskFaninWriter(OrchestratorState &orch, int32_t *slots, int32_t &count) :
+        orch_(orch),
+        slots_(slots),
+        count_(count),
+        seen_(orch.fanin_seen_epoch.get()),
+        epoch_(orch.fanin_seen_current_epoch),
+        active_(orch.task_allocator.active_count()) {}
+
+    bool contains(TaskId producer) const {
+        const auto index = static_cast<uint32_t>(producer.local_id());
+        return producer.is_global() && index < active_ && seen_[index] == epoch_;
+    }
+
+    bool operator()(TaskId producer) const {
+        const auto index = static_cast<uint32_t>(producer.local_id());
+        if (__builtin_expect(producer.is_global() && index < active_, 1)) {
+            if (seen_[index] == epoch_) return true;
+            if (__builtin_expect(count_ < CHIP_MAX_FANIN, 1)) {
+                seen_[index] = epoch_;
+                slots_[count_++] = producer.local_id();
+                return true;
+            }
+        }
+        return append_fanin_or_fail(orch_, producer, slots_, count_);
+    }
+
+private:
+    OrchestratorState &orch_;
+    int32_t *slots_;
+    int32_t &count_;
+    uint32_t *seen_;
+    uint32_t epoch_;
+    uint32_t active_;
+};
+
 // Explicit predecessors are independent of TensorMap/manual-scope tracking.
 // Share this loop between ordinary tasks and GRAPH shells: DepInputs carries
 // the list for creator retention, but compute_task_fanin only infers tensor

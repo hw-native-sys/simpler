@@ -197,6 +197,48 @@ TEST_F(GraphConfigRegistryTest, EqualConfigurationsReuseTheKey) {
     EXPECT_EQ(simpler::hbg::config_registry().size(), 1u);
 }
 
+TEST_F(GraphConfigRegistryTest, ResolvesCallableIdentityOncePerDistinctConfigPerBind) {
+    struct Config : simpler::hbg::ConfigBase {
+        explicit Config(int value) :
+            value(value) {}
+        int value;
+        mutable unsigned hashes{};
+        uint64_t hash() const {
+            ++hashes;
+            return 0;
+        }
+        bool operator==(const Config &other) const { return value == other.value; }
+    };
+
+    simpler::hbg::callable_config_registry().clear();
+    Config first{1}, second{2};
+    constexpr uint64_t graph = 0x9010;
+    uint64_t a = 0, b = 0, repeated = 0;
+    const auto local = simpler::hbg::retain_config(graph, first);
+    EXPECT_EQ(local, simpler::hbg::retain_config(graph, first, &a));
+    EXPECT_NE(local, simpler::hbg::retain_config(graph, second, &b));
+    EXPECT_NE(a, b);
+    EXPECT_EQ(local, simpler::hbg::retain_config(graph, first, &repeated));
+    EXPECT_EQ(repeated, a);
+    EXPECT_EQ(first.hashes, 1u);
+
+    simpler::hbg::clear_config_registry();
+    EXPECT_EQ(local, simpler::hbg::retain_config(graph, second, &repeated));
+    EXPECT_EQ(repeated, b);
+    EXPECT_NE(local, simpler::hbg::retain_config(graph, first, &repeated));
+    EXPECT_EQ(repeated, a);
+    const auto hashes = first.hashes;
+    simpler::hbg::clear_config_registry();
+    EXPECT_EQ(local, simpler::hbg::retain_config(graph, first, &repeated));
+    EXPECT_EQ(repeated, a);
+    EXPECT_EQ(first.hashes, hashes);
+    simpler::hbg::callable_config_registry().clear();
+    simpler::hbg::clear_config_registry();
+    EXPECT_EQ(local, simpler::hbg::retain_config(graph, first, &repeated));
+    EXPECT_EQ(first.hashes, hashes + 1);
+    simpler::hbg::callable_config_registry().clear();
+}
+
 TEST_F(GraphConfigRegistryTest, CollidingValuesKeepIndependentKeysAcrossRehash) {
     const auto a = simpler::hbg::retain_config(0x9002, CollidingConfig{3});
     const auto b = simpler::hbg::retain_config(0x9002, CollidingConfig{4});

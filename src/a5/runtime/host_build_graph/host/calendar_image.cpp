@@ -193,13 +193,13 @@ bool reserve_calendar_completion(
 // Encode relative task and dependency information once per selected Graph plan.
 static bool encode_graph_bindings(CalendarSource &source, CalendarSpan &span) {
     using Kind = CalendarWaitKind;
-    if (span.task_count > UINT32_MAX - source.graph_tasks.size() || source.waits.size() > UINT32_MAX) return false;
-    span.graph_tasks = source.graph_tasks.size();
-    span.graph_waits = source.graph_waits.size();
+    if (source.waits.size() > UINT32_MAX) return false;
+    std::vector<CalendarGraphTask> tasks(span.task_count);
+    std::vector<CalendarGraphWait> waits;
     for (uint32_t i = 0; i < span.task_count; ++i) {
         const auto &task = source.tasks[span.first_task + i];
         if (task.id != i || task.rows > UINT16_MAX) return false;
-        auto &local = source.graph_tasks.emplace_back();
+        auto &local = tasks[i];
         std::copy(task.bindings.begin(), task.bindings.end(), local.bindings);
         local.extra = task.extra_offset;
         local.mask = task.mask;
@@ -212,7 +212,7 @@ static bool encode_graph_bindings(CalendarSource &source, CalendarSpan &span) {
         local.defer_bit = task.counter.defer_bit;
         local.may_defer = task.defer_flags;
         local.inline_wait = task.inline_wait;
-        local.first_wait = source.graph_waits.size() - span.graph_waits;
+        local.first_wait = waits.size();
         local.wait_count = task.wait_count;
         local.waits = task.waits_offset;
         local.barrier_count = task.barrier_wait_count;
@@ -226,21 +226,40 @@ static bool encode_graph_bindings(CalendarSource &source, CalendarSpan &span) {
                 stored.index = group.slot;
                 stored.target = (uint64_t{group.producer_count} << 32) | group.credits;
             }
-            source.graph_waits.push_back(stored);
+            waits.push_back(stored);
         }
     }
-    span.graph_wait_count = source.graph_waits.size() - span.graph_waits;
+    span.graph_wait_count = waits.size();
     for (uint32_t f = 0; f < span.fusion_count; ++f) {
         const auto &group = source.fusions[span.first_fusion + f];
         for (uint32_t m = 0; m < group.producer_count; ++m) {
             if (group.producers[m] >= span.task_count) return false;
-            auto &task = source.graph_tasks[span.graph_tasks + group.producers[m]];
+            auto &task = tasks[group.producers[m]];
             task.fused = true;
             task.slot = group.slot;
             task.target = group.credits;
             if (group.defer_mask & (1u << m)) task.defer_bit = 1u << (24 + m);
         }
     }
+
+    CalendarOffsets offsets;
+    offsets.size = span.record_bytes;
+    span.graph_tasks = offsets.reserve<CalendarGraphTask>(tasks.size());
+    span.graph_waits = offsets.reserve<CalendarGraphWait>(waits.size());
+    span.graph_exits = offsets.reserve<uint32_t>(span.exit_count);
+    if (!offsets.valid || offsets.size > UINT32_MAX - span.first_byte) return false;
+    span.record_bytes = offsets.size;
+    const size_t end = span.first_byte + span.record_bytes;
+    // The plan retains this allocation for the lifetime of the cache entry.
+    source.rows.reserve(end);
+    source.rows.resize(end);
+    auto *records = source.rows.data() + span.first_byte;
+    std::memcpy(records + span.graph_tasks, tasks.data(), tasks.size() * sizeof(CalendarGraphTask));
+    if (!waits.empty()) std::memcpy(records + span.graph_waits, waits.data(), waits.size() * sizeof(CalendarGraphWait));
+    if (span.exit_count)
+        std::memcpy(
+            records + span.graph_exits, source.exits.data() + span.first_exit, span.exit_count * sizeof(uint32_t)
+        );
     return true;
 }
 
@@ -266,7 +285,7 @@ bool encode_calendar_rows(
     const size_t bytes = end - layout.rows_offset;
     if (bytes > UINT32_MAX - source.rows.size()) return false;
     span.first_byte = source.rows.size();
-    span.row_bytes = bytes;
+    span.record_bytes = bytes;
     span.first_row = source.row_tasks.size();
     span.row_count = plan.rows.size();
     span.binding_count = layout.binding_count;
@@ -284,7 +303,7 @@ bool encode_calendar_rows(
         // The ordinary-only row and binding offsets precede every optional diagnostic table.
         CalendarOffsets offsets;
         offsets.reserve<CalendarHeader>(1);
-        const auto rows = offsets.reserve<std::byte>(span.row_bytes, alignof(CalendarExecutionRow));
+        const auto rows = offsets.reserve<std::byte>(span.record_bytes, alignof(CalendarExecutionRow));
         offsets.reserve<CalendarBarrierKind>(span.barrier_count);
         span.standalone_bindings = offsets.reserve<CalendarDispatchLine>(1);
         if (!offsets.valid) return false;
@@ -425,6 +444,24 @@ bool encode_calendar_rows(
     return span.longest != 0 && (phase.invocation < 0 || encode_graph_bindings(source, span));
 }
 
+static void merge_graph_lanes(
+    CalendarSource::LaneSummary *totals, const CalendarLaneSlice *slices, const uint8_t *flags, uint32_t workers,
+    const CalendarUpload::Span &shared
+) {
+    const uint32_t last = shared.last_span;
+    const uint32_t sampled = shared.sampled;
+    const uint32_t repetitions = shared.references;
+    for (uint32_t w = 0; w < workers; ++w) {
+        auto &lane = totals[w];
+        const uint32_t rows = slices[w].count;
+        const uint32_t active = rows != 0;
+        lane.rows += rows * repetitions;
+        lane.last_span = std::max(lane.last_span, active * last);
+        lane.flags &= flags[w];
+        lane.sampled |= active & sampled;
+    }
+}
+
 bool layout_calendar(
     const std::vector<CalendarSelection> &inputs, const GraphPlanInput &graphs, uint32_t outer_count, uint32_t clusters,
     const CalendarSource::OrdinaryRecords &outer, bool pmu, CalendarUpload &upload, CalendarImage &image
@@ -447,16 +484,22 @@ bool layout_calendar(
     upload.outer = &outer;
     upload.spans.resize(inputs.size());
     upload.lanes.resize(workers);
-    image.body_bases.resize(graphs.invocation_count);
+    image.instances.resize(graphs.invocation_count);
     uint32_t total_tasks = outer_count;
     for (size_t i = 0; i < graphs.invocation_count; ++i) {
         const auto &inv = graphs.invocations[i];
-        if (inv.template_index >= graphs.template_count) return false;
-        const auto count = graphs.templates[inv.template_index].tasks.size();
+        if (inv.template_index >= graphs.template_count || inv.shell_task_id < 0 ||
+            static_cast<uint64_t>(inv.shell_task_id) >= outer_count ||
+            (i && inv.shell_task_id <= graphs.invocations[i - 1].shell_task_id))
+            return false;
+        const auto &body = graphs.templates[inv.template_index];
+        const auto count = body.tasks.size();
         if (count > UINT32_MAX - total_tasks) return false;
-        const auto arguments = graphs.templates[inv.template_index].argument_bytes;
+        const auto arguments = body.argument_bytes;
         if (arguments > UINT64_MAX - upload.graph_argument_bytes) return false;
-        image.body_bases[i] = total_tasks;
+        image.instances[i] = {
+            static_cast<uint32_t>(inv.shell_task_id), inv.template_index, total_tasks, static_cast<uint32_t>(count)
+        };
         if (const auto index = outer.span_by_rank[i]; index != UINT32_MAX) {
             if (index >= inputs.size() || inputs[index].invocation != static_cast<int32_t>(i)) return false;
             upload.spans[index].argument_offset = upload.graph_argument_bytes;
@@ -493,7 +536,7 @@ bool layout_calendar(
         if (input.invocation >= 0) {
             const auto inv = static_cast<uint32_t>(input.invocation);
             if (inv >= graphs.invocation_count) return false;
-            placed.base = image.body_bases[inv];
+            placed.base = image.instances[inv].body_base;
             if (i) ++lines;
             placed.bindings = lines * sizeof(CalendarDispatchLine);
             lines += (uint64_t{span.binding_count} + 1) / 2;
@@ -504,20 +547,11 @@ bool layout_calendar(
         }
         if (input.previous_use == UINT32_MAX) {
             placed.first_span = i;
-            placed.rows = offsets.reserve<std::byte>(span.row_bytes, alignof(CalendarExecutionRow));
-            if (input.invocation >= 0) {
-                placed.tasks = offsets.reserve<CalendarGraphTask>(span.task_count);
-                placed.waits = offsets.reserve<CalendarGraphWait>(span.graph_wait_count);
-                placed.exits = offsets.reserve<uint32_t>(span.exit_count);
-            }
+            placed.rows = offsets.reserve<std::byte>(span.record_bytes, alignof(CalendarExecutionRow));
         } else {
             if (input.previous_use >= i || inputs[input.previous_use].span != &span) return false;
             placed.first_span = upload.spans[input.previous_use].first_span;
-            const auto &shared = upload.spans[placed.first_span];
-            placed.rows = shared.rows;
-            placed.tasks = shared.tasks;
-            placed.waits = shared.waits;
-            placed.exits = shared.exits;
+            placed.rows = upload.spans[placed.first_span].rows;
         }
         auto &shared = upload.spans[placed.first_span];
         ++shared.references;
@@ -545,18 +579,7 @@ bool layout_calendar(
         resources.add(*input.source, span, shared.references);
         const auto *slices = input.source->lanes.data() + span.first_lane;
         const auto *flags = input.source->lane_flags.data() + span.first_lane;
-        const uint32_t last = shared.last_span;
-        const uint32_t sampled = shared.sampled;
-        const uint32_t repetitions = shared.references;
-        for (uint32_t w = 0; w < workers; ++w) {
-            auto &lane = totals[w];
-            const uint32_t rows = slices[w].count;
-            const uint32_t active = rows != 0;
-            lane.rows += rows * repetitions;
-            lane.last_span = std::max(lane.last_span, active * last);
-            lane.flags &= flags[w];
-            lane.sampled |= active & sampled;
-        }
+        merge_graph_lanes(totals.data(), slices, flags, workers, shared);
     }
     if (!reserve_calendar_completion(inputs, resources, image.completion.slot_count, upload)) return false;
     const uint64_t slots = resources.fanins + image.completion.slot_count + has_graph;
@@ -617,15 +640,12 @@ bool layout_calendar(
             offsets.reserve<std::byte>(outer.auxiliary.size(), CALENDAR_PREFETCH_LINE_BYTES) != outer.auxiliary_offset)
             return false;
     }
-    const auto use_base = offsets.reserve<CalendarCompletionUse>(header.completion_ranges ? outer.uses.size() : 0);
+    upload.uses = offsets.reserve<CalendarCompletionUse>(header.completion_ranges ? outer.uses.size() : 0);
     uint32_t graph_fanin = image.completion.slot_count + outer.bindings.fanin_slot_count;
     for (uint32_t i = 0; i < inputs.size(); ++i) {
         const auto &span = *inputs[i].span;
         auto &placed = upload.spans[i];
-        if (inputs[i].invocation < 0) {
-            if (header.completion_ranges && span.use_count)
-                placed.uses = use_base + outer.positions[i].first_use * sizeof(CalendarCompletionUse);
-        } else {
+        if (inputs[i].invocation >= 0) {
             placed.fanin_base = graph_fanin;
             graph_fanin += span.fanin_count;
         }
@@ -958,6 +978,8 @@ bool write_calendar(
             std::memset(dst + header.boundary_arrivals_offset, 0, outer.boundaries.size() * sizeof(uint64_t));
         }
     }
+    if (upload.uses)
+        std::memcpy(dst + upload.uses, outer.uses.data(), outer.uses.size() * sizeof(CalendarCompletionUse));
     image.store(0, header);
     uint32_t barrier = header.barrier_kinds_offset;
     for (uint32_t p = 0; p < inputs.size(); ++p) {
@@ -966,7 +988,7 @@ bool write_calendar(
         const auto &span = *input.span;
         const auto &placed = upload.spans[p];
         const auto *graph =
-            input.invocation < 0 ? nullptr : &graphs.templates[graphs.invocations[input.invocation].template_index];
+            input.invocation < 0 ? nullptr : &graphs.templates[image.instances[input.invocation].template_index];
         const uint32_t base = placed.base;
         const uint32_t rows_offset = placed.rows;
         if (!graph && (span.binding_count & 1U)) {
@@ -978,7 +1000,7 @@ bool write_calendar(
             std::memcpy(
                 dst + placed.slices, source.lanes.data() + span.first_lane, workers * sizeof(CalendarLaneSlice)
             );
-            std::memcpy(dst + placed.rows, source.rows.data() + span.first_byte, span.row_bytes);
+            std::memcpy(dst + placed.rows, source.rows.data() + span.first_byte, span.record_bytes);
         }
         const auto chain_count = split ? upload.split[p].chains.size() : span.chain_count;
         if (placed.chains && (split || placed.references)) {
@@ -996,27 +1018,12 @@ bool write_calendar(
             barrier += bytes;
         }
         if (graph) {
-            if (placed.references) {
-                std::memcpy(
-                    dst + placed.tasks, source.graph_tasks.data() + span.graph_tasks,
-                    span.task_count * sizeof(CalendarGraphTask)
-                );
-                if (span.graph_wait_count)
-                    std::memcpy(
-                        dst + placed.waits, source.graph_waits.data() + span.graph_waits,
-                        span.graph_wait_count * sizeof(CalendarGraphWait)
-                    );
-                if (span.exit_count)
-                    std::memcpy(
-                        dst + placed.exits, source.exits.data() + span.first_exit, span.exit_count * sizeof(uint32_t)
-                    );
-            }
             if (placed.argument_offset > UINT64_MAX - upload.graph_argument_base) return false;
             const CalendarGraphBinding binding{
-                placed.tasks,
-                placed.waits,
+                rows_offset + span.graph_tasks,
+                span.graph_waits ? rows_offset + span.graph_waits : 0,
                 span.graph_wait_count,
-                placed.exits,
+                span.graph_exits ? rows_offset + span.graph_exits : 0,
                 span.exit_count,
                 placed.bindings,
                 span.binding_count,
@@ -1042,14 +1049,11 @@ bool write_calendar(
         }
         if (completion_ranges) {
             const uint32_t uses = graph ? 0 : span.use_count;
-            if (uses)
-                std::memcpy(
-                    dst + placed.uses, outer.uses.data() + outer.positions[p].first_use,
-                    uses * sizeof(CalendarCompletionUse)
-                );
+            const uint32_t first_use =
+                uses ? upload.uses + outer.positions[p].first_use * sizeof(CalendarCompletionUse) : 0;
             const CalendarCompletionRange range{placed.chains,  static_cast<uint32_t>(chain_count),
                                                 placed.members, base,
-                                                placed.uses,    uses,
+                                                first_use,      uses,
                                                 replica_stride};
             image.store(completion_ranges + p * sizeof(range), range);
         }
@@ -1087,9 +1091,13 @@ bool write_calendar(
         };
         image.store(header.span_offset + p * sizeof(record), record);
     }
+    if (has_graph) {
+        std::memcpy(dst + header.lanes_offset, upload.lanes.data(), workers * sizeof(CalendarLane));
+        return true;
+    }
     for (uint32_t w = 0; w < workers; ++w) {
         auto lane = upload.lanes[w];
-        if (!has_graph && !inputs.empty()) {
+        if (!inputs.empty()) {
             const auto &part = inputs[0].source->lanes[inputs[0].span->first_lane + w];
             const auto &placed = upload.spans[0];
             if (part.count) lane.rows_offset = placed.rows + part.first * sizeof(CalendarExecutionRow);

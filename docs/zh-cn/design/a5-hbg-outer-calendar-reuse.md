@@ -28,8 +28,9 @@ Callable ID
 不会再将参数、拓扑、依赖或核数拼到桶号后生成第二个键，也不会在同一个桶里按结构挑选多份计划。
 
 - **Callable ID** 来自 Worker 的注册身份。注销时释放该注册项的缓存，重新注册不沿用旧计划。
-- **Graph Hash** 沿用 Graph Definition 的构造身份与命中规则：先由 `Graph ID + Config::hash()` 定位哈希桶，
-  再通过 `Config` 类型及 `Config::operator==` 核对配置相等以消解哈希碰撞，见
+- **Graph Hash** 由 Graph ID、精确的 Config 类型和 `Config::operator==` 确定。
+  本轮按 Graph ID 找到配置并判等后，可直接复用已取得的稳定身份。首次需要稳定身份时，
+  先对该 Graph ID 最近使用的配置判等，未命中再由 `Graph ID + Config::hash()` 定位候选桶并逐项判等，见
   [`retain_config`](../../../src/common/host_build_graph/host/orchestration/graph_config.h)。
   实现必须使用 `callable_config_registry()` 经碰撞消解后分配的跨 bind 稳定身份定位子 Graph 缓存，
   不得仅按裸 `graph_id` 查找（会导致不同 Config 撞桶），也不得把单次 bind 临时的 `graph_key` 序号当成跨轮身份。

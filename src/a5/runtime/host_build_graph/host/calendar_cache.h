@@ -423,6 +423,7 @@ inline std::shared_ptr<const GraphCalendarPlan> encode_graph_calendar(
     decltype(source.waits){}.swap(source.waits);
     decltype(source.fusions){}.swap(source.fusions);
     decltype(source.members){}.swap(source.members);
+    decltype(source.exits){}.swap(source.exits);
     result->allocation.track(storage, sizeof(*result) + calendar_storage_bytes(source));
     return result;
 }
@@ -446,7 +447,8 @@ inline bool validate_outer_dimensions(const OuterCalendarPlan &plan, size_t task
 }
 
 inline bool validate_graph_mapping(const GraphCalendarPlan &plan, const HostGraphTemplate &body, uint32_t workers) {
-    return plan.source.workers == workers && plan.source.graph_tasks.size() == plan.body.task_count &&
+    return plan.source.workers == workers && plan.body.graph_tasks <= plan.body.record_bytes &&
+           plan.body.task_count <= (plan.body.record_bytes - plan.body.graph_tasks) / sizeof(CalendarGraphTask) &&
            calendar_dimensions_match(
                plan.body.task_count, body.tasks.size(), plan.body.row_count + plan.folded_count, body.execution_rows
            );

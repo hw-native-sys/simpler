@@ -305,6 +305,40 @@ TEST(GraphBoundaryTensorCondition, AManualDepDeclarationThatMovedIsRefused) {
     EXPECT_FALSE(graph_boundary_tensor_matches(recorded.match[0], actual, TensorArgType::INPUT));
 }
 
+TEST(GraphBoundaryTensorCondition, ComparesExactlyTheActiveAxesAtEveryRank) {
+    for (uint8_t rank = 1; rank <= MAX_TENSOR_DIMS; ++rank) {
+        SCOPED_TRACE(static_cast<int>(rank));
+        auto tensor = make_boundary_tensor(0x60000);
+        tensor.ndims = rank;
+        for (uint32_t d = 1; d < rank; ++d) {
+            tensor.shapes[d] = 1;
+            tensor.strides[d] = 1;
+        }
+        const auto recorded = graph_boundary_tensor_match_of(tensor, TensorArgType::INPUT);
+        const auto matches = [&]() {
+            return graph_boundary_tensor_matches(recorded, tensor, TensorArgType::INPUT);
+        };
+        for (uint32_t d = rank; d < MAX_TENSOR_DIMS; ++d) {
+            tensor.shapes[d] = 17;
+            tensor.strides[d] = 23;
+        }
+        EXPECT_TRUE(matches());
+        for (uint32_t d = 0; d < rank; ++d) {
+            ++tensor.shapes[d];
+            EXPECT_FALSE(matches());
+            --tensor.shapes[d];
+            ++tensor.strides[d];
+            EXPECT_FALSE(matches());
+            --tensor.strides[d];
+        }
+        tensor.is_contiguous = false;
+        EXPECT_FALSE(matches());
+        tensor.is_contiguous = true;
+        tensor.ndims = rank == 1 ? 2 : rank - 1;
+        EXPECT_FALSE(matches());
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // graph_boundary_arrangement_matches: the partition, and each origin within it
 // ---------------------------------------------------------------------------------------

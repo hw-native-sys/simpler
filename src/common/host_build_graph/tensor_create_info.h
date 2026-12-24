@@ -34,7 +34,9 @@
 
 class TensorCreateInfo {
 public:
-    TensorCreateInfo(
+    // Generated orchestration supplies constant ranks and often constant
+    // shapes. Expose them to the copy loop even in size-optimized builds.
+    __attribute__((always_inline)) TensorCreateInfo(
         const uint32_t shapes_in[], uint32_t ndims_in, DataType dtype_in = DataType::FLOAT32, bool manual_dep_in = false
     ) :
         ndims(ndims_in),

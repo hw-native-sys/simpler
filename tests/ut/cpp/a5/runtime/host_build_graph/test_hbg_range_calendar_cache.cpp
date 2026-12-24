@@ -239,7 +239,7 @@ TEST_F(RangeCalendarCacheTest, RepeatedGraphSinksDrainAtEachPhaseExit) {
             ASSERT_TRUE(
                 relocate_calendar_completion(wire, tables.counters.data(), layout.task_count, 0, cursor, inv + 1, end)
             );
-            const auto writer = test_graph_writer(base, inv, tables.counters.data(), image.body_bases[inv]);
+            const auto writer = test_graph_writer(base, inv, tables.counters.data(), image.instances[inv].body_base);
             ASSERT_TRUE(test_write_graph(writer));
             ASSERT_EQ(writer.graph.exit_count, 1U);
             const auto *extra =
@@ -366,6 +366,16 @@ TEST_F(RangeCalendarCacheTest, ChangingBodySizeMovesLaterInvocationWithoutReplac
     EXPECT_EQ(before, range_calendar_detail::barrier_planning_call_counter().load());
 }
 
+TEST_F(RangeCalendarCacheTest, LayoutRejectsInvalidShellIndicesBeforeAllocatingTables) {
+    ASSERT_NO_FATAL_FAILURE(encode());
+    for (const int64_t id : {-1, 3, 4, 8}) {
+        SCOPED_TRACE(id);
+        invocations[1].shell_task_id = id;
+        CalendarImage image;
+        EXPECT_FALSE(assemble(image));
+    }
+}
+
 TEST_F(RangeCalendarCacheTest, RepeatedBodySharesLocalTablesButOwnsDeviceOutputs) {
     ASSERT_NO_FATAL_FAILURE(encode());
     const auto &source = outer_plan.source;
@@ -398,13 +408,15 @@ TEST_F(RangeCalendarCacheTest, RepeatedBodySharesLocalTablesButOwnsDeviceOutputs
     EXPECT_EQ(left.rows_offset, right.rows_offset);
     EXPECT_NE(left.binding_offset, right.binding_offset);
     EXPECT_EQ(image.task_count, outer_count + 2 * bodies[0].tasks.size());
-    ASSERT_FALSE(first->source.graph_tasks.empty());
+    EXPECT_TRUE(first->source.exits.empty());
     EXPECT_TRUE(first->source.tasks.empty());
     EXPECT_TRUE(first->source.waits.empty());
     EXPECT_TRUE(first->source.members.empty());
     const auto a = image.load<CalendarGraphBinding>(h.patch_offset);
     const auto b = image.load<CalendarGraphBinding>(h.patch_offset + sizeof(CalendarGraphBinding));
     ASSERT_EQ(a.tasks, b.tasks);
+    EXPECT_EQ(a.tasks, left.rows_offset + first->body.graph_tasks);
+    EXPECT_LE(a.exits + a.exit_count * sizeof(uint32_t), left.rows_offset + first->body.record_bytes);
     ASSERT_EQ(a.waits, b.waits);
     ASSERT_EQ(a.exits, b.exits);
     EXPECT_GE(a.bindings, h.source_bytes);

@@ -95,9 +95,8 @@ static inline OrchContext *current_orch_context() { return framework_current_orc
 // work between two submissions can be named rather than showing as an unattributed gap.
 // Per thread because a recording worker submits from its own thread.
 //
-// Cleared by rt_orchestration_done(), which is the actual boundary: a value carried into
-// the next orchestration would name a span that includes the device run and the next
-// bind's staging, and the record would be filed in the next bind's pool.
+// Both explicit completion and Host teardown retire the submitting thread's
+// timestamp. Gaps across invocations include unrelated staging and device work.
 struct RtSubmitPhaseState {
     uint64_t prev_exit_ns;
     uint64_t count;
@@ -139,7 +138,7 @@ static inline TaskOutputTensors alloc_tensors(const TensorCreateInfo create_info
         );
         return TaskOutputTensors{};
     }
-    return alloc_tensors(args);
+    return ctx->ops->alloc_tensors(ctx, args);
 }
 
 template <typename... CIs>
@@ -154,7 +153,7 @@ static inline TaskOutputTensors alloc_tensors(const CIs &...cis) {
         return TaskOutputTensors{};
     }
     CoreTaskArgs args;
-    (args.add_output(cis), ...);
+    args.add_output(cis...);
     if (args.has_error()) {
         ctx->ops->report_fatal(
             ctx, SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__, "%s",
@@ -162,7 +161,7 @@ static inline TaskOutputTensors alloc_tensors(const CIs &...cis) {
         );
         return TaskOutputTensors{};
     }
-    return alloc_tensors(args);
+    return ctx->ops->alloc_tensors(ctx, args);
 }
 
 static inline TaskOutputTensors rt_submit_task(const MixedKernels &mixed_kernels, const CoreTaskArgs &args) {
@@ -334,20 +333,7 @@ static inline bool rt_is_fatal() {
 // ============================================================================
 // The three submission segments the runtime cannot see, filed under the
 // OrchSubmitAdmit / OrchRecordHandoff / OrchGeneratedArgs kinds.
-inline void rt_record_orch_phase(HostPhaseKind phase, uint64_t start_ns, uint64_t end_ns, uint64_t detail) {
-    const OrchOps *ops = current_orch_context()->ops;
-    if (ops->record_orch_phase != nullptr) {
-        ops->record_orch_phase(static_cast<uint32_t>(phase), start_ns, end_ns, detail);
-    }
-}
-
-// Monotonic nanoseconds, or 0 when nothing collects the records — the same convention
-// host_phase_now_ns() uses on the runtime side, and the same clock, so a record emitted
-// here nests under the bind's span with no conversion. The runtime's clock is not
-// reachable from this header, which resolves no runtime symbols of its own, so the
-// gate is the ops entry that rt_record_orch_phase would call.
 inline uint64_t rt_orch_phase_now_ns() {
-    if (current_orch_context()->ops->record_orch_phase == nullptr) return 0;
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
@@ -453,10 +439,10 @@ static inline uint64_t rt_graph_function_id(Function function) {
 // everything it needs by value. Capturing caller-frame storage by reference —
 // including the boundary `args` — is a use-after-free; the recorded body receives
 // its own boundary copy as a parameter for exactly that reason.
-template <typename Invoke>
+template <typename Invoke, typename... Config>
 static inline GraphSubmitResult rt_submit_graph_impl(
     uint64_t graph_key, const GraphTaskArgs &args, Invoke invoke,
-    const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint = {}
+    const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint = {}, const Config &...config
 ) {
     // A boundary cannot hold a runtime-allocated output: GraphTaskArgs::add_output rejects a
     // TensorCreateInfo at compile time, so this tag is reachable only by a bug.
@@ -471,20 +457,14 @@ static inline GraphSubmitResult rt_submit_graph_impl(
         );
     }
     // No timing consumer means no per-module keys or per-submit TLS work.
-    const bool _trace_enabled = current_orch_context()->ops->record_orch_phase != nullptr;
-    RtSubmitPhaseState _phase = _trace_enabled ? rt_submit_phase_state().get() : RtSubmitPhaseState{};
-    const uint64_t _entry_ns = rt_orch_phase_now_ns();
-    // Only a gap inside one orchestration is this .so's own work.
-    // rt_orchestration_done() clears the state, so the submitting thread cannot carry a
-    // value across that boundary at all. The duration test below is the backstop for a
-    // thread that submits without ever reaching that call — a recording worker, or an
-    // orchestration that fails before completing — where the state is thread-scoped and
-    // outlives the bind. Real gaps here are single-digit microseconds, so a millisecond
-    // separates the two cases by three orders of magnitude.
+    const auto record = current_orch_context()->ops->record_orch_phase;
+    RtSubmitPhaseState phase = record ? rt_submit_phase_state().get() : RtSubmitPhaseState{};
+    const uint64_t entry_ns = record ? rt_orch_phase_now_ns() : 0;
+    // A recording worker can outlive a bind without running the entry's finish callback.
     constexpr uint64_t kBindBoundaryNs = 1000000;
-    const uint64_t _between = _phase.prev_exit_ns == 0 ? 0 : _entry_ns - _phase.prev_exit_ns;
-    if (_between != 0 && _between < kBindBoundaryNs) {
-        rt_record_orch_phase(HostPhaseKind::OrchGeneratedArgs, _phase.prev_exit_ns, _entry_ns, _phase.count);
+    if (record && phase.prev_exit_ns && entry_ns > phase.prev_exit_ns &&
+        entry_ns - phase.prev_exit_ns < kBindBoundaryNs) {
+        record(static_cast<uint32_t>(HostPhaseKind::OrchGeneratedArgs), phase.prev_exit_ns, entry_ns, phase.count);
     }
     // A boundary that cannot open a Graph is a contract violation, not a reason to run
     // the body quietly: the caller declared a Graph and gets told why it is not one.
@@ -502,14 +482,14 @@ static inline GraphSubmitResult rt_submit_graph_impl(
         rejected.has_error = true;
         return rejected;
     }
-    const uint64_t _admitted_ns = rt_orch_phase_now_ns();
-    rt_record_orch_phase(HostPhaseKind::OrchSubmitAdmit, _entry_ns, _admitted_ns, graph_key);
+    if (record)
+        record(static_cast<uint32_t>(HostPhaseKind::OrchSubmitAdmit), entry_ns, rt_orch_phase_now_ns(), graph_key);
     GraphScopeResult result = rt_graph_begin(graph_key, args, calendar_hint);
     // A failed submission has latched a fatal, so there is no body to run and no phase
     // worth recording: the orchestration it belongs to will not produce a timeline.
     if (result.has_error) return result;
-    const uint64_t _begun_ns = rt_orch_phase_now_ns();
     if (result.recording) {
+        const uint64_t begun_ns = record ? rt_orch_phase_now_ns() : 0;
         void *handle = result.recording_handle;
         // The formal parameters the body reads: the entry's own copy, not `args` -- the
         // caller only lends those for the duration of this call, and recording resolves a
@@ -517,27 +497,27 @@ static inline GraphSubmitResult rt_submit_graph_impl(
         const GraphTaskArgs &params = *result.params;
         // A std::function rather than a bare lambda because the pool takes it as one
         // through the ops table's void *.
-        std::function<void(const GraphTaskArgs &)> job = [invoke, handle](const GraphTaskArgs &record_args) mutable {
-            try {
-                if (!rt_graph_prepare(handle, record_args)) {
+        std::function<void(const GraphTaskArgs &)> job;
+        try {
+            job = [invoke, handle, config...](const GraphTaskArgs &record_args) mutable {
+                try {
+                    if (!rt_graph_prepare(handle, record_args)) {
+                        rt_graph_abort(handle);
+                        return;
+                    }
+                    invoke(record_args, config...);
+                    (void)rt_graph_end();
+                } catch (...) {
                     rt_graph_abort(handle);
-                    return;
                 }
-                invoke(record_args);
-                // Not paired with an abort: graph_end retires the entry it bound on
-                // every path that has one, including the fatal one. A second abort
-                // would race graph_commit's drain, which frees the entry after
-                // releasing recording_mutex — so the mutex this would take is no
-                // protection against touching it.
-                (void)rt_graph_end();
-            } catch (...) {
-                rt_graph_abort(handle);
-            }
-        };
-        // The pool takes the callable whether or not it queues it: start() moves it into
-        // its own storage before it checks capacity, so `job` is empty either way. That
-        // costs nothing here, because the fallback below re-runs `invoke` -- captured by
-        // value, so unaffected -- rather than the job.
+            };
+        } catch (...) {
+            // A throwing Config copy leaves the admitted entry without a worker.
+            rt_graph_abort(handle);
+            throw;
+        }
+        // The pool can consume the job before rejecting it. Inline recording needs
+        // its own Config copy so even mutable fields stay private to the body.
         OrchContext *record_ctx = current_orch_context();
         const bool queued = record_ctx->ops->graph_record_start != nullptr &&
                             record_ctx->ops->graph_record_start(record_ctx, params, &job);
@@ -547,28 +527,23 @@ static inline GraphSubmitResult rt_submit_graph_impl(
                     rt_graph_abort(handle);
                     return result;
                 }
-                invoke(params);
+                invoke(params, Config(config)...);
                 (void)rt_graph_end();
             } catch (...) {
                 rt_graph_abort(handle);
                 throw;
             }
         }
+        if (record) {
+            phase.prev_exit_ns = rt_orch_phase_now_ns();
+            record(static_cast<uint32_t>(HostPhaseKind::OrchRecordHandoff), begun_ns, phase.prev_exit_ns, graph_key);
+        }
+    } else if (record) {
+        phase.prev_exit_ns = rt_orch_phase_now_ns();
     }
-    // A cache hit or an in-flight hit skips the body. Every in-flight Graph task
-    // is finalized at orchestration completion.
-    const uint64_t _exit_ns = rt_orch_phase_now_ns();
-    if (result.recording) {
-        // Handing the recording to a worker. Measured at 10-75 us per start and covered
-        // by no other record: it runs after rt_graph_begin returns, so a swimlane shows
-        // it as a gap with no recorder active — which is what it is, the recorder has
-        // not reached its first sub-task yet.
-        rt_record_orch_phase(HostPhaseKind::OrchRecordHandoff, _begun_ns, _exit_ns, graph_key);
-    }
-    if (_trace_enabled) {
-        _phase.count++;
-        _phase.prev_exit_ns = _exit_ns;
-        rt_submit_phase_state().cache(_phase);
+    if (record) {
+        ++phase.count;
+        rt_submit_phase_state().cache(phase);
     }
     return result;
 }
@@ -604,14 +579,7 @@ static inline GraphSubmitResult rt_submit_configured_graph(
     const auto graph_key = simpler::hbg::retain_config(graph_id, config, retained_id);
     if (hint) hint->config_id = config_id;
     if constexpr (std::is_invocable_v<Function, const GraphTaskArgs &, const ConfigT &>) {
-        // The recording job can outlive the caller's frame, so it owns its Config.
-        return rt_submit_graph_impl(
-            graph_key, args,
-            [function, config](const GraphTaskArgs &record_args) {
-                function(record_args, config);
-            },
-            hint
-        );
+        return rt_submit_graph_impl(graph_key, args, function, hint, config);
     } else {
         return rt_submit_graph_impl(graph_key, args, function, hint);
     }
@@ -627,6 +595,10 @@ static inline GraphSubmitResult rt_submit_configured_graph(
 // `used` because this is an inline definition nothing inside the .so calls: the host reaches
 // it by dlsym, so the symbol has to be emitted anyway.
 extern "C" __attribute__((visibility("default"), used)) inline void framework_finish_orch() {
+    // The Host calls the runtime completion entry directly, bypassing this
+    // library's rt_orchestration_done() wrapper.
+    const auto *ctx = current_orch_context();
+    if (ctx && ctx->ops->record_orch_phase) rt_submit_phase_state().cache({});
     simpler::hbg::clear_config_registry();
 }
 

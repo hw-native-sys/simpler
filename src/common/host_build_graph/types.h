@@ -678,7 +678,9 @@ private:
 
     // Runtime validation: tensor-before-scalar ordering + slot capacity. Records
     // an error and returns false on violation.
-    bool check_add_tensor_capacity(int32_t count) {
+    // Keep the common check in the add_* helper. Single-tensor submissions
+    // otherwise make a second call per argument in size-optimized builds.
+    __attribute__((always_inline)) bool check_add_tensor_capacity(int32_t count) {
         if (__builtin_expect(scalar_count_ != 0, 0)) {
             set_error(
                 "add_input/add_output/add_inout called after add_scalar: "

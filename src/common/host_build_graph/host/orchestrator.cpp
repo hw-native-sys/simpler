@@ -707,24 +707,7 @@ static TaskOutputTensors submit_task_common(
     }
 
     // === STEP 3: Lookup inputs (creator retention + tensormap modifier lookup) ===
-    uint32_t *const fanin_seen = orch->fanin_seen_epoch.get();
-    const uint32_t fanin_epoch = orch->fanin_seen_current_epoch;
-    const uint32_t active_tasks_u = static_cast<uint32_t>(orch->task_allocator.active_count());
-    auto runtime_emit = [&](TaskId producer_task_id) -> bool {
-        if (__builtin_expect(producer_task_id.is_global(), 1)) {
-            const int32_t prod_local = producer_task_id.local_id();
-            if (__builtin_expect(static_cast<uint32_t>(prod_local) < active_tasks_u, 1)) {
-                const uint32_t slot = static_cast<uint32_t>(prod_local);
-                if (fanin_seen[slot] == fanin_epoch) return true;
-                if (__builtin_expect(payload.fanin_count < CHIP_MAX_FANIN, 1)) {
-                    fanin_seen[slot] = fanin_epoch;
-                    fanin_slots[payload.fanin_count++] = prod_local;
-                    return true;
-                }
-            }
-        }
-        return append_fanin_or_fail(*orch, producer_task_id, fanin_slots, payload.fanin_count);
-    };
+    const simpler::hbg::TaskFaninWriter runtime_emit(*orch, fanin_slots, payload.fanin_count);
 
     // Look up indirect readers before any INOUT may remove a covered modifier.
     // These edges have no device argument index.
@@ -761,10 +744,8 @@ static TaskOutputTensors submit_task_common(
             return result;
         }
     } else {
-        auto already_seen = [&](TaskId producer_task_id) -> bool {
-            if (__builtin_expect(!producer_task_id.is_global(), 0)) return false;
-            const uint32_t slot = static_cast<uint32_t>(producer_task_id.local_id());
-            return slot < active_tasks_u && fanin_seen[slot] == fanin_epoch;
+        auto already_seen = [&](TaskId producer) {
+            return runtime_emit.contains(producer);
         };
         if (!compute_task_fanin(
                 dep_inputs, orch->tensor_map, orch->in_manual_scope(), runtime_emit, NoDepAnnotate{}, already_seen

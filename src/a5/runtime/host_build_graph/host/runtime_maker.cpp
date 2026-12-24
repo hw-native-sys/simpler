@@ -274,6 +274,7 @@ static BindKernelCounters bind_kernel_counters() {
 struct BindPhaseMark {
     int64_t start_ns{0};
     BindKernelCounters counters{};
+    bool breakdown{false};
 };
 
 // Open one segment. Every phase start comes from here, so a phase's two spans cannot
@@ -281,7 +282,9 @@ struct BindPhaseMark {
 // the phase does not contain.
 static BindPhaseMark bind_phase_begin() {
     BindPhaseMark mark{};
-    if (host_phase_breakdown_enabled()) {
+    if (!host_phase_trace_is_active()) return mark;
+    mark.breakdown = host_phase_breakdown_enabled();
+    if (mark.breakdown) {
         mark.counters = bind_kernel_counters();
     }
     mark.start_ns = bind_now_ns();
@@ -292,11 +295,12 @@ static void record_bind_phase(
     HostPhaseKind kind, const BindPhaseMark &mark, const char *attrs = "", uint64_t payload = 0,
     const BindPhaseMark *end_mark = nullptr
 ) {
+    if (!mark.start_ns) return;
     const int64_t start_ns = mark.start_ns;
     const BindPhaseMark end = end_mark == nullptr ? bind_phase_begin() : *end_mark;
     const uint64_t end_ns = static_cast<uint64_t>(end.start_ns);
-    if (!host_phase_breakdown_enabled()) {
-        host_phase_record_bind(static_cast<uint32_t>(kind), static_cast<uint64_t>(start_ns), attrs, payload, end_ns);
+    if (!mark.breakdown) {
+        host_phase_record_bind(static_cast<uint32_t>(kind), static_cast<uint64_t>(start_ns), nullptr, payload, end_ns);
         return;
     }
     const BindKernelCounters &now = end.counters;
@@ -516,10 +520,11 @@ bool bind_recorded_graphs(
             std::memset(base + object_bytes, 0, padded - object_bytes);
         }
         char attrs[kBindAttrsCapacity];
-        snprintf(
-            attrs, sizeof(attrs), "graphs=%zu bytes=%zu submissions=%zu spilled=%zu", packed.size(), block_bytes, count,
-            spilled
-        );
+        if (pack_phase.breakdown)
+            snprintf(
+                attrs, sizeof(attrs), "graphs=%zu bytes=%zu submissions=%zu spilled=%zu", packed.size(), block_bytes,
+                count, spilled
+            );
         record_bind_phase(HostPhaseKind::BindGraphPack, pack_phase, attrs, block_bytes);
     }
 
@@ -825,7 +830,8 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     }
     {
         char attrs[kBindAttrsCapacity];
-        snprintf(attrs, sizeof(attrs), "heap=%" PRIu64 " arena=%" PRIu64, heap_bytes, working_bytes);
+        if (static_arena_phase.breakdown)
+            snprintf(attrs, sizeof(attrs), "heap=%" PRIu64 " arena=%" PRIu64, heap_bytes, working_bytes);
         record_bind_phase(HostPhaseKind::BindStaticArena, static_arena_phase, attrs);
     }
 
@@ -839,7 +845,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     runtime->set_gm_sm_ptr(device_sm);
     {
         char attrs[kBindAttrsCapacity];
-        snprintf(attrs, sizeof(attrs), "bytes=%" PRIu64, image_bytes);
+        if (sm_phase.breakdown) snprintf(attrs, sizeof(attrs), "bytes=%" PRIu64, image_bytes);
         record_bind_phase(HostPhaseKind::BindSharedMem, sm_phase, attrs, image_bytes);
     }
 
@@ -984,6 +990,7 @@ int32_t run_host_orchestration(
     orchestrator.calendar_supported = true;
     orch_bind_ops(&orch_ctx);
     OrchOps a5_ops = *orch_ctx.ops;
+    if (!host_phase_trace_is_active()) a5_ops.record_orch_phase = nullptr;
     a5_ops.submit_indirect_task = [](OrchContext *ctx, const MixedKernels &kernels, const CoreTaskArgs &args,
                                      const simpler::hbg::IndirectTensorInput *inputs, uint32_t count) {
         return ctx->orchestrator->submit_task(kernels, args, inputs, count);
@@ -1076,6 +1083,10 @@ int32_t run_host_orchestration(
     // available only after Graph output binding and alignment succeed.
     RAIIScopeGuard record_host_orch([&]() {
         char attrs[kBindAttrsCapacity];
+        if (!orch_phase.breakdown) {
+            record_bind_phase(HostPhaseKind::BindHostOrch, orch_phase, nullptr, 0, &orch_end);
+            return;
+        }
         if (required_heap.has_value()) {
             snprintf(
                 attrs, sizeof(attrs),
@@ -1494,7 +1505,7 @@ extern "C" int bind_callable_to_runtime_impl(
                 {i, reinterpret_cast<void *>(static_cast<uintptr_t>(t.buffer.addr)), nullptr, size, needs_copy_in,
                  needs_copy_back}
             );
-            if (needs_copy_in) {
+            if (args_phase.breakdown && needs_copy_in) {
                 h2d_bytes += static_cast<uint64_t>(size);
                 ++h2d_tensors;
             }
@@ -1571,7 +1582,8 @@ extern "C" int bind_callable_to_runtime_impl(
     }
     {
         char attrs[kBindAttrsCapacity];
-        snprintf(attrs, sizeof(attrs), "ntensor=%d h2d=%d bytes=%" PRIu64, tensor_count, h2d_tensors, h2d_bytes);
+        if (args_phase.breakdown)
+            snprintf(attrs, sizeof(attrs), "ntensor=%d h2d=%d bytes=%" PRIu64, tensor_count, h2d_tensors, h2d_bytes);
         record_bind_phase(HostPhaseKind::BindArgs, args_phase, attrs);
     }
 
@@ -1666,12 +1678,14 @@ extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
         const uint64_t image_bytes = runtime->dev.sm_image_bytes;
         // Keep the workspace address visible even when the attribute buffer fills.
         char attrs[kBindAttrsCapacity];
-        snprintf(
-            attrs, sizeof(attrs),
-            "dest=%p nt=%" PRIu64 " bytes=%" PRIu64 " copied=0 sm=%" PRIu64 " args=%" PRIu64 "/%" PRIu64 "/%" PRIu64,
-            publication.device_target, static_cast<uint64_t>(runtime->dev.host_total_tasks), publication.bytes,
-            image_bytes, publication.fanin_elems, publication.tensor_elems, publication.scalar_elems
-        );
+        if (staging_phase.breakdown)
+            snprintf(
+                attrs, sizeof(attrs),
+                "dest=%p nt=%" PRIu64 " bytes=%" PRIu64 " copied=0 sm=%" PRIu64 " args=%" PRIu64 "/%" PRIu64
+                "/%" PRIu64,
+                publication.device_target, static_cast<uint64_t>(runtime->dev.host_total_tasks), publication.bytes,
+                image_bytes, publication.fanin_elems, publication.tensor_elems, publication.scalar_elems
+            );
         record_bind_phase(HostPhaseKind::BindImageStage, staging_phase, attrs, publication.bytes);
     }
     if (auto saved = api->get_prepare_plan()) {

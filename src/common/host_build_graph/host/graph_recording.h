@@ -110,28 +110,17 @@ static_assert(
 // The Graph boundary as the submitting thread captured it, deep-copied because the caller
 // only lends its arguments for the duration of the submit call.
 //
-// This is the boundary: the recorded body reads it, later same-key submissions compare
-// against it, and a task slot that follows one of its parameters names a slot in `params`.
-// Everything is written once, by the submitting thread in graph_begin, and only read
-// afterwards -- the recorder never writes here.
+// The submitting thread initializes the tensors and parameters in graph_begin.
+// They stay read-only while the recorder runs. Later same-key submissions compare
+// against match_info, which moves into the cache record under recording_mutex
+// when the recorder publishes the Graph.
 //
-// `tensors` is the storage `params` points into: a TensorRef holds a Tensor*, so holding a
-// GraphTaskArgs is not the same as owning its tensor data. The array is fixed-size so
-// those pointers cannot be invalidated by a reallocation.
+// The vector reserves all slots before any TensorRef borrows an element.
 struct GraphBoundary {
-    // A user-provided constructor skips the value-initialization zero-fill of
-    // `tensors`. Default construction still writes each Tensor's TaskId invalid
-    // sentinel, touching the array throughout its allocation.
-    // NOLINTNEXTLINE(modernize-use-equals-default)
-    GraphBoundary() {}
-
     // Each tensor carries a recording-space address and an owner of
     // TaskId::Space::PARAM naming its own index; graph_begin writes both over the caller's
     // after copying the geometry, which is what makes a recording a closed address space.
-    // Every other field is the caller's, so a later same-key submission compares against
-    // these directly -- size, origin, geometry and flags are all still what the argument
-    // had, and the alias partition is computed within each set rather than across them.
-    std::array<simpler::hbg::Tensor, GRAPH_MAX_TENSOR_ARGS> tensors;
+    std::vector<simpler::hbg::Tensor> tensors;
     // A dynamic parameter here names itself, a static one names nothing -- so this list is
     // the basis recording resolves against: scalar(i) folds to &params.scalars_[i] either
     // way, and graph_classify_scalars turns that into the index i. A parameter that named
@@ -140,10 +129,7 @@ struct GraphBoundary {
     // refreshed on replay.
     GraphTaskArgs params;
 
-    // What a later invocation of this key is checked against. The match path walks the
-    // whole of it on every same-key submission, so it carries the compared fields directly
-    // and each half is sized to the boundary, not to the cap. Held apart from `params`
-    // because a published Graph outlives this boundary and needs its own copy.
+    // Publication transfers the comparison records to the cached Graph under recording_mutex.
     GraphBoundaryMatchInfo match_info;
     // Bytes the parameters occupy in the recording's space. A sub-task's outputs are
     // bumped from GRAPH_RECORD_BASE + this, so the two regions of one simulated heap do
@@ -293,7 +279,7 @@ void graph_classify_scalars(GraphRecording &recording, const ArgT &args, int32_t
     }
 }
 
-bool graph_boundary_relocate_params(GraphBoundary &boundary);
+bool graph_capture_boundary(GraphBoundary &boundary, const GraphTaskArgs &args);
 
 // Binds borrowed scratch to this thread and restores the prior binding on exit.
 // The caller owns storage and must outlive the binding; a worker destroys its
