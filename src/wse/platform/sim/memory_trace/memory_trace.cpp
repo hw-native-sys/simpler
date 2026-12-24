@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "common/hardware_spec.h"
+#include "wse/dma_types.h"
 #include "dr_api.h"
 #include "sync_operand.h"
 #include "include/wse_tile_probe.h"
@@ -85,6 +86,8 @@ struct Lane {
     uintptr_t owner, core, pe;
     uintptr_t task{}, block{};
     bool in_kernel{};
+    uint64_t copy_begin{};
+    wse::DmaTransfer copy{};
     Transfer tile{};
     WordAccess pending{};
     // Devices register all fixed windows before launching any PE kernel.
@@ -101,6 +104,7 @@ struct Session {
     bool memory, remote_only, sync;
     TileDetail detail;
     uint32_t home_domain{};
+    uint64_t local_copy_records{}, dispatch_records{};
     uint64_t host_records{0}, pe_records{0}, tile_records{0}, sync_records{0}, dma_records{0}, runtime_records{0};
 };
 Session *session;
@@ -383,7 +387,8 @@ void leave(void *wrap, void *data) {
 }
 void end_execution(void *wrap, void *data) {
     auto *state = tls().lane;
-    if (!wrap || !state || state != data || state->in_kernel || tls().pending) fail("incomplete PE execution");
+    if (!wrap || !state || state != data || state->in_kernel || state->copy_begin || tls().pending)
+        fail("incomplete PE execution");
     flush_records(*state);
     {
         Lock lock;
@@ -576,6 +581,46 @@ void tile_end(void *, void **) {
     tile = {};
 }
 
+void begin_copy(void *wrap, void **data) {
+    auto *who = tls().lane;
+    if (!who || who->in_kernel || who->copy_begin ||
+        !dr_safe_read(reinterpret_cast<void *>(arg(wrap, 1)), sizeof(who->copy), &who->copy, nullptr))
+        fail("invalid WSE local copy");
+    who->task = uint32_t(arg(wrap, 0));
+    who->copy_begin = now();
+    *data = who;
+}
+
+void finish_copy(void *wrap, void *data) {
+    const auto end = now();
+    auto *who = tls().lane;
+    if (!wrap || !who || who != data || !who->copy_begin) fail("incomplete WSE local copy");
+    const auto &t = who->copy;
+    Lock lock;
+    ++session->local_copy_records;
+    emit(
+        "{\"kind\":\"local_copy\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,\"task_id\":%llu,\"block_idx\":"
+        "0,"
+        "\"dst\":%llu,\"src\":%llu,\"rows\":%llu,\"row_bytes\":%llu,\"src_stride_bytes\":%llu,\"dst_stride_bytes\":%"
+        "llu,"
+        "\"monotonic_ns\":%llu,\"end_ns\":%llu}\n",
+        who->owner, who->core, who->pe, who->task, t.dst, t.src, t.rows, t.row_bytes, t.src_stride_bytes,
+        t.dst_stride_bytes, who->copy_begin, end
+    );
+    who->copy_begin = 0;
+}
+
+void dispatch_complete(void *wrap, void **) {
+    Lock lock;
+    ++session->dispatch_records;
+    emit(
+        "{\"kind\":\"dispatch\",\"pe_start_ns\":%llu,\"completed\":%llu,\"kernels\":%llu,\"copies\":%llu,"
+        "\"aliases\":%llu,\"pushes\":%llu,\"requests\":%llu,\"bytes\":%llu,\"end_ns\":%llu}\n",
+        arg(wrap, 0), arg(wrap, 1), arg(wrap, 2), arg(wrap, 3), arg(wrap, 4), arg(wrap, 5), arg(wrap, 6), arg(wrap, 7),
+        now()
+    );
+}
+
 void dma_complete(void *wrap, void **) {
     Lock lock;
     if (session->windows.empty() || tls().lane) fail("DMA completion outside an engine thread with live SRAM");
@@ -634,12 +679,14 @@ void module_load(void *, const module_data_t *module, bool) {
           Probe{"wse_memory_close", close_window, nullptr}, Probe{"wse_memory_copy", copy, nullptr},
           Probe{"wse_memory_dma", dma_complete, nullptr}, Probe{"wse_memory_register_kernel", register_kernel, nullptr},
           Probe{"wse_memory_deploy", deploy, nullptr}, Probe{"wse_execute_pe", begin_execution, end_execution},
-          Probe{"wse_invoke_pe_kernel", enter, leave}}) {
-        if (!session->memory &&
-            (probe.pre == copy || probe.pre == deploy || probe.pre == dma_complete || probe.pre == register_kernel))
+          Probe{"wse_invoke_pe_kernel", enter, leave}, Probe{"wse_copy_local_rows", begin_copy, finish_copy},
+          Probe{"wse_memory_dispatch", dispatch_complete, nullptr}}) {
+        if (!session->memory && (probe.pre == copy || probe.pre == begin_copy || probe.pre == deploy ||
+                                 probe.pre == dma_complete || probe.pre == register_kernel))
             continue;
         auto *pc = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, probe.symbol));
-        const bool required = (probe.pre == enter || probe.pre == begin_execution) ? has_executor : has_host;
+        const bool required =
+            (probe.pre == enter || probe.pre == begin_copy || probe.pre == begin_execution) ? has_executor : has_host;
         if (!pc && required) fail(probe.symbol);
         if (pc && !drwrap_wrap(pc, probe.pre, probe.post)) fail("cannot attach WSE trace boundary", pc);
     }
@@ -655,8 +702,7 @@ void record(
     if (who.owner != w.owner) fail("PE accessed another Worker's window", pc);
     const bool sync = w.core == -2;
     const bool runtime = w.core >= 0 && address - w.base >= w.app_bytes;
-    // The executor emits calendar sync records natively. Only the kernel
-    // can generate application sync words, DMA calls or application traffic.
+    // Calendar sync, local copies and DMA have dedicated probes outside the kernel.
     if (!who.in_kernel && !runtime) return;
     if (w.core >= 0 && !runtime && bytes > w.app_bytes - (address - w.base))
         fail("operand crosses into Runtime Reserve", pc);
@@ -1015,10 +1061,10 @@ void finish() {
         if (!session->windows.empty()) fail("Worker did not close its windows");
         emit(
             "{\"kind\":\"end\",\"host_records\":%llu,\"pe_records\":%llu,\"tile_records\":%llu,\"sync_records\":%llu,"
-            "\"dma_records\":%llu,\"runtime_records\":%llu}"
+            "\"dma_records\":%llu,\"runtime_records\":%llu,\"local_copy_records\":%llu,\"dispatch_records\":%llu}"
             "\n",
             session->host_records, session->pe_records, session->tile_records, session->sync_records,
-            session->dma_records, session->runtime_records
+            session->dma_records, session->runtime_records, session->local_copy_records, session->dispatch_records
         );
         dr_close_file(session->output);
     }

@@ -17,7 +17,8 @@ from simpler import Worker
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from tests.st.wse.host_build_graph.scene_helpers import build_callable, capture_config
+from simpler_setup.tools.wse.swimlane import generate_wse_trace
+from tests.st.wse.host_build_graph.scene_helpers import build_callable, capture_config, requested_chip_level
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
@@ -80,7 +81,8 @@ def _check_rounds(path, mode):
     assert len(set(counters.values())) == (1 if local else 2)
 
 
-def test_notify_rounds(tmp_path, st_platform, st_device_ids):
+def test_notify_rounds(tmp_path, st_platform, st_device_ids, request):
+    level = requested_chip_level(request, default=2)
     program = build_callable(
         st_platform,
         Path(__file__).parent / "kernels",
@@ -100,7 +102,7 @@ def test_notify_rounds(tmp_path, st_platform, st_device_ids):
         for mode in Case:
             path = tmp_path / mode.name
             path.mkdir()
-            config = capture_config(path)
+            config = capture_config(path, level)
             args = TaskArgs()
             addresses = []
             for core, data in ((0, left), (72 if mode == Case.LOCAL_RIGHT else 36, right), (108, result)):
@@ -115,4 +117,9 @@ def test_notify_rounds(tmp_path, st_platform, st_device_ids):
             worker.copy_from(actual, addresses[-1])
             assert actual == expected
             _check_rounds(path, mode)
+            if level and mode == Case.LEFT_FIRST:
+                raw = json.loads((path / "chip_swimlane_records.json").read_text())
+                events = generate_wse_trace(raw, max_level=1)["traceEvents"]
+                for phase in ("i", "s"):
+                    assert min(e["ts"] for e in events if e["ph"] == phase and e["name"].startswith("DMA submit")) >= 0
             memory.free_local(addresses)

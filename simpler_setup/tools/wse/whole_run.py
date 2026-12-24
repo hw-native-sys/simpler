@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import quote
@@ -36,7 +37,7 @@ class _Activity:
         self.other = {}
         self.completed = []
 
-    def begin(self, lane, scope):
+    def begin(self, lane, scope, *, local_copy=False):
         self.lanes[lane] = {
             "actor": "pe",
             "task": scope["task_id"],
@@ -44,6 +45,7 @@ class _Activity:
             "core": lane[0],
             "pe": lane[1],
             "begin": scope["begin_ns"],
+            **({"local_copy": True} if local_copy else {}),
             "groups": {},
         }
 
@@ -118,6 +120,13 @@ def is_large_capture(directory):
 
 def ensure_summary(directory):
     """Validate the raw streams and cache their complete per-invocation totals."""
+    with summary_for_export(directory) as data:
+        return data
+
+
+@contextmanager
+def summary_for_export(directory, *, chip_level=0):
+    """Publish newly decoded totals only after the requested timeline checks succeed."""
     directory = Path(directory)
     if (directory / memory_capture.PENDING).exists() or memory_capture._launch_marker(directory).exists():
         raise ValueError("the workload capture did not finish successfully")
@@ -129,12 +138,23 @@ def ensure_summary(directory):
     if path.is_file() and path.stat().st_mtime_ns >= max(p.stat().st_mtime_ns for p in raw):
         data = json.loads(path.read_bytes())
         if (capture_id is None or data.get("capture_id") == capture_id) and all(
-            "activity" in d for d in data.get("devices", [data])
+            "activity" in d
+            and (not chip_level or not d.get("managed_dispatches") or d.get("dispatches_verified"))
+            and (not d.get("memory_capture") or all("dma_digest" in row for row in d.get("managed_dispatches", ())))
+            for d in data.get("devices", [data])
         ):
             memory_capture._check_envelopes(raw, run or {"capture_id": data["capture_id"]})
-            return data
-    memory_capture.convert(directory, summary=True, activity_factory=_Activity)
-    return json.loads(path.read_bytes())
+            yield data
+            return
+    data, _ = memory_capture._decode_files(
+        directory, raw, run or None, summary=True, projected=frozenset(), activity_factory=_Activity
+    )
+    yield data
+    if chip_level:
+        for stream in data.get("devices", [data]):
+            if "dispatches_verified" in stream:
+                stream["dispatches_verified"] = True
+    memory_capture._publish_summary(path, data, raw)
 
 
 def _single(summary):
@@ -178,6 +198,10 @@ def _match_scopes(trace, summary, activity):
         raise ValueError("memory and execution records have different capture identities or clocks")
     if not meta["chip_swimlane_level"]:
         return {}
+    if summary.get("managed_dispatches"):
+        # The raw collector observes DMA completions before selecting remote operands.
+        ends = memory_events._dma_intervals(trace["traceEvents"], "all") if summary["memory_capture"] else {}
+        memory_events._managed_coverage(summary, trace, ends)
     origin = meta["timeline_origin_ns"]
     kernels = {}
     for e in trace["traceEvents"]:
@@ -189,7 +213,7 @@ def _match_scopes(trace, summary, activity):
             kernels.setdefault(key, []).append((start, end, e))
     names = {}
     for row in activity:
-        if "task" not in row:
+        if "task" not in row or row.get("local_copy"):
             continue
         key = row["task"], row["block"], row["core"], row["pe"]
         candidates = kernels.get(key, [])

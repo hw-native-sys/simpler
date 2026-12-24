@@ -9,7 +9,7 @@
 """Export the requested WSE evidence from one workload launch."""
 
 import json
-from itertools import chain
+from itertools import chain, zip_longest
 from pathlib import Path
 
 from . import memory_capture, memory_report, whole_run
@@ -40,6 +40,7 @@ def _native_trace(capture):
     events = _physical_tracks({1}, cores, pes, lanes)
     events[0]["args"]["name"] = "WSE observations"
     earliest = [s["begin_ns"] for s in scopes]
+    earliest.extend(s["begin_ns"] for s in capture.get("local_copies", ()))
     earliest.extend(r["monotonic_ns"] for r in capture["accesses"] if r["actor"] != "pe")
     if capture.get("runtime_accesses"):
         earliest.append(capture["runtime_accesses"][0]["monotonic_ns"])
@@ -145,7 +146,9 @@ def _join_local_chip_traces(paths, first, remaining):
     meta["barrier_files"] = []
     origins, recordings, metadata_events, events = [], {}, set(), []
     last_flow = 0
-    for path, trace in zip(paths, chain([first], remaining), strict=True):
+    for path, trace in zip_longest(paths, chain([first], remaining)):
+        if path is None or trace is None:
+            raise ValueError("L2 dispatch recordings and traces differ in count")
         current = trace["metadata"]
         if any(
             current.get(k) != meta.get(k)
@@ -185,13 +188,15 @@ def export_capture(directory, *, memory, sync, chip_level):
     directory = Path(directory)
     if not (memory or sync or chip_level):
         return
-    capture = None
-    if memory or sync:
-        capture = (
-            whole_run.ensure_summary(directory)
-            if whole_run.is_large_capture(directory)
-            else _read(memory_capture.convert(directory))
-        )
+    if (memory or sync) and whole_run.is_large_capture(directory):
+        with whole_run.summary_for_export(directory, chip_level=chip_level) as capture:
+            return _export(directory, capture, memory, sync, chip_level)
+    capture = _read(memory_capture.convert(directory)) if memory or sync else None
+    return _export(directory, capture, memory, sync, chip_level)
+
+
+def _export(directory, capture, memory, sync, chip_level):
+    if capture is not None:
         if (capture.get("memory_capture", True), capture.get("sync_capture", False)) != (memory, sync):
             raise ValueError("requested DFX switches differ from the recorded workload")
         if "devices" in capture:

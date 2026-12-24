@@ -57,10 +57,10 @@ private:
     struct Access {
         uint64_t begin, end;
         int32_t task, version;
-        bool write;
+        bool write, manual;
         size_t block;
     };
-    struct OrderedWrite {
+    struct OrderCheck {
         int32_t before, after;
         uint64_t begin, end;
     };
@@ -73,7 +73,7 @@ private:
     std::map<uint32_t, Pool> pools_;
     std::map<uint64_t, Root> roots_;
     std::map<uint64_t, std::vector<Access>> history_;
-    std::vector<OrderedWrite> ordered_writes_;
+    std::vector<OrderCheck> order_checks_;
     std::vector<Access> untracked_;
     std::map<uint64_t, uint32_t> next_round_;
     SramView resolve(const simpler::hbg::Tensor &tensor) const;

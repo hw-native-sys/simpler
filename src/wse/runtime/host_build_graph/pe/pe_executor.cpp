@@ -1029,6 +1029,19 @@ extern "C" __attribute__((visibility("default"), noinline)) void wse_invoke_pe_k
     asm volatile("" : : : "memory");
 }
 
+// One completed local transfer is a PE operation outside any kernel.
+// The memory collector observes this boundary instead of instrumenting libc.
+extern "C" __attribute__((visibility("default"), noinline)) void
+wse_copy_local_rows(uint32_t task, const wse::DmaTransfer &t) {
+    asm volatile("" : : "r"(task) : "memory");
+    for (uint64_t row = 0; row < t.rows; ++row)
+        std::memcpy(
+            reinterpret_cast<void *>(t.dst + row * t.dst_stride_bytes),
+            reinterpret_cast<const void *>(t.src + row * t.src_stride_bytes), t.row_bytes
+        );
+    asm volatile("" : : : "memory");
+}
+
 static void execute_pe(WseRun *run) {
     const int32_t physical_worker = wse::current_worker_id();
     if (physical_worker < 0) throw std::runtime_error("WSE PE has no bound physical identity");
@@ -1078,11 +1091,7 @@ static void execute_pe(WseRun *run) {
             if (comm.kind == WseCommKind::WRITE_WITH_NOTIFY) {
                 local.managed_dma->issue(pe, plan.ref, t);
             } else if (comm.kind == WseCommKind::LOCAL_COPY) {
-                for (uint64_t row = 0; row < t.rows; ++row)
-                    std::memcpy(
-                        reinterpret_cast<void *>(t.dst + row * t.dst_stride_bytes),
-                        reinterpret_cast<const void *>(t.src + row * t.src_stride_bytes), t.row_bytes
-                    );
+                wse_copy_local_rows(plan.ref, t);
             }
         } else if (work.execute) {
             const uint64_t prepare_begin = run->event_time_ns(3);

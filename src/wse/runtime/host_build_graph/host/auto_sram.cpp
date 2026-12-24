@@ -250,11 +250,7 @@ AutoSram::communication(const CoreTaskArgs &args, const WseCommSpec &spec, const
     } else if (same_storage) {
         if (a == b && (t.rows == 1 || t.src_stride_bytes == t.dst_stride_bytes) && s.version == d.version)
             kind = WseCommKind::ALIAS;
-        else
-            require(
-                !overlaps(a, (t.rows - 1) * t.src_stride_bytes + width, b, (t.rows - 1) * t.dst_stride_bytes + width),
-                "WSE local copy overlaps its source"
-            );
+        else require(!local_copy_overlaps(a, b, t), "WSE local copy overlaps its source");
     }
     require(
         spec.method == WseCommMethod::AUTO ||
@@ -308,9 +304,6 @@ bool AutoSram::external_input(uint64_t start, uint64_t bytes, bool write) const 
 void AutoSram::access(uint64_t key, Access op, bool read, bool initialized, std::vector<TaskId> &deps) {
     auto &history = history_[key];
     std::vector<std::pair<uint64_t, uint64_t>> uncovered{{op.begin, op.end}};
-    auto depend = [&](int32_t id) {
-        if (id != op.task) deps.push_back(TaskId::make_global(id));
-    };
     for (auto it = history.rbegin(); it != history.rend() && !uncovered.empty(); ++it) {
         if (it->end <= op.begin || it->begin >= op.end) continue;
         for (size_t i = uncovered.size(); i-- > 0;) {
@@ -321,16 +314,15 @@ void AutoSram::access(uint64_t key, Access op, bool read, bool initialized, std:
                     "conflicting WSE Blocks in task " + std::to_string(op.task) + " at [" +
                     std::to_string(std::max(begin, it->begin)) + "," + std::to_string(std::min(end, it->end)) + ")"
                 );
-            if (!it->write) {
-                if (op.write) depend(it->task);
-                continue;
+            // Manual hazards and successive write-only outputs must already be
+            // ordered in the submitted graph. Check their paths after all fanins are known.
+            if (it->task != op.task && (op.write || it->write)) {
+                if (op.manual || it->manual || (op.write && !read && it->write))
+                    order_checks_.push_back({it->task, op.task, std::max(begin, it->begin), std::min(end, it->end)});
+                else deps.push_back(TaskId::make_global(it->task));
             }
+            if (!it->write) continue;
             require(it->task != op.task, "overlapping WSE outputs in one Task");
-            // A write-only view must already be ordered after the old writer, possibly
-            // through its readers. Adding that edge here would conceal conflicting writes.
-            if (op.write && !read)
-                ordered_writes_.push_back({it->task, op.task, std::max(begin, it->begin), std::min(end, it->end)});
-            else depend(it->task);
             if (key)
                 require(
                     it->version == op.version || (!read && op.version > it->version), "ambiguous WSE storage version"
@@ -378,7 +370,14 @@ void AutoSram::track_block(
             if (v.manual_dep || dir == TensorArgType::NO_DEP) {
                 ranges(v, [&](uint64_t pos, uint64_t size) {
                     const auto start = region.address + pos;
-                    untracked_.push_back({start, start + size, task, v.version, true, block_id});
+                    const bool write = dir != TensorArgType::INPUT;
+                    const bool initialized = external_input(start, size, write);
+                    const Access op{start, start + size, task, v.version, write, true, block_id};
+                    untracked_.push_back(op);
+                    if (!initialized) {
+                        require(dir != TensorArgType::NO_DEP, "untracked access to WSE OUT");
+                        access(0, op, dir != TensorArgType::OUTPUT_EXISTING, false, deps);
+                    }
                 });
                 continue;
             }
@@ -389,7 +388,7 @@ void AutoSram::track_block(
             const bool alias = comm.kind == WseCommKind::ALIAS;
             const bool initialized = !managed && external_input(start + pos, size, write && !alias);
             access(
-                managed ? v.buffer.addr : 0, {start + pos, start + pos + size, task, v.version, write, block_id},
+                managed ? v.buffer.addr : 0, {start + pos, start + pos + size, task, v.version, write, false, block_id},
                 dir != TensorArgType::OUTPUT_EXISTING || alias, initialized, deps
             );
         };
@@ -433,7 +432,7 @@ void AutoSram::finalize(OrchestratorState &orch, WseLaunchRecords &records, int3
         }
     }
     std::vector<int32_t> seen(count, -1);
-    for (auto [before, after, begin, end] : ordered_writes_) {
+    for (auto [before, after, begin, end] : order_checks_) {
         if (seen[before] == after) continue;
         std::vector<int32_t> pending{after};
         while (!pending.empty()) {
@@ -448,7 +447,7 @@ void AutoSram::finalize(OrchestratorState &orch, WseLaunchRecords &records, int3
         }
         if (seen[before] != after)
             throw std::invalid_argument(
-                "unordered overlapping WSE writes by tasks " + std::to_string(before) + " and " +
+                "unordered overlapping WSE accesses by tasks " + std::to_string(before) + " and " +
                 std::to_string(after) + " at [" + std::to_string(begin) + "," + std::to_string(end) + ")"
             );
     }

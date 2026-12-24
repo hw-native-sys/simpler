@@ -11,6 +11,7 @@
 #pragma once
 #include "common/hardware_spec.h"
 #include "tensor.h"
+#include "wse/dma_types.h"
 #include <cstdint>
 
 namespace wse {
@@ -42,6 +43,27 @@ inline bool tensor_span(const Tensor &tensor, uint64_t &address, uint64_t &bytes
     bytes = (last - tensor.start_offset + 1) * width;
     return true;
 }
+// Both callers have checked that each pitched extent fits its Tensor.
+// Advance the earlier row until the two sorted sets intersect or one is exhausted.
+inline bool local_copy_overlaps(uint64_t src, uint64_t dst, const DmaTransfer &t) {
+    const auto last = t.rows - 1;
+    if (src < dst ? dst - src >= last * t.src_stride_bytes + t.row_bytes :
+                    src - dst >= last * t.dst_stride_bytes + t.row_bytes)
+        return false;
+    uint64_t read = 0, write = 0;
+    while (true) {
+        if (src < dst) {
+            if (dst - src < t.row_bytes) return true;
+            if (read++ == last) return false;
+            src += t.src_stride_bytes;
+        } else {
+            if (src - dst < t.row_bytes) return true;
+            if (write++ == last) return false;
+            dst += t.dst_stride_bytes;
+        }
+    }
+}
+
 inline bool resolve_sram(
     uint64_t base, const SramAccess &access, uint64_t address, uint64_t bytes, SramView &out,
     uint32_t expected_owner = UINT32_MAX
