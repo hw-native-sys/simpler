@@ -86,14 +86,28 @@ class WorkerSpec:
 
     def resolve(self) -> WorkerTopology:
         """Resolve this root's placement and numbering without starting a Worker."""
+        return self._resolve(local_root=False)
+
+    def _resolve(self, *, local_root: bool) -> WorkerTopology:
         if self.level is None:
             raise ValueError("a SubWorker cannot be a root")
         if self.worker_id is not None:
             raise ValueError("a root Worker has no parent to assign a worker_id")
-        if self.host is None:
-            root_host, hosts = resolve_hosts(_declared_hosts(self))
+        # An explicit offline root can describe a machine other than this one.
+        if self.host is None or local_root:
+            root_host, hosts = resolve_hosts(_declared_hosts(self), self.host)
         else:
             root_host, hosts = self.host, {}
+        if local_root:
+            local_ips = {ip for ip, host in hosts.items() if host == root_host}
+            # The loopback fallback for a purely local tree is not a declared interface.
+            if self.host is not None or not IPv4Address(root_host).is_loopback:
+                local_ips.add(root_host)
+            if len(local_ips) > 1:
+                raise ValueError(
+                    f"Worker tree uses multiple local IP addresses ({', '.join(sorted(local_ips))}). "
+                    "Use one IP address per physical host and omit host on same-host children."
+                )
         devices: set[tuple[str, int]] = set()
 
         def visit(spec: WorkerSpec, level: int, parent_host: str, worker_id: int | None) -> WorkerTopology:
