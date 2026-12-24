@@ -879,3 +879,33 @@ def test_sim_incore_cache_hits_without_text_alignment(monkeypatch, tmp_path):
     cached = scene_test_cache.get_or_compile_incore(key, lambda: pytest.fail("expected cached simulator binary"))
     assert type(cached) is bytes
     assert cached == b"sim-so"
+
+
+def test_callable_shares_transitive_header_lookups_only_within_one_build(monkeypatch, tmp_path):
+    _configure_fake_compilation(monkeypatch, tmp_path)
+    spec, shared = _cacheable_spec(tmp_path)
+    shared.write_text('#include "detail.h"\n')
+    second = tmp_path / "second.cpp"
+    second.write_text('#include "shared.h"\n')
+    spec["incores"].append(dict(spec["incores"][0], func_id=1, source=str(second)))
+    Path(spec["orchestration"]["source"]).write_text('extern "C" void orchestration() {}\n')
+    cache_key = ("TestScene", "a2a3sim", "host_build_graph", "pin")
+    original = scene_test_cache._resolve_include
+    lookups = []
+
+    def record(name, quoted, including_file, include_dirs):
+        result = original(name, quoted, including_file, include_dirs)
+        if name == "detail.h":
+            lookups.append(result)
+        return result
+
+    monkeypatch.setattr(scene_test_cache, "_resolve_include", record)
+    compile_chip_callable_spec(spec, "a2a3sim", "host_build_graph", cache_key)
+    assert lookups == [None]
+
+    clear_compile_cache()
+    detail = tmp_path / "detail.h"
+    detail.write_text("constexpr int VALUE = 1;\n")
+    compile_chip_callable_spec(spec, "a2a3sim", "host_build_graph", cache_key)
+    assert lookups == [None, detail]
+    assert _FakeKernelCompiler.incore_compiles == 4
