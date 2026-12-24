@@ -96,14 +96,6 @@ def _compile(runtime, platform="a2a3"):
     return compile_chip_callable_spec(spec, platform, runtime, f"framework-kernel-{platform}-{runtime}")
 
 
-def _default_call_config():
-    from simpler.task_interface import CallConfig  # noqa: PLC0415
-
-    config = CallConfig()
-    config.outer_calendar_hash = 0
-    return config
-
-
 def _frame_args(buffers, shape):
     from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType  # noqa: PLC0415
 
@@ -202,19 +194,16 @@ def run(runtime: str, device: int, bridge_path: Path, calls: int = 3, *, platfor
                 )
 
                 def submit(frame=frame):
-                    config = _default_call_config()
                     print("FRAMEWORK_CALLBACK_ENTER thread=" + str(threading.get_native_id()), flush=True)
                     if frame["index"] == 0:
                         try:
-                            frame["worker"].submit(frame["callable"], frame["args"], config, caller_stream=0)
+                            frame["worker"].submit(frame["callable"], frame["args"], caller_stream=0)
                         except ValueError:
                             refusals.append("zero caller stream")
                         else:
                             raise AssertionError("invalid caller stream was accepted")
                     runs.append(
-                        frame["worker"].submit(
-                            frame["callable"], frame["args"], config, caller_stream=frame["raw_stream"]
-                        )
+                        frame["worker"].submit(frame["callable"], frame["args"], caller_stream=frame["raw_stream"])
                     )
                     print("FRAMEWORK_CALLBACK_SUBMITTED", flush=True)
 

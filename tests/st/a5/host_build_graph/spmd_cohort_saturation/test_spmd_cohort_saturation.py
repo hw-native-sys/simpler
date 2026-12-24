@@ -146,7 +146,6 @@ def _run(worker, handle, cohort_count, output_prefix=None, oversubscribed_blocks
         args.add_scalar(BARRIER_WAIT_MS)
         args.add_scalar(oversubscribed_blocks)
         config = CallConfig()
-        config.outer_calendar_hash = (cohort_count << 16) ^ oversubscribed_blocks
         if output_prefix is not None:
             config.enable_chip_swimlane = 3
             config.output_prefix = str(output_prefix)

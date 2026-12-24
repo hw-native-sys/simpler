@@ -45,7 +45,7 @@ def _compile(runtime, platform, *, cache_only=False):
 def run(platform, runtime, device, module, mode):
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401
-    from main import _default_call_config, _load_bridge  # noqa: PLC0415
+    from main import _load_bridge  # noqa: PLC0415
     from simpler.buffer import Buffer  # noqa: PLC0415
     from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
@@ -63,9 +63,6 @@ def run(platform, runtime, device, module, mode):
     worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
     handle = worker.register(compiled)
     worker.init(borrowed_context_generation=1)
-    config = _default_call_config()
-    config.enable_dump_args = config.enable_chip_swimlane = config.enable_pmu = 0
-    config.enable_scope_stats = config.enable_dep_gen = False
     with torch.npu.stream(stream):
         tensors = tuple(torch.tensor([value], dtype=torch.int32, device="npu") for value in (1073741824, 77))
         args = TaskArgs()
@@ -82,7 +79,7 @@ def run(platform, runtime, device, module, mode):
         stream.synchronize()
         with torch.npu.graph(graph, stream=stream) if graph is not None else nullcontext():
             ticket = worker.prepare_submission(
-                handle, args, config, caller_stream=raw_stream, keepalive=(stream, *buffers, *tensors)
+                handle, args, caller_stream=raw_stream, keepalive=(stream, *buffers, *tensors)
             )
             if graph is not None:
                 ticket._native_submission._register_model_destroy_notice()

@@ -24,7 +24,6 @@ from simpler.worker import (
     _OFF_ENTRY_STATE,
     _TASK_ACCEPTED,
     _TASK_LAUNCHED,
-    _TASK_PROTOCOL_VERSION,
     _mailbox_load_i32,
     _mailbox_load_u64,
     _read_run_entry_identity,
@@ -113,20 +112,17 @@ def _pair_entries(worker, identities):
                 continue
             with mapping[offset : offset + MAILBOX_RUN_ENTRY_STRIDE] as entry:
                 identity = _read_run_entry_identity(entry)
-            expected = (
-                _TASK_PROTOCOL_VERSION,
-                *(
-                    wanted[key]
-                    for key in (
-                        "run_id",
-                        "pipeline_slot",
-                        "pipeline_generation",
-                        "endpoint_dispatch_id",
-                        "task_slot",
-                        "group_index",
-                        "group_size",
-                    )
-                ),
+            expected = tuple(
+                wanted[key]
+                for key in (
+                    "run_id",
+                    "pipeline_slot",
+                    "pipeline_generation",
+                    "endpoint_dispatch_id",
+                    "task_slot",
+                    "group_index",
+                    "group_size",
+                )
             )
             row = {
                 "identity": identity,

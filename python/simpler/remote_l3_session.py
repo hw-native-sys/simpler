@@ -114,7 +114,6 @@ from .remote_l3_protocol import (
     MAX_TENSORS,
     OPEN_ADOPTED,
     OPEN_NOT_ADOPTED,
-    PROTOCOL_VERSION,
     STAGE_CHUNK_BYTES,
     CallableKind,
     ChipCallableBlobLocation,
@@ -1701,7 +1700,6 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     hello = HelloPayload(
         session_id=session_id,
         worker_id=worker_id,
-        protocol_version=PROTOCOL_VERSION,
         comm_profile=str(manifest.get("comm_profile", GLOBAL_DOMAIN_PROFILE_SIM)),
         feature_flags=feature_flags,
         ready_state=ReadyState.READY,

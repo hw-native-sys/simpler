@@ -231,13 +231,13 @@ def _check_dump_contract(root):
 def run(runtime, device, bridge_path, root, *, platform="a2a3"):
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401 -- registers the framework backend
+    from simpler.task_interface import CallConfig  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
 
     root.mkdir(parents=True, exist_ok=False)
     poison = root / "poison"
     poison.mkdir()
-    helpers = _helpers()
-    bridge = helpers._load_bridge(bridge_path)
+    bridge = _helpers()._load_bridge(bridge_path)
     torch.npu.set_device(device)
     stream = torch.npu.Stream(device=device)
     worker = Worker(level=2, device_id=device, platform=platform, runtime=runtime)
@@ -259,7 +259,7 @@ def run(runtime, device, bridge_path, root, *, platform="a2a3"):
                     references.append(weakref.ref(tensor))
                 folder = root / str(index)
                 folder.mkdir()
-                config = helpers._default_call_config()
+                config = CallConfig()
                 config.enable_dump_args, config.output_prefix = level, str(folder)
                 frames.append(
                     dict(

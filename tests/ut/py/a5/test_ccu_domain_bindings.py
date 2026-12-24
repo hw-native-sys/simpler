@@ -21,7 +21,7 @@ import simpler.worker as worker_module
 from simpler.buffer import wrap_device_malloc
 from simpler.ccu import CcuRegistrationHandle, ChipCcuRunSet
 from simpler.orchestrator import Orchestrator, _callback_run
-from simpler.task_interface import ArgDirection, CallConfig, ChipCallable, CommDomainHandle, DataType, TaskArgs
+from simpler.task_interface import ArgDirection, ChipCallable, CommDomainHandle, DataType, TaskArgs
 from simpler.worker import CallableHandle, RunHandle, Worker, _RunResources
 
 
@@ -110,8 +110,6 @@ def test_ccu_buffers_and_binding_only_domain_published_after_validation(group, f
         other = domain(8, (0, 1))
         other._request_required = True
         bindings[1].append(registration(owner, other, worker_id=1))
-    cfg = CallConfig()
-    cfg.outer_calendar_hash = 0
     first = wrap_device_malloc(0x1000, 64, owner._owner_instance_id, 1, owner_worker_id=0)
     second = wrap_device_malloc(0x2000, 64, owner._owner_instance_id, 2, owner_worker_id=1)
     with owner._child_prov_lock:
@@ -130,9 +128,9 @@ def test_ccu_buffers_and_binding_only_domain_published_after_validation(group, f
     def submit():
         last = members[0] if failure == "wrong_target" else members[1]
         if group:
-            orch.submit_next_level_group(target, [members[0], last], cfg, workers=[0, 1], ccu_bindings=bindings)
+            orch.submit_next_level_group(target, [members[0], last], workers=[0, 1], ccu_bindings=bindings)
         else:
-            orch.submit_next_level(target, last, cfg, worker=1, ccu_bindings=bindings[1])
+            orch.submit_next_level(target, last, worker=1, ccu_bindings=bindings[1])
 
     dispatch = native.submit_next_level_group if group else native.submit_next_level
     with _callback_run(1, owner):
@@ -186,13 +184,11 @@ def test_missing_explicit_binding_is_not_guessed_from_scalars(group):
     orch = Orchestrator(None, owner)
     args = TaskArgs()
     args.add_scalar(7)
-    cfg = CallConfig()
-    cfg.outer_calendar_hash = 0
     with pytest.raises(ValueError, match="explicit ccu_bindings"):
         if group:
-            orch.submit_next_level_group(handle, [args], cfg, workers=[0])
+            orch.submit_next_level_group(handle, [args], workers=[0])
         else:
-            orch.submit_next_level(handle, args, cfg, worker=0)
+            orch.submit_next_level(handle, args, worker=0)
 
 
 def test_registration_cache_is_owned_by_domain_worker_and_definition():

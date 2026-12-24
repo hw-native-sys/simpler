@@ -26,6 +26,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
     CallConfig,
     DataType,
+    SpmdTaskArgs,
     TaskArgs,
     TensorArgType,
     _bind_host_log_session_directory,
@@ -105,12 +106,16 @@ def _graph_args(buffers, shape, blocks, invocation, prefix=None):
     args = TaskArgs()
     for buffer in buffers:
         args.add_tensor(buffer.tensor(shape, DataType.FLOAT32), TensorArgType.INOUT)
+    _add_controls(args, blocks, invocation, prefix)
+    return args
+
+
+def _add_controls(args, blocks, invocation, prefix):
     args.add_scalar(blocks)
     for item in (invocation, prefix):
         args.add_scalar(item.graph if item else 0)
         args.add_scalar(item.mark if item else 0)
         args.add_scalar(ctypes.c_uint64(item.bucket if item else 0))
-    return args
 
 
 def _run(
@@ -124,7 +129,7 @@ def _run(
     shape_blocks=False,
     tensor_elements=None,
     config=None,
-    outer_calendar_hash=None,
+    outer_blocks=None,
 ):
     sentinel = torch.full((_OUT_ELEMENTS,), -1.0, dtype=torch.float32)
     shape = (blocks * 64,) if shape_blocks else sentinel.shape
@@ -132,18 +137,14 @@ def _run(
         shape = (tensor_elements,)
     for buffer in buffers:
         worker.copy_to(buffer, sentinel)
-    args = _graph_args(buffers, shape, 0 if shape_blocks else blocks, invocation, prefix)
-    if config is None:
-        config = CallConfig()
-        config.outer_calendar_hash = (
-            (1 if prefix is not None else 0) if outer_calendar_hash is None else outer_calendar_hash
-        )
+    widths = (blocks, blocks if outer_blocks is None else outer_blocks)
+    args = _graph_args(buffers, shape, 0 if shape_blocks else widths[1], invocation, prefix)
     worker.run(handle, args, config=config)
     assert worker.scheduler_runtime_mode == 5
-    for buffer, item in zip(buffers, (invocation, prefix)):
+    for buffer, item, width in zip(buffers, (invocation, prefix), widths):
         result = torch.empty_like(sentinel)
         worker.copy_from(result, buffer)
-        torch.testing.assert_close(result, _expected_output(blocks, item), atol=0, rtol=0)
+        torch.testing.assert_close(result, _expected_output(width, item), atol=0, rtol=0)
 
 
 def _expect_events(log, kind, *actions):
@@ -448,7 +449,6 @@ def _exercise_retry_after_publish_failure(library, device_id, first_mode, layout
         entry = "aicpu_orchestration_entry_prefill_mixed" if layout == "mixed" else "aicpu_orchestration_entry"
         handle = worker.register(_build_callable("a5sim", entry=entry))
         cfg = CallConfig()
-        cfg.outer_calendar_hash = 17
         cfg.calendar_pgo_mode = first_mode
 
         def run(out, mark):
@@ -528,7 +528,6 @@ def test_all_pgo_modes_share_outer_and_graph_plans(
     def run(mode, mark):
         cfg = CallConfig()
         cfg.calendar_pgo_mode = mode
-        cfg.outer_calendar_hash = 0
         _run(
             worker,
             handle,
@@ -549,23 +548,39 @@ def test_all_pgo_modes_share_outer_and_graph_plans(
         assert _expect_events(log, "graph_bucket", "HIT") == (graph,)
 
 
-def test_all_modes_require_outer_hash_unless_caching_is_disabled(calendar_worker, st_platform):
+def test_all_modes_require_outer_hash_unless_caching_is_disabled(calendar_worker, st_platform, capfd, drain_host_log):
     worker, (out_a, out_b, prefix_out) = calendar_worker
-    target = _build_callable(st_platform)
+    target = _build_callable(st_platform, entry="aicpu_orchestration_entry_outer")
     pgo_handle = worker.register(target)
     opt_out_handle = worker.register(target, disable_pgo=True)
 
+    for bucket, out in ((0, out_a), ((1 << 64) - 1, out_b)):
+        _run(worker, pgo_handle, (out, prefix_out), _Invocation(mark=3, bucket=bucket))
+        assert _expect_events(drain_host_log(capfd), "outer", "MISS", "STORE") == (f"{bucket:016x}",) * 2
+
+    missing = _Invocation(mark=1, graph=0)
     for mode in ("default", "graph_only", "disabled"):
         cfg = CallConfig()
         cfg.calendar_pgo_mode = mode
-        with pytest.raises(ValueError, match="CallConfig.outer_calendar_hash must be set"):
-            _run(worker, pgo_handle, (out_a, prefix_out), _Invocation(mark=1), config=cfg)
-        _run(worker, opt_out_handle, (out_a, prefix_out), _Invocation(mark=2), config=cfg)
+        with pytest.raises(RuntimeError, match=r"prepare_native_run failed"):
+            _run(worker, pgo_handle, (out_a, prefix_out), missing, config=cfg)
+        log = drain_host_log(capfd)
+        assert "rt_set_outer_calendar_hash must be called" in log and not _EVENT.search(log), log
+        _run(worker, opt_out_handle, (out_a, prefix_out), missing, config=cfg)
+        _expect_static_calendar(drain_host_log(capfd))
 
-    for bucket, out in ((0, out_a), ((1 << 64) - 1, out_b)):
-        cfg = CallConfig()
-        cfg.outer_calendar_hash = bucket
-        _run(worker, pgo_handle, (out, prefix_out), _Invocation(mark=3, bucket=bucket), config=cfg)
+    _run(worker, pgo_handle, (out_b, prefix_out), _Invocation(mark=2))
+    assert _expect_events(drain_host_log(capfd), "outer", "HIT") == ("0" * 16,)
+
+
+@pytest.mark.parametrize("entry,reason", [("duplicate", "more than once"), ("nested", "inside a Graph")])
+def test_invalid_outer_hash_declaration_fails_bind(calendar_worker, st_platform, capfd, drain_host_log, entry, reason):
+    worker, (out, _, prefix_out) = calendar_worker
+    handle = worker.register(_build_callable(st_platform, entry=f"aicpu_orchestration_entry_{entry}"))
+    with pytest.raises(RuntimeError, match=r"prepare_native_run failed"):
+        _run(worker, handle, (out, prefix_out), _Invocation(mark=1))
+    log = drain_host_log(capfd)
+    assert f"rt_set_outer_calendar_hash called {reason}" in log and not _EVENT.search(log), log
 
 
 @pytest.mark.parametrize("mode", ["default", "graph_only", "disabled"])
@@ -574,7 +589,7 @@ def test_two_level_outer_and_graph_calendars_hit_independently_across_dynamic_ar
 ):
     worker, (out_a, out_b, outer_out) = calendar_worker
     handle = worker.register(_build_callable(st_platform, entry="aicpu_orchestration_entry_prefill_mixed"))
-    outer_a, outer_b = 0xA1, 0xB2
+    outer_a, outer_b = 2, 3
     sub_a, sub_b = 11, 22
 
     cfg = CallConfig()
@@ -590,14 +605,13 @@ def test_two_level_outer_and_graph_calendars_hit_independently_across_dynamic_ar
         (out_b, 6, 7, outer_a, sub_a, hit, hit),
         (out_a, 7, 1, outer_a, sub_b, hit, hit),
     ):
-        cfg.outer_calendar_hash = outer
         _run(
             worker,
             handle,
             (out, outer_out),
             _Invocation(mark=mark, bucket=sub),
             prefix=_Invocation(mark=prefix_mark, graph=_OTHER_GRAPH),
-            blocks=2,
+            outer_blocks=outer,
             config=cfg,
         )
         log = drain_host_log(capfd)
@@ -616,32 +630,30 @@ def test_calendar_dfx_validates_outer_structure_and_rejects_cross_mode_hit(
 ):
     caplog.set_level(logging.INFO, logger="simpler")
     monkeypatch.delenv("SIMPLER_HBG_CALENDAR_DFX_ENABLE", raising=False)
-    target = _build_callable(st_platform)
+    target = _build_callable(st_platform, "aicpu_orchestration_entry_dfx")
     with _calendar_worker(st_platform, st_device_ids[0]) as (worker, (out_a, out_b, prefix_out)):
         handle = worker.register(target)
         # Populate the outer bucket while DFX is disabled.
         cfg = CallConfig()
         cfg.calendar_pgo_mode = first_mode
-        cfg.outer_calendar_hash = 301
-        _run(worker, handle, (out_a, prefix_out), _Invocation(mark=1, bucket=11), config=cfg)
+        _run(worker, handle, (out_a, prefix_out), _Invocation(mark=1, bucket=11, graph=301), config=cfg)
         _ = drain_host_log(capfd)
 
         # Turning on DFX rejects hits on entries without a reference.
         monkeypatch.setenv("SIMPLER_HBG_CALENDAR_DFX_ENABLE", "1")
         with pytest.raises(RuntimeError, match=r"prepare_native_run failed"):
-            _run(worker, handle, (out_a, prefix_out), _Invocation(mark=2, bucket=11), outer_calendar_hash=301)
+            _run(worker, handle, (out_a, prefix_out), _Invocation(mark=2, bucket=11, graph=301))
         cross_log = drain_host_log(capfd)
         assert "without DFX reference structure" in cross_log, cross_log
 
         # Both static and trained entries must retain their references across mode and bucket changes.
-        cfg.outer_calendar_hash = 302
-        _run(worker, handle, (out_a, prefix_out), _Invocation(mark=1, bucket=21), config=cfg)
+        _run(worker, handle, (out_a, prefix_out), _Invocation(mark=1, bucket=21, graph=302), config=cfg)
         _ = drain_host_log(capfd)
-        _run(worker, handle, (out_b, prefix_out), _Invocation(mark=2, bucket=21), outer_calendar_hash=302)
+        _run(worker, handle, (out_b, prefix_out), _Invocation(mark=2, bucket=21, graph=302))
         log = drain_host_log(capfd)
         _expect_events(log, "outer", "HIT")
         _expect_events(log, "graph_bucket", "HIT")
-        _run(worker, handle, (out_b, prefix_out), _Invocation(mark=2, bucket=22), outer_calendar_hash=302)
+        _run(worker, handle, (out_b, prefix_out), _Invocation(mark=2, bucket=22, graph=302))
         _ = drain_host_log(capfd)
 
         with pytest.raises(RuntimeError, match=r"prepare_native_run failed"):
@@ -649,64 +661,130 @@ def test_calendar_dfx_validates_outer_structure_and_rejects_cross_mode_hit(
                 worker,
                 handle,
                 (out_a, prefix_out),
-                _Invocation(mark=3, bucket=21),
+                _Invocation(mark=3, bucket=21, graph=302),
                 prefix=_Invocation(mark=4, graph=_OTHER_GRAPH, bucket=23),
-                outer_calendar_hash=302,
             )
         mismatch_log = drain_host_log(capfd)
         assert "scope=outer outer_calendar_hash=000000000000012e structure mismatch" in mismatch_log, mismatch_log
 
 
+def _group_args(buffers, shape, widths, invocation, spmd):
+    if not spmd:
+        return [_graph_args(pair, shape, blocks, invocation) for pair, blocks in zip(buffers, widths)]
+    template = SpmdTaskArgs()
+    for tensors in zip(*buffers):
+        template.add_tensor([buf.tensor(shape, DataType.FLOAT32) for buf in tensors], TensorArgType.INOUT)
+    _add_controls(template, list(widths), invocation, None)
+    return template
+
+
 @pytest.mark.device_count(2)
 @pytest.mark.parametrize("mode", ["default", "disabled"])
-def test_local_group_plans_calendars_independently(st_platform, st_device_ids, caplog, mode):
+@pytest.mark.parametrize("spmd", [False, True], ids=["list", "spmd"])
+def test_local_group_plans_calendars_independently(st_platform, st_device_ids, caplog, mode, spmd):
     caplog.set_level(logging.INFO, logger="simpler")
     log_dir = Path(_bind_host_log_session_directory())
     worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids)
+    workers = [1, 0]
     try:
         handle = worker.register(_build_callable(st_platform, "aicpu_orchestration_entry_group"))
         worker.init()
-        logs = [log_dir / f"host.{pid}.log" for pid in worker._chip_pids]  # noqa: SLF001
-        assert len(logs) == 2
+        logs = [log_dir / f"host.{worker._chip_pids[i]}.log" for i in workers]  # noqa: SLF001
         offsets = [file.stat().st_size if file.exists() else 0 for file in logs]
         host = worker.create_buffer(_OUT_ELEMENTS * 4)
-        buffers = [[worker.device_memory(worker_id=i).malloc(host.nbytes) for _ in range(2)] for i in range(2)]
+        buffers = [[worker.device_memory(worker_id=i).malloc(host.nbytes) for _ in range(2)] for i in workers]
         sentinel = _expected_output(2, None)
         cfg = CallConfig()
-        cfg.outer_calendar_hash = 0
         cfg.calendar_pgo_mode = mode
 
         def submit(orch, _args, _config):
             if warmup:
-                orch.submit_next_level(handle, frames[0], cfg, worker=0)
+                orch.submit_next_level(handle, frames, cfg, worker=workers[0])
             else:
-                orch.submit_next_level_group(handle, frames, cfg, workers=[0, 1])
+                orch.submit_next_level_group(handle, frames, cfg, workers=workers)
 
         with host.host_view() as view:
             submit_entry = worker.register(submit, kind="orch")
-            for mark in range(1, 6):
+            for mark, widths in enumerate(((2, 3), (2, 3), (2, 4), (2, 3), (2, 3)), start=1):
                 warmup = mark == 1
                 invocation = _Invocation(mark=mark)
-                frames = [_graph_args(pair, sentinel.shape, 2, invocation) for pair in buffers]
+                frames = (
+                    _graph_args(buffers[0], sentinel.shape, widths[0], invocation)
+                    if warmup
+                    else _group_args(buffers, sentinel.shape, widths, invocation, spmd)
+                )
                 ctypes.memmove(host.base, sentinel.data_ptr(), host.nbytes)
                 for pair in buffers:
                     for buf in pair:
                         worker.copy_to(buf, host)
-                worker.submit(submit_entry).wait(timeout=30)
+                completions = []
+                worker.submit(submit_entry, completion_callback=completions.append).wait(timeout=30)
+                assert completions == [None]
                 for rank, pair in enumerate(buffers):
-                    expected = sentinel if warmup and rank == 1 else _expected_output(2, invocation)
+                    expected = sentinel if warmup and rank == 1 else _expected_output(widths[rank], invocation)
                     for buf in pair:
                         worker.copy_from(host, buf)
                         actual = torch.frombuffer(bytearray(view), dtype=torch.float32)
                         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     finally:
         worker.close()
+
+    cold = ["MISS", "STORE"] if mode == "default" else ["MISS"]
     for rank, (path, offset) in enumerate(zip(logs, offsets)):
         log = path.read_bytes()[offset:].decode()
-        # The first group dispatch hits on rank 0 while both buckets are cold on rank 1.
-        cold = ["MISS", "STORE"] if mode == "default" else ["MISS"]
-        hits = 4 if rank == 0 else 3
-        assert log.count("A5 calendar: ranges=") == hits + 1, log
-        for kind in ("outer", "graph_bucket"):
-            keys = _expect_events(log, kind, *cold, *(["HIT"] * hits))
-            assert len(set(keys)) == 1, log
+        assert log.count("A5 calendar: ranges=") == (5 if rank == 0 else 4), log
+        # Rank 0 reuses its warmup plan. Rank 1 changes width then returns to its first plan.
+        actions = [*cold, *(["HIT"] * 4)] if rank == 0 else [*cold, *cold, "HIT", "HIT"]
+        outer = _expect_events(log, "outer", *actions)
+        widths = [2] * len(actions) if rank == 0 else [3] * len(cold) + [4] * len(cold) + [3, 3]
+        assert outer == tuple(f"{width:016x}" for width in widths)
+        graph = _expect_events(log, "graph_bucket", *actions)
+        assert len(set(graph)) == rank + 1 and graph[-1] == graph[-2] == graph[0]
+
+
+@pytest.mark.platforms(["a5sim"])
+@pytest.mark.device_count(2)
+def test_group_with_missing_outer_hash_reports_one_failure_and_recovers(st_platform, st_device_ids):
+    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids)
+    try:
+        handle = worker.register(_build_callable(st_platform, "aicpu_orchestration_entry_outer"))
+        worker.init()
+        host = worker.create_buffer(_OUT_ELEMENTS * 4)
+        buffers = [[worker.device_memory(worker_id=i).malloc(host.nbytes) for _ in range(2)] for i in (1, 0)]
+        sentinel = _expected_output(2, None)
+        ctypes.memmove(host.base, sentinel.data_ptr(), host.nbytes)
+        for pair in buffers:
+            for buf in pair:
+                worker.copy_to(buf, host)
+
+        def check_outputs(invocations):
+            with host.host_view() as view:
+                for pair, invocation in zip(buffers, invocations):
+                    # The outer entry only writes the first tensor on each rank.
+                    for buf, expected in zip(pair, (_expected_output(2, invocation), sentinel)):
+                        worker.copy_from(host, buf)
+                        actual = torch.frombuffer(bytearray(view), dtype=torch.float32)
+                        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+        def submit(orch, _args, config):
+            orch.submit_next_level_group(handle, frames, config, workers=[1, 0])
+
+        submit_entry = worker.register(submit, kind="orch")
+        first = _Invocation(mark=1)
+        frames = [
+            _graph_args(buffers[0], sentinel.shape, 2, first),
+            _graph_args(buffers[1], sentinel.shape, 2, _Invocation(mark=2, graph=0)),
+        ]
+        completions = []
+        with pytest.raises(RuntimeError, match="prepare_native_run failed"):
+            worker.submit(submit_entry, completion_callback=completions.append).wait(timeout=30)
+        assert len(completions) == 1 and completions[0] is not None
+        check_outputs((None, None))
+
+        second = _Invocation(mark=2)
+        frames[1] = _graph_args(buffers[1], sentinel.shape, 2, second)
+        worker.submit(submit_entry, completion_callback=completions.append).wait(timeout=30)
+        assert len(completions) == 2 and completions[1] is None
+        check_outputs((first, second))
+    finally:
+        worker.close()

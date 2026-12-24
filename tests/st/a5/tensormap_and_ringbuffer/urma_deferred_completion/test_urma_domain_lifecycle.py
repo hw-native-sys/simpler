@@ -91,9 +91,6 @@ def exercise_retained_domains(platform, device_ids, bc_members, scene):
         values = tuple(sequence * 10 + worker_id for worker_id in members[name])
 
         def launch(orch, _args, cfg):
-            if scene._st_runtime == "host_build_graph":
-                # PUT mode adds a task before GET, so the two modes need separate calendars.
-                cfg.outer_calendar_hash = mode
             assert orch.get_domain(name) is domain
             for rank, value in enumerate(values):
                 orch.copy_to_domain(domain, rank, _payload(value), buffer="input_window")

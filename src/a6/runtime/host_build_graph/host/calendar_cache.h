@@ -325,7 +325,7 @@ inline bool outer_graph_slots_match(
     return idx == expected.size();
 }
 
-// Top-level outer calendar plan owned by one CallConfig.outer_calendar_hash bucket.
+// Top-level outer calendar plan owned by one outer_calendar_hash bucket.
 // Captures the complete outer phase skeleton (including fixed Graph invocation slots
 // and cross-phase ordinary task membership) plus immutable CalendarPlans for every
 // surviving ordinary phase.
@@ -505,7 +505,7 @@ struct CalendarCache {
     PhaseTemplatePool phase_templates;
     uint64_t next_training_token{1};
 
-    // Level 1: Top-level orchestration scope keyed solely by CallConfig.outer_calendar_hash.
+    // Level 1: Top-level orchestration scope keyed solely by outer_calendar_hash.
     BoundedLruMap<uint64_t, OuterCalendarEntry> outer_calendars{DEFAULT_MAX_OUTER};
     std::unordered_map<uint64_t, OuterTrainingSeed> outer_training;
 
@@ -991,7 +991,7 @@ struct GraphCalendarTraining {
     }
 };
 
-// Background training state for one CallConfig.outer_calendar_hash bucket across all ordinary phases.
+// Background training state for one outer_calendar_hash bucket across all ordinary phases.
 struct OuterCalendarTraining {
     std::shared_ptr<CalendarCache> cache;
     uint64_t outer_hash{0};

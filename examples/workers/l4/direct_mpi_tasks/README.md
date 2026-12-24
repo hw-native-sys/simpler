@@ -55,7 +55,7 @@ python -m "$example" --binary a5.bin --nested --controller "$LOCAL_IP" \
 
 The standalone L3 alternates targeted and group submissions on multiple
 devices. It disables Calendar PGO for diagnostics. Nested workers use the
-default policy and pass `outer_calendar_hash = 0` for this fixed graph.
+default policy. The fixed C++ orchestration calls `rt_set_outer_calendar_hash(0)`.
 Each L3 reads the chip handle from `args.handle(0)` and forwards the inputs, output
 and Host control tensor. Every round checks all 4096 FP32 results against
 `2 * input + control + 4`.

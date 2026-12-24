@@ -69,10 +69,12 @@ def test_hbg_callable_owns_all_frozen_sources():
     assert hbg._st_runtime == "host_build_graph"
 
 
-def test_orchestration_only_adapts_tensor_namespace_and_launch_api():
+def test_orchestration_only_adapts_tensor_launch_and_calendar_api():
     source = workload.SOURCE.read_text()
     assert source.count(".launch_spec.set_block_num(") == 30
-    original = source.replace("simpler::hbg::Tensor", "Tensor")
+    declaration = "    rt_set_outer_calendar_hash(orch_args.tensor(0).ref().shapes[0]);\n"
+    assert source.count(declaration) == 1
+    original = source.replace(declaration, "").replace("simpler::hbg::Tensor", "Tensor")
     original = original.replace(".launch_spec.set_block_num(", ".launch_spec.set_core_num(")
     assert hashlib.sha256(original.encode()).hexdigest() == workload.fixture.manifest()["source_orchestration_sha256"]
 

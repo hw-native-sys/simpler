@@ -93,6 +93,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const int32_t capacity = mask == 2 ? rt_available_aiv_count() : rt_available_cluster_count();
     const int32_t blocks = mode == 1 ? capacity + 1 : mode == 2 ? capacity : 1;
     const ShapeConfig config{mask, blocks, mode, static_cast<int32_t>(args.scalar<int64_t>(3))};
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(config.hash(), instances));
     const auto &out = args.tensor(0).ref();
     const uint32_t shape[]{64};
     for (int32_t instance = 0; instance < (instances ? instances : 1); ++instance) {

@@ -517,8 +517,10 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
     child = group.children[0]
     args = args_for(group.native)
     group.parent.acquire(1, args, 0)
-    key = (3, 1, 0, 1, 1, 0, 0, 1)
-    peer_key = (3, 1, 1, 1, 2, 0, 0, 1)
+    key = worker_module._RunEntryIdentity(
+        run_id=1, slot_id=0, generation=1, dispatch_id=1, task_slot=0, group_index=0, group_size=1
+    )
+    peer_key = key._replace(slot_id=1, dispatch_id=2)
     if outcome == "allocation-refused":
         child.acquire(peer_key, args)
     staged = SimpleNamespace(

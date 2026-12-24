@@ -234,6 +234,9 @@ static inline void rt_orchestration_done() {
     rt->ops->orchestration_done(rt);
 }
 
+// Shared orchestration sources can declare a bucket. This runtime has no outer Calendar.
+static inline void rt_set_outer_calendar_hash(uint64_t) {}
+
 /** This-run MIX cluster (= AIC) count. Do not hardcode 24/36; MIX cohorts use this. */
 static inline int32_t rt_available_cluster_count() {
     RuntimeContext *rt = current_runtime();

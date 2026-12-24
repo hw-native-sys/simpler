@@ -1412,7 +1412,6 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     entry->enqueue_before_success = 0;
     entry->preparation_disposition = static_cast<int32_t>(MailboxPreparationDisposition::NONE);
     std::memset(entry->error_text, 0, MAILBOX_ERROR_MSG_SIZE);
-    entry->protocol = MAILBOX_TASK_PROTOCOL_VERSION;
     entry->run_id = state.run_id;
     entry->slot_id = slot_id;
     entry->generation = state.pipeline_lease.generation;
@@ -1458,6 +1457,12 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     record.slot_id = slot_id;
     record.generation = state.pipeline_lease.generation;
     record.group_size = group_size;
+    if (group_size > 1 && state.pending_host_prepares.load(std::memory_order_acquire) != 0) {
+        record.pending_group_prepares = &state.pending_host_prepares;
+        // A direct dispatch already has permission from the scheduler. Its
+        // child must still stage and wait for the other members of this group.
+        record.activation_requested = !dispatch.prepare_only && !dispatch.active_prepare;
+    }
     record.request_frame = frame_index;
     record.request_frame_generation = frame_generation;
     record.entry_generation = entry_generation;
@@ -1470,7 +1475,8 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     const MailboxState initial_state =
         dispatch.prepare_only ?
             MailboxState::PREPARE_READY :
-            (dispatch.active_prepare ? MailboxState::ACTIVE_PREPARE_READY : MailboxState::TASK_READY);
+            (dispatch.active_prepare || record.pending_group_prepares ? MailboxState::ACTIVE_PREPARE_READY :
+                                                                        MailboxState::TASK_READY);
     write_mailbox_state(initial_state, frame);
 }
 
@@ -1479,9 +1485,8 @@ bool LocalMailboxEndpoint::entry_identity_matches(const EntryRecord &record, con
     // occupant of the same entry, so a mismatch there makes every other field
     // irrelevant rather than merely inconsistent.
     if (load_entry_u64(&entry->entry_generation) != record.entry_generation) return false;
-    return entry->protocol == MAILBOX_TASK_PROTOCOL_VERSION && entry->run_id == record.run_id &&
-           entry->slot_id == record.slot_id && entry->generation == record.generation &&
-           entry->dispatch_id == record.dispatch.dispatch_id &&
+    return entry->run_id == record.run_id && entry->slot_id == record.slot_id &&
+           entry->generation == record.generation && entry->dispatch_id == record.dispatch.dispatch_id &&
            entry->task_slot == static_cast<uint64_t>(record.dispatch.task_slot) &&
            entry->group_index == static_cast<uint64_t>(record.dispatch.group_index) &&
            entry->group_size == record.group_size;
@@ -1491,6 +1496,17 @@ bool LocalMailboxEndpoint::try_publish_activation(EntryRecord &record, MailboxRu
     if (!record.activation_requested || record.activation_published) return record.activation_published;
     if (!entry_identity_matches(record, entry)) {
         poison_progress("stale staged run-state entry identity before activation");
+        return false;
+    }
+    // Peer cancellation must wake the child to abandon its prepared run even
+    // though the failed peer will never report a native preparation.
+    if (record.pending_group_prepares && record.pending_group_prepares->load(std::memory_order_acquire) != 0 &&
+        !load_entry_i32(&entry->peer_cancel_requested)) {
+        // A staged FIFO successor may still need authorization to bind at
+        // the front. Grant preparation only, keeping device execution blocked.
+        if (record.reported_disposition == MailboxPreparationDisposition::VALIDATED_ONLY &&
+            !load_entry_i32(&entry->prepare_ordered))
+            store_entry_i32(&entry->prepare_ordered, 1);
         return false;
     }
     // The progress lock serializes ACTIVATE with CANCEL_STAGED. A failed
@@ -1729,10 +1745,6 @@ bool LocalMailboxEndpoint::poll_progress(WorkerEndpointProgress &progress) {
                 );
                 continue;
             }
-            if (record.activation_requested) {
-                (void)try_publish_activation(record, entry);
-                if (endpoint_poisoned_) break;
-            }
             const auto disposition =
                 static_cast<MailboxPreparationDisposition>(load_entry_i32(&entry->preparation_disposition));
             if (disposition != MailboxPreparationDisposition::VALIDATED_ONLY &&
@@ -1744,16 +1756,25 @@ bool LocalMailboxEndpoint::poll_progress(WorkerEndpointProgress &progress) {
             // prepared natively: a run staged behind a predecessor that had not launched yet is
             // validated-only at that instant and holds native preparation only after the
             // predecessor reaches the device. The child publishes that promotion by writing this
-            // word alone — never the state word, which only this endpoint's exchange above moves
+            // word alone — never the state word, which only this endpoint's exchange below moves
             // out of FRAME_STAGED — so reporting the change is what keeps the run from waiting for
             // ordinary promotion instead of the authorization it has earned. Only ever a
             // promotion: the reverse direction would be a stale read, and is refused.
             const bool promoted = record.staged_reported &&
                                   record.reported_disposition == MailboxPreparationDisposition::VALIDATED_ONLY &&
                                   disposition == MailboxPreparationDisposition::NATIVE_PREPARED;
-            if (!record.staged_reported || promoted) {
+            const bool report = !record.staged_reported || promoted;
+            if (report) {
                 record.staged_reported = true;
                 record.reported_disposition = disposition;
+                if (record.pending_group_prepares && disposition == MailboxPreparationDisposition::NATIVE_PREPARED)
+                    record.pending_group_prepares->fetch_sub(1, std::memory_order_acq_rel);
+            }
+            if (record.activation_requested) {
+                (void)try_publish_activation(record, entry);
+                if (endpoint_poisoned_) break;
+            }
+            if (report) {
                 progress.kind = WorkerProgressKind::FRAME_STAGED;
                 progress.dispatch = record.dispatch;
                 progress.preparation_disposition = disposition;
@@ -1895,6 +1916,8 @@ bool LocalMailboxEndpoint::authorize_held_enqueue(RunId run_id) {
             poison_progress("stale run-state entry identity before held enqueue authorization");
             return false;
         }
+        if (record.pending_group_prepares && record.pending_group_prepares->load(std::memory_order_acquire) != 0)
+            continue;
         const auto state = static_cast<MailboxState>(load_entry_i32(&entry->state));
         if (state == MailboxState::TASK_DONE || state == MailboxState::TASK_FAILED ||
             state == MailboxState::CANCEL_STAGED || load_entry_i32(&entry->peer_cancel_requested) != 0)

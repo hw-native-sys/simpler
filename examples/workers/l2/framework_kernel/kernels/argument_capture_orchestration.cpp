@@ -17,6 +17,7 @@ __attribute__((visibility("default"))) OrchestrationConfig framework_argument_ca
 }
 
 __attribute__((visibility("default"))) void framework_argument_capture(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     const auto &a = args.tensor(0).ref();
     const auto &b = args.tensor(1).ref();
     const auto &out = args.tensor(2).ref();

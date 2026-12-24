@@ -310,6 +310,14 @@ it could prepare a native run. An entry marked `NATIVE_PREPARED` may
 receive early activation if the orchestrator authorizes its entire FIFO
 prefix. A validated-only entry waits for ordinary head activation.
 
+A local multi-chip group stages even on direct dispatch. Each chip
+can run Host orchestration as soon as its request arrives. The parent
+counts each member once when it reports `NATIVE_PREPARED` and keeps
+activation and held enqueue blocked until the whole group is prepared.
+If a member fails to bind, peer cancellation wakes prepared children
+to abandon their runs. This check is independent of run-wide cohort
+scheduling and also applies when a SubWorker is busy.
+
 The parent retains activation requests until the matching entry is
 staged. It uses a generation-checked compare/exchange to publish
 `ACTIVATE`. The child processes dispatch identities in order. It can
@@ -328,7 +336,7 @@ The default unbounded control wait follows child liveness through this
 deferral. A finite timeout includes the deferral interval and poisons the
 endpoint if it expires with completion uncertain.
 
-Each run-state entry holds the protocol version and the dispatch identity
+Each run-state entry holds the dispatch identity
 `{run_id, slot_id, generation, dispatch_id, task_slot, group_index, group_size}`.
 Parent and child recheck that identity at staging, activation, acceptance,
 and completion. A stale identity, invalid state, unresolved control timeout,
@@ -361,10 +369,10 @@ The child inherits the parent's full address space at fork time, so:
 
 ### 3.4 Frame layout
 
-The local mailbox uses task protocol **v13**. Parent and child must agree
-on the protocol for every request. Offsets are relative to the selected
-frame. The parent writes a byte length at offset 8 in a request frame and
-a sub-command at that offset in the separate base control frame.
+The parent and forked children share one Simpler build. Offsets are
+relative to the selected frame. The parent writes a byte length at offset 8
+in a request frame and a sub-command at that offset in the separate base
+control frame.
 
 | Field | Explicit request | Shared CHIP template request | Base control frame |
 | ----- | ---------------- | ---------------------------- | ------------------ |
@@ -382,9 +390,9 @@ The base frame also carries the 40-byte `SimplerTeardownReport` at
 NUL-terminated error message at the tail.
 
 The run-state entry holds four 32-bit status words, the entry generation
-and the frame consumption acknowledgement. Its eight identity words start
-at byte 32 and include the task protocol, `group_index` and `group_size`.
-Error text starts at byte 96, followed by capacity and progress fields.
+and the frame consumption acknowledgement. Its seven 64-bit identity
+fields start at byte 32 with `run_id` and end with `group_size`.
+Error text starts at byte 88, followed by capacity and progress fields.
 For a shared template, L2 checks that the declared length fits in the
 mapping, which may be rounded up to a page. It decodes exactly the declared
 bytes and checks the template's member count against `group_size`. It selects only the
@@ -496,8 +504,8 @@ each route's health, including idle sessions. During normal shutdown, the
 controller sends `SHUTDOWN` and drains each rank's exact echo before
 closing the hub. Executors stop and join their heartbeat sender before sending
 that echo, so the controller consumes every preceding heartbeat before MPI
-finalization. Every rank in the launcher world must use the same runtime
-protocol revision. See the
+finalization. Every rank in the launcher world must use the same Simpler
+release. See the
 [direct MPI example](../examples/workers/l4/vector_add_mpi_direct_l3/README.md)
 for launcher ownership, failure handling, and polling costs.
 

@@ -170,8 +170,6 @@ def _nested(worker, chip, options, stack, targets, placements, hosts):
     ]
 
     def dispatch(orch, _args, config):
-        config.outer_calendar_hash = 0  # All inputs use the same graph layout.
-
         def compute_one(turn, i, timeout=25):
             instance, rank = placements[i]
             address = int.from_bytes(socket.inet_aton(hosts[instance]), "big")

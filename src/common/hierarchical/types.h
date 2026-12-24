@@ -526,7 +526,9 @@ struct TaskSlotState {
     std::vector<GroupMemberState> group_member_states;
     std::vector<EndpointOutcome> group_member_outcomes;
     std::atomic<int32_t> group_terminal_count{0};
-    int32_t pending_host_prepares{0};
+    // Local chip endpoints report preparation under separate progress locks.
+    // The group slot outlives every member's terminal event.
+    std::atomic<int32_t> pending_host_prepares{0};
     size_t retained_stage_bytes{0};
     std::atomic<bool> group_failed{false};
     int32_t group_first_failure_index{-1};

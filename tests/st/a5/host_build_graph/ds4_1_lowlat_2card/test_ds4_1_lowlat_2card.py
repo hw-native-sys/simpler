@@ -305,7 +305,6 @@ def run(worker, handle, devices, options, output, models):
             for value in (len(table), context, rank):
                 args.add_scalar(int(value))
             cfg = CallConfig()
-            cfg.outer_calendar_hash = 0
             cfg.enable_chip_swimlane = options["enable_chip_swimlane"]
             cfg.enable_dep_gen = options["enable_dep_gen"]
             if output is not None:

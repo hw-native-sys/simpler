@@ -275,6 +275,7 @@ struct OrchContext {
     HostTensorAccessor *tensor_access;
     bool retain_graph_config_id{false};
     uint64_t callable_content_hash{0};
+    std::optional<uint64_t> *outer_calendar_hash{nullptr};
     simpler::hbg::CalendarCostProfile *calendar_costs{nullptr};
 };
 

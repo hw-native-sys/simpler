@@ -36,6 +36,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 constexpr int64_t SPMD_COHORT_MAX_BLOCKS = 160;
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     const int32_t aivs = rt_available_aiv_count();
     if (aivs < 1) {
         rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "topology reports %d AIV cores", aivs);

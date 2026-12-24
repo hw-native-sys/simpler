@@ -910,7 +910,15 @@ Scheduler::dispatch_next_level_group(const std::optional<RunId> &run_snapshot, b
             reset_group_state_locked(s, GroupMemberState::RUNNING);
             // Hold even an inline peer until all members have staged their inputs.
             if (bytes) staged_bytes_.fetch_add(bytes);
-            if (!prepare_only && s.remote_sidecar_for(0).prepare_host) s.pending_host_prepares = group_size;
+            // Chip orchestration can still reject a member during native preparation.
+            // Keep this group barrier independent of the optional run-wide cohort:
+            // a busy SubWorker can release that cohort before all chips have bound.
+            const bool local_chips = group_size > 1 && std::all_of(workers.begin(), workers.end(), [](auto *worker) {
+                                         return worker->caps().kind == WorkerEndpointKind::LOCAL_MAILBOX &&
+                                                worker->caps().supports_cohort_prepare;
+                                     });
+            if (local_chips || (!prepare_only && s.remote_sidecar_for(0).prepare_host))
+                s.pending_host_prepares = group_size;
         }
         bool cohort_group = !prepare_only && group_size >= 2;
         for (int32_t i = 0; i < group_size && cohort_group; ++i) {

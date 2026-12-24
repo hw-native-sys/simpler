@@ -48,6 +48,9 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const int32_t transfer_blocks = fixed_senders ? rt_available_aiv_count() : static_cast<int32_t>(slots);
     TaskId previous = TaskId::invalid();
     const uint32_t phases = waves + (put ? 1 : 0);
+    rt_set_outer_calendar_hash(
+        (uint64_t{phases} << 32) | (uint64_t{slots} << 16) | static_cast<uint16_t>(transfer_blocks)
+    );
     for (uint32_t wave = 0; wave < phases; ++wave) {
         SIMPLER_SCOPE_GUARD();
         const bool readback = wave == waves;

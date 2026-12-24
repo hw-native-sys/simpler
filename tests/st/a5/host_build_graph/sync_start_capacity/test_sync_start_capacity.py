@@ -124,7 +124,6 @@ def test_single_block_sync_request_preserves_execution(st_platform, st_device_id
             prefix = artifacts / f"round{iteration}_sync{sync_mode}"
             prefix.mkdir()
             config = CallConfig()
-            config.outer_calendar_hash = sync_mode
             config.enable_chip_swimlane = 4
             config.output_prefix = str(prefix)
             before = worker.scheduler_mode_publish_count
@@ -157,9 +156,7 @@ def test_sync_start_excess_capacity_is_refused(st_platform, st_device_ids, mask,
             buffers.append(memory.malloc(value.nbytes))
         args = _make_args(worker, buffers, values, blocks, mask, 1)
         with pytest.raises(RuntimeError, match=r"prepare_native_run failed with code -7\b"):
-            cfg = CallConfig()
-            cfg.outer_calendar_hash = blocks
-            worker.run(handle, args, cfg)
+            worker.run(handle, args)
         log = drain_host_log(capfd)
         assert "REQUIRE_SYNC_START_INVALID" in log, log
     finally:

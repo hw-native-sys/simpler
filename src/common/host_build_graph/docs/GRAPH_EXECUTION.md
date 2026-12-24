@@ -173,7 +173,8 @@ look up the same two Calendar scopes per registered Callable. On a miss,
 `"disabled"` trains neither. Each untrained scope caches its static plan
 immediately. Switching modes reuses cached plans without retraining.
 
-1. **Top-level outer scope (`CallConfig::outer_calendar_hash`)** is required
+1. **Top-level outer scope** requires one call to
+   `rt_set_outer_calendar_hash(uint64_t)` in the outer orchestration
    unless the Worker or Callable sets `disable_pgo=True` to bypass both
    caches. It keys the outer phase skeleton (including fixed Graph invocation
    slots and cross-phase ordinary placement) and ordinary-phase `CalendarPlan`s.

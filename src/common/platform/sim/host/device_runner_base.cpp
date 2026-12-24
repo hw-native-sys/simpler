@@ -915,13 +915,6 @@ int SimDeviceRunnerBase::unregister_callable(int32_t callable_id) {
 
 bool SimDeviceRunnerBase::has_callable(int32_t callable_id) const { return callables_.count(callable_id) != 0; }
 
-bool SimDeviceRunnerBase::is_calendar_pgo_disabled(int32_t callable_id) const {
-    if (calendar_pgo_disabled_) return true;
-    const std::lock_guard<std::mutex> lock(callable_registration_mu_);
-    auto it = callables_.find(callable_id);
-    return it == callables_.end() || it->second.calendar_pgo_disabled;
-}
-
 std::shared_ptr<void> SimDeviceRunnerBase::acquire_callable_host_state(
     int32_t callable_id, CallableHostStateKind kind, HostCallableStateFactory factory
 ) {

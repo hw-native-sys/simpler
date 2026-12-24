@@ -71,6 +71,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     int total_add_tasks = batch * N;
     int num_matmul_groups = total_matmul_tasks / matmul_batch;
     int num_add_groups = total_add_tasks / add_batch;
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(num_matmul_groups, num_add_groups));
 
     int total_matmul = 0;
     int total_add = 0;

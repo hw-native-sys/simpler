@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup.scene_test import compile_chip_callable_spec
@@ -62,18 +62,16 @@ def test_overwide_cohort_rejection_leaves_ordinary_run_usable(st_platform, st_de
             args.add_tensor(buffer.tensor(shapes=tuple(host.shape), dtype=DataType.FLOAT32), TensorArgType.INOUT)
             args.add_scalar(blocks)
             args.add_scalar(int(sync))
-            cfg = CallConfig()
-            cfg.outer_calendar_hash = int(sync)
             if sync:
                 with pytest.raises(RuntimeError):
-                    worker.run(handle, args, cfg)
+                    worker.run(handle, args)
                 log = drain_host_log(capfd)
                 assert "REQUIRE_SYNC_START_INVALID" in log
                 assert "require_sync_start block_num=64" in log
                 worker.copy_from(host, buffer)
                 assert torch.equal(host, torch.full_like(host, -1))
             else:
-                worker.run(handle, args, cfg)
+                worker.run(handle, args)
                 assert worker.scheduler_runtime_mode == 5
                 worker.copy_from(host, buffer)
                 expected = torch.full_like(host, -1)

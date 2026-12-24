@@ -956,7 +956,7 @@ struct GraphCalendarTraining {
     }
 };
 
-// Background training state for one CallConfig.outer_calendar_hash bucket across all ordinary phases.
+// Background training state for one outer_calendar_hash bucket across all ordinary phases.
 struct OuterCalendarTraining {
     CalendarAllocation allocation;
     std::weak_ptr<CalendarCache> registration;

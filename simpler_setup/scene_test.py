@@ -23,7 +23,6 @@ A scene test class declares three things:
 from __future__ import annotations
 
 import gc
-import hashlib
 import inspect
 import json
 import logging
@@ -55,9 +54,7 @@ logger = logging.getLogger(__name__)
 
 _compile_cache: dict[tuple, object] = {}
 
-_CASE_CONFIG_KEYS = frozenset(
-    {"runtime_env", "device_count", "num_sub_workers", "calendar_pgo_mode", "outer_calendar_hash"}
-)
+_CASE_CONFIG_KEYS = frozenset({"runtime_env", "device_count", "num_sub_workers", "calendar_pgo_mode"})
 _TORCH_BACKEND_AUTOLOAD_ENV = "TORCH_DEVICE_BACKEND_AUTOLOAD"
 _TORCH_BACKEND_AUTOLOAD_VALUE_LIMIT = 64
 _RUNTIME_ENV_KEYS = frozenset({"ring_task_window", "ring_heap", "ring_dep_pool", "sdma_cmo"})
@@ -2215,21 +2212,12 @@ class SceneTestCase:
         *,
         output_prefix="",
         core_swimlane_ring_size_mib=0,
-        case_name="",
     ):
         from simpler.task_interface import CallConfig  # noqa: PLC0415
 
         config = CallConfig()
         if "calendar_pgo_mode" in config_dict:
             config.calendar_pgo_mode = config_dict["calendar_pgo_mode"]
-        if "outer_calendar_hash" in config_dict:
-            config.outer_calendar_hash = config_dict["outer_calendar_hash"]
-        elif case_name:
-            config.outer_calendar_hash = int.from_bytes(
-                hashlib.blake2b(case_name.encode("utf-8"), digest_size=8).digest(), "little"
-            )
-        else:
-            config.outer_calendar_hash = 0
         config.enable_chip_swimlane = enable_chip_swimlane
         config.enable_core_swimlane = enable_core_swimlane
         config.core_swimlane_ring_size_mib = core_swimlane_ring_size_mib
@@ -2392,7 +2380,6 @@ class SceneTestCase:
                     enable_dep_gen=enable_dep_gen,
                     enable_scope_stats=enable_scope_stats,
                     output_prefix=output_prefix,
-                    case_name=case.get("name", ""),
                 )
 
                 with _temporary_env(self._resolve_env()):
@@ -2485,7 +2472,6 @@ class SceneTestCase:
                         enable_dep_gen=enable_dep_gen,
                         enable_scope_stats=enable_scope_stats,
                         output_prefix=output_prefix,
-                        case_name=case.get("name", ""),
                     )
 
                     with _temporary_env(self._resolve_env()):

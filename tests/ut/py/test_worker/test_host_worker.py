@@ -1345,7 +1345,6 @@ class _TwoFrameLoopHarness:
         entry_off = self._entry_offset(index)
         entry = self.buf[entry_off : entry_off + worker_mod.MAILBOX_RUN_ENTRY_STRIDE]
         try:
-            struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_PROTOCOL, worker_mod._TASK_PROTOCOL_VERSION)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_RUN_ID, run_id)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_SLOT_ID, index)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_LEASE_GENERATION, generation)
@@ -1368,7 +1367,7 @@ class _TwoFrameLoopHarness:
         try:
             frame[worker_mod._OFF_TASK_CALLABLE_HASH : worker_mod._OFF_TASK_ARGS_BLOB] = self.digest
             struct.pack_into("=ii", frame, worker_mod._OFF_TASK_ARGS_BLOB, 0, 0)
-            cfg_values = [0] * 11
+            cfg_values = [0] * 8
             cfg_values[0] = chip_swimlane
             cfg_values[1] = core_swimlane
             cfg_values[2] = int(diagnostics)
@@ -10165,7 +10164,6 @@ def test_a_failed_diagnostic_sidecar_write_fails_the_task_not_the_loop(tmp_path)
     # frame's header is what binds the two. Published in that order, state word last.
     entry = buf[entry_offset : entry_offset + worker_mod.MAILBOX_RUN_ENTRY_STRIDE]
     try:
-        struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_PROTOCOL, worker_mod._TASK_PROTOCOL_VERSION)
         struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_RUN_ID, 5)
         struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_SLOT_ID, 0)
         struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_LEASE_GENERATION, 11)
@@ -10184,7 +10182,7 @@ def test_a_failed_diagnostic_sidecar_write_fails_the_task_not_the_loop(tmp_path)
     try:
         frame[worker_mod._OFF_TASK_CALLABLE_HASH : worker_mod._OFF_TASK_ARGS_BLOB] = digest
         struct.pack_into("=ii", frame, worker_mod._OFF_TASK_ARGS_BLOB, 0, 0)
-        cfg_values = [0] * 11
+        cfg_values = [0] * 8
         cfg_values[0] = 4  # enable_chip_swimlane
         worker_mod._CFG_FMT.pack_into(frame, worker_mod._OFF_CONFIG, *cfg_values, str(tmp_path).encode())
         worker_mod._PIPELINE_LEASE_FMT.pack_into(frame, worker_mod._OFF_PIPELINE_LEASE, 0, 0, 11)
@@ -10369,7 +10367,7 @@ def test_peer_cancel_before_activation_preserves_owner_proof(monkeypatch, prepar
         harness.wait_state(1, worker_mod._FRAME_STAGED)
         target = next(run for run in harness.cw._runs if run.submission.slot_id == 1)
         assert (target.token is not None) is prepared
-        target_identity = next(identity for identity in uses if identity[2] == 1)
+        target_identity = next(identity for identity in uses if identity.slot_id == 1)
         _mailbox_store_i32(target.peer_cancel_address, 1)
         _mailbox_store_i32(harness.state_addr(1), worker_mod._ACTIVATE)
         harness.wait_state(1, worker_mod._TASK_FAILED)

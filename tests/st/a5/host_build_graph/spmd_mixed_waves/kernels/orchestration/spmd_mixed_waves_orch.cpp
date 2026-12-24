@@ -127,6 +127,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     const int64_t rounds = args.scalar<int64_t>(0);
     const int64_t width = args.scalar<int64_t>(1);
     const int64_t seed = args.scalar<int64_t>(2);
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(rounds, width, seed));
 
     if (rounds < 1 || width < 1) {
         rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "rounds=%ld width=%ld must both be positive", rounds, width);

@@ -18,6 +18,7 @@ extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orch
 
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &orch_args) {
     const auto mask = static_cast<uint32_t>(orch_args.scalar<int64_t>(0));
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(mask, orch_args.scalar<int64_t>(1)));
     const uint32_t shape[1] = {48};
     for (uint32_t task = 0; task < static_cast<uint32_t>(orch_args.scalar<int64_t>(1)); ++task) {
         const uint32_t offset[1] = {task * 48};

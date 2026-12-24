@@ -293,6 +293,12 @@ static inline void rt_orchestration_done() {
     ctx->ops->orchestration_done(ctx);
 }
 
+// Select this bind's outer bucket once in the top-level entry. Zero is a valid key.
+static inline void rt_set_outer_calendar_hash(uint64_t hash) {
+    OrchContext *ctx = current_orch_context();
+    ctx->ops->set_outer_calendar_hash(ctx, hash);
+}
+
 /** This-run MIX cluster (= AIC) count. Do not hardcode 24/36; MIX cohorts use this. */
 static inline int32_t rt_available_cluster_count() {
     OrchContext *ctx = current_orch_context();

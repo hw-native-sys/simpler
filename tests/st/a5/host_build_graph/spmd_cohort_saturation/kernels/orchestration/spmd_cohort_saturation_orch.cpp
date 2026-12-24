@@ -57,6 +57,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     const int64_t cohort_count = args.scalar<int64_t>(0);
     const int64_t spin_limit = args.scalar<int64_t>(1);
     const int64_t oversubscribed_blocks = args.scalar<int64_t>(2);
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(cohort_count, oversubscribed_blocks));
 
     const int32_t clusters = rt_available_cluster_count();
     const int32_t aivs = rt_available_aiv_count();

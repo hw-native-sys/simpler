@@ -146,7 +146,6 @@ def _run_peer_wait(st_platform, st_device_ids, callable_, *, rounds, capture=Non
                 args.add_scalar(domain.device_context(rank))
                 args.add_scalar(rank)
                 config = CallConfig()
-                config.outer_calendar_hash = 0
                 if capture is not None:
                     folder = capture / f"rank_{rank}"
                     folder.mkdir()

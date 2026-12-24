@@ -944,7 +944,7 @@ def semantic_terminal_owner(monkeypatch, kernel_symbol_runtime, request):
         for start in range(offset, len(mapping), stride):
             entry = mapping[start : start + stride]
             try:
-                if worker_module._read_run_entry_identity(entry)[1] == run_id:
+                if worker_module._read_run_entry_identity(entry).run_id == run_id:
                     address = worker_module._buffer_field_addr(entry, 0)
                     generation = worker_module._mailbox_load_u64(address + worker_module._OFF_ENTRY_GENERATION)
                     assert generation % 2 == 1, "the parent already reclaimed a supposedly pending entry"
@@ -1368,7 +1368,7 @@ class TestWorkerNativeChip:
                 requested = worker_module._mailbox_load_i32(address + worker_module._OFF_ENTRY_OBSERVATION_REQUESTED)
                 if worker_module._mailbox_load_u64(address + worker_module._OFF_ENTRY_GENERATION) != generation:
                     continue
-                if identity[4] == dispatch_id:
+                if identity.dispatch_id == dispatch_id:
                     return {
                         "identity": identity,
                         "entry_generation": generation,
@@ -1495,7 +1495,7 @@ class TestWorkerNativeChip:
         b_run = SimpleNamespace(abandon=lambda: events.append("abandon-b"), _owner_recovery_required=recovery_required)
         a = SimpleNamespace(
             index=0,
-            identity=(1,),
+            identity=worker_module._RunEntryIdentity(1, 0, 1, 1, 0, 0, 1),
             entry_addr=100,
             entry_buf=b"a",
             activated=True,
@@ -1507,7 +1507,7 @@ class TestWorkerNativeChip:
         )
         b = SimpleNamespace(
             index=1,
-            identity=(2,),
+            identity=worker_module._RunEntryIdentity(2, 1, 1, 2, 1, 0, 1),
             entry_addr=200,
             entry_buf=b"b",
             activated=False,
@@ -1519,9 +1519,6 @@ class TestWorkerNativeChip:
             ended_published=False,
             observation_requested=False,
         )
-        # The production sort uses dispatch_id at identity index4.
-        a.identity = (0, 0, 0, 0, 1)
-        b.identity = (0, 0, 0, 0, 2)
         staged_runs = {0: a, 1: b}
         host_uses = {b.identity} if mapped else set()
 
@@ -4114,17 +4111,6 @@ class TestChipWorkerPython:
 
 
 class TestMailboxConfigRoundtrip:
-    @pytest.mark.parametrize("word", [-1, 1])
-    def test_mailbox_reserved_calendar_word(self, word):
-        from simpler.worker import _CFG_FMT, _OFF_CONFIG, _read_config_from_mailbox  # noqa: PLC0415
-
-        buf = bytearray(_OFF_CONFIG + _CFG_FMT.size)
-        struct.pack_into("=iiQ", buf, _OFF_CONFIG + 32, 1, 0, 0)
-        assert _read_config_from_mailbox(memoryview(buf)).outer_calendar_hash == 0
-        struct.pack_into("=i", buf, _OFF_CONFIG + 36, word)
-        with pytest.raises(ValueError, match="outer_calendar_hash_reserved_ must be 0"):
-            _read_config_from_mailbox(memoryview(buf))
-
     @pytest.mark.parametrize("enable_core_swimlane", [False, True])
     def test_config_roundtrip(self, enable_core_swimlane):
         # Guards the worker mailbox ABI: pack a CallConfig with _CFG_FMT, then
@@ -4143,7 +4129,6 @@ class TestMailboxConfigRoundtrip:
         cfg.enable_core_swimlane = enable_core_swimlane
         cfg.core_swimlane_ring_size_mib = 128 if enable_core_swimlane else 0
         cfg.calendar_pgo_mode = "graph_only"
-        cfg.outer_calendar_hash = 0xFFFFFFFFFFFFFFFF
         cfg.enable_dump_args = 2
         cfg.enable_pmu = 5
         cfg.enable_dep_gen = True
@@ -4162,23 +4147,18 @@ class TestMailboxConfigRoundtrip:
             int(cfg.enable_scope_stats),
             cfg.core_swimlane_ring_size_mib,
             cfg.calendar_pgo_mode,
-            int(cfg.outer_calendar_hash is not None),
-            0,
-            cfg.outer_calendar_hash or 0,
             cfg.output_prefix.encode(),
         )
 
-        assert _CFG_FMT.size == 1072
+        assert _CFG_FMT.size == 1056
         assert struct.unpack_from("=i", buf, _OFF_CONFIG + 24) == (cfg.core_swimlane_ring_size_mib,)
         assert struct.unpack_from("=i", buf, _OFF_CONFIG + 28) == (cfg.calendar_pgo_mode,)
-        assert struct.unpack_from("=iiQ", buf, _OFF_CONFIG + 32) == (1, 0, 0xFFFFFFFFFFFFFFFF)
-        assert buf[_OFF_CONFIG + 48 : _OFF_CONFIG + 57] == b"/tmp/out\0"
+        assert buf[_OFF_CONFIG + 32 : _OFF_CONFIG + 41] == b"/tmp/out\0"
         decoded = _read_config_from_mailbox(memoryview(buf))
         assert decoded.enable_chip_swimlane == 3
         assert decoded.enable_core_swimlane is enable_core_swimlane
         assert decoded.core_swimlane_ring_size_mib == cfg.core_swimlane_ring_size_mib
         assert decoded.calendar_pgo_mode == 1
-        assert decoded.outer_calendar_hash == 0xFFFFFFFFFFFFFFFF
         assert decoded.enable_dump_args == 2
         assert decoded.enable_pmu == 5
         assert decoded.enable_dep_gen is True
@@ -4234,9 +4214,6 @@ class TestMailboxConfigRoundtrip:
                 int(cfg.enable_scope_stats),
                 cfg.core_swimlane_ring_size_mib,
                 cfg.calendar_pgo_mode,
-                int(cfg.outer_calendar_hash is not None),
-                0,
-                cfg.outer_calendar_hash or 0,
                 cfg.output_prefix.encode(),
             )
             return _read_config_from_mailbox(memoryview(buf), chip_rank=1, capture_index=0)
@@ -4252,13 +4229,12 @@ class TestMailboxConfigRoundtrip:
 
     def test_dispatch_identity_sidecar_uses_parent_dag_slot(self, tmp_path):
         from simpler.worker import (  # noqa: PLC0415  # pyright: ignore[reportAttributeAccessIssue]
-            _TASK_PROTOCOL_VERSION,
             _write_dispatch_identity_sidecar,
         )
 
         _write_dispatch_identity_sidecar(
             str(tmp_path),
-            frame_identity=(_TASK_PROTOCOL_VERSION, 17, 1, 23, 41, 5, 2, 4),
+            frame_identity=(17, 1, 23, 41, 5, 2, 4),
             chip_rank=2,
             capture_index=7,
             callable_digest=b"\xab" * 32,

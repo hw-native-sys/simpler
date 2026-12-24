@@ -1,7 +1,8 @@
 {
   "schema_version": 1,
   "fixture_id": "deepseek-v4-pro-csa-b4-s2-seed0-torch212",
-  "source_manifest_sha256": "d1511befaae48a3b692a723320a076064e2ebb1bced193175866c692f9909b45",
+  "source_manifest_sha256": "67f7e1981e6566aae6b26528b0fc66a9eed8a52967b0f0039c0ee1ea512dfcb8",
+  "capture_manifest_sha256": "d1511befaae48a3b692a723320a076064e2ebb1bced193175866c692f9909b45",
   "capture_deps_sha256": "7b9eff8ea7d3d1c5817978e4c1084547285ed6ee25121c93109dba2a2807e2dc",
   "capture_commit": "f5cc679bbf3d7d2058ca453aa6bf0b6686cff989",
   "capture_date": "2026-10-23",

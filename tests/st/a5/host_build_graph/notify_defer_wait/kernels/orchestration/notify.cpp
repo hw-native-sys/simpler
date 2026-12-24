@@ -20,6 +20,7 @@ extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orch
 
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const int32_t waiters = rt_available_aiv_count() + static_cast<int32_t>(args.scalar<int64_t>(1));
+    rt_set_outer_calendar_hash(waiters);
     always_assert(waiters > 0);
     const auto submit = [&](int32_t role, const std::vector<TaskId> &dependencies) {
         CoreTaskArgs task;

@@ -114,6 +114,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
 
     constexpr uint64_t IN_CORE_BATCH = 16;
     uint64_t num_chunks = (batch + IN_CORE_BATCH - 1) / IN_CORE_BATCH;
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(q_loop, num_chunks, max_bn));
 
     for (uint64_t q_idx = 0; q_idx < q_loop; q_idx++) {
         uint64_t q_offset = q_idx * q_tile;

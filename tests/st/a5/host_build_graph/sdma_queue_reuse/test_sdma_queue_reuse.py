@@ -129,7 +129,6 @@ class QueueReuseRunner:
             self.metadata[rank].copy_(initial_metadata())
             self.outputs[rank].copy_(empty)
         config = CallConfig()
-        config.outer_calendar_hash = posts
         config.enable_chip_swimlane = self.diagnostics
         config.output_prefix = str(capture)
 
@@ -157,7 +156,6 @@ class QueueReuseRunner:
                 orch.copy_to(domain[rank].buffers["destination"], self.staging[rank]["destination"])
             for rank in range(self.ranks):
                 rank_config = CallConfig()
-                rank_config.outer_calendar_hash = posts
                 rank_config.enable_chip_swimlane = self.diagnostics
                 rank_config.output_prefix = str(capture / f"rank_{rank}")
                 Path(rank_config.output_prefix).mkdir()

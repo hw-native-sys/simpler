@@ -21,7 +21,6 @@ from simpler.host_ddr_l3 import ChildHostMappings, _decode
 from simpler.orchestrator import Orchestrator
 from simpler.task_interface import (
     ArgDirection,
-    CallConfig,
     ChipCallable,
     DataType,
     SpmdTaskArgs,
@@ -540,9 +539,7 @@ def test_raw_close_in_callback_refuses_without_poisoning_mapping(l3):
 def test_unsupported_l3_child_map_is_refused_before_dispatch(l3, platform, runtime):
     l3.worker._config["platform"] = platform
     l3.worker._config["runtime"] = runtime
-    config = CallConfig()
-    config.outer_calendar_hash = 0
     with pytest.raises(RuntimeError, match="L3 MAP requires"):
-        l3.worker.submit(l3.worker.register(dispatch_both(l3), kind="orch"), TaskArgs(), config)
+        l3.worker.submit(l3.worker.register(dispatch_both(l3), kind="orch"), TaskArgs())
     l3.native_orch.submit_next_level_group.assert_not_called()
     l3.transport.control_payload.assert_not_called()

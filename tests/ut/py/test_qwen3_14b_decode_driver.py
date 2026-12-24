@@ -64,7 +64,6 @@ class _FakeCallConfig:
         self.enable_pmu = 0
         self.enable_dep_gen = False
         self.enable_scope_stats = False
-        self.outer_calendar_hash = None
         self.output_prefix = ""
 
 

@@ -42,6 +42,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     int tile_size = orch_args.scalar<int>(0);
     int grid_k = orch_args.scalar<int>(1);
     int num_groups = orch_args.scalar<int>(2);
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(grid_k, num_groups));
     int incore_loop = orch_args.scalar<int>(3);
     uint64_t tile_elems = static_cast<uint64_t>(tile_size) * tile_size;
 

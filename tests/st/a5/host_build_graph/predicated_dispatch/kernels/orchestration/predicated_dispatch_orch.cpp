@@ -58,6 +58,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     const simpler::hbg::Tensor &ext_gate = orch_args.tensor(2).ref();
 
     uint64_t case_id = orch_args.scalar<uint64_t>(0);
+    rt_set_outer_calendar_hash(case_id);
     if (case_id != 1 && case_id != 2) {
         rt_report_fatal(
             SIMPLER_ERROR_INVALID_ARGS, "unsupported case_id=%llu", static_cast<unsigned long long>(case_id)

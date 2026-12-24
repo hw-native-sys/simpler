@@ -15,9 +15,11 @@ extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orch
 }
 
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    const bool use_aic = args.scalar<int64_t>(0) == 0;
+    rt_set_outer_calendar_hash(use_aic);
     CoreTaskArgs task;
     task.add_input(args.tensor(0).ref(), args.tensor(1).ref());
     task.add_output(args.tensor(2).ref());
-    if (args.scalar<int64_t>(0) == 0) (void)rt_submit_aic_task(0, task);
+    if (use_aic) (void)rt_submit_aic_task(0, task);
     else (void)rt_submit_aiv_task(1, task);
 }

@@ -124,7 +124,6 @@ class _ChildLoopFixture:
         addr = self.base + offset
         entry = self.buf[offset : offset + MAILBOX_RUN_ENTRY_STRIDE]
         try:
-            struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_PROTOCOL, worker_mod._TASK_PROTOCOL_VERSION)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_RUN_ID, 5)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_SLOT_ID, index)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_LEASE_GENERATION, 11)

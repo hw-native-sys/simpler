@@ -162,6 +162,11 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
                  args.scalar<int64_t>(4),  args.scalar<int64_t>(5), args.scalar<int64_t>(6),  args.scalar<int64_t>(7),
                  args.scalar<int64_t>(8),  args.scalar<int64_t>(9), args.scalar<int64_t>(10), args.scalar<int64_t>(11),
                  args.scalar<int64_t>(12), args.scalar<int64_t>(13)};
+    rt_set_outer_calendar_hash(
+        simpler::hbg::config_hash(
+            p.scenario, p.waiters, p.blocks, p.mask, p.sync_start, p.instances, p.skip, p.capacity_delta
+        )
+    );
     for (int64_t instance = 0; instance < p.instances; ++instance) {
         if (static_cast<Scenario>(p.scenario) == Scenario::GRAPH) {
             GraphTaskArgs graph;

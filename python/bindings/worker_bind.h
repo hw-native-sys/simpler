@@ -1190,7 +1190,6 @@ inline void bind_worker(nb::module_ &m) {
     entry_offsets["entry_generation"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, entry_generation));
     entry_offsets["frame_consumed_generation"] =
         static_cast<uint64_t>(offsetof(MailboxRunEntry, frame_consumed_generation));
-    entry_offsets["protocol"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, protocol));
     entry_offsets["run_id"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, run_id));
     entry_offsets["slot_id"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, slot_id));
     entry_offsets["generation"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, generation));
@@ -1284,7 +1283,6 @@ inline void bind_worker(nb::module_ &m) {
     m.attr("SIMPLER_TEARDOWN_REPORT_BYTES") = static_cast<int>(SIMPLER_TEARDOWN_REPORT_BYTES);
     m.attr("TEARDOWN_REPORT_SCHEMA") = static_cast<int>(TEARDOWN_REPORT_SCHEMA);
     m.attr("MAILBOX_ARGS_CAPACITY") = static_cast<int>(MAILBOX_ARGS_CAPACITY);
-    m.attr("MAILBOX_TASK_PROTOCOL_VERSION") = static_cast<uint32_t>(MAILBOX_TASK_PROTOCOL_VERSION);
     m.attr("MAX_RING_DEPTH") = static_cast<int32_t>(MAX_RING_DEPTH);
     m.attr("MAX_SCOPE_DEPTH") = static_cast<int32_t>(MAX_SCOPE_DEPTH);
 
@@ -1322,12 +1320,11 @@ inline void bind_worker(nb::module_ &m) {
     m.def(
         "_publish_staged_and_wait_activate",
         [](ChipRun &chip_run, uint64_t mailbox_addr, uint64_t state_addr, uint64_t shutdown_addr, uint64_t entry_addr,
-           const std::tuple<uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t>
-               &expected_identity,
+           const std::tuple<uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t> &expected_identity,
            bool direct_activate, uint32_t max_spin_us) -> int32_t {
             const auto
-                [exp_protocol, exp_run_id, exp_slot_id, exp_gen, exp_dispatch_id, exp_task_slot, exp_group_idx,
-                 exp_group_size] = expected_identity;
+                [exp_run_id, exp_slot_id, exp_gen, exp_dispatch_id, exp_task_slot, exp_group_idx, exp_group_size] =
+                    expected_identity;
             int32_t outcome = 0;
             {
                 nb::gil_scoped_release release;
@@ -1349,7 +1346,6 @@ inline void bind_worker(nb::module_ &m) {
                             break;
                         }
                         const bool identity_ok =
-                            mailbox_load_u64(entry_addr + offsetof(MailboxRunEntry, protocol)) == exp_protocol &&
                             mailbox_load_u64(entry_addr + offsetof(MailboxRunEntry, run_id)) == exp_run_id &&
                             mailbox_load_u64(entry_addr + offsetof(MailboxRunEntry, slot_id)) == exp_slot_id &&
                             mailbox_load_u64(entry_addr + offsetof(MailboxRunEntry, generation)) == exp_gen &&

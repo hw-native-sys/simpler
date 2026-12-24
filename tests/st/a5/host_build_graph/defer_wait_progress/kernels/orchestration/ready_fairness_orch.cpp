@@ -20,6 +20,7 @@ extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orch
 
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const uint32_t count = static_cast<uint32_t>(args.scalar<int64_t>(0));
+    rt_set_outer_calendar_hash(count);
     const uint32_t chain_width = std::min(count, UINT32_C(256));
     always_assert(chain_width != 0);
     const auto &out = args.tensor(0).ref();

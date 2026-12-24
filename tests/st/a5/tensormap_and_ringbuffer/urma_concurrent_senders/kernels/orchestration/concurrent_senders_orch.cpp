@@ -43,6 +43,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const uint32_t waves = orch_args.scalar<uint32_t>(4);
     const uint32_t repeats = orch_args.scalar<uint32_t>(5);
     const uint32_t mode = orch_args.scalar<uint32_t>(6);
+    rt_set_outer_calendar_hash((uint64_t{waves} << 32) | (uint64_t{slots} << 16) | mode);
     const bool pending_reuse = mode == 3;
     const bool independent = mode == 1 || pending_reuse;
     const bool mixed = mode == 2;

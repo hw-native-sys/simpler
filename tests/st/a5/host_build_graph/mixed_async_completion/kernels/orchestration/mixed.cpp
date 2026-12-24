@@ -117,6 +117,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const uint64_t context = args.scalar<uint64_t>(0);
     const ShapeConfig config(args.scalar<int64_t>(2), args.scalar<int64_t>(3), args.scalar<int64_t>(1));
     const bool graph = args.scalar<int64_t>(4) != 0, late = args.scalar<int64_t>(5) != 0;
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(config.hash(), graph, late));
     const int64_t tag = args.scalar<int64_t>(6);
     const auto all = tensors(args);
     TaskId late_graph;

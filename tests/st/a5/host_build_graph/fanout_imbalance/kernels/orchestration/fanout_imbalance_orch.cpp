@@ -61,6 +61,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &orch_args) {
     const simpler::hbg::Tensor &state = orch_args.tensor(0).ref();
     const int64_t task_count = orch_args.scalar<int64_t>(0);
+    rt_set_outer_calendar_hash(task_count);
     const int64_t repeats = orch_args.scalar<int64_t>(1);
 
     if (task_count < 2) {

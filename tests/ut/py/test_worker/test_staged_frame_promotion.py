@@ -34,12 +34,10 @@ from simpler.worker import (
     _OFF_ENTRY_GROUP_SIZE,
     _OFF_ENTRY_LEASE_GENERATION,
     _OFF_ENTRY_PREPARATION_DISPOSITION,
-    _OFF_ENTRY_PROTOCOL,
     _OFF_ENTRY_RUN_ID,
     _OFF_ENTRY_SLOT_ID,
     _OFF_ENTRY_STATE,
     _OFF_ENTRY_TASK_SLOT,
-    _TASK_PROTOCOL_VERSION,
     _VALIDATED_ONLY,
     _buffer_field_addr,
     _mailbox_load_i32,
@@ -48,11 +46,10 @@ from simpler.worker import (
     _read_run_entry_identity,
 )
 
-_IDENTITY = (_TASK_PROTOCOL_VERSION, 11, 2, 3, 40, 0, 0, 1)
-_OTHER_IDENTITY = (_TASK_PROTOCOL_VERSION, 12, 2, 4, 41, 0, 0, 1)
+_IDENTITY = (11, 2, 3, 40, 0, 0, 1)
+_OTHER_IDENTITY = (12, 2, 4, 41, 0, 0, 1)
 
 _IDENTITY_OFFSETS = (
-    _OFF_ENTRY_PROTOCOL,
     _OFF_ENTRY_RUN_ID,
     _OFF_ENTRY_SLOT_ID,
     _OFF_ENTRY_LEASE_GENERATION,

@@ -50,10 +50,12 @@ extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orch
 }
 
 extern "C" __attribute__((visibility("default"))) void terminal_get(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     submit_get(args, 0, args.scalar<uint32_t>(1));
 }
 
 extern "C" __attribute__((visibility("default"))) void reuse_row(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     const uint32_t half = args.scalar<uint32_t>(1) / 2;
     const int32_t aivs = rt_available_aiv_count();
     const auto older = submit_get(args, 0, half);

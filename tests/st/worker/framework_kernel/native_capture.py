@@ -221,7 +221,6 @@ def _retained_child(args, example_path, roots, shim):
     initial_admission = native._admissible_run_resource_sets
     assert initial_admission == 1
     config = CallConfig()
-    config.outer_calendar_hash = 0
     config.enable_dump_args = config.enable_chip_swimlane = config.enable_pmu = 0
     config.enable_scope_stats = config.enable_dep_gen = False
     with torch.npu.stream(stream):

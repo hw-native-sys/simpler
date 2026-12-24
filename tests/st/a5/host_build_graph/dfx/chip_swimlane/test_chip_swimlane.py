@@ -78,7 +78,6 @@ def test_l1_rotates_and_reuses_buffers(st_platform, st_device_ids, tmp_path):
                 host.zero_()
                 worker.copy_to(buffer, host)
                 config = CallConfig()
-                config.outer_calendar_hash = 0
                 config.enable_chip_swimlane = level
                 output = tmp_path / f"run{run}"
                 output.mkdir()
@@ -182,7 +181,6 @@ def test_profile_levels(st_platform, st_device_ids, tmp_path, levels):
             for run, level in enumerate(levels):
                 worker.copy_to(buffer, torch.zeros_like(host))
                 config = CallConfig()
-                config.outer_calendar_hash = 0
                 config.enable_chip_swimlane = level
                 output = tmp_path / f"run{run}"
                 output.mkdir()

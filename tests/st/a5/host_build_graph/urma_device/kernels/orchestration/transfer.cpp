@@ -23,6 +23,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const auto ctx = args.scalar<uint64_t>(0);
     const auto elems = args.scalar<uint32_t>(1);
     const auto mode = args.scalar<uint32_t>(2);
+    rt_set_outer_calendar_hash(mode);
     if (mode == 1) {
         CoreTaskArgs write;
         write.add_no_dep(input, receive, out, input);

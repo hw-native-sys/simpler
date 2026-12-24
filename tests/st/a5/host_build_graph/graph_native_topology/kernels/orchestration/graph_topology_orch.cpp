@@ -74,6 +74,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     const int32_t nodes = static_cast<int32_t>(args.scalar<int64_t>(0));
     const int32_t kind = static_cast<int32_t>(args.scalar<int64_t>(1));
     const int32_t instances = static_cast<int32_t>(args.scalar<int64_t>(2));
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(nodes, kind, instances));
     for (int32_t instance = 0; instance < instances; ++instance) {
         const int64_t base = static_cast<int64_t>(instance) * (nodes + 2);
         const int64_t token = 10000 + static_cast<int64_t>(instance) * 1000;

@@ -7,12 +7,12 @@ mailboxes use `LocalMailboxEndpoint` and the [local frame layout](../worker-mana
 
 ## Frames
 
-Each MPI message contains a versioned frame.
+All ranks must run the same version of Simpler. Each MPI message carries a
+36-byte frame header followed by the payload.
 
 ```text
 FrameHeader:
   magic = "SLR3"
-  version = 13
   frame_type =
     HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | CANCEL_TASK | PEER_CANCEL
     TASK_IMPORT_FD | TASK_STAGE | TASK_STAGE_ACK | TASK_PROGRESS | TASK_PREPARE | TASK_LAUNCH | TASK_ACTIVATE | TASK_CANCEL
@@ -25,7 +25,7 @@ FrameHeader:
 
 Rules:
 
-- `magic` and `version` are validated before reading payload fields.
+- The receiver validates `magic` before reading payload fields.
 - `session_id` protects against stale frames from prior sessions.
 - `worker_id` must match the logical endpoint selected by the parent scheduler.
   In Direct MPI, each CPU SubWorker of an L3 or L4 has a level-0 rank and
@@ -45,16 +45,13 @@ Rules:
 - Reply frames such as `COMPLETION` and `CONTROL_REPLY` carry the sequence of
   the request they answer. They do not allocate a new command sequence.
 - `payload_bytes` is bounds-checked before allocation or decode.
-- Unknown frame types, versions, flags, or oversized payloads fail the
-  session instead of falling back to best-effort parsing.
+- Unknown frame types, unsupported flags and oversized payloads fail the session.
 
 ## Wire Encoding
 
-Remote frames use canonical field encoding. They do not memcpy C++ POD structs
-such as `CallConfig` or `ChipTensor` onto the wire. The local fork/shm
-mailbox may continue to use the raw POD layout because both endpoints are
-fork-related processes running the same binary; remote endpoints must treat the
-wire schema below as the compatibility contract.
+Remote frames encode each field of `CallConfig` and `ChipTensor` using the
+wire layout below. The local mailbox copies these structures directly
+between the parent and its forked children.
 
 Encoding rules:
 
@@ -68,15 +65,12 @@ Encoding rules:
   per-field maximum lengths.
 - Repeated fields are `uint32 count` followed by that many elements, with
   configured maximum counts.
-- Reserved fields must be written as zero and rejected when non-zero unless a
-  later protocol version assigns them.
+- Writers set reserved fields to zero. Readers reject nonzero values.
 
-SLR3 v13 encodes the following `CallConfigWire` fields in order.
-Every TASK carries the L0 switch, the per-physical-subcore ring size, the
-per-dispatch A5 HBG Calendar PGO mode (`0 = default`, `1 = graph_only`,
-`2 = disabled`), and the top-level outer calendar bucket (`has_outer_calendar_hash`
-in `{0, 1}` plus `outer_calendar_hash`, which must be `0` when unset). A ring size
-of zero leaves the size unspecified; positive sizes are expressed in MiB.
+SLR3 encodes the following `CallConfigWire` fields in order. The Calendar
+PGO mode selects training on a miss (`0 = default`, `1 = graph_only`,
+`2 = disabled`). Each chip's HBG orchestration selects its own outer bucket.
+A zero ring size leaves the size unspecified. Positive sizes are in MiB.
 
 ```text
 enable_chip_swimlane: int32
@@ -87,22 +81,16 @@ enable_dep_gen: int32
 enable_scope_stats: int32
 core_swimlane_ring_size_mib: int32
 calendar_pgo_mode: int32
-has_outer_calendar_hash: int32
-outer_calendar_hash: uint64
 output_prefix: string(max=1024)
 ```
 
-The remote codec in `src/common/hierarchical/remote_wire.*` writes the nine
-`int32` fields and `outer_calendar_hash` (`uint64`) followed by a
-length-prefixed `output_prefix`. Workers receive capacity settings at initialization.
+Use the same build for both peers. The remote codec writes eight `int32` fields and a length-prefixed
+`output_prefix`. Workers receive capacity settings at initialization.
 
-The [local mailbox](../worker-manager.md#34-frame-layout) copies all 1,072 bytes of
-`CallConfig` directly (`=10iQ1024s` in Python). The nine `int32` fields occupy bytes 0–35 followed by
-a reserved alignment word at offset 36 and `outer_calendar_hash` at offset
-40. Writers must zero all four reserved bytes. C++ admission and the Python
-mailbox reader reject nonzero values. SLR3 v13 omits this word. `enable_core_swimlane` starts at offset 4, `core_swimlane_ring_size_mib` at
-24, `calendar_pgo_mode` at 28, and `has_outer_calendar_hash` at 32. The
-1,024-byte `output_prefix` starts at offset 48. The [local run-state entry](../worker-manager.md#34-frame-layout)
+The [local mailbox](../worker-manager.md#34-frame-layout) copies all 1,056 bytes of
+`CallConfig` directly (`=8i1024s` in Python). The ring size starts at offset
+24, the PGO mode at 28 and the 1,024-byte output directory at 32.
+The [local run-state entry](../worker-manager.md#34-frame-layout)
 holds dispatch identity separately from the request frame.
 
 A remote TASK argument is a `TensorWire`, defined with the rest of the TASK
@@ -126,19 +114,16 @@ child routes. The manifest travels separately.
 ```text
 session_id
 worker_id
-protocol_version
 comm profile
 feature flags
 ready_state
 ```
 
 The parent treats the endpoint as schedulable only after the `HELLO` exchange
-confirms `ready_state=READY`, matching `session_id`, matching `worker_id`,
-protocol version 13 in both the frame header and the HELLO payload, and
+confirms `ready_state=READY`, matching `session_id` and `worker_id`, and
 compatible feature sets.
 
-Deploy v13 on both ends of every SLR3 route. The handshake rejects mixed
-versions before the parent admits work. Both peers must agree on the
+Both peers must agree on the
 owner-relative offsets of imported windows and the explicit L2 drain
 status in task completions. Every TASK includes the callable
 reference count, even when zero.

@@ -17,6 +17,7 @@ extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orch
 }
 
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     const auto &input = args.tensor(0).ref();
     const auto &out = args.tensor(1).ref();
     const auto &result = args.tensor(2).ref();

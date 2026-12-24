@@ -57,6 +57,7 @@ inline RuntimeEnv test_runtime_env() {
     return env;
 }
 inline int callbacks = 0;
+inline bool omit_outer_calendar_hash = false;
 inline bool refuse_after_callback = false;
 inline std::function<void()> callback_hook;
 extern thread_local bool refuse_next_host_allocation;
@@ -279,7 +280,6 @@ struct Attempt {
         descriptor.dispatch_id = epoch;
         descriptor.pipeline_slot = slot;
         descriptor.arena_bank = arena_bank(slot);
-        config.set_outer_calendar_hash(0);
         ChipTensor tensor;
         uint32_t shape[] = {static_cast<uint32_t>(bytes.size())};
         tensor.init_external(bytes.data(), bytes.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
@@ -330,6 +330,7 @@ protected:
         ASSERT_EQ(control().bytes, 0u);
         control() = {};
         callbacks = 0;
+        omit_outer_calendar_hash = false;
         refuse_after_callback = false;
         callback_hook = {};
         refuse_next_host_allocation = false;

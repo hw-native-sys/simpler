@@ -17,17 +17,12 @@ from pathlib import Path
 
 
 def _check_gil_drains(torch, worker, callable, stream, frame, probe, tickets, shape):
-    from simpler.task_interface import CallConfig  # noqa: PLC0415
-
-    config = CallConfig()
-    config.outer_calendar_hash = 0
     raw_stream = stream.npu_stream
     drain_calls = 0
     for drain in (stream.query, torch.npu.empty_cache):
         ticket = worker.prepare_submission(
             callable,
             frame["args"],
-            config,
             caller_stream=raw_stream,
             keepalive=(stream, *frame["tensors"], *frame["buffers"]),
         )
@@ -65,11 +60,7 @@ def main():
     spec.loader.exec_module(helpers)
     import torch  # noqa: PLC0415
     import torch_npu  # noqa: PLC0415, F401
-    from simpler.task_interface import CallConfig  # noqa: PLC0415
     from simpler.worker import Worker  # noqa: PLC0415
-
-    config = CallConfig()
-    config.outer_calendar_hash = 0
 
     probe_spec = importlib.util.spec_from_file_location("_framework_queue_gil_probe", args.probe)
     assert probe_spec is not None and probe_spec.loader is not None
@@ -91,7 +82,6 @@ def main():
             ticket = worker.prepare_submission(
                 callable,
                 frame["args"],
-                config,
                 caller_stream=stream.npu_stream,
                 keepalive=(stream, *frame["tensors"], *frame["buffers"]),
             )

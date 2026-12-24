@@ -14,6 +14,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
     return OrchestrationConfig{.expected_arg_count = 0};
 }
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &) {
+    rt_set_outer_calendar_hash(0);
     rt_report_fatal(SIMPLER_ERROR_EXPLICIT_ORCH_FATAL, "automatic admission reported failure");
 }
 }

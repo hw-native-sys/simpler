@@ -49,6 +49,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     const int64_t aic_blocks = args.scalar<int64_t>(0);
     const int64_t aiv_blocks = args.scalar<int64_t>(1);
     const int64_t consumer_blocks = args.scalar<int64_t>(2);
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(aic_blocks, aiv_blocks, consumer_blocks));
     const int64_t repeats = args.scalar<int64_t>(3);
 
     // Slot order matches the submission order below, and the consumer reads

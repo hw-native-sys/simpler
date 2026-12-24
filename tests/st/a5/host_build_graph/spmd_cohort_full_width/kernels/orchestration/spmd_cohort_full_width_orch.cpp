@@ -38,6 +38,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 }
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     const int32_t clusters = rt_available_cluster_count();
     if (clusters < 1) {
         rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "topology reports %d clusters", clusters);

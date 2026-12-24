@@ -48,6 +48,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const bool cube_first = args.scalar<int64_t>(0) != 0;
+    rt_set_outer_calendar_hash(cube_first);
     const auto &input = args.tensor(0).ref();
     const auto &weight = args.tensor(1).ref();
     const auto &bias = args.tensor(2).ref();

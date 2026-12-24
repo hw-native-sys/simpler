@@ -97,10 +97,10 @@ Key fields:
   for its CANN attention extern.
 - `CASES[].config` is optional. The runtime selects the AICPU thread count.
 - The framework owns the `config` namespace. Its keys are
-  `runtime_env`, `device_count`, `num_sub_workers`, `calendar_pgo_mode`, and
-  `outer_calendar_hash`. The default outer bucket uses a stable 64-bit digest of
-  the case name, or zero for unnamed cases. Select distinct buckets for
-  incompatible task layouts submitted to the same A5 HBG callable.
+  `runtime_env`, `device_count`, `num_sub_workers`, and `calendar_pgo_mode`.
+  In A5 and A6 HBG tests with caching enabled, call `rt_set_outer_calendar_hash`
+  once in the C++ entry. Cases sharing a Callable must use different buckets
+  for incompatible task layouts, even when their names differ.
   The harness passes `runtime_env` to `Worker.init(runtime_env=...)`.
   Pytest and the standalone runner group cases by the ring capacities their
   runtime consumes and the `sdma_cmo` request. For an owned A5 Program Worker,

@@ -66,7 +66,6 @@ def _seed_caller_state(lib, stream, allocation, host, nbytes):
 def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=None, refusal_phase=None):  # noqa: PLR0912, PLR0915 -- one subprocess owns all resources through retirement
     from simpler.buffer import Buffer  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
-        CallConfig,
         DataType,
         RunPreparationRefused,
         RuntimeEnv,
@@ -153,8 +152,6 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
             assert report["limit_bytes"] == workspace_budget
             assert report["budget_enforced"] == bool(workspace_budget)
             assert report["coverage_is_partial"] == 1
-        config = CallConfig()
-        config.outer_calendar_hash = 0
         if lib is not None:
             values = _seed_caller_state(lib, stream, allocation, host, nbytes)
             state = Buffer.wrap(address=allocation.value, nbytes=nbytes, location=owner.device_location)
@@ -172,14 +169,12 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
             rejected.add_tensor(view, TensorArgType.INOUT)
             rejected.add_scalar(1)
             rejected.add_scalar(777)
-            rejected_config = CallConfig()
-            rejected_config.outer_calendar_hash = 1
             if refusal_phase == "launch":
                 faults.arm_launch_publication_failure()
             else:
                 faults.set_publication_result(publication, -4321)
             with pytest.raises(RunPreparationRefused, match="-4321"):
-                owner.submit(handle, rejected, config=rejected_config, caller_stream=stream.value)
+                owner.submit(handle, rejected, caller_stream=stream.value)
             if refusal_phase == "launch":
                 assert faults.launch_publication_failure_hits() == 1
             assert faults.publication_call_count() == 1
@@ -190,7 +185,7 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
             empty.add_tensor(view, TensorArgType.INOUT)
             empty.add_scalar(0)
             empty.add_scalar(0)
-            retry = owner.submit(handle, empty, config=config, caller_stream=stream.value)
+            retry = owner.submit(handle, empty, caller_stream=stream.value)
             runs.append(retry)
             retry.wait()
             assert state.identity == identity
@@ -213,7 +208,6 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
         if workspace_budget == 1024:
             steps = [(1, 11, 11)]
         for active, value, expected in steps:
-            config.outer_calendar_hash = active
             args = TaskArgs()
             args.add_tensor(view, TensorArgType.INOUT)
             if control is not None:
@@ -229,14 +223,14 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
             options = {"caller_stream": stream.value} if onboard else {}
             if workspace_budget == 1024:
                 with pytest.raises(RuntimeError):
-                    owner.submit(handle, args, config=config, **options)
+                    owner.submit(handle, args, **options)
                 status, report = owner._chip_worker.workspace_report()
                 assert status == "available" and report["reserved_bytes"] <= workspace_budget
                 assert lib.aclrtMemcpyAsync(host, nbytes, allocation, nbytes, 2, stream) == 0
                 assert lib.aclrtSynchronizeStreamWithTimeout(stream, 60000) == 0
                 assert list(values) == [7] * 16
                 break
-            run = owner.submit(handle, args, config=config, **options)
+            run = owner.submit(handle, args, **options)
             runs.append(run)
             if control is not None:
                 # All host decisions for this invocation precede the successful return.

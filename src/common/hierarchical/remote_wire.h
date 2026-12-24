@@ -26,9 +26,8 @@ namespace remote_l3 {
 // Tasks carry explicit domain identities for target-side context scalar binding.
 // Completions carry explicit L2 drain status. SLR3 uses owner-relative
 // byte offsets for imported windows in both the TASK tensor and its sidecar.
-// SLR3 v13 carries ordered callable references after domain context bindings.
-static constexpr uint32_t PROTOCOL_VERSION = 13;
-inline constexpr size_t FRAME_HEADER_BYTES = 40;
+// Ordered callable references follow domain context bindings.
+inline constexpr size_t FRAME_HEADER_BYTES = 36;
 static constexpr uint32_t MAX_FRAME_PAYLOAD_BYTES = 16U * 1024U * 1024U;
 static constexpr uint32_t MAX_STRING_BYTES = 1024U;
 static constexpr uint32_t MAX_ERROR_BYTES = 4096U;
@@ -183,7 +182,6 @@ struct DecodedFrame {
 struct HelloPayload {
     uint64_t session_id{0};
     int32_t worker_id{-1};
-    uint32_t protocol_version{PROTOCOL_VERSION};
     std::string comm_profile;
     uint64_t feature_flags{0};
     ReadyState ready_state{ReadyState::NOT_READY};

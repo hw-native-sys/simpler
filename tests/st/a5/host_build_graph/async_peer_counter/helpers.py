@@ -202,7 +202,6 @@ class PeerCounterRunner:
         capture = self.directory / f"round_{self.iteration}_signal_{epoch}_tag_{value_tag}"
         capture.mkdir()
         config = CallConfig()
-        config.outer_calendar_hash = 0
         config.enable_chip_swimlane = self.diagnostics
         config.output_prefix = str(capture)
         inputs = [source_values(rank, value_tag) for rank in range(2)]
@@ -233,7 +232,6 @@ class PeerCounterRunner:
                         orch.copy_to(domain[rank].buffers[name], self.staging[rank][name])
             for rank in range(2):
                 rank_config = CallConfig()
-                rank_config.outer_calendar_hash = 0
                 rank_config.enable_chip_swimlane = self.diagnostics
                 rank_config.output_prefix = str(capture / f"rank_{rank}")
                 Path(rank_config.output_prefix).mkdir()

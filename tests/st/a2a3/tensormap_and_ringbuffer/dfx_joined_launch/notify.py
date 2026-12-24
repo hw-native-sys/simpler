@@ -113,8 +113,6 @@ def _compile_notify_helper(source, cann, directory):
 
 def check_identity(event, identity):
     """The notification names the exact mailbox dispatch, not only a reused slot."""
-    from simpler.worker import _TASK_PROTOCOL_VERSION  # noqa: PLC0415
-
     fields = (
         "run_id",
         "pipeline_slot",
@@ -124,7 +122,7 @@ def check_identity(event, identity):
         "group_index",
         "group_size",
     )
-    expected = [_TASK_PROTOCOL_VERSION, *(identity[key] for key in fields)]
+    expected = [identity[key] for key in fields]
     assert event["pid"] == identity["host_pid"] and event["identity"] == expected, (
         f"notification belongs to a different dispatch: {event}; expected {identity}"
     )
@@ -272,7 +270,7 @@ class NativeNotifications:
                         if not token:
                             return
                         tagged.add(staged.identity)
-                    self.library.joined_notify_begin(token, (ctypes.c_uint64 * 8)(*staged.identity))
+                    self.library.joined_notify_begin(token, (ctypes.c_uint64 * 7)(*staged.identity))
                 elif name == "activate_run" and event == "return":
                     if not capture_receipts:
                         if staged.identity in tagged:
@@ -298,7 +296,7 @@ class NativeNotifications:
                     and staged.chip_run.launched
                 ):
                     assert _flush_host_log(1000), "launch receipt log flush failed"
-                    self.library.joined_notify_launched((ctypes.c_uint64 * 8)(*staged.identity))
+                    self.library.joined_notify_launched((ctypes.c_uint64 * 7)(*staged.identity))
                     launched.add(staged.identity)
 
             sys.setprofile(profile)

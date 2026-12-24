@@ -37,7 +37,6 @@ class TestVectorAdd(SceneTestCase):
             "platforms": ["a6"],
             "manual": True,
             "params": {},
-            "config": {"outer_calendar_hash": 0},
         }
     ]
 

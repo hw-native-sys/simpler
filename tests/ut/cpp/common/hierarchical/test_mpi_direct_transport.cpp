@@ -48,7 +48,6 @@ std::vector<uint8_t> make_hello(uint64_t features = remote_l3::FEATURE_TASK_CANC
     remote_l3::HelloPayload hello;
     hello.session_id = SESSION_ID;
     hello.worker_id = worker_id;
-    hello.protocol_version = remote_l3::PROTOCOL_VERSION;
     hello.feature_flags = features;
     hello.comm_profile = "sim";
     hello.ready_state = remote_l3::ReadyState::READY;
@@ -412,7 +411,6 @@ TEST(MpiDirectTransport, RejectsHelloProfileAndSessionMismatch) {
         remote_l3::HelloPayload hello;
         hello.session_id = mismatch_profile ? SESSION_ID : SESSION_ID + 1;
         hello.worker_id = WORKER_ID;
-        hello.protocol_version = remote_l3::PROTOCOL_VERSION;
         hello.comm_profile = mismatch_profile ? "other" : "sim";
         hello.ready_state = remote_l3::ReadyState::READY;
         hub->deliver(

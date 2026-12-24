@@ -154,11 +154,9 @@ TEST(SimRegionBanksTest, InvalidCalendarPgoModeRejectedAndContextRemainsReusable
     }
     CallConfig valid{};
     valid.calendar_pgo_mode = static_cast<int32_t>(CalendarPgoMode::GraphOnly);
-    valid.set_outer_calendar_hash(42u);
     ASSERT_EQ(simpler_prepare_run(&runner, storage.handle(), kCallableId, nullptr, &valid, &descriptor), 0);
     const auto *state = static_cast<const NativeRunContext<SimDeviceRunnerBase> *>(storage.handle());
     EXPECT_EQ(state->host_api.calendar_pgo_mode(), CalendarPgoMode::GraphOnly);
-    EXPECT_EQ(state->host_api.outer_calendar_hash(), std::optional<uint64_t>{42u});
     EXPECT_EQ(simpler_finalize_run(&runner, storage.handle()), 0);
 }
 }  // namespace

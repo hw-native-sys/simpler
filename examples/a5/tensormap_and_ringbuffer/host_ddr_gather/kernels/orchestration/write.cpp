@@ -16,6 +16,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
     return OrchestrationConfig{.expected_arg_count = 3};
 }
 __attribute__((visibility("default"))) void host_ddr_write(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     CoreTaskArgs output;
     output.add_input(args.tensor(0).ref());
     output.add_output(args.tensor(1).ref());

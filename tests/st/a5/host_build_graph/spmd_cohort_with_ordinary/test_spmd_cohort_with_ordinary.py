@@ -166,7 +166,6 @@ def _run(worker, handle, cohort_count, ordinary_count, output_prefix=None):
         args.add_scalar(ORDINARY_HOLD_MS)
         args.add_scalar(BARRIER_WAIT_MS)
         config = CallConfig()
-        config.outer_calendar_hash = ordinary_count
         if output_prefix is not None:
             config.enable_chip_swimlane = 3
             config.output_prefix = str(output_prefix)

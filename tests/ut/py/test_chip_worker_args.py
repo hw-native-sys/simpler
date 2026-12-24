@@ -12,7 +12,6 @@ import ctypes
 import gc
 import threading
 import weakref
-from unittest.mock import MagicMock
 
 import pytest
 from simpler import WorkerSpec, buffer_export
@@ -25,7 +24,6 @@ from simpler.buffer import (
     mint_owner_instance_id,
     wrap_device_malloc,
 )
-from simpler.orchestrator import Orchestrator
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -39,7 +37,7 @@ from simpler.task_interface import (
     Tensor,
     TensorArgType,
 )
-from simpler.worker import Worker, _Lifecycle
+from simpler.worker import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 
@@ -108,13 +106,9 @@ def test_a6_calendar_submission_contract():
     try:
         with pytest.raises(NotImplementedError, match="VMM"):
             worker._vmm_request(0, buffer_export._ControlOp.ALLOCATE, 64)
-        handle = worker.register(target)
-        state = worker._resolve_handle(handle, expected_namespace="LOCAL_CHIP")
+        worker.register(target)
         cfg = CallConfig()
-        with pytest.raises(ValueError, match="outer_calendar_hash"):
-            worker._validate_chip_submit_config(state, cfg)
-        cfg.outer_calendar_hash = 0
-        worker._validate_chip_submit_config(state, cfg)
+        worker._validate_chip_submit_config(cfg)
         for flag, message in (
             ("enable_core_swimlane", "Core Swimlane"),
             ("enable_chip_swimlane", "Chip Swimlane"),
@@ -122,7 +116,7 @@ def test_a6_calendar_submission_contract():
         ):
             setattr(cfg, flag, True)
             with pytest.raises(ValueError, match=message):
-                worker._validate_chip_submit_config(state, cfg)
+                worker._validate_chip_submit_config(cfg)
             setattr(cfg, flag, False)
     finally:
         worker.close()
@@ -139,80 +133,6 @@ def test_register_validates_callable_pgo_option():
         assert worker.register(target).hashid
     finally:
         worker.close()
-
-
-def test_a5_hbg_submission_entry_requires_outer_calendar_hash(monkeypatch):
-    target = ChipCallable.build(signature=[], func_name="test", binary=b"x", children=[])
-
-    l2 = Worker(level=2, platform="a5sim", runtime="host_build_graph")
-    try:
-        l2._chip_worker = MagicMock()
-        l2._lifecycle = _Lifecycle.READY
-        default_handle = l2.register(target)
-        no_pgo_handle = l2.register(target, disable_pgo=True)
-
-        with pytest.raises(ValueError, match="CallConfig.outer_calendar_hash must be set"):
-            l2.run(default_handle)
-        with pytest.raises(ValueError, match="CallConfig.outer_calendar_hash must be set"):
-            l2.submit(default_handle)
-        with pytest.raises(ValueError, match="CallConfig.outer_calendar_hash must be set"):
-            l2.prepare_submission(default_handle, caller_stream=1)
-
-        state_no_pgo = l2._resolve_handle(no_pgo_handle, expected_namespace="LOCAL_CHIP")
-        state_default = l2._resolve_handle(default_handle, expected_namespace="LOCAL_CHIP")
-        for mode in ("default", "graph_only", "disabled"):
-            cfg = CallConfig()
-            cfg.calendar_pgo_mode = mode
-            with pytest.raises(ValueError, match="CallConfig.outer_calendar_hash must be set"):
-                l2.submit(default_handle, config=cfg)
-            l2._validate_outer_calendar_hash_for_chip_submit(state_no_pgo, cfg)
-            for bucket in (0, 7, (1 << 64) - 1):
-                cfg.outer_calendar_hash = bucket
-                l2._validate_outer_calendar_hash_for_chip_submit(state_default, cfg)
-    finally:
-        l2._lifecycle = _Lifecycle.NEW
-        l2._chip_worker = None
-        l2.close()
-
-    # Workers with Calendar caching disabled or unavailable do not require outer_calendar_hash.
-    for platform, runtime, disable_pgo in (
-        ("a5sim", "host_build_graph", True),
-        ("a6", "host_build_graph", True),
-        ("a5sim", "tensormap_and_ringbuffer", False),
-        ("a2a3sim", "host_build_graph", False),
-        ("wsesim", "host_build_graph", False),
-    ):
-        other = Worker(level=2, platform=platform, runtime=runtime, disable_pgo=disable_pgo)
-        try:
-            handle = other.register(target)
-            state = other._resolve_handle(handle, expected_namespace="LOCAL_CHIP")
-            other._validate_chip_submit_config(state, CallConfig())
-        finally:
-            other.close()
-
-    # L3 Orchestrator.submit_next_level and submit_next_level_group enforce the same rule on LOCAL_CHIP.
-    l3 = Worker(level=3, platform="a5sim", runtime="host_build_graph", device_ids=[0, 1], num_sub_workers=0)
-    try:
-        l3_handle = l3.register(target)
-        l3_no_pgo = l3.register(target, disable_pgo=True)
-        fake_cpp_orch = MagicMock()
-        orch = Orchestrator(fake_cpp_orch, worker=l3)
-        with pytest.raises(ValueError, match="CallConfig.outer_calendar_hash must be set"):
-            orch.submit_next_level(l3_handle, TaskArgs(), worker=0)
-        with pytest.raises(ValueError, match="CallConfig.outer_calendar_hash must be set"):
-            orch.submit_next_level_group(l3_handle, [TaskArgs(), TaskArgs()], workers=[0, 1])
-        assert fake_cpp_orch.submit_next_level.call_count == 0
-        assert fake_cpp_orch.submit_next_level_group.call_count == 0
-
-        orch.submit_next_level(l3_no_pgo, TaskArgs(), worker=0)
-        explicit_zero = CallConfig()
-        explicit_zero.outer_calendar_hash = 0
-        orch.submit_next_level(l3_handle, TaskArgs(), explicit_zero, worker=0)
-        orch.submit_next_level_group(l3_handle, [TaskArgs(), TaskArgs()], explicit_zero, workers=[0, 1])
-        assert fake_cpp_orch.submit_next_level.call_count == 2
-        assert fake_cpp_orch.submit_next_level_group.call_count == 1
-    finally:
-        l3.close()
 
 
 @pytest.mark.parametrize(

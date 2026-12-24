@@ -67,6 +67,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     const int32_t core = static_cast<int32_t>(args.scalar<int64_t>(0));
     const bool graph = args.scalar<int64_t>(1) != 0;
     const int32_t target = static_cast<int32_t>(args.scalar<int64_t>(2));
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(core, graph));
     const uint32_t region[]{32}, out_shape[]{kOutputWords};
     TaskId previous = TaskId::invalid();
     for (uint32_t instance = 0; instance < 2; ++instance) {

@@ -376,9 +376,7 @@ def transport(consumer, monkeypatch, tmp_path):
             raise RuntimeError("recorded unknown completion")
 
     bridge = SimpleNamespace(enqueue=enqueue, finish_current_stream=finish)
-    helpers = consumer._helpers()
-    monkeypatch.setattr(helpers, "_load_bridge", lambda path: bridge)
-    monkeypatch.setattr(consumer, "_helpers", lambda: helpers)
+    monkeypatch.setattr(consumer, "_helpers", lambda: SimpleNamespace(_load_bridge=lambda path: bridge))
     yield SimpleNamespace(worker=worker, events=events, state=state, torch=torch, root=tmp_path / "captures")
     for run_id in tuple(worker._chip_source_uses):
         worker._release_source_uses(run_id)

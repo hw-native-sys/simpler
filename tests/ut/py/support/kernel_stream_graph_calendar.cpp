@@ -21,6 +21,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
     return OrchestrationConfig{.expected_arg_count = 1};
 }
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     GraphTaskArgs graph;
     graph.add_inout(args.tensor(0).ref());
     rt_submit_graph(&body, graph, simpler::hbg::GraphSubmitOptions{0});

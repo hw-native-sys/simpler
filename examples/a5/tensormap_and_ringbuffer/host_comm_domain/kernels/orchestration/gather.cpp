@@ -40,6 +40,7 @@ __attribute__((visibility("default"))) void host_comm_domain(const ChipTaskArgs 
     gather.add_output(args.tensor(1).ref());
     gather.add_scalar(args.scalar<uint64_t>(0));
     const auto blocks = args.scalar<int32_t>(1);
+    rt_set_outer_calendar_hash(blocks);
     gather.launch_spec.set_block_num(static_cast<int16_t>(blocks));
     gather.launch_spec.set_require_sync_start(blocks > 1);
     enable_deferred_completion(gather.launch_spec, 0);

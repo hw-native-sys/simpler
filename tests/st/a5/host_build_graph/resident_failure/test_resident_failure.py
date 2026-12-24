@@ -620,7 +620,6 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
             prefix = artifacts / ("recovered" if recovery else "failed" if duration else "healthy")
             prefix.mkdir()
             config = CallConfig()
-            config.outer_calendar_hash = 0
             config.enable_chip_swimlane = 4
             config.output_prefix = str(prefix)
             before = worker.scheduler_mode_publish_count

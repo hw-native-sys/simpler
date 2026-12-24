@@ -70,11 +70,7 @@ def _check(device, output, mode):
             a.fill_(2)
             b.fill_(3)
 
-            def run(args=frame["args"], config=None, *, outer_hash=0):
-                if config is None:
-                    config = task_interface.CallConfig()
-                if config.outer_calendar_hash is None:
-                    config.outer_calendar_hash = outer_hash
+            def run(args=frame["args"], config=None):
                 result.fill_(-1)
                 ticket = worker.submit(handle, args, config, caller_stream=stream.npu_stream)
                 stream.synchronize()
@@ -108,14 +104,13 @@ def _check(device, output, mode):
             if mode == "diagnostic":
                 other = example["_frame_args"](frame["buffers"], (1, *example["SHAPE"]))
                 config = task_interface.CallConfig()
-                config.outer_calendar_hash = 1
                 config.enable_chip_swimlane = 2
                 config.output_prefix = str(output.parent / "diagnostic")
                 run(other, config)
                 # Observe STORE while the first key's background read is still held.
                 seen = [e for e in cache_events() if e[2] != key]
                 assert [e[0] for e in seen] == ["MISS", "STORE"], seen
-                run(other, outer_hash=1)
+                run(other)
                 hits = [e for e in cache_events() if e[0] == "HIT"]
                 assert hits == [("HIT", seen[1][1], seen[1][2])], hits
 

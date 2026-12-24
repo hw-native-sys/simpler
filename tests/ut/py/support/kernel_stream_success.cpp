@@ -13,5 +13,7 @@ extern "C" {
 __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
     return OrchestrationConfig{.expected_arg_count = 0};
 }
-__attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &) {}
+__attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &) {
+    rt_set_outer_calendar_hash(0);
+}
 }

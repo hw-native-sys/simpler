@@ -206,7 +206,7 @@ L4 registers each `ChipCallable` across all device-owning children. These
 children must use the same runtime for registration. Use the same Simpler
 build on every host. A nested `deployment` uses the default Calendar PGO
 policy. With `WorkerSpec`, set the policy once at the root for the entire tree.
-Supply `CallConfig.outer_calendar_hash` on chip submissions when caching is enabled.
+Each chip chooses its Calendar bucket inside its C++ orchestration.
 
 Each L3 owns the L2s in its `device_ids` list. A `None` entry in `device_ips` places that L2 on the
 L3's own host. Device numbers are local to a host, so two hosts can both
@@ -903,7 +903,6 @@ AICPU thread count from the device topology and workload.
 | `enable_dep_gen` | `0` | Emit the dependency graph |
 | `enable_scope_stats` | `0` | Writes `<output_prefix>/recording_N/execution_M/scope_stats/scope_stats.jsonl` |
 | `calendar_pgo_mode` | `0` | A5 and A6 HBG training on a cache miss. `0` (`"default"`) trains both scopes, `1` (`"graph_only"`) trains only sub-Graphs, `2` (`"disabled"`) trains neither |
-| `outer_calendar_hash` | `None` | Top-level Calendar bucket (`0..2**64 - 1`, or `None` to clear). Required in all three modes on A5, a5sim and A6 `host_build_graph` chip submissions unless the Worker or Callable sets `disable_pgo=True` |
 | `output_prefix` | `""` | **Required whenever any diagnostic is enabled** |
 
 `validate()` runs at every submit/run entry point and throws if a diagnostic is
@@ -915,13 +914,12 @@ For example, switching from `"disabled"` to `"default"` with the same buckets
 reuses those plans without training while they remain cached. Worker or
 Callable `disable_pgo=True` bypasses both caches.
 
-Set `outer_calendar_hash` on each chip submission, including those made by
-an L3 orchestrator, whenever caching is enabled.
-A bucket may reuse the same task order, dependency edges, launch widths,
-Graph positions and synchronization constraints across changing addresses and
-scalar values. For example, if an orchestration emits one task per active row,
-set `config.outer_calendar_hash = active_rows` before each submission when all
-other scheduling decisions are fixed. Use separate buckets for incompatible
+In A5, a5sim and A6 HBG, the top-level C++ orchestration must call
+[`rt_set_outer_calendar_hash(uint64_t)`](../../zh-cn/design/hbg-outer-calendar-hash.md)
+once per bind when caching is enabled. All three PGO modes require a key.
+The call can follow task construction. Use zero for a fixed schedule, or
+call `rt_set_outer_calendar_hash(active_rows)` if only the row count determines
+the outer schedule. Use separate buckets for incompatible
 layouts. Set `SIMPLER_HBG_CALENDAR_DFX_ENABLE=1` before the first call to
 diagnose a structure mismatch. DFX checks both scopes in all three modes.
 Graph Config checks remain active even when caching is disabled. A bucket

@@ -33,14 +33,7 @@ def _submit_frame(frame, runs, submissions):
     frame["callback_thread"] = threading.get_native_id()
     # Publication to the caller's retained list precedes any later host error.
     # The exception is not a device-completion or cancellation proof.
-    runs.append(
-        frame["worker"].submit(
-            frame["callable"],
-            frame["args"],
-            reference._default_call_config(),
-            caller_stream=frame["raw_stream"],
-        )
-    )
+    runs.append(frame["worker"].submit(frame["callable"], frame["args"], caller_stream=frame["raw_stream"]))
     submissions.append(frame["index"])
     if frame["index"] == 0:
         raise RuntimeError(_ERROR)

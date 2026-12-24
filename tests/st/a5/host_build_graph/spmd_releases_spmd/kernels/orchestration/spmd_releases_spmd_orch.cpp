@@ -40,6 +40,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     const simpler::hbg::Tensor &out = args.tensor(0).ref();
     const int64_t block_num = args.scalar<int64_t>(0);
     const int64_t stages = args.scalar<int64_t>(1);
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(block_num, stages));
     const int64_t repeats = args.scalar<int64_t>(2);
 
     TaskId previous{};

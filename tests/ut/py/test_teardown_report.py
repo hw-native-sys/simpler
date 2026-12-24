@@ -32,7 +32,6 @@ import simpler.worker as worker_module
 from simpler.task_interface import (
     MAILBOX_ARGS_CAPACITY,
     MAILBOX_OFF_TEARDOWN_REPORT,
-    MAILBOX_TASK_PROTOCOL_VERSION,
     SIMPLER_TEARDOWN_REPORT_BYTES,
     TEARDOWN_REPORT_SCHEMA,
 )
@@ -338,7 +337,6 @@ def test_a_record_breaking_an_identity_reads_as_unknown(name, raw):
 def test_python_and_cpp_agree_on_the_record_placement():
     assert worker_module._OFF_TEARDOWN_REPORT == MAILBOX_OFF_TEARDOWN_REPORT
     assert worker_module._MAILBOX_ARGS_CAPACITY == MAILBOX_ARGS_CAPACITY
-    assert worker_module._TASK_PROTOCOL_VERSION == MAILBOX_TASK_PROTOCOL_VERSION
 
 
 def test_the_record_is_reserved_below_the_shutdown_word_and_above_the_args_blob():

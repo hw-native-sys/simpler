@@ -39,6 +39,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 }
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    rt_set_outer_calendar_hash(0);
     recordings.store(0, std::memory_order_relaxed);
     for (int i = 0; i < 4; ++i) {
         GraphTaskArgs graph;

@@ -18,6 +18,7 @@ extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orch
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const uint32_t lanes = rt_available_aiv_count();
     const uint64_t posts = args.scalar<uint64_t>(2);
+    rt_set_outer_calendar_hash(posts);
     always_assert(lanes > 0 && lanes <= sdma_reuse::kMaxLanes && lanes % 2 == 0);
     always_assert(posts == 1 || posts == sdma_reuse::kPostsPerLane);
     CoreTaskArgs task;

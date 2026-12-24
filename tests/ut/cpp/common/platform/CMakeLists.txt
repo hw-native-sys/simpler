@@ -1059,7 +1059,13 @@ tmr_case(test_native_admission.cpp
     LINK @arch@_ut_support ${CMAKE_DL_LIBS})
 
 add_library(native_observation_orch MODULE
-    ${CMAKE_SOURCE_DIR}/support/native_admission/framework_observation_orch.cpp)
+    ${CMAKE_SOURCE_DIR}/support/native_admission/framework_observation_orch.cpp
+    ${HBG_HOST_DIR}/orchestration/orch_binding.cpp)
+target_include_directories(native_observation_orch PRIVATE
+    ${SIMPLER_SRC}/common
+    ${SIMPLER_SRC}/common/task_interface
+    ${SIMPLER_COMMON_PLATFORM_DIR}/include
+    ${SIMPLER_SRC}/common/host_build_graph)
 foreach(_arch IN ITEMS a2a3 a5)
     foreach(_rt IN ITEMS tmr hbg)
         target_compile_definitions(test_${_arch}_${_rt}_native_admission PRIVATE

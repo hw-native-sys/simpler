@@ -111,6 +111,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     const simpler::hbg::Tensor &task_state = args.tensor(0).ref();
     int64_t graph_case = args.scalar<int64_t>(0);
     int64_t core_type = args.scalar<int64_t>(1);
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(graph_case, core_type, args.scalar<int64_t>(2)));
     switch (graph_case) {
     case 0:
         build_chain(task_state, core_type, args.scalar<int64_t>(2));

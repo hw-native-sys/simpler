@@ -23,7 +23,7 @@ void record_entry(const ChipTaskArgs &args, OrchContext *&binding, uint32_t outp
     uint32_t shape[] = {output_bytes};
     GraphTaskArgs boundary;
     boundary.add_input(args.tensor(0).ref());
-    auto graph = orch.graph_begin(0x521, boundary);
+    auto graph = orch.graph_begin(0x521, boundary, simpler::hbg::GraphCalendarHint{0x521, 0, 1});
     ASSERT_TRUE(graph.recording);
     ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
     CoreTaskArgs task;
@@ -33,6 +33,7 @@ void record_entry(const ChipTaskArgs &args, OrchContext *&binding, uint32_t outp
     ASSERT_TRUE(orch.submit_dummy_task(task).task_id().is_valid());
     ASSERT_TRUE(orch.graph_end());
     orch.graph_commit();
+    if (!omit_outer_calendar_hash) binding->ops->set_outer_calendar_hash(binding, 0);
     binding = nullptr;
     if (auto hook = std::exchange(callback_hook, {})) hook();
     if (refuse_after_callback) control().ceiling = control().bytes;

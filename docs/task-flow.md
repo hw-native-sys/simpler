@@ -204,9 +204,6 @@ struct CallConfig {
     int32_t enable_scope_stats = 0;
     int32_t core_swimlane_ring_size_mib = 0;
     int32_t calendar_pgo_mode = 0;
-    int32_t has_outer_calendar_hash = 0;
-    int32_t outer_calendar_hash_reserved_ = 0;
-    uint64_t outer_calendar_hash = 0;
     char    output_prefix[1024] = {};
 };
 ```

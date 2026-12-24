@@ -79,7 +79,6 @@ def test_independent_interleaved(st_platform, st_device_ids, tmp_path, partial, 
             output = tmp_path / f"repeat{repeat}"
             output.mkdir()
             config = CallConfig()
-            config.outer_calendar_hash = 0
             config.enable_chip_swimlane = 1
             config.enable_dep_gen = True
             config.output_prefix = str(output)

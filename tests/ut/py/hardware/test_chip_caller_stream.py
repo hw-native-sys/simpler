@@ -164,9 +164,7 @@ def _run(arch, runtime, device, borrowed):
                     )
                     == 0
                 )
-            cfg = CallConfig()
-            cfg.outer_calendar_hash = 0
-            run = worker._submit_chip_run_direct(0, args, cfg, caller_stream=stream.value)
+            run = worker._submit_chip_run_direct(0, args, CallConfig(), caller_stream=stream.value)
             assert run.launched
             runs.append(run)
             # This test probes native admission directly. These handles bridge

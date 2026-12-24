@@ -222,6 +222,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     const std::array<uint32_t, 1> shape{seed.shapes[0]};
     TensorCreateInfo tmp(shape.data(), 1, DataType::INT32);
     const int64_t inject = args.scalar<int64_t>(0) != 0 ? int64_t{1} : int64_t{0};
+    rt_set_outer_calendar_hash(inject);
     CoreTaskArgs f0;
     f0.launch_spec.set_may_defer(true);
     f0.add_input(seed); f0.add_output(tmp); f0.add_scalar(inject);
@@ -283,7 +284,6 @@ def _run_graph_wait_lane_error_pass(platform, device, workdir, inject_error):
         args.add_tensor(bufs[2].tensor(shapes=(256,), dtype=DataType.INT32), TensorArgType.OUTPUT_EXISTING)
         args.add_scalar(int(inject_error))
         cfg = CallConfig()
-        cfg.outer_calendar_hash = int(inject_error)
         cfg.enable_chip_swimlane = 2
         cfg.output_prefix = str(workdir / ("err_cap" if inject_error else "ok_cap"))
         try:

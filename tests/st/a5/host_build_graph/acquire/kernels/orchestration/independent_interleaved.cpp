@@ -20,6 +20,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const bool partial = args.scalar<int64_t>(0) != 0;
+    rt_set_outer_calendar_hash(partial);
     const int64_t spin_limit = args.scalar<int64_t>(1);
     for (int i = 0; i < 3; ++i) {
         const int32_t available = i == 2 ? rt_available_aiv_count() : rt_available_cluster_count();

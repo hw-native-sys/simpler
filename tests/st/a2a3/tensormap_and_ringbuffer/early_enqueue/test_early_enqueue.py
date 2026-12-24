@@ -310,7 +310,7 @@ def _run_key(identity):
     comparable with what the parent can see. A frame that has never carried a run reads as dispatch
     zero and is not a key.
     """
-    _protocol, _run_id, slot_id, _generation, dispatch_id, *_rest = identity
+    _run_id, slot_id, _generation, dispatch_id, *_rest = identity
     return None if dispatch_id == 0 else (dispatch_id, slot_id)
 
 
@@ -353,7 +353,7 @@ def _dispatch_floor(frames):
     while True:
         snapshot = _coherent_snapshot(frames)
         if snapshot is not None:
-            return max((identity[4] for identity, _, _ in snapshot), default=0)
+            return max((identity[3] for identity, _, _ in snapshot), default=0)
         if time.monotonic() >= deadline:
             raise AssertionError("the mailbox frames never read coherently, so no dispatch floor could be taken")
         time.sleep(0.001)

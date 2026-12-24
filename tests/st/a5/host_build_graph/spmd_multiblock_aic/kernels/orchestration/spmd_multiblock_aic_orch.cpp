@@ -26,6 +26,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const int64_t block_num = args.scalar<int64_t>(0);
     const int64_t aiv = args.scalar<int64_t>(1);
+    rt_set_outer_calendar_hash(simpler::hbg::config_hash(block_num, aiv));
     CoreTaskArgs root;
     root.add_inout(args.tensor(0).ref());
     root.launch_spec.set_block_num(static_cast<int32_t>(block_num));

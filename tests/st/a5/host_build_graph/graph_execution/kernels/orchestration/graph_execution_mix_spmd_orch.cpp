@@ -60,6 +60,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const int64_t requested = args.scalar<int64_t>(0);
+    rt_set_outer_calendar_hash(requested);
     const int64_t capacity = rt_available_cluster_count();
     if (requested != 0 && (requested < 2 || requested >= capacity))
         throw std::invalid_argument("Graph partial sync width must be at least two and below cluster capacity");

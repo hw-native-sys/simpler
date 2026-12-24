@@ -169,7 +169,6 @@ def _run(arch, runtime, device, borrowed, root, diagnostic):
             folder = root / str(invocation)
             folder.mkdir()
             config = CallConfig()
-            config.outer_calendar_hash = 0
             field = {
                 "pmu": "enable_pmu",
                 "swimlane": "enable_chip_swimlane",

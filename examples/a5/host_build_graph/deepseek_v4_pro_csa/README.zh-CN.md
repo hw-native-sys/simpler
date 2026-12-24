@@ -31,10 +31,12 @@
 | `graph_contract.json`、`graph_contract.py` | 原图、依赖、tensor view 与逐 block 执行合同 |
 | `run.py`、`analyze_perf.py` | 正确性、性能、L1/L4 与调度来源验证 |
 
-HBG 适配只有三项：构图中的 Tensor 显式使用 `simpler::hbg::Tensor`；
-30 处 `set_core_num` 改为 `set_block_num`，表达式和任务不变；
-Host 读取的 `hc_attn_scale` 使用 `TensorTransfer.NONE`，它不是设备 kernel 输入。
-CPU 测试逆向还原前两项并检查原源码摘要，同时看护唯一的 Host-only 参数。
+HBG 编排显式使用 `simpler::hbg::Tensor`，30 处 `set_block_num` 沿用原
+`set_core_num` 表达式。入口通过 `rt_set_outer_calendar_hash` 按输入的第一维分桶，
+该维度决定 SPMD 的执行宽度。Host 使用 `TensorTransfer.NONE` 读取唯一的
+Host-only 参数 `hc_attn_scale`。CPU 测试逆向还原编排适配并校验原源码摘要。
+`graph_contract.json` 中的 `source_manifest_sha256` 标识当前清单，
+`capture_manifest_sha256` 保留采集图依赖时的清单摘要。
 不得通过减少 block、替换通信 kernel 或缩减计算负载通过测试。
 
 ## 2. 环境和数据

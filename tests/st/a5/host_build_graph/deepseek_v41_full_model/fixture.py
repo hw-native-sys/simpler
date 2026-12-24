@@ -167,7 +167,6 @@ class Fixture:
         core_swimlane_ring_size_mib=0,
     ):
         config = CallConfig()
-        config.outer_calendar_hash = 0
         if output_prefix is not None:
             config.output_prefix = str(output_prefix)
             config.enable_dep_gen = graph
