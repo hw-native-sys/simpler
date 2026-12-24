@@ -29,6 +29,11 @@ bool is_failure(EndpointOutcome outcome) {
     return outcome == EndpointOutcome::TASK_FAILURE || outcome == EndpointOutcome::ENDPOINT_FAILURE;
 }
 
+bool depends_on_preceding_group(const TaskSlotState &s) {
+    return s.queued_after != INVALID_SLOT &&
+           std::find(s.fanin_producers.begin(), s.fanin_producers.end(), s.queued_after) != s.fanin_producers.end();
+}
+
 bool is_terminal_group_state(GroupMemberState state) {
     return state == GroupMemberState::SUCCESS || state == GroupMemberState::FAILED ||
            state == GroupMemberState::SKIPPED;
@@ -166,7 +171,7 @@ void Scheduler::worker_done(WorkerCompletion completion) {
     }
     if (failure_reported) cfg_.manager->request_peer_cancel(s.run_id);
 
-    // Group aggregation: only push to completion queue when ALL workers done
+    // A failure can invalidate consumers before the last member returns.
     if (s.is_group()) {
         WorkerCompletion terminal = completion;
         {
@@ -217,6 +222,10 @@ void Scheduler::worker_done(WorkerCompletion completion) {
             }
 
             if (s.group_terminal_count.load(std::memory_order_acquire) < group_size) {
+                if (failure_reported && index == s.group_first_failure_index) {
+                    post_completion(std::move(completion), /*terminal=*/false);
+                    return;
+                }
                 lk.unlock();
                 notify_ready();
                 return;
@@ -251,11 +260,34 @@ void Scheduler::worker_done(WorkerCompletion completion) {
         cfg_.manager->request_peer_cancel(s.run_id);
     }
 
+    post_completion(std::move(completion), /*terminal=*/true);
+}
+
+void Scheduler::post_completion(WorkerCompletion result, bool terminal) {
     {
         std::lock_guard<std::mutex> lk(completion_mu_);
-        completion_queue_.push(std::move(completion));
+        completion_queue_.push({std::move(result), terminal});
     }
     completion_cv_.notify_one();
+}
+
+uint64_t Scheduler::drain_completions() {
+    uint64_t drained = 0;
+    for (;;) {
+        CompletionEvent event;
+        {
+            std::lock_guard<std::mutex> lk(completion_mu_);
+            if (completion_queue_.empty()) return drained;
+            event = std::move(completion_queue_.front());
+            completion_queue_.pop();
+        }
+        if (event.terminal) {
+            on_task_complete(event.result);
+        } else {
+            poison_task(event.result.task_slot, event.result.error_message);
+        }
+        ++drained;
+    }
 }
 
 void Scheduler::notify_ready() {
@@ -326,18 +358,7 @@ void Scheduler::run() {
         const bool endpoint_changed = cfg_.manager->progress();
 
         // Phase 1: drain completions
-        [[maybe_unused]] uint64_t drained = 0;
-        while (true) {
-            WorkerCompletion completion;
-            {
-                std::lock_guard<std::mutex> lk(completion_mu_);
-                if (completion_queue_.empty()) break;
-                completion = std::move(completion_queue_.front());
-                completion_queue_.pop();
-            }
-            on_task_complete(completion);
-            drained++;
-        }
+        const auto drained = drain_completions();
 
 #if SIMPLER_HOST_STRACE
         const int64_t drain_end_ns = trace_loop ? simpler::host_trace::now_ns() : 0;
@@ -373,17 +394,7 @@ void Scheduler::run() {
         // Exit when stop requested and all workers idle
         if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::STOPPING) {
             if (!cfg_.manager->any_busy()) {
-                // Final drain
-                while (true) {
-                    WorkerCompletion completion;
-                    {
-                        std::lock_guard<std::mutex> lk(completion_mu_);
-                        if (completion_queue_.empty()) break;
-                        completion = std::move(completion_queue_.front());
-                        completion_queue_.pop();
-                    }
-                    on_task_complete(completion);
-                }
+                drain_completions();
                 break;  // loop_lk released on scope exit before exiting run()
             }
         }
@@ -397,13 +408,26 @@ void Scheduler::run() {
 // on_task_complete / try_consume
 // =============================================================================
 
+void Scheduler::release_fanin(TaskSlot consumer, TaskSlotState &next) {
+    // A BUILDING consumer picks up this credit when submit publishes its count.
+    next.fanin_released.fetch_add(1, std::memory_order_acq_rel);
+    if (try_mark_ready(next)) cfg_.enqueue_ready_cb(consumer);
+}
+
 void Scheduler::on_task_complete(const WorkerCompletion &completion) {
     TaskSlot slot = completion.task_slot;
     TaskSlotState &s = *cfg_.ring->slot_state(slot);
     bool failed = is_failure(completion.outcome);
 
-    std::string failure_message;
-    if (failed) failure_message = completion.error_message;
+    // Device FIFO ordering is sufficient to start work. A successful result
+    // also needs the retained producer's final status, even after physical END.
+    if (!failed && depends_on_preceding_group(s)) {
+        auto &producer = *cfg_.ring->slot_state(s.queued_after);
+        if (producer.state.load(std::memory_order_acquire) == TaskState::RUNNING) {
+            producer.delivered_consumer = slot;
+            return;
+        }
+    }
 
     // The transition and the consumer snapshot are one decision, taken under
     // fanout_mu. A task wiring itself onto this slot holds the same lock while
@@ -419,7 +443,8 @@ void Scheduler::on_task_complete(const WorkerCompletion &completion) {
         std::lock_guard<std::mutex> lk(s.fanout_mu);
         consumers = s.fanout_consumers;
         producers = s.fanin_producers;
-        if (failed) s.failure_message.swap(failure_message);
+        if (failed && s.failure_message.empty()) s.failure_message = completion.error_message;
+        failed = failed || !s.failure_message.empty();
         s.state.store(failed ? TaskState::FAILED : TaskState::COMPLETED, std::memory_order_release);
         if (s.completion) {
             if (failed) {
@@ -431,18 +456,18 @@ void Scheduler::on_task_complete(const WorkerCompletion &completion) {
     }
     for (TaskSlot consumer : consumers) {
         if (failed) {
-            poison_task(consumer, completion.error_message);
+            poison_task(consumer, s.failure_message);
             continue;
         }
-        TaskSlotState &cs = *cfg_.ring->slot_state(consumer);
-        cs.fanin_released.fetch_add(1, std::memory_order_acq_rel);
-        // A consumer still BUILDING is not readiable, and this release is not
-        // lost: submit's publication compares the pair under the same lock.
-        if (try_mark_ready(cs)) {
-            cfg_.enqueue_ready_cb(consumer);
-        }
+        // A Device edge was already satisfied at dispatch. Completion must
+        // never supply a second credit for a different dependency.
+        auto &next = *cfg_.ring->slot_state(consumer);
+        if (next.queued_after != slot) release_fanin(consumer, next);
     }
 
+    if (s.delivered_consumer != INVALID_SLOT) {
+        post_completion({s.delivered_consumer, 0, EndpointOutcome::SUCCESS, {}}, /*terminal=*/true);
+    }
     try_consume(slot);
 
     // Deferred release: release one fanout ref on each producer this task consumed.
@@ -459,7 +484,21 @@ void Scheduler::poison_task(TaskSlot slot, const std::string &root_message) {
     // Cancellation is the only contender allowed to take over an existing
     // debt, because it runs after graph submission has closed and therefore
     // knows a BUILDING slot no longer has a submitting owner.
-    if (!claimed.has_value()) return;
+    if (!claimed.has_value()) {
+        // A partially failed Group or an already published consumer keeps
+        // its resources until delivery. Reject its output immediately,
+        // including for a concurrent builder attaching a new consumer.
+        std::vector<TaskSlot> downstream;
+        {
+            std::lock_guard<std::mutex> lk(s.fanout_mu);
+            if (s.state.load(std::memory_order_acquire) != TaskState::RUNNING || !s.failure_message.empty()) return;
+            s.failure_message = root_message.empty() ? "device producer failed" : root_message;
+            downstream = s.fanout_consumers;
+        }
+        for (TaskSlot child : downstream)
+            poison_task(child, root_message);
+        return;
+    }
     // Claimed while submit was still wiring it: submit finishes the
     // propagation, using the counters only it can know are final.
     if (*claimed == TaskState::BUILDING) return;
@@ -877,7 +916,20 @@ Scheduler::dispatch_next_level_group(const std::optional<RunId> &run_snapshot, b
             workers.push_back(worker);
         }
         const auto bytes = s.remote_sidecar_for(0).stage_bytes;
-        if (!all_workers_idle || stage_budget_busy(bytes)) {
+        const auto *prev = s.queued_after == INVALID_SLOT ? nullptr : cfg_.ring->slot_state(s.queued_after);
+        // A partial failure can free a lane while its peers are still draining.
+        // Only actual consumers inherit the error. Independent work keeps normal admission.
+        const bool prior_failed = prev && prev->group_failed.load(std::memory_order_acquire);
+        if (prior_failed && depends_on_preceding_group(s)) {
+            if (!cfg_.ready_next_level_queues->pop_group_if_front(run_snapshot, slot)) return {};
+            poison_task(slot, prev->group_first_failure_message);
+            continue;
+        }
+        const bool ordered = !prepare_only && !all_workers_idle && prev && !prior_failed &&
+                             std::all_of(workers.begin(), workers.end(), [&](const WorkerThread *worker) {
+                                 return worker->can_queue_after(s.queued_after);
+                             });
+        if ((!all_workers_idle && !ordered) || stage_budget_busy(bytes)) {
             for (size_t i = 0; i < workers.size(); ++i) {
                 TaskSlot single_head = INVALID_SLOT;
                 const int32_t worker_id = s.target_worker_id(static_cast<int32_t>(i));
@@ -920,12 +972,15 @@ Scheduler::dispatch_next_level_group(const std::optional<RunId> &run_snapshot, b
             if (local_chips || (!prepare_only && s.remote_sidecar_for(0).prepare_host))
                 s.pending_host_prepares = group_size;
         }
-        bool cohort_group = !prepare_only && group_size >= 2;
+        bool cohort_group = !prepare_only && !ordered && group_size >= 2;
         for (int32_t i = 0; i < group_size && cohort_group; ++i) {
             cohort_group = use_active_cohort_prepare(run_snapshot, workers[static_cast<size_t>(i)]);
         }
         for (int32_t i = 0; i < group_size; ++i) {
-            dispatch_claimed(workers[i], WorkerDispatch{slot, i}, prepare_only, /*active_prepare=*/cohort_group);
+            // A fast rank may have finished while its peers are still
+            // running. Occupy its active lane before the singles phase.
+            const bool staged = prepare_only || (ordered && !workers[i]->idle());
+            dispatch_claimed(workers[i], WorkerDispatch{slot, i}, staged, /*active_prepare=*/cohort_group);
             if (!s.group_failed.load(std::memory_order_acquire)) continue;
             if (!prepare_only && !std::all_of(workers.begin(), workers.end(), [](const WorkerThread *worker) {
                     return worker->caps().kind == WorkerEndpointKind::LOCAL_MAILBOX;
@@ -948,6 +1003,15 @@ Scheduler::dispatch_next_level_group(const std::optional<RunId> &run_snapshot, b
                 workers[j]->complete_unpublished(WorkerDispatch{slot, j}, error);
             break;
         }
+        // Once this Group is out of the ready FIFO, its Device consumer
+        // can join the FIFO. can_queue_after still checks every chip's ACCEPT.
+        TaskSlot consumer;
+        {
+            std::lock_guard<std::mutex> lk(s.fanout_mu);
+            consumer = s.dispatch_consumer;
+        }
+        if (consumer != INVALID_SLOT && !s.group_failed.load(std::memory_order_acquire))
+            release_fanin(consumer, *cfg_.ring->slot_state(consumer));
     }
     return {};
 }

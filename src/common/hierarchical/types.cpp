@@ -15,6 +15,18 @@
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
+
+TaskSlot RunState::record_chip_submission(TaskSlot slot, const std::vector<int32_t> &targets) {
+    TaskSlot common = INVALID_SLOT;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        auto it = last_task_by_chip.try_emplace(targets[i], INVALID_SLOT).first;
+        const TaskSlot previous = std::exchange(it->second, slot);
+        if (i == 0) common = previous;
+        else if (previous != common) common = INVALID_SLOT;
+    }
+    return common;
+}
 
 // =============================================================================
 // TaskSlotState
@@ -24,12 +36,15 @@ void TaskSlotState::reset() {
     state.store(TaskState::FREE, std::memory_order_relaxed);
     run_id = INVALID_RUN_ID;
     pipeline_lease = PipelineSlotLease{};
+    queued_after = INVALID_SLOT;
+    delivered_consumer = INVALID_SLOT;
     fanin_count.store(0, std::memory_order_relaxed);
     fanin_released.store(0, std::memory_order_relaxed);
     failure_propagation_pending.store(false, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(fanout_mu);
         fanout_consumers.clear();
+        dispatch_consumer = INVALID_SLOT;
         fanout_total = 0;
     }
     fanout_released.store(0, std::memory_order_relaxed);
@@ -63,9 +78,10 @@ void TaskSlotState::reset() {
     group_terminal_count.store(0, std::memory_order_relaxed);
 }
 
-void TaskCompletion::attach() {
+void TaskCompletion::attach(const std::shared_ptr<RunState> &run) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (attached_) throw std::invalid_argument("TaskCompletion is already attached to a submission");
+    if (!run->success_fences.empty()) gated_run_ = run;
     attached_ = true;
 }
 
@@ -81,6 +97,29 @@ bool TaskCompletion::wait(std::optional<double> timeout) const {
     }
     std::unique_lock<std::mutex> lock(mutex_);
     if (!attached_) throw std::logic_error("TaskCompletion has no submission");
+    if (!timeout && !done_) {
+        // Success may require the caller to finish submission and resolve a
+        // predecessor outside its submit lock. Polling and bounded waits work.
+        if (auto run = gated_run_.lock()) {
+            const bool building = run->builder == std::this_thread::get_id() &&
+                                  run->phase.load(std::memory_order_acquire) == RunPhase::BUILDING;
+            for (const auto &gate : run->success_fences) {
+                auto pending = gate.lock();
+                if (!pending || !pending->activation_held.load(std::memory_order_acquire)) continue;
+                if (pending->predecessor_callback && pending->predecessor_callback->is_current()) {
+                    throw std::logic_error(
+                        "TaskCompletion.wait() cannot wait for work held by this completion callback"
+                    );
+                }
+                if (building) {
+                    throw std::logic_error(
+                        "TaskCompletion.wait() cannot block this callback behind a success_predecessor. "
+                        "Resolve the predecessor before submitting a feedback loop or wait after submission."
+                    );
+                }
+            }
+        }
+    }
     const auto ready = [this] {
         return done_;
     };

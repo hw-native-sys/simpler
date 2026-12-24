@@ -173,7 +173,11 @@ private:
     std::mutex loop_mu_;
 
     // Endpoint completion queue owned and drained by the Scheduler thread.
-    std::queue<WorkerCompletion> completion_queue_;
+    struct CompletionEvent {
+        WorkerCompletion result;
+        bool terminal;
+    };
+    std::queue<CompletionEvent> completion_queue_;
     std::mutex completion_mu_;
     std::condition_variable completion_cv_;
     uint64_t wake_generation_{0};
@@ -214,7 +218,10 @@ private:
     std::optional<ReservationStallEpisode> reservation_stall_episode_;
 
     void run();
+    void post_completion(WorkerCompletion result, bool terminal);
+    uint64_t drain_completions();
     void on_task_complete(const WorkerCompletion &completion);
+    void release_fanin(TaskSlot consumer, TaskSlotState &next);
     void poison_task(TaskSlot slot, const std::string &root_message);
 
     void try_consume(TaskSlot slot);

@@ -77,7 +77,7 @@ public:
                 overlapping.clear();
                 lookup_locked(run_id, key, view, overlapping);
                 for (TaskSlot producer : overlapping)
-                    record(producer);
+                    record(producer, key.address_kind);
             }
         }
         for (const auto &[key, view, tag] : args) {

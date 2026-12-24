@@ -148,9 +148,10 @@ in `python/simpler/worker.py`.
 
 `WorkerDispatch` begins with `{task_slot, group_index}`. `WorkerThread` assigns
 `dispatch_id` under the lane lock before endpoint submission and sets
-`prepare_only` for staged successors. A submission failure terminalizes that
-identity exactly once. The endpoint reads the run ID, lease, callable,
-config and argument source from `ring->slot_state(task_slot)`. The request frame
+`prepare_only` for staged successors awaiting activation. A submission
+failure terminalizes that identity exactly once. The endpoint reads the
+run ID, lease, callable, config and argument source from
+`ring->slot_state(task_slot)`. The request frame
 names a run-state entry by index and generation. The entry holds the dispatch
 identity through completion, even after the frame has been reused.
 
@@ -165,7 +166,12 @@ from the endpoint grant.
   Early activation preserves the task's staged lane while the predecessor
   owns the active lane. FIFO promotion moves the task to the active lane.
 - A local group can stage only when all target workers can take their
-  members. Its members retain the same task slot through promotion.
+  members. For [overlapping Groups in one run](orchestrator.md#group-ordering-within-a-run),
+  a busy worker uses its staged lane and an idle worker uses its active
+  lane. On local chips with group preparation, both receive
+  `ACTIVE_PREPARE_READY`. The endpoint records the scheduler's permission
+  to activate and waits for every member to report `NATIVE_PREPARED`
+  before publishing `ACTIVATE`. Each chip preserves its own execution order.
 
 For a multi-member group the Scheduler issues one dispatch per target,
 using the specified NEXT_LEVEL workers or distinct idle SUB workers.

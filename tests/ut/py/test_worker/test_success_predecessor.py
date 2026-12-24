@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import cast
 
 import pytest
+from simpler.task_interface import TaskArgs, TaskCompletion
 from simpler.worker import ExecutionContextRefused, RunHandle, Worker
 
 
@@ -364,6 +365,65 @@ def test_callback_cannot_wait_any_on_its_held_successor():
         held = worker.submit(noop, success_predecessor=first)
         first.result(timeout=3)
         held.result(timeout=3)
+
+
+@pytest.mark.parametrize("chained", [False, True])
+def test_completion_callback_cannot_wait_for_group_held_by_its_own_result(chained):
+    with Worker(level=4, num_sub_workers=0) as worker:
+        worker.add_worker(Worker(level=3, num_sub_workers=0))
+        entry = worker.register(lambda *_: None)
+        worker.init()
+        done = TaskCompletion()
+
+        def completion(error):
+            assert error is None
+            assert not done.wait(0)
+            with pytest.raises(RuntimeError, match="completion callback"):
+                done.wait()
+
+        def submit_group(orch, *_):
+            orch.submit_next_level_group(entry, [TaskArgs()], workers=[0], completion=done)
+
+        noop = worker.register(lambda *_: None, kind="orch")
+        first = worker.submit(noop, completion_callback=completion)
+        predecessor = worker.submit(noop, success_predecessor=first) if chained else first
+        held = worker.submit(worker.register(submit_group, kind="orch"), success_predecessor=predecessor)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            waiter = executor.submit(first.wait)
+            try:
+                waiter.result(timeout=5)
+            finally:
+                if not waiter.done() and held._run_id is not None:
+                    worker._resolve_held_run(held._run_id, False)
+        held.wait(timeout=3)
+        assert done.wait(0)
+
+
+@pytest.mark.parametrize("pending_gate", [False, True])
+def test_finalized_success_allows_group_feedback_unless_an_earlier_gate_remains(pending_gate):
+    with Worker(level=4, num_sub_workers=0) as worker:
+        worker.add_worker(Worker(level=3, num_sub_workers=0))
+        entry = worker.register(lambda *_: None)
+        worker.init()
+        noop = worker.register(lambda *_: None, kind="orch")
+        previous = worker.submit(noop)
+        previous.wait()
+        if pending_gate:
+            blocker = worker.submit(noop)
+            worker.submit(noop, success_predecessor=blocker)
+        done = TaskCompletion()
+
+        def submit_group(orch, *_):
+            orch.submit_next_level_group(entry, [TaskArgs()], workers=[0], completion=done)
+            if pending_gate:
+                with pytest.raises(RuntimeError, match="success_predecessor"):
+                    done.wait()
+            else:
+                assert done.wait()
+
+        successor = worker.submit(worker.register(submit_group, kind="orch"), success_predecessor=previous)
+        successor.wait(timeout=3)
+        assert done.wait(0)
 
 
 def test_async_callback_is_rejected_before_graph_construction():

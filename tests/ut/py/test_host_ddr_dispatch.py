@@ -77,9 +77,10 @@ def l3(monkeypatch):
     native_orch = MagicMock()
     run_ids = itertools.count(1)
 
-    def begin_run(hold_activation=False, enqueue_before_success=False):
+    def begin_run(hold_activation=False, enqueue_before_success=False, predecessor_callback=None):
         assert not hold_activation
         assert not enqueue_before_success
+        assert predecessor_callback is None
         return next(run_ids)
 
     native_orch._begin_run.side_effect = begin_run

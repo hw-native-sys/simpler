@@ -974,6 +974,7 @@ public:
      */
     bool can_dispatch() const;
     bool can_stage() const;
+    bool can_queue_after(TaskSlot predecessor) const;
     bool can_stage_in_run(const TaskSlotState &next, uint32_t depth) const;
     bool busy() const { return inflight_.load(std::memory_order_acquire) != 0; }
     void set_on_ended(std::function<void(WorkerCompletion)> callback) { on_ended_ = std::move(callback); }
@@ -1095,6 +1096,7 @@ private:
     struct LaneState {
         bool occupied{false};
         bool awaiting_cohort_activation{false};
+        bool device_accepted{false};
         bool cohort_staged{false};
         bool activation_requested{false};
         // The endpoint owns the sticky intent, including publication delayed
