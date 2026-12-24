@@ -1402,6 +1402,7 @@ class _TwoFrameLoopHarness:
         entry = self.buf[entry_off : entry_off + worker_mod.MAILBOX_RUN_ENTRY_STRIDE]
         try:
             worker_mod._write_entry_error(entry, 0)
+            worker_mod._store_entry_endpoint_identity(entry, None, 0)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_RUN_ID, run_id)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_SLOT_ID, index)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_LEASE_GENERATION, generation)
@@ -1982,11 +1983,21 @@ def test_mailbox_preserves_input_pool_offset_through_staging(monkeypatch):
 
 
 @pytest.mark.parametrize(("code", "message"), [(0, ""), (0, "note"), (7, ""), (7, "rejected")])
-def test_two_frame_success_uses_parent_defaults_unless_hook_provides_a_result(code, message):
+def test_two_frame_success_uses_parent_defaults_unless_hook_provides_a_result(code, message, monkeypatch):
+    """A failure publishes its identity even without text. A success never consumes it."""
+    from unittest.mock import Mock
+
+    from _task_interface import _ENDPOINT_FAILURE_IDENTITY_MAGIC
+
     harness = _TwoFrameLoopHarness(on_task_done_success=lambda: (code, message))
     try:
+        resource_id = 73
+        take = Mock(
+            return_value=dict(magic=_ENDPOINT_FAILURE_IDENTITY_MAGIC, kind=2, op=3, provider_resource_id=resource_id)
+        )
+        monkeypatch.setattr(harness.cw, "_take_endpoint_failure_identity", take, raising=False)
         harness.cw.completed[0].set()
-        harness.publish(0, 1)
+        harness.publish(0, 1, run_id=5, generation=11)
         with patch.object(worker_mod, "_write_entry_error", wraps=worker_mod._write_entry_error) as write:
             harness.start()
             harness.wait_state(0, worker_mod._TASK_FAILED if code else worker_mod._TASK_DONE)
@@ -1995,6 +2006,12 @@ def test_two_frame_success_uses_parent_defaults_unless_hook_provides_a_result(co
         assert struct.unpack_from("=i", harness.buf, offset + worker_mod._OFF_ENTRY_ERROR)[0] == code
         text = offset + worker_mod._OFF_ENTRY_ERROR_TEXT
         assert bytes(harness.buf[text : text + len(message) + 1]) == message.encode() + b"\x00"
+        if code:
+            take.assert_called_once_with(5, 0, 11, 1)
+        else:
+            take.assert_not_called()
+        resource = offset + worker_mod._OFF_ENTRY_ENDPOINT_RESOURCE_ID
+        assert struct.unpack_from("=Q", harness.buf, resource)[0] == (resource_id if code else 0)
     finally:
         harness.close()
 
@@ -4748,6 +4765,10 @@ class TestRunHandle:
                 assert task.id == 1
                 events.append("wait")
                 raise RuntimeError("native graph failure")
+
+            def _take_endpoint_failures(self, run_id):
+                assert run_id == 1
+                return []
 
             def _run_cancel_cleanup_failed(self, run_id):
                 assert run_id == 1
@@ -9690,6 +9711,9 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
 
 
 class _StubOrch:
+    def _take_endpoint_failures(self, run_id: int) -> list:
+        return []
+
     def _run_cancel_cleanup_failed(self, run_id: int) -> bool:
         return False
 
@@ -11047,3 +11071,29 @@ def test_public_run_identity_capacity_matches_bootstrap_grant_on_sim():
         runtime="host_build_graph",
     )
     assert worker.run_identity_capacity == 2
+
+
+def test_region_sweep_precedes_child_shutdown_in_teardown(monkeypatch):
+    """Region instances are swept before teardown broadcasts child shutdown.
+
+    ``_teardown_worker_tree`` releases region instances in its pre-transport
+    batch, then closes Worker-Chip orchestration mappings, and only then stores
+    SHUTDOWN into each child mailbox. Delegated release still needs those
+    mailboxes, so the sweep stays ahead of the broadcast.
+    """
+    worker = Worker(WorkerSpec(3))
+    calls: list[str] = []
+
+    def record(name: str):
+        def recorded(*_args: object, **_kwargs: object) -> None:
+            calls.append(name)
+
+        return recorded
+
+    monkeypatch.setattr(worker, "_sweep_region_instances", record("region-sweep"))
+    monkeypatch.setattr(worker, "_close_worker_chip_orch_comm", record("worker-chip-orch-comm"))
+    monkeypatch.setattr(worker, "_broadcast_child_shutdown", record("child-shutdown"))
+
+    worker._teardown_worker_tree(startup_abort=False)
+
+    assert calls.index("region-sweep") < calls.index("worker-chip-orch-comm") < calls.index("child-shutdown")

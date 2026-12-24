@@ -92,6 +92,11 @@ struct RuntimeOps {
     // collector. Always present in the struct to keep ops-table layout stable
     // across SIMPLER_DFX settings; set to nullptr at SIMPLER_DFX=0.
     void (*scope_set_site)(const char *file, int line);
+
+    // One endpoint-failure identity for this run. The first call stands;
+    // a null slot publishes nothing.
+    void (*report_endpoint_identity)(RuntimeContext *rt, uint64_t provider_resource_id, uint32_t kind, uint32_t op) =
+        nullptr;
 };
 
 // Per-ring capacities for this instance.

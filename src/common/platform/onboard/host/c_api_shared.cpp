@@ -3168,7 +3168,7 @@ enum class NativeFinalizeMode { Cleanup, FrameworkTransfer };
 
 static int finalize_native_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, simpler::runtime_status::ProgramError &error,
-    NativeFinalizeMode mode, char *detail = nullptr, size_t capacity = 0
+    NativeFinalizeMode mode, char *detail = nullptr, size_t capacity = 0, EndpointFailureIdentity *endpoint = nullptr
 ) try {
     OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_finalize_run");
     if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
@@ -3358,7 +3358,7 @@ static int finalize_native_run(
                     (void)copy_back_run_outputs_impl(nullptr, &state->host_api, execution_rc, 1);
                     state->failure_reported = true;
                 }
-                state->host_api.copy_orch_error(detail, capacity);
+                state->host_api.copy_orch_error(detail, capacity, endpoint);
                 validation_rc = finish_run_bindings(state);
                 if (validation_rc != 0) return validation_rc;
                 if (execution_rc == 0 && state->active_execution)
@@ -3507,8 +3507,15 @@ SimplerRunCleanup simpler_query_run_cleanup(DeviceContextHandle ctx, RuntimeHand
 
 SimplerFinalizeResult
 simpler_finalize_run_with_origin(DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity) {
+    return simpler_finalize_run_with_endpoint(ctx, runtime, detail, capacity, nullptr);
+}
+
+SimplerFinalizeResult simpler_finalize_run_with_endpoint(
+    DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity, EndpointFailureIdentity *endpoint
+) {
+    if (endpoint != nullptr) *endpoint = {};
     simpler::runtime_status::ProgramError error;
-    const int rc = finalize_native_run(ctx, runtime, error, NativeFinalizeMode::Cleanup, detail, capacity);
+    const int rc = finalize_native_run(ctx, runtime, error, NativeFinalizeMode::Cleanup, detail, capacity, endpoint);
     return error.report(rc);
 }
 
@@ -3524,13 +3531,7 @@ int simpler_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
     const NativeRunDescriptor *descriptor
 ) {
-    int rc = simpler_prepare_run(ctx, runtime, callable_id, args, config, descriptor);
-    if (rc != 0) return rc;
-    rc = simpler_launch_run(ctx, runtime);
-    if (rc == 0) rc = simpler_wait_run(ctx, runtime);
-    if (rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) return rc;
-    const auto result = simpler_finalize_run_with_origin(ctx, runtime, nullptr, 0);
-    return simpler::runtime_status::blocking_run_status(result, rc);
+    return run_native_synchronously(ctx, runtime, callable_id, args, config, descriptor);
 }
 
 uint64_t get_arena_bank_gm_heap_base_ctx(DeviceContextHandle ctx, uint32_t bank_id) {

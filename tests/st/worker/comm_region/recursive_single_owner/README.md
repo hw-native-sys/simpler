@@ -10,6 +10,12 @@ under architecture-specific `comm_region` or `worker/comm_domain` trees.
 | [`test_l4_two_hop.py`](test_l4_two_hop.py) | L4 → L3 → L2 | `a2a3sim`, `a2a3`, `a5sim`, `a5` |
 | [`test_fault_injection.py`](test_fault_injection.py) | L3/L4 fatal edges | `a2a3sim`, `a5sim` |
 
+The [endpoint failure cases](test_worker_owned_endpoint_error.py) run on
+A2/A3 and A5 simulators. The stream example uses two providers with the
+same local resource ID. A bad payload range isolates one allocation. The
+next run accesses a sibling mapping on the Host and completes a stream on
+the healthy provider. A bad header tests the fallback without an identity.
+
 Each L3 success case uses `Orchestrator.create_worker_chip_region`. Each L4
 success case uses `Worker._materialize_region_instance`. Both enter the same
 DRCT v2 materializer, which is the only region control path in the tree:

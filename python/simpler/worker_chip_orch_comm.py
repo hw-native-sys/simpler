@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,9 +21,10 @@ from .comm_region import (
     RegionInstanceState,
     SignalTestResult,
     WaitCmp,
+    WorkerOwnedRegionReason,
+    _RegionControlContextError,
 )
 
-_MAX_SIGNED_CHRONO_TIMEOUT_NS = 2**63 - 1
 WORKER_CHIP_ORCH_COMM_MAGIC = 0x4C334C32
 WORKER_CHIP_ORCH_COMM_ABI_MAJOR = 3
 WORKER_CHIP_ORCH_COMM_ABI_MINOR = 0
@@ -65,6 +67,13 @@ def worker_chip_orch_region_desc_from_local_views(
     )
 
 
+def _counter_value(value: int) -> int:
+    value = int(value)
+    if not -(1 << 31) <= value < (1 << 31):
+        raise ValueError("region counter operand must fit in int32")
+    return value
+
+
 class WorkerChipOrchCounter:
     def __init__(self, region: WorkerChipOrchRegion, offset: int) -> None:
         self._region = region
@@ -79,19 +88,22 @@ class WorkerChipOrchCounter:
         return int(self._region.descriptor.counter_base) + self._offset
 
     def notify(self, value: int, op: NotifyOp = NotifyOp.Set) -> None:
+        self._region._cover_dead_peer()
         self._region._ensure_live()
-        self._region._direct_counter_notify(self._offset, int(value), NotifyOp(op))
+        self._region._direct_counter_notify(self._offset, _counter_value(value), NotifyOp(op))
 
     def test(self, cmp_value: int, cmp: WaitCmp) -> SignalTestResult:
+        self._region._cover_dead_peer()
         self._region._ensure_live()
-        return self._region._direct_counter_test(self._offset, int(cmp_value), WaitCmp(cmp))
+        return self._region._direct_counter_test(self._offset, _counter_value(cmp_value), WaitCmp(cmp))
 
     def wait(self, cmp_value: int, cmp: WaitCmp, timeout: float) -> int:
+        self._region._cover_dead_peer()
         self._region._ensure_live()
-        if timeout is None or float(timeout) <= 0:
-            raise ValueError("region counter wait requires a positive timeout")
-        timeout_ns = min(int(float(timeout) * 1_000_000_000), _MAX_SIGNED_CHRONO_TIMEOUT_NS)
-        return self._region._direct_counter_wait(self._offset, int(cmp_value), WaitCmp(cmp), timeout_ns)
+        seconds = float(timeout) if timeout is not None else 0.0
+        if not math.isfinite(seconds) or seconds < 1e-9:
+            raise ValueError("region counter wait requires a positive timeout of at least 1 ns and a finite duration")
+        return self._region._direct_counter_wait(self._offset, _counter_value(cmp_value), WaitCmp(cmp), seconds)
 
 
 class WorkerChipOrchRegion:
@@ -101,6 +113,8 @@ class WorkerChipOrchRegion:
         self._worker_id = int(instance.worker_id)
         self._descriptor = desc
         self._released = False
+        self._worker_owned = owner._region_instance_registry.is_worker_owned(instance)
+        self._owned_release_attempted = False
 
     @property
     def descriptor(self) -> WorkerChipOrchRegionDesc:
@@ -117,28 +131,19 @@ class WorkerChipOrchRegion:
         except MaterializationError:
             return True
 
-    def _validate_host_buffer(self, buffer: Any) -> None:
-        self._owner._validate_worker_chip_orch_comm_host_buffer(buffer)
-
     def descriptor_scalars(self) -> list[int]:
         self._ensure_live()
         return self._descriptor.scalars()
 
     def payload_write(self, offset: int, host_buffer: Any, nbytes: int | None = None) -> None:
+        self._cover_dead_peer()
         self._ensure_live()
-        try:
-            self._instance.payload_write(offset, host_buffer, nbytes)
-        except Exception as exc:
-            self._remember_data_plane_error(exc)
-            raise
+        self._instance.payload_write(offset, host_buffer, nbytes)
 
     def payload_read(self, offset: int, host_buffer: Any, nbytes: int | None = None) -> None:
+        self._cover_dead_peer()
         self._ensure_live()
-        try:
-            self._instance.payload_read(offset, host_buffer, nbytes)
-        except Exception as exc:
-            self._remember_data_plane_error(exc)
-            raise
+        self._instance.payload_read(offset, host_buffer, nbytes)
 
     def counter(self, offset: int) -> WorkerChipOrchCounter:
         self._ensure_live()
@@ -152,20 +157,64 @@ class WorkerChipOrchRegion:
         self._released = True
 
     def _remember_data_plane_error(self, error: BaseException) -> None:
-        if self._instance.data_plane_error is None:
-            self._instance._data_plane_error = error
+        self._instance.record_data_plane_error(error)
+
+    def _cover_dead_peer(self) -> None:
+        # Report-class reasons are already specific. Do not consult /proc for them.
+        if not self._worker_owned:
+            return
+        reason = self._instance.unusable_reason
+        if reason is WorkerOwnedRegionReason.PEER_RELEASED or reason is WorkerOwnedRegionReason.FATE_UNKNOWN:
+            return
+        self._owner._check_region_provider(self._instance)
 
     def _ensure_live(self) -> None:
+        if self._worker_owned:
+            reason = self._instance.unusable_reason
+            if reason is WorkerOwnedRegionReason.PEER_RELEASED:
+                raise RuntimeError(
+                    f"L3-L2 worker-owned region {self.region_id} is unusable because the chip process "
+                    "released its provider resources; do not use it"
+                )
+            if reason is WorkerOwnedRegionReason.FATE_UNKNOWN:
+                raise RuntimeError(
+                    f"L3-L2 worker-owned region {self.region_id} is unusable; the fate of its device memory "
+                    "is unknown; you can rebuild the Worker"
+                )
         if self.expired:
+            if self._worker_owned:
+                raise RuntimeError(self._unusable_worker_owned_message())
             raise RuntimeError(f"L3-L2 region {self.region_id} expired after orchestration run")
         if self._released:
             raise RuntimeError(f"L3-L2 region {self.region_id} has been released")
+        if self._worker_owned and self._instance.unusable_reason is WorkerOwnedRegionReason.RUN_FAILED:
+            raise RuntimeError(
+                f"L3-L2 worker-owned region {self.region_id} is unusable because the previous run failed; "
+                "release it and create another"
+            )
         if self._instance.data_plane_error is not None:
+            if self._worker_owned:
+                raise RuntimeError(f"L3-L2 worker-owned region {self.region_id} is poisoned")
             raise RuntimeError(f"L3-L2 region {self.region_id} is poisoned")
+
+    def _unusable_worker_owned_message(self) -> str:
+        if self._instance.state is RegionInstanceState.CLOSE_FAILED:
+            return (
+                f"L3-L2 worker-owned region {self.region_id} could not be fully reclaimed; no further work "
+                "is admitted on this Worker, which has to be closed"
+            )
+        if self._owned_release_attempted:
+            return f"L3-L2 worker-owned region {self.region_id} has been released; create a new region to continue"
+        return (
+            f"L3-L2 worker-owned region {self.region_id} was reclaimed when this Worker closed; "
+            "create a new region on a new Worker"
+        )
 
     def _direct_counter_notify(self, offset: int, value: int, op: NotifyOp) -> None:
         try:
             self._instance.counter(offset).notify(int(value), NotifyOp(op))
+        except _RegionControlContextError:
+            raise
         except Exception as exc:
             self._remember_data_plane_error(exc)
             raise
@@ -173,15 +222,18 @@ class WorkerChipOrchRegion:
     def _direct_counter_test(self, offset: int, cmp_value: int, cmp: WaitCmp) -> SignalTestResult:
         try:
             return self._instance.counter(offset).test(int(cmp_value), WaitCmp(cmp))
+        except _RegionControlContextError:
+            raise
         except Exception as exc:
             self._remember_data_plane_error(exc)
             raise
 
-    def _direct_counter_wait(self, offset: int, cmp_value: int, cmp: WaitCmp, timeout_ns: int) -> int:
-        timeout = float(timeout_ns) / 1_000_000_000
+    def _direct_counter_wait(self, offset: int, cmp_value: int, cmp: WaitCmp, timeout: float) -> int:
         try:
             return self._instance.counter(offset).wait(int(cmp_value), WaitCmp(cmp), timeout)
         except TimeoutError:
+            raise
+        except _RegionControlContextError:
             raise
         except Exception as exc:
             self._remember_data_plane_error(exc)
