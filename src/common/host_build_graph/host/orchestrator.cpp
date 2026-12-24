@@ -624,7 +624,10 @@ static TaskOutputTensors submit_task_common(
     TaskOutputTensors result;
     OutputLayout layout;
     layout.total_output_size = 0;
-    bool has_registrable_outputs = false;
+    static_assert(MAX_TENSOR_ARGS <= 32);
+    // Keep only the indices selected by this validation pass. TensorMap insertion
+    // must still wait until all reads and covered-entry removals have finished.
+    uint32_t output_mask = 0;
     const int32_t tc = args.tensor_count();
     const auto *tags = args.tag_data();
     const auto *tensors = args.tensor_data();
@@ -642,7 +645,7 @@ static TaskOutputTensors submit_task_common(
                 return result;
             }
             if (is_registrable_output_arg(tag, t)) {
-                has_registrable_outputs = true;
+                output_mask |= uint32_t{1} << i;
             }
         }
     }
@@ -773,14 +776,15 @@ static TaskOutputTensors submit_task_common(
     ORCH_STEP_LAP(g_orch_lookup_ns);
 
     // === STEP 4: Register outputs/inouts in TensorMap (must be separate from lookup) ===
-    if (has_registrable_outputs) {
-        if (orch->tensor_map.free_entries() < dep_inputs.tensor_count) {
-            const int32_t tensormap_needed = count_registrable_outputs(dep_inputs, orch->in_manual_scope());
-            if (tensormap_needed > 0 && !ensure_tensormap_capacity(orch, tensormap_needed)) {
-                return result;
-            }
+    if (output_mask && !orch->in_manual_scope()) {
+        if (orch->tensor_map.free_entries() < tc && !ensure_tensormap_capacity(orch, __builtin_popcount(output_mask))) {
+            return result;
         }
-        register_task_outputs(dep_inputs, task_id, orch->tensor_map, orch->in_manual_scope());
+        while (output_mask) {
+            const int index = __builtin_ctz(output_mask);
+            orch->tensor_map.insert(tensors[index].ref(), task_id);
+            output_mask &= output_mask - 1;
+        }
     }
 
     ORCH_STEP_LAP(g_orch_insert_ns);

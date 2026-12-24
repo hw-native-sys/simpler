@@ -47,6 +47,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     DataType,
     Tensor,
     TensorTransfer,
+    _RegisteredImports,
     _StorageReceipt,
     read_args_from_blob,
 )
@@ -1381,7 +1382,7 @@ class ImportRegistry:
     """
 
     def __init__(self, context: ImportContext) -> None:
-        self._by_identity: dict[CanonicalIdentity, ImportedBuffer] = {}
+        self._by_identity = _RegisteredImports()
         self._lock = threading.Lock()
         self._context = context
         self.host_mappings: HostMappingRegistry | None = None
@@ -1495,27 +1496,27 @@ class ImportRegistry:
             self._by_identity[key] = imported
         return imported
 
+    def _resolve_argument_locked(self, tensor, transfer) -> tuple[int, int, int]:
+        if transfer == TensorTransfer.MAP:
+            if self.host_mappings is None:
+                raise ValueError("MAP requires a prepared device endpoint")
+            base, space = self.host_mappings.resolve(tensor)
+            return base, space, int(TensorTransfer.NONE)
+        if self.host_mappings is not None and tensor.buffer.backend_kind == BackendKind.SHARED_FD_SLICE:
+            host_base = self.host_mappings.resolve_host_fd(tensor)
+            if host_base is not None:
+                return host_base, int(AddressSpace.HOST), int(transfer)
+        imported = self._materialize_locked(tensor.buffer)
+        return imported.base, int(imported.address_space), int(transfer)
+
     def materialize_args(self, args) -> list[tuple[int, int, int]]:
         """Resolve each invocation argument without changing canonical backing identity."""
-        resolved = []
         with self._lock:
-            for i in range(args.tensor_count()):
-                tensor = args.tensor(i)
-                transfer = args.transfer(i)
-                if transfer == TensorTransfer.MAP:
-                    if self.host_mappings is None:
-                        raise ValueError("MAP requires a prepared device endpoint")
-                    base, space = self.host_mappings.resolve(tensor)
-                    resolved.append((base, space, int(TensorTransfer.NONE)))
-                else:
-                    if self.host_mappings is not None and tensor.buffer.backend_kind == BackendKind.SHARED_FD_SLICE:
-                        host_base = self.host_mappings.resolve_host_fd(tensor)
-                        if host_base is not None:
-                            resolved.append((host_base, int(AddressSpace.HOST), int(transfer)))
-                            continue
-                    imported = self._materialize_locked(tensor.buffer)
-                    resolved.append((imported.base, int(imported.address_space), int(transfer)))
-        return resolved
+            return [self._resolve_argument_locked(args.tensor(i), args.transfer(i)) for i in range(args.tensor_count())]
+
+    def _materialize_chip_args(self, args):
+        with self._lock:
+            return self._by_identity.materialize(args, self.host_mappings is not None, self._resolve_argument_locked)
 
     def mapped_args_from_blob(self, blob_ptr: int, capacity: int) -> MappedArgs:
         """Materialize a task-args blob into a Python compute callable's args: every tensor becomes a

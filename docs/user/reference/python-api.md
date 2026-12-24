@@ -695,6 +695,14 @@ Add tensors **in signature order**, before any scalars. Use `INPUT` for an
 input, `OUTPUT_EXISTING` for a caller-allocated output, and `INOUT` for an
 input/output view. `DataType` carries the element types.
 
+For allocation diagnostics, `simpler.task_interface.ProvenanceTable` exposes
+two queries. `check_dispatch(args, target_worker_id)` checks device operands
+against the table and returns `None` or the first failing `(index, reason)`.
+`group_identities(members)` takes a list of `TaskArgs` and returns a
+`frozenset` of all distinct Buffer identities, including previously used
+backings. This query neither validates targets nor retains allocations.
+The Worker manages per-run retention internally.
+
 ### Program arguments
 
 `TaskArgs.add_handle(h)` appends a registered `CallableHandle` for a scheduler.

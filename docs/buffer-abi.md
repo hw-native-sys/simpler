@@ -485,7 +485,7 @@ A `Tensor` on the wire is materialized differently by each consumer:
 
 | Consumer | What it does |
 | -------- | ------------ |
-| **Chip leaf (L2 runtime)** | Decode the POD blob with `read_args_from_blob`, then materialize each one to a `ChipTensor` (native identity or validated mapping reference) via `ImportRegistry.materialize_args`, including **strided** views, and submit with `_submit_chip_run_materialized`. |
+| **Chip leaf (L2 runtime)** | Decode the POD blob with `read_args_from_blob`. Under the import registry lock, bind each current view, including **strided** views, to its live backing in argument order. Only the operands needing import, descriptor diagnostics, or mapping resolution call the Python resolver. Import errors take precedence over chip conversion errors. Submit the resulting `ChipTensor` values with `_submit_chip_run_materialized`. |
 | **Python sub-worker** (compute) | Map each one into a `MappedArg`; the callable computes with `torch.frombuffer(arg.buffer, ...)`. No `ChipTensor`. |
 | **Nested L4→L3 orch** (forwarding) | Re-export local backings or forward a Direct MPI import within its granted window. |
 

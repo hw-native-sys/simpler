@@ -412,7 +412,6 @@ def test_whole_call_rejection_precedes_any_import(chip, backing, monkeypatch, re
 def test_partial_bind_failure_closes_import_and_allows_retry(chip, backing, monkeypatch):
     worker, handle = chip
     args = args_for(backing, scalar=False)
-    args.add_tensor(Tensor(backing, shapes=(1,), dtype=DataType.FLOAT32))
     original = ImportRegistry._materialize_locked
     imports = []
 
@@ -423,10 +422,15 @@ def test_partial_bind_failure_closes_import_and_allows_retry(chip, backing, monk
         imports.append(result)
         return result
 
-    with monkeypatch.context() as patch:
-        patch.setattr(ImportRegistry, "_materialize_locked", materialize)
-        with pytest.raises(RuntimeError, match="bind failed"):
-            worker.run(handle, args)
+    second = create_host_shared_buffer(32, mint_owner_instance_id(), 2)
+    try:
+        args.add_tensor(Tensor(second, shapes=(1,), dtype=DataType.FLOAT32))
+        with monkeypatch.context() as patch:
+            patch.setattr(ImportRegistry, "_materialize_locked", materialize)
+            with pytest.raises(RuntimeError, match="bind failed"):
+                worker.run(handle, args)
+    finally:
+        second.close()
     assert imports[0].shm._mmap is None
     assert worker._impl.runs == []
     worker.run(handle, args_for(backing))
@@ -562,7 +566,7 @@ def test_host_control_grant_checked_against_callable_before_import(chip, backing
     def forbidden(*_):
         raise AssertionError("readonly host control reached import")
 
-    monkeypatch.setattr(ImportRegistry, "materialize_args", forbidden)
+    monkeypatch.setattr(ImportRegistry, "_materialize_chip_args", forbidden)
     with pytest.raises(ValueError, match="HOST/NONE.*grant"):
         worker.run(handle, args)
     assert worker._impl.runs == []

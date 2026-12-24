@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -175,7 +176,10 @@ public:
     bool resolve(uint64_t addr, uint64_t bytes, Allocation *out) const {
         if (addr == 0 || bytes == 0) return false;
         std::scoped_lock lk(mu_);
-        return resolve_locked(addr, bytes, out);
+        const auto found = resolve_locked(addr, bytes);
+        if (found == allocations_.end()) return false;
+        if (out != nullptr) *out = Allocation{found->first, found->second.bytes};
+        return true;
     }
 
     /**
@@ -194,12 +198,12 @@ public:
         taken.reserve(count);
         bool all_resolved = true;
         for (std::size_t i = 0; i < count; ++i) {
-            Allocation allocation;
-            if (resolve_locked(spans[i].addr, spans[i].bytes, &allocation)) {
-                if (allocations_.at(allocation.base).revoked) {
+            const auto found = resolve_locked(spans[i].addr, spans[i].bytes);
+            if (found != allocations_.end()) {
+                if (found->second.revoked) {
                     throw std::runtime_error("device span belongs to a revoked native domain");
                 }
-                taken.push_back(allocation.base);
+                taken.push_back(found->first);
             } else {
                 all_resolved = false;
             }
@@ -225,18 +229,18 @@ public:
         std::vector<uint64_t> taken;
         taken.reserve(count);
         for (std::size_t i = 0; i < count; ++i) {
-            Allocation allocation;
             bool external = false;
-            if (!resolve_locked(spans[i].addr, spans[i].bytes, &allocation, &external)) {
+            const auto found = resolve_locked(spans[i].addr, spans[i].bytes, &external);
+            if (found == allocations_.end()) {
                 if (!external) return KernelBorrowStatus::InvalidSpan;
                 if (i >= application_count) return KernelBorrowStatus::Unavailable;
                 continue;
             }
-            const auto &entry = allocations_.at(allocation.base);
+            const auto &entry = found->second;
             if (entry.revoked || entry.release_refused || entry.write_unproven ||
                 (i >= application_count && !entry.domain_managed))
                 return KernelBorrowStatus::Unavailable;
-            taken.push_back(allocation.base);
+            taken.push_back(found->first);
         }
         replace_borrow_locked(identity, std::move(taken), unbound);
         return KernelBorrowStatus::Accepted;
@@ -353,13 +357,13 @@ public:
             std::vector<uint64_t> written;
             written.reserve(count);
             for (std::size_t i = 0; i < count; ++i) {
-                Allocation allocation;
-                if (!resolve_locked(spans[i].addr, spans[i].bytes, &allocation)) {
+                const auto found = resolve_locked(spans[i].addr, spans[i].bytes);
+                if (found == allocations_.end()) {
                     if (unresolved_out != nullptr) ++*unresolved_out;
                     continue;
                 }
-                if (allocations_.at(allocation.base).revoked) return false;
-                written.push_back(allocation.base);
+                if (found->second.revoked) return false;
+                written.push_back(found->first);
             }
             if (written.empty()) {
                 writes_.erase(identity);
@@ -389,14 +393,13 @@ public:
     bool written_by_other_run(uint64_t identity, uint64_t addr, uint64_t bytes) const {
         if (addr == 0 || bytes == 0) return false;
         std::scoped_lock lk(mu_);
-        Allocation allocation;
-        if (!resolve_locked(addr, bytes, &allocation)) return false;
-        const auto entry = allocations_.find(allocation.base);
-        if (entry != allocations_.end() && (entry->second.write_unproven || entry->second.revoked)) return true;
+        const auto found = resolve_locked(addr, bytes);
+        if (found == allocations_.end()) return false;
+        if (found->second.write_unproven || found->second.revoked) return true;
         for (const auto &[writer, written] : writes_) {
             if (writer == Identity(identity) || (identity != 0 && written.active_alias == identity)) continue;
             for (const uint64_t one : written.bases) {
-                if (one == allocation.base) return true;
+                if (one == found->first) return true;
             }
         }
         return false;
@@ -794,18 +797,21 @@ private:
         record.external_borrow = unbound || identity >= EXTERNAL_BORROW_MIN_ID;
     }
 
-    // Registered allocations are disjoint. A partial intersection rules out any covering owner.
-    bool resolve_locked(uint64_t addr, uint64_t bytes, Allocation *out, bool *external = nullptr) const {
+    // Owners are disjoint. An application span is external only if it is
+    // valid and misses both neighboring owners, including the next base.
+    using Allocations = std::map<uint64_t, Entry>;
+    Allocations::const_iterator resolve_locked(uint64_t addr, uint64_t bytes, bool *external = nullptr) const {
         if (external) *external = false;
-        if (!valid_span(addr, bytes)) return false;
-        for (const auto &[base, entry] : allocations_) {
-            if (!overlaps(addr, bytes, base, entry.bytes)) continue;
-            if (addr < base || bytes > entry.bytes - (addr - base)) return false;
-            if (out != nullptr) *out = Allocation{base, entry.bytes};
-            return true;
+        if (!valid_span(addr, bytes)) return allocations_.end();
+        const auto next = allocations_.upper_bound(addr);
+        if (next != allocations_.begin()) {
+            const auto found = std::prev(next);
+            const auto offset = addr - found->first;
+            const auto extent = found->second.bytes;
+            if (offset < extent) return bytes <= extent - offset ? found : allocations_.end();
         }
-        if (external) *external = true;
-        return false;
+        if (external && (next == allocations_.end() || bytes <= next->first - addr)) *external = true;
+        return allocations_.end();
     }
 
     void mark_release_refused(uint64_t base) {
@@ -831,7 +837,7 @@ private:
     }
 
     mutable std::mutex mu_;
-    std::unordered_map<uint64_t, Entry> allocations_;
+    Allocations allocations_;
     std::map<std::pair<uint64_t, uint64_t>, DomainOwner> domain_owners_;
     std::map<uint64_t, DomainReleaseState> domain_session_releases_;
     std::unordered_map<Identity, Records, IdentityHash> borrows_;

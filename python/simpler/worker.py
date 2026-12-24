@@ -117,6 +117,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _publish_staged_and_wait_activate,
     _read_control_copy_request,
     _region_vmm_granularity,
+    _RunBufferUses,
     _set_host_span_level_prefix,
     _snapshot_local_task_args,
     _UnadmittedAllocationError,
@@ -5541,7 +5542,7 @@ class _RunResources:
     # Every Buffer identity a NEXT_LEVEL dispatch (submit_next_level / _group) sent as a Tensor
     # arg during this run. release_buffer() checks this set across every not-yet-settled run before
     # releasing, so a Buffer never goes away while a dispatched task still names it.
-    touched_identities: set[CanonicalIdentity] = field(default_factory=set)
+    touched_identities: _RunBufferUses = field(default_factory=_RunBufferUses)
     callable_digests: set[bytes] = field(default_factory=set)
     inherited_handle_ids: set[int] = field(default_factory=set)
     uses_nested_chips: bool = False
@@ -6446,11 +6447,11 @@ class _DeviceAllocations:
         self._snapshots: dict[CanonicalIdentity, Buffer] = {}
         self._table = ProvenanceTable()
 
-    def register(self, snapshot: Buffer) -> None:
+    def register(self, snapshot: Buffer, *, domain_member: bool) -> None:
         """Make ``snapshot`` nameable by an operand. It must be a Buffer no caller can still reach,
         so that neither form can drift from the descriptor registered here."""
         self._snapshots[snapshot.identity] = snapshot
-        self._table.insert(snapshot.to_descriptor(), snapshot._owner_slot)
+        self._table.insert(snapshot.to_descriptor(), snapshot._owner_slot, domain_member)
 
     def revoke(self, identity: CanonicalIdentity) -> None:
         """Drop one allocation; an identity that is not registered is left alone."""
@@ -6472,8 +6473,10 @@ class _DeviceAllocations:
     def allow_mapped_worker(self, identity: CanonicalIdentity, worker: int) -> None:
         self._table.allow_mapped_worker(identity, worker)
 
-    def group_identities(self, members: list[TaskArgs]) -> frozenset[CanonicalIdentity]:
-        return self._table.group_identities(members)
+    def check_group(
+        self, members: list[TaskArgs], workers: list[int], touched: _RunBufferUses
+    ) -> _RunBufferUses | None:
+        return self._table._check_group(members, workers, touched)
 
     def check_dispatch(self, args: Any, target_worker_id: int) -> tuple[int, int] | None:
         """None when every device arg in ``args`` is live on ``target_worker_id``, else the first
@@ -12229,8 +12232,10 @@ class Worker:
         handle._require_ready()
         self._check_domain_request(handle, allow_idle=_allow_idle_request)
         resources = self._building_run_resources if _callback_frame_for(self) is not None else None
-        if resources is None:
-            return
+        if resources is not None:
+            self._record_domain_use(handle, resources)
+
+    def _record_domain_use(self, handle: CommDomainHandle, resources: _RunResources) -> None:
         if handle.released:
             raise RuntimeError(f"domain {handle.name!r} is already released")
         local = not handle._global
@@ -12356,8 +12361,7 @@ class Worker:
 
         if self.level != 3 or self._config.get("platform") != "a5":
             raise ValueError("CCU submissions require an L3 A5 Worker")
-        resources = self._building_run_resources
-        if resources is None:
+        if self._building_run_resources is None:
             raise RuntimeError("CCU submission requires an orchestration callback")
         if isinstance(ccu_bindings, dict):
             by_slot = {self._next_level_slot(key): value for key, value in ccu_bindings.items()}
@@ -12384,14 +12388,7 @@ class Worker:
                 encoded[key] = value
                 used_domains[binding.allocation_id] = binding.domain
             encoded_plans.append(list(encoded.values()))
-        result = [args.with_ccu_bindings(plan) for args, plan in zip(args_list, encoded_plans)]
-        for domain in used_domains.values():
-            self._use_domain(domain)
-            resources.ccu_domains[domain.allocation_id] = domain
-        for args in args_list:
-            self._record_touched_identities(args)
-        self._enroll_domain_uses(resources)
-        return result
+        return [args.with_ccu_bindings(plan) for args, plan in zip(args_list, encoded_plans)], used_domains
 
     def _ccu_registration_collective(self, digest) -> list[int]:
         """Register a callable once across the full L3/L2 communication context."""
@@ -12491,18 +12488,6 @@ class Worker:
 
     def _domain_serialization(self):
         return contextlib.nullcontext() if _callback_frame_for(self) is not None else self._submit_mu.exclusive()
-
-    def _enroll_domain_uses(self, resources: _RunResources) -> None:
-        with self._child_prov_lock:
-            used = {
-                allocation_id
-                for allocation_id, identities in self._domain_members.items()
-                if not identities.isdisjoint(resources.touched_identities)
-            }
-        for handle in (*self._live_domains.values(), *self._live_global_domains.values()):
-            allocation_id = self._domain_provenance_key(handle)
-            if allocation_id in used:
-                self._use_domain(handle)
 
     def _retain_native_domains(self, resources: _RunResources) -> None:
         """Retain native context backing before entering a graph callback.
@@ -12612,7 +12597,9 @@ class Worker:
                 raise ValueError("no matching live domain window export")
             del self._domain_window_exports[exported.token]
 
-    def _get_domain(self, name: str | CommDomainRef) -> CommDomainHandle:
+    def _get_domain(
+        self, name: str | CommDomainRef, context_domains: list[CommDomainHandle] | None = None
+    ) -> CommDomainHandle:
         with self._operation_lease("get_domain", allow_continuation=True), self._domain_serialization():
             live = self.live_domains
             if isinstance(name, str):
@@ -12655,7 +12642,10 @@ class Worker:
                             _release_fn=None,
                         )
                     return state.borrowed_handle
-            self._use_domain(handle, _allow_idle_request=_callback_frame_for(self) is None)
+            if context_domains is None:
+                self._use_domain(handle, _allow_idle_request=_callback_frame_for(self) is None)
+            else:
+                context_domains.append(handle)
             return handle
 
     def _check_domain_allocation_admission(self) -> None:
@@ -14986,7 +14976,7 @@ class Worker:
         """
         snapshot = replace(handle, _owner_slot=self._next_level_slot(handle.owner_worker_id))
         snapshot.freeze_descriptor()
-        self._child_alloc.register(snapshot)
+        self._child_alloc.register(snapshot, domain_member=domain_allocation_id is not None)
         if domain_allocation_id is not None:
             self._domain_members.setdefault(domain_allocation_id, set()).add(handle.identity)
 
@@ -15262,7 +15252,7 @@ class Worker:
             raise ValueError("domain context rank does not belong to this L2 session")
         return context.device_ctx
 
-    def _bind_domain_contexts(self, args, sidecar, target_worker_id: int):
+    def _bind_domain_contexts(self, args, sidecar, target_worker_id: int, context_domains: list[CommDomainHandle]):
         if sidecar is None or not sidecar.domain_contexts:
             return args, sidecar
         if self.level != 3 or target_worker_id < 0:
@@ -15289,7 +15279,7 @@ class Worker:
                     raise ValueError("domain context refers to a stale or foreign domain")
                 if domain._worker_slots[binding.domain_rank] != target_worker_id:
                     raise ValueError("domain context rank does not match the task's target chip")
-                self._use_domain(domain)
+                context_domains.append(domain)
                 context = None if remote else domain.local_context(binding.domain_rank)
             indices.add(binding.scalar_index)
             scalars[binding.scalar_index] = context.device_ctx if not remote and context is not None else 0
@@ -15385,54 +15375,95 @@ class Worker:
         """Every tensor arg's identity in ``args``."""
         return set(args.identities())
 
-    def _record_touched_identities(self, args: Any, *, provenance_locked: bool = False) -> None:
-        """Add every tensor arg's identity in ``args`` to the current run's touched set.
+    def _check_group_allocations_locked(self, members: list[TaskArgs], workers: list[int]) -> _RunBufferUses | None:
+        resources = self._building_run_resources
+        if resources is None:
+            return None
+        return self._child_alloc.check_group(members, workers, resources.touched_identities)
 
-        A no-op when no run is being built (``_building_run_resources is None``) — tracking is
-        opportunistic, only meaningful inside the run context of the four orchestrator dispatch
-        entry points that carry Tensor args to another process (``submit_next_level``,
-        ``submit_next_level_group``, ``submit_sub``, ``submit_sub_group``), per the
-        ``current_resources = self._building_run_resources; if ... is not None`` idiom used
-        elsewhere for the same "attach to the open run, if any" shape.
+    def _record_submission_uses(
+        self,
+        members: Sequence[TaskArgs],
+        context_domains: Sequence[CommDomainHandle] = (),
+        ccu_domains: dict[int, CommDomainHandle] | None = None,
+        *,
+        pending: _RunBufferUses | None = None,
+        provenance_locked: bool = False,
+        local_mappings: Sequence[tuple[TaskArgs, int]] = (),
+    ) -> None:
+        """Validate the whole submission before adding any of its uses to the run.
 
-        The set over-approximates in one direction on purpose: every caller records before
-        ``_admit_task_submission``, which can itself raise on a sticky ordered-cleanup failure, so an
-        identity can be recorded for a task that never went out. That costs a spurious
-        ``release_buffer`` refusal, recoverable through ``close()``, where recording after admission
-        would leave a dispatched task's identity unrecorded and let a release unlink under it. The
-        group entry points additionally validate every member before recording any, since a rejected
-        member dispatches nothing at all.
+        Local Groups supply the identities collected during native validation.
+        For other submissions, collect all members after binding their final views.
+        Record before admission because a native submit may commit before raising.
         """
+        identities = pending if pending is not None else {key for args in members for key in args.identities()}
+        if not identities and not context_domains and not ccu_domains and not local_mappings:
+            return
         resources = self._building_run_resources
+        # Resolve provenance before locking any local Host backing.
+        domains = self._domains_for_identities(
+            identities, provenance_locked=provenance_locked, context_domains=context_domains, ccu_domains=ccu_domains
+        )
+        if local_mappings:
+            frame = _callback_frame_for(self)
+            assert frame is not None and self._host_group_mappings is not None
+            with self._host_group_mappings.prepare(frame.run_id, local_mappings):
+                self._use_domains(domains)
+                if resources is not None:
+                    resources.retained_host_run_id = frame.run_id
+        else:
+            self._use_domains(domains)
         if resources is None:
             return
-        identities = self._identities_in_args(args)
-        self._use_domains_for_identities(identities, provenance_locked=provenance_locked)
-        resources.touched_identities.update(identities)
-
-    def _record_group_identities_locked(self, members: list[TaskArgs]) -> None:
-        """Retain the union of validated member identities under the provenance lock."""
-        resources = self._building_run_resources
-        if resources is None:
-            return
-        identities = self._child_alloc.group_identities(members)
-        self._use_domains_for_identities(identities, provenance_locked=True)
-        resources.touched_identities.update(identities)
+        if ccu_domains:
+            resources.ccu_domains.update(ccu_domains)
+        if isinstance(identities, _RunBufferUses):
+            resources.touched_identities.merge(identities)
+        else:
+            resources.touched_identities.update(identities)
 
     def _use_domains_for_identities(
-        self, identities: set[CanonicalIdentity] | frozenset[CanonicalIdentity], *, provenance_locked: bool = False
+        self, identities: set[CanonicalIdentity] | _RunBufferUses, *, provenance_locked: bool = False
     ) -> None:
-        # Dispatch and copy authorization already hold the non-reentrant provenance lock.
-        with contextlib.nullcontext() if provenance_locked else self._child_prov_lock:
-            used = {
-                allocation_id
-                for allocation_id, members in self._domain_members.items()
-                if not members.isdisjoint(identities)
-            }
-        for handle in (*self._live_domains.values(), *self._live_global_domains.values()):
-            allocation_id = self._domain_provenance_key(handle)
-            if allocation_id in used:
-                self._use_domain(handle)
+        self._use_domains(self._domains_for_identities(identities, provenance_locked=provenance_locked))
+
+    def _domains_for_identities(
+        self,
+        identities: set[CanonicalIdentity] | _RunBufferUses,
+        *,
+        provenance_locked: bool = False,
+        context_domains: Sequence[CommDomainHandle] = (),
+        ccu_domains: dict[int, CommDomainHandle] | None = None,
+    ) -> dict[CommDomainHandle, None]:
+        domains = dict.fromkeys(context_domains)
+        if ccu_domains:
+            domains.update(dict.fromkeys(ccu_domains.values()))
+        if identities:
+            # Dispatch and copy authorization may already hold the non-reentrant lock.
+            with contextlib.nullcontext() if provenance_locked else self._child_prov_lock:
+                used = {key for key, members in self._domain_members.items() if not identities.isdisjoint(members)}
+            if used:
+                for handle in (*self._live_domains.values(), *self._live_global_domains.values()):
+                    if self._domain_provenance_key(handle) in used:
+                        domains[handle] = None
+        return domains
+
+    def _use_domains(self, domains: dict[CommDomainHandle, None]) -> None:
+        if not domains:
+            return
+        # Request admission is serialized with submission. Check every owner
+        # before publishing the first use, including domains only named by scalars.
+        for handle in domains:
+            self._check_domain_request(handle)
+        resources = self._building_run_resources if _callback_frame_for(self) is not None else None
+        # A failed earlier run can concurrently revoke retained domains at its fence.
+        with self._hierarchical_start_cv:
+            for handle in domains:
+                handle._require_ready()
+            if resources is not None:
+                for handle in domains:
+                    self._record_domain_use(handle, resources)
 
     def _check_group_host_sources(
         self,
@@ -17036,7 +17067,7 @@ class Worker:
         if session is not None and worker_id in session.unavailable_workers:
             raise RuntimeError(f"Direct MPI worker {self._next_level_id(worker_id)} is unavailable for this session")
 
-    def _acquire_child_resources(self, args, worker_id, *, device_target=True, mpi_chip=False):
+    def _prepare_child_resources(self, args, worker_id, local_mappings, *, device_target=True, mpi_chip=False):
         self._require_child_available(worker_id)
         if mpi_chip and self.level == 3:
             self._retain_mpi_chip_domains(worker_id)
@@ -17057,9 +17088,7 @@ class Worker:
             return
         mappings = self._l3_host_mappings() if has_map else self._host_group_mappings
         if mappings is not None:
-            if self._building_run_resources is not None:
-                self._building_run_resources.retained_host_run_id = frame.run_id
-            mappings.acquire(frame.run_id, args, worker_id)
+            local_mappings.append((args, worker_id))
 
     @contextlib.contextmanager
     def _prepare_mpi_submission(
@@ -18533,7 +18562,7 @@ class Worker:
             self._orch._scope_begin()
             scope_open = True
             with _callback_run(run_id, self), contextlib.ExitStack() as domain_uses:
-                domain_uses.callback(self._enroll_domain_uses, resources)
+                domain_uses.callback(self._use_domains_for_identities, resources.touched_identities)
                 handle._parent_task = bind_parent_run(self, self._orch, run_id)
                 if _host_spans_active():
                     graph_start_ns = time.monotonic_ns()

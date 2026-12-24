@@ -15,6 +15,12 @@ void TensorMap::lookup_overlapping(
     RunId run_id, TensorKey key, const TensorFootprint &view, std::vector<TaskSlot> &out
 ) const {
     std::lock_guard<std::mutex> lk(mu_);
+    lookup_locked(run_id, key, view, out);
+}
+
+void TensorMap::lookup_locked(
+    RunId run_id, const TensorKey &key, const TensorFootprint &view, std::vector<TaskSlot> &out
+) const {
     auto it = map_.find(RunTensorKey{run_id, key});
     if (it == map_.end()) return;
     for (const Entry &entry : it->second) {
@@ -24,6 +30,10 @@ void TensorMap::lookup_overlapping(
 
 void TensorMap::insert(RunId run_id, TensorKey key, const TensorFootprint &view, TaskSlot producer) {
     std::lock_guard<std::mutex> lk(mu_);
+    insert_locked(run_id, key, view, producer);
+}
+
+void TensorMap::insert_locked(RunId run_id, const TensorKey &key, const TensorFootprint &view, TaskSlot producer) {
     std::vector<Entry> &entries = map_[RunTensorKey{run_id, key}];
     // A write leaves an earlier producer standing only for the bytes it does not reach, so an
     // entry it covers whole is dead and one it only reaches into is not. Dropping the latter too

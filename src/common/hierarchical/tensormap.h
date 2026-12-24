@@ -55,6 +55,38 @@ public:
     // last writer of the bytes this write does not reach.
     void insert(RunId run_id, TensorKey key, const TensorFootprint &view, TaskSlot producer);
 
+    struct Access {
+        TensorKey key;
+        TensorFootprint view;
+        TensorArgType tag;
+    };
+
+    // All members read the previous writers before any member publishes an output.
+    // Both callbacks run under the map lock. Journal each key before its potentially
+    // throwing insertion so cancellation can remove exactly this slot's writes.
+    template <typename RecordProducer, typename JournalOutput>
+    void resolve_task(
+        RunId run_id, TaskSlot slot, const std::vector<Access> &args, RecordProducer record, JournalOutput journal
+    ) {
+        if (args.empty()) return;
+        std::vector<TaskSlot> overlapping;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!map_.empty()) {
+            for (const auto &[key, view, tag] : args) {
+                if (tag != TensorArgType::INPUT && tag != TensorArgType::INOUT) continue;
+                overlapping.clear();
+                lookup_locked(run_id, key, view, overlapping);
+                for (TaskSlot producer : overlapping)
+                    record(producer);
+            }
+        }
+        for (const auto &[key, view, tag] : args) {
+            if (!tag_writes(tag)) continue;
+            journal(key);
+            insert_locked(run_id, key, view, slot);
+        }
+    }
+
     // Remove the entries under 'keys' still owned by 'owner'.
     // Called when a producer task transitions to CONSUMED. A view that a newer same-run
     // producer has since superseded is already gone; one it left standing belongs to nobody
@@ -67,6 +99,10 @@ public:
     bool empty() const;
 
 private:
+    void
+    lookup_locked(RunId run_id, const TensorKey &key, const TensorFootprint &view, std::vector<TaskSlot> &out) const;
+    void insert_locked(RunId run_id, const TensorKey &key, const TensorFootprint &view, TaskSlot producer);
+
     struct RunTensorKey {
         RunId run_id{INVALID_RUN_ID};
         TensorKey tensor{};

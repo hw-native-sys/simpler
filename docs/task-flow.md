@@ -235,9 +235,12 @@ concrete leaves, each consumed by its own Python child loop.
 
 ### `ChipWorker` (NEXT_LEVEL, L2 leaf)
 
-The Python chip child resolves the callable digest to a local slot, decodes
-`TaskArgs`, and resolves each `Tensor` through its `ImportRegistry`.
-`materialize_task_args` builds `ChipStorageTaskArgs` at the resolved bases.
+The Python chip child resolves the callable digest to a local slot and decodes
+`TaskArgs`. `_materialize_chip_task_args` calls
+`ImportRegistry._materialize_chip_args` to build `ChipStorageTaskArgs` under
+the registry lock. The native import table uses matching live descriptors
+directly and calls the resolver for misses and mappings. The standalone
+`materialize_task_args` helper takes an already resolved list of bindings.
 The child then calls the native `run_materialized` binding, or submits a native
 run token for the staged prepare/launch/poll/finalize path.
 

@@ -26,6 +26,7 @@ from multiprocessing import get_context, shared_memory
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -35,6 +36,8 @@ from simpler.buffer import AccessMode, AddressSpace, buffer_reference, wrap_vmm_
 from simpler.comm_domain import HostBufferMapping
 from simpler.orchestrator import _callback_run
 from simpler.task_interface import (
+    ArgDirection,
+    ChipCallable,
     CommBufferSpec,
     CommDomainHandle,
     CommTeardownDeferred,
@@ -206,6 +209,21 @@ def _domain_worker(level):
 def domain_worker(request):
     with _domain_worker(request.param) as state:
         yield state
+
+
+@pytest.fixture(scope="module")
+def domain_group_callable():
+    from simpler_setup.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    source = Path(__file__).parent / "support/kernel_stream_success.cpp"
+    binary = KernelCompiler("a2a3sim").compile_orchestration("tensormap_and_ringbuffer", str(source))
+
+    def build(*directions):
+        return ChipCallable.build(
+            signature=list(directions), func_name="aicpu_orchestration_entry", binary=binary, children=[]
+        )
+
+    return build
 
 
 def _request(members, **changes) -> dict[str, Any]:
@@ -871,6 +889,112 @@ def test_domain_request_rejects_another_thread_and_cached_tensor_use(domain_work
     domain.release()
 
 
+@pytest.fixture
+def group_worker():
+    # Logical worker IDs are deliberately different from their registered storage slots.
+    chips = [WorkerSpec(2, worker_id=25, device_id=0), WorkerSpec(2, worker_id=7, device_id=1)]
+    with Worker(WorkerSpec(3, children=chips), platform="a2a3sim", transport="mailbox") as worker:
+        worker.init()
+        yield worker, [25, 7]
+
+
+@pytest.mark.parametrize("denied", [0, 1], ids=["denied-first", "denied-last"])
+@pytest.mark.parametrize("caught", [True, False], ids=["caught", "propagated"])
+def test_rejected_group_preserves_domain_uses(group_worker, domain_group_callable, denied, caught):
+    worker, members = group_worker
+    reader = worker.register(domain_group_callable(ArgDirection.IN))
+    domains = []
+
+    def allocate(orch, _args, _cfg):
+        for name, ranks in (("first", members), ("second", members[::-1])):
+            domains.append(orch.allocate_domain(**_request(ranks, name=name)))
+
+    worker.run(allocate)
+    cached = [_tensor_args(domain) for domain in domains]
+
+    def submit(orch, _args, _cfg):
+        orch.submit_next_level_group(reader, cached, workers=members)
+
+    def catch_rejection(orch, args, cfg):
+        resources = worker._building_run_resources
+        with pytest.raises(RuntimeError, match="requires domain.request"):
+            submit(orch, args, cfg)
+        assert not resources.live_domains and not resources.touched_identities
+        allowed = 1 - denied
+        orch.submit_next_level_group(reader, [cached[allowed]], workers=[members[allowed]])
+        with pytest.raises(RuntimeError, match="requires domain.request"):
+            submit(orch, args, cfg)
+        domain = domains[allowed]
+        assert resources.live_domains == {domain.name: domain}
+        assert resources.touched_identities == set(cached[allowed].identities())
+
+    with domains[denied].request():
+        worker.run(submit)
+    if caught:
+        worker.run(catch_rejection)
+    else:
+        with pytest.raises(RuntimeError, match="requires domain.request"):
+            worker.run(submit)
+    with domains[denied].request():
+        worker.run(submit)
+
+
+@pytest.fixture
+def local_tmr_worker(monkeypatch):
+    # Exercise the onboard parent and child ownership protocol with ordinary Host inputs.
+    monkeypatch.setattr(worker_mod, "_L3_HOST_MAP_PLATFORMS", (*worker_mod._L3_HOST_MAP_PLATFORMS, "a2a3sim"))
+    with _domain_worker(3) as state:
+        yield state
+
+
+@pytest.mark.parametrize("mode", ["single", "explicit", "spmd"])
+def test_rejected_domain_releases_new_host_input(local_tmr_worker, domain_group_callable, mode):
+    worker, members = local_tmr_worker
+    reader = worker.register(domain_group_callable(ArgDirection.IN))
+    guarded = worker.register(domain_group_callable(ArgDirection.IN, ArgDirection.SCALAR))
+    domain = _retained(worker, members)
+    with domain.request():
+        pass
+
+    fresh, prior = worker.create_buffer(64), worker.create_buffer(64)
+    tensors = [buffer.tensor([8], DataType.UINT8) for buffer in (fresh, prior)]
+    accepted = TaskArgs()
+    accepted.add_tensor(tensors[1])
+    if mode == "spmd":
+        denied = task_interface_mod.SpmdTaskArgs()
+        denied.add_tensor(tensors)
+        denied.add_domain_context(domain)
+    else:
+        denied = [TaskArgs(), TaskArgs()]
+        for rank, tensor in enumerate(tensors):
+            denied[rank].add_tensor(tensor)
+            denied[rank].add_domain_context(domain, rank)
+
+    def submit(orch, _args, _cfg):
+        orch.submit_next_level(reader, accepted, worker=members[1])
+        with (
+            patch.object(orch, "_o", wraps=orch._o) as native,
+            pytest.raises(RuntimeError, match="requires domain.request"),
+        ):
+            if mode == "single":
+                orch.submit_next_level(guarded, denied[0], worker=members[0])
+            else:
+                orch.submit_next_level_group(guarded, denied, workers=members)
+        native.submit_next_level.assert_not_called()
+        native.submit_next_level_group.assert_not_called()
+        assert fresh._mapping_registration is None
+
+    run = worker.submit(submit)
+    try:
+        with pytest.raises(RuntimeError, match="in-flight run"):
+            worker.release_buffer(prior)
+        worker.release_buffer(fresh)
+        assert fresh.closed
+    finally:
+        run.wait()
+        worker.release_buffer(prior)
+
+
 @pytest.mark.parametrize("body_error", (False, True, "interrupted_wait"))
 def test_domain_request_exit_keeps_ownership_until_related_run_wait(domain_worker, body_error):
     worker, members = domain_worker
@@ -1027,7 +1151,7 @@ def test_cached_domain_use_enrolls_current_run(domain_worker, use):
 
     def consume(orch, _args, _cfg):
         if host is None:
-            worker._record_touched_identities(args)
+            worker._record_submission_uses([args])
         elif use == "copy_to":
             orch.copy_to(domain.member(0).buffers["payload"], host, nbytes=8)
         else:
@@ -1265,7 +1389,7 @@ def test_release_waits_for_use_publication_and_staging(domain_worker, monkeypatc
         assert not domain.released and not domain.freed
 
     def consume(_orch, _args, _cfg):
-        worker._record_touched_identities(args)
+        worker._record_submission_uses([args])
         pause()
 
     def release():
@@ -1588,6 +1712,48 @@ def test_checked_device_context_rejects_missing_urma(domain_worker, engines):
     worker.run(build)
 
 
+@pytest.mark.parametrize("spmd", [False, True], ids=["explicit", "spmd"])
+def test_group_context_use_waits_for_the_last_target(group_worker, domain_group_callable, spmd):
+    worker, members = group_worker
+    domain = _retained(worker, members)
+    reader = worker.register(domain_group_callable(ArgDirection.IN, ArgDirection.SCALAR))
+    context_only = worker.register(domain_group_callable(ArgDirection.SCALAR))
+    # Both operands belong to the first worker. The context ranks themselves are valid.
+    if spmd:
+        invalid = task_interface_mod.SpmdTaskArgs()
+        tensor = domain.member(0).buffers["payload"].tensor([8], DataType.UINT8)
+        invalid.add_tensor([tensor, tensor])
+        invalid.add_domain_context(domain)
+        valid = task_interface_mod.SpmdTaskArgs()
+        valid.add_domain_context(domain)
+    else:
+        invalid = [_tensor_args(domain), _tensor_args(domain)]
+        valid = [TaskArgs(), TaskArgs()]
+        for rank in range(2):
+            invalid[rank].add_domain_context(domain, rank)
+            valid[rank].add_domain_context(domain, rank)
+
+    def reject(orch, _args, _cfg):
+        orch.submit_next_level_group(reader, invalid, workers=members)
+
+    def catch(orch, args, cfg):
+        with pytest.raises(ValueError, match="logical rank 1|wrong worker"):
+            reject(orch, args, cfg)
+        assert not worker._building_run_resources.live_domains
+        assert not worker._building_run_resources.touched_identities
+
+    worker.run(catch)
+    with pytest.raises(ValueError, match="logical rank 1|wrong worker"):
+        worker.run(reject)
+    assert not domain.released
+
+    def reuse(orch, _args, _cfg):
+        orch.submit_next_level_group(context_only, valid, workers=members)
+        assert worker._building_run_resources.live_domains == {domain.name: domain}
+
+    worker.run(reuse)
+
+
 def test_checked_device_context_validates_live_domain_and_scalar_use(domain_worker):
     worker, members = domain_worker
     if worker.level != 3:
@@ -1614,12 +1780,14 @@ def test_checked_device_context_validates_live_domain_and_scalar_use(domain_work
     def reuse(_orch, _args, _cfg):
         handle.device_context(handle.workers[0], workspace_engines=("urma",))
         sidecar = worker_mod._remote_sidecar_for(cached_args)
-        bound, remaining = worker._bind_domain_contexts(cached_args, sidecar, handle.workers[0])
+        pending = []
+        bound, remaining = worker._bind_domain_contexts(cached_args, sidecar, handle.workers[0], pending)
+        assert pending == [handle]
         assert remaining is None and bound.scalar(0) == 17
         assert bound.scalar(1) == handle.local_context(0).device_ctx
         assert cached_args.scalar(1) == 0
         with pytest.raises(ValueError, match="target chip"):
-            worker._bind_domain_contexts(cached_args, sidecar, handle.workers[1])
+            worker._bind_domain_contexts(cached_args, sidecar, handle.workers[1], [])
         resources = worker._building_run_resources
         table = resources.live_domains if worker.level == 3 else resources.live_global_domains
         assert table[handle.name] is handle
@@ -1627,7 +1795,7 @@ def test_checked_device_context_validates_live_domain_and_scalar_use(domain_work
     worker.run(reuse)
     handle.release()
     with pytest.raises(ValueError, match="stale or foreign"):
-        worker._bind_domain_contexts(cached_args, worker_mod._remote_sidecar_for(cached_args), handle.workers[0])
+        worker._bind_domain_contexts(cached_args, worker_mod._remote_sidecar_for(cached_args), handle.workers[0], [])
     with pytest.raises(RuntimeError, match="released"):
         handle.device_context(handle.workers[0], workspace_engines=("urma",))
 
