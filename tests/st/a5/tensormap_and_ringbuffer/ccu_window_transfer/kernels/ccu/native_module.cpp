@@ -13,12 +13,12 @@
 #include <cstring>
 #include <stdexcept>
 #include "ccu_manifest_identity.h"
-#include "hcomm/ccu/ccu_primitives.hpp"
 #include "hcomm/ccu/ccu_res.h"
 #include "comm/ccu/ccu_native_abi.h"
+#include "comm/ccu/ccu_sdk_primitives.h"
 
 namespace {
-namespace ccu = AscendC::ccu;
+namespace ccu = simpler::ccu::primitives;
 void check(CcuResult rc) {
     if (rc != CCU_SUCCESS) throw std::runtime_error("CCU window instruction rejected");
 }

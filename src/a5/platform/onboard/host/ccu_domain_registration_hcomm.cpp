@@ -14,8 +14,8 @@
 #include <limits>
 
 #include "hcomm/ccu/ccu_launch.h"
-#include "hcomm/ccu/ccu_primitives.hpp"
 #include "hcomm/ccu/ccu_res.h"
+#include "comm/ccu/ccu_sdk_primitives.h"
 
 namespace simpler::ccu {
 namespace {
@@ -26,10 +26,9 @@ struct ReadyDefinition {
 };
 
 CcuResult ready_definition(const ReadyDefinition *definition) {
-    namespace ccu = AscendC::ccu;
     const auto &binding = *definition->binding;
-    ccu::Event ready(binding.ready_event_handle);
-    const CcuResult rc = ccu::EventRecord(ready);
+    primitives::Event ready(binding.ready_event_handle);
+    const CcuResult rc = primitives::EventRecord(ready);
     if (rc != CCU_SUCCESS) return rc;
     return static_cast<CcuResult>(definition->entry(definition->binding));
 }
