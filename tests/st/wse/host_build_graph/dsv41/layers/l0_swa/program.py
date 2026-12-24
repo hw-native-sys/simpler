@@ -90,6 +90,7 @@ class MixedBinding(Binding):
     """Track the next GM offset alongside Worker-allocated SRAM."""
 
     next_global_offset: int
+    tail_groups: tuple = (6, 5)
 
 
 def create_binding(
@@ -487,13 +488,7 @@ def launch(worker, handle, binding, config=None):
 
 def complete(binding, run, *, registrations=(), retry_timeout=False):
     binding.runs.append(run)
-    try:
-        run.wait(timeout=1200)
-    except TimeoutError:
-        if not retry_timeout or run.finalized:
-            raise
-        run.wait(timeout=1200)
-    binding.calls.completed = (*binding.calls.completed, run)
+    binding.calls.complete(run, retry_timeout=retry_timeout)
     binding.calls.retire(*registrations)
     return run
 

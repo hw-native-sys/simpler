@@ -2,23 +2,81 @@
 
 The Simpler test in this directory checks the logical outputs against the CPU reference and verifies the resident Device and Core bindings.
 
-The same batch of eight tokens crosses three consecutive grouped Runs
-on one Worker. Each layer has one Host submission, one NEXT_LEVEL node,
-four Device dispatches and one terminal wait. One SRAM binding plans all
-three layers before launch. The next layer uses its predecessor's actual
-addresses after that wait. WO Input and HC FFN each reserve a private
-64 KiB per participating Core in each layer.
+One Host submission runs the same eight tokens through all three layers.
+One NEXT_LEVEL group dispatches the combined graph to four Devices. Each
+Device receives 120 SRAM windows and one home-GM pool view; only child 0
+has a writable pool argument. The Host waits once, after submission, with
+no layer-boundary wait, readback or resubmission. The top-level `Binding`
+owns the SRAM batch, registrations and completion. `binding.runs` is the
+one-element tuple `(binding.completion,)`; all three layer views refer to
+that same Run. The task and Block budgets below apply to both placements.
+The Worker allocates cache replicas and headers per Core. WO Input and
+HC FFN each reserve a private 64 KiB per participating Core in each layer.
+
+`multilayers.l20_l24_l25.program.build` builds one kernel set. L24
+rescores with its own arguments and dependencies using the shared indexed
+kernels. Only L20 invokes cache writers K60 and K132 and uses compensated
+WO-A. L24 and L25 share the standard WO-A kernel.
 
 | Layer | Tasks | Blocks | Producer and consumer |
 | ----- | ----: | -----: | --------------------- |
-| L20 | 89 | 1728 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
-| L24 | 84 | 1640 | K138 rescores the L20 candidates, K134 reads the new selection |
+| L20 | 89 | 1832 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
+| L24 | 84 | 1744 | K138 rescores the L20 candidates, K134 reads the new selection |
 | L25 | 68 | 1360 | K134 uses the accepted L24 selection and L20 pool |
-| Full chain | 241 | 4728 | Three distinct root submissions and 12 Device dispatches |
+| Full chain | 241 | 4936 | One grouped root, four Device dispatches and one final wait |
+
+Each indexed layer includes 64 K130 projection Blocks and 120 K130
+postprocessing Blocks (15 active stripes for each of eight tokens).
 
 ```bash
 python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l20_l24_l25 --platform wsesim --manual include --device 0-3
 ```
+
+Set `DSV41_MULTI_WORK` to a fresh directory to keep the default and
+`remapped` results. `measurement.json` records deployment calls only.
+`evidence.json` joins the Host events to the four dispatch identities by
+Worker, Run ID and callable digest and checks a single task slot. The
+`launch` section reports task and Block counts, per-Core SRAM address
+high-water marks (including holes), upload bytes, deployment time and
+the interval from `Worker.submit` entry through `wait` return. Deployment
+includes preparation and graph compilation but excludes input generation,
+the initial program build, Golden checks, output reads and negative controls.
+With `SIMPLER_WSE_CAPTURE_SYNC=1`, `SIMPLER_WSE_CAPTURE_MEMORY=0` and a
+fresh `SIMPLER_WSE_MEMORY_CAPTURE_ID`, `layer_gaps_ns` gives the interval
+on each Device from the last K136 PE return to the first successor K201
+PE start. Without these records the gaps are unknown, not zero. Compare
+WSEsim timings only under matching builds, placements and capture settings;
+they do not measure hardware speedup.
+
+## Historical four-Device comparison with `619fac6f8`
+
+Both versions used the same 1K fixtures, 30-Core profile and sync capture
+with memory tracing off. The stock macOS simulator intermittently failed
+in `wait WSE groups` on both versions. For this comparison only, an isolated
+WSEsim build supplied identical non-fixed `mmap` hints across processes
+for the GroupService control regions. No barrier or kernel was disabled.
+
+The baseline submitted three Runs, three NEXT_LEVEL groups and twelve
+dispatches. Its seven `wait` calls covered three distinct handles and four
+repeat confirmations. The combined graph submitted one Run, one group and
+four dispatches, with one final wait. Both layouts and both versions had
+241 Tasks, 5,176 Blocks, 792,545,876 H2D bytes and a maximum per-Core
+SRAM address high-water mark of 67,263,108 bytes.
+
+Single samples, baseline → combined (gap ranges span the four Devices):
+
+- Default: deployment 150.43 → 77.99 s; first submit to last wait
+  101.60 → 41.27 s. L20 → L24 gap 22.85–22.87 s → 19.7–26.1 ms;
+  L24 → L25 gap 33.57–33.58 s → 6.4–15.5 ms.
+- Remapped: deployment 103.45 → 71.86 s; first submit to last wait
+  82.67 → 41.26 s. L20 → L24 gap 17.69 s → 9.2–14.5 ms;
+  L24 → L25 gap 23.27–23.28 s → 9.9–16.4 ms.
+
+In each placement all 346 output byte digests matched the baseline, as
+did the corresponding CPU reference digests. Both versions failed the
+same three exact checks out of 233: `l24_selected_positions` (212 byte
+differences), `l25_selected` (2) and `l25_slot2_index_6` (1). The checks
+and tolerances remain unchanged; these are not passing Golden runs.
 
 ## 1K context and Top-512
 
@@ -60,24 +118,33 @@ and 93. The SRAM initialization batch sets the unused fields to -1.
 K138 joins the root PEs and sends only the bounded count and ID prefix.
 The original full headers, including all padding, are checked exactly.
 
-Each layer executes one grouped Run. K138 writes the ten selection
-headers per token during L20 and L24. K134 consumes the resident header
+The L20 cache producer (K132 on child 0, K60 elsewhere) and L20 K138
+feed L24 K138 through explicit dependencies. L25 K134 depends on the
+L20 cache producer and L24 K138. The graph check separates repeated
+kernel IDs by reachability from each K201, then resolves the two K130
+tasks within each indexed layer by their edges to and from K216.
+
+K138 writes ten selection headers per token during L20 and L24.
+K134 consumes the resident header
 on each of the 80 attention Cores. For each token four primary readers
 load up to 128 records each and share them with their paired readers.
 L25 reuses L24's selections. Each layer has 64 live record buffers.
 
 The test resolves the source address in each receiving K138 directory
-against the token's L24 root. A negative control substitutes the L20
-address for token 0 on stripe 1 and verifies rejection. Candidate headers
-are compared exactly and separately from layer precision.
+against the token's L24 root. After completion, it checks that the shared
+batch rejects an upload to the directory. Swapping the expected L20 and
+L24 producer labels for token 0 must fail verification on stripe 1 without
+modifying the Device pointer.
+Candidate headers are compared exactly and separately from layer precision.
 
 ## MoE to the next layer frontend
 
 In every layer the graph orders Gate, FFN Down and K136 explicitly.
 K136 uses the same 80 dense HC positions and the same four Devices.
 Rank `r` writes both `x` and `pre_mix` on child `r % 4`, Core `r // 4`.
-The following HC stage consumes those same SRAM views. Its owner and
-the shared cache remain valid through the final reader.
+An explicit K136 → K201 edge orders each successor HC stage, which
+consumes those same SRAM views. The allocations and shared cache remain
+valid through the final reader.
 See [task completion](../../common/tensor-shapes.md#task-completion).
 
 Each layer retains the full BF16 Down outputs in Gate order. Ranks 0–79
@@ -103,10 +170,27 @@ CPU computes experts 3–5 for the fixed sample from each layer's independent re
 | `x` | [8, 4, 5120] BF16 | Core `b` holds the corresponding 64 columns with shape [8, 4, 64] |
 | `pre_mix` | [8, 4] FP32 | One identical [8, 4] replica per core |
 
-L24 and L25 `hc_qa` directly read the two addresses written by the preceding layer on the same core. The chain retains the MLA, WO, HC, Gate and FFN frames of each completed layer through final comparison.
-After the last reader finishes, the caller releases the chain with `binding.close()`. Replacing the shared SRAM
-binding also releases these frames. Gate's eight selection records follow the score producers, which may
-use different Cores from the FFN output shards when the caller remaps the stages.
+The chain retains all three layers' frames through final comparison.
+Gate's eight selection records follow the score producers, which may use
+different Cores from the FFN output shards when the caller remaps the stages.
+The cross-Device Group membership is fixed for the whole submission.
+WO, HC-FFN and Gate scoring share Group 3 when they use the dense Core
+set. Other placements receive separate slots by physical membership:
+6 and 5 for reusable sets, then 1 and 0 for sets used in one layer since
+local attention and Scan groups also use those logical IDs. Consecutive
+WO and HC-FFN stages with identical membership in one layer count once,
+even if their Core orders differ. An unsupported combination is rejected
+before any upload.
+
+Only a successful terminal wait permits publication to standalone callers.
+Rejection tests use a separate Host-only Run as a wrong completion and
+also check missing completions, substituted views and premature overwrites.
+`binding.close()` or replacing the shared batch releases the allocations
+and publications. A malformed L25 expert input and an out-of-bounds SRAM
+plan exercise rollback before any layer can launch.
+The `run_with_worker` context owns the binding from successful deployment
+through the case checks. It closes the binding on audit errors and reports
+Golden mismatches after the lifetime or placement controls and cleanup.
 
 ## Numerical acceptance
 

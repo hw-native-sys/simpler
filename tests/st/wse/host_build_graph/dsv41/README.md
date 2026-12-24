@@ -196,12 +196,13 @@ uses the producer's actual addresses, which can differ across Cores.
 
 The [L2 and L3 pair](multilayers/l2_l3/program.py) and the
 [L20, L24 and L25 chain](multilayers/l20_l24_l25/kernels/orchestration/deploy.py)
-plan all layers in one batch before submitting the first layer. Each layer
+plan all layers in one batch before submission. Each layer
 reserves 64 KiB per participating Core for WO Input and another 64 KiB
 per participating Core for HC FFN. Each stage has its own workspace and
 counter state. The top-level caller keeps the entire batch through readback.
-Each submission waits for the preceding layer. L3 also requires the L2
-exporter to accept all original outputs before it can run.
+L3 waits for the L2 submission and requires the L2 exporter to accept all
+original outputs before it can run. The C1 chain submits one graph with
+explicit dependencies between layers and waits once before publishing.
 
 All application writers share the [fixed-range checks](common/fixed_global_regions.py).
 An active pool claims all four home aliases. The same checks cover the

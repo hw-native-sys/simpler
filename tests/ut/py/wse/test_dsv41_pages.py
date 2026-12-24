@@ -21,7 +21,7 @@ from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.reuse import _pages
 
 
-@pytest.mark.parametrize("resident", (False, True))
+@pytest.mark.parametrize("resident", (False, True, "pending"))
 def test_page_prefix_matches_its_authority(resident):
     batch = Mock()
     address = Mock(nbytes=8)
@@ -29,8 +29,10 @@ def test_page_prefix_matches_its_authority(resident):
     table = np.array([1, 0], dtype="<u4")
     key = (0, 0, 1)
     endpoint = Endpoint(address, 8, 0, 6, 3)
-    inputs = {"page_bindings": {key: endpoint}}
+    inputs: dict = {"page_bindings": {key: endpoint}}
     source = SimpleNamespace(producer={} if resident else None, initialized=[], operands=[])
+    if resident == "pending":
+        inputs["page_source"] = {"batch": batch, "endpoints": {key: {"pages": endpoint}}}
     batch.view.return_value.device = 3
     plan = {"metadata": (1, 1, 1, 1)}
     ep, view = _pages(batch, source, None, (), inputs, table, plan, key, (0, 6))
@@ -38,7 +40,10 @@ def test_page_prefix_matches_its_authority(resident):
     address.tensor.assert_called_once_with(shapes=(1,), dtype=DataType.UINT32)
     batch.view.assert_called_once_with(address.tensor.return_value, child=0, core=6, address=address)
     assert source.operands == [view]
-    if resident:
+    if resident == "pending":
+        assert not source.initialized
+        batch.input.assert_not_called()
+    elif resident:
         assert not source.initialized
         batch.input.assert_called_once_with(view)
     else:

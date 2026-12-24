@@ -17,7 +17,7 @@ from pathlib import Path
 from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 
-from .graph_dependencies import assert_front_branch_independence, assert_layer_graph
+from .graph_dependencies import assert_front_branch_independence, assert_layer_graph, resident_layer_graphs
 
 
 def _members(devices, cores):
@@ -239,10 +239,8 @@ def _layer(binding, path):
     return path.name, _bounds(kernels.values())
 
 
-def _paged_graph(binding, layer, folder, child, combine):
+def _paged_graph(binding, layer, doc, child, combine):
     """Resolve real task IDs, including both K130 submissions, from each physical dispatch."""
-    doc = json.loads((folder / "deps.json").read_bytes())
-    assert_front_branch_independence(folder / "deps.json")
     edges = {(str(e["pred"]), str(e["succ"])) for e in doc["edges"] if e["source"] == "explicit"}
     ids, projected = {}, []
     stages = binding.stages
@@ -331,7 +329,7 @@ def _paged_graph(binding, layer, folder, child, combine):
     for task in doc["tasks"]:
         (k,) = (r for r, tid in ids.items() if tid == str(task["task_id"]))
         assert task["block_num"] == len(orders[k]) == len(set(orders[k])), k
-    return {tid: (k, orders[k]) for k, tid in ids.items()}
+    return {tid: ((layer, k), orders[k]) for k, tid in ids.items()}
 
 
 def _check_packed_down(rounds, devices, *, keep_down_shards, first_combine):
@@ -346,63 +344,92 @@ def _check_packed_down(rounds, devices, *, keep_down_shards, first_combine):
     assert ordered[-1]["last"]["monotonic_ns"] <= first_combine, "Combine started before packed Down was ready"
 
 
-def _paged_layer(binding, layer, combine):
-    if not binding.capture_prefix:
-        assert os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1", "sync capture requires a layer trace prefix"
-        return
-    path = Path(binding.capture_prefix + "-layer")
+def _paged_dispatches(binding, path, layers, *, combine, submission=None):
     folders = [p.parent for p in dispatch_files(path, "dispatch_identity.json")]
     assert len(folders) == 4 and len(binding.runs) == 1
     devices = binding.device_ids
     tasks = {}
+    identities = {}
     calls = set()
     for folder in folders:
         dev = json.loads((folder / "wse_sram.json").read_bytes())["device_id"]
         info = json.loads((folder / "dispatch_identity.json").read_bytes())
+        identities[dev] = info
         calls.add((info["owner_instance_id"], info["run_id"], info["task_slot"]))
         child = devices.index(dev)
         assert info["group_size"] == 4 and info["chip_rank"] == info["group_index"] == child
         assert dev not in tasks
-        tasks[dev] = _paged_graph(binding, layer, folder, child, combine)
+        doc = json.loads((folder / "deps.json").read_bytes())
+        if submission is None:
+            assert_front_branch_independence(folder / "deps.json")
+            (number,) = layers
+            graphs = {number: doc}
+        else:
+            assert all(info[key] == value for key, value in submission.items())
+            graphs = resident_layer_graphs(doc)
+        tasks[dev] = {}
+        for number, graph in graphs.items():
+            tasks[dev].update(_paged_graph(layers[number], number, graph, child, combine))
+        assert len(tasks[dev]) == len(doc["tasks"])
     assert len(calls) == 1 and set(tasks) == set(devices)
+    report = dict(identities=identities, layer_gaps_ns=None)
     if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
-        return
+        return report
     rows, _, issues = read_records(path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
     kernels, rounds = associate(rows, issues)
     assert not issues and kernels and rounds
     actual = Counter()
+    boundaries = defaultdict(list)
     for begin, end in kernels.values():
         d = begin["device_id"]
         k, cores = tasks[d][str(begin["task_id"])]
         assert cores[begin["block_idx"]] == begin["core_id"]
         assert endpoint(begin) == endpoint(end)
         actual[d, k, begin["core_id"], begin["pe_id"]] += 1
+        if k[1] in (136, 201):
+            boundaries[d, k].append((begin, end))
     assert actual == Counter(
         (d, k, c, pe) for d in tasks for k, cores in tasks[d].values() for c in cores for pe in range(4)
     )
-    packed_down_rounds = []
+    packed_down_rounds = defaultdict(list)
     for barrier in rounds:
         assert barrier["complete"]
         participants = barrier["arrivals"].values()
         roles = {tasks[a["device_id"]][str(a["task_id"])][0] for a in participants}
         assert len(roles) == 1
-        if roles == {244} and next(iter(participants))["kind"] == "group":
-            packed_down_rounds.append(barrier)
+        ((number, kernel),) = roles
+        if kernel == 244 and next(iter(participants))["kind"] == "group":
+            packed_down_rounds[number].append(barrier)
     if combine:
-        first_combine = min(
-            begin["monotonic_ns"]
-            for begin, _ in kernels.values()
-            if tasks[begin["device_id"]][str(begin["task_id"])][0] == 136
-        )
-        _check_packed_down(
-            packed_down_rounds,
-            devices,
-            keep_down_shards=binding.stages["ffn"]["keep_down_shards"],
-            first_combine=first_combine,
-        )
+        for number, layer in layers.items():
+            _check_packed_down(
+                packed_down_rounds[number],
+                devices,
+                keep_down_shards=layer.stages["ffn"]["keep_down_shards"],
+                first_combine=min(_bounds(boundaries[d, (number, 136)])[0] for d in devices),
+            )
+    if submission is not None:
+        gaps = {}
+        for device in devices:
+            gaps[device] = {}
+            for source, target in ((20, 24), (24, 25)):
+                _, end = _bounds(boundaries[device, (source, 136)])
+                begin, _ = _bounds(boundaries[device, (target, 201)])
+                assert end <= begin, (device, source, target)
+                gaps[device][f"{source}->{target}"] = begin - end
+        report["layer_gaps_ns"] = gaps
+    return report
 
 
-def check_layer(binding, layer, *, combine=False, replay=None):
+def check_chain(binding, submission):
+    """Join the shared Host submission to each Device DAG and its optional PE records."""
+    for layer in binding.layers.values():
+        for name in ("x", "pre_mix"):
+            assert [(ep.child, ep.core) for ep in layer.outputs[name]] == [(r % 4, r // 4) for r in range(80)]
+    return _paged_dispatches(binding, Path(binding.actual_prefix), binding.layers, combine=True, submission=submission)
+
+
+def check_layer(binding, layer, *, replay=None):
     if layer in (2, 14):
         if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
             return False
@@ -411,9 +438,8 @@ def check_layer(binding, layer, *, combine=False, replay=None):
         if replay is not None:
             spans.append(_layer(binding, replay))
         _ordered(spans)
+    elif binding.capture_prefix:
+        _paged_dispatches(binding, Path(binding.capture_prefix + "-layer"), {layer: binding}, combine=False)
     else:
-        _paged_layer(binding, layer, combine)
-    if combine:
-        for name in ("x", "pre_mix"):
-            assert [(ep.child, ep.core) for ep in binding.outputs[name]] == [(r % 4, r // 4) for r in range(80)]
+        assert os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1", "sync capture requires a layer trace prefix"
     return os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1"

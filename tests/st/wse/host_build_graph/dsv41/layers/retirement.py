@@ -44,6 +44,16 @@ class Calls:
         if self._owned.get(id(handle)) is not handle or handle is None or id(handle) in self._attempted:
             raise ValueError("the layer registration is missing or retired")
 
+    def complete(self, run, *, retry_timeout=False):
+        """Record a Run only after its terminal wait succeeds."""
+        try:
+            run.wait(timeout=1200)
+        except TimeoutError:
+            if not retry_timeout or run.finalized:
+                raise
+            run.wait(timeout=1200)
+        self.completed = (*self.completed, run)
+
     def retire(self, *handles):
         retiring = []
         for handle in handles:
@@ -132,7 +142,7 @@ class Calls:
             self.resources.close()
         except BaseException:
             _LOG.exception("Layer fixed resource cleanup failed")
-        front = binding.stages.get("front")
+        front = getattr(binding, "stages", {}).get("front")
         if front is not None:
             try:
                 front["cleanup"].close()

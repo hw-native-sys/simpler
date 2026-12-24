@@ -89,7 +89,7 @@ def assert_front_branch_independence(deps_path, *, separate_attention=False):
     return evidence
 
 
-def _front_graph(document, *, separate_attention=False):
+def _task_graph(document):
     """Check every dependency, including implicit edges, before examining explicit producer paths."""
     assert document.get("runtime") == "host_build_graph", "expected an actual host_build_graph depgen capture"
     tasks = document["tasks"]
@@ -132,6 +132,11 @@ def _front_graph(document, *, separate_attention=False):
             if indegrees[successor] == 0:
                 pending.append(successor)
     assert visited == len(graph), "actual depgen task graph contains a cycle"
+    return graph, explicit, roles, explicit_edges
+
+
+def _front_graph(document, *, separate_attention=False):
+    graph, explicit, roles, explicit_edges = _task_graph(document)
     qa_branch = roles["projection"] | roles["qa"] | roles["q"]
     kv_branch = roles["hidden"] | roles["kv"] | roles["cache"]
     _independent(graph, qa_branch, kv_branch)
@@ -144,7 +149,7 @@ def _front_graph(document, *, separate_attention=False):
         path = next((path for path in paths if path is not None), None)
         assert path is not None, f"Q task {q_id} has no explicit dependency path from an actual QA14 task"
         qa_to_q[q_id] = path
-    _assert_attention_inputs(tasks, explicit, separate_attention=separate_attention)
+    _assert_attention_inputs(document["tasks"], explicit, separate_attention=separate_attention)
     return (
         graph,
         explicit,
@@ -155,6 +160,51 @@ def _front_graph(document, *, separate_attention=False):
             "qa_to_q_paths": qa_to_q,
         },
     )
+
+
+def resident_layer_graphs(document):
+    """Split one Device's DAG by explicit ancestry, not task order or numeric IDs."""
+    from ...multilayers.l0_l39.bindings import KERNEL_VARIANTS  # noqa: PLC0415
+
+    # All three families share the C1 QA, Gate and FFN binaries. Only L20 uses compensated WO-A.
+    common = {child: kernel for kernel, child in KERNEL_VARIANTS["c1_reindex"].items()}
+    document = dict(
+        document,
+        tasks=[dict(t, kernel_ids=[common.get(k, k) for k in t["kernel_ids"]]) for t in document["tasks"]],
+    )
+    graph, explicit, _, _ = _task_graph(document)
+    starts = [_task_id(t["task_id"]) for t in document["tasks"] if 201 in t["kernel_ids"]]
+    assert len(starts) == 3, "expected three resident HC inputs"
+    suffixes = [{tid for tid in graph if _path(explicit, start, {tid})} for start in starts]
+    suffixes.sort(key=len, reverse=True)
+    assert suffixes[0] == set(graph) and suffixes[2] < suffixes[1] < suffixes[0], "disconnected resident layers"
+    layers, roles = {}, {}
+    for number, suffix, following in zip((20, 24, 25), suffixes, [*suffixes[1:], set()], strict=True):
+        ids = suffix - following
+        tasks = [task for task in document["tasks"] if _task_id(task["task_id"]) in ids]
+        compensated = KERNEL_VARIANTS["c1_full"][101]
+        wo = [k for task in tasks for k in task["kernel_ids"] if k in (101, compensated)]
+        assert wo == [compensated if number == 20 else 101], f"L{number} has the wrong WO-A variant"
+        for task in tasks:
+            task["kernel_ids"] = [101 if k == compensated else k for k in task["kernel_ids"]]
+        edges = [edge for edge in document["edges"] if _task_id(edge["pred"]) in ids and _task_id(edge["succ"]) in ids]
+        layers[number] = dict(runtime=document["runtime"], tasks=tasks, edges=edges)
+        _front_graph(layers[number])
+        for task in tasks:
+            for kernel in {60, 132, 134, 136, 138, 201}.intersection(task["kernel_ids"]):
+                assert (number, kernel) not in roles
+                roles[number, kernel] = _task_id(task["task_id"])
+    cache = (20, 132) if (20, 132) in roles else (20, 60)
+    for source, target in (
+        ((20, 136), (24, 201)),
+        ((24, 136), (25, 201)),
+        (cache, (24, 138)),
+        ((20, 138), (24, 138)),
+        (cache, (25, 134)),
+        ((24, 138), (25, 134)),
+    ):
+        assert roles[target] in explicit[roles[source]], f"missing explicit resident edge {source} -> {target}"
+    return layers
 
 
 def assert_scan_attention_graph(document):

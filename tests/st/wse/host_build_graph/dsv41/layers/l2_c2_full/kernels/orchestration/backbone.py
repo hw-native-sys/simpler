@@ -103,4 +103,5 @@ def prepare_tail(binding, inputs, front, attention):
         wo_input_placement=rows,
         hc_inputs=_hc_sources(binding, front),
     )
-    return bind_output_ffn(binding, projection_group=6, hc_group=5, score_group=5, local_packets=True)
+    projection, hc = binding.tail_groups
+    return bind_output_ffn(binding, projection_group=projection, hc_group=hc, score_group=hc, local_packets=True)
