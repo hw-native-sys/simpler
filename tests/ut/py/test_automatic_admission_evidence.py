@@ -173,9 +173,8 @@ def _controlled_admission_fault(monkeypatch, tmp_path, fault="propagated"):
 
     monkeypatch.setattr(support, "entries", lambda *_: contextlib.nullcontext([]))
     monkeypatch.setattr(support, "snapshot", lambda _: list(rows))
-    monkeypatch.setattr(support.evidence, "_coherent_snapshot", lambda _: [(r[0], r[1], r[2]) for r in rows])
+    monkeypatch.setattr(support.mailbox, "_coherent_snapshot", lambda _: [(r[0], r[1], r[2]) for r in rows])
     monkeypatch.setattr(support.evidence, "_child_log_directory", lambda: str(tmp_path))
-    monkeypatch.setattr(stream_evidence, "_child_log_directory", lambda: str(tmp_path))
     monkeypatch.setattr(stream_evidence, "_EVIDENCE_BUDGET_S", 0.0)
     monkeypatch.setattr(support, "until", lambda predicate, label: original_until(predicate, label, timeout=0.1))
     monkeypatch.setattr(case, "submit", submit)

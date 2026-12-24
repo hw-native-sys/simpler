@@ -298,65 +298,6 @@ RunCompletionFence::DeviceEventOps make_acl_event_ops() {
     return ops;
 }
 
-/**
- * The ACL event operations the passive boundary markers are built on.
- *
- * `ACL_EVENT_TIME_LINE` (0x8), not the completion-only `ACL_EVENT_SYNC` (0x1) the fences use:
- * only the timeline flag carries a timestamp, which `aclrtEventGetTimestamp` documents as "get
- * syscnt when event recorded" — the device's own system counter at the instant the stream reached
- * the record, not a host clock. These markers re-record one event per run with no intervening
- * `aclrtResetEvent`: `aclrtRecordEvent` overwrites the prior timestamp in place.
- *
- * Retrieval is `aclrtSynchronizeEventWithTimeout` on the marker itself, then
- * `aclrtEventGetTimestamp`: the device having passed the record does not by itself make the
- * timestamp retrievable. The header documents the first as blocking the host, and the timeout form
- * rather than the plain one bounds that block by the same configured budget the completion fence
- * waits under. Neither call queues anything on a stream.
- *
- * Separate ops rather than the fences', so borrowing a timestamp cannot become a reason to change
- * what the completion events promise. Which reading belongs to which run is `RunBoundaryMarks`'
- * business; see that header.
- */
-RunBoundaryMarks::DeviceEventOps make_acl_timing_event_ops() {
-    RunBoundaryMarks::DeviceEventOps ops;
-    ops.create = [](void **out_event) -> int {
-        aclrtEvent event = nullptr;
-        aclError rc = aclrtCreateEventExWithFlag(&event, ACL_EVENT_TIME_LINE);
-        if (rc != ACL_SUCCESS) {
-            LOG_WARN(
-                "aclrtCreateEventExWithFlag (run boundary marker) failed: %d; device boundary times are "
-                "unavailable for this runner",
-                static_cast<int>(rc)
-            );
-            return static_cast<int>(rc);
-        }
-        *out_event = event;
-        return 0;
-    };
-    ops.record = [](void *event, void *stream) -> int {
-        aclError rc = aclrtRecordEvent(static_cast<aclrtEvent>(event), static_cast<aclrtStream>(stream));
-        return rc == ACL_SUCCESS ? 0 : static_cast<int>(rc);
-    };
-    ops.synchronize = [](void *event, int timeout_ms) -> int {
-        aclError rc = aclrtSynchronizeEventWithTimeout(static_cast<aclrtEvent>(event), timeout_ms);
-        return rc == ACL_SUCCESS ? 0 : static_cast<int>(rc);
-    };
-    ops.read_timestamp = [](void *event, uint64_t *out_timestamp) -> int {
-        aclError rc = aclrtEventGetTimestamp(static_cast<aclrtEvent>(event), out_timestamp);
-        return rc == ACL_SUCCESS ? 0 : static_cast<int>(rc);
-    };
-    ops.destroy = [](void *event) -> int {
-        aclError rc = aclrtDestroyEvent(static_cast<aclrtEvent>(event));
-        if (rc != ACL_SUCCESS) {
-            LOG_ERROR("aclrtDestroyEvent (run boundary marker) failed: %d", static_cast<int>(rc));
-            ACL_LOG_ERROR_DETAIL(rc);
-            return static_cast<int>(rc);
-        }
-        return 0;
-    };
-    return ops;
-}
-
 }  // namespace
 
 DeviceRunnerBase::LaunchOutcome
@@ -563,10 +504,7 @@ DeviceRunnerBase::DeviceRunnerBase() {
         std::make_shared<ScratchPool>(&arena_alloc_trampoline, &arena_free_trampoline, this, [this](void *raw) {
             on_heap_released(raw);
         });
-    // The sub-owners exist before the first grant is committed, because the
-    // commit hands each of them its own per-set storage.
     queued_waits_ = std::make_unique<QueuedStreamWaits>(make_acl_event_ops());
-    boundary_marks_ = std::make_unique<RunBoundaryMarks>(make_acl_timing_event_ops());
     commit_run_resources(kDefaultRunResourceSets, build_run_resources(kDefaultRunResourceSets));
 }
 
@@ -613,10 +551,8 @@ DeviceRunnerBase::RunResourceStaging DeviceRunnerBase::build_run_resources(size_
         bank = std::make_shared<ArenaBank>(&arena_alloc_trampoline, &arena_free_trampoline, this);
     }
 
-    // Owners that hold their own per-set storage and size it by their own rule:
-    // the wait table takes two entries per set.
+    // The wait table takes two entries per set.
     staged.queued_waits = QueuedStreamWaits::build(granted);
-    staged.boundary_marks = RunBoundaryMarks::build(granted);
     staged.arch = build_arch_run_resources(granted);
     return staged;
 }
@@ -645,7 +581,6 @@ void DeviceRunnerBase::commit_run_resources(size_t granted, RunResourceStaging &
     host_phase_runs_.commit(std::move(staged.host_phase_runs));
     run_resource_costs_.commit(std::move(staged.run_resource_costs));
     if (queued_waits_ != nullptr) queued_waits_->commit(std::move(staged.queued_waits));
-    if (boundary_marks_ != nullptr) boundary_marks_->commit(std::move(staged.boundary_marks));
     commit_arch_run_resources(std::move(staged.arch));
     // Last: until this is published, no run may name a set in the new tables,
     // and every bound check still answers for the previous grant.
@@ -698,7 +633,6 @@ bool DeviceRunnerBase::set_run_resource_grant(size_t granted) {
         }
     }
     if (queued_waits_ != nullptr && !queued_waits_->grant_is_replaceable()) return false;
-    if (boundary_marks_ != nullptr && !boundary_marks_->grant_is_replaceable()) return false;
     if (!workspace_.grant_is_replaceable()) return false;
     if (!arch_run_resources_are_replaceable()) return false;
 
@@ -4147,24 +4081,6 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     } else {
         capture(queued_waits_->release_events());
     }
-    // Last of the event owners, and on a condition the others do not have: nothing waits on a
-    // boundary marker, but a *run* stream that kept its handle because its own destroy failed may
-    // still hold a queued record naming one. Destroying the event then is exactly what the
-    // markers must not do, so they are retained instead and the retention is reported. The
-    // bootstrap pair below records no markers, so its own destruction is not this condition.
-    if (abandon_device_resources) {
-        boundary_marks_->abandon();
-    } else if (marker_recording_streams_retired()) {
-        capture(boundary_marks_->release());
-    } else {
-        boundary_marks_->retain();
-        LOG_ERROR(
-            "finalize: a run stream survived its own destroy, so the %zu boundary-marker event(s) it may still "
-            "name are kept for this process rather than destroyed",
-            boundary_marks_->live_event_count()
-        );
-        capture(PTO_RUNTIME_ERR_INVALID_STATE);
-    }
     // The control stream and callable source allocations remain live until
     // device-side cleanup acknowledges completion AND RTS unload succeeds.
     // Native finalization has already refused outstanding eager runs.
@@ -5847,19 +5763,6 @@ int DeviceRunnerBase::predecessor_boundary_unfired(const NativeRunJoin &join, bo
     if (rc != 0) return rc;
     *unfired = !complete;
     return 0;
-}
-
-int DeviceRunnerBase::mark_run_boundary(
-    RunBoundaryMarks::Position position, PreparedExecution &prepared, void *stream
-) {
-    return boundary_marks_->record(position, prepared.pipeline_slot, prepared.boundary_marks, stream);
-}
-
-RunBoundaryMarks::Mark
-DeviceRunnerBase::run_boundary_mark(RunBoundaryMarks::Position position, PreparedExecution &prepared) {
-    return boundary_marks_->read(
-        position, prepared.pipeline_slot, prepared.boundary_marks, timeout_config_.stream_sync_timeout_ms
-    );
 }
 
 DeviceRunnerBase::JoinedLaunchRecord

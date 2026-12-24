@@ -6,37 +6,21 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""What the early-enqueue suites' joined-launch evidence reader accepts as proof of an ordering.
+"""Exercise the early-enqueue scenes' child-log readers with controlled CPU inputs.
 
-Both `tensormap_and_ringbuffer` early-enqueue suites decide their whole-operator ordering claim
-from records their chip children write to per-pid host-log files. Two properties of that reader are
-not observable from a passing hardware run, because a hardware run that happens to be fast enough
-satisfies them by accident:
-
-delayed   a child writes the joined-launch record when a successor's native submission completes
-          and a run's boundary markers when that run retires. They are separate records at
-          separate times, so a wait satisfied by the first can be read before the second exists —
-          and the drain loop is the only thing that advances the cursor, so a row unread by then is
-          absent for good.
-scoped    a run key is ``(dispatch id, pipeline slot)`` and each chip child allocates both for
-          itself, so two endpoints of one Worker both name ``(1, 0)``. A cursor opened for the
-          second endpoint still sees whatever the first child writes late.
-
-The suites' own functions are loaded and exercised here, per arch, rather than reimplemented: a
-copy of the rule would pass while the rule itself regressed. Nothing here touches a device — the
-cursor is planted, so the reader is driven over records that no run produced.
+Receipts arrive before device work intervals and native roots. Dispatch IDs and
+slots are local to each child, and reused slots can have many invocations.
+Only complete, matching evidence can establish early enqueue and execution order.
 """
 
 import ast
 import contextlib
 import importlib.util
-import inspect
 import json
 import mmap
 import os
 import socket
 import sys
-import textwrap
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,12 +28,12 @@ from types import SimpleNamespace
 import pytest
 from simpler.buffer import create_host_shared_buffer, mint_owner_instance_id
 
-from simpler_setup.tools.strace_timing import parse_spans
+from simpler_setup.tools.strace_timing import NativeOverlapError, parse_spans
+from tests.st import early_enqueue_evidence as evidence
 from tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch.control import UnsettledSubmission, gated_refill
 from tests.st.admission_probes import ReuseEvidence, wait_for_first_release
+from tests.ut.py.hardware.test_worker_caller_stream import _check_joined_launch
 
-#: The suites carrying this reader. Both are loaded, because they hold separate copies of it and a
-#: repair applied to one would otherwise go missing from the other.
 _SUITES = {
     "a2a3_tmr": "st/a2a3/tensormap_and_ringbuffer/early_enqueue/test_early_enqueue.py",
     "a5_tmr": "st/a5/tensormap_and_ringbuffer/early_enqueue/test_early_enqueue.py",
@@ -521,16 +505,25 @@ def _controlled_stream_fault_case(
                 f"run_id={run} dispatch_id={dispatch} slot_id={slot} generation={generation} ctx=0xabc",
             )
         )
-        append(span(index, module._BOUNDARY_SPAN, f"dev_id={device} aic_start=1 aic_rc=0 wo_end=2 wo_rc=0 ts_hz=1000"))
+        append(
+            span(
+                index,
+                "chip.run.runner_run.device_wall",
+                f"clk=dev dev_id={device} dev_start_cycle={10 * index + 1} "
+                f"dev_end_cycle={10 * index + 9} dev_cnt_hz=1000",
+            )
+        )
         if index == 1:
             append(
                 span(
-                    index, module._JOIN_SPAN, "p_disp=1 p_slot=0 p_inv=100 s_disp=2 s_slot=1 observed=1 unfired=1 rc=0"
+                    index,
+                    "chip.run.joined_launch",
+                    "p_disp=1 p_slot=0 p_inv=100 s_disp=2 s_slot=1 observed=1 unfired=1 rc=0",
                 )
             )
         return Handle(index, buffers)
 
-    monkeypatch.setattr(module, "_child_log_directory", lambda: str(directory))
+    monkeypatch.setattr(evidence, "_child_log_directory", lambda: str(directory))
     monkeypatch.setattr(module, "_frame_views", lambda *_args, **_kwargs: contextlib.nullcontext(snapshots))
     monkeypatch.setattr(module, "_coherent_snapshot", lambda _frames: list(snapshots))
     monkeypatch.setattr(module, "_CaseRuns", CapturedCaseRuns)
@@ -656,7 +649,7 @@ def test_queued_fault_uses_owned_native_error_without_device_timing(scene, monke
         monkeypatch,
         tmp_path,
         alter_log=lambda text: "\n".join(
-            line for line in text.splitlines() if "name=chip.run.runner_run.device_boundaries " not in line
+            line for line in text.splitlines() if "name=chip.run.runner_run.device_wall " not in line
         )
         + "\n",
     )
@@ -716,9 +709,9 @@ def _synthetic_stream_rows(*, run=1, dispatch=1, slot=0, generation=1, device=2,
         f"name=chip.run ts=100 dur=1 run_id={run} dispatch_id={dispatch} slot_id={slot} "
         f"generation={generation} ctx=0xabc\n"
     )
-    boundary = head + (
-        f"name=chip.run.runner_run.device_boundaries ts=100 dur=1 dev_id={device} "
-        "aic_start=1 aic_rc=0 wo_end=2 wo_rc=0 ts_hz=1000\n"
+    wall = head + (
+        f"name=chip.run.runner_run.device_wall ts=0 dur=1 clk=dev dev_id={device} "
+        "dev_start_cycle=1 dev_end_cycle=2 dev_cnt_hz=1000\n"
     )
     native = (
         f"[mono_ns=100][T0x1092][ERROR] log_run_failure: Run device failure: device={device} "
@@ -729,26 +722,26 @@ def _synthetic_stream_rows(*, run=1, dispatch=1, slot=0, generation=1, device=2,
         f"chip run lane is poisoned: finalize_native_run failed with code 507018 "
         f"(run_id={run} slot={slot} generation={generation} dispatch_id={dispatch})"
     )
-    return root, boundary, native, error
+    return root, wall, native, error
 
 
 def _owned_stream_cursor(suite, monkeypatch, tmp_path, before="", device=2):
     path = tmp_path / "host.4242.log"
     path.write_text(before)
-    monkeypatch.setattr(suite, "_child_log_directory", lambda: str(tmp_path))
+    monkeypatch.setattr(evidence, "_child_log_directory", lambda: str(tmp_path))
     return suite._RunTrace(SimpleNamespace(_chip_pids=[4242], _config={"device_ids": [device]})), path
 
 
 @pytest.mark.parametrize("zero_values", [False, True])
 def test_owned_stream_failure_joins_exact_fields_including_zero(suite, monkeypatch, tmp_path, zero_values):
     values = dict(run=0, dispatch=0, slot=0, generation=0, device=0) if zero_values else {}
-    root, boundary, native, error = _synthetic_stream_rows(**values)
+    root, wall, native, error = _synthetic_stream_rows(**values)
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path, device=0 if zero_values else 2)
     path.write_text(native)
     trace.take()
     assert trace.stream_failure(4242, error) is None
     with path.open("a") as stream:
-        stream.write(root + boundary)
+        stream.write(root + wall)
     trace.take()
     observation = trace.stream_failure(4242, error)
     assert observation is not None
@@ -764,15 +757,15 @@ def test_native_failure_accepts_the_hosts_actual_null_pointer_format(suite, monk
     snprintf.restype = suite.ctypes.c_int
     count = snprintf(rendered, len(rendered), b"%p", suite.ctypes.c_void_p(None))
     assert 0 < count < len(rendered)
-    root, boundary, native, error = _synthetic_stream_rows()
+    root, wall, native, error = _synthetic_stream_rows()
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path)
-    path.write_text(root + boundary + native.replace("runtime_args=0x3", "runtime_args=" + rendered.value.decode()))
+    path.write_text(root + wall + native.replace("runtime_args=0x3", "runtime_args=" + rendered.value.decode()))
     trace.take()
     assert trace.stream_failure(4242, error) is not None
 
 
-def test_owned_native_failure_with_exact_root_needs_no_device_boundary(suite, monkeypatch, tmp_path):
-    root, _boundary, native, error = _synthetic_stream_rows()
+def test_owned_native_failure_with_exact_root_needs_no_device_wall(suite, monkeypatch, tmp_path):
+    root, _wall, native, error = _synthetic_stream_rows()
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path)
     path.write_text(root + native)
     trace.take()
@@ -783,23 +776,23 @@ def test_owned_native_failure_with_exact_root_needs_no_device_boundary(suite, mo
 
 @pytest.mark.parametrize("field", ["device", "generation", "dispatch_id", "pipeline_slot", "rc"])
 def test_owned_stream_failure_rejects_each_mismatched_native_field(suite, monkeypatch, tmp_path, field):
-    root, boundary, native, error = _synthetic_stream_rows()
+    root, wall, native, error = _synthetic_stream_rows()
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path)
     import re  # noqa: PLC0415 -- control mutates one existing native field
 
     native = re.sub(rf"\b{field}=-?\d+", f"{field}=999", native)
-    path.write_text(root + boundary + native)
+    path.write_text(root + wall + native)
     trace.take()
     assert trace.stream_failure(4242, error) is None
 
 
 @pytest.mark.parametrize("field", ["run_id", "slot", "generation", "dispatch_id"])
 def test_owned_stream_failure_rejects_each_mismatched_handle_field(suite, monkeypatch, tmp_path, field):
-    root, boundary, native, error = _synthetic_stream_rows()
+    root, wall, native, error = _synthetic_stream_rows()
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path)
     import re  # noqa: PLC0415 -- control mutates one handle identity field
 
-    path.write_text(root + boundary + native)
+    path.write_text(root + wall + native)
     trace.take()
     error = re.sub(rf"\b{field}=\d+", f"{field}=999", error)
     assert trace.stream_failure(4242, error) is None
@@ -817,55 +810,55 @@ def test_owned_stream_failure_rejects_each_mismatched_handle_field(suite, monkey
         "conflicting_device",
         "conflicting_status",
         "second_invocation",
-        "wrong_boundary_device",
+        "wrong_wall_device",
         "malformed_root",
-        "malformed_boundary",
+        "malformed_wall",
     ],
 )
 def test_owned_stream_failure_refuses_absent_or_ambiguous_provenance(suite, monkeypatch, tmp_path, fault):
-    root, boundary, native, error = _synthetic_stream_rows()
+    root, wall, native, error = _synthetic_stream_rows()
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path, native if fault == "stale" else "")
     if fault == "stale":
         with path.open("a") as stream:
-            stream.write(root + boundary)
+            stream.write(root + wall)
     elif fault == "foreign_file":
-        path.write_text(root + boundary)
+        path.write_text(root + wall)
         (tmp_path / "host.999.log").write_text(native)
     elif fault == "foreign_runner":
-        path.write_text(root + boundary + native.replace("runner=0xabc", "runner=0xbc0"))
+        path.write_text(root + wall + native.replace("runner=0xabc", "runner=0xbc0"))
     elif fault == "foreign_root_pid":
-        path.write_text(root.replace("pid=4242", "pid=999") + boundary + native)
+        path.write_text(root.replace("pid=4242", "pid=999") + wall + native)
     elif fault == "truncated":
-        path.write_text(root + boundary + native.split(" cid=", 1)[0] + "~\n")
+        path.write_text(root + wall + native.split(" cid=", 1)[0] + "~\n")
     elif fault == "conflicting_root":
-        path.write_text(root + root.replace("run_id=1", "run_id=99") + boundary + native)
+        path.write_text(root + root.replace("run_id=1", "run_id=99") + wall + native)
     elif fault == "conflicting_device":
-        path.write_text(root + boundary + boundary.replace("dev_id=2", "dev_id=99") + native)
+        path.write_text(root + wall + wall.replace("dev_id=2", "dev_id=99") + native)
     elif fault == "conflicting_status":
-        path.write_text(root + boundary + native + native.replace("rc=507018", "rc=507046"))
-    elif fault == "wrong_boundary_device":
-        path.write_text(root + boundary.replace("dev_id=2", "dev_id=999") + native)
+        path.write_text(root + wall + native + native.replace("rc=507018", "rc=507046"))
+    elif fault == "wrong_wall_device":
+        path.write_text(root + wall.replace("dev_id=2", "dev_id=999") + native)
     elif fault == "malformed_root":
-        path.write_text(root + root.replace("generation=1", "generation=~") + boundary + native)
-    elif fault == "malformed_boundary":
-        path.write_text(root + boundary + boundary.replace("dev_id=2", "dev_id=~") + native)
+        path.write_text(root + root.replace("generation=1", "generation=~") + wall + native)
+    elif fault == "malformed_wall":
+        path.write_text(root + wall + wall.replace("dev_id=2", "dev_id=~") + native)
     else:
-        path.write_text(root + root.replace("inv=100", "inv=101") + boundary + native)
+        path.write_text(root + root.replace("inv=100", "inv=101") + wall + native)
     trace.take()
     assert trace.stream_failure(4242, error) is None
 
 
 @pytest.mark.parametrize("config", [None, {}, {"device_ids": []}, {"device_ids": [2, 3]}])
 def test_stream_identity_needs_explicit_unambiguous_pid_device_binding(suite, monkeypatch, tmp_path, config):
-    root, boundary, native, error = _synthetic_stream_rows()
+    root, wall, native, error = _synthetic_stream_rows()
     path = tmp_path / "host.4242.log"
     path.touch()
-    monkeypatch.setattr(suite, "_child_log_directory", lambda: str(tmp_path))
+    monkeypatch.setattr(evidence, "_child_log_directory", lambda: str(tmp_path))
     worker = SimpleNamespace(_chip_pids=[4242])
     if config is not None:
         worker._config = config
     trace = suite._RunTrace(worker)
-    path.write_text(root + boundary + native)
+    path.write_text(root + wall + native)
     trace.take()
     assert trace.run_of_invocation[4242, 100] == (1, 0), "the existing reader does not require the new binding"
     assert trace.stream_failure(4242, error) is None
@@ -874,9 +867,9 @@ def test_stream_identity_needs_explicit_unambiguous_pid_device_binding(suite, mo
 def test_stream_identity_uses_actual_pid_device_order_without_timing(suite, monkeypatch, tmp_path):
     for pid in (4242, 5353):
         (tmp_path / f"host.{pid}.log").touch()
-    monkeypatch.setattr(suite, "_child_log_directory", lambda: str(tmp_path))
+    monkeypatch.setattr(evidence, "_child_log_directory", lambda: str(tmp_path))
     trace = suite._RunTrace(SimpleNamespace(_chip_pids=[4242, 5353], _config={"device_ids": [7, 2]}))
-    root, _boundary, native, error = _synthetic_stream_rows(pid=5353, device=2)
+    root, _wall, native, error = _synthetic_stream_rows(pid=5353, device=2)
     (tmp_path / "host.5353.log").write_text(root + native)
     trace.take()
     assert trace.stream_failure(4242, error) is None
@@ -884,7 +877,7 @@ def test_stream_identity_uses_actual_pid_device_order_without_timing(suite, monk
 
 
 def test_stream_identity_rejects_native_device_outside_its_owned_pid_binding(suite, monkeypatch, tmp_path):
-    root, _boundary, native, error = _synthetic_stream_rows(device=7)
+    root, _wall, native, error = _synthetic_stream_rows(device=7)
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path, device=2)
     path.write_text(root + native)
     trace.take()
@@ -892,15 +885,11 @@ def test_stream_identity_rejects_native_device_outside_its_owned_pid_binding(sui
 
 
 def test_propagated_lane_error_needs_an_independently_failed_handle(suite, monkeypatch, tmp_path):
-    root, boundary, native, error = _synthetic_stream_rows()
-    second_root, second_boundary, _native, _error = _synthetic_stream_rows(run=2, dispatch=2, slot=1)
+    root, wall, native, error = _synthetic_stream_rows()
+    second_root, second_wall, _native, _error = _synthetic_stream_rows(run=2, dispatch=2, slot=1)
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path)
     path.write_text(
-        root
-        + boundary
-        + native
-        + second_root.replace("inv=100", "inv=101")
-        + second_boundary.replace("inv=100", "inv=101")
+        root + wall + native + second_root.replace("inv=100", "inv=101") + second_wall.replace("inv=100", "inv=101")
     )
     trace.take()
     expected = suite.torch.ones(16384)
@@ -1173,23 +1162,6 @@ def test_hbg_gate_cleanup_preserves_primary_failure(hbg_suite, monkeypatch, fail
         assert isinstance(failure.value.__context__.__cause__, socket.timeout)
 
 
-def _planted_trace(suite, pids, identities, boundaries):
-    """A suite's own ``_RunTrace`` with its parsed state planted and no files behind it.
-
-    Built through ``__new__`` so the real ``boundaries_of_run`` lookup is what the checks below
-    exercise. Each child is given a path that does not exist, which is a state the cursor already
-    tolerates, so reading it yields nothing rather than raising.
-    """
-    trace = object.__new__(suite._RunTrace)
-    trace._pids = list(pids)
-    trace._paths = {pid: Path(f"/nonexistent/host.{pid}.log") for pid in pids}
-    trace._offsets = dict.fromkeys(pids, 0)
-    trace._origins = dict.fromkeys(pids, 0)
-    trace.run_of_invocation = dict(identities)
-    trace.boundary_of_invocation = dict(boundaries)
-    return trace
-
-
 def _planted_case_runs(suite, keys):
     """A suite's own ``_CaseRuns`` holding exactly these keys, with no mailbox behind it."""
     case_runs = object.__new__(suite._CaseRuns)
@@ -1198,203 +1170,241 @@ def _planted_case_runs(suite, keys):
     return case_runs
 
 
-def _planted_boundary(device, aicore_start, whole_operator_end):
-    """One boundary row in the shape ``_RunTrace._note_boundaries`` produces.
-
-    A position the emitter could not take carries a non-zero rc and no time, which is why an
-    absent reading is ``None`` here rather than zero.
-    """
-    return {
-        "device": device,
-        "aicore_start": aicore_start,
-        "aicore_rc": 0 if aicore_start is not None else 1,
-        "whole_operator_end": whole_operator_end,
-        "whole_operator_rc": 0 if whole_operator_end is not None else 1,
-        "hz": 1_000_000,
-    }
-
-
-def _planted_join(pid, predecessor, successor):
-    """One joined-launch record in the shape ``_join_record`` produces."""
-    return {
-        "pid": pid,
-        "inv": 0,
-        "predecessor": predecessor,
-        "successor": successor,
-        "observed": True,
-        "unfired": True,
-        "query_rc": 0,
-    }
-
-
-def test_a_late_successor_boundary_holds_the_evidence_wait_open(suite):
-    """The join record is not evidence that the readings the ordering claim needs have arrived."""
-    pid = 4242
-    records = [_planted_join(pid, _PREDECESSOR, _SUCCESSOR)]
-    case_runs = _planted_case_runs(suite, [_PREDECESSOR, _SUCCESSOR])
-    identities = {(pid, 1): _PREDECESSOR, (pid, 2): _SUCCESSOR}
-
-    half = _planted_trace(suite, [pid], identities, {(pid, 1): _planted_boundary(6, 100, 200)})
-    assert suite._established_pairs(records, case_runs, pid) == {_PAIR}, (
-        "the record does establish the pair, so what follows is about the readings it does not carry"
+def _execution_rows(dispatch, *, pid=4242, device=2, begin=None, core_begin=None):
+    """Each row has its own origin. Only absolute cycles order work across invocations."""
+    prefix = f"[STRACE] v=1 pid={pid} tid=1 inv={dispatch + 99} hid=abc depth=2 "
+    start = dispatch * 100 if begin is None else begin
+    core_start = dispatch * 1000 if core_begin is None else core_begin
+    wall = prefix + (
+        f"name=chip.run.runner_run.device_wall ts=0 dur=10 clk=dev dev_id={device} "
+        f"dev_start_cycle={start} dev_end_cycle={dispatch * 100 + 90} dev_cnt_hz=1000\n"
     )
-    assert not suite._boundaries_settled(half, records, case_runs, pid), (
-        "the wait was satisfied while the successor's boundary row was still missing, which is the "
-        "premature read this predicate exists to prevent"
+    core = prefix + (
+        f"name=chip.run.runner_run.aicore_wall ts=0 dur=10 clk=dev clock_source=aicore "
+        f"aicore_start_cycle={core_start} aicore_end_cycle={dispatch * 1000 + 900} aicore_cnt_hz=1000\n"
     )
-    assert suite._whole_operator_order(half, records, case_runs, pid) == (set(), set(), set(), {_PAIR}), (
-        "a pair with one half of its readings must be unmeasured, never ordered"
+    root = prefix.replace("depth=2", "depth=0") + (
+        f"name=chip.run ts=100 dur=1 run_id={dispatch} dispatch_id={dispatch} slot_id={dispatch - 1} "
+        "generation=1 ctx=0xabc\n"
     )
-
-    whole = _planted_trace(
-        suite,
-        [pid],
-        identities,
-        {(pid, 1): _planted_boundary(6, 100, 200), (pid, 2): _planted_boundary(6, 300, 400)},
-    )
-    assert suite._boundaries_settled(whole, records, case_runs, pid), (
-        "with both rows present the wait must stop, or a passing case would always burn its budget"
-    )
-    assert suite._whole_operator_order(whole, records, case_runs, pid) == ({_PAIR}, set(), set(), set())
+    return wall, core, root
 
 
-def test_a_successor_released_too_early_is_still_overlapping(suite):
-    """Waiting for the readings does not soften what they then have to say.
-
-    The predicate holds out for a comparable pair, so the one case that must never be reported as
-    an absence is a pair whose readings are present and wrong.
-    """
-    pid = 4242
-    records = [_planted_join(pid, _PREDECESSOR, _SUCCESSOR)]
-    case_runs = _planted_case_runs(suite, [_PREDECESSOR, _SUCCESSOR])
-    trace = _planted_trace(
-        suite,
-        [pid],
-        {(pid, 1): _PREDECESSOR, (pid, 2): _SUCCESSOR},
-        {(pid, 1): _planted_boundary(6, 100, 400), (pid, 2): _planted_boundary(6, 300, 500)},
-    )
-    assert suite._boundaries_settled(trace, records, case_runs, pid)
-    ordered, overlapping, within_tick, unmeasured = suite._whole_operator_order(trace, records, case_runs, pid)
-    assert (ordered, overlapping, within_tick, unmeasured) == (set(), {_PAIR}, set(), set()), (
-        "a successor released before its predecessor's whole operator ended must stay an overlap"
+def _receipt(dispatch=2, pid=4242):
+    return (
+        f"[STRACE] v=1 pid={pid} tid=1 inv={dispatch + 99} hid=abc depth=1 name=chip.run.joined_launch ts=10 dur=0 "
+        f"p_disp={dispatch - 1} p_slot={dispatch - 2} p_inv={dispatch + 98} s_disp={dispatch} s_slot={dispatch - 1} "
+        "observed=1 unfired=1 rc=0\n"
     )
 
 
-def test_another_endpoints_record_is_not_this_endpoints_evidence(suite):
-    """Two endpoints of one Worker name their runs identically, so the pid has to decide."""
+@pytest.mark.parametrize("case", ["touching", "overlap", "missing-predecessor", "missing-successor"])
+def test_direct_caller_checks_a5_hbg_work_after_warmup(case):
+    first, first_core, first_root = _execution_rows(2)
+    second, second_core, second_root = _execution_rows(3, core_begin=2899 if case == "overlap" else 2900)
+    if case == "missing-predecessor":
+        first_core = ""
+    if case == "missing-successor":
+        second_core = ""
+    warmup = "".join(_execution_rows(1))
+    output = warmup + _receipt(3) + first + first_core + first_root + second + second_core + second_root
+    if case == "touching":
+        _check_joined_launch(output, "a5", "host_build_graph")
+    else:
+        with pytest.raises(AssertionError, match="AICore"):
+            _check_joined_launch(output, "a5", "host_build_graph")
+
+
+@pytest.mark.parametrize("arch,runtime", [("a2a3", "host_build_graph"), ("a5", "tensormap_and_ringbuffer")])
+def test_direct_caller_accepts_aicpu_evidence_without_aicore_timing(arch, runtime):
+    output = _receipt(3) + "".join(wall + root for wall, _, root in map(_execution_rows, (1, 2, 3)))
+    _check_joined_launch(output, arch, runtime)
+
+
+def test_receipt_waits_for_both_walls_and_matching_native_roots(suite, tmp_path, monkeypatch):
+    trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path)
+    first, _, first_root = _execution_rows(1)
+    second, _, second_root = _execution_rows(2, begin=190)
+    path.write_text(_receipt() + first + first_root)
+    records = trace.take()
+    assert evidence.established_pairs(records, _PAIR, 4242) == {_PAIR}
+    assert not trace.ordered_pairs(records, _PAIR)
+    with path.open("a") as stream:
+        stream.write(second + second_root.rstrip())
+    assert not trace.take()
+    assert not trace.ordered_pairs(records, _PAIR), "an incomplete root cannot identify the last invocation"
+    with path.open("a") as stream:
+        stream.write("\n")
+    trace.assert_ordered(_PAIR, 0, records=records)
+
+
+@pytest.mark.parametrize(
+    "before,after",
+    [
+        ("p_inv=100", "p_inv=99"),
+        pytest.param(_receipt(), _receipt() + _receipt().replace("unfired=1", "unfired=0"), id="duplicate-join"),
+        ("p_slot=0", "p_slot=7"),
+        ("s_disp=2", "s_disp=3"),
+        ("observed=1", "observed=0"),
+        ("unfired=1", "unfired=0"),
+        ("rc=0", "rc=1"),
+        ("dev_id=2", "dev_id=9"),
+        ("generation=1", "generation=~"),
+    ],
+)
+def test_join_needs_the_exact_pending_predecessor_and_owned_device(suite, tmp_path, monkeypatch, before, after):
+    trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path)
+    first, _, first_root = _execution_rows(1)
+    second, _, second_root = _execution_rows(2)
+    text = _receipt() + first + first_root + second + second_root
+    assert before in text
+    path.write_text(text.replace(before, after))
+    with pytest.raises(AssertionError, match="missing joined execution evidence"):
+        trace.assert_ordered(_PAIR, 0)
+
+
+@pytest.mark.parametrize(
+    "before,after",
+    [
+        ("ctx=0xabc", "ctx=0xdef"),
+        ("slot_id=1", "slot_id=2"),
+        ("dispatch_id=2", "dispatch_id=3"),
+        ("dev_cnt_hz=1000", "dev_cnt_hz=500"),
+        ("dev_start_cycle=200", "dev_start_cycle=189"),
+    ],
+)
+def test_conflicting_join_or_overlapping_work_is_rejected(suite, tmp_path, monkeypatch, before, after):
+    trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path)
+    first, _, first_root = _execution_rows(1)
+    second, _, second_root = _execution_rows(2)
+    assert before in second + second_root
+    path.write_text(_receipt() + first + first_root + (second + second_root).replace(before, after))
+    with pytest.raises(NativeOverlapError):
+        trace.assert_ordered(_PAIR, 0)
+
+
+def test_another_endpoints_record_is_not_this_endpoints_evidence(suite, monkeypatch, tmp_path):
     mine, theirs = 4242, 5353
-    case_runs = _planted_case_runs(suite, [_PREDECESSOR, _SUCCESSOR])
-    records = [_planted_join(theirs, _PREDECESSOR, _SUCCESSOR)]
-    trace = _planted_trace(
-        suite,
-        [mine, theirs],
-        {(theirs, 1): _PREDECESSOR, (theirs, 2): _SUCCESSOR},
-        {(theirs, 1): _planted_boundary(4, 100, 200), (theirs, 2): _planted_boundary(4, 300, 400)},
+    monkeypatch.setattr(evidence, "_child_log_directory", lambda: str(tmp_path))
+    trace = suite._RunTrace(SimpleNamespace(_chip_pids=[mine, theirs], _config={"device_ids": [2, 4]}))
+    first, _, first_root = _execution_rows(1, pid=theirs, device=4)
+    second, _, second_root = _execution_rows(2, pid=theirs, device=4)
+    (tmp_path / f"host.{theirs}.log").write_text(_receipt(pid=theirs) + first + first_root + second + second_root)
+    (tmp_path / f"host.{mine}.log").write_text(_receipt(pid=mine))
+    records = trace.take()
+    assert trace.ordered_pairs(records, _PAIR, theirs) == {_PAIR}
+    assert not trace.ordered_pairs(records, _PAIR, mine)
+    with pytest.raises(AssertionError, match="missing joined execution evidence"):
+        trace.assert_ordered(_PAIR, 0, pid=mine, records=records)
+
+
+@pytest.mark.parametrize(
+    "status", ["serial", "missing", "joined", "query_failed", "early_launch", "wrong_release_inv", "wrong_launch_pid"]
+)
+def test_serial_control_requires_release_before_launch_and_no_join(suite, tmp_path, monkeypatch, status):
+    trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path)
+    runs = _planted_case_runs(suite, _PAIR)
+    first, _, first_root = _execution_rows(1)
+    second, _, second_root = _execution_rows(2)
+    prefix = "[STRACE] v=1 pid=4242 tid=1"
+    release = f"{prefix} inv=100 hid=abc depth=1 name=chip.run.claim_release ts=450 dur=1\n"
+    launch = f"{prefix} inv=101 hid=abc depth=1 name=chip.run.runner_run ts=450 dur=100\n"
+    serial = first + release + first_root + launch + second + second_root
+    if status == "missing":
+        path.write_text(serial.removesuffix(second_root))
+        with pytest.raises(AssertionError, match="both serial control runs must retire"):
+            trace.assert_serial(runs, 0)
+    elif status == "serial":
+        path.write_text(serial)
+        trace.assert_serial(runs, 0)
+    elif status == "early_launch":
+        path.write_text(serial.replace(launch, launch.replace("ts=450", "ts=449")))
+        with pytest.raises(AssertionError, match="launched before claim release"):
+            trace.assert_serial(runs, 0)
+    elif status in ("wrong_release_inv", "wrong_launch_pid"):
+        if status == "wrong_release_inv":
+            path.write_text(serial.replace(release, release.replace("inv=100", "inv=99")))
+        else:
+            path.write_text(serial.replace(launch, launch.replace("pid=4242", "pid=5555")))
+        with pytest.raises(AssertionError, match="missing serial host evidence"):
+            trace.assert_serial(runs, 0)
+    else:
+        receipt = _receipt()
+        if status == "query_failed":
+            receipt = receipt.replace("observed=1 unfired=1 rc=0", "observed=0 unfired=0 rc=1")
+        path.write_text(receipt + serial)
+        with pytest.raises(AssertionError, match="serial control published a joined launch"):
+            trace.assert_serial(runs, 0)
+
+
+@pytest.mark.parametrize("scene", ["a2a3_narrow", "a5_narrow"])
+def test_queued_fault_needs_the_exact_predecessor_invocation(scene, monkeypatch, tmp_path):
+    controlled = _controlled_stream_fault_case(
+        scene, monkeypatch, tmp_path, alter_log=lambda text: text.replace("p_inv=100", "p_inv=999")
     )
+    with pytest.raises(AssertionError, match="never recorded"):
+        controlled.invoke()
+    assert controlled.waited == [0, 1]
 
-    assert not suite._established_pairs(records, case_runs, mine), (
-        "the other endpoint's record established a pair for this endpoint, so a claim about this "
-        "device could be carried by another device's runs"
+
+@pytest.mark.parametrize("attempt", ["prepare_only", "split_chain", "extra_execution"])
+def test_hbg_three_run_chain_requires_one_executed_middle_invocation(hbg_suite, tmp_path, attempt):
+    worker = SimpleNamespace(
+        _chip_pids=[4242], _config={"device_ids": [2], "platform": "a5", "runtime": "host_build_graph"}
     )
-    assert not suite._boundaries_settled(trace, records, case_runs, mine)
-    assert suite._established_pairs(records, case_runs, theirs) == {_PAIR}, (
-        "the record is real evidence for the endpoint that wrote it; only its attribution is scoped"
+    trace = hbg_suite._RunTrace(worker, tmp_path)
+    first = "".join(_execution_rows(1))
+    wall, core, root = _execution_rows(2)
+    last = "".join(_execution_rows(3)).replace("inv=102", "inv=103")
+    last_receipt = _receipt(3).replace("inv=102", "inv=103")
+    retry = root if attempt == "prepare_only" else wall + core + root
+    if attempt == "split_chain":
+        # A100 -> B101 and B102 -> C103 each look ordered, but B101 overlaps C103.
+        wall = wall.replace("dev_end_cycle=290", "dev_end_cycle=350")
+        last_receipt = last_receipt.replace("p_inv=101", "p_inv=102")
+    (tmp_path / "host.4242.log").write_text(
+        _receipt(2) + last_receipt + first + wall + core + root + retry.replace("inv=101", "inv=102") + last
     )
-    # Unscoped is what the defect looked like: the pair is established, and its readings are found
-    # on whichever child happens to hold rows under the same key.
-    assert suite._whole_operator_order(trace, records, case_runs)[0] == {_PAIR}
+    keys = (*_PAIR, (3, 2))
+    if attempt == "prepare_only":
+        trace.assert_ordered(keys, 0)
+    else:
+        with pytest.raises(AssertionError, match="multiple executed invocations"):
+            trace.assert_ordered(keys, 0)
 
-    detail = suite._boundary_detail(trace, {_PAIR})
-    assert set(detail) == {(mine, _PAIR), (theirs, _PAIR)}, (
-        "a per-pair key would report only the child read last, hiding which endpoint the readings came from"
+
+@pytest.mark.parametrize("last_start", [3000, 2900, 2899, None], ids=["ordered", "touching", "overlap", "missing"])
+def test_hbg_three_run_wait_drains_late_core_work_and_rejects_overlap(hbg_suite, tmp_path, monkeypatch, last_start):
+    worker = SimpleNamespace(
+        _chip_pids=[4242], _config={"device_ids": [2], "platform": "a5", "runtime": "host_build_graph"}
     )
-    assert detail[mine, _PAIR] == {"predecessor": None, "successor": None}
-    assert suite._boundary_detail(trace, {_PAIR}, mine) == {(mine, _PAIR): {"predecessor": None, "successor": None}}
-
-
-def _three_run_wait_predicate(suite, trace, case_runs):
-    """Use the scene's actual wait condition, not a separately reimplemented oracle."""
-    method = suite.TestA5ThreeRunCapacity.test_three_runs_are_launched_and_accepted_at_once
-    tree = ast.parse(textwrap.dedent(inspect.getsource(method)))
-    waits = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_await_records"
-    ]
-    assert len(waits) == 1 and isinstance(waits[0].args[3], ast.Lambda)
-    expression = ast.Expression(waits[0].args[3])
-    return eval(
-        compile(expression, inspect.getfile(method), "eval"), {**vars(suite), "trace": trace, "case_runs": case_runs}
-    )
-
-
-@pytest.fixture
-def hbg_clock(hbg_suite, monkeypatch):
-    """Advance only the scene reader's clock when its polling loop yields."""
+    trace = hbg_suite._RunTrace(worker, tmp_path)
+    path = tmp_path / "host.4242.log"
+    wall, core, root = _execution_rows(3, core_begin=last_start)
+    path.write_text(_receipt(2) + _receipt(3) + "".join(_execution_rows(1) + _execution_rows(2)) + wall + root)
     now = 0.0
 
     def advance(seconds):
         nonlocal now
         assert seconds > 0
         now += seconds
+        if last_start is not None:
+            with path.open("a") as stream:
+                stream.write(core)
 
-    clock = SimpleNamespace(monotonic=lambda: now, sleep=advance)
-    monkeypatch.setattr(hbg_suite, "time", clock)
-    return clock
-
-
-@pytest.mark.parametrize("last_start", [500, 400, 350], ids=["ordered", "within_tick", "overlapping"])
-def test_hbg_three_run_wait_drains_a_late_boundary_without_hiding_overlap(
-    hbg_suite, hbg_clock, monkeypatch, last_start
-):
-    pid, third = 4242, (3, 2)
-    runs = _planted_case_runs(hbg_suite, [_PREDECESSOR, _SUCCESSOR, third])
-    trace = _planted_trace(
-        hbg_suite,
-        [pid],
-        {(pid, 1): _PREDECESSOR, (pid, 2): _SUCCESSOR, (pid, 3): third},
-        {(pid, 1): _planted_boundary(0, 100, 200), (pid, 2): _planted_boundary(0, 300, 400)},
-    )
-    joins = [_planted_join(pid, _PREDECESSOR, _SUCCESSOR), _planted_join(pid, _SUCCESSOR, third)]
-    reads = []
-
-    def take():
-        reads.append(None)
-        if len(reads) == 1:
-            return joins
-        trace.boundary_of_invocation[pid, 3] = _planted_boundary(0, last_start, 600)
-        return []
-
-    monkeypatch.setattr(trace, "take", take)
-    records = []
-    assert hbg_suite._await_records(trace, records, 1.0, _three_run_wait_predicate(hbg_suite, trace, runs))
-    assert 0 < hbg_clock.monotonic() < 1.0
-    assert len(reads) == 2, "the join rows arrived before the last boundary; the real wait must keep draining"
-    ordered, overlapping, within_tick, unmeasured = hbg_suite._whole_operator_order(trace, records, runs)
-    assert not unmeasured
-    assert _PAIR in ordered
-    last_pair = (_SUCCESSOR, third)
-    assert (last_pair in overlapping) == (last_start < 400)
-    assert (last_pair in within_tick) == (last_start == 400)
-    assert (last_pair in ordered) == (last_start > 400)
-
-
-def test_hbg_three_run_wait_does_not_accept_a_permanently_missing_boundary(hbg_suite, hbg_clock, monkeypatch):
-    pid, third = 4242, (3, 2)
-    runs = _planted_case_runs(hbg_suite, [_PREDECESSOR, _SUCCESSOR, third])
-    trace = _planted_trace(
-        hbg_suite,
-        [pid],
-        {(pid, 1): _PREDECESSOR, (pid, 2): _SUCCESSOR, (pid, 3): third},
-        {(pid, 1): _planted_boundary(0, 100, 200), (pid, 2): _planted_boundary(0, 300, 400)},
-    )
-    joins = [_planted_join(pid, _PREDECESSOR, _SUCCESSOR), _planted_join(pid, _SUCCESSOR, third)]
-    batches = iter([joins])
-    monkeypatch.setattr(trace, "take", lambda: next(batches, []))
-    records = []
-    assert not hbg_suite._await_records(trace, records, 1.0, _three_run_wait_predicate(hbg_suite, trace, runs))
-    assert hbg_clock.monotonic() >= 1.0
-    assert hbg_suite._whole_operator_order(trace, records, runs)[3] == {(_SUCCESSOR, third)}
+    monkeypatch.setattr(evidence, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    keys = (*_PAIR, (3, 2))
+    if last_start is None:
+        with pytest.raises(AssertionError, match="missing joined execution evidence"):
+            trace.assert_ordered(keys, 1.0)
+        assert now >= 1.0
+        return
+    if last_start < 2900:
+        with pytest.raises(AssertionError, match="AICore work out of order"):
+            trace.assert_ordered(keys, 1.0)
+    else:
+        trace.assert_ordered(keys, 1.0)
+    assert 0 < now < 1.0, "the reader must drain late AICore evidence and finish once both pairs are known"
 
 
 @pytest.mark.parametrize("name", sorted(_REFILL_SUITES))

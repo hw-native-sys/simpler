@@ -9,30 +9,10 @@
 # -----------------------------------------------------------------------------------------------------------
 """Onboard validation for early enqueue on a2a3 ``tensormap_and_ringbuffer``, over ``Worker.submit``.
 
-This runtime orchestrates on the device, so one AICPU op resets the shared arena, dispatches
-until every task completes, retires the cores and destroys the runtime context across its own
-span. Its three pooled regions are one instance each, which is why the runtime answered "no" to
-joined launch until now: the single instance is only safe if a successor's op cannot begin before
-its predecessor's has returned.
-
-a2a3 constructs that guarantee across its two streams, and the two halves are different in kind:
-
-  - The successor's AICore work waits on an **event** — its stream takes a queued wait on the
-    predecessor's whole-operator boundary, and records a proof event immediately behind that wait
-    so the predecessor can retire its own boundary without awaiting this run's kernels.
-  - The successor's AICPU op is ordered by the **queue** — a stream is a FIFO, and the
-    predecessor's AICPU payload, its own-AICore-boundary wait, its whole-operator marker and its
-    boundary record all sit ahead of it, so the arena reset cannot be dispatched until the
-    predecessor's own AICore kernel has ended.
-
-That second half only holds behind a boundary covering both of the predecessor's kernels. The
-own-AICore wait is therefore queued *after* the AICPU payload — the AICPU kernel spins in the
-handshake until the AICore workers publish, so holding its launch behind its own AICore kernel's
-end would deadlock the pair — and a predecessor that published no whole-operator boundary is
-refused as a join target.
-
-What this suite establishes is that the guarantee holds on the public route and that nothing the
-two runs share is read or written out of turn.
+The AICPU op resets a shared arena and dispatches the run's tasks. The arena must
+remain owned by the predecessor until its work is complete. A2/A3 uses two streams.
+The AICPU queue places the predecessor's wait for its own AICore after the AICPU
+payload. The successor's AICore stream waits on the resulting completion event.
 
 What is checked, for exactly the runs each case submitted:
 
@@ -41,10 +21,7 @@ What is checked, for exactly the runs each case submitted:
   ordered    for a named (predecessor, successor) pair, the successor's native submission
              *completed* while the identified predecessor's whole-operator boundary was still
              unfired.
-  serial     the device's own passive timestamps show that pair ran one whole operator at a time,
-             in that order — the successor's `aicore_start` against the predecessor's
-             `whole_operator_end`. This is the property the shared arena depends on, so it is
-             measured rather than inferred from host overlap.
+  serial     absolute device cycles place the predecessor's AICPU work before the successor's.
   results    every run's own output from its own inputs, including the first, with no warm-up, no
              dropped run and no widened tolerance.
   refill     sixteen consecutive submissions keep both resource sets turning over.
@@ -68,36 +45,16 @@ What is checked, for exactly the runs each case submitted:
 Ordered launch requires both runs to retain the same complete domain snapshot. A temporary
 Host-source domain keeps launch serial, as exercised by the A5 TMR suite.
 
-**No device stream waits on the markers.** Recording an event is not a wait, so they add no
-ordering to the streams they sit in and cannot make a missing production wait look satisfied.
-
-Every counted edge belongs to the case that counted it: records are read only from this worker's
-own chip children's log files through a per-file byte cursor opened at each file's current size,
-and both ends of a pair must be runs this case submitted, which :class:`_CaseRuns` decides from a
-dispatch-id floor taken before the case submits anything.
-
-The evidence reader below is a fourth copy of the one the ``host_build_graph`` classes and the a5 TMR
-carry, for the reason their own note gives: importing a module that defines ``SceneTestCase``
-classes would collect those classes here as well, and the three trees have no shared importable
-package. Consolidating them onto one arch-neutral helper needs package files in both runtime trees
-and is deliberately left to its own change rather than bundled here.
-
-Its evidence wait is for the readings the ordering assertion consumes, not for the joined-launch
-record alone: a child writes that record when a successor's native submission completes and a run's
-boundary markers when that run retires, so the two arrive separately and the drain loop is the only
-thing that advances the cursor. Every pair is also scoped to the chip child that wrote it, because a
-run key is ``(dispatch id, pipeline slot)`` and each child allocates both for itself — two endpoints
-of one Worker name the same ``(1, 0)``. A reading that never arrives is reported as missing, never
-passed.
+The reader matches both invocation IDs on the child that owns the endpoint. Two children
+can issue the same dispatch and slot numbers independently. The receipt arrives at submission,
+while the device walls arrive at retirement, so the reader waits for both.
 """
 
 import contextlib
 import ctypes
-import re
 import tempfile
 import threading
 import time
-from pathlib import Path
 
 import pytest
 import torch
@@ -121,18 +78,10 @@ from simpler.worker import (
 
 from simpler_setup import SceneTestCase, scene_test
 from simpler_setup.scene_test import build_output_prefix
-from simpler_setup.tools.strace_timing import parse_spans
 from tests.st.admission_probes import ReuseEvidence, fill_fifo, wait_for_first_release
-
-#: The point-in-time host span one joined launch publishes, carrying both run identities and
-#: carrying `observed` separately from `unfired` so a failed query reads as a failed query.
-_JOIN_SPAN = "chip.run.joined_launch"
-#: The run's own host span, whose attributes name the run its invocation belongs to.
-_RUN_SPAN = "chip.run"
-#: That run's two passive device-boundary marker times. `aic_start` is the instant its AICore
-#: stream was released to begin its kernel; `wo_end` is the instant its own AICore kernel had
-#: returned. Both are `aclrtEventGetTimestamp` readings on one chip-wide counter.
-_BOUNDARY_SPAN = "chip.run.runner_run.device_boundaries"
+from tests.st.early_enqueue_evidence import RunTrace as _RunTrace
+from tests.st.early_enqueue_evidence import await_records as _await_records
+from tests.st.early_enqueue_evidence import established_pairs as _established_pairs
 
 _KERNELS = "kernels"
 
@@ -156,8 +105,6 @@ _REFILL_RUNS = 16
 #: record can become readable after the event it describes. Exhausting the budget is reported
 #: by the caller's evidence assertion.
 _EVIDENCE_BUDGET_S = 10.0
-#: Lines of each child's own log a failing numeric check carries, from the end of the sequence.
-_DIAGNOSTIC_LOG_LINES = 900
 #: How long the backpressure case waits for its deferred submission to be *counted* as parked in
 #: admission. The park itself happens as soon as the thread reaches `begin_run`; this budget only
 #: covers thread start-up, and exhausting it is a reported evidence failure rather than a pass.
@@ -396,417 +343,9 @@ class _CaseRuns:
         return sorted(self._keys)
 
 
-def _child_log_directory():
-    """The directory this worker's chip children append their host logs to."""
-    from _task_interface import _host_log_directory  # noqa: PLC0415
-    from simpler.task_interface import _bind_host_log_session_directory  # noqa: PLC0415
-
-    return _host_log_directory() or _bind_host_log_session_directory()
-
-
-def _attributes(span):
-    """One span's ``k=v`` attribute string as a dict."""
-    return dict(pair.split("=", 1) for pair in span.attrs.split() if "=" in pair)
-
-
-def _join_record(span):
-    """One joined-launch span as a record, or a marker for one that did not survive its write."""
-    attributes = _attributes(span)
-    try:
-        return {
-            "pid": span.pid,
-            "inv": span.inv,
-            "successor": (int(attributes["s_disp"]), int(attributes["s_slot"])),
-            "predecessor": (int(attributes["p_disp"]), int(attributes["p_slot"])),
-            "observed": attributes["observed"] == "1",
-            "unfired": attributes["unfired"] == "1",
-            "query_rc": int(attributes["rc"]),
-        }
-    except (KeyError, ValueError):
-        # The logger marks a field it truncated with `~`. Keep the raw text rather than dropping
-        # it: a record that cannot be read is a different failure from no record at all.
-        return {"pid": span.pid, "inv": span.inv, "malformed": span.attrs}
-
-
-def _native_stream_failure(line):
-    """The existing native SDK failure record; it deliberately carries no run_id."""
-    match = re.search(
-        r"Run device failure: device=(?P<device>-?\d+) runner=(?P<ctx>0x[0-9a-fA-F]+) rc=(?P<rc>-?\d+) "
-        r"generation=(?P<generation>\d+) "
-        r"dispatch_id=(?P<dispatch_id>\d+) pipeline_slot=(?P<slot_id>\d+) "
-        r"cid=-?\d+ chip_hash=0x[0-9a-fA-F]+ chip_dev=0x[0-9a-fA-F]+ "
-        r"runtime_args=(?:0x[0-9a-fA-F]+|\(nil\))\s*$",
-        line,
-    )
-    return None if match is None else {name: int(value, 0) for name, value in match.groupdict().items()}
-
-
-def _handle_stream_failure(error):
-    """A supported strong-observation status with the original native handle identity."""
-    matches = list(
-        re.finditer(
-            r"finalize_native_run failed with code (?P<rc>-?\d+) "
-            r"\(run_id=(?P<run_id>\d+) slot=(?P<slot_id>\d+) generation=(?P<generation>\d+) "
-            r"dispatch_id=(?P<dispatch_id>\d+)\)",
-            error,
-        )
-    )
-    if len(matches) != 1:
-        return None
-    fields = {name: int(value) for name, value in matches[0].groupdict().items()}
-    # This bounded controlled-fault scene has only qualified this SDK status. Other failures
-    # remain failures with their original evidence, rather than becoming a generic poison pass.
-    return fields if fields["rc"] == 507018 else None
-
-
-class _RunTrace:
-    """A byte cursor over each of this worker's chip children's host-log files.
-
-    The host log is one append-only file per process (``host.<pid>.log``), so a window into it is
-    a byte offset per file. A count over the concatenation of several files is not a cursor: a
-    file that sorts earlier appending between two reads shifts every later record.
-
-    Each cursor opens at its files' current size, so its window begins where it was created: an
-    earlier case on the same worker, or an earlier session that reused a pid, cannot supply a
-    record to a later one.
-
-    The directory is the process tree's own log spool, not the case's ``output_prefix``: it
-    outlives every capture and is removed only at owner-process exit. So a failing case can still
-    read what its children wrote, which :meth:`child_log_window` is for.
-    """
-
-    def __init__(self, worker):
-        directory = Path(_child_log_directory())
-        self._pids = list(worker._chip_pids)  # noqa: SLF001 -- white-box child attribution
-        # Worker forks and appends chip PIDs in its explicit configured device order.
-        # A failed observation need not emit a device-boundary timing row.
-        config = getattr(worker, "_config", {})
-        device_ids = config.get("device_ids") if isinstance(config, dict) else None
-        self.device_by_pid = {}
-        if (
-            isinstance(device_ids, (list, tuple))
-            and len(device_ids) == len(self._pids)
-            and len(set(self._pids)) == len(self._pids)
-            and all(isinstance(device, int) and not isinstance(device, bool) and device >= 0 for device in device_ids)
-        ):
-            self.device_by_pid = dict(zip(self._pids, device_ids))
-        self._paths = {pid: directory / f"host.{pid}.log" for pid in self._pids}
-        self._offsets = {pid: self._size(pid) for pid in self._pids}
-        #: Where each file stood when this cursor opened, so a diagnostic window can start there
-        #: rather than at whatever the record cursor has since consumed.
-        self._origins = dict(self._offsets)
-        #: ``(pid, inv)`` -> the ``(dispatch id, pipeline slot)`` that invocation ran.
-        self.run_of_invocation: dict[tuple, tuple] = {}
-        #: ``(pid, inv)`` -> that run's two device-boundary marker times, or their reasons.
-        self.boundary_of_invocation: dict[tuple, dict] = {}
-        self.full_identity_of_invocation: dict[tuple, dict] = {}
-        self.identity_conflicts: set[tuple] = set()
-        self.native_stream_failures: list[dict] = []
-
-    def _size(self, pid):
-        try:
-            return self._paths[pid].stat().st_size
-        except OSError:
-            return 0
-
-    @property
-    def pids(self):
-        """The chip children whose records this cursor will accept."""
-        return list(self._pids)
-
-    def take(self):
-        """Every joined-launch record appended since the previous call.
-
-        Identity, boundary and native failure records are folded into this cursor's own state;
-        only joined-launch records are returned.
-        """
-        fresh = []
-        for pid in self._pids:
-            blob = b""
-            with contextlib.suppress(OSError):
-                blob = self._paths[pid].read_bytes()
-            window = blob[self._offsets[pid] :]
-            consumed = window.rfind(b"\n") + 1
-            if consumed <= 0:
-                continue
-            self._offsets[pid] += consumed
-            lines = window[:consumed].decode("utf-8", errors="replace").splitlines()
-            for line in lines:
-                failure = _native_stream_failure(line)
-                if failure is not None:
-                    self.native_stream_failures.append({**failure, "pid": pid})
-            for span in parse_spans(lines):
-                if span.pid != pid:
-                    continue
-                if span.name == _JOIN_SPAN:
-                    fresh.append(_join_record(span))
-                elif span.name == _RUN_SPAN:
-                    self._note_identity(pid, span)
-                elif span.name == _BOUNDARY_SPAN:
-                    self._note_boundaries(pid, span)
-        return fresh
-
-    def _note_identity(self, pid, span):
-        attributes = _attributes(span)
-        with contextlib.suppress(KeyError, ValueError):
-            self.run_of_invocation[pid, span.inv] = (int(attributes["dispatch_id"]), int(attributes["slot_id"]))
-        try:
-            identity = {
-                name: int(attributes[name], 0) for name in ("run_id", "dispatch_id", "slot_id", "generation", "ctx")
-            }
-            key = pid, span.inv
-            previous = self.full_identity_of_invocation.get(key)
-            if previous is not None and previous != identity:
-                self.identity_conflicts.add(key)
-            else:
-                self.full_identity_of_invocation[key] = identity
-        except (KeyError, ValueError):
-            self.identity_conflicts.add((pid, span.inv))
-
-    def _note_boundaries(self, pid, span):
-        """One run's marker times. A position with a non-zero rc carries no time, by construction.
-
-        The emitter writes 0 for an unavailable position and the rc that says why, so a reader must
-        check the rc rather than the value — a zero could not otherwise be told from an absence.
-        """
-        attributes = _attributes(span)
-        try:
-            aicore_rc = int(attributes["aic_rc"])
-            whole_operator_rc = int(attributes["wo_rc"])
-            previous = self.boundary_of_invocation.get((pid, span.inv))
-            if previous is not None and previous["device"] != int(attributes["dev_id"]):
-                self.identity_conflicts.add((pid, span.inv))
-            self.boundary_of_invocation[pid, span.inv] = {
-                "device": int(attributes["dev_id"]),
-                "aicore_start": int(attributes["aic_start"]) if aicore_rc == 0 else None,
-                "aicore_rc": aicore_rc,
-                "whole_operator_end": int(attributes["wo_end"]) if whole_operator_rc == 0 else None,
-                "whole_operator_rc": whole_operator_rc,
-                "hz": int(attributes["ts_hz"]),
-            }
-        except (KeyError, ValueError):
-            self.identity_conflicts.add((pid, span.inv))
-
-    def boundaries_of_run(self, pid, run_key):
-        """That run's marker times on this child, or None while they have not been published."""
-        for (row_pid, inv), row in self.boundary_of_invocation.items():
-            if row_pid == pid and self.run_of_invocation.get((row_pid, inv)) == run_key:
-                return row
-        return None
-
-    def identity_of_run(self, pid, run_key):
-        """One exact root and its configured owned device, cross-checked if timing exists."""
-        if pid not in self.device_by_pid:
-            return None
-        device = self.device_by_pid[pid]
-        matches = []
-        for key, identity in self.full_identity_of_invocation.items():
-            if key[0] != pid or (identity["dispatch_id"], identity["slot_id"]) != run_key:
-                continue
-            boundary = self.boundary_of_invocation.get(key)
-            if key in self.identity_conflicts or (boundary is not None and boundary["device"] != device):
-                return None
-            matches.append({**identity, "device": device, "pid": pid})
-        return matches[0] if len(matches) == 1 else None
-
-    def stream_failure(self, pid, error):
-        """Match a handle's exact SDK status to its root and original native record.
-
-        The native line has no run_id. Only the exact matching root supplies that field. This
-        proves the call whose stream observation failed, not which queued kernel caused it.
-        """
-        fields = _handle_stream_failure(error)
-        if fields is None:
-            return None
-        identity = self.identity_of_run(pid, (fields["dispatch_id"], fields["slot_id"]))
-        if identity is None or any(identity[name] != fields[name] for name in ("run_id", "generation")):
-            return None
-        records = [
-            row
-            for row in self.native_stream_failures
-            if all(
-                row[name] == identity[name] for name in ("pid", "ctx", "device", "generation", "dispatch_id", "slot_id")
-            )
-        ]
-        if not records or any(row["rc"] != fields["rc"] for row in records):
-            return None
-        return {**identity, **fields}
-
-    def child_log_window(self, keep_lines=_DIAGNOSTIC_LOG_LINES):
-        """The child's own account of this case, for a failure message to carry.
-
-        Every line each chip child wrote since this cursor opened, unfiltered. A child's file holds
-        only that child's own records — the parent's spans go to its stderr — so the `[STRACE]`
-        lines here are `chip.run.bind`, `chip.run.stage_inputs` and the rest of the per-run phases,
-        which is exactly what a failure needs and what nothing else in a CI job log carries.
-
-        Tail-limited per child because a sixteen-run case writes a great deal; the tail is the end
-        of the sequence, which is where a run that produced nothing shows it.
-        """
-        window = {}
-        for pid in self._pids:
-            blob = b""
-            with contextlib.suppress(OSError):
-                blob = self._paths[pid].read_bytes()
-            lines = blob[self._origins[pid] :].decode("utf-8", errors="replace").splitlines()
-            window[pid] = lines[-keep_lines:]
-        return window
-
-
-def _established_pairs(records, case_runs, pid=None):
-    """The pairs whose ordering the records actually establish.
-
-    A record counts only when the query answered *and* the predecessor's whole-operator boundary
-    had not fired: that pair's successor completed its native submission before its predecessor
-    completed. A failed query counts for neither side. Both ends must be runs this case submitted,
-    and must differ.
-
-    ``pid`` scopes the records to one chip child, and a caller that is making a claim about one
-    endpoint must pass it. A run key is ``(dispatch id, pipeline slot)`` and a child allocates both
-    for itself, so two endpoints of one Worker routinely name the same ``(1, 0)`` — and the byte
-    cursor cannot separate them either, because a child that writes late writes into a window
-    another endpoint's check has already opened.
-    """
-    return {
-        (record["predecessor"], record["successor"])
-        for record in records
-        if record.get("observed")
-        and record.get("unfired")
-        and (pid is None or record["pid"] == pid)
-        and record["successor"] != record["predecessor"]
-        and record["successor"] in case_runs
-        and record["predecessor"] in case_runs
-    }
-
-
-def _comparable_boundaries(trace, pid, pair):
-    """One pair's two boundary rows as read on one child, when they can be compared at all.
-
-    Returns ``(predecessor row, successor row)`` or None. Comparability is a property of a single
-    child: the two rows must name the same device and the same tick rate, the predecessor must
-    carry its whole-operator end, and the successor its AICore start. A missing position is not a
-    slower reading of the same fact — the emitter writes 0 for one it could not take — so None here
-    covers both "not written yet" and "never available", and only the caller's deadline tells the
-    two apart.
-    """
-    ahead = trace.boundaries_of_run(pid, pair[0])
-    behind = trace.boundaries_of_run(pid, pair[1])
-    if ahead is None or behind is None:
-        return None
-    if ahead["device"] != behind["device"] or ahead["hz"] != behind["hz"]:
-        return None
-    if ahead["whole_operator_end"] is None or behind["aicore_start"] is None:
-        return None
-    return ahead, behind
-
-
-def _whole_operator_order(trace, records, case_runs, pid=None):
-    """Split the established pairs by the *whole-operator* relation on the device's own clock.
-
-    Returns ``(ordered, overlapping, within_tick, unmeasured)``:
-
-    * **ordered** — the successor's AICore stream was released strictly after the predecessor's own
-      AICore kernel had returned. This is the whole-operator serialization the queued wait
-      constructs, and on this runtime it is also what makes the single shared arena safe, so it is
-      measured rather than inferred.
-    * **overlapping** — the successor was released before that instant. A real failure of the
-      ordering edge.
-    * **within_tick** — the two readings are the same tick. The predecessor's marker is queued
-      ahead of the boundary event the successor's wait consumes, but the device clock can assign
-      those distinct operations one value. This shows no measurable overlap, not strict ordering
-      below one tick, so the claim is held against ``ordered | within_tick``.
-    * **unmeasured** — a position was unavailable, the runs report different devices, or the
-      readings are on different tick rates. Never a pass.
-
-    ``pid`` scopes both the records and the boundary lookup to one child. Without it a pair's rows
-    are hunted across every child that wrote a record, which can place a pair on the other
-    endpoint's clock readings — see :func:`_established_pairs`.
-    """
-    pids = [pid] if pid is not None else sorted({record["pid"] for record in records if not record.get("malformed")})
-    ordered, overlapping, within_tick, unmeasured = set(), set(), set(), set()
-    for pair in _established_pairs(records, case_runs, pid):
-        decided = False
-        for candidate in pids:
-            rows = _comparable_boundaries(trace, candidate, pair)
-            if rows is None:
-                continue
-            decided = True
-            end = rows[0]["whole_operator_end"]
-            start = rows[1]["aicore_start"]
-            if start > end:
-                ordered.add(pair)
-            elif start == end:
-                within_tick.add(pair)
-            else:
-                overlapping.add(pair)
-        if not decided:
-            unmeasured.add(pair)
-    return ordered, overlapping, within_tick, unmeasured
-
-
-def _boundaries_settled(trace, records, case_runs, pid=None):
-    """Whether every pair these records establish can already be placed on the device clock.
-
-    This is the predicate an evidence wait must use, because it is the question the ordering
-    assertion asks. Waiting only for a pair to be *established* returns as soon as the join span
-    lands, and a run publishes its boundary markers when it retires — a later event, written by an
-    asynchronous child writer. They are separate records, so the arrival of the first is no evidence
-    about the second, and a reader satisfied by the join alone goes on to read a successor row that
-    is simply not there yet.
-
-    False while anything is still missing, so the caller's own deadline decides when an absence has
-    been given its full window. Nothing here weakens what is asserted afterwards: the same
-    classification runs again, and a pair that never becomes comparable stays ``unmeasured``.
-    """
-    if not _established_pairs(records, case_runs, pid):
-        return False
-    return not _whole_operator_order(trace, records, case_runs, pid)[3]
-
-
-def _boundary_detail(trace, pairs, pid=None):
-    """Per-pair marker readings, per child, for a failure message that names why rather than that.
-
-    Keyed by child as well as by pair. A pair's two halves are per-child run keys, so one entry per
-    pair would report whichever child happened to be read last and silently drop the rest — which
-    is the difference between "this endpoint never published the successor's row" and "some other
-    endpoint has rows for the same key".
-    """
-    children = [pid] if pid is not None else trace.pids
-    return {
-        (child, pair): {
-            "predecessor": trace.boundaries_of_run(child, pair[0]),
-            "successor": trace.boundaries_of_run(child, pair[1]),
-        }
-        for child in children
-        for pair in pairs
-    }
-
-
 def _log_window_text(trace):
     """Every chip child's own log window, labelled by child, for a failure message to carry."""
     return "\n".join(f"--- child {pid} ---\n" + "\n".join(lines) for pid, lines in trace.child_log_window().items())
-
-
-def _await_records(cursor, records, budget_s, satisfied):
-    """Drain into ``records`` until ``satisfied``, or until the budget runs out.
-
-    The child's writer is asynchronous and the parent's flush drains only the parent's own sink, so
-    a read taken straight after ``wait()`` is no guarantee the child's record has been written.
-    This polls instead, and returns on the budget rather than raising, so the caller's own
-    assertion names which half was missing.
-
-    The predicate has to name the evidence the caller then *consumes*, not a record that merely
-    precedes it: this loop is the only thing that advances the cursor, so whatever has not been
-    read by the time it returns is not in the trace at all, however long the caller waits after.
-    """
-    deadline = time.monotonic() + budget_s
-    while True:
-        records.extend(cursor.take())
-        if satisfied(records):
-            return True
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.02)
 
 
 def _assert_stream_observations(trace, pid, case_runs, outcomes, records, what):
@@ -887,7 +426,7 @@ def _assert_results(expectations, trace, case_runs, what):
     The tolerance is unchanged: each output must still be close to the value computed from that
     run's own inputs. What this adds is attribution. An output that never changed and an output
     computed from the wrong bytes are the same assertion failure, and `assert_close` alone reports
-    only the number; the run identities this case saw, their device-boundary markers and the
+    only the number; the run identities this case saw, their device execution intervals and the
     children's own log window are what tell the two apart.
     """
     mismatches = []
@@ -901,9 +440,8 @@ def _assert_results(expectations, trace, case_runs, what):
     # Only now, and only once: the children's writers are asynchronous, so the rows that describe
     # these runs may not have been written when the outputs were compared. A passing case pays
     # none of this.
-    _await_records(trace, [], _EVIDENCE_BUDGET_S, lambda seen: bool(trace.boundary_of_invocation))
+    _await_records(trace, [], _EVIDENCE_BUDGET_S, lambda seen: bool(trace.device_walls))
     runs = case_runs.sorted_keys()
-    boundaries = {pid: {run: trace.boundaries_of_run(pid, run) for run in runs} for pid in trace.pids}
     summary = "; ".join(
         f"run #{index}: first element {actual} against {wanted}" for index, _, actual, wanted in mismatches
     )
@@ -911,7 +449,7 @@ def _assert_results(expectations, trace, case_runs, what):
     raise AssertionError(
         f"{what}: {len(mismatches)} of {len(expectations)} runs produced the wrong output. {summary}.\n"
         f"This case's runs (dispatch id, slot) above floor {case_runs.floor}: {runs}\n"
-        f"Device boundary markers per child: {boundaries}\n"
+        f"Device execution intervals by child and invocation: {trace.device_walls}\n"
         f"First failure in full:\n{mismatches[0][1]}\n"
         f"Children's own log window:\n{log_window}"
     )
@@ -1070,41 +608,7 @@ class _A2a3TmrEarlyEnqueueBase(SceneTestCase):
                     f"a successor's submission never reached the device while its predecessor was executing"
                 )
 
-                records: list[dict] = []
-                # The wait is for the readings the ordering assertion below consumes, not for the
-                # join span alone: that span is written at submission and a run's boundary markers
-                # when it retires, so a join-only predicate returns before the successor's row
-                # exists and no later read can recover it.
-                settled = _await_records(
-                    trace,
-                    records,
-                    _EVIDENCE_BUDGET_S,
-                    lambda seen: _boundaries_settled(trace, seen, case_runs, pid),
-                )
-                assert records, (
-                    f"{what}: no joined-launch record reached this process from child {pid} (children "
-                    f"{trace.pids}), so nothing carried the ordering of the two accepted runs"
-                )
-                pairs = _established_pairs(records, case_runs, pid)
-                assert pairs, (
-                    f"{what}: no record from child {pid} established a pair of this case's runs: "
-                    f"records={records}, case runs={case_runs.sorted_keys()} above floor {case_runs.floor}"
-                )
-
-                ordered, overlapping, within_tick, unmeasured = _whole_operator_order(trace, records, case_runs, pid)
-                assert not overlapping, (
-                    f"{what}: a joined successor's AICore stream was released before its predecessor's whole "
-                    f"operator had finished, which is what this runtime's shared arena depends on: "
-                    f"{sorted(overlapping)}; {_boundary_detail(trace, overlapping, pid)}"
-                )
-                assert ordered | within_tick, (
-                    f"{what}: no established pair has comparable whole-operator boundary readings on child "
-                    f"{pid} after waiting {_EVIDENCE_BUDGET_S}s for them "
-                    f"({'the wait was satisfied' if settled else 'the wait ran out'}): "
-                    f"unmeasured={sorted(unmeasured)}; {_boundary_detail(trace, pairs, pid)}; "
-                    f"this case's runs above floor {case_runs.floor}: {case_runs.sorted_keys()}; "
-                    f"records={records}\nChildren's own log window:\n{_log_window_text(trace)}"
-                )
+                trace.assert_ordered(case_runs.sorted_keys(), _EVIDENCE_BUDGET_S, pid=pid)
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
@@ -1405,9 +909,9 @@ class TestA2a3TmrEarlyEnqueueErrorAttribution(_A2a3TmrEarlyEnqueueBase):
             trace,
             records,
             _EVIDENCE_BUDGET_S,
-            lambda seen: (predecessor, successor) in _established_pairs(seen, case_runs, pid),
+            lambda seen: (predecessor, successor) in trace.joined_pairs(seen, case_runs, pid),
         )
-        pairs = _established_pairs(records, case_runs, pid)
+        pairs = trace.joined_pairs(records, case_runs, pid)
         assert (predecessor, successor) in pairs, (
             f"the failing run {successor} was never recorded as having completed its native submission while "
             f"its predecessor {predecessor} still had an unfired whole-operator boundary, so it was not "
@@ -1490,11 +994,7 @@ class TestA2a3TmrEarlyEnqueueDiagnosticControl(_A2a3TmrEarlyEnqueueBase):
             f"only {observed} of this case's runs were ever seen in the negotiated frames above dispatch floor "
             f"{case_runs.floor}, so no joined-launch absence can be attributed to this case"
         )
-        records: list[dict] = []
-        _await_records(trace, records, _EVIDENCE_BUDGET_S, lambda seen: bool(_established_pairs(seen, case_runs, pid)))
-        assert not _established_pairs(records, case_runs, pid), (
-            f"a joined launch was established with incompatible diagnostic settings: {records}"
-        )
+        trace.assert_serial(case_runs, _EVIDENCE_BUDGET_S, pid=pid)
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
@@ -1743,16 +1243,7 @@ class TestA2a3TmrEarlyEnqueueLifetimes(_A2a3TmrEarlyEnqueueBase):
                     failures = _drain_handles(handles, "a2a3 TMR lifetimes")
         assert not failures, f"this case's runs did not settle: {failures}"
 
-        # The child writes the trace asynchronously. A join that was not yet readable before
-        # the result waits can still appear in the trace after both runs retire.
-        _await_records(trace, records, _EVIDENCE_BUDGET_S, lambda seen: bool(_established_pairs(seen, case_runs, pid)))
-        pairs = _established_pairs(records, case_runs, pid)
-        assert pairs, (
-            f"no record established a joined pair of this case's own two runs, so the late read below would "
-            f"not be reading across an overlap: records={records}, case runs={case_runs.sorted_keys()} above "
-            f"floor {case_runs.floor}; child {pid}, host log directory {_child_log_directory()}\n"
-            f"{_log_window_text(trace)}"
-        )
+        trace.assert_ordered(case_runs.sorted_keys(), _EVIDENCE_BUDGET_S, pid=pid, records=records)
 
         # Read in reverse: the predecessor last, after its successor had joined, reset the shared
         # arena and retired. A copy-back or shared-arena ordering fault shows up here as the

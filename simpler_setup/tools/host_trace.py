@@ -26,7 +26,7 @@ from .strace_timing import (
     read_log_spans,
 )
 
-_HIDDEN = {"chip.run.runner_run", "chip.run.runner_run.device_boundaries", "node.post_fence_retirement"}
+_HIDDEN = {"chip.run.runner_run", "node.post_fence_retirement"}
 _TIMING = {"chip.run", "chip.run.runner_run", "chip.run.runner_run.device_wall", "chip.run.runner_run.aicpu_launch"}
 
 

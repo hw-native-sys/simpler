@@ -136,19 +136,34 @@ def test_nonfinite_logits_cannot_pass_a_correct_token():
         )
 
 
-def test_serial_launch_needs_completion_identity_and_ordered_device_boundaries():
+def test_serial_launch_needs_claim_release_and_ordered_aicpu_walls():
     spans = _spans()
-    spans[2].name = "chip.run.runner_run.aicpu_launch"
+    spans[2] = SimpleNamespace(pid=1, inv=2, name="chip.run.runner_run.aicpu_launch", attrs="")
+    spans += [
+        SimpleNamespace(pid=1, inv=1, name="chip.run.claim_release", ts=100, attrs=""),
+        SimpleNamespace(pid=1, inv=2, name="chip.run.runner_run", ts=99, attrs=""),
+    ]
+    assert _first_join_evidence(spans, (10, 11), allow_serial=True) is None
+    spans[-1].ts = 100
     assert _first_join_evidence(spans, (10, 11)) is None
     assert _first_join_evidence(spans, (10, 11), allow_serial=True)["kind"] == "serial_launch"
-    spans[-1].attrs = spans[-1].attrs.replace("aic_start=101", "aic_start=99")
-    with pytest.raises(AssertionError, match="overlapped"):
+    spans[4].attrs = spans[4].attrs.replace("dev_start_cycle=101", "dev_start_cycle=99")
+    with pytest.raises(ValueError, match="AICPU execution overlapped"):
         _first_join_evidence(spans, (10, 11), allow_serial=True)
 
 
-def test_failed_join_is_not_reclassified_as_serial():
+def _spans_with_serial_launch():
     spans = _spans()
-    spans.append(SimpleNamespace(pid=1, inv=2, name="chip.run.runner_run.aicpu_launch", attrs=""))
+    spans += [
+        SimpleNamespace(pid=1, inv=2, name="chip.run.runner_run.aicpu_launch", attrs=""),
+        SimpleNamespace(pid=1, inv=1, name="chip.run.claim_release", ts=100, attrs=""),
+        SimpleNamespace(pid=1, inv=2, name="chip.run.runner_run", ts=101, attrs=""),
+    ]
+    return spans
+
+
+def test_failed_join_is_not_reclassified_as_serial():
+    spans = _spans_with_serial_launch()
     spans[2].attrs = spans[2].attrs.replace("rc=0", "rc=1")
     assert _first_join_evidence(spans, (10, 11), allow_serial=True) is None
 
@@ -166,14 +181,14 @@ def _spans():
         SimpleNamespace(
             pid=1,
             inv=1,
-            name="chip.run.runner_run.device_boundaries",
-            attrs="dev_id=0 ts_hz=1000000 wo_rc=0 wo_end=100 aic_rc=0 aic_start=10",
+            name="chip.run.runner_run.device_wall",
+            attrs="clk=dev dev_id=0 dev_cnt_hz=50000000 dev_start_cycle=10 dev_end_cycle=100",
         ),
         SimpleNamespace(
             pid=1,
             inv=2,
-            name="chip.run.runner_run.device_boundaries",
-            attrs="dev_id=0 ts_hz=1000000 wo_rc=0 wo_end=200 aic_rc=0 aic_start=101",
+            name="chip.run.runner_run.device_wall",
+            attrs="clk=dev dev_id=0 dev_cnt_hz=50000000 dev_start_cycle=101 dev_end_cycle=200",
         ),
     ]
 
@@ -187,18 +202,45 @@ def test_fallback_or_stale_edge_cannot_qualify(replacement):
 
 
 def test_stale_successor_invocation_cannot_qualify():
-    spans = _spans()
+    spans = _spans_with_serial_launch()
     spans[2].inv = 998
     assert _first_join_evidence(spans, (10, 11)) is None
+    assert _first_join_evidence(spans, (10, 11), allow_serial=True) is None
 
 
-@pytest.mark.parametrize("replacement", ["wo_end=0", "wo_rc=1", "ts_hz=0"])
-def test_invalid_device_boundary_is_not_serial_order_evidence(replacement):
+@pytest.mark.parametrize(("pid", "dispatch"), [(2, 21), (1, 23)])
+def test_unrelated_receipt_allows_serial_launch(pid, dispatch):
+    spans = _spans_with_serial_launch()
+    receipt = spans[2]
+    receipt.inv = 998
+    receipt.pid = pid
+    receipt.attrs = receipt.attrs.replace("s_disp=21", f"s_disp={dispatch}")
+    assert _first_join_evidence(spans, (10, 11), allow_serial=True)["kind"] == "serial_launch"
+
+
+@pytest.mark.parametrize("replacement", ["dev_end_cycle=0", "dev_start_cycle=0", "dev_cnt_hz=0", "dev_id=1"])
+def test_invalid_device_wall_is_not_serial_order_evidence(replacement):
     spans = _spans()
     key = replacement.split("=")[0]
     spans[3].attrs = " ".join(replacement if p.startswith(key + "=") else p for p in spans[3].attrs.split())
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="AICPU device wall"):
         _first_join_evidence(spans, (10, 11))
+
+
+@pytest.mark.parametrize("index", [0, 1, 2, 3, 4])
+def test_ambiguous_join_evidence_cannot_qualify(index):
+    spans = _spans()
+    assert _first_join_evidence([*spans, spans[index]], (10, 11)) is None
+
+
+@pytest.mark.parametrize(("pid", "inv"), [(1, 3), (2, 1)])
+def test_duplicate_device_wall_only_invalidates_its_own_pair(pid, inv):
+    spans = _spans()
+    root = SimpleNamespace(pid=pid, inv=inv, name="chip.run", attrs="run_id=9 dispatch_id=19 slot_id=1 ctx=0x42")
+    wall = SimpleNamespace(pid=pid, inv=inv, name=spans[3].name, attrs=spans[3].attrs)
+    history = [wall, wall, root, *spans]
+    assert _first_join_evidence(history, (10, 11)) == {"predecessor_dispatch": 20, "successor_dispatch": 21}
+    assert _first_join_evidence([*history, spans[4]], (10, 11)) is None
 
 
 def test_missing_joined_trace_fails_instead_of_silent_serial_success(tmp_path):

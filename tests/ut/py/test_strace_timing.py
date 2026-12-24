@@ -734,26 +734,64 @@ def test_native_overlap_rejects_device_work_before_the_predecessor_release():
 
 
 @pytest.mark.parametrize(
-    "defect", [None, "foreign", "unavailable", "overlap", "missing", "clock", "unbound", "cross_device"]
+    "defect",
+    [
+        None,
+        "foreign",
+        "wrong_slot",
+        "wrong_dispatch",
+        "query_failed",
+        "unobserved",
+        "missing_flag",
+        "duplicate_join",
+        "duplicate_wall",
+        "overlap",
+        "missing",
+        "clock",
+        "host_clock",
+        "unbound",
+        "cross_device",
+        "empty",
+        "bad_counter",
+    ],
 )
 def test_native_overlap_checks_joined_device_order(defect):
     lines = _run_records(generation=1, prepare=(50, 20), device=(100, 150), release=250)
     lines += _run_records(generation=2, slot_id=1, prepare=(150, 30), device=(190, 100), release=300)
-    pred = 3 if defect == "foreign" else 1
-    join = f"s_slot=1 s_disp=0 p_inv={pred} p_slot=0 p_disp=0 observed=1 unfired=1 rc=0"
+    join = "s_slot=1 s_disp=0 p_inv=1 p_slot=0 p_disp=0 observed=1 unfired=1 rc=0"
+    faults = {
+        "foreign": ("p_inv=1", "p_inv=3"),
+        "wrong_slot": ("s_slot=1", "s_slot=0"),
+        "wrong_dispatch": ("p_disp=0", "p_disp=1"),
+        "query_failed": ("rc=0", "rc=1"),
+        "unobserved": ("observed=1", "observed=0"),
+        "missing_flag": ("unfired=1", ""),
+    }
+    if defect in faults:
+        join = join.replace(*faults[defect])
     lines.append(_record(7, 2, "chip.run.joined_launch", join, depth=1, ts=205, dur=0))
-    marker = "chip.run.runner_run.device_boundaries"
+    if defect == "duplicate_join":
+        lines.append(lines[-1])
+    marker = "chip.run.runner_run.device_wall"
     device = -1 if defect == "unbound" else 0
-    lines.append(_record(7, 1, marker, f"dev_id={device} wo_end=42 wo_rc=0 ts_hz=1000000", depth=2, ts=250))
+    attrs = f"clk=dev dev_id={device} dev_start_cycle=22 dev_end_cycle=42 dev_cnt_hz=1000000000"
+    lines.append(_record(7, 1, marker, attrs, depth=2, ts=0))
+    if defect == "duplicate_wall":
+        lines.append(lines[-1])
     start = 41 if defect == "overlap" else 42
-    rc = -1 if defect == "unavailable" else 0
-    hz = 10 if defect == "clock" else 1000000
+    end = start if defect == "empty" else start + 20
+    hz = 10 if defect == "clock" else 1000000000
     if defect != "missing":
         successor_device = 1 if defect == "cross_device" else device
-        attrs = f"dev_id={successor_device} aic_start={start} aic_rc={rc} ts_hz={hz}"
-        lines.append(_record(7, 2, marker, attrs, depth=2, ts=290))
+        clock = "host" if defect == "host_clock" else "dev"
+        attrs = f"clk={clock} dev_id={successor_device} dev_start_cycle={start} dev_end_cycle={end} dev_cnt_hz={hz}"
+        if defect == "bad_counter":
+            attrs = attrs.replace("dev_start_cycle=42", "dev_start_cycle=unknown")
+        lines.append(_record(7, 2, marker, attrs, depth=2, ts=0))
     if defect is None:
         assert len(assert_native_overlap(parse_spans(lines))) == 1
+        # A completed predecessor at query time still permits ordered execution.
+        assert len(assert_native_overlap(parse_spans(line.replace("unfired=1", "unfired=0") for line in lines))) == 1
     else:
         with pytest.raises(NativeOverlapError):
             assert_native_overlap(parse_spans(lines))

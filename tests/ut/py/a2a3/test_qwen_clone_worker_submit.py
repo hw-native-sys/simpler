@@ -125,7 +125,7 @@ def test_sampled_ids_are_reset_before_each_device_submission():
     assert copied == [(device, host)]
 
 
-def test_native_join_requires_attributed_ordered_device_boundaries():
+def test_native_join_requires_attributed_ordered_aicpu_walls():
     spans = [
         SimpleNamespace(pid=7, inv=10, name="chip.run", attrs="run_id=1 dispatch_id=20 slot_id=0 ctx=0x42"),
         SimpleNamespace(pid=7, inv=11, name="chip.run", attrs="run_id=2 dispatch_id=21 slot_id=1 ctx=0x42"),
@@ -138,17 +138,17 @@ def test_native_join_requires_attributed_ordered_device_boundaries():
         SimpleNamespace(
             pid=7,
             inv=10,
-            name="chip.run.runner_run.device_boundaries",
-            attrs="dev_id=0 ts_hz=1000000 wo_rc=0 wo_end=100 aic_rc=0 aic_start=10",
+            name="chip.run.runner_run.device_wall",
+            attrs="clk=dev dev_id=0 dev_cnt_hz=50000000 dev_start_cycle=10 dev_end_cycle=100",
         ),
         SimpleNamespace(
             pid=7,
             inv=11,
-            name="chip.run.runner_run.device_boundaries",
-            attrs="dev_id=0 ts_hz=1000000 wo_rc=0 wo_end=200 aic_rc=0 aic_start=101",
+            name="chip.run.runner_run.device_wall",
+            attrs="clk=dev dev_id=0 dev_cnt_hz=50000000 dev_start_cycle=101 dev_end_cycle=200",
         ),
     ]
-    assert _first_join_evidence(spans, (1, 2))["serial_device_ticks"] == 1
-    spans[-1].attrs = spans[-1].attrs.replace("aic_start=101", "aic_start=99")
-    with pytest.raises(AssertionError, match="overlapped"):
+    assert _first_join_evidence(spans, (1, 2)) == {"predecessor_dispatch": 20, "successor_dispatch": 21}
+    spans[-1].attrs = spans[-1].attrs.replace("dev_start_cycle=101", "dev_start_cycle=99")
+    with pytest.raises(ValueError, match="AICPU execution overlapped"):
         _first_join_evidence(spans, (1, 2))

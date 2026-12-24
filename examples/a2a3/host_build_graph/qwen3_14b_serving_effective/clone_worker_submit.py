@@ -33,7 +33,12 @@ from simpler.task_interface import CallConfig, TensorArgType
 from simpler.worker import Worker
 from standalone_adapter import StandaloneDecodeAdapter
 
-from simpler_setup.tools.strace_timing import parse_spans
+from simpler_setup.tools.strace_timing import (
+    NativeOverlapError,
+    assert_device_wall_order,
+    check_joined_launch,
+    parse_spans,
+)
 
 _HOST_INPUTS = ("seq_lens", "slot_mapping", "block_table", "sampled_ids_in")
 _PRIVATE = (
@@ -136,79 +141,87 @@ def _attributes(span):
     return dict(part.split("=", 1) for part in span.attrs.split() if "=" in part)
 
 
-def _ordered_device_ticks(predecessor, successor):
-    if predecessor.get("wo_rc") != "0" or successor.get("aic_rc") != "0":
-        raise AssertionError("device boundary timestamps are unavailable")
-    if predecessor.get("dev_id") != successor.get("dev_id") or predecessor.get("ts_hz") != successor.get("ts_hz"):
-        raise AssertionError("request device clocks are not comparable")
-    end, start = int(predecessor["wo_end"]), int(successor["aic_start"])
-    if end <= 0 or start <= 0 or int(predecessor["ts_hz"]) <= 0:
-        raise AssertionError("device boundary timestamps are invalid")
-    if start < end:
-        raise AssertionError("successor operator overlapped its predecessor")
-    return start - end
-
-
-def _first_join_evidence(spans, run_ids, *, allow_serial=False):
-    runs = {}
-    boundaries = {}
-    joins = []
-    launches = set()
+def _pair_invocations(spans, run_ids):
+    invocations = {}
+    ambiguous = set()
+    receipts = []
     for span in spans:
         if span.name not in {
             "chip.run",
-            "chip.run.runner_run.device_boundaries",
+            "chip.run.runner_run",
+            "chip.run.runner_run.device_wall",
             "chip.run.joined_launch",
             "chip.run.runner_run.aicpu_launch",
+            "chip.run.claim_release",
         }:
             continue
-        fields = _attributes(span)
-        if span.name == "chip.run" and int(fields.get("run_id", -1)) in run_ids:
-            runs[int(fields["run_id"])] = (
-                span.pid,
-                span.inv,
-                int(fields["dispatch_id"]),
-                int(fields["slot_id"]),
-            )
-        elif span.name == "chip.run.runner_run.device_boundaries":
-            boundaries[span.pid, span.inv] = fields
-        elif span.name == "chip.run.joined_launch":
-            joins.append((span.pid, span.inv, fields))
-        elif span.name == "chip.run.runner_run.aicpu_launch":
-            launches.add((span.pid, span.inv))
+        if span.name == "chip.run.joined_launch":
+            receipts.append(span)
+        key = (span.pid, span.inv)
+        group = invocations.setdefault(key, {})
+        if span.name in group:
+            ambiguous.add(key)
+        group[span.name] = span
+
+    runs = {}
+    for key, group in invocations.items():
+        # A retried prepare can share a run ID with the invocation that actually executed.
+        if "chip.run" not in group or "chip.run.runner_run.device_wall" not in group:
+            continue
+        run_id = int(_attributes(group["chip.run"]).get("run_id", -1))
+        if run_id in run_ids:
+            if key in ambiguous or run_id in runs:
+                return None
+            runs[run_id] = group
     if len(runs) != 2:
         return None
-    first, second = (runs[run_id] for run_id in run_ids)
-    if first[0] != second[0]:
-        raise AssertionError("requests ran on different chip children")
-    joined = False
-    for pid, inv, fields in joins:
-        if (
-            pid == first[0]
-            and int(fields.get("p_disp", -1)) == first[2]
-            and int(fields.get("p_slot", -1)) == first[3]
-            and int(fields.get("s_disp", -1)) == second[2]
-            and int(fields.get("s_slot", -1)) == second[3]
-        ):
-            if int(fields.get("p_inv", -1)) != first[1] or inv != second[1]:
-                return None
-            if fields.get("observed") != "1" or fields.get("unfired") != "1" or fields.get("rc") != "0":
-                return None
-            joined = True
-            break
-    if not joined and not (allow_serial and second[:2] in launches):
+    return runs[run_ids[0]], runs[run_ids[1]], receipts
+
+
+def _first_join_evidence(spans, run_ids, *, allow_serial=False):
+    pair = _pair_invocations(spans, run_ids)
+    if pair is None:
         return None
-    predecessor = boundaries.get(first[:2])
-    successor = boundaries.get(second[:2])
-    if predecessor is None or successor is None:
+    first, second, receipts = pair
+    predecessor, successor = first["chip.run"], second["chip.run"]
+    prior, current = _attributes(predecessor), _attributes(successor)
+    if predecessor.pid != successor.pid or not prior.get("ctx") or prior["ctx"] != current.get("ctx"):
+        raise AssertionError("requests ran on different chip workers")
+    if not 0 < int(prior["dispatch_id"]) < int(current["dispatch_id"]):
+        raise AssertionError("requests have invalid dispatch order")
+    receipt = second.get("chip.run.joined_launch")
+    if receipt is not None:
+        try:
+            if not check_joined_launch(predecessor, successor, receipt):
+                return None
+        except NativeOverlapError:
+            return None
+    elif (
+        not allow_serial
+        or "chip.run.runner_run.aicpu_launch" not in second
+        or "chip.run.claim_release" not in first
+        or "chip.run.runner_run" not in second
+        or second["chip.run.runner_run"].ts < first["chip.run.claim_release"].ts
+    ):
         return None
-    result = {
-        "predecessor_dispatch": first[2],
-        "successor_dispatch": second[2],
-        "serial_device_ticks": _ordered_device_ticks(predecessor, successor),
+    else:
+        # A receipt naming this edge under another invocation contradicts serial execution.
+        edge = {
+            "p_inv": str(predecessor.inv),
+            "p_disp": prior["dispatch_id"],
+            "p_slot": prior.get("slot_id"),
+            "s_disp": current["dispatch_id"],
+            "s_slot": current.get("slot_id"),
+        }
+        if any(span.pid == successor.pid and edge.items() <= _attributes(span).items() for span in receipts):
+            return None
+    assert_device_wall_order(first["chip.run.runner_run.device_wall"], second["chip.run.runner_run.device_wall"])
+    result: dict[str, int | str] = {
+        "predecessor_dispatch": int(prior["dispatch_id"]),
+        "successor_dispatch": int(current["dispatch_id"]),
     }
     if allow_serial:
-        result["kind"] = "joined" if joined else "serial_launch"
+        result["kind"] = "joined" if receipt is not None else "serial_launch"
     return result
 
 
@@ -247,12 +260,9 @@ def _await_joined_evidence(log_directory, child_pids, run_pairs, timeout=10.0, *
                     evidence[run_ids] = pair_evidence
                     pending.remove(run_ids)
         if not pending:
-            ticks = [item["serial_device_ticks"] for item in evidence.values()]
             result = {
                 "pair_count": len(evidence),
                 "first": evidence[run_pairs[0]],
-                "serial_device_ticks_min": min(ticks),
-                "serial_device_ticks_max": max(ticks),
             }
             if allow_serial:
                 serial_pairs = tuple(pair for pair, item in evidence.items() if item["kind"] == "serial_launch")

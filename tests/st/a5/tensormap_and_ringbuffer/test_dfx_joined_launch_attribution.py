@@ -451,7 +451,6 @@ class _ChildTrace:
                 "chip.run.prepare_execution",
                 "chip.run.runner_run",
                 "chip.run.runner_run.device_wall",
-                "chip.run.runner_run.device_boundaries",
                 "chip.run.joined_launch",
             }
             for span in self._iter_spans():

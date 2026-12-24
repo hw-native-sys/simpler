@@ -108,11 +108,6 @@ constexpr int PLATFORM_PROF_READYQUEUE_SIZE =
 
 // System counter frequency (get_sys_cnt) Used to convert timestamps to microseconds.
 constexpr uint64_t PLATFORM_PROF_SYS_CNT_FREQ = 1000000000;  // 1000 MHz
-
-// aclrtEventGetTimestamp capability, verified on a5 silicon: the raw value
-// is device-uptime microseconds and covers the same epoch as profiling syscnt
-// after frequency normalization.
-constexpr uint64_t PLATFORM_ACL_EVENT_TIMESTAMP_FREQ_HZ = 1000000;
 constexpr const char *PLATFORM_ACL_EVENT_TIMESTAMP_UNIT = "device_uptime_us";
 
 // Backpressure timeout in counter cycles, representing a 30-second ceiling.

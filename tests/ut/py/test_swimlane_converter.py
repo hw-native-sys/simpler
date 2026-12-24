@@ -686,29 +686,6 @@ def test_l3_directory_merge_uses_common_host_origin_and_rank_namespaces(tmp_path
     } == {6_000}
 
 
-def test_l3_legacy_device_boundary_marker_uses_host_timestamp(tmp_path):
-    root = tmp_path / "dfx_outputs"
-    host_shift = 5_000_000_000_000
-    for rank in (0, 1):
-        _write_l3_rank(root, rank, host_shift_ns=host_shift + rank * 10_000, task_id=rank + 7)
-    source = root / "host.1000.log"
-    source.write_text(
-        source.read_text() + "[STRACE] v=1 pid=1000 tid=1000 inv=1 hid=abc depth=2 "
-        f"name=chip.run.runner_run.device_boundaries ts={host_shift + 5_000} dur=0 "
-        "clk=dev aic_start=123\n"
-    )
-    output = root / "l3.json"
-    args = sc._build_parser().parse_args([str(root), "--dispatch", "d0", "-o", str(output)])
-
-    sc._generate_l3_trace(args, root)
-
-    events = json.loads(output.read_text())["traceEvents"]
-    boundary = next(event for event in events if event.get("name") == "chip.run.runner_run.device_boundaries")
-    assert boundary["cat"] == "host"
-    assert boundary["ts"] == 4.0
-    assert max(event["ts"] for event in events if "ts" in event) < 100
-
-
 def test_l3_directory_merge_persists_hbg_alignment(tmp_path):
     root = tmp_path / "dfx_outputs"
     capture_dir = _write_hbg_l3_rank(root, 0, host_shift_ns=0, task_id=7)

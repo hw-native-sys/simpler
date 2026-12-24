@@ -23,7 +23,6 @@
 #include <utility>
 #include <vector>
 
-#include "host/run_boundary_marks.h"
 #include "host/run_completion_fence.h"
 
 namespace {
@@ -963,52 +962,6 @@ TEST(RunCompletionFenceTest, AbandonDropsReferencesWhereReleaseWillNot) {
     // Its arming is gone, so the slot admits its next run.
     EXPECT_EQ(fence.arm(kRunB), 0);
     ASSERT_EQ(fence.discard_stale_wait_reference(committed), 0);
-}
-
-TEST(RunBoundaryMarksTest, IdenticalSubmissionsCannotShareAnEndTimestamp) {
-    using Position = RunBoundaryMarks::Position;
-    uint64_t ticks = 0;
-    RunBoundaryMarks marks({
-        [&](void **out) {
-            *out = &ticks;
-            return 0;
-        },
-        [](void *, void *) {
-            return 0;
-        },
-        [](void *, int) {
-            return 0;
-        },
-        [&](void *, uint64_t *out) {
-            *out = ++ticks;
-            return 0;
-        },
-        [](void *) {
-            return 0;
-        },
-    });
-    RunBoundaryMarks::Recording first{};
-    ASSERT_EQ(marks.record(Position::AicoreStart, 0, first, nullptr), 0);
-    ASSERT_EQ(marks.record(Position::WholeOperatorEnd, 0, first, nullptr), 0);
-    ASSERT_TRUE(marks.read(Position::AicoreStart, 0, first, 1).available);
-    ASSERT_TRUE(marks.read(Position::WholeOperatorEnd, 0, first, 1).available);
-
-    RunBoundaryMarks::Recording second{};
-    ASSERT_EQ(marks.record(Position::AicoreStart, 0, second, nullptr), 0);
-    ASSERT_TRUE(marks.read(Position::AicoreStart, 0, second, 1).available);
-    const auto absent = marks.read(Position::WholeOperatorEnd, 0, second, 1);
-    EXPECT_FALSE(absent.available);
-    EXPECT_NE(absent.rc, 0);
-    EXPECT_EQ(marks.read(Position::AicoreStart, 0, first, 1).timestamp, 1u);
-    EXPECT_EQ(marks.read(Position::AicoreStart, 0, second, 1).timestamp, 3u);
-
-    // After an unread record, this event can no longer establish attribution.
-    RunBoundaryMarks::Recording skipped{}, next{};
-    ASSERT_EQ(marks.record(Position::WholeOperatorEnd, 0, skipped, nullptr), 0);
-    ASSERT_EQ(marks.record(Position::WholeOperatorEnd, 0, next, nullptr), 0);
-    EXPECT_EQ(marks.read(Position::WholeOperatorEnd, 0, next, 1).rc, PTO_RUNTIME_ERR_INVALID_STATE);
-    EXPECT_EQ(ticks, 3u);
-    EXPECT_EQ(marks.release(), 0);
 }
 
 }  // namespace

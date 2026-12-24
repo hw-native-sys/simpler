@@ -336,7 +336,7 @@ stream is owned, destroyed, reset or assigned a new failure policy by this helpe
 Ordinary non-joinable Program launch without a caller retains the shared pair. A
 publication or an earlier cross-run dependency uses the same CPU-to-Core fork;
 a cached descriptor with no caller and no preceding dependency queues neither
-a copy nor a fork. Timing marks do not substitute for these ordering edges.
+a copy nor a fork.
 
 An attempted record or wait may be enqueued even when its API reports an error.
 The launch transaction is therefore `Partial` from the first dependency,
@@ -556,13 +556,12 @@ forms, depending on whether it queues its own AICore join:
 ```text
 AICore: kernel(N) -> record core_done(N)
 AICPU without Core join: kernel(N) -> record cpu_done(N)
-AICPU with Core join: kernel(N) -> wait core_done(N) -> [WholeOperatorEnd timing mark] -> record cpu_done(N)
+AICPU with Core join: kernel(N) -> wait core_done(N) -> record cpu_done(N)
 ```
 
-Stream order makes each record a proof: the event cannot complete before the
-kernel ahead of it exits. An intervening dependency wait or optional timing mark
-does not weaken that ordering. Caller exit ordering requires the Core join;
-when this join is queued, `cpu_done` covers both kernels and can serve as the
+Stream order prevents each event from completing before the kernel ahead of
+it exits. Caller exit ordering requires the Core join. With this join in the
+queue, `cpu_done` covers both kernels and can serve as the
 joined successor's whole-operator dependency. A run is device-complete when
 **both** of its recorded boundaries complete.
 

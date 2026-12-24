@@ -131,7 +131,6 @@ public:
      */
     bool ready_to_join_launch() const override { return can_accept_run(); }
     void mark_run_streams_stale() override { run_streams_.mark_stale(); }
-    bool marker_recording_streams_retired() const override { return run_streams_.retired(); }
     size_t run_stream_set_create_count() const override { return run_streams_.created_count(); }
 
     // `set_chip_swimlane_enabled`, `set_dump_args_enabled`,

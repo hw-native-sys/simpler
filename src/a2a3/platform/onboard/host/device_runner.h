@@ -136,12 +136,6 @@ public:
         return 0;
     }
 
-    // Boundary markers may have been recorded on any owned pair. All pairs must
-    // retire before destroying the markers. `destroy_run_streams()` runs ahead of
-    // `finalize_common()` but keeps handles whose destroy failed, so this checks
-    // the handles rather than that call's rc.
-    bool marker_recording_streams_retired() const override { return run_streams_.retired(); }
-
     // Map/unmap a device buffer into host address space via
     // halHostRegister(DEV_SVM_MAP_HOST) / halHostUnregister. The returned host
     // VA may differ from dev_ptr — callers must use it for host access.
