@@ -43,6 +43,11 @@ def l3(monkeypatch):
     handle = worker.register(
         ChipCallable.build(signature=[ArgDirection.IN], func_name="read", binary=b"x", children=[])
     )
+    successor_handle = worker.register(
+        ChipCallable.build(
+            signature=[ArgDirection.IN, ArgDirection.IN], func_name="read_pair", binary=b"y", children=[]
+        )
+    )
     worker._lifecycle = _Lifecycle.READY
     worker._chip_shms = [None, None]
     events = []
@@ -150,6 +155,7 @@ def l3(monkeypatch):
         events=events,
         local_args=local_args,
         handle=handle,
+        successor_handle=successor_handle,
     )
     yield state
     for chip, child in zip(chips, children, strict=True):
@@ -295,7 +301,7 @@ def test_failed_run_releases_only_proven_successor_buffers(l3, monkeypatch, succ
         raise RuntimeError(message.decode())
 
     def submit_successor(orch, _outer, config):
-        orch.submit_next_level(l3.handle, successor_args, config, worker=0)
+        orch.submit_next_level(l3.successor_handle, successor_args, config, worker=0)
 
     def submit_first(orch, outer, config):
         orch.submit_next_level(l3.handle, _args(l3.native), config, worker=0)

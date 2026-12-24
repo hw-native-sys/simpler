@@ -472,22 +472,21 @@ def test_host_none_request_survives_public_binding(chip, backing):
 
 
 @pytest.mark.parametrize("direction", [ArgDirection.OUT, ArgDirection.INOUT])
-def test_host_control_grant_checked_against_callable_before_import(chip, backing, monkeypatch, direction):
+@pytest.mark.parametrize("transfer", [TensorTransfer.NONE, TensorTransfer.H2D])
+def test_host_grant_checked_against_callable_before_import(chip, backing, monkeypatch, direction, transfer):
     worker, _ = chip
     handle = worker.register_callable(
         ChipCallable.build(signature=[direction], func_name="write", binary=b"y", children=[])
     )
     backing.access = AccessMode.READ
     args = TaskArgs()
-    args.add_tensor(
-        Tensor(backing, shapes=(2,), dtype=DataType.FLOAT32), TensorArgType.INPUT, transfer=TensorTransfer.NONE
-    )
+    args.add_tensor(Tensor(backing, shapes=(2,), dtype=DataType.FLOAT32), TensorArgType.INPUT, transfer=transfer)
 
     def forbidden(*_):
         raise AssertionError("readonly host control reached import")
 
     monkeypatch.setattr(ImportRegistry, "_materialize_chip_args", forbidden)
-    with pytest.raises(ValueError, match="HOST/NONE.*grant"):
+    with pytest.raises(ValueError, match=f"HOST/{transfer.name}.*grant"):
         worker.run(handle, args)
     assert worker._impl.runs == []
     assert worker._argument_imports is None

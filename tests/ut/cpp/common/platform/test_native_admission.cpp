@@ -2324,6 +2324,57 @@ TEST_F(NativeAdmissionTest, RepeatedReadOnlyHostInputReusesDeviceStaging) {
     }
 }
 
+TEST_F(NativeAdmissionTest, ProgramRefreshesHostOperandsAndReusesResidentInput) {
+    class MixedRunner : public FencedCompletionRunner {
+    public:
+        MixedRunner() { callables_.at(1).signature = {ArgDirection::IN, ArgDirection::INOUT, ArgDirection::IN}; }
+    } runner;
+    std::array<uint8_t, 16> input{}, inout{}, resident{};
+    const uint32_t shape[] = {input.size()};
+    ChipTensor source, state, weight;
+    source.init_external(input.data(), input.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
+    state.init_external(inout.data(), inout.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
+    weight.init_external(resident.data(), resident.size(), shape, 1, DataType::UINT8, AddressSpace::DEVICE);
+    resident.fill(3);
+    for (uint64_t epoch : {1u, 2u}) {
+        SCOPED_TRACE(epoch);
+        const auto value = static_cast<uint8_t>(5 + 2 * epoch);
+        input.fill(value);
+        inout.fill(value + 1);
+        Attempt active(runner, 0, epoch);
+        active.args.tensor(0) = source;
+        active.args.add_tensor(state);
+        active.args.add_tensor(weight);
+        control().uploads.clear();
+        ASSERT_EQ(active.prepare(), 0);
+        const auto &bound = bound_runtime(active).get_orch_args();
+        auto *x = bound.tensor(0).data_as<uint8_t>();
+        auto *y = bound.tensor(1).data_as<uint8_t>();
+        auto *w = bound.tensor(2).data_as<uint8_t>();
+        EXPECT_NE(x, input.data());
+        EXPECT_NE(y, inout.data());
+        EXPECT_EQ(std::memcmp(x, input.data(), input.size()), 0);
+        EXPECT_EQ(std::memcmp(y, inout.data(), inout.size()), 0);
+        ASSERT_EQ(w, resident.data());
+        ASSERT_EQ(simpler_launch_run(&runner, active.storage), 0);
+        // Emulate the kernel before the completion event makes the host result visible.
+        for (size_t i = 0; i < inout.size(); ++i) {
+            y[i] += x[i] + w[i];
+        }
+        control().events_complete = true;
+        ASSERT_EQ(simpler_poll_run(&runner, active.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+        ASSERT_EQ(simpler_wait_run(&runner, active.storage), 0);
+        ASSERT_EQ(simpler_finalize_run(&runner, active.storage), 0);
+        for (const auto &copy : control().uploads) {
+            EXPECT_NE(copy.first, resident.data());
+            EXPECT_NE(copy.second, resident.data());
+        }
+        EXPECT_TRUE(std::all_of(inout.begin(), inout.end(), [value](uint8_t b) {
+            return b == 2 * value + 4;
+        }));
+    }
+}
+
 TEST_F(NativeAdmissionTest, ProgramDownloadIsFencedAndScatteredAtRetirement) {
     class MixedRunner : public FencedCompletionRunner {
     public:

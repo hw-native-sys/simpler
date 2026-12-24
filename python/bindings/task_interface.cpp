@@ -89,17 +89,22 @@
 
 namespace nb = nanobind;
 
+struct PyChipCallable {
+    std::vector<uint8_t> buffer_;
+    const ChipCallable &get() const { return *reinterpret_cast<const ChipCallable *>(buffer_.data()); }
+};
+
 // A concurrent append under the GIL forks the plan while native readers
 // still own a snapshot. Uncontended submissions share the descriptor storage.
 struct SpmdTaskArgsBuilder {
     std::shared_ptr<SpmdTaskArgs> plan = std::make_shared<SpmdTaskArgs>();
 
     std::optional<LocalSpmdGroup> prepare_local(
-        std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts, std::string token,
+        std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts, std::string token, const PyChipCallable *chip,
         const LocalSpmdGroup::HostVisitor &visit_host
     ) const {
         return LocalSpmdGroup::prepare_snapshot(
-            plan, std::move(workers), std::move(contexts), std::move(token), visit_host
+            plan, std::move(workers), std::move(contexts), std::move(token), chip ? &chip->get() : nullptr, visit_host
         );
     }
 
@@ -3604,17 +3609,18 @@ NB_MODULE(_task_interface, m) {
         .def(
             "_local_group",
             [](const SpmdTaskArgsBuilder &self, std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts,
-               std::string token) -> nb::object {
+               std::string token, const PyChipCallable *chip) -> nb::object {
                 nb::list host;
                 auto group = self.prepare_local(
-                    std::move(workers), std::move(contexts), std::move(token),
+                    std::move(workers), std::move(contexts), std::move(token), chip,
                     [&](size_t rank, size_t i, const BufferDescriptor &source) {
                         host.append(nb::make_tuple(rank, i, nb::cast(source, nb::rv_policy::copy)));
                     }
                 );
                 if (!group) return nb::none();
                 return nb::make_tuple(std::move(*group), host);
-            }
+            },
+            nb::arg("workers"), nb::arg("contexts"), nb::arg("token"), nb::arg("chip").none()
         )
         .def(nb::init<>())
         .def(
@@ -4121,6 +4127,8 @@ NB_MODULE(_task_interface, m) {
         .value("OUT", ArgDirection::OUT)
         .value("INOUT", ArgDirection::INOUT);
 
+    m.def("_host_access_permits", &host_access_permits);
+
     m.def(
         "arg_direction_name",
         [](ArgDirection d) -> std::string {
@@ -4217,12 +4225,6 @@ NB_MODULE(_task_interface, m) {
                << ", binary_align=" << c.binary_align() << ")";
             return os.str();
         });
-
-    // --- PyChipCallable wrapper ---
-    struct PyChipCallable {
-        std::vector<uint8_t> buffer_;
-        const ChipCallable &get() const { return *reinterpret_cast<const ChipCallable *>(buffer_.data()); }
-    };
 
     nb::class_<PyChipCallable>(m, "ChipCallable")
         .def_prop_ro_static(

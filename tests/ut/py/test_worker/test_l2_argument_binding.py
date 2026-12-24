@@ -15,9 +15,18 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from simpler.buffer import AccessMode, Buffer, mint_owner_instance_id, wrap_device_malloc, wrap_fork_inherited
+from simpler.buffer import (
+    AccessMode,
+    BackendKind,
+    Buffer,
+    mint_owner_instance_id,
+    wrap_device_malloc,
+    wrap_fork_inherited,
+)
 from simpler.task_interface import (
+    ArgDirection,
     CallConfig,
+    ChipCallable,
     DataType,
     ExecutionContextRefused,
     RunPreparationRefused,
@@ -41,6 +50,9 @@ def l2():
     )
     impl.free = frees.append
     worker._chip_worker = impl
+    worker._callable_registry[3] = ChipCallable.build(
+        signature=[ArgDirection.IN], func_name="read", binary=b"x", children=[]
+    )
     worker._lifecycle = _Lifecycle.READY
     yield worker, calls, frees
     worker._chip_runs.clear()
@@ -182,6 +194,16 @@ def test_accepted_device_buffer_stays_live_through_finalization(l2):
     worker._finalize_run_handle(handle, handle._run_id, None)
     worker.device_memory().free(buffer)
     assert frees == [buffer.base]
+
+
+def test_write_only_host_output_cannot_supply_a_callable_input(l2):
+    worker, calls, _ = l2
+    host = wrap_fork_inherited(
+        0x1000, 64, worker._owner_instance_id, 99, access=AccessMode.WRITE, backend_kind=BackendKind.FORK_SHM
+    )
+    with pytest.raises(ValueError, match="argument 0.*HOST/H2D.*grant"):
+        worker._submit_l2_locked(3, arguments(host, tag=TensorArgType.OUTPUT_EXISTING), CallConfig())
+    assert not calls and not worker._chip_run_touched_identities
 
 
 def test_mixed_host_and_device_args_keep_their_address_spaces_at_the_native_boundary(l2):

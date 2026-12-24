@@ -14,10 +14,9 @@ Per rank, in one orch_fn:
   Stage 1 (AIC matmul):  partial_local = x_shard @ w_shard
   Stage 2 (AIV reduce):  y             = sum_over_ranks(partial_local)
 
-partial_local is a per-rank torch.share_memory_() tensor; it is the OUTPUT of
-stage 1 and the INPUT of stage 2.  Because both submits see the same
-``buffer.addr``, the framework's TensorMap discovers the producer/consumer
-edge automatically — no manual barriers in Python.  Cross-rank exchange in
+Each rank keeps partial_local in one device buffer. Both stages pass the
+same view, so TensorMap discovers the producer/consumer edge automatically.
+Cross-rank exchange in
 stage 2 still goes through a per-chip communication-window ``scratch`` buffer (laid
 out as ``[mailbox: nranks * M*N floats | signal tail: nranks int32 slots]``).
 
@@ -173,11 +172,9 @@ def run(
 
     print(f"[ffn_tp_parallel] platform={platform} devices={device_ids} nranks={nranks} M={M} K={K} N={N}")
 
-    # Per-rank host tensors via torch.share_memory_(): inputs, partial_local
-    # (stage1 output / stage2 input), and final y (stage2 output).
+    # Program stages the inputs and writes the final result back to the Host.
     host_x_shards = [make_rank_inputs(r)[0].share_memory_() for r in range(nranks)]
     host_w_shards = [make_rank_inputs(r)[1].share_memory_() for r in range(nranks)]
-    host_partial = [torch.zeros(M, N, dtype=torch.float32).share_memory_() for _ in range(nranks)]
     host_y = [torch.zeros(M, N, dtype=torch.float32).share_memory_() for _ in range(nranks)]
 
     print("[ffn_tp_parallel] compiling kernels...")
@@ -198,6 +195,9 @@ def run(
     try:
         print("[ffn_tp_parallel] init worker (base comm is lazy)...")
         worker.init()
+        memories = [worker.device_memory(worker_id=i) for i in range(nranks)]
+        allocations = [(memory, memory.malloc(PARTIAL_NBYTES)) for memory in memories]
+        partials = [buffer.tensor((M, N), _F32) for _, buffer in allocations]
 
         def orch_fn(orch, _args, cfg):
             with orch.allocate_domain(
@@ -218,14 +218,12 @@ def run(
                     a1 = TaskArgs()
                     a1.add_tensor(make_tensor_arg(worker, host_x_shards[i]), TensorArgType.INPUT)
                     a1.add_tensor(make_tensor_arg(worker, host_w_shards[i]), TensorArgType.INPUT)
-                    a1.add_tensor(make_tensor_arg(worker, host_partial[i]), TensorArgType.OUTPUT_EXISTING)
+                    a1.add_tensor(partials[i], TensorArgType.OUTPUT_EXISTING)
                     orch.submit_next_level(ffn_handle, a1, cfg, worker=i)
 
-                    # Stage 2: AIV cross-rank sum. Tagging partial_local INPUT resolves to the same
-                    # memoized ref identity as stage 1's output, so TensorMap auto-links this task as a
-                    # consumer of stage 1, no explicit barrier needed.
+                    # Stage 2 reads the same device allocation without a Host round trip.
                     a2 = TaskArgs()
-                    a2.add_tensor(make_tensor_arg(worker, host_partial[i]), TensorArgType.INPUT)
+                    a2.add_tensor(partials[i], TensorArgType.INPUT)
                     a2.add_tensor(make_tensor_arg(worker, host_y[i]), TensorArgType.OUTPUT_EXISTING)
                     a2.add_tensor(
                         Tensor(domain.buffers["scratch"], shapes=(scratch_count,), dtype=_F32), TensorArgType.INOUT
@@ -238,6 +236,8 @@ def run(
         print("[ffn_tp_parallel] running 2-chip 2-stage DAG...")
         entry = worker.register(orch_fn, kind="orch")
         worker.run(entry, args=None, config=CallConfig())
+        for memory, buffer in allocations:
+            memory.free(buffer)
 
         # Golden: every rank's y should equal sum over r of x_shard[r] @ w_shard[r].
         expected = torch.zeros(M, N, dtype=torch.float32)

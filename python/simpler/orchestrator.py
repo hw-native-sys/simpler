@@ -71,6 +71,7 @@ from .task_interface import (
     _remote_sidecar_for,
     _RemoteTaskArgsSidecar,
     _require_data_args,
+    _validate_host_control_access,
     _validate_remote_sidecar_access,
     get_element_size,
 )
@@ -86,7 +87,7 @@ def _require_handle(
     expected_namespace: str | None = None,
     targets: tuple[int, ...] = (),
     ccu_bindings: Any = None,
-) -> tuple[bytes, str, str, tuple[int, ...]]:
+) -> tuple[bytes, str, str, tuple[int, ...], ChipCallable | None]:
     """Validate a submit argument is a registered CallableHandle.
 
     Raises a clear migration error when the caller still passes a
@@ -110,19 +111,20 @@ def _require_handle(
             and getattr(state.target, "ccu_module_count", 0)
         ):
             raise ValueError("CCU task requires explicit ccu_bindings")
+        chip = state.target if state.target_namespace == "LOCAL_CHIP" else None
         if getattr(worker, "_scoped_handles", None):
             grant = worker._registration_for(callable_or_handle)
             if grant is not None:
-                return state.digest, state.kind, state.target_namespace, grant.check_submission(kind, targets)
+                return state.digest, state.kind, state.target_namespace, grant.check_submission(kind, targets), chip
         if state.target_namespace == "LOCAL_PYTHON" and state.eligible_worker_ids and kind != "orch.submit_sub":
             raise ValueError("a targeted Subworker registration requires submit_sub")
-        return state.digest, state.kind, state.target_namespace, state.eligible_worker_ids
+        return state.digest, state.kind, state.target_namespace, state.eligible_worker_ids, chip
     if expected_namespace is not None and callable_or_handle.target_namespace != expected_namespace:
         raise TypeError(
             f"{kind} cannot run {callable_or_handle.target_namespace}; expected {expected_namespace} "
             f"for {callable_or_handle.hashid}"
         )
-    return callable_or_handle.digest, callable_or_handle.kind, callable_or_handle.target_namespace, ()
+    return callable_or_handle.digest, callable_or_handle.kind, callable_or_handle.target_namespace, (), None
 
 
 def _require_worker_id(value: Any, *, argument: str, role: str = "NEXT_LEVEL") -> int:
@@ -138,10 +140,12 @@ def _require_worker_id(value: Any, *, argument: str, role: str = "NEXT_LEVEL") -
     return worker_id
 
 
-def _split_next_level_args(args: TaskArgs) -> tuple[TaskArgs, _RemoteTaskArgsSidecar | None]:
-    if isinstance(args, TaskArgs):
-        return args, _remote_sidecar_for(args)
-    raise TypeError("NEXT_LEVEL submit expects TaskArgs")
+def _split_next_level_args(args: TaskArgs, chip: ChipCallable | None) -> tuple[TaskArgs, _RemoteTaskArgsSidecar | None]:
+    if not isinstance(args, TaskArgs):
+        raise TypeError("NEXT_LEVEL submit expects TaskArgs")
+    if chip is not None:
+        _validate_host_control_access(chip, args)
+    return args, _remote_sidecar_for(args)
 
 
 def _with_mpi_host_directions(
@@ -464,7 +468,7 @@ class Orchestrator:
             and callable_handle.target_namespace == "REMOTE_TASK_DISPATCHER"
             else self._expected_next_level_namespace()
         )
-        digest, kind, target_namespace, eligible_worker_ids = _require_handle(
+        digest, kind, target_namespace, eligible_worker_ids, chip = _require_handle(
             callable_handle,
             kind=api,
             targets=(cpp_worker_id,),
@@ -476,7 +480,7 @@ class Orchestrator:
             raise ValueError("ccu_bindings require a local CHIP submission")
         if target_namespace != "REMOTE_TASK_DISPATCHER" and self._worker is not None:
             self._worker._require_local_next_level_target(cpp_worker_id, api="submit_next_level")
-        c_args, explicit_remote_sidecar = _split_next_level_args(args)
+        c_args, explicit_remote_sidecar = _split_next_level_args(args, chip)
         context_domains = []
         if explicit_remote_sidecar is not None and self._worker is not None:
             c_args, explicit_remote_sidecar = self._worker._bind_domain_contexts(
@@ -540,7 +544,7 @@ class Orchestrator:
                             c_args, remote_sidecar, cpp_worker_id, pending=pending
                         )
                     if remote_chip:
-                        chip = worker._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP").target
+                        assert chip is not None
                         remote_sidecar = _with_mpi_host_directions(c_args, remote_sidecar, chip)
                 if worker is not None:
                     worker._record_submission_uses(
@@ -645,7 +649,7 @@ class Orchestrator:
             and callable_handle.target_namespace == "REMOTE_TASK_DISPATCHER"
             else self._expected_next_level_namespace()
         )
-        digest, kind, target_namespace, eligible_worker_ids = _require_handle(
+        digest, kind, target_namespace, eligible_worker_ids, chip = _require_handle(
             callable_handle,
             kind="orch.submit_next_level_group",
             targets=tuple(worker_ids),
@@ -667,7 +671,7 @@ class Orchestrator:
                 raise ValueError("SpmdTaskArgs requires an L3-to-L2 CHIP submission")
             plan, domains, contexts = self._spmd_snapshot(args_list, worker_ids, remote_chips, context_domains)
             if self._worker is not None and not any(remote_chips) and ccu_bindings is None:
-                group = self._worker._prepare_local_spmd(plan, worker_ids, contexts, context_domains)
+                group = self._worker._prepare_local_spmd(plan, worker_ids, contexts, context_domains, chip)
                 if group is not None:
                     eligible = [eligible_worker_ids] * len(worker_ids) if eligible_worker_ids else []
                     with _admit_next_level_submission(self._worker, callable_handle, worker_ids):
@@ -679,7 +683,7 @@ class Orchestrator:
         explicit_remote_sidecars = []
         has_explicit_remote_sidecar = False
         for args, target_id in zip(args_list, worker_ids):
-            c_args, sidecar = _split_next_level_args(args)
+            c_args, sidecar = _split_next_level_args(args, chip)
             if sidecar is not None and self._worker is not None:
                 c_args, sidecar = self._worker._bind_domain_contexts(c_args, sidecar, target_id, context_domains)
             c_args_list.append(c_args)
@@ -789,7 +793,7 @@ class Orchestrator:
                                 c_args_list[index], member, worker_id, pending=pending
                             )
                     if any(remote_chips):
-                        chip = worker._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP").target
+                        assert chip is not None
                         for index, remote_chip in enumerate(remote_chips):
                             if remote_chip:
                                 remote_sidecars[index] = _with_mpi_host_directions(
@@ -829,7 +833,7 @@ class Orchestrator:
         _check_domain_initializer_context(self._worker, "Orchestrator.submit_sub")
         if args is None:
             args = TaskArgs()
-        digest, kind, target_namespace, eligible = _require_handle(
+        digest, kind, target_namespace, eligible, _ = _require_handle(
             callable_handle,
             kind="orch.submit_sub",
             worker=self._worker,
@@ -857,7 +861,7 @@ class Orchestrator:
     def submit_sub_group(self, callable_handle: Any, args_list: list):
         """Submit a group of SUB tasks (N TaskArgs → N workers, 1 DAG node)."""
         _check_domain_initializer_context(self._worker, "Orchestrator.submit_sub_group")
-        digest, kind, target_namespace, _eligible_worker_ids = _require_handle(
+        digest, kind, target_namespace, _eligible_worker_ids, _ = _require_handle(
             callable_handle,
             kind="orch.submit_sub_group",
             worker=self._worker,

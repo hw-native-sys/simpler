@@ -2674,7 +2674,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
             # TaskArgs and submit that to the next level. The chip POD accepts neither step.
             child_args = TaskArgs()
             child_args.add_tensor(args.tensor(0), TensorArgType.INPUT)
-            forwarded, remote_sidecar = _split_next_level_args(child_args)
+            forwarded, remote_sidecar = _split_next_level_args(child_args, chip=None)
             assert forwarded is child_args
             assert remote_sidecar is None
 

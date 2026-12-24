@@ -725,6 +725,35 @@ against the table and returns `None` or the first failing `(index, reason)`.
 backings. This query neither validates targets nor retains allocations.
 The Worker manages per-run retention internally.
 
+### Program tensor transfers
+
+For an owning Worker running a Program, the chip callable signature determines
+which bytes move. The same rules apply to direct L2 calls and L3 chip submissions,
+including groups. A dependency tag cannot grant extra access to a Host buffer.
+For local chip groups, L3 checks each member against the callable signature
+before dispatch, whether the caller supplies a list or a shared SPMD template.
+If any member lacks permission, the submission raises `ValueError` before any
+member is dispatched.
+
+| Argument | Before device use | On successful completion |
+| -------- | ----------------- | ------------------------ |
+| `HOST/H2D` with `IN` | Upload the current contents | No writeback |
+| `HOST/H2D` with `INOUT` | Upload the current contents | Write the result back |
+| `HOST/H2D` with `OUT` | Reserve output storage without reading the Host value | Write the result back |
+| `DEVICE/NONE` | Use the supplied device view | Leave the data on the device |
+
+Keep Host storage alive and unchanged until the run completes. With `submit()`,
+wait for the handle before refilling the same address or reading an output.
+See [child_memory](../../../examples/workers/l3/child_memory/README.md) for a
+changing Host input alongside a weight uploaded once and
+[ffn_tp_parallel](../../../examples/workers/l3/ffn_tp_parallel/README.md)
+for a device buffer shared between two stages.
+
+Kernel submissions require device operands and reject implicit transfers.
+HBG can also use explicit [Host controls](#host-controls-in-hbg-orchestration)
+for orchestration, subject to the entry point's access rules. TMR device
+orchestration cannot consume `HOST/NONE`.
+
 ### Program arguments
 
 `TaskArgs.add_handle(h)` appends a registered `CallableHandle` for a scheduler.

@@ -107,9 +107,11 @@ def test_completed_producer_supplies_native_host_access(st_platform, st_device_i
         else:
             control_arg = _host_tensor(worker, control)
 
-        for offset in (5.0, 11.0, -4.0):
+        # Refill the same Host allocation only after the previous consumer has completed.
+        for value, offset in ((2.0, 5.0), (7.0, 11.0), (9.0, -4.0)):
+            source.fill_(value)
             output.zero_()
-            produced = 2.0 + offset
+            produced = value + offset
             producer = worker.submit(handle, _args(worker, source, control_arg, output, host_control, 0, offset))
             producer.wait(30.0)
             if storage == "host":
@@ -127,7 +129,7 @@ def test_completed_producer_supplies_native_host_access(st_platform, st_device_i
             mode = 2 if write_control else 1
             consumer = worker.submit(handle, _args(worker, source, control_arg, output, host_control, mode))
             consumer.result(30.0)
-            expected = torch.full_like(output, 2 * produced + 3 if write_control else 2 + produced)
+            expected = torch.full_like(output, 2 * produced + 3 if write_control else value + produced)
             torch.testing.assert_close(output, expected)
             if storage == "source":
                 if st_platform.endswith("sim"):
