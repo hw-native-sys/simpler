@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cerrno>
 #include <csignal>
+#include <cstddef>
 #include <memory>
 #include <future>
 #include <chrono>
@@ -275,4 +276,64 @@ TEST(HbgRecorderLifetimeDeathTest, TerminalRetentionKeepsHostServicesAlive) {
         },
         ::testing::ExitedWithCode(0), ""
     );
+}
+
+TEST(HbgRecorderLifetimeDeathTest, TransferCopyPoolStopsBeforeUnloadAndReloadsCleanly) {
+    ASSERT_EXIT(
+        {
+            for (int round = 0; round < 3; ++round) {
+                auto first = std::make_unique<RuntimeModule>(HBG_RECORDER_FIXTURE_PATH);
+                auto second = std::make_unique<RuntimeModule>(HBG_RECORDER_FIXTURE_PATH);
+                auto copy_fn = first->required<bool (*)()>("test_transfer_parallel_copy");
+                if (!copy_fn()) _exit(1);
+                first.reset();
+                if (!copy_fn()) _exit(2);
+                second.reset();
+                Dl_info info{};
+                if (dladdr(reinterpret_cast<void *>(copy_fn), &info) != 0) _exit(3);
+            }
+            _exit(0);
+        },
+        ::testing::ExitedWithCode(0), ""
+    );
+}
+
+TEST(HbgRecorderLifetime, SurvivingLoaderReferenceCanReuseTransferCopyPoolAfterShutdown) {
+    struct ScopedDlHandle {
+        void *handle = nullptr;
+        ~ScopedDlHandle() {
+            if (handle != nullptr) (void)dlclose(handle);
+        }
+        int close() {
+            void *h = handle;
+            handle = nullptr;
+            return h != nullptr ? dlclose(h) : 0;
+        }
+    };
+
+    ScopedDlHandle loader{dlopen(HBG_RECORDER_FIXTURE_PATH, RTLD_NOW | RTLD_LOCAL)};
+    ASSERT_NE(loader.handle, nullptr);
+    auto worker_count = reinterpret_cast<size_t (*)()>(dlsym(loader.handle, "test_transfer_copy_worker_count"));
+    auto hardware_concurrency =
+        reinterpret_cast<size_t (*)()>(dlsym(loader.handle, "test_transfer_copy_hardware_concurrency"));
+    ASSERT_NE(worker_count, nullptr);
+    ASSERT_NE(hardware_concurrency, nullptr);
+    ASSERT_EQ(worker_count(), 0u);
+    if (hardware_concurrency() < 4u) {
+        GTEST_SKIP() << "Parallel transfer copy pool requires at least 4 hardware threads (detected "
+                     << hardware_concurrency() << ")";
+    }
+
+    for (int round = 0; round < 3; ++round) {
+        {
+            RuntimeModule owner(HBG_RECORDER_FIXTURE_PATH);
+            EXPECT_EQ(worker_count(), 0u) << "round=" << round;
+            ASSERT_TRUE(owner.required<bool (*)()>("test_transfer_parallel_copy")()) << "round=" << round;
+            ASSERT_GT(worker_count(), 0u) << "round=" << round;
+        }
+        // loader keeps the fixture DSO mapped; releasing the final RuntimeModule
+        // owner must still stop transfer workers via host-service release.
+        ASSERT_EQ(worker_count(), 0u) << "round=" << round;
+    }
+    EXPECT_EQ(loader.close(), 0);
 }

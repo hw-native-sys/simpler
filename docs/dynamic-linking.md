@@ -260,7 +260,8 @@ owner. Third-party PTO ISA TLS is outside this source-tree check.
 HBG exports paired `simpler_runtime_acquire_host_services` and
 `simpler_runtime_release_host_services` hooks. RuntimeModule acquires one lease per
 loader owner; the last safe release closes admission, drains and joins the recorder
-pool before dlclose. Missing both hooks is supported for runtimes without these
+pool, and shuts down the host transfer copy pool
+(`simpler::host_transfer::shutdown_transfer_copy_pool()`) before dlclose. Missing both hooks is supported for runtimes without these
 services; a partial pair or failed acquire rejects the load. Terminal abandonment
 retains the loader reference and lease together. Lifecycle release must run outside
 recorder workers, after the owner's binds and native runs have finished.
@@ -445,9 +446,9 @@ functions. glibc marks such SOs as `NODELETE`, making `dlclose` a no-op.
 When multiple runtime SOs are loaded sequentially with `RTLD_GLOBAL`, the
 first SO's symbols persist and pollute the second.
 
-Applied to all sim compilation paths:
+Applied to sim compilation paths and onboard host runtimes:
 
-- 6 CMakeLists (host/aicpu/aicore for a2a3 and a5): `$<$<CXX_COMPILER_ID:GNU>:-fno-gnu-unique>`
+- 6 sim CMakeLists (host/aicpu/aicore for a2a3 and a5), `wse` sim host/aicore CMakeLists, and the a2a3/a5/a6 onboard host CMakeLists: `$<$<CXX_COMPILER_ID:GNU>:-fno-gnu-unique>`
 - `toolchain.py` (GxxToolchain, Aarch64GxxToolchain): appended to compile flags
 
 Additionally, `data_type.h::get_element_size()` uses `constexpr static`

@@ -11,16 +11,27 @@
 
 #pragma once
 
+#include <unistd.h>
+#if defined(__linux__)
+#include <pthread.h>
+#endif
+
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
+#include <memory>
+#include <mutex>
 #include <new>
+#include <thread>
 #include <vector>
 
 #include "common/host_api.h"
-#include "utils/retained_temp_bump.h"
 #include "utils/host_tensor_transfers.h"
+#include "utils/retained_temp_bump.h"
 
 namespace simpler::host_transfer {
 
@@ -30,6 +41,357 @@ namespace simpler::host_transfer {
 // slices. The simulator copies outputs during finalization.
 inline constexpr size_t kCoalesceMaxTensorBytes = 4u * 1024u * 1024u;
 inline constexpr size_t kCoalesceMaxSpanBytes = 16u * 1024u * 1024u;
+inline constexpr size_t kParallelCopyMinBytes = 512u * 1024u;
+inline constexpr size_t kMaxCopyWorkers = 4u;
+
+namespace detail {
+
+struct CopySegment {
+    uint8_t *dst = nullptr;
+    const uint8_t *src = nullptr;
+    size_t bytes = 0;
+};
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+inline size_t copy_hardware_concurrency() noexcept {
+    static_assert(
+        std::atomic<size_t>::is_always_lock_free, "copy_hardware_concurrency() cache must be lock-free for fork safety"
+    );
+    static std::atomic<size_t> cached{0};
+    size_t n = cached.load(std::memory_order_relaxed);
+    if (n == 0u) {
+        n = static_cast<size_t>(std::thread::hardware_concurrency());
+        if (n == 0u) n = 1u;
+        cached.store(n, std::memory_order_relaxed);
+    }
+    return n;
+}
+
+inline void copy_segments_sequential(const CopySegment *segments, size_t segment_count) noexcept {
+    for (size_t i = 0; i < segment_count; ++i) {
+        if (segments[i].bytes > 0u) {
+            std::memcpy(segments[i].dst, segments[i].src, segments[i].bytes);
+        }
+    }
+}
+
+// Partitions [0, total_bytes) across active_lanes, aligning cumulative byte
+// split boundaries to 64 bytes when total_bytes / 64 >= active_lanes so skewed
+// tensor sizes balance evenly across lanes.
+inline void copy_lane(
+    const CopySegment *segments, size_t segment_count, size_t total_bytes, size_t lane_idx, size_t active_lanes
+) noexcept {
+    if (active_lanes == 0u || lane_idx >= active_lanes || total_bytes == 0u) return;
+
+    constexpr size_t kCacheLineBytes = 64u;
+    const size_t base_chunk = total_bytes / active_lanes;
+    const size_t remainder = total_bytes % active_lanes;
+    const bool align_splits = (total_bytes / kCacheLineBytes) >= active_lanes;
+    auto lane_boundary = [&](size_t lane) noexcept -> size_t {
+        if (lane == 0u) return 0u;
+        if (lane >= active_lanes) return total_bytes;
+        const size_t raw = lane * base_chunk + std::min(lane, remainder);
+        return align_splits ? (raw & ~(kCacheLineBytes - 1u)) : raw;
+    };
+
+    const size_t lane_begin = lane_boundary(lane_idx);
+    const size_t lane_end = lane_boundary(lane_idx + 1u);
+    if (lane_begin >= lane_end) return;
+
+    size_t cursor = 0;
+    for (size_t i = 0; i < segment_count && cursor < lane_end; ++i) {
+        const CopySegment &seg = segments[i];
+        if (seg.bytes == 0u) continue;
+        const size_t seg_begin = cursor;
+        const size_t seg_end = cursor + seg.bytes;
+        cursor = seg_end;
+        if (seg_end <= lane_begin) continue;
+        const size_t copy_begin = std::max(seg_begin, lane_begin);
+        const size_t copy_end = std::min(seg_end, lane_end);
+        const size_t seg_offset = copy_begin - seg_begin;
+        const size_t copy_bytes = copy_end - copy_begin;
+        std::memcpy(seg.dst + seg_offset, seg.src + seg_offset, copy_bytes);
+    }
+}
+
+// Persistent helper pool for large multi-segment host staging copies.
+// Lane 0 runs on the calling thread; helper threads own lanes 1..N-1 and block
+// on a condition variable when idle. The pool is constant-initialized with an
+// unclaimed owner_pid_ (0) so first use has no __cxa_guard_acquire lock that
+// could wedge a concurrent fork(), and a child forked before any large transfer
+// can claim the pool for parallel copies. Once claimed, workers spawn lazily on
+// the first copy() meeting the parallel threshold and join cleanly in shutdown()
+// (called before DSO dlclose via simpler_runtime_release_host_services) or
+// owning-process teardown. Worker state lives behind a raw pointer and exec_mu_
+// lives in a union so a forked child (pid != owner_pid_) never touches pre-fork
+// mutexes, condvars, or thread handles.
+class TransferCopyPool {
+public:
+    constexpr TransferCopyPool() noexcept = default;
+
+    ~TransferCopyPool() noexcept {
+        const pid_t owner = owner_pid_.load(std::memory_order_acquire);
+        if (owner == 0) {
+            exec_mu_.mu.~mutex();
+            return;
+        }
+        if (owner != ::getpid()) {
+            return;
+        }
+        shutdown();
+        exec_mu_.mu.~mutex();
+    }
+
+    TransferCopyPool(const TransferCopyPool &) = delete;
+    TransferCopyPool &operator=(const TransferCopyPool &) = delete;
+
+    // Concurrent callers are contention-free: if another thread owns the pool
+    // (or shutdown is running), the caller runs sequential memcpy immediately.
+    void copy(const CopySegment *segments, size_t segment_count, size_t total_bytes) noexcept {
+        if (segment_count == 0u || total_bytes == 0u) return;
+        const pid_t cur_pid = ::getpid();
+        pid_t owner = owner_pid_.load(std::memory_order_acquire);
+        if (owner == 0) {
+            if (!owner_pid_.compare_exchange_strong(
+                    owner, cur_pid, std::memory_order_acq_rel, std::memory_order_acquire
+                ) &&
+                owner != cur_pid) {
+                copy_segments_sequential(segments, segment_count);
+                return;
+            }
+        } else if (owner != cur_pid) {
+            copy_segments_sequential(segments, segment_count);
+            return;
+        }
+
+        std::unique_lock<std::mutex> exec_lk;
+        size_t active_lanes = 1u;
+        try {
+            exec_lk = std::unique_lock<std::mutex>(exec_mu_.mu, std::try_to_lock);
+            if (!exec_lk.owns_lock()) {
+                copy_segments_sequential(segments, segment_count);
+                return;
+            }
+            ensure_workers_locked();
+            if (state_ == nullptr) {
+                exec_lk.unlock();
+                copy_segments_sequential(segments, segment_count);
+                return;
+            }
+
+            const size_t total_lanes = state_->workers.size() + 1u;
+            active_lanes = std::min(total_lanes, total_bytes);
+            if (active_lanes <= 1u) {
+                exec_lk.unlock();
+                copy_segments_sequential(segments, segment_count);
+                return;
+            }
+
+            bool stopping = false;
+            {
+                std::lock_guard<std::mutex> lk(state_->mu);
+                if (state_->stop) {
+                    stopping = true;
+                } else {
+                    state_->segments = segments;
+                    state_->segment_count = segment_count;
+                    state_->total_bytes = total_bytes;
+                    state_->active_lanes = active_lanes;
+                    state_->pending_workers = state_->workers.size();
+                    ++state_->generation;
+                }
+            }
+            if (stopping) {
+                exec_lk.unlock();
+                copy_segments_sequential(segments, segment_count);
+                return;
+            }
+        } catch (...) {
+            if (exec_lk.owns_lock()) exec_lk.unlock();
+            copy_segments_sequential(segments, segment_count);
+            return;
+        }
+
+        state_->worker_cv.notify_all();
+
+        copy_lane(segments, segment_count, total_bytes, 0u, active_lanes);
+
+        try {
+            std::unique_lock<std::mutex> lk(state_->mu);
+            state_->done_cv.wait(lk, [&]() {
+                return state_->pending_workers == 0u;
+            });
+            state_->segments = nullptr;
+            state_->segment_count = 0u;
+            state_->total_bytes = 0u;
+        } catch (...) {
+            std::terminate();
+        }
+    }
+
+    // Idempotent teardown. Acquires exec_mu_ so any in-flight copy finishes
+    // before stop is published and helper threads join. In the owning process,
+    // an unrecoverable lock or join failure terminates rather than leaving
+    // helper threads running inside an unloading DSO.
+    void shutdown() noexcept {
+        const pid_t owner = owner_pid_.load(std::memory_order_acquire);
+        if (owner == 0 || owner != ::getpid()) return;
+        try {
+            std::lock_guard<std::mutex> exec_lk(exec_mu_.mu);
+            if (state_ == nullptr) {
+                init_attempted_ = false;
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(state_->mu);
+                state_->stop = true;
+            }
+            state_->worker_cv.notify_all();
+            for (auto &worker : state_->workers) {
+                if (worker.joinable()) {
+                    worker.join();
+                }
+            }
+            delete state_;
+            state_ = nullptr;
+            init_attempted_ = false;
+        } catch (...) {
+            std::terminate();
+        }
+    }
+
+    size_t worker_count_for_test() noexcept {
+        const pid_t owner = owner_pid_.load(std::memory_order_acquire);
+        if (owner == 0 || owner != ::getpid()) return 0u;
+        try {
+            std::lock_guard<std::mutex> exec_lk(exec_mu_.mu);
+            return state_ != nullptr ? state_->workers.size() : 0u;
+        } catch (...) {
+            return 0u;
+        }
+    }
+
+private:
+    struct State {
+        std::mutex mu;
+        std::condition_variable worker_cv;
+        std::condition_variable done_cv;
+        std::vector<std::thread> workers;
+
+        bool stop = false;
+        uint64_t generation = 0;
+        size_t pending_workers = 0;
+        const CopySegment *segments = nullptr;
+        size_t segment_count = 0;
+        size_t total_bytes = 0;
+        size_t active_lanes = 1;
+    };
+
+    void ensure_workers_locked() noexcept {
+        if (state_ != nullptr || init_attempted_) return;
+        init_attempted_ = true;
+        const size_t hw = copy_hardware_concurrency();
+        if (hw < 4u) return;
+        const size_t target_lanes = std::min(kMaxCopyWorkers, hw);
+        const size_t helper_count = target_lanes > 1u ? target_lanes - 1u : 0u;
+        if (helper_count == 0u) return;
+        try {
+            auto s = std::make_unique<State>();
+            s->workers.reserve(helper_count);
+            for (size_t i = 0; i < helper_count; ++i) {
+                try {
+                    s->workers.emplace_back(&TransferCopyPool::worker_loop, s.get(), i + 1u);
+                } catch (...) {
+                    break;
+                }
+            }
+            if (!s->workers.empty()) {
+                state_ = s.release();
+            }
+        } catch (...) {
+            state_ = nullptr;
+        }
+    }
+
+    static void worker_loop(State *s, size_t lane_idx) {
+#if defined(__linux__)
+        pthread_setname_np(pthread_self(), "transfer-copy");
+#endif
+        uint64_t seen_generation = 0;
+        for (;;) {
+            const CopySegment *segments = nullptr;
+            size_t segment_count = 0;
+            size_t total_bytes = 0;
+            size_t active_lanes = 1;
+            {
+                std::unique_lock<std::mutex> lk(s->mu);
+                s->worker_cv.wait(lk, [&]() {
+                    return s->stop || s->generation != seen_generation;
+                });
+                if (s->stop && s->generation == seen_generation) return;
+                seen_generation = s->generation;
+                segments = s->segments;
+                segment_count = s->segment_count;
+                total_bytes = s->total_bytes;
+                active_lanes = s->active_lanes;
+            }
+            if (lane_idx < active_lanes) {
+                copy_lane(segments, segment_count, total_bytes, lane_idx, active_lanes);
+            }
+            bool notify_done = false;
+            {
+                std::lock_guard<std::mutex> lk(s->mu);
+                if (s->pending_workers > 0u) {
+                    --s->pending_workers;
+                    notify_done = (s->pending_workers == 0u);
+                }
+            }
+            if (notify_done) {
+                s->done_cv.notify_one();
+            }
+        }
+    }
+
+    union ExecMutexStorage {
+        constexpr ExecMutexStorage() noexcept :
+            mu() {}
+        ~ExecMutexStorage() noexcept {}
+        std::mutex mu;
+    };
+
+    static_assert(
+        std::atomic<pid_t>::is_always_lock_free, "TransferCopyPool::owner_pid_ must be lock-free for fork safety"
+    );
+    std::atomic<pid_t> owner_pid_{0};
+    ExecMutexStorage exec_mu_{};
+    State *state_{nullptr};
+    bool init_attempted_{false};
+};
+
+// Module-private singleton: constant-initialized with hidden visibility so
+// every translation unit in one DSO shares a single instance without emitting
+// STB_GNU_UNIQUE or a first-use __cxa_guard_acquire lock.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+inline TransferCopyPool g_transfer_copy_pool;
+
+inline void parallel_copy_segments(const CopySegment *segments, size_t segment_count, size_t total_bytes) noexcept {
+    if (segment_count == 0u || total_bytes == 0u) return;
+    if (total_bytes < kParallelCopyMinBytes || copy_hardware_concurrency() < 4u) {
+        copy_segments_sequential(segments, segment_count);
+        return;
+    }
+    g_transfer_copy_pool.copy(segments, segment_count, total_bytes);
+}
+
+}  // namespace detail
+
+// Join and release this module's parallel transfer-copy helper threads before
+// dlclose(). Idempotent and a lock-free no-op if the pool is unclaimed.
+inline void shutdown_transfer_copy_pool() noexcept { detail::g_transfer_copy_pool.shutdown(); }
 
 struct StagedTempArg {
     int arg_index = -1;
@@ -166,6 +528,7 @@ inline int slice_and_copy_in_retained_temp_args(
     std::vector<size_t> direct_band;
 
     size_t h2d_planned = 0;
+    size_t h2d_payload_bytes = 0;
     size_t d2h_planned = 0;
     for (size_t idx = 0; idx < args.size(); ++idx) {
         StagedTempArg &arg = args[idx];
@@ -181,12 +544,14 @@ inline int slice_and_copy_in_retained_temp_args(
         if (arg.needs_copy_in && !arg.needs_copy_back) {
             if (aligned <= kCoalesceMaxSpanBytes - h2d_planned) {
                 h2d_planned += aligned;
+                h2d_payload_bytes += arg.size;
                 in_band.push_back(idx);
                 continue;
             }
         } else if (arg.needs_copy_in && arg.needs_copy_back) {
             if (aligned <= kCoalesceMaxSpanBytes - h2d_planned && aligned <= kCoalesceMaxSpanBytes - d2h_planned) {
                 h2d_planned += aligned;
+                h2d_payload_bytes += arg.size;
                 d2h_planned += aligned;
                 inout_band.push_back(idx);
                 continue;
@@ -242,7 +607,7 @@ inline int slice_and_copy_in_retained_temp_args(
                 if (staging) {
                     uint8_t *dst = staging.data();
                     size_t cursor = 0;
-                    auto pack_band = [&](const std::vector<size_t> &band) {
+                    auto pack_band_sequential = [&](const std::vector<size_t> &band) {
                         for (size_t idx : band) {
                             const StagedTempArg &arg = args[idx];
                             const size_t offset =
@@ -254,8 +619,43 @@ inline int slice_and_copy_in_retained_temp_args(
                             cursor = offset + arg.size;
                         }
                     };
-                    pack_band(in_band);
-                    pack_band(inout_band);
+                    if (h2d_payload_bytes >= kParallelCopyMinBytes && detail::copy_hardware_concurrency() >= 4u) {
+                        bool packed_parallel = false;
+                        try {
+                            std::vector<detail::CopySegment> segments;
+                            segments.reserve(coalesced_h2d_count);
+                            // Alignment gaps are zeroed before publishing payload copies; staging
+                            // destination slices are strictly disjoint because they come from
+                            // monotonic RetainedTempBump::acquire() offsets.
+                            auto collect_band = [&](const std::vector<size_t> &band) {
+                                for (size_t idx : band) {
+                                    const StagedTempArg &arg = args[idx];
+                                    const size_t offset =
+                                        static_cast<size_t>(reinterpret_cast<uintptr_t>(arg.dev_ptr) - base_addr);
+                                    if (offset > cursor) {
+                                        std::memset(dst + cursor, 0, offset - cursor);
+                                    }
+                                    segments.push_back(
+                                        {dst + offset, static_cast<const uint8_t *>(arg.host_ptr), arg.size}
+                                    );
+                                    cursor = offset + arg.size;
+                                }
+                            };
+                            collect_band(in_band);
+                            collect_band(inout_band);
+                            detail::parallel_copy_segments(segments.data(), segments.size(), h2d_payload_bytes);
+                            packed_parallel = true;
+                        } catch (const std::bad_alloc &) {
+                            cursor = 0;
+                        }
+                        if (!packed_parallel) {
+                            pack_band_sequential(in_band);
+                            pack_band_sequential(inout_band);
+                        }
+                    } else {
+                        pack_band_sequential(in_band);
+                        pack_band_sequential(inout_band);
+                    }
                     const int rc = api->copy_to_device(reinterpret_cast<void *>(base_addr), dst, span);
                     if (rc != 0) {
                         if (failed_arg_index != nullptr) *failed_arg_index = args[first_idx].arg_index;

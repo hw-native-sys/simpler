@@ -156,6 +156,7 @@ target_compile_options(host_runtime
         -fPIC
         -O3
         -g
+        $<$<CXX_COMPILER_ID:GNU>:-fno-gnu-unique>
 )
 
 # Platform name baked into the shared get_platform() impl in
