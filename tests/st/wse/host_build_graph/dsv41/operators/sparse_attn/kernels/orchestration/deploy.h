@@ -28,18 +28,34 @@ inline constexpr unsigned PagedScalars = BoundScalars + 1;
 using AttentionFields = std::array<std::array<Tensor, sparse_attn_layout::FIELDS>, 20>;
 inline void submit_attention(
     AttentionFields &fields, const std::array<std::array<unsigned, 20>, 4> &cores,
-    const std::array<unsigned, 4> &devices, unsigned child, unsigned group, uint64_t roles
+    const std::array<unsigned, 4> &devices, unsigned child, unsigned group, uint64_t roles, bool publish
 ) {
-    std::vector<wse::GroupEndpoint> members;
-    for (unsigned device = 0; device < 4; ++device)
-        for (unsigned local = 0; local < 20; ++local)
-            for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({devices[device], cores[device][local], pe});
-    orchestration::define_group(group, members, true);
     std::array<CoreTaskArgs, 20> tasks;
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {group};
+    std::vector<wse::GroupEndpoint> members;
+    if (publish) {
+        // WO reads roots from all four Devices. Its publication Group spans every attention Block.
+        for (unsigned device = 0; device < 4; ++device)
+            for (const auto core : cores[device])
+                for (unsigned pe = 0; pe < 4; ++pe)
+                    members.push_back({devices[device], core, pe});
+        orchestration::define_group(group, members, true);
+        launch.group_ids.push_back(group);
+    }
+    // Standalone callers supply the first local ID. Composed layers reserve IDs 0-7.
+    constexpr unsigned head_cores = sparse_attn_layout::HEAD_CORES;
+    const unsigned head_base = publish ? sparse_attn_layout::HEAD_GROUP_BASE : group;
+    for (unsigned head = 0; head < 4; ++head) {
+        members.clear();
+        for (unsigned lane = 0; lane < head_cores; ++lane) {
+            const auto core = cores[child][head_cores * head + lane];
+            for (unsigned pe = 0; pe < 4; ++pe)
+                members.push_back({devices[child], core, pe});
+        }
+        orchestration::define_group(head_base + head, members);
+        launch.group_ids.push_back(head_base + head);
+    }
     for (unsigned token = 0; token < 2; ++token) {
         members.clear();
         for (unsigned local = 10 * token; local < 10 * (token + 1); ++local) {
@@ -61,9 +77,11 @@ inline void submit_attention(
         tasks[local].add_inout(fields[local][0]);
         for (unsigned field = 1; field < sparse_attn_layout::FIELDS; ++field)
             tasks[local].add_input(fields[local][field]);
-        tasks[local].add_scalar(local % 5, group);
-        for (unsigned lane = 0; lane < 5; ++lane) {
-            const auto &peer = fields[5 * (local / 5) + lane][0];
+        const unsigned head = local / head_cores;
+        const unsigned reduction = head_base + head;
+        tasks[local].add_scalar(reduction, publish ? group : reduction);
+        for (unsigned lane = 0; lane < head_cores; ++lane) {
+            const auto &peer = fields[head_cores * head + lane][0];
             tasks[local].add_scalar(peer.buffer.addr + peer.start_offset);
         }
         launch.placement.emplace_back(cores[child][local]);
@@ -74,6 +92,7 @@ inline void submit_attention(
     invocation.launch_spec.set_require_sync_start(true);
     orchestration::submit(Kernel, invocation, launch);
 }
+template <bool Publish>
 inline void deploy_bound(const ChipTaskArgs &args) {
     if (args.tensor_count() != 20 * sparse_attn_layout::FIELDS ||
         (args.scalar_count() != BoundScalars && args.scalar_count() != PagedScalars))
@@ -93,7 +112,7 @@ inline void deploy_bound(const ChipTaskArgs &args) {
     for (unsigned local = 0; local < 20; ++local)
         for (unsigned field = 0; field < sparse_attn_layout::FIELDS; ++field)
             fields[local][field] = args.tensor(local * sparse_attn_layout::FIELDS + field).ref();
-    submit_attention(fields, cores, devices, child, group, roles);
+    submit_attention(fields, cores, devices, child, group, roles, Publish);
 }
 // Expand the paged input fields to the same eleven typed views as every K134 launch.
 // The metadata word is initialized and local, so it also supplies all unused read-only slots.
@@ -150,16 +169,17 @@ inline void bind_paged(
 }
 
 inline orchestration::Tasks
-deploy(orchestration::Composition &graph, const ChipTaskArgs &storage, const orchestration::Tasks &dependencies = {}) {
-    return graph.call(storage, deploy_bound, dependencies);
+deploy(orchestration::Composition &graph, const ChipTaskArgs &storage, const orchestration::Tasks &dependencies) {
+    return graph.call(storage, deploy_bound<true>, dependencies);
 }
 
+template <bool Publish>
 inline orchestration::Tasks deploy_paged(
     orchestration::Composition &graph, const ChipTaskArgs &args, unsigned first_tensor, unsigned first_scalar,
     const orchestration::Tasks &dependencies = {}
 ) {
     orchestration::NativeArguments storage(20 * sparse_attn_layout::FIELDS);
     bind_paged(storage, args, first_tensor, first_scalar);
-    return deploy(graph, storage.value, dependencies);
+    return graph.call(storage.value, deploy_bound<Publish>, dependencies);
 }
 }  // namespace dsv41::sparse_attn

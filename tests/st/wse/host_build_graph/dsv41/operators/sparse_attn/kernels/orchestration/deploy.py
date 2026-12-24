@@ -258,7 +258,7 @@ def prepare(batch, inputs, *, device_ids, group_id, placement):
         from . import paged, reuse  # noqa: PLC0415
 
         if group_id != 2:
-            raise ValueError("paged attention requires the complete die Group 2")
+            raise ValueError("paged attention requires base Group ID 2")
         if "scan" in inputs:
             plan = paged.fields(batch, inputs, device_ids, cores, memories, _workspace, initialized)
         else:

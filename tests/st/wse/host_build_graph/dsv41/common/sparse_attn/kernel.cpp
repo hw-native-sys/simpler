@@ -59,9 +59,6 @@ static void merge_sparse_attn(
             TSTORE(dest, result);
         }
     }
-    // The last consumed round also makes all root outputs visible to the head owners.
-    pipe_sync();
-    lane.sync();
 }
 
 static void execute(

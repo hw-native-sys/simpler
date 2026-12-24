@@ -26,6 +26,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import 
 from tests.st.wse.host_build_graph.dsv41.cases.common.measurement import collect, grouped_arguments
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_cache_readers, read
 from tests.st.wse.host_build_graph.dsv41.cases.common.resource_audit import Frame
+from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_attention_groups
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload as upload_fixed
 from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import native_span
 from tests.st.wse.host_build_graph.dsv41.common.topology import FA_GROUPS, LI_GROUPS
@@ -82,6 +83,8 @@ def invoke(worker, submit, config, devices, kernels, *, timeout):
     assert issued["worker"] == id(worker) and issued["handle"] == id(run)
     assert waits[-1]["handle"] == id(run) and all(wait["finalized"] for wait in waits)
     assert waits[0]["start_ns"] >= issued["end_ns"]
+    if 134 in kernels:
+        check_attention_groups(work, devices)
     counts = capture_counts(work)
     assert counts["runs"] == counts["next_level"] == 1 and counts["dispatches"] == 4
     assert counts["ordered_devices"] == list(devices)

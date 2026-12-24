@@ -20,7 +20,7 @@ namespace dsv41::paged_layer {
 inline orchestration::Tasks
 tail(orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &ready) {
     auto attn = paged_bindings::attention(root);
-    const auto result = sparse_attn::deploy_paged(graph, attn->value, 0, 0, ready);
+    const auto result = sparse_attn::deploy_paged<true>(graph, attn->value, 0, 0, ready);
     auto input = paged_bindings::wo_input(root);
     auto wo = paged_bindings::wo(root);
     auto mixed = paged_bindings::hc_ffn(root);

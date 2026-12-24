@@ -94,8 +94,8 @@ postprocessing Blocks depends on the actual visible rows.
 One grouped invocation covers all four Devices. Each Device runs 30
 four-PE Scan Blocks followed by 20 four-PE attention Blocks. K138 takes
 the actual K and Post dependencies. K134 requires both the K138 TaskId
-and the completed Query and Window deliveries. Its last Group 2 round
-covers the final output writes before WO reads the sixteen BF16 outputs.
+and the completed Query and Window deliveries. Its single Group 2 round
+publishes the sixteen BF16 outputs before WO reads them.
 WO through FFN accounts for 20 Tasks and 464 Blocks.
 
 K138 enters Group 4 on all 480 PEs before the first remote index read.
@@ -121,8 +121,10 @@ read the first segment for attention. K134 resolves each selected ID
 through its local page prefix, reads one 320-byte physical record and
 writes it to both halves. Empty segments read no IDs or records. A
 remote primary gathers only its own valid ID interval. Groups 0 and 1
-synchronize the active pairs on each Device after Scan retires. Group 2 covers all 320 FA
-PEs, including empty lanes. Mathematical rank order remains 0 through 4.
+synchronize the active pairs on each Device after Scan retires. Each token
+half reduces on its own five Cores in rank order 0 through 4. Local Groups
+8 through 11 each execute 19 rounds. All 320 FA PEs join Group 2 once
+for output publication.
 See [attention storage](../../sparse_attn/tensor-shapes.md#device-storage-and-arithmetic).
 
 K138 uses the current selection length for every tile in its six radix

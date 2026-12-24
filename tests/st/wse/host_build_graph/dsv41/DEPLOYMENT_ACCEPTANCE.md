@@ -87,9 +87,12 @@ records, SRAM offsets, page prefixes, ordered Endpoint tables, stable
 padding, selection headers and the sixteen WO inputs. Its placement
 calculation counts logical payload bytes. Record the measured H2D calls,
 bytes and time separately. Synchronization capture also checks the two
-Device-local Scan groups, each active cache-pair group and all twenty
-full-die attention rounds. Instruction and link traffic require their own
-measurements. Match all participating PEs by task, role and physical
+Device-local Scan groups, each active cache-pair group and the single
+cross-Device K134 publication. Check the exact members of each of the four
+five-Core Groups per Device. Each has 20 PEs and performs 19 reduction rounds.
+The last round is local for standalone attention or shared across all four
+Devices for WO. See [Group placement and recovery](cases/sparse_attn/tensor-shapes.md#device-storage-and-arithmetic).
+Instruction and link traffic require their own measurements. Match all participating PEs by task, role and physical
 Device. Include the two K138 full-die rounds and ordered reuse of local
 Groups 0 and 1. The two independent branches must meet at their real
 consumers. Keep the original explicit K138 to K134 dependency.
