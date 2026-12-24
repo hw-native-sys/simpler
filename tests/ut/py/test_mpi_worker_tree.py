@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from simpler import Worker, WorkerSpec
 from simpler._worker_tree import WorkerPlan
+from simpler.mpi_direct_runtime import _create_rank_worker
 from simpler.mpi_direct_supervisor import run_supervisor
 from simpler.mpi_direct_topology import MpiDirectTopology, load_runtime_manifest_data, mpi_deployment
 from simpler.startup_artifacts import StartupArtifactSpec
@@ -134,12 +135,14 @@ def test_host_grouping_preserves_declaration_order_and_parent():
         comm_profile="sim",
         startup_timeout_s=123,
         session_timeout_s=9,
+        py_control_timeout_s=7.25,
         collect_across_runs=True,
     )
     plan = WorkerPlan.resolve(spec, settings)
     topology = MpiDirectTopology.from_dict(mpi_deployment(plan))
     assert topology.hosts == (root, root, root, peer, peer, peer, peer)
     assert (topology.startup_timeout_s, topology.session_timeout_s) == (123, 9)
+    assert topology.py_control_timeout_s == 7.25
     assert [item.public_worker_id for item in topology.children_of(0)] == [7, 25, 7]
     assert all(
         item.collect_across_runs and item.runtime == "host_build_graph" for item in topology.executors if item.level
@@ -148,6 +151,16 @@ def test_host_grouping_preserves_declaration_order_and_parent():
     assert str(tree) == str(plan.topology)
     assert tree["decode"]["chip"].global_device_rank == 0
     assert tree["local"].workers[0].global_device_rank == 1
+
+
+def test_l4_deployment_passes_control_timeout_to_nested_scheduler():
+    deployment = {"children": [{"num_sub_workers": 1}]}
+    with Worker(level=4, platform="a2a3sim", deployment=deployment, py_control_timeout_s=7.25) as root:
+        assert root._owned_mpi_launch is not None
+        topology = root._owned_mpi_launch.topology
+        (stage,) = topology.children_of(0)
+        with _create_rank_worker(topology, stage) as scheduler:
+            assert scheduler._py_control_timeout_s == 7.25
 
 
 def _site():
@@ -183,6 +196,7 @@ class Prepare:
         assert self.worker._config["runtime"] == "tensormap_and_ringbuffer"
         assert self.worker._config["collect_across_runs"]
         assert self.worker._config["remote_session_timeout_s"] == 10
+        assert self.worker._py_control_timeout_s == 7.25
         node = self.worker.topology
         assert node.worker_id == context.rank
         assert node.level in (3, 4, 5)
@@ -212,6 +226,7 @@ class Prepare:
         heap_ring_size=1 << 20,
         startup_timeout_s=30,
         session_timeout_s=10,
+        py_control_timeout_s=7.25,
         startup_hook=hook,
         startup_artifacts=[artifact],
     )

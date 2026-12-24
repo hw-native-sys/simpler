@@ -44,6 +44,106 @@ def test_executor_rejects_removed_sdma_option(value):
         )
 
 
+def _register_hook_program(context):
+    from simpler.task_interface import ChipCallable
+    from simpler.worker import RemoteCallable
+
+    worker = context.inner_worker
+    kind = context.parameters["kind"]
+    if kind == "chip":
+        worker.register(ChipCallable.build(signature=[], func_name="x", binary=b"x", children=[]))
+    elif kind == "dispatcher":
+        worker.register(RemoteCallable("app:orch"), workers=[0, 1])
+    else:
+        worker.register(lambda args: None)
+        if kind == "sub":
+            worker.register(lambda args: 1)
+
+
+def _prepared_scheduler(kind, **settings):
+    from simpler import Worker, WorkerSpec
+
+    if kind == "chip":
+        stage = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)])
+    elif kind == "sub":
+        stage = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    else:
+        stage = WorkerSpec(4, children=[WorkerSpec(3, children=[WorkerSpec(kind="sub")]) for _ in range(2)])
+    assert stage.level is not None
+    with Worker(WorkerSpec(stage.level + 1, children=[stage]), platform="a2a3sim", transport="mpi", **settings) as root:
+        assert root._owned_mpi_launch is not None
+        tree = root._owned_mpi_launch.topology
+    (spec,) = tree.children_of(0)
+    worker = runtime._create_rank_worker(tree, spec)
+    worker._configure_mpi_direct(tree, 1, Mock(), parent_rank=spec.rank, start_progress=Mock())
+    hook = NodeStartupHook(f"{__name__}:_register_hook_program", {"kind": kind})
+    runtime._prepare_executor(worker, spec, {"startup_hook": hook.to_manifest()}, None)
+    worker._startup_deadline = 10.0
+    native = Mock()
+    worker._worker = native
+    return worker, native
+
+
+@pytest.mark.parametrize(
+    ("kind", "expiry", "prepared", "committed", "aborted", "released"),
+    [
+        ("chip", "payload", [], [], [], []),
+        ("chip", "prepare", [0], [], [0], []),
+        ("chip", "commit", [0, 1], [0], [1], [0]),
+        ("dispatcher", "prepare", [0], [], [0], []),
+        ("dispatcher", "commit", [0, 1], [0], [1], [0]),
+        ("nested", "prepare", [0], [], [0], []),
+        ("nested", "commit", [0, 1], [0], [1], [0]),
+    ],
+)
+def test_hook_registration_obeys_startup_deadline(monkeypatch, kind, expiry, prepared, committed, aborted, released):
+    worker, native = _prepared_scheduler(kind)
+    now = 0.0
+    build = worker._mpi_chip_payload
+
+    def finish(event, result):
+        nonlocal now
+        if event == expiry:
+            now = 10.0
+        return result
+
+    monkeypatch.setattr("simpler.worker._monotonic", lambda: now)
+    monkeypatch.setattr(worker, "_mpi_chip_payload", lambda *args: finish("payload", build(*args)))
+    native.remote_prepare_register.side_effect = lambda *_: finish("prepare", SimpleNamespace(ok=True))
+    native.remote_commit_register.side_effect = lambda *_: finish("commit", SimpleNamespace(ok=True))
+    native.remote_abort_register.return_value = native.remote_unregister.return_value = SimpleNamespace(ok=True)
+    with pytest.raises(TimeoutError, match="startup deadline"):
+        worker._publish_initial_mpi_direct_callables()
+    if kind == "nested":
+        assert native.remote_prepare_register.call_args.args[3][0] == 1
+    for command, slots in (
+        (native.remote_prepare_register, prepared),
+        (native.remote_commit_register, committed),
+        (native.remote_abort_register, aborted),
+        (native.remote_unregister, released),
+    ):
+        assert [call.args[0] for call in command.call_args_list] == slots
+    assert not worker._uncertain_hashids
+
+
+def test_hook_subworker_keeps_mpi_reply_timeout_but_stops_new_registrations(monkeypatch):
+    worker, native = _prepared_scheduler("sub", py_control_timeout_s=7.0)
+    now = 8.0
+
+    def acknowledge(*args, **kwargs):
+        nonlocal now
+        now = 10.0
+        return [SimpleNamespace(ok=True)]
+
+    monkeypatch.setattr("simpler.worker._monotonic", lambda: now)
+    send = native.broadcast_control_all
+    send.side_effect = acknowledge
+    with pytest.raises(TimeoutError, match="startup deadline"):
+        worker._publish_initial_mpi_subworker_callables()
+    send.assert_called_once()
+    assert send.call_args.kwargs["timeout_s"] == 7.0
+
+
 def test_startup_hook_snapshots_nested_parameters():
     devices = [1, 2]
     hook = NodeStartupHook("app:Factory.prepare", {"devices": devices})

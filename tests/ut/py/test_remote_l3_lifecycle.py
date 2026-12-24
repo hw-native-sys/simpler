@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import struct
 import threading
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import cast
@@ -50,6 +51,14 @@ def _manifest(**extra):
     return manifest
 
 
+def _chip_subtree_payload(stage, *, deadline=None):
+    with Worker(WorkerSpec(4, children=[stage]), platform="a2a3sim", transport="mpi") as root:
+        chip = ChipCallable.build(signature=[], func_name="x", binary=b"x", children=[])
+        grant = root._registration_for(root.register(chip))
+        assert grant is not None
+        return grant.program.digest, grant._envelope(root, grant.branches[0], deadline=deadline)
+
+
 @pytest.mark.parametrize("rollback", [False, True])
 def test_subtree_unregister_reports_unconfirmed_cleanup(monkeypatch, rollback):
     stage = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)])
@@ -63,38 +72,178 @@ def test_subtree_unregister_reports_unconfirmed_cleanup(monkeypatch, rollback):
     native.remote_abort_register.return_value = ok
     native.remote_unregister.side_effect = [RuntimeError("chip release failed"), ok]
 
-    with Worker(WorkerSpec(4, children=[stage]), platform="a2a3sim", transport="mpi") as root:
-        handle = root.register(ChipCallable.build(signature=[], func_name="x", binary=b"x", children=[]))
-        grant = root._registration_for(handle)
-        assert grant is not None
-        payload = grant._envelope(grant.branches[0])
+    _, payload = _chip_subtree_payload(stage)
+    prepare, commit, release = _subtree_controls(monkeypatch, worker, payload)
+    assert prepare.args[-2] == 0
+    assert (commit.args[-2] != 0) == rollback
+    assert release.args[-2] != 0
+    assert "chip release failed" in release.args[-1]
+
+
+def _subtree_controls(monkeypatch, worker, payload, *, before_commit=None):
     token = hashlib.sha256(payload).digest()
     registry = wire.RemoteRegistryTarget.WORKER_SUBTREE
     kind = wire.CallableKind.PYTHON_SERIALIZED
+    register = wire.encode_register_callable_command(registry, kind, token, 1, payload)
     reference = wire.encode_digest_callable_command(registry, kind, token)
+    return _registration_controls(monkeypatch, worker, register, reference, before_commit=before_commit)
+
+
+def _registration_controls(monkeypatch, worker, register, reference, *, before_commit=None, **manifest):
     commands = [
-        (
-            wire.ControlName.PREPARE_REGISTER_CALLABLE,
-            wire.encode_register_callable_command(registry, kind, token, 1, payload),
-        ),
+        (wire.ControlName.PREPARE_REGISTER_CALLABLE, register),
         (wire.ControlName.COMMIT_REGISTER_CALLABLE, reference),
         (wire.ControlName.UNREGISTER_CALLABLE, reference),
     ]
 
     def requests():
         for seq, (name, body) in enumerate(commands, 1):
+            if name == wire.ControlName.COMMIT_REGISTER_CALLABLE and before_commit is not None:
+                before_commit()
             frame = struct.pack("<III", name, 1, len(body)) + body
             yield wire.Frame(wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, seq), frame)
         yield wire.Frame(wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 0), b"")
 
     replies = Mock()
     monkeypatch.setattr(remote_l3_session, "_control_reply", replies)
-    remote_l3_session._run_command_loop(Mock(receive_frame=requests().__next__), _manifest(), worker)
-    prepare, commit, release = replies.call_args_list
-    assert prepare.args[-2] == 0
-    assert (commit.args[-2] != 0) == rollback
-    assert release.args[-2] != 0
-    assert "chip release failed" in release.args[-1]
+    remote_l3_session._run_command_loop(Mock(receive_frame=requests().__next__), _manifest(**manifest), worker)
+    return replies.call_args_list
+
+
+@pytest.mark.parametrize(
+    ("expiry", "prepared", "committed", "aborted", "released"),
+    [
+        ("in-transit", [], [], [], []),
+        ("before-commit", [], [], [], []),
+        ("first-prepare", [0], [], [0], []),
+        ("last-prepare", [0, 1], [], [0, 1], []),
+        ("first-commit", [0, 1], [0], [1], [0]),
+        ("dynamic", [0, 1], [0, 1], [], [0, 1]),
+    ],
+)
+def test_mpi_subtree_uses_remaining_budget(monkeypatch, expiry, prepared, committed, aborted, released):
+    stage = WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)])
+    now = 1.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    digest, payload = _chip_subtree_payload(stage, deadline=None if expiry == "dynamic" else 10.0)
+
+    # A delayed PREPARE still has nine seconds in its envelope. The gate's
+    # local deadline also accounts for time spent in transit.
+    now = 1000.0
+    worker = Worker(stage, platform="a2a3sim", transport="mpi")
+    worker._lifecycle = _Lifecycle.READY
+    worker._startup_deadline = 1008.8 if expiry == "in-transit" else 1100.0
+    native = Mock()
+    worker._worker = native
+    ok = SimpleNamespace(ok=True)
+
+    def acknowledge(event):
+        nonlocal now
+        if expiry == "in-transit" and event == "before-commit":
+            now = 1008.9
+        elif event == expiry:
+            now = 1009.0
+        elif expiry == "dynamic":
+            now = 1200.0
+        return ok
+
+    native.remote_prepare_register.side_effect = lambda slot, *_: acknowledge(
+        "first-prepare" if not slot else "last-prepare"
+    )
+    native.remote_commit_register.side_effect = lambda *_: acknowledge("first-commit")
+    native.remote_abort_register.return_value = native.remote_unregister.return_value = ok
+    prepare, commit, release = _subtree_controls(
+        monkeypatch, worker, payload, before_commit=lambda: acknowledge("before-commit")
+    )
+    assert prepare.args[-2] == release.args[-2] == 0
+    if expiry == "dynamic":
+        assert commit.args[-2] == 0
+    else:
+        assert commit.args[-2] != 0 and "startup deadline" in commit.args[-1]
+    for command, slots in (
+        (native.remote_prepare_register, prepared),
+        (native.remote_commit_register, committed),
+        (native.remote_abort_register, aborted),
+        (native.remote_unregister, released),
+    ):
+        assert [(call.args[0], call.args[-1]) for call in command.call_args_list] == [(slot, digest) for slot in slots]
+
+
+@pytest.mark.parametrize("startup", [True, False])
+def test_inner_chip_checks_deadline_between_l2_targets(monkeypatch, startup):
+    now = 9.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    parent = Worker(level=4, platform="a2a3sim", deployment={"children": [{"device_ids": [0, 1]}]})
+    chip = ChipCallable.build(signature=[], func_name="x", binary=b"x", children=[])
+    digest = parent.register(chip).digest
+    payload = parent._mpi_chip_payload(parent._mpi_direct_worker_specs[0], digest)
+    registry = wire.RemoteRegistryTarget.INNER_L3_WORKER
+    kind = wire.CallableKind.CHIP_CALLABLE
+    register = wire.encode_register_callable_command(registry, kind, digest, 1, payload, startup=startup)
+    reference = wire.encode_digest_callable_command(registry, kind, digest)
+    worker = Worker(level=3, platform="a2a3sim", device_ids=[0, 1], l2_transport="mpi")
+    worker._startup_deadline = 10.0
+    worker._lifecycle = _Lifecycle.READY
+    native = Mock()
+    worker._worker = native
+    ok = SimpleNamespace(ok=True)
+
+    def acknowledge(*args):
+        nonlocal now
+        now = 11.0
+        return ok
+
+    native.remote_prepare_register.side_effect = acknowledge
+    native.remote_commit_register.return_value = native.remote_abort_register.return_value = ok
+    native.remote_unregister.return_value = ok
+    prepare, commit, release = _registration_controls(
+        monkeypatch, worker, register, reference, runtime="tensormap_and_ringbuffer"
+    )
+    assert prepare.args[-2] == release.args[-2] == 0
+    if startup:
+        assert commit.args[-2] != 0 and "startup deadline" in commit.args[-1]
+        native.remote_prepare_register.assert_called_once()
+        native.remote_commit_register.assert_not_called()
+        native.remote_abort_register.assert_called_once_with(0, "REMOTE_CHIP_WORKER", "CHIP_CALLABLE", digest)
+        native.remote_unregister.assert_not_called()
+    else:
+        assert commit.args[-2] == 0
+        assert native.remote_commit_register.call_count == native.remote_unregister.call_count == 2
+    assert not worker._identity_registry
+
+
+@pytest.mark.parametrize("startup", [True, False])
+def test_inner_python_commit_after_startup_deadline(monkeypatch, startup):
+    worker = Worker(level=3, platform="a2a3sim", num_sub_workers=1)
+    worker._startup_deadline = 10.0
+    worker._lifecycle = _Lifecycle.READY
+    native = Mock()
+    worker._worker = native
+    native.broadcast_control_all.return_value = [SimpleNamespace(ok=True)]
+    payload = _pack_py_callable_payload(lambda: None)
+    digest = hashid_to_digest(compute_callable_hashid(build_python_serialized_descriptor(payload)))
+    registry = wire.RemoteRegistryTarget.INNER_L3_WORKER
+    kind = wire.CallableKind.PYTHON_SERIALIZED
+    register = wire.encode_register_callable_command(registry, kind, digest, 1, payload, startup=startup)
+    reference = wire.encode_digest_callable_command(registry, kind, digest)
+    now = 9.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+
+    def expire():
+        nonlocal now
+        now = 11.0
+
+    prepare, commit, release = _registration_controls(
+        monkeypatch, worker, register, reference, before_commit=expire, mpi_nested_python_subworkers=True
+    )
+    assert prepare.args[-2] == release.args[-2] == 0
+    if startup:
+        assert commit.args[-2] != 0 and "startup deadline" in commit.args[-1]
+        native.broadcast_control_all.assert_not_called()
+    else:
+        assert commit.args[-2] == 0
+        assert native.broadcast_control_all.call_count == 2
+    assert not worker._identity_registry
 
 
 @pytest.mark.parametrize("duplicate_committed", [False, True])

@@ -986,6 +986,25 @@ class TestLevel2Lifecycle:
         monkeypatch.setattr(rb_mod, "RuntimeBuilder", _FakeBuilder)
         return Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
 
+    def test_l2_stops_preloading_when_first_upload_exhausts_deadline(self, monkeypatch):
+        clock = _install_manual_worker_clock(monkeypatch)
+        with self._make_l2(monkeypatch) as worker:
+            chip = worker_mod._ChipWorker()
+            uploads = []
+
+            def upload(cid, _target):
+                uploads.append(cid)
+                clock.now = worker._startup_deadline
+
+            monkeypatch.setattr(chip, "register_callable", upload)
+            monkeypatch.setattr(worker_mod, "_ChipWorker", lambda: chip)
+            worker.register(chip_callable("first"))
+            worker.register(chip_callable("second"))
+            with pytest.raises(TimeoutError, match="register callable.*deadline"):
+                worker.init()
+            assert len(uploads) == 1
+            assert chip.finalized
+
     def test_l2_init_then_close_does_not_hang(self, monkeypatch):
         w = self._make_l2(monkeypatch)
         with _hard_timeout(_TEST_WALL_BUDGET_S):

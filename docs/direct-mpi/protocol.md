@@ -107,6 +107,16 @@ the L2 leaf.
 
 ## HELLO Payload
 
+Before the HELLO exchange, a Worker-managed job bounds each rank's startup
+time at the admission gate. The application sends its monotonic
+`startup_deadline` to the same-host supervisor in `joined`. The supervisor
+subtracts the time it received each rank's `ready` from the earlier of the
+application and supervisor deadlines. It sends the resulting nonnegative
+duration as `startup_budget_s` in `initialize_l2`. The rank adds this duration
+to the local time it **sent** `ready` and shortens its deadline if necessary.
+This charges the outbound delay conservatively and avoids comparing clocks
+across hosts.
+
 An executor sends `HELLO` on the lifecycle tag after reading its
 startup manifest, installing its initial registries and preparing its
 child routes. The manifest travels separately.
@@ -653,9 +663,18 @@ Rules:
   `CHIP_CALLABLE` follows the existing prepare/register path for chip workers.
   A successful inner registration never makes the hashid valid for parent TASK
   frames.
+  For `CHIP_CALLABLE` and `PYTHON_SERIALIZED`, the PREPARE payload starts with
+  a one-byte startup flag followed by the original callable bytes. The flag
+  is outside the callable descriptor and digest. A value of 1 tells the L3
+  to enforce its admission deadline when forwarding to L2 or SubWorkers,
+  even after the L3 has announced READY. A value of 0 selects dynamic
+  registration. Other values are invalid.
 - `WORKER_SUBTREE` forwards a registration to selected descendants of
   the receiving scheduler. Its version 1 payload carries a fresh token,
-  paths relative to that scheduler and the program to install. Prepare
+  paths relative to that scheduler, the program to install and the remaining
+  startup time in seconds (`None` for dynamic registration). The receiver
+  measures that interval from prepare receipt and caps it at its local
+  startup deadline, so transport and queueing cannot extend startup. Prepare
   checks `sha256(payload)` against `callable_hash_digest` and stages the
   envelope. Commit installs the program recursively and records the handle
   under the envelope digest. A parent can then pass that digest as a

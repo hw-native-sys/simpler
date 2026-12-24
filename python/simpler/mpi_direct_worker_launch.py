@@ -166,8 +166,9 @@ class _WorkerMpiLaunch:
             if deployment is None
             else dict(deployment)
         )
-        if "startup_timeout_s" in config:
-            deployment["startup_timeout_s"] = config["startup_timeout_s"]
+        for name in ("startup_timeout_s", "py_control_timeout_s"):
+            if name in config:
+                deployment[name] = config[name]
         if "remote_session_timeout_s" in config:
             deployment["session_timeout_s"] = config["remote_session_timeout_s"]
         self.topology = MpiDirectTopology.from_dict(deployment)
@@ -314,7 +315,8 @@ class _WorkerMpiLaunch:
                 self._failure.start()
             control.settimeout(remaining)
             self._admission_started = True
-            _gate_send(control, {"state": "joined"})
+            # Only the local supervisor shares the application's monotonic clock.
+            _gate_send(control, {"state": "joined", "startup_deadline": deadline})
             self._progress = _SchedulerProgress(
                 mpi, self._world, self.hub, self.topology, failure=self._failure, external_controller=True
             )
@@ -339,7 +341,10 @@ class _WorkerMpiLaunch:
             failures = ["MPI Worker startup did not complete"] if progress is None else []
             self._reporter.finish(failures)
         if progress is not None and proc.wait(timeout=max(0.001, deadline - time.monotonic())) != 0:
-            raise RuntimeError(f"MPI Worker supervisor exited with status {proc.returncode}")
+            raise RuntimeError(
+                f"MPI Worker supervisor exited with status {proc.returncode}. "
+                "Check the rank cleanup reports and restart the application before starting another MPI Worker."
+            )
 
     @property
     def supervisor_exited(self) -> bool:

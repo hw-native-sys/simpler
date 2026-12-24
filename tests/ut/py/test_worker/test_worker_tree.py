@@ -17,6 +17,7 @@ from unittest.mock import Mock
 
 import pytest
 from simpler import Worker, WorkerSpec
+from simpler._scoped_registration import Registration
 from simpler.startup_preparation import NodeStartupHook
 
 from ._harness import TEST_WALL_BUDGET_S, hard_timeout, requires_sim_binaries
@@ -58,6 +59,93 @@ def test_mailbox_tree_has_one_lifecycle(level, tmp_path):
     for pid in pids:
         with pytest.raises(ChildProcessError):
             os.waitpid(pid, os.WNOHANG)
+
+
+@pytest.mark.parametrize(
+    ("transport", "batch"),
+    [
+        pytest.param("mailbox", True, id="within-batch"),
+        pytest.param("mailbox", False, id="between-programs"),
+        pytest.param("mpi", True, id="mpi-within-batch", marks=pytest.mark.direct_mpi),
+    ],
+)
+def test_startup_deadline_stops_new_registrations_but_allows_rollback(monkeypatch, require_mpi, transport, batch):
+    if transport == "mpi":
+        require_mpi(native=True, default_mpich=True)
+    targets = [WorkerSpec(kind="sub") for _ in range(2 if batch else 1)]
+    spec = WorkerSpec(3, children=targets)
+    control = Registration._control
+    installs = []
+    waits = []
+    releases = []
+    offset = 0.0
+
+    def expire_after_first(self, worker, slot, token, *, install, **kwargs):
+        nonlocal offset
+        result = control(self, worker, slot, token, install=install, **kwargs)
+        if install:
+            installs.append(slot)
+            waits.append(kwargs["timeout_s"])
+            offset = 120.0
+        else:
+            releases.append(slot)
+        return result
+
+    with Worker(spec, platform="a2a3sim", transport=transport, startup_timeout_s=60, py_control_timeout_s=90) as worker:
+        worker.register(lambda args: 1, kind="sub")
+        if not batch:
+            worker.register(lambda args: 2, kind="sub")
+        monkeypatch.setattr(Registration, "_control", expire_after_first)
+        monkeypatch.setattr("simpler.worker._monotonic", lambda: time.monotonic() + offset)
+        with pytest.raises(TimeoutError, match="register callable.*deadline"):
+            worker.init()
+        assert len(installs) == 1
+        if transport == "mpi":
+            assert waits == [90]
+        else:
+            assert 0 < waits[0] <= 60
+        if batch:
+            assert releases == installs
+        assert not worker._has_live_resources()
+
+
+@pytest.mark.parametrize("startup", [True, False], ids=["startup", "dynamic"])
+def test_mailbox_subtree_registration_uses_parent_budget(monkeypatch, tmp_path, startup):
+    stage = WorkerSpec(3, children=[WorkerSpec(kind="sub"), WorkerSpec(kind="sub")])
+    spec = WorkerSpec(4, children=[stage])
+    actions = tmp_path / "child-controls"
+    loans = []
+    offset = 0.0
+    control = Registration._control
+
+    def observe(self, worker, slot, token, *, install, **kwargs):
+        nonlocal offset
+        if token is not None:
+            loans.append((install, token))
+        result = control(self, worker, slot, token, install=install, **kwargs)
+        if token is None:
+            with actions.open("a") as log:
+                print(install, slot, self.program.digest.hex(), file=log)
+            if install:
+                offset = 120.0
+        return result
+
+    monkeypatch.setattr(Registration, "_control", observe)
+    monkeypatch.setattr("simpler.worker._monotonic", lambda: time.monotonic() + offset)
+    with hard_timeout(TEST_WALL_BUDGET_S), Worker(spec, transport="mailbox", startup_timeout_s=60) as worker:
+        if not startup:
+            worker.init()
+        handle = worker.register(lambda args: None, kind="sub", level=2)
+        if startup:
+            with pytest.raises(RuntimeError, match="register callable.*deadline"):
+                worker.init()
+        else:
+            worker.unregister(handle)
+    assert loans == [(True, loans[0][1]), (False, loans[0][1])]
+    controls = actions.read_text().splitlines()
+    digest = controls[0].split()[-1]
+    targets = [0] if startup else [0, 1]
+    assert controls == [f"{install} {slot} {digest}" for install in (True, False) for slot in targets]
 
 
 def test_nested_deadline_reaps_the_ready_sibling(monkeypatch):
@@ -198,6 +286,10 @@ def test_sim_device_starts_alone_and_nested(level):
         ({"transport": "mailbox", "mpi_python_executable": sys.executable}, "require MPI"),
         ({"transport": "mailbox", "startup_hook": NodeStartupHook("test:setup")}, "require MPI"),
         ({"startup_timeout_s": float("nan")}, "startup_timeout_s"),
+        ({"py_control_timeout_s": float("nan")}, "py_control_timeout_s"),
+        ({"py_control_timeout_s": float("inf")}, "py_control_timeout_s"),
+        ({"py_control_timeout_s": -1}, "py_control_timeout_s"),
+        ({"py_control_timeout_s": 0}, "py_control_timeout_s"),
         ({"session_timeout_s": float("inf")}, "session_timeout_s"),
         ({"session_timeout_s": 0}, "session_timeout_s"),
     ],
@@ -244,3 +336,33 @@ def test_auto_respects_the_standalone_transport_policy(options, device, mpi):
     with Worker(WorkerSpec(3, children=[target]), **options) as worker:
         assert worker._use_default_l3_mpi is (sys.platform == "linux" and mpi)
         assert worker._owned_mpi_launch is None
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, (120, 1)),
+        ({"health_timeout_s": 0.5}, (0.5, 0.25)),
+        ({"health_timeout_s": 10, "heartbeat_interval_s": 0.25}, (10, 0.25)),
+    ],
+)
+def test_mpi_tree_uses_independent_health_timeout(options, expected):
+    spec = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(spec, transport="mpi", session_timeout_s=120, **options) as worker:
+        topology = worker._owned_mpi_launch.topology
+        assert topology.session_timeout_s == 120
+        assert (topology.effective_health_timeout_s, topology.heartbeat_interval_s) == expected
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"health_timeout_s": -1},
+        {"heartbeat_interval_s": True},
+        {"heartbeat_interval_s": float("nan")},
+        {"health_timeout_s": 1, "heartbeat_interval_s": 1},
+    ],
+)
+def test_reject_invalid_health_settings_before_launch(options):
+    with pytest.raises(ValueError, match="health_timeout_s|heartbeat_interval_s"):
+        Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")]), transport="mpi", **options)

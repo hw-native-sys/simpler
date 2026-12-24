@@ -1064,7 +1064,7 @@ def test_standalone_startup_timeout_drains_ready_rank(external_controller, monke
     def monotonic():
         nonlocal expired
         now = time.monotonic()
-        if ready_received and not expired:
+        if ready_received:
             expired = True
             return now + topology.startup_timeout_s
         return now
@@ -1104,6 +1104,14 @@ def test_standalone_startup_timeout_drains_ready_rank(external_controller, monke
 @pytest.mark.parametrize("outcome", ["committed", "uncommitted", "partial_admission"])
 def test_external_controller_gate_admits_l2_only_after_join_confirmation(outcome, monkeypatch):
     topology = MpiDirectTopology.from_dict(_topology_dict())
+    # Rank clocks differ from the application's. READY spends 0.1s in transit,
+    # and the join and admission reply consume another 0.4s.
+    origin = time.monotonic()
+    rank_now = origin + 1000
+    supervisor_now = origin + 0.1
+    monkeypatch.setattr(runtime_mod, "time", SimpleNamespace(monotonic=lambda: rank_now))
+    monkeypatch.setattr(supervisor_mod, "time", SimpleNamespace(monotonic=lambda: supervisor_now))
+    deadlines = {}
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(topology.world_size)
@@ -1131,20 +1139,23 @@ def test_external_controller_gate_admits_l2_only_after_join_confirmation(outcome
                 join_entered[rank].set()
 
             try:
-                _pre_mpi_gate("127.0.0.1", port, "token", rank, 3.0, join=join)
+                deadlines[rank] = _pre_mpi_gate("127.0.0.1", port, "token", rank, 30.0, join=join)
             except (OSError, RuntimeError):
                 rejected.append(rank)
             else:
                 admitted.append(rank)
 
         def launch() -> None:
+            nonlocal rank_now, supervisor_now
             with application:
                 assert protocol_mod._gate_recv(application, time.monotonic() + 3.0)["state"] == "prepared"
                 _gate_send(application, {"mpi_port": "join-port"})
                 assert all(entered.wait(2.0) for entered in join_entered[1:])
                 assert not admitted
                 if outcome != "uncommitted":
-                    _gate_send(application, {"state": "joined"})
+                    rank_now = origin + 1000.5
+                    supervisor_now = origin + 0.5
+                    _gate_send(application, {"state": "joined", "startup_deadline": origin + 10})
 
         threads = [threading.Thread(target=enter, args=(rank,)) for rank in range(1, topology.world_size)]
         threads.append(threading.Thread(target=launch))
@@ -1160,6 +1171,8 @@ def test_external_controller_gate_admits_l2_only_after_join_confirmation(outcome
         assert ports == {1: "join-port", 2: "join-port"}
         assert sorted(admitted) == {"committed": [1, 2], "uncommitted": [], "partial_admission": [1]}[outcome]
         assert sorted(rejected + admitted) == [1, 2]
+        for rank in admitted:
+            assert deadlines[rank] == pytest.approx(origin + 1009.9, abs=1e-6)
 
 
 def test_worker_registers_external_targets_without_starting_mpi(monkeypatch):
@@ -1671,6 +1684,27 @@ def test_worker_waits_for_supervisor_cleanup_after_admitting_devices(admitted, p
             assert 0 < timeout <= launch.topology.session_timeout_s
     else:
         assert timeout is None
+
+
+def test_worker_supervisor_failure_after_disconnect_requires_restart(monkeypatch):
+    monkeypatch.setattr(worker_launch_mod, "_restart_required", False)
+    monkeypatch.setattr(worker_launch_mod, "_retained_progress", [])
+    monkeypatch.setattr(worker_launch_mod.sys, "platform", "linux")
+    launch = worker_launch_mod._WorkerMpiLaunch({"device_ids": [0]}, "127.0.0.1")
+    launch.hub = Mock(all_routes_shutdown=True, terminal_error=None)
+    launch._progress = Mock(draining_failure=False)
+    launch._world = Mock()
+    launch._intercomm = Mock()
+    launch._control = Mock()
+    launch._reporter = Mock()
+    launch._proc = Mock(returncode=1)
+    launch._proc.wait.return_value = launch._proc.poll.return_value = 1
+
+    with pytest.raises(RuntimeError, match="supervisor exited with status 1.*restart the application"):
+        launch.close(startup_abort=False)
+    launch._intercomm.Disconnect.assert_called_once()
+    with pytest.raises(RuntimeError, match="restart the application"):
+        worker_launch_mod._check_mpi_launch()
 
 
 def test_worker_close_retries_wait_for_supervisor_exit():

@@ -360,6 +360,7 @@ def build_l3_mpi_topology(
 def mpi_deployment(plan: WorkerPlan) -> dict[str, Any]:
     """Assign host-grouped ranks while keeping each parent's native and public child IDs."""
     root, settings = plan.topology, plan.settings
+    health_timeout = settings.get("health_timeout_s") or settings["session_timeout_s"]
     platform = settings["platform"]
     groups: dict[str, list[tuple[WorkerTopology, WorkerTopology, dict[str, Any]]]] = {root.host: []}
 
@@ -405,7 +406,9 @@ def mpi_deployment(plan: WorkerPlan) -> dict[str, Any]:
         "collect_across_runs": settings["collect_across_runs"],
         "startup_timeout_s": settings["startup_timeout_s"],
         "session_timeout_s": settings["session_timeout_s"],
-        "heartbeat_interval_s": min(1.0, settings["session_timeout_s"] / 2),
+        "py_control_timeout_s": settings.get("py_control_timeout_s"),
+        "health_timeout_s": settings.get("health_timeout_s"),
+        "heartbeat_interval_s": settings.get("heartbeat_interval_s", min(1.0, health_timeout / 2)),
         "executor_ranks": [
             {**record, "rank": ranks[node], "parent_rank": ranks[parent]} for parent, node, record in ordered
         ],
@@ -569,6 +572,7 @@ class MpiDirectTopology:
     max_pending_frame_bytes: int
     launcher_args: tuple[str, ...]
     health_timeout_s: float | None = None
+    py_control_timeout_s: float | None = None
     controller_level: int = 4
     controller_platform: str = ""
     controller_runtime: str = "tensormap_and_ringbuffer"
@@ -680,6 +684,11 @@ class MpiDirectTopology:
             executors=executors,
             startup_timeout_s=_positive_finite(data.get("startup_timeout_s", 60.0), "startup_timeout_s"),
             session_timeout_s=_positive_finite(data.get("session_timeout_s", 30.0), "session_timeout_s"),
+            py_control_timeout_s=(
+                None
+                if data.get("py_control_timeout_s") is None
+                else _positive_finite(data["py_control_timeout_s"], "py_control_timeout_s")
+            ),
             heartbeat_interval_s=_positive_finite(data.get("heartbeat_interval_s", 1.0), "heartbeat_interval_s"),
             max_pending_frame_bytes=int(data.get("max_pending_frame_bytes", 64 * 1024 * 1024)),
             launcher_args=tuple(str(arg) for arg in data.get("launcher_args", ())),

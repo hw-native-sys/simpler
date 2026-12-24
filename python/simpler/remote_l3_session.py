@@ -127,6 +127,7 @@ from .remote_l3_protocol import (
     ImportBufferRequest,
     ImportBufferResult,
     ReadyState,
+    RegisterCallableCommand,
     RemoteAddressSpace,
     RemoteRegistryTarget,
     RemoteTaskArgsWire,
@@ -305,8 +306,7 @@ def _format_remote_error(prefix: str, exc: BaseException) -> str:
     return encoded[:MAX_ERROR_BYTES].decode("utf-8", errors="ignore")
 
 
-def _validate_python_import_command(command_payload: bytes) -> tuple[bytes, str, Callable[..., Any]]:
-    command = decode_register_callable_command(command_payload)
+def _validate_python_import_command(command: RegisterCallableCommand) -> tuple[str, Callable[..., Any]]:
     if command.callable_kind != CallableKind.PYTHON_IMPORT:
         raise ValueError("PYTHON_IMPORT is the required remote callable kind")
     if command.payload_version != 1:
@@ -316,11 +316,10 @@ def _validate_python_import_command(command_payload: bytes) -> tuple[bytes, str,
     rebuilt = hashid_to_digest(compute_callable_hashid(build_python_import_descriptor(module, qualname)))
     if rebuilt != command.digest:
         raise ValueError("PYTHON_IMPORT callable hashid does not match canonical descriptor")
-    return command.digest, target, _load_import_target(target)
+    return target, _load_import_target(target)
 
 
-def _prepare_inner_chip_callable(command_payload: bytes, manifest: dict[str, Any]) -> tuple[bytes, ChipCallable]:
-    command = decode_register_callable_command(command_payload)
+def _prepare_inner_chip_callable(command: RegisterCallableCommand, manifest: dict[str, Any]) -> ChipCallable:
     if command.callable_kind != CallableKind.CHIP_CALLABLE:
         raise ValueError("CHIP_CALLABLE command expected")
     if command.payload_version != 1:
@@ -339,12 +338,10 @@ def _prepare_inner_chip_callable(command_payload: bytes, manifest: dict[str, Any
     rebuilt_digest = hashid_to_digest(compute_callable_hashid(rebuilt_descriptor))
     if rebuilt_digest != command.digest:
         raise ValueError("CHIP_CALLABLE callable hashid does not match canonical descriptor")
-    return command.digest, callable_obj
+    return callable_obj
 
 
-def _prepare_register_callable(
-    command_payload: bytes, manifest: dict[str, Any]
-) -> tuple[bytes, CallableKind, RemoteRegistryTarget, Any]:
+def _prepare_register_callable(command_payload: bytes, manifest: dict[str, Any]) -> tuple[RegisterCallableCommand, Any]:
     command = decode_register_callable_command(command_payload)
     if command.target_registry == RemoteRegistryTarget.WORKER_SUBTREE:
         if (
@@ -355,7 +352,7 @@ def _prepare_register_callable(
             raise ValueError("WORKER_SUBTREE requires a scheduler Worker, PYTHON_SERIALIZED and payload version 1")
         if hashlib.sha256(command.payload).digest() != command.digest:
             raise ValueError("WORKER_SUBTREE registration envelope digest mismatch")
-        return command.digest, command.callable_kind, command.target_registry, command.payload
+        return command, command.payload
     if command.callable_kind == CallableKind.PYTHON_SERIALIZED:
         if not manifest.get("mpi_nested_python_subworkers"):
             raise ValueError("PYTHON_SERIALIZED is not negotiated")
@@ -364,27 +361,27 @@ def _prepare_register_callable(
         descriptor = build_python_serialized_descriptor(command.payload)
         if hashid_to_digest(compute_callable_hashid(descriptor)) != command.digest:
             raise ValueError("PYTHON_SERIALIZED callable hashid does not match canonical descriptor")
-        return command.digest, command.callable_kind, command.target_registry, command.payload
+        return command, command.payload
     if command.target_registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER:
         if command.callable_kind != CallableKind.PYTHON_IMPORT:
             raise ValueError("REMOTE_TASK_DISPATCHER only accepts PYTHON_IMPORT in protocol v1")
-        digest, _target, target_callable = _validate_python_import_command(command_payload)
+        _target, target_callable = _validate_python_import_command(command)
         validate_child_orchestration(target_callable)
-        return digest, command.callable_kind, command.target_registry, target_callable
+        return command, target_callable
     if command.target_registry == RemoteRegistryTarget.INNER_L3_WORKER:
         if int(manifest.get("remote_worker_level", 3)) != 3:
             raise ValueError("INNER_L3_WORKER requires an L3 session")
         if command.callable_kind == CallableKind.PYTHON_IMPORT:
-            digest, target, _target_callable = _validate_python_import_command(command_payload)
-            return digest, command.callable_kind, command.target_registry, target
+            target, _target_callable = _validate_python_import_command(command)
+            return command, target
         if command.callable_kind == CallableKind.CHIP_CALLABLE:
-            digest, callable_obj = _prepare_inner_chip_callable(command_payload, manifest)
-            return digest, command.callable_kind, command.target_registry, callable_obj
+            callable_obj = _prepare_inner_chip_callable(command, manifest)
+            return command, callable_obj
     if command.target_registry == RemoteRegistryTarget.REMOTE_CHIP_WORKER:
         if int(manifest.get("remote_worker_level", 3)) != 2:
             raise ValueError("REMOTE_CHIP_WORKER requires an L2 session")
-        digest, callable_obj = _prepare_inner_chip_callable(command_payload, manifest)
-        return digest, command.callable_kind, command.target_registry, callable_obj
+        callable_obj = _prepare_inner_chip_callable(command, manifest)
+        return command, callable_obj
     raise ValueError("unsupported remote callable target/kind combination")
 
 
@@ -481,7 +478,8 @@ def _install_manifest_dispatcher_registry(manifest: dict[str, Any]) -> dict[byte
         if not isinstance(entry, dict):
             raise ValueError("remote_task_dispatcher manifest entries must be objects")
         command_payload = _manifest_dispatcher_register_command(entry)
-        digest, kind, registry, target = _prepare_register_callable(command_payload, manifest)
+        registration, target = _prepare_register_callable(command_payload, manifest)
+        digest, kind, registry = registration.digest, registration.callable_kind, registration.target_registry
         if registry != RemoteRegistryTarget.REMOTE_TASK_DISPATCHER or kind != CallableKind.PYTHON_IMPORT:
             raise ValueError("remote_task_dispatcher manifest entry decoded to the wrong registry")
         if digest in installed:
@@ -509,7 +507,8 @@ def _install_manifest_inner_registry(
             if not isinstance(entry, dict):
                 raise ValueError("inner_l3_worker manifest entries must be objects")
             command_payload = _manifest_inner_register_command(entry)
-            digest, kind, registry, target = _prepare_register_callable(command_payload, manifest)
+            registration, target = _prepare_register_callable(command_payload, manifest)
+            digest, kind, registry = registration.digest, registration.callable_kind, registration.target_registry
             if registry != RemoteRegistryTarget.INNER_L3_WORKER:
                 raise ValueError("inner_l3_worker manifest entry decoded to the wrong registry")
             if digest in seen_digests:
@@ -1303,7 +1302,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             label += f" device={manifest['device_ids'][0]}"
     dispatch_registry: dict[bytes, Callable[..., Any]] = dict(manifest_dispatch_registry or {})
     prepared_dispatcher: dict[bytes, Callable[..., Any]] = {}
-    prepared_inner: dict[tuple[RemoteRegistryTarget, CallableKind, bytes], Any] = {}
+    prepared_inner: dict[tuple[RemoteRegistryTarget, CallableKind, bytes], tuple[Any, float, float | None]] = {}
     manifest_registry = (
         RemoteRegistryTarget.REMOTE_CHIP_WORKER if inner_worker.level == 2 else RemoteRegistryTarget.INNER_L3_WORKER
     )
@@ -1760,11 +1759,20 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             conn, manifest, header.sequence, control.control_name, control.control_version, result
                         )
                     elif control.control_name == ControlName.PREPARE_REGISTER_CALLABLE:
-                        digest, kind, registry, target = _prepare_register_callable(control.command_bytes, manifest)
+                        received_at = time.monotonic()
+                        registration, target = _prepare_register_callable(control.command_bytes, manifest)
+                        digest, kind, registry = (
+                            registration.digest,
+                            registration.callable_kind,
+                            registration.target_registry,
+                        )
                         if registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER:
                             prepared_dispatcher[digest] = target
                         else:
-                            prepared_inner[(registry, kind, digest)] = target
+                            # A READY child can still be publishing its parent's startup hook.
+                            deadline = inner_worker._startup_deadline if registration.startup else None  # noqa: SLF001
+                            prepared_inner[(registry, kind, digest)] = target, received_at, deadline
+                        del registration
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
@@ -1780,20 +1788,20 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             key = (registry, kind, digest)
                             if key not in prepared_inner:
                                 raise KeyError("COMMIT_REGISTER_CALLABLE inner digest was not prepared")
-                            target = prepared_inner[key]
+                            target, received_at, deadline = prepared_inner[key]
                             if registry == RemoteRegistryTarget.WORKER_SUBTREE:
-                                handle = inner_worker._install_subtree(digest, target)  # noqa: SLF001
+                                handle = inner_worker._install_subtree(digest, target, received_at=received_at)  # noqa: SLF001
                             elif kind == CallableKind.PYTHON_IMPORT:
                                 handle = inner_worker._register_child_python_import(target, digest=digest)  # noqa: SLF001
                             elif kind == CallableKind.PYTHON_SERIALIZED and manifest.get(
                                 "mpi_nested_python_subworkers"
                             ):
-                                handle = inner_worker._register_child_mpi_python(target, digest)  # noqa: SLF001
+                                handle = inner_worker._register_child_mpi_python(target, digest, deadline=deadline)  # noqa: SLF001
                             elif kind == CallableKind.CHIP_CALLABLE:
                                 handle = (
                                     inner_worker.register(target)
                                     if inner_worker.level == 2
-                                    else inner_worker._register_child_chip(target, digest=digest)  # noqa: SLF001
+                                    else inner_worker._register_child_chip(target, digest=digest, deadline=deadline)  # noqa: SLF001
                                 )
                             else:
                                 raise ValueError("COMMIT_REGISTER_CALLABLE unsupported inner callable kind")

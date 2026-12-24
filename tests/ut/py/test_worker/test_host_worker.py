@@ -3106,7 +3106,8 @@ class TestLifecycle:
 
             observed = {}
 
-            def fake_post_start_register(target):
+            def fake_post_start_register(target, *, deadline):
+                assert deadline is None
                 observed["target"] = target
                 observed["state"] = hw._lifecycle
                 observed["hierarchical_started"] = hw._hierarchical_started
@@ -3389,7 +3390,8 @@ class TestLifecycle:
         callable_obj = ChipCallable.build(signature=[], func_name="x", binary=b"\x00", children=[])
         observed = {}
 
-        def fake_post_init_register(target, digest, *, is_new):
+        def fake_post_init_register(target, digest, *, is_new, deadline):
+            assert deadline is None
             observed["target"] = target
             observed["digest"] = digest
             observed["is_new"] = is_new
@@ -3412,7 +3414,8 @@ class TestLifecycle:
         digest = _build_callable_registration(hw, callable_obj).digest
         observed = {}
 
-        def fake_post_init_register(target, digest, *, is_new):
+        def fake_post_init_register(target, digest, *, is_new, deadline):
+            assert deadline is None
             observed["target"] = target
             observed["digest"] = digest
             observed["is_new"] = is_new
