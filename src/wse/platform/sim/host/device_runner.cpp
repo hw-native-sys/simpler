@@ -234,6 +234,43 @@ wse_memory_copy(bool write, const void *address, uint64_t bytes) {
     asm volatile("" : : "r"(write), "r"(address), "r"(bytes) : "memory");
 }
 
+// The collector uses this successful drain as independent evidence of the
+// work expected from the calendar, including dispatches with no kernel.
+extern "C" __attribute__((visibility("default"), noinline)) void wse_memory_dispatch(
+    uint64_t start, uint64_t completed, uint64_t kernels, uint64_t copies, uint64_t aliases, uint64_t pushes,
+    uint64_t requests, uint64_t bytes
+) {
+    asm volatile(""
+                 :
+                 : "r"(start), "r"(completed), "r"(kernels), "r"(copies), "r"(aliases), "r"(pushes), "r"(requests),
+                   "r"(bytes)
+                 : "memory");
+}
+
+static void record_dispatch(const WseGraphDescriptor &graph, uint64_t start) {
+    const auto *nodes = reinterpret_cast<const WseNodePlan *>(graph.nodes_address);
+    const auto *base = reinterpret_cast<const std::byte *>(&graph);
+    uint64_t kernels = 0, copies = 0, aliases = 0, pushes = 0, requests = 0, bytes = 0;
+    for (uint64_t i = 0; i < graph.graph.task_count; ++i) {
+        const auto &node = nodes[i];
+        if (node.entry) {
+            const auto *blocks = reinterpret_cast<const WseBlockPlan *>(base + node.block_plans_offset);
+            for (uint32_t b = 0; b < node.block_plan_count; ++b)
+                kernels += blocks[b].thread_num;
+        } else if (node.comm_index) {
+            const auto &plan = graph.communication(node);
+            if (plan.kind == WseCommKind::LOCAL_COPY) ++copies;
+            else if (plan.kind == WseCommKind::ALIAS) ++aliases;
+            else {
+                ++pushes;
+                requests += plan.transfer.rows;
+                bytes += plan.transfer.rows * plan.transfer.row_bytes;
+            }
+        }
+    }
+    wse_memory_dispatch(start, graph.expected_tasks, kernels, copies, aliases, pushes, requests, bytes);
+}
+
 struct DeviceRunner::ActiveRun {
     std::vector<WseSyncWord> words;
     wse::DmaTrace dma_trace;
@@ -620,18 +657,20 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     if (completed_tasks_(active_run_->state) != active_run_->expected)
         return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL, true);
     const auto &config = active.prepared->config;
+    const auto *descriptor = reinterpret_cast<const WseGraphDescriptor *>(
+        active.prepared->runtime->dev.scheduler_bootstrap.worker_context_base
+    );
+    const auto pe_start_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(active_run_->started.time_since_epoch()).count();
+    if (descriptor->comm_count && std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
+        record_dispatch(*descriptor, pe_start_ns);
     if (config.output_prefix[0]) {
-        const auto pe_start_ns =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(active_run_->started.time_since_epoch()).count();
         std::error_code error;
         std::filesystem::create_directories(config.output_prefix, error);
         if (error) {
             LOG_ERROR("WSE cannot create diagnostic directory %s: %s", config.output_prefix, error.message().c_str());
             return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
         }
-        const auto *descriptor = reinterpret_cast<const WseGraphDescriptor *>(
-            active.prepared->runtime->dev.scheduler_bootstrap.worker_context_base
-        );
         const auto sync_word_count = active_run_->words.size();
         const auto *sync_words = active_run_->words.data();
         if (!write_calendar(config.output_prefix, *descriptor, pe_start_ns, sync_words, sync_word_count))

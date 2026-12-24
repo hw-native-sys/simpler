@@ -10,6 +10,7 @@
 
 import json
 from collections import defaultdict
+from itertools import chain
 
 from .memory_events import add_recorded_memory
 
@@ -315,14 +316,14 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
     tasks = {task["task_id"]: task for task in capture["tasks"]}
     task_names = task_names or {}
     records, level, version = _select_records(capture, max_level)
-    origin = min((row["monotonic_ns"] for row in capture["pe_records"]), default=0)
+    dma_records = capture.get("dma_records", [])
+    origin = min((row["monotonic_ns"] for row in chain(capture["pe_records"], dma_records)), default=0)
     ends = _execution_ends(records)
     skipped = {(r["task_id"], r["block_idx"]) for r in records if r["kind"] == "BLOCK_SKIPPED"}
     flows = _dependency_flows(records, tasks, version)
     spans = _scheduler_spans(records, tasks) if version == 2 and level >= 2 else {}
 
     levels = {_event_level(row["kind"]) for row in records} | {1}
-    dma_records = capture.get("dma_records", [])
     dma_lanes = {r["core_id"]: _HOST_TID + 1 + len(_PROCESSES) * cores * pes + r["core_id"] for r in dma_records}
     receivers = {
         r["core_id"]: _HOST_TID + 1 + len(_PROCESSES) * cores * pes + cores + r["core_id"]

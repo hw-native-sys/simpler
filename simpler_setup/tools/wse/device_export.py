@@ -9,6 +9,7 @@
 """Export the Device and dispatch timelines of one local L3 Worker."""
 
 import json
+from bisect import bisect_right
 from collections import defaultdict
 from html import escape
 
@@ -147,7 +148,7 @@ def _report_path(directory, name):
     return path
 
 
-def _compact_dispatch(stream, invocations, trace):
+def _compact_dispatch(stream, invocations, trace, copies, receipts):
     activity = []
     origin = trace["metadata"]["timeline_origin_ns"]
     for event in trace["traceEvents"]:
@@ -162,7 +163,9 @@ def _compact_dispatch(stream, invocations, trace):
         if len(hits) != 1:
             raise ValueError("scheduler interval did not match exactly one captured PE invocation")
         activity.append(choices.pop(hits[0]))
-    view = {**stream, "activity": activity, "kernel_scope_count": len(activity)}
+    view = {**stream, "activity": activity, "kernel_scope_count": len(activity), "managed_dispatches": receipts}
+    for row in receipts:
+        activity.extend(copies.pop(row["pe_start_ns"], ()))
     # Host, DMA and Runtime aggregates can span dispatches. The complete Device view owns them.
     enriched = {**trace, "metadata": trace["metadata"].copy(), "traceEvents": [e.copy() for e in trace["traceEvents"]]}
     return whole_run.add_to_trace(enriched, view, memory=stream["memory_capture"], sync=stream["sync_capture"])
@@ -171,26 +174,40 @@ def _compact_dispatch(stream, invocations, trace):
 def _chip_parts(stream, dispatches, capture, chip_level, labels):
     device = stream["device_id"]
     compact = "activity" in stream
-    invocations = defaultdict(list)
+    receipts = {r["pe_start_ns"]: r for r in stream.get("managed_dispatches", ())}
+    starts = sorted(receipts)
+    invocations, copies = defaultdict(list), defaultdict(list)
     for row in stream.get("activity", []):
-        if "task" in row:
+        if row.get("local_copy"):
+            index = bisect_right(starts, row["begin"]) - 1
+            if index < 0 or row["end"] > receipts[starts[index]]["end_ns"]:
+                raise ValueError("local copy outside a managed dispatch")
+            copies[starts[index]].append(row)
+        elif "task" in row:
             invocations[tuple(row[k] for k in ("task", "block", "core", "pe"))].append(row)
     pending = {i for i, row in enumerate(stream.get("accesses", [])) if row["actor"] != "host"}
     seen_scopes = set()
+    seen_starts = set()
     for folder, identity in dispatches:
         trace = build_trace(folder, None, chip_level)
         trace["metadata"].update(device_id=device, dispatch_identity=identity)
         if stream["sync_capture"]:
             append_barrier_events(trace, folder, stream, folders=[folder])
+        start = trace["metadata"]["pe_start_ns"]
+        if start in seen_starts:
+            raise ValueError("duplicate chip dispatch")
+        seen_starts.add(start)
         if compact:
-            enriched = _compact_dispatch(stream, invocations, trace)
+            enriched = _compact_dispatch(
+                stream, invocations, trace, copies, [receipts[start]] if start in receipts else []
+            )
         else:
             view = _dispatch_capture(capture, trace, device, competing_words=stream["sync_write_words"])
             for row in view["accesses"]:
                 if row["source_index"] not in pending:
                     raise ValueError("Device access matched multiple dispatches")
                 pending.remove(row["source_index"])
-            for row in view["kernel_scopes"]:
+            for row in (*view["kernel_scopes"], *view["local_copies"]):
                 key = row["core_id"], row["pe_id"], row["begin_ns"]
                 if key in seen_scopes:
                     raise ValueError("PE invocation matched multiple dispatches")
@@ -200,7 +217,8 @@ def _chip_parts(stream, dispatches, capture, chip_level, labels):
         memory_capture._write_json(folder / "merged_swimlane.json", enriched)
         keys = {k: identity[k] for k in ("chip_rank", "local_capture_index", "run_id")}
         yield device, keys, trace
-    if pending or any(invocations.values()) or (not compact and len(seen_scopes) != len(stream["kernel_scopes"])):
+    expected = len(stream.get("kernel_scopes", ())) + len(stream.get("local_copies", ()))
+    if receipts.keys() - seen_starts or copies or pending or any(invocations.values()) or len(seen_scopes) != expected:
         raise ValueError(f"Device {device}: observations without a matching chip dispatch")
 
 
@@ -253,7 +271,10 @@ def export_devices(directory, capture, *, memory, sync, chip_level):
         scopes = stream["kernel_scope_count"] if compact else len(stream["kernel_scopes"])
         host_copies = any(r["actor"] == "host" for r in stream.get("accesses", ()))
         observed = (
-            compact or host_copies or bool(stream.get("runtime_accesses")) or (not chip_level and (scopes or sync))
+            compact
+            or host_copies
+            or bool(stream.get("runtime_accesses"))
+            or (not chip_level and (scopes or sync or stream.get("managed_dispatches")))
         )
         native = (
             build_trace(

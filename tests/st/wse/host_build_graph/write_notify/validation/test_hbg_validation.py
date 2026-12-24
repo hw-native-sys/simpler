@@ -56,6 +56,12 @@ class Case(IntEnum):
     GM_GRANTED = 27
     THROUGH_PEER = 28
     INDEPENDENT_PEER = 29
+    MANUAL_WRITE = 30
+    INTERLEAVED = 31
+    INTERSECTING = 32
+    MANUAL_FORWARD = 33
+    MANUAL_PARTIAL = 34
+    MANUAL_UNORDERED = 35
 
 
 def _program(st_platform, capacity=2048, counter_pool=2048):
@@ -136,15 +142,25 @@ def test_managed_gm_boundary(st_platform, st_device_ids):
         guard = bytearray([0xAB]) * 4096
         worker.copy_to(src, data)
         worker.copy_to(gm + 8192, data[2048:])
-        for case in (Case.GM_UNWRITTEN, Case.GM_PARTIAL, Case.GM_READ_ONLY, Case.GM_FORWARD, Case.GM_GRANTED):
+        for case in (
+            Case.GM_UNWRITTEN,
+            Case.GM_PARTIAL,
+            Case.GM_READ_ONLY,
+            Case.MANUAL_WRITE,
+            Case.GM_FORWARD,
+            Case.GM_GRANTED,
+            Case.MANUAL_PARTIAL,
+            Case.MANUAL_UNORDERED,
+            Case.MANUAL_FORWARD,
+        ):
             worker.copy_to(dst, guard)
             args = TaskArgs()
             args.add_tensor(src.tensor((4096,), DataType.UINT8), TensorArgType.INPUT)
             args.add_tensor(dst.tensor((4096,), DataType.UINT8), TensorArgType.OUTPUT_EXISTING)
             args.add_scalar(int(case))
-            if case in (Case.GM_FORWARD, Case.GM_GRANTED):
+            if case in (Case.GM_FORWARD, Case.GM_GRANTED, Case.MANUAL_FORWARD):
                 worker.submit(handle, args).wait(timeout=60)
-                expected = data[:2048] * 2 if case == Case.GM_FORWARD else data[2048:] + guard[2048:]
+                expected = data[2048:] + guard[2048:] if case == Case.GM_GRANTED else data[:2048] * 2
             else:
                 with pytest.raises(RunPreparationRefused):
                     worker.submit(handle, args).wait(timeout=60)
@@ -228,6 +244,8 @@ def test_hbg_storage_and_communication(st_platform, st_device_ids, tmp_path):
             Case.BAD_METHOD,
             Case.BAD_POOL,
             Case.READ_ONLY_DESTINATION,
+            Case.MANUAL_WRITE,
+            Case.INTERSECTING,
             Case.OUTSIDE_BOUNDARY,
             Case.PARTIAL_OUTPUT_READ,
             Case.HIDDEN_READER,
@@ -293,12 +311,18 @@ def test_hbg_storage_and_communication(st_platform, st_device_ids, tmp_path):
         assert reader["task"] in calendar["waits"][second["task"]]
         assert publish["counter"] != first["counter"]
 
-        check_pitched(execute(Case.PITCHED), source, guard)
+        check_pitched(execute, source, guard)
         memory.free_local((src, dst))
 
 
-def check_pitched(observation, source, guard):
-    result, calendar, roots = observation
+def check_pitched(execute, source, guard):
+    result, _, _ = execute(Case.INTERLEAVED)
+    expected = source[:2048] + guard[2048:]
+    for offset in (0, 256):
+        expected[offset + 128 : offset + 256] = source[offset : offset + 128]
+    assert result == expected
+
+    result, calendar, roots = execute(Case.PITCHED)
     assert not roots
     (transfer,) = calendar["transfers"]
     assert (transfer["src_core"], transfer["dst_core"], transfer["pe"]) == (0, 36, 2)

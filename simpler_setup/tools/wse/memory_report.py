@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 from html import escape
+from itertools import chain
 from pathlib import Path
 from urllib.parse import quote
 
@@ -44,7 +45,8 @@ def _window_grid(windows: dict[str, int]) -> str:
 
 
 def _select_replay(report, capture, selection):
-    if not any(all(scope[k] == v for k, v in selection.items()) for scope in capture["kernel_scopes"]):
+    scopes = chain(capture["kernel_scopes"], capture.get("local_copies", ()))
+    if not any(all(scope[k] == v for k, v in selection.items()) for scope in scopes):
         raise ValueError("no captured PE invocation matches the replay selection")
     task, core, pe = (selection.get(k) for k in ("task_id", "core_id", "pe_id"))
 

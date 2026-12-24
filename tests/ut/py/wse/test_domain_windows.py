@@ -12,6 +12,7 @@ import json
 
 import pytest
 
+from simpler_setup.tools.wse import memory_capture
 from simpler_setup.tools.wse.memory_capture import _access_locality, _Windows
 
 
@@ -37,7 +38,7 @@ def test_domain_windows_keep_device_core_and_sync_word_identity():
         windows.add(dict(owner=7, base=6000, bytes=128, core_id=2, source_device_id=3))
 
 
-def test_dma_decodes_pull_and_push_but_rejects_third_party_transfers():
+def test_dma_decodes_pull_and_push_but_rejects_third_party_transfers(tmp_path):
     windows = _Windows()
     windows.add(dict(owner=7, base=1000, bytes=128, core_id=2))
     windows.add(dict(owner=7, base=2000, bytes=128, core_id=6, source_device_id=3))
@@ -64,6 +65,53 @@ def test_dma_decodes_pull_and_push_but_rejects_third_party_transfers():
     assert list(windows.dma(push, "remote", 0)) == [remote]
     with pytest.raises(ValueError, match="DMA destination"):
         list(windows.dma({**row, "src": 1000, "dst": 2000, "issuer_core_id": 0}, "all", 0))
+
+    # A copy has a task ID but no kernel interval. Its drain count is independent of the footer.
+    header = dict(kind="capture", version=2, capture_id="a" * 32, mode="all", tile_detail="semantic")
+    window = dict(kind="window", owner=7, base=1000, bytes=128, core_id=2)
+    copy = dict(row, kind="local_copy", task_id=3, block_idx=0, end_ns=6)
+    copy.update(src=1000, dst=1004, rows=2, src_stride_bytes=8, dst_stride_bytes=8)
+    drain = dict(
+        kind="dispatch",
+        pe_start_ns=4,
+        end_ns=7,
+        completed=1,
+        kernels=0,
+        copies=1,
+        aliases=0,
+        pushes=0,
+        requests=0,
+        bytes=0,
+    )
+    close = dict(kind="close", owner=7)
+    footer = dict(kind="end", pe_records=0, host_records=0, tile_records=0, local_copy_records=1, dispatch_records=1)
+    source = tmp_path / "capture"
+    source.mkdir()
+    (source / memory_capture.RAW).write_text("\n".join(map(json.dumps, [header, window, copy, drain, close, footer])))
+    view = json.loads(memory_capture.convert(source, projected=frozenset({3})).read_bytes())
+    read, write = view["accesses"]
+    assert read["ranges"] == [[0, 4], [8, 4]] and write["ranges"] == [[4, 4], [12, 4]]
+    assert all(r["actor"] == "pe" and r["measured_bytes"] == 8 for r in (read, write))
+    footer["local_copy_records"] = 0
+    with pytest.raises(ValueError, match="local copy coverage"):
+        memory_capture.resolve_records(map(json.dumps, [header, window, drain, close, footer]), summary=True)
+
+
+def test_mixed_summary_matches_both_managed_and_kernel_dma():
+    # One scheduled transfer and one kernel transfer have the same issuer and payload.
+    drain = dict(pe_start_ns=1, end_ns=20, completed=2, kernels=1, copies=0, aliases=0, pushes=1, requests=1, bytes=64)
+    managed, collective = (7, 6, 0, 1, 64), (12, 6, 0, 2, 64)
+
+    def check(*raw):
+        memory_capture._check_dispatches([drain], [3], [], list(raw), memory=True, summarize=True)
+        memory_capture._check_dispatches([drain], [3], [], [managed, collective], memory=True)
+
+    check(collective, managed)
+    for remaining in (managed, collective):
+        with pytest.raises(ValueError, match="DMA"):
+            check(remaining)
+    with pytest.raises(ValueError, match="DMA"):
+        check(managed, (12, 6, 0, 3, 64))
 
 
 def test_dma_report_requires_the_measured_remote_device_and_core():

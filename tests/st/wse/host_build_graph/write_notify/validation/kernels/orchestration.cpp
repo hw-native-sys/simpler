@@ -41,7 +41,13 @@ enum class Case : uint32_t {
     GmForward,
     GmGranted,
     ThroughPeer,
-    IndependentPeer
+    IndependentPeer,
+    ManualWrite,
+    Interleaved,
+    Intersecting,
+    ManualForward,
+    ManualPartial,
+    ManualUnordered
 };
 using View = simpler::hbg::Tensor;
 
@@ -85,15 +91,29 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const auto left = dst.view(full, zero);
     auto y = rt_wse_tensor(0, TensorCreateInfo(full, 1, DataType::UINT8));
     if (rt_is_fatal()) return;
-    if (mode >= Case::GmUnwritten && mode <= Case::GmGranted) {
-        auto compute = [](const View &input, const View &output) {
+    if ((mode >= Case::GmUnwritten && mode <= Case::GmGranted) || mode == Case::ManualWrite ||
+        mode >= Case::ManualForward) {
+        auto compute = [](const View &input, const View &output, const TaskId *after = nullptr) {
             CoreTaskArgs op;
             op.add_input(input);
             op.add_output(output);
-            rt_submit_wse_task(0, op, {.placement = {{0}}});
+            if (after) op.set_dependencies(after, 1);
+            return rt_submit_wse_task(0, op, {.placement = {{0}}}).task_id();
         };
-        if (mode == Case::GmReadOnly) {
-            compute(first, src.view(full, full));
+        if (mode >= Case::ManualForward) {
+            const auto &extent = mode == Case::ManualPartial ? half : full;
+            const auto writer = compute(src.view(extent, zero), dst.view(extent, zero));
+            compute(
+                dst.view(full, zero, true), dst.view(full, full), mode == Case::ManualUnordered ? nullptr : &writer
+            );
+            return;
+        }
+        if (mode == Case::GmReadOnly || mode == Case::ManualWrite) {
+            auto target = simpler::hbg::make_tensor_external(
+                reinterpret_cast<void *>(src.buffer.addr + src.start_offset + 2048), full, 1, DataType::UINT8,
+                mode == Case::ManualWrite
+            );
+            compute(first, target);
             return;
         }
         if (mode == Case::GmGranted) {
@@ -190,6 +210,14 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         return;
     }
     copy(first, y);
+    if (mode == Case::Interleaved || mode == Case::Intersecting) {
+        const uint32_t size[]{384}, offset[]{mode == Case::Interleaved ? 128u : 127u};
+        copy(
+            y.view(size, zero), y.view(size, offset), {.rows = 2, .row_bytes = 128, .src_pitch = 256, .dst_pitch = 256}
+        );
+        if (!rt_is_fatal()) copy(y, left);
+        return;
+    }
     if (mode == Case::Alias) {
         copy(y, y);
         copy(y, left);

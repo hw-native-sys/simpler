@@ -9,8 +9,10 @@
 """Resolve WSE Tile transfers and executed memory operands against the live Worker windows."""
 
 import argparse
+import hashlib
 import json
 import os
+import struct
 import subprocess
 import tempfile
 import uuid
@@ -46,7 +48,7 @@ def dispatch_files(directory, name):
 
 def local_chip_records(directory, capture_id):
     prefix = f"chip_swimlane_records.{capture_id}."
-    return sorted(p for p in directory.glob("chip_swimlane_records.*.json") if p.name.startswith(prefix))
+    return sorted(capture_files(directory, f"{prefix}*.json"))
 
 
 def _uint(row, key):
@@ -219,8 +221,9 @@ class _Windows:
         }
 
     def dma(self, row, mode, home_domain):
-        """Decode completed DMA payload using its two physical windows and row geometry."""
+        """Resolve physical source and destination footprints at a completed transfer boundary."""
         self.check_live(row)
+        local = row.get("kind") == "local_copy"
         rows, width, core = (_uint(row, k) for k in ("rows", "row_bytes", "issuer_core_id"))
         if not rows or not width:
             raise ValueError("empty DMA transfer")
@@ -232,7 +235,10 @@ class _Windows:
                 "source_device_id" in location or location["core_id"] != core
             )
             local_core = location["memory"] == "local" and not remote_core
-            if op == "read":
+            if local:
+                if not local_core or (rows > 1 and stride < width):
+                    raise ValueError("invalid local copy window or pitch")
+            elif op == "read":
                 home_gm = home_domain is not None and _window_id(location) == ("global", home_domain)
                 if not (local_core or remote_core or home_gm):
                     raise ValueError("DMA source must be application SRAM or home GM")
@@ -249,12 +255,16 @@ class _Windows:
             )
             yield {
                 **location,
-                "actor": "dma",
-                "instruction": "DMA",
+                "actor": "pe" if local else "dma",
+                "instruction": "LOCAL_COPY" if local else "DMA",
                 "op": op,
                 "issuer_core_id": core,
                 "pe_id": _uint(row, "pe_id"),
-                "request_id": _uint(row, "request_id"),
+                **(
+                    {key: _uint(row, key) for key in ("task_id", "block_idx", "end_ns")}
+                    if local
+                    else {"request_id": _uint(row, "request_id")}
+                ),
                 "monotonic_ns": _uint(row, "monotonic_ns"),
                 "rows": rows,
                 "row_bytes": width,
@@ -457,6 +467,11 @@ class _KernelRecords:
         self.active = {}
         self.tiles = {}
         self.scopes = []
+        self.local_copies = []
+        self.dispatches = []
+        # Only managed submissions emit a drain record. Keep timestamps to
+        # exclude preceding ordinary submissions without retaining PE operands.
+        self.kernel_starts, self.copy_intervals, self.dma_completions = [], [], []
         self.accesses = []
         self.sync_accesses = []
         self.pe_records = 0
@@ -526,7 +541,44 @@ class _KernelRecords:
         else:
             raise ValueError(f"unexpected {kind} on {lane}")
 
+    def local_copy(self, row):
+        lane = _uint(row, "issuer_core_id"), _uint(row, "pe_id")
+        task, block = _uint(row, "task_id"), _uint(row, "block_idx")
+        begin, end = _uint(row, "monotonic_ns"), _uint(row, "end_ns")
+        if lane in self.active or block or end < begin:
+            raise ValueError("invalid local copy interval")
+        self.copy_intervals.append((begin, end))
+        scope = dict(task_id=task, block_idx=block, core_id=lane[0], pe_id=lane[1], begin_ns=begin, end_ns=end)
+        if self.activity is not None:
+            self.activity.begin(lane, scope, local_copy=True)
+        for operand in self.windows.dma(row, self.mode, self.home_domain):
+            self.record_access(operand)
+        if self.activity is not None:
+            self.activity.end(lane, end)
+        self.unseen_tasks.discard(task)
+        if self.keep(task):
+            self.local_copies.append(scope)
+
+    def drain(self, row):
+        if self.active:
+            raise ValueError("dispatch completed with an open kernel scope")
+        if not self.selected:
+            _check_dispatches(
+                [row],
+                self.kernel_starts,
+                self.copy_intervals,
+                self.dma_completions,
+                memory=self.mode is not None,
+                summarize=self.summary or bool(self.projected),
+                last=self.dispatches[-1]["end_ns"] if self.dispatches else 0,
+            )
+        self.dispatches.append(row)
+        self.kernel_starts.clear()
+        self.copy_intervals.clear()
+        self.dma_completions.clear()
+
     def begin_scope(self, lane, row, stamp):
+        self.kernel_starts.append(stamp)
         if lane in self.active or lane[0] not in self.windows.cores:
             raise ValueError(f"unexpected kernel begin on {lane}")
         self.active[lane] = {
@@ -744,11 +796,60 @@ def resolve_records(lines, expected_id=None, *, summary=False):
     return document
 
 
+def _dma_digest(requests):
+    """Fingerprint sorted (completion time, Core, PE, request ID, bytes) records."""
+    digest = hashlib.sha256()
+    for request in requests:
+        digest.update(struct.pack("<5Q", *request))
+    return digest.hexdigest()
+
+
+def _check_dispatches(dispatches, kernels, copies, completions, *, memory, last=0, summarize=False):
+    """Check the same drained work against raw observations or the chip timeline."""
+    kernels.sort()
+    copies.sort()
+    completions.sort()
+    matched = 0
+    for row in dispatches:
+        start, end = _uint(row, "pe_start_ns"), _uint(row, "end_ns")
+        if start < last or end < start:
+            raise ValueError("invalid managed dispatch interval")
+        last = end
+        count, pushes = _uint(row, "kernels"), _uint(row, "pushes")
+        transfers = _uint(row, "copies") + _uint(row, "aliases") + pushes
+        if not transfers or transfers + bool(count) > _uint(row, "completed"):
+            raise ValueError("incomplete managed dispatch")
+        if bisect_right(kernels, end) - bisect_left(kernels, start) != count:
+            raise ValueError("missing or unexpected kernel scopes for managed dispatch")
+        if not memory:
+            continue
+        local = copies[bisect_left(copies, (start,)) : bisect_left(copies, (end + 1,))]
+        if len(local) != row["copies"] or any(stop > end for _, stop in local):
+            raise ValueError("incomplete local copy coverage")
+        matched += len(local)
+        # Mixed kernels may submit their own DMA. Pure transfers have an exact budget.
+        requests = completions[bisect_left(completions, (start,)) : bisect_left(completions, (end + 1,))]
+        observed = len(requests), sum(request[-1] for request in requests)
+        expected = _uint(row, "requests"), _uint(row, "bytes")
+        if (
+            min(expected) < pushes
+            or any(a < b for a, b in zip(observed, expected))
+            or (not count and observed != expected)
+        ):
+            raise ValueError("incomplete DMA evidence for managed dispatch")
+        if summarize:
+            row["dma_digest"] = _dma_digest(requests)
+        elif "dma_digest" in row and row["dma_digest"] != _dma_digest(requests):
+            raise ValueError(f"raw DMA requests differ from chip completions for dispatch {start}")
+    if matched != len(copies):
+        raise ValueError("local copy outside a managed dispatch")
+
+
 def _decode_stream(lines, expected_id, summary, projected, activity=None):  # noqa: PLR0912
     windows = _Windows()
     header = None
     counts = None
-    dma_records = 0
+    dma_records = copy_records = 0
     for number, line in enumerate(lines, 1):
         try:
             row = json.loads(line)
@@ -798,11 +899,20 @@ def _decode_stream(lines, expected_id, summary, projected, activity=None):  # no
                 kernel.record_access(windows.resolve(row))
             elif kind == "runtime":
                 runtime.accept(row, windows, activity)
+            elif kind == "local_copy":
+                if not memory:
+                    raise ValueError("local copy record with memory collection disabled")
+                kernel.local_copy(row)
+                copy_records += 1
+            elif kind == "dispatch":
+                kernel.drain(row)
             elif kind == "dma":
                 if tasks or projected:
                     raise ValueError("cannot attribute DMA completion to selected tasks")
                 for operation in windows.dma(row, header["mode"], header.get("gm_domain_id")):
                     kernel.record_access(operation)
+                identity = (_uint(row, key) for key in ("monotonic_ns", "issuer_core_id", "pe_id", "request_id"))
+                kernel.dma_completions.append((*identity, row["rows"] * row["row_bytes"]))
                 dma_records += 1
             elif kind == "close":
                 windows.check_live(row)
@@ -810,7 +920,13 @@ def _decode_stream(lines, expected_id, summary, projected, activity=None):  # no
                     raise ValueError("unfinished kernel scopes on Worker close")
                 windows.closed = True
             elif kind == "end":
+                if kernel.copy_intervals and not tasks:
+                    raise ValueError("local copy without a managed dispatch")
                 raw = {"pe": kernel.pe_records, "host": kernel.access_counts["host"], "tile": kernel.tile_records}
+                if copy_records or "local_copy_records" in row:
+                    raw["local_copy"] = copy_records
+                if kernel.dispatches or "dispatch_records" in row:
+                    raw["dispatch"] = len(kernel.dispatches)
                 if dma_records or "dma_records" in row:
                     raw["dma"] = dma_records
                 if "runtime_records" in row or any("runtime_bytes" in region for region in windows.history):
@@ -845,6 +961,7 @@ def _decoded_documents(kernel, runtime, header, raw, counts):
         "sync_capture": header.get("sync_capture", False),
         **({"selected_tasks": sorted(tasks)} if tasks else {}),
         "raw_record_counts": raw,
+        **({"managed_dispatches": kernel.dispatches} if kernel.dispatches else {}),
         "remote_bytes": kernel.remote_bytes if memory else None,
         "version": header["version"],
         "mode": header["mode"],
@@ -865,6 +982,9 @@ def _decoded_documents(kernel, runtime, header, raw, counts):
         "sync_count": kernel.sync_count if header.get("sync_capture") else None,
         **({"observed_selected_tasks": sorted(tasks - kernel.unseen_tasks)} if tasks else {}),
     }
+    if kernel.dispatches and not tasks:
+        # A mixed dispatch's calendar omits DMA issued inside its kernels.
+        totals["dispatches_verified"] = not memory or not any(r["kernels"] for r in kernel.dispatches)
     if runtime.enabled and "runtime" in raw:
         totals["runtime_bytes"] = runtime.traffic
     if kernel.summary:
@@ -877,6 +997,7 @@ def _decoded_documents(kernel, runtime, header, raw, counts):
         **common,
         "accesses": kernel.accesses,
         "kernel_scopes": kernel.scopes,
+        **({"local_copies": kernel.local_copies} if kernel.local_copies else {}),
         **({"empty_pto_calls": kernel.empty_calls} if kernel.empty_calls else {}),
         **(
             {"sync_accesses": sorted(kernel.sync_accesses, key=lambda r: r["monotonic_ns"])}
@@ -971,7 +1092,6 @@ def convert(directory, *, summary=False, projected=frozenset(), output_dir=None,
         raise ValueError("workload did not finish successfully; raw records are available for diagnosis only")
     receipt = directory / RUN
     run = json.loads(receipt.read_bytes()) if receipt.is_file() else None
-    expected_id = run["capture_id"] if run is not None else None
     if projected and output_dir is None:
         source = directory.resolve()
         suffix = f"task-{next(iter(projected))}" if len(projected) == 1 else "tasks"
@@ -982,6 +1102,17 @@ def convert(directory, *, summary=False, projected=frozenset(), output_dir=None,
         if output_dir.exists() or output_dir.is_symlink():
             raise ValueError(f"task projection output already exists: {output_dir}; choose a fresh --output-dir")
     paths = _raw_streams(directory)
+    capture, full = _decode_files(directory, paths, run, summary, projected, activity_factory)
+    if projected:
+        _publish_summary(directory / SUMMARY, full, paths)
+        return _write_view(directory, output_dir, capture)
+    if summary:
+        return _publish_summary(directory / SUMMARY, capture, paths)
+    return _write_json(directory / RESOLVED, capture)
+
+
+def _decode_files(directory, paths, run, summary, projected, activity_factory):
+    expected_id = run["capture_id"] if run is not None else None
     if run is not None:
         _check_envelopes(paths, run)
     documents, totals = [], []
@@ -993,14 +1124,7 @@ def convert(directory, *, summary=False, projected=frozenset(), output_dir=None,
         if full is not None:
             totals.append(full)
     multi = paths[0].name != RAW
-    capture = _assemble(directory, documents, multi)
-    if projected:
-        full = _assemble(directory, totals, multi)
-        _publish_summary(directory / SUMMARY, full, paths)
-        return _write_view(directory, output_dir, capture)
-    if summary:
-        return _publish_summary(directory / SUMMARY, capture, paths)
-    return _write_json(directory / RESOLVED, capture)
+    return _assemble(directory, documents, multi), _assemble(directory, totals, multi) if projected else None
 
 
 def _publish_summary(path, document, sources):
@@ -1024,8 +1148,11 @@ def _publish_summary(path, document, sources):
             if isinstance(cached, dict):
                 streams = cached.get("devices", [cached])
                 if isinstance(streams, list) and all(isinstance(device, dict) for device in streams):
-                    for device in streams:
+                    for device, fresh in zip(streams, document.get("devices", [document])):
                         device.pop("activity", None)
+                        # Raw decoding cannot repeat the cached chip comparison.
+                        if device.get("dispatches_verified") and fresh.get("dispatches_verified") is False:
+                            device["dispatches_verified"] = False
                     if cached == document:
                         return path
         return _write_json(path, document)
@@ -1056,7 +1183,9 @@ def _assemble(directory, devices, multi):
     tasks = set(capture.get("projected_tasks", ())) or selected_tasks(capture)
     if tasks:
         if "kernel_scopes" in first:
-            observed = {s["task_id"] for d in devices for s in d["kernel_scopes"]}
+            observed = {
+                s["task_id"] for d in devices for key in ("kernel_scopes", "local_copies") for s in d.get(key, ())
+            }
         else:
             observed = {task for d in devices for task in d["observed_selected_tasks"]}
         if missing := tasks - observed:

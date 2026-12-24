@@ -50,12 +50,10 @@ inline void validate_comm_row(
         if (!tensor_span(tensor, base, bytes) || start != base || t.row_bytes > bytes ||
             (t.rows > 1 && stride > (bytes - t.row_bytes) / (t.rows - 1)))
             throw std::invalid_argument("WSE communication exceeds its Tensor view");
-        const auto extent = (t.rows - 1) * stride + t.row_bytes;
-        check(owner, start, extent);
-        return extent;
+        check(owner, start, (t.rows - 1) * stride + t.row_bytes);
     };
-    const auto read = span(core, tensors[0], t.src, t.src_stride_bytes);
-    const auto written = span(plan.dst_core, tensors[1], t.dst, t.dst_stride_bytes);
+    span(core, tensors[0], t.src, t.src_stride_bytes);
+    span(plan.dst_core, tensors[1], t.dst, t.dst_stride_bytes);
     if (plan.kind == WseCommKind::WRITE_WITH_NOTIFY) {
         if (plan.dst_core == core) throw std::invalid_argument("WSE WriteWithNotify requires distinct Cores");
         check(plan.dst_core, t.notify_address, sizeof(uint32_t));
@@ -67,7 +65,8 @@ inline void validate_comm_row(
     if (plan.kind == WseCommKind::ALIAS) {
         if (t.dst != t.src || (t.rows > 1 && t.src_stride_bytes != t.dst_stride_bytes))
             throw std::invalid_argument("WSE alias requires identical source and destination");
-    } else if (plan.kind != WseCommKind::LOCAL_COPY || (t.src < t.dst + written && t.dst < t.src + read)) {
+    } else if (plan.kind != WseCommKind::LOCAL_COPY || (t.rows > 1 && t.src_stride_bytes < t.row_bytes) ||
+               local_copy_overlaps(t.src, t.dst, t)) {
         throw std::invalid_argument("WSE local copy requires disjoint source and destination");
     }
 }

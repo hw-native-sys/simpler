@@ -226,8 +226,21 @@ The graph keeps the source live through destination visibility.
 
 For managed graphs, the Host checks the declared access direction of both
 SRAM and GM arguments. A task can read an `OUT` argument only after earlier
-tasks have written all the bytes it reads. Independent GM views created
+tasks have written all the bytes it reads. For a manual view, the submitted
+dependencies must already order the read after those writes. The Host
+checks that path without adding an edge. Independent GM views created
 with `rt_global_tensor` still require a valid mapping and access grant.
+Manual ordering does not grant permission to overwrite an `IN` argument.
+For pitched local copies, each source row must be disjoint from every
+destination row. The unused gaps can overlap.
+
+Memory capture records the issuing PE, interval and occupied rows of a
+`LOCAL_COPY` as one read and one write. An alias moves no bytes. Remote
+transfers use the existing DMA engine records. After a successful drain,
+the runtime reports the expected kernel invocations, local copies and DMA
+payload for the dispatch. This lets a transfer-only graph export without
+inventing a kernel interval. Both detailed and summary exports check each
+dispatch separately. Missing expected observations fail coverage.
 
 An unrolled repeat into the same destination slice may set
 `WseCommSpec::previous_round` to the previous transfer's `task_id()`.
@@ -610,6 +623,12 @@ the default `--decode events`. The summary discards individual events after
 validation and writes `memory_summary.json`. With `--tile-detail operands`, the
 summary tracks the disjoint address ranges of each active Tile. Repeated accesses
 to the same range add to the measured byte count without growing that range set.
+In a mixed dispatch, the calendar counts scheduled DMA and kernels may issue
+additional requests. A raw summary leaves `dispatches_verified` false for
+these dispatches. With chip recording enabled, automatic export compares
+each dispatch's DMA completions by issuing Core, PE, request ID, completion
+time and byte count before publishing a verified summary.
+
 The summary splits application traffic into `measured_bytes` by actor and
 `logical_tile_bytes` by locality and direction when semantic transfers are present.
 `remote_bytes` includes both sources. Runtime bytes, PE invocations and kernel
@@ -619,8 +638,9 @@ gives `0`, and Tile-only capture gives `null` for measured PE bytes. L3 summarie
 retain these fields per Device. Correlating individual events with the swimlane
 requires decoding events.
 
-Record all calendar tasks in one launch. To inspect a task, use its ID from
-the recorded calendar and export a view offline. The example exports task 1.
+Record all calendar tasks in one launch. To inspect a kernel or local copy,
+use its task ID from the recorded calendar and export a view offline. The
+example exports task 1.
 
 ```bash
 python -m simpler_setup.tools.wse.memory_capture --task 1 "$run_dir"
