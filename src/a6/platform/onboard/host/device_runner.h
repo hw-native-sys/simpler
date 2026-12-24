@@ -81,6 +81,7 @@ class DeviceRunner : public DeviceRunnerBase {
     friend class RunRetentionProbePeer;
 
 public:
+    bool supports_caller_swimlane() const override { return SIMPLER_DFX != 0; }
     bool supports_caller_args_dump() const override { return SIMPLER_DFX != 0; }
 
     DeviceRunner() = default;

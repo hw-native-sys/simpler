@@ -187,6 +187,15 @@ together where their Device producers are available. Hardware Core Swimlane
 and Device DepGen remain Program features. HBG can emit the Host DepGen graph
 while preparing the callable, including for a captured model.
 
+On A6 HBG, native Kernel capture supports Chip Swimlane levels 1–4 on
+caller-owned streams with `SIMPLER_DFX` enabled. Set `enable_chip_swimlane`
+and a nonempty `output_prefix` before calling `simpler_prepare_caller_run` outside capture.
+For a nonzero level, an out-of-range value or empty prefix returns
+`PTO_RUNTIME_ERR_INVALID_ARGUMENT` before host orchestration.
+Core Swimlane, PMU and Scope Stats are unavailable on this path. Replay
+records task timing for each execution. Use an ordinary L2 run for individual
+dependency waits. See the [A6 capture instructions](../../src/a6/README.zh-CN.md).
+
 AICPU assigns an execution sequence when the Device actually enters an eager
 execution or replay. Each enabled Device collector publishes payload through
 its existing ready queue. The final AICPU callback publishes one shared END

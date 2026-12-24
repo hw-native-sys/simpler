@@ -30,18 +30,19 @@ bool emit_template(
     result.indexes = plan.indices;
     result.rows = plan.rows;
     result.joins = plan.joins;
-    result.waits = plan.waits;
+    auto &schedule = result.barrier_schedule;
+    if (!plan_calendar_barriers(phase, plan.waits.task_fanins, result, schedule)) return false;
     const auto &rows = result.rows;
     const auto &joins = result.joins;
     const auto &indices = plan.indices;
-    const auto &waits = result.waits;
+    const auto &waits = result.barrier_waits;
     if (!waits.has_dimensions(rows.size(), phase.tasks.size())) return false;
     result.rows_offset = image.allocate<CalendarExecutionRow>(rows.size());
     if (result.rows_offset == 0) return false;
     uint32_t joins_offset = 0;
 
     result.binding_indexes.resize(phase.tasks.size());
-    result.plain_workers.assign(workers, true);
+    result.plain_workers.assign(workers, schedule.empty());
     result.polls_task_fanins.resize(phase.tasks.size());
     for (size_t task = 0; task < phase.tasks.size(); ++task) {
         result.binding_indexes[task].fill(UINT32_MAX);
@@ -55,6 +56,24 @@ bool emit_template(
         const uint32_t begin = indices[worker];
         const uint32_t end = indices[worker + 1];
         const uint32_t lane = calendar_detail::worker_lane(clusters, worker);
+        const bool cube = lane == 0;
+        uint32_t barrier_cursor = 0;
+        const auto next_barrier = [&]() {
+            while (barrier_cursor < schedule.size()) {
+                const auto kind = schedule[barrier_cursor++];
+                if (calendar_barrier_participant(kind, cube)) return kind;
+            }
+            return CalendarBarrierKind::None;
+        };
+        const auto encode_barrier = [&](bool entry, uint32_t &dispatch) {
+            const auto kind = next_barrier();
+            for (uint32_t tag = 1; tag <= CALENDAR_BARRIER_TAG_MASK; ++tag) {
+                if (kind != calendar_decode_barrier(tag, cube, entry)) continue;
+                dispatch |= tag << (entry ? 0 : CALENDAR_BARRIER_EXIT_SHIFT);
+                return true;
+            }
+            return false;
+        };
         for (uint32_t i = begin; i < end; ++i) {
             const auto &row = rows[i];
             const uint32_t task = static_cast<uint32_t>(percounter_order_task_id(row.entry));
@@ -79,8 +98,21 @@ bool emit_template(
             }
             uint16_t flags = static_cast<uint16_t>(role);
             if (input.sync_start) flags |= CALENDAR_EXEC_SYNC_START;
+            if (!result.exit_barriers.empty() && result.exit_barriers[task]) flags |= CALENDAR_EXEC_COMPLETION_BARRIER;
+            if ((!result.handoffs.empty() && calendar_handoff_receives(result.handoffs[task], lane)) ||
+                result.has_entry(task))
+                flags |= CALENDAR_EXEC_BARRIER_RECEIVE;
+            if (!result.partial.empty()) {
+                if (result.partial[i].entry >= 0) flags |= CALENDAR_EXEC_BARRIER_RECEIVE;
+                if (result.partial[i].exit >= 0) flags |= CALENDAR_EXEC_COMPLETION_BARRIER;
+            }
             if (input.has_predicate) flags |= CALENDAR_EXEC_PREDICATE;
             if (input.active_mask == 0) flags |= CALENDAR_EXEC_CONTROL;
+            if (!result.partial.empty() && result.partial[i].relay_token) {
+                if (mix_delta || wait_count || row.local_join != CALENDAR_NO_JOIN) return false;
+                flags |= CALENDAR_EXEC_INPUT_FOLLOWER;
+                mix_delta = result.partial[i].relay_token;
+            }
             if (mix_delta == 0) flags |= CALENDAR_EXEC_ZERO_MIX_DELTA;
             if (wait_count != 0) {
                 result.polls_task_fanins[task] = true;
@@ -93,6 +125,26 @@ bool emit_template(
                 image.store(previous_offset, previous);
             }
             uint32_t dispatch = binding * sizeof(CalendarDispatch);
+            if (!result.partial.empty() && result.partial[i].prefix >= 0) {
+                const auto prefix = next_barrier();
+                if (!cube && prefix == CalendarBarrierKind::Vector) dispatch |= CALENDAR_VECTOR_PREFIX;
+                else if (prefix != CalendarBarrierKind::Mix) return false;
+                dispatch |= CALENDAR_MIX_PREFIX;
+            }
+            if ((flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 && !encode_barrier(true, dispatch)) return false;
+            if ((flags & CALENDAR_EXEC_COMPLETION_BARRIER) != 0 && !encode_barrier(false, dispatch)) return false;
+            if (!result.collect_mask.empty()) {
+                if (cube && input.active_mask == 1 && result.collect_mask[task]) {
+                    if (!(flags & CALENDAR_EXEC_INPUT_FOLLOWER)) return false;
+                    mix_delta |= CALENDAR_ROW_COLLECT;
+                } else if (!cube && result.partial[i].collect_cube >= 0) {
+                    if (!(flags & CALENDAR_ROW_AUX)) return false;
+                    mix_delta |= CALENDAR_ROW_COLLECT;
+                    const auto cluster = calendar_detail::worker_cluster(clusters, worker);
+                    if (lane == 1 && (result.collect_mask[task] & (uint64_t{1} << cluster)))
+                        mix_delta |= CALENDAR_ROW_LOCAL_CUBE;
+                }
+            }
             image.store(
                 offset, CalendarExecutionRow{
                             dispatch, mix_delta, static_cast<uint16_t>(percounter_order_block_idx(row.entry)),
@@ -100,6 +152,7 @@ bool emit_template(
                         }
             );
         }
+        if (next_barrier() != CalendarBarrierKind::None) return false;
     }
 
     auto &observers = result.completion_observers;
@@ -109,6 +162,22 @@ bool emit_template(
         for (int32_t predecessor : waits.task_fanins[task]) {
             if (predecessor < 0 || static_cast<size_t>(predecessor) >= observers.size()) return false;
             observers[predecessor] = CompletionObserver::DoneWait;
+        }
+    }
+    if (!schedule.empty()) {
+        for (const auto &producers : result.barrier_inputs) {
+            for (int32_t producer : producers) {
+                if (observers[producer] != CompletionObserver::DoneWait)
+                    observers[producer] = CompletionObserver::BarrierOnly;
+            }
+        }
+        // All lanes have now contributed their independent counter waits.
+        for (uint32_t i = 0; i < rows.size(); ++i) {
+            if (observers[percounter_order_task_id(rows[i].entry)] != CompletionObserver::BarrierOnly) continue;
+            const uint32_t offset = result.rows_offset + i * sizeof(CalendarExecutionRow);
+            auto row = image.load<CalendarExecutionRow>(offset);
+            row.flags |= CALENDAR_EXEC_BARRIER_ONLY_COMPLETION;
+            image.store(offset, row);
         }
     }
     return true;

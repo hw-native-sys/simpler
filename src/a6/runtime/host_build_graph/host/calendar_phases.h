@@ -371,6 +371,7 @@ inline bool plan_calendar_phases_impl(
         out->resize(1);
         auto &phase = out->front();
         phase.invocation = -1;
+        phase.allow_cross_group_handoffs = true;
         phase.phase_exit_sync = false;
         phase.materialized = false;
         phase.execution_rows = execution_rows;

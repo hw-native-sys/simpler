@@ -117,11 +117,14 @@ def test_calendar_scheduler_tracks_preserve_role_and_defer_actor(tmp_path, level
             for kind, cycles, worker, cluster, lane, extra in [
                 ("row_begin", 16, 0, 0, 0, {}),
                 ("row_begin", 20, 2, 0, 1, {}),
+                ("handoff_wait_barrier", 22, 0, 0, 0, dict(end_cycles=25)),
                 ("inputs_ready", 26, 0, 0, 0, {}),
                 ("ready", 30, 0, 0, 0, {}),
                 ("ready", 35, 2, 0, 1, {}),
                 ("kernel_end", 55, 0, 0, 0, dict(dispatch_cycles=32, kernel_start_cycles=40, finish_cycles=58)),
                 ("kernel_end", 62, 2, 0, 1, dict(dispatch_cycles=38, kernel_start_cycles=44, finish_cycles=64)),
+                ("handoff_signal_barrier", 56, 0, 0, 0, dict(end_cycles=57)),
+                ("handoff_wait_barrier", 57, 0, 0, 0, dict(end_cycles=60)),
                 ("defer_registered", 61, 0, 0, 0, dict(deferred_group=4)),
                 ("local_retired", 64, 0, 0, 0, {}),
                 ("completion_issue", 65, 2, 0, 1, dict(contribution=credit)),
@@ -171,6 +174,13 @@ def test_calendar_scheduler_tracks_preserve_role_and_defer_actor(tmp_path, level
     assert workers[0]["dur"] == pytest.approx(15e6 / raw["metadata"]["clock_freq_hz"])
     assert sum(e["ph"] == "X" and "Output fence" in e["name"] for e in scheduler) == (0 if level == 2 else 2)
     assert all("Kernel execution" not in e["name"] for e in scheduler)
+    barriers = [e for e in scheduler if e.get("cat") == "calendar_handoff_function"]
+    assert [(e["args"]["kind"], e["args"]["cycles"], e["args"]["end_cycles"]) for e in barriers] == [
+        ("handoff_wait_barrier", 22, 25),
+        ("handoff_signal_barrier", 56, 57),
+        ("handoff_wait_barrier", 57, 60),
+    ]
+    assert "input barrier" in barriers[0]["name"]
     ready = [e for e in scheduler if e["ph"] == "i" and e["args"]["kind"] == "ready"]
     assert len({e["tid"] for e in ready}) == 2
     assert sum(e["ph"] == "i" and e["args"]["kind"] == "completion_issue" for e in scheduler) == credit
@@ -486,6 +496,7 @@ def test_l2_function_span_crosses_remote_return_without_splitting_or_double_coun
         ("initial_ready", {"wait_check_rounds": 1}, "Inputs ready on first check"),
         ("ssbuf_mix_release", {}, "SSBUF release"),
         ("hardware_barrier", {}, "HWTS input barrier"),
+        ("hscb_group", {}, "HSCB group wait"),
         ("deferred_completion", {}, "Deferred completion"),
     ],
 )

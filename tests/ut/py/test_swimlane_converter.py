@@ -2709,6 +2709,38 @@ def test_identify_spmd_task_ids_respects_authoritative_block_num_one():
     assert spmd_ids == {2}
 
 
+@pytest.mark.parametrize("recorded_window", [False, True])
+@pytest.mark.parametrize("capture_platform,clusters,vectors", [("a6", 54, 1), (None, 32, 2)])
+def test_calendar_worker_lanes(recorded_window, capture_platform, clusters, vectors):
+    capture = Capture(
+        runtime=HBG_RUNTIME,
+        scheduler_model=CALENDAR_MODEL,
+        level=2,
+        scheduler_producer="aicore",
+        core_types=["aic"] * clusters + ["aiv"] * (vectors * clusters),
+    )
+    if capture_platform:
+        capture.metadata(platform=capture_platform)
+    if recorded_window:
+        capture.metadata(collection={"recorded_window": True})
+    last_vector = clusters + vectors * clusters - 1
+    for worker in (0, clusters - 1, clusters, last_vector):
+        capture.task(task_id=worker, core_id=worker, start=10, end=20)
+    tasks = sc._decode_perf_data(capture.build())["tasks"]
+    if recorded_window:
+        lanes = {t["lane"]: t["worker_lane"][0] for t in tasks if t["population"] == "aicore_tasks"}
+        assert lanes[last_vector] == f"Cluster {clusters - 1:02d} · V{vectors - 1}"
+        assert lanes[clusters - 1] == f"Cluster {clusters - 1:02d} · C"
+    else:
+        lanes = {t["core_id"]: (t["cluster_index"], t["cluster_lane"]) for t in tasks}
+        assert lanes == {
+            0: (0, 0),
+            clusters - 1: (clusters - 1, 0),
+            clusters: (0, 1),
+            last_vector: (clusters - 1, vectors),
+        }
+
+
 def test_calendar_l2_worker_labels_put_task_id_first():
     tasks = [_task_row(2, 1), _task_row(7, 0, "aic", func_id=1), _task_row(7, 2, func_id=2)]
     trace = _trace(

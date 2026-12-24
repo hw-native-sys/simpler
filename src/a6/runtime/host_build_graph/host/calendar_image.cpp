@@ -382,10 +382,17 @@ bool assemble_range_calendar(
             }
         }
         const auto &tmpl = *layout;
-        const auto &waits = tmpl.waits;
+        const auto &waits = tmpl.barrier_waits;
+        if (!tmpl.barrier_schedule.empty()) {
+            // A synchronous A6 submission contains one ordinary phase.
+            if (has_graph || tmpl.barrier_schedule.size() > UINT32_MAX) return false;
+            image.barrier_kinds_offset = image.append_table(tmpl.barrier_schedule);
+            if (image.barrier_kinds_offset == 0) return false;
+            image.barrier_count = static_cast<uint32_t>(tmpl.barrier_schedule.size());
+        }
 
         std::vector<bool> no_counter;
-        if (has_graph) {
+        if (image.barrier_count != 0 || has_graph) {
             image.barrier_only_completion.resize(total_tasks);
             no_counter.resize(phase.tasks.size());
             for (uint32_t task = 0; task < phase.tasks.size(); ++task) {

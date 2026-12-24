@@ -627,8 +627,8 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
         return LaunchTransactionResult{PTO_RUNTIME_ERR_INVALID_STATE, LaunchProgress::NotStarted, LaunchReceipt{}};
     }
 
-    if (prepared.dfx.core_swimlane_enabled() || prepared.dfx.chip_swimlane_enabled() || prepared.dfx.pmu_enabled) {
-        LOG_ERROR("A6 does not support Core Swimlane, Chip Swimlane or PMU collection");
+    if (prepared.dfx.core_swimlane_enabled() || prepared.dfx.pmu_enabled) {
+        LOG_ERROR("A6 does not support Core Swimlane or PMU collection");
         return LaunchTransactionResult{PTO_RUNTIME_ERR_UNSUPPORTED, LaunchProgress::NotStarted, LaunchReceipt{}};
     }
 

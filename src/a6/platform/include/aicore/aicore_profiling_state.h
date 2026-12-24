@@ -39,7 +39,7 @@
  *      invoking `aicore_execute`.
  *   3. `get_chip_swimlane_aicore_head()` dereferences the slot on first use and
  *      caches the result. The slot must have been published by AICPU before
- *      that first call. A6 HBG currently rejects Chip Swimlane requests.
+ *      that first call.
  *
  * AICore reads PMU MMIO at pmu_reg_base and writes snapshots into pmu_ring.
  */

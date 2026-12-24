@@ -17879,8 +17879,6 @@ class Worker:
             return
         if cfg.enable_core_swimlane or cfg.enable_pmu:
             raise ValueError("A6 does not support Core Swimlane or PMU collection")
-        if cfg.enable_chip_swimlane:
-            raise ValueError("A6 does not support Chip Swimlane yet")
 
     def _submit_locked(
         self,

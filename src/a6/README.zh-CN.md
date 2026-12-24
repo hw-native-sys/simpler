@@ -9,7 +9,7 @@
 | 构建与加载 | 仅提供 `host_build_graph`。Cube 和 Vector 分别使用 `dav-920r1-cube` 和 `dav-920r1-vec` | [构建配置](runtime/host_build_graph/build_config.py) |
 | 设备启动 | 54 个簇，每簇 1C1V。各核通过 GM 握手区报告就绪，AICPU 使用 CntNotify 发布 START。各核收到 START 后向 IPC4 写入 IDLE，按预先绑定的 Calendar 行执行 | [启动与退出](runtime/host_build_graph/aicore/lane_loop.h) |
 | 任务规划 | Host 为普通同步任务分配日历行和完成槽，将等待条件绑定为 HSCB 组号与累计目标。当前最多 32 组 | [任务检查](runtime/host_build_graph/host/state.h) · [完成槽绑定](runtime/host_build_graph/host/calendar_bind.cpp) |
-| 执行与收尾 | 每轮由 0 号核复位 HSCB 组。任务通过 Record 和 Wait、WaitSpr 交接。正常退休时，各核从 START 推导退出值，写入 GM 的 `retired_lifecycle` 并等待放行。异常退出时，AICPU 通过 CntNotify 广播 EXIT | [核间同步](runtime/host_build_graph/aicore/calendar_sync.h) |
+| 执行与收尾 | 每轮由 0 号核复位 HSCB 组。满足条件的依赖使用 HWTS 屏障，其余依赖通过 HSCB Record 和 Wait、WaitSpr 交接。正常退休时，各核从 START 推导退出值，写入 GM 的 `retired_lifecycle` 并等待放行。异常退出时，AICPU 通过 CntNotify 广播 EXIT | [核间同步](runtime/host_build_graph/aicore/calendar_sync.h) |
 | 算子报错 | 每个常驻核保留一条 64 字节记录，用于传回错误详情。出错的核停止发布完成计数 | [错误记录](runtime/host_build_graph/runtime/kernel_error_record.h) · [核执行](runtime/host_build_graph/aicore/lane_loop.h) |
 
 ## 在 A6 上运行
@@ -72,10 +72,44 @@ python -m pytest tests/st/a6/host_build_graph/vector_add \
 | 运行 | 用例执行且未跳过。单个 pytest 测试覆盖两次 Worker 创建、执行和关闭 |
 | 正确性 | 每次回传的 16 × 64 个 FP32 元素都与主机独立计算的 `x + y` 完全一致。第二次执行时 x 的每个元素加 32，避免上一次的结果通过比对。编排用 `INOUT` 将 NaN 初值传入设备，AIV 仍按 `OUT` 写出，漏写的元素会使比对失败 |
 
+## HWTS 屏障和芯片泳道
+
+[Host 规划器](runtime/host_build_graph/host/calendar_barriers.cpp)根据各核的日历行选择全核或部分核屏障。部分核场景中，同簇的 Cube 和 Vector 可通过 SSBUF 转交进度。只有所有消费者都无需读取完成计数时，生产者才会省略 HSCB Record。区间退出仍通过 HSCB 确认。带屏障的日历要求完整的 1C1V 启动拓扑，AICPU 在启动前检查参与核的数量、类型和顺序，并确认每对逻辑 Cube 和 Vector 属于同一物理簇。物理簇编号可以不连续。
+
+在上面的 pytest 命令中加入 `--enable-chip-swimlane 2` 可采集任务执行和依赖等待。芯片泳道支持级别 1 至 4，默认关闭。直接用 Python 提交任务时，还需指定采集输出目录。
+
+```python
+from simpler.task_interface import CallConfig
+
+cfg = CallConfig()
+cfg.enable_chip_swimlane = 2
+cfg.output_prefix = "./build_output/a6_capture"
+```
+
+保留本次执行输出目录中的 `chip_swimlane_records.json`，必要时手动转换。
+
+```bash
+python -m simpler_setup.tools.swimlane_converter "${RECORDS:?Set RECORDS to chip_swimlane_records.json}"
+```
+
+转换结果为同目录下的 `merged_swimlane.json`。检查原始记录的 `metadata.platform` 为 `a6`、`metadata.scheduler_model` 为 `calendar`。满配时，最后一个 Vector 对应簇 53 的 V0。Vector Add 可用于检查采集流程，验证 HWTS 还需要包含跨核依赖的任务链。
+
+普通执行的 L2、L3 和 L4 泳道都保留 HWTS 输入屏障、完成信号和完成等待的独立时间区间。L2 还可逐项分析依赖等待。如果同一行先经过 HWTS 屏障，再等待 HSCB 计数或 SSBUF 信号，后续等待从对应的计数或信号检查开始计时。
+
+### 原生 ACL Graph 捕获
+
+启用 `SIMPLER_DFX` 构建时，Kernel 模式下由调用方持有的流支持 1 至 4 级芯片泳道。使用[原生接口](../common/worker/runtime_c_api.h)时，按以下顺序操作。
+
+1. 在捕获前将 `CallConfig.enable_chip_swimlane` 设为 1 至 4，并指定非空的 `output_prefix`。调用 `simpler_prepare_caller_run` 准备采集资源。级别越界或缺少输出目录时，接口在执行用户编排前返回 `PTO_RUNTIME_ERR_INVALID_ARGUMENT`。
+2. 在 `aclmdlRICaptureBegin` 和 `aclmdlRICaptureEnd` 之间调用 `simpler_submit_run_on_stream`。保留原始运行句柄、调用流和设备张量，直到最后一次执行完成。
+3. 等待最后一次执行完成并销毁模型，调用 `simpler_finalize_run`。待 `simpler_flush_diagnostics_ctx` 成功后，在输出目录的 `recording_*/execution_*/` 下查看每次回放的 `chip_swimlane_records.json`。只捕获、未回放时没有执行记录。
+
+回放记录包含每次执行的任务时间。需要分析 L2 的逐项依赖等待时，使用普通执行采集。框架在捕获过程中注册模型的路径仍不接受诊断选项。
+
 ## 支持边界
 
 - 使用 `Worker(level=2, platform="a6", runtime="host_build_graph", device_id=...)`。启用外层日历缓存时，每次顶层 C++ 编排返回前调用一次 `rt_set_outer_calendar_hash(uint64_t)`，值 0 有效。
 - 当前仅接入单卡普通同步任务。多卡通信、VMM 共享、延迟完成、独立 Graph 和条件任务不在支持范围内。保留加载器所需的通信符号，调用未支持的操作会报错。
-- 芯片泳道、核内泳道和 PMU 采集尚未开放。单 AIV 加法只检验基础执行和重启。跨核依赖、MIX 协同、长时间复用和异常恢复需要单独验证。
+- 核内泳道和 PMU 尚未开放。单 AIV 加法只检验基础执行和重启。ACL Graph 回放、跨核依赖、MIX 协同、长时间复用和异常恢复需要单独验证。
 - AICPU 无法直接读取 HSCB 的逐次 Record 计数。为了减少 GM 访问，普通任务只在区间退出时回写完成进度，不逐块镜像计数或发送周期性心跳。若长时间没有可见的区间进度或新的核退出，正在执行的任务也可能触发调度超时。长任务可按[超时配置说明](../../docs/troubleshooting/local-timeout-defaults.md)调整 `SIMPLER_SCHEDULER_TIMEOUT_MS`。
 - 若前驱异常退出，已经阻塞在 WaitSpr 上的核可能等到设备超时。错误记录有助于定位已上报的异常，无法主动唤醒正在等待的核。

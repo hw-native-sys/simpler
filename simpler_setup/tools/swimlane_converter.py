@@ -260,12 +260,14 @@ def _aicore_record_fields(row, calendar_capture, row_index):
     return {"block_idx": block, "block_num": blocks}
 
 
-def _calendar_worker_lanes(core_types):
+def _calendar_worker_lanes(core_types, platform):
     cluster_count = core_types.count("aic")
+    # Calendar places Cubes first, then Vectors in cluster order.
+    vectors = 1 if platform == "a6" else 2
     return {
         worker: (worker, 0)
         if worker < cluster_count
-        else ((worker - cluster_count) // 2, 1 + (worker - cluster_count) % 2)
+        else ((worker - cluster_count) // vectors, 1 + (worker - cluster_count) % vectors)
         for worker in range(len(core_types))
     }
 
@@ -320,7 +322,7 @@ def _decode_recorded_window(raw):  # noqa: PLR0912, PLR0915
     elif calendar_capture:
         worker_lanes = {
             worker: calendar_scheduler_view.worker_lane(cluster, role)
-            for worker, (cluster, role) in _calendar_worker_lanes(core_types).items()
+            for worker, (cluster, role) in _calendar_worker_lanes(core_types, metadata.get("platform")).items()
         }
     for index, row in enumerate(rows(raw.get("aicore_tasks", []), "aicore_tasks")):
         row_fields = _aicore_record_fields(row, calendar_capture, index)
@@ -1124,7 +1126,7 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
 
     # Repeated SPMD blocks on one core have distinct registration IDs.
     aicore_lookup: dict[tuple[int, int], tuple[int, int, int, int]] = {}
-    calendar_worker_lanes = _calendar_worker_lanes(core_types) if calendar_capture else {}
+    calendar_worker_lanes = _calendar_worker_lanes(core_types, metadata.get("platform")) if calendar_capture else {}
     worker_fields = {}
     for row_index, row in enumerate(aicore_rows):
         row_fields = _aicore_record_fields(row, calendar_capture, row_index)

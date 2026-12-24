@@ -272,6 +272,7 @@ void AicoreLifecycle::handshake_partition(
     int32_t mismatched_protocol_worker = -1;
     bool discovery_valid = true;
     bool topology_valid = true;
+    bool barrier_topology_ordered = true;
 
     const uint64_t wait_start = get_sys_cnt_aicpu();
     const uint64_t timeout_cycles = scheduler_timeout_cycles();
@@ -332,6 +333,8 @@ void AicoreLifecycle::handshake_partition(
                     worker_clusters[i - lo] = static_cast<uint8_t>(cluster);
                     active_die_mask[cluster / PLATFORM_AICORE_PER_DIE] |= uint64_t{1}
                                                                           << (cluster % PLATFORM_AICORE_PER_DIE);
+                    const CoreType expected_type = static_cast<uint32_t>(i) < clusters ? CoreType::AIC : CoreType::AIV;
+                    if (reported_type != expected_type) barrier_topology_ordered = false;
                     if (reported_type == CoreType::AIC) ++local_aic_count;
                     else if (reported_type == CoreType::AIV) ++local_aiv_count;
                     else topology_valid = false;
@@ -363,6 +366,7 @@ void AicoreLifecycle::handshake_partition(
         summary.mismatched_protocol_worker = mismatched_protocol_worker;
         summary.discovery_valid = discovery_valid;
         summary.topology_valid = topology_valid;
+        summary.barrier_topology_ordered = barrier_topology_ordered;
         if (hi > lo) std::memcpy(summary.worker_clusters, worker_clusters, static_cast<size_t>(hi - lo));
         summary.populated = true;
     }

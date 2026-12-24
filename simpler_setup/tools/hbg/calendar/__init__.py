@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""A5 host_build_graph calendar profiling."""
+"""A5 and A6 host_build_graph calendar profiling."""
 
 from ..formatter import display, make_formatter, scope_key, task_id_fields
 from ..task_id import Space, TaskId

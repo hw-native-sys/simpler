@@ -36,7 +36,35 @@ bool evaluate_calendar_protocol(
     const auto &layout = prepared->layout;
 
     std::vector<CalendarRowProtocol> rows(plan.rows.size());
-    const CalendarEventLayout executable{layout.rows, layout.joins, layout.waits, rows};
+    const uint32_t workers = clusters * calendar_detail::lane_count;
+    for (uint32_t worker = 0; worker < workers; ++worker) {
+        const bool cube = worker < clusters;
+        const uint32_t end = plan.indices[worker + 1];
+        for (uint32_t i = plan.indices[worker]; i < end; ++i) {
+            const auto row = prepared->row(i);
+            auto &protocol = rows[i];
+            const auto task = percounter_order_task_id(plan.rows[i].entry);
+            if (!layout.partial.empty()) {
+                protocol.partial_prefix = layout.partial[i].prefix;
+                protocol.partial_entry = layout.partial[i].entry;
+                protocol.partial_exit = layout.partial[i].exit;
+                protocol.relay_source = layout.partial[i].relay_source;
+                protocol.collect_cube = layout.partial[i].collect_cube;
+            }
+            const auto packed = row.dispatch_and_barriers;
+            if ((row.flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0) {
+                const auto kind = calendar_decode_barrier(packed & CALENDAR_BARRIER_TAG_MASK, cube, true);
+                if (kind == CalendarBarrierKind::CubeToMix || kind == CalendarBarrierKind::VectorToMix) {
+                    protocol.handoff_source = layout.barrier_predecessors[task];
+                    if (protocol.handoff_source < 0) return false;
+                } else {
+                    protocol.entry_barrier = true;
+                }
+            }
+            protocol.exit_barrier = (row.flags & CALENDAR_EXEC_COMPLETION_BARRIER) != 0;
+        }
+    }
+    const CalendarEventLayout executable{layout.rows, layout.joins, layout.barrier_waits, rows};
     return calendar_detail::replay_calendar_events(
         phase.tasks, clusters, plan, costs, shape, events, *prediction, &executable
     );

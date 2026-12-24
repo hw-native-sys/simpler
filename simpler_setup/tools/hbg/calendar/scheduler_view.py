@@ -63,6 +63,7 @@ _WAIT_LABELS = {
     "initial_ready": "Inputs ready on initial check",
     "periodic_counter": "Inputs confirmed by periodic counter check",
     "direct_cnt_notify": "Inputs confirmed by direct CntNotify check",
+    "hscb_group": "Inputs confirmed by HSCB Wait and WaitSpr",
     "ssbuf_mix_release": "Follower observed local MIX release",
     "ssbuf_vector_progress": "Cube observed local Vector barrier release",
     "ssbuf_cube_progress": "Vector observed local Cube barrier release",
@@ -467,6 +468,7 @@ _L2_WAIT_LABELS = {
     "initial_ready": "Inputs ready on first check",
     "periodic_counter": "Periodic counter check",
     "direct_cnt_notify": "CntNotify direct check",
+    "hscb_group": "HSCB group wait",
     "ssbuf_mix_release": "SSBUF release",
     "ssbuf_vector_progress": "SSBUF Vector barrier release",
     "ssbuf_cube_progress": "SSBUF Cube barrier release",
@@ -533,8 +535,6 @@ def _l2_function_label(row, kernel, region, task):
     if kind in ("handoff_mix_arrival", "handoff_cube_progress"):
         return f"Wait {task}", region
     if kind == "handoff_wait_barrier":
-        if kernel and row["end_cycles"] <= kernel["kernel_start_cycles"]:
-            return f"Wait {task}", "HWTS input barrier"
         if kernel and row["cycles"] >= kernel["cycles"]:
             return f"Finish {task}", "HWTS completion wait"
         return None, "HWTS barrier wait"
@@ -588,7 +588,12 @@ def _function_events(row, lane, task, kernel, *, first_binding, l2):
     if group:
         label = f"{group} · {label}"
     phase = None
-    if l2:
+    if kind == "handoff_wait_barrier" and kernel and row["end_cycles"] <= kernel["kernel_start_cycles"]:
+        # The interval may include both signal and wait on the input path.
+        phase = f"Wait {task}" if l2 else None
+        label = "HWTS input barrier"
+        function = None
+    elif l2:
         phase, label = _l2_function_label(row, kernel, region, task)
         if kind == "handoff_wait_barrier" and (kernel is None or row["cycles"] < kernel["cycles"]):
             # Both wait-only and signal-and-wait input paths use this event kind.
