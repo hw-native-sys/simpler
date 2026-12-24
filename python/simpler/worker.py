@@ -265,7 +265,14 @@ from .comm_region import (
     project_region_allocation_spec,
     validate_single_owner_region_shape,
 )
-from .device_memory import DynamicDeviceMemory, FixedDeviceMemory, _fixed_window_request
+from .device_memory import (
+    DynamicDeviceMemory,
+    FixedDeviceMemory,
+    _fixed_window_request,
+    _FixedPlacement,
+    _LocalProgram,
+    _RunLocalMemory,
+)
 from .global_comm_domain import (
     CTRL_GLOBAL_DOMAIN_COPY_FROM,
     CTRL_GLOBAL_DOMAIN_COPY_TO,
@@ -1024,6 +1031,7 @@ class _CallableRegistration:
     payload_digest: bytes
     payload: bytes | None = None
     eligible_worker_ids: tuple[int, ...] = ()
+    local_program: _LocalProgram | None = None
 
 
 @dataclass(frozen=True)
@@ -5516,6 +5524,7 @@ class _RemoteSlotRefClaim:
 class _RunResources:
     """Python resources whose lifetime ends at one native run fence."""
 
+    local_memory: _RunLocalMemory | None = None
     remote_slot_refs: list[_RemoteSlotRefClaim | RemoteBufferHandle] = field(default_factory=list)
     live_domains: dict[str, CommDomainHandle] = field(default_factory=dict)
     request_domains: set[CommDomainHandle] = field(default_factory=set)
@@ -6759,6 +6768,8 @@ class Worker:
         self._callable_registry: dict[int, Any] = {}
         self._identity_registry: dict[bytes, _CallableIdentityState] = {}
         self._live_handles: dict[int, bytes] = {}
+        # Different acquisitions of one native slot can bind different private storage.
+        self._local_programs: dict[int, _LocalProgram] = {}
         self._scoped_handles: dict[int, Registration] = {}
         self._failed_subtree_installs: dict[bytes, str] = {}
         self._direct_registrations: dict[tuple[str, int, bytes], int] = {}
@@ -6923,6 +6934,9 @@ class Worker:
         # Mirrors _chip_runs' own lifecycle so release_buffer() sees the actual
         # L2 argument identities, which live outside the L3 orchestration resources.
         self._chip_run_touched_identities: dict[int, set[CanonicalIdentity]] = {}
+        # Root window views have no independent allocation identity. Track
+        # their half-open byte spans until the same fence as the touched set.
+        self._chip_window_ranges: dict[int, dict[CanonicalIdentity, list[tuple[int, int]]]] = {}
 
         # Level-3+ internals
         self._worker: _Worker | None = None
@@ -8307,11 +8321,13 @@ class Worker:
     # Callable registration (before init)
     # ------------------------------------------------------------------
 
-    def _make_handle_locked(self, state: _CallableIdentityState) -> CallableHandle:
+    def _make_handle_locked(self, state: _CallableIdentityState, program: _LocalProgram | None) -> CallableHandle:
         # A forked subtree and its declaration share the pre-fork handles
         # but must mint distinct IDs for every subsequent acquisition.
         handle_id = secrets.randbits(128)
         self._live_handles[handle_id] = state.digest
+        if program is not None:
+            self._local_programs[handle_id] = program
         return CallableHandle._from_registration(
             hashid=state.hashid,
             kind=state.kind,
@@ -8339,7 +8355,7 @@ class Worker:
             if state.eligible_worker_ids != reg.eligible_worker_ids:
                 raise RuntimeError(f"REMOTE_CALLABLE_ENDPOINT_SCOPE_MISMATCH: {reg.hashid}")
             state.ref_count += 1
-            return self._make_handle_locked(state), False
+            return self._make_handle_locked(state, reg.local_program), False
 
         is_remote = reg.target_namespace == "REMOTE_TASK_DISPATCHER"
         slot_id = -1 if is_remote else self._allocate_cid()
@@ -8359,11 +8375,22 @@ class Worker:
         self._identity_registry[reg.digest] = state
         if not is_remote:
             self._callable_registry[slot_id] = reg.target
-        return self._make_handle_locked(state), True
+        return self._make_handle_locked(state, reg.local_program), True
+
+    def _drop_handle_locked(self, token: int) -> None:
+        self._live_handles.pop(token, None)
+        self._local_programs.pop(token, None)
+
+    def _local_program_for(self, handle: CallableHandle | None) -> _LocalProgram | None:
+        if handle is None or not self._local_programs:
+            return None
+        with self._registry_lock:
+            token = self._borrowed_handles.get(handle._handle_id, handle._handle_id)
+            return self._local_programs.get(token)
 
     def _rollback_handle_locked(self, handle: CallableHandle) -> None:
         state = self._identity_registry.get(handle.digest)
-        self._live_handles.pop(handle._handle_id, None)
+        self._drop_handle_locked(handle._handle_id)
         if state is None:
             return
         state.ref_count -= 1
@@ -8873,7 +8900,8 @@ class Worker:
             self._wait_out_init_locked("child")
 
     def _register_scoped(self, scope, target, *, kind, level, children, disable_pgo):
-        kind, targets = select_targets(self, scope, target, kind=kind, level=level, children=children)
+        selected = target.chip if self.level == 2 and isinstance(target, _LocalProgram) else target
+        kind, targets = select_targets(self, scope, selected, kind=kind, level=level, children=children)
         if self.level == 2:
             return self._register_direct(target, disable_pgo=disable_pgo)
         registration = Registration.create(
@@ -9003,6 +9031,11 @@ class Worker:
         return self._register_direct(target, workers=workers, disable_pgo=disable_pgo)
 
     def _register_direct(self, target, *, workers=None, disable_pgo=False) -> CallableHandle:
+        program = target if isinstance(target, _LocalProgram) else None
+        if program is not None:
+            if self.level != 2:
+                raise TypeError("a program with run-local allocations requires a direct L2 Worker")
+            target = program.chip
         if isinstance(target, RemoteCallable) and self.level < 4:
             raise TypeError("Worker.register(RemoteCallable): remote L3 dispatch requires a level >= 4 parent")
         if self.level == 2 and not isinstance(target, ChipCallable):
@@ -9014,6 +9047,7 @@ class Worker:
             else:
                 targets = [self.topology._target_id(w, "sub") if isinstance(w, WorkerTopology) else w for w in workers]
         reg = _build_callable_registration(self, target, workers=targets, disable_pgo=disable_pgo)
+        reg.local_program = program
         if isinstance(target, RemoteCallable):
             if not self._mpi_direct_worker_ids:
                 raise RuntimeError("Worker.register(RemoteCallable): a Direct MPI deployment is required")
@@ -9679,7 +9713,7 @@ class Worker:
                 cid = state.slot_id
                 if cid in self._pending_unregister_cids:
                     raise KeyError("UNREGISTER_TOMBSTONE_ACTIVE: callable handle already pending unregister")
-                self._live_handles.pop(handle_id, None)
+                self._drop_handle_locked(handle_id)
                 state.ref_count -= 1
                 if state.ref_count > 0:
                     return True
@@ -9763,12 +9797,12 @@ class Worker:
             if self.level == 2 and state.ref_count == 1:
                 assert self._chip_worker is not None
                 self._chip_worker.unregister_callable(cid)
-                self._live_handles.pop(handle_id, None)
+                self._drop_handle_locked(handle_id)
                 state.ref_count -= 1
                 self._callable_registry.pop(cid, None)
                 self._identity_registry.pop(digest, None)
                 return
-            self._live_handles.pop(handle_id, None)
+            self._drop_handle_locked(handle_id)
             state.ref_count -= 1
             should_broadcast_decrement = self.level >= 3
             if state.ref_count > 0 and not should_broadcast_decrement:
@@ -14801,6 +14835,7 @@ class Worker:
         self._fixed_memory_lock = threading.RLock()
         self._fixed_input_ranges: set[tuple[CanonicalIdentity, int, int]] = set()
         self._fixed_allocations: dict[CanonicalIdentity, tuple[Buffer, CanonicalIdentity, int, int]] = {}
+        self._run_local_allocations: dict[CanonicalIdentity, _FixedPlacement] = {}
         self._fixed_memory_chips: set[int] = set()
         self._gm_source_references: dict = {}
         self._vmm_buffers: dict[CanonicalIdentity, _buffer_export._AllocationInfo] = {}
@@ -15308,7 +15343,7 @@ class Worker:
             )
         return replace(sidecar, tensors=tuple(refs)) if sidecar is not None else None
 
-    def _bind_fixed_storage_references(self, args):
+    def _bind_fixed_storage_references(self, args, *, window_ranges=None):
         """Attach validated source geometry without changing any operand handle.
 
         The dispatch provenance lock protects allocation snapshots. The platform
@@ -15327,6 +15362,14 @@ class Worker:
             origin = allocation[1] if allocation is not None else identity
             if origin not in roots:
                 continue
+            if window_ranges is not None and identity == origin:
+                view = args.tensor(index)
+                begin = view.byte_offset
+                span = int(get_element_size(view.dtype)) * (
+                    1 + sum((size - 1) * stride for size, stride in zip(view.shapes, view.strides))
+                )
+                self._check_local_window_access(identity, begin, span)
+                window_ranges.setdefault(identity, []).append((begin, begin + span))
             operand = self._child_alloc.get(identity)
             storage = self._child_alloc.get(origin)
             if operand is None or storage is None:
@@ -15488,6 +15531,7 @@ class Worker:
             for allocation, *_ in self._fixed_allocations.values():
                 allocation.closed = True
             self._fixed_allocations.clear()
+            self._run_local_allocations.clear()
             self._fixed_input_ranges.clear()
             self._gm_source_references.clear()
             self._child_alloc.clear()
@@ -15690,10 +15734,21 @@ class Worker:
                     raise ValueError("input allocation was revoked")
                 if offset > window.nbytes or extent > window.nbytes - offset:
                     raise ValueError("input Tensor exceeds its live application allocation")
+            self._check_local_window_access(identity, offset, extent)
             self._fixed_input_ranges.add((identity, offset, extent))
         return tensor
 
-    def _alloc_fixed_local(self, worker_id: int, cores, deviceid, shape, dtype) -> tuple[FixedMemoryAddress, ...]:
+    def _alloc_fixed_local(
+        self,
+        worker_id: int,
+        cores,
+        deviceid,
+        shape,
+        dtype,
+        *,
+        owner: _RunLocalMemory | None = None,
+    ) -> tuple[FixedMemoryAddress, ...]:
+        self._require_fixed_memory_live()
         cores, shape = tuple(cores), tuple(shape)
         if any(isinstance(value, bool) for value in (*cores, *shape)):
             raise ValueError("Core IDs and Tensor dimensions must be integers, not bools")
@@ -15711,59 +15766,128 @@ class Worker:
         reserved = (nbytes + 127) // 128 * 128
         api = "device_memory().alloc_local"
         with self._operation_lease(api), self._device_control_admission(api), self._fixed_memory_lock:
-            windows = [self._get_fixed_memory_address(worker_id, "local", core, deviceid) for core in cores]
             plans = []
-            for window in windows:
-                occupied = sorted(
-                    [
-                        (offset, size)
-                        for _, origin, offset, size in self._fixed_allocations.values()
-                        if origin == window.identity
-                    ]
-                    + [(offset, size) for origin, offset, size in self._fixed_input_ranges if origin == window.identity]
-                )
+            for core in cores:
+                window = self._get_fixed_memory_address(worker_id, "local", core, deviceid)
                 cursor = 0
-                for offset, size in occupied:
-                    if cursor + reserved <= offset:
+                for begin, end in self._fixed_intervals(window):
+                    if cursor + reserved <= begin:
                         break
-                    cursor = (max(cursor, offset + size) + 127) // 128 * 128
+                    cursor = (max(cursor, end) + 127) // 128 * 128
                 if cursor > window.nbytes or reserved > window.nbytes - cursor:
-                    raise MemoryError("WSE application SRAM capacity exhausted")
-                plans.append((window, cursor))
-            created = []
-            try:
-                for core, (window, cursor) in zip(cores, plans):
-                    identity = self._burn_buffer_identity()
-                    with self._child_prov_lock:
-                        origin = self._child_alloc.get(window.identity)
-                        if origin is None:
-                            raise ValueError("application window was revoked")
-                        owner = origin.owner_worker_id
-                    buffer = wrap_vmm_window(
-                        window.base + cursor,
-                        nbytes,
-                        bytes(identity.owner_instance_id),
-                        int(identity.buffer_id),
-                        f"L{self.level}",
-                        generation=int(identity.generation),
-                        owner_worker_id=owner,
-                    )
-                    created.append(buffer)
-                    with self._child_prov_lock:
-                        self._record_device_alloc(buffer)
-                    self._grant_fixed_mapping(buffer, worker_id, core, -1 if deviceid is None else deviceid)
-                for buffer, (window, cursor) in zip(created, plans):
-                    self._fixed_allocations[buffer.identity] = (buffer, window.identity, cursor, reserved)
-            except BaseException:
+                    raise MemoryError(f"Core {core}: WSE application SRAM capacity exhausted, need {reserved} bytes")
+                plans.append(_FixedPlacement(core, window, cursor, nbytes, reserved))
+            if owner is None:
+                return self._commit_fixed_allocations(plans, worker_id, deviceid)
+            with self._child_prov_worker_lock(worker_id):
+                self._check_live_window_ranges(plans)
+                return self._commit_fixed_allocations(plans, worker_id, deviceid, owner=owner)
+
+    def _check_live_window_ranges(self, plans: list[_FixedPlacement]) -> None:
+        """A live slice of a root window protects its byte span, including stride gaps."""
+        with self._registry_lock:
+            for plan in plans:
+                identity = plan.window.identity
+                for run_id, touched in self._chip_run_touched_identities.items():
+                    if identity not in touched:
+                        continue
+                    spans = self._chip_window_ranges.get(run_id, {}).get(identity)
+                    if not spans or any(
+                        plan.offset < end and begin < plan.offset + plan.reserved for begin, end in spans
+                    ):
+                        raise RuntimeError(f"Core {plan.core}: local allocation overlaps an in-flight L2 run")
+
+    def _fixed_intervals(self, window: FixedMemoryAddress):
+        """Return occupied [begin, end) pairs while holding _fixed_memory_lock."""
+        intervals = [
+            (offset, offset + size)
+            for _, origin, offset, size in self._fixed_allocations.values()
+            if origin == window.identity
+        ]
+        intervals.extend(
+            (offset, offset + size) for origin, offset, size in self._fixed_input_ranges if origin == window.identity
+        )
+        return sorted(intervals)
+
+    def _require_fixed_memory_live(self) -> None:
+        if self._source_context_failed:
+            raise RuntimeError("WSE completion is unconfirmed, close the Worker")
+
+    def _check_local_window_access(self, identity: CanonicalIdentity, offset: int, size: int) -> None:
+        """Prevent a raw window alias from bypassing a run-owned reservation."""
+        self._require_fixed_memory_live()
+        for plan in self._run_local_allocations.values():
+            if plan.window.identity != identity:
+                continue
+            if offset < plan.offset + plan.reserved and plan.offset < offset + size:
+                raise ValueError(f"Core {plan.core}: root window overlaps a run-local allocation")
+
+    def _check_run_locals_locked(self, touched: set[CanonicalIdentity]) -> None:
+        """Keep a run-local allocation exclusive until the L2 completion fence."""
+        protected = touched.intersection(self._run_local_allocations)
+        if protected and any(not protected.isdisjoint(live) for live in self._chip_run_touched_identities.values()):
+            raise RuntimeError("run-local allocation is still referenced by an in-flight L2 run")
+
+    def _commit_fixed_allocations(
+        self,
+        plans: list[_FixedPlacement],
+        worker_id: int,
+        deviceid: int | None,
+        *,
+        owner: _RunLocalMemory | None = None,
+    ) -> tuple[FixedMemoryAddress, ...]:
+        """Publish a whole checked placement batch under _fixed_memory_lock."""
+        created = []
+        try:
+            for plan in plans:
+                identity = self._burn_buffer_identity()
                 with self._child_prov_lock:
-                    for buffer in created:
-                        self._drop_device_alloc(buffer.identity)
-                        self._fixed_allocations.pop(buffer.identity, None)
-                        buffer.closed = True
-                raise
-            return tuple(FixedMemoryAddress(buffer) for buffer in created)
+                    origin = self._child_alloc.get(plan.window.identity)
+                    if origin is None:
+                        raise ValueError("application window was revoked")
+                    owner_id = origin.owner_worker_id
+                buffer = wrap_vmm_window(
+                    plan.window.base + plan.offset,
+                    plan.nbytes,
+                    bytes(identity.owner_instance_id),
+                    int(identity.buffer_id),
+                    f"L{self.level}",
+                    generation=int(identity.generation),
+                    owner_worker_id=owner_id,
+                )
+                created.append(buffer)
+                with self._child_prov_lock:
+                    self._record_device_alloc(buffer)
+                self._grant_fixed_mapping(buffer, worker_id, plan.core, -1 if deviceid is None else deviceid)
+            # A run on another Core can fail during mapping. Publish under the same
+            # registry lock as the failure transition, in L2 submission lock order.
+            with self._child_prov_lock, self._registry_lock:
+                self._require_fixed_memory_live()
+                for index, plan in enumerate(plans):
+                    buffer = created[index]
+                    self._fixed_allocations[buffer.identity] = (
+                        buffer,
+                        plan.window.identity,
+                        plan.offset,
+                        plan.reserved,
+                    )
+                    if owner is not None:
+                        self._run_local_allocations[buffer.identity] = plan
+            addresses = tuple(FixedMemoryAddress(buffer) for buffer in created)
+            if owner is not None:
+                owner.blocks.extend(addresses)
+            return addresses
+        except BaseException:
+            with self._child_prov_lock:
+                for buffer in created:
+                    self._drop_device_alloc(buffer.identity)
+                    self._fixed_allocations.pop(buffer.identity, None)
+                    self._run_local_allocations.pop(buffer.identity, None)
+                    buffer.closed = True
+            raise
 
     def _free_fixed_local(self, worker_id: int, addresses) -> None:
+        self._require_fixed_memory_live()
         addresses = tuple(addresses)
         api = "device_memory().free_local"
         for address in addresses:
@@ -15789,6 +15913,8 @@ class Worker:
             for address in addresses:
                 if not isinstance(address, FixedMemoryAddress) or address._offset:
                     raise ValueError("free_local requires complete local allocations")
+                if address.identity in self._run_local_allocations:
+                    raise ValueError("a run-local allocation is released by its owning run")
                 record = self._fixed_allocations.get(address.identity)
                 if record is None or record[0] is not address._window:
                     raise ValueError("local allocation is stale or belongs to another Worker")
@@ -15801,11 +15927,28 @@ class Worker:
                 records.append(record)
             if len({record[0].identity for record in records}) != len(records):
                 raise ValueError("duplicate local allocation release")
-            with self._child_prov_lock:
-                for buffer, *_ in records:
-                    self._drop_device_alloc(buffer.identity)
-                    self._fixed_allocations.pop(buffer.identity)
-                    buffer.closed = True
+            with self._child_prov_lock, self._registry_lock:
+                self._require_fixed_memory_live()
+                self._revoke_fixed_locked(addresses)
+
+    def _revoke_fixed_locked(self, addresses) -> None:
+        for address in addresses:
+            buffer = address._window
+            self._drop_device_alloc(buffer.identity)
+            self._fixed_allocations.pop(buffer.identity)
+            self._run_local_allocations.pop(buffer.identity, None)
+            buffer.closed = True
+
+    def _release_run_locals(self, local: _RunLocalMemory, *, success: bool = False) -> None:
+        # The completion hook runs before storage is reusable, including when
+        # close() drains a run after a user wait timed out.
+        try:
+            if success and local.on_success is not None:
+                local.on_success()
+        finally:
+            with self._fixed_memory_lock, self._child_prov_worker_lock(0), self._child_prov_lock, self._registry_lock:
+                if not self._source_context_failed:
+                    self._revoke_fixed_locked(local.blocks)
 
     def _malloc_device_buffer(
         self, worker_id: int, nbytes: int, *, exportable: bool, require_fabric: bool = False
@@ -16625,6 +16768,10 @@ class Worker:
             # the identity in between; `_clear_child_prov` does not, and needs not -- close drains
             # every leased op before teardown reaches it.
             with self._child_prov_worker_lock(wid):
+                if self._fixed_windows:
+                    self._check_local_window_access(dst.identity, dst_offset, nbytes)
+                    if dst.identity in self._run_local_allocations:
+                        self._refuse_l2_free_while_in_flight(dst.identity)
                 with self._child_prov_lock:
                     registered = self._require_device_capability_locked(
                         dst.identity, BufferCapability.COPY_TO, nbytes, offset=dst_offset, api="copy_to"
@@ -16696,6 +16843,10 @@ class Worker:
             # the identity in between; `_clear_child_prov` does not, and needs not -- close drains
             # every leased op before teardown reaches it.
             with self._child_prov_worker_lock(wid):
+                if self._fixed_windows:
+                    self._check_local_window_access(src.identity, src_offset, nbytes)
+                    if src.identity in self._run_local_allocations:
+                        self._refuse_l2_free_while_in_flight(src.identity)
                 with self._child_prov_lock:
                     registered = self._require_device_capability_locked(
                         src.identity, BufferCapability.COPY_FROM, nbytes, offset=src_offset, api="copy_from"
@@ -17517,10 +17668,12 @@ class Worker:
         with self._operation_lease("prepare_submission"):
             cfg = config if config is not None else CallConfig()
             state = self._resolve_handle(callable, expected_namespace="LOCAL_CHIP")
+            if self._local_program_for(callable) is not None:
+                raise ValueError("run-local storage requires direct submit")
             self._validate_chip_submit_config(state, cfg)
             if getattr(cfg, "output_prefix", ""):
                 _bind_host_log_session_directory()
-            run_id, args, chip_args, values = self._prepare_l2_args(
+            run_id, args, chip_args, values, _ = self._prepare_l2_args(
                 state.slot_id, args, caller_stream=stream, original_handle=callable, snapshot_only=True
             )
             assert self._chip_worker is not None
@@ -17959,16 +18112,7 @@ class Worker:
                 ):
                     raise ValueError("overlapping H2D/MAP arguments with a writer are unsupported")
 
-    def _prepare_l2_args(
-        self,
-        callable_id: int,
-        args,
-        *,
-        caller_stream: int | None,
-        original_handle: CallableHandle | None = None,
-        snapshot_only: bool = False,
-    ):
-        """Snapshot and reserve call values before native execution or queue handoff."""
+    def _snapshot_l2_args(self, args, caller_stream, *, snapshot_only):
         _require_data_args(args)
         sidecar = _remote_sidecar_for(args) if isinstance(args, TaskArgs) else None
         if sidecar is not None and sidecar.domain_contexts:
@@ -17983,12 +18127,43 @@ class Worker:
         if caller_stream is not None and not snapshot_only:
             self._chip_worker._validate_caller_stream(caller_stream)
         args = _snapshot_local_task_args(TaskArgs() if args is None else args)
-        if borrowed and any(args.transfer(i) == TensorTransfer.H2D for i in range(args.tensor_count())):
-            raise ValueError("borrowed submission does not copy HOST tensors to DEVICE")
-        _validate_host_control_access(self._callable_registry.get(callable_id), args)
-        if borrowed and args._has_map():
-            raise ValueError("MAP requires an owning direct L2 Worker context")
-        self._validate_map_aliases(self._callable_registry.get(callable_id), args)
+        return args, borrowed
+
+    def _prepare_l2_args(
+        self,
+        callable_id: int,
+        args,
+        *,
+        caller_stream: int | None,
+        original_handle: CallableHandle | None = None,
+        snapshot_only: bool = False,
+        config: CallConfig | None = None,
+    ):
+        """Bind private operands to a snapshot and roll them back on any preparation failure."""
+        args, borrowed = self._snapshot_l2_args(args, caller_stream, snapshot_only=snapshot_only)
+        local = None
+        try:
+            program = None if snapshot_only else self._local_program_for(original_handle)
+            if program is not None:
+                if not self._has_fixed_memory_windows(0):
+                    raise ValueError("this program requires fixed local memory")
+                self._require_fixed_memory_live()
+                local = _RunLocalMemory(self)
+                args = program.bind(local, args, config)
+            if borrowed and any(args.transfer(i) == TensorTransfer.H2D for i in range(args.tensor_count())):
+                raise ValueError("borrowed submission does not copy HOST tensors to DEVICE")
+            _validate_host_control_access(self._callable_registry.get(callable_id), args)
+            if borrowed and args._has_map():
+                raise ValueError("MAP requires an owning direct L2 Worker context")
+            self._validate_map_aliases(self._callable_registry.get(callable_id), args)
+            return (*self._reserve_l2_args(callable_id, args, original_handle), local)
+        except BaseException:
+            if local is not None:
+                self._release_run_locals(local)
+            raise
+
+    def _reserve_l2_args(self, callable_id, args, original_handle):
+        """Reserve call values before native execution or queue handoff."""
         touched = self._identities_in_args(args)
         # Device identity validation and accepted-use publication share free's chip lock.
         # After publication, the touched set refuses free through run finalization, including
@@ -18000,11 +18175,15 @@ class Worker:
         # entry for a run that has already cached the mapping it is about to drop.
         with contextlib.ExitStack() as reservation:
             device_backed = self._names_device_allocation(args)
+            window_ranges = None
             if device_backed:
                 reservation.enter_context(self._child_prov_worker_lock(0))
                 reservation.enter_context(self._child_prov_lock)
                 if self._fixed_windows:
-                    args = _snapshot_local_task_args(self._bind_fixed_storage_references(args))
+                    window_ranges = {}
+                    args = _snapshot_local_task_args(
+                        self._bind_fixed_storage_references(args, window_ranges=window_ranges)
+                    )
             with self._registry_lock:
                 if original_handle is not None:
                     # Slots are reusable; the original live handle, not slot presence,
@@ -18012,10 +18191,18 @@ class Worker:
                     state = self._resolve_handle_locked(original_handle, expected_namespace="LOCAL_CHIP")
                     if state.slot_id != callable_id:
                         raise KeyError("callable identity changed before submission reservation")
+                # A WSE kernel may receive a raw address in a scalar. Completion
+                # must be known even when this call names no device allocations.
+                if self._has_fixed_memory_windows(0):
+                    self._require_fixed_memory_live()
+                if device_backed and self._run_local_allocations:
+                    self._check_run_locals_locked(touched)
                 sources = self._attach_source_buffers_locked(args) if device_backed else ()
                 self._chip_run_seq += 1
                 run_id = self._chip_run_seq
                 self._chip_run_touched_identities[run_id] = touched
+                if window_ranges:
+                    self._chip_window_ranges[run_id] = window_ranges
                 self._chip_run_callable_ids[run_id] = callable_id
                 if sources:
                     self._chip_source_uses[run_id] = sources
@@ -18038,15 +18225,19 @@ class Worker:
             raise
         return run_id, args, chip_args, values
 
+    def _forget_l2_use_locked(self, run_id: int) -> None:
+        self._chip_run_touched_identities.pop(run_id, None)
+        self._chip_window_ranges.pop(run_id, None)
+        self._chip_run_callable_ids.pop(run_id, None)
+
     def _discard_l2_reservation(self, run_id: int, *, safe: bool) -> None:
         """Roll back a call that has not published a RunHandle."""
         with self._registry_lock:
-            self._chip_run_touched_identities.pop(run_id, None)
-            self._chip_run_callable_ids.pop(run_id, None)
+            if not safe:
+                self._source_context_failed = True
+            self._forget_l2_use_locked(run_id)
         if safe:
             self._release_source_uses(run_id)
-        else:
-            self._source_context_failed = True
 
     def _accept_l2_run(self, run_id: int, native, handle: RunHandle) -> None:
         with self._registry_lock:
@@ -18156,8 +18347,7 @@ class Worker:
             self._chip_source_uses.pop(run_id, None)
             self._chip_call_values.pop(run_id, None)
             self._chip_runs.pop(run_id, None)
-            self._chip_run_touched_identities.pop(run_id, None)
-            self._chip_run_callable_ids.pop(run_id, None)
+            self._forget_l2_use_locked(run_id)
         with self._hierarchical_start_cv:
             handle._cleanup_published = True
             self._accepted_run_handles.discard(handle)
@@ -18218,8 +18408,8 @@ class Worker:
         defer_launch: bool = False,
     ) -> RunHandle:
         """Submit through the existing lane admission and completion authority."""
-        run_id, args, chip_args, values = self._prepare_l2_args(
-            callable_id, args, caller_stream=caller_stream, original_handle=original_handle
+        run_id, args, chip_args, values, local = self._prepare_l2_args(
+            callable_id, args, caller_stream=caller_stream, original_handle=original_handle, config=cfg
         )
         assert self._chip_worker is not None
         submit_options = {} if caller_stream is None else {"caller_stream": caller_stream}
@@ -18231,9 +18421,13 @@ class Worker:
             native = self._chip_worker._submit_chip_run_direct(callable_id, chip_args, cfg, **submit_options)
         except BaseException as error:
             # Arbitrary native failures carry no proof that source uses ended.
-            self._discard_l2_reservation(run_id, safe=isinstance(error, RunPreparationRefused))
+            safe = isinstance(error, RunPreparationRefused)
+            self._discard_l2_reservation(run_id, safe=safe)
+            if local is not None and safe:
+                self._release_run_locals(local)
             raise
         handle = RunHandle(self, run_id, (callable_id, args, cfg, chip_args, values))
+        handle._resources.local_memory = local
         self._accept_l2_run(run_id, native, handle)
         return handle
 
@@ -18555,6 +18749,23 @@ class Worker:
             else:
                 self._run_finalization_depth[tid] = depth
 
+    def _retire_l2_resources(self, handle, run_id, native_error):
+        """Release accepted uses only after the lane has proved completion."""
+        with self._registry_lock:
+            self._forget_l2_use_locked(run_id)
+        self._release_source_uses(run_id)
+        if handle._resources.local_memory is not None:
+            local = handle._resources.local_memory
+            handle._resources.local_memory = None
+            try:
+                self._release_run_locals(local, success=native_error is None)
+            except BaseException as error:
+                if native_error is None:
+                    native_error = error
+        if isinstance(handle, PreparedSubmission):
+            self._retire_native_submission(handle)
+        return native_error
+
     def _finalize_run_handle_unlocked(  # noqa: PLR0912 -- one extra branch for the L2 pop-under-lock guard
         self,
         handle: RunHandle,
@@ -18585,14 +18796,10 @@ class Worker:
                 or not chip_run._owner_recovery_required
             )
             if safe:
-                with self._registry_lock:
-                    self._chip_run_touched_identities.pop(run_id, None)
-                    self._chip_run_callable_ids.pop(run_id, None)
-                self._release_source_uses(run_id)
-                if prepared:
-                    self._retire_native_submission(handle)
+                native_error = self._retire_l2_resources(handle, run_id, native_error)
             else:
-                self._source_context_failed = True
+                with self._registry_lock:
+                    self._source_context_failed = True
             handle._cache_finalization_error(native_error)
             recovery_required = not safe and (prepared or chip_run.lane_poisoned)
             if recovery_required:
@@ -19248,7 +19455,7 @@ class Worker:
             if attempt is not None:
                 had_live = True  # conservative default if a read below is interrupted
                 cleanup_complete = False
-                detached_registry: tuple[dict, dict, dict] | None = None
+                detached_registry: tuple[dict, ...] | None = None
                 try:
                     deferred_native_cleanup_error = self._consume_worker_host_mapped_cleanup_error("close")
                     if result is None and deferred_native_cleanup_error is not None:
@@ -19307,11 +19514,13 @@ class Worker:
                                 self._callable_registry,
                                 self._identity_registry,
                                 self._live_handles,
+                                self._local_programs,
                                 self._scoped_handles,
                             )
                             self._callable_registry = {}
                             self._identity_registry = {}
                             self._live_handles = {}
+                            self._local_programs = {}
                             self._scoped_handles = {}
                             self._failed_subtree_installs.clear()
                             self._direct_registrations.clear()
@@ -19392,10 +19601,12 @@ class Worker:
                     self._chip_source_uses,
                     self._chip_call_values,
                     self._chip_run_touched_identities,
+                    self._chip_window_ranges,
                     self._chip_run_callable_ids,
                     self._callable_registry,
                     self._identity_registry,
                     self._live_handles,
+                    self._local_programs,
                 )
             ):
                 return False
@@ -19812,6 +20023,7 @@ class Worker:
                     with self._registry_lock:
                         self._chip_runs.clear()
                         self._chip_run_touched_identities.clear()
+                        self._chip_window_ranges.clear()
                         self._chip_run_callable_ids.clear()
                     for handle in tuple(_native_submission_roots):
                         if handle._worker is self:

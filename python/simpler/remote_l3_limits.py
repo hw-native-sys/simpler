@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """SLR3 frame limits shared by extension-free launcher code."""
 
+from __future__ import annotations
+
 import os
 from pathlib import Path
 

@@ -137,6 +137,37 @@ Application copies cannot write the runtime reservation. Layouts that need
 object-level overlap checks must also track the offset and length of each
 object placed within a window.
 
+### Allocate local SRAM
+
+Use `memory.alloc_local` for application data and scratch space. Each
+request takes the first available interval with 128-byte alignment and
+padding. The returned address exposes the requested byte length. A raw
+address from the window alone reserves no space.
+
+```python
+memory = worker.device_memory()
+(state,) = memory.alloc_local([72], shape=(3072,), dtype=DataType.UINT8)
+(scratch,) = memory.alloc_local([72], shape=(1024,), dtype=DataType.UINT8)
+# Use the allocations in your program and wait for their last consumer.
+memory.free_local([scratch, state])
+```
+
+A request across several Cores succeeds or fails as a unit. Workspace
+consumes space only when requested. Use `bind_input` for an existing
+input Tensor whose range must remain protected for the Worker lifetime.
+A submitted window view protects its byte span, including stride gaps.
+Other runs may use disjoint space on the same Core. For example, a bound
+input at bytes `[1024, 1152)` leaves room for two outstanding 512-byte
+allocations at `[0, 512)` and `[512, 1024)`.
+
+The runtime uses the same allocator for storage owned by a direct L2 run.
+Each submission has separate storage. Completion releases it automatically.
+A wait timeout leaves the reservation in place until a later wait or Worker
+shutdown drains the run. A clean `RunPreparationRefused` releases the
+temporary storage immediately. If execution may still be in progress after
+a native failure, close the Worker. It blocks further allocations, copies,
+releases and submissions, including calls with only scalar addresses.
+
 ### Initialize local SRAM before submission
 
 A local L3 `wsesim` Worker running `host_build_graph` can prepare static inputs
