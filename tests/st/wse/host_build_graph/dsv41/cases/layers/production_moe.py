@@ -7,12 +7,11 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""The MoE part of a C1 layer reference, taken from the Gate and FFN operator Goldens.
+"""The MoE part of a layer reference, shared by the SWA, C2 and C1 Goldens.
 
-Users are the L20, L24 and L25 layer Goldens. Production routing quantizes
-every row it dispatches with the round-up MX rule, including the rows that
-other ranks request, and runs the experts as an MXFP4 grouped matmul. The
-Gate and FFN operator Goldens model both.
+Production routing quantizes every row it dispatches with the round-up MX
+rule, including the rows that other ranks request, and runs the experts as
+an MXFP4 grouped matmul. The Gate and FFN operator Goldens model both.
 """
 
 from tests.st.wse.host_build_graph.dsv41.cases.ffn import golden as ffn_golden
@@ -46,9 +45,8 @@ def reference_experts(inputs, dispatch):
 def moe_outputs(inputs, front):
     """Dispatch and expert rows of a layer whose front ended at the gate.
 
-    ``front`` is the result of layer_math.evaluate_recipes. Its dispatch
-    input, choices and weights are the operands production hands to the
-    routing operator.
+    ``front`` supplies the dispatch input, choices and weights handed to
+    the routing operator.
     """
     # The rows other ranks request are inputs of the fixture. The input
     # factory quantizes them once with the round-up rule of production routing.

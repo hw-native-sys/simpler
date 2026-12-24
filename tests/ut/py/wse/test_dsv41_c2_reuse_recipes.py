@@ -46,7 +46,7 @@ class C2ReuseRecipesTest(unittest.TestCase):
     def test_reuse_build_enables_mla(self):
         descriptor = reuse_program.build(build_dir="build")["_layer"]
         self.assertIs(descriptor.options["flash_norm"], True)
-        self.assertIs(descriptor.options["recipes_bf16"], True)
+        self.assertNotIn("recipes_bf16", descriptor.options)
         self.assertIs(descriptor.options["c2_reuse_mla"], True)
 
     def test_a5_full_tile_and_empty_pool_do_not_clamp_peak_to_zero(self):
@@ -175,17 +175,14 @@ class C2ReuseRecipesTest(unittest.TestCase):
     def test_layer_reference_routes_all_c2_reuse_layers_to_evaluate_recipes(self):
         for layer in (3, 4, 9, 15):
             inp = SimpleNamespace(options={"layer": layer})
-            front = dict(dispatch_input="h", choices="c", weights="w")
-            experts = dict(expert=[], mapping=[])
+            result_data = dict(dispatch_input="h", choices="c", weights="w")
             with (
-                patch.object(layer_math, "evaluate_recipes", return_value=front) as eval_rec,
-                patch.object(layer_math, "evaluate_experts", return_value=experts) as eval_exp,
+                patch.object(layer_math, "evaluate_recipes", return_value=result_data) as eval_rec,
                 patch.object(layer_math, "layer_outputs", return_value={"out": np.zeros(1)}) as out_fn,
             ):
                 result = layer_math.layer_reference(inp)
             eval_rec.assert_called_once_with(inp, a5_mla=False, a5_mhc=False, wse_mhc=False, observations=None)
-            eval_exp.assert_called_once_with(inp, "h", "c", "w", projection_bf16=True)
-            out_fn.assert_called_once_with(inp, dict(front, **experts))
+            out_fn.assert_called_once_with(inp, result_data)
             self.assertIn("out", result)
 
     def test_c2_reuse_build_specs_enable_c2_reuse_mla_macro(self):

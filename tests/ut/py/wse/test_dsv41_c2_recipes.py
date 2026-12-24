@@ -68,7 +68,7 @@ class C2Recipes(unittest.TestCase):
             patch.object(full, "compile_children"),
         ):
             built = full.build(build_dir="build")
-        self.assertIs(built["_layer"].options["recipes_bf16"], True)
+        self.assertNotIn("recipes_bf16", built["_layer"].options)
         self.assertIs(front.call_args.kwargs["flash_norm"], True)
         self.assertIs(qw_build.call_args.kwargs["fused_q"], True)
         self.assertIs(key.call_args.kwargs["fused_k"], True)

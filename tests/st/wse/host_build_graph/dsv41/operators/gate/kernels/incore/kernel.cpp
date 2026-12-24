@@ -225,14 +225,10 @@ inline void pack_routed_input(
                 exchange::copy_bytes(s, external_s + 160 * row + g, QuantGroups);
             } else {
                 // Local rows quantize their BF16 input to FP8 E4M3 and E8M0.
-#if defined(DSV41_GATE_RECIPES_DISPATCH)
                 // Recipes routing-v2 rounds the MX32 E8M0 scale up for local routed rows.
                 // The shared slot keeps OCP and cross-rank requests copy prequantized FP8
                 // codes and scales.
                 quantize_mx32<true>(x_full + 5120 * tag.token + 32 * g, q, s);
-#else
-                quantize_mx32(x_full + 5120 * tag.token + 32 * g, q, s);
-#endif
             }
         }
     }

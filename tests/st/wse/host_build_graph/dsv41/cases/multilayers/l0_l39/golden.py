@@ -36,7 +36,7 @@ def make_inputs(step, root):
     options.update(layer=i, seed=41080 + i, expert_seed=41112 + i, index_seed=41083 + i)
     if step.family.endswith("_reuse"):
         options["connected_index"] = False
-    inp = sample(options, round_up_ep=step.family == "swa" or step.family.startswith("c1_"))
+    inp = sample(options)
     if inp.index is not None:
         inp = with_index_history(inp)
     if step.cache is not None and step.cache != i:
@@ -64,14 +64,7 @@ def _evaluate(step, inp):
         return evaluate_reuse(inp)
     if step.family == "swa":
         return layer_math.evaluate_swa(inp)
-    result = layer_math.evaluate_recipes(inp, wse_mhc=True)
-    if step.family == "c2_reuse":
-        result.update(
-            layer_math.evaluate_experts(
-                inp, result["dispatch_input"], result["choices"], result["weights"], projection_bf16=True
-            )
-        )
-    return result
+    return layer_math.evaluate_recipes(inp, wse_mhc=True)
 
 
 class Reference:

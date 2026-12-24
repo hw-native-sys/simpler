@@ -32,5 +32,4 @@ def make_inputs(case):
             layer=layer,
             input_pattern="embedding",
         ),
-        round_up_ep=True,
     )

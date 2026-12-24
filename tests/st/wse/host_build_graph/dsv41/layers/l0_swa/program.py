@@ -132,7 +132,7 @@ class Build:
 
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None, **kwargs):
-    options = {"flash_norm": True, "recipes_dispatch": True, "recipes_bf16": True, **kwargs}
+    options = {"flash_norm": True, **kwargs}
     return Build(platform, Path(build_dir), pto_isa_root, options)
 
 
@@ -144,8 +144,6 @@ def build_backbone(
     publish_layer_output=False,
     flash_norm=False,
     c2_reuse_mla=False,
-    recipes_dispatch=False,
-    recipes_bf16=False,
     compensated_wo_a=False,
     compensated_projection=False,
 ):
@@ -157,8 +155,6 @@ def build_backbone(
         publish_layer_output=publish_layer_output,
         flash_norm=flash_norm,
         c2_reuse_mla=c2_reuse_mla,
-        recipes_dispatch=recipes_dispatch,
-        recipes_bf16=recipes_bf16,
         compensated_wo_a=compensated_wo_a,
         compensated_projection=compensated_projection,
     )
@@ -356,12 +352,11 @@ def compile_children(built, *, include_front):
     )
     for name, module, flags in (
         ("hc_ffn", hc_program, {}),
-        ("gate", gate_program, {"recipes_dispatch": built.options.get("recipes_dispatch", False)}),
+        ("gate", gate_program, {}),
         (
             "ffn",
             ffn_program,
             {
-                "recipes_bf16": built.options.get("recipes_bf16", False),
                 "compensated_projection": built.options.get("compensated_projection", False),
             },
         ),

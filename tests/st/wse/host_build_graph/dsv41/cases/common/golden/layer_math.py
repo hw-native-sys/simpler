@@ -25,14 +25,13 @@ from ...layers.production_moe import moe_outputs
 from . import engram, remote_experts
 from .attention import attend, c1_reuse_attention, read_bf16, rotate, update_window, window_projection, wo
 from .cann_hc import RMS_NORM_EPS, hc_post, hc_pre, hc_pre_rms, recipes_rms_norm
-from .expert_projection import decoded_weight, expert_outputs
 from .experts import route_capacity
 from .gate import gate_reference, select_from_logits
 from .index_encoding import fp4_pack
 from .index_projection import fused_query_packet, latent, norm
 from .index_search import dequant, main_cache_encoding, position_scores
 from .mix import attention_coefficients, hc_results
-from .numerics import bf16, mx_decode, mx_quantize, rms_norm, round_fp64_to_bf16
+from .numerics import bf16, mx_decode, mx_quantize, rms_norm
 from .projection import recipes_mx_dot
 from .quant import quantize
 
@@ -220,34 +219,10 @@ def _evaluate_c1_reuse(inputs):
     hidden = post["norm"]
     gw, bias = inputs.gate
     choices, weights = gate_reference(hidden, gw, bias)
-    outputs.update(evaluate_experts(inputs, hidden, choices, weights))
+    outputs.update(dispatch_input=hidden, choices=choices, weights=weights)
+    outputs.update(moe_outputs(inputs, outputs))
     outputs.update(post_z=z, ffn_coeff=post["coefficients"])
     return outputs
-
-
-def evaluate_experts(inputs, hidden, choices, weights, *, projection_bf16=False):
-    cfg = inputs.options
-    mapped = []
-    for slot, itinerary in enumerate(cfg["slot_rows"]):
-        route = [(rank, token) for rank, token in itinerary]
-        if slot == 3:
-            mapped.append(route)
-            continue
-        current = [(r, t) for r, t in route if r or slot in choices[t]]
-        current += [(0, t) for t in range(8) if (0, t) not in route and slot in choices[t]]
-        mapped.append(current)
-    rows = expert_outputs(
-        cfg.get("expert_seed", 41112),
-        hidden,
-        "ocp_e4m3",
-        "ocp_e4m3",
-        local_routes=True,
-        slot_maps=mapped,
-        weights=inputs.expert_weights,
-        external=inputs.tensors["ep"].data,
-        projection_bf16=projection_bf16,
-    )
-    return dict(expert=list(rows), mapping=mapped, choices=choices, weights=weights, dispatch_input=hidden)
 
 
 def tail_outputs(inputs, data):
@@ -487,47 +462,6 @@ def _recipes_select_ids(cfg, qr, hidden, sample, split_k, split_s, split_pages, 
     return ids
 
 
-def _recipes_expert_outputs(seed, shared, slot_maps, weights, external):
-    fixture_columns = np.diff(16 * (320 * np.arange(37) // 36))
-    for slot in range(4):
-        route = np.asarray(slot_maps[slot], dtype=np.int32).reshape(-1, 2)
-        if not len(route):
-            yield np.empty((0, 5120), np.float32)
-            continue
-        x = shared[route[:, 1]] if slot == 3 else external[route[:, 0], route[:, 1]].copy()
-        if slot < 3:
-            local = route[:, 0] == 0
-            x[local] = shared[route[local, 1]]
-        inp = mx_decode(*quantize(x, "ocp_e4m3")).astype(np.float64)
-        w_gate = np.concatenate([decoded_weight(weights, seed, slot, j, 0, 64, 5120) for j in range(36)], axis=0)
-        w_up = np.concatenate([decoded_weight(weights, seed, slot, j, 1, 64, 5120) for j in range(36)], axis=0)
-        w_down = np.concatenate(
-            [decoded_weight(weights, seed, slot, j, 2, int(w), 2304) for j, w in enumerate(fixture_columns)], axis=0
-        )
-        # Gate/Up grouped matmul publishes BF16. An intermediate FP32 cast
-        # can turn a near-midpoint result into a tie before SwiGLU.
-        gate = np.minimum(round_fp64_to_bf16(inp @ w_gate.astype(np.float64).T), np.float32(10.0))
-        up = np.clip(round_fp64_to_bf16(inp @ w_up.astype(np.float64).T), np.float32(-10.0), np.float32(10.0))
-        with np.errstate(over="ignore"):
-            hidden = (gate / (np.float32(1.0) + np.exp(-gate))) * up
-        # Matches cann-recipes-infer swiglu_group_quant(quant_mode=1, round_scale=True, clamp_limit=10.0).
-        hq, hs = mx_quantize(hidden, round_input=False)
-        yield bf16((mx_decode(hq, hs).astype(np.float64) @ w_down.astype(np.float64).T).astype(np.float32))
-
-
-def recipes_routes(cfg, choices):
-    mapped = []
-    for slot, itinerary in enumerate(cfg["slot_rows"]):
-        route = [(rank, token) for rank, token in itinerary]
-        if slot == 3:
-            mapped.append(route)
-            continue
-        current = [(r, t) for r, t in route if r or slot in choices[t]]
-        current += [(0, t) for t in range(8) if (0, t) not in route and slot in choices[t]]
-        mapped.append(current)
-    return mapped
-
-
 def evaluate_recipes(inputs, *, a5_mla=False, a5_mhc=False, wse_mhc=False, observations=None):
     """End-to-end Recipes evaluation for C2 Full and Reuse, C1 Full and C1 Reindex."""
     cfg = inputs.options
@@ -613,25 +547,18 @@ def evaluate_recipes(inputs, *, a5_mla=False, a5_mhc=False, wse_mhc=False, obser
     gw, bias = inputs.gate
     choices, weights = select_from_logits(bf16(hidden) @ bf16(gw).T, bias, upstream=True)
     outputs.update(choices=choices, weights=weights, dispatch_input=hidden, post_z=z, ffn_coeff=post["coefficients"])
-    if family in ("c1_full", "c1_reindex"):
-        if observations is not None:
-            observations.update(
-                attn_coefficients=coeff,
-                attn_norm=mix["norm"],
-                qa=qa,
-                qr=qr,
-                window=window,
-                attn_residual=z,
-                ffn_coefficients=post["coefficients"],
-                ffn_norm=hidden,
-            )
-        outputs.update(moe_outputs(inputs, outputs))
-    elif not reuse:
-        mapped = recipes_routes(cfg, choices)
-        rows = _recipes_expert_outputs(
-            cfg.get("expert_seed", 41112), hidden, mapped, inputs.expert_weights, inputs.tensors["ep"].data
+    if family in ("c1_full", "c1_reindex") and observations is not None:
+        observations.update(
+            attn_coefficients=coeff,
+            attn_norm=mix["norm"],
+            qa=qa,
+            qr=qr,
+            window=window,
+            attn_residual=z,
+            ffn_coefficients=post["coefficients"],
+            ffn_norm=hidden,
         )
-        outputs.update(expert=list(rows), mapping=mapped)
+    outputs.update(moe_outputs(inputs, outputs))
     return outputs
 
 
@@ -889,10 +816,6 @@ def layer_reference(inp, *, a5_mla=False, a5_mhc=False, wse_mhc=False, observati
         )
     else:
         result = _evaluate_c1_reuse(inp)
-    if family == "c2_reuse":
-        result.update(
-            evaluate_experts(inp, result["dispatch_input"], result["choices"], result["weights"], projection_bf16=True)
-        )
     expected = layer_outputs(inp, result)
     if engram_y is not None:
         expected["engram_y"] = engram_y

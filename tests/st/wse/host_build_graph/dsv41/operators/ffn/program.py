@@ -39,18 +39,6 @@ def down_partition(revised):
     return (16 * (320 * tiles // 36)).astype("<u4")
 
 
-class Compiler(KernelCompiler):
-    def __init__(self, platform, *, recipes_bf16):
-        super().__init__(platform)
-        self.recipes_bf16 = recipes_bf16
-
-    def _sim_incore_compile_flags(self, core_type):
-        return [
-            *super()._sim_incore_compile_flags(core_type),
-            *(["-DDSV41_FFN_RECIPES_BF16"] if self.recipes_bf16 else []),
-        ]
-
-
 @dataclass
 class Program:
     orchestration: bytes
@@ -72,9 +60,9 @@ class Program:
         )
 
 
-def build(platform="wsesim", *, build_dir, pto_isa_root=None, recipes_bf16=True, compensated_projection=False):
+def build(platform="wsesim", *, build_dir, pto_isa_root=None, compensated_projection=False):
     """Build the selected arithmetic mode and the shared FFN deployment."""
-    compiler = Compiler(platform, recipes_bf16=recipes_bf16)
+    compiler = KernelCompiler(platform)
     root = Path(__file__).parent / "kernels"
     build_dir = Path(build_dir)
     build_dir.mkdir(parents=True, exist_ok=True)

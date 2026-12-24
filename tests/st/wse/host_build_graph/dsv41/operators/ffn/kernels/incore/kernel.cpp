@@ -98,10 +98,8 @@ accumulate_projection(Projection<Compensated> &output, Projection<Compensated> &
         TMATMUL_MX(partial, x, xs, w, ws);
         two_sum(output.value, error, previous.value, partial);
         TADD(output.residual, previous.residual, error);
-#ifdef DSV41_FFN_RECIPES_BF16
     } else if constexpr (std::is_same_v<W, CubeTileN8<F4, 128, 32>>) {
         TMATMUL_MX_ACC(output.value, previous.value, x, xs, w, ws, fixp::Options<FixpAttr::keep_acc()>{});
-#endif
     } else {
         // The shared expert and FP32 SwiGLU paths use panel_dot. MX_ACC
         // would seed the panel's first FMA with the previous sum.
@@ -118,7 +116,6 @@ activate_quantize(F8 *hq, E8 *hs, unsigned row, unsigned column, ProjectionTile 
     CubeAccumulatorM32<float, 8, 32, 8, 1> maximum, scale;
     CubeAccumulatorM32<E8, 8, 32, 8, 1> encoded_scale;
     CubeAccumulatorM32<F8, 8, 32> codes;
-#ifdef DSV41_FFN_RECIPES_BF16
     // Match Recipes by rounding Gate/Up FP32 accumulators to BF16 with ties to even
     // before SwiGLU, then converting back to FP32 and continuing computation in the accumulator tiles.
     CubeAccumulatorM32<BF, 8, 32> gate_bf, up_bf;
@@ -126,7 +123,6 @@ activate_quantize(F8 *hq, E8 *hs, unsigned row, unsigned column, ProjectionTile 
     TCVT<LINX_RNE>(up_bf, up);
     TCVT(gate, gate_bf);
     TCVT(up, up_bf);
-#endif
     TMINS(gc, gate, 10.f);
     TMAXS(ul, up, -10.f);
     TMINS(uc, ul, 10.f);
