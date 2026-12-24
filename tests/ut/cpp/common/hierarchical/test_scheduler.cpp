@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <poll.h>
 #include <signal.h>
@@ -430,12 +431,14 @@ private:
         }
 
         uint8_t callable_hash0 = static_cast<uint8_t>(frame[MAILBOX_OFF_TASK_CALLABLE_HASH]);
-        // The frame carries the wire blob, so decode it the way a real child does.
-        TaskArgsView view =
-            read_blob(reinterpret_cast<const uint8_t *>(frame) + MAILBOX_OFF_TASK_ARGS_BLOB, MAILBOX_ARGS_CAPACITY);
+        // A template frame carries only a name. The fixture opens it while the frame is held.
+        uint64_t template_bytes = 0;
+        std::memcpy(&template_bytes, frame + MAILBOX_OFF_CALLABLE, sizeof(template_bytes));
         uint64_t tensor_key = 0;
-        if (view.tensor_count > 0) {
-            tensor_key = view.tensors(0).buffer.identity.buffer_id;
+        if (template_bytes == 0) {
+            TaskArgsView view =
+                read_blob(reinterpret_cast<const uint8_t *>(frame) + MAILBOX_OFF_TASK_ARGS_BLOB, MAILBOX_ARGS_CAPACITY);
+            if (view.tensor_count > 0) tensor_key = view.tensors(0).buffer.identity.buffer_id;
         }
         {
             std::lock_guard<std::mutex> lk(dispatched_mu);
@@ -5833,6 +5836,74 @@ TEST_F(GroupSchedulerFixture, SpmdRankZeroConsumerWaitsForLastMember) {
     wait_consumed(consumer.task_slot);
     wait_consumed(group.task_slot);
     wait_consumed(producer.task_slot);
+}
+
+TEST_F(GroupSchedulerFixture, CancellationAfterOneAckKeepsTemplateOpenUntilGroupConsumption) {
+    orch.set_scheduler_loop_mutex(&sched.loop_mutex());
+    worker_a.hold_next_request_frames(1);
+    worker_b.hold_next_request_frames(1);
+    SpmdTaskArgs plan;
+    plan.scalars.emplace_back(std::vector<uint64_t>{17, 41});
+    const auto prepared = LocalSpmdGroup::prepare(plan, {0, 1}, {}, "1a23f678");
+    ASSERT_TRUE(prepared);
+    const auto slot = orch.submit_local_spmd(C(42), *prepared, cfg, {}).task_slot;
+    orch.close_run_submission(run_id);
+    ASSERT_TRUE(worker_a.wait_held_frames(1));
+    ASSERT_TRUE(worker_b.wait_held_frames(1));
+
+    // Each child must open by name independently. No mapping or descriptor survives an ACK.
+    std::string name;
+    auto read_member = [&](MockMailboxWorker &worker, uint64_t expected) {
+        const auto record = worker.dispatched_records().front();
+        const auto *entry = test_entry(worker.mailbox, record.entry_index);
+        const char *frame = test_task_frame(worker.mailbox, record.frame_index);
+        uint64_t bytes = 0;
+        std::memcpy(&bytes, frame + MAILBOX_OFF_CALLABLE, sizeof(bytes));
+        ASSERT_EQ(bytes, spmd_wire_size(plan, 2));
+        const char *blob = frame + MAILBOX_OFF_TASK_ARGS_BLOB;
+        const auto path = "/" + std::string(blob, strnlen(blob, CTRL_SHM_NAME_BYTES));
+        if (name.empty()) name = path;
+        ASSERT_EQ(path, name);
+        const int fd = shm_open(path.c_str(), O_RDONLY, 0);
+        ASSERT_GE(fd, 0) << std::strerror(errno);
+        void *mapping = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        ASSERT_NE(mapping, MAP_FAILED);
+        TaskArgs args;
+        EXPECT_NO_THROW(
+            args = read_spmd_member(static_cast<const uint8_t *>(mapping), bytes, entry->group_index, entry->group_size)
+        );
+        munmap(mapping, bytes);
+        ASSERT_EQ(args.scalar_count(), 1);
+        EXPECT_EQ(args.scalar(0), expected);
+    };
+    ASSERT_NO_FATAL_FAILURE(read_member(worker_a, 17));
+    worker_a.release_one_held_frame();
+    ASSERT_TRUE(worker_a.wait_acknowledged(1));
+    orch.request_parent_cancel(run_id);
+    const auto *peer = test_entry(worker_b.mailbox, worker_b.dispatched_records().front().entry_index);
+    ASSERT_EQ(__atomic_load_n(&peer->peer_cancel_requested, __ATOMIC_ACQUIRE), 1);
+    worker_a.complete_with_error("parent cancelled");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (S(slot).group_terminal_count.load() == 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    ASSERT_EQ(S(slot).group_terminal_count.load(), 1);
+    ASSERT_EQ(worker_b.acknowledged.load(), 0u);
+    ASSERT_NO_FATAL_FAILURE(read_member(worker_b, 41));
+    worker_b.release_one_held_frame();
+    ASSERT_TRUE(worker_b.wait_acknowledged(1));
+
+    // Both frames can now be refilled, but the second member has not retired.
+    const int live = shm_open(name.c_str(), O_RDONLY, 0);
+    ASSERT_GE(live, 0);
+    close(live);
+    worker_b.complete_with_error("parent cancelled");
+    ASSERT_NO_FATAL_FAILURE(wait_consumed(slot));
+    const int stale = shm_open(name.c_str(), O_RDONLY, 0);
+    const int error = errno;
+    if (stale >= 0) close(stale);
+    ASSERT_LT(stale, 0);
+    EXPECT_EQ(error, ENOENT);
 }
 
 TEST_F(GroupSchedulerFixture, GroupCompletesOnlyWhenAllDone) {

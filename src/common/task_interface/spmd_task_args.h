@@ -21,8 +21,7 @@
 
 #include "task_args_wire.h"
 
-// Host-only submission template. The parent publishes ordinary TaskArgs after
-// resolving every member, so neither the scheduler nor the mailbox sees slots.
+// The submission template owns its sources. The shared representation contains only values.
 struct SpmdTaskArgs {
     struct TensorSlot {
         std::vector<Tensor> sources;
@@ -34,7 +33,7 @@ struct SpmdTaskArgs {
         int64_t rank_stride_bytes;
         std::string name;
 
-        void append(TaskArgs &args, size_t rank, size_t count) const;
+        Tensor view(size_t rank, size_t count, TensorTransfer *request = nullptr) const;
     };
 
     struct DomainIndex {
@@ -48,8 +47,17 @@ struct SpmdTaskArgs {
     std::vector<ScalarSlot> scalars;
     TaskArgs dependencies;
 
+    Tensor checked_tensor(size_t index, size_t rank, int32_t worker, size_t count, TensorTransfer *request) const;
     TaskArgs resolve(size_t rank, const std::vector<int32_t> &workers, const Contexts &contexts) const;
 };
+
+// All workers share one column image. The reader takes the exact image size and
+// the logical rank in submission order, independently of the physical worker ID.
+size_t spmd_wire_size(const SpmdTaskArgs &plan, size_t count);
+void write_spmd_wire(
+    uint8_t *dst, size_t capacity, const SpmdTaskArgs &plan, size_t count, const SpmdTaskArgs::Contexts &contexts
+);
+TaskArgs read_spmd_member(const uint8_t *src, size_t size, size_t rank, size_t count);
 
 // One lazy pool per L3 parent orchestrator. Helpers only read native snapshots.
 // All helpers finish the current generation before the caller can release its storage.

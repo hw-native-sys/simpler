@@ -567,9 +567,9 @@ class Orchestrator:
                     completion,
                 )
 
-    def _expand_spmd(
+    def _spmd_snapshot(
         self, args: SpmdTaskArgs, workers: list[int], remote_chips: list[bool], context_domains: list[CommDomainHandle]
-    ) -> list[TaskArgs]:
+    ):
         direct_mpi = any(remote_chips)
         if direct_mpi:
             assert self._worker is not None
@@ -604,10 +604,7 @@ class Orchestrator:
                     )
                 row.append(ctx.device_ctx)
             contexts.append(row)
-        members = self._spmd_expander.expand(plan, workers, contexts)
-        if direct_mpi and domains:
-            _bind_spmd_domain_slots(plan, domains, workers, members)
-        return members
+        return plan, domains, contexts
 
     def submit_next_level_group(  # noqa: PLR0912 -- linear per-member sidecar + eligibility + kind4-provenance passes, one branch each
         self,
@@ -673,7 +670,16 @@ class Orchestrator:
         if isinstance(args_list, SpmdTaskArgs):
             if target_namespace != "LOCAL_CHIP":
                 raise ValueError("SpmdTaskArgs requires an L3-to-L2 CHIP submission")
-            args_list = self._expand_spmd(args_list, worker_ids, remote_chips, context_domains)
+            plan, domains, contexts = self._spmd_snapshot(args_list, worker_ids, remote_chips, context_domains)
+            if self._worker is not None and not any(remote_chips) and ccu_bindings is None:
+                group = self._worker._prepare_local_spmd(plan, worker_ids, contexts, context_domains)
+                if group is not None:
+                    eligible = [eligible_worker_ids] * len(worker_ids) if eligible_worker_ids else []
+                    with _admit_next_level_submission(self._worker, callable_handle, worker_ids):
+                        return self._o.submit_local_spmd(digest, kind, target_namespace, group, cfg, eligible)
+            args_list = self._spmd_expander.expand(plan, worker_ids, contexts)
+            if any(remote_chips) and domains:
+                _bind_spmd_domain_slots(plan, domains, worker_ids, args_list)
         c_args_list = []
         explicit_remote_sidecars = []
         has_explicit_remote_sidecar = False

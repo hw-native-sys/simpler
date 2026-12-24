@@ -31,6 +31,7 @@ add_library(hierarchical_objs OBJECT
     ${HIERARCHICAL_SRC_DIR}/worker_manager.cpp
     ${HIERARCHICAL_SRC_DIR}/scheduler.cpp
     ${HIERARCHICAL_SRC_DIR}/worker.cpp
+    ${SIMPLER_SRC}/common/task_interface/spmd_task_args.cpp
     ${WORKER_SRC_DIR}/chip_run_lane.cpp
     ${WORKER_SRC_DIR}/chip_worker.cpp
     ${WORKER_SRC_DIR}/native_submission_state.cpp
@@ -75,9 +76,7 @@ macro(hierarchical_case src)
 endmacro()
 
 # Brings its own host-span capture adapter, so it takes no default one.
-simpler_ut_plain_case(test_scheduler.cpp
-    SOURCES ${SIMPLER_SRC}/common/task_interface/spmd_task_args.cpp
-    OBJS hierarchical_objs LABEL no_hardware)
+simpler_ut_plain_case(test_scheduler.cpp OBJS hierarchical_objs LABEL no_hardware)
 if(UNIX AND NOT APPLE)
     target_link_libraries(test_scheduler PRIVATE rt)
 endif()
@@ -109,6 +108,7 @@ simpler_ut_glob_cases(hierarchical_case)
 target_sources(test_chip_run_lane_joined_launch PRIVATE ${CMAKE_SOURCE_DIR}/support/chip_run_allocation_fault.cpp)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_orchestrator PRIVATE "LINKER:--wrap=posix_fallocate")
     target_link_options(test_mailbox_registration PRIVATE "LINKER:--wrap=waitpid")
     target_link_options(test_device_execution_owners PRIVATE "LINKER:--wrap=pthread_atfork")
     # libstdc++ condition_variable::wait(unique_lock<mutex>&), called by the predicate overload.

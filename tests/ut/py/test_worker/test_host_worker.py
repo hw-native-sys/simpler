@@ -1456,6 +1456,78 @@ class _TwoFrameLoopHarness:
                 payload.unlink()
 
 
+@pytest.mark.parametrize("padded", [False, True], ids=["exact", "16KiB"])
+@pytest.mark.parametrize("fault", ["missing", "length", "decode"])
+def test_chip_child_returns_failed_spmd_frame_before_reuse(monkeypatch, fault, padded):
+    # One scalar column with distinct values for the two logical ranks.
+    wire = struct.pack("=5I2Q", 0x53504D44, 2, 0, 1, 2, 17, 41)
+    template = SharedMemory(create=True, size=16 * 1024 if padded else len(wire))
+    harness = _TwoFrameLoopHarness()
+    ack_at_failure = []
+
+    def ack(index):
+        return _mailbox_load_u64(
+            harness.mailbox_addr + harness._entry_offset(index) + worker_mod._OFF_ENTRY_FRAME_CONSUMED_GENERATION
+        )
+
+    def record_terminal(address, value):
+        if address == harness.state_addr(0) and value == worker_mod._TASK_FAILED:
+            ack_at_failure.append((ack(0), _mailbox_load_i32(harness.frame_state_addr(0))))
+        _mailbox_store_i32(address, value)
+
+    def publish(index, name, size):
+        harness.publish(
+            index,
+            index + 1,
+            run_id=5 + index,
+            generation=11 + index,
+            frame_index=0,
+            state=_IDLE,
+            group_index=index,
+            group_size=2,
+        )
+        offset = harness._frame_offset(0)
+        struct.pack_into("=Q", harness.buf, offset + worker_mod._OFF_CALLABLE, size)
+        start = offset + worker_mod._OFF_TASK_ARGS_BLOB
+        harness.buf[start : start + worker_mod._CTRL_SHM_NAME_BYTES] = name.encode().ljust(
+            worker_mod._CTRL_SHM_NAME_BYTES, b"\0"
+        )
+        _mailbox_store_i32(harness.frame_state_addr(0), worker_mod._TASK_READY)
+
+    try:
+        assert template.buf is not None
+        template.buf[: len(wire)] = wire
+        monkeypatch.setattr(worker_mod, "_mailbox_store_i32", record_terminal)
+        if fault == "missing":
+            publish(0, template.name + "_missing", len(wire))
+            reason = b"FileNotFoundError"
+        elif fault == "length":
+            publish(0, template.name, template.size + 1)
+            reason = b"Group template length exceeds shared memory capacity"
+        else:
+            template.buf[0] ^= 1
+            publish(0, template.name, len(wire))
+            reason = b"invalid SPMD template header"
+        harness.start()
+        harness.wait_state(0, worker_mod._TASK_FAILED)
+        assert ack_at_failure == [(1, _IDLE)]
+        error = harness._entry_offset(0) + worker_mod._OFF_ENTRY_ERROR_TEXT
+        assert reason in bytes(harness.buf[error : error + MAILBOX_ERROR_MSG_SIZE])
+        assert not harness.cw.prepare_identities
+
+        template.buf[: len(wire)] = wire
+        publish(1, template.name, len(wire))
+        assert harness.cw.launched[1].wait(5.0)
+        assert (ack(0), ack(1)) == (1, 2)
+        assert harness.cw._runs[0].submission.args.scalar(0) == 41
+        harness.cw.completed[1].set()
+        harness.wait_state(1, worker_mod._TASK_DONE)
+    finally:
+        harness.close()
+        template.close()
+        template.unlink()
+
+
 def test_two_frame_stages_b_without_native_prepare_until_a_finalizes():
     harness = _TwoFrameLoopHarness(chip_runtime="tensormap_and_ringbuffer")
     try:

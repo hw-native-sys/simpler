@@ -24,6 +24,7 @@ from simpler.task_interface import (
     CallConfig,
     ChipCallable,
     DataType,
+    SpmdTaskArgs,
     TaskArgs,
     TensorTransfer,
     _materialize_chip_task_args,
@@ -170,6 +171,43 @@ def dispatch_both(l3):
         orch.submit_next_level_group(l3.handle, [_args(l3.native)] * 2, config, workers=[0, 1])
 
     return callback
+
+
+@pytest.mark.parametrize("transfer", [TensorTransfer.NONE, TensorTransfer.H2D, TensorTransfer.MAP])
+def test_tmr_spmd_uses_member_dispatch_only_for_owned_host_mappings(l3, transfer):
+    worker = l3.worker
+    l3.transport.malloc.side_effect = (0x10000, 0x20000)
+    memories = [worker.device_memory(worker_id=rank) for rank in range(2)]
+    buffers = [memory.malloc(64) for memory in memories]
+    device = SpmdTaskArgs()
+    device.add_tensor([buf.tensor((4,), DataType.INT32) for buf in buffers])
+    scalar = SpmdTaskArgs()
+    scalar.add_scalar([1, 2])
+    host = SpmdTaskArgs()
+    host.add_tensor(l3.native, transfer=transfer)
+
+    def callback(orch, _outer, config):
+        assert worker._host_group_mappings is not None
+        with pytest.raises(ValueError, match="expected worker 1"):
+            orch.submit_next_level_group(l3.handle, device, config, workers=[1, 0])
+        orch.submit_next_level_group(l3.handle, device, config, workers=[0, 1])
+        orch.submit_next_level_group(l3.handle, scalar, config, workers=[0, 1])
+        assert l3.native_orch.submit_local_spmd.call_count == 2
+        l3.native_orch.submit_next_level_group.assert_not_called()
+        orch.submit_next_level_group(l3.handle, host, config, workers=[0, 1])
+
+    pending = worker.submit(worker.register(callback, kind="orch"), TaskArgs())
+    l3.native_orch.submit_next_level_group.assert_called_once()
+    assert all(chip._map_host_ddr.called == (transfer == TensorTransfer.MAP) for chip in l3.chips)
+    with pytest.raises(RuntimeError, match="in-flight"):
+        memories[1].free(buffers[1])
+    with pytest.raises(RuntimeError, match="in-flight"):
+        worker.release_buffer(l3.table)
+    pending.wait()
+    for memory, buf in zip(memories, buffers, strict=True):
+        memory.free(buf)
+    worker.release_buffer(l3.table)
+    assert l3.table.closed and l3.table.unlinked
 
 
 @pytest.mark.parametrize(("platform", "outer_none"), [("a5", False), ("a5", True), ("a2a3", False)])

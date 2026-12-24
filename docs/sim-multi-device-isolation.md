@@ -20,7 +20,10 @@ Main process (Scheduler)
                                                 ← isolated globals
 ```
 
-Communication uses a fixed-size (`MAILBOX_SIZE`-byte) shared-memory mailbox per chip — the same layout used for SUB-type workers. The parent copies `ChipStorageTaskArgs` into the mailbox; the child copies it to heap before calling `run_runtime` (sim runtime requires heap-backed args, not mmap-backed).
+Each chip has a [local mailbox](worker-manager.md#34-frame-layout).
+The parent sends inline arguments or a reference to a shared CHIP template.
+The child constructs its own `TaskArgs` and materializes `ChipStorageTaskArgs`
+in its process before calling the simulator.
 
 ## Why Not Fix the Globals
 

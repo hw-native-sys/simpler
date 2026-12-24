@@ -15,21 +15,11 @@ mailbox control plane, but integer callable slots are target-local internals.
 They are never requested by the parent and never returned in public handles or
 control replies.
 
-Task dispatch:
-
-```text
-MAILBOX_OFF_TASK_CALLABLE_HASH:
-  callable_hash_digest: uint8[32]
-
-MAILBOX_OFF_TASK_ARGS_BLOB:
-  TaskArgs blob
-```
-
-The receiving child resolves the digest through its own local identity table:
-
-```text
-hashid digest -> target-local slot -> executable callable state
-```
+For [task dispatch](worker-manager.md#34-frame-layout), the same callable
+digest precedes either inline arguments or a shared CHIP template reference.
+The child resolves that digest through its local identity table to select
+the executable callable slot. The register and unregister commands below
+use the separate base control frame.
 
 Register control:
 

@@ -116,6 +116,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _MpiDirectTransportHub,
     _publish_staged_and_wait_activate,
     _read_control_copy_request,
+    _read_spmd_member,
     _region_vmm_granularity,
     _RunBufferUses,
     _set_host_span_level_prefix,
@@ -488,7 +489,7 @@ _DISPOSITION_NONE = 0
 _VALIDATED_ONLY = 1
 _NATIVE_PREPARED = 2
 _TASK_ACCEPTED = 1
-_TASK_PROTOCOL_VERSION = 12
+_TASK_PROTOCOL_VERSION = 13
 
 # A request frame's own header: which run-state entry this payload belongs to,
 # that entry's generation, and this frame's generation — which the child echoes
@@ -3982,7 +3983,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             entry_addr = entry_addrs[entry_index]
             try:
                 identity = _read_run_entry_identity(entry_buf)
-                protocol, run_id, slot_id, generation, dispatch_id, _task_slot, _group_index, _group_size = identity
+                protocol, run_id, slot_id, generation, dispatch_id, _task_slot, group_index, group_size = identity
                 pipeline_slot, pipeline_reserved, pipeline_generation = _PIPELINE_LEASE_FMT.unpack_from(
                     frame_buf, _OFF_PIPELINE_LEASE
                 )
@@ -4013,7 +4014,29 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 staged_config, staged_provenance = read_task_config(frame_buf, identity, digest)
                 # The args blob is the last thing read out of the frame, and the
                 # only thing that still needs it.
-                args = read_args_from_blob(frame_addrs[frame_index] + _OFF_TASK_ARGS_BLOB, _MAILBOX_ARGS_CAPACITY)
+                template_bytes = struct.unpack_from("Q", frame_buf, _OFF_CALLABLE)[0]
+                if template_bytes:
+                    read_start = time.monotonic_ns() if _host_spans_active() else 0
+                    name = _read_shm_name(frame_buf, _OFF_TASK_ARGS_BLOB)
+                    with contextlib.closing(SharedMemoryAttachment.from_name(name)) as template:
+                        # The OS may round the mapping up to a page. Only the declared bytes are wire data.
+                        if template_bytes > template.size:
+                            raise RuntimeError("Group template length exceeds shared memory capacity")
+                        assert template.buf is not None
+                        with template.buf[:template_bytes] as payload:
+                            args = _read_spmd_member(payload, group_index, group_size)
+                    if read_start:
+                        _emit_host_span(
+                            "chip.spmd_read",
+                            run_id,
+                            0,
+                            0,
+                            read_start,
+                            time.monotonic_ns() - read_start,
+                            f"run_id={run_id} task_slot={_task_slot} group_index={group_index} group_size={group_size}",
+                        )
+                else:
+                    args = read_args_from_blob(frame_addrs[frame_index] + _OFF_TASK_ARGS_BLOB, _MAILBOX_ARGS_CAPACITY)
                 staged = _StagedRun(
                     index=entry_index,
                     entry_buf=entry_buf,
@@ -6478,6 +6501,9 @@ class _DeviceAllocations:
 
     def allow_mapped_worker(self, identity: CanonicalIdentity, worker: int) -> None:
         self._table.allow_mapped_worker(identity, worker)
+
+    def check_spmd(self, group, touched: _RunBufferUses) -> _RunBufferUses | None:
+        return self._table._check_spmd(group, touched)
 
     def check_group(
         self, members: list[TaskArgs], workers: list[int], touched: _RunBufferUses
@@ -15402,6 +15428,41 @@ class Worker:
         """Every tensor arg's identity in ``args``."""
         return set(args.identities())
 
+    def _prepare_local_spmd(self, plan, workers, contexts, context_domains):
+        """Authorize a shared template while the callback owns its backing resources."""
+        resources = self._building_run_resources
+        if resources is None:
+            return None
+        prepared = plan._local_group(workers, contexts, self._shm_token)
+        if prepared is None:
+            return None
+        group, host = prepared
+        # MAP already requires member binding. TMR also registers this Worker's
+        # POSIX backings for ordinary Host transfers (ParentHostMappings._select).
+        if self._host_group_mappings is not None and any(
+            desc.backend_kind == BackendKind.POSIX_SHM and desc.identity in self._buffers for _, _, desc in host
+        ):
+            return None
+        self._check_group_host_sources(host, workers, plan)
+        for target in workers:
+            self._require_child_available(target)
+        with self._child_prov_lock:
+            # Alias checks need every operand, including identities retained earlier in this run.
+            check_aliases = bool(self._fixed_windows or self._gm_source_references)
+            touched = _RunBufferUses() if check_aliases else resources.touched_identities
+            pending = self._child_alloc.check_spmd(group, touched)
+            if pending is None:
+                # Let the per-member validator report the offending operand.
+                return None
+            if check_aliases and (
+                not pending.isdisjoint(self._gm_source_references)
+                or not pending.isdisjoint(self._fixed_allocations)
+                or any(window.identity in pending for window in self._fixed_windows.values())
+            ):
+                return None
+            self._record_submission_uses((), context_domains, pending=pending, provenance_locked=True)
+        return group
+
     def _check_group_allocations_locked(self, members: list[TaskArgs], workers: list[int]) -> _RunBufferUses | None:
         resources = self._building_run_resources
         if resources is None:
@@ -19827,7 +19888,7 @@ class Worker:
         if errors:
             raise errors[0]
 
-    def _host_domain_owner_exited(self, token_prefix: str, group: str) -> bool:
+    def _shm_owner_exited(self, token_prefix: str, group: str) -> bool:
         if not re.fullmatch(r"[0-9a-f]{1,8}", group):
             return False
         pgid = int(group, 16)
@@ -19837,14 +19898,14 @@ class Worker:
             if self.level != 3 or token_prefix != self._shm_token[:8]:
                 return False
             if self._chip_pids or self._cleanup_journal.has_kind("child"):
-                raise RuntimeError("Host domain still has unconfirmed L2 child exit")
+                raise RuntimeError("Shared memory owner still has unconfirmed L2 child exit")
             return True
         # A reaped nested L3 may have left L2 descendants in its group.
         try:
             os.killpg(pgid, 0)
         except ProcessLookupError:
             return True
-        raise RuntimeError(f"Host domain process group {pgid} is still alive")
+        raise RuntimeError(f"Shared memory owner process group {pgid} is still alive")
 
     def _unlink_shm_namespace(self, protected_names: set[str]) -> None:
         """Unlink orphan shared memory belonging to this exact startup tree."""
@@ -19858,10 +19919,10 @@ class Worker:
                 continue
             try:
                 parts = entry.name.split("-", 4)
-                if parts[2] in ("a3", "h"):
-                    if len(parts) != 5 or not self._host_domain_owner_exited(parts[1], parts[3]):
+                if parts[2] in ("a3", "h", "g"):
+                    if len(parts) != 5 or not self._shm_owner_exited(parts[1], parts[3]):
                         continue
-                    # Native creators are untracked and may die before reserving the window.
+                    # Native creators can exit before reserving a window or group template.
                     import _posixshmem  # noqa: PLC0415
 
                     _posixshmem.shm_unlink(f"/{entry.name}")
@@ -19879,7 +19940,7 @@ class Worker:
             raise errors[0]
 
     def _unlink_comm_marker_group(self, token: str, group: str, directory: str) -> None:
-        if not self._host_domain_owner_exited(token[:8], group):
+        if not self._shm_owner_exited(token[:8], group):
             return
         errors: list[BaseException] = []
         with os.scandir(directory) as entries:

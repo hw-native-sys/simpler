@@ -11,6 +11,7 @@
 
 #include "worker_manager.h"
 #include "remote_wire.h"
+#include "../task_interface/spmd_task_args.h"
 #include "worker/comm_teardown_error.h"
 
 #include <fcntl.h>
@@ -221,21 +222,21 @@ std::vector<uint8_t> WorkerEndpoint::control_remote_domain(remote_l3::ControlNam
 // unlinked once — children open by name *before* this guard is destroyed.
 class PosixShmHolder {
 public:
-    PosixShmHolder(const std::string &name, size_t size) :
+    PosixShmHolder(const std::string &name, size_t size, const char *operation = "broadcast_register") :
         name_(name),
         size_(size) {
         std::string full_name = "/" + name_;
         fd_ = shm_open(full_name.c_str(), O_CREAT | O_RDWR | O_EXCL, 0600);
         if (fd_ < 0) {
             throw std::runtime_error(
-                std::string("broadcast_register: shm_open(") + full_name + ") failed: " + std::strerror(errno)
+                std::string(operation) + ": shm_open(" + full_name + ") failed: " + std::strerror(errno)
             );
         }
         if (ftruncate(fd_, static_cast<off_t>(size)) != 0) {
             int err = errno;
             ::close(fd_);
             shm_unlink(full_name.c_str());
-            throw std::runtime_error(std::string("broadcast_register: ftruncate failed: ") + std::strerror(err));
+            throw std::runtime_error(std::string(operation) + ": ftruncate failed: " + std::strerror(err));
         }
         addr_ = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
         if (addr_ == MAP_FAILED) {
@@ -243,7 +244,7 @@ public:
             ::close(fd_);
             shm_unlink(full_name.c_str());
             addr_ = nullptr;
-            throw std::runtime_error(std::string("broadcast_register: mmap failed: ") + std::strerror(err));
+            throw std::runtime_error(std::string(operation) + ": mmap failed: " + std::strerror(err));
         }
     }
     ~PosixShmHolder() {
@@ -255,6 +256,17 @@ public:
     PosixShmHolder(const PosixShmHolder &) = delete;
     PosixShmHolder &operator=(const PosixShmHolder &) = delete;
 
+    void reserve_pages() {
+#ifdef __linux__
+        // A sparse tmpfs mapping can SIGBUS on the first store after ftruncate.
+        int error = posix_fallocate(fd_, 0, static_cast<off_t>(size_));
+        if (error) throw std::runtime_error(std::string("SPMD staging: ") + std::strerror(error));
+#endif
+        ::close(fd_);
+        fd_ = -1;
+    }
+
+    size_t size() const { return size_; }
     void *addr() { return addr_; }
     const std::string &name() const { return name_; }
 
@@ -264,6 +276,29 @@ private:
     int fd_{-1};
     void *addr_{nullptr};
 };
+
+std::shared_ptr<PosixShmHolder> stage_spmd_template(
+    const SpmdTaskArgs &plan, size_t count, const SpmdTaskArgs::Contexts &contexts, const std::string &token
+) {
+    // A killed nested L3 cannot unlink its templates. The root knows the
+    // tree token and waits for this entire process group before cleanup.
+    if (token.size() < 8 || token.find_first_not_of("0123456789abcdef") < 8) {
+        throw std::invalid_argument("SPMD staging: missing or invalid worker namespace");
+    }
+    static std::atomic<uint32_t> next{0};
+    char name[CTRL_SHM_NAME_BYTES];
+    const int n = std::snprintf(
+        name, sizeof(name), "sp-%.8s-g-%x-%x", token.c_str(), static_cast<unsigned>(::getpgrp()),
+        next.fetch_add(1, std::memory_order_relaxed)
+    );
+    if (n < 0 || static_cast<size_t>(n) >= sizeof(name)) {
+        throw std::runtime_error("SPMD staging: shm name overflow");
+    }
+    auto payload = std::make_shared<PosixShmHolder>(name, spmd_wire_size(plan, count), "SPMD staging");
+    payload->reserve_pages();
+    write_spmd_wire(static_cast<uint8_t *>(payload->addr()), payload->size(), plan, count, contexts);
+    return payload;
+}
 
 std::vector<uint8_t> WorkerEndpoint::control_payload(uint64_t, const void *, size_t, double, bool) {
     throw_unsupported_control("control_payload");
@@ -1282,7 +1317,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     TaskSlotState *slot_state = ring->slot_state(dispatch.task_slot);
     if (slot_state == nullptr) throw std::out_of_range("LocalMailboxEndpoint::submit_progress: invalid task slot");
     TaskSlotState &state = *slot_state;
-    const TaskArgs &a = state.args(dispatch.group_index);
+    const auto &payload = state.spmd_payload;
     if (!state.remote_sidecar_for(dispatch.group_index).empty()) {
         throw std::runtime_error("remote task sidecar is not supported by local mailbox");
     }
@@ -1290,7 +1325,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
         (granted_sets_ > 1 && state.pipeline_lease.slot_id >= granted_sets_)) {
         throw std::runtime_error("task frame has an invalid pipeline lease identity");
     }
-    const size_t blob_bytes = task_args_blob_size(a);
+    const size_t blob_bytes = payload ? CTRL_SHM_NAME_BYTES : task_args_blob_size(state.args(dispatch.group_index));
     if (blob_bytes > MAILBOX_ARGS_CAPACITY) {
         throw std::runtime_error(
             "args blob exceeds mailbox capacity: need " + std::to_string(blob_bytes) + ", capacity " +
@@ -1393,8 +1428,8 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     store_entry_i32(&entry->state, static_cast<int32_t>(MailboxState::IDLE));
 
     // The frame carries the payload and the header that binds it to the entry.
-    uint64_t reserved_callable = 0;
-    std::memcpy(frame + MAILBOX_OFF_CALLABLE, &reserved_callable, sizeof(reserved_callable));
+    const uint64_t template_bytes = payload ? payload->size() : 0;
+    std::memcpy(frame + MAILBOX_OFF_CALLABLE, &template_bytes, sizeof(template_bytes));
     std::memcpy(frame + MAILBOX_OFF_CONFIG, &state.config, sizeof(CallConfig));
     std::memcpy(frame + MAILBOX_OFF_PIPELINE_LEASE, &state.pipeline_lease, sizeof(PipelineSlotLease));
     std::memcpy(
@@ -1402,10 +1437,13 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
         static_cast<size_t>(CALLABLE_HASH_DIGEST_SIZE)
     );
 
-    // The versioned, length-prefixed Tensor blob (the L3->L2 wire; the child
-    // materializes it to a ChipTensor blob before run).
     uint8_t *blob = reinterpret_cast<uint8_t *>(frame + MAILBOX_OFF_TASK_ARGS_BLOB);
-    write_blob(blob, a);
+    if (payload) {
+        std::memset(blob, 0, CTRL_SHM_NAME_BYTES);
+        std::memcpy(blob, payload->name().data(), payload->name().size());
+    } else {
+        write_blob(blob, state.args(dispatch.group_index));
+    }
 
     const uint64_t frame_generation = next_frame_generation_++;
     const uint64_t entry_index_wire = static_cast<uint64_t>(entry_index);

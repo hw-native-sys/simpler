@@ -468,6 +468,16 @@ inline void bind_worker(nb::module_ &m) {
             "worker= selects the exact stable NEXT_LEVEL worker id."
         )
         .def(
+            "submit_local_spmd",
+            [](Orchestrator &self, nb::bytes digest, const std::string &kind, const std::string &target_namespace,
+               const LocalSpmdGroup &group, const CallConfig &config,
+               const std::vector<std::vector<int32_t>> &eligible_worker_ids) -> TaskHandle {
+                return self.submit_local_spmd(
+                    make_callable_identity(digest, kind, target_namespace), group, config, eligible_worker_ids
+                );
+            }
+        )
+        .def(
             "submit_next_level_group",
             [](Orchestrator &self, nb::bytes digest, const std::string &kind, const std::string &target_namespace,
                std::vector<TaskArgs> args_list, const CallConfig &config, const std::vector<int32_t> &worker_ids,

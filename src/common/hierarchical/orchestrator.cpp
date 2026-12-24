@@ -48,9 +48,9 @@ bool matches_mpi_member(
     const TaskSlotState &task, int32_t member, const RunState::DomainIdentity &domain, WorkerManager &manager
 ) {
     const auto &sidecar = task.remote_sidecar_for(member);
+    if (!sidecar.inline_payload.empty() || sidecar.domain_contexts.empty()) return false;
     const auto &args = task.args(member);
-    if (!sidecar.inline_payload.empty() || !args.ccu_bindings().empty() || sidecar.domain_contexts.empty() ||
-        sidecar.tensors.size() != static_cast<size_t>(args.tensor_count()))
+    if (!args.ccu_bindings().empty() || sidecar.tensors.size() != static_cast<size_t>(args.tensor_count()))
         return false;
     const int32_t chip = task.target_worker_id(member);
     const auto *worker = manager.get_worker_by_id(WorkerType::NEXT_LEVEL, chip);
@@ -183,9 +183,38 @@ void Orchestrator::seal_run_resources(
     run.resource_sealed = true;
 }
 
+// L3 needs the exact footprint of each access but never the per-rank scalar
+// list. The shared form has one dependency list and selects views on demand.
+struct Orchestrator::Inputs {
+    const std::vector<TaskArgs> &args;
+    const LocalSpmdGroup *spmd;
+
+    size_t size() const { return spmd ? spmd->workers.size() : args.size(); }
+    const TaskArgs &metadata(size_t rank) const { return args[spmd ? 0 : rank]; }
+    size_t tensor_count() const {
+        if (spmd) return spmd->plan->tensors.size() * size();
+        size_t count = 0;
+        for (const auto &member : args)
+            count += member.tensor_count();
+        return count;
+    }
+    int32_t tensor_count(size_t rank) const {
+        return spmd ? static_cast<int32_t>(spmd->plan->tensors.size()) : args[rank].tensor_count();
+    }
+    TensorArgType tag(size_t rank, int32_t i) const { return spmd ? spmd->plan->tensors[i].tag : args[rank].tag(i); }
+    const Tensor &tensor(size_t rank, int32_t i, Tensor &scratch) const {
+        if (!spmd) return args[rank].tensor(i);
+        const auto &column = spmd->plan->tensors[i];
+        const Tensor &src = column.sources[column.per_rank ? rank : 0];
+        if (!column.offset_bytes && !column.rank_stride_bytes) return src;
+        scratch = column.view(rank, size());
+        return scratch;
+    }
+};
+
 void Orchestrator::collect_run_resources(
     const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
-    const std::vector<TaskArgs> &args_list, const std::vector<int32_t> &worker_ids,
+    const Inputs &inputs, const std::vector<int32_t> &worker_ids,
     const std::vector<RemoteTaskArgsSidecar> &remote_sidecars
 ) {
     std::lock_guard<std::mutex> lk(runs_mu_);
@@ -195,18 +224,14 @@ void Orchestrator::collect_run_resources(
         callable.target_namespace != TargetNamespace::LOCAL_CHIP || !remote_sidecars.empty()) {
         run->native_resources_complete = false;
     }
-    if (run->tensor_resources.empty() && args_list.size() > 1) {
-        size_t count = 0;
-        for (const auto &args : args_list)
-            count += static_cast<size_t>(args.tensor_count());
-        run->tensor_resources.reserve(count);
-    }
-    for (size_t member = 0; member < args_list.size(); ++member) {
-        const auto &args = args_list[member];
+    if (run->tensor_resources.empty() && inputs.size() > 1) run->tensor_resources.reserve(inputs.tensor_count());
+    for (size_t member = 0; member < inputs.size(); ++member) {
+        const auto &args = inputs.metadata(member);
         if (!args.ccu_bindings().empty()) run->native_resources_complete = false;
-        for (int32_t i = 0; i < args.tensor_count(); ++i) {
-            const auto &tensor = args.tensor(i);
-            if (args.transfer(i) == TensorTransfer::MAP) run->native_resources_complete = false;
+        for (int32_t i = 0; i < inputs.tensor_count(member); ++i) {
+            Tensor scratch;
+            const auto &tensor = inputs.tensor(member, i, scratch);
+            if (!inputs.spmd && args.transfer(i) == TensorTransfer::MAP) run->native_resources_complete = false;
             if (tensor.buffer.nbytes == 0 || tensor.buffer.identity.generation == 0 ||
                 tensor.buffer.backend_kind == static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR)) {
                 run->native_resources_complete = false;
@@ -218,8 +243,9 @@ void Orchestrator::collect_run_resources(
             auto bytes = tensor.buffer.address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ?
                              tensor_byte_range(tensor) :
                              TensorByteRange{origin, origin + tensor.buffer.nbytes};
-            bool write = args.tag(i) != TensorArgType::INPUT;
-            if (args.tag(i) == TensorArgType::NO_DEP) {
+            const auto tag = inputs.tag(member, i);
+            bool write = tag != TensorArgType::INPUT;
+            if (tag == TensorArgType::NO_DEP) {
                 write = tensor.buffer.access != static_cast<uint8_t>(AccessMode::READ);
             }
             const int32_t rank = member < worker_ids.size() ? worker_ids[member] : -1;
@@ -1530,6 +1556,57 @@ SubmitResult Orchestrator::submit_next_level_group(
     );
 }
 
+std::optional<LocalSpmdGroup> LocalSpmdGroup::prepare(
+    const SpmdTaskArgs &source, const std::vector<int32_t> &workers, const SpmdTaskArgs::Contexts &contexts,
+    const std::string &token
+) {
+    // Moving a vector would leave caller-held element references pointing
+    // into the validated snapshot. Only the binding owns a copy-on-write plan.
+    return prepare_snapshot(std::make_shared<const SpmdTaskArgs>(source), workers, contexts, token, {});
+}
+
+std::optional<LocalSpmdGroup> LocalSpmdGroup::prepare_snapshot(
+    std::shared_ptr<const SpmdTaskArgs> plan, std::vector<int32_t> workers, SpmdTaskArgs::Contexts contexts,
+    std::string token, const HostVisitor &visit_host
+) {
+    const size_t count = workers.size();
+    if (!plan || !count) throw std::invalid_argument("SpmdTaskArgs requires a plan and at least one worker");
+    for (size_t rank = 0; rank < count; ++rank) {
+        for (size_t i = 0; i < plan->tensors.size(); ++i) {
+            TensorTransfer request;
+            const Tensor view = plan->checked_tensor(i, rank, workers[rank], count, &request);
+            const auto kind = static_cast<BackendKind>(view.buffer.backend_kind);
+            if (request == TensorTransfer::MAP || kind == BackendKind::REMOTE_SIDECAR) return std::nullopt;
+            if (visit_host && (kind == BackendKind::POSIX_SHM || kind == BackendKind::SHARED_FD_SLICE))
+                visit_host(rank, i, view.buffer);
+        }
+    }
+    (void)spmd_wire_size(*plan, count);
+    if (TASK_ARGS_BLOB_HEADER_SIZE + plan->tensors.size() * sizeof(Tensor) + plan->scalars.size() * sizeof(uint64_t) >
+        MAILBOX_ARGS_CAPACITY)
+        throw std::invalid_argument("args blob exceeds mailbox capacity");
+    return LocalSpmdGroup(std::move(plan), std::move(workers), std::move(contexts), std::move(token));
+}
+
+SubmitResult Orchestrator::submit_local_spmd(
+    const CallableIdentity &callable, const LocalSpmdGroup &group, const CallConfig &config,
+    const std::vector<std::vector<int32_t>> &eligible_worker_ids
+) {
+    if (!group.plan || group.workers.empty() || callable.kind != CallableKind::CHIP_CALLABLE ||
+        callable.target_namespace != TargetNamespace::LOCAL_CHIP)
+        throw std::invalid_argument("SPMD templates require local CHIP workers");
+    if constexpr (TaskArgs::kFullValidation) {
+        // The overlap diagnostic is per member, never between two ranks.
+        for (size_t rank = 0; rank < group.workers.size(); ++rank) {
+            validate_write_overlaps({group.plan->resolve(rank, group.workers, group.contexts)});
+        }
+    }
+    return submit_impl(
+        WorkerType::NEXT_LEVEL, callable, config, {group.plan->dependencies}, group.workers, eligible_worker_ids, {},
+        {}, &group
+    );
+}
+
 SubmitResult Orchestrator::submit_sub(
     const CallableIdentity &callable, const TaskArgs &args, std::optional<int32_t> worker_id,
     std::shared_ptr<TaskCompletion> completion
@@ -1552,12 +1629,13 @@ SubmitResult Orchestrator::submit_sub_group(const CallableIdentity &callable, co
 SubmitResult Orchestrator::submit_impl(
     WorkerType worker_type, const CallableIdentity &callable, const CallConfig &config, std::vector<TaskArgs> args_list,
     std::vector<int32_t> target_worker_ids, std::vector<std::vector<int32_t>> eligible_worker_ids,
-    std::vector<RemoteTaskArgsSidecar> remote_sidecars, std::shared_ptr<TaskCompletion> completion
+    std::vector<RemoteTaskArgsSidecar> remote_sidecars, std::shared_ptr<TaskCompletion> completion,
+    const LocalSpmdGroup *spmd
 ) {
     auto run = current_building_run();
     if (args_list.empty()) throw std::invalid_argument("Orchestrator: args_list must not be empty");
     config.validate();
-    validate_worker_eligibility(worker_type, callable, args_list, target_worker_ids, eligible_worker_ids);
+    validate_worker_eligibility(worker_type, callable, args_list, target_worker_ids, eligible_worker_ids, spmd);
     validate_remote_sidecars(args_list, remote_sidecars, target_worker_ids, eligible_worker_ids);
     validate_explicit_deps(run->id, args_list);
     validate_submit_access(args_list);
@@ -1572,7 +1650,7 @@ SubmitResult Orchestrator::submit_impl(
     try {
         return build_task_slot(
             run, worker_type, callable, config, std::move(args_list), std::move(target_worker_ids),
-            std::move(remote_sidecars), completion
+            std::move(remote_sidecars), completion, spmd
         );
     } catch (...) {
         auto error = std::current_exception();
@@ -1588,9 +1666,19 @@ SubmitResult Orchestrator::submit_impl(
 SubmitResult Orchestrator::build_task_slot(
     const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
     const CallConfig &config, std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids,
-    std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion
+    std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion,
+    const LocalSpmdGroup *spmd
 ) {
     if (completion) request_run_observation(run);
+    const Inputs inputs{args_list, spmd};
+    const size_t count = inputs.size();
+#if SIMPLER_HOST_STRACE
+    const auto stage_start = spmd && simpler::host_trace::enabled() ? simpler::host_trace::now_ns() : 0;
+#endif
+    auto payload = spmd ? stage_spmd_template(*spmd->plan, count, spmd->contexts, spmd->shm_token) : nullptr;
+#if SIMPLER_HOST_STRACE
+    const auto stage_ns = stage_start ? simpler::host_trace::now_ns() - stage_start : 0;
+#endif
 
     // Output views already have caller-owned backing. Only the task slot is reserved.
     AllocResult ar = reserve_outputs_and_slot(args_list, remote_sidecars);
@@ -1605,8 +1693,12 @@ SubmitResult Orchestrator::build_task_slot(
         uint64_t trace_callable_hash = 0;
         std::memcpy(&trace_callable_hash, callable.digest.data(), sizeof(trace_callable_hash));
         std::ostringstream trace_attrs;
-        trace_attrs << "run_id=" << run->id << " task_slot=" << slot
-                    << " group_index=" << (args_list.size() == 1 ? 0 : -1) << " group_size=" << args_list.size();
+        trace_attrs << "run_id=" << run->id << " task_slot=" << slot << " group_index=" << (count == 1 ? 0 : -1)
+                    << " group_size=" << count;
+        if (spmd) {
+            trace_attrs << " spmd_template=1 spmd_stage_ns=" << stage_ns
+                        << " spmd_bytes=" << spmd_wire_size(*spmd->plan, count);
+        }
         if (target_worker_ids.size() == 1) trace_attrs << " worker_id=" << target_worker_ids.front();
         trace_attrs << " role=facade";
         submit_trace.emplace(
@@ -1628,8 +1720,8 @@ SubmitResult Orchestrator::build_task_slot(
     s.state.store(TaskState::BUILDING, std::memory_order_release);
     try {
         if (test_hook_) test_hook_(OrchestratorTestPoint::SUBMIT_RUN_SLOT_REGISTERING);
-        collect_run_resources(run, worker_type, callable, args_list, target_worker_ids, remote_sidecars);
-        register_run_slot(run, slot, args_list.size());
+        collect_run_resources(run, worker_type, callable, inputs, target_worker_ids, remote_sidecars);
+        register_run_slot(run, slot, count);
     } catch (...) {
         // The run never acquired this slot, so cancellation cannot discover
         // it. Return the combined slot/HeapRing reservation directly.
@@ -1658,41 +1750,36 @@ SubmitResult Orchestrator::build_task_slot(
     s.worker_type = worker_type;
     s.callable = callable;
     s.config = config;
-    // --- Step 2: Walk tags → tensormap.lookup (deps) + tensormap.insert
-    // (outputs). Must happen before we move args_list into the slot because
-    // infer_deps reads tensor data pointers and tags from it.
+    // Step 2: Infer dependencies from the submitted views before moving slot storage.
     std::vector<ProducerDependency> producers;
-    infer_deps(slot, args_list, target_worker_ids, remote_sidecars, producers, s.output_keys);
+    infer_deps(slot, inputs, target_worker_ids, remote_sidecars, producers, s.output_keys);
 
-    // --- Step 3: Store TaskArgs directly (no chip-storage pre-build) ---
-    // Dispatch builds a TaskArgsView on demand via `slot.args_view(i)`
-    // (THREAD mode) or write_blob → read_blob (PROCESS mode). The L2 ABI
-    // ChipStorageTaskArgs conversion now runs inside ChipWorker::run
-    // rather than at submit time.
+    // The slot owns either the explicit arguments or the shared template.
     std::vector<GroupMemberState> group_member_states;
     std::vector<EndpointOutcome> group_member_outcomes;
-    if (args_list.size() > 1) {
+    if (count > 1) {
         // Scheduler dispatch must not allocate after it publishes RUNNING: a
         // failure there would leave neither dispatch nor cancellation owning
         // the slot. Prepare both vectors while BUILDING and commit them only
         // after both allocations succeed.
-        group_member_states.assign(args_list.size(), GroupMemberState::NOT_DISPATCHED);
+        group_member_states.assign(count, GroupMemberState::NOT_DISPATCHED);
         if (test_hook_) test_hook_(OrchestratorTestPoint::GROUP_MEMBER_STATES_PREPARED);
-        group_member_outcomes.assign(args_list.size(), EndpointOutcome::SKIPPED);
+        group_member_outcomes.assign(count, EndpointOutcome::SKIPPED);
     }
-    if (args_list.size() == 1) {
+    if (count == 1) {
         s.is_group_ = false;
         s.task_args = std::move(args_list.front());
         if (!remote_sidecars.empty()) s.remote_sidecar = std::move(remote_sidecars.front());
     } else {
         std::lock_guard<std::mutex> lk(s.group_mu);
         s.is_group_ = true;
-        s.task_args_list = std::move(args_list);
+        if (!spmd) s.task_args_list = std::move(args_list);
         s.remote_sidecars = std::move(remote_sidecars);
         s.group_member_states.swap(group_member_states);
         s.group_member_outcomes.swap(group_member_outcomes);
     }
     s.target_worker_ids = std::move(target_worker_ids);
+    s.spmd_payload = std::move(payload);
 
     // --- Step 5: Finalize fanin — lock each producer's fanout_mu, attach ---
     //
@@ -1871,9 +1958,10 @@ void Orchestrator::enqueue_ready(TaskSlot slot) {
 
 void Orchestrator::validate_worker_eligibility(
     WorkerType worker_type, const CallableIdentity &callable, const std::vector<TaskArgs> &args_list,
-    const std::vector<int32_t> &target_worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids
+    const std::vector<int32_t> &target_worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids,
+    const LocalSpmdGroup *spmd
 ) const {
-    const auto args_count = args_list.size();
+    const auto args_count = spmd ? spmd->workers.size() : args_list.size();
     if (worker_type == WorkerType::SUB) {
         for (const auto &args : args_list) {
             if (!args.callable_refs().empty())
@@ -1918,7 +2006,7 @@ void Orchestrator::validate_worker_eligibility(
     const std::vector<int32_t> empty_eligible;
     for (size_t i = 0; i < args_count; ++i) {
         const auto &eligible = eligible_worker_ids.empty() ? empty_eligible : eligible_worker_ids[i];
-        const TaskArgs &args = args_list[i];
+        const TaskArgs &args = args_list[spmd ? 0 : i];
         if (!args.callable_refs().empty() &&
             (callable.kind == CallableKind::CHIP_CALLABLE || callable.target_namespace == TargetNamespace::LOCAL_CHIP))
             throw std::invalid_argument("chip arguments cannot carry callable references");
@@ -1943,6 +2031,8 @@ void Orchestrator::validate_worker_eligibility(
                 );
             }
             const auto endpoint = target->caps().kind;
+            if (spmd && endpoint != WorkerEndpointKind::LOCAL_MAILBOX)
+                throw std::invalid_argument("SPMD template requires local mailbox endpoints");
             if (endpoint == WorkerEndpointKind::LOCAL_MAILBOX && task_args_blob_size(args) > MAILBOX_ARGS_CAPACITY)
                 throw std::invalid_argument("args blob exceeds mailbox capacity");
             if (!args.callable_refs().empty() && endpoint == WorkerEndpointKind::REMOTE_L2)
@@ -2140,16 +2230,15 @@ AllocResult Orchestrator::reserve_outputs_and_slot(
 // =============================================================================
 
 void Orchestrator::infer_deps(
-    TaskSlot slot, const std::vector<TaskArgs> &args_list, const std::vector<int32_t> &target_worker_ids,
+    TaskSlot slot, const Inputs &inputs, const std::vector<int32_t> &target_worker_ids,
     const std::vector<RemoteTaskArgsSidecar> &remote_sidecars, std::vector<ProducerDependency> &producers,
     std::vector<TensorKey> &output_keys
 ) {
     RunId run_id = slot_state(slot).run_id;
     std::unordered_map<TaskSlot, size_t> producer_indices;
-    size_t tensor_count_hint = 0;
+    const size_t tensor_count_hint = inputs.tensor_count();
     size_t explicit_dep_count_hint = 0;
-    for (const TaskArgs &args : args_list) {
-        tensor_count_hint += static_cast<size_t>(args.tensor_count());
+    for (const TaskArgs &args : inputs.args) {
         explicit_dep_count_hint += static_cast<size_t>(args.explicit_dep_count());
     }
     // The callback is the only producer. A group's own writes are published after all reads.
@@ -2167,7 +2256,7 @@ void Orchestrator::infer_deps(
         }
     };
 
-    for (const TaskArgs &args : args_list) {
+    for (const TaskArgs &args : inputs.args) {
         for (int32_t i = 0; i < args.explicit_dep_count(); ++i) {
             add_unique_producer(args.explicit_dep(i).task_slot, args.explicit_dep_retain(i));
         }
@@ -2186,13 +2275,14 @@ void Orchestrator::infer_deps(
     //                      the creator must be expressed via INOUT instead)
     //   OUTPUT           → insert only (pure overwrite)
     //   NO_DEP           → skip
-    for (size_t g = 0; g < args_list.size(); ++g) {
+    for (size_t g = 0; g < inputs.size(); ++g) {
         int32_t worker_id = (g < target_worker_ids.size()) ? target_worker_ids[g] : -1;
-        const TaskArgs &a = args_list[g];
-        for (int32_t i = 0; i < a.tensor_count(); ++i) {
-            const TensorArgType tag = a.tag(i);
+        const TaskArgs &a = inputs.metadata(g);
+        for (int32_t i = 0; i < inputs.tensor_count(g); ++i) {
+            const TensorArgType tag = inputs.tag(g, i);
             if (tag == TensorArgType::NO_DEP || (!has_producers && tag == TensorArgType::INPUT)) continue;
-            const Tensor &r = a.tensor(i);
+            Tensor scratch;
+            const Tensor &r = inputs.tensor(g, i, scratch);
             TensorKey key{};
             // The bytes this arg touches inside the backing its key names. Two args under one
             // key conflict only where their views intersect, which is what keeps two disjoint
@@ -2200,7 +2290,7 @@ void Orchestrator::infer_deps(
             // blocks whose bounding boxes interleave — independent.
             TensorFootprint view{};
             bool has_key = false;
-            if (const auto *storage = a.storage_reference(static_cast<size_t>(i))) {
+            if (const auto *storage = inputs.spmd ? nullptr : a.storage_reference(static_cast<size_t>(i))) {
                 CanonicalIdentityHash idh;
                 const auto identity = static_cast<uint64_t>(idh(storage->identity));
                 key = r.buffer.address_space == static_cast<uint8_t>(AddressSpace::DEVICE) ?
@@ -2319,6 +2409,7 @@ bool Orchestrator::on_consumed(TaskSlot slot) {
         }
     }
 
+    s.spmd_payload.reset();
     RunId run_id = s.run_id;
     mark_task_ended(slot);
     tensormap_->erase_task_outputs(run_id, slot, s.output_keys);

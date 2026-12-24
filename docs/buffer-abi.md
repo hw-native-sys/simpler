@@ -601,8 +601,10 @@ determines which checks L3 repeats. A device backing resolved by
 `materialize` yields a pointer meaningful only on its owner chip.
 The submit path enforces this endpoint and `address_space` check.
 
-The [mailbox argument blob](task-flow.md#mailbox-argument-layout) carries
-the same `Tensor` records with either header. `TaskArgsView::tensors` in
+For [local mailbox requests](worker-manager.md#34-frame-layout), a shared
+CHIP template supplies the selected rank's sources. L2 checks each view
+after applying its offsets. The [inline blob](task-flow.md#mailbox-argument-layout)
+carries `Tensor` records with either header. `TaskArgsView::tensors` in
 [`task_args_wire.h`](../src/common/task_interface/task_args_wire.h) validates
 each view as the receiver decodes it. Callable references and CCU bindings
 have separate arrays after the scalars. Direct MPI decodes each

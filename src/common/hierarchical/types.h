@@ -15,15 +15,12 @@
  * Every level in the hierarchy (L3 HostWorker, L4, L5, …) runs the same
  * scheduling engine.  This header defines:
  *   - WorkerType / TaskState enumerations
- *   - TaskSlotState: per-task scheduling bookkeeping (stores TaskArgs
- *                        directly — no separate dispatch carrier struct)
+ *   - TaskSlotState: per-task scheduling bookkeeping and argument storage
  *   - ReadyQueue: Orch→Scheduler notification channel
  *
- * Dispatch encodes (callable hash digest, CallConfig, TaskArgs) into the
- * per-WorkerThread shm mailbox with inline std::memcpy of
- * [hash digest][int32 T][int32 S][ChipTensor × T][uint64 × S]; the
- * forked child decodes the same layout to rebuild a TaskArgsView and resolves
- * the digest to a target-private execution slot.
+ * Local mailboxes carry the callable digest and either explicit arguments
+ * or a reference to a shared CHIP template. The child selects its logical
+ * rank and resolves the digest to a target-private execution slot.
  */
 
 #pragma once
@@ -382,6 +379,8 @@ struct RemoteTaskArgsSidecar {
     }
 };
 
+class PosixShmHolder;
+
 enum class GroupMemberState : int32_t {
     NOT_DISPATCHED = 0,
     RUNNING = 1,
@@ -501,11 +500,9 @@ struct TaskSlotState {
     CallableIdentity callable{};
     CallConfig config{};  // NEXT_LEVEL diagnostics and calendar PGO mode
 
-    // Unified task-args storage: `task_args` is the single-task builder;
-    // when `is_group_` is true, `task_args_list` carries one TaskArgs per
-    // worker (N-SPMD group, L3-flavoured — each member has its own distinct
-    // tensors/scalars, unlike L2's SPMD single-payload). `task_args` stays
-    // empty for groups.
+    // Local CHIP templates share one immutable payload. Other submissions
+    // carry a single TaskArgs or one explicit TaskArgs per group member.
+    std::shared_ptr<PosixShmHolder> spmd_payload;
     TaskArgs task_args;
     std::vector<TaskArgs> task_args_list;
     bool is_group_{false};
@@ -544,7 +541,10 @@ struct TaskSlotState {
     }
 
     bool is_group() const { return is_group_; }
-    int32_t group_size() const { return is_group_ ? static_cast<int32_t>(task_args_list.size()) : 1; }
+    int32_t group_size() const {
+        if (!is_group_) return 1;
+        return static_cast<int32_t>(task_args_list.empty() ? target_worker_ids.size() : task_args_list.size());
+    }
     const RemoteTaskArgsSidecar &remote_sidecar_for(int32_t i) const {
         static const RemoteTaskArgsSidecar empty;
         if (is_group_) {
@@ -554,9 +554,9 @@ struct TaskSlotState {
         return remote_sidecar;
     }
 
-    // The i-th worker's Tensor args (the L3→L2 wire element).
+    // Explicit arguments only. Shared templates are decoded by the CHIP child.
     // `i` must be 0 for non-group slots; 0..group_size()-1 for groups.
-    const TaskArgs &args(int32_t i) const { return is_group_ ? task_args_list[static_cast<size_t>(i)] : task_args; }
+    const TaskArgs &args(int32_t i) const { return is_group_ ? task_args_list.at(static_cast<size_t>(i)) : task_args; }
 
     TaskSlotState() = default;
     TaskSlotState(const TaskSlotState &) = delete;
